@@ -1590,6 +1590,30 @@ The strict-superset guarantee holds: a v0.2-shaped program emits
 exactly the v0.2 code (no ICMP branch, no extra flag reads), so its
 behaviour on every packet is unchanged.
 
+## Open question — the non-IP early-out has no `is_v4_frame` companion
+
+**Status: needs a product decision, not a test.** Recorded here rather than left in a hunt transcript because it is a question about what the language should MEAN, and nothing in the harness can settle it.
+
+The Ethernet prelude early-outs a frame it could not parse as IP:
+
+```c
+if (!v4_ok && !v6_ok && !is_v6_frame) return XDP_PASS;
+```
+
+`is_v6_frame` is set from the EtherType alone (`0x86DD`), so a frame that CLAIMS IPv6 and is too short to hold an IPv6 header still reaches the rules and the program's default action. That exclusion was added deliberately: an IPv6 frame is IP, and `default drop` has to deny it even in a program with no v6 parse path (verified on the wire, `tests/system/hw/l1_13_ipv6_activation.sh`).
+
+**There is no `is_v4_frame`.** A frame whose EtherType is `0x0800` and whose payload is shorter than 20 bytes sets neither `v4_ok` (the bounds check fails) nor `is_v6_frame`, so it takes the early-out and returns `XDP_PASS` — **through a policy whose own tail rule is `drop`.** `fwl/examples/dogfood_v02.fw` has exactly that shape.
+
+Both oracles agree the frame passes, and both are right about the program as written; the disagreement is between the program and its stated intent, which is why no differential run can ever see it. The reproducer is `f-knowlege-base/corpus/from_hunt/2026-08-15_dogfood_v02_truncated_v4/truncated_v4_ethertype_only.pkt`, declared KNOWN_RED against `finding/2026-08-15-dogfood-v02-truncated-v4-frame-bypasses-drop-default`, and it asserts the SYMMETRIC behaviour — so the day the decision below goes the other way, that declaration goes stale and the corpus reports it.
+
+Three answers are defensible and the choice is the owner's:
+
+1. **Symmetry.** Emit an `is_v4_frame` bit the same way, making the gate `!v4_ok && !v6_ok && !is_v6_frame && !is_v4_frame`, and mirror it in `interpreter._non_ip_early_out`. A frame claiming to be IP reaches the default action whether or not it parses. This is what the reproducer asserts.
+2. **Neither.** Drop the `is_v6_frame` exclusion too, so an unparseable frame is treated as non-IP regardless of EtherType. Consistent, and it reopens the v0.2 soak's Incident #3 — IPv6 walking through `default drop` — so it needs the wire test above to be re-argued, not merely re-run.
+3. **Status quo, stated.** Keep the asymmetry and write it into this spec as intended behaviour: a truncated v4 frame is not an IPv4 packet and the stack may have it. Then the reproducer is a MISS rather than a finding, and both it and the finding are deleted.
+
+What is not defensible is leaving it undecided in the emitter and undocumented here, which is where it has been since v0.2.
+
 ## What Is Not in v0.4
 
 - No symbolic names for ICMP types/codes (`echo_request`, `unreachable`)
