@@ -90,6 +90,9 @@ auto main(int argc, char** argv) -> int {
   std::string sysctl_dir = "/etc/sysctl.d";
   std::string lease_file = f::lease::kLeaseFilePath;
   std::string device_journal = f::lease::kJournalPath;
+  std::string policy_state_dir = "/var/lib/f/policy";
+  std::string editor_pref_path;
+  std::string fwl_path = "fwl";
   bool locked = false;
 
   app.add_option("--color", color, "always|never|auto");
@@ -122,6 +125,14 @@ auto main(int argc, char** argv) -> int {
                  "dnsmasq's lease database");
   app.add_option("--device-journal", device_journal,
                  "Where device arrival history is recorded");
+  app.add_option("--policy-state-dir", policy_state_dir,
+                 "Durable state for the policy candidate: the "
+                 "configure edit lock and takeover stashes");
+  app.add_option("--fwl", fwl_path,
+                 "The fwl compiler `commit` and validate-on-save run");
+  app.add_option("--editor-pref", editor_pref_path,
+                 "Per-user editor preference file (default "
+                 "~/.einheit/editor.yaml)");
   app.add_flag("--locked", locked,
                "Restricted mode — no shell escapes");
 
@@ -153,6 +164,9 @@ auto main(int argc, char** argv) -> int {
   tcfg.confd_socket = confd_socket;
   tcfg.lease_file = lease_file;
   tcfg.device_journal = device_journal;
+  tcfg.policy_state_dir = policy_state_dir;
+  tcfg.editor_pref_path = editor_pref_path;
+  tcfg.fwl_path = fwl_path;
   auto tx_result = adapters::fw::NewFLocalTransport(tcfg);
   if (!tx_result) {
     std::cerr << std::format("transport: {}\n",

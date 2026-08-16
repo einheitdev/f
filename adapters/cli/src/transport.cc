@@ -18,6 +18,7 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -25,11 +26,13 @@
 #include <map>
 #include <format>
 #include <fstream>
+#include <iostream>
 #include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -37,6 +40,9 @@
 #include <nlohmann/json.hpp>
 #include <zmq.hpp>
 
+#include "einheit/cli/audit.h"
+#include "einheit/cli/confd/edit_lock.h"
+#include "einheit/cli/editor.h"
 #include "einheit/cli/transport/zmq_local.h"
 #include "f/confd/system_backend.h"
 #include "f/counters.h"
@@ -188,6 +194,16 @@ auto MakeErr(const std::string& id,
       .id = id,
       .status = proto::ResponseStatus::Error,
       .error = proto::ResponseError{code, msg, hint},
+  };
+}
+
+auto MakeErr(const std::string& id,
+             const proto::ResponseError& err)
+    -> proto::Response {
+  return {
+      .id = id,
+      .status = proto::ResponseStatus::Error,
+      .error = err,
   };
 }
 
@@ -360,83 +376,61 @@ auto SaveCliConfig(const std::string& path,
   return f.good();
 }
 
-/// The absolute path of `name` on PATH, or empty.
+/// The absolute path of `name` on PATH, or empty. The framework's
+/// probe — one implementation, so the list `set editor` offers and the
+/// list the first-use prompt offers cannot disagree.
 ///
-/// An appliance image is not a workstation. `vim` is the CLI's shipped
-/// default and is not installed on one; `nano` is. Asking the
-/// filesystem before the exec is the difference between "there is no
-/// editor called vim on this box" and `vim exited with code 127`,
-/// which reads as a program that ran and failed.
+/// An appliance image is not a workstation. `vim` is a workstation
+/// habit and is not installed on one; `nano` is, and on a BusyBox
+/// image `vi` is a symlink. Asking the filesystem before the exec is
+/// the difference between "there is no editor called vim on this box"
+/// and `vim exited with code 127`, which reads as a program that ran
+/// and failed.
 auto WhichBinary(const std::string& name) -> std::string {
-  if (name.empty()) return "";
-  if (name.find('/') != std::string::npos) {
-    return ::access(name.c_str(), X_OK) == 0 ? name : "";
-  }
-  const char* path = std::getenv("PATH");
-  std::string dirs = path ? path : "/usr/local/bin:/usr/bin:/bin";
-  std::istringstream ss(dirs);
-  std::string dir;
-  while (std::getline(ss, dir, ':')) {
-    if (dir.empty()) dir = ".";
-    auto candidate = dir + "/" + name;
-    if (::access(candidate.c_str(), X_OK) == 0) return candidate;
-  }
-  return "";
+  return cli::WhichBinary(name);
 }
 
-/// Editors this box might have, in the order an appliance is likely
-/// to carry them. `nano` first because it is what a Debian base
-/// installs and what a person who has never used vi can leave again.
-constexpr std::array<const char*, 4> kEditorFallbacks = {
-    "nano", "vi", "vim", "ed"};
+/// Where this operator's editor preference lives.
+auto EditorPrefPath(const FLocalConfig& cfg) -> std::string {
+  return cfg.editor_pref_path.empty() ? cli::EditorPreferencePath()
+                                      : cfg.editor_pref_path;
+}
 
-/// What `edit` will run, and whether it is there.
-struct EditorChoice {
-  /// The name asked for — configured, or from the environment.
-  std::string asked;
-  /// Where it came from, for the refusal message.
-  std::string source;
-  /// The name that will actually be run; empty when nothing is.
-  std::string chosen;
-  /// Editors found on this box, whether or not one was picked.
-  std::vector<std::string> available;
-};
-
-auto ResolveEditorChoice(const FLocalConfig& cfg) -> EditorChoice {
-  EditorChoice out;
-  auto conf_path = cfg.config_path.empty()
-                       ? DefaultConfigPath()
-                       : cfg.config_path;
-  auto cli_cfg = LoadCliConfig(conf_path);
-  if (cli_cfg.contains("editor")) {
-    out.asked = cli_cfg["editor"].get<std::string>();
-    out.source = "`set editor`";
-  } else if (const char* v = std::getenv("VISUAL"); v && *v) {
-    out.asked = v;
-    out.source = "$VISUAL";
-  } else if (const char* e = std::getenv("EDITOR"); e && *e) {
-    out.asked = e;
-    out.source = "$EDITOR";
-  } else {
-    out.asked = cfg.editor;
-    out.source = "the shipped default";
-  }
-  for (const char* candidate : kEditorFallbacks) {
-    if (!WhichBinary(candidate).empty()) {
-      out.available.emplace_back(candidate);
+/// Everything the resolution is made from, including the legacy
+/// product-local file.
+///
+/// The preference moved to `~/.einheit/editor.yaml` because it is an
+/// operator preference and not device configuration — the same place
+/// `theme.yaml` and `aliases.yaml` live. The old
+/// `~/.config/einheit-f/config.yaml` is still read when the new file
+/// says nothing, so a box that already had a setting does not
+/// silently lose it across the upgrade.
+auto EditorInputsFor(const FLocalConfig& cfg) -> cli::EditorInputs {
+  auto in = cli::ReadEditorInputs(EditorPrefPath(cfg));
+  if (in.stored.empty()) {
+    auto conf_path = cfg.config_path.empty() ? DefaultConfigPath()
+                                             : cfg.config_path;
+    auto cli_cfg = LoadCliConfig(conf_path);
+    if (cli_cfg.contains("editor") &&
+        cli_cfg["editor"].is_string()) {
+      in.stored = cli_cfg["editor"].get<std::string>();
     }
   }
-  if (!WhichBinary(out.asked).empty()) {
-    out.chosen = out.asked;
-  } else if (!out.available.empty()) {
-    out.chosen = out.available.front();
-  }
-  return out;
+  return in;
 }
 
-auto ResolveEditor(const FLocalConfig& cfg) -> std::string {
-  auto choice = ResolveEditorChoice(cfg);
-  return choice.chosen.empty() ? choice.asked : choice.chosen;
+auto ResolveEditorChoice(const FLocalConfig& cfg) -> cli::EditorChoice {
+  return cli::ResolveEditor(EditorInputsFor(cfg), cli::WhichBinary);
+}
+
+/// A comma-separated list of what is installed, for a message.
+auto EditorList(const std::vector<std::string>& names) -> std::string {
+  std::string out;
+  for (const auto& n : names) {
+    if (!out.empty()) out += ", ";
+    out += n;
+  }
+  return out;
 }
 
 auto RunSubprocess(const std::vector<std::string>& argv)
@@ -540,6 +534,17 @@ auto ListFwFiles(const std::string& source_path)
   return files;
 }
 
+auto SplitLines(const std::string& text)
+    -> std::vector<std::string> {
+  std::vector<std::string> out;
+  std::istringstream ss(text);
+  std::string line;
+  while (std::getline(ss, line)) {
+    if (!line.empty()) out.push_back(line);
+  }
+  return out;
+}
+
 auto SimpleDiff(const std::string& before,
                 const std::string& after,
                 const std::string& label) -> std::string {
@@ -564,13 +569,26 @@ auto SimpleDiff(const std::string& before,
   return out;
 }
 
+/// A session id unique among every `einheit-f` that can reach one
+/// policy state directory.
+///
+/// The pid is not decoration. This id is what the edit lock compares
+/// to decide who holds configure mode, and `AcquireEditLock` treats a
+/// matching id as "our own session refreshing itself" — so two
+/// processes that mint the same id are two operators the lock cannot
+/// tell apart, and the second one walks straight into a held
+/// candidate. The previous form was `s-<epoch-seconds>-<counter>` with
+/// a per-process counter, which collides for every pair of sessions
+/// opened in the same second: exactly what happens when a script, or a
+/// second SSH login, follows the first.
 auto NewSessionId() -> std::string {
   static int counter = 0;
   auto now = std::chrono::system_clock::now();
   auto epoch = std::chrono::duration_cast<
-      std::chrono::seconds>(now.time_since_epoch())
+      std::chrono::milliseconds>(now.time_since_epoch())
                    .count();
-  return std::format("s-{}-{}", epoch, ++counter);
+  return std::format("s-{}-{}-{}", static_cast<long>(::getpid()), epoch,
+                     ++counter);
 }
 
 struct CandidateConfig {
@@ -648,7 +666,16 @@ class FLocalTransport final
       return HandleReloadFirewall(req);
     }
     if (req.command == "configure") {
-      return HandleConfigure(req);
+      return HandleConfigure(req, /*force=*/false);
+    }
+    if (req.command == "configure_force") {
+      return HandleConfigure(req, /*force=*/true);
+    }
+    if (req.command == "show_configure_lock") {
+      return HandleShowConfigureLock(req);
+    }
+    if (req.command == "clear_configure_lock") {
+      return HandleClearConfigureLock(req);
     }
     if (req.command == "commit") {
       return HandleCommit(req);
@@ -1187,29 +1214,308 @@ class FLocalTransport final
     return MakeOk(req.id, out);
   }
 
-  auto HandleConfigure(const proto::Request& req)
+  auto HandleConfigure(const proto::Request& req, bool force)
       -> proto::Response {
     if (candidate_.active) {
       return MakeErr(req.id, "already_configuring",
           "A configure session is already active",
           "commit or rollback first");
     }
-    candidate_.session_id = NewSessionId();
+    // The lock is DURABLE and lives beside the policy state, because
+    // two SSH sessions are two `einheit-f` processes: an in-process
+    // flag let both of them hold configure mode over the same
+    // `/etc/f/*.fw` files, and this product's candidate IS the file on
+    // disk. See cli/docs/EDIT_LOCK.md finding 4.
+    auto session = NewSessionId();
+    cli::confd::EditLock want;
+    want.holder = req.user.empty() ? std::string("operator") : req.user;
+    want.session_id = session;
+    // This transport runs INSIDE `einheit-f`, so this pid is the
+    // operator's own login process — which is why an SSH drop makes
+    // the lock genuinely stale here, where on a daemon-hosted confd
+    // the same field would be the daemon's and never die.
+    want.pid = static_cast<std::int64_t>(::getpid());
+    want.client = cli::confd::SelfClientIdentity();
+    want.acquired_at = cli::audit::NowTimestamp();
+    auto got = cli::confd::AcquireEditLock(cfg_.policy_state_dir, want,
+                                           force);
+    if (!got) {
+      const bool held =
+          got.error().code == cli::confd::LockError::Held;
+      return MakeErr(req.id,
+          held ? "configure_locked" : "lock_error",
+          got.error().message,
+          held ? "`show configure lock` says since when and whether "
+                 "their session is still running; `configure force` "
+                 "takes it over, `clear configure lock` just frees it"
+               : "check that the policy state directory is writable");
+    }
+
+    json displaced;
+    std::map<std::string, std::string> inherited;
+    const auto* previous = got->stolen_from   ? &*got->stolen_from
+                           : got->reclaimed_from ? &*got->reclaimed_from
+                                                 : nullptr;
+    if (previous != nullptr) {
+      // Somebody's session ended without committing. Their edits are
+      // ALREADY on disk — this product's candidate is the file — so
+      // nothing has to be rescued from memory. What is lost is their
+      // way back, and taking that quietly is how a half-finished edit
+      // becomes the policy nobody meant to run.
+      auto stash = StashSnapshot(*previous);
+      inherited = stash.second;
+      displaced = {
+          {"holder", previous->holder},
+          {"session", previous->session_id},
+          {"since", previous->acquired_at},
+          {"state", got->stolen_from ? "taken over"
+                                     : "reclaimed — their client is gone"},
+          {"stash", stash.first},
+      };
+    }
+
+    candidate_.session_id = session;
     candidate_.active = true;
     candidate_.snapshots.clear();
-    // Snapshot all managed files.
-    for (const auto& path :
-         ListFwFiles(cfg_.fw_source)) {
-      candidate_.snapshots[path] = ReadFile(path);
+    if (!inherited.empty()) {
+      // The way back is the last state a session STARTED from, not
+      // whatever a dead session left half-typed. Taking the current
+      // files as the snapshot would make `rollback candidate` restore
+      // an abandoned edit and make `show diff` show nothing, which is
+      // exactly how the previous operator's uncommitted work becomes
+      // invisible.
+      candidate_.snapshots = inherited;
+    } else {
+      for (const auto& path : ListFwFiles(cfg_.fw_source)) {
+        candidate_.snapshots[path] = ReadFile(path);
+      }
     }
-    // Session ID goes in data as raw bytes — the
-    // framework extracts it with ExtractSessionIdFromData.
-    auto sid = candidate_.session_id;
+    RecordSessionStart();
+    // Session ID goes in data as raw bytes, FIRST LINE — anything a
+    // takeover has to say travels on the lines after it.
+    std::string body = candidate_.session_id;
+    if (!displaced.is_null()) {
+      body += std::format(
+          "\n!displaced={}\n!displaced_session={}\n!displaced_state={}"
+          "\n!stashed={}",
+          displaced["holder"].get<std::string>(),
+          displaced["session"].get<std::string>(),
+          displaced["state"].get<std::string>(),
+          displaced["stash"].get<std::string>());
+    }
     return {
         .id = req.id,
         .status = proto::ResponseStatus::Ok,
-        .data = {sid.begin(), sid.end()},
+        .data = {body.begin(), body.end()},
     };
+  }
+
+  /// Copy the policy as a displaced session saw it into a stash, and
+  /// return (name, contents).
+  ///
+  /// A takeover must never be a way to silently discard somebody's
+  /// edits. On this product the edits themselves survive by being on
+  /// disk; what the stash preserves is the state their `configure`
+  /// started from, which is the thing `rollback candidate` would have
+  /// restored and which nothing else on the box remembers.
+  auto StashSnapshot(const cli::confd::EditLock& previous)
+      -> std::pair<std::string, std::map<std::string, std::string>> {
+    std::map<std::string, std::string> before;
+    auto src = std::filesystem::path(cfg_.policy_state_dir) / "session" /
+               previous.session_id;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(src, ec)) {
+      // No recorded starting state (a session opened by an older
+      // build): say so rather than inventing one from the current
+      // files, which is precisely the claim that would be wrong.
+      return {"<no starting state was recorded for that session>", {}};
+    }
+    auto name = std::format("stash-{}-{}", previous.holder.empty()
+                                               ? "unknown"
+                                               : previous.holder,
+                            previous.session_id);
+    auto dst = std::filesystem::path(cfg_.policy_state_dir) / "stash" /
+               name;
+    std::filesystem::create_directories(dst, ec);
+    for (const auto& e : std::filesystem::directory_iterator(src, ec)) {
+      if (!e.is_regular_file()) continue;
+      auto content = ReadFile(e.path().string());
+      if (e.path().filename() == "MANIFEST") {
+        WriteFile((dst / "MANIFEST").string(), content);
+        continue;
+      }
+      WriteFile((dst / e.path().filename()).string(), content);
+    }
+    // MANIFEST maps stash file names back to the paths they came from,
+    // so a restore is a copy and not a guess.
+    for (const auto& line : SplitLines(ReadFile((src / "MANIFEST").string()))) {
+      const auto sp = line.find(' ');
+      if (sp == std::string::npos) continue;
+      const auto base = line.substr(0, sp);
+      const auto path = line.substr(sp + 1);
+      before[path] = ReadFile((src / base).string());
+    }
+    std::filesystem::remove_all(src, ec);
+    return {(dst).string(), before};
+  }
+
+  /// Record what this session's `configure` started from, so a later
+  /// takeover has something honest to stash.
+  auto RecordSessionStart() -> void {
+    if (candidate_.session_id.empty()) return;
+    auto dir = std::filesystem::path(cfg_.policy_state_dir) / "session" /
+               candidate_.session_id;
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    std::string manifest;
+    int n = 0;
+    for (const auto& [path, content] : candidate_.snapshots) {
+      auto base = std::format("{:03d}-{}", n++,
+                              std::filesystem::path(path).filename()
+                                  .string());
+      WriteFile((dir / base).string(), content);
+      manifest += base + " " + path + "\n";
+    }
+    WriteFile((dir / "MANIFEST").string(), manifest);
+  }
+
+  /// Forget this session's recorded starting state; called when the
+  /// session ends cleanly, so a stash directory is only ever left
+  /// behind by a session that did not.
+  auto ForgetSessionStart() -> void {
+    if (candidate_.session_id.empty()) return;
+    std::error_code ec;
+    std::filesystem::remove_all(
+        std::filesystem::path(cfg_.policy_state_dir) / "session" /
+            candidate_.session_id,
+        ec);
+    std::filesystem::remove_all(
+        std::filesystem::path(cfg_.policy_state_dir) / "edit" /
+            candidate_.session_id,
+        ec);
+  }
+
+  /// True while this session still owns the lock. A session displaced
+  /// by `configure force` must not be able to commit or roll back:
+  /// otherwise the operator who was locked out clobbers the work of
+  /// the one who took it.
+  auto StillHoldsLock() const -> bool {
+    auto held = cli::confd::ReadEditLock(cfg_.policy_state_dir);
+    if (!held || !held->has_value()) return false;
+    return (*held)->session_id == candidate_.session_id;
+  }
+
+  auto LockLostError(const std::string& id) -> proto::Response {
+    auto held = cli::confd::ReadEditLock(cfg_.policy_state_dir);
+    std::string who = "somebody else";
+    if (held && held->has_value()) {
+      who = std::format("{} (session {})", (*held)->holder,
+                        (*held)->session_id);
+    }
+    return MakeErr(id, "lock_lost",
+        "configure mode was taken over — nothing was changed",
+        std::format("{} holds it now; the policy as your session found "
+                    "it is stashed under {}/stash. `configure force` "
+                    "takes the lock back.",
+                    who, cfg_.policy_state_dir));
+  }
+
+  auto NoteEditorOnLock(const std::string& editor) -> void {
+    (void)cli::confd::SetEditLockEditor(cfg_.policy_state_dir,
+                                        candidate_.session_id, editor);
+  }
+
+  auto ReleaseLock() -> void {
+    cli::confd::ReleaseEditLock(cfg_.policy_state_dir,
+                                candidate_.session_id);
+  }
+
+  auto HandleShowConfigureLock(const proto::Request& req)
+      -> proto::Response {
+    auto held = cli::confd::ReadEditLock(cfg_.policy_state_dir);
+    json stashes = json::array();
+    std::error_code ec;
+    auto stash_dir =
+        std::filesystem::path(cfg_.policy_state_dir) / "stash";
+    if (std::filesystem::is_directory(stash_dir, ec)) {
+      for (const auto& e :
+           std::filesystem::directory_iterator(stash_dir, ec)) {
+        if (e.is_directory()) stashes.push_back(e.path().string());
+      }
+      std::sort(stashes.begin(), stashes.end());
+    }
+    if (!held) {
+      return MakeErr(req.id, "lock_unreadable", held.error().message,
+          std::format("the lock file under {} could not be read",
+                      cfg_.policy_state_dir));
+    }
+    if (!held->has_value()) {
+      return MakeOk(req.id, {
+          {"held", false},
+          {"state", "configure mode is free"},
+          {"stashes", stashes},
+      });
+    }
+    const auto& lock = **held;
+    const auto liveness = cli::confd::EditLockHolderLiveness(lock);
+    json j = {
+        {"held", true},
+        {"holder", lock.holder},
+        {"session", lock.session_id},
+        {"since", lock.acquired_at},
+        {"pid", lock.pid},
+        // Three-valued, and the three read differently on purpose. A
+        // screen that cannot tell "typing" from "unreachable" is the
+        // defect, not the check.
+        {"holder_state", cli::confd::HolderLivenessWord(liveness)},
+        {"mine", lock.session_id == candidate_.session_id},
+        {"stashes", stashes},
+    };
+    if (lock.client.pid > 0) j["client_pid"] = lock.client.pid;
+    if (!lock.client.host.empty()) j["client_host"] = lock.client.host;
+    // The reason a lock can be silent for twenty minutes and be
+    // perfectly healthy.
+    j["editor"] = lock.editor;
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleClearConfigureLock(const proto::Request& req)
+      -> proto::Response {
+    auto held = cli::confd::ReadEditLock(cfg_.policy_state_dir);
+    if (!held) {
+      return MakeErr(req.id, "lock_unreadable", held.error().message);
+    }
+    if (!held->has_value()) {
+      return MakeOk(req.id, {{"cleared", false},
+                             {"state", "configure mode is free"}});
+    }
+    const auto& lock = **held;
+    const auto liveness = cli::confd::EditLockHolderLiveness(lock);
+    const bool mine = lock.session_id == candidate_.session_id;
+    const bool forced = !req.args.empty() && req.args[0] == "force";
+    if (liveness == cli::confd::HolderLiveness::kAlive && !mine &&
+        !forced) {
+      return MakeErr(req.id, "holder_alive",
+          std::format("{} still has a running session (session {})",
+                      lock.holder, lock.session_id),
+          "`clear configure lock force` releases it anyway — their "
+          "starting state is stashed either way");
+    }
+    auto stash = StashSnapshot(lock);
+    cli::confd::ReleaseEditLock(cfg_.policy_state_dir, lock.session_id);
+    if (mine) {
+      candidate_.active = false;
+      candidate_.snapshots.clear();
+      candidate_.session_id.clear();
+    }
+    return MakeOk(req.id, {
+        {"cleared", true},
+        {"previous_holder", lock.holder},
+        {"previous_session", lock.session_id},
+        {"holder_state", cli::confd::HolderLivenessWord(liveness)},
+        {"stash", stash.first},
+    });
   }
 
   auto HandleCommit(const proto::Request& req)
@@ -1218,6 +1524,10 @@ class FLocalTransport final
       return MakeErr(req.id, "no_session",
           "No configure session active");
     }
+    // A session displaced by `configure force` must not be able to
+    // commit: it would compile whatever is on disk under the thief's
+    // nose and make the loser's abandoned edits live.
+    if (!StillHoldsLock()) return LockLostError(req.id);
     // Validate all .fw files with fwl check.
     //
     // Nothing to validate is not a validated commit. `ListFwFiles`
@@ -1304,8 +1614,11 @@ class FLocalTransport final
         result[field] = reload.body[field];
       }
     }
+    ForgetSessionStart();
+    ReleaseLock();
     candidate_.active = false;
     candidate_.snapshots.clear();
+    candidate_.session_id.clear();
     return MakeOk(req.id, result);
   }
 
@@ -1315,6 +1628,9 @@ class FLocalTransport final
       return MakeErr(req.id, "no_session",
           "No configure session active");
     }
+    // Restoring OUR snapshot over files a session that took the lock
+    // is now editing is the clobber this lock exists to prevent.
+    if (!StillHoldsLock()) return LockLostError(req.id);
     // Count the writes that succeeded, not the snapshots that were
     // attempted. `WriteFile` returns bool and this loop used to throw
     // it away, so a rollback that could not write a single file — a
@@ -1331,8 +1647,11 @@ class FLocalTransport final
         failed.push_back(path);
       }
     }
+    ForgetSessionStart();
+    ReleaseLock();
     candidate_.active = false;
     candidate_.snapshots.clear();
+    candidate_.session_id.clear();
     if (!failed.empty()) {
       std::string names;
       for (const auto& p : failed) {
@@ -1387,47 +1706,181 @@ class FLocalTransport final
         candidate_.snapshots.end()) {
       candidate_.snapshots[target] = ReadFile(target);
     }
-    auto choice = ResolveEditorChoice(cfg_);
-    if (choice.chosen.empty()) {
-      return MakeErr(req.id, "no_editor",
-          std::format(
-              "there is no editor called '{}' on this box ({}), and "
-              "none of {} is installed either",
-              choice.asked, choice.source,
-              [] {
-                std::string list;
-                for (const char* e : kEditorFallbacks) {
-                  if (!list.empty()) list += ", ";
-                  list += e;
-                }
-                return list;
-              }()),
-          "`set rule` and `set forward` compose a policy without an "
-          "editor; otherwise install one");
+    auto picked = PickEditor();
+    if (!picked) return MakeErr(req.id, picked.error());
+
+    // The editor runs on a SCRATCH COPY, never on the candidate.
+    //
+    // `f`'s candidate is the file on disk: the one `reload firewall`
+    // reads, the one `fd` reads on a cold start, and the one the other
+    // operator's editor shows. Editing it in place means a broken
+    // policy sits there for however long the operator takes, and the
+    // first thing that notices is `commit` — a rejection after the
+    // damage. So the text is validated where nothing else is looking
+    // at it, and only a clean check reaches the candidate.
+    auto scratch = ScratchPathFor(target);
+    json resumed;
+    if (std::filesystem::exists(scratch)) {
+      // A previous save was refused. Reopening the operator's own
+      // rejected text is the whole reason it was kept: refusing a
+      // broken save AND deleting it would make validate-on-save a
+      // reason to avoid the editor.
+      resumed = std::format(
+          "reopening the text a previous save could not accept ({})",
+          scratch);
+    } else if (!WriteFile(scratch, ReadFile(target))) {
+      return MakeErr(req.id, "scratch_failed",
+          std::format("cannot stage an edit buffer at {}", scratch),
+          "the policy state directory is not writable");
     }
-    json fell_back;
-    if (choice.chosen != choice.asked) {
-      // Silently running a different program than the one configured
-      // is how an operator ends up in vi believing they are in nano.
-      fell_back = std::format(
-          "'{}' ({}) is not installed; using {}", choice.asked,
-          choice.source, choice.chosen);
-    }
-    int rc = RunInteractive({choice.chosen, target});
+
+    // Say on the lock that an editor is open, so a second operator's
+    // `show configure lock` reports a session that is silent BECAUSE
+    // somebody is typing in it, rather than one that merely looks dead.
+    NoteEditorOnLock(picked->chosen);
+    int rc = RunInteractive({picked->chosen, scratch});
+    NoteEditorOnLock("");
     if (rc != 0) {
       return MakeErr(req.id, "editor_failed",
-          std::format("{} exited with code {}", choice.chosen, rc));
+          std::format("{} exited with code {}", picked->chosen, rc),
+          std::format("your text is kept at {}; `edit {}` reopens it",
+                      scratch,
+                      std::filesystem::path(target).filename().string()));
     }
-    auto current = ReadFile(target);
+
+    auto edited = ReadFile(scratch);
+    // Validate on save. `fwl check` runs against the SCRATCH file, so
+    // a refusal leaves the candidate byte-for-byte what it was rather
+    // than half-applied.
+    auto [crc, cout] = RunSubprocess({cfg_.fwl_path, "check", scratch});
+    if (crc != 0) {
+      return MakeErr(req.id, "validation_failed",
+          cout.empty()
+              ? std::format("fwl check refused the edited policy ({})",
+                            scratch)
+              : cout,
+          std::format("{} is UNCHANGED; your text is kept at {} and "
+                      "`edit {}` reopens it",
+                      target, scratch,
+                      std::filesystem::path(target).filename().string()));
+    }
+    if (!WriteFile(target, edited)) {
+      return MakeErr(req.id, "write_failed",
+          std::format("fwl check passed but {} could not be written",
+                      target),
+          std::format("your text is kept at {}", scratch));
+    }
+    std::error_code ec;
+    std::filesystem::remove(scratch, ec);
+
     auto& snapshot = candidate_.snapshots[target];
-    bool changed = (current != snapshot);
+    bool changed = (edited != snapshot);
     json j = {
         {"file", target},
         {"changed", changed},
-        {"editor", choice.chosen},
+        {"editor", picked->chosen},
+        {"validated", true},
     };
-    if (!fell_back.is_null()) j["warning"] = fell_back;
+    if (!resumed.is_null()) j["note"] = resumed;
     return MakeOk(req.id, j);
+  }
+
+  /// Where a rejected or in-progress edit buffer lives for this
+  /// session. Per session, so two operators are never handed the same
+  /// buffer, and under the policy state directory rather than /tmp,
+  /// because it is the operator's unsaved work and a reboot clearing
+  /// it is a surprise.
+  auto ScratchPathFor(const std::string& target) -> std::string {
+    auto dir = std::filesystem::path(cfg_.policy_state_dir) / "edit" /
+               (candidate_.session_id.empty() ? std::string("none")
+                                              : candidate_.session_id);
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return (dir / std::filesystem::path(target).filename()).string();
+  }
+
+  /// Resolve the editor, prompting on first use.
+  auto PickEditor() -> std::expected<cli::EditorChoice, proto::ResponseError> {
+    auto choice = ResolveEditorChoice(cfg_);
+    if (!choice.chosen.empty()) return choice;
+
+    if (choice.needs_prompt) {
+      if (auto chosen = PromptForEditor(choice); !chosen.empty()) {
+        auto in = EditorInputsFor(cfg_);
+        in.stored = chosen;
+        return cli::ResolveEditor(in, cli::WhichBinary);
+      }
+      return std::unexpected(proto::ResponseError{
+          "no_editor",
+          choice.installed.empty()
+              ? std::string("no editor is installed on this box")
+              : std::format("no editor has been chosen yet; this box "
+                            "has {}",
+                            EditorList(choice.installed)),
+          choice.installed.empty()
+              ? "`set rule` and `set forward` compose a policy without "
+                "an editor; otherwise install one"
+              : std::format("`set editor {}` picks one",
+                            choice.installed.front())});
+    }
+    // Asked for something that is not here. Running a DIFFERENT editor
+    // is not the fix: that is how an operator ends up in vi believing
+    // they are in nano and cannot get out.
+    return std::unexpected(proto::ResponseError{
+        "no_editor",
+        std::format("there is no '{}' on this box ({})", choice.asked,
+                    cli::EditorSourceWord(choice.source)),
+        choice.installed.empty()
+            ? "no editor is installed at all; `set rule` and `set "
+              "forward` compose a policy without one"
+            : std::format("installed: {} — `set editor {}` picks one",
+                          EditorList(choice.installed),
+                          choice.installed.front())});
+  }
+
+  /// Ask the operator, once, which of the editors THIS BOX HAS they
+  /// want. Returns empty when there is nothing to ask or nobody to
+  /// ask: a prompt written to a pipe is a hang, and a menu of editors
+  /// that are not installed is the rehearsal's defect with extra
+  /// steps.
+  auto PromptForEditor(const cli::EditorChoice& choice) -> std::string {
+    if (choice.installed.empty()) return "";
+    if (!::isatty(STDIN_FILENO) || !::isatty(STDOUT_FILENO)) return "";
+    std::fprintf(stderr,
+                 "No editor has been chosen yet. This box has:\n");
+    for (std::size_t i = 0; i < choice.installed.size(); ++i) {
+      std::fprintf(stderr, "  %zu) %s\n", i + 1,
+                   choice.installed[i].c_str());
+    }
+    std::fprintf(stderr, "Pick one [1-%zu], or Enter to cancel: ",
+                 choice.installed.size());
+    std::fflush(stderr);
+    std::string line;
+    if (!std::getline(std::cin, line)) return "";
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r' ||
+                             line.back() == ' ')) {
+      line.pop_back();
+    }
+    if (line.empty()) return "";
+    std::size_t pick = 0;
+    for (const char c : line) {
+      if (c < '0' || c > '9') return "";
+      pick = pick * 10 + static_cast<std::size_t>(c - '0');
+    }
+    if (pick < 1 || pick > choice.installed.size()) return "";
+    const auto name = choice.installed[pick - 1];
+    // Remember it, so this is genuinely a FIRST-use prompt. A prompt
+    // that reappears every session is a prompt operators learn to
+    // dismiss without reading.
+    auto saved = cli::SaveEditorPreference(EditorPrefPath(cfg_), name,
+                                           cli::WhichBinary);
+    std::fprintf(stderr,
+                 saved ? "Using %s from now on (%s).\n"
+                       : "Using %s for this session only — %s.\n",
+                 name.c_str(),
+                 saved ? EditorPrefPath(cfg_).c_str()
+                       : saved.error().message.c_str());
+    return name;
   }
 
   auto ResolveFwPath(const std::string& name)
@@ -2888,40 +3341,51 @@ class FLocalTransport final
 
   auto HandleSetEditor(const proto::Request& req)
       -> proto::Response {
+    auto choice = ResolveEditorChoice(cfg_);
     if (req.args.empty()) {
-      auto editor = ResolveEditor(cfg_);
-      return MakeOk(req.id, {{"editor", editor}});
+      // With no argument this REPORTS. Four states, kept apart: a
+      // resolved editor, a name that is not on this box, no editor at
+      // all, and nothing chosen yet.
+      json j = {
+          {"asked", choice.asked},
+          {"source", cli::EditorSourceWord(choice.source)},
+          {"editor", choice.chosen},
+          {"installed", choice.installed},
+          {"preference_file", EditorPrefPath(cfg_)},
+      };
+      if (choice.needs_prompt) {
+        j["state"] = "unset";
+      } else if (choice.asked_missing) {
+        j["state"] = choice.installed.empty() ? "no editor on this box"
+                                              : "asked-for editor missing";
+      } else {
+        j["state"] = "resolved";
+      }
+      return MakeOk(req.id, j);
     }
     auto name = req.args[0];
-    // Storing a name nothing on the box answers to just moves the
-    // failure to the next `edit`, where it arrives as an exit code.
-    auto found = WhichBinary(name);
-    if (found.empty()) {
-      auto choice = ResolveEditorChoice(cfg_);
-      std::string have;
-      for (const auto& e : choice.available) {
-        if (!have.empty()) have += ", ";
-        have += e;
+    auto path = EditorPrefPath(cfg_);
+    auto saved =
+        cli::SaveEditorPreference(path, name, cli::WhichBinary);
+    if (!saved) {
+      if (saved.error().code == cli::EditorError::NotInstalled) {
+        // Storing a name nothing on the box answers to just moves the
+        // failure to the next `edit`, where it arrives as an exit code
+        // and reads as a program that ran and failed. The list is
+        // probed, never a shipped `vim|nano|emacs`.
+        return MakeErr(req.id, "no_such_editor",
+            saved.error().message,
+            choice.installed.empty()
+                ? "no editor is installed at all"
+                : std::format("installed: {}",
+                              EditorList(choice.installed)));
       }
-      return MakeErr(req.id, "no_such_editor",
-          std::format("there is no '{}' on this box", name),
-          have.empty()
-              ? "no editor is installed at all"
-              : std::format("installed: {}", have));
-    }
-    auto conf_path = cfg_.config_path.empty()
-                         ? DefaultConfigPath()
-                         : cfg_.config_path;
-    auto cli_cfg = LoadCliConfig(conf_path);
-    cli_cfg["editor"] = name;
-    if (!SaveCliConfig(conf_path, cli_cfg)) {
-      return MakeErr(req.id, "save_failed",
-          "Could not save config to " + conf_path);
+      return MakeErr(req.id, "save_failed", saved.error().message);
     }
     return MakeOk(req.id, {
         {"editor", name},
-        {"path", found},
-        {"config", conf_path},
+        {"path", cli::WhichBinary(name)},
+        {"config", path},
     });
   }
 

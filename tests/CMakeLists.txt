@@ -84,4 +84,19 @@ if(Python3_FOUND AND NOT CMAKE_CROSSCOMPILING
             ${CMAKE_CURRENT_SOURCE_DIR}/pty/suite_shell.py
             $<TARGET_FILE:einheit-f> $<TARGET_FILE:f-confd>)
   set_tests_properties(PtyShell PROPERTIES TIMEOUT 600)
+  # The external editor: a program that takes the terminal, a first-use
+  # prompt that waits for an answer, and a lock held across an editor
+  # session — which only means anything if a SECOND process can look at
+  # it while the first is blocked inside waitpid. None of it is
+  # reachable from a test that calls the adapter.
+  add_test(NAME PtyEditor
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/pty/suite_editor.py
+            $<TARGET_FILE:einheit-f>)
+  set_tests_properties(PtyEditor PROPERTIES TIMEOUT 600)
+  # See cli/tests/CMakeLists.txt: a pty suite that decides a command
+  # has finished by waiting for the prompt reads too early on a loaded
+  # machine, and a suite that fails when the box is busy is a suite
+  # people learn to ignore.
+  set_tests_properties(PtyShell PtyEditor PROPERTIES RUN_SERIAL TRUE)
 endif()

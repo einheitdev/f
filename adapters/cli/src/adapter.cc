@@ -1631,13 +1631,148 @@ auto RenderSetEditor(const Response& resp,
   Table t;
   AddColumn(t, "FIELD", Align::Left, Priority::High);
   AddColumn(t, "VALUE", Align::Left, Priority::High);
+  const auto chosen = j.value("editor", "");
   AddRow(t, {Cell{"editor", Semantic::Info},
-             Cell{j.value("editor", ""),
-                  Semantic::Good}});
-  if (j.contains("config")) {
-    AddRow(t, {Cell{"config", Semantic::Info},
-               Cell{j["config"].get<std::string>(),
+             Cell{chosen.empty() ? "(none chosen)" : chosen,
+                  chosen.empty() ? Semantic::Warn : Semantic::Good}});
+  if (j.contains("state")) {
+    AddRow(t, {Cell{"state", Semantic::Info},
+               Cell{j["state"].get<std::string>(),
+                    j["state"] == "resolved" ? Semantic::Good
+                                             : Semantic::Warn}});
+  }
+  if (j.contains("source") && !chosen.empty()) {
+    AddRow(t, {Cell{"from", Semantic::Info},
+               Cell{j["source"].get<std::string>(), Semantic::Dim}});
+  }
+  // The list is what the box HAS, probed. An operator told
+  // `vim|nano|emacs` on an image carrying none of them is the
+  // rehearsal's finding.
+  if (j.contains("installed")) {
+    std::string have;
+    for (const auto& e : j["installed"]) {
+      if (!have.empty()) have += ", ";
+      have += e.get<std::string>();
+    }
+    AddRow(t, {Cell{"installed", Semantic::Info},
+               Cell{have.empty() ? "none on this box" : have,
+                    have.empty() ? Semantic::Bad : Semantic::Dim}});
+  }
+  for (const char* key : {"config", "preference_file"}) {
+    if (j.contains(key)) {
+      AddRow(t, {Cell{"preference", Semantic::Info},
+                 Cell{j[key].get<std::string>(), Semantic::Dim}});
+      break;
+    }
+  }
+  RenderFormatted(t, renderer);
+}
+
+/// `configure` / `configure force`.
+///
+/// The body is the session id on the first line and, when this
+/// `configure` displaced somebody, three `!key=value` lines after it.
+/// Those lines are the operator-facing half of "a takeover never
+/// silently discards anybody's edits" — printing only "ok" here would
+/// leave the box having quietly ended another operator's session.
+auto RenderConfigure(const Response& resp,
+                     Renderer& renderer) -> void {
+  std::string body(resp.data.begin(), resp.data.end());
+  std::string displaced;
+  std::string session;
+  std::string state;
+  std::string stash;
+  std::istringstream ss(body);
+  std::string line;
+  bool first = true;
+  while (std::getline(ss, line)) {
+    if (first) {
+      first = false;
+      continue;
+    }
+    if (line.starts_with("!displaced_session=")) {
+      session = line.substr(std::strlen("!displaced_session="));
+    } else if (line.starts_with("!displaced_state=")) {
+      state = line.substr(std::strlen("!displaced_state="));
+    } else if (line.starts_with("!displaced=")) {
+      displaced = line.substr(std::strlen("!displaced="));
+    } else if (line.starts_with("!stashed=")) {
+      stash = line.substr(std::strlen("!stashed="));
+    }
+  }
+  Table t;
+  AddColumn(t, "FIELD", Align::Left, Priority::High);
+  AddColumn(t, "VALUE", Align::Left, Priority::High);
+  AddRow(t, {Cell{"configure", Semantic::Info},
+             Cell{"candidate open", Semantic::Good}});
+  if (!displaced.empty()) {
+    // A takeover and a reclaim are not the same event and must not
+    // read as one: the first ends a colleague's live session, the
+    // second cleans up after a connection that dropped.
+    AddRow(t, {Cell{state.empty() ? "displaced" : state.c_str(),
+                    Semantic::Warn},
+               Cell{std::format("{} (session {})", displaced, session),
+                    Semantic::Warn}});
+    AddRow(t, {Cell{"their starting state", Semantic::Info},
+               Cell{stash.empty() ? "not recorded" : stash,
                     Semantic::Dim}});
+    AddRow(t, {Cell{"note", Semantic::Info},
+               Cell{"their uncommitted edits are in the .fw files — "
+                    "`show diff` is against the state they started "
+                    "from",
+                    Semantic::Dim}});
+  }
+  RenderFormatted(t, renderer);
+}
+
+auto RenderConfigureLock(const Response& resp,
+                         Renderer& renderer) -> void {
+  auto j = ParseData(resp);
+  Table t;
+  AddColumn(t, "FIELD", Align::Left, Priority::High);
+  AddColumn(t, "VALUE", Align::Left, Priority::High);
+  if (j.value("held", false) == false && !j.contains("cleared")) {
+    AddRow(t, {Cell{"configure mode", Semantic::Info},
+               Cell{"free", Semantic::Good}});
+  }
+  for (const auto& [key, label] :
+       {std::pair<const char*, const char*>{"holder", "held by"},
+        {"previous_holder", "was held by"},
+        {"session", "session"},
+        {"previous_session", "session"},
+        {"since", "since"},
+        {"client_pid", "their process"},
+        {"client_host", "on host"},
+        {"editor", "editor open"},
+        {"stash", "starting state stashed"}}) {
+    if (!j.contains(key)) continue;
+    const auto& v = j[key];
+    std::string text = v.is_string() ? v.get<std::string>() : v.dump();
+    if (text.empty()) continue;
+    AddRow(t, {Cell{label, Semantic::Info}, Cell{text, Semantic::Dim}});
+  }
+  // Three-valued, and rendered as three different words: a screen that
+  // cannot tell "typing" from "unreachable" is the defect.
+  if (j.contains("holder_state")) {
+    const auto state = j["holder_state"].get<std::string>();
+    AddRow(t, {Cell{"their session", Semantic::Info},
+               Cell{state == "alive" ? "still running"
+                    : state == "gone"
+                        ? "gone — the lock is stale"
+                        : "cannot tell from here",
+                    state == "alive"  ? Semantic::Good
+                    : state == "gone" ? Semantic::Warn
+                                      : Semantic::Warn}});
+  }
+  if (j.value("cleared", false)) {
+    AddRow(t, {Cell{"released", Semantic::Info},
+               Cell{"yes", Semantic::Good}});
+  }
+  if (j.contains("stashes") && !j["stashes"].empty()) {
+    for (const auto& s : j["stashes"]) {
+      AddRow(t, {Cell{"stash", Semantic::Info},
+                 Cell{s.get<std::string>(), Semantic::Dim}});
+    }
   }
   RenderFormatted(t, renderer);
 }
@@ -2699,6 +2834,9 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeRollbackSystem(),
         MakeShowLog(),
         MakeConfigure(),
+        MakeConfigureForce(),
+        MakeShowConfigureLock(),
+        MakeClearConfigureLock(),
         MakeCommit(),
         MakeRollbackCandidate(),
         MakeShowDiff(),
@@ -2806,7 +2944,12 @@ class FwAdapter final : public cli::ProductAdapter {
       RenderIfaceConfig(response, renderer);
     } else if (wc == "show_commits") {
       RenderShowCommits(response, renderer);
-    } else if (wc == "configure" || wc == "commit" ||
+    } else if (wc == "configure" || wc == "configure_force") {
+      RenderConfigure(response, renderer);
+    } else if (wc == "show_configure_lock" ||
+               wc == "clear_configure_lock") {
+      RenderConfigureLock(response, renderer);
+    } else if (wc == "commit" ||
                wc == "rollback" || wc == "show_config" ||
                wc == "show_diff" ||
                wc == "reload_firewall") {
@@ -3169,6 +3312,44 @@ class FwAdapter final : public cli::ProductAdapter {
              "`commit`. This is the firewall policy — the system "
              "configuration is `apply system`.";
     c.role = RoleGate::AdminOnly;
+    return c;
+  }
+
+  static auto MakeConfigureForce() -> CommandSpec {
+    CommandSpec c;
+    c.path = "configure force";
+    c.wire_command = "configure_force";
+    c.help = "Take configure mode from whoever holds it. Their "
+             "session can no longer commit or roll back, and the "
+             "policy as their `configure` found it is stashed — a "
+             "takeover never silently discards the way back.";
+    c.role = RoleGate::AdminOnly;
+    return c;
+  }
+
+  static auto MakeShowConfigureLock() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show configure lock";
+    c.wire_command = "show_configure_lock";
+    c.help = "Who holds configure mode, since when, whether their "
+             "session is still running, and whether an editor is "
+             "open in it";
+    return c;
+  }
+
+  static auto MakeClearConfigureLock() -> CommandSpec {
+    CommandSpec c;
+    c.path = "clear configure lock";
+    c.wire_command = "clear_configure_lock";
+    c.help = "Free configure mode without taking it — the verb for a "
+             "session whose SSH connection dropped. A holder that is "
+             "demonstrably still running needs the word `force`.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{
+        .name = "force",
+        .help = "Release even a holder that is still running",
+        .required = false,
+    }};
     return c;
   }
 
