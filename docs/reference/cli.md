@@ -186,7 +186,26 @@ Tab completes command paths at any depth.
 
 ## Shell conveniences
 
-`help`, `?`, `explain <command>`, `history`, `alias`, `macro record|end|list|show|run|delete`, `theme list|use`, `statusbar on|off`, `show env`, `shell`, `exit`, `quit`.
+`help`, `?`, `explain <command>`, `history`, `history explore`, `history replay`, `alias`, `macro record|end|list|show|run|delete`, `theme list|use`, `statusbar on|off`, `show env`, `shell`, `exit`, `quit`.
+
+## Command history
+
+History is per user, persistent across sessions, and written the way the configuration store is written — appended and fsynced before the command runs, so a box that loses power in the middle of a change still has the command that was running when it went. It lives at `/var/lib/einheit/users/<user>/history`.
+
+At the prompt: `Ctrl-R` searches it incrementally and reaches previous sessions, not just this one. The arrow keys are **prefix-filtered** — type `show` and press up and you walk only the `show …` lines; press up on an empty line and you walk everything. `!!` reruns the last command and `!<id>` reruns the one with that id from the `history` table.
+
+| Command | What it answers |
+|---|---|
+| `history` | Every command, with when it ran, whether it ran in configure mode, and **which revision it produced**. |
+| `history [<count>]` | The last `<count>` of them. |
+| `history explore` | The same thing full-screen: filter to configure-mode commands, jump from an entry to what it changed, and roll back to the state before it. Needs a terminal; on a pipe or a `dumb` TERM it says so and points at `history` and `show commits`. |
+| `history replay <from> [<to>]` | Re-send a run of recorded commands into a fresh candidate. Nothing is committed — the point is that you read `show diff` and decide. A `commit` or a `rollback` inside the run stops the replay rather than being re-run. |
+
+**The revision column is the daemon's answer, not an inference.** `apply system`, `apply system confirmed` and `rollback system` each return the revision `f-confd` recorded, and the history entry keeps THAT number. A command that produced no revision says which kind of none it was — `no commit` for one that was refused, an empty cell for one that could never produce a revision — rather than showing a blank an operator could read either way. With `f-confd` not running, an apply still writes the units and the entry honestly carries no revision.
+
+In the explorer: `a` all / `c` configure-only / `K` revisions-only, `/` search, `d` show what a revision changed, `r` roll back to the state before the selected command, `space` mark a run, `R` replay it, `q` quit. `d` on this product answers that `einheit-f` exposes no per-revision diff verb — the revisions are recorded, and their contents are not something `f-confd` can be asked for through this CLI.
+
+**Secret arguments are redacted when the line is captured, not when it is shown.** A password never reaches the file, so it is not in a backup, a support bundle, or the output of `cat`. The redactor knows three things: an argument a command declares secret, a schema path marked `secret: true`, and — as a net that needs nothing to resolve — any value typed after a secret-sounding word (`password`, `psk`, `token`, `community`, …). The last one fires even on a line that does not parse, which is exactly when an operator has fumbled a credential onto the wrong verb. A redacted entry cannot be re-run with `!<id>` and is skipped by `history replay`: the marker is not the value, and sending it would write `<redacted>` into the candidate as if it were the password.
 
 ---
 

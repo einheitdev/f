@@ -13,11 +13,13 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 
 #include "einheit/cli/command_tree.h"
+#include "einheit/cli/history_explorer.h"
 #include "einheit/cli/protocol/envelope.h"
 #include "einheit/cli/render/sparkline.h"
 #include "einheit/cli/render/table.h"
@@ -2812,6 +2814,66 @@ class FwAdapter final : public cli::ProductAdapter {
     }
   }
 
+  /// Which verbs the history explorer may use to reach this box's
+  /// revision records.
+  ///
+  /// All three differ from the framework's, and one of them does not
+  /// exist. `einheit-f` registers the config globals with
+  /// `config_verbs = false` — its `configure`/`commit`/`rollback` are
+  /// the POLICY candidate, and the system configuration is
+  /// `apply system` — so `show commit <id>` and `rollback to <id>`
+  /// are verbs this daemon has never heard of. Declaring that here is
+  /// what makes the browser say "this product exposes no per-commit
+  /// diff verb" instead of rendering an `unknown command` where a
+  /// diff belongs.
+  ///
+  /// The listing is f-confd's, relayed through this adapter's own
+  /// JSON, so the reader for that document is supplied here beside
+  /// the shape it reads. The ORDER is left exactly as f-confd sent
+  /// it: it is the answer to "which revision came before this one",
+  /// and re-sorting it would substitute our ordering for the one
+  /// process that owns it.
+  auto GetCommitSurface() const
+      -> cli::explorer::CommitSurface override {
+    cli::explorer::CommitSurface s;
+    s.list_path = "show commits";
+    s.list_wire = "show_commits";
+    s.diff_path.clear();
+    s.diff_wire.clear();
+    s.rollback_path = "rollback system";
+    s.rollback_wire = "rollback_system";
+    s.parse_list =
+        [](std::string_view body)
+        -> std::vector<cli::explorer::CommitSummary> {
+      std::vector<cli::explorer::CommitSummary> out;
+      json doc;
+      try {
+        doc = json::parse(body);
+      } catch (const std::exception&) {
+        return out;
+      }
+      if (!doc.is_object() || !doc.contains("commits")) return out;
+      const auto& list = doc["commits"];
+      if (!list.is_array()) return out;
+      for (const auto& c : list) {
+        cli::explorer::CommitSummary summary;
+        try {
+          summary.id = static_cast<std::uint64_t>(
+              std::stoull(c.value("id", std::string())));
+        } catch (const std::exception&) {
+          // A revision whose id will not parse is one the browser
+          // must not offer to roll back past. Skipped, not guessed.
+          continue;
+        }
+        summary.author = c.value("by", std::string());
+        summary.timestamp = c.value("at", std::string());
+        out.push_back(std::move(summary));
+      }
+      return out;
+    };
+    return s;
+  }
+
   /// Which topics `watch <cmd>` should subscribe to.
   ///
   /// Only `show leases` has a live source behind it, and saying so
@@ -2995,6 +3057,11 @@ class FwAdapter final : public cli::ProductAdapter {
     c.help = "Generate, validate and install the daemon configs "
              "from the system configuration";
     c.role = RoleGate::AdminOnly;
+    // f-confd records the revision and this reply relays its id.
+    // Saying so here is what puts the revision beside the command in
+    // `history` — the CLI reads the id out of THIS reply rather than
+    // counting revisions and pairing them with commands by order.
+    c.produces_commit = true;
     // Deliberately NOT requires_session. The candidate this command
     // needs is f-confd's, which it opens itself; the CLI-side gate
     // added nothing but a `configure` to type first — and one-shot
@@ -3014,6 +3081,7 @@ class FwAdapter final : public cli::ProductAdapter {
     CommandSpec c;
     c.path = "apply system confirmed";
     c.wire_command = "apply_system_confirmed";
+    c.produces_commit = true;
     c.help = "Apply the system configuration and roll it back "
              "automatically unless `confirm system` is run within "
              "the window. Use this for any change that could cut "
@@ -3041,6 +3109,9 @@ class FwAdapter final : public cli::ProductAdapter {
     CommandSpec c;
     c.path = "rollback system";
     c.wire_command = "rollback_system";
+    // A rollback re-applies as a NEW revision, so the entry carries
+    // the id of the revision it created, not the one it restored.
+    c.produces_commit = true;
     c.help = "Restore a system-configuration revision f-confd "
              "recorded — the previous one, or the id from `show "
              "commits`. This is the way back from a `set` verb, "

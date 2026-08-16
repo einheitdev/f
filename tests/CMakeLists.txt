@@ -69,3 +69,19 @@ if(TARGET test_ui_pages)
     FW_TEMPLATES_DIR="${PROJECT_SOURCE_DIR}/adapters/ui/templates"
   )
 endif()
+
+# PTY suite. Drives `einheit-f` on a pseudo-terminal — the only way to
+# reach `?`, TAB, Ctrl-R, the arrow keys and the full-screen history
+# explorer. The office-deployment rehearsal found three defects in
+# exactly this surface that no test could have; this is that test.
+# It brings up its own `f-confd` in a scratch tree with --no-activate,
+# so it reloads nothing on the machine running it.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_FOUND AND NOT CMAKE_CROSSCOMPILING
+    AND TARGET einheit-f AND TARGET f-confd)
+  add_test(NAME PtyShell
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/pty/suite_shell.py
+            $<TARGET_FILE:einheit-f> $<TARGET_FILE:f-confd>)
+  set_tests_properties(PtyShell PROPERTIES TIMEOUT 600)
+endif()
