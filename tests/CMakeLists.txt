@@ -94,9 +94,19 @@ if(Python3_FOUND AND NOT CMAKE_CROSSCOMPILING
             ${CMAKE_CURRENT_SOURCE_DIR}/pty/suite_editor.py
             $<TARGET_FILE:einheit-f>)
   set_tests_properties(PtyEditor PROPERTIES TIMEOUT 600)
+  # `apply system auto`: a real f-confd in a scratch tree, a real
+  # check process, and a real terminal. The claim it tests cannot be
+  # made in-process — the check runs in the daemon, outlives the
+  # session that armed it, and is killed from outside.
+  add_test(NAME PtyCommitAuto
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/pty/suite_commit_auto.py
+            $<TARGET_FILE:einheit-f> $<TARGET_FILE:f-confd>)
+  set_tests_properties(PtyCommitAuto PROPERTIES TIMEOUT 900)
   # See cli/tests/CMakeLists.txt: a pty suite that decides a command
   # has finished by waiting for the prompt reads too early on a loaded
   # machine, and a suite that fails when the box is busy is a suite
   # people learn to ignore.
-  set_tests_properties(PtyShell PtyEditor PROPERTIES RUN_SERIAL TRUE)
+  set_tests_properties(PtyShell PtyEditor PtyCommitAuto
+                       PROPERTIES RUN_SERIAL TRUE)
 endif()

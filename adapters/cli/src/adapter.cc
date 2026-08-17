@@ -1828,7 +1828,24 @@ auto RenderShowSystem(const Response& resp, Renderer& renderer)
         << "s left on revision "
         << confirm.value("commit", "?")
         << ". Run `confirm system` to keep this configuration, or "
-           "wait and the previous one is restored.\n\n";
+           "wait and the previous one is restored.\n";
+    // What is watching it, and what it last saw. The countdown alone
+    // does not tell an operator whether to intervene: "the counter has
+    // not moved" and "the unit failed" call for opposite actions with
+    // the same number of seconds left.
+    auto check = confirm.value("check", "");
+    if (!check.empty()) {
+      out << "  check: " << check << " — last verdict "
+          << confirm.value("check_state", "not_run") << " after "
+          << confirm.value("check_runs", "0") << " run(s)\n";
+      auto detail = confirm.value("check_detail", "");
+      if (!detail.empty()) out << "  " << detail << "\n";
+      if (confirm.value("check_state", "") == "abandoned") {
+        out << "  NOTHING IS CHECKING THIS WINDOW — confirm it "
+               "yourself or let it roll back.\n";
+      }
+    }
+    out << "\n";
   }
 
   Table zt;
@@ -2347,10 +2364,35 @@ auto RenderApplySystem(const Response& resp, Renderer& renderer)
   // The countdown is the only thing standing between the operator and
   // a box they cannot reach, so it goes first and it is loud.
   if (j.value("confirm_required", false)) {
-    out << "\nCONFIRM WITHIN "
-        << j.value("confirm_within_s", "?")
-        << "s — run `confirm system`, or the previous "
-           "configuration is restored automatically.\n";
+    auto check = j.value("check", "");
+    if (check.empty()) {
+      out << "\nCONFIRM WITHIN "
+          << j.value("confirm_within_s", "?")
+          << "s — run `confirm system`, or the previous "
+             "configuration is restored automatically.\n";
+    } else {
+      // The check does not replace the operator, it joins them. Both
+      // ways out of the window are named here, because an operator who
+      // can see the check is asking the wrong question needs to know
+      // they can still answer it themselves.
+      out << "\nWATCHING `" << check << "` FOR "
+          << j.value("confirm_within_s", "?")
+          << "s — only a healthy verdict keeps this configuration. "
+             "Anything else, including a check that cannot run, "
+             "restores the previous one.\n"
+          << "`show system` reports what the check last saw; "
+             "`confirm system` keeps this configuration now, "
+             "`rollback system` abandons it now.\n";
+      auto per_run = j.value("check_timeout_s", "");
+      if (!per_run.empty()) {
+        out << "each run of the check is killed after " << per_run
+            << "s"
+            << (j.value("check_repeats", "") == "yes"
+                    ? ", and it is re-read until the window closes"
+                    : ", and it is run once")
+            << "\n";
+      }
+    }
   }
   auto note = j.value("note", "");
   if (!note.empty()) out << note << "\n";
@@ -2830,6 +2872,7 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeCheckSystem(),
         MakeApplySystem(),
         MakeApplySystemConfirmed(),
+        MakeApplySystemAuto(),
         MakeConfirmSystem(),
         MakeRollbackSystem(),
         MakeShowLog(),
@@ -2915,7 +2958,8 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "check_system") {
       RenderCheckSystem(response, renderer);
     } else if (wc == "apply_system" ||
-               wc == "apply_system_confirmed") {
+               wc == "apply_system_confirmed" ||
+               wc == "apply_system_auto") {
       RenderApplySystem(response, renderer);
     } else if (wc == "confirm_system") {
       RenderConfirmSystem(response, renderer);
@@ -3243,6 +3287,50 @@ class FwAdapter final : public cli::ProductAdapter {
             .help = "Pass 'force' to overwrite artifacts that "
                     "were edited by hand",
             .required = false,
+        },
+    };
+    return c;
+  }
+
+  /// The same window as `apply system confirmed`, with a second source
+  /// of confirmation: the box.
+  ///
+  /// The operator's confirm is a message from a management path the
+  /// very change under test may have just broken. `apply system auto`
+  /// adds a check that runs on the box, sees what the box sees, and
+  /// closes the window when — and only when — it says the box is
+  /// healthy. Everything else leaves the deadline exactly where
+  /// `apply system confirmed` would have left it.
+  static auto MakeApplySystemAuto() -> CommandSpec {
+    CommandSpec c;
+    c.path = "apply system auto";
+    c.wire_command = "apply_system_auto";
+    c.produces_commit = true;
+    c.help = "Apply the system configuration and let a health check "
+             "on this box confirm it. Only a healthy verdict keeps "
+             "the change; a check that fails, hangs, crashes or "
+             "cannot be run leaves the automatic rollback to happen, "
+             "which is the safe direction when a change may have cut "
+             "your own access. `confirm system` still confirms early "
+             "and `rollback system` still aborts now.";
+    c.role = RoleGate::AdminOnly;
+    // The check is a phrase of its own, and its length belongs to the
+    // check grammar rather than to this tree.
+    c.variadic = true;
+    // See MakeApplySystem: no CLI-side session gate, so this works
+    // from a single SSH command line — the context it exists for.
+    c.args = {
+        {
+            .name = "minutes",
+            .help = "How long the check has to say the box is healthy",
+            .required = true,
+        },
+        {
+            .name = "check",
+            .help = "service <unit> active | link <interface> up | "
+                    "ping <address> | counter <name> increasing | "
+                    "script <path>",
+            .required = true,
         },
     };
     return c;

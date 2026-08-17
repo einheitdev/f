@@ -53,11 +53,34 @@ The two lifecycles are not symmetric, and it is worth knowing how. The **system 
 | `check system` | Does the configuration validate, without applying it? |
 | `apply system [force]` | Make it live. `force` discards a hand-edit of a generated file. |
 | `apply system confirmed <minutes> [force]` | Make it live with an automatic undo if you do not confirm. See [howto/change-something-safely.md](../howto/change-something-safely.md). |
+| `apply system auto <minutes> <check>` | The same window, confirmed by the box instead of by you. Only a **healthy** verdict keeps the change; a check that fails, hangs, crashes or cannot be run leaves the automatic undo to happen. `confirm system` and `rollback system` still work in both directions. |
 | `confirm system` | Keep a confirmed apply; cancel the undo. |
 | `show system` | What ports, zones and services are declared; whether the ports are physically here; where services will answer. |
 | `show services` | Are the backing daemons running, where are they actually bound, and does that match what was asked for? |
 | `show commits` | The revisions `f-confd` has recorded: who applied what, and when. Says so when `f-confd` is not running rather than printing an empty history. |
-| `rollback system [<revision>]` | Restore a recorded revision — the previous one, or an id from `show commits`. This is the way back from a `set` verb, which applies on the spot. It does not touch the policy. |
+| `rollback system [<revision>]` | Restore a recorded revision — the previous one, or an id from `show commits`. This is the way back from a `set` verb, which applies on the spot. It does not touch the policy. Issued while a confirm window is open, it resolves that window too: an operator who aborts by hand does not get a second, automatic revert minutes later. |
+
+#### The checks `apply system auto` accepts
+
+They run **on the box**, inside `f-confd` — a checker anywhere else cannot confirm a commit that just cut off management, which is the only situation this verb exists for. Each is schema-validated when you type it, so a check this box does not have is refused before anything is applied, and the refusal lists what it would have accepted.
+
+| Check | What it reads |
+|---|---|
+| `service <unit> active` | systemd, through the same classifier `show services` uses. A unit still starting is *not yet*, not *no*; a unit flapping between restarts is a fault even though systemd calls it `activating`. |
+| `link <interface> up` | The kernel's `operstate`, falling back to `carrier` for devices that do not report one. An interface that does not exist **yet** is no-evidence, because that is what a pending `.link` rename looks like. |
+| `ping <address>` | One ICMP echo from this box. Address literals only — a hostname needs DNS, and DNS is one of the things a bad commit takes down. |
+| `counter <name> increasing` | A `count <name>` statement in the loaded policy, read over the same opcode as `show counters` and watched for movement. |
+| `script <path> [args...]` | Your own program, under a hard timeout. Exit 0 confirms; anything else does not. Run **once**, never on a schedule. |
+
+Three things are worth knowing before you rely on one.
+
+**Only *healthy* confirms, and that is the whole design.** A check that exits non-zero, hangs, crashes, or cannot be started leaves the deadline exactly where `apply system confirmed` would have left it, and the box restores the previous revision. A dead health check is indistinguishable from a dead box, so it is treated as one. A broken check can cost you a rollback you did not need; it can never make an unconfirmed configuration permanent.
+
+**Prefer the passive checks.** `counter`, `link` and `service` read evidence the box already has. `ping` asks the network a question the policy you just committed may be correctly refusing to answer — which is why an unanswered ping is reported as *no evidence* and never as a failure. A health check that a correct firewall rule causes to fail rolls back good configurations, and that is worse than no health check at all.
+
+**A quiet link is not a failed one.** `counter <name> increasing` takes a baseline and then keeps reading for the whole window, so an interface that carries its first packet at minute four of a five-minute window still confirms. A counter that never moves is reported as *no evidence* with a sentence saying so — not as a fault — and, since only healthy confirms, the window ends the way an unconfirmed `apply system confirmed` would. `show system` shows what the check last saw while the clock is running, so the decision to `confirm system` by hand is an informed one.
+
+A restart of `f-confd` mid-window does **not** re-run the check: the window stays armed and durable, and the box reports it as `abandoned` rather than letting you believe something is still watching. Re-running it would hand a configuration that is crashing `f-confd` a fresh chance to be confirmed on every restart.
 
 ### Zones and ports
 

@@ -797,6 +797,9 @@ class FLocalTransport final
     if (req.command == "apply_system_confirmed") {
       return HandleApplySystemConfirmed(req);
     }
+    if (req.command == "apply_system_auto") {
+      return HandleApplySystemAuto(req);
+    }
     if (req.command == "rollback_system") {
       return HandleRollbackSystem(req);
     }
@@ -4178,6 +4181,29 @@ class FLocalTransport final
     return out;
   }
 
+  /// One `key=value` per LINE, value running to the end of it.
+  ///
+  /// `ParseKv` splits on whitespace, which is right for a body of
+  /// single-token values and wrong the moment one of them is a phrase:
+  /// `check=counter wan_total increasing` arrives there as
+  /// `check=counter`, with the two words that say what is being
+  /// watched dropped without a trace.
+  static auto ParseKvLines(const std::string& body) -> json {
+    json out = json::object();
+    std::istringstream ss(body);
+    std::string line;
+    while (std::getline(ss, line)) {
+      while (!line.empty() && (line.back() == '\r' ||
+                               line.back() == ' ')) {
+        line.pop_back();
+      }
+      auto eq = line.find('=');
+      if (eq == std::string::npos) continue;
+      out[line.substr(0, eq)] = line.substr(eq + 1);
+    }
+    return out;
+  }
+
   /// Open a candidate on f-confd holding the system configuration
   /// currently on disk. Returns the session id.
   auto StageSystemConfig(const proto::Request& req, bool force)
@@ -4263,6 +4289,88 @@ class FLocalTransport final
           "the running configuration is unchanged");
     }
     auto body = ParseKv(
+        std::string(committed->data.begin(),
+                    committed->data.end()));
+    body["config"] = SystemConfigPath();
+    body["ok"] = true;
+    body["applied"] = true;
+    body["via"] = "f-confd";
+    body["confirm_required"] = true;
+    AddArtifactSweep(cfg, stale_before, &body);
+    auto pending = PendingRenames(cfg);
+    body["pending"] = pending;
+    body["pending_note"] = RenameNote(pending);
+    body["diagnostics"] = DiagsToJson(result.diagnostics);
+    return MakeOk(req.id, body);
+  }
+
+  /// `apply system auto <minutes> <check...>` — the health-gated
+  /// apply.
+  ///
+  /// Structurally identical to `apply system confirmed`, and that is
+  /// deliberate: the same candidate, the same digest check, the same
+  /// window, the same durable revert timer. The single difference is
+  /// the wire verb, and everything the check does happens inside
+  /// f-confd, on this box.
+  ///
+  /// `force` is NOT accepted here. `apply system confirmed 5 force`
+  /// overwrites hand-edited artifacts on an operator's explicit say-so
+  /// in the same breath as arming a window they are watching. Handing
+  /// that to a check they will not be watching is a different
+  /// proposition, and the verb that does it should be typed
+  /// deliberately.
+  auto HandleApplySystemAuto(const proto::Request& req)
+      -> proto::Response {
+    sc::SystemConfig cfg;
+    std::optional<proto::Response> fail;
+    if (!LoadSystem(req, &cfg, &fail)) return *fail;
+    auto result = sc::Validate(cfg);
+    if (result.HasErrors()) {
+      return MakeOk(req.id, {
+          {"config", SystemConfigPath()},
+          {"ok", false},
+          {"applied", false},
+          {"diagnostics", DiagsToJson(result.diagnostics)},
+      });
+    }
+    if (req.args.size() < 2) {
+      return MakeErr(req.id, "missing_args",
+          "usage: apply system auto <minutes> <check>",
+          "checks: service <unit> active | link <interface> up | "
+          "ping <address> | counter <name> increasing | "
+          "script <path>");
+    }
+    if (!ConfdAvailable()) {
+      return MakeErr(req.id, "no_confd",
+          "the revert timer and the health check both live in "
+          "f-confd, which is not running — there would be nothing "
+          "to run the check and nothing to undo the apply",
+          "start it (systemctl start f-confd), or use `apply "
+          "system` and accept that a change which severs your "
+          "access will not be rolled back");
+    }
+    auto stale_before = StaleNetworkdUnits(cfg);
+    auto sid = StageSystemConfig(req, /*force=*/false);
+    if (!sid) return sid.error();
+
+    auto committed = ConfdRequest(req, "commit_auto", req.args, *sid,
+                                  std::chrono::seconds(30));
+    if (!committed) {
+      return MakeErr(req.id, "confd_error", committed.error());
+    }
+    if (committed->status != proto::ResponseStatus::Ok) {
+      // A check f-confd does not recognise is refused BEFORE the
+      // apply, so this really does mean the box is unchanged.
+      return MakeErr(req.id,
+          committed->error ? committed->error->code
+                           : std::string("apply_failed"),
+          committed->error ? committed->error->message
+                           : "f-confd refused the apply",
+          committed->error && !committed->error->hint.empty()
+              ? committed->error->hint
+              : "the running configuration is unchanged");
+    }
+    auto body = ParseKvLines(
         std::string(committed->data.begin(),
                     committed->data.end()));
     body["config"] = SystemConfigPath();
@@ -4383,6 +4491,19 @@ class FLocalTransport final
         out["seconds_remaining"] = val;
       } else if (key == "confirm_commit") {
         out["commit"] = val;
+      } else if (key == "confirm_check") {
+        // confd spells "no check, the operator confirms" as a
+        // <bracketed> phrase rather than an empty value, so that a
+        // reader cannot mistake a dropped field for a plain
+        // commit-confirmed. Here it means there is no check row to
+        // draw.
+        if (val.rfind("<none", 0) != 0) out["check"] = val;
+      } else if (key == "confirm_check_state") {
+        out["check_state"] = val;
+      } else if (key == "confirm_check_runs") {
+        out["check_runs"] = val;
+      } else if (key == "confirm_check_detail") {
+        out["check_detail"] = val;
       }
     }
     return out;

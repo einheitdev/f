@@ -93,6 +93,9 @@ TEST(FwCommitSurface, TheApplyVerbsAreTheOnesThatProduceARevision) {
   EXPECT_NE(std::find(flagged.begin(), flagged.end(),
                       "apply system confirmed"),
             flagged.end());
+  EXPECT_NE(std::find(flagged.begin(), flagged.end(),
+                      "apply system auto"),
+            flagged.end());
   EXPECT_NE(
       std::find(flagged.begin(), flagged.end(), "rollback system"),
       flagged.end());
@@ -103,7 +106,7 @@ TEST(FwCommitSurface, TheApplyVerbsAreTheOnesThatProduceARevision) {
   // rather than "this command does not produce a revision".
   EXPECT_EQ(std::find(flagged.begin(), flagged.end(), "commit"),
             flagged.end());
-  EXPECT_EQ(flagged.size(), 3u) << "a new commit-producing verb "
+  EXPECT_EQ(flagged.size(), 4u) << "a new commit-producing verb "
                                    "appeared; it needs a line here";
 }
 

@@ -19,6 +19,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -27,10 +28,12 @@
 #include <spdlog/spdlog.h>
 
 #include "einheit/cli/audit.h"
+#include "einheit/cli/confd/health.h"
 #include "einheit/cli/confd/runtime.h"
 #include "einheit/cli/confd/zmq_server.h"
 #include "einheit/cli/signals.h"
 #include "f/confd/system_backend.h"
+#include "f/health_probes.h"
 
 namespace {
 
@@ -52,14 +55,19 @@ auto main(int argc, char** argv) -> int {
   std::string state_dir = "/var/lib/f/confd";
   std::string control = "ipc:///run/f/confd.sock";
   std::string events = "ipc:///run/f/confd.pub";
+  std::string fd_socket = "ipc:///run/f/fd.sock";
   bool no_activate = false;
+  double health_timeout_s = 60.0;
+  double health_interval_s = 5.0;
 
   app.add_option("-c,--config", opts.config_path,
                  "System configuration file");
   app.add_option("--state-dir", state_dir,
                  "Durable confd state (history, pending confirm)");
-  app.add_option("--snapshot-dir", opts.snapshot_dir,
-                 "Where applied configurations are kept");
+  auto* snapshot_opt = app.add_option(
+      "--snapshot-dir", opts.snapshot_dir,
+      "Where applied configurations are kept (defaults to "
+      "<state-dir>/snapshots)");
   app.add_option("--control", control, "Control (REP) endpoint");
   app.add_option("--events", events, "Event (PUB) endpoint");
   app.add_option("--dnsmasq-conf", opts.dnsmasq_conf,
@@ -72,12 +80,32 @@ auto main(int argc, char** argv) -> int {
                "Overwrite artifacts that were edited by hand");
   app.add_flag("--no-activate", no_activate,
                "Write artifacts but do not reload any service");
+  app.add_option("--fd-socket", fd_socket,
+                 "fd's control socket, for the `counter` health check");
+  app.add_option("--health-timeout", health_timeout_s,
+                 "Hard timeout for one health-check evaluation "
+                 "(seconds)");
+  app.add_option("--health-interval", health_interval_s,
+                 "Gap between evaluations of a repeatable health check "
+                 "(seconds)");
 
   CLI11_PARSE(app, argc, argv);
 
   spdlog::set_pattern("[%H:%M:%S %z] [%^%L%$] %v");
 
-  if (opts.snapshot_dir.empty()) {
+  // The snapshots ARE the way back. A revert re-applies the stored
+  // text of the revision it is going to, so a `--state-dir` that moved
+  // the history without moving the snapshots leaves every window with
+  // a deadline and nothing to restore — the auto-revert fails with
+  // "no stored configuration for revision <digest>" and only the audit
+  // log ever says so.
+  //
+  // The default was a literal `/var/lib/f/confd/snapshots`, which is
+  // never empty, so the old `if (empty)` below could not fire and
+  // `--state-dir` silently did not carry them. It agrees with the
+  // shipped unit by coincidence and disagrees with every other tree.
+  // Derived from `--state-dir` unless the operator named one.
+  if (snapshot_opt->count() == 0) {
     opts.snapshot_dir = state_dir + "/snapshots";
   }
   if (no_activate) opts.activate = f::confd::NullActivator();
@@ -102,6 +130,20 @@ auto main(int argc, char** argv) -> int {
     spdlog::info("audit user={} cmd={} ok={} outcome={}", rec.user,
                  rec.wire_command, rec.ok, rec.outcome);
   };
+  // The health surface behind `apply system auto`. Registered here
+  // rather than in the framework because what is worth watching is a
+  // product fact — and it runs HERE, in the process that owns the
+  // revert timer, because a checker anywhere else cannot confirm a
+  // commit that just severed management.
+  auto health = std::make_shared<einheit::cli::confd::HealthRegistry>();
+  f::RegisterHealthProbes(health.get(),
+                          f::DefaultHealthProbeDeps(fd_socket));
+  rt_opts.health = health;
+  rt_opts.health_timeout = std::chrono::milliseconds(
+      static_cast<long long>(health_timeout_s * 1000.0));
+  rt_opts.health_interval = std::chrono::milliseconds(
+      static_cast<long long>(health_interval_s * 1000.0));
+
   einheit::cli::confd::Runtime runtime(backend, rt_opts);
 
   einheit::cli::confd::ZmqServerConfig srv_cfg;
