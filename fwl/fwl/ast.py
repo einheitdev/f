@@ -32,6 +32,12 @@ class Action(Enum):
   DROP = "drop"
   LOG = "log"
   COUNT = "count"
+  # CONVERSATIONAL_RULES.md: `remember <operand> in <table>`.
+  # Non-terminal like COUNT -- it writes a table entry and falls
+  # through. This is the only verb that mutates state the policy
+  # itself can read back on a later packet; conntrack and NAT
+  # inserts are emitted machinery, not something a rule asked for.
+  REMEMBER = "remember"
   # v0.4 Phase 6.3: `redirect to <zone>` — a terminal action that sends
   # the packet out the destination zone's interface(s) via
   # bpf_redirect_map(). The target zone is carried on Rule.redirect_zone
@@ -474,6 +480,11 @@ class Rule:
   # (None otherwise).
   nat_addr: int | None = None
   nat_port: int | None = None
+  # Set only for REMEMBER actions: what to store and where. `remember_key`
+  # is the operand whose value becomes the key; `remember_table` names the
+  # table it is written into.
+  remember_key: object | None = None
+  remember_table: str | None = None
 
 
 @dataclass(frozen=True)
@@ -686,13 +697,22 @@ class ZoneDecl:
 # different emission strategy (a hash on a scalar, not a prefix trie)
 # and are deliberately not admitted yet: an unimplemented kind that
 # parses is worse than one that does not.
-TABLE_KINDS: tuple[str, ...] = ("cidr4", "cidr6")
+TABLE_KINDS: tuple[str, ...] = ("cidr4", "cidr6", "ipv4", "ipv6")
 
 # kind -> the address family its entries and its LHS field must have.
 TABLE_KIND_FAMILY: dict[str, str] = {
   "cidr4": "ipv4",
   "cidr6": "ipv6",
+  "ipv4": "ipv4",
+  "ipv6": "ipv6",
 }
+
+# The prefix kinds are tries and match a range; the exact kinds are
+# hashes and match one address. A rule can only write the exact kinds:
+# `remember pkt.src_ip` has one address to store and no prefix length
+# to invent, and inventing /32 would silently make a learned table
+# behave differently from a fed one that meant something by its masks.
+TABLE_EXACT_KINDS: frozenset[str] = frozenset({"ipv4", "ipv6"})
 
 
 @dataclass(frozen=True)
@@ -712,8 +732,13 @@ class TableDecl:
   name: str
   kind: str
   max_entries: int
-  source: str
+  # None for a table rules write. Exactly one of `source` and `ttl_s`
+  # is set: a fed table has a file behind it, a learned table has an
+  # expiry instead, because nothing else would ever remove an entry a
+  # rule inserted and an unbounded table is a denial of service.
+  source: str | None
   span: Span
+  ttl_s: int | None = None
 
 
 @dataclass(frozen=True)

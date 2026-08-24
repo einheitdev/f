@@ -2020,8 +2020,58 @@ def _resolve_tables(program: ast.Program) -> None:
     ref.family = ast.TABLE_KIND_FAMILY[decl.kind]
     referenced.add(decl.name)
 
+  written: set[str] = set()
+  for rule, decl in _remember_targets(program, decls, aliases):
+    written.add(decl.name)
+    if decl.kind not in ast.TABLE_EXACT_KINDS:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"`remember ... in {rule.remember_table}` writes a table of "
+          f"kind '{decl.kind}', which matches prefixes. A remembered "
+          f"field is one address with no prefix length, and inventing "
+          f"one would make this table behave unlike a fed table that "
+          f"meant something by its masks. Declare it "
+          f"kind = {'ipv4' if decl.kind == 'cidr4' else 'ipv6'}"
+        ),
+        span=rule.span,
+      ))
+    if decl.ttl_s is None:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"`remember ... in {rule.remember_table}` writes a table fed "
+          f"from '{decl.source}'. A fed table is replaced wholesale by "
+          f"its source, so a remembered entry would vanish at the next "
+          f"reload. Drop 'source' and give it a 'ttl' instead"
+        ),
+        span=rule.span,
+      ))
+    want = ast.TABLE_KIND_FAMILY[decl.kind]
+    got = "ipv6" if rule.remember_key.name.endswith("6") else "ipv4"
+    if got != want:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"`remember {rule.remember_key.name} in "
+          f"{rule.remember_table}` stores an {got} address in a "
+          f"{want} table (kind = {decl.kind})"
+        ),
+        span=rule.span,
+      ))
+
   for decl in program.tables:
-    if decl.name not in referenced:
+    if decl.name in written and decl.name not in referenced:
+      program.warnings.append(FwlWarning(
+        message=(
+          f"table '{decl.name}' is remembered into but never matched "
+          f"against; every entry it collects is written and read by "
+          f"nothing, and it costs a map update per packet"
+        ),
+        span=decl.span,
+      ))
+      continue
+    if decl.name not in referenced and decl.name not in written:
       program.warnings.append(FwlWarning(
         message=(
           f"table '{decl.name}' is declared but never matched against; "
@@ -2029,6 +2079,39 @@ def _resolve_tables(program: ast.Program) -> None:
         ),
         span=decl.span,
       ))
+
+
+def _remember_targets(program, decls, aliases):
+  """Every `remember` rule paired with the table declaration it writes.
+
+  Yields (rule, decl). Raises on a target that is not a declared table,
+  with the same wording the read path uses -- a rule that writes an
+  undeclared table is the same mistake as one that reads it, and the
+  operator should not have to learn that the compiler thinks of them
+  as two different passes.
+  """
+  for zone_program in program.programs:
+    for rule in zone_program.rules:
+      if rule.action != ast.Action.REMEMBER:
+        continue
+      target = aliases.get(rule.remember_table, rule.remember_table)
+      decl = decls.get(target)
+      if decl is None:
+        known = sorted(set(decls) | set(aliases))
+        hint = (
+          f" (declared tables: {', '.join(known)})" if known
+          else " (this unit declares no tables)"
+        )
+        raise FwlException(FwlError(
+          category="semantic",
+          message=(
+            f"unknown table '{rule.remember_table}'{hint}. Declare it "
+            f"with a `table {rule.remember_table} {{ kind = ...  "
+            f"max = ...  ttl = ... }}` block"
+          ),
+          span=rule.span,
+        ))
+      yield rule, decl
 
 
 def _check_table_family(

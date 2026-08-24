@@ -141,7 +141,17 @@ default_rule  : "default" terminal_action
 action        : terminal_action | nonterminal_action | redirect_action | nat_action
 
 terminal_action    : ALLOW | DROP
-nonterminal_action : log_action | COUNT IDENTIFIER
+nonterminal_action : log_action | COUNT IDENTIFIER | remember_action
+
+// CONVERSATIONAL_RULES.md: `remember <operand> in <table>` — the
+// one construct by which a rule writes state a later packet can
+// read. Non-terminal, like `count`: it records and falls through,
+// because a rule that remembers something almost always wants to
+// go on and decide the packet on other grounds.
+// The key is a packet field, not a literal: `remember 10.0.0.1 in t`
+// would be a constant and is rejected by the grammar rather than by
+// the analyzer, because there is no reading of it that is useful.
+remember_action    : REMEMBER value_field "in" IDENTIFIER
 // v0.4 § 6.3: `redirect to <zone>` — terminal, but kept off
 // terminal_action so `default redirect to <zone>` stays a syntax error
 // (default admits only allow/drop).
@@ -312,6 +322,7 @@ ALLOW.10         : /allow(?![a-z0-9_])/
 DROP.10          : /drop(?![a-z0-9_])/
 LOG.10           : /log(?![a-z0-9_])/
 COUNT.10         : /count(?![a-z0-9_])/
+REMEMBER.10      : /remember(?![a-z0-9_])/
 GEOIP.10         : /geoip(?![a-z0-9_])/
 DEF.10           : /def(?![a-z0-9_])/
 // v0.4 § 6.1-6.3 keywords. Reserved words (negative-lookahead so
