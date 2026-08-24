@@ -248,6 +248,8 @@ TEST_F(TableSpecTest, ParsesTheDeclarationTheCompilerShips) {
       "kind": "cidr4",
       "max": 100000,
       "source": "/var/lib/f/feeds/corp.txt",
+      "ttl": null,
+      "lifetime": "external",
       "referenced": true
     },
     "v6_blocklist": {
@@ -256,6 +258,8 @@ TEST_F(TableSpecTest, ParsesTheDeclarationTheCompilerShips) {
       "kind": "cidr6",
       "max": 100,
       "source": "/var/lib/f/feeds/corp6.txt",
+      "ttl": null,
+      "lifetime": "external",
       "referenced": true
     }
   }

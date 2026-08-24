@@ -121,6 +121,24 @@ class MapLifetime(enum.Enum):
   There is no default, for the same reason MapScope has none: a map
   whose lifetime nobody declared would be adopted by whatever the
   daemon's fallback happens to be, and being wrong that way is silent.
+  LEARNED — key space declared by the policy, contents written by the
+    DATAPATH. Neither of the three above fits and calling it EXTERNAL
+    would break the one argument that makes EXTERNAL safe: a fed table
+    is reconciled against its file at every load, so an id that shifted
+    between compilations can re-use a map object but cannot carry one
+    table's entries into another's -- the diff overwrites the
+    difference. A learned table has no file. Nothing would correct a
+    mis-adoption, and one policy's remembered addresses would silently
+    become another's.
+
+    So these are adopted BY NAME through the manifest's id -> name
+    registry, never by id, and only when the incoming declaration
+    matches in kind and capacity. A learned table that cannot be
+    matched that way is discarded rather than guessed at: losing a
+    baseline costs a relearn, and adopting the wrong one enforces a
+    policy nobody wrote.
+
+
   Discarding is the safe direction — at worst it costs state that could
   have been kept — so a new map that nobody thought about must land in
   POLICY, which is what `_MapKind` requiring the field guarantees.
@@ -128,6 +146,7 @@ class MapLifetime(enum.Enum):
   POLICY = "policy"
   FLOW = "flow"
   EXTERNAL = "external"
+  LEARNED = "learned"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -395,6 +414,26 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
       "answer for a country the new call site never asked about"
     ),
     private_name=r"fwl_geoip_{zone}_\1",
+  ),
+  _MapKind(
+    r"fwl_lrn_(\d+)", MapScope.SHARED,
+    "one LRU hash per WRITTEN `table` -- a table a rule remembers "
+    "into rather than one loaded from a file. Named apart from "
+    "`fwl_tbl_` so the distinction is visible in `bpftool map list` "
+    "and not only in a manifest, because the two have different "
+    "adoption rules and a reader who cannot tell them apart will "
+    "eventually apply the wrong one",
+    lifetime=MapLifetime.LEARNED,
+    lifetime_why=(
+      "the key space is declared by the policy but the contents were "
+      "written by the datapath, so there is no file to reconcile "
+      "against and nothing to correct a mis-adoption. A seven-day "
+      "baseline is exactly the state a policy edit must not discard, "
+      "and equally exactly the state that must not be handed to a "
+      "different table because an id moved -- so `fd` adopts these by "
+      "NAME through the manifest registry, matching kind and "
+      "capacity, and discards what it cannot match"
+    ),
   ),
   _MapKind(
     r"fwl_tbl_(\d+)", MapScope.SHARED,
@@ -668,6 +707,15 @@ class MapNames:
     zones matching `pkt.src_ip in badhosts` mean one set.
     """
     return self.qualified(f"fwl_tbl_{table_id}")
+
+  def learned_table(self, table_id: int) -> str:
+    """The map for a table rules write (CONVERSATIONAL_RULES.md).
+
+    A separate prefix from `table()` because the two are adopted
+    differently across a reload and the kernel object should say which
+    it is.
+    """
+    return self.qualified(f"fwl_lrn_{table_id}")
 
   def rate_limit(self, mod: ast.RateLimit, rule_idx: int) -> str:
     """The bucket map for a rate_limit rule (v0.4 § 6.7)."""
@@ -3739,10 +3787,15 @@ def _emit_table_maps_and_helpers(
         f"table reference '{ref.name}' reached the emitter unresolved; "
         f"the analyzer should have bound it or refused the program"
       )
-    trie = names.table(ref.table_id)
     if decl.kind in ("ipv4", "ipv6"):
-      blocks.append(_emit_exact_table(trie, ref, decl, pinned_shared))
+      # A written table gets its own map name, so what `bpftool map
+      # list` shows says which adoption rule applies to it.
+      learned = names.learned_table(ref.table_id)
+      blocks.append(
+        _emit_exact_table(learned, ref, decl, pinned_shared)
+      )
       continue
+    trie = names.table(ref.table_id)
     if decl.kind == "cidr4":
       key_struct = f"""\
 struct {trie}_key {{

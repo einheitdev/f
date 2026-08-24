@@ -129,6 +129,22 @@ class TestOmission:
     # Single-object emission is used because it leaves the base names
     # in place, which is what the registry is keyed on.
     sources = [
+      # A table rules WRITE emits `fwl_lrn_<id>`, a different registry
+      # row from the fed `fwl_tbl_<id>` because the two are adopted
+      # differently across a reload.
+      emitter.emit(_analyze(
+        'table learned {\n'
+        '  kind = ipv4\n'
+        '  max = 4096\n'
+        '  ttl = 60\n'
+        '}\n'
+        + ZL
+        + "@xdp(a)\n"
+          "remember pkt.src_ip in learned\n"
+          "drop if pkt.dst_ip in learned\n"
+          "@xdp(b)\n"
+          "allow\n"
+      )),
       emitter.emit(_analyze(
         'table blocked {\n'
         '  kind = cidr4\n'
