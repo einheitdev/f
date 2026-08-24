@@ -339,7 +339,7 @@ def _manifest_tables(program: ast.Program) -> dict:
     # that was about to carry traffic.
     learned = decl.ttl_s is not None
     names = emitter.MapNames()
-    map_name = (names.learned_table(ids[decl.name]) if learned
+    map_name = (names.learned_table(decl.name) if learned
                 else names.table(ids[decl.name]))
     tables[decl.name] = {
       "id": ids[decl.name],

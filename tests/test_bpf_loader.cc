@@ -245,7 +245,7 @@ TEST_F(TableSpecTest, ParsesATableTheRulesWrite) {
   "tables": {
     "seen": {
       "id": 0,
-      "map": "fwl_lrn_0",
+      "map": "fwl_lrn_7208794",
       "kind": "ipv4",
       "max": 1000,
       "source": null,
@@ -261,7 +261,7 @@ TEST_F(TableSpecTest, ParsesATableTheRulesWrite) {
   const TableSpec& s = specs->front();
   EXPECT_TRUE(s.learned);
   EXPECT_EQ(s.ttl_s, 60u);
-  EXPECT_EQ(s.map_name, "fwl_lrn_0");
+  EXPECT_EQ(s.map_name, "fwl_lrn_7208794");
   EXPECT_FALSE(s.v6);
   // No feed, so nothing should have been read into `source`.
   EXPECT_TRUE(s.source.empty());
@@ -274,7 +274,7 @@ TEST_F(TableSpecTest, AWrittenTableWithoutATtlIsRefused) {
   "tables": {
     "seen": {
       "id": 0,
-      "map": "fwl_lrn_0",
+      "map": "fwl_lrn_7208794",
       "kind": "ipv4",
       "max": 1000,
       "source": null,
@@ -294,7 +294,7 @@ TEST_F(TableSpecTest, AWrittenIpv6TableIsBothV6AndLearned) {
   "tables": {
     "seen6": {
       "id": 2,
-      "map": "fwl_lrn_2",
+      "map": "fwl_lrn_a1b2c3d",
       "kind": "ipv6",
       "max": 500,
       "source": null,

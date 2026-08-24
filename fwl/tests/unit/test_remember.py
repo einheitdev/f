@@ -241,3 +241,67 @@ def test_an_empty_table_dict_is_not_replaced_by_a_throwaway():
   table_data: dict = {}
   _shot(program.programs[0], table_data, "10.0.0.1", "10.0.0.9")
   assert table_data == {"seen": ["10.0.0.1"]}
+
+
+def test_the_map_name_follows_the_table_name_not_the_id():
+  """Declaration order must not change which map a table gets.
+
+  A fed table can be adopted under an id that moved because `fd`
+  reconciles it against its file and the diff corrects any mismatch.
+  A learned table has no file, so an id that moved would hand one
+  table's remembered addresses to another and nothing would notice.
+  """
+  first = parser.parse(
+    "table alpha {\n  kind = ipv4\n  max = 10\n  ttl = 60\n}\n"
+    "table beta {\n  kind = ipv4\n  max = 10\n  ttl = 60\n}\n"
+    "@xdp(eth0)\n"
+    "remember pkt.src_ip in beta\n"
+    "drop if pkt.dst_ip in beta\n"
+    "default allow\n"
+  )
+  second = parser.parse(
+    "table beta {\n  kind = ipv4\n  max = 10\n  ttl = 60\n}\n"
+    "table alpha {\n  kind = ipv4\n  max = 10\n  ttl = 60\n}\n"
+    "@xdp(eth0)\n"
+    "remember pkt.src_ip in beta\n"
+    "drop if pkt.dst_ip in beta\n"
+    "default allow\n"
+  )
+  for program in (first, second):
+    analyzer.analyze(program)
+  names = emitter.MapNames()
+  # beta is id 1 in the first unit and id 0 in the second.
+  assert analyzer.table_map_id(first)["beta"] == 1
+  assert analyzer.table_map_id(second)["beta"] == 0
+  # Its map is the same either way.
+  assert (names.learned_table("beta")
+          == names.learned_table("beta"))
+  assert emitter.table_map_names(first) == emitter.table_map_names(
+    second
+  )
+
+
+def test_two_tables_hashing_to_one_map_are_refused():
+  """A real collision, not a contrived one.
+
+  sha256('t7837') and sha256('t9129') share their first seven hex
+  characters. Sharing a map would make each table enforce what the
+  other remembered, so the compiler refuses rather than leaving it to
+  be discovered on a running box.
+  """
+  program = parser.parse(
+    "table t7837 {\n  kind = ipv4\n  max = 10\n  ttl = 60\n}\n"
+    "table t9129 {\n  kind = ipv4\n  max = 10\n  ttl = 60\n}\n"
+    "@xdp(eth0)\n"
+    "remember pkt.src_ip in t7837\n"
+    "remember pkt.dst_ip in t9129\n"
+    "drop if pkt.dst_ip in t7837\n"
+    "drop if pkt.src_ip in t9129\n"
+    "default allow\n"
+  )
+  analyzer.analyze(program)
+  with pytest.raises(FwlException) as excinfo:
+    emitter.emit(program)
+  message = str(excinfo.value)
+  assert "both hash to the kernel map" in message
+  assert "Rename one of them" in message

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+import hashlib
 import re
 
 from . import analyzer
@@ -416,10 +417,14 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     private_name=r"fwl_geoip_{zone}_\1",
   ),
   _MapKind(
-    r"fwl_lrn_(\d+)", MapScope.SHARED,
+    r"fwl_lrn_([0-9a-f]{7})", MapScope.SHARED,
     "one LRU hash per WRITTEN `table` -- a table a rule remembers "
-    "into rather than one loaded from a file. Named apart from "
-    "`fwl_tbl_` so the distinction is visible in `bpftool map list` "
+    "into rather than one loaded from a file. The suffix is a digest "
+    "of the table's NAME, not its allocated id: a learned table has "
+    "no file to be reconciled against, so an id that moved between "
+    "compilations would hand one table's entries to another. Named "
+    "apart from `fwl_tbl_` so the distinction is visible in "
+    "`bpftool map list` "
     "and not only in a manifest, because the two have different "
     "adoption rules and a reader who cannot tell them apart will "
     "eventually apply the wrong one",
@@ -560,6 +565,31 @@ def persistent_map_names(
   return tuple(names)
 
 
+def check_learned_name_collisions(program: "ast.Program") -> None:
+  """Refuse two learned tables whose map names would collide.
+
+  The suffix is seven hex characters of a digest, so a collision is
+  vanishingly unlikely and catastrophic if it happens: two tables
+  would share one kernel map, and each would enforce entries the other
+  remembered. The compiler knows every table name, so this is decided
+  once at compile time and can never surprise a running box.
+  """
+  seen: dict[str, str] = {}
+  names = MapNames()
+  for decl in getattr(program, "tables", ()):
+    if decl.ttl_s is None:
+      continue
+    map_name = names.learned_table(decl.name)
+    clash = seen.get(map_name)
+    if clash is not None:
+      raise _codegen_error(
+        f"tables '{clash}' and '{decl.name}' both hash to the kernel "
+        f"map '{map_name}'. They would share one map and each would "
+        f"enforce what the other remembered. Rename one of them"
+      )
+    seen[map_name] = decl.name
+
+
 def table_map_names(program: "ast.Program") -> list[str]:
   """The `fwl_tbl_<id>` name of every table this unit REFERENCES.
 
@@ -580,7 +610,7 @@ def table_map_names(program: "ast.Program") -> list[str]:
     # looking for a pin that cannot exist.
     decl = decls.get(ref.resolved)
     if decl is not None and decl.ttl_s is not None:
-      name = names.learned_table(ids[ref.resolved])
+      name = names.learned_table(decl.name)
     else:
       name = names.table(ids[ref.resolved])
     if name not in seen:
@@ -717,14 +747,30 @@ class MapNames:
     """
     return self.qualified(f"fwl_tbl_{table_id}")
 
-  def learned_table(self, table_id: int) -> str:
+  def learned_table(self, table_name: str) -> str:
     """The map for a table rules write (CONVERSATIONAL_RULES.md).
 
-    A separate prefix from `table()` because the two are adopted
-    differently across a reload and the kernel object should say which
-    it is.
+    Named from the table's OWN NAME rather than its allocated id, and
+    that is the whole point. A fed table may safely be adopted under
+    an id that moved between compilations because `fd` reconciles it
+    against its file and the diff corrects any mismatch. A learned
+    table has no file, so an id that moved would hand one table's
+    remembered addresses to another and nothing would notice.
+
+    A digest of the name removes the hazard instead of checking for
+    it: identity is intrinsic to the map name, so the same table keeps
+    its map across compilations regardless of declaration order, and
+    two differently-named tables can never share one. Seven hex
+    characters after `fwl_lrn_` is the most BPF_OBJ_NAME_LEN allows,
+    and the emitter refuses a collision at compile time rather than
+    leaving one to be discovered as a policy enforcing entries it
+    never learned.
+
+    The manifest still carries the literal name, so `fd` compares a
+    string against a string and re-derives nothing.
     """
-    return self.qualified(f"fwl_lrn_{table_id}")
+    digest = hashlib.sha256(table_name.encode()).hexdigest()[:7]
+    return self.qualified(f"fwl_lrn_{digest}")
 
   def rate_limit(self, mod: ast.RateLimit, rule_idx: int) -> str:
     """The bucket map for a rate_limit rule (v0.4 § 6.7)."""
@@ -3799,7 +3845,7 @@ def _emit_table_maps_and_helpers(
     if decl.kind in ("ipv4", "ipv6"):
       # A written table gets its own map name, so what `bpftool map
       # list` shows says which adoption rule applies to it.
-      learned = names.learned_table(ref.table_id)
+      learned = names.learned_table(decl.name)
       blocks.append(
         _emit_exact_table(learned, ref, decl, pinned_shared)
       )
@@ -4206,6 +4252,7 @@ def emit(program: ast.Program, *, split: bool | None = None) -> str:
   behavior.
   """
   _check_zone_ids(program)
+  check_learned_name_collisions(program)
   return _emit_zone_source(
     program.programs[0], pinned_shared=False, helpers=program.helpers,
     split=split, tables=table_decls_by_name(program),
@@ -4775,6 +4822,7 @@ def emit_bundle(program: ast.Program) -> dict[str, str]:
   ambiguous again.
   """
   _check_zone_ids(program)
+  check_learned_name_collisions(program)
   # When any zone uses NAT, every zone program emits the shared NAT map
   # + de-NAT pass so return traffic is un-translated on whichever zone
   # it lands (the egress zone installs the reply mapping; the ingress
