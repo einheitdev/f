@@ -569,11 +569,20 @@ def table_map_names(program: "ast.Program") -> list[str]:
   that cannot exist.
   """
   ids = analyzer.table_map_id(program)
+  decls = {d.name: d for d in program.tables}
   names = MapNames()
   out: list[str] = []
   seen: set[str] = set()
   for ref in analyzer.table_refs(program):
-    name = names.table(ids[ref.resolved])
+    # A written table's map is `fwl_lrn_<id>`, not `fwl_tbl_<id>`.
+    # Deriving the name from the id alone here would put a name in the
+    # manifest that no object declares, and `fd` would spend the load
+    # looking for a pin that cannot exist.
+    decl = decls.get(ref.resolved)
+    if decl is not None and decl.ttl_s is not None:
+      name = names.learned_table(ids[ref.resolved])
+    else:
+      name = names.table(ids[ref.resolved])
     if name not in seen:
       seen.add(name)
       out.append(name)

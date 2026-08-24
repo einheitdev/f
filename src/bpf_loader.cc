@@ -320,12 +320,18 @@ auto ParseTableSpecs(std::string_view bundle_dir)
     spec.map_name = row["map"].get<std::string>();
     spec.id = row.value("id", 0u);
     std::string kind = row.value("kind", std::string("cidr4"));
-    if (kind != "cidr4" && kind != "cidr6") {
+    // cidr4/cidr6 are prefix tries fed from a file. ipv4/ipv6 are
+    // exact hashes the datapath writes. The two differ in map type,
+    // in whether a feed exists, and in whether the contents may be
+    // adopted across a reload, so the kind is not cosmetic.
+    if (kind != "cidr4" && kind != "cidr6" && kind != "ipv4" &&
+        kind != "ipv6") {
       return MakeError(BpfError::kLoadFailed,
           std::format("manifest table '{}' has unknown kind '{}'",
                       name, kind));
     }
-    spec.v6 = kind == "cidr6";
+    spec.v6 = kind == "cidr6" || kind == "ipv6";
+    spec.learned = kind == "ipv4" || kind == "ipv6";
     if (!row.contains("max") || !row["max"].is_number_unsigned()) {
       // Capacity is what makes "refuse rather than truncate"
       // enforceable. Guessing one would silently reinstate the
@@ -335,6 +341,24 @@ auto ParseTableSpecs(std::string_view bundle_dir)
                       name));
     }
     spec.max_entries = row["max"].get<uint32_t>();
+    if (spec.learned) {
+      // No feed to name, and a ttl instead. The ttl is enforced by the
+      // datapath on read; the daemon carries it so `show` can say how
+      // long an entry lives without re-reading the policy, and so a
+      // reload can refuse to adopt a map whose ttl changed -- entries
+      // inserted under a 60s rule mean something different under 7d.
+      if (!row.contains("ttl") || !row["ttl"].is_number_unsigned() ||
+          row["ttl"].get<uint32_t>() == 0) {
+        return MakeError(BpfError::kLoadFailed,
+            std::format("manifest table '{}' is written by rules but "
+                        "declares no ttl; entries would never expire "
+                        "and the map would fill with history nobody "
+                        "asked to keep", name));
+      }
+      spec.ttl_s = row["ttl"].get<uint32_t>();
+      specs.push_back(spec);
+      continue;
+    }
     if (!row.contains("source") || !row["source"].is_string() ||
         row["source"].get<std::string>().empty()) {
       return MakeError(BpfError::kLoadFailed,
@@ -1152,6 +1176,16 @@ auto LoadZoneBundle(std::string_view bundle_dir,
     if (!spec.referenced) {
       spdlog::info("table '{}' is declared but no rule matches "
                    "against it; nothing to fill", spec.name);
+      continue;
+    }
+    if (spec.learned) {
+      // Nothing to read and nothing to reconcile: the contents were
+      // written by the datapath. Filling it from a file would be the
+      // opposite of what it is for, and leaving it out of
+      // `table_entries` is what stops the fed-table path touching it.
+      spdlog::info("table '{}' ({}): written by rules, ttl {}s -- "
+                   "no feed to load", spec.name, spec.map_name,
+                   spec.ttl_s);
       continue;
     }
     auto entries = ReadTableFeed(spec);

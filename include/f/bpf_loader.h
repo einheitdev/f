@@ -541,6 +541,14 @@ struct TableSpec {
   /// Whether any rule matches against it. A declared-but-unmatched
   /// table has no map in any object, so there is nothing to fill.
   bool referenced = true;
+  /// Written by the datapath (`remember ... in <table>`) rather than
+  /// loaded from a file. There is no feed to reconcile against, so
+  /// every rule that makes a fed table safe to adopt across a reload
+  /// stops applying: see MapLifetime.LEARNED in the emitter.
+  bool learned = false;
+  /// Seconds an entry stays live, enforced on READ by the datapath
+  /// against a stored insertion timestamp. Zero for a fed table.
+  uint32_t ttl_s = 0;
 };
 
 /// Parse the `tables` block of `<bundle_dir>/manifest.json`.

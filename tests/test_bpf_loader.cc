@@ -236,6 +236,82 @@ TEST_F(TableSpecTest, AbsentTablesBlockYieldsNoTables) {
   EXPECT_TRUE(specs->empty());
 }
 
+TEST_F(TableSpecTest, ParsesATableTheRulesWrite) {
+  // `remember ... in <table>` needs no feed and carries a ttl instead.
+  // Requiring a source here is what refused these before the daemon
+  // knew about them, and it refused them at load time on a box that
+  // was about to carry traffic.
+  WriteManifest(R"({
+  "tables": {
+    "seen": {
+      "id": 0,
+      "map": "fwl_lrn_0",
+      "kind": "ipv4",
+      "max": 1000,
+      "source": null,
+      "ttl": 60,
+      "lifetime": "learned",
+      "referenced": true
+    }
+  }
+})");
+  auto specs = ParseTableSpecs(scratch_.string());
+  ASSERT_TRUE(specs.has_value()) << specs.error().message;
+  ASSERT_EQ(specs->size(), 1u);
+  const TableSpec& s = specs->front();
+  EXPECT_TRUE(s.learned);
+  EXPECT_EQ(s.ttl_s, 60u);
+  EXPECT_EQ(s.map_name, "fwl_lrn_0");
+  EXPECT_FALSE(s.v6);
+  // No feed, so nothing should have been read into `source`.
+  EXPECT_TRUE(s.source.empty());
+}
+
+TEST_F(TableSpecTest, AWrittenTableWithoutATtlIsRefused) {
+  // Entries would never expire and the map would fill with history
+  // nobody asked to keep.
+  WriteManifest(R"({
+  "tables": {
+    "seen": {
+      "id": 0,
+      "map": "fwl_lrn_0",
+      "kind": "ipv4",
+      "max": 1000,
+      "source": null,
+      "referenced": true
+    }
+  }
+})");
+  auto specs = ParseTableSpecs(scratch_.string());
+  ASSERT_FALSE(specs.has_value());
+  EXPECT_NE(specs.error().message.find("declares no ttl"),
+            std::string::npos)
+      << specs.error().message;
+}
+
+TEST_F(TableSpecTest, AWrittenIpv6TableIsBothV6AndLearned) {
+  WriteManifest(R"({
+  "tables": {
+    "seen6": {
+      "id": 2,
+      "map": "fwl_lrn_2",
+      "kind": "ipv6",
+      "max": 500,
+      "source": null,
+      "ttl": 604800,
+      "lifetime": "learned",
+      "referenced": true
+    }
+  }
+})");
+  auto specs = ParseTableSpecs(scratch_.string());
+  ASSERT_TRUE(specs.has_value()) << specs.error().message;
+  ASSERT_EQ(specs->size(), 1u);
+  EXPECT_TRUE(specs->front().v6);
+  EXPECT_TRUE(specs->front().learned);
+  EXPECT_EQ(specs->front().ttl_s, 604800u);
+}
+
 TEST_F(TableSpecTest, ParsesTheDeclarationTheCompilerShips) {
   // Copied from `fwl compile --bundle` output. The bundle carries the
   // declaration and NOT a single prefix: the file lives on the
