@@ -591,6 +591,8 @@ def evaluate_full(
         )
       ctx.nat_fired = True
       _track_source_nat(rule.action, ctx, _before_src)
+    if rule.action == ast.Action.REMEMBER:
+      _remember(rule, packet, ctx)
     if rule.action == ast.Action.COUNT and rule.counter_name:
       counters[rule.counter_name] = (
         counters.get(rule.counter_name, 0) + 1
@@ -1440,7 +1442,12 @@ class _Ctx:
     # what the bundle's payload holds for `fwl_tbl_<id>`. Keyed by the
     # resolved name rather than the id, because a .pkt names tables the
     # way the policy does and the id is a kernel detail.
-    self.table_data = table_data or {}
+    # `or {}` would substitute a throwaway for an EMPTY dict, which
+    # was harmless while tables were read-only and silently discards
+    # writes now that `remember` exists: a caller passing {} to watch
+    # what a policy learns would see nothing and conclude the policy
+    # learned nothing.
+    self.table_data = {} if table_data is None else table_data
     # Tier 2 rate_limit() bucket state and the counter dict its
     # overflow slot ticks. Set by evaluate_full before any statement
     # runs; empty defaults keep a directly-constructed _Ctx usable.
@@ -1991,6 +1998,40 @@ def _ip6_in_set(ip_value: int, operand: ast.Operand, ctx: "_Ctx") -> bool:
   raise TypeError(
     f"unexpected operand for ipv6 in: {type(operand).__name__}"
   )
+
+
+def _remember(rule, packet: dict[str, Any], ctx: "_Ctx") -> None:
+  """Insert a remembered address into the table this oracle can see.
+
+  The entry is stored as a bare address, which `_resolve_table` reads
+  as a /32 or /128 -- so the exact kinds need no second lookup path
+  and cannot drift from the prefix one.
+
+  TTL IS NOT MODELLED. This interpreter has no clock, and inventing
+  one would make the oracle disagree with the BPF program for reasons
+  that are not the policy's semantics. An entry here is live for the
+  rest of the scenario, so a differential case that turns on EXPIRY
+  cannot be written against this oracle and has to be a timed test on
+  hardware. Cases that turn on presence or absence are unaffected,
+  which is every case the corpus currently needs.
+  """
+  name = rule.remember_table.resolved
+  value = _packet_value(rule.remember_key.name, packet)
+  if value is None:
+    return
+  if rule.remember_table.family == "ipv6":
+    entry = str(ipaddress.IPv6Address(_ipv6_to_int(value)))
+  else:
+    entry = _int_to_ipv4(_ipv4_to_int(value))
+  entries = list(ctx.table_data.get(name, ()))
+  if entry in entries:
+    return
+  entries.append(entry)
+  ctx.table_data[name] = entries
+  # The resolution cache is keyed per table and per width and would
+  # otherwise answer from the set as it stood before this insert.
+  for width in (32, 128):
+    ctx._resolved.pop(("tbl", name, width), None)
 
 
 def _resolve_table(

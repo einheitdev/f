@@ -19,7 +19,7 @@ import subprocess
 
 import pytest
 
-from fwl import analyzer, ast, emitter, parser
+from fwl import analyzer, ast, emitter, interpreter, parser
 from fwl.errors import FwlException
 
 
@@ -190,3 +190,54 @@ def test_the_generated_c_compiles(tmp_path):
     capture_output=True, text=True,
   )
   assert result.returncode == 0, result.stderr
+
+
+def _shot(zone_program, table_data, src_ip, dst_ip):
+  packet = {"src_ip": src_ip, "dst_ip": dst_ip, "proto": 17,
+            "src_port": 1234, "dst_port": 53}
+  return interpreter.evaluate(
+    zone_program, packet, {}, {}, None, None, table_data
+  )
+
+
+def test_the_oracle_carries_what_one_packet_learned_to_the_next():
+  """The whole point of the primitive, in the oracle that checks it.
+
+  Packet 2 is dropped only because packet 1's source was remembered
+  and happens to be packet 2's destination. No single-packet oracle
+  can express that, which is why this is the case worth pinning.
+  """
+  program = _analyzed()
+  zone_program = program.programs[0]
+  table_data: dict = {}
+
+  first = _shot(zone_program, table_data, "10.0.0.1", "10.0.0.9")
+  second = _shot(zone_program, table_data, "10.0.0.2", "10.0.0.1")
+  third = _shot(zone_program, table_data, "10.0.0.3", "10.0.0.9")
+
+  assert first is interpreter.XdpAction.PASS
+  assert second is interpreter.XdpAction.DROP
+  assert third is interpreter.XdpAction.PASS
+  assert table_data["seen"] == ["10.0.0.1", "10.0.0.2", "10.0.0.3"]
+
+
+def test_remembering_the_same_address_twice_does_not_duplicate():
+  program = _analyzed()
+  zone_program = program.programs[0]
+  table_data: dict = {}
+  _shot(zone_program, table_data, "10.0.0.1", "10.0.0.9")
+  _shot(zone_program, table_data, "10.0.0.1", "10.0.0.9")
+  assert table_data["seen"] == ["10.0.0.1"]
+
+
+def test_an_empty_table_dict_is_not_replaced_by_a_throwaway():
+  """`or {}` treated an empty dict as absent.
+
+  Harmless while tables were read-only. Now it would discard every
+  write, so a caller passing {} to watch what a policy learns would
+  see nothing and conclude the policy learned nothing.
+  """
+  program = _analyzed()
+  table_data: dict = {}
+  _shot(program.programs[0], table_data, "10.0.0.1", "10.0.0.9")
+  assert table_data == {"seen": ["10.0.0.1"]}
