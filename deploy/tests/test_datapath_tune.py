@@ -133,14 +133,15 @@ def test_it_waits_for_a_queue_map_that_arrives_late(monkeypatch):
 
   monkeypatch.setattr(tune, "queue_cpu_map", late)
   monkeypatch.setattr(tune.time, "sleep", lambda _s: None)
-  got = tune.wait_for_queue_map("eth0", 8, seconds=5)
+  name, got = tune.wait_for_queue_map("eth0", 8, seconds=5)
   assert got == RK3588_QUEUES
+  assert name == "eth0"
   assert calls["n"] > 2
 
 def test_waiting_gives_up_rather_than_hanging(monkeypatch):
   monkeypatch.setattr(tune, "queue_cpu_map", lambda iface: {})
   monkeypatch.setattr(tune.time, "sleep", lambda _s: None)
-  assert tune.wait_for_queue_map("eth0", 8, seconds=0) == {}
+  assert tune.wait_for_queue_map("eth0", 8, seconds=0) == ("eth0", {})
 
 def test_skips_a_machine_whose_cores_are_all_the_same_speed(monkeypatch):
   """There is nothing to weight toward on a uniform CPU."""
@@ -535,3 +536,98 @@ def test_unreadable_swap_is_silent_rather_than_wrong():
   report = tune.Report()
   tune.check_swap(report, total=-1)
   assert not report.failed and not report.already
+
+def _pci_net(tmp_path, monkeypatch, name):
+  """A fake /sys/class/net with one interface behind a PCI device.
+
+  Args:
+    tmp_path: pytest temporary directory.
+    monkeypatch: pytest monkeypatch fixture.
+    name: Interface name to create.
+
+  Returns:
+    (NET_ROOT path, PCI device path).
+  """
+  root = tmp_path / "net"
+  pci = tmp_path / "pci" / "0000:01:00.0"
+  pci.mkdir(parents=True)
+  entry = root / name
+  entry.mkdir(parents=True)
+  (entry / "device").symlink_to(pci)
+  monkeypatch.setattr(tune, "NET_ROOT", root)
+  return root, pci
+
+class _Clock:
+  """A time source that also renames the interface on the first sleep."""
+
+  def __init__(self, root, old, new):
+    self.t = 0.0
+    self.root = root
+    self.old = old
+    self.new = new
+
+  def monotonic(self):
+    return self.t
+
+  def sleep(self, seconds):
+    self.t += seconds
+    if (self.root / self.old).exists():
+      (self.root / self.old).rename(self.root / self.new)
+
+def test_wait_follows_a_udev_rename(tmp_path, monkeypatch):
+  """The rename is the failure, not the timeout.
+
+  On a cold boot the mlx5 ports are still called `eth0` when this unit
+  runs. A wait keyed on that name polls a path udev has already
+  removed, so it can only run to its deadline and report that it could
+  not tell which CPU serves which queue -- which is exactly what the
+  rig did, and it then ran a day at three quarters of its capability.
+  """
+  root, _ = _pci_net(tmp_path, monkeypatch, "eth0")
+  maps = {"enp1s0f0np0": {0: 4, 1: 5}}
+  monkeypatch.setattr(tune, "queue_cpu_map", lambda i: maps.get(i, {}))
+  monkeypatch.setattr(tune, "time",
+                      _Clock(root, "eth0", "enp1s0f0np0"))
+
+  name, qmap = tune.wait_for_queue_map("eth0", 2, 30)
+
+  assert name == "enp1s0f0np0"
+  assert qmap == {0: 4, 1: 5}
+
+def test_wait_keeps_the_name_when_nothing_is_renamed(tmp_path,
+                                                     monkeypatch):
+  """The common case must not pay for the rare one."""
+  root, _ = _pci_net(tmp_path, monkeypatch, "enp1s0f0np0")
+  monkeypatch.setattr(tune, "queue_cpu_map",
+                      lambda i: {0: 4, 1: 5} if i == "enp1s0f0np0"
+                      else {})
+  monkeypatch.setattr(tune, "time",
+                      _Clock(root, "nothing", "nowhere"))
+
+  name, qmap = tune.wait_for_queue_map("enp1s0f0np0", 2, 30)
+
+  assert name == "enp1s0f0np0"
+  assert qmap == {0: 4, 1: 5}
+
+def test_wait_gives_up_rather_than_guessing(tmp_path, monkeypatch):
+  """A map that never appears must stay incomplete, not be invented."""
+  root, _ = _pci_net(tmp_path, monkeypatch, "eth0")
+  monkeypatch.setattr(tune, "queue_cpu_map", lambda i: {0: 4})
+  monkeypatch.setattr(tune, "time",
+                      _Clock(root, "eth0", "enp1s0f0np0"))
+
+  name, qmap = tune.wait_for_queue_map("eth0", 2, 5)
+
+  assert qmap == {0: 4}
+  assert 1 not in qmap
+  assert name == "enp1s0f0np0"
+
+def test_name_for_device_falls_back_when_the_device_is_gone(
+    tmp_path, monkeypatch):
+  """A vanished device must not resolve to some other interface."""
+  root, pci = _pci_net(tmp_path, monkeypatch, "eth0")
+  other = tmp_path / "pci" / "0000:02:00.0"
+  other.mkdir(parents=True)
+
+  assert tune.name_for_device(pci, "eth0") == "eth0"
+  assert tune.name_for_device(other, "eth0") == "eth0"

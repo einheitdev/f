@@ -520,8 +520,31 @@ def apply_boot(want, dry_run=False):
         f"({IOMMU_MODES[want]['why']})")
   return 0
 
+def stable_device(iface):
+  """The interface's PCI device path, which survives a udev rename."""
+  try:
+    return (NET_ROOT / iface / "device").resolve()
+  except OSError:
+    return None
+
+def name_for_device(device, fallback):
+  """Whatever this device is called now, or `fallback` if not found."""
+  try:
+    entries = list(NET_ROOT.iterdir())
+  except OSError:
+    return fallback
+  for entry in entries:
+    try:
+      if (entry / "device").resolve() == device:
+        return entry.name
+    except OSError:
+      continue
+  return fallback
+
 def wait_for_queue_map(iface, rings, seconds):
-  """Wait for the driver to publish a queue-to-CPU map, or give up.
+  """Wait for a queue-to-CPU map; return (current name, map).
+
+  The name is returned because it can change while waiting.
 
   This unit runs early -- before fd, which runs before network.target
   -- and on a cold boot that is early enough to lose a race twice
@@ -538,13 +561,21 @@ def wait_for_queue_map(iface, rings, seconds):
   the honest version, and it costs nothing where the map already
   exists.
   """
+  device = stable_device(iface)
   deadline = time.monotonic() + seconds
   while True:
+    # udev renames interfaces out from under this unit on a cold boot.
+    # Polling the old name then polls a path that no longer exists,
+    # so the wait always runs to its deadline and always fails --
+    # which is what happened on the rig, under the name `eth0`. The
+    # PCI device is the thing that does not move.
+    if device is not None and not (NET_ROOT / iface).exists():
+      iface = name_for_device(device, iface)
     qmap = queue_cpu_map(iface)
     if all(q in qmap for q in range(rings)):
-      return qmap
+      return iface, qmap
     if time.monotonic() >= deadline:
-      return qmap
+      return iface, qmap
     time.sleep(0.5)
 
 def tune_rss(report, iface, big_weight, little_weight, wait_s=0):
@@ -569,7 +600,7 @@ def tune_rss(report, iface, big_weight, little_weight, wait_s=0):
     return
   fastest = max(maxima.values())
 
-  qmap = wait_for_queue_map(iface, rings, wait_s)
+  iface, qmap = wait_for_queue_map(iface, rings, wait_s)
   missing = [q for q in range(rings) if q not in qmap]
   if missing:
     # A FAILURE, not a skip. A NIC with several receive queues is one
