@@ -14,9 +14,12 @@ The emitter half does not exist yet, and the test that it fails loudly
 rather than emitting a policy missing its writes is here too, because
 a silently dropped action is the failure this project keeps finding.
 """
+import shutil
+import subprocess
+
 import pytest
 
-from fwl import analyzer, ast, parser
+from fwl import analyzer, ast, emitter, parser
 from fwl.errors import FwlException
 
 
@@ -48,7 +51,11 @@ def test_remember_parses_into_a_rule_carrying_key_and_table():
            if r.action == ast.Action.REMEMBER]
   assert len(rules) == 1
   assert rules[0].remember_key.name == "pkt.src_ip"
-  assert rules[0].remember_table == "seen"
+  # The target is a TableRef the resolution pass binds, so the
+  # emitter allocates its map by the same route a read does.
+  assert rules[0].remember_table.name == "seen"
+  assert rules[0].remember_table.resolved == "seen"
+  assert rules[0].remember_table.family == "ipv4"
 
 
 def test_a_written_table_declares_a_ttl_and_no_source():
@@ -115,15 +122,71 @@ def test_a_table_written_but_never_read_warns():
              for w in program.warnings)
 
 
-def test_the_emitter_refuses_rather_than_dropping_the_write():
-  """The emitter half is unimplemented. It must say so.
+def _emitted(**kwargs):
+  program = _analyzed(**kwargs)
+  return emitter.emit(program)
 
-  A policy that compiles with its `remember` silently discarded is a
-  policy whose table never fills, whose reads never match, and whose
-  rules therefore fail open -- with nothing anywhere saying why.
+
+def test_the_map_is_an_lru_hash_at_the_declared_capacity():
+  """LRU because a table a rule writes per packet is unbounded.
+
+  A plain HASH fills and then refuses every further insert, so an
+  attacker who floods it stops the policy recording anything at all.
+  LRU evicts instead: the flood costs the attacker their own entries.
   """
-  from fwl import emitter
-  program = _analyzed()
-  with pytest.raises((NotImplementedError, FwlException)) as excinfo:
-    emitter.emit(program)
-  assert "REMEMBER" in str(excinfo.value)
+  c = _emitted()
+  assert "BPF_MAP_TYPE_LRU_HASH" in c
+  assert "__uint(max_entries, 1000);" in c
+  assert "BPF_F_NO_PREALLOC" not in c.split("fwl_tbl_0")[1][:400]
+
+
+def test_expiry_is_checked_on_read_against_the_declared_ttl():
+  c = _emitted()
+  assert "60000000000ULL" in c
+  assert "bpf_ktime_get_ns()" in c
+
+
+def test_the_write_emits_an_insert_and_falls_through():
+  c = _emitted()
+  assert "fwl_tbl_0_remember_v4(src_ip);" in c
+  # Non-terminal: the insert's own block ends without a verdict, so
+  # evaluation reaches the next rule. Everything up to the following
+  # `if` belongs to this rule, and a return in there would mean the
+  # packet never got decided on the grounds the policy went on to give.
+  after = c.split("fwl_tbl_0_remember_v4(src_ip);")[1]
+  own_block = after.split("if (", 1)[0]
+  assert "return" not in own_block
+
+
+def test_a_remembered_field_reaches_the_prelude():
+  """The field set is built from conditions; a write uses one too.
+
+  Without this the emitted C names a variable nothing declared. It
+  fails loudly only when no condition happens to use the same field --
+  a policy that compared it first would compile and silently work.
+  """
+  c = _emitted(read="drop if pkt.proto == udp")
+  assert "src_ip" in c
+  assert "fwl_tbl_0_remember_v4(src_ip);" in c
+
+
+def test_the_ipv6_form_emits_the_128_bit_helpers():
+  c = _emitted(kind="ipv6", key="pkt.src_ip6",
+               read="drop if pkt.dst_ip6 in seen")
+  assert "fwl_tbl_0_remember_v6(src_ip6_hi, src_ip6_lo);" in c
+  assert "fwl_tbl_0_v6(" in c
+
+
+@pytest.mark.skipif(shutil.which("clang") is None,
+                    reason="clang is not installed")
+def test_the_generated_c_compiles(tmp_path):
+  """The verifier is the real judge, but clang is the cheap one."""
+  source = tmp_path / "wan.bpf.c"
+  source.write_text(_emitted())
+  result = subprocess.run(
+    ["clang", "-O2", "-g", "-target", "bpf", "-D__TARGET_ARCH_x86",
+     "-mcpu=v3", "-I/usr/include/x86_64-linux-gnu",
+     "-c", str(source), "-o", str(tmp_path / "wan.bpf.o")],
+    capture_output=True, text=True,
+  )
+  assert result.returncode == 0, result.stderr

@@ -1902,6 +1902,9 @@ def table_refs(program: ast.Program):
   """
   for zp in program.programs:
     for rule in zp.rules:
+      if (rule.action == ast.Action.REMEMBER
+          and isinstance(rule.remember_table, ast.TableRef)):
+        yield rule.remember_table
       for operand in _walk_operands(rule.condition):
         if isinstance(operand, ast.TableRef):
           yield operand
@@ -2010,8 +2013,10 @@ def _resolve_tables(program: ast.Program) -> None:
         message=(
           f"unknown table '{ref.name}'{hint}. Declare it with a "
           f"`table {ref.name} {{ kind = ...  max = ...  source = "
-          f"\"...\" }}` block: an undeclared table cannot be given "
-          f"an empty map, because a rule that never matches is a hole"
+          f"\"...\" }}` block to load it from a file, or with "
+          f"`ttl = ...` instead of `source` to have rules write it: "
+          f"an undeclared table cannot be given an empty map, because "
+          f"a rule that never matches is a hole"
         ),
         span=ref.span,
       ))
@@ -2020,14 +2025,34 @@ def _resolve_tables(program: ast.Program) -> None:
     ref.family = ast.TABLE_KIND_FAMILY[decl.kind]
     referenced.add(decl.name)
 
+  # `referenced` now includes tables that are only written, because a
+  # remember target is a TableRef like any other. Reads are recounted
+  # here so that "written and read by nothing" stays distinguishable
+  # from "declared and used by nothing" -- they are different mistakes
+  # and only one of them costs a map update per packet.
+  read: set[str] = set()
+  for zp in program.programs:
+    for rule in zp.rules:
+      for operand in _walk_operands(rule.condition):
+        if isinstance(operand, ast.TableRef) and operand.resolved:
+          read.add(operand.resolved)
+    if zp.function is not None:
+      for operand in _walk_operands_in_stmts(zp.function.body):
+        if isinstance(operand, ast.TableRef) and operand.resolved:
+          read.add(operand.resolved)
+  for helper in program.helpers:
+    for operand in _walk_operands_in_stmts(helper.body):
+      if isinstance(operand, ast.TableRef) and operand.resolved:
+        read.add(operand.resolved)
+
   written: set[str] = set()
-  for rule, decl in _remember_targets(program, decls, aliases):
+  for rule, decl in _remember_targets(program, decls):
     written.add(decl.name)
     if decl.kind not in ast.TABLE_EXACT_KINDS:
       raise FwlException(FwlError(
         category="semantic",
         message=(
-          f"`remember ... in {rule.remember_table}` writes a table of "
+          f"`remember ... in {rule.remember_table.name}` writes a table of "
           f"kind '{decl.kind}', which matches prefixes. A remembered "
           f"field is one address with no prefix length, and inventing "
           f"one would make this table behave unlike a fed table that "
@@ -2040,7 +2065,7 @@ def _resolve_tables(program: ast.Program) -> None:
       raise FwlException(FwlError(
         category="semantic",
         message=(
-          f"`remember ... in {rule.remember_table}` writes a table fed "
+          f"`remember ... in {rule.remember_table.name}` writes a table fed "
           f"from '{decl.source}'. A fed table is replaced wholesale by "
           f"its source, so a remembered entry would vanish at the next "
           f"reload. Drop 'source' and give it a 'ttl' instead"
@@ -2054,14 +2079,14 @@ def _resolve_tables(program: ast.Program) -> None:
         category="semantic",
         message=(
           f"`remember {rule.remember_key.name} in "
-          f"{rule.remember_table}` stores an {got} address in a "
+          f"{rule.remember_table.name}` stores an {got} address in a "
           f"{want} table (kind = {decl.kind})"
         ),
         span=rule.span,
       ))
 
   for decl in program.tables:
-    if decl.name in written and decl.name not in referenced:
+    if decl.name in written and decl.name not in read:
       program.warnings.append(FwlWarning(
         message=(
           f"table '{decl.name}' is remembered into but never matched "
@@ -2071,7 +2096,7 @@ def _resolve_tables(program: ast.Program) -> None:
         span=decl.span,
       ))
       continue
-    if decl.name not in referenced and decl.name not in written:
+    if decl.name not in read and decl.name not in written:
       program.warnings.append(FwlWarning(
         message=(
           f"table '{decl.name}' is declared but never matched against; "
@@ -2081,36 +2106,24 @@ def _resolve_tables(program: ast.Program) -> None:
       ))
 
 
-def _remember_targets(program, decls, aliases):
+def _remember_targets(program, decls):
   """Every `remember` rule paired with the table declaration it writes.
 
-  Yields (rule, decl). Raises on a target that is not a declared table,
-  with the same wording the read path uses -- a rule that writes an
-  undeclared table is the same mistake as one that reads it, and the
-  operator should not have to learn that the compiler thinks of them
-  as two different passes.
+  The target is a TableRef the resolution pass has already bound, so
+  an unknown name has been reported before this runs and the alias has
+  already collapsed to a canonical name. Yields (rule, decl).
   """
   for zone_program in program.programs:
     for rule in zone_program.rules:
       if rule.action != ast.Action.REMEMBER:
         continue
-      target = aliases.get(rule.remember_table, rule.remember_table)
-      decl = decls.get(target)
+      decl = decls.get(rule.remember_table.resolved)
       if decl is None:
-        known = sorted(set(decls) | set(aliases))
-        hint = (
-          f" (declared tables: {', '.join(known)})" if known
-          else " (this unit declares no tables)"
+        raise AssertionError(
+          f"remember target '{rule.remember_table.name}' reached "
+          f"validation unresolved; the resolution pass should have "
+          f"bound it or refused the program"
         )
-        raise FwlException(FwlError(
-          category="semantic",
-          message=(
-            f"unknown table '{rule.remember_table}'{hint}. Declare it "
-            f"with a `table {rule.remember_table} {{ kind = ...  "
-            f"max = ...  ttl = ... }}` block"
-          ),
-          span=rule.span,
-        ))
       yield rule, decl
 
 

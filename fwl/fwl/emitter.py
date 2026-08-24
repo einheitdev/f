@@ -1938,6 +1938,14 @@ def _referenced_fields(program: ast.Program) -> set[str]:
         fields.add(n.field.name)
     if rule.modifier is not None:
       fields.add(_RL_FIELD_TO_AST[rule.modifier.per_field])
+    # A remembered key is read from the packet exactly like a compared
+    # one. Without this the prelude never extracts it and the emitted
+    # C names a variable that was never declared -- which clang catches,
+    # but only because the field happens to be unused elsewhere. A
+    # policy that compared the same field first would have compiled and
+    # silently worked, hiding the omission until a policy that did not.
+    if rule.action == ast.Action.REMEMBER:
+      fields.add(rule.remember_key.name)
     if rule.action == ast.Action.LOG:
       has_log = True
   if program.function is not None:
@@ -2849,6 +2857,29 @@ def _emit_cidr_match(c_field: str, cidr: ast.CidrLiteral) -> str:
   )
 
 
+def _emit_remember(rule):
+  """The insert for `remember <field> in <table>`.
+
+  Non-terminal, so it emits a side effect and falls through: a rule
+  that records something almost always wants to go on and decide the
+  packet on other grounds, and making this terminal would force every
+  policy to repeat its condition on the next line.
+
+  The insert is unconditional and its result is not checked. LRU makes
+  a full map evict rather than fail, so the only way this returns an
+  error is a key the verifier already proved well-formed -- and a
+  policy that dropped packets because a *record* failed would be
+  trading the traffic it exists to pass for bookkeeping.
+  """
+  field = rule.remember_key.name
+  table_id = rule.remember_table.table_id
+  if field in _IP6_FIELD_TO_C:
+    hi_var, lo_var = _IP6_FIELD_TO_C[field]
+    return f"fwl_tbl_{table_id}_remember_v6({hi_var}, {lo_var});"
+  c_field = _FIELD_TO_C[field]
+  return f"fwl_tbl_{table_id}_remember_v4({c_field});"
+
+
 _IP6_FIELD_TO_C = {
   ast.FIELD_SRC_IP6: ("src_ip6_hi", "src_ip6_lo"),
   ast.FIELD_DST_IP6: ("dst_ip6_hi", "dst_ip6_lo"),
@@ -3105,6 +3136,8 @@ def _emit_rule(
     elif rule.action == ast.Action.COUNT:
       slot = counter_slots[rule.counter_name]  # type: ignore[index]
       side_effect = _emit_count(names, slot)
+    elif rule.action == ast.Action.REMEMBER:
+      side_effect = _emit_remember(rule)
     elif rule.action in ast.NAT_ACTIONS:
       side_effect = _emit_nat_call(
         rule.action, rule.nat_addr, rule.nat_port
@@ -3578,6 +3611,97 @@ def table_decls_by_name(
   return {t.name: t for t in getattr(program, "tables", ())}
 
 
+def _emit_exact_table(trie, ref, decl, pinned_shared):
+  """Map, TTL-checked lookup and insert for a table rules write.
+
+  BPF_MAP_TYPE_LRU_HASH rather than HASH because a table a rule writes
+  on every packet is unbounded by construction, and an unbounded map
+  is a denial of service shipped to the customer. LRU bounds capacity
+  in the kernel: at `max` entries the least recently used is evicted
+  and the insert still succeeds, so an adversary who floods the table
+  costs themselves the entries they inserted rather than costing the
+  policy its ability to record anything at all.
+
+  Expiry is enforced on READ, against a stored insertion timestamp,
+  not by a sweep. Nothing walks the map: a sweep would be a second
+  source of truth about what is live, and at these rates it would have
+  to hold a lock the datapath wants. A stale entry occupies capacity
+  until LRU reclaims it, which is the tradeoff -- capacity is
+  approximate, liveness is exact, and liveness is the one a rule
+  depends on.
+  """
+  ttl_ns = decl.ttl_s * 1_000_000_000
+  if decl.kind == "ipv4":
+    key_struct = ""
+    map_decl = f"""\
+struct {{
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __type(key, __u32);
+  __type(value, __u64);
+  __uint(max_entries, {decl.max_entries});
+}} {trie} SEC(".maps");
+"""
+    helpers = f"""\
+static __always_inline int fwl_tbl_{ref.table_id}_v4(__u32 ip) {{
+  __u32 key = ip;
+  __u64 *at = bpf_map_lookup_elem(&{trie}, &key);
+  if (!at)
+    return 0;
+  // Expired entries read as absent. The rule that reads this table
+  // must not see a hit the ttl says is gone, even though the entry is
+  // still occupying capacity until LRU gets to it.
+  if (bpf_ktime_get_ns() - *at > {ttl_ns}ULL)
+    return 0;
+  return 1;
+}}
+
+static __always_inline void fwl_tbl_{ref.table_id}_remember_v4(__u32 ip) {{
+  __u32 key = ip;
+  __u64 now = bpf_ktime_get_ns();
+  // BPF_ANY: remembering something already remembered refreshes it.
+  // A table of "seen recently" whose entries could not be renewed
+  // would expire hosts that never stopped talking.
+  bpf_map_update_elem(&{trie}, &key, &now, BPF_ANY);
+}}
+"""
+  else:
+    key_struct = f"""\
+struct {trie}_key {{
+  __u64 hi;
+  __u64 lo;
+}};
+"""
+    map_decl = f"""\
+struct {{
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __type(key, struct {trie}_key);
+  __type(value, __u64);
+  __uint(max_entries, {decl.max_entries});
+}} {trie} SEC(".maps");
+"""
+    helpers = f"""\
+static __always_inline int fwl_tbl_{ref.table_id}_v6(
+    __u64 hi, __u64 lo) {{
+  struct {trie}_key key = {{ .hi = hi, .lo = lo }};
+  __u64 *at = bpf_map_lookup_elem(&{trie}, &key);
+  if (!at)
+    return 0;
+  if (bpf_ktime_get_ns() - *at > {ttl_ns}ULL)
+    return 0;
+  return 1;
+}}
+
+static __always_inline void fwl_tbl_{ref.table_id}_remember_v6(
+    __u64 hi, __u64 lo) {{
+  struct {trie}_key key = {{ .hi = hi, .lo = lo }};
+  __u64 now = bpf_ktime_get_ns();
+  bpf_map_update_elem(&{trie}, &key, &now, BPF_ANY);
+}}
+"""
+  head = (key_struct + "\n") if key_struct else ""
+  return head + _maybe_pin(map_decl, pinned_shared) + "\n" + helpers
+
+
 def _emit_table_maps_and_helpers(
   units: list[ast.ZoneProgram],
   names: MapNames,
@@ -3616,6 +3740,9 @@ def _emit_table_maps_and_helpers(
         f"the analyzer should have bound it or refused the program"
       )
     trie = names.table(ref.table_id)
+    if decl.kind in ("ipv4", "ipv6"):
+      blocks.append(_emit_exact_table(trie, ref, decl, pinned_shared))
+      continue
     if decl.kind == "cidr4":
       key_struct = f"""\
 struct {trie}_key {{

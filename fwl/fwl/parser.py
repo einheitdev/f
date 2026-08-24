@@ -410,8 +410,14 @@ class _ToAst(Transformer):
   def remember_action(self, children):
     """`remember <operand> in <table>` -> an action tuple."""
     remember_tok, key, table_tok = children
+    # The target is a TableRef rather than a bare name so that the
+    # analyzer's existing resolution pass binds it -- alias, id and
+    # family -- and the emitter allocates its map by the same route a
+    # read does. A write-only table then gets a map without anyone
+    # writing a second code path that could disagree with the first.
+    target = ast.TableRef(name=str(table_tok), span=_span(table_tok))
     return (ast.Action.REMEMBER, _span(remember_tok), None, None,
-            None, None, None, key, str(table_tok))
+            None, None, None, key, target)
 
   def REMEMBER(self, tok):
     return tok
