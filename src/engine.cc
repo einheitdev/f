@@ -648,8 +648,15 @@ auto EngineInit(Engine& e,
                    "(left by a previous policy).", name);
     }
     for (const auto& name : pins.adopted) {
-      spdlog::info("Cold-boot: adopted pinned '{}' (flow-keyed state, "
-                   "definition matches this bundle).", name);
+      // Not every adopted pin is flow-keyed. A `fwl_lrn_` map holds
+      // what the policy itself remembered, keyed by a field a rule
+      // named -- calling that flow-keyed in the log is a small lie in
+      // the one place an operator looks to find out what survived.
+      const bool learned = name.starts_with("fwl_lrn_");
+      spdlog::info("Cold-boot: adopted pinned '{}' ({}, definition "
+                   "matches this bundle).", name,
+                   learned ? "what the policy remembered"
+                           : "flow-keyed state");
     }
     if (pins.conntrack_swept > 0) {
       spdlog::info(

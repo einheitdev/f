@@ -305,3 +305,31 @@ def test_two_tables_hashing_to_one_map_are_refused():
   message = str(excinfo.value)
   assert "both hash to the kernel map" in message
   assert "Rename one of them" in message
+
+
+def test_the_writing_zone_gets_the_map_even_when_it_never_reads_it():
+  """Found on the rig, not here: the two-zone split is the case.
+
+  The collector gathered TableRefs from comparisons only, so a zone
+  that writes a table it never reads emitted a call to an insert
+  helper no object declared. Single-zone tests all passed because the
+  read in the same zone pulled the map in as a side effect.
+  """
+  program = parser.parse(
+    "table seen {\n  kind = ipv4\n  max = 100\n  ttl = 60\n}\n"
+    "zone wan = [eth0]\n"
+    "zone lan = [eth1]\n"
+    "@xdp(wan)\n"
+    "remember pkt.src_ip in seen\n"
+    "redirect to lan\n"
+    "@xdp(lan)\n"
+    "drop if pkt.dst_ip in seen\n"
+    "default drop\n"
+  )
+  analyzer.analyze(program)
+  bundle = emitter.emit_bundle(program)
+  wan = bundle["wan.bpf.c"]
+  assert "fwl_lrn_" in wan
+  assert "fwl_tbl_0_remember_v4" in wan
+  # Declared, not merely called.
+  assert "static __always_inline void fwl_tbl_0_remember_v4" in wan

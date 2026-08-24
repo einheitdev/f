@@ -3667,6 +3667,13 @@ def _collect_table_refs(units: list[ast.ZoneProgram]) -> list[ast.TableRef]:
   out: list[ast.TableRef] = []
   for unit in units:
     for rule in unit.rules:
+      # A written table needs its map and its insert helper declared
+      # into the zone that WRITES it, which is not always a zone that
+      # reads it. Collecting only comparisons gave the writing zone a
+      # call to a helper no object declared.
+      if (rule.action == ast.Action.REMEMBER
+          and isinstance(rule.remember_table, ast.TableRef)):
+        out.append(rule.remember_table)
       for n in _walk(rule.condition):
         if isinstance(n, ast.Comparison) and isinstance(
           n.operand, ast.TableRef
