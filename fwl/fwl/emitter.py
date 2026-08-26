@@ -417,6 +417,21 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     private_name=r"fwl_geoip_{zone}_\1",
   ),
   _MapKind(
+    r"fwl_flow", MapScope.SHARED,
+    "one record per flow, holding what the FIRST packet of that flow "
+    "carried. Read by `flow.<field>` so a rule can ask whether the "
+    "packet in front of it agrees with the rest of its conversation",
+    lifetime=MapLifetime.FLOW,
+    lifetime_why=(
+      "keyed by the 5-tuple, which no policy defines, so an entry "
+      "means the same thing under any policy. Discarding it on a "
+      "policy edit would make every established flow look new and "
+      "every rule written against flow.<field> stop firing until each "
+      "conversation restarted -- which is the moment an operator is "
+      "least able to tell a policy change from an attack"
+    ),
+  ),
+  _MapKind(
     r"fwl_lrn_([0-9a-f]{7})", MapScope.SHARED,
     "one LRU hash per WRITTEN `table` -- a table a rule remembers "
     "into rather than one loaded from a file. The suffix is a digest "
@@ -543,6 +558,12 @@ def persistent_map_names(
       continue
     if kind.lifetime is not MapLifetime.FLOW:
       continue
+    if kind.base == "fwl_flow":
+      # Program-dependent, like a table: a unit that never reads
+      # flow.<field> declares no such map, and naming it here would
+      # send `fd` looking for a pin no object contains. Added below
+      # only when the program actually uses it.
+      continue
     if not _LITERAL_NAME_RE.fullmatch(kind.base):
       raise _codegen_error(
         f"_MAP_KINDS row '{kind.base}' is MapLifetime.FLOW but its "
@@ -560,6 +581,8 @@ def persistent_map_names(
       )
     names.append(kind.base)
   if program is not None:
+    if any(_program_uses_flow(u) for u in program.programs):
+      names.append("fwl_flow")
     for name in sorted(table_map_names(program)):
       names.append(name)
   return tuple(names)
@@ -2019,6 +2042,46 @@ def _walk(node) -> list:
   return out
 
 
+def _program_uses_flow(program) -> bool:
+  """Does any rule or statement read `flow.<field>`?"""
+  for rule in getattr(program, "rules", ()):
+    for node in _walk(rule.condition):
+      if (isinstance(node, ast.Comparison)
+          and isinstance(node.operand, ast.FlowField)):
+        return True
+  return False
+
+
+# The per-flow record. Key is the forward 5-tuple; value is what the
+# FIRST packet of that flow carried. LRU because a flow table is
+# unbounded by construction and the same argument applies as for a
+# written table: a flood should cost the attacker their entries, not
+# cost the policy its ability to record anything.
+_FLOW_DECL = """\
+struct fwl_flow_key {
+  __u32 src_addr;
+  __u32 dst_addr;
+  __u16 src_port;
+  __u16 dst_port;
+  __u8  proto;
+  __u8  pad[3];
+};
+
+struct fwl_flow_value {
+  __u64 first_seen_ns;
+  __u8  ttl;
+  __u8  pad[7];
+};
+
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, 65536);
+  __type(key, struct fwl_flow_key);
+  __type(value, struct fwl_flow_value);
+} fwl_flow SEC(".maps");
+"""
+
+
 def _referenced_fields(program: ast.Program) -> set[str]:
   """Set of pkt.* field names mentioned anywhere in the program.
 
@@ -2049,6 +2112,18 @@ def _referenced_fields(program: ast.Program) -> set[str]:
     # silently worked, hiding the omission until a policy that did not.
     if rule.action == ast.Action.REMEMBER:
       fields.add(rule.remember_key.name)
+    for node in _walk(rule.condition):
+      if (isinstance(node, ast.Comparison)
+          and isinstance(node.operand, ast.FlowField)):
+        # The record is keyed by the 5-tuple and holds the source
+        # field, so all six have to be extracted whether or not the
+        # policy compares them. Leaving any out emits C naming a
+        # variable nothing declared -- the same way `remember` did.
+        fields.update({
+          ast.FIELD_SRC_IP, ast.FIELD_DST_IP,
+          ast.FIELD_SRC_PORT, ast.FIELD_DST_PORT, ast.FIELD_PROTO,
+          ast.FLOW_FIELD_SOURCE[node.operand.name],
+        })
     if rule.action == ast.Action.LOG:
       has_log = True
   if program.function is not None:
@@ -2341,6 +2416,7 @@ def _emit_parse_prelude(
   needs_icmp6 = _needs_icmp6(fields)
   v6_active = _is_v6_active(program)
   uses_ct = _program_uses_conntrack(program)
+  uses_flow = _program_uses_flow(program)
 
   decls: list[str] = ["__u8 proto = 0;"]
   # v4_ok gates every v4-field comparison so that v6-packet (or non-IP
@@ -2362,6 +2438,12 @@ def _emit_parse_prelude(
     decls.append("__u8 l4_ok = 0;")
   if ast.FIELD_TTL in fields:
     decls.append("__u8 ttl = 0;")
+  # flow_ok is 0 on the first packet of a flow, which is what makes
+  # that packet the one that DEFINES the baseline rather than the
+  # one that trips every rule written against it.
+  if uses_flow:
+    decls.append("__u8 flow_ok = 0;")
+    decls.append("__u8 flow_ttl = 0;")
   if ast.FIELD_SRC_IP in fields:
     decls.append("__u32 src_ip = 0;")
   if ast.FIELD_DST_IP in fields:
@@ -2538,6 +2620,31 @@ def _emit_parse_prelude(
   # direction) is ESTABLISHED; a SYN-less TCP miss is INVALID; anything
   # else stays NEW. v0.4 tracks IPv4 only, so the v6 branch leaves
   # ct_state at its NEW default.
+  flow_block = ""
+  if uses_flow:
+    # Lookup FIRST, insert only on a miss. That ordering is the whole
+    # semantics: the packet that creates the record must not also be
+    # judged against it, or every flow's opening packet would compare
+    # itself to itself and no rule written on flow.<field> could ever
+    # be true for the case it exists to catch.
+    flow_block = """
+        struct fwl_flow_key _fk = {
+          .src_addr = ip->saddr, .dst_addr = ip->daddr,
+          .src_port = src_port, .dst_port = dst_port, .proto = proto,
+        };
+        struct fwl_flow_value *_fv =
+            bpf_map_lookup_elem(&fwl_flow, &_fk);
+        if (_fv) {
+          flow_ok = 1;
+          flow_ttl = _fv->ttl;
+        } else {
+          struct fwl_flow_value _fnew = {
+            .first_seen_ns = bpf_ktime_get_ns(),
+            .ttl = ip->ttl,
+          };
+          bpf_map_update_elem(&fwl_flow, &_fk, &_fnew, BPF_NOEXIST);
+        }"""
+
   ct_block = ""
   if uses_ct:
     ct_block = """
@@ -2638,7 +2745,7 @@ def _emit_parse_prelude(
       struct iphdr *ip = l3;
       if ((void *)(ip + 1) <= data_end) {{
         v4_ok = 1;
-        proto = ip->protocol;{ip_read_block}{l4_block}{ct_block}
+        proto = ip->protocol;{ip_read_block}{l4_block}{ct_block}{flow_block}
       }}
     }}{v6_branch}
   }}
@@ -2889,6 +2996,8 @@ def _emit_comparison(cmp: ast.Comparison) -> str:
     return _emit_icmp_compare(cmp)
   if field_name in ast.VLAN_FIELDS:
     return _emit_vlan_compare(cmp)
+  if isinstance(cmp.operand, ast.FlowField):
+    return _emit_flow_compare(cmp)
   if field_name == ast.FIELD_TTL:
     return _emit_ttl_compare(cmp)
   raise NotImplementedError(
@@ -3151,6 +3260,22 @@ def _emit_icmp_compare(cmp: ast.Comparison) -> str:
   # Unreachable: the analyzer restricts ICMP type/code to exactly the
   # comparison ops handled above.
   raise AssertionError(f"unexpected icmp op {cmp.op}")
+
+
+def _emit_flow_compare(cmp: ast.Comparison) -> str:
+  """`pkt.<f> == flow.<f>` / `!=`.
+
+  Gated on `flow_ok`, which is zero when no record existed when this
+  packet arrived. So the comparison is FALSE on the first packet of a
+  flow in BOTH directions -- `!=` does not fire because there is
+  nothing to differ from, and `==` does not fire because there is
+  nothing to match. A rule that wants "no record yet" should say so
+  some other way rather than reading it out of a comparison that has
+  no second operand.
+  """
+  c_field = _FIELD_TO_C[cmp.field.name]
+  flow_var = "flow_" + c_field
+  return f"(flow_ok && ({c_field} {cmp.op} {flow_var}))"
 
 
 def _emit_ttl_compare(cmp: ast.Comparison) -> str:
@@ -4454,6 +4579,12 @@ def _emit_zone_source(
   # the map (for the post-NAT insert) but never reads a state.
   if uses_ct:
     conntrack_decl += _CONNTRACK_HELPERS
+  # The per-flow record rides alongside the conntrack declaration
+  # rather than inside it: the two are keyed the same way and mean
+  # different things, and merging them would tie a policy feature to
+  # a struct the daemon owns byte-for-byte in include/f/types.h.
+  if any(_program_uses_flow(u) for u in units):
+    conntrack_decl += "\n" + _maybe_pin(_FLOW_DECL, pinned_shared)
   ct_create = _emit_ct_create() if uses_ct else ""
 
   # The bundle-wide half (fwl_nat, fwl_nat_stats) and this zone's own

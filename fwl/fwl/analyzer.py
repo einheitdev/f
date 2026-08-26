@@ -1662,6 +1662,35 @@ def _check_comparison_types(cmp: ast.Comparison) -> None:
   span = cmp.span
   field_label = _FIELD_TYPE_LABEL.get(field_name, field_name)
 
+  if isinstance(operand, ast.FlowField):
+    # `pkt.<f> <op> flow.<f>` compares the packet against what the
+    # first packet of its flow carried. Only the matching pair is
+    # meaningful: `pkt.ttl != flow.vlan_id` would compare a hop count
+    # to a VLAN id and mean nothing, so it is refused rather than
+    # given a definition nobody would want.
+    want = ast.FLOW_FIELD_SOURCE[operand.name]
+    if field_name != want:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"'{operand.name}' is the remembered form of '{want}', so it "
+          f"can only be compared against '{want}', not '{field_name}'"
+        ),
+        span=span,
+      ))
+    if op not in ("==", "!="):
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"'{op}' is not defined between '{field_name}' and "
+          f"'{operand.name}'. The record either matches this packet or "
+          f"it does not; ordering two hop counts from different points "
+          f"in one flow answers no question anyone asked"
+        ),
+        span=span,
+      ))
+    return
+
   if field_name == ast.FIELD_PROTO:
     if op in ("==", "!="):
       if not isinstance(operand, ast.ProtoLiteral):

@@ -134,6 +134,13 @@ FIELD_ICMP6_CODE = "pkt.icmp6.code"
 # the TTL the rest of its flow does, and no other firewall language
 # can name it (CONVERSATIONAL_RULES.md).
 FIELD_TTL = "pkt.ttl"
+# The per-flow record. `flow.ttl` is what the first packet of this
+# flow carried; a later packet disagreeing with it did not come
+# from where the rest of the flow came from.
+FIELD_FLOW_TTL = "flow.ttl"
+FLOW_FIELDS = frozenset({FIELD_FLOW_TTL})
+# flow.<field> -> the pkt.<field> it is the remembered form of.
+FLOW_FIELD_SOURCE = {FIELD_FLOW_TTL: FIELD_TTL}
 FIELD_VLAN_ID = "pkt.vlan_id"
 FIELD_VLAN_PRIORITY = "pkt.vlan_priority"
 # v0.4 conntrack accessor. `conntrack(pkt).state` is a ct_state-typed
@@ -168,6 +175,20 @@ VLAN_FIELD_MAX = {
   # that can never be true.
   FIELD_TTL: 255,
 }
+
+
+@dataclass(frozen=True)
+class FlowField:
+  """A read of the per-flow record, e.g. `flow.ttl`.
+
+  Not a FieldRef: it is not read from the packet in front of the
+  program but from what the first packet of this flow carried. A
+  comparison against it is FALSE when no record exists, which makes
+  the first packet of a flow the one that defines the baseline rather
+  than the one that trips every rule written against it.
+  """
+  name: str
+  span: "Span"
 
 
 @dataclass(frozen=True)

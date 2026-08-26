@@ -129,6 +129,14 @@ class TestOmission:
     # Single-object emission is used because it leaves the base names
     # in place, which is what the registry is keyed on.
     sources = [
+      # A unit reading flow.<field> emits the per-flow record map.
+      emitter.emit(_analyze(
+        ZL
+        + "@xdp(a)\n"
+          "drop if pkt.ttl != flow.ttl\n"
+          "@xdp(b)\n"
+          "allow\n"
+      )),
       # A table rules WRITE emits `fwl_lrn_<id>`, a different registry
       # row from the fed `fwl_tbl_<id>` because the two are adopted
       # differently across a reload.

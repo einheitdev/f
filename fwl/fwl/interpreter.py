@@ -425,6 +425,7 @@ def evaluate(
   conntrack: ConntrackTable | None = None,
   nat: "NatState | None" = None,
   table_data: dict[str, list[str]] | None = None,
+  flow_data: dict | None = None,
 ) -> XdpAction:
   """Run `program` against `packet` and return the resulting XDP action.
 
@@ -471,7 +472,8 @@ def evaluate(
   no v6 parse path, so v6 frames hit the default action.
   """
   return evaluate_full(
-    program, packet, state, geoip_data, conntrack, nat, table_data
+    program, packet, state, geoip_data, conntrack, nat, table_data,
+    flow_data,
   ).action
 
 
@@ -483,6 +485,7 @@ def evaluate_full(
   conntrack: ConntrackTable | None = None,
   nat: "NatState | None" = None,
   table_data: dict[str, list[str]] | None = None,
+  flow_data: dict | None = None,
 ) -> EvalResult:
   """Run `program` against `packet` and return full results.
 
@@ -525,6 +528,7 @@ def evaluate_full(
     nat=nat,
     helpers={h.name: h for h in getattr(program, "helpers", [])},
     table_data=table_data,
+    flow_data=flow_data,
   )
   ctx.ct = ct
   # Seed the NAT working packet with the input header fields, then apply
@@ -552,6 +556,7 @@ def evaluate_full(
       action=action, redirect_zone=ctx.redirect_zone,
       output_packet=ctx.work if ctx.nat_fired else None,
     )
+  _capture_flow(program, packet, ctx)
   for idx, rule in enumerate(program.rules):
     if rule.condition is not None and not _eval(
       rule.condition, packet, ctx, counters
@@ -1437,6 +1442,7 @@ class _Ctx:
     nat: "NatState | None" = None,
     helpers: dict[str, ast.FunctionDef] | None = None,
     table_data: dict[str, list[str]] | None = None,
+    flow_data: dict | None = None,
   ):
     self.geoip_data = geoip_data
     # TABLES.md: canonical table name -> its CIDR strings, mirroring
@@ -1449,6 +1455,12 @@ class _Ctx:
     # what a policy learns would see nothing and conclude the policy
     # learned nothing.
     self.table_data = {} if table_data is None else table_data
+    # The per-flow record, keyed by the forward 5-tuple. Same
+    # `is None` care as table_data: a caller passing {} to watch
+    # what a flow accumulated must see it.
+    self.flow_data = {} if flow_data is None else flow_data
+    self.flow_ok = False
+    self.flow_record: dict | None = None
     # Tier 2 rate_limit() bucket state and the counter dict its
     # overflow slot ticks. Set by evaluate_full before any statement
     # runs; empty defaults keep a directly-constructed _Ctx usable.
@@ -1876,6 +1888,20 @@ def _eval_comparison(
   for a port on an ICMP packet) — matching the spec's "rule does not
   match" semantics for missing fields.
   """
+  if isinstance(cmp.operand, ast.FlowField):
+    # False when no record existed: `!=` has nothing to differ from
+    # and `==` has nothing to match. The opening packet of a flow
+    # defines the baseline rather than tripping rules written on it.
+    if not ctx.flow_ok or ctx.flow_record is None:
+      return False
+    key = ast.FLOW_FIELD_SOURCE[cmp.operand.name].split(".")[-1]
+    want = ctx.flow_record.get(key)
+    seen = _packet_value(cmp.field.name, packet)
+    if want is None or seen is None:
+      return False
+    return (int(seen) == int(want) if cmp.op == "=="
+            else int(seen) != int(want))
+
   actual = _packet_value(cmp.field.name, packet)
   if actual is None:
     return False
@@ -2003,6 +2029,57 @@ def _ip6_in_set(ip_value: int, operand: ast.Operand, ctx: "_Ctx") -> bool:
   raise TypeError(
     f"unexpected operand for ipv6 in: {type(operand).__name__}"
   )
+
+
+def _capture_flow(program, packet: dict[str, Any],
+                  ctx: "_Ctx") -> None:
+  """Read this flow's record, or create it from this packet.
+
+  Lookup FIRST, insert only on a miss -- the same ordering the emitted
+  program uses, and for the same reason: the packet that creates the
+  record must not also be judged against it.
+
+  `ctx.flow_ok` stays False when there was no record, so every
+  comparison against `flow.<field>` is False on a flow's opening
+  packet in both directions.
+  """
+  ctx.flow_ok = False
+  ctx.flow_record = None
+  if not _uses_flow(program):
+    return
+  key = (packet.get("src_ip"), packet.get("dst_ip"),
+         packet.get("src_port"), packet.get("dst_port"),
+         packet.get("proto"))
+  if None in key:
+    return
+  existing = ctx.flow_data.get(key)
+  if existing is not None:
+    ctx.flow_ok = True
+    ctx.flow_record = existing
+    return
+  ctx.flow_data[key] = {"ttl": packet.get("ttl")}
+
+
+def _uses_flow(program) -> bool:
+  """Does any rule of this unit read `flow.<field>`?
+
+  Walks the condition tree directly: this module has no shared walker
+  and adding one for a single predicate would be a second traversal to
+  keep in step with the emitter's.
+  """
+  def walk(node):
+    if node is None:
+      return False
+    if isinstance(node, ast.Comparison):
+      return isinstance(node.operand, ast.FlowField)
+    if isinstance(node, ast.NotOp):
+      return walk(node.inner)
+    if isinstance(node, (ast.AndOp, ast.OrOp)):
+      return any(walk(o) for o in node.operands)
+    return False
+
+  return any(walk(rule.condition)
+             for rule in getattr(program, "rules", ()))
 
 
 def _remember(rule, packet: dict[str, Any], ctx: "_Ctx") -> None:

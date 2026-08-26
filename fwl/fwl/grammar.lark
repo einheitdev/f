@@ -224,6 +224,7 @@ lvalue        : value_field                    -> lvalue_field
 
 rvalue        : operand                        -> rvalue_operand
               | value_field                    -> rvalue_field
+              | FLOW_FIELD                     -> rvalue_flow
               | IDENTIFIER                     -> rvalue_local
 
 // TCP_FLAG_FIELD is admitted via bool_primary (which is a primary
@@ -282,6 +283,13 @@ IP_FIELD.10        : "pkt.src_ip" | "pkt.dst_ip"
 // Higher priority than IDENTIFIER, and no overlap with the IP
 // fields, so ordering against them does not matter.
 TTL_FIELD.11       : "pkt.ttl"
+// CONVERSATIONAL_RULES.md: `flow.<field>` is what the FIRST packet
+// of this flow carried, so a rule can ask whether the packet in
+// front of it agrees with the rest of its conversation. Its own
+// production rather than an rvalue, because it is a different
+// namespace with different rules -- the same reason pkt.zone and
+// conntrack(pkt).state have theirs.
+FLOW_FIELD.12      : "flow.ttl"
 PORT_FIELD.10      : "pkt.src_port" | "pkt.dst_port"
 TCP_FLAG_FIELD.10  : "pkt.tcp.syn" | "pkt.tcp.ack" | "pkt.tcp.fin"
                    | "pkt.tcp.rst" | "pkt.tcp.psh" | "pkt.tcp.urg"

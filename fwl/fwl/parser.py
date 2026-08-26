@@ -779,6 +779,20 @@ class _ToAst(Transformer):
     (tok,) = children
     return ast.LocalRead(name=str(tok), span=_span(tok))
 
+  def rvalue_flow(self, children) -> ast.FlowField:
+    """`flow.<field>` on the right of a comparison.
+
+    An rvalue alternative rather than its own `comparison` production:
+    a separate production beginning `value_field comp_op` collides in
+    LALR with the ordinary one, and the parser then demands a
+    FLOW_FIELD after every comparison operator in the language.
+    """
+    (tok,) = children
+    return ast.FlowField(name=str(tok), span=_span(tok))
+
+  def FLOW_FIELD(self, tok):
+    return tok
+
   def value_compare(self, children) -> ast.Comparison:
     """lvalue comp_op rvalue."""
     lvalue, op, rvalue = children
