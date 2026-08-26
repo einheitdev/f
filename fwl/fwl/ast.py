@@ -128,6 +128,12 @@ FIELD_ICMP6_TYPE = "pkt.icmp6.type"
 FIELD_ICMP6_CODE = "pkt.icmp6.code"
 # v0.4 VLAN 802.1Q fields. L2 constructs — no protocol guard needed
 # (FWL_V04_SPEC.md "VLAN 802.1Q / Type rules").
+# v0.4 IPv4 header TTL. An L3 field like the addresses, readable on
+# any IPv4 frame with no protocol guard. It exists because a packet
+# forged by a machine that is not on the path almost never carries
+# the TTL the rest of its flow does, and no other firewall language
+# can name it (CONVERSATIONAL_RULES.md).
+FIELD_TTL = "pkt.ttl"
 FIELD_VLAN_ID = "pkt.vlan_id"
 FIELD_VLAN_PRIORITY = "pkt.vlan_priority"
 # v0.4 conntrack accessor. `conntrack(pkt).state` is a ct_state-typed
@@ -157,6 +163,10 @@ VLAN_FIELDS = frozenset({FIELD_VLAN_ID, FIELD_VLAN_PRIORITY})
 VLAN_FIELD_MAX = {
   FIELD_VLAN_ID: 4095,
   FIELD_VLAN_PRIORITY: 7,
+  # One octet in the IPv4 header. A literal above 255 is a typo,
+  # not a rule, and saying so at compile time beats a comparison
+  # that can never be true.
+  FIELD_TTL: 255,
 }
 
 

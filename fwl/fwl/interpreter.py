@@ -762,6 +762,7 @@ def _eval_scalar(
 
 _FIELD_TO_PACKET_KEY = {
   ast.FIELD_PROTO: "proto",
+  ast.FIELD_TTL: "ttl",
   ast.FIELD_SRC_IP: "src_ip",
   ast.FIELD_DST_IP: "dst_ip",
   ast.FIELD_SRC_IP6: "src_ip6",
@@ -1565,6 +1566,7 @@ def _field_key(name: str) -> str:
 
 _FIELD_TO_KEY = {
   ast.FIELD_PROTO: "proto",
+  ast.FIELD_TTL: "ttl",
   ast.FIELD_SRC_IP: "src_ip",
   ast.FIELD_DST_IP: "dst_ip",
   ast.FIELD_SRC_IP6: "src_ip6",
@@ -1911,10 +1913,13 @@ def _eval_comparison(
     if op == "in":
       return _ip6_in_set(actual_int, operand, ctx)
 
-  # Port fields and VLAN fields — both u16 integers with identical
-  # comparison + range/list membership semantics (FWL_V04_SPEC.md
-  # "VLAN 802.1Q / Type rules").
-  if field_name in ast.PORT_FIELDS or field_name in ast.VLAN_FIELDS:
+  # Port fields, VLAN fields and pkt.ttl — all unsigned integers with
+  # identical comparison + range/list membership semantics
+  # (FWL_V04_SPEC.md "VLAN 802.1Q / Type rules"). ttl joins them rather
+  # than getting a branch of its own: a second copy of six comparison
+  # operators is a second place for them to disagree.
+  if (field_name in ast.PORT_FIELDS or field_name in ast.VLAN_FIELDS
+      or field_name == ast.FIELD_TTL):
     actual_int = int(actual)
     if op == "==":
       return actual_int == operand.value  # type: ignore[union-attr]

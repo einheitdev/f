@@ -64,6 +64,8 @@ _ALLOWED_PROTOS: dict[str, frozenset[ast.Proto]] = {
   # v0.4 VLAN fields are L2 — readable on any frame, no proto guard
   # (FWL_V04_SPEC.md "VLAN 802.1Q / Type rules"). _ALL_PROTOS marks
   # "no guard required", identical to the L3 IP-field treatment.
+  # pkt.ttl is L3, like the addresses: no guard.
+  ast.FIELD_TTL: _ALL_PROTOS,
   ast.FIELD_VLAN_ID: _ALL_PROTOS,
   ast.FIELD_VLAN_PRIORITY: _ALL_PROTOS,
 }
@@ -929,6 +931,11 @@ _FIELD_LOCAL_TYPE = {
   ast.FIELD_ICMP6_CODE: ast.LocalType.U16,
   # VLAN fields are u16-typed for Tier 2 binding; the tighter VID/PCP
   # range checks are applied per-field at comparison time.
+  # U16 rather than a byte type: the scalar universe has no u8,
+  # and widening a one-octet field costs nothing while inventing
+  # a seventh scalar for it would cost every pass that matches
+  # on the set.
+  ast.FIELD_TTL: ast.LocalType.U16,
   ast.FIELD_VLAN_ID: ast.LocalType.U16,
   ast.FIELD_VLAN_PRIORITY: ast.LocalType.U16,
 }
@@ -1524,6 +1531,7 @@ _FIELD_TYPE_LABEL = {
   ast.FIELD_ICMP_CODE: "icmp code (u8)",
   ast.FIELD_ICMP6_TYPE: "icmp6 type (u8)",
   ast.FIELD_ICMP6_CODE: "icmp6 code (u8)",
+  ast.FIELD_TTL: "ttl (u8)",
   ast.FIELD_VLAN_ID: "vlan_id (u16)",
   ast.FIELD_VLAN_PRIORITY: "vlan_priority (u16)",
 }
@@ -1570,7 +1578,13 @@ def _check_port_int(value: int, span) -> None:
     )
 
 
+# u16-typed fields whose real range is narrower than a u16, so a
+# literal outside it is a typo rather than a rule. pkt.ttl joins the
+# VLAN fields here: one octet, and `pkt.ttl == 300` can never be true.
+_NARROW_INT_FIELDS = frozenset(ast.VLAN_FIELDS | {ast.FIELD_TTL})
+
 _VLAN_FIELD_LABEL = {
+  ast.FIELD_TTL: "ttl",
   ast.FIELD_VLAN_ID: "vlan_id",
   ast.FIELD_VLAN_PRIORITY: "vlan_priority",
 }
@@ -1602,7 +1616,7 @@ def _check_u16_field_int(field_node, value: int, span) -> None:
   field (ports, u16 locals) uses the 0..65535 port range.
   """
   if (isinstance(field_node, ast.FieldRef)
-      and field_node.name in ast.VLAN_FIELDS):
+      and field_node.name in _NARROW_INT_FIELDS):
     _check_vlan_int(field_node.name, value, span)
   else:
     _check_port_int(value, span)
@@ -1743,7 +1757,7 @@ def _check_comparison_types(cmp: ast.Comparison) -> None:
       raise _type_error(field_label, op, operand, span)
     return
 
-  if field_name in ast.VLAN_FIELDS:
+  if field_name in _NARROW_INT_FIELDS:
     if op in ("==", "!=", "<", ">", "<=", ">="):
       if not isinstance(operand, ast.IntLiteral):
         raise _type_error(field_label, op, operand, span)

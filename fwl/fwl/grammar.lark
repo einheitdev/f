@@ -229,7 +229,7 @@ rvalue        : operand                        -> rvalue_operand
 // TCP_FLAG_FIELD is admitted via bool_primary (which is a primary
 // alternative), so it's not listed here — adding it would create
 // a reduce/reduce conflict against bool_primary's same-token rule.
-value_field   : IP_FIELD | PORT_FIELD | IP6_FIELD | PROTO_FIELD
+value_field   : IP_FIELD | PORT_FIELD | IP6_FIELD | PROTO_FIELD | TTL_FIELD
               | ICMP_FIELD | ICMP6_FIELD | VLAN_FIELD
 
 operand       : INTEGER | IPV4 | IPV6 | PROTO_KEYWORD
@@ -279,6 +279,9 @@ NOT           : "not"
 PROTO_FIELD.10     : "pkt.proto"
 IP6_FIELD.11       : "pkt.src_ip6" | "pkt.dst_ip6"
 IP_FIELD.10        : "pkt.src_ip" | "pkt.dst_ip"
+// Higher priority than IDENTIFIER, and no overlap with the IP
+// fields, so ordering against them does not matter.
+TTL_FIELD.11       : "pkt.ttl"
 PORT_FIELD.10      : "pkt.src_port" | "pkt.dst_port"
 TCP_FLAG_FIELD.10  : "pkt.tcp.syn" | "pkt.tcp.ack" | "pkt.tcp.fin"
                    | "pkt.tcp.rst" | "pkt.tcp.psh" | "pkt.tcp.urg"

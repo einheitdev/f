@@ -2360,6 +2360,8 @@ def _emit_parse_prelude(
   # TCP/UDP guard blocks after the L4 bounds check succeeds.
   if _needs_l4(fields):
     decls.append("__u8 l4_ok = 0;")
+  if ast.FIELD_TTL in fields:
+    decls.append("__u8 ttl = 0;")
   if ast.FIELD_SRC_IP in fields:
     decls.append("__u32 src_ip = 0;")
   if ast.FIELD_DST_IP in fields:
@@ -2430,6 +2432,11 @@ def _emit_parse_prelude(
     ip_reads.append("        src_ip = bpf_ntohl(ip->saddr);")
   if ast.FIELD_DST_IP in fields:
     ip_reads.append("        dst_ip = bpf_ntohl(ip->daddr);")
+  if ast.FIELD_TTL in fields:
+    # One octet at a fixed offset in the fixed part of the header, so
+    # it needs no IHL walk and no second bounds check: the enclosing
+    # `(void *)(ip + 1) <= data_end` already covers it.
+    ip_reads.append("        ttl = ip->ttl;")
   ip_read_block = "\n".join(ip_reads)
   if ip_read_block:
     ip_read_block = "\n" + ip_read_block
@@ -2861,6 +2868,7 @@ _FIELD_TO_C = {
   ast.FIELD_ICMP_CODE: "icmp_code",
   ast.FIELD_ICMP6_TYPE: "icmp6_type",
   ast.FIELD_ICMP6_CODE: "icmp6_code",
+  ast.FIELD_TTL: "ttl",
   ast.FIELD_VLAN_ID: "vlan_id",
   ast.FIELD_VLAN_PRIORITY: "vlan_priority",
 }
@@ -2881,6 +2889,8 @@ def _emit_comparison(cmp: ast.Comparison) -> str:
     return _emit_icmp_compare(cmp)
   if field_name in ast.VLAN_FIELDS:
     return _emit_vlan_compare(cmp)
+  if field_name == ast.FIELD_TTL:
+    return _emit_ttl_compare(cmp)
   raise NotImplementedError(
     f"emitter: comparison on {field_name} not supported"
   )
@@ -3141,6 +3151,22 @@ def _emit_icmp_compare(cmp: ast.Comparison) -> str:
   # Unreachable: the analyzer restricts ICMP type/code to exactly the
   # comparison ops handled above.
   raise AssertionError(f"unexpected icmp op {cmp.op}")
+
+
+def _emit_ttl_compare(cmp: ast.Comparison) -> str:
+  """`pkt.ttl` comparisons (== / != / < / > / <= / >= / in).
+
+  Gated on `v4_ok` for the same reason the VLAN reads are gated on
+  `vlan_ok`: on a frame with no IPv4 header the local stays at its
+  zero default, and an ungated `pkt.ttl < 5` would match every ARP
+  frame on the wire. The gate is the difference between a rule about
+  IPv4 hop counts and a rule that quietly drops everything else.
+  """
+  c_field = _FIELD_TO_C[cmp.field.name]
+  if cmp.op == "in":
+    return f"(v4_ok && {_emit_port_in(c_field, cmp.operand)})"
+  val = cmp.operand.value  # type: ignore[union-attr]
+  return f"(v4_ok && ({c_field} {cmp.op} {val}))"
 
 
 def _emit_vlan_compare(cmp: ast.Comparison) -> str:
@@ -5487,6 +5513,11 @@ _FIELD_LOCAL_TYPE = {
   ast.FIELD_ICMP_CODE: ast.LocalType.U16,
   ast.FIELD_ICMP6_TYPE: ast.LocalType.U16,
   ast.FIELD_ICMP6_CODE: ast.LocalType.U16,
+  # U16 rather than a byte type: the scalar universe has no u8,
+  # and widening a one-octet field costs nothing while inventing
+  # a seventh scalar for it would cost every pass that matches
+  # on the set.
+  ast.FIELD_TTL: ast.LocalType.U16,
   ast.FIELD_VLAN_ID: ast.LocalType.U16,
   ast.FIELD_VLAN_PRIORITY: ast.LocalType.U16,
 }

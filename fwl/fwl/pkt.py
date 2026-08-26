@@ -836,6 +836,11 @@ def build_packet(fields: dict[str, Any]) -> Packet:
     decoded = dict(fields)
     decoded.setdefault("src_ip", src_ip)
     decoded.setdefault("dst_ip", dst_ip)
+    # The builder writes 64 when the .pkt does not say; without
+    # this the interpreter would read no value where the BPF
+    # program reads 64, and the two oracles would disagree about
+    # a packet neither of them was wrong about.
+    decoded.setdefault("ttl", 64)
     decoded.setdefault("src_port", src_port)
     decoded.setdefault("dst_port", dst_port)
     _set_tcp_flag_decoded(decoded, fields)
@@ -850,6 +855,11 @@ def build_packet(fields: dict[str, Any]) -> Packet:
     decoded = dict(fields)
     decoded.setdefault("src_ip", src_ip)
     decoded.setdefault("dst_ip", dst_ip)
+    # The builder writes 64 when the .pkt does not say; without
+    # this the interpreter would read no value where the BPF
+    # program reads 64, and the two oracles would disagree about
+    # a packet neither of them was wrong about.
+    decoded.setdefault("ttl", 64)
     decoded.setdefault("src_port", src_port)
     decoded.setdefault("dst_port", dst_port)
   elif proto == "icmp":
@@ -867,6 +877,11 @@ def build_packet(fields: dict[str, Any]) -> Packet:
     decoded.pop("code", None)
     decoded.setdefault("src_ip", src_ip)
     decoded.setdefault("dst_ip", dst_ip)
+    # The builder writes 64 when the .pkt does not say; without
+    # this the interpreter would read no value where the BPF
+    # program reads 64, and the two oracles would disagree about
+    # a packet neither of them was wrong about.
+    decoded.setdefault("ttl", 64)
     decoded["icmp_type"] = icmp_type
     decoded["icmp_code"] = icmp_code
   elif proto == "icmperr":
@@ -884,6 +899,10 @@ def build_packet(fields: dict[str, Any]) -> Packet:
   opt_len = max(0, (ihl - 5) * 4)
   options = b"\x01" * opt_len
   total_len = 20 + opt_len + len(l4)
+  # 64 is what Linux sends and what every corpus packet meant before
+  # `ttl:` existed, so an unset field keeps every existing .pkt byte
+  # for byte identical.
+  ttl = int(fields.get("ttl", 64))
   ip_header = struct.pack(
     ">BBHHHBBH4s4s",
     0x40 | (ihl & 0x0F),          # version=4, IHL as requested
@@ -891,7 +910,7 @@ def build_packet(fields: dict[str, Any]) -> Packet:
     total_len,
     0,                            # id
     0,                            # flags + frag offset
-    64,                           # TTL
+    ttl,                          # TTL
     proto_num,
     0,                            # checksum placeholder
     _ipv4_to_bytes(src_ip, "src_ip"),
