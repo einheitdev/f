@@ -118,6 +118,7 @@ def analyze(program: ast.Program) -> ast.Program:
   # not of any one zone — so they run after the per-zone analysis.
   _assign_global_rate_limit_slots(program)
   _warn_implicit_multizone_rate_limit(program)
+  _warn_conntrack_reachable_by_ipv6(program)
   return program
 
 
@@ -1903,6 +1904,147 @@ def _walk_operands(node):
   if isinstance(node, (ast.AndOp, ast.OrOp)):
     for child in node.operands:
       yield from _walk_operands(child)
+
+
+# Fields whose emitted test is gated on `v4_ok`, so a rule containing
+# one in a position that must hold cannot match an IPv6 packet at all.
+# This is the escape hatch that makes the warning below quiet for
+# policies that already say which family they are about.
+_V4_ONLY_FIELDS = (
+  ast.IP_FIELDS | ast.ICMP_FIELDS | frozenset({ast.FIELD_TTL})
+)
+_V6_ONLY_FIELDS = ast.IP6_FIELDS | ast.ICMP6_FIELDS
+
+
+def _conjunctive_fields(node) -> set[str]:
+  """Fields tested in a position that MUST hold for the rule to fire.
+
+  Descends AND but not OR and not NOT, which makes the answer an
+  under-approximation: every field returned really is required. That
+  is the safe direction here — being unsure produces a warning, never
+  a wrongly-silent one.
+  """
+  out: set[str] = set()
+  if node is None:
+    return out
+  if isinstance(node, ast.Comparison):
+    out.add(node.field.name)
+  elif isinstance(node, ast.BoolField):
+    out.add(node.field.name)
+  elif isinstance(node, ast.AndOp):
+    for child in node.operands:
+      out |= _conjunctive_fields(child)
+  return out
+
+
+def _uses_conntrack(node) -> bool:
+  """True if `conntrack(pkt).state` is read anywhere under `node`."""
+  if node is None:
+    return False
+  if isinstance(node, ast.ConntrackStateCompare):
+    return True
+  if isinstance(node, ast.NotOp):
+    return _uses_conntrack(node.inner)
+  if isinstance(node, (ast.AndOp, ast.OrOp)):
+    return any(_uses_conntrack(c) for c in node.operands)
+  return False
+
+
+def _all_fields(node) -> set[str]:
+  """Every field named anywhere under `node`, regardless of position."""
+  out: set[str] = set()
+  if node is None:
+    return out
+  if isinstance(node, ast.Comparison):
+    out.add(node.field.name)
+  elif isinstance(node, ast.BoolField):
+    out.add(node.field.name)
+  elif isinstance(node, ast.NotOp):
+    out |= _all_fields(node.inner)
+  elif isinstance(node, (ast.AndOp, ast.OrOp)):
+    for child in node.operands:
+      out |= _all_fields(child)
+  return out
+
+
+def _warn_conntrack_reachable_by_ipv6(program: ast.Program) -> None:
+  """Say once per zone that conntrack does not cover IPv6.
+
+  v0.4 conntrack is IPv4-only. The datapath is honest about it — an
+  IPv6 frame leaves `ct_state` at 0, which reads as NEW — but the
+  LANGUAGE was not, and that is the defect. An author writes
+
+      allow if conntrack(pkt).state == established
+
+  reads it as "admit return traffic", and gets a rule that admits
+  return traffic on v4 and matches nothing on v6. The usual repair is
+  a permissive v6 rule alongside it, at which point the policy is
+  stateful on one family and open on the other, and nothing said so.
+
+  **Once per zone, not once per rule.** The first version of this
+  check fired per rule unless the rule named an IPv4 field, and it
+  lit up 458 of the 466 conntrack cases in the corpus — because
+  `allow if conntrack(pkt).state == established` IS the idiomatic
+  stateful rule and naming a v4 field in it is unnatural. A warning
+  that fires on 98% of correct uses is not a signal, it is a tax, and
+  the first thing anyone does with it is learn to ignore it. What the
+  author needs to know is one fact about the program, so it is said
+  once.
+
+  Quiet when the zone already handles IPv6 explicitly: a policy that
+  names an IPv6 field somewhere has an author who has thought about
+  the family, and this warning has nothing to tell them.
+  """
+  for zp in program.programs:
+    ct_rules = [r for r in zp.rules if _uses_conntrack(r.condition)]
+    if not ct_rules:
+      continue
+
+    # The unambiguous bug, kept per rule because it is per rule and
+    # because it should be rare: a rule that can ONLY match IPv6 and
+    # tests conntrack anyway. Its `== established` is dead code.
+    v6_only = []
+    for rule in ct_rules:
+      required = _conjunctive_fields(rule.condition)
+      if required & _V4_ONLY_FIELDS:
+        continue
+      hit = sorted(required & _V6_ONLY_FIELDS)
+      if hit:
+        v6_only.append((rule, hit))
+    for rule, hit in v6_only:
+      program.warnings.append(FwlWarning(
+        message=(
+          f"zone {zp.zone_name}: this rule tests "
+          f"conntrack(pkt).state and also requires "
+          f"{', '.join(hit)}, so it only ever sees IPv6 packets — "
+          f"and v0.4 conntrack is IPv4-only, so ct_state is always "
+          f"NEW here. `== established` matches nothing and `== new` "
+          f"matches everything. Track this flow on IPv4, or express "
+          f"the v6 rule without conntrack"
+        ),
+        span=rule.span,
+      ))
+
+    # The zone-wide fact, said once, and only to an author who has
+    # not already shown they are thinking about v6.
+    mentions_v6 = any(
+      _all_fields(r.condition) & _V6_ONLY_FIELDS for r in zp.rules
+    )
+    if mentions_v6:
+      continue
+    program.warnings.append(FwlWarning(
+      message=(
+        f"zone {zp.zone_name}: this policy uses "
+        f"conntrack(pkt).state ({len(ct_rules)} rule"
+        f"{'s' if len(ct_rules) != 1 else ''}) and says nothing "
+        f"about IPv6. v0.4 conntrack is IPv4-only: an IPv6 packet "
+        f"reads NEW whatever the conversation, so these rules are "
+        f"stateful for v4 and have no effect on v6. Decide what v6 "
+        f"should do here — a rule naming pkt.src_ip6/pkt.dst_ip6 "
+        f"silences this"
+      ),
+      span=ct_rules[0].span,
+    ))
 
 
 def _walk_comparisons(node):
