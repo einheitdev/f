@@ -10,6 +10,7 @@
 #include <net/if.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <grp.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -977,16 +978,96 @@ auto EngineInit(Engine& e,
         std::filesystem::remove(path);
       }
     }
-    e.ctrl_socket->bind(e.socket_addr);
-
-    if (e.socket_addr.starts_with("ipc://")) {
-      chmod(e.socket_addr.substr(6).c_str(), 0777);
+    // Narrow the umask across bind(). ZMQ creates the socket file
+    // itself, with 0666 masked by whatever umask this process
+    // inherited -- so between bind() and the chmod below there is a
+    // window where the socket is live at a mode nobody chose. With
+    // the usual 022 that window is harmless (others get r-x, and
+    // connecting needs write), but "harmless because of an ambient
+    // setting we do not control" is not a security property.
+    const mode_t old_umask = ::umask(0177);
+    try {
+      e.ctrl_socket->bind(e.socket_addr);
+    } catch (...) {
+      ::umask(old_umask);
+      throw;
     }
+    ::umask(old_umask);
+
   } catch (const zmq::error_t& ex) {
     return MakeError(EngineError::kSocketError,
         std::format("ZMQ bind failed: {}", ex.what()));
   }
-  spdlog::info("Control socket: {}", e.socket_addr);
+
+  // The control socket is the whole access-control boundary, so it
+  // is set up here and a failure to set it up refuses the start.
+  //
+  // It used to be chmod 0777. Every local user could load a policy,
+  // stop the daemon, or open the firewall by writing to it, and no
+  // amount of gating in the CLI could prevent that, because the CLI
+  // is the caller's own process and `fd` checks no role on any
+  // command. The mode was the entire control, and it was granting
+  // everyone.
+  if (e.socket_addr.starts_with("ipc://")) {
+    const std::string path = e.socket_addr.substr(6);
+    gid_t gid = static_cast<gid_t>(-1);
+    if (!e.control_group.empty()) {
+      // getgrnam_r rather than getgrnam: this runs once at start,
+      // but the static buffer version is a trap someone eventually
+      // copies into a loop.
+      std::vector<char> buf(4096);
+      struct group grp{};
+      struct group* result = nullptr;
+      const int rc = getgrnam_r(e.control_group.c_str(), &grp,
+                                buf.data(), buf.size(), &result);
+      if (rc != 0 || result == nullptr) {
+        ::unlink(path.c_str());
+        return MakeError(
+            EngineError::kSocketError,
+            std::format(
+                "control_group '{}' does not exist. Create it, or "
+                "remove the key to keep the socket owner-only. "
+                "Refusing to start rather than fall back to a wider "
+                "mode than was asked for.",
+                e.control_group));
+      }
+      gid = result->gr_gid;
+      if (chown(path.c_str(), static_cast<uid_t>(-1), gid) != 0) {
+        ::unlink(path.c_str());
+        return MakeError(
+            EngineError::kSocketError,
+            std::format("cannot give {} to group '{}': {}", path,
+                        e.control_group, std::strerror(errno)));
+      }
+    }
+    // 0660 with a group, 0600 without. Never anything wider: a
+    // failure here leaves a socket more open than intended, which is
+    // the one outcome worth refusing to start over.
+    const mode_t mode = e.control_group.empty() ? 0600 : 0660;
+    if (chmod(path.c_str(), mode) != 0) {
+      // Leaving a socket whose mode we could not set is the one
+      // outcome this whole block exists to prevent.
+      ::unlink(path.c_str());
+      return MakeError(
+          EngineError::kSocketError,
+          std::format("cannot set mode on {}: {}", path,
+                      std::strerror(errno)));
+    }
+    spdlog::info(
+        "Control socket: {} (mode {:04o}, {})", e.socket_addr, mode,
+        e.control_group.empty()
+            ? std::string("owner only")
+            : std::format("group '{}'", e.control_group));
+  } else {
+    // A tcp:// control socket has no filesystem mode to set and no
+    // authentication in front of it. Said out loud because the
+    // reader of this log line is the only control left.
+    spdlog::warn(
+        "Control socket: {} — NOT a unix socket, so it has no "
+        "permissions and no authentication. Anyone who can reach "
+        "this address controls the firewall.",
+        e.socket_addr);
+  }
 
   return {};
 }

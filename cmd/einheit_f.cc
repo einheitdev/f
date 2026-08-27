@@ -188,11 +188,28 @@ auto main(int argc, char** argv) -> int {
   s.format = out_format;
   s.theme = cli::render::PickTheme(caps, false);
 
-  // On the appliance, every SSH session is admin.
-  s.caller.user = "operator";
-  s.caller.role = cli::RoleGate::AdminOnly;
+  // The caller's identity comes from the OS, and both fields come
+  // from the same place.
+  //
+  // This used to read `s.caller.role = AdminOnly;` with the comment
+  // "on the appliance, every SSH session is admin". It resolved the
+  // identity and then kept the hardcoded role, so every invocation
+  // of this binary was an admin one and the role gate in
+  // cli/src/engine.cc could never refuse anything. The premise was
+  // also false: the CLI is runnable by any local user, not only by
+  // whoever came in over SSH.
+  //
+  // On failure the role is the LOWEST one, not the highest. An
+  // identity that could not be established is not a reason to grant
+  // more.
+  s.caller.user = "unknown";
+  s.caller.role = cli::RoleGate::AnyAuthenticated;
   if (auto id = cli::auth::ResolveLocal(); id) {
     s.caller.user = id->user;
+    s.caller.role = id->role;
+  } else {
+    std::cerr << "warning: could not establish who you are; "
+                 "running with the lowest role\n";
   }
 
   s.tree = std::move(tree);

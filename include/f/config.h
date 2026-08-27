@@ -46,6 +46,14 @@ struct DaemonConfig {
   // long as nothing read this struct.
   std::string socket_addr = "ipc:///run/f/control.sock";
   std::string pin_path = "/sys/fs/bpf/f";
+  /// Unix group allowed to reach the control socket. Empty (the
+  /// default) means owner-only, mode 0600.
+  ///
+  /// Deliberately restrictive by default. Whoever can open that
+  /// socket controls the firewall outright -- there is no role check
+  /// behind it -- so widening it has to be something an operator
+  /// wrote down, not something they inherited.
+  std::string control_group;
   std::string log_level = "info";
 
   // ---- Watcher settings ----

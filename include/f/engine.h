@@ -54,6 +54,16 @@ struct Engine {
 
   // ZMQ control socket.
   std::string socket_addr;
+
+  /// Unix group allowed to reach the control socket. Empty means
+  /// nobody but the owner.
+  ///
+  /// This is the ONLY thing standing between a local user and full
+  /// control of the firewall. The role gate lives in the CLI, which
+  /// is the caller's own process, and `fd` checks no role on any
+  /// command -- so whoever can open this socket can load a policy or
+  /// stop the daemon, whatever the CLI would have told them.
+  std::string control_group;
   std::unique_ptr<zmq::context_t> zmq_ctx;
   std::unique_ptr<zmq::socket_t> ctrl_socket;
 
