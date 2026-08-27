@@ -1216,6 +1216,32 @@ auto SetDnsForwarder(std::string_view document,
       "the edit did not take — nothing was changed");
 }
 
+auto SetHostname(std::string_view document, const std::string& name)
+    -> std::expected<std::string, std::string> {
+  if (name.empty()) {
+    return std::unexpected("a hostname cannot be empty");
+  }
+  auto lines = SplitLines(document);
+  auto existing = FindTopLevelKey(lines, "hostname");
+  if (existing != std::string::npos) {
+    lines[existing] = std::format("hostname: {}", name);
+  } else {
+    // First line, above the network. The box's identity reads before
+    // its wiring, and an operator opening the file should see what
+    // machine it belongs to before anything else.
+    lines.insert(lines.begin(), std::format("hostname: {}", name));
+    lines.insert(lines.begin() + 1, "");
+  }
+  auto out = Join(lines);
+  auto parsed = Reparse(out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (parsed->hostname != name) {
+    return std::unexpected(
+        "the edit did not take — nothing was changed");
+  }
+  return out;
+}
+
 auto SetNtp(std::string_view document, const std::string& zone,
             const std::vector<std::string>& upstreams, bool serve)
     -> std::expected<std::string, std::string> {

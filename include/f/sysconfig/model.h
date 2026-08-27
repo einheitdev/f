@@ -209,6 +209,18 @@ struct NtpService {
 
 /// The whole model.
 struct SystemConfig {
+  /// The box's own name. Empty means the model does not manage it and
+  /// whatever the image set stands.
+  ///
+  /// It lives here rather than outside the model for the reason the
+  /// whole design gives: one config plane covers everything that
+  /// touches the system, and one audit trail records who changed it.
+  /// The cost is that a rollback of the system configuration takes
+  /// the name with it, which is the correct behaviour for a field
+  /// that appears in logs, certificates and every operator's ssh
+  /// history -- a box that answered to two names across a rollback
+  /// would be worse.
+  std::string hostname;
   std::vector<Zone> zones;
   std::vector<Interface> interfaces;
   std::vector<DhcpServer> dhcp;

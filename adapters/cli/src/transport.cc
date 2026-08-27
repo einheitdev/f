@@ -717,6 +717,9 @@ class FLocalTransport final
     if (req.command == "dns_delete") {
       return HandleDnsDelete(req);
     }
+    if (req.command == "hostname_set") {
+      return HandleHostnameSet(req);
+    }
     if (req.command == "ntp_set") {
       return HandleNtpSet(req);
     }
@@ -2660,6 +2663,33 @@ class FLocalTransport final
           "resolver, which on a DHCP uplink is whatever the upstream "
           "handed us";
     }
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleHostnameSet(const proto::Request& req)
+      -> proto::Response {
+    if (req.args.empty()) {
+      return MakeErr(req.id, "missing_args",
+                     "Usage: set hostname <name>");
+    }
+    auto edited =
+        sc::SetHostname(ReadFile(SystemConfigPath()), req.args[0]);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    json j = {
+        {"hostname", req.args[0]},
+        {"action", "name this box"},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    // The prompt, the logs and every ssh session already open still
+    // carry the old name. Saying so beats an operator wondering
+    // whether the change took.
+    j["note"] = "sessions already open keep the old name in their "
+                "prompt until they reconnect";
     return MakeOk(req.id, j);
   }
 

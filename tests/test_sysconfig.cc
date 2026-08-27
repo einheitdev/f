@@ -1362,5 +1362,59 @@ TEST(NetworkdTest, NoLinkUnitWithoutHardwareIdentity) {
   }
 }
 
+// -- the box's own name ----------------------------------------------
+//
+// A hostname appears in logs, in certificates and in every operator's
+// ssh history, so a name the system will not accept has to be refused
+// where the operator can still see why -- not after a half-applied
+// configuration.
+
+TEST(SysconfigHostname, AcceptsAHostLabel) {
+  auto cfg = ParseSystemConfigString("hostname: f-plant-1\n");
+  ASSERT_TRUE(cfg.has_value());
+  EXPECT_EQ(cfg->hostname, "f-plant-1");
+  EXPECT_FALSE(Validate(*cfg).HasErrors());
+}
+
+TEST(SysconfigHostname, AnAbsentNameLeavesTheImagesOwn) {
+  auto cfg = ParseSystemConfigString("zones:\n  lan:\n");
+  ASSERT_TRUE(cfg.has_value());
+  EXPECT_TRUE(cfg->hostname.empty());
+  EXPECT_FALSE(Validate(*cfg).HasErrors());
+}
+
+TEST(SysconfigHostname, RefusesADottedName) {
+  // The domain half belongs in DNS. A box named for an FQDN answers
+  // to a name its own resolver does not know.
+  auto cfg = ParseSystemConfigString("hostname: box.example.com\n");
+  ASSERT_TRUE(cfg.has_value());
+  EXPECT_TRUE(Validate(*cfg).HasErrors());
+}
+
+TEST(SysconfigHostname, RefusesCharactersAHostLabelCannotHold) {
+  for (const auto* bad : {"has_underscore", "has space", "has!bang"}) {
+    auto cfg = ParseSystemConfigString(
+        std::string("hostname: \"") + bad + "\"\n");
+    ASSERT_TRUE(cfg.has_value()) << bad;
+    EXPECT_TRUE(Validate(*cfg).HasErrors()) << bad;
+  }
+}
+
+TEST(SysconfigHostname, RefusesALeadingOrTrailingHyphen) {
+  for (const auto* bad : {"-lead", "trail-"}) {
+    auto cfg = ParseSystemConfigString(
+        std::string("hostname: \"") + bad + "\"\n");
+    ASSERT_TRUE(cfg.has_value()) << bad;
+    EXPECT_TRUE(Validate(*cfg).HasErrors()) << bad;
+  }
+}
+
+TEST(SysconfigHostname, RefusesALabelPastSixtyThree) {
+  auto cfg = ParseSystemConfigString(
+      "hostname: " + std::string(64, 'a') + "\n");
+  ASSERT_TRUE(cfg.has_value());
+  EXPECT_TRUE(Validate(*cfg).HasErrors());
+}
+
 }  // namespace
 }  // namespace f::sysconfig

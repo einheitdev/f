@@ -31,6 +31,7 @@ using f::sysconfig::Ipv6Stance;
 using f::sysconfig::ParseSystemConfigString;
 using f::sysconfig::SetDhcpServer;
 using f::sysconfig::ClearNtp;
+using f::sysconfig::SetHostname;
 using f::sysconfig::SetDnsForwarder;
 using f::sysconfig::SetNtp;
 using f::sysconfig::SetInterfaceZone;
@@ -461,6 +462,30 @@ TEST(SysconfigServiceEdit, RemovesADhcpServerAndItsReservations) {
 TEST(SysconfigServiceEdit, RefusesToRemoveOneThatIsNotThere) {
   auto out = ClearDhcpServer(kDoc, "wan");
   EXPECT_FALSE(out.has_value());
+}
+
+TEST(SysconfigServiceEdit, NamesTheBox) {
+  auto out = SetHostname(kDoc, "f-plant-1");
+  ASSERT_TRUE(out.has_value()) << out.error();
+  auto parsed = ParseSystemConfigString(*out);
+  ASSERT_TRUE(parsed.has_value());
+  EXPECT_EQ(parsed->hostname, "f-plant-1");
+  // The rest of the document survives the rename.
+  EXPECT_NE(parsed->FindZone("lan"), nullptr);
+}
+
+TEST(SysconfigServiceEdit, RenamingReplacesRatherThanRepeats) {
+  auto first = SetHostname(kDoc, "one");
+  ASSERT_TRUE(first.has_value()) << first.error();
+  auto again = SetHostname(*first, "two");
+  ASSERT_TRUE(again.has_value()) << again.error();
+  auto parsed = ParseSystemConfigString(*again);
+  ASSERT_TRUE(parsed.has_value());
+  EXPECT_EQ(parsed->hostname, "two");
+}
+
+TEST(SysconfigServiceEdit, RefusesAnEmptyName) {
+  EXPECT_FALSE(SetHostname(kDoc, "").has_value());
 }
 
 TEST(SysconfigServiceEdit, DeclaresWhereTheBoxLearnsTheTime) {

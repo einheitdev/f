@@ -157,6 +157,14 @@ auto SetNtp(std::string_view document, const std::string& zone,
             const std::vector<std::string>& upstreams, bool serve)
     -> std::expected<std::string, std::string>;
 
+/// Set the box's own name.
+///
+/// The name is a bare host label, not a dotted FQDN: the domain half
+/// belongs in DNS and putting it here would make the box answer to a
+/// name its own resolver does not know.
+auto SetHostname(std::string_view document, const std::string& name)
+    -> std::expected<std::string, std::string>;
+
 /// Remove the time service bound to `zone`.
 auto ClearNtp(std::string_view document, const std::string& zone)
     -> std::expected<std::string, std::string>;

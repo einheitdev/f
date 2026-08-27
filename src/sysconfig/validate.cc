@@ -20,6 +20,7 @@ class Validator {
   explicit Validator(const SystemConfig& cfg) : cfg_(cfg) {}
 
   auto Run() -> ValidationResult {
+    CheckHostname();
     CheckZoneNames();
     CheckInterfaceNames();
     CheckHardwareIdentity();
@@ -48,6 +49,39 @@ class Validator {
             const std::string& msg, const std::string& hint = "")
       -> void {
     diags_.push_back({code, Severity::kWarning, msg, span, hint});
+  }
+
+  auto CheckHostname() -> void {
+    const auto& h = cfg_.hostname;
+    if (h.empty()) return;  // unmanaged; the image's name stands
+    // RFC 1123 host label: letters, digits and hyphens, not starting
+    // or ending with one, at most 63 octets. Checked here rather than
+    // left to `hostnamectl` because a name it rejects is a name the
+    // operator has to be told about at `check system`, not after a
+    // half-applied configuration.
+    if (h.size() > 63) {
+      Err("SC010", {}, std::format(
+          "hostname '{}' is {} characters; a host label may be at "
+          "most 63", h, h.size()));
+      return;
+    }
+    if (h.front() == '-' || h.back() == '-') {
+      Err("SC010", {}, std::format(
+          "hostname '{}' starts or ends with a hyphen", h));
+      return;
+    }
+    for (const char c : h) {
+      const bool ok = (c >= 'a' && c <= 'z') ||
+                      (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '-';
+      if (!ok) {
+        Err("SC010", {}, std::format(
+            "hostname '{}' contains '{}'; a host label may hold only "
+            "letters, digits and hyphens", h, c),
+            "a dotted name belongs in DNS, not in the box's own name");
+        return;
+      }
+    }
   }
 
   auto CheckZoneNames() -> void {

@@ -31,8 +31,10 @@ class Parser {
  public:
   auto Run(const YAML::Node& doc) -> SystemConfig {
     SystemConfig cfg;
-    RequireMapKeys(doc, {"zones", "interfaces", "services"},
+    RequireMapKeys(doc, {"hostname", "zones", "interfaces",
+                         "services"},
                    "top level");
+    ParseHostname(doc["hostname"], &cfg);
     ParseZones(doc["zones"], &cfg);
     ParseInterfaces(doc["interfaces"], &cfg);
     ParseServices(doc["services"], &cfg);
@@ -271,6 +273,16 @@ class Parser {
       }
       cfg->dhcp.push_back(d);
     }
+  }
+
+  auto ParseHostname(const YAML::Node& n, SystemConfig* cfg)
+      -> void {
+    if (!n) return;
+    if (!n.IsScalar()) {
+      Err("SC102", SpanOf(n), "hostname must be a single name");
+      return;
+    }
+    cfg->hostname = n.as<std::string>("");
   }
 
   auto ParseNtp(const YAML::Node& n, SystemConfig* cfg) -> void {
