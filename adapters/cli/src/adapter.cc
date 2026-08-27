@@ -2676,6 +2676,7 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeNoDhcp(),
         MakeSetDns(),
         MakeNoDns(),
+        MakeSetHostname(),
         MakeSetNtp(),
         MakeNoNtp(),
         MakeSetMtu(),
@@ -2693,6 +2694,22 @@ class FwAdapter final : public cli::ProductAdapter {
       auto& e = *response.error;
       RenderError(e.code, e.message, e.hint, renderer);
       return;
+    }
+    // A system-config edit rejected by validation comes back as an OK
+    // response carrying `ok: false` and the diagnostics -- so that a
+    // renderer can show the whole list the way `check system` does,
+    // rather than one line of the first problem. Every verb renderer
+    // ignored it, so `set hostname not.a.label` printed NOTHING, was
+    // counted as a successful command, and left the operator with an
+    // unchanged file and no reason. Render them here, once, before
+    // any verb gets a chance to say nothing.
+    if (!response.data.empty()) {
+      const auto body = ParseData(response);
+      if (body.is_object() && body.contains("diagnostics") &&
+          !body.value("ok", true)) {
+        RenderDiagnostics(body, renderer);
+        return;
+      }
     }
     auto& wc = cmd.wire_command;
     if (wc == "show_status") {
@@ -3423,6 +3440,19 @@ class FwAdapter final : public cli::ProductAdapter {
          .required = false},
     };
     c.variadic = true;
+    return c;
+  }
+
+  static auto MakeSetHostname() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set hostname";
+    c.wire_command = "hostname_set";
+    c.help = "Name this box. A bare host label, not a dotted name — "
+             "the domain half belongs in DNS.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{.name = "name",
+               .help = "Host label, e.g. f-plant-1",
+               .required = true}};
     return c;
   }
 
