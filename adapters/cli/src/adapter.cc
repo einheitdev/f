@@ -1695,6 +1695,13 @@ auto RenderShowSystem(const Response& resp, Renderer& renderer)
     auto match = i.value("match", "");
     auto mode = i.value("mode", "none");
     auto addr = mode == "static" ? i.value("address", "") : mode;
+    // A dual-stack port is the normal case, and `set address` writes
+    // either family, so a column that shows only the v4 one lets an
+    // operator set a v6 address and never see it again.
+    const auto v6 = i.value("address6", std::string{});
+    if (!v6.empty()) {
+      addr = addr.empty() || addr == "none" ? v6 : addr + " " + v6;
+    }
     // PRESENT answers "is the port in the PINNED TO column here",
     // which is the only question the column can honestly ask. It used
     // to compare names, and so read `no` for a port that was present,
@@ -1990,6 +1997,23 @@ auto RenderShowTime(const Response& resp, Renderer& renderer)
              Cell{FormatDuration(j.value("uptime_seconds", 0LL))}});
   auto ref = j.value("reference", "");
   if (!ref.empty()) AddRow(t, {Cell{"reference"}, Cell{ref}});
+  // Configured, not achieved. `reference` above is who the clock is
+  // actually following; this is who it was told to follow, and when
+  // the two disagree that gap is the whole answer.
+  std::string sources;
+  for (const auto& u : j.value("upstreams", json::array())) {
+    if (!sources.empty()) sources += ", ";
+    sources += u.get<std::string>();
+  }
+  AddRow(t, {Cell{"configured source"},
+             sources.empty()
+                 ? Cell{"none — this box learns the time from nowhere",
+                        Semantic::Warn}
+                 : Cell{sources}});
+  const auto tz = j.value("timezone", std::string{});
+  AddRow(t, {Cell{"timezone"},
+             tz.empty() ? Cell{"(the image's own)", Semantic::Dim}
+                        : Cell{tz}});
   RenderFormatted(t, renderer);
 
   auto detail = j.value("detail", "");

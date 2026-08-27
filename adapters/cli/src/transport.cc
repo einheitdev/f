@@ -3098,6 +3098,7 @@ class FLocalTransport final
           {"match", i.match.value},
           {"mode", sc::AddressModeName(i.mode)},
           {"address", i.address},
+          {"address6", i.address6},
           {"gateway", i.gateway},
           {"zone", i.zone},
           {"presence", sc::PortPresenceName(p.presence)},
@@ -3192,7 +3193,17 @@ class FLocalTransport final
     if (!LoadSystem(req, &cfg, &fail)) return *fail;
 
     auto t = sc::QueryTime(cfg, sc::TimeSource{});
+    // Where the box was TOLD to look, alongside what it managed to
+    // do about it. `show time` answered whether the clock could be
+    // believed and not where it was supposed to be getting it, which
+    // is the next question every single time the answer is no.
+    json upstreams = json::array();
+    for (const auto& n : cfg.ntp) {
+      for (const auto& u : n.upstreams) upstreams.push_back(u);
+    }
     return MakeOk(req.id, {
+        {"upstreams", upstreams},
+        {"timezone", cfg.timezone},
         {"trust", sc::TimeTrustName(t.trust)},
         {"trustworthy", t.Trustworthy()},
         {"rtc", sc::RtcPresenceName(t.rtc)},
