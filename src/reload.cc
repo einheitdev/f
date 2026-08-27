@@ -44,14 +44,41 @@ auto ReadFileAll(const std::filesystem::path& p)
 }
 
 /// Generate a UTC version string: 20260414T200000Z.
-auto MakeVersionId() -> std::string {
+/// A bundle directory name that is not already taken.
+///
+/// Second granularity alone is not enough. Two reloads inside one
+/// second produced the SAME name, and `create_directories` on an
+/// existing path succeeds -- so the second compile wrote over the
+/// first bundle in place. That bundle can be the one `current`
+/// points at, and it is the one a confirmed reload's revert target
+/// names, so the way back could be quietly rewritten to be the thing
+/// it was meant to undo. Found by two reloads in a test running fast
+/// enough to land in the same second, which is also how an operator
+/// pasting two commands would find it.
+auto MakeVersionId(const std::filesystem::path& compiled_dir)
+    -> std::string {
   auto now = std::chrono::system_clock::now();
   auto t = std::chrono::system_clock::to_time_t(now);
   struct tm tm_utc{};
   gmtime_r(&t, &tm_utc);
   char buf[32];
   std::strftime(buf, sizeof(buf), "%Y%m%dT%H%M%SZ", &tm_utc);
-  return buf;
+  std::string base = buf;
+  if (compiled_dir.empty()) return base;
+  std::error_code ec;
+  if (!std::filesystem::exists(compiled_dir / base, ec)) {
+    return base;
+  }
+  // A suffix rather than sub-second precision: the name stays
+  // readable and sortable, and the retention sweep keeps ordering by
+  // it. Bounded so a wedged caller cannot spin here.
+  for (int n = 1; n < 100; ++n) {
+    auto cand = std::format("{}-{}", base, n);
+    if (!std::filesystem::exists(compiled_dir / cand, ec)) {
+      return cand;
+    }
+  }
+  return base;
 }
 
 /// Update /path/current → /path/<version> atomically.
@@ -154,6 +181,32 @@ auto RunCompiler(std::string_view fwl_path,
   }
 
   return stdout_buf;
+}
+
+auto RevertPolicy(Engine& e, const std::string& version)
+    -> std::expected<void, std::string> {
+  if (version.empty()) {
+    return std::unexpected("no version to revert to");
+  }
+  const auto dir =
+      std::filesystem::path(e.watcher.compiled_dir) / version;
+  if (!std::filesystem::exists(dir)) {
+    // The retention sweep could in principle have taken it, though
+    // it never prunes `current`. Say which version is missing --
+    // "revert failed" alone leaves nobody able to act.
+    return std::unexpected(std::format(
+        "bundle {} is no longer on disk", dir.string()));
+  }
+  auto applied = ApplyBundle(e, dir.string());
+  if (!applied) {
+    // The box keeps running whatever it has. A revert that cannot
+    // attach must not also detach.
+    return std::unexpected(applied.error().message);
+  }
+  // Only after the attach worked. Pointing `current` at a bundle
+  // that failed to load would hand the next boot the same trap.
+  UpdateCurrentSymlink(e.watcher.compiled_dir, version);
+  return {};
 }
 
 auto ApplyBundle(Engine& e, std::string_view bundle_dir)
@@ -338,7 +391,7 @@ auto ReloadFromSource(Engine& e)
                      "watcher not configured");
   }
 
-  auto version = MakeVersionId();
+  auto version = MakeVersionId(e.watcher.compiled_dir);
   auto bundle_dir =
       std::filesystem::path(e.watcher.compiled_dir) / version;
 

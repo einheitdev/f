@@ -378,6 +378,83 @@ auto HandleRequest(Engine& e, const std::string& req_str)
           {"program_updated", r->program_updated},
       }).dump();
     }
+    case Cmd::kReloadProgConfirmed: {
+      const std::string arg = req_str.substr(1);
+      long minutes = 0;
+      try {
+        minutes = std::stol(arg);
+      } catch (...) {
+        minutes = 0;
+      }
+      // A window under a minute cannot be confirmed by a human and a
+      // window over a day is not a safety net, it is a forgotten
+      // timer.
+      if (minutes < 1 || minutes > 1440) {
+        return std::format(
+            R"({{"error":"window must be 1-1440 minutes, got '{}'"}})",
+            arg);
+      }
+      // The version to go back to is decided BEFORE the reload, and
+      // an already-open window keeps its original target: the way
+      // back is the last policy someone confirmed, not the most
+      // recent unconfirmed one. Reloading twice inside a window and
+      // reverting to the first of the two would revert to something
+      // nobody had ever approved.
+      const std::string revert_to =
+          e.confirm.armed ? e.confirm.revert_to
+                          : CurrentVersion(e.watcher.compiled_dir);
+      if (revert_to.empty()) {
+        return std::string(
+            R"({"error":"this box is not running a bundle from the )"
+            R"(compiled directory, so there is nothing to revert to")"
+            R"(})");
+      }
+      auto r = ReloadFromSource(e);
+      if (!r) {
+        // Nothing was installed, so nothing is armed. An operator
+        // who sees a compile error must not also be left holding a
+        // timer.
+        return json({{"error", r.error().message}}).dump();
+      }
+      e.confirm.armed = true;
+      e.confirm.revert_to = revert_to;
+      // The bundle DIRECTORY, read back after the swap -- not
+      // ReloadResult::version, which is the manifest's format
+      // version ("0.4") and identical on every bundle this compiler
+      // has ever produced. `revert_to` is a directory, and a pending
+      // version that could not be compared against it is worse than
+      // no version at all.
+      e.confirm.pending = CurrentVersion(e.watcher.compiled_dir);
+      e.confirm.window_s = minutes * 60;
+      e.confirm.deadline_s =
+          static_cast<std::int64_t>(CurrentTimeS()) +
+          e.confirm.window_s;
+      spdlog::warn(
+          "policy {} is live but UNCONFIRMED; reverting to {} in "
+          "{} minute(s) unless confirmed",
+          r->version, revert_to, minutes);
+      return json({
+          {"status", "reloaded"},
+          {"version", e.confirm.pending},
+          {"program_updated", r->program_updated},
+          {"confirm_required", true},
+          {"revert_to", revert_to},
+          {"window_s", e.confirm.window_s},
+      }).dump();
+    }
+    case Cmd::kConfirmProg: {
+      if (!e.confirm.armed) {
+        return std::string(
+            R"({"error":"no policy is waiting to be confirmed"})");
+      }
+      const std::string version = e.confirm.pending;
+      e.confirm.armed = false;
+      e.confirm.revert_to.clear();
+      e.confirm.pending.clear();
+      spdlog::info("policy {} confirmed; revert timer disarmed",
+                   version);
+      return json({{"ok", true}, {"confirmed", version}}).dump();
+    }
     case Cmd::kGetZones: {
       // v0.4 multi-zone bundle topology. Empty on the single-program
       // path (no zones declared).
@@ -1212,6 +1289,37 @@ auto EngineRun(Engine& e, std::stop_token stop)
             std::chrono::steady_clock::now()
                 .time_since_epoch())
             .count());
+    // The revert timer. Checked here rather than on a thread of its
+    // own so it cannot fire while a control command is halfway
+    // through changing the very bundle it would replace.
+    if (e.confirm.armed &&
+        static_cast<std::int64_t>(CurrentTimeS()) >=
+            e.confirm.deadline_s) {
+      const std::string back_to = e.confirm.revert_to;
+      const std::string abandoned = e.confirm.pending;
+      // Disarmed first. A revert that throws or fails must not leave
+      // a timer that tries again every tick.
+      e.confirm.armed = false;
+      e.confirm.revert_to.clear();
+      e.confirm.pending.clear();
+      spdlog::warn(
+          "policy {} was never confirmed; reverting to {}",
+          abandoned, back_to);
+      if (auto rv = RevertPolicy(e, back_to); !rv) {
+        // The box keeps running the unconfirmed policy, which is the
+        // only thing left to run. Said at error level because it is
+        // the state an operator most needs to know about: the safety
+        // net did not catch.
+        spdlog::error(
+            "REVERT FAILED ({}). This box is still running the "
+            "unconfirmed policy {}. Fix the source and reload, or "
+            "restart fd to fall back to the last-known-good bundle.",
+            rv.error(), abandoned);
+      } else {
+        spdlog::warn("reverted to {}", back_to);
+      }
+    }
+
     auto evicted = e.conntrack.MaybeRunGc(now_ns);
     if (evicted > 0) {
       spdlog::debug("conntrack gc: evicted {} entries",
@@ -1298,6 +1406,16 @@ auto GetFullState(const Engine& e) -> nlohmann::json {
   // log level is: an operator editing /etc/f/rules.fw needs to
   // know whether that edit is already live or waiting for a
   // `commit`, and until now nothing said which.
+  // An unconfirmed policy is the most urgent thing `show status`
+  // can say, because it is the state with a clock on it.
+  j["policy_unconfirmed"] = e.confirm.armed;
+  if (e.confirm.armed) {
+    j["policy_pending"] = e.confirm.pending;
+    j["policy_revert_to"] = e.confirm.revert_to;
+    j["policy_revert_in_s"] =
+        e.confirm.deadline_s -
+        static_cast<std::int64_t>(CurrentTimeS());
+  }
   j["autoreload"] = e.watcher.running.load();
   j["autoreload_interval_s"] =
       static_cast<int64_t>(e.watcher.interval.count());

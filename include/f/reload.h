@@ -56,6 +56,14 @@ auto RunCompiler(std::string_view fwl_path,
 /// Apply an already-built bundle directory to the engine: reads
 /// manifest.json, reconciles the pins, loads every zone program and
 /// swaps it onto its interfaces atomically. Public for testability.
+/// Re-attach a bundle version that is already on disk and point
+/// `current` at it.
+///
+/// The way back from a confirmed reload nobody confirmed. Does not
+/// compile anything: the target is a bundle this box has already run.
+auto RevertPolicy(Engine& e, const std::string& version)
+    -> std::expected<void, std::string>;
+
 auto ApplyBundle(Engine& e, std::string_view bundle_dir)
     -> std::expected<ReloadResult, Error<ReloadError>>;
 

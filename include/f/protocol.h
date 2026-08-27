@@ -87,6 +87,18 @@ enum class Cmd : uint8_t {
   /// the timeout, and until now that advice named nothing he could
   /// reach.
   kSetConntrack = 16,
+
+  /// Reload the policy and arm a revert timer. Payload is the
+  /// window in minutes.
+  ///
+  /// The counterpart of `apply system confirmed`, and it exists for
+  /// the sharper case: a policy that loads cleanly and drops the
+  /// operator's own traffic looks, from inside the box, exactly like
+  /// one that worked.
+  kReloadProgConfirmed = 17,
+
+  /// Confirm the pending policy and disarm the timer.
+  kConfirmProg = 18,
 };
 
 }  // namespace f

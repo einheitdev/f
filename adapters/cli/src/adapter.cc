@@ -222,6 +222,18 @@ auto RenderShowStatus(const Response& resp,
             : lvl,
         raised ? Semantic::Warn : Semantic::Default);
   }
+  if (j.value("policy_unconfirmed", false)) {
+    // First, and loud. It is the only line in `show status` with a
+    // clock attached to it.
+    const auto left = j.value("policy_revert_in_s", 0);
+    row("policy",
+        std::format("{} is NOT CONFIRMED — reverting to {} in {}s "
+                    "unless `confirm firewall`",
+                    j.value("policy_pending", "the new policy"),
+                    j.value("policy_revert_to", "the previous one"),
+                    left),
+        Semantic::Warn);
+  }
   if (j.contains("autoreload")) {
     const bool on = j["autoreload"].get<bool>();
     const auto src = j.value("autoreload_source", std::string{});
@@ -1799,6 +1811,36 @@ auto RenderRouteEdit(const Response& response, Renderer& renderer)
   }
 }
 
+/// The result of `reload firewall` and `confirm firewall`.
+auto RenderPolicyReload(const Response& response, Renderer& renderer)
+    -> void {
+  const auto j = ParseData(response);
+  auto& out = renderer.Out();
+  if (!j.is_object()) return;
+
+  if (j.contains("confirmed")) {
+    out << std::format("policy {} confirmed; the revert timer is "
+                       "disarmed\n",
+                       j["confirmed"].get<std::string>());
+    return;
+  }
+  const auto version = j.value("version", "");
+  if (!j.value("confirm_required", false)) {
+    out << std::format("policy {} is live\n", version);
+    return;
+  }
+  const auto window = j.value("window_s", 0) / 60;
+  // The window is the point, so it leads. An operator who reads only
+  // the first line still knows there is a clock running.
+  out << std::format(
+      "policy {} is live but NOT CONFIRMED — in {} minute(s) this "
+      "box goes back to {}\n",
+      version, window, j.value("revert_to", "the previous policy"));
+  out << "  run `confirm firewall` to keep it\n";
+  out << "  if you have just cut your own access, do nothing and "
+         "wait\n";
+}
+
 auto RenderDiagnostics(const json& j, Renderer& renderer) -> bool {
   auto diags = j.value("diagnostics", json::array());
   if (diags.empty()) return false;
@@ -2896,6 +2938,7 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeSetLink(),
         MakeNoAddress(),
         MakeReload(),
+        MakeConfirmFirewall(),
     };
   }
 
@@ -2977,6 +3020,9 @@ class FwAdapter final : public cli::ProductAdapter {
       RenderDaemonSetting(response, renderer);
     } else if (wc == "show_routes") {
       RenderShowRoutes(response, renderer);
+    } else if (wc == "reload_firewall" ||
+               wc == "confirm_firewall") {
+      RenderPolicyReload(response, renderer);
     } else if (wc == "vlan_set") {
       RenderIfaceConfig(response, renderer);
     } else if (wc == "route_set" || wc == "route_delete") {
@@ -3961,7 +4007,32 @@ class FwAdapter final : public cli::ProductAdapter {
     CommandSpec c;
     c.path = "reload firewall";
     c.wire_command = "reload_firewall";
-    c.help = "Force recompile and hot-reload";
+    c.help = "Recompile the policy source and hot-swap it.\n\n"
+             "`reload firewall confirmed <minutes>` arms a revert "
+             "timer: the new policy goes live, and unless "
+             "`confirm firewall` arrives inside the window the box "
+             "puts the previous one back. Use it for any change you "
+             "are making over the network — a policy that loads "
+             "cleanly and drops your own traffic looks, from inside "
+             "the box, exactly like one that worked.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "confirmed",
+         .help = "the literal word `confirmed`",
+         .required = false},
+        {.name = "minutes",
+         .help = "revert window, 1 to 1440",
+         .required = false},
+    };
+    return c;
+  }
+
+  static auto MakeConfirmFirewall() -> CommandSpec {
+    CommandSpec c;
+    c.path = "confirm firewall";
+    c.wire_command = "confirm_firewall";
+    c.help = "Keep the policy from the last `reload firewall "
+             "confirmed` and disarm its revert timer.";
     c.role = RoleGate::OperatorOrAdmin;
     return c;
   }

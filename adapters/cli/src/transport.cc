@@ -97,6 +97,9 @@ enum : uint8_t {
   // Conntrack idle timeout and sweep interval. Runtime because the
   // moment they matter is a table filling up on a live box.
   kSetConntrack = 16,
+  // Reload with a revert timer, and the confirmation that disarms it.
+  kReloadProgConfirmed = 17,
+  kConfirmProg = 18,
 };
 }  // namespace fd_cmd
 
@@ -655,6 +658,9 @@ class FLocalTransport final
     }
     if (req.command == "reload_firewall") {
       return HandleReloadFirewall(req);
+    }
+    if (req.command == "confirm_firewall") {
+      return HandleConfirmFirewall(req);
     }
     if (req.command == "configure") {
       return HandleConfigure(req);
@@ -1295,7 +1301,38 @@ class FLocalTransport final
 
   auto HandleReloadFirewall(const proto::Request& req)
       -> proto::Response {
+    // `reload firewall confirmed <minutes>`.
+    if (!req.args.empty()) {
+      if (req.args[0] != "confirmed") {
+        return MakeErr(req.id, "bad_argument",
+            std::format("unexpected '{}'", req.args[0]),
+            "reload firewall [confirmed <minutes>]");
+      }
+      if (req.args.size() != 2) {
+        return MakeErr(req.id, "missing_args",
+            "Usage: reload firewall confirmed <minutes>");
+      }
+      const auto& m = req.args[1];
+      if (m.empty() ||
+          m.find_first_not_of("0123456789") != std::string::npos) {
+        return MakeErr(req.id, "bad_argument",
+            std::format("'{}' is not a number of minutes", m),
+            "1 to 1440");
+      }
+      if (auto err = RequireFd(req.id)) return *err;
+      auto reply = AskFd(fd_cmd::kReloadProgConfirmed, m);
+      if (!reply.ok) return MakeErr(req.id, "fd_error", reply.error);
+      return MakeOk(req.id, reply.body);
+    }
     return FdQuery(req.id, fd_cmd::kReloadProg);
+  }
+
+  auto HandleConfirmFirewall(const proto::Request& req)
+      -> proto::Response {
+    if (auto err = RequireFd(req.id)) return *err;
+    auto reply = AskFd(fd_cmd::kConfirmProg, "");
+    if (!reply.ok) return MakeErr(req.id, "fd_error", reply.error);
+    return MakeOk(req.id, reply.body);
   }
 
   /// `show counters [<name>]` — the policy's named `count` statements,
