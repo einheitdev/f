@@ -68,6 +68,14 @@ auto PersistLogLevel(const std::string& path,
                      const std::string& level)
     -> std::optional<std::string>;
 
+/// Rewrite one key inside the `watch:` block of the config file,
+/// preserving comments and the rest of the file. Returns an error
+/// message on failure, nullopt on success.
+auto PersistWatchKey(const std::string& path,
+                     const std::string& key,
+                     const std::string& value)
+    -> std::optional<std::string>;
+
 }  // namespace f
 
 #endif  // INCLUDE_F_CONFIG_H_

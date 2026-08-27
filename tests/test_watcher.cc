@@ -117,5 +117,47 @@ TEST(WatcherTest, LiveThreadDetectsChange) {
   std::filesystem::remove(src);
 }
 
+// `set autoreload` stops and restarts this thread at runtime. Both
+// halves need to survive the cycle: a watcher that only works the
+// first time it is started would leave a box reporting "autoreload
+// on" while nothing was ever reloaded again.
+TEST(WatcherRestartTest, ItStillDetectsChangesAfterAStopAndStart) {
+  auto src = MakeTempSource();
+  Watcher w;
+  ASSERT_TRUE(WatcherInit(w, src.string(), "/tmp",
+                          std::chrono::seconds{1}).has_value());
+  WatcherStart(w);
+  EXPECT_TRUE(w.running.load());
+  WatcherStop(w);
+  EXPECT_FALSE(w.running.load());
+
+  // What the interval-change path does between the two calls.
+  w.interval = std::chrono::seconds{1};
+  WatcherStart(w);
+  EXPECT_TRUE(w.running.load());
+
+  Touch(src, std::chrono::seconds{10});
+  std::ofstream(src, std::ios::app) << "allow tcp 22\n";
+  bool seen = false;
+  for (int i = 0; i < 50 && !seen; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    seen = WatcherConsumeReload(w);
+  }
+  WatcherStop(w);
+  EXPECT_TRUE(seen);
+  std::filesystem::remove(src);
+}
+
+TEST(WatcherRestartTest, StoppingTwiceIsNotAnError) {
+  // `set autoreload off` on a box where it is already off takes this
+  // path, and it must not join an unjoinable thread.
+  Watcher w;
+  ASSERT_TRUE(WatcherInit(w, MakeTempSource().string(), "/tmp",
+                          std::chrono::seconds{1}).has_value());
+  WatcherStop(w);
+  WatcherStop(w);
+  EXPECT_FALSE(w.running.load());
+}
+
 }  // namespace
 }  // namespace f

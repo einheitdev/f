@@ -222,6 +222,18 @@ auto RenderShowStatus(const Response& resp,
             : lvl,
         raised ? Semantic::Warn : Semantic::Default);
   }
+  if (j.contains("autoreload")) {
+    const bool on = j["autoreload"].get<bool>();
+    const auto src = j.value("autoreload_source", std::string{});
+    // On is the surprising state, not off: it means an edit to the
+    // source file goes live without anyone running `commit`.
+    row("autoreload",
+        on ? std::format("on, every {}s — {} goes live on change",
+                         j.value("autoreload_interval_s", 0),
+                         src.empty() ? "the source file" : src)
+           : "off — edits need `commit`",
+        on ? Semantic::Warn : Semantic::Default);
+  }
   if (j.contains("daemon")) {
     if (j["daemon"].is_string()) {
       auto v = j["daemon"].get<std::string>();
@@ -1650,6 +1662,49 @@ auto RenderShowLog(const Response& resp,
 
 /// Diagnostics render the way FWL renders a bad policy: named,
 /// located, refused — and never collapsed into "invalid config".
+/// A daemon setting that was changed and (usually) written down.
+///
+/// These verbs used to print nothing at all on success. Silence is
+/// the wrong answer twice over: it does not confirm the new value,
+/// and it hides the case that matters most -- applied to the running
+/// process but NOT written to the config file, which looks identical
+/// to success until the box reboots back to the old setting.
+auto RenderDaemonSetting(const Response& response, Renderer& renderer)
+    -> void {
+  const auto j = ParseData(response);
+  auto& out = renderer.Out();
+  if (!j.is_object()) return;
+  if (RenderDiagnostics(j, renderer)) return;
+
+  if (j.contains("level")) {
+    out << std::format("log level is now {}\n",
+                       j["level"].get<std::string>());
+  } else if (j.contains("enabled")) {
+    const bool on = j["enabled"].get<bool>();
+    const auto secs = j.value("interval_s", 0);
+    if (on) {
+      const auto src = j.value("source", std::string{});
+      out << std::format(
+          "autoreload is on — {} is checked every {}s and goes live "
+          "without `commit`\n",
+          src.empty() ? "the source file" : src, secs);
+    } else {
+      out << "autoreload is off — `reload firewall` is the only way "
+             "in\n";
+    }
+    if (j.contains("changed") && !j["changed"].get<bool>()) {
+      out << "  (it was already)\n";
+    }
+  }
+
+  if (j.value("persisted", true)) {
+    out << "  written to the config file; it survives a restart\n";
+  } else {
+    out << std::format("  NOT persisted: {}\n",
+                       j.value("note", "reason unknown"));
+  }
+}
+
 auto RenderDiagnostics(const json& j, Renderer& renderer) -> bool {
   auto diags = j.value("diagnostics", json::array());
   if (diags.empty()) return false;
@@ -2730,6 +2785,8 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeNoDns(),
         MakeSetDhcpDns(),
         MakeSetLogLevel(),
+        MakeSetAutoreload(),
+        MakeNoAutoreload(),
         MakeSetHostname(),
         MakeSetTimezone(),
         MakeNoHostname(),
@@ -2816,6 +2873,9 @@ class FwAdapter final : public cli::ProductAdapter {
                wc == "dns_set" || wc == "dns_delete" ||
                wc == "rollback_system") {
       RenderIfaceConfig(response, renderer);
+    } else if (wc == "autoreload_set" || wc == "autoreload_off" ||
+               wc == "log_level_set") {
+      RenderDaemonSetting(response, renderer);
     } else if (wc == "show_commits") {
       RenderShowCommits(response, renderer);
     } else if (wc == "configure" || wc == "commit" ||
@@ -3511,6 +3571,39 @@ class FwAdapter final : public cli::ProductAdapter {
     c.args = {{.name = "level",
                .help = "trace, debug, info, warn or error",
                .required = true}};
+    return c;
+  }
+
+  static auto MakeSetAutoreload() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set autoreload";
+    c.wire_command = "autoreload_set";
+    c.help = "Whether the box recompiles and hot-swaps the policy "
+             "when its source file changes on disk. With it on, an "
+             "edit is live within the poll interval and nobody runs "
+             "`commit`; with it off, `reload firewall` is the only "
+             "way in. Named autoreload, not watch, because `watch` "
+             "is already the command that repeats a show.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {
+        {.name = "state",
+         .help = "on, off, or interval",
+         .required = true},
+        {.name = "seconds",
+         .help = "poll interval, 1-3600, only with `interval`",
+         .required = false},
+    };
+    return c;
+  }
+
+  static auto MakeNoAutoreload() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no autoreload";
+    c.wire_command = "autoreload_off";
+    c.help = "Turn off source-file autoreload. Same as "
+             "`set autoreload off`, and here because every `set` on "
+             "this box has a `no`.";
+    c.role = RoleGate::AdminOnly;
     return c;
   }
 

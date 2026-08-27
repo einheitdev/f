@@ -67,6 +67,17 @@ enum class Cmd : uint8_t {
   /// had it open -- so "changed but not persisted" is a state it can
   /// report rather than a thing it cannot know.
   kSetLogLevel = 14,
+
+  /// Turn source-file autoreload on or off, and set its poll
+  /// interval. Payload is "on", "off", or "interval:<seconds>".
+  ///
+  /// The daemon owns this for the same reason it owns the log
+  /// level, plus one more: the watcher is a live thread. Rewriting
+  /// the config file from outside would change what a restart does
+  /// without changing what the running box does, and the gap
+  /// between those two is exactly the kind of thing an operator
+  /// discovers at the worst moment.
+  kSetAutoreload = 15,
 };
 
 }  // namespace f

@@ -194,4 +194,88 @@ auto PersistLogLevel(const std::string& path,
   return std::nullopt;
 }
 
+auto PersistWatchKey(const std::string& path,
+                     const std::string& key,
+                     const std::string& value)
+    -> std::optional<std::string> {
+  // Same line-wise reasoning as PersistLogLevel, one level deeper.
+  // `watch:` is a block, so the key has to be found within the
+  // block's own indented span: a bare search for "enabled:" would
+  // happily rewrite some other section's enabled flag, and the
+  // operator would not find out until the wrong thing turned on.
+  std::vector<std::string> lines;
+  {
+    std::ifstream in{path};
+    if (in) {
+      for (std::string line; std::getline(in, line);) {
+        lines.push_back(line);
+      }
+    }
+  }
+
+  const auto indent_of = [](const std::string& l) -> size_t {
+    return l.find_first_not_of(" \t");
+  };
+  const auto is_blank = [&](const std::string& l) {
+    return indent_of(l) == std::string::npos;
+  };
+
+  size_t header = lines.size();
+  for (size_t i = 0; i < lines.size(); ++i) {
+    if (lines[i].rfind("watch:", 0) == 0) {
+      header = i;
+      break;
+    }
+  }
+  if (header == lines.size()) {
+    // No block at all. Append one rather than refusing: a daemon
+    // whose config file predates this key should still be able to
+    // record the operator's answer.
+    lines.push_back("watch:");
+    lines.push_back(std::format("  {}: {}", key, value));
+  } else {
+    // The block runs until the next line that starts in column 0.
+    size_t end = header + 1;
+    for (; end < lines.size(); ++end) {
+      if (is_blank(lines[end])) continue;
+      if (indent_of(lines[end]) == 0) break;
+    }
+    const std::string prefix = key + ":";
+    bool replaced = false;
+    size_t insert_at = header + 1;
+    for (size_t i = header + 1; i < end; ++i) {
+      if (is_blank(lines[i])) continue;
+      const size_t col = indent_of(lines[i]);
+      if (lines[i].compare(col, prefix.size(), prefix) == 0) {
+        lines[i] = std::format("{}{}: {}",
+                               lines[i].substr(0, col), key, value);
+        replaced = true;
+        break;
+      }
+      // Track the last real key so a new one lands inside the
+      // block rather than above its existing contents.
+      insert_at = i + 1;
+    }
+    if (!replaced) {
+      lines.insert(lines.begin() + static_cast<long>(insert_at),
+                   std::format("  {}: {}", key, value));
+    }
+  }
+
+  const std::string tmp = path + ".tmp";
+  {
+    std::ofstream out{tmp, std::ios::trunc};
+    if (!out) return std::format("cannot write {}", tmp);
+    for (const auto& line : lines) out << line << "\n";
+    if (!out) return std::format("writing {} failed", tmp);
+  }
+  std::error_code ec;
+  std::filesystem::rename(tmp, path, ec);
+  if (ec) {
+    std::filesystem::remove(tmp, ec);
+    return std::format("cannot replace {}: {}", path, ec.message());
+  }
+  return std::nullopt;
+}
+
 }  // namespace f

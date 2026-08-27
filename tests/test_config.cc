@@ -226,5 +226,105 @@ TEST(LogLevelTest, AnUnwritablePathIsReportedNotSwallowed) {
   EXPECT_TRUE(err.has_value());
 }
 
+TEST(AutoreloadTest, TheKeyIsRewrittenInsideItsBlock) {
+  auto path = std::filesystem::temp_directory_path() /
+              "f-watch-rewrite.yaml";
+  std::ofstream(path) << "# top note\n"
+                      << "log_level: info\n"
+                      << "watch:\n"
+                      << "  # why this box hot-reloads\n"
+                      << "  enabled: true\n"
+                      << "  interval: 5s\n"
+                      << "  source: /etc/f/rules.fw\n";
+  ASSERT_FALSE(
+      PersistWatchKey(path.string(), "enabled", "false").has_value());
+  std::ifstream in(path);
+  std::string body((std::istreambuf_iterator<char>(in)), {});
+  EXPECT_NE(body.find("  enabled: false"), std::string::npos) << body;
+  EXPECT_EQ(body.find("enabled: true"), std::string::npos) << body;
+  // Indentation and comments both survive; a two-space key that came
+  // back at column 0 would move out of the block it belongs to.
+  EXPECT_NE(body.find("# why this box hot-reloads"),
+            std::string::npos) << body;
+  EXPECT_NE(body.find("  source: /etc/f/rules.fw"),
+            std::string::npos) << body;
+  std::filesystem::remove(path);
+}
+
+TEST(AutoreloadTest, ASimilarKeyInAnotherBlockIsLeftAlone) {
+  // The reason this is line-wise-within-a-block and not a bare
+  // search: `enabled` is not a rare word in a config file, and
+  // rewriting the wrong one turns something else on silently.
+  auto path = std::filesystem::temp_directory_path() /
+              "f-watch-scope.yaml";
+  std::ofstream(path) << "dhcp:\n"
+                      << "  enabled: true\n"
+                      << "watch:\n"
+                      << "  enabled: true\n";
+  ASSERT_FALSE(
+      PersistWatchKey(path.string(), "enabled", "false").has_value());
+  std::ifstream in(path);
+  std::string body((std::istreambuf_iterator<char>(in)), {});
+  EXPECT_NE(body.find("dhcp:\n  enabled: true\n"), std::string::npos)
+      << body;
+  EXPECT_NE(body.find("watch:\n  enabled: false\n"),
+            std::string::npos) << body;
+  std::filesystem::remove(path);
+}
+
+TEST(AutoreloadTest, AMissingKeyIsAddedInsideTheBlock) {
+  auto path = std::filesystem::temp_directory_path() /
+              "f-watch-add.yaml";
+  std::ofstream(path) << "watch:\n"
+                      << "  source: /etc/f/rules.fw\n"
+                      << "log_level: info\n";
+  ASSERT_FALSE(
+      PersistWatchKey(path.string(), "enabled", "true").has_value());
+  auto cfg = ParseConfigFile(path.string());
+  ASSERT_TRUE(cfg.has_value()) << cfg.error().message;
+  EXPECT_TRUE(cfg->watch_enabled);
+  EXPECT_EQ(cfg->watch_source, "/etc/f/rules.fw");
+  std::filesystem::remove(path);
+}
+
+TEST(AutoreloadTest, AMissingBlockIsCreated) {
+  auto path = std::filesystem::temp_directory_path() /
+              "f-watch-noblock.yaml";
+  std::ofstream(path) << "log_level: info\n";
+  ASSERT_FALSE(
+      PersistWatchKey(path.string(), "interval", "30s").has_value());
+  auto cfg = ParseConfigFile(path.string());
+  ASSERT_TRUE(cfg.has_value()) << cfg.error().message;
+  EXPECT_EQ(cfg->watch_interval, std::chrono::seconds{30});
+  std::filesystem::remove(path);
+}
+
+TEST(AutoreloadTest, PersistedStateIsWhatTheNextBootReads) {
+  // The whole claim: turning autoreload off at the CLI is still off
+  // after a restart. Anything less and the operator who disabled it
+  // finds it running again after the next reboot.
+  auto path = std::filesystem::temp_directory_path() /
+              "f-watch-roundtrip.yaml";
+  std::ofstream(path) << "watch:\n"
+                      << "  enabled: true\n"
+                      << "  interval: 5s\n"
+                      << "  source: /etc/f/rules.fw\n";
+  ASSERT_FALSE(
+      PersistWatchKey(path.string(), "enabled", "false").has_value());
+  ASSERT_FALSE(
+      PersistWatchKey(path.string(), "interval", "17s").has_value());
+  auto cfg = ParseConfigFile(path.string());
+  ASSERT_TRUE(cfg.has_value()) << cfg.error().message;
+  EXPECT_FALSE(cfg->watch_enabled);
+  EXPECT_EQ(cfg->watch_interval, std::chrono::seconds{17});
+  std::filesystem::remove(path);
+}
+
+TEST(AutoreloadTest, AnUnwritablePathIsReportedNotSwallowed) {
+  auto err = PersistWatchKey("/proc/f-nope/fd.yaml", "enabled",
+                             "true");
+  EXPECT_TRUE(err.has_value());
+}
+
 }  // namespace
 }  // namespace f

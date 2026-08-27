@@ -205,6 +205,93 @@ auto HandleRequest(Engine& e, const std::string& req_str)
       return std::format(
           R"({{"ok":true,"level":"{}","persisted":true}})", level);
     }
+    case Cmd::kSetAutoreload: {
+      const std::string arg = req_str.substr(1);
+      const bool running = e.watcher.running.load();
+
+      if (arg.rfind("interval:", 0) == 0) {
+        const std::string secs = arg.substr(9);
+        long v = 0;
+        try {
+          v = std::stol(secs);
+        } catch (...) {
+          v = 0;
+        }
+        // An interval of zero is a busy loop on the filesystem and
+        // an interval of an hour is indistinguishable from off.
+        if (v < 1 || v > 3600) {
+          return std::format(
+              R"({{"error":"interval must be 1-3600 seconds, got )"
+              R"('{}'"}})", secs);
+        }
+        // Stop before writing `interval` and start after. Not
+        // cosmetic: the polling thread reads `w.interval` every
+        // iteration and it is a plain value, so writing it under a
+        // live thread is a data race. Stopping also means the new
+        // interval takes effect now rather than after one more
+        // sleep at the old one.
+        if (running) WatcherStop(e.watcher);
+        e.watcher.interval = std::chrono::seconds{v};
+        if (running) WatcherStart(e.watcher);
+        auto err = e.config_path.empty()
+                       ? std::optional<std::string>{"no config file"}
+                       : PersistWatchKey(e.config_path, "interval",
+                                         std::format("{}s", v));
+        spdlog::info("autoreload interval is now {}s", v);
+        json out{{"ok", true},
+                 {"interval_s", v},
+                 {"enabled", running},
+                 {"persisted", !err.has_value()}};
+        if (err) {
+          out["note"] =
+              std::format("applied, but {} — it will revert on "
+                          "restart", *err);
+        }
+        return out.dump();
+      }
+
+      if (arg != "on" && arg != "off") {
+        return std::format(
+            R"({{"error":"expected on, off or interval:<seconds>, )"
+            R"(got '{}'"}})", arg);
+      }
+      const bool want = arg == "on";
+
+      // Refuse rather than start a watcher with nothing to watch.
+      // A thread polling the empty string would report "autoreload
+      // on" in `show status` and never reload anything.
+      if (want && e.watcher.source_path.empty()) {
+        return std::string(
+            R"({"error":"no watch source is configured; set )"
+            R"(watch.source in the config file first"})");
+      }
+
+      if (want != running) {
+        if (want) {
+          WatcherStart(e.watcher);
+        } else {
+          WatcherStop(e.watcher);
+        }
+        spdlog::info("autoreload is now {}", want ? "on" : "off");
+      }
+
+      auto err = e.config_path.empty()
+                     ? std::optional<std::string>{"no config file"}
+                     : PersistWatchKey(e.config_path, "enabled",
+                                       want ? "true" : "false");
+      json out{{"ok", true},
+               {"enabled", want},
+               {"changed", want != running},
+               {"interval_s",
+                static_cast<int64_t>(e.watcher.interval.count())},
+               {"source", e.watcher.source_path},
+               {"persisted", !err.has_value()}};
+      if (err) {
+        out["note"] = std::format(
+            "applied, but {} — it will revert on restart", *err);
+      }
+      return out.dump();
+    }
     case Cmd::kStop: {
       spdlog::info("Received stop command.");
       e.state.store(EngineState::kStopping,
@@ -1061,6 +1148,15 @@ auto GetFullState(const Engine& e) -> nlohmann::json {
   // confirm it is still raised.
   j["log_level"] = e.log_level;
   j["log_level_persisted_to"] = e.config_path;
+  // Whether this box recompiles and hot-swaps the policy when the
+  // source file changes. Worth reporting for the same reason the
+  // log level is: an operator editing /etc/f/rules.fw needs to
+  // know whether that edit is already live or waiting for a
+  // `commit`, and until now nothing said which.
+  j["autoreload"] = e.watcher.running.load();
+  j["autoreload_interval_s"] =
+      static_cast<int64_t>(e.watcher.interval.count());
+  j["autoreload_source"] = e.watcher.source_path;
 
   // Each component reports its own state.
   //

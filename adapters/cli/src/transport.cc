@@ -90,6 +90,10 @@ enum : uint8_t {
   // the config file, not this process: one writer on a root-owned
   // file, and it works when the operator is not root.
   kSetLogLevel = 14,
+  // Start or stop the source-file watcher and set its interval. The
+  // daemon owns it because the watcher is a live thread there; a
+  // CLI-side file write would change the next boot and not the box.
+  kSetAutoreload = 15,
 };
 }  // namespace fd_cmd
 
@@ -724,6 +728,12 @@ class FLocalTransport final
     if (req.command == "log_level_set") {
       return HandleSetLogLevel(req);
     }
+    if (req.command == "autoreload_set") {
+      return HandleSetAutoreload(req);
+    }
+    if (req.command == "autoreload_off") {
+      return HandleAutoreloadOff(req);
+    }
     if (req.command == "dhcp_dns_set") {
       return HandleDhcpDnsSet(req);
     }
@@ -1155,6 +1165,60 @@ class FLocalTransport final
     // disagreeing until the next restart.
     if (auto err = RequireFd(req.id)) return *err;
     auto reply = AskFd(fd_cmd::kSetLogLevel, level);
+    if (!reply.ok) return MakeErr(req.id, "fd_error", reply.error);
+    return MakeOk(req.id, reply.body);
+  }
+
+  auto HandleSetAutoreload(const proto::Request& req)
+      -> proto::Response {
+    if (req.args.empty()) {
+      return MakeErr(req.id, "missing_args",
+          "Usage: set autoreload <on|off|interval> [seconds]");
+    }
+    const auto& what = req.args[0];
+    std::string payload;
+    if (what == "on" || what == "off") {
+      if (req.args.size() > 1) {
+        return MakeErr(req.id, "bad_argument",
+            std::format("'{}' takes no further argument", what),
+            "set the poll rate with `set autoreload interval <s>`");
+      }
+      payload = what;
+    } else if (what == "interval") {
+      if (req.args.size() != 2) {
+        return MakeErr(req.id, "missing_args",
+            "Usage: set autoreload interval <seconds>");
+      }
+      // Range-check in the daemon, which owns the watcher; only the
+      // shape is the CLI's business.
+      const auto& secs = req.args[1];
+      if (secs.empty() ||
+          secs.find_first_not_of("0123456789") != std::string::npos) {
+        return MakeErr(req.id, "bad_argument",
+            std::format("'{}' is not a whole number of seconds",
+                        secs),
+            "1 to 3600");
+      }
+      payload = "interval:" + secs;
+    } else {
+      return MakeErr(req.id, "bad_argument",
+          std::format("'{}' is not on, off or interval", what),
+          "set autoreload on | off | interval <seconds>");
+    }
+    // Same reasoning as the log level: the watcher is a live thread
+    // in fd, so with fd down there is nothing to start or stop and
+    // writing the file alone would make a restart disagree with what
+    // the operator was told.
+    if (auto err = RequireFd(req.id)) return *err;
+    auto reply = AskFd(fd_cmd::kSetAutoreload, payload);
+    if (!reply.ok) return MakeErr(req.id, "fd_error", reply.error);
+    return MakeOk(req.id, reply.body);
+  }
+
+  auto HandleAutoreloadOff(const proto::Request& req)
+      -> proto::Response {
+    if (auto err = RequireFd(req.id)) return *err;
+    auto reply = AskFd(fd_cmd::kSetAutoreload, "off");
     if (!reply.ok) return MakeErr(req.id, "fd_error", reply.error);
     return MakeOk(req.id, reply.body);
   }
