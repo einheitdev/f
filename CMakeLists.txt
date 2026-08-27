@@ -24,6 +24,21 @@ project(f
   VERSION 0.1.0
 )
 
+# Build identity, regenerated on every build. See
+# cmake/StampVersion.cmake for why this is not a configure_file.
+set(F_VERSION_HEADER ${CMAKE_BINARY_DIR}/generated/f/version.h)
+file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/generated/f)
+add_custom_target(f-version ALL
+  COMMAND ${CMAKE_COMMAND}
+          -DSRC_DIR=${CMAKE_SOURCE_DIR}
+          -DOUT_FILE=${F_VERSION_HEADER}
+          -DPROJ_VERSION=${PROJECT_VERSION}
+          -DBUILD_TYPE=$<CONFIG>
+          -P ${CMAKE_SOURCE_DIR}/cmake/StampVersion.cmake
+  BYPRODUCTS ${F_VERSION_HEADER}
+  COMMENT "Stamping build identity")
+include_directories(${CMAKE_BINARY_DIR}/generated)
+
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 11)

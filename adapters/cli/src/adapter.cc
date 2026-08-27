@@ -1864,6 +1864,108 @@ auto RenderLogRemote(const Response& response, Renderer& renderer)
   }
 }
 
+/// What this box is running.
+auto RenderShowVersion(const Response& response, Renderer& renderer)
+    -> void {
+  const auto j = ParseData(response);
+  if (!j.is_object()) return;
+  Table t;
+  AddColumn(t, "COMPONENT", Align::Left, Priority::High);
+  AddColumn(t, "VERSION", Align::Left, Priority::High);
+  AddColumn(t, "BUILD", Align::Left, Priority::High);
+
+  const auto cli_sha = j.value("cli_git_sha", "");
+  AddRow(t, {Cell{"cli"}, Cell{j.value("cli_version", "")},
+             Cell{cli_sha}});
+  if (!j.value("fd_running", false)) {
+    AddRow(t, {Cell{"fd"}, Cell{"-", Semantic::Dim},
+               Cell{"not running", Semantic::Warn}});
+  } else {
+    const auto fd_sha = j.value("fd_git_sha", "");
+    // Highlighted when they disagree, because that is the whole
+    // reason both are shown.
+    AddRow(t, {Cell{"fd"}, Cell{j.value("fd_version", "")},
+               fd_sha == cli_sha ? Cell{fd_sha}
+                                 : Cell{fd_sha, Semantic::Warn}});
+  }
+  RenderFormatted(t, renderer);
+
+  auto& out = renderer.Out();
+  if (j.value("fd_running", false) &&
+      j.value("fd_git_sha", "") != cli_sha) {
+    out << "the CLI and the daemon are different builds — an "
+           "install stopped part-way\n";
+  }
+  if (cli_sha.find("-dirty") != std::string::npos) {
+    // Not a warning about hygiene. A dirty build is not the commit
+    // it names, so the sha cannot be used to look up what is in it.
+    out << "built from an uncommitted tree: this is not exactly any "
+           "commit\n";
+  }
+}
+
+/// What the last boot-restore did.
+auto RenderShowBoot(const Response& response, Renderer& renderer)
+    -> void {
+  const auto j = ParseData(response);
+  auto& out = renderer.Out();
+  if (!j.is_object()) return;
+
+  auto flag = [&](const char* k) {
+    return j.value(k, std::string{}) == "true";
+  };
+  if (!flag("have_report")) {
+    // Not the same as a healthy boot. It means the boot apply has
+    // never run on this box.
+    out << "no boot report — the boot-restore has never run here\n";
+    return;
+  }
+
+  if (flag("stale")) {
+    // The load-bearing case. A boot where the unit never ran leaves
+    // the previous boot's report in place, and it would otherwise
+    // read as a clean boot.
+    out << "this report is from an EARLIER boot — the boot-restore "
+           "did not run on this one\n";
+  }
+
+  Table t;
+  AddColumn(t, "FIELD", Align::Left, Priority::High);
+  AddColumn(t, "VALUE", Align::Left, Priority::High);
+  const bool ok = flag("ok");
+  AddRow(t, {Cell{"outcome"},
+             ok ? Cell{"every step succeeded", Semantic::Good}
+                : Cell{"a step FAILED", Semantic::Warn}});
+  AddRow(t, {Cell{"at"}, Cell{j.value("at", "")}});
+  AddRow(t, {Cell{"revision applied"}, Cell{j.value("revision", "")}});
+  AddRow(t, {Cell{"paths"}, Cell{j.value("paths", "")}});
+  AddRow(t, {Cell{"took"},
+             Cell{j.value("duration_ms", "") + " ms"}});
+  if (flag("seeded_factory")) {
+    AddRow(t, {Cell{"first boot"},
+               Cell{"seeded the factory configuration"}});
+  }
+  if (flag("reverted_pending")) {
+    AddRow(t, {Cell{"confirm window"},
+               Cell{"an unconfirmed commit was reverted",
+                    Semantic::Warn}});
+  }
+  const auto conflicts = j.value("reconcile_conflicts", "0");
+  AddRow(t, {Cell{"box disagreed on"},
+             conflicts == "0"
+                 ? Cell{"nothing"}
+                 : Cell{conflicts + " path(s)", Semantic::Warn}});
+  RenderFormatted(t, renderer);
+
+  if (conflicts != "0") {
+    // The out-of-band-change signal, and the one line here worth
+    // acting on: reality did not accept, or has already drifted
+    // from, what was committed.
+    out << "a nonzero disagreement means the box did not accept, or "
+           "has already drifted from, the committed configuration\n";
+  }
+}
+
 auto RenderDiagnostics(const json& j, Renderer& renderer) -> bool {
   auto diags = j.value("diagnostics", json::array());
   if (diags.empty()) return false;
@@ -2958,6 +3060,8 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeNoLogRemote(),
         MakeNoRoute(),
         MakeShowRoutes(),
+        MakeShowVersion(),
+        MakeShowBoot(),
         MakeNoNtp(),
         MakeSetMtu(),
         MakeSetLink(),
@@ -3043,6 +3147,10 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "autoreload_set" || wc == "autoreload_off" ||
                wc == "log_level_set" || wc == "conntrack_set") {
       RenderDaemonSetting(response, renderer);
+    } else if (wc == "show_boot") {
+      RenderShowBoot(response, renderer);
+    } else if (wc == "show_version") {
+      RenderShowVersion(response, renderer);
     } else if (wc == "show_routes") {
       RenderShowRoutes(response, renderer);
     } else if (wc == "reload_firewall" ||
@@ -3881,6 +3989,35 @@ class FwAdapter final : public cli::ProductAdapter {
     c.args = {{.name = "prefix",
                .help = "destination of the route to remove",
                .required = true}};
+    return c;
+  }
+
+  static auto MakeShowBoot() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show boot";
+    c.wire_command = "show_boot";
+    c.help = "What the last boot did: which revision was applied, "
+             "whether every step worked, and whether the box "
+             "disagreed with the configuration once it was on.\n\n"
+             "Also says when the report belongs to an EARLIER boot, "
+             "which is how a boot-restore that never ran shows up — "
+             "otherwise it reads as a healthy boot, because the "
+             "previous one's report is still sitting there.";
+    c.role = RoleGate::AnyAuthenticated;
+    return c;
+  }
+
+  static auto MakeShowVersion() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show version";
+    c.wire_command = "show_version";
+    c.help = "What software this box is running — both this CLI and "
+             "the daemon it is talking to. They can differ: an "
+             "interrupted install leaves some components replaced "
+             "and some not, and a CLI talking to a daemon from "
+             "another build is the state that produces symptoms "
+             "nobody can reproduce.";
+    c.role = RoleGate::AnyAuthenticated;
     return c;
   }
 

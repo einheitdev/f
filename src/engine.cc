@@ -2,6 +2,7 @@
 /// @brief BPF engine: load, attach, pin, ZMQ control loop.
 
 #include "f/config.h"
+#include "f/version.h"
 #include "f/watcher.h"
 #include "f/engine.h"
 #include "f/reload.h"
@@ -1187,6 +1188,31 @@ auto NotifySystemd(const std::string& message) -> void {
   ::close(fd);
 }
 
+/// How often to pet the systemd watchdog, in seconds. 0 disables.
+///
+/// Half the interval systemd asked for, which is the documented
+/// convention: it leaves a whole period of slack for a loop that ran
+/// late without letting a loop that stopped go unnoticed for long.
+auto WatchdogPeriodS() -> std::int64_t {
+  const char* usec = ::getenv("WATCHDOG_USEC");
+  if (usec == nullptr || *usec == '\0') return 0;
+  // Only ours. systemd sets WATCHDOG_PID when the notification is
+  // meant for a specific process; a child that inherited the
+  // environment must not answer on the parent's behalf.
+  if (const char* pid = ::getenv("WATCHDOG_PID");
+      pid != nullptr && *pid != '\0') {
+    if (std::string(pid) != std::to_string(::getpid())) return 0;
+  }
+  std::int64_t v = 0;
+  try {
+    v = std::stoll(usec);
+  } catch (...) {
+    return 0;
+  }
+  const std::int64_t half = v / 2'000'000;
+  return half > 0 ? half : 1;
+}
+
 }  // namespace
 
 auto EngineRun(Engine& e, std::stop_token stop)
@@ -1194,6 +1220,21 @@ auto EngineRun(Engine& e, std::stop_token stop)
   e.state.store(EngineState::kRunning);
   spdlog::info("Engine running. {} interfaces.",
                e.ifaces.count);
+
+  const std::int64_t watchdog_period_s = WatchdogPeriodS();
+  std::int64_t last_watchdog_s = 0;
+  if (watchdog_period_s > 0) {
+    spdlog::info("systemd watchdog: petting every {}s",
+                 watchdog_period_s);
+  } else {
+    // Said out loud. Without it a hung fd runs forever: the datapath
+    // keeps filtering, so the only symptom is that conntrack stops
+    // being collected and a pending `reload firewall confirmed`
+    // never reverts.
+    spdlog::info(
+        "systemd watchdog: not armed (no WATCHDOG_USEC) — a hung fd "
+        "will not be restarted");
+  }
 
   // Readiness means "the datapath is armed", not "the process
   // started". With Type=simple, systemd considers the unit started
@@ -1289,6 +1330,22 @@ auto EngineRun(Engine& e, std::stop_token stop)
             std::chrono::steady_clock::now()
                 .time_since_epoch())
             .count());
+    // Pet the watchdog, from the main loop and from nowhere else.
+    //
+    // The whole value of this is that it stops when the loop stops.
+    // A ping on its own thread would keep answering while conntrack
+    // GC, NAT GC, the source watcher and the revert timer below had
+    // all quietly stopped running — which is to say it would report
+    // health precisely when there is none. The datapath keeps
+    // filtering through such a hang, so nothing else notices.
+    if (watchdog_period_s > 0) {
+      const auto now_s = static_cast<std::int64_t>(CurrentTimeS());
+      if (now_s - last_watchdog_s >= watchdog_period_s) {
+        NotifySystemd("WATCHDOG=1\n");
+        last_watchdog_s = now_s;
+      }
+    }
+
     // The revert timer. Checked here rather than on a thread of its
     // own so it cannot fire while a control command is halfway
     // through changing the very bundle it would replace.
@@ -1395,6 +1452,15 @@ auto GetFullState(const Engine& e) -> nlohmann::json {
 
   // Engine metadata.
   j["pid"] = static_cast<uint32_t>(getpid());
+  // What this daemon IS, not just that it is running. `show version`
+  // compares it against the CLI's own: f-install can leave an
+  // upgrade half-done (it reports a file it could not write and
+  // carries on, which is right for an install), and a CLI talking to
+  // a daemon from a different build is the state that produces
+  // symptoms nobody can reproduce.
+  j["fd_version"] = kVersion;
+  j["fd_git_sha"] = kGitSha;
+  j["fd_build_type"] = kBuildType;
   j["uptime_s"] = CurrentTimeS() - e.start_time_s;
   // What is running, not what someone believes they set. A level
   // raised to catch a fault is worth nothing if nobody can

@@ -79,6 +79,17 @@ RuntimeDirectory=f
 RuntimeDirectoryPreserve=yes
 
 LimitMEMLOCK=infinity
+# A hung fd is invisible without this. The datapath keeps filtering
+# through a deadlock, so the only symptoms are silent: conntrack and
+# NAT stop being collected, autoreload stops reloading, and a pending
+# `reload firewall confirmed` never reverts — the dead-man's switch
+# is checked in the same loop that would be dead.
+#
+# fd pets this from its MAIN LOOP and from nowhere else, so the ping
+# stops when the work stops. 30s against a loop that runs every
+# 100ms is a wide margin; the point is to catch a stop, not a stall.
+# `Restart=on-failure` covers a watchdog timeout.
+WatchdogSec=30s
 Restart=on-failure
 RestartSec=2s
 TimeoutStopSec=10s

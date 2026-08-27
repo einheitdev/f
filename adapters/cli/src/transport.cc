@@ -2,6 +2,7 @@
 /// @brief Local transport: BPF map reads + raw ZMQ to fd.
 
 #include "adapters/fw/transport.h"
+#include "f/version.h"
 
 #include <arpa/inet.h>
 #include <ifaddrs.h>
@@ -782,6 +783,12 @@ class FLocalTransport final
     if (req.command == "show_routes") {
       return HandleShowRoutes(req);
     }
+    if (req.command == "show_version") {
+      return HandleShowVersion(req);
+    }
+    if (req.command == "show_boot") {
+      return HandleShowBoot(req);
+    }
     if (req.command == "ntp_delete") {
       return HandleNtpDelete(req);
     }
@@ -1284,6 +1291,50 @@ class FLocalTransport final
     auto reply = AskFd(fd_cmd::kSetConntrack, key + ":" + secs);
     if (!reply.ok) return MakeErr(req.id, "fd_error", reply.error);
     return MakeOk(req.id, reply.body);
+  }
+
+  auto HandleShowBoot(const proto::Request& req)
+      -> proto::Response {
+    if (!ConfdAvailable()) {
+      return MakeErr(req.id, "no_confd",
+          "f-confd is not running, and it is what records what the "
+          "last boot did",
+          "systemctl start f-confd; the journal for f-confd covers "
+          "boots it was running for");
+    }
+    auto resp = ConfdRequest(req, "show_boot");
+    if (!resp) return MakeErr(req.id, "confd_error", resp.error());
+    if (resp->status != proto::ResponseStatus::Ok) {
+      return MakeErr(req.id, "confd_error",
+                     resp->error ? resp->error->message
+                                 : "f-confd refused");
+    }
+    auto body = ParseKv(std::string(resp->data.begin(),
+                                    resp->data.end()));
+    return MakeOk(req.id, body);
+  }
+
+  auto HandleShowVersion(const proto::Request& req)
+      -> proto::Response {
+    json j = {
+        {"cli_version", ::f::kVersion},
+        {"cli_git_sha", ::f::kGitSha},
+        {"cli_build_type", ::f::kBuildType},
+    };
+    // The daemon's identity too, and its absence reported as its own
+    // state. "fd is not running" and "fd is a different build" are
+    // different problems and the second one is the one nobody thinks
+    // to check.
+    auto reply = AskFd(fd_cmd::kGetStatus);
+    if (reply.ok && reply.body.is_object()) {
+      j["fd_running"] = true;
+      j["fd_version"] = reply.body.value("fd_version", "");
+      j["fd_git_sha"] = reply.body.value("fd_git_sha", "");
+      j["fd_build_type"] = reply.body.value("fd_build_type", "");
+    } else {
+      j["fd_running"] = false;
+    }
+    return MakeOk(req.id, j);
   }
 
   auto HandleShowStatus(const proto::Request& req)
