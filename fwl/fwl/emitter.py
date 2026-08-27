@@ -2141,9 +2141,14 @@ def _referenced_fields(program: ast.Program) -> set[str]:
   # Conntrack builds its 5-tuple from the L4 ports and tests the SYN
   # flag for the `invalid` classification, so reading conntrack(pkt)
   # forces those reads into the prelude even when no rule names them.
+  # FIN and RST are forced for the same reason: they are how a
+  # connection ENDS, and without them an entry created by the first
+  # packet of a flow lives until the idle timeout no matter what
+  # happened to the conversation.
   if _program_uses_conntrack(program):
     fields.update({
       ast.FIELD_SRC_PORT, ast.FIELD_DST_PORT, ast.FIELD_TCP_SYN,
+      ast.FIELD_TCP_FIN, ast.FIELD_TCP_RST,
     })
   return fields
 
@@ -2662,13 +2667,53 @@ def _emit_parse_prelude(
           .src_addr = ip->daddr, .dst_addr = ip->saddr,
           .src_port = dst_port, .dst_port = src_port, .proto = proto,
         };
+        __u8 _ct_rev = 0;
         struct fwl_conn_value *_ct_v =
           bpf_map_lookup_elem(&conntrack, &_ct_f);
-        if (!_ct_v) _ct_v = bpf_map_lookup_elem(&conntrack, &_ct_r);
+        if (!_ct_v) {
+          _ct_v = bpf_map_lookup_elem(&conntrack, &_ct_r);
+          _ct_rev = 1;
+        }
         if (_ct_v) {
           ct_state = 1;
           _ct_v->last_seen_ns = bpf_ktime_get_ns();
           _ct_v->packets += 1;
+          // Teardown. `ct_state` is set to ESTABLISHED first and on
+          // purpose: a RST and a FIN belong to the conversation they
+          // end, so a rule admitting established traffic must admit
+          // them. What changes is what is left behind afterwards.
+          if (proto == IPPROTO_TCP) {
+            if (tcp_fin) {
+              // One bit per direction. Both set means each end has
+              // said it is done, which is what the daemon's GC reads
+              // to reap the entry in seconds instead of holding it
+              // for the full idle timeout.
+              _ct_v->state |= _ct_rev ? 0x02 : 0x01;
+            }
+            if (tcp_rst) {
+              // Marked, NOT deleted, and the difference is a
+              // security property rather than a nicety.
+              //
+              // This datapath does no sequence validation, so an
+              // off-path attacker who guesses only the 4-tuple can
+              // put a RST on the wire. Deleting here would evict the
+              // entry, the next legitimate segment would read
+              // INVALID (TCP, no SYN) and a stateful policy would
+              // drop it — turning a blind RST that used to do
+              // nothing into a way to kill any flow through the
+              // firewall. Linux conntrack is protected from this by
+              // checking the sequence number; we have no such check,
+              // so we must not act as if we did.
+              //
+              // Marking instead means a spoofed RST costs a flag on
+              // an entry whose `last_seen_ns` real traffic keeps
+              // refreshing. The GC reaps it only once it is ALSO
+              // idle, so a connection that is still running survives
+              // and a connection that really was reset goes in
+              // seconds.
+              _ct_v->state |= 0x04;
+            }
+          }
         } else if (proto == IPPROTO_ICMP) {
           ct_state = fwl_ct_icmp_related(ip, data_end) ? 2 : 0;
         } else if (proto == IPPROTO_TCP && !tcp_syn) {
