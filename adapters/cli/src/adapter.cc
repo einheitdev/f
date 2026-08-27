@@ -2732,6 +2732,8 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeSetLogLevel(),
         MakeSetHostname(),
         MakeSetTimezone(),
+        MakeNoHostname(),
+        MakeNoTimezone(),
         MakeSetNtp(),
         MakeNoNtp(),
         MakeSetMtu(),
@@ -3544,6 +3546,26 @@ class FwAdapter final : public cli::ProductAdapter {
     c.args = {{.name = "name",
                .help = "Host label, e.g. f-plant-1",
                .required = true}};
+    return c;
+  }
+
+  static auto MakeNoHostname() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no hostname";
+    c.wire_command = "hostname_clear";
+    c.help = "Stop managing the name. The box keeps the one it has; "
+             "the configuration stops governing it.";
+    c.role = RoleGate::AdminOnly;
+    return c;
+  }
+
+  static auto MakeNoTimezone() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no timezone";
+    c.wire_command = "timezone_clear";
+    c.help = "Stop managing the timezone. The box keeps the one it "
+             "has; the configuration stops governing it.";
+    c.role = RoleGate::AdminOnly;
     return c;
   }
 

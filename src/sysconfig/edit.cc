@@ -1314,6 +1314,58 @@ auto SetHostname(std::string_view document, const std::string& name)
   return out;
 }
 
+namespace {
+
+/// Drop a top-level scalar key, and the blank line it left behind.
+auto DropTopLevelKey(std::string_view document, const char* key,
+                     const char* absent)
+    -> std::expected<std::string, std::string> {
+  auto lines = SplitLines(document);
+  auto at = FindTopLevelKey(lines, key);
+  if (at == std::string::npos) return std::unexpected(absent);
+  lines.erase(lines.begin() + static_cast<long>(at));
+  // A stanza removed from the top of the file leaves a leading blank
+  // line, and a config that grows one every time something is
+  // unmanaged reads as damaged.
+  if (at < lines.size() && lines[at].empty() &&
+      (at == 0 || lines[at - 1].empty())) {
+    lines.erase(lines.begin() + static_cast<long>(at));
+  }
+  return Join(lines);
+}
+
+}  // namespace
+
+auto ClearHostname(std::string_view document)
+    -> std::expected<std::string, std::string> {
+  auto out = DropTopLevelKey(document, "hostname",
+                             "the system configuration does not "
+                             "manage the hostname");
+  if (!out) return out;
+  auto parsed = Reparse(*out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (!parsed->hostname.empty()) {
+    return std::unexpected(
+        "the edit did not take — nothing was changed");
+  }
+  return out;
+}
+
+auto ClearTimezone(std::string_view document)
+    -> std::expected<std::string, std::string> {
+  auto out = DropTopLevelKey(document, "timezone",
+                             "the system configuration does not "
+                             "manage the timezone");
+  if (!out) return out;
+  auto parsed = Reparse(*out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (!parsed->timezone.empty()) {
+    return std::unexpected(
+        "the edit did not take — nothing was changed");
+  }
+  return out;
+}
+
 auto SetTimezone(std::string_view document, const std::string& tz)
     -> std::expected<std::string, std::string> {
   if (tz.empty()) {

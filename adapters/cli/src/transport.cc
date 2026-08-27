@@ -730,6 +730,12 @@ class FLocalTransport final
     if (req.command == "hostname_set") {
       return HandleHostnameSet(req);
     }
+    if (req.command == "hostname_clear") {
+      return HandleHostnameClear(req);
+    }
+    if (req.command == "timezone_clear") {
+      return HandleTimezoneClear(req);
+    }
     if (req.command == "timezone_set") {
       return HandleTimezoneSet(req);
     }
@@ -2764,6 +2770,44 @@ class FLocalTransport final
     // whether the change took.
     j["note"] = "sessions already open keep the old name in their "
                 "prompt until they reconnect";
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleHostnameClear(const proto::Request& req)
+      -> proto::Response {
+    auto edited = sc::ClearHostname(ReadFile(SystemConfigPath()));
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    json j = {
+        {"action", "stop managing the hostname"},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    // Unmanaging is not renaming. The box keeps the name it has; the
+    // configuration simply stops having an opinion about it.
+    j["note"] = "the box keeps the name it has now; this stops the "
+                "configuration governing it";
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleTimezoneClear(const proto::Request& req)
+      -> proto::Response {
+    auto edited = sc::ClearTimezone(ReadFile(SystemConfigPath()));
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    json j = {
+        {"action", "stop managing the timezone"},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    j["note"] = "the box keeps the zone it has now; this stops the "
+                "configuration governing it";
     return MakeOk(req.id, j);
   }
 

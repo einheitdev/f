@@ -176,6 +176,18 @@ auto SetNtp(std::string_view document, const std::string& zone,
 auto SetHostname(std::string_view document, const std::string& name)
     -> std::expected<std::string, std::string>;
 
+/// Stop managing the box's name, leaving whatever it has now.
+///
+/// Not a rename to empty: the model's empty hostname means "this
+/// config does not govern the name", which is a state an operator who
+/// set one must be able to get back to.
+auto ClearHostname(std::string_view document)
+    -> std::expected<std::string, std::string>;
+
+/// Stop managing the timezone, leaving whatever the box has now.
+auto ClearTimezone(std::string_view document)
+    -> std::expected<std::string, std::string>;
+
 /// Set the box's timezone.
 ///
 /// An IANA zone name (`Europe/Berlin`), or `UTC`. Existence is the
