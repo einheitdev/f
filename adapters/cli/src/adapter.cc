@@ -2752,22 +2752,6 @@ class FwAdapter final : public cli::ProductAdapter {
       RenderError(e.code, e.message, e.hint, renderer);
       return;
     }
-    // A system-config edit rejected by validation comes back as an OK
-    // response carrying `ok: false` and the diagnostics -- so that a
-    // renderer can show the whole list the way `check system` does,
-    // rather than one line of the first problem. Every verb renderer
-    // ignored it, so `set hostname not.a.label` printed NOTHING, was
-    // counted as a successful command, and left the operator with an
-    // unchanged file and no reason. Render them here, once, before
-    // any verb gets a chance to say nothing.
-    if (!response.data.empty()) {
-      const auto body = ParseData(response);
-      if (body.is_object() && body.contains("diagnostics") &&
-          !body.value("ok", true)) {
-        RenderDiagnostics(body, renderer);
-        return;
-      }
-    }
     auto& wc = cmd.wire_command;
     if (wc == "show_status") {
       RenderShowStatus(response, renderer);
@@ -2839,6 +2823,20 @@ class FwAdapter final : public cli::ProductAdapter {
                wc == "show_diff" ||
                wc == "reload_firewall") {
       RenderSimpleOk(response, renderer);
+    } else {
+      // No renderer claimed this verb. A system-config edit refused
+      // by validation comes back as an OK response carrying
+      // `ok: false` and the diagnostics -- so `set hostname
+      // not.a.label` printed NOTHING, counted as a success, and left
+      // an unchanged file with no reason given.
+      //
+      // A fallback and not a pre-empt: verbs that DO have a renderer
+      // show the diagnostics themselves and then add what only they
+      // know, and `apply system` losing its "refused — nothing was
+      // changed" line to a well-meaning early return is the shape of
+      // mistake this whole audit keeps finding.
+      const auto body = ParseData(response);
+      if (body.is_object()) RenderDiagnostics(body, renderer);
     }
   }
 
