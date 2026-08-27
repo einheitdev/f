@@ -913,6 +913,72 @@ auto SetInterfaceZone(std::string_view document,
   return VerifyInterfaceZone(Join(lines), iface, zone);
 }
 
+auto SetVlan(std::string_view document, const std::string& iface,
+             const std::string& parent, int vid)
+    -> std::expected<std::string, std::string> {
+  if (iface.empty()) return std::unexpected("no interface named");
+  if (parent.empty()) return std::unexpected("no parent named");
+  if (vid < 1 || vid > 4094) {
+    return std::unexpected(std::format(
+        "vlan {} is out of range; 802.1Q IDs run 1..4094", vid));
+  }
+  auto before = Reparse(std::string(document));
+  if (!before) return std::unexpected(before.error());
+  // The parent has to exist first. Creating it here would mean
+  // inventing a port with no hardware identity, which is the one
+  // thing the interface model refuses to do.
+  const Interface* p = nullptr;
+  for (const auto& i : before->interfaces) {
+    if (i.name == parent) p = &i;
+  }
+  if (p == nullptr) {
+    return std::unexpected(std::format(
+        "'{}' is not a declared interface — declare the physical "
+        "port before hanging a VLAN off it", parent));
+  }
+  if (p->vlan != 0) {
+    return std::unexpected(std::format(
+        "'{}' is itself a VLAN; stacked tags are not supported",
+        parent));
+  }
+  for (const auto& i : before->interfaces) {
+    if (i.name != iface && i.parent == parent && i.vlan == vid) {
+      return std::unexpected(std::format(
+          "vlan {} on '{}' is already '{}'", vid, parent, i.name));
+    }
+  }
+
+  auto lines = SplitLines(document);
+  auto ifaces = FindTopLevelKey(lines, "interfaces");
+  if (ifaces == std::string::npos) {
+    return std::unexpected(
+        "the system configuration declares no interfaces");
+  }
+  auto [begin, end] = BlockRange(lines, ifaces);
+  auto entry = FindChildKey(lines, begin, end, iface);
+  if (entry == std::string::npos) {
+    std::size_t child_indent = 2;
+    for (std::size_t i = begin; i < end; ++i) {
+      if (IsBlankOrComment(lines[i])) continue;
+      child_indent = Indent(lines[i]);
+      break;
+    }
+    const std::string pad(child_indent, ' ');
+    const std::string pad2(child_indent * 2, ' ');
+    Lines block = {
+        std::format("{}{}:", pad, iface),
+        std::format("{}vlan: {}", pad2, vid),
+        std::format("{}parent: {}", pad2, parent),
+    };
+    lines.insert(lines.begin() + static_cast<long>(end), block.begin(),
+                 block.end());
+    return Join(lines);
+  }
+  SetEntryKey(&lines, entry, "vlan", std::to_string(vid));
+  SetEntryKey(&lines, entry, "parent", parent);
+  return Join(lines);
+}
+
 namespace {
 
 /// Find the `services.<kind>:` sequence, opening the sections when

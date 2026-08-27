@@ -35,6 +35,7 @@ class Validator {
     CheckNtp();
     CheckIpv6();
     CheckRoutes();
+    CheckVlans();
     return {std::move(diags_)};
   }
 
@@ -144,6 +145,85 @@ class Validator {
       if (pfx && pfx->Contains(*hop)) out.push_back(i.name);
     }
     return out;
+  }
+
+  auto CheckVlans() -> void {
+    std::map<std::string, const Interface*> by_name;
+    for (const auto& i : cfg_.interfaces) by_name[i.name] = &i;
+    std::set<std::pair<std::string, int>> seen;
+
+    for (const auto& i : cfg_.interfaces) {
+      if (i.vlan == 0) {
+        if (!i.parent.empty()) {
+          Err("SC060", i.span, std::format(
+              "interface '{}' names a parent but no vlan", i.name),
+              "`parent:` is only meaningful on a VLAN "
+              "subinterface; add `vlan: <id>` or drop it");
+        }
+        continue;
+      }
+      if (i.vlan < 1 || i.vlan > 4094) {
+        Err("SC060", i.span, std::format(
+            "interface '{}': vlan {} is out of range", i.name,
+            i.vlan),
+            "802.1Q IDs run 1..4094; 0 means untagged and 4095 is "
+            "reserved");
+      }
+      if (!i.match.value.empty()) {
+        Err("SC061", i.span, std::format(
+            "VLAN subinterface '{}' has its own mac/path", i.name),
+            "a subinterface has no hardware of its own — pin the "
+            "parent instead");
+      }
+      if (i.parent.empty()) {
+        Err("SC061", i.span, std::format(
+            "VLAN subinterface '{}' names no parent", i.name),
+            "parent: <the physical port carrying the trunk>");
+        continue;
+      }
+      auto it = by_name.find(i.parent);
+      if (it == by_name.end()) {
+        Err("SC061", i.span, std::format(
+            "VLAN subinterface '{}' rides on '{}', which is not an "
+            "interface", i.name, i.parent));
+        continue;
+      }
+      if (it->second->vlan != 0) {
+        // Refused rather than silently produced: systemd will make
+        // the device, and a stacked tag nobody meant is the sort of
+        // thing found by wondering why a subnet is unreachable.
+        Err("SC061", i.span, std::format(
+            "VLAN subinterface '{}' rides on '{}', which is itself a "
+            "VLAN", i.name, i.parent),
+            "stacked tags (QinQ) are not supported; ride on the "
+            "physical port");
+        continue;
+      }
+      if (!seen.insert({i.parent, i.vlan}).second) {
+        Err("SC061", i.span, std::format(
+            "vlan {} is defined twice on '{}'", i.vlan, i.parent));
+      }
+
+      // The one that matters, and the reason this check exists at
+      // all. Zone membership is what the firewall attaches to, and
+      // native XDP runs on the physical device BEFORE the kernel
+      // demuxes the tag -- so a program attached to a VLAN device
+      // never sees a packet. The subinterface is still the right
+      // place for addresses and for services; it is the wrong place
+      // for a policy, and nothing else would have said so.
+      if (!i.zone.empty()) {
+        Warn("SC062", i.span, std::format(
+            "VLAN subinterface '{}' is in zone '{}'. Services bound "
+            "to that zone work, but the firewall cannot filter here: "
+            "native XDP runs on '{}' before the kernel strips the "
+            "tag, so a policy attached to '{}' sees nothing",
+            i.name, i.zone, i.parent, i.name),
+            std::format(
+                "put '{}' in the zone the policy attaches to and "
+                "match `pkt.vlan_id == {}` in the rules",
+                i.parent, i.vlan));
+      }
+    }
   }
 
   auto CheckRoutes() -> void {
@@ -258,6 +338,9 @@ class Validator {
   auto CheckHardwareIdentity() -> void {
     std::map<std::string, std::string> owner;
     for (const auto& i : cfg_.interfaces) {
+      // A VLAN subinterface has no hardware of its own; it inherits
+      // its parent's, and the parent is the one that must be pinned.
+      if (i.vlan != 0) continue;
       if (i.match.value.empty()) {
         Err("SC004", i.span,
             std::format(

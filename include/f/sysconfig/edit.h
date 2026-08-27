@@ -164,6 +164,16 @@ auto ClearDnsForwarder(std::string_view document,
 /// opt-in for the same reason DHCP is: a time server that appeared
 /// because someone set an upstream would be answering a zone nobody
 /// pointed it at.
+/// Declare `iface` as an 802.1Q subinterface of `parent`.
+///
+/// The parent must already be declared: creating it here would mean
+/// inventing a port with no hardware identity, which is the one
+/// thing the interface model refuses to do. Addressing the
+/// subinterface afterwards is `set address` as normal.
+auto SetVlan(std::string_view document, const std::string& iface,
+             const std::string& parent, int vid)
+    -> std::expected<std::string, std::string>;
+
 /// Add or replace the static route to `dest`.
 ///
 /// Idempotent on the destination: an existing entry for the same

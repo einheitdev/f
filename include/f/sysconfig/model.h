@@ -84,6 +84,21 @@ struct Interface {
   /// so "in two zones at once" is unrepresentable. Empty means the
   /// interface is in no zone and carries no zone-bound service.
   std::string zone;
+  /// 802.1Q VLAN this port is a subinterface for, or 0 for a real
+  /// port. Valid IDs are 1..4094.
+  ///
+  /// A tagged subinterface exists so the SYSTEM can address a VLAN
+  /// and bind services to it. It is the wrong attach point for the
+  /// FIREWALL: native XDP runs on the physical device, before the
+  /// kernel demuxes the tag, so a program attached to a VLAN device
+  /// never sees the traffic. Filter the tag on the parent with
+  /// `pkt.vlan_id` — which is why that field exists — and the
+  /// validator says so rather than letting a policy attach to a
+  /// device that will not carry it.
+  int vlan = 0;
+  /// The physical port this subinterface rides on. Required when
+  /// `vlan` is set, meaningless otherwise.
+  std::string parent;
   Span span;
 };
 

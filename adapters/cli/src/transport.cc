@@ -761,6 +761,9 @@ class FLocalTransport final
     if (req.command == "route_set") {
       return HandleRouteSet(req);
     }
+    if (req.command == "vlan_set") {
+      return HandleVlanSet(req);
+    }
     if (req.command == "route_delete") {
       return HandleRouteDelete(req);
     }
@@ -2961,6 +2964,48 @@ class FLocalTransport final
     // are both correct and an hour apart.
     j["note"] = "timestamps already written keep the offset they "
                 "were written with";
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleVlanSet(const proto::Request& req) -> proto::Response {
+    // `set vlan <name> parent <iface> id <vid>`.
+    std::string name, parent, id;
+    for (std::size_t i = 0; i < req.args.size(); ++i) {
+      const auto& a = req.args[i];
+      if (i == 0) {
+        name = a;
+      } else if (a == "parent" && i + 1 < req.args.size()) {
+        parent = req.args[++i];
+      } else if (a == "id" && i + 1 < req.args.size()) {
+        id = req.args[++i];
+      } else {
+        return MakeErr(req.id, "bad_argument",
+            std::format("unexpected '{}'", a),
+            "set vlan <name> parent <interface> id <1-4094>");
+      }
+    }
+    if (name.empty() || parent.empty() || id.empty()) {
+      return MakeErr(req.id, "missing_args",
+          "Usage: set vlan <name> parent <interface> id <1-4094>");
+    }
+    if (id.find_first_not_of("0123456789") != std::string::npos) {
+      return MakeErr(req.id, "bad_argument",
+          std::format("vlan id '{}' is not a number", id));
+    }
+    auto edited = sc::SetVlan(ReadFile(SystemConfigPath()), name,
+                              parent, std::stoi(id));
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    json j = {
+        {"interface", name},
+        {"parent", parent},
+        {"vlan", std::stoi(id)},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
     return MakeOk(req.id, j);
   }
 

@@ -2888,6 +2888,7 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeNoTimezone(),
         MakeSetNtp(),
         MakeSetRoute(),
+        MakeSetVlan(),
         MakeNoRoute(),
         MakeShowRoutes(),
         MakeNoNtp(),
@@ -2976,6 +2977,8 @@ class FwAdapter final : public cli::ProductAdapter {
       RenderDaemonSetting(response, renderer);
     } else if (wc == "show_routes") {
       RenderShowRoutes(response, renderer);
+    } else if (wc == "vlan_set") {
+      RenderIfaceConfig(response, renderer);
     } else if (wc == "route_set" || wc == "route_delete") {
       RenderRouteEdit(response, renderer);
     } else if (wc == "show_commits") {
@@ -3706,6 +3709,31 @@ class FwAdapter final : public cli::ProductAdapter {
              "`set autoreload off`, and here because every `set` on "
              "this box has a `no`.";
     c.role = RoleGate::AdminOnly;
+    return c;
+  }
+
+  static auto MakeSetVlan() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set vlan";
+    c.wire_command = "vlan_set";
+    c.help = "Declare an 802.1Q subinterface on a trunk port, so the "
+             "box can address a VLAN and bind DHCP or DNS to it. "
+             "Address it afterwards with `set address` as normal.\n\n"
+             "It is NOT where the firewall filters: native XDP runs "
+             "on the physical port before the kernel strips the tag, "
+             "so a policy attached to a subinterface sees nothing. "
+             "Put the parent in the policy's zone and match "
+             "`pkt.vlan_id`.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "name",
+         .help = "name for the subinterface, e.g. plant100",
+         .required = true},
+        {.name = "spec",
+         .help = "parent <interface> id <1-4094>",
+         .required = true},
+    };
+    c.variadic = true;
     return c;
   }
 

@@ -151,7 +151,7 @@ class Parser {
       }
       RequireMapKeys(body,
                      {"mac", "path", "address", "address6",
-                      "gateway", "zone"},
+                      "gateway", "zone", "vlan", "parent"},
                      std::format("interface '{}'", iface.name));
 
       auto mac = Str(body, "mac");
@@ -180,6 +180,15 @@ class Parser {
       iface.address6 = Str(body, "address6");
       iface.gateway = Str(body, "gateway");
       iface.zone = Str(body, "zone");
+      iface.parent = Str(body, "parent");
+      if (auto v = body["vlan"]; v) {
+        try {
+          iface.vlan = v.as<int>();
+        } catch (const YAML::Exception&) {
+          Err("SC060", SpanOf(v), std::format(
+              "interface '{}': vlan must be a number", iface.name));
+        }
+      }
       cfg->interfaces.push_back(iface);
     }
   }

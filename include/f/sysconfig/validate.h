@@ -45,6 +45,9 @@
 /// | SC052 | route destination and next hop are different families |
 /// | SC053 | route interface unknown, ambiguous, or required       |
 /// | SC054 | nothing on this box can reach the route's next hop    |
+/// | SC060 | malformed or out-of-range vlan id, or a stray parent  |
+/// | SC061 | VLAN subinterface with a bad, missing or stacked parent|
+/// | SC062 | (warning) VLAN subinterface in a zone: XDP cannot filter|
 
 #ifndef INCLUDE_F_SYSCONFIG_VALIDATE_H_
 #define INCLUDE_F_SYSCONFIG_VALIDATE_H_

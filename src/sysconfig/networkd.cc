@@ -72,6 +72,38 @@ auto RenderLink(const Interface& iface) -> std::string {
 /// router advertisement, and whether it carries a v6 address of its
 /// own. Neither is inferred from the v4 address mode — an uplink that
 /// is a v4 DHCP client is exactly the port an office RA arrives on.
+/// The .netdev unit that brings a VLAN subinterface into existence.
+///
+/// systemd needs three things for a tagged port: this file to create
+/// the device, a `VLAN=` line on the PARENT's .network to attach it,
+/// and the subinterface's own .network for addressing. Miss the
+/// middle one and the device is created and never enslaved, which
+/// presents as an interface that exists, holds its address, and
+/// carries nothing.
+auto RenderVlanNetdev(const Interface& iface) -> std::string {
+  std::ostringstream o;
+  o << kBanner;
+  o << std::format("# vlan {} on {}\n\n", iface.vlan, iface.parent);
+  o << "[NetDev]\n";
+  o << "Name=" << iface.name << "\n";
+  o << "Kind=vlan\n\n";
+  o << "[VLAN]\n";
+  o << "Id=" << iface.vlan << "\n";
+  return o.str();
+}
+
+/// The `VLAN=` lines a physical port needs to carry its tagged
+/// children.
+auto RenderVlanChildren(const SystemConfig& cfg,
+                        const std::string& parent) -> std::string {
+  std::ostringstream o;
+  for (const auto& i : cfg.interfaces) {
+    if (i.vlan == 0 || i.parent != parent) continue;
+    o << "VLAN=" << i.name << "\n";
+  }
+  return o.str();
+}
+
 /// The interface a route rides on: what it named, or the one whose
 /// own subnet contains the next hop.
 ///
@@ -107,7 +139,13 @@ auto RenderRoutes(const SystemConfig& cfg, const std::string& iface)
   return o.str();
 }
 
-auto RenderNetwork(const Interface& iface, Ipv6Stance stance)
+/// @param extra_network Lines to place inside [Network], before the
+///   [Link] section closes it. `VLAN=` must land there: appended
+///   after the whole unit it would fall under [Link] and be ignored,
+///   which presents as a subinterface that exists and carries
+///   nothing.
+auto RenderNetwork(const Interface& iface, Ipv6Stance stance,
+                   const std::string& extra_network = "")
     -> std::string {
   std::ostringstream o;
   o << kBanner;
@@ -166,6 +204,7 @@ auto RenderNetwork(const Interface& iface, Ipv6Stance stance)
   }
 
   o << "ConfigureWithoutCarrier=yes\n";
+  o << extra_network;
   o << "\n[Link]\n";
   o << "RequiredForOnline=no\n";
   return o.str();
@@ -175,7 +214,8 @@ auto RenderNetwork(const Interface& iface, Ipv6Stance stance)
 auto RenderNetworkWithRoutes(const SystemConfig& cfg,
                              const Interface& iface,
                              Ipv6Stance stance) -> std::string {
-  return RenderNetwork(iface, stance) +
+  return RenderNetwork(iface, stance,
+                       RenderVlanChildren(cfg, iface.name)) +
          RenderRoutes(cfg, iface.name);
 }
 
@@ -187,7 +227,14 @@ auto PlanNetworkd(const SystemConfig& cfg,
   std::vector<NetworkdUnit> units;
   for (const auto& iface : cfg.interfaces) {
     if (iface.name.empty()) continue;
-    if (!iface.match.value.empty()) {
+    if (iface.vlan != 0) {
+      // A .netdev, never a .link: there is no hardware to match, and
+      // a .link naming a device udev will not see is the stale-unit
+      // failure this directory has produced before.
+      units.push_back(
+          {std::format("{}/10-f-{}.netdev", opts.dir, iface.name),
+           WrapWithDigest(RenderVlanNetdev(iface)), iface.name});
+    } else if (!iface.match.value.empty()) {
       units.push_back(
           {std::format("{}/10-f-{}.link", opts.dir, iface.name),
            WrapWithDigest(RenderLink(iface)), iface.name});
