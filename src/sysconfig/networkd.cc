@@ -3,6 +3,8 @@
 
 #include "f/sysconfig/networkd.h"
 
+#include "f/sysconfig/net.h"
+
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
@@ -70,6 +72,41 @@ auto RenderLink(const Interface& iface) -> std::string {
 /// router advertisement, and whether it carries a v6 address of its
 /// own. Neither is inferred from the v4 address mode — an uplink that
 /// is a v4 DHCP client is exactly the port an office RA arrives on.
+/// The interface a route rides on: what it named, or the one whose
+/// own subnet contains the next hop.
+///
+/// The validator has already refused the cases this cannot answer --
+/// unreachable next hop, ambiguous next hop, v6 without an explicit
+/// interface -- so anything reaching here resolves or belongs
+/// nowhere and is dropped rather than rendered onto a guess.
+auto RouteInterface(const SystemConfig& cfg, const Route& r)
+    -> std::string {
+  if (!r.interface.empty()) return r.interface;
+  const auto hop = ParseIpv4(r.via);
+  if (!hop) return "";
+  for (const auto& i : cfg.interfaces) {
+    if (i.mode != AddressMode::kStatic) continue;
+    const auto pfx = ParseCidr4(i.address);
+    if (pfx && pfx->Contains(*hop)) return i.name;
+  }
+  return "";
+}
+
+auto RenderRoutes(const SystemConfig& cfg, const std::string& iface)
+    -> std::string {
+  std::ostringstream o;
+  for (const auto& r : cfg.routes) {
+    if (RouteInterface(cfg, r) != iface) continue;
+    o << "\n[Route]\n";
+    o << "Destination=" << r.to << "\n";
+    o << "Gateway=" << r.via << "\n";
+    // Only when the operator set one. Emitting Metric=0 would look
+    // like a choice and would pin every route to the same priority.
+    if (r.metric != 0) o << "Metric=" << r.metric << "\n";
+  }
+  return o.str();
+}
+
 auto RenderNetwork(const Interface& iface, Ipv6Stance stance)
     -> std::string {
   std::ostringstream o;
@@ -134,6 +171,14 @@ auto RenderNetwork(const Interface& iface, Ipv6Stance stance)
   return o.str();
 }
 
+/// The .network unit plus any static routes that ride on this port.
+auto RenderNetworkWithRoutes(const SystemConfig& cfg,
+                             const Interface& iface,
+                             Ipv6Stance stance) -> std::string {
+  return RenderNetwork(iface, stance) +
+         RenderRoutes(cfg, iface.name);
+}
+
 }  // namespace
 
 auto PlanNetworkd(const SystemConfig& cfg,
@@ -149,7 +194,8 @@ auto PlanNetworkd(const SystemConfig& cfg,
     }
     units.push_back(
         {std::format("{}/10-f-{}.network", opts.dir, iface.name),
-         WrapWithDigest(RenderNetwork(iface, cfg.StanceOf(iface))),
+         WrapWithDigest(RenderNetworkWithRoutes(
+             cfg, iface, cfg.StanceOf(iface))),
          iface.name});
   }
   return units;

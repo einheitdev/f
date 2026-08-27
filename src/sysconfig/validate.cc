@@ -3,6 +3,7 @@
 
 #include "f/sysconfig/validate.h"
 
+#include <algorithm>
 #include <format>
 #include <map>
 #include <optional>
@@ -33,12 +34,23 @@ class Validator {
     CheckDns();
     CheckNtp();
     CheckIpv6();
+    CheckRoutes();
     return {std::move(diags_)};
   }
 
  private:
   const SystemConfig& cfg_;
   std::vector<Diagnostic> diags_;
+
+  static auto Join(const std::vector<std::string>& v)
+      -> std::string {
+    std::string out;
+    for (size_t i = 0; i < v.size(); ++i) {
+      if (i) out += ", ";
+      out += v[i];
+    }
+    return out;
+  }
 
   auto Err(const std::string& code, const Span& span,
            const std::string& msg, const std::string& hint = "")
@@ -113,6 +125,104 @@ class Validator {
             "timezone '{}' contains '{}', which no IANA zone name "
             "holds", tz, c));
         return;
+      }
+    }
+  }
+
+  /// Which interface can reach `via`, or empty if that is not
+  /// determinable. Only statically addressed ports can answer: a
+  /// DHCP port has no address at config time, so nothing can be
+  /// shown to contain the gateway.
+  auto InterfaceOwning(const std::string& via) const
+      -> std::vector<std::string> {
+    std::vector<std::string> out;
+    const auto hop = ParseIpv4(via);
+    if (!hop) return out;
+    for (const auto& i : cfg_.interfaces) {
+      if (i.mode != AddressMode::kStatic) continue;
+      const auto pfx = ParseCidr4(i.address);
+      if (pfx && pfx->Contains(*hop)) out.push_back(i.name);
+    }
+    return out;
+  }
+
+  auto CheckRoutes() -> void {
+    for (const auto& r : cfg_.routes) {
+      if (r.to.empty()) {
+        Err("SC050", r.span, "a route must have a destination",
+            "to: 10.8.0.0/16");
+        continue;
+      }
+      const bool v6_dst = r.to.find(':') != std::string::npos;
+      if (v6_dst) {
+        if (!ParseCidr6(r.to)) {
+          Err("SC050", r.span, std::format(
+              "route destination '{}' is not an IPv6 prefix", r.to));
+          continue;
+        }
+      } else if (!ParseCidr4(r.to)) {
+        Err("SC050", r.span, std::format(
+            "route destination '{}' is not a CIDR prefix", r.to),
+            "a prefix, not a bare address: 10.8.0.0/16, not 10.8.0.0");
+        continue;
+      }
+      if (r.via.empty()) {
+        Err("SC051", r.span, std::format(
+            "route to {} has no next hop", r.to),
+            "via: <address of the router that reaches it>");
+        continue;
+      }
+      const bool v6_hop = r.via.find(':') != std::string::npos;
+      if (v6_hop != v6_dst) {
+        // Worth its own error rather than falling through to
+        // "unreachable": mixing families is a typo with a confusing
+        // downstream symptom, and the kernel would simply refuse.
+        Err("SC052", r.span, std::format(
+            "route to {} goes via {}, which is a different address "
+            "family", r.to, r.via));
+        continue;
+      }
+      if (!v6_hop && !ParseIpv4(r.via)) {
+        Err("SC051", r.span, std::format(
+            "route next hop '{}' is not an address", r.via));
+        continue;
+      }
+
+      if (!r.interface.empty()) {
+        const bool known = std::any_of(
+            cfg_.interfaces.begin(), cfg_.interfaces.end(),
+            [&](const Interface& i) { return i.name == r.interface; });
+        if (!known) {
+          Err("SC053", r.span, std::format(
+              "route to {} names interface '{}', which does not "
+              "exist", r.to, r.interface));
+        }
+        continue;
+      }
+
+      // No interface named, so it has to be derived. v6 has no
+      // Contains() here, so a v6 route must say which port it uses
+      // rather than be guessed at.
+      if (v6_dst) {
+        Err("SC053", r.span, std::format(
+            "IPv6 route to {} must name its interface", r.to),
+            "interface: <port that reaches the next hop>");
+        continue;
+      }
+      const auto owners = InterfaceOwning(r.via);
+      if (owners.empty()) {
+        Err("SC054", r.span, std::format(
+            "nothing on this box can reach next hop {} for the "
+            "route to {}", r.via, r.to),
+            "give an interface a static address in that subnet, or "
+            "name the interface explicitly (required for a DHCP "
+            "port, which has no address until it is up)");
+      } else if (owners.size() > 1) {
+        Err("SC053", r.span, std::format(
+            "next hop {} is reachable on {} interfaces ({}), so the "
+            "route to {} is ambiguous", r.via, owners.size(),
+            Join(owners), r.to),
+            "name the interface this route should use");
       }
     }
   }

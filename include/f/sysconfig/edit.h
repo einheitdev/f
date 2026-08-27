@@ -164,6 +164,20 @@ auto ClearDnsForwarder(std::string_view document,
 /// opt-in for the same reason DHCP is: a time server that appeared
 /// because someone set an upstream would be answering a zone nobody
 /// pointed it at.
+/// Add or replace the static route to `dest`.
+///
+/// Idempotent on the destination: an existing entry for the same
+/// prefix is replaced, not duplicated. `iface` and `metric` are
+/// optional (empty / 0 omit the key).
+auto SetRoute(std::string_view document, const std::string& dest,
+              const std::string& via, const std::string& iface,
+              int metric)
+    -> std::expected<std::string, std::string>;
+
+/// Remove the static route to `dest`. Errors when there is none.
+auto ClearRoute(std::string_view document, const std::string& dest)
+    -> std::expected<std::string, std::string>;
+
 auto SetNtp(std::string_view document, const std::string& zone,
             const std::vector<std::string>& upstreams, bool serve)
     -> std::expected<std::string, std::string>;

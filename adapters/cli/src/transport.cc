@@ -758,6 +758,15 @@ class FLocalTransport final
     if (req.command == "ntp_set") {
       return HandleNtpSet(req);
     }
+    if (req.command == "route_set") {
+      return HandleRouteSet(req);
+    }
+    if (req.command == "route_delete") {
+      return HandleRouteDelete(req);
+    }
+    if (req.command == "show_routes") {
+      return HandleShowRoutes(req);
+    }
     if (req.command == "ntp_delete") {
       return HandleNtpDelete(req);
     }
@@ -2952,6 +2961,142 @@ class FLocalTransport final
     // are both correct and an hour apart.
     j["note"] = "timestamps already written keep the offset they "
                 "were written with";
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleRouteSet(const proto::Request& req) -> proto::Response {
+    // `set route <dest> via <gw> [interface <if>] [metric <n>]`.
+    // The keywords are consumed here rather than declared as
+    // positionals so the command reads the way an operator says it.
+    std::string dest, via, iface;
+    int metric = 0;
+    for (std::size_t i = 0; i < req.args.size(); ++i) {
+      const auto& a = req.args[i];
+      if (i == 0) {
+        dest = a;
+        continue;
+      }
+      auto need = [&](const char* what) -> bool {
+        return i + 1 < req.args.size() &&
+               (void(what), true);
+      };
+      if (a == "via" && need("via")) {
+        via = req.args[++i];
+      } else if (a == "interface" && need("interface")) {
+        iface = req.args[++i];
+      } else if (a == "metric" && need("metric")) {
+        const auto& m = req.args[++i];
+        if (m.empty() ||
+            m.find_first_not_of("0123456789") != std::string::npos) {
+          return MakeErr(req.id, "bad_argument",
+              std::format("metric '{}' is not a number", m));
+        }
+        metric = std::stoi(m);
+      } else {
+        return MakeErr(req.id, "bad_argument",
+            std::format("unexpected '{}'", a),
+            "set route <prefix> via <address> "
+            "[interface <name>] [metric <n>]");
+      }
+    }
+    if (dest.empty() || via.empty()) {
+      return MakeErr(req.id, "missing_args",
+          "Usage: set route <prefix> via <address> "
+          "[interface <name>] [metric <n>]");
+    }
+    auto edited = sc::SetRoute(ReadFile(SystemConfigPath()), dest,
+                               via, iface, metric);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    json j = {
+        {"destination", dest},
+        // `next_hop`, not `via`: InstallSystemDocument below sets
+        // j["via"] = "direct" to say how the change was applied, and
+        // a route's next hop written under the same key came back
+        // rendered as "via direct".
+        {"next_hop", via},
+        {"interface", iface},
+        {"metric", metric},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleRouteDelete(const proto::Request& req)
+      -> proto::Response {
+    if (req.args.empty()) {
+      return MakeErr(req.id, "missing_args",
+                     "Usage: no route <prefix>");
+    }
+    auto edited =
+        sc::ClearRoute(ReadFile(SystemConfigPath()), req.args[0]);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    json j = {
+        {"destination", req.args[0]},
+        {"removed", true},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleShowRoutes(const proto::Request& req)
+      -> proto::Response {
+    auto parsed = sc::ParseSystemConfigFile(SystemConfigPath());
+    if (!parsed) {
+      // The file is unreadable, which is a different answer from
+      // "no routes" and must not render as an empty table.
+      return MakeErr(req.id, "bad_config",
+                     "the system configuration could not be read",
+                     "`check system` reports what is wrong with it");
+    }
+    json rows = json::array();
+    for (const auto& r : parsed->routes) {
+      // Resolve the interface rather than reporting "(derived)".
+      // Which port a route leaves by is the question `show routes`
+      // is asked, and answering "the box works it out" is not an
+      // answer -- it is the same derivation, done where the data is.
+      std::string via_if = r.interface;
+      bool derived = false;
+      if (via_if.empty()) {
+        if (auto hop = sc::ParseIpv4(r.via)) {
+          for (const auto& i : parsed->interfaces) {
+            if (i.mode != sc::AddressMode::kStatic) continue;
+            auto pfx = sc::ParseCidr4(i.address);
+            if (pfx && pfx->Contains(*hop)) {
+              via_if = i.name;
+              derived = true;
+              break;
+            }
+          }
+        }
+      }
+      rows.push_back({{"to", r.to},
+                      {"via", r.via},
+                      {"interface", via_if},
+                      {"derived", derived},
+                      {"metric", r.metric}});
+    }
+    // The per-interface default gateways are routes too, and an
+    // operator asking "where does traffic go" wants them in the same
+    // answer. Reporting only the `routes:` block would show an empty
+    // table on a box that routes perfectly well.
+    json gws = json::array();
+    for (const auto& i : parsed->interfaces) {
+      if (i.gateway.empty()) continue;
+      gws.push_back({{"interface", i.name}, {"via", i.gateway}});
+    }
+    json j = {{"routes", rows},
+              {"gateways", gws},
+              {"config", SystemConfigPath()}};
     return MakeOk(req.id, j);
   }
 

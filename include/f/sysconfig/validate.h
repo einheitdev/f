@@ -40,6 +40,11 @@
 /// | SC044 | (warning) nothing is configured to set the clock      |
 /// | SC045 | (warning) DNS rebind protection exempts no domain     |
 /// | SC046 | (warning) `rebind_ok` listed while protection is off  |
+/// | SC050 | malformed route destination or metric                 |
+/// | SC051 | route with a missing or malformed next hop            |
+/// | SC052 | route destination and next hop are different families |
+/// | SC053 | route interface unknown, ambiguous, or required       |
+/// | SC054 | nothing on this box can reach the route's next hop    |
 
 #ifndef INCLUDE_F_SYSCONFIG_VALIDATE_H_
 #define INCLUDE_F_SYSCONFIG_VALIDATE_H_

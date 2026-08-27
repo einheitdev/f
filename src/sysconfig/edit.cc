@@ -1395,6 +1395,137 @@ auto SetTimezone(std::string_view document, const std::string& tz)
   return out;
 }
 
+namespace {
+
+/// The line index of the `- to: <dest>` entry for `dest` in the
+/// top-level `routes:` list, plus the half-open range of its body.
+/// `found` is false when the destination is not present.
+struct RouteItem {
+  bool found = false;
+  std::size_t dash = 0;
+  std::size_t end = 0;
+  std::size_t dash_indent = 0;
+};
+
+auto FindRouteItem(const Lines& lines, const std::string& dest)
+    -> RouteItem {
+  RouteItem out;
+  auto header = FindTopLevelKey(lines, "routes");
+  if (header == std::string::npos) return out;
+  auto [begin, end] = BlockRange(lines, header);
+  std::size_t cur_dash = std::string::npos;
+  std::size_t cur_indent = 0;
+  bool matched = false;
+  for (std::size_t i = begin; i < end; ++i) {
+    if (IsBlankOrComment(lines[i])) continue;
+    const auto ind = Indent(lines[i]);
+    const bool is_dash = lines[i][ind] == '-';
+    if (is_dash) {
+      if (matched) {
+        out.found = true;
+        out.dash = cur_dash;
+        out.end = i;
+        out.dash_indent = cur_indent;
+        return out;
+      }
+      cur_dash = i;
+      cur_indent = ind;
+      matched = false;
+    }
+    // `to:` may sit on the dash line itself (`- to: x`) or below it.
+    const auto pos = lines[i].find("to:");
+    if (pos != std::string::npos && cur_dash != std::string::npos) {
+      auto rest = lines[i].substr(pos + 3);
+      while (!rest.empty() && rest.front() == ' ') rest.erase(0, 1);
+      while (!rest.empty() &&
+             (rest.back() == ' ' || rest.back() == '\r')) {
+        rest.pop_back();
+      }
+      if (rest == dest) matched = true;
+    }
+  }
+  if (matched && cur_dash != std::string::npos) {
+    out.found = true;
+    out.dash = cur_dash;
+    out.end = end;
+    out.dash_indent = cur_indent;
+  }
+  return out;
+}
+
+}  // namespace
+
+auto SetRoute(std::string_view document, const std::string& dest,
+              const std::string& via, const std::string& iface,
+              int metric)
+    -> std::expected<std::string, std::string> {
+  auto lines = SplitLines(document);
+  // Replace rather than append when the destination is already
+  // there. Two entries for one prefix is a real configuration (a
+  // primary and a backup with different metrics) but it is not what
+  // `set route` means -- `set` is idempotent everywhere else on this
+  // box, and a second silent entry would leave the operator with a
+  // route they did not know they still had.
+  auto existing = FindRouteItem(lines, dest);
+  if (existing.found) {
+    lines.erase(lines.begin() + static_cast<long>(existing.dash),
+                lines.begin() + static_cast<long>(existing.end));
+  }
+
+  Lines entry;
+  entry.push_back(std::format("  - to: {}", dest));
+  entry.push_back(std::format("    via: {}", via));
+  if (!iface.empty()) {
+    entry.push_back(std::format("    interface: {}", iface));
+  }
+  if (metric != 0) {
+    entry.push_back(std::format("    metric: {}", metric));
+  }
+
+  auto header = FindTopLevelKey(lines, "routes");
+  if (header == std::string::npos) {
+    // No block yet. Append at the end rather than guess a position:
+    // the file's existing order is the operator's, not ours.
+    if (!lines.empty() && lines.back().empty()) lines.pop_back();
+    lines.push_back("routes:");
+    for (auto& l : entry) lines.push_back(std::move(l));
+    lines.push_back("");
+  } else {
+    auto [begin, end] = BlockRange(lines, header);
+    lines.insert(lines.begin() + static_cast<long>(end),
+                 entry.begin(), entry.end());
+  }
+  return Join(lines);
+}
+
+auto ClearRoute(std::string_view document, const std::string& dest)
+    -> std::expected<std::string, std::string> {
+  auto lines = SplitLines(document);
+  auto item = FindRouteItem(lines, dest);
+  if (!item.found) {
+    return std::unexpected(std::format(
+        "no route to {} is configured", dest));
+  }
+  lines.erase(lines.begin() + static_cast<long>(item.dash),
+              lines.begin() + static_cast<long>(item.end));
+  // Drop the block when it held only that one route, so removing the
+  // last route leaves no empty `routes:` key behind for the parser
+  // to read as a list of nothing.
+  auto header = FindTopLevelKey(lines, "routes");
+  if (header != std::string::npos) {
+    auto [begin, end] = BlockRange(lines, header);
+    bool any = false;
+    for (std::size_t i = begin; i < end; ++i) {
+      if (!IsBlankOrComment(lines[i])) any = true;
+    }
+    if (!any) {
+      lines.erase(lines.begin() + static_cast<long>(header),
+                  lines.begin() + static_cast<long>(end));
+    }
+  }
+  return Join(lines);
+}
+
 auto SetNtp(std::string_view document, const std::string& zone,
             const std::vector<std::string>& upstreams, bool serve)
     -> std::expected<std::string, std::string> {

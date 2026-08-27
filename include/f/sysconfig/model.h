@@ -208,6 +208,34 @@ struct NtpService {
 };
 
 /// The whole model.
+/// A static route: a destination prefix and the next hop to reach it.
+///
+/// The box had exactly one routing construct before this — a
+/// `gateway` per interface — which expresses "the default route out
+/// of this port" and nothing else. Any site with a second network
+/// behind a router (which is most of them) could not be described at
+/// all, and `bpf_fib_lookup` would consult a kernel FIB nobody could
+/// configure through the config plane.
+struct Route {
+  /// Destination prefix in CIDR form. IPv4 or IPv6; `0.0.0.0/0` and
+  /// `::/0` are the default routes.
+  std::string to;
+  /// Next-hop address. Must be reachable on one of this box's own
+  /// interfaces, which is what `interface` resolves.
+  std::string via;
+  /// Which interface carries this route.
+  ///
+  /// Optional: when empty it is derived from the interface whose own
+  /// subnet contains `via`. Naming it is required when that
+  /// derivation cannot work — a DHCP-addressed port has no address
+  /// at config time, so nothing can be shown to contain the gateway.
+  std::string interface;
+  /// Route metric. 0 means "let the kernel pick", which is the right
+  /// default; it matters only when two routes reach the same prefix.
+  int metric = 0;
+  Span span;
+};
+
 struct SystemConfig {
   /// The box's own name. Empty means the model does not manage it and
   /// whatever the image set stands.
@@ -235,6 +263,8 @@ struct SystemConfig {
   std::vector<DhcpServer> dhcp;
   std::vector<DnsForwarder> dns;
   std::vector<NtpService> ntp;
+  /// Static routes, in declaration order.
+  std::vector<Route> routes;
 
   /// Interfaces belonging to `zone`, in declaration order. This is the
   /// single derivation from zone to devices; every backend goes

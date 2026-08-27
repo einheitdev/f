@@ -1717,6 +1717,88 @@ auto RenderDaemonSetting(const Response& response, Renderer& renderer)
   }
 }
 
+/// Where traffic goes.
+auto RenderShowRoutes(const Response& response, Renderer& renderer)
+    -> void {
+  const auto j = ParseData(response);
+  auto& out = renderer.Out();
+  if (!j.is_object()) return;
+  const auto routes = j.value("routes", json::array());
+  const auto gws = j.value("gateways", json::array());
+
+  if (routes.empty() && gws.empty()) {
+    // Which kind of empty, as everywhere else on this box: a box
+    // with no routes forwards nothing off its own subnets, and that
+    // is a finding rather than a blank table.
+    out << "no routes and no default gateway — this box can only "
+           "reach its own subnets\n";
+    return;
+  }
+
+  Table t;
+  AddColumn(t, "DESTINATION", Align::Left, Priority::High);
+  AddColumn(t, "VIA", Align::Left, Priority::High);
+  AddColumn(t, "INTERFACE", Align::Left, Priority::Medium);
+  AddColumn(t, "METRIC", Align::Right, Priority::Low);
+
+  for (const auto& g : gws) {
+    // Shown as what it is: a default route that happens to be
+    // spelled as an interface key rather than a routes: entry.
+    AddRow(t, {Cell{"0.0.0.0/0"},
+               Cell{g.value("via", "")},
+               Cell{g.value("interface", "")},
+               Cell{"-", Semantic::Dim}});
+  }
+  for (const auto& r : routes) {
+    const auto m = r.value("metric", 0);
+    const auto iface = r.value("interface", std::string{});
+    AddRow(t, {Cell{r.value("to", "")},
+               Cell{r.value("via", "")},
+               iface.empty()
+                   ? Cell{"unresolved", Semantic::Warn}
+                   : (r.value("derived", false)
+                          ? Cell{iface, Semantic::Dim}
+                          : Cell{iface}),
+               m == 0 ? Cell{"-", Semantic::Dim}
+                      : Cell{std::to_string(m)}});
+  }
+  RenderFormatted(t, renderer);
+}
+
+/// The result of `set route` / `no route`.
+///
+/// Its own renderer rather than the interface one, which printed an
+/// empty `interface` row for every route that derives its port --
+/// a blank field reads as "none", and the answer is "worked out from
+/// the next hop".
+auto RenderRouteEdit(const Response& response, Renderer& renderer)
+    -> void {
+  const auto j = ParseData(response);
+  auto& out = renderer.Out();
+  if (!j.is_object()) return;
+  if (RenderDiagnostics(j, renderer)) {
+    out << "nothing was changed\n";
+    return;
+  }
+  const auto dest = j.value("destination", "");
+  if (j.value("removed", false)) {
+    out << std::format("route to {} removed\n", dest);
+  } else {
+    const auto iface = j.value("interface", std::string{});
+    out << std::format(
+        "route to {} via {}{}\n", dest, j.value("next_hop", ""),
+        iface.empty() ? std::string(" (interface worked out from "
+                                    "the next hop)")
+                      : std::format(" on {}", iface));
+    if (const auto m = j.value("metric", 0); m != 0) {
+      out << std::format("  metric {}\n", m);
+    }
+  }
+  if (j.value("applied", false)) {
+    out << std::format("  written to {}\n", j.value("config", ""));
+  }
+}
+
 auto RenderDiagnostics(const json& j, Renderer& renderer) -> bool {
   auto diags = j.value("diagnostics", json::array());
   if (diags.empty()) return false;
@@ -2805,6 +2887,9 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeNoHostname(),
         MakeNoTimezone(),
         MakeSetNtp(),
+        MakeSetRoute(),
+        MakeNoRoute(),
+        MakeShowRoutes(),
         MakeNoNtp(),
         MakeSetMtu(),
         MakeSetLink(),
@@ -2889,6 +2974,10 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "autoreload_set" || wc == "autoreload_off" ||
                wc == "log_level_set" || wc == "conntrack_set") {
       RenderDaemonSetting(response, renderer);
+    } else if (wc == "show_routes") {
+      RenderShowRoutes(response, renderer);
+    } else if (wc == "route_set" || wc == "route_delete") {
+      RenderRouteEdit(response, renderer);
     } else if (wc == "show_commits") {
       RenderShowCommits(response, renderer);
     } else if (wc == "configure" || wc == "commit" ||
@@ -3617,6 +3706,52 @@ class FwAdapter final : public cli::ProductAdapter {
              "`set autoreload off`, and here because every `set` on "
              "this box has a `no`.";
     c.role = RoleGate::AdminOnly;
+    return c;
+  }
+
+  static auto MakeSetRoute() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set route";
+    c.wire_command = "route_set";
+    c.help = "A static route: which next hop reaches a prefix. The "
+             "box had only a per-interface default gateway before, "
+             "so any site with a second network behind a router "
+             "could not be described at all. The interface is "
+             "derived from whichever port's own subnet holds the "
+             "next hop; name it when that cannot work, which is any "
+             "DHCP port and every IPv6 route.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "prefix",
+         .help = "destination in CIDR form, e.g. 10.8.0.0/16",
+         .required = true},
+        {.name = "spec",
+         .help = "via <address> [interface <name>] [metric <n>]",
+         .required = true},
+    };
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeNoRoute() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no route";
+    c.wire_command = "route_delete";
+    c.help = "Remove a static route by its destination prefix.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {{.name = "prefix",
+               .help = "destination of the route to remove",
+               .required = true}};
+    return c;
+  }
+
+  static auto MakeShowRoutes() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show routes";
+    c.wire_command = "show_routes";
+    c.help = "Where traffic goes: the static routes and the "
+             "per-interface default gateways, which are routes too.";
+    c.role = RoleGate::AnyAuthenticated;
     return c;
   }
 

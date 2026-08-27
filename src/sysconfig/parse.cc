@@ -32,13 +32,14 @@ class Parser {
   auto Run(const YAML::Node& doc) -> SystemConfig {
     SystemConfig cfg;
     RequireMapKeys(doc, {"hostname", "timezone", "zones",
-                         "interfaces", "services"},
+                         "interfaces", "services", "routes"},
                    "top level");
     ParseHostname(doc["hostname"], &cfg);
     ParseTimezone(doc["timezone"], &cfg);
     ParseZones(doc["zones"], &cfg);
     ParseInterfaces(doc["interfaces"], &cfg);
     ParseServices(doc["services"], &cfg);
+    ParseRoutes(doc["routes"], &cfg);
     return cfg;
   }
 
@@ -180,6 +181,44 @@ class Parser {
       iface.gateway = Str(body, "gateway");
       iface.zone = Str(body, "zone");
       cfg->interfaces.push_back(iface);
+    }
+  }
+
+  /// `routes:` is a LIST, not a map keyed by destination.
+  ///
+  /// Two routes to the same prefix with different metrics is a real
+  /// configuration -- a primary and a backup path -- and a map keyed
+  /// by destination cannot hold it. Order is preserved so the
+  /// rendered units read in the order they were written.
+  auto ParseRoutes(const YAML::Node& n, SystemConfig* cfg) -> void {
+    if (!n) return;
+    if (!n.IsSequence()) {
+      Err("SC102", SpanOf(n),
+          "routes must be a list of route entries",
+          "routes:\n  - to: 10.8.0.0/16\n    via: 192.168.1.254");
+      return;
+    }
+    for (const auto& item : n) {
+      Route r;
+      r.span = SpanOf(item);
+      if (!item.IsMap()) {
+        Err("SC102", r.span, "each route must be a map");
+        cfg->routes.push_back(r);
+        continue;
+      }
+      RequireMapKeys(item, {"to", "via", "interface", "metric"},
+                     "route");
+      r.to = Str(item, "to");
+      r.via = Str(item, "via");
+      r.interface = Str(item, "interface");
+      if (auto m = item["metric"]; m) {
+        try {
+          r.metric = m.as<int>();
+        } catch (const YAML::Exception&) {
+          Err("SC050", SpanOf(m), "route metric must be a number");
+        }
+      }
+      cfg->routes.push_back(r);
     }
   }
 
