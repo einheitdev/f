@@ -1216,6 +1216,101 @@ auto SetDnsForwarder(std::string_view document,
       "the edit did not take — nothing was changed");
 }
 
+auto SetNtp(std::string_view document, const std::string& zone,
+            const std::vector<std::string>& upstreams, bool serve)
+    -> std::expected<std::string, std::string> {
+  auto model = RequireDeclaredZone(document, zone);
+  if (!model) return std::unexpected(model.error());
+
+  std::string list;
+  for (const auto& u : upstreams) {
+    if (!list.empty()) list += ", ";
+    list += u;
+  }
+  const std::string upstream_line = std::format("[{}]", list);
+  const std::string serve_line = serve ? "true" : "false";
+
+  auto lines = SplitLines(document);
+  auto opened = OpenServiceSequence(&lines, "ntp");
+  if (!opened) return std::unexpected(opened.error());
+  const auto& seq = *opened;
+  auto existing = FindServiceItem(lines, seq, zone);
+  if (existing) {
+    const std::string pad(existing->dash_indent + 2, ' ');
+    auto ul = ItemKeyLine(lines, *existing, "upstream");
+    if (ul != std::string::npos) {
+      lines[ul] = std::format("{}upstream: {}", pad, upstream_line);
+    } else {
+      lines.insert(lines.begin() + static_cast<long>(existing->end),
+                   std::format("{}upstream: {}", pad, upstream_line));
+    }
+    auto sl = ItemKeyLine(lines, *existing, "serve");
+    if (sl != std::string::npos) {
+      lines[sl] = std::format("{}serve: {}", pad, serve_line);
+    } else {
+      lines.insert(lines.begin() + static_cast<long>(existing->end),
+                   std::format("{}serve: {}", pad, serve_line));
+    }
+  } else {
+    const std::string pad(seq.item_indent, ' ');
+    Lines block = {std::format("{}- zone: {}", pad, zone)};
+    if (!upstreams.empty()) {
+      block.push_back(
+          std::format("{}  upstream: {}", pad, upstream_line));
+    }
+    block.push_back(std::format("{}  serve: {}", pad, serve_line));
+    lines.insert(lines.begin() + static_cast<long>(seq.end),
+                 block.begin(), block.end());
+  }
+
+  auto out = Join(lines);
+  auto parsed = Reparse(out);
+  if (!parsed) return std::unexpected(parsed.error());
+  for (const auto& n : parsed->ntp) {
+    if (n.bind.zone != zone) continue;
+    if (n.upstreams == upstreams && n.serve == serve) return out;
+    return std::unexpected(
+        "the edit did not take — nothing was changed");
+  }
+  return std::unexpected(
+      "the edit did not take — nothing was changed");
+}
+
+auto ClearNtp(std::string_view document, const std::string& zone)
+    -> std::expected<std::string, std::string> {
+  auto lines = SplitLines(document);
+  auto services = FindTopLevelKey(lines, "services");
+  if (services == std::string::npos) {
+    return std::unexpected(
+        "the system configuration declares no services");
+  }
+  auto [sbegin, send] = BlockRange(lines, services);
+  auto key = FindChildKey(lines, sbegin, send, "ntp");
+  if (key == std::string::npos) {
+    return std::unexpected(
+        "no time service is declared in the system configuration");
+  }
+  auto [kbegin, kend] =
+      KeyBlockRange(lines, key, Indent(lines[key]), send);
+  ServiceSequence s{kbegin, kend, 4};
+  auto item = FindServiceItem(lines, s, zone);
+  if (!item) {
+    return std::unexpected(
+        std::format("no time service is bound to zone '{}'", zone));
+  }
+  EraseServiceItem(&lines, "ntp", *item);
+  auto out = Join(lines);
+  auto parsed = Reparse(out);
+  if (!parsed) return std::unexpected(parsed.error());
+  for (const auto& n : parsed->ntp) {
+    if (n.bind.zone == zone) {
+      return std::unexpected(
+          "the edit did not take — nothing was changed");
+    }
+  }
+  return out;
+}
+
 auto ClearDnsForwarder(std::string_view document,
                        const std::string& zone)
     -> std::expected<std::string, std::string> {

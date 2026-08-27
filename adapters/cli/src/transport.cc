@@ -717,6 +717,12 @@ class FLocalTransport final
     if (req.command == "dns_delete") {
       return HandleDnsDelete(req);
     }
+    if (req.command == "ntp_set") {
+      return HandleNtpSet(req);
+    }
+    if (req.command == "ntp_delete") {
+      return HandleNtpDelete(req);
+    }
     if (req.command == "zone_set") {
       return HandleZoneSet(req);
     }
@@ -2654,6 +2660,69 @@ class FLocalTransport final
           "resolver, which on a DHCP uplink is whatever the upstream "
           "handed us";
     }
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleNtpSet(const proto::Request& req) -> proto::Response {
+    if (req.args.empty()) {
+      return MakeErr(req.id, "missing_args",
+          "Usage: set ntp <zone> [<upstream> ...]");
+    }
+    const auto& zone = req.args[0];
+    std::vector<std::string> upstreams(req.args.begin() + 1,
+                                       req.args.end());
+    // Serving is opt-in, the same way DHCP is: a time server that
+    // appeared because someone named an upstream would be answering
+    // a zone nobody pointed it at. `set ntp <zone> serve ...` is not
+    // a shape this takes -- turn it on deliberately or not at all.
+    const bool serve = false;
+    auto edited = sc::SetNtp(ReadFile(SystemConfigPath()), zone,
+                             upstreams, serve);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    std::string list;
+    for (const auto& u : upstreams) {
+      if (!list.empty()) list += ", ";
+      list += u;
+    }
+    json j = {
+        {"zone", zone},
+        {"action", "learn the time"},
+        {"value", list.empty() ? "nowhere" : list},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    if (upstreams.empty()) {
+      // Not the same as "the default pool". A box with no upstream
+      // has a clock that drifts, and `show time` says so rather than
+      // reporting a time that merely looks plausible.
+      j["note"] =
+          "no upstream named: this box learns the time from nowhere. "
+          "`show time` will report it as untrusted";
+    }
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleNtpDelete(const proto::Request& req) -> proto::Response {
+    if (req.args.empty()) {
+      return MakeErr(req.id, "missing_args", "Usage: no ntp <zone>");
+    }
+    auto edited =
+        sc::ClearNtp(ReadFile(SystemConfigPath()), req.args[0]);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    json j = {
+        {"zone", req.args[0]},
+        {"action", "stop serving and learning time"},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
     return MakeOk(req.id, j);
   }
 

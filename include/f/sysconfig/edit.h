@@ -143,6 +143,24 @@ auto ClearDnsForwarder(std::string_view document,
                        const std::string& zone)
     -> std::expected<std::string, std::string>;
 
+/// Declare (or re-point) the time service.
+///
+/// `upstreams` are where this box learns the time. Empty means it
+/// learns it from nowhere, which `show time` names rather than
+/// leaving a clock that merely happens to be wrong.
+///
+/// `serve` decides whether the box also answers NTP on `zone`. It is
+/// opt-in for the same reason DHCP is: a time server that appeared
+/// because someone set an upstream would be answering a zone nobody
+/// pointed it at.
+auto SetNtp(std::string_view document, const std::string& zone,
+            const std::vector<std::string>& upstreams, bool serve)
+    -> std::expected<std::string, std::string>;
+
+/// Remove the time service bound to `zone`.
+auto ClearNtp(std::string_view document, const std::string& zone)
+    -> std::expected<std::string, std::string>;
+
 /// Add or update the DHCP reservation for `mac` on the server bound to
 /// `zone`.
 ///

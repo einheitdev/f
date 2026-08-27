@@ -2676,6 +2676,8 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeNoDhcp(),
         MakeSetDns(),
         MakeNoDns(),
+        MakeSetNtp(),
+        MakeNoNtp(),
         MakeSetMtu(),
         MakeSetLink(),
         MakeNoAddress(),
@@ -3421,6 +3423,36 @@ class FwAdapter final : public cli::ProductAdapter {
          .required = false},
     };
     c.variadic = true;
+    return c;
+  }
+
+  static auto MakeSetNtp() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set ntp";
+    c.wire_command = "ntp_set";
+    c.help = "Where this box learns the time. With no upstream named "
+             "it learns it from nowhere, which `show time` reports as "
+             "untrusted rather than showing a clock that merely looks "
+             "plausible.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "zone", .help = "Zone the service belongs to",
+         .required = true},
+        {.name = "upstream",
+         .help = "Time sources, e.g. 0.pool.ntp.org 1.pool.ntp.org",
+         .required = false},
+    };
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeNoNtp() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no ntp";
+    c.wire_command = "ntp_delete";
+    c.help = "Stop learning and serving time on a zone";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {{.name = "zone", .help = "Zone", .required = true}};
     return c;
   }
 

@@ -30,7 +30,9 @@ using f::sysconfig::InterfaceSeed;
 using f::sysconfig::Ipv6Stance;
 using f::sysconfig::ParseSystemConfigString;
 using f::sysconfig::SetDhcpServer;
+using f::sysconfig::ClearNtp;
 using f::sysconfig::SetDnsForwarder;
+using f::sysconfig::SetNtp;
 using f::sysconfig::SetInterfaceZone;
 using f::sysconfig::SetZone;
 
@@ -458,6 +460,82 @@ TEST(SysconfigServiceEdit, RemovesADhcpServerAndItsReservations) {
 
 TEST(SysconfigServiceEdit, RefusesToRemoveOneThatIsNotThere) {
   auto out = ClearDhcpServer(kDoc, "wan");
+  EXPECT_FALSE(out.has_value());
+}
+
+TEST(SysconfigServiceEdit, DeclaresWhereTheBoxLearnsTheTime) {
+  auto out = SetNtp(kDoc, "lan", {"0.pool.ntp.org"}, false);
+  ASSERT_TRUE(out.has_value()) << out.error();
+  auto parsed = ParseSystemConfigString(*out);
+  ASSERT_TRUE(parsed.has_value());
+  ASSERT_EQ(parsed->ntp.size(), 1u);
+  EXPECT_EQ(parsed->ntp[0].bind.zone, "lan");
+  ASSERT_EQ(parsed->ntp[0].upstreams.size(), 1u);
+  EXPECT_EQ(parsed->ntp[0].upstreams[0], "0.pool.ntp.org");
+}
+
+// Serving is opt-in, the same way DHCP is. A time server that
+// appeared because someone named an upstream would be answering a
+// zone nobody pointed it at.
+TEST(SysconfigServiceEdit, ServingTimeIsOptIn) {
+  auto out = SetNtp(kDoc, "lan", {"0.pool.ntp.org"}, false);
+  ASSERT_TRUE(out.has_value()) << out.error();
+  auto parsed = ParseSystemConfigString(*out);
+  ASSERT_TRUE(parsed.has_value());
+  ASSERT_EQ(parsed->ntp.size(), 1u);
+  EXPECT_FALSE(parsed->ntp[0].serve);
+
+  auto served = SetNtp(kDoc, "lan", {"0.pool.ntp.org"}, true);
+  ASSERT_TRUE(served.has_value()) << served.error();
+  auto p2 = ParseSystemConfigString(*served);
+  ASSERT_TRUE(p2.has_value());
+  ASSERT_EQ(p2->ntp.size(), 1u);
+  EXPECT_TRUE(p2->ntp[0].serve);
+}
+
+// Learning the time from nowhere is a state, not an omission --
+// `show time` reports it as untrusted rather than showing a clock
+// that merely looks plausible.
+TEST(SysconfigServiceEdit, TimeMayComeFromNowhere) {
+  auto out = SetNtp(kDoc, "lan", {}, false);
+  ASSERT_TRUE(out.has_value()) << out.error();
+  auto parsed = ParseSystemConfigString(*out);
+  ASSERT_TRUE(parsed.has_value());
+  ASSERT_EQ(parsed->ntp.size(), 1u);
+  EXPECT_TRUE(parsed->ntp[0].upstreams.empty());
+}
+
+TEST(SysconfigServiceEdit, RepointingTimeReplacesTheUpstreams) {
+  auto first = SetNtp(kDoc, "lan", {"0.pool.ntp.org"}, false);
+  ASSERT_TRUE(first.has_value()) << first.error();
+  auto again = SetNtp(*first, "lan", {"time.cloudflare.com"}, false);
+  ASSERT_TRUE(again.has_value()) << again.error();
+  auto parsed = ParseSystemConfigString(*again);
+  ASSERT_TRUE(parsed.has_value());
+  ASSERT_EQ(parsed->ntp.size(), 1u);
+  ASSERT_EQ(parsed->ntp[0].upstreams.size(), 1u);
+  EXPECT_EQ(parsed->ntp[0].upstreams[0], "time.cloudflare.com");
+}
+
+TEST(SysconfigServiceEdit, RemovesTheTimeService) {
+  auto set = SetNtp(kDoc, "lan", {"0.pool.ntp.org"}, false);
+  ASSERT_TRUE(set.has_value()) << set.error();
+  auto out = ClearNtp(*set, "lan");
+  ASSERT_TRUE(out.has_value()) << out.error();
+  auto parsed = ParseSystemConfigString(*out);
+  ASSERT_TRUE(parsed.has_value());
+  EXPECT_TRUE(parsed->ntp.empty());
+  // The zone survives the service; they are different statements.
+  EXPECT_NE(parsed->FindZone("lan"), nullptr);
+}
+
+TEST(SysconfigServiceEdit, RefusesToRemoveTimeThatIsNotThere) {
+  auto out = ClearNtp(kDoc, "lan");
+  EXPECT_FALSE(out.has_value());
+}
+
+TEST(SysconfigServiceEdit, RefusesTimeOnAnUndeclaredZone) {
+  auto out = SetNtp(kDoc, "nosuch", {"0.pool.ntp.org"}, false);
   EXPECT_FALSE(out.has_value());
 }
 
