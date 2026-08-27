@@ -16,12 +16,33 @@ namespace {
 TEST(ConfigTest, EmptyDocumentGivesDefaults) {
   auto r = ParseConfigString("");
   ASSERT_TRUE(r);
-  EXPECT_EQ(r->socket_addr, "ipc:///tmp/fd-control.sock");
+  // fd's real default, and the only copy of it. It used to say
+  // /tmp/fd-control.sock here while fd used this one.
+  EXPECT_EQ(r->socket_addr, "ipc:///run/f/control.sock");
   EXPECT_EQ(r->pin_path, "/sys/fs/bpf/f");
   EXPECT_EQ(r->log_level, "info");
   EXPECT_FALSE(r->watch_enabled);
   EXPECT_EQ(r->watch_interval, std::chrono::seconds(5));
   EXPECT_TRUE(r->interfaces.empty());
+}
+
+// The trap that unifying the parsers set, and the reason
+// DaemonConfig holds the only copy of each default.
+//
+// `fd` applies cfg.socket_addr whenever a config file loaded, not
+// only when the file named `socket:`. So a file that merely omits
+// the key still supplies a value -- and if that value were a
+// second, staler default, every deployment with a minimal fd.yaml
+// would silently move its control socket and the CLI would stop
+// finding the daemon.
+TEST(ConfigTest, OmittedKeysYieldTheSameDefaultsFdStartsFrom) {
+  auto r = ParseConfigString("log_level: debug\n");
+  ASSERT_TRUE(r);
+  const DaemonConfig defaults;
+  EXPECT_EQ(r->socket_addr, defaults.socket_addr);
+  EXPECT_EQ(r->pin_path, defaults.pin_path);
+  EXPECT_EQ(r->conntrack_timeout_s, defaults.conntrack_timeout_s);
+  EXPECT_EQ(r->bundle_max_attempts, defaults.bundle_max_attempts);
 }
 
 TEST(ConfigTest, TopLevelScalars) {
@@ -98,24 +119,102 @@ watch:
   EXPECT_EQ(r->watch_interval, std::chrono::seconds(3600));
 }
 
-TEST(ConfigTest, IntervalBadValueFails) {
+// These two used to expect a refusal, and the refusal never ran:
+// `fd` had its own forgiving parser and this one had no caller. Now
+// that `fd` uses this parser, refusing is the wrong contract -- a
+// typo in fd.yaml would stop the box filtering. The contract is
+// keep the default AND name what was rejected, so the operator does
+// not go on believing a value is in force.
+
+TEST(ConfigTest, ABadIntervalKeepsTheDefaultAndIsNamed) {
   auto r = ParseConfigString(R"(
 watch:
   enabled: true
   interval: never
   source: /tmp/x.fw
 )");
-  EXPECT_FALSE(r);
-  EXPECT_EQ(r.error().code, ConfigError::kInvalidValue);
+  ASSERT_TRUE(r);
+  EXPECT_EQ(r->watch_interval, std::chrono::seconds(5));
+  EXPECT_TRUE(r->watch_enabled);
+  ASSERT_EQ(r->problems.size(), 1u);
+  EXPECT_NE(r->problems[0].find("watch.interval"), std::string::npos)
+      << r->problems[0];
+  EXPECT_NE(r->problems[0].find("never"), std::string::npos)
+      << r->problems[0];
 }
 
-TEST(ConfigTest, WatchEnabledRequiresSource) {
+TEST(ConfigTest, WatchEnabledWithNoSourceTurnsAutoreloadOff) {
+  // Not a refusal and not a watcher polling the empty string, which
+  // would have reported itself on while reloading nothing.
   auto r = ParseConfigString(R"(
 watch:
   enabled: true
 )");
-  EXPECT_FALSE(r);
-  EXPECT_EQ(r.error().code, ConfigError::kInvalidValue);
+  ASSERT_TRUE(r);
+  EXPECT_FALSE(r->watch_enabled);
+  ASSERT_EQ(r->problems.size(), 1u);
+  EXPECT_NE(r->problems[0].find("watch.source"), std::string::npos)
+      << r->problems[0];
+}
+
+TEST(ConfigTest, ACleanFileHasNoProblems) {
+  auto r = ParseConfigString(R"(
+socket: tcp://0.0.0.0:9000
+log_level: debug
+conntrack:
+  timeout: 120s
+watch:
+  enabled: true
+  interval: 10s
+  source: /etc/f/rules.fw
+)");
+  ASSERT_TRUE(r);
+  EXPECT_TRUE(r->problems.empty()) << r->problems.size();
+}
+
+TEST(ConfigTest, TheRetiredInterfacesKeyIsNamed) {
+  // A box whose fd.yaml still lists ports is a box whose operator
+  // believes he chose them. He did not; the bundle's zones do.
+  auto r = ParseConfigString("interfaces:\n  - eth0\n");
+  ASSERT_TRUE(r);
+  ASSERT_EQ(r->problems.size(), 1u);
+  EXPECT_NE(r->problems[0].find("no longer read"), std::string::npos)
+      << r->problems[0];
+}
+
+TEST(ConfigTest, ABadLogLevelKeepsTheOldOne) {
+  // Checked at parse rather than at apply: fd sets the level before
+  // it opens anything else, so a level it silently ignored would
+  // take the one message explaining why along with it.
+  auto r = ParseConfigString("log_level: verbose\n");
+  ASSERT_TRUE(r);
+  EXPECT_EQ(r->log_level, "info");
+  ASSERT_EQ(r->problems.size(), 1u);
+  EXPECT_NE(r->problems[0].find("verbose"), std::string::npos)
+      << r->problems[0];
+}
+
+TEST(ConfigTest, TheBundleBlockIsParsedHereNow) {
+  // It used to be read only by fd's private parser, which is why
+  // nothing tested it.
+  auto r = ParseConfigString(R"(
+bundle:
+  on_load_failure: fail-closed
+  max_load_attempts: 5
+)");
+  ASSERT_TRUE(r);
+  EXPECT_EQ(r->bundle_max_attempts, 5);
+  EXPECT_EQ(r->bundle_policy, GuardPolicy::kFailClosed);
+  EXPECT_TRUE(r->problems.empty());
+}
+
+TEST(ConfigTest, ATypoInTheAntiLockoutPolicyKeepsTheSafeDefault) {
+  // Refusing to start over a typo in an anti-lockout setting would
+  // be its own lockout.
+  auto r = ParseConfigString("bundle:\n  on_load_failure: fale\n");
+  ASSERT_TRUE(r);
+  EXPECT_EQ(r->bundle_policy, GuardPolicy::kFallback);
+  ASSERT_EQ(r->problems.size(), 1u);
 }
 
 TEST(ConfigTest, WatchDisabledIgnoresEmptySource) {
@@ -326,17 +425,9 @@ TEST(AutoreloadTest, AnUnwritablePathIsReportedNotSwallowed) {
   EXPECT_TRUE(err.has_value());
 }
 
-// NOTE, and it limits what everything below proves: `fd` does not
-// use this parser. cmd/fd.cc hand-rolls its own read of the same
-// fd.yaml, and f::ParseConfigFile has no caller outside these tests.
-// So these cover the library parser and the persister — the write
-// half is the one `fd` really consumes — while fd's own reader is
-// covered by nothing. The two also disagree: this parser refuses a
-// zero duration, fd's floors it to 1s. Recorded in
-// f.planning/CLI_COVERAGE_AUDIT.md rather than unified here, because
-// fd's forgiving behaviour is the right one for a firewall and
-// swapping in the strict parser would let a typo in fd.yaml stop the
-// box from filtering.
+// As of 2026-08-27 `fd` uses this parser. It previously hand-rolled
+// its own read of the same fd.yaml, so every assertion in this file
+// described a parser nothing ran.
 TEST(ConntrackConfigTest, TimeoutAndSweepRoundTrip) {
   auto path = std::filesystem::temp_directory_path() /
               "f-conntrack-roundtrip.yaml";
@@ -359,21 +450,30 @@ TEST(ConntrackConfigTest, DefaultsAreTheDocumentedOnes) {
   EXPECT_EQ(cfg->conntrack_gc_interval_s, 30u);
 }
 
-TEST(ConntrackConfigTest, ZeroIsRefusedRatherThanAccepted) {
+TEST(ConntrackConfigTest, ZeroKeepsTheDefaultRatherThanApplying) {
   // A zero timeout expires every flow the instant it is created and
-  // a zero sweep never reclaims anything. Both would read as a
-  // firewall that started dropping replies for no visible reason.
+  // a zero sweep never reclaims anything -- and YAML spells both of
+  // those exactly the way it spells leaving the key out. Neither is
+  // reachable; the default stands and the attempt is named.
   auto t = ParseConfigString("conntrack:\n  timeout: 0s\n");
-  EXPECT_FALSE(t.has_value());
+  ASSERT_TRUE(t);
+  EXPECT_EQ(t->conntrack_timeout_s, 300u);
+  EXPECT_EQ(t->problems.size(), 1u);
   auto g = ParseConfigString("conntrack:\n  gc_interval: 0s\n");
-  EXPECT_FALSE(g.has_value());
+  ASSERT_TRUE(g);
+  EXPECT_EQ(g->conntrack_gc_interval_s, 30u);
+  EXPECT_EQ(g->problems.size(), 1u);
 }
 
 TEST(ConntrackConfigTest, ABadDurationIsNamedNotIgnored) {
   auto cfg = ParseConfigString("conntrack:\n  timeout: soon\n");
-  ASSERT_FALSE(cfg.has_value());
-  EXPECT_NE(cfg.error().message.find("conntrack.timeout"),
-            std::string::npos) << cfg.error().message;
+  ASSERT_TRUE(cfg);
+  EXPECT_EQ(cfg->conntrack_timeout_s, 300u);
+  ASSERT_EQ(cfg->problems.size(), 1u);
+  EXPECT_NE(cfg->problems[0].find("conntrack.timeout"),
+            std::string::npos) << cfg->problems[0];
+  EXPECT_NE(cfg->problems[0].find("soon"), std::string::npos)
+      << cfg->problems[0];
 }
 
 TEST(ConntrackConfigTest, TheWatchBlockIsUntouchedByAConntrackWrite) {

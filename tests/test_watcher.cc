@@ -9,6 +9,8 @@
 
 #include <chrono>
 #include <filesystem>
+#include <format>
+#include <string_view>
 #include <fstream>
 #include <thread>
 
@@ -17,9 +19,14 @@
 namespace f {
 namespace {
 
-auto MakeTempSource() -> std::filesystem::path {
+// Named per test, not one shared path. Every test here used the
+// same file, so under `ctest -j` two of them would touch, stat and
+// delete each other's source and the failures looked like watcher
+// bugs. The name is the test's own, which also makes a leftover
+// file say which test left it.
+auto MakeTempSource(std::string_view name) -> std::filesystem::path {
   auto p = std::filesystem::temp_directory_path()
-         / "fwl_watcher_test.fw";
+         / std::format("fwl_watcher_{}.fw", name);
   std::ofstream(p) << "default drop\n";
   return p;
 }
@@ -50,7 +57,7 @@ TEST(WatcherTest, InitFailsIfSourceMissing) {
 }
 
 TEST(WatcherTest, CheckOnceFiresOnMtimeChange) {
-  auto src = MakeTempSource();
+  auto src = MakeTempSource("CheckOnceFiresOnMtimeChange");
   Watcher w;
   ASSERT_TRUE(WatcherInit(
       w, src.string(), "/tmp/f_watcher_out",
@@ -71,7 +78,7 @@ TEST(WatcherTest, CheckOnceFiresOnMtimeChange) {
 }
 
 TEST(WatcherTest, ConsumeReloadClearsFlag) {
-  auto src = MakeTempSource();
+  auto src = MakeTempSource("ConsumeReloadClearsFlag");
   Watcher w;
   ASSERT_TRUE(WatcherInit(
       w, src.string(), "/tmp/f_watcher_out",
@@ -89,7 +96,7 @@ TEST(WatcherTest, ConsumeReloadClearsFlag) {
 }
 
 TEST(WatcherTest, LiveThreadDetectsChange) {
-  auto src = MakeTempSource();
+  auto src = MakeTempSource("LiveThreadDetectsChange");
   Watcher w;
   ASSERT_TRUE(WatcherInit(
       w, src.string(), "/tmp/f_watcher_out",
@@ -122,7 +129,7 @@ TEST(WatcherTest, LiveThreadDetectsChange) {
 // first time it is started would leave a box reporting "autoreload
 // on" while nothing was ever reloaded again.
 TEST(WatcherRestartTest, ItStillDetectsChangesAfterAStopAndStart) {
-  auto src = MakeTempSource();
+  auto src = MakeTempSource("ItStillDetectsChangesAfterAStopAndStart");
   Watcher w;
   ASSERT_TRUE(WatcherInit(w, src.string(), "/tmp",
                           std::chrono::seconds{1}).has_value());
@@ -154,7 +161,7 @@ TEST(WatcherRestartTest, ItStillDetectsChangesAfterAStopAndStart) {
 // changed -- so turning autoreload on would itself reload a policy
 // nobody had touched.
 TEST(WatcherRestartTest, AnUnbaselinedWatcherReadsNoChangeAsChange) {
-  auto src = MakeTempSource();
+  auto src = MakeTempSource("AnUnbaselinedWatcherReadsNoChangeAsChange");
   Watcher w;
   w.source_path = src.string();
   w.compiled_dir = "/tmp";
@@ -173,7 +180,8 @@ TEST(WatcherRestartTest, StoppingTwiceIsNotAnError) {
   // `set autoreload off` on a box where it is already off takes this
   // path, and it must not join an unjoinable thread.
   Watcher w;
-  ASSERT_TRUE(WatcherInit(w, MakeTempSource().string(), "/tmp",
+  auto src = MakeTempSource("StoppingTwiceIsNotAnError");
+  ASSERT_TRUE(WatcherInit(w, src.string(), "/tmp",
                           std::chrono::seconds{1}).has_value());
   WatcherStop(w);
   WatcherStop(w);

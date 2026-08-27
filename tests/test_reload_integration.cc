@@ -48,7 +48,17 @@ class ReloadIntegrationTest : public ::testing::Test {
     if (!FwlAvailable()) {
       GTEST_SKIP() << "fwl not on PATH";
     }
-    workdir_ = fs::temp_directory_path() / "fwl_reload_int";
+    // Per test, not one shared directory. SetUp remove_all's this
+    // path and TearDown removes it again; with every test in the
+    // fixture pointing at the same name, `ctest -j` had one test's
+    // SetUp deleting another's bundle mid-run. The failures moved
+    // around between runs and read as reload bugs, which is why this
+    // fixture had a reputation for being flaky.
+    workdir_ = fs::temp_directory_path() /
+               std::format("fwl_reload_int_{}",
+                           ::testing::UnitTest::GetInstance()
+                               ->current_test_info()
+                               ->name());
     fs::remove_all(workdir_);
     fs::create_directories(workdir_);
     source_ = workdir_ / "rules.fw";

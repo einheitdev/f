@@ -52,12 +52,63 @@ auto ParseConfigString(std::string_view yaml)
   try {
     doc = YAML::Load(std::string(yaml));
   } catch (const YAML::Exception& ex) {
+    // The only failure left. A document YAML cannot read has no
+    // salvageable fields, so there is nothing to default to
+    // key-by-key; the caller falls back to defaults wholesale and
+    // says so. Every other problem below keeps the default and is
+    // reported, because refusing to start a firewall over a typo is
+    // the worse outcome.
     return MakeError(ConfigError::kParseFailed,
                      std::format("yaml parse: {}",
                                  ex.what()));
   }
 
   DaemonConfig cfg;
+  const auto problem = [&cfg](std::string text) {
+    cfg.problems.push_back(std::move(text));
+  };
+
+  // A duration key: parsed, range-checked, and on any failure left
+  // at whatever it already held. Returns nothing and reports through
+  // `problem`, so no call site can forget the reporting half.
+  const auto duration = [&](const YAML::Node& n, const char* key,
+                            long lo, long hi, auto& out) {
+    std::string raw;
+    try {
+      raw = n.as<std::string>();
+    } catch (const YAML::Exception&) {
+      problem(std::format("{}: not a duration; using {}s", key,
+                          static_cast<long>(out)));
+      return;
+    }
+    auto d = ParseDuration(raw);
+    if (!d) {
+      problem(std::format("{}: '{}' is not a duration; using {}s",
+                          key, raw, static_cast<long>(out)));
+      return;
+    }
+    const long v = d->count();
+    // Zero is the trap this guards. A zero sweep never reclaims
+    // anything and a zero timeout expires every flow the instant it
+    // is created -- and YAML spells both of those exactly the way it
+    // spells "I left this key out".
+    if (v < lo || v > hi) {
+      problem(std::format(
+          "{}: {}s is outside {}-{}s; using {}s", key, v, lo, hi,
+          static_cast<long>(out)));
+      return;
+    }
+    out = static_cast<std::remove_reference_t<decltype(out)>>(v);
+  };
+
+  const auto text = [&](const YAML::Node& n, const char* key,
+                        std::string& out) {
+    try {
+      out = n.as<std::string>();
+    } catch (const YAML::Exception&) {
+      problem(std::format("{}: not a string; ignored", key));
+    }
+  };
 
   // Top-level scalars.
   if (auto n = doc["interfaces"]; n && n.IsSequence()) {
@@ -65,95 +116,110 @@ auto ParseConfigString(std::string_view yaml)
       try {
         cfg.interfaces.push_back(item.as<std::string>());
       } catch (const YAML::Exception&) {
-        return MakeError(
-            ConfigError::kInvalidValue,
-            "interfaces: items must be strings");
+        problem("interfaces: items must be strings");
       }
     }
   }
-  if (auto n = doc["socket"]; n) {
-    cfg.socket_addr = n.as<std::string>();
+  // `interfaces:` was the v0.1 attach list. Every interface `fd`
+  // attaches to now comes from the bundle manifest's zones, so a box
+  // whose fd.yaml still names ports is a box whose operator believes
+  // he chose them. Naming the key is the only way he finds out he
+  // did not.
+  if (!cfg.interfaces.empty()) {
+    problem(
+        "interfaces: is no longer read. fd attaches to the "
+        "interfaces the bundle's zones name; declare them in "
+        "/etc/f/system.yaml and in the policy's `zone` lines. "
+        "Remove the key to silence this.");
   }
-  if (auto n = doc["pin_path"]; n) {
-    cfg.pin_path = n.as<std::string>();
-  }
+  if (auto n = doc["socket"]; n) text(n, "socket", cfg.socket_addr);
+  if (auto n = doc["pin_path"]; n) text(n, "pin_path", cfg.pin_path);
   if (auto n = doc["log_level"]; n) {
-    cfg.log_level = n.as<std::string>();
+    std::string level;
+    text(n, "log_level", level);
+    // Checked here rather than at apply time. `fd` sets the level
+    // before it opens anything else, so a level it silently ignored
+    // would take the one message that explains why with it.
+    if (!level.empty() && !IsLogLevelName(level)) {
+      problem(std::format(
+          "log_level: '{}' is not a level (trace, debug, info, warn, "
+          "error); using {}", level, cfg.log_level));
+    } else if (!level.empty()) {
+      cfg.log_level = level;
+    }
+  }
+
+  // Anti-lockout section.
+  if (auto b = doc["bundle"]; b && b.IsMap()) {
+    if (auto n = b["on_load_failure"]; n) {
+      std::string name;
+      text(n, "bundle.on_load_failure", name);
+      auto parsed = ParseGuardPolicy(name);
+      if (parsed) {
+        cfg.bundle_policy = *parsed;
+      } else {
+        // Refusing to start over a typo in an anti-lockout setting
+        // would be its own lockout. Keep the default, which is the
+        // one that keeps the box filtering.
+        problem(std::format("bundle.on_load_failure: {}; using '{}'",
+                            parsed.error(),
+                            GuardPolicyName(cfg.bundle_policy)));
+      }
+    }
+    if (auto n = b["max_load_attempts"]; n) {
+      try {
+        cfg.bundle_max_attempts = std::max(1, n.as<int>());
+      } catch (const YAML::Exception&) {
+        problem(std::format(
+            "bundle.max_load_attempts: not a number; using {}",
+            cfg.bundle_max_attempts));
+      }
+    }
   }
 
   // Watch section.
   if (auto w = doc["watch"]; w && w.IsMap()) {
     if (auto n = w["enabled"]; n) {
-      cfg.watch_enabled = n.as<bool>();
+      try {
+        cfg.watch_enabled = n.as<bool>();
+      } catch (const YAML::Exception&) {
+        problem("watch.enabled: not true or false; autoreload off");
+      }
     }
     if (auto n = w["interval"]; n) {
-      auto raw = n.as<std::string>();
-      auto d = ParseDuration(raw);
-      if (!d) {
-        return MakeError(
-            ConfigError::kInvalidValue,
-            std::format(
-                "watch.interval: bad duration '{}'", raw));
-      }
-      cfg.watch_interval = *d;
+      long secs = cfg.watch_interval.count();
+      duration(n, "watch.interval", 1, 3600, secs);
+      cfg.watch_interval = std::chrono::seconds{secs};
     }
     if (auto n = w["source"]; n) {
-      cfg.watch_source = n.as<std::string>();
+      text(n, "watch.source", cfg.watch_source);
     }
     if (auto n = w["compiled_dir"]; n) {
-      cfg.watch_compiled_dir = n.as<std::string>();
+      text(n, "watch.compiled_dir", cfg.watch_compiled_dir);
     }
-    if (auto n = w["fwl"]; n) {
-      cfg.watch_fwl = n.as<std::string>();
-    }
+    if (auto n = w["fwl"]; n) text(n, "watch.fwl", cfg.watch_fwl);
   }
 
   // Conntrack section.
   if (auto c = doc["conntrack"]; c && c.IsMap()) {
     if (auto n = c["timeout"]; n) {
-      auto raw = n.as<std::string>();
-      auto d = ParseDuration(raw);
-      if (!d) {
-        return MakeError(
-            ConfigError::kInvalidValue,
-            std::format(
-                "conntrack.timeout: bad duration '{}'", raw));
-      }
-      cfg.conntrack_timeout_s =
-          static_cast<uint32_t>(d->count());
+      duration(n, "conntrack.timeout", 1, 86400,
+               cfg.conntrack_timeout_s);
     }
     if (auto n = c["gc_interval"]; n) {
-      auto raw = n.as<std::string>();
-      auto d = ParseDuration(raw);
-      if (!d) {
-        return MakeError(
-            ConfigError::kInvalidValue,
-            std::format(
-                "conntrack.gc_interval: bad duration '{}'", raw));
-      }
-      cfg.conntrack_gc_interval_s =
-          static_cast<uint32_t>(d->count());
+      duration(n, "conntrack.gc_interval", 1, 86400,
+               cfg.conntrack_gc_interval_s);
     }
   }
 
-  // A sweep that never runs is a table that only ever grows, and a
-  // zero timeout expires every flow the instant it is created. Both
-  // are spelled the same way as "unset" in YAML, so name them here
-  // rather than let a typo disable connection tracking quietly.
-  if (cfg.conntrack_timeout_s == 0) {
-    return MakeError(ConfigError::kInvalidValue,
-                     "conntrack.timeout must be at least 1s");
-  }
-  if (cfg.conntrack_gc_interval_s == 0) {
-    return MakeError(ConfigError::kInvalidValue,
-                     "conntrack.gc_interval must be at least 1s");
-  }
-
-  // Validate: if watch is enabled, source must be set.
+  // Autoreload with nothing to reload from. Turned off rather than
+  // refused: the box still filters, and a watcher polling the empty
+  // string would have reported itself on while reloading nothing.
   if (cfg.watch_enabled && cfg.watch_source.empty()) {
-    return MakeError(
-        ConfigError::kInvalidValue,
-        "watch.enabled is true but watch.source is empty");
+    problem(
+        "watch.enabled is true but watch.source is empty; "
+        "autoreload off");
+    cfg.watch_enabled = false;
   }
 
   return cfg;
@@ -174,6 +240,11 @@ auto ParseConfigFile(std::string_view path)
   std::ostringstream ss;
   ss << in.rdbuf();
   return ParseConfigString(ss.str());
+}
+
+auto IsLogLevelName(const std::string& level) -> bool {
+  return level == "trace" || level == "debug" || level == "info" ||
+         level == "warn" || level == "error";
 }
 
 auto ApplyLogLevel(const std::string& level) -> bool {
