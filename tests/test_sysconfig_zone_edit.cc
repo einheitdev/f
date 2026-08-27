@@ -31,6 +31,7 @@ using f::sysconfig::Ipv6Stance;
 using f::sysconfig::ParseSystemConfigString;
 using f::sysconfig::SetDhcpServer;
 using f::sysconfig::ClearNtp;
+using f::sysconfig::SetDhcpDnsServers;
 using f::sysconfig::SetHostname;
 using f::sysconfig::SetTimezone;
 using f::sysconfig::SetDnsForwarder;
@@ -463,6 +464,46 @@ TEST(SysconfigServiceEdit, RemovesADhcpServerAndItsReservations) {
 TEST(SysconfigServiceEdit, RefusesToRemoveOneThatIsNotThere) {
   auto out = ClearDhcpServer(kDoc, "wan");
   EXPECT_FALSE(out.has_value());
+}
+
+TEST(SysconfigServiceEdit, AdvertisesResolversOverDhcp) {
+  auto dhcp = SetDhcpServer(kDoc, "lan", "10.10.0.50",
+                            "10.10.0.99");
+  ASSERT_TRUE(dhcp.has_value()) << dhcp.error();
+  auto out = SetDhcpDnsServers(*dhcp, "lan", {"9.9.9.9", "1.1.1.1"});
+  ASSERT_TRUE(out.has_value()) << out.error();
+  auto parsed = ParseSystemConfigString(*out);
+  ASSERT_TRUE(parsed.has_value());
+  ASSERT_EQ(parsed->dhcp.size(), 1u);
+  ASSERT_EQ(parsed->dhcp[0].dns_servers.size(), 2u);
+  EXPECT_EQ(parsed->dhcp[0].dns_servers[0], "9.9.9.9");
+  // The range it was bound with survives.
+  EXPECT_EQ(parsed->dhcp[0].range_start, "10.10.0.50");
+}
+
+// Empty is not "none" -- it restores the default, which is to point
+// clients at this box's own address on the zone.
+TEST(SysconfigServiceEdit, ClearingResolversRestoresTheDefault) {
+  auto dhcp = SetDhcpServer(kDoc, "lan", "10.10.0.50",
+                            "10.10.0.99");
+  ASSERT_TRUE(dhcp.has_value()) << dhcp.error();
+  auto set = SetDhcpDnsServers(*dhcp, "lan", {"9.9.9.9"});
+  ASSERT_TRUE(set.has_value()) << set.error();
+  auto cleared = SetDhcpDnsServers(*set, "lan", {});
+  ASSERT_TRUE(cleared.has_value()) << cleared.error();
+  auto parsed = ParseSystemConfigString(*cleared);
+  ASSERT_TRUE(parsed.has_value());
+  ASSERT_EQ(parsed->dhcp.size(), 1u);
+  EXPECT_TRUE(parsed->dhcp[0].dns_servers.empty());
+}
+
+// Resolvers are a property of a server, not of a zone: naming them
+// for a zone that serves no DHCP would write a setting nothing reads.
+TEST(SysconfigServiceEdit, ResolversNeedADhcpServerFirst) {
+  auto out = SetDhcpDnsServers(kDoc, "wan", {"9.9.9.9"});
+  ASSERT_FALSE(out.has_value());
+  EXPECT_NE(out.error().find("wan"), std::string::npos)
+      << out.error();
 }
 
 TEST(SysconfigServiceEdit, SetsTheTimezone) {

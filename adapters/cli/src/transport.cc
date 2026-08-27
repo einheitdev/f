@@ -717,6 +717,9 @@ class FLocalTransport final
     if (req.command == "dns_delete") {
       return HandleDnsDelete(req);
     }
+    if (req.command == "dhcp_dns_set") {
+      return HandleDhcpDnsSet(req);
+    }
     if (req.command == "hostname_set") {
       return HandleHostnameSet(req);
     }
@@ -2669,6 +2672,42 @@ class FLocalTransport final
     return MakeOk(req.id, j);
   }
 
+  auto HandleDhcpDnsSet(const proto::Request& req)
+      -> proto::Response {
+    if (req.args.empty()) {
+      return MakeErr(req.id, "missing_args",
+          "Usage: set dhcp dns <zone> [<server> ...]");
+    }
+    const auto& zone = req.args[0];
+    std::vector<std::string> servers(req.args.begin() + 1,
+                                     req.args.end());
+    auto edited = sc::SetDhcpDnsServers(ReadFile(SystemConfigPath()),
+                                        zone, servers);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    std::string list;
+    for (const auto& srv : servers) {
+      if (!list.empty()) list += ", ";
+      list += srv;
+    }
+    json j = {
+        {"zone", zone},
+        {"action", "advertise resolvers over dhcp"},
+        {"value", list.empty() ? "this box" : list},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    if (servers.empty()) {
+      j["note"] = "no server named: clients are pointed at this "
+                  "box's own address on the zone, which is what you "
+                  "want when it also forwards DNS";
+    }
+    return MakeOk(req.id, j);
+  }
+
   auto HandleHostnameSet(const proto::Request& req)
       -> proto::Response {
     if (req.args.empty()) {
@@ -3336,6 +3375,18 @@ class FLocalTransport final
     auto drift = sc::CheckDnsmasqDrift(cfg, cfg_.dnsmasq_conf);
     return MakeOk(req.id, {
         {"services", services},
+        {"dhcp_dns", [&] {
+           // Only the zones that override it. The default -- point
+           // clients at this box -- is the common case and saying so
+           // on every line would bury the one zone that differs.
+           json out = json::array();
+           for (const auto& d : cfg.dhcp) {
+             if (d.dns_servers.empty()) continue;
+             out.push_back({{"zone", d.bind.zone},
+                            {"servers", d.dns_servers}});
+           }
+           return out;
+         }()},
         {"artifact", cfg_.dnsmasq_conf},
         {"drift", sc::DriftKindName(drift)},
         // The one DNS setting whose failure mode is a name that

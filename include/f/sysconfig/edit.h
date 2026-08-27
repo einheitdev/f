@@ -124,6 +124,17 @@ auto SetDhcpServer(std::string_view document, const std::string& zone,
                    const std::string& lease = "")
     -> std::expected<std::string, std::string>;
 
+/// Set the resolvers the DHCP server on `zone` advertises.
+///
+/// Empty restores the default, which is to advertise the zone's own
+/// interface address — what you want when the same box forwards DNS,
+/// and the reason this is a separate verb rather than a fourth
+/// positional on `set dhcp`.
+auto SetDhcpDnsServers(std::string_view document,
+                       const std::string& zone,
+                       const std::vector<std::string>& servers)
+    -> std::expected<std::string, std::string>;
+
 /// Remove the DHCP server bound to `zone`, reservations included.
 auto ClearDhcpServer(std::string_view document,
                      const std::string& zone)

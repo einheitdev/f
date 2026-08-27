@@ -1820,6 +1820,20 @@ auto RenderShowServices(const Response& resp, Renderer& renderer)
     });
   }
   RenderFormatted(t, renderer);
+  // Zones whose DHCP advertises something other than this box. Shown
+  // only when set: a line on every zone saying "this box" would bury
+  // the one that differs, and that one is the whole point.
+  for (const auto& d : j.value("dhcp_dns", json::array())) {
+    std::string list;
+    for (const auto& srv : d.value("servers", json::array())) {
+      if (!list.empty()) list += ", ";
+      list += srv.get<std::string>();
+    }
+    Prose(renderer) << "  dhcp on " << d.value("zone", "")
+                    << " advertises " << list
+                    << " as the resolver(s)\n";
+  }
+
 
   auto& out = renderer.Out();
   for (const auto& s : j.value("services", json::array())) {
@@ -2700,6 +2714,7 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeNoDhcp(),
         MakeSetDns(),
         MakeNoDns(),
+        MakeSetDhcpDns(),
         MakeSetHostname(),
         MakeSetTimezone(),
         MakeSetNtp(),
@@ -3462,6 +3477,26 @@ class FwAdapter final : public cli::ProductAdapter {
         {.name = "zone", .help = "Zone to serve", .required = true},
         {.name = "upstream",
          .help = "Resolvers to forward to, e.g. 9.9.9.9 1.1.1.1",
+         .required = false},
+    };
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeSetDhcpDns() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set dhcp dns";
+    c.wire_command = "dhcp_dns_set";
+    c.help = "Resolvers the DHCP server advertises to clients. With "
+             "none named, clients are pointed at this box's own "
+             "address on the zone — what you want when it also "
+             "forwards DNS.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "zone", .help = "Zone whose DHCP server",
+         .required = true},
+        {.name = "server",
+         .help = "Resolvers to advertise, e.g. 9.9.9.9 1.1.1.1",
          .required = false},
     };
     c.variadic = true;

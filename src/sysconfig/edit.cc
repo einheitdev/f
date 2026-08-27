@@ -1231,6 +1231,63 @@ auto SetDnsForwarder(std::string_view document,
       "the edit did not take — nothing was changed");
 }
 
+auto SetDhcpDnsServers(std::string_view document,
+                       const std::string& zone,
+                       const std::vector<std::string>& servers)
+    -> std::expected<std::string, std::string> {
+  auto lines = SplitLines(document);
+  auto services = FindTopLevelKey(lines, "services");
+  if (services == std::string::npos) {
+    return std::unexpected(
+        "the system configuration declares no services");
+  }
+  auto [sbegin, send] = BlockRange(lines, services);
+  auto key = FindChildKey(lines, sbegin, send, "dhcp");
+  if (key == std::string::npos) {
+    return std::unexpected(
+        "no DHCP server is declared in the system configuration");
+  }
+  auto [kbegin, kend] =
+      KeyBlockRange(lines, key, Indent(lines[key]), send);
+  ServiceSequence seq{kbegin, kend, 4};
+  auto item = FindServiceItem(lines, seq, zone);
+  if (!item) {
+    return std::unexpected(std::format(
+        "no DHCP server is bound to zone '{}'; `set dhcp {} "
+        "<range>` first", zone, zone));
+  }
+
+  std::string list;
+  for (const auto& srv : servers) {
+    if (!list.empty()) list += ", ";
+    list += srv;
+  }
+  const std::string pad(item->dash_indent + 2, ' ');
+  auto dl = ItemKeyLine(lines, *item, "dns_servers");
+  if (servers.empty()) {
+    if (dl != std::string::npos) {
+      lines.erase(lines.begin() + static_cast<long>(dl));
+    }
+  } else if (dl != std::string::npos) {
+    lines[dl] = std::format("{}dns_servers: [{}]", pad, list);
+  } else {
+    lines.insert(lines.begin() + static_cast<long>(item->end),
+                 std::format("{}dns_servers: [{}]", pad, list));
+  }
+
+  auto out = Join(lines);
+  auto parsed = Reparse(out);
+  if (!parsed) return std::unexpected(parsed.error());
+  for (const auto& d : parsed->dhcp) {
+    if (d.bind.zone != zone) continue;
+    if (d.dns_servers == servers) return out;
+    return std::unexpected(
+        "the edit did not take — nothing was changed");
+  }
+  return std::unexpected(
+      "the edit did not take — nothing was changed");
+}
+
 auto SetHostname(std::string_view document, const std::string& name)
     -> std::expected<std::string, std::string> {
   if (name.empty()) {
