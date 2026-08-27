@@ -65,6 +65,15 @@ struct Activation {
   /// service they asked for is being served by nobody. Those are
   /// opposite facts and the report used to give them the same words.
   bool serves_dhcp_or_dns = false;
+  /// True when the generated chrony artifact changed.
+  bool chrony_changed = false;
+  /// True when the model names a time source or serves time.
+  ///
+  /// Same reason as `serves_dhcp_or_dns`: a chronyd that is inactive
+  /// on a box configured to learn the time is a fault, and on a box
+  /// configured to learn it from nowhere it is correct. Those are
+  /// opposite facts and they must not read the same.
+  bool uses_time = false;
 };
 
 /// Makes written artifacts take effect. Returns a description of what
@@ -90,6 +99,7 @@ struct SystemBackendOptions {
   std::string snapshot_dir = "/var/lib/f/confd/snapshots";
   /// Generated dnsmasq artifact.
   std::string dnsmasq_conf = "/etc/f/generated/dnsmasq.conf";
+  std::string chrony_conf = "/etc/chrony/f-generated.conf";
   /// dnsmasq binary, used for its own config check.
   std::string dnsmasq_path = "/usr/sbin/dnsmasq";
   /// Generated networkd unit directory.

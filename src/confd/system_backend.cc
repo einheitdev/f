@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "f/sysconfig/artifact.h"
+#include "f/sysconfig/chrony.h"
 #include "f/sysconfig/dnsmasq.h"
 #include "f/sysconfig/model.h"
 #include "f/sysconfig/networkd.h"
@@ -188,6 +189,42 @@ auto DefaultActivator() -> Activator {
             "f-dnsmasq config written but the unit is '{}' — it is "
             "NOT serving the configuration that was just applied "
             "(`systemctl status f-dnsmasq` for why)",
+            state.empty() ? "unknown" : state);
+      }
+      (void)srv_rc;
+    }
+    if (act.chrony_changed) {
+      // Same shape as dnsmasq, and the same trap: `try-restart` exits
+      // 0 on a unit that is not running, so its code says the command
+      // was issued and nothing about the clock.
+      auto [rc, out] =
+          RunCommand({"systemctl", "try-restart", "chrony.service"});
+      if (rc != 0) {
+        return std::unexpected(std::format(
+            "restarting chrony.service failed ({}): {}", rc, out));
+      }
+      if (!report.empty()) report += "; ";
+      auto [srv_rc, srv_out] =
+          RunCommand({"systemctl", "is-active", "chrony.service"});
+      std::string state = srv_out;
+      while (!state.empty() &&
+             (state.back() == '\n' || state.back() == '\r')) {
+        state.pop_back();
+      }
+      if (state == "active") {
+        report += "chrony restarted (active)";
+      } else if (!act.uses_time) {
+        report += "chrony config written, unit not running "
+                  "(inactive)";
+      } else {
+        // The model says where this box gets the time and nothing is
+        // getting it. Every timestamp the box produces is then a
+        // number that happens to be small, which is worse than an
+        // obvious fault because it looks like data.
+        report += std::format(
+            "chrony config written and the unit is '{}' — this box is "
+            "NOT learning the time it was just told to learn, so every "
+            "timestamp it writes is untrusted (`show time`)",
             state.empty() ? "unknown" : state);
       }
       (void)srv_rc;
@@ -388,6 +425,30 @@ auto SystemBackend::Apply(const cc::Candidate& candidate)
     activation.dnsmasq_changed = dm->changed;
     dnsmasq_note = dm->changed ? "dnsmasq config rewritten"
                                : "dnsmasq config unchanged";
+  }
+
+  // The time backend was written, tested and never called. `set ntp`
+  // wrote the model and nothing rendered it, so a box told where to
+  // get the time went on getting it from wherever it already did --
+  // and `show time` reported the truth about a clock nobody had
+  // actually configured.
+  auto chrony_plan = sc::PlanChrony(*parsed);
+  std::string chrony_note = "no time source or server is configured";
+  activation.uses_time = chrony_plan.needed;
+  if (chrony_plan.needed) {
+    sc::ChronyOptions ch_opts;
+    ch_opts.conf_path = opts_.chrony_conf;
+    ch_opts.refuse_on_drift = !force;
+    auto ch = sc::ApplyChrony(*parsed, ch_opts);
+    if (!ch) {
+      auto code = ch.error().code == sc::BackendError::kToolMissing
+                      ? cc::ApplyError::Unavailable
+                      : cc::ApplyError::HardwareRejected;
+      return std::unexpected(Fail(code, ch.error().message));
+    }
+    activation.chrony_changed = ch->changed;
+    chrony_note = ch->changed ? "chrony config rewritten"
+                              : "chrony config unchanged";
   }
 
   // The configuration itself becomes the running one only once
