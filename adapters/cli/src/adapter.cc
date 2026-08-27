@@ -1676,7 +1676,19 @@ auto RenderDaemonSetting(const Response& response, Renderer& renderer)
   if (!j.is_object()) return;
   if (RenderDiagnostics(j, renderer)) return;
 
-  if (j.contains("level")) {
+  if (j.contains("timeout_s") && j.contains("gc_interval_s")) {
+    out << std::format(
+        "conntrack: idle flows expire after {}s, swept every {}s\n",
+        j["timeout_s"].get<int64_t>(),
+        j["gc_interval_s"].get<int64_t>());
+    // Saying so matters: on a policy that never reads
+    // conntrack(pkt).state there is no table, and a timeout set on
+    // one that does not exist looks exactly like one that works.
+    if (j.contains("enabled") && !j["enabled"].get<bool>()) {
+      out << "  the loaded policy tracks no connections, so nothing "
+             "uses this yet\n";
+    }
+  } else if (j.contains("level")) {
     out << std::format("log level is now {}\n",
                        j["level"].get<std::string>());
   } else if (j.contains("enabled")) {
@@ -2786,6 +2798,7 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeSetDhcpDns(),
         MakeSetLogLevel(),
         MakeSetAutoreload(),
+        MakeSetConntrack(),
         MakeNoAutoreload(),
         MakeSetHostname(),
         MakeSetTimezone(),
@@ -2874,7 +2887,7 @@ class FwAdapter final : public cli::ProductAdapter {
                wc == "rollback_system") {
       RenderIfaceConfig(response, renderer);
     } else if (wc == "autoreload_set" || wc == "autoreload_off" ||
-               wc == "log_level_set") {
+               wc == "log_level_set" || wc == "conntrack_set") {
       RenderDaemonSetting(response, renderer);
     } else if (wc == "show_commits") {
       RenderShowCommits(response, renderer);
@@ -3604,6 +3617,28 @@ class FwAdapter final : public cli::ProductAdapter {
              "`set autoreload off`, and here because every `set` on "
              "this box has a `no`.";
     c.role = RoleGate::AdminOnly;
+    return c;
+  }
+
+  static auto MakeSetConntrack() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set conntrack";
+    c.wire_command = "conntrack_set";
+    c.help = "How long an idle flow stays tracked, and how often the "
+             "daemon sweeps expired ones. Lower the timeout when the "
+             "table is at its cap — that is the state where replies "
+             "to flows this box originated start reading NEW and "
+             "getting dropped, and it is what the `egress:` error "
+             "tells you to do.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {
+        {.name = "field",
+         .help = "timeout or gc-interval",
+         .required = true},
+        {.name = "seconds",
+         .help = "1 to 86400",
+         .required = true},
+    };
     return c;
   }
 

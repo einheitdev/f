@@ -148,6 +148,27 @@ TEST(WatcherRestartTest, ItStillDetectsChangesAfterAStopAndStart) {
   std::filesystem::remove(src);
 }
 
+// Why `set autoreload on` re-baselines instead of just starting the
+// thread. A box booted with watch.enabled false never ran
+// WatcherInit, and an unbaselined watcher reads every file as
+// changed -- so turning autoreload on would itself reload a policy
+// nobody had touched.
+TEST(WatcherRestartTest, AnUnbaselinedWatcherReadsNoChangeAsChange) {
+  auto src = MakeTempSource();
+  Watcher w;
+  w.source_path = src.string();
+  w.compiled_dir = "/tmp";
+  EXPECT_TRUE(WatcherCheckOnce(w));
+
+  // WatcherInit is what makes it quiet, and it is what the control
+  // command calls before starting the thread.
+  Watcher w2;
+  ASSERT_TRUE(WatcherInit(w2, src.string(), "/tmp",
+                          std::chrono::seconds{1}).has_value());
+  EXPECT_FALSE(WatcherCheckOnce(w2));
+  std::filesystem::remove(src);
+}
+
 TEST(WatcherRestartTest, StoppingTwiceIsNotAnError) {
   // `set autoreload off` on a box where it is already off takes this
   // path, and it must not join an unjoinable thread.

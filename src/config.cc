@@ -108,6 +108,47 @@ auto ParseConfigString(std::string_view yaml)
     }
   }
 
+  // Conntrack section.
+  if (auto c = doc["conntrack"]; c && c.IsMap()) {
+    if (auto n = c["timeout"]; n) {
+      auto raw = n.as<std::string>();
+      auto d = ParseDuration(raw);
+      if (!d) {
+        return MakeError(
+            ConfigError::kInvalidValue,
+            std::format(
+                "conntrack.timeout: bad duration '{}'", raw));
+      }
+      cfg.conntrack_timeout_s =
+          static_cast<uint32_t>(d->count());
+    }
+    if (auto n = c["gc_interval"]; n) {
+      auto raw = n.as<std::string>();
+      auto d = ParseDuration(raw);
+      if (!d) {
+        return MakeError(
+            ConfigError::kInvalidValue,
+            std::format(
+                "conntrack.gc_interval: bad duration '{}'", raw));
+      }
+      cfg.conntrack_gc_interval_s =
+          static_cast<uint32_t>(d->count());
+    }
+  }
+
+  // A sweep that never runs is a table that only ever grows, and a
+  // zero timeout expires every flow the instant it is created. Both
+  // are spelled the same way as "unset" in YAML, so name them here
+  // rather than let a typo disable connection tracking quietly.
+  if (cfg.conntrack_timeout_s == 0) {
+    return MakeError(ConfigError::kInvalidValue,
+                     "conntrack.timeout must be at least 1s");
+  }
+  if (cfg.conntrack_gc_interval_s == 0) {
+    return MakeError(ConfigError::kInvalidValue,
+                     "conntrack.gc_interval must be at least 1s");
+  }
+
   // Validate: if watch is enabled, source must be set.
   if (cfg.watch_enabled && cfg.watch_source.empty()) {
     return MakeError(
@@ -194,12 +235,13 @@ auto PersistLogLevel(const std::string& path,
   return std::nullopt;
 }
 
-auto PersistWatchKey(const std::string& path,
+auto PersistBlockKey(const std::string& path,
+                     const std::string& block,
                      const std::string& key,
                      const std::string& value)
     -> std::optional<std::string> {
   // Same line-wise reasoning as PersistLogLevel, one level deeper.
-  // `watch:` is a block, so the key has to be found within the
+  // These are blocks, so the key has to be found within the
   // block's own indented span: a bare search for "enabled:" would
   // happily rewrite some other section's enabled flag, and the
   // operator would not find out until the wrong thing turned on.
@@ -222,7 +264,7 @@ auto PersistWatchKey(const std::string& path,
 
   size_t header = lines.size();
   for (size_t i = 0; i < lines.size(); ++i) {
-    if (lines[i].rfind("watch:", 0) == 0) {
+    if (lines[i].rfind(block + ":", 0) == 0) {
       header = i;
       break;
     }
@@ -231,7 +273,7 @@ auto PersistWatchKey(const std::string& path,
     // No block at all. Append one rather than refusing: a daemon
     // whose config file predates this key should still be able to
     // record the operator's answer.
-    lines.push_back("watch:");
+    lines.push_back(block + ":");
     lines.push_back(std::format("  {}: {}", key, value));
   } else {
     // The block runs until the next line that starts in column 0.

@@ -39,6 +39,16 @@ struct BundleConfig {
   f::GuardPolicy policy = f::GuardPolicy::kFallback;
 };
 
+/// Connection-tracking settings from the `conntrack:` config block.
+///
+/// These were struct defaults on ConntrackMgr with nothing able to
+/// reach them, which is how `egress:` came to advise lowering
+/// `conntrack.timeout_s` — a knob that did not exist anywhere.
+struct ConntrackConfig {
+  uint32_t timeout_s = 300;
+  uint32_t gc_interval_s = 30;
+};
+
 /// File-watcher settings from the `watch:` config block.
 struct WatchConfig {
   bool enabled = false;
@@ -53,6 +63,7 @@ auto RunEngine(const std::string& sock_addr,
                const std::string& bundle_dir,
                const WatchConfig& watch,
                const BundleConfig& bundle,
+               const ConntrackConfig& conntrack,
                const std::string& config_path,
                const std::string& log_level) -> int {
   f::Engine engine;
@@ -65,6 +76,11 @@ auto RunEngine(const std::string& sock_addr,
   // and the guard runs before anything opens the bundle.
   engine.guard.max_attempts = bundle.max_attempts;
   engine.guard.policy = bundle.policy;
+  // Before EngineInit, which is where conntrack is enabled and logs
+  // the timeout it is using. Set after, the log line would report
+  // the default and the sweep would run at the configured value.
+  engine.conntrack.timeout_s = conntrack.timeout_s;
+  engine.conntrack.gc_interval_s = conntrack.gc_interval_s;
   auto res = f::EngineInit(
       engine, sock_addr, pin_path, bundle_dir);
   if (!res) {
@@ -136,7 +152,8 @@ auto LoadConfig(const std::string& path,
                 std::string& pin_path,
                 std::string& log_level,
                 WatchConfig& watch,
-                BundleConfig& bundle) -> bool {
+                BundleConfig& bundle,
+                ConntrackConfig& conntrack) -> bool {
   try {
     auto cfg = YAML::LoadFile(path);
     // `interfaces:` was the v0.1 attach list, and it is refused rather
@@ -201,6 +218,22 @@ auto LoadConfig(const std::string& path,
           text.pop_back();
         }
         watch.interval_s = std::max(1, std::stoi(text));
+      }
+    }
+    if (cfg["conntrack"]) {
+      auto c = cfg["conntrack"];
+      // Same "5s" or bare-integer spelling as watch.interval. Both
+      // are floored at 1: a zero sweep never reclaims anything and a
+      // zero timeout expires flows as fast as they are created, and
+      // YAML spells both of those the same as leaving the key out.
+      const auto secs = [](YAML::Node n) -> uint32_t {
+        auto text = n.as<std::string>();
+        if (!text.empty() && text.back() == 's') text.pop_back();
+        return static_cast<uint32_t>(std::max(1, std::stoi(text)));
+      };
+      if (c["timeout"]) conntrack.timeout_s = secs(c["timeout"]);
+      if (c["gc_interval"]) {
+        conntrack.gc_interval_s = secs(c["gc_interval"]);
       }
     }
     return true;
@@ -271,6 +304,7 @@ int main(int argc, char** argv) {
   // netns system tests running against a rig with /etc/f/fd.yaml.)
   WatchConfig watch;
   BundleConfig bundle;
+  ConntrackConfig conntrack;
   // The file a runtime level change writes back to. Empty when fd was
   // started without one, which the control command reports rather
   // than silently failing to persist.
@@ -282,11 +316,13 @@ int main(int argc, char** argv) {
     bool loaded = false;
     if (!config_file.empty()) {
       loaded = LoadConfig(config_file, cfg_socket,
-                          cfg_pin, cfg_log, watch, bundle);
+                          cfg_pin, cfg_log, watch, bundle,
+                          conntrack);
       if (loaded) resolved_config = config_file;
     } else if (std::ifstream("/etc/f/fd.yaml").good()) {
       loaded = LoadConfig("/etc/f/fd.yaml", cfg_socket,
-                          cfg_pin, cfg_log, watch, bundle);
+                          cfg_pin, cfg_log, watch, bundle,
+                          conntrack);
       if (loaded) resolved_config = "/etc/f/fd.yaml";
     }
     if (loaded) {
@@ -366,7 +402,7 @@ int main(int argc, char** argv) {
     f::WritePidFile(f::kEnginePidPath);
     chmod(f::kEnginePidPath, 0644);
     int rc = RunEngine(socket_addr, pin_path, bundle_dir, watch,
-                       bundle, resolved_config, log_level);
+                       bundle, conntrack, resolved_config, log_level);
     f::RemovePidFile(f::kEnginePidPath);
     return rc;
   }
@@ -374,7 +410,7 @@ int main(int argc, char** argv) {
   // "run" — foreground.
   f::WritePidFile(f::kEnginePidPath);
   int rc = RunEngine(socket_addr, pin_path, bundle_dir, watch, bundle,
-                     resolved_config, log_level);
+                     conntrack, resolved_config, log_level);
   f::RemovePidFile(f::kEnginePidPath);
   return rc;
 }

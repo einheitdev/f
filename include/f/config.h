@@ -37,6 +37,15 @@ struct DaemonConfig {
   std::string watch_source;
   std::string watch_compiled_dir = "/usr/share/f/compiled";
   std::string watch_fwl = "fwl";
+
+  // ---- Conntrack settings ----
+  //
+  // How long an idle flow stays in the table, and how often the
+  // daemon sweeps for expired ones. These were struct defaults with
+  // no way to reach them, which made `egress:` advice to "lower
+  // conntrack.timeout_s" name a knob that did not exist.
+  uint32_t conntrack_timeout_s = 300;
+  uint32_t conntrack_gc_interval_s = 30;
 };
 
 /// Parse a YAML config file. Missing optional keys leave the
@@ -68,10 +77,15 @@ auto PersistLogLevel(const std::string& path,
                      const std::string& level)
     -> std::optional<std::string>;
 
-/// Rewrite one key inside the `watch:` block of the config file,
-/// preserving comments and the rest of the file. Returns an error
+/// Rewrite one key inside a named top-level block of the config
+/// file, preserving comments and the rest of the file.
+///
+/// Scoped to the block on purpose: `enabled` is not a rare word in a
+/// config file, and a bare key search would silently turn on
+/// whichever section happened to come first. Returns an error
 /// message on failure, nullopt on success.
-auto PersistWatchKey(const std::string& path,
+auto PersistBlockKey(const std::string& path,
+                     const std::string& block,
                      const std::string& key,
                      const std::string& value)
     -> std::optional<std::string>;

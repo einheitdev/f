@@ -237,7 +237,7 @@ TEST(AutoreloadTest, TheKeyIsRewrittenInsideItsBlock) {
                       << "  interval: 5s\n"
                       << "  source: /etc/f/rules.fw\n";
   ASSERT_FALSE(
-      PersistWatchKey(path.string(), "enabled", "false").has_value());
+      PersistBlockKey(path.string(), "watch", "enabled", "false").has_value());
   std::ifstream in(path);
   std::string body((std::istreambuf_iterator<char>(in)), {});
   EXPECT_NE(body.find("  enabled: false"), std::string::npos) << body;
@@ -262,7 +262,7 @@ TEST(AutoreloadTest, ASimilarKeyInAnotherBlockIsLeftAlone) {
                       << "watch:\n"
                       << "  enabled: true\n";
   ASSERT_FALSE(
-      PersistWatchKey(path.string(), "enabled", "false").has_value());
+      PersistBlockKey(path.string(), "watch", "enabled", "false").has_value());
   std::ifstream in(path);
   std::string body((std::istreambuf_iterator<char>(in)), {});
   EXPECT_NE(body.find("dhcp:\n  enabled: true\n"), std::string::npos)
@@ -279,7 +279,7 @@ TEST(AutoreloadTest, AMissingKeyIsAddedInsideTheBlock) {
                       << "  source: /etc/f/rules.fw\n"
                       << "log_level: info\n";
   ASSERT_FALSE(
-      PersistWatchKey(path.string(), "enabled", "true").has_value());
+      PersistBlockKey(path.string(), "watch", "enabled", "true").has_value());
   auto cfg = ParseConfigFile(path.string());
   ASSERT_TRUE(cfg.has_value()) << cfg.error().message;
   EXPECT_TRUE(cfg->watch_enabled);
@@ -292,7 +292,7 @@ TEST(AutoreloadTest, AMissingBlockIsCreated) {
               "f-watch-noblock.yaml";
   std::ofstream(path) << "log_level: info\n";
   ASSERT_FALSE(
-      PersistWatchKey(path.string(), "interval", "30s").has_value());
+      PersistBlockKey(path.string(), "watch", "interval", "30s").has_value());
   auto cfg = ParseConfigFile(path.string());
   ASSERT_TRUE(cfg.has_value()) << cfg.error().message;
   EXPECT_EQ(cfg->watch_interval, std::chrono::seconds{30});
@@ -310,9 +310,9 @@ TEST(AutoreloadTest, PersistedStateIsWhatTheNextBootReads) {
                       << "  interval: 5s\n"
                       << "  source: /etc/f/rules.fw\n";
   ASSERT_FALSE(
-      PersistWatchKey(path.string(), "enabled", "false").has_value());
+      PersistBlockKey(path.string(), "watch", "enabled", "false").has_value());
   ASSERT_FALSE(
-      PersistWatchKey(path.string(), "interval", "17s").has_value());
+      PersistBlockKey(path.string(), "watch", "interval", "17s").has_value());
   auto cfg = ParseConfigFile(path.string());
   ASSERT_TRUE(cfg.has_value()) << cfg.error().message;
   EXPECT_FALSE(cfg->watch_enabled);
@@ -321,9 +321,77 @@ TEST(AutoreloadTest, PersistedStateIsWhatTheNextBootReads) {
 }
 
 TEST(AutoreloadTest, AnUnwritablePathIsReportedNotSwallowed) {
-  auto err = PersistWatchKey("/proc/f-nope/fd.yaml", "enabled",
-                             "true");
+  auto err = PersistBlockKey("/proc/f-nope/fd.yaml", "watch",
+                             "enabled", "true");
   EXPECT_TRUE(err.has_value());
+}
+
+// NOTE, and it limits what everything below proves: `fd` does not
+// use this parser. cmd/fd.cc hand-rolls its own read of the same
+// fd.yaml, and f::ParseConfigFile has no caller outside these tests.
+// So these cover the library parser and the persister — the write
+// half is the one `fd` really consumes — while fd's own reader is
+// covered by nothing. The two also disagree: this parser refuses a
+// zero duration, fd's floors it to 1s. Recorded in
+// f.planning/CLI_COVERAGE_AUDIT.md rather than unified here, because
+// fd's forgiving behaviour is the right one for a firewall and
+// swapping in the strict parser would let a typo in fd.yaml stop the
+// box from filtering.
+TEST(ConntrackConfigTest, TimeoutAndSweepRoundTrip) {
+  auto path = std::filesystem::temp_directory_path() /
+              "f-conntrack-roundtrip.yaml";
+  std::ofstream(path) << "log_level: info\n";
+  ASSERT_FALSE(PersistBlockKey(path.string(), "conntrack", "timeout",
+                               "120s").has_value());
+  ASSERT_FALSE(PersistBlockKey(path.string(), "conntrack",
+                               "gc_interval", "10s").has_value());
+  auto cfg = ParseConfigFile(path.string());
+  ASSERT_TRUE(cfg.has_value()) << cfg.error().message;
+  EXPECT_EQ(cfg->conntrack_timeout_s, 120u);
+  EXPECT_EQ(cfg->conntrack_gc_interval_s, 10u);
+  std::filesystem::remove(path);
+}
+
+TEST(ConntrackConfigTest, DefaultsAreTheDocumentedOnes) {
+  auto cfg = ParseConfigString("log_level: info\n");
+  ASSERT_TRUE(cfg.has_value());
+  EXPECT_EQ(cfg->conntrack_timeout_s, 300u);
+  EXPECT_EQ(cfg->conntrack_gc_interval_s, 30u);
+}
+
+TEST(ConntrackConfigTest, ZeroIsRefusedRatherThanAccepted) {
+  // A zero timeout expires every flow the instant it is created and
+  // a zero sweep never reclaims anything. Both would read as a
+  // firewall that started dropping replies for no visible reason.
+  auto t = ParseConfigString("conntrack:\n  timeout: 0s\n");
+  EXPECT_FALSE(t.has_value());
+  auto g = ParseConfigString("conntrack:\n  gc_interval: 0s\n");
+  EXPECT_FALSE(g.has_value());
+}
+
+TEST(ConntrackConfigTest, ABadDurationIsNamedNotIgnored) {
+  auto cfg = ParseConfigString("conntrack:\n  timeout: soon\n");
+  ASSERT_FALSE(cfg.has_value());
+  EXPECT_NE(cfg.error().message.find("conntrack.timeout"),
+            std::string::npos) << cfg.error().message;
+}
+
+TEST(ConntrackConfigTest, TheWatchBlockIsUntouchedByAConntrackWrite) {
+  auto path = std::filesystem::temp_directory_path() /
+              "f-conntrack-scope.yaml";
+  std::ofstream(path) << "watch:\n"
+                      << "  interval: 5s\n"
+                      << "conntrack:\n"
+                      << "  interval: 9s\n";
+  ASSERT_FALSE(PersistBlockKey(path.string(), "conntrack", "interval",
+                               "11s").has_value());
+  std::ifstream in(path);
+  std::string body((std::istreambuf_iterator<char>(in)), {});
+  EXPECT_NE(body.find("watch:\n  interval: 5s\n"), std::string::npos)
+      << body;
+  EXPECT_NE(body.find("conntrack:\n  interval: 11s\n"),
+            std::string::npos) << body;
+  std::filesystem::remove(path);
 }
 
 }  // namespace

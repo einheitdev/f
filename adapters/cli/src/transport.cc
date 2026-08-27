@@ -94,6 +94,9 @@ enum : uint8_t {
   // daemon owns it because the watcher is a live thread there; a
   // CLI-side file write would change the next boot and not the box.
   kSetAutoreload = 15,
+  // Conntrack idle timeout and sweep interval. Runtime because the
+  // moment they matter is a table filling up on a live box.
+  kSetConntrack = 16,
 };
 }  // namespace fd_cmd
 
@@ -734,6 +737,9 @@ class FLocalTransport final
     if (req.command == "autoreload_off") {
       return HandleAutoreloadOff(req);
     }
+    if (req.command == "conntrack_set") {
+      return HandleSetConntrack(req);
+    }
     if (req.command == "dhcp_dns_set") {
       return HandleDhcpDnsSet(req);
     }
@@ -1219,6 +1225,39 @@ class FLocalTransport final
       -> proto::Response {
     if (auto err = RequireFd(req.id)) return *err;
     auto reply = AskFd(fd_cmd::kSetAutoreload, "off");
+    if (!reply.ok) return MakeErr(req.id, "fd_error", reply.error);
+    return MakeOk(req.id, reply.body);
+  }
+
+  auto HandleSetConntrack(const proto::Request& req)
+      -> proto::Response {
+    if (req.args.size() != 2) {
+      return MakeErr(req.id, "missing_args",
+          "Usage: set conntrack <timeout|gc-interval> <seconds>");
+    }
+    const auto& what = req.args[0];
+    // Hyphen at the CLI, underscore on the wire and in YAML. The
+    // command surface is hyphenated everywhere else and there is no
+    // reason for this one field to spell itself differently.
+    std::string key;
+    if (what == "timeout") {
+      key = "timeout";
+    } else if (what == "gc-interval") {
+      key = "gc_interval";
+    } else {
+      return MakeErr(req.id, "bad_argument",
+          std::format("'{}' is not timeout or gc-interval", what),
+          "set conntrack timeout <s> | gc-interval <s>");
+    }
+    const auto& secs = req.args[1];
+    if (secs.empty() ||
+        secs.find_first_not_of("0123456789") != std::string::npos) {
+      return MakeErr(req.id, "bad_argument",
+          std::format("'{}' is not a whole number of seconds", secs),
+          "1 to 86400");
+    }
+    if (auto err = RequireFd(req.id)) return *err;
+    auto reply = AskFd(fd_cmd::kSetConntrack, key + ":" + secs);
     if (!reply.ok) return MakeErr(req.id, "fd_error", reply.error);
     return MakeOk(req.id, reply.body);
   }

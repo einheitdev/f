@@ -2,6 +2,7 @@
 /// @brief BPF engine: load, attach, pin, ZMQ control loop.
 
 #include "f/config.h"
+#include "f/watcher.h"
 #include "f/engine.h"
 #include "f/reload.h"
 
@@ -235,7 +236,7 @@ auto HandleRequest(Engine& e, const std::string& req_str)
         if (running) WatcherStart(e.watcher);
         auto err = e.config_path.empty()
                        ? std::optional<std::string>{"no config file"}
-                       : PersistWatchKey(e.config_path, "interval",
+                       : PersistBlockKey(e.config_path, "watch", "interval",
                                          std::format("{}s", v));
         spdlog::info("autoreload interval is now {}s", v);
         json out{{"ok", true},
@@ -268,6 +269,19 @@ auto HandleRequest(Engine& e, const std::string& req_str)
 
       if (want != running) {
         if (want) {
+          // Re-baseline before starting. A box booted with
+          // watch.enabled false never ran WatcherInit, so its
+          // fingerprint is 0 and the first poll would read the
+          // unchanged file as changed and reload a policy nobody
+          // touched. Turning autoreload on must not itself be a
+          // reload. Re-running it when the watcher *was* configured
+          // is harmless and keeps the two paths identical.
+          auto init = WatcherInit(e.watcher, e.watcher.source_path,
+                                  e.watcher.compiled_dir,
+                                  e.watcher.interval);
+          if (!init) {
+            return json({{"error", init.error().message}}).dump();
+          }
           WatcherStart(e.watcher);
         } else {
           WatcherStop(e.watcher);
@@ -277,7 +291,7 @@ auto HandleRequest(Engine& e, const std::string& req_str)
 
       auto err = e.config_path.empty()
                      ? std::optional<std::string>{"no config file"}
-                     : PersistWatchKey(e.config_path, "enabled",
+                     : PersistBlockKey(e.config_path, "watch", "enabled",
                                        want ? "true" : "false");
       json out{{"ok", true},
                {"enabled", want},
@@ -285,6 +299,56 @@ auto HandleRequest(Engine& e, const std::string& req_str)
                {"interval_s",
                 static_cast<int64_t>(e.watcher.interval.count())},
                {"source", e.watcher.source_path},
+               {"persisted", !err.has_value()}};
+      if (err) {
+        out["note"] = std::format(
+            "applied, but {} — it will revert on restart", *err);
+      }
+      return out.dump();
+    }
+    case Cmd::kSetConntrack: {
+      const std::string arg = req_str.substr(1);
+      const auto colon = arg.find(':');
+      if (colon == std::string::npos) {
+        return std::string(
+            R"({"error":"expected timeout:<s> or gc_interval:<s>"})");
+      }
+      const std::string key = arg.substr(0, colon);
+      const std::string raw = arg.substr(colon + 1);
+      if (key != "timeout" && key != "gc_interval") {
+        return std::format(
+            R"({{"error":"'{}' is not timeout or gc_interval"}})",
+            key);
+      }
+      long v = 0;
+      try {
+        v = std::stol(raw);
+      } catch (...) {
+        v = 0;
+      }
+      // A zero timeout expires every flow the moment it is created,
+      // which reads as "the firewall dropped all my replies"; a zero
+      // sweep never reclaims anything. Neither is a setting, so
+      // neither is reachable. The upper bound is a day.
+      if (v < 1 || v > 86400) {
+        return std::format(
+            R"({{"error":"{} must be 1-86400 seconds, got '{}'"}})",
+            key, raw);
+      }
+      if (key == "timeout") {
+        e.conntrack.timeout_s = static_cast<uint32_t>(v);
+      } else {
+        e.conntrack.gc_interval_s = static_cast<uint32_t>(v);
+      }
+      spdlog::info("conntrack {} is now {}s", key, v);
+      auto err = e.config_path.empty()
+                     ? std::optional<std::string>{"no config file"}
+                     : PersistBlockKey(e.config_path, "conntrack",
+                                       key, std::format("{}s", v));
+      json out{{"ok", true},
+               {"timeout_s", e.conntrack.timeout_s},
+               {"gc_interval_s", e.conntrack.gc_interval_s},
+               {"enabled", e.conntrack.enabled},
                {"persisted", !err.has_value()}};
       if (err) {
         out["note"] = std::format(

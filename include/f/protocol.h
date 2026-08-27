@@ -78,6 +78,15 @@ enum class Cmd : uint8_t {
   /// between those two is exactly the kind of thing an operator
   /// discovers at the worst moment.
   kSetAutoreload = 15,
+
+  /// Change the conntrack idle timeout or GC sweep interval.
+  /// Payload is "timeout:<seconds>" or "gc_interval:<seconds>".
+  ///
+  /// Runtime, because the case that needs it is a table filling up
+  /// on a running box: `egress:` already tells the operator to lower
+  /// the timeout, and until now that advice named nothing he could
+  /// reach.
+  kSetConntrack = 16,
 };
 
 }  // namespace f

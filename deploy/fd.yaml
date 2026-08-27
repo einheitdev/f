@@ -17,6 +17,14 @@ pin_path: /sys/fs/bpf/f
 log_level: info
 
 # File watcher — recompiles and hot-reloads on source changes.
+# How long an idle flow stays tracked and how often expired ones are
+# swept. Both are also settable at runtime with `set conntrack`,
+# which writes back here — the moment they matter is a table filling
+# up on a live box, not the next reboot.
+conntrack:
+  timeout: 300s
+  gc_interval: 30s
+
 watch:
   enabled: true
   interval: 5s
