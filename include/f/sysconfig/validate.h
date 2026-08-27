@@ -48,6 +48,9 @@
 /// | SC060 | malformed or out-of-range vlan id, or a stray parent  |
 /// | SC061 | VLAN subinterface with a bad, missing or stacked parent|
 /// | SC062 | (warning) VLAN subinterface in a zone: XDP cannot filter|
+/// | SC070 | malformed log target: host, port or protocol          |
+/// | SC071 | the same log collector listed twice                   |
+/// | SC072 | (warning) a UDP log target drops lines silently        |
 
 #ifndef INCLUDE_F_SYSCONFIG_VALIDATE_H_
 #define INCLUDE_F_SYSCONFIG_VALIDATE_H_

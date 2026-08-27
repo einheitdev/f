@@ -770,6 +770,12 @@ class FLocalTransport final
     if (req.command == "vlan_set") {
       return HandleVlanSet(req);
     }
+    if (req.command == "log_remote_set") {
+      return HandleLogRemoteSet(req);
+    }
+    if (req.command == "log_remote_delete") {
+      return HandleLogRemoteDelete(req);
+    }
     if (req.command == "route_delete") {
       return HandleRouteDelete(req);
     }
@@ -3001,6 +3007,74 @@ class FLocalTransport final
     // are both correct and an hour apart.
     j["note"] = "timestamps already written keep the offset they "
                 "were written with";
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleLogRemoteSet(const proto::Request& req)
+      -> proto::Response {
+    // `set log remote <host> [port <n>] [protocol udp|tcp]`
+    std::string host, proto = "udp";
+    int port = 514;
+    for (std::size_t i = 0; i < req.args.size(); ++i) {
+      const auto& a = req.args[i];
+      if (i == 0) {
+        host = a;
+      } else if (a == "port" && i + 1 < req.args.size()) {
+        const auto& v = req.args[++i];
+        if (v.empty() ||
+            v.find_first_not_of("0123456789") != std::string::npos) {
+          return MakeErr(req.id, "bad_argument",
+              std::format("port '{}' is not a number", v));
+        }
+        port = std::stoi(v);
+      } else if (a == "protocol" && i + 1 < req.args.size()) {
+        proto = req.args[++i];
+      } else {
+        return MakeErr(req.id, "bad_argument",
+            std::format("unexpected '{}'", a),
+            "set log remote <host> [port <n>] "
+            "[protocol udp|tcp]");
+      }
+    }
+    if (host.empty()) {
+      return MakeErr(req.id, "missing_args",
+          "Usage: set log remote <host> [port <n>] "
+          "[protocol udp|tcp]");
+    }
+    auto edited = sc::SetLogRemote(ReadFile(SystemConfigPath()),
+                                   host, port, proto);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    json j = {
+        {"host", host},
+        {"port", port},
+        {"protocol", proto},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleLogRemoteDelete(const proto::Request& req)
+      -> proto::Response {
+    if (req.args.empty()) {
+      return MakeErr(req.id, "missing_args",
+                     "Usage: no log remote <host>");
+    }
+    auto edited =
+        sc::ClearLogRemote(ReadFile(SystemConfigPath()), req.args[0]);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    json j = {{"host", req.args[0]},
+              {"removed", true},
+              {"config", SystemConfigPath()}};
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
     return MakeOk(req.id, j);
   }
 

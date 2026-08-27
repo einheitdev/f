@@ -164,6 +164,19 @@ auto ClearDnsForwarder(std::string_view document,
 /// opt-in for the same reason DHCP is: a time server that appeared
 /// because someone set an upstream would be answering a zone nobody
 /// pointed it at.
+/// Add or replace the log collector at `host`.
+///
+/// Keyed on host: re-stating a collector changes it rather than
+/// adding a second copy, which would silently double every line.
+auto SetLogRemote(std::string_view document, const std::string& host,
+                  int port, const std::string& protocol)
+    -> std::expected<std::string, std::string>;
+
+/// Remove the log collector at `host`.
+auto ClearLogRemote(std::string_view document,
+                    const std::string& host)
+    -> std::expected<std::string, std::string>;
+
 /// Declare `iface` as an 802.1Q subinterface of `parent`.
 ///
 /// The parent must already be declared: creating it here would mean

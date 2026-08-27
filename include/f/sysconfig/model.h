@@ -223,6 +223,25 @@ struct NtpService {
 };
 
 /// The whole model.
+/// Somewhere off this box that the log is copied to.
+///
+/// A firewall whose log exists only on the firewall fails the first
+/// question any audit asks, and fails it in exactly the case the
+/// persistent log level was built for: something killed the
+/// appliance and we want to know what. If the box is gone, so is the
+/// evidence.
+struct LogTarget {
+  /// Address or hostname of the collector.
+  std::string host;
+  /// Syslog port. 514 is the convention for both transports.
+  int port = 514;
+  /// "udp" or "tcp". UDP is the default because it is what every
+  /// collector accepts; TCP is what you want if losing lines
+  /// silently is not acceptable.
+  std::string protocol = "udp";
+  Span span;
+};
+
 /// A static route: a destination prefix and the next hop to reach it.
 ///
 /// The box had exactly one routing construct before this — a
@@ -280,6 +299,8 @@ struct SystemConfig {
   std::vector<NtpService> ntp;
   /// Static routes, in declaration order.
   std::vector<Route> routes;
+  /// Where the log is copied to, in declaration order.
+  std::vector<LogTarget> log_targets;
 
   /// Interfaces belonging to `zone`, in declaration order. This is the
   /// single derivation from zone to devices; every backend goes

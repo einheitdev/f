@@ -129,6 +129,7 @@ endif()
 add_library(libf-sysconfig STATIC
   src/sysconfig/artifact.cc
   src/sysconfig/chrony.cc
+  src/sysconfig/rsyslog.cc
   src/sysconfig/dnsmasq.cc
   src/sysconfig/edit.cc
   src/sysconfig/ipv6.cc

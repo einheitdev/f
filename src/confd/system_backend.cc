@@ -15,6 +15,7 @@
 
 #include "f/sysconfig/artifact.h"
 #include "f/sysconfig/chrony.h"
+#include "f/sysconfig/rsyslog.h"
 #include "f/sysconfig/dnsmasq.h"
 #include "f/sysconfig/model.h"
 #include "f/sysconfig/networkd.h"
@@ -221,6 +222,33 @@ auto DefaultActivator() -> Activator {
       report += std::format(
           "timezone is now '{}' (timestamps already written keep the "
           "offset they were written with)", act.timezone);
+    }
+    if (act.rsyslog_changed) {
+      // Same trap as chrony: `try-restart` exits 0 on a unit that is
+      // not running, so a zero here says the command was issued and
+      // nothing about whether anything is forwarding. The state is
+      // read back and reported, because "logs are going off the box"
+      // is a claim, and this is the only place it can be checked.
+      auto [rc, out] =
+          RunCommand({"systemctl", "try-restart", "rsyslog.service"});
+      if (rc != 0) {
+        return std::unexpected(std::format(
+            "restarting rsyslog.service failed ({}): {}", rc, out));
+      }
+      auto [srv_rc, srv_out] =
+          RunCommand({"systemctl", "is-active", "rsyslog.service"});
+      std::string state = srv_out;
+      while (!state.empty() &&
+             (state.back() == '\n' || state.back() == '\r')) {
+        state.pop_back();
+      }
+      if (!report.empty()) report += "; ";
+      if (state == "active") {
+        report += "rsyslog restarted (forwarding live)";
+      } else {
+        report += "log forwarding is configured but rsyslog is " +
+                  state + " — NOTHING is leaving this box";
+      }
     }
     if (act.chrony_changed) {
       // Same shape as dnsmasq, and the same trap: `try-restart` exits
@@ -499,6 +527,22 @@ auto SystemBackend::Apply(const cc::Candidate& candidate)
     activation.chrony_changed = ch->changed;
     chrony_note = ch->changed ? "chrony config rewritten"
                               : "chrony config unchanged";
+  }
+
+  // Log forwarding. Applied unconditionally rather than behind a
+  // `needed` gate like chrony, because removing the last collector
+  // has to take the artifact with it — a config still forwarding to
+  // a decommissioned collector is worse than one forwarding nowhere.
+  {
+    sc::RsyslogOptions rs_opts;
+    rs_opts.conf_path = opts_.rsyslog_conf;
+    rs_opts.refuse_on_drift = !force;
+    auto rs = sc::ApplyRsyslog(*parsed, rs_opts);
+    if (!rs) {
+      return std::unexpected(Fail(cc::ApplyError::HardwareRejected,
+                                  rs.error().message));
+    }
+    activation.rsyslog_changed = rs->changed;
   }
 
   // The configuration itself becomes the running one only once

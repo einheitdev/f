@@ -1841,6 +1841,29 @@ auto RenderPolicyReload(const Response& response, Renderer& renderer)
          "wait\n";
 }
 
+/// The result of `set log remote` / `no log remote`.
+auto RenderLogRemote(const Response& response, Renderer& renderer)
+    -> void {
+  const auto j = ParseData(response);
+  auto& out = renderer.Out();
+  if (!j.is_object()) return;
+  if (RenderDiagnostics(j, renderer)) {
+    out << "nothing was changed\n";
+    return;
+  }
+  const auto host = j.value("host", "");
+  if (j.value("removed", false)) {
+    out << std::format("no longer forwarding the log to {}\n", host);
+  } else {
+    out << std::format("forwarding this box's log to {}:{} over {}\n",
+                       host, j.value("port", 514),
+                       j.value("protocol", "udp"));
+  }
+  if (j.value("applied", false)) {
+    out << std::format("  written to {}\n", j.value("config", ""));
+  }
+}
+
 auto RenderDiagnostics(const json& j, Renderer& renderer) -> bool {
   auto diags = j.value("diagnostics", json::array());
   if (diags.empty()) return false;
@@ -2931,6 +2954,8 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeSetNtp(),
         MakeSetRoute(),
         MakeSetVlan(),
+        MakeSetLogRemote(),
+        MakeNoLogRemote(),
         MakeNoRoute(),
         MakeShowRoutes(),
         MakeNoNtp(),
@@ -3023,6 +3048,9 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "reload_firewall" ||
                wc == "confirm_firewall") {
       RenderPolicyReload(response, renderer);
+    } else if (wc == "log_remote_set" ||
+               wc == "log_remote_delete") {
+      RenderLogRemote(response, renderer);
     } else if (wc == "vlan_set") {
       RenderIfaceConfig(response, renderer);
     } else if (wc == "route_set" || wc == "route_delete") {
@@ -3755,6 +3783,43 @@ class FwAdapter final : public cli::ProductAdapter {
              "`set autoreload off`, and here because every `set` on "
              "this box has a `no`.";
     c.role = RoleGate::AdminOnly;
+    return c;
+  }
+
+  static auto MakeSetLogRemote() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set log remote";
+    c.wire_command = "log_remote_set";
+    c.help = "Copy this box's log to a collector. Everything the "
+             "box logs is forwarded, not only firewall lines — the "
+             "kernel oops and the disk error that explain an outage "
+             "are exactly what would otherwise stay on the box that "
+             "had it.\n\n"
+             "UDP by default because every collector accepts it; "
+             "`protocol tcp` where losing lines silently is not "
+             "acceptable.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "host",
+         .help = "address of the collector",
+         .required = true},
+        {.name = "spec",
+         .help = "[port <n>] [protocol udp|tcp]",
+         .required = false},
+    };
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeNoLogRemote() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no log remote";
+    c.wire_command = "log_remote_delete";
+    c.help = "Stop copying the log to a collector.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {{.name = "host",
+               .help = "the collector to stop sending to",
+               .required = true}};
     return c;
   }
 

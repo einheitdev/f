@@ -32,7 +32,8 @@ class Parser {
   auto Run(const YAML::Node& doc) -> SystemConfig {
     SystemConfig cfg;
     RequireMapKeys(doc, {"hostname", "timezone", "zones",
-                         "interfaces", "services", "routes"},
+                         "interfaces", "services", "routes",
+                         "logging"},
                    "top level");
     ParseHostname(doc["hostname"], &cfg);
     ParseTimezone(doc["timezone"], &cfg);
@@ -40,6 +41,7 @@ class Parser {
     ParseInterfaces(doc["interfaces"], &cfg);
     ParseServices(doc["services"], &cfg);
     ParseRoutes(doc["routes"], &cfg);
+    ParseLogging(doc["logging"], &cfg);
     return cfg;
   }
 
@@ -228,6 +230,46 @@ class Parser {
         }
       }
       cfg->routes.push_back(r);
+    }
+  }
+
+  auto ParseLogging(const YAML::Node& n, SystemConfig* cfg)
+      -> void {
+    if (!n) return;
+    if (!n.IsMap()) {
+      Err("SC102", SpanOf(n), "logging must be a map");
+      return;
+    }
+    RequireMapKeys(n, {"remote"}, "logging");
+    auto rem = n["remote"];
+    if (!rem) return;
+    if (!rem.IsSequence()) {
+      Err("SC102", SpanOf(rem),
+          "logging.remote must be a list of collectors",
+          "logging:\n  remote:\n    - host: 10.0.0.5");
+      return;
+    }
+    for (const auto& item : rem) {
+      LogTarget t;
+      t.span = SpanOf(item);
+      if (!item.IsMap()) {
+        Err("SC102", t.span, "each log target must be a map");
+        cfg->log_targets.push_back(t);
+        continue;
+      }
+      RequireMapKeys(item, {"host", "port", "protocol"},
+                     "log target");
+      t.host = Str(item, "host");
+      auto proto = Str(item, "protocol");
+      if (!proto.empty()) t.protocol = proto;
+      if (auto pn = item["port"]; pn) {
+        try {
+          t.port = pn.as<int>();
+        } catch (const YAML::Exception&) {
+          Err("SC070", SpanOf(pn), "log target port must be a number");
+        }
+      }
+      cfg->log_targets.push_back(t);
     }
   }
 

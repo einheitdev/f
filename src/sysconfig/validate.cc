@@ -36,6 +36,7 @@ class Validator {
     CheckIpv6();
     CheckRoutes();
     CheckVlans();
+    CheckLogging();
     return {std::move(diags_)};
   }
 
@@ -145,6 +146,46 @@ class Validator {
       if (pfx && pfx->Contains(*hop)) out.push_back(i.name);
     }
     return out;
+  }
+
+  auto CheckLogging() -> void {
+    std::set<std::pair<std::string, int>> seen;
+    for (const auto& t : cfg_.log_targets) {
+      if (t.host.empty()) {
+        Err("SC070", t.span, "a log target must name a host",
+            "host: <address of the collector>");
+        continue;
+      }
+      if (t.protocol != "udp" && t.protocol != "tcp") {
+        Err("SC070", t.span, std::format(
+            "log target '{}': protocol '{}' is not udp or tcp",
+            t.host, t.protocol));
+      }
+      if (t.port < 1 || t.port > 65535) {
+        Err("SC070", t.span, std::format(
+            "log target '{}': port {} is out of range", t.host,
+            t.port));
+      }
+      if (!seen.insert({t.host, t.port}).second) {
+        // Two identical targets means every line is sent twice, and
+        // the duplicate is invisible from this end.
+        Err("SC071", t.span, std::format(
+            "log target {}:{} is listed twice", t.host, t.port));
+      }
+    }
+
+    // UDP loses lines silently, which is the wrong default for the
+    // evidence trail of a security appliance -- but it is what every
+    // collector accepts, so it is a warning and not a refusal.
+    for (const auto& t : cfg_.log_targets) {
+      if (t.protocol == "udp") {
+        Warn("SC072", t.span, std::format(
+            "log target {}:{} uses UDP, which drops lines without "
+            "saying so", t.host, t.port),
+            "use `protocol tcp` where losing log lines silently is "
+            "not acceptable");
+      }
+    }
   }
 
   auto CheckVlans() -> void {

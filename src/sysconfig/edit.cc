@@ -913,6 +913,140 @@ auto SetInterfaceZone(std::string_view document,
   return VerifyInterfaceZone(Join(lines), iface, zone);
 }
 
+namespace {
+
+/// The `- host: <h>` entry for `host` under `logging.remote:`.
+struct LogItem {
+  bool found = false;
+  std::size_t dash = 0;
+  std::size_t end = 0;
+};
+
+auto FindLogItem(const Lines& lines, const std::string& host)
+    -> LogItem {
+  LogItem out;
+  auto top = FindTopLevelKey(lines, "logging");
+  if (top == std::string::npos) return out;
+  auto [tb, te] = BlockRange(lines, top);
+  auto rem = FindChildKey(lines, tb, te, "remote");
+  if (rem == std::string::npos) return out;
+  auto [begin, end] = BlockRange(lines, rem);
+  std::size_t cur = std::string::npos;
+  bool matched = false;
+  for (std::size_t i = begin; i < end; ++i) {
+    if (IsBlankOrComment(lines[i])) continue;
+    const auto ind = Indent(lines[i]);
+    if (lines[i][ind] == '-') {
+      if (matched) {
+        out.found = true;
+        out.dash = cur;
+        out.end = i;
+        return out;
+      }
+      cur = i;
+      matched = false;
+    }
+    const auto pos = lines[i].find("host:");
+    if (pos != std::string::npos && cur != std::string::npos) {
+      auto rest = lines[i].substr(pos + 5);
+      while (!rest.empty() && rest.front() == ' ') rest.erase(0, 1);
+      while (!rest.empty() &&
+             (rest.back() == ' ' || rest.back() == '\r')) {
+        rest.pop_back();
+      }
+      if (rest == host) matched = true;
+    }
+  }
+  if (matched && cur != std::string::npos) {
+    out.found = true;
+    out.dash = cur;
+    out.end = end;
+  }
+  return out;
+}
+
+}  // namespace
+
+auto SetLogRemote(std::string_view document, const std::string& host,
+                  int port, const std::string& protocol)
+    -> std::expected<std::string, std::string> {
+  if (host.empty()) return std::unexpected("no host named");
+  if (port < 1 || port > 65535) {
+    return std::unexpected(
+        std::format("port {} is out of range", port));
+  }
+  if (protocol != "udp" && protocol != "tcp") {
+    return std::unexpected(std::format(
+        "protocol '{}' is not udp or tcp", protocol));
+  }
+  auto lines = SplitLines(document);
+  // Keyed on host, so re-stating a collector changes it rather than
+  // adding a second copy that would double every line.
+  auto existing = FindLogItem(lines, host);
+  if (existing.found) {
+    lines.erase(lines.begin() + static_cast<long>(existing.dash),
+                lines.begin() + static_cast<long>(existing.end));
+  }
+  Lines entry = {
+      std::format("    - host: {}", host),
+      std::format("      port: {}", port),
+      std::format("      protocol: {}", protocol),
+  };
+
+  auto top = FindTopLevelKey(lines, "logging");
+  if (top == std::string::npos) {
+    if (!lines.empty() && lines.back().empty()) lines.pop_back();
+    lines.push_back("logging:");
+    lines.push_back("  remote:");
+    for (auto& l : entry) lines.push_back(std::move(l));
+    lines.push_back("");
+    return Join(lines);
+  }
+  auto [tb, te] = BlockRange(lines, top);
+  auto rem = FindChildKey(lines, tb, te, "remote");
+  if (rem == std::string::npos) {
+    lines.insert(lines.begin() + static_cast<long>(te), "  remote:");
+    lines.insert(lines.begin() + static_cast<long>(te) + 1,
+                 entry.begin(), entry.end());
+    return Join(lines);
+  }
+  auto [rb, re] = BlockRange(lines, rem);
+  lines.insert(lines.begin() + static_cast<long>(re), entry.begin(),
+               entry.end());
+  return Join(lines);
+}
+
+auto ClearLogRemote(std::string_view document,
+                    const std::string& host)
+    -> std::expected<std::string, std::string> {
+  auto lines = SplitLines(document);
+  auto item = FindLogItem(lines, host);
+  if (!item.found) {
+    return std::unexpected(std::format(
+        "no log target '{}' is configured", host));
+  }
+  lines.erase(lines.begin() + static_cast<long>(item.dash),
+              lines.begin() + static_cast<long>(item.end));
+  // Take the empty scaffolding with the last collector. `logging:`
+  // with nothing under it says the box forwards somewhere, and it
+  // does not.
+  auto top = FindTopLevelKey(lines, "logging");
+  if (top != std::string::npos) {
+    auto [tb, te] = BlockRange(lines, top);
+    bool any = false;
+    for (std::size_t i = tb; i < te; ++i) {
+      if (IsBlankOrComment(lines[i])) continue;
+      const auto ind = Indent(lines[i]);
+      if (lines[i][ind] == '-') any = true;
+    }
+    if (!any) {
+      lines.erase(lines.begin() + static_cast<long>(top),
+                  lines.begin() + static_cast<long>(te));
+    }
+  }
+  return Join(lines);
+}
+
 auto SetVlan(std::string_view document, const std::string& iface,
              const std::string& parent, int vid)
     -> std::expected<std::string, std::string> {
