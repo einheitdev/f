@@ -1,6 +1,9 @@
 /// @file config.cc
 /// @brief fd.yaml parser implementation.
 
+#include <vector>
+#include <spdlog/spdlog.h>
+
 #include "f/config.h"
 
 #include <cctype>
@@ -130,6 +133,65 @@ auto ParseConfigFile(std::string_view path)
   std::ostringstream ss;
   ss << in.rdbuf();
   return ParseConfigString(ss.str());
+}
+
+auto ApplyLogLevel(const std::string& level) -> bool {
+  if (level == "trace") {
+    spdlog::set_level(spdlog::level::trace);
+  } else if (level == "debug") {
+    spdlog::set_level(spdlog::level::debug);
+  } else if (level == "info") {
+    spdlog::set_level(spdlog::level::info);
+  } else if (level == "warn") {
+    spdlog::set_level(spdlog::level::warn);
+  } else if (level == "error") {
+    spdlog::set_level(spdlog::level::err);
+  } else {
+    return false;
+  }
+  return true;
+}
+
+auto PersistLogLevel(const std::string& path,
+                     const std::string& level)
+    -> std::optional<std::string> {
+  // Line-wise rather than a YAML round-trip, for the same reason the
+  // system-config editors are: a reserialise would drop the comments
+  // an operator put there, and a config file that loses its notes
+  // every time a level changes is one nobody annotates twice.
+  std::vector<std::string> lines;
+  {
+    std::ifstream in{std::string(path)};
+    if (in) {
+      for (std::string line; std::getline(in, line);) {
+        lines.push_back(line);
+      }
+    }
+  }
+  bool replaced = false;
+  for (auto& line : lines) {
+    if (line.rfind("log_level:", 0) == 0) {
+      line = std::format("log_level: {}", level);
+      replaced = true;
+      break;
+    }
+  }
+  if (!replaced) lines.push_back(std::format("log_level: {}", level));
+
+  const std::string tmp = std::string(path) + ".tmp";
+  {
+    std::ofstream out{tmp, std::ios::trunc};
+    if (!out) return std::format("cannot write {}", tmp);
+    for (const auto& line : lines) out << line << "\n";
+    if (!out) return std::format("writing {} failed", tmp);
+  }
+  std::error_code ec;
+  std::filesystem::rename(tmp, path, ec);
+  if (ec) {
+    std::filesystem::remove(tmp, ec);
+    return std::format("cannot replace {}: {}", path, ec.message());
+  }
+  return std::nullopt;
 }
 
 }  // namespace f

@@ -5,6 +5,9 @@
 
 #include <chrono>
 
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include "f/config.h"
 
 namespace f {
@@ -154,6 +157,73 @@ watch:
   EXPECT_EQ(r->socket_addr, "ipc:///run/f/fd.sock");
   EXPECT_TRUE(r->watch_enabled);
   EXPECT_EQ(r->watch_source, "/etc/f/rules.fw");
+}
+
+// -- the runtime log level -------------------------------------------
+//
+// Persistence is the point rather than a convenience: the reason to
+// raise the level is usually that something killed the box, and a
+// level that reverted on reboot would be off again exactly when the
+// next occurrence happened.
+
+TEST(LogLevelTest, KnownNamesApply) {
+  for (const auto* name :
+       {"trace", "debug", "info", "warn", "error"}) {
+    EXPECT_TRUE(ApplyLogLevel(name)) << name;
+  }
+}
+
+TEST(LogLevelTest, AnUnknownNameChangesNothing) {
+  EXPECT_FALSE(ApplyLogLevel("verbose"));
+  EXPECT_FALSE(ApplyLogLevel(""));
+}
+
+TEST(LogLevelTest, PersistingRewritesTheLineInPlace) {
+  auto path = std::filesystem::temp_directory_path() /
+              "f-loglevel-test.yaml";
+  std::ofstream(path) << "# a note the operator left\n"
+                      << "socket_addr: ipc:///run/f/control.sock\n"
+                      << "log_level: info\n";
+  ASSERT_FALSE(PersistLogLevel(path.string(), "debug").has_value());
+  std::ifstream in(path);
+  std::string body((std::istreambuf_iterator<char>(in)), {});
+  EXPECT_NE(body.find("log_level: debug"), std::string::npos) << body;
+  EXPECT_EQ(body.find("log_level: info"), std::string::npos) << body;
+  // The rest of the file survives. A config that loses its comments
+  // every time a level changes is one nobody annotates twice.
+  EXPECT_NE(body.find("# a note the operator left"),
+            std::string::npos) << body;
+  EXPECT_NE(body.find("socket_addr:"), std::string::npos) << body;
+  std::filesystem::remove(path);
+}
+
+TEST(LogLevelTest, PersistingAddsTheLineWhenAbsent) {
+  auto path = std::filesystem::temp_directory_path() /
+              "f-loglevel-add.yaml";
+  std::ofstream(path) << "socket_addr: ipc:///run/f/control.sock\n";
+  ASSERT_FALSE(PersistLogLevel(path.string(), "trace").has_value());
+  std::ifstream in(path);
+  std::string body((std::istreambuf_iterator<char>(in)), {});
+  EXPECT_NE(body.find("log_level: trace"), std::string::npos) << body;
+  std::filesystem::remove(path);
+}
+
+TEST(LogLevelTest, PersistedLevelIsWhatTheNextBootReads) {
+  // The whole claim in one test: what was written is what LoadConfig
+  // returns, so a level survives the restart it was raised for.
+  auto path = std::filesystem::temp_directory_path() /
+              "f-loglevel-roundtrip.yaml";
+  std::ofstream(path) << "log_level: info\n";
+  ASSERT_FALSE(PersistLogLevel(path.string(), "debug").has_value());
+  auto cfg = ParseConfigFile(path.string());
+  ASSERT_TRUE(cfg.has_value());
+  EXPECT_EQ(cfg->log_level, "debug");
+  std::filesystem::remove(path);
+}
+
+TEST(LogLevelTest, AnUnwritablePathIsReportedNotSwallowed) {
+  auto err = PersistLogLevel("/proc/f-nope/fd.yaml", "debug");
+  EXPECT_TRUE(err.has_value());
 }
 
 }  // namespace

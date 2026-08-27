@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -47,6 +48,25 @@ auto ParseConfigFile(std::string_view path)
 /// testability — ParseConfigFile is a thin wrapper over this.
 auto ParseConfigString(std::string_view yaml)
     -> std::expected<DaemonConfig, Error<ConfigError>>;
+
+/// Apply a level name to the running logger.
+///
+/// Shared so the startup path and the control command cannot disagree
+/// about what "debug" means -- the mapping used to live inline in
+/// `main`, where only startup could reach it.
+/// @return false when the name is not a level, having changed nothing.
+auto ApplyLogLevel(const std::string& level) -> bool;
+
+/// Rewrite `log_level:` in the config file at `path`, preserving
+/// everything else in it.
+///
+/// The daemon does this rather than the CLI: one writer on a
+/// root-owned file, and the process that persists the level is the
+/// one that already had the file open.
+/// @return an error string, or nothing on success.
+auto PersistLogLevel(const std::string& path,
+                     const std::string& level)
+    -> std::optional<std::string>;
 
 }  // namespace f
 

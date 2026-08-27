@@ -86,6 +86,10 @@ enum : uint8_t {
   // wrong and next to the wrong rule. An old daemon must answer this
   // `unknown command` rather than a reply this CLI would misread.
   kGetFwlRules = 13,
+  // Change the running log level and persist it. The daemon writes
+  // the config file, not this process: one writer on a root-owned
+  // file, and it works when the operator is not root.
+  kSetLogLevel = 14,
 };
 }  // namespace fd_cmd
 
@@ -717,6 +721,9 @@ class FLocalTransport final
     if (req.command == "dns_delete") {
       return HandleDnsDelete(req);
     }
+    if (req.command == "log_level_set") {
+      return HandleSetLogLevel(req);
+    }
     if (req.command == "dhcp_dns_set") {
       return HandleDhcpDnsSet(req);
     }
@@ -1119,6 +1126,31 @@ class FLocalTransport final
       return MakeErr(id, "fd_error", reply.error);
     }
     return MakeOk(id, reply.body);
+  }
+
+  auto HandleSetLogLevel(const proto::Request& req)
+      -> proto::Response {
+    if (req.args.empty()) {
+      return MakeErr(req.id, "missing_args",
+          "Usage: set log level <trace|debug|info|warn|error>");
+    }
+    const auto& level = req.args[0];
+    static const std::vector<std::string> kLevels = {
+        "trace", "debug", "info", "warn", "error"};
+    if (std::find(kLevels.begin(), kLevels.end(), level) ==
+        kLevels.end()) {
+      return MakeErr(req.id, "bad_argument",
+          std::format("'{}' is not a level", level),
+          "trace, debug, info, warn or error");
+    }
+    // The daemon applies it and persists it. Refusing here when fd is
+    // down is the honest answer: there is no running logger to change
+    // and writing the file behind fd's back would leave the two
+    // disagreeing until the next restart.
+    if (auto err = RequireFd(req.id)) return *err;
+    auto reply = AskFd(fd_cmd::kSetLogLevel, level);
+    if (!reply.ok) return MakeErr(req.id, "fd_error", reply.error);
+    return MakeOk(req.id, reply.body);
   }
 
   auto HandleShowStatus(const proto::Request& req)

@@ -208,6 +208,20 @@ auto RenderShowStatus(const Response& resp,
     row("uptime", std::format("{}h {}m {}s",
                               h, m, s % 60));
   }
+  if (j.contains("log_level")) {
+    const auto lvl = j["log_level"].get<std::string>();
+    // A level above the default is a box mid-investigation, and
+    // leaving it there costs disk. Worth noticing, not worth
+    // alarming about.
+    const bool raised = lvl == "debug" || lvl == "trace";
+    const auto where =
+        j.value("log_level_persisted_to", std::string{});
+    row("log level",
+        where.empty()
+            ? lvl + " (not persisted — no config file)"
+            : lvl,
+        raised ? Semantic::Warn : Semantic::Default);
+  }
   if (j.contains("daemon")) {
     if (j["daemon"].is_string()) {
       auto v = j["daemon"].get<std::string>();
@@ -2715,6 +2729,7 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeSetDns(),
         MakeNoDns(),
         MakeSetDhcpDns(),
+        MakeSetLogLevel(),
         MakeSetHostname(),
         MakeSetTimezone(),
         MakeSetNtp(),
@@ -3480,6 +3495,22 @@ class FwAdapter final : public cli::ProductAdapter {
          .required = false},
     };
     c.variadic = true;
+    return c;
+  }
+
+  static auto MakeSetLogLevel() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set log level";
+    c.wire_command = "log_level_set";
+    c.help = "How much the daemon logs. Takes effect at once and "
+             "survives a restart — the reason to raise it is usually "
+             "that something killed the box, and a level that "
+             "reverted on reboot would be off again when it "
+             "happened next.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{.name = "level",
+               .help = "trace, debug, info, warn or error",
+               .required = true}};
     return c;
   }
 

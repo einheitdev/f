@@ -68,6 +68,15 @@ struct Engine {
   // Pin path for BPF maps.
   std::string pin_path = "/sys/fs/bpf/f";
 
+  // The config file this daemon was started from, so a runtime log
+  // level can be written back to the place the next boot reads. Empty
+  // when fd was started with no config file, in which case a level
+  // change applies and says it could not be persisted.
+  std::string config_path;
+  // The level in force, so `show status` can report what is running
+  // rather than what someone believes they set.
+  std::string log_level = "info";
+
   // Components — each owns its state.
   IfaceMgr ifaces;
   ConntrackMgr conntrack;

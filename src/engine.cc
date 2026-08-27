@@ -1,6 +1,7 @@
 /// @file engine.cc
 /// @brief BPF engine: load, attach, pin, ZMQ control loop.
 
+#include "f/config.h"
 #include "f/engine.h"
 #include "f/reload.h"
 
@@ -176,6 +177,33 @@ auto HandleRequest(Engine& e, const std::string& req_str)
   switch (cmd) {
     case Cmd::kGetStatus: {
       return GetFullState(e).dump();
+    }
+    case Cmd::kSetLogLevel: {
+      const std::string level = req_str.substr(1);
+      if (!ApplyLogLevel(level)) {
+        return std::format(
+            R"({{"error":"'{}' is not a level; use trace, debug, )"
+            R"(info, warn or error"}})", level);
+      }
+      e.log_level = level;
+      spdlog::info("log level is now '{}'", level);
+      if (e.config_path.empty()) {
+        // Started with no config file, so there is nowhere for this
+        // to survive to. Said plainly: a level that silently will not
+        // outlive the process is the opposite of why it was raised.
+        return std::format(
+            R"({{"ok":true,"level":"{}","persisted":false,)"
+            R"("note":"no config file to persist to; this lasts )"
+            R"(until fd restarts"}})", level);
+      }
+      if (auto err = PersistLogLevel(e.config_path, level)) {
+        return std::format(
+            R"({{"ok":true,"level":"{}","persisted":false,)"
+            R"("note":"applied, but {} — it will revert on restart"}})",
+            level, *err);
+      }
+      return std::format(
+          R"({{"ok":true,"level":"{}","persisted":true}})", level);
     }
     case Cmd::kStop: {
       spdlog::info("Received stop command.");
@@ -1028,6 +1056,11 @@ auto GetFullState(const Engine& e) -> nlohmann::json {
   // Engine metadata.
   j["pid"] = static_cast<uint32_t>(getpid());
   j["uptime_s"] = CurrentTimeS() - e.start_time_s;
+  // What is running, not what someone believes they set. A level
+  // raised to catch a fault is worth nothing if nobody can
+  // confirm it is still raised.
+  j["log_level"] = e.log_level;
+  j["log_level_persisted_to"] = e.config_path;
 
   // Each component reports its own state.
   //

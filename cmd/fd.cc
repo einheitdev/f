@@ -21,6 +21,7 @@
 
 #include "f/bundle_guard.h"
 #include "f/bundle_verify.h"
+#include "f/config.h"
 #include "f/engine.h"
 #include "f/route_mgr.h"
 
@@ -51,8 +52,15 @@ auto RunEngine(const std::string& sock_addr,
                const std::string& pin_path,
                const std::string& bundle_dir,
                const WatchConfig& watch,
-               const BundleConfig& bundle) -> int {
+               const BundleConfig& bundle,
+               const std::string& config_path,
+               const std::string& log_level) -> int {
   f::Engine engine;
+  // Where a runtime log level goes to survive a restart, and what is
+  // running now so `show status` reports the level rather than a
+  // belief about it.
+  engine.config_path = config_path;
+  engine.log_level = log_level;
   // Set before EngineInit, because EngineInit is where the guard runs
   // and the guard runs before anything opens the bundle.
   engine.guard.max_attempts = bundle.max_attempts;
@@ -263,6 +271,10 @@ int main(int argc, char** argv) {
   // netns system tests running against a rig with /etc/f/fd.yaml.)
   WatchConfig watch;
   BundleConfig bundle;
+  // The file a runtime level change writes back to. Empty when fd was
+  // started without one, which the control command reports rather
+  // than silently failing to persist.
+  std::string resolved_config;
   {
     std::string cfg_socket = socket_addr;
     std::string cfg_pin = pin_path;
@@ -271,9 +283,11 @@ int main(int argc, char** argv) {
     if (!config_file.empty()) {
       loaded = LoadConfig(config_file, cfg_socket,
                           cfg_pin, cfg_log, watch, bundle);
+      if (loaded) resolved_config = config_file;
     } else if (std::ifstream("/etc/f/fd.yaml").good()) {
       loaded = LoadConfig("/etc/f/fd.yaml", cfg_socket,
                           cfg_pin, cfg_log, watch, bundle);
+      if (loaded) resolved_config = "/etc/f/fd.yaml";
     }
     if (loaded) {
       if (opt_socket->count() == 0) socket_addr = cfg_socket;
@@ -282,14 +296,9 @@ int main(int argc, char** argv) {
     }
   }
 
-  if (log_level == "trace")
-    spdlog::set_level(spdlog::level::trace);
-  else if (log_level == "debug")
-    spdlog::set_level(spdlog::level::debug);
-  else if (log_level == "warn")
-    spdlog::set_level(spdlog::level::warn);
-  else if (log_level == "error")
-    spdlog::set_level(spdlog::level::err);
+  // One mapping, shared with the control command. Two copies would
+  // eventually disagree about what a level name means.
+  f::ApplyLogLevel(log_level);
 
   auto* sub = app.get_subcommands().front();
 
@@ -357,14 +366,15 @@ int main(int argc, char** argv) {
     f::WritePidFile(f::kEnginePidPath);
     chmod(f::kEnginePidPath, 0644);
     int rc = RunEngine(socket_addr, pin_path, bundle_dir, watch,
-                       bundle);
+                       bundle, resolved_config, log_level);
     f::RemovePidFile(f::kEnginePidPath);
     return rc;
   }
 
   // "run" — foreground.
   f::WritePidFile(f::kEnginePidPath);
-  int rc = RunEngine(socket_addr, pin_path, bundle_dir, watch, bundle);
+  int rc = RunEngine(socket_addr, pin_path, bundle_dir, watch, bundle,
+                     resolved_config, log_level);
   f::RemovePidFile(f::kEnginePidPath);
   return rc;
 }

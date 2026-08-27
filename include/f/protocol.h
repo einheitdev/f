@@ -53,6 +53,20 @@ enum class Cmd : uint8_t {
   /// must hear `unknown command`, not a reply in a shape it will
   /// misread.
   kGetFwlRules = 13,
+  /// Change the running log level, and persist it.
+  ///
+  /// The payload is the level name. Persistence is the point rather
+  /// than a convenience: the reason to raise the level is usually
+  /// that something killed the box, and a level that reverted on
+  /// reboot would be off again exactly when the next occurrence
+  /// happened.
+  ///
+  /// The DAEMON writes the config file, not the CLI. One writer means
+  /// no race on a root-owned file, it works when the operator is not
+  /// root, and the process that persists it is the one that already
+  /// had it open -- so "changed but not persisted" is a state it can
+  /// report rather than a thing it cannot know.
+  kSetLogLevel = 14,
 };
 
 }  // namespace f
