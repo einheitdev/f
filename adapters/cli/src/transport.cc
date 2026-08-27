@@ -3,6 +3,7 @@
 
 #include "adapters/fw/transport.h"
 #include "f/version.h"
+#include "f/sysconfig/backup.h"
 
 #include <arpa/inet.h>
 #include <ifaddrs.h>
@@ -789,6 +790,12 @@ class FLocalTransport final
     if (req.command == "show_boot") {
       return HandleShowBoot(req);
     }
+    if (req.command == "save_config") {
+      return HandleSaveConfig(req);
+    }
+    if (req.command == "load_config") {
+      return HandleLoadConfig(req);
+    }
     if (req.command == "ntp_delete") {
       return HandleNtpDelete(req);
     }
@@ -1291,6 +1298,111 @@ class FLocalTransport final
     auto reply = AskFd(fd_cmd::kSetConntrack, key + ":" + secs);
     if (!reply.ok) return MakeErr(req.id, "fd_error", reply.error);
     return MakeOk(req.id, reply.body);
+  }
+
+  auto HandleSaveConfig(const proto::Request& req)
+      -> proto::Response {
+    sc::Backup b;
+    b.format = 1;
+    b.system_yaml = ReadFile(SystemConfigPath());
+    if (b.system_yaml.empty()) {
+      return MakeErr(req.id, "no_config",
+          std::format("{} is empty or unreadable — there is nothing "
+                      "to back up", SystemConfigPath()));
+    }
+    b.rules_fw = ReadFile(cfg_.fw_source);
+    // The daemon's own config, and its path comes from the daemon
+    // rather than from a guess here: fd reports where it persists a
+    // runtime log-level change, which is by construction the file it
+    // was started with. With fd down the backup simply carries no
+    // fd.yaml and says so, which is honest — the alternative is
+    // backing up a path nobody is using.
+    if (auto reply = AskFd(fd_cmd::kGetStatus);
+        reply.ok && reply.body.is_object()) {
+      const auto p =
+          reply.body.value("log_level_persisted_to", std::string{});
+      if (!p.empty()) b.fd_yaml = ReadFile(p);
+    }
+    b.source_version = ::f::kVersion;
+    b.source_git_sha = ::f::kGitSha;
+    b.taken_at = Rfc3339(NowSeconds());
+    if (auto parsed = sc::ParseSystemConfigString(b.system_yaml)) {
+      b.source_hostname = parsed->hostname;
+    }
+
+    json j = {
+        {"document", sc::RenderBackup(b)},
+        {"has_policy", !b.rules_fw.empty()},
+        {"has_daemon_config", !b.fd_yaml.empty()},
+        {"hostname", b.source_hostname},
+    };
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleLoadConfig(const proto::Request& req)
+      -> proto::Response {
+    if (req.args.empty()) {
+      return MakeErr(req.id, "missing_args",
+          "Usage: load config <file> [force]");
+    }
+    const auto& path = req.args[0];
+    const bool force = req.args.size() > 1 && req.args[1] == "force";
+    auto text = ReadFile(path);
+    if (text.empty()) {
+      return MakeErr(req.id, "not_found",
+          std::format("{} is empty or cannot be read", path));
+    }
+    auto plan = sc::PlanLoad(text, sc::ObservePorts());
+    if (!plan) return MakeErr(req.id, "bad_backup", plan.error());
+
+    json ifaces = json::array();
+    for (const auto& p : plan->interfaces) {
+      ifaces.push_back({{"interface", p.interface},
+                        {"identity", p.identity},
+                        {"presence", sc::PortPresenceName(p.presence)},
+                        {"detail", p.detail}});
+    }
+    json j = {
+        {"file", path},
+        {"from_hostname", plan->backup.source_hostname},
+        {"from_version", plan->backup.source_version},
+        {"taken_at", plan->backup.taken_at},
+        {"has_policy", !plan->backup.rules_fw.empty()},
+        {"interfaces", ifaces},
+        {"missing_pins", plan->missing_pins},
+        {"hardware_checked", plan->hardware_checked},
+        {"diagnostics", DiagsToJson(plan->diagnostics)},
+        {"clean", plan->Clean()},
+    };
+
+    if (!plan->Clean() && !force) {
+      // Nothing written. A restore that half-applies is worse than
+      // one that refuses, and a configuration pinned to hardware
+      // that is not here produces a box with no interfaces and a
+      // policy attached to nothing.
+      j["written"] = false;
+      return MakeOk(req.id, j);
+    }
+
+    // Write the files and stop. Applying is `apply system` and
+    // `reload firewall`, which is where the confirm timers live —
+    // restoring straight into the running configuration would skip
+    // the two mechanisms built precisely for changes this large.
+    if (!WriteFile(SystemConfigPath(), plan->backup.system_yaml)) {
+      return MakeErr(req.id, "write_failed",
+                     std::format("cannot write {}",
+                                 SystemConfigPath()));
+    }
+    if (!plan->backup.rules_fw.empty()) {
+      if (!WriteFile(cfg_.fw_source, plan->backup.rules_fw)) {
+        return MakeErr(req.id, "write_failed",
+                       std::format("cannot write {}",
+                                   cfg_.fw_source));
+      }
+    }
+    j["written"] = true;
+    j["forced"] = force && !plan->Clean();
+    return MakeOk(req.id, j);
   }
 
   auto HandleShowBoot(const proto::Request& req)

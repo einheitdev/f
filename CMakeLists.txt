@@ -145,6 +145,7 @@ add_library(libf-sysconfig STATIC
   src/sysconfig/artifact.cc
   src/sysconfig/chrony.cc
   src/sysconfig/rsyslog.cc
+  src/sysconfig/backup.cc
   src/sysconfig/dnsmasq.cc
   src/sysconfig/edit.cc
   src/sysconfig/ipv6.cc
@@ -164,6 +165,7 @@ target_include_directories(libf-sysconfig PUBLIC
 )
 
 target_link_libraries(libf-sysconfig PUBLIC
+  libf-sha256
   yaml-cpp::yaml-cpp
 )
 
@@ -243,10 +245,23 @@ target_link_libraries(libf-counters PUBLIC
 # asked of a file: the compiler records the digest of the policy text,
 # and a consumer takes the digest of what is on disk now.
 # ============================================================================
-add_library(libf-rules STATIC
-  src/rules.cc
+# sha256 stands alone rather than living inside libf-rules, because
+# two libraries now need it (rules, and the config backup) and a
+# static library that carries a second copy of the same symbols is a
+# link error waiting for whichever binary pulls in both.
+add_library(libf-sha256 STATIC
   src/sha256.cc
 )
+
+target_include_directories(libf-sha256 PUBLIC
+  ${PROJECT_SOURCE_DIR}/include
+)
+
+add_library(libf-rules STATIC
+  src/rules.cc
+)
+
+target_link_libraries(libf-rules PUBLIC libf-sha256)
 
 target_include_directories(libf-rules PUBLIC
   ${PROJECT_SOURCE_DIR}/include

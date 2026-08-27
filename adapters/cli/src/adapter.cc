@@ -1966,6 +1966,67 @@ auto RenderShowBoot(const Response& response, Renderer& renderer)
   }
 }
 
+/// The backup document itself, on stdout and nothing else.
+auto RenderSaveConfig(const Response& response, Renderer& renderer)
+    -> void {
+  const auto j = ParseData(response);
+  if (!j.is_object()) return;
+  auto& out = renderer.Out();
+  // No banner, no table, no summary line. This output is redirected
+  // into a file, and anything decorative here ends up inside the
+  // backup.
+  out << j.value("document", "");
+}
+
+/// What restoring this backup would mean on this box.
+auto RenderLoadConfig(const Response& response, Renderer& renderer)
+    -> void {
+  const auto j = ParseData(response);
+  auto& out = renderer.Out();
+  if (!j.is_object()) return;
+
+  out << std::format(
+      "backup of '{}' taken {} (f {})\n",
+      j.value("from_hostname", "an unnamed box"),
+      j.value("taken_at", "at an unknown time"),
+      j.value("from_version", "unknown"));
+
+  if (!j.value("hardware_checked", true)) {
+    out << "\nthe ports on this box could not be read, so the "
+           "interface pins in this backup have NOT been checked "
+           "against it\n";
+  }
+  const auto missing = j.value("missing_pins", json::array());
+  if (!missing.empty()) {
+    out << "\nthis configuration was taken from other hardware:\n";
+    for (const auto& p : j.value("interfaces", json::array())) {
+      const auto presence = p.value("presence", "");
+      if (presence == "present") continue;
+      out << std::format("  {:<12} {:<20} {}\n",
+                         p.value("interface", ""),
+                         p.value("identity", ""),
+                         p.value("detail", presence));
+    }
+  }
+
+  RenderDiagnostics(j, renderer);
+
+  if (j.value("written", false)) {
+    if (j.value("forced", false)) {
+      out << "\nwritten anyway (forced). Fix the interface pins "
+             "before `apply system`, or the box comes up with no "
+             "interfaces\n";
+    } else {
+      out << "\nwritten\n";
+    }
+    out << "  `apply system` and `reload firewall` make it live\n";
+  } else {
+    out << "\nnothing was written. Re-pin the interfaces to this "
+           "box's hardware, or `load config <file> force` to write "
+           "it as-is and fix the pins afterwards\n";
+  }
+}
+
 auto RenderDiagnostics(const json& j, Renderer& renderer) -> bool {
   auto diags = j.value("diagnostics", json::array());
   if (diags.empty()) return false;
@@ -3062,6 +3123,8 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeShowRoutes(),
         MakeShowVersion(),
         MakeShowBoot(),
+        MakeSaveConfig(),
+        MakeLoadConfig(),
         MakeNoNtp(),
         MakeSetMtu(),
         MakeSetLink(),
@@ -3147,6 +3210,10 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "autoreload_set" || wc == "autoreload_off" ||
                wc == "log_level_set" || wc == "conntrack_set") {
       RenderDaemonSetting(response, renderer);
+    } else if (wc == "save_config") {
+      RenderSaveConfig(response, renderer);
+    } else if (wc == "load_config") {
+      RenderLoadConfig(response, renderer);
     } else if (wc == "show_boot") {
       RenderShowBoot(response, renderer);
     } else if (wc == "show_version") {
@@ -3989,6 +4056,47 @@ class FwAdapter final : public cli::ProductAdapter {
     c.args = {{.name = "prefix",
                .help = "destination of the route to remove",
                .required = true}};
+    return c;
+  }
+
+  static auto MakeSaveConfig() -> CommandSpec {
+    CommandSpec c;
+    c.path = "save config";
+    c.wire_command = "save_config";
+    c.help = "Write this box's whole configuration — system, policy "
+             "and daemon settings — as one document on stdout.\n\n"
+             "stdout on purpose: a backup that has not left the box "
+             "is not a backup. The ordinary use is\n"
+             "  ssh <box> f save config > box.backup\n"
+             "Restore it on another box with `load config`.";
+    c.role = RoleGate::OperatorOrAdmin;
+    return c;
+  }
+
+  static auto MakeLoadConfig() -> CommandSpec {
+    CommandSpec c;
+    c.path = "load config";
+    c.wire_command = "load_config";
+    c.help = "Restore a configuration saved with `save config`.\n\n"
+             "Checks it against the hardware in front of it before "
+             "writing anything. Interfaces are pinned to MAC "
+             "addresses, so a configuration from a box that died "
+             "names ports the replacement does not have — and that "
+             "would come up with no interfaces and a policy attached "
+             "to nothing. Add `force` to write it anyway, which is "
+             "what you want when you intend to fix the pins after.\n\n"
+             "Writes the files and stops. `apply system` and "
+             "`reload firewall` make them live, and those are where "
+             "the confirm timers are.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {
+        {.name = "file",
+         .help = "the backup to restore",
+         .required = true},
+        {.name = "force",
+         .help = "write it even though the hardware does not match",
+         .required = false},
+    };
     return c;
   }
 
