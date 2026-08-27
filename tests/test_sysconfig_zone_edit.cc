@@ -32,6 +32,7 @@ using f::sysconfig::ParseSystemConfigString;
 using f::sysconfig::SetDhcpServer;
 using f::sysconfig::ClearNtp;
 using f::sysconfig::SetHostname;
+using f::sysconfig::SetTimezone;
 using f::sysconfig::SetDnsForwarder;
 using f::sysconfig::SetNtp;
 using f::sysconfig::SetInterfaceZone;
@@ -462,6 +463,30 @@ TEST(SysconfigServiceEdit, RemovesADhcpServerAndItsReservations) {
 TEST(SysconfigServiceEdit, RefusesToRemoveOneThatIsNotThere) {
   auto out = ClearDhcpServer(kDoc, "wan");
   EXPECT_FALSE(out.has_value());
+}
+
+TEST(SysconfigServiceEdit, SetsTheTimezone) {
+  auto out = SetTimezone(kDoc, "Europe/Berlin");
+  ASSERT_TRUE(out.has_value()) << out.error();
+  auto parsed = ParseSystemConfigString(*out);
+  ASSERT_TRUE(parsed.has_value());
+  EXPECT_EQ(parsed->timezone, "Europe/Berlin");
+  EXPECT_NE(parsed->FindZone("lan"), nullptr);
+}
+
+TEST(SysconfigServiceEdit, TimezoneAndHostnameCoexist) {
+  auto named = SetHostname(kDoc, "f-plant-1");
+  ASSERT_TRUE(named.has_value()) << named.error();
+  auto zoned = SetTimezone(*named, "Europe/Berlin");
+  ASSERT_TRUE(zoned.has_value()) << zoned.error();
+  auto parsed = ParseSystemConfigString(*zoned);
+  ASSERT_TRUE(parsed.has_value());
+  EXPECT_EQ(parsed->hostname, "f-plant-1");
+  EXPECT_EQ(parsed->timezone, "Europe/Berlin");
+}
+
+TEST(SysconfigServiceEdit, RefusesAnEmptyTimezone) {
+  EXPECT_FALSE(SetTimezone(kDoc, "").has_value());
 }
 
 TEST(SysconfigServiceEdit, NamesTheBox) {

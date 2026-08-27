@@ -2677,6 +2677,7 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeSetDns(),
         MakeNoDns(),
         MakeSetHostname(),
+        MakeSetTimezone(),
         MakeSetNtp(),
         MakeNoNtp(),
         MakeSetMtu(),
@@ -3452,6 +3453,19 @@ class FwAdapter final : public cli::ProductAdapter {
     c.role = RoleGate::AdminOnly;
     c.args = {{.name = "name",
                .help = "Host label, e.g. f-plant-1",
+               .required = true}};
+    return c;
+  }
+
+  static auto MakeSetTimezone() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set timezone";
+    c.wire_command = "timezone_set";
+    c.help = "The zone this box reports its timestamps in. An IANA "
+             "name like Europe/Berlin, or UTC.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{.name = "zone",
+               .help = "IANA zone, e.g. Europe/Berlin",
                .required = true}};
     return c;
   }

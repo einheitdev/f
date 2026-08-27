@@ -1242,6 +1242,35 @@ auto SetHostname(std::string_view document, const std::string& name)
   return out;
 }
 
+auto SetTimezone(std::string_view document, const std::string& tz)
+    -> std::expected<std::string, std::string> {
+  if (tz.empty()) {
+    return std::unexpected("a timezone cannot be empty");
+  }
+  auto lines = SplitLines(document);
+  auto existing = FindTopLevelKey(lines, "timezone");
+  if (existing != std::string::npos) {
+    lines[existing] = std::format("timezone: {}", tz);
+  } else {
+    // Under `hostname` when there is one, so identity reads together.
+    auto host = FindTopLevelKey(lines, "hostname");
+    const auto at = (host == std::string::npos) ? 0 : host + 1;
+    lines.insert(lines.begin() + static_cast<long>(at),
+                 std::format("timezone: {}", tz));
+    if (host == std::string::npos) {
+      lines.insert(lines.begin() + 1, "");
+    }
+  }
+  auto out = Join(lines);
+  auto parsed = Reparse(out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (parsed->timezone != tz) {
+    return std::unexpected(
+        "the edit did not take — nothing was changed");
+  }
+  return out;
+}
+
 auto SetNtp(std::string_view document, const std::string& zone,
             const std::vector<std::string>& upstreams, bool serve)
     -> std::expected<std::string, std::string> {

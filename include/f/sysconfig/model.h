@@ -221,6 +221,15 @@ struct SystemConfig {
   /// history -- a box that answered to two names across a rollback
   /// would be worse.
   std::string hostname;
+  /// IANA zone name, e.g. `Europe/Berlin`. Empty means the model does
+  /// not manage it and whatever the image set stands.
+  ///
+  /// It is here rather than left to the shell's environment because
+  /// every timestamp this box writes -- log lines, lease ages, commit
+  /// records -- is read by someone deciding what happened when, and a
+  /// box whose clock is right in a zone nobody declared produces
+  /// evidence that is correct and unreadable.
+  std::string timezone;
   std::vector<Zone> zones;
   std::vector<Interface> interfaces;
   std::vector<DhcpServer> dhcp;

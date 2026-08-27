@@ -74,6 +74,11 @@ struct Activation {
   /// configured to learn it from nowhere it is correct. Those are
   /// opposite facts and they must not read the same.
   bool uses_time = false;
+  /// The name the model wants this box to have, when it differs from
+  /// the one it has now. Empty means no rename is due.
+  std::string hostname;
+  /// The zone the model wants, when it differs from the current one.
+  std::string timezone;
 };
 
 /// Makes written artifacts take effect. Returns a description of what

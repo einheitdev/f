@@ -21,6 +21,7 @@ class Validator {
 
   auto Run() -> ValidationResult {
     CheckHostname();
+    CheckTimezone();
     CheckZoneNames();
     CheckInterfaceNames();
     CheckHardwareIdentity();
@@ -79,6 +80,38 @@ class Validator {
             "hostname '{}' contains '{}'; a host label may hold only "
             "letters, digits and hyphens", h, c),
             "a dotted name belongs in DNS, not in the box's own name");
+        return;
+      }
+    }
+  }
+
+  auto CheckTimezone() -> void {
+    const auto& tz = cfg_.timezone;
+    if (tz.empty()) return;  // unmanaged; the image's zone stands
+    // Shape only. Whether the zone exists is a property of the
+    // filesystem this validator must not touch -- it runs on a
+    // candidate document, sometimes on a different machine from the
+    // one that will apply it. The backend checks existence, where
+    // getting it wrong is recoverable.
+    if (tz == "UTC") return;
+    const auto slash = tz.find('/');
+    if (slash == std::string::npos || slash == 0 ||
+        slash + 1 >= tz.size()) {
+      Err("SC011", {}, std::format(
+          "timezone '{}' is not an IANA zone name", tz),
+          "IANA names look like Europe/Berlin or America/New_York; "
+          "UTC is the one bare name");
+      return;
+    }
+    for (const char c : tz) {
+      const bool ok = (c >= 'a' && c <= 'z') ||
+                      (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '/' ||
+                      c == '_' || c == '-' || c == '+';
+      if (!ok) {
+        Err("SC011", {}, std::format(
+            "timezone '{}' contains '{}', which no IANA zone name "
+            "holds", tz, c));
         return;
       }
     }

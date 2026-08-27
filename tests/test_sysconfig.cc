@@ -1416,5 +1416,42 @@ TEST(SysconfigHostname, RefusesALabelPastSixtyThree) {
   EXPECT_TRUE(Validate(*cfg).HasErrors());
 }
 
+TEST(SysconfigTimezone, AcceptsAnIanaZone) {
+  auto cfg = ParseSystemConfigString("timezone: Europe/Berlin\n");
+  ASSERT_TRUE(cfg.has_value());
+  EXPECT_EQ(cfg->timezone, "Europe/Berlin");
+  EXPECT_FALSE(Validate(*cfg).HasErrors());
+}
+
+TEST(SysconfigTimezone, AcceptsTheOneBareName) {
+  auto cfg = ParseSystemConfigString("timezone: UTC\n");
+  ASSERT_TRUE(cfg.has_value());
+  EXPECT_FALSE(Validate(*cfg).HasErrors());
+}
+
+TEST(SysconfigTimezone, RefusesANameWithNoArea) {
+  // `Berlin` is not a zone. IANA names carry the area, and a bare
+  // city is the commonest way to mistype one.
+  auto cfg = ParseSystemConfigString("timezone: Berlin\n");
+  ASSERT_TRUE(cfg.has_value());
+  EXPECT_TRUE(Validate(*cfg).HasErrors());
+}
+
+TEST(SysconfigTimezone, RefusesCharactersNoZoneNameHolds) {
+  for (const auto* bad : {"Europe/Berlin;rm", "Europe Berlin"}) {
+    auto cfg = ParseSystemConfigString(
+        std::string("timezone: \"") + bad + "\"\n");
+    ASSERT_TRUE(cfg.has_value()) << bad;
+    EXPECT_TRUE(Validate(*cfg).HasErrors()) << bad;
+  }
+}
+
+TEST(SysconfigTimezone, AnAbsentZoneLeavesTheImagesOwn) {
+  auto cfg = ParseSystemConfigString("zones:\n  lan:\n");
+  ASSERT_TRUE(cfg.has_value());
+  EXPECT_TRUE(cfg->timezone.empty());
+  EXPECT_FALSE(Validate(*cfg).HasErrors());
+}
+
 }  // namespace
 }  // namespace f::sysconfig

@@ -165,6 +165,13 @@ auto SetNtp(std::string_view document, const std::string& zone,
 auto SetHostname(std::string_view document, const std::string& name)
     -> std::expected<std::string, std::string>;
 
+/// Set the box's timezone.
+///
+/// An IANA zone name (`Europe/Berlin`), or `UTC`. Existence is the
+/// backend's business: this only rewrites the document.
+auto SetTimezone(std::string_view document, const std::string& tz)
+    -> std::expected<std::string, std::string>;
+
 /// Remove the time service bound to `zone`.
 auto ClearNtp(std::string_view document, const std::string& zone)
     -> std::expected<std::string, std::string>;

@@ -193,6 +193,35 @@ auto DefaultActivator() -> Activator {
       }
       (void)srv_rc;
     }
+    if (!act.hostname.empty()) {
+      auto [rc, out] = RunCommand(
+          {"hostnamectl", "set-hostname", act.hostname});
+      if (rc != 0) {
+        return std::unexpected(std::format(
+            "setting the hostname to '{}' failed ({}): {}",
+            act.hostname, rc, out));
+      }
+      if (!report.empty()) report += "; ";
+      // Sessions already open keep the old name in their prompt, and
+      // an operator who does not know that reads it as the rename
+      // having failed.
+      report += std::format(
+          "hostname is now '{}' (open sessions keep the old one until "
+          "they reconnect)", act.hostname);
+    }
+    if (!act.timezone.empty()) {
+      auto [rc, out] = RunCommand(
+          {"timedatectl", "set-timezone", act.timezone});
+      if (rc != 0) {
+        return std::unexpected(std::format(
+            "setting the timezone to '{}' failed ({}): {}",
+            act.timezone, rc, out));
+      }
+      if (!report.empty()) report += "; ";
+      report += std::format(
+          "timezone is now '{}' (timestamps already written keep the "
+          "offset they were written with)", act.timezone);
+    }
     if (act.chrony_changed) {
       // Same shape as dnsmasq, and the same trap: `try-restart` exits
       // 0 on a unit that is not running, so its code says the command
@@ -432,6 +461,27 @@ auto SystemBackend::Apply(const cc::Candidate& candidate)
   // get the time went on getting it from wherever it already did --
   // and `show time` reported the truth about a clock nobody had
   // actually configured.
+  // Identity is applied the same way everything else is: the model
+  // says what it should be, the activator makes it so, and a config
+  // written with nothing acting on it is the failure this apply path
+  // already had once with chrony.
+  if (!parsed->hostname.empty()) {
+    char current[256] = {};
+    if (::gethostname(current, sizeof(current) - 1) != 0 ||
+        parsed->hostname != current) {
+      activation.hostname = parsed->hostname;
+    }
+  }
+  if (!parsed->timezone.empty()) {
+    std::error_code tz_ec;
+    const auto link =
+        std::filesystem::read_symlink("/etc/localtime", tz_ec);
+    const std::string want = "/usr/share/zoneinfo/" + parsed->timezone;
+    if (tz_ec || link.string() != want) {
+      activation.timezone = parsed->timezone;
+    }
+  }
+
   auto chrony_plan = sc::PlanChrony(*parsed);
   std::string chrony_note = "no time source or server is configured";
   activation.uses_time = chrony_plan.needed;

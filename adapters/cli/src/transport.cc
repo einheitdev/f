@@ -720,6 +720,9 @@ class FLocalTransport final
     if (req.command == "hostname_set") {
       return HandleHostnameSet(req);
     }
+    if (req.command == "timezone_set") {
+      return HandleTimezoneSet(req);
+    }
     if (req.command == "ntp_set") {
       return HandleNtpSet(req);
     }
@@ -2690,6 +2693,47 @@ class FLocalTransport final
     // whether the change took.
     j["note"] = "sessions already open keep the old name in their "
                 "prompt until they reconnect";
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleTimezoneSet(const proto::Request& req)
+      -> proto::Response {
+    if (req.args.empty()) {
+      return MakeErr(req.id, "missing_args",
+                     "Usage: set timezone <IANA zone>");
+    }
+    const auto& tz = req.args[0];
+    // Existence is checked here rather than in the validator, which
+    // is pure and may be running on a different machine from the one
+    // that will apply the document. A zone the box does not have is
+    // the commonest way to get this wrong and the cheapest to catch.
+    if (tz != "UTC") {
+      const std::string path = "/usr/share/zoneinfo/" + tz;
+      std::error_code ec;
+      if (!std::filesystem::is_regular_file(path, ec) || ec) {
+        return MakeErr(req.id, "unknown_timezone",
+            std::format("this box has no zone '{}'", tz),
+            "`timedatectl list-timezones` shows the ones it has");
+      }
+    }
+    auto edited =
+        sc::SetTimezone(ReadFile(SystemConfigPath()), tz);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    json j = {
+        {"timezone", tz},
+        {"action", "set the timezone"},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    // Log lines already written keep the offset they were written
+    // with. Saying so beats an operator comparing two timestamps that
+    // are both correct and an hour apart.
+    j["note"] = "timestamps already written keep the offset they "
+                "were written with";
     return MakeOk(req.id, j);
   }
 

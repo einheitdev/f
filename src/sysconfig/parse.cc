@@ -31,10 +31,11 @@ class Parser {
  public:
   auto Run(const YAML::Node& doc) -> SystemConfig {
     SystemConfig cfg;
-    RequireMapKeys(doc, {"hostname", "zones", "interfaces",
-                         "services"},
+    RequireMapKeys(doc, {"hostname", "timezone", "zones",
+                         "interfaces", "services"},
                    "top level");
     ParseHostname(doc["hostname"], &cfg);
+    ParseTimezone(doc["timezone"], &cfg);
     ParseZones(doc["zones"], &cfg);
     ParseInterfaces(doc["interfaces"], &cfg);
     ParseServices(doc["services"], &cfg);
@@ -283,6 +284,16 @@ class Parser {
       return;
     }
     cfg->hostname = n.as<std::string>("");
+  }
+
+  auto ParseTimezone(const YAML::Node& n, SystemConfig* cfg)
+      -> void {
+    if (!n) return;
+    if (!n.IsScalar()) {
+      Err("SC102", SpanOf(n), "timezone must be a single zone name");
+      return;
+    }
+    cfg->timezone = n.as<std::string>("");
   }
 
   auto ParseNtp(const YAML::Node& n, SystemConfig* cfg) -> void {
