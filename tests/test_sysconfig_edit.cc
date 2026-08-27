@@ -148,4 +148,47 @@ TEST(SysconfigEdit, ClearRefusesAnUnknownInterface) {
   EXPECT_FALSE(out.has_value());
 }
 
+// -- both families, one verb -----------------------------------------
+//
+// `ip addr add` takes either, and so should this. Asking an operator
+// to remember a second verb for the second protocol is asking them to
+// remember which protocol they are in.
+
+TEST(SysconfigEdit, AV6AddressGoesUnderAddress6) {
+  auto out = SetInterfaceAddress(kDoc, "lan0", "2001:db8::1/64");
+  ASSERT_TRUE(out.has_value()) << out.error();
+  auto parsed = ParseSystemConfigString(*out);
+  ASSERT_TRUE(parsed.has_value());
+  const auto* i = parsed->FindInterface("lan0");
+  ASSERT_NE(i, nullptr);
+  EXPECT_EQ(i->address6, "2001:db8::1/64");
+}
+
+TEST(SysconfigEdit, AV6AddressLeavesTheV4One) {
+  // The two are separate fields and setting one must not clear the
+  // other: a dual-stack port is the normal case, not an edge one.
+  auto four = SetInterfaceAddress(kDoc, "lan0", "192.168.4.1/24");
+  ASSERT_TRUE(four.has_value()) << four.error();
+  auto six = SetInterfaceAddress(*four, "lan0", "2001:db8::1/64");
+  ASSERT_TRUE(six.has_value()) << six.error();
+  auto parsed = ParseSystemConfigString(*six);
+  ASSERT_TRUE(parsed.has_value());
+  const auto* i = parsed->FindInterface("lan0");
+  ASSERT_NE(i, nullptr);
+  EXPECT_EQ(i->address, "192.168.4.1/24");
+  EXPECT_EQ(i->address6, "2001:db8::1/64");
+}
+
+TEST(SysconfigEdit, RepointingAV6AddressReplacesIt) {
+  auto first = SetInterfaceAddress(kDoc, "lan0", "2001:db8::1/64");
+  ASSERT_TRUE(first.has_value()) << first.error();
+  auto again = SetInterfaceAddress(*first, "lan0", "2001:db8::9/64");
+  ASSERT_TRUE(again.has_value()) << again.error();
+  auto parsed = ParseSystemConfigString(*again);
+  ASSERT_TRUE(parsed.has_value());
+  const auto* i = parsed->FindInterface("lan0");
+  ASSERT_NE(i, nullptr);
+  EXPECT_EQ(i->address6, "2001:db8::9/64");
+}
+
 }  // namespace

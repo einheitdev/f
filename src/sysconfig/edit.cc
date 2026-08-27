@@ -190,6 +190,18 @@ auto KeyBlockRange(const Lines& lines, std::size_t key_line,
 
 /// Re-parse the edited document. An edit that does not parse, or that
 /// did not take, is refused rather than returned.
+/// Which key an address belongs under.
+///
+/// One verb for both families, the way `ip addr add` takes either:
+/// asking an operator to remember a second verb for the second
+/// protocol is asking them to remember which protocol they are in.
+/// A colon is the only thing that distinguishes them and no v4
+/// literal holds one.
+auto AddressKeyFor(const std::string& address) -> std::string {
+  return address.find(':') != std::string::npos ? "address6"
+                                                : "address";
+}
+
 auto Verify(const std::string& text, const std::string& iface,
             const std::string& address)
     -> std::expected<std::string, std::string> {
@@ -210,6 +222,8 @@ auto Verify(const std::string& text, const std::string& iface,
             ? i.mode == AddressMode::kDhcpClient
         : address.empty() || address == "none"
             ? i.mode == AddressMode::kUnconfigured
+        : AddressKeyFor(address) == "address6"
+            ? i.address6 == address
             : i.address == address;
     if (!ok) {
       return std::unexpected(
@@ -247,7 +261,8 @@ auto SetInterfaceAddress(std::string_view document,
     lines.push_back("interfaces:");
     lines.push_back(std::format("  {}:", iface));
     lines.push_back(std::format("    mac: \"{}\"", seed.mac));
-    lines.push_back(std::format("    address: {}", address));
+    lines.push_back(std::format("    {}: {}",
+                                AddressKeyFor(address), address));
     lines.push_back("");
     return Verify(Join(lines), iface, address);
   }
@@ -281,11 +296,11 @@ auto SetInterfaceAddress(std::string_view document,
   }
 
   auto [body_begin, body_end] = BlockRange(lines, entry);
-  auto addr_line =
-      FindChildKey(lines, body_begin, body_end, "address");
+  const std::string key = AddressKeyFor(address);
+  auto addr_line = FindChildKey(lines, body_begin, body_end, key);
   if (addr_line != std::string::npos) {
     const std::string pad(Indent(lines[addr_line]), ' ');
-    lines[addr_line] = std::format("{}address: {}", pad, address);
+    lines[addr_line] = std::format("{}{}: {}", pad, key, address);
   } else {
     std::size_t pad_n = Indent(lines[entry]) + 2;
     for (std::size_t i = body_begin; i < body_end; ++i) {
@@ -295,7 +310,7 @@ auto SetInterfaceAddress(std::string_view document,
     }
     const std::string pad(pad_n, ' ');
     lines.insert(lines.begin() + static_cast<long>(body_end),
-                 std::format("{}address: {}", pad, address));
+                 std::format("{}{}: {}", pad, key, address));
   }
   return Verify(Join(lines), iface, address);
 }
