@@ -774,9 +774,7 @@ only `allow`/`drop` — so `default redirect to <zone>` is a syntax error.
 #### Semantics
 
 The emitter declares one `BPF_MAP_TYPE_DEVMAP` per destination zone
-(`fwl_devmap_<zone>`). The daemon populates it with the destination
-zone's egress ifindex(es) at load time; for a multi-interface zone the
-switch chip's FDB/MAC learning picks the physical egress port.
+(`fwl_devmap_<zone>`). The daemon populates it at load time with the destination zone's interfaces this host has, in the order the zone declares them, in slots `0..n-1` (a declared interface the host lacks is skipped, so a slot number never says which declared interface it holds). The devmap slot a frame is redirected to IS its physical egress port: nothing downstream picks one. Which slot that is depends on whether the frame is routed or bridged — below.
 `redirect` does not open a conntrack entry in v0.4 (NAT-driven flow
 creation is Phase 5).
 
@@ -797,29 +795,33 @@ to a MAC you never addressed. The next hop's NIC reports the frame as
 So a redirect now resolves the next hop through the kernel's own
 routing table (`bpf_fib_lookup`) and re-addresses the frame to it:
 
-1. Read the destination zone's ifindex from devmap slot 0. If the slot
-   is empty, nothing is known about this zone and the frame is
-   forwarded L2-adjacent (this is also what makes an unpopulated devmap
-   behave exactly as before, which is what the `.pkt` corpus sees).
+1. If devmap slot 0 is empty, nothing is known about this zone and the
+   frame is forwarded L2-adjacent without consulting the FIB (this is
+   also what makes an unpopulated devmap behave exactly as before,
+   which is what a `.pkt` case without a `topology:` sees).
 2. `bpf_fib_lookup` with the packet's post-NAT addresses and the
    ingress ifindex.
 3. On `BPF_FIB_LKUP_RET_SUCCESS`, **the egress ifindex the FIB returns
-   must be the zone's own**. A box with a default route resolves every
-   destination, so without this check a zone hop on an unrouted segment
-   would be stamped with the default gateway's MAC, which lives on a
-   different interface. A mismatch is counted (`off_zone`) and the
-   frame is forwarded L2-adjacent.
+   must be one of the zone's interfaces** — matched against the ifindex
+   in every slot the zone declares, never against slot 0 alone. A box
+   with a default route resolves every destination, so without this
+   check a zone hop on an unrouted segment would be stamped with the
+   default gateway's MAC, which lives on a different interface. A
+   mismatch is counted (`off_zone`) and the frame is forwarded
+   L2-adjacent.
 4. Otherwise: the destination MAC and source MAC are written from the
-   lookup, the TTL is decremented, and the IP checksum updated. Egress
-   is still the zone's devmap — the policy named a zone and the frame
-   leaves through it.
+   lookup, the TTL is decremented, and the IP checksum updated, and the
+   frame is redirected to **the slot holding the interface the FIB
+   chose**. The MACs were written for that segment; sending the frame
+   out any other port of the zone puts it on a wire where nobody owns
+   its destination MAC.
 
 The failure outcomes follow the kernel's own classification:
 
 | FIB result | Outcome |
 |---|---|
-| `SUCCESS`, ifindex matches | routed (MACs rewritten, TTL decremented) |
-| `SUCCESS`, ifindex differs | forwarded L2-adjacent, counted `off_zone` |
+| `SUCCESS`, ifindex is one of the zone's | routed (MACs rewritten, TTL decremented), out that interface |
+| `SUCCESS`, ifindex is not the zone's | forwarded L2-adjacent, counted `off_zone` |
 | `BLACKHOLE` / `UNREACHABLE` / `PROHIBIT` | `XDP_DROP`, counted `no_route` |
 | `NO_NEIGH` | `XDP_PASS`, counted `no_neigh`, next hop recorded in `fwl_neigh_wanted` |
 | anything else (incl. `FWD_DISABLED`, no route) | forwarded L2-adjacent |
@@ -829,7 +831,7 @@ The failure outcomes follow the kernel's own classification:
 
 So the datapath records what it could not resolve. `bpf_fib_lookup` has already computed it: `fib.ipv4_dst` holds the **next hop** (the gateway for a via route, the destination itself when it is on-link) and `fib.ifindex` the egress device. The pair goes into `fwl_neigh_wanted` — a bundle-wide hash of at most 64 entries — and `fd` asks the kernel to resolve what turns up there (rtnetlink `RTM_NEWNEIGH` with `NTF_USE`, so the only frames on the wire are the ARP the kernel would have sent for the packet, under the kernel's own retransmit limits).
 
-The record is written **only when the FIB's egress ifindex is the zone's own** — the same test `off_zone` makes one row up. That is what bounds the addresses a firewall daemon can be made to ARP for to the ones a loaded policy routes to, and it is why the management port can never be one of them: nothing redirects to it, so no XDP program names it.
+The record is written **only when the FIB's egress ifindex is one of the zone's interfaces** — the same test `off_zone` makes one row up. That is what bounds the addresses a firewall daemon can be made to ARP for to the ones a loaded policy routes to, and it is why the management port can never be one of them: nothing redirects to it, so no XDP program names it.
 
 The first frame is still lost and still counted. `no_neigh` is not conditional on any of this — the sender's retransmit is what crosses, and a count that keeps climbing means the next hop is not answering ARP.
 
@@ -860,31 +862,45 @@ conntrack and NAT. A tagged frame or an IPv6 frame keeps the
 L2-adjacent behaviour, because re-addressing a tagged frame without
 touching its tag addresses the right host on the wrong segment.
 
+**A bridged frame into a zone of several interfaces is flooded to all of them but the one it arrived on.** "Forwarded L2-adjacent" names the header, not the port: a bridged frame has no FIB answer, so nothing says which of the zone's interfaces its destination sits behind. For a zone of one interface there is no choice and the frame goes out that interface — including back out the one it arrived on (the hairpin below). For a zone that declares more than one, the redirect is `bpf_redirect_map(&fwl_devmap_<zone>, 0, BPF_F_BROADCAST | BPF_F_EXCLUDE_INGRESS)`: one copy to every interface in the devmap except the ingress, which is what an Ethernet bridge does with a frame whose destination it has not learned. The cases are an IPv6 or tagged frame, a destination with no route, `ip_forward` off, and a route out of some other zone (`off_zone`).
+
+The alternatives, and why not:
+
+- **One port.** Through this revision every bridged frame, and every routed one whose route left through any interface but the first, went out slot 0. The destinations behind the other interfaces never received a frame, and the box read as healthy: the daemon logged `devmap -> 'lan' (2 ifaces)` and both of the oracles that existed agreed, because neither could observe an egress (finding `2026-08-16-multi-iface-destination-zone-redirect-only-uses-first-iface`). Any fixed choice of port is that defect again for every destination not behind it.
+- **Refusing it at compile time.** Whether a frame is bridged is the kernel FIB's answer for that packet, not a property of the rule: the same `redirect to lan` routes an IPv4 frame and bridges an IPv6 one. The only thing the analyzer could refuse is every redirect into a multi-interface zone, which would remove the routed case along with the ambiguous one.
+- **Dropping it.** Fails closed and is visible in a counter, but turns a zone of two ports into one that forwards no IPv6 at all — a regression against a box that, today, at least reaches the hosts behind its first port.
+
+The flood stays inside the zone the policy named — no frame reaches an interface the policy did not send it to — and puts at most one copy on each of the zone's links, so no single link carries more than it would have had the destination been behind it. `bridged` counts frames, not copies. `BPF_F_BROADCAST` needs Linux 5.13; on an older kernel `bpf_redirect_map` rejects the flag and the frame is aborted (visible on the `xdp:xdp_exception` tracepoint), never sent out the wrong port. A zone of one interface does not use the flag and is unaffected.
+
+A destination zone may declare at most 64 interfaces — the devmap's size. Past that the daemon's write for the 65th slot would fail and the interface would never receive a frame, so the compiler refuses the declaration instead.
+
 #### Edge cases
 
 - **Hairpin** (`redirect to <ingress zone>`) is permitted — it forwards
-  back out the arriving zone (an unusual but valid configuration).
+  back out the arriving zone (an unusual but valid configuration). A
+  routed hairpin leaves through the interface the FIB chose, which may
+  be the arrival interface. A bridged hairpin into a zone of one
+  interface goes back out that interface; into a zone of several it is
+  flooded to the zone's other interfaces and not back onto the arrival
+  segment.
 - **Redirect destination down**: the kernel drops the frame at
   `xdp_do_redirect`; no crash.
 - **Redirect without prior NAT** is valid — pure L2/L3 forwarding.
 - **Redirect on a segment the box has no route to** keeps working: the
   lookup fails, the frame is forwarded unchanged, and `bridged` counts
   it. A bridge does not need a routing table.
-- **A multi-interface zone routes only through devmap slot 0** — the
-  zone's first declared interface. A route whose egress is one of the
-  zone's OTHER interfaces reads as `off_zone` and is forwarded
-  L2-adjacent. That is the safe degradation (it never stamps a next hop
-  from another segment onto a frame leaving the wrong port), but it is a
-  real limitation and it is untested: every zone on the bench has one
-  interface. Lifting it means matching the FIB's egress ifindex against
-  every populated devmap slot and redirecting to the slot that matches,
-  which is a small change and should not be made without a two-port
-  zone to prove it on.
+- **A multi-interface zone routes through whichever of its interfaces
+  the FIB chooses**, and a declared interface the host lacks is simply
+  not a candidate. Proven by `fwl/tests/corpus/28_zone_egress`, whose
+  cases carry a `topology:` and whose BPF oracle runs the program inside
+  a network namespace built to match and reads the egress off the veth
+  peers the kernel transmitted to.
 
 #### Compile errors
 
 - `redirect to <unknown_zone>` — destination not a declared zone.
 - `redirect to <zone>` in a file that declares no zones.
+- A zone that declares more than 64 interfaces (the devmap's size).
 
 ### 6.4 `pkt.zone` field
 
@@ -1557,7 +1573,9 @@ redirect to lan
 
 ### PKT format additions
 
-The `.pkt` test format gains two Phase 5 extensions:
+The `.pkt` test format gains two Phase 5 extensions, and a third for § 6.3 forwarding:
+
+- **`topology:`** — the box a `redirect` is forwarded through: its interfaces (name, MAC, optional IPv4 address), extra routes (`via` a gateway, or `blackhole`/`unreachable`/`prohibit`), resolved neighbours, the ingress interface and `forwarding`. An interface a zone declares but the topology omits is one the host lacks, and is left out of the devmap as `fd` leaves it out. With a topology, `expected.egress` names the interfaces the frame is transmitted on (a set) and `expected.route_stats` the `fwl_route_stats` slots that moved (the complete set), and `expected.output_packet` also accepts `eth_dst`, `eth_src` and `ttl`. The interpreter evaluates the topology with its own FIB model (`interpreter.forward_redirect`); the BPF oracle builds it for real in a network namespace and runs the program twice — once for the verdict and the rewritten frame, once with `BPF_F_TEST_XDP_LIVE_FRAMES` so the kernel executes the redirect and the egress is what reached the veth peers (`fwl/netns_oracle.py`, root only). Single-packet cases only, and no `log_events`. Format: `fwl/fwl/topology.py`.
 
 - **`expected.output_packet`** — the packet header fields after the
   program's NAT rewrite (`src_ip`, `dst_ip`, `src_port`, `dst_port`;

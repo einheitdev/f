@@ -1864,22 +1864,44 @@ static __always_inline void fwl_ip_decrease_ttl(struct iphdr *ip) {
   ip->ttl--;
 }
 
+// The devmap slot that holds `ifindex`, or -1 when `ifindex` is not one
+// of the destination zone's interfaces.
+//
+// The daemon fills slots 0..n-1 with the zone's ifindexes, in the order
+// the zone declares them and skipping any this host does not have, so a
+// slot number says nothing about WHICH interface it is. Membership is
+// therefore a match on the value, never on the position. `devmap` and
+// `nslots` are compile-time constants at every call site (this is
+// always inlined from a per-zone `fwl_redirect_<zone>`), which is what
+// lets the verifier see a map pointer here at all.
+static __always_inline int fwl_zone_slot(void *devmap, __u32 nslots,
+                                         __u32 ifindex) {
+  for (__u32 i = 0; i < nslots; i++) {
+    __u32 k = i;
+    __u32 *v = bpf_map_lookup_elem(devmap, &k);
+    if (v && *v == ifindex) return (int)i;
+  }
+  return -1;
+}
+
 // Resolve the next hop for an IPv4 frame and address the frame to it.
 //
-// `zone_ifindex` is the egress interface the policy named (devmap slot
-// 0 of the destination zone). The FIB's answer is only usable when it
-// agrees: a box with a default route resolves EVERY destination, so
-// without this check a zone-to-zone hop on an unrouted segment would be
-// stamped with the MACs of the default gateway — which sits on a
-// different interface entirely. Route through the zone the policy
-// named, or do not route.
+// `devmap` is the destination zone's devmap and `nslots` the number of
+// interfaces the zone declares. The FIB's answer is only usable when
+// its egress interface is one of the zone's: a box with a default route
+// resolves EVERY destination, so without this check a zone-to-zone hop
+// on an unrouted segment would be stamped with the MACs of the default
+// gateway — which sits on a different interface entirely. Route through
+// the zone the policy named, or do not route. On XDP_REDIRECT, `*slot`
+// is the devmap slot of the interface the FIB chose, and the frame must
+// leave through THAT slot: its MACs were written for that segment.
 //
 // Returns an XDP action, or FWL_ROUTE_BRIDGE for "this box does not
 // route this packet out this zone" — the caller then forwards the frame
 // with the header it arrived with, which is what a redirect has always
 // done.
-static __always_inline int fwl_route_l2(struct xdp_md *ctx,
-                                        __u32 zone_ifindex) {
+static __always_inline int fwl_route_l2(struct xdp_md *ctx, void *devmap,
+                                        __u32 nslots, __u32 *slot) {
   void *data = (void *)(long)ctx->data;
   void *data_end = (void *)(long)ctx->data_end;
   struct ethhdr *eth = data;
@@ -1933,16 +1955,17 @@ static __always_inline int fwl_route_l2(struct xdp_md *ctx,
     // What the record below changes is only the SECOND frame's chances:
     // the address goes into fwl_neigh_wanted, `fd` asks the kernel to
     // resolve it, and the client's own retransmit finds a neighbour. It
-    // is written ONLY for a next hop out of the interface the policy's
-    // redirect named — the same test `off_zone` makes one branch down —
-    // because that is the only case where resolving it would let this
-    // forward succeed, and because it is what bounds the set of
-    // addresses `fd` can be made to ARP for to the ones a policy in the
-    // packet path routes to. The management port is not in that set on
-    // any box: nothing redirects to it, so no XDP program names it.
+    // is written ONLY for a next hop out of one of the interfaces of the
+    // zone the policy's redirect named — the same test `off_zone` makes
+    // one branch down — because that is the only case where resolving
+    // it would let this forward succeed, and because it is what bounds
+    // the set of addresses `fd` can be made to ARP for to the ones a
+    // policy in the packet path routes to. The management port is not
+    // in that set on any box: nothing redirects to it, so no XDP
+    // program names it.
     if (rc == BPF_FIB_LKUP_RET_NO_NEIGH) {
       fwl_route_stat(FWL_ROUTE_STAT_NO_NEIGH);
-      if (fib.ifindex == zone_ifindex) {
+      if (fwl_zone_slot(devmap, nslots, fib.ifindex) >= 0) {
         fwl_want_neigh(fib.ifindex, fib.ipv4_dst);
       }
       return XDP_PASS;
@@ -1950,10 +1973,12 @@ static __always_inline int fwl_route_l2(struct xdp_md *ctx,
     return FWL_ROUTE_BRIDGE;
   }
 
-  if (fib.ifindex != zone_ifindex) {
+  int s = fwl_zone_slot(devmap, nslots, fib.ifindex);
+  if (s < 0) {
     fwl_route_stat(FWL_ROUTE_STAT_OFF_ZONE);
     return FWL_ROUTE_BRIDGE;
   }
+  *slot = (__u32)s;
 
   // Re-derive the packet pointers before touching the frame. The
   // verifier accepts the originals here (bpf_fib_lookup does not move
@@ -1986,21 +2011,68 @@ static __always_inline int fwl_route_l2(struct xdp_md *ctx,
 # One per redirect-destination zone: the devmap name has to be a
 # compile-time constant at the bpf_redirect_map() call site, so the
 # zone's redirect is a function of its own rather than an argument.
+#
+# A routed frame leaves through the slot the FIB chose. A bridged frame
+# has no FIB answer to say which of the zone's interfaces it belongs
+# on, and `{bridge_flags}` is what `_bridge_flags` decides for that.
 _ROUTE_ZONE_TEMPLATE = """\
 static __always_inline int fwl_redirect_{zone}(struct xdp_md *ctx) {{
+  // An empty slot 0 means nothing is known about this zone (no
+  // interface on this host, or the unpopulated devmap the .pkt corpus
+  // runs against): forward as the frame arrived, without asking the
+  // FIB, which is what a redirect did before routing existed.
   __u32 _rk = 0;
-  __u32 *_rif = bpf_map_lookup_elem(&fwl_devmap_{zone}, &_rk);
-  int _ra = _rif ? fwl_route_l2(ctx, *_rif) : FWL_ROUTE_BRIDGE;
-  if (_ra == FWL_ROUTE_BRIDGE) {{
-    fwl_route_stat(FWL_ROUTE_STAT_BRIDGED);
-  }} else if (_ra == XDP_REDIRECT) {{
+  __u32 _rs = 0;
+  int _ra = bpf_map_lookup_elem(&fwl_devmap_{zone}, &_rk)
+      ? fwl_route_l2(ctx, &fwl_devmap_{zone}, {nslots}, &_rs)
+      : FWL_ROUTE_BRIDGE;
+  if (_ra == XDP_REDIRECT) {{
     fwl_route_stat(FWL_ROUTE_STAT_ROUTED);
-  }} else {{
-    return _ra;
+    return bpf_redirect_map(&fwl_devmap_{zone}, _rs, 0);
   }}
-  return bpf_redirect_map(&fwl_devmap_{zone}, 0, 0);
+  if (_ra != FWL_ROUTE_BRIDGE) return _ra;
+  fwl_route_stat(FWL_ROUTE_STAT_BRIDGED);
+  return bpf_redirect_map(&fwl_devmap_{zone}, 0, {bridge_flags});
 }}
 """
+
+
+# A devmap holds at most this many interfaces, so a destination zone
+# may declare no more: the daemon cannot write the 65th into it, and
+# the compiler is the place to say so, naming the zone.
+# `_emit_devmaps` spells the 64 out literally rather than through this
+# name: `tests/system/hw/sweep_registry.py` (devmap-pinned-again) and
+# hone's mutations anchor on the declaration text, and
+# `test_zone_egress` checks the two agree.
+_DEVMAP_MAX_ENTRIES = 64
+
+
+def _bridge_flags(n_ifaces: int) -> str:
+  """The `bpf_redirect_map` flags for a BRIDGED frame into a zone.
+
+  A bridged frame is one the FIB did not route out this zone (no route,
+  forwarding off, IPv6, a VLAN tag, or a route out of some other zone),
+  so nothing says which of the zone's interfaces its destination is on.
+
+  One interface: there is no choice, and the frame goes to slot 0 —
+  including back out the interface it arrived on, which is the hairpin
+  v0.4 § 6.3 permits.
+
+  More than one: the frame is flooded to every interface of the zone
+  except the one it arrived on (`BPF_F_BROADCAST |
+  BPF_F_EXCLUDE_INGRESS`), which is what an Ethernet bridge does with a
+  frame whose destination it has not learned. Picking one port instead
+  is the defect this replaced: every bridged frame left through the
+  first declared interface, and the destinations behind the others
+  never saw it. Refusing the redirect at compile time is not available,
+  because whether a frame is bridged is the kernel FIB's answer for that
+  packet, not a property of the rule — the same rule routes an IPv4
+  frame and bridges a tagged one. The flood never leaves the zone the
+  policy named, and puts at most one copy on each of its links.
+  """
+  if n_ifaces <= 1:
+    return "0"
+  return "BPF_F_BROADCAST | BPF_F_EXCLUDE_INGRESS"
 
 
 # The record layout is `log_abi`'s, not the emitter's: its Python
@@ -3387,14 +3459,15 @@ def _redirect_return(zone: str) -> str:
   """C expression that forwards out the destination zone (v0.4 § 6.3).
 
   `fwl_redirect_<zone>` routes when this box's own routing table says
-  the destination is reachable through that zone — next-hop MAC from
-  `bpf_fib_lookup`, TTL decremented — and otherwise forwards the frame
-  with the Ethernet header it arrived with, which is all a redirect
-  ever did. Egress is still the zone's devmap (key 0 = the zone's
-  first/representative ifindex, populated by the daemon at load time);
-  for a multi-interface zone the switch chip's FDB picks the physical
-  port. Returns XDP_REDIRECT, or XDP_DROP/XDP_PASS when the route
-  lookup says the packet must not go out as it is.
+  the destination is reachable through one of that zone's interfaces —
+  next-hop MAC from `bpf_fib_lookup`, TTL decremented — and the frame
+  then leaves through the interface the FIB chose. Otherwise it is
+  forwarded with the Ethernet header it arrived with, which is all a
+  redirect ever did: out the zone's only interface, or, for a zone of
+  several, flooded to all of them but the one it arrived on (see
+  `_bridge_flags`). Nothing downstream picks a port: the devmap slot is
+  the physical egress. Returns XDP_REDIRECT, or XDP_DROP/XDP_PASS when
+  the route lookup says the packet must not go out as it is.
   """
   return f"fwl_redirect_{zone}(ctx)"
 
@@ -4288,8 +4361,10 @@ def _emit_devmaps(zones: list[str], pinned: bool) -> str:
   """Emit one BPF_MAP_TYPE_DEVMAP per redirect-destination zone.
 
   The daemon populates each devmap at load time with the destination
-  zone's interface ifindex(es). The BPF program calls
-  bpf_redirect_map(&fwl_devmap_<zone>, 0, 0) (v0.4 § 6.3).
+  zone's interface ifindexes, in slots 0..n-1. `fwl_redirect_<zone>`
+  redirects a routed frame to the slot whose ifindex the FIB chose, and
+  a bridged one to slot 0 (one interface) or to every slot but the
+  ingress (several) — v0.4 § 6.3.
 
   A devmap is NEVER pinned, in a bundle or out of one — `_MAP_KINDS`
   classifies it PRIVATE for that reason and `_check_map_scopes`
@@ -4319,18 +4394,52 @@ struct {{
   return "\n".join(blocks)
 
 
-def _emit_route_helpers(zones: list[str]) -> str:
+def _emit_route_helpers(
+  zones: list[str], iface_counts: dict[str, int] | None = None,
+) -> str:
   """The routing helpers, plus one redirect function per destination.
 
   Emitted only when the object can redirect somewhere. Must follow the
   devmap declarations (each function names its own map) and precede any
   `static __noinline` helper body, since a helper may redirect too.
+
+  `iface_counts` maps a zone to the number of interfaces it declares:
+  how many devmap slots a route's egress is matched against, and
+  whether a bridged frame has one interface to go to or several
+  (`_bridge_flags`). A zone it does not name counts as one interface.
   """
   if not zones:
     return ""
+  counts = iface_counts or {}
   return _ROUTE_HELPERS + "\n" + "\n".join(
-    _ROUTE_ZONE_TEMPLATE.format(zone=z) for z in zones
+    _ROUTE_ZONE_TEMPLATE.format(
+      zone=z, nslots=max(1, counts.get(z, 1)),
+      bridge_flags=_bridge_flags(counts.get(z, 1)),
+    )
+    for z in zones
   )
+
+
+def zone_iface_counts(zones: list[ast.ZoneDecl]) -> dict[str, int]:
+  """Map each declared zone to its interface count, refusing > 64.
+
+  A devmap has `_DEVMAP_MAX_ENTRIES` slots. A destination zone with
+  more interfaces than that cannot be written into one, and its excess
+  interfaces would never receive a frame — so it is a compile error.
+  Checked for every declared zone rather than only for redirect
+  destinations: the declaration is the thing that is wrong.
+  """
+  counts: dict[str, int] = {}
+  for z in zones:
+    if len(z.interfaces) > _DEVMAP_MAX_ENTRIES:
+      raise _codegen_error(
+        f"zone {z.name!r} declares {len(z.interfaces)} interfaces and "
+        f"a zone may have at most {_DEVMAP_MAX_ENTRIES}: a redirect "
+        f"into it goes through a devmap of that many slots, and the "
+        f"interfaces past the last slot would never receive a frame."
+      )
+    counts[z.name] = len(z.interfaces)
+  return counts
 
 
 def _walk_calls_in_stmts(stmts):
@@ -4459,6 +4568,7 @@ def emit(program: ast.Program, *, split: bool | None = None) -> str:
   return _emit_zone_source(
     program.programs[0], pinned_shared=False, helpers=program.helpers,
     split=split, tables=table_decls_by_name(program),
+    iface_counts=zone_iface_counts(program.zones),
   )
 
 
@@ -4467,6 +4577,7 @@ def _emit_zone_source(
   helpers: list[ast.FunctionDef] | None = None,
   split: bool | None = None,
   tables: dict[str, ast.TableDecl] | None = None,
+  iface_counts: dict[str, int] | None = None,
 ) -> str:
   """Emit one zone's complete BPF C source.
 
@@ -4496,6 +4607,9 @@ def _emit_zone_source(
   (TABLES.md). They are a property of the unit rather than of a zone
   — a table is named once and every zone means the same set — so they
   arrive here from the caller rather than off `zp`.
+
+  `iface_counts` is `zone_iface_counts(program.zones)`: how many
+  interfaces each redirect destination declares (`_emit_route_helpers`).
 
   Tier 1: prelude + per-rule blocks + final return.
   Tier 2: prelude + locals declaration + statement-by-statement body.
@@ -4603,7 +4717,7 @@ def _emit_zone_source(
       if z not in redirect_zones:
         redirect_zones.append(z)
   devmaps = _emit_devmaps(redirect_zones, pinned_shared)
-  route_helpers = _emit_route_helpers(redirect_zones)
+  route_helpers = _emit_route_helpers(redirect_zones, iface_counts)
 
   # Phase 5 NAT. Emit the maps + helpers when this program uses NAT, or
   # when forced (a bundle where some other zone does — so return traffic
@@ -5046,6 +5160,7 @@ def emit_bundle(program: ast.Program) -> dict[str, str]:
     files[f"{zp.zone_name}.bpf.c"] = _emit_zone_source(
       zp, pinned_shared=True, force_nat=bundle_nat,
       helpers=program.helpers, tables=table_decls_by_name(program),
+      iface_counts=zone_iface_counts(program.zones),
     )
   # The egress tracker is part of the bundle's map graph, not an extra
   # beside it: it declares the same pinned `conntrack`. Emitting it here

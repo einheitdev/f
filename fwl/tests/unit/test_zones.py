@@ -476,12 +476,16 @@ class TestNextHopQueue:
     # the set its datapath tried to forward to THROUGH THE ZONE THE
     # POLICY NAMED — the same test `off_zone` makes one branch down. It
     # is what keeps the management port out of it: nothing redirects to
-    # it, so no XDP program names it, so no row can name it.
+    # it, so no XDP program names it, so no row can name it. "The zone"
+    # is any of its interfaces, matched against every devmap slot — not
+    # slot 0 alone, which was the multi-interface-zone defect.
     c = _emit(WL + "@xdp(lan)\nmasquerade\nredirect to wan\n")
     guarded = re.search(
-      r"if \(fib\.ifindex == zone_ifindex\) \{\s*"
+      r"if \(fwl_zone_slot\(devmap, nslots, fib\.ifindex\) >= 0\) \{\s*"
       r"fwl_want_neigh\(", c)
     assert guarded, "the record must be gated on the policy's own zone"
+    # And `devmap` there is the zone the policy redirected to.
+    assert "fwl_route_l2(ctx, &fwl_devmap_wan, 1, &_rs)" in c
 
   def test_a_policy_that_cannot_redirect_carries_neither(self):
     # Vacuity: the map is emitted with the routing helpers, and a
