@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -31,10 +32,17 @@ class Parser {
  public:
   auto Run(const YAML::Node& doc) -> SystemConfig {
     SystemConfig cfg;
-    RequireMapKeys(doc, {"hostname", "timezone", "zones",
-                         "interfaces", "services", "routes",
+    RequireMapKeys(doc, {"addressing", "hostname", "timezone",
+                         "zones", "interfaces", "services", "routes",
                          "logging"},
                    "top level");
+    // First: every interface inherits it unless it says otherwise.
+    if (auto a = doc["addressing"]; a) {
+      cfg.addressing_stated = true;
+      if (auto parsed = ParseAddressing(a, "top level")) {
+        cfg.addressing = *parsed;
+      }
+    }
     ParseHostname(doc["hostname"], &cfg);
     ParseTimezone(doc["timezone"], &cfg);
     ParseZones(doc["zones"], &cfg);
@@ -91,6 +99,25 @@ class Parser {
     return n[key].as<std::string>("");
   }
 
+  /// `f` or `external`. Anything else is refused by name rather than
+  /// read as either one: guessing wrong in one direction takes over a
+  /// host's network, and in the other leaves an appliance's ports
+  /// with no address.
+  auto ParseAddressing(const YAML::Node& n, const std::string& where)
+      -> std::optional<Addressing> {
+    auto v = n.IsScalar() ? n.as<std::string>("") : std::string();
+    if (v == "f") return Addressing::kOwned;
+    if (v == "external") return Addressing::kExternal;
+    Err("SC080", SpanOf(n),
+        std::format("{}: addressing '{}' is neither 'f' nor "
+                    "'external'",
+                    where, v),
+        "`addressing: external` leaves addresses, MTU and routes to "
+        "the host's own network configuration; `addressing: f` has "
+        "f generate them");
+    return std::nullopt;
+  }
+
   auto ParseZones(const YAML::Node& n, SystemConfig* cfg) -> void {
     if (!n) return;
     if (!n.IsMap()) {
@@ -143,6 +170,7 @@ class Parser {
       Interface iface;
       iface.name = kv.first.as<std::string>("");
       iface.span = SpanOf(kv.first);
+      iface.addressing = cfg->addressing;
       const auto& body = kv.second;
       if (!body || !body.IsMap()) {
         Err("SC102", SpanOf(body ? body : kv.first),
@@ -153,8 +181,15 @@ class Parser {
       }
       RequireMapKeys(body,
                      {"mac", "path", "address", "address6",
-                      "gateway", "zone", "vlan", "parent"},
+                      "gateway", "zone", "vlan", "parent",
+                      "addressing"},
                      std::format("interface '{}'", iface.name));
+      if (auto a = body["addressing"]; a) {
+        if (auto parsed = ParseAddressing(
+                a, std::format("interface '{}'", iface.name))) {
+          iface.addressing = *parsed;
+        }
+      }
 
       auto mac = Str(body, "mac");
       auto path = Str(body, "path");

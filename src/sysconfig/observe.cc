@@ -226,6 +226,21 @@ auto DevicePathFromLink(const std::string& link) -> std::string {
   auto slash = head.rfind('/');
   if (slash == std::string::npos) return "";
   auto leaf = head.substr(slash + 1);
+  // virtio-net hangs its netdev off a `virtioN` bus device under the
+  // PCI function, and udev's path_id skips that hop: the port's
+  // `Path=` is the PCI address above it. Every KVM cloud VM is shaped
+  // like this, so declining here made a path-pinned port on one read
+  // as unknown.
+  constexpr std::string_view kVirtio = "virtio";
+  if (leaf.starts_with(kVirtio) && leaf.size() > kVirtio.size() &&
+      std::all_of(leaf.begin() + kVirtio.size(), leaf.end(), [](char c) {
+        return std::isdigit(static_cast<unsigned char>(c)) != 0;
+      })) {
+    head = head.substr(0, slash);
+    slash = head.rfind('/');
+    if (slash == std::string::npos) return "";
+    leaf = head.substr(slash + 1);
+  }
   // A PCI bus address is "dddd:bb:dd.f"; anything else we decline to
   // convert rather than guess at.
   if (leaf.size() != 12 || leaf[4] != ':' || leaf[7] != ':' ||
@@ -326,6 +341,22 @@ auto MatchInterfaces(const SystemConfig& cfg, const PortTable& table)
       r.detail = table.detail.empty()
                      ? "the port table could not be read"
                      : table.detail;
+      out.push_back(std::move(r));
+      continue;
+    }
+    if (i.match.value.empty() &&
+        i.addressing == Addressing::kExternal) {
+      // The host named it, so the name is the thing to look for.
+      if (table.FindByName(i.name) != nullptr) {
+        r.presence = PortPresence::kPresentNamed;
+      } else {
+        r.presence = PortPresence::kAbsent;
+        r.detail = std::format(
+            "no port on this box is called {}; its addressing is "
+            "external, so the name must be the one the host already "
+            "uses (`ip -br link`)",
+            i.name);
+      }
       out.push_back(std::move(r));
       continue;
     }

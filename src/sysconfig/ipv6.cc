@@ -65,7 +65,7 @@ auto Ipv6AvailabilityName(Ipv6Availability a) -> std::string {
     case Ipv6Availability::kObserved:
       return "observed";
     case Ipv6Availability::kNoInterfaces:
-      return "no interfaces are declared";
+      return "no interface whose addressing f owns is declared";
     case Ipv6Availability::kCountersUnreadable:
       break;
   }
@@ -75,9 +75,14 @@ auto Ipv6AvailabilityName(Ipv6Availability a) -> std::string {
 auto PlanIpv6(const SystemConfig& cfg) -> Ipv6Plan {
   Ipv6Plan plan;
   plan.forwarding = cfg.AnyZoneWantsIpv6();
+  plan.host_wide_defaults = !cfg.AnyExternal();
 
   for (const auto& iface : cfg.interfaces) {
     if (iface.name.empty()) continue;
+    // An external port takes its v6 the way the host decided -- on a
+    // cloud VM that is a router advertisement -- and accept_ra=0 here
+    // would remove the address the host is using.
+    if (iface.addressing == Addressing::kExternal) continue;
     Ipv6InterfaceIntent intent;
     intent.interface = iface.name;
     intent.zone = iface.zone;
@@ -122,10 +127,19 @@ auto PlanIpv6(const SystemConfig& cfg) -> Ipv6Plan {
   }
   // An interface nobody declared still exists, and the default the
   // distribution ships is "autoconfigure from whatever you hear".
-  o << "net.ipv6.conf.default.accept_ra = 0\n";
-  o << "net.ipv6.conf.default.autoconf = 0\n";
-  o << "net.ipv6.conf.all.accept_ra = 0\n";
-  o << "net.ipv6.conf.all.autoconf = 0\n";
+  if (plan.host_wide_defaults) {
+    o << "net.ipv6.conf.default.accept_ra = 0\n";
+    o << "net.ipv6.conf.default.autoconf = 0\n";
+    o << "net.ipv6.conf.all.accept_ra = 0\n";
+    o << "net.ipv6.conf.all.autoconf = 0\n";
+  } else {
+    // Not on a host that addresses ports itself. `default` is what
+    // the host's next interface inherits, and that interface is the
+    // host's: refusing its RAs here is taking over its addressing
+    // by the back door.
+    o << "# some ports are externally addressed, so the host's\n";
+    o << "# defaults for v6 autoconfiguration are left as they are\n";
+  }
   o << "\n";
 
   o << "# --- per interface "
@@ -156,7 +170,7 @@ auto PlanIpv6(const SystemConfig& cfg) -> Ipv6Plan {
     o << "\n";
   }
   if (plan.interfaces.empty()) {
-    o << "# (no interfaces are declared)\n";
+    o << "# (no interface whose addressing f owns is declared)\n";
   }
 
   plan.sysctl_content = WrapWithDigest(o.str());
@@ -308,8 +322,10 @@ auto ApplyIpv6(const SystemConfig& cfg, const Ipv6Options& opts)
   };
 
   poke("net.ipv6.conf.all.forwarding", plan.forwarding ? "1" : "0");
-  poke("net.ipv6.conf.default.accept_ra", "0");
-  poke("net.ipv6.conf.default.autoconf", "0");
+  if (plan.host_wide_defaults) {
+    poke("net.ipv6.conf.default.accept_ra", "0");
+    poke("net.ipv6.conf.default.autoconf", "0");
+  }
   for (const auto& i : plan.interfaces) {
     poke(std::format("net.ipv6.conf.{}.accept_ra", i.interface), "0");
     poke(std::format("net.ipv6.conf.{}.autoconf", i.interface), "0");

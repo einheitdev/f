@@ -205,6 +205,15 @@ auto RenderNetwork(const Interface& iface, Ipv6Stance stance,
 
   o << "ConfigureWithoutCarrier=yes\n";
   o << extra_network;
+  if (iface.mode == AddressMode::kDhcpClient) {
+    // Stated rather than left to the systemd version's default. A
+    // cloud network's MTU (1460 on GCP, 9001 on parts of AWS) arrives
+    // as DHCP option 26 and nowhere else; ignoring it leaves the port
+    // at 1500, and every flow whose packets are larger than the path
+    // stalls after the handshake.
+    o << "\n[DHCPv4]\n";
+    o << "UseMTU=yes\n";
+  }
   o << "\n[Link]\n";
   o << "RequiredForOnline=no\n";
   return o.str();
@@ -227,6 +236,12 @@ auto PlanNetworkd(const SystemConfig& cfg,
   std::vector<NetworkdUnit> units;
   for (const auto& iface : cfg.interfaces) {
     if (iface.name.empty()) continue;
+    // Nothing at all, not even the "unconfigured" .network that an
+    // address-less f port gets. That file is not neutral: it matches
+    // the port by name ahead of netplan's `10-netplan-*`, and an empty
+    // [Network] section is an instruction to hold no address, take no
+    // RA and ignore the DHCP-supplied MTU.
+    if (iface.addressing == Addressing::kExternal) continue;
     if (iface.vlan != 0) {
       // A .netdev, never a .link: there is no hardware to match, and
       // a .link naming a device udev will not see is the stale-unit
@@ -365,6 +380,9 @@ auto ApplyNetworkd(const SystemConfig& cfg,
     if (planned.count(claim.path) != 0) continue;
     if (claim.mac.empty()) continue;
     for (const auto& iface : cfg.interfaces) {
+      // The host names an external port, through whatever `.link` it
+      // likes; f writes none for it, so there is nothing to clash.
+      if (iface.addressing == Addressing::kExternal) continue;
       if (iface.match.kind != MatchKind::kMac) continue;
       if (Lower(iface.match.value) != claim.mac) continue;
       if (claim.name == iface.name) continue;
