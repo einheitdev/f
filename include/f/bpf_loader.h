@@ -7,7 +7,9 @@
 #include <array>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -524,6 +526,34 @@ using GeoipTries =
 /// zone, from that zone's own `redirects_to`, because two of them need
 /// not name the same uplink.
 auto FirstZoneIpv4(const std::vector<std::string>& ifaces) -> uint32_t;
+
+/// One devmap slot `FillDevmap` could not write.
+struct DevmapWriteFailure {
+  uint32_t slot = 0;
+  int ifindex = 0;
+  /// The positive errno the write returned.
+  int error = 0;
+};
+
+/// Writes one devmap slot; returns 0 or a negative errno, as
+/// bpf_map_update_elem does.
+using DevmapWrite = std::function<int(uint32_t slot, uint32_t ifindex)>;
+
+/// Fill a redirect destination's devmap: slot i <- `ifindexes[i]`.
+///
+/// The daemon's half of the redirect contract (FWL_V04_SPEC.md § 6.3).
+/// The datapath matches the FIB's egress ifindex against the value in
+/// every slot the zone declares and redirects to the slot that holds
+/// it, and treats an empty slot 0 as "nothing known about this zone".
+/// So the slots must be dense from 0; their ORDER carries no meaning.
+///
+/// Stops at, and returns, the first write that fails. A slot left
+/// unwritten is an interface that no routed frame can ever leave
+/// through, so the caller refuses the load rather than logging it.
+/// `write` is bpf_map_update_elem on the devmap in production, and is
+/// injected so the contract is testable without a map.
+auto FillDevmap(const std::vector<int>& ifindexes, const DevmapWrite& write)
+    -> std::optional<DevmapWriteFailure>;
 
 /// Parse `<bundle_dir>/geoip.json` (written by `fwl compile --bundle
 /// --geoip`). Returns an empty map when the file is absent — a bundle
