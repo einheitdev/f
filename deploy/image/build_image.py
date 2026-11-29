@@ -258,6 +258,22 @@ def check_binaries_load(rootfs, manifest):
     if missing:
       unresolved[item.dest] = missing
   return unresolved
+# Read by deploy/firstboot/firstboot.py (APPLIANCE_MARKER). It is the
+# difference between an appliance, whose network f owns, and a host the
+# `.deb` was installed on, whose network is the host's: firstboot
+# chooses `addressing: f` only where this file exists. The `.deb` does
+# not ship it, so it cannot arrive by accident.
+APPLIANCE_MARKER = "usr/share/f/appliance-image"
+def mark_appliance(rootfs, when=None):
+  """Mark `rootfs` as the f appliance image, and return the marker."""
+  marker = Path(rootfs) / APPLIANCE_MARKER
+  marker.parent.mkdir(parents=True, exist_ok=True)
+  stamp = (when or datetime.datetime.now()).isoformat(timespec="seconds")
+  marker.write_text(
+    f"f appliance image, built {stamp}.\n"
+    "firstboot gives this box `addressing: f`: f owns its network.\n",
+    encoding="utf-8")
+  return marker
 def create_operator(rootfs, shell):
   """Give the box its operator account, with the CLI as its shell."""
   script = (
@@ -318,6 +334,7 @@ def build(build_dir, out_dir, suite, arch, skip_bootstrap=False,
         f"  {a.item.id:<20} {a.detail}" for a in refused))
 
   enable_units(rootfs, ["systemd-networkd", "f-firstboot", "ssh"])
+  mark_appliance(rootfs)
   mask_units(rootfs, SUPERSEDED_UNITS)
   create_operator(rootfs, manifest.prefix + "/bin/einheit-f")
 

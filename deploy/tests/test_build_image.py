@@ -178,3 +178,12 @@ def test_an_unreachable_mirror_stops_the_build_rather_than_hanging(
   assert "http://example/debian" in message
   assert "--mirror" in message
   assert "hang" in message
+def test_the_image_is_marked_as_the_appliance(tmp_path):
+  """firstboot owns the network only where this marker is."""
+  sys.path.insert(0, str(Path(__file__).resolve().parent.parent
+                         / "firstboot"))
+  import firstboot  # noqa: E402
+  marker = build_image.mark_appliance(tmp_path)
+  assert marker.exists()
+  assert "/" + str(marker.relative_to(tmp_path)) == (
+    firstboot.APPLIANCE_MARKER)

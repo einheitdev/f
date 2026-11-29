@@ -83,13 +83,17 @@ class FakeRunner:
             if c[:3] == ["systemctl", "enable", "--now"]]
 def make_box(tmp_path, ports=(("enp1s0", "52:54:00:aa:bb:01", True),
                               ("enp2s0", "52:54:00:aa:bb:02", False)),
-             install_ok=True):
+             install_ok=True, appliance=True):
   """Build a fake appliance root ready to be provisioned.
 
   Args:
     tmp_path: pytest temporary directory.
     ports: (name, mac, carrier) triples to present as hardware.
     install_ok: Whether f-install reports a complete install.
+    appliance: Lay down the image builder's marker, making this the
+      f appliance image rather than a host the `.deb` was installed
+      on. The tests in this file are about the appliance unless they
+      say otherwise.
 
   Returns:
     The root path.
@@ -101,6 +105,8 @@ def make_box(tmp_path, ports=(("enp1s0", "52:54:00:aa:bb:01", True),
   (root / "usr/share/f").mkdir(parents=True, exist_ok=True)
   (root / "usr/share/f/fd.yaml").write_text(
     "socket: ipc:///run/f/control.sock\n")
+  if appliance:
+    (root / "usr/share/f/appliance-image").write_text("test image\n")
 
   items = [{"id": "fd", "requirement": "required", "state": "present",
             "dest": "/usr/bin/fd", "needed_by": "fd.service"}]

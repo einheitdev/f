@@ -9,9 +9,14 @@ assumption that both of those stay true.
 
 What it produces:
 
-  * `/etc/f/system.yaml` — zones, and interfaces pinned to the MAC
-    they were found on, so a name means the same port after every
-    reboot and after every udev reordering.
+  * `/etc/f/system.yaml` — zones, and who owns each port's
+    addressing. On the f appliance image f does, and each name is
+    pinned to the bus path it was found on (or its MAC, where no path
+    is known), so a name means the same port after every reboot and
+    after every udev reordering. Anywhere else — the `.deb` on a host
+    that already has a network — the host does: `addressing:
+    external`, the ports keep the names the host gave them, and f
+    writes nothing for them. See `decide_addressing`.
   * the derived artifacts — networkd `.link`/`.network` units, the
     forwarding sysctl, the IPv6 stance, and the dnsmasq/chrony configs
     for whatever services the model binds — via `f-sysconf apply`.
@@ -23,6 +28,12 @@ What it produces:
 The starting policy is `default drop`. The v0.1 provisioner wrote
 `default allow`, which is a box that passes everything while every
 counter and every dashboard says the firewall is up.
+
+Where the provisioning document comes from, in order: `--provision
+PATH` (or `-` for stdin), `--cloud-init` (the instance's user-data),
+or, with neither, whichever of `/boot/f-provision.yaml` and a
+`#f-provision` user-data part exists. Two found is a refusal, not a
+choice. See `locate_provisioning`.
 
 Three rules this file is built on:
 
@@ -41,7 +52,10 @@ Three rules this file is built on:
 import argparse
 import dataclasses
 import datetime
+import email
+import email.policy
 import enum
+import gzip
 import json
 import os
 import shutil
@@ -61,6 +75,22 @@ SUPERSEDED_KEYS = {
   "dns": "use `system.services.dns`, which binds to a zone",
 }
 DEFAULT_MANAGEMENT_PORTS = [22, 443]
+# The first line that marks a provisioning document, in a file, on
+# stdin, or as one part of cloud-init user-data. cloud-init skips a
+# part it has no handler for, so the same user-data can carry a
+# `#cloud-config` part for the host and this one for f.
+PROVISION_HEADER = "#f-provision"
+# The MIME type a multipart user-data part may declare instead of
+# starting with the header.
+PROVISION_MIME = "text/x-f-provision"
+# Where cloud-init keeps the instance's raw user-data.
+CLOUD_INIT_USER_DATA = "/var/lib/cloud/instance/user-data.txt"
+# Laid down by `deploy/image/build_image.py` and by nothing else. Its
+# presence is what makes a box an appliance whose network f owns; see
+# `decide_addressing`.
+APPLIANCE_MARKER = "/usr/share/f/appliance-image"
+ADDRESSING_VALUES = ("f", "external")
+MATCH_VALUES = ("path", "mac")
 class Outcome(enum.Enum):
   """What one provisioning step did.
 
@@ -94,18 +124,30 @@ class Firstboot:
   """
 
   def __init__(self, root="/", provision_file=None, run=None,
-               sysfs_net=None, now=None, env=None, force=False):
+               sysfs_net=None, now=None, env=None, force=False,
+               source=None, stdin=None, non_interactive=False,
+               addressing=None, match=None):
     """Build a provisioner.
 
     Args:
       root: Filesystem root to write into. "/" is a real box.
-      provision_file: Where the operator's provisioning data is.
+      provision_file: Where `/boot/f-provision.yaml` is looked for
+        when no source is named.
       run: subprocess.run-compatible callable.
       sysfs_net: The kernel's network device directory.
       now: Callable returning the current time, for reproducible
         bundle names in tests.
       env: The process environment, read for SSH_CONNECTION.
       force: Provision anyway over a remote session.
+      source: The provisioning source the caller named, which must
+        then exist: ("file", path), ("stdin", None) or
+        ("cloud-init", path or None). None searches the default
+        places and accepts finding nothing.
+      stdin: Text stream read for ("stdin", None).
+      non_interactive: No operator is at a terminal. The session
+        check is skipped; everything else fails exactly as closed.
+      addressing: "f" or "external", overriding the default.
+      match: "path" or "mac": how an f-owned port is pinned.
     """
     self.env = os.environ if env is None else env
     self.force = force
@@ -114,6 +156,20 @@ class Firstboot:
     self.now = now or datetime.datetime.now
     self.provision_file = Path(
       provision_file or self._at("/boot/f-provision.yaml"))
+    self.source = source
+    self.stdin = sys.stdin if stdin is None else stdin
+    self.non_interactive = non_interactive
+    self.addressing_flag = addressing
+    self.match = match or "path"
+    self.user_data = self._at(CLOUD_INIT_USER_DATA)
+    self.appliance_marker = self._at(APPLIANCE_MARKER)
+    self.udev_data = self._at("/run/udev/data")
+    # Where the document came from, for relative `policy.source` and
+    # for the provenance header. None when it did not come from a
+    # file a relative path can be resolved against.
+    self.provision_origin = None
+    self.provision_dir = None
+    self.addressing = None
     self.sysfs_net = Path(sysfs_net or self._at("/sys/class/net"))
     self.etc_f = self._at("/etc/f")
     self.system_yaml = self.etc_f / "system.yaml"
@@ -239,10 +295,29 @@ class Firstboot:
     came back on a different address off a DHCP server that happened
     to exist; on a bench with no DHCP it would have needed a console.
     """
+    if self.non_interactive:
+      # A provisioning system ran this — cloud-init, a config
+      # management run, an image pipeline. It may well be over SSH (an
+      # agent's SSH_CONNECTION is in its environment), but there is no
+      # operator at that terminal whose session is the thing at risk,
+      # and refusing would only make the run that cloud images depend
+      # on impossible. Whoever passed the flag owns that decision.
+      return self.record(
+        "session", Outcome.DONE,
+        "non-interactive; the session check is for an operator at a "
+        "terminal")
     remote = self.env.get("SSH_CONNECTION") or self.env.get("SSH_TTY")
     if not remote:
       return self.record("session", Outcome.DONE,
                          "local console; nothing to cut")
+    if not self._owned_ports():
+      # The refusal below exists because f assigns ports addresses. On
+      # a host whose addressing is external it assigns none, so the
+      # SSH session this runs in has nothing to lose.
+      return self.record(
+        "session", Outcome.DONE,
+        "over SSH, but addressing is external: no port's address "
+        "changes, so there is no session to cut")
     if not self.force:
       return self.record(
         "session", Outcome.FAILED,
@@ -259,20 +334,149 @@ class Firstboot:
       "If the address of the port you are connected on changes, this "
       "session ends and nothing puts it back.")
 
+  def locate_provisioning(self):
+    """Find the provisioning document's text, and say where it was.
+
+    A source the caller NAMED must produce a document; finding nothing
+    there is a failure, because a cloud-init run that lost its part
+    would otherwise come up in the default shape and look provisioned.
+    With no source named, the default places are searched and finding
+    nothing is the ordinary "no provisioning" case. Finding a document
+    in BOTH default places is refused: nothing says which was meant.
+
+    Returns:
+      (text, origin, step): `text` is None when there is no document;
+      `step` is a FAILED Step when the search itself must stop the
+      run, else None.
+    """
+    def fail(detail, hint=""):
+      return None, None, self.record("read provisioning", Outcome.FAILED,
+                                     detail, hint)
+
+    kind, where = self.source or (None, None)
+    if kind == "stdin":
+      text = self.stdin.read()
+      if not text.strip():
+        return fail("--provision - was given and stdin was empty")
+      return text, "stdin", None
+    if kind == "file":
+      path = Path(where)
+      if not path.exists():
+        return fail(f"--provision names {path}, and it does not exist")
+      self.provision_dir = path.parent
+      return self._read_file(path, fail)
+    if kind == "cloud-init":
+      path = Path(where) if where else self.user_data
+      if not path.exists():
+        return fail(f"--cloud-init was given and there is no {path}",
+                    "Is cloud-init on this host, and has it run? "
+                    "`cloud-init status` says.")
+      text, err = self._user_data_part(path)
+      if err:
+        return fail(err)
+      if text is None:
+        return fail(
+          f"{path} holds no `{PROVISION_HEADER}` document",
+          f"Start the user-data (or one MIME part of it) with a "
+          f"`{PROVISION_HEADER}` line, or give the part the type "
+          f"{PROVISION_MIME}.")
+      return text, f"cloud-init user-data ({path})", None
+
+    found = []
+    if self.provision_file.exists():
+      found.append(("file", self.provision_file))
+    if self.user_data.exists():
+      text, err = self._user_data_part(self.user_data)
+      if err:
+        return fail(err)
+      if text is not None:
+        found.append(("cloud-init", text))
+    if len(found) > 1:
+      return fail(
+        f"two provisioning documents: {self.provision_file} and a "
+        f"`{PROVISION_HEADER}` part in {self.user_data}",
+        "Nothing says which one is meant, so neither is used. Remove "
+        "one, or name the one to use with --provision or "
+        "--cloud-init.")
+    if not found:
+      return None, None, None
+    kind, value = found[0]
+    if kind == "file":
+      self.provision_dir = value.parent
+      return self._read_file(value, fail)
+    return value, f"cloud-init user-data ({self.user_data})", None
+
+  @staticmethod
+  def _read_file(path, fail):
+    """(text, origin, None) for a readable file, else fail()'s result."""
+    try:
+      return path.read_text(encoding="utf-8"), str(path), None
+    except OSError as exc:
+      return fail(f"{path}: {exc}")
+
+  def _user_data_part(self, path):
+    """The `#f-provision` document inside cloud-init user-data.
+
+    Accepts the whole user-data being the document, or one part of a
+    MIME multipart user-data that starts with the header or declares
+    PROVISION_MIME. Gzipped user-data is unpacked first, as cloud-init
+    does.
+
+    Returns:
+      (text, error): text is None when there is no such document;
+      error is a sentence when the user-data could not be read, or
+      holds more than one.
+    """
+    try:
+      raw = path.read_bytes()
+    except OSError as exc:
+      return None, f"{path}: {exc}"
+    if raw[:2] == b"\x1f\x8b":
+      try:
+        raw = gzip.decompress(raw)
+      except OSError as exc:
+        return None, f"{path} is gzipped and does not unpack: {exc}"
+    text = raw.decode("utf-8", errors="replace")
+    if _is_provision_document(text):
+      return text, None
+    head = text.lstrip()[:200].lower()
+    if not (head.startswith("content-type:") or
+            head.startswith("mime-version:")):
+      return None, None
+    message = email.message_from_string(text, policy=email.policy.default)
+    parts = []
+    for part in message.walk():
+      if part.is_multipart():
+        continue
+      body = part.get_content()
+      if isinstance(body, bytes):
+        body = body.decode("utf-8", errors="replace")
+      if (part.get_content_type() == PROVISION_MIME or
+          _is_provision_document(body)):
+        parts.append(body)
+    if len(parts) > 1:
+      return None, (f"{path} holds {len(parts)} `{PROVISION_HEADER}` "
+                    f"parts; nothing says which one is meant")
+    return (parts[0] if parts else None), None
+
   def read_provisioning(self):
-    """Load /boot/f-provision.yaml, refusing superseded keys."""
-    if not self.provision_file.exists():
+    """Load the provisioning document, refusing superseded keys."""
+    text, origin, step = self.locate_provisioning()
+    if step is not None:
+      return step
+    if text is None:
       return self.record(
         "read provisioning", Outcome.SKIPPED,
-        f"no {self.provision_file}",
+        f"no {self.provision_file} and no `{PROVISION_HEADER}` "
+        f"user-data",
         "The box will be given the safe default shape: every port in "
-        "one zone, DHCP, and a policy that drops what it is not "
-        "asked for.")
+        "one zone, and a policy that drops what it is not asked for.")
+    self.provision_origin = origin
     try:
-      with open(self.provision_file, "r", encoding="utf-8") as handle:
-        doc = yaml.safe_load(handle) or {}
-    except (OSError, yaml.YAMLError) as exc:
-      return self.record("read provisioning", Outcome.FAILED, str(exc))
+      doc = yaml.safe_load(text) or {}
+    except yaml.YAMLError as exc:
+      return self.record("read provisioning", Outcome.FAILED,
+                         f"{origin}: {exc}")
     if not isinstance(doc, dict):
       return self.record("read provisioning", Outcome.FAILED,
                          "the provisioning file is not a mapping")
@@ -289,7 +493,101 @@ class Firstboot:
         "the current shape.")
     self.provision = doc
     return self.record("read provisioning", Outcome.DONE,
-                       f"read {self.provision_file}")
+                       f"read {origin}")
+
+  def decide_addressing(self):
+    """Decide who owns the ports' addressing, before anything is written.
+
+    The rule, in order:
+
+      1. `--addressing`, if given.
+      2. The provisioning document's `system.addressing`, if it has a
+         `system:` block that states one.
+      3. `f` on the f appliance image (APPLIANCE_MARKER exists: the
+         image builder lays it down, and the `.deb` does not ship it).
+      4. `external` everywhere else.
+
+    The choice is then written INTO system.yaml, whichever rule made
+    it, so the document never depends on the parser's own default —
+    which is `f`, for every appliance written before this key existed.
+
+    A `--addressing` that contradicts the document's own statement is
+    refused: two answers to "may f rewrite this host's network" is not
+    something to pick between.
+    """
+    supplied = (self.provision.get("system") or {})
+    if not isinstance(supplied, dict):
+      supplied = {}
+    stated = supplied.get("addressing")
+    if self.system_yaml.exists():
+      try:
+        existing = yaml.safe_load(
+          self.system_yaml.read_text(encoding="utf-8")) or {}
+      except yaml.YAMLError:
+        existing = {}
+      stated = (existing or {}).get("addressing", "f")
+      supplied = existing
+    for value, where in ((self.addressing_flag, "--addressing"),
+                         (stated, "system.addressing")):
+      if value is not None and value not in ADDRESSING_VALUES:
+        return self.record(
+          "addressing", Outcome.FAILED,
+          f"{where} is '{value}', not 'f' or 'external'")
+    if (self.addressing_flag is not None and stated is not None and
+        self.addressing_flag != stated):
+      return self.record(
+        "addressing", Outcome.FAILED,
+        f"--addressing {self.addressing_flag} contradicts "
+        f"system.addressing: {stated} in the provisioning document",
+        "Nothing was written. Drop one of them.")
+    if self.addressing_flag is not None:
+      self.addressing, why = self.addressing_flag, "--addressing"
+    elif stated is not None:
+      self.addressing, why = stated, "the provisioning document"
+    elif self.appliance_marker.exists():
+      self.addressing, why = "f", (
+        f"this is the f appliance image ({self.appliance_marker})")
+    else:
+      self.addressing, why = "external", (
+        f"this is not the f appliance image (no "
+        f"{self.appliance_marker}), so the host's network is the "
+        f"host's")
+    if self.addressing == "external":
+      detail = (f"external, because {why}: f will write no networkd "
+                f"unit and rename, address or reload nothing")
+    else:
+      detail = (f"f, because {why}: f generates each port's networkd "
+                f"units and owns its address")
+    owned = self._owned_ports(supplied)
+    if self.addressing == "external" and owned:
+      detail += f" (except {', '.join(owned)}, which say addressing: f)"
+    return self.record("addressing", Outcome.DONE, detail)
+
+  def _owned_ports(self, model=None):
+    """Names of interfaces whose addressing f will own.
+
+    Read from `model`, or from the document this run will install:
+    the existing system.yaml, the supplied `system:` block, or — with
+    neither — every port, under the decided default.
+    """
+    if model is None:
+      if self.system_yaml.exists():
+        try:
+          model = yaml.safe_load(
+            self.system_yaml.read_text(encoding="utf-8")) or {}
+        except yaml.YAMLError:
+          model = {}
+      elif isinstance(self.provision.get("system"), dict):
+        model = self.provision["system"]
+    default = self.addressing or "f"
+    if model is None:
+      return ["(every port)"] if default == "f" else []
+    default = model.get("addressing", default)
+    owned = []
+    for name, body in (model.get("interfaces") or {}).items():
+      if (body or {}).get("addressing", default) == "f":
+        owned.append(name)
+    return owned
 
   def set_hostname(self):
     """Apply the provisioned hostname, if there is one."""
@@ -297,6 +595,17 @@ class Firstboot:
     if not name:
       return self.record("hostname", Outcome.SKIPPED,
                          "none in the provisioning data")
+    if self.addressing == "external":
+      # The same promise as SC083: with external addressing the
+      # host's name is the host's. Refused rather than skipped, so a
+      # document that asks for a rename does not appear to have got
+      # one.
+      return self.record(
+        "hostname", Outcome.FAILED,
+        f"the provisioning data asks for hostname '{name}', and "
+        f"addressing is external, so the host's name is not f's to set",
+        "Nothing was written. Set it where the host is provisioned "
+        "(cloud-init `hostname:`), and drop `hostname:` here.")
     proc = self._exec(["hostnamectl", "set-hostname", str(name)])
     if proc.returncode != 0:
       return self.record("hostname", Outcome.DEGRADED,
@@ -355,19 +664,26 @@ class Firstboot:
 
     supplied = self.provision.get("system")
     if supplied:
+      if "addressing" not in supplied:
+        # Stated in the file, so the document says what it means
+        # without relying on the parser's default.
+        supplied = {"addressing": self.addressing, **supplied}
       self.model = supplied
-      text = render_supplied_system(supplied, self.provision_file)
-      note = f"from {self.provision_file}"
+      text = render_supplied_system(supplied, self.provision_origin)
+      note = f"from {self.provision_origin}"
     else:
-      ports = read_ports(self.sysfs_net)
+      external = self.addressing == "external"
+      ports = read_ports(self.sysfs_net, udev_data=self.udev_data,
+                         virtual_fallback=external)
       if not ports:
         return self.record(
           "system.yaml", Outcome.FAILED,
           f"no ethernet ports found under {self.sysfs_net}",
           "A firewall with no ports is not a box that can be "
           "provisioned into anything. Check the driver loaded.")
-      self.model = default_model(ports)
-      text = render_default_system(ports, self.now())
+      self.model = default_model(ports, self.addressing, self.match)
+      text = render_default_system(ports, self.now(), self.addressing,
+                                   self.match)
       note = (f"default shape for {len(ports)} port(s): "
               f"{', '.join(p.name for p in ports)}")
 
@@ -399,6 +715,11 @@ class Firstboot:
 
   def reload_networkd(self):
     """Make the generated units take effect now, not at next boot."""
+    if not self._owned_ports(self.model):
+      return self.record(
+        "network", Outcome.SKIPPED,
+        "addressing is external: f wrote no networkd unit, so "
+        "networkd is not reloaded and no port is touched")
     proc = self._exec(["networkctl", "reload"])
     if proc.returncode != 0:
       proc = self._exec(["systemctl", "restart",
@@ -420,7 +741,18 @@ class Firstboot:
     if supplied:
       source = Path(supplied)
       if not source.is_absolute():
-        source = self.provision_file.parent / source
+        if self.provision_dir is None:
+          # stdin and user-data have no directory to be relative to,
+          # and guessing one (the cwd, /) installs whatever happens to
+          # be there.
+          return self.record(
+            "policy", Outcome.FAILED,
+            f"policy.source is the relative path '{supplied}', and "
+            f"the provisioning document came from "
+            f"{self.provision_origin}, which has no directory",
+            "Give an absolute path, e.g. one cloud-init's "
+            "`write_files:` put there.")
+        source = self.provision_dir / source
       if not source.exists():
         return self.record(
           "policy", Outcome.FAILED,
@@ -604,10 +936,15 @@ class Firstboot:
             f"{self.marker.read_text(encoding='utf-8').strip()}; "
             f"nothing to do.")
       return 0
-    print("=== f appliance first boot ===", flush=True)
+    print("=== f first boot ===", flush=True)
+    # The provisioning document is read, and the addressing decided,
+    # BEFORE the session check: whether an SSH session is at risk
+    # depends on whether this run will change any port's address.
+    # Neither step writes anything.
     for step in (self.check_install,
-                 self.check_console,
                  self.read_provisioning,
+                 self.decide_addressing,
+                 self.check_console,
                  self.set_hostname,
                  self.install_ssh_keys,
                  self.install_fd_config,
@@ -656,32 +993,100 @@ class Firstboot:
     print("=== first boot complete ===")
     print(f"    Full report: {self.report_path}")
     return 0
+def _is_provision_document(text):
+  """True when `text`'s first non-blank line is PROVISION_HEADER."""
+  for line in text.splitlines():
+    if line.strip():
+      return line.strip() == PROVISION_HEADER
+  return False
 @dataclasses.dataclass
 class Port:
   """A physical ethernet port as the kernel currently presents it."""
   name: str
   mac: str
   carrier: bool
-def read_ports(sysfs_net):
-  """Enumerate the box's physical ethernet ports.
+  # systemd's `Path=` spelling (udev ID_PATH), e.g. "pci-0000:00:05.0".
+  # Empty when it is not known, and then the port is pinned by MAC.
+  path: str = ""
+def udev_id_path(entry, udev_data):
+  """The ID_PATH udev recorded for a network device, or "".
 
-  Only ports backed by a device are returned: `lo`, bridges, veths and
+  Read from udev's database (`/run/udev/data/n<ifindex>`), which is
+  what networkd's `Path=` is matched against, so the value is the one
+  that will match rather than a reconstruction of it. Where the
+  database has none, the PCI address is derived from the sysfs device
+  link the way udev's path_id does for the two shapes that matter:
+  a PCI function, and virtio-net hanging off one.
+
+  Args:
+    entry: The device's /sys/class/net/<name> directory.
+    udev_data: The udev database directory.
+
+  Returns:
+    The path, or "" when neither source gives one.
+  """
+  try:
+    ifindex = (entry / "ifindex").read_text(encoding="utf-8").strip()
+    for line in (Path(udev_data) / f"n{ifindex}").read_text(
+        encoding="utf-8").splitlines():
+      if line.startswith("E:ID_PATH="):
+        return line.split("=", 1)[1].strip()
+  except OSError:
+    pass
+  return pci_path_from_link(os.path.realpath(entry / "device"))
+def pci_path_from_link(target):
+  """"pci-dddd:bb:dd.f" from a resolved sysfs device path, or "".
+
+  Mirrors `DevicePathFromLink` in src/sysconfig/observe.cc, which
+  `show system` uses to check the pin.
+  """
+  parts = [p for p in str(target).split("/") if p]
+  if parts and parts[-1].startswith("virtio") and parts[-1][6:].isdigit():
+    parts = parts[:-1]
+  if not parts:
+    return ""
+  leaf = parts[-1]
+  hexdigits = set("0123456789abcdefABCDEF")
+  if (len(leaf) == 12 and leaf[4] == ":" and leaf[7] == ":" and
+      leaf[10] == "." and all(c in hexdigits for i, c in enumerate(leaf)
+                              if i not in (4, 7, 10))):
+    return "pci-" + leaf
+  return ""
+def read_ports(sysfs_net, udev_data="/run/udev/data",
+               virtual_fallback=False):
+  """Enumerate the box's ethernet ports.
+
+  Ports backed by a device are returned: `lo`, bridges, veths and
   every other virtual interface are not things a firewall zone can be
-  pinned to.
+  pinned to. A port enslaved to another (a bond member, or the VF
+  under Azure's accelerated-networking NIC, which shares its MAC) is
+  not one either: its master is.
 
   Args:
     sysfs_net: Path to /sys/class/net or a fake of it.
+    udev_data: udev's database directory, for each port's ID_PATH.
+    virtual_fallback: With no device-backed port at all, return the
+      non-bridge virtual ethernet interfaces instead. A container's
+      netns holds only a veth, and with external addressing there is
+      no pinning to protect, only a name the host already gave it.
 
   Returns:
     Ports sorted by name, so the same hardware produces the same file
     every time.
   """
+  ports = _scan_ports(Path(sysfs_net), udev_data, need_device=True)
+  if not ports and virtual_fallback:
+    ports = _scan_ports(Path(sysfs_net), udev_data, need_device=False)
+  return ports
+def _scan_ports(root, udev_data, need_device):
+  """One pass over sysfs; see read_ports."""
   ports = []
-  root = Path(sysfs_net)
   if not root.is_dir():
     return ports
   for entry in sorted(root.iterdir()):
-    if not (entry / "device").exists():
+    if need_device and not (entry / "device").exists():
+      continue
+    if (entry / "master").exists() or (entry / "bridge").exists():
       continue
     try:
       if (entry / "type").read_text(encoding="utf-8").strip() != "1":
@@ -699,25 +1104,48 @@ def read_ports(sysfs_net):
       # EINVAL from a down interface. Not knowing is fine; it only
       # decides a comment in the generated file.
       carrier = False
-    ports.append(Port(entry.name, mac, carrier))
+    path = udev_id_path(entry, udev_data) if need_device else ""
+    ports.append(Port(entry.name, mac, carrier, path))
   return ports
-def default_model(ports):
+def port_pin(port, match="path"):
+  """("path", value) or ("mac", value): how an f-owned port is pinned.
+
+  Path first. A MAC belongs to the NIC, and an autoscaling group's
+  replacement instance has new ones: a model pinned by MAC attaches to
+  nothing on the box that replaces it, and fd never arms. The bus path
+  belongs to the slot, which the replacement has too. MAC is the
+  fallback where no path is known, and the choice with `--match mac`.
+  """
+  if match == "path" and port.path:
+    return "path", port.path
+  return "mac", port.mac
+def default_model(ports, addressing="f", match="path"):
   """The model a box gets when nobody told it what it is.
 
-  One zone holding every port, each asking for an address. It filters
-  and it does not route, which is the only shape that is safe without
-  knowing which side of the box faces the world.
+  One zone holding every port. With f's addressing each port asks for
+  a DHCP address; with external addressing it keeps whatever the host
+  gave it. Either way it filters and does not route, which is the
+  only shape that is safe without knowing which side of the box faces
+  the world.
   """
+  if addressing == "external":
+    interfaces = {p.name: {"zone": "mgmt"} for p in ports}
+  else:
+    interfaces = {}
+    for p in ports:
+      key, value = port_pin(p, match)
+      interfaces[p.name] = {key: value, "address": "dhcp",
+                            "zone": "mgmt"}
   return {
+    "addressing": addressing,
     "zones": {"mgmt": {"ipv6": "off"}},
-    "interfaces": {
-      p.name: {"mac": p.mac, "address": "dhcp", "zone": "mgmt"}
-      for p in ports
-    },
+    "interfaces": interfaces,
     "services": {},
   }
-def render_default_system(ports, when):
+def render_default_system(ports, when, addressing="f", match="path"):
   """Render the default system.yaml, with the reasoning in it."""
+  if addressing == "external":
+    return _render_external_system(ports, when)
   lines = [
     "# f appliance system configuration — written by firstboot on",
     f"# {when.isoformat(timespec='seconds')}.",
@@ -733,12 +1161,18 @@ def render_default_system(ports, when):
     "# zone's block in /etc/f/rules.fw. See",
     "# /usr/share/f/system.yaml.example and docs/howto/.",
     "#",
-    "# Each name below is pinned to the MAC it was found on, so it",
-    "# keeps meaning the same port. Renaming one here means the box",
-    "# renames the port at the next boot.",
+    "# Each name below is pinned to the bus path it was found on (or",
+    "# to its MAC, where no path was known), so it keeps meaning the",
+    "# same port. A path survives replacing the NIC or the instance;",
+    "# a MAC does not. Renaming one here means the box renames the",
+    "# port at the next boot.",
     "#",
     "#   f-sysconf -c /etc/f/system.yaml check",
     "#   f-sysconf -c /etc/f/system.yaml apply",
+    "",
+    "# f owns these ports' addressing: it writes their networkd",
+    "# units. This is the f appliance image.",
+    "addressing: f",
     "",
     "zones:",
     "  mgmt:",
@@ -748,10 +1182,11 @@ def render_default_system(ports, when):
   ]
   for port in ports:
     carrier = "link up" if port.carrier else "no link at first boot"
+    key, value = port_pin(port, match)
     lines += [
       f"  {port.name}:",
-      f"    # {carrier}",
-      f"    mac: \"{port.mac}\"",
+      f"    # {carrier}" + (f", MAC {port.mac}" if key == "path" else ""),
+      f"    {key}: \"{value}\"",
       "    address: dhcp",
       "    zone: mgmt",
     ]
@@ -766,10 +1201,56 @@ def render_default_system(ports, when):
     "",
   ]
   return "\n".join(lines)
+def _render_external_system(ports, when):
+  """The default system.yaml on a host that addresses its own ports."""
+  lines = [
+    "# f system configuration — written by firstboot on",
+    f"# {when.isoformat(timespec='seconds')}.",
+    "#",
+    "# This host already had a network, and it keeps it.",
+    "# `addressing: external` means f maps the ports below to zones and",
+    "# attaches the firewall to them, and that is all: it writes no",
+    "# networkd unit for them, never changes their addresses, MTU or",
+    "# routes, and runs no networkctl, hostnamectl or timedatectl.",
+    "# Whatever configured them (netplan, cloud-init, NetworkManager)",
+    "# still does.",
+    "#",
+    "# Every port is in one zone, nothing is forwarded between them.",
+    "# THIS BOX FILTERS AND DOES NOT ROUTE. See",
+    "# /usr/share/f/system.yaml.example and docs/howto/.",
+    "#",
+    "# The names are the ones the host gave the ports. An address,",
+    "# gateway or route here is refused (SC081, SC082): put it where",
+    "# the host's network is configured.",
+    "#",
+    "#   f-sysconf -c /etc/f/system.yaml check",
+    "#   f-sysconf -c /etc/f/system.yaml show",
+    "",
+    "addressing: external",
+    "",
+    "zones:",
+    "  mgmt:",
+    "    ipv6: off",
+    "",
+    "interfaces:",
+  ]
+  for port in ports:
+    carrier = "link up" if port.carrier else "no link at first boot"
+    lines += [
+      f"  {port.name}:",
+      f"    # {carrier}, MAC {port.mac}",
+      "    zone: mgmt",
+    ]
+  lines += [
+    "",
+    "services: {}",
+    "",
+  ]
+  return "\n".join(lines)
 def render_supplied_system(model, source):
   """Render an operator-supplied model, keeping its provenance."""
   header = (
-    "# f appliance system configuration — installed by firstboot\n"
+    "# f system configuration — installed by firstboot\n"
     f"# from the `system:` block of {source}.\n"
     "#\n"
     "# Edit it here from now on; the provisioning file is read once.\n"
@@ -986,18 +1467,49 @@ def build_parser():
     description="Provision an f appliance on its first boot.")
   parser.add_argument("--root", default="/",
                       help="Filesystem root to provision into")
-  parser.add_argument("--provision",
-                      help="Provisioning file "
-                           "(default <root>/boot/f-provision.yaml)")
+  source = parser.add_mutually_exclusive_group()
+  source.add_argument("--provision", metavar="PATH",
+                      help="Provisioning document; '-' reads stdin. "
+                           "Must exist. Without this or --cloud-init, "
+                           "<root>/boot/f-provision.yaml and a "
+                           f"`{PROVISION_HEADER}` part of the "
+                           "cloud-init user-data are looked for")
+  source.add_argument("--cloud-init", nargs="?", const="",
+                      metavar="USER_DATA",
+                      help="Take the document from cloud-init "
+                           "user-data (default <root>"
+                           f"{CLOUD_INIT_USER_DATA}). Must hold one")
+  parser.add_argument("--non-interactive", action="store_true",
+                      help="No operator at a terminal: skip the "
+                           "refusal to run over SSH. Everything else "
+                           "still fails closed")
+  parser.add_argument("--addressing", choices=ADDRESSING_VALUES,
+                      help="Who owns the ports' addressing. Default: "
+                           "f on the f appliance image, external "
+                           "everywhere else")
+  parser.add_argument("--match", choices=MATCH_VALUES, default="path",
+                      help="How an f-owned port is pinned (default "
+                           "path, falling back to MAC)")
   parser.add_argument("--force", action="store_true",
                       help="Run even if the box is marked "
                            "provisioned, and even over SSH")
   return parser
-def main(argv=None):
+def source_from_args(args):
+  """The (kind, where) source a parsed command line names, or None."""
+  if args.provision == "-":
+    return ("stdin", None)
+  if args.provision is not None:
+    return ("file", args.provision)
+  if args.cloud_init is not None:
+    return ("cloud-init", args.cloud_init or None)
+  return None
+def main(argv=None, stdin=None):
   """Entry point. Returns a process exit code."""
   args = build_parser().parse_args(argv)
-  boot = Firstboot(root=args.root, provision_file=args.provision,
-                   force=args.force)
+  boot = Firstboot(root=args.root, force=args.force,
+                   source=source_from_args(args), stdin=stdin,
+                   non_interactive=args.non_interactive,
+                   addressing=args.addressing, match=args.match)
   if args.force and boot.marker.exists():
     boot.marker.unlink()
   return boot.run_all()
