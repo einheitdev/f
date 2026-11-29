@@ -1890,7 +1890,9 @@ auto RenderShowVersion(const Response& response, Renderer& renderer)
   }
   RenderFormatted(t, renderer);
 
-  auto& out = renderer.Out();
+  // Prose, not Out(): in --format json these sentences go to stderr,
+  // so the mismatch warning cannot trail the JSON and break `jq`.
+  auto& out = Prose(renderer);
   if (j.value("fd_running", false) &&
       j.value("fd_git_sha", "") != cli_sha) {
     out << "the CLI and the daemon are different builds — an "
