@@ -328,6 +328,7 @@ TEST_F(TableSpecTest, ParsesTheDeclarationTheCompilerShips) {
       "max": 100000,
       "source": "/var/lib/f/feeds/corp.txt",
       "ttl": null,
+      "writable": false,
       "lifetime": "external",
       "referenced": true
     },
@@ -338,6 +339,7 @@ TEST_F(TableSpecTest, ParsesTheDeclarationTheCompilerShips) {
       "max": 100,
       "source": "/var/lib/f/feeds/corp6.txt",
       "ttl": null,
+      "writable": true,
       "lifetime": "external",
       "referenced": true
     }
@@ -360,6 +362,17 @@ TEST_F(TableSpecTest, ParsesTheDeclarationTheCompilerShips) {
   EXPECT_EQ(v4->source, "/var/lib/f/feeds/corp.txt");
   EXPECT_TRUE(v6->v6);
   EXPECT_EQ(v6->max_entries, 100u);
+  EXPECT_FALSE(v4->writable);
+  EXPECT_TRUE(v6->writable);
+}
+
+TEST_F(TableSpecTest, ABundleThatPredatesWritableTablesWritesNone) {
+  WriteManifest(R"({"tables": {"t": {"id": 0, "map": "fwl_tbl_0",
+    "kind": "cidr4", "max": 10, "source": "/f"}}})");
+  auto specs = ParseTableSpecs(scratch_.string());
+  ASSERT_TRUE(specs.has_value());
+  ASSERT_EQ(specs->size(), 1u);
+  EXPECT_FALSE((*specs)[0].writable);
 }
 
 TEST_F(TableSpecTest, ATableNoRuleMatchesIsRecordedButNotFilled) {

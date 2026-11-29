@@ -37,6 +37,16 @@ TEST(ProtocolTest, SurvivingOpcodesKeepTheirNumbers) {
   EXPECT_EQ(static_cast<uint8_t>(Cmd::kGetFwlRules), 13);
 }
 
+TEST(ProtocolTest, TheTableVerbsHaveTheirOwnNumbers) {
+  // The runtime table write path (TABLES.md). The CLI's copy of these
+  // numbers lives in adapters/cli/src/transport.cc and must match.
+  EXPECT_EQ(static_cast<uint8_t>(Cmd::kTableAdd), 19);
+  EXPECT_EQ(static_cast<uint8_t>(Cmd::kTableDel), 20);
+  EXPECT_EQ(static_cast<uint8_t>(Cmd::kTableReplace), 21);
+  EXPECT_EQ(static_cast<uint8_t>(Cmd::kTableList), 22);
+  EXPECT_EQ(static_cast<uint8_t>(Cmd::kTableReload), 23);
+}
+
 TEST(ProtocolTest, RetiredOpcodesAreNotReused) {
   // 1, 2, 6, 7 and 8 were kApplyConfig, kGetCounters, kGetFirewall,
   // kGetRules and kClearCounters. Handing one of those numbers to a new
@@ -48,7 +58,9 @@ TEST(ProtocolTest, RetiredOpcodesAreNotReused) {
     for (auto live : {Cmd::kGetStatus, Cmd::kReloadProg, Cmd::kStop,
                       Cmd::kGetZones, Cmd::kGetNat,
                       Cmd::kGetConntrack, Cmd::kGetFwlCounters,
-                      Cmd::kGetFwlRules}) {
+                      Cmd::kGetFwlRules, Cmd::kTableAdd,
+                      Cmd::kTableDel, Cmd::kTableReplace,
+                      Cmd::kTableList, Cmd::kTableReload}) {
       EXPECT_NE(static_cast<uint8_t>(live), retired)
           << "opcode " << static_cast<int>(retired)
           << " belonged to the v0.1 single-program surface";

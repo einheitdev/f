@@ -6,6 +6,7 @@
 /// when available, but this file compiles without bpftool.
 
 #include "f/bpf_loader.h"
+#include "f/tables.h"
 
 #include <arpa/inet.h>
 #include <ifaddrs.h>
@@ -302,21 +303,17 @@ auto ParseGeoipFile(std::string_view bundle_dir)
   return tries;
 }
 
-namespace {
-
-/// The kernel's LPM key for one entry: __u32 prefixlen (host order)
-/// followed by the address bytes. Written once, here, because the
-/// loader now builds this key in three places (geoip populate, table
-/// sync, table diff read-back) and three copies of a byte layout is
-/// how the layouts drift.
+// The kernel's LPM key for one entry: __u32 prefixlen (host order)
+// followed by the address bytes. Written once, here, because the
+// loader builds this key in three places (geoip populate, table sync,
+// table diff read-back) and the runtime write path in a fourth, and
+// four copies of a byte layout is how the layouts drift.
 auto TrieKeyBytes(const GeoipTrieEntry& e) -> std::vector<uint8_t> {
   std::vector<uint8_t> key(e.v6 ? 20 : 8, 0);
   std::memcpy(key.data(), &e.prefixlen, sizeof(e.prefixlen));
   std::memcpy(key.data() + 4, e.addr, e.v6 ? 16 : 4);
   return key;
 }
-
-}  // namespace
 
 auto ParseTableSpecs(std::string_view bundle_dir)
     -> std::expected<std::vector<TableSpec>, Error<BpfError>> {
@@ -412,6 +409,11 @@ auto ParseTableSpecs(std::string_view bundle_dir)
                       name));
     }
     spec.source = row["source"].get<std::string>();
+    // Absent on a bundle compiled before runtime writes existed, and
+    // absent means no: a table nobody declared writable is not one.
+    spec.writable = row.contains("writable") &&
+                    row["writable"].is_boolean() &&
+                    row["writable"].get<bool>();
     specs.push_back(spec);
   }
   return specs;
@@ -420,6 +422,13 @@ auto ParseTableSpecs(std::string_view bundle_dir)
 auto ReadTableFeed(const TableSpec& spec)
     -> std::expected<std::vector<GeoipTrieEntry>, Error<BpfError>> {
   std::error_code ec;
+  if (spec.writable && !std::filesystem::exists(spec.source, ec) &&
+      !ec) {
+    // A writable table's file is the daemon's own, written on the
+    // first runtime write. Not existing yet is a table nobody has
+    // written to, which is empty and is not a broken feeder.
+    return std::vector<GeoipTrieEntry>{};
+  }
   if (!std::filesystem::is_regular_file(spec.source, ec) || ec) {
     return MakeError(BpfError::kFeedUnavailable,
         std::format("table '{}': source '{}' is not a readable file. "
@@ -489,9 +498,13 @@ auto ReadTableFeed(const TableSpec& spec)
                       spec.name, spec.source, lineno, addr,
                       spec.v6 ? "cidr6" : "cidr4"));
     }
+    // Host bits cleared: the trie treats 10.0.0.5/24 and 10.0.0.0/24
+    // as one node, so the diff has to as well, or a reconcile could
+    // "remove" the stale spelling and take the live entry with it.
+    entry = CanonicalPrefix(entry);
     unique.emplace(TrieKeyBytes(entry), entry);
   }
-  if (unique.empty()) {
+  if (unique.empty() && !spec.writable) {
     return MakeError(BpfError::kFeedUnavailable,
         std::format("table '{}': source '{}' holds no prefixes. An "
                     "empty table never matches, so this reads as a "
@@ -525,18 +538,26 @@ auto SyncTableTrie(int map_fd, bool v6,
 
   std::set<std::vector<uint8_t>> wanted;
   for (const auto& e : want) {
-    wanted.insert(TrieKeyBytes(e));
+    wanted.insert(TrieKeyBytes(CanonicalPrefix(e)));
   }
 
   // What the map holds now. On a fresh map this is empty and the diff
   // degenerates to "insert everything", which is the cold-boot path.
-  std::set<std::vector<uint8_t>> present;
+  // Keyed by the canonical (host bits cleared) spelling, holding the
+  // bytes the map actually has: a key written by an older loader with
+  // host bits set is the same trie node as its canonical form, and
+  // deleting it as "not wanted" would delete that node.
+  std::map<std::vector<uint8_t>, std::vector<uint8_t>> present;
   std::vector<uint8_t> key(key_size, 0);
   std::vector<uint8_t> next(key_size, 0);
   bool have_key = false;
   while (bpf_map_get_next_key(map_fd, have_key ? key.data() : nullptr,
                               next.data()) == 0) {
-    present.insert(next);
+    GeoipTrieEntry e;
+    e.v6 = v6;
+    std::memcpy(&e.prefixlen, next.data(), sizeof(e.prefixlen));
+    std::memcpy(e.addr, next.data() + 4, v6 ? 16 : 4);
+    present.emplace(TrieKeyBytes(CanonicalPrefix(e)), next);
     key = next;
     have_key = true;
   }
@@ -560,11 +581,11 @@ auto SyncTableTrie(int map_fd, bool v6,
     }
     report.added++;
   }
-  for (const auto& k : present) {
-    if (wanted.contains(k)) {
+  for (const auto& [canonical, raw] : present) {
+    if (wanted.contains(canonical)) {
       continue;
     }
-    if (bpf_map_delete_elem(map_fd, k.data()) == 0) {
+    if (bpf_map_delete_elem(map_fd, raw.data()) == 0) {
       report.removed++;
     }
   }
@@ -1144,6 +1165,10 @@ auto CloseZoneBundle(ZoneBundleHandles& handles) -> void {
   handles.route_stats_fd = -1;
   handles.neigh_wanted_fd = -1;
   handles.legacy_nat_cfg = false;
+  // The fds were the objects' own and are closed with them above.
+  handles.table_fds.clear();
+  handles.tables.clear();
+  handles.table_aliases.clear();
 }
 
 // See bpf_loader.h for what these two are for.
@@ -1218,6 +1243,11 @@ auto LoadZoneBundle(std::string_view bundle_dir,
     return std::unexpected(table_specs.error());
   }
   std::map<std::string, std::vector<GeoipTrieEntry>> table_entries;
+  // The family per map, from the declaration. Not from the first entry:
+  // a writable table may load empty, and an empty vector has no first
+  // entry to ask -- guessing v4 there would scan a v6 trie with an
+  // 8-byte key buffer the kernel writes 20 bytes into.
+  std::map<std::string, bool> table_v6;
   for (const auto& spec : *table_specs) {
     if (!spec.referenced) {
       spdlog::info("table '{}' is declared but no rule matches "
@@ -1238,9 +1268,11 @@ auto LoadZoneBundle(std::string_view bundle_dir,
     if (!entries) {
       return std::unexpected(entries.error());
     }
-    spdlog::info("table '{}' ({}): {} prefixes from {}", spec.name,
-                 spec.map_name, entries->size(), spec.source);
+    spdlog::info("table '{}' ({}): {} prefixes from {}{}", spec.name,
+                 spec.map_name, entries->size(), spec.source,
+                 spec.writable ? " (writable)" : "");
     table_entries[spec.map_name] = std::move(*entries);
+    table_v6[spec.map_name] = spec.v6;
   }
   std::set<std::string> table_done;
 
@@ -1414,6 +1446,18 @@ auto LoadZoneBundle(std::string_view bundle_dir,
   // compiled, against which a consumer weighs the digest of what is on
   // disk now.
   handles.policy_source = ParsePolicySource(manifest);
+  // The declarations, parsed once above, travel with the handles so the
+  // runtime write path checks a request against the bundle that is in
+  // the packet path and never re-reads a bundle directory.
+  handles.tables = *table_specs;
+  if (manifest.contains("table_aliases") &&
+      manifest["table_aliases"].is_object()) {
+    for (const auto& [alias, target] : manifest["table_aliases"].items()) {
+      if (target.is_string()) {
+        handles.table_aliases[alias] = target.get<std::string>();
+      }
+    }
+  }
   auto bail = [&](BpfError code, std::string message)
       -> std::unexpected<Error<BpfError>> {
     for (const auto& [idx, old_fd] : flipped) {
@@ -1558,14 +1602,27 @@ auto LoadZoneBundle(std::string_view bundle_dir,
         continue;
       }
       table_done.insert(map_name);
-      auto synced = SyncTableTrie(tfd, !entries.empty() && entries[0].v6,
-                                  entries);
+      auto synced = SyncTableTrie(tfd, table_v6[map_name], entries);
       if (!synced) {
         return bail(BpfError::kMapUpdateFailed, synced.error().message);
       }
       spdlog::info(
           "table trie '{}': {} added, {} removed, {} already present",
           map_name, synced->added, synced->removed, synced->unchanged);
+    }
+    // Every table map this object declares, fed or learned, so the
+    // write path and `table list` hold the fd the program reads. The
+    // first object to declare a pinned name owns the fd; every other
+    // object resolved the same pin to the same kernel map.
+    for (const auto& spec : *table_specs) {
+      if (spec.map_name.empty() ||
+          handles.table_fds.contains(spec.map_name)) {
+        continue;
+      }
+      int tfd = FindMap(obj, spec.map_name.c_str());
+      if (tfd >= 0) {
+        handles.table_fds[spec.map_name] = tfd;
+      }
     }
 
     // Capture the shared NAT reply-mapping fd; `show nat` reads the

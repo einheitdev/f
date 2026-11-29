@@ -639,12 +639,54 @@ auto HandleRequest(Engine& e, const std::string& req_str)
       return ZoneRulesToJson(zones, e.zone_bundle.policy_source)
           .dump();
     }
+    case Cmd::kTableAdd:
+    case Cmd::kTableDel:
+    case Cmd::kTableReplace:
+    case Cmd::kTableReload: {
+      const bool need_entries =
+          cmd == Cmd::kTableAdd || cmd == Cmd::kTableDel;
+      auto table_req = ParseTableRequest(req_str.substr(1), need_entries);
+      if (!table_req) {
+        return json({{"error", table_req.error()}}).dump();
+      }
+      switch (cmd) {
+        case Cmd::kTableAdd:
+          return TableAdd(e.tables, *table_req).dump();
+        case Cmd::kTableDel:
+          return TableDel(e.tables, *table_req).dump();
+        case Cmd::kTableReplace:
+          return TableReplace(e.tables, *table_req).dump();
+        default:
+          return TableReload(e.tables, *table_req).dump();
+      }
+    }
+    case Cmd::kTableList: {
+      const std::string payload = req_str.substr(1);
+      if (payload.empty()) {
+        return TableList(e.tables, "").dump();
+      }
+      auto table_req = ParseTableRequest(payload, false);
+      if (!table_req) {
+        return json({{"error", table_req.error()}}).dump();
+      }
+      return TableList(e.tables, table_req->table).dump();
+    }
     default:
       return R"({"error":"unknown command"})";
   }
 }
 
 }  // namespace
+
+auto AttachTables(Engine& e) -> void {
+  const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
+                         std::chrono::system_clock::now()
+                             .time_since_epoch())
+                         .count();
+  e.tables = BuildTableStore(e.zone_bundle.tables,
+                             e.zone_bundle.table_aliases,
+                             e.zone_bundle.table_fds, now_s);
+}
 
 auto HandleControlRequest(Engine& e, const std::string& req)
     -> std::string {
@@ -1005,6 +1047,7 @@ auto EngineInit(Engine& e,
     AttachNatMgr(e);
     AttachRouteMgr(e);
     AttachEgressMgr(e, current_dir);
+    AttachTables(e);
     // Record the attached interfaces for status reporting.
     e.ifaces.Record(AttachedIfindexes(e.zone_bundle));
     // Both numbers, because the first one alone was the whole
@@ -1484,6 +1527,11 @@ auto GetFullState(const Engine& e) -> nlohmann::json {
   // An unconfirmed policy is the most urgent thing `show status`
   // can say, because it is the state with a clock on it.
   j["policy_unconfirmed"] = e.confirm.armed;
+  // TABLES.md: once a table can change at runtime, a policy whose text
+  // matches the running bundle can still be enforcing something else.
+  // This is where that is said rather than left for `show policy` to
+  // get quietly wrong.
+  j["tables"] = TableStatus(e.tables);
   if (e.confirm.armed) {
     j["policy_pending"] = e.confirm.pending;
     j["policy_revert_to"] = e.confirm.revert_to;

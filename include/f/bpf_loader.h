@@ -74,6 +74,50 @@ auto QueryIncumbentXdp(int ifindex) -> IncumbentXdp;
 
 // --- v0.4 § 6.2 multi-zone bundle loading ---------------------------
 
+/// One `table` declaration, as the manifest carries it (TABLES.md).
+///
+/// The bundle ships the DECLARATION and not the data: tables are
+/// disk-authoritative, `source` is a path on this appliance, and the
+/// compiler never opens it. Everything needed to go and read that file
+/// -- and to refuse if what is in it does not fit -- is here.
+struct TableSpec {
+  /// The full name the policy uses. Never shortened; this is what an
+  /// operator types and what every message says.
+  std::string name;
+  /// The small allocated id its kernel map is named for. Exists only
+  /// because BPF_OBJ_NAME_LEN is 16.
+  uint32_t id = 0;
+  /// `fwl_tbl_<id>`. Taken from the manifest, never re-derived here:
+  /// a second implementation of the naming rule in another language
+  /// is how the same defect got in three times.
+  std::string map_name;
+  /// kind = cidr6 rather than cidr4, so keys are 16 address bytes.
+  bool v6 = false;
+  /// The capacity the map was created with. A feed longer than this
+  /// is refused, never truncated.
+  uint32_t max_entries = 0;
+  /// Path on THIS box to the file of prefixes.
+  std::string source;
+  /// Whether any rule matches against it. A declared-but-unmatched
+  /// table has no map in any object, so there is nothing to fill.
+  bool referenced = true;
+  /// Written by the datapath (`remember ... in <table>`) rather than
+  /// loaded from a file. There is no feed to reconcile against, so
+  /// every rule that makes a fed table safe to adopt across a reload
+  /// stops applying: see MapLifetime.LEARNED in the emitter.
+  bool learned = false;
+  /// Seconds an entry stays live, enforced on READ by the datapath
+  /// against a stored insertion timestamp. Zero for a fed table.
+  uint32_t ttl_s = 0;
+  /// `writable = true`: `fd` may change the contents at runtime through
+  /// its control socket, writing every change through to `source`
+  /// first (f/tables.h). A writable table's file is the daemon's, so it
+  /// may be empty or not exist yet -- an empty selector or an empty ban
+  /// list is a state, not a broken feeder. A table that is not writable
+  /// keeps every refusal ReadTableFeed has.
+  bool writable = false;
+};
+
 /// One loaded zone program within a multi-zone bundle.
 struct ZoneProgramHandle {
   std::string zone;            ///< zone name (the @xdp argument)
@@ -194,6 +238,16 @@ struct ZoneBundleHandles {
   /// what lets a box answer "is the `.fw` on disk the one I am
   /// running" with a fact rather than a hope.
   PolicySource policy_source;
+  /// The bundle's `table` declarations, from the same manifest read,
+  /// and its aliases. What the runtime write path (f/tables.h) checks a
+  /// request against: a write to a table the running bundle does not
+  /// declare is refused by name.
+  std::vector<TableSpec> tables;
+  std::map<std::string, std::string> table_aliases;
+  /// Table map name (`fwl_tbl_<id>`, `fwl_lrn_<hash>`) -> the loaded
+  /// map's fd, owned by whichever object declared it first. A table no
+  /// object declares has no entry.
+  std::map<std::string, int> table_fds;
 };
 
 /// Every interface a loaded bundle is attached to, zone by zone, in
@@ -564,42 +618,11 @@ auto FillDevmap(const std::vector<int>& ifindexes, const DevmapWrite& write)
 auto ParseGeoipFile(std::string_view bundle_dir)
     -> std::expected<GeoipTries, Error<BpfError>>;
 
-/// One `table` declaration, as the manifest carries it (TABLES.md).
-///
-/// The bundle ships the DECLARATION and not the data: tables are
-/// disk-authoritative, `source` is a path on this appliance, and the
-/// compiler never opens it. Everything needed to go and read that file
-/// -- and to refuse if what is in it does not fit -- is here.
-struct TableSpec {
-  /// The full name the policy uses. Never shortened; this is what an
-  /// operator types and what every message says.
-  std::string name;
-  /// The small allocated id its kernel map is named for. Exists only
-  /// because BPF_OBJ_NAME_LEN is 16.
-  uint32_t id = 0;
-  /// `fwl_tbl_<id>`. Taken from the manifest, never re-derived here:
-  /// a second implementation of the naming rule in another language
-  /// is how the same defect got in three times.
-  std::string map_name;
-  /// kind = cidr6 rather than cidr4, so keys are 16 address bytes.
-  bool v6 = false;
-  /// The capacity the map was created with. A feed longer than this
-  /// is refused, never truncated.
-  uint32_t max_entries = 0;
-  /// Path on THIS box to the file of prefixes.
-  std::string source;
-  /// Whether any rule matches against it. A declared-but-unmatched
-  /// table has no map in any object, so there is nothing to fill.
-  bool referenced = true;
-  /// Written by the datapath (`remember ... in <table>`) rather than
-  /// loaded from a file. There is no feed to reconcile against, so
-  /// every rule that makes a fed table safe to adopt across a reload
-  /// stops applying: see MapLifetime.LEARNED in the emitter.
-  bool learned = false;
-  /// Seconds an entry stays live, enforced on READ by the datapath
-  /// against a stored insertion timestamp. Zero for a fed table.
-  uint32_t ttl_s = 0;
-};
+/// The kernel's LPM key for one entry: __u32 prefixlen (host order)
+/// followed by the address bytes. One definition, because the loader
+/// and the runtime write path both build this key and two copies of a
+/// byte layout is how the layouts drift.
+auto TrieKeyBytes(const GeoipTrieEntry& e) -> std::vector<uint8_t>;
 
 /// Parse the `tables` block of `<bundle_dir>/manifest.json`.
 ///

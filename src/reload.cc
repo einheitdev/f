@@ -334,6 +334,10 @@ auto ApplyBundle(Engine& e, std::string_view bundle_dir)
     // first reload. The manager's own doc comment said it was called
     // from both places; it was not.
     AttachEgressMgr(e, dir.string());
+    // And the tables, whose fds died with the old objects. A reload
+    // re-read every fed table from its file, and every runtime write
+    // is already in that file, so the rebuilt store loses nothing.
+    AttachTables(e);
     // Re-derive the tracked interface list from the bundle that is
     // now attached. Leaving it stale made `fctl status` describe the
     // boot-time topology forever, and gave EngineStop the wrong set
