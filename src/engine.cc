@@ -667,6 +667,22 @@ auto HandleRequest(Engine& e, const std::string& req_str)
       }
       return TableBatch(e.tables, *ops).dump();
     }
+    case Cmd::kEndpointAttach:
+    case Cmd::kEndpointDetach: {
+      const bool attach = cmd == Cmd::kEndpointAttach;
+      auto ep_req = ParseEndpointRequest(req_str.substr(1), attach);
+      if (!ep_req) {
+        return json({{"error", ep_req.error()}}).dump();
+      }
+      auto map = MakeBpfEndpointMap(e.zone_bundle.endpoint_map_fd);
+      if (attach) {
+        return AttachEndpoint(e.endpoints, e.zone_bundle, map.get(),
+                              *ep_req).dump();
+      }
+      return DetachEndpoint(e.endpoints, map.get(), ep_req->ifname).dump();
+    }
+    case Cmd::kEndpointList:
+      return ListEndpoints(e.endpoints, e.zone_bundle).dump();
     case Cmd::kTableList: {
       const std::string payload = req_str.substr(1);
       if (payload.empty()) {
@@ -699,6 +715,16 @@ auto AttachTables(Engine& e) -> void {
                  "adopts table pins by shape alone",
                  e.table_pins_path);
   }
+}
+
+auto AttachEndpoints(Engine& e, std::string_view when) -> void {
+  if (e.endpoints.endpoints.empty()) {
+    return;
+  }
+  auto map = MakeBpfEndpointMap(e.zone_bundle.endpoint_map_fd);
+  auto report = RebindEndpoints(e.endpoints, e.zone_bundle, map.get());
+  spdlog::info("{}: {} endpoint(s) moved onto this bundle's programs, {} "
+               "dropped", when, report.moved, report.dropped.size());
 }
 
 auto HandleControlRequest(Engine& e, const std::string& req)
@@ -1065,6 +1091,12 @@ auto EngineInit(Engine& e,
     AttachRouteMgr(e);
     AttachEgressMgr(e, current_dir);
     AttachTables(e);
+    // Endpoints a previous fd left attached -- it was killed, so it never
+    // detached them -- are adopted onto this bundle's programs, or taken
+    // off when they cannot be.
+    if (ReadEndpointRecord(e.endpoints)) {
+      AttachEndpoints(e, "cold boot");
+    }
     // Record the attached interfaces for status reporting.
     e.ifaces.Record(AttachedIfindexes(e.zone_bundle));
     // Both numbers, because the first one alone was the whole
@@ -1503,6 +1535,13 @@ auto EngineStop(Engine& e) -> void {
   // surviving until reboot or a manual detach, and liable to
   // collide with the next start. Measured on hardware:
   // tests/system/hw/l8_05_stale_ifaces.sh.
+  // Every endpoint attached at runtime comes off with the bundle: a
+  // tc program left on a pod's veth with no daemon behind it is the
+  // l8_05 defect one hook over.
+  {
+    auto map = MakeBpfEndpointMap(e.zone_bundle.endpoint_map_fd);
+    DetachAllEndpoints(e.endpoints, map.get());
+  }
   if (!e.zone_bundle.programs.empty()) {
     DetachZoneBundle(e.zone_bundle);
   }
@@ -1549,6 +1588,7 @@ auto GetFullState(const Engine& e) -> nlohmann::json {
   // This is where that is said rather than left for `show policy` to
   // get quietly wrong.
   j["tables"] = TableStatus(e.tables);
+  j["endpoints"] = EndpointStatus(e.endpoints);
   if (e.confirm.armed) {
     j["policy_pending"] = e.confirm.pending;
     j["policy_revert_to"] = e.confirm.revert_to;

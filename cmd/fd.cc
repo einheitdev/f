@@ -50,6 +50,12 @@ auto RunEngine(const std::string& sock_addr,
   // Which table each table pin held, so a restart onto an edited
   // policy never runs one table's entries under another's name.
   engine.table_pins_path = f::kTablePinsPath;
+  // IV-A4: where the endpoints attached at runtime are recorded, so a
+  // restart after a crash adopts them, and how their tc hooks attach.
+  engine.endpoints.record_path = f::kEndpointsPath;
+  if (auto pref = f::ParseTcModePreference(cfg.endpoints_tc); pref) {
+    engine.endpoints.preference = *pref;
+  }
   // Set before EngineInit, because EngineInit is where the guard runs
   // and the guard runs before anything opens the bundle.
   engine.guard.max_attempts = cfg.bundle_max_attempts;

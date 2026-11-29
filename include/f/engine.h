@@ -20,6 +20,7 @@
 #include "f/bundle_guard.h"
 #include "f/conntrack_mgr.h"
 #include "f/egress_mgr.h"
+#include "f/endpoints.h"
 #include "f/error.h"
 #include "f/iface_mgr.h"
 #include "f/nat_mgr.h"
@@ -133,6 +134,10 @@ struct Engine {
   /// the daemon). Empty: keep none, which is what a test engine wants
   /// so that it never writes into the host's /run.
   std::string table_pins_path;
+  /// IV-A4: the endpoints attached at runtime, and how to reach their
+  /// tc hooks. `endpoints.record_path` is kEndpointsPath for the daemon
+  /// and empty for a test engine, for the reason table_pins_path is.
+  EndpointMgr endpoints;
 
   // Source file-watcher / hot-reload state (ReloadFromSource reads
   // source_path, compiled_dir, fwl_path from here).
@@ -174,6 +179,12 @@ inline constexpr const char* kTablePinsPath =
 /// cannot leave a stale claim behind. Checking `kill(pid, 0)` instead
 /// fails in a container: the stale pid is 1, which is the new fd
 /// itself, and it refuses to start forever.
+// The endpoints attached at runtime (f/endpoints.h). In /run with the
+// pid file: an endpoint record outliving a reboot would describe
+// interfaces that no longer exist.
+inline constexpr const char* kEndpointsPath =
+    "/run/f/endpoints.json";
+
 auto AcquirePidLock(const char* path, int* holder) -> int;
 
 /// Record this process's pid in a held lock file. Call again after
@@ -286,6 +297,11 @@ auto AttachTables(Engine& e) -> void;
 /// holding the previous bundle's `fwl_egress_stats` fd reports numbers
 /// that look right about a hook that is no longer there.
 auto AttachEgressMgr(Engine& e, std::string_view bundle_dir) -> void;
+
+/// Move every recorded endpoint onto the loaded bundle's programs
+/// (f/endpoints.h RebindEndpoints): after a reload, and at a cold boot
+/// to adopt what a previous fd left attached.
+auto AttachEndpoints(Engine& e, std::string_view when) -> void;
 
 }  // namespace f
 

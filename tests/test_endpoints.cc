@@ -1,0 +1,480 @@
+/// @file test_endpoints.cc
+/// @brief The endpoint lifecycle (IV-A4) against a fake kernel.
+///
+/// Everything here runs without root: the tc hooks are a fake that
+/// keeps what the kernel would and logs each operation in order, beside
+/// a fake endpoint map writing into the same log, so the ORDER of the
+/// two -- identity before programs on attach, programs before identity
+/// on detach -- is checked rather than assumed. The real kernel path is
+/// tests/system/test_endpoints.py.
+
+#include "f/endpoints.h"
+
+#include <gtest/gtest.h>
+
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace f {
+namespace {
+
+using Log = std::vector<std::string>;
+
+/// The tc hooks of a few interfaces, as the kernel would keep them.
+class FakeTc final : public TcKernel {
+ public:
+  FakeTc(TcMode mode, Log* log) : mode_(mode), log_(log) {}
+
+  auto Mode() const -> TcMode override { return mode_; }
+  auto Prepare(int ifindex, bool* created) -> int override {
+    bool made = mode_ == TcMode::kClsact && !qdisc_.contains(ifindex);
+    if (mode_ == TcMode::kClsact) qdisc_.insert(ifindex);
+    if (created != nullptr) *created = made;
+    return 0;
+  }
+  auto Release(int ifindex) -> void override {
+    qdisc_.erase(ifindex);
+    log_->push_back(std::format("release {}", ifindex));
+  }
+  auto Query(int ifindex, TcHook hook)
+      -> std::expected<TcHookState, int> override {
+    TcHookState st;
+    st.progs = hooks_[{ifindex, hook}];
+    st.revision = revision_[{ifindex, hook}];
+    return st;
+  }
+  auto Attach(int ifindex, TcHook hook, int prog_fd, uint32_t replace_id,
+              uint64_t revision) -> int override {
+    if (fail_attach_) return -EPERM;
+    auto& on = hooks_[{ifindex, hook}];
+    if (replace_id == 0 && revision != revision_[{ifindex, hook}]) {
+      return -ESTALE;
+    }
+    const auto& prog = progs_.at(prog_fd);
+    if (replace_id != 0) {
+      for (auto& p : on) {
+        if (p.id == replace_id) p = prog;
+      }
+      log_->push_back(std::format("replace {} {} {}->{}", ifindex,
+                                  TcHookName(hook), replace_id, prog.id));
+    } else {
+      on.push_back(prog);
+      log_->push_back(std::format("attach {} {} {}", ifindex,
+                                  TcHookName(hook), prog.id));
+    }
+    ++revision_[{ifindex, hook}];
+    return 0;
+  }
+  auto Detach(int ifindex, TcHook hook, uint32_t id) -> int override {
+    auto& on = hooks_[{ifindex, hook}];
+    std::erase_if(on, [id](const TcAttached& p) { return p.id == id; });
+    ++revision_[{ifindex, hook}];
+    log_->push_back(
+        std::format("detach {} {} {}", ifindex, TcHookName(hook), id));
+    return 0;
+  }
+
+  /// Make `fd` stand for a loaded program with this id and name.
+  void Register(int fd, uint32_t id, std::string name) {
+    progs_[fd] = TcAttached{id, std::move(name)};
+  }
+  /// Put a program on a hook as somebody else would.
+  void Plant(int ifindex, TcHook hook, uint32_t id, std::string name) {
+    hooks_[{ifindex, hook}].push_back(TcAttached{id, std::move(name)});
+  }
+  auto On(int ifindex, TcHook hook) -> std::vector<uint32_t> {
+    std::vector<uint32_t> ids;
+    for (const auto& p : hooks_[{ifindex, hook}]) ids.push_back(p.id);
+    return ids;
+  }
+  auto HasQdisc(int ifindex) const -> bool { return qdisc_.contains(ifindex); }
+
+  bool fail_attach_ = false;
+
+ private:
+  TcMode mode_;
+  Log* log_;
+  std::map<std::pair<int, TcHook>, std::vector<TcAttached>> hooks_;
+  std::map<std::pair<int, TcHook>, uint64_t> revision_;
+  std::map<int, TcAttached> progs_;
+  std::set<int> qdisc_;
+};
+
+class FakeMap final : public EndpointIdentityMap {
+ public:
+  explicit FakeMap(Log* log) : log_(log) {}
+  auto Set(int ifindex, uint32_t ident) -> int override {
+    entries[ifindex] = ident;
+    log_->push_back(std::format("map set {}={}", ifindex, ident));
+    return 0;
+  }
+  auto Erase(int ifindex) -> int override {
+    entries.erase(ifindex);
+    log_->push_back(std::format("map erase {}", ifindex));
+    return 0;
+  }
+  std::map<int, uint32_t> entries;
+
+ private:
+  Log* log_;
+};
+
+/// A bundle with one endpoints zone and both its programs.
+auto Bundle(uint32_t ingress_id = 101, uint32_t egress_id = 102)
+    -> ZoneBundleHandles {
+  ZoneBundleHandles b;
+  b.endpoint_zones = {"pods"};
+  b.endpoint_map_max = 4096;
+  b.endpoint_programs.push_back(EndpointProgram{
+      "pods", TcHook::kIngress, static_cast<int>(ingress_id),
+      ingress_id, "fwl_tc_ingress"});
+  b.endpoint_programs.push_back(EndpointProgram{
+      "pods", TcHook::kEgress, static_cast<int>(egress_id), egress_id,
+      "fwl_tc_egress"});
+  return b;
+}
+
+class EndpointsTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    auto tcx = std::make_unique<FakeTc>(TcMode::kTcx, &log_);
+    auto clsact = std::make_unique<FakeTc>(TcMode::kClsact, &log_);
+    tc_ = tcx.get();
+    cls_ = clsact.get();
+    mgr_.tcx = std::move(tcx);
+    mgr_.clsact = std::move(clsact);
+    mgr_.tcx_available = [] { return true; };
+    mgr_.ifindex_of = [this](const std::string& name) {
+      auto it = ifaces_.find(name);
+      return it == ifaces_.end() ? 0 : it->second;
+    };
+    for (FakeTc* k : {tc_, cls_}) {
+      for (uint32_t id : {101u, 102u, 201u, 202u}) {
+        k->Register(static_cast<int>(id), id,
+                    id % 2 ? "fwl_tc_ingress" : "fwl_tc_egress");
+      }
+    }
+  }
+
+  auto Attach(const std::string& ifname, uint64_t ident,
+              const ZoneBundleHandles& b, std::string zone = "")
+      -> nlohmann::json {
+    EndpointRequest r;
+    r.ifname = ifname;
+    r.ident = ident;
+    r.zone = std::move(zone);
+    return AttachEndpoint(mgr_, b, &map_, r);
+  }
+
+  Log log_;
+  FakeTc* tc_ = nullptr;
+  FakeTc* cls_ = nullptr;
+  FakeMap map_{&log_};
+  EndpointMgr mgr_;
+  std::map<std::string, int> ifaces_{{"vfe", 11}, {"vapi", 12},
+                                     {"vthird", 13}, {"up0", 2}};
+};
+
+TEST(EndpointParse, ModePreference) {
+  EXPECT_EQ(*ParseTcModePreference("auto"), std::nullopt);
+  EXPECT_EQ(*ParseTcModePreference("tcx"), TcMode::kTcx);
+  EXPECT_EQ(*ParseTcModePreference("clsact"), TcMode::kClsact);
+  EXPECT_FALSE(ParseTcModePreference("netlink").has_value());
+}
+
+TEST(EndpointParse, OurProgramNames) {
+  EXPECT_TRUE(IsFwlTcProgramName("fwl_tc_ingress"));
+  EXPECT_TRUE(IsFwlTcProgramName("fwl_stage_0"));
+  EXPECT_TRUE(IsFwlTcProgramName("fwl_egress_ct"));
+  EXPECT_FALSE(IsFwlTcProgramName("cil_from_contai"));
+  EXPECT_FALSE(IsFwlTcProgramName(""));
+}
+
+TEST(EndpointParse, Requests) {
+  auto ok = ParseEndpointRequest(R"({"ifname":"vfe","ident":1234})", true);
+  ASSERT_TRUE(ok.has_value());
+  EXPECT_EQ(ok->ifname, "vfe");
+  EXPECT_EQ(*ok->ident, 1234u);
+  EXPECT_TRUE(ParseEndpointRequest(R"({"ifname":"vfe"})", false));
+  // An attach needs an identity, and 0 is what a miss reads as.
+  EXPECT_FALSE(ParseEndpointRequest(R"({"ifname":"vfe"})", true));
+  auto zero = ParseEndpointRequest(R"({"ifname":"vfe","ident":0})", true);
+  ASSERT_FALSE(zero.has_value());
+  EXPECT_NE(zero.error().find("world"), std::string::npos);
+  EXPECT_FALSE(
+      ParseEndpointRequest(R"({"ifname":"vfe","ident":4294967296})", true));
+  EXPECT_FALSE(ParseEndpointRequest(R"({"ifname":"vfe","ident":-1})", true));
+  EXPECT_FALSE(ParseEndpointRequest(R"({"ident":5})", true));
+  EXPECT_FALSE(ParseEndpointRequest("not json", true));
+  EXPECT_FALSE(ParseEndpointRequest(
+      R"({"ifname":"a-name-longer-than-ifnamsiz","ident":5})", true));
+}
+
+TEST_F(EndpointsTest, AttachWritesTheIdentityBeforeAnyProgram) {
+  auto r = Attach("vapi", 2000, Bundle());
+  ASSERT_TRUE(r.value("ok", false)) << r.dump();
+  ASSERT_GE(log_.size(), 3u);
+  EXPECT_EQ(log_[0], "map set 12=2000");
+  EXPECT_EQ(log_[1], "attach 12 tc_ingress 101");
+  EXPECT_EQ(log_[2], "attach 12 tc_egress 102");
+  EXPECT_EQ(tc_->On(12, TcHook::kIngress), std::vector<uint32_t>{101});
+  EXPECT_EQ(tc_->On(12, TcHook::kEgress), std::vector<uint32_t>{102});
+  EXPECT_EQ(r["mode"], "tcx");
+  EXPECT_EQ(mgr_.endpoints.at("vapi").ident, 2000u);
+}
+
+TEST_F(EndpointsTest, ThreeEndpointsShareOneProgramPerHook) {
+  auto b = Bundle();
+  for (const auto& [name, ident] :
+       std::vector<std::pair<std::string, uint64_t>>{
+           {"vfe", 1234}, {"vapi", 2000}, {"vthird", 3000}}) {
+    ASSERT_TRUE(Attach(name, ident, b).value("ok", false));
+  }
+  for (int idx : {11, 12, 13}) {
+    EXPECT_EQ(tc_->On(idx, TcHook::kIngress), std::vector<uint32_t>{101});
+    EXPECT_EQ(tc_->On(idx, TcHook::kEgress), std::vector<uint32_t>{102});
+  }
+  EXPECT_EQ(map_.entries,
+            (std::map<int, uint32_t>{{11, 1234}, {12, 2000}, {13, 3000}}));
+}
+
+TEST_F(EndpointsTest, ReattachIsARelabelInPlace) {
+  auto b = Bundle();
+  ASSERT_TRUE(Attach("vapi", 2000, b).value("ok", false));
+  log_.clear();
+  auto r = Attach("vapi", 2001, b);
+  ASSERT_TRUE(r.value("ok", false)) << r.dump();
+  EXPECT_TRUE(r["relabelled"].get<bool>());
+  EXPECT_EQ(r["previous_ident"], 2000);
+  // One map write and nothing on the hooks.
+  EXPECT_EQ(log_, Log{"map set 12=2001"});
+}
+
+TEST_F(EndpointsTest, AForeignProgramIsRefusedAndTheAttachUndone) {
+  // Another CNI's program on the egress hook. The ingress hook was
+  // already done by the time it is found; it must come back off, and
+  // the identity with it.
+  tc_->Plant(12, TcHook::kEgress, 777, "cil_to_contain");
+  auto r = Attach("vapi", 2000, Bundle());
+  ASSERT_TRUE(r.contains("error")) << r.dump();
+  EXPECT_NE(r["error"].get<std::string>().find("777"), std::string::npos);
+  EXPECT_NE(r["error"].get<std::string>().find("cil_to_contain"),
+            std::string::npos);
+  EXPECT_TRUE(tc_->On(12, TcHook::kIngress).empty());
+  EXPECT_EQ(tc_->On(12, TcHook::kEgress), std::vector<uint32_t>{777});
+  EXPECT_TRUE(map_.entries.empty());
+  EXPECT_TRUE(mgr_.endpoints.empty());
+}
+
+TEST_F(EndpointsTest, OurOwnLeftoverIsReplacedAtomically) {
+  // A previous fd's program, still attached after a crash.
+  tc_->Plant(12, TcHook::kIngress, 55, "fwl_tc_ingress");
+  auto r = Attach("vapi", 2000, Bundle());
+  ASSERT_TRUE(r.value("ok", false)) << r.dump();
+  EXPECT_NE(std::find(log_.begin(), log_.end(),
+                      "replace 12 tc_ingress 55->101"),
+            log_.end());
+  EXPECT_EQ(tc_->On(12, TcHook::kIngress), std::vector<uint32_t>{101});
+}
+
+TEST_F(EndpointsTest, RefusalsChangeNothing) {
+  auto b = Bundle();
+  EXPECT_TRUE(Attach("nosuch0", 5, b).contains("error"));
+  EXPECT_TRUE(Attach("vapi", 5, b, "lan").contains("error"));
+  ZoneBundleHandles none;
+  EXPECT_TRUE(Attach("vapi", 5, none).contains("error"));
+  ZoneBundleHandles two = b;
+  two.endpoint_zones.push_back("system");
+  auto ambiguous = Attach("vapi", 5, two);
+  ASSERT_TRUE(ambiguous.contains("error"));
+  EXPECT_NE(ambiguous["error"].get<std::string>().find("several"),
+            std::string::npos);
+  // An interface of an XDP zone is not an endpoint.
+  ZoneBundleHandles xdp = b;
+  ZoneProgramHandle up;
+  up.zone = "up";
+  up.ifindexes = {2};
+  xdp.programs.push_back(up);
+  EXPECT_TRUE(Attach("up0", 5, xdp).contains("error"));
+  EXPECT_TRUE(log_.empty()) << log_.front();
+  EXPECT_TRUE(mgr_.endpoints.empty());
+}
+
+TEST_F(EndpointsTest, AFullMapRefusesRatherThanEvicts) {
+  auto b = Bundle();
+  b.endpoint_map_max = 2;
+  ASSERT_TRUE(Attach("vfe", 1, b).value("ok", false));
+  ASSERT_TRUE(Attach("vapi", 2, b).value("ok", false));
+  auto r = Attach("vthird", 3, b);
+  ASSERT_TRUE(r.contains("error"));
+  EXPECT_EQ(mgr_.endpoints.size(), 2u);
+  // A relabel takes no room.
+  EXPECT_TRUE(Attach("vapi", 9, b).value("ok", false));
+}
+
+TEST_F(EndpointsTest, DetachTakesTheProgramsOffBeforeTheIdentity) {
+  ASSERT_TRUE(Attach("vapi", 2000, Bundle()).value("ok", false));
+  log_.clear();
+  auto r = DetachEndpoint(mgr_, &map_, "vapi");
+  ASSERT_TRUE(r["detached"].get<bool>()) << r.dump();
+  ASSERT_EQ(log_.size(), 3u);
+  EXPECT_EQ(log_[0], "detach 12 tc_ingress 101");
+  EXPECT_EQ(log_[1], "detach 12 tc_egress 102");
+  EXPECT_EQ(log_[2], "map erase 12");
+  EXPECT_TRUE(mgr_.endpoints.empty());
+  // Again: not an error, so a feeder can resend its state.
+  auto again = DetachEndpoint(mgr_, &map_, "vapi");
+  EXPECT_TRUE(again["ok"].get<bool>());
+  EXPECT_FALSE(again["detached"].get<bool>());
+}
+
+TEST_F(EndpointsTest, DetachLeavesSomebodyElsesProgram) {
+  ASSERT_TRUE(Attach("vapi", 2000, Bundle()).value("ok", false));
+  tc_->Plant(12, TcHook::kIngress, 900, "theirs");
+  DetachEndpoint(mgr_, &map_, "vapi");
+  EXPECT_EQ(tc_->On(12, TcHook::kIngress), std::vector<uint32_t>{900});
+}
+
+TEST_F(EndpointsTest, AVethMadeAgainUnderItsNameIsANewEndpoint) {
+  auto b = Bundle();
+  ASSERT_TRUE(Attach("vapi", 2000, b).value("ok", false));
+  ifaces_["vapi"] = 40;
+  auto r = Attach("vapi", 2002, b);
+  ASSERT_TRUE(r["attached"].get<bool>()) << r.dump();
+  EXPECT_EQ(mgr_.endpoints.at("vapi").ifindex, 40);
+  EXPECT_FALSE(map_.entries.contains(12));
+  EXPECT_EQ(map_.entries.at(40), 2002u);
+}
+
+TEST_F(EndpointsTest, RebindMovesEveryEndpointOntoTheNewPrograms) {
+  ASSERT_TRUE(Attach("vfe", 1234, Bundle()).value("ok", false));
+  ASSERT_TRUE(Attach("vapi", 2000, Bundle()).value("ok", false));
+  FakeMap next(&log_);
+  log_.clear();
+  auto report = RebindEndpoints(mgr_, Bundle(201, 202), &next);
+  EXPECT_EQ(report.moved, 2u);
+  EXPECT_TRUE(report.dropped.empty());
+  for (int idx : {11, 12}) {
+    EXPECT_EQ(tc_->On(idx, TcHook::kIngress), std::vector<uint32_t>{201});
+    EXPECT_EQ(tc_->On(idx, TcHook::kEgress), std::vector<uint32_t>{202});
+  }
+  // Each identity is in the new map before its programs are replaced.
+  // The set iterates by interface name, so vapi (12) comes first.
+  EXPECT_EQ(next.entries, (std::map<int, uint32_t>{{11, 1234}, {12, 2000}}));
+  ASSERT_GE(log_.size(), 3u);
+  EXPECT_EQ(log_[0], "map set 12=2000");
+  EXPECT_EQ(log_[1], "replace 12 tc_ingress 101->201");
+  EXPECT_EQ(log_[2], "replace 12 tc_egress 102->202");
+}
+
+TEST_F(EndpointsTest, RebindDropsWhatCannotBeMoved) {
+  ASSERT_TRUE(Attach("vfe", 1234, Bundle()).value("ok", false));
+  ASSERT_TRUE(Attach("vapi", 2000, Bundle()).value("ok", false));
+  ASSERT_TRUE(Attach("vthird", 3000, Bundle()).value("ok", false));
+  // vfe's pod went away while fd was not looking; vthird's hook now
+  // holds somebody else's program.
+  ifaces_.erase("vfe");
+  tc_->Plant(13, TcHook::kEgress, 999, "theirs");
+  auto report = RebindEndpoints(mgr_, Bundle(201, 202), &map_);
+  EXPECT_EQ(report.moved, 1u);
+  EXPECT_EQ(report.dropped.size(), 2u);
+  EXPECT_EQ(mgr_.endpoints.size(), 1u);
+  EXPECT_TRUE(mgr_.endpoints.contains("vapi"));
+  EXPECT_TRUE(tc_->On(13, TcHook::kIngress).empty());
+}
+
+TEST_F(EndpointsTest, RebindOntoABundleWithoutTheZoneTakesThemOff) {
+  ASSERT_TRUE(Attach("vapi", 2000, Bundle()).value("ok", false));
+  ZoneBundleHandles none;
+  auto report = RebindEndpoints(mgr_, none, nullptr);
+  EXPECT_EQ(report.dropped.size(), 1u);
+  EXPECT_TRUE(tc_->On(12, TcHook::kIngress).empty());
+  EXPECT_TRUE(tc_->On(12, TcHook::kEgress).empty());
+}
+
+TEST_F(EndpointsTest, RebindOntoABundleWithOneHookDropsTheOther) {
+  ASSERT_TRUE(Attach("vapi", 2000, Bundle()).value("ok", false));
+  auto b = Bundle(201, 202);
+  b.endpoint_programs.pop_back();
+  auto report = RebindEndpoints(mgr_, b, &map_);
+  EXPECT_EQ(report.moved, 1u);
+  EXPECT_EQ(tc_->On(12, TcHook::kIngress), std::vector<uint32_t>{201});
+  EXPECT_TRUE(tc_->On(12, TcHook::kEgress).empty());
+}
+
+TEST_F(EndpointsTest, StoppingDetachesEveryEndpointAndTheRecord) {
+  auto dir = std::filesystem::temp_directory_path() /
+             std::format("f-endpoints-{}", ::getpid());
+  std::filesystem::create_directories(dir);
+  mgr_.record_path = (dir / "endpoints.json").string();
+  ASSERT_TRUE(Attach("vfe", 1234, Bundle()).value("ok", false));
+  ASSERT_TRUE(Attach("vapi", 2000, Bundle()).value("ok", false));
+  ASSERT_TRUE(std::filesystem::exists(mgr_.record_path));
+  DetachAllEndpoints(mgr_, &map_);
+  for (int idx : {11, 12}) {
+    EXPECT_TRUE(tc_->On(idx, TcHook::kIngress).empty());
+    EXPECT_TRUE(tc_->On(idx, TcHook::kEgress).empty());
+  }
+  EXPECT_TRUE(map_.entries.empty());
+  EXPECT_TRUE(mgr_.endpoints.empty());
+  EXPECT_FALSE(std::filesystem::exists(mgr_.record_path));
+  std::filesystem::remove_all(dir);
+}
+
+TEST_F(EndpointsTest, TheRecordRoundTrips) {
+  auto dir = std::filesystem::temp_directory_path() /
+             std::format("f-endpoints-rt-{}", ::getpid());
+  std::filesystem::create_directories(dir);
+  mgr_.record_path = (dir / "endpoints.json").string();
+  ASSERT_TRUE(Attach("vfe", 1234, Bundle()).value("ok", false));
+  EndpointMgr fresh;
+  fresh.record_path = mgr_.record_path;
+  ASSERT_TRUE(ReadEndpointRecord(fresh));
+  ASSERT_EQ(fresh.endpoints.size(), 1u);
+  const auto& ep = fresh.endpoints.at("vfe");
+  EXPECT_EQ(ep.ifindex, 11);
+  EXPECT_EQ(ep.ident, 1234u);
+  EXPECT_EQ(ep.zone, "pods");
+  EXPECT_EQ(ep.mode, TcMode::kTcx);
+  std::filesystem::remove_all(dir);
+}
+
+TEST_F(EndpointsTest, ClsactWhenTheKernelHasNoTcx) {
+  mgr_.tcx_available = [] { return false; };
+  ASSERT_TRUE(Attach("vapi", 2000, Bundle()).value("ok", false));
+  EXPECT_EQ(mgr_.endpoints.at("vapi").mode, TcMode::kClsact);
+  EXPECT_TRUE(mgr_.endpoints.at("vapi").created_qdisc);
+  EXPECT_EQ(cls_->On(12, TcHook::kIngress), std::vector<uint32_t>{101});
+  EXPECT_TRUE(tc_->On(12, TcHook::kIngress).empty());
+  // The qdisc fd made goes at detach.
+  DetachEndpoint(mgr_, &map_, "vapi");
+  EXPECT_FALSE(cls_->HasQdisc(12));
+}
+
+TEST_F(EndpointsTest, AConfiguredModeWinsOverTheKernel) {
+  mgr_.preference = TcMode::kClsact;
+  ASSERT_TRUE(Attach("vapi", 2000, Bundle()).value("ok", false));
+  EXPECT_EQ(mgr_.endpoints.at("vapi").mode, TcMode::kClsact);
+}
+
+TEST_F(EndpointsTest, ListAsksTheKernel) {
+  ASSERT_TRUE(Attach("vapi", 2000, Bundle()).value("ok", false));
+  auto before = ListEndpoints(mgr_, Bundle());
+  EXPECT_TRUE(
+      before["endpoints"][0]["hooks"]["tc_ingress"]["attached"].get<bool>());
+  // Removed out of band: the record still says attached, the list must
+  // not.
+  tc_->Detach(12, TcHook::kIngress, 101);
+  auto after = ListEndpoints(mgr_, Bundle());
+  EXPECT_FALSE(
+      after["endpoints"][0]["hooks"]["tc_ingress"]["attached"].get<bool>());
+  EXPECT_TRUE(
+      after["endpoints"][0]["hooks"]["tc_egress"]["attached"].get<bool>());
+}
+
+}  // namespace
+}  // namespace f

@@ -320,6 +320,15 @@ auto ApplyBundle(Engine& e, std::string_view bundle_dir)
         }
       }
     }
+    // IV-A4: every endpoint onto the new programs -- identity into the
+    // new endpoint map, then an atomic replace on each hook -- while the
+    // old bundle's programs still exist to be replaced.
+    if (!e.endpoints.endpoints.empty()) {
+      auto map = MakeBpfEndpointMap(loaded->endpoint_map_fd);
+      auto moved = RebindEndpoints(e.endpoints, *loaded, map.get());
+      spdlog::info("reload: {} endpoint(s) moved onto the new programs, "
+                   "{} dropped", moved.moved, moved.dropped.size());
+    }
     CloseZoneBundle(e.zone_bundle);
     e.zone_bundle = *loaded;
     if (e.zone_bundle.conntrack_fd >= 0) {

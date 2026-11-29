@@ -14,6 +14,8 @@
 #include <string_view>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 #include "f/bpf_error.h"
 #include "f/counters.h"
 #include "f/error.h"
@@ -64,6 +66,12 @@ auto ReplaceXdp(int ifindex, int new_prog_fd, int old_prog_fd)
 /// else belongs to someone else — on a Kubernetes node, typically the
 /// CNI — and a cold attach must refuse rather than evict it.
 auto IsFwlXdpProgramName(std::string_view name) -> bool;
+
+/// The manifest's endpoint program entries (`endpoints.programs`), or an
+/// empty array for a bundle with none. Each is `{zone, hook, source,
+/// object, program, rules}`.
+auto EndpointProgramEntries(const nlohmann::json& manifest)
+    -> nlohmann::json;
 
 /// The XDP program currently attached to `ifindex`, if any.
 struct IncumbentXdp {
@@ -209,6 +217,34 @@ struct ZoneProgramHandle {
   ZoneRules rules;
 };
 
+/// The two clsact hooks of an endpoint's interface (IV-A4). On a pod's
+/// host-side veth, ingress is what the pod sends and egress what is
+/// delivered to it.
+enum class TcHook : uint8_t { kIngress, kEgress };
+
+/// `tc_ingress` / `tc_egress`, the words the policy and the manifest use.
+auto TcHookName(TcHook hook) -> std::string_view;
+
+/// One loaded endpoint program: the shared tc program a bundle's
+/// `@tc_ingress(<zone>)` or `@tc_egress(<zone>)` block compiled to.
+/// Loaded with the bundle, attached to nothing until `fd` is told to
+/// (f/endpoints.h), and then to as many interfaces as it is told to.
+struct EndpointProgram {
+  std::string zone;
+  TcHook hook = TcHook::kIngress;
+  /// The entry program -- `fwl_tc_ingress`, or `fwl_stage_0` of a split
+  /// one with its prog array already wired.
+  int prog_fd = -1;
+  /// Its kernel id, so "is OUR program on this hook" is asked about this
+  /// program and not about whatever occupies the hook.
+  uint32_t prog_id = 0;
+  std::string name;
+  /// This program's own `fwl_counters_<zone>_<hook>` map, or -1.
+  int counters_fd = -1;
+  CounterTable counters;
+  ZoneRules rules;
+};
+
 /// Result of loading a multi-zone bundle: one entry per @xdp block.
 struct ZoneBundleHandles {
   std::vector<ZoneProgramHandle> programs;
@@ -280,6 +316,16 @@ struct ZoneBundleHandles {
   /// map's fd, owned by whichever object declared it first. A table no
   /// object declares has no entry.
   std::map<std::string, int> table_fds;
+  /// IV-A4: the policy's `endpoints` zones, in declaration order, and
+  /// their loaded tc programs. Empty for a policy with none, and for a
+  /// bundle compiled before they existed.
+  std::vector<std::string> endpoint_zones;
+  std::vector<EndpointProgram> endpoint_programs;
+  /// The shared `fwl_endpoints` map (ifindex -> identity) fd writes on
+  /// `attach endpoint`, or -1 when no program reads `pkt.endpoint`.
+  int endpoint_map_fd = -1;
+  /// Its capacity, from the manifest: past it an attach is refused.
+  uint32_t endpoint_map_max = 0;
 };
 
 /// Every interface a loaded bundle is attached to, zone by zone, in

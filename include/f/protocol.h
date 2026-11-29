@@ -129,6 +129,23 @@ enum class Cmd : uint8_t {
   /// maps change table by table in the order the ops first name them.
   /// What an agent sends per burst of pod events.
   kTableBatch = 24,
+
+  // Endpoints attached at runtime (RELEASE_GAP_MAP.md IV-A4,
+  // f/endpoints.h). JSON payloads, JSON replies with `error` on a
+  // refusal. No compile and no reload: the bundle's one program per
+  // hook is put on, or taken off, one more interface.
+
+  /// Attach an endpoint, or relabel one already attached:
+  /// `{"ifname": "<veth>", "ident": <u32 != 0>, "zone": "<endpoints>"}`,
+  /// `zone` optional when the policy declares one endpoints zone. The
+  /// identity is in the endpoint map before the programs go on.
+  kEndpointAttach = 25,
+  /// Take the programs off an endpoint and delete its identity:
+  /// `{"ifname": "<veth>"}`. Not an error when it is not attached.
+  kEndpointDetach = 26,
+  /// Every attached endpoint, each hook asked of the kernel. Empty
+  /// payload.
+  kEndpointList = 27,
 };
 
 }  // namespace f
