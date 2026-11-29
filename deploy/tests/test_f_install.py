@@ -8,9 +8,11 @@ deploy it, which is the bug that produced this file.
 """
 
 import os
+import json
 import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
 import pytest
 import f_install
@@ -90,11 +92,12 @@ def _finding(report, item_id):
   return matches[0]
 def test_manifest_substitutes_the_prefix(manifest):
   """{prefix} is resolved, and an override moves everything at once."""
-  assert _item(manifest, "fd").dest == "/usr/local/bin/fd"
+  assert _item(manifest, "fd").dest == "/usr/bin/fd"
   moved = f_install.load_manifest(MANIFEST, prefix="/opt/f")
   assert _item(moved, "fd").dest == "/opt/f/bin/fd"
   # Absolute destinations that were never prefixed do not move.
-  assert _item(moved, "unit-fd").dest == "/lib/systemd/system/fd.service"
+  assert _item(moved, "unit-fd").dest == (
+    "/usr/lib/systemd/system/fd.service")
 def _item(manifest, item_id):
   """One component by id."""
   return next(i for i in manifest.components if i.id == item_id)
@@ -127,8 +130,8 @@ def test_verify_names_the_missing_binary(tmp_path, manifest):
   """A box without f-confd is incomplete, and says which item."""
   build = _fake_build_dir(tmp_path, manifest)
   root = tmp_path / "root"
-  f_install.stage(manifest, build, REPO, root, with_pip=False)
-  (root / "usr/local/bin/f-confd").unlink()
+  f_install.stage(manifest, build, REPO, root, with_fwl=False)
+  (root / "usr/bin/f-confd").unlink()
   report = f_install.verify(manifest, root=root)
   assert report.verdict is Verdict.INCOMPLETE
   assert _finding(report, "f-confd").state is State.MISSING
@@ -145,8 +148,8 @@ def test_missing_is_not_the_same_value_as_unreadable(tmp_path,
     pytest.skip("root can read anything")
   build = _fake_build_dir(tmp_path, manifest)
   root = tmp_path / "root"
-  f_install.stage(manifest, build, REPO, root, with_pip=False)
-  closed = root / "usr/local/bin"
+  f_install.stage(manifest, build, REPO, root, with_fwl=False)
+  closed = root / "usr/bin"
   mode = closed.stat().st_mode
   closed.chmod(0)
   try:
@@ -161,7 +164,7 @@ def test_a_staged_root_does_not_claim_the_hosts_clang(tmp_path,
   """A directory cannot answer whether clang is installed."""
   build = _fake_build_dir(tmp_path, manifest)
   root = tmp_path / "root"
-  f_install.stage(manifest, build, REPO, root, with_pip=False)
+  f_install.stage(manifest, build, REPO, root, with_fwl=False)
   report = f_install.verify(manifest, root=root)
   assert report.scope is Scope.STAGED
   for host_item in ("ext-clang", "ext-python3", "mount-bpffs"):
@@ -172,12 +175,19 @@ def test_a_staged_root_defers_the_compiler_import(tmp_path, manifest):
   """fwl staged as a file is not fwl proven to import."""
   build = _fake_build_dir(tmp_path, manifest)
   root = tmp_path / "root"
-  f_install.stage(manifest, build, REPO, root, with_pip=False)
+  f_install.stage(manifest, build, REPO, root, with_fwl=False)
   assert _finding(report_of(manifest, root), "fwl").state is (
     State.MISSING)
-  fwl = root / "usr/local/bin/fwl"
+  fwl = root / "usr/bin/fwl"
   fwl.parent.mkdir(parents=True, exist_ok=True)
   fwl.write_text("#!/bin/sh\n")
+  # A launcher with no package behind it is still not a compiler.
+  finding = _finding(report_of(manifest, root), "fwl")
+  assert finding.state is State.MISSING
+  assert "package" in finding.detail
+  package = root / "usr/lib/f/python/fwl"
+  package.mkdir(parents=True)
+  (package / "__init__.py").write_text("")
   assert _finding(report_of(manifest, root), "fwl").state is (
     State.NOT_CHECKED)
 def report_of(manifest, root):
@@ -195,23 +205,26 @@ def test_optional_missing_is_degraded_not_incomplete(tmp_path,
   """
   build = _fake_build_dir(tmp_path, manifest)
   root = tmp_path / "root"
-  f_install.stage(manifest, build, REPO, root, with_pip=False)
+  f_install.stage(manifest, build, REPO, root, with_fwl=False)
   _complete_a_staged_root(root)
   assert report_of(manifest, root).verdict is Verdict.COMPLETE
-  shutil.rmtree(root / "usr/local/share/f/networkd")
+  shutil.rmtree(root / "usr/share/f/networkd")
   report = report_of(manifest, root)
   assert report.verdict is Verdict.DEGRADED
   assert _finding(report, "networkd-examples").state is State.MISSING
 def _complete_a_staged_root(root):
-  """Stand in for the pieces `stage --no-pip` leaves out."""
-  fwl = root / "usr/local/bin/fwl"
+  """Stand in for the pieces `stage --no-fwl` leaves out."""
+  fwl = root / "usr/bin/fwl"
   fwl.parent.mkdir(parents=True, exist_ok=True)
   fwl.write_text("#!/bin/sh\n")
+  package = root / "usr/lib/f/python/fwl"
+  package.mkdir(parents=True, exist_ok=True)
+  (package / "__init__.py").write_text("")
 def test_a_shadowing_networkd_unit_is_a_conflict(tmp_path, manifest):
   """The v0.1 example that quietly takes eth0 away from the model."""
   build = _fake_build_dir(tmp_path, manifest)
   root = tmp_path / "root"
-  f_install.stage(manifest, build, REPO, root, with_pip=False)
+  f_install.stage(manifest, build, REPO, root, with_fwl=False)
   _complete_a_staged_root(root)
   stale = root / "etc/systemd/network/10-eth0.network"
   stale.parent.mkdir(parents=True, exist_ok=True)
@@ -229,14 +242,14 @@ def test_remove_stale_deletes_it_and_says_so(tmp_path, manifest):
   stale.write_text("[Match]\nName=lan*\n")
 
   actions = f_install.stage(manifest, build, REPO, root,
-                            with_pip=False)
+                            with_fwl=False)
   assert stale.exists(), "stage must not delete without being asked"
   refused = next(a for a in actions
                  if a.item.id == "stale-networkd-lan")
   assert not refused.done and "--remove-stale" in refused.detail
 
   actions = f_install.stage(manifest, build, REPO, root,
-                            with_pip=False, remove_stale=True)
+                            with_fwl=False, remove_stale=True)
   assert not stale.exists()
   removed = next(a for a in actions
                  if a.item.id == "stale-networkd-lan")
@@ -251,7 +264,7 @@ def test_a_missing_required_source_writes_nothing(tmp_path, manifest):
                           omit=("f-confd", "f-sysconf"))
   root = tmp_path / "root"
   with pytest.raises(FileNotFoundError) as caught:
-    f_install.stage(manifest, build, REPO, root, with_pip=False)
+    f_install.stage(manifest, build, REPO, root, with_fwl=False)
   message = str(caught.value)
   assert "f-confd" in message and "f-sysconf" in message
   assert not root.exists() or not any(root.rglob("*"))
@@ -262,16 +275,16 @@ def test_a_missing_optional_source_is_reported_and_skipped(
   repo = _repo_without(tmp_path, "deploy/networkd")
   root = tmp_path / "root"
   actions = f_install.stage(manifest, build, repo, root,
-                            with_pip=False)
+                            with_fwl=False)
   skipped = next(a for a in actions
                  if a.item.id == "networkd-examples")
   assert not skipped.done and "optional" in skipped.detail
-  assert (root / "usr/local/bin/fd").exists()
+  assert (root / "usr/bin/fd").exists()
 def test_stage_then_verify_is_complete(tmp_path, manifest):
   """The round trip: everything the manifest names ends up staged."""
   build = _fake_build_dir(tmp_path, manifest)
   root = tmp_path / "root"
-  f_install.stage(manifest, build, REPO, root, with_pip=False)
+  f_install.stage(manifest, build, REPO, root, with_fwl=False)
   _complete_a_staged_root(root)
   report = report_of(manifest, root)
   bad = [f for f in report.findings if not f.ok]
@@ -282,7 +295,7 @@ def test_staged_trees_are_not_empty(tmp_path, manifest):
   """A `tree` that copied nothing is not a tree that is present."""
   build = _fake_build_dir(tmp_path, manifest)
   root = tmp_path / "root"
-  f_install.stage(manifest, build, REPO, root, with_pip=False)
+  f_install.stage(manifest, build, REPO, root, with_fwl=False)
   assert (root / "usr/share/einheit-ui/templates/fw"
           "/dashboard.html.inja").exists()
   for entry in (root / "usr/share/einheit-ui/assets").iterdir():
@@ -294,7 +307,7 @@ def test_an_empty_tree_is_reported_as_empty(tmp_path, manifest):
   """Present-but-empty is its own answer, not 'present'."""
   build = _fake_build_dir(tmp_path, manifest)
   root = tmp_path / "root"
-  f_install.stage(manifest, build, REPO, root, with_pip=False)
+  f_install.stage(manifest, build, REPO, root, with_fwl=False)
   _complete_a_staged_root(root)
   assets = root / "usr/share/einheit-ui/assets"
   for child in list(assets.iterdir()):
@@ -336,11 +349,11 @@ def test_main_verify_returns_the_verdicts_code(tmp_path, manifest,
   """The CLI's exit status is the machine-readable answer."""
   build = _fake_build_dir(tmp_path, manifest)
   root = tmp_path / "root"
-  f_install.stage(manifest, build, REPO, root, with_pip=False)
+  f_install.stage(manifest, build, REPO, root, with_fwl=False)
   _complete_a_staged_root(root)
   assert f_install.main(
     ["--manifest", str(MANIFEST), "verify", "--root", str(root)]) == 0
-  (root / "usr/local/bin/fd").unlink()
+  (root / "usr/bin/fd").unlink()
   assert f_install.main(
     ["--manifest", str(MANIFEST), "verify", "--root", str(root)]) == 1
   out = capsys.readouterr().out
@@ -350,12 +363,12 @@ def test_json_report_carries_the_reasons(tmp_path, manifest):
   build = _fake_build_dir(tmp_path, manifest, omit=("f-sysconf",))
   root = tmp_path / "root"
   try:
-    f_install.stage(manifest, build, REPO, root, with_pip=False)
+    f_install.stage(manifest, build, REPO, root, with_fwl=False)
   except FileNotFoundError:
     pass
   build = _fake_build_dir(tmp_path / "b2", manifest)
-  f_install.stage(manifest, build, REPO, root, with_pip=False)
-  (root / "usr/local/bin/f-sysconf").unlink()
+  f_install.stage(manifest, build, REPO, root, with_fwl=False)
+  (root / "usr/bin/f-sysconf").unlink()
   blob = f_install.report_to_json(report_of(manifest, root))
   assert blob["verdict"] == "incomplete"
   entry = next(i for i in blob["items"] if i["id"] == "f-sysconf")
@@ -437,15 +450,15 @@ def test_a_running_binary_can_be_replaced(tmp_path, manifest):
   """
   build = _fake_build_dir(tmp_path, manifest)
   root = tmp_path / "root"
-  f_install.stage(manifest, build, REPO, root, with_pip=False)
-  binary = root / "usr/local/bin/fd"
+  f_install.stage(manifest, build, REPO, root, with_fwl=False)
+  binary = root / "usr/bin/fd"
   binary.write_text("#!/bin/sh\nsleep 30\n")
   binary.chmod(0o755)
   running = subprocess.Popen([str(binary)])
   try:
     (build / "fd").write_text("#!/bin/sh\necho new\n")
     actions = f_install.stage(manifest, build, REPO, root,
-                              with_pip=False)
+                              with_fwl=False)
     replaced = next(a for a in actions if a.item.id == "fd")
     assert replaced.done, replaced.detail
     assert "echo new" in binary.read_text()
@@ -459,19 +472,86 @@ def test_one_unwritable_item_does_not_stop_the_rest(tmp_path,
     pytest.skip("root can write anywhere")
   build = _fake_build_dir(tmp_path, manifest)
   root = tmp_path / "root"
-  f_install.stage(manifest, build, REPO, root, with_pip=False)
-  closed = root / "lib/systemd/system"
+  f_install.stage(manifest, build, REPO, root, with_fwl=False)
+  closed = root / "usr/lib/systemd/system"
   mode = closed.stat().st_mode
   closed.chmod(0o500)
   try:
     actions = f_install.stage(manifest, build, REPO, root,
-                              with_pip=False)
+                              with_fwl=False)
   finally:
     closed.chmod(stat.S_IMODE(mode))
   blocked = {a.item.id for a in actions if not a.done}
   assert "unit-fd" in blocked and "unit-f-confd" in blocked, blocked
   # Everything outside that directory still went in, and every one of
   # them is reported as done rather than swallowed by the first error.
-  assert (root / "usr/local/bin/fd").exists()
-  assert (root / "usr/local/share/f/firstboot.py").exists()
+  assert (root / "usr/bin/fd").exists()
+  assert (root / "usr/share/f/firstboot.py").exists()
   assert "fd" not in blocked and "firstboot" not in blocked
+def test_the_compiler_is_installed_without_pip(tmp_path, manifest):
+  """A package tree and a launcher, and nothing written to site-packages.
+
+  This replaced `pip install --break-system-packages`, which wrote the
+  compiler into the Python installation apt owns.
+  """
+  build = _fake_build_dir(tmp_path, manifest)
+  root = tmp_path / "root"
+  actions = f_install.stage(manifest, build, REPO, root)
+  done = next(a for a in actions if a.item.id == "fwl")
+  assert done.done, done.detail
+  package = root / "usr/lib/f/python/fwl"
+  assert (package / "grammar.lark").exists()
+  assert not list(package.rglob("__pycache__"))
+  # VERSION is a link in the repository; the installed copy is a file
+  # with the same text, or it would dangle on the box.
+  version = package / "VERSION"
+  assert version.is_file() and not version.is_symlink()
+  assert version.read_text() == (REPO / "VERSION").read_text()
+  launcher = root / "usr/bin/fwl"
+  assert os.access(launcher, os.X_OK)
+  assert launcher.read_text().startswith("#!/usr/bin/python3 -I")
+  assert not list(root.rglob("site-packages"))
+  assert not list(root.rglob("dist-packages"))
+def test_the_launcher_runs_the_staged_compiler(tmp_path, manifest):
+  """The launcher finds its package relative to itself.
+
+  Run from the staged root rather than from /usr/bin, which is the
+  point: the same file works at any prefix and in any root.
+  """
+  # As the launcher's `-I` sees it: the distribution's packages, not a
+  # user site or a venv this test happens to run in.
+  probe = subprocess.run([sys.executable, "-I", "-c",
+                          "import lark, click, yaml"],
+                         capture_output=True, check=False)
+  if probe.returncode != 0:
+    pytest.skip("python3-lark/click/yaml are not installed system-wide")
+  build = _fake_build_dir(tmp_path, manifest)
+  root = tmp_path / "root"
+  f_install.stage(manifest, build, REPO, root)
+  proc = subprocess.run(
+    [sys.executable, "-I", str(root / "usr/bin/fwl"), "version"],
+    capture_output=True, text=True, cwd=str(tmp_path))
+  assert proc.returncode == 0, proc.stderr
+  assert proc.stdout.strip() == (REPO / "VERSION").read_text().strip()
+def test_ui_sources_follow_the_build(tmp_path, manifest):
+  """The UI trees come from wherever the build took einheit-ui from.
+
+  A release build fetches the pinned framework into the build
+  directory; there is no ../ui beside the checkout to copy from.
+  """
+  ui = tmp_path / "fetched-ui"
+  (ui / "templates").mkdir(parents=True)
+  (ui / "assets").mkdir()
+  build = _fake_build_dir(tmp_path, manifest)
+  (build / "frameworks.json").write_text(json.dumps(
+    {"cli_dir": str(tmp_path / "fetched-cli"), "ui_dir": str(ui)}))
+  item = _item(manifest, "ui-assets")
+  assert f_install.source_path(item, build, REPO) == (
+    ui / "assets").resolve()
+def test_an_old_prefix_is_stale_only_when_it_is_not_this_one():
+  """/usr/local/bin/fd shadows /usr/bin/fd on PATH, unless it IS the
+  install."""
+  usr = f_install.load_manifest(MANIFEST)
+  assert "stale-usr-local-fd" in {i.id for i in usr.absent}
+  local = f_install.load_manifest(MANIFEST, prefix="/usr/local")
+  assert "stale-usr-local-fd" not in {i.id for i in local.absent}

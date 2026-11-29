@@ -64,7 +64,7 @@ config:
       compiled_dir:
         type: string
         help: "Directory for compiled bundles"
-        default: "/usr/share/f/compiled"
+        default: "/var/lib/f/compiled"
       default_action:
         type: enum
         values: [allow, drop]

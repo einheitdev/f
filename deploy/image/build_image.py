@@ -72,17 +72,15 @@ import f_install  # noqa: E402
 # an image build that reaches the internet from inside an emulated
 # aarch64 chroot fails the way this one did: pypi.org answers with
 # AAAA records only, wget's problem one layer up, and pip sat in
-# `Installing build dependencies: started` for twenty minutes. The
-# compiler is installed `--no-build-isolation --no-deps` now, so the
-# only thing the chroot needs is the archive it was bootstrapped
-# from. lark 1.2.2 >= 1.1 and click 8.1.8 >= 8.0 satisfy
-# fwl/pyproject.toml; a version skew there is a build failure, which
-# is the right place for it.
+# `Installing build dependencies: started` for twenty minutes. Nothing
+# is built in the chroot now: `f-install stage` copies the compiler's
+# package tree and a launcher (no pip at all), so the only thing the
+# chroot needs is the archive it was bootstrapped from. lark 1.2.2 >=
+# 1.1 and click 8.1.8 >= 8.0 satisfy fwl/pyproject.toml.
 PACKAGES = [
   "systemd", "systemd-resolved", "dbus", "openssh-server",
-  "python3", "python3-pip", "python3-yaml",
+  "python3", "python3-yaml",
   "python3-lark", "python3-click",
-  "python3-setuptools", "python3-setuptools-scm", "python3-wheel",
   "clang", "llvm", "libbpf1", "libbpf-dev", "libzmq5", "libyaml-cpp0.8",
   # `einheit-f-ui` links libssl/libcrypto directly since Crow was
   # built with SSL on (2026-08-16). `curl` and `ca-certificates`
@@ -298,8 +296,12 @@ def build(build_dir, out_dir, suite, arch, skip_bootstrap=False,
   if not skip_bootstrap:
     debootstrap(rootfs, suite, arch, mirror, workdir=out_dir)
 
+  # The compiler is staged like everything else now: a package tree
+  # under /usr/lib/f/python and a launcher, with its dependencies
+  # from the python3-lark/click/yaml packages above. It used to be
+  # `pip3 install --break-system-packages` inside the chroot.
   actions = f_install.stage(manifest, build_dir, REPO, rootfs,
-                            remove_stale=True, with_pip=False)
+                            remove_stale=True)
   for action in actions:
     print(f"{'ok  ' if action.done else 'SKIP'} {action.item.id:<22} "
           f"{action.detail}")
@@ -307,27 +309,13 @@ def build(build_dir, out_dir, suite, arch, skip_bootstrap=False,
   # `stage` reports what it could not do and carries on, deliberately:
   # an installer that stops at the first awkward file leaves a box in
   # a state nothing describes. The judgement is the caller's, and it
-  # was not being made. The python-package is excluded because this
-  # script installs the compiler into the chroot itself, a few lines
-  # below, and `stage` is told not to.
-  refused = [a for a in actions
-             if not a.done and a.item.required
-             and a.item.kind != "python-package"]
+  # was not being made.
+  refused = [a for a in actions if not a.done and a.item.required]
   if refused:
     raise FileNotFoundError(
       f"{len(refused)} required item(s) were not staged; the image "
       f"would be missing them:\n" + "\n".join(
         f"  {a.item.id:<20} {a.detail}" for a in refused))
-
-  # The compiler is pure Python and its dependencies are too, so it
-  # can be installed into the chroot rather than cross-built.
-  fwl_src = rootfs / "usr/local/lib/fwl"
-  run(["sudo", "mkdir", "-p", fwl_src])
-  run(["sudo", "cp", "-r", REPO / "fwl/fwl", fwl_src])
-  run(["sudo", "cp", REPO / "fwl/pyproject.toml", fwl_src])
-  run(["sudo", "chroot", rootfs, "pip3", "install",
-       "--break-system-packages", "--no-build-isolation", "--no-deps",
-       "/usr/local/lib/fwl/"])
 
   enable_units(rootfs, ["systemd-networkd", "f-firstboot", "ssh"])
   mask_units(rootfs, SUPERSEDED_UNITS)

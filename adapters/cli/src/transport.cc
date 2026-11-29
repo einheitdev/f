@@ -4490,7 +4490,12 @@ class FLocalTransport final
   auto HandleShowStorage(const proto::Request& req)
       -> proto::Response {
     sc::StorageSource src;
-    src.retention.compiled_dir = cfg_.compiled_dir;
+    // The default is resolved the way fd resolves it, so a box still
+    // booting from the pre-0.2 location reports the bundles it runs.
+    src.retention.compiled_dir =
+        cfg_.compiled_dir == ::f::kBundleDir
+            ? ::f::ChooseBundleDir("").dir
+            : cfg_.compiled_dir;
     auto r = sc::QueryStorage(src);
     return MakeOk(req.id, {
         {"availability",

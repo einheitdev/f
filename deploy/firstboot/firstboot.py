@@ -16,7 +16,7 @@ What it produces:
     forwarding sysctl, the IPv6 stance, and the dnsmasq/chrony configs
     for whatever services the model binds — via `f-sysconf apply`.
   * `/etc/f/rules.fw` and a compiled bundle under
-    `/usr/share/f/compiled`, with `current` pointing at it, so `fd`
+    `/var/lib/f/compiled`, with `current` pointing at it, so `fd`
     cold-boots into a policy rather than into the built-in fallback.
   * the services that model needs, enabled and started.
 
@@ -119,12 +119,12 @@ class Firstboot:
     self.system_yaml = self.etc_f / "system.yaml"
     self.fd_yaml = self.etc_f / "fd.yaml"
     self.fd_yaml_template = self._at(
-      "/usr/local/share/f/fd.yaml")
+      "/usr/share/f/fd.yaml")
     self.rules = self.etc_f / "rules.fw"
-    self.compiled = self._at("/usr/share/f/compiled")
+    self.compiled = self._at("/var/lib/f/compiled")
     self.marker = self.etc_f / ".provisioned"
     self.report_path = self._at("/var/lib/f/firstboot.json")
-    self.f_install = self._at("/usr/local/bin/f-install")
+    self.f_install = self._at("/usr/bin/f-install")
     self.f_sysconf = "f-sysconf"
     self.fwl = "fwl"
     self.steps = []
@@ -285,7 +285,7 @@ class Firstboot:
         f"has: {lines}",
         "Refused rather than ignored: a file describing a v0.1 box "
         "would otherwise provision a box that is not the one it "
-        "describes. /usr/local/share/f/f-provision.yaml.example is "
+        "describes. /usr/share/f/f-provision.yaml.example is "
         "the current shape.")
     self.provision = doc
     return self.record("read provisioning", Outcome.DONE,
@@ -731,7 +731,7 @@ def render_default_system(ports, when):
     "# split these ports into zones, put the uplink in its own one,",
     "# and add `masquerade` / `redirect to <uplink>` to the inside",
     "# zone's block in /etc/f/rules.fw. See",
-    "# /usr/local/share/f/system.yaml.example and docs/howto/.",
+    "# /usr/share/f/system.yaml.example and docs/howto/.",
     "#",
     "# Each name below is pinned to the MAC it was found on, so it",
     "# keeps meaning the same port. Renaming one here means the box",

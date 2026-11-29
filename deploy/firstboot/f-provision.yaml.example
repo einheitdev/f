@@ -25,7 +25,7 @@ ssh_keys:
 # The `system:` block is /etc/f/system.yaml, verbatim. There is no
 # second schema to keep in step, and `f-sysconf check` validates it
 # before the box is provisioned with it. See
-# /usr/local/share/f/system.yaml.example for every key it accepts and
+# /usr/share/f/system.yaml.example for every key it accepts and
 # the reasoning behind each one.
 #
 #     physical port  ->  interface  ->  zone  ->  services bind here

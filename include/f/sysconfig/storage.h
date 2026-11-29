@@ -6,7 +6,7 @@
 /// working hardest.
 ///
 /// **Compiled bundles.** Every `kReloadProg` writes a new
-/// timestamped directory under `/usr/share/f/compiled/` and repoints
+/// timestamped directory under `/var/lib/f/compiled/` and repoints
 /// `current` at it. Nothing ever removed the old ones — the rig
 /// carries ~500. Each is small, so this is not an emergency; it is an
 /// unbounded set with no policy, which is the same thing arriving
@@ -36,7 +36,7 @@ namespace f::sysconfig {
 
 /// Where compiled bundles land and how many to keep.
 struct RetentionPolicy {
-  std::string compiled_dir = "/usr/share/f/compiled";
+  std::string compiled_dir = "/var/lib/f/compiled";
   /// How many bundles to keep, newest first. The one `current` points
   /// at is always kept regardless, because deleting the running
   /// policy to save disk space would be an outage caused by tidying.

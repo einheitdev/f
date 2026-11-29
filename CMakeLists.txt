@@ -490,36 +490,70 @@ target_compile_definitions(einheit-f-ui PRIVATE
 # ============================================================================
 # Install rules
 #
-# `deploy/manifest.yaml` is the authority on what a box needs; these
-# rules are the convenience path for a native build on a development
-# machine, and `deploy/tests/test_manifest_covers_build.py` fails if the
-# two ever disagree about which binaries ship. For a cross build or a
-# real appliance, use the manifest:
+# What a box needs, at the paths a package puts them: binaries under
+# the prefix (/usr for the release preset and the .deb), configuration
+# in /etc/f, state in /var/lib/f. /run/f is a RuntimeDirectory= of the
+# units, created at start and never packaged.
 #
-#   deploy/f_install.py stage --build-dir build-aarch64 --root <rootfs>
-#   deploy/f_install.py verify
+# `deploy/manifest.yaml` is the enumeration of the same set with a
+# sentence on what breaks without each item, and `f-install verify
+# --root` checks an unpacked .deb against it (ci/build.py does, on
+# every build). `deploy/tests/test_manifest_covers_build.py` fails if
+# the binaries named here and there ever disagree.
+#
+# Everything is COMPONENT f, and the package is built from that
+# component alone: the frameworks' own install rules (headers, the
+# einheit-ui binary) are not part of a firewall.
 # ============================================================================
+set(F_SHARE ${CMAKE_INSTALL_DATADIR}/f)
+# Absolute whatever the prefix: these are the paths the daemons read
+# (include/f/paths.h), not ones the install chooses. A /usr/local build
+# that put them under /usr/local/etc would install a box fd cannot find
+# its configuration on.
+set(F_ETC /etc/f)
+set(F_STATE /var/lib/f)
+set(F_LOG /var/log/f)
+# Literal `lib`, not CMAKE_INSTALL_LIBDIR: on Debian that is the
+# multiarch triplet, and a unit file is not an architecture-specific
+# library. systemd reads <prefix>/lib/systemd/system.
+set(F_UNIT_DIR lib/systemd/system)
+
 install(TARGETS fd fctl f-sysconf f-confd einheit-f einheit-f-ui
-  RUNTIME DESTINATION bin
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+  COMPONENT f
 )
-install(FILES deploy/fd.yaml
-  DESTINATION share/f
+install(PROGRAMS deploy/f_install.py
+  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-install COMPONENT f)
+install(PROGRAMS deploy/f_datapath_tune.py
+  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-datapath-tune
+  COMPONENT f)
+
+# The compiler: a private package tree and the launcher that finds it.
+# deploy/fwl_launcher.py says why this is not pip. fwl/fwl/VERSION is a
+# link into the repository and would dangle on a box, so the file it
+# points at is installed in its place.
+install(PROGRAMS deploy/fwl_launcher.py
+  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME fwl COMPONENT f)
+install(DIRECTORY fwl/fwl/
+  DESTINATION lib/f/python/fwl
+  COMPONENT f
+  PATTERN "__pycache__" EXCLUDE
+  PATTERN "*.pyc" EXCLUDE
+  PATTERN "VERSION" EXCLUDE
 )
+install(FILES VERSION DESTINATION lib/f/python/fwl COMPONENT f)
+
 install(FILES
-  deploy/systemd/fd.service
-  deploy/systemd/einheit-f-ui.service
-  deploy/systemd/f-firstboot.service
-  deploy/systemd/f-dnsmasq.service
-  deploy/systemd/f-chrony.service
-  deploy/systemd/f-confd.service
-  DESTINATION lib/systemd/system
+  deploy/fd.yaml
+  deploy/datapath.yaml
+  deploy/system.yaml.example
+  deploy/firstboot/f-provision.yaml.example
+  deploy/manifest.yaml
+  DESTINATION ${F_SHARE}
+  COMPONENT f
 )
-install(FILES deploy/system.yaml.example
-  DESTINATION share/f
-)
-install(FILES deploy/firstboot/f-provision.yaml.example
-  DESTINATION share/f
-)
+install(PROGRAMS deploy/firstboot/firstboot.py
+  DESTINATION ${F_SHARE} COMPONENT f)
 # Reference only. Deliberately NOT installed into /etc/systemd/network:
 # `10-eth0.network` sorts before the model's own `10-f-eth0.network` and
 # would silently win, configuring the uplink from a v0.1 example instead
@@ -527,18 +561,43 @@ install(FILES deploy/firstboot/f-provision.yaml.example
 install(FILES
   deploy/networkd/10-eth0.network
   deploy/networkd/20-lan.network
-  DESTINATION share/f/networkd
+  DESTINATION ${F_SHARE}/networkd
+  COMPONENT f
 )
-install(FILES deploy/manifest.yaml
-  DESTINATION share/f
+
+install(FILES
+  deploy/systemd/fd.service
+  deploy/systemd/einheit-f-ui.service
+  deploy/systemd/f-firstboot.service
+  deploy/systemd/f-dnsmasq.service
+  deploy/systemd/f-chrony.service
+  deploy/systemd/f-confd.service
+  deploy/systemd/f-datapath-tune.service
+  DESTINATION ${F_UNIT_DIR}
+  COMPONENT f
 )
-install(PROGRAMS deploy/f_install.py
-  DESTINATION bin
-  RENAME f-install
-)
-install(PROGRAMS deploy/firstboot/firstboot.py
-  DESTINATION share/f
-)
+
+# The dashboard's pages: the framework's, from whichever tree the build
+# used, and the firewall adapter's beside them under fw/.
+install(DIRECTORY ${F_UI_SOURCE_DIR}/templates/
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/einheit-ui/templates
+  COMPONENT f)
+install(DIRECTORY ${F_UI_SOURCE_DIR}/assets/
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/einheit-ui/assets
+  COMPONENT f)
+install(DIRECTORY adapters/ui/templates/
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/einheit-ui/templates
+  COMPONENT f)
+
+# The directories the units and fd expect to exist. /var/lib/f/compiled
+# is where bundles live (f/paths.h); it is created empty, and a box has
+# no policy until firstboot or `fwl compile --bundle` puts one there.
+foreach(_dir ${F_ETC} ${F_ETC}/generated ${F_STATE} ${F_STATE}/compiled
+             ${F_LOG})
+  install(DIRECTORY DESTINATION ${_dir} COMPONENT f)
+endforeach()
+
+include(cmake/package.cmake)
 
 # ============================================================================
 # Tests

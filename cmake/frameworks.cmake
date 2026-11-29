@@ -90,3 +90,9 @@ f_resolve_framework(einheit_cli F_CLI_DIR
 f_resolve_framework(einheit_ui F_UI_DIR
   "${CMAKE_CURRENT_SOURCE_DIR}/../ui"
   "${F_UI_GIT_REPOSITORY}" "${F_UI_PIN}" F_UI_SOURCE_DIR)
+
+# For deploy/f_install.py, which stages the UI's templates and assets
+# from whichever tree the build used: there may be no ../ui at all.
+file(WRITE ${CMAKE_BINARY_DIR}/frameworks.json
+"{\"cli_dir\": \"${F_CLI_SOURCE_DIR}\", \"ui_dir\": \"${F_UI_SOURCE_DIR}\", \
+\"cli_pin\": \"${F_CLI_PIN}\", \"ui_pin\": \"${F_UI_PIN}\"}\n")

@@ -11,7 +11,7 @@ Wants=network-pre.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/f-confd \
+ExecStart=/usr/bin/f-confd \
   --config /etc/f/system.yaml \
   --state-dir /var/lib/f/confd \
   --control ipc:///run/f/confd.sock \

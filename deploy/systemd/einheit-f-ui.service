@@ -19,7 +19,7 @@ Type=simple
 # Do NOT widen this back to 0.0.0.0 to "make the dashboard work". The
 # thing that makes it safe to expose is authentication and TLS, and
 # neither exists yet.
-ExecStart=/usr/local/bin/einheit-f-ui \
+ExecStart=/usr/bin/einheit-f-ui \
     --bind 127.0.0.1 \
     --port 443 \
     --socket ipc:///run/f/control.sock \

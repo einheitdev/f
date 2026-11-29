@@ -114,7 +114,7 @@ cmake --build --preset debug
 Start the daemon. It attaches to the interfaces the bundle's zones name — there is no interface flag, because a list that disagreed with the policy was a box enforcing something nobody wrote:
 
 ```bash
-sudo ./build/fd run --bundle-dir /usr/share/f/compiled
+sudo ./build/fd run --bundle-dir /var/lib/f/compiled
 ```
 
 Start the web dashboard:

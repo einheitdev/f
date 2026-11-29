@@ -41,7 +41,7 @@ There was no such list until recently, and the cost of not having one was this: 
 
 Optional, and skipping it is a real choice rather than a mistake. Without it the box comes up in the safe default shape described in [step 4](#4-what-you-get) — every port pinned to the MAC it was found on, all in one zone, each asking for a DHCP address, and a policy that drops what it was not asked for. That box filters and does not route, and the `system.yaml` it writes says so in its own comments.
 
-With it, the box comes up as the gateway you described. Copy `/usr/local/share/f/f-provision.yaml.example` to the boot partition as `f-provision.yaml` and edit it:
+With it, the box comes up as the gateway you described. Copy `/usr/share/f/f-provision.yaml.example` to the boot partition as `f-provision.yaml` and edit it:
 
 ```yaml
 hostname: fw-edge-01
@@ -101,7 +101,7 @@ It is run through `fwl check` before anything is compiled. A policy that does no
 [    done] read provisioning: read /boot/f-provision.yaml
 [    done] hostname: fw-edge-01
 [    done] ssh keys: 1 added, 0 already present
-[    done] fd.yaml: from /usr/local/share/f/fd.yaml
+[    done] fd.yaml: from /usr/share/f/fd.yaml
 [    done] system.yaml: from /boot/f-provision.yaml
 [    done] apply system: 7 artifact(s) written
 [    done] network: networkd reloaded
@@ -231,7 +231,7 @@ On a box that is missing something, every gap is printed with the unit it breaks
 
 ```
 BINARIES
-  MISSING            f-confd                /usr/local/bin/f-confd
+  MISSING            f-confd                /usr/bin/f-confd
                      needed by: f-confd.service
                      Owns the commit-confirmed revert timer, which is the only
                      thing standing between a wrong address and a box you
@@ -246,7 +246,7 @@ BINARIES
 **From the console:**
 
 ```
-$ sudo /usr/local/share/f/firstboot.py
+$ sudo /usr/share/f/firstboot.py
 ```
 
 **Over SSH, it refuses:**

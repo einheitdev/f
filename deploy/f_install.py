@@ -39,14 +39,19 @@ import yaml
 
 # Where to look for the manifest, in order. The first is the repo,
 # where this file sits next to it; the rest are where an installed box
-# has it. `f-install` is installed as /usr/local/bin/f-install, so the
+# has it. `f-install` is installed as /usr/bin/f-install, so the
 # repo-relative guess is wrong there and would make the tool report
-# "no manifest" on precisely the box it exists to check.
+# "no manifest" on precisely the box it exists to check. /usr/local is
+# where every install before 2026-11-29 put it.
 MANIFEST_SEARCH = (
   Path(__file__).resolve().parent / "manifest.yaml",
-  Path("/usr/local/share/f/manifest.yaml"),
   Path("/usr/share/f/manifest.yaml"),
+  Path("/usr/local/share/f/manifest.yaml"),
 )
+# The launcher installed as `{prefix}/bin/fwl`, shared with the CMake
+# install rules so the .deb and a staged root carry the same file. Its
+# docstring says why there is no pip here.
+FWL_LAUNCHER = "deploy/fwl_launcher.py"
 def default_manifest():
   """The first manifest that exists, or the first path we looked at.
 
@@ -118,6 +123,9 @@ class Item:
   why: str = ""
   verify_command: list = dataclasses.field(default_factory=list)
   installed_by: str = ""
+  # python-package only: where the package tree goes. The launcher is
+  # `dest`.
+  lib_dest: str = ""
 
   @property
   def required(self):
@@ -184,11 +192,14 @@ class Manifest:
       prefix: Override for the document's own `prefix`.
     """
     self.version = doc.get("version", 0)
-    self.prefix = prefix or doc.get("prefix", "/usr/local")
+    self.prefix = prefix or doc.get("prefix", "/usr")
     self.components = [self._item(e, e.get("kind", "file"))
                        for e in doc.get("components", [])]
+    # An entry that names what an old prefix left behind is not stale
+    # when that is the prefix being installed to now.
     self.absent = [self._item(e, "absent")
-                   for e in doc.get("absent", [])]
+                   for e in doc.get("absent", [])
+                   if e.get("skip_when_prefix") != self.prefix]
     self.not_deployed = list(doc.get("not_deployed", []))
 
   def _item(self, entry, kind):
@@ -199,6 +210,9 @@ class Manifest:
     kwargs.setdefault("group", "absent" if kind == "absent" else "")
     kwargs["dest"] = str(entry.get("dest", "")).replace(
       "{prefix}", self.prefix)
+    if "lib_dest" in entry:
+      kwargs["lib_dest"] = str(entry["lib_dest"]).replace(
+        "{prefix}", self.prefix)
     return Item(**kwargs)
 
   @property
@@ -311,6 +325,13 @@ def verify(manifest, root="/", run=subprocess.run):
         "host-provided; only a live box can answer this"))
       continue
     state, detail = _check_path(_under(root, item.dest), item.kind)
+    # A launcher without the package it launches is not a compiler.
+    if (state is State.PRESENT and item.kind == "python-package"
+        and item.lib_dest):
+      tree = _under(root, item.lib_dest) / Path(item.source).name
+      state, detail = _check_path(tree, "tree")
+      if state is not State.PRESENT:
+        detail = f"launcher present, package {state.value} at {tree}"
     # A binary that is present and cannot load is not present in any
     # sense the operator cares about. Only on the target: ldd on a
     # staged root would answer for the build host, and for a cross
@@ -361,10 +382,35 @@ def _run_verify(item, run):
   return State.MISSING, (
     f"{' '.join(item.verify_command)} failed: "
     f"{detail[-1] if detail else 'exit ' + str(proc.returncode)}")
+def framework_dirs(build_dir, repo_root):
+  """Where the build took einheit-cli and einheit-ui from.
+
+  CMake writes `frameworks.json` into the build directory
+  (cmake/frameworks.cmake), because the frameworks may be a pinned
+  fetch inside the build tree rather than sibling checkouts. A build
+  directory without one (older than the file) falls back to the
+  siblings, which is what every build used to require.
+
+  Returns:
+    A mapping with "cli_dir" and "ui_dir".
+  """
+  dirs = {"cli_dir": str(Path(repo_root).parent / "cli"),
+          "ui_dir": str(Path(repo_root).parent / "ui")}
+  record = Path(build_dir) / "frameworks.json"
+  try:
+    with open(record, "r", encoding="utf-8") as handle:
+      dirs.update({k: v for k, v in json.load(handle).items()
+                   if k in dirs and v})
+  except (OSError, ValueError):
+    pass
+  return dirs
 def source_path(item, build_dir, repo_root):
   """Where an item's content comes from on the build host."""
   if not item.source:
     return None
+  if item.source.startswith("{"):
+    source = item.source.format(**framework_dirs(build_dir, repo_root))
+    return Path(source).resolve()
   base = Path(build_dir) if item.kind == "binary" else Path(repo_root)
   return (base / item.source).resolve()
 def preflight(manifest, build_dir, repo_root):
@@ -390,7 +436,7 @@ class Action:
   done: bool
   detail: str = ""
 def stage(manifest, build_dir, repo_root, root, run=subprocess.run,
-          remove_stale=False, with_pip=True):
+          remove_stale=False, with_fwl=True):
   """Put the deployable set into a root.
 
   Args:
@@ -402,7 +448,7 @@ def stage(manifest, build_dir, repo_root, root, run=subprocess.run,
     remove_stale: Delete the `absent` entries instead of reporting
       them. firstboot passes this; a hand install is told about them
       and decides.
-    with_pip: Install the Python compiler package. Off in tests, and
+    with_fwl: Install the Python compiler package. Off in tests, and
       off when the caller has another way to get fwl onto the box.
 
   Returns:
@@ -433,7 +479,7 @@ def stage(manifest, build_dir, repo_root, root, run=subprocess.run,
       continue
     try:
       actions.append(_stage_one(
-        item, build_dir, repo_root, root, run, with_pip))
+        item, build_dir, repo_root, root, with_fwl))
     except OSError as exc:
       # Report it and carry on. An installer that stops at the first
       # awkward file leaves a box in a state nothing describes, and
@@ -456,7 +502,7 @@ def stage(manifest, build_dir, repo_root, root, run=subprocess.run,
       path.unlink()
     actions.append(Action(item, True, f"removed {path}"))
   return actions
-def _stage_one(item, build_dir, repo_root, root, run, with_pip):
+def _stage_one(item, build_dir, repo_root, root, with_fwl):
   """Install a single manifest item into a root."""
   dest = _under(root, item.dest)
   if item.kind in ("external", "mount"):
@@ -467,13 +513,14 @@ def _stage_one(item, build_dir, repo_root, root, run, with_pip):
       dest.chmod(int(item.mode, 8))
     return Action(item, True, f"directory {dest}")
   if item.kind == "python-package":
-    if not with_pip:
-      return Action(item, False, "skipped: pip install not requested")
-    return _pip_install(item, repo_root, root, run)
+    if not with_fwl:
+      return Action(item, False, "skipped: compiler not requested")
+    return _install_python_package(item, repo_root, root)
   src = source_path(item, build_dir, repo_root)
   dest.parent.mkdir(parents=True, exist_ok=True)
   if item.kind == "tree":
-    shutil.copytree(src, dest, dirs_exist_ok=True)
+    shutil.copytree(src, dest, dirs_exist_ok=True,
+                    ignore=_NOT_SHIPPED)
     return Action(item, True, f"{src} -> {dest}")
   _replace_file(src, dest, item.mode)
   return Action(item, True, f"{src} -> {dest}")
@@ -499,24 +546,32 @@ def _replace_file(src, dest, mode=""):
   finally:
     if tmp.exists():
       tmp.unlink()
-def _pip_install(item, repo_root, root, run):
-  """Install the FWL compiler package into a root."""
-  src = str(Path(repo_root) / item.source)
-  argv = [sys.executable, "-m", "pip", "install", "--no-input", src]
-  if str(root) == "/":
-    argv.insert(4, "--break-system-packages")
-  else:
-    argv[4:4] = ["--prefix", str(Path(root) / "usr/local"),
-                 "--no-warn-script-location"]
-  try:
-    proc = run(argv, capture_output=True, text=True)
-  except OSError as exc:
-    return Action(item, False, f"pip: {exc}")
-  if proc.returncode != 0:
-    tail = (proc.stderr or proc.stdout or "").strip().splitlines()
-    return Action(item, False,
-                  f"pip failed: {tail[-1] if tail else 'no output'}")
-  return Action(item, True, f"pip installed {src}")
+_NOT_SHIPPED = shutil.ignore_patterns("__pycache__", "*.pyc")
+def _install_python_package(item, repo_root, root):
+  """Install the compiler: a package tree, and a launcher for it.
+
+  The tree is copied with links followed (fwl/VERSION is a link to the
+  repository's VERSION) and swapped in by rename, so a compile that
+  starts during an upgrade sees the old package or the new one, never
+  half of each.
+  """
+  src = Path(repo_root) / item.source
+  lib = _under(root, item.lib_dest)
+  lib.mkdir(parents=True, exist_ok=True)
+  final = lib / src.name
+  fresh = lib / f".{src.name}.new"
+  stale = lib / f".{src.name}.old"
+  for leftover in (fresh, stale):
+    shutil.rmtree(leftover, ignore_errors=True)
+  shutil.copytree(src, fresh, ignore=_NOT_SHIPPED)
+  if final.exists():
+    os.replace(final, stale)
+  os.replace(fresh, final)
+  shutil.rmtree(stale, ignore_errors=True)
+  launcher = _under(root, item.dest)
+  launcher.parent.mkdir(parents=True, exist_ok=True)
+  _replace_file(Path(repo_root) / FWL_LAUNCHER, launcher, "0755")
+  return Action(item, True, f"{src} -> {final}, launcher {launcher}")
 _STATE_LABEL = {
   State.PRESENT: "ok",
   State.MISSING: "MISSING",
@@ -667,8 +722,9 @@ def build_parser():
                      help="The f repository root")
     cmd.add_argument("--remove-stale", action="store_true",
                      help="Delete files that must not be present")
-    cmd.add_argument("--no-pip", action="store_true",
-                     help="Do not pip-install the FWL compiler")
+    cmd.add_argument("--no-fwl", "--no-pip", dest="no_fwl",
+                     action="store_true",
+                     help="Do not install the FWL compiler")
     if name == "stage":
       cmd.add_argument("--root", required=True,
                        help="Directory to assemble into")
@@ -702,7 +758,7 @@ def main(argv=None):
   try:
     actions = stage(manifest, args.build_dir, args.repo_root, root,
                     remove_stale=args.remove_stale,
-                    with_pip=not args.no_pip)
+                    with_fwl=not args.no_fwl)
   except FileNotFoundError as exc:
     print(f"f-install: {exc}", file=sys.stderr)
     return 1

@@ -28,7 +28,7 @@ The systemd unit shipped under `deploy/systemd/fd.service` declares `After=sys-f
 `fd` cold-boots into the most recently compiled FWL bundle by reading `<bundle_dir>/current` (the symlink the reload pipeline maintains). Default:
 
 ```
-/usr/share/f/compiled/
+/var/lib/f/compiled/
 ├── current -> v-2026-05-01T12:00:00Z/
 ├── last-known-good -> v-2026-04-30T18:42:11Z/
 ├── .load-attempt.json      # present only while a start is unfinished
@@ -61,7 +61,7 @@ bundle:
 **Before making a bundle `current`, ask the kernel.** The order that costs a box is compile, point `current` at it, restart, find out — every step after the first is irreversible from a board that has stopped answering.
 
 ```sh
-sudo fd verify-bundle /usr/share/f/compiled/v-2026-05-01T12:00:00Z
+sudo fd verify-bundle /var/lib/f/compiled/v-2026-05-01T12:00:00Z
 ```
 
 It loads every program in the bundle, requires each to leave a program behind with a non-zero translated size, and closes them again. Nothing is attached and `current` is not moved.
@@ -75,11 +75,11 @@ f-install verify
 
 **There is no `fd` user.** Earlier versions of this page told you to `chown fd:fd` and to `sudo -u fd`, and all three of those commands fail with "invalid user" on every box that has ever been built. `fd.service` runs as root with a capability bounding set of `CAP_BPF CAP_NET_ADMIN CAP_PERFMON CAP_SYS_RESOURCE` and the sandbox described under [Capabilities](#capabilities) below; a separate uid would not remove any of those capabilities, because loading a BPF program and attaching XDP is the whole job.
 
-**`fd` will not start without a compiled bundle at `/usr/share/f/compiled/current`.** Compile one:
+**`fd` will not start without a compiled bundle at `/var/lib/f/compiled/current`.** Compile one:
 
 ```sh
-fwl compile /etc/f/rules.fw --bundle /usr/share/f/compiled/v-init
-sudo ln -sfT v-init /usr/share/f/compiled/current
+fwl compile /etc/f/rules.fw --bundle /var/lib/f/compiled/v-init
+sudo ln -sfT v-init /var/lib/f/compiled/current
 ```
 
 On a box provisioned by `firstboot.py` this has already happened: it compiles the starting policy and links `current` before it lets `fd` start.
@@ -178,23 +178,23 @@ The unit grants `fd` the smallest cap set that supports the BPF program lifecycl
 | `CAP_PERFMON` | Helper-call permissions on kernels that gate them |
 | `CAP_SYS_RESOURCE` | Older kernels (≤ 5.10) need this to uplift `RLIMIT_MEMLOCK`; newer kernels ignore it |
 
-`NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, and `RestrictAddressFamilies` are enabled — the daemon runs in a hardened sandbox. `ReadWritePaths` whitelists the three locations it must write to: `/sys/fs/bpf`, `/usr/share/f/compiled`, and `/var/log/f`.
+`NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, and `RestrictAddressFamilies` are enabled — the daemon runs in a hardened sandbox. `ReadWritePaths` whitelists the three locations it must write to: `/sys/fs/bpf`, `/var/lib/f/compiled`, and `/var/log/f`.
 
 ## Troubleshooting cold-boot
 
 `fd` names the bundle it loaded, how many zone programs it holds, and — the number that matters — how many interfaces it actually attached to:
 
 ```
-[INFO] Cold-boot: loading multi-zone bundle from /usr/share/f/compiled/current...
+[INFO] Cold-boot: loading multi-zone bundle from /var/lib/f/compiled/current...
 [INFO] Multi-zone bundle loaded: 2 zone program(s), attached to 2 interface(s).
 ```
 
 If instead the unit fails with `is not a compiled bundle`, the cold-boot bundle is missing. Check:
 
 ```sh
-ls -l /usr/share/f/compiled/current
+ls -l /var/lib/f/compiled/current
 # Should print: current -> v-<timestamp>
-ls -l /usr/share/f/compiled/current/
+ls -l /var/lib/f/compiled/current/
 # Should hold a manifest.json and one .bpf.o per zone. A manifest
 # with no .bpf.o beside it is what a compile without clang produces.
 ```

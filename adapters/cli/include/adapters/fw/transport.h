@@ -17,6 +17,7 @@
 #include "einheit/cli/transport/transport.h"
 #include "f/lease/journal.h"
 #include "f/lease/lease.h"
+#include "f/paths.h"
 
 namespace einheit::adapters::fw {
 
@@ -71,7 +72,7 @@ struct FLocalConfig {
   /// Where fd deposits compiled bundles. Every reload adds one, so
   /// this is the directory that grows without a policy unless
   /// somebody gives it one.
-  std::string compiled_dir = "/usr/share/f/compiled";
+  std::string compiled_dir = ::f::kBundleDir;
   /// The lease database dnsmasq writes. Generated into the dnsmasq
   /// artifact from the same constant the reader uses, so the two
   /// cannot disagree about where it is.
@@ -87,7 +88,7 @@ struct FLocalConfig {
   /// runs it rather than keeping a second list of what a box needs:
   /// two enumerations that can disagree is the failure this command
   /// exists to report.
-  std::string install_tool = "/usr/local/bin/f-install";
+  std::string install_tool = "/usr/bin/f-install";
   /// Path to systemctl. The apply path owns the lifecycle of the
   /// units the model implies (see `f/sysconfig/service_units.h`), and
   /// this is the binary it runs and reads state back out of. A test

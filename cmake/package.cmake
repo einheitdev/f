@@ -1,0 +1,67 @@
+# The .deb, and a tarball of the same tree, from the install rules in
+# CMakeLists.txt.
+#
+#   cmake --preset release && cmake --build --preset release
+#   cpack --config build-release/CPackConfig.cmake
+#
+# Only COMPONENT f is packaged. The frameworks are added with
+# add_subdirectory, so their install rules (headers, archives, the
+# einheit-ui binary's templates under its own name) are part of the
+# build's install too; none of that is part of a firewall.
+
+set(CPACK_PACKAGE_NAME "f-firewall")
+set(CPACK_PACKAGE_VENDOR "Einheit Networks")
+# The Maintainer field. A placeholder until the project names a real
+# address: `.invalid` cannot be mistaken for one.
+set(F_PACKAGE_MAINTAINER "Einheit Networks <maintainers@einheit.invalid>"
+  CACHE STRING "Maintainer field of the .deb")
+set(CPACK_PACKAGE_CONTACT "${F_PACKAGE_MAINTAINER}")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY
+  "eBPF/XDP firewall: daemon, policy compiler, CLI and dashboard")
+set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION})
+set(CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/einheitdev/f")
+set(CPACK_RESOURCE_FILE_README ${PROJECT_SOURCE_DIR}/README.md)
+set(CPACK_GENERATOR "DEB;TGZ")
+set(CPACK_SOURCE_GENERATOR "")
+set(CPACK_PACKAGING_INSTALL_PREFIX ${CMAKE_INSTALL_PREFIX})
+set(CPACK_STRIP_FILES ON)
+
+# Package only COMPONENT f, as one package rather than one per
+# component.
+set(CPACK_INSTALL_CMAKE_PROJECTS
+  "${CMAKE_BINARY_DIR};${PROJECT_NAME};f;/")
+set(CPACK_COMPONENTS_ALL f)
+set(CPACK_DEB_COMPONENT_INSTALL OFF)
+set(CPACK_ARCHIVE_COMPONENT_INSTALL OFF)
+
+# A version a package manager can order: 0.1.0-1. The revision is the
+# packaging's own and is bumped only by a packaging change.
+set(F_DEB_REVISION 1 CACHE STRING "Debian revision of the package")
+set(CPACK_DEBIAN_PACKAGE_RELEASE ${F_DEB_REVISION})
+set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
+set(CPACK_DEBIAN_PACKAGE_SECTION net)
+set(CPACK_DEBIAN_PACKAGE_PRIORITY optional)
+
+# Shared libraries are worked out from the binaries by dpkg-shlibdeps,
+# so the list cannot drift from what was linked. The rest is what the
+# binaries call or read at runtime, which no tool can see:
+#
+#   python3-*      fwl's dependencies; deploy/fwl_launcher.py
+#   clang, llvm    fwl turns BPF C into the .bpf.o fd loads. Without
+#                  clang a compile "succeeds" with no objects in it.
+#   libbpf-dev     <bpf/bpf_helpers.h>, which every emitted program
+#                  includes and libbpf1 does not ship
+#   systemd        networkd units, the service units, networkctl
+set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+set(CPACK_DEBIAN_PACKAGE_DEPENDS
+  "python3 (>= 3.11), python3-lark (>= 1.1), python3-click (>= 8.0), \
+python3-yaml, clang, llvm, libbpf-dev, systemd")
+# Only when a zone binds dhcp, dns or ntp; `f-install verify` says so.
+set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "dnsmasq, chrony")
+set(CPACK_DEBIAN_PACKAGE_SUGGESTS "bpftool")
+set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA
+  ${PROJECT_SOURCE_DIR}/deploy/debian/postinst
+  ${PROJECT_SOURCE_DIR}/deploy/debian/postrm)
+set(CPACK_DEBIAN_PACKAGE_CONTROL_STRICT_PERMISSION ON)
+
+include(CPack)

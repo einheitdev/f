@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <format>
 #include <fstream>
 #include <print>
 #include <string>
@@ -23,6 +24,7 @@
 #include "f/bundle_verify.h"
 #include "f/config.h"
 #include "f/engine.h"
+#include "f/paths.h"
 #include "f/route_mgr.h"
 
 namespace {
@@ -142,7 +144,9 @@ int main(int argc, char** argv) {
   const f::DaemonConfig defaults;
   std::string socket_addr = defaults.socket_addr;
   std::string pin_path = defaults.pin_path;
-  std::string bundle_dir = "/usr/share/f/compiled";
+  // Empty until resolved below: a directory nobody named falls back
+  // to the pre-0.2 location for one release (f/paths.h).
+  std::string bundle_dir;
   std::string log_level = defaults.log_level;
 
   auto* opt_config = app.add_option("-c,--config", config_file,
@@ -152,8 +156,10 @@ int main(int argc, char** argv) {
   auto* opt_pin = app.add_option("--pin-path", pin_path,
                                  "BPF map pin directory");
   app.add_option("--bundle-dir", bundle_dir,
-                 "Compiled-bundle root; <dir>/current must hold a "
-                 "compiled bundle or fd refuses to start");
+                 std::format("Compiled-bundle root (default {}); "
+                             "<dir>/current must hold a compiled "
+                             "bundle or fd refuses to start",
+                             f::kBundleDir));
   auto* opt_log = app.add_option("-l,--log-level", log_level,
                                  "Log level")
                       ->check(CLI::IsMember({"trace", "debug",
@@ -239,6 +245,13 @@ int main(int argc, char** argv) {
   // One mapping, shared with the control command. Two copies would
   // eventually disagree about what a level name means.
   f::ApplyLogLevel(log_level);
+
+  // After the level is applied, so the warning is not lost to it.
+  {
+    auto choice = f::ChooseBundleDir(bundle_dir);
+    bundle_dir = choice.dir;
+    if (!choice.warning.empty()) spdlog::warn("{}", choice.warning);
+  }
 
   auto* sub = app.get_subcommands().front();
 
