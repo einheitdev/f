@@ -1024,14 +1024,23 @@ class TablePinReloadTest : public ::testing::Test {
   // A bundle whose zone object declares the trie and the counter map
   // with the shapes created above. `persistent` is the manifest list
   // the compiler wrote.
-  void WriteBundle(const std::string& persistent) {
+  void WriteBundle(const std::string& persistent,
+                   const std::string& table_name = "") {
+    std::string tables;
+    if (!table_name.empty()) {
+      tables = std::format(R"(,
+  "tables": {{"{}": {{"id": 0, "map": "fwl_tbl_0", "kind": "cidr4",
+    "max": 1000, "source": "/nope", "lifetime": "external",
+    "writable": true, "referenced": true}}}})",
+                           table_name);
+    }
     std::ofstream(scratch_dir() / "manifest.json") << std::format(R"({{
   "version": "0.4",
   "zones": [{{"name": "wan", "interfaces": ["eth0"]}}],
   "programs": [{{"zone": "wan", "source": "wan.bpf.c",
                 "object": "wan.bpf.o"}}],
-  "persistent_maps": [{}]
-}})", persistent);
+  "persistent_maps": [{}]{}
+}})", persistent, tables);
   }
 
   /// Build `wan.bpf.o`, because BundlePinnedDeclarations learns a
@@ -1039,9 +1048,9 @@ class TablePinReloadTest : public ::testing::Test {
   /// hand-written .bpf.c would not be read, and a hand-written shape
   /// struct would be this test agreeing with itself instead of with
   /// what the emitter produces.
-  auto BuildObject() -> bool {
+  auto BuildObject(uint32_t trie_max = 1000) -> bool {
     auto src = scratch_dir() / "wan.bpf.c";
-    std::ofstream(src) << R"(
+    std::string text = R"(
 #include <linux/bpf.h>
 #include <bpf/bpf_helpers.h>
 
@@ -1054,7 +1063,7 @@ struct {
   __uint(type, BPF_MAP_TYPE_LPM_TRIE);
   __type(key, struct fwl_tbl_0_key);
   __type(value, __u8);
-  __uint(max_entries, 1000);
+  __uint(max_entries, TRIE_MAX);
   __uint(map_flags, BPF_F_NO_PREALLOC);
   __uint(pinning, LIBBPF_PIN_BY_NAME);
 } fwl_tbl_0 SEC(".maps");
@@ -1069,6 +1078,8 @@ struct {
 
 char _license[] SEC("license") = "GPL";
 )";
+    text.replace(text.find("TRIE_MAX"), 8, std::to_string(trie_max));
+    std::ofstream(src) << text;
     auto cmd = std::format(
         "clang -O2 -g -target bpf "
         "-I/usr/include/x86_64-linux-gnu -I/usr/include/aarch64-linux-gnu "
@@ -1190,6 +1201,90 @@ TEST_F(TablePinReloadTest, AnAdoptedTableIsStillReconciledToItsFile) {
   EXPECT_EQ(synced->unchanged, 1u) << "10.0.0.0/8 was already there";
   EXPECT_EQ(synced->removed, 1u);
   EXPECT_EQ(CountVia(root_ / "fwl_tbl_0"), 1);
+}
+
+TEST_F(TablePinReloadTest, APinThatNowBacksAnotherTableIsDiscarded) {
+  if (!BuildObject()) GTEST_SKIP() << "clang unavailable";
+  // A policy edit moved `fwl_tbl_0` from "corp" to "pods". Adopting it
+  // would let the still-running program read corp's map with pods'
+  // entries for as long as the reload takes.
+  Insert("10.0.0.0/8");
+  WriteBundle(R"("conntrack", "fwl_nat", "fwl_tbl_0")", "pods");
+  TablePinOwners owners = {{"fwl_tbl_0", "corp"}};
+  auto report = ReconcilePinnedMaps(scratch_dir().string(),
+                                    root_.string(), PinPolicy::kReload,
+                                    0, &owners);
+  EXPECT_FALSE(std::filesystem::exists(root_ / "fwl_tbl_0"));
+  ASSERT_EQ(report.tables_rekeyed.size(), 1u);
+  EXPECT_EQ(report.tables_rekeyed[0], "fwl_tbl_0");
+  // The program holding the old map still sees its entries: removing
+  // a pin never touches a map somebody holds.
+  uint8_t key[8] = {};
+  uint32_t len = 32;
+  std::memcpy(key, &len, 4);
+  inet_pton(AF_INET, "10.1.2.3", key + 4);
+  uint8_t v = 0;
+  EXPECT_EQ(bpf_map_lookup_elem(trie_fd_, key, &v), 0);
+}
+
+TEST_F(TablePinReloadTest, APinStillBackingTheSameTableIsAdopted) {
+  if (!BuildObject()) GTEST_SKIP() << "clang unavailable";
+  Insert("10.0.0.0/8");
+  WriteBundle(R"("conntrack", "fwl_nat", "fwl_tbl_0")", "corp");
+  TablePinOwners owners = {{"fwl_tbl_0", "corp"}};
+  auto report = ReconcilePinnedMaps(scratch_dir().string(),
+                                    root_.string(), PinPolicy::kReload,
+                                    0, &owners);
+  EXPECT_TRUE(report.tables_rekeyed.empty());
+  EXPECT_EQ(CountVia(root_ / "fwl_tbl_0"), 1);
+}
+
+TEST_F(TablePinReloadTest, ATableWhoseCapacityGrewIsRefilledNotDeferred) {
+  // Raising `max` is what the capacity refusal tells an operator to
+  // do. Deferring the pin, as any other persistent map is deferred on
+  // reload, would make that reload fail; the entries are all in the
+  // file, so a fresh, larger map loses nothing.
+  if (!BuildObject(/*trie_max=*/2000)) GTEST_SKIP() << "clang unavailable";
+  Insert("10.0.0.0/8");
+  WriteBundle(R"("conntrack", "fwl_nat", "fwl_tbl_0")", "corp");
+  auto report = ReconcilePinnedMaps(scratch_dir().string(),
+                                    root_.string(), PinPolicy::kReload,
+                                    0);
+  EXPECT_FALSE(std::filesystem::exists(root_ / "fwl_tbl_0"));
+  ASSERT_EQ(report.tables_rekeyed.size(), 1u);
+}
+
+TEST(DecideTablePinFateTest, TheOwnerDecidesThenTheShape) {
+  const std::string corp = "corp";
+  EXPECT_EQ(DecideTablePinFate("corp", &corp, true), PinVerdict::kAdopt);
+  EXPECT_EQ(DecideTablePinFate("pods", &corp, true), PinVerdict::kDiscard);
+  EXPECT_EQ(DecideTablePinFate("corp", &corp, false),
+            PinVerdict::kDiscard);
+  // No record: adopt by shape, exactly as before there was one.
+  EXPECT_EQ(DecideTablePinFate("corp", nullptr, true), PinVerdict::kAdopt);
+  EXPECT_EQ(DecideTablePinFate("corp", nullptr, false),
+            PinVerdict::kDiscard);
+}
+
+TEST(TablePinOwnersTest, TheRecordRoundTripsAndLeavesLearnedTablesOut) {
+  const auto path = std::filesystem::temp_directory_path() /
+                    std::format("f_pins_{}", ::getpid()) / "pins.json";
+  TableSpec corp;
+  corp.name = "corp";
+  corp.map_name = "fwl_tbl_0";
+  TableSpec seen;
+  seen.name = "seen";
+  seen.map_name = "fwl_lrn_abcdef0";
+  seen.learned = true;
+  TableSpec unused;
+  unused.name = "unused";
+  ASSERT_TRUE(WriteTablePinOwners(path.string(), {corp, seen, unused}));
+  auto owners = ReadTablePinOwners(path.string());
+  EXPECT_EQ(owners, (TablePinOwners{{"fwl_tbl_0", "corp"}}));
+  std::ofstream(path) << "not json";
+  EXPECT_TRUE(ReadTablePinOwners(path.string()).empty());
+  EXPECT_TRUE(ReadTablePinOwners("/definitely/not/here").empty());
+  std::filesystem::remove_all(path.parent_path());
 }
 
 // --- A table survives a policy edit (MapLifetime.EXTERNAL) ---------

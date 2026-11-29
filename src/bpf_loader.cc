@@ -1056,10 +1056,59 @@ auto SweepAdoptedConntrack(const std::string& path,
 
 }  // namespace
 
+auto ReadTablePinOwners(const std::string& path) -> TablePinOwners {
+  TablePinOwners owners;
+  std::ifstream in(path);
+  if (!in) return owners;
+  try {
+    auto j = nlohmann::json::parse(in);
+    if (!j.is_object()) return {};
+    for (const auto& [map, table] : j.items()) {
+      if (table.is_string()) owners[map] = table.get<std::string>();
+    }
+  } catch (const std::exception&) {
+    return {};
+  }
+  return owners;
+}
+
+auto WriteTablePinOwners(const std::string& path,
+                         const std::vector<TableSpec>& specs) -> bool {
+  nlohmann::json j = nlohmann::json::object();
+  for (const auto& s : specs) {
+    if (s.learned || s.map_name.empty()) continue;
+    j[s.map_name] = s.name;
+  }
+  std::error_code ec;
+  const auto p = std::filesystem::path(path);
+  if (p.has_parent_path()) {
+    std::filesystem::create_directories(p.parent_path(), ec);
+  }
+  const auto tmp = path + ".tmp";
+  {
+    std::ofstream out(tmp, std::ios::trunc);
+    if (!out) return false;
+    out << j.dump() << "\n";
+    if (!out) return false;
+  }
+  std::filesystem::rename(tmp, path, ec);
+  return !ec;
+}
+
+auto DecideTablePinFate(std::string_view incoming_owner,
+                        const std::string* previous_owner,
+                        bool same_shape) -> PinVerdict {
+  if (previous_owner != nullptr && *previous_owner != incoming_owner) {
+    return PinVerdict::kDiscard;
+  }
+  return same_shape ? PinVerdict::kAdopt : PinVerdict::kDiscard;
+}
+
 auto ReconcilePinnedMaps(std::string_view bundle_dir,
                          std::string_view pin_root,
                          PinPolicy policy,
-                         uint32_t conntrack_timeout_s)
+                         uint32_t conntrack_timeout_s,
+                         const TablePinOwners* table_owners)
     -> PinReconcileReport {
   PinReconcileReport report;
   std::string root(pin_root);
@@ -1072,6 +1121,18 @@ auto ReconcilePinnedMaps(std::string_view bundle_dir,
   }
   auto persistent = ReadPersistentMapNames(bundle_dir);
   auto declared = BundlePinnedDeclarations(std::string(bundle_dir), root);
+  // The incoming bundle's fed tables, map name -> table name. A
+  // manifest that cannot be read here yields none, and every table pin
+  // then takes the generic path below, as it always did; the load
+  // proper reports the manifest.
+  std::map<std::string, std::string> incoming_tables;
+  if (auto specs = ParseTableSpecs(bundle_dir)) {
+    for (const auto& spec : *specs) {
+      if (!spec.learned && !spec.map_name.empty()) {
+        incoming_tables[spec.map_name] = spec.name;
+      }
+    }
+  }
 
   for (const auto& entry : it) {
     auto name = entry.path().filename().string();
@@ -1085,7 +1146,33 @@ auto ReconcilePinnedMaps(std::string_view bundle_dir,
     auto found = declared.find(name);
     const PinnedMapShape* want =
         found == declared.end() ? nullptr : &found->second;
-    switch (DecidePinFate(name, persistent, want, *existing, policy)) {
+    auto verdict = DecidePinFate(name, persistent, want, *existing, policy);
+    if (auto t = incoming_tables.find(name);
+        t != incoming_tables.end() && want != nullptr &&
+        verdict != PinVerdict::kDiscard) {
+      const std::string* previous = nullptr;
+      if (table_owners != nullptr) {
+        if (auto o = table_owners->find(name); o != table_owners->end()) {
+          previous = &o->second;
+        }
+      }
+      const bool same = verdict == PinVerdict::kAdopt;
+      verdict = DecideTablePinFate(t->second, previous, same);
+      if (verdict == PinVerdict::kDiscard) {
+        report.tables_rekeyed.push_back(name);
+        if (previous != nullptr && *previous != t->second) {
+          spdlog::info("pin '{}' held table '{}' and now backs '{}'; "
+                       "discarded so the running program never reads "
+                       "one table's entries under the other's name",
+                       name, *previous, t->second);
+        } else {
+          spdlog::info("pin '{}' (table '{}') changed shape; discarded "
+                       "and refilled from the table's file",
+                       name, t->second);
+        }
+      }
+    }
+    switch (verdict) {
       case PinVerdict::kDiscard: {
         std::error_code rm_ec;
         std::filesystem::remove(entry.path(), rm_ec);

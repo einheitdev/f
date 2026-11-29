@@ -47,6 +47,9 @@ auto RunEngine(const std::string& sock_addr,
   // belief about it.
   engine.config_path = config_path;
   engine.log_level = log_level;
+  // Which table each table pin held, so a restart onto an edited
+  // policy never runs one table's entries under another's name.
+  engine.table_pins_path = f::kTablePinsPath;
   // Set before EngineInit, because EngineInit is where the guard runs
   // and the guard runs before anything opens the bundle.
   engine.guard.max_attempts = cfg.bundle_max_attempts;

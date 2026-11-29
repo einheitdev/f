@@ -40,6 +40,7 @@ the connection-tracking entry a later packet reads as `established`.
 | Operators | `==`, `!=`, `<`, `<=`, `>`, `>=`, `in` | unchanged |
 | Program shape | Tier 1 rule sequence **xor** one Tier 2 `def` | unchanged |
 | `rate_limit` | `rate_limit(N, per=<field>)` | adds optional `scope=zone\|global` (§ 6.7), default `zone` |
+| Named tables | none | `table <name> { kind, max, source \| ttl, writable }`, matched with `in`; a `writable` table changes at runtime through `fd` (§ Tables) |
 
 No v0.4 reservation breaks v0.2 backward compatibility: the new field
 spellings (`fin`, `rst`, `psh`, `urg`, `ece`, `cwr`, `type`, `code`)
@@ -1604,6 +1605,83 @@ The `.pkt` test format gains two Phase 5 extensions, and a third for § 6.3 forw
             src_port: 80, dst_port: 12345, new_ip: "10.0.0.5",
             new_port: 12345, nat_type: dnat }
   ```
+
+## Tables — `table`, and writes at runtime
+
+A table is a named set of prefixes whose contents come from outside the rule text and can change while the policy runs (`f.planning/TABLES.md`). Matching is the ordinary `in`, so the analyzer and all three oracles treat `pkt.src_ip in badhosts` exactly as they treat `pkt.src_ip in [10.0.0.0/8]`; what is new is who owns the contents and what happens to them across the box's lifecycle.
+
+### Construct
+
+```fwl
+table badhosts {
+  kind = cidr4                           # cidr4 | cidr6 (fed); ipv4 | ipv6 (learned)
+  max = 100000                           # capacity, fixed when the map is created
+  source = "/var/lib/f/tables/badhosts.txt"
+  writable = true                        # optional; default false
+}
+
+table blocklist = badhosts               # an alias: one table, two names
+```
+
+Exactly one of `source` (a **fed** table: its contents are a file on the box) and `ttl` (a **learned** table: rules write it with `remember`, CONVERSATIONAL_RULES.md) is given. `writable` is valid only on a fed table and takes `true` or `false`; `writable` beside `ttl` is a compile error, because a learned table already has a writer and a second one would hand entries a lifetime no rule gave them.
+
+The manifest carries every declaration — name, id, map name, kind, `max`, `source`, `ttl`, `writable`, lifetime, whether any rule reads it — and never a prefix. The compiler does not open `source`.
+
+### Semantics
+
+- A fed table's contents are **the file**. The kernel map is a cache of it. `fd` reads the file at every load and reconciles the map to it by diff — adds before deletes, never clear-and-refill — so the datapath never sees the table empty on its way from old contents to new.
+- A file that is missing, unreadable, empty, malformed, of the wrong family or longer than `max` **fails the load**, and the previous policy keeps running. The exception is a writable table: its file is the daemon's own, so missing or empty is a table nobody has written to yet, and loads empty.
+- An entry's host bits are cleared (`10.0.0.5/24` is `10.0.0.0/24`), because the trie holds the two as one node.
+- Capacity is refused, never evicted: a blocklist that dropped entries to make room fails open.
+
+### Writes at runtime
+
+A writable table can be changed without a recompile or a reload, through `fd`'s control socket, by anything that can open it (the socket's group is the boundary; `include/f/protocol.h`):
+
+| Opcode | Verb | Effect |
+|---|---|---|
+| 19 | `table add <name> <entry>...` | insert every entry, or none |
+| 20 | `table del <name> <entry>...` | remove every entry, or none |
+| 21 | `table replace <name> <entry>...` | make the table exactly this set, by diff |
+| 22 | `table list [<name>]` | every table with occupancy and origin; one table with its entries |
+| 23 | `table reload <name>` | re-read `source` now and diff the map to it (any fed table) |
+
+The payload is JSON (`{"table": ..., "entries": [...], "force": false}`); the reply is JSON with `error` set on a refusal. An entry is `addr/len` or a bare address, which means a host.
+
+**`fd` is the only writer.** The pins stay `root:root 0600`; no other process writes a table map. Every write — and every refusal — is a `table audit:` line in the journal naming the table, the entries, the resulting count against `max`, and the time it took.
+
+**Written through, file first.** A write computes the new set, writes it to `source` (a temporary file in the same directory, fsynced, renamed over the original, the directory fsynced), and only then changes the map. A write the file cannot take changes nothing. A kernel refusal part-way through undoes every map change and restores the file. So the file always holds every runtime write, and the table stays disk-authoritative: there is no journal, and nothing kernel-side exists that the file does not say.
+
+**Refusals.** Each of these is a reply with `error` and a non-zero exit from the CLI, and none of them changes anything:
+
+- the name is not a table the running bundle declares (the message lists the ones it does); an alias resolves to its table;
+- the table is learned, or fed and not `writable`, or declared and read by no rule;
+- any entry does not parse as the table's kind — the whole request is refused, naming the entry;
+- the result would exceed `max` — the message gives the occupancy and how many would not fit;
+- `replace` or `reload` would empty a non-empty table, or remove more than half of a table holding at least 8 entries, without `force`: that is what a feeder whose query failed sends.
+
+`add` of an entry already present and `del` of one that is absent are not errors; the reply counts them, so a feeder can resend its state.
+
+### Persistence
+
+Because every runtime write is in the file, every event that rebuilds the map reconciles it against a file that already holds those writes.
+
+| Event | The table's contents |
+|---|---|
+| `fd` reloads the same policy | kept: the pin is adopted and the diff against the file is empty |
+| `fd` restarts | kept: the pin survives the process, is adopted, and is diffed against the file |
+| reboot | kept: bpffs is gone, and the map is refilled from the file before any program attaches |
+| policy edit, table still declared with the same name, kind and `max` | kept |
+| policy edit that moves the table's id (`fwl_tbl_<id>` follows declaration order) | kept, under the new id. A pin that held a different table is discarded rather than adopted, so the running program never reads one table's entries under another's name during the reload; `fd` records which table each pin held in `/run/f/table-pins.json` so a restart onto an edited policy makes the same check |
+| policy edit that changes `kind` or `max` | kept: the old pin is discarded and a new map of the new shape is filled from the file. This is how a full table's capacity is raised |
+| policy edit that removes the table | the map is discarded; the file stays, and declaring the table again restores its contents |
+| table renamed in the policy | a new table, reading whatever file its `source` names; pointing it at the old file keeps the contents |
+
+`show status` names the tables written since the bundle was loaded (`tables.written_since_load`), and `table list` gives each table's `origin` (`source` until a runtime write, `runtime` after) and `last_write`, because from the first write onward the bundle alone no longer says what the box enforces.
+
+### What the oracles prove, and what they do not
+
+The three oracles prove the **lookup**: a `.pkt` seeds `table_data`, the interpreter reads it and the BPF oracle writes it into `fwl_tbl_<id>` before `BPF_PROG_TEST_RUN`. They cannot prove the write path — ordering, refusal, write-through, adoption — which is the daemon's, tested by `tests/test_tables.cc`, `tests/test_bpf_loader.cc` and, against the real datapath in a network namespace, `tests/system/test_runtime_tables.py`.
 
 ## Compilation
 

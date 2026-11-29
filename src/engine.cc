@@ -686,6 +686,12 @@ auto AttachTables(Engine& e) -> void {
   e.tables = BuildTableStore(e.zone_bundle.tables,
                              e.zone_bundle.table_aliases,
                              e.zone_bundle.table_fds, now_s);
+  if (!e.table_pins_path.empty() &&
+      !WriteTablePinOwners(e.table_pins_path, e.zone_bundle.tables)) {
+    spdlog::warn("cannot record table pin owners in {}; the next load "
+                 "adopts table pins by shape alone",
+                 e.table_pins_path);
+  }
 }
 
 auto HandleControlRequest(Engine& e, const std::string& req)
@@ -961,9 +967,13 @@ auto EngineInit(Engine& e,
     // kColdBoot: there is no running policy to fall back on, so an
     // unusable pin is discarded rather than deferred to the loader.
     // Losing state hurts; not coming up at all is worse.
-    auto pins = ReconcilePinnedMaps(current_dir, e.pin_path,
-                                    PinPolicy::kColdBoot,
-                                    e.conntrack.timeout_s);
+    const auto table_owners = e.table_pins_path.empty()
+                                  ? TablePinOwners{}
+                                  : ReadTablePinOwners(e.table_pins_path);
+    auto pins = ReconcilePinnedMaps(
+        current_dir, e.pin_path, PinPolicy::kColdBoot,
+        e.conntrack.timeout_s,
+        e.table_pins_path.empty() ? nullptr : &table_owners);
     for (const auto& name : pins.discarded) {
       spdlog::info("Cold-boot: discarded stale pin '{}' "
                    "(left by a previous policy).", name);

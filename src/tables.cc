@@ -190,11 +190,17 @@ auto Lines(const std::map<TableKey, GeoipTrieEntry>& set)
   return out;
 }
 
-/// Write `set` through to the table's file.
+/// Write `set` through to the table's file. `us`, when given, gets the
+/// time it took: the fsyncs are nearly all of a write's cost, and a
+/// reply that says so lets an operator tell a slow disk from a slow
+/// daemon.
 auto Persist(TableStore& store, const LiveTable& t,
-             const std::map<TableKey, GeoipTrieEntry>& set)
-    -> std::optional<std::string> {
-  return store.persist(t.spec.source, FileHeader(t.spec), Lines(set));
+             const std::map<TableKey, GeoipTrieEntry>& set,
+             int64_t* us = nullptr) -> std::optional<std::string> {
+  const auto start = std::chrono::steady_clock::now();
+  auto err = store.persist(t.spec.source, FileHeader(t.spec), Lines(set));
+  if (us != nullptr) *us = ElapsedUs(start);
+  return err;
 }
 
 /// Apply adds and deletes to the map, all or none.
@@ -361,8 +367,9 @@ auto Converge(TableStore& store, LiveTable& t, std::string_view op,
     return WriteReply(t, op, added, removed, unchanged, ElapsedUs(start));
   }
   const auto before = t.entries;
+  int64_t persist_us = 0;
   if (persist) {
-    if (auto err = Persist(store, t, want)) {
+    if (auto err = Persist(store, t, want, &persist_us)) {
       return Refuse(t.spec.name, op, std::format(
           "table '{}': could not write {} ({}). Nothing was changed: a "
           "write the file does not hold would be undone by the next "
@@ -385,7 +392,9 @@ auto Converge(TableStore& store, LiveTable& t, std::string_view op,
   }
   const auto us = ElapsedUs(start);
   Audit(store, t, op, added, removed, us);
-  return WriteReply(t, op, added, removed, unchanged, us);
+  auto j = WriteReply(t, op, added, removed, unchanged, us);
+  if (persist) j["persist_us"] = persist_us;
+  return j;
 }
 
 /// The JSON row `table list` gives one table.
@@ -742,7 +751,8 @@ auto TableAdd(TableStore& store, const TableRequest& req) -> json {
   auto want = t.entries;
   for (const auto& [k, e] : adds) want.emplace(k, e);
   const auto before = t.entries;
-  if (auto err = Persist(store, t, want)) {
+  int64_t persist_us = 0;
+  if (auto err = Persist(store, t, want, &persist_us)) {
     return Refuse(*name, "add", std::format(
         "table '{}': could not write {} ({}). Nothing was changed: a "
         "write the file does not hold would be undone by the next "
@@ -762,7 +772,9 @@ auto TableAdd(TableStore& store, const TableRequest& req) -> json {
   }
   const auto us = ElapsedUs(start);
   Audit(store, t, "add", added, {}, us);
-  return WriteReply(t, "add", added, {}, present, us);
+  auto j = WriteReply(t, "add", added, {}, present, us);
+  j["persist_us"] = persist_us;
+  return j;
 }
 
 auto TableDel(TableStore& store, const TableRequest& req) -> json {
@@ -798,7 +810,8 @@ auto TableDel(TableStore& store, const TableRequest& req) -> json {
   auto want = t.entries;
   for (const auto& k : dels) want.erase(k);
   const auto before = t.entries;
-  if (auto err = Persist(store, t, want)) {
+  int64_t persist_us = 0;
+  if (auto err = Persist(store, t, want, &persist_us)) {
     return Refuse(*name, "del", std::format(
         "table '{}': could not write {} ({}). Nothing was changed",
         *name, t.spec.source, *err));
@@ -817,6 +830,7 @@ auto TableDel(TableStore& store, const TableRequest& req) -> json {
   const auto us = ElapsedUs(start);
   Audit(store, t, "del", {}, removed, us);
   auto j = WriteReply(t, "del", {}, removed, 0, us);
+  j["persist_us"] = persist_us;
   if (not_present > 0) {
     j["not_present"] = not_present;
     j["not_present_entries"] = absent;

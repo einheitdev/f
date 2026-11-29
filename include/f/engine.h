@@ -129,6 +129,10 @@ struct Engine {
   /// Rebuilt by AttachTables wherever `zone_bundle` changes, because
   /// every map fd in it belongs to that bundle's objects.
   TableStore tables;
+  /// Where the table pin ownership record is kept (kTablePinsPath for
+  /// the daemon). Empty: keep none, which is what a test engine wants
+  /// so that it never writes into the host's /run.
+  std::string table_pins_path;
 
   // Source file-watcher / hot-reload state (ReloadFromSource reads
   // source_path, compiled_dir, fwl_path from here).
@@ -152,6 +156,12 @@ struct Engine {
 // symlink was planted there.
 inline constexpr const char* kEnginePidPath =
     "/run/f/fd.pid";
+
+// Which table each pinned fed-table map held at the last load. In /run
+// for the same reason as the pid file, and because /run is tmpfs like
+// bpffs: the record is lost exactly when the pins are.
+inline constexpr const char* kTablePinsPath =
+    "/run/f/table-pins.json";
 
 /// Take the single-instance lock: an exclusive flock(2) on `path`,
 /// creating the file and its directory if needed. Returns the open fd,

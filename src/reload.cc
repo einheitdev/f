@@ -276,9 +276,18 @@ auto ApplyBundle(Engine& e, std::string_view bundle_dir)
     // and is a real fallback, so the load is allowed to fail and say
     // which map and which numbers — see PinPolicy for why cold boot
     // decides that trade the other way.
+    // Which table each table pin holds is known exactly here: it is
+    // what the running bundle declares. The record on disk is only
+    // needed across a restart, when there is no running bundle to ask.
+    TablePinOwners table_owners;
+    for (const auto& spec : e.zone_bundle.tables) {
+      if (!spec.learned && !spec.map_name.empty()) {
+        table_owners[spec.map_name] = spec.name;
+      }
+    }
     auto pins = ReconcilePinnedMaps(dir.string(), e.pin_path,
                                     PinPolicy::kReload,
-                                    e.conntrack.timeout_s);
+                                    e.conntrack.timeout_s, &table_owners);
     spdlog::info("reload: pins adopted={} discarded={}",
                  pins.adopted.size(), pins.discarded.size());
     const ZoneBundleHandles* old =

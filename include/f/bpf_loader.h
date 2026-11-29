@@ -374,6 +374,12 @@ struct PinReconcileReport {
   /// Pins removed: policy-scoped leftovers, plus (kColdBoot only) any
   /// persistent pin the incoming bundle cannot reuse.
   std::vector<std::string> discarded;
+  /// The subset of `discarded` that backed a fed table and was dropped
+  /// because the map name now belongs to a DIFFERENT table, or because
+  /// the table's shape changed. Each is refilled from its table's file
+  /// before the new programs attach, so this costs a repopulate and
+  /// never data.
+  std::vector<std::string> tables_rekeyed;
   /// Persistent pins carried into the load, definition checked.
   std::vector<std::string> adopted;
   /// Entries dropped from an adopted conntrack map because the
@@ -503,6 +509,48 @@ enum class PinVerdict : uint8_t {
   kDefer,    ///< leave it for the loader to fail on (reload only)
 };
 
+/// Which table each pinned fed-table map held at the last load:
+/// map name (`fwl_tbl_<id>`) -> the table's full name.
+///
+/// Kept in /run, beside the pid file, which is tmpfs exactly as bpffs
+/// is: the record and the pins it describes appear and disappear
+/// together, so a record never describes pins from another boot.
+using TablePinOwners = std::map<std::string, std::string>;
+
+/// Read the record; empty when there is none or it cannot be parsed,
+/// which means "do not know", never "nothing was pinned".
+auto ReadTablePinOwners(const std::string& path) -> TablePinOwners;
+
+/// Record which table each of `specs`' fed-table maps now holds. False
+/// when it could not be written; the next load then knows nothing and
+/// falls back to adopting by shape, which the diff still corrects.
+auto WriteTablePinOwners(const std::string& path,
+                         const std::vector<TableSpec>& specs) -> bool;
+
+/// The fate of a pin that backs a fed table the incoming bundle reads.
+///
+/// Table ids follow declaration order, so a policy edit can hand
+/// `fwl_tbl_0` from one table to another. The load diffs the map to
+/// the new owner's file either way, so the CONTENTS end right -- but
+/// the diff runs before the swap, and for that window the running
+/// program, which still reads `fwl_tbl_0` as the OLD table, would be
+/// matching against the new table's entries. A pin whose recorded
+/// owner differs from the incoming one is therefore discarded, and the
+/// new map starts empty and fills from its file while the old program
+/// keeps the map it holds a reference to.
+///
+/// A shape change (a larger `max`, say) discards too, on reload as well
+/// as on cold boot. For any other persistent map that would lose state;
+/// for a fed table it loses nothing, because every entry -- including
+/// every runtime write -- is in the file, and deferring instead would
+/// make raising a full table's capacity impossible without a restart.
+///
+/// `previous_owner` is null when there is no record (first boot, or an
+/// upgrade from a daemon that kept none): adopt by shape, as before.
+auto DecideTablePinFate(std::string_view incoming_owner,
+                        const std::string* previous_owner,
+                        bool same_shape) -> PinVerdict;
+
 /// The whole cold-boot/reload pin decision, as one pure function.
 ///
 /// `persistent` is the bundle's `persistent_maps`. `declared` is the
@@ -554,10 +602,14 @@ auto DecidePinFate(std::string_view name,
 /// Removing a pin never disturbs a program still using that map: an
 /// attached XDP program holds its own reference, which is what keeps
 /// the datapath filtering while `fd` is dead.
+///
+/// `table_owners` is the record of which table each fed-table pin held
+/// at the last load (see DecideTablePinFate), or null for none.
 auto ReconcilePinnedMaps(std::string_view bundle_dir,
                          std::string_view pin_root,
                          PinPolicy policy,
-                         uint32_t conntrack_timeout_s)
+                         uint32_t conntrack_timeout_s,
+                         const TablePinOwners* table_owners = nullptr)
     -> PinReconcileReport;
 
 /// One LPM-trie entry parsed from a bundle's geoip.json.

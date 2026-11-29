@@ -53,7 +53,7 @@ drop if pkt.src_ip in corporate_blocklist
 default allow
 ```
 
-The three attributes are all required.
+`kind`, `max` and `source` are required. A fourth, `writable`, is described under [Changing a table while it runs](#changing-a-table-while-it-runs).
 
 `kind` is `cidr4` or `cidr6` and fixes the key width. Everywhere else FWL infers what a value is; a table cannot, because the map is created before any entry exists and an empty table still has to have a key size.
 
@@ -88,6 +88,44 @@ default allow
 ```
 
 `badhosts` and `corporate_blocklist` are one table with one set of contents. The alias sits with the pasted block and can be deleted with it.
+
+### Changing a table while it runs
+
+A table declared `writable = true` can be changed on a running box, one entry at a time or all at once, without recompiling or reloading anything. The next packet sees the change.
+
+```fwl
+table badhosts {
+  kind = cidr4
+  max = 10000
+  source = "/var/lib/f/tables/badhosts.txt"
+  writable = true
+}
+
+@xdp(eth0)
+drop if pkt.src_ip in badhosts
+default allow
+```
+
+The verbs are `table add`, `table del`, `table replace`, `table reload` and `table list`, served by `fd` over its control socket.
+
+An entry is a prefix or a bare address, which means one host. `table replace` makes the table hold exactly the list it is given, read from the command line or, with `@`, from a file of one prefix per line; it adds the new entries before it removes the old ones, so the table is never briefly empty. `table reload badhosts` re-reads the table's file now, which is what a feeder that writes the file does instead of reloading the whole policy — that one works on any table with a `source`, writable or not.
+
+**The file is still the table.** `fd` writes every change to `source` first, then to the kernel. That is why nothing is lost when the policy reloads, when `fd` restarts, or when the box reboots: each of those rebuilds the table from the file, and the file already has every change. It is also why the file of a writable table belongs to `fd` — edit it with the verbs above, or edit it and run `table reload`, but do not do both at once. A table that is not writable is someone else's file and `fd` will not rewrite it; `table add` on it is refused and says so.
+
+**Editing the policy keeps the contents.** A table that is still declared under the same name reads the same file, so its contents survive any edit to the rules around it — including an edit that adds a table above it, or one that raises its `max`. A table you stop declaring is dropped from the kernel, and its file stays where it is: declare it again and it comes back as it was.
+
+**What is refused, and why.** Each of these changes nothing and exits non-zero:
+
+- a table the running policy does not declare (the message lists the ones it does);
+- an entry of the wrong family, or one that is not an address at all — the whole command is refused, not just the bad entry;
+- more entries than `max` leaves room for. A full table never makes room by throwing entries away, because a blocklist that quietly lost entries forwards exactly what it was written to drop. Remove some, or raise `max` and reload the policy;
+- a `replace` that would empty the table, or remove more than half of it, unless you add `--force`. A feeder whose database query failed sends exactly that, and the safe reading of "the blocklist is now empty" is "the feeder is broken".
+
+Adding an entry that is already there, or removing one that is not, is not an error; the reply says how many.
+
+Every change and every refusal is written to the journal as a `table audit:` line naming the table, the entries and the time the write took (`journalctl -u fd | grep 'table audit'`). `show tables` says, for each table, how full it is, whether it is writable, and whether it has changed since the policy was loaded. `show status` names the tables that have: once a table changes at runtime, the policy text alone no longer says what the box is enforcing.
+
+A write takes about 6 ms, nearly all of it making the file safe on disk; the change to the kernel map itself takes microseconds.
 
 ## Ports and protocols
 
