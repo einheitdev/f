@@ -4,6 +4,7 @@
 #include "adapters/fw/views.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <format>
 #include <string>
 #include <vector>
@@ -54,6 +55,15 @@ constexpr const char* kSkewText =
     "einheit-f-ui are from the same build.";
 
 }  // namespace
+
+auto UnreachableBeforeAsking(std::string_view fd_socket) -> std::string {
+  constexpr std::string_view kIpc = "ipc://";
+  if (!fd_socket.starts_with(kIpc)) return {};
+  const std::string path(fd_socket.substr(kIpc.size()));
+  std::error_code ec;
+  if (std::filesystem::exists(path, ec)) return {};
+  return std::format("fd is not running (no control socket at {})", path);
+}
 
 auto UnavailableText(const FdAnswer& answer,
                      std::string_view empty_text) -> std::string {

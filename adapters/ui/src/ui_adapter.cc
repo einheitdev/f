@@ -43,6 +43,7 @@
 #include <format>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -154,9 +155,40 @@ using DaemonReply = FdAnswer;
 // The v0.4 zone/NAT/conntrack views read their data from the daemon's
 // control surface (same commands the CLI uses) rather than the pinned
 // maps.
+// When fd last failed to answer. A page asks fd several things in a
+// row; once one has timed out, the rest would each wait the same
+// second for the same silence. For a short while after a failure the
+// answer is given without asking again.
+std::mutex& FdDownMu() {
+  static std::mutex m;
+  return m;
+}
+std::chrono::steady_clock::time_point& FdDownSince() {
+  static std::chrono::steady_clock::time_point t{};
+  return t;
+}
+constexpr auto kFdDownMemory = std::chrono::seconds(3);
+
 auto AskDaemon(const std::string& fd_socket, f::Cmd cmd)
     -> DaemonReply {
   DaemonReply out;
+  if (auto why = UnreachableBeforeAsking(fd_socket); !why.empty()) {
+    out.error = std::move(why);
+    return out;
+  }
+  {
+    std::lock_guard<std::mutex> lk(FdDownMu());
+    const auto since = FdDownSince();
+    if (since != std::chrono::steady_clock::time_point{} &&
+        std::chrono::steady_clock::now() - since < kFdDownMemory) {
+      out.error = "fd is not answering";
+      return out;
+    }
+  }
+  auto remember_down = [] {
+    std::lock_guard<std::mutex> lk(FdDownMu());
+    FdDownSince() = std::chrono::steady_clock::now();
+  };
   try {
     zmq::context_t ctx(1);
     zmq::socket_t sock(ctx, zmq::socket_type::req);
@@ -174,6 +206,7 @@ auto AskDaemon(const std::string& fd_socket, f::Cmd cmd)
     zmq::message_t reply;
     if (!sock.recv(reply, zmq::recv_flags::none)) {
       out.error = "fd is not answering";
+      remember_down();
       return out;
     }
     out.body = json::parse(std::string(
