@@ -18,11 +18,53 @@ if(NOT CMAKE_CROSSCOMPILING
   unset(_clangpp CACHE)
 endif()
 
+# The release version lives in VERSION and nowhere else. fwl reads the
+# same file (fwl/fwl/VERSION is a link to it), so the compiler and the
+# daemon cannot be released under two different numbers.
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" F_VERSION_FILE
+  LIMIT_COUNT 1)
+string(STRIP "${F_VERSION_FILE}" F_VERSION_FILE)
+
 project(f
   LANGUAGES C CXX
   DESCRIPTION "eBPF firewall"
-  VERSION 0.1.0
+  VERSION ${F_VERSION_FILE}
 )
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  ${CMAKE_CURRENT_SOURCE_DIR}/VERSION)
+
+include(GNUInstallDirs)
+
+option(F_BUILD_TESTS
+  "Build the test suite (fetches googletest)" ON)
+# ON, a development build looks for templates in the source tree, so
+# `./build/einheit-f-ui` works without an install. OFF, the binaries
+# carry installed paths only, and source paths are mapped out of debug
+# info and __FILE__: a shipped binary should not name the directory it
+# was built in. The release preset turns this off.
+option(F_EMBED_SOURCE_PATHS
+  "Compile source-tree paths into the binaries (development)" ON)
+
+# A build in a tree with no git (a source tarball, a container build
+# with .git excluded) can be told what it is. Empty means "ask git".
+set(F_GIT_SHA "" CACHE STRING
+  "Override the f commit stamped into the binaries")
+set(F_CLI_GIT_SHA "" CACHE STRING
+  "Override the einheit-cli commit stamped into the binaries")
+set(F_UI_GIT_SHA "" CACHE STRING
+  "Override the einheit-ui commit stamped into the binaries")
+
+# Where cli and ui come from. Must precede the version stamp, which
+# names their commits too.
+include("cmake/frameworks.cmake")
+
+if(NOT F_EMBED_SOURCE_PATHS)
+  add_compile_options(
+    -ffile-prefix-map=${CMAKE_SOURCE_DIR}=f
+    -ffile-prefix-map=${F_CLI_SOURCE_DIR}=cli
+    -ffile-prefix-map=${F_UI_SOURCE_DIR}=ui
+    -ffile-prefix-map=${CMAKE_BINARY_DIR}=build)
+endif()
 
 # Build identity, regenerated on every build. See
 # cmake/StampVersion.cmake for why this is not a configure_file.
@@ -31,6 +73,13 @@ file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/generated/f)
 add_custom_target(f-version ALL
   COMMAND ${CMAKE_COMMAND}
           -DSRC_DIR=${CMAKE_SOURCE_DIR}
+          -DCLI_DIR=${F_CLI_SOURCE_DIR}
+          -DUI_DIR=${F_UI_SOURCE_DIR}
+          -DCLI_ORIGIN=${F_CLI_SOURCE_DIR_ORIGIN}
+          -DUI_ORIGIN=${F_UI_SOURCE_DIR_ORIGIN}
+          -DGIT_SHA_OVERRIDE=${F_GIT_SHA}
+          -DCLI_SHA_OVERRIDE=${F_CLI_GIT_SHA}
+          -DUI_SHA_OVERRIDE=${F_UI_GIT_SHA}
           -DOUT_FILE=${F_VERSION_HEADER}
           -DPROJ_VERSION=${PROJECT_VERSION}
           -DBUILD_TYPE=$<CONFIG>
@@ -314,24 +363,27 @@ target_link_libraries(libf-engine PUBLIC
 add_dependencies(libf-engine f-version)
 
 # ============================================================================
-# einheit-cli framework (sibling repo)
+# einheit-cli framework (cmake/frameworks.cmake says where from)
 # ============================================================================
 set(EINHEIT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(EINHEIT_BUILD_ADAPTERS OFF CACHE BOOL "" FORCE)
+# f ships its own binaries, not the framework's headers and archives.
+set(EINHEIT_INSTALL_DEVEL OFF CACHE BOOL "" FORCE)
 add_subdirectory(
-  ${CMAKE_CURRENT_SOURCE_DIR}/../cli
+  ${F_CLI_SOURCE_DIR}
   ${CMAKE_BINARY_DIR}/_deps/einheit-cli
   EXCLUDE_FROM_ALL
 )
 
 # ============================================================================
-# einheit-ui framework (sibling repo)
+# einheit-ui framework (cmake/frameworks.cmake says where from)
 # ============================================================================
 set(EINHEIT_UI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(EINHEIT_UI_BUILD_ADAPTERS OFF CACHE BOOL "" FORCE)
 set(EINHEIT_UI_BUILD_BINARY OFF CACHE BOOL "" FORCE)
+set(EINHEIT_UI_CLI_DIR ${F_CLI_SOURCE_DIR} CACHE PATH "" FORCE)
 add_subdirectory(
-  ${CMAKE_CURRENT_SOURCE_DIR}/../ui
+  ${F_UI_SOURCE_DIR}
   ${CMAKE_BINARY_DIR}/_deps/einheit-ui
   EXCLUDE_FROM_ALL
 )
@@ -402,6 +454,19 @@ add_subdirectory(adapters/cli)
 # ============================================================================
 # f UI adapter
 # ============================================================================
+# Where einheit-f-ui looks for its pages when not told otherwise. A
+# development build reads the source trees; anything else reads where
+# the install rules below put them, which is also what the unit passes.
+set(F_UI_SHARE_DIR ${CMAKE_INSTALL_FULL_DATADIR}/einheit-ui)
+if(F_EMBED_SOURCE_PATHS)
+  set(F_UI_TEMPLATES_DIR ${F_UI_SOURCE_DIR}/templates)
+  set(F_UI_ASSETS_DIR ${F_UI_SOURCE_DIR}/assets)
+  set(F_UI_FW_TEMPLATES_DIR ${PROJECT_SOURCE_DIR}/adapters/ui/templates)
+else()
+  set(F_UI_TEMPLATES_DIR ${F_UI_SHARE_DIR}/templates)
+  set(F_UI_ASSETS_DIR ${F_UI_SHARE_DIR}/assets)
+  set(F_UI_FW_TEMPLATES_DIR ${F_UI_SHARE_DIR}/templates)
+endif()
 add_subdirectory(adapters/ui)
 
 # ============================================================================
@@ -418,8 +483,8 @@ add_executable(einheit-f-ui cmd/einheit_f_ui.cc)
 target_link_libraries(einheit-f-ui PRIVATE
   einheit_ui_adapter_fw CLI11::CLI11)
 target_compile_definitions(einheit-f-ui PRIVATE
-  EINHEIT_UI_TEMPLATES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../ui/templates"
-  EINHEIT_UI_ASSETS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../ui/assets"
+  EINHEIT_UI_TEMPLATES_DIR="${F_UI_TEMPLATES_DIR}"
+  EINHEIT_UI_ASSETS_DIR="${F_UI_ASSETS_DIR}"
 )
 
 # ============================================================================
@@ -478,6 +543,8 @@ install(PROGRAMS deploy/firstboot/firstboot.py
 # ============================================================================
 # Tests
 # ============================================================================
-enable_testing()
-add_subdirectory(tests)
-include(CTest)
+if(F_BUILD_TESTS)
+  enable_testing()
+  add_subdirectory(tests)
+  include(CTest)
+endif()

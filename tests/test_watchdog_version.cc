@@ -30,6 +30,19 @@ TEST(VersionTest, TheBuildIdentifiesItself) {
   EXPECT_NE(std::string(kGitSha), "0");
 }
 
+// The frameworks are stamped as well as f, and each says how it was
+// found. "unknown" is allowed for the commit (a tree with no git), but
+// the origin is always one of the three cmake/frameworks.cmake sets.
+TEST(VersionTest, TheFrameworksIdentifyThemselves) {
+  EXPECT_STRNE(kCliGitSha, "");
+  EXPECT_STRNE(kUiGitSha, "");
+  for (const std::string origin : {kCliOrigin, kUiOrigin}) {
+    EXPECT_TRUE(origin == "pin" || origin == "sibling" ||
+                origin == "F_CLI_DIR" || origin == "F_UI_DIR")
+        << origin;
+  }
+}
+
 TEST(VersionTest, ADirtyTreeSaysSo) {
   // Not hygiene: a build from uncommitted work is not the commit it
   // names, so the sha cannot be used to look up what is in it. This

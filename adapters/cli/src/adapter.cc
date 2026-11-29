@@ -2056,6 +2056,21 @@ auto RenderShowVersion(const Response& response, Renderer& renderer)
                fd_sha == cli_sha ? Cell{fd_sha}
                                  : Cell{fd_sha, Semantic::Warn}});
   }
+  // The frameworks the CLI was built from. Absent from an older
+  // daemon-side answer, so only drawn when present. The VERSION column
+  // says where each came from: a release is built from the "pin", and
+  // anything else is a development build against a local checkout.
+  for (const auto& [label, key] :
+       {std::pair{"einheit-cli", "cli_framework"},
+        std::pair{"einheit-ui", "ui_framework"}}) {
+    const auto sha = j.value(std::string(key) + "_git_sha", "");
+    if (sha.empty()) continue;
+    AddRow(t, {Cell{label},
+               Cell{std::format(
+                   "from {}",
+                   j.value(std::string(key) + "_origin", "?"))},
+               Cell{sha}});
+  }
   RenderFormatted(t, renderer);
 
   // Prose, not Out(): in --format json these sentences go to stderr,

@@ -7,26 +7,63 @@
 # version that is confidently wrong is worse than none, because the
 # whole point of `show version` is for someone to decide whether the
 # box in front of them has a given fix.
-execute_process(
-  COMMAND git rev-parse --short=12 HEAD
-  WORKING_DIRECTORY ${SRC_DIR}
-  OUTPUT_VARIABLE GIT_SHA
-  OUTPUT_STRIP_TRAILING_WHITESPACE
-  ERROR_QUIET)
-if(NOT GIT_SHA)
-  set(GIT_SHA "unknown")
-endif()
+#
+# Three trees are stamped, not one. f is built from f, einheit-cli and
+# einheit-ui source, and a fix in either framework is as much a part of
+# the binary as one in f. Until 2026-11-29 only f's commit was recorded,
+# so two builds of the same f commit against different framework
+# commits reported the same identity.
+#
+# Inputs (all -D):
+#   SRC_DIR, CLI_DIR, UI_DIR     the three source trees
+#   CLI_ORIGIN, UI_ORIGIN        how each framework was found
+#   *_SHA_OVERRIDE               a commit to stamp instead of asking git,
+#                                for a tree with no .git in it
+#   OUT_FILE, PROJ_VERSION, BUILD_TYPE
 
-# A dirty tree is named. A build from uncommitted work is not the
-# commit it claims, and on a box that matters more than it does on a
-# workstation.
-execute_process(
-  COMMAND git status --porcelain --untracked-files=no
-  WORKING_DIRECTORY ${SRC_DIR}
-  OUTPUT_VARIABLE GIT_DIRTY
-  ERROR_QUIET)
-if(GIT_DIRTY)
-  set(GIT_SHA "${GIT_SHA}-dirty")
+# The short commit of the tree at `dir`, with `-dirty` when it has
+# uncommitted changes, or `override` when one is given, or "unknown".
+function(f_git_identity dir override out_var)
+  if(override)
+    set(${out_var} "${override}" PARENT_SCOPE)
+    return()
+  endif()
+  if(NOT dir OR NOT EXISTS "${dir}")
+    set(${out_var} "unknown" PARENT_SCOPE)
+    return()
+  endif()
+  execute_process(
+    COMMAND git rev-parse --short=12 HEAD
+    WORKING_DIRECTORY ${dir}
+    OUTPUT_VARIABLE sha
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+  if(NOT sha)
+    set(${out_var} "unknown" PARENT_SCOPE)
+    return()
+  endif()
+  # A dirty tree is named. A build from uncommitted work is not the
+  # commit it claims, and on a box that matters more than it does on a
+  # workstation.
+  execute_process(
+    COMMAND git status --porcelain --untracked-files=no
+    WORKING_DIRECTORY ${dir}
+    OUTPUT_VARIABLE dirty
+    ERROR_QUIET)
+  if(dirty)
+    set(sha "${sha}-dirty")
+  endif()
+  set(${out_var} "${sha}" PARENT_SCOPE)
+endfunction()
+
+f_git_identity("${SRC_DIR}" "${GIT_SHA_OVERRIDE}" GIT_SHA)
+f_git_identity("${CLI_DIR}" "${CLI_SHA_OVERRIDE}" CLI_SHA)
+f_git_identity("${UI_DIR}" "${UI_SHA_OVERRIDE}" UI_SHA)
+if(NOT CLI_ORIGIN)
+  set(CLI_ORIGIN "unknown")
+endif()
+if(NOT UI_ORIGIN)
+  set(UI_ORIGIN "unknown")
 endif()
 
 set(CONTENT
@@ -42,9 +79,18 @@ set(CONTENT
 
 namespace f {
 
+/// The release version, from the repository's VERSION file. fwl
+/// reports the same number.
 inline constexpr const char* kVersion = \"${PROJ_VERSION}\";
 inline constexpr const char* kGitSha = \"${GIT_SHA}\";
 inline constexpr const char* kBuildType = \"${BUILD_TYPE}\";
+/// The einheit-cli and einheit-ui commits this binary was built from,
+/// and how each was found: \"pin\" (cmake/frameworks.cmake), \"sibling\"
+/// (../cli, ../ui) or \"F_CLI_DIR\"/\"F_UI_DIR\" (named explicitly).
+inline constexpr const char* kCliGitSha = \"${CLI_SHA}\";
+inline constexpr const char* kCliOrigin = \"${CLI_ORIGIN}\";
+inline constexpr const char* kUiGitSha = \"${UI_SHA}\";
+inline constexpr const char* kUiOrigin = \"${UI_ORIGIN}\";
 
 }  // namespace f
 

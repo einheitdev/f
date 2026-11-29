@@ -269,5 +269,36 @@ TEST_F(FwAdapterTest, ShowVersionTableStillSaysTheBuildsDiffer) {
   EXPECT_NE(text.find("different builds"), std::string::npos) << text;
 }
 
+// The f commit alone does not identify a build: the same f commit
+// against a different einheit-cli is a different CLI. Both framework
+// commits are drawn, with where each came from.
+TEST_F(FwAdapterTest, ShowVersionNamesTheFrameworkCommits) {
+  const auto* cmd = FindCommand("show version");
+  ASSERT_NE(cmd, nullptr);
+  auto text = RenderToString(
+      *cmd, MakeResponse({{"cli_git_sha", "aaaaaaa"},
+                          {"fd_running", false},
+                          {"cli_framework_git_sha", "ccccccc"},
+                          {"cli_framework_origin", "pin"},
+                          {"ui_framework_git_sha", "ddddddd"},
+                          {"ui_framework_origin", "sibling"}}));
+  EXPECT_NE(text.find("einheit-cli"), std::string::npos) << text;
+  EXPECT_NE(text.find("ccccccc"), std::string::npos) << text;
+  EXPECT_NE(text.find("einheit-ui"), std::string::npos) << text;
+  EXPECT_NE(text.find("ddddddd"), std::string::npos) << text;
+  EXPECT_NE(text.find("sibling"), std::string::npos) << text;
+}
+
+// An answer without the framework keys (the shape before they
+// existed) draws no empty rows for them.
+TEST_F(FwAdapterTest, ShowVersionWithoutFrameworkKeysDrawsNoRows) {
+  const auto* cmd = FindCommand("show version");
+  ASSERT_NE(cmd, nullptr);
+  auto text = RenderToString(
+      *cmd, MakeResponse({{"cli_git_sha", "aaaaaaa"},
+                          {"fd_running", false}}));
+  EXPECT_EQ(text.find("einheit-cli"), std::string::npos) << text;
+}
+
 }  // namespace
 
