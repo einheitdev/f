@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -49,35 +50,51 @@ namespace fs = std::filesystem;
 /// A map that records what was done to it and can be told to fail.
 class FakeMap : public f::TableMap {
  public:
-  auto Insert(const TableKey& key) -> std::optional<std::string> override {
-    ops.push_back("+" + Text(key));
+  auto Insert(const TableKey& key, uint32_t value)
+      -> std::optional<std::string> override {
+    // "+" a new key, "~" a present one whose value changes in place.
+    ops.push_back((keys.contains(key) ? "~" : "+") + Text(key));
     if (inserts++ == fail_insert_at) return "Argument list too long";
     if (!keys.contains(key) && keys.size() >= capacity) {
       return "No space left on device";
     }
     keys.insert(key);
+    values[key] = value;
     peak = std::max(peak, keys.size());
     return std::nullopt;
   }
   auto Erase(const TableKey& key) -> std::optional<std::string> override {
     ops.push_back("-" + Text(key));
     if (keys.erase(key) == 0) return "No such file or directory";
+    values.erase(key);
     return std::nullopt;
   }
-  auto Keys() const
-      -> std::expected<std::vector<TableKey>, std::string> override {
-    return std::vector<TableKey>(keys.begin(), keys.end());
+  auto Read() const
+      -> std::expected<std::vector<f::TableRow>, std::string> override {
+    std::vector<f::TableRow> out;
+    for (const auto& k : keys) {
+      out.push_back({k, values.contains(k) ? values.at(k) : 0});
+    }
+    return out;
   }
 
+  /// A prefix key as `addr/len`; any other width as the u32 or u16 it
+  /// holds, which is how the identity and port tables here are keyed.
   static auto Text(const TableKey& key) -> std::string {
-    GeoipTrieEntry e;
-    e.v6 = key.size() == 20;
-    std::memcpy(&e.prefixlen, key.data(), 4);
-    std::memcpy(e.addr, key.data() + 4, e.v6 ? 16 : 4);
-    return f::FormatTableEntry(e);
+    if (key.size() == 8 || key.size() == 20) {
+      GeoipTrieEntry e;
+      e.v6 = key.size() == 20;
+      std::memcpy(&e.prefixlen, key.data(), 4);
+      std::memcpy(e.addr, key.data() + 4, e.v6 ? 16 : 4);
+      return f::FormatTableEntry(e);
+    }
+    uint32_t n = 0;
+    std::memcpy(&n, key.data(), std::min<size_t>(key.size(), 4));
+    return std::to_string(n);
   }
 
   std::set<TableKey> keys;
+  std::map<TableKey, uint32_t> values;
   std::vector<std::string> ops;
   int fail_insert_at = -1;
   int inserts = 0;
@@ -584,7 +601,8 @@ TEST(BuildTableStore, TheMirrorIsReadFromTheMap) {
   ASSERT_NE(made, nullptr);
   auto& t = store.tables.at("badhosts");
   ASSERT_EQ(t.entries.size(), 1u);
-  EXPECT_EQ(f::FormatTableEntry(t.entries.begin()->second), "10.0.0.0/24");
+  EXPECT_EQ(f::FormatTableKey(fed, t.entries.begin()->first),
+            "10.0.0.0/24");
   EXPECT_EQ(t.loaded_at_s, 42);
   EXPECT_EQ(store.tables.at("unused").map, nullptr);
   EXPECT_EQ(store.aliases.at("alias"), "badhosts");

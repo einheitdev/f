@@ -211,6 +211,18 @@ TEST_F(TableCliTest, TheBodyCarriesEntriesFilesAndForce) {
   EXPECT_EQ((*body)["force"], true);
 }
 
+TEST_F(TableCliTest, AValueFilesLinesAreCarriedWhole) {
+  // A line of an ipcache's own file is `<key> <identity>`; fd parses
+  // it, so the CLI must carry it as one entry and not split it.
+  std::ofstream(dir_ / "cache.txt") << "10.0.1.5/32 1234\n10.0.1.6 7\n";
+  auto body = fw::TableRequestBody(
+      {"ipcache", "10.0.1.7=8", "@" + (dir_ / "cache.txt").string()},
+      false);
+  ASSERT_TRUE(body.has_value()) << body.error();
+  EXPECT_EQ((*body)["entries"],
+            json::array({"10.0.1.7=8", "10.0.1.5/32 1234", "10.0.1.6 7"}));
+}
+
 TEST_F(TableCliTest, AnUnreadableFileIsRefusedHere) {
   auto body = fw::TableRequestBody({"t", "@/definitely/not/here"}, false);
   ASSERT_FALSE(body.has_value());
@@ -282,6 +294,19 @@ TEST_F(TableCliTest, AWriteSaysWhatChangedAndWhereItIsWritten) {
   EXPECT_TRUE(Has(out, "+ 203.0.113.7/32")) << out;
   EXPECT_TRUE(Has(out, "/var/lib/f/tables/badhosts.txt")) << out;
   EXPECT_TRUE(Has(out, "6.1 ms")) << out;
+}
+
+TEST_F(TableCliTest, ARelabelledIdentityIsShownAsAnUpdate) {
+  auto out = Render("table add",
+                    {{"ok", true}, {"op", "add"}, {"table", "ipcache"},
+                     {"added", 0}, {"updated", 1}, {"removed", 0},
+                     {"unchanged", 0}, {"count", 3}, {"max", 64},
+                     {"source", "/var/lib/f/tables/ipcache.txt"},
+                     {"updated_entries", {"10.0.1.5/32=999 (was 1234)"}}});
+  EXPECT_TRUE(Has(out, "updated")) << out;
+  EXPECT_TRUE(Has(out, "~ 10.0.1.5/32=999 (was 1234)")) << out;
+  EXPECT_TRUE(Has(out, "/var/lib/f/tables/ipcache.txt")) << out;
+  EXPECT_FALSE(Has(out, "nothing to change")) << out;
 }
 
 TEST_F(TableCliTest, AWriteThatChangedNothingSaysSo) {

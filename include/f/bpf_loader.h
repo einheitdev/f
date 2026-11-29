@@ -74,6 +74,29 @@ auto QueryIncumbentXdp(int ifindex) -> IncumbentXdp;
 
 // --- v0.4 § 6.2 multi-zone bundle loading ---------------------------
 
+/// The shape of a table's key: its declared `kind`, less the family,
+/// which `TableSpec::v6` carries (TABLES.md).
+enum class TableKeyShape : uint8_t {
+  /// `cidr4`/`cidr6`: an LPM trie, {__u32 prefixlen; address}.
+  kPrefix,
+  /// `ipv4`/`ipv6`: a hash on one address, network order.
+  kAddress,
+  /// `ident`: a hash on a u32 identity, host order. A selector.
+  kIdent,
+  /// `port`: a hash on a u16 port, host order.
+  kPort,
+};
+
+/// The kernel key bytes of one table entry. Order is the map's own.
+using TableKey = std::vector<uint8_t>;
+
+/// One table entry: its key, and for a table declared `value = ident`
+/// the identity it maps to. For a set `value` is meaningless and is 0.
+struct TableRow {
+  TableKey key;
+  uint32_t value = 0;
+};
+
 /// One `table` declaration, as the manifest carries it (TABLES.md).
 ///
 /// The bundle ships the DECLARATION and not the data: tables are
@@ -91,8 +114,17 @@ struct TableSpec {
   /// a second implementation of the naming rule in another language
   /// is how the same defect got in three times.
   std::string map_name;
-  /// kind = cidr6 rather than cidr4, so keys are 16 address bytes.
+  /// kind = cidr6 or ipv6 rather than cidr4 or ipv4, so keys are 16
+  /// address bytes. Meaningless for the ident and port shapes.
   bool v6 = false;
+  /// What the key is: a prefix (the default, and every table before
+  /// exact-match keys existed), an address, an identity or a port.
+  TableKeyShape shape = TableKeyShape::kPrefix;
+  /// `value = ident`: every entry maps its key to a u32 identity, the
+  /// map's value is that u32, and the file's lines are `<key> <id>`.
+  /// The datapath reads it with `ident(field, table)`; a miss reads as
+  /// identity 0, so no entry may map to 0.
+  bool valued = false;
   /// The capacity the map was created with. A feed longer than this
   /// is refused, never truncated.
   uint32_t max_entries = 0;
@@ -700,12 +732,38 @@ auto ParseTableSpecs(std::string_view bundle_dir)
 auto ReadTableFeed(const TableSpec& spec)
     -> std::expected<std::vector<GeoipTrieEntry>, Error<BpfError>>;
 
+/// Read `spec.source` into entries of the table's kind.
+///
+/// The general form of ReadTableFeed, for every kind: one entry per
+/// line (`<key>`, or `<key> <identity>` for a value table), `#`
+/// comments, blank lines ignored, and the same refusals -- missing,
+/// unreadable, empty (unless writable), malformed, wrong family, more
+/// distinct keys than `max`. A key repeated with two different
+/// identities is refused too: which pod an address belongs to is not
+/// something the loader may pick.
+auto ReadTableRows(const TableSpec& spec)
+    -> std::expected<std::vector<TableRow>, Error<BpfError>>;
+
 /// What one table's reconciliation did.
 struct TableSyncReport {
   uint32_t added = 0;
   uint32_t removed = 0;
   uint32_t unchanged = 0;
+  /// Keys present before and after whose value changed, written in
+  /// place: the datapath reads the old identity or the new one, never
+  /// neither.
+  uint32_t updated = 0;
 };
+
+/// Reconcile the map behind `map_fd` to hold exactly `want`, for any
+/// kind. The same diff as SyncTableTrie -- adds and in-place updates
+/// first, deletes last, never clear-and-refill -- with a value table's
+/// changed identities updated where they stand rather than deleted
+/// and re-added, which would open a window where the address reads as
+/// world.
+auto SyncTableMap(int map_fd, const TableSpec& spec,
+                  const std::vector<TableRow>& want)
+    -> std::expected<TableSyncReport, Error<BpfError>>;
 
 /// Reconcile the LPM trie behind `map_fd` to hold exactly `want`.
 ///

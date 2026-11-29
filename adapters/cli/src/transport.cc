@@ -121,6 +121,7 @@ enum : uint8_t {
   kTableReplace = 21,
   kTableList = 22,
   kTableReload = 23,
+  kTableBatch = 24,
 };
 }  // namespace fd_cmd
 

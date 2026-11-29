@@ -1951,6 +1951,9 @@ auto RenderTableWrite(const Response& resp, Renderer& renderer) -> void {
   if (!j.is_object()) return;
   const auto added = j.value("added", 0);
   const auto removed = j.value("removed", 0);
+  // A value table's present key given a new identity: changed in place,
+  // which is neither an add nor a remove.
+  const auto updated = j.value("updated", 0);
   Table t;
   AddColumn(t, "FIELD", Align::Left, Priority::High);
   AddColumn(t, "VALUE", Align::Left, Priority::High);
@@ -1962,6 +1965,9 @@ auto RenderTableWrite(const Response& resp, Renderer& renderer) -> void {
   row("op", j.value("op", ""));
   row("added", std::to_string(added),
       added > 0 ? Semantic::Good : Semantic::Default);
+  if (updated > 0) {
+    row("updated", std::to_string(updated), Semantic::Warn);
+  }
   row("removed", std::to_string(removed),
       removed > 0 ? Semantic::Warn : Semantic::Default);
   row("unchanged", std::to_string(j.value("unchanged", 0)));
@@ -1971,7 +1977,7 @@ auto RenderTableWrite(const Response& resp, Renderer& renderer) -> void {
   }
   row("entries", std::format("{} of {}", j.value("count", 0),
                              j.value("max", 0)));
-  if (added + removed > 0 && j.contains("source")) {
+  if (added + updated + removed > 0 && j.contains("source")) {
     row("written to", j.value("source", ""));
   }
   if (j.contains("elapsed_us")) {
@@ -1987,6 +1993,9 @@ auto RenderTableWrite(const Response& resp, Renderer& renderer) -> void {
   for (const auto& e : j.value("added_entries", json::array())) {
     out << "  + " << e.get<std::string>() << "\n";
   }
+  for (const auto& e : j.value("updated_entries", json::array())) {
+    out << "  ~ " << e.get<std::string>() << "\n";
+  }
   for (const auto& e : j.value("removed_entries", json::array())) {
     out << "  - " << e.get<std::string>() << "\n";
   }
@@ -1994,7 +2003,7 @@ auto RenderTableWrite(const Response& resp, Renderer& renderer) -> void {
     out << "  (only the first entries are listed; the counts are "
            "complete)\n";
   }
-  if (added + removed == 0) {
+  if (added + updated + removed == 0) {
     out << "nothing to change: the table already held exactly that\n";
   }
 }
@@ -4859,7 +4868,10 @@ class FwAdapter final : public cli::ProductAdapter {
     c.wire_command = "table_add";
     c.help = "Add entries to a writable table, now, without a "
              "recompile or a reload: the next packet sees them. Each "
-             "entry is a prefix or a bare address (one host), and "
+             "entry is what the table is keyed by -- a prefix or a "
+             "bare address (one host), an identity, a port -- and in a "
+             "table declared `value = ident`, <key>=<identity>; adding "
+             "a present key with a new identity changes it in place. "
              "@<file> reads a file of them. All or nothing: one bad "
              "entry, or more than the table has room for, refuses the "
              "whole command and changes nothing -- a full table never "
@@ -4871,7 +4883,8 @@ class FwAdapter final : public cli::ProductAdapter {
         {.name = "table", .help = "A table declared `writable = true`",
          .required = true},
         {.name = "entry",
-         .help = "e.g. 203.0.113.7 198.51.100.0/24 @/tmp/list.txt",
+         .help = "e.g. 203.0.113.7 198.51.100.0/24 10.0.1.5=1234 "
+                 "@/tmp/list.txt",
          .required = true},
     };
     c.variadic = true;
@@ -4882,9 +4895,9 @@ class FwAdapter final : public cli::ProductAdapter {
     CommandSpec c = MakeTableAdd();
     c.path = "table del";
     c.wire_command = "table_del";
-    c.help = "Remove entries from a writable table, now. All or "
-             "nothing; an entry that is not there is reported, not "
-             "refused.";
+    c.help = "Remove entries from a writable table, now, named by "
+             "key (no identity). All or nothing; an entry that is not "
+             "there is reported, not refused.";
     return c;
   }
 

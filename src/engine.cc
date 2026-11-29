@@ -660,6 +660,13 @@ auto HandleRequest(Engine& e, const std::string& req_str)
           return TableReload(e.tables, *table_req).dump();
       }
     }
+    case Cmd::kTableBatch: {
+      auto ops = ParseTableBatch(req_str.substr(1));
+      if (!ops) {
+        return json({{"error", ops.error()}, {"refused", true}}).dump();
+      }
+      return TableBatch(e.tables, *ops).dump();
+    }
     case Cmd::kTableList: {
       const std::string payload = req_str.substr(1);
       if (payload.empty()) {

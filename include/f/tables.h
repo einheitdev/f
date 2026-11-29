@@ -53,9 +53,6 @@
 
 namespace f {
 
-/// The kernel key bytes of one table entry. Order is the map's own.
-using TableKey = std::vector<uint8_t>;
-
 /// Parse one entry as an operator or a feeder writes it.
 ///
 /// Accepts `addr/len` and a bare `addr` (a host: /32 or /128). Host
@@ -74,6 +71,48 @@ auto FormatTableEntry(const GeoipTrieEntry& e) -> std::string;
 /// `e` with every bit below its prefix length cleared.
 auto CanonicalPrefix(const GeoipTrieEntry& e) -> GeoipTrieEntry;
 
+/// The policy's word for a table's kind: cidr4, cidr6, ipv4, ipv6,
+/// ident or port.
+auto TableKindName(const TableSpec& spec) -> std::string;
+
+/// The kernel key size of a table of `spec`'s kind, in bytes.
+auto TableKeySize(const TableSpec& spec) -> uint32_t;
+
+/// Parse a key as the table's kind holds it, with no value.
+///
+/// A prefix kind takes what ParseTableEntry takes. An address kind
+/// takes one address (a host-length prefix is accepted, a shorter one
+/// refused: the hash has no prefix length). `ident` takes a u32 and
+/// `port` a u16, decimal or 0x hex. Fails with a sentence naming the
+/// text and the kind.
+auto ParseTableKey(std::string_view text, const TableSpec& spec)
+    -> std::expected<TableKey, std::string>;
+
+/// Parse one entry -- `<key>`, or for a value table `<key>=<identity>`
+/// or `<key> <identity>` -- for the table `spec` declares.
+///
+/// A value table refuses an entry with no identity, and identity 0:
+/// that is what a miss reads, so an entry mapping to it would be a
+/// delete spelled as an insert. A set refuses an entry that carries
+/// one.
+auto ParseTableRow(std::string_view text, const TableSpec& spec)
+    -> std::expected<TableRow, std::string>;
+
+/// The canonical text of a key: `addr/len` for a prefix, the bare
+/// address for an address hash, decimal for an identity or a port.
+auto FormatTableKey(const TableSpec& spec, const TableKey& key)
+    -> std::string;
+
+/// The canonical text of an entry as the verbs echo it: the key, then
+/// `=<identity>` for a value table.
+auto FormatTableRow(const TableSpec& spec, const TableRow& row)
+    -> std::string;
+
+/// `key` as the map holds it canonically: host bits cleared for a
+/// prefix, unchanged for every other kind.
+auto CanonicalTableKey(const TableSpec& spec, const TableKey& key)
+    -> TableKey;
+
 /// The map behind one table, as the write path needs it.
 ///
 /// An interface so the write path is testable without bpffs or root.
@@ -83,13 +122,18 @@ auto CanonicalPrefix(const GeoipTrieEntry& e) -> GeoipTrieEntry;
 class TableMap {
  public:
   virtual ~TableMap() = default;
-  /// Insert `key`. A message on failure.
-  virtual auto Insert(const TableKey& key) -> std::optional<std::string> = 0;
+  /// Insert `key`, or change the value of a present `key` in place (one
+  /// BPF_ANY update: the datapath sees the old value or the new, never
+  /// a gap). `value` is the identity of a value table and ignored for a
+  /// set. A message on failure.
+  virtual auto Insert(const TableKey& key, uint32_t value)
+      -> std::optional<std::string> = 0;
   /// Remove `key`. A message on failure, including "not present".
   virtual auto Erase(const TableKey& key) -> std::optional<std::string> = 0;
-  /// Every key the map holds now, read from the map.
-  virtual auto Keys() const
-      -> std::expected<std::vector<TableKey>, std::string> = 0;
+  /// Every entry the map holds now, read from the map. A set's values
+  /// read as 0.
+  virtual auto Read() const
+      -> std::expected<std::vector<TableRow>, std::string> = 0;
 };
 
 /// A TableMap over a loaded map's fd. The fd is borrowed: the bundle's
@@ -114,11 +158,12 @@ struct LiveTable {
   /// declared but no rule reads it). Such a table cannot be written:
   /// there is nothing a write could change.
   std::unique_ptr<TableMap> map;
-  /// What the map holds, keyed by canonical key bytes. Read from the
-  /// map when the store is attached and maintained by every write
-  /// after that; `fd` is the only writer, so it stays exact, and it is
-  /// what makes a capacity check O(log n) rather than a map scan.
-  std::map<TableKey, GeoipTrieEntry> entries;
+  /// What the map holds: canonical key bytes -> value (the identity of
+  /// a value table, 0 for a set). Read from the map when the store is
+  /// attached and maintained by every write after that; `fd` is the
+  /// only writer, so it stays exact, and it is what makes a capacity
+  /// check O(log n) rather than a map scan.
+  std::map<TableKey, uint32_t> entries;
   /// Runtime writes since this bundle was loaded. Non-zero is the
   /// state TABLES.md says `show policy` must be able to name: the
   /// policy text matches and the box enforces something else, because
@@ -127,7 +172,8 @@ struct LiveTable {
   /// Wall-clock seconds of the load and of the last runtime write.
   int64_t loaded_at_s = 0;
   int64_t last_write_s = 0;
-  /// "add", "del", "replace" or "reload"; empty until the first write.
+  /// "add", "del", "replace", "reload" or "batch"; empty until the
+  /// first write.
   std::string last_op;
 };
 
@@ -199,16 +245,20 @@ auto BuildTableStore(
 /// All entries are parsed before anything changes; one bad entry
 /// refuses the whole request. An entry already present is not an
 /// error (an agent re-sending its state must be able to), and is
-/// reported. A request that would take the table past `max` is refused
-/// whole, naming the capacity and how many did not fit.
+/// reported. In a value table a present key with a different identity
+/// is UPDATED in place -- a pod relabelled, an address reassigned --
+/// and counted apart from the adds; it takes no new room. A request
+/// that would take the table past `max` is refused whole, naming the
+/// capacity and how many did not fit.
 ///
 /// Every reply is a JSON object; a refusal carries `error`, which the
 /// CLI turns into a non-zero exit.
 auto TableAdd(TableStore& store, const TableRequest& req)
     -> nlohmann::json;
 
-/// `table del <name> <entry>...`: remove every entry, or none. An entry
-/// that is not present is reported, not refused.
+/// `table del <name> <key>...`: remove every entry, or none. An entry
+/// that is not present is reported, not refused. Entries are named by
+/// key; an identity on a `del` is refused rather than guessed at.
 auto TableDel(TableStore& store, const TableRequest& req)
     -> nlohmann::json;
 
@@ -224,6 +274,33 @@ auto TableReplace(TableStore& store, const TableRequest& req)
 /// map to it. The path a feeder that writes the file takes instead of
 /// asking for a whole policy reload. Any fed table, writable or not.
 auto TableReload(TableStore& store, const TableRequest& req)
+    -> nlohmann::json;
+
+/// One operation of a batch: a verb, a table, and its entries.
+struct TableBatchOp {
+  /// "add", "del" or "replace".
+  std::string op;
+  TableRequest req;
+};
+
+/// Decode a `table batch` payload: `{"ops": [{"op": "add", "table":
+/// "...", "entries": [...], "force": false}, ...]}`.
+auto ParseTableBatch(std::string_view payload)
+    -> std::expected<std::vector<TableBatchOp>, std::string>;
+
+/// `table batch`: many writes, to one table or several, in one request.
+///
+/// What an agent sends per burst of pod events instead of one request
+/// per event. All or nothing: every op is parsed and checked against
+/// the tables as the ops before it leave them, and one refusal refuses
+/// the batch. Each table's file is then written ONCE with its final
+/// contents (one fsync per table touched, however many ops named it),
+/// and only then are the maps changed, table by table in the order the
+/// ops first name them -- so an agent that lists the selector change
+/// before the ipcache change never has the datapath read an identity
+/// no selector knows yet. A kernel refusal undoes every map change and
+/// restores every file.
+auto TableBatch(TableStore& store, const std::vector<TableBatchOp>& ops)
     -> nlohmann::json;
 
 /// `table list` (every table, no entries) or `table list <name>` (one,

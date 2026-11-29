@@ -123,6 +123,12 @@ enum class Cmd : uint8_t {
   /// Re-read one fed table's `source` now and diff the map to it,
   /// without reloading the policy.
   kTableReload = 23,
+  /// Many adds, dels and replaces, over one table or several, in one
+  /// request: `{"ops": [{"op": "add", "table": ..., "entries": [...]},
+  /// ...]}`. All or nothing; each table's file is written once, and the
+  /// maps change table by table in the order the ops first name them.
+  /// What an agent sends per burst of pod events.
+  kTableBatch = 24,
 };
 
 }  // namespace f

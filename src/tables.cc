@@ -17,6 +17,8 @@
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <optional>
+#include <set>
 #include <utility>
 
 namespace f {
@@ -38,20 +40,6 @@ auto Trim(std::string_view s) -> std::string_view {
   return s.substr(begin, end - begin + 1);
 }
 
-auto KindName(const TableSpec& s) -> std::string {
-  if (s.learned) return s.v6 ? "ipv6" : "ipv4";
-  return s.v6 ? "cidr6" : "cidr4";
-}
-
-/// Decode an LPM key back into an entry.
-auto EntryFromKey(const TableKey& key, bool v6) -> GeoipTrieEntry {
-  GeoipTrieEntry e;
-  e.v6 = v6;
-  std::memcpy(&e.prefixlen, key.data(), sizeof(e.prefixlen));
-  std::memcpy(e.addr, key.data() + 4, v6 ? 16 : 4);
-  return e;
-}
-
 /// Elapsed microseconds since `start`, for the reply and the audit
 /// line. Measured inside fd, so it is the cost of the write and not of
 /// the socket round trip.
@@ -61,20 +49,21 @@ auto ElapsedUs(std::chrono::steady_clock::time_point start) -> int64_t {
       .count();
 }
 
-/// Up to kTableEchoMax canonical entries, for a reply and a log line.
-auto Echo(const std::vector<GeoipTrieEntry>& entries) -> json {
+/// Up to kTableEchoMax entries, for a reply.
+auto Echo(const std::vector<std::string>& entries) -> json {
   json out = json::array();
   for (size_t i = 0; i < entries.size() && i < kTableEchoMax; ++i) {
-    out.push_back(FormatTableEntry(entries[i]));
+    out.push_back(entries[i]);
   }
   return out;
 }
 
-auto EchoLog(const std::vector<GeoipTrieEntry>& entries) -> std::string {
+/// Up to eight entries, for an audit line.
+auto EchoLog(const std::vector<std::string>& entries) -> std::string {
   std::string out;
   for (size_t i = 0; i < entries.size() && i < 8; ++i) {
     out += (i == 0 ? "" : ",");
-    out += FormatTableEntry(entries[i]);
+    out += entries[i];
   }
   if (entries.size() > 8) {
     out += std::format(",... ({} more)", entries.size() - 8);
@@ -155,38 +144,84 @@ auto NotWritable(const LiveTable& t) -> std::optional<std::string> {
   return std::nullopt;
 }
 
+using EntrySet = std::map<TableKey, uint32_t>;
+
 /// Parse every requested entry, or refuse the lot naming the first bad
-/// one. Duplicates in the request collapse.
+/// one. Duplicates in the request collapse; one key given two
+/// different identities is refused, because which one was meant is
+/// not the daemon's to guess.
 auto ParseAll(const LiveTable& t, const std::vector<std::string>& texts)
-    -> std::expected<std::map<TableKey, GeoipTrieEntry>, std::string> {
-  std::map<TableKey, GeoipTrieEntry> out;
+    -> std::expected<EntrySet, std::string> {
+  EntrySet out;
   for (size_t i = 0; i < texts.size(); ++i) {
-    auto e = ParseTableEntry(texts[i], t.spec.v6);
-    if (!e) {
+    auto row = ParseTableRow(texts[i], t.spec);
+    if (!row) {
+      return std::unexpected(std::format(
+          "table '{}' (kind = {}{}): entry {} {}. Nothing was written",
+          t.spec.name, TableKindName(t.spec),
+          t.spec.valued ? ", value = ident" : "", i + 1, row.error()));
+    }
+    auto [it, fresh] = out.emplace(row->key, row->value);
+    if (!fresh && it->second != row->value) {
+      return std::unexpected(std::format(
+          "table '{}': entry {} gives {} identity {} and an earlier "
+          "entry gave it {}. Nothing was written",
+          t.spec.name, i + 1, FormatTableKey(t.spec, row->key),
+          row->value, it->second));
+    }
+  }
+  return out;
+}
+
+/// Parse the keys a `del` names, or refuse the lot.
+auto ParseKeys(const LiveTable& t, const std::vector<std::string>& texts)
+    -> std::expected<std::vector<TableKey>, std::string> {
+  std::vector<TableKey> out;
+  for (size_t i = 0; i < texts.size(); ++i) {
+    const auto text = Trim(texts[i]);
+    if (text.find_first_of("= \t") != std::string_view::npos) {
+      return std::unexpected(std::format(
+          "table '{}': entry {} '{}' carries a value; `del` names the "
+          "keys to remove. Nothing was written",
+          t.spec.name, i + 1, text));
+    }
+    auto key = ParseTableKey(text, t.spec);
+    if (!key) {
       return std::unexpected(std::format(
           "table '{}' (kind = {}): entry {} {}. Nothing was written",
-          t.spec.name, KindName(t.spec), i + 1, e.error()));
+          t.spec.name, TableKindName(t.spec), i + 1, key.error()));
     }
-    out.emplace(TrieKeyBytes(*e), *e);
+    out.push_back(std::move(*key));
   }
   return out;
 }
 
 auto FileHeader(const TableSpec& s) -> std::string {
   return std::format(
-      "table {} (kind = {}, max = {}), written by fd.\n"
+      "table {} (kind = {}{}, max = {}), written by fd.\n"
       "This file IS the table: fd writes every runtime change here\n"
       "before the map, and reconciles the map to it at every load.\n"
+      "{}"
       "Change it with `einheit-f table add|del|replace {}`, or edit\n"
       "it and run `einheit-f table reload {}`.",
-      s.name, KindName(s), s.max_entries, s.name, s.name);
+      s.name, TableKindName(s), s.valued ? ", value = ident" : "",
+      s.max_entries,
+      s.valued ? "One entry per line: the key, a space, its identity.\n"
+               : "",
+      s.name, s.name);
 }
 
-auto Lines(const std::map<TableKey, GeoipTrieEntry>& set)
+/// The file's lines for `set`: the key, and for a value table a space
+/// and the identity -- what ReadTableRows reads back.
+auto Lines(const TableSpec& spec, const EntrySet& set)
     -> std::vector<std::string> {
   std::vector<std::string> out;
   out.reserve(set.size());
-  for (const auto& [_, e] : set) out.push_back(FormatTableEntry(e));
+  for (const auto& [k, v] : set) {
+    auto line = FormatTableKey(spec, k);
+    if (spec.valued) line += " " + std::to_string(v);
+    out.push_back(std::move(line));
+  }
   return out;
 }
 
@@ -194,40 +229,94 @@ auto Lines(const std::map<TableKey, GeoipTrieEntry>& set)
 /// time it took: the fsyncs are nearly all of a write's cost, and a
 /// reply that says so lets an operator tell a slow disk from a slow
 /// daemon.
-auto Persist(TableStore& store, const LiveTable& t,
-             const std::map<TableKey, GeoipTrieEntry>& set,
+auto Persist(TableStore& store, const LiveTable& t, const EntrySet& set,
              int64_t* us = nullptr) -> std::optional<std::string> {
   const auto start = std::chrono::steady_clock::now();
-  auto err = store.persist(t.spec.source, FileHeader(t.spec), Lines(set));
+  auto err = store.persist(t.spec.source, FileHeader(t.spec),
+                           Lines(t.spec, set));
   if (us != nullptr) *us = ElapsedUs(start);
   return err;
 }
 
-/// Apply adds and deletes to the map, all or none.
+/// What it takes to move a table from what it holds to `want`.
+struct Diff {
+  std::vector<TableRow> adds;
+  /// The new row, and the identity it replaces.
+  std::vector<std::pair<TableRow, uint32_t>> updates;
+  std::vector<TableKey> dels;
+  size_t unchanged = 0;
+
+  auto Empty() const -> bool {
+    return adds.empty() && updates.empty() && dels.empty();
+  }
+};
+
+auto DiffTo(const LiveTable& t, const EntrySet& want) -> Diff {
+  Diff d;
+  for (const auto& [k, v] : want) {
+    auto it = t.entries.find(k);
+    if (it == t.entries.end()) {
+      d.adds.push_back({k, v});
+    } else if (it->second != v) {
+      d.updates.push_back({{k, v}, it->second});
+    } else {
+      d.unchanged++;
+    }
+  }
+  for (const auto& [k, _] : t.entries) {
+    if (!want.contains(k)) d.dels.push_back(k);
+  }
+  return d;
+}
+
+/// The text of every entry a diff adds, updates and removes.
+struct DiffText {
+  std::vector<std::string> added;
+  std::vector<std::string> updated;
+  std::vector<std::string> removed;
+};
+
+auto Describe(const LiveTable& t, const Diff& d) -> DiffText {
+  DiffText out;
+  for (const auto& r : d.adds) out.added.push_back(FormatTableRow(t.spec, r));
+  for (const auto& [r, was] : d.updates) {
+    out.updated.push_back(
+        std::format("{} (was {})", FormatTableRow(t.spec, r), was));
+  }
+  for (const auto& k : d.dels) {
+    out.removed.push_back(
+        FormatTableRow(t.spec, {k, t.entries.contains(k) ? t.entries.at(k)
+                                                         : 0}));
+  }
+  return out;
+}
+
+/// Apply a diff to the map, all or none.
 ///
 /// Adds land first and deletes after, so the datapath sees a superset
 /// of the old contents and the new and never a gap. When the union is
 /// larger than the map, exactly as many leaving entries as are needed
 /// to make room are removed before the adds -- those are leaving
-/// anyway, and the entries both sets hold are never touched.
+/// anyway, and the entries both sets hold are never touched. An
+/// identity that changes is one in-place update: deleting and
+/// re-adding it would leave the address reading as world in between.
 ///
 /// On the first kernel refusal every change already made is undone in
 /// reverse, so the map is back where it started and the caller can say
 /// "nothing was applied" truthfully.
-auto ApplyDiff(LiveTable& t,
-               const std::vector<std::pair<TableKey, GeoipTrieEntry>>& adds,
-               const std::vector<TableKey>& dels)
-    -> std::optional<std::string> {
+auto ApplyDiff(LiveTable& t, const Diff& d) -> std::optional<std::string> {
   const size_t max = t.spec.max_entries;
-  const size_t peak = t.entries.size() + adds.size();
-  const size_t early = peak > max ? std::min(peak - max, dels.size()) : 0;
+  const size_t peak = t.entries.size() + d.adds.size();
+  const size_t early =
+      peak > max ? std::min(peak - max, d.dels.size()) : 0;
 
-  // (inserted?, key) for every change made, in order.
-  std::vector<std::pair<bool, TableKey>> done;
+  // What each change undoes to: (key, the value to put back, or none
+  // to erase).
+  std::vector<std::pair<TableKey, std::optional<uint32_t>>> done;
   auto undo = [&]() {
     for (auto it = done.rbegin(); it != done.rend(); ++it) {
-      auto err = it->first ? t.map->Erase(it->second)
-                           : t.map->Insert(it->second);
+      auto err = it->second ? t.map->Insert(it->first, *it->second)
+                            : t.map->Erase(it->first);
       if (err) {
         spdlog::error(
             "table '{}': could not undo a partial write ({}); the map "
@@ -236,136 +325,125 @@ auto ApplyDiff(LiveTable& t,
       }
     }
   };
+  auto erase = [&](const TableKey& k) -> std::optional<std::string> {
+    if (auto err = t.map->Erase(k)) {
+      undo();
+      return std::format("delete failed: {}", *err);
+    }
+    done.emplace_back(k, t.entries.at(k));
+    return std::nullopt;
+  };
   for (size_t i = 0; i < early; ++i) {
-    if (auto err = t.map->Erase(dels[i])) {
-      undo();
-      return std::format("delete failed: {}", *err);
-    }
-    done.emplace_back(false, dels[i]);
+    if (auto err = erase(d.dels[i])) return err;
   }
-  for (const auto& [key, _] : adds) {
-    if (auto err = t.map->Insert(key)) {
+  size_t inserted = 0;
+  for (const auto& r : d.adds) {
+    if (auto err = t.map->Insert(r.key, r.value)) {
       undo();
-      return std::format("insert failed after {} of {}: {}",
-                         done.size() - early, adds.size(), *err);
+      return std::format("insert failed after {} of {}: {}", inserted,
+                         d.adds.size(), *err);
     }
-    done.emplace_back(true, key);
+    done.emplace_back(r.key, std::nullopt);
+    inserted++;
   }
-  for (size_t i = early; i < dels.size(); ++i) {
-    if (auto err = t.map->Erase(dels[i])) {
+  for (const auto& [r, was] : d.updates) {
+    if (auto err = t.map->Insert(r.key, r.value)) {
       undo();
-      return std::format("delete failed: {}", *err);
+      return std::format("update failed: {}", *err);
     }
-    done.emplace_back(false, dels[i]);
+    done.emplace_back(r.key, was);
   }
-  for (const auto& k : dels) t.entries.erase(k);
-  for (const auto& [k, e] : adds) t.entries.emplace(k, e);
+  for (size_t i = early; i < d.dels.size(); ++i) {
+    if (auto err = erase(d.dels[i])) return err;
+  }
+  for (const auto& k : d.dels) t.entries.erase(k);
+  for (const auto& r : d.adds) t.entries.emplace(r.key, r.value);
+  for (const auto& [r, _] : d.updates) t.entries[r.key] = r.value;
   return std::nullopt;
 }
 
-/// The bulk floor: why `want` looks like a broken feeder rather than a
-/// real update, or nothing.
-auto BelowFloor(const LiveTable& t, size_t removing, size_t want_size)
-    -> std::optional<std::string> {
-  const size_t have = t.entries.size();
+/// The bulk floor: why an update that leaves `want_size` entries and
+/// removes `removing` of the `have` a table holds looks like a broken
+/// feeder rather than a real update, or nothing.
+auto BelowFloor(std::string_view name, size_t have, size_t removing,
+                size_t want_size) -> std::optional<std::string> {
   if (want_size == 0 && have > 0) {
     return std::format(
         "this would empty table '{}', which holds {} entries. An empty "
         "update is what a feeder whose query failed or whose credential "
         "expired sends, and an empty blocklist is an open firewall. "
         "Refused; pass force to empty it on purpose",
-        t.spec.name, have);
+        name, have);
   }
   if (have >= kReplaceFloorMinEntries && removing * 2 > have) {
     return std::format(
         "this would remove {} of the {} entries in table '{}', more "
         "than half. Refused as a probable broken feeder; pass force if "
         "it is meant",
-        removing, have, t.spec.name);
+        removing, have, name);
   }
   return std::nullopt;
 }
 
+/// The refusal for an update that would leave `t` holding `want_size`
+/// entries, `new_keys` of them not there now, past its capacity.
+auto OverCapacity(const LiveTable& t, size_t want_size, size_t new_keys)
+    -> std::string {
+  return std::format(
+      "table '{}' holds {} of its {} entries, so {} of these {} new "
+      "entries would not fit. Refused whole and nothing was written: "
+      "a table never evicts to make room, because a blocklist that "
+      "quietly lost entries fails open. Remove entries, or raise "
+      "`max` and reload the policy",
+      t.spec.name, t.entries.size(), t.spec.max_entries,
+      want_size - t.spec.max_entries, new_keys);
+}
+
 /// Record a successful runtime write and log its audit line.
 auto Audit(TableStore& store, LiveTable& t, std::string_view op,
-           const std::vector<GeoipTrieEntry>& added,
-           const std::vector<GeoipTrieEntry>& removed, int64_t us)
-    -> void {
+           const DiffText& d, int64_t us) -> void {
   t.writes_since_load++;
   t.last_write_s = store.now ? store.now() : WallNowS();
   t.last_op = std::string(op);
   spdlog::info(
-      "table audit: op={} table={} result=ok added={} removed={} "
-      "count={}/{} +[{}] -[{}] elapsed_us={}",
-      op, t.spec.name, added.size(), removed.size(), t.entries.size(),
-      t.spec.max_entries, EchoLog(added), EchoLog(removed), us);
+      "table audit: op={} table={} result=ok added={} updated={} "
+      "removed={} count={}/{} +[{}] ~[{}] -[{}] elapsed_us={}",
+      op, t.spec.name, d.added.size(), d.updated.size(), d.removed.size(),
+      t.entries.size(), t.spec.max_entries, EchoLog(d.added),
+      EchoLog(d.updated), EchoLog(d.removed), us);
 }
 
-auto WriteReply(const LiveTable& t, std::string_view op,
-                const std::vector<GeoipTrieEntry>& added,
-                const std::vector<GeoipTrieEntry>& removed,
+auto WriteReply(const LiveTable& t, std::string_view op, const DiffText& d,
                 size_t unchanged, int64_t us) -> json {
   json j = {
       {"ok", true},
       {"op", std::string(op)},
       {"table", t.spec.name},
-      {"added", added.size()},
-      {"removed", removed.size()},
+      {"added", d.added.size()},
+      {"updated", d.updated.size()},
+      {"removed", d.removed.size()},
       {"unchanged", unchanged},
       {"count", t.entries.size()},
       {"max", t.spec.max_entries},
       {"source", t.spec.source},
       {"elapsed_us", us},
   };
-  if (!added.empty()) j["added_entries"] = Echo(added);
-  if (!removed.empty()) j["removed_entries"] = Echo(removed);
-  if (added.size() > kTableEchoMax || removed.size() > kTableEchoMax) {
+  if (!d.added.empty()) j["added_entries"] = Echo(d.added);
+  if (!d.updated.empty()) j["updated_entries"] = Echo(d.updated);
+  if (!d.removed.empty()) j["removed_entries"] = Echo(d.removed);
+  if (d.added.size() > kTableEchoMax || d.updated.size() > kTableEchoMax ||
+      d.removed.size() > kTableEchoMax) {
     j["entries_truncated"] = true;
   }
   return j;
 }
 
-/// Make `t` hold exactly `want`, writing the file first when `persist`
-/// is set. Shared by replace and reload, which differ only in where
-/// `want` came from and whether the file already says it.
-auto Converge(TableStore& store, LiveTable& t, std::string_view op,
-              const std::map<TableKey, GeoipTrieEntry>& want, bool force,
-              bool persist,
-              std::chrono::steady_clock::time_point start) -> json {
-  if (want.size() > t.spec.max_entries) {
-    return Refuse(t.spec.name, op, std::format(
-        "table '{}' was created with room for {} entries and this "
-        "update holds {}. Refused rather than truncated: {} entries "
-        "would be missing and a blocklist short of its entries fails "
-        "open. Raise `max` in the declaration and reload the policy",
-        t.spec.name, t.spec.max_entries, want.size(),
-        want.size() - t.spec.max_entries));
-  }
-  std::vector<std::pair<TableKey, GeoipTrieEntry>> adds;
-  std::vector<GeoipTrieEntry> added;
-  for (const auto& [k, e] : want) {
-    if (!t.entries.contains(k)) {
-      adds.emplace_back(k, e);
-      added.push_back(e);
-    }
-  }
-  std::vector<TableKey> dels;
-  std::vector<GeoipTrieEntry> removed;
-  for (const auto& [k, e] : t.entries) {
-    if (!want.contains(k)) {
-      dels.push_back(k);
-      removed.push_back(e);
-    }
-  }
-  if (!force) {
-    if (auto why = BelowFloor(t, dels.size(), want.size())) {
-      return Refuse(t.spec.name, op, *why);
-    }
-  }
-  const size_t unchanged = want.size() - adds.size();
-  if (adds.empty() && dels.empty()) {
-    return WriteReply(t, op, added, removed, unchanged, ElapsedUs(start));
-  }
+/// Write `want` through to the file and then apply `d` to the map, or
+/// change nothing. The tail every single-table write shares.
+auto Commit(TableStore& store, LiveTable& t, std::string_view op,
+            const EntrySet& want, const Diff& d, bool persist,
+            std::chrono::steady_clock::time_point start) -> json {
+  const auto text = Describe(t, d);
   const auto before = t.entries;
   int64_t persist_us = 0;
   if (persist) {
@@ -377,7 +455,7 @@ auto Converge(TableStore& store, LiveTable& t, std::string_view op,
           t.spec.name, t.spec.source, *err));
     }
   }
-  if (auto err = ApplyDiff(t, adds, dels)) {
+  if (auto err = ApplyDiff(t, d)) {
     if (persist) {
       if (auto back = Persist(store, t, before)) {
         spdlog::error("table '{}': map write failed and {} could not be "
@@ -391,10 +469,38 @@ auto Converge(TableStore& store, LiveTable& t, std::string_view op,
         t.spec.name, *err));
   }
   const auto us = ElapsedUs(start);
-  Audit(store, t, op, added, removed, us);
-  auto j = WriteReply(t, op, added, removed, unchanged, us);
+  Audit(store, t, op, text, us);
+  auto j = WriteReply(t, op, text, d.unchanged, us);
   if (persist) j["persist_us"] = persist_us;
   return j;
+}
+
+/// Make `t` hold exactly `want`, writing the file first when `persist`
+/// is set. Shared by replace and reload, which differ only in where
+/// `want` came from and whether the file already says it.
+auto Converge(TableStore& store, LiveTable& t, std::string_view op,
+              const EntrySet& want, bool force, bool persist,
+              std::chrono::steady_clock::time_point start) -> json {
+  if (want.size() > t.spec.max_entries) {
+    return Refuse(t.spec.name, op, std::format(
+        "table '{}' was created with room for {} entries and this "
+        "update holds {}. Refused rather than truncated: {} entries "
+        "would be missing and a blocklist short of its entries fails "
+        "open. Raise `max` in the declaration and reload the policy",
+        t.spec.name, t.spec.max_entries, want.size(),
+        want.size() - t.spec.max_entries));
+  }
+  const auto d = DiffTo(t, want);
+  if (!force) {
+    if (auto why = BelowFloor(t.spec.name, t.entries.size(), d.dels.size(),
+                              want.size())) {
+      return Refuse(t.spec.name, op, *why);
+    }
+  }
+  if (d.Empty()) {
+    return WriteReply(t, op, {}, d.unchanged, ElapsedUs(start));
+  }
+  return Commit(store, t, op, want, d, persist, start);
 }
 
 /// The JSON row `table list` gives one table.
@@ -408,7 +514,7 @@ auto Row(const LiveTable& t, const TableStore& store) -> json {
       {"name", s.name},
       {"id", s.id},
       {"map", s.map_name},
-      {"kind", KindName(s)},
+      {"kind", TableKindName(s)},
       {"max", s.max_entries},
       {"lifetime", s.learned ? "learned" : "external"},
       {"writable", s.writable && !s.learned},
@@ -418,6 +524,7 @@ auto Row(const LiveTable& t, const TableStore& store) -> json {
       {"writes_since_load", t.writes_since_load},
       {"loaded_at", t.loaded_at_s},
   };
+  if (s.valued) row["value"] = "ident";
   if (!s.learned) {
     row["source"] = s.source;
     row["count"] = t.entries.size();
@@ -431,7 +538,7 @@ auto Row(const LiveTable& t, const TableStore& store) -> json {
     // The datapath writes this one, so the mirror means nothing: count
     // what the map holds now.
     if (t.map != nullptr) {
-      if (auto keys = t.map->Keys()) row["count"] = keys->size();
+      if (auto rows = t.map->Read()) row["count"] = rows->size();
     }
   }
   if (t.last_write_s > 0) {
@@ -439,6 +546,24 @@ auto Row(const LiveTable& t, const TableStore& store) -> json {
     row["last_op"] = t.last_op;
   }
   return row;
+}
+
+/// `text` as a u32 (decimal, or 0x hex), or nothing.
+auto ParseU32(std::string_view text) -> std::optional<uint32_t> {
+  int base = 10;
+  if (text.size() > 2 && (text.starts_with("0x") || text.starts_with("0X"))) {
+    base = 16;
+    text.remove_prefix(2);
+  }
+  const char* digits = base == 16 ? "0123456789abcdefABCDEF" : "0123456789";
+  const size_t widest = base == 16 ? 8 : 10;
+  if (text.empty() || text.size() > widest ||
+      text.find_first_not_of(digits) != std::string_view::npos) {
+    return std::nullopt;
+  }
+  const auto n = std::stoull(std::string(text), nullptr, base);
+  if (n > UINT32_MAX) return std::nullopt;
+  return static_cast<uint32_t>(n);
 }
 
 }  // namespace
@@ -504,18 +629,204 @@ auto FormatTableEntry(const GeoipTrieEntry& e) -> std::string {
   return std::format("{}/{}", buf, e.prefixlen);
 }
 
+auto TableKindName(const TableSpec& spec) -> std::string {
+  switch (spec.shape) {
+    case TableKeyShape::kPrefix:
+      return spec.v6 ? "cidr6" : "cidr4";
+    case TableKeyShape::kAddress:
+      return spec.v6 ? "ipv6" : "ipv4";
+    case TableKeyShape::kIdent:
+      return "ident";
+    case TableKeyShape::kPort:
+      return "port";
+  }
+  return "?";
+}
+
+auto TableKeySize(const TableSpec& spec) -> uint32_t {
+  switch (spec.shape) {
+    case TableKeyShape::kPrefix:
+      return spec.v6 ? 20 : 8;
+    case TableKeyShape::kAddress:
+      return spec.v6 ? 16 : 4;
+    case TableKeyShape::kIdent:
+      return 4;
+    case TableKeyShape::kPort:
+      return 2;
+  }
+  return 0;
+}
+
+auto ParseTableKey(std::string_view text, const TableSpec& spec)
+    -> std::expected<TableKey, std::string> {
+  const auto item = std::string(Trim(text));
+  if (item.empty()) return std::unexpected("is empty");
+  switch (spec.shape) {
+    case TableKeyShape::kPrefix: {
+      auto e = ParseTableEntry(item, spec.v6);
+      if (!e) return std::unexpected(e.error());
+      return TrieKeyBytes(*e);
+    }
+    case TableKeyShape::kAddress: {
+      const uint32_t width = spec.v6 ? 128 : 32;
+      std::string addr = item;
+      if (const auto slash = item.find('/'); slash != std::string::npos) {
+        addr = item.substr(0, slash);
+        if (item.substr(slash + 1) != std::to_string(width)) {
+          return std::unexpected(std::format(
+              "'{}' is a prefix and kind = {} holds single addresses",
+              item, TableKindName(spec)));
+        }
+      }
+      TableKey key(spec.v6 ? 16 : 4, 0);
+      if (inet_pton(spec.v6 ? AF_INET6 : AF_INET, addr.c_str(),
+                    key.data()) != 1) {
+        uint8_t other[16] = {};
+        if (inet_pton(spec.v6 ? AF_INET : AF_INET6, addr.c_str(),
+                      other) == 1) {
+          return std::unexpected(std::format(
+              "'{}' is an IPv{} address and this table is kind = {}",
+              item, spec.v6 ? 4 : 6, TableKindName(spec)));
+        }
+        return std::unexpected(std::format(
+            "'{}' is not an IPv{} address", item, spec.v6 ? 6 : 4));
+      }
+      return key;
+    }
+    case TableKeyShape::kIdent: {
+      auto n = ParseU32(item);
+      if (!n) {
+        return std::unexpected(std::format(
+            "'{}' is not an identity (a u32, decimal or 0x hex)", item));
+      }
+      TableKey key(4, 0);
+      std::memcpy(key.data(), &*n, 4);
+      return key;
+    }
+    case TableKeyShape::kPort: {
+      auto n = ParseU32(item);
+      if (!n || *n > UINT16_MAX) {
+        return std::unexpected(
+            std::format("'{}' is not a port (0..65535)", item));
+      }
+      const auto port = static_cast<uint16_t>(*n);
+      TableKey key(2, 0);
+      std::memcpy(key.data(), &port, 2);
+      return key;
+    }
+  }
+  return std::unexpected("has a kind this daemon cannot parse");
+}
+
+auto ParseTableRow(std::string_view text, const TableSpec& spec)
+    -> std::expected<TableRow, std::string> {
+  const auto item = Trim(text);
+  std::string_view key_text = item;
+  std::optional<std::string_view> value_text;
+  if (const auto eq = item.find('='); eq != std::string_view::npos) {
+    key_text = Trim(item.substr(0, eq));
+    value_text = Trim(item.substr(eq + 1));
+  } else if (const auto ws = item.find_first_of(" \t");
+             ws != std::string_view::npos) {
+    // `<key> <identity>`: a line of the table's own file.
+    key_text = item.substr(0, ws);
+    value_text = Trim(item.substr(ws));
+  }
+  TableRow row;
+  if (spec.valued) {
+    if (!value_text) {
+      return std::unexpected(std::format(
+          "'{}' has no identity; this table maps each key to one, "
+          "written <key>=<identity>",
+          item));
+    }
+    auto v = ParseU32(*value_text);
+    if (!v) {
+      return std::unexpected(std::format(
+          "'{}': '{}' is not an identity (a u32)", item, *value_text));
+    }
+    if (*v == 0) {
+      return std::unexpected(std::format(
+          "'{}' maps to identity 0, which is what an address no entry "
+          "covers reads as (world). An entry that reads like a miss is "
+          "a delete; use `table del`",
+          item));
+    }
+    row.value = *v;
+  } else if (value_text) {
+    return std::unexpected(std::format(
+        "'{}' carries a value and this table is a set", item));
+  }
+  auto key = ParseTableKey(key_text, spec);
+  if (!key) return std::unexpected(key.error());
+  row.key = std::move(*key);
+  return row;
+}
+
+auto FormatTableKey(const TableSpec& spec, const TableKey& key)
+    -> std::string {
+  switch (spec.shape) {
+    case TableKeyShape::kPrefix: {
+      GeoipTrieEntry e;
+      e.v6 = spec.v6;
+      std::memcpy(&e.prefixlen, key.data(), sizeof(e.prefixlen));
+      std::memcpy(e.addr, key.data() + 4, spec.v6 ? 16 : 4);
+      return FormatTableEntry(e);
+    }
+    case TableKeyShape::kAddress: {
+      char buf[INET6_ADDRSTRLEN] = {};
+      inet_ntop(spec.v6 ? AF_INET6 : AF_INET, key.data(), buf, sizeof(buf));
+      return buf;
+    }
+    case TableKeyShape::kIdent: {
+      uint32_t n = 0;
+      std::memcpy(&n, key.data(), 4);
+      return std::to_string(n);
+    }
+    case TableKeyShape::kPort: {
+      uint16_t n = 0;
+      std::memcpy(&n, key.data(), 2);
+      return std::to_string(n);
+    }
+  }
+  return "?";
+}
+
+auto FormatTableRow(const TableSpec& spec, const TableRow& row)
+    -> std::string {
+  auto out = FormatTableKey(spec, row.key);
+  if (spec.valued) out += "=" + std::to_string(row.value);
+  return out;
+}
+
+auto CanonicalTableKey(const TableSpec& spec, const TableKey& key)
+    -> TableKey {
+  if (spec.shape != TableKeyShape::kPrefix) return key;
+  GeoipTrieEntry e;
+  e.v6 = spec.v6;
+  std::memcpy(&e.prefixlen, key.data(), sizeof(e.prefixlen));
+  std::memcpy(e.addr, key.data() + 4, spec.v6 ? 16 : 4);
+  return TrieKeyBytes(CanonicalPrefix(e));
+}
+
 namespace {
 
 class BpfTableMap : public TableMap {
  public:
   BpfTableMap(int fd, uint32_t key_size, uint32_t value_size)
-      : fd_(fd), key_size_(key_size), value_(value_size, 0) {
-    // The tries' value is a presence byte; the loader writes 1.
-    if (!value_.empty()) value_[0] = 1;
-  }
+      : fd_(fd), key_size_(key_size), value_size_(value_size) {}
 
-  auto Insert(const TableKey& key) -> std::optional<std::string> override {
-    if (bpf_map_update_elem(fd_, key.data(), value_.data(), BPF_ANY) != 0) {
+  auto Insert(const TableKey& key, uint32_t value)
+      -> std::optional<std::string> override {
+    // A set's value is a presence byte, 1 as the loader writes it; a
+    // value table's is the u32 identity, host order.
+    std::vector<uint8_t> buf(value_size_, 0);
+    if (value_size_ == sizeof(uint32_t)) {
+      std::memcpy(buf.data(), &value, sizeof(value));
+    } else if (!buf.empty()) {
+      buf[0] = 1;
+    }
+    if (bpf_map_update_elem(fd_, key.data(), buf.data(), BPF_ANY) != 0) {
       return std::string(std::strerror(errno));
     }
     return std::nullopt;
@@ -528,15 +839,21 @@ class BpfTableMap : public TableMap {
     return std::nullopt;
   }
 
-  auto Keys() const
-      -> std::expected<std::vector<TableKey>, std::string> override {
-    std::vector<TableKey> out;
+  auto Read() const
+      -> std::expected<std::vector<TableRow>, std::string> override {
+    std::vector<TableRow> out;
     TableKey key(key_size_, 0);
     TableKey next(key_size_, 0);
+    std::vector<uint8_t> value(std::max<uint32_t>(value_size_, 1), 0);
     bool have = false;
     while (bpf_map_get_next_key(fd_, have ? key.data() : nullptr,
                                 next.data()) == 0) {
-      out.push_back(next);
+      TableRow row{next, 0};
+      if (value_size_ == sizeof(uint32_t) &&
+          bpf_map_lookup_elem(fd_, next.data(), value.data()) == 0) {
+        std::memcpy(&row.value, value.data(), sizeof(row.value));
+      }
+      out.push_back(std::move(row));
       key = next;
       have = true;
     }
@@ -549,7 +866,7 @@ class BpfTableMap : public TableMap {
  private:
   int fd_;
   uint32_t key_size_;
-  std::vector<uint8_t> value_;
+  uint32_t value_size_;
 };
 
 }  // namespace
@@ -637,19 +954,14 @@ auto WriteTableFile(const std::string& path, const std::string& header,
   return std::nullopt;
 }
 
-auto ParseTableRequest(std::string_view payload, bool need_entries)
+namespace {
+
+/// Decode the object form every table verb shares.
+auto RequestFromJson(const json& j)
     -> std::expected<TableRequest, std::string> {
-  json j;
-  try {
-    j = json::parse(payload);
-  } catch (const std::exception& e) {
-    return std::unexpected(
-        std::format("table request is not JSON: {}", e.what()));
-  }
   if (!j.is_object() || !j.contains("table") || !j["table"].is_string() ||
       j["table"].get<std::string>().empty()) {
-    return std::unexpected(
-        std::string("table request names no table"));
+    return std::unexpected(std::string("table request names no table"));
   }
   TableRequest req;
   req.table = j["table"].get<std::string>();
@@ -671,10 +983,68 @@ auto ParseTableRequest(std::string_view payload, bool need_entries)
       }
       req.entries.push_back(e.get<std::string>());
     }
-  } else if (need_entries) {
+  }
+  return req;
+}
+
+}  // namespace
+
+auto ParseTableRequest(std::string_view payload, bool need_entries)
+    -> std::expected<TableRequest, std::string> {
+  json j;
+  try {
+    j = json::parse(payload);
+  } catch (const std::exception& e) {
+    return std::unexpected(
+        std::format("table request is not JSON: {}", e.what()));
+  }
+  auto req = RequestFromJson(j);
+  if (req && need_entries && !j.contains("entries")) {
     return std::unexpected(std::string("table request has no 'entries'"));
   }
   return req;
+}
+
+auto ParseTableBatch(std::string_view payload)
+    -> std::expected<std::vector<TableBatchOp>, std::string> {
+  json j;
+  try {
+    j = json::parse(payload);
+  } catch (const std::exception& e) {
+    return std::unexpected(
+        std::format("table batch is not JSON: {}", e.what()));
+  }
+  if (!j.is_object() || !j.contains("ops") || !j["ops"].is_array()) {
+    return std::unexpected(
+        std::string("table batch needs 'ops', a list of operations"));
+  }
+  std::vector<TableBatchOp> out;
+  for (size_t i = 0; i < j["ops"].size(); ++i) {
+    const auto& o = j["ops"][i];
+    if (!o.is_object() || !o.contains("op") || !o["op"].is_string()) {
+      return std::unexpected(
+          std::format("table batch op {} names no 'op'", i + 1));
+    }
+    TableBatchOp op;
+    op.op = o["op"].get<std::string>();
+    if (op.op != "add" && op.op != "del" && op.op != "replace") {
+      return std::unexpected(std::format(
+          "table batch op {}: '{}' is not add, del or replace", i + 1,
+          op.op));
+    }
+    auto req = RequestFromJson(o);
+    if (!req) {
+      return std::unexpected(
+          std::format("table batch op {}: {}", i + 1, req.error()));
+    }
+    if (op.op != "replace" && !o.contains("entries")) {
+      return std::unexpected(
+          std::format("table batch op {} has no 'entries'", i + 1));
+    }
+    op.req = std::move(*req);
+    out.push_back(std::move(op));
+  }
+  return out;
 }
 
 auto BuildTableStore(
@@ -694,15 +1064,15 @@ auto BuildTableStore(
       t.map = make_map(it->second);
     }
     if (t.map != nullptr && !spec.learned) {
-      if (auto keys = t.map->Keys()) {
-        for (const auto& k : *keys) {
-          auto e = CanonicalPrefix(EntryFromKey(k, spec.v6));
-          t.entries.emplace(TrieKeyBytes(e), e);
+      if (auto rows = t.map->Read()) {
+        for (const auto& r : *rows) {
+          t.entries[CanonicalTableKey(spec, r.key)] =
+              spec.valued ? r.value : 0;
         }
       } else {
         spdlog::error("table '{}': cannot read map {} back ({}); writes "
                       "to it are refused until the next load",
-                      spec.name, spec.map_name, keys.error());
+                      spec.name, spec.map_name, rows.error());
         t.map.reset();
       }
     }
@@ -723,57 +1093,22 @@ auto TableAdd(TableStore& store, const TableRequest& req) -> json {
   auto parsed = ParseAll(t, req.entries);
   if (!parsed) return Refuse(*name, "add", parsed.error());
 
-  std::vector<std::pair<TableKey, GeoipTrieEntry>> adds;
-  std::vector<GeoipTrieEntry> added;
-  size_t present = 0;
-  for (const auto& [k, e] : *parsed) {
-    if (t.entries.contains(k)) {
-      present++;
-    } else {
-      adds.emplace_back(k, e);
-      added.push_back(e);
-    }
-  }
-  if (t.entries.size() + adds.size() > t.spec.max_entries) {
-    const size_t room = t.spec.max_entries - t.entries.size();
-    return Refuse(*name, "add", std::format(
-        "table '{}' holds {} of its {} entries, so {} of these {} new "
-        "entries would not fit. Refused whole and nothing was written: "
-        "a table never evicts to make room, because a blocklist that "
-        "quietly lost entries fails open. Remove entries, or raise "
-        "`max` and reload the policy",
-        *name, t.entries.size(), t.spec.max_entries,
-        adds.size() - room, adds.size()));
-  }
-  if (adds.empty()) {
-    return WriteReply(t, "add", {}, {}, present, ElapsedUs(start));
-  }
   auto want = t.entries;
-  for (const auto& [k, e] : adds) want.emplace(k, e);
-  const auto before = t.entries;
-  int64_t persist_us = 0;
-  if (auto err = Persist(store, t, want, &persist_us)) {
-    return Refuse(*name, "add", std::format(
-        "table '{}': could not write {} ({}). Nothing was changed: a "
-        "write the file does not hold would be undone by the next "
-        "reload",
-        *name, t.spec.source, *err));
+  for (const auto& [k, v] : *parsed) want[k] = v;
+  const auto d = DiffTo(t, want);
+  if (t.entries.size() + d.adds.size() > t.spec.max_entries) {
+    return Refuse(*name, "add",
+                  OverCapacity(t, t.entries.size() + d.adds.size(),
+                               d.adds.size()));
   }
-  if (auto err = ApplyDiff(t, adds, {})) {
-    if (auto back = Persist(store, t, before)) {
-      spdlog::error("table '{}': map write failed and {} could not be "
-                    "restored ({})",
-                    *name, t.spec.source, *back);
-    }
-    return Refuse(*name, "add", std::format(
-        "table '{}': the kernel refused the insert ({}). Every change "
-        "was undone",
-        *name, *err));
+  // `unchanged` counts the requested entries that were already there
+  // as given, not the rest of the table.
+  const size_t present = parsed->size() - d.adds.size() - d.updates.size();
+  if (d.Empty()) {
+    return WriteReply(t, "add", {}, present, ElapsedUs(start));
   }
-  const auto us = ElapsedUs(start);
-  Audit(store, t, "add", added, {}, us);
-  auto j = WriteReply(t, "add", added, {}, present, us);
-  j["persist_us"] = persist_us;
+  auto j = Commit(store, t, "add", want, d, /*persist=*/true, start);
+  if (!j.contains("error")) j["unchanged"] = present;
   return j;
 }
 
@@ -786,52 +1121,32 @@ auto TableDel(TableStore& store, const TableRequest& req) -> json {
   if (req.entries.empty()) {
     return Refuse(*name, "del", "no entries to remove");
   }
-  auto parsed = ParseAll(t, req.entries);
-  if (!parsed) return Refuse(*name, "del", parsed.error());
+  auto keys = ParseKeys(t, req.entries);
+  if (!keys) return Refuse(*name, "del", keys.error());
 
-  std::vector<TableKey> dels;
-  std::vector<GeoipTrieEntry> removed;
-  json absent = json::array();
-  for (const auto& [k, e] : *parsed) {
-    if (t.entries.contains(k)) {
-      dels.push_back(k);
-      removed.push_back(e);
-    } else if (absent.size() < kTableEchoMax) {
-      absent.push_back(FormatTableEntry(e));
-    }
-  }
-  const size_t not_present = parsed->size() - dels.size();
-  if (dels.empty()) {
-    auto j = WriteReply(t, "del", {}, {}, 0, ElapsedUs(start));
-    j["not_present"] = not_present;
-    j["not_present_entries"] = absent;
-    return j;
-  }
   auto want = t.entries;
-  for (const auto& k : dels) want.erase(k);
-  const auto before = t.entries;
-  int64_t persist_us = 0;
-  if (auto err = Persist(store, t, want, &persist_us)) {
-    return Refuse(*name, "del", std::format(
-        "table '{}': could not write {} ({}). Nothing was changed",
-        *name, t.spec.source, *err));
-  }
-  if (auto err = ApplyDiff(t, {}, dels)) {
-    if (auto back = Persist(store, t, before)) {
-      spdlog::error("table '{}': map delete failed and {} could not be "
-                    "restored ({})",
-                    *name, t.spec.source, *back);
+  json absent = json::array();
+  size_t not_present = 0;
+  std::set<TableKey> seen;
+  for (const auto& k : *keys) {
+    if (!seen.insert(k).second) continue;
+    if (want.erase(k) == 0) {
+      not_present++;
+      if (absent.size() < kTableEchoMax) {
+        absent.push_back(FormatTableKey(t.spec, k));
+      }
     }
-    return Refuse(*name, "del", std::format(
-        "table '{}': the kernel refused the delete ({}). Every change "
-        "was undone",
-        *name, *err));
   }
-  const auto us = ElapsedUs(start);
-  Audit(store, t, "del", {}, removed, us);
-  auto j = WriteReply(t, "del", {}, removed, 0, us);
-  j["persist_us"] = persist_us;
-  if (not_present > 0) {
+  const auto d = DiffTo(t, want);
+  json j;
+  if (d.Empty()) {
+    j = WriteReply(t, "del", {}, 0, ElapsedUs(start));
+  } else {
+    j = Commit(store, t, "del", want, d, /*persist=*/true, start);
+    if (j.contains("error")) return j;
+    j["unchanged"] = 0;
+  }
+  if (not_present > 0 || d.Empty()) {
     j["not_present"] = not_present;
     j["not_present_entries"] = absent;
   }
@@ -867,12 +1182,143 @@ auto TableReload(TableStore& store, const TableRequest& req) -> json {
         "running policy has no map to reload into",
         *name));
   }
-  auto feed = ReadTableFeed(t.spec);
+  auto feed = ReadTableRows(t.spec);
   if (!feed) return Refuse(*name, "reload", feed.error().message);
-  std::map<TableKey, GeoipTrieEntry> want;
-  for (const auto& e : *feed) want.emplace(TrieKeyBytes(e), e);
+  EntrySet want;
+  for (const auto& r : *feed) want[r.key] = r.value;
   return Converge(store, t, "reload", want, req.force,
                   /*persist=*/false, start);
+}
+
+auto TableBatch(TableStore& store, const std::vector<TableBatchOp>& ops)
+    -> json {
+  const auto start = std::chrono::steady_clock::now();
+  if (ops.empty()) return Refuse("", "batch", "the batch holds no ops");
+
+  // Every table the batch touches, in the order the ops first name it,
+  // with what it will hold once every op has been applied.
+  std::vector<std::string> order;
+  std::map<std::string, EntrySet> work;
+  for (size_t i = 0; i < ops.size(); ++i) {
+    const auto& op = ops[i];
+    auto fail = [&](const std::string& table, const std::string& why) {
+      return Refuse(table, "batch", std::format(
+          "op {} ({} {}): {}. Nothing in the batch was written", i + 1,
+          op.op, op.req.table, why));
+    };
+    auto name = Resolve(store, op.req.table);
+    if (!name) return fail(op.req.table, name.error());
+    const auto& t = store.tables.at(*name);
+    if (auto why = NotWritable(t)) return fail(*name, *why);
+    if (!work.contains(*name)) {
+      order.push_back(*name);
+      work.emplace(*name, t.entries);
+    }
+    auto& w = work.at(*name);
+    if (op.op == "del") {
+      auto keys = ParseKeys(t, op.req.entries);
+      if (!keys) return fail(*name, keys.error());
+      for (const auto& k : *keys) w.erase(k);
+      continue;
+    }
+    auto parsed = ParseAll(t, op.req.entries);
+    if (!parsed) return fail(*name, parsed.error());
+    if (op.op == "add") {
+      if (parsed->empty()) return fail(*name, "no entries to add");
+      for (const auto& [k, v] : *parsed) w[k] = v;
+    } else {
+      size_t removing = 0;
+      for (const auto& [k, _] : w) removing += parsed->contains(k) ? 0 : 1;
+      if (!op.req.force) {
+        if (auto why = BelowFloor(*name, w.size(), removing,
+                                  parsed->size())) {
+          return fail(*name, *why);
+        }
+      }
+      w = *parsed;
+    }
+    if (w.size() > t.spec.max_entries) {
+      size_t fresh = 0;
+      for (const auto& [k, _] : w) fresh += t.entries.contains(k) ? 0 : 1;
+      return fail(*name, OverCapacity(t, w.size(), fresh));
+    }
+  }
+
+  // The file of every table that changes, written once, before any map.
+  std::map<std::string, Diff> diffs;
+  std::map<std::string, EntrySet> before;
+  std::vector<std::string> persisted;
+  int64_t persist_us = 0;
+  auto restore_files = [&]() {
+    for (const auto& n : persisted) {
+      if (auto back = Persist(store, store.tables.at(n), before.at(n))) {
+        spdlog::error("table '{}': could not restore {} ({})", n,
+                      store.tables.at(n).spec.source, *back);
+      }
+    }
+  };
+  for (const auto& n : order) {
+    auto& t = store.tables.at(n);
+    auto d = DiffTo(t, work.at(n));
+    if (d.Empty()) continue;
+    before.emplace(n, t.entries);
+    int64_t us = 0;
+    if (auto err = Persist(store, t, work.at(n), &us)) {
+      restore_files();
+      return Refuse(n, "batch", std::format(
+          "table '{}': could not write {} ({}). Nothing in the batch was "
+          "changed",
+          n, t.spec.source, *err));
+    }
+    persist_us += us;
+    persisted.push_back(n);
+    diffs.emplace(n, std::move(d));
+  }
+
+  // Then the maps, in op order.
+  std::vector<std::string> applied;
+  std::map<std::string, DiffText> texts;
+  for (const auto& n : order) {
+    if (!diffs.contains(n)) continue;
+    auto& t = store.tables.at(n);
+    texts.emplace(n, Describe(t, diffs.at(n)));
+    if (auto err = ApplyDiff(t, diffs.at(n))) {
+      for (auto it = applied.rbegin(); it != applied.rend(); ++it) {
+        auto& done = store.tables.at(*it);
+        if (auto back = ApplyDiff(done, DiffTo(done, before.at(*it)))) {
+          spdlog::error("table '{}': could not undo its part of a refused "
+                        "batch ({}); the map and the mirror may disagree "
+                        "until the next load",
+                        *it, *back);
+        }
+      }
+      restore_files();
+      return Refuse(n, "batch", std::format(
+          "table '{}': the kernel refused the update ({}). Every change "
+          "in the batch was undone",
+          n, *err));
+    }
+    applied.push_back(n);
+  }
+
+  const auto us = ElapsedUs(start);
+  json tables = json::array();
+  for (const auto& n : order) {
+    auto& t = store.tables.at(n);
+    if (!diffs.contains(n)) {
+      tables.push_back(WriteReply(t, "batch", {}, work.at(n).size(), 0));
+      continue;
+    }
+    Audit(store, t, "batch", texts.at(n), us);
+    tables.push_back(
+        WriteReply(t, "batch", texts.at(n), diffs.at(n).unchanged, us));
+  }
+  return json{{"ok", true},
+              {"op", "batch"},
+              {"ops", ops.size()},
+              {"tables", tables},
+              {"elapsed_us", us},
+              {"persist_us", persist_us}};
 }
 
 auto TableList(const TableStore& store, std::string_view name) -> json {
@@ -887,12 +1333,12 @@ auto TableList(const TableStore& store, std::string_view name) -> json {
   json row = Row(t, store);
   if (!t.spec.learned) {
     json entries = json::array();
-    for (const auto& [_, e] : t.entries) {
+    for (const auto& [k, v] : t.entries) {
       if (entries.size() >= kTableListMax) {
         row["truncated"] = true;
         break;
       }
-      entries.push_back(FormatTableEntry(e));
+      entries.push_back(FormatTableRow(t.spec, {k, v}));
     }
     row["entries"] = entries;
   }

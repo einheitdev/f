@@ -45,6 +45,7 @@ TEST(ProtocolTest, TheTableVerbsHaveTheirOwnNumbers) {
   EXPECT_EQ(static_cast<uint8_t>(Cmd::kTableReplace), 21);
   EXPECT_EQ(static_cast<uint8_t>(Cmd::kTableList), 22);
   EXPECT_EQ(static_cast<uint8_t>(Cmd::kTableReload), 23);
+  EXPECT_EQ(static_cast<uint8_t>(Cmd::kTableBatch), 24);
 }
 
 TEST(ProtocolTest, RetiredOpcodesAreNotReused) {
@@ -60,7 +61,8 @@ TEST(ProtocolTest, RetiredOpcodesAreNotReused) {
                       Cmd::kGetConntrack, Cmd::kGetFwlCounters,
                       Cmd::kGetFwlRules, Cmd::kTableAdd,
                       Cmd::kTableDel, Cmd::kTableReplace,
-                      Cmd::kTableList, Cmd::kTableReload}) {
+                      Cmd::kTableList, Cmd::kTableReload,
+                      Cmd::kTableBatch}) {
       EXPECT_NE(static_cast<uint8_t>(live), retired)
           << "opcode " << static_cast<int>(retired)
           << " belonged to the v0.1 single-program surface";
