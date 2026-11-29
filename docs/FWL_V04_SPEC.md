@@ -1621,6 +1621,10 @@ table badhosts {
 }
 
 table blocklist = badhosts               # an alias: one table, two names
+
+@xdp(eth0)
+drop if pkt.src_ip in blocklist
+default allow
 ```
 
 Exactly one of `source` (a **fed** table: its contents are a file on the box) and `ttl` (a **learned** table: rules write it with `remember`, CONVERSATIONAL_RULES.md) is given. `writable` is valid only on a fed table and takes `true` or `false`; `writable` beside `ttl` is a compile error, because a learned table already has a writer and a second one would hand entries a lifetime no rule gave them.
@@ -1681,7 +1685,30 @@ Because every runtime write is in the file, every event that rebuilds the map re
 
 ### What the oracles prove, and what they do not
 
-The three oracles prove the **lookup**: a `.pkt` seeds `table_data`, the interpreter reads it and the BPF oracle writes it into `fwl_tbl_<id>` before `BPF_PROG_TEST_RUN`. They cannot prove the write path — ordering, refusal, write-through, adoption — which is the daemon's, tested by `tests/test_tables.cc`, `tests/test_bpf_loader.cc` and, against the real datapath in a network namespace, `tests/system/test_runtime_tables.py`.
+The three oracles prove the **lookup**: a `.pkt` seeds `table_data`, the interpreter reads it and the BPF oracle writes it into `fwl_tbl_<id>` before `BPF_PROG_TEST_RUN`. A `sequence:` step can change a table before its packet (`table_add`, `table_del`, below), and the BPF oracle writes that change into the same loaded object between two runs — the only shape that tells a lookup reading live contents from one reading a compile-time snapshot. The `seq_runtime_*` cases in `27_tables` are that shape, and `fwl/tests/unit/test_table_sequences.py` checks each one goes red with its writes removed, and goes red on BPF alone when the runner applies writes only at load. They cannot prove the write path — ordering, refusal, write-through, adoption — which is the daemon's, tested by `tests/test_tables.cc`, `tests/test_bpf_loader.cc` and, against the real datapath in a network namespace, `tests/system/test_runtime_tables.py`.
+
+### PKT format additions
+
+`table_data` seeds tables for the whole case, keyed by the declared name (never an alias, never `fwl_tbl_<id>`). A table absent from it is empty, which is what lets a vacuity sweep plant an empty table:
+
+```yaml
+table_data:
+  badhosts: ["203.0.113.0/24", "2001:db8::/32"]
+```
+
+A `sequence:` step may carry `table_add` and `table_del` in the same shape. They are applied before the step's packet, adds first, with `fd`'s semantics: host bits are cleared, an entry already present is not added twice, an entry that is absent is not an error. Every prefix must parse, or the case does not load.
+
+```yaml
+sequence:
+  - name: empty, passes
+    builder: tcp(src_ip="203.0.113.7", dst_port=80)
+    expected: { bpf_action: allow }
+  - name: after table add, the same packet is dropped
+    table_add:
+      badhosts: ["203.0.113.0/24"]
+    builder: tcp(src_ip="203.0.113.7", dst_port=80)
+    expected: { bpf_action: drop }
+```
 
 ## Compilation
 
