@@ -92,3 +92,15 @@ def test_run_full_leaves_nothing_behind():
   except bpf_runner.BpfUnavailable as exc:
     pytest.skip(str(exc))
   assert not _leaked(before)
+
+
+def test_a_sequence_runs_on_one_cpu_and_the_mask_comes_back():
+  """Per-CPU rate_limit buckets only add up if every step shares a CPU."""
+  import os
+
+  from fwl.bpf_runner import pinned_to_one_cpu
+
+  before = os.sched_getaffinity(0)
+  with pinned_to_one_cpu():
+    assert len(os.sched_getaffinity(0)) == 1
+  assert os.sched_getaffinity(0) == before

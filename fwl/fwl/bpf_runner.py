@@ -10,6 +10,7 @@ with a clear message; the runner uses this to skip the BPF oracle
 gracefully rather than failing the whole test suite.
 """
 from __future__ import annotations
+import contextlib
 import ctypes
 import os
 import platform
@@ -289,10 +290,36 @@ def run_sequence(
       "kernel BPF load unavailable: not root and "
       "unprivileged_bpf_disabled is set"
     )
-  with compile_c(c_source) as result:
+  with compile_c(c_source) as result, pinned_to_one_cpu():
     return _load_and_run_seq(
       result.obj_path, packets, map_init or {}, counter_slots, has_log,
     )
+
+
+@contextlib.contextmanager
+def pinned_to_one_cpu():
+  """Run the enclosed block on a single CPU, then restore the mask.
+
+  BPF_PROG_TEST_RUN executes on whichever CPU the calling thread is on.
+  A sequence that steps a PERCPU map -- the rate_limit buckets -- and
+  migrates between steps splits one budget across several CPUs' copies,
+  so `rate_limit(5)` lets the sixth packet through and the case fails
+  for a reason that has nothing to do with the program. That was
+  finding/2026-08-17-rl_climb_per_dst_ip_..., and it flaked the corpus.
+  Pinning makes every step of a sequence see the same per-CPU slot,
+  which is what the interpreter's single counter models.
+  """
+  try:
+    before = os.sched_getaffinity(0)
+  except (AttributeError, OSError):
+    yield
+    return
+  cpu = min(before)
+  os.sched_setaffinity(0, {cpu})
+  try:
+    yield
+  finally:
+    os.sched_setaffinity(0, before)
 
 
 def num_possible_cpus() -> int:
