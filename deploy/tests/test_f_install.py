@@ -38,6 +38,16 @@ def _fake_build_dir(tmp_path, manifest, omit=()):
   """
   build = tmp_path / "build"
   build.mkdir(parents=True)
+  # The einheit-ui trees the manifest stages come from wherever the
+  # build took the framework (frameworks.json). A clean checkout has no
+  # ../ui, so the fake build names a stand-in framework of its own.
+  ui = tmp_path / "einheit-ui"
+  for sub, name in (("templates", "layout.html.inja"),
+                    ("assets", "app.css")):
+    (ui / sub).mkdir(parents=True)
+    (ui / sub / name).write_text(f"/* stand-in {name} */\n")
+  (build / "frameworks.json").write_text(json.dumps(
+    {"cli_dir": str(tmp_path / "einheit-cli"), "ui_dir": str(ui)}))
   for item in manifest.components:
     if item.kind != "binary" or item.id in omit:
       continue
