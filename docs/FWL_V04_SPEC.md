@@ -1739,6 +1739,7 @@ Because every runtime write is in the file, every event that rebuilds the map re
 | policy edit, table still declared with the same name, kind and `max` | kept |
 | policy edit that moves the table's id (`fwl_tbl_<id>` follows declaration order) | kept, under the new id. A pin that held a different table is discarded rather than adopted, so the running program never reads one table's entries under another's name during the reload; `fd` records which table each pin held in `/run/f/table-pins.json` so a restart onto an edited policy makes the same check |
 | policy edit that changes `kind` or `max` | kept: the old pin is discarded and a new map of the new shape is filled from the file. This is how a full table's capacity is raised |
+| policy edit that adds or removes `value`, or changes `kind` to one the file's lines are not | the load is refused, naming the first line that no longer parses, and the previous policy keeps running: a set's file has no identities to give a value table, and a value table's file has identities a set cannot hold. Point `source` at a file in the new form, or rewrite this one, and reload |
 | policy edit that removes the table | the map is discarded; the file stays, and declaring the table again restores its contents |
 | table renamed in the policy | a new table, reading whatever file its `source` names; pointing it at the old file keeps the contents |
 
