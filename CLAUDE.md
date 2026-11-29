@@ -61,6 +61,8 @@ Executables:
 
 **Control protocol**: ZMQ REQ/REP at `ipc:///run/f/control.sock`. A request is `[1B Cmd][payload]`, the reply is JSON — see `include/f/protocol.h`, which also records which opcode numbers are retired and why they must not be reused.
 
+**Runtime tables**: `fd` is the one writer of a `writable = true` table (opcodes from `include/f/protocol.h:112`, the write path from `src/tables.cc:714`). Every write goes to the table's `source` file before the map (`src/tables.cc:567`), so the file stays authoritative and reload/restart/reboot need no journal; `src/bpf_loader.cc:1098` keeps a pin from being adopted by a different table when ids shift. `tests/system/test_runtime_tables.py` is the end-to-end check (root, netns).
+
 **Component pattern**: Stateful subsystems (IfaceMgr, ConntrackMgr, NatMgr, RouteMgr, EgressMgr) inherit `Component` with uniform `GetState()`/`SetState()` JSON interface. Each reports what it read from the kernel, never what the model implies.
 
 **Shared types**: `include/f/types.h` holds the structs the daemon reads the emitter's maps through. A layout change there is a compiler/daemon disagreement; `tests/test_types.cc` pins the offsets.

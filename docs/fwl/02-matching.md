@@ -118,6 +118,8 @@ An entry is a prefix or a bare address, which means one host. `table replace` ma
 
 **The file is still the table.** `fd` writes every change to `source` first, then to the kernel. That is why nothing is lost when the policy reloads, when `fd` restarts, or when the box reboots: each of those rebuilds the table from the file, and the file already has every change. It is also why the file of a writable table belongs to `fd` — edit it with the verbs above, or edit it and run `table reload`, but do not do both at once. A table that is not writable is someone else's file and `fd` will not rewrite it; `table add` on it is refused and says so.
 
+**Keep a writable table's file under `/var/lib/f`.** `fd.service` makes the rest of the filesystem read-only to the daemon, so a write to a table whose `source` is in `/etc` is refused (with the error from the filesystem) and changes nothing.
+
 **Editing the policy keeps the contents.** A table that is still declared under the same name reads the same file, so its contents survive any edit to the rules around it — including an edit that adds a table above it, or one that raises its `max`. A table you stop declaring is dropped from the kernel, and its file stays where it is: declare it again and it comes back as it was.
 
 **What is refused, and why.** Each of these changes nothing and exits non-zero:
