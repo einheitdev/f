@@ -1,0 +1,12 @@
+# What CI needs beyond ci/build-deps.txt: the .deb (dpkg-shlibdeps,
+# file), the Python test suites, and the compiler's runtime
+# dependencies as a box gets them, so the installed launcher is tested
+# against them rather than against a venv.
+dpkg-dev
+file
+python3-venv
+python3-pip
+python3-lark
+python3-click
+python3-yaml
+llvm
