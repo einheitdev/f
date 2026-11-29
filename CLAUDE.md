@@ -9,8 +9,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Build Commands
 
 ```bash
-# Configure + build (release)
+# Configure + build (development; ../cli and ../ui if present, else the pins)
 cmake --preset default && cmake --build --preset default
+
+# What ships: pinned frameworks, no tests, prefix /usr; then the .deb
+cmake --preset release && cmake --build --preset release
+cpack --config build-release/CPackConfig.cmake -B build-release/pkg
+
+# What CI runs (test, package, deb-smoke, image), locally
+ci/build.py all
 
 # Configure + build (debug)
 cmake --preset debug && cmake --build --preset debug
@@ -31,7 +38,7 @@ pytest tests/              # FWL unit tests
 flake8 fwl/                # FWL lint
 ```
 
-Requires: CMake 3.20+, Ninja, libbpf (system), cppzmq (system). Dependencies fetched via CMake FetchContent: spdlog, Crow, nlohmann_json, CLI11, GoogleTest.
+Build dependencies: `ci/build-deps.txt` (Debian packages, one per line; the Dockerfile and CI read it). Fetched by CMake: spdlog, Crow, nlohmann_json, CLI11 (`cmake/deps.cmake`), GoogleTest only when `F_BUILD_TESTS` is on, and einheit-cli / einheit-ui at the commits pinned in `cmake/frameworks.cmake:27-28` unless `F_CLI_DIR`/`F_UI_DIR` or the `../cli`/`../ui` siblings are used. Bump a pin in the same commit as the f change that needs it. The release version is `VERSION`; CMake and fwl (`fwl/fwl/VERSION` is a link) both read it.
 
 ## Lint
 
@@ -108,9 +115,13 @@ Every FWL construct is verified against three oracles — spec, AST interpreter,
 
 `deploy/manifest.yaml` is the single enumeration of what an appliance
 needs — every file, where it goes, and one sentence on what breaks
-without it. Add a binary to `CMakeLists.txt:351` and
+without it. Add a binary to `CMakeLists.txt:528` and
 `deploy/tests/test_manifest_covers_build.py:40` fails until it is in the
 manifest or in `not_deployed`.
+
+The `.deb` (`cmake/package.cmake`) is built from the CMake install rules, and `ci/build.py package` checks the unpacked package against the manifest, so the two cannot drift.
+
+Paths: prefix `/usr`; configuration `/etc/f`; state `/var/lib/f`, with bundles in `/var/lib/f/compiled` (`include/f/paths.h`; the pre-0.2 `/usr/share/f/compiled` is still read for one release); runtime `/run/f`. Containers: `Dockerfile`, `deploy/k8s/f.yaml`, `docs/container.md`.
 
 - `deploy/f_install.py` — the manifest's only consumer:
   `list` / `stage` / `install` / `verify`. Exit code is the verdict
