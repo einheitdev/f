@@ -190,6 +190,23 @@ class TestTheEmittedMaps:
     assert "__type(key, __u16);" in c
     assert "(l4_ok && fwl_tbl_0_port(dst_port))" in c
 
+class TestTheSplitter:
+  """The stage budget counts the identity read as a lookup."""
+
+  def test_an_ident_read_is_a_lookup_and_a_selector_another(self):
+    from fwl import splitter
+    program = _compile(
+      "allow if ident(pkt.src_ip, ipcache) in sel\n"
+      "allow if ident(pkt.src_ip, ipcache) == 1\n"
+      "allow if pkt.src_ip in ipcache\n"
+      "default drop\n"
+    )
+    rules = program.programs[0].rules
+    base = splitter.rule_cost(rules[2]) - splitter.GEOIP_INSTR
+    assert splitter.rule_cost(rules[0]) == base + 2 * splitter.GEOIP_INSTR
+    assert splitter.rule_cost(rules[1]) == base + splitter.GEOIP_INSTR
+
+
 class TestTheManifest:
   """What `fd` is told about each table."""
 
