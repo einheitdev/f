@@ -98,6 +98,12 @@ class PktCase:
   # evaluates it in a multi-zone unit. None selects the first/only
   # block (the degenerate single-zone case).
   ingress_zone: str = None  # type: ignore[assignment]
+  # IV-A4: which program of that zone the packet meets -- `xdp` (the
+  # default, and every case before tc), `tc_ingress` or `tc_egress` --
+  # and the identity the endpoint map holds for the interface it meets
+  # it on, which `pkt.endpoint` reads. None is no entry: world.
+  hook: str = "xdp"
+  endpoint_ident: int | None = None
   # Phase 5 NAT. `nat_masq_ip` is the masquerade source (the WAN IP the
   # `state.nat.masq_ip` block supplies, a 32-bit int) and `nat_mappings`
   # the pre-seeded reply mappings for return-traffic de-NAT: each a tuple
@@ -129,6 +135,11 @@ class PktStep:
   expected: dict[str, Any]
   table_add: dict[str, list[str]] = None  # type: ignore[assignment]
   table_del: dict[str, list[str]] = None  # type: ignore[assignment]
+  # IV-A4: `fd` relabelling or detaching this endpoint before the
+  # packet, as `attach endpoint` / `detach endpoint` do on a running
+  # box. An int writes the endpoint map's entry, `detach` deletes it,
+  # and None (absent) leaves it as the previous step left it.
+  endpoint_ident: int | str | None = None
 
 
 _BUILDER_RE = re.compile(
@@ -1033,6 +1044,9 @@ _TOP_LEVEL_KEYS = frozenset({
   # v0.4 § 6: names the ingress zone (which @xdp block) for a multi-zone
   # unit. Omitted for single-zone files.
   "ingress_zone",
+  # IV-A4: which hook of that zone (`xdp`, `tc_ingress`, `tc_egress`),
+  # and the identity the endpoint map holds for the interface.
+  "hook", "endpoint_ident",
   # v0.4 § 6.3: the interfaces, routes and neighbours a redirect is
   # forwarded through (`fwl.topology`). Single-packet cases only.
   "topology",
@@ -1078,6 +1092,7 @@ _NAT_MAPPING_KEYS = frozenset({
 })
 _SEQUENCE_STEP_KEYS = frozenset({
   "name", "builder", "truncate_to", "expected", "table_add", "table_del",
+  "endpoint_ident",
 })
 _CONNTRACK_ENTRY_KEYS = frozenset({
   "src_ip", "dst_ip", "src_port", "dst_port", "proto",
@@ -1276,6 +1291,38 @@ def _parse_geoip_data(doc: dict) -> dict[str, list[str]]:
   return geoip_data
 
 
+_HOOKS = ("xdp", "tc_ingress", "tc_egress")
+
+
+def _parse_hook(doc: dict) -> str:
+  """The case's `hook:`, defaulting to xdp; refuses an unknown one."""
+  hook = doc.get("hook", "xdp")
+  if hook not in _HOOKS:
+    raise ValueError(f"hook must be one of {', '.join(_HOOKS)}: {hook!r}")
+  return hook
+
+
+def _parse_endpoint_ident(raw: Any, where: str,
+                          allow_detach: bool = False) -> int | str | None:
+  """An `endpoint_ident:` value: a u32 identity other than 0, or None.
+
+  0 is refused for the reason `fd` refuses it on `attach endpoint`: it
+  is the identity a miss reads as, so an entry holding it is a detach
+  spelled as an attach. A sequence step may say `detach` instead.
+  """
+  if raw is None:
+    return None
+  if allow_detach and raw == "detach":
+    return raw
+  if isinstance(raw, bool) or not isinstance(raw, int):
+    raise ValueError(f"{where} must be an integer identity: {raw!r}")
+  if not 0 < raw <= 0xFFFFFFFF:
+    raise ValueError(
+      f"{where} must be 1..4294967295 (0 is world, what an interface "
+      f"with no entry reads as): {raw}")
+  return raw
+
+
 def _parse_table_ops(raw: Any, where: str) -> dict[str, list[str]]:
   """Parse a step's `table_add` / `table_del` block.
 
@@ -1375,6 +1422,10 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
       table_del=_parse_table_ops(
         raw.get("table_del"), f"sequence[{i}].table_del"
       ),
+      endpoint_ident=_parse_endpoint_ident(
+        raw.get("endpoint_ident"), f"sequence[{i}].endpoint_ident",
+        allow_detach=True,
+      ),
     ))
   if doc.get("topology") is not None:
     # The netns oracle builds the box once per packet; a sequence would
@@ -1404,6 +1455,9 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
     nat_mappings=_seq_nat[1],
     sequence=tuple(steps),
     ingress_zone=doc.get("ingress_zone"),
+    hook=_parse_hook(doc),
+    endpoint_ident=_parse_endpoint_ident(
+      doc.get("endpoint_ident"), "endpoint_ident"),
   )
 
 
@@ -1457,6 +1511,10 @@ def load(path: Path) -> PktCase:
       # Without a topology there is no egress to name: the assertion
       # would be checked against nothing and pass.
       raise ValueError(f"expected.{key} requires a topology block")
+  if net is not None and _parse_hook(doc) != "xdp":
+    # The netns oracle attaches XDP; a tc program in a topology would
+    # be checked by the interpreter alone.
+    raise ValueError("a topology case must be an xdp case")
   if net is not None and doc["expected"].get("log_events"):
     # The netns oracle does not read the log ring; asserting events
     # there would be checked by one oracle only.
@@ -1473,6 +1531,9 @@ def load(path: Path) -> PktCase:
     table_data=table_data,
     conntrack_seed=conntrack_seed,
     ingress_zone=doc.get("ingress_zone"),
+    hook=_parse_hook(doc),
+    endpoint_ident=_parse_endpoint_ident(
+      doc.get("endpoint_ident"), "endpoint_ident"),
     nat_masq_ip=nat_masq_ip,
     nat_mappings=nat_mappings,
     topology=net,

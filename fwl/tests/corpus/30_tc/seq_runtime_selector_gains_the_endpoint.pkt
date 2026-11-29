@@ -1,0 +1,47 @@
+name: "a selector gaining the endpoint's identity admits it"
+# The endpoint map does not change; the selector table does.
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/ipcache.txt"
+    writable = true
+  }
+
+  table sel_frontend {
+    kind = ident
+    max = 1024
+    source = "/var/lib/f/tables/sel_frontend.txt"
+    writable = true
+  }
+
+  table sel_api {
+    kind = ident
+    max = 1024
+    source = "/var/lib/f/tables/sel_api.txt"
+    writable = true
+  }
+
+  endpoints pods
+
+  @tc_egress(pods)
+  allow if pkt.endpoint in sel_api and ident(pkt.src_ip, ipcache) in sel_frontend and pkt.proto == tcp and pkt.dst_port == 80
+  default drop
+
+table_data:
+  ipcache: ["10.244.0.10/32=1234", "10.244.0.20/32=2000"]
+  sel_frontend: [1234]
+  sel_api: []
+hook: tc_egress
+endpoint_ident: 2000
+
+sequence:
+  - name: not yet an api pod
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+    expected: { bpf_action: drop }
+  - name: 2000 joins sel_api
+    table_add:
+      sel_api: [2000]
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+    expected: { bpf_action: allow }

@@ -488,10 +488,18 @@ def evaluate_full(
   nat: "NatState | None" = None,
   table_data: dict[str, list[str]] | None = None,
   flow_data: dict | None = None,
+  endpoint_ident: int | None = None,
 ) -> EvalResult:
   """Run `program` against `packet` and return full results.
 
   Like evaluate() but also returns counter_changes and log_events.
+
+  IV-A4: a `@tc_ingress` / `@tc_egress` block evaluates exactly as an
+  XDP block does -- the same prelude early-out, the same rules, PASS
+  for TC_ACT_OK and DROP for TC_ACT_SHOT -- with one input XDP has no
+  counterpart for: `endpoint_ident`, the identity the endpoint map
+  holds for the interface the program runs on, read by `pkt.endpoint`.
+  None is an interface with no entry, which reads as world.
 
   v0.4: when the program reads `conntrack(pkt).state`, the `conntrack`
   table supplies the connection state (built from the .pkt's
@@ -531,6 +539,7 @@ def evaluate_full(
     helpers={h.name: h for h in getattr(program, "helpers", [])},
     table_data=table_data,
     flow_data=flow_data,
+    endpoint_ident=endpoint_ident,
   )
   ctx.ct = ct
   # Seed the NAT working packet with the input header fields, then apply
@@ -1449,8 +1458,13 @@ class _Ctx:
     helpers: dict[str, ast.FunctionDef] | None = None,
     table_data: dict[str, list[str]] | None = None,
     flow_data: dict | None = None,
+    endpoint_ident: int | None = None,
   ):
     self.geoip_data = geoip_data
+    # IV-A4: what the endpoint map holds for the interface a tc program
+    # runs on -- `pkt.endpoint`. None when it holds nothing, which reads
+    # as world.
+    self.endpoint_ident = endpoint_ident
     # TABLES.md: canonical table name -> its CIDR strings, mirroring
     # what the bundle's payload holds for `fwl_tbl_<id>`. Keyed by the
     # resolved name rather than the id, because a .pkt names tables the
@@ -2183,15 +2197,23 @@ def _eval_ident_compare(
   False when the packet carries no such address (a v6 packet asked for
   pkt.src_ip), exactly as every other comparison on that field is; the
   emitted program gates the read on the same parse flag.
+
+  `pkt.endpoint` (IV-A4) is the same comparison over a different read:
+  the endpoint map's entry for this interface, gated on nothing,
+  because it describes the hook rather than the packet.
   """
-  actual = _packet_value(cmp.field.name, packet)
-  if actual is None:
-    return False
-  if cmp.field.name in ast.IP_FIELDS:
-    addr = _ipv4_to_int(actual)
+  if isinstance(cmp.lookup, ast.EndpointRef):
+    ident = (ast.IDENT_MISS if ctx.endpoint_ident is None
+             else ctx.endpoint_ident)
   else:
-    addr = _ipv6_to_int(actual)
-  ident = _table_ident(addr, cmp.lookup, ctx)
+    actual = _packet_value(cmp.field.name, packet)
+    if actual is None:
+      return False
+    if cmp.field.name in ast.IP_FIELDS:
+      addr = _ipv4_to_int(actual)
+    else:
+      addr = _ipv6_to_int(actual)
+    ident = _table_ident(addr, cmp.lookup, ctx)
   operand = cmp.operand
   if cmp.op == "==":
     return ident == operand.value  # type: ignore[union-attr]

@@ -1,0 +1,18 @@
+name: "pkt.endpoint in a prefix table is refused"
+source_fw: |
+  table nets {
+    kind = cidr4
+    max = 8
+    source = "/var/lib/f/tables/nets.txt"
+  }
+
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow if pkt.endpoint in nets
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false

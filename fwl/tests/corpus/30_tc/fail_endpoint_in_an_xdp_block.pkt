@@ -1,0 +1,11 @@
+name: "pkt.endpoint in an @xdp block is refused"
+source_fw: |
+  @xdp(eth0)
+  allow if pkt.endpoint == 1
+  default drop
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false

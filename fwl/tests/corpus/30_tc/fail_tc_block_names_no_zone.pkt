@@ -1,0 +1,10 @@
+name: "@tc_egress of an undeclared name is refused"
+source_fw: |
+  @tc_egress(eth0)
+  allow
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false

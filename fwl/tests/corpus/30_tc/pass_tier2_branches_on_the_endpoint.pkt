@@ -1,0 +1,20 @@
+name: "a Tier 2 body branches on pkt.endpoint"
+source_fw: |
+  endpoints pods
+
+  @tc_egress(pods)
+  def to_pod(pkt):
+    if pkt.endpoint == 2000:
+      if pkt.proto == tcp and pkt.dst_port == 80:
+        allow
+      drop
+    allow
+
+hook: tc_egress
+endpoint_ident: 2000
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=22)
+
+expected:
+  compiles: true
+  bpf_action: drop

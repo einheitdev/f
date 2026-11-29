@@ -130,7 +130,10 @@ class TestSequenceOraclesHonourIngressZone:
     import inspect
     for fn in (runner._seq_interpreter_oracle, runner._seq_bpf_oracle):
       src = inspect.getsource(fn)
-      assert "_zone_program(program, case.ingress_zone)" in src, (
+      # IV-A4: the selector also takes the case's hook, so an endpoints
+      # zone's two programs are told apart the same way zones are.
+      assert ("_zone_program(program, case.ingress_zone, case.hook)"
+              in src), (
         f"{fn.__name__} does not resolve ingress_zone; a multi-zone "
         "sequence case will run against the wrong @xdp block"
       )

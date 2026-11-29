@@ -1,0 +1,16 @@
+name: "pkt.endpoint in [a, b, c] matches a member"
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow if pkt.endpoint in [7, 2000, 9]
+  default drop
+
+hook: tc_ingress
+endpoint_ident: 2000
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+
+expected:
+  compiles: true
+  bpf_action: allow

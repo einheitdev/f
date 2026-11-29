@@ -1,0 +1,16 @@
+name: "an interface with no endpoint entry reads as identity 0"
+# The miss rule ident() follows: no entry is world, a value.
+source_fw: |
+  endpoints pods
+
+  @tc_egress(pods)
+  allow if pkt.endpoint == 0
+  default drop
+
+hook: tc_egress
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+
+expected:
+  compiles: true
+  bpf_action: allow

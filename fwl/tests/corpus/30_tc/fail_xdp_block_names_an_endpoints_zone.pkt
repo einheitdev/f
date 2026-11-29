@@ -1,0 +1,13 @@
+name: "@xdp of an endpoints zone is refused"
+# Its members are attached at runtime as tc programs.
+source_fw: |
+  endpoints pods
+
+  @xdp(pods)
+  allow
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false

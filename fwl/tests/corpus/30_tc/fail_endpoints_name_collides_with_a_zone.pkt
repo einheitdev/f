@@ -1,0 +1,13 @@
+name: "an endpoints zone may not reuse a zone's name"
+source_fw: |
+  zone pods = [p0]
+  endpoints pods
+
+  @xdp(pods)
+  allow
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false

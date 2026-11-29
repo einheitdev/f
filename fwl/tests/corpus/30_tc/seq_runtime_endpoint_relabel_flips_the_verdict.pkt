@@ -1,0 +1,52 @@
+name: "an endpoint relabelled by fd flips the verdict with no recompile"
+# The pod keeps its veth and its address; fd rewrites the identity
+# the endpoint map holds for the interface. A program that read the
+# identity at load fails step 1.
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/ipcache.txt"
+    writable = true
+  }
+
+  table sel_frontend {
+    kind = ident
+    max = 1024
+    source = "/var/lib/f/tables/sel_frontend.txt"
+    writable = true
+  }
+
+  table sel_api {
+    kind = ident
+    max = 1024
+    source = "/var/lib/f/tables/sel_api.txt"
+    writable = true
+  }
+
+  endpoints pods
+
+  @tc_egress(pods)
+  allow if pkt.endpoint in sel_api and ident(pkt.src_ip, ipcache) in sel_frontend and pkt.proto == tcp and pkt.dst_port == 80
+  default drop
+
+table_data:
+  ipcache: ["10.244.0.10/32=1234", "10.244.0.20/32=2000"]
+  sel_frontend: [1234]
+  sel_api: [2000]
+hook: tc_egress
+endpoint_ident: 2000
+
+sequence:
+  - name: an api pod admits the frontend
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+    expected: { bpf_action: allow }
+  - name: relabelled to 3000, not an api pod
+    endpoint_ident: 3000
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+    expected: { bpf_action: drop }
+  - name: relabelled back
+    endpoint_ident: 2000
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+    expected: { bpf_action: allow }

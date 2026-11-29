@@ -1,0 +1,12 @@
+name: "an identity literal past u32 is refused"
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow if pkt.endpoint == 4294967296
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false

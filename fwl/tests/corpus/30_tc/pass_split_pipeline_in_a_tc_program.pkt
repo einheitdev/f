@@ -1,0 +1,22 @@
+name: "a tc program split by `chain` reaches its verdict through tail calls"
+# The first stage parses, the last one holds the verdict; every hop
+# is a tail call through the object's own sched_cls prog array.
+source_fw: |
+  endpoints pods
+
+  @tc_egress(pods)
+  drop if pkt.proto == udp
+  chain second
+  drop if pkt.proto == tcp and pkt.dst_port == 22
+  chain third
+  allow if pkt.endpoint == 2000 and pkt.proto == tcp and pkt.dst_port == 80
+  default drop
+
+hook: tc_egress
+endpoint_ident: 2000
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+
+expected:
+  compiles: true
+  bpf_action: allow

@@ -1,0 +1,16 @@
+name: "redirect in a tc block is refused"
+source_fw: |
+  zone up = [up0]
+  endpoints pods
+
+  @xdp(up)
+  allow
+
+  @tc_ingress(pods)
+  redirect to up
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false

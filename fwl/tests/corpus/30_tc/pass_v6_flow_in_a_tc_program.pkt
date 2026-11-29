@@ -1,0 +1,16 @@
+name: "a tc program parses IPv6 as the XDP prelude does"
+source_fw: |
+  endpoints pods
+
+  @tc_egress(pods)
+  allow if pkt.endpoint == 2000 and pkt.src_ip6 in [fd00:10::/64] and pkt.proto == tcp and pkt.dst_port == 80
+  default drop
+
+hook: tc_egress
+endpoint_ident: 2000
+test_packet:
+  builder: tcp6(src_ip="fd00:10::5", dst_ip="fd00:20::9", dst_port=80)
+
+expected:
+  compiles: true
+  bpf_action: allow

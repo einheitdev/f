@@ -1,0 +1,25 @@
+name: "a reply on a tracked flow is admitted to the pod"
+# Conntrack is the bundle's shared map, so a flow the pod opened is
+# established when its reply is delivered to it.
+source_fw: |
+  endpoints pods
+
+  @tc_egress(pods)
+  allow if conntrack(pkt).state == established
+  default drop
+
+hook: tc_egress
+state:
+  conntrack:
+    - proto: tcp
+      src_ip: "10.244.0.20"
+      dst_ip: "10.244.0.10"
+      src_port: 40000
+      dst_port: 80
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=80, dst_port=40000)
+
+expected:
+  compiles: true
+  bpf_action: allow

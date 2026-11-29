@@ -1,0 +1,16 @@
+name: "pkt.endpoint == N matches the endpoint's identity"
+source_fw: |
+  endpoints pods
+
+  @tc_egress(pods)
+  allow if pkt.endpoint == 2000
+  default drop
+
+hook: tc_egress
+endpoint_ident: 2000
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+
+expected:
+  compiles: true
+  bpf_action: allow

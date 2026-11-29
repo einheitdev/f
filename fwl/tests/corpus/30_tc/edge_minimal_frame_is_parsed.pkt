@@ -1,0 +1,17 @@
+name: "a 54-byte TCP frame is matched after the linearising pull"
+# The pull asks for min(len, 160) bytes, so a frame shorter than the
+# pull length is pulled whole and still parses.
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  drop if pkt.proto == tcp and pkt.dst_port == 80
+  default allow
+
+hook: tc_ingress
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: true
+  bpf_action: drop
