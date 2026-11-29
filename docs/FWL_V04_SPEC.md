@@ -1780,11 +1780,130 @@ sequence:
 
 Past the budget the compiler would lower a run of rules into **one policy map** and one lookup:
 
-- **Key** `{__u32 peer identity, __u8 proto, __u16 port}` (plus the local endpoint's identity once one program serves many pods, IV-A4). **Value** the verdict, and the index of the rule that produced the entry so counters and `show policy` still name a rule.
+- **Key** `{__u32 peer identity, __u8 proto, __u16 port}`, plus the local endpoint's identity (`pkt.endpoint`, § Endpoints) now that one program serves many pods. **Value** the verdict, and the index of the rule that produced the entry so counters and `show policy` still name a rule.
 - **Lookup** in a fixed order of decreasing specificity, as Cilium's per-endpoint policy map does: `(peer, proto, port)`, then `(peer, proto, any port)`, then `(any peer, proto, port)`; the first hit wins, a miss falls through to the rules after the lowered run. "Any" is a reserved key value, never `0` — `0` is world and is a peer like any other. Port ranges either expand into entries when small or make the map an LPM trie over `(peer, proto, port prefix)`.
 - **Who fills it.** The rules name selectors; the map is keyed by identities. So the compiler emits the map's declaration (an `EXTERNAL`, API-authoritative table) and the lowered tuples `(selector, proto, port, verdict, rule)` into the manifest as data, and the agent expands each selector to its identities and writes the entries, through `table batch`. A pod changing identity is then the agent rewriting that identity's entries; a selector changing membership is entries added or removed; neither recompiles, and the program no longer grows with the policy.
 - **When it is valid.** FWL is first-match; NetworkPolicy is a union of allows. A run of rules may be lowered only if the rules in it commute: all the same terminal action, no non-terminal action (`count`, `log`, `remember`, NAT) among them, no other condition than the identity, protocol and port triple. Anything else stays a rule and bounds the run. The compiler must check this rather than assume it, because a lowered `drop` that overtook an earlier `allow` would be a silent semantic change.
 - **The oracle.** The interpreter keeps evaluating the un-lowered rules; the BPF oracle runs the lowered program with the map seeded from the same `table_data`; the corpus agrees or the lowering is wrong — the same argument `pipeline_equivalence` makes for the splitter. The agent's selector → identity expansion is outside the corpus and is IV-A6's translation oracle.
+
+## Endpoints — tc programs attached at runtime (IV-A4)
+
+A Kubernetes node's policy is about pods, and a pod is a veth that exists for as long as the pod does. The zone model of § 6 fixes a zone's interfaces when the policy is compiled, and XDP on a pod's host-side veth sees only what the pod sends and nothing of what is delivered to it. So a pod cannot be a `zone`, and its policy cannot be `@xdp` (RELEASE_GAP_MAP.md Part IV). An **endpoints zone** is the shape that fits: it names no interfaces, its blocks compile to one tc program per hook, and `fd` puts those same programs on each pod's veth when it is told to, with no compile and no reload.
+
+### Construct
+
+```fwl
+table ipcache {
+  kind = cidr4
+  value = ident
+  max = 65536
+  source = "/var/lib/f/tables/ipcache.txt"
+  writable = true
+}
+
+table sel_frontend {
+  kind = ident
+  max = 1024
+  source = "/var/lib/f/tables/sel_frontend.txt"
+  writable = true
+}
+
+table sel_api {
+  kind = ident
+  max = 1024
+  source = "/var/lib/f/tables/sel_api.txt"
+  writable = true
+}
+
+zone uplink = [eth0]
+endpoints pods
+
+@xdp(uplink)
+allow
+
+@tc_egress(pods)
+allow if pkt.endpoint in sel_api and ident(pkt.src_ip, ipcache) in sel_frontend and pkt.proto == tcp and pkt.dst_port == 80
+allow if conntrack(pkt).state == established
+default drop
+
+@tc_ingress(pods)
+allow
+```
+
+- `endpoints <name>` declares an endpoints zone. It shares the zone namespace — its name may not repeat a zone's, and `pkt.zone` compares against it — and has no interface list.
+- `@tc_ingress(<zone>)` and `@tc_egress(<zone>)` are the two clsact hooks of an endpoint's interface, named for that interface: on a pod's host-side veth, **ingress is what the pod sends and egress what is delivered to it**. Each is a Tier 1 rule sequence or a Tier 2 `def`, exactly as an `@xdp` block is, and a zone has at most one of each. Either may be omitted; an endpoint is then unpoliced in that direction.
+- `pkt.endpoint` is the identity of the endpoint the program is running for — "which pod am I". It compares as `ident(...)` does: `== N`, `!= N`, `in [N, ...]`, `in <selector>` (a table of kind `ident`); `<`, `<=`, `>`, `>=` are errors, and so is a table of any other kind on the right.
+
+### Decisions, and why
+
+**A hook on the block, not a target attribute on the zone.** One endpoints zone has two programs, and the block is where a reader looks to see what a program does; `@tc_egress(pods)` says both which zone and which direction on the line that opens the policy. `@xdp` is unchanged, so no existing policy reads differently.
+
+**An endpoints zone exists, and is the only thing a tc block may name.** Its members are attached at runtime, so it has no interface list for a load-time attach to walk; an `@xdp` block naming one is an error that says to write `@tc_ingress` / `@tc_egress`. A tc block on a zone with an interface list is an error too: that zone's interfaces are policed by its XDP program at load, and a second, tc, program on them is a different feature (box-local policy on a static port) that no CNI step needs yet. Refusing it now leaves the meaning free rather than guessing it.
+
+**Hooks named for the interface, not for the pod.** `tc_ingress` / `tc_egress` are what the kernel calls them and what `tc` and `bpftool` show. A name like `from_pod` would describe a veth and be wrong for any other endpoint — a VM's tap, a host's own interface — while the hook name stays right for all of them.
+
+**`pkt.endpoint`, not `ident(local)`.** It is a property of the hook the program is attached at, which is what `pkt.zone` already is, and so it is spelled like `pkt.zone`. It is not an `ident(<address>, <table>)` read: no packet address and no table the author declared are involved. But it is the same type — a u32 identity with 0 for "world" — and is checked, emitted and interpreted by the same code as `ident(...)` (`Comparison.lookup` holds an `EndpointRef` where `ident` holds a `TableRef`).
+
+**The miss rule is ident()'s.** An interface `fd` has no entry for reads identity 0, world: a value, so `pkt.endpoint == 0` is true for it and `in sel` is true exactly when `sel` holds 0. `fd` never writes 0 (an attach with identity 0 is refused), so 0 always means "fd knows nothing about this interface". The read is not gated on any parse flag: every packet on the interface belongs to its endpoint, IP or not.
+
+**What a tc block cannot do.** `redirect` is refused — forwarding to an endpoint is IV-A3's lookup, not a policy verdict, and the devmap XDP redirects through does not exist at this hook — and so is a redirect to an endpoints zone from an XDP block, since no devmap can hold interfaces that come and go. NAT (`masquerade`, `snat`, `dnat`) is refused: address translation for pods is the service work (ClusterIP, Part IV rank B), and the NAT helpers rewrite through an `xdp_md`. `pkt.endpoint` is refused in an `@xdp` block, which has no endpoint, and inside a shared helper, which may be called from one — the rule `pkt.zone` already follows. A redirect or a NAT action reached through a helper is refused as if written in the block. Everything else is available: every match, tables and `ident()`, counters, `log`, `rate_limit`, `remember`, `flow.ttl`, geoip, and conntrack, which is the bundle's one shared map — so a flow a pod's egress rule admitted is `established` when its reply is delivered to the other pod, as the example above relies on.
+
+### Semantics
+
+A tc block evaluates exactly as an `@xdp` block does — the same parse prelude, the same non-IP early-out, the same first-match rules — with the verdicts `TC_ACT_OK` for `allow` and `TC_ACT_SHOT` for `drop` (under tcx these are `TCX_PASS` and `TCX_DROP`, the same values). A frame the prelude cannot parse as IP leaves the program with `TC_ACT_OK` before any rule, as it leaves an XDP program with `XDP_PASS`, so a pod can resolve its gateway under `default drop`.
+
+An skb's headers need not all be in its linear part, and `data`..`data_end` reach only that part. Every tc program therefore first asks for the first `min(len, 160)` bytes to be linear — Ethernet, one 802.1Q tag, the largest IPv4 header, an ICMP header and the datagram an ICMP error embeds — with `bpf_skb_pull_data`, and only when they are not already, because the pull may unclone the skb, which is a copy. It runs before the prelude takes a packet pointer, so the pointers it invalidates are none.
+
+### Compilation model
+
+- Each tc block is its own object, `<zone>.<hook>.bpf.c` → `.bpf.o` (`pods.tc_ingress.bpf.o`), whose entry program is `fwl_tc_ingress` or `fwl_tc_egress` in `SEC("tc")` (`sched_cls`). A split one is `fwl_stage_N` programs in `SEC("tc")`, tail-calling through the object's own prog array, exactly as § 6.6 splits an XDP block.
+- A tc object's private maps are qualified by `<zone>_<hook>` (`fwl_counters_pods_tc_ingress`), because one zone has two objects; a unit in which two objects would qualify alike — an XDP zone called `pods_tc_ingress` beside `@tc_ingress(pods)` — is refused.
+- The endpoint map `fwl_endpoints` (hash, `__u32` ifindex → `__u32` identity, 4096 entries) is emitted into every tc object that reads `pkt.endpoint`, pinned under one name, so both hooks of a pod read one map. `MapScope.SHARED`, `MapLifetime.POLICY`: its contents are `fd`'s record of what it attached, written into the new bundle's map before any endpoint is moved onto the new programs; an adopted pin would carry identities for interfaces `fd` no longer has, and an ifindex the kernel has since reused would read as the old pod.
+- **One body of C, two targets.** `struct xdp_md` and `struct __sk_buff` expose the packet at the same three field names — `data`, `data_end`, `ingress_ifindex` — so every line the emitter writes against a packet is the same at both hooks and is generated once. What differs is four tokens (the context type, the two verdicts, the section) and what only one hook has. The emitter writes XDP vocabulary throughout and rewrites the four tokens for a tc object in one place (`emitter.Target`, `emitter._retarget`), after which a tc object containing any XDP-only construct — `bpf_redirect_map`, `bpf_xdp_*`, `bpf_fib_lookup`, an `XDP_*` code — fails the compile, naming it, rather than reaching a verifier that would refuse it with less to go on. Threading a target through every emit function would have touched every one of them to change four words; the retarget touches none, and for XDP it is the identity. When it was introduced, the XDP C of every one of the 1275 corpus cases, single object and bundle, was compared byte for byte against the emitter before it, with no difference.
+- The manifest carries the tc objects under `endpoints`, not `programs`, which is what `fd` attaches at load — so an older `fd` loads the XDP half and ignores the rest rather than attaching a tc object as XDP:
+
+```json
+"endpoints": {
+  "zones": ["pods"],
+  "programs": [
+    {"zone": "pods", "hook": "tc_egress", "source": "pods.tc_egress.bpf.c",
+     "object": "pods.tc_egress.bpf.o", "program": "fwl_tc_egress",
+     "rules": {"form": "rules", "...": "..."}}
+  ],
+  "map": "fwl_endpoints",
+  "max": 4096
+}
+```
+
+`map` is `null` when no program reads `pkt.endpoint`; the whole block is `null` for a policy with no endpoints zone.
+
+### Attaching at runtime
+
+`fd` loads the endpoint objects with the bundle, under the same pin root, and attaches them to nothing. Three control opcodes then move one interface in or out (`include/f/protocol.h`, `src/endpoints.cc`), and `einheit-f` carries them as `endpoint attach <ifname> <identity> [<zone>]`, `endpoint detach <ifname>` and `show endpoints`:
+
+| Opcode | Payload | Effect |
+|---|---|---|
+| 25 | `{"ifname", "ident", "zone"?}` | write the identity into `fwl_endpoints`, then put the zone's programs on both hooks |
+| 26 | `{"ifname"}` | take the programs off both hooks, then delete the identity |
+| 27 | none | every attached endpoint, each hook asked of the kernel |
+
+- **Order.** The identity goes in before the programs go on, and comes out after they come off, so no packet of an attached endpoint is ever judged as world.
+- **All or nothing.** A refusal on the second hook takes the first back off and restores the map; the interface is left as it was found.
+- **A second attach is a relabel.** The same interface under the same ifindex gets its identity changed in place — one map write, the programs untouched — which is what a pod changing identity is. The same name under a different ifindex is a veth deleted and made again for another pod: the old record is dropped and this is a new attach.
+- **tcx, or clsact.** Where the kernel has tcx (Linux 6.6), programs go on with `bpf_prog_attach_opts` on `BPF_TCX_INGRESS` / `BPF_TCX_EGRESS`; where it does not, on a clsact qdisc at a fixed filter slot (handle and priority `0xf1`, apart from the egress tracker's). `fd.yaml` `endpoints: {tc: auto | tcx | clsact}` overrides the choice. Neither uses a BPF link, so — like an XDP attachment — an endpoint stays policed when `fd` dies, rather than failing open with it.
+- **Somebody else's program is refused,** by the rule the XDP path uses (`IsFwlXdpProgramName`): any program on a hook whose name does not start `fwl_` makes the attach fail, naming its id and name, and is left where it is. `fd`'s own program left by a previous process is replaced atomically (`BPF_F_REPLACE` under tcx, `BPF_TC_F_REPLACE` under clsact). Under tcx the check covers every program on the hook, and a fresh attach names the hook's revision so that a program arriving between the check and the attach fails it; under clsact it covers the one slot `fd` uses, because legacy tc keeps no list to ask (a known residual).
+- **Refusals,** each changing nothing: no endpoints zone in the running policy; several and none named; an interface that does not exist; an interface of a zone the policy attaches XDP to; identity 0, or past u32; the endpoint map full (`max`), never evicting; an interface already attached in another endpoints zone.
+- **Reload.** A policy reload moves every endpoint onto the new bundle's programs while the old ones still exist: identity into the new map, then an atomic replace on each hook. An endpoint whose zone the new policy no longer declares, or whose hook now holds a foreign program, is taken off and dropped, and the reload says so; a hook the new policy no longer has is emptied.
+- **Lifetime.** The set is API-authoritative: the agent that attaches endpoints is their source of truth and re-lists them after it restarts. `fd` keeps the set in memory and in `/run/f/endpoints.json`. After a crash the programs are still on the interfaces and the restarted `fd` adopts every recorded endpoint whose interface still has the recorded ifindex, moving it onto its bundle's programs. A clean stop takes every endpoint off and removes the record — and, as when XDP comes off, the node stops forwarding (§ 6.3, fail closed).
+- **A bundle still needs an XDP interface.** The zero-attach rule of `LoadZoneBundle` and the forwarding rule of § 6.3 both count XDP interfaces, so in this version a policy with endpoints also polices at least one interface — the node's uplink — with an `@xdp` block. A policy of endpoints alone, on a node whose uplink `fd` does not own, means re-arguing what "the datapath is armed" and "this box may forward" mean when no pod is attached yet; that is the CNI agent's step (IV-A2), not this one.
+
+Measured on Linux 6.12 in a network namespace (`tests/system/test_endpoints.py`): an attach is 50–70 ms under tcx and about 1 ms under clsact, and a detach 50–65 ms against about 1 ms, so the cost is the tcx attach and detach themselves, about 25–35 ms per hook — two hooks per endpoint. Why tcx is that slow here was not measured. A relabel is a map write, under 1.5 ms round trip in either mode. An agent attaching a pod per event under tcx should expect tens of milliseconds per pod, not microseconds.
+
+### What the oracles prove, and what they do not
+
+A `.pkt` case names the block with `hook: tc_ingress` or `hook: tc_egress` (default `xdp`) beside `ingress_zone`, and the endpoint's identity with `endpoint_ident: N` (absent: no entry, world). A `sequence:` step may carry `endpoint_ident: N` to relabel the endpoint before its packet, or `endpoint_ident: detach` to delete its entry, applied by both oracles to the same loaded object or the same carried state. The interpreter evaluates the block with that identity as `pkt.endpoint`; the BPF oracle runs the object under `BPF_PROG_TEST_RUN` as `sched_cls` — the kernel builds the skb on the namespace's loopback device, Ethernet header included — writes the identity into `fwl_endpoints` under loopback's ifindex, 1, and reads `TC_ACT_OK` / `TC_ACT_SHOT` back as allow / drop, refusing any other code.
+
+`fwl/tests/corpus/30_tc` holds 42 cases that agree across all three oracles on BPF, and `fwl/tests/unit/test_tc_target.py` plants each defect they exist to catch and requires red: the identity removed, a sequence's relabels removed, the case run on the other hook, the miss identity moved in both oracles, the identity written under the wrong ifindex (BPF alone must go red), and a tc return code read with XDP's numbering. The oracles prove the program — that given this identity and these tables, it enforces this policy. They cannot prove the attach path — order, refusal, the incumbent rule, reload, adoption, stop — which is `fd`'s, tested by `tests/test_endpoints.cc` against a fake kernel and, against the real one in network namespaces in both modes, by `tests/system/test_endpoints.py`.
 
 ## Compilation
 
