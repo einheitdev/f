@@ -9,7 +9,8 @@ Every command on this page was run on a real target before the page shipped, and
 | | You are here |
 |---|---|
 | **A factory board.** Nothing configured, nothing connected, you are at a console or a serial cable. | [The short path](#the-short-path-a-factory-board) — put the image on it and turn it on. |
-| **A Debian box you already have.** Reachable over the network, possibly with an address you care about. | [The long path](#the-long-path-a-box-you-already-have) — install by hand, then provision. |
+| **A VM or server whose network is already configured** (cloud-init, netplan, NetworkManager), which should keep it. This is the usual cloud install. | [The host path](#the-host-path-a-vm-or-server-that-keeps-its-network) — install the `.deb`; f filters the ports and leaves their addressing alone. |
+| **A Debian box you already have, which f should take over** as a dedicated appliance. Reachable over the network, possibly with an address you care about. | [The long path](#the-long-path-a-box-you-already-have) — install by hand, then provision with `--addressing f`. |
 
 ---
 
@@ -39,7 +40,7 @@ There was no such list until recently, and the cost of not having one was this: 
 
 ### 1. Put the provisioning file on the boot partition
 
-Optional, and skipping it is a real choice rather than a mistake. Without it the box comes up in the safe default shape described in [step 4](#4-what-you-get) — every port pinned to the MAC it was found on, all in one zone, each asking for a DHCP address, and a policy that drops what it was not asked for. That box filters and does not route, and the `system.yaml` it writes says so in its own comments.
+Optional, and skipping it is a real choice rather than a mistake. Without it the box comes up in the safe default shape described in [step 4](#4-what-you-get) — every port pinned to the bus path it was found on (or its MAC, where udev knows no path), all in one zone, each asking for a DHCP address, and a policy that drops what it was not asked for. That box filters and does not route, and the `system.yaml` it writes says so in its own comments.
 
 With it, the box comes up as the gateway you described. Copy `/usr/share/f/f-provision.yaml.example` to the boot partition as `f-provision.yaml` and edit it:
 
@@ -95,10 +96,11 @@ It is run through `fwl check` before anything is compiled. A policy that does no
 `f-firstboot.service` runs once, before `fd`, `f-confd`, `einheit-f-ui` and `f-dnsmasq`, and its output goes to the console as well as the journal. Watch it. This is the one moment where the box tells you everything at once:
 
 ```
-=== f appliance first boot ===
+=== f first boot ===
 [    done] verify install: 57 items present
-[    done] session: local console; nothing to cut
 [    done] read provisioning: read /boot/f-provision.yaml
+[    done] addressing: f, because this is the f appliance image (/usr/share/f/appliance-image): f generates each port's networkd units and owns its address
+[    done] session: local console; nothing to cut
 [    done] hostname: fw-edge-01
 [    done] ssh keys: 1 added, 0 already present
 [    done] fd.yaml: from /usr/share/f/fd.yaml
@@ -113,6 +115,8 @@ It is run through `fwl check` before anything is compiled. A policy that does no
 === first boot complete ===
     Full report: /var/lib/f/firstboot.json
 ```
+
+This transcript is from the rig on 2026-08-15. The `addressing` line, and the reading of the provisioning file before the `session` check, were added on 2026-11-29 and have **not** been walked on an image. They are what firstboot prints, as `deploy/tests/test_firstboot_sources.py` checks.
 
 Three things about that transcript are load-bearing:
 
@@ -149,6 +153,161 @@ Either way the starting policy is `default drop`. The provisioner this replaces 
 > **One hole in the default policy is deliberate and is named in the file.** XDP sees ingress only, so a DNS query *this box* sent was never entered into conntrack and its answer is not `established`. The generated policy therefore admits answers by source port — udp 67→68, udp 53, udp 123. That is a real hole and a narrow one, and it closes when host-originated flows are tracked on egress.
 
 Now go to [first-hour.md](first-hour.md) §5 onwards, or start changing things with [howto/change-something-safely.md](howto/change-something-safely.md).
+
+---
+
+## The host path: a VM or server that keeps its network
+
+The host already has a network, configured by cloud-init, netplan, NetworkManager or ifupdown, and you want f to filter it, not to replace it. This is `addressing: external` ([reference](reference/system-yaml.md#addressing)). f puts the ports in zones and attaches the firewall to them. It writes no networkd unit for them, never changes their addresses, MTU or routes, and runs no `networkctl`, `hostnamectl` or `timedatectl`.
+
+Nothing has to be chosen to get this. **Off the f appliance image, firstboot chooses `external` by itself**, writes that into `system.yaml`, and prints why it did.
+
+These steps were walked on 2026-11-29 in a clean `debian:trixie` container, with the `.deb` built from this tree. The container has a private bpffs and no systemd, so the last step (starting the units) is reported as degraded there. On a VM it starts them.
+
+### 1. Install
+
+Build and install the package as in [steps 1 and 2 of the long path](#1-build-the-package), and mount bpffs as in [step 3](#3-mount-bpffs). Most distributions with systemd already mount bpffs.
+
+### 2. Provision
+
+Over SSH is fine, because no port's address changes:
+
+```
+$ sudo /usr/share/f/firstboot.py
+```
+
+With no provisioning document, every port is in one zone, `mgmt`, under the name the host gave it, and the policy is `default drop` with SSH, HTTPS and ICMP admitted. *This exact invocation, with no source, was not run in the container. Every source below was, and the deploy tests cover this one.*
+
+To describe the box, give it a provisioning document. This is the same format as the [short path's](#1-put-the-provisioning-file-on-the-boot-partition), and only the `system:` block differs: its ports carry zones and no addresses.
+
+```yaml
+#f-provision
+system:
+  zones:
+    wan:
+      ipv6: off
+  interfaces:
+    eth0:
+      zone: wan
+policy:
+  management_ports: [22]
+```
+
+The first line, `#f-provision`, is what marks the document inside cloud-init user-data. In a file it is just a comment. There are three ways to hand the document to firstboot:
+
+| | |
+|---|---|
+| `--provision PATH` | a file anywhere; `policy.source` is resolved relative to it |
+| `--provision -` | stdin |
+| `--cloud-init [USER_DATA]` | the instance's cloud-init user-data (default `/var/lib/cloud/instance/user-data.txt`): either the whole user-data, or one MIME part that starts with `#f-provision` or has the type `text/x-f-provision` |
+
+With none of these flags, firstboot looks at `/boot/f-provision.yaml` and at the user-data. If it finds a document in **both**, it refuses rather than picking one. A source you named must deliver: a missing file, an empty stdin, user-data without a part, or two parts all stop the run before anything is written.
+
+Over SSH (simulated with `SSH_CONNECTION` in the container, where it ran as root), with the document as a part of cloud-init user-data:
+
+```
+$ SSH_CONNECTION=... sudo /usr/share/f/firstboot.py --cloud-init
+=== f first boot ===
+[    done] verify install: 57 items present
+[    done] read provisioning: read cloud-init user-data (/var/lib/cloud/instance/user-data.txt)
+[    done] addressing: external, because this is not the f appliance image (no /usr/share/f/appliance-image), so the host's network is the host's: f will write no networkd unit and rename, address or reload nothing
+[    done] session: over SSH, but addressing is external: no port's address changes, so there is no session to cut
+[ skipped] hostname: none in the provisioning data
+[ skipped] ssh keys: none in the provisioning data
+[ skipped] fd.yaml: /etc/f/fd.yaml already exists
+[    done] system.yaml: from cloud-init user-data (/var/lib/cloud/instance/user-data.txt)
+[    done] apply system: 3 artifact(s) written
+[ skipped] network: addressing is external: f wrote no networkd unit, so networkd is not reloaded and no port is touched
+[    done] policy: generated from the zones in system.yaml
+[    done] compile: 2 program(s) in v-20261129T180008Z, current -> v-20261129T180008Z
+[    done] plan services: fd.service, f-confd.service, einheit-f-ui.service
+[degraded] start services: 3 of 3 are not running: fd.service (--now cannot be used when systemd is not running ...
+```
+
+Afterwards `/etc/systemd/network` held only the host's own unit, and `eth0` had the address it had before. The three artifacts are the forwarding floor, the IPv6 stance (which, with every port external, sets only `net.ipv6.conf.all.forwarding = 0`), and the journald limits.
+
+`system.yaml` came out as:
+
+```yaml
+addressing: external
+zones:
+  wan:
+    ipv6: false
+interfaces:
+  eth0:
+    zone: wan
+```
+
+(`ipv6: false` is how PyYAML writes back `off`, and the parser reads either.)
+
+**A `hostname:` in the provisioning document is refused** when addressing is external. The host's name belongs to whatever provisions the host, which here is cloud-init's own `hostname:`.
+
+**To make the host an appliance anyway**, pass `--addressing f`, or say `addressing: f` in the `system:` block. Passing a flag that contradicts the block is refused. Then f owns every port, and the [long path's](#6-provision) SSH warning applies.
+
+### 3. From cloud-init
+
+There are two shapes. Both need f installed in the image first: f has no apt repository yet, so the `.deb` has to be baked into the image.
+
+**A `#cloud-config` that writes the document and runs firstboot.** `cloud-init schema` accepts this, but it has **not** been run at an instance's boot:
+
+```yaml
+#cloud-config
+write_files:
+  - path: /etc/f/provision.yaml
+    permissions: "0600"
+    content: |
+      #f-provision
+      system:
+        addressing: external
+        zones:
+          wan:
+            ipv6: off
+        interfaces:
+          ens5:
+            zone: wan
+      policy:
+        management_ports: [22]
+runcmd:
+  - [/usr/share/f/firstboot.py, --non-interactive,
+     --provision, /etc/f/provision.yaml]
+```
+
+```
+$ cloud-init schema -c cloud-config.yaml
+Valid schema cloud-config.yaml
+```
+
+**A multipart user-data, with the document as its own part** beside the host's `#cloud-config`. This lets the f part be written and changed separately from the rest of the user-data. Build it with cloud-init's own tool. `--force` is required, because `make-mime` knows nothing about the `x-f-provision` type and warns about it:
+
+```
+$ cloud-init devel make-mime -a host.yaml:cloud-config -a f.yaml:x-f-provision --force > user-data.txt
+WARNING: content type 'text/x-f-provision' for attachment 2 may be incorrect!
+```
+
+At boot, something has to run firstboot after cloud-init has fetched the user-data. Either enable `f-firstboot.service` in the image (it is ordered `After=cloud-init.service`, and with no flags it finds the part), or add a `runcmd` running `firstboot.py --non-interactive --cloud-init`. `firstboot.py --cloud-init` reading that `make-mime` output was run in the container. **Neither boot-time trigger has been run on a real instance**, and nor has cloud-init's handling of a part type it does not know (it is expected to log and skip it).
+
+`--non-interactive` means no operator is at a terminal. It skips only the SSH check: a provisioning system may well be connected over SSH, but there is no session there to lose, and refusing would make the run cloud images depend on impossible. Everything else fails as closed as it does at a console, and the box is not marked provisioned after a failure.
+
+### 4. Check it
+
+From the same container:
+
+```
+$ einheit-f check system
+ok — /etc/f/system.yaml
+$ einheit-f show system
+ ZONE │ INTERFACES │ SERVICES │ IPV6
+ wan  │ eth0       │ -        │ off
+
+addressing: external
+  addressing is EXTERNAL on eth0: this host's own network configuration (netplan, cloud-init, NetworkManager, ifupdown) owns their names, addresses, MTU, routes and IPv6 autoconfiguration. f writes no networkd unit for them and runs no networkctl against them; the hostname and timezone are the host's too, and f runs no hostnamectl or timedatectl.
+  f owns which zone each interface is in, the firewall attached to those zones, the IPv4 forwarding floor (fd raises net.ipv4.ip_forward only while it is filtering), IPv6 forwarding, and any dhcp, dns or ntp service bound to a zone.
+
+ INTERFACE │ PINNED TO     │ ADDRESS    │ ZONE │ PRESENT
+ eth0      │ (host's name) │ (external) │ wan  │ yes
+```
+
+What is still unproven on a cloud: `fd` attaching to the cloud's NIC (native XDP is often unavailable there; see `RELEASE_GAP_MAP.md` I-C1), and the cloud prerequisites, such as source/destination checks and metadata traffic under `default drop` (I-C6).
 
 ---
 
@@ -272,11 +431,15 @@ BINARIES
 
 ### 6. Provision
 
+A `.deb` install is not the appliance image, so firstboot would choose `addressing: external` and leave the box's network alone ([the host path](#the-host-path-a-vm-or-server-that-keeps-its-network)). To have f take the box over, say so:
+
 **From the console:**
 
 ```
-$ sudo /usr/share/f/firstboot.py
+$ sudo /usr/share/f/firstboot.py --addressing f
 ```
+
+*The `--addressing f` flag is new; this page's walk of this step predates it.*
 
 **Over SSH, it refuses:**
 
@@ -292,6 +455,8 @@ $ sudo /usr/share/f/firstboot.py
 That is not caution, it is a measurement. A run over SSH on a box with a static management address wrote `address: dhcp` for the port that address was on, reloaded networkd, and the session died in the middle of the run. The box came back on a different address because a DHCP server happened to exist on that segment; on a bench with no DHCP it would have needed a console.
 
 If you can reach the box another way — a second port, a serial console, a hypervisor — `--force` provisions anyway and says what it is risking. If you are provisioning a box you reach over the port being configured, put a provisioning file on it that gives that port the address it already has.
+
+The refusal is made only in interactive mode, and only when the run would change a port's address. With `addressing: external` no address changes, so there is nothing to refuse. With `--non-interactive` there is no operator whose session is at risk: whatever ran firstboot (cloud-init, a configuration-management run, an image pipeline) owns that decision.
 
 From here it is the same as [step 2 of the short path](#2-turn-it-on-with-a-console-attached).
 
@@ -321,6 +486,7 @@ It debootstraps a Debian rootfs, installs the packages above into it, and then h
 | a unit is `activating` and never `active` | `systemctl show <unit> -p NRestarts` — it is flapping, not starting |
 | `fwl` raises `FileNotFoundError` on `grammar.lark` | the compiler was installed from a wheel built outside a git checkout; reinstall from a current build |
 | firstboot stopped | `/var/lib/f/firstboot.json` has every step and its outcome |
+| f took over a host's network you meant it to leave alone | `einheit-f show system` — the `addressing:` line. A hand-written `system.yaml` without `addressing: external` is f's. |
 | the box is provisioned and filters nothing | `einheit-f show zones` — check the `ATTACHED` column |
 
 [recovery.md](recovery.md) is the page for a box that was working and stopped.

@@ -2257,6 +2257,26 @@ auto RenderDiagnostics(const json& j, Renderer& renderer) -> bool {
   return true;
 }
 
+/// Who owns the box's addressing, in two sentences: what the host
+/// owns and what f owns. Printed by both `show system` and `apply
+/// system`, because the operator who most needs it is the one who
+/// installed a package on a server that already had a network and is
+/// now reading what f did to it.
+auto RenderAddressing(const json& j, Renderer& renderer) -> void {
+  auto a = j.value("addressing", json::object());
+  if (a.empty()) return;
+  auto& out = renderer.Out();
+  auto mode = a.value("mode", "f");
+  out << "addressing: " << mode;
+  if (!a.value("stated", false)) {
+    out << " (not stated in system.yaml, so f owns it by default)";
+  }
+  out << "\n";
+  auto host = a.value("host_owns", "");
+  if (!host.empty()) out << "  " << host << ".\n";
+  out << "  " << a.value("f_owns", "") << ".\n";
+}
+
 auto RenderShowSystem(const Response& resp, Renderer& renderer)
     -> void {
   auto j = ParseData(resp);
@@ -2312,6 +2332,8 @@ auto RenderShowSystem(const Response& resp, Renderer& renderer)
   }
   RenderFormatted(zt, renderer);
   out << "\n";
+  RenderAddressing(j, renderer);
+  out << "\n";
 
   Table it;
   AddColumn(it, "INTERFACE", Align::Left, Priority::High);
@@ -2323,6 +2345,10 @@ auto RenderShowSystem(const Response& resp, Renderer& renderer)
     auto match = i.value("match", "");
     auto mode = i.value("mode", "none");
     auto addr = mode == "static" ? i.value("address", "") : mode;
+    const bool external = i.value("addressing", "f") == "external";
+    // Not "none": an external port almost always HAS an address, it
+    // is just not ours, and "none" would read as a port f stripped.
+    if (external) addr = "(external)";
     // A dual-stack port is the normal case, and `set address` writes
     // either family, so a column that shows only the v4 one lets an
     // operator set a v6 address and never see it again.
@@ -2346,8 +2372,11 @@ auto RenderShowSystem(const Response& resp, Renderer& renderer)
                                           : Semantic::Warn;
     AddRow(it, {
         Cell{i.value("name", ""), Semantic::Emphasis},
-        Cell{match.empty() ? "(unpinned)" : match,
-             match.empty() ? Semantic::Bad : Semantic::Dim},
+        Cell{match.empty() ? (external ? "(host's name)"
+                                       : "(unpinned)")
+                           : match,
+             match.empty() && !external ? Semantic::Bad
+                                        : Semantic::Dim},
         Cell{addr, mode == "dhcp" ? Semantic::Warn
                                   : Semantic::Default},
         Cell{i.value("zone", "").empty() ? "(none)"
@@ -2823,6 +2852,7 @@ auto RenderApplySystem(const Response& resp, Renderer& renderer)
     out << "applied via f-confd, revision "
         << j.value("commit_id", "?") << "\n";
   }
+  RenderAddressing(j, renderer);
   for (const auto& p : j.value("written", json::array())) {
     out << "wrote " << p.get<std::string>() << "\n";
   }

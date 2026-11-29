@@ -63,6 +63,32 @@ enum class AddressMode {
   kDhcpClient,
 };
 
+/// Who configures an interface's addresses, MTU, routes and IPv6
+/// autoconfiguration.
+///
+/// The appliance answer is f: the model is the only description of
+/// the box's network, and networkd units are derived from it. That is
+/// wrong on somebody else's VM or server, where netplan, cloud-init,
+/// NetworkManager or ifupdown already describes the network and a
+/// second writer does not merge with the first one -- it wins, because
+/// `10-f-*` sorts before `10-netplan-*`, and it wins without the MTU
+/// and the router advertisements the cloud's DHCP was providing.
+///
+/// `kExternal` is the other answer. The model then only says which
+/// zone a port is in, which is what the firewall attaches to; the
+/// port's L3 configuration is whatever the host gave it, and f writes
+/// nothing for it and runs nothing against it.
+enum class Addressing {
+  /// f owns it: `.link`, `.network`, the IPv6 sysctls and routes are
+  /// generated from the model. The default when a document does not
+  /// say, because every document written before this choice existed
+  /// describes an appliance.
+  kOwned,
+  /// The host owns it. The interface key is the name the kernel
+  /// already uses, and f never renames, addresses or routes it.
+  kExternal,
+};
+
 /// One durably-named interface.
 struct Interface {
   /// The durable name. The label on the case and the name in the
@@ -99,6 +125,10 @@ struct Interface {
   /// The physical port this subinterface rides on. Required when
   /// `vlan` is set, meaningless otherwise.
   std::string parent;
+  /// Who owns this port's addressing. Resolved at parse time: the
+  /// interface's own `addressing:` if it has one, otherwise the
+  /// document's.
+  Addressing addressing = Addressing::kOwned;
   Span span;
 };
 
@@ -271,6 +301,17 @@ struct Route {
 };
 
 struct SystemConfig {
+  /// The document-wide `addressing:`, the default for every
+  /// interface that does not state its own. It also decides who owns
+  /// the host's identity: with `kExternal` the hostname and timezone
+  /// are the host's, and the model may not set them (SC083).
+  Addressing addressing = Addressing::kOwned;
+  /// True when the document said `addressing:` at top level, as
+  /// opposed to inheriting the default. `show system` reports the
+  /// difference, because "f owns this because you said so" and "f
+  /// owns this because nobody said otherwise" are not the same
+  /// sentence to someone who installed a package on their own server.
+  bool addressing_stated = false;
   /// The box's own name. Empty means the model does not manage it and
   /// whatever the image set stands.
   ///
@@ -346,7 +387,42 @@ struct SystemConfig {
   /// zone does, v6 forwarding is turned off globally rather than left
   /// at whatever the distribution shipped.
   auto AnyZoneWantsIpv6() const -> bool;
+
+  /// Interfaces whose addressing the host owns, in declaration order.
+  auto ExternalInterfaceNames() const -> std::vector<std::string>;
+
+  /// Interfaces whose addressing f owns, in declaration order.
+  auto OwnedInterfaceNames() const -> std::vector<std::string>;
+
+  /// True when any interface's addressing belongs to the host. The
+  /// host-wide settings that would reach into those ports -- the
+  /// `default`/`all` IPv6 sysctls -- are decided by it.
+  auto AnyExternal() const -> bool;
 };
+
+/// What f owns on this box and what it leaves to the host, in the
+/// words every apply and show path uses. One derivation, so `apply
+/// system`, `show system`, f-confd's report and `f-sysconf` cannot
+/// describe the same document differently.
+struct AddressingStatement {
+  /// Interfaces the host addresses.
+  std::vector<std::string> external;
+  /// Interfaces f addresses.
+  std::vector<std::string> owned;
+  /// "external", "f" or "mixed".
+  std::string mode;
+  /// The sentence about what the host owns. Empty when nothing is
+  /// the host's.
+  std::string host_owns;
+  /// The sentence about what f owns. Always set.
+  std::string f_owns;
+};
+
+/// Describe `cfg`'s addressing ownership.
+auto DescribeAddressing(const SystemConfig& cfg) -> AddressingStatement;
+
+/// "f" or "external", as written in system.yaml.
+auto AddressingName(Addressing a) -> std::string;
 
 /// Severity of a diagnostic.
 enum class Severity { kError, kWarning };

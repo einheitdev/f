@@ -126,9 +126,8 @@ Paths: prefix `/usr`; configuration `/etc/f`; state `/var/lib/f`, with bundles i
 - `deploy/f_install.py` — the manifest's only consumer:
   `list` / `stage` / `install` / `verify`. Exit code is the verdict
   (`deploy/f_install.py:20`).
-- `deploy/firstboot/firstboot.py` — runs once per device and decides
-  what a new box is. Zones, MAC-pinned interface names, a `default drop`
-  starting policy, a compiled bundle, and the units the model implies.
+- `deploy/firstboot/firstboot.py` — runs once per device and decides what a new box is. Zones, who owns addressing (`decide_addressing`: `f` only on the appliance image, `external` elsewhere), path-pinned interface names, a `default drop` starting policy, a compiled bundle, and the units the model implies. The document comes from `--provision PATH|-`, `--cloud-init` or `/boot` (`locate_provisioning`).
+- `addressing: external` (`include/f/sysconfig/model.h` `Addressing`) — f writes no networkd unit for the port and runs no networkctl / hostnamectl / timedatectl for it. `PlanNetworkd` and `PlanIpv6` skip it; `CheckAddressing` in `src/sysconfig/validate.cc` refuses what would break that (SC080–SC085); `DescribeAddressing` is the one wording of who owns what.
 - `deploy/image/build_image.py` — debootstrap plus the manifest. Must be root (`build_image.py:main`); refuses a rootfs whose binaries do not load (`check_binaries_load`).
 - `deploy/image/vm.py` — boots the image under `qemu-system-aarch64`, with a namespace host on each side of it and no address on the host bridges, so "nothing was forwarded" is a measurement. No board needed.
 - `deploy/image/firstboot_walk.py` — the acceptance walk: factory boot, gateway boot with traffic through it, and the same disk with its bundle removed.

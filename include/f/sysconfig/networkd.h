@@ -38,7 +38,8 @@ struct NetworkdOptions {
   bool refuse_on_drift = true;
 };
 
-/// Render every unit the model implies. Pure: no I/O.
+/// Render every unit the model implies. Pure: no I/O. An interface
+/// whose addressing is external gets no unit of any kind.
 auto PlanNetworkd(const SystemConfig& cfg,
                   const NetworkdOptions& opts)
     -> std::vector<NetworkdUnit>;

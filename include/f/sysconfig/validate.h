@@ -15,7 +15,7 @@
 /// | SC001 | duplicate zone name                                  |
 /// | SC002 | duplicate interface name                             |
 /// | SC003 | two interfaces claim the same hardware identity       |
-/// | SC004 | interface has no hardware identity to pin its name to |
+/// | SC004 | f-addressed interface has no hardware identity to pin |
 /// | SC005 | interface references an undeclared zone               |
 /// | SC010 | malformed static address                             |
 /// | SC011 | gateway outside the interface's own subnet            |
@@ -51,6 +51,12 @@
 /// | SC070 | malformed log target: host, port or protocol          |
 /// | SC071 | the same log collector listed twice                   |
 /// | SC072 | (warning) a UDP log target drops lines silently        |
+/// | SC080 | `addressing:` is neither `f` nor `external` (parse)    |
+/// | SC081 | an externally addressed interface sets an address     |
+/// | SC082 | a route rides on an externally addressed interface    |
+/// | SC083 | hostname or timezone set while addressing is external |
+/// | SC084 | `ipv6: ra` in a document with external interfaces     |
+/// | SC085 | an f-addressed VLAN on an externally addressed parent  |
 
 #ifndef INCLUDE_F_SYSCONFIG_VALIDATE_H_
 #define INCLUDE_F_SYSCONFIG_VALIDATE_H_

@@ -72,6 +72,11 @@ struct Ipv6Plan {
   /// True when v6 forwarding is enabled globally. Only a zone that
   /// asks for v6 turns this on.
   bool forwarding = false;
+  /// True when the `default`/`all` autoconfiguration sysctls are
+  /// written. False as soon as any port is externally addressed: those
+  /// keys reach ports f does not own, and the host's next interface
+  /// inherits `default`.
+  bool host_wide_defaults = true;
 };
 
 /// Render the stance. Pure: no I/O, no clock, no environment.

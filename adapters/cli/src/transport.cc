@@ -4529,6 +4529,7 @@ class FLocalTransport final
       const auto& p = presence[idx];
       ifaces.push_back({
           {"name", i.name},
+          {"addressing", sc::AddressingName(i.addressing)},
           {"match_kind",
            i.match.kind == sc::MatchKind::kMac ? "mac" : "path"},
           {"match", i.match.value},
@@ -4561,6 +4562,7 @@ class FLocalTransport final
     return MakeOk(req.id, {
         {"config", SystemConfigPath()},
         {"ok", !result.HasErrors()},
+        {"addressing", AddressingJson(cfg)},
         {"zones", zones},
         {"interfaces", ifaces},
         {"ports_read",
@@ -5324,6 +5326,7 @@ class FLocalTransport final
     body["ok"] = true;
     body["applied"] = true;
     body["via"] = "f-confd";
+    body["addressing"] = AddressingJson(cfg);
     body["confirm_required"] = true;
     AddArtifactSweep(cfg, stale_before, &body);
     auto pending = PendingRenames(cfg);
@@ -5406,6 +5409,7 @@ class FLocalTransport final
     body["ok"] = true;
     body["applied"] = true;
     body["via"] = "f-confd";
+    body["addressing"] = AddressingJson(cfg);
     body["confirm_required"] = true;
     AddArtifactSweep(cfg, stale_before, &body);
     auto pending = PendingRenames(cfg);
@@ -5597,6 +5601,22 @@ class FLocalTransport final
   /// hand-edited, so the recovery cannot be "edit the unit" — it has
   /// to be a sequence, and it has to be written down somewhere the
   /// person reading the apply output can see it.
+  /// Who owns addressing, as `show system` and `apply system` both
+  /// report it. Built from the one derivation the daemons use, so the
+  /// CLI cannot word it differently from f-confd's report.
+  static auto AddressingJson(const sc::SystemConfig& cfg) -> json {
+    const auto st = sc::DescribeAddressing(cfg);
+    return {
+        {"mode", st.mode},
+        {"default", sc::AddressingName(cfg.addressing)},
+        {"stated", cfg.addressing_stated},
+        {"external", st.external},
+        {"owned", st.owned},
+        {"host_owns", st.host_owns},
+        {"f_owns", st.f_owns},
+    };
+  }
+
   static auto RenameNote(const json& pending) -> std::string {
     if (pending.empty()) return "";
     std::string names;
@@ -5683,6 +5703,7 @@ class FLocalTransport final
       body["ok"] = true;
       body["applied"] = true;
       body["via"] = "f-confd";
+      body["addressing"] = AddressingJson(cfg);
       body["note"] =
           "applied without a confirm window — use `apply system "
           "confirmed <minutes>` when the change could cut your "
@@ -5731,10 +5752,17 @@ class FLocalTransport final
 
     // Said on every direct apply, because it is the difference
     // between "the files are right" and "the box is running them".
+    // No `networkctl reload` advice when f wrote no unit to adopt:
+    // on a host that addresses its own ports, telling the operator to
+    // reload networkd is telling them to do the thing this mode
+    // exists to keep f from doing.
     const std::string kDirectNote =
-        "f-confd is not running: no revision was recorded, no "
-        "revert timer is armed, and nothing was reloaded — run "
-        "`networkctl reload` to adopt the new units";
+        net->changed.empty()
+            ? "f-confd is not running: no revision was recorded and "
+              "no revert timer is armed"
+            : "f-confd is not running: no revision was recorded, no "
+              "revert timer is armed, and nothing was reloaded — run "
+              "`networkctl reload` to adopt the new units";
 
     auto plan = sc::PlanDnsmasq(cfg);
     bool dnsmasq_changed = false;
@@ -5766,6 +5794,7 @@ class FLocalTransport final
         {"ok", true},
         {"applied", true},
         {"via", "direct"},
+        {"addressing", AddressingJson(cfg)},
         {"activated", false},
         {"written", written},
         {"removed", removed},

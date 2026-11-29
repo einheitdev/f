@@ -4,6 +4,8 @@ One path from a box on a bench to a testnet that gets addresses and reaches the 
 
 This assumes the software is already on the box and provisioned. Getting it there is [install.md](install.md); if firstboot ran with a provisioning file, most of what follows has already happened and this page is how to check it and take it apart.
 
+**This page is the appliance's hour: f owns the box's network.** On a VM or server that keeps its own network (`addressing: external`, which is what the `.deb` gets off the appliance image), steps 2 and 4 are different. You assign zones, never addresses. [The same hour on a host that keeps its network](#the-same-hour-on-a-host-that-keeps-its-network) shows that version. Steps 5 to 9 are the same on both kinds of box.
+
 Two ports, and this page calls them what they are for the rest of their lives:
 
 - **`wan0`** — the office uplink. Nothing is bound to it. That is the point of it.
@@ -37,7 +39,7 @@ $ einheit-f set dhcp testnet 10.10.0.100-10.10.0.200 12h
 $ einheit-f set dns testnet 9.9.9.9 1.1.1.1
 ```
 
-`set interface zone` on a port the configuration has not seen before declares it *and pins it to the MAC the kernel reports for it*, which is why you wrote those down in step 1. The names above are the ones the ports have now; giving them the durable names this page uses — `wan0`, `lan0` — means editing the `interfaces:` keys, which is a rename and is covered in [reference/system-yaml.md](reference/system-yaml.md).
+`set interface zone` on a port the configuration has not seen before declares it *and pins it to the MAC the kernel reports for it*, which is why you wrote those down in step 1. A MAC pin does not survive a replaced NIC. Where that matters (a VM, or a box whose cards get swapped), change `mac:` to the port's `path:` (`udevadm info /sys/class/net/<port> | grep ID_PATH=` prints it), which belongs to the slot. firstboot already pins by path wherever udev knows one. The names above are the ones the ports have now; giving them the durable names this page uses — `wan0`, `lan0` — means editing the `interfaces:` keys, which is a rename and is covered in [reference/system-yaml.md](reference/system-yaml.md).
 
 What the commands wrote:
 
@@ -243,6 +245,57 @@ $ einheit-f show device 10.10.0.132
 ```
 
 `show device` is the one to remember. It joins the lease, the device journal and the connection table, and it answers "what is this thing talking to" for a device *behind* the masquerade — which is exactly the question a tool that filters conntrack by the device's address gets wrong, because behind NAT that address is not on the wire.
+
+---
+
+## The same hour on a host that keeps its network
+
+With `addressing: external` the host's own network configuration (cloud-init, netplan, NetworkManager) keeps the ports' names, addresses, MTU and routes. f puts them in zones and filters them. These transcripts were taken on 2026-11-29 in a clean `debian:trixie` container, with the `.deb` from this tree, after `firstboot.py` had provisioned it with one port, `eth0`, in zone `wan`. `lan0` was a dummy interface the walk created with `ip link add lan0 type dummy`. The container had no f-confd and no systemd, so every apply was direct, and the service rows say systemd could not be asked.
+
+Step 2 is zones only. There is no `set address`, because the host addresses the port:
+
+```
+$ einheit-f set zone lan
+$ einheit-f set interface zone lan0 lan
+```
+
+The port is declared under the name the host gave it, and pinned to nothing:
+
+```yaml
+interfaces:
+  eth0:
+    zone: wan
+  lan0:
+    zone: lan
+```
+
+Step 4 writes no networkd unit, and says who owns what:
+
+```
+$ einheit-f apply system
+addressing: external
+  addressing is EXTERNAL on eth0, lan0: this host's own network configuration (netplan, cloud-init, NetworkManager, ifupdown) owns their names, addresses, MTU, routes and IPv6 autoconfiguration. f writes no networkd unit for them and runs no networkctl against them; the hostname and timezone are the host's too, and f runs no hostnamectl or timedatectl.
+  f owns which zone each interface is in, the firewall attached to those zones, the IPv4 forwarding floor (fd raises net.ipv4.ip_forward only while it is filtering), IPv6 forwarding, and any dhcp, dns or ntp service bound to a zone.
+already up to date
+no service is bound to any zone; dnsmasq is not needed. f-confd is not running: no revision was recorded and no revert timer is armed
+$ ls -A /etc/systemd/network
+$
+```
+
+An address is refused, and the file is left as it was:
+
+```
+$ einheit-f set address lan0 10.10.0.1/24
+error[SC081]: 17:3: interface 'lan0' sets address: 10.10.0.1/24, but its addressing is external: the host's network configuration owns it, and f writes nothing for it
+  hint: remove the key and configure it where the host's network is configured (netplan, cloud-init, NetworkManager), or give this interface `addressing: f` to have f own it
+nothing was changed
+```
+
+To change the port's address, change it where the host configures it. f filters whatever address the port ends up with.
+
+A DHCP or DNS server for a zone needs a port whose address f knows, so on a host like this, `set dhcp` on an all-external zone is refused (`SC024`), with a hint saying why. To have f serve a segment, give that one port `addressing: f` and its address in `system.yaml`. The host keeps the rest. See [reference/system-yaml.md](reference/system-yaml.md#addressing). *This mixed shape has unit tests and has been checked with `f-sysconf check`; it has not been walked.*
+
+Then go on with [step 5](#5-confirm-the-box-agrees-with-you).
 
 ---
 

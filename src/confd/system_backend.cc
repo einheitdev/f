@@ -409,11 +409,13 @@ auto SystemBackend::Apply(const cc::Candidate& candidate)
   }
 
   Activation activation;
+  // networkd units only. The forwarding drop-in used to be appended
+  // here, so a change to it alone ran `networkctl reload` -- which
+  // does not read sysctl.d, and on a host whose every port is
+  // externally addressed is a reload of somebody else's network that
+  // nothing asked for.
   activation.networkd_changed = net->changed;
   activation.model = &*parsed;
-  if (sysctl->changed) {
-    activation.networkd_changed.push_back(sysctl->unit.path);
-  }
 
   auto plan = sc::PlanDnsmasq(*parsed);
   std::string dnsmasq_note = "no service is bound to a zone";
@@ -444,14 +446,19 @@ auto SystemBackend::Apply(const cc::Candidate& candidate)
   // says what it should be, the activator makes it so, and a config
   // written with nothing acting on it is the failure this apply path
   // already had once with chrony.
-  if (!parsed->hostname.empty()) {
+  // With `addressing: external` the validator has already refused a
+  // hostname or timezone (SC083); this is the same promise kept at the
+  // one place that runs the commands.
+  const bool owns_identity =
+      parsed->addressing != sc::Addressing::kExternal;
+  if (owns_identity && !parsed->hostname.empty()) {
     char current[256] = {};
     if (::gethostname(current, sizeof(current) - 1) != 0 ||
         parsed->hostname != current) {
       activation.hostname = parsed->hostname;
     }
   }
-  if (!parsed->timezone.empty()) {
+  if (owns_identity && !parsed->timezone.empty()) {
     std::error_code tz_ec;
     const auto link =
         std::filesystem::read_symlink("/etc/localtime", tz_ec);
@@ -520,6 +527,21 @@ auto SystemBackend::Apply(const cc::Candidate& candidate)
   std::string report = std::format(
       "revision {}: {} networkd unit(s) written, {}; {}", digest,
       net->changed.size(), dnsmasq_note, *activated);
+  const auto ownership = sc::DescribeAddressing(*parsed);
+  if (!ownership.host_owns.empty()) {
+    report += "; " + ownership.host_owns;
+    if (!net->removed.empty()) {
+      // Removing the units f wrote earlier is f cleaning up its own
+      // files. Reloading networkd so the host's units take over would
+      // be f acting on the host's network, which is the one thing
+      // this mode promises not to do.
+      report += std::format(
+          "; {} networkd unit(s) f wrote earlier were removed, and "
+          "stop applying when the host next reloads networkd or "
+          "boots",
+          net->removed.size());
+    }
+  }
   {
     std::lock_guard<std::mutex> lock(mu_);
     last_report_ = report;

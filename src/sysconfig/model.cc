@@ -99,6 +99,94 @@ auto SystemConfig::AnyZoneWantsIpv6() const -> bool {
   });
 }
 
+auto SystemConfig::ExternalInterfaceNames() const
+    -> std::vector<std::string> {
+  std::vector<std::string> out;
+  for (const auto& i : interfaces) {
+    if (i.addressing == Addressing::kExternal) out.push_back(i.name);
+  }
+  return out;
+}
+
+auto SystemConfig::OwnedInterfaceNames() const
+    -> std::vector<std::string> {
+  std::vector<std::string> out;
+  for (const auto& i : interfaces) {
+    if (i.addressing == Addressing::kOwned) out.push_back(i.name);
+  }
+  return out;
+}
+
+auto SystemConfig::AnyExternal() const -> bool {
+  return std::any_of(interfaces.begin(), interfaces.end(),
+                     [](const Interface& i) {
+                       return i.addressing == Addressing::kExternal;
+                     });
+}
+
+namespace {
+
+auto JoinNames(const std::vector<std::string>& v) -> std::string {
+  std::string out;
+  for (const auto& n : v) {
+    if (!out.empty()) out += ", ";
+    out += n;
+  }
+  return out;
+}
+
+}  // namespace
+
+auto DescribeAddressing(const SystemConfig& cfg)
+    -> AddressingStatement {
+  AddressingStatement s;
+  s.external = cfg.ExternalInterfaceNames();
+  s.owned = cfg.OwnedInterfaceNames();
+  if (s.external.empty() && s.owned.empty()) {
+    // Nothing to count, so the document's own word is the answer.
+    s.mode = AddressingName(cfg.addressing);
+  } else if (s.external.empty()) {
+    s.mode = "f";
+  } else if (s.owned.empty()) {
+    s.mode = "external";
+  } else {
+    s.mode = "mixed";
+  }
+
+  if (!s.external.empty()) {
+    s.host_owns = std::format(
+        "addressing is EXTERNAL on {}: this host's own network "
+        "configuration (netplan, cloud-init, NetworkManager, "
+        "ifupdown) owns their names, addresses, MTU, routes and IPv6 "
+        "autoconfiguration. f writes no networkd unit for them and "
+        "runs no networkctl against them",
+        JoinNames(s.external));
+  }
+  if (cfg.addressing == Addressing::kExternal) {
+    if (!s.host_owns.empty()) s.host_owns += "; ";
+    s.host_owns +=
+        "the hostname and timezone are the host's too, and f runs no "
+        "hostnamectl or timedatectl";
+  }
+
+  s.f_owns =
+      "f owns which zone each interface is in, the firewall attached "
+      "to those zones, the IPv4 forwarding floor (fd raises "
+      "net.ipv4.ip_forward only while it is filtering), IPv6 "
+      "forwarding, and any dhcp, dns or ntp service bound to a zone";
+  if (!s.owned.empty()) {
+    s.f_owns += std::format(
+        "; on {} it also owns the name pinning, addresses, routes and "
+        "IPv6 stance, through the networkd units it generates",
+        JoinNames(s.owned));
+  }
+  return s;
+}
+
+auto AddressingName(Addressing a) -> std::string {
+  return a == Addressing::kExternal ? "external" : "f";
+}
+
 auto Diagnostic::Format() const -> std::string {
   const char* level = severity == Severity::kError ? "error"
                                                    : "warning";
