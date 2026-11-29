@@ -40,7 +40,9 @@ the connection-tracking entry a later packet reads as `established`.
 | Operators | `==`, `!=`, `<`, `<=`, `>`, `>=`, `in` | unchanged |
 | Program shape | Tier 1 rule sequence **xor** one Tier 2 `def` | unchanged |
 | `rate_limit` | `rate_limit(N, per=<field>)` | adds optional `scope=zone\|global` (§ 6.7), default `zone` |
-| Named tables | none | `table <name> { kind, max, source \| ttl, writable }`, matched with `in`; a `writable` table changes at runtime through `fd` (§ Tables) |
+| Named tables | none | `table <name> { kind, max, source \| ttl, writable, value }`, matched with `in`; a `value = ident` table is read with `ident(<address>, <table>)`; a `writable` table changes at runtime through `fd` (§ Tables) |
+
+`ident` is a reserved word from the identities work onward (§ Tables); `identity`, `ident_x` and every other identifier that merely starts with it are not.
 
 No v0.4 reservation breaks v0.2 backward compatibility: the new field
 spellings (`fin`, `rst`, `psh`, `urg`, `ece`, `cwr`, `type`, `code`)
@@ -1614,7 +1616,7 @@ A table is a named set of prefixes whose contents come from outside the rule tex
 
 ```fwl
 table badhosts {
-  kind = cidr4                           # cidr4 | cidr6 (fed); ipv4 | ipv6 (learned)
+  kind = cidr4                           # cidr4 | cidr6 | ipv4 | ipv6 | port | ident
   max = 100000                           # capacity, fixed when the map is created
   source = "/var/lib/f/tables/badhosts.txt"
   writable = true                        # optional; default false
@@ -1627,7 +1629,18 @@ drop if pkt.src_ip in blocklist
 default allow
 ```
 
-Exactly one of `source` (a **fed** table: its contents are a file on the box) and `ttl` (a **learned** table: rules write it with `remember`, CONVERSATIONAL_RULES.md) is given. `writable` is valid only on a fed table and takes `true` or `false`; `writable` beside `ttl` is a compile error, because a learned table already has a writer and a second one would hand entries a lifetime no rule gave them.
+`kind` is what the table is keyed by:
+
+| `kind` | Key | Map | Matched with | Entry |
+|---|---|---|---|---|
+| `cidr4`, `cidr6` | a prefix | LPM trie | `<address field> in t` | `10.0.0.0/8`, or a bare address (a host) |
+| `ipv4`, `ipv6` | one address | hash | `<address field> in t` | `192.0.2.10` (`/32` or `/128` accepted) |
+| `port` | a port | hash | `<port field> in t` | `443` |
+| `ident` | a u32 identity | hash | `ident(...) in t` | `1234` (decimal or `0x` hex) |
+
+`value = ident` is valid on the four address kinds and makes every entry map its key to a u32 identity; such a table is read with `ident()` (below) and still answers `in` (any covering entry). `value` is refused on `port` and `ident`, beside `ttl`, and with any type other than `ident`: an identity keyed by an identity is not a question any rule asks, and a value type nobody implemented must not parse.
+
+Exactly one of `source` (a **fed** table: its contents are a file on the box) and `ttl` (a **learned** table: rules write it with `remember`, CONVERSATIONAL_RULES.md) is given. A learned table is `ipv4` or `ipv6`: a rule has one address to remember. `writable` is valid only on a fed table and takes `true` or `false`; `writable` beside `ttl` is a compile error, because a learned table already has a writer and a second one would hand entries a lifetime no rule gave them.
 
 The manifest carries every declaration — name, id, map name, kind, `max`, `source`, `ttl`, `writable`, lifetime, whether any rule reads it — and never a prefix. The compiler does not open `source`.
 
@@ -1637,6 +1650,47 @@ The manifest carries every declaration — name, id, map name, kind, `max`, `sou
 - A file that is missing, unreadable, empty, malformed, of the wrong family or longer than `max` **fails the load**, and the previous policy keeps running. The exception is a writable table: its file is the daemon's own, so missing or empty is a table nobody has written to yet, and loads empty.
 - An entry's host bits are cleared (`10.0.0.5/24` is `10.0.0.0/24`), because the trie holds the two as one node.
 - Capacity is refused, never evicted: a blocklist that dropped entries to make room fails open.
+
+### Reading an identity — `ident(<address>, <table>)`
+
+```fwl
+table ipcache {
+  kind = cidr4
+  value = ident
+  max = 65536
+  source = "/var/lib/f/tables/ipcache.txt"
+  writable = true
+}
+
+table sel_frontend {
+  kind = ident
+  max = 1024
+  source = "/var/lib/f/tables/sel_frontend.txt"
+  writable = true
+}
+
+@xdp(eth0)
+allow if ident(pkt.src_ip, ipcache) in sel_frontend and pkt.proto == tcp and pkt.dst_port == 80
+default drop
+```
+
+`ident(f, t)` takes an address field (`pkt.src_ip`, `pkt.dst_ip`, `pkt.src_ip6`, `pkt.dst_ip6`) and a table declared `value = ident` of the field's family, and is the u32 identity of **the longest prefix in `t` covering the address**. For an exact (`ipv4`/`ipv6`) table that is the entry for the address itself.
+
+It appears only on the left of a comparison:
+
+| Form | True when |
+|---|---|
+| `ident(f, t) == N`, `!= N` | the identity is (is not) `N`, `0 <= N <= 4294967295` |
+| `ident(f, t) in [N, M, ...]` | the identity is one of them |
+| `ident(f, t) in sel` | `sel`, a table of kind `ident`, holds the identity |
+
+`<`, `<=`, `>`, `>=` are compile errors: identities are labels, and a rule that depended on how they are numbered would change meaning when the numbering did. So are a table with no `value`, a family mismatch, a right side that is not identities, and `pkt.src_ip in sel` for a selector (the message says to read the identity first).
+
+**A miss is identity 0, the reserved "world".** When no entry covers the address, `ident(f, t)` is `0` — a value, not an absent one, so no comparison is vacuously true or false: `== 1234` is false, `!= 1234` is true, `in sel` is true exactly when `sel` holds `0`, and `== 0` is the test for "an address this table does not know". A selector holding `0` therefore admits every unknown address, which is what a NetworkPolicy peer outside the cluster means. To keep the rule exact, **no entry may map to 0**: `fd` refuses it on every write and at load, and the `.pkt` loader refuses it, because an entry that reads like a miss is a delete spelled as an insert.
+
+A packet that does not carry the address — an IPv6 packet asked for `pkt.src_ip` — makes the comparison false, as every comparison on that field is; that is the parse gate (`v4_ok`, `v6_ok`), not identity 0.
+
+The program reads the identity once per comparison into a local, so `in [a, b, c]` is one map lookup. An ipBlock with an `except` is two entries: the block with one identity and the except — a more specific prefix — with another; the longest-prefix read gives each address the right one.
 
 ### Writes at runtime
 
@@ -1649,8 +1703,13 @@ A writable table can be changed without a recompile or a reload, through `fd`'s 
 | 21 | `table replace <name> <entry>...` | make the table exactly this set, by diff |
 | 22 | `table list [<name>]` | every table with occupancy and origin; one table with its entries |
 | 23 | `table reload <name>` | re-read `source` now and diff the map to it (any fed table) |
+| 24 | `table batch` | many of `add`/`del`/`replace`, one table or several, all or nothing |
 
-The payload is JSON (`{"table": ..., "entries": [...], "force": false}`); the reply is JSON with `error` set on a refusal. An entry is `addr/len` or a bare address, which means a host.
+The payload is JSON (`{"table": ..., "entries": [...], "force": false}`); the reply is JSON with `error` set on a refusal. An entry is written as the table's kind takes it (§ Construct); for a value table it is `<key>=<identity>` or `<key> <identity>`, the second being a line of the table's file. `del` names keys only and refuses an identity.
+
+**A changed identity is an update in place.** `add` of a key already present with a different identity changes the value where it stands — one `BPF_ANY` map update, so the datapath reads the old identity or the new and never neither — and the reply counts it in `updated`, apart from `added`. An update takes no room, so a full table can still relabel. `replace`, `reload` and the load-time sync do the same; none of them deletes and re-adds a key whose identity moved, which would leave the address reading as world in between. The kernel-refusal undo puts the old identity back.
+
+`table batch`'s payload is `{"ops": [{"op": "add", "table": ..., "entries": [...], "force": false}, ...]}`. Every op is parsed and checked — writability, entries, capacity, the floor — against the tables as the ops before it leave them, and one refusal refuses the batch, naming the op. Then each table's file is written **once** with its final contents, and only then are the maps changed, table by table **in the order the ops first name them**: a batch that names the selector before the ipcache never lets the datapath read an identity no selector holds. A file that cannot be written restores the files already written; a kernel refusal undoes every table already changed and restores every file. The reply has one row per table and `persist_us`, the time spent on files.
 
 **`fd` is the only writer.** The pins stay `root:root 0600`; no other process writes a table map. Every write — and every refusal — is a `table audit:` line in the journal naming the table, the entries, the resulting count against `max`, and the time it took.
 
@@ -1665,6 +1724,8 @@ The payload is JSON (`{"table": ..., "entries": [...], "force": false}`); the re
 - `replace` or `reload` would empty a non-empty table, or remove more than half of a table holding at least 8 entries, without `force`: that is what a feeder whose query failed sends.
 
 `add` of an entry already present and `del` of one that is absent are not errors; the reply counts them, so a feeder can resend its state.
+
+**The cost**, measured end to end in a network namespace (`tests/system/test_identity_tables.py`): a single-entry write round-trips in about 6.5 ms at p50, of which the map update is about 35 µs and the rest is the file's two fsyncs; 200 entries in one `add` take about 8 ms in all, 40 µs an entry; a batch over two tables writes two files, about 12 ms. Because the file is rewritten whole, a single write grows with the table: about 11 ms at 10,000 entries (a 210 kB file). An agent that writes per pod event should batch per burst; skipping the fsync for an API-authoritative table, which a re-list can rebuild, is the next step if that is not enough.
 
 ### Persistence
 
@@ -1685,18 +1746,20 @@ Because every runtime write is in the file, every event that rebuilds the map re
 
 ### What the oracles prove, and what they do not
 
-The three oracles prove the **lookup**: a `.pkt` seeds `table_data`, the interpreter reads it and the BPF oracle writes it into `fwl_tbl_<id>` before `BPF_PROG_TEST_RUN`. A `sequence:` step can change a table before its packet (`table_add`, `table_del`, below), and the BPF oracle writes that change into the same loaded object between two runs — the only shape that tells a lookup reading live contents from one reading a compile-time snapshot. The `seq_runtime_*` cases in `27_tables` are that shape, and `fwl/tests/unit/test_table_sequences.py` checks each one goes red with its writes removed, and goes red on BPF alone when the runner applies writes only at load. They cannot prove the write path — ordering, refusal, write-through, adoption — which is the daemon's, tested by `tests/test_tables.cc`, `tests/test_bpf_loader.cc` and, against the real datapath in a network namespace, `tests/system/test_runtime_tables.py`.
+The three oracles prove the **lookup**: a `.pkt` seeds `table_data`, the interpreter reads it and the BPF oracle writes it into `fwl_tbl_<id>` before `BPF_PROG_TEST_RUN`. A `sequence:` step can change a table before its packet (`table_add`, `table_del`, below), and the BPF oracle writes that change into the same loaded object between two runs — the only shape that tells a lookup reading live contents from one reading a compile-time snapshot. The `seq_runtime_*` cases in `27_tables` and `29_identities` are that shape — in the second, a pod relabelled in place, an identity joining and leaving a selector, a new pod going world → member → world, an except arriving and going — and `fwl/tests/unit/test_table_sequences.py` checks each one goes red with its writes removed, and goes red on BPF alone when the runner applies writes only at load. It also moves the miss identity in both oracles and requires the miss cases to go red, and gives the interpreter a first-match instead of a longest-prefix read and requires the except case to go red. They cannot prove the write path — ordering, refusal, write-through, adoption — which is the daemon's, tested by `tests/test_tables.cc`, `tests/test_bpf_loader.cc` and, against the real datapath in a network namespace, `tests/system/test_runtime_tables.py`.
 
 ### PKT format additions
 
-`table_data` seeds tables for the whole case, keyed by the declared name (never an alias, never `fwl_tbl_<id>`). A table absent from it is empty, which is what lets a vacuity sweep plant an empty table:
+`table_data` seeds tables for the whole case, keyed by the declared name (never an alias, never `fwl_tbl_<id>`). A table absent from it is empty, which is what lets a vacuity sweep plant an empty table. Entries are written as `fd` takes them, so identities are integers and a value table's entries are `<key>=<identity>`:
 
 ```yaml
 table_data:
   badhosts: ["203.0.113.0/24", "2001:db8::/32"]
+  ipcache: ["10.0.0.0/16=100", "10.0.5.0/24=200"]
+  sel_frontend: [100, 0]
 ```
 
-A `sequence:` step may carry `table_add` and `table_del` in the same shape. They are applied before the step's packet, adds first, with `fd`'s semantics: host bits are cleared, an entry already present is not added twice, an entry that is absent is not an error. Every prefix must parse, or the case does not load.
+A `sequence:` step may carry `table_add` and `table_del` in the same shape. They are applied before the step's packet, adds first, with `fd`'s semantics: host bits are cleared, an entry already present is not added twice, a present key given a new identity changes in place, `table_del` names keys, an entry that is absent is not an error. Every entry must parse, or the case does not load. The interpreter, the BPF oracle and the loader read entries through one model (`fwl/fwl/table_entries.py`), including the key and value layouts `fd` writes.
 
 ```yaml
 sequence:
@@ -1709,6 +1772,18 @@ sequence:
     builder: tcp(src_ip="203.0.113.7", dst_port=80)
     expected: { bpf_action: drop }
 ```
+
+### Policy over identities at scale — the lowering (designed, not built)
+
+`DATA_SOURCES.md` Decision 3: small sets inline, large sets become maps, and the splitter's budget decides where. Today a NetworkPolicy compiles to one rule per (peer selector, protocol, port) the policy allows, each a pair of selector lookups, walked first-match in order. That is right for tens of rules and wrong for thousands: the walk is per packet, every rule is code the verifier must accept, and the ~2,048-rule stage ceiling and ~60 ms per zone of compile time are the limits that bind (RELEASE_GAP_MAP.md Part IV).
+
+Past the budget the compiler would lower a run of rules into **one policy map** and one lookup:
+
+- **Key** `{__u32 peer identity, __u8 proto, __u16 port}` (plus the local endpoint's identity once one program serves many pods, IV-A4). **Value** the verdict, and the index of the rule that produced the entry so counters and `show policy` still name a rule.
+- **Lookup** in a fixed order of decreasing specificity, as Cilium's per-endpoint policy map does: `(peer, proto, port)`, then `(peer, proto, any port)`, then `(any peer, proto, port)`; the first hit wins, a miss falls through to the rules after the lowered run. "Any" is a reserved key value, never `0` — `0` is world and is a peer like any other. Port ranges either expand into entries when small or make the map an LPM trie over `(peer, proto, port prefix)`.
+- **Who fills it.** The rules name selectors; the map is keyed by identities. So the compiler emits the map's declaration (an `EXTERNAL`, API-authoritative table) and the lowered tuples `(selector, proto, port, verdict, rule)` into the manifest as data, and the agent expands each selector to its identities and writes the entries, through `table batch`. A pod changing identity is then the agent rewriting that identity's entries; a selector changing membership is entries added or removed; neither recompiles, and the program no longer grows with the policy.
+- **When it is valid.** FWL is first-match; NetworkPolicy is a union of allows. A run of rules may be lowered only if the rules in it commute: all the same terminal action, no non-terminal action (`count`, `log`, `remember`, NAT) among them, no other condition than the identity, protocol and port triple. Anything else stays a rule and bounds the run. The compiler must check this rather than assume it, because a lowered `drop` that overtook an earlier `allow` would be a silent semantic change.
+- **The oracle.** The interpreter keeps evaluating the un-lowered rules; the BPF oracle runs the lowered program with the map seeded from the same `table_data`; the corpus agrees or the lowering is wrong — the same argument `pipeline_equivalence` makes for the splitter. The agent's selector → identity expansion is outside the corpus and is IV-A6's translation oracle.
 
 ## Compilation
 
