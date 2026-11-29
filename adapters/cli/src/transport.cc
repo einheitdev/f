@@ -4897,6 +4897,23 @@ class FLocalTransport final
 
 }  // namespace
 
+auto IsRefusal(const proto::Response& resp) -> bool {
+  if (resp.status == proto::ResponseStatus::Error) return true;
+  if (resp.data.empty()) return false;
+  const auto j = json::parse(resp.data.begin(), resp.data.end(),
+                             nullptr, false);
+  if (j.is_discarded() || !j.is_object()) return false;
+  // Only an explicit false counts. A payload with no verdict field at
+  // all is a `show`, and absence is not refusal.
+  for (const char* key : {"ok", "applied"}) {
+    auto it = j.find(key);
+    if (it != j.end() && it->is_boolean() && !it->get<bool>()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 auto NewFLocalTransport(const FLocalConfig& cfg)
     -> std::expected<
         std::unique_ptr<cli::transport::Transport>,

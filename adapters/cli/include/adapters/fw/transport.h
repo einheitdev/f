@@ -74,6 +74,17 @@ struct FLocalConfig {
   std::string confd_socket = "ipc:///run/f/confd.sock";
 };
 
+/// Whether a response says the command did not do what was asked.
+///
+/// Most refusals in this adapter are not ResponseStatus::Error: a
+/// config that fails validation comes back Ok, with `"ok": false` and
+/// its diagnostics in the payload, because the renderer draws those
+/// diagnostics and an Error envelope has nowhere to put them. The
+/// one-shot exit status has to read both, or `check system` on a
+/// broken config, and `set` that changed nothing, exit 0 — and a
+/// provisioning script cannot tell refusal from success.
+auto IsRefusal(const cli::protocol::Response& resp) -> bool;
+
 /// Construct a local transport that reads BPF maps in-process
 /// and forwards control commands to fd over raw ZMQ.
 auto NewFLocalTransport(const FLocalConfig& cfg)

@@ -223,9 +223,9 @@ auto main(int argc, char** argv) -> int {
                                r.error().message);
       return 1;
     }
-    if (r->response &&
-        r->response->status ==
-            cli::protocol::ResponseStatus::Error) {
+    // Not only an Error envelope: a validation refusal comes back Ok
+    // with `"ok": false`, and a script must see that as a failure.
+    if (r->response && adapters::fw::IsRefusal(*r->response)) {
       return 1;
     }
     return 0;
