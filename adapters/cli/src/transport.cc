@@ -122,6 +122,10 @@ enum : uint8_t {
   kTableList = 22,
   kTableReload = 23,
   kTableBatch = 24,
+  // Endpoints attached at runtime (IV-A4, f/endpoints.h).
+  kEndpointAttach = 25,
+  kEndpointDetach = 26,
+  kEndpointList = 27,
 };
 }  // namespace fd_cmd
 
@@ -138,6 +142,24 @@ namespace lease = ::f::lease;
 namespace policy = ::f::policy;
 
 }  // namespace
+
+auto EndpointRequestBody(const std::vector<std::string>& args)
+    -> std::expected<nlohmann::json, std::string> {
+  if (args.size() < 2 || args.size() > 3) {
+    return std::unexpected(
+        "Usage: endpoint attach <ifname> <identity> [<zone>]");
+  }
+  const auto& id = args[1];
+  if (id.empty() || id.find_first_not_of("0123456789") != std::string::npos ||
+      id.size() > 10) {
+    return std::unexpected(std::format(
+        "'{}' is not an identity: a decimal number, 1..4294967295", id));
+  }
+  nlohmann::json body = {{"ifname", args[0]},
+                         {"ident", std::stoull(id)}};
+  if (args.size() == 3) body["zone"] = args[2];
+  return body;
+}
 
 auto TableRequestBody(const std::vector<std::string>& args,
                       bool name_only)
@@ -862,6 +884,11 @@ class FLocalTransport final
     if (req.command == "show_tables") {
       return HandleShowTables(req);
     }
+    if (req.command == "endpoint_attach" ||
+        req.command == "endpoint_detach" ||
+        req.command == "show_endpoints") {
+      return HandleEndpoint(req);
+    }
     if (req.command == "dhcp_dns_set") {
       return HandleDhcpDnsSet(req);
     }
@@ -1455,6 +1482,30 @@ class FLocalTransport final
     if (!reply.ok) {
       return MakeErr(req.id, "refused", reply.error);
     }
+    return MakeOk(req.id, reply.body);
+  }
+
+  /// `endpoint attach|detach` and `show endpoints` (IV-A4). Carried to
+  /// fd as JSON; fd checks the interface, the identity and the hooks.
+  auto HandleEndpoint(const proto::Request& req) -> proto::Response {
+    std::string payload;
+    uint8_t cmd = fd_cmd::kEndpointList;
+    if (req.command == "endpoint_attach") {
+      auto body = EndpointRequestBody(req.args);
+      if (!body) return MakeErr(req.id, "bad_argument", body.error());
+      payload = body->dump();
+      cmd = fd_cmd::kEndpointAttach;
+    } else if (req.command == "endpoint_detach") {
+      if (req.args.size() != 1) {
+        return MakeErr(req.id, "missing_args",
+                       "Usage: endpoint detach <ifname>");
+      }
+      payload = json{{"ifname", req.args[0]}}.dump();
+      cmd = fd_cmd::kEndpointDetach;
+    }
+    if (auto err = RequireFd(req.id)) return *err;
+    auto reply = AskFd(cmd, payload);
+    if (!reply.ok) return MakeErr(req.id, "refused", reply.error);
     return MakeOk(req.id, reply.body);
   }
 

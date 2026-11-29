@@ -2010,6 +2010,79 @@ auto RenderTableWrite(const Response& resp, Renderer& renderer) -> void {
   }
 }
 
+/// `endpoint attach|detach` -- what fd did to the interface.
+auto RenderEndpointWrite(const Response& resp, Renderer& renderer) -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  auto& out = Prose(renderer);
+  const std::string name = j.value("endpoint", "");
+  if (j.contains("detached")) {
+    out << (j.value("detached", false)
+                ? std::format("detached {} (ifindex {}, identity {})\n",
+                              name, j.value("ifindex", 0),
+                              j.value("ident", 0u))
+                : std::format("{} was not attached; nothing to do\n",
+                              name));
+  } else if (j.value("relabelled", false)) {
+    out << std::format("relabelled {}: identity {} -> {}\n", name,
+                       j.value("previous_ident", 0u),
+                       j.value("ident", 0u));
+  } else if (j.value("attached", false)) {
+    out << std::format("attached {} (ifindex {}) to zone {} as identity "
+                       "{}, via {}\n",
+                       name, j.value("ifindex", 0), j.value("zone", ""),
+                       j.value("ident", 0u), j.value("mode", ""));
+  } else {
+    out << std::format("{} already has identity {}; nothing to do\n",
+                       name, j.value("ident", 0u));
+  }
+  if (j.contains("elapsed_us")) {
+    out << std::format("took {}\n", Millis(j.value("elapsed_us",
+                                                     int64_t{0})));
+  }
+}
+
+/// `show endpoints` -- every endpoint attached at runtime.
+auto RenderShowEndpoints(const Response& resp, Renderer& renderer)
+    -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  Table t;
+  AddColumn(t, "ENDPOINT", Align::Left, Priority::High);
+  AddColumn(t, "IDENTITY", Align::Right, Priority::High);
+  AddColumn(t, "ZONE", Align::Left, Priority::Medium);
+  AddColumn(t, "MODE", Align::Left, Priority::Low);
+  AddColumn(t, "INGRESS", Align::Left, Priority::High);
+  AddColumn(t, "EGRESS", Align::Left, Priority::High);
+  auto hook = [](const json& hooks, const char* name) {
+    if (!hooks.contains(name)) return Cell{"-", Semantic::Dim};
+    const bool on = hooks[name].value("attached", false);
+    return Cell{on ? "attached" : "NOT attached",
+                on ? Semantic::Good : Semantic::Bad};
+  };
+  const auto rows = j.value("endpoints", json::array());
+  for (const auto& r : rows) {
+    const auto hooks = r.value("hooks", json::object());
+    AddRow(t, {
+        Cell{r.value("endpoint", ""), Semantic::Emphasis},
+        Cell{std::to_string(r.value("ident", 0u))},
+        Cell{r.value("zone", "")},
+        Cell{r.value("mode", "")},
+        r.value("present", true) ? hook(hooks, "tc_ingress")
+                                 : Cell{"interface gone", Semantic::Bad},
+        r.value("present", true) ? hook(hooks, "tc_egress")
+                                 : Cell{"interface gone", Semantic::Bad},
+    });
+  }
+  RenderFormatted(t, renderer);
+  if (rows.empty()) {
+    Prose(renderer) << (j.value("zones", json::array()).empty()
+                            ? "the running policy declares no endpoints "
+                              "zone\n"
+                            : "no endpoint is attached\n");
+  }
+}
+
 /// `show tables` -- every table the running policy declares -- and
 /// `show table <name>`, one table and its entries.
 auto RenderShowTables(const Response& resp, Renderer& renderer) -> void {
@@ -3593,6 +3666,9 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeTableDel(),
         MakeTableReplace(),
         MakeTableReload(),
+        MakeEndpointAttach(),
+        MakeEndpointDetach(),
+        MakeShowEndpoints(),
         MakeNoAutoreload(),
         MakeSetHostname(),
         MakeSetTimezone(),
@@ -3713,6 +3789,10 @@ class FwAdapter final : public cli::ProductAdapter {
       RenderTableWrite(response, renderer);
     } else if (wc == "show_tables") {
       RenderShowTables(response, renderer);
+    } else if (wc == "endpoint_attach" || wc == "endpoint_detach") {
+      RenderEndpointWrite(response, renderer);
+    } else if (wc == "show_endpoints") {
+      RenderShowEndpoints(response, renderer);
     } else if (wc == "reload_firewall" ||
                wc == "confirm_firewall") {
       RenderPolicyReload(response, renderer);
@@ -4933,6 +5013,53 @@ class FwAdapter final : public cli::ProductAdapter {
     c.args = {{.name = "table", .help = "A table with a source file",
                .required = true}};
     c.variadic = true;
+    return c;
+  }
+
+  static auto MakeEndpointAttach() -> CommandSpec {
+    CommandSpec c;
+    c.path = "endpoint attach";
+    c.wire_command = "endpoint_attach";
+    c.help = "Put the running policy's tc programs on a pod's host-side "
+             "interface, now, with no compile and no reload: one shared "
+             "program per hook, the same for every endpoint. The "
+             "identity is what `pkt.endpoint` reads for packets on it, "
+             "and is written before the programs go on. Attaching an "
+             "endpoint already attached changes its identity in place. "
+             "Refused, changing nothing, when another program fd did "
+             "not attach is on the interface.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "ifname", .help = "The pod's host-side veth",
+         .required = true},
+        {.name = "identity", .help = "1..4294967295", .required = true},
+        {.name = "zone",
+         .help = "The endpoints zone, when the policy declares several",
+         .required = false},
+    };
+    return c;
+  }
+
+  static auto MakeEndpointDetach() -> CommandSpec {
+    CommandSpec c;
+    c.path = "endpoint detach";
+    c.wire_command = "endpoint_detach";
+    c.help = "Take the tc programs off an endpoint, then delete its "
+             "identity. Not an error when it is not attached.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {{.name = "ifname", .help = "The pod's host-side veth",
+               .required = true}};
+    return c;
+  }
+
+  static auto MakeShowEndpoints() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show endpoints";
+    c.wire_command = "show_endpoints";
+    c.help = "Every endpoint attached at runtime: its identity, zone and "
+             "attach mode, and whether the running policy's program is "
+             "on each hook right now -- asked of the kernel.";
+    c.role = RoleGate::AnyAuthenticated;
     return c;
   }
 

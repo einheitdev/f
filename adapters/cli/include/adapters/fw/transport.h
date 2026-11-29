@@ -145,6 +145,13 @@ auto TableRequestBody(const std::vector<std::string>& args,
                       bool name_only)
     -> std::expected<nlohmann::json, std::string>;
 
+/// The JSON fd's `attach endpoint` takes, from `endpoint attach
+/// <ifname> <identity> [<zone>]` (IV-A4). The identity is checked here
+/// only for being a number; fd refuses 0 and anything past u32, with
+/// the reason. Exposed for the tests.
+auto EndpointRequestBody(const std::vector<std::string>& args)
+    -> std::expected<nlohmann::json, std::string>;
+
 auto NewFLocalTransport(const FLocalConfig& cfg)
     -> std::expected<
         std::unique_ptr<cli::transport::Transport>,
