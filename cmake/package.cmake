@@ -11,9 +11,8 @@
 
 set(CPACK_PACKAGE_NAME "f-firewall")
 set(CPACK_PACKAGE_VENDOR "Einheit Networks")
-# The Maintainer field. A placeholder until the project names a real
-# address: `.invalid` cannot be mistaken for one.
-set(F_PACKAGE_MAINTAINER "Einheit Networks <maintainers@einheit.invalid>"
+# The Maintainer field: who a user of the .deb reports a problem to.
+set(F_PACKAGE_MAINTAINER "Karl Ruskowski <khruskowski@gmail.com>"
   CACHE STRING "Maintainer field of the .deb")
 set(CPACK_PACKAGE_CONTACT "${F_PACKAGE_MAINTAINER}")
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY
