@@ -1,0 +1,25 @@
+name: "a runtime write to a v6 table is seen by the next v6 packet"
+source_fw: |
+  table bad6 {
+    kind = cidr6
+    max = 1000
+    source = "/var/lib/f/tables/bad6.txt"
+    writable = true
+  }
+
+  @xdp(eth0)
+  drop if pkt.src_ip6 in bad6
+  default allow
+
+sequence:
+  - name: empty, passes
+    builder: tcp6(src_ip="2001:db8:1::5", dst_port=443)
+    expected: { bpf_action: allow }
+  - name: after table add 2001:db8:1::/48, dropped
+    table_add:
+      bad6: ["2001:db8:1::/48"]
+    builder: tcp6(src_ip="2001:db8:1::5", dst_port=443)
+    expected: { bpf_action: drop }
+  - name: a v6 neighbour outside the /48 passes
+    builder: tcp6(src_ip="2001:db8:2::5", dst_port=443)
+    expected: { bpf_action: allow }

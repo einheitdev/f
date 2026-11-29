@@ -1,0 +1,30 @@
+name: "a runtime entry for the neighbouring prefix does not match"
+# The near-miss rule (26_near_miss): a lookup that answered true for
+# any write at all would pass the cases above. 203.0.113.0/25 does not
+# cover .200; 203.0.113.128/25 does.
+source_fw: |
+  table badhosts {
+    kind = cidr4
+    max = 1000
+    source = "/var/lib/f/tables/badhosts.txt"
+    writable = true
+  }
+
+  @xdp(eth0)
+  drop if pkt.src_ip in badhosts
+  default allow
+
+sequence:
+  - name: the lower half is written, .200 is not in it
+    table_add:
+      badhosts: ["203.0.113.0/25"]
+    builder: tcp(src_ip="203.0.113.200", dst_port=80)
+    expected: { bpf_action: allow }
+  - name: the upper half is written, now it is
+    table_add:
+      badhosts: ["203.0.113.128/25"]
+    builder: tcp(src_ip="203.0.113.200", dst_port=80)
+    expected: { bpf_action: drop }
+  - name: and the lower half still covers its own
+    builder: tcp(src_ip="203.0.113.5", dst_port=80)
+    expected: { bpf_action: drop }

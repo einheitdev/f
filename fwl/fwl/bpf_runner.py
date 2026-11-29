@@ -12,6 +12,7 @@ gracefully rather than failing the whole test suite.
 from __future__ import annotations
 import contextlib
 import ctypes
+import errno
 import os
 import platform
 import shutil
@@ -324,12 +325,20 @@ def run_sequence(
   map_init: dict[str, dict[bytes, bytes]] | None = None,
   counter_slots: int = 0,
   has_log: bool = False,
+  step_map_ops: list | None = None,
 ) -> list[RunResult]:
   """Compile + load `c_source` once and run each packet in order.
 
   The loaded object — and therefore its `conntrack` map — persists
   across packets, so an allowed NEW packet's created entry is visible
   to a later packet in the same list (v0.4 multi-packet sequences).
+
+  `step_map_ops[i]`, when given, is `(updates, deletes)` written into
+  the loaded object's maps before packet `i` runs: `{map: {key: val}}`
+  and `{map: [key]}`. That is the oracle's model of `fd` changing a
+  table between two packets on a running box, and it is applied to the
+  same loaded object, so a program that baked the table in at load
+  cannot pass a case that changes it.
   """
   if not _can_load_bpf():
     raise BpfUnavailable(
@@ -339,6 +348,7 @@ def run_sequence(
   with compile_c(c_source) as result, pinned_to_one_cpu():
     return _load_and_run_seq(
       result.obj_path, packets, map_init or {}, counter_slots, has_log,
+      step_map_ops,
     )
 
 
@@ -423,6 +433,8 @@ def _bind_libbpf_signatures(libbpf) -> None:
   libbpf.bpf_map_update_elem.argtypes = [
     ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64
   ]
+  libbpf.bpf_map_delete_elem.restype = ctypes.c_int
+  libbpf.bpf_map_delete_elem.argtypes = [ctypes.c_int, ctypes.c_void_p]
   libbpf.bpf_map_lookup_elem.restype = ctypes.c_int
   libbpf.bpf_map_lookup_elem.argtypes = [
     ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p
@@ -458,6 +470,7 @@ def _load_and_run_seq(
   map_init: dict[str, dict[bytes, bytes]],
   counter_slots: int = 0,
   has_log: bool = False,
+  step_map_ops: list | None = None,
 ) -> list[RunResult]:
   """Load `obj_path` once and BPF_PROG_RUN each packet in order.
 
@@ -500,7 +513,13 @@ def _load_and_run_seq(
     # ever compared once a sequence step's `counter_changes` was
     # actually checked (it was accepted and ignored until then).
     prev_totals: dict[int, int] = {}
-    for packet in packets:
+    for i, packet in enumerate(packets):
+      if step_map_ops and i < len(step_map_ops) and step_map_ops[i]:
+        updates, deletes = step_map_ops[i]
+        for map_name, entries in updates.items():
+          _populate_map(libbpf, obj, map_name, entries)
+        for map_name, keys in deletes.items():
+          _delete_from_map(libbpf, obj, map_name, keys)
       log_events: list[LogEvent] = []
       abi_errors: list[str] = []
       rb = _setup_ring_buffer(
@@ -602,6 +621,29 @@ def _populate_map(
         err,
         f"bpf_map_update_elem failed on {map_name}: errno={err}",
       )
+
+
+def _delete_from_map(libbpf, obj, map_name: str, keys: list[bytes]) -> None:
+  """Delete `keys` from the named map; an absent key is not an error.
+
+  Absent is not an error because `fd`'s `table del` reports an entry
+  that is not there rather than refusing it, and this models that verb.
+  """
+  bpf_map = libbpf.bpf_object__find_map_by_name(
+    obj, map_name.encode("utf-8")
+  )
+  if not bpf_map:
+    raise RuntimeError(f"BPF map '{map_name}' not found in object")
+  fd = libbpf.bpf_map__fd(bpf_map)
+  for key in keys:
+    key_buf = (ctypes.c_ubyte * len(key)).from_buffer_copy(key)
+    rc = libbpf.bpf_map_delete_elem(fd, key_buf)
+    if rc != 0:
+      err = ctypes.get_errno()
+      if err != errno.ENOENT:
+        raise OSError(
+          err, f"bpf_map_delete_elem failed on {map_name}: errno={err}"
+        )
 
 
 _PROTO_NUM_TO_STR = {6: "tcp", 17: "udp", 1: "icmp"}

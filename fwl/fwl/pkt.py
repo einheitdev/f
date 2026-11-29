@@ -19,6 +19,7 @@ agent-generated code would be a security and correctness footgun for
 zero gain — the mini-language is ~80 lines of straightforward parsing.
 """
 from __future__ import annotations
+import ipaddress
 import re
 import struct
 from dataclasses import dataclass
@@ -112,10 +113,22 @@ class PktCase:
 
 @dataclass(frozen=True)
 class PktStep:
-  """One ordered packet in a multi-packet `sequence:` case (v0.4)."""
+  """One ordered packet in a multi-packet `sequence:` case (v0.4).
+
+  `table_add` / `table_del` change named tables BEFORE this step's
+  packet is evaluated, the way `fd`'s `table add` / `table del` change a
+  running box (TABLES.md): table name -> prefixes, keyed by the declared
+  name like `table_data`. Both oracles apply them -- the interpreter to
+  its table contents, the BPF oracle to the loaded object's map between
+  two BPF_PROG_TEST_RUN calls -- so a sequence that writes a table and
+  then sends a packet is the one shape that tells a lookup reading live
+  contents from one reading a compile-time snapshot.
+  """
   name: str
   packet: Packet
   expected: dict[str, Any]
+  table_add: dict[str, list[str]] = None  # type: ignore[assignment]
+  table_del: dict[str, list[str]] = None  # type: ignore[assignment]
 
 
 _BUILDER_RE = re.compile(
@@ -1063,7 +1076,9 @@ _NAT_MAPPING_KEYS = frozenset({
   "proto", "src_ip", "dst_ip", "src_port", "dst_port",
   "new_ip", "new_port", "nat_type",
 })
-_SEQUENCE_STEP_KEYS = frozenset({"name", "builder", "truncate_to", "expected"})
+_SEQUENCE_STEP_KEYS = frozenset({
+  "name", "builder", "truncate_to", "expected", "table_add", "table_del",
+})
 _CONNTRACK_ENTRY_KEYS = frozenset({
   "src_ip", "dst_ip", "src_port", "dst_port", "proto",
 })
@@ -1261,6 +1276,34 @@ def _parse_geoip_data(doc: dict) -> dict[str, list[str]]:
   return geoip_data
 
 
+def _parse_table_ops(raw: Any, where: str) -> dict[str, list[str]]:
+  """Parse a step's `table_add` / `table_del` block.
+
+  Every prefix must parse. A seed that silently failed to land would
+  make the step after it assert against a table nobody changed, and the
+  case would pass or fail for a reason it does not state.
+  """
+  if raw is None:
+    return {}
+  if not isinstance(raw, dict):
+    raise ValueError(f"{where} must map table names to prefix lists")
+  out: dict[str, list[str]] = {}
+  for name, prefixes in raw.items():
+    if not isinstance(name, str) or not name:
+      raise ValueError(f"{where} key {name!r} must be a table name")
+    if not isinstance(prefixes, list) or not prefixes:
+      raise ValueError(
+        f"{where}[{name}] must be a non-empty list of prefixes"
+      )
+    for p in prefixes:
+      try:
+        ipaddress.ip_network(str(p), strict=False)
+      except ValueError as exc:
+        raise ValueError(f"{where}[{name}]: {exc}") from exc
+    out[name] = [str(p) for p in prefixes]
+  return out
+
+
 def _parse_table_data(doc: dict) -> dict[str, list[str]]:
   """Parse + validate the `table_data` block (TABLES.md)."""
   raw = doc.get("table_data") or {}
@@ -1321,6 +1364,12 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
       name=raw.get("name", f"step {i}"),
       packet=packet,
       expected=raw["expected"],
+      table_add=_parse_table_ops(
+        raw.get("table_add"), f"sequence[{i}].table_add"
+      ),
+      table_del=_parse_table_ops(
+        raw.get("table_del"), f"sequence[{i}].table_del"
+      ),
     ))
   if doc.get("topology") is not None:
     # The netns oracle builds the box once per packet; a sequence would

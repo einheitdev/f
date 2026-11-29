@@ -1,0 +1,39 @@
+name: "a write to one table does not reach another"
+# Two tables, two maps. A runner that wrote every step's entries into
+# whichever trie it found first would fail the allowlist step.
+source_fw: |
+  table allowed {
+    kind = cidr4
+    max = 64
+    source = "/var/lib/f/tables/allowed.txt"
+    writable = true
+  }
+
+  table blocked {
+    kind = cidr4
+    max = 64
+    source = "/var/lib/f/tables/blocked.txt"
+    writable = true
+  }
+
+  @xdp(eth0)
+  allow if pkt.src_ip in allowed
+  drop if pkt.src_ip in blocked
+  default allow
+
+sequence:
+  - name: blocked gets the host, so it drops
+    table_add:
+      blocked: ["192.0.2.10"]
+    builder: tcp(src_ip="192.0.2.10", dst_port=22)
+    expected: { bpf_action: drop }
+  - name: allowed gets it too, and allow comes first
+    table_add:
+      allowed: ["192.0.2.10"]
+    builder: tcp(src_ip="192.0.2.10", dst_port=22)
+    expected: { bpf_action: allow }
+  - name: out of allowed again, blocked still has it
+    table_del:
+      allowed: ["192.0.2.10"]
+    builder: tcp(src_ip="192.0.2.10", dst_port=22)
+    expected: { bpf_action: drop }

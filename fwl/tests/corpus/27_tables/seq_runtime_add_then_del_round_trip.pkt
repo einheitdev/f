@@ -1,0 +1,29 @@
+name: "add, then del, the verdict follows the table both ways"
+# pass, drop, pass: a program that baked the table in at load fails
+# step 1, and one whose deletes did not reach the map fails step 2.
+source_fw: |
+  table quarantine {
+    kind = cidr4
+    max = 64
+    source = "/var/lib/f/tables/quarantine.txt"
+    writable = true
+  }
+
+  @xdp(eth0)
+  drop if pkt.src_ip in quarantine
+  default allow
+
+sequence:
+  - name: not quarantined
+    builder: udp(src_ip="10.20.30.40", dst_port=53)
+    expected: { bpf_action: allow }
+  - name: quarantined as a host
+    table_add:
+      quarantine: ["10.20.30.40"]
+    builder: udp(src_ip="10.20.30.40", dst_port=53)
+    expected: { bpf_action: drop }
+  - name: released
+    table_del:
+      quarantine: ["10.20.30.40/32"]
+    builder: udp(src_ip="10.20.30.40", dst_port=53)
+    expected: { bpf_action: allow }

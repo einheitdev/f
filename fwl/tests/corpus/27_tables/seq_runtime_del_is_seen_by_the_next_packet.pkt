@@ -1,0 +1,30 @@
+name: "a table_del between two packets lets the second one through"
+# The reverse direction, from a seeded table: an entry removed at
+# runtime stops matching on the very next packet.
+source_fw: |
+  table badhosts {
+    kind = cidr4
+    max = 1000
+    source = "/var/lib/f/tables/badhosts.txt"
+    writable = true
+  }
+
+  @xdp(eth0)
+  drop if pkt.src_ip in badhosts
+  default allow
+
+table_data:
+  badhosts: ["203.0.113.0/24", "198.51.100.0/24"]
+
+sequence:
+  - name: seeded, the packet is dropped
+    builder: tcp(src_ip="203.0.113.7", dst_port=80)
+    expected: { bpf_action: drop }
+  - name: after table del 203.0.113.0/24, it passes
+    table_del:
+      badhosts: ["203.0.113.0/24"]
+    builder: tcp(src_ip="203.0.113.7", dst_port=80)
+    expected: { bpf_action: allow }
+  - name: the entry that was not deleted still drops
+    builder: tcp(src_ip="198.51.100.9", dst_port=80)
+    expected: { bpf_action: drop }

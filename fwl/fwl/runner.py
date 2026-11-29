@@ -566,12 +566,17 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
   # One private copy carried across the steps: the buckets must
   # accumulate between packets, but must not reach the BPF oracle.
   rl_state = _private_rl_state(case, program)
+  # The table contents, carried across steps and changed by each step's
+  # table_add / table_del before its packet -- what `fd` does to a
+  # running box between two packets.
+  tables = _canonical_tables(case.table_data or {})
   for i, step in enumerate(case.sequence):
     want = _EXPECTED_TO_XDP[step.expected.get("bpf_action", "allow")]
+    _apply_table_ops(tables, step)
     res = interpreter.evaluate_full(
       program, step.packet.fields, rl_state,
       geoip_data=(case.geoip_data or None), conntrack=ct, nat=nat,
-      table_data=(case.table_data or None),
+      table_data=(tables or None),
     )
     if res.action != want:
       return OracleResult(
@@ -659,9 +664,11 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
     log_abi.zone_ids(emitter.emitting_zone_names(program)).items()
   }
   emitted_zone = program.hook.interface
+  step_ops = [_build_table_map_ops(program, step) for step in case.sequence]
   try:
     results = bpf_runner.run_sequence(
-      c_source, packets, map_init, len(counter_slots), has_log
+      c_source, packets, map_init, len(counter_slots), has_log,
+      step_map_ops=step_ops,
     )
   except bpf_runner.BpfUnavailable as exc:
     try:
@@ -1300,6 +1307,88 @@ def _build_geoip_map_init(
   return result
 
 
+def _canonical_tables(
+  table_data: dict[str, list[str]],
+) -> dict[str, list[str]]:
+  """A private copy of `table_data`, every prefix with host bits cleared.
+
+  Cleared because that is what one trie node is: `fd` and the kernel
+  hold `10.0.0.5/24` and `10.0.0.0/24` as the same entry, so a later
+  `table_del` of either spelling must remove it here too.
+  """
+  return {
+    name: list(dict.fromkeys(
+      str(ipaddress.ip_network(p, strict=False)) for p in prefixes
+    ))
+    for name, prefixes in table_data.items()
+  }
+
+
+def _apply_table_ops(tables: dict[str, list[str]], step) -> None:
+  """Apply one step's table_add, then its table_del, to `tables`.
+
+  The same semantics as `fd`'s verbs: adding a present entry and
+  deleting an absent one change nothing.
+  """
+  for name, prefixes in (step.table_add or {}).items():
+    have = tables.setdefault(name, [])
+    for p in prefixes:
+      c = str(ipaddress.ip_network(p, strict=False))
+      if c not in have:
+        have.append(c)
+  for name, prefixes in (step.table_del or {}).items():
+    gone = {str(ipaddress.ip_network(p, strict=False)) for p in prefixes}
+    if name in tables:
+      tables[name] = [p for p in tables[name] if p not in gone]
+
+
+def _table_trie_key(cidr: str, want_v4: bool) -> bytes | None:
+  """The LPM key for `cidr` in a table of the given family, or None.
+
+  `{__u32 prefixlen; addr}` with prefixlen host-order and the address
+  network-order, host bits cleared -- the layout `fd` writes. An entry
+  of the other family is None: the compiler refuses such a source, so
+  it can only come from a .pkt, and both oracles ignore it alike.
+  """
+  net = ipaddress.ip_network(cidr, strict=False)
+  if isinstance(net, ipaddress.IPv4Network) != want_v4:
+    return None
+  width = 4 if want_v4 else 16
+  return struct.pack("<I", net.prefixlen) + int(
+    net.network_address
+  ).to_bytes(width, "big")
+
+
+def _build_table_map_ops(program: ast.Program, step) -> tuple:
+  """One step's table_add / table_del as map writes for the BPF oracle.
+
+  Returns `(updates, deletes)`: `{map_name: {key: value}}` and
+  `{map_name: [key, ...]}`, applied to the loaded object before the
+  step's packet runs. Names resolve exactly as `_build_table_map_init`
+  resolves them, so a step writes the map the program reads.
+  """
+  updates: dict[str, dict[bytes, bytes]] = {}
+  deletes: dict[str, list[bytes]] = {}
+  if not (step.table_add or step.table_del):
+    return updates, deletes
+  seen: set[int] = set()
+  for ref in analyzer.table_refs(program):
+    if ref.table_id in seen:
+      continue
+    seen.add(ref.table_id)
+    map_name = emitter.MapNames().table(ref.table_id)
+    want_v4 = ref.family == "ipv4"
+    for cidr in (step.table_add or {}).get(ref.resolved, ()):
+      key = _table_trie_key(cidr, want_v4)
+      if key is not None:
+        updates.setdefault(map_name, {})[key] = b"\x01"
+    for cidr in (step.table_del or {}).get(ref.resolved, ()):
+      key = _table_trie_key(cidr, want_v4)
+      if key is not None:
+        deletes.setdefault(map_name, []).append(key)
+  return updates, deletes
+
+
 def _build_table_map_init(
   program: ast.Program,
   table_data: dict[str, list[str]],
@@ -1340,14 +1429,9 @@ def _build_table_map_init(
     entries: dict[bytes, bytes] = {}
     want_v4 = ref.family == "ipv4"
     for cidr in table_data.get(ref.resolved, ()):
-      net = ipaddress.ip_network(cidr, strict=False)
-      if isinstance(net, ipaddress.IPv4Network) != want_v4:
-        continue
-      width = 4 if want_v4 else 16
-      key = struct.pack("<I", net.prefixlen) + int(
-        net.network_address
-      ).to_bytes(width, "big")
-      entries[key] = b"\x01"
+      key = _table_trie_key(cidr, want_v4)
+      if key is not None:
+        entries[key] = b"\x01"
     if entries:
       result[map_name] = entries
   return result

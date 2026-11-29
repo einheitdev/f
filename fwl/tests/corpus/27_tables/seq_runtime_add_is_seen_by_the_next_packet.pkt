@@ -1,0 +1,29 @@
+name: "a table_add between two packets drops the second one"
+# TABLES.md: a sequence that changes the table between packets is the
+# only shape that proves the lookup reads live contents rather than a
+# snapshot taken at load. The first packet passes against an empty
+# table; the entry lands; the identical packet after it is dropped.
+source_fw: |
+  table badhosts {
+    kind = cidr4
+    max = 1000
+    source = "/var/lib/f/tables/badhosts.txt"
+    writable = true
+  }
+
+  @xdp(eth0)
+  drop if pkt.src_ip in badhosts
+  default allow
+
+sequence:
+  - name: table empty, the packet passes
+    builder: tcp(src_ip="203.0.113.7", dst_ip="10.0.0.1", dst_port=80)
+    expected: { bpf_action: allow }
+  - name: after table add 203.0.113.0/24, the same packet is dropped
+    table_add:
+      badhosts: ["203.0.113.0/24"]
+    builder: tcp(src_ip="203.0.113.7", dst_ip="10.0.0.1", dst_port=80)
+    expected: { bpf_action: drop }
+  - name: and stays dropped with nothing changed in between
+    builder: tcp(src_ip="203.0.113.7", dst_ip="10.0.0.1", dst_port=80)
+    expected: { bpf_action: drop }

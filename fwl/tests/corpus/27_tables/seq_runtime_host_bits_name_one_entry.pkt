@@ -1,0 +1,27 @@
+name: "an entry written with host bits and deleted without them is one entry"
+# fd and the kernel's trie both hold 203.0.113.77/24 and 203.0.113.0/24
+# as one node. Deleting the canonical spelling must remove what the
+# other spelling added, in both oracles.
+source_fw: |
+  table badhosts {
+    kind = cidr4
+    max = 1000
+    source = "/var/lib/f/tables/badhosts.txt"
+    writable = true
+  }
+
+  @xdp(eth0)
+  drop if pkt.src_ip in badhosts
+  default allow
+
+sequence:
+  - name: written as 203.0.113.77/24, covers the whole /24
+    table_add:
+      badhosts: ["203.0.113.77/24"]
+    builder: tcp(src_ip="203.0.113.5", dst_port=80)
+    expected: { bpf_action: drop }
+  - name: deleted as 203.0.113.0/24, gone
+    table_del:
+      badhosts: ["203.0.113.0/24"]
+    builder: tcp(src_ip="203.0.113.5", dst_port=80)
+    expected: { bpf_action: allow }
