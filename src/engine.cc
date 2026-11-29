@@ -10,7 +10,9 @@
 #include <arpa/inet.h>
 #include <net/if.h>
 #include <sys/socket.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <grp.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -33,11 +35,34 @@
 
 namespace f {
 
-auto WritePidFile(const char* path) -> bool {
-  std::ofstream f(path);
-  if (!f) return false;
-  f << getpid();
-  return f.good();
+auto AcquirePidLock(const char* path, int* holder) -> int {
+  if (holder) *holder = -1;
+  std::error_code ec;
+  const auto dir = std::filesystem::path(path).parent_path();
+  if (!dir.empty()) std::filesystem::create_directories(dir, ec);
+  // O_NOFOLLOW: refuse a planted symlink rather than write through it.
+  int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
+  if (fd < 0) return -1;
+  if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    if (holder) *holder = ReadPidFile(path);
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+auto StampPidLock(int lock_fd) -> bool {
+  if (lock_fd < 0) return false;
+  if (ftruncate(lock_fd, 0) != 0) return false;
+  const std::string pid = std::to_string(getpid()) + "\n";
+  return pwrite(lock_fd, pid.data(), pid.size(), 0) ==
+         static_cast<ssize_t>(pid.size());
+}
+
+auto ReleasePidLock(int lock_fd, const char* path) -> void {
+  if (lock_fd < 0) return;
+  unlink(path);
+  close(lock_fd);
 }
 
 auto ReadPidFile(const char* path) -> int {
@@ -45,10 +70,6 @@ auto ReadPidFile(const char* path) -> int {
   int pid = -1;
   f >> pid;
   return pid;
-}
-
-auto RemovePidFile(const char* path) -> void {
-  std::filesystem::remove(path);
 }
 
 auto IsProcessRunning(int pid) -> bool {

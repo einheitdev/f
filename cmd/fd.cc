@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -290,30 +291,30 @@ int main(int argc, char** argv) {
     return report->ok ? 0 : 1;
   }
 
-  int existing = f::ReadPidFile(f::kEnginePidPath);
-  if (f::IsProcessRunning(existing)) {
-    spdlog::error("Engine already running (pid {}).",
-                  existing);
+  int holder = -1;
+  int lock_fd = f::AcquirePidLock(f::kEnginePidPath, &holder);
+  if (lock_fd < 0) {
+    if (holder > 0) {
+      spdlog::error("Engine already running (pid {}).", holder);
+    } else {
+      spdlog::error("Cannot take the instance lock {}: {}.",
+                    f::kEnginePidPath, std::strerror(errno));
+    }
     return 1;
   }
 
   if (sub->get_name() == "start") {
     if (daemon(1, 1) != 0) {
       spdlog::error("daemon() failed.");
+      f::ReleasePidLock(lock_fd, f::kEnginePidPath);
       return 1;
     }
-    f::WritePidFile(f::kEnginePidPath);
-    chmod(f::kEnginePidPath, 0644);
-    int rc = RunEngine(socket_addr, pin_path, bundle_dir, cfg,
-                       resolved_config, log_level);
-    f::RemovePidFile(f::kEnginePidPath);
-    return rc;
   }
-
-  // "run" — foreground.
-  f::WritePidFile(f::kEnginePidPath);
+  // After daemon(3) when backgrounding: the lock is inherited across
+  // the fork, but the pid it records must be the child's.
+  f::StampPidLock(lock_fd);
   int rc = RunEngine(socket_addr, pin_path, bundle_dir, cfg,
                      resolved_config, log_level);
-  f::RemovePidFile(f::kEnginePidPath);
+  f::ReleasePidLock(lock_fd, f::kEnginePidPath);
   return rc;
 }

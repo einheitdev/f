@@ -142,13 +142,34 @@ struct Engine {
   uint64_t start_time_s = 0;
 };
 
-// PID file.
+// PID lock. Under /run/f, never /tmp: a root daemon writing a
+// predictable name in a world-writable directory follows whatever
+// symlink was planted there.
 inline constexpr const char* kEnginePidPath =
-    "/tmp/fd.pid";
+    "/run/f/fd.pid";
 
-auto WritePidFile(const char* path) -> bool;
+/// Take the single-instance lock: an exclusive flock(2) on `path`,
+/// creating the file and its directory if needed. Returns the open fd,
+/// which must stay open for the life of the process, or -1. On -1,
+/// `*holder` (if given) is the pid recorded by the process that holds
+/// it, or -1 when the file could not be opened at all.
+///
+/// The lock, not the pid in the file, is the truth. The kernel drops it
+/// when the holder dies, however it dies, so a SIGKILL or an OOM kill
+/// cannot leave a stale claim behind. Checking `kill(pid, 0)` instead
+/// fails in a container: the stale pid is 1, which is the new fd
+/// itself, and it refuses to start forever.
+auto AcquirePidLock(const char* path, int* holder) -> int;
+
+/// Record this process's pid in a held lock file. Call again after
+/// daemon(3): the lock survives the fork, but the pid changes.
+auto StampPidLock(int lock_fd) -> bool;
+
+/// Remove the file and drop the lock. Unlink first, so a successor
+/// cannot open the old inode in between and lock a file nobody sees.
+auto ReleasePidLock(int lock_fd, const char* path) -> void;
+
 auto ReadPidFile(const char* path) -> int;
-auto RemovePidFile(const char* path) -> void;
 auto IsProcessRunning(int pid) -> bool;
 
 /// Initialize the engine: load the staged bundle, attach XDP per zone,
