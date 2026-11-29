@@ -106,7 +106,13 @@ drop if pkt.src_ip in badhosts
 default allow
 ```
 
-The verbs are `table add`, `table del`, `table replace`, `table reload` and `table list`, served by `fd` over its control socket.
+```
+einheit-f table add badhosts 203.0.113.7 198.51.100.0/24
+einheit-f table del badhosts 203.0.113.7
+einheit-f table replace badhosts @/tmp/todays-list.txt
+einheit-f show table badhosts
+einheit-f show tables
+```
 
 An entry is a prefix or a bare address, which means one host. `table replace` makes the table hold exactly the list it is given, read from the command line or, with `@`, from a file of one prefix per line; it adds the new entries before it removes the old ones, so the table is never briefly empty. `table reload badhosts` re-reads the table's file now, which is what a feeder that writes the file does instead of reloading the whole policy — that one works on any table with a `source`, writable or not.
 

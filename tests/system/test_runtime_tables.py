@@ -173,9 +173,8 @@ class Fd:
 
 def cli_table(fd, *words):
   """Run `einheit-f table ...` against fd's socket; (rc, stdout)."""
-  env = dict(os.environ, F_SOCKET=fd.sock, EINHEIT_F_SOCKET=fd.sock)
-  r = sh(CLI, "--fd-socket", fd.sock, "--format", "json", "table",
-         *words, check=False, env=env)
+  r = sh(CLI, "--socket", fd.sock, "--format", "json", "table", *words,
+         check=False)
   return r.returncode, r.stdout + r.stderr
 
 

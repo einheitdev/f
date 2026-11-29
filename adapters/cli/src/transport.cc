@@ -114,6 +114,13 @@ enum : uint8_t {
   // Reload with a revert timer, and the confirmation that disarms it.
   kReloadProgConfirmed = 17,
   kConfirmProg = 18,
+  // Runtime tables (TABLES.md). fd is the one writer; this process
+  // only carries the request, as JSON, and reports fd's answer.
+  kTableAdd = 19,
+  kTableDel = 20,
+  kTableReplace = 21,
+  kTableList = 22,
+  kTableReload = 23,
 };
 }  // namespace fd_cmd
 
@@ -128,6 +135,55 @@ namespace proto = cli::protocol;
 namespace sc = ::f::sysconfig;
 namespace lease = ::f::lease;
 namespace policy = ::f::policy;
+
+}  // namespace
+
+auto TableRequestBody(const std::vector<std::string>& args,
+                      bool name_only)
+    -> std::expected<nlohmann::json, std::string> {
+  nlohmann::json body = {{"table", args.at(0)}};
+  nlohmann::json entries = nlohmann::json::array();
+  bool force = false;
+  for (size_t i = 1; i < args.size(); ++i) {
+    const auto& a = args[i];
+    if (a == "--force") {
+      force = true;
+      continue;
+    }
+    if (name_only) {
+      return std::unexpected(std::format(
+          "`table reload` takes a table name and --force, not '{}'", a));
+    }
+    if (a.size() > 1 && a[0] == '@') {
+      const std::string path = a.substr(1);
+      std::ifstream in(path);
+      if (!in) {
+        return std::unexpected(
+            std::format("cannot read '{}': {}", path,
+                        std::strerror(errno)));
+      }
+      // The feed format fd reads: one prefix per line, `#` comments,
+      // blank lines ignored.
+      std::string line;
+      while (std::getline(in, line)) {
+        if (auto hash = line.find('#'); hash != std::string::npos) {
+          line.erase(hash);
+        }
+        const auto b = line.find_first_not_of(" \t\r");
+        if (b == std::string::npos) continue;
+        const auto e = line.find_last_not_of(" \t\r");
+        entries.push_back(line.substr(b, e - b + 1));
+      }
+      continue;
+    }
+    entries.push_back(a);
+  }
+  if (!name_only) body["entries"] = entries;
+  if (force) body["force"] = true;
+  return body;
+}
+
+namespace {
 
 /// Unix seconds. The lease file and the journal are both stamped in
 /// wall-clock time, because a lease expiry is a wall-clock fact.
@@ -790,6 +846,21 @@ class FLocalTransport final
     if (req.command == "conntrack_set") {
       return HandleSetConntrack(req);
     }
+    if (req.command == "table_add") {
+      return HandleTableWrite(req, fd_cmd::kTableAdd);
+    }
+    if (req.command == "table_del") {
+      return HandleTableWrite(req, fd_cmd::kTableDel);
+    }
+    if (req.command == "table_replace") {
+      return HandleTableWrite(req, fd_cmd::kTableReplace);
+    }
+    if (req.command == "table_reload") {
+      return HandleTableWrite(req, fd_cmd::kTableReload);
+    }
+    if (req.command == "show_tables") {
+      return HandleShowTables(req);
+    }
     if (req.command == "dhcp_dns_set") {
       return HandleDhcpDnsSet(req);
     }
@@ -1342,6 +1413,63 @@ class FLocalTransport final
     if (auto err = RequireFd(req.id)) return *err;
     auto reply = AskFd(fd_cmd::kSetConntrack, key + ":" + secs);
     if (!reply.ok) return MakeErr(req.id, "fd_error", reply.error);
+    return MakeOk(req.id, reply.body);
+  }
+
+  /// `table add|del|replace|reload <name> [<entry>|@<file>|--force]...`
+  ///
+  /// The entries are carried, not interpreted: fd parses each one
+  /// against the table's declared kind, because only fd knows the kind
+  /// and two parsers of one format are two answers to one question.
+  /// What this side does is expand `@<file>` -- read here, as the
+  /// operator, so a feeder's list never has to be readable by root --
+  /// and turn the request into fd's JSON.
+  auto HandleTableWrite(const proto::Request& req, uint8_t cmd)
+      -> proto::Response {
+    const bool needs_entries =
+        cmd == fd_cmd::kTableAdd || cmd == fd_cmd::kTableDel;
+    const char* verb = cmd == fd_cmd::kTableAdd       ? "add"
+                       : cmd == fd_cmd::kTableDel     ? "del"
+                       : cmd == fd_cmd::kTableReplace ? "replace"
+                                                      : "reload";
+    if (req.args.empty()) {
+      return MakeErr(req.id, "missing_args",
+          std::format("Usage: table {} <table>{}", verb,
+                      cmd == fd_cmd::kTableReload ? " [--force]"
+                      : needs_entries ? " <entry>..."
+                                      : " [<entry>|@<file>]... [--force]"));
+    }
+    auto body = TableRequestBody(req.args, cmd == fd_cmd::kTableReload);
+    if (!body) {
+      return MakeErr(req.id, "bad_argument", body.error());
+    }
+    if (needs_entries && (*body)["entries"].empty()) {
+      return MakeErr(req.id, "missing_args",
+          std::format("table {} needs at least one entry", verb),
+          std::format("table {} {} 203.0.113.7 198.51.100.0/24", verb,
+                      req.args[0]));
+    }
+    if (auto err = RequireFd(req.id)) return *err;
+    auto reply = AskFd(cmd, body->dump());
+    if (!reply.ok) {
+      return MakeErr(req.id, "refused", reply.error);
+    }
+    return MakeOk(req.id, reply.body);
+  }
+
+  /// `show tables`, or `show table <name>` with its entries.
+  auto HandleShowTables(const proto::Request& req) -> proto::Response {
+    if (auto err = RequireFd(req.id)) return *err;
+    std::string payload;
+    if (!req.args.empty()) {
+      payload = json{{"table", req.args[0]}}.dump();
+    }
+    auto reply = AskFd(fd_cmd::kTableList, payload);
+    if (!reply.ok) {
+      return MakeErr(req.id, "fd_error", reply.error,
+                     "`show tables` lists the tables the running "
+                     "policy declares");
+    }
     return MakeOk(req.id, reply.body);
   }
 

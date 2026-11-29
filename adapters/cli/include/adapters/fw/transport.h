@@ -13,6 +13,9 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
+
+#include <nlohmann/json.hpp>
 
 #include "einheit/cli/error.h"
 #include "einheit/cli/transport/transport.h"
@@ -131,6 +134,17 @@ auto IsRefusal(const cli::protocol::Response& resp) -> bool;
 
 /// Construct a local transport that reads BPF maps in-process
 /// and forwards control commands to fd over raw ZMQ.
+/// The JSON fd's table verbs take, from `table <verb>` arguments.
+///
+/// `args[0]` is the table; every later argument is an entry, except
+/// `--force`, and `@<path>`, which is replaced by the prefixes in that
+/// file (one per line, `#` comments). With `name_only` (`table reload`)
+/// only the name and `--force` are accepted. Exposed so the expansion
+/// is testable without a daemon.
+auto TableRequestBody(const std::vector<std::string>& args,
+                      bool name_only)
+    -> std::expected<nlohmann::json, std::string>;
+
 auto NewFLocalTransport(const FLocalConfig& cfg)
     -> std::expected<
         std::unique_ptr<cli::transport::Transport>,
