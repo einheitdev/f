@@ -863,10 +863,16 @@ auto SetInterfaceZone(std::string_view document,
         zone));
   }
 
+  // In an externally addressed document the host names its ports, so
+  // a new one is declared by that name and nothing else. Seeding the
+  // MAC here would bring back the failure external addressing removes:
+  // a replacement instance has new MACs, and `show system` would call
+  // every port on it absent.
+  const bool by_name = before->addressing == Addressing::kExternal;
   auto lines = SplitLines(document);
   auto ifaces = FindTopLevelKey(lines, "interfaces");
   if (ifaces == std::string::npos) {
-    if (seed.mac.empty()) {
+    if (seed.mac.empty() && !by_name) {
       return std::unexpected(std::format(
           "the system configuration declares no interfaces and "
           "'{}' has no hardware address to pin a name to",
@@ -875,7 +881,9 @@ auto SetInterfaceZone(std::string_view document,
     if (!lines.empty() && !lines.back().empty()) lines.push_back("");
     lines.push_back("interfaces:");
     lines.push_back(std::format("  {}:", iface));
-    lines.push_back(std::format("    mac: \"{}\"", seed.mac));
+    if (!by_name) {
+      lines.push_back(std::format("    mac: \"{}\"", seed.mac));
+    }
     lines.push_back(std::format("    zone: {}", zone));
     lines.push_back("");
     return VerifyInterfaceZone(Join(lines), iface, zone);
@@ -884,7 +892,7 @@ auto SetInterfaceZone(std::string_view document,
   auto [begin, end] = BlockRange(lines, ifaces);
   auto entry = FindChildKey(lines, begin, end, iface);
   if (entry == std::string::npos) {
-    if (seed.mac.empty()) {
+    if (seed.mac.empty() && !by_name) {
       return std::unexpected(std::format(
           "interface '{}' is not declared and has no hardware "
           "address to pin a name to — declare it in the system "
@@ -899,11 +907,11 @@ auto SetInterfaceZone(std::string_view document,
     }
     const std::string pad(child_indent, ' ');
     const std::string pad2(child_indent * 2, ' ');
-    Lines block = {
-        std::format("{}{}:", pad, iface),
-        std::format("{}mac: \"{}\"", pad2, seed.mac),
-        std::format("{}zone: {}", pad2, zone),
-    };
+    Lines block = {std::format("{}{}:", pad, iface)};
+    if (!by_name) {
+      block.push_back(std::format("{}mac: \"{}\"", pad2, seed.mac));
+    }
+    block.push_back(std::format("{}zone: {}", pad2, zone));
     lines.insert(lines.begin() + static_cast<long>(end), block.begin(),
                  block.end());
     return VerifyInterfaceZone(Join(lines), iface, zone);

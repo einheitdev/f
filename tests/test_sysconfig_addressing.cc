@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "f/sysconfig/edit.h"
 #include "f/sysconfig/ipv6.h"
 #include "f/sysconfig/networkd.h"
 #include "f/sysconfig/observe.h"
@@ -546,6 +547,42 @@ TEST(AddressingPresence, AVirtioPortHasThePciPathUdevGivesIt) {
                                "net/eth0"),
             "pci-0000:01:00.0");
   EXPECT_EQ(DevicePathFromLink("../../devices/virtual/net/veth0"), "");
+}
+
+// -- the CLI's edits ---------------------------------------------------
+
+// `set interface zone` on a port the document has not seen pins it to
+// the MAC the kernel reports. In an external document the host's name
+// is the identity, and a MAC would only come back as "absent" on the
+// instance that replaces this one.
+TEST(AddressingEdit, AnExternalPortIsDeclaredByNameAlone) {
+  InterfaceSeed seed;
+  seed.mac = "52:54:00:aa:bb:01";
+  auto edited = SetInterfaceZone(
+      "addressing: external\nzones:\n  wan:\n", "ens5", "wan", seed);
+  ASSERT_TRUE(edited.has_value()) << edited.error();
+  EXPECT_EQ(edited->find("mac:"), std::string::npos) << *edited;
+  auto cfg = MustParse(*edited);
+  ASSERT_NE(cfg.FindInterface("ens5"), nullptr);
+  EXPECT_EQ(cfg.FindInterface("ens5")->zone, "wan");
+  EXPECT_FALSE(Validate(cfg).HasErrors());
+
+  // A second port, into an existing block, and with no MAC to seed.
+  auto again = SetInterfaceZone(*edited, "ens6", "wan", {});
+  ASSERT_TRUE(again.has_value()) << again.error();
+  EXPECT_EQ(again->find("mac:"), std::string::npos) << *again;
+  EXPECT_NE(MustParse(*again).FindInterface("ens6"), nullptr);
+}
+
+TEST(AddressingEdit, AnOwnedDocumentStillPinsTheMac) {
+  InterfaceSeed seed;
+  seed.mac = "52:54:00:aa:bb:01";
+  auto edited =
+      SetInterfaceZone("zones:\n  wan:\n", "ens5", "wan", seed);
+  ASSERT_TRUE(edited.has_value()) << edited.error();
+  EXPECT_NE(edited->find("mac: \"52:54:00:aa:bb:01\""),
+            std::string::npos)
+      << *edited;
 }
 
 }  // namespace
