@@ -190,6 +190,18 @@ auto KeyBlockRange(const Lines& lines, std::size_t key_line,
 
 /// Re-parse the edited document. An edit that does not parse, or that
 /// did not take, is refused rather than returned.
+/// Which key an address belongs under.
+///
+/// One verb for both families, the way `ip addr add` takes either:
+/// asking an operator to remember a second verb for the second
+/// protocol is asking them to remember which protocol they are in.
+/// A colon is the only thing that distinguishes them and no v4
+/// literal holds one.
+auto AddressKeyFor(const std::string& address) -> std::string {
+  return address.find(':') != std::string::npos ? "address6"
+                                                : "address";
+}
+
 auto Verify(const std::string& text, const std::string& iface,
             const std::string& address)
     -> std::expected<std::string, std::string> {
@@ -210,6 +222,8 @@ auto Verify(const std::string& text, const std::string& iface,
             ? i.mode == AddressMode::kDhcpClient
         : address.empty() || address == "none"
             ? i.mode == AddressMode::kUnconfigured
+        : AddressKeyFor(address) == "address6"
+            ? i.address6 == address
             : i.address == address;
     if (!ok) {
       return std::unexpected(
@@ -247,7 +261,8 @@ auto SetInterfaceAddress(std::string_view document,
     lines.push_back("interfaces:");
     lines.push_back(std::format("  {}:", iface));
     lines.push_back(std::format("    mac: \"{}\"", seed.mac));
-    lines.push_back(std::format("    address: {}", address));
+    lines.push_back(std::format("    {}: {}",
+                                AddressKeyFor(address), address));
     lines.push_back("");
     return Verify(Join(lines), iface, address);
   }
@@ -281,11 +296,11 @@ auto SetInterfaceAddress(std::string_view document,
   }
 
   auto [body_begin, body_end] = BlockRange(lines, entry);
-  auto addr_line =
-      FindChildKey(lines, body_begin, body_end, "address");
+  const std::string key = AddressKeyFor(address);
+  auto addr_line = FindChildKey(lines, body_begin, body_end, key);
   if (addr_line != std::string::npos) {
     const std::string pad(Indent(lines[addr_line]), ' ');
-    lines[addr_line] = std::format("{}address: {}", pad, address);
+    lines[addr_line] = std::format("{}{}: {}", pad, key, address);
   } else {
     std::size_t pad_n = Indent(lines[entry]) + 2;
     for (std::size_t i = body_begin; i < body_end; ++i) {
@@ -295,7 +310,7 @@ auto SetInterfaceAddress(std::string_view document,
     }
     const std::string pad(pad_n, ' ');
     lines.insert(lines.begin() + static_cast<long>(body_end),
-                 std::format("{}address: {}", pad, address));
+                 std::format("{}{}: {}", pad, key, address));
   }
   return Verify(Join(lines), iface, address);
 }
@@ -848,10 +863,16 @@ auto SetInterfaceZone(std::string_view document,
         zone));
   }
 
+  // In an externally addressed document the host names its ports, so
+  // a new one is declared by that name and nothing else. Seeding the
+  // MAC here would bring back the failure external addressing removes:
+  // a replacement instance has new MACs, and `show system` would call
+  // every port on it absent.
+  const bool by_name = before->addressing == Addressing::kExternal;
   auto lines = SplitLines(document);
   auto ifaces = FindTopLevelKey(lines, "interfaces");
   if (ifaces == std::string::npos) {
-    if (seed.mac.empty()) {
+    if (seed.mac.empty() && !by_name) {
       return std::unexpected(std::format(
           "the system configuration declares no interfaces and "
           "'{}' has no hardware address to pin a name to",
@@ -860,7 +881,9 @@ auto SetInterfaceZone(std::string_view document,
     if (!lines.empty() && !lines.back().empty()) lines.push_back("");
     lines.push_back("interfaces:");
     lines.push_back(std::format("  {}:", iface));
-    lines.push_back(std::format("    mac: \"{}\"", seed.mac));
+    if (!by_name) {
+      lines.push_back(std::format("    mac: \"{}\"", seed.mac));
+    }
     lines.push_back(std::format("    zone: {}", zone));
     lines.push_back("");
     return VerifyInterfaceZone(Join(lines), iface, zone);
@@ -869,7 +892,7 @@ auto SetInterfaceZone(std::string_view document,
   auto [begin, end] = BlockRange(lines, ifaces);
   auto entry = FindChildKey(lines, begin, end, iface);
   if (entry == std::string::npos) {
-    if (seed.mac.empty()) {
+    if (seed.mac.empty() && !by_name) {
       return std::unexpected(std::format(
           "interface '{}' is not declared and has no hardware "
           "address to pin a name to — declare it in the system "
@@ -884,11 +907,11 @@ auto SetInterfaceZone(std::string_view document,
     }
     const std::string pad(child_indent, ' ');
     const std::string pad2(child_indent * 2, ' ');
-    Lines block = {
-        std::format("{}{}:", pad, iface),
-        std::format("{}mac: \"{}\"", pad2, seed.mac),
-        std::format("{}zone: {}", pad2, zone),
-    };
+    Lines block = {std::format("{}{}:", pad, iface)};
+    if (!by_name) {
+      block.push_back(std::format("{}mac: \"{}\"", pad2, seed.mac));
+    }
+    block.push_back(std::format("{}zone: {}", pad2, zone));
     lines.insert(lines.begin() + static_cast<long>(end), block.begin(),
                  block.end());
     return VerifyInterfaceZone(Join(lines), iface, zone);
@@ -896,6 +919,206 @@ auto SetInterfaceZone(std::string_view document,
 
   SetEntryKey(&lines, entry, "zone", zone);
   return VerifyInterfaceZone(Join(lines), iface, zone);
+}
+
+namespace {
+
+/// The `- host: <h>` entry for `host` under `logging.remote:`.
+struct LogItem {
+  bool found = false;
+  std::size_t dash = 0;
+  std::size_t end = 0;
+};
+
+auto FindLogItem(const Lines& lines, const std::string& host)
+    -> LogItem {
+  LogItem out;
+  auto top = FindTopLevelKey(lines, "logging");
+  if (top == std::string::npos) return out;
+  auto [tb, te] = BlockRange(lines, top);
+  auto rem = FindChildKey(lines, tb, te, "remote");
+  if (rem == std::string::npos) return out;
+  auto [begin, end] = BlockRange(lines, rem);
+  std::size_t cur = std::string::npos;
+  bool matched = false;
+  for (std::size_t i = begin; i < end; ++i) {
+    if (IsBlankOrComment(lines[i])) continue;
+    const auto ind = Indent(lines[i]);
+    if (lines[i][ind] == '-') {
+      if (matched) {
+        out.found = true;
+        out.dash = cur;
+        out.end = i;
+        return out;
+      }
+      cur = i;
+      matched = false;
+    }
+    const auto pos = lines[i].find("host:");
+    if (pos != std::string::npos && cur != std::string::npos) {
+      auto rest = lines[i].substr(pos + 5);
+      while (!rest.empty() && rest.front() == ' ') rest.erase(0, 1);
+      while (!rest.empty() &&
+             (rest.back() == ' ' || rest.back() == '\r')) {
+        rest.pop_back();
+      }
+      if (rest == host) matched = true;
+    }
+  }
+  if (matched && cur != std::string::npos) {
+    out.found = true;
+    out.dash = cur;
+    out.end = end;
+  }
+  return out;
+}
+
+}  // namespace
+
+auto SetLogRemote(std::string_view document, const std::string& host,
+                  int port, const std::string& protocol)
+    -> std::expected<std::string, std::string> {
+  if (host.empty()) return std::unexpected("no host named");
+  if (port < 1 || port > 65535) {
+    return std::unexpected(
+        std::format("port {} is out of range", port));
+  }
+  if (protocol != "udp" && protocol != "tcp") {
+    return std::unexpected(std::format(
+        "protocol '{}' is not udp or tcp", protocol));
+  }
+  auto lines = SplitLines(document);
+  // Keyed on host, so re-stating a collector changes it rather than
+  // adding a second copy that would double every line.
+  auto existing = FindLogItem(lines, host);
+  if (existing.found) {
+    lines.erase(lines.begin() + static_cast<long>(existing.dash),
+                lines.begin() + static_cast<long>(existing.end));
+  }
+  Lines entry = {
+      std::format("    - host: {}", host),
+      std::format("      port: {}", port),
+      std::format("      protocol: {}", protocol),
+  };
+
+  auto top = FindTopLevelKey(lines, "logging");
+  if (top == std::string::npos) {
+    if (!lines.empty() && lines.back().empty()) lines.pop_back();
+    lines.push_back("logging:");
+    lines.push_back("  remote:");
+    for (auto& l : entry) lines.push_back(std::move(l));
+    lines.push_back("");
+    return Join(lines);
+  }
+  auto [tb, te] = BlockRange(lines, top);
+  auto rem = FindChildKey(lines, tb, te, "remote");
+  if (rem == std::string::npos) {
+    lines.insert(lines.begin() + static_cast<long>(te), "  remote:");
+    lines.insert(lines.begin() + static_cast<long>(te) + 1,
+                 entry.begin(), entry.end());
+    return Join(lines);
+  }
+  auto [rb, re] = BlockRange(lines, rem);
+  lines.insert(lines.begin() + static_cast<long>(re), entry.begin(),
+               entry.end());
+  return Join(lines);
+}
+
+auto ClearLogRemote(std::string_view document,
+                    const std::string& host)
+    -> std::expected<std::string, std::string> {
+  auto lines = SplitLines(document);
+  auto item = FindLogItem(lines, host);
+  if (!item.found) {
+    return std::unexpected(std::format(
+        "no log target '{}' is configured", host));
+  }
+  lines.erase(lines.begin() + static_cast<long>(item.dash),
+              lines.begin() + static_cast<long>(item.end));
+  // Take the empty scaffolding with the last collector. `logging:`
+  // with nothing under it says the box forwards somewhere, and it
+  // does not.
+  auto top = FindTopLevelKey(lines, "logging");
+  if (top != std::string::npos) {
+    auto [tb, te] = BlockRange(lines, top);
+    bool any = false;
+    for (std::size_t i = tb; i < te; ++i) {
+      if (IsBlankOrComment(lines[i])) continue;
+      const auto ind = Indent(lines[i]);
+      if (lines[i][ind] == '-') any = true;
+    }
+    if (!any) {
+      lines.erase(lines.begin() + static_cast<long>(top),
+                  lines.begin() + static_cast<long>(te));
+    }
+  }
+  return Join(lines);
+}
+
+auto SetVlan(std::string_view document, const std::string& iface,
+             const std::string& parent, int vid)
+    -> std::expected<std::string, std::string> {
+  if (iface.empty()) return std::unexpected("no interface named");
+  if (parent.empty()) return std::unexpected("no parent named");
+  if (vid < 1 || vid > 4094) {
+    return std::unexpected(std::format(
+        "vlan {} is out of range; 802.1Q IDs run 1..4094", vid));
+  }
+  auto before = Reparse(std::string(document));
+  if (!before) return std::unexpected(before.error());
+  // The parent has to exist first. Creating it here would mean
+  // inventing a port with no hardware identity, which is the one
+  // thing the interface model refuses to do.
+  const Interface* p = nullptr;
+  for (const auto& i : before->interfaces) {
+    if (i.name == parent) p = &i;
+  }
+  if (p == nullptr) {
+    return std::unexpected(std::format(
+        "'{}' is not a declared interface — declare the physical "
+        "port before hanging a VLAN off it", parent));
+  }
+  if (p->vlan != 0) {
+    return std::unexpected(std::format(
+        "'{}' is itself a VLAN; stacked tags are not supported",
+        parent));
+  }
+  for (const auto& i : before->interfaces) {
+    if (i.name != iface && i.parent == parent && i.vlan == vid) {
+      return std::unexpected(std::format(
+          "vlan {} on '{}' is already '{}'", vid, parent, i.name));
+    }
+  }
+
+  auto lines = SplitLines(document);
+  auto ifaces = FindTopLevelKey(lines, "interfaces");
+  if (ifaces == std::string::npos) {
+    return std::unexpected(
+        "the system configuration declares no interfaces");
+  }
+  auto [begin, end] = BlockRange(lines, ifaces);
+  auto entry = FindChildKey(lines, begin, end, iface);
+  if (entry == std::string::npos) {
+    std::size_t child_indent = 2;
+    for (std::size_t i = begin; i < end; ++i) {
+      if (IsBlankOrComment(lines[i])) continue;
+      child_indent = Indent(lines[i]);
+      break;
+    }
+    const std::string pad(child_indent, ' ');
+    const std::string pad2(child_indent * 2, ' ');
+    Lines block = {
+        std::format("{}{}:", pad, iface),
+        std::format("{}vlan: {}", pad2, vid),
+        std::format("{}parent: {}", pad2, parent),
+    };
+    lines.insert(lines.begin() + static_cast<long>(end), block.begin(),
+                 block.end());
+    return Join(lines);
+  }
+  SetEntryKey(&lines, entry, "vlan", std::to_string(vid));
+  SetEntryKey(&lines, entry, "parent", parent);
+  return Join(lines);
 }
 
 namespace {
@@ -1214,6 +1437,396 @@ auto SetDnsForwarder(std::string_view document,
   }
   return std::unexpected(
       "the edit did not take — nothing was changed");
+}
+
+auto SetDhcpDnsServers(std::string_view document,
+                       const std::string& zone,
+                       const std::vector<std::string>& servers)
+    -> std::expected<std::string, std::string> {
+  auto lines = SplitLines(document);
+  auto services = FindTopLevelKey(lines, "services");
+  if (services == std::string::npos) {
+    return std::unexpected(
+        "the system configuration declares no services");
+  }
+  auto [sbegin, send] = BlockRange(lines, services);
+  auto key = FindChildKey(lines, sbegin, send, "dhcp");
+  if (key == std::string::npos) {
+    return std::unexpected(
+        "no DHCP server is declared in the system configuration");
+  }
+  auto [kbegin, kend] =
+      KeyBlockRange(lines, key, Indent(lines[key]), send);
+  ServiceSequence seq{kbegin, kend, 4};
+  auto item = FindServiceItem(lines, seq, zone);
+  if (!item) {
+    return std::unexpected(std::format(
+        "no DHCP server is bound to zone '{}'; `set dhcp {} "
+        "<range>` first", zone, zone));
+  }
+
+  std::string list;
+  for (const auto& srv : servers) {
+    if (!list.empty()) list += ", ";
+    list += srv;
+  }
+  const std::string pad(item->dash_indent + 2, ' ');
+  auto dl = ItemKeyLine(lines, *item, "dns_servers");
+  if (servers.empty()) {
+    if (dl != std::string::npos) {
+      lines.erase(lines.begin() + static_cast<long>(dl));
+    }
+  } else if (dl != std::string::npos) {
+    lines[dl] = std::format("{}dns_servers: [{}]", pad, list);
+  } else {
+    lines.insert(lines.begin() + static_cast<long>(item->end),
+                 std::format("{}dns_servers: [{}]", pad, list));
+  }
+
+  auto out = Join(lines);
+  auto parsed = Reparse(out);
+  if (!parsed) return std::unexpected(parsed.error());
+  for (const auto& d : parsed->dhcp) {
+    if (d.bind.zone != zone) continue;
+    if (d.dns_servers == servers) return out;
+    return std::unexpected(
+        "the edit did not take — nothing was changed");
+  }
+  return std::unexpected(
+      "the edit did not take — nothing was changed");
+}
+
+auto SetHostname(std::string_view document, const std::string& name)
+    -> std::expected<std::string, std::string> {
+  if (name.empty()) {
+    return std::unexpected("a hostname cannot be empty");
+  }
+  auto lines = SplitLines(document);
+  auto existing = FindTopLevelKey(lines, "hostname");
+  if (existing != std::string::npos) {
+    lines[existing] = std::format("hostname: {}", name);
+  } else {
+    // First line, above the network. The box's identity reads before
+    // its wiring, and an operator opening the file should see what
+    // machine it belongs to before anything else.
+    lines.insert(lines.begin(), std::format("hostname: {}", name));
+    lines.insert(lines.begin() + 1, "");
+  }
+  auto out = Join(lines);
+  auto parsed = Reparse(out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (parsed->hostname != name) {
+    return std::unexpected(
+        "the edit did not take — nothing was changed");
+  }
+  return out;
+}
+
+namespace {
+
+/// Drop a top-level scalar key, and the blank line it left behind.
+auto DropTopLevelKey(std::string_view document, const char* key,
+                     const char* absent)
+    -> std::expected<std::string, std::string> {
+  auto lines = SplitLines(document);
+  auto at = FindTopLevelKey(lines, key);
+  if (at == std::string::npos) return std::unexpected(absent);
+  lines.erase(lines.begin() + static_cast<long>(at));
+  // A stanza removed from the top of the file leaves a leading blank
+  // line, and a config that grows one every time something is
+  // unmanaged reads as damaged.
+  if (at < lines.size() && lines[at].empty() &&
+      (at == 0 || lines[at - 1].empty())) {
+    lines.erase(lines.begin() + static_cast<long>(at));
+  }
+  return Join(lines);
+}
+
+}  // namespace
+
+auto ClearHostname(std::string_view document)
+    -> std::expected<std::string, std::string> {
+  auto out = DropTopLevelKey(document, "hostname",
+                             "the system configuration does not "
+                             "manage the hostname");
+  if (!out) return out;
+  auto parsed = Reparse(*out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (!parsed->hostname.empty()) {
+    return std::unexpected(
+        "the edit did not take — nothing was changed");
+  }
+  return out;
+}
+
+auto ClearTimezone(std::string_view document)
+    -> std::expected<std::string, std::string> {
+  auto out = DropTopLevelKey(document, "timezone",
+                             "the system configuration does not "
+                             "manage the timezone");
+  if (!out) return out;
+  auto parsed = Reparse(*out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (!parsed->timezone.empty()) {
+    return std::unexpected(
+        "the edit did not take — nothing was changed");
+  }
+  return out;
+}
+
+auto SetTimezone(std::string_view document, const std::string& tz)
+    -> std::expected<std::string, std::string> {
+  if (tz.empty()) {
+    return std::unexpected("a timezone cannot be empty");
+  }
+  auto lines = SplitLines(document);
+  auto existing = FindTopLevelKey(lines, "timezone");
+  if (existing != std::string::npos) {
+    lines[existing] = std::format("timezone: {}", tz);
+  } else {
+    // Under `hostname` when there is one, so identity reads together.
+    auto host = FindTopLevelKey(lines, "hostname");
+    const auto at = (host == std::string::npos) ? 0 : host + 1;
+    lines.insert(lines.begin() + static_cast<long>(at),
+                 std::format("timezone: {}", tz));
+    if (host == std::string::npos) {
+      lines.insert(lines.begin() + 1, "");
+    }
+  }
+  auto out = Join(lines);
+  auto parsed = Reparse(out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (parsed->timezone != tz) {
+    return std::unexpected(
+        "the edit did not take — nothing was changed");
+  }
+  return out;
+}
+
+namespace {
+
+/// The line index of the `- to: <dest>` entry for `dest` in the
+/// top-level `routes:` list, plus the half-open range of its body.
+/// `found` is false when the destination is not present.
+struct RouteItem {
+  bool found = false;
+  std::size_t dash = 0;
+  std::size_t end = 0;
+  std::size_t dash_indent = 0;
+};
+
+auto FindRouteItem(const Lines& lines, const std::string& dest)
+    -> RouteItem {
+  RouteItem out;
+  auto header = FindTopLevelKey(lines, "routes");
+  if (header == std::string::npos) return out;
+  auto [begin, end] = BlockRange(lines, header);
+  std::size_t cur_dash = std::string::npos;
+  std::size_t cur_indent = 0;
+  bool matched = false;
+  for (std::size_t i = begin; i < end; ++i) {
+    if (IsBlankOrComment(lines[i])) continue;
+    const auto ind = Indent(lines[i]);
+    const bool is_dash = lines[i][ind] == '-';
+    if (is_dash) {
+      if (matched) {
+        out.found = true;
+        out.dash = cur_dash;
+        out.end = i;
+        out.dash_indent = cur_indent;
+        return out;
+      }
+      cur_dash = i;
+      cur_indent = ind;
+      matched = false;
+    }
+    // `to:` may sit on the dash line itself (`- to: x`) or below it.
+    const auto pos = lines[i].find("to:");
+    if (pos != std::string::npos && cur_dash != std::string::npos) {
+      auto rest = lines[i].substr(pos + 3);
+      while (!rest.empty() && rest.front() == ' ') rest.erase(0, 1);
+      while (!rest.empty() &&
+             (rest.back() == ' ' || rest.back() == '\r')) {
+        rest.pop_back();
+      }
+      if (rest == dest) matched = true;
+    }
+  }
+  if (matched && cur_dash != std::string::npos) {
+    out.found = true;
+    out.dash = cur_dash;
+    out.end = end;
+    out.dash_indent = cur_indent;
+  }
+  return out;
+}
+
+}  // namespace
+
+auto SetRoute(std::string_view document, const std::string& dest,
+              const std::string& via, const std::string& iface,
+              int metric)
+    -> std::expected<std::string, std::string> {
+  auto lines = SplitLines(document);
+  // Replace rather than append when the destination is already
+  // there. Two entries for one prefix is a real configuration (a
+  // primary and a backup with different metrics) but it is not what
+  // `set route` means -- `set` is idempotent everywhere else on this
+  // box, and a second silent entry would leave the operator with a
+  // route they did not know they still had.
+  auto existing = FindRouteItem(lines, dest);
+  if (existing.found) {
+    lines.erase(lines.begin() + static_cast<long>(existing.dash),
+                lines.begin() + static_cast<long>(existing.end));
+  }
+
+  Lines entry;
+  entry.push_back(std::format("  - to: {}", dest));
+  entry.push_back(std::format("    via: {}", via));
+  if (!iface.empty()) {
+    entry.push_back(std::format("    interface: {}", iface));
+  }
+  if (metric != 0) {
+    entry.push_back(std::format("    metric: {}", metric));
+  }
+
+  auto header = FindTopLevelKey(lines, "routes");
+  if (header == std::string::npos) {
+    // No block yet. Append at the end rather than guess a position:
+    // the file's existing order is the operator's, not ours.
+    if (!lines.empty() && lines.back().empty()) lines.pop_back();
+    lines.push_back("routes:");
+    for (auto& l : entry) lines.push_back(std::move(l));
+    lines.push_back("");
+  } else {
+    auto [begin, end] = BlockRange(lines, header);
+    lines.insert(lines.begin() + static_cast<long>(end),
+                 entry.begin(), entry.end());
+  }
+  return Join(lines);
+}
+
+auto ClearRoute(std::string_view document, const std::string& dest)
+    -> std::expected<std::string, std::string> {
+  auto lines = SplitLines(document);
+  auto item = FindRouteItem(lines, dest);
+  if (!item.found) {
+    return std::unexpected(std::format(
+        "no route to {} is configured", dest));
+  }
+  lines.erase(lines.begin() + static_cast<long>(item.dash),
+              lines.begin() + static_cast<long>(item.end));
+  // Drop the block when it held only that one route, so removing the
+  // last route leaves no empty `routes:` key behind for the parser
+  // to read as a list of nothing.
+  auto header = FindTopLevelKey(lines, "routes");
+  if (header != std::string::npos) {
+    auto [begin, end] = BlockRange(lines, header);
+    bool any = false;
+    for (std::size_t i = begin; i < end; ++i) {
+      if (!IsBlankOrComment(lines[i])) any = true;
+    }
+    if (!any) {
+      lines.erase(lines.begin() + static_cast<long>(header),
+                  lines.begin() + static_cast<long>(end));
+    }
+  }
+  return Join(lines);
+}
+
+auto SetNtp(std::string_view document, const std::string& zone,
+            const std::vector<std::string>& upstreams, bool serve)
+    -> std::expected<std::string, std::string> {
+  auto model = RequireDeclaredZone(document, zone);
+  if (!model) return std::unexpected(model.error());
+
+  std::string list;
+  for (const auto& u : upstreams) {
+    if (!list.empty()) list += ", ";
+    list += u;
+  }
+  const std::string upstream_line = std::format("[{}]", list);
+  const std::string serve_line = serve ? "true" : "false";
+
+  auto lines = SplitLines(document);
+  auto opened = OpenServiceSequence(&lines, "ntp");
+  if (!opened) return std::unexpected(opened.error());
+  const auto& seq = *opened;
+  auto existing = FindServiceItem(lines, seq, zone);
+  if (existing) {
+    const std::string pad(existing->dash_indent + 2, ' ');
+    auto ul = ItemKeyLine(lines, *existing, "upstream");
+    if (ul != std::string::npos) {
+      lines[ul] = std::format("{}upstream: {}", pad, upstream_line);
+    } else {
+      lines.insert(lines.begin() + static_cast<long>(existing->end),
+                   std::format("{}upstream: {}", pad, upstream_line));
+    }
+    auto sl = ItemKeyLine(lines, *existing, "serve");
+    if (sl != std::string::npos) {
+      lines[sl] = std::format("{}serve: {}", pad, serve_line);
+    } else {
+      lines.insert(lines.begin() + static_cast<long>(existing->end),
+                   std::format("{}serve: {}", pad, serve_line));
+    }
+  } else {
+    const std::string pad(seq.item_indent, ' ');
+    Lines block = {std::format("{}- zone: {}", pad, zone)};
+    if (!upstreams.empty()) {
+      block.push_back(
+          std::format("{}  upstream: {}", pad, upstream_line));
+    }
+    block.push_back(std::format("{}  serve: {}", pad, serve_line));
+    lines.insert(lines.begin() + static_cast<long>(seq.end),
+                 block.begin(), block.end());
+  }
+
+  auto out = Join(lines);
+  auto parsed = Reparse(out);
+  if (!parsed) return std::unexpected(parsed.error());
+  for (const auto& n : parsed->ntp) {
+    if (n.bind.zone != zone) continue;
+    if (n.upstreams == upstreams && n.serve == serve) return out;
+    return std::unexpected(
+        "the edit did not take — nothing was changed");
+  }
+  return std::unexpected(
+      "the edit did not take — nothing was changed");
+}
+
+auto ClearNtp(std::string_view document, const std::string& zone)
+    -> std::expected<std::string, std::string> {
+  auto lines = SplitLines(document);
+  auto services = FindTopLevelKey(lines, "services");
+  if (services == std::string::npos) {
+    return std::unexpected(
+        "the system configuration declares no services");
+  }
+  auto [sbegin, send] = BlockRange(lines, services);
+  auto key = FindChildKey(lines, sbegin, send, "ntp");
+  if (key == std::string::npos) {
+    return std::unexpected(
+        "no time service is declared in the system configuration");
+  }
+  auto [kbegin, kend] =
+      KeyBlockRange(lines, key, Indent(lines[key]), send);
+  ServiceSequence s{kbegin, kend, 4};
+  auto item = FindServiceItem(lines, s, zone);
+  if (!item) {
+    return std::unexpected(
+        std::format("no time service is bound to zone '{}'", zone));
+  }
+  EraseServiceItem(&lines, "ntp", *item);
+  auto out = Join(lines);
+  auto parsed = Reparse(out);
+  if (!parsed) return std::unexpected(parsed.error());
+  for (const auto& n : parsed->ntp) {
+    if (n.bind.zone == zone) {
+      return std::unexpected(
+          "the edit did not take — nothing was changed");
+    }
+  }
+  return out;
 }
 
 auto ClearDnsForwarder(std::string_view document,

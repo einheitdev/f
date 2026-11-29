@@ -3,6 +3,8 @@
 
 #include "f/sysconfig/networkd.h"
 
+#include "f/sysconfig/net.h"
+
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
@@ -70,7 +72,80 @@ auto RenderLink(const Interface& iface) -> std::string {
 /// router advertisement, and whether it carries a v6 address of its
 /// own. Neither is inferred from the v4 address mode — an uplink that
 /// is a v4 DHCP client is exactly the port an office RA arrives on.
-auto RenderNetwork(const Interface& iface, Ipv6Stance stance)
+/// The .netdev unit that brings a VLAN subinterface into existence.
+///
+/// systemd needs three things for a tagged port: this file to create
+/// the device, a `VLAN=` line on the PARENT's .network to attach it,
+/// and the subinterface's own .network for addressing. Miss the
+/// middle one and the device is created and never enslaved, which
+/// presents as an interface that exists, holds its address, and
+/// carries nothing.
+auto RenderVlanNetdev(const Interface& iface) -> std::string {
+  std::ostringstream o;
+  o << kBanner;
+  o << std::format("# vlan {} on {}\n\n", iface.vlan, iface.parent);
+  o << "[NetDev]\n";
+  o << "Name=" << iface.name << "\n";
+  o << "Kind=vlan\n\n";
+  o << "[VLAN]\n";
+  o << "Id=" << iface.vlan << "\n";
+  return o.str();
+}
+
+/// The `VLAN=` lines a physical port needs to carry its tagged
+/// children.
+auto RenderVlanChildren(const SystemConfig& cfg,
+                        const std::string& parent) -> std::string {
+  std::ostringstream o;
+  for (const auto& i : cfg.interfaces) {
+    if (i.vlan == 0 || i.parent != parent) continue;
+    o << "VLAN=" << i.name << "\n";
+  }
+  return o.str();
+}
+
+/// The interface a route rides on: what it named, or the one whose
+/// own subnet contains the next hop.
+///
+/// The validator has already refused the cases this cannot answer --
+/// unreachable next hop, ambiguous next hop, v6 without an explicit
+/// interface -- so anything reaching here resolves or belongs
+/// nowhere and is dropped rather than rendered onto a guess.
+auto RouteInterface(const SystemConfig& cfg, const Route& r)
+    -> std::string {
+  if (!r.interface.empty()) return r.interface;
+  const auto hop = ParseIpv4(r.via);
+  if (!hop) return "";
+  for (const auto& i : cfg.interfaces) {
+    if (i.mode != AddressMode::kStatic) continue;
+    const auto pfx = ParseCidr4(i.address);
+    if (pfx && pfx->Contains(*hop)) return i.name;
+  }
+  return "";
+}
+
+auto RenderRoutes(const SystemConfig& cfg, const std::string& iface)
+    -> std::string {
+  std::ostringstream o;
+  for (const auto& r : cfg.routes) {
+    if (RouteInterface(cfg, r) != iface) continue;
+    o << "\n[Route]\n";
+    o << "Destination=" << r.to << "\n";
+    o << "Gateway=" << r.via << "\n";
+    // Only when the operator set one. Emitting Metric=0 would look
+    // like a choice and would pin every route to the same priority.
+    if (r.metric != 0) o << "Metric=" << r.metric << "\n";
+  }
+  return o.str();
+}
+
+/// @param extra_network Lines to place inside [Network], before the
+///   [Link] section closes it. `VLAN=` must land there: appended
+///   after the whole unit it would fall under [Link] and be ignored,
+///   which presents as a subinterface that exists and carries
+///   nothing.
+auto RenderNetwork(const Interface& iface, Ipv6Stance stance,
+                   const std::string& extra_network = "")
     -> std::string {
   std::ostringstream o;
   o << kBanner;
@@ -129,9 +204,28 @@ auto RenderNetwork(const Interface& iface, Ipv6Stance stance)
   }
 
   o << "ConfigureWithoutCarrier=yes\n";
+  o << extra_network;
+  if (iface.mode == AddressMode::kDhcpClient) {
+    // Stated rather than left to the systemd version's default. A
+    // cloud network's MTU (1460 on GCP, 9001 on parts of AWS) arrives
+    // as DHCP option 26 and nowhere else; ignoring it leaves the port
+    // at 1500, and every flow whose packets are larger than the path
+    // stalls after the handshake.
+    o << "\n[DHCPv4]\n";
+    o << "UseMTU=yes\n";
+  }
   o << "\n[Link]\n";
   o << "RequiredForOnline=no\n";
   return o.str();
+}
+
+/// The .network unit plus any static routes that ride on this port.
+auto RenderNetworkWithRoutes(const SystemConfig& cfg,
+                             const Interface& iface,
+                             Ipv6Stance stance) -> std::string {
+  return RenderNetwork(iface, stance,
+                       RenderVlanChildren(cfg, iface.name)) +
+         RenderRoutes(cfg, iface.name);
 }
 
 }  // namespace
@@ -142,14 +236,28 @@ auto PlanNetworkd(const SystemConfig& cfg,
   std::vector<NetworkdUnit> units;
   for (const auto& iface : cfg.interfaces) {
     if (iface.name.empty()) continue;
-    if (!iface.match.value.empty()) {
+    // Nothing at all, not even the "unconfigured" .network that an
+    // address-less f port gets. That file is not neutral: it matches
+    // the port by name ahead of netplan's `10-netplan-*`, and an empty
+    // [Network] section is an instruction to hold no address, take no
+    // RA and ignore the DHCP-supplied MTU.
+    if (iface.addressing == Addressing::kExternal) continue;
+    if (iface.vlan != 0) {
+      // A .netdev, never a .link: there is no hardware to match, and
+      // a .link naming a device udev will not see is the stale-unit
+      // failure this directory has produced before.
+      units.push_back(
+          {std::format("{}/10-f-{}.netdev", opts.dir, iface.name),
+           WrapWithDigest(RenderVlanNetdev(iface)), iface.name});
+    } else if (!iface.match.value.empty()) {
       units.push_back(
           {std::format("{}/10-f-{}.link", opts.dir, iface.name),
            WrapWithDigest(RenderLink(iface)), iface.name});
     }
     units.push_back(
         {std::format("{}/10-f-{}.network", opts.dir, iface.name),
-         WrapWithDigest(RenderNetwork(iface, cfg.StanceOf(iface))),
+         WrapWithDigest(RenderNetworkWithRoutes(
+             cfg, iface, cfg.StanceOf(iface))),
          iface.name});
   }
   return units;
@@ -272,6 +380,9 @@ auto ApplyNetworkd(const SystemConfig& cfg,
     if (planned.count(claim.path) != 0) continue;
     if (claim.mac.empty()) continue;
     for (const auto& iface : cfg.interfaces) {
+      // The host names an external port, through whatever `.link` it
+      // likes; f writes none for it, so there is nothing to clash.
+      if (iface.addressing == Addressing::kExternal) continue;
       if (iface.match.kind != MatchKind::kMac) continue;
       if (Lower(iface.match.value) != claim.mac) continue;
       if (claim.name == iface.name) continue;

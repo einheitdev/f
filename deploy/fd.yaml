@@ -17,12 +17,35 @@ pin_path: /sys/fs/bpf/f
 log_level: info
 
 # File watcher — recompiles and hot-reloads on source changes.
+# Unix group allowed to reach the control socket. Leave it unset and
+# the socket is owner-only (0600); name a group and it is 0660 with
+# that group.
+#
+# This is the ONLY access control on the firewall. There is no role
+# check behind the socket — whoever can open it can load a policy or
+# stop the daemon — so a name here is a grant of full control, not a
+# convenience. fd refuses to start if the group does not exist,
+# rather than fall back to something wider than was asked for.
+#
+# control_group: f-admin
+
+# How long an idle flow stays tracked and how often expired ones are
+# swept. Both are also settable at runtime with `set conntrack`,
+# which writes back here — the moment they matter is a table filling
+# up on a live box, not the next reboot.
+conntrack:
+  timeout: 300s
+  gc_interval: 30s
+
 watch:
   enabled: true
   interval: 5s
   source: /etc/f/rules.fw
-  compiled_dir: /usr/share/f/compiled
-  fwl: /usr/local/bin/fwl
+  # State, not part of the install: /var/lib/f survives a package
+  # upgrade and is a volume in a container. (/usr/share/f/compiled
+  # before 0.2; fd still boots from there for one release.)
+  compiled_dir: /var/lib/f/compiled
+  fwl: /usr/bin/fwl
 
 # What to do when the staged bundle will not load.
 #

@@ -113,7 +113,11 @@ auto ParseRuleTable(const json& program_entry, std::string_view zone)
   for (const auto& b : r.value("stage_boundaries", json::array())) {
     if (b.is_number_integer()) out.stage_boundaries.push_back(b);
   }
-  if (const auto& d = r["default"]; d.is_object()) {
+  // find(), not operator[]: on a const json a missing key is undefined
+  // behaviour (an assert in Debug, a wild read in Release), and a
+  // bundle from another compiler version need not carry "default".
+  if (auto it = r.find("default"); it != r.end() && it->is_object()) {
+    const auto& d = *it;
     out.default_action.known = true;
     out.default_action.action = d.value("action", std::string{});
     out.default_action.line = d.value("line", 0);

@@ -90,6 +90,11 @@ auto main(int argc, char** argv) -> int {
   std::string sysctl_dir = "/etc/sysctl.d";
   std::string lease_file = f::lease::kLeaseFilePath;
   std::string device_journal = f::lease::kJournalPath;
+  std::string policy_state_dir = "/var/lib/f/policy";
+  std::string editor_pref_path;
+  std::string fwl_path = "fwl";
+  std::string ui_users = "/etc/f/ui-users";
+  std::string ui_users_group = "www-data";
   bool locked = false;
 
   app.add_option("--color", color, "always|never|auto");
@@ -122,6 +127,19 @@ auto main(int argc, char** argv) -> int {
                  "dnsmasq's lease database");
   app.add_option("--device-journal", device_journal,
                  "Where device arrival history is recorded");
+  app.add_option("--policy-state-dir", policy_state_dir,
+                 "Durable state for the policy candidate: the "
+                 "configure edit lock and takeover stashes");
+  app.add_option("--ui-users", ui_users,
+                 "The web UI's account file (`set ui user`)");
+  app.add_option("--ui-users-group", ui_users_group,
+                 "Group einheit-f-ui runs as, given read access to "
+                 "that file; empty leaves the group alone");
+  app.add_option("--fwl", fwl_path,
+                 "The fwl compiler `commit` and validate-on-save run");
+  app.add_option("--editor-pref", editor_pref_path,
+                 "Per-user editor preference file (default "
+                 "~/.einheit/editor.yaml)");
   app.add_flag("--locked", locked,
                "Restricted mode — no shell escapes");
 
@@ -153,6 +171,11 @@ auto main(int argc, char** argv) -> int {
   tcfg.confd_socket = confd_socket;
   tcfg.lease_file = lease_file;
   tcfg.device_journal = device_journal;
+  tcfg.policy_state_dir = policy_state_dir;
+  tcfg.editor_pref_path = editor_pref_path;
+  tcfg.fwl_path = fwl_path;
+  tcfg.ui_users_path = ui_users;
+  tcfg.ui_users_group = ui_users_group;
   auto tx_result = adapters::fw::NewFLocalTransport(tcfg);
   if (!tx_result) {
     std::cerr << std::format("transport: {}\n",
@@ -188,11 +211,28 @@ auto main(int argc, char** argv) -> int {
   s.format = out_format;
   s.theme = cli::render::PickTheme(caps, false);
 
-  // On the appliance, every SSH session is admin.
-  s.caller.user = "operator";
-  s.caller.role = cli::RoleGate::AdminOnly;
+  // The caller's identity comes from the OS, and both fields come
+  // from the same place.
+  //
+  // This used to read `s.caller.role = AdminOnly;` with the comment
+  // "on the appliance, every SSH session is admin". It resolved the
+  // identity and then kept the hardcoded role, so every invocation
+  // of this binary was an admin one and the role gate in
+  // cli/src/engine.cc could never refuse anything. The premise was
+  // also false: the CLI is runnable by any local user, not only by
+  // whoever came in over SSH.
+  //
+  // On failure the role is the LOWEST one, not the highest. An
+  // identity that could not be established is not a reason to grant
+  // more.
+  s.caller.user = "unknown";
+  s.caller.role = cli::RoleGate::AnyAuthenticated;
   if (auto id = cli::auth::ResolveLocal(); id) {
     s.caller.user = id->user;
+    s.caller.role = id->role;
+  } else {
+    std::cerr << "warning: could not establish who you are; "
+                 "running with the lowest role\n";
   }
 
   s.tree = std::move(tree);
@@ -206,9 +246,9 @@ auto main(int argc, char** argv) -> int {
                                r.error().message);
       return 1;
     }
-    if (r->response &&
-        r->response->status ==
-            cli::protocol::ResponseStatus::Error) {
+    // Not only an Error envelope: a validation refusal comes back Ok
+    // with `"ok": false`, and a script must see that as a failure.
+    if (r->response && adapters::fw::IsRefusal(*r->response)) {
       return 1;
     }
     return 0;

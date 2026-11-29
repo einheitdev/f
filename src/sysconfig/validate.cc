@@ -3,6 +3,7 @@
 
 #include "f/sysconfig/validate.h"
 
+#include <algorithm>
 #include <format>
 #include <map>
 #include <optional>
@@ -20,6 +21,8 @@ class Validator {
   explicit Validator(const SystemConfig& cfg) : cfg_(cfg) {}
 
   auto Run() -> ValidationResult {
+    CheckHostname();
+    CheckTimezone();
     CheckZoneNames();
     CheckInterfaceNames();
     CheckHardwareIdentity();
@@ -31,12 +34,26 @@ class Validator {
     CheckDns();
     CheckNtp();
     CheckIpv6();
+    CheckRoutes();
+    CheckVlans();
+    CheckLogging();
+    CheckAddressing();
     return {std::move(diags_)};
   }
 
  private:
   const SystemConfig& cfg_;
   std::vector<Diagnostic> diags_;
+
+  static auto Join(const std::vector<std::string>& v)
+      -> std::string {
+    std::string out;
+    for (size_t i = 0; i < v.size(); ++i) {
+      if (i) out += ", ";
+      out += v[i];
+    }
+    return out;
+  }
 
   auto Err(const std::string& code, const Span& span,
            const std::string& msg, const std::string& hint = "")
@@ -48,6 +65,413 @@ class Validator {
             const std::string& msg, const std::string& hint = "")
       -> void {
     diags_.push_back({code, Severity::kWarning, msg, span, hint});
+  }
+
+  auto CheckHostname() -> void {
+    const auto& h = cfg_.hostname;
+    if (h.empty()) return;  // unmanaged; the image's name stands
+    // RFC 1123 host label: letters, digits and hyphens, not starting
+    // or ending with one, at most 63 octets. Checked here rather than
+    // left to `hostnamectl` because a name it rejects is a name the
+    // operator has to be told about at `check system`, not after a
+    // half-applied configuration.
+    if (h.size() > 63) {
+      Err("SC010", {}, std::format(
+          "hostname '{}' is {} characters; a host label may be at "
+          "most 63", h, h.size()));
+      return;
+    }
+    if (h.front() == '-' || h.back() == '-') {
+      Err("SC010", {}, std::format(
+          "hostname '{}' starts or ends with a hyphen", h));
+      return;
+    }
+    for (const char c : h) {
+      const bool ok = (c >= 'a' && c <= 'z') ||
+                      (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '-';
+      if (!ok) {
+        Err("SC010", {}, std::format(
+            "hostname '{}' contains '{}'; a host label may hold only "
+            "letters, digits and hyphens", h, c),
+            "a dotted name belongs in DNS, not in the box's own name");
+        return;
+      }
+    }
+  }
+
+  auto CheckTimezone() -> void {
+    const auto& tz = cfg_.timezone;
+    if (tz.empty()) return;  // unmanaged; the image's zone stands
+    // Shape only. Whether the zone exists is a property of the
+    // filesystem this validator must not touch -- it runs on a
+    // candidate document, sometimes on a different machine from the
+    // one that will apply it. The backend checks existence, where
+    // getting it wrong is recoverable.
+    if (tz == "UTC") return;
+    const auto slash = tz.find('/');
+    if (slash == std::string::npos || slash == 0 ||
+        slash + 1 >= tz.size()) {
+      Err("SC011", {}, std::format(
+          "timezone '{}' is not an IANA zone name", tz),
+          "IANA names look like Europe/Berlin or America/New_York; "
+          "UTC is the one bare name");
+      return;
+    }
+    for (const char c : tz) {
+      const bool ok = (c >= 'a' && c <= 'z') ||
+                      (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '/' ||
+                      c == '_' || c == '-' || c == '+';
+      if (!ok) {
+        Err("SC011", {}, std::format(
+            "timezone '{}' contains '{}', which no IANA zone name "
+            "holds", tz, c));
+        return;
+      }
+    }
+  }
+
+  /// Which interface can reach `via`, or empty if that is not
+  /// determinable. Only statically addressed ports can answer: a
+  /// DHCP port has no address at config time, so nothing can be
+  /// shown to contain the gateway.
+  auto InterfaceOwning(const std::string& via) const
+      -> std::vector<std::string> {
+    std::vector<std::string> out;
+    const auto hop = ParseIpv4(via);
+    if (!hop) return out;
+    for (const auto& i : cfg_.interfaces) {
+      if (i.mode != AddressMode::kStatic) continue;
+      const auto pfx = ParseCidr4(i.address);
+      if (pfx && pfx->Contains(*hop)) out.push_back(i.name);
+    }
+    return out;
+  }
+
+  /// The hint for a service that needs a subnet the model cannot
+  /// know, because every port in its zone is addressed by the host.
+  /// Empty when the zone has an f-addressed port, so the ordinary
+  /// hint stands.
+  auto ExternalOnlyHint(const std::string& zone) const -> std::string {
+    const auto members = cfg_.InterfacesInZone(zone);
+    if (members.empty()) return "";
+    for (const auto* i : members) {
+      if (i->addressing != Addressing::kExternal) return "";
+    }
+    return std::format(
+        "every interface in zone '{}' is externally addressed, so the "
+        "model does not know the subnet this would serve. Give the "
+        "serving port `addressing: f` and its address here, or run "
+        "the service from the host's own configuration",
+        zone);
+  }
+
+  /// `addressing: external` is a promise: for those ports f writes no
+  /// networkd unit and runs no networkctl, hostnamectl or
+  /// timedatectl. Anything in the document that only makes sense if
+  /// f did one of those things is a contradiction, and it is refused
+  /// rather than quietly dropped -- an address that is written down
+  /// and not applied is a configuration that lies about the box.
+  auto CheckAddressing() -> void {
+    std::map<std::string, const Interface*> by_name;
+    for (const auto& i : cfg_.interfaces) by_name[i.name] = &i;
+
+    for (const auto& i : cfg_.interfaces) {
+      if (i.addressing != Addressing::kExternal) {
+        // An f-owned VLAN is attached by a `VLAN=` line in its
+        // parent's .network, which f does not write for an external
+        // parent. The device would be created and never carry a
+        // frame.
+        if (i.vlan != 0 && !i.parent.empty()) {
+          auto it = by_name.find(i.parent);
+          if (it != by_name.end() &&
+              it->second->addressing == Addressing::kExternal) {
+            Err("SC085", i.span, std::format(
+                "VLAN subinterface '{}' is addressed by f but rides "
+                "on '{}', whose addressing is external",
+                i.name, i.parent),
+                "f attaches a VLAN through its parent's networkd "
+                "unit, and writes none for an external port. Create "
+                "the VLAN in the host's configuration and give it "
+                "`addressing: external` too, or let f own the "
+                "parent");
+          }
+        }
+        continue;
+      }
+      std::vector<std::string> set;
+      if (i.mode == AddressMode::kDhcpClient) {
+        set.push_back("address: dhcp");
+      } else if (i.mode == AddressMode::kStatic) {
+        set.push_back("address: " + i.address);
+      }
+      if (!i.address6.empty()) set.push_back("address6: " + i.address6);
+      if (!i.gateway.empty()) set.push_back("gateway: " + i.gateway);
+      if (i.vlan != 0) set.push_back(std::format("vlan: {}", i.vlan));
+      if (!i.parent.empty()) set.push_back("parent: " + i.parent);
+      if (!set.empty()) {
+        Err("SC081", i.span, std::format(
+            "interface '{}' sets {}, but its addressing is external: "
+            "the host's network configuration owns it, and f writes "
+            "nothing for it",
+            i.name, Join(set)),
+            "remove the key and configure it where the host's network "
+            "is configured (netplan, cloud-init, NetworkManager), or "
+            "give this interface `addressing: f` to have f own it");
+      }
+    }
+
+    for (const auto& r : cfg_.routes) {
+      if (r.interface.empty()) continue;
+      auto it = by_name.find(r.interface);
+      if (it == by_name.end()) continue;
+      if (it->second->addressing != Addressing::kExternal) continue;
+      Err("SC082", r.span, std::format(
+          "route to {} rides on '{}', whose addressing is external",
+          r.to, r.interface),
+          "f renders routes into the networkd unit it writes for a "
+          "port, and writes none for this one. Add the route to the "
+          "host's network configuration");
+    }
+
+    if (cfg_.addressing == Addressing::kExternal) {
+      if (!cfg_.hostname.empty()) {
+        Err("SC083", {}, std::format(
+            "hostname '{}' is set, but addressing is external, so the "
+            "host's name is the host's", cfg_.hostname),
+            "remove `hostname:` and set it where the host is "
+            "provisioned (cloud-init `hostname:`, or hostnamectl)");
+      }
+      if (!cfg_.timezone.empty()) {
+        Err("SC083", {}, std::format(
+            "timezone '{}' is set, but addressing is external, so the "
+            "host's timezone is the host's", cfg_.timezone),
+            "remove `timezone:` and set it where the host is "
+            "provisioned (cloud-init `timezone:`, or timedatectl)");
+      }
+    }
+
+    // `ra` makes the box a v6 router: it needs a v6 address of its
+    // own on the zone, and it turns on net.ipv6.conf.all.forwarding,
+    // which the kernel copies to every interface -- and a port with
+    // forwarding on ignores router advertisements. On a host whose v6
+    // comes from an RA, that is the host's v6 gone.
+    if (cfg_.AnyExternal()) {
+      for (const auto& z : cfg_.zones) {
+        if (z.ipv6 != Ipv6Stance::kRouterAdvertise) continue;
+        Err("SC084", z.span, std::format(
+            "zone '{}' asks for ipv6: ra, but {} externally "
+            "addressed", z.name,
+            Join(cfg_.ExternalInterfaceNames()) +
+                (cfg_.ExternalInterfaceNames().size() == 1 ? " is"
+                                                           : " are")),
+            "being the v6 router turns on IPv6 forwarding for the "
+            "whole host, and the kernel then ignores the router "
+            "advertisements those ports take their addresses from. "
+            "Use `ipv6: off`, or let f own every port");
+      }
+    }
+  }
+
+  auto CheckLogging() -> void {
+    std::set<std::pair<std::string, int>> seen;
+    for (const auto& t : cfg_.log_targets) {
+      if (t.host.empty()) {
+        Err("SC070", t.span, "a log target must name a host",
+            "host: <address of the collector>");
+        continue;
+      }
+      if (t.protocol != "udp" && t.protocol != "tcp") {
+        Err("SC070", t.span, std::format(
+            "log target '{}': protocol '{}' is not udp or tcp",
+            t.host, t.protocol));
+      }
+      if (t.port < 1 || t.port > 65535) {
+        Err("SC070", t.span, std::format(
+            "log target '{}': port {} is out of range", t.host,
+            t.port));
+      }
+      if (!seen.insert({t.host, t.port}).second) {
+        // Two identical targets means every line is sent twice, and
+        // the duplicate is invisible from this end.
+        Err("SC071", t.span, std::format(
+            "log target {}:{} is listed twice", t.host, t.port));
+      }
+    }
+
+    // UDP loses lines silently, which is the wrong default for the
+    // evidence trail of a security appliance -- but it is what every
+    // collector accepts, so it is a warning and not a refusal.
+    for (const auto& t : cfg_.log_targets) {
+      if (t.protocol == "udp") {
+        Warn("SC072", t.span, std::format(
+            "log target {}:{} uses UDP, which drops lines without "
+            "saying so", t.host, t.port),
+            "use `protocol tcp` where losing log lines silently is "
+            "not acceptable");
+      }
+    }
+  }
+
+  auto CheckVlans() -> void {
+    std::map<std::string, const Interface*> by_name;
+    for (const auto& i : cfg_.interfaces) by_name[i.name] = &i;
+    std::set<std::pair<std::string, int>> seen;
+
+    for (const auto& i : cfg_.interfaces) {
+      if (i.vlan == 0) {
+        if (!i.parent.empty()) {
+          Err("SC060", i.span, std::format(
+              "interface '{}' names a parent but no vlan", i.name),
+              "`parent:` is only meaningful on a VLAN "
+              "subinterface; add `vlan: <id>` or drop it");
+        }
+        continue;
+      }
+      if (i.vlan < 1 || i.vlan > 4094) {
+        Err("SC060", i.span, std::format(
+            "interface '{}': vlan {} is out of range", i.name,
+            i.vlan),
+            "802.1Q IDs run 1..4094; 0 means untagged and 4095 is "
+            "reserved");
+      }
+      if (!i.match.value.empty()) {
+        Err("SC061", i.span, std::format(
+            "VLAN subinterface '{}' has its own mac/path", i.name),
+            "a subinterface has no hardware of its own — pin the "
+            "parent instead");
+      }
+      if (i.parent.empty()) {
+        Err("SC061", i.span, std::format(
+            "VLAN subinterface '{}' names no parent", i.name),
+            "parent: <the physical port carrying the trunk>");
+        continue;
+      }
+      auto it = by_name.find(i.parent);
+      if (it == by_name.end()) {
+        Err("SC061", i.span, std::format(
+            "VLAN subinterface '{}' rides on '{}', which is not an "
+            "interface", i.name, i.parent));
+        continue;
+      }
+      if (it->second->vlan != 0) {
+        // Refused rather than silently produced: systemd will make
+        // the device, and a stacked tag nobody meant is the sort of
+        // thing found by wondering why a subnet is unreachable.
+        Err("SC061", i.span, std::format(
+            "VLAN subinterface '{}' rides on '{}', which is itself a "
+            "VLAN", i.name, i.parent),
+            "stacked tags (QinQ) are not supported; ride on the "
+            "physical port");
+        continue;
+      }
+      if (!seen.insert({i.parent, i.vlan}).second) {
+        Err("SC061", i.span, std::format(
+            "vlan {} is defined twice on '{}'", i.vlan, i.parent));
+      }
+
+      // The one that matters, and the reason this check exists at
+      // all. Zone membership is what the firewall attaches to, and
+      // native XDP runs on the physical device BEFORE the kernel
+      // demuxes the tag -- so a program attached to a VLAN device
+      // never sees a packet. The subinterface is still the right
+      // place for addresses and for services; it is the wrong place
+      // for a policy, and nothing else would have said so.
+      if (!i.zone.empty()) {
+        Warn("SC062", i.span, std::format(
+            "VLAN subinterface '{}' is in zone '{}'. Services bound "
+            "to that zone work, but the firewall cannot filter here: "
+            "native XDP runs on '{}' before the kernel strips the "
+            "tag, so a policy attached to '{}' sees nothing",
+            i.name, i.zone, i.parent, i.name),
+            std::format(
+                "put '{}' in the zone the policy attaches to and "
+                "match `pkt.vlan_id == {}` in the rules",
+                i.parent, i.vlan));
+      }
+    }
+  }
+
+  auto CheckRoutes() -> void {
+    for (const auto& r : cfg_.routes) {
+      if (r.to.empty()) {
+        Err("SC050", r.span, "a route must have a destination",
+            "to: 10.8.0.0/16");
+        continue;
+      }
+      const bool v6_dst = r.to.find(':') != std::string::npos;
+      if (v6_dst) {
+        if (!ParseCidr6(r.to)) {
+          Err("SC050", r.span, std::format(
+              "route destination '{}' is not an IPv6 prefix", r.to));
+          continue;
+        }
+      } else if (!ParseCidr4(r.to)) {
+        Err("SC050", r.span, std::format(
+            "route destination '{}' is not a CIDR prefix", r.to),
+            "a prefix, not a bare address: 10.8.0.0/16, not 10.8.0.0");
+        continue;
+      }
+      if (r.via.empty()) {
+        Err("SC051", r.span, std::format(
+            "route to {} has no next hop", r.to),
+            "via: <address of the router that reaches it>");
+        continue;
+      }
+      const bool v6_hop = r.via.find(':') != std::string::npos;
+      if (v6_hop != v6_dst) {
+        // Worth its own error rather than falling through to
+        // "unreachable": mixing families is a typo with a confusing
+        // downstream symptom, and the kernel would simply refuse.
+        Err("SC052", r.span, std::format(
+            "route to {} goes via {}, which is a different address "
+            "family", r.to, r.via));
+        continue;
+      }
+      if (!v6_hop && !ParseIpv4(r.via)) {
+        Err("SC051", r.span, std::format(
+            "route next hop '{}' is not an address", r.via));
+        continue;
+      }
+
+      if (!r.interface.empty()) {
+        const bool known = std::any_of(
+            cfg_.interfaces.begin(), cfg_.interfaces.end(),
+            [&](const Interface& i) { return i.name == r.interface; });
+        if (!known) {
+          Err("SC053", r.span, std::format(
+              "route to {} names interface '{}', which does not "
+              "exist", r.to, r.interface));
+        }
+        continue;
+      }
+
+      // No interface named, so it has to be derived. v6 has no
+      // Contains() here, so a v6 route must say which port it uses
+      // rather than be guessed at.
+      if (v6_dst) {
+        Err("SC053", r.span, std::format(
+            "IPv6 route to {} must name its interface", r.to),
+            "interface: <port that reaches the next hop>");
+        continue;
+      }
+      const auto owners = InterfaceOwning(r.via);
+      if (owners.empty()) {
+        Err("SC054", r.span, std::format(
+            "nothing on this box can reach next hop {} for the "
+            "route to {}", r.via, r.to),
+            "give an interface a static address in that subnet, or "
+            "name the interface explicitly (required for a DHCP "
+            "port, which has no address until it is up)");
+      } else if (owners.size() > 1) {
+        Err("SC053", r.span, std::format(
+            "next hop {} is reachable on {} interfaces ({}), so the "
+            "route to {} is ambiguous", r.via, owners.size(),
+            Join(owners), r.to),
+            "name the interface this route should use");
+      }
+    }
   }
 
   auto CheckZoneNames() -> void {
@@ -81,6 +505,17 @@ class Validator {
   auto CheckHardwareIdentity() -> void {
     std::map<std::string, std::string> owner;
     for (const auto& i : cfg_.interfaces) {
+      // A VLAN subinterface has no hardware of its own; it inherits
+      // its parent's, and the parent is the one that must be pinned.
+      if (i.vlan != 0) continue;
+      // An externally addressed port is named by the host, so the key
+      // IS the identity: there is no rename to pin. `mac:`/`path:`
+      // may still be given, and then `show system` checks that the
+      // port under that name carries it.
+      if (i.match.value.empty() &&
+          i.addressing == Addressing::kExternal) {
+        continue;
+      }
       if (i.match.value.empty()) {
         Err("SC004", i.span,
             std::format(
@@ -292,9 +727,11 @@ class Validator {
             std::format("ntp server on zone '{}' has no statically "
                         "addressed interface to answer from",
                         zone),
-            "give one interface in the zone a static address — a "
-            "server with no address to bind is a service that "
-            "silently does nothing");
+            ExternalOnlyHint(zone).empty()
+                ? "give one interface in the zone a static address — "
+                  "a server with no address to bind is a service "
+                  "that silently does nothing"
+                : ExternalOnlyHint(zone));
       }
     }
     // Not an error: a box with no upstream is a legitimate,
@@ -361,8 +798,10 @@ class Validator {
                         "statically addressed interface to serve "
                         "from",
                         zone),
-            "give one interface in the zone a static address, e.g. "
-            "10.10.0.1/24");
+            ExternalOnlyHint(zone).empty()
+                ? "give one interface in the zone a static address, "
+                  "e.g. 10.10.0.1/24"
+                : ExternalOnlyHint(zone));
         continue;
       }
 

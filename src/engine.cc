@@ -1,13 +1,19 @@
 /// @file engine.cc
 /// @brief BPF engine: load, attach, pin, ZMQ control loop.
 
+#include "f/config.h"
+#include "f/version.h"
+#include "f/watcher.h"
 #include "f/engine.h"
 #include "f/reload.h"
 
 #include <arpa/inet.h>
 #include <net/if.h>
 #include <sys/socket.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <grp.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -29,11 +35,34 @@
 
 namespace f {
 
-auto WritePidFile(const char* path) -> bool {
-  std::ofstream f(path);
-  if (!f) return false;
-  f << getpid();
-  return f.good();
+auto AcquirePidLock(const char* path, int* holder) -> int {
+  if (holder) *holder = -1;
+  std::error_code ec;
+  const auto dir = std::filesystem::path(path).parent_path();
+  if (!dir.empty()) std::filesystem::create_directories(dir, ec);
+  // O_NOFOLLOW: refuse a planted symlink rather than write through it.
+  int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
+  if (fd < 0) return -1;
+  if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    if (holder) *holder = ReadPidFile(path);
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+auto StampPidLock(int lock_fd) -> bool {
+  if (lock_fd < 0) return false;
+  if (ftruncate(lock_fd, 0) != 0) return false;
+  const std::string pid = std::to_string(getpid()) + "\n";
+  return pwrite(lock_fd, pid.data(), pid.size(), 0) ==
+         static_cast<ssize_t>(pid.size());
+}
+
+auto ReleasePidLock(int lock_fd, const char* path) -> void {
+  if (lock_fd < 0) return;
+  unlink(path);
+  close(lock_fd);
 }
 
 auto ReadPidFile(const char* path) -> int {
@@ -41,10 +70,6 @@ auto ReadPidFile(const char* path) -> int {
   int pid = -1;
   f >> pid;
   return pid;
-}
-
-auto RemovePidFile(const char* path) -> void {
-  std::filesystem::remove(path);
 }
 
 auto IsProcessRunning(int pid) -> bool {
@@ -177,6 +202,183 @@ auto HandleRequest(Engine& e, const std::string& req_str)
     case Cmd::kGetStatus: {
       return GetFullState(e).dump();
     }
+    case Cmd::kSetLogLevel: {
+      const std::string level = req_str.substr(1);
+      if (!ApplyLogLevel(level)) {
+        return std::format(
+            R"({{"error":"'{}' is not a level; use trace, debug, )"
+            R"(info, warn or error"}})", level);
+      }
+      e.log_level = level;
+      spdlog::info("log level is now '{}'", level);
+      if (e.config_path.empty()) {
+        // Started with no config file, so there is nowhere for this
+        // to survive to. Said plainly: a level that silently will not
+        // outlive the process is the opposite of why it was raised.
+        return std::format(
+            R"({{"ok":true,"level":"{}","persisted":false,)"
+            R"("note":"no config file to persist to; this lasts )"
+            R"(until fd restarts"}})", level);
+      }
+      if (auto err = PersistLogLevel(e.config_path, level)) {
+        return std::format(
+            R"({{"ok":true,"level":"{}","persisted":false,)"
+            R"("note":"applied, but {} — it will revert on restart"}})",
+            level, *err);
+      }
+      return std::format(
+          R"({{"ok":true,"level":"{}","persisted":true}})", level);
+    }
+    case Cmd::kSetAutoreload: {
+      const std::string arg = req_str.substr(1);
+      const bool running = e.watcher.running.load();
+
+      if (arg.rfind("interval:", 0) == 0) {
+        const std::string secs = arg.substr(9);
+        long v = 0;
+        try {
+          v = std::stol(secs);
+        } catch (...) {
+          v = 0;
+        }
+        // An interval of zero is a busy loop on the filesystem and
+        // an interval of an hour is indistinguishable from off.
+        if (v < 1 || v > 3600) {
+          return std::format(
+              R"({{"error":"interval must be 1-3600 seconds, got )"
+              R"('{}'"}})", secs);
+        }
+        // Stop before writing `interval` and start after. Not
+        // cosmetic: the polling thread reads `w.interval` every
+        // iteration and it is a plain value, so writing it under a
+        // live thread is a data race. Stopping also means the new
+        // interval takes effect now rather than after one more
+        // sleep at the old one.
+        if (running) WatcherStop(e.watcher);
+        e.watcher.interval = std::chrono::seconds{v};
+        if (running) WatcherStart(e.watcher);
+        auto err = e.config_path.empty()
+                       ? std::optional<std::string>{"no config file"}
+                       : PersistBlockKey(e.config_path, "watch", "interval",
+                                         std::format("{}s", v));
+        spdlog::info("autoreload interval is now {}s", v);
+        json out{{"ok", true},
+                 {"interval_s", v},
+                 {"enabled", running},
+                 {"persisted", !err.has_value()}};
+        if (err) {
+          out["note"] =
+              std::format("applied, but {} — it will revert on "
+                          "restart", *err);
+        }
+        return out.dump();
+      }
+
+      if (arg != "on" && arg != "off") {
+        return std::format(
+            R"({{"error":"expected on, off or interval:<seconds>, )"
+            R"(got '{}'"}})", arg);
+      }
+      const bool want = arg == "on";
+
+      // Refuse rather than start a watcher with nothing to watch.
+      // A thread polling the empty string would report "autoreload
+      // on" in `show status` and never reload anything.
+      if (want && e.watcher.source_path.empty()) {
+        return std::string(
+            R"({"error":"no watch source is configured; set )"
+            R"(watch.source in the config file first"})");
+      }
+
+      if (want != running) {
+        if (want) {
+          // Re-baseline before starting. A box booted with
+          // watch.enabled false never ran WatcherInit, so its
+          // fingerprint is 0 and the first poll would read the
+          // unchanged file as changed and reload a policy nobody
+          // touched. Turning autoreload on must not itself be a
+          // reload. Re-running it when the watcher *was* configured
+          // is harmless and keeps the two paths identical.
+          auto init = WatcherInit(e.watcher, e.watcher.source_path,
+                                  e.watcher.compiled_dir,
+                                  e.watcher.interval);
+          if (!init) {
+            return json({{"error", init.error().message}}).dump();
+          }
+          WatcherStart(e.watcher);
+        } else {
+          WatcherStop(e.watcher);
+        }
+        spdlog::info("autoreload is now {}", want ? "on" : "off");
+      }
+
+      auto err = e.config_path.empty()
+                     ? std::optional<std::string>{"no config file"}
+                     : PersistBlockKey(e.config_path, "watch", "enabled",
+                                       want ? "true" : "false");
+      json out{{"ok", true},
+               {"enabled", want},
+               {"changed", want != running},
+               {"interval_s",
+                static_cast<int64_t>(e.watcher.interval.count())},
+               {"source", e.watcher.source_path},
+               {"persisted", !err.has_value()}};
+      if (err) {
+        out["note"] = std::format(
+            "applied, but {} — it will revert on restart", *err);
+      }
+      return out.dump();
+    }
+    case Cmd::kSetConntrack: {
+      const std::string arg = req_str.substr(1);
+      const auto colon = arg.find(':');
+      if (colon == std::string::npos) {
+        return std::string(
+            R"({"error":"expected timeout:<s> or gc_interval:<s>"})");
+      }
+      const std::string key = arg.substr(0, colon);
+      const std::string raw = arg.substr(colon + 1);
+      if (key != "timeout" && key != "gc_interval") {
+        return std::format(
+            R"({{"error":"'{}' is not timeout or gc_interval"}})",
+            key);
+      }
+      long v = 0;
+      try {
+        v = std::stol(raw);
+      } catch (...) {
+        v = 0;
+      }
+      // A zero timeout expires every flow the moment it is created,
+      // which reads as "the firewall dropped all my replies"; a zero
+      // sweep never reclaims anything. Neither is a setting, so
+      // neither is reachable. The upper bound is a day.
+      if (v < 1 || v > 86400) {
+        return std::format(
+            R"({{"error":"{} must be 1-86400 seconds, got '{}'"}})",
+            key, raw);
+      }
+      if (key == "timeout") {
+        e.conntrack.timeout_s = static_cast<uint32_t>(v);
+      } else {
+        e.conntrack.gc_interval_s = static_cast<uint32_t>(v);
+      }
+      spdlog::info("conntrack {} is now {}s", key, v);
+      auto err = e.config_path.empty()
+                     ? std::optional<std::string>{"no config file"}
+                     : PersistBlockKey(e.config_path, "conntrack",
+                                       key, std::format("{}s", v));
+      json out{{"ok", true},
+               {"timeout_s", e.conntrack.timeout_s},
+               {"gc_interval_s", e.conntrack.gc_interval_s},
+               {"enabled", e.conntrack.enabled},
+               {"persisted", !err.has_value()}};
+      if (err) {
+        out["note"] = std::format(
+            "applied, but {} — it will revert on restart", *err);
+      }
+      return out.dump();
+    }
     case Cmd::kStop: {
       spdlog::info("Received stop command.");
       e.state.store(EngineState::kStopping,
@@ -197,6 +399,83 @@ auto HandleRequest(Engine& e, const std::string& req_str)
           {"version", r->version},
           {"program_updated", r->program_updated},
       }).dump();
+    }
+    case Cmd::kReloadProgConfirmed: {
+      const std::string arg = req_str.substr(1);
+      long minutes = 0;
+      try {
+        minutes = std::stol(arg);
+      } catch (...) {
+        minutes = 0;
+      }
+      // A window under a minute cannot be confirmed by a human and a
+      // window over a day is not a safety net, it is a forgotten
+      // timer.
+      if (minutes < 1 || minutes > 1440) {
+        return std::format(
+            R"({{"error":"window must be 1-1440 minutes, got '{}'"}})",
+            arg);
+      }
+      // The version to go back to is decided BEFORE the reload, and
+      // an already-open window keeps its original target: the way
+      // back is the last policy someone confirmed, not the most
+      // recent unconfirmed one. Reloading twice inside a window and
+      // reverting to the first of the two would revert to something
+      // nobody had ever approved.
+      const std::string revert_to =
+          e.confirm.armed ? e.confirm.revert_to
+                          : CurrentVersion(e.watcher.compiled_dir);
+      if (revert_to.empty()) {
+        return std::string(
+            R"({"error":"this box is not running a bundle from the )"
+            R"(compiled directory, so there is nothing to revert to")"
+            R"(})");
+      }
+      auto r = ReloadFromSource(e);
+      if (!r) {
+        // Nothing was installed, so nothing is armed. An operator
+        // who sees a compile error must not also be left holding a
+        // timer.
+        return json({{"error", r.error().message}}).dump();
+      }
+      e.confirm.armed = true;
+      e.confirm.revert_to = revert_to;
+      // The bundle DIRECTORY, read back after the swap -- not
+      // ReloadResult::version, which is the manifest's format
+      // version ("0.4") and identical on every bundle this compiler
+      // has ever produced. `revert_to` is a directory, and a pending
+      // version that could not be compared against it is worse than
+      // no version at all.
+      e.confirm.pending = CurrentVersion(e.watcher.compiled_dir);
+      e.confirm.window_s = minutes * 60;
+      e.confirm.deadline_s =
+          static_cast<std::int64_t>(CurrentTimeS()) +
+          e.confirm.window_s;
+      spdlog::warn(
+          "policy {} is live but UNCONFIRMED; reverting to {} in "
+          "{} minute(s) unless confirmed",
+          r->version, revert_to, minutes);
+      return json({
+          {"status", "reloaded"},
+          {"version", e.confirm.pending},
+          {"program_updated", r->program_updated},
+          {"confirm_required", true},
+          {"revert_to", revert_to},
+          {"window_s", e.confirm.window_s},
+      }).dump();
+    }
+    case Cmd::kConfirmProg: {
+      if (!e.confirm.armed) {
+        return std::string(
+            R"({"error":"no policy is waiting to be confirmed"})");
+      }
+      const std::string version = e.confirm.pending;
+      e.confirm.armed = false;
+      e.confirm.revert_to.clear();
+      e.confirm.pending.clear();
+      spdlog::info("policy {} confirmed; revert timer disarmed",
+                   version);
+      return json({{"ok", true}, {"confirmed", version}}).dump();
     }
     case Cmd::kGetZones: {
       // v0.4 multi-zone bundle topology. Empty on the single-program
@@ -386,7 +665,7 @@ auto AttachRouteMgr(Engine& e) -> void {
 
 auto AttachNeighMgr(Engine& e) -> void {
   e.neigh.datapath_ifindexes.clear();
-  for (uint32_t i = 0; i < e.ifaces.count; i++) {
+  for (uint32_t i = 0; i < e.ifaces.count(); i++) {
     e.neigh.datapath_ifindexes.push_back(e.ifaces.interfaces[i].ifindex);
   }
   // POLICY-lifetime map: the pin is discarded on a reload and the new
@@ -430,10 +709,10 @@ auto SetForwardingFromDatapath(Engine& e, std::string_view when)
   // redirects — the number of interfaces the KERNEL accepted an XDP
   // program on. A policy analysis can be wrong about whether this box
   // routes; this cannot be wrong about whether it filters.
-  if (e.ifaces.count > 0) {
+  if (e.ifaces.count() > 0) {
     e.route.SetForwarding(
         true, std::format("{}: datapath armed on {} interface(s)",
-                          when, e.ifaces.count));
+                          when, e.ifaces.count()));
   } else {
     e.route.SetForwarding(
         false,
@@ -558,7 +837,7 @@ auto EngineInit(Engine& e,
     return MakeError(EngineError::kInvalidConfig,
         "no bundle directory configured: fd loads its policy from "
         "<bundle-dir>/current and has nothing else to load. Set "
-        "--bundle-dir (default /usr/share/f/compiled).");
+        "--bundle-dir (default /var/lib/f/compiled).");
   }
 
   // The anti-lockout guard, and it runs BEFORE anything opens the
@@ -648,8 +927,15 @@ auto EngineInit(Engine& e,
                    "(left by a previous policy).", name);
     }
     for (const auto& name : pins.adopted) {
-      spdlog::info("Cold-boot: adopted pinned '{}' (flow-keyed state, "
-                   "definition matches this bundle).", name);
+      // Not every adopted pin is flow-keyed. A `fwl_lrn_` map holds
+      // what the policy itself remembered, keyed by a field a rule
+      // named -- calling that flow-keyed in the log is a small lie in
+      // the one place an operator looks to find out what survived.
+      const bool learned = name.starts_with("fwl_lrn_");
+      spdlog::info("Cold-boot: adopted pinned '{}' ({}, definition "
+                   "matches this bundle).", name,
+                   learned ? "what the policy remembered"
+                           : "flow-keyed state");
     }
     if (pins.conntrack_swept > 0) {
       spdlog::info(
@@ -720,19 +1006,7 @@ auto EngineInit(Engine& e,
     AttachRouteMgr(e);
     AttachEgressMgr(e, current_dir);
     // Record the attached interfaces for status reporting.
-    for (const auto& prog : e.zone_bundle.programs) {
-      for (int idx : prog.ifindexes) {
-        if (e.ifaces.count >=
-            sizeof(e.ifaces.interfaces) /
-                sizeof(e.ifaces.interfaces[0])) {
-          break;
-        }
-        auto& entry = e.ifaces.interfaces[e.ifaces.count];
-        entry.ifindex = idx;
-        if_indextoname(static_cast<unsigned int>(idx), entry.name);
-        e.ifaces.count++;
-      }
-    }
+    e.ifaces.Record(AttachedIfindexes(e.zone_bundle));
     // Both numbers, because the first one alone was the whole
     // problem: "1 zone program(s)" was true of a bundle attached to
     // no interface at all. The program count comes from the manifest;
@@ -740,14 +1014,14 @@ auto EngineInit(Engine& e,
     // the second says the firewall is in the path.
     spdlog::info("Multi-zone bundle loaded: {} zone program(s), "
                  "attached to {} interface(s).",
-                 e.zone_bundle.programs.size(), e.ifaces.count);
+                 e.zone_bundle.programs.size(), e.ifaces.count());
     // The datapath is up, so this bundle has now been OBSERVED to
     // work on this box — which is the only evidence the guard trusts,
     // and the reason the commit is here rather than after a successful
     // open or a successful attach of the first program. A daemon that
     // is merely still running was the state that produced every
     // silent failure in this file's history.
-    if (e.ifaces.count > 0 && !guard_version.empty()) {
+    if (e.ifaces.count() > 0 && !guard_version.empty()) {
       auto committed = BundleGuardCommit(e.guard, guard_version);
       if (!committed) {
         spdlog::warn(
@@ -761,7 +1035,7 @@ auto EngineInit(Engine& e,
             "bundle guard: '{}' is attached and is now the "
             "last-known-good.", guard_version);
       }
-    } else if (e.ifaces.count == 0) {
+    } else if (e.ifaces.count() == 0) {
       BundleGuardNoteFailure(
           e.guard, guard_version,
           "the bundle loaded but attached to no interface");
@@ -791,16 +1065,96 @@ auto EngineInit(Engine& e,
         std::filesystem::remove(path);
       }
     }
-    e.ctrl_socket->bind(e.socket_addr);
-
-    if (e.socket_addr.starts_with("ipc://")) {
-      chmod(e.socket_addr.substr(6).c_str(), 0777);
+    // Narrow the umask across bind(). ZMQ creates the socket file
+    // itself, with 0666 masked by whatever umask this process
+    // inherited -- so between bind() and the chmod below there is a
+    // window where the socket is live at a mode nobody chose. With
+    // the usual 022 that window is harmless (others get r-x, and
+    // connecting needs write), but "harmless because of an ambient
+    // setting we do not control" is not a security property.
+    const mode_t old_umask = ::umask(0177);
+    try {
+      e.ctrl_socket->bind(e.socket_addr);
+    } catch (...) {
+      ::umask(old_umask);
+      throw;
     }
+    ::umask(old_umask);
+
   } catch (const zmq::error_t& ex) {
     return MakeError(EngineError::kSocketError,
         std::format("ZMQ bind failed: {}", ex.what()));
   }
-  spdlog::info("Control socket: {}", e.socket_addr);
+
+  // The control socket is the whole access-control boundary, so it
+  // is set up here and a failure to set it up refuses the start.
+  //
+  // It used to be chmod 0777. Every local user could load a policy,
+  // stop the daemon, or open the firewall by writing to it, and no
+  // amount of gating in the CLI could prevent that, because the CLI
+  // is the caller's own process and `fd` checks no role on any
+  // command. The mode was the entire control, and it was granting
+  // everyone.
+  if (e.socket_addr.starts_with("ipc://")) {
+    const std::string path = e.socket_addr.substr(6);
+    gid_t gid = static_cast<gid_t>(-1);
+    if (!e.control_group.empty()) {
+      // getgrnam_r rather than getgrnam: this runs once at start,
+      // but the static buffer version is a trap someone eventually
+      // copies into a loop.
+      std::vector<char> buf(4096);
+      struct group grp{};
+      struct group* result = nullptr;
+      const int rc = getgrnam_r(e.control_group.c_str(), &grp,
+                                buf.data(), buf.size(), &result);
+      if (rc != 0 || result == nullptr) {
+        ::unlink(path.c_str());
+        return MakeError(
+            EngineError::kSocketError,
+            std::format(
+                "control_group '{}' does not exist. Create it, or "
+                "remove the key to keep the socket owner-only. "
+                "Refusing to start rather than fall back to a wider "
+                "mode than was asked for.",
+                e.control_group));
+      }
+      gid = result->gr_gid;
+      if (chown(path.c_str(), static_cast<uid_t>(-1), gid) != 0) {
+        ::unlink(path.c_str());
+        return MakeError(
+            EngineError::kSocketError,
+            std::format("cannot give {} to group '{}': {}", path,
+                        e.control_group, std::strerror(errno)));
+      }
+    }
+    // 0660 with a group, 0600 without. Never anything wider: a
+    // failure here leaves a socket more open than intended, which is
+    // the one outcome worth refusing to start over.
+    const mode_t mode = e.control_group.empty() ? 0600 : 0660;
+    if (chmod(path.c_str(), mode) != 0) {
+      // Leaving a socket whose mode we could not set is the one
+      // outcome this whole block exists to prevent.
+      ::unlink(path.c_str());
+      return MakeError(
+          EngineError::kSocketError,
+          std::format("cannot set mode on {}: {}", path,
+                      std::strerror(errno)));
+    }
+    spdlog::info(
+        "Control socket: {} (mode {:04o}, {})", e.socket_addr, mode,
+        e.control_group.empty()
+            ? std::string("owner only")
+            : std::format("group '{}'", e.control_group));
+  } else {
+    // A tcp:// control socket has no filesystem mode to set and no
+    // authentication in front of it. Said out loud because the
+    // reader of this log line is the only control left.
+    spdlog::warn(
+        "Control socket: {} — NOT a unix socket, so it has no "
+        "permissions and no authentication. Anyone who can reach "
+        "this address controls the firewall.",
+        e.socket_addr);
+  }
 
   return {};
 }
@@ -843,13 +1197,53 @@ auto NotifySystemd(const std::string& message) -> void {
   ::close(fd);
 }
 
+/// How often to pet the systemd watchdog, in seconds. 0 disables.
+///
+/// Half the interval systemd asked for, which is the documented
+/// convention: it leaves a whole period of slack for a loop that ran
+/// late without letting a loop that stopped go unnoticed for long.
+auto WatchdogPeriodS() -> std::int64_t {
+  const char* usec = ::getenv("WATCHDOG_USEC");
+  if (usec == nullptr || *usec == '\0') return 0;
+  // Only ours. systemd sets WATCHDOG_PID when the notification is
+  // meant for a specific process; a child that inherited the
+  // environment must not answer on the parent's behalf.
+  if (const char* pid = ::getenv("WATCHDOG_PID");
+      pid != nullptr && *pid != '\0') {
+    if (std::string(pid) != std::to_string(::getpid())) return 0;
+  }
+  std::int64_t v = 0;
+  try {
+    v = std::stoll(usec);
+  } catch (...) {
+    return 0;
+  }
+  const std::int64_t half = v / 2'000'000;
+  return half > 0 ? half : 1;
+}
+
 }  // namespace
 
 auto EngineRun(Engine& e, std::stop_token stop)
     -> std::expected<void, Error<EngineError>> {
   e.state.store(EngineState::kRunning);
   spdlog::info("Engine running. {} interfaces.",
-               e.ifaces.count);
+               e.ifaces.count());
+
+  const std::int64_t watchdog_period_s = WatchdogPeriodS();
+  std::int64_t last_watchdog_s = 0;
+  if (watchdog_period_s > 0) {
+    spdlog::info("systemd watchdog: petting every {}s",
+                 watchdog_period_s);
+  } else {
+    // Said out loud. Without it a hung fd runs forever: the datapath
+    // keeps filtering, so the only symptom is that conntrack stops
+    // being collected and a pending `reload firewall confirmed`
+    // never reverts.
+    spdlog::info(
+        "systemd watchdog: not armed (no WATCHDOG_USEC) — a hung fd "
+        "will not be restarted");
+  }
 
   // Readiness means "the datapath is armed", not "the process
   // started". With Type=simple, systemd considers the unit started
@@ -864,7 +1258,7 @@ auto EngineRun(Engine& e, std::stop_token stop)
   // With Type=notify, systemd holds network.target until this
   // datagram arrives, so the ordering is enforced rather than
   // observed.
-  if (e.ifaces.count == 0) {
+  if (e.ifaces.count() == 0) {
     // Nothing is attached, so nothing is being filtered. Staying
     // silent here makes systemd fail the unit on TimeoutStartSec
     // instead of reporting a healthy firewall that filters nothing
@@ -883,7 +1277,7 @@ auto EngineRun(Engine& e, std::stop_token stop)
     NotifySystemd(
         std::format("READY=1\nSTATUS=datapath armed on {} "
                     "interface(s)\n",
-                    e.ifaces.count));
+                    e.ifaces.count()));
   }
 
   // The v0.1 ring-buffer slow path started here, gated on
@@ -945,6 +1339,53 @@ auto EngineRun(Engine& e, std::stop_token stop)
             std::chrono::steady_clock::now()
                 .time_since_epoch())
             .count());
+    // Pet the watchdog, from the main loop and from nowhere else.
+    //
+    // The whole value of this is that it stops when the loop stops.
+    // A ping on its own thread would keep answering while conntrack
+    // GC, NAT GC, the source watcher and the revert timer below had
+    // all quietly stopped running — which is to say it would report
+    // health precisely when there is none. The datapath keeps
+    // filtering through such a hang, so nothing else notices.
+    if (watchdog_period_s > 0) {
+      const auto now_s = static_cast<std::int64_t>(CurrentTimeS());
+      if (now_s - last_watchdog_s >= watchdog_period_s) {
+        NotifySystemd("WATCHDOG=1\n");
+        last_watchdog_s = now_s;
+      }
+    }
+
+    // The revert timer. Checked here rather than on a thread of its
+    // own so it cannot fire while a control command is halfway
+    // through changing the very bundle it would replace.
+    if (e.confirm.armed &&
+        static_cast<std::int64_t>(CurrentTimeS()) >=
+            e.confirm.deadline_s) {
+      const std::string back_to = e.confirm.revert_to;
+      const std::string abandoned = e.confirm.pending;
+      // Disarmed first. A revert that throws or fails must not leave
+      // a timer that tries again every tick.
+      e.confirm.armed = false;
+      e.confirm.revert_to.clear();
+      e.confirm.pending.clear();
+      spdlog::warn(
+          "policy {} was never confirmed; reverting to {}",
+          abandoned, back_to);
+      if (auto rv = RevertPolicy(e, back_to); !rv) {
+        // The box keeps running the unconfirmed policy, which is the
+        // only thing left to run. Said at error level because it is
+        // the state an operator most needs to know about: the safety
+        // net did not catch.
+        spdlog::error(
+            "REVERT FAILED ({}). This box is still running the "
+            "unconfirmed policy {}. Fix the source and reload, or "
+            "restart fd to fall back to the last-known-good bundle.",
+            rv.error(), abandoned);
+      } else {
+        spdlog::warn("reverted to {}", back_to);
+      }
+    }
+
     auto evicted = e.conntrack.MaybeRunGc(now_ns);
     if (evicted > 0) {
       spdlog::debug("conntrack gc: evicted {} entries",
@@ -1020,7 +1461,40 @@ auto GetFullState(const Engine& e) -> nlohmann::json {
 
   // Engine metadata.
   j["pid"] = static_cast<uint32_t>(getpid());
+  // What this daemon IS, not just that it is running. `show version`
+  // compares it against the CLI's own: f-install can leave an
+  // upgrade half-done (it reports a file it could not write and
+  // carries on, which is right for an install), and a CLI talking to
+  // a daemon from a different build is the state that produces
+  // symptoms nobody can reproduce.
+  j["fd_version"] = kVersion;
+  j["fd_git_sha"] = kGitSha;
+  j["fd_build_type"] = kBuildType;
   j["uptime_s"] = CurrentTimeS() - e.start_time_s;
+  // What is running, not what someone believes they set. A level
+  // raised to catch a fault is worth nothing if nobody can
+  // confirm it is still raised.
+  j["log_level"] = e.log_level;
+  j["log_level_persisted_to"] = e.config_path;
+  // Whether this box recompiles and hot-swaps the policy when the
+  // source file changes. Worth reporting for the same reason the
+  // log level is: an operator editing /etc/f/rules.fw needs to
+  // know whether that edit is already live or waiting for a
+  // `commit`, and until now nothing said which.
+  // An unconfirmed policy is the most urgent thing `show status`
+  // can say, because it is the state with a clock on it.
+  j["policy_unconfirmed"] = e.confirm.armed;
+  if (e.confirm.armed) {
+    j["policy_pending"] = e.confirm.pending;
+    j["policy_revert_to"] = e.confirm.revert_to;
+    j["policy_revert_in_s"] =
+        e.confirm.deadline_s -
+        static_cast<std::int64_t>(CurrentTimeS());
+  }
+  j["autoreload"] = e.watcher.running.load();
+  j["autoreload_interval_s"] =
+      static_cast<int64_t>(e.watcher.interval.count());
+  j["autoreload_source"] = e.watcher.source_path;
 
   // Each component reports its own state.
   //

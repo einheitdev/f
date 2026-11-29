@@ -200,6 +200,11 @@ class CommitReloadTest : public ::testing::Test {
     // valid so the reload half is what the assertions are about.
     cfg.fwl_path = "/bin/true";
     cfg.pin_path = tree.path() + "/pin";
+    // The configure edit lock is durable, so it needs a state
+    // directory. A test that let it default would be writing into the
+    // box's real one and racing every other test that did the same.
+    cfg.policy_state_dir = tree.path() + "/state";
+    cfg.editor_pref_path = tree.path() + "/editor.yaml";
     auto tx = fw::NewFLocalTransport(cfg);
     EXPECT_TRUE(tx.has_value());
     (*tx)->Connect();

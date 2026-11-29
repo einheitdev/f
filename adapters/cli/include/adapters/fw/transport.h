@@ -10,13 +10,16 @@
 
 #include <chrono>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <string>
 
 #include "einheit/cli/error.h"
 #include "einheit/cli/transport/transport.h"
+#include "einheit/ui/auth/password.h"
 #include "f/lease/journal.h"
 #include "f/lease/lease.h"
+#include "f/paths.h"
 
 namespace einheit::adapters::fw {
 
@@ -33,7 +36,28 @@ struct FLocalConfig {
   /// Preferred editor (overridden by set editor / $EDITOR).
   std::string editor = "vim";
   /// Persistent config file for CLI preferences.
+  ///
+  /// LEGACY. The editor preference moved to the framework's per-user
+  /// file (`~/.einheit/editor.yaml`, beside `theme.yaml` and
+  /// `aliases.yaml`) because it is an operator preference and not
+  /// device configuration. This path is still READ so a box that
+  /// already had one does not silently lose it across the upgrade.
   std::string config_path;
+  /// Per-user editor preference file. Empty means the framework
+  /// default, `$HOME/.einheit/editor.yaml`.
+  std::string editor_pref_path;
+  /// Durable state for the POLICY candidate: the configure-mode edit
+  /// lock and the stashes a takeover leaves behind.
+  ///
+  /// The policy lifecycle (`configure` / `commit` / `rollback
+  /// candidate` over `/etc/f/*.fw`) used to be a per-process flag, so
+  /// two SSH sessions were two `einheit-f` processes that each thought
+  /// they had configure mode to themselves — and because this
+  /// product's candidate IS the file on disk, each operator's editor
+  /// showed them the other's half-finished work. The lock is the
+  /// framework's (`confd::AcquireEditLock`), one implementation for
+  /// both documents on this box.
+  std::string policy_state_dir = "/var/lib/f/policy";
   /// The appliance system configuration: interfaces, zones, services.
   /// The single source of truth for everything the daemons are told.
   std::string system_config = "/etc/f/system.yaml";
@@ -50,7 +74,7 @@ struct FLocalConfig {
   /// Where fd deposits compiled bundles. Every reload adds one, so
   /// this is the directory that grows without a policy unless
   /// somebody gives it one.
-  std::string compiled_dir = "/usr/share/f/compiled";
+  std::string compiled_dir = ::f::kBundleDir;
   /// The lease database dnsmasq writes. Generated into the dnsmasq
   /// artifact from the same constant the reader uses, so the two
   /// cannot disagree about where it is.
@@ -66,13 +90,44 @@ struct FLocalConfig {
   /// runs it rather than keeping a second list of what a box needs:
   /// two enumerations that can disagree is the failure this command
   /// exists to report.
-  std::string install_tool = "/usr/local/bin/f-install";
+  std::string install_tool = "/usr/bin/f-install";
+  /// Path to systemctl. The apply path owns the lifecycle of the
+  /// units the model implies (see `f/sysconfig/service_units.h`), and
+  /// this is the binary it runs and reads state back out of. A test
+  /// bench points it at a stub; nothing else should.
+  std::string systemctl_path = "systemctl";
   /// f-confd's control socket. f-confd owns the commit-confirmed
   /// revert timer, which has to outlive the session that armed it —
   /// so applying the system configuration goes through it whenever it
   /// is running.
   std::string confd_socket = "ipc:///run/f/confd.sock";
+  /// The web UI's account file (`set ui user`). einheit-f-ui reads it
+  /// as its unprivileged user, so it is written mode 0640 and given
+  /// `ui_users_group`; there is no default account in it, or anywhere.
+  std::string ui_users_path = "/etc/f/ui-users";
+  /// Group the account file is given: the group einheit-f-ui runs as
+  /// (`deploy/systemd/einheit-f-ui.service`). Applied only as root.
+  std::string ui_users_group = "www-data";
+  /// argon2id cost for new UI passwords. Tests lower it; nothing else
+  /// should.
+  einheit::ui::auth::HashCost ui_hash_cost;
+  /// Reads a new UI password for the account named. Empty means the
+  /// real one (`password_prompt.h`): the terminal, or a line of stdin.
+  std::function<std::expected<std::string, std::string>(
+      const std::string&)>
+      read_password;
 };
+
+/// Whether a response says the command did not do what was asked.
+///
+/// Most refusals in this adapter are not ResponseStatus::Error: a
+/// config that fails validation comes back Ok, with `"ok": false` and
+/// its diagnostics in the payload, because the renderer draws those
+/// diagnostics and an Error envelope has nowhere to put them. The
+/// one-shot exit status has to read both, or `check system` on a
+/// broken config, and `set` that changed nothing, exit 0 — and a
+/// provisioning script cannot tell refusal from success.
+auto IsRefusal(const cli::protocol::Response& resp) -> bool;
 
 /// Construct a local transport that reads BPF maps in-process
 /// and forwards control commands to fd over raw ZMQ.

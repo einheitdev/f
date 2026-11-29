@@ -1,0 +1,17 @@
+#!/bin/sh
+# f-firewall postinst. Deliberately enables and starts nothing: fd
+# refuses to start without a compiled bundle, and starting the
+# datapath on a box nobody has provisioned is how a package upgrade
+# becomes an outage. `f-firstboot` (or docs/install.md) does that.
+set -e
+
+if [ "$1" = "configure" ]; then
+  # The template, once. An operator's fd.yaml is never overwritten.
+  if [ ! -e /etc/f/fd.yaml ]; then
+    cp /usr/share/f/fd.yaml /etc/f/fd.yaml
+  fi
+  if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+  fi
+fi
+exit 0

@@ -17,6 +17,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <expected>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -31,6 +33,7 @@
 #include "einheit/cli/transport/zmq_local.h"
 #include "f/confd/system_backend.h"
 #include "f/sysconfig/artifact.h"
+#include "f/sysconfig/parse.h"
 
 namespace {
 
@@ -105,6 +108,9 @@ class Box {
   }
   auto lan0_network() const -> std::filesystem::path {
     return networkd() / "10-f-lan0.network";
+  }
+  auto units() const -> std::filesystem::path {
+    return root_ / "units.json";
   }
 
   auto Options() -> f::confd::SystemBackendOptions {
@@ -449,6 +455,256 @@ TEST(ConfdSystemBackend, RevertOutlivesTheClientThatArmedIt) {
       5s);
   EXPECT_TRUE(reverted)
       << "the revert died with the session it was protecting";
+}
+
+// -- who starts the units the model implies ---------------------------
+//
+// The appliance's real activator, not a recording one. It owns the
+// lifecycle of the units the model binds: before this, `apply system`
+// ran `systemctl try-restart`, a documented no-op on a unit that is
+// not already running, so a service bound with `set dhcp` was started
+// by nobody and this report said the configuration had been applied.
+//
+// `networkd_changed` is left empty on purpose — these exercise the
+// service half, and a test that ran `networkctl reload` would be
+// reconfiguring the machine it runs on.
+
+/// A scratch unit table for the fake systemctl, plus the env var that
+/// points at it.
+class UnitTable {
+ public:
+  explicit UnitTable(std::filesystem::path path, const char* json)
+      : path_(std::move(path)) {
+    WriteFile(path_, json);
+    ::setenv("FAKE_SYSTEMCTL_STATE", path_.c_str(), 1);
+  }
+  ~UnitTable() { ::unsetenv("FAKE_SYSTEMCTL_STATE"); }
+
+  auto Field(const std::string& unit, const std::string& key) const
+      -> std::string {
+    // Deliberately a dumb scan rather than a JSON parse: this file has
+    // no other reason to depend on a parser, and the fixture writes
+    // one object per unit.
+    const auto text = ReadFile(path_);
+    auto at = text.find("\"" + unit + "\"");
+    if (at == std::string::npos) return "";
+    auto k = text.find("\"" + key + "\"", at);
+    if (k == std::string::npos) return "";
+    auto colon = text.find(':', k);
+    auto open = text.find('"', colon);
+    auto close = text.find('"', open + 1);
+    if (open == std::string::npos || close == std::string::npos) {
+      return "";
+    }
+    return text.substr(open + 1, close - open - 1);
+  }
+
+ private:
+  std::filesystem::path path_;
+};
+
+auto ServingConfig() -> std::string {
+  return ConfigWithAddress("10.10.0.1/24") +
+         "services:\n"
+         "  dhcp:\n"
+         "    - zone: lan\n"
+         "      range: 10.10.0.100-10.10.0.200\n";
+}
+
+auto ModelOf(const std::string& text) -> f::sysconfig::SystemConfig {
+  auto parsed = f::sysconfig::ParseSystemConfigString(text);
+  EXPECT_TRUE(parsed.has_value());
+  return parsed ? *parsed : f::sysconfig::SystemConfig{};
+}
+
+TEST(DefaultActivator, StartsTheUnitTheModelBinds) {
+  Box box;
+  UnitTable units(box.units(),
+                  R"({"f-dnsmasq.service": {"active": "inactive"}})");
+  ASSERT_EQ(units.Field("f-dnsmasq.service", "active"), "inactive");
+
+  const auto model = ModelOf(ServingConfig());
+  f::confd::Activation act;
+  act.model = &model;
+  act.dnsmasq_changed = true;
+
+  auto report = f::confd::DefaultActivator(F_FAKE_SYSTEMCTL)(act);
+  ASSERT_TRUE(report.has_value()) << report.error();
+  EXPECT_EQ(units.Field("f-dnsmasq.service", "active"), "active");
+  EXPECT_EQ(units.Field("f-dnsmasq.service", "enabled"), "enabled");
+  EXPECT_NE(report->find("STARTED"), std::string::npos) << *report;
+}
+
+// The new way an apply can fail, and it must not be a footnote on a
+// success: `SystemBackend::Apply` turns an activator error into
+// "configuration written but NOT live", which is what has happened.
+TEST(DefaultActivator, AServiceThatWillNotStartIsAnActivationFailure) {
+  Box box;
+  UnitTable units(box.units(),
+                  R"({"f-dnsmasq.service": {"active": "inactive",
+                                            "on_start": "fail"}})");
+  const auto model = ModelOf(ServingConfig());
+  f::confd::Activation act;
+  act.model = &model;
+  act.dnsmasq_changed = true;
+
+  auto report = f::confd::DefaultActivator(F_FAKE_SYSTEMCTL)(act);
+  ASSERT_FALSE(report.has_value());
+  EXPECT_NE(report.error().find("f-dnsmasq.service"),
+            std::string::npos)
+      << report.error();
+  EXPECT_NE(report.error().find("FAILED"), std::string::npos)
+      << report.error();
+}
+
+// The reverse. `no dhcp` removes the last binding and the server has
+// to stop; nothing did this before, in either direction.
+TEST(DefaultActivator, StopsTheUnitTheModelNoLongerBinds) {
+  Box box;
+  UnitTable units(box.units(),
+                  R"({"f-dnsmasq.service": {"active": "active",
+                                            "sub": "running",
+                                            "enabled": "enabled"}})");
+  const auto model = ModelOf(ConfigWithAddress("10.10.0.1/24"));
+  f::confd::Activation act;
+  act.model = &model;
+
+  auto report = f::confd::DefaultActivator(F_FAKE_SYSTEMCTL)(act);
+  ASSERT_TRUE(report.has_value()) << report.error();
+  EXPECT_EQ(units.Field("f-dnsmasq.service", "active"), "inactive");
+  EXPECT_EQ(units.Field("f-dnsmasq.service", "enabled"), "disabled");
+}
+
+// An activator with no model must not report that it found nothing to
+// do. It did not look.
+TEST(DefaultActivator, SaysSoWhenItWasGivenNoModel) {
+  f::confd::Activation act;
+  auto report = f::confd::DefaultActivator(F_FAKE_SYSTEMCTL)(act);
+  ASSERT_TRUE(report.has_value());
+  EXPECT_NE(report->find("NOT reconciled"), std::string::npos)
+      << *report;
+}
+
+// -- addressing: external -----------------------------------------------
+//
+// The promise is about commands as much as files: for an externally
+// addressed port f runs no networkctl, and with the document set to
+// external it runs no hostnamectl or timedatectl either. So this runs
+// the real activator with PATH pointing ONLY at a directory of
+// recording stand-ins. Nothing on the machine running the test can be
+// reached: a name not in that directory does not resolve at all.
+
+/// A PATH of recording stand-ins for the host tools, restored on exit.
+class FakeHostTools {
+ public:
+  explicit FakeHostTools(const std::filesystem::path& dir)
+      : dir_(dir), log_(dir / "calls.log") {
+    std::filesystem::create_directories(dir_);
+    for (const char* tool : {"networkctl", "hostnamectl", "timedatectl"}) {
+      const auto path = dir_ / tool;
+      WriteFile(path, "#!/bin/sh\necho \"$0 $*\" >> " + log_.string() +
+                          "\n");
+      std::filesystem::permissions(path,
+                                   std::filesystem::perms::owner_all);
+    }
+    // The fake systemctl is `#!/usr/bin/env python3`, and env finds
+    // its interpreter through PATH.
+    std::error_code ec;
+    std::filesystem::create_symlink("/usr/bin/python3",
+                                    dir_ / "python3", ec);
+    if (const char* old = ::getenv("PATH")) saved_ = old;
+    ::setenv("PATH", dir_.c_str(), 1);
+  }
+  ~FakeHostTools() { ::setenv("PATH", saved_.c_str(), 1); }
+
+  auto Calls() const -> std::string {
+    return std::filesystem::exists(log_) ? ReadFile(log_) : "";
+  }
+
+ private:
+  std::filesystem::path dir_;
+  std::filesystem::path log_;
+  std::string saved_;
+};
+
+auto ApplyText(f::confd::SystemBackend& backend, const std::string& text)
+    -> std::expected<cc::CommitId,
+                     einheit::cli::Error<cc::ApplyError>> {
+  auto digest = backend.Snapshot(text);
+  EXPECT_TRUE(digest.has_value());
+  cc::Candidate c;
+  c.values[f::confd::kConfigKey] = digest.value_or("");
+  return backend.Apply(c);
+}
+
+TEST(ConfdExternalAddressing, RunsNoHostNetworkToolAndWritesNoUnit) {
+  if (!std::filesystem::exists("/usr/bin/python3")) {
+    GTEST_SKIP() << "the fake systemctl needs /usr/bin/python3";
+  }
+  Box box;
+  UnitTable units(box.units(), "{}");
+  FakeHostTools tools(box.networkd().parent_path() / "fakebin");
+  auto opts = box.Options();
+  opts.systemctl_path = F_FAKE_SYSTEMCTL;
+  f::confd::SystemBackend backend(opts);
+
+  // The control: an f-owned port and a hostname the box does not
+  // have. If the stand-ins were not where the activator looks, this
+  // half fails, and the half below would be passing for nothing.
+  auto owned = ApplyText(backend,
+                         "hostname: f-test-never-this-host\n" +
+                             ConfigWithAddress("10.20.0.1/24"));
+  ASSERT_TRUE(owned.has_value()) << owned.error().message;
+  const auto before = tools.Calls();
+  ASSERT_NE(before.find("networkctl reload"), std::string::npos)
+      << before;
+  ASSERT_NE(before.find("hostnamectl set-hostname"), std::string::npos)
+      << before;
+  ASSERT_TRUE(std::filesystem::exists(box.lan0_network()));
+
+  // The same port, now the host's.
+  auto external = ApplyText(backend, R"YAML(addressing: external
+zones:
+  lan:
+interfaces:
+  lan0:
+    zone: lan
+)YAML");
+  ASSERT_TRUE(external.has_value()) << external.error().message;
+  EXPECT_EQ(tools.Calls(), before)
+      << "an external apply ran a host network tool";
+  // f's own earlier units are gone, and nothing replaced them.
+  EXPECT_FALSE(std::filesystem::exists(box.lan0_network()));
+  for (const auto& e :
+       std::filesystem::directory_iterator(box.networkd())) {
+    ADD_FAILURE() << "left in the unit directory: " << e.path();
+  }
+  const auto report = backend.LastReport();
+  EXPECT_NE(report.find("EXTERNAL on lan0"), std::string::npos)
+      << report;
+  EXPECT_NE(report.find("removed"), std::string::npos) << report;
+}
+
+TEST(ConfdExternalAddressing, AnAddressOnAnExternalPortIsRefused) {
+  Box box;
+  RecordingActivator act;
+  auto opts = box.Options();
+  opts.activate = act.Get();
+  f::confd::SystemBackend backend(opts);
+
+  auto r = ApplyText(backend, R"YAML(addressing: external
+interfaces:
+  lan0:
+    address: 10.20.0.1/24
+)YAML");
+  ASSERT_FALSE(r.has_value());
+  EXPECT_EQ(r.error().code, cc::ApplyError::ValidationFailed);
+  EXPECT_NE(r.error().message.find("SC081"), std::string::npos)
+      << r.error().message;
+  EXPECT_EQ(act.Calls(), 0);
+  // The running configuration is the one the box came up with.
+  EXPECT_NE(ReadFile(box.config()).find("10.10.0.1/24"),
+            std::string::npos);
 }
 
 }  // namespace

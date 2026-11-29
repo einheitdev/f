@@ -1,0 +1,16 @@
+# What CI needs beyond ci/build-deps.txt: the .deb (dpkg-shlibdeps,
+# file), the Python test suites, and the compiler's runtime
+# dependencies as a box gets them, so the installed launcher is tested
+# against them rather than against a venv.
+dpkg-dev
+file
+python3-venv
+python3-pip
+python3-lark
+python3-click
+python3-yaml
+llvm
+# The config-verb tests validate the generated dnsmasq.conf with the real
+# binary (/usr/sbin/dnsmasq), as apply does on a box. -base is the binary
+# without the service, so nothing is started in the CI container.
+dnsmasq-base

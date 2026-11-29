@@ -22,6 +22,7 @@
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
+#include "f/bundle_guard.h"
 #include "f/engine.h"
 
 extern char** environ;
@@ -44,38 +45,74 @@ auto ReadFileAll(const std::filesystem::path& p)
 }
 
 /// Generate a UTC version string: 20260414T200000Z.
-auto MakeVersionId() -> std::string {
+/// A bundle directory name that is not already taken.
+///
+/// Second granularity alone is not enough. Two reloads inside one
+/// second produced the SAME name, and `create_directories` on an
+/// existing path succeeds -- so the second compile wrote over the
+/// first bundle in place. That bundle can be the one `current`
+/// points at, and it is the one a confirmed reload's revert target
+/// names, so the way back could be quietly rewritten to be the thing
+/// it was meant to undo. Found by two reloads in a test running fast
+/// enough to land in the same second, which is also how an operator
+/// pasting two commands would find it.
+auto MakeVersionId(const std::filesystem::path& compiled_dir)
+    -> std::string {
   auto now = std::chrono::system_clock::now();
   auto t = std::chrono::system_clock::to_time_t(now);
   struct tm tm_utc{};
   gmtime_r(&t, &tm_utc);
   char buf[32];
   std::strftime(buf, sizeof(buf), "%Y%m%dT%H%M%SZ", &tm_utc);
-  return buf;
+  std::string base = buf;
+  if (compiled_dir.empty()) return base;
+  std::error_code ec;
+  if (!std::filesystem::exists(compiled_dir / base, ec)) {
+    return base;
+  }
+  // A suffix rather than sub-second precision: the name stays
+  // readable and sortable, and the retention sweep keeps ordering by
+  // it. Bounded so a wedged caller cannot spin here.
+  for (int n = 1; n < 100; ++n) {
+    auto cand = std::format("{}-{}", base, n);
+    if (!std::filesystem::exists(compiled_dir / cand, ec)) {
+      return cand;
+    }
+  }
+  return base;
 }
 
-/// Update /path/current → /path/<version> atomically.
-auto UpdateCurrentSymlink(const std::filesystem::path& compiled_dir,
-                          std::string_view version) -> void {
-  auto link = compiled_dir / "current";
-  auto tmp = compiled_dir / ".current.new";
+}  // namespace
+
+auto StageCurrentSymlink(const std::filesystem::path& compiled_dir,
+                         std::string_view version)
+    -> std::expected<void, std::string> {
+  const auto tmp = compiled_dir / ".current.new";
   std::error_code ec;
   std::filesystem::remove(tmp, ec);
   std::filesystem::create_symlink(version, tmp, ec);
   if (ec) {
-    spdlog::warn("reload: create symlink {}: {}",
-                 tmp.string(), ec.message());
-    return;
+    return std::unexpected(std::format(
+        "cannot write {}: {}", tmp.string(), ec.message()));
   }
-  std::filesystem::rename(tmp, link, ec);
-  if (ec) {
-    spdlog::warn("reload: rename symlink {}: {}",
-                 link.string(), ec.message());
-    std::filesystem::remove(tmp);
-  }
+  return {};
 }
 
-}  // namespace
+auto CommitCurrentSymlink(const std::filesystem::path& compiled_dir)
+    -> std::expected<void, std::string> {
+  const auto tmp = compiled_dir / ".current.new";
+  const auto link = compiled_dir / "current";
+  std::error_code ec;
+  std::filesystem::rename(tmp, link, ec);
+  if (ec) {
+    std::error_code ignored;
+    std::filesystem::remove(tmp, ignored);
+    return std::unexpected(std::format(
+        "cannot point {} at the new bundle: {}", link.string(),
+        ec.message()));
+  }
+  return {};
+}
 
 auto RunCompiler(std::string_view fwl_path,
                  std::string_view source_path,
@@ -154,6 +191,42 @@ auto RunCompiler(std::string_view fwl_path,
   }
 
   return stdout_buf;
+}
+
+auto RevertPolicy(Engine& e, const std::string& version)
+    -> std::expected<void, std::string> {
+  if (version.empty()) {
+    return std::unexpected("no version to revert to");
+  }
+  const auto dir =
+      std::filesystem::path(e.watcher.compiled_dir) / version;
+  if (!std::filesystem::exists(dir)) {
+    // The retention sweep could in principle have taken it, though
+    // it never prunes `current`. Say which version is missing --
+    // "revert failed" alone leaves nobody able to act.
+    return std::unexpected(std::format(
+        "bundle {} is no longer on disk", dir.string()));
+  }
+  // Staged first: a revert whose `current` cannot be moved would run
+  // the old policy now and boot into the abandoned one later.
+  if (auto st = StageCurrentSymlink(e.watcher.compiled_dir, version);
+      !st) {
+    return std::unexpected(st.error());
+  }
+  auto applied = ApplyBundle(e, dir.string());
+  if (!applied) {
+    // The box keeps running whatever it has. A revert that cannot
+    // attach must not also detach.
+    return std::unexpected(applied.error().message);
+  }
+  // Only after the attach worked. Pointing `current` at a bundle
+  // that failed to load would hand the next boot the same trap.
+  if (auto c = CommitCurrentSymlink(e.watcher.compiled_dir); !c) {
+    return std::unexpected(std::format(
+        "reverted the running policy to {}, but {} -- the next boot "
+        "would load the abandoned bundle", version, c.error()));
+  }
+  return {};
 }
 
 auto ApplyBundle(Engine& e, std::string_view bundle_dir)
@@ -265,19 +338,7 @@ auto ApplyBundle(Engine& e, std::string_view bundle_dir)
     // now attached. Leaving it stale made `fctl status` describe the
     // boot-time topology forever, and gave EngineStop the wrong set
     // to detach.
-    e.ifaces.count = 0;
-    for (const auto& prog : e.zone_bundle.programs) {
-      for (int idx : prog.ifindexes) {
-        if (e.ifaces.count >= sizeof(e.ifaces.interfaces) /
-                                  sizeof(e.ifaces.interfaces[0])) {
-          break;
-        }
-        auto& entry = e.ifaces.interfaces[e.ifaces.count];
-        entry.ifindex = idx;
-        if_indextoname(static_cast<unsigned int>(idx), entry.name);
-        e.ifaces.count++;
-      }
-    }
+    e.ifaces.Record(AttachedIfindexes(e.zone_bundle));
     // Third site of the defect the two calls above document, and it
     // was the one still open: RouteMgr was attached at cold boot only.
     // After a reload `stats_fd` pointed into the object
@@ -309,7 +370,7 @@ auto ApplyBundle(Engine& e, std::string_view bundle_dir)
     // whether every interface had been swapped or none had.
     spdlog::info("reload: multi-zone bundle hot-swapped, "
                  "{} zone program(s) on {} interface(s), atomic swap",
-                 e.zone_bundle.programs.size(), e.ifaces.count);
+                 e.zone_bundle.programs.size(), e.ifaces.count());
     return out;
   }
 
@@ -338,7 +399,7 @@ auto ReloadFromSource(Engine& e)
                      "watcher not configured");
   }
 
-  auto version = MakeVersionId();
+  auto version = MakeVersionId(e.watcher.compiled_dir);
   auto bundle_dir =
       std::filesystem::path(e.watcher.compiled_dir) / version;
 
@@ -365,12 +426,39 @@ auto ReloadFromSource(Engine& e)
     return std::unexpected(compiled.error());
   }
 
+  // `current` is what the next boot loads and what a confirmed reload
+  // records as pending. It used to be moved AFTER the attach, with a
+  // failure only logged: the kernel ran the new policy, `current`
+  // still named the old one, the operator confirmed the old one, and a
+  // reboot silently undid the change. Stage it before the kernel is
+  // touched, so a directory that cannot be written refuses the reload
+  // while the old policy is still attached.
+  const std::string previous = CurrentVersion(e.watcher.compiled_dir);
+  if (auto st = StageCurrentSymlink(e.watcher.compiled_dir, version);
+      !st) {
+    return MakeError(ReloadError::kIoError, st.error());
+  }
+
   auto applied = ApplyBundle(e, bundle_dir.string());
   if (!applied) {
     return std::unexpected(applied.error());
   }
 
-  UpdateCurrentSymlink(e.watcher.compiled_dir, version);
+  if (auto c = CommitCurrentSymlink(e.watcher.compiled_dir); !c) {
+    // The rename failed after the stage worked. Put the previous
+    // bundle back rather than run a policy nothing on disk names.
+    std::string undo = "no previous bundle to restore";
+    if (!previous.empty()) {
+      auto back = ApplyBundle(
+          e, (std::filesystem::path(e.watcher.compiled_dir) / previous)
+                 .string());
+      undo = back ? std::format("restored {}", previous)
+                  : std::format("restoring {} ALSO failed: {}",
+                                previous, back.error().message);
+    }
+    return MakeError(ReloadError::kIoError,
+                     std::format("{}; {}", c.error(), undo));
+  }
 
   // Bound the set here, because here is where it grows. Every reload
   // writes a new timestamped bundle and nothing ever removed the old

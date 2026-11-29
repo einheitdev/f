@@ -9,7 +9,8 @@ Every command on this page was run on a real target before the page shipped, and
 | | You are here |
 |---|---|
 | **A factory board.** Nothing configured, nothing connected, you are at a console or a serial cable. | [The short path](#the-short-path-a-factory-board) — put the image on it and turn it on. |
-| **A Debian box you already have.** Reachable over the network, possibly with an address you care about. | [The long path](#the-long-path-a-box-you-already-have) — install by hand, then provision. |
+| **A VM or server whose network is already configured** (cloud-init, netplan, NetworkManager), which should keep it. This is the usual cloud install. | [The host path](#the-host-path-a-vm-or-server-that-keeps-its-network) — install the `.deb`; f filters the ports and leaves their addressing alone. |
+| **A Debian box you already have, which f should take over** as a dedicated appliance. Reachable over the network, possibly with an address you care about. | [The long path](#the-long-path-a-box-you-already-have) — install by hand, then provision with `--addressing f`. |
 
 ---
 
@@ -39,9 +40,9 @@ There was no such list until recently, and the cost of not having one was this: 
 
 ### 1. Put the provisioning file on the boot partition
 
-Optional, and skipping it is a real choice rather than a mistake. Without it the box comes up in the safe default shape described in [step 4](#4-what-you-get) — every port pinned to the MAC it was found on, all in one zone, each asking for a DHCP address, and a policy that drops what it was not asked for. That box filters and does not route, and the `system.yaml` it writes says so in its own comments.
+Optional, and skipping it is a real choice rather than a mistake. Without it the box comes up in the safe default shape described in [step 4](#4-what-you-get) — every port pinned to the bus path it was found on (or its MAC, where udev knows no path), all in one zone, each asking for a DHCP address, and a policy that drops what it was not asked for. That box filters and does not route, and the `system.yaml` it writes says so in its own comments.
 
-With it, the box comes up as the gateway you described. Copy `/usr/local/share/f/f-provision.yaml.example` to the boot partition as `f-provision.yaml` and edit it:
+With it, the box comes up as the gateway you described. Copy `/usr/share/f/f-provision.yaml.example` to the boot partition as `f-provision.yaml` and edit it:
 
 ```yaml
 hostname: fw-edge-01
@@ -95,13 +96,14 @@ It is run through `fwl check` before anything is compiled. A policy that does no
 `f-firstboot.service` runs once, before `fd`, `f-confd`, `einheit-f-ui` and `f-dnsmasq`, and its output goes to the console as well as the journal. Watch it. This is the one moment where the box tells you everything at once:
 
 ```
-=== f appliance first boot ===
-[    done] verify install: 42 items present
-[    done] session: local console; nothing to cut
+=== f first boot ===
+[    done] verify install: 57 items present
 [    done] read provisioning: read /boot/f-provision.yaml
+[    done] addressing: f, because this is the f appliance image (/usr/share/f/appliance-image): f generates each port's networkd units and owns its address
+[    done] session: local console; nothing to cut
 [    done] hostname: fw-edge-01
 [    done] ssh keys: 1 added, 0 already present
-[    done] fd.yaml: from /usr/local/share/f/fd.yaml
+[    done] fd.yaml: from /usr/share/f/fd.yaml
 [    done] system.yaml: from /boot/f-provision.yaml
 [    done] apply system: 7 artifact(s) written
 [    done] network: networkd reloaded
@@ -113,6 +115,8 @@ It is run through `fwl check` before anything is compiled. A policy that does no
 === first boot complete ===
     Full report: /var/lib/f/firstboot.json
 ```
+
+This transcript is from the rig on 2026-08-15. The `addressing` line, and the reading of the provisioning file before the `session` check, were added on 2026-11-29 and have **not** been walked on an image. They are what firstboot prints, as `deploy/tests/test_firstboot_sources.py` checks.
 
 Three things about that transcript are load-bearing:
 
@@ -152,22 +156,216 @@ Now go to [first-hour.md](first-hour.md) §5 onwards, or start changing things w
 
 ---
 
+## The host path: a VM or server that keeps its network
+
+The host already has a network, configured by cloud-init, netplan, NetworkManager or ifupdown, and you want f to filter it, not to replace it. This is `addressing: external` ([reference](reference/system-yaml.md#addressing)). f puts the ports in zones and attaches the firewall to them. It writes no networkd unit for them, never changes their addresses, MTU or routes, and runs no `networkctl`, `hostnamectl` or `timedatectl`.
+
+Nothing has to be chosen to get this. **Off the f appliance image, firstboot chooses `external` by itself**, writes that into `system.yaml`, and prints why it did.
+
+These steps were walked on 2026-11-29 in a clean `debian:trixie` container, with the `.deb` built from this tree. The container has a private bpffs and no systemd, so the last step (starting the units) is reported as degraded there. On a VM it starts them.
+
+### 1. Install
+
+Build and install the package as in [steps 1 and 2 of the long path](#1-build-the-package), and mount bpffs as in [step 3](#3-mount-bpffs). Most distributions with systemd already mount bpffs.
+
+### 2. Provision
+
+Over SSH is fine, because no port's address changes:
+
+```
+$ sudo /usr/share/f/firstboot.py
+```
+
+With no provisioning document, every port is in one zone, `mgmt`, under the name the host gave it, and the policy is `default drop` with SSH, HTTPS and ICMP admitted. *This exact invocation, with no source, was not run in the container. Every source below was, and the deploy tests cover this one.*
+
+To describe the box, give it a provisioning document. This is the same format as the [short path's](#1-put-the-provisioning-file-on-the-boot-partition), and only the `system:` block differs: its ports carry zones and no addresses.
+
+```yaml
+#f-provision
+system:
+  zones:
+    wan:
+      ipv6: off
+  interfaces:
+    eth0:
+      zone: wan
+policy:
+  management_ports: [22]
+```
+
+The first line, `#f-provision`, is what marks the document inside cloud-init user-data. In a file it is just a comment. There are three ways to hand the document to firstboot:
+
+| | |
+|---|---|
+| `--provision PATH` | a file anywhere; `policy.source` is resolved relative to it |
+| `--provision -` | stdin |
+| `--cloud-init [USER_DATA]` | the instance's cloud-init user-data (default `/var/lib/cloud/instance/user-data.txt`): either the whole user-data, or one MIME part that starts with `#f-provision` or has the type `text/x-f-provision` |
+
+With none of these flags, firstboot looks at `/boot/f-provision.yaml` and at the user-data. If it finds a document in **both**, it refuses rather than picking one. A source you named must deliver: a missing file, an empty stdin, user-data without a part, or two parts all stop the run before anything is written.
+
+Over SSH (simulated with `SSH_CONNECTION` in the container, where it ran as root), with the document as a part of cloud-init user-data:
+
+```
+$ SSH_CONNECTION=... sudo /usr/share/f/firstboot.py --cloud-init
+=== f first boot ===
+[    done] verify install: 57 items present
+[    done] read provisioning: read cloud-init user-data (/var/lib/cloud/instance/user-data.txt)
+[    done] addressing: external, because this is not the f appliance image (no /usr/share/f/appliance-image), so the host's network is the host's: f will write no networkd unit and rename, address or reload nothing
+[    done] session: over SSH, but addressing is external: no port's address changes, so there is no session to cut
+[ skipped] hostname: none in the provisioning data
+[ skipped] ssh keys: none in the provisioning data
+[ skipped] fd.yaml: /etc/f/fd.yaml already exists
+[    done] system.yaml: from cloud-init user-data (/var/lib/cloud/instance/user-data.txt)
+[    done] apply system: 3 artifact(s) written
+[ skipped] network: addressing is external: f wrote no networkd unit, so networkd is not reloaded and no port is touched
+[    done] policy: generated from the zones in system.yaml
+[    done] compile: 2 program(s) in v-20261129T180008Z, current -> v-20261129T180008Z
+[    done] plan services: fd.service, f-confd.service, einheit-f-ui.service
+[degraded] start services: 3 of 3 are not running: fd.service (--now cannot be used when systemd is not running ...
+```
+
+Afterwards `/etc/systemd/network` held only the host's own unit, and `eth0` had the address it had before. The three artifacts are the forwarding floor, the IPv6 stance (which, with every port external, sets only `net.ipv6.conf.all.forwarding = 0`), and the journald limits.
+
+`system.yaml` came out as:
+
+```yaml
+addressing: external
+zones:
+  wan:
+    ipv6: false
+interfaces:
+  eth0:
+    zone: wan
+```
+
+(`ipv6: false` is how PyYAML writes back `off`, and the parser reads either.)
+
+**A `hostname:` in the provisioning document is refused** when addressing is external. The host's name belongs to whatever provisions the host, which here is cloud-init's own `hostname:`.
+
+**To make the host an appliance anyway**, pass `--addressing f`, or say `addressing: f` in the `system:` block. Passing a flag that contradicts the block is refused. Then f owns every port, and the [long path's](#6-provision) SSH warning applies.
+
+### 3. From cloud-init
+
+There are two shapes. Both need f installed in the image first: f has no apt repository yet, so the `.deb` has to be baked into the image.
+
+**A `#cloud-config` that writes the document and runs firstboot.** `cloud-init schema` accepts this, but it has **not** been run at an instance's boot:
+
+```yaml
+#cloud-config
+write_files:
+  - path: /etc/f/provision.yaml
+    permissions: "0600"
+    content: |
+      #f-provision
+      system:
+        addressing: external
+        zones:
+          wan:
+            ipv6: off
+        interfaces:
+          ens5:
+            zone: wan
+      policy:
+        management_ports: [22]
+runcmd:
+  - [/usr/share/f/firstboot.py, --non-interactive,
+     --provision, /etc/f/provision.yaml]
+```
+
+```
+$ cloud-init schema -c cloud-config.yaml
+Valid schema cloud-config.yaml
+```
+
+**A multipart user-data, with the document as its own part** beside the host's `#cloud-config`. This lets the f part be written and changed separately from the rest of the user-data. Build it with cloud-init's own tool. `--force` is required, because `make-mime` knows nothing about the `x-f-provision` type and warns about it:
+
+```
+$ cloud-init devel make-mime -a host.yaml:cloud-config -a f.yaml:x-f-provision --force > user-data.txt
+WARNING: content type 'text/x-f-provision' for attachment 2 may be incorrect!
+```
+
+At boot, something has to run firstboot after cloud-init has fetched the user-data. Either enable `f-firstboot.service` in the image (it is ordered `After=cloud-init.service`, and with no flags it finds the part), or add a `runcmd` running `firstboot.py --non-interactive --cloud-init`. `firstboot.py --cloud-init` reading that `make-mime` output was run in the container. **Neither boot-time trigger has been run on a real instance**, and nor has cloud-init's handling of a part type it does not know (it is expected to log and skip it).
+
+`--non-interactive` means no operator is at a terminal. It skips only the SSH check: a provisioning system may well be connected over SSH, but there is no session there to lose, and refusing would make the run cloud images depend on impossible. Everything else fails as closed as it does at a console, and the box is not marked provisioned after a failure.
+
+### 4. Check it
+
+From the same container:
+
+```
+$ einheit-f check system
+ok — /etc/f/system.yaml
+$ einheit-f show system
+ ZONE │ INTERFACES │ SERVICES │ IPV6
+ wan  │ eth0       │ -        │ off
+
+addressing: external
+  addressing is EXTERNAL on eth0: this host's own network configuration (netplan, cloud-init, NetworkManager, ifupdown) owns their names, addresses, MTU, routes and IPv6 autoconfiguration. f writes no networkd unit for them and runs no networkctl against them; the hostname and timezone are the host's too, and f runs no hostnamectl or timedatectl.
+  f owns which zone each interface is in, the firewall attached to those zones, the IPv4 forwarding floor (fd raises net.ipv4.ip_forward only while it is filtering), IPv6 forwarding, and any dhcp, dns or ntp service bound to a zone.
+
+ INTERFACE │ PINNED TO     │ ADDRESS    │ ZONE │ PRESENT
+ eth0      │ (host's name) │ (external) │ wan  │ yes
+```
+
+What is still unproven on a cloud: `fd` attaching to the cloud's NIC (native XDP is often unavailable there; see `RELEASE_GAP_MAP.md` I-C1), and the cloud prerequisites, such as source/destination checks and metadata traffic under `default drop` (I-C6).
+
+---
+
 ## The long path: a box you already have
 
-Debian 13 or Ubuntu 24.04, kernel ≥ 6.6.
+Debian 13, kernel ≥ 6.6. Steps 1 to 4 were walked on a clean `debian:trixie` container on 2026-11-29, as a stranger would: nothing installed, no `../cli` or `../ui`, every package from apt. Two things differed from what you will type, both because this release's commits were not yet on GitHub: the clone came from a local mirror, and the frameworks were fetched from local clones with `-DF_CLI_GIT_REPOSITORY` / `-DF_UI_GIT_REPOSITORY`. A container cannot mount bpffs or run systemd, so step 3 and steps 5 onwards are as they were walked on the rig.
 
-### 1. Install what f does not ship
+### 1. Build the package
+
+The build needs git first, to fetch the source, and then the packages listed one per line in `ci/build-deps.txt` (the same list CI and the container build install), plus `dpkg-dev` and `file` for the package itself:
 
 ```
-$ sudo apt install clang llvm libbpf1 bpftool dnsmasq chrony \
-    python3 python3-pip python3-yaml systemd-resolved
+$ sudo apt install git ca-certificates
+$ git clone https://github.com/einheitdev/f && cd f
+$ sudo apt install $(grep -v '^#' ci/build-deps.txt) dpkg-dev file
+$ cmake --preset release
+$ cmake --build --preset release
+$ cpack --config build-release/CPackConfig.cmake -B build-release/pkg
+CPack: - package: /…/f/build-release/pkg/f-firewall_0.1.0-1_amd64.deb generated.
+CPack: - package: /…/f/build-release/pkg/f-firewall-0.1.0-Linux.tar.gz generated.
 ```
 
-`clang` is not optional even though nothing on the box calls it directly: `fwl` emits BPF C and needs clang to turn it into the `.bpf.o` that `fd` loads. Without it a compile still succeeds and writes a bundle with no objects in it. `f-install verify` names clang for exactly that reason, and firstboot refuses a bundle that has a manifest and no `.bpf.o` beside it.
+`cmake --preset release` fetches `einheit-cli` and `einheit-ui` at the commits pinned in `cmake/frameworks.cmake`, and the other libraries at the tags in `cmake/deps.cmake`, so the machine needs to reach GitHub. It fetches no test framework: the release preset builds no tests.
 
-`dnsmasq` and `chrony` are only needed if a zone binds `dhcp`, `dns` or `ntp`. `f-install verify` reports them as optional with the condition attached.
+`ci/build.py package` does the same and more: it writes the `.deb`, the tarball, an `fwl` wheel and `SHA256SUMS` to `dist/`, and checks the unpacked `.deb` against `deploy/manifest.yaml` before it calls the package good.
 
-### 2. Mount bpffs
+### 2. Install it
+
+```
+$ sudo apt install ./build-release/pkg/f-firewall_0.1.0-1_amd64.deb
+```
+
+apt brings in what `f` needs and does not ship. The shared libraries were worked out from the binaries when the package was built; the rest is declared, because nothing can see it from a binary:
+
+- `clang`, `llvm` and `libbpf-dev` — `fwl` emits BPF C and needs clang to turn it into the `.bpf.o` that `fd` loads, and every program it emits includes `<bpf/bpf_helpers.h>`, which only `libbpf-dev` ships. Without them a compile still succeeds and writes a bundle with no objects in it. `f-install verify` names both for exactly that reason, and firstboot refuses a bundle that has a manifest and no `.bpf.o` beside it.
+- `python3-lark`, `python3-click` and `python3-yaml` — `fwl` itself is a private package under `/usr/lib/f/python`, run by `/usr/bin/fwl`; its dependencies are the distribution's. Nothing is installed with pip.
+
+`dnsmasq` and `chrony` are recommended, and only needed if a zone binds `dhcp`, `dns` or `ntp`; `f-install verify` reports them as optional with the condition attached. Install them now if you will want them:
+
+```
+$ sudo apt install dnsmasq chrony bpftool
+```
+
+The package starts nothing. `fd` refuses to start without a compiled bundle, and starting the datapath on a box nobody has provisioned is how an install becomes an outage. What it puts where:
+
+| path | what |
+|---|---|
+| `/usr/bin` | `fd`, `fctl`, `f-confd`, `f-sysconf`, `einheit-f`, `einheit-f-ui`, `fwl`, `f-install`, `f-datapath-tune` |
+| `/usr/lib/f/python` | the compiler |
+| `/usr/lib/systemd/system` | the units |
+| `/usr/share/f` | the `fd.yaml` template, `system.yaml.example`, the provisioning example, the manifest, firstboot |
+| `/usr/share/einheit-ui` | the dashboard's pages and assets |
+| `/etc/f` | configuration: `fd.yaml` (copied from the template if there is none), `system.yaml`, `rules.fw` |
+| `/var/lib/f` | state: compiled bundles under `compiled/`, revisions, leases. Bundles were under `/usr/share/f/compiled` before 0.2, and `fd` still boots from there for one release if it finds nothing here. |
+
+A box that had an install from before 2026-11-29 has binaries in `/usr/local/bin`, which is ahead of `/usr/bin` on PATH. `f-install verify` lists each one as must-not-be-present; delete them.
+
+### 3. Mount bpffs
 
 `fd` pins its maps there, and its unit has `ConditionPathIsMountPoint=/sys/fs/bpf` — so a missing mount is a unit that is *skipped*, which reads as `inactive` in `systemctl` and as nothing at all in the journal.
 
@@ -178,22 +376,12 @@ $ mount | grep -q '^bpf on /sys/fs/bpf ' || \
 $ echo 'bpf /sys/fs/bpf bpf nosuid,nodev 0 0' | sudo tee -a /etc/fstab
 ```
 
-### 3. Build
+### 4. Without a package: install from a build tree
+
+For a development box, or a cross build being staged into a rootfs, `deploy/f_install.py` installs the same set from a build directory, by the manifest:
 
 ```
-$ cmake --preset default && cmake --build --preset default
-```
-
-For a board, cross-build instead:
-
-```
-$ cmake --preset aarch64 && cmake --build --preset aarch64
-```
-
-### 4. Install
-
-```
-$ sudo deploy/f_install.py install --build-dir build
+$ sudo deploy/f_install.py install --build-dir build-release
 ```
 
 It does four things in this order, and the order is the point:
@@ -203,7 +391,7 @@ It does four things in this order, and the order is the point:
 3. **Report.** Every item, one line, done or not. An item that could not be installed is named and the rest still are.
 4. **Verify.** The same check `f-install verify` runs, straight afterwards, so the install's last word is about the box rather than about itself.
 
-The exit status is the verify verdict, not the install's own.
+The exit status is the verify verdict, not the install's own. It needs the compiler's dependencies from apt as the package does: `sudo apt install python3-lark python3-click python3-yaml clang llvm libbpf-dev`.
 
 > **Upgrading a box that predates the installer?** You will see this, and it is not a false positive:
 >
@@ -212,7 +400,7 @@ The exit status is the verify verdict, not the install's own.
 >                         /etc/systemd/system/fd.service — pass --remove-stale
 > ```
 >
-> A copy of our own unit in `/etc/systemd/system` outranks the one in `/lib/systemd/system` for the rest of the box's life. An upgrade that changes `fd.service` then changes nothing, and `systemctl cat fd` is the only place the box says so. The same applies to the v0.1 `10-eth0.network` and `20-lan.network` examples if anything ever put them in `/etc/systemd/network`: they sort ahead of the model's own `10-f-eth0.network` and silently win, so the uplink is configured by an example instead of by `/etc/f/system.yaml`.
+> A copy of our own unit in `/etc/systemd/system` outranks the one in `/usr/lib/systemd/system` for the rest of the box's life. An upgrade that changes `fd.service` then changes nothing, and `systemctl cat fd` is the only place the box says so. The same applies to the v0.1 `10-eth0.network` and `20-lan.network` examples if anything ever put them in `/etc/systemd/network`: they sort ahead of the model's own `10-f-eth0.network` and silently win, so the uplink is configured by an example instead of by `/etc/f/system.yaml`.
 >
 > `f-install` reports these and does not delete them. Pass `--remove-stale` when you have read what they are.
 
@@ -222,7 +410,7 @@ The exit status is the verify verdict, not the install's own.
 $ f-install verify
 f install — this box
 
-all 42 items present.
+all 57 items present.
 
 verdict: complete (scope: target)
 ```
@@ -231,7 +419,7 @@ On a box that is missing something, every gap is printed with the unit it breaks
 
 ```
 BINARIES
-  MISSING            f-confd                /usr/local/bin/f-confd
+  MISSING            f-confd                /usr/bin/f-confd
                      needed by: f-confd.service
                      Owns the commit-confirmed revert timer, which is the only
                      thing standing between a wrong address and a box you
@@ -243,11 +431,15 @@ BINARIES
 
 ### 6. Provision
 
+A `.deb` install is not the appliance image, so firstboot would choose `addressing: external` and leave the box's network alone ([the host path](#the-host-path-a-vm-or-server-that-keeps-its-network)). To have f take the box over, say so:
+
 **From the console:**
 
 ```
-$ sudo /usr/local/share/f/firstboot.py
+$ sudo /usr/share/f/firstboot.py --addressing f
 ```
+
+*The `--addressing f` flag is new; this page's walk of this step predates it.*
 
 **Over SSH, it refuses:**
 
@@ -264,6 +456,8 @@ That is not caution, it is a measurement. A run over SSH on a box with a static 
 
 If you can reach the box another way — a second port, a serial console, a hypervisor — `--force` provisions anyway and says what it is risking. If you are provisioning a box you reach over the port being configured, put a provisioning file on it that gives that port the address it already has.
 
+The refusal is made only in interactive mode, and only when the run would change a port's address. With `addressing: external` no address changes, so there is nothing to refuse. With `--non-interactive` there is no operator whose session is at risk: whatever ran firstboot (cloud-init, a configuration-management run, an image pipeline) owns that decision.
+
 From here it is the same as [step 2 of the short path](#2-turn-it-on-with-a-console-attached).
 
 ---
@@ -274,6 +468,8 @@ From here it is the same as [step 2 of the short path](#2-turn-it-on-with-a-cons
 $ cmake --preset aarch64 && cmake --build --preset aarch64
 $ deploy/image/build_image.py --build-dir build-aarch64
 ```
+
+(For a container image rather than a board image, see [container.md](container.md).)
 
 It debootstraps a Debian rootfs, installs the packages above into it, and then hands the question of what `f` consists of to the same manifest. It pre-flights *before* debootstrap — half an hour of bootstrapping followed by "f-confd is missing" is the same defect this whole page exists to remove, only slower — and it verifies the staged rootfs before it writes the archive, so an image that is missing something never becomes a board that is.
 
@@ -290,6 +486,7 @@ It debootstraps a Debian rootfs, installs the packages above into it, and then h
 | a unit is `activating` and never `active` | `systemctl show <unit> -p NRestarts` — it is flapping, not starting |
 | `fwl` raises `FileNotFoundError` on `grammar.lark` | the compiler was installed from a wheel built outside a git checkout; reinstall from a current build |
 | firstboot stopped | `/var/lib/f/firstboot.json` has every step and its outcome |
+| f took over a host's network you meant it to leave alone | `einheit-f show system` — the `addressing:` line. A hand-written `system.yaml` without `addressing: external` is f's. |
 | the box is provisioned and filters nothing | `einheit-f show zones` — check the `ATTACHED` column |
 
 [recovery.md](recovery.md) is the page for a box that was working and stopped.

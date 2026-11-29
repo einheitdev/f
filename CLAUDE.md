@@ -9,8 +9,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Build Commands
 
 ```bash
-# Configure + build (release)
+# Configure + build (development; ../cli and ../ui if present, else the pins)
 cmake --preset default && cmake --build --preset default
+
+# What ships: pinned frameworks, no tests, prefix /usr; then the .deb
+cmake --preset release && cmake --build --preset release
+cpack --config build-release/CPackConfig.cmake -B build-release/pkg
+
+# What CI runs (test, package, deb-smoke, image), locally
+ci/build.py all
 
 # Configure + build (debug)
 cmake --preset debug && cmake --build --preset debug
@@ -31,7 +38,7 @@ pytest tests/              # FWL unit tests
 flake8 fwl/                # FWL lint
 ```
 
-Requires: CMake 3.20+, Ninja, libbpf (system), cppzmq (system). Dependencies fetched via CMake FetchContent: spdlog, Crow, nlohmann_json, CLI11, GoogleTest.
+Build dependencies: `ci/build-deps.txt` (Debian packages, one per line; the Dockerfile and CI read it). Fetched by CMake: spdlog, Crow, nlohmann_json, CLI11 (`cmake/deps.cmake`), GoogleTest only when `F_BUILD_TESTS` is on, and einheit-cli / einheit-ui at the commits pinned in `cmake/frameworks.cmake:27-28` unless `F_CLI_DIR`/`F_UI_DIR` or the `../cli`/`../ui` siblings are used. Bump a pin in the same commit as the f change that needs it. The release version is `VERSION`; CMake and fwl (`fwl/fwl/VERSION` is a link) both read it.
 
 ## Lint
 
@@ -101,21 +108,26 @@ Every FWL construct is verified against three oracles — spec, AST interpreter,
 - `include/f/protocol.h` — control opcodes, live and retired
 - `src/engine.cc` — control loop and command dispatch
 - `doc/design.md` — full architecture documentation
+- `adapters/cli/src/adapter.cc` `GetCommitSurface()` — which verbs the history explorer may use here. `einheit-f` registers the framework's config globals with `config_verbs = false`, so `show commit <id>` and `rollback to <id>` do not exist on this box; the surface names `show commits` / `rollback system` instead and declares no diff verb rather than sending one the daemon would reject.
+- `tests/pty/suite_shell.py` — `einheit-f` on a real pseudo-terminal (`ctest -R PtyShell`). Covers the surface the office-deployment rehearsal walked — `--help`, `?`, TAB, `--width`, Ctrl-C — plus persistent history, Ctrl-R and the explorer. Brings up its own `f-confd` in a scratch tree with `--no-activate`, so it reloads nothing on the machine running it. The driver is the framework's `cli/tests/pty/ptycli.py`.
 
 ## Deployment
 
 `deploy/manifest.yaml` is the single enumeration of what an appliance
 needs — every file, where it goes, and one sentence on what breaks
-without it. Add a binary to `CMakeLists.txt:351` and
+without it. Add a binary to `CMakeLists.txt:528` and
 `deploy/tests/test_manifest_covers_build.py:40` fails until it is in the
 manifest or in `not_deployed`.
+
+The `.deb` (`cmake/package.cmake`) is built from the CMake install rules, and `ci/build.py package` checks the unpacked package against the manifest, so the two cannot drift.
+
+Paths: prefix `/usr`; configuration `/etc/f`; state `/var/lib/f`, with bundles in `/var/lib/f/compiled` (`include/f/paths.h`; the pre-0.2 `/usr/share/f/compiled` is still read for one release); runtime `/run/f`. Containers: `Dockerfile`, `deploy/k8s/f.yaml`, `docs/container.md`.
 
 - `deploy/f_install.py` — the manifest's only consumer:
   `list` / `stage` / `install` / `verify`. Exit code is the verdict
   (`deploy/f_install.py:20`).
-- `deploy/firstboot/firstboot.py` — runs once per device and decides
-  what a new box is. Zones, MAC-pinned interface names, a `default drop`
-  starting policy, a compiled bundle, and the units the model implies.
+- `deploy/firstboot/firstboot.py` — runs once per device and decides what a new box is. Zones, who owns addressing (`decide_addressing`: `f` only on the appliance image, `external` elsewhere), path-pinned interface names, a `default drop` starting policy, a compiled bundle, and the units the model implies. The document comes from `--provision PATH|-`, `--cloud-init` or `/boot` (`locate_provisioning`).
+- `addressing: external` (`include/f/sysconfig/model.h` `Addressing`) — f writes no networkd unit for the port and runs no networkctl / hostnamectl / timedatectl for it. `PlanNetworkd` and `PlanIpv6` skip it; `CheckAddressing` in `src/sysconfig/validate.cc` refuses what would break that (SC080–SC085); `DescribeAddressing` is the one wording of who owns what.
 - `deploy/image/build_image.py` — debootstrap plus the manifest. Must be root (`build_image.py:main`); refuses a rootfs whose binaries do not load (`check_binaries_load`).
 - `deploy/image/vm.py` — boots the image under `qemu-system-aarch64`, with a namespace host on each side of it and no address on the host bridges, so "nothing was forwarded" is a measurement. No board needed.
 - `deploy/image/firstboot_walk.py` — the acceptance walk: factory boot, gateway boot with traffic through it, and the same disk with its bundle removed.

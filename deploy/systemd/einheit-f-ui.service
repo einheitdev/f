@@ -6,10 +6,30 @@ Wants=fd.service
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/einheit-f-ui \
-    --bind 0.0.0.0 \
+# Loopback by default. What this process renders is the entire
+# firewall state. It bound 0.0.0.0 with no login until 2026-08-16, and
+# firstboot's generated policy admitted 443 on the uplink zone, so a
+# stock box served its ruleset, zone topology, NAT table and live
+# conntrack to the internet.
+#
+# Every page now needs a login, against /etc/f/ui-users. There is no
+# default account: until one is created the dashboard serves only a
+# page saying how to create one.
+#
+#   sudo einheit-f set ui user <name> role admin
+#
+# Reach it over an SSH tunnel:
+#   ssh -L 8443:127.0.0.1:443 <box>   then http://127.0.0.1:8443/
+#
+# To serve it on a management address instead, add --tls-cert and
+# --tls-key and change --bind. Plain HTTP on anything but loopback is
+# refused at startup unless --insecure-http is given, because the
+# password and the session cookie would cross the network in clear.
+ExecStart=/usr/bin/einheit-f-ui \
+    --bind 127.0.0.1 \
     --port 443 \
     --socket ipc:///run/f/control.sock \
+    --users-file /etc/f/ui-users \
     --templates /usr/share/einheit-ui/templates \
     --assets /usr/share/einheit-ui/assets
 Restart=on-failure

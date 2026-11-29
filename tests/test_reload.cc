@@ -8,6 +8,8 @@
 
 #include <gtest/gtest.h>
 
+#include <unistd.h>
+
 #include <filesystem>
 #include <fstream>
 
@@ -154,5 +156,60 @@ TEST(ReloadRunCompiler, MissingBinarySurfacesSpawnError) {
                  == ReloadError::kCompileFailed);
 }
 
+// finding/2026-08-17-reload-swallows-current-symlink-swap-failure.
+// `current` was moved after the attach and a failure only logged, so
+// the kernel could run a policy that nothing on disk named, and the
+// confirm window recorded the OLD bundle as the one being confirmed.
+class CurrentSymlinkTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    dir_ = std::filesystem::temp_directory_path() /
+           ("f_current_link_" + std::to_string(::getpid()) + "_" +
+            ::testing::UnitTest::GetInstance()->current_test_info()
+                ->name());
+    std::filesystem::remove_all(dir_);
+    std::filesystem::create_directories(dir_ / "v1");
+    std::filesystem::create_directories(dir_ / "v2");
+    std::filesystem::create_symlink("v1", dir_ / "current");
+  }
+  void TearDown() override {
+    std::filesystem::permissions(dir_, std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::add);
+    std::filesystem::remove_all(dir_);
+  }
+  std::filesystem::path dir_;
+};
+
+TEST_F(CurrentSymlinkTest, StageThenCommitMovesCurrent) {
+  ASSERT_TRUE(StageCurrentSymlink(dir_, "v2").has_value());
+  // Staging alone must not move what the next boot loads.
+  EXPECT_EQ(std::filesystem::read_symlink(dir_ / "current"), "v1");
+  ASSERT_TRUE(CommitCurrentSymlink(dir_).has_value());
+  EXPECT_EQ(std::filesystem::read_symlink(dir_ / "current"), "v2");
+  EXPECT_FALSE(std::filesystem::exists(dir_ / ".current.new"));
+}
+
+TEST_F(CurrentSymlinkTest, AnUnwritableDirectoryIsRefusedAtStage) {
+  if (::geteuid() == 0) GTEST_SKIP() << "root ignores the mode";
+  // Read-only: the reload must be refused here, before the kernel is
+  // touched, not discovered after the new policy is already attached.
+  std::filesystem::permissions(
+      dir_, std::filesystem::perms::owner_read |
+                std::filesystem::perms::owner_exec);
+  auto st = StageCurrentSymlink(dir_, "v2");
+  ASSERT_FALSE(st.has_value());
+  EXPECT_NE(st.error().find(".current.new"), std::string::npos)
+      << st.error();
+  EXPECT_EQ(std::filesystem::read_symlink(dir_ / "current"), "v1");
+}
+
+TEST_F(CurrentSymlinkTest, CommitWithoutAStageIsAnErrorNotASilentNoop) {
+  auto c = CommitCurrentSymlink(dir_);
+  ASSERT_FALSE(c.has_value());
+  EXPECT_NE(c.error().find("current"), std::string::npos) << c.error();
+  EXPECT_EQ(std::filesystem::read_symlink(dir_ / "current"), "v1");
+}
+
 }  // namespace
 }  // namespace f
+

@@ -27,6 +27,8 @@ from typing import Any
 
 import yaml
 
+from . import topology as topo
+
 
 @dataclass(frozen=True)
 class Packet:
@@ -102,6 +104,10 @@ class PktCase:
   # new_port, kind)` where kind is 'snat' or 'dnat'.
   nat_masq_ip: int = None  # type: ignore[assignment]
   nat_mappings: tuple = ()
+  # v0.4 § 6.3: the network a redirect is forwarded through — the box's
+  # interfaces, routes and neighbours (`fwl.topology`). None for a case
+  # that asserts only the verdict and the destination zone.
+  topology: topo.Topology | None = None
 
 
 @dataclass(frozen=True)
@@ -836,6 +842,11 @@ def build_packet(fields: dict[str, Any]) -> Packet:
     decoded = dict(fields)
     decoded.setdefault("src_ip", src_ip)
     decoded.setdefault("dst_ip", dst_ip)
+    # The builder writes 64 when the .pkt does not say; without
+    # this the interpreter would read no value where the BPF
+    # program reads 64, and the two oracles would disagree about
+    # a packet neither of them was wrong about.
+    decoded.setdefault("ttl", 64)
     decoded.setdefault("src_port", src_port)
     decoded.setdefault("dst_port", dst_port)
     _set_tcp_flag_decoded(decoded, fields)
@@ -850,6 +861,11 @@ def build_packet(fields: dict[str, Any]) -> Packet:
     decoded = dict(fields)
     decoded.setdefault("src_ip", src_ip)
     decoded.setdefault("dst_ip", dst_ip)
+    # The builder writes 64 when the .pkt does not say; without
+    # this the interpreter would read no value where the BPF
+    # program reads 64, and the two oracles would disagree about
+    # a packet neither of them was wrong about.
+    decoded.setdefault("ttl", 64)
     decoded.setdefault("src_port", src_port)
     decoded.setdefault("dst_port", dst_port)
   elif proto == "icmp":
@@ -867,6 +883,11 @@ def build_packet(fields: dict[str, Any]) -> Packet:
     decoded.pop("code", None)
     decoded.setdefault("src_ip", src_ip)
     decoded.setdefault("dst_ip", dst_ip)
+    # The builder writes 64 when the .pkt does not say; without
+    # this the interpreter would read no value where the BPF
+    # program reads 64, and the two oracles would disagree about
+    # a packet neither of them was wrong about.
+    decoded.setdefault("ttl", 64)
     decoded["icmp_type"] = icmp_type
     decoded["icmp_code"] = icmp_code
   elif proto == "icmperr":
@@ -884,6 +905,10 @@ def build_packet(fields: dict[str, Any]) -> Packet:
   opt_len = max(0, (ihl - 5) * 4)
   options = b"\x01" * opt_len
   total_len = 20 + opt_len + len(l4)
+  # 64 is what Linux sends and what every corpus packet meant before
+  # `ttl:` existed, so an unset field keeps every existing .pkt byte
+  # for byte identical.
+  ttl = int(fields.get("ttl", 64))
   ip_header = struct.pack(
     ">BBHHHBBH4s4s",
     0x40 | (ihl & 0x0F),          # version=4, IHL as requested
@@ -891,7 +916,7 @@ def build_packet(fields: dict[str, Any]) -> Packet:
     total_len,
     0,                            # id
     0,                            # flags + frag offset
-    64,                           # TTL
+    ttl,                          # TTL
     proto_num,
     0,                            # checksum placeholder
     _ipv4_to_bytes(src_ip, "src_ip"),
@@ -995,6 +1020,9 @@ _TOP_LEVEL_KEYS = frozenset({
   # v0.4 § 6: names the ingress zone (which @xdp block) for a multi-zone
   # unit. Omitted for single-zone files.
   "ingress_zone",
+  # v0.4 § 6.3: the interfaces, routes and neighbours a redirect is
+  # forwarded through (`fwl.topology`). Single-packet cases only.
+  "topology",
 })
 _TEST_PACKET_KEYS = frozenset({"builder", "truncate_to"})
 _EXPECTED_KEYS = frozenset({
@@ -1010,6 +1038,11 @@ _EXPECTED_KEYS = frozenset({
   # NAT rewrite. A mapping of {src_ip, dst_ip, src_port, dst_port} —
   # only the keys present are checked. Verified by both oracles.
   "output_packet",
+  # v0.4 § 6.3, with a `topology:`: the interfaces the frame is
+  # transmitted on (a list of names, compared as a set), and the
+  # `fwl_route_stats` slots the forward incremented ({name: delta}, the
+  # complete set — a slot not listed must not have moved).
+  "egress", "route_stats",
 })
 # v0.4 adds `conntrack`; Phase 5 adds `nat` (masquerade IP + pre-seeded
 # reply mappings) alongside the v0.1 `rate_limit` bucket state.
@@ -1021,6 +1054,9 @@ _OUTPUT_PACKET_KEYS = frozenset({
   # the error to the right host while leaving it describing somebody
   # else's connection — which the receiving stack would discard.
   "inner_src_ip", "inner_dst_ip", "inner_src_port", "inner_dst_port",
+  # v0.4 § 6.3: a routed frame is re-addressed to its next hop and its
+  # TTL decremented. MACs are lower-case colon-separated strings.
+  "eth_src", "eth_dst", "ttl",
 })
 _NAT_STATE_KEYS = frozenset({"masq_ip", "mappings"})
 _NAT_MAPPING_KEYS = frozenset({
@@ -1270,6 +1306,12 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
     _reject_unknown_keys(raw, _SEQUENCE_STEP_KEYS, f"sequence[{i}]")
     if "builder" not in raw or "expected" not in raw:
       raise ValueError(f"sequence[{i}] requires builder and expected")
+    for key in ("egress", "route_stats"):
+      if key in raw["expected"]:
+        raise ValueError(
+          f"sequence[{i}].expected.{key} needs a topology, which a "
+          f"sequence case cannot carry"
+        )
     _reject_unknown_keys(
       raw["expected"], _EXPECTED_KEYS, f"sequence[{i}].expected"
     )
@@ -1280,6 +1322,10 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
       packet=packet,
       expected=raw["expected"],
     ))
+  if doc.get("topology") is not None:
+    # The netns oracle builds the box once per packet; a sequence would
+    # need it carried across steps, and nothing does that yet.
+    raise ValueError("a sequence case cannot carry a topology")
   _seq_nat = _parse_nat_state((doc.get("state") or {}).get("nat"))
   return PktCase(
     name=doc["name"],
@@ -1350,6 +1396,17 @@ def load(path: Path) -> PktCase:
       doc["expected"]["output_packet"], _OUTPUT_PACKET_KEYS,
       "expected.output_packet",
     )
+  net = (topo.parse(doc["topology"])
+         if doc.get("topology") is not None else None)
+  for key in ("egress", "route_stats"):
+    if key in doc["expected"] and net is None:
+      # Without a topology there is no egress to name: the assertion
+      # would be checked against nothing and pass.
+      raise ValueError(f"expected.{key} requires a topology block")
+  if net is not None and doc["expected"].get("log_events"):
+    # The netns oracle does not read the log ring; asserting events
+    # there would be checked by one oracle only.
+    raise ValueError("a topology case cannot assert log_events")
 
   return PktCase(
     name=doc["name"],
@@ -1364,6 +1421,7 @@ def load(path: Path) -> PktCase:
     ingress_zone=doc.get("ingress_zone"),
     nat_masq_ip=nat_masq_ip,
     nat_mappings=nat_mappings,
+    topology=net,
   )
 
 

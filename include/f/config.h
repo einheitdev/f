@@ -7,10 +7,12 @@
 #include <chrono>
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "f/bundle_guard.h"
 #include "f/error.h"
 
 namespace f {
@@ -23,19 +25,66 @@ enum class ConfigError : uint8_t {
 
 /// Parsed fd.yaml — populated from disk by ParseConfigFile.
 /// Each field has a sensible default; missing keys leave them.
+///
+/// A bad *value* never fails the parse. This is a firewall: a typo
+/// in fd.yaml stopping the box from filtering is a worse outcome
+/// than a defaulted field, and `fd` has always behaved this way. But
+/// the default is not applied silently — every rejected value lands
+/// in `problems`, and `fd` logs each one at boot, because a setting
+/// the operator wrote and the box is not doing is exactly the thing
+/// he will otherwise believe is in force.
 struct DaemonConfig {
   // ---- Engine settings ----
   std::vector<std::string> interfaces;
-  std::string socket_addr = "ipc:///tmp/fd-control.sock";
+  // These are THE defaults, not a second copy of them. `fd`
+  // initialises its own variables from a default-constructed
+  // DaemonConfig, because the moment the two disagreed, a config
+  // file that merely omitted `socket:` would move the socket and the
+  // CLI would stop finding the daemon. That is not hypothetical --
+  // this field said ipc:///tmp/fd-control.sock while fd used
+  // ipc:///run/f/control.sock, and it went unnoticed for exactly as
+  // long as nothing read this struct.
+  std::string socket_addr = "ipc:///run/f/control.sock";
   std::string pin_path = "/sys/fs/bpf/f";
+  /// Unix group allowed to reach the control socket. Empty (the
+  /// default) means owner-only, mode 0600.
+  ///
+  /// Deliberately restrictive by default. Whoever can open that
+  /// socket controls the firewall outright -- there is no role check
+  /// behind it -- so widening it has to be something an operator
+  /// wrote down, not something they inherited.
+  std::string control_group;
   std::string log_level = "info";
 
   // ---- Watcher settings ----
   bool watch_enabled = false;
   std::chrono::seconds watch_interval{5};
   std::string watch_source;
-  std::string watch_compiled_dir = "/usr/share/f/compiled";
+  // Empty on purpose. `fd` falls back to the bundle root when this
+  // is unset, so an on-demand reload updates the same `current`
+  // symlink the cold-boot path reads. A baked-in default here would
+  // silently send reloads somewhere else.
+  std::string watch_compiled_dir;
   std::string watch_fwl = "fwl";
+
+  // ---- Conntrack settings ----
+  //
+  // How long an idle flow stays in the table, and how often the
+  // daemon sweeps for expired ones. These were struct defaults with
+  // no way to reach them, which made `egress:` advice to "lower
+  // conntrack.timeout_s" name a knob that did not exist.
+  uint32_t conntrack_timeout_s = 300;
+  uint32_t conntrack_gc_interval_s = 30;
+
+  // ---- Anti-lockout settings, from the `bundle:` block ----
+  int bundle_max_attempts = 2;
+  GuardPolicy bundle_policy = GuardPolicy::kFallback;
+
+  // ---- What was in the file and is not in force ----
+  //
+  // Every entry is one key whose written value was rejected, with
+  // the default that is being used instead. Empty on a clean file.
+  std::vector<std::string> problems;
 };
 
 /// Parse a YAML config file. Missing optional keys leave the
@@ -47,6 +96,45 @@ auto ParseConfigFile(std::string_view path)
 /// testability — ParseConfigFile is a thin wrapper over this.
 auto ParseConfigString(std::string_view yaml)
     -> std::expected<DaemonConfig, Error<ConfigError>>;
+
+/// Whether a string names a log level, without applying it.
+///
+/// Split out so the config parser can reject a bad level while
+/// keeping the old one, rather than having to change the logger in
+/// order to find out whether it could.
+auto IsLogLevelName(const std::string& level) -> bool;
+
+/// Apply a level name to the running logger.
+///
+/// Shared so the startup path and the control command cannot disagree
+/// about what "debug" means -- the mapping used to live inline in
+/// `main`, where only startup could reach it.
+/// @return false when the name is not a level, having changed nothing.
+auto ApplyLogLevel(const std::string& level) -> bool;
+
+/// Rewrite `log_level:` in the config file at `path`, preserving
+/// everything else in it.
+///
+/// The daemon does this rather than the CLI: one writer on a
+/// root-owned file, and the process that persists the level is the
+/// one that already had the file open.
+/// @return an error string, or nothing on success.
+auto PersistLogLevel(const std::string& path,
+                     const std::string& level)
+    -> std::optional<std::string>;
+
+/// Rewrite one key inside a named top-level block of the config
+/// file, preserving comments and the rest of the file.
+///
+/// Scoped to the block on purpose: `enabled` is not a rare word in a
+/// config file, and a bare key search would silently turn on
+/// whichever section happened to come first. Returns an error
+/// message on failure, nullopt on success.
+auto PersistBlockKey(const std::string& path,
+                     const std::string& block,
+                     const std::string& key,
+                     const std::string& value)
+    -> std::optional<std::string>;
 
 }  // namespace f
 

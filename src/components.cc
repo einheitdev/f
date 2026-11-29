@@ -5,6 +5,7 @@
 #include "f/iface_mgr.h"
 
 #include <arpa/inet.h>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -43,16 +44,31 @@ auto XdpAttached(int ifindex) -> bool {
 
 }  // namespace
 
+auto IfaceMgr::Record(const std::vector<int>& ifindexes) -> void {
+  interfaces.clear();
+  interfaces.reserve(ifindexes.size());
+  for (int idx : ifindexes) {
+    IfAttach entry{};
+    entry.ifindex = idx;
+    if (!if_indextoname(static_cast<unsigned int>(idx), entry.name)) {
+      // Gone between attach and now; keep the slot so the count still
+      // matches what the kernel accepted, and say what it was.
+      std::snprintf(entry.name, sizeof(entry.name), "if%d", idx);
+    }
+    interfaces.push_back(entry);
+  }
+}
+
 auto IfaceMgr::GetState() const -> nlohmann::json {
   auto arr = nlohmann::json::array();
-  for (uint32_t i = 0; i < count; i++) {
+  for (uint32_t i = 0; i < count(); i++) {
     arr.push_back({
         {"name", interfaces[i].name},
         {"ifindex", interfaces[i].ifindex},
         {"xdp_attached", XdpAttached(interfaces[i].ifindex)},
     });
   }
-  return {{"interfaces", arr}, {"count", count}};
+  return {{"interfaces", arr}, {"count", count()}};
 }
 
 auto IfaceMgr::SetState(const nlohmann::json& j)
@@ -78,6 +94,8 @@ auto ConntrackMgr::GetState() const -> nlohmann::json {
   return {
       {"enabled", enabled},
       {"timeout_s", timeout_s},
+      {"closed_timeout_s", closed_timeout_s},
+      {"closed", last_closed},
       {"gc_interval_s", gc_interval_s},
       {"entries", entries},
       {"total_evicted", total_evicted},
@@ -104,20 +122,39 @@ auto ConntrackMgr::RunGc(uint64_t now_ns) -> uint32_t {
   }
   uint64_t timeout_ns =
       static_cast<uint64_t>(timeout_s) * 1'000'000'000ULL;
+  const uint64_t closed_ns =
+      static_cast<uint64_t>(closed_timeout_s) * 1'000'000'000ULL;
   ConnKey key{}, next{};
   ConnValue val{};
   std::vector<ConnKey> stale;
+  uint32_t closed_seen = 0;
   while (bpf_map_get_next_key(
              map_fd, &key, &next) == 0) {
     if (bpf_map_lookup_elem(
             map_fd, &next, &val) == 0) {
+      // A connection both ends have finished with is not idle
+      // traffic waiting to resume; it is over. The datapath sets one
+      // `state` bit per direction on a FIN, so both bits mean each
+      // end said it was done and the entry can go in seconds rather
+      // than occupy a slot for the full idle timeout.
+      //
+      // Not deleted the moment the second FIN lands, on purpose: the
+      // final ACK is still to come, and an entry deleted before it
+      // arrives makes that ACK read INVALID -- a firewall dropping
+      // the last packet of every clean close.
+      const bool closed =
+          (val.state & kConnFinBoth) == kConnFinBoth ||
+          (val.state & kConnReset) != 0;
+      const uint64_t limit = closed ? closed_ns : timeout_ns;
+      if (closed) closed_seen++;
       if (now_ns > val.last_seen_ns &&
-          now_ns - val.last_seen_ns > timeout_ns) {
+          now_ns - val.last_seen_ns > limit) {
         stale.push_back(next);
       }
     }
     key = next;
   }
+  last_closed = closed_seen;
   uint32_t evicted = 0;
   for (const auto& k : stale) {
     if (bpf_map_delete_elem(map_fd, &k) == 0) {

@@ -14,6 +14,17 @@
 # See the result:  f-sysconf -c /etc/f/system.yaml show
 # Apply it with:   f-sysconf -c /etc/f/system.yaml apply
 
+# Who owns each port's name, addresses, MTU and routes. `f`: this box
+# is an appliance and f writes its networkd units. `external`: the host
+# already has a network (cloud-init, netplan, NetworkManager) and keeps
+# it; f only puts ports in zones and filters them, writes no networkd
+# unit, and runs no networkctl, hostnamectl or timedatectl. An
+# interface can override it with its own `addressing:`.
+#
+# Left out, it is `f`. On a host that already had a network, write
+# `addressing: external` here, or f owns every port declared below.
+addressing: f
+
 zones:
   # The office-facing port. Nothing is bound here, and that is the
   # point.

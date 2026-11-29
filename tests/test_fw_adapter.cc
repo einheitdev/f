@@ -235,4 +235,70 @@ TEST_F(FwAdapterTest, RenderErrorResponse) {
             std::string::npos);
 }
 
+// `einheit-f --format json show version | jq` is how a fleet script
+// asks what a box runs. The mismatch sentence used to be written to
+// the same stream after the JSON, so the one case a script most needs
+// to see — CLI and daemon from different builds — was the case that
+// broke the parse.
+TEST_F(FwAdapterTest, ShowVersionJsonStaysParseableOnAMismatch) {
+  const auto* cmd = FindCommand("show version");
+  ASSERT_NE(cmd, nullptr);
+  auto resp = MakeResponse({{"cli_version", "0.4.0"},
+                            {"cli_git_sha", "aaaaaaa-dirty"},
+                            {"fd_running", true},
+                            {"fd_version", "0.4.0"},
+                            {"fd_git_sha", "bbbbbbb"}});
+  std::ostringstream out;
+  render::TerminalCaps caps{};
+  caps.colors = render::ColorDepth::None;
+  caps.width = 80;
+  render::Renderer r(out, caps, render::OutputFormat::Json);
+  adapter_->RenderResponse(*cmd, resp, r);
+  const auto parsed = json::parse(out.str(), nullptr, false);
+  EXPECT_FALSE(parsed.is_discarded()) << out.str();
+  EXPECT_EQ(out.str().find("different builds"), std::string::npos);
+}
+
+TEST_F(FwAdapterTest, ShowVersionTableStillSaysTheBuildsDiffer) {
+  const auto* cmd = FindCommand("show version");
+  ASSERT_NE(cmd, nullptr);
+  auto text = RenderToString(
+      *cmd, MakeResponse({{"cli_git_sha", "aaaaaaa"},
+                          {"fd_running", true},
+                          {"fd_git_sha", "bbbbbbb"}}));
+  EXPECT_NE(text.find("different builds"), std::string::npos) << text;
+}
+
+// The f commit alone does not identify a build: the same f commit
+// against a different einheit-cli is a different CLI. Both framework
+// commits are drawn, with where each came from.
+TEST_F(FwAdapterTest, ShowVersionNamesTheFrameworkCommits) {
+  const auto* cmd = FindCommand("show version");
+  ASSERT_NE(cmd, nullptr);
+  auto text = RenderToString(
+      *cmd, MakeResponse({{"cli_git_sha", "aaaaaaa"},
+                          {"fd_running", false},
+                          {"cli_framework_git_sha", "ccccccc"},
+                          {"cli_framework_origin", "pin"},
+                          {"ui_framework_git_sha", "ddddddd"},
+                          {"ui_framework_origin", "sibling"}}));
+  EXPECT_NE(text.find("einheit-cli"), std::string::npos) << text;
+  EXPECT_NE(text.find("ccccccc"), std::string::npos) << text;
+  EXPECT_NE(text.find("einheit-ui"), std::string::npos) << text;
+  EXPECT_NE(text.find("ddddddd"), std::string::npos) << text;
+  EXPECT_NE(text.find("sibling"), std::string::npos) << text;
+}
+
+// An answer without the framework keys (the shape before they
+// existed) draws no empty rows for them.
+TEST_F(FwAdapterTest, ShowVersionWithoutFrameworkKeysDrawsNoRows) {
+  const auto* cmd = FindCommand("show version");
+  ASSERT_NE(cmd, nullptr);
+  auto text = RenderToString(
+      *cmd, MakeResponse({{"cli_git_sha", "aaaaaaa"},
+                          {"fd_running", false}}));
+  EXPECT_EQ(text.find("einheit-cli"), std::string::npos) << text;
+}
+
 }  // namespace
+

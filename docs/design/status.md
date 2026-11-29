@@ -27,7 +27,7 @@ A Linux XDP firewall with a C++23 userspace daemon, a REST/HTMX API server, and 
 | `fd` watcher thread | working | poll-based mtime detection, configurable interval, atomic flag for main-thread consumption |
 | Reload pipeline | working | spawn fwl via posix_spawnp (no shell) → parse manifest → A/B swap rules → load new BPF object → atomic XDP swap via `XDP_FLAGS_REPLACE` → update `current` symlink. Rolls back on failure |
 | `fd.yaml` config | working | YAML schema with engine + watcher sections, sensible defaults, CLI flags override file values |
-| Rule persistence | partial | bundle directories (`/usr/share/f/compiled/<version>/`) preserve every successful reload; `current` symlink names the live one. The starting state on cold boot is still whatever's in `current` |
+| Rule persistence | partial | bundle directories (`/var/lib/f/compiled/<version>/`) preserve every successful reload; `current` symlink names the live one. The starting state on cold boot is still whatever's in `current` |
 | Rate limiting in XDP | not started | `kRateLimit` action exists but no logic in `fw.bpf.c` (FWL programs implement their own via `rate_limit()` builtin) |
 | Conntrack GC | missing | `conntrack_timeout_s` config field unused |
 | `kReloadProg` ZMQ command | stubbed | enum value exists, handler empty (the watcher path obsoletes most of its use) |
@@ -56,8 +56,8 @@ watch:
   enabled: true
   interval: 5s
   source: /etc/f/rules.fw
-  compiled_dir: /usr/share/f/compiled
-  fwl: /usr/local/bin/fwl
+  compiled_dir: /var/lib/f/compiled
+  fwl: /usr/bin/fwl
 ```
 
 ```
@@ -65,7 +65,7 @@ sudo ./build/fd -c /etc/f/fd.yaml run        # starts daemon + watcher
 
 # Edit /etc/f/rules.fw — within `interval` seconds:
 #   watcher: change detected
-#   reload: compiling … -> /usr/share/f/compiled/<version>
+#   reload: compiling … -> /var/lib/f/compiled/<version>
 #   reload: ok version=… rules_installed=…
 # Tier 2 programs are atomically swapped on every attached interface.
 ```

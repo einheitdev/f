@@ -53,6 +53,52 @@ enum class Cmd : uint8_t {
   /// must hear `unknown command`, not a reply in a shape it will
   /// misread.
   kGetFwlRules = 13,
+  /// Change the running log level, and persist it.
+  ///
+  /// The payload is the level name. Persistence is the point rather
+  /// than a convenience: the reason to raise the level is usually
+  /// that something killed the box, and a level that reverted on
+  /// reboot would be off again exactly when the next occurrence
+  /// happened.
+  ///
+  /// The DAEMON writes the config file, not the CLI. One writer means
+  /// no race on a root-owned file, it works when the operator is not
+  /// root, and the process that persists it is the one that already
+  /// had it open -- so "changed but not persisted" is a state it can
+  /// report rather than a thing it cannot know.
+  kSetLogLevel = 14,
+
+  /// Turn source-file autoreload on or off, and set its poll
+  /// interval. Payload is "on", "off", or "interval:<seconds>".
+  ///
+  /// The daemon owns this for the same reason it owns the log
+  /// level, plus one more: the watcher is a live thread. Rewriting
+  /// the config file from outside would change what a restart does
+  /// without changing what the running box does, and the gap
+  /// between those two is exactly the kind of thing an operator
+  /// discovers at the worst moment.
+  kSetAutoreload = 15,
+
+  /// Change the conntrack idle timeout or GC sweep interval.
+  /// Payload is "timeout:<seconds>" or "gc_interval:<seconds>".
+  ///
+  /// Runtime, because the case that needs it is a table filling up
+  /// on a running box: `egress:` already tells the operator to lower
+  /// the timeout, and until now that advice named nothing he could
+  /// reach.
+  kSetConntrack = 16,
+
+  /// Reload the policy and arm a revert timer. Payload is the
+  /// window in minutes.
+  ///
+  /// The counterpart of `apply system confirmed`, and it exists for
+  /// the sharper case: a policy that loads cleanly and drops the
+  /// operator's own traffic looks, from inside the box, exactly like
+  /// one that worked.
+  kReloadProgConfirmed = 17,
+
+  /// Confirm the pending policy and disarm the timer.
+  kConfirmProg = 18,
 };
 
 }  // namespace f

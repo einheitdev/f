@@ -1,0 +1,18 @@
+# Debian 13 packages a clean machine needs to build f. One per line;
+# read by the Dockerfile's builder stage, the CI workflows and
+# docs/install.md. Comments and blank lines are ignored.
+ca-certificates
+git
+cmake
+ninja-build
+clang
+lld
+pkg-config
+libbpf-dev
+libzmq3-dev
+cppzmq-dev
+libsodium-dev
+libyaml-cpp-dev
+libssl-dev
+libasio-dev
+python3

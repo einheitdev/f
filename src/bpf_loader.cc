@@ -57,13 +57,19 @@ auto FindMap(struct bpf_object* obj, const char* name)
 // a native attach outright — and there the program must run in generic
 // mode to work at all. Returns 0 on success (sets *generic to whether
 // the fallback was used), else the errno from the generic attempt.
-auto AttachXdpFallback(int ifindex, int prog_fd, bool* generic) -> int {
-  int err = bpf_xdp_attach(ifindex, prog_fd, XDP_FLAGS_DRV_MODE, nullptr);
+// `extra` is OR-ed into both attempts; a cold attach to an empty
+// interface passes XDP_FLAGS_UPDATE_IF_NOEXIST so that a program
+// appearing between the check and the attach is refused, not replaced.
+auto AttachXdpFallback(int ifindex, int prog_fd, bool* generic,
+                       __u32 extra = 0) -> int {
+  int err = bpf_xdp_attach(ifindex, prog_fd, XDP_FLAGS_DRV_MODE | extra,
+                           nullptr);
   if (!err) {
     if (generic) *generic = false;
     return 0;
   }
-  int gerr = bpf_xdp_attach(ifindex, prog_fd, XDP_FLAGS_SKB_MODE, nullptr);
+  int gerr = bpf_xdp_attach(ifindex, prog_fd, XDP_FLAGS_SKB_MODE | extra,
+                            nullptr);
   if (!gerr) {
     if (generic) *generic = true;
     return 0;
@@ -72,6 +78,35 @@ auto AttachXdpFallback(int ifindex, int prog_fd, bool* generic) -> int {
 }
 
 }  // namespace
+
+auto AttachedIfindexes(const ZoneBundleHandles& handles)
+    -> std::vector<int> {
+  std::vector<int> out;
+  for (const auto& prog : handles.programs) {
+    out.insert(out.end(), prog.ifindexes.begin(), prog.ifindexes.end());
+  }
+  return out;
+}
+
+auto IsFwlXdpProgramName(std::string_view name) -> bool {
+  return name.starts_with("fwl_");
+}
+
+auto QueryIncumbentXdp(int ifindex) -> IncumbentXdp {
+  IncumbentXdp inc;
+  __u32 id = 0;
+  if (bpf_xdp_query_id(ifindex, 0, &id) != 0 || id == 0) return inc;
+  inc.id = id;
+  int fd = bpf_prog_get_fd_by_id(id);
+  if (fd < 0) return inc;
+  struct bpf_prog_info info = {};
+  __u32 len = sizeof(info);
+  if (bpf_prog_get_info_by_fd(fd, &info, &len) == 0) {
+    inc.name = info.name;
+  }
+  close(fd);
+  return inc;
+}
 
 auto DetachXdp(int ifindex)
     -> std::expected<void, Error<BpfError>> {
@@ -174,6 +209,17 @@ auto ResolveZoneIfindexes(const std::vector<std::string>& ifaces)
 }
 
 }  // namespace
+
+auto FillDevmap(const std::vector<int>& ifindexes, const DevmapWrite& write)
+    -> std::optional<DevmapWriteFailure> {
+  for (uint32_t slot = 0; slot < ifindexes.size(); ++slot) {
+    int rc = write(slot, static_cast<uint32_t>(ifindexes[slot]));
+    if (rc != 0) {
+      return DevmapWriteFailure{slot, ifindexes[slot], rc < 0 ? -rc : rc};
+    }
+  }
+  return std::nullopt;
+}
 
 auto FirstZoneIpv4(const std::vector<std::string>& ifaces)
     -> uint32_t {
@@ -320,12 +366,18 @@ auto ParseTableSpecs(std::string_view bundle_dir)
     spec.map_name = row["map"].get<std::string>();
     spec.id = row.value("id", 0u);
     std::string kind = row.value("kind", std::string("cidr4"));
-    if (kind != "cidr4" && kind != "cidr6") {
+    // cidr4/cidr6 are prefix tries fed from a file. ipv4/ipv6 are
+    // exact hashes the datapath writes. The two differ in map type,
+    // in whether a feed exists, and in whether the contents may be
+    // adopted across a reload, so the kind is not cosmetic.
+    if (kind != "cidr4" && kind != "cidr6" && kind != "ipv4" &&
+        kind != "ipv6") {
       return MakeError(BpfError::kLoadFailed,
           std::format("manifest table '{}' has unknown kind '{}'",
                       name, kind));
     }
-    spec.v6 = kind == "cidr6";
+    spec.v6 = kind == "cidr6" || kind == "ipv6";
+    spec.learned = kind == "ipv4" || kind == "ipv6";
     if (!row.contains("max") || !row["max"].is_number_unsigned()) {
       // Capacity is what makes "refuse rather than truncate"
       // enforceable. Guessing one would silently reinstate the
@@ -335,6 +387,24 @@ auto ParseTableSpecs(std::string_view bundle_dir)
                       name));
     }
     spec.max_entries = row["max"].get<uint32_t>();
+    if (spec.learned) {
+      // No feed to name, and a ttl instead. The ttl is enforced by the
+      // datapath on read; the daemon carries it so `show` can say how
+      // long an entry lives without re-reading the policy, and so a
+      // reload can refuse to adopt a map whose ttl changed -- entries
+      // inserted under a 60s rule mean something different under 7d.
+      if (!row.contains("ttl") || !row["ttl"].is_number_unsigned() ||
+          row["ttl"].get<uint32_t>() == 0) {
+        return MakeError(BpfError::kLoadFailed,
+            std::format("manifest table '{}' is written by rules but "
+                        "declares no ttl; entries would never expire "
+                        "and the map would fill with history nobody "
+                        "asked to keep", name));
+      }
+      spec.ttl_s = row["ttl"].get<uint32_t>();
+      specs.push_back(spec);
+      continue;
+    }
     if (!row.contains("source") || !row["source"].is_string() ||
         row["source"].get<std::string>().empty()) {
       return MakeError(BpfError::kLoadFailed,
@@ -1154,6 +1224,16 @@ auto LoadZoneBundle(std::string_view bundle_dir,
                    "against it; nothing to fill", spec.name);
       continue;
     }
+    if (spec.learned) {
+      // Nothing to read and nothing to reconcile: the contents were
+      // written by the datapath. Filling it from a file would be the
+      // opposite of what it is for, and leaving it out of
+      // `table_entries` is what stops the fed-table path touching it.
+      spdlog::info("table '{}' ({}): written by rules, ttl {}s -- "
+                   "no feed to load", spec.name, spec.map_name,
+                   spec.ttl_s);
+      continue;
+    }
     auto entries = ReadTableFeed(spec);
     if (!entries) {
       return std::unexpected(entries.error());
@@ -1663,16 +1743,27 @@ auto LoadZoneBundle(std::string_view bundle_dir,
                      zone, dest_zone, map_name);
         continue;
       }
+      // Slots 0..n-1, the zone's interfaces in declared order. The
+      // datapath finds a route's egress by matching ifindexes across
+      // every slot, so a write that fails is an interface no routed
+      // frame can leave through — and the return code used to be
+      // ignored, which made that silent.
       const auto& targets = dest_it->second;
-      for (uint32_t i = 0; i < targets.size(); ++i) {
-        uint32_t key = i;
-        uint32_t val = static_cast<uint32_t>(targets[i]);
-        bpf_map_update_elem(map_fd, &key, &val, BPF_ANY);
+      auto failed = FillDevmap(targets, [&](uint32_t slot, uint32_t ifindex) {
+        return bpf_map_update_elem(map_fd, &slot, &ifindex, BPF_ANY);
+      });
+      if (failed) {
+        return bail(BpfError::kLoadFailed,
+            std::format("zone '{}' redirects to '{}': writing ifindex {} "
+                        "to slot {} of '{}' failed ({}); no frame could "
+                        "leave through that interface",
+                        zone, dest_zone, failed->ifindex, failed->slot,
+                        map_name, std::strerror(failed->error)));
       }
       if (targets.empty()) {
         // Same shape as the attach count: the map exists, so the load
-        // proceeds, but `redirect to <dest>` looks up slot 0 of an
-        // empty devmap and the frame is dropped. "0 ifaces" at info,
+        // proceeds, but `redirect to <dest>` finds slot 0 of the
+        // devmap empty and the frame is dropped. "0 ifaces" at info,
         // next to a successful load, is not something anybody reads.
         spdlog::warn(
             "zone '{}' redirects to '{}' but that zone has no "
@@ -1723,8 +1814,31 @@ auto LoadZoneBundle(std::string_view bundle_dir,
         // where it does not — the RTL8125 (`r8169`) has no native XDP
         // at all and rejects the attach outright, so without the
         // fallback fd cannot run on that hardware.
+        //
+        // What is already there decides how. Nothing: attach with
+        // UPDATE_IF_NOEXIST. Our own program, left by an fd that died
+        // or restarted (an XDP attachment outlives its process):
+        // replace it, which is the restart working. Anyone else's:
+        // refuse and name it. Without this check a cold start on a
+        // Kubernetes node silently evicted the CNI's program.
+        const IncumbentXdp inc = QueryIncumbentXdp(ifindex);
+        if (inc.id != 0 && !IsFwlXdpProgramName(inc.name)) {
+          char ifname[IF_NAMESIZE] = {};
+          if_indextoname(static_cast<unsigned>(ifindex), ifname);
+          return bail(BpfError::kAttachFailed,
+              std::format("zone '{}': interface {} (ifindex {}) already "
+                          "runs XDP program id {} '{}', which fd did not "
+                          "attach; refusing to replace it. Detach it "
+                          "first if it is meant to go: ip link set dev {} "
+                          "xdp off",
+                          zone, ifname, ifindex, inc.id,
+                          inc.name.empty() ? "?" : inc.name, ifname));
+        }
+        const __u32 extra =
+            inc.id == 0 ? XDP_FLAGS_UPDATE_IF_NOEXIST : 0;
         bool generic = false;
-        int aerr = AttachXdpFallback(ifindex, zh.prog_fd, &generic);
+        int aerr =
+            AttachXdpFallback(ifindex, zh.prog_fd, &generic, extra);
         if (aerr) {
           return bail(BpfError::kAttachFailed,
               std::format("attach zone '{}' to ifindex {} "

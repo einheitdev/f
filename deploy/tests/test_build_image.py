@@ -50,13 +50,13 @@ def test_a_rootfs_whose_binaries_load_passes(monkeypatch):
   assert build_image.check_binaries_load("/rootfs", manifest) == {}
 def test_an_unloadable_binary_is_named_with_its_library(monkeypatch):
   """The answer has to say which binary and which library."""
-  fake = FakeChroot({"/usr/local/bin/fd": ["libzmq.so.5",
-                                           "libyaml-cpp.so.0.8"]})
+  fake = FakeChroot({"/usr/bin/fd": ["libzmq.so.5",
+                                     "libyaml-cpp.so.0.8"]})
   monkeypatch.setattr(build_image.subprocess, "run", fake)
   manifest = f_install.load_manifest(MANIFEST)
   found = build_image.check_binaries_load("/rootfs", manifest)
-  assert found == {"/usr/local/bin/fd": ["libzmq.so.5",
-                                         "libyaml-cpp.so.0.8"]}
+  assert found == {"/usr/bin/fd": ["libzmq.so.5",
+                                   "libyaml-cpp.so.0.8"]}
 def test_every_binary_in_the_manifest_is_asked(monkeypatch):
   """A gate that skipped one binary would have missed this defect.
 
@@ -95,6 +95,11 @@ def test_the_libraries_the_binaries_need_are_in_the_package_list():
     "libbpf.so.1": "libbpf1",
     "libzmq.so.5": "libzmq5",
     "libyaml-cpp.so.0.8": "libyaml-cpp0.8",
+    # einheit-f-ui links these directly since Crow was built with SSL
+    # on (2026-08-16). One package ships both; note the t64 suffix
+    # from trixie's time_t transition.
+    "libssl.so.3": "libssl3t64",
+    "libcrypto.so.3": "libssl3t64",
   }
   manifest = f_install.load_manifest(MANIFEST)
   unaccounted = {}
@@ -173,3 +178,12 @@ def test_an_unreachable_mirror_stops_the_build_rather_than_hanging(
   assert "http://example/debian" in message
   assert "--mirror" in message
   assert "hang" in message
+def test_the_image_is_marked_as_the_appliance(tmp_path):
+  """firstboot owns the network only where this marker is."""
+  sys.path.insert(0, str(Path(__file__).resolve().parent.parent
+                         / "firstboot"))
+  import firstboot  # noqa: E402
+  marker = build_image.mark_appliance(tmp_path)
+  assert marker.exists()
+  assert "/" + str(marker.relative_to(tmp_path)) == (
+    firstboot.APPLIANCE_MARKER)

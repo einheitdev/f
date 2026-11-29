@@ -30,7 +30,7 @@ StartLimitBurst=3
 # rather than merely until the process has been exec'd.
 Type=notify
 NotifyAccess=main
-ExecStart=/usr/local/bin/fd -c /etc/f/fd.yaml run
+ExecStart=/usr/bin/fd -c /etc/f/fd.yaml run
 
 # Fail closed on the path fd cannot cover from inside itself.
 #
@@ -45,7 +45,7 @@ ExecStart=/usr/local/bin/fd -c /etc/f/fd.yaml run
 # Written with the same binary rather than `sh -c 'echo 0 > ...'` so
 # the reason is journalled under this unit's own identity, and so
 # there is one place that knows the path.
-ExecStopPost=-/usr/local/bin/fd close-forwarding
+ExecStopPost=-/usr/bin/fd close-forwarding
 
 CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN CAP_PERFMON CAP_SYS_RESOURCE
 AmbientCapabilities=CAP_BPF CAP_NET_ADMIN CAP_PERFMON CAP_SYS_RESOURCE
@@ -64,7 +64,13 @@ RestrictRealtime=true
 RestrictSUIDSGID=true
 SystemCallArchitectures=native
 
-ReadWritePaths=/sys/fs/bpf /usr/share/f/compiled /var/log/f
+# Bundles are state, under /var/lib/f (StateDirectory= below creates
+# it). The `-` path is the pre-0.2 location, writable for one release
+# so that a box still booting from it can also reload into it; it is
+# ignored where it does not exist. Remove it with kLegacyBundleDir in
+# include/f/paths.h.
+ReadWritePaths=/sys/fs/bpf /var/lib/f /var/log/f -/usr/share/f/compiled
+StateDirectory=f
 
 # /run/f is shared: fd puts control.sock there and f-confd puts
 # confd.sock there. systemd deletes a RuntimeDirectory when the unit
@@ -79,6 +85,17 @@ RuntimeDirectory=f
 RuntimeDirectoryPreserve=yes
 
 LimitMEMLOCK=infinity
+# A hung fd is invisible without this. The datapath keeps filtering
+# through a deadlock, so the only symptoms are silent: conntrack and
+# NAT stop being collected, autoreload stops reloading, and a pending
+# `reload firewall confirmed` never reverts — the dead-man's switch
+# is checked in the same loop that would be dead.
+#
+# fd pets this from its MAIN LOOP and from nowhere else, so the ping
+# stops when the work stops. 30s against a loop that runs every
+# 100ms is a wide margin; the point is to catch a stop, not a stall.
+# `Restart=on-failure` covers a watchdog timeout.
+WatchdogSec=30s
 Restart=on-failure
 RestartSec=2s
 TimeoutStopSec=10s

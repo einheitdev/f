@@ -1,0 +1,9 @@
+#!/bin/sh
+# f-firewall postrm. /etc/f and /var/lib/f are left alone on remove;
+# they are the box's configuration and its policy history.
+set -e
+
+if [ -d /run/systemd/system ]; then
+  systemctl daemon-reload || true
+fi
+exit 0

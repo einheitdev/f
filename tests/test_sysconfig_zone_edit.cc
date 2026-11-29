@@ -30,7 +30,14 @@ using f::sysconfig::InterfaceSeed;
 using f::sysconfig::Ipv6Stance;
 using f::sysconfig::ParseSystemConfigString;
 using f::sysconfig::SetDhcpServer;
+using f::sysconfig::ClearNtp;
+using f::sysconfig::ClearHostname;
+using f::sysconfig::ClearTimezone;
+using f::sysconfig::SetDhcpDnsServers;
+using f::sysconfig::SetHostname;
+using f::sysconfig::SetTimezone;
 using f::sysconfig::SetDnsForwarder;
+using f::sysconfig::SetNtp;
 using f::sysconfig::SetInterfaceZone;
 using f::sysconfig::SetZone;
 
@@ -458,6 +465,212 @@ TEST(SysconfigServiceEdit, RemovesADhcpServerAndItsReservations) {
 
 TEST(SysconfigServiceEdit, RefusesToRemoveOneThatIsNotThere) {
   auto out = ClearDhcpServer(kDoc, "wan");
+  EXPECT_FALSE(out.has_value());
+}
+
+TEST(SysconfigServiceEdit, AdvertisesResolversOverDhcp) {
+  auto dhcp = SetDhcpServer(kDoc, "lan", "10.10.0.50",
+                            "10.10.0.99");
+  ASSERT_TRUE(dhcp.has_value()) << dhcp.error();
+  auto out = SetDhcpDnsServers(*dhcp, "lan", {"9.9.9.9", "1.1.1.1"});
+  ASSERT_TRUE(out.has_value()) << out.error();
+  auto parsed = ParseSystemConfigString(*out);
+  ASSERT_TRUE(parsed.has_value());
+  ASSERT_EQ(parsed->dhcp.size(), 1u);
+  ASSERT_EQ(parsed->dhcp[0].dns_servers.size(), 2u);
+  EXPECT_EQ(parsed->dhcp[0].dns_servers[0], "9.9.9.9");
+  // The range it was bound with survives.
+  EXPECT_EQ(parsed->dhcp[0].range_start, "10.10.0.50");
+}
+
+// Empty is not "none" -- it restores the default, which is to point
+// clients at this box's own address on the zone.
+TEST(SysconfigServiceEdit, ClearingResolversRestoresTheDefault) {
+  auto dhcp = SetDhcpServer(kDoc, "lan", "10.10.0.50",
+                            "10.10.0.99");
+  ASSERT_TRUE(dhcp.has_value()) << dhcp.error();
+  auto set = SetDhcpDnsServers(*dhcp, "lan", {"9.9.9.9"});
+  ASSERT_TRUE(set.has_value()) << set.error();
+  auto cleared = SetDhcpDnsServers(*set, "lan", {});
+  ASSERT_TRUE(cleared.has_value()) << cleared.error();
+  auto parsed = ParseSystemConfigString(*cleared);
+  ASSERT_TRUE(parsed.has_value());
+  ASSERT_EQ(parsed->dhcp.size(), 1u);
+  EXPECT_TRUE(parsed->dhcp[0].dns_servers.empty());
+}
+
+// Resolvers are a property of a server, not of a zone: naming them
+// for a zone that serves no DHCP would write a setting nothing reads.
+TEST(SysconfigServiceEdit, ResolversNeedADhcpServerFirst) {
+  auto out = SetDhcpDnsServers(kDoc, "wan", {"9.9.9.9"});
+  ASSERT_FALSE(out.has_value());
+  EXPECT_NE(out.error().find("wan"), std::string::npos)
+      << out.error();
+}
+
+TEST(SysconfigServiceEdit, SetsTheTimezone) {
+  auto out = SetTimezone(kDoc, "Europe/Berlin");
+  ASSERT_TRUE(out.has_value()) << out.error();
+  auto parsed = ParseSystemConfigString(*out);
+  ASSERT_TRUE(parsed.has_value());
+  EXPECT_EQ(parsed->timezone, "Europe/Berlin");
+  EXPECT_NE(parsed->FindZone("lan"), nullptr);
+}
+
+TEST(SysconfigServiceEdit, TimezoneAndHostnameCoexist) {
+  auto named = SetHostname(kDoc, "f-plant-1");
+  ASSERT_TRUE(named.has_value()) << named.error();
+  auto zoned = SetTimezone(*named, "Europe/Berlin");
+  ASSERT_TRUE(zoned.has_value()) << zoned.error();
+  auto parsed = ParseSystemConfigString(*zoned);
+  ASSERT_TRUE(parsed.has_value());
+  EXPECT_EQ(parsed->hostname, "f-plant-1");
+  EXPECT_EQ(parsed->timezone, "Europe/Berlin");
+}
+
+TEST(SysconfigServiceEdit, RefusesAnEmptyTimezone) {
+  EXPECT_FALSE(SetTimezone(kDoc, "").has_value());
+}
+
+// The model's empty hostname means "this config does not govern the
+// name", which is a state an operator who set one has to be able to
+// get back to. Setting a name with no way to stop is a one-way door.
+TEST(SysconfigServiceEdit, UnmanagingTheNameIsNotRenamingToEmpty) {
+  auto named = SetHostname(kDoc, "box1");
+  ASSERT_TRUE(named.has_value()) << named.error();
+  auto cleared = ClearHostname(*named);
+  ASSERT_TRUE(cleared.has_value()) << cleared.error();
+  auto parsed = ParseSystemConfigString(*cleared);
+  ASSERT_TRUE(parsed.has_value());
+  EXPECT_TRUE(parsed->hostname.empty());
+  // Nothing else went with it.
+  EXPECT_NE(parsed->FindZone("lan"), nullptr);
+}
+
+TEST(SysconfigServiceEdit, UnmanagingTheZoneLeavesTheRest) {
+  auto zoned = SetTimezone(kDoc, "Europe/Berlin");
+  ASSERT_TRUE(zoned.has_value()) << zoned.error();
+  auto cleared = ClearTimezone(*zoned);
+  ASSERT_TRUE(cleared.has_value()) << cleared.error();
+  auto parsed = ParseSystemConfigString(*cleared);
+  ASSERT_TRUE(parsed.has_value());
+  EXPECT_TRUE(parsed->timezone.empty());
+  EXPECT_NE(parsed->FindZone("lan"), nullptr);
+}
+
+TEST(SysconfigServiceEdit, UnmanagingWhatWasNeverManagedIsRefused) {
+  EXPECT_FALSE(ClearHostname(kDoc).has_value());
+  EXPECT_FALSE(ClearTimezone(kDoc).has_value());
+}
+
+TEST(SysconfigServiceEdit, BothCanBeSetAndUnsetIndependently) {
+  auto both = SetTimezone(*SetHostname(kDoc, "box1"), "UTC");
+  ASSERT_TRUE(both.has_value()) << both.error();
+  auto no_name = ClearHostname(*both);
+  ASSERT_TRUE(no_name.has_value()) << no_name.error();
+  auto parsed = ParseSystemConfigString(*no_name);
+  ASSERT_TRUE(parsed.has_value());
+  EXPECT_TRUE(parsed->hostname.empty());
+  EXPECT_EQ(parsed->timezone, "UTC");
+}
+
+TEST(SysconfigServiceEdit, NamesTheBox) {
+  auto out = SetHostname(kDoc, "f-plant-1");
+  ASSERT_TRUE(out.has_value()) << out.error();
+  auto parsed = ParseSystemConfigString(*out);
+  ASSERT_TRUE(parsed.has_value());
+  EXPECT_EQ(parsed->hostname, "f-plant-1");
+  // The rest of the document survives the rename.
+  EXPECT_NE(parsed->FindZone("lan"), nullptr);
+}
+
+TEST(SysconfigServiceEdit, RenamingReplacesRatherThanRepeats) {
+  auto first = SetHostname(kDoc, "one");
+  ASSERT_TRUE(first.has_value()) << first.error();
+  auto again = SetHostname(*first, "two");
+  ASSERT_TRUE(again.has_value()) << again.error();
+  auto parsed = ParseSystemConfigString(*again);
+  ASSERT_TRUE(parsed.has_value());
+  EXPECT_EQ(parsed->hostname, "two");
+}
+
+TEST(SysconfigServiceEdit, RefusesAnEmptyName) {
+  EXPECT_FALSE(SetHostname(kDoc, "").has_value());
+}
+
+TEST(SysconfigServiceEdit, DeclaresWhereTheBoxLearnsTheTime) {
+  auto out = SetNtp(kDoc, "lan", {"0.pool.ntp.org"}, false);
+  ASSERT_TRUE(out.has_value()) << out.error();
+  auto parsed = ParseSystemConfigString(*out);
+  ASSERT_TRUE(parsed.has_value());
+  ASSERT_EQ(parsed->ntp.size(), 1u);
+  EXPECT_EQ(parsed->ntp[0].bind.zone, "lan");
+  ASSERT_EQ(parsed->ntp[0].upstreams.size(), 1u);
+  EXPECT_EQ(parsed->ntp[0].upstreams[0], "0.pool.ntp.org");
+}
+
+// Serving is opt-in, the same way DHCP is. A time server that
+// appeared because someone named an upstream would be answering a
+// zone nobody pointed it at.
+TEST(SysconfigServiceEdit, ServingTimeIsOptIn) {
+  auto out = SetNtp(kDoc, "lan", {"0.pool.ntp.org"}, false);
+  ASSERT_TRUE(out.has_value()) << out.error();
+  auto parsed = ParseSystemConfigString(*out);
+  ASSERT_TRUE(parsed.has_value());
+  ASSERT_EQ(parsed->ntp.size(), 1u);
+  EXPECT_FALSE(parsed->ntp[0].serve);
+
+  auto served = SetNtp(kDoc, "lan", {"0.pool.ntp.org"}, true);
+  ASSERT_TRUE(served.has_value()) << served.error();
+  auto p2 = ParseSystemConfigString(*served);
+  ASSERT_TRUE(p2.has_value());
+  ASSERT_EQ(p2->ntp.size(), 1u);
+  EXPECT_TRUE(p2->ntp[0].serve);
+}
+
+// Learning the time from nowhere is a state, not an omission --
+// `show time` reports it as untrusted rather than showing a clock
+// that merely looks plausible.
+TEST(SysconfigServiceEdit, TimeMayComeFromNowhere) {
+  auto out = SetNtp(kDoc, "lan", {}, false);
+  ASSERT_TRUE(out.has_value()) << out.error();
+  auto parsed = ParseSystemConfigString(*out);
+  ASSERT_TRUE(parsed.has_value());
+  ASSERT_EQ(parsed->ntp.size(), 1u);
+  EXPECT_TRUE(parsed->ntp[0].upstreams.empty());
+}
+
+TEST(SysconfigServiceEdit, RepointingTimeReplacesTheUpstreams) {
+  auto first = SetNtp(kDoc, "lan", {"0.pool.ntp.org"}, false);
+  ASSERT_TRUE(first.has_value()) << first.error();
+  auto again = SetNtp(*first, "lan", {"time.cloudflare.com"}, false);
+  ASSERT_TRUE(again.has_value()) << again.error();
+  auto parsed = ParseSystemConfigString(*again);
+  ASSERT_TRUE(parsed.has_value());
+  ASSERT_EQ(parsed->ntp.size(), 1u);
+  ASSERT_EQ(parsed->ntp[0].upstreams.size(), 1u);
+  EXPECT_EQ(parsed->ntp[0].upstreams[0], "time.cloudflare.com");
+}
+
+TEST(SysconfigServiceEdit, RemovesTheTimeService) {
+  auto set = SetNtp(kDoc, "lan", {"0.pool.ntp.org"}, false);
+  ASSERT_TRUE(set.has_value()) << set.error();
+  auto out = ClearNtp(*set, "lan");
+  ASSERT_TRUE(out.has_value()) << out.error();
+  auto parsed = ParseSystemConfigString(*out);
+  ASSERT_TRUE(parsed.has_value());
+  EXPECT_TRUE(parsed->ntp.empty());
+  // The zone survives the service; they are different statements.
+  EXPECT_NE(parsed->FindZone("lan"), nullptr);
+}
+
+TEST(SysconfigServiceEdit, RefusesToRemoveTimeThatIsNotThere) {
+  auto out = ClearNtp(kDoc, "lan");
+  EXPECT_FALSE(out.has_value());
+}
+
+TEST(SysconfigServiceEdit, RefusesTimeOnAnUndeclaredZone) {
+  auto out = SetNtp(kDoc, "nosuch", {"0.pool.ntp.org"}, false);
   EXPECT_FALSE(out.has_value());
 }
 

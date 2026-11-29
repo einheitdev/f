@@ -28,7 +28,7 @@ WAN_ADDR=203.0.113.1
 LAN_ADDR=10.0.0.1
 
 down() {
-  # Stop any packaged fd first: it shares the /tmp/fd.pid lock and the
+  # Stop any packaged fd first: it shares the /run/f/fd.pid lock and the
   # default pin root, and would otherwise attach to enp1s0 and collide
   # with the isolated test instance.
   systemctl stop fd.service >/dev/null 2>&1 || true
@@ -40,7 +40,7 @@ down() {
   # wrapper process whose cmdline merely mentions the fd path.
   pkill -f "$FD -c" 2>/dev/null || true
   sleep 0.3
-  rm -f /tmp/fd.pid 2>/dev/null || true
+  rm -f /run/f/fd.pid /tmp/fd.pid 2>/dev/null || true
   ip netns del lanhost 2>/dev/null || true
   ip netns del wanhost 2>/dev/null || true
   ip link del lan0 2>/dev/null || true

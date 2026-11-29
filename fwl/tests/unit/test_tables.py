@@ -627,6 +627,8 @@ class TestTheDaemonReadsWhatTheCompilerWrites:
       "kind": "cidr4",
       "max": 100000,
       "source": "/var/lib/f/feeds/corp.txt",
+      "ttl": None,
+      "lifetime": "external",
       "referenced": True,
     },
     "v6_blocklist": {
@@ -635,6 +637,8 @@ class TestTheDaemonReadsWhatTheCompilerWrites:
       "kind": "cidr6",
       "max": 100,
       "source": "/var/lib/f/feeds/corp6.txt",
+      "ttl": None,
+      "lifetime": "external",
       "referenced": True,
     },
   }

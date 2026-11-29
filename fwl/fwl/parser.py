@@ -113,7 +113,13 @@ def _span(token_or_tree) -> Span:
 # Required rather than defaulted: a table whose capacity or key width
 # was guessed would be wrong silently, and `source` has no sensible
 # default at all.
-_TABLE_ATTRS = frozenset({"kind", "max", "source"})
+_TABLE_ATTRS = frozenset({"kind", "max", "source", "ttl"})
+
+# A table is either fed from outside (`source`) or written by rules
+# (`ttl`). Both is contradictory -- an external feed would overwrite
+# what the policy learned -- and neither leaves a table nothing can
+# ever put an entry in.
+_TABLE_REQUIRED = frozenset({"kind", "max"})
 
 _PROTO_FROM_KEYWORD = {
   "tcp": ast.Proto.TCP,
@@ -372,8 +378,14 @@ class _ToAst(Transformer):
     return ast.DefaultRule(action=action, span=span)
 
   def rule(self, children) -> ast.Rule:
+    parts = children[0]
     (action, action_span, counter_name, log_sample, redirect_zone,
-     nat_addr, nat_port) = children[0]
+     nat_addr, nat_port) = parts[:7]
+    # REMEMBER carries two more fields. Read positionally rather than
+    # widening every other producer's tuple, which would be a large
+    # edit for one verb and would break on the next one.
+    remember_key = parts[7] if len(parts) > 7 else None
+    remember_table = parts[8] if len(parts) > 8 else None
     condition: ast.Condition | None = None
     modifier: ast.RateLimit | None = None
     for child in children[1:]:
@@ -391,7 +403,24 @@ class _ToAst(Transformer):
       redirect_zone=redirect_zone,
       nat_addr=nat_addr,
       nat_port=nat_port,
+      remember_key=remember_key,
+      remember_table=remember_table,
     )
+
+  def remember_action(self, children):
+    """`remember <operand> in <table>` -> an action tuple."""
+    remember_tok, key, table_tok = children
+    # The target is a TableRef rather than a bare name so that the
+    # analyzer's existing resolution pass binds it -- alias, id and
+    # family -- and the emitter allocates its map by the same route a
+    # read does. A write-only table then gets a map without anyone
+    # writing a second code path that could disagree with the first.
+    target = ast.TableRef(name=str(table_tok), span=_span(table_tok))
+    return (ast.Action.REMEMBER, _span(remember_tok), None, None,
+            None, None, None, key, target)
+
+  def REMEMBER(self, tok):
+    return tok
 
   def modifier(self, children) -> ast.RateLimit:
     threshold_tok, field_tok = children[0], children[1]
@@ -484,7 +513,7 @@ class _ToAst(Transformer):
           span=key_span,
         ))
       attrs[key] = value_tok
-    for want in sorted(_TABLE_ATTRS):
+    for want in sorted(_TABLE_REQUIRED):
       if want not in attrs:
         raise FwlException(FwlError(
           category="syntax",
@@ -523,6 +552,52 @@ class _ToAst(Transformer):
         ),
         span=_span(max_tok),
       ))
+    # Feed or learned, not both and not neither.
+    if "source" in attrs and "ttl" in attrs:
+      raise FwlException(FwlError(
+        category="syntax",
+        message=(
+          f"table '{name}' declares both 'source' and 'ttl'; a table is "
+          f"either fed from a file or written by rules, and an external "
+          f"feed would overwrite what the policy learned"
+        ),
+        span=span,
+      ))
+    if "source" not in attrs and "ttl" not in attrs:
+      raise FwlException(FwlError(
+        category="syntax",
+        message=(
+          f"table '{name}' has neither 'source' nor 'ttl'; give it a "
+          f"'source' to load from a file, or a 'ttl' in seconds to have "
+          f"rules write it with `remember ... in {name}`"
+        ),
+        span=span,
+      ))
+    if "ttl" in attrs:
+      ttl_tok = attrs["ttl"]
+      if ttl_tok.type != "INTEGER":
+        raise FwlException(FwlError(
+          category="syntax",
+          message=(
+            f"table '{name}' needs an integer 'ttl' in seconds, "
+            f"got '{ttl_tok}'"
+          ),
+          span=_span(ttl_tok),
+        ))
+      ttl_s = _parse_int(str(ttl_tok))
+      if ttl_s < 1:
+        raise FwlException(FwlError(
+          category="syntax",
+          message=(
+            f"table '{name}' declares ttl = {ttl_s}; an entry that "
+            f"expires immediately can never be read back"
+          ),
+          span=_span(ttl_tok),
+        ))
+      return ast.TableDecl(
+        name=name, kind=kind, max_entries=max_entries, source=None,
+        ttl_s=ttl_s, span=span,
+      )
     source_tok = attrs["source"]
     if source_tok.type != "STRING":
       raise FwlException(FwlError(
@@ -703,6 +778,20 @@ class _ToAst(Transformer):
     """A Tier 2 local on the RHS of a comparison."""
     (tok,) = children
     return ast.LocalRead(name=str(tok), span=_span(tok))
+
+  def rvalue_flow(self, children) -> ast.FlowField:
+    """`flow.<field>` on the right of a comparison.
+
+    An rvalue alternative rather than its own `comparison` production:
+    a separate production beginning `value_field comp_op` collides in
+    LALR with the ordinary one, and the parser then demands a
+    FLOW_FIELD after every comparison operator in the language.
+    """
+    (tok,) = children
+    return ast.FlowField(name=str(tok), span=_span(tok))
+
+  def FLOW_FIELD(self, tok):
+    return tok
 
   def value_compare(self, children) -> ast.Comparison:
     """lvalue comp_op rvalue."""

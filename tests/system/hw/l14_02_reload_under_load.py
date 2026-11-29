@@ -149,6 +149,7 @@ def main():
   print(f"falling back to {safe} at the end\n")
 
   events, stop = [], threading.Event()
+  aborted = []
 
   def reload_loop():
     """Compile ON the DUT and swap, the way an operator's edit does.
@@ -158,57 +159,100 @@ def main():
     what a reload costs, and a test that removes it measures a
     cheaper operation than the one the box performs.
     """
+    t_start = time.monotonic()
     for i in range(args.reloads):
-      if stop.wait(args.interval):
+      # Reloads land on a fixed cadence measured from the start.
+      # Sleeping a flat interval after each one adds the compile and
+      # swap time to every cycle, so the loop drifts and the run
+      # silently completes fewer reloads than it was asked for.
+      deadline = t_start + args.interval * (i + 1)
+      if stop.wait(max(0.0, deadline - time.monotonic())):
         return
-      version = f"{args.bundle_root}/v-reload{i}"
-      src = f"/tmp/reload{i}.fw"
-      text = policy(args.rx_iface, args.tx_iface, i)
-      before = rfc.Dut(args.dut_host).counters(args.rx_iface,
-                                               args.tx_iface)
-      t0 = time.monotonic()
-      d2 = rfc.Dut(args.dut_host)
-      d2.sh(f"cat > {src} <<'POLICY'\n{text}\nPOLICY")
-      compiled = d2.sh(
-        f"sudo -n rm -rf {version} && "
-        f"sudo -n {args.fwl_remote} compile --bundle {version} {src} "
-        f">/dev/null 2>&1").returncode == 0
-      t_compiled = time.monotonic()
-      swapped = False
-      if compiled:
-        swapped = d2.sh(
-          f"sudo -n ln -sfT {version} {args.bundle_root}/current && "
-          f"sudo -n systemctl reload-or-restart fd").returncode == 0
-      t1 = time.monotonic()
-      after = d2.counters(args.rx_iface, args.tx_iface)
-      sent_gap = None
-      events.append({
-        "i": i, "version": f"v-reload{i}",
-        "compiled": compiled, "swapped": swapped,
-        "compile_s": round(t_compiled - t0, 2),
-        "swap_s": round(t1 - t_compiled, 2),
-        "delivered_delta": (after.get("tx_xdp", 0)
-                            - before.get("tx_xdp", 0)),
-        "missed_delta": after["missed"] - before["missed"],
-        "running": running_version(d2, args.bundle_root),
-        "maps": map_count(d2), "flows": flow_state(d2),
-        "sent_gap": sent_gap,
-      })
-      print(f"  reload {i:>2}: compile {events[-1]['compile_s']:>5.2f}s "
-            f"swap {events[-1]['swap_s']:>5.2f}s  "
-            f"missed {events[-1]['missed_delta']:>9,}  "
-            f"maps {events[-1]['maps']}", flush=True)
+      # A DUT that stops answering mid-run is not a slow reload, it
+      # is the end of the measurement. Recording why and stopping
+      # beats letting the loop die silently and having the missing
+      # reloads scored as though they had merely been skipped.
+      try:
+        one_reload(i)
+      except Exception as exc:
+        aborted.append(f"reload {i}: {type(exc).__name__}: {exc}")
+        stop.set()
+        return
+
+  def one_reload(i):
+    version = f"{args.bundle_root}/v-reload{i}"
+    src = f"/tmp/reload{i}.fw"
+    text = policy(args.rx_iface, args.tx_iface, i)
+    before = rfc.Dut(args.dut_host).counters(args.rx_iface,
+                                             args.tx_iface)
+    t0 = time.monotonic()
+    d2 = rfc.Dut(args.dut_host)
+    d2.sh(f"cat > {src} <<'POLICY'\n{text}\nPOLICY")
+    compiled = d2.sh(
+      f"sudo -n rm -rf {version} && "
+      f"sudo -n {args.fwl_remote} compile --bundle {version} {src} "
+      f">/dev/null 2>&1").returncode == 0
+    t_compiled = time.monotonic()
+    swapped = False
+    if compiled:
+      swapped = d2.sh(
+        f"sudo -n ln -sfT {version} {args.bundle_root}/current && "
+        f"sudo -n systemctl reload-or-restart fd").returncode == 0
+    t1 = time.monotonic()
+    after = d2.counters(args.rx_iface, args.tx_iface)
+    sent_gap = None
+    events.append({
+      "i": i, "version": f"v-reload{i}",
+      "compiled": compiled, "swapped": swapped,
+      "compile_s": round(t_compiled - t0, 2),
+      "swap_s": round(t1 - t_compiled, 2),
+      "delivered_delta": (after.get("tx_xdp", 0)
+                          - before.get("tx_xdp", 0)),
+      "missed_delta": after["missed"] - before["missed"],
+      "running": running_version(d2, args.bundle_root),
+      "maps": map_count(d2), "flows": flow_state(d2),
+      "sent_gap": sent_gap,
+    })
+    print(f"  reload {i:>2}: compile {events[-1]['compile_s']:>5.2f}s "
+          f"swap {events[-1]['swap_s']:>5.2f}s  "
+          f"missed {events[-1]['missed_delta']:>9,}  "
+          f"maps {events[-1]['maps']}", flush=True)
 
   guard = acl.Guard(dut, args.watchdog, args.watchdog_path)
   with guard:
     gen.configure(rate)
     t = threading.Thread(target=reload_loop, daemon=True)
     t.start()
-    duration = args.interval * (args.reloads + 1)
+    # The last reload starts at reloads*interval and still has to
+    # compile and swap; traffic has to outlive it or its counters
+    # are truncated and the reload is scored as never having run.
+    duration = args.interval * (args.reloads + 1) + 30
     sent, elapsed = gen.run_for(duration)
+    print(f"  traffic ran {elapsed:.1f}s of {duration:.0f}s requested, "
+          f"sent {sum(sent.values()):,}", flush=True)
     stop.set()
     t.join(timeout=60)
   gen.cleanup()
+
+  # Everything below scores the run. None of it means anything if the
+  # box stopped answering, so establish that first: a powered-off or
+  # wedged DUT must read as an aborted run, not as a low reload count.
+  alive = rfc.Dut(args.dut_host).sh("true").returncode == 0
+  if aborted or not alive:
+    (out / "reloads.json").write_text(json.dumps(events, indent=2))
+    print("\n" + "=" * 72)
+    print("RELOAD UNDER LOAD -- ABORTED, NOT MEASURED")
+    print("=" * 72)
+    for line in aborted:
+      print(f"  {line}")
+    print(f"  DUT {args.dut_host} "
+          f"{'answers' if alive else 'STOPPED ANSWERING'}")
+    print(f"  {len(events)} of {args.reloads} reloads completed before "
+          f"the run stopped being a measurement")
+    print(f"\nVERDICT: ABORTED\nper-reload detail: "
+          f"{out / 'reloads.json'}")
+    return 2
+
   dut.sh(f"sudo -n ln -sfT {safe} {args.bundle_root}/current && "
          f"sudo -n systemctl restart fd")
 

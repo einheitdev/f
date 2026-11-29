@@ -645,4 +645,22 @@ TEST(JoinArrTest, NonStringsAreSkippedRatherThanThrowing) {
 }
 
 }  // namespace
+// II-B5: with fd down every page waited a full receive timeout per
+// question it asked -- the dashboard took five seconds. An ipc socket
+// with no file behind it is answered without asking.
+TEST(UnreachableBeforeAsking, AMissingIpcSocketIsAnsweredAtOnce) {
+  const auto why = UnreachableBeforeAsking(
+      "ipc:///nonexistent-dir-for-f-tests/control.sock");
+  EXPECT_NE(why.find("not running"), std::string::npos) << why;
+  EXPECT_NE(why.find("/nonexistent-dir-for-f-tests/control.sock"),
+            std::string::npos);
+}
+
+TEST(UnreachableBeforeAsking, AnExistingSocketOrATcpAddressIsAsked) {
+  // A file that exists may be a live fd; a tcp address cannot be judged
+  // without asking. Neither is answered early.
+  EXPECT_EQ(UnreachableBeforeAsking("ipc:///"), "");
+  EXPECT_EQ(UnreachableBeforeAsking("tcp://127.0.0.1:5555"), "");
+}
+
 }  // namespace einheit::adapters::fw

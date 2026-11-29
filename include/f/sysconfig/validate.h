@@ -15,7 +15,7 @@
 /// | SC001 | duplicate zone name                                  |
 /// | SC002 | duplicate interface name                             |
 /// | SC003 | two interfaces claim the same hardware identity       |
-/// | SC004 | interface has no hardware identity to pin its name to |
+/// | SC004 | f-addressed interface has no hardware identity to pin |
 /// | SC005 | interface references an undeclared zone               |
 /// | SC010 | malformed static address                             |
 /// | SC011 | gateway outside the interface's own subnet            |
@@ -40,6 +40,23 @@
 /// | SC044 | (warning) nothing is configured to set the clock      |
 /// | SC045 | (warning) DNS rebind protection exempts no domain     |
 /// | SC046 | (warning) `rebind_ok` listed while protection is off  |
+/// | SC050 | malformed route destination or metric                 |
+/// | SC051 | route with a missing or malformed next hop            |
+/// | SC052 | route destination and next hop are different families |
+/// | SC053 | route interface unknown, ambiguous, or required       |
+/// | SC054 | nothing on this box can reach the route's next hop    |
+/// | SC060 | malformed or out-of-range vlan id, or a stray parent  |
+/// | SC061 | VLAN subinterface with a bad, missing or stacked parent|
+/// | SC062 | (warning) VLAN subinterface in a zone: XDP cannot filter|
+/// | SC070 | malformed log target: host, port or protocol          |
+/// | SC071 | the same log collector listed twice                   |
+/// | SC072 | (warning) a UDP log target drops lines silently        |
+/// | SC080 | `addressing:` is neither `f` nor `external` (parse)    |
+/// | SC081 | an externally addressed interface sets an address     |
+/// | SC082 | a route rides on an externally addressed interface    |
+/// | SC083 | hostname or timezone set while addressing is external |
+/// | SC084 | `ipv6: ra` in a document with external interfaces     |
+/// | SC085 | an f-addressed VLAN on an externally addressed parent  |
 
 #ifndef INCLUDE_F_SYSCONFIG_VALIDATE_H_
 #define INCLUDE_F_SYSCONFIG_VALIDATE_H_

@@ -10,6 +10,12 @@ ConditionPathExists=!/etc/f/.provisioned
 
 After=local-fs.target systemd-networkd.service
 
+# After cloud-init has fetched the instance's user-data, which is where
+# a cloud image's `#f-provision` document is. Ordering against a unit
+# that is not installed is a no-op, so a box without cloud-init is
+# unaffected.
+After=cloud-init.service
+
 # THERE IS DELIBERATELY NO `Before=fd.service ...` HERE, and removing
 # it is the fix for a deadlock that hangs a first boot forever.
 #
@@ -44,7 +50,7 @@ After=local-fs.target systemd-networkd.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/share/f/firstboot.py
+ExecStart=/usr/share/f/firstboot.py
 RemainAfterExit=yes
 
 # A failed provisioning run is a box that is reachable and not

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+import hashlib
 import re
 
 from . import analyzer
@@ -121,6 +122,24 @@ class MapLifetime(enum.Enum):
   There is no default, for the same reason MapScope has none: a map
   whose lifetime nobody declared would be adopted by whatever the
   daemon's fallback happens to be, and being wrong that way is silent.
+  LEARNED — key space declared by the policy, contents written by the
+    DATAPATH. Neither of the three above fits and calling it EXTERNAL
+    would break the one argument that makes EXTERNAL safe: a fed table
+    is reconciled against its file at every load, so an id that shifted
+    between compilations can re-use a map object but cannot carry one
+    table's entries into another's -- the diff overwrites the
+    difference. A learned table has no file. Nothing would correct a
+    mis-adoption, and one policy's remembered addresses would silently
+    become another's.
+
+    So these are adopted BY NAME through the manifest's id -> name
+    registry, never by id, and only when the incoming declaration
+    matches in kind and capacity. A learned table that cannot be
+    matched that way is discarded rather than guessed at: losing a
+    baseline costs a relearn, and adopting the wrong one enforces a
+    policy nobody wrote.
+
+
   Discarding is the safe direction — at worst it costs state that could
   have been kept — so a new map that nobody thought about must land in
   POLICY, which is what `_MapKind` requiring the field guarantees.
@@ -128,6 +147,7 @@ class MapLifetime(enum.Enum):
   POLICY = "policy"
   FLOW = "flow"
   EXTERNAL = "external"
+  LEARNED = "learned"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -397,6 +417,45 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     private_name=r"fwl_geoip_{zone}_\1",
   ),
   _MapKind(
+    r"fwl_flow", MapScope.SHARED,
+    "one record per flow, holding what the FIRST packet of that flow "
+    "carried. Read by `flow.<field>` so a rule can ask whether the "
+    "packet in front of it agrees with the rest of its conversation",
+    lifetime=MapLifetime.FLOW,
+    lifetime_why=(
+      "keyed by the 5-tuple, which no policy defines, so an entry "
+      "means the same thing under any policy. Discarding it on a "
+      "policy edit would make every established flow look new and "
+      "every rule written against flow.<field> stop firing until each "
+      "conversation restarted -- which is the moment an operator is "
+      "least able to tell a policy change from an attack"
+    ),
+  ),
+  _MapKind(
+    r"fwl_lrn_([0-9a-f]{7})", MapScope.SHARED,
+    "one LRU hash per WRITTEN `table` -- a table a rule remembers "
+    "into rather than one loaded from a file. The suffix is a digest "
+    "of the table's NAME, not its allocated id: a learned table has "
+    "no file to be reconciled against, so an id that moved between "
+    "compilations would hand one table's entries to another. Named "
+    "apart from `fwl_tbl_` so the distinction is visible in "
+    "`bpftool map list` "
+    "and not only in a manifest, because the two have different "
+    "adoption rules and a reader who cannot tell them apart will "
+    "eventually apply the wrong one",
+    lifetime=MapLifetime.LEARNED,
+    lifetime_why=(
+      "the key space is declared by the policy but the contents were "
+      "written by the datapath, so there is no file to reconcile "
+      "against and nothing to correct a mis-adoption. A seven-day "
+      "baseline is exactly the state a policy edit must not discard, "
+      "and equally exactly the state that must not be handed to a "
+      "different table because an id moved -- so `fd` adopts these by "
+      "NAME through the manifest registry, matching kind and "
+      "capacity, and discards what it cannot match"
+    ),
+  ),
+  _MapKind(
     r"fwl_tbl_(\d+)", MapScope.SHARED,
     "one LPM trie per declared `table` (TABLES.md). Bundle-global by "
     "declaration and not by accident: a table is named once for the "
@@ -499,6 +558,12 @@ def persistent_map_names(
       continue
     if kind.lifetime is not MapLifetime.FLOW:
       continue
+    if kind.base == "fwl_flow":
+      # Program-dependent, like a table: a unit that never reads
+      # flow.<field> declares no such map, and naming it here would
+      # send `fd` looking for a pin no object contains. Added below
+      # only when the program actually uses it.
+      continue
     if not _LITERAL_NAME_RE.fullmatch(kind.base):
       raise _codegen_error(
         f"_MAP_KINDS row '{kind.base}' is MapLifetime.FLOW but its "
@@ -516,9 +581,36 @@ def persistent_map_names(
       )
     names.append(kind.base)
   if program is not None:
+    if any(_program_uses_flow(u) for u in program.programs):
+      names.append("fwl_flow")
     for name in sorted(table_map_names(program)):
       names.append(name)
   return tuple(names)
+
+
+def check_learned_name_collisions(program: "ast.Program") -> None:
+  """Refuse two learned tables whose map names would collide.
+
+  The suffix is seven hex characters of a digest, so a collision is
+  vanishingly unlikely and catastrophic if it happens: two tables
+  would share one kernel map, and each would enforce entries the other
+  remembered. The compiler knows every table name, so this is decided
+  once at compile time and can never surprise a running box.
+  """
+  seen: dict[str, str] = {}
+  names = MapNames()
+  for decl in getattr(program, "tables", ()):
+    if decl.ttl_s is None:
+      continue
+    map_name = names.learned_table(decl.name)
+    clash = seen.get(map_name)
+    if clash is not None:
+      raise _codegen_error(
+        f"tables '{clash}' and '{decl.name}' both hash to the kernel "
+        f"map '{map_name}'. They would share one map and each would "
+        f"enforce what the other remembered. Rename one of them"
+      )
+    seen[map_name] = decl.name
 
 
 def table_map_names(program: "ast.Program") -> list[str]:
@@ -530,11 +622,20 @@ def table_map_names(program: "ast.Program") -> list[str]:
   that cannot exist.
   """
   ids = analyzer.table_map_id(program)
+  decls = {d.name: d for d in program.tables}
   names = MapNames()
   out: list[str] = []
   seen: set[str] = set()
   for ref in analyzer.table_refs(program):
-    name = names.table(ids[ref.resolved])
+    # A written table's map is `fwl_lrn_<id>`, not `fwl_tbl_<id>`.
+    # Deriving the name from the id alone here would put a name in the
+    # manifest that no object declares, and `fd` would spend the load
+    # looking for a pin that cannot exist.
+    decl = decls.get(ref.resolved)
+    if decl is not None and decl.ttl_s is not None:
+      name = names.learned_table(decl.name)
+    else:
+      name = names.table(ids[ref.resolved])
     if name not in seen:
       seen.add(name)
       out.append(name)
@@ -668,6 +769,31 @@ class MapNames:
     zones matching `pkt.src_ip in badhosts` mean one set.
     """
     return self.qualified(f"fwl_tbl_{table_id}")
+
+  def learned_table(self, table_name: str) -> str:
+    """The map for a table rules write (CONVERSATIONAL_RULES.md).
+
+    Named from the table's OWN NAME rather than its allocated id, and
+    that is the whole point. A fed table may safely be adopted under
+    an id that moved between compilations because `fd` reconciles it
+    against its file and the diff corrects any mismatch. A learned
+    table has no file, so an id that moved would hand one table's
+    remembered addresses to another and nothing would notice.
+
+    A digest of the name removes the hazard instead of checking for
+    it: identity is intrinsic to the map name, so the same table keeps
+    its map across compilations regardless of declaration order, and
+    two differently-named tables can never share one. Seven hex
+    characters after `fwl_lrn_` is the most BPF_OBJ_NAME_LEN allows,
+    and the emitter refuses a collision at compile time rather than
+    leaving one to be discovered as a policy enforcing entries it
+    never learned.
+
+    The manifest still carries the literal name, so `fd` compares a
+    string against a string and re-derives nothing.
+    """
+    digest = hashlib.sha256(table_name.encode()).hexdigest()[:7]
+    return self.qualified(f"fwl_lrn_{digest}")
 
   def rate_limit(self, mod: ast.RateLimit, rule_idx: int) -> str:
     """The bucket map for a rate_limit rule (v0.4 § 6.7)."""
@@ -1738,22 +1864,44 @@ static __always_inline void fwl_ip_decrease_ttl(struct iphdr *ip) {
   ip->ttl--;
 }
 
+// The devmap slot that holds `ifindex`, or -1 when `ifindex` is not one
+// of the destination zone's interfaces.
+//
+// The daemon fills slots 0..n-1 with the zone's ifindexes, in the order
+// the zone declares them and skipping any this host does not have, so a
+// slot number says nothing about WHICH interface it is. Membership is
+// therefore a match on the value, never on the position. `devmap` and
+// `nslots` are compile-time constants at every call site (this is
+// always inlined from a per-zone `fwl_redirect_<zone>`), which is what
+// lets the verifier see a map pointer here at all.
+static __always_inline int fwl_zone_slot(void *devmap, __u32 nslots,
+                                         __u32 ifindex) {
+  for (__u32 i = 0; i < nslots; i++) {
+    __u32 k = i;
+    __u32 *v = bpf_map_lookup_elem(devmap, &k);
+    if (v && *v == ifindex) return (int)i;
+  }
+  return -1;
+}
+
 // Resolve the next hop for an IPv4 frame and address the frame to it.
 //
-// `zone_ifindex` is the egress interface the policy named (devmap slot
-// 0 of the destination zone). The FIB's answer is only usable when it
-// agrees: a box with a default route resolves EVERY destination, so
-// without this check a zone-to-zone hop on an unrouted segment would be
-// stamped with the MACs of the default gateway — which sits on a
-// different interface entirely. Route through the zone the policy
-// named, or do not route.
+// `devmap` is the destination zone's devmap and `nslots` the number of
+// interfaces the zone declares. The FIB's answer is only usable when
+// its egress interface is one of the zone's: a box with a default route
+// resolves EVERY destination, so without this check a zone-to-zone hop
+// on an unrouted segment would be stamped with the MACs of the default
+// gateway — which sits on a different interface entirely. Route through
+// the zone the policy named, or do not route. On XDP_REDIRECT, `*slot`
+// is the devmap slot of the interface the FIB chose, and the frame must
+// leave through THAT slot: its MACs were written for that segment.
 //
 // Returns an XDP action, or FWL_ROUTE_BRIDGE for "this box does not
 // route this packet out this zone" — the caller then forwards the frame
 // with the header it arrived with, which is what a redirect has always
 // done.
-static __always_inline int fwl_route_l2(struct xdp_md *ctx,
-                                        __u32 zone_ifindex) {
+static __always_inline int fwl_route_l2(struct xdp_md *ctx, void *devmap,
+                                        __u32 nslots, __u32 *slot) {
   void *data = (void *)(long)ctx->data;
   void *data_end = (void *)(long)ctx->data_end;
   struct ethhdr *eth = data;
@@ -1807,16 +1955,17 @@ static __always_inline int fwl_route_l2(struct xdp_md *ctx,
     // What the record below changes is only the SECOND frame's chances:
     // the address goes into fwl_neigh_wanted, `fd` asks the kernel to
     // resolve it, and the client's own retransmit finds a neighbour. It
-    // is written ONLY for a next hop out of the interface the policy's
-    // redirect named — the same test `off_zone` makes one branch down —
-    // because that is the only case where resolving it would let this
-    // forward succeed, and because it is what bounds the set of
-    // addresses `fd` can be made to ARP for to the ones a policy in the
-    // packet path routes to. The management port is not in that set on
-    // any box: nothing redirects to it, so no XDP program names it.
+    // is written ONLY for a next hop out of one of the interfaces of the
+    // zone the policy's redirect named — the same test `off_zone` makes
+    // one branch down — because that is the only case where resolving
+    // it would let this forward succeed, and because it is what bounds
+    // the set of addresses `fd` can be made to ARP for to the ones a
+    // policy in the packet path routes to. The management port is not
+    // in that set on any box: nothing redirects to it, so no XDP
+    // program names it.
     if (rc == BPF_FIB_LKUP_RET_NO_NEIGH) {
       fwl_route_stat(FWL_ROUTE_STAT_NO_NEIGH);
-      if (fib.ifindex == zone_ifindex) {
+      if (fwl_zone_slot(devmap, nslots, fib.ifindex) >= 0) {
         fwl_want_neigh(fib.ifindex, fib.ipv4_dst);
       }
       return XDP_PASS;
@@ -1824,10 +1973,12 @@ static __always_inline int fwl_route_l2(struct xdp_md *ctx,
     return FWL_ROUTE_BRIDGE;
   }
 
-  if (fib.ifindex != zone_ifindex) {
+  int s = fwl_zone_slot(devmap, nslots, fib.ifindex);
+  if (s < 0) {
     fwl_route_stat(FWL_ROUTE_STAT_OFF_ZONE);
     return FWL_ROUTE_BRIDGE;
   }
+  *slot = (__u32)s;
 
   // Re-derive the packet pointers before touching the frame. The
   // verifier accepts the originals here (bpf_fib_lookup does not move
@@ -1860,21 +2011,68 @@ static __always_inline int fwl_route_l2(struct xdp_md *ctx,
 # One per redirect-destination zone: the devmap name has to be a
 # compile-time constant at the bpf_redirect_map() call site, so the
 # zone's redirect is a function of its own rather than an argument.
+#
+# A routed frame leaves through the slot the FIB chose. A bridged frame
+# has no FIB answer to say which of the zone's interfaces it belongs
+# on, and `{bridge_flags}` is what `_bridge_flags` decides for that.
 _ROUTE_ZONE_TEMPLATE = """\
 static __always_inline int fwl_redirect_{zone}(struct xdp_md *ctx) {{
+  // An empty slot 0 means nothing is known about this zone (no
+  // interface on this host, or the unpopulated devmap the .pkt corpus
+  // runs against): forward as the frame arrived, without asking the
+  // FIB, which is what a redirect did before routing existed.
   __u32 _rk = 0;
-  __u32 *_rif = bpf_map_lookup_elem(&fwl_devmap_{zone}, &_rk);
-  int _ra = _rif ? fwl_route_l2(ctx, *_rif) : FWL_ROUTE_BRIDGE;
-  if (_ra == FWL_ROUTE_BRIDGE) {{
-    fwl_route_stat(FWL_ROUTE_STAT_BRIDGED);
-  }} else if (_ra == XDP_REDIRECT) {{
+  __u32 _rs = 0;
+  int _ra = bpf_map_lookup_elem(&fwl_devmap_{zone}, &_rk)
+      ? fwl_route_l2(ctx, &fwl_devmap_{zone}, {nslots}, &_rs)
+      : FWL_ROUTE_BRIDGE;
+  if (_ra == XDP_REDIRECT) {{
     fwl_route_stat(FWL_ROUTE_STAT_ROUTED);
-  }} else {{
-    return _ra;
+    return bpf_redirect_map(&fwl_devmap_{zone}, _rs, 0);
   }}
-  return bpf_redirect_map(&fwl_devmap_{zone}, 0, 0);
+  if (_ra != FWL_ROUTE_BRIDGE) return _ra;
+  fwl_route_stat(FWL_ROUTE_STAT_BRIDGED);
+  return bpf_redirect_map(&fwl_devmap_{zone}, 0, {bridge_flags});
 }}
 """
+
+
+# A devmap holds at most this many interfaces, so a destination zone
+# may declare no more: the daemon cannot write the 65th into it, and
+# the compiler is the place to say so, naming the zone.
+# `_emit_devmaps` spells the 64 out literally rather than through this
+# name: `tests/system/hw/sweep_registry.py` (devmap-pinned-again) and
+# hone's mutations anchor on the declaration text, and
+# `test_zone_egress` checks the two agree.
+_DEVMAP_MAX_ENTRIES = 64
+
+
+def _bridge_flags(n_ifaces: int) -> str:
+  """The `bpf_redirect_map` flags for a BRIDGED frame into a zone.
+
+  A bridged frame is one the FIB did not route out this zone (no route,
+  forwarding off, IPv6, a VLAN tag, or a route out of some other zone),
+  so nothing says which of the zone's interfaces its destination is on.
+
+  One interface: there is no choice, and the frame goes to slot 0 —
+  including back out the interface it arrived on, which is the hairpin
+  v0.4 § 6.3 permits.
+
+  More than one: the frame is flooded to every interface of the zone
+  except the one it arrived on (`BPF_F_BROADCAST |
+  BPF_F_EXCLUDE_INGRESS`), which is what an Ethernet bridge does with a
+  frame whose destination it has not learned. Picking one port instead
+  is the defect this replaced: every bridged frame left through the
+  first declared interface, and the destinations behind the others
+  never saw it. Refusing the redirect at compile time is not available,
+  because whether a frame is bridged is the kernel FIB's answer for that
+  packet, not a property of the rule — the same rule routes an IPv4
+  frame and bridges a tagged one. The flood never leaves the zone the
+  policy named, and puts at most one copy on each of its links.
+  """
+  if n_ifaces <= 1:
+    return "0"
+  return "BPF_F_BROADCAST | BPF_F_EXCLUDE_INGRESS"
 
 
 # The record layout is `log_abi`'s, not the emitter's: its Python
@@ -1916,6 +2114,46 @@ def _walk(node) -> list:
   return out
 
 
+def _program_uses_flow(program) -> bool:
+  """Does any rule or statement read `flow.<field>`?"""
+  for rule in getattr(program, "rules", ()):
+    for node in _walk(rule.condition):
+      if (isinstance(node, ast.Comparison)
+          and isinstance(node.operand, ast.FlowField)):
+        return True
+  return False
+
+
+# The per-flow record. Key is the forward 5-tuple; value is what the
+# FIRST packet of that flow carried. LRU because a flow table is
+# unbounded by construction and the same argument applies as for a
+# written table: a flood should cost the attacker their entries, not
+# cost the policy its ability to record anything.
+_FLOW_DECL = """\
+struct fwl_flow_key {
+  __u32 src_addr;
+  __u32 dst_addr;
+  __u16 src_port;
+  __u16 dst_port;
+  __u8  proto;
+  __u8  pad[3];
+};
+
+struct fwl_flow_value {
+  __u64 first_seen_ns;
+  __u8  ttl;
+  __u8  pad[7];
+};
+
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, 65536);
+  __type(key, struct fwl_flow_key);
+  __type(value, struct fwl_flow_value);
+} fwl_flow SEC(".maps");
+"""
+
+
 def _referenced_fields(program: ast.Program) -> set[str]:
   """Set of pkt.* field names mentioned anywhere in the program.
 
@@ -1938,6 +2176,26 @@ def _referenced_fields(program: ast.Program) -> set[str]:
         fields.add(n.field.name)
     if rule.modifier is not None:
       fields.add(_RL_FIELD_TO_AST[rule.modifier.per_field])
+    # A remembered key is read from the packet exactly like a compared
+    # one. Without this the prelude never extracts it and the emitted
+    # C names a variable that was never declared -- which clang catches,
+    # but only because the field happens to be unused elsewhere. A
+    # policy that compared the same field first would have compiled and
+    # silently worked, hiding the omission until a policy that did not.
+    if rule.action == ast.Action.REMEMBER:
+      fields.add(rule.remember_key.name)
+    for node in _walk(rule.condition):
+      if (isinstance(node, ast.Comparison)
+          and isinstance(node.operand, ast.FlowField)):
+        # The record is keyed by the 5-tuple and holds the source
+        # field, so all six have to be extracted whether or not the
+        # policy compares them. Leaving any out emits C naming a
+        # variable nothing declared -- the same way `remember` did.
+        fields.update({
+          ast.FIELD_SRC_IP, ast.FIELD_DST_IP,
+          ast.FIELD_SRC_PORT, ast.FIELD_DST_PORT, ast.FIELD_PROTO,
+          ast.FLOW_FIELD_SOURCE[node.operand.name],
+        })
     if rule.action == ast.Action.LOG:
       has_log = True
   if program.function is not None:
@@ -1955,9 +2213,14 @@ def _referenced_fields(program: ast.Program) -> set[str]:
   # Conntrack builds its 5-tuple from the L4 ports and tests the SYN
   # flag for the `invalid` classification, so reading conntrack(pkt)
   # forces those reads into the prelude even when no rule names them.
+  # FIN and RST are forced for the same reason: they are how a
+  # connection ENDS, and without them an entry created by the first
+  # packet of a flow lives until the idle timeout no matter what
+  # happened to the conversation.
   if _program_uses_conntrack(program):
     fields.update({
       ast.FIELD_SRC_PORT, ast.FIELD_DST_PORT, ast.FIELD_TCP_SYN,
+      ast.FIELD_TCP_FIN, ast.FIELD_TCP_RST,
     })
   return fields
 
@@ -2230,6 +2493,7 @@ def _emit_parse_prelude(
   needs_icmp6 = _needs_icmp6(fields)
   v6_active = _is_v6_active(program)
   uses_ct = _program_uses_conntrack(program)
+  uses_flow = _program_uses_flow(program)
 
   decls: list[str] = ["__u8 proto = 0;"]
   # v4_ok gates every v4-field comparison so that v6-packet (or non-IP
@@ -2249,6 +2513,14 @@ def _emit_parse_prelude(
   # TCP/UDP guard blocks after the L4 bounds check succeeds.
   if _needs_l4(fields):
     decls.append("__u8 l4_ok = 0;")
+  if ast.FIELD_TTL in fields:
+    decls.append("__u8 ttl = 0;")
+  # flow_ok is 0 on the first packet of a flow, which is what makes
+  # that packet the one that DEFINES the baseline rather than the
+  # one that trips every rule written against it.
+  if uses_flow:
+    decls.append("__u8 flow_ok = 0;")
+    decls.append("__u8 flow_ttl = 0;")
   if ast.FIELD_SRC_IP in fields:
     decls.append("__u32 src_ip = 0;")
   if ast.FIELD_DST_IP in fields:
@@ -2319,6 +2591,11 @@ def _emit_parse_prelude(
     ip_reads.append("        src_ip = bpf_ntohl(ip->saddr);")
   if ast.FIELD_DST_IP in fields:
     ip_reads.append("        dst_ip = bpf_ntohl(ip->daddr);")
+  if ast.FIELD_TTL in fields:
+    # One octet at a fixed offset in the fixed part of the header, so
+    # it needs no IHL walk and no second bounds check: the enclosing
+    # `(void *)(ip + 1) <= data_end` already covers it.
+    ip_reads.append("        ttl = ip->ttl;")
   ip_read_block = "\n".join(ip_reads)
   if ip_read_block:
     ip_read_block = "\n" + ip_read_block
@@ -2420,6 +2697,31 @@ def _emit_parse_prelude(
   # direction) is ESTABLISHED; a SYN-less TCP miss is INVALID; anything
   # else stays NEW. v0.4 tracks IPv4 only, so the v6 branch leaves
   # ct_state at its NEW default.
+  flow_block = ""
+  if uses_flow:
+    # Lookup FIRST, insert only on a miss. That ordering is the whole
+    # semantics: the packet that creates the record must not also be
+    # judged against it, or every flow's opening packet would compare
+    # itself to itself and no rule written on flow.<field> could ever
+    # be true for the case it exists to catch.
+    flow_block = """
+        struct fwl_flow_key _fk = {
+          .src_addr = ip->saddr, .dst_addr = ip->daddr,
+          .src_port = src_port, .dst_port = dst_port, .proto = proto,
+        };
+        struct fwl_flow_value *_fv =
+            bpf_map_lookup_elem(&fwl_flow, &_fk);
+        if (_fv) {
+          flow_ok = 1;
+          flow_ttl = _fv->ttl;
+        } else {
+          struct fwl_flow_value _fnew = {
+            .first_seen_ns = bpf_ktime_get_ns(),
+            .ttl = ip->ttl,
+          };
+          bpf_map_update_elem(&fwl_flow, &_fk, &_fnew, BPF_NOEXIST);
+        }"""
+
   ct_block = ""
   if uses_ct:
     ct_block = """
@@ -2437,13 +2739,53 @@ def _emit_parse_prelude(
           .src_addr = ip->daddr, .dst_addr = ip->saddr,
           .src_port = dst_port, .dst_port = src_port, .proto = proto,
         };
+        __u8 _ct_rev = 0;
         struct fwl_conn_value *_ct_v =
           bpf_map_lookup_elem(&conntrack, &_ct_f);
-        if (!_ct_v) _ct_v = bpf_map_lookup_elem(&conntrack, &_ct_r);
+        if (!_ct_v) {
+          _ct_v = bpf_map_lookup_elem(&conntrack, &_ct_r);
+          _ct_rev = 1;
+        }
         if (_ct_v) {
           ct_state = 1;
           _ct_v->last_seen_ns = bpf_ktime_get_ns();
           _ct_v->packets += 1;
+          // Teardown. `ct_state` is set to ESTABLISHED first and on
+          // purpose: a RST and a FIN belong to the conversation they
+          // end, so a rule admitting established traffic must admit
+          // them. What changes is what is left behind afterwards.
+          if (proto == IPPROTO_TCP) {
+            if (tcp_fin) {
+              // One bit per direction. Both set means each end has
+              // said it is done, which is what the daemon's GC reads
+              // to reap the entry in seconds instead of holding it
+              // for the full idle timeout.
+              _ct_v->state |= _ct_rev ? 0x02 : 0x01;
+            }
+            if (tcp_rst) {
+              // Marked, NOT deleted, and the difference is a
+              // security property rather than a nicety.
+              //
+              // This datapath does no sequence validation, so an
+              // off-path attacker who guesses only the 4-tuple can
+              // put a RST on the wire. Deleting here would evict the
+              // entry, the next legitimate segment would read
+              // INVALID (TCP, no SYN) and a stateful policy would
+              // drop it — turning a blind RST that used to do
+              // nothing into a way to kill any flow through the
+              // firewall. Linux conntrack is protected from this by
+              // checking the sequence number; we have no such check,
+              // so we must not act as if we did.
+              //
+              // Marking instead means a spoofed RST costs a flag on
+              // an entry whose `last_seen_ns` real traffic keeps
+              // refreshing. The GC reaps it only once it is ALSO
+              // idle, so a connection that is still running survives
+              // and a connection that really was reset goes in
+              // seconds.
+              _ct_v->state |= 0x04;
+            }
+          }
         } else if (proto == IPPROTO_ICMP) {
           ct_state = fwl_ct_icmp_related(ip, data_end) ? 2 : 0;
         } else if (proto == IPPROTO_TCP && !tcp_syn) {
@@ -2520,7 +2862,7 @@ def _emit_parse_prelude(
       struct iphdr *ip = l3;
       if ((void *)(ip + 1) <= data_end) {{
         v4_ok = 1;
-        proto = ip->protocol;{ip_read_block}{l4_block}{ct_block}
+        proto = ip->protocol;{ip_read_block}{l4_block}{ct_block}{flow_block}
       }}
     }}{v6_branch}
   }}
@@ -2750,6 +3092,7 @@ _FIELD_TO_C = {
   ast.FIELD_ICMP_CODE: "icmp_code",
   ast.FIELD_ICMP6_TYPE: "icmp6_type",
   ast.FIELD_ICMP6_CODE: "icmp6_code",
+  ast.FIELD_TTL: "ttl",
   ast.FIELD_VLAN_ID: "vlan_id",
   ast.FIELD_VLAN_PRIORITY: "vlan_priority",
 }
@@ -2770,6 +3113,10 @@ def _emit_comparison(cmp: ast.Comparison) -> str:
     return _emit_icmp_compare(cmp)
   if field_name in ast.VLAN_FIELDS:
     return _emit_vlan_compare(cmp)
+  if isinstance(cmp.operand, ast.FlowField):
+    return _emit_flow_compare(cmp)
+  if field_name == ast.FIELD_TTL:
+    return _emit_ttl_compare(cmp)
   raise NotImplementedError(
     f"emitter: comparison on {field_name} not supported"
   )
@@ -2847,6 +3194,29 @@ def _emit_cidr_match(c_field: str, cidr: ast.CidrLiteral) -> str:
   return (
     f"(({c_field} & 0x{mask:08X}u) == 0x{cidr.prefix:08X}u)"
   )
+
+
+def _emit_remember(rule):
+  """The insert for `remember <field> in <table>`.
+
+  Non-terminal, so it emits a side effect and falls through: a rule
+  that records something almost always wants to go on and decide the
+  packet on other grounds, and making this terminal would force every
+  policy to repeat its condition on the next line.
+
+  The insert is unconditional and its result is not checked. LRU makes
+  a full map evict rather than fail, so the only way this returns an
+  error is a key the verifier already proved well-formed -- and a
+  policy that dropped packets because a *record* failed would be
+  trading the traffic it exists to pass for bookkeeping.
+  """
+  field = rule.remember_key.name
+  table_id = rule.remember_table.table_id
+  if field in _IP6_FIELD_TO_C:
+    hi_var, lo_var = _IP6_FIELD_TO_C[field]
+    return f"fwl_tbl_{table_id}_remember_v6({hi_var}, {lo_var});"
+  c_field = _FIELD_TO_C[field]
+  return f"fwl_tbl_{table_id}_remember_v4({c_field});"
 
 
 _IP6_FIELD_TO_C = {
@@ -3009,6 +3379,38 @@ def _emit_icmp_compare(cmp: ast.Comparison) -> str:
   raise AssertionError(f"unexpected icmp op {cmp.op}")
 
 
+def _emit_flow_compare(cmp: ast.Comparison) -> str:
+  """`pkt.<f> == flow.<f>` / `!=`.
+
+  Gated on `flow_ok`, which is zero when no record existed when this
+  packet arrived. So the comparison is FALSE on the first packet of a
+  flow in BOTH directions -- `!=` does not fire because there is
+  nothing to differ from, and `==` does not fire because there is
+  nothing to match. A rule that wants "no record yet" should say so
+  some other way rather than reading it out of a comparison that has
+  no second operand.
+  """
+  c_field = _FIELD_TO_C[cmp.field.name]
+  flow_var = "flow_" + c_field
+  return f"(flow_ok && ({c_field} {cmp.op} {flow_var}))"
+
+
+def _emit_ttl_compare(cmp: ast.Comparison) -> str:
+  """`pkt.ttl` comparisons (== / != / < / > / <= / >= / in).
+
+  Gated on `v4_ok` for the same reason the VLAN reads are gated on
+  `vlan_ok`: on a frame with no IPv4 header the local stays at its
+  zero default, and an ungated `pkt.ttl < 5` would match every ARP
+  frame on the wire. The gate is the difference between a rule about
+  IPv4 hop counts and a rule that quietly drops everything else.
+  """
+  c_field = _FIELD_TO_C[cmp.field.name]
+  if cmp.op == "in":
+    return f"(v4_ok && {_emit_port_in(c_field, cmp.operand)})"
+  val = cmp.operand.value  # type: ignore[union-attr]
+  return f"(v4_ok && ({c_field} {cmp.op} {val}))"
+
+
 def _emit_vlan_compare(cmp: ast.Comparison) -> str:
   """VLAN field comparisons (== / != / < / > / <= / >= / in).
 
@@ -3057,14 +3459,15 @@ def _redirect_return(zone: str) -> str:
   """C expression that forwards out the destination zone (v0.4 § 6.3).
 
   `fwl_redirect_<zone>` routes when this box's own routing table says
-  the destination is reachable through that zone — next-hop MAC from
-  `bpf_fib_lookup`, TTL decremented — and otherwise forwards the frame
-  with the Ethernet header it arrived with, which is all a redirect
-  ever did. Egress is still the zone's devmap (key 0 = the zone's
-  first/representative ifindex, populated by the daemon at load time);
-  for a multi-interface zone the switch chip's FDB picks the physical
-  port. Returns XDP_REDIRECT, or XDP_DROP/XDP_PASS when the route
-  lookup says the packet must not go out as it is.
+  the destination is reachable through one of that zone's interfaces —
+  next-hop MAC from `bpf_fib_lookup`, TTL decremented — and the frame
+  then leaves through the interface the FIB chose. Otherwise it is
+  forwarded with the Ethernet header it arrived with, which is all a
+  redirect ever did: out the zone's only interface, or, for a zone of
+  several, flooded to all of them but the one it arrived on (see
+  `_bridge_flags`). Nothing downstream picks a port: the devmap slot is
+  the physical egress. Returns XDP_REDIRECT, or XDP_DROP/XDP_PASS when
+  the route lookup says the packet must not go out as it is.
   """
   return f"fwl_redirect_{zone}(ctx)"
 
@@ -3105,6 +3508,8 @@ def _emit_rule(
     elif rule.action == ast.Action.COUNT:
       slot = counter_slots[rule.counter_name]  # type: ignore[index]
       side_effect = _emit_count(names, slot)
+    elif rule.action == ast.Action.REMEMBER:
+      side_effect = _emit_remember(rule)
     elif rule.action in ast.NAT_ACTIONS:
       side_effect = _emit_nat_call(
         rule.action, rule.nat_addr, rule.nat_port
@@ -3531,6 +3936,13 @@ def _collect_table_refs(units: list[ast.ZoneProgram]) -> list[ast.TableRef]:
   out: list[ast.TableRef] = []
   for unit in units:
     for rule in unit.rules:
+      # A written table needs its map and its insert helper declared
+      # into the zone that WRITES it, which is not always a zone that
+      # reads it. Collecting only comparisons gave the writing zone a
+      # call to a helper no object declared.
+      if (rule.action == ast.Action.REMEMBER
+          and isinstance(rule.remember_table, ast.TableRef)):
+        out.append(rule.remember_table)
       for n in _walk(rule.condition):
         if isinstance(n, ast.Comparison) and isinstance(
           n.operand, ast.TableRef
@@ -3578,6 +3990,97 @@ def table_decls_by_name(
   return {t.name: t for t in getattr(program, "tables", ())}
 
 
+def _emit_exact_table(trie, ref, decl, pinned_shared):
+  """Map, TTL-checked lookup and insert for a table rules write.
+
+  BPF_MAP_TYPE_LRU_HASH rather than HASH because a table a rule writes
+  on every packet is unbounded by construction, and an unbounded map
+  is a denial of service shipped to the customer. LRU bounds capacity
+  in the kernel: at `max` entries the least recently used is evicted
+  and the insert still succeeds, so an adversary who floods the table
+  costs themselves the entries they inserted rather than costing the
+  policy its ability to record anything at all.
+
+  Expiry is enforced on READ, against a stored insertion timestamp,
+  not by a sweep. Nothing walks the map: a sweep would be a second
+  source of truth about what is live, and at these rates it would have
+  to hold a lock the datapath wants. A stale entry occupies capacity
+  until LRU reclaims it, which is the tradeoff -- capacity is
+  approximate, liveness is exact, and liveness is the one a rule
+  depends on.
+  """
+  ttl_ns = decl.ttl_s * 1_000_000_000
+  if decl.kind == "ipv4":
+    key_struct = ""
+    map_decl = f"""\
+struct {{
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __type(key, __u32);
+  __type(value, __u64);
+  __uint(max_entries, {decl.max_entries});
+}} {trie} SEC(".maps");
+"""
+    helpers = f"""\
+static __always_inline int fwl_tbl_{ref.table_id}_v4(__u32 ip) {{
+  __u32 key = ip;
+  __u64 *at = bpf_map_lookup_elem(&{trie}, &key);
+  if (!at)
+    return 0;
+  // Expired entries read as absent. The rule that reads this table
+  // must not see a hit the ttl says is gone, even though the entry is
+  // still occupying capacity until LRU gets to it.
+  if (bpf_ktime_get_ns() - *at > {ttl_ns}ULL)
+    return 0;
+  return 1;
+}}
+
+static __always_inline void fwl_tbl_{ref.table_id}_remember_v4(__u32 ip) {{
+  __u32 key = ip;
+  __u64 now = bpf_ktime_get_ns();
+  // BPF_ANY: remembering something already remembered refreshes it.
+  // A table of "seen recently" whose entries could not be renewed
+  // would expire hosts that never stopped talking.
+  bpf_map_update_elem(&{trie}, &key, &now, BPF_ANY);
+}}
+"""
+  else:
+    key_struct = f"""\
+struct {trie}_key {{
+  __u64 hi;
+  __u64 lo;
+}};
+"""
+    map_decl = f"""\
+struct {{
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __type(key, struct {trie}_key);
+  __type(value, __u64);
+  __uint(max_entries, {decl.max_entries});
+}} {trie} SEC(".maps");
+"""
+    helpers = f"""\
+static __always_inline int fwl_tbl_{ref.table_id}_v6(
+    __u64 hi, __u64 lo) {{
+  struct {trie}_key key = {{ .hi = hi, .lo = lo }};
+  __u64 *at = bpf_map_lookup_elem(&{trie}, &key);
+  if (!at)
+    return 0;
+  if (bpf_ktime_get_ns() - *at > {ttl_ns}ULL)
+    return 0;
+  return 1;
+}}
+
+static __always_inline void fwl_tbl_{ref.table_id}_remember_v6(
+    __u64 hi, __u64 lo) {{
+  struct {trie}_key key = {{ .hi = hi, .lo = lo }};
+  __u64 now = bpf_ktime_get_ns();
+  bpf_map_update_elem(&{trie}, &key, &now, BPF_ANY);
+}}
+"""
+  head = (key_struct + "\n") if key_struct else ""
+  return head + _maybe_pin(map_decl, pinned_shared) + "\n" + helpers
+
+
 def _emit_table_maps_and_helpers(
   units: list[ast.ZoneProgram],
   names: MapNames,
@@ -3615,6 +4118,14 @@ def _emit_table_maps_and_helpers(
         f"table reference '{ref.name}' reached the emitter unresolved; "
         f"the analyzer should have bound it or refused the program"
       )
+    if decl.kind in ("ipv4", "ipv6"):
+      # A written table gets its own map name, so what `bpftool map
+      # list` shows says which adoption rule applies to it.
+      learned = names.learned_table(decl.name)
+      blocks.append(
+        _emit_exact_table(learned, ref, decl, pinned_shared)
+      )
+      continue
     trie = names.table(ref.table_id)
     if decl.kind == "cidr4":
       key_struct = f"""\
@@ -3850,8 +4361,10 @@ def _emit_devmaps(zones: list[str], pinned: bool) -> str:
   """Emit one BPF_MAP_TYPE_DEVMAP per redirect-destination zone.
 
   The daemon populates each devmap at load time with the destination
-  zone's interface ifindex(es). The BPF program calls
-  bpf_redirect_map(&fwl_devmap_<zone>, 0, 0) (v0.4 § 6.3).
+  zone's interface ifindexes, in slots 0..n-1. `fwl_redirect_<zone>`
+  redirects a routed frame to the slot whose ifindex the FIB chose, and
+  a bridged one to slot 0 (one interface) or to every slot but the
+  ingress (several) — v0.4 § 6.3.
 
   A devmap is NEVER pinned, in a bundle or out of one — `_MAP_KINDS`
   classifies it PRIVATE for that reason and `_check_map_scopes`
@@ -3881,18 +4394,52 @@ struct {{
   return "\n".join(blocks)
 
 
-def _emit_route_helpers(zones: list[str]) -> str:
+def _emit_route_helpers(
+  zones: list[str], iface_counts: dict[str, int] | None = None,
+) -> str:
   """The routing helpers, plus one redirect function per destination.
 
   Emitted only when the object can redirect somewhere. Must follow the
   devmap declarations (each function names its own map) and precede any
   `static __noinline` helper body, since a helper may redirect too.
+
+  `iface_counts` maps a zone to the number of interfaces it declares:
+  how many devmap slots a route's egress is matched against, and
+  whether a bridged frame has one interface to go to or several
+  (`_bridge_flags`). A zone it does not name counts as one interface.
   """
   if not zones:
     return ""
+  counts = iface_counts or {}
   return _ROUTE_HELPERS + "\n" + "\n".join(
-    _ROUTE_ZONE_TEMPLATE.format(zone=z) for z in zones
+    _ROUTE_ZONE_TEMPLATE.format(
+      zone=z, nslots=max(1, counts.get(z, 1)),
+      bridge_flags=_bridge_flags(counts.get(z, 1)),
+    )
+    for z in zones
   )
+
+
+def zone_iface_counts(zones: list[ast.ZoneDecl]) -> dict[str, int]:
+  """Map each declared zone to its interface count, refusing > 64.
+
+  A devmap has `_DEVMAP_MAX_ENTRIES` slots. A destination zone with
+  more interfaces than that cannot be written into one, and its excess
+  interfaces would never receive a frame — so it is a compile error.
+  Checked for every declared zone rather than only for redirect
+  destinations: the declaration is the thing that is wrong.
+  """
+  counts: dict[str, int] = {}
+  for z in zones:
+    if len(z.interfaces) > _DEVMAP_MAX_ENTRIES:
+      raise _codegen_error(
+        f"zone {z.name!r} declares {len(z.interfaces)} interfaces and "
+        f"a zone may have at most {_DEVMAP_MAX_ENTRIES}: a redirect "
+        f"into it goes through a devmap of that many slots, and the "
+        f"interfaces past the last slot would never receive a frame."
+      )
+    counts[z.name] = len(z.interfaces)
+  return counts
 
 
 def _walk_calls_in_stmts(stmts):
@@ -4017,9 +4564,11 @@ def emit(program: ast.Program, *, split: bool | None = None) -> str:
   behavior.
   """
   _check_zone_ids(program)
+  check_learned_name_collisions(program)
   return _emit_zone_source(
     program.programs[0], pinned_shared=False, helpers=program.helpers,
     split=split, tables=table_decls_by_name(program),
+    iface_counts=zone_iface_counts(program.zones),
   )
 
 
@@ -4028,6 +4577,7 @@ def _emit_zone_source(
   helpers: list[ast.FunctionDef] | None = None,
   split: bool | None = None,
   tables: dict[str, ast.TableDecl] | None = None,
+  iface_counts: dict[str, int] | None = None,
 ) -> str:
   """Emit one zone's complete BPF C source.
 
@@ -4057,6 +4607,9 @@ def _emit_zone_source(
   (TABLES.md). They are a property of the unit rather than of a zone
   — a table is named once and every zone means the same set — so they
   arrive here from the caller rather than off `zp`.
+
+  `iface_counts` is `zone_iface_counts(program.zones)`: how many
+  interfaces each redirect destination declares (`_emit_route_helpers`).
 
   Tier 1: prelude + per-rule blocks + final return.
   Tier 2: prelude + locals declaration + statement-by-statement body.
@@ -4164,7 +4717,7 @@ def _emit_zone_source(
       if z not in redirect_zones:
         redirect_zones.append(z)
   devmaps = _emit_devmaps(redirect_zones, pinned_shared)
-  route_helpers = _emit_route_helpers(redirect_zones)
+  route_helpers = _emit_route_helpers(redirect_zones, iface_counts)
 
   # Phase 5 NAT. Emit the maps + helpers when this program uses NAT, or
   # when forced (a bundle where some other zone does — so return traffic
@@ -4185,6 +4738,12 @@ def _emit_zone_source(
   # the map (for the post-NAT insert) but never reads a state.
   if uses_ct:
     conntrack_decl += _CONNTRACK_HELPERS
+  # The per-flow record rides alongside the conntrack declaration
+  # rather than inside it: the two are keyed the same way and mean
+  # different things, and merging them would tie a policy feature to
+  # a struct the daemon owns byte-for-byte in include/f/types.h.
+  if any(_program_uses_flow(u) for u in units):
+    conntrack_decl += "\n" + _maybe_pin(_FLOW_DECL, pinned_shared)
   ct_create = _emit_ct_create() if uses_ct else ""
 
   # The bundle-wide half (fwl_nat, fwl_nat_stats) and this zone's own
@@ -4586,6 +5145,7 @@ def emit_bundle(program: ast.Program) -> dict[str, str]:
   ambiguous again.
   """
   _check_zone_ids(program)
+  check_learned_name_collisions(program)
   # When any zone uses NAT, every zone program emits the shared NAT map
   # + de-NAT pass so return traffic is un-translated on whichever zone
   # it lands (the egress zone installs the reply mapping; the ingress
@@ -4600,6 +5160,7 @@ def emit_bundle(program: ast.Program) -> dict[str, str]:
     files[f"{zp.zone_name}.bpf.c"] = _emit_zone_source(
       zp, pinned_shared=True, force_nat=bundle_nat,
       helpers=program.helpers, tables=table_decls_by_name(program),
+      iface_counts=zone_iface_counts(program.zones),
     )
   # The egress tracker is part of the bundle's map graph, not an extra
   # beside it: it declares the same pinned `conntrack`. Emitting it here
@@ -5243,6 +5804,11 @@ _FIELD_LOCAL_TYPE = {
   ast.FIELD_ICMP_CODE: ast.LocalType.U16,
   ast.FIELD_ICMP6_TYPE: ast.LocalType.U16,
   ast.FIELD_ICMP6_CODE: ast.LocalType.U16,
+  # U16 rather than a byte type: the scalar universe has no u8,
+  # and widening a one-octet field costs nothing while inventing
+  # a seventh scalar for it would cost every pass that matches
+  # on the set.
+  ast.FIELD_TTL: ast.LocalType.U16,
   ast.FIELD_VLAN_ID: ast.LocalType.U16,
   ast.FIELD_VLAN_PRIORITY: ast.LocalType.U16,
 }

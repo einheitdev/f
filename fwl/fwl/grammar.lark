@@ -141,7 +141,17 @@ default_rule  : "default" terminal_action
 action        : terminal_action | nonterminal_action | redirect_action | nat_action
 
 terminal_action    : ALLOW | DROP
-nonterminal_action : log_action | COUNT IDENTIFIER
+nonterminal_action : log_action | COUNT IDENTIFIER | remember_action
+
+// CONVERSATIONAL_RULES.md: `remember <operand> in <table>` — the
+// one construct by which a rule writes state a later packet can
+// read. Non-terminal, like `count`: it records and falls through,
+// because a rule that remembers something almost always wants to
+// go on and decide the packet on other grounds.
+// The key is a packet field, not a literal: `remember 10.0.0.1 in t`
+// would be a constant and is rejected by the grammar rather than by
+// the analyzer, because there is no reading of it that is useful.
+remember_action    : REMEMBER value_field "in" IDENTIFIER
 // v0.4 § 6.3: `redirect to <zone>` — terminal, but kept off
 // terminal_action so `default redirect to <zone>` stays a syntax error
 // (default admits only allow/drop).
@@ -214,12 +224,13 @@ lvalue        : value_field                    -> lvalue_field
 
 rvalue        : operand                        -> rvalue_operand
               | value_field                    -> rvalue_field
+              | FLOW_FIELD                     -> rvalue_flow
               | IDENTIFIER                     -> rvalue_local
 
 // TCP_FLAG_FIELD is admitted via bool_primary (which is a primary
 // alternative), so it's not listed here — adding it would create
 // a reduce/reduce conflict against bool_primary's same-token rule.
-value_field   : IP_FIELD | PORT_FIELD | IP6_FIELD | PROTO_FIELD
+value_field   : IP_FIELD | PORT_FIELD | IP6_FIELD | PROTO_FIELD | TTL_FIELD
               | ICMP_FIELD | ICMP6_FIELD | VLAN_FIELD
 
 operand       : INTEGER | IPV4 | IPV6 | PROTO_KEYWORD
@@ -269,6 +280,16 @@ NOT           : "not"
 PROTO_FIELD.10     : "pkt.proto"
 IP6_FIELD.11       : "pkt.src_ip6" | "pkt.dst_ip6"
 IP_FIELD.10        : "pkt.src_ip" | "pkt.dst_ip"
+// Higher priority than IDENTIFIER, and no overlap with the IP
+// fields, so ordering against them does not matter.
+TTL_FIELD.11       : "pkt.ttl"
+// CONVERSATIONAL_RULES.md: `flow.<field>` is what the FIRST packet
+// of this flow carried, so a rule can ask whether the packet in
+// front of it agrees with the rest of its conversation. Its own
+// production rather than an rvalue, because it is a different
+// namespace with different rules -- the same reason pkt.zone and
+// conntrack(pkt).state have theirs.
+FLOW_FIELD.12      : "flow.ttl"
 PORT_FIELD.10      : "pkt.src_port" | "pkt.dst_port"
 TCP_FLAG_FIELD.10  : "pkt.tcp.syn" | "pkt.tcp.ack" | "pkt.tcp.fin"
                    | "pkt.tcp.rst" | "pkt.tcp.psh" | "pkt.tcp.urg"
@@ -312,6 +333,7 @@ ALLOW.10         : /allow(?![a-z0-9_])/
 DROP.10          : /drop(?![a-z0-9_])/
 LOG.10           : /log(?![a-z0-9_])/
 COUNT.10         : /count(?![a-z0-9_])/
+REMEMBER.10      : /remember(?![a-z0-9_])/
 GEOIP.10         : /geoip(?![a-z0-9_])/
 DEF.10           : /def(?![a-z0-9_])/
 // v0.4 § 6.1-6.3 keywords. Reserved words (negative-lookahead so

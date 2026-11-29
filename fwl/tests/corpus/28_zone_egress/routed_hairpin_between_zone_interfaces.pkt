@@ -1,0 +1,31 @@
+# Routed inside one zone: lan0 to lan1. The FIB's egress is a member,
+# so the frame is routed — re-addressed and sent out lan1 only.
+name: a routed hairpin from one zone interface to another uses the FIB's
+source_fw: |
+  zone wan = [wan0]
+  zone lan = [lan0, lan1]
+  @xdp(lan)
+  redirect to lan
+ingress_zone: lan
+topology:
+  ingress: lan0
+  interfaces:
+    wan0: {mac: "02:00:00:00:0a:01", addr: "192.0.2.1/24"}
+    lan0: {mac: "02:00:00:00:01:01", addr: "10.0.1.1/24"}
+    lan1: {mac: "02:00:00:00:02:01", addr: "10.0.2.1/24"}
+  neighbours:
+    - {iface: wan0, ip: "192.0.2.50", mac: "02:00:00:00:0a:32"}
+    - {iface: lan0, ip: "10.0.1.5", mac: "02:00:00:00:01:05"}
+    - {iface: lan1, ip: "10.0.2.5", mac: "02:00:00:00:02:05"}
+    - {iface: lan1, ip: "10.0.2.254", mac: "02:00:00:00:02:fe"}
+test_packet:
+  builder: tcp(src_ip="10.0.1.5", dst_ip="10.0.2.5", dst_port=445)
+expected:
+  bpf_action: redirect
+  redirect_zone: lan
+  egress: [lan1]
+  route_stats: {routed: 1}
+  output_packet:
+    eth_dst: "02:00:00:00:02:05"
+    eth_src: "02:00:00:00:02:01"
+    ttl: 63

@@ -10,11 +10,14 @@
 /// manually via /tmp/test_fwl_xdp during development; full
 /// end-to-end verification with privileges is a future addition.
 
+#include <unistd.h>
+
 #include <gtest/gtest.h>
 
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <thread>
 
@@ -48,7 +51,18 @@ class ReloadIntegrationTest : public ::testing::Test {
     if (!FwlAvailable()) {
       GTEST_SKIP() << "fwl not on PATH";
     }
-    workdir_ = fs::temp_directory_path() / "fwl_reload_int";
+    // Per PROCESS and per test, not one fixed name. `ctest` runs each
+    // discovered test as its own process, so a shared directory means
+    // every parallel sibling's SetUp deletes the tree the others are
+    // working in — which presents as four tests that fail under `-j`
+    // and pass one at a time, i.e. as a flake rather than as the
+    // shared-state bug it is.
+    workdir_ = fs::temp_directory_path() /
+               std::format("fwl_reload_int_{}_{}",
+                           static_cast<long>(::getpid()),
+                           ::testing::UnitTest::GetInstance()
+                               ->current_test_info()
+                               ->name());
     fs::remove_all(workdir_);
     fs::create_directories(workdir_);
     source_ = workdir_ / "rules.fw";
@@ -91,6 +105,53 @@ static auto LatestBundle(const fs::path& compiled) -> fs::path {
     }
   }
   return latest;
+}
+
+// `reload firewall confirmed <minutes>` is what these two support:
+// the policy is the change most likely to lock an operator out of
+// the box, and until now it was the one change with no way back.
+// `bundle.on_load_failure` covers a bundle the KERNEL rejects and
+// does nothing for one the kernel accepts and that drops the
+// management traffic -- from inside the box that reload succeeded.
+
+TEST_F(ReloadIntegrationTest, RevertingToAMissingBundleSaysWhich) {
+  // Named rather than a bare "revert failed": this fires when the
+  // safety net itself has nothing to catch with, and an operator who
+  // is not told which version is gone cannot act on it.
+  auto r = RevertPolicy(*engine_, "20200101T000000Z");
+  ASSERT_FALSE(r.has_value());
+  EXPECT_NE(r.error().find("20200101T000000Z"), std::string::npos)
+      << r.error();
+}
+
+TEST_F(ReloadIntegrationTest, RevertingToNothingIsRefused) {
+  auto r = RevertPolicy(*engine_, "");
+  EXPECT_FALSE(r.has_value());
+}
+
+TEST_F(ReloadIntegrationTest, ARevertPutsCurrentBackWhereItWas) {
+  // `lo`, not `eth0` like the tests around it: this one has to
+  // actually ATTACH twice and revert, and a zone naming an interface
+  // the machine does not have skips on every developer box and on
+  // CI. Loopback is the one device every host has.
+  WriteFile(source_, "@xdp(lo)\nallow\n");
+  auto first = ReloadFromSource(*engine_);
+  if (!first) {
+    GTEST_SKIP() << "cannot attach XDP here: " << first.error().message;
+  }
+  const auto was = fs::read_symlink(compiled_ / "current").string();
+
+  WriteFile(source_, "@xdp(lo)\ndefault drop\n");
+  auto second = ReloadFromSource(*engine_);
+  ASSERT_TRUE(second.has_value());
+  ASSERT_NE(fs::read_symlink(compiled_ / "current").string(), was);
+
+  auto back = RevertPolicy(*engine_, was);
+  ASSERT_TRUE(back.has_value()) << back.error();
+  // The symlink moves only after the attach succeeded; pointing
+  // `current` at a bundle that failed to load would hand the next
+  // boot the same trap.
+  EXPECT_EQ(fs::read_symlink(compiled_ / "current").string(), was);
 }
 
 TEST_F(ReloadIntegrationTest, Tier1SourceProducesBundle) {
@@ -174,7 +235,7 @@ TEST_F(ReloadIntegrationTest,
   // Both reloads now produce BPF programs (Tier 1 synthesizes
   // a wrapper). Verify two distinct bundle dirs land on disk
   // regardless of whether the kernel load step succeeds.
-  WriteFile(source_, "@xdp(eth0)\ndefault drop\n");
+  WriteFile(source_, "@xdp(lo)\ndefault drop\n");
   ReloadFromSource(*engine_);
 
   // Snapshot directory list, sleep so timestamps differ, then
@@ -225,7 +286,7 @@ TEST_F(ReloadIntegrationTest,
   // not be clobbered by the failure. (Skips the post-success
   // assertion when running without CAP_BPF — the first reload
   // will fail at apply, leaving no current to preserve.)
-  WriteFile(source_, "@xdp(eth0)\ndefault drop\n");
+  WriteFile(source_, "@xdp(lo)\ndefault drop\n");
   auto good = ReloadFromSource(*engine_);
   if (!good) {
     GTEST_SKIP() << "no CAP_BPF: cannot establish prior state";
@@ -248,7 +309,7 @@ TEST_F(ReloadIntegrationTest,
   // Tie the watcher thread to the reload pipeline. Touch the
   // source after the watcher starts; verify that we observe a
   // reload-requested signal and the bundle artifacts land.
-  WriteFile(source_, "@xdp(eth0)\ndefault drop\n");
+  WriteFile(source_, "@xdp(lo)\ndefault drop\n");
 
   ASSERT_TRUE(WatcherInit(
       engine_->watcher, source_.string(), compiled_.string(),

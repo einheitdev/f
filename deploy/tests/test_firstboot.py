@@ -18,6 +18,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent
                        / "firstboot"))
+from conftest import render_units_stdout  # noqa: E402
 import firstboot  # noqa: E402
 from firstboot import Firstboot, Outcome  # noqa: E402
 
@@ -47,6 +48,18 @@ class FakeRunner:
   def __call__(self, argv, **kwargs):
     """Run one command."""
     self.calls.append(list(argv))
+    if (Path(argv[0]).name == "f-sysconf" and
+        argv[-2:] == ["render", "units"]):
+      # firstboot asks f-sysconf which service units the model
+      # implies rather than keeping its own table. This answers from
+      # the same file the real binary would read; that the two agree
+      # is `test_service_unit_derivation.py`.
+      model = {}
+      if len(argv) > 2 and Path(argv[2]).exists():
+        model = yaml.safe_load(
+          Path(argv[2]).read_text(encoding="utf-8")) or {}
+      return subprocess.CompletedProcess(
+        argv, 0, render_units_stdout(model), "")
     if argv[:2] == ["systemctl", "show"]:
       active, sub, restarts = self.unit_states.get(
         argv[2], ("active", "running", "0"))
@@ -70,33 +83,39 @@ class FakeRunner:
             if c[:3] == ["systemctl", "enable", "--now"]]
 def make_box(tmp_path, ports=(("enp1s0", "52:54:00:aa:bb:01", True),
                               ("enp2s0", "52:54:00:aa:bb:02", False)),
-             install_ok=True):
+             install_ok=True, appliance=True):
   """Build a fake appliance root ready to be provisioned.
 
   Args:
     tmp_path: pytest temporary directory.
     ports: (name, mac, carrier) triples to present as hardware.
     install_ok: Whether f-install reports a complete install.
+    appliance: Lay down the image builder's marker, making this the
+      f appliance image rather than a host the `.deb` was installed
+      on. The tests in this file are about the appliance unless they
+      say otherwise.
 
   Returns:
     The root path.
   """
   root = tmp_path / "box"
-  for path in ("etc/f", "usr/share/f/compiled", "var/lib/f",
-               "usr/local/bin", "boot", "sys/class/net"):
+  for path in ("etc/f", "var/lib/f/compiled", "var/lib/f",
+               "usr/bin", "boot", "sys/class/net"):
     (root / path).mkdir(parents=True, exist_ok=True)
-  (root / "usr/local/share/f").mkdir(parents=True, exist_ok=True)
-  (root / "usr/local/share/f/fd.yaml").write_text(
+  (root / "usr/share/f").mkdir(parents=True, exist_ok=True)
+  (root / "usr/share/f/fd.yaml").write_text(
     "socket: ipc:///run/f/control.sock\n")
+  if appliance:
+    (root / "usr/share/f/appliance-image").write_text("test image\n")
 
   items = [{"id": "fd", "requirement": "required", "state": "present",
-            "dest": "/usr/local/bin/fd", "needed_by": "fd.service"}]
+            "dest": "/usr/bin/fd", "needed_by": "fd.service"}]
   if not install_ok:
     items.append({"id": "f-confd", "requirement": "required",
                   "state": "missing",
-                  "dest": "/usr/local/bin/f-confd",
+                  "dest": "/usr/bin/f-confd",
                   "needed_by": "f-confd.service"})
-  verifier = root / "usr/local/bin/f-install"
+  verifier = root / "usr/bin/f-install"
   verifier.write_text("#!/bin/sh\n")
   verifier.chmod(0o755)
   make_box.report = json.dumps({"verdict": "complete", "items": items})
@@ -169,7 +188,7 @@ def full_run(tmp_path, provision_doc=None, ports=None,
     provision = root / "boot/f-provision.yaml"
     provision.write_text(yaml.safe_dump(provision_doc))
   boot = provisioner(root, runner, provision)
-  boot.f_install = root / "usr/local/bin/f-install"
+  boot.f_install = root / "usr/bin/f-install"
   runner.inner.outputs["f-install verify --format"] = make_box.report
   code = boot.run_all()
   return root, boot, runner, code
@@ -186,7 +205,7 @@ def test_a_missing_binary_stops_the_run_before_anything_is_written(
   runner = FakeRunner(outputs={
     "f-install verify --format": make_box.report})
   boot = provisioner(root, runner)
-  boot.f_install = root / "usr/local/bin/f-install"
+  boot.f_install = root / "usr/bin/f-install"
   assert boot.run_all() == 1
   assert boot.steps[0].outcome is Outcome.FAILED
   assert "f-confd" in boot.steps[0].detail
@@ -201,7 +220,7 @@ def test_the_report_survives_a_stopped_run(tmp_path):
   runner = FakeRunner(outputs={
     "f-install verify --format": make_box.report})
   boot = provisioner(root, runner)
-  boot.f_install = root / "usr/local/bin/f-install"
+  boot.f_install = root / "usr/bin/f-install"
   boot.run_all()
   report = json.loads(
     (root / "var/lib/f/firstboot.json").read_text())
@@ -210,9 +229,9 @@ def test_the_report_survives_a_stopped_run(tmp_path):
 def test_a_missing_verifier_is_itself_a_failure(tmp_path):
   """A box that cannot check itself is not a box that is fine."""
   root = make_box(tmp_path)
-  (root / "usr/local/bin/f-install").unlink()
+  (root / "usr/bin/f-install").unlink()
   boot = provisioner(root, FakeRunner())
-  boot.f_install = root / "usr/local/bin/f-install"
+  boot.f_install = root / "usr/bin/f-install"
   assert boot.run_all() == 1
   assert boot.steps[0].outcome is Outcome.FAILED
 # -- what a default box is --------------------------------------------
@@ -287,7 +306,7 @@ def test_the_datapath_and_the_config_daemon_always_start(tmp_path):
 def test_the_bundle_is_compiled_and_current_points_at_it(tmp_path):
   """fd cold-boots into `current`; firstboot is what creates it."""
   root, _, runner, _ = full_run(tmp_path)
-  current = root / "usr/share/f/compiled/current"
+  current = root / "var/lib/f/compiled/current"
   assert current.is_symlink()
   assert (current.resolve() / "mgmt.bpf.o").exists()
   assert runner.ran("compile", "--bundle")
@@ -307,7 +326,7 @@ def test_a_policy_the_compiler_refuses_stops_the_run(tmp_path):
     "fwl check /etc/f/rules.fw": (1, "E001: syntax error")})
   runner.outputs["f-install verify --format"] = make_box.report
   boot = provisioner(root, runner)
-  boot.f_install = root / "usr/local/bin/f-install"
+  boot.f_install = root / "usr/bin/f-install"
   boot.rules = root / "etc/f/rules.fw"
   runner.failures[f"fwl check {boot.rules}"] = (1, "E001: syntax")
   assert boot.run_all() == 1
@@ -408,7 +427,7 @@ def test_a_v01_provisioning_file_is_refused_by_name(tmp_path):
   runner = FakeRunner(outputs={
     "f-install verify --format": make_box.report})
   boot = provisioner(root, runner, provision)
-  boot.f_install = root / "usr/local/bin/f-install"
+  boot.f_install = root / "usr/bin/f-install"
   assert boot.run_all() == 1
   step = next(s for s in boot.steps if s.name == "read provisioning")
   assert step.outcome is Outcome.FAILED
@@ -427,7 +446,7 @@ def test_a_supplied_policy_is_installed_verbatim(tmp_path):
   runner = _Runner(_bundle_writer(root))
   runner.inner.outputs["f-install verify --format"] = make_box.report
   boot = provisioner(root, runner, provision)
-  boot.f_install = root / "usr/local/bin/f-install"
+  boot.f_install = root / "usr/bin/f-install"
   assert boot.run_all() == 0
   assert (root / "etc/f/rules.fw").read_text().startswith(
     "zone mgmt = [enp1s0]")
@@ -440,7 +459,7 @@ def test_a_supplied_policy_that_is_not_there_is_a_failure(tmp_path):
   runner = FakeRunner(outputs={
     "f-install verify --format": make_box.report})
   boot = provisioner(root, runner, provision)
-  boot.f_install = root / "usr/local/bin/f-install"
+  boot.f_install = root / "usr/bin/f-install"
   assert boot.run_all() == 1
   step = next(s for s in boot.steps if s.name == "policy")
   assert step.outcome is Outcome.FAILED
@@ -455,7 +474,7 @@ def test_a_service_that_will_not_start_degrades_and_names_itself(
   runner.inner.failures["systemctl enable --now"] = (
     1, "Job for einheit-f-ui.service failed")
   boot = provisioner(root, runner)
-  boot.f_install = root / "usr/local/bin/f-install"
+  boot.f_install = root / "usr/bin/f-install"
   assert boot.run_all() == 2
   step = next(s for s in boot.steps if s.name == "start services")
   assert step.outcome is Outcome.DEGRADED
@@ -468,7 +487,7 @@ def test_apply_system_failing_stops_the_run(tmp_path):
   runner = FakeRunner(outputs={
     "f-install verify --format": make_box.report})
   boot = provisioner(root, runner)
-  boot.f_install = root / "usr/local/bin/f-install"
+  boot.f_install = root / "usr/bin/f-install"
 
   real = runner.__call__
 
@@ -492,7 +511,7 @@ def test_a_box_with_no_ports_is_a_failure(tmp_path):
   runner = FakeRunner(outputs={
     "f-install verify --format": make_box.report})
   boot = provisioner(root, runner)
-  boot.f_install = root / "usr/local/bin/f-install"
+  boot.f_install = root / "usr/bin/f-install"
   assert boot.run_all() == 1
   step = next(s for s in boot.steps if s.name == "system.yaml")
   assert step.outcome is Outcome.FAILED
@@ -590,7 +609,7 @@ def test_a_flapping_unit_is_not_a_started_unit(tmp_path):
   runner.inner.unit_states["einheit-f-ui.service"] = (
     "activating", "auto-restart", "67")
   boot = provisioner(root, runner)
-  boot.f_install = root / "usr/local/bin/f-install"
+  boot.f_install = root / "usr/bin/f-install"
   assert boot.run_all() == 2
   step = next(s for s in boot.steps if s.name == "start services")
   assert step.outcome is Outcome.DEGRADED
@@ -603,7 +622,7 @@ def test_a_unit_that_crashed_and_recovered_is_still_reported(tmp_path):
   runner.inner.outputs["f-install verify --format"] = make_box.report
   runner.inner.unit_states["fd.service"] = ("active", "running", "12")
   boot = provisioner(root, runner)
-  boot.f_install = root / "usr/local/bin/f-install"
+  boot.f_install = root / "usr/bin/f-install"
   assert boot.run_all() == 2
   step = next(s for s in boot.steps if s.name == "start services")
   assert "fd.service" in step.detail and "12 restart" in step.detail
@@ -623,7 +642,7 @@ def test_provisioning_over_ssh_is_refused(tmp_path):
     "f-install verify --format": make_box.report})
   boot = provisioner(root, runner,
                      env={"SSH_CONNECTION": "10.0.0.5 51000 10.0.0.9 22"})
-  boot.f_install = root / "usr/local/bin/f-install"
+  boot.f_install = root / "usr/bin/f-install"
   assert boot.run_all() == 1
   step = next(s for s in boot.steps if s.name == "session")
   assert step.outcome is Outcome.FAILED
@@ -638,7 +657,7 @@ def test_force_provisions_over_ssh_and_says_what_it_risks(tmp_path):
   runner.inner.outputs["f-install verify --format"] = make_box.report
   boot = provisioner(root, runner, force=True,
                      env={"SSH_CONNECTION": "10.0.0.5 51000 10.0.0.9 22"})
-  boot.f_install = root / "usr/local/bin/f-install"
+  boot.f_install = root / "usr/bin/f-install"
   assert boot.run_all() == 2
   step = next(s for s in boot.steps if s.name == "session")
   assert step.outcome is Outcome.DEGRADED
@@ -665,15 +684,101 @@ def test_a_binary_that_cannot_load_stops_the_run(tmp_path):
     "verdict": "incomplete",
     "items": [
       {"id": "fd", "requirement": "required", "state": "unusable",
-       "dest": "/usr/local/bin/fd", "needed_by": "fd.service",
+       "dest": "/usr/bin/fd", "needed_by": "fd.service",
        "detail": "will not start: no libzmq5.so.5 on this box"},
     ]})
   runner = FakeRunner(outputs={"f-install verify --format": report})
   boot = provisioner(root, runner)
-  boot.f_install = root / "usr/local/bin/f-install"
+  boot.f_install = root / "usr/bin/f-install"
   assert boot.run_all() == 1
   assert boot.steps[0].outcome is Outcome.FAILED
   assert "unusable" in boot.steps[0].detail
   assert "libzmq5" in boot.steps[0].detail
   assert not (root / "etc/f/.provisioned").exists()
   assert not runner.systemctl_enabled()
+
+
+# --- the uplink is not a management interface -------------------------
+#
+# Until 2026-08-16 the generated policy admitted `management_ports` on
+# the uplink block as well as the inside ones. Combined with firstboot
+# enabling `einheit-f-ui` on every box, a unit that bound 0.0.0.0:443
+# and a binary with no TLS option, a stock box served its whole
+# ruleset, zone topology, NAT table and live conntrack to the internet
+# with no authentication. These tests are what goes red if any part of
+# that comes back.
+
+def _gateway_policy(**kwargs):
+  """A two-zone gateway: `lan` inside, `wan` facing the world."""
+  model = {"zones": {"lan": {}, "wan": {}},
+           "interfaces": {"p0": {"zone": "lan"},
+                          "p1": {"zone": "wan"}}}
+  return firstboot.render_policy(model, uplink_zone="wan", when=WHEN,
+                                 **kwargs)
+
+
+def _block(policy, zone):
+  """Just the one `@xdp(<zone>)` block, up to the next one."""
+  start = policy.index(f"@xdp({zone})")
+  rest = policy[start + 1:]
+  end = rest.find("@xdp(")
+  return rest if end < 0 else rest[:end]
+
+
+def test_the_uplink_admits_no_management_port_by_default():
+  """The dashboard is not published to the world."""
+  policy = _gateway_policy()
+  wan = _block(policy, "wan")
+  assert "dst_port == 443" not in wan
+  assert "dst_port == 22" not in wan
+  # And it says why, so the next person does not add it back.
+  assert "facing the world" in wan
+
+
+def test_the_inside_zone_still_admits_them():
+  """Safe is not the same as unreachable — the box is still managed,
+  from the side of it that is not the internet."""
+  lan = _block(_gateway_policy(), "lan")
+  assert "allow if pkt.proto == tcp and pkt.dst_port == 22" in lan
+  assert "allow if pkt.proto == tcp and pkt.dst_port == 443" in lan
+
+
+def test_a_box_with_no_uplink_keeps_its_management_ports():
+  """The regression this fix could most easily have caused.
+
+  `inside` is false for EVERY zone on a box that names no uplink, so a
+  fix that keyed off that flag would have made a plain filtering box
+  unreachable on every interface it has.
+  """
+  model = {"zones": {"mgmt": {}}, "interfaces": {"p0": {"zone": "mgmt"}}}
+  policy = firstboot.render_policy(model, when=WHEN)
+  assert "allow if pkt.proto == tcp and pkt.dst_port == 22" in policy
+  assert "allow if pkt.proto == tcp and pkt.dst_port == 443" in policy
+
+
+def test_opening_a_port_on_the_uplink_is_possible_and_explicit():
+  """An operator who wants remote SSH says so, and gets only that."""
+  wan = _block(_gateway_policy(uplink_management_ports=[22]), "wan")
+  assert "allow if pkt.proto == tcp and pkt.dst_port == 22" in wan
+  assert "dst_port == 443" not in wan
+
+
+def test_the_generated_uplink_policy_still_compiles():
+  """A block whose management rules were removed must still parse."""
+  policy = _gateway_policy()
+  assert "default drop" in _block(policy, "wan")
+  assert "allow if pkt.proto == icmp" in _block(policy, "wan")
+
+
+def test_the_shipped_unit_does_not_bind_the_dashboard_to_the_world():
+  """The half of the fix that still holds when `fd` is not running.
+
+  With fd down there is no XDP program on any interface, so the
+  firewall policy protects nothing at all — which is exactly the state
+  a refused bundle leaves the box in. The bind address is the only
+  thing standing up in that state.
+  """
+  unit = (Path(__file__).resolve().parents[1]
+          / "systemd" / "einheit-f-ui.service").read_text()
+  assert "--bind 127.0.0.1" in unit
+  assert "--bind 0.0.0.0" not in unit

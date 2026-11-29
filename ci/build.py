@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""Build, test and package f the way CI does, on any machine.
+
+The GitHub workflows (.github/workflows/) are thin: they install the
+build dependencies and call this. Everything that decides whether a
+commit is good lives here, so it can be run and debugged locally
+rather than by pushing and waiting.
+
+  ci/build.py test       configure the `ci` preset, build, run the C++
+                         suite, the deploy tests and fwl's pytest
+  ci/build.py package    configure the `release` preset, build, and
+                         write the .deb, a tarball and an fwl wheel to
+                         dist/, then check the unpacked .deb against
+                         deploy/manifest.yaml
+  ci/build.py image      build the runtime and compiler OCI images and
+                         run each one's binaries
+  ci/build.py all        all three
+
+The frameworks come from the pins in cmake/frameworks.cmake. For a pin
+not yet pushed, point the fetch at a local clone with --cli-repo and
+--ui-repo, or build against local trees with --cli-dir and --ui-dir.
+
+Exit status is 0 only when every step passed. A step's failure stops
+the run, names the step, and the command's own output is above it.
+"""
+import argparse
+import dataclasses
+import hashlib
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "deploy"))
+# The CTest names that need what a CI runner does not have. The PTY
+# suites drive `einheit-f` as root (`apply system` needs the admin
+# role), and the storage report reads the real disk of whatever
+# machine runs it.
+DEFAULT_CTEST_EXCLUDE = "^Pty|^StorageReportTest\\.NoSuppression"
+# The clean machine deb-smoke installs onto: the distribution the .deb
+# is built for, with nothing of ours on it.
+DEB_SMOKE_IMAGE = "debian:trixie-slim"
+class StepFailed(Exception):
+  """A command a step depends on did not succeed."""
+@dataclasses.dataclass
+class Options:
+  """Everything a step needs to know, from the command line."""
+  build_root: Path
+  dist: Path
+  cli_repo: str = ""
+  ui_repo: str = ""
+  cli_dir: str = ""
+  ui_dir: str = ""
+  jobs: int = 0
+  ctest_exclude: str = DEFAULT_CTEST_EXCLUDE
+  python: str = sys.executable
+  image: str = "f"
+  tag: str = "dev"
+  platform: str = ""
+  push: bool = False
+  release_tag: str = ""
+class Runner:
+  """Runs commands, echoing each one first.
+
+  Injectable so the steps can be tested without a compiler: a test
+  passes a Runner subclass that records argv instead of running it.
+  """
+
+  def run(self, argv, cwd=None, env=None, capture=False):
+    """Run one command; raise StepFailed if it fails.
+
+    Args:
+      argv: The command, as a list.
+      cwd: Working directory.
+      env: Extra environment variables, merged over os.environ.
+      capture: Return stdout instead of streaming it.
+
+    Returns:
+      The command's stdout when `capture`, else "".
+    """
+    print(f"+ {shlex.join(str(a) for a in argv)}", flush=True)
+    full_env = dict(os.environ, **(env or {}))
+    proc = subprocess.run([str(a) for a in argv], cwd=cwd, env=full_env,
+                          text=True, check=False,
+                          stdout=subprocess.PIPE if capture else None)
+    if proc.returncode != 0:
+      raise StepFailed(
+        f"exit {proc.returncode}: {shlex.join(map(str, argv))}")
+    return proc.stdout if capture else ""
+def framework_args(opts):
+  """The -D flags that say where cli and ui come from."""
+  args = []
+  if opts.cli_dir:
+    args.append(f"-DF_CLI_DIR={Path(opts.cli_dir).resolve()}")
+  if opts.ui_dir:
+    args.append(f"-DF_UI_DIR={Path(opts.ui_dir).resolve()}")
+  if opts.cli_repo:
+    args.append(f"-DF_CLI_GIT_REPOSITORY={opts.cli_repo}")
+  if opts.ui_repo:
+    args.append(f"-DF_UI_GIT_REPOSITORY={opts.ui_repo}")
+  return args
+def configure_and_build(runner, opts, preset):
+  """Configure one preset into its own directory under build_root.
+
+  Returns:
+    The build directory.
+  """
+  build_dir = opts.build_root / f"build-{preset}"
+  runner.run(["cmake", "--preset", preset, "-S", REPO, "-B", build_dir,
+              *framework_args(opts)])
+  jobs = ["-j", str(opts.jobs)] if opts.jobs else []
+  runner.run(["cmake", "--build", build_dir, *jobs])
+  return build_dir
+def step_test(runner, opts):
+  """The C++ suite, the deployment tests and the compiler's tests."""
+  build_dir = configure_and_build(runner, opts, "ci")
+  jobs = ["-j", str(opts.jobs or os.cpu_count() or 2)]
+  exclude = ["-E", opts.ctest_exclude] if opts.ctest_exclude else []
+  runner.run(["ctest", "--test-dir", build_dir, "--output-on-failure",
+              "--timeout", "300", *jobs, *exclude])
+  runner.run([opts.python, "-m", "pytest", "-q", "-p",
+              "no:cacheprovider", "tests"],
+             cwd=REPO / "deploy", env={"F_BUILD_DIR": str(build_dir)})
+  runner.run([opts.python, "-m", "pytest", "-q", "-p",
+              "no:cacheprovider", "ci/tests"], cwd=REPO)
+  runner.run([opts.python, "-m", "flake8", "deploy", "ci"], cwd=REPO)
+  runner.run([opts.python, "-m", "pytest", "-q", "-p",
+              "no:cacheprovider"], cwd=REPO / "fwl")
+  runner.run([opts.python, "-m", "flake8", "fwl"], cwd=REPO / "fwl")
+  return build_dir
+def sha256_file(path):
+  """Hex SHA-256 of a file."""
+  digest = hashlib.sha256()
+  with open(path, "rb") as handle:
+    for chunk in iter(lambda: handle.read(1 << 20), b""):
+      digest.update(chunk)
+  return digest.hexdigest()
+def write_checksums(dist):
+  """SHA256SUMS for every artifact in dist/, in `sha256sum -c` form."""
+  lines = [f"{sha256_file(p)}  {p.name}\n"
+           for p in sorted(dist.iterdir())
+           if p.is_file() and p.name != "SHA256SUMS"]
+  (dist / "SHA256SUMS").write_text("".join(lines), encoding="utf-8")
+def check_deb_against_manifest(runner, deb):
+  """Unpack the .deb and ask the manifest whether it is complete.
+
+  The .deb is made from CMake's install rules and an image from
+  `f-install stage`; this is the check that they are the same set.
+  Host-provided items are "not checked" in a staged root, so complete
+  here means every file f ships is in the package.
+  """
+  import f_install  # noqa: E402 - deploy/ is on the path above
+  with tempfile.TemporaryDirectory(prefix="f-deb-") as tmp:
+    runner.run(["dpkg-deb", "-x", deb, tmp])
+    manifest = f_install.load_manifest(REPO / "deploy" / "manifest.yaml")
+    report = f_install.verify(manifest, root=tmp)
+    f_install.render_report(report)
+    if report.verdict is not f_install.Verdict.COMPLETE:
+      raise StepFailed(
+        f"{deb.name} is {report.verdict.value} against "
+        f"deploy/manifest.yaml")
+def step_package(runner, opts):
+  """The .deb, a tarball of the same tree, and the fwl wheel."""
+  build_dir = configure_and_build(runner, opts, "release")
+  opts.dist.mkdir(parents=True, exist_ok=True)
+  for stale in opts.dist.glob("f-firewall_*"):
+    stale.unlink()
+  runner.run(["cpack", "--config", build_dir / "CPackConfig.cmake",
+              "-B", build_dir / "_cpack"])
+  out = build_dir / "_cpack"
+  produced = (sorted(out.glob("f-firewall*.deb")) +
+              sorted(out.glob("f-firewall*.tar.gz")))
+  if not produced:
+    raise StepFailed("cpack produced no package")
+  for artifact in produced:
+    shutil.copy2(artifact, opts.dist / artifact.name)
+  # A wheel for anyone who wants the compiler in a venv rather than
+  # from the package. Built from a copy, as fwl's packaging test does:
+  # what reaches a user is never the checkout itself.
+  with tempfile.TemporaryDirectory(prefix="fwl-") as tmp:
+    src = Path(tmp) / "fwl"
+    shutil.copytree(REPO / "fwl", src, symlinks=False,
+                    ignore=shutil.ignore_patterns(
+                      "__pycache__", "*.egg-info", ".pytest_cache",
+                      "tests", "build", "dist"))
+    runner.run([opts.python, "-m", "pip", "wheel", "--no-deps",
+                "--no-input", "-w", opts.dist, src])
+  debs = sorted(opts.dist.glob("f-firewall*.deb"))
+  for deb in debs:
+    runner.run(["dpkg-deb", "--info", deb])
+    runner.run(["dpkg-deb", "--contents", deb])
+    check_deb_against_manifest(runner, deb)
+  write_checksums(opts.dist)
+  print((opts.dist / "SHA256SUMS").read_text(encoding="utf-8"))
+  return build_dir
+def git_identity(path, runner):
+  """Short commit of a tree, `-dirty` when modified, or ""."""
+  try:
+    sha = runner.run(["git", "-C", path, "rev-parse", "--short=12",
+                      "HEAD"], capture=True).strip()
+    dirty = runner.run(["git", "-C", path, "status", "--porcelain",
+                        "--untracked-files=no"], capture=True).strip()
+  except StepFailed:
+    return ""
+  return f"{sha}-dirty" if dirty else sha
+def image_build_args(opts, runner, target):
+  """The `docker buildx build` command for one target."""
+  name = opts.image if target == "runtime" else f"{opts.image}-compiler"
+  argv = ["docker", "buildx", "build", "--target", target,
+          "-t", f"{name}:{opts.tag}",
+          "--build-arg", f"F_GIT_SHA={git_identity(REPO, runner)}"]
+  for ctx, path, arg in (("cli-src", opts.cli_dir, "F_CLI_GIT_SHA"),
+                         ("ui-src", opts.ui_dir, "F_UI_GIT_SHA")):
+    if path:
+      argv += ["--build-context", f"{ctx}={Path(path).resolve()}",
+               "--build-arg", f"{arg}={git_identity(path, runner)}"]
+  if opts.platform:
+    argv += ["--platform", opts.platform]
+  # A multi-platform result cannot be loaded into the local daemon,
+  # only pushed; a single-platform one is loaded so it can be run.
+  argv.append("--push" if opts.push else "--load")
+  argv.append(REPO)
+  return argv, f"{name}:{opts.tag}"
+def step_image(runner, opts):
+  """Both images, and each one's binaries run inside it."""
+  built = {}
+  for target in ("compiler", "runtime"):
+    argv, ref = image_build_args(opts, runner, target)
+    runner.run(argv)
+    built[target] = ref
+  if opts.push:
+    return built
+  run = ["docker", "run", "--rm"]
+  runtime, compiler = built["runtime"], built["compiler"]
+  for binary in ("fd", "fctl", "einheit-f", "einheit-f-ui", "f-confd"):
+    runner.run([*run, runtime, binary, "--help"])
+  runner.run([*run, runtime, "einheit-f", "show", "version"])
+  # With no fd behind it the probe must say "unreachable", not pass.
+  try:
+    runner.run([*run, runtime, "fctl", "health"])
+  except StepFailed as exc:
+    if "exit 2" not in str(exc):
+      raise
+  else:
+    raise StepFailed("fctl health passed with no fd running")
+  runner.run([*run, compiler, "version"])
+  # A real compile, clang included: the compiler image is only worth
+  # shipping if it produces objects.
+  runner.run([*run, "-v", f"{REPO / 'fwl' / 'examples'}:/src:ro",
+              "--entrypoint", "sh", compiler, "-c",
+              "fwl compile /src/storm_shield.fw --bundle /tmp/b && "
+              "ls /tmp/b/*.bpf.o"])
+  return built
+# Run inside a fresh Debian container with dist/ mounted at /dist:
+# install the .deb the way docs/install.md says, then use what it
+# installed. `f-install verify` in a container stops at bpffs and
+# networkctl, so its report is printed and its exit status is not the
+# verdict here.
+DEB_SMOKE = """set -e
+apt-get update -qq
+apt-get install -y -qq --no-install-recommends /dist/{deb} >/dev/null
+fwl version
+mkdir -p /tmp/p
+printf '%s\\n' 'zone outside = [eth0]' '' '@xdp(outside)' '' \\
+  'allow if conntrack(pkt).state == established' 'default drop' \\
+  > /tmp/p/rules.fw
+fwl check /tmp/p/rules.fw
+fwl compile /tmp/p/rules.fw --bundle /tmp/b
+ls /tmp/b/*.bpf.o
+einheit-f show version
+fd --help >/dev/null
+fctl --help >/dev/null
+f-install verify --root / || true
+"""
+def step_deb_smoke(runner, opts):
+  """Install the .deb on a clean Debian 13 and use it.
+
+  apt resolves the package's Depends, so this is also the check that
+  the dependency list is enough: a compile needs clang, the BPF headers
+  and python3-lark from them, and none is in the base image.
+  """
+  debs = sorted(opts.dist.glob("f-firewall_*.deb"))
+  if not debs:
+    raise StepFailed(f"no f-firewall .deb in {opts.dist}; run package")
+  runner.run(["docker", "run", "--rm", "-v", f"{opts.dist}:/dist:ro",
+              DEB_SMOKE_IMAGE, "sh", "-c",
+              DEB_SMOKE.replace("{deb}", debs[-1].name)])
+def step_tag_check(runner, opts):
+  """A release tag must be `v` + VERSION, or the release is refused.
+
+  The .deb, the wheel and `show version` all take their number from
+  VERSION. A tag that disagrees would publish artifacts whose names
+  say one version and whose contents say another.
+  """
+  del runner
+  version = (REPO / "VERSION").read_text(encoding="utf-8").strip()
+  if opts.release_tag != f"v{version}":
+    raise StepFailed(
+      f"tag {opts.release_tag!r} does not match VERSION {version!r}; "
+      f"tag v{version}, or change VERSION first")
+  print(f"tag {opts.release_tag} matches VERSION {version}")
+STEPS = {"test": step_test, "package": step_package,
+         "deb-smoke": step_deb_smoke, "image": step_image,
+         "tag-check": step_tag_check}
+# What `all` runs. tag-check is only meaningful with --release-tag.
+ALL_STEPS = ("test", "package", "deb-smoke", "image")
+def build_parser():
+  """Command-line interface."""
+  parser = argparse.ArgumentParser(
+    prog="ci/build.py", description=__doc__.split("\n")[0])
+  parser.add_argument("steps", nargs="+",
+                      choices=[*STEPS, "all"])
+  parser.add_argument("--build-root", default=str(REPO),
+                      help="Where build-ci/ and build-release/ go")
+  parser.add_argument("--dist", default=str(REPO / "dist"),
+                      help="Where artifacts are written")
+  parser.add_argument("--cli-repo", default="",
+                      help="Fetch the cli pin from here")
+  parser.add_argument("--ui-repo", default="",
+                      help="Fetch the ui pin from here")
+  parser.add_argument("--cli-dir", default="",
+                      help="Build against this cli tree, not the pin")
+  parser.add_argument("--ui-dir", default="",
+                      help="Build against this ui tree, not the pin")
+  parser.add_argument("-j", "--jobs", type=int, default=0)
+  parser.add_argument("--ctest-exclude", default=DEFAULT_CTEST_EXCLUDE,
+                      help="CTest -E regex ('' runs everything)")
+  parser.add_argument("--python", default=sys.executable,
+                      help="Interpreter with fwl's dev dependencies")
+  parser.add_argument("--image", default="f",
+                      help="Image name; the compiler is <name>-compiler")
+  parser.add_argument("--tag", default="dev")
+  parser.add_argument("--platform", default="",
+                      help="e.g. linux/amd64,linux/arm64 (needs --push)")
+  parser.add_argument("--push", action="store_true")
+  parser.add_argument("--release-tag", default="",
+                      help="For tag-check: the tag being released")
+  return parser
+def main(argv=None, runner=None):
+  """Run the requested steps in order. Returns an exit code."""
+  args = build_parser().parse_args(argv)
+  steps = list(ALL_STEPS) if "all" in args.steps else args.steps
+  opts = Options(
+    build_root=Path(args.build_root).resolve(),
+    dist=Path(args.dist).resolve(),
+    cli_repo=args.cli_repo, ui_repo=args.ui_repo,
+    cli_dir=args.cli_dir, ui_dir=args.ui_dir, jobs=args.jobs,
+    ctest_exclude=args.ctest_exclude, python=args.python,
+    image=args.image, tag=args.tag, platform=args.platform,
+    push=args.push, release_tag=args.release_tag)
+  if "," in opts.platform and not opts.push:
+    print("ci/build.py: a multi-platform image can only be pushed; "
+          "pass --push or one platform", file=sys.stderr)
+    return 2
+  runner = runner or Runner()
+  for name in steps:
+    print(f"=== {name}", flush=True)
+    try:
+      STEPS[name](runner, opts)
+    except StepFailed as exc:
+      print(f"=== {name}: FAILED: {exc}", file=sys.stderr)
+      return 1
+    print(f"=== {name}: ok", flush=True)
+  return 0
+if __name__ == "__main__":
+  sys.exit(main())

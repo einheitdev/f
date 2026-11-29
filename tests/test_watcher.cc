@@ -9,6 +9,8 @@
 
 #include <chrono>
 #include <filesystem>
+#include <format>
+#include <string_view>
 #include <fstream>
 #include <thread>
 
@@ -17,9 +19,14 @@
 namespace f {
 namespace {
 
-auto MakeTempSource() -> std::filesystem::path {
+// Named per test, not one shared path. Every test here used the
+// same file, so under `ctest -j` two of them would touch, stat and
+// delete each other's source and the failures looked like watcher
+// bugs. The name is the test's own, which also makes a leftover
+// file say which test left it.
+auto MakeTempSource(std::string_view name) -> std::filesystem::path {
   auto p = std::filesystem::temp_directory_path()
-         / "fwl_watcher_test.fw";
+         / std::format("fwl_watcher_{}.fw", name);
   std::ofstream(p) << "default drop\n";
   return p;
 }
@@ -50,7 +57,7 @@ TEST(WatcherTest, InitFailsIfSourceMissing) {
 }
 
 TEST(WatcherTest, CheckOnceFiresOnMtimeChange) {
-  auto src = MakeTempSource();
+  auto src = MakeTempSource("CheckOnceFiresOnMtimeChange");
   Watcher w;
   ASSERT_TRUE(WatcherInit(
       w, src.string(), "/tmp/f_watcher_out",
@@ -71,7 +78,7 @@ TEST(WatcherTest, CheckOnceFiresOnMtimeChange) {
 }
 
 TEST(WatcherTest, ConsumeReloadClearsFlag) {
-  auto src = MakeTempSource();
+  auto src = MakeTempSource("ConsumeReloadClearsFlag");
   Watcher w;
   ASSERT_TRUE(WatcherInit(
       w, src.string(), "/tmp/f_watcher_out",
@@ -89,7 +96,7 @@ TEST(WatcherTest, ConsumeReloadClearsFlag) {
 }
 
 TEST(WatcherTest, LiveThreadDetectsChange) {
-  auto src = MakeTempSource();
+  auto src = MakeTempSource("LiveThreadDetectsChange");
   Watcher w;
   ASSERT_TRUE(WatcherInit(
       w, src.string(), "/tmp/f_watcher_out",
@@ -115,6 +122,70 @@ TEST(WatcherTest, LiveThreadDetectsChange) {
 
   WatcherStop(w);
   std::filesystem::remove(src);
+}
+
+// `set autoreload` stops and restarts this thread at runtime. Both
+// halves need to survive the cycle: a watcher that only works the
+// first time it is started would leave a box reporting "autoreload
+// on" while nothing was ever reloaded again.
+TEST(WatcherRestartTest, ItStillDetectsChangesAfterAStopAndStart) {
+  auto src = MakeTempSource("ItStillDetectsChangesAfterAStopAndStart");
+  Watcher w;
+  ASSERT_TRUE(WatcherInit(w, src.string(), "/tmp",
+                          std::chrono::seconds{1}).has_value());
+  WatcherStart(w);
+  EXPECT_TRUE(w.running.load());
+  WatcherStop(w);
+  EXPECT_FALSE(w.running.load());
+
+  // What the interval-change path does between the two calls.
+  w.interval = std::chrono::seconds{1};
+  WatcherStart(w);
+  EXPECT_TRUE(w.running.load());
+
+  Touch(src, std::chrono::seconds{10});
+  std::ofstream(src, std::ios::app) << "allow tcp 22\n";
+  bool seen = false;
+  for (int i = 0; i < 50 && !seen; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    seen = WatcherConsumeReload(w);
+  }
+  WatcherStop(w);
+  EXPECT_TRUE(seen);
+  std::filesystem::remove(src);
+}
+
+// Why `set autoreload on` re-baselines instead of just starting the
+// thread. A box booted with watch.enabled false never ran
+// WatcherInit, and an unbaselined watcher reads every file as
+// changed -- so turning autoreload on would itself reload a policy
+// nobody had touched.
+TEST(WatcherRestartTest, AnUnbaselinedWatcherReadsNoChangeAsChange) {
+  auto src = MakeTempSource("AnUnbaselinedWatcherReadsNoChangeAsChange");
+  Watcher w;
+  w.source_path = src.string();
+  w.compiled_dir = "/tmp";
+  EXPECT_TRUE(WatcherCheckOnce(w));
+
+  // WatcherInit is what makes it quiet, and it is what the control
+  // command calls before starting the thread.
+  Watcher w2;
+  ASSERT_TRUE(WatcherInit(w2, src.string(), "/tmp",
+                          std::chrono::seconds{1}).has_value());
+  EXPECT_FALSE(WatcherCheckOnce(w2));
+  std::filesystem::remove(src);
+}
+
+TEST(WatcherRestartTest, StoppingTwiceIsNotAnError) {
+  // `set autoreload off` on a box where it is already off takes this
+  // path, and it must not join an unjoinable thread.
+  Watcher w;
+  auto src = MakeTempSource("StoppingTwiceIsNotAnError");
+  ASSERT_TRUE(WatcherInit(w, src.string(), "/tmp",
+                          std::chrono::seconds{1}).has_value());
+  WatcherStop(w);
+  WatcherStop(w);
+  EXPECT_FALSE(w.running.load());
 }
 
 }  // namespace

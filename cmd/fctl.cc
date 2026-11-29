@@ -14,6 +14,7 @@
 #include <zmq.hpp>
 
 #include "f/engine.h"
+#include "f/health.h"
 #include "f/protocol.h"
 
 namespace {
@@ -65,7 +66,13 @@ int main(int argc, char** argv) {
   app.add_option("-s,--socket", socket_addr,
                  "ZMQ IPC address");
 
-  app.add_subcommand("status", "Show engine status");
+  app.add_subcommand("status",
+      "Show engine status (exit 2 if fd does not answer)");
+  auto* health = app.add_subcommand("health",
+      "Probe: exit 0 if the datapath is armed, 1 if fd answers but is "
+      "not filtering, 2 if fd does not answer");
+  bool quiet = false;
+  health->add_flag("-q,--quiet", quiet, "Print nothing; exit status only");
   app.add_subcommand("stop", "Stop engine");
 
   CLI11_PARSE(app, argc, argv);
@@ -74,9 +81,27 @@ int main(int argc, char** argv) {
   auto name = sub->get_name();
 
   if (name == "status") {
-    std::println("{}", SendCmd(
-        socket_addr, f::Cmd::kGetStatus));
-    return 0;
+    const std::string reply = SendCmd(socket_addr, f::Cmd::kGetStatus);
+    std::println("{}", reply);
+    // The reply is printed either way, but a timeout is not a status:
+    // scripts were told "0" for a daemon that never answered.
+    const auto h = f::JudgeHealth(reply);
+    return h.code == f::HealthCode::kUnreachable
+               ? static_cast<int>(f::HealthCode::kUnreachable)
+               : 0;
+  }
+
+  if (name == "health") {
+    const auto h =
+        f::JudgeHealth(SendCmd(socket_addr, f::Cmd::kGetStatus));
+    if (!quiet) {
+      std::println(h.code == f::HealthCode::kHealthy ? stdout : stderr,
+                   "{}: {}",
+                   h.code == f::HealthCode::kHealthy ? "healthy"
+                                                     : "unhealthy",
+                   h.reason);
+    }
+    return static_cast<int>(h.code);
   }
 
   if (name == "stop") {

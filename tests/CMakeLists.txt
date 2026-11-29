@@ -43,6 +43,14 @@ foreach(test_source ${test_sources})
       GTest::gtest_main
     )
   endif()
+  # The apply path owns the lifecycle of the units the model implies,
+  # so anything that drives an apply needs a systemd to drive. This is
+  # a fake systemctl that keeps a real unit table on disk: a test can
+  # start it from `stopped` and prove the transition, which a stub that
+  # answers the same thing before and after cannot.
+  target_compile_definitions(${test_name} PRIVATE
+    F_FAKE_SYSTEMCTL="${CMAKE_CURRENT_SOURCE_DIR}/support/fake_systemctl.py"
+  )
   if(NOT CMAKE_CROSSCOMPILING)
     gtest_discover_tests(${test_name}
       DISCOVERY_TIMEOUT 10
@@ -60,4 +68,49 @@ if(TARGET test_ui_pages)
   target_compile_definitions(test_ui_pages PRIVATE
     FW_TEMPLATES_DIR="${PROJECT_SOURCE_DIR}/adapters/ui/templates"
   )
+endif()
+
+# PTY suite. Drives `einheit-f` on a pseudo-terminal — the only way to
+# reach `?`, TAB, Ctrl-R, the arrow keys and the full-screen history
+# explorer. The office-deployment rehearsal found three defects in
+# exactly this surface that no test could have; this is that test.
+# It brings up its own `f-confd` in a scratch tree with --no-activate,
+# so it reloads nothing on the machine running it.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_FOUND AND NOT CMAKE_CROSSCOMPILING
+    AND TARGET einheit-f AND TARGET f-confd)
+  add_test(NAME PtyShell
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/pty/suite_shell.py
+            $<TARGET_FILE:einheit-f> $<TARGET_FILE:f-confd>)
+  set_tests_properties(PtyShell PROPERTIES TIMEOUT 600)
+  # The external editor: a program that takes the terminal, a first-use
+  # prompt that waits for an answer, and a lock held across an editor
+  # session — which only means anything if a SECOND process can look at
+  # it while the first is blocked inside waitpid. None of it is
+  # reachable from a test that calls the adapter.
+  add_test(NAME PtyEditor
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/pty/suite_editor.py
+            $<TARGET_FILE:einheit-f>)
+  set_tests_properties(PtyEditor PROPERTIES TIMEOUT 600)
+  # `apply system auto`: a real f-confd in a scratch tree, a real
+  # check process, and a real terminal. The claim it tests cannot be
+  # made in-process — the check runs in the daemon, outlives the
+  # session that armed it, and is killed from outside.
+  add_test(NAME PtyCommitAuto
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/pty/suite_commit_auto.py
+            $<TARGET_FILE:einheit-f> $<TARGET_FILE:f-confd>)
+  set_tests_properties(PtyCommitAuto PROPERTIES TIMEOUT 900)
+  # See cli/tests/CMakeLists.txt: a pty suite that decides a command
+  # has finished by waiting for the prompt reads too early on a loaded
+  # machine, and a suite that fails when the box is busy is a suite
+  # people learn to ignore.
+  set_tests_properties(PtyShell PtyEditor PtyCommitAuto
+                       PROPERTIES RUN_SERIAL TRUE)
+  # The driver lives in the framework's tree, which may be the pinned
+  # fetch rather than a sibling checkout.
+  set_tests_properties(PtyShell PtyEditor PtyCommitAuto
+                       PROPERTIES ENVIRONMENT "F_CLI_DIR=${F_CLI_SOURCE_DIR}")
 endif()

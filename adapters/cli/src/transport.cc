@@ -2,8 +2,12 @@
 /// @brief Local transport: BPF map reads + raw ZMQ to fd.
 
 #include "adapters/fw/transport.h"
+#include "adapters/fw/password_prompt.h"
+#include "f/version.h"
+#include "f/sysconfig/backup.h"
 
 #include <arpa/inet.h>
+#include <grp.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
@@ -18,17 +22,21 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <map>
 #include <format>
 #include <fstream>
+#include <iostream>
 #include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -36,7 +44,12 @@
 #include <nlohmann/json.hpp>
 #include <zmq.hpp>
 
+#include "einheit/cli/audit.h"
+#include "einheit/cli/confd/edit_lock.h"
+#include "einheit/cli/editor.h"
 #include "einheit/cli/transport/zmq_local.h"
+#include "einheit/ui/auth/password.h"
+#include "einheit/ui/auth/user_store.h"
 #include "f/confd/system_backend.h"
 #include "f/counters.h"
 #include "f/lease/journal.h"
@@ -57,6 +70,7 @@
 #include "f/sysconfig/observe.h"
 #include "f/sysconfig/parse.h"
 #include "f/sysconfig/service_status.h"
+#include "f/sysconfig/service_units.h"
 #include "f/sysconfig/storage.h"
 #include "f/sysconfig/validate.h"
 
@@ -86,6 +100,20 @@ enum : uint8_t {
   // wrong and next to the wrong rule. An old daemon must answer this
   // `unknown command` rather than a reply this CLI would misread.
   kGetFwlRules = 13,
+  // Change the running log level and persist it. The daemon writes
+  // the config file, not this process: one writer on a root-owned
+  // file, and it works when the operator is not root.
+  kSetLogLevel = 14,
+  // Start or stop the source-file watcher and set its interval. The
+  // daemon owns it because the watcher is a live thread there; a
+  // CLI-side file write would change the next boot and not the box.
+  kSetAutoreload = 15,
+  // Conntrack idle timeout and sweep interval. Runtime because the
+  // moment they matter is a table filling up on a live box.
+  kSetConntrack = 16,
+  // Reload with a revert timer, and the confirmation that disarms it.
+  kReloadProgConfirmed = 17,
+  kConfirmProg = 18,
 };
 }  // namespace fd_cmd
 
@@ -186,6 +214,16 @@ auto MakeErr(const std::string& id,
       .id = id,
       .status = proto::ResponseStatus::Error,
       .error = proto::ResponseError{code, msg, hint},
+  };
+}
+
+auto MakeErr(const std::string& id,
+             const proto::ResponseError& err)
+    -> proto::Response {
+  return {
+      .id = id,
+      .status = proto::ResponseStatus::Error,
+      .error = err,
   };
 }
 
@@ -358,83 +396,61 @@ auto SaveCliConfig(const std::string& path,
   return f.good();
 }
 
-/// The absolute path of `name` on PATH, or empty.
+/// The absolute path of `name` on PATH, or empty. The framework's
+/// probe — one implementation, so the list `set editor` offers and the
+/// list the first-use prompt offers cannot disagree.
 ///
-/// An appliance image is not a workstation. `vim` is the CLI's shipped
-/// default and is not installed on one; `nano` is. Asking the
-/// filesystem before the exec is the difference between "there is no
-/// editor called vim on this box" and `vim exited with code 127`,
-/// which reads as a program that ran and failed.
+/// An appliance image is not a workstation. `vim` is a workstation
+/// habit and is not installed on one; `nano` is, and on a BusyBox
+/// image `vi` is a symlink. Asking the filesystem before the exec is
+/// the difference between "there is no editor called vim on this box"
+/// and `vim exited with code 127`, which reads as a program that ran
+/// and failed.
 auto WhichBinary(const std::string& name) -> std::string {
-  if (name.empty()) return "";
-  if (name.find('/') != std::string::npos) {
-    return ::access(name.c_str(), X_OK) == 0 ? name : "";
-  }
-  const char* path = std::getenv("PATH");
-  std::string dirs = path ? path : "/usr/local/bin:/usr/bin:/bin";
-  std::istringstream ss(dirs);
-  std::string dir;
-  while (std::getline(ss, dir, ':')) {
-    if (dir.empty()) dir = ".";
-    auto candidate = dir + "/" + name;
-    if (::access(candidate.c_str(), X_OK) == 0) return candidate;
-  }
-  return "";
+  return cli::WhichBinary(name);
 }
 
-/// Editors this box might have, in the order an appliance is likely
-/// to carry them. `nano` first because it is what a Debian base
-/// installs and what a person who has never used vi can leave again.
-constexpr std::array<const char*, 4> kEditorFallbacks = {
-    "nano", "vi", "vim", "ed"};
+/// Where this operator's editor preference lives.
+auto EditorPrefPath(const FLocalConfig& cfg) -> std::string {
+  return cfg.editor_pref_path.empty() ? cli::EditorPreferencePath()
+                                      : cfg.editor_pref_path;
+}
 
-/// What `edit` will run, and whether it is there.
-struct EditorChoice {
-  /// The name asked for — configured, or from the environment.
-  std::string asked;
-  /// Where it came from, for the refusal message.
-  std::string source;
-  /// The name that will actually be run; empty when nothing is.
-  std::string chosen;
-  /// Editors found on this box, whether or not one was picked.
-  std::vector<std::string> available;
-};
-
-auto ResolveEditorChoice(const FLocalConfig& cfg) -> EditorChoice {
-  EditorChoice out;
-  auto conf_path = cfg.config_path.empty()
-                       ? DefaultConfigPath()
-                       : cfg.config_path;
-  auto cli_cfg = LoadCliConfig(conf_path);
-  if (cli_cfg.contains("editor")) {
-    out.asked = cli_cfg["editor"].get<std::string>();
-    out.source = "`set editor`";
-  } else if (const char* v = std::getenv("VISUAL"); v && *v) {
-    out.asked = v;
-    out.source = "$VISUAL";
-  } else if (const char* e = std::getenv("EDITOR"); e && *e) {
-    out.asked = e;
-    out.source = "$EDITOR";
-  } else {
-    out.asked = cfg.editor;
-    out.source = "the shipped default";
-  }
-  for (const char* candidate : kEditorFallbacks) {
-    if (!WhichBinary(candidate).empty()) {
-      out.available.emplace_back(candidate);
+/// Everything the resolution is made from, including the legacy
+/// product-local file.
+///
+/// The preference moved to `~/.einheit/editor.yaml` because it is an
+/// operator preference and not device configuration — the same place
+/// `theme.yaml` and `aliases.yaml` live. The old
+/// `~/.config/einheit-f/config.yaml` is still read when the new file
+/// says nothing, so a box that already had a setting does not
+/// silently lose it across the upgrade.
+auto EditorInputsFor(const FLocalConfig& cfg) -> cli::EditorInputs {
+  auto in = cli::ReadEditorInputs(EditorPrefPath(cfg));
+  if (in.stored.empty()) {
+    auto conf_path = cfg.config_path.empty() ? DefaultConfigPath()
+                                             : cfg.config_path;
+    auto cli_cfg = LoadCliConfig(conf_path);
+    if (cli_cfg.contains("editor") &&
+        cli_cfg["editor"].is_string()) {
+      in.stored = cli_cfg["editor"].get<std::string>();
     }
   }
-  if (!WhichBinary(out.asked).empty()) {
-    out.chosen = out.asked;
-  } else if (!out.available.empty()) {
-    out.chosen = out.available.front();
-  }
-  return out;
+  return in;
 }
 
-auto ResolveEditor(const FLocalConfig& cfg) -> std::string {
-  auto choice = ResolveEditorChoice(cfg);
-  return choice.chosen.empty() ? choice.asked : choice.chosen;
+auto ResolveEditorChoice(const FLocalConfig& cfg) -> cli::EditorChoice {
+  return cli::ResolveEditor(EditorInputsFor(cfg), cli::WhichBinary);
+}
+
+/// A comma-separated list of what is installed, for a message.
+auto EditorList(const std::vector<std::string>& names) -> std::string {
+  std::string out;
+  for (const auto& n : names) {
+    if (!out.empty()) out += ", ";
+    out += n;
+  }
+  return out;
 }
 
 auto RunSubprocess(const std::vector<std::string>& argv)
@@ -538,6 +554,17 @@ auto ListFwFiles(const std::string& source_path)
   return files;
 }
 
+auto SplitLines(const std::string& text)
+    -> std::vector<std::string> {
+  std::vector<std::string> out;
+  std::istringstream ss(text);
+  std::string line;
+  while (std::getline(ss, line)) {
+    if (!line.empty()) out.push_back(line);
+  }
+  return out;
+}
+
 auto SimpleDiff(const std::string& before,
                 const std::string& after,
                 const std::string& label) -> std::string {
@@ -562,13 +589,26 @@ auto SimpleDiff(const std::string& before,
   return out;
 }
 
+/// A session id unique among every `einheit-f` that can reach one
+/// policy state directory.
+///
+/// The pid is not decoration. This id is what the edit lock compares
+/// to decide who holds configure mode, and `AcquireEditLock` treats a
+/// matching id as "our own session refreshing itself" — so two
+/// processes that mint the same id are two operators the lock cannot
+/// tell apart, and the second one walks straight into a held
+/// candidate. The previous form was `s-<epoch-seconds>-<counter>` with
+/// a per-process counter, which collides for every pair of sessions
+/// opened in the same second: exactly what happens when a script, or a
+/// second SSH login, follows the first.
 auto NewSessionId() -> std::string {
   static int counter = 0;
   auto now = std::chrono::system_clock::now();
   auto epoch = std::chrono::duration_cast<
-      std::chrono::seconds>(now.time_since_epoch())
+      std::chrono::milliseconds>(now.time_since_epoch())
                    .count();
-  return std::format("s-{}-{}", epoch, ++counter);
+  return std::format("s-{}-{}-{}", static_cast<long>(::getpid()), epoch,
+                     ++counter);
 }
 
 struct CandidateConfig {
@@ -615,6 +655,15 @@ class FLocalTransport final
     if (req.command == "show_status") {
       return HandleShowStatus(req);
     }
+    if (req.command == "ui_user_set") {
+      return HandleUiUserSet(req);
+    }
+    if (req.command == "ui_user_delete") {
+      return HandleUiUserDelete(req);
+    }
+    if (req.command == "show_ui_users") {
+      return HandleShowUiUsers(req);
+    }
     if (req.command == "show_interfaces") {
       return HandleShowInterfaces(req);
     }
@@ -645,8 +694,20 @@ class FLocalTransport final
     if (req.command == "reload_firewall") {
       return HandleReloadFirewall(req);
     }
+    if (req.command == "confirm_firewall") {
+      return HandleConfirmFirewall(req);
+    }
     if (req.command == "configure") {
-      return HandleConfigure(req);
+      return HandleConfigure(req, /*force=*/false);
+    }
+    if (req.command == "configure_force") {
+      return HandleConfigure(req, /*force=*/true);
+    }
+    if (req.command == "show_configure_lock") {
+      return HandleShowConfigureLock(req);
+    }
+    if (req.command == "clear_configure_lock") {
+      return HandleClearConfigureLock(req);
     }
     if (req.command == "commit") {
       return HandleCommit(req);
@@ -717,6 +778,69 @@ class FLocalTransport final
     if (req.command == "dns_delete") {
       return HandleDnsDelete(req);
     }
+    if (req.command == "log_level_set") {
+      return HandleSetLogLevel(req);
+    }
+    if (req.command == "autoreload_set") {
+      return HandleSetAutoreload(req);
+    }
+    if (req.command == "autoreload_off") {
+      return HandleAutoreloadOff(req);
+    }
+    if (req.command == "conntrack_set") {
+      return HandleSetConntrack(req);
+    }
+    if (req.command == "dhcp_dns_set") {
+      return HandleDhcpDnsSet(req);
+    }
+    if (req.command == "hostname_set") {
+      return HandleHostnameSet(req);
+    }
+    if (req.command == "hostname_clear") {
+      return HandleHostnameClear(req);
+    }
+    if (req.command == "timezone_clear") {
+      return HandleTimezoneClear(req);
+    }
+    if (req.command == "timezone_set") {
+      return HandleTimezoneSet(req);
+    }
+    if (req.command == "ntp_set") {
+      return HandleNtpSet(req);
+    }
+    if (req.command == "route_set") {
+      return HandleRouteSet(req);
+    }
+    if (req.command == "vlan_set") {
+      return HandleVlanSet(req);
+    }
+    if (req.command == "log_remote_set") {
+      return HandleLogRemoteSet(req);
+    }
+    if (req.command == "log_remote_delete") {
+      return HandleLogRemoteDelete(req);
+    }
+    if (req.command == "route_delete") {
+      return HandleRouteDelete(req);
+    }
+    if (req.command == "show_routes") {
+      return HandleShowRoutes(req);
+    }
+    if (req.command == "show_version") {
+      return HandleShowVersion(req);
+    }
+    if (req.command == "show_boot") {
+      return HandleShowBoot(req);
+    }
+    if (req.command == "save_config") {
+      return HandleSaveConfig(req);
+    }
+    if (req.command == "load_config") {
+      return HandleLoadConfig(req);
+    }
+    if (req.command == "ntp_delete") {
+      return HandleNtpDelete(req);
+    }
     if (req.command == "zone_set") {
       return HandleZoneSet(req);
     }
@@ -767,6 +891,9 @@ class FLocalTransport final
     }
     if (req.command == "apply_system_confirmed") {
       return HandleApplySystemConfirmed(req);
+    }
+    if (req.command == "apply_system_auto") {
+      return HandleApplySystemAuto(req);
     }
     if (req.command == "rollback_system") {
       return HandleRollbackSystem(req);
@@ -1106,6 +1233,274 @@ class FLocalTransport final
     return MakeOk(id, reply.body);
   }
 
+  auto HandleSetLogLevel(const proto::Request& req)
+      -> proto::Response {
+    if (req.args.empty()) {
+      return MakeErr(req.id, "missing_args",
+          "Usage: set log level <trace|debug|info|warn|error>");
+    }
+    const auto& level = req.args[0];
+    static const std::vector<std::string> kLevels = {
+        "trace", "debug", "info", "warn", "error"};
+    if (std::find(kLevels.begin(), kLevels.end(), level) ==
+        kLevels.end()) {
+      return MakeErr(req.id, "bad_argument",
+          std::format("'{}' is not a level", level),
+          "trace, debug, info, warn or error");
+    }
+    // The daemon applies it and persists it. Refusing here when fd is
+    // down is the honest answer: there is no running logger to change
+    // and writing the file behind fd's back would leave the two
+    // disagreeing until the next restart.
+    if (auto err = RequireFd(req.id)) return *err;
+    auto reply = AskFd(fd_cmd::kSetLogLevel, level);
+    if (!reply.ok) return MakeErr(req.id, "fd_error", reply.error);
+    return MakeOk(req.id, reply.body);
+  }
+
+  auto HandleSetAutoreload(const proto::Request& req)
+      -> proto::Response {
+    if (req.args.empty()) {
+      return MakeErr(req.id, "missing_args",
+          "Usage: set autoreload <on|off|interval> [seconds]");
+    }
+    const auto& what = req.args[0];
+    std::string payload;
+    if (what == "on" || what == "off") {
+      if (req.args.size() > 1) {
+        return MakeErr(req.id, "bad_argument",
+            std::format("'{}' takes no further argument", what),
+            "set the poll rate with `set autoreload interval <s>`");
+      }
+      payload = what;
+    } else if (what == "interval") {
+      if (req.args.size() != 2) {
+        return MakeErr(req.id, "missing_args",
+            "Usage: set autoreload interval <seconds>");
+      }
+      // Range-check in the daemon, which owns the watcher; only the
+      // shape is the CLI's business.
+      const auto& secs = req.args[1];
+      if (secs.empty() ||
+          secs.find_first_not_of("0123456789") != std::string::npos) {
+        return MakeErr(req.id, "bad_argument",
+            std::format("'{}' is not a whole number of seconds",
+                        secs),
+            "1 to 3600");
+      }
+      payload = "interval:" + secs;
+    } else {
+      return MakeErr(req.id, "bad_argument",
+          std::format("'{}' is not on, off or interval", what),
+          "set autoreload on | off | interval <seconds>");
+    }
+    // Same reasoning as the log level: the watcher is a live thread
+    // in fd, so with fd down there is nothing to start or stop and
+    // writing the file alone would make a restart disagree with what
+    // the operator was told.
+    if (auto err = RequireFd(req.id)) return *err;
+    auto reply = AskFd(fd_cmd::kSetAutoreload, payload);
+    if (!reply.ok) return MakeErr(req.id, "fd_error", reply.error);
+    return MakeOk(req.id, reply.body);
+  }
+
+  auto HandleAutoreloadOff(const proto::Request& req)
+      -> proto::Response {
+    if (auto err = RequireFd(req.id)) return *err;
+    auto reply = AskFd(fd_cmd::kSetAutoreload, "off");
+    if (!reply.ok) return MakeErr(req.id, "fd_error", reply.error);
+    return MakeOk(req.id, reply.body);
+  }
+
+  auto HandleSetConntrack(const proto::Request& req)
+      -> proto::Response {
+    if (req.args.size() != 2) {
+      return MakeErr(req.id, "missing_args",
+          "Usage: set conntrack <timeout|gc-interval> <seconds>");
+    }
+    const auto& what = req.args[0];
+    // Hyphen at the CLI, underscore on the wire and in YAML. The
+    // command surface is hyphenated everywhere else and there is no
+    // reason for this one field to spell itself differently.
+    std::string key;
+    if (what == "timeout") {
+      key = "timeout";
+    } else if (what == "gc-interval") {
+      key = "gc_interval";
+    } else {
+      return MakeErr(req.id, "bad_argument",
+          std::format("'{}' is not timeout or gc-interval", what),
+          "set conntrack timeout <s> | gc-interval <s>");
+    }
+    const auto& secs = req.args[1];
+    if (secs.empty() ||
+        secs.find_first_not_of("0123456789") != std::string::npos) {
+      return MakeErr(req.id, "bad_argument",
+          std::format("'{}' is not a whole number of seconds", secs),
+          "1 to 86400");
+    }
+    if (auto err = RequireFd(req.id)) return *err;
+    auto reply = AskFd(fd_cmd::kSetConntrack, key + ":" + secs);
+    if (!reply.ok) return MakeErr(req.id, "fd_error", reply.error);
+    return MakeOk(req.id, reply.body);
+  }
+
+  auto HandleSaveConfig(const proto::Request& req)
+      -> proto::Response {
+    sc::Backup b;
+    b.format = 1;
+    b.system_yaml = ReadFile(SystemConfigPath());
+    if (b.system_yaml.empty()) {
+      return MakeErr(req.id, "no_config",
+          std::format("{} is empty or unreadable — there is nothing "
+                      "to back up", SystemConfigPath()));
+    }
+    b.rules_fw = ReadFile(cfg_.fw_source);
+    // The daemon's own config, and its path comes from the daemon
+    // rather than from a guess here: fd reports where it persists a
+    // runtime log-level change, which is by construction the file it
+    // was started with. With fd down the backup simply carries no
+    // fd.yaml and says so, which is honest — the alternative is
+    // backing up a path nobody is using.
+    if (auto reply = AskFd(fd_cmd::kGetStatus);
+        reply.ok && reply.body.is_object()) {
+      const auto p =
+          reply.body.value("log_level_persisted_to", std::string{});
+      if (!p.empty()) b.fd_yaml = ReadFile(p);
+    }
+    b.source_version = ::f::kVersion;
+    b.source_git_sha = ::f::kGitSha;
+    b.taken_at = Rfc3339(NowSeconds());
+    if (auto parsed = sc::ParseSystemConfigString(b.system_yaml)) {
+      b.source_hostname = parsed->hostname;
+    }
+
+    json j = {
+        {"document", sc::RenderBackup(b)},
+        {"has_policy", !b.rules_fw.empty()},
+        {"has_daemon_config", !b.fd_yaml.empty()},
+        {"hostname", b.source_hostname},
+    };
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleLoadConfig(const proto::Request& req)
+      -> proto::Response {
+    if (req.args.empty()) {
+      return MakeErr(req.id, "missing_args",
+          "Usage: load config <file> [force]");
+    }
+    const auto& path = req.args[0];
+    const bool force = req.args.size() > 1 && req.args[1] == "force";
+    auto text = ReadFile(path);
+    if (text.empty()) {
+      return MakeErr(req.id, "not_found",
+          std::format("{} is empty or cannot be read", path));
+    }
+    auto plan = sc::PlanLoad(text, sc::ObservePorts());
+    if (!plan) return MakeErr(req.id, "bad_backup", plan.error());
+
+    json ifaces = json::array();
+    for (const auto& p : plan->interfaces) {
+      ifaces.push_back({{"interface", p.interface},
+                        {"identity", p.identity},
+                        {"presence", sc::PortPresenceName(p.presence)},
+                        {"detail", p.detail}});
+    }
+    json j = {
+        {"file", path},
+        {"from_hostname", plan->backup.source_hostname},
+        {"from_version", plan->backup.source_version},
+        {"taken_at", plan->backup.taken_at},
+        {"has_policy", !plan->backup.rules_fw.empty()},
+        {"interfaces", ifaces},
+        {"missing_pins", plan->missing_pins},
+        {"hardware_checked", plan->hardware_checked},
+        {"diagnostics", DiagsToJson(plan->diagnostics)},
+        {"clean", plan->Clean()},
+    };
+
+    if (!plan->Clean() && !force) {
+      // Nothing written. A restore that half-applies is worse than
+      // one that refuses, and a configuration pinned to hardware
+      // that is not here produces a box with no interfaces and a
+      // policy attached to nothing.
+      j["written"] = false;
+      return MakeOk(req.id, j);
+    }
+
+    // Write the files and stop. Applying is `apply system` and
+    // `reload firewall`, which is where the confirm timers live —
+    // restoring straight into the running configuration would skip
+    // the two mechanisms built precisely for changes this large.
+    if (!WriteFile(SystemConfigPath(), plan->backup.system_yaml)) {
+      return MakeErr(req.id, "write_failed",
+                     std::format("cannot write {}",
+                                 SystemConfigPath()));
+    }
+    if (!plan->backup.rules_fw.empty()) {
+      if (!WriteFile(cfg_.fw_source, plan->backup.rules_fw)) {
+        return MakeErr(req.id, "write_failed",
+                       std::format("cannot write {}",
+                                   cfg_.fw_source));
+      }
+    }
+    j["written"] = true;
+    j["forced"] = force && !plan->Clean();
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleShowBoot(const proto::Request& req)
+      -> proto::Response {
+    if (!ConfdAvailable()) {
+      return MakeErr(req.id, "no_confd",
+          "f-confd is not running, and it is what records what the "
+          "last boot did",
+          "systemctl start f-confd; the journal for f-confd covers "
+          "boots it was running for");
+    }
+    auto resp = ConfdRequest(req, "show_boot");
+    if (!resp) return MakeErr(req.id, "confd_error", resp.error());
+    if (resp->status != proto::ResponseStatus::Ok) {
+      return MakeErr(req.id, "confd_error",
+                     resp->error ? resp->error->message
+                                 : "f-confd refused");
+    }
+    auto body = ParseKv(std::string(resp->data.begin(),
+                                    resp->data.end()));
+    return MakeOk(req.id, body);
+  }
+
+  auto HandleShowVersion(const proto::Request& req)
+      -> proto::Response {
+    json j = {
+        {"cli_version", ::f::kVersion},
+        {"cli_git_sha", ::f::kGitSha},
+        {"cli_build_type", ::f::kBuildType},
+        // The framework commits this CLI was built from. A fix in
+        // einheit-cli is as much a part of this binary as one in f,
+        // and the f commit alone does not say which one it has.
+        {"cli_framework_git_sha", ::f::kCliGitSha},
+        {"cli_framework_origin", ::f::kCliOrigin},
+        {"ui_framework_git_sha", ::f::kUiGitSha},
+        {"ui_framework_origin", ::f::kUiOrigin},
+    };
+    // The daemon's identity too, and its absence reported as its own
+    // state. "fd is not running" and "fd is a different build" are
+    // different problems and the second one is the one nobody thinks
+    // to check.
+    auto reply = AskFd(fd_cmd::kGetStatus);
+    if (reply.ok && reply.body.is_object()) {
+      j["fd_running"] = true;
+      j["fd_version"] = reply.body.value("fd_version", "");
+      j["fd_git_sha"] = reply.body.value("fd_git_sha", "");
+      j["fd_build_type"] = reply.body.value("fd_build_type", "");
+    } else {
+      j["fd_running"] = false;
+    }
+    return MakeOk(req.id, j);
+  }
+
   auto HandleShowStatus(const proto::Request& req)
       -> proto::Response {
     auto resp = FdQuery(req.id, fd_cmd::kGetStatus);
@@ -1127,7 +1522,38 @@ class FLocalTransport final
 
   auto HandleReloadFirewall(const proto::Request& req)
       -> proto::Response {
+    // `reload firewall confirmed <minutes>`.
+    if (!req.args.empty()) {
+      if (req.args[0] != "confirmed") {
+        return MakeErr(req.id, "bad_argument",
+            std::format("unexpected '{}'", req.args[0]),
+            "reload firewall [confirmed <minutes>]");
+      }
+      if (req.args.size() != 2) {
+        return MakeErr(req.id, "missing_args",
+            "Usage: reload firewall confirmed <minutes>");
+      }
+      const auto& m = req.args[1];
+      if (m.empty() ||
+          m.find_first_not_of("0123456789") != std::string::npos) {
+        return MakeErr(req.id, "bad_argument",
+            std::format("'{}' is not a number of minutes", m),
+            "1 to 1440");
+      }
+      if (auto err = RequireFd(req.id)) return *err;
+      auto reply = AskFd(fd_cmd::kReloadProgConfirmed, m);
+      if (!reply.ok) return MakeErr(req.id, "fd_error", reply.error);
+      return MakeOk(req.id, reply.body);
+    }
     return FdQuery(req.id, fd_cmd::kReloadProg);
+  }
+
+  auto HandleConfirmFirewall(const proto::Request& req)
+      -> proto::Response {
+    if (auto err = RequireFd(req.id)) return *err;
+    auto reply = AskFd(fd_cmd::kConfirmProg, "");
+    if (!reply.ok) return MakeErr(req.id, "fd_error", reply.error);
+    return MakeOk(req.id, reply.body);
   }
 
   /// `show counters [<name>]` — the policy's named `count` statements,
@@ -1185,29 +1611,308 @@ class FLocalTransport final
     return MakeOk(req.id, out);
   }
 
-  auto HandleConfigure(const proto::Request& req)
+  auto HandleConfigure(const proto::Request& req, bool force)
       -> proto::Response {
     if (candidate_.active) {
       return MakeErr(req.id, "already_configuring",
           "A configure session is already active",
           "commit or rollback first");
     }
-    candidate_.session_id = NewSessionId();
+    // The lock is DURABLE and lives beside the policy state, because
+    // two SSH sessions are two `einheit-f` processes: an in-process
+    // flag let both of them hold configure mode over the same
+    // `/etc/f/*.fw` files, and this product's candidate IS the file on
+    // disk. See cli/docs/EDIT_LOCK.md finding 4.
+    auto session = NewSessionId();
+    cli::confd::EditLock want;
+    want.holder = req.user.empty() ? std::string("operator") : req.user;
+    want.session_id = session;
+    // This transport runs INSIDE `einheit-f`, so this pid is the
+    // operator's own login process — which is why an SSH drop makes
+    // the lock genuinely stale here, where on a daemon-hosted confd
+    // the same field would be the daemon's and never die.
+    want.pid = static_cast<std::int64_t>(::getpid());
+    want.client = cli::confd::SelfClientIdentity();
+    want.acquired_at = cli::audit::NowTimestamp();
+    auto got = cli::confd::AcquireEditLock(cfg_.policy_state_dir, want,
+                                           force);
+    if (!got) {
+      const bool held =
+          got.error().code == cli::confd::LockError::Held;
+      return MakeErr(req.id,
+          held ? "configure_locked" : "lock_error",
+          got.error().message,
+          held ? "`show configure lock` says since when and whether "
+                 "their session is still running; `configure force` "
+                 "takes it over, `clear configure lock` just frees it"
+               : "check that the policy state directory is writable");
+    }
+
+    json displaced;
+    std::map<std::string, std::string> inherited;
+    const auto* previous = got->stolen_from   ? &*got->stolen_from
+                           : got->reclaimed_from ? &*got->reclaimed_from
+                                                 : nullptr;
+    if (previous != nullptr) {
+      // Somebody's session ended without committing. Their edits are
+      // ALREADY on disk — this product's candidate is the file — so
+      // nothing has to be rescued from memory. What is lost is their
+      // way back, and taking that quietly is how a half-finished edit
+      // becomes the policy nobody meant to run.
+      auto stash = StashSnapshot(*previous);
+      inherited = stash.second;
+      displaced = {
+          {"holder", previous->holder},
+          {"session", previous->session_id},
+          {"since", previous->acquired_at},
+          {"state", got->stolen_from ? "taken over"
+                                     : "reclaimed — their client is gone"},
+          {"stash", stash.first},
+      };
+    }
+
+    candidate_.session_id = session;
     candidate_.active = true;
     candidate_.snapshots.clear();
-    // Snapshot all managed files.
-    for (const auto& path :
-         ListFwFiles(cfg_.fw_source)) {
-      candidate_.snapshots[path] = ReadFile(path);
+    if (!inherited.empty()) {
+      // The way back is the last state a session STARTED from, not
+      // whatever a dead session left half-typed. Taking the current
+      // files as the snapshot would make `rollback candidate` restore
+      // an abandoned edit and make `show diff` show nothing, which is
+      // exactly how the previous operator's uncommitted work becomes
+      // invisible.
+      candidate_.snapshots = inherited;
+    } else {
+      for (const auto& path : ListFwFiles(cfg_.fw_source)) {
+        candidate_.snapshots[path] = ReadFile(path);
+      }
     }
-    // Session ID goes in data as raw bytes — the
-    // framework extracts it with ExtractSessionIdFromData.
-    auto sid = candidate_.session_id;
+    RecordSessionStart();
+    // Session ID goes in data as raw bytes, FIRST LINE — anything a
+    // takeover has to say travels on the lines after it.
+    std::string body = candidate_.session_id;
+    if (!displaced.is_null()) {
+      body += std::format(
+          "\n!displaced={}\n!displaced_session={}\n!displaced_state={}"
+          "\n!stashed={}",
+          displaced["holder"].get<std::string>(),
+          displaced["session"].get<std::string>(),
+          displaced["state"].get<std::string>(),
+          displaced["stash"].get<std::string>());
+    }
     return {
         .id = req.id,
         .status = proto::ResponseStatus::Ok,
-        .data = {sid.begin(), sid.end()},
+        .data = {body.begin(), body.end()},
     };
+  }
+
+  /// Copy the policy as a displaced session saw it into a stash, and
+  /// return (name, contents).
+  ///
+  /// A takeover must never be a way to silently discard somebody's
+  /// edits. On this product the edits themselves survive by being on
+  /// disk; what the stash preserves is the state their `configure`
+  /// started from, which is the thing `rollback candidate` would have
+  /// restored and which nothing else on the box remembers.
+  auto StashSnapshot(const cli::confd::EditLock& previous)
+      -> std::pair<std::string, std::map<std::string, std::string>> {
+    std::map<std::string, std::string> before;
+    auto src = std::filesystem::path(cfg_.policy_state_dir) / "session" /
+               previous.session_id;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(src, ec)) {
+      // No recorded starting state (a session opened by an older
+      // build): say so rather than inventing one from the current
+      // files, which is precisely the claim that would be wrong.
+      return {"<no starting state was recorded for that session>", {}};
+    }
+    auto name = std::format("stash-{}-{}", previous.holder.empty()
+                                               ? "unknown"
+                                               : previous.holder,
+                            previous.session_id);
+    auto dst = std::filesystem::path(cfg_.policy_state_dir) / "stash" /
+               name;
+    std::filesystem::create_directories(dst, ec);
+    for (const auto& e : std::filesystem::directory_iterator(src, ec)) {
+      if (!e.is_regular_file()) continue;
+      auto content = ReadFile(e.path().string());
+      if (e.path().filename() == "MANIFEST") {
+        WriteFile((dst / "MANIFEST").string(), content);
+        continue;
+      }
+      WriteFile((dst / e.path().filename()).string(), content);
+    }
+    // MANIFEST maps stash file names back to the paths they came from,
+    // so a restore is a copy and not a guess.
+    for (const auto& line : SplitLines(ReadFile((src / "MANIFEST").string()))) {
+      const auto sp = line.find(' ');
+      if (sp == std::string::npos) continue;
+      const auto base = line.substr(0, sp);
+      const auto path = line.substr(sp + 1);
+      before[path] = ReadFile((src / base).string());
+    }
+    std::filesystem::remove_all(src, ec);
+    return {(dst).string(), before};
+  }
+
+  /// Record what this session's `configure` started from, so a later
+  /// takeover has something honest to stash.
+  auto RecordSessionStart() -> void {
+    if (candidate_.session_id.empty()) return;
+    auto dir = std::filesystem::path(cfg_.policy_state_dir) / "session" /
+               candidate_.session_id;
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    std::string manifest;
+    int n = 0;
+    for (const auto& [path, content] : candidate_.snapshots) {
+      auto base = std::format("{:03d}-{}", n++,
+                              std::filesystem::path(path).filename()
+                                  .string());
+      WriteFile((dir / base).string(), content);
+      manifest += base + " " + path + "\n";
+    }
+    WriteFile((dir / "MANIFEST").string(), manifest);
+  }
+
+  /// Forget this session's recorded starting state; called when the
+  /// session ends cleanly, so a stash directory is only ever left
+  /// behind by a session that did not.
+  auto ForgetSessionStart() -> void {
+    if (candidate_.session_id.empty()) return;
+    std::error_code ec;
+    std::filesystem::remove_all(
+        std::filesystem::path(cfg_.policy_state_dir) / "session" /
+            candidate_.session_id,
+        ec);
+    std::filesystem::remove_all(
+        std::filesystem::path(cfg_.policy_state_dir) / "edit" /
+            candidate_.session_id,
+        ec);
+  }
+
+  /// True while this session still owns the lock. A session displaced
+  /// by `configure force` must not be able to commit or roll back:
+  /// otherwise the operator who was locked out clobbers the work of
+  /// the one who took it.
+  auto StillHoldsLock() const -> bool {
+    auto held = cli::confd::ReadEditLock(cfg_.policy_state_dir);
+    if (!held || !held->has_value()) return false;
+    return (*held)->session_id == candidate_.session_id;
+  }
+
+  auto LockLostError(const std::string& id) -> proto::Response {
+    auto held = cli::confd::ReadEditLock(cfg_.policy_state_dir);
+    std::string who = "somebody else";
+    if (held && held->has_value()) {
+      who = std::format("{} (session {})", (*held)->holder,
+                        (*held)->session_id);
+    }
+    return MakeErr(id, "lock_lost",
+        "configure mode was taken over — nothing was changed",
+        std::format("{} holds it now; the policy as your session found "
+                    "it is stashed under {}/stash. `configure force` "
+                    "takes the lock back.",
+                    who, cfg_.policy_state_dir));
+  }
+
+  auto NoteEditorOnLock(const std::string& editor) -> void {
+    (void)cli::confd::SetEditLockEditor(cfg_.policy_state_dir,
+                                        candidate_.session_id, editor);
+  }
+
+  auto ReleaseLock() -> void {
+    cli::confd::ReleaseEditLock(cfg_.policy_state_dir,
+                                candidate_.session_id);
+  }
+
+  auto HandleShowConfigureLock(const proto::Request& req)
+      -> proto::Response {
+    auto held = cli::confd::ReadEditLock(cfg_.policy_state_dir);
+    json stashes = json::array();
+    std::error_code ec;
+    auto stash_dir =
+        std::filesystem::path(cfg_.policy_state_dir) / "stash";
+    if (std::filesystem::is_directory(stash_dir, ec)) {
+      for (const auto& e :
+           std::filesystem::directory_iterator(stash_dir, ec)) {
+        if (e.is_directory()) stashes.push_back(e.path().string());
+      }
+      std::sort(stashes.begin(), stashes.end());
+    }
+    if (!held) {
+      return MakeErr(req.id, "lock_unreadable", held.error().message,
+          std::format("the lock file under {} could not be read",
+                      cfg_.policy_state_dir));
+    }
+    if (!held->has_value()) {
+      return MakeOk(req.id, {
+          {"held", false},
+          {"state", "configure mode is free"},
+          {"stashes", stashes},
+      });
+    }
+    const auto& lock = **held;
+    const auto liveness = cli::confd::EditLockHolderLiveness(lock);
+    json j = {
+        {"held", true},
+        {"holder", lock.holder},
+        {"session", lock.session_id},
+        {"since", lock.acquired_at},
+        {"pid", lock.pid},
+        // Three-valued, and the three read differently on purpose. A
+        // screen that cannot tell "typing" from "unreachable" is the
+        // defect, not the check.
+        {"holder_state", cli::confd::HolderLivenessWord(liveness)},
+        {"mine", lock.session_id == candidate_.session_id},
+        {"stashes", stashes},
+    };
+    if (lock.client.pid > 0) j["client_pid"] = lock.client.pid;
+    if (!lock.client.host.empty()) j["client_host"] = lock.client.host;
+    // The reason a lock can be silent for twenty minutes and be
+    // perfectly healthy.
+    j["editor"] = lock.editor;
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleClearConfigureLock(const proto::Request& req)
+      -> proto::Response {
+    auto held = cli::confd::ReadEditLock(cfg_.policy_state_dir);
+    if (!held) {
+      return MakeErr(req.id, "lock_unreadable", held.error().message);
+    }
+    if (!held->has_value()) {
+      return MakeOk(req.id, {{"cleared", false},
+                             {"state", "configure mode is free"}});
+    }
+    const auto& lock = **held;
+    const auto liveness = cli::confd::EditLockHolderLiveness(lock);
+    const bool mine = lock.session_id == candidate_.session_id;
+    const bool forced = !req.args.empty() && req.args[0] == "force";
+    if (liveness == cli::confd::HolderLiveness::kAlive && !mine &&
+        !forced) {
+      return MakeErr(req.id, "holder_alive",
+          std::format("{} still has a running session (session {})",
+                      lock.holder, lock.session_id),
+          "`clear configure lock force` releases it anyway — their "
+          "starting state is stashed either way");
+    }
+    auto stash = StashSnapshot(lock);
+    cli::confd::ReleaseEditLock(cfg_.policy_state_dir, lock.session_id);
+    if (mine) {
+      candidate_.active = false;
+      candidate_.snapshots.clear();
+      candidate_.session_id.clear();
+    }
+    return MakeOk(req.id, {
+        {"cleared", true},
+        {"previous_holder", lock.holder},
+        {"previous_session", lock.session_id},
+        {"holder_state", cli::confd::HolderLivenessWord(liveness)},
+        {"stash", stash.first},
+    });
   }
 
   auto HandleCommit(const proto::Request& req)
@@ -1216,6 +1921,10 @@ class FLocalTransport final
       return MakeErr(req.id, "no_session",
           "No configure session active");
     }
+    // A session displaced by `configure force` must not be able to
+    // commit: it would compile whatever is on disk under the thief's
+    // nose and make the loser's abandoned edits live.
+    if (!StillHoldsLock()) return LockLostError(req.id);
     // Validate all .fw files with fwl check.
     //
     // Nothing to validate is not a validated commit. `ListFwFiles`
@@ -1302,8 +2011,11 @@ class FLocalTransport final
         result[field] = reload.body[field];
       }
     }
+    ForgetSessionStart();
+    ReleaseLock();
     candidate_.active = false;
     candidate_.snapshots.clear();
+    candidate_.session_id.clear();
     return MakeOk(req.id, result);
   }
 
@@ -1313,6 +2025,9 @@ class FLocalTransport final
       return MakeErr(req.id, "no_session",
           "No configure session active");
     }
+    // Restoring OUR snapshot over files a session that took the lock
+    // is now editing is the clobber this lock exists to prevent.
+    if (!StillHoldsLock()) return LockLostError(req.id);
     // Count the writes that succeeded, not the snapshots that were
     // attempted. `WriteFile` returns bool and this loop used to throw
     // it away, so a rollback that could not write a single file — a
@@ -1329,8 +2044,11 @@ class FLocalTransport final
         failed.push_back(path);
       }
     }
+    ForgetSessionStart();
+    ReleaseLock();
     candidate_.active = false;
     candidate_.snapshots.clear();
+    candidate_.session_id.clear();
     if (!failed.empty()) {
       std::string names;
       for (const auto& p : failed) {
@@ -1385,47 +2103,181 @@ class FLocalTransport final
         candidate_.snapshots.end()) {
       candidate_.snapshots[target] = ReadFile(target);
     }
-    auto choice = ResolveEditorChoice(cfg_);
-    if (choice.chosen.empty()) {
-      return MakeErr(req.id, "no_editor",
-          std::format(
-              "there is no editor called '{}' on this box ({}), and "
-              "none of {} is installed either",
-              choice.asked, choice.source,
-              [] {
-                std::string list;
-                for (const char* e : kEditorFallbacks) {
-                  if (!list.empty()) list += ", ";
-                  list += e;
-                }
-                return list;
-              }()),
-          "`set rule` and `set forward` compose a policy without an "
-          "editor; otherwise install one");
+    auto picked = PickEditor();
+    if (!picked) return MakeErr(req.id, picked.error());
+
+    // The editor runs on a SCRATCH COPY, never on the candidate.
+    //
+    // `f`'s candidate is the file on disk: the one `reload firewall`
+    // reads, the one `fd` reads on a cold start, and the one the other
+    // operator's editor shows. Editing it in place means a broken
+    // policy sits there for however long the operator takes, and the
+    // first thing that notices is `commit` — a rejection after the
+    // damage. So the text is validated where nothing else is looking
+    // at it, and only a clean check reaches the candidate.
+    auto scratch = ScratchPathFor(target);
+    json resumed;
+    if (std::filesystem::exists(scratch)) {
+      // A previous save was refused. Reopening the operator's own
+      // rejected text is the whole reason it was kept: refusing a
+      // broken save AND deleting it would make validate-on-save a
+      // reason to avoid the editor.
+      resumed = std::format(
+          "reopening the text a previous save could not accept ({})",
+          scratch);
+    } else if (!WriteFile(scratch, ReadFile(target))) {
+      return MakeErr(req.id, "scratch_failed",
+          std::format("cannot stage an edit buffer at {}", scratch),
+          "the policy state directory is not writable");
     }
-    json fell_back;
-    if (choice.chosen != choice.asked) {
-      // Silently running a different program than the one configured
-      // is how an operator ends up in vi believing they are in nano.
-      fell_back = std::format(
-          "'{}' ({}) is not installed; using {}", choice.asked,
-          choice.source, choice.chosen);
-    }
-    int rc = RunInteractive({choice.chosen, target});
+
+    // Say on the lock that an editor is open, so a second operator's
+    // `show configure lock` reports a session that is silent BECAUSE
+    // somebody is typing in it, rather than one that merely looks dead.
+    NoteEditorOnLock(picked->chosen);
+    int rc = RunInteractive({picked->chosen, scratch});
+    NoteEditorOnLock("");
     if (rc != 0) {
       return MakeErr(req.id, "editor_failed",
-          std::format("{} exited with code {}", choice.chosen, rc));
+          std::format("{} exited with code {}", picked->chosen, rc),
+          std::format("your text is kept at {}; `edit {}` reopens it",
+                      scratch,
+                      std::filesystem::path(target).filename().string()));
     }
-    auto current = ReadFile(target);
+
+    auto edited = ReadFile(scratch);
+    // Validate on save. `fwl check` runs against the SCRATCH file, so
+    // a refusal leaves the candidate byte-for-byte what it was rather
+    // than half-applied.
+    auto [crc, cout] = RunSubprocess({cfg_.fwl_path, "check", scratch});
+    if (crc != 0) {
+      return MakeErr(req.id, "validation_failed",
+          cout.empty()
+              ? std::format("fwl check refused the edited policy ({})",
+                            scratch)
+              : cout,
+          std::format("{} is UNCHANGED; your text is kept at {} and "
+                      "`edit {}` reopens it",
+                      target, scratch,
+                      std::filesystem::path(target).filename().string()));
+    }
+    if (!WriteFile(target, edited)) {
+      return MakeErr(req.id, "write_failed",
+          std::format("fwl check passed but {} could not be written",
+                      target),
+          std::format("your text is kept at {}", scratch));
+    }
+    std::error_code ec;
+    std::filesystem::remove(scratch, ec);
+
     auto& snapshot = candidate_.snapshots[target];
-    bool changed = (current != snapshot);
+    bool changed = (edited != snapshot);
     json j = {
         {"file", target},
         {"changed", changed},
-        {"editor", choice.chosen},
+        {"editor", picked->chosen},
+        {"validated", true},
     };
-    if (!fell_back.is_null()) j["warning"] = fell_back;
+    if (!resumed.is_null()) j["note"] = resumed;
     return MakeOk(req.id, j);
+  }
+
+  /// Where a rejected or in-progress edit buffer lives for this
+  /// session. Per session, so two operators are never handed the same
+  /// buffer, and under the policy state directory rather than /tmp,
+  /// because it is the operator's unsaved work and a reboot clearing
+  /// it is a surprise.
+  auto ScratchPathFor(const std::string& target) -> std::string {
+    auto dir = std::filesystem::path(cfg_.policy_state_dir) / "edit" /
+               (candidate_.session_id.empty() ? std::string("none")
+                                              : candidate_.session_id);
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return (dir / std::filesystem::path(target).filename()).string();
+  }
+
+  /// Resolve the editor, prompting on first use.
+  auto PickEditor() -> std::expected<cli::EditorChoice, proto::ResponseError> {
+    auto choice = ResolveEditorChoice(cfg_);
+    if (!choice.chosen.empty()) return choice;
+
+    if (choice.needs_prompt) {
+      if (auto chosen = PromptForEditor(choice); !chosen.empty()) {
+        auto in = EditorInputsFor(cfg_);
+        in.stored = chosen;
+        return cli::ResolveEditor(in, cli::WhichBinary);
+      }
+      return std::unexpected(proto::ResponseError{
+          "no_editor",
+          choice.installed.empty()
+              ? std::string("no editor is installed on this box")
+              : std::format("no editor has been chosen yet; this box "
+                            "has {}",
+                            EditorList(choice.installed)),
+          choice.installed.empty()
+              ? "`set rule` and `set forward` compose a policy without "
+                "an editor; otherwise install one"
+              : std::format("`set editor {}` picks one",
+                            choice.installed.front())});
+    }
+    // Asked for something that is not here. Running a DIFFERENT editor
+    // is not the fix: that is how an operator ends up in vi believing
+    // they are in nano and cannot get out.
+    return std::unexpected(proto::ResponseError{
+        "no_editor",
+        std::format("there is no '{}' on this box ({})", choice.asked,
+                    cli::EditorSourceWord(choice.source)),
+        choice.installed.empty()
+            ? "no editor is installed at all; `set rule` and `set "
+              "forward` compose a policy without one"
+            : std::format("installed: {} — `set editor {}` picks one",
+                          EditorList(choice.installed),
+                          choice.installed.front())});
+  }
+
+  /// Ask the operator, once, which of the editors THIS BOX HAS they
+  /// want. Returns empty when there is nothing to ask or nobody to
+  /// ask: a prompt written to a pipe is a hang, and a menu of editors
+  /// that are not installed is the rehearsal's defect with extra
+  /// steps.
+  auto PromptForEditor(const cli::EditorChoice& choice) -> std::string {
+    if (choice.installed.empty()) return "";
+    if (!::isatty(STDIN_FILENO) || !::isatty(STDOUT_FILENO)) return "";
+    std::fprintf(stderr,
+                 "No editor has been chosen yet. This box has:\n");
+    for (std::size_t i = 0; i < choice.installed.size(); ++i) {
+      std::fprintf(stderr, "  %zu) %s\n", i + 1,
+                   choice.installed[i].c_str());
+    }
+    std::fprintf(stderr, "Pick one [1-%zu], or Enter to cancel: ",
+                 choice.installed.size());
+    std::fflush(stderr);
+    std::string line;
+    if (!std::getline(std::cin, line)) return "";
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r' ||
+                             line.back() == ' ')) {
+      line.pop_back();
+    }
+    if (line.empty()) return "";
+    std::size_t pick = 0;
+    for (const char c : line) {
+      if (c < '0' || c > '9') return "";
+      pick = pick * 10 + static_cast<std::size_t>(c - '0');
+    }
+    if (pick < 1 || pick > choice.installed.size()) return "";
+    const auto name = choice.installed[pick - 1];
+    // Remember it, so this is genuinely a FIRST-use prompt. A prompt
+    // that reappears every session is a prompt operators learn to
+    // dismiss without reading.
+    auto saved = cli::SaveEditorPreference(EditorPrefPath(cfg_), name,
+                                           cli::WhichBinary);
+    std::fprintf(stderr,
+                 saved ? "Using %s from now on (%s).\n"
+                       : "Using %s for this session only — %s.\n",
+                 name.c_str(),
+                 saved ? EditorPrefPath(cfg_).c_str()
+                       : saved.error().message.c_str());
+    return name;
   }
 
   auto ResolveFwPath(const std::string& name)
@@ -1697,6 +2549,74 @@ class FLocalTransport final
   // writers for one file is how an operator ends up with a running
   // address that no configuration explains.
 
+  using ServiceStates = std::map<std::string, sc::ServiceState>;
+
+  /// What every unit the model implies is doing right now.
+  ///
+  /// Taken before handing an apply to f-confd, so the report
+  /// afterwards names the TRANSITION. Without it the observer reads
+  /// the post-apply state as the pre-apply one and reports "already
+  /// running" for a unit f-confd has just started, which describes
+  /// this process's inaction rather than the operator's change.
+  auto ServiceStatesNow(const sc::SystemConfig& cfg) -> ServiceStates {
+    return sc::ObserveServiceStates(
+        cfg, sc::ReadOnlySystemdOps(cfg_.systemctl_path));
+  }
+
+  /// Bring the units the model implies into the state it implies, and
+  /// put what systemd says AFTERWARDS into the reply.
+  ///
+  /// The apply path owns service lifecycle — see
+  /// `f/sysconfig/service_units.h` for the decision and why the
+  /// alternative was rejected. Two callers, one function:
+  ///
+  ///  - `act = true`  — this process is the apply (f-confd is down),
+  ///    so it enables, starts and stops.
+  ///  - `act = false` — f-confd is the apply and has already acted;
+  ///    this only observes. A unit that still needs a command is
+  ///    reported with that command named, never quietly fixed here,
+  ///    because two writers of unit state is how a box ends up in a
+  ///    state neither of them can explain.
+  ///
+  /// Every state in the reply is read back out of systemd. None of it
+  /// is derived from `cfg`, which is the whole point: a column
+  /// re-derived from the model that generated the config can only ever
+  /// agree with itself.
+  ///
+  /// @returns True when the model and systemd agree afterwards.
+  auto ReportServiceUnits(const sc::SystemConfig& cfg, bool act,
+                          bool dnsmasq_changed, json* out,
+                          const ServiceStates& before = {}) -> bool {
+    sc::ReconcileOptions ropts;
+    ropts.ops = act ? sc::RealSystemdOps(cfg_.systemctl_path)
+                    : sc::ReadOnlySystemdOps(cfg_.systemctl_path);
+    ropts.before = before;
+    if (dnsmasq_changed) {
+      ropts.config_changed.push_back("f-dnsmasq.service");
+    }
+    auto report = sc::ReconcileServices(cfg, ropts);
+    json rows = json::array();
+    for (const auto& u : report.units) {
+      rows.push_back({
+          {"unit", u.unit},
+          {"service", u.name},
+          {"wanted", u.wanted},
+          {"before", sc::ServiceStateName(u.before)},
+          {"action", sc::UnitActionName(u.action)},
+          {"command", u.command},
+          {"after", sc::ServiceStateName(u.after)},
+          {"ok", u.Ok()},
+          {"quiet", u.Silent()},
+          {"detail", u.detail},
+          {"summary", u.Summary()},
+      });
+    }
+    (*out)["services"] = rows;
+    (*out)["services_ok"] = report.Ok();
+    (*out)["services_note"] = report.Format();
+    return report.Ok();
+  }
+
   /// Put `document` in place as the system configuration and make it
   /// live, through f-confd when it is running. Returns the fields to
   /// merge into the reply.
@@ -1728,6 +2648,9 @@ class FLocalTransport final
     }
 
     if (ConfdAvailable()) {
+      // Before f-confd touches anything, so the report below can name
+      // the transition rather than the state it happens to find.
+      const auto before = ServiceStatesNow(*parsed);
       auto sid = StageSystemConfig(req, false);
       if (!sid) return sid.error();
       auto committed = ConfdRequest(req, "commit", {}, *sid,
@@ -1746,6 +2669,26 @@ class FLocalTransport final
       (*out)["commit_id"] = body.value("commit_id", "");
       (*out)["live"] = true;
       (*out)["activated"] = true;
+      // f-confd applied and reconciled the units; this asks systemd
+      // what came of it. A commit that returned Ok while the service
+      // it bound is not running is the case this exists to catch, and
+      // it is the caller's error rather than a note on a success.
+      //
+      // Nothing is reported as changed here even when it was: the
+      // restart is f-confd's to do and it has already done it, and a
+      // row saying this process would have restarted the daemon
+      // describes a command that was neither run nor needed.
+      if (!ReportServiceUnits(*parsed, false, false, out,
+                              before)) {
+        return MakeErr(req.id, "service_not_running",
+            std::format(
+                "the system configuration is live (revision {}), but "
+                "a service it binds is NOT running: {}",
+                (*out)["commit_id"].get<std::string>(),
+                (*out)["services_note"].get<std::string>()),
+            "`show services` reads systemd and the kernel; "
+            "`journalctl -u <unit>` says why");
+      }
       return std::nullopt;
     }
 
@@ -1759,6 +2702,7 @@ class FLocalTransport final
     }
     (*out)["via"] = "direct";
     json written = json::array();
+    bool dnsmasq_changed = false;
     for (const auto& p : net->changed) written.push_back(p);
     // Addresses without forwarding is a box that answers pings and
     // routes nothing. It ships in the same apply as the interfaces
@@ -1811,18 +2755,35 @@ class FLocalTransport final
       }
       if (dm->changed) written.push_back(dm->conf_path);
       (*out)["dhcp_on"] = dm->plan.dhcp_interfaces;
+      dnsmasq_changed = dm->changed;
     }
-    // Written is not running. Nothing here reloads networkd or
-    // restarts dnsmasq; f-confd is what does that, and it is not up.
+    // f-confd is down, so this process is the apply and owns the
+    // lifecycle of the units the model implies. It does NOT reload
+    // networkd — that is a change to the operator's own link and
+    // belongs to the daemon that can put it back — so the note below
+    // says both halves rather than letting the started unit imply the
+    // rest.
     (*out)["activated"] = false;
+    bool services_ok =
+        ReportServiceUnits(*parsed, true, dnsmasq_changed, out);
     // A separate key from `note`: the caller has its own sentence to
     // say about the change it made, and one overwriting the other is
     // how the operator loses whichever half was not the last write.
     (*out)["activation_note"] =
-        "f-confd is not running: the files were written, but nothing "
-        "was reloaded — run `networkctl reload` and restart "
-        "f-dnsmasq, or start f-confd and `apply system`";
+        "f-confd is not running, so no revision was recorded and the "
+        "networkd units were written but NOT reloaded — run "
+        "`networkctl reload`, or start f-confd and `apply system`";
     (*out)["written"] = written;
+    if (!services_ok) {
+      return MakeErr(req.id, "service_not_running",
+          std::format(
+              "the system configuration was written to {} and a "
+              "service it binds is NOT running: {}",
+              SystemConfigPath(),
+              (*out)["services_note"].get<std::string>()),
+          "`show services` reads systemd and the kernel; "
+          "`journalctl -u <unit>` says why");
+    }
     return std::nullopt;
   }
 
@@ -2657,6 +3618,613 @@ class FLocalTransport final
     return MakeOk(req.id, j);
   }
 
+  auto HandleDhcpDnsSet(const proto::Request& req)
+      -> proto::Response {
+    if (req.args.empty()) {
+      return MakeErr(req.id, "missing_args",
+          "Usage: set dhcp dns <zone> [<server> ...]");
+    }
+    const auto& zone = req.args[0];
+    std::vector<std::string> servers(req.args.begin() + 1,
+                                     req.args.end());
+    auto edited = sc::SetDhcpDnsServers(ReadFile(SystemConfigPath()),
+                                        zone, servers);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    std::string list;
+    for (const auto& srv : servers) {
+      if (!list.empty()) list += ", ";
+      list += srv;
+    }
+    json j = {
+        {"zone", zone},
+        {"action", "advertise resolvers over dhcp"},
+        {"value", list.empty() ? "this box" : list},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    if (servers.empty()) {
+      j["note"] = "no server named: clients are pointed at this "
+                  "box's own address on the zone, which is what you "
+                  "want when it also forwards DNS";
+    }
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleHostnameSet(const proto::Request& req)
+      -> proto::Response {
+    if (req.args.empty()) {
+      return MakeErr(req.id, "missing_args",
+                     "Usage: set hostname <name>");
+    }
+    auto edited =
+        sc::SetHostname(ReadFile(SystemConfigPath()), req.args[0]);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    json j = {
+        {"hostname", req.args[0]},
+        {"action", "name this box"},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    // The prompt, the logs and every ssh session already open still
+    // carry the old name. Saying so beats an operator wondering
+    // whether the change took.
+    j["note"] = "sessions already open keep the old name in their "
+                "prompt until they reconnect";
+    return MakeOk(req.id, j);
+  }
+
+  // -- web UI accounts ------------------------------------------------
+  //
+  // The dashboard has no default login and serves nothing until one
+  // of these exists. The file is the framework's format
+  // (`ui/include/einheit/ui/auth/user_store.h`); einheit-f-ui
+  // re-reads it within a second of a change, so none of these needs a
+  // restart, and a reset password ends that user's open sessions.
+
+  auto UiUsersError(const std::string& id,
+                    const ui::Error<ui::auth::UserStoreError>& e,
+                    bool writing) -> proto::Response {
+    const bool denied = e.message.find("ermission denied") !=
+                        std::string::npos;
+    if (denied) {
+      return MakeErr(id, "permission_denied", e.message,
+                     writing ? "the account file is root's: run this as "
+                               "root (sudo einheit-f ...)"
+                             : "the account file is readable by root and "
+                               "the UI's group only");
+    }
+    if (e.code == ui::auth::UserStoreError::Malformed) {
+      return MakeErr(id, "ui_users_malformed", e.message,
+                     "the UI refuses every login while this is so; fix "
+                     "or remove the line, then retry");
+    }
+    return MakeErr(id, writing ? "write_failed" : "read_failed",
+                   e.message);
+  }
+
+  auto LoadUiUsers(const std::string& id)
+      -> std::expected<std::vector<ui::auth::UserRecord>, proto::Response> {
+    auto users = ui::auth::LoadUsersFile(cfg_.ui_users_path);
+    if (users) return std::move(*users);
+    if (users.error().code == ui::auth::UserStoreError::NotFound) {
+      return std::vector<ui::auth::UserRecord>{};
+    }
+    return std::unexpected(UiUsersError(id, users.error(), false));
+  }
+
+  auto SaveUiUsers(const std::string& id,
+                   const std::vector<ui::auth::UserRecord>& users,
+                   json* out) -> std::optional<proto::Response> {
+    ui::auth::WriteOptions opts;
+    if (::geteuid() == 0 && !cfg_.ui_users_group.empty()) {
+      std::vector<char> buf(4096);
+      struct group grp{};
+      struct group* found = nullptr;
+      if (::getgrnam_r(cfg_.ui_users_group.c_str(), &grp, buf.data(),
+                       buf.size(), &found) == 0 &&
+          found != nullptr) {
+        opts.group = found->gr_gid;
+      } else {
+        (*out)["warning"] = std::format(
+            "there is no group '{}', so einheit-f-ui cannot read {} "
+            "until it is given to the group the UI runs as",
+            cfg_.ui_users_group, cfg_.ui_users_path);
+      }
+    }
+    if (auto w = ui::auth::WriteUsersFile(cfg_.ui_users_path, users, opts);
+        !w) {
+      return UiUsersError(id, w.error(), true);
+    }
+    return std::nullopt;
+  }
+
+  auto HandleUiUserSet(const proto::Request& req) -> proto::Response {
+    // `set ui user <name> role <role>`, or without the word `role`.
+    std::vector<std::string> a = req.args;
+    if (a.size() == 3 && a[1] == "role") a.erase(a.begin() + 1);
+    if (a.size() != 2) {
+      return MakeErr(req.id, "missing_args",
+                     "Usage: set ui user <name> role "
+                     "<admin|operator|viewer>");
+    }
+    const auto& name = a[0];
+    if (!ui::auth::ValidUserName(name)) {
+      return MakeErr(req.id, "bad_argument",
+                     std::format("'{}' is not a usable name", name),
+                     "1-32 of a-z 0-9 _ . -, starting with a letter or _");
+    }
+    const auto role = ui::auth::ParseRoleName(a[1]);
+    if (!role) {
+      return MakeErr(req.id, "bad_argument",
+                     std::format("'{}' is not a role", a[1]),
+                     "admin, operator or viewer: the CLI's three roles");
+    }
+    // Read the file before asking for a password, so a file this
+    // cannot write is reported before anyone types one.
+    auto users = LoadUiUsers(req.id);
+    if (!users) return users.error();
+
+    auto pw = cfg_.read_password ? cfg_.read_password(name)
+                                 : ReadNewPassword(name);
+    if (!pw) {
+      return MakeErr(req.id, "no_password", pw.error(),
+                     "the password is asked for, never given as an "
+                     "argument; pipe it on stdin from a script");
+    }
+    auto hash = ui::auth::HashPassword(*pw, cfg_.ui_hash_cost);
+    ui::auth::Wipe(*pw);
+    if (!hash) {
+      return MakeErr(req.id, "bad_password", hash.error().message);
+    }
+    const bool existed = ui::auth::UpsertUser(
+        *users, {.name = name, .role = *role, .hash = std::move(*hash)});
+
+    json j = {
+        {"user", name},
+        {"role", std::string(ui::auth::RoleName(*role))},
+        {"action", existed ? "reset" : "created"},
+        {"file", cfg_.ui_users_path},
+    };
+    if (auto err = SaveUiUsers(req.id, *users, &j)) return *err;
+    if (existed) {
+      j["note"] = "sessions this account already had open end at their "
+                  "next request";
+    }
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleUiUserDelete(const proto::Request& req) -> proto::Response {
+    if (req.args.size() != 1) {
+      return MakeErr(req.id, "missing_args", "Usage: no ui user <name>");
+    }
+    auto users = LoadUiUsers(req.id);
+    if (!users) return users.error();
+    if (!ui::auth::RemoveUser(*users, req.args[0])) {
+      return MakeErr(req.id, "not_found",
+                     std::format("there is no UI account '{}'",
+                                 req.args[0]),
+                     "show ui users");
+    }
+    json j = {
+        {"user", req.args[0]},
+        {"action", "removed"},
+        {"file", cfg_.ui_users_path},
+    };
+    if (auto err = SaveUiUsers(req.id, *users, &j)) return *err;
+    j["note"] = users->empty()
+                    ? "that was the last account: the UI now serves only "
+                      "the page saying how to create one"
+                    : "its open sessions end at their next request";
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleShowUiUsers(const proto::Request& req) -> proto::Response {
+    auto users = LoadUiUsers(req.id);
+    if (!users) return users.error();
+    json list = json::array();
+    for (const auto& u : *users) {
+      list.push_back({{"user", u.name},
+                      {"role", std::string(ui::auth::RoleName(u.role))}});
+    }
+    return MakeOk(req.id, {{"users", list}, {"file", cfg_.ui_users_path}});
+  }
+
+  auto HandleHostnameClear(const proto::Request& req)
+      -> proto::Response {
+    auto edited = sc::ClearHostname(ReadFile(SystemConfigPath()));
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    json j = {
+        {"action", "stop managing the hostname"},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    // Unmanaging is not renaming. The box keeps the name it has; the
+    // configuration simply stops having an opinion about it.
+    j["note"] = "the box keeps the name it has now; this stops the "
+                "configuration governing it";
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleTimezoneClear(const proto::Request& req)
+      -> proto::Response {
+    auto edited = sc::ClearTimezone(ReadFile(SystemConfigPath()));
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    json j = {
+        {"action", "stop managing the timezone"},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    j["note"] = "the box keeps the zone it has now; this stops the "
+                "configuration governing it";
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleTimezoneSet(const proto::Request& req)
+      -> proto::Response {
+    if (req.args.empty()) {
+      return MakeErr(req.id, "missing_args",
+                     "Usage: set timezone <IANA zone>");
+    }
+    const auto& tz = req.args[0];
+    // Existence is checked here rather than in the validator, which
+    // is pure and may be running on a different machine from the one
+    // that will apply the document. A zone the box does not have is
+    // the commonest way to get this wrong and the cheapest to catch.
+    if (tz != "UTC") {
+      const std::string path = "/usr/share/zoneinfo/" + tz;
+      std::error_code ec;
+      if (!std::filesystem::is_regular_file(path, ec) || ec) {
+        return MakeErr(req.id, "unknown_timezone",
+            std::format("this box has no zone '{}'", tz),
+            "`timedatectl list-timezones` shows the ones it has");
+      }
+    }
+    auto edited =
+        sc::SetTimezone(ReadFile(SystemConfigPath()), tz);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    json j = {
+        {"timezone", tz},
+        {"action", "set the timezone"},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    // Log lines already written keep the offset they were written
+    // with. Saying so beats an operator comparing two timestamps that
+    // are both correct and an hour apart.
+    j["note"] = "timestamps already written keep the offset they "
+                "were written with";
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleLogRemoteSet(const proto::Request& req)
+      -> proto::Response {
+    // `set log remote <host> [port <n>] [protocol udp|tcp]`
+    std::string host, proto = "udp";
+    int port = 514;
+    for (std::size_t i = 0; i < req.args.size(); ++i) {
+      const auto& a = req.args[i];
+      if (i == 0) {
+        host = a;
+      } else if (a == "port" && i + 1 < req.args.size()) {
+        const auto& v = req.args[++i];
+        if (v.empty() ||
+            v.find_first_not_of("0123456789") != std::string::npos) {
+          return MakeErr(req.id, "bad_argument",
+              std::format("port '{}' is not a number", v));
+        }
+        port = std::stoi(v);
+      } else if (a == "protocol" && i + 1 < req.args.size()) {
+        proto = req.args[++i];
+      } else {
+        return MakeErr(req.id, "bad_argument",
+            std::format("unexpected '{}'", a),
+            "set log remote <host> [port <n>] "
+            "[protocol udp|tcp]");
+      }
+    }
+    if (host.empty()) {
+      return MakeErr(req.id, "missing_args",
+          "Usage: set log remote <host> [port <n>] "
+          "[protocol udp|tcp]");
+    }
+    auto edited = sc::SetLogRemote(ReadFile(SystemConfigPath()),
+                                   host, port, proto);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    json j = {
+        {"host", host},
+        {"port", port},
+        {"protocol", proto},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleLogRemoteDelete(const proto::Request& req)
+      -> proto::Response {
+    if (req.args.empty()) {
+      return MakeErr(req.id, "missing_args",
+                     "Usage: no log remote <host>");
+    }
+    auto edited =
+        sc::ClearLogRemote(ReadFile(SystemConfigPath()), req.args[0]);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    json j = {{"host", req.args[0]},
+              {"removed", true},
+              {"config", SystemConfigPath()}};
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleVlanSet(const proto::Request& req) -> proto::Response {
+    // `set vlan <name> parent <iface> id <vid>`.
+    std::string name, parent, id;
+    for (std::size_t i = 0; i < req.args.size(); ++i) {
+      const auto& a = req.args[i];
+      if (i == 0) {
+        name = a;
+      } else if (a == "parent" && i + 1 < req.args.size()) {
+        parent = req.args[++i];
+      } else if (a == "id" && i + 1 < req.args.size()) {
+        id = req.args[++i];
+      } else {
+        return MakeErr(req.id, "bad_argument",
+            std::format("unexpected '{}'", a),
+            "set vlan <name> parent <interface> id <1-4094>");
+      }
+    }
+    if (name.empty() || parent.empty() || id.empty()) {
+      return MakeErr(req.id, "missing_args",
+          "Usage: set vlan <name> parent <interface> id <1-4094>");
+    }
+    if (id.find_first_not_of("0123456789") != std::string::npos) {
+      return MakeErr(req.id, "bad_argument",
+          std::format("vlan id '{}' is not a number", id));
+    }
+    auto edited = sc::SetVlan(ReadFile(SystemConfigPath()), name,
+                              parent, std::stoi(id));
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    json j = {
+        {"interface", name},
+        {"parent", parent},
+        {"vlan", std::stoi(id)},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleRouteSet(const proto::Request& req) -> proto::Response {
+    // `set route <dest> via <gw> [interface <if>] [metric <n>]`.
+    // The keywords are consumed here rather than declared as
+    // positionals so the command reads the way an operator says it.
+    std::string dest, via, iface;
+    int metric = 0;
+    for (std::size_t i = 0; i < req.args.size(); ++i) {
+      const auto& a = req.args[i];
+      if (i == 0) {
+        dest = a;
+        continue;
+      }
+      auto need = [&](const char* what) -> bool {
+        return i + 1 < req.args.size() &&
+               (void(what), true);
+      };
+      if (a == "via" && need("via")) {
+        via = req.args[++i];
+      } else if (a == "interface" && need("interface")) {
+        iface = req.args[++i];
+      } else if (a == "metric" && need("metric")) {
+        const auto& m = req.args[++i];
+        if (m.empty() ||
+            m.find_first_not_of("0123456789") != std::string::npos) {
+          return MakeErr(req.id, "bad_argument",
+              std::format("metric '{}' is not a number", m));
+        }
+        metric = std::stoi(m);
+      } else {
+        return MakeErr(req.id, "bad_argument",
+            std::format("unexpected '{}'", a),
+            "set route <prefix> via <address> "
+            "[interface <name>] [metric <n>]");
+      }
+    }
+    if (dest.empty() || via.empty()) {
+      return MakeErr(req.id, "missing_args",
+          "Usage: set route <prefix> via <address> "
+          "[interface <name>] [metric <n>]");
+    }
+    auto edited = sc::SetRoute(ReadFile(SystemConfigPath()), dest,
+                               via, iface, metric);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    json j = {
+        {"destination", dest},
+        // `next_hop`, not `via`: InstallSystemDocument below sets
+        // j["via"] = "direct" to say how the change was applied, and
+        // a route's next hop written under the same key came back
+        // rendered as "via direct".
+        {"next_hop", via},
+        {"interface", iface},
+        {"metric", metric},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleRouteDelete(const proto::Request& req)
+      -> proto::Response {
+    if (req.args.empty()) {
+      return MakeErr(req.id, "missing_args",
+                     "Usage: no route <prefix>");
+    }
+    auto edited =
+        sc::ClearRoute(ReadFile(SystemConfigPath()), req.args[0]);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    json j = {
+        {"destination", req.args[0]},
+        {"removed", true},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleShowRoutes(const proto::Request& req)
+      -> proto::Response {
+    auto parsed = sc::ParseSystemConfigFile(SystemConfigPath());
+    if (!parsed) {
+      // The file is unreadable, which is a different answer from
+      // "no routes" and must not render as an empty table.
+      return MakeErr(req.id, "bad_config",
+                     "the system configuration could not be read",
+                     "`check system` reports what is wrong with it");
+    }
+    json rows = json::array();
+    for (const auto& r : parsed->routes) {
+      // Resolve the interface rather than reporting "(derived)".
+      // Which port a route leaves by is the question `show routes`
+      // is asked, and answering "the box works it out" is not an
+      // answer -- it is the same derivation, done where the data is.
+      std::string via_if = r.interface;
+      bool derived = false;
+      if (via_if.empty()) {
+        if (auto hop = sc::ParseIpv4(r.via)) {
+          for (const auto& i : parsed->interfaces) {
+            if (i.mode != sc::AddressMode::kStatic) continue;
+            auto pfx = sc::ParseCidr4(i.address);
+            if (pfx && pfx->Contains(*hop)) {
+              via_if = i.name;
+              derived = true;
+              break;
+            }
+          }
+        }
+      }
+      rows.push_back({{"to", r.to},
+                      {"via", r.via},
+                      {"interface", via_if},
+                      {"derived", derived},
+                      {"metric", r.metric}});
+    }
+    // The per-interface default gateways are routes too, and an
+    // operator asking "where does traffic go" wants them in the same
+    // answer. Reporting only the `routes:` block would show an empty
+    // table on a box that routes perfectly well.
+    json gws = json::array();
+    for (const auto& i : parsed->interfaces) {
+      if (i.gateway.empty()) continue;
+      gws.push_back({{"interface", i.name}, {"via", i.gateway}});
+    }
+    json j = {{"routes", rows},
+              {"gateways", gws},
+              {"config", SystemConfigPath()}};
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleNtpSet(const proto::Request& req) -> proto::Response {
+    if (req.args.empty()) {
+      return MakeErr(req.id, "missing_args",
+          "Usage: set ntp <zone> [<upstream> ...]");
+    }
+    const auto& zone = req.args[0];
+    std::vector<std::string> upstreams(req.args.begin() + 1,
+                                       req.args.end());
+    // Serving is opt-in, the same way DHCP is: a time server that
+    // appeared because someone named an upstream would be answering
+    // a zone nobody pointed it at. `set ntp <zone> serve ...` is not
+    // a shape this takes -- turn it on deliberately or not at all.
+    const bool serve = false;
+    auto edited = sc::SetNtp(ReadFile(SystemConfigPath()), zone,
+                             upstreams, serve);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    std::string list;
+    for (const auto& u : upstreams) {
+      if (!list.empty()) list += ", ";
+      list += u;
+    }
+    json j = {
+        {"zone", zone},
+        {"action", "learn the time"},
+        {"value", list.empty() ? "nowhere" : list},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    if (upstreams.empty()) {
+      // Not the same as "the default pool". A box with no upstream
+      // has a clock that drifts, and `show time` says so rather than
+      // reporting a time that merely looks plausible.
+      j["note"] =
+          "no upstream named: this box learns the time from nowhere. "
+          "`show time` will report it as untrusted";
+    }
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleNtpDelete(const proto::Request& req) -> proto::Response {
+    if (req.args.empty()) {
+      return MakeErr(req.id, "missing_args", "Usage: no ntp <zone>");
+    }
+    auto edited =
+        sc::ClearNtp(ReadFile(SystemConfigPath()), req.args[0]);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    json j = {
+        {"zone", req.args[0]},
+        {"action", "stop serving and learning time"},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    return MakeOk(req.id, j);
+  }
+
   auto HandleDnsDelete(const proto::Request& req) -> proto::Response {
     if (req.args.empty()) {
       return MakeErr(req.id, "missing_args",
@@ -2777,40 +4345,51 @@ class FLocalTransport final
 
   auto HandleSetEditor(const proto::Request& req)
       -> proto::Response {
+    auto choice = ResolveEditorChoice(cfg_);
     if (req.args.empty()) {
-      auto editor = ResolveEditor(cfg_);
-      return MakeOk(req.id, {{"editor", editor}});
+      // With no argument this REPORTS. Four states, kept apart: a
+      // resolved editor, a name that is not on this box, no editor at
+      // all, and nothing chosen yet.
+      json j = {
+          {"asked", choice.asked},
+          {"source", cli::EditorSourceWord(choice.source)},
+          {"editor", choice.chosen},
+          {"installed", choice.installed},
+          {"preference_file", EditorPrefPath(cfg_)},
+      };
+      if (choice.needs_prompt) {
+        j["state"] = "unset";
+      } else if (choice.asked_missing) {
+        j["state"] = choice.installed.empty() ? "no editor on this box"
+                                              : "asked-for editor missing";
+      } else {
+        j["state"] = "resolved";
+      }
+      return MakeOk(req.id, j);
     }
     auto name = req.args[0];
-    // Storing a name nothing on the box answers to just moves the
-    // failure to the next `edit`, where it arrives as an exit code.
-    auto found = WhichBinary(name);
-    if (found.empty()) {
-      auto choice = ResolveEditorChoice(cfg_);
-      std::string have;
-      for (const auto& e : choice.available) {
-        if (!have.empty()) have += ", ";
-        have += e;
+    auto path = EditorPrefPath(cfg_);
+    auto saved =
+        cli::SaveEditorPreference(path, name, cli::WhichBinary);
+    if (!saved) {
+      if (saved.error().code == cli::EditorError::NotInstalled) {
+        // Storing a name nothing on the box answers to just moves the
+        // failure to the next `edit`, where it arrives as an exit code
+        // and reads as a program that ran and failed. The list is
+        // probed, never a shipped `vim|nano|emacs`.
+        return MakeErr(req.id, "no_such_editor",
+            saved.error().message,
+            choice.installed.empty()
+                ? "no editor is installed at all"
+                : std::format("installed: {}",
+                              EditorList(choice.installed)));
       }
-      return MakeErr(req.id, "no_such_editor",
-          std::format("there is no '{}' on this box", name),
-          have.empty()
-              ? "no editor is installed at all"
-              : std::format("installed: {}", have));
-    }
-    auto conf_path = cfg_.config_path.empty()
-                         ? DefaultConfigPath()
-                         : cfg_.config_path;
-    auto cli_cfg = LoadCliConfig(conf_path);
-    cli_cfg["editor"] = name;
-    if (!SaveCliConfig(conf_path, cli_cfg)) {
-      return MakeErr(req.id, "save_failed",
-          "Could not save config to " + conf_path);
+      return MakeErr(req.id, "save_failed", saved.error().message);
     }
     return MakeOk(req.id, {
         {"editor", name},
-        {"path", found},
-        {"config", conf_path},
+        {"path", cli::WhichBinary(name)},
+        {"config", path},
     });
   }
 
@@ -2950,11 +4529,13 @@ class FLocalTransport final
       const auto& p = presence[idx];
       ifaces.push_back({
           {"name", i.name},
+          {"addressing", sc::AddressingName(i.addressing)},
           {"match_kind",
            i.match.kind == sc::MatchKind::kMac ? "mac" : "path"},
           {"match", i.match.value},
           {"mode", sc::AddressModeName(i.mode)},
           {"address", i.address},
+          {"address6", i.address6},
           {"gateway", i.gateway},
           {"zone", i.zone},
           {"presence", sc::PortPresenceName(p.presence)},
@@ -2981,6 +4562,7 @@ class FLocalTransport final
     return MakeOk(req.id, {
         {"config", SystemConfigPath()},
         {"ok", !result.HasErrors()},
+        {"addressing", AddressingJson(cfg)},
         {"zones", zones},
         {"interfaces", ifaces},
         {"ports_read",
@@ -3049,7 +4631,17 @@ class FLocalTransport final
     if (!LoadSystem(req, &cfg, &fail)) return *fail;
 
     auto t = sc::QueryTime(cfg, sc::TimeSource{});
+    // Where the box was TOLD to look, alongside what it managed to
+    // do about it. `show time` answered whether the clock could be
+    // believed and not where it was supposed to be getting it, which
+    // is the next question every single time the answer is no.
+    json upstreams = json::array();
+    for (const auto& n : cfg.ntp) {
+      for (const auto& u : n.upstreams) upstreams.push_back(u);
+    }
     return MakeOk(req.id, {
+        {"upstreams", upstreams},
+        {"timezone", cfg.timezone},
         {"trust", sc::TimeTrustName(t.trust)},
         {"trustworthy", t.Trustworthy()},
         {"rtc", sc::RtcPresenceName(t.rtc)},
@@ -3069,7 +4661,12 @@ class FLocalTransport final
   auto HandleShowStorage(const proto::Request& req)
       -> proto::Response {
     sc::StorageSource src;
-    src.retention.compiled_dir = cfg_.compiled_dir;
+    // The default is resolved the way fd resolves it, so a box still
+    // booting from the pre-0.2 location reports the bundles it runs.
+    src.retention.compiled_dir =
+        cfg_.compiled_dir == ::f::kBundleDir
+            ? ::f::ChooseBundleDir("").dir
+            : cfg_.compiled_dir;
     auto r = sc::QueryStorage(src);
     return MakeOk(req.id, {
         {"availability",
@@ -3182,6 +4779,18 @@ class FLocalTransport final
     auto drift = sc::CheckDnsmasqDrift(cfg, cfg_.dnsmasq_conf);
     return MakeOk(req.id, {
         {"services", services},
+        {"dhcp_dns", [&] {
+           // Only the zones that override it. The default -- point
+           // clients at this box -- is the common case and saying so
+           // on every line would bury the one zone that differs.
+           json out = json::array();
+           for (const auto& d : cfg.dhcp) {
+             if (d.dns_servers.empty()) continue;
+             out.push_back({{"zone", d.bind.zone},
+                            {"servers", d.dns_servers}});
+           }
+           return out;
+         }()},
         {"artifact", cfg_.dnsmasq_conf},
         {"drift", sc::DriftKindName(drift)},
         // The one DNS setting whose failure mode is a name that
@@ -3603,6 +5212,29 @@ class FLocalTransport final
     return out;
   }
 
+  /// One `key=value` per LINE, value running to the end of it.
+  ///
+  /// `ParseKv` splits on whitespace, which is right for a body of
+  /// single-token values and wrong the moment one of them is a phrase:
+  /// `check=counter wan_total increasing` arrives there as
+  /// `check=counter`, with the two words that say what is being
+  /// watched dropped without a trace.
+  static auto ParseKvLines(const std::string& body) -> json {
+    json out = json::object();
+    std::istringstream ss(body);
+    std::string line;
+    while (std::getline(ss, line)) {
+      while (!line.empty() && (line.back() == '\r' ||
+                               line.back() == ' ')) {
+        line.pop_back();
+      }
+      auto eq = line.find('=');
+      if (eq == std::string::npos) continue;
+      out[line.substr(0, eq)] = line.substr(eq + 1);
+    }
+    return out;
+  }
+
   /// Open a candidate on f-confd holding the system configuration
   /// currently on disk. Returns the session id.
   auto StageSystemConfig(const proto::Request& req, bool force)
@@ -3694,6 +5326,90 @@ class FLocalTransport final
     body["ok"] = true;
     body["applied"] = true;
     body["via"] = "f-confd";
+    body["addressing"] = AddressingJson(cfg);
+    body["confirm_required"] = true;
+    AddArtifactSweep(cfg, stale_before, &body);
+    auto pending = PendingRenames(cfg);
+    body["pending"] = pending;
+    body["pending_note"] = RenameNote(pending);
+    body["diagnostics"] = DiagsToJson(result.diagnostics);
+    return MakeOk(req.id, body);
+  }
+
+  /// `apply system auto <minutes> <check...>` — the health-gated
+  /// apply.
+  ///
+  /// Structurally identical to `apply system confirmed`, and that is
+  /// deliberate: the same candidate, the same digest check, the same
+  /// window, the same durable revert timer. The single difference is
+  /// the wire verb, and everything the check does happens inside
+  /// f-confd, on this box.
+  ///
+  /// `force` is NOT accepted here. `apply system confirmed 5 force`
+  /// overwrites hand-edited artifacts on an operator's explicit say-so
+  /// in the same breath as arming a window they are watching. Handing
+  /// that to a check they will not be watching is a different
+  /// proposition, and the verb that does it should be typed
+  /// deliberately.
+  auto HandleApplySystemAuto(const proto::Request& req)
+      -> proto::Response {
+    sc::SystemConfig cfg;
+    std::optional<proto::Response> fail;
+    if (!LoadSystem(req, &cfg, &fail)) return *fail;
+    auto result = sc::Validate(cfg);
+    if (result.HasErrors()) {
+      return MakeOk(req.id, {
+          {"config", SystemConfigPath()},
+          {"ok", false},
+          {"applied", false},
+          {"diagnostics", DiagsToJson(result.diagnostics)},
+      });
+    }
+    if (req.args.size() < 2) {
+      return MakeErr(req.id, "missing_args",
+          "usage: apply system auto <minutes> <check>",
+          "checks: service <unit> active | link <interface> up | "
+          "ping <address> | counter <name> increasing | "
+          "script <path>");
+    }
+    if (!ConfdAvailable()) {
+      return MakeErr(req.id, "no_confd",
+          "the revert timer and the health check both live in "
+          "f-confd, which is not running — there would be nothing "
+          "to run the check and nothing to undo the apply",
+          "start it (systemctl start f-confd), or use `apply "
+          "system` and accept that a change which severs your "
+          "access will not be rolled back");
+    }
+    auto stale_before = StaleNetworkdUnits(cfg);
+    auto sid = StageSystemConfig(req, /*force=*/false);
+    if (!sid) return sid.error();
+
+    auto committed = ConfdRequest(req, "commit_auto", req.args, *sid,
+                                  std::chrono::seconds(30));
+    if (!committed) {
+      return MakeErr(req.id, "confd_error", committed.error());
+    }
+    if (committed->status != proto::ResponseStatus::Ok) {
+      // A check f-confd does not recognise is refused BEFORE the
+      // apply, so this really does mean the box is unchanged.
+      return MakeErr(req.id,
+          committed->error ? committed->error->code
+                           : std::string("apply_failed"),
+          committed->error ? committed->error->message
+                           : "f-confd refused the apply",
+          committed->error && !committed->error->hint.empty()
+              ? committed->error->hint
+              : "the running configuration is unchanged");
+    }
+    auto body = ParseKvLines(
+        std::string(committed->data.begin(),
+                    committed->data.end()));
+    body["config"] = SystemConfigPath();
+    body["ok"] = true;
+    body["applied"] = true;
+    body["via"] = "f-confd";
+    body["addressing"] = AddressingJson(cfg);
     body["confirm_required"] = true;
     AddArtifactSweep(cfg, stale_before, &body);
     auto pending = PendingRenames(cfg);
@@ -3808,6 +5524,19 @@ class FLocalTransport final
         out["seconds_remaining"] = val;
       } else if (key == "confirm_commit") {
         out["commit"] = val;
+      } else if (key == "confirm_check") {
+        // confd spells "no check, the operator confirms" as a
+        // <bracketed> phrase rather than an empty value, so that a
+        // reader cannot mistake a dropped field for a plain
+        // commit-confirmed. Here it means there is no check row to
+        // draw.
+        if (val.rfind("<none", 0) != 0) out["check"] = val;
+      } else if (key == "confirm_check_state") {
+        out["check_state"] = val;
+      } else if (key == "confirm_check_runs") {
+        out["check_runs"] = val;
+      } else if (key == "confirm_check_detail") {
+        out["check_detail"] = val;
       }
     }
     return out;
@@ -3872,6 +5601,22 @@ class FLocalTransport final
   /// hand-edited, so the recovery cannot be "edit the unit" — it has
   /// to be a sequence, and it has to be written down somewhere the
   /// person reading the apply output can see it.
+  /// Who owns addressing, as `show system` and `apply system` both
+  /// report it. Built from the one derivation the daemons use, so the
+  /// CLI cannot word it differently from f-confd's report.
+  static auto AddressingJson(const sc::SystemConfig& cfg) -> json {
+    const auto st = sc::DescribeAddressing(cfg);
+    return {
+        {"mode", st.mode},
+        {"default", sc::AddressingName(cfg.addressing)},
+        {"stated", cfg.addressing_stated},
+        {"external", st.external},
+        {"owned", st.owned},
+        {"host_owns", st.host_owns},
+        {"f_owns", st.f_owns},
+    };
+  }
+
   static auto RenameNote(const json& pending) -> std::string {
     if (pending.empty()) return "";
     std::string names;
@@ -3938,6 +5683,7 @@ class FLocalTransport final
     // Prefer f-confd: one writer, a recorded revision, and a box that
     // can be rolled back to a named configuration afterwards.
     if (ConfdAvailable()) {
+      const auto before = ServiceStatesNow(cfg);
       auto sid = StageSystemConfig(req, force);
       if (!sid) return sid.error();
       auto committed = ConfdRequest(req, "commit", {}, *sid,
@@ -3957,6 +5703,7 @@ class FLocalTransport final
       body["ok"] = true;
       body["applied"] = true;
       body["via"] = "f-confd";
+      body["addressing"] = AddressingJson(cfg);
       body["note"] =
           "applied without a confirm window — use `apply system "
           "confirmed <minutes>` when the change could cut your "
@@ -3966,6 +5713,21 @@ class FLocalTransport final
       body["pending"] = pending;
       body["pending_note"] = RenameNote(pending);
       body["diagnostics"] = DiagsToJson(result.diagnostics);
+      // f-confd reconciled the units; this asks systemd what came of
+      // it, and an apply whose service is not running is an error
+      // rather than a success with a quiet column. Nothing is marked
+      // changed: the restart was f-confd's and is already done.
+      if (!ReportServiceUnits(cfg, false, false, &body,
+                              before)) {
+        return MakeErr(req.id, "service_not_running",
+            std::format(
+                "the system configuration is live (revision {}), but "
+                "a service it binds is NOT running: {}",
+                body.value("commit_id", "?"),
+                body["services_note"].get<std::string>()),
+            "`show services` reads systemd and the kernel; "
+            "`journalctl -u <unit>` says why");
+      }
       return MakeOk(req.id, body);
     }
 
@@ -3990,64 +5752,97 @@ class FLocalTransport final
 
     // Said on every direct apply, because it is the difference
     // between "the files are right" and "the box is running them".
+    // No `networkctl reload` advice when f wrote no unit to adopt:
+    // on a host that addresses its own ports, telling the operator to
+    // reload networkd is telling them to do the thing this mode
+    // exists to keep f from doing.
     const std::string kDirectNote =
-        "f-confd is not running: no revision was recorded, no "
-        "revert timer is armed, and nothing was reloaded — run "
-        "`networkctl reload` to adopt the new units";
+        net->changed.empty()
+            ? "f-confd is not running: no revision was recorded and "
+              "no revert timer is armed"
+            : "f-confd is not running: no revision was recorded, no "
+              "revert timer is armed, and nothing was reloaded — run "
+              "`networkctl reload` to adopt the new units";
 
     auto plan = sc::PlanDnsmasq(cfg);
+    bool dnsmasq_changed = false;
+    json dhcp_on = json::array();
+    std::string note = kDirectNote;
     if (!plan.needed) {
-      return MakeOk(req.id, {
-          {"config", SystemConfigPath()},
-          {"ok", true},
-          {"applied", true},
-          {"via", "direct"},
-          {"activated", false},
-          {"written", written},
-          {"removed", removed},
-          {"leftover", conflicts},
-          {"pending", pending},
-          {"pending_note", pending_note},
-          {"dhcp_on", json::array()},
-          {"note", "no service is bound to any zone; dnsmasq is "
-                   "not needed. " + kDirectNote},
-          {"diagnostics", DiagsToJson(result.diagnostics)},
-      });
+      note = "no service is bound to any zone; dnsmasq is not "
+             "needed. " + kDirectNote;
+    } else {
+      sc::DnsmasqOptions dm_opts;
+      dm_opts.conf_path = cfg_.dnsmasq_conf;
+      dm_opts.refuse_on_drift = !force;
+      auto dm = sc::ApplyDnsmasq(cfg, dm_opts);
+      if (!dm) {
+        const char* code =
+            dm.error().code == sc::BackendError::kDrift ? "drift"
+            : dm.error().code == sc::BackendError::kToolMissing
+                ? "tool_missing"
+                : "rejected";
+        return MakeErr(req.id, code, dm.error().message);
+      }
+      if (dm->changed) written.push_back(dm->conf_path);
+      dnsmasq_changed = dm->changed;
+      dhcp_on = dm->plan.dhcp_interfaces;
     }
 
-    sc::DnsmasqOptions dm_opts;
-    dm_opts.conf_path = cfg_.dnsmasq_conf;
-    dm_opts.refuse_on_drift = !force;
-    auto dm = sc::ApplyDnsmasq(cfg, dm_opts);
-    if (!dm) {
-      const char* code =
-          dm.error().code == sc::BackendError::kDrift ? "drift"
-          : dm.error().code == sc::BackendError::kToolMissing
-              ? "tool_missing"
-              : "rejected";
-      return MakeErr(req.id, code, dm.error().message);
-    }
-    if (dm->changed) written.push_back(dm->conf_path);
-
-    return MakeOk(req.id, {
+    json body = {
         {"config", SystemConfigPath()},
         {"ok", true},
         {"applied", true},
         {"via", "direct"},
+        {"addressing", AddressingJson(cfg)},
         {"activated", false},
         {"written", written},
         {"removed", removed},
         {"leftover", conflicts},
         {"pending", pending},
         {"pending_note", pending_note},
-        {"dhcp_on", dm->plan.dhcp_interfaces},
-        {"note", kDirectNote},
+        {"dhcp_on", dhcp_on},
+        {"note", note},
         {"diagnostics", DiagsToJson(result.diagnostics)},
-    });
+    };
+    // No f-confd, so this process is the apply: it owns the lifecycle
+    // of the units the model implies, including stopping one the model
+    // no longer binds anywhere. `plan.needed` being false is exactly
+    // that case and is reconciled the same way, not skipped — a box
+    // that goes on serving DHCP after `no dhcp` is the same defect as
+    // one that never starts, pointed the other way.
+    if (!ReportServiceUnits(cfg, true, dnsmasq_changed, &body)) {
+      return MakeErr(req.id, "service_not_running",
+          std::format(
+              "the system configuration was written to {} and a "
+              "service it binds is NOT running: {}",
+              SystemConfigPath(),
+              body["services_note"].get<std::string>()),
+          "`show services` reads systemd and the kernel; "
+          "`journalctl -u <unit>` says why");
+    }
+    return MakeOk(req.id, body);
   }
 };
 
 }  // namespace
+
+auto IsRefusal(const proto::Response& resp) -> bool {
+  if (resp.status == proto::ResponseStatus::Error) return true;
+  if (resp.data.empty()) return false;
+  const auto j = json::parse(resp.data.begin(), resp.data.end(),
+                             nullptr, false);
+  if (j.is_discarded() || !j.is_object()) return false;
+  // Only an explicit false counts. A payload with no verdict field at
+  // all is a `show`, and absence is not refusal.
+  for (const char* key : {"ok", "applied"}) {
+    auto it = j.find(key);
+    if (it != j.end() && it->is_boolean() && !it->get<bool>()) {
+      return true;
+    }
+  }
+  return false;
+}
 
 auto NewFLocalTransport(const FLocalConfig& cfg)
     -> std::expected<

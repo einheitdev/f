@@ -13,11 +13,13 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 
 #include "einheit/cli/command_tree.h"
+#include "einheit/cli/history_explorer.h"
 #include "einheit/cli/protocol/envelope.h"
 #include "einheit/cli/render/sparkline.h"
 #include "einheit/cli/render/table.h"
@@ -62,7 +64,7 @@ config:
       compiled_dir:
         type: string
         help: "Directory for compiled bundles"
-        default: "/usr/share/f/compiled"
+        default: "/var/lib/f/compiled"
       default_action:
         type: enum
         values: [allow, drop]
@@ -207,6 +209,44 @@ auto RenderShowStatus(const Response& resp,
     auto m = (s % 3600) / 60;
     row("uptime", std::format("{}h {}m {}s",
                               h, m, s % 60));
+  }
+  if (j.contains("log_level")) {
+    const auto lvl = j["log_level"].get<std::string>();
+    // A level above the default is a box mid-investigation, and
+    // leaving it there costs disk. Worth noticing, not worth
+    // alarming about.
+    const bool raised = lvl == "debug" || lvl == "trace";
+    const auto where =
+        j.value("log_level_persisted_to", std::string{});
+    row("log level",
+        where.empty()
+            ? lvl + " (not persisted — no config file)"
+            : lvl,
+        raised ? Semantic::Warn : Semantic::Default);
+  }
+  if (j.value("policy_unconfirmed", false)) {
+    // First, and loud. It is the only line in `show status` with a
+    // clock attached to it.
+    const auto left = j.value("policy_revert_in_s", 0);
+    row("policy",
+        std::format("{} is NOT CONFIRMED — reverting to {} in {}s "
+                    "unless `confirm firewall`",
+                    j.value("policy_pending", "the new policy"),
+                    j.value("policy_revert_to", "the previous one"),
+                    left),
+        Semantic::Warn);
+  }
+  if (j.contains("autoreload")) {
+    const bool on = j["autoreload"].get<bool>();
+    const auto src = j.value("autoreload_source", std::string{});
+    // On is the surprising state, not off: it means an edit to the
+    // source file goes live without anyone running `commit`.
+    row("autoreload",
+        on ? std::format("on, every {}s — {} goes live on change",
+                         j.value("autoreload_interval_s", 0),
+                         src.empty() ? "the source file" : src)
+           : "off — edits need `commit`",
+        on ? Semantic::Warn : Semantic::Default);
   }
   if (j.contains("daemon")) {
     if (j["daemon"].is_string()) {
@@ -1436,6 +1476,41 @@ auto RenderReservation(const Response& resp, Renderer& renderer)
   }
 }
 
+auto RenderUiUsers(const Response& resp, Renderer& renderer) -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  if (j.contains("users")) {
+    if (j["users"].empty()) {
+      RenderNote("UI ACCOUNTS",
+                 "none: the web UI serves nothing until `set ui user "
+                 "<name> role admin` creates one",
+                 "", Semantic::Warn, renderer);
+      return;
+    }
+    Table t;
+    AddColumn(t, "USER");
+    AddColumn(t, "ROLE");
+    for (const auto& u : j["users"]) {
+      AddRow(t, {Cell{u.value("user", "")}, Cell{u.value("role", "")}});
+    }
+    RenderFormatted(t, renderer);
+    return;
+  }
+  const auto action = j.value("action", std::string("done"));
+  auto headline = std::format("{} {}", j.value("user", ""), action);
+  if (j.contains("role")) {
+    headline += std::format(" ({})", j["role"].get<std::string>());
+  }
+  std::string detail = j.value("note", std::string());
+  if (j.contains("warning")) {
+    detail += (detail.empty() ? "" : "\n") +
+              std::string("warning: ") + j["warning"].get<std::string>();
+  }
+  RenderNote("UI ACCOUNT", headline, detail,
+             j.contains("warning") ? Semantic::Warn : Semantic::Good,
+             renderer);
+}
+
 auto RenderSimpleOk(const Response& resp,
                     Renderer& renderer) -> void {
   auto j = ParseData(resp);
@@ -1523,6 +1598,36 @@ auto RenderEdit(const Response& resp,
   RenderFormatted(t, renderer);
 }
 
+/// The units the model implies, as systemd reported them AFTER the
+/// apply.
+///
+/// This is a different claim from the `applied` row above it, and the
+/// difference is the point: `applied` says the document was installed,
+/// this says whether the service it binds is running. Before the apply
+/// path owned unit lifecycle, `applied: yes` was the only thing an
+/// operator saw and it was true of a box serving nothing.
+///
+/// Every value here comes from `systemctl show` after the action, so a
+/// row cannot agree with the model by construction.
+auto AddServiceRows(Table* t, const json& j) -> void {
+  if (!j.contains("services") || !j["services"].is_array()) return;
+  for (const auto& s : j["services"]) {
+    const bool ok = s.value("ok", false);
+    // Whether a row has anything to say is `UnitOutcome::Silent()`'s
+    // judgement, carried here rather than re-derived: two renderers
+    // with their own copy of "when to stay quiet" is two ways to lose
+    // a finding.
+    if (s.value("quiet", false)) continue;
+    auto sem = Semantic::Bad;
+    if (ok) {
+      sem = s.value("action", "") == "nothing to do" ? Semantic::Dim
+                                                     : Semantic::Good;
+    }
+    AddRow(*t, {Cell{"service", Semantic::Info},
+                Cell{s.value("summary", ""), sem}});
+  }
+}
+
 auto RenderIfaceConfig(const Response& resp,
                        Renderer& renderer) -> void {
   auto j = ParseData(resp);
@@ -1582,6 +1687,7 @@ auto RenderIfaceConfig(const Response& resp,
     row("warning", j["warning"].get<std::string>(),
         Semantic::Warn);
   }
+  AddServiceRows(&t, j);
   if (j.contains("activation_note")) {
     row("note", j["activation_note"].get<std::string>(),
         Semantic::Warn);
@@ -1598,13 +1704,148 @@ auto RenderSetEditor(const Response& resp,
   Table t;
   AddColumn(t, "FIELD", Align::Left, Priority::High);
   AddColumn(t, "VALUE", Align::Left, Priority::High);
+  const auto chosen = j.value("editor", "");
   AddRow(t, {Cell{"editor", Semantic::Info},
-             Cell{j.value("editor", ""),
-                  Semantic::Good}});
-  if (j.contains("config")) {
-    AddRow(t, {Cell{"config", Semantic::Info},
-               Cell{j["config"].get<std::string>(),
+             Cell{chosen.empty() ? "(none chosen)" : chosen,
+                  chosen.empty() ? Semantic::Warn : Semantic::Good}});
+  if (j.contains("state")) {
+    AddRow(t, {Cell{"state", Semantic::Info},
+               Cell{j["state"].get<std::string>(),
+                    j["state"] == "resolved" ? Semantic::Good
+                                             : Semantic::Warn}});
+  }
+  if (j.contains("source") && !chosen.empty()) {
+    AddRow(t, {Cell{"from", Semantic::Info},
+               Cell{j["source"].get<std::string>(), Semantic::Dim}});
+  }
+  // The list is what the box HAS, probed. An operator told
+  // `vim|nano|emacs` on an image carrying none of them is the
+  // rehearsal's finding.
+  if (j.contains("installed")) {
+    std::string have;
+    for (const auto& e : j["installed"]) {
+      if (!have.empty()) have += ", ";
+      have += e.get<std::string>();
+    }
+    AddRow(t, {Cell{"installed", Semantic::Info},
+               Cell{have.empty() ? "none on this box" : have,
+                    have.empty() ? Semantic::Bad : Semantic::Dim}});
+  }
+  for (const char* key : {"config", "preference_file"}) {
+    if (j.contains(key)) {
+      AddRow(t, {Cell{"preference", Semantic::Info},
+                 Cell{j[key].get<std::string>(), Semantic::Dim}});
+      break;
+    }
+  }
+  RenderFormatted(t, renderer);
+}
+
+/// `configure` / `configure force`.
+///
+/// The body is the session id on the first line and, when this
+/// `configure` displaced somebody, three `!key=value` lines after it.
+/// Those lines are the operator-facing half of "a takeover never
+/// silently discards anybody's edits" — printing only "ok" here would
+/// leave the box having quietly ended another operator's session.
+auto RenderConfigure(const Response& resp,
+                     Renderer& renderer) -> void {
+  std::string body(resp.data.begin(), resp.data.end());
+  std::string displaced;
+  std::string session;
+  std::string state;
+  std::string stash;
+  std::istringstream ss(body);
+  std::string line;
+  bool first = true;
+  while (std::getline(ss, line)) {
+    if (first) {
+      first = false;
+      continue;
+    }
+    if (line.starts_with("!displaced_session=")) {
+      session = line.substr(std::strlen("!displaced_session="));
+    } else if (line.starts_with("!displaced_state=")) {
+      state = line.substr(std::strlen("!displaced_state="));
+    } else if (line.starts_with("!displaced=")) {
+      displaced = line.substr(std::strlen("!displaced="));
+    } else if (line.starts_with("!stashed=")) {
+      stash = line.substr(std::strlen("!stashed="));
+    }
+  }
+  Table t;
+  AddColumn(t, "FIELD", Align::Left, Priority::High);
+  AddColumn(t, "VALUE", Align::Left, Priority::High);
+  AddRow(t, {Cell{"configure", Semantic::Info},
+             Cell{"candidate open", Semantic::Good}});
+  if (!displaced.empty()) {
+    // A takeover and a reclaim are not the same event and must not
+    // read as one: the first ends a colleague's live session, the
+    // second cleans up after a connection that dropped.
+    AddRow(t, {Cell{state.empty() ? "displaced" : state.c_str(),
+                    Semantic::Warn},
+               Cell{std::format("{} (session {})", displaced, session),
+                    Semantic::Warn}});
+    AddRow(t, {Cell{"their starting state", Semantic::Info},
+               Cell{stash.empty() ? "not recorded" : stash,
                     Semantic::Dim}});
+    AddRow(t, {Cell{"note", Semantic::Info},
+               Cell{"their uncommitted edits are in the .fw files — "
+                    "`show diff` is against the state they started "
+                    "from",
+                    Semantic::Dim}});
+  }
+  RenderFormatted(t, renderer);
+}
+
+auto RenderConfigureLock(const Response& resp,
+                         Renderer& renderer) -> void {
+  auto j = ParseData(resp);
+  Table t;
+  AddColumn(t, "FIELD", Align::Left, Priority::High);
+  AddColumn(t, "VALUE", Align::Left, Priority::High);
+  if (j.value("held", false) == false && !j.contains("cleared")) {
+    AddRow(t, {Cell{"configure mode", Semantic::Info},
+               Cell{"free", Semantic::Good}});
+  }
+  for (const auto& [key, label] :
+       {std::pair<const char*, const char*>{"holder", "held by"},
+        {"previous_holder", "was held by"},
+        {"session", "session"},
+        {"previous_session", "session"},
+        {"since", "since"},
+        {"client_pid", "their process"},
+        {"client_host", "on host"},
+        {"editor", "editor open"},
+        {"stash", "starting state stashed"}}) {
+    if (!j.contains(key)) continue;
+    const auto& v = j[key];
+    std::string text = v.is_string() ? v.get<std::string>() : v.dump();
+    if (text.empty()) continue;
+    AddRow(t, {Cell{label, Semantic::Info}, Cell{text, Semantic::Dim}});
+  }
+  // Three-valued, and rendered as three different words: a screen that
+  // cannot tell "typing" from "unreachable" is the defect.
+  if (j.contains("holder_state")) {
+    const auto state = j["holder_state"].get<std::string>();
+    AddRow(t, {Cell{"their session", Semantic::Info},
+               Cell{state == "alive" ? "still running"
+                    : state == "gone"
+                        ? "gone — the lock is stale"
+                        : "cannot tell from here",
+                    state == "alive"  ? Semantic::Good
+                    : state == "gone" ? Semantic::Warn
+                                      : Semantic::Warn}});
+  }
+  if (j.value("cleared", false)) {
+    AddRow(t, {Cell{"released", Semantic::Info},
+               Cell{"yes", Semantic::Good}});
+  }
+  if (j.contains("stashes") && !j["stashes"].empty()) {
+    for (const auto& s : j["stashes"]) {
+      AddRow(t, {Cell{"stash", Semantic::Info},
+                 Cell{s.get<std::string>(), Semantic::Dim}});
+    }
   }
   RenderFormatted(t, renderer);
 }
@@ -1636,6 +1877,376 @@ auto RenderShowLog(const Response& resp,
 
 /// Diagnostics render the way FWL renders a bad policy: named,
 /// located, refused — and never collapsed into "invalid config".
+/// A daemon setting that was changed and (usually) written down.
+///
+/// These verbs used to print nothing at all on success. Silence is
+/// the wrong answer twice over: it does not confirm the new value,
+/// and it hides the case that matters most -- applied to the running
+/// process but NOT written to the config file, which looks identical
+/// to success until the box reboots back to the old setting.
+auto RenderDaemonSetting(const Response& response, Renderer& renderer)
+    -> void {
+  const auto j = ParseData(response);
+  auto& out = renderer.Out();
+  if (!j.is_object()) return;
+  if (RenderDiagnostics(j, renderer)) return;
+
+  if (j.contains("timeout_s") && j.contains("gc_interval_s")) {
+    out << std::format(
+        "conntrack: idle flows expire after {}s, swept every {}s\n",
+        j["timeout_s"].get<int64_t>(),
+        j["gc_interval_s"].get<int64_t>());
+    // Saying so matters: on a policy that never reads
+    // conntrack(pkt).state there is no table, and a timeout set on
+    // one that does not exist looks exactly like one that works.
+    if (j.contains("enabled") && !j["enabled"].get<bool>()) {
+      out << "  the loaded policy tracks no connections, so nothing "
+             "uses this yet\n";
+    }
+  } else if (j.contains("level")) {
+    out << std::format("log level is now {}\n",
+                       j["level"].get<std::string>());
+  } else if (j.contains("enabled")) {
+    const bool on = j["enabled"].get<bool>();
+    const auto secs = j.value("interval_s", 0);
+    if (on) {
+      const auto src = j.value("source", std::string{});
+      out << std::format(
+          "autoreload is on — {} is checked every {}s and goes live "
+          "without `commit`\n",
+          src.empty() ? "the source file" : src, secs);
+    } else {
+      out << "autoreload is off — `reload firewall` is the only way "
+             "in\n";
+    }
+    if (j.contains("changed") && !j["changed"].get<bool>()) {
+      out << "  (it was already)\n";
+    }
+  }
+
+  if (j.value("persisted", true)) {
+    out << "  written to the config file; it survives a restart\n";
+  } else {
+    out << std::format("  NOT persisted: {}\n",
+                       j.value("note", "reason unknown"));
+  }
+}
+
+/// Where traffic goes.
+auto RenderShowRoutes(const Response& response, Renderer& renderer)
+    -> void {
+  const auto j = ParseData(response);
+  auto& out = renderer.Out();
+  if (!j.is_object()) return;
+  const auto routes = j.value("routes", json::array());
+  const auto gws = j.value("gateways", json::array());
+
+  if (routes.empty() && gws.empty()) {
+    // Which kind of empty, as everywhere else on this box: a box
+    // with no routes forwards nothing off its own subnets, and that
+    // is a finding rather than a blank table.
+    out << "no routes and no default gateway — this box can only "
+           "reach its own subnets\n";
+    return;
+  }
+
+  Table t;
+  AddColumn(t, "DESTINATION", Align::Left, Priority::High);
+  AddColumn(t, "VIA", Align::Left, Priority::High);
+  AddColumn(t, "INTERFACE", Align::Left, Priority::Medium);
+  AddColumn(t, "METRIC", Align::Right, Priority::Low);
+
+  for (const auto& g : gws) {
+    // Shown as what it is: a default route that happens to be
+    // spelled as an interface key rather than a routes: entry.
+    AddRow(t, {Cell{"0.0.0.0/0"},
+               Cell{g.value("via", "")},
+               Cell{g.value("interface", "")},
+               Cell{"-", Semantic::Dim}});
+  }
+  for (const auto& r : routes) {
+    const auto m = r.value("metric", 0);
+    const auto iface = r.value("interface", std::string{});
+    AddRow(t, {Cell{r.value("to", "")},
+               Cell{r.value("via", "")},
+               iface.empty()
+                   ? Cell{"unresolved", Semantic::Warn}
+                   : (r.value("derived", false)
+                          ? Cell{iface, Semantic::Dim}
+                          : Cell{iface}),
+               m == 0 ? Cell{"-", Semantic::Dim}
+                      : Cell{std::to_string(m)}});
+  }
+  RenderFormatted(t, renderer);
+}
+
+/// The result of `set route` / `no route`.
+///
+/// Its own renderer rather than the interface one, which printed an
+/// empty `interface` row for every route that derives its port --
+/// a blank field reads as "none", and the answer is "worked out from
+/// the next hop".
+auto RenderRouteEdit(const Response& response, Renderer& renderer)
+    -> void {
+  const auto j = ParseData(response);
+  auto& out = renderer.Out();
+  if (!j.is_object()) return;
+  if (RenderDiagnostics(j, renderer)) {
+    out << "nothing was changed\n";
+    return;
+  }
+  const auto dest = j.value("destination", "");
+  if (j.value("removed", false)) {
+    out << std::format("route to {} removed\n", dest);
+  } else {
+    const auto iface = j.value("interface", std::string{});
+    out << std::format(
+        "route to {} via {}{}\n", dest, j.value("next_hop", ""),
+        iface.empty() ? std::string(" (interface worked out from "
+                                    "the next hop)")
+                      : std::format(" on {}", iface));
+    if (const auto m = j.value("metric", 0); m != 0) {
+      out << std::format("  metric {}\n", m);
+    }
+  }
+  if (j.value("applied", false)) {
+    out << std::format("  written to {}\n", j.value("config", ""));
+  }
+}
+
+/// The result of `reload firewall` and `confirm firewall`.
+auto RenderPolicyReload(const Response& response, Renderer& renderer)
+    -> void {
+  const auto j = ParseData(response);
+  auto& out = renderer.Out();
+  if (!j.is_object()) return;
+
+  if (j.contains("confirmed")) {
+    out << std::format("policy {} confirmed; the revert timer is "
+                       "disarmed\n",
+                       j["confirmed"].get<std::string>());
+    return;
+  }
+  const auto version = j.value("version", "");
+  if (!j.value("confirm_required", false)) {
+    out << std::format("policy {} is live\n", version);
+    return;
+  }
+  const auto window = j.value("window_s", 0) / 60;
+  // The window is the point, so it leads. An operator who reads only
+  // the first line still knows there is a clock running.
+  out << std::format(
+      "policy {} is live but NOT CONFIRMED — in {} minute(s) this "
+      "box goes back to {}\n",
+      version, window, j.value("revert_to", "the previous policy"));
+  out << "  run `confirm firewall` to keep it\n";
+  out << "  if you have just cut your own access, do nothing and "
+         "wait\n";
+}
+
+/// The result of `set log remote` / `no log remote`.
+auto RenderLogRemote(const Response& response, Renderer& renderer)
+    -> void {
+  const auto j = ParseData(response);
+  auto& out = renderer.Out();
+  if (!j.is_object()) return;
+  if (RenderDiagnostics(j, renderer)) {
+    out << "nothing was changed\n";
+    return;
+  }
+  const auto host = j.value("host", "");
+  if (j.value("removed", false)) {
+    out << std::format("no longer forwarding the log to {}\n", host);
+  } else {
+    out << std::format("forwarding this box's log to {}:{} over {}\n",
+                       host, j.value("port", 514),
+                       j.value("protocol", "udp"));
+  }
+  if (j.value("applied", false)) {
+    out << std::format("  written to {}\n", j.value("config", ""));
+  }
+}
+
+/// What this box is running.
+auto RenderShowVersion(const Response& response, Renderer& renderer)
+    -> void {
+  const auto j = ParseData(response);
+  if (!j.is_object()) return;
+  Table t;
+  AddColumn(t, "COMPONENT", Align::Left, Priority::High);
+  AddColumn(t, "VERSION", Align::Left, Priority::High);
+  AddColumn(t, "BUILD", Align::Left, Priority::High);
+
+  const auto cli_sha = j.value("cli_git_sha", "");
+  AddRow(t, {Cell{"cli"}, Cell{j.value("cli_version", "")},
+             Cell{cli_sha}});
+  if (!j.value("fd_running", false)) {
+    AddRow(t, {Cell{"fd"}, Cell{"-", Semantic::Dim},
+               Cell{"not running", Semantic::Warn}});
+  } else {
+    const auto fd_sha = j.value("fd_git_sha", "");
+    // Highlighted when they disagree, because that is the whole
+    // reason both are shown.
+    AddRow(t, {Cell{"fd"}, Cell{j.value("fd_version", "")},
+               fd_sha == cli_sha ? Cell{fd_sha}
+                                 : Cell{fd_sha, Semantic::Warn}});
+  }
+  // The frameworks the CLI was built from. Absent from an older
+  // daemon-side answer, so only drawn when present. The VERSION column
+  // says where each came from: a release is built from the "pin", and
+  // anything else is a development build against a local checkout.
+  for (const auto& [label, key] :
+       {std::pair{"einheit-cli", "cli_framework"},
+        std::pair{"einheit-ui", "ui_framework"}}) {
+    const auto sha = j.value(std::string(key) + "_git_sha", "");
+    if (sha.empty()) continue;
+    AddRow(t, {Cell{label},
+               Cell{std::format(
+                   "from {}",
+                   j.value(std::string(key) + "_origin", "?"))},
+               Cell{sha}});
+  }
+  RenderFormatted(t, renderer);
+
+  // Prose, not Out(): in --format json these sentences go to stderr,
+  // so the mismatch warning cannot trail the JSON and break `jq`.
+  auto& out = Prose(renderer);
+  if (j.value("fd_running", false) &&
+      j.value("fd_git_sha", "") != cli_sha) {
+    out << "the CLI and the daemon are different builds — an "
+           "install stopped part-way\n";
+  }
+  if (cli_sha.find("-dirty") != std::string::npos) {
+    // Not a warning about hygiene. A dirty build is not the commit
+    // it names, so the sha cannot be used to look up what is in it.
+    out << "built from an uncommitted tree: this is not exactly any "
+           "commit\n";
+  }
+}
+
+/// What the last boot-restore did.
+auto RenderShowBoot(const Response& response, Renderer& renderer)
+    -> void {
+  const auto j = ParseData(response);
+  auto& out = renderer.Out();
+  if (!j.is_object()) return;
+
+  auto flag = [&](const char* k) {
+    return j.value(k, std::string{}) == "true";
+  };
+  if (!flag("have_report")) {
+    // Not the same as a healthy boot. It means the boot apply has
+    // never run on this box.
+    out << "no boot report — the boot-restore has never run here\n";
+    return;
+  }
+
+  if (flag("stale")) {
+    // The load-bearing case. A boot where the unit never ran leaves
+    // the previous boot's report in place, and it would otherwise
+    // read as a clean boot.
+    out << "this report is from an EARLIER boot — the boot-restore "
+           "did not run on this one\n";
+  }
+
+  Table t;
+  AddColumn(t, "FIELD", Align::Left, Priority::High);
+  AddColumn(t, "VALUE", Align::Left, Priority::High);
+  const bool ok = flag("ok");
+  AddRow(t, {Cell{"outcome"},
+             ok ? Cell{"every step succeeded", Semantic::Good}
+                : Cell{"a step FAILED", Semantic::Warn}});
+  AddRow(t, {Cell{"at"}, Cell{j.value("at", "")}});
+  AddRow(t, {Cell{"revision applied"}, Cell{j.value("revision", "")}});
+  AddRow(t, {Cell{"paths"}, Cell{j.value("paths", "")}});
+  AddRow(t, {Cell{"took"},
+             Cell{j.value("duration_ms", "") + " ms"}});
+  if (flag("seeded_factory")) {
+    AddRow(t, {Cell{"first boot"},
+               Cell{"seeded the factory configuration"}});
+  }
+  if (flag("reverted_pending")) {
+    AddRow(t, {Cell{"confirm window"},
+               Cell{"an unconfirmed commit was reverted",
+                    Semantic::Warn}});
+  }
+  const auto conflicts = j.value("reconcile_conflicts", "0");
+  AddRow(t, {Cell{"box disagreed on"},
+             conflicts == "0"
+                 ? Cell{"nothing"}
+                 : Cell{conflicts + " path(s)", Semantic::Warn}});
+  RenderFormatted(t, renderer);
+
+  if (conflicts != "0") {
+    // The out-of-band-change signal, and the one line here worth
+    // acting on: reality did not accept, or has already drifted
+    // from, what was committed.
+    out << "a nonzero disagreement means the box did not accept, or "
+           "has already drifted from, the committed configuration\n";
+  }
+}
+
+/// The backup document itself, on stdout and nothing else.
+auto RenderSaveConfig(const Response& response, Renderer& renderer)
+    -> void {
+  const auto j = ParseData(response);
+  if (!j.is_object()) return;
+  auto& out = renderer.Out();
+  // No banner, no table, no summary line. This output is redirected
+  // into a file, and anything decorative here ends up inside the
+  // backup.
+  out << j.value("document", "");
+}
+
+/// What restoring this backup would mean on this box.
+auto RenderLoadConfig(const Response& response, Renderer& renderer)
+    -> void {
+  const auto j = ParseData(response);
+  auto& out = renderer.Out();
+  if (!j.is_object()) return;
+
+  out << std::format(
+      "backup of '{}' taken {} (f {})\n",
+      j.value("from_hostname", "an unnamed box"),
+      j.value("taken_at", "at an unknown time"),
+      j.value("from_version", "unknown"));
+
+  if (!j.value("hardware_checked", true)) {
+    out << "\nthe ports on this box could not be read, so the "
+           "interface pins in this backup have NOT been checked "
+           "against it\n";
+  }
+  const auto missing = j.value("missing_pins", json::array());
+  if (!missing.empty()) {
+    out << "\nthis configuration was taken from other hardware:\n";
+    for (const auto& p : j.value("interfaces", json::array())) {
+      const auto presence = p.value("presence", "");
+      if (presence == "present") continue;
+      out << std::format("  {:<12} {:<20} {}\n",
+                         p.value("interface", ""),
+                         p.value("identity", ""),
+                         p.value("detail", presence));
+    }
+  }
+
+  RenderDiagnostics(j, renderer);
+
+  if (j.value("written", false)) {
+    if (j.value("forced", false)) {
+      out << "\nwritten anyway (forced). Fix the interface pins "
+             "before `apply system`, or the box comes up with no "
+             "interfaces\n";
+    } else {
+      out << "\nwritten\n";
+    }
+    out << "  `apply system` and `reload firewall` make it live\n";
+  } else {
+    out << "\nnothing was written. Re-pin the interfaces to this "
+           "box's hardware, or `load config <file> force` to write "
+           "it as-is and fix the pins afterwards\n";
+  }
+}
+
 auto RenderDiagnostics(const json& j, Renderer& renderer) -> bool {
   auto diags = j.value("diagnostics", json::array());
   if (diags.empty()) return false;
@@ -1644,6 +2255,26 @@ auto RenderDiagnostics(const json& j, Renderer& renderer) -> bool {
     out << d.value("text", "") << "\n";
   }
   return true;
+}
+
+/// Who owns the box's addressing, in two sentences: what the host
+/// owns and what f owns. Printed by both `show system` and `apply
+/// system`, because the operator who most needs it is the one who
+/// installed a package on a server that already had a network and is
+/// now reading what f did to it.
+auto RenderAddressing(const json& j, Renderer& renderer) -> void {
+  auto a = j.value("addressing", json::object());
+  if (a.empty()) return;
+  auto& out = renderer.Out();
+  auto mode = a.value("mode", "f");
+  out << "addressing: " << mode;
+  if (!a.value("stated", false)) {
+    out << " (not stated in system.yaml, so f owns it by default)";
+  }
+  out << "\n";
+  auto host = a.value("host_owns", "");
+  if (!host.empty()) out << "  " << host << ".\n";
+  out << "  " << a.value("f_owns", "") << ".\n";
 }
 
 auto RenderShowSystem(const Response& resp, Renderer& renderer)
@@ -1660,7 +2291,24 @@ auto RenderShowSystem(const Response& resp, Renderer& renderer)
         << "s left on revision "
         << confirm.value("commit", "?")
         << ". Run `confirm system` to keep this configuration, or "
-           "wait and the previous one is restored.\n\n";
+           "wait and the previous one is restored.\n";
+    // What is watching it, and what it last saw. The countdown alone
+    // does not tell an operator whether to intervene: "the counter has
+    // not moved" and "the unit failed" call for opposite actions with
+    // the same number of seconds left.
+    auto check = confirm.value("check", "");
+    if (!check.empty()) {
+      out << "  check: " << check << " — last verdict "
+          << confirm.value("check_state", "not_run") << " after "
+          << confirm.value("check_runs", "0") << " run(s)\n";
+      auto detail = confirm.value("check_detail", "");
+      if (!detail.empty()) out << "  " << detail << "\n";
+      if (confirm.value("check_state", "") == "abandoned") {
+        out << "  NOTHING IS CHECKING THIS WINDOW — confirm it "
+               "yourself or let it roll back.\n";
+      }
+    }
+    out << "\n";
   }
 
   Table zt;
@@ -1684,6 +2332,8 @@ auto RenderShowSystem(const Response& resp, Renderer& renderer)
   }
   RenderFormatted(zt, renderer);
   out << "\n";
+  RenderAddressing(j, renderer);
+  out << "\n";
 
   Table it;
   AddColumn(it, "INTERFACE", Align::Left, Priority::High);
@@ -1695,6 +2345,17 @@ auto RenderShowSystem(const Response& resp, Renderer& renderer)
     auto match = i.value("match", "");
     auto mode = i.value("mode", "none");
     auto addr = mode == "static" ? i.value("address", "") : mode;
+    const bool external = i.value("addressing", "f") == "external";
+    // Not "none": an external port almost always HAS an address, it
+    // is just not ours, and "none" would read as a port f stripped.
+    if (external) addr = "(external)";
+    // A dual-stack port is the normal case, and `set address` writes
+    // either family, so a column that shows only the v4 one lets an
+    // operator set a v6 address and never see it again.
+    const auto v6 = i.value("address6", std::string{});
+    if (!v6.empty()) {
+      addr = addr.empty() || addr == "none" ? v6 : addr + " " + v6;
+    }
     // PRESENT answers "is the port in the PINNED TO column here",
     // which is the only question the column can honestly ask. It used
     // to compare names, and so read `no` for a port that was present,
@@ -1711,8 +2372,11 @@ auto RenderShowSystem(const Response& resp, Renderer& renderer)
                                           : Semantic::Warn;
     AddRow(it, {
         Cell{i.value("name", ""), Semantic::Emphasis},
-        Cell{match.empty() ? "(unpinned)" : match,
-             match.empty() ? Semantic::Bad : Semantic::Dim},
+        Cell{match.empty() ? (external ? "(host's name)"
+                                       : "(unpinned)")
+                           : match,
+             match.empty() && !external ? Semantic::Bad
+                                        : Semantic::Dim},
         Cell{addr, mode == "dhcp" ? Semantic::Warn
                                   : Semantic::Default},
         Cell{i.value("zone", "").empty() ? "(none)"
@@ -1813,6 +2477,20 @@ auto RenderShowServices(const Response& resp, Renderer& renderer)
     });
   }
   RenderFormatted(t, renderer);
+  // Zones whose DHCP advertises something other than this box. Shown
+  // only when set: a line on every zone saying "this box" would bury
+  // the one that differs, and that one is the whole point.
+  for (const auto& d : j.value("dhcp_dns", json::array())) {
+    std::string list;
+    for (const auto& srv : d.value("servers", json::array())) {
+      if (!list.empty()) list += ", ";
+      list += srv.get<std::string>();
+    }
+    Prose(renderer) << "  dhcp on " << d.value("zone", "")
+                    << " advertises " << list
+                    << " as the resolver(s)\n";
+  }
+
 
   auto& out = renderer.Out();
   for (const auto& s : j.value("services", json::array())) {
@@ -1990,6 +2668,23 @@ auto RenderShowTime(const Response& resp, Renderer& renderer)
              Cell{FormatDuration(j.value("uptime_seconds", 0LL))}});
   auto ref = j.value("reference", "");
   if (!ref.empty()) AddRow(t, {Cell{"reference"}, Cell{ref}});
+  // Configured, not achieved. `reference` above is who the clock is
+  // actually following; this is who it was told to follow, and when
+  // the two disagree that gap is the whole answer.
+  std::string sources;
+  for (const auto& u : j.value("upstreams", json::array())) {
+    if (!sources.empty()) sources += ", ";
+    sources += u.get<std::string>();
+  }
+  AddRow(t, {Cell{"configured source"},
+             sources.empty()
+                 ? Cell{"none — this box learns the time from nowhere",
+                        Semantic::Warn}
+                 : Cell{sources}});
+  const auto tz = j.value("timezone", std::string{});
+  AddRow(t, {Cell{"timezone"},
+             tz.empty() ? Cell{"(the image's own)", Semantic::Dim}
+                        : Cell{tz}});
   RenderFormatted(t, renderer);
 
   auto detail = j.value("detail", "");
@@ -2157,6 +2852,7 @@ auto RenderApplySystem(const Response& resp, Renderer& renderer)
     out << "applied via f-confd, revision "
         << j.value("commit_id", "?") << "\n";
   }
+  RenderAddressing(j, renderer);
   for (const auto& p : j.value("written", json::array())) {
     out << "wrote " << p.get<std::string>() << "\n";
   }
@@ -2179,16 +2875,56 @@ auto RenderApplySystem(const Response& resp, Renderer& renderer)
   // The countdown is the only thing standing between the operator and
   // a box they cannot reach, so it goes first and it is loud.
   if (j.value("confirm_required", false)) {
-    out << "\nCONFIRM WITHIN "
-        << j.value("confirm_within_s", "?")
-        << "s — run `confirm system`, or the previous "
-           "configuration is restored automatically.\n";
+    auto check = j.value("check", "");
+    if (check.empty()) {
+      out << "\nCONFIRM WITHIN "
+          << j.value("confirm_within_s", "?")
+          << "s — run `confirm system`, or the previous "
+             "configuration is restored automatically.\n";
+    } else {
+      // The check does not replace the operator, it joins them. Both
+      // ways out of the window are named here, because an operator who
+      // can see the check is asking the wrong question needs to know
+      // they can still answer it themselves.
+      out << "\nWATCHING `" << check << "` FOR "
+          << j.value("confirm_within_s", "?")
+          << "s — only a healthy verdict keeps this configuration. "
+             "Anything else, including a check that cannot run, "
+             "restores the previous one.\n"
+          << "`show system` reports what the check last saw; "
+             "`confirm system` keeps this configuration now, "
+             "`rollback system` abandons it now.\n";
+      auto per_run = j.value("check_timeout_s", "");
+      if (!per_run.empty()) {
+        out << "each run of the check is killed after " << per_run
+            << "s"
+            << (j.value("check_repeats", "") == "yes"
+                    ? ", and it is re-read until the window closes"
+                    : ", and it is run once")
+            << "\n";
+      }
+    }
   }
   auto note = j.value("note", "");
   if (!note.empty()) out << note << "\n";
   auto dhcp_on = JoinStrings(j.value("dhcp_on", json::array()));
   if (!dhcp_on.empty()) {
+    // NOTE: this list is derived from the model that generated the
+    // config, so it agrees with the config by construction and is
+    // evidence about nothing — it shares a form of words with
+    // `show services`' ANSWERS ON, which is read from the kernel and
+    // is the column entitled to it. Left as it is here because the
+    // same string is pinned in `f-sysconf apply` and in
+    // `tests/system/test_dhcp_zone_containment.py`; renaming it is
+    // its own change, not a side effect of this one.
     out << "dhcp answers on: " << dhcp_on << "\n";
+  }
+  // What the units the model implies are doing NOW, read back out of
+  // systemd after the apply acted on them. `applied` above is a claim
+  // about files; this is the one about service.
+  for (const auto& s : j.value("services", json::array())) {
+    if (s.value("quiet", false)) continue;
+    out << s.value("summary", "") << "\n";
   }
   // Last, and loudest: "applied" is a claim about files. If the ports
   // this configuration names do not exist yet, the box is not running
@@ -2628,6 +3364,9 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeShowDevice(),
         MakeSetReservation(),
         MakeNoReservation(),
+        MakeSetUiUser(),
+        MakeNoUiUser(),
+        MakeShowUiUsers(),
         Show("system", "show_system",
              "Interfaces, zones and where services will answer"),
         Show("services", "show_services",
@@ -2647,10 +3386,14 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeCheckSystem(),
         MakeApplySystem(),
         MakeApplySystemConfirmed(),
+        MakeApplySystemAuto(),
         MakeConfirmSystem(),
         MakeRollbackSystem(),
         MakeShowLog(),
         MakeConfigure(),
+        MakeConfigureForce(),
+        MakeShowConfigureLock(),
+        MakeClearConfigureLock(),
         MakeCommit(),
         MakeRollbackCandidate(),
         MakeShowDiff(),
@@ -2676,10 +3419,32 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeNoDhcp(),
         MakeSetDns(),
         MakeNoDns(),
+        MakeSetDhcpDns(),
+        MakeSetLogLevel(),
+        MakeSetAutoreload(),
+        MakeSetConntrack(),
+        MakeNoAutoreload(),
+        MakeSetHostname(),
+        MakeSetTimezone(),
+        MakeNoHostname(),
+        MakeNoTimezone(),
+        MakeSetNtp(),
+        MakeSetRoute(),
+        MakeSetVlan(),
+        MakeSetLogRemote(),
+        MakeNoLogRemote(),
+        MakeNoRoute(),
+        MakeShowRoutes(),
+        MakeShowVersion(),
+        MakeShowBoot(),
+        MakeSaveConfig(),
+        MakeLoadConfig(),
+        MakeNoNtp(),
         MakeSetMtu(),
         MakeSetLink(),
         MakeNoAddress(),
         MakeReload(),
+        MakeConfirmFirewall(),
     };
   }
 
@@ -2712,6 +3477,9 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "set_reservation" ||
                wc == "no_reservation") {
       RenderReservation(response, renderer);
+    } else if (wc == "ui_user_set" || wc == "ui_user_delete" ||
+               wc == "show_ui_users") {
+      RenderUiUsers(response, renderer);
     } else if (wc == "show_log") {
       RenderShowLog(response, renderer);
     } else if (wc == "show_system") {
@@ -2729,7 +3497,8 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "check_system") {
       RenderCheckSystem(response, renderer);
     } else if (wc == "apply_system" ||
-               wc == "apply_system_confirmed") {
+               wc == "apply_system_confirmed" ||
+               wc == "apply_system_auto") {
       RenderApplySystem(response, renderer);
     } else if (wc == "confirm_system") {
       RenderConfirmSystem(response, renderer);
@@ -2756,14 +3525,116 @@ class FwAdapter final : public cli::ProductAdapter {
                wc == "dns_set" || wc == "dns_delete" ||
                wc == "rollback_system") {
       RenderIfaceConfig(response, renderer);
+    } else if (wc == "autoreload_set" || wc == "autoreload_off" ||
+               wc == "log_level_set" || wc == "conntrack_set") {
+      RenderDaemonSetting(response, renderer);
+    } else if (wc == "save_config") {
+      RenderSaveConfig(response, renderer);
+    } else if (wc == "load_config") {
+      RenderLoadConfig(response, renderer);
+    } else if (wc == "show_boot") {
+      RenderShowBoot(response, renderer);
+    } else if (wc == "show_version") {
+      RenderShowVersion(response, renderer);
+    } else if (wc == "show_routes") {
+      RenderShowRoutes(response, renderer);
+    } else if (wc == "reload_firewall" ||
+               wc == "confirm_firewall") {
+      RenderPolicyReload(response, renderer);
+    } else if (wc == "log_remote_set" ||
+               wc == "log_remote_delete") {
+      RenderLogRemote(response, renderer);
+    } else if (wc == "vlan_set") {
+      RenderIfaceConfig(response, renderer);
+    } else if (wc == "route_set" || wc == "route_delete") {
+      RenderRouteEdit(response, renderer);
     } else if (wc == "show_commits") {
       RenderShowCommits(response, renderer);
-    } else if (wc == "configure" || wc == "commit" ||
+    } else if (wc == "configure" || wc == "configure_force") {
+      RenderConfigure(response, renderer);
+    } else if (wc == "show_configure_lock" ||
+               wc == "clear_configure_lock") {
+      RenderConfigureLock(response, renderer);
+    } else if (wc == "commit" ||
                wc == "rollback" || wc == "show_config" ||
                wc == "show_diff" ||
                wc == "reload_firewall") {
       RenderSimpleOk(response, renderer);
+    } else {
+      // No renderer claimed this verb. A system-config edit refused
+      // by validation comes back as an OK response carrying
+      // `ok: false` and the diagnostics -- so `set hostname
+      // not.a.label` printed NOTHING, counted as a success, and left
+      // an unchanged file with no reason given.
+      //
+      // A fallback and not a pre-empt: verbs that DO have a renderer
+      // show the diagnostics themselves and then add what only they
+      // know, and `apply system` losing its "refused — nothing was
+      // changed" line to a well-meaning early return is the shape of
+      // mistake this whole audit keeps finding.
+      const auto body = ParseData(response);
+      if (body.is_object()) RenderDiagnostics(body, renderer);
     }
+  }
+
+  /// Which verbs the history explorer may use to reach this box's
+  /// revision records.
+  ///
+  /// All three differ from the framework's, and one of them does not
+  /// exist. `einheit-f` registers the config globals with
+  /// `config_verbs = false` — its `configure`/`commit`/`rollback` are
+  /// the POLICY candidate, and the system configuration is
+  /// `apply system` — so `show commit <id>` and `rollback to <id>`
+  /// are verbs this daemon has never heard of. Declaring that here is
+  /// what makes the browser say "this product exposes no per-commit
+  /// diff verb" instead of rendering an `unknown command` where a
+  /// diff belongs.
+  ///
+  /// The listing is f-confd's, relayed through this adapter's own
+  /// JSON, so the reader for that document is supplied here beside
+  /// the shape it reads. The ORDER is left exactly as f-confd sent
+  /// it: it is the answer to "which revision came before this one",
+  /// and re-sorting it would substitute our ordering for the one
+  /// process that owns it.
+  auto GetCommitSurface() const
+      -> cli::explorer::CommitSurface override {
+    cli::explorer::CommitSurface s;
+    s.list_path = "show commits";
+    s.list_wire = "show_commits";
+    s.diff_path.clear();
+    s.diff_wire.clear();
+    s.rollback_path = "rollback system";
+    s.rollback_wire = "rollback_system";
+    s.parse_list =
+        [](std::string_view body)
+        -> std::vector<cli::explorer::CommitSummary> {
+      std::vector<cli::explorer::CommitSummary> out;
+      json doc;
+      try {
+        doc = json::parse(body);
+      } catch (const std::exception&) {
+        return out;
+      }
+      if (!doc.is_object() || !doc.contains("commits")) return out;
+      const auto& list = doc["commits"];
+      if (!list.is_array()) return out;
+      for (const auto& c : list) {
+        cli::explorer::CommitSummary summary;
+        try {
+          summary.id = static_cast<std::uint64_t>(
+              std::stoull(c.value("id", std::string())));
+        } catch (const std::exception&) {
+          // A revision whose id will not parse is one the browser
+          // must not offer to roll back past. Skipped, not guessed.
+          continue;
+        }
+        summary.author = c.value("by", std::string());
+        summary.timestamp = c.value("at", std::string());
+        out.push_back(std::move(summary));
+      }
+      return out;
+    };
+    return s;
   }
 
   /// Which topics `watch <cmd>` should subscribe to.
@@ -2883,6 +3754,50 @@ class FwAdapter final : public cli::ProductAdapter {
     return c;
   }
 
+  // The web UI's accounts. Admin only: an account is a way into the
+  // box, and the file is root's to write anyway.
+  static auto MakeSetUiUser() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set ui user";
+    c.wire_command = "ui_user_set";
+    c.help = "Create a web UI account, or reset its password and role. "
+             "The password is asked for (twice, unechoed), or read from "
+             "stdin when that is not a terminal. The UI has no default "
+             "account and serves nothing until one exists.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {
+        {.name = "name", .help = "Login name, e.g. alice",
+         .required = true},
+        {.name = "role",
+         .help = "role admin|operator|viewer: the CLI's roles. viewer "
+                 "sees the read-only pages",
+         .required = true},
+    };
+    // `role` may be written before the role, so a third word is fine.
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeNoUiUser() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no ui user";
+    c.wire_command = "ui_user_delete";
+    c.help = "Remove a web UI account. Its open sessions end at their "
+             "next request.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{.name = "name", .help = "Login name", .required = true}};
+    return c;
+  }
+
+  static auto MakeShowUiUsers() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show ui users";
+    c.wire_command = "show_ui_users";
+    c.help = "The web UI's accounts and their roles";
+    c.role = RoleGate::AdminOnly;
+    return c;
+  }
+
   static auto MakeSetReservation() -> CommandSpec {
     CommandSpec c;
     c.path = "set reservation";
@@ -2949,6 +3864,11 @@ class FwAdapter final : public cli::ProductAdapter {
     c.help = "Generate, validate and install the daemon configs "
              "from the system configuration";
     c.role = RoleGate::AdminOnly;
+    // f-confd records the revision and this reply relays its id.
+    // Saying so here is what puts the revision beside the command in
+    // `history` — the CLI reads the id out of THIS reply rather than
+    // counting revisions and pairing them with commands by order.
+    c.produces_commit = true;
     // Deliberately NOT requires_session. The candidate this command
     // needs is f-confd's, which it opens itself; the CLI-side gate
     // added nothing but a `configure` to type first — and one-shot
@@ -2968,6 +3888,7 @@ class FwAdapter final : public cli::ProductAdapter {
     CommandSpec c;
     c.path = "apply system confirmed";
     c.wire_command = "apply_system_confirmed";
+    c.produces_commit = true;
     c.help = "Apply the system configuration and roll it back "
              "automatically unless `confirm system` is run within "
              "the window. Use this for any change that could cut "
@@ -2991,10 +3912,57 @@ class FwAdapter final : public cli::ProductAdapter {
     return c;
   }
 
+  /// The same window as `apply system confirmed`, with a second source
+  /// of confirmation: the box.
+  ///
+  /// The operator's confirm is a message from a management path the
+  /// very change under test may have just broken. `apply system auto`
+  /// adds a check that runs on the box, sees what the box sees, and
+  /// closes the window when — and only when — it says the box is
+  /// healthy. Everything else leaves the deadline exactly where
+  /// `apply system confirmed` would have left it.
+  static auto MakeApplySystemAuto() -> CommandSpec {
+    CommandSpec c;
+    c.path = "apply system auto";
+    c.wire_command = "apply_system_auto";
+    c.produces_commit = true;
+    c.help = "Apply the system configuration and let a health check "
+             "on this box confirm it. Only a healthy verdict keeps "
+             "the change; a check that fails, hangs, crashes or "
+             "cannot be run leaves the automatic rollback to happen, "
+             "which is the safe direction when a change may have cut "
+             "your own access. `confirm system` still confirms early "
+             "and `rollback system` still aborts now.";
+    c.role = RoleGate::AdminOnly;
+    // The check is a phrase of its own, and its length belongs to the
+    // check grammar rather than to this tree.
+    c.variadic = true;
+    // See MakeApplySystem: no CLI-side session gate, so this works
+    // from a single SSH command line — the context it exists for.
+    c.args = {
+        {
+            .name = "minutes",
+            .help = "How long the check has to say the box is healthy",
+            .required = true,
+        },
+        {
+            .name = "check",
+            .help = "service <unit> active | link <interface> up | "
+                    "ping <address> | counter <name> increasing | "
+                    "script <path>",
+            .required = true,
+        },
+    };
+    return c;
+  }
+
   static auto MakeRollbackSystem() -> CommandSpec {
     CommandSpec c;
     c.path = "rollback system";
     c.wire_command = "rollback_system";
+    // A rollback re-applies as a NEW revision, so the entry carries
+    // the id of the revision it created, not the one it restored.
+    c.produces_commit = true;
     c.help = "Restore a system-configuration revision f-confd "
              "recorded — the previous one, or the id from `show "
              "commits`. This is the way back from a `set` verb, "
@@ -3052,6 +4020,44 @@ class FwAdapter final : public cli::ProductAdapter {
              "`commit`. This is the firewall policy — the system "
              "configuration is `apply system`.";
     c.role = RoleGate::AdminOnly;
+    return c;
+  }
+
+  static auto MakeConfigureForce() -> CommandSpec {
+    CommandSpec c;
+    c.path = "configure force";
+    c.wire_command = "configure_force";
+    c.help = "Take configure mode from whoever holds it. Their "
+             "session can no longer commit or roll back, and the "
+             "policy as their `configure` found it is stashed — a "
+             "takeover never silently discards the way back.";
+    c.role = RoleGate::AdminOnly;
+    return c;
+  }
+
+  static auto MakeShowConfigureLock() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show configure lock";
+    c.wire_command = "show_configure_lock";
+    c.help = "Who holds configure mode, since when, whether their "
+             "session is still running, and whether an editor is "
+             "open in it";
+    return c;
+  }
+
+  static auto MakeClearConfigureLock() -> CommandSpec {
+    CommandSpec c;
+    c.path = "clear configure lock";
+    c.wire_command = "clear_configure_lock";
+    c.help = "Free configure mode without taking it — the verb for a "
+             "session whose SSH connection dropped. A holder that is "
+             "demonstrably still running needs the word `force`.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{
+        .name = "force",
+        .help = "Release even a holder that is still running",
+        .required = false,
+    }};
     return c;
   }
 
@@ -3424,6 +4430,351 @@ class FwAdapter final : public cli::ProductAdapter {
     return c;
   }
 
+  static auto MakeSetLogLevel() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set log level";
+    c.wire_command = "log_level_set";
+    c.help = "How much the daemon logs. Takes effect at once and "
+             "survives a restart — the reason to raise it is usually "
+             "that something killed the box, and a level that "
+             "reverted on reboot would be off again when it "
+             "happened next.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{.name = "level",
+               .help = "trace, debug, info, warn or error",
+               .required = true}};
+    return c;
+  }
+
+  static auto MakeSetAutoreload() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set autoreload";
+    c.wire_command = "autoreload_set";
+    c.help = "Whether the box recompiles and hot-swaps the policy "
+             "when its source file changes on disk. With it on, an "
+             "edit is live within the poll interval and nobody runs "
+             "`commit`; with it off, `reload firewall` is the only "
+             "way in. Named autoreload, not watch, because `watch` "
+             "is already the command that repeats a show.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {
+        {.name = "state",
+         .help = "on, off, or interval",
+         .required = true},
+        {.name = "seconds",
+         .help = "poll interval, 1-3600, only with `interval`",
+         .required = false},
+    };
+    return c;
+  }
+
+  static auto MakeNoAutoreload() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no autoreload";
+    c.wire_command = "autoreload_off";
+    c.help = "Turn off source-file autoreload. Same as "
+             "`set autoreload off`, and here because every `set` on "
+             "this box has a `no`.";
+    c.role = RoleGate::AdminOnly;
+    return c;
+  }
+
+  static auto MakeSetLogRemote() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set log remote";
+    c.wire_command = "log_remote_set";
+    c.help = "Copy this box's log to a collector. Everything the "
+             "box logs is forwarded, not only firewall lines — the "
+             "kernel oops and the disk error that explain an outage "
+             "are exactly what would otherwise stay on the box that "
+             "had it.\n\n"
+             "UDP by default because every collector accepts it; "
+             "`protocol tcp` where losing lines silently is not "
+             "acceptable.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "host",
+         .help = "address of the collector",
+         .required = true},
+        {.name = "spec",
+         .help = "[port <n>] [protocol udp|tcp]",
+         .required = false},
+    };
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeNoLogRemote() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no log remote";
+    c.wire_command = "log_remote_delete";
+    c.help = "Stop copying the log to a collector.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {{.name = "host",
+               .help = "the collector to stop sending to",
+               .required = true}};
+    return c;
+  }
+
+  static auto MakeSetVlan() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set vlan";
+    c.wire_command = "vlan_set";
+    c.help = "Declare an 802.1Q subinterface on a trunk port, so the "
+             "box can address a VLAN and bind DHCP or DNS to it. "
+             "Address it afterwards with `set address` as normal.\n\n"
+             "It is NOT where the firewall filters: native XDP runs "
+             "on the physical port before the kernel strips the tag, "
+             "so a policy attached to a subinterface sees nothing. "
+             "Put the parent in the policy's zone and match "
+             "`pkt.vlan_id`.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "name",
+         .help = "name for the subinterface, e.g. plant100",
+         .required = true},
+        {.name = "spec",
+         .help = "parent <interface> id <1-4094>",
+         .required = true},
+    };
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeSetRoute() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set route";
+    c.wire_command = "route_set";
+    c.help = "A static route: which next hop reaches a prefix. The "
+             "box had only a per-interface default gateway before, "
+             "so any site with a second network behind a router "
+             "could not be described at all. The interface is "
+             "derived from whichever port's own subnet holds the "
+             "next hop; name it when that cannot work, which is any "
+             "DHCP port and every IPv6 route.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "prefix",
+         .help = "destination in CIDR form, e.g. 10.8.0.0/16",
+         .required = true},
+        {.name = "spec",
+         .help = "via <address> [interface <name>] [metric <n>]",
+         .required = true},
+    };
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeNoRoute() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no route";
+    c.wire_command = "route_delete";
+    c.help = "Remove a static route by its destination prefix.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {{.name = "prefix",
+               .help = "destination of the route to remove",
+               .required = true}};
+    return c;
+  }
+
+  static auto MakeSaveConfig() -> CommandSpec {
+    CommandSpec c;
+    c.path = "save config";
+    c.wire_command = "save_config";
+    c.help = "Write this box's whole configuration — system, policy "
+             "and daemon settings — as one document on stdout.\n\n"
+             "stdout on purpose: a backup that has not left the box "
+             "is not a backup. The ordinary use is\n"
+             "  ssh <box> f save config > box.backup\n"
+             "Restore it on another box with `load config`.";
+    c.role = RoleGate::OperatorOrAdmin;
+    return c;
+  }
+
+  static auto MakeLoadConfig() -> CommandSpec {
+    CommandSpec c;
+    c.path = "load config";
+    c.wire_command = "load_config";
+    c.help = "Restore a configuration saved with `save config`.\n\n"
+             "Checks it against the hardware in front of it before "
+             "writing anything. Interfaces are pinned to MAC "
+             "addresses, so a configuration from a box that died "
+             "names ports the replacement does not have — and that "
+             "would come up with no interfaces and a policy attached "
+             "to nothing. Add `force` to write it anyway, which is "
+             "what you want when you intend to fix the pins after.\n\n"
+             "Writes the files and stops. `apply system` and "
+             "`reload firewall` make them live, and those are where "
+             "the confirm timers are.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {
+        {.name = "file",
+         .help = "the backup to restore",
+         .required = true},
+        {.name = "force",
+         .help = "write it even though the hardware does not match",
+         .required = false},
+    };
+    return c;
+  }
+
+  static auto MakeShowBoot() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show boot";
+    c.wire_command = "show_boot";
+    c.help = "What the last boot did: which revision was applied, "
+             "whether every step worked, and whether the box "
+             "disagreed with the configuration once it was on.\n\n"
+             "Also says when the report belongs to an EARLIER boot, "
+             "which is how a boot-restore that never ran shows up — "
+             "otherwise it reads as a healthy boot, because the "
+             "previous one's report is still sitting there.";
+    c.role = RoleGate::AnyAuthenticated;
+    return c;
+  }
+
+  static auto MakeShowVersion() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show version";
+    c.wire_command = "show_version";
+    c.help = "What software this box is running — both this CLI and "
+             "the daemon it is talking to. They can differ: an "
+             "interrupted install leaves some components replaced "
+             "and some not, and a CLI talking to a daemon from "
+             "another build is the state that produces symptoms "
+             "nobody can reproduce.";
+    c.role = RoleGate::AnyAuthenticated;
+    return c;
+  }
+
+  static auto MakeShowRoutes() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show routes";
+    c.wire_command = "show_routes";
+    c.help = "Where traffic goes: the static routes and the "
+             "per-interface default gateways, which are routes too.";
+    c.role = RoleGate::AnyAuthenticated;
+    return c;
+  }
+
+  static auto MakeSetConntrack() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set conntrack";
+    c.wire_command = "conntrack_set";
+    c.help = "How long an idle flow stays tracked, and how often the "
+             "daemon sweeps expired ones. Lower the timeout when the "
+             "table is at its cap — that is the state where replies "
+             "to flows this box originated start reading NEW and "
+             "getting dropped, and it is what the `egress:` error "
+             "tells you to do.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {
+        {.name = "field",
+         .help = "timeout or gc-interval",
+         .required = true},
+        {.name = "seconds",
+         .help = "1 to 86400",
+         .required = true},
+    };
+    return c;
+  }
+
+  static auto MakeSetDhcpDns() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set dhcp dns";
+    c.wire_command = "dhcp_dns_set";
+    c.help = "Resolvers the DHCP server advertises to clients. With "
+             "none named, clients are pointed at this box's own "
+             "address on the zone — what you want when it also "
+             "forwards DNS.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "zone", .help = "Zone whose DHCP server",
+         .required = true},
+        {.name = "server",
+         .help = "Resolvers to advertise, e.g. 9.9.9.9 1.1.1.1",
+         .required = false},
+    };
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeSetHostname() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set hostname";
+    c.wire_command = "hostname_set";
+    c.help = "Name this box. A bare host label, not a dotted name — "
+             "the domain half belongs in DNS.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{.name = "name",
+               .help = "Host label, e.g. f-plant-1",
+               .required = true}};
+    return c;
+  }
+
+  static auto MakeNoHostname() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no hostname";
+    c.wire_command = "hostname_clear";
+    c.help = "Stop managing the name. The box keeps the one it has; "
+             "the configuration stops governing it.";
+    c.role = RoleGate::AdminOnly;
+    return c;
+  }
+
+  static auto MakeNoTimezone() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no timezone";
+    c.wire_command = "timezone_clear";
+    c.help = "Stop managing the timezone. The box keeps the one it "
+             "has; the configuration stops governing it.";
+    c.role = RoleGate::AdminOnly;
+    return c;
+  }
+
+  static auto MakeSetTimezone() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set timezone";
+    c.wire_command = "timezone_set";
+    c.help = "The zone this box reports its timestamps in. An IANA "
+             "name like Europe/Berlin, or UTC.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{.name = "zone",
+               .help = "IANA zone, e.g. Europe/Berlin",
+               .required = true}};
+    return c;
+  }
+
+  static auto MakeSetNtp() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set ntp";
+    c.wire_command = "ntp_set";
+    c.help = "Where this box learns the time. With no upstream named "
+             "it learns it from nowhere, which `show time` reports as "
+             "untrusted rather than showing a clock that merely looks "
+             "plausible.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "zone", .help = "Zone the service belongs to",
+         .required = true},
+        {.name = "upstream",
+         .help = "Time sources, e.g. 0.pool.ntp.org 1.pool.ntp.org",
+         .required = false},
+    };
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeNoNtp() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no ntp";
+    c.wire_command = "ntp_delete";
+    c.help = "Stop learning and serving time on a zone";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {{.name = "zone", .help = "Zone", .required = true}};
+    return c;
+  }
+
   static auto MakeNoDns() -> CommandSpec {
     CommandSpec c;
     c.path = "no dns";
@@ -3484,7 +4835,32 @@ class FwAdapter final : public cli::ProductAdapter {
     CommandSpec c;
     c.path = "reload firewall";
     c.wire_command = "reload_firewall";
-    c.help = "Force recompile and hot-reload";
+    c.help = "Recompile the policy source and hot-swap it.\n\n"
+             "`reload firewall confirmed <minutes>` arms a revert "
+             "timer: the new policy goes live, and unless "
+             "`confirm firewall` arrives inside the window the box "
+             "puts the previous one back. Use it for any change you "
+             "are making over the network — a policy that loads "
+             "cleanly and drops your own traffic looks, from inside "
+             "the box, exactly like one that worked.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "confirmed",
+         .help = "the literal word `confirmed`",
+         .required = false},
+        {.name = "minutes",
+         .help = "revert window, 1 to 1440",
+         .required = false},
+    };
+    return c;
+  }
+
+  static auto MakeConfirmFirewall() -> CommandSpec {
+    CommandSpec c;
+    c.path = "confirm firewall";
+    c.wire_command = "confirm_firewall";
+    c.help = "Keep the policy from the last `reload firewall "
+             "confirmed` and disarm its revert timer.";
     c.role = RoleGate::OperatorOrAdmin;
     return c;
   }

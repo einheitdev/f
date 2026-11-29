@@ -1,0 +1,63 @@
+name: ci
+
+# Every step that decides whether a commit is good is in ci/build.py,
+# which runs the same way on a workstation. This file installs the
+# build dependencies and calls it.
+#
+# The build job runs in Debian 13, the distribution the .deb targets,
+# from a checkout with no ../cli or ../ui beside it: the frameworks
+# come from the pins in cmake/frameworks.cmake.
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    steps:
+      # git before checkout, so the checkout is a repository and the
+      # binaries can stamp the commit they were built from.
+      - name: Install git
+        run: apt-get update && apt-get install -y --no-install-recommends git ca-certificates
+
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          grep -hv '^#' ci/build-deps.txt ci/ci-deps.txt | \
+            xargs apt-get install -y --no-install-recommends
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Python test environment
+        run: |
+          python3 -m venv /opt/fwl-venv
+          /opt/fwl-venv/bin/pip install -e "fwl[dev]"
+
+      - name: Test, then package
+        run: python3 ci/build.py test package --python /opt/fwl-venv/bin/python
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: f-packages-amd64
+          path: dist/
+          if-no-files-found: error
+
+  # Needs docker, which the build job's container does not have: the
+  # .deb is installed on a clean Debian 13 container here, and the
+  # images are built and their binaries run.
+  image:
+    runs-on: ubuntu-24.04
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: f-packages-amd64
+          path: dist/
+      - uses: docker/setup-buildx-action@v3
+      - name: Install the .deb on a clean Debian, then build the images
+        run: python3 ci/build.py deb-smoke image

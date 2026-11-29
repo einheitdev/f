@@ -1,6 +1,9 @@
 /// @file config.cc
 /// @brief fd.yaml parser implementation.
 
+#include <vector>
+#include <spdlog/spdlog.h>
+
 #include "f/config.h"
 
 #include <cctype>
@@ -49,12 +52,63 @@ auto ParseConfigString(std::string_view yaml)
   try {
     doc = YAML::Load(std::string(yaml));
   } catch (const YAML::Exception& ex) {
+    // The only failure left. A document YAML cannot read has no
+    // salvageable fields, so there is nothing to default to
+    // key-by-key; the caller falls back to defaults wholesale and
+    // says so. Every other problem below keeps the default and is
+    // reported, because refusing to start a firewall over a typo is
+    // the worse outcome.
     return MakeError(ConfigError::kParseFailed,
                      std::format("yaml parse: {}",
                                  ex.what()));
   }
 
   DaemonConfig cfg;
+  const auto problem = [&cfg](std::string text) {
+    cfg.problems.push_back(std::move(text));
+  };
+
+  // A duration key: parsed, range-checked, and on any failure left
+  // at whatever it already held. Returns nothing and reports through
+  // `problem`, so no call site can forget the reporting half.
+  const auto duration = [&](const YAML::Node& n, const char* key,
+                            long lo, long hi, auto& out) {
+    std::string raw;
+    try {
+      raw = n.as<std::string>();
+    } catch (const YAML::Exception&) {
+      problem(std::format("{}: not a duration; using {}s", key,
+                          static_cast<long>(out)));
+      return;
+    }
+    auto d = ParseDuration(raw);
+    if (!d) {
+      problem(std::format("{}: '{}' is not a duration; using {}s",
+                          key, raw, static_cast<long>(out)));
+      return;
+    }
+    const long v = d->count();
+    // Zero is the trap this guards. A zero sweep never reclaims
+    // anything and a zero timeout expires every flow the instant it
+    // is created -- and YAML spells both of those exactly the way it
+    // spells "I left this key out".
+    if (v < lo || v > hi) {
+      problem(std::format(
+          "{}: {}s is outside {}-{}s; using {}s", key, v, lo, hi,
+          static_cast<long>(out)));
+      return;
+    }
+    out = static_cast<std::remove_reference_t<decltype(out)>>(v);
+  };
+
+  const auto text = [&](const YAML::Node& n, const char* key,
+                        std::string& out) {
+    try {
+      out = n.as<std::string>();
+    } catch (const YAML::Exception&) {
+      problem(std::format("{}: not a string; ignored", key));
+    }
+  };
 
   // Top-level scalars.
   if (auto n = doc["interfaces"]; n && n.IsSequence()) {
@@ -62,54 +116,113 @@ auto ParseConfigString(std::string_view yaml)
       try {
         cfg.interfaces.push_back(item.as<std::string>());
       } catch (const YAML::Exception&) {
-        return MakeError(
-            ConfigError::kInvalidValue,
-            "interfaces: items must be strings");
+        problem("interfaces: items must be strings");
       }
     }
   }
-  if (auto n = doc["socket"]; n) {
-    cfg.socket_addr = n.as<std::string>();
+  // `interfaces:` was the v0.1 attach list. Every interface `fd`
+  // attaches to now comes from the bundle manifest's zones, so a box
+  // whose fd.yaml still names ports is a box whose operator believes
+  // he chose them. Naming the key is the only way he finds out he
+  // did not.
+  if (!cfg.interfaces.empty()) {
+    problem(
+        "interfaces: is no longer read. fd attaches to the "
+        "interfaces the bundle's zones name; declare them in "
+        "/etc/f/system.yaml and in the policy's `zone` lines. "
+        "Remove the key to silence this.");
   }
-  if (auto n = doc["pin_path"]; n) {
-    cfg.pin_path = n.as<std::string>();
+  if (auto n = doc["socket"]; n) text(n, "socket", cfg.socket_addr);
+  if (auto n = doc["pin_path"]; n) text(n, "pin_path", cfg.pin_path);
+  if (auto n = doc["control_group"]; n) {
+    text(n, "control_group", cfg.control_group);
   }
   if (auto n = doc["log_level"]; n) {
-    cfg.log_level = n.as<std::string>();
+    std::string level;
+    text(n, "log_level", level);
+    // Checked here rather than at apply time. `fd` sets the level
+    // before it opens anything else, so a level it silently ignored
+    // would take the one message that explains why with it.
+    if (!level.empty() && !IsLogLevelName(level)) {
+      problem(std::format(
+          "log_level: '{}' is not a level (trace, debug, info, warn, "
+          "error); using {}", level, cfg.log_level));
+    } else if (!level.empty()) {
+      cfg.log_level = level;
+    }
+  }
+
+  // Anti-lockout section.
+  if (auto b = doc["bundle"]; b && b.IsMap()) {
+    if (auto n = b["on_load_failure"]; n) {
+      std::string name;
+      text(n, "bundle.on_load_failure", name);
+      auto parsed = ParseGuardPolicy(name);
+      if (parsed) {
+        cfg.bundle_policy = *parsed;
+      } else {
+        // Refusing to start over a typo in an anti-lockout setting
+        // would be its own lockout. Keep the default, which is the
+        // one that keeps the box filtering.
+        problem(std::format("bundle.on_load_failure: {}; using '{}'",
+                            parsed.error(),
+                            GuardPolicyName(cfg.bundle_policy)));
+      }
+    }
+    if (auto n = b["max_load_attempts"]; n) {
+      try {
+        cfg.bundle_max_attempts = std::max(1, n.as<int>());
+      } catch (const YAML::Exception&) {
+        problem(std::format(
+            "bundle.max_load_attempts: not a number; using {}",
+            cfg.bundle_max_attempts));
+      }
+    }
   }
 
   // Watch section.
   if (auto w = doc["watch"]; w && w.IsMap()) {
     if (auto n = w["enabled"]; n) {
-      cfg.watch_enabled = n.as<bool>();
+      try {
+        cfg.watch_enabled = n.as<bool>();
+      } catch (const YAML::Exception&) {
+        problem("watch.enabled: not true or false; autoreload off");
+      }
     }
     if (auto n = w["interval"]; n) {
-      auto raw = n.as<std::string>();
-      auto d = ParseDuration(raw);
-      if (!d) {
-        return MakeError(
-            ConfigError::kInvalidValue,
-            std::format(
-                "watch.interval: bad duration '{}'", raw));
-      }
-      cfg.watch_interval = *d;
+      long secs = cfg.watch_interval.count();
+      duration(n, "watch.interval", 1, 3600, secs);
+      cfg.watch_interval = std::chrono::seconds{secs};
     }
     if (auto n = w["source"]; n) {
-      cfg.watch_source = n.as<std::string>();
+      text(n, "watch.source", cfg.watch_source);
     }
     if (auto n = w["compiled_dir"]; n) {
-      cfg.watch_compiled_dir = n.as<std::string>();
+      text(n, "watch.compiled_dir", cfg.watch_compiled_dir);
     }
-    if (auto n = w["fwl"]; n) {
-      cfg.watch_fwl = n.as<std::string>();
+    if (auto n = w["fwl"]; n) text(n, "watch.fwl", cfg.watch_fwl);
+  }
+
+  // Conntrack section.
+  if (auto c = doc["conntrack"]; c && c.IsMap()) {
+    if (auto n = c["timeout"]; n) {
+      duration(n, "conntrack.timeout", 1, 86400,
+               cfg.conntrack_timeout_s);
+    }
+    if (auto n = c["gc_interval"]; n) {
+      duration(n, "conntrack.gc_interval", 1, 86400,
+               cfg.conntrack_gc_interval_s);
     }
   }
 
-  // Validate: if watch is enabled, source must be set.
+  // Autoreload with nothing to reload from. Turned off rather than
+  // refused: the box still filters, and a watcher polling the empty
+  // string would have reported itself on while reloading nothing.
   if (cfg.watch_enabled && cfg.watch_source.empty()) {
-    return MakeError(
-        ConfigError::kInvalidValue,
-        "watch.enabled is true but watch.source is empty");
+    problem(
+        "watch.enabled is true but watch.source is empty; "
+        "autoreload off");
+    cfg.watch_enabled = false;
   }
 
   return cfg;
@@ -130,6 +243,155 @@ auto ParseConfigFile(std::string_view path)
   std::ostringstream ss;
   ss << in.rdbuf();
   return ParseConfigString(ss.str());
+}
+
+auto IsLogLevelName(const std::string& level) -> bool {
+  return level == "trace" || level == "debug" || level == "info" ||
+         level == "warn" || level == "error";
+}
+
+auto ApplyLogLevel(const std::string& level) -> bool {
+  if (level == "trace") {
+    spdlog::set_level(spdlog::level::trace);
+  } else if (level == "debug") {
+    spdlog::set_level(spdlog::level::debug);
+  } else if (level == "info") {
+    spdlog::set_level(spdlog::level::info);
+  } else if (level == "warn") {
+    spdlog::set_level(spdlog::level::warn);
+  } else if (level == "error") {
+    spdlog::set_level(spdlog::level::err);
+  } else {
+    return false;
+  }
+  return true;
+}
+
+auto PersistLogLevel(const std::string& path,
+                     const std::string& level)
+    -> std::optional<std::string> {
+  // Line-wise rather than a YAML round-trip, for the same reason the
+  // system-config editors are: a reserialise would drop the comments
+  // an operator put there, and a config file that loses its notes
+  // every time a level changes is one nobody annotates twice.
+  std::vector<std::string> lines;
+  {
+    std::ifstream in{std::string(path)};
+    if (in) {
+      for (std::string line; std::getline(in, line);) {
+        lines.push_back(line);
+      }
+    }
+  }
+  bool replaced = false;
+  for (auto& line : lines) {
+    if (line.rfind("log_level:", 0) == 0) {
+      line = std::format("log_level: {}", level);
+      replaced = true;
+      break;
+    }
+  }
+  if (!replaced) lines.push_back(std::format("log_level: {}", level));
+
+  const std::string tmp = std::string(path) + ".tmp";
+  {
+    std::ofstream out{tmp, std::ios::trunc};
+    if (!out) return std::format("cannot write {}", tmp);
+    for (const auto& line : lines) out << line << "\n";
+    if (!out) return std::format("writing {} failed", tmp);
+  }
+  std::error_code ec;
+  std::filesystem::rename(tmp, path, ec);
+  if (ec) {
+    std::filesystem::remove(tmp, ec);
+    return std::format("cannot replace {}: {}", path, ec.message());
+  }
+  return std::nullopt;
+}
+
+auto PersistBlockKey(const std::string& path,
+                     const std::string& block,
+                     const std::string& key,
+                     const std::string& value)
+    -> std::optional<std::string> {
+  // Same line-wise reasoning as PersistLogLevel, one level deeper.
+  // These are blocks, so the key has to be found within the
+  // block's own indented span: a bare search for "enabled:" would
+  // happily rewrite some other section's enabled flag, and the
+  // operator would not find out until the wrong thing turned on.
+  std::vector<std::string> lines;
+  {
+    std::ifstream in{path};
+    if (in) {
+      for (std::string line; std::getline(in, line);) {
+        lines.push_back(line);
+      }
+    }
+  }
+
+  const auto indent_of = [](const std::string& l) -> size_t {
+    return l.find_first_not_of(" \t");
+  };
+  const auto is_blank = [&](const std::string& l) {
+    return indent_of(l) == std::string::npos;
+  };
+
+  size_t header = lines.size();
+  for (size_t i = 0; i < lines.size(); ++i) {
+    if (lines[i].rfind(block + ":", 0) == 0) {
+      header = i;
+      break;
+    }
+  }
+  if (header == lines.size()) {
+    // No block at all. Append one rather than refusing: a daemon
+    // whose config file predates this key should still be able to
+    // record the operator's answer.
+    lines.push_back(block + ":");
+    lines.push_back(std::format("  {}: {}", key, value));
+  } else {
+    // The block runs until the next line that starts in column 0.
+    size_t end = header + 1;
+    for (; end < lines.size(); ++end) {
+      if (is_blank(lines[end])) continue;
+      if (indent_of(lines[end]) == 0) break;
+    }
+    const std::string prefix = key + ":";
+    bool replaced = false;
+    size_t insert_at = header + 1;
+    for (size_t i = header + 1; i < end; ++i) {
+      if (is_blank(lines[i])) continue;
+      const size_t col = indent_of(lines[i]);
+      if (lines[i].compare(col, prefix.size(), prefix) == 0) {
+        lines[i] = std::format("{}{}: {}",
+                               lines[i].substr(0, col), key, value);
+        replaced = true;
+        break;
+      }
+      // Track the last real key so a new one lands inside the
+      // block rather than above its existing contents.
+      insert_at = i + 1;
+    }
+    if (!replaced) {
+      lines.insert(lines.begin() + static_cast<long>(insert_at),
+                   std::format("  {}: {}", key, value));
+    }
+  }
+
+  const std::string tmp = path + ".tmp";
+  {
+    std::ofstream out{tmp, std::ios::trunc};
+    if (!out) return std::format("cannot write {}", tmp);
+    for (const auto& line : lines) out << line << "\n";
+    if (!out) return std::format("writing {} failed", tmp);
+  }
+  std::error_code ec;
+  std::filesystem::rename(tmp, path, ec);
+  if (ec) {
+    std::filesystem::remove(tmp, ec);
+    return std::format("cannot replace {}: {}", path, ec.message());
+  }
+  return std::nullopt;
 }
 
 }  // namespace f

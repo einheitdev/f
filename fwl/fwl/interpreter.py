@@ -15,6 +15,7 @@ from enum import Enum
 from typing import Any
 
 from . import ast
+from . import topology as topo
 
 
 class XdpAction(Enum):
@@ -425,6 +426,7 @@ def evaluate(
   conntrack: ConntrackTable | None = None,
   nat: "NatState | None" = None,
   table_data: dict[str, list[str]] | None = None,
+  flow_data: dict | None = None,
 ) -> XdpAction:
   """Run `program` against `packet` and return the resulting XDP action.
 
@@ -471,7 +473,8 @@ def evaluate(
   no v6 parse path, so v6 frames hit the default action.
   """
   return evaluate_full(
-    program, packet, state, geoip_data, conntrack, nat, table_data
+    program, packet, state, geoip_data, conntrack, nat, table_data,
+    flow_data,
   ).action
 
 
@@ -483,6 +486,7 @@ def evaluate_full(
   conntrack: ConntrackTable | None = None,
   nat: "NatState | None" = None,
   table_data: dict[str, list[str]] | None = None,
+  flow_data: dict | None = None,
 ) -> EvalResult:
   """Run `program` against `packet` and return full results.
 
@@ -525,6 +529,7 @@ def evaluate_full(
     nat=nat,
     helpers={h.name: h for h in getattr(program, "helpers", [])},
     table_data=table_data,
+    flow_data=flow_data,
   )
   ctx.ct = ct
   # Seed the NAT working packet with the input header fields, then apply
@@ -552,6 +557,7 @@ def evaluate_full(
       action=action, redirect_zone=ctx.redirect_zone,
       output_packet=ctx.work if ctx.nat_fired else None,
     )
+  _capture_flow(program, packet, ctx)
   for idx, rule in enumerate(program.rules):
     if rule.condition is not None and not _eval(
       rule.condition, packet, ctx, counters
@@ -591,6 +597,8 @@ def evaluate_full(
         )
       ctx.nat_fired = True
       _track_source_nat(rule.action, ctx, _before_src)
+    if rule.action == ast.Action.REMEMBER:
+      _remember(rule, packet, ctx)
     if rule.action == ast.Action.COUNT and rule.counter_name:
       counters[rule.counter_name] = (
         counters.get(rule.counter_name, 0) + 1
@@ -760,6 +768,7 @@ def _eval_scalar(
 
 _FIELD_TO_PACKET_KEY = {
   ast.FIELD_PROTO: "proto",
+  ast.FIELD_TTL: "ttl",
   ast.FIELD_SRC_IP: "src_ip",
   ast.FIELD_DST_IP: "dst_ip",
   ast.FIELD_SRC_IP6: "src_ip6",
@@ -1434,13 +1443,25 @@ class _Ctx:
     nat: "NatState | None" = None,
     helpers: dict[str, ast.FunctionDef] | None = None,
     table_data: dict[str, list[str]] | None = None,
+    flow_data: dict | None = None,
   ):
     self.geoip_data = geoip_data
     # TABLES.md: canonical table name -> its CIDR strings, mirroring
     # what the bundle's payload holds for `fwl_tbl_<id>`. Keyed by the
     # resolved name rather than the id, because a .pkt names tables the
     # way the policy does and the id is a kernel detail.
-    self.table_data = table_data or {}
+    # `or {}` would substitute a throwaway for an EMPTY dict, which
+    # was harmless while tables were read-only and silently discards
+    # writes now that `remember` exists: a caller passing {} to watch
+    # what a policy learns would see nothing and conclude the policy
+    # learned nothing.
+    self.table_data = {} if table_data is None else table_data
+    # The per-flow record, keyed by the forward 5-tuple. Same
+    # `is None` care as table_data: a caller passing {} to watch
+    # what a flow accumulated must see it.
+    self.flow_data = {} if flow_data is None else flow_data
+    self.flow_ok = False
+    self.flow_record: dict | None = None
     # Tier 2 rate_limit() bucket state and the counter dict its
     # overflow slot ticks. Set by evaluate_full before any statement
     # runs; empty defaults keep a directly-constructed _Ctx usable.
@@ -1558,6 +1579,7 @@ def _field_key(name: str) -> str:
 
 _FIELD_TO_KEY = {
   ast.FIELD_PROTO: "proto",
+  ast.FIELD_TTL: "ttl",
   ast.FIELD_SRC_IP: "src_ip",
   ast.FIELD_DST_IP: "dst_ip",
   ast.FIELD_SRC_IP6: "src_ip6",
@@ -1867,6 +1889,20 @@ def _eval_comparison(
   for a port on an ICMP packet) — matching the spec's "rule does not
   match" semantics for missing fields.
   """
+  if isinstance(cmp.operand, ast.FlowField):
+    # False when no record existed: `!=` has nothing to differ from
+    # and `==` has nothing to match. The opening packet of a flow
+    # defines the baseline rather than tripping rules written on it.
+    if not ctx.flow_ok or ctx.flow_record is None:
+      return False
+    key = ast.FLOW_FIELD_SOURCE[cmp.operand.name].split(".")[-1]
+    want = ctx.flow_record.get(key)
+    seen = _packet_value(cmp.field.name, packet)
+    if want is None or seen is None:
+      return False
+    return (int(seen) == int(want) if cmp.op == "=="
+            else int(seen) != int(want))
+
   actual = _packet_value(cmp.field.name, packet)
   if actual is None:
     return False
@@ -1904,10 +1940,13 @@ def _eval_comparison(
     if op == "in":
       return _ip6_in_set(actual_int, operand, ctx)
 
-  # Port fields and VLAN fields — both u16 integers with identical
-  # comparison + range/list membership semantics (FWL_V04_SPEC.md
-  # "VLAN 802.1Q / Type rules").
-  if field_name in ast.PORT_FIELDS or field_name in ast.VLAN_FIELDS:
+  # Port fields, VLAN fields and pkt.ttl — all unsigned integers with
+  # identical comparison + range/list membership semantics
+  # (FWL_V04_SPEC.md "VLAN 802.1Q / Type rules"). ttl joins them rather
+  # than getting a branch of its own: a second copy of six comparison
+  # operators is a second place for them to disagree.
+  if (field_name in ast.PORT_FIELDS or field_name in ast.VLAN_FIELDS
+      or field_name == ast.FIELD_TTL):
     actual_int = int(actual)
     if op == "==":
       return actual_int == operand.value  # type: ignore[union-attr]
@@ -1991,6 +2030,91 @@ def _ip6_in_set(ip_value: int, operand: ast.Operand, ctx: "_Ctx") -> bool:
   raise TypeError(
     f"unexpected operand for ipv6 in: {type(operand).__name__}"
   )
+
+
+def _capture_flow(program, packet: dict[str, Any],
+                  ctx: "_Ctx") -> None:
+  """Read this flow's record, or create it from this packet.
+
+  Lookup FIRST, insert only on a miss -- the same ordering the emitted
+  program uses, and for the same reason: the packet that creates the
+  record must not also be judged against it.
+
+  `ctx.flow_ok` stays False when there was no record, so every
+  comparison against `flow.<field>` is False on a flow's opening
+  packet in both directions.
+  """
+  ctx.flow_ok = False
+  ctx.flow_record = None
+  if not _uses_flow(program):
+    return
+  key = (packet.get("src_ip"), packet.get("dst_ip"),
+         packet.get("src_port"), packet.get("dst_port"),
+         packet.get("proto"))
+  if None in key:
+    return
+  existing = ctx.flow_data.get(key)
+  if existing is not None:
+    ctx.flow_ok = True
+    ctx.flow_record = existing
+    return
+  ctx.flow_data[key] = {"ttl": packet.get("ttl")}
+
+
+def _uses_flow(program) -> bool:
+  """Does any rule of this unit read `flow.<field>`?
+
+  Walks the condition tree directly: this module has no shared walker
+  and adding one for a single predicate would be a second traversal to
+  keep in step with the emitter's.
+  """
+  def walk(node):
+    if node is None:
+      return False
+    if isinstance(node, ast.Comparison):
+      return isinstance(node.operand, ast.FlowField)
+    if isinstance(node, ast.NotOp):
+      return walk(node.inner)
+    if isinstance(node, (ast.AndOp, ast.OrOp)):
+      return any(walk(o) for o in node.operands)
+    return False
+
+  return any(walk(rule.condition)
+             for rule in getattr(program, "rules", ()))
+
+
+def _remember(rule, packet: dict[str, Any], ctx: "_Ctx") -> None:
+  """Insert a remembered address into the table this oracle can see.
+
+  The entry is stored as a bare address, which `_resolve_table` reads
+  as a /32 or /128 -- so the exact kinds need no second lookup path
+  and cannot drift from the prefix one.
+
+  TTL IS NOT MODELLED. This interpreter has no clock, and inventing
+  one would make the oracle disagree with the BPF program for reasons
+  that are not the policy's semantics. An entry here is live for the
+  rest of the scenario, so a differential case that turns on EXPIRY
+  cannot be written against this oracle and has to be a timed test on
+  hardware. Cases that turn on presence or absence are unaffected,
+  which is every case the corpus currently needs.
+  """
+  name = rule.remember_table.resolved
+  value = _packet_value(rule.remember_key.name, packet)
+  if value is None:
+    return
+  if rule.remember_table.family == "ipv6":
+    entry = str(ipaddress.IPv6Address(_ipv6_to_int(value)))
+  else:
+    entry = _int_to_ipv4(_ipv4_to_int(value))
+  entries = list(ctx.table_data.get(name, ()))
+  if entry in entries:
+    return
+  entries.append(entry)
+  ctx.table_data[name] = entries
+  # The resolution cache is keyed per table and per width and would
+  # otherwise answer from the set as it stood before this insert.
+  for width in (32, 128):
+    ctx._resolved.pop(("tbl", name, width), None)
 
 
 def _resolve_table(
@@ -2137,4 +2261,153 @@ def _proto_in_set(proto_value: int, operand: ast.Operand) -> bool:
     return False
   raise TypeError(
     f"unexpected operand for proto in: {type(operand).__name__}"
+  )
+
+
+# --- v0.4 § 6.3 forwarding model -------------------------------------
+#
+# What happens to a frame AFTER the policy said `redirect to <zone>`:
+# which of the zone's interfaces it leaves through, and with which
+# Ethernet header. Modelled from the spec's table (§ 6.3 "f routes"),
+# with a FIB of its own over the case's `topology:` — never from the
+# emitted C, and never by asking the kernel.
+
+
+@dataclass
+class RouteOutcome:
+  """Where a redirected frame goes, and what it looks like when it does.
+
+  `action` replaces the program's XDP_REDIRECT when the route lookup
+  overrides it (XDP_DROP for an unroutable destination, XDP_PASS for an
+  unresolved neighbour or an expiring TTL). `egress` names every
+  interface the frame is transmitted on — one for a route, possibly
+  several for a frame bridged into a zone of several interfaces, none
+  when it is not transmitted at all. `rewrite` holds the header fields
+  a route changed (eth_src, eth_dst, ttl); empty when the frame leaves
+  as it arrived. `stats` are the `fwl_route_stats` slots the forward
+  incremented, by name.
+  """
+  action: XdpAction
+  egress: tuple[str, ...] = ()
+  rewrite: dict[str, Any] = field(default_factory=dict)
+  stats: dict[str, int] = field(default_factory=dict)
+
+
+# The kernel route types `bpf_fib_lookup` reports as droppable.
+_FIB_DROP_KINDS = frozenset({"blackhole", "unreachable", "prohibit"})
+
+
+def _fib_lookup(
+  net: topo.Topology, dst: ipaddress.IPv4Address,
+) -> tuple[str, str | None, ipaddress.IPv4Address | None]:
+  """Longest-prefix match over the connected and declared routes.
+
+  Returns (result, egress interface, next hop) where result is
+  "success", "no_neigh", one of `_FIB_DROP_KINDS`, or "not_fwded"
+  (no route, or a destination the box itself owns). The next hop is the
+  gateway of a `via` route and the destination itself when it is on a
+  connected network — the distinction the kernel reports in
+  `fib.ipv4_dst`.
+  """
+  if not net.forwarding:
+    return "not_fwded", None, None
+  best: tuple[int, str, Any] | None = None
+  for i in net.interfaces:
+    if i.addr is None:
+      continue
+    if dst == i.addr.ip or dst == i.addr.network.broadcast_address:
+      # A local or broadcast route: the kernel does not forward it.
+      return "not_fwded", None, None
+    if dst in i.addr.network:
+      plen = i.addr.network.prefixlen
+      if best is None or plen > best[0]:
+        best = (plen, "connected", i)
+  for r in net.routes:
+    if dst in r.dst and (best is None or r.dst.prefixlen > best[0]):
+      best = (r.dst.prefixlen, "route", r)
+  if best is None:
+    return "not_fwded", None, None
+  _, how, what = best
+  if how == "connected":
+    egress, hop = what.name, dst
+  elif what.kind in _FIB_DROP_KINDS:
+    return what.kind, None, None
+  else:
+    hop = what.via
+    egress = next(
+      i.name for i in net.interfaces
+      if i.addr is not None and hop in i.addr.network
+    )
+  for nb in net.neighbours:
+    if nb.iface == egress and nb.ip == hop:
+      return "success", egress, hop
+  return "no_neigh", egress, hop
+
+
+def forward_redirect(
+  packet: dict[str, Any],
+  net: topo.Topology,
+  members: list[str],
+  declared: int,
+) -> RouteOutcome:
+  """Forward a frame the policy redirected into a zone (v0.4 § 6.3).
+
+  `packet` is the frame as the policy left it (post-NAT addresses).
+  `members` are the zone's interfaces this box has, in declared order
+  (`topology.zone_members`) — the daemon's devmap. `declared` is how
+  many interfaces the zone declares.
+
+  A routed frame leaves through the ONE interface the FIB chose, which
+  must be a member: the MACs written are that segment's. A bridged
+  frame leaves with the header it arrived with — through the zone's
+  only interface, or, for a zone declaring several, through every
+  member but the one it arrived on (§ 6.3, "Bridged into a zone of
+  several interfaces").
+  """
+  stats: dict[str, int] = {}
+
+  def bump(name: str) -> None:
+    stats[name] = stats.get(name, 0) + 1
+
+  def bridged() -> RouteOutcome:
+    bump("bridged")
+    if declared > 1:
+      out = tuple(m for m in members if m != net.ingress)
+    else:
+      out = tuple(members[:1])
+    return RouteOutcome(XdpAction.REDIRECT, egress=out, stats=stats)
+
+  # Nothing known about the zone, or not an untagged IPv4 frame with a
+  # readable header: v0.4 routes neither.
+  if not members or "dst_ip" not in packet or "vlan_id" in packet:
+    return bridged()
+  result, egress, hop = _fib_lookup(
+    net, ipaddress.IPv4Address(packet["dst_ip"])
+  )
+  if result in _FIB_DROP_KINDS:
+    bump("no_route")
+    return RouteOutcome(XdpAction.DROP, stats=stats)
+  if result == "no_neigh":
+    bump("no_neigh")
+    return RouteOutcome(XdpAction.PASS, stats=stats)
+  if result != "success":
+    return bridged()
+  if egress not in members:
+    bump("off_zone")
+    return bridged()
+  ttl = int(packet.get("ttl", 64))
+  if ttl <= 1:
+    bump("ttl")
+    return RouteOutcome(XdpAction.PASS, stats=stats)
+  bump("routed")
+  neighbour = next(
+    nb for nb in net.neighbours if nb.iface == egress and nb.ip == hop
+  )
+  return RouteOutcome(
+    XdpAction.REDIRECT, egress=(egress,), stats=stats,
+    rewrite={
+      "eth_dst": neighbour.mac,
+      "eth_src": net.interface(egress).mac,
+      "ttl": ttl - 1,
+    },
   )

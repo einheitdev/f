@@ -63,6 +63,32 @@ enum class AddressMode {
   kDhcpClient,
 };
 
+/// Who configures an interface's addresses, MTU, routes and IPv6
+/// autoconfiguration.
+///
+/// The appliance answer is f: the model is the only description of
+/// the box's network, and networkd units are derived from it. That is
+/// wrong on somebody else's VM or server, where netplan, cloud-init,
+/// NetworkManager or ifupdown already describes the network and a
+/// second writer does not merge with the first one -- it wins, because
+/// `10-f-*` sorts before `10-netplan-*`, and it wins without the MTU
+/// and the router advertisements the cloud's DHCP was providing.
+///
+/// `kExternal` is the other answer. The model then only says which
+/// zone a port is in, which is what the firewall attaches to; the
+/// port's L3 configuration is whatever the host gave it, and f writes
+/// nothing for it and runs nothing against it.
+enum class Addressing {
+  /// f owns it: `.link`, `.network`, the IPv6 sysctls and routes are
+  /// generated from the model. The default when a document does not
+  /// say, because every document written before this choice existed
+  /// describes an appliance.
+  kOwned,
+  /// The host owns it. The interface key is the name the kernel
+  /// already uses, and f never renames, addresses or routes it.
+  kExternal,
+};
+
 /// One durably-named interface.
 struct Interface {
   /// The durable name. The label on the case and the name in the
@@ -84,6 +110,25 @@ struct Interface {
   /// so "in two zones at once" is unrepresentable. Empty means the
   /// interface is in no zone and carries no zone-bound service.
   std::string zone;
+  /// 802.1Q VLAN this port is a subinterface for, or 0 for a real
+  /// port. Valid IDs are 1..4094.
+  ///
+  /// A tagged subinterface exists so the SYSTEM can address a VLAN
+  /// and bind services to it. It is the wrong attach point for the
+  /// FIREWALL: native XDP runs on the physical device, before the
+  /// kernel demuxes the tag, so a program attached to a VLAN device
+  /// never sees the traffic. Filter the tag on the parent with
+  /// `pkt.vlan_id` — which is why that field exists — and the
+  /// validator says so rather than letting a policy attach to a
+  /// device that will not carry it.
+  int vlan = 0;
+  /// The physical port this subinterface rides on. Required when
+  /// `vlan` is set, meaningless otherwise.
+  std::string parent;
+  /// Who owns this port's addressing. Resolved at parse time: the
+  /// interface's own `addressing:` if it has one, otherwise the
+  /// document's.
+  Addressing addressing = Addressing::kOwned;
   Span span;
 };
 
@@ -208,12 +253,95 @@ struct NtpService {
 };
 
 /// The whole model.
+/// Somewhere off this box that the log is copied to.
+///
+/// A firewall whose log exists only on the firewall fails the first
+/// question any audit asks, and fails it in exactly the case the
+/// persistent log level was built for: something killed the
+/// appliance and we want to know what. If the box is gone, so is the
+/// evidence.
+struct LogTarget {
+  /// Address or hostname of the collector.
+  std::string host;
+  /// Syslog port. 514 is the convention for both transports.
+  int port = 514;
+  /// "udp" or "tcp". UDP is the default because it is what every
+  /// collector accepts; TCP is what you want if losing lines
+  /// silently is not acceptable.
+  std::string protocol = "udp";
+  Span span;
+};
+
+/// A static route: a destination prefix and the next hop to reach it.
+///
+/// The box had exactly one routing construct before this — a
+/// `gateway` per interface — which expresses "the default route out
+/// of this port" and nothing else. Any site with a second network
+/// behind a router (which is most of them) could not be described at
+/// all, and `bpf_fib_lookup` would consult a kernel FIB nobody could
+/// configure through the config plane.
+struct Route {
+  /// Destination prefix in CIDR form. IPv4 or IPv6; `0.0.0.0/0` and
+  /// `::/0` are the default routes.
+  std::string to;
+  /// Next-hop address. Must be reachable on one of this box's own
+  /// interfaces, which is what `interface` resolves.
+  std::string via;
+  /// Which interface carries this route.
+  ///
+  /// Optional: when empty it is derived from the interface whose own
+  /// subnet contains `via`. Naming it is required when that
+  /// derivation cannot work — a DHCP-addressed port has no address
+  /// at config time, so nothing can be shown to contain the gateway.
+  std::string interface;
+  /// Route metric. 0 means "let the kernel pick", which is the right
+  /// default; it matters only when two routes reach the same prefix.
+  int metric = 0;
+  Span span;
+};
+
 struct SystemConfig {
+  /// The document-wide `addressing:`, the default for every
+  /// interface that does not state its own. It also decides who owns
+  /// the host's identity: with `kExternal` the hostname and timezone
+  /// are the host's, and the model may not set them (SC083).
+  Addressing addressing = Addressing::kOwned;
+  /// True when the document said `addressing:` at top level, as
+  /// opposed to inheriting the default. `show system` reports the
+  /// difference, because "f owns this because you said so" and "f
+  /// owns this because nobody said otherwise" are not the same
+  /// sentence to someone who installed a package on their own server.
+  bool addressing_stated = false;
+  /// The box's own name. Empty means the model does not manage it and
+  /// whatever the image set stands.
+  ///
+  /// It lives here rather than outside the model for the reason the
+  /// whole design gives: one config plane covers everything that
+  /// touches the system, and one audit trail records who changed it.
+  /// The cost is that a rollback of the system configuration takes
+  /// the name with it, which is the correct behaviour for a field
+  /// that appears in logs, certificates and every operator's ssh
+  /// history -- a box that answered to two names across a rollback
+  /// would be worse.
+  std::string hostname;
+  /// IANA zone name, e.g. `Europe/Berlin`. Empty means the model does
+  /// not manage it and whatever the image set stands.
+  ///
+  /// It is here rather than left to the shell's environment because
+  /// every timestamp this box writes -- log lines, lease ages, commit
+  /// records -- is read by someone deciding what happened when, and a
+  /// box whose clock is right in a zone nobody declared produces
+  /// evidence that is correct and unreadable.
+  std::string timezone;
   std::vector<Zone> zones;
   std::vector<Interface> interfaces;
   std::vector<DhcpServer> dhcp;
   std::vector<DnsForwarder> dns;
   std::vector<NtpService> ntp;
+  /// Static routes, in declaration order.
+  std::vector<Route> routes;
+  /// Where the log is copied to, in declaration order.
+  std::vector<LogTarget> log_targets;
 
   /// Interfaces belonging to `zone`, in declaration order. This is the
   /// single derivation from zone to devices; every backend goes
@@ -259,7 +387,42 @@ struct SystemConfig {
   /// zone does, v6 forwarding is turned off globally rather than left
   /// at whatever the distribution shipped.
   auto AnyZoneWantsIpv6() const -> bool;
+
+  /// Interfaces whose addressing the host owns, in declaration order.
+  auto ExternalInterfaceNames() const -> std::vector<std::string>;
+
+  /// Interfaces whose addressing f owns, in declaration order.
+  auto OwnedInterfaceNames() const -> std::vector<std::string>;
+
+  /// True when any interface's addressing belongs to the host. The
+  /// host-wide settings that would reach into those ports -- the
+  /// `default`/`all` IPv6 sysctls -- are decided by it.
+  auto AnyExternal() const -> bool;
 };
+
+/// What f owns on this box and what it leaves to the host, in the
+/// words every apply and show path uses. One derivation, so `apply
+/// system`, `show system`, f-confd's report and `f-sysconf` cannot
+/// describe the same document differently.
+struct AddressingStatement {
+  /// Interfaces the host addresses.
+  std::vector<std::string> external;
+  /// Interfaces f addresses.
+  std::vector<std::string> owned;
+  /// "external", "f" or "mixed".
+  std::string mode;
+  /// The sentence about what the host owns. Empty when nothing is
+  /// the host's.
+  std::string host_owns;
+  /// The sentence about what f owns. Always set.
+  std::string f_owns;
+};
+
+/// Describe `cfg`'s addressing ownership.
+auto DescribeAddressing(const SystemConfig& cfg) -> AddressingStatement;
+
+/// "f" or "external", as written in system.yaml.
+auto AddressingName(Addressing a) -> std::string;
 
 /// Severity of a diagnostic.
 enum class Severity { kError, kWarning };

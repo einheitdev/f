@@ -124,6 +124,17 @@ auto SetDhcpServer(std::string_view document, const std::string& zone,
                    const std::string& lease = "")
     -> std::expected<std::string, std::string>;
 
+/// Set the resolvers the DHCP server on `zone` advertises.
+///
+/// Empty restores the default, which is to advertise the zone's own
+/// interface address — what you want when the same box forwards DNS,
+/// and the reason this is a separate verb rather than a fourth
+/// positional on `set dhcp`.
+auto SetDhcpDnsServers(std::string_view document,
+                       const std::string& zone,
+                       const std::vector<std::string>& servers)
+    -> std::expected<std::string, std::string>;
+
 /// Remove the DHCP server bound to `zone`, reservations included.
 auto ClearDhcpServer(std::string_view document,
                      const std::string& zone)
@@ -141,6 +152,88 @@ auto SetDnsForwarder(std::string_view document,
 /// Remove the DNS forwarder bound to `zone`.
 auto ClearDnsForwarder(std::string_view document,
                        const std::string& zone)
+    -> std::expected<std::string, std::string>;
+
+/// Declare (or re-point) the time service.
+///
+/// `upstreams` are where this box learns the time. Empty means it
+/// learns it from nowhere, which `show time` names rather than
+/// leaving a clock that merely happens to be wrong.
+///
+/// `serve` decides whether the box also answers NTP on `zone`. It is
+/// opt-in for the same reason DHCP is: a time server that appeared
+/// because someone set an upstream would be answering a zone nobody
+/// pointed it at.
+/// Add or replace the log collector at `host`.
+///
+/// Keyed on host: re-stating a collector changes it rather than
+/// adding a second copy, which would silently double every line.
+auto SetLogRemote(std::string_view document, const std::string& host,
+                  int port, const std::string& protocol)
+    -> std::expected<std::string, std::string>;
+
+/// Remove the log collector at `host`.
+auto ClearLogRemote(std::string_view document,
+                    const std::string& host)
+    -> std::expected<std::string, std::string>;
+
+/// Declare `iface` as an 802.1Q subinterface of `parent`.
+///
+/// The parent must already be declared: creating it here would mean
+/// inventing a port with no hardware identity, which is the one
+/// thing the interface model refuses to do. Addressing the
+/// subinterface afterwards is `set address` as normal.
+auto SetVlan(std::string_view document, const std::string& iface,
+             const std::string& parent, int vid)
+    -> std::expected<std::string, std::string>;
+
+/// Add or replace the static route to `dest`.
+///
+/// Idempotent on the destination: an existing entry for the same
+/// prefix is replaced, not duplicated. `iface` and `metric` are
+/// optional (empty / 0 omit the key).
+auto SetRoute(std::string_view document, const std::string& dest,
+              const std::string& via, const std::string& iface,
+              int metric)
+    -> std::expected<std::string, std::string>;
+
+/// Remove the static route to `dest`. Errors when there is none.
+auto ClearRoute(std::string_view document, const std::string& dest)
+    -> std::expected<std::string, std::string>;
+
+auto SetNtp(std::string_view document, const std::string& zone,
+            const std::vector<std::string>& upstreams, bool serve)
+    -> std::expected<std::string, std::string>;
+
+/// Set the box's own name.
+///
+/// The name is a bare host label, not a dotted FQDN: the domain half
+/// belongs in DNS and putting it here would make the box answer to a
+/// name its own resolver does not know.
+auto SetHostname(std::string_view document, const std::string& name)
+    -> std::expected<std::string, std::string>;
+
+/// Stop managing the box's name, leaving whatever it has now.
+///
+/// Not a rename to empty: the model's empty hostname means "this
+/// config does not govern the name", which is a state an operator who
+/// set one must be able to get back to.
+auto ClearHostname(std::string_view document)
+    -> std::expected<std::string, std::string>;
+
+/// Stop managing the timezone, leaving whatever the box has now.
+auto ClearTimezone(std::string_view document)
+    -> std::expected<std::string, std::string>;
+
+/// Set the box's timezone.
+///
+/// An IANA zone name (`Europe/Berlin`), or `UTC`. Existence is the
+/// backend's business: this only rewrites the document.
+auto SetTimezone(std::string_view document, const std::string& tz)
+    -> std::expected<std::string, std::string>;
+
+/// Remove the time service bound to `zone`.
+auto ClearNtp(std::string_view document, const std::string& zone)
     -> std::expected<std::string, std::string>;
 
 /// Add or update the DHCP reservation for `mac` on the server bound to

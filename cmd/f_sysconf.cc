@@ -9,6 +9,8 @@
 ///   f-sysconf show                  the resolved model
 ///   f-sysconf render dnsmasq        print the derived artifact
 ///   f-sysconf render networkd       print the derived units
+///   f-sysconf render units          the systemd units the model
+///                                   implies, `wanted`/`unwanted`
 ///   f-sysconf status                artifacts vs the model (drift)
 ///   f-sysconf apply                 generate -> validate -> install
 
@@ -22,6 +24,7 @@
 
 #include "f/sysconfig/chrony.h"
 #include "f/sysconfig/dnsmasq.h"
+#include "f/sysconfig/service_units.h"
 #include "f/sysconfig/ipv6.h"
 #include "f/sysconfig/model.h"
 #include "f/sysconfig/networkd.h"
@@ -35,6 +38,7 @@ namespace {
 
 using f::sysconfig::AddressModeName;
 using f::sysconfig::ApplyDnsmasq;
+using f::sysconfig::PlanServiceUnits;
 using f::sysconfig::ApplyNetworkd;
 using f::sysconfig::ApplySysctl;
 using f::sysconfig::CheckArtifactDrift;
@@ -112,7 +116,20 @@ auto Load(const std::string& path, bool require_valid)
   return *parsed;
 }
 
+/// The two ownership sentences, as `show` and `apply` print them.
+auto PrintAddressing(const SystemConfig& cfg) -> void {
+  const auto st = f::sysconfig::DescribeAddressing(cfg);
+  std::cout << "addressing: " << st.mode
+            << (cfg.addressing_stated
+                    ? ""
+                    : " (not stated, so f owns it by default)")
+            << "\n";
+  if (!st.host_owns.empty()) std::cout << "  " << st.host_owns << "\n";
+  std::cout << "  " << st.f_owns << "\n";
+}
+
 auto ShowModel(const SystemConfig& cfg) -> void {
+  PrintAddressing(cfg);
   std::cout << "zones:\n";
   for (const auto& z : cfg.zones) {
     auto names = cfg.InterfaceNamesInZone(z.name);
@@ -133,8 +150,13 @@ auto ShowModel(const SystemConfig& cfg) -> void {
         "  {:<12} {:<5}={:<20} address={:<18} zone={}\n", i.name,
         i.match.kind == f::sysconfig::MatchKind::kMac ? "mac"
                                                       : "path",
-        i.match.value.empty() ? "(unpinned)" : i.match.value,
-        i.mode == f::sysconfig::AddressMode::kStatic
+        !i.match.value.empty() ? i.match.value
+        : i.addressing == f::sysconfig::Addressing::kExternal
+            ? std::string("(host's name)")
+            : std::string("(unpinned)"),
+        i.addressing == f::sysconfig::Addressing::kExternal
+            ? std::string("(external)")
+        : i.mode == f::sysconfig::AddressMode::kStatic
             ? i.address
             : AddressModeName(i.mode),
         i.zone.empty() ? "(none)" : i.zone);
@@ -329,7 +351,7 @@ auto main(int argc, char** argv) -> int {
   std::string what;
   render->add_option("what", what,
                      "dnsmasq | networkd | sysctl | ipv6 "
-                     "| chrony")
+                     "| chrony | units")
       ->required();
   auto* storage = app.add_subcommand(
       "storage", "Disk, bundles, and what logging has lost");
@@ -375,9 +397,21 @@ auto main(int argc, char** argv) -> int {
       std::cout << PlanIpv6(*cfg).sysctl_content;
     } else if (what == "chrony") {
       std::cout << PlanChrony(*cfg).content;
+    } else if (what == "units") {
+      // The units the model implies, in the one derivation the apply
+      // path acts on and `show services` reports against. Printed so
+      // the first-boot provisioner — which is Python and enables the
+      // same set at its own point in the sequence — does not keep a
+      // second copy of this table. Two enumerations that can disagree
+      // is how the deployable set came to be missing three binaries.
+      for (const auto& u : PlanServiceUnits(*cfg)) {
+        std::cout << std::format("{} {}\n",
+                                 u.wanted ? "wanted" : "unwanted",
+                                 u.unit);
+      }
     } else {
       std::cerr << "render: expected 'dnsmasq', 'networkd', 'sysctl', "
-                   "'ipv6' or 'chrony'\n";
+                   "'ipv6', 'chrony' or 'units'\n";
       return 2;
     }
     return 0;
@@ -600,6 +634,10 @@ auto main(int argc, char** argv) -> int {
     for (const auto& p : net->changed) {
       std::cout << "wrote " << p << "\n";
     }
+    for (const auto& p : net->removed) {
+      std::cout << "removed " << p << "\n";
+    }
+    PrintAddressing(*cfg);
 
     // The journal limits go in with everything else. An appliance
     // that fills its own disk stops working, and it does it at the

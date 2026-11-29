@@ -54,6 +54,40 @@ struct Engine {
 
   // ZMQ control socket.
   std::string socket_addr;
+
+  /// Unix group allowed to reach the control socket. Empty means
+  /// nobody but the owner.
+  ///
+  /// This is the ONLY thing standing between a local user and full
+  /// control of the firewall. The role gate lives in the CLI, which
+  /// is the caller's own process, and `fd` checks no role on any
+  /// command -- so whoever can open this socket can load a policy or
+  /// stop the daemon, whatever the CLI would have told them.
+  std::string control_group;
+
+  /// A policy reload waiting to be confirmed.
+  ///
+  /// `apply system` has had commit-confirmed since the beginning and
+  /// `reload firewall` has not — which is backwards. The policy is
+  /// the change most likely to lock an operator out of the box, and
+  /// it was the one change with no way back. `bundle.on_load_failure`
+  /// covers a bundle the KERNEL rejects; it does nothing for one the
+  /// kernel accepts and that drops the management traffic, because
+  /// from the box's point of view that reload succeeded.
+  struct PolicyConfirm {
+    bool armed = false;
+    /// The bundle version to go back to. Held from the moment the
+    /// window opens, and NOT updated by a further reload inside it:
+    /// the way back is the last policy someone confirmed, not the
+    /// most recent unconfirmed one.
+    std::string revert_to;
+    /// What is running while the window is open.
+    std::string pending;
+    /// Wall-clock second the window closes.
+    std::int64_t deadline_s = 0;
+    std::int64_t window_s = 0;
+  };
+  PolicyConfirm confirm;
   std::unique_ptr<zmq::context_t> zmq_ctx;
   std::unique_ptr<zmq::socket_t> ctrl_socket;
 
@@ -67,6 +101,15 @@ struct Engine {
 
   // Pin path for BPF maps.
   std::string pin_path = "/sys/fs/bpf/f";
+
+  // The config file this daemon was started from, so a runtime log
+  // level can be written back to the place the next boot reads. Empty
+  // when fd was started with no config file, in which case a level
+  // change applies and says it could not be persisted.
+  std::string config_path;
+  // The level in force, so `show status` can report what is running
+  // rather than what someone believes they set.
+  std::string log_level = "info";
 
   // Components — each owns its state.
   IfaceMgr ifaces;
@@ -99,13 +142,34 @@ struct Engine {
   uint64_t start_time_s = 0;
 };
 
-// PID file.
+// PID lock. Under /run/f, never /tmp: a root daemon writing a
+// predictable name in a world-writable directory follows whatever
+// symlink was planted there.
 inline constexpr const char* kEnginePidPath =
-    "/tmp/fd.pid";
+    "/run/f/fd.pid";
 
-auto WritePidFile(const char* path) -> bool;
+/// Take the single-instance lock: an exclusive flock(2) on `path`,
+/// creating the file and its directory if needed. Returns the open fd,
+/// which must stay open for the life of the process, or -1. On -1,
+/// `*holder` (if given) is the pid recorded by the process that holds
+/// it, or -1 when the file could not be opened at all.
+///
+/// The lock, not the pid in the file, is the truth. The kernel drops it
+/// when the holder dies, however it dies, so a SIGKILL or an OOM kill
+/// cannot leave a stale claim behind. Checking `kill(pid, 0)` instead
+/// fails in a container: the stale pid is 1, which is the new fd
+/// itself, and it refuses to start forever.
+auto AcquirePidLock(const char* path, int* holder) -> int;
+
+/// Record this process's pid in a held lock file. Call again after
+/// daemon(3): the lock survives the fork, but the pid changes.
+auto StampPidLock(int lock_fd) -> bool;
+
+/// Remove the file and drop the lock. Unlink first, so a successor
+/// cannot open the old inode in between and lock a file nobody sees.
+auto ReleasePidLock(int lock_fd, const char* path) -> void;
+
 auto ReadPidFile(const char* path) -> int;
-auto RemovePidFile(const char* path) -> void;
 auto IsProcessRunning(int pid) -> bool;
 
 /// Initialize the engine: load the staged bundle, attach XDP per zone,

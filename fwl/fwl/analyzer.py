@@ -64,6 +64,8 @@ _ALLOWED_PROTOS: dict[str, frozenset[ast.Proto]] = {
   # v0.4 VLAN fields are L2 — readable on any frame, no proto guard
   # (FWL_V04_SPEC.md "VLAN 802.1Q / Type rules"). _ALL_PROTOS marks
   # "no guard required", identical to the L3 IP-field treatment.
+  # pkt.ttl is L3, like the addresses: no guard.
+  ast.FIELD_TTL: _ALL_PROTOS,
   ast.FIELD_VLAN_ID: _ALL_PROTOS,
   ast.FIELD_VLAN_PRIORITY: _ALL_PROTOS,
 }
@@ -116,6 +118,7 @@ def analyze(program: ast.Program) -> ast.Program:
   # not of any one zone — so they run after the per-zone analysis.
   _assign_global_rate_limit_slots(program)
   _warn_implicit_multizone_rate_limit(program)
+  _warn_conntrack_reachable_by_ipv6(program)
   return program
 
 
@@ -929,6 +932,11 @@ _FIELD_LOCAL_TYPE = {
   ast.FIELD_ICMP6_CODE: ast.LocalType.U16,
   # VLAN fields are u16-typed for Tier 2 binding; the tighter VID/PCP
   # range checks are applied per-field at comparison time.
+  # U16 rather than a byte type: the scalar universe has no u8,
+  # and widening a one-octet field costs nothing while inventing
+  # a seventh scalar for it would cost every pass that matches
+  # on the set.
+  ast.FIELD_TTL: ast.LocalType.U16,
   ast.FIELD_VLAN_ID: ast.LocalType.U16,
   ast.FIELD_VLAN_PRIORITY: ast.LocalType.U16,
 }
@@ -1524,6 +1532,7 @@ _FIELD_TYPE_LABEL = {
   ast.FIELD_ICMP_CODE: "icmp code (u8)",
   ast.FIELD_ICMP6_TYPE: "icmp6 type (u8)",
   ast.FIELD_ICMP6_CODE: "icmp6 code (u8)",
+  ast.FIELD_TTL: "ttl (u8)",
   ast.FIELD_VLAN_ID: "vlan_id (u16)",
   ast.FIELD_VLAN_PRIORITY: "vlan_priority (u16)",
 }
@@ -1570,7 +1579,13 @@ def _check_port_int(value: int, span) -> None:
     )
 
 
+# u16-typed fields whose real range is narrower than a u16, so a
+# literal outside it is a typo rather than a rule. pkt.ttl joins the
+# VLAN fields here: one octet, and `pkt.ttl == 300` can never be true.
+_NARROW_INT_FIELDS = frozenset(ast.VLAN_FIELDS | {ast.FIELD_TTL})
+
 _VLAN_FIELD_LABEL = {
+  ast.FIELD_TTL: "ttl",
   ast.FIELD_VLAN_ID: "vlan_id",
   ast.FIELD_VLAN_PRIORITY: "vlan_priority",
 }
@@ -1602,7 +1617,7 @@ def _check_u16_field_int(field_node, value: int, span) -> None:
   field (ports, u16 locals) uses the 0..65535 port range.
   """
   if (isinstance(field_node, ast.FieldRef)
-      and field_node.name in ast.VLAN_FIELDS):
+      and field_node.name in _NARROW_INT_FIELDS):
     _check_vlan_int(field_node.name, value, span)
   else:
     _check_port_int(value, span)
@@ -1647,6 +1662,35 @@ def _check_comparison_types(cmp: ast.Comparison) -> None:
   operand = cmp.operand
   span = cmp.span
   field_label = _FIELD_TYPE_LABEL.get(field_name, field_name)
+
+  if isinstance(operand, ast.FlowField):
+    # `pkt.<f> <op> flow.<f>` compares the packet against what the
+    # first packet of its flow carried. Only the matching pair is
+    # meaningful: `pkt.ttl != flow.vlan_id` would compare a hop count
+    # to a VLAN id and mean nothing, so it is refused rather than
+    # given a definition nobody would want.
+    want = ast.FLOW_FIELD_SOURCE[operand.name]
+    if field_name != want:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"'{operand.name}' is the remembered form of '{want}', so it "
+          f"can only be compared against '{want}', not '{field_name}'"
+        ),
+        span=span,
+      ))
+    if op not in ("==", "!="):
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"'{op}' is not defined between '{field_name}' and "
+          f"'{operand.name}'. The record either matches this packet or "
+          f"it does not; ordering two hop counts from different points "
+          f"in one flow answers no question anyone asked"
+        ),
+        span=span,
+      ))
+    return
 
   if field_name == ast.FIELD_PROTO:
     if op in ("==", "!="):
@@ -1743,7 +1787,7 @@ def _check_comparison_types(cmp: ast.Comparison) -> None:
       raise _type_error(field_label, op, operand, span)
     return
 
-  if field_name in ast.VLAN_FIELDS:
+  if field_name in _NARROW_INT_FIELDS:
     if op in ("==", "!=", "<", ">", "<=", ">="):
       if not isinstance(operand, ast.IntLiteral):
         raise _type_error(field_label, op, operand, span)
@@ -1862,6 +1906,147 @@ def _walk_operands(node):
       yield from _walk_operands(child)
 
 
+# Fields whose emitted test is gated on `v4_ok`, so a rule containing
+# one in a position that must hold cannot match an IPv6 packet at all.
+# This is the escape hatch that makes the warning below quiet for
+# policies that already say which family they are about.
+_V4_ONLY_FIELDS = (
+  ast.IP_FIELDS | ast.ICMP_FIELDS | frozenset({ast.FIELD_TTL})
+)
+_V6_ONLY_FIELDS = ast.IP6_FIELDS | ast.ICMP6_FIELDS
+
+
+def _conjunctive_fields(node) -> set[str]:
+  """Fields tested in a position that MUST hold for the rule to fire.
+
+  Descends AND but not OR and not NOT, which makes the answer an
+  under-approximation: every field returned really is required. That
+  is the safe direction here — being unsure produces a warning, never
+  a wrongly-silent one.
+  """
+  out: set[str] = set()
+  if node is None:
+    return out
+  if isinstance(node, ast.Comparison):
+    out.add(node.field.name)
+  elif isinstance(node, ast.BoolField):
+    out.add(node.field.name)
+  elif isinstance(node, ast.AndOp):
+    for child in node.operands:
+      out |= _conjunctive_fields(child)
+  return out
+
+
+def _uses_conntrack(node) -> bool:
+  """True if `conntrack(pkt).state` is read anywhere under `node`."""
+  if node is None:
+    return False
+  if isinstance(node, ast.ConntrackStateCompare):
+    return True
+  if isinstance(node, ast.NotOp):
+    return _uses_conntrack(node.inner)
+  if isinstance(node, (ast.AndOp, ast.OrOp)):
+    return any(_uses_conntrack(c) for c in node.operands)
+  return False
+
+
+def _all_fields(node) -> set[str]:
+  """Every field named anywhere under `node`, regardless of position."""
+  out: set[str] = set()
+  if node is None:
+    return out
+  if isinstance(node, ast.Comparison):
+    out.add(node.field.name)
+  elif isinstance(node, ast.BoolField):
+    out.add(node.field.name)
+  elif isinstance(node, ast.NotOp):
+    out |= _all_fields(node.inner)
+  elif isinstance(node, (ast.AndOp, ast.OrOp)):
+    for child in node.operands:
+      out |= _all_fields(child)
+  return out
+
+
+def _warn_conntrack_reachable_by_ipv6(program: ast.Program) -> None:
+  """Say once per zone that conntrack does not cover IPv6.
+
+  v0.4 conntrack is IPv4-only. The datapath is honest about it — an
+  IPv6 frame leaves `ct_state` at 0, which reads as NEW — but the
+  LANGUAGE was not, and that is the defect. An author writes
+
+      allow if conntrack(pkt).state == established
+
+  reads it as "admit return traffic", and gets a rule that admits
+  return traffic on v4 and matches nothing on v6. The usual repair is
+  a permissive v6 rule alongside it, at which point the policy is
+  stateful on one family and open on the other, and nothing said so.
+
+  **Once per zone, not once per rule.** The first version of this
+  check fired per rule unless the rule named an IPv4 field, and it
+  lit up 458 of the 466 conntrack cases in the corpus — because
+  `allow if conntrack(pkt).state == established` IS the idiomatic
+  stateful rule and naming a v4 field in it is unnatural. A warning
+  that fires on 98% of correct uses is not a signal, it is a tax, and
+  the first thing anyone does with it is learn to ignore it. What the
+  author needs to know is one fact about the program, so it is said
+  once.
+
+  Quiet when the zone already handles IPv6 explicitly: a policy that
+  names an IPv6 field somewhere has an author who has thought about
+  the family, and this warning has nothing to tell them.
+  """
+  for zp in program.programs:
+    ct_rules = [r for r in zp.rules if _uses_conntrack(r.condition)]
+    if not ct_rules:
+      continue
+
+    # The unambiguous bug, kept per rule because it is per rule and
+    # because it should be rare: a rule that can ONLY match IPv6 and
+    # tests conntrack anyway. Its `== established` is dead code.
+    v6_only = []
+    for rule in ct_rules:
+      required = _conjunctive_fields(rule.condition)
+      if required & _V4_ONLY_FIELDS:
+        continue
+      hit = sorted(required & _V6_ONLY_FIELDS)
+      if hit:
+        v6_only.append((rule, hit))
+    for rule, hit in v6_only:
+      program.warnings.append(FwlWarning(
+        message=(
+          f"zone {zp.zone_name}: this rule tests "
+          f"conntrack(pkt).state and also requires "
+          f"{', '.join(hit)}, so it only ever sees IPv6 packets — "
+          f"and v0.4 conntrack is IPv4-only, so ct_state is always "
+          f"NEW here. `== established` matches nothing and `== new` "
+          f"matches everything. Track this flow on IPv4, or express "
+          f"the v6 rule without conntrack"
+        ),
+        span=rule.span,
+      ))
+
+    # The zone-wide fact, said once, and only to an author who has
+    # not already shown they are thinking about v6.
+    mentions_v6 = any(
+      _all_fields(r.condition) & _V6_ONLY_FIELDS for r in zp.rules
+    )
+    if mentions_v6:
+      continue
+    program.warnings.append(FwlWarning(
+      message=(
+        f"zone {zp.zone_name}: this policy uses "
+        f"conntrack(pkt).state ({len(ct_rules)} rule"
+        f"{'s' if len(ct_rules) != 1 else ''}) and says nothing "
+        f"about IPv6. v0.4 conntrack is IPv4-only: an IPv6 packet "
+        f"reads NEW whatever the conversation, so these rules are "
+        f"stateful for v4 and have no effect on v6. Decide what v6 "
+        f"should do here — a rule naming pkt.src_ip6/pkt.dst_ip6 "
+        f"silences this"
+      ),
+      span=ct_rules[0].span,
+    ))
+
+
 def _walk_comparisons(node):
   """Yield every Comparison reachable under `node` (pre-order)."""
   if node is None:
@@ -1902,6 +2087,9 @@ def table_refs(program: ast.Program):
   """
   for zp in program.programs:
     for rule in zp.rules:
+      if (rule.action == ast.Action.REMEMBER
+          and isinstance(rule.remember_table, ast.TableRef)):
+        yield rule.remember_table
       for operand in _walk_operands(rule.condition):
         if isinstance(operand, ast.TableRef):
           yield operand
@@ -2010,8 +2198,10 @@ def _resolve_tables(program: ast.Program) -> None:
         message=(
           f"unknown table '{ref.name}'{hint}. Declare it with a "
           f"`table {ref.name} {{ kind = ...  max = ...  source = "
-          f"\"...\" }}` block: an undeclared table cannot be given "
-          f"an empty map, because a rule that never matches is a hole"
+          f"\"...\" }}` block to load it from a file, or with "
+          f"`ttl = ...` instead of `source` to have rules write it: "
+          f"an undeclared table cannot be given an empty map, because "
+          f"a rule that never matches is a hole"
         ),
         span=ref.span,
       ))
@@ -2020,8 +2210,78 @@ def _resolve_tables(program: ast.Program) -> None:
     ref.family = ast.TABLE_KIND_FAMILY[decl.kind]
     referenced.add(decl.name)
 
+  # `referenced` now includes tables that are only written, because a
+  # remember target is a TableRef like any other. Reads are recounted
+  # here so that "written and read by nothing" stays distinguishable
+  # from "declared and used by nothing" -- they are different mistakes
+  # and only one of them costs a map update per packet.
+  read: set[str] = set()
+  for zp in program.programs:
+    for rule in zp.rules:
+      for operand in _walk_operands(rule.condition):
+        if isinstance(operand, ast.TableRef) and operand.resolved:
+          read.add(operand.resolved)
+    if zp.function is not None:
+      for operand in _walk_operands_in_stmts(zp.function.body):
+        if isinstance(operand, ast.TableRef) and operand.resolved:
+          read.add(operand.resolved)
+  for helper in program.helpers:
+    for operand in _walk_operands_in_stmts(helper.body):
+      if isinstance(operand, ast.TableRef) and operand.resolved:
+        read.add(operand.resolved)
+
+  written: set[str] = set()
+  for rule, decl in _remember_targets(program, decls):
+    written.add(decl.name)
+    if decl.kind not in ast.TABLE_EXACT_KINDS:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"`remember ... in {rule.remember_table.name}` writes a table of "
+          f"kind '{decl.kind}', which matches prefixes. A remembered "
+          f"field is one address with no prefix length, and inventing "
+          f"one would make this table behave unlike a fed table that "
+          f"meant something by its masks. Declare it "
+          f"kind = {'ipv4' if decl.kind == 'cidr4' else 'ipv6'}"
+        ),
+        span=rule.span,
+      ))
+    if decl.ttl_s is None:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"`remember ... in {rule.remember_table.name}` writes a table fed "
+          f"from '{decl.source}'. A fed table is replaced wholesale by "
+          f"its source, so a remembered entry would vanish at the next "
+          f"reload. Drop 'source' and give it a 'ttl' instead"
+        ),
+        span=rule.span,
+      ))
+    want = ast.TABLE_KIND_FAMILY[decl.kind]
+    got = "ipv6" if rule.remember_key.name.endswith("6") else "ipv4"
+    if got != want:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"`remember {rule.remember_key.name} in "
+          f"{rule.remember_table.name}` stores an {got} address in a "
+          f"{want} table (kind = {decl.kind})"
+        ),
+        span=rule.span,
+      ))
+
   for decl in program.tables:
-    if decl.name not in referenced:
+    if decl.name in written and decl.name not in read:
+      program.warnings.append(FwlWarning(
+        message=(
+          f"table '{decl.name}' is remembered into but never matched "
+          f"against; every entry it collects is written and read by "
+          f"nothing, and it costs a map update per packet"
+        ),
+        span=decl.span,
+      ))
+      continue
+    if decl.name not in read and decl.name not in written:
       program.warnings.append(FwlWarning(
         message=(
           f"table '{decl.name}' is declared but never matched against; "
@@ -2029,6 +2289,27 @@ def _resolve_tables(program: ast.Program) -> None:
         ),
         span=decl.span,
       ))
+
+
+def _remember_targets(program, decls):
+  """Every `remember` rule paired with the table declaration it writes.
+
+  The target is a TableRef the resolution pass has already bound, so
+  an unknown name has been reported before this runs and the alias has
+  already collapsed to a canonical name. Yields (rule, decl).
+  """
+  for zone_program in program.programs:
+    for rule in zone_program.rules:
+      if rule.action != ast.Action.REMEMBER:
+        continue
+      decl = decls.get(rule.remember_table.resolved)
+      if decl is None:
+        raise AssertionError(
+          f"remember target '{rule.remember_table.name}' reached "
+          f"validation unresolved; the resolution pass should have "
+          f"bound it or refused the program"
+        )
+      yield rule, decl
 
 
 def _check_table_family(

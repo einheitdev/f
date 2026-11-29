@@ -14,10 +14,13 @@
 #include <utility>
 
 #include "f/sysconfig/artifact.h"
+#include "f/sysconfig/chrony.h"
+#include "f/sysconfig/rsyslog.h"
 #include "f/sysconfig/dnsmasq.h"
 #include "f/sysconfig/model.h"
 #include "f/sysconfig/networkd.h"
 #include "f/sysconfig/parse.h"
+#include "f/sysconfig/service_units.h"
 #include "f/sysconfig/sysctl.h"
 #include "f/sysconfig/validate.h"
 
@@ -105,8 +108,8 @@ auto FormatDiagnostics(const std::vector<sc::Diagnostic>& diags)
 
 }  // namespace
 
-auto DefaultActivator() -> Activator {
-  return [](const Activation& act)
+auto DefaultActivator(std::string systemctl) -> Activator {
+  return [systemctl = std::move(systemctl)](const Activation& act)
              -> std::expected<std::string, std::string> {
     std::string report;
     if (!act.networkd_changed.empty()) {
@@ -128,71 +131,112 @@ auto DefaultActivator() -> Activator {
             " (interface name pinning takes effect on next boot)";
       }
     }
-    if (act.dnsmasq_changed) {
+
+    // The units the model implies. This apply owns their lifecycle:
+    // a service bound with `set dhcp` is enabled and started here, and
+    // one that is no longer bound anywhere is stopped here. Before
+    // this, `systemctl enable --now` occurred in firstboot.py and
+    // nowhere else, so the unit set was frozen at provisioning time
+    // and a service bound afterwards was served by nobody while this
+    // report said the configuration had been applied.
+    //
+    // What follows is read back out of systemd. `try-restart` used to
+    // stand here and it exits 0 for a unit it did not touch, which is
+    // the whole class of defect: an exit code is a fact about a
+    // command, never about a service.
+    if (act.model == nullptr) {
+      if (!report.empty()) report += "; ";
+      report +=
+          "the service units were NOT reconciled: this activator was "
+          "given no model to derive them from";
+    } else {
+      sc::ReconcileOptions ropts;
+      ropts.ops = sc::RealSystemdOps(systemctl);
+      if (act.dnsmasq_changed) {
+        ropts.config_changed.push_back("f-dnsmasq.service");
+      }
+      // f-chrony, not the distribution's chrony.service: the image
+      // disables that one as superseded, so restarting it (as this
+      // file used to) restarted nothing and then reported the clock
+      // as not being learned.
+      if (act.chrony_changed) {
+        ropts.config_changed.push_back("f-chrony.service");
+      }
+      auto services = sc::ReconcileServices(*act.model, ropts);
+      auto said = services.Format();
+      if (!services.Ok()) {
+        // A configuration whose service will not run is not an apply
+        // that succeeded with a footnote. `Apply` turns this into
+        // "configuration written but NOT live", which is exactly what
+        // has happened.
+        return std::unexpected(services.FailureDetail());
+      }
+      if (!said.empty()) {
+        if (!report.empty()) report += "; ";
+        report += said;
+      }
+    }
+    if (!act.hostname.empty()) {
       auto [rc, out] = RunCommand(
-          {"systemctl", "try-restart", "f-dnsmasq.service"});
+          {"hostnamectl", "set-hostname", act.hostname});
       if (rc != 0) {
         return std::unexpected(std::format(
-            "restarting f-dnsmasq.service failed ({}): {}", rc,
-            out));
+            "setting the hostname to '{}' failed ({}): {}",
+            act.hostname, rc, out));
       }
       if (!report.empty()) report += "; ";
-      // `try-restart` is a no-op that exits 0 when the unit is not
-      // running, so its exit code says the command was issued and
-      // nothing about the unit. Reporting "restarted" from it meant a
-      // dnsmasq that was `failed` when its config was rewritten stayed
-      // failed and the operator was told otherwise. Ask what the unit
-      // is NOW.
-      auto [srv_rc, srv_out] = RunCommand(
-          {"systemctl", "is-active", "f-dnsmasq.service"});
+      // Sessions already open keep the old name in their prompt, and
+      // an operator who does not know that reads it as the rename
+      // having failed.
+      report += std::format(
+          "hostname is now '{}' (open sessions keep the old one until "
+          "they reconnect)", act.hostname);
+    }
+    if (!act.timezone.empty()) {
+      auto [rc, out] = RunCommand(
+          {"timedatectl", "set-timezone", act.timezone});
+      if (rc != 0) {
+        return std::unexpected(std::format(
+            "setting the timezone to '{}' failed ({}): {}",
+            act.timezone, rc, out));
+      }
+      if (!report.empty()) report += "; ";
+      report += std::format(
+          "timezone is now '{}' (timestamps already written keep the "
+          "offset they were written with)", act.timezone);
+    }
+    if (act.rsyslog_changed) {
+      // Same trap as chrony: `try-restart` exits 0 on a unit that is
+      // not running, so a zero here says the command was issued and
+      // nothing about whether anything is forwarding. The state is
+      // read back and reported, because "logs are going off the box"
+      // is a claim, and this is the only place it can be checked.
+      auto [rc, out] =
+          RunCommand({"systemctl", "try-restart", "rsyslog.service"});
+      if (rc != 0) {
+        return std::unexpected(std::format(
+            "restarting rsyslog.service failed ({}): {}", rc, out));
+      }
+      auto [srv_rc, srv_out] =
+          RunCommand({"systemctl", "is-active", "rsyslog.service"});
       std::string state = srv_out;
       while (!state.empty() &&
              (state.back() == '\n' || state.back() == '\r')) {
         state.pop_back();
       }
+      if (!report.empty()) report += "; ";
       if (state == "active") {
-        report += "f-dnsmasq restarted (active)";
-      } else if (state == "inactive" && !act.serves_dhcp_or_dns) {
-        // Legitimate on a box that serves neither DHCP nor DNS: the
-        // config was written and nothing is running to read it. Said
-        // plainly, because "restarted" implies something is serving.
-        report += "f-dnsmasq config written, unit not running "
-                  "(inactive)";
-      } else if (state == "inactive") {
-        // NOT legitimate, and until now it read identically to the
-        // case above. This model binds DHCP or DNS to a zone and
-        // nothing is serving it.
-        //
-        // `try-restart` is a no-op on a unit that was never started,
-        // and nothing else enables one: `systemctl enable --now`
-        // occurs in deploy/firstboot/firstboot.py and nowhere else in
-        // this tree, so the units are planned once at provisioning
-        // time from whatever the model bound THEN. A service bound
-        // afterwards — with `set dhcp`, with `set dns`, or by editing
-        // the file — is started by nobody, and firstboot's own
-        // parting message says that binding a service and running
-        // `apply system` is what turns them on. It is not.
-        //
-        // Naming the command is the interim. Closing it properly is a
-        // decision rather than a patch: either these verbs plan units
-        // the way firstboot does, or this apply enables them, or
-        // there is a verb. See the deployment walk of 2026-08-15.
-        report +=
-            "f-dnsmasq config written and the unit is NOT RUNNING, so "
-            "the DHCP/DNS this configuration binds is being served by "
-            "nobody. Nothing here enables it: `sudo systemctl enable "
-            "--now f-dnsmasq`, then `show services` to check ANSWERS "
-            "ON";
+        report += "rsyslog restarted (forwarding live)";
       } else {
-        report += std::format(
-            "f-dnsmasq config written but the unit is '{}' — it is "
-            "NOT serving the configuration that was just applied "
-            "(`systemctl status f-dnsmasq` for why)",
-            state.empty() ? "unknown" : state);
+        report += "log forwarding is configured but rsyslog is " +
+                  state + " — NOTHING is leaving this box";
       }
-      (void)srv_rc;
     }
-    if (report.empty()) report = "nothing needed reloading";
+
+    if (report.empty()) {
+      report = "nothing needed reloading and every service unit was "
+               "already in the state the model asks for";
+    }
     return report;
   };
 }
@@ -206,7 +250,9 @@ auto NullActivator() -> Activator {
 
 SystemBackend::SystemBackend(SystemBackendOptions opts)
     : opts_(std::move(opts)) {
-  if (!opts_.activate) opts_.activate = DefaultActivator();
+  if (!opts_.activate) {
+    opts_.activate = DefaultActivator(opts_.systemctl_path);
+  }
 
   // The baseline is the configuration the box was running when confd
   // first came up. It is what an empty candidate means, so the
@@ -363,12 +409,13 @@ auto SystemBackend::Apply(const cc::Candidate& candidate)
   }
 
   Activation activation;
+  // networkd units only. The forwarding drop-in used to be appended
+  // here, so a change to it alone ran `networkctl reload` -- which
+  // does not read sysctl.d, and on a host whose every port is
+  // externally addressed is a reload of somebody else's network that
+  // nothing asked for.
   activation.networkd_changed = net->changed;
-  activation.serves_dhcp_or_dns =
-      !parsed->dhcp.empty() || !parsed->dns.empty();
-  if (sysctl->changed) {
-    activation.networkd_changed.push_back(sysctl->unit.path);
-  }
+  activation.model = &*parsed;
 
   auto plan = sc::PlanDnsmasq(*parsed);
   std::string dnsmasq_note = "no service is bound to a zone";
@@ -388,6 +435,72 @@ auto SystemBackend::Apply(const cc::Candidate& candidate)
     activation.dnsmasq_changed = dm->changed;
     dnsmasq_note = dm->changed ? "dnsmasq config rewritten"
                                : "dnsmasq config unchanged";
+  }
+
+  // The time backend was written, tested and never called. `set ntp`
+  // wrote the model and nothing rendered it, so a box told where to
+  // get the time went on getting it from wherever it already did --
+  // and `show time` reported the truth about a clock nobody had
+  // actually configured.
+  // Identity is applied the same way everything else is: the model
+  // says what it should be, the activator makes it so, and a config
+  // written with nothing acting on it is the failure this apply path
+  // already had once with chrony.
+  // With `addressing: external` the validator has already refused a
+  // hostname or timezone (SC083); this is the same promise kept at the
+  // one place that runs the commands.
+  const bool owns_identity =
+      parsed->addressing != sc::Addressing::kExternal;
+  if (owns_identity && !parsed->hostname.empty()) {
+    char current[256] = {};
+    if (::gethostname(current, sizeof(current) - 1) != 0 ||
+        parsed->hostname != current) {
+      activation.hostname = parsed->hostname;
+    }
+  }
+  if (owns_identity && !parsed->timezone.empty()) {
+    std::error_code tz_ec;
+    const auto link =
+        std::filesystem::read_symlink("/etc/localtime", tz_ec);
+    const std::string want = "/usr/share/zoneinfo/" + parsed->timezone;
+    if (tz_ec || link.string() != want) {
+      activation.timezone = parsed->timezone;
+    }
+  }
+
+  auto chrony_plan = sc::PlanChrony(*parsed);
+  std::string chrony_note = "no time source or server is configured";
+  activation.uses_time = chrony_plan.needed;
+  if (chrony_plan.needed) {
+    sc::ChronyOptions ch_opts;
+    ch_opts.conf_path = opts_.chrony_conf;
+    ch_opts.refuse_on_drift = !force;
+    auto ch = sc::ApplyChrony(*parsed, ch_opts);
+    if (!ch) {
+      auto code = ch.error().code == sc::BackendError::kToolMissing
+                      ? cc::ApplyError::Unavailable
+                      : cc::ApplyError::HardwareRejected;
+      return std::unexpected(Fail(code, ch.error().message));
+    }
+    activation.chrony_changed = ch->changed;
+    chrony_note = ch->changed ? "chrony config rewritten"
+                              : "chrony config unchanged";
+  }
+
+  // Log forwarding. Applied unconditionally rather than behind a
+  // `needed` gate like chrony, because removing the last collector
+  // has to take the artifact with it — a config still forwarding to
+  // a decommissioned collector is worse than one forwarding nowhere.
+  {
+    sc::RsyslogOptions rs_opts;
+    rs_opts.conf_path = opts_.rsyslog_conf;
+    rs_opts.refuse_on_drift = !force;
+    auto rs = sc::ApplyRsyslog(*parsed, rs_opts);
+    if (!rs) {
+      return std::unexpected(Fail(cc::ApplyError::HardwareRejected,
+                                  rs.error().message));
+    }
+    activation.rsyslog_changed = rs->changed;
   }
 
   // The configuration itself becomes the running one only once
@@ -414,6 +527,21 @@ auto SystemBackend::Apply(const cc::Candidate& candidate)
   std::string report = std::format(
       "revision {}: {} networkd unit(s) written, {}; {}", digest,
       net->changed.size(), dnsmasq_note, *activated);
+  const auto ownership = sc::DescribeAddressing(*parsed);
+  if (!ownership.host_owns.empty()) {
+    report += "; " + ownership.host_owns;
+    if (!net->removed.empty()) {
+      // Removing the units f wrote earlier is f cleaning up its own
+      // files. Reloading networkd so the host's units take over would
+      // be f acting on the host's network, which is the one thing
+      // this mode promises not to do.
+      report += std::format(
+          "; {} networkd unit(s) f wrote earlier were removed, and "
+          "stop applying when the host next reloads networkd or "
+          "boots",
+          net->removed.size());
+    }
+  }
   {
     std::lock_guard<std::mutex> lock(mu_);
     last_report_ = report;

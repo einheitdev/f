@@ -32,6 +32,12 @@ class Action(Enum):
   DROP = "drop"
   LOG = "log"
   COUNT = "count"
+  # CONVERSATIONAL_RULES.md: `remember <operand> in <table>`.
+  # Non-terminal like COUNT -- it writes a table entry and falls
+  # through. This is the only verb that mutates state the policy
+  # itself can read back on a later packet; conntrack and NAT
+  # inserts are emitted machinery, not something a rule asked for.
+  REMEMBER = "remember"
   # v0.4 Phase 6.3: `redirect to <zone>` — a terminal action that sends
   # the packet out the destination zone's interface(s) via
   # bpf_redirect_map(). The target zone is carried on Rule.redirect_zone
@@ -122,6 +128,19 @@ FIELD_ICMP6_TYPE = "pkt.icmp6.type"
 FIELD_ICMP6_CODE = "pkt.icmp6.code"
 # v0.4 VLAN 802.1Q fields. L2 constructs — no protocol guard needed
 # (FWL_V04_SPEC.md "VLAN 802.1Q / Type rules").
+# v0.4 IPv4 header TTL. An L3 field like the addresses, readable on
+# any IPv4 frame with no protocol guard. It exists because a packet
+# forged by a machine that is not on the path almost never carries
+# the TTL the rest of its flow does, and no other firewall language
+# can name it (CONVERSATIONAL_RULES.md).
+FIELD_TTL = "pkt.ttl"
+# The per-flow record. `flow.ttl` is what the first packet of this
+# flow carried; a later packet disagreeing with it did not come
+# from where the rest of the flow came from.
+FIELD_FLOW_TTL = "flow.ttl"
+FLOW_FIELDS = frozenset({FIELD_FLOW_TTL})
+# flow.<field> -> the pkt.<field> it is the remembered form of.
+FLOW_FIELD_SOURCE = {FIELD_FLOW_TTL: FIELD_TTL}
 FIELD_VLAN_ID = "pkt.vlan_id"
 FIELD_VLAN_PRIORITY = "pkt.vlan_priority"
 # v0.4 conntrack accessor. `conntrack(pkt).state` is a ct_state-typed
@@ -151,7 +170,25 @@ VLAN_FIELDS = frozenset({FIELD_VLAN_ID, FIELD_VLAN_PRIORITY})
 VLAN_FIELD_MAX = {
   FIELD_VLAN_ID: 4095,
   FIELD_VLAN_PRIORITY: 7,
+  # One octet in the IPv4 header. A literal above 255 is a typo,
+  # not a rule, and saying so at compile time beats a comparison
+  # that can never be true.
+  FIELD_TTL: 255,
 }
+
+
+@dataclass(frozen=True)
+class FlowField:
+  """A read of the per-flow record, e.g. `flow.ttl`.
+
+  Not a FieldRef: it is not read from the packet in front of the
+  program but from what the first packet of this flow carried. A
+  comparison against it is FALSE when no record exists, which makes
+  the first packet of a flow the one that defines the baseline rather
+  than the one that trips every rule written against it.
+  """
+  name: str
+  span: "Span"
 
 
 @dataclass(frozen=True)
@@ -474,6 +511,11 @@ class Rule:
   # (None otherwise).
   nat_addr: int | None = None
   nat_port: int | None = None
+  # Set only for REMEMBER actions: what to store and where. `remember_key`
+  # is the operand whose value becomes the key; `remember_table` names the
+  # table it is written into.
+  remember_key: object | None = None
+  remember_table: str | None = None
 
 
 @dataclass(frozen=True)
@@ -686,13 +728,22 @@ class ZoneDecl:
 # different emission strategy (a hash on a scalar, not a prefix trie)
 # and are deliberately not admitted yet: an unimplemented kind that
 # parses is worse than one that does not.
-TABLE_KINDS: tuple[str, ...] = ("cidr4", "cidr6")
+TABLE_KINDS: tuple[str, ...] = ("cidr4", "cidr6", "ipv4", "ipv6")
 
 # kind -> the address family its entries and its LHS field must have.
 TABLE_KIND_FAMILY: dict[str, str] = {
   "cidr4": "ipv4",
   "cidr6": "ipv6",
+  "ipv4": "ipv4",
+  "ipv6": "ipv6",
 }
+
+# The prefix kinds are tries and match a range; the exact kinds are
+# hashes and match one address. A rule can only write the exact kinds:
+# `remember pkt.src_ip` has one address to store and no prefix length
+# to invent, and inventing /32 would silently make a learned table
+# behave differently from a fed one that meant something by its masks.
+TABLE_EXACT_KINDS: frozenset[str] = frozenset({"ipv4", "ipv6"})
 
 
 @dataclass(frozen=True)
@@ -712,8 +763,13 @@ class TableDecl:
   name: str
   kind: str
   max_entries: int
-  source: str
+  # None for a table rules write. Exactly one of `source` and `ttl_s`
+  # is set: a fed table has a file behind it, a learned table has an
+  # expiry instead, because nothing else would ever remove an entry a
+  # rule inserted and an unbounded table is a denial of service.
+  source: str | None
   span: Span
+  ttl_s: int | None = None
 
 
 @dataclass(frozen=True)

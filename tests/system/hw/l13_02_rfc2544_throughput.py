@@ -492,8 +492,24 @@ def trial(dut, gen, pps, seconds, mix, mode):
   }
 
 def search(dut, gen, seconds, mix, mode, tolerance, log,
-           precision=0.02):
-  """Binary search for the highest per-port rate with no loss."""
+           precision=0.02, confirm=1):
+  """Binary search for the highest per-port rate with no loss.
+
+  A FAILING trial is retried `confirm` times before it is believed.
+  One trial deciding a bracket is what made this instrument unable to
+  repeat itself: the rig has a loss floor of the same order as the
+  tolerance it is usually run at, so a single unlucky trial trips the
+  bound, the bisection converges below the true value, and the answer
+  sticks. It read broadcast traffic at 2,714,575 pps on one run and
+  1,805,923 on the next -- a 33% spread that was reported as a
+  property of broadcast.
+
+  Only failures are retried, and the asymmetry is deliberate. A false
+  failure caps `hi` and can never be undone by anything later in the
+  search. A false success raises `lo`, and the next probe above it
+  gets its own chance to fail. Retrying both would double the whole
+  search to fix half the problem.
+  """
   lo, hi = 0, mix.line_rate_pps()
   best = None
   # Start at line rate: if the box handles it, there is nothing to
@@ -503,7 +519,26 @@ def search(dut, gen, seconds, mix, mode, tolerance, log,
   while True:
     t = trial(dut, gen, probe, seconds, mix, mode)
     log.append(t)
-    ok = t['loss_pct'] <= tolerance and t['generator_achieved'] >= 0.95
+
+    def passed(x):
+      return (x['loss_pct'] <= tolerance
+              and x['generator_achieved'] >= 0.95)
+
+    ok = passed(t)
+    retried = 0
+    while not ok and retried < confirm:
+      retried += 1
+      again = trial(dut, gen, probe, seconds, mix, mode)
+      again['confirming'] = True
+      log.append(again)
+      if passed(again):
+        # The floor is close enough to the tolerance to flip a verdict.
+        # Say so: it is the difference between a measurement and a
+        # coin toss, and the operator should know which they have.
+        print(f'    {probe:>10,} pps  retry {retried} PASSED after a '
+              f'failing trial -- loss floor is near the tolerance',
+              flush=True)
+        t, ok = again, True
     why = ('ok' if ok else
            f'loss {t["loss_pct"]}%' if t['loss_pct'] > tolerance else
            f'generator only reached {t["generator_achieved"] * 100:.0f}%')

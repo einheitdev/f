@@ -15,12 +15,15 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <system_error>
+#include <utility>
+#include <vector>
 
 #include "f/bpf_loader.h"
 
@@ -236,6 +239,82 @@ TEST_F(TableSpecTest, AbsentTablesBlockYieldsNoTables) {
   EXPECT_TRUE(specs->empty());
 }
 
+TEST_F(TableSpecTest, ParsesATableTheRulesWrite) {
+  // `remember ... in <table>` needs no feed and carries a ttl instead.
+  // Requiring a source here is what refused these before the daemon
+  // knew about them, and it refused them at load time on a box that
+  // was about to carry traffic.
+  WriteManifest(R"({
+  "tables": {
+    "seen": {
+      "id": 0,
+      "map": "fwl_lrn_7208794",
+      "kind": "ipv4",
+      "max": 1000,
+      "source": null,
+      "ttl": 60,
+      "lifetime": "learned",
+      "referenced": true
+    }
+  }
+})");
+  auto specs = ParseTableSpecs(scratch_.string());
+  ASSERT_TRUE(specs.has_value()) << specs.error().message;
+  ASSERT_EQ(specs->size(), 1u);
+  const TableSpec& s = specs->front();
+  EXPECT_TRUE(s.learned);
+  EXPECT_EQ(s.ttl_s, 60u);
+  EXPECT_EQ(s.map_name, "fwl_lrn_7208794");
+  EXPECT_FALSE(s.v6);
+  // No feed, so nothing should have been read into `source`.
+  EXPECT_TRUE(s.source.empty());
+}
+
+TEST_F(TableSpecTest, AWrittenTableWithoutATtlIsRefused) {
+  // Entries would never expire and the map would fill with history
+  // nobody asked to keep.
+  WriteManifest(R"({
+  "tables": {
+    "seen": {
+      "id": 0,
+      "map": "fwl_lrn_7208794",
+      "kind": "ipv4",
+      "max": 1000,
+      "source": null,
+      "referenced": true
+    }
+  }
+})");
+  auto specs = ParseTableSpecs(scratch_.string());
+  ASSERT_FALSE(specs.has_value());
+  EXPECT_NE(specs.error().message.find("declares no ttl"),
+            std::string::npos)
+      << specs.error().message;
+}
+
+TEST_F(TableSpecTest, AWrittenIpv6TableIsBothV6AndLearned) {
+  WriteManifest(R"({
+  "tables": {
+    "seen6": {
+      "id": 2,
+      "map": "fwl_lrn_a1b2c3d",
+      "kind": "ipv6",
+      "max": 500,
+      "source": null,
+      "ttl": 604800,
+      "lifetime": "learned",
+      "referenced": true
+    }
+  }
+})");
+  auto specs = ParseTableSpecs(scratch_.string());
+  ASSERT_TRUE(specs.has_value()) << specs.error().message;
+  ASSERT_EQ(specs->size(), 1u);
+  EXPECT_TRUE(specs->front().v6);
+  EXPECT_TRUE(specs->front().learned);
+  EXPECT_EQ(specs->front().ttl_s, 604800u);
+}
+
 TEST_F(TableSpecTest, ParsesTheDeclarationTheCompilerShips) {
   // Copied from `fwl compile --bundle` output. The bundle carries the
   // declaration and NOT a single prefix: the file lives on the
@@ -248,6 +327,8 @@ TEST_F(TableSpecTest, ParsesTheDeclarationTheCompilerShips) {
       "kind": "cidr4",
       "max": 100000,
       "source": "/var/lib/f/feeds/corp.txt",
+      "ttl": null,
+      "lifetime": "external",
       "referenced": true
     },
     "v6_blocklist": {
@@ -256,6 +337,8 @@ TEST_F(TableSpecTest, ParsesTheDeclarationTheCompilerShips) {
       "kind": "cidr6",
       "max": 100,
       "source": "/var/lib/f/feeds/corp6.txt",
+      "ttl": null,
+      "lifetime": "external",
       "referenced": true
     }
   }
@@ -1667,6 +1750,80 @@ TEST_F(BundleKernelFloorTest, ABundleWithNoFloorIsNotChecked) {
   ASSERT_FALSE(res.has_value());
   EXPECT_EQ(res.error().message.find("needs kernel"), std::string::npos)
       << res.error().message;
+}
+
+// RELEASE_GAP_MAP.md I-A4. A cold attach used to pass DRV_MODE alone,
+// which replaces whatever is on the interface: on a Kubernetes node,
+// the CNI's program. Ours is told apart by name, because an XDP
+// attachment outlives fd and a restart must still be able to take its
+// own interfaces back.
+TEST(IncumbentXdpTest, RecognisesOnlyWhatFwlEmits) {
+  EXPECT_TRUE(IsFwlXdpProgramName("fwl_prog"));
+  EXPECT_TRUE(IsFwlXdpProgramName("fwl_stage_0"));
+  EXPECT_TRUE(IsFwlXdpProgramName("fwl_stage_12"));
+  // Cilium's and Calico's XDP entry points, and the unnamed case.
+  EXPECT_FALSE(IsFwlXdpProgramName("cil_xdp_entry"));
+  EXPECT_FALSE(IsFwlXdpProgramName("calico_xdp_main"));
+  EXPECT_FALSE(IsFwlXdpProgramName("xdp_dispatcher"));
+  EXPECT_FALSE(IsFwlXdpProgramName(""));
+  EXPECT_FALSE(IsFwlXdpProgramName("fw_prog"));
+}
+
+TEST(IncumbentXdpTest, AnAbsentInterfaceHasNoIncumbent) {
+  // No such ifindex: the query fails, and that must read as "nothing
+  // attached" rather than as a foreign program that blocks the load.
+  const IncumbentXdp inc = QueryIncumbentXdp(0x7ffffff0);
+  EXPECT_EQ(inc.id, 0u);
+  EXPECT_TRUE(inc.name.empty());
+}
+
+TEST(FillDevmapTest, WritesEverySlotDenseFromZero) {
+  // The datapath matches a route's egress ifindex against every slot a
+  // zone declares and treats an empty slot 0 as "nothing known about
+  // this zone". Until that match existed it read slot 0 alone, so the
+  // second interface of a zone was written here and never read.
+  std::vector<std::pair<uint32_t, uint32_t>> writes;
+  auto failed = FillDevmap({7, 3, 12}, [&](uint32_t slot, uint32_t ifindex) {
+    writes.emplace_back(slot, ifindex);
+    return 0;
+  });
+  EXPECT_FALSE(failed.has_value());
+  EXPECT_EQ(writes, (std::vector<std::pair<uint32_t, uint32_t>>{
+                        {0, 7}, {1, 3}, {2, 12}}));
+}
+
+TEST(FillDevmapTest, AnEmptyZoneWritesNothing) {
+  int calls = 0;
+  auto failed = FillDevmap({}, [&](uint32_t, uint32_t) {
+    ++calls;
+    return 0;
+  });
+  EXPECT_FALSE(failed.has_value());
+  EXPECT_EQ(calls, 0);
+}
+
+TEST(FillDevmapTest, TheFirstFailedWriteIsReportedAndStopsTheFill) {
+  // The return code used to be ignored, so a slot that did not take was
+  // an interface no routed frame could leave through, with the load
+  // reporting success. It is now the caller's reason to refuse.
+  std::vector<uint32_t> slots;
+  auto failed = FillDevmap({7, 3, 12}, [&](uint32_t slot, uint32_t) {
+    slots.push_back(slot);
+    return slot == 1 ? -E2BIG : 0;
+  });
+  ASSERT_TRUE(failed.has_value());
+  EXPECT_EQ(failed->slot, 1u);
+  EXPECT_EQ(failed->ifindex, 3);
+  EXPECT_EQ(failed->error, E2BIG);
+  EXPECT_EQ(slots, (std::vector<uint32_t>{0, 1}));
+}
+
+TEST(FillDevmapTest, APositiveReturnIsStillAFailure) {
+  // libbpf returns -errno; a raw syscall wrapper returns -1 and sets
+  // errno. Neither is success, and the error is reported positive.
+  auto failed = FillDevmap({5}, [](uint32_t, uint32_t) { return 1; });
+  ASSERT_TRUE(failed.has_value());
+  EXPECT_EQ(failed->error, 1);
 }
 }  // namespace
 }  // namespace f

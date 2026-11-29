@@ -331,12 +331,27 @@ def _manifest_tables(program: ast.Program) -> dict:
   referenced = {t.name for t in _referenced_tables(program)}
   tables: dict[str, dict] = {}
   for decl in program.tables:
+    # A written table lives under a different map name and a different
+    # adoption rule. The name comes from the same function the emitter
+    # calls, never from a second copy of the rule here: a manifest that
+    # disagreed with the object would send `fd` looking for a pin that
+    # does not exist, and it would find that out at load time on a box
+    # that was about to carry traffic.
+    learned = decl.ttl_s is not None
+    names = emitter.MapNames()
+    map_name = (names.learned_table(decl.name) if learned
+                else names.table(ids[decl.name]))
     tables[decl.name] = {
       "id": ids[decl.name],
-      "map": emitter.MapNames().table(ids[decl.name]),
+      "map": map_name,
       "kind": decl.kind,
       "max": decl.max_entries,
       "source": decl.source,
+      "ttl": decl.ttl_s,
+      # POLICY / EXTERNAL / LEARNED, so the daemon does not re-derive
+      # the adoption rule from the shape of the other fields.
+      "lifetime": (emitter.MapLifetime.LEARNED.value if learned
+                   else emitter.MapLifetime.EXTERNAL.value),
       # Whether any rule reads it. `fd` fills only the tries that
       # exist, and a declared-but-unmatched table has no map in any
       # object — so this is the daemon's instruction not to go looking

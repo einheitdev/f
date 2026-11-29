@@ -4,7 +4,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fwl"
-version = "0.1.0"
+# The version is the repository's VERSION file, through the link at
+# fwl/VERSION, so the compiler and the daemon carry one number.
+dynamic = ["version"]
 description = "FWL — Firewall Language compiler for eBPF/XDP"
 requires-python = ">=3.11"
 dependencies = [
@@ -41,4 +43,7 @@ include = ["fwl*"]
 # reached was an appliance, where it means the datapath is running the
 # policy it booted with and can never be given another.
 [tool.setuptools.package-data]
-fwl = ["*.lark"]
+fwl = ["*.lark", "VERSION"]
+
+[tool.setuptools.dynamic]
+version = {file = "fwl/VERSION"}

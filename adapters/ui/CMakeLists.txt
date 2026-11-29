@@ -32,12 +32,9 @@ target_link_libraries(einheit_ui_adapter_fw PUBLIC
   nlohmann_json::nlohmann_json
 )
 
+# F_UI_FW_TEMPLATES_DIR is decided in the top-level CMakeLists.txt: the
+# source tree for a development build, the installed tree otherwise.
+# The install rule for these pages is there too, beside the framework's.
 target_compile_definitions(einheit_ui_adapter_fw PRIVATE
-  EINHEIT_UI_ADAPTER_FW_TEMPLATES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/templates"
-)
-
-install(
-  DIRECTORY templates/
-  DESTINATION share/einheit-ui/adapters/fw/templates
-  FILES_MATCHING PATTERN "*.inja"
+  EINHEIT_UI_ADAPTER_FW_TEMPLATES_DIR="${F_UI_FW_TEMPLATES_DIR}"
 )

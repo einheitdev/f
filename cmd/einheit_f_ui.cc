@@ -7,6 +7,7 @@
 /// deployed. Every page here asks `fd` over the control socket, which
 /// is why this binary needs no capability of any kind.
 
+#include <chrono>
 #include <cstdlib>
 #include <format>
 #include <iostream>
@@ -17,17 +18,62 @@
 #include <spdlog/spdlog.h>
 
 #include "adapters/fw/ui_adapter.h"
+#include "einheit/ui/app.h"
+#include "einheit/ui/auth/authenticator.h"
+#include "einheit/ui/auth/routes.h"
 #include "einheit/ui/render/template_engine.h"
 #include "einheit/ui/route.h"
 #include "einheit/ui/server.h"
 #include "einheit/ui/stream.h"
 #include "einheit/ui/theme.h"
 
+// The framework's TLS branch is `#ifdef CROW_ENABLE_SSL`
+// (ui/src/server.cc:90). That define comes from the Crow target, and
+// `f/cmake/deps.cmake` set it OFF — and won, because it is included
+// long before the framework declares its own Crow with SSL ON and
+// FetchContent's first declaration wins. So this binary could not
+// serve TLS on any box, whatever it was passed, and nothing said so:
+// the flags simply produced a confusing "both must be provided".
+//
+// Failing the BUILD is the guard, because every other symptom of this
+// is silence.
+// To fix: set CROW_ENABLE_SSL ON in cmake/deps.cmake.
+#ifndef CROW_ENABLE_SSL
+#error "einheit-f-ui cannot serve TLS without CROW_ENABLE_SSL"
+#endif
+
 auto main(int argc, char** argv) -> int {
   CLI::App app{
       "einheit-f-ui — f firewall web dashboard"};
-  std::string bind = "0.0.0.0";
+  // Loopback by default. This process serves the whole firewall state
+  // (the loaded ruleset, the zone topology, the NAT table, live
+  // conntrack), so reaching it from elsewhere is a deliberate act:
+  //
+  //   - every page needs a login (`--users-file`, created with
+  //     `einheit-f set ui user`), and there is no default account, so
+  //     a fresh box serves only a page saying how to make one;
+  //   - plain HTTP on anything but loopback refuses to start unless
+  //     `--insecure-http` says to, because a password and a session
+  //     cookie would cross the network in clear. Give --tls-cert and
+  //     --tls-key, or reach loopback through an SSH tunnel.
+  //
+  // The default was 0.0.0.0 until 2026-08-16. Combined with a shipped
+  // unit that passed --bind 0.0.0.0 --port 443 and a firstboot policy
+  // that admitted 443 on the UPLINK zone, a stock box published all of
+  // the above to the internet with no login at all.
+  std::string bind = "127.0.0.1";
   uint16_t port = 7542;
+  // Empty means plaintext. The framework serves TLS when both are set
+  // (`ui/src/server.cc:90`) and errors when only one is
+  // (`ServerError::TlsConfigFailed`), so a half-configured box fails
+  // loudly rather than quietly serving cleartext on 443.
+  std::string tls_cert;
+  std::string tls_key;
+  bool insecure_http = false;
+  // Root's file, mode 0640, group www-data: the unit's user reads it,
+  // nobody else sees the hashes. Written only by `set ui user`.
+  std::string users_file = "/etc/f/ui-users";
+  int session_idle_min = 15;
   std::string fd_socket = "ipc:///run/f/control.sock";
   int sample_ms = 1000;
   std::string templates_dir;
@@ -36,6 +82,18 @@ auto main(int argc, char** argv) -> int {
 
   app.add_option("--bind", bind, "Bind address");
   app.add_option("--port", port, "TCP port");
+  app.add_option("--tls-cert", tls_cert,
+                 "PEM certificate chain; enables HTTPS with --tls-key");
+  app.add_option("--tls-key", tls_key,
+                 "PEM private key; enables HTTPS with --tls-cert");
+  app.add_flag("--insecure-http", insecure_http,
+               "Serve plain HTTP on a non-loopback --bind anyway; "
+               "logins then cross the network in clear");
+  app.add_option("--users-file", users_file,
+                 "Web UI accounts (einheit-f set ui user ...)");
+  app.add_option("--session-idle-minutes", session_idle_min,
+                 "Log a session out after this long unused")
+      ->check(CLI::Range(1, 24 * 60));
   app.add_option("--socket", fd_socket,
                  "fd control socket endpoint");
   app.add_option("--sample-ms", sample_ms,
@@ -71,10 +129,13 @@ auto main(int argc, char** argv) -> int {
   einheit::ui::render::TemplateEngine engine(
       std::move(tcfg));
 
-  crow::SimpleApp crow_app;
+  einheit::ui::App crow_app;
   einheit::ui::ServerConfig scfg;
   scfg.bind_addr = bind;
   scfg.port = port;
+  scfg.tls_cert_path = tls_cert;
+  scfg.tls_key_path = tls_key;
+  scfg.insecure_http = insecure_http;
   if (!assets_dir.empty()) {
     scfg.assets_dir = assets_dir;
   }
@@ -88,6 +149,27 @@ auto main(int argc, char** argv) -> int {
     std::cerr << std::format("server config: {}\n",
                              r.error().message);
     return 1;
+  }
+
+  // The gate goes on before a single data route exists. It is a
+  // middleware on the app type, so every route mounted after this,
+  // including the adapter's and the /events socket, passes it.
+  einheit::ui::auth::AuthenticatorConfig acfg;
+  acfg.users_path = users_file;
+  acfg.session.idle_timeout = std::chrono::minutes(session_idle_min);
+  einheit::ui::auth::Authenticator authn(acfg);
+  einheit::ui::auth::GateConfig gcfg;
+  gcfg.product = adapter->DisplayName();
+  gcfg.secure_cookie = !tls_cert.empty() && !tls_key.empty();
+  // What the login and setup pages load, and nothing else. Neither
+  // carries any firewall state.
+  gcfg.public_paths = {"/assets/base.css", "/theme.css"};
+  gcfg.setup_command = "sudo einheit-f set ui user <name> role admin";
+  einheit::ui::auth::InstallAuth(crow_app, authn, &engine, gcfg);
+  if (authn.State() != einheit::ui::auth::DirectoryState::Ready) {
+    spdlog::warn("no usable web UI account in {}: serving only the setup "
+                 "page until `{}` creates one",
+                 users_file, gcfg.setup_command);
   }
 
   einheit::ui::EventStream events(engine);

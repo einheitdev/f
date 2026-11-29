@@ -6,8 +6,10 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <format>
 #include <fstream>
 #include <print>
 #include <string>
@@ -17,11 +19,12 @@
 #include <CLI/CLI.hpp>
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
-#include <yaml-cpp/yaml.h>
 
 #include "f/bundle_guard.h"
 #include "f/bundle_verify.h"
+#include "f/config.h"
 #include "f/engine.h"
+#include "f/paths.h"
 #include "f/route_mgr.h"
 
 namespace {
@@ -32,31 +35,29 @@ void SignalHandler(int) {
   g_interrupted.store(true, std::memory_order_release);
 }
 
-/// Anti-lockout settings from the `bundle:` config block.
-struct BundleConfig {
-  int max_attempts = 2;
-  f::GuardPolicy policy = f::GuardPolicy::kFallback;
-};
-
-/// File-watcher settings from the `watch:` config block.
-struct WatchConfig {
-  bool enabled = false;
-  std::string source;
-  std::string compiled_dir;
-  std::string fwl = "fwl";
-  int interval_s = 5;
-};
-
 auto RunEngine(const std::string& sock_addr,
                const std::string& pin_path,
                const std::string& bundle_dir,
-               const WatchConfig& watch,
-               const BundleConfig& bundle) -> int {
+               const f::DaemonConfig& cfg,
+               const std::string& config_path,
+               const std::string& log_level) -> int {
   f::Engine engine;
+  // Where a runtime log level goes to survive a restart, and what is
+  // running now so `show status` reports the level rather than a
+  // belief about it.
+  engine.config_path = config_path;
+  engine.log_level = log_level;
   // Set before EngineInit, because EngineInit is where the guard runs
   // and the guard runs before anything opens the bundle.
-  engine.guard.max_attempts = bundle.max_attempts;
-  engine.guard.policy = bundle.policy;
+  engine.guard.max_attempts = cfg.bundle_max_attempts;
+  engine.guard.policy = cfg.bundle_policy;
+  // Before EngineInit, which is where conntrack is enabled and logs
+  // the timeout it is using. Set after, the log line would report
+  // the default and the sweep would run at the configured value.
+  // Before EngineInit, which binds and secures the control socket.
+  engine.control_group = cfg.control_group;
+  engine.conntrack.timeout_s = cfg.conntrack_timeout_s;
+  engine.conntrack.gc_interval_s = cfg.conntrack_gc_interval_s;
   auto res = f::EngineInit(
       engine, sock_addr, pin_path, bundle_dir);
   if (!res) {
@@ -76,26 +77,30 @@ auto RunEngine(const std::string& sock_addr,
   // on-demand reload updates the same `current` symlink the cold-boot
   // path reads.
   std::string compiled_dir =
-      watch.compiled_dir.empty() ? bundle_dir : watch.compiled_dir;
-  engine.watcher.source_path = watch.source;
+      cfg.watch_compiled_dir.empty() ? bundle_dir
+                                    : cfg.watch_compiled_dir;
+  engine.watcher.source_path = cfg.watch_source;
   engine.watcher.compiled_dir = compiled_dir;
-  if (!watch.fwl.empty()) engine.watcher.fwl_path = watch.fwl;
+  if (!cfg.watch_fwl.empty()) {
+    engine.watcher.fwl_path = cfg.watch_fwl;
+  }
 
   // The polling thread on top of it: recompile and reload when the
   // source file's contents change.
-  if (watch.enabled) {
+  if (cfg.watch_enabled) {
     auto wres = f::WatcherInit(
-        engine.watcher, watch.source, compiled_dir,
-        std::chrono::seconds(watch.interval_s));
+        engine.watcher, cfg.watch_source, compiled_dir,
+        cfg.watch_interval);
     if (!wres) {
       spdlog::warn("Watcher disabled: {}",
                    wres.error().message);
     } else {
-      engine.watcher.fwl_path = watch.fwl;
+      engine.watcher.fwl_path = cfg.watch_fwl;
       f::WatcherStart(engine.watcher);
       spdlog::info(
           "Watching {} every {}s (compile via {}).",
-          watch.source, watch.interval_s, watch.fwl);
+          cfg.watch_source, cfg.watch_interval.count(),
+          cfg.watch_fwl);
     }
   }
 
@@ -123,85 +128,6 @@ auto RunEngine(const std::string& sock_addr,
 
 }  // namespace
 
-auto LoadConfig(const std::string& path,
-                std::string& socket_addr,
-                std::string& pin_path,
-                std::string& log_level,
-                WatchConfig& watch,
-                BundleConfig& bundle) -> bool {
-  try {
-    auto cfg = YAML::LoadFile(path);
-    // `interfaces:` was the v0.1 attach list, and it is refused rather
-    // than ignored. Every interface `fd` attaches to now comes from the
-    // bundle manifest's zones, so a box whose fd.yaml still names ports
-    // is a box whose operator believes he chose them. Naming the key is
-    // the only way he finds out he did not.
-    if (cfg["interfaces"] && cfg["interfaces"].size() > 0) {
-      spdlog::warn(
-          "{}: `interfaces:` is no longer read. fd attaches to the "
-          "interfaces the bundle's zones name; declare them in "
-          "/etc/f/system.yaml and in the policy's `zone` lines. "
-          "Remove the key to silence this.",
-          path);
-    }
-    if (cfg["socket"]) {
-      socket_addr = cfg["socket"].as<std::string>();
-    }
-    if (cfg["pin_path"]) {
-      pin_path = cfg["pin_path"].as<std::string>();
-    }
-    if (cfg["log_level"]) {
-      log_level = cfg["log_level"].as<std::string>();
-    }
-    if (cfg["bundle"]) {
-      auto b = cfg["bundle"];
-      if (b["on_load_failure"]) {
-        auto parsed = f::ParseGuardPolicy(
-            b["on_load_failure"].as<std::string>());
-        if (parsed) {
-          bundle.policy = *parsed;
-        } else {
-          // Refusing to start over a typo in an anti-lockout setting
-          // would be its own lockout. Say so and keep the default,
-          // which is the one that keeps the box filtering.
-          spdlog::error("{}: {}. Keeping the default '{}'.", path,
-                        parsed.error(),
-                        f::GuardPolicyName(bundle.policy));
-        }
-      }
-      if (b["max_load_attempts"]) {
-        bundle.max_attempts =
-            std::max(1, b["max_load_attempts"].as<int>());
-      }
-    }
-    if (cfg["watch"]) {
-      auto w = cfg["watch"];
-      watch.enabled = w["enabled"] && w["enabled"].as<bool>();
-      if (w["source"]) {
-        watch.source = w["source"].as<std::string>();
-      }
-      if (w["compiled_dir"]) {
-        watch.compiled_dir = w["compiled_dir"].as<std::string>();
-      }
-      if (w["fwl"]) {
-        watch.fwl = w["fwl"].as<std::string>();
-      }
-      if (w["interval"]) {
-        // "5s" or a bare integer of seconds.
-        auto text = w["interval"].as<std::string>();
-        if (!text.empty() && text.back() == 's') {
-          text.pop_back();
-        }
-        watch.interval_s = std::max(1, std::stoi(text));
-      }
-    }
-    return true;
-  } catch (const std::exception& e) {
-    spdlog::warn("Config {}: {}", path, e.what());
-    return false;
-  }
-}
-
 int main(int argc, char** argv) {
   spdlog::set_level(spdlog::level::info);
   spdlog::set_pattern(
@@ -212,11 +138,16 @@ int main(int argc, char** argv) {
   app.fallthrough();
 
   std::string config_file;
-  std::string socket_addr =
-      "ipc:///run/f/control.sock";
-  std::string pin_path = "/sys/fs/bpf/f";
-  std::string bundle_dir = "/usr/share/f/compiled";
-  std::string log_level = "info";
+  // Seeded from the config struct's defaults rather than restated
+  // here. A key absent from fd.yaml must leave the value alone, and
+  // it only does that if "the default" is one thing.
+  const f::DaemonConfig defaults;
+  std::string socket_addr = defaults.socket_addr;
+  std::string pin_path = defaults.pin_path;
+  // Empty until resolved below: a directory nobody named falls back
+  // to the pre-0.2 location for one release (f/paths.h).
+  std::string bundle_dir;
+  std::string log_level = defaults.log_level;
 
   auto* opt_config = app.add_option("-c,--config", config_file,
                                     "YAML config file");
@@ -225,8 +156,10 @@ int main(int argc, char** argv) {
   auto* opt_pin = app.add_option("--pin-path", pin_path,
                                  "BPF map pin directory");
   app.add_option("--bundle-dir", bundle_dir,
-                 "Compiled-bundle root; <dir>/current must hold a "
-                 "compiled bundle or fd refuses to start");
+                 std::format("Compiled-bundle root (default {}); "
+                             "<dir>/current must hold a compiled "
+                             "bundle or fd refuses to start",
+                             f::kBundleDir));
   auto* opt_log = app.add_option("-l,--log-level", log_level,
                                  "Log level")
                       ->check(CLI::IsMember({"trace", "debug",
@@ -261,35 +194,64 @@ int main(int argc, char** argv) {
   // values unconditionally — a standalone `fd -s ipc://... run`
   // silently bound the config file's socket instead; found by the
   // netns system tests running against a rig with /etc/f/fd.yaml.)
-  WatchConfig watch;
-  BundleConfig bundle;
+  f::DaemonConfig cfg;
+  // The file a runtime level change writes back to. Empty when fd was
+  // started without one, which the control command reports rather
+  // than silently failing to persist.
+  std::string resolved_config;
   {
-    std::string cfg_socket = socket_addr;
-    std::string cfg_pin = pin_path;
-    std::string cfg_log = log_level;
-    bool loaded = false;
+    std::string path;
     if (!config_file.empty()) {
-      loaded = LoadConfig(config_file, cfg_socket,
-                          cfg_pin, cfg_log, watch, bundle);
+      path = config_file;
     } else if (std::ifstream("/etc/f/fd.yaml").good()) {
-      loaded = LoadConfig("/etc/f/fd.yaml", cfg_socket,
-                          cfg_pin, cfg_log, watch, bundle);
+      path = "/etc/f/fd.yaml";
     }
-    if (loaded) {
-      if (opt_socket->count() == 0) socket_addr = cfg_socket;
-      if (opt_pin->count() == 0) pin_path = cfg_pin;
-      if (opt_log->count() == 0) log_level = cfg_log;
+    if (!path.empty()) {
+      auto parsed = f::ParseConfigFile(path);
+      if (parsed) {
+        resolved_config = path;
+        cfg = std::move(*parsed);
+        // At error level, and never suppressed by the level this
+        // same file just set. Each entry is a key the operator wrote
+        // that the box is not doing; a setting believed to be in
+        // force and silently defaulted is the failure this list
+        // exists to prevent.
+        for (const auto& p : cfg.problems) {
+          spdlog::error("{}: {}", path, p);
+        }
+      } else {
+        // Unreadable YAML. There is nothing to salvage key-by-key,
+        // so every default applies -- which must be said out loud,
+        // because it means none of what is in the file is running.
+        spdlog::error(
+            "{}: {}. NOTHING in this file is in force; running "
+            "entirely on defaults.",
+            path, parsed.error().message);
+      }
+    }
+    // CLI flags override config values: the config is applied only
+    // where the corresponding flag was not given. (It used to
+    // overwrite CLI values unconditionally -- a standalone
+    // `fd -s ipc://... run` silently bound the config file's socket
+    // instead; found by the netns system tests running against a rig
+    // with /etc/f/fd.yaml.)
+    if (!resolved_config.empty()) {
+      if (opt_socket->count() == 0) socket_addr = cfg.socket_addr;
+      if (opt_pin->count() == 0) pin_path = cfg.pin_path;
+      if (opt_log->count() == 0) log_level = cfg.log_level;
     }
   }
 
-  if (log_level == "trace")
-    spdlog::set_level(spdlog::level::trace);
-  else if (log_level == "debug")
-    spdlog::set_level(spdlog::level::debug);
-  else if (log_level == "warn")
-    spdlog::set_level(spdlog::level::warn);
-  else if (log_level == "error")
-    spdlog::set_level(spdlog::level::err);
+  // One mapping, shared with the control command. Two copies would
+  // eventually disagree about what a level name means.
+  f::ApplyLogLevel(log_level);
+
+  // After the level is applied, so the warning is not lost to it.
+  {
+    auto choice = f::ChooseBundleDir(bundle_dir);
+    bundle_dir = choice.dir;
+    if (!choice.warning.empty()) spdlog::warn("{}", choice.warning);
+  }
 
   auto* sub = app.get_subcommands().front();
 
@@ -342,29 +304,30 @@ int main(int argc, char** argv) {
     return report->ok ? 0 : 1;
   }
 
-  int existing = f::ReadPidFile(f::kEnginePidPath);
-  if (f::IsProcessRunning(existing)) {
-    spdlog::error("Engine already running (pid {}).",
-                  existing);
+  int holder = -1;
+  int lock_fd = f::AcquirePidLock(f::kEnginePidPath, &holder);
+  if (lock_fd < 0) {
+    if (holder > 0) {
+      spdlog::error("Engine already running (pid {}).", holder);
+    } else {
+      spdlog::error("Cannot take the instance lock {}: {}.",
+                    f::kEnginePidPath, std::strerror(errno));
+    }
     return 1;
   }
 
   if (sub->get_name() == "start") {
     if (daemon(1, 1) != 0) {
       spdlog::error("daemon() failed.");
+      f::ReleasePidLock(lock_fd, f::kEnginePidPath);
       return 1;
     }
-    f::WritePidFile(f::kEnginePidPath);
-    chmod(f::kEnginePidPath, 0644);
-    int rc = RunEngine(socket_addr, pin_path, bundle_dir, watch,
-                       bundle);
-    f::RemovePidFile(f::kEnginePidPath);
-    return rc;
   }
-
-  // "run" — foreground.
-  f::WritePidFile(f::kEnginePidPath);
-  int rc = RunEngine(socket_addr, pin_path, bundle_dir, watch, bundle);
-  f::RemovePidFile(f::kEnginePidPath);
+  // After daemon(3) when backgrounding: the lock is inherited across
+  // the fork, but the pid it records must be the child's.
+  f::StampPidLock(lock_fd);
+  int rc = RunEngine(socket_addr, pin_path, bundle_dir, cfg,
+                     resolved_config, log_level);
+  f::ReleasePidLock(lock_fd, f::kEnginePidPath);
   return rc;
 }

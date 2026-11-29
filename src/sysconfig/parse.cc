@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -31,11 +32,24 @@ class Parser {
  public:
   auto Run(const YAML::Node& doc) -> SystemConfig {
     SystemConfig cfg;
-    RequireMapKeys(doc, {"zones", "interfaces", "services"},
+    RequireMapKeys(doc, {"addressing", "hostname", "timezone",
+                         "zones", "interfaces", "services", "routes",
+                         "logging"},
                    "top level");
+    // First: every interface inherits it unless it says otherwise.
+    if (auto a = doc["addressing"]; a) {
+      cfg.addressing_stated = true;
+      if (auto parsed = ParseAddressing(a, "top level")) {
+        cfg.addressing = *parsed;
+      }
+    }
+    ParseHostname(doc["hostname"], &cfg);
+    ParseTimezone(doc["timezone"], &cfg);
     ParseZones(doc["zones"], &cfg);
     ParseInterfaces(doc["interfaces"], &cfg);
     ParseServices(doc["services"], &cfg);
+    ParseRoutes(doc["routes"], &cfg);
+    ParseLogging(doc["logging"], &cfg);
     return cfg;
   }
 
@@ -83,6 +97,25 @@ class Parser {
       -> std::string {
     if (!n[key]) return "";
     return n[key].as<std::string>("");
+  }
+
+  /// `f` or `external`. Anything else is refused by name rather than
+  /// read as either one: guessing wrong in one direction takes over a
+  /// host's network, and in the other leaves an appliance's ports
+  /// with no address.
+  auto ParseAddressing(const YAML::Node& n, const std::string& where)
+      -> std::optional<Addressing> {
+    auto v = n.IsScalar() ? n.as<std::string>("") : std::string();
+    if (v == "f") return Addressing::kOwned;
+    if (v == "external") return Addressing::kExternal;
+    Err("SC080", SpanOf(n),
+        std::format("{}: addressing '{}' is neither 'f' nor "
+                    "'external'",
+                    where, v),
+        "`addressing: external` leaves addresses, MTU and routes to "
+        "the host's own network configuration; `addressing: f` has "
+        "f generate them");
+    return std::nullopt;
   }
 
   auto ParseZones(const YAML::Node& n, SystemConfig* cfg) -> void {
@@ -137,6 +170,7 @@ class Parser {
       Interface iface;
       iface.name = kv.first.as<std::string>("");
       iface.span = SpanOf(kv.first);
+      iface.addressing = cfg->addressing;
       const auto& body = kv.second;
       if (!body || !body.IsMap()) {
         Err("SC102", SpanOf(body ? body : kv.first),
@@ -147,8 +181,15 @@ class Parser {
       }
       RequireMapKeys(body,
                      {"mac", "path", "address", "address6",
-                      "gateway", "zone"},
+                      "gateway", "zone", "vlan", "parent",
+                      "addressing"},
                      std::format("interface '{}'", iface.name));
+      if (auto a = body["addressing"]; a) {
+        if (auto parsed = ParseAddressing(
+                a, std::format("interface '{}'", iface.name))) {
+          iface.addressing = *parsed;
+        }
+      }
 
       auto mac = Str(body, "mac");
       auto path = Str(body, "path");
@@ -176,7 +217,94 @@ class Parser {
       iface.address6 = Str(body, "address6");
       iface.gateway = Str(body, "gateway");
       iface.zone = Str(body, "zone");
+      iface.parent = Str(body, "parent");
+      if (auto v = body["vlan"]; v) {
+        try {
+          iface.vlan = v.as<int>();
+        } catch (const YAML::Exception&) {
+          Err("SC060", SpanOf(v), std::format(
+              "interface '{}': vlan must be a number", iface.name));
+        }
+      }
       cfg->interfaces.push_back(iface);
+    }
+  }
+
+  /// `routes:` is a LIST, not a map keyed by destination.
+  ///
+  /// Two routes to the same prefix with different metrics is a real
+  /// configuration -- a primary and a backup path -- and a map keyed
+  /// by destination cannot hold it. Order is preserved so the
+  /// rendered units read in the order they were written.
+  auto ParseRoutes(const YAML::Node& n, SystemConfig* cfg) -> void {
+    if (!n) return;
+    if (!n.IsSequence()) {
+      Err("SC102", SpanOf(n),
+          "routes must be a list of route entries",
+          "routes:\n  - to: 10.8.0.0/16\n    via: 192.168.1.254");
+      return;
+    }
+    for (const auto& item : n) {
+      Route r;
+      r.span = SpanOf(item);
+      if (!item.IsMap()) {
+        Err("SC102", r.span, "each route must be a map");
+        cfg->routes.push_back(r);
+        continue;
+      }
+      RequireMapKeys(item, {"to", "via", "interface", "metric"},
+                     "route");
+      r.to = Str(item, "to");
+      r.via = Str(item, "via");
+      r.interface = Str(item, "interface");
+      if (auto m = item["metric"]; m) {
+        try {
+          r.metric = m.as<int>();
+        } catch (const YAML::Exception&) {
+          Err("SC050", SpanOf(m), "route metric must be a number");
+        }
+      }
+      cfg->routes.push_back(r);
+    }
+  }
+
+  auto ParseLogging(const YAML::Node& n, SystemConfig* cfg)
+      -> void {
+    if (!n) return;
+    if (!n.IsMap()) {
+      Err("SC102", SpanOf(n), "logging must be a map");
+      return;
+    }
+    RequireMapKeys(n, {"remote"}, "logging");
+    auto rem = n["remote"];
+    if (!rem) return;
+    if (!rem.IsSequence()) {
+      Err("SC102", SpanOf(rem),
+          "logging.remote must be a list of collectors",
+          "logging:\n  remote:\n    - host: 10.0.0.5");
+      return;
+    }
+    for (const auto& item : rem) {
+      LogTarget t;
+      t.span = SpanOf(item);
+      if (!item.IsMap()) {
+        Err("SC102", t.span, "each log target must be a map");
+        cfg->log_targets.push_back(t);
+        continue;
+      }
+      RequireMapKeys(item, {"host", "port", "protocol"},
+                     "log target");
+      t.host = Str(item, "host");
+      auto proto = Str(item, "protocol");
+      if (!proto.empty()) t.protocol = proto;
+      if (auto pn = item["port"]; pn) {
+        try {
+          t.port = pn.as<int>();
+        } catch (const YAML::Exception&) {
+          Err("SC070", SpanOf(pn), "log target port must be a number");
+        }
+      }
+      cfg->log_targets.push_back(t);
     }
   }
 
@@ -271,6 +399,26 @@ class Parser {
       }
       cfg->dhcp.push_back(d);
     }
+  }
+
+  auto ParseHostname(const YAML::Node& n, SystemConfig* cfg)
+      -> void {
+    if (!n) return;
+    if (!n.IsScalar()) {
+      Err("SC102", SpanOf(n), "hostname must be a single name");
+      return;
+    }
+    cfg->hostname = n.as<std::string>("");
+  }
+
+  auto ParseTimezone(const YAML::Node& n, SystemConfig* cfg)
+      -> void {
+    if (!n) return;
+    if (!n.IsScalar()) {
+      Err("SC102", SpanOf(n), "timezone must be a single zone name");
+      return;
+    }
+    cfg->timezone = n.as<std::string>("");
   }
 
   auto ParseNtp(const YAML::Node& n, SystemConfig* cfg) -> void {
