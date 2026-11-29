@@ -348,6 +348,11 @@ def _manifest_tables(program: ast.Program) -> dict:
       "max": decl.max_entries,
       "source": decl.source,
       "ttl": decl.ttl_s,
+      # DATA_SOURCES.md Decision 4: once a table can change from
+      # outside, the bundle alone no longer says what the box enforces,
+      # so the manifest has to say which tables can. `fd` refuses a
+      # runtime write to any table this is not true of.
+      "writable": decl.writable,
       # POLICY / EXTERNAL / LEARNED, so the daemon does not re-derive
       # the adoption rule from the shape of the other fields.
       "lifetime": (emitter.MapLifetime.LEARNED.value if learned

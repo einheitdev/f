@@ -113,13 +113,46 @@ def _span(token_or_tree) -> Span:
 # Required rather than defaulted: a table whose capacity or key width
 # was guessed would be wrong silently, and `source` has no sensible
 # default at all.
-_TABLE_ATTRS = frozenset({"kind", "max", "source", "ttl"})
+_TABLE_ATTRS = frozenset({"kind", "max", "source", "ttl", "writable"})
 
 # A table is either fed from outside (`source`) or written by rules
 # (`ttl`). Both is contradictory -- an external feed would overwrite
 # what the policy learned -- and neither leaves a table nothing can
 # ever put an entry in.
 _TABLE_REQUIRED = frozenset({"kind", "max"})
+
+# `writable = true | false`. Spelled out rather than implied by the
+# presence of the key so `writable = false` reads as what it says.
+_WRITABLE_VALUES = {"true": True, "false": False}
+
+
+def _table_writable(name: str, attrs: dict) -> bool:
+  """The `writable` attribute of a fed table, validated.
+
+  A writable table is one `fd` changes at runtime through its control
+  socket (`table add`, `del`, `replace`), writing every change through
+  to `source` before the map, so the file stays the one source of truth
+  (TABLES.md, disk-authoritative). It is opt-in and visible in the
+  policy because it changes who owns the file: a feed maintained by
+  configuration management must not be rewritten by the daemon, and a
+  reviewer has to be able to see which tables a process other than the
+  compiler may change.
+  """
+  tok = attrs.get("writable")
+  if tok is None:
+    return False
+  value = _WRITABLE_VALUES.get(str(tok))
+  if value is None or tok.type != "IDENTIFIER":
+    raise FwlException(FwlError(
+      category="syntax",
+      message=(
+        f"table '{name}' needs 'writable = true' or 'writable = false', "
+        f"got '{tok}'"
+      ),
+      span=_span(tok),
+    ))
+  return value
+
 
 _PROTO_FROM_KEYWORD = {
   "tcp": ast.Proto.TCP,
@@ -574,6 +607,17 @@ class _ToAst(Transformer):
         span=span,
       ))
     if "ttl" in attrs:
+      if "writable" in attrs:
+        raise FwlException(FwlError(
+          category="syntax",
+          message=(
+            f"table '{name}' declares both 'ttl' and 'writable'; a "
+            f"table rules write is written by the datapath, and a "
+            f"second writer through the control socket would hand "
+            f"entries a lifetime no rule gave them"
+          ),
+          span=_span(attrs["writable"]),
+        ))
       ttl_tok = attrs["ttl"]
       if ttl_tok.type != "INTEGER":
         raise FwlException(FwlError(
@@ -617,7 +661,7 @@ class _ToAst(Transformer):
       ))
     return ast.TableDecl(
       name=name, kind=kind, max_entries=max_entries, source=source,
-      span=span,
+      span=span, writable=_table_writable(name, attrs),
     )
 
   def table_alias(self, children) -> ast.TableAlias:

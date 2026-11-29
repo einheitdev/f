@@ -1,0 +1,21 @@
+name: "a table rules write cannot also be writable from the control socket"
+# Two writers for one table, each with a different idea of how long an
+# entry lives. Refused at the declaration rather than resolved by
+# whichever wrote last.
+source_fw: |
+  table seen {
+    kind = ipv4
+    max = 10
+    ttl = 300
+    writable = true
+  }
+
+  @xdp(eth0)
+  remember pkt.src_ip in seen if pkt.dst_port == 22
+  default allow
+
+test_packet:
+  builder: tcp(src_ip="1.2.3.4", dst_port=22)
+
+expected:
+  compiles: false

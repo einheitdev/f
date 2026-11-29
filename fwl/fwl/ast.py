@@ -770,6 +770,11 @@ class TableDecl:
   source: str | None
   span: Span
   ttl_s: int | None = None
+  # True when `fd` may change the contents at runtime through its
+  # control socket (`writable = true`). Only a fed table can be: every
+  # runtime write goes through to `source` first, so the file is still
+  # what a reload, a restart or a reboot reconciles against.
+  writable: bool = False
 
 
 @dataclass(frozen=True)
