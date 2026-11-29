@@ -1,21 +1,33 @@
 # f appliance provisioning data.
 #
+#f-provision
+#
+# The first line marks this document inside cloud-init user-data; in a
+# file it is a comment.
+#
 # Put this on the boot partition as /boot/f-provision.yaml before the
-# first power-up. firstboot reads it once, writes what it says into
+# first power-up, or hand it to firstboot as `--provision PATH`,
+# `--provision -` (stdin) or `--cloud-init` (a part of the instance's
+# user-data). firstboot reads it once, writes what it says into
 # /etc/f/, and never looks at it again — after that the box's own
 # /etc/f/system.yaml is the configuration.
 #
-# Everything here is optional. With no file at all the box comes up in
-# the safe default shape: every port pinned to the MAC it was found
-# on, all in one zone, each asking for a DHCP address, and a policy
-# that drops what it was not asked for. That box filters and does not
-# route, and says so in the file it generates.
+# Everything here is optional. With no document at all the box comes
+# up in the safe default shape: every port in one zone, and a policy
+# that drops what it was not asked for. On the f appliance image each
+# port is pinned to its bus path (or its MAC, where udev knows no
+# path) and asks for a DHCP address. Anywhere else the ports keep the
+# names and addresses the host gave them (`addressing: external`).
+# That box filters and does not route, and says so in the file it
+# generates.
 #
 # This is not the v0.1 provisioning format. The keys `management:`,
 # top-level `interfaces:` and `dns:` described a box that no longer
 # exists, and firstboot refuses a file containing them by name rather
 # than ignoring them into a box that is not the one described.
 
+# Refused when addressing is external: the host's name is then the
+# host's, and cloud-init's own `hostname:` sets it.
 hostname: fw-edge-01
 
 # Authorized keys for root. Appended, not replaced.
@@ -31,6 +43,10 @@ ssh_keys:
 #     physical port  ->  interface  ->  zone  ->  services bind here
 #
 system:
+  # f owns these ports' addresses. Leave this out and firstboot decides:
+  # `f` on the appliance image, `external` everywhere else. On a VM that
+  # keeps its network, say `external` and give the ports zones only.
+  addressing: f
   zones:
     # The office-facing port. Nothing is bound here, and that is the
     # point.
@@ -41,12 +57,13 @@ system:
       ipv6: off
 
   interfaces:
-    # A name pinned to a hardware identity. Get the MACs from
-    # `ip -o link` on the board, or leave this block out and let
-    # firstboot pin the names the kernel already gave the ports —
-    # which needs no reboot, because nothing is being renamed.
+    # A name pinned to a hardware identity. `path:` (udev's ID_PATH:
+    # `udevadm info /sys/class/net/<port> | grep ID_PATH=`) survives a
+    # replaced NIC; `mac:` (`ip -o link`) does not. Or leave this block
+    # out and let firstboot pin the names the kernel already gave the
+    # ports — which needs no reboot, because nothing is being renamed.
     wan0:
-      mac: "52:54:00:aa:bb:01"
+      path: "pci-0000:01:00.0"
       address: dhcp
       zone: wan
     lan0:

@@ -23,7 +23,7 @@ Emitted by `check system` and `apply system` against `/etc/f/system.yaml`.
 | `SC001` | Duplicate zone name. | |
 | `SC002` | Duplicate interface name. | |
 | `SC003` | Two interfaces claim the same hardware identity. | One MAC is one port. Check for a copy-paste. |
-| `SC004` | Interface has no hardware identity to pin its name to. | Add `mac:` or `path:`. A name with nothing behind it is decided by probe order, and a firewall pointing at the wrong port is a bypass. |
+| `SC004` | An f-addressed interface has no hardware identity to pin its name to. | Add `path:` (preferred) or `mac:`. A name with nothing behind it is decided by probe order, and a firewall pointing at the wrong port is a bypass. An `addressing: external` port is exempt: the host named it. |
 | `SC005` | Interface references an undeclared zone. | Declare it under `zones:`, or fix the spelling. |
 
 ### Addressing
@@ -58,6 +58,24 @@ Emitted by `check system` and `apply system` against `/etc/f/system.yaml`.
 | `SC030` | Zone asks for `ipv6: full`, which this build refuses. | The datapath cannot classify an ICMPv6 error as `related`, and v6 routers never fragment — so Packet Too Big cannot get through and large transfers hang with nothing logged. Use `off` or `ra`. See [IPV6_STANCE.md](../IPV6_STANCE.md). |
 | `SC031` | Zone asks for RAs but has no prefix to advertise. | Give an interface in the zone an `address6:`. Without it dnsmasq's `enable-ra` generates a config line and sends nothing. |
 | `SC032` | IPv6 address on a port whose zone says v6 is off. | A contradiction, refused rather than silently ignored. |
+
+### Addressing ownership
+
+`addressing: external` promises that f writes no networkd unit for a port and runs no `networkctl`, `hostnamectl` or `timedatectl` for it ([system-yaml.md](system-yaml.md#addressing)). Each of these is a document asking f to break that promise. It is refused, because an address that is written down and never applied is a configuration that lies about the box.
+
+```
+error[SC081]: 5:3: interface 'ens5' sets address: 10.0.0.5/24, but its addressing is external: the host's network configuration owns it, and f writes nothing for it
+  hint: remove the key and configure it where the host's network is configured (netplan, cloud-init, NetworkManager), or give this interface `addressing: f` to have f own it
+```
+
+| Code | Meaning | Usual fix |
+|---|---|---|
+| `SC080` | `addressing:` is neither `f` nor `external`. | Those are the two words. Nothing else is guessed at, because a wrong guess either takes over a host's network or leaves an appliance's ports with no address. |
+| `SC081` | An externally addressed interface sets `address`, `address6`, `gateway`, `vlan` or `parent`. | Configure it where the host's network is configured, or give the port `addressing: f`. |
+| `SC082` | A route names an externally addressed interface. | Routes live in the networkd unit f writes for a port, and it writes none for this one. Add the route to the host's configuration. |
+| `SC083` | `hostname` or `timezone` is set and top-level addressing is external. | The host's identity is the host's: set it in cloud-init (`hostname:`, `timezone:`) or with `hostnamectl`/`timedatectl`. |
+| `SC084` | A zone asks for `ipv6: ra` in a document that has an externally addressed port. | Being the v6 router turns on IPv6 forwarding for the whole host, and the kernel then ignores the router advertisements the external ports take their addresses from. Use `ipv6: off`, or let f own every port. |
+| `SC085` | An f-addressed VLAN rides on an externally addressed parent. | f attaches a VLAN through its parent's `.network`, which it does not write for an external port. Create the VLAN on the host and mark it external too, or let f own the parent. |
 
 ### Time
 
