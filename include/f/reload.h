@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <expected>
+#include <filesystem>
 #include <string>
 #include <string_view>
 
@@ -40,6 +41,21 @@ struct ReloadResult {
 // carries its rules compiled into the BPF objects. `commit` reported
 // "0 rules installed" for every successful policy change on every box.
 // A number that cannot be anything but zero is not a measurement.
+
+/// Write `<compiled_dir>/.current.new -> version` without touching
+/// `current`. Done BEFORE the kernel is changed, so a directory that
+/// cannot take a write (read-only, full, wrong owner) refuses the
+/// reload while the old policy is still the one attached.
+auto StageCurrentSymlink(const std::filesystem::path& compiled_dir,
+                         std::string_view version)
+    -> std::expected<void, std::string>;
+
+/// Rename the staged link over `current`. Atomic, and expected to
+/// succeed once staging has; a failure is still reported, never only
+/// logged, because `current` is what the next boot and a pending
+/// confirm both read.
+auto CommitCurrentSymlink(const std::filesystem::path& compiled_dir)
+    -> std::expected<void, std::string>;
 
 /// Compile the current source into a new bundle and apply it.
 /// On any failure, no state changes are visible to the data plane.

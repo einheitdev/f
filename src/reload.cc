@@ -22,6 +22,7 @@
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
+#include "f/bundle_guard.h"
 #include "f/engine.h"
 
 extern char** environ;
@@ -81,28 +82,37 @@ auto MakeVersionId(const std::filesystem::path& compiled_dir)
   return base;
 }
 
-/// Update /path/current → /path/<version> atomically.
-auto UpdateCurrentSymlink(const std::filesystem::path& compiled_dir,
-                          std::string_view version) -> void {
-  auto link = compiled_dir / "current";
-  auto tmp = compiled_dir / ".current.new";
+}  // namespace
+
+auto StageCurrentSymlink(const std::filesystem::path& compiled_dir,
+                         std::string_view version)
+    -> std::expected<void, std::string> {
+  const auto tmp = compiled_dir / ".current.new";
   std::error_code ec;
   std::filesystem::remove(tmp, ec);
   std::filesystem::create_symlink(version, tmp, ec);
   if (ec) {
-    spdlog::warn("reload: create symlink {}: {}",
-                 tmp.string(), ec.message());
-    return;
+    return std::unexpected(std::format(
+        "cannot write {}: {}", tmp.string(), ec.message()));
   }
-  std::filesystem::rename(tmp, link, ec);
-  if (ec) {
-    spdlog::warn("reload: rename symlink {}: {}",
-                 link.string(), ec.message());
-    std::filesystem::remove(tmp);
-  }
+  return {};
 }
 
-}  // namespace
+auto CommitCurrentSymlink(const std::filesystem::path& compiled_dir)
+    -> std::expected<void, std::string> {
+  const auto tmp = compiled_dir / ".current.new";
+  const auto link = compiled_dir / "current";
+  std::error_code ec;
+  std::filesystem::rename(tmp, link, ec);
+  if (ec) {
+    std::error_code ignored;
+    std::filesystem::remove(tmp, ignored);
+    return std::unexpected(std::format(
+        "cannot point {} at the new bundle: {}", link.string(),
+        ec.message()));
+  }
+  return {};
+}
 
 auto RunCompiler(std::string_view fwl_path,
                  std::string_view source_path,
@@ -197,6 +207,12 @@ auto RevertPolicy(Engine& e, const std::string& version)
     return std::unexpected(std::format(
         "bundle {} is no longer on disk", dir.string()));
   }
+  // Staged first: a revert whose `current` cannot be moved would run
+  // the old policy now and boot into the abandoned one later.
+  if (auto st = StageCurrentSymlink(e.watcher.compiled_dir, version);
+      !st) {
+    return std::unexpected(st.error());
+  }
   auto applied = ApplyBundle(e, dir.string());
   if (!applied) {
     // The box keeps running whatever it has. A revert that cannot
@@ -205,7 +221,11 @@ auto RevertPolicy(Engine& e, const std::string& version)
   }
   // Only after the attach worked. Pointing `current` at a bundle
   // that failed to load would hand the next boot the same trap.
-  UpdateCurrentSymlink(e.watcher.compiled_dir, version);
+  if (auto c = CommitCurrentSymlink(e.watcher.compiled_dir); !c) {
+    return std::unexpected(std::format(
+        "reverted the running policy to {}, but {} -- the next boot "
+        "would load the abandoned bundle", version, c.error()));
+  }
   return {};
 }
 
@@ -406,12 +426,39 @@ auto ReloadFromSource(Engine& e)
     return std::unexpected(compiled.error());
   }
 
+  // `current` is what the next boot loads and what a confirmed reload
+  // records as pending. It used to be moved AFTER the attach, with a
+  // failure only logged: the kernel ran the new policy, `current`
+  // still named the old one, the operator confirmed the old one, and a
+  // reboot silently undid the change. Stage it before the kernel is
+  // touched, so a directory that cannot be written refuses the reload
+  // while the old policy is still attached.
+  const std::string previous = CurrentVersion(e.watcher.compiled_dir);
+  if (auto st = StageCurrentSymlink(e.watcher.compiled_dir, version);
+      !st) {
+    return MakeError(ReloadError::kIoError, st.error());
+  }
+
   auto applied = ApplyBundle(e, bundle_dir.string());
   if (!applied) {
     return std::unexpected(applied.error());
   }
 
-  UpdateCurrentSymlink(e.watcher.compiled_dir, version);
+  if (auto c = CommitCurrentSymlink(e.watcher.compiled_dir); !c) {
+    // The rename failed after the stage worked. Put the previous
+    // bundle back rather than run a policy nothing on disk names.
+    std::string undo = "no previous bundle to restore";
+    if (!previous.empty()) {
+      auto back = ApplyBundle(
+          e, (std::filesystem::path(e.watcher.compiled_dir) / previous)
+                 .string());
+      undo = back ? std::format("restored {}", previous)
+                  : std::format("restoring {} ALSO failed: {}",
+                                previous, back.error().message);
+    }
+    return MakeError(ReloadError::kIoError,
+                     std::format("{}; {}", c.error(), undo));
+  }
 
   // Bound the set here, because here is where it grows. Every reload
   // writes a new timestamped bundle and nothing ever removed the old
