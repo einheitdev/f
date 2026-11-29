@@ -79,6 +79,15 @@ auto AttachXdpFallback(int ifindex, int prog_fd, bool* generic,
 
 }  // namespace
 
+auto AttachedIfindexes(const ZoneBundleHandles& handles)
+    -> std::vector<int> {
+  std::vector<int> out;
+  for (const auto& prog : handles.programs) {
+    out.insert(out.end(), prog.ifindexes.begin(), prog.ifindexes.end());
+  }
+  return out;
+}
+
 auto IsFwlXdpProgramName(std::string_view name) -> bool {
   return name.starts_with("fwl_");
 }

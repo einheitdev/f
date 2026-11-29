@@ -665,7 +665,7 @@ auto AttachRouteMgr(Engine& e) -> void {
 
 auto AttachNeighMgr(Engine& e) -> void {
   e.neigh.datapath_ifindexes.clear();
-  for (uint32_t i = 0; i < e.ifaces.count; i++) {
+  for (uint32_t i = 0; i < e.ifaces.count(); i++) {
     e.neigh.datapath_ifindexes.push_back(e.ifaces.interfaces[i].ifindex);
   }
   // POLICY-lifetime map: the pin is discarded on a reload and the new
@@ -709,10 +709,10 @@ auto SetForwardingFromDatapath(Engine& e, std::string_view when)
   // redirects — the number of interfaces the KERNEL accepted an XDP
   // program on. A policy analysis can be wrong about whether this box
   // routes; this cannot be wrong about whether it filters.
-  if (e.ifaces.count > 0) {
+  if (e.ifaces.count() > 0) {
     e.route.SetForwarding(
         true, std::format("{}: datapath armed on {} interface(s)",
-                          when, e.ifaces.count));
+                          when, e.ifaces.count()));
   } else {
     e.route.SetForwarding(
         false,
@@ -1006,19 +1006,7 @@ auto EngineInit(Engine& e,
     AttachRouteMgr(e);
     AttachEgressMgr(e, current_dir);
     // Record the attached interfaces for status reporting.
-    for (const auto& prog : e.zone_bundle.programs) {
-      for (int idx : prog.ifindexes) {
-        if (e.ifaces.count >=
-            sizeof(e.ifaces.interfaces) /
-                sizeof(e.ifaces.interfaces[0])) {
-          break;
-        }
-        auto& entry = e.ifaces.interfaces[e.ifaces.count];
-        entry.ifindex = idx;
-        if_indextoname(static_cast<unsigned int>(idx), entry.name);
-        e.ifaces.count++;
-      }
-    }
+    e.ifaces.Record(AttachedIfindexes(e.zone_bundle));
     // Both numbers, because the first one alone was the whole
     // problem: "1 zone program(s)" was true of a bundle attached to
     // no interface at all. The program count comes from the manifest;
@@ -1026,14 +1014,14 @@ auto EngineInit(Engine& e,
     // the second says the firewall is in the path.
     spdlog::info("Multi-zone bundle loaded: {} zone program(s), "
                  "attached to {} interface(s).",
-                 e.zone_bundle.programs.size(), e.ifaces.count);
+                 e.zone_bundle.programs.size(), e.ifaces.count());
     // The datapath is up, so this bundle has now been OBSERVED to
     // work on this box — which is the only evidence the guard trusts,
     // and the reason the commit is here rather than after a successful
     // open or a successful attach of the first program. A daemon that
     // is merely still running was the state that produced every
     // silent failure in this file's history.
-    if (e.ifaces.count > 0 && !guard_version.empty()) {
+    if (e.ifaces.count() > 0 && !guard_version.empty()) {
       auto committed = BundleGuardCommit(e.guard, guard_version);
       if (!committed) {
         spdlog::warn(
@@ -1047,7 +1035,7 @@ auto EngineInit(Engine& e,
             "bundle guard: '{}' is attached and is now the "
             "last-known-good.", guard_version);
       }
-    } else if (e.ifaces.count == 0) {
+    } else if (e.ifaces.count() == 0) {
       BundleGuardNoteFailure(
           e.guard, guard_version,
           "the bundle loaded but attached to no interface");
@@ -1240,7 +1228,7 @@ auto EngineRun(Engine& e, std::stop_token stop)
     -> std::expected<void, Error<EngineError>> {
   e.state.store(EngineState::kRunning);
   spdlog::info("Engine running. {} interfaces.",
-               e.ifaces.count);
+               e.ifaces.count());
 
   const std::int64_t watchdog_period_s = WatchdogPeriodS();
   std::int64_t last_watchdog_s = 0;
@@ -1270,7 +1258,7 @@ auto EngineRun(Engine& e, std::stop_token stop)
   // With Type=notify, systemd holds network.target until this
   // datagram arrives, so the ordering is enforced rather than
   // observed.
-  if (e.ifaces.count == 0) {
+  if (e.ifaces.count() == 0) {
     // Nothing is attached, so nothing is being filtered. Staying
     // silent here makes systemd fail the unit on TimeoutStartSec
     // instead of reporting a healthy firewall that filters nothing
@@ -1289,7 +1277,7 @@ auto EngineRun(Engine& e, std::stop_token stop)
     NotifySystemd(
         std::format("READY=1\nSTATUS=datapath armed on {} "
                     "interface(s)\n",
-                    e.ifaces.count));
+                    e.ifaces.count()));
   }
 
   // The v0.1 ring-buffer slow path started here, gated on

@@ -194,6 +194,11 @@ struct ZoneBundleHandles {
   PolicySource policy_source;
 };
 
+/// Every interface a loaded bundle is attached to, zone by zone, in
+/// manifest order. What IfaceMgr records after a load or a reload.
+auto AttachedIfindexes(const ZoneBundleHandles& handles)
+    -> std::vector<int>;
+
 /// The running kernel's release string, or empty when it cannot be read.
 auto RunningKernelRelease() -> std::string;
 

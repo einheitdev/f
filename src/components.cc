@@ -5,6 +5,7 @@
 #include "f/iface_mgr.h"
 
 #include <arpa/inet.h>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -43,16 +44,31 @@ auto XdpAttached(int ifindex) -> bool {
 
 }  // namespace
 
+auto IfaceMgr::Record(const std::vector<int>& ifindexes) -> void {
+  interfaces.clear();
+  interfaces.reserve(ifindexes.size());
+  for (int idx : ifindexes) {
+    IfAttach entry{};
+    entry.ifindex = idx;
+    if (!if_indextoname(static_cast<unsigned int>(idx), entry.name)) {
+      // Gone between attach and now; keep the slot so the count still
+      // matches what the kernel accepted, and say what it was.
+      std::snprintf(entry.name, sizeof(entry.name), "if%d", idx);
+    }
+    interfaces.push_back(entry);
+  }
+}
+
 auto IfaceMgr::GetState() const -> nlohmann::json {
   auto arr = nlohmann::json::array();
-  for (uint32_t i = 0; i < count; i++) {
+  for (uint32_t i = 0; i < count(); i++) {
     arr.push_back({
         {"name", interfaces[i].name},
         {"ifindex", interfaces[i].ifindex},
         {"xdp_attached", XdpAttached(interfaces[i].ifindex)},
     });
   }
-  return {{"interfaces", arr}, {"count", count}};
+  return {{"interfaces", arr}, {"count", count()}};
 }
 
 auto IfaceMgr::SetState(const nlohmann::json& j)

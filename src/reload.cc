@@ -318,19 +318,7 @@ auto ApplyBundle(Engine& e, std::string_view bundle_dir)
     // now attached. Leaving it stale made `fctl status` describe the
     // boot-time topology forever, and gave EngineStop the wrong set
     // to detach.
-    e.ifaces.count = 0;
-    for (const auto& prog : e.zone_bundle.programs) {
-      for (int idx : prog.ifindexes) {
-        if (e.ifaces.count >= sizeof(e.ifaces.interfaces) /
-                                  sizeof(e.ifaces.interfaces[0])) {
-          break;
-        }
-        auto& entry = e.ifaces.interfaces[e.ifaces.count];
-        entry.ifindex = idx;
-        if_indextoname(static_cast<unsigned int>(idx), entry.name);
-        e.ifaces.count++;
-      }
-    }
+    e.ifaces.Record(AttachedIfindexes(e.zone_bundle));
     // Third site of the defect the two calls above document, and it
     // was the one still open: RouteMgr was attached at cold boot only.
     // After a reload `stats_fd` pointed into the object
@@ -362,7 +350,7 @@ auto ApplyBundle(Engine& e, std::string_view bundle_dir)
     // whether every interface had been swapped or none had.
     spdlog::info("reload: multi-zone bundle hot-swapped, "
                  "{} zone program(s) on {} interface(s), atomic swap",
-                 e.zone_bundle.programs.size(), e.ifaces.count);
+                 e.zone_bundle.programs.size(), e.ifaces.count());
     return out;
   }
 
