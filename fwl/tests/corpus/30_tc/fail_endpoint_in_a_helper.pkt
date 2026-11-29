@@ -1,0 +1,19 @@
+name: "pkt.endpoint in a shared helper is refused"
+# A helper may be called from a block that has no endpoint.
+source_fw: |
+  endpoints pods
+
+  def gate(pkt):
+    if pkt.endpoint == 3:
+      drop
+
+  @tc_ingress(pods)
+  def f(pkt):
+    gate(pkt)
+    allow
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false

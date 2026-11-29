@@ -341,6 +341,7 @@ add_library(libf-engine STATIC
   src/reload.cc
   src/components.cc
   src/egress_mgr.cc
+  src/endpoints.cc
   src/nat_mgr.cc
   src/neigh_mgr.cc
   src/route_mgr.cc

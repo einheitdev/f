@@ -153,6 +153,13 @@ FIELD_CT_STATE = "conntrack(pkt).state"
 # program belongs to. Type: zone enum. Comparisons: ==, !=, in [...]
 # against declared zone names (FWL_V04_SPEC.md § Zones / pkt.zone).
 FIELD_ZONE = "pkt.zone"
+# IV-A4: `pkt.endpoint` is the identity of the endpoint whose interface
+# a tc program is running on -- "which pod am I". Not read from the
+# packet and not a compile-time constant either: `fd` writes it into the
+# endpoint map (ifindex -> identity) when it attaches the endpoint, and
+# the program reads it from there. Compared like `ident(...)`: ==, !=,
+# `in [...]`, `in <selector>`; a miss is IDENT_MISS.
+FIELD_ENDPOINT = "pkt.endpoint"
 
 IP_FIELDS = frozenset({FIELD_SRC_IP, FIELD_DST_IP})
 IP6_FIELDS = frozenset({FIELD_SRC_IP6, FIELD_DST_IP6})
@@ -373,7 +380,7 @@ class Comparison:
   # address, or IDENT_MISS when none does. `field` stays the address
   # field, so every walk that decides which headers a program parses,
   # and which guards it needs, sees the read it really makes.
-  lookup: "TableRef | None" = None
+  lookup: "TableRef | EndpointRef | None" = None
 
 
 @dataclass(frozen=True)
@@ -561,10 +568,48 @@ class ChainMarker:
   span: Span
 
 
+# IV-A4: the program kinds a block can declare. `xdp` is every block
+# before tc existed and stays the default, so an AST built without a
+# kind is an XDP block. `tc_ingress` and `tc_egress` are the two clsact
+# hooks of an endpoint's host-side interface: on a pod's veth, ingress
+# is what the pod SENDS and egress what is delivered TO it.
+HOOK_XDP = "xdp"
+HOOK_TC_INGRESS = "tc_ingress"
+HOOK_TC_EGRESS = "tc_egress"
+HOOK_KINDS: tuple[str, ...] = (HOOK_XDP, HOOK_TC_INGRESS, HOOK_TC_EGRESS)
+TC_HOOKS: frozenset[str] = frozenset({HOOK_TC_INGRESS, HOOK_TC_EGRESS})
+
+
 @dataclass(frozen=True)
 class Hook:
-  """The `@xdp(<interface>)` declaration."""
+  """The `@xdp(<zone>)`, `@tc_ingress(<zone>)` or `@tc_egress(<zone>)` line.
+
+  `interface` is the argument -- a zone name, or a bare interface name
+  in the degenerate single-`@xdp` file. `kind` is which program the
+  block compiles to (HOOK_KINDS).
+  """
   interface: str
+  span: Span
+  kind: str = HOOK_XDP
+
+  @property
+  def is_tc(self) -> bool:
+    """True for a `@tc_ingress` / `@tc_egress` block."""
+    return self.kind in TC_HOOKS
+
+
+@dataclass(frozen=True)
+class EndpointRef:
+  """The left side of `pkt.endpoint <op> <operand>` (IV-A4).
+
+  Stands where an `ident(f, t)` comparison has its TableRef: the
+  identity is read from a map rather than from the packet, by a key the
+  program already has. Here the map is the endpoint map `fd` writes on
+  `attach endpoint`, and the key is the ifindex the tc program runs on.
+  Carried in `Comparison.lookup` so every walk that already handles an
+  identity read handles this one, and branches only where the two
+  differ: which map, and that no packet field gates it.
+  """
   span: Span
 
 
@@ -720,6 +765,21 @@ class FunctionDef:
 
 
 @dataclass(frozen=True)
+class EndpointsDecl:
+  """An `endpoints <name>` declaration (IV-A4).
+
+  A zone whose members are not listed: `fd` attaches them at runtime
+  (`attach endpoint <ifname> <identity>`), one shared program per hook
+  for every member, so a pod appearing or going away is an attach or a
+  detach and never a compile. It shares the zone namespace -- `pkt.zone`
+  compares against it like any zone -- and is the only thing a
+  `@tc_ingress` / `@tc_egress` block may name.
+  """
+  name: str
+  span: Span
+
+
+@dataclass(frozen=True)
 class ZoneDecl:
   """A `zone <name> = [<iface>, ...]` declaration (v0.4 § 6.1).
 
@@ -859,6 +919,19 @@ class ZoneProgram:
     """The zone this program is attached to (the @xdp argument)."""
     return self.hook.interface
 
+  @property
+  def unit_name(self) -> str:
+    """The name of the object this block compiles to.
+
+    The zone for an XDP block, which is the name every bundle has always
+    used. A tc block appends its hook, because one endpoints zone has
+    two programs (`pods_tc_ingress`, `pods_tc_egress`) and each object's
+    private maps need a name of their own.
+    """
+    if self.hook.kind == HOOK_XDP:
+      return self.hook.interface
+    return f"{self.hook.interface}_{self.hook.kind}"
+
 
 @dataclass(frozen=True)
 class Program:
@@ -884,6 +957,12 @@ class Program:
   # Each compiles to a `static __noinline` BPF function; zone bodies
   # invoke them via CallStmt. Empty in the v0.1-v0.3 shape.
   helpers: list[FunctionDef] = field(default_factory=list)
+  # IV-A4: the unit's `endpoints` zones, whose members fd attaches at
+  # runtime. Kept apart from `zones` because everything that reads
+  # `zones` -- the manifest's attach plan, the devmaps, the
+  # interface-overlap check -- is about interfaces named at compile
+  # time, and an endpoints zone names none.
+  endpoints: list[EndpointsDecl] = field(default_factory=list)
   # Non-fatal diagnostics collected by the analyzer (errors.FwlWarning).
   # Rebuilt from scratch on every analyze() call, so re-analyzing a
   # program does not accumulate duplicates.

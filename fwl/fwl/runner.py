@@ -34,19 +34,28 @@ _EXPECTED_TO_XDP = {
 }
 
 
-def _zone_program(program: ast.Program, ingress_zone: str | None):
-  """Select the @xdp block a packet ingresses on (v0.4 § 6).
+def _zone_program(program: ast.Program, ingress_zone: str | None,
+                  hook: str = ast.HOOK_XDP):
+  """Select the block a packet meets (v0.4 § 6, IV-A4).
 
   Returns a single-program `ast.Program` wrapping the chosen
   ZoneProgram so every downstream consumer (emit, evaluate_full,
   program.rules/.hook) works uniformly. `ingress_zone is None` keeps
   the whole program (the first/only block evaluates — the degenerate
-  single-zone case).
+  single-zone case) for an XDP case; a tc case with no zone takes the
+  first block of its hook.
+
+  `hook` picks between the blocks of one zone: an endpoints zone has a
+  `@tc_ingress` and a `@tc_egress` block, and a case names which one it
+  is about. A case that names a hook the unit has no block for is an
+  error, never a silent fall back to another program.
   """
-  if ingress_zone is None:
+  if ingress_zone is None and hook == ast.HOOK_XDP:
     return program
   for zp in program.programs:
-    if zp.zone_name == ingress_zone:
+    if zp.hook.kind != hook:
+      continue
+    if ingress_zone is None or zp.zone_name == ingress_zone:
       # Carry the unit's helper defs (v0.4 § 6.5): a per-zone body may
       # call a shared helper, so the emitter and interpreter both need
       # them even when we isolate one @xdp block.
@@ -57,10 +66,43 @@ def _zone_program(program: ast.Program, ingress_zone: str | None):
       return ast.Program(
         programs=[zp], zones=program.zones, helpers=program.helpers,
         tables=program.tables, table_aliases=program.table_aliases,
+        endpoints=program.endpoints,
       )
   raise ValueError(
-    f"ingress_zone {ingress_zone!r} matches no @xdp block"
+    f"ingress_zone {ingress_zone!r} matches no @{hook} block"
   )
+
+
+def _endpoint_map_init(c_source: str, ident) -> dict:
+  """The `fwl_endpoints` seed for a tc case (IV-A4).
+
+  `fd` writes the identity under the ifindex of the endpoint's veth;
+  under BPF_PROG_TEST_RUN the program runs on loopback, so the oracle
+  writes it under that ifindex instead. Nothing when the object reads
+  no `pkt.endpoint` (it declares no map) or the case gives no identity
+  (an interface with no entry).
+  """
+  if ident is None or f"{emitter.ENDPOINT_MAP} SEC" not in c_source:
+    return {}
+  return {emitter.ENDPOINT_MAP: {
+    struct.pack("<I", bpf_runner.TC_TEST_IFINDEX): struct.pack("<I", ident),
+  }}
+
+
+def _endpoint_step_ops(c_source: str, steps) -> list:
+  """Each step's endpoint relabel or detach, as map writes."""
+  ops = []
+  key = struct.pack("<I", bpf_runner.TC_TEST_IFINDEX)
+  for step in steps:
+    ident = step.endpoint_ident
+    if ident is None or f"{emitter.ENDPOINT_MAP} SEC" not in c_source:
+      ops.append(({}, {}))
+    elif ident == "detach":
+      ops.append(({}, {emitter.ENDPOINT_MAP: [key]}))
+    else:
+      ops.append(({emitter.ENDPOINT_MAP: {key: struct.pack("<I", ident)}},
+                  {}))
+  return ops
 
 
 @dataclass
@@ -137,13 +179,14 @@ def _interpreter_oracle(
       "expected compile failure but program parsed cleanly",
     )
 
-  program = _zone_program(program, case.ingress_zone)
+  program = _zone_program(program, case.ingress_zone, case.hook)
   result = interpreter.evaluate_full(
     program, case.packet.fields, _private_rl_state(case, program),
     geoip_data=(case.geoip_data or None),
     conntrack=interpreter.ConntrackTable(case.conntrack_seed),
     nat=_build_nat_state(case),
     table_data=(case.table_data or None),
+    endpoint_ident=case.endpoint_ident,
   )
   action, output_packet = result.action, result.output_packet
   if case.topology is not None:
@@ -287,7 +330,7 @@ def _bpf_oracle(
       "bpf", "skip", "skipped: compile-failure expected"
     )
 
-  program = _zone_program(program, case.ingress_zone)
+  program = _zone_program(program, case.ingress_zone, case.hook)
   c_source = emitter.emit(program)
   map_init = _build_map_init(program, case.state)
   for name, entries in _build_geoip_map_init(
@@ -303,6 +346,7 @@ def _bpf_oracle(
     map_init["conntrack"] = ct_seed
   for name, entries in _build_nat_map_init(case).items():
     map_init[name] = entries
+  map_init.update(_endpoint_map_init(c_source, case.endpoint_ident))
   counter_slots = _parse_counter_table(c_source)
   n_slots = len(counter_slots)
   has_log = any(
@@ -455,6 +499,7 @@ def _bpf_map_init(program, case, c_source):
     map_init["conntrack"] = ct_seed
   for name, entries in _build_nat_map_init(case).items():
     map_init[name] = entries
+  map_init.update(_endpoint_map_init(c_source, case.endpoint_ident))
   n_slots = len(_parse_counter_table(c_source))
   has_log = any(r.action == ast.Action.LOG for r in program.rules)
   return map_init, n_slots, has_log
@@ -479,7 +524,7 @@ def pipeline_equivalence(case: pkt.PktCase) -> OracleResult:
     program = analyzer.analyze(parser.parse(case.source_fw))
   except FwlException:
     return OracleResult("pipeline", "skip", "compile failed (see interpreter)")
-  program = _zone_program(program, case.ingress_zone)
+  program = _zone_program(program, case.ingress_zone, case.hook)
   c_single = emitter.emit(program, split=False)
   c_split = emitter.emit(program, split=True)
 
@@ -553,7 +598,7 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
   # entirely. Both oracles ignored it the same way, which is why no
   # differential run could notice: the case simply measured a
   # different program than it named.
-  program = _zone_program(program, case.ingress_zone)
+  program = _zone_program(program, case.ingress_zone, case.hook)
   ct = interpreter.ConntrackTable(case.conntrack_seed)
   # NAT state is carried across the sequence for the same reason the
   # conntrack table is: the BPF oracle loads the program once, so its
@@ -570,13 +615,20 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
   # table_add / table_del before its packet -- what `fd` does to a
   # running box between two packets.
   tables = _canonical_tables(program, case.table_data or {})
+  # The endpoint's identity, carried across steps and changed by a
+  # step's `endpoint_ident` the way `fd` changes it on a running box.
+  endpoint_ident = case.endpoint_ident
   for i, step in enumerate(case.sequence):
     want = _EXPECTED_TO_XDP[step.expected.get("bpf_action", "allow")]
     _apply_table_ops(program, tables, step)
+    if step.endpoint_ident == "detach":
+      endpoint_ident = None
+    elif step.endpoint_ident is not None:
+      endpoint_ident = step.endpoint_ident
     res = interpreter.evaluate_full(
       program, step.packet.fields, rl_state,
       geoip_data=(case.geoip_data or None), conntrack=ct, nat=nat,
-      table_data=(tables or None),
+      table_data=(tables or None), endpoint_ident=endpoint_ident,
     )
     if res.action != want:
       return OracleResult(
@@ -631,7 +683,7 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
     )
   # See _seq_interpreter_oracle: without this the emitted object is
   # the first zone's, whatever the case declared.
-  program = _zone_program(program, case.ingress_zone)
+  program = _zone_program(program, case.ingress_zone, case.hook)
   c_source = emitter.emit(program)
   map_init = _build_map_init(program, case.state)
   for name, entries in _build_geoip_map_init(
@@ -652,6 +704,7 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
   # than the compiler.
   for name, entries in _build_nat_map_init(case).items():
     map_init[name] = entries
+  map_init.update(_endpoint_map_init(c_source, case.endpoint_ident))
   counter_slots = _parse_counter_table(c_source)
   has_log = any(r.action == ast.Action.LOG for r in program.rules)
   packets = [step.packet.raw for step in case.sequence]
@@ -665,6 +718,12 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
   }
   emitted_zone = program.hook.interface
   step_ops = [_build_table_map_ops(program, step) for step in case.sequence]
+  # A step's endpoint relabel rides with its table writes: both are
+  # `fd` changing a map between two packets on the same loaded object.
+  for (t_up, t_del), (e_up, e_del) in zip(
+      step_ops, _endpoint_step_ops(c_source, case.sequence)):
+    t_up.update(e_up)
+    t_del.update(e_del)
   try:
     results = bpf_runner.run_sequence(
       c_source, packets, map_init, len(counter_slots), has_log,

@@ -2,7 +2,9 @@
 
 Given BPF C source and a packet bytes blob, compiles via
 `clang -target bpf`, loads via bpf(BPF_PROG_LOAD), runs via
-bpf(BPF_PROG_RUN), and returns the XDP action.
+bpf(BPF_PROG_RUN), and returns the verdict -- an XDP action, or for a
+tc (`sched_cls`) object (IV-A4) the TC_ACT_* code mapped onto the same
+PASS / DROP the interpreter speaks.
 
 Requires CAP_BPF (or root) on a Linux host with libbpf installed.
 When that capability is not available, run() raises BpfUnavailable
@@ -423,6 +425,8 @@ def _bind_libbpf_signatures(libbpf) -> None:
   ]
   libbpf.bpf_program__fd.restype = ctypes.c_int
   libbpf.bpf_program__fd.argtypes = [ctypes.c_void_p]
+  libbpf.bpf_program__type.restype = ctypes.c_int
+  libbpf.bpf_program__type.argtypes = [ctypes.c_void_p]
   libbpf.bpf_object__find_map_by_name.restype = ctypes.c_void_p
   libbpf.bpf_object__find_map_by_name.argtypes = [
     ctypes.c_void_p, ctypes.c_char_p
@@ -503,7 +507,7 @@ def _load_and_run_seq(
     # Populate that array with the stage fds and enter at stage 0, so
     # BPF_PROG_TEST_RUN drives the whole tail-call pipeline exactly as
     # the daemon would after wiring the prog_array at load.
-    prog_fd = _resolve_entry_prog(libbpf, obj)
+    prog_fd, prog_type = _resolve_entry_prog(libbpf, obj)
 
     results: list[RunResult] = []
     # `fwl_counters` is cumulative across the whole loaded object, so a
@@ -525,7 +529,8 @@ def _load_and_run_seq(
       rb = _setup_ring_buffer(
         libbpf, obj, log_events, abi_errors
       ) if has_log else None
-      action, out_packet = _bpf_prog_test_run_out(prog_fd, packet)
+      action, out_packet = _bpf_prog_test_run_out(
+        prog_fd, packet, prog_type)
       if rb:
         libbpf.ring_buffer__consume(rb)
         libbpf.ring_buffer__free(rb)
@@ -556,24 +561,46 @@ def _load_and_run_seq(
     libbpf.bpf_object__close(obj)
 
 
-def _resolve_entry_prog(libbpf, obj) -> int:
-  """Return the fd of the program to run, wiring a split pipeline.
+# The entry program of a single-program object, by kind: `fwl_prog` for
+# XDP, and one name per tc hook (IV-A4). An object holds exactly one.
+_ENTRY_PROGRAMS = (b"fwl_prog", b"fwl_tc_ingress", b"fwl_tc_egress")
 
-  For a single-program object, that is `fwl_prog`. For a v0.4 § 6.6
-  split object, it is `fwl_stage_0` after every `fwl_stage_i` fd has
-  been written into the `fwl_stages` prog_array (index i -> stage i's
-  fd), which is what makes the `bpf_tail_call(ctx, &fwl_stages, i)`
-  hops resolve.
+# enum bpf_prog_type, from <linux/bpf.h>.
+BPF_PROG_TYPE_SCHED_CLS = 3
+BPF_PROG_TYPE_XDP = 6
+
+# The ifindex a tc program sees under BPF_PROG_TEST_RUN when the run
+# names no context: the kernel builds the skb on the namespace's
+# loopback device, which is always ifindex 1. It is the key the BPF
+# oracle writes a case's `endpoint_ident` under in `fwl_endpoints` --
+# the same place `fd` writes the identity of a real endpoint, keyed by
+# its veth's ifindex.
+TC_TEST_IFINDEX = 1
+
+
+def _resolve_entry_prog(libbpf, obj) -> tuple[int, int]:
+  """Return (fd, prog type) of the program to run, wiring a split pipeline.
+
+  For a single-program object, that is `fwl_prog` (XDP) or the tc
+  entry. For a v0.4 § 6.6 split object, it is `fwl_stage_0` after every
+  `fwl_stage_i` fd has been written into the `fwl_stages` prog_array
+  (index i -> stage i's fd), which is what makes the
+  `bpf_tail_call(ctx, &fwl_stages, i)` hops resolve. The type is the
+  one libbpf loaded the program as, read back rather than assumed: it
+  is what decides how the kernel's return code is read.
   """
   stages_map = libbpf.bpf_object__find_map_by_name(obj, b"fwl_stages")
   if not stages_map:
-    prog = libbpf.bpf_object__find_program_by_name(obj, b"fwl_prog")
-    if not prog:
-      raise RuntimeError("BPF program 'fwl_prog' not found in object")
-    return libbpf.bpf_program__fd(prog)
+    for name in _ENTRY_PROGRAMS:
+      prog = libbpf.bpf_object__find_program_by_name(obj, name)
+      if prog:
+        return (libbpf.bpf_program__fd(prog),
+                libbpf.bpf_program__type(prog))
+    raise RuntimeError("BPF program 'fwl_prog' not found in object")
 
   arr_fd = libbpf.bpf_map__fd(stages_map)
   entry_fd = None
+  entry_type = BPF_PROG_TYPE_XDP
   i = 0
   while True:
     prog = libbpf.bpf_object__find_program_by_name(
@@ -584,6 +611,7 @@ def _resolve_entry_prog(libbpf, obj) -> int:
     fd = libbpf.bpf_program__fd(prog)
     if i == 0:
       entry_fd = fd
+      entry_type = libbpf.bpf_program__type(prog)
     key = struct.pack("<I", i)
     val = struct.pack("<i", fd)
     key_buf = (ctypes.c_ubyte * 4).from_buffer_copy(key)
@@ -595,7 +623,7 @@ def _resolve_entry_prog(libbpf, obj) -> int:
     i += 1
   if entry_fd is None:
     raise RuntimeError("split object has no 'fwl_stage_0' program")
-  return entry_fd
+  return entry_fd, entry_type
 
 
 def _populate_map(
@@ -797,14 +825,33 @@ def _bpf_prog_test_run(prog_fd: int, packet: bytes) -> XdpAction:
   return _bpf_prog_test_run_out(prog_fd, packet)[0]
 
 
+def tc_verdict(retval: int) -> XdpAction:
+  """A tc program's return code as the verdict the oracles compare.
+
+  TC_ACT_OK (0) hands the packet on, TC_ACT_SHOT (2) drops it; FWL's
+  tc programs return nothing else. Anything else -- TC_ACT_UNSPEC (-1)
+  above all, which under tcx is TCX_NEXT and means "the next program
+  decides" -- is not a verdict and is refused rather than read as one.
+  """
+  if retval == 0:
+    return XdpAction.PASS
+  if retval == 2:
+    return XdpAction.DROP
+  raise RuntimeError(f"unexpected tc retval {retval}")
+
+
 def _bpf_prog_test_run_out(
-  prog_fd: int, packet: bytes
+  prog_fd: int, packet: bytes, prog_type: int = BPF_PROG_TYPE_XDP,
 ) -> tuple[XdpAction, bytes]:
   """Invoke BPF_PROG_TEST_RUN, returning the action and output packet.
 
   The output packet is the frame as the program left it — for a NAT
   program, the rewritten headers — so the caller can verify the
-  translated fields and recompute checksums (Phase 5)."""
+  translated fields and recompute checksums (Phase 5).
+
+  A `sched_cls` program (IV-A4) is run the same way: the kernel builds
+  an skb on the loopback device with the frame as its linear data,
+  Ethernet header included, and `retval` is the TC_ACT_* code."""
   libc = ctypes.CDLL("libc.so.6", use_errno=True)
   libc.syscall.restype = ctypes.c_long
 
@@ -843,6 +890,8 @@ def _bpf_prog_test_run_out(
 
   retval = attr.retval
   out = bytes(data_out[:attr.data_size_out])
+  if prog_type == BPF_PROG_TYPE_SCHED_CLS:
+    return tc_verdict(ctypes.c_int32(retval).value), out
   # XDP_DROP=1, XDP_PASS=2, XDP_TX=3, XDP_REDIRECT=4. v0.4 `redirect to`
   # produces XDP_REDIRECT (§ 6.3); v0.1-v0.3 only ever PASS or DROP.
   if retval == 1:

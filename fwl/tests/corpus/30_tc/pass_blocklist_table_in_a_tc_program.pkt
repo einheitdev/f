@@ -1,0 +1,24 @@
+name: "a fed table is matched in a tc program"
+source_fw: |
+  table blocked {
+    kind = cidr4
+    max = 16
+    source = "/var/lib/f/tables/blocked.txt"
+  }
+
+  endpoints pods
+
+  @tc_ingress(pods)
+  drop if pkt.dst_ip in blocked
+  default allow
+
+table_data:
+  blocked: ["203.0.113.0/24"]
+
+hook: tc_ingress
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="203.0.113.7", dst_port=443)
+
+expected:
+  compiles: true
+  bpf_action: drop

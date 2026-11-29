@@ -1,0 +1,12 @@
+name: "@tc_ingress of a zone with an interface list is refused"
+source_fw: |
+  zone lan = [lan0]
+
+  @tc_ingress(lan)
+  allow
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false

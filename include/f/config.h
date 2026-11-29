@@ -76,6 +76,12 @@ struct DaemonConfig {
   uint32_t conntrack_timeout_s = 300;
   uint32_t conntrack_gc_interval_s = 30;
 
+  // ---- Endpoints (IV-A4), from the `endpoints:` block ----
+  //
+  // How tc programs go on an endpoint's interface: `auto` (tcx where
+  // the kernel has it, clsact where it does not), `tcx` or `clsact`.
+  std::string endpoints_tc = "auto";
+
   // ---- Anti-lockout settings, from the `bundle:` block ----
   int bundle_max_attempts = 2;
   GuardPolicy bundle_policy = GuardPolicy::kFallback;

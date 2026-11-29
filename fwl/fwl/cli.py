@@ -46,8 +46,10 @@ def _format_program(p: ast.Program) -> str:
   lines: list[str] = []
   for z in p.zones:
     lines.append(f"zone {z.name} = [{', '.join(z.interfaces)}]")
+  for e in p.endpoints:
+    lines.append(f"endpoints {e.name}")
   for zp in p.programs:
-    lines.append(f"@xdp({zp.hook.interface})")
+    lines.append(f"@{zp.hook.kind}({zp.hook.interface})")
     for i, rule in enumerate(zp.rules):
       parts = [rule.action.value]
       if rule.action == ast.Action.COUNT and rule.counter_name:
@@ -77,7 +79,7 @@ def _format_condition(node: ast.Condition) -> str:
   """Pretty-print a condition AST as the source-form expression."""
   if isinstance(node, ast.Comparison):
     lhs = node.field.name
-    if node.lookup is not None:
+    if isinstance(node.lookup, ast.TableRef):
       lhs = f"ident({lhs}, {node.lookup.name})"
     return f"{lhs} {node.op} {_format_operand(node.operand)}"
   if isinstance(node, ast.BoolField):
@@ -374,6 +376,43 @@ def _manifest_tables(program: ast.Program) -> dict:
   return {"tables": tables, "table_aliases": aliases}
 
 
+def _manifest_endpoints(program: ast.Program,
+                        compiled: dict[str, bool]) -> dict | None:
+  """The manifest's `endpoints` block (IV-A4), or None for no endpoints.
+
+  `zones` names every `endpoints` declaration, `programs` the tc
+  objects -- one per (zone, hook) block, each with its entry program's
+  name, which `fd` resolves in the object and reads back from the
+  kernel to tell its own programs from anyone else's. `map` is the
+  endpoint map's name when some program reads `pkt.endpoint`, so `fd`
+  knows whether there is an identity to write, and `max` its capacity:
+  past it an attach is refused rather than evicting a pod.
+  """
+  if not program.endpoints:
+    return None
+  progs = []
+  reads = False
+  for zp in program.programs:
+    if not zp.hook.is_tc:
+      continue
+    stem = emitter.object_stem(zp)
+    reads = reads or any(True for _ in analyzer.endpoint_reads(zp))
+    progs.append({
+      "zone": zp.zone_name,
+      "hook": zp.hook.kind,
+      "source": f"{stem}.bpf.c",
+      "object": f"{stem}.bpf.o" if compiled.get(stem) else None,
+      "program": emitter.target_for(zp).entry,
+      "rules": rulemeta.zone_rules(zp),
+    })
+  return {
+    "zones": [e.name for e in program.endpoints],
+    "programs": progs,
+    "map": emitter.ENDPOINT_MAP if reads else None,
+    "max": emitter.ENDPOINT_MAP_MAX,
+  }
+
+
 def _manifest_zones(program: ast.Program) -> list[dict]:
   """Every zone the daemon must attach to, with its interfaces.
 
@@ -399,6 +438,10 @@ def _manifest_zones(program: ast.Program) -> list[dict]:
   ]
   declared = {z["name"] for z in zones}
   for zp in program.programs:
+    # A tc block names an `endpoints` zone, which has no interfaces for
+    # a load-time attach and is described under `endpoints` instead.
+    if zp.hook.is_tc:
+      continue
     if zp.zone_name not in declared:
       zones.append(
         {"name": zp.zone_name, "interfaces": [zp.zone_name]}
@@ -451,16 +494,17 @@ def _compile_zone_objects(program: ast.Program, files: dict,
     compiled = {}
     try:
       for zp in program.programs:
-        compiled[zp.zone_name] = _compile_one(
-          files[f"{zp.zone_name}.bpf.c"], bundle_dir,
-          f"{zp.zone_name}.bpf.o", attempt_isa)
+        stem = emitter.object_stem(zp)
+        compiled[stem] = _compile_one(
+          files[f"{stem}.bpf.c"], bundle_dir, f"{stem}.bpf.o",
+          attempt_isa)
     except subprocess.CalledProcessError:
       # The branch-range failure, and only that one — `_compile_one`
       # swallows every other compile error. Fall through to the wider
       # instruction set.
       continue
     return compiled, attempt_isa
-  return {zp.zone_name: False for zp in program.programs}, ""
+  return {emitter.object_stem(zp): False for zp in program.programs}, ""
 
 
 def _emit_bundle_dir(program: ast.Program, bundle_dir: Path,
@@ -519,6 +563,8 @@ def _emit_bundle_dir(program: ast.Program, bundle_dir: Path,
 
   programs_meta = []
   for zp in program.programs:
+    if zp.hook.is_tc:
+      continue
     c_name = f"{zp.zone_name}.bpf.c"
     o_name = f"{zp.zone_name}.bpf.o"
     compiled = compiled_objects.get(zp.zone_name, False)
@@ -561,6 +607,8 @@ def _emit_bundle_dir(program: ast.Program, bundle_dir: Path,
       "program": emitter.EGRESS_TRACKER_PROG,
     }
 
+  endpoints_meta = _manifest_endpoints(program, compiled_objects)
+
   manifest = {
     "version": "0.4",
     # The BPF ISA these objects were assembled for, and the kernel that
@@ -596,6 +644,14 @@ def _emit_bundle_dir(program: ast.Program, bundle_dir: Path,
     # see LoadZoneBundle. A bundle compiled before this field existed
     # has no tracker, and fd says so rather than assuming one.
     "egress_tracker": egress_meta,
+    # IV-A4: the tc programs of the `endpoints` zones, which fd loads
+    # with the bundle and attaches at runtime (`attach endpoint`) to as
+    # many interfaces as it is asked to, one shared program per hook.
+    # Not under `programs`, which is what fd attaches at load: an older
+    # fd that does not know this key loads the XDP half and ignores it,
+    # rather than trying to attach a tc object as XDP. `null` when the
+    # policy declares no endpoints zone.
+    "endpoints": endpoints_meta,
     # The identity of the policy TEXT this bundle was compiled from,
     # so a box can be asked whether the `.fw` on disk is still the one
     # in the packet path. `null` when the caller built the bundle from
@@ -626,10 +682,18 @@ def _emit_bundle_dir(program: ast.Program, bundle_dir: Path,
   # `fd` refusing the bundle on load was the first anyone heard of it.
   built = sum(1 for p in programs_meta if p["object"] is not None)
   total = len(programs_meta)
+  ep_programs = (endpoints_meta or {}).get("programs", [])
+  ep_built = sum(1 for p in ep_programs if p["object"] is not None)
   click.echo(
     f"wrote bundle: {built}/{total} zone program(s) compiled to "
     f"{bundle_dir}"
   )
+  if ep_programs:
+    click.echo(
+      f"endpoints: {ep_built}/{len(ep_programs)} tc program(s) compiled, "
+      f"attached at runtime by `fd` (attach endpoint <ifname> "
+      f"<identity>)"
+    )
   if min_kernel:
     click.echo(
       f"note: built for BPF ISA {isa}, which needs kernel "
@@ -645,6 +709,15 @@ def _emit_bundle_dir(program: ast.Program, bundle_dir: Path,
     advice = splitter.advisory(zp)
     if advice:
       click.echo(f"note: zone {zp.zone_name!r}: {advice}", err=True)
+  if ep_built < len(ep_programs):
+    missing = [f"{p['zone']} {p['hook']}" for p in ep_programs
+               if p["object"] is None]
+    click.echo(
+      f"warning: no compiled object for endpoint program(s) "
+      f"{', '.join(missing)}. `fd` refuses a bundle that declares one "
+      f"it cannot load.",
+      err=True,
+    )
   if built < total:
     missing = [p["zone"] for p in programs_meta if p["object"] is None]
     click.echo(

@@ -371,7 +371,7 @@ def _child(request: dict[str, Any]) -> dict[str, Any]:
         struct.pack("<I", slot): struct.pack("<I", socket.if_nametoindex(m))
         for slot, m in enumerate(members)
       })
-    prog_fd = bpf_runner._resolve_entry_prog(libbpf, obj)
+    prog_fd, _prog_type = bpf_runner._resolve_entry_prog(libbpf, obj)
     packet = bytes.fromhex(request["packet"])
     ingress = socket.if_nametoindex(net["ingress"])
 

@@ -482,6 +482,24 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     ),
   ),
   _MapKind(
+    r"fwl_endpoints", MapScope.SHARED,
+    "the endpoint map (IV-A4): ifindex -> the identity of the endpoint "
+    "on that interface, written by `fd` on `attach endpoint`. Keyed "
+    "by an interface, which is a fact about the node and not about any "
+    "one program, and read by BOTH tc programs of an endpoints zone -- "
+    "the ingress and the egress object of one pod must agree on which "
+    "pod it is, so they resolve one kernel map",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "the contents are `fd`'s own record of what it attached, which it "
+      "keeps in memory and in /run and writes into the new bundle's map "
+      "before it moves an endpoint onto the new programs. Adopting a "
+      "pin instead would carry identities for interfaces `fd` no longer "
+      "has attached -- an ifindex the kernel has since given to a "
+      "different veth would read as the old pod"
+    ),
+  ),
+  _MapKind(
     r"fwl_scratch", MapScope.PRIVATE,
     "per-packet per-CPU parse metadata for THIS object's tail-call "
     "chain; never pinned, or two split zones would cross-wire their "
@@ -657,6 +675,7 @@ def emitting_zone_names(program: ast.Program) -> list[str]:
   built from `program.zones` alone would not resolve its own records.
   """
   names: list[str] = [z.name for z in program.zones]
+  names += [e.name for e in getattr(program, "endpoints", [])]
   for zp in program.programs:
     if zp.zone_name not in names:
       names.append(zp.zone_name)
@@ -898,6 +917,187 @@ struct fwl_vlanhdr {
 #ifndef AF_INET
 #define AF_INET 2
 #endif
+"""
+
+
+# --- IV-A4: the program kind an object is emitted for -----------------
+#
+# XDP and tc (`sched_cls`) programs read a packet through the same three
+# context fields -- `data`, `data_end`, `ingress_ifindex` -- at the same
+# names, in `struct xdp_md` and `struct __sk_buff` alike. Everything the
+# emitter writes against a packet (the parse prelude, every match, the
+# table and identity reads, conntrack, counters, rate limits, the log
+# record, the Tier 2 body, helpers and the tail-call pipeline) is
+# therefore the same C at both hooks, and is generated once.
+#
+# What differs is four tokens -- the context type, the two verdicts and
+# the section name -- plus what only one hook has: XDP's devmap
+# redirect, FIB lookup and NAT rewrite, and tc's endpoint read and
+# linearisation. The first are rewritten at one place, `_retarget`, and
+# the second are refused there if they ever reach a tc object, rather
+# than emitted for a hook that would reject them at load. The XDP output
+# is untouched by any of this: `_retarget` is the identity for it, and
+# `fwl/tests/unit/test_tc_target.py` holds the XDP C of every corpus
+# case to what it was before the target existed.
+
+
+@dataclasses.dataclass(frozen=True)
+class Target:
+  """What an object's program kind changes in its C (IV-A4)."""
+  hook: str
+  # The kernel program type, as `BPF_PROG_TEST_RUN` and the daemon name
+  # it: "xdp" or "sched_cls".
+  prog_type: str
+  # The entry program's name in the object; what `fd` resolves and what
+  # its incumbent check reads back from the kernel.
+  entry: str
+  # XDP token -> this target's token, applied as whole words.
+  tokens: tuple[tuple[str, str], ...]
+
+  @property
+  def is_tc(self) -> bool:
+    """True for a tc (`sched_cls`) object."""
+    return self.prog_type == "sched_cls"
+
+
+XDP_TARGET = Target(hook=ast.HOOK_XDP, prog_type="xdp", entry="fwl_prog",
+                    tokens=())
+
+_TC_TOKENS: tuple[tuple[str, str], ...] = (
+  ("struct xdp_md", "struct __sk_buff"),
+  # TC_ACT_OK ends the classifier chain and hands the packet on, the
+  # same as XDP_PASS; TC_ACT_SHOT drops it. Under tcx they are TCX_PASS
+  # and TCX_DROP, the same values.
+  ("XDP_PASS", "TC_ACT_OK"),
+  ("XDP_DROP", "TC_ACT_SHOT"),
+  ('SEC("xdp")', 'SEC("tc")'),
+)
+
+# Kernel program names are 15 characters; both of these fit.
+TC_TARGETS: dict[str, Target] = {
+  ast.HOOK_TC_INGRESS: Target(
+    hook=ast.HOOK_TC_INGRESS, prog_type="sched_cls",
+    entry="fwl_tc_ingress", tokens=_TC_TOKENS),
+  ast.HOOK_TC_EGRESS: Target(
+    hook=ast.HOOK_TC_EGRESS, prog_type="sched_cls",
+    entry="fwl_tc_egress", tokens=_TC_TOKENS),
+}
+
+
+def target_for(zp: ast.ZoneProgram) -> Target:
+  """The target a block compiles to, from its hook."""
+  return TC_TARGETS.get(zp.hook.kind, XDP_TARGET)
+
+
+def object_stem(zp: ast.ZoneProgram) -> str:
+  """The bundle filename stem of a block's object.
+
+  `<zone>` for an XDP block, which is every bundle before tc; a tc
+  block is `<zone>.<hook>`, because one endpoints zone has two objects.
+  """
+  if zp.hook.kind == ast.HOOK_XDP:
+    return zp.zone_name
+  return f"{zp.zone_name}.{zp.hook.kind}"
+
+
+# Tokens that exist only at the XDP hook. One of them in a tc object
+# means an XDP-only construct got past the analyzer, and the verifier
+# would reject the program at load with a message about a helper id;
+# the compile is refused here instead, naming the construct.
+_XDP_ONLY_TOKENS = ("xdp_md", "XDP_", "bpf_redirect_map", "bpf_xdp_",
+                    "bpf_fib_lookup")
+
+_COMMENT_RE = re.compile(r"//[^\n]*")
+
+
+def _retarget(src: str, target: Target, zone: str) -> str:
+  """Rewrite an object's XDP vocabulary into `target`'s.
+
+  The identity for XDP. For tc, the whole-word token swap and the entry
+  program's name, then a check that nothing XDP-only survived outside
+  a comment.
+  """
+  if not target.tokens:
+    return src
+  for old, new in target.tokens:
+    src = re.sub(
+      r"(?<![A-Za-z0-9_])" + re.escape(old) + r"(?![A-Za-z0-9_])",
+      new, src)
+  src = src.replace("int fwl_prog(", f"int {target.entry}(")
+  code = _COMMENT_RE.sub("", src)
+  for token in _XDP_ONLY_TOKENS:
+    if token in code:
+      raise _codegen_error(
+        f"zone {zone!r} ({target.hook}): the generated tc program "
+        f"still contains `{token}`, which exists only at the XDP hook. "
+        f"A construct the analyzer should have refused for a tc block "
+        f"reached the emitter; this is a compiler bug, and the object "
+        f"is refused rather than handed to a verifier that would "
+        f"reject it with less to go on."
+      )
+  return src
+
+
+# The bytes a tc program asks to have in the linear part of the skb
+# before it parses: Ethernet (14) + one 802.1Q tag (4) + the largest
+# IPv4 header (60) + an ICMP header (8) + the embedded datagram an ICMP
+# error carries, itself up to 60 + 8. Every header FWL reads lies
+# inside it, so after the pull `data`..`data_end` covers whatever the
+# parse prelude can reach.
+TC_PULL_LEN = 160
+
+# IV-A4, emitted into every tc object after the common header.
+#
+# A tc program sees an skb, and an skb's headers need not all be in its
+# linear part: GSO and GRO leave payload -- and on some paths headers --
+# in page fragments, where `data`/`data_end` cannot reach. The XDP
+# parse prelude would then read a short frame and decide on a packet it
+# could not see. `bpf_skb_pull_data` makes the first `len` bytes linear;
+# it is called only when they are not already, because it may also
+# unclone the skb, which is a copy. It invalidates every packet pointer,
+# which is harmless here: it runs before the prelude takes any.
+_TC_DECL = f"""\
+// IV-A4: this object is a tc (sched_cls) program on an endpoint's
+// host-side interface. TC_ACT_OK hands the packet on; TC_ACT_SHOT
+// drops it (TCX_PASS / TCX_DROP under tcx, the same values).
+#ifndef TC_ACT_OK
+#define TC_ACT_OK 0
+#endif
+#ifndef TC_ACT_SHOT
+#define TC_ACT_SHOT 2
+#endif
+
+#define FWL_TC_PULL_LEN {TC_PULL_LEN}
+
+static __always_inline void fwl_tc_linearize(struct __sk_buff *ctx) {{
+  __u32 want = ctx->len < FWL_TC_PULL_LEN ? ctx->len : FWL_TC_PULL_LEN;
+  if ((void *)(long)ctx->data + want > (void *)(long)ctx->data_end)
+    bpf_skb_pull_data(ctx, want);
+}}
+"""
+
+# The endpoint map and its read (IV-A4), emitted into a tc object whose
+# policy reads `pkt.endpoint`. `fd` writes ifindex -> identity when it
+# attaches an endpoint and deletes it on detach; the program asks with
+# the interface it is running on, which at both clsact hooks of a veth
+# is that veth. A miss -- an interface fd attached with no identity, or
+# one it has since detached -- reads as world, the rule ident() follows.
+ENDPOINT_MAP = "fwl_endpoints"
+ENDPOINT_MAP_MAX = 4096
+
+_ENDPOINT_DECL_TEMPLATE = """\
+struct {{
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __type(key, __u32);
+  __type(value, __u32);
+  __uint(max_entries, {max});
+}} {name} SEC(".maps");
+
+static __always_inline __u32 fwl_endpoint_ident(struct __sk_buff *ctx) {{
+  __u32 key = ctx->ifindex;
+  __u32 *id = bpf_map_lookup_elem(&{name}, &key);
+  return id ? *id : {miss}u;
+}}
 """
 
 
@@ -3140,7 +3340,13 @@ def _emit_ident_compare(cmp: ast.Comparison) -> str:
   than three.
   """
   table = cmp.lookup
-  if cmp.field.name in ast.IP_FIELDS:
+  if isinstance(table, ast.EndpointRef):
+    # IV-A4: `pkt.endpoint`. No parse flag gates it -- every packet on
+    # an endpoint's interface belongs to that endpoint, IP or not -- and
+    # a miss is world, exactly as ident() reads one.
+    gate = "1"
+    read = "fwl_endpoint_ident(ctx)"
+  elif cmp.field.name in ast.IP_FIELDS:
     gate = "v4_ok"
     read = (f"fwl_tbl_{table.table_id}_ident_v4("
             f"{_FIELD_TO_C[cmp.field.name]})")
@@ -3995,7 +4201,7 @@ def _comparison_table_refs(n) -> list[ast.TableRef]:
   if not isinstance(n, ast.Comparison):
     return []
   out = []
-  if n.lookup is not None:
+  if isinstance(n.lookup, ast.TableRef):
     out.append(n.lookup)
   if isinstance(n.operand, ast.TableRef):
     out.append(n.operand)
@@ -4711,10 +4917,16 @@ def _emit_zone_source(
   Tier 2: prelude + locals declaration + statement-by-statement body.
   """
   zone_name = zp.zone_name
+  # IV-A4: which program kind this object is. Everything below writes
+  # XDP vocabulary; `_retarget` rewrites it for a tc object at the end.
+  target = target_for(zp)
   # A PRIVATE map's name carries the zone only in a bundle; a
   # single-object emission pins nothing, so base names are unambiguous
-  # there and the test runner's BPF oracle can address them.
-  names = MapNames(zone_name if pinned_shared else None)
+  # there and the test runner's BPF oracle can address them. The
+  # qualifier is the object's unit name, which for an XDP block is the
+  # zone and for a tc block the zone and its hook: an endpoints zone has
+  # two objects, and each one's counters are its own.
+  names = MapNames(zp.unit_name if pinned_shared else None)
   if split is False:
     plan = splitter.SplitPlan(
       split=False, stages=(), estimate=splitter.estimate(zp),
@@ -4820,6 +5032,11 @@ def _emit_zone_source(
   # de-NATs on whichever zone it arrives). The de-NAT pass runs before
   # any rule.
   nat_active = any(_program_uses_nat(u) for u in units) or force_nat
+  # A tc object never carries NAT. The analyzer refuses NAT in a tc
+  # block, and the bundle-wide de-NAT pass `force_nat` asks for is for
+  # return traffic arriving on an XDP zone, which never reaches here.
+  if target.is_tc:
+    nat_active = False
 
   # A source-NAT action tracks the flow (fwl_snat_egress inserts the
   # post-NAT 5-tuple into conntrack so the reply reads `established`), so
@@ -4909,16 +5126,33 @@ def _emit_zone_source(
   rl_t2_block = _emit_rl_t2_maps_and_helpers(
     zp, names, counter_slots.get(RATE_LIMIT_OVERFLOW_COUNTER))
 
+  # IV-A4: the tc object's own declarations, and the endpoint map when
+  # this policy reads `pkt.endpoint`.
+  tc_decl = ""
+  tc_pull = ""
+  endpoint_decl = ""
+  if target.is_tc:
+    tc_decl = _TC_DECL
+    tc_pull = "  fwl_tc_linearize(ctx);\n"
+    if any(True for u in units for _ in analyzer.endpoint_reads(u)):
+      endpoint_decl = _maybe_pin(
+        _ENDPOINT_DECL_TEMPLATE.format(
+          name=names.qualified(ENDPOINT_MAP), max=ENDPOINT_MAP_MAX,
+          miss=ast.IDENT_MISS),
+        pinned_shared,
+      )
+
   maps_block = (
     f"{log_decl}{log_sample_decl}{counter_decl}{rl_maps}{geoip_block}"
     f"{table_block}{conntrack_decl}{nat_decl}{devmaps}{rl_t2_block}"
+    f"{endpoint_decl}"
   )
 
   if plan.split:
     # v0.4 § 6.6: N-program tail-call pipeline in one object.
     programs = _emit_split_programs(
-      names, zp, plan, counter_slots, ct_create, zone_name, prelude,
-      nat_denat,
+      names, zp, plan, counter_slots, ct_create, zone_name,
+      tc_pull + prelude, nat_denat,
     )
     scratch_struct = _emit_scratch_struct(zp)
     # The scratch + prog_array are object-private transients (per-packet
@@ -4934,13 +5168,14 @@ def _emit_zone_source(
     prog_array = _PROG_ARRAY_DECL_TEMPLATE.format(
       n=plan.n_stages, name=names.qualified("fwl_stages")
     )
-    src = f"""{_HEADER}
+    src = f"""{_HEADER}{tc_decl}
 {scratch_struct}
 {maps_block}{scratch_map}{prog_array}
 {nat_helpers}{route_helpers}
 {helper_protos}{helper_defs}{programs}
 char _license[] SEC("license") = "GPL";
 {counter_table}"""
+    src = _retarget(src, target, zone_name)
     _check_map_scopes(src, names)
     return src
 
@@ -4958,16 +5193,17 @@ char _license[] SEC("license") = "GPL";
     )
     final_stmt = _emit_final_stmt(zp, ct_create)
 
-  src = f"""{_HEADER}
+  src = f"""{_HEADER}{tc_decl}
 {maps_block}
 {nat_helpers}{route_helpers}
 {helper_protos}{helper_defs}SEC("xdp")
 int fwl_prog(struct xdp_md *ctx) {{
-{prelude}{nat_denat}{body}  {final_stmt}
+{tc_pull}{prelude}{nat_denat}{body}  {final_stmt}
 }}
 
 char _license[] SEC("license") = "GPL";
 {counter_table}"""
+  src = _retarget(src, target, zone_name)
   _check_map_scopes(src, names)
   return src
 
@@ -5251,9 +5487,10 @@ def emit_bundle(program: ast.Program) -> dict[str, str]:
   bundle_nat = any(
     _program_uses_nat(zp, program.helpers) for zp in program.programs
   )
+  _check_unit_names(program)
   files: dict[str, str] = {}
   for zp in program.programs:
-    files[f"{zp.zone_name}.bpf.c"] = _emit_zone_source(
+    files[f"{object_stem(zp)}.bpf.c"] = _emit_zone_source(
       zp, pinned_shared=True, force_nat=bundle_nat,
       helpers=program.helpers, tables=table_decls_by_name(program),
       iface_counts=zone_iface_counts(program.zones),
@@ -5273,7 +5510,7 @@ def emit_bundle(program: ast.Program) -> dict[str, str]:
     # collision, and for the same reason.
     clash = [
       zp.zone_name for zp in program.programs
-      if f"{zp.zone_name}.bpf.c" == EGRESS_TRACKER_SOURCE
+      if f"{object_stem(zp)}.bpf.c" == EGRESS_TRACKER_SOURCE
     ]
     if clash:
       raise _codegen_error(
@@ -5285,6 +5522,28 @@ def emit_bundle(program: ast.Program) -> dict[str, str]:
   _check_bundle_pinned_maps(files)
   files["fwl_shared.h"] = _emit_shared_header(program)
   return files
+
+
+def _check_unit_names(program: ast.Program) -> None:
+  """No two objects of one bundle may qualify their maps the same way.
+
+  A PRIVATE map is named for its object's unit name (`ZoneProgram.
+  unit_name`): the zone for an XDP block, `<zone>_<hook>` for a tc one.
+  An XDP zone called `pods_tc_ingress` beside `@tc_ingress(pods)` would
+  give both objects `fwl_counters_pods_tc_ingress`, pinned by name -- one
+  kernel map, two numberings. Refused here, naming both.
+  """
+  seen: dict[str, ast.ZoneProgram] = {}
+  for zp in program.programs:
+    other = seen.get(zp.unit_name)
+    if other is not None:
+      raise _codegen_error(
+        f"@{other.hook.kind}({other.zone_name}) and "
+        f"@{zp.hook.kind}({zp.zone_name}) would both name their "
+        f"private maps for '{zp.unit_name}', and two objects pinning "
+        f"one name share one kernel map. Rename the zone."
+      )
+    seen[zp.unit_name] = zp
 
 
 # The filename of the bundle's egress tracker, in the bundle directory
@@ -5774,7 +6033,7 @@ def _emit_shared_header(program: ast.Program) -> str:
     ).items()
   )
   redirect_lines = "\n".join(
-    f"//   @xdp({zp.zone_name}) redirects to: "
+    f"//   @{zp.hook.kind}({zp.zone_name}) redirects to: "
     f"{', '.join(_collect_redirect_zones(zp)) or '(none)'}"
     for zp in program.programs
   )

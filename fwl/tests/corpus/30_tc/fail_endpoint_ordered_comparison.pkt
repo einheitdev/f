@@ -1,0 +1,12 @@
+name: "pkt.endpoint < N is refused: an identity is a label"
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow if pkt.endpoint < 1000
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false

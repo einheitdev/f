@@ -1,0 +1,15 @@
+name: "two @tc_ingress blocks for one zone are refused"
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow
+
+  @tc_ingress(pods)
+  drop
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false

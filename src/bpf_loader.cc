@@ -93,6 +93,24 @@ auto IsFwlXdpProgramName(std::string_view name) -> bool {
   return name.starts_with("fwl_");
 }
 
+auto TcHookName(TcHook hook) -> std::string_view {
+  return hook == TcHook::kIngress ? "tc_ingress" : "tc_egress";
+}
+
+auto EndpointProgramEntries(const nlohmann::json& manifest)
+    -> nlohmann::json {
+  using nlohmann::json;
+  if (!manifest.contains("endpoints") ||
+      !manifest["endpoints"].is_object()) {
+    return json::array();
+  }
+  const auto& e = manifest["endpoints"];
+  if (!e.contains("programs") || !e["programs"].is_array()) {
+    return json::array();
+  }
+  return e["programs"];
+}
+
 auto QueryIncumbentXdp(int ifindex) -> IncumbentXdp {
   IncumbentXdp inc;
   __u32 id = 0;
@@ -159,10 +177,11 @@ namespace {
 // entry. Returns the entry program, or nullptr if neither shape is
 // found.
 auto ResolveZoneEntryProgram(struct bpf_object* obj,
-                             const std::string& zone)
+                             const std::string& zone,
+                             const char* entry_name = "fwl_prog")
     -> struct bpf_program* {
   struct bpf_program* prog =
-      bpf_object__find_program_by_name(obj, "fwl_prog");
+      bpf_object__find_program_by_name(obj, entry_name);
   if (prog) return prog;
 
   int arr_fd = FindMap(obj, "fwl_stages");
@@ -1064,6 +1083,12 @@ auto BundlePinnedDeclarations(const std::string& bundle_dir,
   if (egress.is_object() && egress.value("object", json()).is_string()) {
     objects.push_back(egress["object"].get<std::string>());
   }
+  // ...and the endpoint programs (IV-A4), which share the same pins.
+  for (const auto& p : EndpointProgramEntries(manifest)) {
+    if (p.value("object", json()).is_string()) {
+      objects.push_back(p["object"].get<std::string>());
+    }
+  }
   for (const auto& object : objects) {
     std::string obj_path = (dir / object).string();
     LIBBPF_OPTS(bpf_object_open_opts, open_opts);
@@ -1341,6 +1366,12 @@ auto CloseZoneBundle(ZoneBundleHandles& handles) -> void {
   handles.table_fds.clear();
   handles.tables.clear();
   handles.table_aliases.clear();
+  // Closed and not detached, like the zone programs: on a reload the
+  // endpoints have already been moved onto the incoming programs.
+  handles.endpoint_programs.clear();
+  handles.endpoint_zones.clear();
+  handles.endpoint_map_fd = -1;
+  handles.endpoint_map_max = 0;
 }
 
 // See bpf_loader.h for what these two are for.
@@ -1381,6 +1412,199 @@ auto KernelAtLeast(const std::string& release, const std::string& floor)
   }
   return true;
 }
+
+namespace {
+
+// What every object of the bundle does once it is loaded, XDP or tc:
+// capture the shared conntrack fd, fill geoip tries, reconcile its
+// tables against their files, and record the fds the write path uses.
+// One body for both kinds, so a table only a tc program matches is
+// filled exactly as one an XDP program matches. Returns the message of
+// a failed table write, or nothing.
+auto SyncObjectMaps(
+    struct bpf_object* obj, const GeoipTries& geoip,
+    std::set<std::string>& geoip_done,
+    const std::map<std::string, std::vector<TableRow>>& table_entries,
+    std::set<std::string>& table_done,
+    const std::map<std::string, TableSpec>& table_spec,
+    const std::vector<TableSpec>& table_specs, ZoneBundleHandles& handles)
+    -> std::optional<std::string> {
+  // Capture the shared conntrack fd from whichever zone defines it.
+  if (handles.conntrack_fd < 0) {
+    int ct = FindMap(obj, "conntrack");
+    if (ct >= 0) handles.conntrack_fd = ct;
+  }
+
+  // Populate this object's geoip LPM tries from the bundle's
+  // geoip.json (no-op for bundles without geoip() calls).
+  for (const auto& [map_name, entries] : geoip) {
+    PopulateGeoipTrie(obj, map_name, entries, geoip_done);
+  }
+
+  // Reconcile this object's table tries against what their source
+  // files hold. A diff rather than a clear-and-refill, so a trie
+  // adopted from a pin never passes through empty on its way to the
+  // new contents -- see SyncTableTrie. On a cold boot the map is
+  // fresh and the diff is simply every insert.
+  //
+  // A failure here IS a load failure and not a feed failure: the
+  // file was read successfully in the preflight above, so anything
+  // going wrong now is the kernel refusing a write to a map this
+  // bundle declared.
+  for (const auto& [map_name, entries] : table_entries) {
+    if (table_done.contains(map_name)) {
+      continue;
+    }
+    int tfd = FindMap(obj, map_name.c_str());
+    if (tfd < 0) {
+      // This zone's object does not declare the trie -- normal, for
+      // a table only another zone matches against.
+      continue;
+    }
+    table_done.insert(map_name);
+    auto synced = SyncTableMap(tfd, table_spec.at(map_name), entries);
+    if (!synced) {
+      return synced.error().message;
+    }
+    spdlog::info(
+        "table map '{}': {} added, {} updated, {} removed, {} already "
+        "present",
+        map_name, synced->added, synced->updated, synced->removed,
+        synced->unchanged);
+  }
+  // Every table map this object declares, fed or learned, so the
+  // write path and `table list` hold the fd the program reads. The
+  // first object to declare a pinned name owns the fd; every other
+  // object resolved the same pin to the same kernel map.
+  for (const auto& spec : table_specs) {
+    if (spec.map_name.empty() ||
+        handles.table_fds.contains(spec.map_name)) {
+      continue;
+    }
+    int tfd = FindMap(obj, spec.map_name.c_str());
+    if (tfd >= 0) {
+      handles.table_fds[spec.map_name] = tfd;
+    }
+  }
+  return std::nullopt;
+}
+
+/// A failed step of LoadEndpointPrograms: the code and the message the
+/// caller's rollback reports.
+using LoadFailure = std::optional<std::pair<BpfError, std::string>>;
+
+auto Failed(std::string message) -> LoadFailure {
+  return std::pair{BpfError::kLoadFailed, std::move(message)};
+}
+
+/// IV-A4: load the bundle's endpoint programs into `handles`. Loaded
+/// with the bundle and under the same pin root, so they share its
+/// conntrack, its tables and the endpoint map -- and attached to
+/// nothing: `fd` puts them on an interface when it is told to
+/// (f/endpoints.h). A declared program with no compiled object is a
+/// refused load, for the reason a zone program with none is: a policy
+/// that says it polices endpoints and cannot must not report that it
+/// does. `sync_object` is LoadZoneBundle's per-object table sync.
+auto LoadEndpointPrograms(
+    const nlohmann::json& manifest, const std::filesystem::path& dir,
+    std::string_view bundle_dir, const std::string& pin_root_str,
+    std::map<std::string, std::string>& pinned_by,
+    ZoneBundleHandles& handles,
+    const std::function<std::optional<std::string>(struct bpf_object*)>&
+        sync_object) -> LoadFailure {
+  using nlohmann::json;
+  if (!manifest.contains("endpoints") || !manifest["endpoints"].is_object()) {
+    return std::nullopt;
+  }
+  const auto& em = manifest["endpoints"];
+  for (const auto& z : em.value("zones", json::array())) {
+    if (z.is_string()) handles.endpoint_zones.push_back(z.get<std::string>());
+  }
+  handles.endpoint_map_max = em.value("max", 0u);
+  const std::string map_name =
+      em.value("map", json()).is_string() ? em["map"].get<std::string>()
+                                          : std::string{};
+  for (const auto& p : EndpointProgramEntries(manifest)) {
+    const std::string zone = p.value("zone", std::string{});
+    const std::string hook_name = p.value("hook", std::string{});
+    if (zone.empty() ||
+        (hook_name != "tc_ingress" && hook_name != "tc_egress")) {
+      return Failed(
+          std::format("bundle {}: endpoint program entry {} names no "
+                      "zone or no tc hook", bundle_dir, p.dump()));
+    }
+    if (!p.value("object", json()).is_string()) {
+      return Failed(
+          std::format("bundle {}: endpoints zone '{}' {} has no compiled "
+                      "object -- recompile the bundle on a host with "
+                      "clang", bundle_dir, zone, hook_name));
+    }
+    const std::string obj_path =
+        (dir / p["object"].get<std::string>()).string();
+    LIBBPF_OPTS(bpf_object_open_opts, open_opts);
+    open_opts.pin_root_path = pin_root_str.c_str();
+    struct bpf_object* obj =
+        bpf_object__open_file(obj_path.c_str(), &open_opts);
+    if (!obj) {
+      return Failed(std::format("open {} failed", obj_path));
+    }
+    const std::string label = zone + "_" + hook_name;
+    int err = bpf_object__load(obj);
+    if (err) {
+      std::string conflict =
+          ExplainPinConflict(obj, pin_root_str, label, pinned_by);
+      bpf_object__close(obj);
+      return Failed(
+          std::format("load {} failed: {}", obj_path,
+                      conflict.empty() ? std::strerror(-err) : conflict));
+    }
+    handles.objs.push_back(obj);
+    RecordPinnedMaps(obj, pin_root_str, label, pinned_by);
+    const std::string entry =
+        p.value("program", std::string{"fwl_" + hook_name});
+    struct bpf_program* prog =
+        ResolveZoneEntryProgram(obj, label, entry.c_str());
+    if (!prog) {
+      return Failed(std::format("no {} / fwl_stage_0 entry in {}", entry,
+                                obj_path));
+    }
+    EndpointProgram ep;
+    ep.zone = zone;
+    ep.hook = hook_name == "tc_ingress" ? TcHook::kIngress
+                                        : TcHook::kEgress;
+    ep.prog_fd = bpf_program__fd(prog);
+    ep.name = bpf_program__name(prog);
+    struct bpf_prog_info pinfo = {};
+    uint32_t plen = sizeof(pinfo);
+    if (bpf_prog_get_info_by_fd(ep.prog_fd, &pinfo, &plen) == 0) {
+      ep.prog_id = pinfo.id;
+    }
+    ep.counters_fd = FindMap(obj, ("fwl_counters_" + label).c_str());
+    ep.counters = ReadCounterTable(
+        dir / p.value("source", zone + "." + hook_name + ".bpf.c"));
+    ep.rules = ParseRuleTable(p, label);
+    if (auto failed = sync_object(obj)) {
+      return std::pair{BpfError::kMapUpdateFailed, *failed};
+    }
+    if (!map_name.empty() && handles.endpoint_map_fd < 0) {
+      handles.endpoint_map_fd = FindMap(obj, map_name.c_str());
+    }
+    spdlog::info("loaded endpoints zone '{}' {} ({}, prog id {}); "
+                 "attached at runtime", zone, hook_name, ep.name,
+                 ep.prog_id);
+    handles.endpoint_programs.push_back(std::move(ep));
+  }
+  if (!map_name.empty() && handles.endpoint_map_fd < 0) {
+    return Failed(
+        std::format("bundle {}: the manifest names endpoint map '{}' and "
+                    "no endpoint object declares it, so `pkt.endpoint` "
+                    "would read world for every pod", bundle_dir,
+                    map_name));
+  }
+  return std::nullopt;
+}
+
+}  // namespace
 
 auto LoadZoneBundle(std::string_view bundle_dir,
                     std::string_view pin_root,
@@ -1643,6 +1867,11 @@ auto LoadZoneBundle(std::string_view bundle_dir,
     return MakeError(code, std::move(message));
   };
 
+  auto sync_object = [&](struct bpf_object* obj) {
+    return SyncObjectMaps(obj, *geoip, geoip_done, table_entries,
+                          table_done, table_spec, *table_specs, handles);
+  };
+
   for (const auto& p : manifest.value("programs", json::array())) {
     if (p.value("object", json()).is_null()) {
       // The bundle was emitted without a compiled object (clang
@@ -1742,62 +1971,9 @@ auto LoadZoneBundle(std::string_view bundle_dir,
     // existed yields kNotEmitted — "cannot say", never "no rules".
     zh.rules = ParseRuleTable(p, zone);
 
-    // Capture the shared conntrack fd from whichever zone defines it.
-    if (handles.conntrack_fd < 0) {
-      int ct = FindMap(obj, "conntrack");
-      if (ct >= 0) handles.conntrack_fd = ct;
-    }
-
-    // Populate this object's geoip LPM tries from the bundle's
-    // geoip.json (no-op for bundles without geoip() calls).
-    for (const auto& [map_name, entries] : *geoip) {
-      PopulateGeoipTrie(obj, map_name, entries, geoip_done);
-    }
-
-    // Reconcile this object's table tries against what their source
-    // files hold. A diff rather than a clear-and-refill, so a trie
-    // adopted from a pin never passes through empty on its way to the
-    // new contents -- see SyncTableTrie. On a cold boot the map is
-    // fresh and the diff is simply every insert.
-    //
-    // A failure here IS a load failure and not a feed failure: the
-    // file was read successfully in the preflight above, so anything
-    // going wrong now is the kernel refusing a write to a map this
-    // bundle declared.
-    for (const auto& [map_name, entries] : table_entries) {
-      if (table_done.contains(map_name)) {
-        continue;
-      }
-      int tfd = FindMap(obj, map_name.c_str());
-      if (tfd < 0) {
-        // This zone's object does not declare the trie -- normal, for
-        // a table only another zone matches against.
-        continue;
-      }
-      table_done.insert(map_name);
-      auto synced = SyncTableMap(tfd, table_spec[map_name], entries);
-      if (!synced) {
-        return bail(BpfError::kMapUpdateFailed, synced.error().message);
-      }
-      spdlog::info(
-          "table map '{}': {} added, {} updated, {} removed, {} already "
-          "present",
-          map_name, synced->added, synced->updated, synced->removed,
-          synced->unchanged);
-    }
-    // Every table map this object declares, fed or learned, so the
-    // write path and `table list` hold the fd the program reads. The
-    // first object to declare a pinned name owns the fd; every other
-    // object resolved the same pin to the same kernel map.
-    for (const auto& spec : *table_specs) {
-      if (spec.map_name.empty() ||
-          handles.table_fds.contains(spec.map_name)) {
-        continue;
-      }
-      int tfd = FindMap(obj, spec.map_name.c_str());
-      if (tfd >= 0) {
-        handles.table_fds[spec.map_name] = tfd;
-      }
+    // The maps every object of the bundle shares, and its tables.
+    if (auto failed = sync_object(obj)) {
+      return bail(BpfError::kMapUpdateFailed, *failed);
     }
 
     // Capture the shared NAT reply-mapping fd; `show nat` reads the
@@ -2102,6 +2278,12 @@ auto LoadZoneBundle(std::string_view bundle_dir,
                    obj_name, zh.ifindexes.size());
     }
     handles.programs.push_back(std::move(zh));
+  }
+
+  if (auto failed = LoadEndpointPrograms(manifest, dir, bundle_dir,
+                                         pin_root_str, pinned_by, handles,
+                                         sync_object)) {
+    return bail(failed->first, failed->second);
   }
 
   // A manifest that lists programs but yields none loadable is not a

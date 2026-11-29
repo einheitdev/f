@@ -43,6 +43,8 @@ _GEOIP_PREFIX_BUDGET = 65536
 # through with no field read happening at runtime.
 _ALLOWED_PROTOS: dict[str, frozenset[ast.Proto]] = {
   ast.FIELD_PROTO: _ALL_PROTOS,
+  # IV-A4: read from the endpoint map, not the packet; no guard.
+  ast.FIELD_ENDPOINT: _ALL_PROTOS,
   ast.FIELD_SRC_IP: _ALL_PROTOS,
   ast.FIELD_DST_IP: _ALL_PROTOS,
   ast.FIELD_SRC_IP6: _ALL_PROTOS,
@@ -98,7 +100,8 @@ def analyze(program: ast.Program) -> ast.Program:
   """
   program.warnings.clear()
   declared = _collect_declared_zones(program)
-  _check_xdp_zone_bindings(program, declared)
+  endpoint_zones = _collect_endpoint_zones(program, declared)
+  _check_xdp_zone_bindings(program, declared, endpoint_zones)
   # TABLES.md: tables are bundle-global, so they resolve once over the
   # whole unit and before any per-zone pass — which is also what lets a
   # reference from a shared helper resolve at all. The pass stamps each
@@ -110,7 +113,8 @@ def analyze(program: ast.Program) -> ast.Program:
   # once, returning the set of callable names for the per-zone passes.
   helper_names = _analyze_helpers(program, declared)
   for zp in program.programs:
-    _check_zone_references(zp, declared)
+    _check_zone_references(zp, declared, endpoint_zones)
+    _check_hook_constructs(zp, program.helpers)
     _analyze_program(zp, helper_names)
   # v0.4 § 6.7 rate-limit scope. Both passes are bundle-wide by
   # construction — a global bucket's slot number and the "how many
@@ -231,6 +235,17 @@ def _reject_helper_unsupported(func: ast.FunctionDef) -> None:
       span=call.span,
     ))
   _reject_zone_field_stmts(func.name, func.body)
+  for cmp in _endpoint_reads_in_stmts(func.body):
+    raise FwlException(FwlError(
+      category="semantic",
+      message=(
+        f"pkt.endpoint is not supported inside a helper def "
+        f"'{func.name}': a shared helper may be called from a block "
+        f"that has no endpoint. Read it in the tc block and branch "
+        f"there"
+      ),
+      span=cmp.span,
+    ))
 
 
 def _reject_zone_field_stmts(fname: str, stmts) -> None:
@@ -436,19 +451,87 @@ def _collect_declared_zones(
   return by_name
 
 
-def _check_xdp_zone_bindings(
+def _collect_endpoint_zones(
   program: ast.Program, declared: dict[str, ast.ZoneDecl]
+) -> dict[str, ast.EndpointsDecl]:
+  """Validate `endpoints` declarations, returning name -> declaration.
+
+  An endpoints zone shares the zone namespace (`pkt.zone` compares
+  against both), so its name may not repeat another endpoints zone or
+  a listed zone.
+  """
+  by_name: dict[str, ast.EndpointsDecl] = {}
+  for decl in program.endpoints:
+    if decl.name in by_name or decl.name in declared:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=f"duplicate zone name '{decl.name}'",
+        span=decl.span,
+      ))
+    by_name[decl.name] = decl
+  return by_name
+
+
+def _check_xdp_zone_bindings(
+  program: ast.Program, declared: dict[str, ast.ZoneDecl],
+  endpoint_zones: dict[str, ast.EndpointsDecl] | None = None,
 ) -> None:
-  """Validate each @xdp block's zone binding.
+  """Validate each block's zone binding.
 
   When the file declares zones, every @xdp argument must name a
   declared zone, and no two @xdp blocks may target the same zone. In
   the degenerate no-zones file the @xdp argument is a bare interface
   name (one implicit zone) and is accepted as-is.
+
+  IV-A4: a `@tc_ingress` / `@tc_egress` block must name an `endpoints`
+  zone, and an `@xdp` block must not. The pairing is the design, not a
+  restriction of convenience: an endpoints zone has no interface list
+  for a load-time attach to walk, and the hook a CNI needs on a pod's
+  host-side veth is tc -- XDP there sees only what the pod sends and
+  has no socket. One block per (zone, hook), so an endpoints zone has
+  at most one ingress and one egress program, each shared by every
+  member.
   """
-  seen: set[str] = set()
+  endpoint_zones = endpoint_zones or {}
+  seen: set[tuple[str, str]] = set()
   for zp in program.programs:
     target = zp.hook.interface
+    kind = zp.hook.kind
+    if zp.hook.is_tc:
+      if target not in endpoint_zones:
+        where = (
+          f"'{target}' is a zone with a fixed interface list"
+          if target in declared else
+          f"'{target}' is not a declared `endpoints` zone")
+        raise FwlException(FwlError(
+          category="semantic",
+          message=(
+            f"@{kind}({target}): {where}. A tc program is attached "
+            f"at runtime to the members of an `endpoints` zone "
+            f"(`endpoints {target}`), one shared program for all of "
+            f"them"
+          ),
+          span=zp.hook.span,
+        ))
+      if (target, kind) in seen:
+        raise FwlException(FwlError(
+          category="semantic",
+          message=f"more than one @{kind} block targets zone '{target}'",
+          span=zp.hook.span,
+        ))
+      seen.add((target, kind))
+      continue
+    if target in endpoint_zones:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"@xdp({target}) names an `endpoints` zone, whose members "
+          f"are attached at runtime as tc programs. Write "
+          f"@tc_ingress({target}) for what its members send and "
+          f"@tc_egress({target}) for what is delivered to them"
+        ),
+        span=zp.hook.span,
+      ))
     if declared and target not in declared:
       raise FwlException(FwlError(
         category="semantic",
@@ -458,17 +541,18 @@ def _check_xdp_zone_bindings(
         ),
         span=zp.hook.span,
       ))
-    if target in seen:
+    if (target, kind) in seen:
       raise FwlException(FwlError(
         category="semantic",
         message=f"more than one @xdp block targets zone '{target}'",
         span=zp.hook.span,
       ))
-    seen.add(target)
+    seen.add((target, kind))
 
 
 def _check_zone_references(
-  zp: ast.ZoneProgram, declared: dict[str, ast.ZoneDecl]
+  zp: ast.ZoneProgram, declared: dict[str, ast.ZoneDecl],
+  endpoint_zones: dict[str, ast.EndpointsDecl] | None = None,
 ) -> None:
   """Validate `redirect to <zone>` and `pkt.zone` references in a block.
 
@@ -476,23 +560,44 @@ def _check_zone_references(
   must be a declared zone (FWL_V04_SPEC.md § 6.3-6.4). A redirect or
   pkt.zone reference in a file with no zone declarations is a compile
   error (there are no zones to name).
+
+  An `endpoints` zone is a zone `pkt.zone` may name, and never a
+  redirect destination (IV-A3: forwarding to an endpoint is a lookup,
+  not a policy verdict).
   """
+  endpoint_zones = endpoint_zones or {}
+  compare_names: dict = {**declared, **endpoint_zones}
   for rule in zp.rules:
     if rule.action == ast.Action.REDIRECT:
-      _check_redirect_target(rule.redirect_zone, declared, rule.span)
-    _check_zone_compares(rule.condition, declared)
+      _check_redirect_target(
+        rule.redirect_zone, declared, rule.span, endpoint_zones)
+    _check_zone_compares(rule.condition, compare_names)
   if zp.default is not None and zp.default.action == ast.Action.REDIRECT:
     # default admits only allow/drop at the grammar level, so this is
     # defensive — a redirect can never reach here.
     _check_redirect_target(None, declared, zp.default.span)
   if zp.function is not None:
-    _check_zone_refs_stmts(zp.function.body, declared)
+    _check_zone_refs_stmts(
+      zp.function.body, compare_names, declared, endpoint_zones)
 
 
 def _check_redirect_target(
-  zone_name: str | None, declared: dict[str, ast.ZoneDecl], span
+  zone_name: str | None, declared: dict[str, ast.ZoneDecl], span,
+  endpoint_zones: dict | None = None,
 ) -> None:
   """Raise if a redirect names a missing/undeclared zone."""
+  if endpoint_zones and zone_name in endpoint_zones:
+    raise FwlException(FwlError(
+      category="semantic",
+      message=(
+        f"redirect to '{zone_name}', an `endpoints` zone: its members "
+        f"are attached at runtime, so no compiled devmap can hold "
+        f"them. Forwarding to an endpoint is a lookup the datapath "
+        f"makes, not a verdict a rule names (RELEASE_GAP_MAP.md "
+        f"IV-A3)"
+      ),
+      span=span,
+    ))
   if not declared:
     raise FwlException(FwlError(
       category="semantic",
@@ -547,23 +652,163 @@ def _check_zone_compares(
 
 
 def _check_zone_refs_stmts(
-  stmts, declared: dict[str, ast.ZoneDecl]
+  stmts, declared: dict, redirect_zones: dict | None = None,
+  endpoint_zones: dict | None = None,
 ) -> None:
-  """Walk Tier 2 statements validating redirect + pkt.zone references."""
+  """Walk Tier 2 statements validating redirect + pkt.zone references.
+
+  `declared` is every name `pkt.zone` may compare against;
+  `redirect_zones` the ones a redirect may name (the listed zones),
+  defaulting to `declared` for a caller that has no endpoints zones.
+  """
+  if redirect_zones is None:
+    redirect_zones = declared
   for s in stmts:
     if isinstance(s, ast.ActionStmt):
       if s.action == ast.Action.REDIRECT:
-        _check_redirect_target(s.redirect_zone, declared, s.span)
+        _check_redirect_target(
+          s.redirect_zone, redirect_zones, s.span, endpoint_zones)
     elif isinstance(s, ast.AssignStmt):
       _check_zone_compares(s.rhs, declared)
     elif isinstance(s, ast.IfStmt):
       _check_zone_compares(s.cond, declared)
-      _check_zone_refs_stmts(s.body, declared)
+      _check_zone_refs_stmts(
+        s.body, declared, redirect_zones, endpoint_zones)
       for cond, body in s.elif_branches:
         _check_zone_compares(cond, declared)
-        _check_zone_refs_stmts(body, declared)
+        _check_zone_refs_stmts(
+          body, declared, redirect_zones, endpoint_zones)
       if s.else_body is not None:
-        _check_zone_refs_stmts(s.else_body, declared)
+        _check_zone_refs_stmts(
+          s.else_body, declared, redirect_zones, endpoint_zones)
+
+
+def _endpoint_reads(node):
+  """Yield every `pkt.endpoint` comparison under a condition node."""
+  if node is None:
+    return
+  if isinstance(node, ast.Comparison):
+    if isinstance(node.lookup, ast.EndpointRef):
+      yield node
+    return
+  if isinstance(node, ast.NotOp):
+    yield from _endpoint_reads(node.inner)
+  elif isinstance(node, (ast.AndOp, ast.OrOp)):
+    for c in node.operands:
+      yield from _endpoint_reads(c)
+
+
+def _endpoint_reads_in_stmts(stmts):
+  """Yield every `pkt.endpoint` comparison in a Tier 2 body."""
+  for s in stmts:
+    if isinstance(s, ast.AssignStmt):
+      yield from _endpoint_reads(s.rhs)
+    elif isinstance(s, ast.IfStmt):
+      yield from _endpoint_reads(s.cond)
+      yield from _endpoint_reads_in_stmts(s.body)
+      for cond, body in s.elif_branches:
+        yield from _endpoint_reads(cond)
+        yield from _endpoint_reads_in_stmts(body)
+      if s.else_body is not None:
+        yield from _endpoint_reads_in_stmts(s.else_body)
+
+
+def _block_actions(zp: ast.ZoneProgram, helpers) -> list:
+  """(action, span) for every action a block can take, helpers included.
+
+  The helpers are the ones the block can reach, transitively, because
+  a helper's `redirect` is the calling block's redirect.
+  """
+  by_name = {h.name: h for h in helpers}
+  out: list = []
+  seen: set[str] = set()
+
+  def walk(stmts):
+    for s in stmts:
+      if isinstance(s, ast.ActionStmt):
+        out.append((s.action, s.span))
+      elif isinstance(s, ast.CallStmt):
+        if s.name in by_name and s.name not in seen:
+          seen.add(s.name)
+          walk(by_name[s.name].body)
+      elif isinstance(s, ast.IfStmt):
+        walk(s.body)
+        for _cond, body in s.elif_branches:
+          walk(body)
+        if s.else_body is not None:
+          walk(s.else_body)
+
+  for rule in zp.rules:
+    out.append((rule.action, rule.span))
+  if zp.function is not None:
+    walk(zp.function.body)
+  return out
+
+
+def _check_hook_constructs(zp: ast.ZoneProgram, helpers) -> None:
+  """Refuse what a block's hook cannot do (IV-A4).
+
+  `pkt.endpoint` exists only in a tc block: an XDP program is attached
+  to a zone's interfaces at load and has no endpoint to be. A tc block
+  may not `redirect` (IV-A3: the endpoint's forwarding is a lookup, and
+  the devmap XDP redirects through does not exist at this hook) and may
+  not NAT -- service translation is the agent's ClusterIP work (Part IV
+  rank B), and the XDP NAT helpers rewrite through an `xdp_md`.
+  """
+  if not zp.hook.is_tc:
+    reads = list(_endpoint_reads_in_rules(zp))
+    if reads:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"pkt.endpoint in @xdp({zp.zone_name}): it is the identity "
+          f"of the endpoint a tc program runs for, and an XDP block "
+          f"has none. Read it in a @tc_ingress / @tc_egress block of "
+          f"an `endpoints` zone"
+        ),
+        span=reads[0].span,
+      ))
+    return
+  for action, span in _block_actions(zp, helpers):
+    if action == ast.Action.REDIRECT:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"redirect in @{zp.hook.kind}({zp.zone_name}): a tc program "
+          f"passes or drops. Forwarding to an endpoint is a lookup the "
+          f"datapath makes, not a verdict (RELEASE_GAP_MAP.md IV-A3)"
+        ),
+        span=span,
+      ))
+    if action in ast.NAT_ACTIONS:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"{action.value} in @{zp.hook.kind}({zp.zone_name}): NAT is "
+          f"not available to a tc program in this version. Address "
+          f"translation for endpoints is the service work "
+          f"(ClusterIP), not policy"
+        ),
+        span=span,
+      ))
+
+
+def endpoint_reads(zp: ast.ZoneProgram):
+  """Every `pkt.endpoint` comparison in a block (IV-A4).
+
+  What decides whether a tc object carries the endpoint map. Public so
+  the emitter and the manifest ask one walk rather than writing a
+  second.
+  """
+  return _endpoint_reads_in_rules(zp)
+
+
+def _endpoint_reads_in_rules(zp: ast.ZoneProgram):
+  """Every `pkt.endpoint` read in a block's rules or Tier 2 body."""
+  for rule in zp.rules:
+    yield from _endpoint_reads(rule.condition)
+  if zp.function is not None:
+    yield from _endpoint_reads_in_stmts(zp.function.body)
 
 
 def _analyze_program(
@@ -1914,7 +2159,7 @@ def _walk_operands(node):
   if isinstance(node, ast.Comparison):
     # `ident(f, t) ...` reads a table on its left as well, and that
     # table needs resolving, a map and a manifest row like any other.
-    if node.lookup is not None:
+    if isinstance(node.lookup, ast.TableRef):
       yield node.lookup
     yield node.operand
     return
@@ -2400,6 +2645,9 @@ def _check_ident_comparison(cmp: ast.Comparison) -> None:
   """
   table = cmp.lookup
   field = cmp.field.name
+  if isinstance(table, ast.EndpointRef):
+    _check_ident_rhs(cmp, ast.FIELD_ENDPOINT)
+    return
   label = f"ident({field}, {table.name})"
   if table.value != "ident":
     raise FwlException(FwlError(
@@ -2422,6 +2670,16 @@ def _check_ident_comparison(cmp: ast.Comparison) -> None:
       ),
       span=table.span or cmp.span,
     ))
+  _check_ident_rhs(cmp, label)
+
+
+def _check_ident_rhs(cmp: ast.Comparison, label: str) -> None:
+  """The operator and right side of an identity comparison.
+
+  Shared by `ident(f, t)` and `pkt.endpoint` (IV-A4), which are the
+  same type -- a u32 identity with 0 for "world" -- read from different
+  maps.
+  """
   operand = cmp.operand
   if cmp.op in ("==", "!="):
     if not isinstance(operand, ast.IntLiteral):

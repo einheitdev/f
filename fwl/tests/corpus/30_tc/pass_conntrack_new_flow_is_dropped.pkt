@@ -1,0 +1,15 @@
+name: "the same packet with no tracked flow is dropped"
+source_fw: |
+  endpoints pods
+
+  @tc_egress(pods)
+  allow if conntrack(pkt).state == established
+  default drop
+
+hook: tc_egress
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=80, dst_port=40000)
+
+expected:
+  compiles: true
+  bpf_action: drop

@@ -215,6 +215,21 @@ auto ParseConfigString(std::string_view yaml)
     }
   }
 
+  // Endpoints section (IV-A4).
+  if (auto ep = doc["endpoints"]; ep && ep.IsMap()) {
+    if (auto n = ep["tc"]; n) {
+      std::string mode;
+      text(n, "endpoints.tc", mode);
+      if (mode == "auto" || mode == "tcx" || mode == "clsact") {
+        cfg.endpoints_tc = mode;
+      } else {
+        problem(std::format(
+            "endpoints.tc: '{}' is not auto, tcx or clsact; using {}",
+            mode, cfg.endpoints_tc));
+      }
+    }
+  }
+
   // Autoreload with nothing to reload from. Turned off rather than
   // refused: the box still filters, and a watcher polling the empty
   // string would have reported itself on while reloading nothing.

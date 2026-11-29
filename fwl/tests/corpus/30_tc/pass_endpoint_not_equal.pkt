@@ -1,0 +1,16 @@
+name: "pkt.endpoint != N is false for that endpoint"
+source_fw: |
+  endpoints pods
+
+  @tc_egress(pods)
+  drop if pkt.endpoint != 2000
+  default allow
+
+hook: tc_egress
+endpoint_ident: 2000
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+
+expected:
+  compiles: true
+  bpf_action: allow

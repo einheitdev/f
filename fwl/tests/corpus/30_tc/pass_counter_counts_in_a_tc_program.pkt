@@ -1,0 +1,18 @@
+name: "count in a tc block ticks that object's own counter"
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  count from_pods
+  drop if pkt.proto == udp
+  default allow
+
+hook: tc_ingress
+test_packet:
+  builder: udp(src_ip="10.244.0.10", dst_port=53)
+
+expected:
+  compiles: true
+  bpf_action: drop
+  counter_changes:
+    from_pods: 1
