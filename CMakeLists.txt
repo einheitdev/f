@@ -306,6 +306,10 @@ target_link_libraries(libf-engine PUBLIC
   yaml-cpp::yaml-cpp
   pthread
 )
+# engine.cc includes the stamped f/version.h. Without an explicit edge
+# the C++20 module scan of a fresh tree runs before the stamp exists and
+# the build fails; an old build dir hides this by keeping a stale header.
+add_dependencies(libf-engine f-version)
 
 # ============================================================================
 # einheit-cli framework (sibling repo)
