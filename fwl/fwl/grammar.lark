@@ -42,7 +42,12 @@ program       : top_decl* function_def* xdp_block+
 // self-delimiting (each starts with its own reserved keyword), and the
 // `?` inlines this rule so `program`'s children stay the decl nodes
 // themselves.
-?top_decl     : zone_decl | table_decl | table_alias
+?top_decl     : zone_decl | endpoints_decl | table_decl | table_alias
+
+// IV-A4: `endpoints <name>` -- a zone whose members are attached at
+// runtime by `fd` rather than listed here, so it has no interface list
+// at all. The only thing a `@tc_ingress` / `@tc_egress` block may name.
+endpoints_decl : ENDPOINTS IDENTIFIER
 
 xdp_block     : hook_decl body_item*
 
@@ -81,7 +86,11 @@ body_item     : rule | default_rule | function_def | chain_decl
 // in a Tier 2 body.
 chain_decl    : CHAIN IDENTIFIER
 
+// `@xdp(<zone>)`, or IV-A4's `@tc_ingress(<endpoints>)` /
+// `@tc_egress(<endpoints>)`. One token per hook kind, so the parser
+// knows which program a block compiles to from the first token of it.
 hook_decl     : "@xdp" "(" IDENTIFIER ")"
+              | TC_HOOK "(" IDENTIFIER ")"
 
 // Tier 2 statement productions accept any number of `_NL` tokens
 // before/between statements. Comments split a single logical line
@@ -213,6 +222,8 @@ comparison    : lvalue comp_op rvalue          -> value_compare
               | ZONE_FIELD "in" zone_name_list            -> zone_in
               | ident_call comp_op rvalue                 -> ident_compare
               | ident_call "in" set_or_range              -> ident_in
+              | ENDPOINT_FIELD comp_op rvalue             -> endpoint_compare
+              | ENDPOINT_FIELD "in" set_or_range          -> endpoint_in
 
 // `ident(<address field>, <table>)` -- the identity a value table
 // holds for the packet's address, read by longest prefix (TABLES.md,
@@ -333,6 +344,15 @@ CT_STATE_FIELD.13  : /conntrack[ \t]*\([ \t]*pkt[ \t]*\)[ \t]*\.[ \t]*state(?![a
 // lookahead keeps a hypothetical "pkt.zone_id" from mis-lexing.
 ZONE_FIELD.13      : /pkt\.zone(?![a-z0-9_])/
 
+// IV-A4: the identity of the endpoint a tc program runs for. Its own
+// terminal for the reason pkt.zone has one: it is a property of the
+// hook, not a header field, and compares only as an identity does.
+ENDPOINT_FIELD.13  : /pkt\.endpoint(?![a-z0-9_])/
+
+// IV-A4 hook tokens. `@xdp` stays an anonymous literal, as it always
+// was, so nothing about an XDP block's parse changes.
+TC_HOOK.10         : "@tc_ingress" | "@tc_egress"
+
 // Keywords use a negative-lookahead so they only match when not
 // followed by an identifier character — `tcp_traffic` lexes as
 // IDENTIFIER, bare `tcp ` lexes as PROTO_KEYWORD. Higher priority
@@ -352,6 +372,9 @@ DEF.10           : /def(?![a-z0-9_])/
 // v0.4 § 6.1-6.3 keywords. Reserved words (negative-lookahead so
 // `zoned`, `redirected`, `tomorrow` still lex as IDENTIFIER).
 ZONE.10          : /zone(?![a-z0-9_])/
+// IV-A4. Reserved like `zone`; `endpoint_count` still lexes as
+// IDENTIFIER.
+ENDPOINTS.10     : /endpoints(?![a-z0-9_])/
 REDIRECT.10      : /redirect(?![a-z0-9_])/
 TO.10            : /to(?![a-z0-9_])/
 // v0.4 § 6.6 pipeline-split boundary keyword.

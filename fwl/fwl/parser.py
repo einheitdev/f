@@ -385,8 +385,27 @@ class _ToAst(Transformer):
   # --- top-level structure ---
 
   def hook_decl(self, children) -> ast.Hook:
+    if len(children) == 2:
+      # `@tc_ingress(<zone>)` / `@tc_egress(<zone>)`: the hook token
+      # names the program kind, without its `@`.
+      hook_tok, iface_tok = children
+      return ast.Hook(
+        interface=str(iface_tok), span=_span(iface_tok),
+        kind=str(hook_tok)[1:],
+      )
     (iface_tok,) = children
     return ast.Hook(interface=str(iface_tok), span=_span(iface_tok))
+
+  def TC_HOOK(self, tok): return tok
+
+  def ENDPOINTS(self, tok): return tok
+
+  def ENDPOINT_FIELD(self, tok): return tok
+
+  def endpoints_decl(self, children) -> ast.EndpointsDecl:
+    """`endpoints <name>` (IV-A4): a zone attached at runtime."""
+    kw_tok, name_tok = children
+    return ast.EndpointsDecl(name=str(name_tok), span=_span(kw_tok))
 
   # Action tuples are 7-tuples:
   #   (Action, span, counter_name, log_sample, redirect_zone,
@@ -789,9 +808,12 @@ class _ToAst(Transformer):
     helpers: list[ast.FunctionDef] = []
     tables: list[ast.TableDecl] = []
     table_aliases: list[ast.TableAlias] = []
+    endpoints: list[ast.EndpointsDecl] = []
     for child in children:
       if isinstance(child, ast.ZoneDecl):
         zones.append(child)
+      elif isinstance(child, ast.EndpointsDecl):
+        endpoints.append(child)
       elif isinstance(child, ast.TableDecl):
         tables.append(child)
       elif isinstance(child, ast.TableAlias):
@@ -802,7 +824,7 @@ class _ToAst(Transformer):
         helpers.append(child)
     return ast.Program(
       programs=programs, zones=zones, helpers=helpers, tables=tables,
-      table_aliases=table_aliases,
+      table_aliases=table_aliases, endpoints=endpoints,
     )
 
   # --- conditions ---
@@ -933,6 +955,24 @@ class _ToAst(Transformer):
     (field, table, span), operand = children
     return ast.Comparison(
       field=field, op="in", operand=operand, span=span, lookup=table,
+    )
+
+  def endpoint_compare(self, children) -> ast.Comparison:
+    """`pkt.endpoint <op> <rvalue>`; the analyzer narrows op and rvalue."""
+    field_tok, op, rvalue = children
+    span = _span(field_tok)
+    return ast.Comparison(
+      field=ast.FieldRef(name=ast.FIELD_ENDPOINT, span=span), op=op,
+      operand=rvalue, span=span, lookup=ast.EndpointRef(span=span),
+    )
+
+  def endpoint_in(self, children) -> ast.Comparison:
+    """`pkt.endpoint in <set>`: a list of identities, or a selector."""
+    field_tok, operand = children
+    span = _span(field_tok)
+    return ast.Comparison(
+      field=ast.FieldRef(name=ast.FIELD_ENDPOINT, span=span), op="in",
+      operand=operand, span=span, lookup=ast.EndpointRef(span=span),
     )
 
   def ct_state_list(self, children) -> tuple[ast.CtState, ...]:

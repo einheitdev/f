@@ -133,7 +133,9 @@ def render_condition(node: ast.Condition) -> str:
   """
   if isinstance(node, ast.Comparison):
     lhs = node.field.name
-    if node.lookup is not None:
+    # `pkt.endpoint` (IV-A4) is already its own source form: the field
+    # name is the whole left side.
+    if isinstance(node.lookup, ast.TableRef):
       # The name as written, alias and all, so the rendered rule reads
       # like the source line it came from.
       lhs = f"ident({lhs}, {node.lookup.name})"
