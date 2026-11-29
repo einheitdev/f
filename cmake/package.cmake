@@ -37,6 +37,11 @@ if(NOT CMAKE_INSTALL_PREFIX STREQUAL "/usr")
     ${PROJECT_SOURCE_DIR}/cmake/package_refuse.cmake)
 endif()
 set(CPACK_STRIP_FILES ON)
+# /etc/f, /var/lib/f and /var/log/f are absolute install destinations.
+# Without DESTDIR the tarball generator installs them into the real
+# /etc of the machine running cpack: an error as a user, and, as root
+# in a container, a silent write outside the package.
+set(CPACK_SET_DESTDIR ON)
 
 # Package only COMPONENT f, as one package rather than one per
 # component.
