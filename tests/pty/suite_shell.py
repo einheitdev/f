@@ -123,6 +123,10 @@ class Sandbox:
         "--source", os.path.join(self.root, "rules.fw"),
         "--lease-file", os.path.join(self.root, "leases"),
         "--device-journal", os.path.join(self.root, "devices.json"),
+        "--ui-users", os.path.join(self.root, "ui-users"),
+        # Root here is root in a user namespace, where the UI's group
+        # does not map; giving the file to it is the real box's job.
+        "--ui-users-group", "",
     ]
 
   def shell(self, **kw):
@@ -322,6 +326,52 @@ def a_secret_typed_at_this_shell_never_reaches_the_journal(s):
     box.close()
 
 
+def a_ui_password_is_asked_for_unechoed_and_stored_hashed(s):
+  # The web UI has no default account, so `set ui user` is the way in.
+  # The password must never be an argument (it would be in the shell
+  # history and `ps`); on a terminal it is asked twice, echo off.
+  box = Sandbox()
+  cli = box.shell()
+  pw = "Pty-ui-pw-" + SECRET
+  try:
+    cli.flush()
+    os.write(cli.fd, b"set ui user alice role admin\r")
+    first = plain(cli.drain(8.0, expect="password for alice"))
+    s.check("the verb asks for the password", "password for alice" in
+            first, first)
+    again = plain(cli.send(pw + "\r", 8.0, expect="again"))
+    s.check("and asks for it again", "again" in again, again)
+    done = plain(cli.send(pw + "\r", 15.0, until_prompt=True))
+    s.check("then creates the account", "alice created" in done, done)
+    screen = first + again + done
+    s.check("the password never appeared on the terminal",
+            pw not in screen, screen)
+    path = os.path.join(box.root, "ui-users")
+    text = open(path, encoding="utf-8").read() if os.path.exists(
+        path) else ""
+    s.check("the file holds an argon2id hash for alice",
+            "alice:admin:$argon2id$" in text, text)
+    s.check("and not the password", pw not in text, text)
+    s.check("the file is mode 0640",
+            os.path.exists(path) and
+            (os.stat(path).st_mode & 0o777) == 0o640,
+            oct(os.stat(path).st_mode) if os.path.exists(path) else "")
+    raw = cli.history_bytes(USER)
+    s.check("the history has the command but not the password",
+            pw not in raw, raw)
+    cli.flush()
+    os.write(cli.fd, b"set ui user bob role viewer\r")
+    cli.drain(8.0, expect="password for bob")
+    cli.send("one password\r", 8.0, expect="again")
+    bad = plain(cli.send("another one\r", 15.0, until_prompt=True))
+    s.check("two different passwords are refused", "differ" in bad, bad)
+    s.check("and create nothing", "bob" not in open(
+        path, encoding="utf-8").read(), bad)
+  finally:
+    cli.close()
+    box.close()
+
+
 def the_explorer_opens_on_this_product(s):
   box = Sandbox()
   cli = box.shell()
@@ -428,6 +478,7 @@ CASES = [
     tab_completes_a_product_verb,
     history_persists_and_is_searchable_on_this_product,
     a_secret_typed_at_this_shell_never_reaches_the_journal,
+    a_ui_password_is_asked_for_unechoed_and_stored_hashed,
     the_explorer_opens_on_this_product,
     the_explorer_says_this_product_has_no_diff_verb,
     the_commit_join_is_real_on_this_product,

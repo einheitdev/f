@@ -146,6 +146,18 @@ NTP has no verb yet; see the gaps at the bottom of this page.
 | `daemon start` / `daemon status` | The `fd` unit, via systemd. |
 | `doctor` | Framework health checks: transport, schema, theme, keys. |
 
+## The web UI's accounts
+
+| Command | |
+|---|---|
+| `set ui user <name> role <admin\|operator\|viewer>` | Create a web UI account, or reset its password and role. The password is asked for twice with echo off, or read as one line of stdin when stdin is not a terminal (`printf '%s\n' "$pw" \| sudo einheit-f set ui user alice role admin`). It is never an argument. |
+| `no ui user <name>` | Remove an account. |
+| `show ui users` | The accounts and their roles. Never the hashes. |
+
+**There is no default account.** Until `set ui user` has created one, `einheit-f-ui` serves only a page saying how, and no data route answers. The accounts live in `/etc/f/ui-users` (`--ui-users`), one `name:role:argon2id-hash` line each, mode 0640, owned by root and group `www-data` (`--ui-users-group`) so the dashboard can read it and nobody else sees the hashes. The dashboard notices a change within a second: a new account works at once, and a reset password or a removed account ends that account's open sessions at their next request. All three verbs are admin-only, and writing the file needs root.
+
+The roles are the CLI's: `admin` is the CLI's admin, `operator` its operator, and `viewer` the role every caller has. Today every page is read-only, so all three see the same pages; a page that changes something will gate on the same role the CLI command does.
+
 ## The policy
 
 `/etc/f/*.fw`. These verbs read and edit the source, and the compiler has the last word before anything is written: an edit is compiled on a copy, and only a policy that compiles replaces one that does. A rule that is saved but that `fd` would not load reports both halves — the file it reached, and the fact that the running policy is unchanged.

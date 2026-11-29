@@ -10,11 +10,13 @@
 
 #include <chrono>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <string>
 
 #include "einheit/cli/error.h"
 #include "einheit/cli/transport/transport.h"
+#include "einheit/ui/auth/password.h"
 #include "f/lease/journal.h"
 #include "f/lease/lease.h"
 
@@ -98,6 +100,21 @@ struct FLocalConfig {
   /// so applying the system configuration goes through it whenever it
   /// is running.
   std::string confd_socket = "ipc:///run/f/confd.sock";
+  /// The web UI's account file (`set ui user`). einheit-f-ui reads it
+  /// as its unprivileged user, so it is written mode 0640 and given
+  /// `ui_users_group`; there is no default account in it, or anywhere.
+  std::string ui_users_path = "/etc/f/ui-users";
+  /// Group the account file is given: the group einheit-f-ui runs as
+  /// (`deploy/systemd/einheit-f-ui.service`). Applied only as root.
+  std::string ui_users_group = "www-data";
+  /// argon2id cost for new UI passwords. Tests lower it; nothing else
+  /// should.
+  einheit::ui::auth::HashCost ui_hash_cost;
+  /// Reads a new UI password for the account named. Empty means the
+  /// real one (`password_prompt.h`): the terminal, or a line of stdin.
+  std::function<std::expected<std::string, std::string>(
+      const std::string&)>
+      read_password;
 };
 
 /// Whether a response says the command did not do what was asked.

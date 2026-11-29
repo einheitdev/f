@@ -93,6 +93,8 @@ auto main(int argc, char** argv) -> int {
   std::string policy_state_dir = "/var/lib/f/policy";
   std::string editor_pref_path;
   std::string fwl_path = "fwl";
+  std::string ui_users = "/etc/f/ui-users";
+  std::string ui_users_group = "www-data";
   bool locked = false;
 
   app.add_option("--color", color, "always|never|auto");
@@ -128,6 +130,11 @@ auto main(int argc, char** argv) -> int {
   app.add_option("--policy-state-dir", policy_state_dir,
                  "Durable state for the policy candidate: the "
                  "configure edit lock and takeover stashes");
+  app.add_option("--ui-users", ui_users,
+                 "The web UI's account file (`set ui user`)");
+  app.add_option("--ui-users-group", ui_users_group,
+                 "Group einheit-f-ui runs as, given read access to "
+                 "that file; empty leaves the group alone");
   app.add_option("--fwl", fwl_path,
                  "The fwl compiler `commit` and validate-on-save run");
   app.add_option("--editor-pref", editor_pref_path,
@@ -167,6 +174,8 @@ auto main(int argc, char** argv) -> int {
   tcfg.policy_state_dir = policy_state_dir;
   tcfg.editor_pref_path = editor_pref_path;
   tcfg.fwl_path = fwl_path;
+  tcfg.ui_users_path = ui_users;
+  tcfg.ui_users_group = ui_users_group;
   auto tx_result = adapters::fw::NewFLocalTransport(tcfg);
   if (!tx_result) {
     std::cerr << std::format("transport: {}\n",
