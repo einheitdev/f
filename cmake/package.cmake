@@ -23,7 +23,19 @@ set(CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/einheitdev/f")
 set(CPACK_RESOURCE_FILE_README ${PROJECT_SOURCE_DIR}/README.md)
 set(CPACK_GENERATOR "DEB;TGZ")
 set(CPACK_SOURCE_GENERATOR "")
-set(CPACK_PACKAGING_INSTALL_PREFIX ${CMAKE_INSTALL_PREFIX})
+# A package installs to /usr, always: the units run /usr/bin, and the
+# postinst reads /usr/share/f. A build configured for another prefix
+# has that prefix compiled into einheit-f-ui's search paths, so its
+# package would not be the same software; it is refused a .deb.
+set(CPACK_PACKAGING_INSTALL_PREFIX /usr)
+if(NOT CMAKE_INSTALL_PREFIX STREQUAL "/usr")
+  message(STATUS
+    "CMAKE_INSTALL_PREFIX is ${CMAKE_INSTALL_PREFIX}, not /usr: "
+    "`cpack` will refuse to build a .deb from this tree. Use the "
+    "release preset.")
+  set(CPACK_PRE_BUILD_SCRIPTS
+    ${PROJECT_SOURCE_DIR}/cmake/package_refuse.cmake)
+endif()
 set(CPACK_STRIP_FILES ON)
 
 # Package only COMPONENT f, as one package rather than one per

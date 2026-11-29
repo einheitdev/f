@@ -90,6 +90,13 @@ include_directories(${CMAKE_BINARY_DIR}/generated)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+# Nothing here, nor in cli or ui, is a C++ module. With C++23 and
+# CMake >= 3.28 every source is still scanned for module dependencies,
+# which needs clang-scan-deps (Debian's clang-tools) on the build
+# machine — a dependency nothing declared, found when a clean container
+# could not build. Turning the scan off removes both the dependency and
+# a step per source.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 

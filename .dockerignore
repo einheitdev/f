@@ -1,0 +1,13 @@
+# The build context is the source tree and nothing else. A stale build
+# directory would make the image's CMake cache someone else's, and
+# .git is replaced by the F_*_GIT_SHA build arguments (see Dockerfile).
+.git
+build/
+build-*/
+dist/
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/*.egg-info
+.venv/
+.cache/

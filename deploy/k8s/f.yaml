@@ -1,0 +1,225 @@
+# f on Kubernetes: one firewall per dedicated node.
+#
+# An EXAMPLE, not a supported deployment yet. docs/container.md says
+# what works, what needs privileges and why, and what does not work in
+# a container at all. Read it before applying this anywhere that
+# matters.
+#
+#   kubectl label node <node> f.einheit.dev/firewall=true
+#   kubectl taint node <node> f.einheit.dev/firewall=true:NoSchedule
+#   kubectl apply -f deploy/k8s/f.yaml
+#
+# The shape (RELEASE_GAP_MAP.md, Part I, "Recommended shape"):
+#
+#   compile       init container, unprivileged: fwl + clang compile the
+#                 policy from the ConfigMap into /var/lib/f/compiled
+#                 and point `current` at it
+#   fd            privileged, host network, host bpffs (Bidirectional):
+#                 loads `current` and filters
+#   einheit-f-ui  unprivileged, 127.0.0.1:8443 on the node; reach it
+#                 with `kubectl port-forward`. It has no login yet
+#                 (I-A1), so it is not exposed.
+#
+# fd cannot yet run load-only, so the compiler runs once per pod start:
+# a policy change is `kubectl edit configmap f-config` followed by
+# `kubectl rollout restart daemonset/f -n f-system`. Pinned conntrack
+# and NAT state survive the restart, because the maps are pinned on the
+# host's bpffs and fd reuses them.
+#
+# Images: replace ghcr.io/einheitdev/f:0.1.0 and f-compiler:0.1.0 with
+# what `ci/build.py image` built or the release workflow pushed.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: f-system
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: f-config
+  namespace: f-system
+data:
+  # fd's own configuration. No file watcher (there is no compiler in
+  # the fd container), and bundles under the state volume.
+  fd.yaml: |
+    socket: ipc:///run/f/control.sock
+    pin_path: /sys/fs/bpf/f
+    log_level: info
+    conntrack:
+      timeout: 300s
+      gc_interval: 30s
+    watch:
+      enabled: false
+      source: /etc/f/rules.fw
+      compiled_dir: /var/lib/f/compiled
+    bundle:
+      # In a pod, `fail-closed` means a CrashLoopBackOff that the
+      # liveness probe reports; `fallback` keeps the last bundle this
+      # node attached.
+      on_load_failure: fallback
+      max_load_attempts: 2
+  # The policy. Interface names are the NODE's, since fd runs in the
+  # host network namespace. Edit to match; this one drops everything
+  # arriving on eth1 that is not a reply or ICMP.
+  rules.fw: |
+    zone outside = [eth1]
+
+    @xdp(outside)
+
+    allow if conntrack(pkt).state == established
+    allow if pkt.proto == icmp
+    default drop
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: f
+  namespace: f-system
+  labels:
+    app.kubernetes.io/name: f
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: f
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: f
+    spec:
+      nodeSelector:
+        f.einheit.dev/firewall: "true"
+      tolerations:
+        - key: f.einheit.dev/firewall
+          operator: Exists
+          effect: NoSchedule
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      # fd lowers forwarding and detaches on SIGTERM; 10s is what
+      # fd.service allows.
+      terminationGracePeriodSeconds: 15
+      initContainers:
+        - name: compile
+          image: ghcr.io/einheitdev/f-compiler:0.1.0
+          command: ["/bin/sh", "-ec"]
+          # A new version directory per start, then `current` swapped
+          # by rename, which is what fd's own reload does
+          # (src/reload.cc StageCurrentSymlink).
+          args:
+            - |
+              v="v-$(date -u +%Y%m%dT%H%M%SZ)"
+              fwl check /etc/f/rules.fw
+              fwl compile /etc/f/rules.fw --bundle "/var/lib/f/compiled/$v"
+              ls /var/lib/f/compiled/$v/*.bpf.o
+              ln -sfn "$v" /var/lib/f/compiled/.current.new
+              mv -T /var/lib/f/compiled/.current.new /var/lib/f/compiled/current
+          securityContext:
+            # Root only to write the hostPath state directory, which
+            # the host owns as root; no capabilities at all.
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/f
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/f
+            - name: tmp
+              mountPath: /tmp
+      containers:
+        - name: fd
+          image: ghcr.io/einheitdev/f:0.1.0
+          args: ["/usr/bin/fd", "-c", "/etc/f/fd.yaml", "run"]
+          securityContext:
+            # Privileged, for three reasons docs/container.md spells
+            # out: Bidirectional mount propagation for the host bpffs
+            # requires it; fd writes net.ipv4.ip_forward under
+            # /proc/sys (I-A5); and the BPF, netlink and XDP attach
+            # work needs CAP_BPF, CAP_NET_ADMIN, CAP_PERFMON and
+            # CAP_SYS_RESOURCE.
+            privileged: true
+          volumeMounts:
+            - name: config
+              mountPath: /etc/f
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/f
+            - name: run
+              mountPath: /run/f
+            - name: bpffs
+              mountPath: /sys/fs/bpf
+              mountPropagation: Bidirectional
+          # fctl health: 0 armed, 1 fd answers but is not filtering,
+          # 2 fd does not answer. The answer comes from fd's main loop,
+          # so it proves the loop is alive.
+          startupProbe:
+            exec:
+              command: ["/usr/bin/fctl", "health", "--quiet"]
+            periodSeconds: 5
+            # 90s, fd.service's TimeoutStartSec: a verifier pass that
+            # takes longer is a policy this node cannot run.
+            failureThreshold: 18
+          readinessProbe:
+            exec:
+              command: ["/usr/bin/fctl", "health", "--quiet"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          # Liveness restarts only a daemon that has stopped answering.
+          # An fd that answers and is not armed (exit 1) is reported by
+          # readiness; restarting it would not arm it.
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - /usr/bin/fctl health --quiet; test $? -ne 2
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+        - name: ui
+          image: ghcr.io/einheitdev/f:0.1.0
+          args:
+            - /usr/bin/einheit-f-ui
+            - --bind=127.0.0.1
+            - --port=8443
+            - --socket=ipc:///run/f/control.sock
+            - --templates=/usr/share/einheit-ui/templates
+            - --assets=/usr/share/einheit-ui/assets
+          securityContext:
+            # Root to open fd's control socket, which is 0600 root
+            # unless fd.yaml names a control_group; nothing else.
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: run
+              mountPath: /run/f
+      volumes:
+        - name: config
+          configMap:
+            name: f-config
+        - name: state
+          hostPath:
+            path: /var/lib/f
+            type: DirectoryOrCreate
+        - name: run
+          emptyDir:
+            medium: Memory
+        - name: tmp
+          emptyDir: {}
+        - name: bpffs
+          hostPath:
+            path: /sys/fs/bpf
+            type: Directory
