@@ -201,6 +201,14 @@ class TestOmission:
       # `fwl_egress_stats` row would read as dead — and a rule that
       # cries wolf about a live row is one somebody switches off.
       emitter.emit_egress_tracker(),
+      # The endpoint map exists only in a tc object that reads
+      # `pkt.endpoint` (IV-A4).
+      emitter.emit(_analyze(
+        "endpoints pods\n"
+        "@tc_ingress(pods)\n"
+        "allow if pkt.endpoint == 7\n"
+        "default drop\n"
+      )),
     ]
     matched: set[str] = set()
     for src in sources:
