@@ -57,13 +57,19 @@ auto FindMap(struct bpf_object* obj, const char* name)
 // a native attach outright — and there the program must run in generic
 // mode to work at all. Returns 0 on success (sets *generic to whether
 // the fallback was used), else the errno from the generic attempt.
-auto AttachXdpFallback(int ifindex, int prog_fd, bool* generic) -> int {
-  int err = bpf_xdp_attach(ifindex, prog_fd, XDP_FLAGS_DRV_MODE, nullptr);
+// `extra` is OR-ed into both attempts; a cold attach to an empty
+// interface passes XDP_FLAGS_UPDATE_IF_NOEXIST so that a program
+// appearing between the check and the attach is refused, not replaced.
+auto AttachXdpFallback(int ifindex, int prog_fd, bool* generic,
+                       __u32 extra = 0) -> int {
+  int err = bpf_xdp_attach(ifindex, prog_fd, XDP_FLAGS_DRV_MODE | extra,
+                           nullptr);
   if (!err) {
     if (generic) *generic = false;
     return 0;
   }
-  int gerr = bpf_xdp_attach(ifindex, prog_fd, XDP_FLAGS_SKB_MODE, nullptr);
+  int gerr = bpf_xdp_attach(ifindex, prog_fd, XDP_FLAGS_SKB_MODE | extra,
+                            nullptr);
   if (!gerr) {
     if (generic) *generic = true;
     return 0;
@@ -72,6 +78,26 @@ auto AttachXdpFallback(int ifindex, int prog_fd, bool* generic) -> int {
 }
 
 }  // namespace
+
+auto IsFwlXdpProgramName(std::string_view name) -> bool {
+  return name.starts_with("fwl_");
+}
+
+auto QueryIncumbentXdp(int ifindex) -> IncumbentXdp {
+  IncumbentXdp inc;
+  __u32 id = 0;
+  if (bpf_xdp_query_id(ifindex, 0, &id) != 0 || id == 0) return inc;
+  inc.id = id;
+  int fd = bpf_prog_get_fd_by_id(id);
+  if (fd < 0) return inc;
+  struct bpf_prog_info info = {};
+  __u32 len = sizeof(info);
+  if (bpf_prog_get_info_by_fd(fd, &info, &len) == 0) {
+    inc.name = info.name;
+  }
+  close(fd);
+  return inc;
+}
 
 auto DetachXdp(int ifindex)
     -> std::expected<void, Error<BpfError>> {
@@ -1757,8 +1783,31 @@ auto LoadZoneBundle(std::string_view bundle_dir,
         // where it does not — the RTL8125 (`r8169`) has no native XDP
         // at all and rejects the attach outright, so without the
         // fallback fd cannot run on that hardware.
+        //
+        // What is already there decides how. Nothing: attach with
+        // UPDATE_IF_NOEXIST. Our own program, left by an fd that died
+        // or restarted (an XDP attachment outlives its process):
+        // replace it, which is the restart working. Anyone else's:
+        // refuse and name it. Without this check a cold start on a
+        // Kubernetes node silently evicted the CNI's program.
+        const IncumbentXdp inc = QueryIncumbentXdp(ifindex);
+        if (inc.id != 0 && !IsFwlXdpProgramName(inc.name)) {
+          char ifname[IF_NAMESIZE] = {};
+          if_indextoname(static_cast<unsigned>(ifindex), ifname);
+          return bail(BpfError::kAttachFailed,
+              std::format("zone '{}': interface {} (ifindex {}) already "
+                          "runs XDP program id {} '{}', which fd did not "
+                          "attach; refusing to replace it. Detach it "
+                          "first if it is meant to go: ip link set dev {} "
+                          "xdp off",
+                          zone, ifname, ifindex, inc.id,
+                          inc.name.empty() ? "?" : inc.name, ifname));
+        }
+        const __u32 extra =
+            inc.id == 0 ? XDP_FLAGS_UPDATE_IF_NOEXIST : 0;
         bool generic = false;
-        int aerr = AttachXdpFallback(ifindex, zh.prog_fd, &generic);
+        int aerr =
+            AttachXdpFallback(ifindex, zh.prog_fd, &generic, extra);
         if (aerr) {
           return bail(BpfError::kAttachFailed,
               std::format("attach zone '{}' to ifindex {} "

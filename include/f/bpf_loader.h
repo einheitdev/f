@@ -55,6 +55,21 @@ auto DetachXdp(int ifindex)
 auto ReplaceXdp(int ifindex, int new_prog_fd, int old_prog_fd)
     -> std::expected<void, Error<BpfError>>;
 
+/// Whether a kernel program name is one fwl emits (`fwl_prog`,
+/// `fwl_stage_N`). An XDP attachment outlives the process that made
+/// it, so after a restart the program on an interface is usually our
+/// own previous one, and replacing it is the restart working. Anything
+/// else belongs to someone else — on a Kubernetes node, typically the
+/// CNI — and a cold attach must refuse rather than evict it.
+auto IsFwlXdpProgramName(std::string_view name) -> bool;
+
+/// The XDP program currently attached to `ifindex`, if any.
+struct IncumbentXdp {
+  uint32_t id = 0;
+  std::string name;
+};
+auto QueryIncumbentXdp(int ifindex) -> IncumbentXdp;
+
 // --- v0.4 § 6.2 multi-zone bundle loading ---------------------------
 
 /// One loaded zone program within a multi-zone bundle.

@@ -1748,5 +1748,30 @@ TEST_F(BundleKernelFloorTest, ABundleWithNoFloorIsNotChecked) {
   EXPECT_EQ(res.error().message.find("needs kernel"), std::string::npos)
       << res.error().message;
 }
+
+// RELEASE_GAP_MAP.md I-A4. A cold attach used to pass DRV_MODE alone,
+// which replaces whatever is on the interface: on a Kubernetes node,
+// the CNI's program. Ours is told apart by name, because an XDP
+// attachment outlives fd and a restart must still be able to take its
+// own interfaces back.
+TEST(IncumbentXdpTest, RecognisesOnlyWhatFwlEmits) {
+  EXPECT_TRUE(IsFwlXdpProgramName("fwl_prog"));
+  EXPECT_TRUE(IsFwlXdpProgramName("fwl_stage_0"));
+  EXPECT_TRUE(IsFwlXdpProgramName("fwl_stage_12"));
+  // Cilium's and Calico's XDP entry points, and the unnamed case.
+  EXPECT_FALSE(IsFwlXdpProgramName("cil_xdp_entry"));
+  EXPECT_FALSE(IsFwlXdpProgramName("calico_xdp_main"));
+  EXPECT_FALSE(IsFwlXdpProgramName("xdp_dispatcher"));
+  EXPECT_FALSE(IsFwlXdpProgramName(""));
+  EXPECT_FALSE(IsFwlXdpProgramName("fw_prog"));
+}
+
+TEST(IncumbentXdpTest, AnAbsentInterfaceHasNoIncumbent) {
+  // No such ifindex: the query fails, and that must read as "nothing
+  // attached" rather than as a foreign program that blocks the load.
+  const IncumbentXdp inc = QueryIncumbentXdp(0x7ffffff0);
+  EXPECT_EQ(inc.id, 0u);
+  EXPECT_TRUE(inc.name.empty());
+}
 }  // namespace
 }  // namespace f
