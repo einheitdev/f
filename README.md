@@ -117,11 +117,14 @@ Start the daemon. It attaches to the interfaces the bundle's zones name — ther
 sudo ./build/fd run --bundle-dir /usr/share/f/compiled
 ```
 
-Start the web dashboard:
+Start the web dashboard. It has no default login and serves only a setup page until an account exists, so create one first:
 
 ```bash
+sudo ./build/einheit-f set ui user admin role admin
 sudo ./build/einheit-f-ui --port 8080
 ```
+
+It binds 127.0.0.1 unless told otherwise; reach it over `ssh -L`. Serving it on another address needs `--tls-cert` and `--tls-key`, because plain HTTP off loopback is refused unless `--insecure-http` says to accept it.
 
 Use the CLI to control the engine:
 
