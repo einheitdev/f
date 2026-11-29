@@ -1,0 +1,35 @@
+# Cases in this corpus that FAIL on purpose.
+#
+# EMPTY, and it should stay that way. This corpus is the compiler's
+# own regression suite: a case here is a statement that the compiler
+# does something, and one that fails is a regression, not evidence.
+# The file exists because there was no way to say otherwise, and that
+# gap has a measured cost.
+#
+# `hone selftest` baselines detection against BOTH this corpus and the
+# knowledge base's, and it refuses to measure detection at all against
+# a baseline that is not green — correctly, since every planted-defect
+# mutant inherits the failure and a survivor becomes indistinguishable
+# from a catch. So ONE undeclared red case anywhere in either root
+# costs the whole detection number for that cycle. That has happened
+# twice, both times in the knowledge base's corpus, which at least had
+# this file to declare it in. This one did not exist.
+#
+# `harness/selftest/engine.py:load_known_red` reads a KNOWN_RED from
+# EVERY corpus root, so the mechanism was always here; only the file
+# was missing.
+#
+# Format: one .pkt filename per line, `#` starts a comment. Name the
+# finding it reproduces on the line:
+#
+#     some_case.pkt  # finding/2026-08-15-whatever
+#
+# Naming is the point. An unlisted failure stays an error, and a
+# listed case that STARTS PASSING is reported as stale rather than
+# quietly forgiven — a cured bug whose line stays behind excuses the
+# next real failure of that case.
+#
+# Before adding a line here, ask whether the case belongs in this
+# corpus at all. A reproducer for an open finding belongs in the
+# knowledge base, which is an evidence store; this is a suite that is
+# supposed to pass.
