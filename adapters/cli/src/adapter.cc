@@ -3,6 +3,8 @@
 
 #include "adapters/fw/adapter.h"
 
+#include "f/version.h"
+
 #include <array>
 #include <ctime>
 #include <cstddef>
@@ -3328,7 +3330,8 @@ class FwAdapter final : public cli::ProductAdapter {
     return {
         .id = "f",
         .display_name = "f firewall",
-        .version = "0.1.0",
+        // The build stamp, not a literal: this read "0.1.0" for ever.
+        .version = ::f::kVersion,
         .banner = "f firewall appliance",
         .prompt = "f",
     };

@@ -30,7 +30,7 @@ inline constexpr const char* kStateDir = "/var/lib/f";
 inline constexpr const char* kRuntimeDir = "/run/f";
 inline constexpr const char* kBundleDir = "/var/lib/f/compiled";
 /// Read, never written, and only when kBundleDir has no `current`.
-/// Remove after the release that follows 0.1.0.
+/// Remove after the release that follows 0.5.0, the first that moved it.
 inline constexpr const char* kLegacyBundleDir = "/usr/share/f/compiled";
 
 /// Which bundle root a process should use, and why.
