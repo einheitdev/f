@@ -10,3 +10,7 @@ python3-lark
 python3-click
 python3-yaml
 llvm
+# The config-verb tests validate the generated dnsmasq.conf with the real
+# binary (/usr/sbin/dnsmasq), as apply does on a box. -base is the binary
+# without the service, so nothing is started in the CI container.
+dnsmasq-base
