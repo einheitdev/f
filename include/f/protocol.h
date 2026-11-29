@@ -99,6 +99,36 @@ enum class Cmd : uint8_t {
 
   /// Confirm the pending policy and disarm the timer.
   kConfirmProg = 18,
+
+  // Runtime tables (TABLES.md, f/tables.h). The payload of each is
+  // JSON, `{"table": "<name>", "entries": [...], "force": false}`, and
+  // the reply is JSON with `error` on a refusal. `fd` is the one
+  // writer: the pins stay root-only, every write is written through to
+  // the table's `source` before the map, and every write and every
+  // refusal is an audit line in the journal.
+
+  /// Insert entries into a writable table, all or none. Refused at
+  /// capacity, never evicting.
+  kTableAdd = 19,
+  /// Remove entries from a writable table, all or none.
+  kTableDel = 20,
+  /// Make a writable table hold exactly the given entries, by diff --
+  /// adds before deletes, so it is never briefly empty. Refused below
+  /// the suspicious-update floor unless `force`.
+  kTableReplace = 21,
+  /// Every table the running bundle declares, with its occupancy and
+  /// where its contents came from; with a `table` in the payload, that
+  /// one table and its entries. An empty payload lists them all.
+  kTableList = 22,
+  /// Re-read one fed table's `source` now and diff the map to it,
+  /// without reloading the policy.
+  kTableReload = 23,
+  /// Many adds, dels and replaces, over one table or several, in one
+  /// request: `{"ops": [{"op": "add", "table": ..., "entries": [...]},
+  /// ...]}`. All or nothing; each table's file is written once, and the
+  /// maps change table by table in the order the ops first name them.
+  /// What an agent sends per burst of pod events.
+  kTableBatch = 24,
 };
 
 }  // namespace f

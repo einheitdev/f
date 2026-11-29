@@ -263,19 +263,23 @@ def _walk_cond(node):
 
 
 def _rule_table_refs(rule: ast.Rule) -> int:
-  """How many `in <table>` lookups a rule performs.
+  """How many table lookups a rule performs.
 
-  The same LPM trie lookup a geoip() call compiles to, so it carries
-  the same estimate. Counting it matters in the direction that hurts:
-  an under-estimate puts more rules in a stage than the stack and
-  instruction budgets allow, and the splitter's whole job is to keep
-  that from reaching the verifier.
+  One per `in <table>`, and one more per `ident(<address>, <table>)`,
+  which reads the ipcache before anything is compared -- so
+  `ident(a, t) in sel` is two. Each is a map lookup like the one a
+  geoip() call compiles to, so it carries the same estimate. Counting
+  it matters in the direction that hurts: an under-estimate puts more
+  rules in a stage than the stack and instruction budgets allow, and
+  the splitter's whole job is to keep that from reaching the verifier.
   """
-  return sum(
-    1 for node in _walk_cond(rule.condition)
-    if isinstance(node, ast.Comparison)
-    and isinstance(node.operand, ast.TableRef)
-  )
+  n = 0
+  for node in _walk_cond(rule.condition):
+    if not isinstance(node, ast.Comparison):
+      continue
+    n += isinstance(node.operand, ast.TableRef)
+    n += node.lookup is not None
+  return n
 
 
 def _rule_geoip_calls(rule: ast.Rule) -> int:

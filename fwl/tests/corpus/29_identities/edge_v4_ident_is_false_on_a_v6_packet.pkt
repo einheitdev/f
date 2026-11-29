@@ -1,0 +1,32 @@
+name: "ident(pkt.src_ip, ...) on an IPv6 packet: no address, no match"
+# An IPv6 packet has no pkt.src_ip, so the comparison is false -- the
+# rule for every pkt.src_ip comparison -- rather than a question about
+# identity 0, which `!= 5` would answer true.
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/ipcache.txt"
+  }
+
+  table any6 {
+    kind = cidr6
+    max = 4
+    source = "/var/lib/f/tables/any6.txt"
+  }
+
+  @xdp(eth0)
+  drop if ident(pkt.src_ip, ipcache) != 5
+  drop if pkt.src_ip6 in any6
+  default allow
+
+table_data:
+  ipcache: ["10.0.0.0/8=6"]
+
+test_packet:
+  builder: tcp6(src_ip="2001:db8::7", dst_port=80)
+
+expected:
+  compiles: true
+  bpf_action: allow

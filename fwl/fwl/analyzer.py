@@ -1025,6 +1025,9 @@ def _check_tier2_comparison(
   a comparison are short-circuit-protected and don't trigger the
   dominator check.
   """
+  if cmp.lookup is not None:
+    _check_ident_comparison(cmp)
+    return
   lhs_type, lhs_label = _resolve_lvalue_type(cmp.field, ctx)
   if cmp.op == "in":
     _check_in_operand(lhs_type, lhs_label, cmp.field, cmp.operand, ctx)
@@ -1180,6 +1183,14 @@ def _check_in_operand(
         if not isinstance(item, ast.IntLiteral):
           raise _type_error(lhs_label, "in", item, item.span)
         _range_check(item.value, item.span)
+      return
+    # A port table holds ports. A VLAN id is a u16 too, and matching
+    # one against a table of ports would be a coincidence of widths.
+    if isinstance(operand, ast.TableRef) and not (
+      isinstance(lhs_node, ast.FieldRef)
+      and lhs_node.name not in ast.PORT_FIELDS
+    ):
+      _check_table_family(operand, "port", lhs_label, None)
       return
     raise _type_error(lhs_label, "in", operand, getattr(operand, "span", None))
   if lhs_type == ast.LocalType.PROTO:
@@ -1657,6 +1668,9 @@ def _check_comparison_types(cmp: ast.Comparison) -> None:
   Covers spec error #3 (type mismatch), #7 (port literal outside
   0..65535), #8 (range with lo > hi).
   """
+  if cmp.lookup is not None:
+    _check_ident_comparison(cmp)
+    return
   field_name = cmp.field.name
   op = cmp.op
   operand = cmp.operand
@@ -1781,6 +1795,8 @@ def _check_comparison_types(cmp: ast.Comparison) -> None:
           if not isinstance(item, ast.IntLiteral):
             raise _type_error(field_label, op, item, item.span)
           _check_port_int(item.value, item.span)
+      elif isinstance(operand, ast.TableRef):
+        _check_table_family(operand, "port", field_label, span)
       else:
         raise _type_error(field_label, op, operand, span)
     else:
@@ -1896,6 +1912,10 @@ def _walk_operands(node):
   if node is None:
     return
   if isinstance(node, ast.Comparison):
+    # `ident(f, t) ...` reads a table on its left as well, and that
+    # table needs resolving, a map and a manifest row like any other.
+    if node.lookup is not None:
+      yield node.lookup
     yield node.operand
     return
   if isinstance(node, ast.NotOp):
@@ -2208,6 +2228,8 @@ def _resolve_tables(program: ast.Program) -> None:
     ref.resolved = decl.name
     ref.table_id = ids[decl.name]
     ref.family = ast.TABLE_KIND_FAMILY[decl.kind]
+    ref.kind = decl.kind
+    ref.value = decl.value
     referenced.add(decl.name)
 
   # `referenced` now includes tables that are only written, because a
@@ -2324,6 +2346,36 @@ def _check_table_family(
   """
   if ref.family == want:
     return
+  if ref.family == "ident":
+    raise FwlException(FwlError(
+      category="semantic",
+      message=(
+        f"table '{ref.resolved}' is kind = ident: it holds identities, "
+        f"not addresses, and cannot be matched against {field_label}. "
+        f"Ask for the identity of the address first, e.g. "
+        f"`ident(pkt.src_ip, <ipcache>) in {ref.name}`"
+      ),
+      span=ref.span or span,
+    ))
+  if ref.family == "port":
+    raise FwlException(FwlError(
+      category="semantic",
+      message=(
+        f"table '{ref.resolved}' is kind = port and cannot be matched "
+        f"against {field_label}"
+      ),
+      span=ref.span or span,
+    ))
+  if want in ("ident", "port"):
+    raise FwlException(FwlError(
+      category="semantic",
+      message=(
+        f"table '{ref.resolved}' is kind = {ref.kind or ref.family}, "
+        f"keyed by addresses, and cannot be matched against "
+        f"{field_label}"
+      ),
+      span=ref.span or span,
+    ))
   raise FwlException(FwlError(
     category="semantic",
     message=(
@@ -2332,6 +2384,95 @@ def _check_table_family(
       f"cannot be matched against {field_label}"
     ),
     span=ref.span or span,
+  ))
+
+
+def _check_ident_comparison(cmp: ast.Comparison) -> None:
+  """Type-check `ident(<address field>, <table>) <op> <operand>`.
+
+  The left side is a u32 identity: the value of the longest prefix in
+  the table that covers the address, or ast.IDENT_MISS (0, "world")
+  when none does. So the table must carry values, its key family must
+  be the field's, and the right side must be identities -- a literal,
+  a list of them, or a table keyed by them (a selector). Identities
+  are labels, not quantities, so only `==`, `!=` and `in` are defined:
+  `ident(...) < 1000` would make a numbering scheme into policy.
+  """
+  table = cmp.lookup
+  field = cmp.field.name
+  label = f"ident({field}, {table.name})"
+  if table.value != "ident":
+    raise FwlException(FwlError(
+      category="semantic",
+      message=(
+        f"table '{table.resolved}' holds no values, so {label} has "
+        f"nothing to read. Declare it `value = ident` to map each "
+        f"address to an identity, or test membership with "
+        f"`{field} in {table.name}`"
+      ),
+      span=table.span or cmp.span,
+    ))
+  want = "ipv4" if field in ast.IP_FIELDS else "ipv6"
+  if table.family != want:
+    raise FwlException(FwlError(
+      category="semantic",
+      message=(
+        f"table '{table.resolved}' is kind = {table.kind}, keyed by "
+        f"{table.family} addresses, and cannot be read with {field}"
+      ),
+      span=table.span or cmp.span,
+    ))
+  operand = cmp.operand
+  if cmp.op in ("==", "!="):
+    if not isinstance(operand, ast.IntLiteral):
+      raise _ident_type_error(label, cmp.op, operand, cmp.span)
+    _check_ident_int(operand.value, operand.span)
+    return
+  if cmp.op == "in":
+    if isinstance(operand, ast.TableRef):
+      _check_table_family(operand, "ident", label, cmp.span)
+      return
+    if isinstance(operand, ast.ListLiteral):
+      for item in operand.items:
+        if not isinstance(item, ast.IntLiteral):
+          raise _ident_type_error(label, "in", item, item.span)
+        _check_ident_int(item.value, item.span)
+      return
+    raise _ident_type_error(label, "in", operand, cmp.span)
+  raise FwlException(FwlError(
+    category="semantic",
+    message=(
+      f"'{cmp.op}' is not defined on an identity: {label} is a label, "
+      f"not a quantity. Compare it with '==', '!=' or 'in'"
+    ),
+    span=cmp.span,
+  ))
+
+
+def _ident_type_error(label: str, op: str, operand, span) -> FwlException:
+  """An identity compared against something that is not one."""
+  return FwlException(FwlError(
+    category="semantic",
+    message=(
+      f"cannot apply '{op}' to {label} with {_operand_label(operand)}; "
+      f"an identity compares with an integer, a list of integers, or a "
+      f"table of kind = ident"
+    ),
+    span=span,
+  ))
+
+
+def _check_ident_int(value: int, span) -> None:
+  """An identity literal must fit the u32 the map stores."""
+  if 0 <= value <= ast.IDENT_MAX:
+    return
+  raise FwlException(FwlError(
+    category="semantic",
+    message=(
+      f"identity {value} is outside 0..{ast.IDENT_MAX}; identities are "
+      f"u32"
+    ),
+    span=span,
   ))
 
 

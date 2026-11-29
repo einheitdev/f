@@ -76,7 +76,10 @@ def _format_program(p: ast.Program) -> str:
 def _format_condition(node: ast.Condition) -> str:
   """Pretty-print a condition AST as the source-form expression."""
   if isinstance(node, ast.Comparison):
-    return f"{node.field.name} {node.op} {_format_operand(node.operand)}"
+    lhs = node.field.name
+    if node.lookup is not None:
+      lhs = f"ident({lhs}, {node.lookup.name})"
+    return f"{lhs} {node.op} {_format_operand(node.operand)}"
   if isinstance(node, ast.BoolField):
     return node.field.name
   if isinstance(node, ast.NotOp):
@@ -345,9 +348,18 @@ def _manifest_tables(program: ast.Program) -> dict:
       "id": ids[decl.name],
       "map": map_name,
       "kind": decl.kind,
+      # `ident` for a table whose entries carry an identity, absent for
+      # a set: what tells `fd` the map's value is a u32 to write and
+      # read back, and the file's lines `<key> <identity>`.
+      **({"value": decl.value} if decl.value else {}),
       "max": decl.max_entries,
       "source": decl.source,
       "ttl": decl.ttl_s,
+      # DATA_SOURCES.md Decision 4: once a table can change from
+      # outside, the bundle alone no longer says what the box enforces,
+      # so the manifest has to say which tables can. `fd` refuses a
+      # runtime write to any table this is not true of.
+      "writable": decl.writable,
       # POLICY / EXTERNAL / LEARNED, so the daemon does not re-derive
       # the adoption rule from the shape of the other fields.
       "lifetime": (emitter.MapLifetime.LEARNED.value if learned

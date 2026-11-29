@@ -1,0 +1,17 @@
+name: "a value type that does not exist is refused"
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = u64
+    max = 16
+    source = "/var/lib/f/tables/ipcache.txt"
+  }
+
+  @xdp(eth0)
+  allow
+
+test_packet:
+  builder: tcp(src_ip="10.0.0.1", dst_port=80)
+
+expected:
+  compiles: false

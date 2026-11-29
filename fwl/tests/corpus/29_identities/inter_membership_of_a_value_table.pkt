@@ -1,0 +1,22 @@
+name: "a value table still answers `in`: any covering entry"
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/ipcache.txt"
+  }
+
+  @xdp(eth0)
+  drop if pkt.src_ip in ipcache
+  default allow
+
+table_data:
+  ipcache: ["10.0.0.0/8=9"]
+
+test_packet:
+  builder: tcp(src_ip="10.9.9.9", dst_port=80)
+
+expected:
+  compiles: true
+  bpf_action: drop

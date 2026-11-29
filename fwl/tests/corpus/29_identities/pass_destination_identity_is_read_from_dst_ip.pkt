@@ -1,0 +1,41 @@
+name: "the destination's identity comes from pkt.dst_ip, not pkt.src_ip"
+# Swapped identities: the client is the api, the server the frontend.
+# A read that used the source address for both ends would allow this.
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/ipcache.txt"
+    writable = true
+  }
+
+  table sel_frontend {
+    kind = ident
+    max = 1024
+    source = "/var/lib/f/tables/sel_frontend.txt"
+    writable = true
+  }
+
+  table sel_api {
+    kind = ident
+    max = 1024
+    source = "/var/lib/f/tables/sel_api.txt"
+    writable = true
+  }
+
+  @xdp(eth0)
+  allow if ident(pkt.src_ip, ipcache) in sel_frontend and ident(pkt.dst_ip, ipcache) in sel_api and pkt.proto == tcp and pkt.dst_port == 80
+  default drop
+
+table_data:
+  ipcache: ["10.0.1.5/32=2000", "10.0.2.9/32=1234"]
+  sel_frontend: [1234]
+  sel_api: [2000]
+
+test_packet:
+  builder: tcp(src_ip="10.0.1.5", dst_ip="10.0.2.9", dst_port=80)
+
+expected:
+  compiles: true
+  bpf_action: drop

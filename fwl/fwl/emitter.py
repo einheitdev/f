@@ -457,7 +457,8 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
   ),
   _MapKind(
     r"fwl_tbl_(\d+)", MapScope.SHARED,
-    "one LPM trie per declared `table` (TABLES.md). Bundle-global by "
+    "one map per declared fed `table` -- an LPM trie for a prefix "
+    "kind, a hash for an exact one (TABLES.md). Bundle-global by "
     "declaration and not by accident: a table is named once for the "
     "whole unit, every zone that matches against it means the SAME "
     "set, and a shared blocklist that each zone held its own copy of "
@@ -3100,6 +3101,8 @@ _FIELD_TO_C = {
 
 def _emit_comparison(cmp: ast.Comparison) -> str:
   """Emit a C boolean expression for a comparison."""
+  if cmp.lookup is not None:
+    return _emit_ident_compare(cmp)
   field_name = cmp.field.name
   if field_name == ast.FIELD_PROTO:
     return _emit_proto_compare(cmp)
@@ -3120,6 +3123,41 @@ def _emit_comparison(cmp: ast.Comparison) -> str:
   raise NotImplementedError(
     f"emitter: comparison on {field_name} not supported"
   )
+
+
+def _emit_ident_compare(cmp: ast.Comparison) -> str:
+  """`ident(<address>, <table>) <op> <operand>` (TABLES.md values).
+
+  The read is one helper call returning the u32 the table holds for
+  the address, or 0 -- the reserved "world" identity -- when no entry
+  covers it (`_emit_table_maps_and_helpers`). It is gated on the
+  address's own parse flag, exactly as `pkt.src_ip == ...` is: a
+  packet that carries no IPv4 header has no address to ask about, so
+  the comparison is false rather than a question about identity 0.
+
+  The identity is read once per comparison into a local inside a
+  statement expression, so `in [a, b, c]` costs one map lookup rather
+  than three.
+  """
+  table = cmp.lookup
+  if cmp.field.name in ast.IP_FIELDS:
+    gate = "v4_ok"
+    read = (f"fwl_tbl_{table.table_id}_ident_v4("
+            f"{_FIELD_TO_C[cmp.field.name]})")
+  else:
+    gate = "v6_ok"
+    hi_var, lo_var = _IP6_FIELD_TO_C[cmp.field.name]
+    read = f"fwl_tbl_{table.table_id}_ident_v6({hi_var}, {lo_var})"
+  operand = cmp.operand
+  if cmp.op in ("==", "!="):
+    test = f"_fwl_id {cmp.op} {operand.value}u"  # type: ignore[union-attr]
+  elif isinstance(operand, ast.TableRef):
+    test = f"fwl_tbl_{operand.table_id}_id(_fwl_id)"
+  else:
+    test = " || ".join(
+      f"_fwl_id == {item.value}u" for item in operand.items  # type: ignore
+    )
+  return f"({gate} && ({{ __u32 _fwl_id = {read}; ({test}); }}))"
 
 
 def _emit_proto_compare(cmp: ast.Comparison) -> str:
@@ -3354,6 +3392,8 @@ def _emit_port_in(c_field: str, operand: ast.Operand) -> str:
       if isinstance(item, ast.IntLiteral)
     ]
     return "(" + " || ".join(parts) + ")"
+  if isinstance(operand, ast.TableRef):
+    return f"fwl_tbl_{operand.table_id}_port({c_field})"
   raise NotImplementedError(
     f"emitter: port 'in' operand {type(operand).__name__} not supported"
   )
@@ -3944,12 +3984,21 @@ def _collect_table_refs(units: list[ast.ZoneProgram]) -> list[ast.TableRef]:
           and isinstance(rule.remember_table, ast.TableRef)):
         out.append(rule.remember_table)
       for n in _walk(rule.condition):
-        if isinstance(n, ast.Comparison) and isinstance(
-          n.operand, ast.TableRef
-        ):
-          out.append(n.operand)
+        out.extend(_comparison_table_refs(n))
     if unit.function is not None:
       out.extend(_collect_table_refs_in_stmts(unit.function.body))
+  return out
+
+
+def _comparison_table_refs(n) -> list[ast.TableRef]:
+  """The tables one condition node reads: `ident`'s, then `in`'s."""
+  if not isinstance(n, ast.Comparison):
+    return []
+  out = []
+  if n.lookup is not None:
+    out.append(n.lookup)
+  if isinstance(n.operand, ast.TableRef):
+    out.append(n.operand)
   return out
 
 
@@ -3965,18 +4014,12 @@ def _collect_table_refs_in_stmts(stmts) -> list[ast.TableRef]:
       continue
     for expr in exprs:
       for n in _walk_with_compares(expr):
-        if isinstance(n, ast.Comparison) and isinstance(
-          n.operand, ast.TableRef
-        ):
-          out.append(n.operand)
+        out.extend(_comparison_table_refs(n))
     if isinstance(stmt, ast.IfStmt):
       out.extend(_collect_table_refs_in_stmts(stmt.body))
       for cond, body in stmt.elif_branches:
         for n in _walk_with_compares(cond):
-          if isinstance(n, ast.Comparison) and isinstance(
-            n.operand, ast.TableRef
-          ):
-            out.append(n.operand)
+          out.extend(_comparison_table_refs(n))
         out.extend(_collect_table_refs_in_stmts(body))
       if stmt.else_body is not None:
         out.extend(_collect_table_refs_in_stmts(stmt.else_body))
@@ -4087,9 +4130,10 @@ def _emit_table_maps_and_helpers(
   decls: dict[str, ast.TableDecl],
   pinned_shared: bool,
 ) -> str:
-  """Emit one BPF_MAP_TYPE_LPM_TRIE + lookup helper per declared table.
+  """Emit one map and its lookup helpers per table a rule reads.
 
-  Shape-identical to the geoip trie, which is the point: the datapath
+  A prefix table is shape-identical to the geoip trie, which is the
+  point: the datapath
   cost measured on the rig — 227 instructions and 99% of line rate at
   50,000 prefixes — is a property of this map type and this lookup,
   not of what fills it. The program does not grow with the table
@@ -4118,7 +4162,7 @@ def _emit_table_maps_and_helpers(
         f"table reference '{ref.name}' reached the emitter unresolved; "
         f"the analyzer should have bound it or refused the program"
       )
-    if decl.kind in ("ipv4", "ipv6"):
+    if decl.ttl_s is not None:
       # A written table gets its own map name, so what `bpftool map
       # list` shows says which adoption rule applies to it.
       learned = names.learned_table(decl.name)
@@ -4126,52 +4170,16 @@ def _emit_table_maps_and_helpers(
         _emit_exact_table(learned, ref, decl, pinned_shared)
       )
       continue
-    trie = names.table(ref.table_id)
-    if decl.kind == "cidr4":
-      key_struct = f"""\
-struct {trie}_key {{
-  __u32 prefixlen;
-  __u32 ip;
-}};
-"""
-      map_decl = f"""\
-struct {{
-  __uint(type, BPF_MAP_TYPE_LPM_TRIE);
-  __type(key, struct {trie}_key);
-  __type(value, __u8);
-  __uint(max_entries, {decl.max_entries});
-  __uint(map_flags, BPF_F_NO_PREALLOC);
-}} {trie} SEC(".maps");
-"""
-      lookup = f"""\
-static __always_inline int fwl_tbl_{ref.table_id}_v4(__u32 ip) {{
-  struct {trie}_key key = {{
-    .prefixlen = 32,
-    .ip = bpf_htonl(ip),
-  }};
-  return bpf_map_lookup_elem(&{trie}, &key) != 0;
-}}
-"""
-    else:
-      key_struct = f"""\
-struct {trie}_key {{
-  __u32 prefixlen;
-  __u8  ip[16];
-}};
-"""
-      map_decl = f"""\
-struct {{
-  __uint(type, BPF_MAP_TYPE_LPM_TRIE);
-  __type(key, struct {trie}_key);
-  __type(value, __u8);
-  __uint(max_entries, {decl.max_entries});
-  __uint(map_flags, BPF_F_NO_PREALLOC);
-}} {trie} SEC(".maps");
-"""
-      lookup = f"""\
-static __always_inline int fwl_tbl_{ref.table_id}_v6(
-    __u64 hi, __u64 lo) {{
-  struct {trie}_key key = {{ .prefixlen = 128 }};
+    blocks.append(_emit_fed_table(
+      names.table(ref.table_id), ref.table_id, decl, pinned_shared,
+    ))
+  return "\n".join(blocks)
+
+
+# The C that turns the (hi, lo) halves of an IPv6 address into the 16
+# network-order bytes every v6 table key holds -- the trie's and the
+# hash's alike, so `fd` writes one layout for both.
+_V6_KEY_BYTES = """\
   key.ip[0]  = (hi >> 56) & 0xff; key.ip[1]  = (hi >> 48) & 0xff;
   key.ip[2]  = (hi >> 40) & 0xff; key.ip[3]  = (hi >> 32) & 0xff;
   key.ip[4]  = (hi >> 24) & 0xff; key.ip[5]  = (hi >> 16) & 0xff;
@@ -4180,14 +4188,102 @@ static __always_inline int fwl_tbl_{ref.table_id}_v6(
   key.ip[10] = (lo >> 40) & 0xff; key.ip[11] = (lo >> 32) & 0xff;
   key.ip[12] = (lo >> 24) & 0xff; key.ip[13] = (lo >> 16) & 0xff;
   key.ip[14] = (lo >>  8) & 0xff; key.ip[15] = (lo      ) & 0xff;
-  return bpf_map_lookup_elem(&{trie}, &key) != 0;
-}}
 """
-    blocks.append(
-      key_struct + "\n" + _maybe_pin(map_decl, pinned_shared)
-      + "\n" + lookup
+
+
+def _emit_fed_table(trie: str, tid: int, decl, pinned_shared: bool) -> str:
+  """The map and lookup helpers for one fed table (TABLES.md).
+
+  The key is the declared `kind`:
+
+  - `cidr4`/`cidr6`: an LPM trie, `{__u32 prefixlen; addr}` with the
+    address in network order -- the geoip shape, measured on the rig.
+  - `ipv4`/`ipv6`: a hash on the address, network order.
+  - `ident`: a hash on a u32 identity, host order.
+  - `port`: a hash on a u16 port, host order.
+
+  The value is a presence byte for a set, and a u32 identity for a
+  table declared `value = ident`. Every fed table gets a membership
+  helper (`fwl_tbl_<id>_v4/_v6/_id/_port`, true when an entry covers
+  the key); a value table also gets `fwl_tbl_<id>_ident_v4/_v6`, which
+  returns the identity of the longest covering prefix, or 0 -- the
+  reserved "world" identity -- when none covers it. A miss is a value
+  and not an absence, so no rule above it has to say what an unknown
+  address means; FWL_V04_SPEC.md § Tables says it once.
+
+  Hashes are preallocated (the kernel default): a table that refused a
+  write because the allocator was out of memory would fail at the
+  moment an agent most needs it, while `max` already bounds the cost.
+  The tries keep BPF_F_NO_PREALLOC, which an LPM trie requires.
+  """
+  value_type = "__u32" if decl.value else "__u8"
+  kind = decl.kind
+  lpm = kind in ("cidr4", "cidr6")
+  if kind in ("cidr4", "ipv4"):
+    key_fields = "  __u32 prefixlen;\n  __u32 ip;\n" if lpm else (
+      "  __u32 ip;\n"
     )
-  return "\n".join(blocks)
+  elif kind in ("cidr6", "ipv6"):
+    key_fields = ("  __u32 prefixlen;\n" if lpm else "") + (
+      "  __u8  ip[16];\n"
+    )
+  else:
+    key_fields = None
+  if key_fields is not None:
+    key_struct = f"struct {trie}_key {{\n{key_fields}}};\n"
+    key_type = f"struct {trie}_key"
+  else:
+    key_struct = ""
+    key_type = "__u32" if kind == "ident" else "__u16"
+  map_type = "BPF_MAP_TYPE_LPM_TRIE" if lpm else "BPF_MAP_TYPE_HASH"
+  flags = "  __uint(map_flags, BPF_F_NO_PREALLOC);\n" if lpm else ""
+  map_decl = (
+    "struct {\n"
+    f"  __uint(type, {map_type});\n"
+    f"  __type(key, {key_type});\n"
+    f"  __type(value, {value_type});\n"
+    f"  __uint(max_entries, {decl.max_entries});\n"
+    f"{flags}"
+    f"}} {trie} SEC(\".maps\");\n"
+  )
+  if kind in ("cidr4", "ipv4"):
+    prefix = "    .prefixlen = 32,\n" if lpm else ""
+    sig = "__u32 ip"
+    build = (
+      f"  {key_type} key = {{\n{prefix}    .ip = bpf_htonl(ip),\n  }};\n"
+    )
+    suffix = "v4"
+  elif kind in ("cidr6", "ipv6"):
+    init = "{ .prefixlen = 128 }" if lpm else "{}"
+    sig = "\n    __u64 hi, __u64 lo"
+    build = f"  {key_type} key = {init};\n" + _V6_KEY_BYTES
+    suffix = "v6"
+  elif kind == "ident":
+    sig = "__u32 id"
+    build = "  __u32 key = id;\n"
+    suffix = "id"
+  else:
+    sig = "__u16 port"
+    build = "  __u16 key = port;\n"
+    suffix = "port"
+  helpers = (
+    f"static __always_inline int fwl_tbl_{tid}_{suffix}({sig}) {{\n"
+    f"{build}"
+    f"  return bpf_map_lookup_elem(&{trie}, &key) != 0;\n"
+    "}\n"
+  )
+  if decl.value:
+    helpers += (
+      "\n"
+      f"static __always_inline __u32 fwl_tbl_{tid}_ident_{suffix}("
+      f"{sig}) {{\n"
+      f"{build}"
+      f"  __u32 *v = bpf_map_lookup_elem(&{trie}, &key);\n"
+      f"  return v ? *v : {ast.IDENT_MISS}u;\n"
+      "}\n"
+    )
+  head = (key_struct + "\n") if key_struct else ""
+  return head + _maybe_pin(map_decl, pinned_shared) + "\n" + helpers
 
 
 def _collect_redirect_zones(

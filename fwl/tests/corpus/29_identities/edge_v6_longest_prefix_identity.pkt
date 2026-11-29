@@ -1,0 +1,29 @@
+name: "an IPv6 address outside the /48 reads the /32's identity"
+source_fw: |
+  table ipcache6 {
+    kind = cidr6
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/ipcache6.txt"
+  }
+
+  table sel {
+    kind = ident
+    max = 16
+    source = "/var/lib/f/tables/sel.txt"
+  }
+
+  @xdp(eth0)
+  allow if ident(pkt.src_ip6, ipcache6) in sel
+  default drop
+
+table_data:
+  ipcache6: ["2001:db8::/32=42", "2001:db8:1::/48=43"]
+  sel: [43]
+
+test_packet:
+  builder: tcp6(src_ip="2001:db8:2::7", dst_port=80)
+
+expected:
+  compiles: true
+  bpf_action: drop

@@ -1,0 +1,24 @@
+name: "ident(...) == 0 is true for an address no entry covers"
+# The spelled-out form of the miss rule: drop what the cluster does
+# not know.
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/ipcache.txt"
+  }
+
+  @xdp(eth0)
+  drop if ident(pkt.src_ip, ipcache) == 0
+  default allow
+
+table_data:
+  ipcache: ["10.0.0.0/8=7"]
+
+test_packet:
+  builder: udp(src_ip="198.51.100.1", dst_port=53)
+
+expected:
+  compiles: true
+  bpf_action: drop

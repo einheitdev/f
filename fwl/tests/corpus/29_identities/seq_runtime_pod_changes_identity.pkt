@@ -1,0 +1,50 @@
+name: "a pod relabelled in the ipcache flips the verdict, with no recompile"
+# Pod churn as a map write: the client's address keeps its entry and
+# the entry's identity changes in place, out of the frontend selector
+# and back. A program that read the ipcache at load fails step 1.
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/ipcache.txt"
+    writable = true
+  }
+
+  table sel_frontend {
+    kind = ident
+    max = 1024
+    source = "/var/lib/f/tables/sel_frontend.txt"
+    writable = true
+  }
+
+  table sel_api {
+    kind = ident
+    max = 1024
+    source = "/var/lib/f/tables/sel_api.txt"
+    writable = true
+  }
+
+  @xdp(eth0)
+  allow if ident(pkt.src_ip, ipcache) in sel_frontend and ident(pkt.dst_ip, ipcache) in sel_api and pkt.proto == tcp and pkt.dst_port == 80
+  default drop
+
+table_data:
+  ipcache: ["10.0.1.5/32=1234", "10.0.2.9/32=2000"]
+  sel_frontend: [1234]
+  sel_api: [2000]
+
+sequence:
+  - name: a frontend pod reaches the api
+    builder: tcp(src_ip="10.0.1.5", dst_ip="10.0.2.9", dst_port=80)
+    expected: { bpf_action: allow }
+  - name: relabelled to identity 999, outside the selector
+    table_add:
+      ipcache: ["10.0.1.5/32=999"]
+    builder: tcp(src_ip="10.0.1.5", dst_ip="10.0.2.9", dst_port=80)
+    expected: { bpf_action: drop }
+  - name: relabelled back
+    table_add:
+      ipcache: ["10.0.1.5=1234"]
+    builder: tcp(src_ip="10.0.1.5", dst_ip="10.0.2.9", dst_port=80)
+    expected: { bpf_action: allow }

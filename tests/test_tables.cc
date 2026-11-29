@@ -1,0 +1,791 @@
+/// @file test_tables.cc
+/// @brief The runtime table write path (TABLES.md, f/tables.h).
+///
+/// Most of this runs against a fake map, because the claims worth
+/// testing are about ordering and refusal -- nothing applied when one
+/// entry is bad, nothing evicted at capacity, the file written before
+/// the map, every change undone when the kernel refuses one -- and a
+/// real map cannot be told to fail on its third insert. The last group
+/// runs the same verbs against a real LPM trie and skips without
+/// CAP_BPF.
+
+#include <gtest/gtest.h>
+
+#include <arpa/inet.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <bpf/bpf.h>
+
+#include <algorithm>
+#include <climits>
+#include <cstring>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include "f/engine.h"
+#include "f/protocol.h"
+#include "f/tables.h"
+
+namespace {
+
+using f::GeoipTrieEntry;
+using f::LiveTable;
+using f::TableKey;
+using f::TableRequest;
+using f::TableSpec;
+using f::TableStore;
+using json = nlohmann::json;
+namespace fs = std::filesystem;
+
+/// A map that records what was done to it and can be told to fail.
+class FakeMap : public f::TableMap {
+ public:
+  auto Insert(const TableKey& key, uint32_t value)
+      -> std::optional<std::string> override {
+    // "+" a new key, "~" a present one whose value changes in place.
+    ops.push_back((keys.contains(key) ? "~" : "+") + Text(key));
+    if (inserts++ == fail_insert_at) return "Argument list too long";
+    if (!keys.contains(key) && keys.size() >= capacity) {
+      return "No space left on device";
+    }
+    keys.insert(key);
+    values[key] = value;
+    peak = std::max(peak, keys.size());
+    return std::nullopt;
+  }
+  auto Erase(const TableKey& key) -> std::optional<std::string> override {
+    ops.push_back("-" + Text(key));
+    if (keys.erase(key) == 0) return "No such file or directory";
+    values.erase(key);
+    return std::nullopt;
+  }
+  auto Read() const
+      -> std::expected<std::vector<f::TableRow>, std::string> override {
+    std::vector<f::TableRow> out;
+    for (const auto& k : keys) {
+      out.push_back({k, values.contains(k) ? values.at(k) : 0});
+    }
+    return out;
+  }
+
+  /// A prefix key as `addr/len`; any other width as the u32 or u16 it
+  /// holds, which is how the identity and port tables here are keyed.
+  static auto Text(const TableKey& key) -> std::string {
+    if (key.size() == 8 || key.size() == 20) {
+      GeoipTrieEntry e;
+      e.v6 = key.size() == 20;
+      std::memcpy(&e.prefixlen, key.data(), 4);
+      std::memcpy(e.addr, key.data() + 4, e.v6 ? 16 : 4);
+      return f::FormatTableEntry(e);
+    }
+    uint32_t n = 0;
+    std::memcpy(&n, key.data(), std::min<size_t>(key.size(), 4));
+    return std::to_string(n);
+  }
+
+  std::set<TableKey> keys;
+  std::map<TableKey, uint32_t> values;
+  std::vector<std::string> ops;
+  int fail_insert_at = -1;
+  int inserts = 0;
+  size_t capacity = SIZE_MAX;
+  size_t peak = 0;
+};
+
+auto Key(const char* text, bool v6 = false) -> TableKey {
+  auto e = f::ParseTableEntry(text, v6);
+  EXPECT_TRUE(e.has_value()) << text;
+  return f::TrieKeyBytes(*e);
+}
+
+auto Req(const std::string& table, std::vector<std::string> entries,
+         bool force = false) -> TableRequest {
+  TableRequest r;
+  r.table = table;
+  r.entries = std::move(entries);
+  r.force = force;
+  return r;
+}
+
+// --- Parsing an entry ----------------------------------------------
+
+TEST(ParseTableEntry, ABareAddressIsAHost) {
+  auto e = f::ParseTableEntry("203.0.113.7", false);
+  ASSERT_TRUE(e.has_value());
+  EXPECT_EQ(f::FormatTableEntry(*e), "203.0.113.7/32");
+  auto e6 = f::ParseTableEntry("2001:db8::1", true);
+  ASSERT_TRUE(e6.has_value());
+  EXPECT_EQ(f::FormatTableEntry(*e6), "2001:db8::1/128");
+}
+
+TEST(ParseTableEntry, HostBitsAreClearedSoOneNodeHasOneSpelling) {
+  // The kernel's trie holds 10.0.0.5/24 and 10.0.0.0/24 as one node.
+  // Two spellings of one node in the mirror would let a delete of the
+  // stale one remove the live one.
+  auto e = f::ParseTableEntry("10.0.0.5/24", false);
+  ASSERT_TRUE(e.has_value());
+  EXPECT_EQ(f::FormatTableEntry(*e), "10.0.0.0/24");
+  EXPECT_EQ(Key("10.0.0.5/24"), Key("10.0.0.0/24"));
+  auto e6 = f::ParseTableEntry("2001:db8:ffff::1/33", true);
+  ASSERT_TRUE(e6.has_value());
+  EXPECT_EQ(f::FormatTableEntry(*e6), "2001:db8:8000::/33");
+}
+
+TEST(ParseTableEntry, TheWrongFamilyIsNamedAsSuch) {
+  auto e = f::ParseTableEntry("2001:db8::1", false);
+  ASSERT_FALSE(e.has_value());
+  EXPECT_NE(e.error().find("IPv6 address"), std::string::npos) << e.error();
+  EXPECT_NE(e.error().find("cidr4"), std::string::npos) << e.error();
+  auto e6 = f::ParseTableEntry("10.0.0.1/8", true);
+  ASSERT_FALSE(e6.has_value());
+  EXPECT_NE(e6.error().find("IPv4 address"), std::string::npos);
+}
+
+TEST(ParseTableEntry, RefusesWhatTheMapCannotHold) {
+  EXPECT_FALSE(f::ParseTableEntry("10.0.0.0/33", false).has_value());
+  EXPECT_FALSE(f::ParseTableEntry("::/129", true).has_value());
+  EXPECT_FALSE(f::ParseTableEntry("10.0.0.0/", false).has_value());
+  EXPECT_FALSE(f::ParseTableEntry("10.0.0.0/2x", false).has_value());
+  EXPECT_FALSE(f::ParseTableEntry("10.0.0.256", false).has_value());
+  EXPECT_FALSE(f::ParseTableEntry("", false).has_value());
+  EXPECT_FALSE(f::ParseTableEntry("badhosts", false).has_value());
+}
+
+TEST(ParseTableEntry, AcceptsTheEdges) {
+  EXPECT_EQ(f::FormatTableEntry(*f::ParseTableEntry("0.0.0.0/0", false)),
+            "0.0.0.0/0");
+  EXPECT_EQ(f::FormatTableEntry(*f::ParseTableEntry(" ::/0 ", true)),
+            "::/0");
+}
+
+// --- Decoding a request ----------------------------------------------
+
+TEST(ParseTableRequest, DecodesNameEntriesAndForce) {
+  auto r = f::ParseTableRequest(
+      R"({"table":"badhosts","entries":["10.0.0.1"],"force":true})", true);
+  ASSERT_TRUE(r.has_value()) << r.error();
+  EXPECT_EQ(r->table, "badhosts");
+  ASSERT_EQ(r->entries.size(), 1u);
+  EXPECT_TRUE(r->force);
+}
+
+TEST(ParseTableRequest, RefusesWhatItCannotRead) {
+  EXPECT_FALSE(f::ParseTableRequest("badhosts 10.0.0.1", true));
+  EXPECT_FALSE(f::ParseTableRequest(R"({"entries":["1.2.3.4"]})", true));
+  EXPECT_FALSE(f::ParseTableRequest(R"({"table":""})", false));
+  EXPECT_FALSE(f::ParseTableRequest(R"({"table":"t"})", true));
+  EXPECT_FALSE(
+      f::ParseTableRequest(R"({"table":"t","entries":"1.2.3.4"})", true));
+  EXPECT_FALSE(
+      f::ParseTableRequest(R"({"table":"t","entries":[1]})", true));
+  EXPECT_FALSE(
+      f::ParseTableRequest(R"({"table":"t","force":"yes"})", false));
+  EXPECT_TRUE(f::ParseTableRequest(R"({"table":"t"})", false));
+}
+
+// --- The write path against a fake map ---------------------------------
+
+class TableWriteTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    scratch_ = fs::temp_directory_path() /
+               ("f_tables_" + std::to_string(::getpid()) + "_" +
+                ::testing::UnitTest::GetInstance()
+                    ->current_test_info()
+                    ->name());
+    fs::remove_all(scratch_);
+    fs::create_directories(scratch_);
+    store_.now = [] { return int64_t{1700000000}; };
+    AddTable("badhosts", 4, /*writable=*/true);
+  }
+
+  void TearDown() override { fs::remove_all(scratch_); }
+
+  /// A table with its own fake map and a source file in the scratch
+  /// dir. Returns the fake.
+  auto AddTable(const std::string& name, uint32_t max, bool writable,
+                bool v6 = false) -> FakeMap* {
+    LiveTable t;
+    t.spec.name = name;
+    t.spec.map_name = "fwl_tbl_" + std::to_string(store_.tables.size());
+    t.spec.id = static_cast<uint32_t>(store_.tables.size());
+    t.spec.v6 = v6;
+    t.spec.max_entries = max;
+    t.spec.source = (scratch_ / (name + ".txt")).string();
+    t.spec.writable = writable;
+    auto fake = std::make_unique<FakeMap>();
+    auto* raw = fake.get();
+    t.map = std::move(fake);
+    store_.tables.emplace(name, std::move(t));
+    fakes_[name] = raw;
+    return raw;
+  }
+
+  auto Table(const std::string& name) -> LiveTable& {
+    return store_.tables.at(name);
+  }
+
+  auto File(const std::string& name) -> std::string {
+    std::ifstream in(scratch_ / (name + ".txt"));
+    std::stringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+  }
+
+  /// The non-comment lines of a table's file.
+  auto FileEntries(const std::string& name) -> std::vector<std::string> {
+    std::vector<std::string> out;
+    std::istringstream in(File(name));
+    std::string line;
+    while (std::getline(in, line)) {
+      if (!line.empty() && line[0] != '#') out.push_back(line);
+    }
+    return out;
+  }
+
+  /// Seed through the verb, so the map, the mirror and the file agree.
+  void Seed(const std::string& name, std::vector<std::string> entries) {
+    auto r = f::TableAdd(store_, Req(name, std::move(entries)));
+    ASSERT_FALSE(r.contains("error")) << r.dump();
+  }
+
+  fs::path scratch_;
+  TableStore store_;
+  std::map<std::string, FakeMap*> fakes_;
+};
+
+TEST_F(TableWriteTest, AddInsertsWritesTheFileAndCountsTheWrite) {
+  auto r = f::TableAdd(store_, Req("badhosts", {"203.0.113.7",
+                                                "198.51.100.0/24"}));
+  ASSERT_FALSE(r.contains("error")) << r.dump();
+  EXPECT_EQ(r["added"], 2);
+  EXPECT_EQ(r["count"], 2);
+  EXPECT_EQ(r["max"], 4);
+  EXPECT_TRUE(fakes_["badhosts"]->keys.contains(Key("203.0.113.7/32")));
+  EXPECT_TRUE(fakes_["badhosts"]->keys.contains(Key("198.51.100.0/24")));
+  auto lines = FileEntries("badhosts");
+  std::sort(lines.begin(), lines.end());
+  EXPECT_EQ(lines, (std::vector<std::string>{"198.51.100.0/24",
+                                             "203.0.113.7/32"}));
+  EXPECT_EQ(Table("badhosts").writes_since_load, 1u);
+  EXPECT_EQ(Table("badhosts").last_op, "add");
+  EXPECT_EQ(Table("badhosts").last_write_s, 1700000000);
+}
+
+TEST_F(TableWriteTest, TheFileIsWhatTheLoaderReadsBack) {
+  // Write-through is only worth anything if the next load reads the
+  // same set: the loader's own parser, over the daemon's own file.
+  Seed("badhosts", {"203.0.113.7", "10.1.0.0/16"});
+  auto feed = f::ReadTableFeed(Table("badhosts").spec);
+  ASSERT_TRUE(feed.has_value()) << feed.error().message;
+  std::set<std::string> got;
+  for (const auto& e : *feed) got.insert(f::FormatTableEntry(e));
+  EXPECT_EQ(got,
+            (std::set<std::string>{"203.0.113.7/32", "10.1.0.0/16"}));
+}
+
+TEST_F(TableWriteTest, AnEntryAlreadyPresentIsReportedNotRefused) {
+  Seed("badhosts", {"203.0.113.7"});
+  auto r = f::TableAdd(store_, Req("badhosts", {"203.0.113.7/32"}));
+  ASSERT_FALSE(r.contains("error")) << r.dump();
+  EXPECT_EQ(r["added"], 0);
+  EXPECT_EQ(r["unchanged"], 1);
+  // Nothing changed, so nothing was written and nothing is audited.
+  EXPECT_EQ(Table("badhosts").writes_since_load, 1u);
+}
+
+TEST_F(TableWriteTest, OneBadEntryRefusesTheWholeRequest) {
+  auto r = f::TableAdd(
+      store_, Req("badhosts", {"203.0.113.7", "2001:db8::1", "10.0.0.1"}));
+  ASSERT_TRUE(r.contains("error")) << r.dump();
+  EXPECT_TRUE(r["refused"].get<bool>());
+  EXPECT_NE(r["error"].get<std::string>().find("entry 2"),
+            std::string::npos);
+  EXPECT_NE(r["error"].get<std::string>().find("cidr4"), std::string::npos);
+  EXPECT_TRUE(fakes_["badhosts"]->ops.empty());
+  EXPECT_FALSE(fs::exists(scratch_ / "badhosts.txt"));
+}
+
+TEST_F(TableWriteTest, AtCapacityTheAddIsRefusedAndNothingIsEvicted) {
+  Seed("badhosts", {"10.0.0.1", "10.0.0.2", "10.0.0.3"});
+  const auto before = File("badhosts");
+  fakes_["badhosts"]->ops.clear();
+  auto r = f::TableAdd(store_, Req("badhosts", {"10.0.0.4", "10.0.0.5"}));
+  ASSERT_TRUE(r.contains("error")) << r.dump();
+  const auto msg = r["error"].get<std::string>();
+  EXPECT_NE(msg.find("holds 3 of its 4"), std::string::npos) << msg;
+  EXPECT_NE(msg.find("1 of these 2"), std::string::npos) << msg;
+  // Not one entry went in, not one came out, and the file is as it was.
+  EXPECT_TRUE(fakes_["badhosts"]->ops.empty());
+  EXPECT_EQ(fakes_["badhosts"]->keys.size(), 3u);
+  EXPECT_EQ(File("badhosts"), before);
+  // Exactly full is not over.
+  auto ok = f::TableAdd(store_, Req("badhosts", {"10.0.0.4"}));
+  EXPECT_FALSE(ok.contains("error")) << ok.dump();
+}
+
+TEST_F(TableWriteTest, ATableTheBundleDoesNotDeclareIsRefusedByName) {
+  auto r = f::TableAdd(store_, Req("goodhosts", {"10.0.0.1"}));
+  ASSERT_TRUE(r.contains("error"));
+  const auto msg = r["error"].get<std::string>();
+  EXPECT_NE(msg.find("'goodhosts' is not declared"), std::string::npos);
+  EXPECT_NE(msg.find("badhosts"), std::string::npos) << msg;
+}
+
+TEST_F(TableWriteTest, AWriteThroughAnAliasWritesTheTable) {
+  store_.aliases["blocklist"] = "badhosts";
+  auto r = f::TableAdd(store_, Req("blocklist", {"10.0.0.1"}));
+  ASSERT_FALSE(r.contains("error")) << r.dump();
+  EXPECT_EQ(r["table"], "badhosts");
+  EXPECT_EQ(fakes_["badhosts"]->keys.size(), 1u);
+}
+
+TEST_F(TableWriteTest, AFeedThatIsNotWritableIsRefused) {
+  AddTable("corp", 10, /*writable=*/false);
+  std::ofstream(scratch_ / "corp.txt") << "10.0.0.0/8\n";
+  for (auto* verb : {&f::TableAdd, &f::TableDel, &f::TableReplace}) {
+    auto r = (*verb)(store_, Req("corp", {"10.0.0.1"}));
+    ASSERT_TRUE(r.contains("error")) << r.dump();
+    EXPECT_NE(r["error"].get<std::string>().find("not declared writable"),
+              std::string::npos);
+  }
+  EXPECT_TRUE(fakes_["corp"]->ops.empty());
+  // The operator's file is untouched.
+  EXPECT_EQ(File("corp"), "10.0.0.0/8\n");
+}
+
+TEST_F(TableWriteTest, ALearnedTableIsRefused) {
+  auto* fake = AddTable("seen", 10, /*writable=*/false);
+  Table("seen").spec.learned = true;
+  Table("seen").spec.ttl_s = 60;
+  auto r = f::TableAdd(store_, Req("seen", {"10.0.0.1"}));
+  ASSERT_TRUE(r.contains("error"));
+  EXPECT_NE(r["error"].get<std::string>().find("remember"),
+            std::string::npos);
+  EXPECT_TRUE(fake->ops.empty());
+}
+
+TEST_F(TableWriteTest, ATableNoRuleReadsHasNothingToWrite) {
+  AddTable("unused", 10, /*writable=*/true);
+  Table("unused").map.reset();
+  auto r = f::TableAdd(store_, Req("unused", {"10.0.0.1"}));
+  ASSERT_TRUE(r.contains("error"));
+  EXPECT_NE(r["error"].get<std::string>().find("no rule matches"),
+            std::string::npos);
+}
+
+TEST_F(TableWriteTest, AFileThatCannotBeWrittenChangesNothing) {
+  store_.persist = [](const std::string&, const std::string&,
+                      const std::vector<std::string>&) {
+    return std::optional<std::string>("Read-only file system");
+  };
+  auto r = f::TableAdd(store_, Req("badhosts", {"10.0.0.1"}));
+  ASSERT_TRUE(r.contains("error"));
+  EXPECT_NE(r["error"].get<std::string>().find("Read-only"),
+            std::string::npos);
+  // The map was never touched: a write the file does not hold would
+  // be undone by the next reload, so it must not happen at all.
+  EXPECT_TRUE(fakes_["badhosts"]->ops.empty());
+  EXPECT_TRUE(Table("badhosts").entries.empty());
+}
+
+TEST_F(TableWriteTest, AKernelRefusalUndoesEveryChangeAndTheFile) {
+  Seed("badhosts", {"10.0.0.1"});
+  const auto before = File("badhosts");
+  auto* fake = fakes_["badhosts"];
+  fake->fail_insert_at = fake->inserts + 1;
+  auto r = f::TableAdd(store_, Req("badhosts", {"10.0.0.2", "10.0.0.3"}));
+  ASSERT_TRUE(r.contains("error")) << r.dump();
+  EXPECT_NE(r["error"].get<std::string>().find("undone"),
+            std::string::npos);
+  EXPECT_EQ(fake->keys, (std::set<TableKey>{Key("10.0.0.1")}));
+  EXPECT_EQ(Table("badhosts").entries.size(), 1u);
+  EXPECT_EQ(File("badhosts"), before);
+  EXPECT_EQ(Table("badhosts").writes_since_load, 1u);
+}
+
+TEST_F(TableWriteTest, DelRemovesAndReportsWhatWasNotThere) {
+  Seed("badhosts", {"10.0.0.1", "10.0.0.2"});
+  auto r = f::TableDel(store_, Req("badhosts", {"10.0.0.1", "10.9.9.9"}));
+  ASSERT_FALSE(r.contains("error")) << r.dump();
+  EXPECT_EQ(r["removed"], 1);
+  EXPECT_EQ(r["not_present"], 1);
+  EXPECT_EQ(r["not_present_entries"][0], "10.9.9.9/32");
+  EXPECT_EQ(fakes_["badhosts"]->keys,
+            (std::set<TableKey>{Key("10.0.0.2")}));
+  EXPECT_EQ(FileEntries("badhosts"),
+            (std::vector<std::string>{"10.0.0.2/32"}));
+}
+
+TEST_F(TableWriteTest, DelOfTheLastEntryLeavesAnEmptyTableTheLoaderAccepts) {
+  // A writable table may be empty: an empty ban list is a state.
+  Seed("badhosts", {"10.0.0.1"});
+  auto r = f::TableDel(store_, Req("badhosts", {"10.0.0.1"}));
+  ASSERT_FALSE(r.contains("error")) << r.dump();
+  EXPECT_TRUE(FileEntries("badhosts").empty());
+  auto feed = f::ReadTableFeed(Table("badhosts").spec);
+  ASSERT_TRUE(feed.has_value()) << feed.error().message;
+  EXPECT_TRUE(feed->empty());
+}
+
+TEST_F(TableWriteTest, ReplaceAppliesADiffAddsBeforeDeletes) {
+  AddTable("big", 100, /*writable=*/true);
+  Seed("big", {"10.0.0.1", "10.0.0.2", "10.0.0.3"});
+  auto* fake = fakes_["big"];
+  fake->ops.clear();
+  auto r = f::TableReplace(store_,
+                           Req("big", {"10.0.0.2", "10.0.0.3", "10.0.0.4"}));
+  ASSERT_FALSE(r.contains("error")) << r.dump();
+  EXPECT_EQ(r["added"], 1);
+  EXPECT_EQ(r["removed"], 1);
+  EXPECT_EQ(r["unchanged"], 2);
+  // The entries both sets hold were never touched, and the add came
+  // first: no packet saw a table missing an entry both sets hold.
+  EXPECT_EQ(fake->ops,
+            (std::vector<std::string>{"+10.0.0.4/32", "-10.0.0.1/32"}));
+}
+
+TEST_F(TableWriteTest, ReplaceThatWouldNotFitTheUnionMakesJustEnoughRoom) {
+  // max 4, full; the new set keeps two and brings two. Adding first
+  // would need 6 slots, so exactly two leaving entries go first.
+  Seed("badhosts", {"10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"});
+  auto* fake = fakes_["badhosts"];
+  fake->capacity = 4;
+  fake->ops.clear();
+  fake->peak = 0;
+  auto r = f::TableReplace(
+      store_, Req("badhosts", {"10.0.0.1", "10.0.0.2", "10.0.0.5",
+                               "10.0.0.6"}));
+  ASSERT_FALSE(r.contains("error")) << r.dump();
+  EXPECT_LE(fake->peak, 4u);
+  ASSERT_EQ(fake->ops.size(), 4u);
+  EXPECT_EQ(fake->ops[0][0], '-');
+  EXPECT_EQ(fake->ops[1][0], '-');
+  for (const auto& op : fake->ops) {
+    EXPECT_EQ(op.find("10.0.0.1/"), std::string::npos) << op;
+    EXPECT_EQ(op.find("10.0.0.2/"), std::string::npos) << op;
+  }
+}
+
+TEST_F(TableWriteTest, ReplaceOverCapacityIsRefused) {
+  auto r = f::TableReplace(
+      store_, Req("badhosts", {"10.0.0.1", "10.0.0.2", "10.0.0.3",
+                               "10.0.0.4", "10.0.0.5"}));
+  ASSERT_TRUE(r.contains("error"));
+  EXPECT_NE(r["error"].get<std::string>().find("room for 4"),
+            std::string::npos);
+  EXPECT_TRUE(fakes_["badhosts"]->ops.empty());
+}
+
+TEST_F(TableWriteTest, ReplaceWithNothingIsRefusedUnlessForced) {
+  Seed("badhosts", {"10.0.0.1"});
+  auto r = f::TableReplace(store_, Req("badhosts", {}));
+  ASSERT_TRUE(r.contains("error")) << r.dump();
+  EXPECT_NE(r["error"].get<std::string>().find("empty"), std::string::npos);
+  EXPECT_EQ(fakes_["badhosts"]->keys.size(), 1u);
+  auto forced = f::TableReplace(store_, Req("badhosts", {}, true));
+  ASSERT_FALSE(forced.contains("error")) << forced.dump();
+  EXPECT_TRUE(fakes_["badhosts"]->keys.empty());
+}
+
+TEST_F(TableWriteTest, ReplaceThatDropsMostOfATableIsRefusedUnlessForced) {
+  AddTable("big", 100, /*writable=*/true);
+  std::vector<std::string> ten;
+  for (int i = 1; i <= 10; ++i) ten.push_back(std::format("10.0.0.{}", i));
+  Seed("big", ten);
+  auto r = f::TableReplace(store_, Req("big", {"10.0.0.1", "10.0.0.2"}));
+  ASSERT_TRUE(r.contains("error")) << r.dump();
+  EXPECT_NE(r["error"].get<std::string>().find("8 of the 10"),
+            std::string::npos);
+  EXPECT_EQ(fakes_["big"]->keys.size(), 10u);
+  // Half exactly is not more than half.
+  auto half = f::TableReplace(
+      store_, Req("big", {"10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4",
+                          "10.0.0.5"}));
+  EXPECT_FALSE(half.contains("error")) << half.dump();
+}
+
+TEST_F(TableWriteTest, ReloadReadsTheFileAnyFedTableMayDoIt) {
+  AddTable("corp", 10, /*writable=*/false);
+  std::ofstream(scratch_ / "corp.txt") << "10.0.0.0/8\n192.0.2.0/24\n";
+  auto r = f::TableReload(store_, Req("corp", {}));
+  ASSERT_FALSE(r.contains("error")) << r.dump();
+  EXPECT_EQ(r["added"], 2);
+  EXPECT_EQ(fakes_["corp"]->keys.size(), 2u);
+  // The file is the feeder's, and a reload never writes it.
+  EXPECT_EQ(File("corp"), "10.0.0.0/8\n192.0.2.0/24\n");
+}
+
+TEST_F(TableWriteTest, ReloadOfABrokenFeedChangesNothing) {
+  AddTable("corp", 10, /*writable=*/false);
+  std::ofstream(scratch_ / "corp.txt") << "10.0.0.0/8\n";
+  ASSERT_FALSE(f::TableReload(store_, Req("corp", {})).contains("error"));
+  std::ofstream(scratch_ / "corp.txt") << "";
+  auto r = f::TableReload(store_, Req("corp", {}));
+  ASSERT_TRUE(r.contains("error")) << r.dump();
+  EXPECT_EQ(fakes_["corp"]->keys.size(), 1u);
+}
+
+TEST_F(TableWriteTest, ListSaysWhereTheContentsCameFrom) {
+  store_.aliases["blocklist"] = "badhosts";
+  auto before = f::TableList(store_, "");
+  ASSERT_EQ(before["tables"].size(), 1u);
+  EXPECT_EQ(before["tables"][0]["origin"], "source");
+  EXPECT_EQ(before["tables"][0]["writable"], true);
+  EXPECT_EQ(before["tables"][0]["aliases"][0], "blocklist");
+  Seed("badhosts", {"10.0.0.1"});
+  auto after = f::TableList(store_, "");
+  EXPECT_EQ(after["tables"][0]["origin"], "runtime");
+  EXPECT_EQ(after["tables"][0]["count"], 1);
+  EXPECT_EQ(after["tables"][0]["writes_since_load"], 1);
+  auto one = f::TableList(store_, "blocklist");
+  EXPECT_EQ(one["name"], "badhosts");
+  EXPECT_EQ(one["entries"][0], "10.0.0.1/32");
+  EXPECT_TRUE(f::TableList(store_, "nope").contains("error"));
+}
+
+TEST_F(TableWriteTest, StatusNamesTheTablesWrittenSinceLoad) {
+  auto s = f::TableStatus(store_);
+  EXPECT_EQ(s["declared"], 1);
+  EXPECT_EQ(s["writable"], 1);
+  EXPECT_TRUE(s["written_since_load"].empty());
+  Seed("badhosts", {"10.0.0.1"});
+  EXPECT_EQ(f::TableStatus(store_)["written_since_load"][0], "badhosts");
+}
+
+TEST_F(TableWriteTest, AV6TableTakesV6Entries) {
+  auto* fake = AddTable("bad6", 10, /*writable=*/true, /*v6=*/true);
+  auto r = f::TableAdd(store_, Req("bad6", {"2001:db8::/32", "::1"}));
+  ASSERT_FALSE(r.contains("error")) << r.dump();
+  EXPECT_TRUE(fake->keys.contains(Key("2001:db8::/32", true)));
+  auto bad = f::TableAdd(store_, Req("bad6", {"10.0.0.1"}));
+  EXPECT_TRUE(bad.contains("error"));
+}
+
+// --- Building the store from a load --------------------------------
+
+TEST(BuildTableStore, TheMirrorIsReadFromTheMap) {
+  TableSpec fed;
+  fed.name = "badhosts";
+  fed.map_name = "fwl_tbl_0";
+  fed.max_entries = 10;
+  fed.source = "/nope";
+  fed.writable = true;
+  TableSpec unused;
+  unused.name = "unused";
+  unused.referenced = false;
+  FakeMap* made = nullptr;
+  auto store = f::BuildTableStore(
+      {fed, unused}, {{"alias", "badhosts"}}, {{"fwl_tbl_0", 7}}, 42,
+      [&](int fd) -> std::unique_ptr<f::TableMap> {
+        EXPECT_EQ(fd, 7);
+        auto m = std::make_unique<FakeMap>();
+        // A key with host bits set, as an older loader wrote it.
+        GeoipTrieEntry e;
+        e.prefixlen = 24;
+        inet_pton(AF_INET, "10.0.0.5", e.addr);
+        m->keys.insert(f::TrieKeyBytes(e));
+        made = m.get();
+        return m;
+      });
+  ASSERT_NE(made, nullptr);
+  auto& t = store.tables.at("badhosts");
+  ASSERT_EQ(t.entries.size(), 1u);
+  EXPECT_EQ(f::FormatTableKey(fed, t.entries.begin()->first),
+            "10.0.0.0/24");
+  EXPECT_EQ(t.loaded_at_s, 42);
+  EXPECT_EQ(store.tables.at("unused").map, nullptr);
+  EXPECT_EQ(store.aliases.at("alias"), "badhosts");
+}
+
+// --- The file -------------------------------------------------------
+
+class TableFileTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    dir_ = fs::temp_directory_path() /
+           ("f_tblfile_" + std::to_string(::getpid()));
+    fs::remove_all(dir_);
+  }
+  void TearDown() override { fs::remove_all(dir_); }
+  fs::path dir_;
+};
+
+TEST_F(TableFileTest, WritesHeaderAsCommentsThenOneEntryPerLine) {
+  const auto path = (dir_ / "sub" / "t.txt").string();
+  ASSERT_FALSE(f::WriteTableFile(path, "line one\nline two",
+                                 {"10.0.0.0/8", "192.0.2.1/32"}));
+  std::ifstream in(path);
+  std::stringstream ss;
+  ss << in.rdbuf();
+  EXPECT_EQ(ss.str(),
+            "# line one\n# line two\n10.0.0.0/8\n192.0.2.1/32\n");
+  // No temporary left behind.
+  size_t files = 0;
+  for (const auto& e : fs::directory_iterator(dir_ / "sub")) {
+    (void)e;
+    files++;
+  }
+  EXPECT_EQ(files, 1u);
+}
+
+TEST_F(TableFileTest, KeepsTheModeTheOperatorGaveTheFile) {
+  fs::create_directories(dir_);
+  const auto path = (dir_ / "t.txt").string();
+  std::ofstream(path) << "old\n";
+  ::chmod(path.c_str(), 0600);
+  ASSERT_FALSE(f::WriteTableFile(path, "h", {"10.0.0.0/8"}));
+  struct stat st = {};
+  ASSERT_EQ(::stat(path.c_str(), &st), 0);
+  EXPECT_EQ(st.st_mode & 0777, 0600u);
+}
+
+TEST_F(TableFileTest, AWritableTableWithNoFileYetLoadsEmpty) {
+  TableSpec spec;
+  spec.name = "t";
+  spec.max_entries = 10;
+  spec.source = (dir_ / "never-written.txt").string();
+  spec.writable = true;
+  auto feed = f::ReadTableFeed(spec);
+  ASSERT_TRUE(feed.has_value()) << feed.error().message;
+  EXPECT_TRUE(feed->empty());
+  // ...and a feed nobody declared writable keeps its refusal.
+  spec.writable = false;
+  EXPECT_FALSE(f::ReadTableFeed(spec).has_value());
+}
+
+// --- The control socket ----------------------------------------------
+
+TEST(TableControl, TheOpcodesDispatchToTheWritePath) {
+  f::Engine e;
+  LiveTable t;
+  t.spec.name = "badhosts";
+  t.spec.map_name = "fwl_tbl_0";
+  t.spec.max_entries = 10;
+  t.spec.writable = true;
+  t.spec.source = (fs::temp_directory_path() /
+                   ("f_tblctl_" + std::to_string(::getpid()) + ".txt"))
+                      .string();
+  auto fake = std::make_unique<FakeMap>();
+  auto* raw = fake.get();
+  t.map = std::move(fake);
+  e.tables.tables.emplace("badhosts", std::move(t));
+
+  auto ask = [&](f::Cmd cmd, const std::string& payload) {
+    std::string req(1, static_cast<char>(cmd));
+    req += payload;
+    return json::parse(f::HandleControlRequest(e, req));
+  };
+  auto add = ask(f::Cmd::kTableAdd,
+                 R"({"table":"badhosts","entries":["10.0.0.1"]})");
+  EXPECT_EQ(add["ok"], true) << add.dump();
+  EXPECT_EQ(raw->keys.size(), 1u);
+  auto list = ask(f::Cmd::kTableList, "");
+  EXPECT_EQ(list["tables"][0]["count"], 1);
+  auto one = ask(f::Cmd::kTableList, R"({"table":"badhosts"})");
+  EXPECT_EQ(one["entries"][0], "10.0.0.1/32");
+  auto rep = ask(f::Cmd::kTableReplace,
+                 R"({"table":"badhosts","entries":["10.0.0.2"]})");
+  EXPECT_EQ(rep["ok"], true) << rep.dump();
+  auto del = ask(f::Cmd::kTableDel,
+                 R"({"table":"badhosts","entries":["10.0.0.2"]})");
+  EXPECT_EQ(del["ok"], true) << del.dump();
+  EXPECT_TRUE(raw->keys.empty());
+  EXPECT_TRUE(ask(f::Cmd::kTableAdd, "not json").contains("error"));
+  EXPECT_TRUE(ask(f::Cmd::kTableAdd, R"({"table":"badhosts"})")
+                  .contains("error"));
+  auto status = json::parse(f::HandleControlRequest(
+      e, std::string(1, static_cast<char>(f::Cmd::kGetStatus))));
+  EXPECT_EQ(status["tables"]["written_since_load"][0], "badhosts");
+  fs::remove(e.tables.tables.at("badhosts").spec.source);
+}
+
+// --- Against a real LPM trie (CAP_BPF) ---------------------------------
+
+class TableBpfTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    LIBBPF_OPTS(bpf_map_create_opts, opts,
+                .map_flags = BPF_F_NO_PREALLOC);
+    fd_ = bpf_map_create(BPF_MAP_TYPE_LPM_TRIE, "fwl_tbl_0", 8, 1, 3,
+                         &opts);
+    if (fd_ < 0) GTEST_SKIP() << "bpf_map_create failed (needs CAP_BPF)";
+    source_ = (fs::temp_directory_path() /
+               ("f_tblbpf_" + std::to_string(::getpid()) + ".txt"))
+                  .string();
+    TableSpec spec;
+    spec.name = "badhosts";
+    spec.map_name = "fwl_tbl_0";
+    spec.max_entries = 3;
+    spec.source = source_;
+    spec.writable = true;
+    store_ = f::BuildTableStore({spec}, {}, {{"fwl_tbl_0", fd_}}, 0);
+  }
+  void TearDown() override {
+    if (fd_ >= 0) ::close(fd_);
+    fs::remove(source_);
+  }
+
+  /// What the datapath asks: is this ADDRESS covered by any entry.
+  auto Covers(const char* addr) -> bool {
+    uint8_t key[8] = {};
+    uint32_t len = 32;
+    std::memcpy(key, &len, 4);
+    inet_pton(AF_INET, addr, key + 4);
+    uint8_t value = 0;
+    return bpf_map_lookup_elem(fd_, key, &value) == 0;
+  }
+
+  int fd_ = -1;
+  std::string source_;
+  TableStore store_;
+};
+
+TEST_F(TableBpfTest, AnAddIsVisibleToALookupAndADelTakesItAway) {
+  EXPECT_FALSE(Covers("198.51.100.9"));
+  auto r = f::TableAdd(store_, Req("badhosts", {"198.51.100.0/24"}));
+  ASSERT_FALSE(r.contains("error")) << r.dump();
+  EXPECT_TRUE(Covers("198.51.100.9"));
+  EXPECT_FALSE(Covers("198.51.101.9"));
+  auto d = f::TableDel(store_, Req("badhosts", {"198.51.100.0/24"}));
+  ASSERT_FALSE(d.contains("error")) << d.dump();
+  EXPECT_FALSE(Covers("198.51.100.9"));
+}
+
+TEST_F(TableBpfTest, TheRefusalAtCapacityIsOursNotTheKernels) {
+  ASSERT_FALSE(f::TableAdd(store_, Req("badhosts", {"10.0.0.1", "10.0.0.2",
+                                                    "10.0.0.3"}))
+                   .contains("error"));
+  auto r = f::TableAdd(store_, Req("badhosts", {"10.0.0.4"}));
+  ASSERT_TRUE(r.contains("error"));
+  EXPECT_NE(r["error"].get<std::string>().find("holds 3 of its 3"),
+            std::string::npos);
+  EXPECT_TRUE(Covers("10.0.0.1"));
+  EXPECT_FALSE(Covers("10.0.0.4"));
+}
+
+TEST_F(TableBpfTest, AReplaceOfAFullTableFitsInTheMap) {
+  // A real trie refuses the fourth node, so this fails if the diff
+  // adds before it has made room.
+  ASSERT_FALSE(f::TableAdd(store_, Req("badhosts", {"10.0.0.1", "10.0.0.2",
+                                                    "10.0.0.3"}))
+                   .contains("error"));
+  auto r = f::TableReplace(store_,
+                           Req("badhosts", {"10.0.0.1", "10.0.0.7"}, true));
+  ASSERT_FALSE(r.contains("error")) << r.dump();
+  EXPECT_TRUE(Covers("10.0.0.1"));
+  EXPECT_TRUE(Covers("10.0.0.7"));
+  EXPECT_FALSE(Covers("10.0.0.2"));
+}
+
+}  // namespace

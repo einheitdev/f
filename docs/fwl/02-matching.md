@@ -53,9 +53,9 @@ drop if pkt.src_ip in corporate_blocklist
 default allow
 ```
 
-The three attributes are all required.
+`kind`, `max` and `source` are required. A fourth, `writable`, is described under [Changing a table while it runs](#changing-a-table-while-it-runs).
 
-`kind` is `cidr4` or `cidr6` and fixes the key width. Everywhere else FWL infers what a value is; a table cannot, because the map is created before any entry exists and an empty table still has to have a key size.
+`kind` fixes what the table is keyed by: `cidr4` or `cidr6` for prefixes, as here. The exact-match kinds and tables that carry a value are under [Exact matches, identities and selectors](#exact-matches-identities-and-selectors). Everywhere else FWL infers what a value is; a table cannot, because the map is created before any entry exists and an empty table still has to have a key size.
 
 `max` is capacity. It lives in the policy rather than the config because it is a shape the map is created with, so it belongs beside the rules that depend on it. A source file with more prefixes than `max` is **refused, not truncated** — a blocklist quietly missing entries forwards exactly the traffic it was written to drop.
 
@@ -88,6 +88,128 @@ default allow
 ```
 
 `badhosts` and `corporate_blocklist` are one table with one set of contents. The alias sits with the pasted block and can be deleted with it.
+
+### Changing a table while it runs
+
+A table declared `writable = true` can be changed on a running box, one entry at a time or all at once, without recompiling or reloading anything. The next packet sees the change.
+
+```fwl
+table badhosts {
+  kind = cidr4
+  max = 10000
+  source = "/var/lib/f/tables/badhosts.txt"
+  writable = true
+}
+
+@xdp(eth0)
+drop if pkt.src_ip in badhosts
+default allow
+```
+
+```
+einheit-f table add badhosts 203.0.113.7 198.51.100.0/24
+einheit-f table del badhosts 203.0.113.7
+einheit-f table replace badhosts @/tmp/todays-list.txt
+einheit-f show table badhosts
+einheit-f show tables
+```
+
+An entry is a prefix or a bare address, which means one host. `table replace` makes the table hold exactly the list it is given, read from the command line or, with `@`, from a file of one prefix per line; it adds the new entries before it removes the old ones, so the table is never briefly empty. `table reload badhosts` re-reads the table's file now, which is what a feeder that writes the file does instead of reloading the whole policy — that one works on any table with a `source`, writable or not.
+
+**The file is still the table.** `fd` writes every change to `source` first, then to the kernel. That is why nothing is lost when the policy reloads, when `fd` restarts, or when the box reboots: each of those rebuilds the table from the file, and the file already has every change. It is also why the file of a writable table belongs to `fd` — edit it with the verbs above, or edit it and run `table reload`, but do not do both at once. A table that is not writable is someone else's file and `fd` will not rewrite it; `table add` on it is refused and says so.
+
+**Keep a writable table's file under `/var/lib/f`.** `fd.service` makes the rest of the filesystem read-only to the daemon, so a write to a table whose `source` is in `/etc` is refused (with the error from the filesystem) and changes nothing.
+
+**Editing the policy keeps the contents.** A table that is still declared under the same name reads the same file, so its contents survive any edit to the rules around it — including an edit that adds a table above it, or one that raises its `max`. A table you stop declaring is dropped from the kernel, and its file stays where it is: declare it again and it comes back as it was.
+
+**What is refused, and why.** Each of these changes nothing and exits non-zero:
+
+- a table the running policy does not declare (the message lists the ones it does);
+- an entry of the wrong family, or one that is not an address at all — the whole command is refused, not just the bad entry;
+- more entries than `max` leaves room for. A full table never makes room by throwing entries away, because a blocklist that quietly lost entries forwards exactly what it was written to drop. Remove some, or raise `max` and reload the policy;
+- a `replace` that would empty the table, or remove more than half of it, unless you add `--force`. A feeder whose database query failed sends exactly that, and the safe reading of "the blocklist is now empty" is "the feeder is broken".
+
+Adding an entry that is already there, or removing one that is not, is not an error; the reply says how many.
+
+Every change and every refusal is written to the journal as a `table audit:` line naming the table, the entries and the time the write took (`journalctl -u fd | grep 'table audit'`). `show tables` says, for each table, how full it is, whether it is writable, and whether it has changed since the policy was loaded. `show status` names the tables that have: once a table changes at runtime, the policy text alone no longer says what the box is enforcing.
+
+A write takes about 6 ms, nearly all of it making the file safe on disk; the change to the kernel map itself takes microseconds. Many entries in one command cost about the same as one, because the file is written once: 200 entries take about 8 ms.
+
+### Exact matches, identities and selectors
+
+A prefix table answers "is this address in one of these networks". Three more kinds answer exact questions, each with a hash instead of a trie:
+
+| `kind` | Keyed by | Matched with | An entry |
+|---|---|---|---|
+| `ipv4`, `ipv6` | one address | `pkt.src_ip in t` | `192.0.2.10` |
+| `port` | a port | `pkt.dst_port in t` | `443` |
+| `ident` | an identity (a u32) | `ident(...) in t`, below | `1234` |
+
+`ipv4` and `ipv6` are also the kinds of a table rules write with `remember` (it has a `ttl` instead of a `source`); with a `source` it is fed from a file like any other table. A port table needs the protocol guard any port comparison does.
+
+```fwl
+table web_ports {
+  kind = port
+  max = 64
+  source = "/var/lib/f/tables/web_ports.txt"
+  writable = true
+}
+
+@xdp(eth0)
+allow if pkt.proto == tcp and pkt.dst_port in web_ports
+default drop
+```
+
+**A table can map each address to an identity.** `value = ident` makes every entry carry a number naming what is behind the address — in Kubernetes, the pod's security identity. That table is an *ipcache*, and `ident(<address field>, <table>)` reads it:
+
+```fwl
+table ipcache {
+  kind = cidr4
+  value = ident
+  max = 65536
+  source = "/var/lib/f/tables/ipcache.txt"
+  writable = true
+}
+
+table sel_frontend {
+  kind = ident
+  max = 1024
+  source = "/var/lib/f/tables/sel_frontend.txt"
+  writable = true
+}
+
+table sel_api {
+  kind = ident
+  max = 1024
+  source = "/var/lib/f/tables/sel_api.txt"
+  writable = true
+}
+
+@xdp(eth0)
+allow if ident(pkt.src_ip, ipcache) in sel_frontend and ident(pkt.dst_ip, ipcache) in sel_api and pkt.proto == tcp and pkt.dst_port == 80
+default drop
+```
+
+That rule is the policy "frontend may reach api on port 80", written once. Which pods are the frontend is data: when a pod starts, stops or is relabelled, something writes the ipcache or a selector and the next packet obeys, with no recompile and no reload.
+
+```
+einheit-f table add ipcache 10.0.1.5=1234 10.0.2.9=2000
+einheit-f table add sel_frontend 1234
+einheit-f table add sel_api 2000
+einheit-f table add ipcache 10.0.1.5=999      # relabelled: changed in place
+einheit-f table del ipcache 10.0.1.5           # by key, no identity
+```
+
+An entry in a value table is `<key>=<identity>`; in the table's file it is `<key> <identity>`, one per line, which is also what `@<file>` reads. Adding a key that is already there with a different identity **changes it in place** — the reply counts it as `updated` — so the address is never briefly unknown between an old identity and a new one, and a full table can still relabel.
+
+**The identity is read by longest prefix.** With `10.0.0.0/16=100` and `10.0.5.0/24=200`, an address in the /24 reads 200 and every other address in the /16 reads 100. That is how a NetworkPolicy `ipBlock` with an `except` is written: the except is a more specific prefix carrying a different identity.
+
+**An address no entry covers reads identity 0, "world".** It is a value, not an absence, so nothing above it has to guess what an unknown address means: `ident(a, t) == 1234` is false, `ident(a, t) != 1234` is true, and `ident(a, t) in sel` is true exactly when `sel` holds 0. A selector that holds 0 is the "from anywhere outside the cluster" selector. For the same reason no entry may *map* to 0 — that would read exactly like a miss — and `table add ipcache 10.0.1.5=0` is refused; use `table del`. A packet that does not carry the address at all (an IPv6 packet asked for `pkt.src_ip`) does not match, as no `pkt.src_ip` comparison does.
+
+An identity compares with `==`, `!=` and `in` — a list like `[1234, 1235]`, or a table of kind `ident`. It does not compare with `<` or `>`: identities are labels, not quantities, and a rule that depended on how they were numbered would break the day the numbering changed. A table with no `value` cannot be read with `ident()`, a selector cannot be matched against an address, and both say so at compile time.
+
+**Many changes, one request.** An agent that writes per pod event sends `table batch` to `fd`'s control socket (opcode 24) instead of one request each: a list of `add`, `del` and `replace` operations over one table or several, applied all or nothing. Each table's file is written once, then the tables change in the order the operations first name them, so listing the selector change before the ipcache change means the datapath never sees a pod's new identity before a selector knows it.
+
 
 ## Ports and protocols
 

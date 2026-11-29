@@ -18,7 +18,7 @@ from typing import Any
 
 from . import (
   analyzer, ast, bpf_runner, emitter, interpreter, log_abi, netns_oracle,
-  parser, pkt,
+  parser, pkt, table_entries,
 )
 from . import topology as topo
 from .errors import FwlException
@@ -566,12 +566,17 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
   # One private copy carried across the steps: the buckets must
   # accumulate between packets, but must not reach the BPF oracle.
   rl_state = _private_rl_state(case, program)
+  # The table contents, carried across steps and changed by each step's
+  # table_add / table_del before its packet -- what `fd` does to a
+  # running box between two packets.
+  tables = _canonical_tables(program, case.table_data or {})
   for i, step in enumerate(case.sequence):
     want = _EXPECTED_TO_XDP[step.expected.get("bpf_action", "allow")]
+    _apply_table_ops(program, tables, step)
     res = interpreter.evaluate_full(
       program, step.packet.fields, rl_state,
       geoip_data=(case.geoip_data or None), conntrack=ct, nat=nat,
-      table_data=(case.table_data or None),
+      table_data=(tables or None),
     )
     if res.action != want:
       return OracleResult(
@@ -659,9 +664,11 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
     log_abi.zone_ids(emitter.emitting_zone_names(program)).items()
   }
   emitted_zone = program.hook.interface
+  step_ops = [_build_table_map_ops(program, step) for step in case.sequence]
   try:
     results = bpf_runner.run_sequence(
-      c_source, packets, map_init, len(counter_slots), has_log
+      c_source, packets, map_init, len(counter_slots), has_log,
+      step_map_ops=step_ops,
     )
   except bpf_runner.BpfUnavailable as exc:
     try:
@@ -1300,18 +1307,153 @@ def _build_geoip_map_init(
   return result
 
 
+def _table_shapes(program: ast.Program) -> dict[str, tuple[str, bool]]:
+  """Canonical table name -> (kind, carries a value), for every read."""
+  return {
+    ref.resolved: (ref.kind, ref.value is not None)
+    for ref in analyzer.table_refs(program)
+  }
+
+
+def _canonical_tables(
+  program: ast.Program,
+  table_data: dict[str, list[str]],
+) -> dict[str, list[str]]:
+  """A private copy of `table_data`, every entry in its canonical form.
+
+  Canonical because that is what one kernel entry is: `fd` and the
+  kernel hold `10.0.0.5/24` and `10.0.0.0/24` as the same trie node,
+  so a later `table_del` of either spelling must remove it here too.
+  A table no rule reads is copied as written; no oracle looks at it.
+  """
+  shapes = _table_shapes(program)
+  out: dict[str, list[str]] = {}
+  for name, texts in table_data.items():
+    if name not in shapes:
+      out[name] = list(texts)
+      continue
+    kind, valued = shapes[name]
+    by_key: dict[str, str] = {}
+    for t in texts:
+      e = table_entries.parse(kind, valued, t)
+      if e is not None:
+        by_key[table_entries.key_text(kind, e.key)] = (
+          table_entries.text(kind, e)
+        )
+    out[name] = list(by_key.values())
+  return out
+
+
+def _del_key(kind: str, text) -> str | None:
+  """The canonical key a `table_del` entry names, or None (other family).
+
+  `del` names keys. A value on it is refused, as `fd` refuses it: an
+  entry is removed by what it is keyed on, and a value that did not
+  match what the table holds would have to mean something.
+  """
+  k, v = table_entries.split(str(text))
+  if v is not None:
+    raise table_entries.EntryError(
+      f"table_del entry '{text}' carries a value; del takes keys"
+    )
+  e = table_entries.parse(kind, False, k)
+  return None if e is None else table_entries.key_text(kind, e.key)
+
+
+def _apply_table_ops(
+  program: ast.Program, tables: dict[str, list[str]], step
+) -> None:
+  """Apply one step's table_add, then its table_del, to `tables`.
+
+  The same semantics as `fd`'s verbs: adding a present entry changes
+  nothing, adding a present KEY with a new value changes the value in
+  place (the identity of a pod that was relabelled), and deleting an
+  absent entry changes nothing.
+  """
+  shapes = _table_shapes(program)
+  for name, texts in (step.table_add or {}).items():
+    if name not in shapes:
+      continue
+    kind, valued = shapes[name]
+    by_key = {}
+    for t in tables.get(name, []):
+      e = table_entries.parse(kind, valued, t)
+      by_key[table_entries.key_text(kind, e.key)] = t
+    for t in texts:
+      e = table_entries.parse(kind, valued, t)
+      if e is not None:
+        by_key[table_entries.key_text(kind, e.key)] = (
+          table_entries.text(kind, e)
+        )
+    tables[name] = list(by_key.values())
+  for name, texts in (step.table_del or {}).items():
+    if name not in shapes or name not in tables:
+      continue
+    kind, valued = shapes[name]
+    gone = {_del_key(kind, t) for t in texts}
+    keep = []
+    for t in tables[name]:
+      e = table_entries.parse(kind, valued, t)
+      if table_entries.key_text(kind, e.key) not in gone:
+        keep.append(t)
+    tables[name] = keep
+
+
+def _read_tables(program: ast.Program):
+  """(map name, kind, carries a value, canonical name), one per table."""
+  seen: set[int] = set()
+  for ref in analyzer.table_refs(program):
+    if ref.table_id in seen:
+      continue
+    seen.add(ref.table_id)
+    # Base name, not zone-qualified: the BPF oracle emits a single
+    # object, and MapNames() with no zone gives the name that object
+    # declares. It is also the SHARED name a bundle uses, since a
+    # table is bundle-global.
+    yield (emitter.MapNames().table(ref.table_id), ref.kind,
+           ref.value is not None, ref.resolved)
+
+
+def _build_table_map_ops(program: ast.Program, step) -> tuple:
+  """One step's table_add / table_del as map writes for the BPF oracle.
+
+  Returns `(updates, deletes)`: `{map_name: {key: value}}` and
+  `{map_name: [key, ...]}`, applied to the loaded object before the
+  step's packet runs. Names resolve exactly as `_build_table_map_init`
+  resolves them, so a step writes the map the program reads. An add of
+  a present key is a BPF_ANY update, which changes the value in place:
+  the datapath sees the old identity or the new one, never neither.
+  """
+  updates: dict[str, dict[bytes, bytes]] = {}
+  deletes: dict[str, list[bytes]] = {}
+  if not (step.table_add or step.table_del):
+    return updates, deletes
+  for map_name, kind, valued, name in _read_tables(program):
+    for t in (step.table_add or {}).get(name, ()):
+      e = table_entries.parse(kind, valued, t)
+      if e is not None:
+        updates.setdefault(map_name, {})[
+          table_entries.key_bytes(kind, e.key)
+        ] = table_entries.value_bytes(e)
+    for t in (step.table_del or {}).get(name, ()):
+      if _del_key(kind, t) is None:
+        continue
+      e = table_entries.parse(kind, False, table_entries.split(t)[0])
+      deletes.setdefault(map_name, []).append(
+        table_entries.key_bytes(kind, e.key)
+      )
+  return updates, deletes
+
+
 def _build_table_map_init(
   program: ast.Program,
   table_data: dict[str, list[str]],
 ) -> dict[str, dict[bytes, bytes]]:
-  """Translate a .pkt `table_data` block into LPM trie map entries.
+  """Translate a .pkt `table_data` block into map entries.
 
   Walks every table reference in `program`, looks the CANONICAL table
   name up in `table_data`, and produces `{map_name: {key: value}}` for
-  `fwl_tbl_<id>`. Key layouts are the geoip ones, because the emitted
-  map is the geoip map: v4 is `{__u32 prefixlen; __u32 ip;}` with
-  prefixlen host-order and the address network-order (matching the
-  helper's `bpf_htonl`), v6 the same with 16 address bytes.
+  `fwl_tbl_<id>`, in the layouts `fd` writes (`table_entries`).
 
   A table absent from `table_data` gets no entries and therefore no
   map seed — the BPF map stays empty and every lookup misses, which is
@@ -1327,27 +1469,14 @@ def _build_table_map_init(
   if not table_data:
     return {}
   result: dict[str, dict[bytes, bytes]] = {}
-  seen: set[int] = set()
-  for ref in analyzer.table_refs(program):
-    if ref.table_id in seen:
-      continue
-    seen.add(ref.table_id)
-    # Base name, not zone-qualified: the BPF oracle emits a single
-    # object, and MapNames() with no zone gives the name that object
-    # declares. It is also the SHARED name a bundle uses, since a
-    # table is bundle-global.
-    map_name = emitter.MapNames().table(ref.table_id)
+  for map_name, kind, valued, name in _read_tables(program):
     entries: dict[bytes, bytes] = {}
-    want_v4 = ref.family == "ipv4"
-    for cidr in table_data.get(ref.resolved, ()):
-      net = ipaddress.ip_network(cidr, strict=False)
-      if isinstance(net, ipaddress.IPv4Network) != want_v4:
-        continue
-      width = 4 if want_v4 else 16
-      key = struct.pack("<I", net.prefixlen) + int(
-        net.network_address
-      ).to_bytes(width, "big")
-      entries[key] = b"\x01"
+    for t in table_data.get(name, ()):
+      e = table_entries.parse(kind, valued, t)
+      if e is not None:
+        entries[table_entries.key_bytes(kind, e.key)] = (
+          table_entries.value_bytes(e)
+        )
     if entries:
       result[map_name] = entries
   return result

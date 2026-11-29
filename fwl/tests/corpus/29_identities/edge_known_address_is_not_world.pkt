@@ -1,0 +1,30 @@
+name: "an address the ipcache knows is not identity 0"
+# A hit reads its own identity even when the selector holds only world.
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/ipcache.txt"
+  }
+
+  table sel_world {
+    kind = ident
+    max = 16
+    source = "/var/lib/f/tables/sel_world.txt"
+  }
+
+  @xdp(eth0)
+  allow if ident(pkt.src_ip, ipcache) in sel_world
+  default drop
+
+table_data:
+  ipcache: ["10.0.0.0/16=1234"]
+  sel_world: [0]
+
+test_packet:
+  builder: tcp(src_ip="10.0.3.3", dst_port=80)
+
+expected:
+  compiles: true
+  bpf_action: drop

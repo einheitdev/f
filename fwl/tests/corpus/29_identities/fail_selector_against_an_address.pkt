@@ -1,0 +1,19 @@
+name: "an address tested against a selector table is refused"
+# A selector holds identities. `pkt.src_ip in sel` would compare an
+# address with identity numbers; the message says to ask ident() first.
+source_fw: |
+  table sel {
+    kind = ident
+    max = 16
+    source = "/var/lib/f/tables/sel.txt"
+  }
+
+  @xdp(eth0)
+  allow if pkt.src_ip in sel
+  default drop
+
+test_packet:
+  builder: tcp(src_ip="10.0.0.1", dst_port=80)
+
+expected:
+  compiles: false

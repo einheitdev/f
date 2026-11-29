@@ -1,0 +1,17 @@
+name: "a port table tested against an address is refused"
+source_fw: |
+  table web_ports {
+    kind = port
+    max = 16
+    source = "/var/lib/f/tables/web_ports.txt"
+  }
+
+  @xdp(eth0)
+  allow if pkt.src_ip in web_ports
+  default drop
+
+test_packet:
+  builder: tcp(src_ip="10.0.0.1", dst_port=80)
+
+expected:
+  compiles: false

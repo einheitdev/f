@@ -67,7 +67,10 @@ table_alias   : TABLE IDENTIFIER "=" IDENTIFIER
 
 table_attr    : IDENTIFIER "=" table_value
 
-?table_value  : IDENTIFIER | INTEGER | STRING
+// IDENT is admitted beside IDENTIFIER because `kind = ident` and
+// `value = ident` name the identity type with the same word the
+// `ident(...)` read uses, and the basic lexer reserves it everywhere.
+?table_value  : IDENTIFIER | IDENT | INTEGER | STRING
 
 body_item     : rule | default_rule | function_def | chain_decl
 
@@ -208,6 +211,16 @@ comparison    : lvalue comp_op rvalue          -> value_compare
               | CT_STATE_FIELD "in" ct_state_list         -> ct_in
               | ZONE_FIELD comp_op IDENTIFIER             -> zone_compare
               | ZONE_FIELD "in" zone_name_list            -> zone_in
+              | ident_call comp_op rvalue                 -> ident_compare
+              | ident_call "in" set_or_range              -> ident_in
+
+// `ident(<address field>, <table>)` -- the identity a value table
+// holds for the packet's address, read by longest prefix (TABLES.md,
+// RELEASE_GAP_MAP.md IV-A1/IV-A2). A miss reads as identity 0, the
+// reserved "world" identity, never as an absent value. Only an
+// address field is admitted: a table keyed by anything else has no
+// identity to give.
+ident_call    : IDENT "(" (IP_FIELD | IP6_FIELD) "," IDENTIFIER ")"
 
 ct_state_list : "[" CT_STATE_KEYWORD ("," CT_STATE_KEYWORD)* "]"
 
@@ -347,6 +360,9 @@ CHAIN.10         : /chain(?![a-z0-9_])/
 // TABLES.md table declarations. Reserved (negative-lookahead so
 // `tables`, `table_of` still lex as IDENTIFIER).
 TABLE.10         : /table(?![a-z0-9_])/
+// The identity read, `ident(pkt.src_ip, ipcache)`. Reserved, so
+// `identity`, `ident_x` still lex as IDENTIFIER.
+IDENT.10         : /ident(?![a-z0-9_])/
 
 // Phase 5 NAT action keywords. Reserved words (negative-lookahead so
 // `masqueraded`, `snatted` still lex as IDENTIFIER).

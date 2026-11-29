@@ -340,6 +340,11 @@ class TableRef:
   resolved: str = ""
   family: str = ""
   span: Span | None = None
+  # The declaration's `kind` and `value`, stamped with the rest, so the
+  # emitter and both oracles choose a map shape and a key layout from
+  # the reference alone instead of a second lookup that could disagree.
+  kind: str = ""
+  value: str | None = None
 
 
 Operand = Union[
@@ -362,6 +367,13 @@ class Comparison:
   op: str
   operand: Operand
   span: Span
+  # `ident(field, table) <op> operand` (TABLES.md values): when set, the
+  # left-hand side is not `field` itself but the identity `lookup`
+  # holds for it -- the value of the longest prefix covering the
+  # address, or IDENT_MISS when none does. `field` stays the address
+  # field, so every walk that decides which headers a program parses,
+  # and which guards it needs, sees the read it really makes.
+  lookup: "TableRef | None" = None
 
 
 @dataclass(frozen=True)
@@ -722,21 +734,49 @@ class ZoneDecl:
   span: Span
 
 
-# TABLES.md: the kinds a `table` declaration may name. `cidr4` and
-# `cidr6` are LPM tries — the shape geoip() already proves end to end
-# on the rig. Exact-match (`addr4`/`addr6`) and port tables are a
-# different emission strategy (a hash on a scalar, not a prefix trie)
-# and are deliberately not admitted yet: an unimplemented kind that
-# parses is worse than one that does not.
-TABLE_KINDS: tuple[str, ...] = ("cidr4", "cidr6", "ipv4", "ipv6")
+# TABLES.md: the kinds a `table` declaration may name -- the shape of
+# its key. `cidr4` and `cidr6` are LPM tries, the shape geoip() already
+# proves end to end on the rig. `ipv4` and `ipv6` are exact-match hashes
+# on one address: written by rules (`ttl`) or fed from a file
+# (`source`). `ident` is an exact-match hash on a u32 identity, the key
+# of a selector table, and `port` one on a u16 port. Anything else is
+# refused at parse: an unimplemented kind that parses is worse than one
+# that does not.
+TABLE_KINDS: tuple[str, ...] = (
+  "cidr4", "cidr6", "ipv4", "ipv6", "ident", "port",
+)
 
-# kind -> the address family its entries and its LHS field must have.
+# kind -> what its entries and its LHS must be: an address family, or
+# "ident" / "port" for the scalar kinds.
 TABLE_KIND_FAMILY: dict[str, str] = {
   "cidr4": "ipv4",
   "cidr6": "ipv6",
   "ipv4": "ipv4",
   "ipv6": "ipv6",
+  "ident": "ident",
+  "port": "port",
 }
+
+# The kinds keyed by an address: the only ones `ident(...)` can read and
+# the only ones that may carry a `value`.
+TABLE_ADDRESS_KINDS: frozenset[str] = frozenset(
+  {"cidr4", "cidr6", "ipv4", "ipv6"}
+)
+
+# The value types a table may carry (`value = ...`). One, deliberately:
+# a u32 identity, read with `ident(...)`. A table with no `value` is a
+# set and answers only `in`.
+TABLE_VALUE_TYPES: tuple[str, ...] = ("ident",)
+
+# What `ident(...)` reads when no entry covers the address: the reserved
+# identity 0, "world" -- an address the ipcache does not know. A miss is
+# a value and not an absence, so `ident(a, t) == 1234` is false on a
+# miss, `ident(a, t) != 1234` true, and `ident(a, t) in sel` true
+# exactly when `sel` holds 0. No entry may map an address to 0 (fd
+# refuses it): an entry that reads like a miss is a delete spelled
+# differently.
+IDENT_MISS: int = 0
+IDENT_MAX: int = 0xFFFFFFFF
 
 # The prefix kinds are tries and match a range; the exact kinds are
 # hashes and match one address. A rule can only write the exact kinds:
@@ -770,6 +810,14 @@ class TableDecl:
   source: str | None
   span: Span
   ttl_s: int | None = None
+  # True when `fd` may change the contents at runtime through its
+  # control socket (`writable = true`). Only a fed table can be: every
+  # runtime write goes through to `source` first, so the file is still
+  # what a reload, a restart or a reboot reconciles against.
+  writable: bool = False
+  # `value = ident`: every entry carries a u32 identity, read with
+  # `ident(field, table)`. None for a set, which answers only `in`.
+  value: str | None = None
 
 
 @dataclass(frozen=True)

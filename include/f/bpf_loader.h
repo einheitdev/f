@@ -74,6 +74,82 @@ auto QueryIncumbentXdp(int ifindex) -> IncumbentXdp;
 
 // --- v0.4 § 6.2 multi-zone bundle loading ---------------------------
 
+/// The shape of a table's key: its declared `kind`, less the family,
+/// which `TableSpec::v6` carries (TABLES.md).
+enum class TableKeyShape : uint8_t {
+  /// `cidr4`/`cidr6`: an LPM trie, {__u32 prefixlen; address}.
+  kPrefix,
+  /// `ipv4`/`ipv6`: a hash on one address, network order.
+  kAddress,
+  /// `ident`: a hash on a u32 identity, host order. A selector.
+  kIdent,
+  /// `port`: a hash on a u16 port, host order.
+  kPort,
+};
+
+/// The kernel key bytes of one table entry. Order is the map's own.
+using TableKey = std::vector<uint8_t>;
+
+/// One table entry: its key, and for a table declared `value = ident`
+/// the identity it maps to. For a set `value` is meaningless and is 0.
+struct TableRow {
+  TableKey key;
+  uint32_t value = 0;
+};
+
+/// One `table` declaration, as the manifest carries it (TABLES.md).
+///
+/// The bundle ships the DECLARATION and not the data: tables are
+/// disk-authoritative, `source` is a path on this appliance, and the
+/// compiler never opens it. Everything needed to go and read that file
+/// -- and to refuse if what is in it does not fit -- is here.
+struct TableSpec {
+  /// The full name the policy uses. Never shortened; this is what an
+  /// operator types and what every message says.
+  std::string name;
+  /// The small allocated id its kernel map is named for. Exists only
+  /// because BPF_OBJ_NAME_LEN is 16.
+  uint32_t id = 0;
+  /// `fwl_tbl_<id>`. Taken from the manifest, never re-derived here:
+  /// a second implementation of the naming rule in another language
+  /// is how the same defect got in three times.
+  std::string map_name;
+  /// kind = cidr6 or ipv6 rather than cidr4 or ipv4, so keys are 16
+  /// address bytes. Meaningless for the ident and port shapes.
+  bool v6 = false;
+  /// What the key is: a prefix (the default, and every table before
+  /// exact-match keys existed), an address, an identity or a port.
+  TableKeyShape shape = TableKeyShape::kPrefix;
+  /// `value = ident`: every entry maps its key to a u32 identity, the
+  /// map's value is that u32, and the file's lines are `<key> <id>`.
+  /// The datapath reads it with `ident(field, table)`; a miss reads as
+  /// identity 0, so no entry may map to 0.
+  bool valued = false;
+  /// The capacity the map was created with. A feed longer than this
+  /// is refused, never truncated.
+  uint32_t max_entries = 0;
+  /// Path on THIS box to the file of prefixes.
+  std::string source;
+  /// Whether any rule matches against it. A declared-but-unmatched
+  /// table has no map in any object, so there is nothing to fill.
+  bool referenced = true;
+  /// Written by the datapath (`remember ... in <table>`) rather than
+  /// loaded from a file. There is no feed to reconcile against, so
+  /// every rule that makes a fed table safe to adopt across a reload
+  /// stops applying: see MapLifetime.LEARNED in the emitter.
+  bool learned = false;
+  /// Seconds an entry stays live, enforced on READ by the datapath
+  /// against a stored insertion timestamp. Zero for a fed table.
+  uint32_t ttl_s = 0;
+  /// `writable = true`: `fd` may change the contents at runtime through
+  /// its control socket, writing every change through to `source`
+  /// first (f/tables.h). A writable table's file is the daemon's, so it
+  /// may be empty or not exist yet -- an empty selector or an empty ban
+  /// list is a state, not a broken feeder. A table that is not writable
+  /// keeps every refusal ReadTableFeed has.
+  bool writable = false;
+};
+
 /// One loaded zone program within a multi-zone bundle.
 struct ZoneProgramHandle {
   std::string zone;            ///< zone name (the @xdp argument)
@@ -194,6 +270,16 @@ struct ZoneBundleHandles {
   /// what lets a box answer "is the `.fw` on disk the one I am
   /// running" with a fact rather than a hope.
   PolicySource policy_source;
+  /// The bundle's `table` declarations, from the same manifest read,
+  /// and its aliases. What the runtime write path (f/tables.h) checks a
+  /// request against: a write to a table the running bundle does not
+  /// declare is refused by name.
+  std::vector<TableSpec> tables;
+  std::map<std::string, std::string> table_aliases;
+  /// Table map name (`fwl_tbl_<id>`, `fwl_lrn_<hash>`) -> the loaded
+  /// map's fd, owned by whichever object declared it first. A table no
+  /// object declares has no entry.
+  std::map<std::string, int> table_fds;
 };
 
 /// Every interface a loaded bundle is attached to, zone by zone, in
@@ -320,6 +406,12 @@ struct PinReconcileReport {
   /// Pins removed: policy-scoped leftovers, plus (kColdBoot only) any
   /// persistent pin the incoming bundle cannot reuse.
   std::vector<std::string> discarded;
+  /// The subset of `discarded` that backed a fed table and was dropped
+  /// because the map name now belongs to a DIFFERENT table, or because
+  /// the table's shape changed. Each is refilled from its table's file
+  /// before the new programs attach, so this costs a repopulate and
+  /// never data.
+  std::vector<std::string> tables_rekeyed;
   /// Persistent pins carried into the load, definition checked.
   std::vector<std::string> adopted;
   /// Entries dropped from an adopted conntrack map because the
@@ -449,6 +541,48 @@ enum class PinVerdict : uint8_t {
   kDefer,    ///< leave it for the loader to fail on (reload only)
 };
 
+/// Which table each pinned fed-table map held at the last load:
+/// map name (`fwl_tbl_<id>`) -> the table's full name.
+///
+/// Kept in /run, beside the pid file, which is tmpfs exactly as bpffs
+/// is: the record and the pins it describes appear and disappear
+/// together, so a record never describes pins from another boot.
+using TablePinOwners = std::map<std::string, std::string>;
+
+/// Read the record; empty when there is none or it cannot be parsed,
+/// which means "do not know", never "nothing was pinned".
+auto ReadTablePinOwners(const std::string& path) -> TablePinOwners;
+
+/// Record which table each of `specs`' fed-table maps now holds. False
+/// when it could not be written; the next load then knows nothing and
+/// falls back to adopting by shape, which the diff still corrects.
+auto WriteTablePinOwners(const std::string& path,
+                         const std::vector<TableSpec>& specs) -> bool;
+
+/// The fate of a pin that backs a fed table the incoming bundle reads.
+///
+/// Table ids follow declaration order, so a policy edit can hand
+/// `fwl_tbl_0` from one table to another. The load diffs the map to
+/// the new owner's file either way, so the CONTENTS end right -- but
+/// the diff runs before the swap, and for that window the running
+/// program, which still reads `fwl_tbl_0` as the OLD table, would be
+/// matching against the new table's entries. A pin whose recorded
+/// owner differs from the incoming one is therefore discarded, and the
+/// new map starts empty and fills from its file while the old program
+/// keeps the map it holds a reference to.
+///
+/// A shape change (a larger `max`, say) discards too, on reload as well
+/// as on cold boot. For any other persistent map that would lose state;
+/// for a fed table it loses nothing, because every entry -- including
+/// every runtime write -- is in the file, and deferring instead would
+/// make raising a full table's capacity impossible without a restart.
+///
+/// `previous_owner` is null when there is no record (first boot, or an
+/// upgrade from a daemon that kept none): adopt by shape, as before.
+auto DecideTablePinFate(std::string_view incoming_owner,
+                        const std::string* previous_owner,
+                        bool same_shape) -> PinVerdict;
+
 /// The whole cold-boot/reload pin decision, as one pure function.
 ///
 /// `persistent` is the bundle's `persistent_maps`. `declared` is the
@@ -500,10 +634,14 @@ auto DecidePinFate(std::string_view name,
 /// Removing a pin never disturbs a program still using that map: an
 /// attached XDP program holds its own reference, which is what keeps
 /// the datapath filtering while `fd` is dead.
+///
+/// `table_owners` is the record of which table each fed-table pin held
+/// at the last load (see DecideTablePinFate), or null for none.
 auto ReconcilePinnedMaps(std::string_view bundle_dir,
                          std::string_view pin_root,
                          PinPolicy policy,
-                         uint32_t conntrack_timeout_s)
+                         uint32_t conntrack_timeout_s,
+                         const TablePinOwners* table_owners = nullptr)
     -> PinReconcileReport;
 
 /// One LPM-trie entry parsed from a bundle's geoip.json.
@@ -564,42 +702,11 @@ auto FillDevmap(const std::vector<int>& ifindexes, const DevmapWrite& write)
 auto ParseGeoipFile(std::string_view bundle_dir)
     -> std::expected<GeoipTries, Error<BpfError>>;
 
-/// One `table` declaration, as the manifest carries it (TABLES.md).
-///
-/// The bundle ships the DECLARATION and not the data: tables are
-/// disk-authoritative, `source` is a path on this appliance, and the
-/// compiler never opens it. Everything needed to go and read that file
-/// -- and to refuse if what is in it does not fit -- is here.
-struct TableSpec {
-  /// The full name the policy uses. Never shortened; this is what an
-  /// operator types and what every message says.
-  std::string name;
-  /// The small allocated id its kernel map is named for. Exists only
-  /// because BPF_OBJ_NAME_LEN is 16.
-  uint32_t id = 0;
-  /// `fwl_tbl_<id>`. Taken from the manifest, never re-derived here:
-  /// a second implementation of the naming rule in another language
-  /// is how the same defect got in three times.
-  std::string map_name;
-  /// kind = cidr6 rather than cidr4, so keys are 16 address bytes.
-  bool v6 = false;
-  /// The capacity the map was created with. A feed longer than this
-  /// is refused, never truncated.
-  uint32_t max_entries = 0;
-  /// Path on THIS box to the file of prefixes.
-  std::string source;
-  /// Whether any rule matches against it. A declared-but-unmatched
-  /// table has no map in any object, so there is nothing to fill.
-  bool referenced = true;
-  /// Written by the datapath (`remember ... in <table>`) rather than
-  /// loaded from a file. There is no feed to reconcile against, so
-  /// every rule that makes a fed table safe to adopt across a reload
-  /// stops applying: see MapLifetime.LEARNED in the emitter.
-  bool learned = false;
-  /// Seconds an entry stays live, enforced on READ by the datapath
-  /// against a stored insertion timestamp. Zero for a fed table.
-  uint32_t ttl_s = 0;
-};
+/// The kernel's LPM key for one entry: __u32 prefixlen (host order)
+/// followed by the address bytes. One definition, because the loader
+/// and the runtime write path both build this key and two copies of a
+/// byte layout is how the layouts drift.
+auto TrieKeyBytes(const GeoipTrieEntry& e) -> std::vector<uint8_t>;
 
 /// Parse the `tables` block of `<bundle_dir>/manifest.json`.
 ///
@@ -625,12 +732,38 @@ auto ParseTableSpecs(std::string_view bundle_dir)
 auto ReadTableFeed(const TableSpec& spec)
     -> std::expected<std::vector<GeoipTrieEntry>, Error<BpfError>>;
 
+/// Read `spec.source` into entries of the table's kind.
+///
+/// The general form of ReadTableFeed, for every kind: one entry per
+/// line (`<key>`, or `<key> <identity>` for a value table), `#`
+/// comments, blank lines ignored, and the same refusals -- missing,
+/// unreadable, empty (unless writable), malformed, wrong family, more
+/// distinct keys than `max`. A key repeated with two different
+/// identities is refused too: which pod an address belongs to is not
+/// something the loader may pick.
+auto ReadTableRows(const TableSpec& spec)
+    -> std::expected<std::vector<TableRow>, Error<BpfError>>;
+
 /// What one table's reconciliation did.
 struct TableSyncReport {
   uint32_t added = 0;
   uint32_t removed = 0;
   uint32_t unchanged = 0;
+  /// Keys present before and after whose value changed, written in
+  /// place: the datapath reads the old identity or the new one, never
+  /// neither.
+  uint32_t updated = 0;
 };
+
+/// Reconcile the map behind `map_fd` to hold exactly `want`, for any
+/// kind. The same diff as SyncTableTrie -- adds and in-place updates
+/// first, deletes last, never clear-and-refill -- with a value table's
+/// changed identities updated where they stand rather than deleted
+/// and re-added, which would open a window where the address reads as
+/// world.
+auto SyncTableMap(int map_fd, const TableSpec& spec,
+                  const std::vector<TableRow>& want)
+    -> std::expected<TableSyncReport, Error<BpfError>>;
 
 /// Reconcile the LPM trie behind `map_fd` to hold exactly `want`.
 ///

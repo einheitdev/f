@@ -132,6 +132,12 @@ NTP has no verb yet; see the gaps at the bottom of this page.
 | `show conntrack` | Connection-tracking table entries. |
 | `show counters [<name>]` | What each `count <name>` in the loaded policy has counted, per zone, read out of that zone's `fwl_counters_<zone>` map. |
 | `show interfaces` | Interfaces, addresses, counters. |
+| `show tables` | Every `table` the running policy declares: entries against `max`, whether it is writable, whether it has changed since the policy was loaded, its source and its kernel map. |
+| `show table <name>` | One table's entries as the kernel holds them (`table list [<name>]` is the same answer). |
+| `table add <name> <entry>...` | Add entries to a `writable = true` table now, with no recompile or reload. An entry is what the table is keyed by — a prefix, a bare address (one host), an identity, a port — and for a `value = ident` table `<key>=<identity>`; or `@<file>` of them, one per line (`<key> <identity>` in a value table's file). A present key given a new identity is changed in place and reported as `updated`. Identity 0 is refused: it is what an unknown address reads. All or nothing; refused at capacity, never evicting. Written to the table's file first, so it survives a reload, a restart and a reboot. Operator. |
+| `table del <name> <key>...` | Remove entries, named by key (no identity); an entry that is not there is reported, not refused. Operator. |
+| `table replace <name> [<entry>...] [--force]` | Make the table hold exactly this list, by diff, never passing through empty. Refused without `--force` if it would empty the table or remove more than half of it. Operator. |
+| `table reload <name> [--force]` | Re-read a table's `source` and bring the kernel to match, without reloading the policy. Any table with a source. Operator. |
 | `reload firewall` | Recompile the policy and hot-reload it. A policy that does not compile is never loaded. |
 | `show log` | Recent daemon log entries. |
 | `logs [--follow]` | Daemon logs from the journal. |

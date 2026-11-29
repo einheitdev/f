@@ -1,0 +1,19 @@
+name: "an ordered comparison on an identity is refused"
+# Identities are labels, not quantities.
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 16
+    source = "/var/lib/f/tables/ipcache.txt"
+  }
+
+  @xdp(eth0)
+  allow if ident(pkt.src_ip, ipcache) < 1000
+  default drop
+
+test_packet:
+  builder: tcp(src_ip="10.0.0.1", dst_port=80)
+
+expected:
+  compiles: false

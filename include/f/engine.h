@@ -26,6 +26,7 @@
 #include "f/neigh_mgr.h"
 #include "f/route_mgr.h"
 #include "f/protocol.h"
+#include "f/tables.h"
 #include "f/types.h"
 #include "f/watcher.h"
 
@@ -124,6 +125,14 @@ struct Engine {
   // is that the box had no honest report of it.
   NeighMgr neigh;
   EgressMgr egress;
+  /// The running bundle's tables, as the runtime write path sees them.
+  /// Rebuilt by AttachTables wherever `zone_bundle` changes, because
+  /// every map fd in it belongs to that bundle's objects.
+  TableStore tables;
+  /// Where the table pin ownership record is kept (kTablePinsPath for
+  /// the daemon). Empty: keep none, which is what a test engine wants
+  /// so that it never writes into the host's /run.
+  std::string table_pins_path;
 
   // Source file-watcher / hot-reload state (ReloadFromSource reads
   // source_path, compiled_dir, fwl_path from here).
@@ -147,6 +156,12 @@ struct Engine {
 // symlink was planted there.
 inline constexpr const char* kEnginePidPath =
     "/run/f/fd.pid";
+
+// Which table each pinned fed-table map held at the last load. In /run
+// for the same reason as the pid file, and because /run is tmpfs like
+// bpffs: the record is lost exactly when the pins are.
+inline constexpr const char* kTablePinsPath =
+    "/run/f/table-pins.json";
 
 /// Take the single-instance lock: an exclusive flock(2) on `path`,
 /// creating the file and its directory if needed. Returns the open fd,
@@ -254,6 +269,16 @@ auto AttachNeighMgr(Engine& e) -> void;
 /// check is asymmetric.
 auto SetForwardingFromDatapath(Engine& e, std::string_view when)
     -> void;
+
+/// Rebuild the table store from the loaded bundle.
+///
+/// Called from the same two places as the managers above and for the
+/// same reason: every fd the store holds belongs to the objects of the
+/// bundle that was just swapped in, and a store left pointing at the
+/// previous bundle's maps would accept writes into a table nothing
+/// reads -- reporting success while the datapath enforced the old
+/// contents.
+auto AttachTables(Engine& e) -> void;
 
 /// Point EgressMgr at the loaded bundle's egress tracker.
 ///

@@ -1,0 +1,31 @@
+name: "a Tier 2 body: an identity outside the selector falls through"
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/ipcache.txt"
+  }
+
+  table sel {
+    kind = ident
+    max = 16
+    source = "/var/lib/f/tables/sel.txt"
+  }
+
+  @xdp(eth0)
+  def firewall(pkt):
+    if ident(pkt.src_ip, ipcache) in sel:
+      allow
+    drop
+
+table_data:
+  ipcache: ["10.0.0.0/8=9"]
+  sel: [10]
+
+test_packet:
+  builder: tcp(src_ip="10.9.9.9", dst_port=80)
+
+expected:
+  compiles: true
+  bpf_action: drop

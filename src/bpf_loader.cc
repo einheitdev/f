@@ -6,6 +6,7 @@
 /// when available, but this file compiles without bpftool.
 
 #include "f/bpf_loader.h"
+#include "f/tables.h"
 
 #include <arpa/inet.h>
 #include <ifaddrs.h>
@@ -302,21 +303,17 @@ auto ParseGeoipFile(std::string_view bundle_dir)
   return tries;
 }
 
-namespace {
-
-/// The kernel's LPM key for one entry: __u32 prefixlen (host order)
-/// followed by the address bytes. Written once, here, because the
-/// loader now builds this key in three places (geoip populate, table
-/// sync, table diff read-back) and three copies of a byte layout is
-/// how the layouts drift.
+// The kernel's LPM key for one entry: __u32 prefixlen (host order)
+// followed by the address bytes. Written once, here, because the
+// loader builds this key in three places (geoip populate, table sync,
+// table diff read-back) and the runtime write path in a fourth, and
+// four copies of a byte layout is how the layouts drift.
 auto TrieKeyBytes(const GeoipTrieEntry& e) -> std::vector<uint8_t> {
   std::vector<uint8_t> key(e.v6 ? 20 : 8, 0);
   std::memcpy(key.data(), &e.prefixlen, sizeof(e.prefixlen));
   std::memcpy(key.data() + 4, e.addr, e.v6 ? 16 : 4);
   return key;
 }
-
-}  // namespace
 
 auto ParseTableSpecs(std::string_view bundle_dir)
     -> std::expected<std::vector<TableSpec>, Error<BpfError>> {
@@ -367,17 +364,62 @@ auto ParseTableSpecs(std::string_view bundle_dir)
     spec.id = row.value("id", 0u);
     std::string kind = row.value("kind", std::string("cidr4"));
     // cidr4/cidr6 are prefix tries fed from a file. ipv4/ipv6 are
-    // exact hashes the datapath writes. The two differ in map type,
-    // in whether a feed exists, and in whether the contents may be
-    // adopted across a reload, so the kind is not cosmetic.
-    if (kind != "cidr4" && kind != "cidr6" && kind != "ipv4" &&
-        kind != "ipv6") {
+    // exact hashes on an address, either fed or written by the
+    // datapath (a ttl, lifetime "learned"). ident and port are exact
+    // hashes on a u32 identity and a u16 port. They differ in map type,
+    // key layout, in whether a feed exists, and in whether the contents
+    // may be adopted across a reload, so the kind is not cosmetic.
+    static const std::map<std::string, std::pair<TableKeyShape, bool>>
+        kKinds = {
+            {"cidr4", {TableKeyShape::kPrefix, false}},
+            {"cidr6", {TableKeyShape::kPrefix, true}},
+            {"ipv4", {TableKeyShape::kAddress, false}},
+            {"ipv6", {TableKeyShape::kAddress, true}},
+            {"ident", {TableKeyShape::kIdent, false}},
+            {"port", {TableKeyShape::kPort, false}},
+        };
+    auto known = kKinds.find(kind);
+    if (known == kKinds.end()) {
       return MakeError(BpfError::kLoadFailed,
           std::format("manifest table '{}' has unknown kind '{}'",
                       name, kind));
     }
-    spec.v6 = kind == "cidr6" || kind == "ipv6";
-    spec.learned = kind == "ipv4" || kind == "ipv6";
+    spec.shape = known->second.first;
+    spec.v6 = known->second.second;
+    // Which tables the datapath writes is the manifest's to say, in
+    // `lifetime`; a bundle from before fed exact tables existed said it
+    // only through the kind, and every exact table then was learned.
+    if (row.contains("lifetime") && row["lifetime"].is_string()) {
+      spec.learned = row["lifetime"].get<std::string>() == "learned";
+    } else {
+      spec.learned = spec.shape == TableKeyShape::kAddress;
+    }
+    if (spec.learned && spec.shape != TableKeyShape::kAddress) {
+      return MakeError(BpfError::kLoadFailed,
+          std::format("manifest table '{}' is kind = {} and written by "
+                      "rules; only an address can be remembered",
+                      name, kind));
+    }
+    if (row.contains("value") && !row["value"].is_null()) {
+      // The one value type. Anything else is a compiler newer than
+      // this daemon, and guessing at a value layout would write
+      // identities the program reads as something else.
+      if (!row["value"].is_string() ||
+          row["value"].get<std::string>() != "ident") {
+        return MakeError(BpfError::kLoadFailed,
+            std::format("manifest table '{}' has value '{}'; this fd "
+                        "knows only value = ident",
+                        name, row["value"].dump()));
+      }
+      if (spec.shape != TableKeyShape::kPrefix &&
+          spec.shape != TableKeyShape::kAddress) {
+        return MakeError(BpfError::kLoadFailed,
+            std::format("manifest table '{}' is kind = {} with a value; "
+                        "only an address-keyed table carries one",
+                        name, kind));
+      }
+      spec.valued = true;
+    }
     if (!row.contains("max") || !row["max"].is_number_unsigned()) {
       // Capacity is what makes "refuse rather than truncate"
       // enforceable. Guessing one would silently reinstate the
@@ -412,14 +454,26 @@ auto ParseTableSpecs(std::string_view bundle_dir)
                       name));
     }
     spec.source = row["source"].get<std::string>();
+    // Absent on a bundle compiled before runtime writes existed, and
+    // absent means no: a table nobody declared writable is not one.
+    spec.writable = row.contains("writable") &&
+                    row["writable"].is_boolean() &&
+                    row["writable"].get<bool>();
     specs.push_back(spec);
   }
   return specs;
 }
 
-auto ReadTableFeed(const TableSpec& spec)
-    -> std::expected<std::vector<GeoipTrieEntry>, Error<BpfError>> {
+auto ReadTableRows(const TableSpec& spec)
+    -> std::expected<std::vector<TableRow>, Error<BpfError>> {
   std::error_code ec;
+  if (spec.writable && !std::filesystem::exists(spec.source, ec) &&
+      !ec) {
+    // A writable table's file is the daemon's own, written on the
+    // first runtime write. Not existing yet is a table nobody has
+    // written to, which is empty and is not a broken feeder.
+    return std::vector<TableRow>{};
+  }
   if (!std::filesystem::is_regular_file(spec.source, ec) || ec) {
     return MakeError(BpfError::kFeedUnavailable,
         std::format("table '{}': source '{}' is not a readable file. "
@@ -433,10 +487,11 @@ auto ReadTableFeed(const TableSpec& spec)
         std::format("table '{}': cannot open source '{}'",
                     spec.name, spec.source));
   }
-  // Keyed by the raw kernel key bytes so a prefix repeated in the file
-  // counts once -- it is one entry in the trie, and counting it twice
-  // would refuse a feed the map would have held.
-  std::map<std::vector<uint8_t>, GeoipTrieEntry> unique;
+  // Keyed by the canonical kernel key bytes so a key repeated in the
+  // file counts once -- it is one entry in the map, and counting it
+  // twice would refuse a feed the map would have held. The line it
+  // was first seen on is kept so a conflicting repeat can name both.
+  std::map<std::vector<uint8_t>, std::pair<uint32_t, uint32_t>> unique;
   std::string line;
   uint32_t lineno = 0;
   while (std::getline(ff, line)) {
@@ -451,47 +506,39 @@ auto ReadTableFeed(const TableSpec& spec)
     }
     auto end = line.find_last_not_of(" \t\r");
     std::string item = line.substr(begin, end - begin + 1);
-
-    auto slash = item.find('/');
-    if (slash == std::string::npos) {
-      return MakeError(BpfError::kFeedUnavailable,
-          std::format("table '{}': {}:{}: '{}' has no /prefixlen",
-                      spec.name, spec.source, lineno, item));
+    if (spec.shape == TableKeyShape::kPrefix) {
+      // A feed spells its prefixes out. The verbs take a bare address
+      // as a host, but a file line with no length is more often a
+      // feed in the wrong format than a list of hosts.
+      const auto key_end = item.find_first_of(" \t=");
+      if (item.substr(0, key_end).find('/') == std::string::npos) {
+        return MakeError(BpfError::kFeedUnavailable,
+            std::format("table '{}': {}:{}: '{}' has no /prefixlen",
+                        spec.name, spec.source, lineno, item));
+      }
     }
-    std::string addr = item.substr(0, slash);
-    std::string len = item.substr(slash + 1);
-    if (len.empty() ||
-        len.find_first_not_of("0123456789") != std::string::npos) {
+    auto row = ParseTableRow(item, spec);
+    if (!row) {
       return MakeError(BpfError::kFeedUnavailable,
-          std::format("table '{}': {}:{}: '{}' has no prefix length",
-                      spec.name, spec.source, lineno, item));
+          std::format("table '{}': {}:{}: {}", spec.name, spec.source,
+                      lineno, row.error()));
     }
-    GeoipTrieEntry entry;
-    entry.v6 = spec.v6;
-    entry.prefixlen = static_cast<uint32_t>(std::stoul(len));
-    uint32_t max_len = spec.v6 ? 128 : 32;
-    if (entry.prefixlen > max_len) {
+    // Host bits cleared: the trie treats 10.0.0.5/24 and 10.0.0.0/24
+    // as one node, so the diff has to as well, or a reconcile could
+    // "remove" the stale spelling and take the live entry with it.
+    auto [it, fresh] =
+        unique.emplace(row->key, std::make_pair(row->value, lineno));
+    if (!fresh && it->second.first != row->value) {
       return MakeError(BpfError::kFeedUnavailable,
-          std::format("table '{}': {}:{}: prefix length {} is out of "
-                      "range for kind = {}",
-                      spec.name, spec.source, lineno, entry.prefixlen,
-                      spec.v6 ? "cidr6" : "cidr4"));
+          std::format("table '{}': {}:{}: {} is given identity {} here "
+                      "and {} on line {}. Which one an address belongs "
+                      "to is not the loader's to pick",
+                      spec.name, spec.source, lineno,
+                      FormatTableKey(spec, row->key), row->value,
+                      it->second.first, it->second.second));
     }
-    int rc = spec.v6
-        ? inet_pton(AF_INET6, addr.c_str(), entry.addr)
-        : inet_pton(AF_INET, addr.c_str(), entry.addr);
-    if (rc != 1) {
-      // Includes the family mismatch: a v6 address in a cidr4 table
-      // fails inet_pton(AF_INET), which is the same refusal for the
-      // same reason -- the map cannot hold it.
-      return MakeError(BpfError::kFeedUnavailable,
-          std::format("table '{}': {}:{}: '{}' is not a {} address",
-                      spec.name, spec.source, lineno, addr,
-                      spec.v6 ? "cidr6" : "cidr4"));
-    }
-    unique.emplace(TrieKeyBytes(entry), entry);
   }
-  if (unique.empty()) {
+  if (unique.empty() && !spec.writable) {
     return MakeError(BpfError::kFeedUnavailable,
         std::format("table '{}': source '{}' holds no prefixes. An "
                     "empty table never matches, so this reads as a "
@@ -509,66 +556,125 @@ auto ReadTableFeed(const TableSpec& spec)
                     spec.max_entries,
                     unique.size() - spec.max_entries));
   }
-  std::vector<GeoipTrieEntry> out;
+  std::vector<TableRow> out;
   out.reserve(unique.size());
-  for (const auto& [key, entry] : unique) {
-    out.push_back(entry);
+  for (const auto& [key, v] : unique) {
+    out.push_back({key, v.first});
   }
   return out;
+}
+
+auto ReadTableFeed(const TableSpec& spec)
+    -> std::expected<std::vector<GeoipTrieEntry>, Error<BpfError>> {
+  auto rows = ReadTableRows(spec);
+  if (!rows) return std::unexpected(rows.error());
+  std::vector<GeoipTrieEntry> out;
+  out.reserve(rows->size());
+  for (const auto& r : *rows) {
+    GeoipTrieEntry e;
+    e.v6 = spec.v6;
+    std::memcpy(&e.prefixlen, r.key.data(), sizeof(e.prefixlen));
+    std::memcpy(e.addr, r.key.data() + 4, spec.v6 ? 16 : 4);
+    out.push_back(e);
+  }
+  return out;
+}
+
+auto SyncTableMap(int map_fd, const TableSpec& spec,
+                  const std::vector<TableRow>& want)
+    -> std::expected<TableSyncReport, Error<BpfError>> {
+  TableSyncReport report;
+  const size_t key_size = TableKeySize(spec);
+  // A set's value is a presence byte; a value table's a u32 identity.
+  const size_t value_size = spec.valued ? sizeof(uint32_t) : 1;
+
+  std::map<std::vector<uint8_t>, uint32_t> wanted;
+  for (const auto& r : want) {
+    wanted[CanonicalTableKey(spec, r.key)] = spec.valued ? r.value : 0;
+  }
+
+  // What the map holds now. On a fresh map this is empty and the diff
+  // degenerates to "insert everything", which is the cold-boot path.
+  // Keyed by the canonical (host bits cleared) spelling, holding the
+  // bytes the map actually has and the value under them: a key written
+  // by an older loader with host bits set is the same trie node as its
+  // canonical form, and deleting it as "not wanted" would delete that
+  // node.
+  struct Present {
+    std::vector<uint8_t> raw;
+    uint32_t value = 0;
+  };
+  std::map<std::vector<uint8_t>, Present> present;
+  std::vector<uint8_t> key(key_size, 0);
+  std::vector<uint8_t> next(key_size, 0);
+  std::vector<uint8_t> value(value_size, 0);
+  bool have_key = false;
+  while (bpf_map_get_next_key(map_fd, have_key ? key.data() : nullptr,
+                              next.data()) == 0) {
+    Present p{next, 0};
+    if (spec.valued &&
+        bpf_map_lookup_elem(map_fd, next.data(), value.data()) == 0) {
+      std::memcpy(&p.value, value.data(), sizeof(p.value));
+    }
+    present[CanonicalTableKey(spec, next)] = std::move(p);
+    key = next;
+    have_key = true;
+  }
+
+  // Adds and in-place updates first, then deletes. At no instant is the
+  // table missing an entry that both the old contents and the new
+  // contents hold, so a packet arriving mid-sync is matched against a
+  // SUPERSET of the two rather than against a gap. Clear-and-refill
+  // would instead pass through empty, and an empty blocklist forwards
+  // everything. A changed identity is one BPF_ANY update on the key
+  // where it stands: a delete-then-add would let the address read as
+  // world between the two.
+  for (const auto& [k, v] : wanted) {
+    auto it = present.find(k);
+    if (it != present.end() && it->second.value == v) {
+      report.unchanged++;
+      continue;
+    }
+    std::vector<uint8_t> val(value_size, 0);
+    if (spec.valued) {
+      std::memcpy(val.data(), &v, sizeof(v));
+    } else {
+      val[0] = 1;
+    }
+    const auto& target = it != present.end() ? it->second.raw : k;
+    if (bpf_map_update_elem(map_fd, target.data(), val.data(), BPF_ANY) !=
+        0) {
+      int err = errno;
+      return MakeError(BpfError::kMapUpdateFailed,
+          std::format("table insert failed after {} entries: {}",
+                      report.added + report.updated, std::strerror(err)));
+    }
+    if (it != present.end()) {
+      report.updated++;
+    } else {
+      report.added++;
+    }
+  }
+  for (const auto& [canonical, p] : present) {
+    if (wanted.contains(canonical)) {
+      continue;
+    }
+    if (bpf_map_delete_elem(map_fd, p.raw.data()) == 0) {
+      report.removed++;
+    }
+  }
+  return report;
 }
 
 auto SyncTableTrie(int map_fd, bool v6,
                    const std::vector<GeoipTrieEntry>& want)
     -> std::expected<TableSyncReport, Error<BpfError>> {
-  TableSyncReport report;
-  const size_t key_size = v6 ? 20 : 8;
-
-  std::set<std::vector<uint8_t>> wanted;
-  for (const auto& e : want) {
-    wanted.insert(TrieKeyBytes(e));
-  }
-
-  // What the map holds now. On a fresh map this is empty and the diff
-  // degenerates to "insert everything", which is the cold-boot path.
-  std::set<std::vector<uint8_t>> present;
-  std::vector<uint8_t> key(key_size, 0);
-  std::vector<uint8_t> next(key_size, 0);
-  bool have_key = false;
-  while (bpf_map_get_next_key(map_fd, have_key ? key.data() : nullptr,
-                              next.data()) == 0) {
-    present.insert(next);
-    key = next;
-    have_key = true;
-  }
-
-  // Adds first, then deletes. At no instant is the table missing an
-  // entry that both the old contents and the new contents hold, so a
-  // packet arriving mid-sync is matched against a SUPERSET of the two
-  // rather than against a gap. Clear-and-refill would instead pass
-  // through empty, and an empty blocklist forwards everything.
-  uint8_t one = 1;
-  for (const auto& k : wanted) {
-    if (present.contains(k)) {
-      report.unchanged++;
-      continue;
-    }
-    if (bpf_map_update_elem(map_fd, k.data(), &one, BPF_ANY) != 0) {
-      int err = errno;
-      return MakeError(BpfError::kMapUpdateFailed,
-          std::format("table trie insert failed after {} entries: {}",
-                      report.added, std::strerror(err)));
-    }
-    report.added++;
-  }
-  for (const auto& k : present) {
-    if (wanted.contains(k)) {
-      continue;
-    }
-    if (bpf_map_delete_elem(map_fd, k.data()) == 0) {
-      report.removed++;
-    }
-  }
-  return report;
+  TableSpec spec;
+  spec.v6 = v6;
+  std::vector<TableRow> rows;
+  rows.reserve(want.size());
+  for (const auto& e : want) rows.push_back({TrieKeyBytes(e), 0});
+  return SyncTableMap(map_fd, spec, rows);
 }
 
 namespace {
@@ -1035,10 +1141,59 @@ auto SweepAdoptedConntrack(const std::string& path,
 
 }  // namespace
 
+auto ReadTablePinOwners(const std::string& path) -> TablePinOwners {
+  TablePinOwners owners;
+  std::ifstream in(path);
+  if (!in) return owners;
+  try {
+    auto j = nlohmann::json::parse(in);
+    if (!j.is_object()) return {};
+    for (const auto& [map, table] : j.items()) {
+      if (table.is_string()) owners[map] = table.get<std::string>();
+    }
+  } catch (const std::exception&) {
+    return {};
+  }
+  return owners;
+}
+
+auto WriteTablePinOwners(const std::string& path,
+                         const std::vector<TableSpec>& specs) -> bool {
+  nlohmann::json j = nlohmann::json::object();
+  for (const auto& s : specs) {
+    if (s.learned || s.map_name.empty()) continue;
+    j[s.map_name] = s.name;
+  }
+  std::error_code ec;
+  const auto p = std::filesystem::path(path);
+  if (p.has_parent_path()) {
+    std::filesystem::create_directories(p.parent_path(), ec);
+  }
+  const auto tmp = path + ".tmp";
+  {
+    std::ofstream out(tmp, std::ios::trunc);
+    if (!out) return false;
+    out << j.dump() << "\n";
+    if (!out) return false;
+  }
+  std::filesystem::rename(tmp, path, ec);
+  return !ec;
+}
+
+auto DecideTablePinFate(std::string_view incoming_owner,
+                        const std::string* previous_owner,
+                        bool same_shape) -> PinVerdict {
+  if (previous_owner != nullptr && *previous_owner != incoming_owner) {
+    return PinVerdict::kDiscard;
+  }
+  return same_shape ? PinVerdict::kAdopt : PinVerdict::kDiscard;
+}
+
 auto ReconcilePinnedMaps(std::string_view bundle_dir,
                          std::string_view pin_root,
                          PinPolicy policy,
-                         uint32_t conntrack_timeout_s)
+                         uint32_t conntrack_timeout_s,
+                         const TablePinOwners* table_owners)
     -> PinReconcileReport {
   PinReconcileReport report;
   std::string root(pin_root);
@@ -1051,6 +1206,18 @@ auto ReconcilePinnedMaps(std::string_view bundle_dir,
   }
   auto persistent = ReadPersistentMapNames(bundle_dir);
   auto declared = BundlePinnedDeclarations(std::string(bundle_dir), root);
+  // The incoming bundle's fed tables, map name -> table name. A
+  // manifest that cannot be read here yields none, and every table pin
+  // then takes the generic path below, as it always did; the load
+  // proper reports the manifest.
+  std::map<std::string, std::string> incoming_tables;
+  if (auto specs = ParseTableSpecs(bundle_dir)) {
+    for (const auto& spec : *specs) {
+      if (!spec.learned && !spec.map_name.empty()) {
+        incoming_tables[spec.map_name] = spec.name;
+      }
+    }
+  }
 
   for (const auto& entry : it) {
     auto name = entry.path().filename().string();
@@ -1064,7 +1231,33 @@ auto ReconcilePinnedMaps(std::string_view bundle_dir,
     auto found = declared.find(name);
     const PinnedMapShape* want =
         found == declared.end() ? nullptr : &found->second;
-    switch (DecidePinFate(name, persistent, want, *existing, policy)) {
+    auto verdict = DecidePinFate(name, persistent, want, *existing, policy);
+    if (auto t = incoming_tables.find(name);
+        t != incoming_tables.end() && want != nullptr &&
+        verdict != PinVerdict::kDiscard) {
+      const std::string* previous = nullptr;
+      if (table_owners != nullptr) {
+        if (auto o = table_owners->find(name); o != table_owners->end()) {
+          previous = &o->second;
+        }
+      }
+      const bool same = verdict == PinVerdict::kAdopt;
+      verdict = DecideTablePinFate(t->second, previous, same);
+      if (verdict == PinVerdict::kDiscard) {
+        report.tables_rekeyed.push_back(name);
+        if (previous != nullptr && *previous != t->second) {
+          spdlog::info("pin '{}' held table '{}' and now backs '{}'; "
+                       "discarded so the running program never reads "
+                       "one table's entries under the other's name",
+                       name, *previous, t->second);
+        } else {
+          spdlog::info("pin '{}' (table '{}') changed shape; discarded "
+                       "and refilled from the table's file",
+                       name, t->second);
+        }
+      }
+    }
+    switch (verdict) {
       case PinVerdict::kDiscard: {
         std::error_code rm_ec;
         std::filesystem::remove(entry.path(), rm_ec);
@@ -1144,6 +1337,10 @@ auto CloseZoneBundle(ZoneBundleHandles& handles) -> void {
   handles.route_stats_fd = -1;
   handles.neigh_wanted_fd = -1;
   handles.legacy_nat_cfg = false;
+  // The fds were the objects' own and are closed with them above.
+  handles.table_fds.clear();
+  handles.tables.clear();
+  handles.table_aliases.clear();
 }
 
 // See bpf_loader.h for what these two are for.
@@ -1217,7 +1414,12 @@ auto LoadZoneBundle(std::string_view bundle_dir,
   if (!table_specs) {
     return std::unexpected(table_specs.error());
   }
-  std::map<std::string, std::vector<GeoipTrieEntry>> table_entries;
+  std::map<std::string, std::vector<TableRow>> table_entries;
+  // The declaration per map. Not inferred from the first entry: a
+  // writable table may load empty, and an empty vector has no first
+  // entry to ask -- guessing v4 there would scan a v6 trie with an
+  // 8-byte key buffer the kernel writes 20 bytes into.
+  std::map<std::string, TableSpec> table_spec;
   for (const auto& spec : *table_specs) {
     if (!spec.referenced) {
       spdlog::info("table '{}' is declared but no rule matches "
@@ -1234,13 +1436,16 @@ auto LoadZoneBundle(std::string_view bundle_dir,
                    spec.ttl_s);
       continue;
     }
-    auto entries = ReadTableFeed(spec);
+    auto entries = ReadTableRows(spec);
     if (!entries) {
       return std::unexpected(entries.error());
     }
-    spdlog::info("table '{}' ({}): {} prefixes from {}", spec.name,
-                 spec.map_name, entries->size(), spec.source);
+    spdlog::info("table '{}' ({}, kind = {}{}): {} entries from {}{}",
+                 spec.name, spec.map_name, TableKindName(spec),
+                 spec.valued ? ", value = ident" : "", entries->size(),
+                 spec.source, spec.writable ? " (writable)" : "");
     table_entries[spec.map_name] = std::move(*entries);
+    table_spec[spec.map_name] = spec;
   }
   std::set<std::string> table_done;
 
@@ -1414,6 +1619,18 @@ auto LoadZoneBundle(std::string_view bundle_dir,
   // compiled, against which a consumer weighs the digest of what is on
   // disk now.
   handles.policy_source = ParsePolicySource(manifest);
+  // The declarations, parsed once above, travel with the handles so the
+  // runtime write path checks a request against the bundle that is in
+  // the packet path and never re-reads a bundle directory.
+  handles.tables = *table_specs;
+  if (manifest.contains("table_aliases") &&
+      manifest["table_aliases"].is_object()) {
+    for (const auto& [alias, target] : manifest["table_aliases"].items()) {
+      if (target.is_string()) {
+        handles.table_aliases[alias] = target.get<std::string>();
+      }
+    }
+  }
   auto bail = [&](BpfError code, std::string message)
       -> std::unexpected<Error<BpfError>> {
     for (const auto& [idx, old_fd] : flipped) {
@@ -1558,14 +1775,29 @@ auto LoadZoneBundle(std::string_view bundle_dir,
         continue;
       }
       table_done.insert(map_name);
-      auto synced = SyncTableTrie(tfd, !entries.empty() && entries[0].v6,
-                                  entries);
+      auto synced = SyncTableMap(tfd, table_spec[map_name], entries);
       if (!synced) {
         return bail(BpfError::kMapUpdateFailed, synced.error().message);
       }
       spdlog::info(
-          "table trie '{}': {} added, {} removed, {} already present",
-          map_name, synced->added, synced->removed, synced->unchanged);
+          "table map '{}': {} added, {} updated, {} removed, {} already "
+          "present",
+          map_name, synced->added, synced->updated, synced->removed,
+          synced->unchanged);
+    }
+    // Every table map this object declares, fed or learned, so the
+    // write path and `table list` hold the fd the program reads. The
+    // first object to declare a pinned name owns the fd; every other
+    // object resolved the same pin to the same kernel map.
+    for (const auto& spec : *table_specs) {
+      if (spec.map_name.empty() ||
+          handles.table_fds.contains(spec.map_name)) {
+        continue;
+      }
+      int tfd = FindMap(obj, spec.map_name.c_str());
+      if (tfd >= 0) {
+        handles.table_fds[spec.map_name] = tfd;
+      }
     }
 
     // Capture the shared NAT reply-mapping fd; `show nat` reads the

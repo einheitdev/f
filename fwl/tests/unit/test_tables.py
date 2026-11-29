@@ -269,6 +269,7 @@ class TestTheBundleCarriesTheDeclarationNotTheData:
     "  kind = cidr6\n"
     "  max = 100\n"
     '  source = "/var/lib/f/feeds/corp6.txt"\n'
+    "  writable = true\n"
     "}\n"
     "\n"
     "zone wan = [eth0]\n"
@@ -628,6 +629,7 @@ class TestTheDaemonReadsWhatTheCompilerWrites:
       "max": 100000,
       "source": "/var/lib/f/feeds/corp.txt",
       "ttl": None,
+      "writable": False,
       "lifetime": "external",
       "referenced": True,
     },
@@ -638,6 +640,7 @@ class TestTheDaemonReadsWhatTheCompilerWrites:
       "max": 100,
       "source": "/var/lib/f/feeds/corp6.txt",
       "ttl": None,
+      "writable": True,
       "lifetime": "external",
       "referenced": True,
     },
@@ -654,6 +657,7 @@ class TestTheDaemonReadsWhatTheCompilerWrites:
     "  kind = cidr6\n"
     "  max = 100\n"
     '  source = "/var/lib/f/feeds/corp6.txt"\n'
+    "  writable = true\n"
     "}\n"
     "\n"
     "@xdp(eth0)\n"

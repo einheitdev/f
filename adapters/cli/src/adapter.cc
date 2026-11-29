@@ -1935,6 +1935,166 @@ auto RenderDaemonSetting(const Response& response, Renderer& renderer)
 }
 
 /// Where traffic goes.
+/// Milliseconds, to one decimal, from fd's microseconds.
+auto Millis(int64_t us) -> std::string {
+  return std::format("{:.1f} ms", static_cast<double>(us) / 1000.0);
+}
+
+/// `table add|del|replace|reload` -- what fd changed, and where it is
+/// written down.
+///
+/// A refusal never reaches here: fd answers it with `error`, the
+/// transport turns that into an error envelope, and the shell prints it
+/// and exits non-zero. So everything below is a write that happened,
+/// or one that had nothing to do -- and that second case is said, not
+/// left to look like the first.
+auto RenderTableWrite(const Response& resp, Renderer& renderer) -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  const auto added = j.value("added", 0);
+  const auto removed = j.value("removed", 0);
+  // A value table's present key given a new identity: changed in place,
+  // which is neither an add nor a remove.
+  const auto updated = j.value("updated", 0);
+  Table t;
+  AddColumn(t, "FIELD", Align::Left, Priority::High);
+  AddColumn(t, "VALUE", Align::Left, Priority::High);
+  auto row = [&](const std::string& f, const std::string& v,
+                 Semantic sem = Semantic::Default) {
+    AddRow(t, {Cell{f, Semantic::Info}, Cell{v, sem}});
+  };
+  row("table", j.value("table", ""), Semantic::Emphasis);
+  row("op", j.value("op", ""));
+  row("added", std::to_string(added),
+      added > 0 ? Semantic::Good : Semantic::Default);
+  if (updated > 0) {
+    row("updated", std::to_string(updated), Semantic::Warn);
+  }
+  row("removed", std::to_string(removed),
+      removed > 0 ? Semantic::Warn : Semantic::Default);
+  row("unchanged", std::to_string(j.value("unchanged", 0)));
+  if (j.contains("not_present")) {
+    row("not present", std::to_string(j.value("not_present", 0)),
+        Semantic::Dim);
+  }
+  row("entries", std::format("{} of {}", j.value("count", 0),
+                             j.value("max", 0)));
+  if (added + updated + removed > 0 && j.contains("source")) {
+    row("written to", j.value("source", ""));
+  }
+  if (j.contains("elapsed_us")) {
+    std::string took = Millis(j.value("elapsed_us", int64_t{0}));
+    if (j.contains("persist_us")) {
+      took += std::format(" ({} of it the file)",
+                          Millis(j.value("persist_us", int64_t{0})));
+    }
+    row("took", took);
+  }
+  RenderFormatted(t, renderer);
+  auto& out = Prose(renderer);
+  for (const auto& e : j.value("added_entries", json::array())) {
+    out << "  + " << e.get<std::string>() << "\n";
+  }
+  for (const auto& e : j.value("updated_entries", json::array())) {
+    out << "  ~ " << e.get<std::string>() << "\n";
+  }
+  for (const auto& e : j.value("removed_entries", json::array())) {
+    out << "  - " << e.get<std::string>() << "\n";
+  }
+  if (j.value("entries_truncated", false)) {
+    out << "  (only the first entries are listed; the counts are "
+           "complete)\n";
+  }
+  if (added + updated + removed == 0) {
+    out << "nothing to change: the table already held exactly that\n";
+  }
+}
+
+/// `show tables` -- every table the running policy declares -- and
+/// `show table <name>`, one table and its entries.
+auto RenderShowTables(const Response& resp, Renderer& renderer) -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  auto count_of = [](const json& r) {
+    if (!r.value("loaded", false)) return std::string("-");
+    return std::format("{}/{}", r.value("count", 0), r.value("max", 0));
+  };
+  auto source_of = [](const json& r) {
+    if (r.value("lifetime", "") == "learned") {
+      return std::format("written by rules, ttl {}s",
+                         r.value("ttl_s", 0));
+    }
+    return r.value("source", std::string{});
+  };
+  if (j.contains("tables")) {
+    const auto rows = j.value("tables", json::array());
+    Table t;
+    AddColumn(t, "TABLE", Align::Left, Priority::High);
+    AddColumn(t, "KIND", Align::Left, Priority::Medium);
+    AddColumn(t, "ENTRIES", Align::Right, Priority::High);
+    AddColumn(t, "WRITABLE", Align::Left, Priority::High);
+    AddColumn(t, "CHANGED", Align::Left, Priority::High);
+    AddColumn(t, "SOURCE", Align::Left, Priority::Medium);
+    AddColumn(t, "MAP", Align::Left, Priority::Low);
+    for (const auto& r : rows) {
+      std::string name = r.value("name", "");
+      const auto aliases = r.value("aliases", json::array());
+      if (!aliases.empty()) {
+        name += " (= " + JoinStrings(aliases) + ")";
+      }
+      const auto writes = r.value("writes_since_load", 0);
+      AddRow(t, {
+          Cell{name, Semantic::Emphasis},
+          Cell{r.value("kind", "")},
+          Cell{count_of(r)},
+          Cell{r.value("writable", false) ? "yes" : "no",
+               r.value("writable", false) ? Semantic::Good
+                                          : Semantic::Dim},
+          Cell{writes > 0 ? std::format("{} write(s) since load", writes)
+                          : std::string("-"),
+               writes > 0 ? Semantic::Warn : Semantic::Dim},
+          Cell{source_of(r)},
+          Cell{r.value("map", "")},
+      });
+    }
+    RenderFormatted(t, renderer);
+    if (rows.empty()) {
+      Prose(renderer) << "the running policy declares no tables\n";
+    }
+    return;
+  }
+  // One table: its entries are the table; the rest is said around it.
+  Table t;
+  AddColumn(t, "ENTRY", Align::Left, Priority::High);
+  for (const auto& e : j.value("entries", json::array())) {
+    AddRow(t, {Cell{e.get<std::string>()}});
+  }
+  auto& out = Prose(renderer);
+  out << std::format("table {} ({}, {}): {}\n", j.value("name", ""),
+                     j.value("kind", ""),
+                     j.value("writable", false) ? "writable"
+                                                : "not writable",
+                     source_of(j));
+  if (!j.value("loaded", false)) {
+    out << "  no rule in the running policy matches against it, so it "
+           "has no map\n";
+  } else {
+    out << std::format("  {} of {} entries", j.value("count", 0),
+                       j.value("max", 0));
+    const auto writes = j.value("writes_since_load", 0);
+    if (writes > 0) {
+      out << std::format(", changed by {} runtime write(s) since the "
+                         "policy was loaded (last: {})",
+                         writes, j.value("last_op", ""));
+    }
+    out << "\n";
+  }
+  RenderFormatted(t, renderer);
+  if (j.value("truncated", false)) {
+    out << "  (list truncated; the count above is complete)\n";
+  }
+}
+
 auto RenderShowRoutes(const Response& response, Renderer& renderer)
     -> void {
   const auto j = ParseData(response);
@@ -3426,6 +3586,13 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeSetLogLevel(),
         MakeSetAutoreload(),
         MakeSetConntrack(),
+        MakeShowTables(),
+        MakeShowTable(),
+        MakeTableList(),
+        MakeTableAdd(),
+        MakeTableDel(),
+        MakeTableReplace(),
+        MakeTableReload(),
         MakeNoAutoreload(),
         MakeSetHostname(),
         MakeSetTimezone(),
@@ -3541,6 +3708,11 @@ class FwAdapter final : public cli::ProductAdapter {
       RenderShowVersion(response, renderer);
     } else if (wc == "show_routes") {
       RenderShowRoutes(response, renderer);
+    } else if (wc == "table_add" || wc == "table_del" ||
+               wc == "table_replace" || wc == "table_reload") {
+      RenderTableWrite(response, renderer);
+    } else if (wc == "show_tables") {
+      RenderShowTables(response, renderer);
     } else if (wc == "reload_firewall" ||
                wc == "confirm_firewall") {
       RenderPolicyReload(response, renderer);
@@ -4657,6 +4829,110 @@ class FwAdapter final : public cli::ProductAdapter {
     c.help = "Where traffic goes: the static routes and the "
              "per-interface default gateways, which are routes too.";
     c.role = RoleGate::AnyAuthenticated;
+    return c;
+  }
+
+  static auto MakeShowTables() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show tables";
+    c.wire_command = "show_tables";
+    c.help = "Every table the running policy declares: how full it "
+             "is, whether it can be changed at runtime, and whether it "
+             "has been since the policy was loaded -- once it has, the "
+             "policy text alone no longer says what this box enforces.";
+    c.role = RoleGate::AnyAuthenticated;
+    return c;
+  }
+
+  static auto MakeShowTable() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show table";
+    c.wire_command = "show_tables";
+    c.help = "One table's entries, as the kernel holds them.";
+    c.role = RoleGate::AnyAuthenticated;
+    c.args = {{.name = "table",
+               .help = "The table's name (or an alias of it)",
+               .required = true}};
+    return c;
+  }
+
+  static auto MakeTableList() -> CommandSpec {
+    CommandSpec c = MakeShowTables();
+    c.path = "table list";
+    c.args = {{.name = "table",
+               .help = "One table's name, to list its entries",
+               .required = false}};
+    return c;
+  }
+
+  static auto MakeTableAdd() -> CommandSpec {
+    CommandSpec c;
+    c.path = "table add";
+    c.wire_command = "table_add";
+    c.help = "Add entries to a writable table, now, without a "
+             "recompile or a reload: the next packet sees them. Each "
+             "entry is what the table is keyed by -- a prefix or a "
+             "bare address (one host), an identity, a port -- and in a "
+             "table declared `value = ident`, <key>=<identity>; adding "
+             "a present key with a new identity changes it in place. "
+             "@<file> reads a file of them. All or nothing: one bad "
+             "entry, or more than the table has room for, refuses the "
+             "whole command and changes nothing -- a full table never "
+             "makes room by dropping entries. The change is written to "
+             "the table's file first, so it survives a reload, a "
+             "restart and a reboot.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "table", .help = "A table declared `writable = true`",
+         .required = true},
+        {.name = "entry",
+         .help = "e.g. 203.0.113.7 198.51.100.0/24 10.0.1.5=1234 "
+                 "@/tmp/list.txt",
+         .required = true},
+    };
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeTableDel() -> CommandSpec {
+    CommandSpec c = MakeTableAdd();
+    c.path = "table del";
+    c.wire_command = "table_del";
+    c.help = "Remove entries from a writable table, now, named by "
+             "key (no identity). All or nothing; an entry that is not "
+             "there is reported, not refused.";
+    return c;
+  }
+
+  static auto MakeTableReplace() -> CommandSpec {
+    CommandSpec c = MakeTableAdd();
+    c.path = "table replace";
+    c.wire_command = "table_replace";
+    c.help = "Make a writable table hold exactly these entries -- the "
+             "bulk refresh a feeder does. Applied as a diff, new "
+             "entries before old ones leave, so the table is never "
+             "briefly empty. Refused if it would empty the table or "
+             "remove more than half of it, which is what a feeder "
+             "whose query failed sends; add --force when that is what "
+             "you mean.";
+    c.args[1].required = false;
+    c.args[1].help = "The whole new list: prefixes, addresses, "
+                     "@<file>, and --force";
+    return c;
+  }
+
+  static auto MakeTableReload() -> CommandSpec {
+    CommandSpec c;
+    c.path = "table reload";
+    c.wire_command = "table_reload";
+    c.help = "Re-read a table's source file now and bring the kernel "
+             "to match it, without reloading the policy. Any table "
+             "with a `source`, writable or not. The same refusals as "
+             "`table replace`, and the same --force.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {{.name = "table", .help = "A table with a source file",
+               .required = true}};
+    c.variadic = true;
     return c;
   }
 

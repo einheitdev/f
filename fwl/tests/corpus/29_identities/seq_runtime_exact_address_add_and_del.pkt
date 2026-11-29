@@ -1,0 +1,29 @@
+name: "an exact-match address set follows its writes"
+source_fw: |
+  table hosts {
+    kind = ipv4
+    max = 1024
+    source = "/var/lib/f/tables/hosts.txt"
+  }
+
+  @xdp(eth0)
+  drop if pkt.src_ip in hosts
+  default allow
+
+table_data:
+  hosts: ["192.0.2.10"]
+
+sequence:
+  - name: not listed
+    builder: udp(src_ip="192.0.2.11", dst_port=53)
+    expected: { bpf_action: allow }
+  - name: listed
+    table_add:
+      hosts: ["192.0.2.11"]
+    builder: udp(src_ip="192.0.2.11", dst_port=53)
+    expected: { bpf_action: drop }
+  - name: unlisted
+    table_del:
+      hosts: ["192.0.2.11"]
+    builder: udp(src_ip="192.0.2.11", dst_port=53)
+    expected: { bpf_action: allow }

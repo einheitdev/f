@@ -1,0 +1,23 @@
+name: "a fed exact-match address set drops its member"
+# kind = ipv4 with a source is a hash fed from a file. It used to
+# crash the compiler (a learned table's ttl was assumed).
+source_fw: |
+  table hosts {
+    kind = ipv4
+    max = 1024
+    source = "/var/lib/f/tables/hosts.txt"
+  }
+
+  @xdp(eth0)
+  drop if pkt.src_ip in hosts
+  default allow
+
+table_data:
+  hosts: ["192.0.2.10"]
+
+test_packet:
+  builder: udp(src_ip="192.0.2.10", dst_port=53)
+
+expected:
+  compiles: true
+  bpf_action: drop
