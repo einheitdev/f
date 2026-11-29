@@ -1,5 +1,6 @@
 add_library(einheit_adapter_fw STATIC
   src/adapter.cc
+  src/password_prompt.cc
   src/transport.cc
 )
 
@@ -20,6 +21,9 @@ target_link_libraries(einheit_adapter_fw PUBLIC
   # The candidate-key contract shared with f-confd: the CLI names the
   # revision, the daemon applies it.
   libf-confd
+  # `set ui user`: the web UI's accounts are created here, with the
+  # framework's Crow-free half of its auth (hashing + the file).
+  einheit_ui_auth
   nlohmann_json::nlohmann_json
   cppzmq
 )

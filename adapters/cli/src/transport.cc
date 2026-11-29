@@ -2,10 +2,12 @@
 /// @brief Local transport: BPF map reads + raw ZMQ to fd.
 
 #include "adapters/fw/transport.h"
+#include "adapters/fw/password_prompt.h"
 #include "f/version.h"
 #include "f/sysconfig/backup.h"
 
 #include <arpa/inet.h>
+#include <grp.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
@@ -46,6 +48,8 @@
 #include "einheit/cli/confd/edit_lock.h"
 #include "einheit/cli/editor.h"
 #include "einheit/cli/transport/zmq_local.h"
+#include "einheit/ui/auth/password.h"
+#include "einheit/ui/auth/user_store.h"
 #include "f/confd/system_backend.h"
 #include "f/counters.h"
 #include "f/lease/journal.h"
@@ -650,6 +654,15 @@ class FLocalTransport final
       -> std::expected<proto::Response, Error_t> override {
     if (req.command == "show_status") {
       return HandleShowStatus(req);
+    }
+    if (req.command == "ui_user_set") {
+      return HandleUiUserSet(req);
+    }
+    if (req.command == "ui_user_delete") {
+      return HandleUiUserDelete(req);
+    }
+    if (req.command == "show_ui_users") {
+      return HandleShowUiUsers(req);
     }
     if (req.command == "show_interfaces") {
       return HandleShowInterfaces(req);
@@ -3659,6 +3672,162 @@ class FLocalTransport final
     j["note"] = "sessions already open keep the old name in their "
                 "prompt until they reconnect";
     return MakeOk(req.id, j);
+  }
+
+  // -- web UI accounts ------------------------------------------------
+  //
+  // The dashboard has no default login and serves nothing until one
+  // of these exists. The file is the framework's format
+  // (`ui/include/einheit/ui/auth/user_store.h`); einheit-f-ui
+  // re-reads it within a second of a change, so none of these needs a
+  // restart, and a reset password ends that user's open sessions.
+
+  auto UiUsersError(const std::string& id,
+                    const ui::Error<ui::auth::UserStoreError>& e,
+                    bool writing) -> proto::Response {
+    const bool denied = e.message.find("ermission denied") !=
+                        std::string::npos;
+    if (denied) {
+      return MakeErr(id, "permission_denied", e.message,
+                     writing ? "the account file is root's: run this as "
+                               "root (sudo einheit-f ...)"
+                             : "the account file is readable by root and "
+                               "the UI's group only");
+    }
+    if (e.code == ui::auth::UserStoreError::Malformed) {
+      return MakeErr(id, "ui_users_malformed", e.message,
+                     "the UI refuses every login while this is so; fix "
+                     "or remove the line, then retry");
+    }
+    return MakeErr(id, writing ? "write_failed" : "read_failed",
+                   e.message);
+  }
+
+  auto LoadUiUsers(const std::string& id)
+      -> std::expected<std::vector<ui::auth::UserRecord>, proto::Response> {
+    auto users = ui::auth::LoadUsersFile(cfg_.ui_users_path);
+    if (users) return std::move(*users);
+    if (users.error().code == ui::auth::UserStoreError::NotFound) {
+      return std::vector<ui::auth::UserRecord>{};
+    }
+    return std::unexpected(UiUsersError(id, users.error(), false));
+  }
+
+  auto SaveUiUsers(const std::string& id,
+                   const std::vector<ui::auth::UserRecord>& users,
+                   json* out) -> std::optional<proto::Response> {
+    ui::auth::WriteOptions opts;
+    if (::geteuid() == 0 && !cfg_.ui_users_group.empty()) {
+      std::vector<char> buf(4096);
+      struct group grp{};
+      struct group* found = nullptr;
+      if (::getgrnam_r(cfg_.ui_users_group.c_str(), &grp, buf.data(),
+                       buf.size(), &found) == 0 &&
+          found != nullptr) {
+        opts.group = found->gr_gid;
+      } else {
+        (*out)["warning"] = std::format(
+            "there is no group '{}', so einheit-f-ui cannot read {} "
+            "until it is given to the group the UI runs as",
+            cfg_.ui_users_group, cfg_.ui_users_path);
+      }
+    }
+    if (auto w = ui::auth::WriteUsersFile(cfg_.ui_users_path, users, opts);
+        !w) {
+      return UiUsersError(id, w.error(), true);
+    }
+    return std::nullopt;
+  }
+
+  auto HandleUiUserSet(const proto::Request& req) -> proto::Response {
+    // `set ui user <name> role <role>`, or without the word `role`.
+    std::vector<std::string> a = req.args;
+    if (a.size() == 3 && a[1] == "role") a.erase(a.begin() + 1);
+    if (a.size() != 2) {
+      return MakeErr(req.id, "missing_args",
+                     "Usage: set ui user <name> role "
+                     "<admin|operator|viewer>");
+    }
+    const auto& name = a[0];
+    if (!ui::auth::ValidUserName(name)) {
+      return MakeErr(req.id, "bad_argument",
+                     std::format("'{}' is not a usable name", name),
+                     "1-32 of a-z 0-9 _ . -, starting with a letter or _");
+    }
+    const auto role = ui::auth::ParseRoleName(a[1]);
+    if (!role) {
+      return MakeErr(req.id, "bad_argument",
+                     std::format("'{}' is not a role", a[1]),
+                     "admin, operator or viewer: the CLI's three roles");
+    }
+    // Read the file before asking for a password, so a file this
+    // cannot write is reported before anyone types one.
+    auto users = LoadUiUsers(req.id);
+    if (!users) return users.error();
+
+    auto pw = cfg_.read_password ? cfg_.read_password(name)
+                                 : ReadNewPassword(name);
+    if (!pw) {
+      return MakeErr(req.id, "no_password", pw.error(),
+                     "the password is asked for, never given as an "
+                     "argument; pipe it on stdin from a script");
+    }
+    auto hash = ui::auth::HashPassword(*pw, cfg_.ui_hash_cost);
+    ui::auth::Wipe(*pw);
+    if (!hash) {
+      return MakeErr(req.id, "bad_password", hash.error().message);
+    }
+    const bool existed = ui::auth::UpsertUser(
+        *users, {.name = name, .role = *role, .hash = std::move(*hash)});
+
+    json j = {
+        {"user", name},
+        {"role", std::string(ui::auth::RoleName(*role))},
+        {"action", existed ? "reset" : "created"},
+        {"file", cfg_.ui_users_path},
+    };
+    if (auto err = SaveUiUsers(req.id, *users, &j)) return *err;
+    if (existed) {
+      j["note"] = "sessions this account already had open end at their "
+                  "next request";
+    }
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleUiUserDelete(const proto::Request& req) -> proto::Response {
+    if (req.args.size() != 1) {
+      return MakeErr(req.id, "missing_args", "Usage: no ui user <name>");
+    }
+    auto users = LoadUiUsers(req.id);
+    if (!users) return users.error();
+    if (!ui::auth::RemoveUser(*users, req.args[0])) {
+      return MakeErr(req.id, "not_found",
+                     std::format("there is no UI account '{}'",
+                                 req.args[0]),
+                     "show ui users");
+    }
+    json j = {
+        {"user", req.args[0]},
+        {"action", "removed"},
+        {"file", cfg_.ui_users_path},
+    };
+    if (auto err = SaveUiUsers(req.id, *users, &j)) return *err;
+    j["note"] = users->empty()
+                    ? "that was the last account: the UI now serves only "
+                      "the page saying how to create one"
+                    : "its open sessions end at their next request";
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleShowUiUsers(const proto::Request& req) -> proto::Response {
+    auto users = LoadUiUsers(req.id);
+    if (!users) return users.error();
+    json list = json::array();
+    for (const auto& u : *users) {
+      list.push_back({{"user", u.name},
+                      {"role", std::string(ui::auth::RoleName(u.role))}});
+    }
+    return MakeOk(req.id, {{"users", list}, {"file", cfg_.ui_users_path}});
   }
 
   auto HandleHostnameClear(const proto::Request& req)

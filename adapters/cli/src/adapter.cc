@@ -1476,6 +1476,41 @@ auto RenderReservation(const Response& resp, Renderer& renderer)
   }
 }
 
+auto RenderUiUsers(const Response& resp, Renderer& renderer) -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  if (j.contains("users")) {
+    if (j["users"].empty()) {
+      RenderNote("UI ACCOUNTS",
+                 "none: the web UI serves nothing until `set ui user "
+                 "<name> role admin` creates one",
+                 "", Semantic::Warn, renderer);
+      return;
+    }
+    Table t;
+    AddColumn(t, "USER");
+    AddColumn(t, "ROLE");
+    for (const auto& u : j["users"]) {
+      AddRow(t, {Cell{u.value("user", "")}, Cell{u.value("role", "")}});
+    }
+    RenderFormatted(t, renderer);
+    return;
+  }
+  const auto action = j.value("action", std::string("done"));
+  auto headline = std::format("{} {}", j.value("user", ""), action);
+  if (j.contains("role")) {
+    headline += std::format(" ({})", j["role"].get<std::string>());
+  }
+  std::string detail = j.value("note", std::string());
+  if (j.contains("warning")) {
+    detail += (detail.empty() ? "" : "\n") +
+              std::string("warning: ") + j["warning"].get<std::string>();
+  }
+  RenderNote("UI ACCOUNT", headline, detail,
+             j.contains("warning") ? Semantic::Warn : Semantic::Good,
+             renderer);
+}
+
 auto RenderSimpleOk(const Response& resp,
                     Renderer& renderer) -> void {
   auto j = ParseData(resp);
@@ -3284,6 +3319,9 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeShowDevice(),
         MakeSetReservation(),
         MakeNoReservation(),
+        MakeSetUiUser(),
+        MakeNoUiUser(),
+        MakeShowUiUsers(),
         Show("system", "show_system",
              "Interfaces, zones and where services will answer"),
         Show("services", "show_services",
@@ -3394,6 +3432,9 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "set_reservation" ||
                wc == "no_reservation") {
       RenderReservation(response, renderer);
+    } else if (wc == "ui_user_set" || wc == "ui_user_delete" ||
+               wc == "show_ui_users") {
+      RenderUiUsers(response, renderer);
     } else if (wc == "show_log") {
       RenderShowLog(response, renderer);
     } else if (wc == "show_system") {
@@ -3665,6 +3706,50 @@ class FwAdapter final : public cli::ProductAdapter {
         .help = "MAC address, IP address or hostname",
         .required = true,
     }};
+    return c;
+  }
+
+  // The web UI's accounts. Admin only: an account is a way into the
+  // box, and the file is root's to write anyway.
+  static auto MakeSetUiUser() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set ui user";
+    c.wire_command = "ui_user_set";
+    c.help = "Create a web UI account, or reset its password and role. "
+             "The password is asked for (twice, unechoed), or read from "
+             "stdin when that is not a terminal. The UI has no default "
+             "account and serves nothing until one exists.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {
+        {.name = "name", .help = "Login name, e.g. alice",
+         .required = true},
+        {.name = "role",
+         .help = "role admin|operator|viewer: the CLI's roles. viewer "
+                 "sees the read-only pages",
+         .required = true},
+    };
+    // `role` may be written before the role, so a third word is fine.
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeNoUiUser() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no ui user";
+    c.wire_command = "ui_user_delete";
+    c.help = "Remove a web UI account. Its open sessions end at their "
+             "next request.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{.name = "name", .help = "Login name", .required = true}};
+    return c;
+  }
+
+  static auto MakeShowUiUsers() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show ui users";
+    c.wire_command = "show_ui_users";
+    c.help = "The web UI's accounts and their roles";
+    c.role = RoleGate::AdminOnly;
     return c;
   }
 
