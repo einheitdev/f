@@ -17,8 +17,10 @@ from pathlib import Path
 from typing import Any
 
 from . import (
-  analyzer, ast, bpf_runner, emitter, interpreter, log_abi, parser, pkt
+  analyzer, ast, bpf_runner, emitter, interpreter, log_abi, netns_oracle,
+  parser, pkt,
 )
+from . import topology as topo
 from .errors import FwlException
 
 
@@ -143,13 +145,27 @@ def _interpreter_oracle(
     nat=_build_nat_state(case),
     table_data=(case.table_data or None),
   )
-  if result.action != expected:
+  action, output_packet = result.action, result.output_packet
+  if case.topology is not None:
+    fwd = _interpreter_forward(program, case, result)
+    if fwd is not None:
+      action = fwd.action
+      diff = _check_forwarding(case, fwd.egress, fwd.stats, "interpreter")
+      if diff:
+        return OracleResult("interpreter", "fail", diff)
+    # With a topology the frame's header is part of the claim, rewritten
+    # or not, so there is always an output to compare against.
+    output_packet = {
+      **_input_header(case), **(result.output_packet or {}),
+      **(fwd.rewrite if fwd is not None else {}),
+    }
+  if action != expected:
     return OracleResult(
       "interpreter", "fail",
-      f"expected {expected.value}, got {result.action.value}",
+      f"expected {expected.value}, got {action.value}",
     )
   op_diff = _check_output_packet(
-    case.expected.get("output_packet"), result.output_packet, "interpreter"
+    case.expected.get("output_packet"), output_packet, "interpreter"
   )
   if op_diff:
     return OracleResult("interpreter", "fail", op_diff)
@@ -172,6 +188,75 @@ def _interpreter_oracle(
   if log_diff:
     return OracleResult("interpreter", "fail", log_diff)
   return OracleResult("interpreter", "pass", "")
+
+
+def _mac_str(raw: bytes) -> str:
+  """Six bytes as a lower-case colon-separated MAC."""
+  return ":".join(f"{b:02x}" for b in raw)
+
+
+def _input_header(case: pkt.PktCase) -> dict[str, Any]:
+  """The test frame's own header fields, as a .pkt names them.
+
+  What a frame forwarded unchanged carries out, so a bridged case can
+  assert its MACs were left alone. A NAT rewrite or a route overrides
+  these where it changed them.
+  """
+  raw = case.packet.raw
+  out: dict[str, Any] = {"eth_dst": _mac_str(raw[0:6]),
+                         "eth_src": _mac_str(raw[6:12])}
+  for key in ("ttl", "src_ip", "dst_ip", "src_port", "dst_port"):
+    if key in case.packet.fields:
+      out[key] = case.packet.fields[key]
+  return out
+
+
+def _devmap_members(
+  program: ast.Program, net: topo.Topology,
+) -> dict[str, tuple[list[str], int]]:
+  """zone -> (the interfaces `fd` would put in its devmap, declared count)."""
+  return {
+    z.name: (topo.zone_members(net, z.interfaces), len(z.interfaces))
+    for z in program.zones
+  }
+
+
+def _interpreter_forward(
+  program: ast.Program, case: pkt.PktCase, result: interpreter.EvalResult,
+) -> interpreter.RouteOutcome | None:
+  """Forward a redirected frame through the case's topology, or None.
+
+  None when the program did not redirect: nothing is forwarded, and
+  the verdict stands as evaluated.
+  """
+  if result.action != interpreter.XdpAction.REDIRECT:
+    return None
+  members, declared = _devmap_members(program, case.topology)[
+    result.redirect_zone
+  ]
+  return interpreter.forward_redirect(
+    {**case.packet.fields, **(result.output_packet or {})},
+    case.topology, members, declared,
+  )
+
+
+def _check_forwarding(
+  case: pkt.PktCase, egress, stats: dict[str, int], oracle: str,
+) -> str | None:
+  """Compare egress interfaces and route-stat deltas to the .pkt.
+
+  `egress` compares as a set: a flood has no order. `route_stats` is
+  the complete set of slots that moved, so a case that names
+  {routed: 1} fails on a run that also counted off_zone.
+  """
+  want = case.expected.get("egress")
+  if want is not None and sorted(egress) != sorted(want):
+    return f"egress: expected {sorted(want)}, got {sorted(egress)} ({oracle})"
+  want_stats = case.expected.get("route_stats")
+  if want_stats is not None and dict(stats) != dict(want_stats):
+    return (f"route_stats: expected {dict(want_stats)}, got "
+            f"{dict(stats)} ({oracle})")
+  return None
 
 
 def _bpf_oracle(
@@ -225,9 +310,21 @@ def _bpf_oracle(
   )
 
   try:
-    result = bpf_runner.run_full(
-      c_source, case.packet.raw, map_init, n_slots, has_log
-    )
+    if case.topology is not None:
+      # The program runs inside the case's network, and the egress is
+      # what the kernel transmitted (`netns_oracle`).
+      result = netns_oracle.run(
+        c_source, case.packet.raw, map_init, n_slots, case.topology, {
+          f"fwl_devmap_{zone}": members
+          for zone, (members, _) in
+          _devmap_members(program, case.topology).items()
+          if f"fwl_devmap_{zone} SEC" in c_source
+        },
+      )
+    else:
+      result = bpf_runner.run_full(
+        c_source, case.packet.raw, map_init, n_slots, has_log
+      )
   except bpf_runner.BpfUnavailable as exc:
     try:
       bpf_runner.check_compiles(c_source)
@@ -246,6 +343,8 @@ def _bpf_oracle(
     return OracleResult(
       "bpf", "fail", f"clang failed:\n{stderr}"
     )
+  except netns_oracle.NetnsError as exc:
+    return OracleResult("bpf", "fail", str(exc))
   except RuntimeError as exc:
     # BPF_PROG_TEST_RUN of a `redirect to <zone>` program with an
     # unpopulated devmap aborts the redirect (retval XDP_ABORTED): the
@@ -268,6 +367,10 @@ def _bpf_oracle(
       "bpf", "fail",
       f"expected {expected.value}, got {result.action.value}",
     )
+  if case.topology is not None:
+    diff = _check_forwarding(case, result.egress, result.route_stats, "bpf")
+    if diff:
+      return OracleResult("bpf", "fail", diff)
 
   want_op = case.expected.get("output_packet")
   if want_op is not None:
@@ -853,16 +956,21 @@ def _l3_offset(raw: bytes) -> int | None:
 
 def _decode_output_packet(raw: bytes) -> dict[str, Any]:
   """Decode an output frame's NAT-relevant fields (IPv4, plain or one
-  802.1Q tag). Returns {src_ip, dst_ip, src_port, dst_port}, plus the
-  inner_* tuple when the frame is an ICMP error carrying an embedded
-  datagram — a case whose whole point is that the translation happens
-  in two headers, so a decoder that only reads the outer one could not
-  tell a correct rewrite from half of one."""
+  802.1Q tag). Returns {eth_dst, eth_src, ttl, src_ip, dst_ip, src_port,
+  dst_port}, plus the inner_* tuple when the frame is an ICMP error
+  carrying an embedded datagram — a case whose whole point is that the
+  translation happens in two headers, so a decoder that only reads the
+  outer one could not tell a correct rewrite from half of one."""
   out: dict[str, Any] = {}
+  if len(raw) >= 12:
+    # v0.4 § 6.3: a routed frame is re-addressed to its next hop.
+    out["eth_dst"] = ":".join(f"{b:02x}" for b in raw[0:6])
+    out["eth_src"] = ":".join(f"{b:02x}" for b in raw[6:12])
   off = _l3_offset(raw)
   if off is None:
     return out
   ihl = (raw[off] & 0x0F) * 4
+  out["ttl"] = raw[off + 8]
   out["src_ip"] = ".".join(str(b) for b in raw[off + 12:off + 16])
   out["dst_ip"] = ".".join(str(b) for b in raw[off + 16:off + 20])
   l4 = off + ihl

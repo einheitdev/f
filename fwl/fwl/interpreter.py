@@ -15,6 +15,7 @@ from enum import Enum
 from typing import Any
 
 from . import ast
+from . import topology as topo
 
 
 class XdpAction(Enum):
@@ -2260,4 +2261,153 @@ def _proto_in_set(proto_value: int, operand: ast.Operand) -> bool:
     return False
   raise TypeError(
     f"unexpected operand for proto in: {type(operand).__name__}"
+  )
+
+
+# --- v0.4 § 6.3 forwarding model -------------------------------------
+#
+# What happens to a frame AFTER the policy said `redirect to <zone>`:
+# which of the zone's interfaces it leaves through, and with which
+# Ethernet header. Modelled from the spec's table (§ 6.3 "f routes"),
+# with a FIB of its own over the case's `topology:` — never from the
+# emitted C, and never by asking the kernel.
+
+
+@dataclass
+class RouteOutcome:
+  """Where a redirected frame goes, and what it looks like when it does.
+
+  `action` replaces the program's XDP_REDIRECT when the route lookup
+  overrides it (XDP_DROP for an unroutable destination, XDP_PASS for an
+  unresolved neighbour or an expiring TTL). `egress` names every
+  interface the frame is transmitted on — one for a route, possibly
+  several for a frame bridged into a zone of several interfaces, none
+  when it is not transmitted at all. `rewrite` holds the header fields
+  a route changed (eth_src, eth_dst, ttl); empty when the frame leaves
+  as it arrived. `stats` are the `fwl_route_stats` slots the forward
+  incremented, by name.
+  """
+  action: XdpAction
+  egress: tuple[str, ...] = ()
+  rewrite: dict[str, Any] = field(default_factory=dict)
+  stats: dict[str, int] = field(default_factory=dict)
+
+
+# The kernel route types `bpf_fib_lookup` reports as droppable.
+_FIB_DROP_KINDS = frozenset({"blackhole", "unreachable", "prohibit"})
+
+
+def _fib_lookup(
+  net: topo.Topology, dst: ipaddress.IPv4Address,
+) -> tuple[str, str | None, ipaddress.IPv4Address | None]:
+  """Longest-prefix match over the connected and declared routes.
+
+  Returns (result, egress interface, next hop) where result is
+  "success", "no_neigh", one of `_FIB_DROP_KINDS`, or "not_fwded"
+  (no route, or a destination the box itself owns). The next hop is the
+  gateway of a `via` route and the destination itself when it is on a
+  connected network — the distinction the kernel reports in
+  `fib.ipv4_dst`.
+  """
+  if not net.forwarding:
+    return "not_fwded", None, None
+  best: tuple[int, str, Any] | None = None
+  for i in net.interfaces:
+    if i.addr is None:
+      continue
+    if dst == i.addr.ip or dst == i.addr.network.broadcast_address:
+      # A local or broadcast route: the kernel does not forward it.
+      return "not_fwded", None, None
+    if dst in i.addr.network:
+      plen = i.addr.network.prefixlen
+      if best is None or plen > best[0]:
+        best = (plen, "connected", i)
+  for r in net.routes:
+    if dst in r.dst and (best is None or r.dst.prefixlen > best[0]):
+      best = (r.dst.prefixlen, "route", r)
+  if best is None:
+    return "not_fwded", None, None
+  _, how, what = best
+  if how == "connected":
+    egress, hop = what.name, dst
+  elif what.kind in _FIB_DROP_KINDS:
+    return what.kind, None, None
+  else:
+    hop = what.via
+    egress = next(
+      i.name for i in net.interfaces
+      if i.addr is not None and hop in i.addr.network
+    )
+  for nb in net.neighbours:
+    if nb.iface == egress and nb.ip == hop:
+      return "success", egress, hop
+  return "no_neigh", egress, hop
+
+
+def forward_redirect(
+  packet: dict[str, Any],
+  net: topo.Topology,
+  members: list[str],
+  declared: int,
+) -> RouteOutcome:
+  """Forward a frame the policy redirected into a zone (v0.4 § 6.3).
+
+  `packet` is the frame as the policy left it (post-NAT addresses).
+  `members` are the zone's interfaces this box has, in declared order
+  (`topology.zone_members`) — the daemon's devmap. `declared` is how
+  many interfaces the zone declares.
+
+  A routed frame leaves through the ONE interface the FIB chose, which
+  must be a member: the MACs written are that segment's. A bridged
+  frame leaves with the header it arrived with — through the zone's
+  only interface, or, for a zone declaring several, through every
+  member but the one it arrived on (§ 6.3, "Bridged into a zone of
+  several interfaces").
+  """
+  stats: dict[str, int] = {}
+
+  def bump(name: str) -> None:
+    stats[name] = stats.get(name, 0) + 1
+
+  def bridged() -> RouteOutcome:
+    bump("bridged")
+    if declared > 1:
+      out = tuple(m for m in members if m != net.ingress)
+    else:
+      out = tuple(members[:1])
+    return RouteOutcome(XdpAction.REDIRECT, egress=out, stats=stats)
+
+  # Nothing known about the zone, or not an untagged IPv4 frame with a
+  # readable header: v0.4 routes neither.
+  if not members or "dst_ip" not in packet or "vlan_id" in packet:
+    return bridged()
+  result, egress, hop = _fib_lookup(
+    net, ipaddress.IPv4Address(packet["dst_ip"])
+  )
+  if result in _FIB_DROP_KINDS:
+    bump("no_route")
+    return RouteOutcome(XdpAction.DROP, stats=stats)
+  if result == "no_neigh":
+    bump("no_neigh")
+    return RouteOutcome(XdpAction.PASS, stats=stats)
+  if result != "success":
+    return bridged()
+  if egress not in members:
+    bump("off_zone")
+    return bridged()
+  ttl = int(packet.get("ttl", 64))
+  if ttl <= 1:
+    bump("ttl")
+    return RouteOutcome(XdpAction.PASS, stats=stats)
+  bump("routed")
+  neighbour = next(
+    nb for nb in net.neighbours if nb.iface == egress and nb.ip == hop
+  )
+  return RouteOutcome(
+    XdpAction.REDIRECT, egress=(egress,), stats=stats,
+    rewrite={
+      "eth_dst": neighbour.mac,
+      "eth_src": net.interface(egress).mac,
+      "ttl": ttl - 1,
+    },
   )

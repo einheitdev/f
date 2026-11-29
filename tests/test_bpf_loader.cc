@@ -15,12 +15,15 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <system_error>
+#include <utility>
+#include <vector>
 
 #include "f/bpf_loader.h"
 
@@ -1772,6 +1775,55 @@ TEST(IncumbentXdpTest, AnAbsentInterfaceHasNoIncumbent) {
   const IncumbentXdp inc = QueryIncumbentXdp(0x7ffffff0);
   EXPECT_EQ(inc.id, 0u);
   EXPECT_TRUE(inc.name.empty());
+}
+
+TEST(FillDevmapTest, WritesEverySlotDenseFromZero) {
+  // The datapath matches a route's egress ifindex against every slot a
+  // zone declares and treats an empty slot 0 as "nothing known about
+  // this zone". Until that match existed it read slot 0 alone, so the
+  // second interface of a zone was written here and never read.
+  std::vector<std::pair<uint32_t, uint32_t>> writes;
+  auto failed = FillDevmap({7, 3, 12}, [&](uint32_t slot, uint32_t ifindex) {
+    writes.emplace_back(slot, ifindex);
+    return 0;
+  });
+  EXPECT_FALSE(failed.has_value());
+  EXPECT_EQ(writes, (std::vector<std::pair<uint32_t, uint32_t>>{
+                        {0, 7}, {1, 3}, {2, 12}}));
+}
+
+TEST(FillDevmapTest, AnEmptyZoneWritesNothing) {
+  int calls = 0;
+  auto failed = FillDevmap({}, [&](uint32_t, uint32_t) {
+    ++calls;
+    return 0;
+  });
+  EXPECT_FALSE(failed.has_value());
+  EXPECT_EQ(calls, 0);
+}
+
+TEST(FillDevmapTest, TheFirstFailedWriteIsReportedAndStopsTheFill) {
+  // The return code used to be ignored, so a slot that did not take was
+  // an interface no routed frame could leave through, with the load
+  // reporting success. It is now the caller's reason to refuse.
+  std::vector<uint32_t> slots;
+  auto failed = FillDevmap({7, 3, 12}, [&](uint32_t slot, uint32_t) {
+    slots.push_back(slot);
+    return slot == 1 ? -E2BIG : 0;
+  });
+  ASSERT_TRUE(failed.has_value());
+  EXPECT_EQ(failed->slot, 1u);
+  EXPECT_EQ(failed->ifindex, 3);
+  EXPECT_EQ(failed->error, E2BIG);
+  EXPECT_EQ(slots, (std::vector<uint32_t>{0, 1}));
+}
+
+TEST(FillDevmapTest, APositiveReturnIsStillAFailure) {
+  // libbpf returns -errno; a raw syscall wrapper returns -1 and sets
+  // errno. Neither is success, and the error is reported positive.
+  auto failed = FillDevmap({5}, [](uint32_t, uint32_t) { return 1; });
+  ASSERT_TRUE(failed.has_value());
+  EXPECT_EQ(failed->error, 1);
 }
 }  // namespace
 }  // namespace f

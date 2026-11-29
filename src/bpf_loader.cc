@@ -210,6 +210,17 @@ auto ResolveZoneIfindexes(const std::vector<std::string>& ifaces)
 
 }  // namespace
 
+auto FillDevmap(const std::vector<int>& ifindexes, const DevmapWrite& write)
+    -> std::optional<DevmapWriteFailure> {
+  for (uint32_t slot = 0; slot < ifindexes.size(); ++slot) {
+    int rc = write(slot, static_cast<uint32_t>(ifindexes[slot]));
+    if (rc != 0) {
+      return DevmapWriteFailure{slot, ifindexes[slot], rc < 0 ? -rc : rc};
+    }
+  }
+  return std::nullopt;
+}
+
 auto FirstZoneIpv4(const std::vector<std::string>& ifaces)
     -> uint32_t {
   struct ifaddrs* addrs = nullptr;
@@ -1732,16 +1743,27 @@ auto LoadZoneBundle(std::string_view bundle_dir,
                      zone, dest_zone, map_name);
         continue;
       }
+      // Slots 0..n-1, the zone's interfaces in declared order. The
+      // datapath finds a route's egress by matching ifindexes across
+      // every slot, so a write that fails is an interface no routed
+      // frame can leave through — and the return code used to be
+      // ignored, which made that silent.
       const auto& targets = dest_it->second;
-      for (uint32_t i = 0; i < targets.size(); ++i) {
-        uint32_t key = i;
-        uint32_t val = static_cast<uint32_t>(targets[i]);
-        bpf_map_update_elem(map_fd, &key, &val, BPF_ANY);
+      auto failed = FillDevmap(targets, [&](uint32_t slot, uint32_t ifindex) {
+        return bpf_map_update_elem(map_fd, &slot, &ifindex, BPF_ANY);
+      });
+      if (failed) {
+        return bail(BpfError::kLoadFailed,
+            std::format("zone '{}' redirects to '{}': writing ifindex {} "
+                        "to slot {} of '{}' failed ({}); no frame could "
+                        "leave through that interface",
+                        zone, dest_zone, failed->ifindex, failed->slot,
+                        map_name, std::strerror(failed->error)));
       }
       if (targets.empty()) {
         // Same shape as the attach count: the map exists, so the load
-        // proceeds, but `redirect to <dest>` looks up slot 0 of an
-        // empty devmap and the frame is dropped. "0 ifaces" at info,
+        // proceeds, but `redirect to <dest>` finds slot 0 of the
+        // devmap empty and the frame is dropped. "0 ifaces" at info,
         // next to a successful load, is not something anybody reads.
         spdlog::warn(
             "zone '{}' redirects to '{}' but that zone has no "

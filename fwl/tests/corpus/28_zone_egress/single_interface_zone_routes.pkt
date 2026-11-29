@@ -1,0 +1,32 @@
+# A one-interface destination: routed out its only interface. The
+# bridged path for such a zone keeps its exact pre-fix form (slot 0,
+# no flags), which is what keeps a hairpin on one port working.
+name: a route into a one-interface zone leaves through that interface
+source_fw: |
+  zone wan = [wan0]
+  zone lan = [lan0, lan1]
+  @xdp(lan)
+  redirect to wan
+ingress_zone: lan
+topology:
+  ingress: lan1
+  interfaces:
+    wan0: {mac: "02:00:00:00:0a:01", addr: "192.0.2.1/24"}
+    lan0: {mac: "02:00:00:00:01:01", addr: "10.0.1.1/24"}
+    lan1: {mac: "02:00:00:00:02:01", addr: "10.0.2.1/24"}
+  neighbours:
+    - {iface: wan0, ip: "192.0.2.50", mac: "02:00:00:00:0a:32"}
+    - {iface: lan0, ip: "10.0.1.5", mac: "02:00:00:00:01:05"}
+    - {iface: lan1, ip: "10.0.2.5", mac: "02:00:00:00:02:05"}
+    - {iface: lan1, ip: "10.0.2.254", mac: "02:00:00:00:02:fe"}
+test_packet:
+  builder: tcp(src_ip="10.0.2.5", dst_ip="192.0.2.50", dst_port=443)
+expected:
+  bpf_action: redirect
+  redirect_zone: wan
+  egress: [wan0]
+  route_stats: {routed: 1}
+  output_packet:
+    eth_dst: "02:00:00:00:0a:32"
+    eth_src: "02:00:00:00:0a:01"
+    ttl: 63

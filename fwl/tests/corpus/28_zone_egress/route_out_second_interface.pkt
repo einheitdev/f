@@ -1,0 +1,37 @@
+# The finding this directory exists for (f-knowlege-base findings/
+# 2026-08-16-multi-iface-destination-zone-redirect-only-uses-first-iface).
+# The FIB routes 10.0.2.5 out lan1, the zone's SECOND interface. Until
+# the fix the datapath compared the FIB's egress against devmap slot 0
+# alone, counted this `off_zone`, and sent the frame out lan0 with the
+# MACs it arrived with: a frame on the wrong segment, addressed to
+# nobody there. It must leave lan1, re-addressed to 10.0.2.5's MAC.
+name: a route out a zone's second interface leaves through it, re-addressed
+source_fw: |
+  zone wan = [wan0]
+  zone lan = [lan0, lan1]
+  @xdp(wan)
+  redirect to lan
+ingress_zone: wan
+topology:
+  ingress: wan0
+  interfaces:
+    wan0: {mac: "02:00:00:00:0a:01", addr: "192.0.2.1/24"}
+    lan0: {mac: "02:00:00:00:01:01", addr: "10.0.1.1/24"}
+    lan1: {mac: "02:00:00:00:02:01", addr: "10.0.2.1/24"}
+  neighbours:
+    - {iface: wan0, ip: "192.0.2.50", mac: "02:00:00:00:0a:32"}
+    - {iface: lan0, ip: "10.0.1.5", mac: "02:00:00:00:01:05"}
+    - {iface: lan1, ip: "10.0.2.5", mac: "02:00:00:00:02:05"}
+    - {iface: lan1, ip: "10.0.2.254", mac: "02:00:00:00:02:fe"}
+test_packet:
+  builder: tcp(src_ip="198.51.100.9", dst_ip="10.0.2.5", dst_port=443)
+expected:
+  bpf_action: redirect
+  redirect_zone: lan
+  egress: [lan1]
+  route_stats: {routed: 1}
+  output_packet:
+    eth_dst: "02:00:00:00:02:05"
+    eth_src: "02:00:00:00:02:01"
+    ttl: 63
+    dst_ip: 10.0.2.5
