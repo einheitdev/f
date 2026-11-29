@@ -25,8 +25,12 @@
 #   kind         binary | file | tree | python-package | dir |
 #                external | mount | absent
 #   source       where it comes from (build dir for `binary`,
-#                repo root for everything else)
+#                repo root for everything else). `{ui_dir}` and
+#                `{cli_dir}` are the framework trees the build used,
+#                which may be a pinned fetch inside the build dir.
 #   dest         where it goes, absolute, {prefix} substituted
+#   lib_dest     python-package only: where the package tree goes;
+#                `dest` is the launcher
 #   mode         octal, for things we create
 #   requirement  required | optional
 #   required_when  what makes an optional item required
@@ -36,9 +40,13 @@
 version: 1
 
 # Everything under {prefix} moves together. The systemd unit files
-# name /usr/local/bin explicitly, so changing this means changing
-# them.
-prefix: /usr/local
+# name /usr/bin explicitly, so changing this means changing them.
+#
+# It was /usr/local until 2026-11-29. That is the prefix for software
+# the administrator built by hand, and a package that owns /usr/local
+# collides with exactly that; the .deb installs to /usr, and this is
+# the same set. `absent` below names what an old install left there.
+prefix: /usr
 
 components:
 
@@ -127,10 +135,14 @@ components:
   - id: fwl
     group: compiler
     kind: python-package
-    source: fwl
+    source: fwl/fwl
     dest: "{prefix}/bin/fwl"
+    lib_dest: "{prefix}/lib/f/python"
     requirement: required
     needed_by: fd.service, commit
+    provided_by: >-
+      this package; lark, click and PyYAML from python3-lark,
+      python3-click and python3-yaml
     # `fwl version`, not `python3 -c "import fwl"`. Importing the
     # package succeeds on a wheel that is missing grammar.lark;
     # running the console script is what loads the grammar, which is
@@ -147,15 +159,15 @@ components:
   - id: ui-templates
     group: ui
     kind: tree
-    source: ../ui/templates
+    source: "{ui_dir}/templates"
     dest: /usr/share/einheit-ui/templates
     requirement: required
     needed_by: einheit-f-ui.service
     why: >-
-      The framework's layout and widgets. einheit-f-ui is built with
-      the build host's source directory baked in as a fallback search
-      path, so a box missing these renders empty pages rather than
-      failing to start — install them and the fallback never matters.
+      The framework's layout and widgets. A release build of
+      einheit-f-ui looks here and nowhere else; a development build
+      also has the build host's source tree compiled in, so a box
+      missing these renders empty pages rather than failing to start.
 
   - id: ui-fw-templates
     group: ui
@@ -171,7 +183,7 @@ components:
   - id: ui-assets
     group: ui
     kind: tree
-    source: ../ui/assets
+    source: "{ui_dir}/assets"
     dest: /usr/share/einheit-ui/assets
     requirement: required
     needed_by: einheit-f-ui.service
@@ -183,7 +195,7 @@ components:
     group: units
     kind: file
     source: deploy/systemd/fd.service
-    dest: /lib/systemd/system/fd.service
+    dest: /usr/lib/systemd/system/fd.service
     mode: "0644"
     requirement: required
     needed_by: fd.service
@@ -193,7 +205,7 @@ components:
     group: units
     kind: file
     source: deploy/systemd/f-confd.service
-    dest: /lib/systemd/system/f-confd.service
+    dest: /usr/lib/systemd/system/f-confd.service
     mode: "0644"
     requirement: required
     needed_by: f-confd.service
@@ -203,7 +215,7 @@ components:
     group: units
     kind: file
     source: deploy/systemd/einheit-f-ui.service
-    dest: /lib/systemd/system/einheit-f-ui.service
+    dest: /usr/lib/systemd/system/einheit-f-ui.service
     mode: "0644"
     requirement: required
     needed_by: einheit-f-ui.service
@@ -213,7 +225,7 @@ components:
     group: units
     kind: file
     source: deploy/systemd/f-firstboot.service
-    dest: /lib/systemd/system/f-firstboot.service
+    dest: /usr/lib/systemd/system/f-firstboot.service
     mode: "0644"
     requirement: required
     needed_by: first boot
@@ -225,7 +237,7 @@ components:
     group: units
     kind: file
     source: deploy/systemd/f-dnsmasq.service
-    dest: /lib/systemd/system/f-dnsmasq.service
+    dest: /usr/lib/systemd/system/f-dnsmasq.service
     mode: "0644"
     requirement: required
     needed_by: f-dnsmasq.service
@@ -238,7 +250,7 @@ components:
     group: units
     kind: file
     source: deploy/systemd/f-datapath-tune.service
-    dest: /lib/systemd/system/f-datapath-tune.service
+    dest: /usr/lib/systemd/system/f-datapath-tune.service
     mode: "0644"
     requirement: required
     needed_by: f-datapath-tune.service
@@ -251,7 +263,7 @@ components:
     group: units
     kind: file
     source: deploy/systemd/f-chrony.service
-    dest: /lib/systemd/system/f-chrony.service
+    dest: /usr/lib/systemd/system/f-chrony.service
     mode: "0644"
     requirement: required
     needed_by: f-chrony.service
@@ -401,12 +413,16 @@ components:
   - id: dir-compiled
     group: dirs
     kind: dir
-    dest: /usr/share/f/compiled
+    dest: /var/lib/f/compiled
     mode: "0755"
     requirement: required
     needed_by: fd.service
     why: >-
       Compiled bundles and the `current` symlink fd cold-boots from.
+      Under /usr/share/f/compiled until 2026-11-29, which is a
+      read-only layer in a container and a package-owned tree on a
+      VM; fd still boots from there for one release when this has no
+      `current`, and says so.
 
   - id: dir-var-lib-f
     group: dirs
@@ -502,6 +518,19 @@ components:
       Same shape as dnsmasq. A board with no battery-backed RTC boots
       at the epoch and stamps every log line 1970 until this runs.
 
+  - id: ext-python3-deps
+    group: external
+    kind: external
+    dest: /usr/lib/python3/dist-packages/lark/__init__.py
+    requirement: required
+    needed_by: fwl
+    provided_by: python3-lark, python3-click, python3-yaml
+    why: >-
+      The compiler's own dependencies come from the distribution
+      rather than from pip, so an apt upgrade and the compiler cannot
+      disagree about who owns them. lark stands for the three here;
+      `fwl version` imports all of them and is the real check.
+
   - id: ext-bpftool
     group: external
     kind: external
@@ -566,6 +595,79 @@ absent:
     installed_by: hand, before there was an installer
     why: >-
       Same shadow as fd.service, for DHCP and DNS.
+
+  - id: stale-usr-local-fd
+    dest: /usr/local/bin/fd
+    skip_when_prefix: /usr/local
+    installed_by: this manifest, when its prefix was /usr/local
+    why: >-
+      /usr/local/bin is ahead of /usr/bin on PATH. An operator who
+      types `fd verify-bundle` gets the old daemon, not the one
+      fd.service runs, and the two can disagree about the bundle.
+
+  - id: stale-usr-local-fctl
+    dest: /usr/local/bin/fctl
+    skip_when_prefix: /usr/local
+    installed_by: this manifest, when its prefix was /usr/local
+    why: >-
+      Same shadow as fd: recovery is written around fctl, and the copy
+      on PATH would be the old one.
+
+  - id: stale-usr-local-einheit-f
+    dest: /usr/local/bin/einheit-f
+    skip_when_prefix: /usr/local
+    installed_by: this manifest, when its prefix was /usr/local
+    why: >-
+      The operator's CLI. An old copy ahead on PATH talks to a new
+      daemon, which is the mismatch `show version` warns about.
+
+  - id: stale-usr-local-f-confd
+    dest: /usr/local/bin/f-confd
+    skip_when_prefix: /usr/local
+    installed_by: this manifest, when its prefix was /usr/local
+    why: >-
+      The configuration daemon's binary; an old copy on PATH is not the one f-confd.service runs.
+
+  - id: stale-usr-local-f-sysconf
+    dest: /usr/local/bin/f-sysconf
+    skip_when_prefix: /usr/local
+    installed_by: this manifest, when its prefix was /usr/local
+    why: >-
+      Turns system.yaml into units. Run by hand from PATH, the old copy would generate what the old release generated.
+
+  - id: stale-usr-local-einheit-f-ui
+    dest: /usr/local/bin/einheit-f-ui
+    skip_when_prefix: /usr/local
+    installed_by: this manifest, when its prefix was /usr/local
+    why: >-
+      The dashboard binary; the unit runs /usr/bin's, and this copy only confuses which one is installed.
+
+  - id: stale-usr-local-f-install
+    dest: /usr/local/bin/f-install
+    skip_when_prefix: /usr/local
+    installed_by: this manifest, when its prefix was /usr/local
+    why: >-
+      This tool. The old copy reads the old manifest and would call this box incomplete.
+
+  - id: stale-usr-local-fwl
+    dest: /usr/local/bin/fwl
+    skip_when_prefix: /usr/local
+    installed_by: pip install --break-system-packages, by this manifest
+    why: >-
+      The compiler the CLI's `fwl check` would find first, possibly a
+      different version from the one fd compiles with. The pip-owned
+      package beside it is in /usr/local/lib/python3*/dist-packages;
+      `pip uninstall --break-system-packages fwl` removes both.
+
+  - id: stale-usr-local-share
+    dest: /usr/local/share/f
+    skip_when_prefix: /usr/local
+    installed_by: this manifest, when its prefix was /usr/local
+    why: >-
+      The old fd.yaml template, manifest and firstboot. f-install
+      searches here for a manifest after /usr/share/f, so a stale copy
+      would only be read on a box that has lost the current one — and
+      would then describe an install that is not there.
 
   - id: stale-f-api
     dest: "{prefix}/bin/f-api"

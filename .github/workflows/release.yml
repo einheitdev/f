@@ -1,0 +1,72 @@
+name: release
+
+# A tag vX.Y.Z publishes the .deb, the tarball, the fwl wheel and their
+# SHA256SUMS to a GitHub release, and pushes multi-arch images to
+# ghcr.io. The tag must match VERSION; ci/build.py tag-check refuses
+# the release otherwise.
+#
+# The same ci/build.py as the ci workflow, so a release is built
+# exactly the way every commit before it was tested.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  packages:
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    steps:
+      - name: Install git
+        run: apt-get update && apt-get install -y --no-install-recommends git ca-certificates
+
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          grep -hv '^#' ci/build-deps.txt ci/ci-deps.txt | \
+            xargs apt-get install -y --no-install-recommends
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Python test environment
+        run: |
+          python3 -m venv /opt/fwl-venv
+          /opt/fwl-venv/bin/pip install -e "fwl[dev]"
+
+      - name: Tag matches VERSION
+        run: python3 ci/build.py tag-check --release-tag "$GITHUB_REF_NAME"
+
+      - name: Test, then package
+        run: python3 ci/build.py test package --python /opt/fwl-venv/bin/python
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          fail_on_unmatched_files: true
+          draft: false
+          prerelease: false
+
+  images:
+    runs-on: ubuntu-24.04
+    needs: packages
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push ghcr.io/<owner>/f and f-compiler
+        run: |
+          python3 ci/build.py image --push \
+            --platform linux/amd64,linux/arm64 \
+            --image "ghcr.io/${GITHUB_REPOSITORY_OWNER}/f" \
+            --tag "${GITHUB_REF_NAME#v}"

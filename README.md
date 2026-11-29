@@ -86,36 +86,56 @@ Untuned, this box forwards 955,429 pps. Tuned, 3,230,294. Every one of these was
 
 Harness and full results, including how two earlier conclusions here turned out to be artifacts: `tests/system/hw/l13_02_rfc2544_throughput.py` and `f.planning/rig-evidence/RFC2544_10G_2026-08-23.md`.
 
-## Requirements
+## Install
 
-- Linux 5.10+ with BPF support
-- CMake 3.20+, Ninja
-- Clang/GCC with C++23 support
-- libbpf (system)
-- cppzmq (system)
-- Python 3.11+ (for FWL compiler)
+**Debian 13, kernel 6.6 or later.** The `.deb` is built on and for Debian 13; Ubuntu 24.04 carries the same packages and has not been tried with it. Two deliverables come out of one build:
+
+- **A `.deb`** for a VM or a box you already have: `fd`, the CLI, the dashboard, the compiler and the systemd units, at `/usr`, with configuration in `/etc/f` and state in `/var/lib/f`. [docs/install.md](docs/install.md) goes from a clean machine to a provisioned box.
+- **Two OCI images**, `f` (the datapath, privileged) and `f-compiler` (fwl and clang, unprivileged), plus an example Kubernetes DaemonSet. [docs/container.md](docs/container.md) covers the privileges, the volumes and what does not work in a container yet.
 
 ## Building
 
-```bash
-cmake --preset default
-cmake --build --preset default
-```
+A clean checkout builds on its own. The `einheit-cli` and `einheit-ui` frameworks are fetched at the commits pinned in [`cmake/frameworks.cmake`](cmake/frameworks.cmake), unless `../cli` and `../ui` exist beside the checkout, or `F_CLI_DIR` / `F_UI_DIR` name a tree.
 
-Debug build:
+The build dependencies, one Debian package per line, are in [`ci/build-deps.txt`](ci/build-deps.txt):
 
 ```bash
-cmake --preset debug
-cmake --build --preset debug
+sudo apt install $(grep -v '^#' ci/build-deps.txt)
 ```
+
+(`$(...)` needs a checkout to read the file from; on a machine with nothing yet, `sudo apt install git ca-certificates` and clone first.) Then pick a preset:
+
+| preset | for | tests | frameworks | installed paths |
+|---|---|---|---|---|
+| `default` | development | yes | `../cli`, `../ui` if present, else the pins | source tree compiled in, so `./build/einheit-f-ui` finds its pages |
+| `debug` | development | yes | as `default` | as `default` |
+| `ci` | what CI tests | yes | the pins only | `/usr` only |
+| `release` | what ships | no (no googletest is fetched) | the pins only | `/usr` only |
+
+```bash
+cmake --preset default && cmake --build --preset default
+```
+
+The `.deb` and a tarball of the same tree come from the release preset:
+
+```bash
+cmake --preset release && cmake --build --preset release
+cpack --config build-release/CPackConfig.cmake -B build-release/pkg
+```
+
+`ci/build.py` is what CI runs, and it runs the same way here: `test` (the `ci` preset, the C++ suite, the deploy tests and fwl's pytest), `package` (the release preset, the `.deb`, the tarball, an fwl wheel and `SHA256SUMS` in `dist/`, and the unpacked `.deb` checked against [`deploy/manifest.yaml`](deploy/manifest.yaml)), `deb-smoke` (install the `.deb` on a clean Debian 13 container and compile a policy with it) and `image`. `ci/build.py all` runs the four.
+
+`show version` names the f commit and both framework commits, and says where each framework came from. The release version is the one in [`VERSION`](VERSION); CMake and `fwl` both read it.
 
 ## Running
 
 Start the daemon. It attaches to the interfaces the bundle's zones name — there is no interface flag, because a list that disagreed with the policy was a box enforcing something nobody wrote:
 
 ```bash
-sudo ./build/fd run --bundle-dir /usr/share/f/compiled
+sudo ./build/fd run --bundle-dir /var/lib/f/compiled
 ```
+
+`fd` refuses to start without a compiled bundle at `<bundle-dir>/current`; [docs/install.md](docs/install.md) shows how the first one gets there.
 
 Start the web dashboard. It has no default login and serves only a setup page until an account exists, so create one first:
 
@@ -138,6 +158,8 @@ Use the CLI to control the engine:
 ```bash
 ctest --preset default
 ```
+
+The three PTY suites (`ctest -R Pty`) drive `einheit-f` as root, because `apply system` needs the admin role; as any other user they fail at the first `apply`. `ci/build.py test` leaves them out for that reason, and `StorageReportTest.NoSuppressionRecordsIsACleanRead`, which reads the real disk of the machine running it and fails when that disk is over 90% full.
 
 Run a single test:
 

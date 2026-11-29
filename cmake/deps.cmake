@@ -112,7 +112,13 @@ if(NOT TARGET cppzmq)
 endif()
 
 # ----- GoogleTest -------------------------------------------------------------
-FetchContent_Declare(googletest
-  URL https://github.com/google/googletest/archive/refs/tags/v1.17.0.zip
-)
-FetchContent_MakeAvailable(googletest)
+# Only for the test suite. A release build (F_BUILD_TESTS=OFF) fetches
+# nothing it does not ship.
+if(F_BUILD_TESTS)
+  set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+  FetchContent_Declare(googletest
+    URL https://github.com/google/googletest/archive/refs/tags/v1.17.0.zip
+    URL_HASH SHA256=40d4ec942217dcc84a9ebe2a68584ada7d4a33a8ee958755763278ea1c5e18ff
+  )
+  FetchContent_MakeAvailable(googletest)
+endif()

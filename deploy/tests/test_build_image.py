@@ -50,13 +50,13 @@ def test_a_rootfs_whose_binaries_load_passes(monkeypatch):
   assert build_image.check_binaries_load("/rootfs", manifest) == {}
 def test_an_unloadable_binary_is_named_with_its_library(monkeypatch):
   """The answer has to say which binary and which library."""
-  fake = FakeChroot({"/usr/local/bin/fd": ["libzmq.so.5",
-                                           "libyaml-cpp.so.0.8"]})
+  fake = FakeChroot({"/usr/bin/fd": ["libzmq.so.5",
+                                     "libyaml-cpp.so.0.8"]})
   monkeypatch.setattr(build_image.subprocess, "run", fake)
   manifest = f_install.load_manifest(MANIFEST)
   found = build_image.check_binaries_load("/rootfs", manifest)
-  assert found == {"/usr/local/bin/fd": ["libzmq.so.5",
-                                         "libyaml-cpp.so.0.8"]}
+  assert found == {"/usr/bin/fd": ["libzmq.so.5",
+                                   "libyaml-cpp.so.0.8"]}
 def test_every_binary_in_the_manifest_is_asked(monkeypatch):
   """A gate that skipped one binary would have missed this defect.
 

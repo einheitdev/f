@@ -78,7 +78,7 @@ def test_cmake_install_and_the_manifest_agree(manifest, cmake_text):
 def test_every_shipped_unit_file_exists(manifest):
   """A unit entry whose source is gone would stage a box with no."""
   for item in manifest.components:
-    if not item.dest.startswith("/lib/systemd/system/"):
+    if not item.dest.startswith("/usr/lib/systemd/system/"):
       continue
     assert (REPO / item.source).exists(), (
       f"{item.id} names {item.source}, which is not in the tree")
@@ -94,19 +94,26 @@ def test_the_units_binaries_are_all_in_the_set(manifest):
   """Every ExecStart under the prefix names something we deploy.
 
   This is the check that would have caught the shipped state directly:
-  f-confd.service starts /usr/local/bin/f-confd, and /usr/local/bin/
-  f-confd was on no list at all.
+  f-confd.service started /usr/local/bin/f-confd, and that was on no
+  list at all. The prefix is the manifest's own (/usr since
+  2026-11-29), and systemd's `-`/`+`/`!`/`@` prefixes are not part of
+  the path.
   """
   destinations = {i.dest for i in manifest.components}
+  checked = 0
   for unit in sorted((REPO / "deploy" / "systemd").glob("*.service")):
     text = unit.read_text(encoding="utf-8")
     for exec_line in re.findall(r"^Exec\w+=([^\s\\]+)", text,
                                 re.MULTILINE):
-      if not exec_line.startswith("/usr/local/"):
+      exec_line = exec_line.lstrip("-+!@:")
+      if not exec_line.startswith(manifest.prefix + "/"):
         continue
+      checked += 1
       assert exec_line in destinations, (
         f"{unit.name} runs {exec_line}, which the deployable set "
         f"does not install")
+  # Not vacuous: a prefix that matched no unit would pass this.
+  assert checked >= 5
 def test_the_units_asserted_paths_are_accounted_for(manifest):
   """AssertPathExists= names a file something must have created.
 

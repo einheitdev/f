@@ -41,8 +41,11 @@ watch:
   enabled: true
   interval: 5s
   source: /etc/f/rules.fw
-  compiled_dir: /usr/share/f/compiled
-  fwl: /usr/local/bin/fwl
+  # State, not part of the install: /var/lib/f survives a package
+  # upgrade and is a volume in a container. (/usr/share/f/compiled
+  # before 0.2; fd still boots from there for one release.)
+  compiled_dir: /var/lib/f/compiled
+  fwl: /usr/bin/fwl
 
 # What to do when the staged bundle will not load.
 #

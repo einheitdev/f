@@ -60,6 +60,11 @@ def test_the_grammar_is_one_of_them():
   assert "grammar.lark" in _runtime_data_files()
 
 
+def test_the_version_file_is_one_of_them():
+  """`fwl.__version__` is read from it, so a wheel needs it."""
+  assert "VERSION" in _runtime_data_files()
+
+
 @pytest.mark.skipif(shutil.which("pip") is None,
                     reason="no pip to build an installation with")
 def test_an_installed_copy_can_parse(tmp_path):
@@ -95,6 +100,9 @@ def test_an_installed_copy_can_parse(tmp_path):
   assert (target / "fwl" / "grammar.lark").exists(), (
     "the installed package has no grammar.lark; `fwl` on a box built "
     "from this would raise FileNotFoundError on every subcommand")
+  assert (target / "fwl" / "VERSION").exists(), (
+    "the installed package has no VERSION; `fwl version` would say "
+    "`unknown` on every box built from it")
 
   # Import it from the installed copy with the repository nowhere in
   # sys.path, which is the situation on an appliance.

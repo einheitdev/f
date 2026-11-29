@@ -44,7 +44,7 @@ After=local-fs.target systemd-networkd.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/share/f/firstboot.py
+ExecStart=/usr/share/f/firstboot.py
 RemainAfterExit=yes
 
 # A failed provisioning run is a box that is reachable and not

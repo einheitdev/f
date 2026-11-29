@@ -18,11 +18,53 @@ if(NOT CMAKE_CROSSCOMPILING
   unset(_clangpp CACHE)
 endif()
 
+# The release version lives in VERSION and nowhere else. fwl reads the
+# same file (fwl/fwl/VERSION is a link to it), so the compiler and the
+# daemon cannot be released under two different numbers.
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" F_VERSION_FILE
+  LIMIT_COUNT 1)
+string(STRIP "${F_VERSION_FILE}" F_VERSION_FILE)
+
 project(f
   LANGUAGES C CXX
   DESCRIPTION "eBPF firewall"
-  VERSION 0.1.0
+  VERSION ${F_VERSION_FILE}
 )
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  ${CMAKE_CURRENT_SOURCE_DIR}/VERSION)
+
+include(GNUInstallDirs)
+
+option(F_BUILD_TESTS
+  "Build the test suite (fetches googletest)" ON)
+# ON, a development build looks for templates in the source tree, so
+# `./build/einheit-f-ui` works without an install. OFF, the binaries
+# carry installed paths only, and source paths are mapped out of debug
+# info and __FILE__: a shipped binary should not name the directory it
+# was built in. The release preset turns this off.
+option(F_EMBED_SOURCE_PATHS
+  "Compile source-tree paths into the binaries (development)" ON)
+
+# A build in a tree with no git (a source tarball, a container build
+# with .git excluded) can be told what it is. Empty means "ask git".
+set(F_GIT_SHA "" CACHE STRING
+  "Override the f commit stamped into the binaries")
+set(F_CLI_GIT_SHA "" CACHE STRING
+  "Override the einheit-cli commit stamped into the binaries")
+set(F_UI_GIT_SHA "" CACHE STRING
+  "Override the einheit-ui commit stamped into the binaries")
+
+# Where cli and ui come from. Must precede the version stamp, which
+# names their commits too.
+include("cmake/frameworks.cmake")
+
+if(NOT F_EMBED_SOURCE_PATHS)
+  add_compile_options(
+    -ffile-prefix-map=${CMAKE_SOURCE_DIR}=f
+    -ffile-prefix-map=${F_CLI_SOURCE_DIR}=cli
+    -ffile-prefix-map=${F_UI_SOURCE_DIR}=ui
+    -ffile-prefix-map=${CMAKE_BINARY_DIR}=build)
+endif()
 
 # Build identity, regenerated on every build. See
 # cmake/StampVersion.cmake for why this is not a configure_file.
@@ -31,6 +73,13 @@ file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/generated/f)
 add_custom_target(f-version ALL
   COMMAND ${CMAKE_COMMAND}
           -DSRC_DIR=${CMAKE_SOURCE_DIR}
+          -DCLI_DIR=${F_CLI_SOURCE_DIR}
+          -DUI_DIR=${F_UI_SOURCE_DIR}
+          -DCLI_ORIGIN=${F_CLI_SOURCE_DIR_ORIGIN}
+          -DUI_ORIGIN=${F_UI_SOURCE_DIR_ORIGIN}
+          -DGIT_SHA_OVERRIDE=${F_GIT_SHA}
+          -DCLI_SHA_OVERRIDE=${F_CLI_GIT_SHA}
+          -DUI_SHA_OVERRIDE=${F_UI_GIT_SHA}
           -DOUT_FILE=${F_VERSION_HEADER}
           -DPROJ_VERSION=${PROJECT_VERSION}
           -DBUILD_TYPE=$<CONFIG>
@@ -41,6 +90,13 @@ include_directories(${CMAKE_BINARY_DIR}/generated)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+# Nothing here, nor in cli or ui, is a C++ module. With C++23 and
+# CMake >= 3.28 every source is still scanned for module dependencies,
+# which needs clang-scan-deps (Debian's clang-tools) on the build
+# machine — a dependency nothing declared, found when a clean container
+# could not build. Turning the scan off removes both the dependency and
+# a step per source.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
@@ -314,24 +370,27 @@ target_link_libraries(libf-engine PUBLIC
 add_dependencies(libf-engine f-version)
 
 # ============================================================================
-# einheit-cli framework (sibling repo)
+# einheit-cli framework (cmake/frameworks.cmake says where from)
 # ============================================================================
 set(EINHEIT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(EINHEIT_BUILD_ADAPTERS OFF CACHE BOOL "" FORCE)
+# f ships its own binaries, not the framework's headers and archives.
+set(EINHEIT_INSTALL_DEVEL OFF CACHE BOOL "" FORCE)
 add_subdirectory(
-  ${CMAKE_CURRENT_SOURCE_DIR}/../cli
+  ${F_CLI_SOURCE_DIR}
   ${CMAKE_BINARY_DIR}/_deps/einheit-cli
   EXCLUDE_FROM_ALL
 )
 
 # ============================================================================
-# einheit-ui framework (sibling repo)
+# einheit-ui framework (cmake/frameworks.cmake says where from)
 # ============================================================================
 set(EINHEIT_UI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(EINHEIT_UI_BUILD_ADAPTERS OFF CACHE BOOL "" FORCE)
 set(EINHEIT_UI_BUILD_BINARY OFF CACHE BOOL "" FORCE)
+set(EINHEIT_UI_CLI_DIR ${F_CLI_SOURCE_DIR} CACHE PATH "" FORCE)
 add_subdirectory(
-  ${CMAKE_CURRENT_SOURCE_DIR}/../ui
+  ${F_UI_SOURCE_DIR}
   ${CMAKE_BINARY_DIR}/_deps/einheit-ui
   EXCLUDE_FROM_ALL
 )
@@ -402,6 +461,19 @@ add_subdirectory(adapters/cli)
 # ============================================================================
 # f UI adapter
 # ============================================================================
+# Where einheit-f-ui looks for its pages when not told otherwise. A
+# development build reads the source trees; anything else reads where
+# the install rules below put them, which is also what the unit passes.
+set(F_UI_SHARE_DIR ${CMAKE_INSTALL_FULL_DATADIR}/einheit-ui)
+if(F_EMBED_SOURCE_PATHS)
+  set(F_UI_TEMPLATES_DIR ${F_UI_SOURCE_DIR}/templates)
+  set(F_UI_ASSETS_DIR ${F_UI_SOURCE_DIR}/assets)
+  set(F_UI_FW_TEMPLATES_DIR ${PROJECT_SOURCE_DIR}/adapters/ui/templates)
+else()
+  set(F_UI_TEMPLATES_DIR ${F_UI_SHARE_DIR}/templates)
+  set(F_UI_ASSETS_DIR ${F_UI_SHARE_DIR}/assets)
+  set(F_UI_FW_TEMPLATES_DIR ${F_UI_SHARE_DIR}/templates)
+endif()
 add_subdirectory(adapters/ui)
 
 # ============================================================================
@@ -418,43 +490,77 @@ add_executable(einheit-f-ui cmd/einheit_f_ui.cc)
 target_link_libraries(einheit-f-ui PRIVATE
   einheit_ui_adapter_fw CLI11::CLI11)
 target_compile_definitions(einheit-f-ui PRIVATE
-  EINHEIT_UI_TEMPLATES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../ui/templates"
-  EINHEIT_UI_ASSETS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../ui/assets"
+  EINHEIT_UI_TEMPLATES_DIR="${F_UI_TEMPLATES_DIR}"
+  EINHEIT_UI_ASSETS_DIR="${F_UI_ASSETS_DIR}"
 )
 
 # ============================================================================
 # Install rules
 #
-# `deploy/manifest.yaml` is the authority on what a box needs; these
-# rules are the convenience path for a native build on a development
-# machine, and `deploy/tests/test_manifest_covers_build.py` fails if the
-# two ever disagree about which binaries ship. For a cross build or a
-# real appliance, use the manifest:
+# What a box needs, at the paths a package puts them: binaries under
+# the prefix (/usr for the release preset and the .deb), configuration
+# in /etc/f, state in /var/lib/f. /run/f is a RuntimeDirectory= of the
+# units, created at start and never packaged.
 #
-#   deploy/f_install.py stage --build-dir build-aarch64 --root <rootfs>
-#   deploy/f_install.py verify
+# `deploy/manifest.yaml` is the enumeration of the same set with a
+# sentence on what breaks without each item, and `f-install verify
+# --root` checks an unpacked .deb against it (ci/build.py does, on
+# every build). `deploy/tests/test_manifest_covers_build.py` fails if
+# the binaries named here and there ever disagree.
+#
+# Everything is COMPONENT f, and the package is built from that
+# component alone: the frameworks' own install rules (headers, the
+# einheit-ui binary) are not part of a firewall.
 # ============================================================================
+set(F_SHARE ${CMAKE_INSTALL_DATADIR}/f)
+# Absolute whatever the prefix: these are the paths the daemons read
+# (include/f/paths.h), not ones the install chooses. A /usr/local build
+# that put them under /usr/local/etc would install a box fd cannot find
+# its configuration on.
+set(F_ETC /etc/f)
+set(F_STATE /var/lib/f)
+set(F_LOG /var/log/f)
+# Literal `lib`, not CMAKE_INSTALL_LIBDIR: on Debian that is the
+# multiarch triplet, and a unit file is not an architecture-specific
+# library. systemd reads <prefix>/lib/systemd/system.
+set(F_UNIT_DIR lib/systemd/system)
+
 install(TARGETS fd fctl f-sysconf f-confd einheit-f einheit-f-ui
-  RUNTIME DESTINATION bin
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+  COMPONENT f
 )
-install(FILES deploy/fd.yaml
-  DESTINATION share/f
+install(PROGRAMS deploy/f_install.py
+  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-install COMPONENT f)
+install(PROGRAMS deploy/f_datapath_tune.py
+  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-datapath-tune
+  COMPONENT f)
+
+# The compiler: a private package tree and the launcher that finds it.
+# deploy/fwl_launcher.py says why this is not pip. fwl/fwl/VERSION is a
+# link into the repository and would dangle on a box, so the file it
+# points at is installed in its place.
+install(PROGRAMS deploy/fwl_launcher.py
+  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME fwl COMPONENT f)
+install(DIRECTORY fwl/fwl/
+  DESTINATION lib/f/python/fwl
+  COMPONENT f
+  PATTERN "__pycache__" EXCLUDE
+  PATTERN "*.pyc" EXCLUDE
+  PATTERN "VERSION" EXCLUDE
 )
+install(FILES VERSION DESTINATION lib/f/python/fwl COMPONENT f)
+
 install(FILES
-  deploy/systemd/fd.service
-  deploy/systemd/einheit-f-ui.service
-  deploy/systemd/f-firstboot.service
-  deploy/systemd/f-dnsmasq.service
-  deploy/systemd/f-chrony.service
-  deploy/systemd/f-confd.service
-  DESTINATION lib/systemd/system
+  deploy/fd.yaml
+  deploy/datapath.yaml
+  deploy/system.yaml.example
+  deploy/firstboot/f-provision.yaml.example
+  deploy/manifest.yaml
+  DESTINATION ${F_SHARE}
+  COMPONENT f
 )
-install(FILES deploy/system.yaml.example
-  DESTINATION share/f
-)
-install(FILES deploy/firstboot/f-provision.yaml.example
-  DESTINATION share/f
-)
+install(PROGRAMS deploy/firstboot/firstboot.py
+  DESTINATION ${F_SHARE} COMPONENT f)
 # Reference only. Deliberately NOT installed into /etc/systemd/network:
 # `10-eth0.network` sorts before the model's own `10-f-eth0.network` and
 # would silently win, configuring the uplink from a v0.1 example instead
@@ -462,22 +568,49 @@ install(FILES deploy/firstboot/f-provision.yaml.example
 install(FILES
   deploy/networkd/10-eth0.network
   deploy/networkd/20-lan.network
-  DESTINATION share/f/networkd
+  DESTINATION ${F_SHARE}/networkd
+  COMPONENT f
 )
-install(FILES deploy/manifest.yaml
-  DESTINATION share/f
+
+install(FILES
+  deploy/systemd/fd.service
+  deploy/systemd/einheit-f-ui.service
+  deploy/systemd/f-firstboot.service
+  deploy/systemd/f-dnsmasq.service
+  deploy/systemd/f-chrony.service
+  deploy/systemd/f-confd.service
+  deploy/systemd/f-datapath-tune.service
+  DESTINATION ${F_UNIT_DIR}
+  COMPONENT f
 )
-install(PROGRAMS deploy/f_install.py
-  DESTINATION bin
-  RENAME f-install
-)
-install(PROGRAMS deploy/firstboot/firstboot.py
-  DESTINATION share/f
-)
+
+# The dashboard's pages: the framework's, from whichever tree the build
+# used, and the firewall adapter's beside them under fw/.
+install(DIRECTORY ${F_UI_SOURCE_DIR}/templates/
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/einheit-ui/templates
+  COMPONENT f)
+install(DIRECTORY ${F_UI_SOURCE_DIR}/assets/
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/einheit-ui/assets
+  COMPONENT f)
+install(DIRECTORY adapters/ui/templates/
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/einheit-ui/templates
+  COMPONENT f)
+
+# The directories the units and fd expect to exist. /var/lib/f/compiled
+# is where bundles live (f/paths.h); it is created empty, and a box has
+# no policy until firstboot or `fwl compile --bundle` puts one there.
+foreach(_dir ${F_ETC} ${F_ETC}/generated ${F_STATE} ${F_STATE}/compiled
+             ${F_LOG})
+  install(DIRECTORY DESTINATION ${_dir} COMPONENT f)
+endforeach()
+
+include(cmake/package.cmake)
 
 # ============================================================================
 # Tests
 # ============================================================================
-enable_testing()
-add_subdirectory(tests)
-include(CTest)
+if(F_BUILD_TESTS)
+  enable_testing()
+  add_subdirectory(tests)
+  include(CTest)
+endif()

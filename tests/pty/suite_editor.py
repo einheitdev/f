@@ -30,7 +30,13 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
-DRIVER = os.path.abspath(os.path.join(ROOT, "..", "cli", "tests", "pty"))
+# The framework's tree is wherever the build took it from
+# (cmake/frameworks.cmake): CTest passes F_CLI_DIR, and a hand run
+# beside a sibling checkout falls back to ../cli.
+DRIVER = os.path.join(
+    os.environ.get("F_CLI_DIR")
+    or os.path.abspath(os.path.join(ROOT, "..", "cli")),
+    "tests", "pty")
 sys.path.insert(0, DRIVER)
 try:
   from ptycli import Cli, Suite, plain  # noqa: E402

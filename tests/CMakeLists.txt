@@ -109,4 +109,8 @@ if(Python3_FOUND AND NOT CMAKE_CROSSCOMPILING
   # people learn to ignore.
   set_tests_properties(PtyShell PtyEditor PtyCommitAuto
                        PROPERTIES RUN_SERIAL TRUE)
+  # The driver lives in the framework's tree, which may be the pinned
+  # fetch rather than a sibling checkout.
+  set_tests_properties(PtyShell PtyEditor PtyCommitAuto
+                       PROPERTIES ENVIRONMENT "F_CLI_DIR=${F_CLI_SOURCE_DIR}")
 endif()

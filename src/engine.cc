@@ -837,7 +837,7 @@ auto EngineInit(Engine& e,
     return MakeError(EngineError::kInvalidConfig,
         "no bundle directory configured: fd loads its policy from "
         "<bundle-dir>/current and has nothing else to load. Set "
-        "--bundle-dir (default /usr/share/f/compiled).");
+        "--bundle-dir (default /var/lib/f/compiled).");
   }
 
   // The anti-lockout guard, and it runs BEFORE anything opens the

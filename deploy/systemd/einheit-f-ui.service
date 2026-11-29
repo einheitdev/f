@@ -25,7 +25,7 @@ Type=simple
 # --tls-key and change --bind. Plain HTTP on anything but loopback is
 # refused at startup unless --insecure-http is given, because the
 # password and the session cookie would cross the network in clear.
-ExecStart=/usr/local/bin/einheit-f-ui \
+ExecStart=/usr/bin/einheit-f-ui \
     --bind 127.0.0.1 \
     --port 443 \
     --socket ipc:///run/f/control.sock \

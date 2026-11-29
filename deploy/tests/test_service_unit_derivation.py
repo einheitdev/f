@@ -107,8 +107,12 @@ services:
 
 def find_f_sysconf():
   """Where the built binary is, or a message saying it is not."""
-  for candidate in (REPO / "build" / "f-sysconf",
-                    REPO / "build" / "bin" / "f-sysconf"):
+  # F_BUILD_DIR first: CI and an out-of-tree build put it elsewhere.
+  candidates = [REPO / "build" / "f-sysconf",
+                REPO / "build" / "bin" / "f-sysconf"]
+  if os.environ.get("F_BUILD_DIR"):
+    candidates.insert(0, Path(os.environ["F_BUILD_DIR"]) / "f-sysconf")
+  for candidate in candidates:
     if candidate.is_file() and os.access(candidate, os.X_OK):
       return candidate
   found = shutil.which("f-sysconf")

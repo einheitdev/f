@@ -18,6 +18,34 @@
       }
     },
     {
+      "name": "release",
+      "displayName": "Release (what ships)",
+      "description": "The build the .deb and the image are made from: pinned cli and ui, no tests, installed paths only, prefix /usr",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_INSTALL_PREFIX": "/usr",
+        "F_BUILD_TESTS": "OFF",
+        "F_USE_SIBLINGS": "OFF",
+        "F_EMBED_SOURCE_PATHS": "OFF"
+      }
+    },
+    {
+      "name": "ci",
+      "displayName": "CI",
+      "description": "Release build with the test suite, against the pinned cli and ui, as a clean runner sees it",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-ci",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_INSTALL_PREFIX": "/usr",
+        "F_BUILD_TESTS": "ON",
+        "F_USE_SIBLINGS": "OFF",
+        "F_EMBED_SOURCE_PATHS": "OFF"
+      }
+    },
+    {
       "name": "debug",
       "displayName": "Debug",
       "description": "Debug build with Ninja generator",
@@ -47,6 +75,14 @@
       "configurePreset": "default"
     },
     {
+      "name": "release",
+      "configurePreset": "release"
+    },
+    {
+      "name": "ci",
+      "configurePreset": "ci"
+    },
+    {
       "name": "debug",
       "configurePreset": "debug"
     },
@@ -59,6 +95,13 @@
     {
       "name": "default",
       "configurePreset": "default",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "ci",
+      "configurePreset": "ci",
       "output": {
         "outputOnFailure": true
       }

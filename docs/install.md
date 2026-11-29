@@ -41,7 +41,7 @@ There was no such list until recently, and the cost of not having one was this: 
 
 Optional, and skipping it is a real choice rather than a mistake. Without it the box comes up in the safe default shape described in [step 4](#4-what-you-get) — every port pinned to the MAC it was found on, all in one zone, each asking for a DHCP address, and a policy that drops what it was not asked for. That box filters and does not route, and the `system.yaml` it writes says so in its own comments.
 
-With it, the box comes up as the gateway you described. Copy `/usr/local/share/f/f-provision.yaml.example` to the boot partition as `f-provision.yaml` and edit it:
+With it, the box comes up as the gateway you described. Copy `/usr/share/f/f-provision.yaml.example` to the boot partition as `f-provision.yaml` and edit it:
 
 ```yaml
 hostname: fw-edge-01
@@ -96,12 +96,12 @@ It is run through `fwl check` before anything is compiled. A policy that does no
 
 ```
 === f appliance first boot ===
-[    done] verify install: 42 items present
+[    done] verify install: 57 items present
 [    done] session: local console; nothing to cut
 [    done] read provisioning: read /boot/f-provision.yaml
 [    done] hostname: fw-edge-01
 [    done] ssh keys: 1 added, 0 already present
-[    done] fd.yaml: from /usr/local/share/f/fd.yaml
+[    done] fd.yaml: from /usr/share/f/fd.yaml
 [    done] system.yaml: from /boot/f-provision.yaml
 [    done] apply system: 7 artifact(s) written
 [    done] network: networkd reloaded
@@ -154,20 +154,59 @@ Now go to [first-hour.md](first-hour.md) §5 onwards, or start changing things w
 
 ## The long path: a box you already have
 
-Debian 13 or Ubuntu 24.04, kernel ≥ 6.6.
+Debian 13, kernel ≥ 6.6. Steps 1 to 4 were walked on a clean `debian:trixie` container on 2026-11-29, as a stranger would: nothing installed, no `../cli` or `../ui`, every package from apt. Two things differed from what you will type, both because this release's commits were not yet on GitHub: the clone came from a local mirror, and the frameworks were fetched from local clones with `-DF_CLI_GIT_REPOSITORY` / `-DF_UI_GIT_REPOSITORY`. A container cannot mount bpffs or run systemd, so step 3 and steps 5 onwards are as they were walked on the rig.
 
-### 1. Install what f does not ship
+### 1. Build the package
+
+The build needs git first, to fetch the source, and then the packages listed one per line in `ci/build-deps.txt` (the same list CI and the container build install), plus `dpkg-dev` and `file` for the package itself:
 
 ```
-$ sudo apt install clang llvm libbpf1 bpftool dnsmasq chrony \
-    python3 python3-pip python3-yaml systemd-resolved
+$ sudo apt install git ca-certificates
+$ git clone https://github.com/einheitdev/f && cd f
+$ sudo apt install $(grep -v '^#' ci/build-deps.txt) dpkg-dev file
+$ cmake --preset release
+$ cmake --build --preset release
+$ cpack --config build-release/CPackConfig.cmake -B build-release/pkg
+CPack: - package: /…/f/build-release/pkg/f-firewall_0.1.0-1_amd64.deb generated.
+CPack: - package: /…/f/build-release/pkg/f-firewall-0.1.0-Linux.tar.gz generated.
 ```
 
-`clang` is not optional even though nothing on the box calls it directly: `fwl` emits BPF C and needs clang to turn it into the `.bpf.o` that `fd` loads. Without it a compile still succeeds and writes a bundle with no objects in it. `f-install verify` names clang for exactly that reason, and firstboot refuses a bundle that has a manifest and no `.bpf.o` beside it.
+`cmake --preset release` fetches `einheit-cli` and `einheit-ui` at the commits pinned in `cmake/frameworks.cmake`, and the other libraries at the tags in `cmake/deps.cmake`, so the machine needs to reach GitHub. It fetches no test framework: the release preset builds no tests.
 
-`dnsmasq` and `chrony` are only needed if a zone binds `dhcp`, `dns` or `ntp`. `f-install verify` reports them as optional with the condition attached.
+`ci/build.py package` does the same and more: it writes the `.deb`, the tarball, an `fwl` wheel and `SHA256SUMS` to `dist/`, and checks the unpacked `.deb` against `deploy/manifest.yaml` before it calls the package good.
 
-### 2. Mount bpffs
+### 2. Install it
+
+```
+$ sudo apt install ./build-release/pkg/f-firewall_0.1.0-1_amd64.deb
+```
+
+apt brings in what `f` needs and does not ship. The shared libraries were worked out from the binaries when the package was built; the rest is declared, because nothing can see it from a binary:
+
+- `clang`, `llvm` and `libbpf-dev` — `fwl` emits BPF C and needs clang to turn it into the `.bpf.o` that `fd` loads, and every program it emits includes `<bpf/bpf_helpers.h>`, which only `libbpf-dev` ships. Without them a compile still succeeds and writes a bundle with no objects in it. `f-install verify` names both for exactly that reason, and firstboot refuses a bundle that has a manifest and no `.bpf.o` beside it.
+- `python3-lark`, `python3-click` and `python3-yaml` — `fwl` itself is a private package under `/usr/lib/f/python`, run by `/usr/bin/fwl`; its dependencies are the distribution's. Nothing is installed with pip.
+
+`dnsmasq` and `chrony` are recommended, and only needed if a zone binds `dhcp`, `dns` or `ntp`; `f-install verify` reports them as optional with the condition attached. Install them now if you will want them:
+
+```
+$ sudo apt install dnsmasq chrony bpftool
+```
+
+The package starts nothing. `fd` refuses to start without a compiled bundle, and starting the datapath on a box nobody has provisioned is how an install becomes an outage. What it puts where:
+
+| path | what |
+|---|---|
+| `/usr/bin` | `fd`, `fctl`, `f-confd`, `f-sysconf`, `einheit-f`, `einheit-f-ui`, `fwl`, `f-install`, `f-datapath-tune` |
+| `/usr/lib/f/python` | the compiler |
+| `/usr/lib/systemd/system` | the units |
+| `/usr/share/f` | the `fd.yaml` template, `system.yaml.example`, the provisioning example, the manifest, firstboot |
+| `/usr/share/einheit-ui` | the dashboard's pages and assets |
+| `/etc/f` | configuration: `fd.yaml` (copied from the template if there is none), `system.yaml`, `rules.fw` |
+| `/var/lib/f` | state: compiled bundles under `compiled/`, revisions, leases. Bundles were under `/usr/share/f/compiled` before 0.2, and `fd` still boots from there for one release if it finds nothing here. |
+
+A box that had an install from before 2026-11-29 has binaries in `/usr/local/bin`, which is ahead of `/usr/bin` on PATH. `f-install verify` lists each one as must-not-be-present; delete them.
+
+### 3. Mount bpffs
 
 `fd` pins its maps there, and its unit has `ConditionPathIsMountPoint=/sys/fs/bpf` — so a missing mount is a unit that is *skipped*, which reads as `inactive` in `systemctl` and as nothing at all in the journal.
 
@@ -178,22 +217,12 @@ $ mount | grep -q '^bpf on /sys/fs/bpf ' || \
 $ echo 'bpf /sys/fs/bpf bpf nosuid,nodev 0 0' | sudo tee -a /etc/fstab
 ```
 
-### 3. Build
+### 4. Without a package: install from a build tree
+
+For a development box, or a cross build being staged into a rootfs, `deploy/f_install.py` installs the same set from a build directory, by the manifest:
 
 ```
-$ cmake --preset default && cmake --build --preset default
-```
-
-For a board, cross-build instead:
-
-```
-$ cmake --preset aarch64 && cmake --build --preset aarch64
-```
-
-### 4. Install
-
-```
-$ sudo deploy/f_install.py install --build-dir build
+$ sudo deploy/f_install.py install --build-dir build-release
 ```
 
 It does four things in this order, and the order is the point:
@@ -203,7 +232,7 @@ It does four things in this order, and the order is the point:
 3. **Report.** Every item, one line, done or not. An item that could not be installed is named and the rest still are.
 4. **Verify.** The same check `f-install verify` runs, straight afterwards, so the install's last word is about the box rather than about itself.
 
-The exit status is the verify verdict, not the install's own.
+The exit status is the verify verdict, not the install's own. It needs the compiler's dependencies from apt as the package does: `sudo apt install python3-lark python3-click python3-yaml clang llvm libbpf-dev`.
 
 > **Upgrading a box that predates the installer?** You will see this, and it is not a false positive:
 >
@@ -212,7 +241,7 @@ The exit status is the verify verdict, not the install's own.
 >                         /etc/systemd/system/fd.service — pass --remove-stale
 > ```
 >
-> A copy of our own unit in `/etc/systemd/system` outranks the one in `/lib/systemd/system` for the rest of the box's life. An upgrade that changes `fd.service` then changes nothing, and `systemctl cat fd` is the only place the box says so. The same applies to the v0.1 `10-eth0.network` and `20-lan.network` examples if anything ever put them in `/etc/systemd/network`: they sort ahead of the model's own `10-f-eth0.network` and silently win, so the uplink is configured by an example instead of by `/etc/f/system.yaml`.
+> A copy of our own unit in `/etc/systemd/system` outranks the one in `/usr/lib/systemd/system` for the rest of the box's life. An upgrade that changes `fd.service` then changes nothing, and `systemctl cat fd` is the only place the box says so. The same applies to the v0.1 `10-eth0.network` and `20-lan.network` examples if anything ever put them in `/etc/systemd/network`: they sort ahead of the model's own `10-f-eth0.network` and silently win, so the uplink is configured by an example instead of by `/etc/f/system.yaml`.
 >
 > `f-install` reports these and does not delete them. Pass `--remove-stale` when you have read what they are.
 
@@ -222,7 +251,7 @@ The exit status is the verify verdict, not the install's own.
 $ f-install verify
 f install — this box
 
-all 42 items present.
+all 57 items present.
 
 verdict: complete (scope: target)
 ```
@@ -231,7 +260,7 @@ On a box that is missing something, every gap is printed with the unit it breaks
 
 ```
 BINARIES
-  MISSING            f-confd                /usr/local/bin/f-confd
+  MISSING            f-confd                /usr/bin/f-confd
                      needed by: f-confd.service
                      Owns the commit-confirmed revert timer, which is the only
                      thing standing between a wrong address and a box you
@@ -246,7 +275,7 @@ BINARIES
 **From the console:**
 
 ```
-$ sudo /usr/local/share/f/firstboot.py
+$ sudo /usr/share/f/firstboot.py
 ```
 
 **Over SSH, it refuses:**
@@ -274,6 +303,8 @@ From here it is the same as [step 2 of the short path](#2-turn-it-on-with-a-cons
 $ cmake --preset aarch64 && cmake --build --preset aarch64
 $ deploy/image/build_image.py --build-dir build-aarch64
 ```
+
+(For a container image rather than a board image, see [container.md](container.md).)
 
 It debootstraps a Debian rootfs, installs the packages above into it, and then hands the question of what `f` consists of to the same manifest. It pre-flights *before* debootstrap — half an hour of bootstrapping followed by "f-confd is missing" is the same defect this whole page exists to remove, only slower — and it verifies the staged rootfs before it writes the archive, so an image that is missing something never becomes a board that is.
 

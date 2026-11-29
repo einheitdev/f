@@ -86,6 +86,6 @@ def test_it_still_waits_for_the_filesystem_and_the_network():
 def test_every_unit_it_starts_is_installed_by_the_manifest():
   """A unit the plan names and the image lacks is a failed enable."""
   manifest = (DEPLOY / "manifest.yaml").read_text(encoding="utf-8")
-  installed = set(re.findall(r"dest:\s*/lib/systemd/system/(\S+)",
+  installed = set(re.findall(r"dest:\s*/usr/lib/systemd/system/(\S+)",
                              manifest))
   assert units_firstboot_starts() <= installed

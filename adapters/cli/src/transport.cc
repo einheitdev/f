@@ -1477,6 +1477,13 @@ class FLocalTransport final
         {"cli_version", ::f::kVersion},
         {"cli_git_sha", ::f::kGitSha},
         {"cli_build_type", ::f::kBuildType},
+        // The framework commits this CLI was built from. A fix in
+        // einheit-cli is as much a part of this binary as one in f,
+        // and the f commit alone does not say which one it has.
+        {"cli_framework_git_sha", ::f::kCliGitSha},
+        {"cli_framework_origin", ::f::kCliOrigin},
+        {"ui_framework_git_sha", ::f::kUiGitSha},
+        {"ui_framework_origin", ::f::kUiOrigin},
     };
     // The daemon's identity too, and its absence reported as its own
     // state. "fd is not running" and "fd is a different build" are
@@ -4652,7 +4659,12 @@ class FLocalTransport final
   auto HandleShowStorage(const proto::Request& req)
       -> proto::Response {
     sc::StorageSource src;
-    src.retention.compiled_dir = cfg_.compiled_dir;
+    // The default is resolved the way fd resolves it, so a box still
+    // booting from the pre-0.2 location reports the bundles it runs.
+    src.retention.compiled_dir =
+        cfg_.compiled_dir == ::f::kBundleDir
+            ? ::f::ChooseBundleDir("").dir
+            : cfg_.compiled_dir;
     auto r = sc::QueryStorage(src);
     return MakeOk(req.id, {
         {"availability",
