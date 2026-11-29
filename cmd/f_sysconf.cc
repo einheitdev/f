@@ -116,7 +116,20 @@ auto Load(const std::string& path, bool require_valid)
   return *parsed;
 }
 
+/// The two ownership sentences, as `show` and `apply` print them.
+auto PrintAddressing(const SystemConfig& cfg) -> void {
+  const auto st = f::sysconfig::DescribeAddressing(cfg);
+  std::cout << "addressing: " << st.mode
+            << (cfg.addressing_stated
+                    ? ""
+                    : " (not stated, so f owns it by default)")
+            << "\n";
+  if (!st.host_owns.empty()) std::cout << "  " << st.host_owns << "\n";
+  std::cout << "  " << st.f_owns << "\n";
+}
+
 auto ShowModel(const SystemConfig& cfg) -> void {
+  PrintAddressing(cfg);
   std::cout << "zones:\n";
   for (const auto& z : cfg.zones) {
     auto names = cfg.InterfaceNamesInZone(z.name);
@@ -137,8 +150,13 @@ auto ShowModel(const SystemConfig& cfg) -> void {
         "  {:<12} {:<5}={:<20} address={:<18} zone={}\n", i.name,
         i.match.kind == f::sysconfig::MatchKind::kMac ? "mac"
                                                       : "path",
-        i.match.value.empty() ? "(unpinned)" : i.match.value,
-        i.mode == f::sysconfig::AddressMode::kStatic
+        !i.match.value.empty() ? i.match.value
+        : i.addressing == f::sysconfig::Addressing::kExternal
+            ? std::string("(host's name)")
+            : std::string("(unpinned)"),
+        i.addressing == f::sysconfig::Addressing::kExternal
+            ? std::string("(external)")
+        : i.mode == f::sysconfig::AddressMode::kStatic
             ? i.address
             : AddressModeName(i.mode),
         i.zone.empty() ? "(none)" : i.zone);
@@ -616,6 +634,10 @@ auto main(int argc, char** argv) -> int {
     for (const auto& p : net->changed) {
       std::cout << "wrote " << p << "\n";
     }
+    for (const auto& p : net->removed) {
+      std::cout << "removed " << p << "\n";
+    }
+    PrintAddressing(*cfg);
 
     // The journal limits go in with everything else. An appliance
     // that fills its own disk stops working, and it does it at the

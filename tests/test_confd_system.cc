@@ -17,6 +17,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <expected>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -581,6 +583,128 @@ TEST(DefaultActivator, SaysSoWhenItWasGivenNoModel) {
   ASSERT_TRUE(report.has_value());
   EXPECT_NE(report->find("NOT reconciled"), std::string::npos)
       << *report;
+}
+
+// -- addressing: external -----------------------------------------------
+//
+// The promise is about commands as much as files: for an externally
+// addressed port f runs no networkctl, and with the document set to
+// external it runs no hostnamectl or timedatectl either. So this runs
+// the real activator with PATH pointing ONLY at a directory of
+// recording stand-ins. Nothing on the machine running the test can be
+// reached: a name not in that directory does not resolve at all.
+
+/// A PATH of recording stand-ins for the host tools, restored on exit.
+class FakeHostTools {
+ public:
+  explicit FakeHostTools(const std::filesystem::path& dir)
+      : dir_(dir), log_(dir / "calls.log") {
+    std::filesystem::create_directories(dir_);
+    for (const char* tool : {"networkctl", "hostnamectl", "timedatectl"}) {
+      const auto path = dir_ / tool;
+      WriteFile(path, "#!/bin/sh\necho \"$0 $*\" >> " + log_.string() +
+                          "\n");
+      std::filesystem::permissions(path,
+                                   std::filesystem::perms::owner_all);
+    }
+    // The fake systemctl is `#!/usr/bin/env python3`, and env finds
+    // its interpreter through PATH.
+    std::error_code ec;
+    std::filesystem::create_symlink("/usr/bin/python3",
+                                    dir_ / "python3", ec);
+    if (const char* old = ::getenv("PATH")) saved_ = old;
+    ::setenv("PATH", dir_.c_str(), 1);
+  }
+  ~FakeHostTools() { ::setenv("PATH", saved_.c_str(), 1); }
+
+  auto Calls() const -> std::string {
+    return std::filesystem::exists(log_) ? ReadFile(log_) : "";
+  }
+
+ private:
+  std::filesystem::path dir_;
+  std::filesystem::path log_;
+  std::string saved_;
+};
+
+auto ApplyText(f::confd::SystemBackend& backend, const std::string& text)
+    -> std::expected<cc::CommitId,
+                     einheit::cli::Error<cc::ApplyError>> {
+  auto digest = backend.Snapshot(text);
+  EXPECT_TRUE(digest.has_value());
+  cc::Candidate c;
+  c.values[f::confd::kConfigKey] = digest.value_or("");
+  return backend.Apply(c);
+}
+
+TEST(ConfdExternalAddressing, RunsNoHostNetworkToolAndWritesNoUnit) {
+  if (!std::filesystem::exists("/usr/bin/python3")) {
+    GTEST_SKIP() << "the fake systemctl needs /usr/bin/python3";
+  }
+  Box box;
+  UnitTable units(box.units(), "{}");
+  FakeHostTools tools(box.networkd().parent_path() / "fakebin");
+  auto opts = box.Options();
+  opts.systemctl_path = F_FAKE_SYSTEMCTL;
+  f::confd::SystemBackend backend(opts);
+
+  // The control: an f-owned port and a hostname the box does not
+  // have. If the stand-ins were not where the activator looks, this
+  // half fails, and the half below would be passing for nothing.
+  auto owned = ApplyText(backend,
+                         "hostname: f-test-never-this-host\n" +
+                             ConfigWithAddress("10.20.0.1/24"));
+  ASSERT_TRUE(owned.has_value()) << owned.error().message;
+  const auto before = tools.Calls();
+  ASSERT_NE(before.find("networkctl reload"), std::string::npos)
+      << before;
+  ASSERT_NE(before.find("hostnamectl set-hostname"), std::string::npos)
+      << before;
+  ASSERT_TRUE(std::filesystem::exists(box.lan0_network()));
+
+  // The same port, now the host's.
+  auto external = ApplyText(backend, R"YAML(addressing: external
+zones:
+  lan:
+interfaces:
+  lan0:
+    zone: lan
+)YAML");
+  ASSERT_TRUE(external.has_value()) << external.error().message;
+  EXPECT_EQ(tools.Calls(), before)
+      << "an external apply ran a host network tool";
+  // f's own earlier units are gone, and nothing replaced them.
+  EXPECT_FALSE(std::filesystem::exists(box.lan0_network()));
+  for (const auto& e :
+       std::filesystem::directory_iterator(box.networkd())) {
+    ADD_FAILURE() << "left in the unit directory: " << e.path();
+  }
+  const auto report = backend.LastReport();
+  EXPECT_NE(report.find("EXTERNAL on lan0"), std::string::npos)
+      << report;
+  EXPECT_NE(report.find("removed"), std::string::npos) << report;
+}
+
+TEST(ConfdExternalAddressing, AnAddressOnAnExternalPortIsRefused) {
+  Box box;
+  RecordingActivator act;
+  auto opts = box.Options();
+  opts.activate = act.Get();
+  f::confd::SystemBackend backend(opts);
+
+  auto r = ApplyText(backend, R"YAML(addressing: external
+interfaces:
+  lan0:
+    address: 10.20.0.1/24
+)YAML");
+  ASSERT_FALSE(r.has_value());
+  EXPECT_EQ(r.error().code, cc::ApplyError::ValidationFailed);
+  EXPECT_NE(r.error().message.find("SC081"), std::string::npos)
+      << r.error().message;
+  EXPECT_EQ(act.Calls(), 0);
+  // The running configuration is the one the box came up with.
+  EXPECT_NE(ReadFile(box.config()).find("10.10.0.1/24"),
+            std::string::npos);
 }
 
 }  // namespace
