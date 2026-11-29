@@ -20,17 +20,21 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <map>
 #include <format>
 #include <fstream>
+#include <iostream>
 #include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -38,6 +42,9 @@
 #include <nlohmann/json.hpp>
 #include <zmq.hpp>
 
+#include "einheit/cli/audit.h"
+#include "einheit/cli/confd/edit_lock.h"
+#include "einheit/cli/editor.h"
 #include "einheit/cli/transport/zmq_local.h"
 #include "f/confd/system_backend.h"
 #include "f/counters.h"
@@ -59,6 +66,7 @@
 #include "f/sysconfig/observe.h"
 #include "f/sysconfig/parse.h"
 #include "f/sysconfig/service_status.h"
+#include "f/sysconfig/service_units.h"
 #include "f/sysconfig/storage.h"
 #include "f/sysconfig/validate.h"
 
@@ -202,6 +210,16 @@ auto MakeErr(const std::string& id,
       .id = id,
       .status = proto::ResponseStatus::Error,
       .error = proto::ResponseError{code, msg, hint},
+  };
+}
+
+auto MakeErr(const std::string& id,
+             const proto::ResponseError& err)
+    -> proto::Response {
+  return {
+      .id = id,
+      .status = proto::ResponseStatus::Error,
+      .error = err,
   };
 }
 
@@ -374,83 +392,61 @@ auto SaveCliConfig(const std::string& path,
   return f.good();
 }
 
-/// The absolute path of `name` on PATH, or empty.
+/// The absolute path of `name` on PATH, or empty. The framework's
+/// probe — one implementation, so the list `set editor` offers and the
+/// list the first-use prompt offers cannot disagree.
 ///
-/// An appliance image is not a workstation. `vim` is the CLI's shipped
-/// default and is not installed on one; `nano` is. Asking the
-/// filesystem before the exec is the difference between "there is no
-/// editor called vim on this box" and `vim exited with code 127`,
-/// which reads as a program that ran and failed.
+/// An appliance image is not a workstation. `vim` is a workstation
+/// habit and is not installed on one; `nano` is, and on a BusyBox
+/// image `vi` is a symlink. Asking the filesystem before the exec is
+/// the difference between "there is no editor called vim on this box"
+/// and `vim exited with code 127`, which reads as a program that ran
+/// and failed.
 auto WhichBinary(const std::string& name) -> std::string {
-  if (name.empty()) return "";
-  if (name.find('/') != std::string::npos) {
-    return ::access(name.c_str(), X_OK) == 0 ? name : "";
-  }
-  const char* path = std::getenv("PATH");
-  std::string dirs = path ? path : "/usr/local/bin:/usr/bin:/bin";
-  std::istringstream ss(dirs);
-  std::string dir;
-  while (std::getline(ss, dir, ':')) {
-    if (dir.empty()) dir = ".";
-    auto candidate = dir + "/" + name;
-    if (::access(candidate.c_str(), X_OK) == 0) return candidate;
-  }
-  return "";
+  return cli::WhichBinary(name);
 }
 
-/// Editors this box might have, in the order an appliance is likely
-/// to carry them. `nano` first because it is what a Debian base
-/// installs and what a person who has never used vi can leave again.
-constexpr std::array<const char*, 4> kEditorFallbacks = {
-    "nano", "vi", "vim", "ed"};
+/// Where this operator's editor preference lives.
+auto EditorPrefPath(const FLocalConfig& cfg) -> std::string {
+  return cfg.editor_pref_path.empty() ? cli::EditorPreferencePath()
+                                      : cfg.editor_pref_path;
+}
 
-/// What `edit` will run, and whether it is there.
-struct EditorChoice {
-  /// The name asked for — configured, or from the environment.
-  std::string asked;
-  /// Where it came from, for the refusal message.
-  std::string source;
-  /// The name that will actually be run; empty when nothing is.
-  std::string chosen;
-  /// Editors found on this box, whether or not one was picked.
-  std::vector<std::string> available;
-};
-
-auto ResolveEditorChoice(const FLocalConfig& cfg) -> EditorChoice {
-  EditorChoice out;
-  auto conf_path = cfg.config_path.empty()
-                       ? DefaultConfigPath()
-                       : cfg.config_path;
-  auto cli_cfg = LoadCliConfig(conf_path);
-  if (cli_cfg.contains("editor")) {
-    out.asked = cli_cfg["editor"].get<std::string>();
-    out.source = "`set editor`";
-  } else if (const char* v = std::getenv("VISUAL"); v && *v) {
-    out.asked = v;
-    out.source = "$VISUAL";
-  } else if (const char* e = std::getenv("EDITOR"); e && *e) {
-    out.asked = e;
-    out.source = "$EDITOR";
-  } else {
-    out.asked = cfg.editor;
-    out.source = "the shipped default";
-  }
-  for (const char* candidate : kEditorFallbacks) {
-    if (!WhichBinary(candidate).empty()) {
-      out.available.emplace_back(candidate);
+/// Everything the resolution is made from, including the legacy
+/// product-local file.
+///
+/// The preference moved to `~/.einheit/editor.yaml` because it is an
+/// operator preference and not device configuration — the same place
+/// `theme.yaml` and `aliases.yaml` live. The old
+/// `~/.config/einheit-f/config.yaml` is still read when the new file
+/// says nothing, so a box that already had a setting does not
+/// silently lose it across the upgrade.
+auto EditorInputsFor(const FLocalConfig& cfg) -> cli::EditorInputs {
+  auto in = cli::ReadEditorInputs(EditorPrefPath(cfg));
+  if (in.stored.empty()) {
+    auto conf_path = cfg.config_path.empty() ? DefaultConfigPath()
+                                             : cfg.config_path;
+    auto cli_cfg = LoadCliConfig(conf_path);
+    if (cli_cfg.contains("editor") &&
+        cli_cfg["editor"].is_string()) {
+      in.stored = cli_cfg["editor"].get<std::string>();
     }
   }
-  if (!WhichBinary(out.asked).empty()) {
-    out.chosen = out.asked;
-  } else if (!out.available.empty()) {
-    out.chosen = out.available.front();
-  }
-  return out;
+  return in;
 }
 
-auto ResolveEditor(const FLocalConfig& cfg) -> std::string {
-  auto choice = ResolveEditorChoice(cfg);
-  return choice.chosen.empty() ? choice.asked : choice.chosen;
+auto ResolveEditorChoice(const FLocalConfig& cfg) -> cli::EditorChoice {
+  return cli::ResolveEditor(EditorInputsFor(cfg), cli::WhichBinary);
+}
+
+/// A comma-separated list of what is installed, for a message.
+auto EditorList(const std::vector<std::string>& names) -> std::string {
+  std::string out;
+  for (const auto& n : names) {
+    if (!out.empty()) out += ", ";
+    out += n;
+  }
+  return out;
 }
 
 auto RunSubprocess(const std::vector<std::string>& argv)
@@ -554,6 +550,17 @@ auto ListFwFiles(const std::string& source_path)
   return files;
 }
 
+auto SplitLines(const std::string& text)
+    -> std::vector<std::string> {
+  std::vector<std::string> out;
+  std::istringstream ss(text);
+  std::string line;
+  while (std::getline(ss, line)) {
+    if (!line.empty()) out.push_back(line);
+  }
+  return out;
+}
+
 auto SimpleDiff(const std::string& before,
                 const std::string& after,
                 const std::string& label) -> std::string {
@@ -578,13 +585,26 @@ auto SimpleDiff(const std::string& before,
   return out;
 }
 
+/// A session id unique among every `einheit-f` that can reach one
+/// policy state directory.
+///
+/// The pid is not decoration. This id is what the edit lock compares
+/// to decide who holds configure mode, and `AcquireEditLock` treats a
+/// matching id as "our own session refreshing itself" — so two
+/// processes that mint the same id are two operators the lock cannot
+/// tell apart, and the second one walks straight into a held
+/// candidate. The previous form was `s-<epoch-seconds>-<counter>` with
+/// a per-process counter, which collides for every pair of sessions
+/// opened in the same second: exactly what happens when a script, or a
+/// second SSH login, follows the first.
 auto NewSessionId() -> std::string {
   static int counter = 0;
   auto now = std::chrono::system_clock::now();
   auto epoch = std::chrono::duration_cast<
-      std::chrono::seconds>(now.time_since_epoch())
+      std::chrono::milliseconds>(now.time_since_epoch())
                    .count();
-  return std::format("s-{}-{}", epoch, ++counter);
+  return std::format("s-{}-{}-{}", static_cast<long>(::getpid()), epoch,
+                     ++counter);
 }
 
 struct CandidateConfig {
@@ -665,7 +685,16 @@ class FLocalTransport final
       return HandleConfirmFirewall(req);
     }
     if (req.command == "configure") {
-      return HandleConfigure(req);
+      return HandleConfigure(req, /*force=*/false);
+    }
+    if (req.command == "configure_force") {
+      return HandleConfigure(req, /*force=*/true);
+    }
+    if (req.command == "show_configure_lock") {
+      return HandleShowConfigureLock(req);
+    }
+    if (req.command == "clear_configure_lock") {
+      return HandleClearConfigureLock(req);
     }
     if (req.command == "commit") {
       return HandleCommit(req);
@@ -849,6 +878,9 @@ class FLocalTransport final
     }
     if (req.command == "apply_system_confirmed") {
       return HandleApplySystemConfirmed(req);
+    }
+    if (req.command == "apply_system_auto") {
+      return HandleApplySystemAuto(req);
     }
     if (req.command == "rollback_system") {
       return HandleRollbackSystem(req);
@@ -1559,29 +1591,308 @@ class FLocalTransport final
     return MakeOk(req.id, out);
   }
 
-  auto HandleConfigure(const proto::Request& req)
+  auto HandleConfigure(const proto::Request& req, bool force)
       -> proto::Response {
     if (candidate_.active) {
       return MakeErr(req.id, "already_configuring",
           "A configure session is already active",
           "commit or rollback first");
     }
-    candidate_.session_id = NewSessionId();
+    // The lock is DURABLE and lives beside the policy state, because
+    // two SSH sessions are two `einheit-f` processes: an in-process
+    // flag let both of them hold configure mode over the same
+    // `/etc/f/*.fw` files, and this product's candidate IS the file on
+    // disk. See cli/docs/EDIT_LOCK.md finding 4.
+    auto session = NewSessionId();
+    cli::confd::EditLock want;
+    want.holder = req.user.empty() ? std::string("operator") : req.user;
+    want.session_id = session;
+    // This transport runs INSIDE `einheit-f`, so this pid is the
+    // operator's own login process — which is why an SSH drop makes
+    // the lock genuinely stale here, where on a daemon-hosted confd
+    // the same field would be the daemon's and never die.
+    want.pid = static_cast<std::int64_t>(::getpid());
+    want.client = cli::confd::SelfClientIdentity();
+    want.acquired_at = cli::audit::NowTimestamp();
+    auto got = cli::confd::AcquireEditLock(cfg_.policy_state_dir, want,
+                                           force);
+    if (!got) {
+      const bool held =
+          got.error().code == cli::confd::LockError::Held;
+      return MakeErr(req.id,
+          held ? "configure_locked" : "lock_error",
+          got.error().message,
+          held ? "`show configure lock` says since when and whether "
+                 "their session is still running; `configure force` "
+                 "takes it over, `clear configure lock` just frees it"
+               : "check that the policy state directory is writable");
+    }
+
+    json displaced;
+    std::map<std::string, std::string> inherited;
+    const auto* previous = got->stolen_from   ? &*got->stolen_from
+                           : got->reclaimed_from ? &*got->reclaimed_from
+                                                 : nullptr;
+    if (previous != nullptr) {
+      // Somebody's session ended without committing. Their edits are
+      // ALREADY on disk — this product's candidate is the file — so
+      // nothing has to be rescued from memory. What is lost is their
+      // way back, and taking that quietly is how a half-finished edit
+      // becomes the policy nobody meant to run.
+      auto stash = StashSnapshot(*previous);
+      inherited = stash.second;
+      displaced = {
+          {"holder", previous->holder},
+          {"session", previous->session_id},
+          {"since", previous->acquired_at},
+          {"state", got->stolen_from ? "taken over"
+                                     : "reclaimed — their client is gone"},
+          {"stash", stash.first},
+      };
+    }
+
+    candidate_.session_id = session;
     candidate_.active = true;
     candidate_.snapshots.clear();
-    // Snapshot all managed files.
-    for (const auto& path :
-         ListFwFiles(cfg_.fw_source)) {
-      candidate_.snapshots[path] = ReadFile(path);
+    if (!inherited.empty()) {
+      // The way back is the last state a session STARTED from, not
+      // whatever a dead session left half-typed. Taking the current
+      // files as the snapshot would make `rollback candidate` restore
+      // an abandoned edit and make `show diff` show nothing, which is
+      // exactly how the previous operator's uncommitted work becomes
+      // invisible.
+      candidate_.snapshots = inherited;
+    } else {
+      for (const auto& path : ListFwFiles(cfg_.fw_source)) {
+        candidate_.snapshots[path] = ReadFile(path);
+      }
     }
-    // Session ID goes in data as raw bytes — the
-    // framework extracts it with ExtractSessionIdFromData.
-    auto sid = candidate_.session_id;
+    RecordSessionStart();
+    // Session ID goes in data as raw bytes, FIRST LINE — anything a
+    // takeover has to say travels on the lines after it.
+    std::string body = candidate_.session_id;
+    if (!displaced.is_null()) {
+      body += std::format(
+          "\n!displaced={}\n!displaced_session={}\n!displaced_state={}"
+          "\n!stashed={}",
+          displaced["holder"].get<std::string>(),
+          displaced["session"].get<std::string>(),
+          displaced["state"].get<std::string>(),
+          displaced["stash"].get<std::string>());
+    }
     return {
         .id = req.id,
         .status = proto::ResponseStatus::Ok,
-        .data = {sid.begin(), sid.end()},
+        .data = {body.begin(), body.end()},
     };
+  }
+
+  /// Copy the policy as a displaced session saw it into a stash, and
+  /// return (name, contents).
+  ///
+  /// A takeover must never be a way to silently discard somebody's
+  /// edits. On this product the edits themselves survive by being on
+  /// disk; what the stash preserves is the state their `configure`
+  /// started from, which is the thing `rollback candidate` would have
+  /// restored and which nothing else on the box remembers.
+  auto StashSnapshot(const cli::confd::EditLock& previous)
+      -> std::pair<std::string, std::map<std::string, std::string>> {
+    std::map<std::string, std::string> before;
+    auto src = std::filesystem::path(cfg_.policy_state_dir) / "session" /
+               previous.session_id;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(src, ec)) {
+      // No recorded starting state (a session opened by an older
+      // build): say so rather than inventing one from the current
+      // files, which is precisely the claim that would be wrong.
+      return {"<no starting state was recorded for that session>", {}};
+    }
+    auto name = std::format("stash-{}-{}", previous.holder.empty()
+                                               ? "unknown"
+                                               : previous.holder,
+                            previous.session_id);
+    auto dst = std::filesystem::path(cfg_.policy_state_dir) / "stash" /
+               name;
+    std::filesystem::create_directories(dst, ec);
+    for (const auto& e : std::filesystem::directory_iterator(src, ec)) {
+      if (!e.is_regular_file()) continue;
+      auto content = ReadFile(e.path().string());
+      if (e.path().filename() == "MANIFEST") {
+        WriteFile((dst / "MANIFEST").string(), content);
+        continue;
+      }
+      WriteFile((dst / e.path().filename()).string(), content);
+    }
+    // MANIFEST maps stash file names back to the paths they came from,
+    // so a restore is a copy and not a guess.
+    for (const auto& line : SplitLines(ReadFile((src / "MANIFEST").string()))) {
+      const auto sp = line.find(' ');
+      if (sp == std::string::npos) continue;
+      const auto base = line.substr(0, sp);
+      const auto path = line.substr(sp + 1);
+      before[path] = ReadFile((src / base).string());
+    }
+    std::filesystem::remove_all(src, ec);
+    return {(dst).string(), before};
+  }
+
+  /// Record what this session's `configure` started from, so a later
+  /// takeover has something honest to stash.
+  auto RecordSessionStart() -> void {
+    if (candidate_.session_id.empty()) return;
+    auto dir = std::filesystem::path(cfg_.policy_state_dir) / "session" /
+               candidate_.session_id;
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    std::string manifest;
+    int n = 0;
+    for (const auto& [path, content] : candidate_.snapshots) {
+      auto base = std::format("{:03d}-{}", n++,
+                              std::filesystem::path(path).filename()
+                                  .string());
+      WriteFile((dir / base).string(), content);
+      manifest += base + " " + path + "\n";
+    }
+    WriteFile((dir / "MANIFEST").string(), manifest);
+  }
+
+  /// Forget this session's recorded starting state; called when the
+  /// session ends cleanly, so a stash directory is only ever left
+  /// behind by a session that did not.
+  auto ForgetSessionStart() -> void {
+    if (candidate_.session_id.empty()) return;
+    std::error_code ec;
+    std::filesystem::remove_all(
+        std::filesystem::path(cfg_.policy_state_dir) / "session" /
+            candidate_.session_id,
+        ec);
+    std::filesystem::remove_all(
+        std::filesystem::path(cfg_.policy_state_dir) / "edit" /
+            candidate_.session_id,
+        ec);
+  }
+
+  /// True while this session still owns the lock. A session displaced
+  /// by `configure force` must not be able to commit or roll back:
+  /// otherwise the operator who was locked out clobbers the work of
+  /// the one who took it.
+  auto StillHoldsLock() const -> bool {
+    auto held = cli::confd::ReadEditLock(cfg_.policy_state_dir);
+    if (!held || !held->has_value()) return false;
+    return (*held)->session_id == candidate_.session_id;
+  }
+
+  auto LockLostError(const std::string& id) -> proto::Response {
+    auto held = cli::confd::ReadEditLock(cfg_.policy_state_dir);
+    std::string who = "somebody else";
+    if (held && held->has_value()) {
+      who = std::format("{} (session {})", (*held)->holder,
+                        (*held)->session_id);
+    }
+    return MakeErr(id, "lock_lost",
+        "configure mode was taken over — nothing was changed",
+        std::format("{} holds it now; the policy as your session found "
+                    "it is stashed under {}/stash. `configure force` "
+                    "takes the lock back.",
+                    who, cfg_.policy_state_dir));
+  }
+
+  auto NoteEditorOnLock(const std::string& editor) -> void {
+    (void)cli::confd::SetEditLockEditor(cfg_.policy_state_dir,
+                                        candidate_.session_id, editor);
+  }
+
+  auto ReleaseLock() -> void {
+    cli::confd::ReleaseEditLock(cfg_.policy_state_dir,
+                                candidate_.session_id);
+  }
+
+  auto HandleShowConfigureLock(const proto::Request& req)
+      -> proto::Response {
+    auto held = cli::confd::ReadEditLock(cfg_.policy_state_dir);
+    json stashes = json::array();
+    std::error_code ec;
+    auto stash_dir =
+        std::filesystem::path(cfg_.policy_state_dir) / "stash";
+    if (std::filesystem::is_directory(stash_dir, ec)) {
+      for (const auto& e :
+           std::filesystem::directory_iterator(stash_dir, ec)) {
+        if (e.is_directory()) stashes.push_back(e.path().string());
+      }
+      std::sort(stashes.begin(), stashes.end());
+    }
+    if (!held) {
+      return MakeErr(req.id, "lock_unreadable", held.error().message,
+          std::format("the lock file under {} could not be read",
+                      cfg_.policy_state_dir));
+    }
+    if (!held->has_value()) {
+      return MakeOk(req.id, {
+          {"held", false},
+          {"state", "configure mode is free"},
+          {"stashes", stashes},
+      });
+    }
+    const auto& lock = **held;
+    const auto liveness = cli::confd::EditLockHolderLiveness(lock);
+    json j = {
+        {"held", true},
+        {"holder", lock.holder},
+        {"session", lock.session_id},
+        {"since", lock.acquired_at},
+        {"pid", lock.pid},
+        // Three-valued, and the three read differently on purpose. A
+        // screen that cannot tell "typing" from "unreachable" is the
+        // defect, not the check.
+        {"holder_state", cli::confd::HolderLivenessWord(liveness)},
+        {"mine", lock.session_id == candidate_.session_id},
+        {"stashes", stashes},
+    };
+    if (lock.client.pid > 0) j["client_pid"] = lock.client.pid;
+    if (!lock.client.host.empty()) j["client_host"] = lock.client.host;
+    // The reason a lock can be silent for twenty minutes and be
+    // perfectly healthy.
+    j["editor"] = lock.editor;
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleClearConfigureLock(const proto::Request& req)
+      -> proto::Response {
+    auto held = cli::confd::ReadEditLock(cfg_.policy_state_dir);
+    if (!held) {
+      return MakeErr(req.id, "lock_unreadable", held.error().message);
+    }
+    if (!held->has_value()) {
+      return MakeOk(req.id, {{"cleared", false},
+                             {"state", "configure mode is free"}});
+    }
+    const auto& lock = **held;
+    const auto liveness = cli::confd::EditLockHolderLiveness(lock);
+    const bool mine = lock.session_id == candidate_.session_id;
+    const bool forced = !req.args.empty() && req.args[0] == "force";
+    if (liveness == cli::confd::HolderLiveness::kAlive && !mine &&
+        !forced) {
+      return MakeErr(req.id, "holder_alive",
+          std::format("{} still has a running session (session {})",
+                      lock.holder, lock.session_id),
+          "`clear configure lock force` releases it anyway — their "
+          "starting state is stashed either way");
+    }
+    auto stash = StashSnapshot(lock);
+    cli::confd::ReleaseEditLock(cfg_.policy_state_dir, lock.session_id);
+    if (mine) {
+      candidate_.active = false;
+      candidate_.snapshots.clear();
+      candidate_.session_id.clear();
+    }
+    return MakeOk(req.id, {
+        {"cleared", true},
+        {"previous_holder", lock.holder},
+        {"previous_session", lock.session_id},
+        {"holder_state", cli::confd::HolderLivenessWord(liveness)},
+        {"stash", stash.first},
+    });
   }
 
   auto HandleCommit(const proto::Request& req)
@@ -1590,6 +1901,10 @@ class FLocalTransport final
       return MakeErr(req.id, "no_session",
           "No configure session active");
     }
+    // A session displaced by `configure force` must not be able to
+    // commit: it would compile whatever is on disk under the thief's
+    // nose and make the loser's abandoned edits live.
+    if (!StillHoldsLock()) return LockLostError(req.id);
     // Validate all .fw files with fwl check.
     //
     // Nothing to validate is not a validated commit. `ListFwFiles`
@@ -1676,8 +1991,11 @@ class FLocalTransport final
         result[field] = reload.body[field];
       }
     }
+    ForgetSessionStart();
+    ReleaseLock();
     candidate_.active = false;
     candidate_.snapshots.clear();
+    candidate_.session_id.clear();
     return MakeOk(req.id, result);
   }
 
@@ -1687,6 +2005,9 @@ class FLocalTransport final
       return MakeErr(req.id, "no_session",
           "No configure session active");
     }
+    // Restoring OUR snapshot over files a session that took the lock
+    // is now editing is the clobber this lock exists to prevent.
+    if (!StillHoldsLock()) return LockLostError(req.id);
     // Count the writes that succeeded, not the snapshots that were
     // attempted. `WriteFile` returns bool and this loop used to throw
     // it away, so a rollback that could not write a single file — a
@@ -1703,8 +2024,11 @@ class FLocalTransport final
         failed.push_back(path);
       }
     }
+    ForgetSessionStart();
+    ReleaseLock();
     candidate_.active = false;
     candidate_.snapshots.clear();
+    candidate_.session_id.clear();
     if (!failed.empty()) {
       std::string names;
       for (const auto& p : failed) {
@@ -1759,47 +2083,181 @@ class FLocalTransport final
         candidate_.snapshots.end()) {
       candidate_.snapshots[target] = ReadFile(target);
     }
-    auto choice = ResolveEditorChoice(cfg_);
-    if (choice.chosen.empty()) {
-      return MakeErr(req.id, "no_editor",
-          std::format(
-              "there is no editor called '{}' on this box ({}), and "
-              "none of {} is installed either",
-              choice.asked, choice.source,
-              [] {
-                std::string list;
-                for (const char* e : kEditorFallbacks) {
-                  if (!list.empty()) list += ", ";
-                  list += e;
-                }
-                return list;
-              }()),
-          "`set rule` and `set forward` compose a policy without an "
-          "editor; otherwise install one");
+    auto picked = PickEditor();
+    if (!picked) return MakeErr(req.id, picked.error());
+
+    // The editor runs on a SCRATCH COPY, never on the candidate.
+    //
+    // `f`'s candidate is the file on disk: the one `reload firewall`
+    // reads, the one `fd` reads on a cold start, and the one the other
+    // operator's editor shows. Editing it in place means a broken
+    // policy sits there for however long the operator takes, and the
+    // first thing that notices is `commit` — a rejection after the
+    // damage. So the text is validated where nothing else is looking
+    // at it, and only a clean check reaches the candidate.
+    auto scratch = ScratchPathFor(target);
+    json resumed;
+    if (std::filesystem::exists(scratch)) {
+      // A previous save was refused. Reopening the operator's own
+      // rejected text is the whole reason it was kept: refusing a
+      // broken save AND deleting it would make validate-on-save a
+      // reason to avoid the editor.
+      resumed = std::format(
+          "reopening the text a previous save could not accept ({})",
+          scratch);
+    } else if (!WriteFile(scratch, ReadFile(target))) {
+      return MakeErr(req.id, "scratch_failed",
+          std::format("cannot stage an edit buffer at {}", scratch),
+          "the policy state directory is not writable");
     }
-    json fell_back;
-    if (choice.chosen != choice.asked) {
-      // Silently running a different program than the one configured
-      // is how an operator ends up in vi believing they are in nano.
-      fell_back = std::format(
-          "'{}' ({}) is not installed; using {}", choice.asked,
-          choice.source, choice.chosen);
-    }
-    int rc = RunInteractive({choice.chosen, target});
+
+    // Say on the lock that an editor is open, so a second operator's
+    // `show configure lock` reports a session that is silent BECAUSE
+    // somebody is typing in it, rather than one that merely looks dead.
+    NoteEditorOnLock(picked->chosen);
+    int rc = RunInteractive({picked->chosen, scratch});
+    NoteEditorOnLock("");
     if (rc != 0) {
       return MakeErr(req.id, "editor_failed",
-          std::format("{} exited with code {}", choice.chosen, rc));
+          std::format("{} exited with code {}", picked->chosen, rc),
+          std::format("your text is kept at {}; `edit {}` reopens it",
+                      scratch,
+                      std::filesystem::path(target).filename().string()));
     }
-    auto current = ReadFile(target);
+
+    auto edited = ReadFile(scratch);
+    // Validate on save. `fwl check` runs against the SCRATCH file, so
+    // a refusal leaves the candidate byte-for-byte what it was rather
+    // than half-applied.
+    auto [crc, cout] = RunSubprocess({cfg_.fwl_path, "check", scratch});
+    if (crc != 0) {
+      return MakeErr(req.id, "validation_failed",
+          cout.empty()
+              ? std::format("fwl check refused the edited policy ({})",
+                            scratch)
+              : cout,
+          std::format("{} is UNCHANGED; your text is kept at {} and "
+                      "`edit {}` reopens it",
+                      target, scratch,
+                      std::filesystem::path(target).filename().string()));
+    }
+    if (!WriteFile(target, edited)) {
+      return MakeErr(req.id, "write_failed",
+          std::format("fwl check passed but {} could not be written",
+                      target),
+          std::format("your text is kept at {}", scratch));
+    }
+    std::error_code ec;
+    std::filesystem::remove(scratch, ec);
+
     auto& snapshot = candidate_.snapshots[target];
-    bool changed = (current != snapshot);
+    bool changed = (edited != snapshot);
     json j = {
         {"file", target},
         {"changed", changed},
-        {"editor", choice.chosen},
+        {"editor", picked->chosen},
+        {"validated", true},
     };
-    if (!fell_back.is_null()) j["warning"] = fell_back;
+    if (!resumed.is_null()) j["note"] = resumed;
     return MakeOk(req.id, j);
+  }
+
+  /// Where a rejected or in-progress edit buffer lives for this
+  /// session. Per session, so two operators are never handed the same
+  /// buffer, and under the policy state directory rather than /tmp,
+  /// because it is the operator's unsaved work and a reboot clearing
+  /// it is a surprise.
+  auto ScratchPathFor(const std::string& target) -> std::string {
+    auto dir = std::filesystem::path(cfg_.policy_state_dir) / "edit" /
+               (candidate_.session_id.empty() ? std::string("none")
+                                              : candidate_.session_id);
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return (dir / std::filesystem::path(target).filename()).string();
+  }
+
+  /// Resolve the editor, prompting on first use.
+  auto PickEditor() -> std::expected<cli::EditorChoice, proto::ResponseError> {
+    auto choice = ResolveEditorChoice(cfg_);
+    if (!choice.chosen.empty()) return choice;
+
+    if (choice.needs_prompt) {
+      if (auto chosen = PromptForEditor(choice); !chosen.empty()) {
+        auto in = EditorInputsFor(cfg_);
+        in.stored = chosen;
+        return cli::ResolveEditor(in, cli::WhichBinary);
+      }
+      return std::unexpected(proto::ResponseError{
+          "no_editor",
+          choice.installed.empty()
+              ? std::string("no editor is installed on this box")
+              : std::format("no editor has been chosen yet; this box "
+                            "has {}",
+                            EditorList(choice.installed)),
+          choice.installed.empty()
+              ? "`set rule` and `set forward` compose a policy without "
+                "an editor; otherwise install one"
+              : std::format("`set editor {}` picks one",
+                            choice.installed.front())});
+    }
+    // Asked for something that is not here. Running a DIFFERENT editor
+    // is not the fix: that is how an operator ends up in vi believing
+    // they are in nano and cannot get out.
+    return std::unexpected(proto::ResponseError{
+        "no_editor",
+        std::format("there is no '{}' on this box ({})", choice.asked,
+                    cli::EditorSourceWord(choice.source)),
+        choice.installed.empty()
+            ? "no editor is installed at all; `set rule` and `set "
+              "forward` compose a policy without one"
+            : std::format("installed: {} — `set editor {}` picks one",
+                          EditorList(choice.installed),
+                          choice.installed.front())});
+  }
+
+  /// Ask the operator, once, which of the editors THIS BOX HAS they
+  /// want. Returns empty when there is nothing to ask or nobody to
+  /// ask: a prompt written to a pipe is a hang, and a menu of editors
+  /// that are not installed is the rehearsal's defect with extra
+  /// steps.
+  auto PromptForEditor(const cli::EditorChoice& choice) -> std::string {
+    if (choice.installed.empty()) return "";
+    if (!::isatty(STDIN_FILENO) || !::isatty(STDOUT_FILENO)) return "";
+    std::fprintf(stderr,
+                 "No editor has been chosen yet. This box has:\n");
+    for (std::size_t i = 0; i < choice.installed.size(); ++i) {
+      std::fprintf(stderr, "  %zu) %s\n", i + 1,
+                   choice.installed[i].c_str());
+    }
+    std::fprintf(stderr, "Pick one [1-%zu], or Enter to cancel: ",
+                 choice.installed.size());
+    std::fflush(stderr);
+    std::string line;
+    if (!std::getline(std::cin, line)) return "";
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r' ||
+                             line.back() == ' ')) {
+      line.pop_back();
+    }
+    if (line.empty()) return "";
+    std::size_t pick = 0;
+    for (const char c : line) {
+      if (c < '0' || c > '9') return "";
+      pick = pick * 10 + static_cast<std::size_t>(c - '0');
+    }
+    if (pick < 1 || pick > choice.installed.size()) return "";
+    const auto name = choice.installed[pick - 1];
+    // Remember it, so this is genuinely a FIRST-use prompt. A prompt
+    // that reappears every session is a prompt operators learn to
+    // dismiss without reading.
+    auto saved = cli::SaveEditorPreference(EditorPrefPath(cfg_), name,
+                                           cli::WhichBinary);
+    std::fprintf(stderr,
+                 saved ? "Using %s from now on (%s).\n"
+                       : "Using %s for this session only — %s.\n",
+                 name.c_str(),
+                 saved ? EditorPrefPath(cfg_).c_str()
+                       : saved.error().message.c_str());
+    return name;
   }
 
   auto ResolveFwPath(const std::string& name)
@@ -2071,6 +2529,74 @@ class FLocalTransport final
   // writers for one file is how an operator ends up with a running
   // address that no configuration explains.
 
+  using ServiceStates = std::map<std::string, sc::ServiceState>;
+
+  /// What every unit the model implies is doing right now.
+  ///
+  /// Taken before handing an apply to f-confd, so the report
+  /// afterwards names the TRANSITION. Without it the observer reads
+  /// the post-apply state as the pre-apply one and reports "already
+  /// running" for a unit f-confd has just started, which describes
+  /// this process's inaction rather than the operator's change.
+  auto ServiceStatesNow(const sc::SystemConfig& cfg) -> ServiceStates {
+    return sc::ObserveServiceStates(
+        cfg, sc::ReadOnlySystemdOps(cfg_.systemctl_path));
+  }
+
+  /// Bring the units the model implies into the state it implies, and
+  /// put what systemd says AFTERWARDS into the reply.
+  ///
+  /// The apply path owns service lifecycle — see
+  /// `f/sysconfig/service_units.h` for the decision and why the
+  /// alternative was rejected. Two callers, one function:
+  ///
+  ///  - `act = true`  — this process is the apply (f-confd is down),
+  ///    so it enables, starts and stops.
+  ///  - `act = false` — f-confd is the apply and has already acted;
+  ///    this only observes. A unit that still needs a command is
+  ///    reported with that command named, never quietly fixed here,
+  ///    because two writers of unit state is how a box ends up in a
+  ///    state neither of them can explain.
+  ///
+  /// Every state in the reply is read back out of systemd. None of it
+  /// is derived from `cfg`, which is the whole point: a column
+  /// re-derived from the model that generated the config can only ever
+  /// agree with itself.
+  ///
+  /// @returns True when the model and systemd agree afterwards.
+  auto ReportServiceUnits(const sc::SystemConfig& cfg, bool act,
+                          bool dnsmasq_changed, json* out,
+                          const ServiceStates& before = {}) -> bool {
+    sc::ReconcileOptions ropts;
+    ropts.ops = act ? sc::RealSystemdOps(cfg_.systemctl_path)
+                    : sc::ReadOnlySystemdOps(cfg_.systemctl_path);
+    ropts.before = before;
+    if (dnsmasq_changed) {
+      ropts.config_changed.push_back("f-dnsmasq.service");
+    }
+    auto report = sc::ReconcileServices(cfg, ropts);
+    json rows = json::array();
+    for (const auto& u : report.units) {
+      rows.push_back({
+          {"unit", u.unit},
+          {"service", u.name},
+          {"wanted", u.wanted},
+          {"before", sc::ServiceStateName(u.before)},
+          {"action", sc::UnitActionName(u.action)},
+          {"command", u.command},
+          {"after", sc::ServiceStateName(u.after)},
+          {"ok", u.Ok()},
+          {"quiet", u.Silent()},
+          {"detail", u.detail},
+          {"summary", u.Summary()},
+      });
+    }
+    (*out)["services"] = rows;
+    (*out)["services_ok"] = report.Ok();
+    (*out)["services_note"] = report.Format();
+    return report.Ok();
+  }
+
   /// Put `document` in place as the system configuration and make it
   /// live, through f-confd when it is running. Returns the fields to
   /// merge into the reply.
@@ -2102,6 +2628,9 @@ class FLocalTransport final
     }
 
     if (ConfdAvailable()) {
+      // Before f-confd touches anything, so the report below can name
+      // the transition rather than the state it happens to find.
+      const auto before = ServiceStatesNow(*parsed);
       auto sid = StageSystemConfig(req, false);
       if (!sid) return sid.error();
       auto committed = ConfdRequest(req, "commit", {}, *sid,
@@ -2120,6 +2649,26 @@ class FLocalTransport final
       (*out)["commit_id"] = body.value("commit_id", "");
       (*out)["live"] = true;
       (*out)["activated"] = true;
+      // f-confd applied and reconciled the units; this asks systemd
+      // what came of it. A commit that returned Ok while the service
+      // it bound is not running is the case this exists to catch, and
+      // it is the caller's error rather than a note on a success.
+      //
+      // Nothing is reported as changed here even when it was: the
+      // restart is f-confd's to do and it has already done it, and a
+      // row saying this process would have restarted the daemon
+      // describes a command that was neither run nor needed.
+      if (!ReportServiceUnits(*parsed, false, false, out,
+                              before)) {
+        return MakeErr(req.id, "service_not_running",
+            std::format(
+                "the system configuration is live (revision {}), but "
+                "a service it binds is NOT running: {}",
+                (*out)["commit_id"].get<std::string>(),
+                (*out)["services_note"].get<std::string>()),
+            "`show services` reads systemd and the kernel; "
+            "`journalctl -u <unit>` says why");
+      }
       return std::nullopt;
     }
 
@@ -2133,6 +2682,7 @@ class FLocalTransport final
     }
     (*out)["via"] = "direct";
     json written = json::array();
+    bool dnsmasq_changed = false;
     for (const auto& p : net->changed) written.push_back(p);
     // Addresses without forwarding is a box that answers pings and
     // routes nothing. It ships in the same apply as the interfaces
@@ -2185,18 +2735,35 @@ class FLocalTransport final
       }
       if (dm->changed) written.push_back(dm->conf_path);
       (*out)["dhcp_on"] = dm->plan.dhcp_interfaces;
+      dnsmasq_changed = dm->changed;
     }
-    // Written is not running. Nothing here reloads networkd or
-    // restarts dnsmasq; f-confd is what does that, and it is not up.
+    // f-confd is down, so this process is the apply and owns the
+    // lifecycle of the units the model implies. It does NOT reload
+    // networkd — that is a change to the operator's own link and
+    // belongs to the daemon that can put it back — so the note below
+    // says both halves rather than letting the started unit imply the
+    // rest.
     (*out)["activated"] = false;
+    bool services_ok =
+        ReportServiceUnits(*parsed, true, dnsmasq_changed, out);
     // A separate key from `note`: the caller has its own sentence to
     // say about the change it made, and one overwriting the other is
     // how the operator loses whichever half was not the last write.
     (*out)["activation_note"] =
-        "f-confd is not running: the files were written, but nothing "
-        "was reloaded — run `networkctl reload` and restart "
-        "f-dnsmasq, or start f-confd and `apply system`";
+        "f-confd is not running, so no revision was recorded and the "
+        "networkd units were written but NOT reloaded — run "
+        "`networkctl reload`, or start f-confd and `apply system`";
     (*out)["written"] = written;
+    if (!services_ok) {
+      return MakeErr(req.id, "service_not_running",
+          std::format(
+              "the system configuration was written to {} and a "
+              "service it binds is NOT running: {}",
+              SystemConfigPath(),
+              (*out)["services_note"].get<std::string>()),
+          "`show services` reads systemd and the kernel; "
+          "`journalctl -u <unit>` says why");
+    }
     return std::nullopt;
   }
 
@@ -3602,40 +4169,51 @@ class FLocalTransport final
 
   auto HandleSetEditor(const proto::Request& req)
       -> proto::Response {
+    auto choice = ResolveEditorChoice(cfg_);
     if (req.args.empty()) {
-      auto editor = ResolveEditor(cfg_);
-      return MakeOk(req.id, {{"editor", editor}});
+      // With no argument this REPORTS. Four states, kept apart: a
+      // resolved editor, a name that is not on this box, no editor at
+      // all, and nothing chosen yet.
+      json j = {
+          {"asked", choice.asked},
+          {"source", cli::EditorSourceWord(choice.source)},
+          {"editor", choice.chosen},
+          {"installed", choice.installed},
+          {"preference_file", EditorPrefPath(cfg_)},
+      };
+      if (choice.needs_prompt) {
+        j["state"] = "unset";
+      } else if (choice.asked_missing) {
+        j["state"] = choice.installed.empty() ? "no editor on this box"
+                                              : "asked-for editor missing";
+      } else {
+        j["state"] = "resolved";
+      }
+      return MakeOk(req.id, j);
     }
     auto name = req.args[0];
-    // Storing a name nothing on the box answers to just moves the
-    // failure to the next `edit`, where it arrives as an exit code.
-    auto found = WhichBinary(name);
-    if (found.empty()) {
-      auto choice = ResolveEditorChoice(cfg_);
-      std::string have;
-      for (const auto& e : choice.available) {
-        if (!have.empty()) have += ", ";
-        have += e;
+    auto path = EditorPrefPath(cfg_);
+    auto saved =
+        cli::SaveEditorPreference(path, name, cli::WhichBinary);
+    if (!saved) {
+      if (saved.error().code == cli::EditorError::NotInstalled) {
+        // Storing a name nothing on the box answers to just moves the
+        // failure to the next `edit`, where it arrives as an exit code
+        // and reads as a program that ran and failed. The list is
+        // probed, never a shipped `vim|nano|emacs`.
+        return MakeErr(req.id, "no_such_editor",
+            saved.error().message,
+            choice.installed.empty()
+                ? "no editor is installed at all"
+                : std::format("installed: {}",
+                              EditorList(choice.installed)));
       }
-      return MakeErr(req.id, "no_such_editor",
-          std::format("there is no '{}' on this box", name),
-          have.empty()
-              ? "no editor is installed at all"
-              : std::format("installed: {}", have));
-    }
-    auto conf_path = cfg_.config_path.empty()
-                         ? DefaultConfigPath()
-                         : cfg_.config_path;
-    auto cli_cfg = LoadCliConfig(conf_path);
-    cli_cfg["editor"] = name;
-    if (!SaveCliConfig(conf_path, cli_cfg)) {
-      return MakeErr(req.id, "save_failed",
-          "Could not save config to " + conf_path);
+      return MakeErr(req.id, "save_failed", saved.error().message);
     }
     return MakeOk(req.id, {
         {"editor", name},
-        {"path", found},
-        {"config", conf_path},
+        {"path", cli::WhichBinary(name)},
+        {"config", path},
     });
   }
 
@@ -4451,6 +5029,29 @@ class FLocalTransport final
     return out;
   }
 
+  /// One `key=value` per LINE, value running to the end of it.
+  ///
+  /// `ParseKv` splits on whitespace, which is right for a body of
+  /// single-token values and wrong the moment one of them is a phrase:
+  /// `check=counter wan_total increasing` arrives there as
+  /// `check=counter`, with the two words that say what is being
+  /// watched dropped without a trace.
+  static auto ParseKvLines(const std::string& body) -> json {
+    json out = json::object();
+    std::istringstream ss(body);
+    std::string line;
+    while (std::getline(ss, line)) {
+      while (!line.empty() && (line.back() == '\r' ||
+                               line.back() == ' ')) {
+        line.pop_back();
+      }
+      auto eq = line.find('=');
+      if (eq == std::string::npos) continue;
+      out[line.substr(0, eq)] = line.substr(eq + 1);
+    }
+    return out;
+  }
+
   /// Open a candidate on f-confd holding the system configuration
   /// currently on disk. Returns the session id.
   auto StageSystemConfig(const proto::Request& req, bool force)
@@ -4536,6 +5137,88 @@ class FLocalTransport final
           "the running configuration is unchanged");
     }
     auto body = ParseKv(
+        std::string(committed->data.begin(),
+                    committed->data.end()));
+    body["config"] = SystemConfigPath();
+    body["ok"] = true;
+    body["applied"] = true;
+    body["via"] = "f-confd";
+    body["confirm_required"] = true;
+    AddArtifactSweep(cfg, stale_before, &body);
+    auto pending = PendingRenames(cfg);
+    body["pending"] = pending;
+    body["pending_note"] = RenameNote(pending);
+    body["diagnostics"] = DiagsToJson(result.diagnostics);
+    return MakeOk(req.id, body);
+  }
+
+  /// `apply system auto <minutes> <check...>` — the health-gated
+  /// apply.
+  ///
+  /// Structurally identical to `apply system confirmed`, and that is
+  /// deliberate: the same candidate, the same digest check, the same
+  /// window, the same durable revert timer. The single difference is
+  /// the wire verb, and everything the check does happens inside
+  /// f-confd, on this box.
+  ///
+  /// `force` is NOT accepted here. `apply system confirmed 5 force`
+  /// overwrites hand-edited artifacts on an operator's explicit say-so
+  /// in the same breath as arming a window they are watching. Handing
+  /// that to a check they will not be watching is a different
+  /// proposition, and the verb that does it should be typed
+  /// deliberately.
+  auto HandleApplySystemAuto(const proto::Request& req)
+      -> proto::Response {
+    sc::SystemConfig cfg;
+    std::optional<proto::Response> fail;
+    if (!LoadSystem(req, &cfg, &fail)) return *fail;
+    auto result = sc::Validate(cfg);
+    if (result.HasErrors()) {
+      return MakeOk(req.id, {
+          {"config", SystemConfigPath()},
+          {"ok", false},
+          {"applied", false},
+          {"diagnostics", DiagsToJson(result.diagnostics)},
+      });
+    }
+    if (req.args.size() < 2) {
+      return MakeErr(req.id, "missing_args",
+          "usage: apply system auto <minutes> <check>",
+          "checks: service <unit> active | link <interface> up | "
+          "ping <address> | counter <name> increasing | "
+          "script <path>");
+    }
+    if (!ConfdAvailable()) {
+      return MakeErr(req.id, "no_confd",
+          "the revert timer and the health check both live in "
+          "f-confd, which is not running — there would be nothing "
+          "to run the check and nothing to undo the apply",
+          "start it (systemctl start f-confd), or use `apply "
+          "system` and accept that a change which severs your "
+          "access will not be rolled back");
+    }
+    auto stale_before = StaleNetworkdUnits(cfg);
+    auto sid = StageSystemConfig(req, /*force=*/false);
+    if (!sid) return sid.error();
+
+    auto committed = ConfdRequest(req, "commit_auto", req.args, *sid,
+                                  std::chrono::seconds(30));
+    if (!committed) {
+      return MakeErr(req.id, "confd_error", committed.error());
+    }
+    if (committed->status != proto::ResponseStatus::Ok) {
+      // A check f-confd does not recognise is refused BEFORE the
+      // apply, so this really does mean the box is unchanged.
+      return MakeErr(req.id,
+          committed->error ? committed->error->code
+                           : std::string("apply_failed"),
+          committed->error ? committed->error->message
+                           : "f-confd refused the apply",
+          committed->error && !committed->error->hint.empty()
+              ? committed->error->hint
+              : "the running configuration is unchanged");
+    }
+    auto body = ParseKvLines(
         std::string(committed->data.begin(),
                     committed->data.end()));
     body["config"] = SystemConfigPath();
@@ -4656,6 +5339,19 @@ class FLocalTransport final
         out["seconds_remaining"] = val;
       } else if (key == "confirm_commit") {
         out["commit"] = val;
+      } else if (key == "confirm_check") {
+        // confd spells "no check, the operator confirms" as a
+        // <bracketed> phrase rather than an empty value, so that a
+        // reader cannot mistake a dropped field for a plain
+        // commit-confirmed. Here it means there is no check row to
+        // draw.
+        if (val.rfind("<none", 0) != 0) out["check"] = val;
+      } else if (key == "confirm_check_state") {
+        out["check_state"] = val;
+      } else if (key == "confirm_check_runs") {
+        out["check_runs"] = val;
+      } else if (key == "confirm_check_detail") {
+        out["check_detail"] = val;
       }
     }
     return out;
@@ -4786,6 +5482,7 @@ class FLocalTransport final
     // Prefer f-confd: one writer, a recorded revision, and a box that
     // can be rolled back to a named configuration afterwards.
     if (ConfdAvailable()) {
+      const auto before = ServiceStatesNow(cfg);
       auto sid = StageSystemConfig(req, force);
       if (!sid) return sid.error();
       auto committed = ConfdRequest(req, "commit", {}, *sid,
@@ -4814,6 +5511,21 @@ class FLocalTransport final
       body["pending"] = pending;
       body["pending_note"] = RenameNote(pending);
       body["diagnostics"] = DiagsToJson(result.diagnostics);
+      // f-confd reconciled the units; this asks systemd what came of
+      // it, and an apply whose service is not running is an error
+      // rather than a success with a quiet column. Nothing is marked
+      // changed: the restart was f-confd's and is already done.
+      if (!ReportServiceUnits(cfg, false, false, &body,
+                              before)) {
+        return MakeErr(req.id, "service_not_running",
+            std::format(
+                "the system configuration is live (revision {}), but "
+                "a service it binds is NOT running: {}",
+                body.value("commit_id", "?"),
+                body["services_note"].get<std::string>()),
+            "`show services` reads systemd and the kernel; "
+            "`journalctl -u <unit>` says why");
+      }
       return MakeOk(req.id, body);
     }
 
@@ -4844,40 +5556,31 @@ class FLocalTransport final
         "`networkctl reload` to adopt the new units";
 
     auto plan = sc::PlanDnsmasq(cfg);
+    bool dnsmasq_changed = false;
+    json dhcp_on = json::array();
+    std::string note = kDirectNote;
     if (!plan.needed) {
-      return MakeOk(req.id, {
-          {"config", SystemConfigPath()},
-          {"ok", true},
-          {"applied", true},
-          {"via", "direct"},
-          {"activated", false},
-          {"written", written},
-          {"removed", removed},
-          {"leftover", conflicts},
-          {"pending", pending},
-          {"pending_note", pending_note},
-          {"dhcp_on", json::array()},
-          {"note", "no service is bound to any zone; dnsmasq is "
-                   "not needed. " + kDirectNote},
-          {"diagnostics", DiagsToJson(result.diagnostics)},
-      });
+      note = "no service is bound to any zone; dnsmasq is not "
+             "needed. " + kDirectNote;
+    } else {
+      sc::DnsmasqOptions dm_opts;
+      dm_opts.conf_path = cfg_.dnsmasq_conf;
+      dm_opts.refuse_on_drift = !force;
+      auto dm = sc::ApplyDnsmasq(cfg, dm_opts);
+      if (!dm) {
+        const char* code =
+            dm.error().code == sc::BackendError::kDrift ? "drift"
+            : dm.error().code == sc::BackendError::kToolMissing
+                ? "tool_missing"
+                : "rejected";
+        return MakeErr(req.id, code, dm.error().message);
+      }
+      if (dm->changed) written.push_back(dm->conf_path);
+      dnsmasq_changed = dm->changed;
+      dhcp_on = dm->plan.dhcp_interfaces;
     }
 
-    sc::DnsmasqOptions dm_opts;
-    dm_opts.conf_path = cfg_.dnsmasq_conf;
-    dm_opts.refuse_on_drift = !force;
-    auto dm = sc::ApplyDnsmasq(cfg, dm_opts);
-    if (!dm) {
-      const char* code =
-          dm.error().code == sc::BackendError::kDrift ? "drift"
-          : dm.error().code == sc::BackendError::kToolMissing
-              ? "tool_missing"
-              : "rejected";
-      return MakeErr(req.id, code, dm.error().message);
-    }
-    if (dm->changed) written.push_back(dm->conf_path);
-
-    return MakeOk(req.id, {
+    json body = {
         {"config", SystemConfigPath()},
         {"ok", true},
         {"applied", true},
@@ -4888,10 +5591,27 @@ class FLocalTransport final
         {"leftover", conflicts},
         {"pending", pending},
         {"pending_note", pending_note},
-        {"dhcp_on", dm->plan.dhcp_interfaces},
-        {"note", kDirectNote},
+        {"dhcp_on", dhcp_on},
+        {"note", note},
         {"diagnostics", DiagsToJson(result.diagnostics)},
-    });
+    };
+    // No f-confd, so this process is the apply: it owns the lifecycle
+    // of the units the model implies, including stopping one the model
+    // no longer binds anywhere. `plan.needed` being false is exactly
+    // that case and is reconciled the same way, not skipped — a box
+    // that goes on serving DHCP after `no dhcp` is the same defect as
+    // one that never starts, pointed the other way.
+    if (!ReportServiceUnits(cfg, true, dnsmasq_changed, &body)) {
+      return MakeErr(req.id, "service_not_running",
+          std::format(
+              "the system configuration was written to {} and a "
+              "service it binds is NOT running: {}",
+              SystemConfigPath(),
+              body["services_note"].get<std::string>()),
+          "`show services` reads systemd and the kernel; "
+          "`journalctl -u <unit>` says why");
+    }
+    return MakeOk(req.id, body);
   }
 };
 

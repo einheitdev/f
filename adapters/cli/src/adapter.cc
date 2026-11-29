@@ -13,11 +13,13 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 
 #include "einheit/cli/command_tree.h"
+#include "einheit/cli/history_explorer.h"
 #include "einheit/cli/protocol/envelope.h"
 #include "einheit/cli/render/sparkline.h"
 #include "einheit/cli/render/table.h"
@@ -1561,6 +1563,36 @@ auto RenderEdit(const Response& resp,
   RenderFormatted(t, renderer);
 }
 
+/// The units the model implies, as systemd reported them AFTER the
+/// apply.
+///
+/// This is a different claim from the `applied` row above it, and the
+/// difference is the point: `applied` says the document was installed,
+/// this says whether the service it binds is running. Before the apply
+/// path owned unit lifecycle, `applied: yes` was the only thing an
+/// operator saw and it was true of a box serving nothing.
+///
+/// Every value here comes from `systemctl show` after the action, so a
+/// row cannot agree with the model by construction.
+auto AddServiceRows(Table* t, const json& j) -> void {
+  if (!j.contains("services") || !j["services"].is_array()) return;
+  for (const auto& s : j["services"]) {
+    const bool ok = s.value("ok", false);
+    // Whether a row has anything to say is `UnitOutcome::Silent()`'s
+    // judgement, carried here rather than re-derived: two renderers
+    // with their own copy of "when to stay quiet" is two ways to lose
+    // a finding.
+    if (s.value("quiet", false)) continue;
+    auto sem = Semantic::Bad;
+    if (ok) {
+      sem = s.value("action", "") == "nothing to do" ? Semantic::Dim
+                                                     : Semantic::Good;
+    }
+    AddRow(*t, {Cell{"service", Semantic::Info},
+                Cell{s.value("summary", ""), sem}});
+  }
+}
+
 auto RenderIfaceConfig(const Response& resp,
                        Renderer& renderer) -> void {
   auto j = ParseData(resp);
@@ -1620,6 +1652,7 @@ auto RenderIfaceConfig(const Response& resp,
     row("warning", j["warning"].get<std::string>(),
         Semantic::Warn);
   }
+  AddServiceRows(&t, j);
   if (j.contains("activation_note")) {
     row("note", j["activation_note"].get<std::string>(),
         Semantic::Warn);
@@ -1636,13 +1669,148 @@ auto RenderSetEditor(const Response& resp,
   Table t;
   AddColumn(t, "FIELD", Align::Left, Priority::High);
   AddColumn(t, "VALUE", Align::Left, Priority::High);
+  const auto chosen = j.value("editor", "");
   AddRow(t, {Cell{"editor", Semantic::Info},
-             Cell{j.value("editor", ""),
-                  Semantic::Good}});
-  if (j.contains("config")) {
-    AddRow(t, {Cell{"config", Semantic::Info},
-               Cell{j["config"].get<std::string>(),
+             Cell{chosen.empty() ? "(none chosen)" : chosen,
+                  chosen.empty() ? Semantic::Warn : Semantic::Good}});
+  if (j.contains("state")) {
+    AddRow(t, {Cell{"state", Semantic::Info},
+               Cell{j["state"].get<std::string>(),
+                    j["state"] == "resolved" ? Semantic::Good
+                                             : Semantic::Warn}});
+  }
+  if (j.contains("source") && !chosen.empty()) {
+    AddRow(t, {Cell{"from", Semantic::Info},
+               Cell{j["source"].get<std::string>(), Semantic::Dim}});
+  }
+  // The list is what the box HAS, probed. An operator told
+  // `vim|nano|emacs` on an image carrying none of them is the
+  // rehearsal's finding.
+  if (j.contains("installed")) {
+    std::string have;
+    for (const auto& e : j["installed"]) {
+      if (!have.empty()) have += ", ";
+      have += e.get<std::string>();
+    }
+    AddRow(t, {Cell{"installed", Semantic::Info},
+               Cell{have.empty() ? "none on this box" : have,
+                    have.empty() ? Semantic::Bad : Semantic::Dim}});
+  }
+  for (const char* key : {"config", "preference_file"}) {
+    if (j.contains(key)) {
+      AddRow(t, {Cell{"preference", Semantic::Info},
+                 Cell{j[key].get<std::string>(), Semantic::Dim}});
+      break;
+    }
+  }
+  RenderFormatted(t, renderer);
+}
+
+/// `configure` / `configure force`.
+///
+/// The body is the session id on the first line and, when this
+/// `configure` displaced somebody, three `!key=value` lines after it.
+/// Those lines are the operator-facing half of "a takeover never
+/// silently discards anybody's edits" — printing only "ok" here would
+/// leave the box having quietly ended another operator's session.
+auto RenderConfigure(const Response& resp,
+                     Renderer& renderer) -> void {
+  std::string body(resp.data.begin(), resp.data.end());
+  std::string displaced;
+  std::string session;
+  std::string state;
+  std::string stash;
+  std::istringstream ss(body);
+  std::string line;
+  bool first = true;
+  while (std::getline(ss, line)) {
+    if (first) {
+      first = false;
+      continue;
+    }
+    if (line.starts_with("!displaced_session=")) {
+      session = line.substr(std::strlen("!displaced_session="));
+    } else if (line.starts_with("!displaced_state=")) {
+      state = line.substr(std::strlen("!displaced_state="));
+    } else if (line.starts_with("!displaced=")) {
+      displaced = line.substr(std::strlen("!displaced="));
+    } else if (line.starts_with("!stashed=")) {
+      stash = line.substr(std::strlen("!stashed="));
+    }
+  }
+  Table t;
+  AddColumn(t, "FIELD", Align::Left, Priority::High);
+  AddColumn(t, "VALUE", Align::Left, Priority::High);
+  AddRow(t, {Cell{"configure", Semantic::Info},
+             Cell{"candidate open", Semantic::Good}});
+  if (!displaced.empty()) {
+    // A takeover and a reclaim are not the same event and must not
+    // read as one: the first ends a colleague's live session, the
+    // second cleans up after a connection that dropped.
+    AddRow(t, {Cell{state.empty() ? "displaced" : state.c_str(),
+                    Semantic::Warn},
+               Cell{std::format("{} (session {})", displaced, session),
+                    Semantic::Warn}});
+    AddRow(t, {Cell{"their starting state", Semantic::Info},
+               Cell{stash.empty() ? "not recorded" : stash,
                     Semantic::Dim}});
+    AddRow(t, {Cell{"note", Semantic::Info},
+               Cell{"their uncommitted edits are in the .fw files — "
+                    "`show diff` is against the state they started "
+                    "from",
+                    Semantic::Dim}});
+  }
+  RenderFormatted(t, renderer);
+}
+
+auto RenderConfigureLock(const Response& resp,
+                         Renderer& renderer) -> void {
+  auto j = ParseData(resp);
+  Table t;
+  AddColumn(t, "FIELD", Align::Left, Priority::High);
+  AddColumn(t, "VALUE", Align::Left, Priority::High);
+  if (j.value("held", false) == false && !j.contains("cleared")) {
+    AddRow(t, {Cell{"configure mode", Semantic::Info},
+               Cell{"free", Semantic::Good}});
+  }
+  for (const auto& [key, label] :
+       {std::pair<const char*, const char*>{"holder", "held by"},
+        {"previous_holder", "was held by"},
+        {"session", "session"},
+        {"previous_session", "session"},
+        {"since", "since"},
+        {"client_pid", "their process"},
+        {"client_host", "on host"},
+        {"editor", "editor open"},
+        {"stash", "starting state stashed"}}) {
+    if (!j.contains(key)) continue;
+    const auto& v = j[key];
+    std::string text = v.is_string() ? v.get<std::string>() : v.dump();
+    if (text.empty()) continue;
+    AddRow(t, {Cell{label, Semantic::Info}, Cell{text, Semantic::Dim}});
+  }
+  // Three-valued, and rendered as three different words: a screen that
+  // cannot tell "typing" from "unreachable" is the defect.
+  if (j.contains("holder_state")) {
+    const auto state = j["holder_state"].get<std::string>();
+    AddRow(t, {Cell{"their session", Semantic::Info},
+               Cell{state == "alive" ? "still running"
+                    : state == "gone"
+                        ? "gone — the lock is stale"
+                        : "cannot tell from here",
+                    state == "alive"  ? Semantic::Good
+                    : state == "gone" ? Semantic::Warn
+                                      : Semantic::Warn}});
+  }
+  if (j.value("cleared", false)) {
+    AddRow(t, {Cell{"released", Semantic::Info},
+               Cell{"yes", Semantic::Good}});
+  }
+  if (j.contains("stashes") && !j["stashes"].empty()) {
+    for (const auto& s : j["stashes"]) {
+      AddRow(t, {Cell{"stash", Semantic::Info},
+                 Cell{s.get<std::string>(), Semantic::Dim}});
+    }
   }
   RenderFormatted(t, renderer);
 }
@@ -2053,7 +2221,24 @@ auto RenderShowSystem(const Response& resp, Renderer& renderer)
         << "s left on revision "
         << confirm.value("commit", "?")
         << ". Run `confirm system` to keep this configuration, or "
-           "wait and the previous one is restored.\n\n";
+           "wait and the previous one is restored.\n";
+    // What is watching it, and what it last saw. The countdown alone
+    // does not tell an operator whether to intervene: "the counter has
+    // not moved" and "the unit failed" call for opposite actions with
+    // the same number of seconds left.
+    auto check = confirm.value("check", "");
+    if (!check.empty()) {
+      out << "  check: " << check << " — last verdict "
+          << confirm.value("check_state", "not_run") << " after "
+          << confirm.value("check_runs", "0") << " run(s)\n";
+      auto detail = confirm.value("check_detail", "");
+      if (!detail.empty()) out << "  " << detail << "\n";
+      if (confirm.value("check_state", "") == "abandoned") {
+        out << "  NOTHING IS CHECKING THIS WINDOW — confirm it "
+               "yourself or let it roll back.\n";
+      }
+    }
+    out << "\n";
   }
 
   Table zt;
@@ -2610,16 +2795,56 @@ auto RenderApplySystem(const Response& resp, Renderer& renderer)
   // The countdown is the only thing standing between the operator and
   // a box they cannot reach, so it goes first and it is loud.
   if (j.value("confirm_required", false)) {
-    out << "\nCONFIRM WITHIN "
-        << j.value("confirm_within_s", "?")
-        << "s — run `confirm system`, or the previous "
-           "configuration is restored automatically.\n";
+    auto check = j.value("check", "");
+    if (check.empty()) {
+      out << "\nCONFIRM WITHIN "
+          << j.value("confirm_within_s", "?")
+          << "s — run `confirm system`, or the previous "
+             "configuration is restored automatically.\n";
+    } else {
+      // The check does not replace the operator, it joins them. Both
+      // ways out of the window are named here, because an operator who
+      // can see the check is asking the wrong question needs to know
+      // they can still answer it themselves.
+      out << "\nWATCHING `" << check << "` FOR "
+          << j.value("confirm_within_s", "?")
+          << "s — only a healthy verdict keeps this configuration. "
+             "Anything else, including a check that cannot run, "
+             "restores the previous one.\n"
+          << "`show system` reports what the check last saw; "
+             "`confirm system` keeps this configuration now, "
+             "`rollback system` abandons it now.\n";
+      auto per_run = j.value("check_timeout_s", "");
+      if (!per_run.empty()) {
+        out << "each run of the check is killed after " << per_run
+            << "s"
+            << (j.value("check_repeats", "") == "yes"
+                    ? ", and it is re-read until the window closes"
+                    : ", and it is run once")
+            << "\n";
+      }
+    }
   }
   auto note = j.value("note", "");
   if (!note.empty()) out << note << "\n";
   auto dhcp_on = JoinStrings(j.value("dhcp_on", json::array()));
   if (!dhcp_on.empty()) {
+    // NOTE: this list is derived from the model that generated the
+    // config, so it agrees with the config by construction and is
+    // evidence about nothing — it shares a form of words with
+    // `show services`' ANSWERS ON, which is read from the kernel and
+    // is the column entitled to it. Left as it is here because the
+    // same string is pinned in `f-sysconf apply` and in
+    // `tests/system/test_dhcp_zone_containment.py`; renaming it is
+    // its own change, not a side effect of this one.
     out << "dhcp answers on: " << dhcp_on << "\n";
+  }
+  // What the units the model implies are doing NOW, read back out of
+  // systemd after the apply acted on them. `applied` above is a claim
+  // about files; this is the one about service.
+  for (const auto& s : j.value("services", json::array())) {
+    if (s.value("quiet", false)) continue;
+    out << s.value("summary", "") << "\n";
   }
   // Last, and loudest: "applied" is a claim about files. If the ports
   // this configuration names do not exist yet, the box is not running
@@ -3078,10 +3303,14 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeCheckSystem(),
         MakeApplySystem(),
         MakeApplySystemConfirmed(),
+        MakeApplySystemAuto(),
         MakeConfirmSystem(),
         MakeRollbackSystem(),
         MakeShowLog(),
         MakeConfigure(),
+        MakeConfigureForce(),
+        MakeShowConfigureLock(),
+        MakeClearConfigureLock(),
         MakeCommit(),
         MakeRollbackCandidate(),
         MakeShowDiff(),
@@ -3182,7 +3411,8 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "check_system") {
       RenderCheckSystem(response, renderer);
     } else if (wc == "apply_system" ||
-               wc == "apply_system_confirmed") {
+               wc == "apply_system_confirmed" ||
+               wc == "apply_system_auto") {
       RenderApplySystem(response, renderer);
     } else if (wc == "confirm_system") {
       RenderConfirmSystem(response, renderer);
@@ -3234,7 +3464,12 @@ class FwAdapter final : public cli::ProductAdapter {
       RenderRouteEdit(response, renderer);
     } else if (wc == "show_commits") {
       RenderShowCommits(response, renderer);
-    } else if (wc == "configure" || wc == "commit" ||
+    } else if (wc == "configure" || wc == "configure_force") {
+      RenderConfigure(response, renderer);
+    } else if (wc == "show_configure_lock" ||
+               wc == "clear_configure_lock") {
+      RenderConfigureLock(response, renderer);
+    } else if (wc == "commit" ||
                wc == "rollback" || wc == "show_config" ||
                wc == "show_diff" ||
                wc == "reload_firewall") {
@@ -3254,6 +3489,66 @@ class FwAdapter final : public cli::ProductAdapter {
       const auto body = ParseData(response);
       if (body.is_object()) RenderDiagnostics(body, renderer);
     }
+  }
+
+  /// Which verbs the history explorer may use to reach this box's
+  /// revision records.
+  ///
+  /// All three differ from the framework's, and one of them does not
+  /// exist. `einheit-f` registers the config globals with
+  /// `config_verbs = false` — its `configure`/`commit`/`rollback` are
+  /// the POLICY candidate, and the system configuration is
+  /// `apply system` — so `show commit <id>` and `rollback to <id>`
+  /// are verbs this daemon has never heard of. Declaring that here is
+  /// what makes the browser say "this product exposes no per-commit
+  /// diff verb" instead of rendering an `unknown command` where a
+  /// diff belongs.
+  ///
+  /// The listing is f-confd's, relayed through this adapter's own
+  /// JSON, so the reader for that document is supplied here beside
+  /// the shape it reads. The ORDER is left exactly as f-confd sent
+  /// it: it is the answer to "which revision came before this one",
+  /// and re-sorting it would substitute our ordering for the one
+  /// process that owns it.
+  auto GetCommitSurface() const
+      -> cli::explorer::CommitSurface override {
+    cli::explorer::CommitSurface s;
+    s.list_path = "show commits";
+    s.list_wire = "show_commits";
+    s.diff_path.clear();
+    s.diff_wire.clear();
+    s.rollback_path = "rollback system";
+    s.rollback_wire = "rollback_system";
+    s.parse_list =
+        [](std::string_view body)
+        -> std::vector<cli::explorer::CommitSummary> {
+      std::vector<cli::explorer::CommitSummary> out;
+      json doc;
+      try {
+        doc = json::parse(body);
+      } catch (const std::exception&) {
+        return out;
+      }
+      if (!doc.is_object() || !doc.contains("commits")) return out;
+      const auto& list = doc["commits"];
+      if (!list.is_array()) return out;
+      for (const auto& c : list) {
+        cli::explorer::CommitSummary summary;
+        try {
+          summary.id = static_cast<std::uint64_t>(
+              std::stoull(c.value("id", std::string())));
+        } catch (const std::exception&) {
+          // A revision whose id will not parse is one the browser
+          // must not offer to roll back past. Skipped, not guessed.
+          continue;
+        }
+        summary.author = c.value("by", std::string());
+        summary.timestamp = c.value("at", std::string());
+        out.push_back(std::move(summary));
+      }
+      return out;
+    };
+    return s;
   }
 
   /// Which topics `watch <cmd>` should subscribe to.
@@ -3439,6 +3734,11 @@ class FwAdapter final : public cli::ProductAdapter {
     c.help = "Generate, validate and install the daemon configs "
              "from the system configuration";
     c.role = RoleGate::AdminOnly;
+    // f-confd records the revision and this reply relays its id.
+    // Saying so here is what puts the revision beside the command in
+    // `history` — the CLI reads the id out of THIS reply rather than
+    // counting revisions and pairing them with commands by order.
+    c.produces_commit = true;
     // Deliberately NOT requires_session. The candidate this command
     // needs is f-confd's, which it opens itself; the CLI-side gate
     // added nothing but a `configure` to type first — and one-shot
@@ -3458,6 +3758,7 @@ class FwAdapter final : public cli::ProductAdapter {
     CommandSpec c;
     c.path = "apply system confirmed";
     c.wire_command = "apply_system_confirmed";
+    c.produces_commit = true;
     c.help = "Apply the system configuration and roll it back "
              "automatically unless `confirm system` is run within "
              "the window. Use this for any change that could cut "
@@ -3481,10 +3782,57 @@ class FwAdapter final : public cli::ProductAdapter {
     return c;
   }
 
+  /// The same window as `apply system confirmed`, with a second source
+  /// of confirmation: the box.
+  ///
+  /// The operator's confirm is a message from a management path the
+  /// very change under test may have just broken. `apply system auto`
+  /// adds a check that runs on the box, sees what the box sees, and
+  /// closes the window when — and only when — it says the box is
+  /// healthy. Everything else leaves the deadline exactly where
+  /// `apply system confirmed` would have left it.
+  static auto MakeApplySystemAuto() -> CommandSpec {
+    CommandSpec c;
+    c.path = "apply system auto";
+    c.wire_command = "apply_system_auto";
+    c.produces_commit = true;
+    c.help = "Apply the system configuration and let a health check "
+             "on this box confirm it. Only a healthy verdict keeps "
+             "the change; a check that fails, hangs, crashes or "
+             "cannot be run leaves the automatic rollback to happen, "
+             "which is the safe direction when a change may have cut "
+             "your own access. `confirm system` still confirms early "
+             "and `rollback system` still aborts now.";
+    c.role = RoleGate::AdminOnly;
+    // The check is a phrase of its own, and its length belongs to the
+    // check grammar rather than to this tree.
+    c.variadic = true;
+    // See MakeApplySystem: no CLI-side session gate, so this works
+    // from a single SSH command line — the context it exists for.
+    c.args = {
+        {
+            .name = "minutes",
+            .help = "How long the check has to say the box is healthy",
+            .required = true,
+        },
+        {
+            .name = "check",
+            .help = "service <unit> active | link <interface> up | "
+                    "ping <address> | counter <name> increasing | "
+                    "script <path>",
+            .required = true,
+        },
+    };
+    return c;
+  }
+
   static auto MakeRollbackSystem() -> CommandSpec {
     CommandSpec c;
     c.path = "rollback system";
     c.wire_command = "rollback_system";
+    // A rollback re-applies as a NEW revision, so the entry carries
+    // the id of the revision it created, not the one it restored.
+    c.produces_commit = true;
     c.help = "Restore a system-configuration revision f-confd "
              "recorded — the previous one, or the id from `show "
              "commits`. This is the way back from a `set` verb, "
@@ -3542,6 +3890,44 @@ class FwAdapter final : public cli::ProductAdapter {
              "`commit`. This is the firewall policy — the system "
              "configuration is `apply system`.";
     c.role = RoleGate::AdminOnly;
+    return c;
+  }
+
+  static auto MakeConfigureForce() -> CommandSpec {
+    CommandSpec c;
+    c.path = "configure force";
+    c.wire_command = "configure_force";
+    c.help = "Take configure mode from whoever holds it. Their "
+             "session can no longer commit or roll back, and the "
+             "policy as their `configure` found it is stashed — a "
+             "takeover never silently discards the way back.";
+    c.role = RoleGate::AdminOnly;
+    return c;
+  }
+
+  static auto MakeShowConfigureLock() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show configure lock";
+    c.wire_command = "show_configure_lock";
+    c.help = "Who holds configure mode, since when, whether their "
+             "session is still running, and whether an editor is "
+             "open in it";
+    return c;
+  }
+
+  static auto MakeClearConfigureLock() -> CommandSpec {
+    CommandSpec c;
+    c.path = "clear configure lock";
+    c.wire_command = "clear_configure_lock";
+    c.help = "Free configure mode without taking it — the verb for a "
+             "session whose SSH connection dropped. A holder that is "
+             "demonstrably still running needs the word `force`.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{
+        .name = "force",
+        .help = "Release even a holder that is still running",
+        .required = false,
+    }};
     return c;
   }
 

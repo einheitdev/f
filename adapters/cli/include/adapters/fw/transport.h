@@ -33,7 +33,28 @@ struct FLocalConfig {
   /// Preferred editor (overridden by set editor / $EDITOR).
   std::string editor = "vim";
   /// Persistent config file for CLI preferences.
+  ///
+  /// LEGACY. The editor preference moved to the framework's per-user
+  /// file (`~/.einheit/editor.yaml`, beside `theme.yaml` and
+  /// `aliases.yaml`) because it is an operator preference and not
+  /// device configuration. This path is still READ so a box that
+  /// already had one does not silently lose it across the upgrade.
   std::string config_path;
+  /// Per-user editor preference file. Empty means the framework
+  /// default, `$HOME/.einheit/editor.yaml`.
+  std::string editor_pref_path;
+  /// Durable state for the POLICY candidate: the configure-mode edit
+  /// lock and the stashes a takeover leaves behind.
+  ///
+  /// The policy lifecycle (`configure` / `commit` / `rollback
+  /// candidate` over `/etc/f/*.fw`) used to be a per-process flag, so
+  /// two SSH sessions were two `einheit-f` processes that each thought
+  /// they had configure mode to themselves — and because this
+  /// product's candidate IS the file on disk, each operator's editor
+  /// showed them the other's half-finished work. The lock is the
+  /// framework's (`confd::AcquireEditLock`), one implementation for
+  /// both documents on this box.
+  std::string policy_state_dir = "/var/lib/f/policy";
   /// The appliance system configuration: interfaces, zones, services.
   /// The single source of truth for everything the daemons are told.
   std::string system_config = "/etc/f/system.yaml";
@@ -67,6 +88,11 @@ struct FLocalConfig {
   /// two enumerations that can disagree is the failure this command
   /// exists to report.
   std::string install_tool = "/usr/local/bin/f-install";
+  /// Path to systemctl. The apply path owns the lifecycle of the
+  /// units the model implies (see `f/sysconfig/service_units.h`), and
+  /// this is the binary it runs and reads state back out of. A test
+  /// bench points it at a stub; nothing else should.
+  std::string systemctl_path = "systemctl";
   /// f-confd's control socket. f-confd owns the commit-confirmed
   /// revert timer, which has to outlive the session that armed it —
   /// so applying the system configuration goes through it whenever it

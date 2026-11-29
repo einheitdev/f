@@ -10,11 +10,14 @@
 /// manually via /tmp/test_fwl_xdp during development; full
 /// end-to-end verification with privileges is a future addition.
 
+#include <unistd.h>
+
 #include <gtest/gtest.h>
 
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <thread>
 
@@ -48,14 +51,15 @@ class ReloadIntegrationTest : public ::testing::Test {
     if (!FwlAvailable()) {
       GTEST_SKIP() << "fwl not on PATH";
     }
-    // Per test, not one shared directory. SetUp remove_all's this
-    // path and TearDown removes it again; with every test in the
-    // fixture pointing at the same name, `ctest -j` had one test's
-    // SetUp deleting another's bundle mid-run. The failures moved
-    // around between runs and read as reload bugs, which is why this
-    // fixture had a reputation for being flaky.
+    // Per PROCESS and per test, not one fixed name. `ctest` runs each
+    // discovered test as its own process, so a shared directory means
+    // every parallel sibling's SetUp deletes the tree the others are
+    // working in — which presents as four tests that fail under `-j`
+    // and pass one at a time, i.e. as a flake rather than as the
+    // shared-state bug it is.
     workdir_ = fs::temp_directory_path() /
-               std::format("fwl_reload_int_{}",
+               std::format("fwl_reload_int_{}_{}",
+                           static_cast<long>(::getpid()),
                            ::testing::UnitTest::GetInstance()
                                ->current_test_info()
                                ->name());

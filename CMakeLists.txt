@@ -155,6 +155,7 @@ add_library(libf-sysconfig STATIC
   src/sysconfig/observe.cc
   src/sysconfig/parse.cc
   src/sysconfig/service_status.cc
+  src/sysconfig/service_units.cc
   src/sysconfig/sysctl.cc
   src/sysconfig/storage.cc
   src/sysconfig/validate.cc
@@ -344,6 +345,12 @@ add_subdirectory(
 # ============================================================================
 add_library(libf-confd STATIC
   src/confd/system_backend.cc
+  # The four health checks `commit auto` can arm. They live beside the
+  # backend because they are what f-confd — the process that owns the
+  # revert timer — needs in order to confirm a window itself, and a
+  # probe that ran anywhere else could not confirm a commit that just
+  # cut off management.
+  src/health_probes.cc
 )
 
 target_include_directories(libf-confd PUBLIC
@@ -352,7 +359,9 @@ target_include_directories(libf-confd PUBLIC
 
 target_link_libraries(libf-confd PUBLIC
   libf-sysconfig
+  libf-counters
   einheit_cli
+  cppzmq
 )
 
 # ============================================================================

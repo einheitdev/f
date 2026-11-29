@@ -101,6 +101,8 @@ Every FWL construct is verified against three oracles — spec, AST interpreter,
 - `include/f/protocol.h` — control opcodes, live and retired
 - `src/engine.cc` — control loop and command dispatch
 - `doc/design.md` — full architecture documentation
+- `adapters/cli/src/adapter.cc` `GetCommitSurface()` — which verbs the history explorer may use here. `einheit-f` registers the framework's config globals with `config_verbs = false`, so `show commit <id>` and `rollback to <id>` do not exist on this box; the surface names `show commits` / `rollback system` instead and declares no diff verb rather than sending one the daemon would reject.
+- `tests/pty/suite_shell.py` — `einheit-f` on a real pseudo-terminal (`ctest -R PtyShell`). Covers the surface the office-deployment rehearsal walked — `--help`, `?`, TAB, `--width`, Ctrl-C — plus persistent history, Ctrl-R and the explorer. Brings up its own `f-confd` in a scratch tree with `--no-activate`, so it reloads nothing on the machine running it. The driver is the framework's `cli/tests/pty/ptycli.py`.
 
 ## Deployment
 
