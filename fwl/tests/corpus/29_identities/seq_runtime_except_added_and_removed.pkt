@@ -1,0 +1,33 @@
+name: "adding a more specific prefix carves an except out of a block"
+# ipBlock-with-except written at runtime: a /24 with its own identity
+# inside the allowed /16 takes its hosts out, and removing it puts
+# them back.
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/ipcache.txt"
+  }
+
+  @xdp(eth0)
+  allow if ident(pkt.src_ip, ipcache) == 100
+  default drop
+
+table_data:
+  ipcache: ["10.0.0.0/16=100"]
+
+sequence:
+  - name: inside the /16, allowed
+    builder: tcp(src_ip="10.0.5.7", dst_port=443)
+    expected: { bpf_action: allow }
+  - name: the except arrives
+    table_add:
+      ipcache: ["10.0.5.0/24=200"]
+    builder: tcp(src_ip="10.0.5.7", dst_port=443)
+    expected: { bpf_action: drop }
+  - name: and goes
+    table_del:
+      ipcache: ["10.0.5.0/24"]
+    builder: tcp(src_ip="10.0.5.7", dst_port=443)
+    expected: { bpf_action: allow }

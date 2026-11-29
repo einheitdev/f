@@ -1,0 +1,22 @@
+name: "ident(...) != 5 is true for a different identity"
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/ipcache.txt"
+  }
+
+  @xdp(eth0)
+  drop if ident(pkt.src_ip, ipcache) != 5
+  default allow
+
+table_data:
+  ipcache: ["10.0.0.0/8=6"]
+
+test_packet:
+  builder: udp(src_ip="10.1.2.3", dst_port=53)
+
+expected:
+  compiles: true
+  bpf_action: drop

@@ -1,10 +1,10 @@
 name: "a kind the emitter has no strategy for is refused at parse"
-# Exact-match and port tables are a hash on a scalar, not a prefix
-# trie. Admitting the word without the emission would be worse than
-# refusing it.
+# A tuple key (ip, port, proto) is a hash on a struct, a different
+# emission strategy that DATA_SOURCES.md keeps out of scope. Admitting
+# the word without the emission would be worse than refusing it.
 source_fw: |
-  table ports {
-    kind = port
+  table flows {
+    kind = tuple
     max = 10
     source = "/var/lib/f/feeds/p.txt"
   }

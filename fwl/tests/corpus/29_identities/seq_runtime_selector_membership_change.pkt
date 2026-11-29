@@ -1,0 +1,49 @@
+name: "an identity joining and leaving a selector flips the verdict"
+# The other write an agent makes: the ipcache stays put and the
+# selector gains the client's identity, then loses it.
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/ipcache.txt"
+    writable = true
+  }
+
+  table sel_frontend {
+    kind = ident
+    max = 1024
+    source = "/var/lib/f/tables/sel_frontend.txt"
+    writable = true
+  }
+
+  table sel_api {
+    kind = ident
+    max = 1024
+    source = "/var/lib/f/tables/sel_api.txt"
+    writable = true
+  }
+
+  @xdp(eth0)
+  allow if ident(pkt.src_ip, ipcache) in sel_frontend and ident(pkt.dst_ip, ipcache) in sel_api and pkt.proto == tcp and pkt.dst_port == 80
+  default drop
+
+table_data:
+  ipcache: ["10.0.1.5/32=1235", "10.0.2.9/32=2000"]
+  sel_frontend: [1234]
+  sel_api: [2000]
+
+sequence:
+  - name: identity 1235 is not a frontend
+    builder: tcp(src_ip="10.0.1.5", dst_ip="10.0.2.9", dst_port=80)
+    expected: { bpf_action: drop }
+  - name: 1235 joins the frontend selector
+    table_add:
+      sel_frontend: [1235]
+    builder: tcp(src_ip="10.0.1.5", dst_ip="10.0.2.9", dst_port=80)
+    expected: { bpf_action: allow }
+  - name: and leaves it
+    table_del:
+      sel_frontend: [1235]
+    builder: tcp(src_ip="10.0.1.5", dst_ip="10.0.2.9", dst_port=80)
+    expected: { bpf_action: drop }

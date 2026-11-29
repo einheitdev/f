@@ -132,8 +132,12 @@ def render_condition(node: ast.Condition) -> str:
   Raises Unrenderable for any node kind this build has no form for.
   """
   if isinstance(node, ast.Comparison):
-    return (f"{node.field.name} {node.op} "
-            f"{render_operand(node.operand)}")
+    lhs = node.field.name
+    if node.lookup is not None:
+      # The name as written, alias and all, so the rendered rule reads
+      # like the source line it came from.
+      lhs = f"ident({lhs}, {node.lookup.name})"
+    return f"{lhs} {node.op} {render_operand(node.operand)}"
   if isinstance(node, ast.BoolField):
     return node.field.name
   if isinstance(node, ast.NotOp):

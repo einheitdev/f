@@ -1,0 +1,19 @@
+name: "a learned table cannot carry a value"
+source_fw: |
+  table seen {
+    kind = ipv4
+    value = ident
+    max = 16
+    ttl = 60
+  }
+
+  @xdp(eth0)
+  remember pkt.src_ip in seen
+  drop if pkt.src_ip in seen
+  default allow
+
+test_packet:
+  builder: tcp(src_ip="10.0.0.1", dst_port=80)
+
+expected:
+  compiles: false

@@ -19,7 +19,6 @@ agent-generated code would be a security and correctness footgun for
 zero gain — the mini-language is ~80 lines of straightforward parsing.
 """
 from __future__ import annotations
-import ipaddress
 import re
 import struct
 from dataclasses import dataclass
@@ -28,6 +27,7 @@ from typing import Any
 
 import yaml
 
+from . import table_entries
 from . import topology as topo
 
 
@@ -1297,7 +1297,7 @@ def _parse_table_ops(raw: Any, where: str) -> dict[str, list[str]]:
       )
     for p in prefixes:
       try:
-        ipaddress.ip_network(str(p), strict=False)
+        table_entries.check_shape(p)
       except ValueError as exc:
         raise ValueError(f"{where}[{name}]: {exc}") from exc
     out[name] = [str(p) for p in prefixes]
@@ -1315,8 +1315,13 @@ def _parse_table_data(doc: dict) -> dict[str, list[str]]:
       )
     if not isinstance(prefixes, list):
       raise ValueError(
-        f"table_data[{name}] must be a list of CIDR strings"
+        f"table_data[{name}] must be a list of entries"
       )
+    for x in prefixes:
+      try:
+        table_entries.check_shape(x)
+      except ValueError as exc:
+        raise ValueError(f"table_data[{name}]: {exc}") from exc
     table_data[name] = [str(x) for x in prefixes]
   return table_data
 

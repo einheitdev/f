@@ -1,0 +1,32 @@
+name: "an address the ipcache does not know reads identity 0, world"
+# A miss is a value, not an absence. A selector that holds 0 is the
+# "from anywhere outside the cluster" selector, and it must match an
+# unknown source. An implementation that made a miss false would drop.
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/ipcache.txt"
+  }
+
+  table sel_world {
+    kind = ident
+    max = 16
+    source = "/var/lib/f/tables/sel_world.txt"
+  }
+
+  @xdp(eth0)
+  allow if ident(pkt.src_ip, ipcache) in sel_world
+  default drop
+
+table_data:
+  ipcache: ["10.0.0.0/16=1234"]
+  sel_world: [0]
+
+test_packet:
+  builder: tcp(src_ip="192.0.2.7", dst_port=80)
+
+expected:
+  compiles: true
+  bpf_action: allow

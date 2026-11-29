@@ -1,0 +1,21 @@
+name: "a port table: an unlisted port is not matched"
+source_fw: |
+  table web_ports {
+    kind = port
+    max = 64
+    source = "/var/lib/f/tables/web_ports.txt"
+  }
+
+  @xdp(eth0)
+  allow if pkt.proto == tcp and pkt.dst_port in web_ports
+  default drop
+
+table_data:
+  web_ports: [80, 443]
+
+test_packet:
+  builder: tcp(src_ip="10.0.0.1", dst_port=8443)
+
+expected:
+  compiles: true
+  bpf_action: drop

@@ -15,6 +15,7 @@ from enum import Enum
 from typing import Any
 
 from . import ast
+from . import table_entries
 from . import topology as topo
 
 
@@ -827,6 +828,8 @@ def _eval_tier2_comparison(
   locals_: dict[str, Any],
 ) -> bool:
   """Evaluate a Tier 2 comparison whose lvalue may be a local."""
+  if cmp.lookup is not None:
+    return _eval_ident_compare(cmp, packet, ctx)
   if isinstance(cmp.field, ast.LocalRead):
     lhs = locals_.get(cmp.field.name)
   else:
@@ -881,6 +884,8 @@ def _ip_or_port_or_proto_in(cmp: ast.Comparison, lhs, ctx: "_Ctx") -> bool:
   if isinstance(operand, ast.TableRef):
     if operand.family == "ipv4":
       return _ip_in_set(lhs, operand, ctx)
+    if operand.family == "port":
+      return _table_match(int(lhs), operand, ctx)
     return _ip6_in_set(lhs, operand, ctx)
   if field_name in ast.IP_FIELDS or (
     isinstance(field, ast.LocalRead) and isinstance(operand, ast.GeoIp)
@@ -1889,6 +1894,8 @@ def _eval_comparison(
   for a port on an ICMP packet) — matching the spec's "rule does not
   match" semantics for missing fields.
   """
+  if cmp.lookup is not None:
+    return _eval_ident_compare(cmp, packet, ctx)
   if isinstance(cmp.operand, ast.FlowField):
     # False when no record existed: `!=` has nothing to differ from
     # and `==` has nothing to match. The opening packet of a flow
@@ -1961,7 +1968,7 @@ def _eval_comparison(
     if op == ">=":
       return actual_int >= operand.value  # type: ignore[union-attr]
     if op == "in":
-      return _port_in_set(actual_int, operand)
+      return _port_in_set(actual_int, operand, ctx)
 
   # ICMP/ICMPv6 type and code: u8 integer comparisons (mirror ports).
   if field_name in ast.ICMP_FIELDS or field_name in ast.ICMP6_FIELDS:
@@ -2000,7 +2007,7 @@ def _ip_in_set(ip_value: int, operand: ast.Operand, ctx: "_Ctx") -> bool:
   if isinstance(operand, ast.GeoIp):
     return _geoip_match_v4(ip_value, operand, ctx)
   if isinstance(operand, ast.TableRef):
-    return _table_match(ip_value, operand, ctx, bits_width=32)
+    return _table_match(ip_value, operand, ctx)
   raise TypeError(f"unexpected operand for ip in: {type(operand).__name__}")
 
 
@@ -2026,7 +2033,7 @@ def _ip6_in_set(ip_value: int, operand: ast.Operand, ctx: "_Ctx") -> bool:
   if isinstance(operand, ast.GeoIp):
     return _geoip_match_v6(ip_value, operand, ctx)
   if isinstance(operand, ast.TableRef):
-    return _table_match(ip_value, operand, ctx, bits_width=128)
+    return _table_match(ip_value, operand, ctx)
   raise TypeError(
     f"unexpected operand for ipv6 in: {type(operand).__name__}"
   )
@@ -2111,20 +2118,19 @@ def _remember(rule, packet: dict[str, Any], ctx: "_Ctx") -> None:
     return
   entries.append(entry)
   ctx.table_data[name] = entries
-  # The resolution cache is keyed per table and per width and would
-  # otherwise answer from the set as it stood before this insert.
-  for width in (32, 128):
-    ctx._resolved.pop(("tbl", name, width), None)
+  # The resolution cache is keyed per table and would otherwise answer
+  # from the set as it stood before this insert.
+  ctx._resolved.pop(("tbl", name), None)
 
 
-def _resolve_table(
-  node: ast.TableRef, ctx: "_Ctx", bits_width: int
-) -> list[tuple[int, int]]:
-  """Memoised resolution of a table to a list of (prefix, bits).
+def _resolve_table(node: ast.TableRef, ctx: "_Ctx") -> list:
+  """Memoised resolution of a table to its parsed entries.
 
   Looked up by the CANONICAL name, not the one the reference wrote, so
   an alias and its target read the same set — which is what makes the
-  alias free rather than a second table.
+  alias free rather than a second table. Parsed by `table_entries`,
+  the one model every oracle shares, against the declaration's kind
+  and value type.
 
   Entries of the other family are dropped rather than refused: the
   compiler already refuses a source file whose entries do not match
@@ -2133,39 +2139,67 @@ def _resolve_table(
   either. Silently agreeing with the map is the behaviour that keeps
   the two oracles comparable.
   """
-  key = ("tbl", node.resolved, bits_width)
+  key = ("tbl", node.resolved)
   cached = ctx._resolved.get(key)
   if cached is not None:
     return cached
-  want_v4 = bits_width == 32
-  prefixes: list[tuple[int, int]] = []
-  for cidr in ctx.table_data.get(node.resolved, ()):
-    net = ipaddress.ip_network(cidr, strict=False)
-    if isinstance(net, ipaddress.IPv4Network) != want_v4:
-      continue
-    prefixes.append((int(net.network_address), net.prefixlen))
-  ctx._resolved[key] = prefixes
-  return prefixes
+  out = []
+  for text in ctx.table_data.get(node.resolved, ()):
+    entry = table_entries.parse(node.kind, node.value is not None, text)
+    if entry is not None:
+      out.append(entry)
+  ctx._resolved[key] = out
+  return out
 
 
-def _table_match(
-  ip_value: int, node: ast.TableRef, ctx: "_Ctx", bits_width: int
-) -> bool:
-  """LPM membership of `ip_value` in a table's prefix list.
+def _table_match(value: int, node: ast.TableRef, ctx: "_Ctx") -> bool:
+  """Membership of `value` in a table: any covering prefix, or exact.
 
   A trie answers "is there any covering prefix", so any match wins and
   the longest-prefix rule never changes the ANSWER here — only which
-  entry produced it, which nothing observes. Modelling it as an
-  any-match keeps the interpreter and the kernel trie in agreement on
-  the case where a shorter prefix also covers the address.
+  entry produced it, which membership does not observe.
   """
-  for prefix, bits in _resolve_table(node, ctx, bits_width):
-    if bits == 0:
-      return True
-    mask = ((1 << bits) - 1) << (bits_width - bits)
-    if (ip_value & mask) == (prefix & mask):
-      return True
-  return False
+  found = table_entries.lookup(node.kind, _resolve_table(node, ctx), value)
+  return found is not None
+
+
+def _table_ident(value: int, node: ast.TableRef, ctx: "_Ctx") -> int:
+  """The identity a value table holds for an address, or IDENT_MISS.
+
+  Here the longest-prefix rule DOES change the answer: a /16 mapped to
+  one identity with a /32 inside it mapped to another is an ipBlock
+  with an `except`, and the kernel's trie returns the /32's value for
+  that host. A miss is identity 0, never "no answer".
+  """
+  found = table_entries.lookup(node.kind, _resolve_table(node, ctx), value)
+  return ast.IDENT_MISS if found is None else found.value
+
+
+def _eval_ident_compare(
+  cmp: ast.Comparison, packet: dict[str, Any], ctx: "_Ctx"
+) -> bool:
+  """`ident(<address>, <table>) <op> <operand>`.
+
+  False when the packet carries no such address (a v6 packet asked for
+  pkt.src_ip), exactly as every other comparison on that field is; the
+  emitted program gates the read on the same parse flag.
+  """
+  actual = _packet_value(cmp.field.name, packet)
+  if actual is None:
+    return False
+  if cmp.field.name in ast.IP_FIELDS:
+    addr = _ipv4_to_int(actual)
+  else:
+    addr = _ipv6_to_int(actual)
+  ident = _table_ident(addr, cmp.lookup, ctx)
+  operand = cmp.operand
+  if cmp.op == "==":
+    return ident == operand.value  # type: ignore[union-attr]
+  if cmp.op == "!=":
+    return ident != operand.value  # type: ignore[union-attr]
+  if isinstance(operand, ast.TableRef):
+    return _table_match(ident, operand, ctx)
+  return any(item.value == ident for item in operand.items)  # type: ignore
 
 
 def _resolve_geoip_v4(node: ast.GeoIp, ctx: "_Ctx") -> list[tuple[int, int]]:
@@ -2233,8 +2267,12 @@ def _ipv6_cidr_match(ip_value: int, cidr: ast.Ipv6CidrLiteral) -> bool:
   return (ip_value & mask) == cidr.prefix
 
 
-def _port_in_set(port_value: int, operand: ast.Operand) -> bool:
+def _port_in_set(
+  port_value: int, operand: ast.Operand, ctx: "_Ctx | None" = None
+) -> bool:
   """Membership test for a port field's `in` operator."""
+  if isinstance(operand, ast.TableRef):
+    return _table_match(port_value, operand, ctx)
   if isinstance(operand, ast.RangeLiteral):
     return operand.lo <= port_value <= operand.hi
   if isinstance(operand, ast.ListLiteral):

@@ -113,7 +113,9 @@ def _span(token_or_tree) -> Span:
 # Required rather than defaulted: a table whose capacity or key width
 # was guessed would be wrong silently, and `source` has no sensible
 # default at all.
-_TABLE_ATTRS = frozenset({"kind", "max", "source", "ttl", "writable"})
+_TABLE_ATTRS = frozenset(
+  {"kind", "max", "source", "ttl", "writable", "value"}
+)
 
 # A table is either fed from outside (`source`) or written by rules
 # (`ttl`). Both is contradictory -- an external feed would overwrite
@@ -148,6 +150,44 @@ def _table_writable(name: str, attrs: dict) -> bool:
       message=(
         f"table '{name}' needs 'writable = true' or 'writable = false', "
         f"got '{tok}'"
+      ),
+      span=_span(tok),
+    ))
+  return value
+
+
+def _table_value(name: str, kind: str, attrs: dict) -> str | None:
+  """The `value` attribute of a table, validated; None for a set.
+
+  A table that carries a value maps each key to a u32 identity, read
+  with `ident(field, table)`: the ipcache that turns an address into
+  the identity of the pod behind it (RELEASE_GAP_MAP.md IV-A2). Only
+  an address-keyed table can carry one -- an identity keyed by an
+  identity or a port is not a question any rule asks -- and the type
+  is named rather than implied, so a later value type is a new word
+  and not a reinterpretation of an old one.
+  """
+  tok = attrs.get("value")
+  if tok is None:
+    return None
+  value = str(tok)
+  if value not in ast.TABLE_VALUE_TYPES:
+    raise FwlException(FwlError(
+      category="syntax",
+      message=(
+        f"table '{name}' declares value = {value}; the value types are "
+        f"{', '.join(ast.TABLE_VALUE_TYPES)}"
+      ),
+      span=_span(tok),
+    ))
+  if kind not in ast.TABLE_ADDRESS_KINDS:
+    raise FwlException(FwlError(
+      category="syntax",
+      message=(
+        f"table '{name}' is kind = {kind} and declares a value; only a "
+        f"table keyed by an address (kind = "
+        f"{' | '.join(sorted(ast.TABLE_ADDRESS_KINDS))}) can map it to "
+        f"an identity"
       ),
       span=_span(tok),
     ))
@@ -606,7 +646,28 @@ class _ToAst(Transformer):
         ),
         span=span,
       ))
+    value = _table_value(name, kind, attrs)
     if "ttl" in attrs:
+      if value is not None:
+        raise FwlException(FwlError(
+          category="syntax",
+          message=(
+            f"table '{name}' declares both 'ttl' and 'value'; a rule "
+            f"that remembers an address has no identity to store with "
+            f"it, so a learned table is a set"
+          ),
+          span=_span(attrs["value"]),
+        ))
+      if kind not in ast.TABLE_ADDRESS_KINDS:
+        raise FwlException(FwlError(
+          category="syntax",
+          message=(
+            f"table '{name}' is kind = {kind} with a 'ttl'; rules can "
+            f"only remember an address, so a learned table is kind = "
+            f"ipv4 or kind = ipv6"
+          ),
+          span=_span(attrs["kind"]),
+        ))
       if "writable" in attrs:
         raise FwlException(FwlError(
           category="syntax",
@@ -661,7 +722,7 @@ class _ToAst(Transformer):
       ))
     return ast.TableDecl(
       name=name, kind=kind, max_entries=max_entries, source=source,
-      span=span, writable=_table_writable(name, attrs),
+      span=span, writable=_table_writable(name, attrs), value=value,
     )
 
   def table_alias(self, children) -> ast.TableAlias:
@@ -851,6 +912,27 @@ class _ToAst(Transformer):
     span = getattr(lvalue, "span", None) or _span(lvalue)
     return ast.Comparison(
       field=lvalue, op="in", operand=operand, span=span
+    )
+
+  def ident_call(self, children) -> tuple[ast.FieldRef, ast.TableRef]:
+    """`ident(<address field>, <table>)` -> (field, table reference)."""
+    ident_tok, field_tok, table_tok = children
+    field = ast.FieldRef(name=str(field_tok), span=_span(field_tok))
+    table = ast.TableRef(name=str(table_tok), span=_span(table_tok))
+    return field, table, _span(ident_tok)
+
+  def ident_compare(self, children) -> ast.Comparison:
+    """`ident(f, t) <op> <rvalue>`. The analyzer narrows op and rvalue."""
+    (field, table, span), op, rvalue = children
+    return ast.Comparison(
+      field=field, op=op, operand=rvalue, span=span, lookup=table,
+    )
+
+  def ident_in(self, children) -> ast.Comparison:
+    """`ident(f, t) in <set>`: a list of identities, or a selector table."""
+    (field, table, span), operand = children
+    return ast.Comparison(
+      field=field, op="in", operand=operand, span=span, lookup=table,
     )
 
   def ct_state_list(self, children) -> tuple[ast.CtState, ...]:

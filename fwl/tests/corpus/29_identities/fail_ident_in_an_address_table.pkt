@@ -1,0 +1,24 @@
+name: "an identity tested against an address table is refused"
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 16
+    source = "/var/lib/f/tables/ipcache.txt"
+  }
+
+  table blocked {
+    kind = cidr4
+    max = 16
+    source = "/var/lib/f/tables/blocked.txt"
+  }
+
+  @xdp(eth0)
+  allow if ident(pkt.src_ip, ipcache) in blocked
+  default drop
+
+test_packet:
+  builder: tcp(src_ip="10.0.0.1", dst_port=80)
+
+expected:
+  compiles: false
