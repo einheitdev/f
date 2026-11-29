@@ -280,6 +280,7 @@ add_library(libf-engine STATIC
   src/bundle_verify.cc
   src/config.cc
   src/engine.cc
+  src/health.cc
   src/reload.cc
   src/components.cc
   src/egress_mgr.cc
