@@ -104,3 +104,18 @@ def test_a_sequence_runs_on_one_cpu_and_the_mask_comes_back():
   with pinned_to_one_cpu():
     assert len(os.sched_getaffinity(0)) == 1
   assert os.sched_getaffinity(0) == before
+
+
+def test_capabilities_not_the_uid_decide_whether_bpf_can_load():
+  """Container root has no CAP_BPF; the oracle must skip, not fail."""
+  from fwl.bpf_runner import caps_allow_bpf
+
+  # Full root on a host: every capability.
+  assert caps_allow_bpf("000001ffffffffff")
+  # Default `docker run` root: chown, net_bind_service and friends,
+  # but neither CAP_SYS_ADMIN (21) nor CAP_BPF (39).
+  assert not caps_allow_bpf("00000000a80425fb")
+  # CAP_BPF alone, as a least-privilege test runner would have it.
+  assert caps_allow_bpf(format(1 << 39, "016x"))
+  assert not caps_allow_bpf("")
+  assert not caps_allow_bpf("zz")

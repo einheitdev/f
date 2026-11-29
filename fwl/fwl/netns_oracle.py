@@ -150,9 +150,11 @@ def run(
   root, NetnsError when the child fails (its stderr is the message),
   and subprocess.CalledProcessError when clang does.
   """
-  if os.geteuid() != 0:
+  if not bpf_runner.can_build_netns():
     raise bpf_runner.BpfUnavailable(
-      "a topology case needs root to build its network namespace"
+      "a topology case needs CAP_SYS_ADMIN and CAP_NET_ADMIN to build "
+      "its network namespace (uid 0 in an unprivileged container has "
+      "neither)"
     )
   for i in net.interfaces:
     if i.mac.startswith(_PEER_MAC_PREFIX):

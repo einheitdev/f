@@ -11,7 +11,6 @@ format — and the corpus under tests/corpus/28_zone_egress runs both
 oracles end to end, the BPF one inside a real network namespace.
 """
 import ipaddress
-import os
 import textwrap
 
 import pytest
@@ -409,13 +408,14 @@ class TestNetnsOracle:
     assert names[5] == "off_zone"
     assert "slots" not in names.values()
 
-  @pytest.mark.skipif(os.geteuid() == 0, reason="runs as root")
-  def test_unprivileged_run_is_unavailable_not_failed(self):
+  def test_unprivileged_run_is_unavailable_not_failed(self, monkeypatch):
+    # Container root: uid 0, but no CAP_SYS_ADMIN. Must skip, not fail.
+    monkeypatch.setattr(bpf_runner, "can_build_netns", lambda: False)
     with pytest.raises(bpf_runner.BpfUnavailable):
       netns_oracle.run("", b"", {}, 0, _net(), {})
 
   def test_peer_mac_block_is_reserved(self, monkeypatch):
-    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(bpf_runner, "can_build_netns", lambda: True)
     net = _net(interfaces={"wan0": {"mac": "0a:fe:00:00:00:01"}},
                neighbours=[])
     with pytest.raises(ValueError, match="reserved"):

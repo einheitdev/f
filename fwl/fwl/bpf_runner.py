@@ -197,13 +197,64 @@ _ARCH_INCLUDE_PATHS = [
 ]
 
 
+# Linux capability numbers, from <linux/capability.h>.
+_CAP_SYS_ADMIN = 21
+_CAP_BPF = 39
+
+
+def caps_allow_bpf(cap_eff_hex: str) -> bool:
+  """Whether an effective capability mask may load BPF programs.
+
+  `cap_eff_hex` is the `CapEff:` field of /proc/self/status. CAP_BPF
+  (5.8+) or CAP_SYS_ADMIN suffices.
+  """
+  try:
+    mask = int(cap_eff_hex, 16)
+  except ValueError:
+    return False
+  return bool(mask & (1 << _CAP_BPF) or mask & (1 << _CAP_SYS_ADMIN))
+
+
+_CAP_NET_ADMIN = 12
+
+
+def can_build_netns() -> bool:
+  """Whether this process may create a network namespace and its veths.
+
+  CAP_SYS_ADMIN (unshare/setns) and CAP_NET_ADMIN, read from the
+  effective set. uid 0 alone is not enough: container root has neither.
+  """
+  try:
+    mask = int(_effective_caps() or "0", 16)
+  except ValueError:
+    return False
+  need = (1 << _CAP_SYS_ADMIN) | (1 << _CAP_NET_ADMIN)
+  return mask & need == need
+
+
+def _effective_caps() -> str:
+  """The CapEff field of this process, or '' when it cannot be read."""
+  try:
+    with open("/proc/self/status", encoding="utf-8") as f:
+      for line in f:
+        if line.startswith("CapEff:"):
+          return line.split(":", 1)[1].strip()
+  except OSError:
+    pass
+  return ""
+
+
 def _can_load_bpf() -> bool:
   """Best-effort check for whether we can load a BPF program.
 
-  Returns False when unprivileged_bpf_disabled=2 and we lack
-  CAP_BPF. Used by run() to decide whether to attempt BPF_PROG_LOAD.
+  Reads the effective capabilities rather than the uid. uid 0 used to
+  be taken as permission, but root in an unprivileged container -- a
+  default `docker run`, a GitHub Actions job container -- has neither
+  CAP_BPF nor CAP_SYS_ADMIN, so every load failed with EPERM and 1437
+  tests failed where they should have skipped. A skipped oracle is
+  reported as skipped; a missing privilege must not read as a bug.
   """
-  if os.geteuid() == 0:
+  if caps_allow_bpf(_effective_caps()):
     return True
   try:
     with open(
@@ -212,12 +263,7 @@ def _can_load_bpf() -> bool:
       value = f.read().strip()
   except OSError:
     return False
-  if value == "0":
-    return True
-  # CAP_BPF or CAP_SYS_ADMIN would let us proceed; checking that
-  # without root or capsh is awkward, so we conservatively return
-  # False and let bpf(BPF_PROG_LOAD) be the source of truth.
-  return False
+  return value == "0"
 
 
 def run(
