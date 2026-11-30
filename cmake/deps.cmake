@@ -52,6 +52,17 @@ set(CROW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(CROW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 find_package(OpenSSL REQUIRED)
 
+# Crow's CMakeLists includes its cmake/CPM.cmake, which downloads CPM
+# 0.40.2 from GitHub on every configure. CI configures twice per run,
+# and that download failed with an HTTP error on two runs in a row
+# (2026-11-30). file(DOWNLOAD ... EXPECTED_HASH) skips the fetch when
+# the file is already there with the right hash, so put the vendored
+# copy where Crow looks. The hash is Crow's own pin.
+if(NOT CPM_SOURCE_CACHE AND NOT DEFINED ENV{CPM_SOURCE_CACHE})
+  file(COPY ${CMAKE_CURRENT_LIST_DIR}/vendor/CPM_0.40.2.cmake
+       DESTINATION ${CMAKE_BINARY_DIR}/cmake)
+endif()
+
 FetchContent_Declare(crow
   GIT_REPOSITORY https://github.com/CrowCpp/Crow.git
   GIT_TAG v1.3.0.0
