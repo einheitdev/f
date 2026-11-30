@@ -1,0 +1,36 @@
+name: "adding a backend moves no live socket; a new one may go to the newcomer"
+# 40011 is on .22 with three backends and on .21 with two (see the removal
+# sequence): with .22 added later, a live socket on .21 stays there, and a
+# new socket on the same tuple goes to .22, the slot's new winner.
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services sockets = host }
+
+  @tc_ingress(pods)
+  allow
+
+table_data:
+  services: ["10.96.0.10:53/udp=7"]
+  svc_backends: ["7/10.244.0.20:8080", "7/10.244.0.21:8080"]
+
+steps:
+  - {op: sendto, proto: udp, socket: live, bind: "10.0.0.1:40011", dst: "10.96.0.10:53", expect: {backend: "10.244.0.21:8080"}}
+  - table_add: {svc_backends: ["7/10.244.0.22:8080"]}
+  - {op: sendto, proto: udp, socket: live, dst: "10.96.0.10:53", expect: {backend: "10.244.0.21:8080", from: "10.96.0.10:53"}}
+  - {op: sendto, proto: udp, bind: "10.0.0.1:40012", dst: "10.96.0.10:53", expect: {backend: "10.244.0.22:8080", from: "10.96.0.10:53"}}
+
+expected:
+  sock_stats: {sendmsg: 3, selected: 2, reversed: 3}

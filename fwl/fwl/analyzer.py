@@ -961,8 +961,55 @@ def _bind_services(program: ast.Program) -> None:
       ))
     e.backends.name = back.name
     _imply_both_hooks(program, e, have)
+  _bind_sockets(program)
   _bind_masquerade(program, decls, aliases, have)
   _bind_tunnel(program, decls, aliases, have)
+
+
+def _bind_sockets(program: ast.Program) -> None:
+  """Check each endpoints zone's `sockets = host` (socket-level LB).
+
+  The socket programs translate the zone's own frontends, so the zone
+  must name `services`. A bundle has one socket object and `fd` puts it
+  on one cgroup, so at most one zone may ask for it: two would be two
+  translations of one connect, and the second would read a backend as
+  if it were a frontend. A tunnel zone translates nothing (see
+  `_bind_tunnel`), so it has no frontends to offer either.
+  """
+  first = None
+  for e in program.endpoints:
+    if e.sockets is None:
+      continue
+    if e.services is None:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"endpoints '{e.name}' has sockets = {e.sockets} and no "
+          f"services; the node's sockets are translated with the "
+          f"zone's own frontends, so name them (services = <table>)"
+        ),
+        span=e.sockets_span or e.span,
+      ))
+    if first is not None:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"endpoints '{first.name}' and '{e.name}' both have sockets = "
+          f"host; a node's sockets are translated once, by one set of "
+          f"cgroup programs, so name one zone"
+        ),
+        span=e.sockets_span or e.span,
+      ))
+    first = e
+
+
+def socket_zone(program: ast.Program) -> "ast.EndpointsDecl | None":
+  """The endpoints zone whose frontends the node's sockets are
+  translated with (`sockets = host`), or None."""
+  for e in getattr(program, "endpoints", ()):
+    if e.sockets is not None and e.services is not None:
+      return e
+  return None
 
 
 def _bind_tunnel(program: ast.Program, decls: dict, aliases: dict,

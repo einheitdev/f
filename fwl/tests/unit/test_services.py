@@ -528,19 +528,22 @@ class TestTheCorpusIsNotVacuous:
      "__u32 sport = bpf_ntohs(f->sport);"),
     # A remembered backend used without asking whether it is live.
     ("pass_flow_whose_backend_left_is_reselected",
-     "    if (bpf_map_lookup_elem(&fwl_tbl_1, &bk)) {",
-     "    if (1) {"),
+     "      fwl_svc_alive(number, fw->ip, fw->port)) {\n"
+     "    be.ip = fw->ip;",
+     "      1) {\n    be.ip = fw->ip;"),
     # A remembered backend never used.
     ("pass_flow_keeps_the_backend_it_was_given",
-     "  if (fw && fw->number == number) {", "  if (0) {"),
+     "  if (fw && fw->number == number &&", "  if (0 &&"),
     # The service number not checked against the remembered one.
     ("pass_remembered_backend_of_another_service_is_ignored",
-     "  if (fw && fw->number == number) {", "  if (fw) {\n    number = fw->number;"),
+     "  if (fw && fw->number == number &&",
+     "  if (fw && (number = fw->number, 1) &&"),
     # No backend reads as "leave it alone".
     ("pass_frontend_with_no_backend_drops",
-     "    if (!lb || lb->count == 0) {\n"
+     "    if (fwl_svc_select(&f, number, affinity, &be)) {\n"
      "      fwl_svc_stat(FWL_SVC_STAT_NO_BACKEND);\n      return XDP_DROP;",
-     "    if (!lb || lb->count == 0) {\n      return FWL_CONTINUE;"),
+     "    if (fwl_svc_select(&f, number, affinity, &be)) {\n"
+     "      return FWL_CONTINUE;"),
     # The hairpin's source left as the pod's own address.
     ("pass_hairpin_hands_the_packet_back_from_the_service",
      "    if (fwl_svc_rewrite(ctx, proto, FWL_SVC_SADDR, f.saddr, f.daddr,",

@@ -1,0 +1,32 @@
+name: "a frontend reaches only the backends filed under its own number"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services sockets = host }
+
+  @tc_ingress(pods)
+  allow
+
+table_data:
+  services: ["10.96.0.10:80/tcp=7", "10.96.0.11:80/tcp=8"]
+  svc_backends: ["7/10.244.0.20:8080", "8/10.244.0.30:8080", "8/10.244.0.31:8080"]
+
+steps:
+  - {op: connect, proto: tcp, dst: "10.96.0.10:80", expect: {backend: "10.244.0.20:8080", peer: "10.96.0.10:80"}}
+  - {op: connect, proto: tcp, dst: "10.96.0.10:80", expect: {backend: "10.244.0.20:8080", peer: "10.96.0.10:80"}}
+  - {op: connect, proto: tcp, dst: "10.96.0.11:80", expect: {backend: ["10.244.0.30:8080", "10.244.0.31:8080"], peer: "10.96.0.11:80"}}
+
+expected:
+  sock_stats: {connect: 3, selected: 3, reversed: 3}

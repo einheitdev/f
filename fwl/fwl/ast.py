@@ -823,6 +823,15 @@ class EndpointsDecl:
   # decapsulated, checks the inner source against the node it came
   # from, and stamps the carried identity on the packet before its rules.
   tunnel: "TableRef | None" = None
+  # Socket-level Services (`{ sockets = host }`): the zone's frontends
+  # are also translated for the node's own sockets -- the node's
+  # processes and hostNetwork pods -- by cgroup programs at connect and
+  # sendmsg time (connect4 / sendmsg4), with the frontend given back to
+  # the application at recvmsg and getpeername. Needs `services`. One
+  # object per bundle (`fwl_sock.bpf.o`), which `fd` attaches to a
+  # cgroup; the per-packet translation at the veth is unchanged.
+  sockets: str | None = None
+  sockets_span: "Span | None" = None
 
   @property
   def translates_addresses(self) -> bool:

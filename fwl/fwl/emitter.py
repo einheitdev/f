@@ -591,6 +591,53 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     ),
   ),
   _MapKind(
+    r"fwl_sock_fwd", MapScope.SHARED,
+    "socket-level Services: the backend each node socket was given for "
+    "a frontend, keyed by the socket's cookie. One per node, like the "
+    "sockets it is about",
+    lifetime=MapLifetime.FLOW,
+    lifetime_why=(
+      "keyed by a socket, which no policy defines. Discarding it on a "
+      "reload would reselect a long-lived UDP socket's backend on its "
+      "next datagram, moving it if its slot had gone to a newer backend"
+    ),
+  ),
+  _MapKind(
+    r"fwl_sock_rev", MapScope.SHARED,
+    "socket-level Services: (socket, backend) -> the frontend the "
+    "socket asked for, read at recvmsg and getpeername. Written and "
+    "read by the one socket object",
+    lifetime=MapLifetime.FLOW,
+    lifetime_why=(
+      "keyed by live sockets. Losing it on a reload would have every "
+      "UDP client translated before it read its answers from the "
+      "backend's own address, which a resolver refuses"
+    ),
+  ),
+  _MapKind(
+    r"fwl_sock_stats", MapScope.SHARED,
+    "socket-level Services: per-CPU counts of connects and datagrams "
+    "translated, new choices, refusals for want of a backend, reverse "
+    "translations, and frontends asked for from another namespace. A "
+    "property of the node, read as one figure",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "a tally of what the running programs did; a reload starts it "
+      "again, as it starts every other counter"
+    ),
+  ),
+  _MapKind(
+    r"fwl_sock_cfg", MapScope.PRIVATE,
+    "the socket object's own: the cookie of the network namespace "
+    "whose sockets it translates, which `fd` writes into the object it "
+    "has just loaded. Never pinned: nothing else reads it",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "written by `fd` at every load before the programs go on, from "
+      "the namespace it runs in; nothing is lost by dropping it"
+    ),
+  ),
+  _MapKind(
     r"fwl_tun_stats", MapScope.SHARED,
     "Encapsulation: per-CPU counts of packets given a tunnel key and "
     "packets decapsulated, and of each reason one was dropped (no "
@@ -693,7 +740,8 @@ def persistent_map_names(
       continue
     if kind.lifetime is not MapLifetime.FLOW:
       continue
-    if kind.base in ("fwl_flow", SVC_FWD_MAP, SVC_REV_MAP):
+    if kind.base in ("fwl_flow", SVC_FWD_MAP, SVC_REV_MAP, SOCK_FWD_MAP,
+                     SOCK_REV_MAP):
       # Program-dependent, like a table: a unit that never reads
       # flow.<field> declares no such map, and naming it here would
       # send `fd` looking for a pin no object contains. Added below
@@ -725,6 +773,8 @@ def persistent_map_names(
       names.extend((SVC_FWD_MAP, SVC_REV_MAP))
     for name in sorted(lb_names):
       names.append(name)
+    if analyzer.socket_zone(program) is not None:
+      names.extend((SOCK_FWD_MAP, SOCK_REV_MAP))
   return tuple(names)
 
 
@@ -1758,12 +1808,12 @@ struct {{
 }} {stats_map} SEC(".maps");
 """
 
-_SVC_HELPERS_TEMPLATE = """\
-static __always_inline void fwl_svc_stat(__u32 slot) {{
-  __u64 *c = bpf_map_lookup_elem(&{stats_map}, &slot);
-  if (c) __sync_fetch_and_add(c, 1);
-}}
-
+# The selection, and nothing that reads a packet: the per-packet
+# translation (`_SVC_HELPERS_TEMPLATE`) and the socket programs
+# (`_SOCK_TEMPLATE`) both choose a backend through these functions, so
+# a flow the node's socket and a pod's packet would hash alike lands on
+# the same backend by construction, not by two copies agreeing.
+_SVC_SELECT_TEMPLATE = """\
 // MurmurHash3's finaliser, and the flow hash built from it: the same
 // arithmetic as fwl/fwl/service_lb.py, on host-order values.
 static __always_inline __u32 fwl_svc_mix(__u32 h) {{
@@ -1783,6 +1833,41 @@ static __always_inline __u32 fwl_svc_flow_hash(
   h = fwl_svc_mix(h ^ ((sport << 16) | bpf_ntohs(f->dport)));
   return fwl_svc_mix(h ^ f->proto);
 }}
+
+// Whether `ip:port` is still a backend of service `number`: a flow
+// keeps the backend it was given for as long as it is.
+static __always_inline int fwl_svc_alive(__u32 number, __be32 ip,
+                                         __be16 port) {{
+  struct fwl_be_key bk = {{
+    .number = number, .ip = ip, .port = port, .pad = 0 }};
+  return bpf_map_lookup_elem(&{be_map}, &bk) != 0;
+}}
+
+// The backend of a new flow `f` to service `number`: the slot its hash
+// names in the selection table `fd` derived from the backend table.
+// 0, or -1 when the service has no backend.
+static __always_inline int fwl_svc_select(const struct fwl_svc_flow *f,
+                                          __u32 number, int affinity,
+                                          struct fwl_be *out) {{
+  struct fwl_svc_lb *lb = bpf_map_lookup_elem(&{lb_map}, &number);
+  if (!lb || lb->count == 0) return -1;
+  __u32 idx = fwl_svc_flow_hash(f, affinity) % FWL_SVC_SLOTS;
+  // The verifier does not carry a range through `%`, and clang drops
+  // a bound it can prove redundant; the empty asm keeps the bound in
+  // the program for the verifier to read.
+  asm volatile("" : "+r"(idx));
+  if (idx >= FWL_SVC_SLOTS) return -1;
+  *out = lb->slot[idx];
+  return out->ip ? 0 : -1;
+}}
+"""
+
+_SVC_HELPERS_TEMPLATE = """\
+static __always_inline void fwl_svc_stat(__u32 slot) {{
+  __u64 *c = bpf_map_lookup_elem(&{stats_map}, &slot);
+  if (c) __sync_fetch_and_add(c, 1);
+}}
+""" + _SVC_SELECT_TEMPLATE + """
 
 // Untagged IPv4 with no options, TCP or UDP, not a fragment: the one
 // shape a frontend can be translated in. Anything else is left alone
@@ -1895,29 +1980,14 @@ static __always_inline int fwl_svc_xlate(struct __sk_buff *ctx) {{
   struct fwl_be be = {{}};
   int fresh = 1;
   struct fwl_svc_fwd_val *fw = bpf_map_lookup_elem(&{fwd_map}, &f);
-  if (fw && fw->number == number) {{
-    struct fwl_be_key bk = {{
-      .number = number, .ip = fw->ip, .port = fw->port, .pad = 0 }};
-    if (bpf_map_lookup_elem(&{be_map}, &bk)) {{
-      be.ip = fw->ip;
-      be.port = fw->port;
-      fresh = 0;
-    }}
+  if (fw && fw->number == number &&
+      fwl_svc_alive(number, fw->ip, fw->port)) {{
+    be.ip = fw->ip;
+    be.port = fw->port;
+    fresh = 0;
   }}
   if (fresh) {{
-    struct fwl_svc_lb *lb = bpf_map_lookup_elem(&{lb_map}, &number);
-    if (!lb || lb->count == 0) {{
-      fwl_svc_stat(FWL_SVC_STAT_NO_BACKEND);
-      return XDP_DROP;
-    }}
-    __u32 idx = fwl_svc_flow_hash(&f, affinity) % FWL_SVC_SLOTS;
-    // The verifier does not carry a range through `%`, and clang drops
-    // a bound it can prove redundant; the empty asm keeps the bound in
-    // the program for the verifier to read.
-    asm volatile("" : "+r"(idx));
-    if (idx >= FWL_SVC_SLOTS) return XDP_DROP;
-    be = lb->slot[idx];
-    if (!be.ip) {{
+    if (fwl_svc_select(&f, number, affinity, &be)) {{
       fwl_svc_stat(FWL_SVC_STAT_NO_BACKEND);
       return XDP_DROP;
     }}
@@ -2009,10 +2079,23 @@ def _emit_services(
   pinned: bool,
 ) -> tuple[str, str]:
   """(map declarations, helpers) for a tc object of a Services zone."""
+  fmt = _svc_format(e, decls)
+  decl = _maybe_pin(_SVC_DECL_TEMPLATE.format(**fmt), pinned)
+  helpers = _SVC_HELPERS_TEMPLATE.format(**fmt)
+  if hook == ast.HOOK_TC_INGRESS:
+    helpers += _SVC_XLATE_TEMPLATE.format(**fmt)
+  else:
+    helpers += _SVC_OUT_TEMPLATE.format(**fmt)
+  return decl, helpers
+
+
+def _svc_format(e: ast.EndpointsDecl,
+                decls: dict[str, ast.TableDecl]) -> dict:
+  """The substitutions of the Services templates for zone `e`."""
   svc_decl = decls[e.services.resolved]
   be_decl = decls[e.backends.resolved]
   names = MapNames()
-  fmt = {
+  return {
     "slots": svc_decl.slots,
     "svc_max": svc_decl.max_entries,
     "be_max": be_decl.max_entries,
@@ -2026,19 +2109,314 @@ def _emit_services(
     "remote_reset": SVC_CB_RESET if e.snat_remote else "",
     "remote_mark": SVC_REMOTE_MARK if e.snat_remote else "",
   }
-  decl = _maybe_pin(_SVC_DECL_TEMPLATE.format(**fmt), pinned)
-  helpers = _SVC_HELPERS_TEMPLATE.format(**fmt)
-  if hook == ast.HOOK_TC_INGRESS:
-    helpers += _SVC_XLATE_TEMPLATE.format(**fmt)
-  else:
-    helpers += _SVC_OUT_TEMPLATE.format(**fmt)
-  return decl, helpers
 
 
 def _route_through_svc_out(text: str) -> str:
   """Every pass of a @tc_egress body, through the reverse translation."""
   text = text.replace("return XDP_PASS;", "return fwl_svc_out(ctx);")
   return text.replace("return _r;", "return fwl_svc_out_r(ctx, _r);")
+
+
+# --- Socket-level Services (cgroup sock_addr) --------------------------
+#
+# `endpoints <zone> { services = <table> sockets = host }` also
+# translates the zone's frontends for the node's OWN sockets: processes
+# on the node and hostNetwork pods, whose packets never cross a pod's
+# veth and so never meet the per-packet translation. One object per
+# bundle, `fwl_sock.bpf.o`, with four cgroup programs `fd` attaches to a
+# cgroup v2 directory (the node's root):
+#
+#   * connect4 / sendmsg4: a destination that is a frontend becomes one
+#     of its backends BEFORE the kernel routes anything, so every packet
+#     of the flow leaves addressed to the backend. The per-packet
+#     translation at a veth then sees a backend and not a frontend, and
+#     leaves it alone: a flow chosen at the socket is never translated
+#     twice. Nothing is rewritten per packet, and NetworkPolicy at the
+#     backend reads the node's own address, as for any connection the
+#     node makes to a pod.
+#   * recvmsg4 / getpeername4: the backend reads as the frontend again,
+#     so a UDP client checking where its answer came from (a resolver)
+#     and an application asking for its peer see what they asked for.
+#
+# The backend is chosen by the very functions the per-packet path uses
+# (`_SVC_SELECT_TEMPLATE`: the flow hash, the slot, the liveness check)
+# over the same pinned maps. The one difference is what the flow IS at
+# the hook: the kernel picks an unbound socket's address and port only
+# after connect4 has run, so the socket path hashes the tuple as the
+# socket knows it -- its bound address and port, a sendmsg's source,
+# and for a port the kernel has not chosen yet a stand-in drawn from the
+# socket's cookie. For a socket bound before it connects, and for every
+# UDP socket past its first send, that IS the 5-tuple, and the choice is
+# exactly the per-packet path's for it. Each socket keeps its backend
+# (`fwl_sock_fwd`, keyed by its cookie and the frontend) for as long as
+# that backend lives, as a flow does in `fwl_svc_fwd`.
+#
+# Only sockets in the network namespace `fd` runs in are translated:
+# `fd` writes that namespace's cookie into `fwl_sock_cfg` before the
+# programs go on. A pod's socket is in the pod's namespace and is left
+# to the pod's veth, where its NetworkPolicy is judged on the backend
+# with the pod's identity; until `fd` has written a cookie nothing is
+# translated.
+SOCK_SOURCE = "fwl_sock.bpf.c"
+SOCK_CFG_MAP = "fwl_sock_cfg"
+SOCK_STATS_MAP = "fwl_sock_stats"
+SOCK_FWD_MAP = "fwl_sock_fwd"
+SOCK_REV_MAP = "fwl_sock_rev"
+# Attach type (as `fd` and the oracle name it) -> entry program.
+SOCK_PROGRAMS = {
+  "connect4": "fwl_sock_conn4",
+  "sendmsg4": "fwl_sock_send4",
+  "recvmsg4": "fwl_sock_recv4",
+  "getpeername4": "fwl_sock_peer4",
+}
+
+_SOCK_CFG_DECL = """\
+// Written by fd at every load, before the programs go on: the cookie
+// of the network namespace whose sockets are translated (fd's own).
+struct fwl_sock_cfg {
+  __u64 netns;
+};
+
+struct {
+  __uint(type, BPF_MAP_TYPE_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, struct fwl_sock_cfg);
+} fwl_sock_cfg SEC(".maps");
+"""
+
+_SOCK_DECL_TEMPLATE = """\
+#define FWL_SOCK_STAT_CONNECT     0
+#define FWL_SOCK_STAT_SENDMSG     1
+#define FWL_SOCK_STAT_SELECTED    2
+#define FWL_SOCK_STAT_NO_BACKEND  3
+#define FWL_SOCK_STAT_REVERSED    4
+#define FWL_SOCK_STAT_OTHER_NETNS 5
+#define FWL_SOCK_STAT_SLOTS       6
+
+// A socket and an address it was translated from (fwl_sock_fwd: the
+// frontend) or to (fwl_sock_rev: the backend).
+struct fwl_sock_key {{
+  __u64 cookie;
+  __be32 addr;
+  __be16 port;
+  __u8 proto;
+  __u8 pad;
+}};
+
+struct fwl_sock_rev_val {{
+  __be32 vip;
+  __be16 port;
+  __u16 pad;
+}};
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __type(key, struct fwl_sock_key);
+  __type(value, struct fwl_svc_fwd_val);
+  __uint(max_entries, {flow_max});
+}} fwl_sock_fwd SEC(".maps");
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __type(key, struct fwl_sock_key);
+  __type(value, struct fwl_sock_rev_val);
+  __uint(max_entries, {flow_max});
+}} fwl_sock_rev SEC(".maps");
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, FWL_SOCK_STAT_SLOTS);
+  __type(key, __u32);
+  __type(value, __u64);
+}} fwl_sock_stats SEC(".maps");
+"""
+
+_SOCK_TEMPLATE = """\
+static __always_inline void fwl_sock_stat(__u32 slot) {{
+  __u64 *c = bpf_map_lookup_elem(&fwl_sock_stats, &slot);
+  if (c) __sync_fetch_and_add(c, 1);
+}}
+
+// Whether the socket lives in the namespace fd runs in -- the node's.
+static __always_inline int fwl_sock_in_host(struct bpf_sock_addr *ctx) {{
+  __u32 zero = 0;
+  struct fwl_sock_cfg *c = bpf_map_lookup_elem(&fwl_sock_cfg, &zero);
+  if (!c || !c->netns) return 0;
+  return bpf_get_netns_cookie(ctx) == c->netns;
+}}
+
+// IPPROTO_TCP for a stream socket, IPPROTO_UDP for a datagram one, 0 for
+// anything else (ping sockets, SCTP, raw), which is left alone.
+static __always_inline __u8 fwl_sock_proto(struct bpf_sock_addr *ctx) {{
+  __u32 p = ctx->protocol;
+  // SOCK_STREAM is 1 and SOCK_DGRAM 2; <linux/net.h> does not compile
+  // under `clang -target bpf`.
+  if (p == IPPROTO_TCP && ctx->type == 1) return IPPROTO_TCP;
+  if (p == IPPROTO_UDP && ctx->type == 2) return IPPROTO_UDP;
+  return 0;
+}}
+
+// The flow as the socket knows it at the hook: its bound address (or a
+// sendmsg's `src`) and its bound port; a port the kernel has not chosen
+// yet is a stand-in drawn from the socket's cookie.
+static __always_inline void fwl_sock_flow(struct bpf_sock_addr *ctx,
+                                          __be32 src, __u64 cookie,
+                                          __u8 proto,
+                                          struct fwl_svc_flow *f) {{
+  struct bpf_sock *sk = ctx->sk;
+  __be32 saddr = src;
+  __u32 sport = 0;
+  if (sk) {{
+    if (!saddr) saddr = sk->src_ip4;
+    sport = sk->src_port;
+  }}
+  if (!sport)
+    sport = fwl_svc_mix((__u32)cookie ^ (__u32)(cookie >> 32)) & 0xFFFFu;
+  f->saddr = saddr;
+  f->daddr = ctx->user_ip4;
+  f->sport = bpf_htons((__u16)sport);
+  f->dport = (__be16)ctx->user_port;
+  f->proto = proto;
+}}
+
+// connect (`send` 0) or sendmsg (`send` 1) to a frontend: the address
+// becomes one of its backends. 1 lets the call go on; 0 refuses it
+// (EPERM) -- a frontend with no backend, as the per-packet path drops.
+static __always_inline int fwl_sock_xlate(struct bpf_sock_addr *ctx,
+                                          __be32 src, int send) {{
+  __u8 proto = fwl_sock_proto(ctx);
+  if (!proto) return 1;
+  struct fwl_svc_key k = {{
+    .vip = ctx->user_ip4, .port = (__be16)ctx->user_port,
+    .proto = proto, .pad = 0 }};
+  __u32 *sv = bpf_map_lookup_elem(&{svc_map}, &k);
+  if (!sv) return 1;
+  if (!fwl_sock_in_host(ctx)) {{
+    fwl_sock_stat(FWL_SOCK_STAT_OTHER_NETNS);
+    return 1;
+  }}
+  __u32 number = *sv & FWL_SVC_NUMBER_MASK;
+  int affinity = (*sv & FWL_SVC_AFFINITY) != 0;
+  __u64 cookie = bpf_get_socket_cookie(ctx);
+
+  // The backend this socket already has for this frontend, if it is
+  // still a backend; else a new choice.
+  struct fwl_sock_key fk = {{
+    .cookie = cookie, .addr = k.vip, .port = k.port, .proto = proto,
+    .pad = 0 }};
+  struct fwl_be be = {{}};
+  struct fwl_svc_fwd_val *fw = bpf_map_lookup_elem(&fwl_sock_fwd, &fk);
+  if (fw && fw->number == number &&
+      fwl_svc_alive(number, fw->ip, fw->port)) {{
+    be.ip = fw->ip;
+    be.port = fw->port;
+  }} else {{
+    struct fwl_svc_flow f = {{}};
+    fwl_sock_flow(ctx, src, cookie, proto, &f);
+    if (fwl_svc_select(&f, number, affinity, &be)) {{
+      fwl_sock_stat(FWL_SOCK_STAT_NO_BACKEND);
+      return 0;
+    }}
+    struct fwl_svc_fwd_val nv = {{
+      .ip = be.ip, .port = be.port, .pad = 0, .number = number }};
+    bpf_map_update_elem(&fwl_sock_fwd, &fk, &nv, BPF_ANY);
+    fwl_sock_stat(FWL_SOCK_STAT_SELECTED);
+  }}
+
+  // What the backend reads as when the socket asks (recvmsg,
+  // getpeername).
+  struct fwl_sock_key rk = {{
+    .cookie = cookie, .addr = be.ip, .port = be.port, .proto = proto,
+    .pad = 0 }};
+  struct fwl_sock_rev_val want = {{
+    .vip = k.vip, .port = k.port, .pad = 0 }};
+  struct fwl_sock_rev_val *have = bpf_map_lookup_elem(&fwl_sock_rev, &rk);
+  if (!have || have->vip != want.vip || have->port != want.port)
+    bpf_map_update_elem(&fwl_sock_rev, &rk, &want, BPF_ANY);
+
+  ctx->user_ip4 = be.ip;
+  ctx->user_port = be.port;
+  fwl_sock_stat(send ? FWL_SOCK_STAT_SENDMSG : FWL_SOCK_STAT_CONNECT);
+  return 1;
+}}
+
+// recvmsg / getpeername: a backend this socket was translated to reads
+// as the frontend it asked for.
+static __always_inline void fwl_sock_unxlate(struct bpf_sock_addr *ctx) {{
+  __u8 proto = fwl_sock_proto(ctx);
+  if (!proto) return;
+  struct fwl_sock_key rk = {{
+    .cookie = bpf_get_socket_cookie(ctx), .addr = ctx->user_ip4,
+    .port = (__be16)ctx->user_port, .proto = proto, .pad = 0 }};
+  struct fwl_sock_rev_val *rv = bpf_map_lookup_elem(&fwl_sock_rev, &rk);
+  if (!rv) return;
+  ctx->user_ip4 = rv->vip;
+  ctx->user_port = rv->port;
+  fwl_sock_stat(FWL_SOCK_STAT_REVERSED);
+}}
+
+SEC("cgroup/connect4")
+int fwl_sock_conn4(struct bpf_sock_addr *ctx) {{
+  return fwl_sock_xlate(ctx, 0, 0);
+}}
+
+SEC("cgroup/sendmsg4")
+int fwl_sock_send4(struct bpf_sock_addr *ctx) {{
+  return fwl_sock_xlate(ctx, ctx->msg_src_ip4, 1);
+}}
+
+SEC("cgroup/recvmsg4")
+int fwl_sock_recv4(struct bpf_sock_addr *ctx) {{
+  fwl_sock_unxlate(ctx);
+  return 1;
+}}
+
+SEC("cgroup/getpeername4")
+int fwl_sock_peer4(struct bpf_sock_addr *ctx) {{
+  fwl_sock_unxlate(ctx);
+  return 1;
+}}
+
+char _license[] SEC("license") = "GPL";
+"""
+
+
+def sock_stat_names(c_source: str) -> dict[int, str]:
+  """Slot -> name for `fwl_sock_stats`, read off the emitted #defines."""
+  return {
+    int(n): name.lower() for name, n in re.findall(
+      r"#define FWL_SOCK_STAT_(\w+)\s+(\d+)", c_source)
+    if name != "SLOTS"
+  }
+
+
+def emit_socket_object(program: ast.Program,
+                       pinned: bool = True) -> str | None:
+  """The bundle's socket object (`fwl_sock.bpf.c`), or None when no
+  endpoints zone has `sockets = host`.
+
+  Its Services maps are the per-packet translation's, declared from the
+  same template and pinned by name, so `fd`'s one table write and one
+  selection-map derivation serve both paths; `_check_bundle_pinned_maps`
+  holds the declarations identical across the bundle. `pinned` False is
+  the oracle's single object, which seeds its own maps.
+  """
+  e = analyzer.socket_zone(program)
+  if e is None:
+    return None
+  fmt = _svc_format(e, table_decls_by_name(program))
+  src = (
+    f"{_HEADER}\n"
+    f"// Services, as the zone '{e.name}' translates them per packet.\n"
+    f"{_maybe_pin(_SVC_DECL_TEMPLATE.format(**fmt), pinned)}\n"
+    f"{_SOCK_CFG_DECL}\n"
+    f"{_maybe_pin(_SOCK_DECL_TEMPLATE.format(**fmt), pinned)}\n"
+    f"{_SVC_SELECT_TEMPLATE.format(**fmt)}\n"
+    f"{_SOCK_TEMPLATE.format(**fmt)}"
+  )
+  _check_map_scopes(src, MapNames(zone="fwl_sock" if pinned else None))
+  return src
 
 
 # --- Masquerade and SNAT to a remote backend (tc) ---------------------
@@ -7326,6 +7704,20 @@ def emit_bundle(program: ast.Program) -> dict[str, str]:
         f"'{EGRESS_TRACKER_SOURCE}' (v0.4 § 6.9). Rename the zone."
       )
     files[EGRESS_TRACKER_SOURCE] = emit_egress_tracker()
+  # Socket-level Services: one object for the node's sockets, sharing
+  # the Services maps with the per-packet translation.
+  sock_src = emit_socket_object(program)
+  if sock_src is not None:
+    clash = [
+      zp.zone_name for zp in program.programs
+      if f"{object_stem(zp)}.bpf.c" == SOCK_SOURCE
+    ]
+    if clash:
+      raise _codegen_error(
+        f"zone '{clash[0]}' collides with the bundle's socket object, "
+        f"which is emitted as '{SOCK_SOURCE}'. Rename the zone."
+      )
+    files[SOCK_SOURCE] = sock_src
   _check_bundle_pinned_maps(files)
   files["fwl_shared.h"] = _emit_shared_header(program)
   return files
