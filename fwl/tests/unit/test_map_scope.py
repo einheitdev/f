@@ -173,6 +173,14 @@ class TestOmission:
           "@xdp(b)\n"
           "allow\n"
       )),
+      # `conntrack6` exists only in a unit that reads conntrack state
+      # and parses IPv6.
+      emitter.emit(_analyze(
+        "@xdp(e0)\n"
+        "allow if conntrack(pkt).state == established\n"
+        "allow if pkt.src_ip6 in 2001:db8::/32\n"
+        "default drop\n"
+      )),
       # The pipeline maps exist only in a split object (v0.4 § 6.6).
       emitter.emit(_analyze(
         "@xdp(e0)\n"

@@ -62,6 +62,15 @@
 # Pod identities are numbered cluster-wide, in the ConfigMap
 # kube-system/f-identities, which the agents write.
 #
+# Dual stack: on a cluster whose nodes have an IPv6 podCIDR as well
+# (Node.spec.podCIDRs) and `routing: native`, every pod gets an IPv6
+# address too, and NetworkPolicy holds on IPv6 as on IPv4. IPv6
+# Services and IPv6 masquerade are not done: an IPv6 ClusterIP is left
+# to kube-proxy if there is one, and a pod's IPv6 to outside the cluster
+# leaves with its own address. `routing: tunnel` carries IPv4 only, so
+# pods get IPv4 only there. The nodes must forward IPv6
+# (net.ipv6.conf.all.forwarding=1). `ipv6: "0"` gives pods IPv4 only.
+#
 # Images: replace ghcr.io/einheitdev/f:0.7.0 and f-compiler:0.7.0 with what
 # `ci/build.py image` built (and `kind load docker-image`ed) or the
 # release workflow pushed. The agent runs in the compiler image because
@@ -160,6 +169,8 @@ data:
   #   routing: tunnel
   # The pods' MTU (default 1500, or with a tunnel the uplink's less 50):
   #   mtu: "1450"
+  # IPv6 for pods on a dual-stack cluster (on unless "0"):
+  #   ipv6: "0"
   # No file watcher and no compile in fd: the agent compiles and hands
   # fd the bundle (opcode 28, `fctl load`).
   fd.yaml: |
@@ -410,6 +421,12 @@ spec:
                 configMapKeyRef:
                   name: f-cni-config
                   key: socket-lb
+                  optional: true
+            - name: F_IPV6
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: ipv6
                   optional: true
           lifecycle:
             # Only a deletion of the DaemonSet removes the CNI

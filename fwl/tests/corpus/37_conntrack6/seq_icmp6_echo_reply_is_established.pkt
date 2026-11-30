@@ -1,0 +1,16 @@
+name: "an IPv6 echo reply is established on its request's entry"
+source_fw: |
+  @xdp(eth0)
+  allow if conntrack(pkt).state == established
+  allow if pkt.src_ip6 in 2001:db8:1::/48 and pkt.proto == icmp6 and pkt.icmp6.type == 128
+  default drop
+sequence:
+  - name: echo request (new, allowed)
+    builder: icmp6(src_ip="2001:db8:1::10", dst_ip="2001:db8:2::20", type=128)
+    expected: { bpf_action: allow }
+  - name: echo reply (established)
+    builder: icmp6(src_ip="2001:db8:2::20", dst_ip="2001:db8:1::10", type=129)
+    expected: { bpf_action: allow }
+  - name: an echo reply from somebody else (new, no rule)
+    builder: icmp6(src_ip="2001:db8:3::30", dst_ip="2001:db8:1::10", type=129)
+    expected: { bpf_action: drop }

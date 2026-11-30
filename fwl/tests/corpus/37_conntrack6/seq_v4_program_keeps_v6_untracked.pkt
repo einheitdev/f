@@ -1,0 +1,19 @@
+name: "a program that never parses IPv6 tracks no IPv6 flow"
+source_fw: |
+  @xdp(eth0)
+  allow if conntrack(pkt).state == established
+  allow if pkt.proto == tcp and pkt.tcp.syn
+  default drop
+sequence:
+  - name: an IPv6 SYN reaches the default (no v6 parse, nothing created)
+    builder: tcp6(src_ip="2001:db8::1", dst_ip="2001:db8::2", src_port=5000, dst_port=80, syn=true)
+    expected: { bpf_action: drop }
+  - name: its reply is not established either
+    builder: tcp6(src_ip="2001:db8::2", dst_ip="2001:db8::1", src_port=80, dst_port=5000, syn=true, ack=true)
+    expected: { bpf_action: drop }
+  - name: IPv4 is tracked as ever
+    builder: tcp(src_ip="10.0.0.1", dst_ip="10.0.0.2", src_port=5000, dst_port=80, syn=true)
+    expected: { bpf_action: allow }
+  - name: and its reply is established
+    builder: tcp(src_ip="10.0.0.2", dst_ip="10.0.0.1", src_port=80, dst_port=5000, ack=true)
+    expected: { bpf_action: allow }

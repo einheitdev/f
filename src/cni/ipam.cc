@@ -18,8 +18,6 @@ namespace {
 
 namespace fs = std::filesystem;
 
-constexpr const char* kLastReserved = "last_reserved_ip.0";
-
 /// Closes the lock on scope exit.
 class FdGuard {
  public:
@@ -64,10 +62,55 @@ auto IoError(std::string what) -> std::unexpected<CniError> {
 
 }  // namespace
 
-HostLocalStore::HostLocalStore(fs::path dir, Range range)
-    : dir_(std::move(dir)), range_(range) {}
+auto Ipv4Family::Parse(std::string_view text) -> std::optional<Address> {
+  return ParseIpv4(text);
+}
 
-auto HostLocalStore::Lock() -> std::expected<int, CniError> {
+auto Ipv4Family::Format(const Address& a) -> std::string {
+  return FormatIpv4(a);
+}
+
+auto Ipv4Family::Next(const RangeType& r, const Address& a) -> Address {
+  return a >= r.end ? r.start : a + 1;
+}
+
+auto Ipv4Family::Skipped(const RangeType& r, const Address& a) -> bool {
+  return a == r.reserved;
+}
+
+auto Ipv4Family::Describe(const RangeType& r) -> std::string {
+  return std::format("{}/{} ({} to {})", FormatIpv4(r.subnet.network),
+                     r.subnet.prefix, FormatIpv4(r.start), FormatIpv4(r.end));
+}
+
+auto Ipv6Family::Parse(std::string_view text) -> std::optional<Address> {
+  return ParseIpv6(text);
+}
+
+auto Ipv6Family::Format(const Address& a) -> std::string {
+  return FormatIpv6(a);
+}
+
+auto Ipv6Family::Next(const RangeType& r, const Address& a) -> Address {
+  return a >= r.end ? r.start : NextIpv6(a);
+}
+
+auto Ipv6Family::Skipped(const RangeType& r, const Address& a) -> bool {
+  return r.reserved && a == *r.reserved;
+}
+
+auto Ipv6Family::Describe(const RangeType& r) -> std::string {
+  return std::format("{}/{} ({} to {})", FormatIpv6(r.subnet.network),
+                     r.subnet.prefix, FormatIpv6(r.start), FormatIpv6(r.end));
+}
+
+template <typename Family>
+BasicHostLocalStore<Family>::BasicHostLocalStore(fs::path dir,
+                                                 RangeType range)
+    : dir_(std::move(dir)), range_(std::move(range)) {}
+
+template <typename Family>
+auto BasicHostLocalStore<Family>::Lock() -> std::expected<int, CniError> {
   std::error_code ec;
   fs::create_directories(dir_, ec);
   if (ec) {
@@ -89,12 +132,15 @@ auto HostLocalStore::Lock() -> std::expected<int, CniError> {
   return fd;
 }
 
-auto HostLocalStore::Entries() const -> std::vector<Entry> {
+template <typename Family>
+auto BasicHostLocalStore<Family>::Entries() const -> std::vector<Entry> {
   std::vector<Entry> out;
   std::error_code ec;
   for (const auto& de : fs::directory_iterator(dir_, ec)) {
     const auto name = de.path().filename().string();
-    const auto addr = ParseIpv4(name);
+    // The other family's files share the directory; each store reads
+    // only the names that parse as its own.
+    const auto addr = Family::Parse(name);
     if (!addr || !de.is_regular_file()) continue;
     const auto text = ReadText(de.path());
     if (!text) continue;
@@ -104,9 +150,10 @@ auto HostLocalStore::Entries() const -> std::vector<Entry> {
   return out;
 }
 
-auto HostLocalStore::Find(const std::string& id,
-                          const std::string& ifname) const
-    -> std::optional<Ipv4> {
+template <typename Family>
+auto BasicHostLocalStore<Family>::Find(const std::string& id,
+                                       const std::string& ifname) const
+    -> std::optional<Address> {
   for (const auto& e : Entries()) {
     if (e.container_id == id && (e.ifname == ifname || e.ifname.empty())) {
       return e.address;
@@ -115,11 +162,15 @@ auto HostLocalStore::Find(const std::string& id,
   return std::nullopt;
 }
 
-auto HostLocalStore::Count() const -> size_t { return Entries().size(); }
+template <typename Family>
+auto BasicHostLocalStore<Family>::Count() const -> size_t {
+  return Entries().size();
+}
 
-auto HostLocalStore::Allocate(const std::string& id,
-                              const std::string& ifname)
-    -> std::expected<Ipv4, CniError> {
+template <typename Family>
+auto BasicHostLocalStore<Family>::Allocate(const std::string& id,
+                                           const std::string& ifname)
+    -> std::expected<Address, CniError> {
   auto lock = Lock();
   if (!lock) return std::unexpected(lock.error());
   FdGuard guard(*lock);
@@ -129,17 +180,19 @@ auto HostLocalStore::Allocate(const std::string& id,
   // is the last one reused: a pod that is gone keeps its address out of
   // circulation for as long as the range allows, and a stale entry in
   // some peer's cache meets nobody.
-  Ipv4 cursor = range_.end;
-  if (auto last = ReadText(dir_ / kLastReserved)) {
-    auto a = ParseIpv4(*last);
+  Address cursor = range_.end;
+  if (auto last = ReadText(dir_ / Family::kLastReserved)) {
+    auto a = Family::Parse(*last);
     if (a && *a >= range_.start && *a <= range_.end) cursor = *a;
   }
-  const uint64_t span =
-      static_cast<uint64_t>(range_.end) - range_.start + 1;
-  for (uint64_t i = 0; i < span; ++i) {
-    cursor = cursor >= range_.end ? range_.start : cursor + 1;
-    if (cursor == range_.reserved) continue;
-    const auto path = dir_ / FormatIpv4(cursor);
+  // Every address of the range once, the cursor's own last: the walk
+  // ends where it began. (An IPv6 /64 is never walked to the end; the
+  // first free address is a few files away.)
+  const Address first = cursor;
+  do {
+    cursor = Family::Next(range_, cursor);
+    if (Family::Skipped(range_, cursor)) continue;
+    const auto path = dir_ / Family::Format(cursor);
     int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
                     0600);
     if (fd < 0) {
@@ -158,43 +211,44 @@ auto HostLocalStore::Allocate(const std::string& id,
       fs::remove(path, ec);
       return IoError(std::format("cannot write {}", path.string()));
     }
-    std::ofstream(dir_ / kLastReserved, std::ios::trunc)
-        << FormatIpv4(cursor);
+    std::ofstream(dir_ / Family::kLastReserved, std::ios::trunc)
+        << Family::Format(cursor);
     return cursor;
-  }
+  } while (cursor != first);
   return std::unexpected(CniError{
       ErrorCode::kIpamExhausted,
-      std::format("no free address in {}/{} ({} to {})",
-                  FormatIpv4(range_.subnet.network), range_.subnet.prefix,
-                  FormatIpv4(range_.start), FormatIpv4(range_.end)),
+      std::format("no free address in {}", Family::Describe(range_)),
       std::format("{} addresses allocated in {}", Entries().size(),
                   dir_.string())});
 }
 
-auto HostLocalStore::Release(const std::string& id,
-                             const std::string& ifname)
-    -> std::expected<std::optional<Ipv4>, CniError> {
+template <typename Family>
+auto BasicHostLocalStore<Family>::Release(const std::string& id,
+                                          const std::string& ifname)
+    -> std::expected<std::optional<Address>, CniError> {
   std::error_code ec;
-  if (!fs::exists(dir_, ec)) return std::optional<Ipv4>{};
+  if (!fs::exists(dir_, ec)) return std::optional<Address>{};
   auto lock = Lock();
   if (!lock) return std::unexpected(lock.error());
   FdGuard guard(*lock);
-  std::optional<Ipv4> freed;
+  std::optional<Address> freed;
   for (const auto& e : Entries()) {
     if (e.container_id != id || (e.ifname != ifname && !e.ifname.empty())) {
       continue;
     }
-    fs::remove(dir_ / FormatIpv4(e.address), ec);
+    fs::remove(dir_ / Family::Format(e.address), ec);
     if (ec) {
       return IoError(std::format("cannot release {}: {}",
-                                 FormatIpv4(e.address), ec.message()));
+                                 Family::Format(e.address), ec.message()));
     }
     freed = e.address;
   }
   return freed;
 }
 
-auto HostLocalStore::ReleaseAllExcept(const std::set<Attachment>& keep)
+template <typename Family>
+auto BasicHostLocalStore<Family>::ReleaseAllExcept(
+    const std::set<Attachment>& keep)
     -> std::expected<std::vector<Freed>, CniError> {
   std::vector<Freed> out;
   std::error_code ec;
@@ -204,14 +258,17 @@ auto HostLocalStore::ReleaseAllExcept(const std::set<Attachment>& keep)
   FdGuard guard(*lock);
   for (const auto& e : Entries()) {
     if (keep.contains(Attachment{e.container_id, e.ifname})) continue;
-    fs::remove(dir_ / FormatIpv4(e.address), ec);
+    fs::remove(dir_ / Family::Format(e.address), ec);
     if (ec) {
       return IoError(std::format("cannot release {}: {}",
-                                 FormatIpv4(e.address), ec.message()));
+                                 Family::Format(e.address), ec.message()));
     }
     out.push_back({e.container_id, e.ifname, e.address});
   }
   return out;
 }
+
+template class BasicHostLocalStore<Ipv4Family>;
+template class BasicHostLocalStore<Ipv6Family>;
 
 }  // namespace f::cni

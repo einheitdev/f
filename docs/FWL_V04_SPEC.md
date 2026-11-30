@@ -500,7 +500,8 @@ The four states:
   `related`, `invalid`). Comparing against a proto keyword, integer, or
   any other operand is a compile error.
 - **No protocol guard is required.** Conntrack is evaluated on every
-  frame; a non-IP or IPv6 frame simply reads `new` (see Semantics).
+  frame; a non-IP frame simply reads `new`, and so does an IPv6 frame
+  in a program that does not parse IPv6 (see Semantics).
   Like the L3 IP fields and the VLAN fields, `conntrack(pkt).state` is
   legal in any context, including before any `pkt.proto ==` test.
 - The state keywords (`new`, `established`, `related`, `invalid`) are
@@ -558,15 +559,34 @@ The four states:
   **not** create an entry, and `redirect` alone creates none. This is the
   first family of constructs whose evaluation of one packet changes the
   state a later packet sees.
-- **IPv4 only.** v0.4 conntrack tracks IPv4 flows (the daemon's `ConnKey`
-  is keyed on 32-bit addresses). On an IPv6 frame `conntrack(pkt).state`
-  is always `new`, and an allowed IPv6 packet creates no entry. A program
-  may freely mix conntrack rules with IPv6 rules; the IPv6 packets simply
-  read `new`.
+- **IPv6: in a program that parses it.** A program whose block has the
+  IPv6 parse path -- it names `pkt.src_ip6`, `pkt.dst_ip6`, an IPv6
+  address or prefix, an ICMPv6 field or `icmp6` -- tracks IPv6 flows
+  exactly as IPv4 ones, in a map of their own, `conntrack6`: the key is
+  the 5-tuple with the two 16-byte addresses as on the wire (`struct
+  ConnKey6` in `include/f/types.h`, 40 bytes), the value the IPv4 map's,
+  and lookup, refresh, classification, teardown marks and entry creation
+  are the rules above. The ports are the L4 parse's at the fixed offset
+  after the IPv6 header: a frame behind an extension header keys with
+  ports 0 and its own next header, so it never matches a TCP or UDP
+  flow. `related` is an ICMPv6 error -- types 1 to 4 (destination
+  unreachable, packet too big, time exceeded, parameter problem) --
+  whose embedded IPv6 header and first 8 transport bytes name a tracked
+  flow; packet too big is the one IPv6 cannot do without, since routers
+  never fragment. The families never share an entry. `fd` ages both
+  maps with one rule (`ConntrackMgr`) and adopts `conntrack6` across
+  reloads as it adopts `conntrack`; the manifest names it in
+  `persistent_maps` only when some block declares it.
+- **IPv6 in a program that does not parse it** reads `new` and creates
+  no entry: such a program cannot key an IPv6 flow, and its IPv4 code
+  and maps are exactly what they were before IPv6 tracking existed.
+  The analyzer says so once per zone that uses conntrack and names no
+  IPv6 field.
 
 ### Edge cases
 
-- *Non-IP / IPv6 frame.* Reads `new`; creates no entry.
+- *Non-IP frame, or IPv6 in a program without the IPv6 parse path.*
+  Reads `new`; creates no entry.
 - *ICMP packet.* Tracked as a 5-tuple with ports 0; an untracked ICMP
   packet is `new` (never `invalid` — `invalid` is TCP-only).
 - *UDP.* An untracked UDP datagram is `new`; its reply matches via the
@@ -646,7 +666,8 @@ exercised by the three-oracle runner:
   (analogous to `state.rate_limit`). Each entry has `src_ip`, `dst_ip`,
   `proto` (required) and optional `src_port`/`dst_port` (default 0). The
   interpreter starts its conntrack table with these entries; the BPF
-  oracle seeds the `conntrack` map. v0.4 entries are IPv4 only.
+  oracle seeds the `conntrack` map. An entry with IPv6 addresses (proto
+  `tcp`, `udp` or `icmp6`) seeds `conntrack6` instead.
   ```yaml
   state:
     conntrack:
@@ -666,6 +687,12 @@ exercised by the three-oracle runner:
       builder: tcp(src_ip="2.2.2.2", dst_ip="1.1.1.1", src_port=80, dst_port=40000, syn=true, ack=true)
       expected: { bpf_action: allow }
   ```
+- **`icmp6err(...)`** -- an ICMPv6 error carrying the datagram that
+  provoked it, the IPv6 counterpart of `icmperr`: `type` (default 2,
+  packet too big), `code`, `mtu`, and the embedded datagram's
+  `inner_proto` (`tcp`, `udp` or `icmp6`), `inner_src_ip`,
+  `inner_dst_ip`, `inner_src_port`, `inner_dst_port`. Corpus
+  `fwl/tests/corpus/37_conntrack6`.
 
 ## Zones, Per-Zone @xdp, Redirect & `pkt.zone`
 
@@ -1462,8 +1489,7 @@ outside that range is a compile error.
   emitter captures them into locals up front, and the interpreter
   mirrors this).
 - **IPv4 only.** v0.4 NAT translates IPv4 only (the `fwl_nat` key is
-  32-bit, like conntrack). An IPv6 frame is never rewritten and creates
-  no mapping. Only the no-IP-options common case (`ihl == 5`) is
+  32-bit). An IPv6 frame is never rewritten and creates no mapping. Only the no-IP-options common case (`ihl == 5`) is
   rewritten.
 
 ### ICMP-error translation (RFC 5508 § 4.2)
@@ -2404,8 +2430,10 @@ What is not defensible is leaving it undecided in the emitter and undocumented h
 - The DEI bit as a readable field.
 - VLAN rewriting / pushing / popping (read-only matching only).
 - `0x88A8` TPID recognition (only `0x8100` triggers VLAN parsing).
-- **IPv6 conntrack** — v0.4 tracks IPv4 flows only (the daemon's
-  `ConnKey` is 32-bit). IPv6 packets read `new` and create no entry.
+- **IPv6 conntrack in a program that does not parse IPv6** — such a
+  program's IPv6 packets read `new` and create no entry; one that
+  parses IPv6 tracks it in `conntrack6` (§ Conntrack). There is no
+  IPv6 NAT, and the egress tracker of § 6.9 tracks IPv4 only.
 - **Conntrack on fragments** — no special handling; only the first
   fragment carries the L4 header that the 5-tuple needs.
 - **Configurable UDP/TCP conntrack timeouts in the language** — timeouts

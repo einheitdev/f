@@ -1,0 +1,13 @@
+name: "an ICMPv6 echo naming nothing is not related, whatever its body"
+source_fw: |
+  @xdp(eth0)
+  allow if conntrack(pkt).state == related
+  allow if pkt.src_ip6 in 2001:db8:1::/48 and pkt.proto == tcp and pkt.tcp.syn
+  default drop
+sequence:
+  - name: SYN out (creates the entry)
+    builder: tcp6(src_ip="2001:db8:1::10", dst_ip="2001:db8:2::20", src_port=40000, dst_port=443, syn=true)
+    expected: { bpf_action: allow }
+  - name: a type 129 (a query, not an error) reads new
+    builder: icmp6(src_ip="2001:db8:ff::1", dst_ip="2001:db8:1::10", type=129)
+    expected: { bpf_action: drop }

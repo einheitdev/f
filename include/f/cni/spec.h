@@ -136,6 +136,50 @@ struct Range {
   Ipv4 reserved = 0;
 };
 
+/// An IPv6 address, the 16 bytes in network order. Compared as an
+/// array, which is numeric order.
+using Ipv6 = std::array<uint8_t, 16>;
+
+/// `fd00:10:244:1::7`; nullopt for anything else (an IPv4 address
+/// included).
+auto ParseIpv6(std::string_view text) -> std::optional<Ipv6>;
+
+/// RFC 5952 text.
+auto FormatIpv6(const Ipv6& addr) -> std::string;
+
+/// The next address, wrapping from ffff...ffff to ::.
+auto NextIpv6(Ipv6 addr) -> Ipv6;
+
+/// An IPv6 prefix.
+struct Cidr6 {
+  Ipv6 network{};
+  int prefix = 0;
+  /// The network address with host bits cleared.
+  auto First() const -> Ipv6;
+  /// The last address of the prefix.
+  auto Last() const -> Ipv6;
+  auto Contains(const Ipv6& addr) const -> bool;
+};
+
+/// `fd00:10:244:1::/64`, host bits cleared; nullopt for anything else.
+auto ParseCidr6(std::string_view text) -> std::optional<Cidr6>;
+
+/// The IPv6 host-local range: a subnet and the part of it handed out.
+/// Defaults to every address but the first (the subnet-router anycast
+/// address, RFC 4291 2.6.1); IPv6 has no broadcast address.
+struct Range6 {
+  Cidr6 subnet;
+  Ipv6 start{};
+  Ipv6 end{};
+  /// An address never handed out (the range's `gateway`), if any.
+  std::optional<Ipv6> reserved;
+};
+
+/// The pod side's default IPv6 gateway, `fe80::1`: a link-local
+/// address that exists nowhere, answered by a permanent neighbour
+/// entry, as 169.254.1.1 is for IPv4 (docs/kubernetes.md).
+auto DefaultGateway6() -> Ipv6;
+
 /// A (container, interface) pair that GC must keep.
 struct Attachment {
   std::string container_id;
@@ -167,6 +211,13 @@ struct NetConf {
   /// ipam.dataDir; the allocations live in `<data_dir>/<name>`.
   std::string data_dir = "/var/lib/cni/networks";
   Range range;
+  /// The IPv6 range, on a dual-stack node: `ipam.ranges` holds a second
+  /// range set, of one IPv6 range. Every pod then gets an address from
+  /// each.
+  std::optional<Range6> range6;
+  /// The pod side's default IPv6 gateway (`gateway6`), fe80::1 unless
+  /// configured; a link-local address that exists nowhere.
+  Ipv6 gateway6 = DefaultGateway6();
   /// prevResult, for CHECK and DEL; null when absent.
   nlohmann::json prev_result;
   /// GC's `cni.dev/valid-attachments`.
@@ -195,6 +246,9 @@ struct AddResult {
   std::string sandbox;
   Ipv4 address = 0;
   Ipv4 gateway = 0;
+  /// The pod's IPv6 address and gateway, on a dual-stack node.
+  std::optional<Ipv6> address6;
+  Ipv6 gateway6{};
 };
 
 /// The ADD result in the shape `version` defines.

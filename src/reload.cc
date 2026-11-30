@@ -347,7 +347,10 @@ auto ApplyBundle(Engine& e, std::string_view bundle_dir)
     }
     CloseZoneBundle(e.zone_bundle);
     e.zone_bundle = *loaded;
-    if (e.zone_bundle.conntrack_fd >= 0) {
+    // An IPv6 map comes and goes with the policy's IPv6 surface.
+    e.conntrack.map6_fd = e.zone_bundle.conntrack6_fd;
+    if (e.zone_bundle.conntrack_fd >= 0 ||
+        e.zone_bundle.conntrack6_fd >= 0) {
       e.conntrack.map_fd = e.zone_bundle.conntrack_fd;
       // Mirror EngineInit: a reload must not leave GC switched off
       // (see the note there — it never ran in bundle mode at all).

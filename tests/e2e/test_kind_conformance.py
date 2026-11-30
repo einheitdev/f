@@ -167,3 +167,14 @@ def test_kind_config():
   assert "hostPath: /data/n/worker\n" in text
   assert text.count("containerPath: /var/lib/containerd") == 2
   assert 'kubeProxyMode: "none"' in text
+
+
+def test_kind_config_dual_stack():
+  """A subnet of each family, IPv4 first, with or without node storage."""
+  text = kc.kind_config(dual_stack=True)
+  assert "  ipFamily: dual\n" in text
+  assert "podSubnet: 10.244.0.0/16,fd00:10:244::/56\n" in text
+  assert "serviceSubnet: 10.96.0.0/16,fd00:10:96::/112\n" in text
+  both = kc.kind_config("/data/n", dual_stack=True)
+  assert "ipFamily: dual" in both
+  assert both.count("containerPath: /var/lib/containerd") == 2

@@ -160,5 +160,94 @@ TEST_F(HostLocalTest, ReadsAnEntryTheReferencePluginWrote) {
   }
 }
 
+// ---------------------------------------------------------------------
+// IPv6: the second range set of a dual-stack node
+// ---------------------------------------------------------------------
+
+class HostLocal6Test : public HostLocalTest {
+ protected:
+  /// fd00::/125: ::1 to ::7 handed out (no broadcast in IPv6).
+  auto Small6() -> HostLocalStore6 {
+    Range6 r;
+    r.subnet = *ParseCidr6("fd00::/125");
+    r.start = NextIpv6(r.subnet.First());
+    r.end = r.subnet.Last();
+    return HostLocalStore6(dir_, r);
+  }
+};
+
+TEST_F(HostLocal6Test, AllocatesInOrderAndIsIdempotent) {
+  auto s = Small6();
+  auto a = s.Allocate("c1", "eth0");
+  ASSERT_TRUE(a.has_value());
+  EXPECT_EQ(FormatIpv6(*a), "fd00::1");
+  EXPECT_EQ(*s.Allocate("c1", "eth0"), *a);
+  EXPECT_EQ(FormatIpv6(*s.Allocate("c2", "eth0")), "fd00::2");
+  std::ifstream last(dir_ / "last_reserved_ip.1");
+  std::string text;
+  last >> text;
+  EXPECT_EQ(text, "fd00::2");
+}
+
+TEST_F(HostLocal6Test, TheFamiliesShareADirectoryAndNotTheirAddresses) {
+  auto s4 = Small();
+  auto s6 = Small6();
+  ASSERT_TRUE(s4.Allocate("c1", "eth0").has_value());
+  ASSERT_TRUE(s6.Allocate("c1", "eth0").has_value());
+  EXPECT_EQ(s4.Count(), 1u);
+  EXPECT_EQ(s6.Count(), 1u);
+  EXPECT_TRUE(fs::exists(dir_ / "10.0.0.1"));
+  EXPECT_TRUE(fs::exists(dir_ / "fd00::1"));
+  // Each resumes from its own cursor.
+  EXPECT_TRUE(fs::exists(dir_ / "last_reserved_ip.0"));
+  EXPECT_TRUE(fs::exists(dir_ / "last_reserved_ip.1"));
+  // Releasing one family's address leaves the other's.
+  ASSERT_TRUE(s6.Release("c1", "eth0").has_value());
+  EXPECT_EQ(s6.Count(), 0u);
+  EXPECT_EQ(s4.Find("c1", "eth0").has_value(), true);
+}
+
+TEST_F(HostLocal6Test, ExhaustsSkipsTheGatewayAndWraps) {
+  Range6 r;
+  r.subnet = *ParseCidr6("fd00::/126");
+  r.start = NextIpv6(r.subnet.First());
+  r.end = r.subnet.Last();
+  r.reserved = *ParseIpv6("fd00::2");
+  HostLocalStore6 s(dir_, r);
+  EXPECT_EQ(FormatIpv6(*s.Allocate("a", "eth0")), "fd00::1");
+  EXPECT_EQ(FormatIpv6(*s.Allocate("b", "eth0")), "fd00::3");
+  auto full = s.Allocate("c", "eth0");
+  ASSERT_FALSE(full.has_value());
+  EXPECT_EQ(full.error().code, ErrorCode::kIpamExhausted);
+  EXPECT_NE(full.error().msg.find("fd00::/126"), std::string::npos);
+  ASSERT_TRUE(s.Release("a", "eth0").has_value());
+  // After ::3 the cursor wraps to the start: ::1, just freed.
+  EXPECT_EQ(FormatIpv6(*s.Allocate("c", "eth0")), "fd00::1");
+}
+
+TEST_F(HostLocal6Test, AWholeSlash64AllocatesWithoutWalkingIt) {
+  Range6 r;
+  r.subnet = *ParseCidr6("fd00:10:244:1::/64");
+  r.start = NextIpv6(r.subnet.First());
+  r.end = r.subnet.Last();
+  HostLocalStore6 s(dir_, r);
+  for (int i = 1; i <= 3; ++i) {
+    EXPECT_EQ(FormatIpv6(*s.Allocate("c" + std::to_string(i), "eth0")),
+              "fd00:10:244:1::" + std::to_string(i));
+  }
+}
+
+TEST_F(HostLocal6Test, GcFreesOnlyItsOwnFamily) {
+  auto s4 = Small();
+  auto s6 = Small6();
+  ASSERT_TRUE(s4.Allocate("gone", "eth0").has_value());
+  ASSERT_TRUE(s6.Allocate("gone", "eth0").has_value());
+  auto freed = s6.ReleaseAllExcept({});
+  ASSERT_TRUE(freed.has_value());
+  ASSERT_EQ(freed->size(), 1u);
+  EXPECT_EQ(FormatIpv6(freed->front().address), "fd00::1");
+  EXPECT_EQ(s4.Count(), 1u);
+}
+
 }  // namespace
 }  // namespace f::cni

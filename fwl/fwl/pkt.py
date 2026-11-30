@@ -171,7 +171,7 @@ class PktStep:
 _BUILDER_RE = re.compile(
   r"""
   ^\s*
-  (?P<proto>icmperr|tcp6|udp6|icmp6|tcp|udp|icmp|eth)
+  (?P<proto>icmp6err|icmperr|tcp6|udp6|icmp6|tcp|udp|icmp|eth)
   \s*\(\s*
   (?P<args>.*?)
   \s*\)\s*$
@@ -318,6 +318,13 @@ _BUILDER_FIELD_TABLE: dict[str, frozenset[str]] = {
                      "dst_port", "hop_limit"}) | _VLAN_BUILDER_FIELDS,
   "icmp6": frozenset({"src_ip", "dst_ip", "type",
                       "code", "hop_limit"}) | _VLAN_BUILDER_FIELDS,
+  # An ICMPv6 error (RFC 4443) carrying the datagram that provoked it:
+  # the IPv6 counterpart of `icmperr`, for conntrack's RELATED.
+  "icmp6err": (frozenset({
+    "src_ip", "dst_ip", "type", "code", "mtu",
+    "inner_proto", "inner_src_ip", "inner_dst_ip",
+    "inner_src_port", "inner_dst_port", "hop_limit",
+  }) | _VLAN_BUILDER_FIELDS),
 }
 
 # TCP flag bit positions in the flags byte (TCP header offset 13).
@@ -597,6 +604,65 @@ def _build_icmp_error_body(
   return body, decoded
 
 
+def _build_icmp6_error_body(
+  fields: dict[str, Any], src_ip: str, dst_ip: str
+) -> tuple[bytes, dict[str, Any]]:
+  """Build an ICMPv6 error body (RFC 4443): header + embedded datagram.
+
+  The 8-byte ICMPv6 header (type 2, packet too big, carries the MTU in
+  its second word), the 40-byte IPv6 header of the datagram that
+  provoked it and that datagram's first 8 transport bytes. As with
+  `icmperr`, the embedded datagram defaults to the mirror image of the
+  error -- sent by the error's destination -- and its checksums are
+  zero: nothing here reads or rewrites them.
+  """
+  icmp6_type = fields.get("type", 2)
+  icmp6_code = fields.get("code", 0)
+  mtu = fields.get("mtu", 1280)
+  inner_proto = fields.get("inner_proto", "tcp")
+  if inner_proto not in ("tcp", "udp", "icmp6"):
+    raise ValueError(
+      f"icmp6err inner_proto must be tcp/udp/icmp6; got {inner_proto!r}"
+    )
+  inner_src = fields.get("inner_src_ip", dst_ip)
+  inner_dst = fields.get("inner_dst_ip", _DEFAULT_V6_DST)
+  inner_sport = int(fields.get("inner_src_port", 0))
+  inner_dport = int(fields.get("inner_dst_port", 0))
+  if inner_proto == "tcp":
+    inner_l4 = struct.pack(">HHI", inner_sport, inner_dport, 0)
+    inner_num = _IPPROTO_TCP
+  elif inner_proto == "udp":
+    inner_l4 = struct.pack(">HHHH", inner_sport, inner_dport, 1240, 0)
+    inner_num = _IPPROTO_UDP
+  else:
+    inner_l4 = struct.pack(">BBHHH", 128, 0, 0, 0, 0)
+    inner_num = _IPPROTO_ICMPV6
+    inner_sport = 0
+    inner_dport = 0
+  inner_ip = (
+    struct.pack(">IHBB", 0x60000000, 1240, inner_num, 64)
+    + _ipv6_to_bytes(inner_src, "inner_src_ip")
+    + _ipv6_to_bytes(inner_dst, "inner_dst_ip")
+  )
+  rest = mtu if icmp6_type == 2 else 0
+  body = (struct.pack(">BBHI", icmp6_type, icmp6_code, 0, rest)
+          + inner_ip + inner_l4[:_INNER_L4_BYTES])
+  decoded: dict[str, Any] = {
+    "ether_type": _ETH_P_IPV6,
+    "proto": "icmp6",
+    "src_ip6": src_ip,
+    "dst_ip6": dst_ip,
+    "icmp6_type": icmp6_type,
+    "icmp6_code": icmp6_code,
+    "_inner_proto": inner_proto,
+    "_inner_src_ip": inner_src,
+    "_inner_dst_ip": inner_dst,
+    "_inner_src_port": inner_sport,
+    "_inner_dst_port": inner_dport,
+  }
+  return body, decoded
+
+
 def _l4_checksum(src4: bytes, dst4: bytes, proto_num: int,
                  l4: bytes) -> int:
   """TCP/UDP checksum over the IPv4 pseudo-header + L4 segment.
@@ -726,6 +792,10 @@ def _build_v6_packet(fields: dict[str, Any]) -> Packet:
       "src_port": src_port,
       "dst_port": dst_port,
     }
+  elif proto == "icmp6err":
+    next_header = _IPPROTO_ICMPV6
+    proto_str = "icmp6"
+    l4, decoded = _build_icmp6_error_body(fields, src, dst)
   else:
     # icmp6
     next_header = _IPPROTO_ICMPV6
@@ -886,7 +956,7 @@ def build_packet(fields: dict[str, Any]) -> Packet:
   proto = fields["proto"]
   if proto == "eth":
     return _build_eth_frame(fields)
-  if proto in ("tcp6", "udp6", "icmp6"):
+  if proto in ("tcp6", "udp6", "icmp6", "icmp6err"):
     return _build_v6_packet(fields)
   src_ip = fields.get("src_ip", "1.1.1.1")
   dst_ip = fields.get("dst_ip", "2.2.2.2")
@@ -1176,12 +1246,17 @@ _SEQUENCE_STEP_KEYS = frozenset({
 _CONNTRACK_ENTRY_KEYS = frozenset({
   "src_ip", "dst_ip", "src_port", "dst_port", "proto",
 })
-# v0.4 conntrack tracks IPv4 only (the daemon's ConnKey is 32-bit), so
-# the seed proto is one of these three.
+# An IPv4 seed's proto is one of these three; an IPv6 one's (the
+# `conntrack6` map) one of the next.
 _CONNTRACK_PROTO_NUM = {
   "tcp": _IPPROTO_TCP,
   "udp": _IPPROTO_UDP,
   "icmp": _IPPROTO_ICMP,
+}
+_CONNTRACK6_PROTO_NUM = {
+  "tcp": _IPPROTO_TCP,
+  "udp": _IPPROTO_UDP,
+  "icmp6": _IPPROTO_ICMPV6,
 }
 
 
@@ -1253,10 +1328,11 @@ def _parse_conntrack_seed(raw: Any) -> tuple:
   """Parse `state.conntrack` into normalized forward 5-tuple keys.
 
   Each entry is a mapping with src_ip/dst_ip/proto (required) and
-  optional src_port/dst_port (default 0, as for ICMP). v0.4 conntrack
-  is IPv4-only, so v6 addresses are rejected. The returned keys match
-  the interpreter's `ConntrackTable` format:
-  `(proto_str, src_u32, dst_u32, src_port, dst_port)`.
+  optional src_port/dst_port (default 0, as for ICMP). An entry with
+  IPv6 addresses is a `conntrack6` flow (proto tcp/udp/icmp6). The
+  returned keys match the interpreter's `ConntrackTable` format:
+  `(proto_str, src, dst, src_port, dst_port)`, the addresses u32s for
+  IPv4 and `ipaddress.IPv6Address` for IPv6.
   """
   if raw is None:
     return ()
@@ -1270,14 +1346,30 @@ def _parse_conntrack_seed(raw: Any) -> tuple:
       entry, _CONNTRACK_ENTRY_KEYS, f"state.conntrack[{i}]"
     )
     proto = entry.get("proto")
-    if proto not in _CONNTRACK_PROTO_NUM:
-      raise ValueError(
-        f"state.conntrack[{i}].proto must be one of "
-        f"tcp/udp/icmp (v0.4 conntrack is IPv4-only); got {proto!r}"
-      )
     if "src_ip" not in entry or "dst_ip" not in entry:
       raise ValueError(
         f"state.conntrack[{i}] requires src_ip and dst_ip"
+      )
+    if ":" in str(entry["src_ip"]) or ":" in str(entry["dst_ip"]):
+      # An IPv6 flow, for `conntrack6`: both addresses IPv6, held as
+      # `ipaddress.IPv6Address` exactly as the interpreter keys one.
+      if proto not in _CONNTRACK6_PROTO_NUM:
+        raise ValueError(
+          f"state.conntrack[{i}].proto must be one of tcp/udp/icmp6 "
+          f"for an IPv6 flow; got {proto!r}"
+        )
+      try:
+        src = ipaddress.IPv6Address(entry["src_ip"])
+        dst = ipaddress.IPv6Address(entry["dst_ip"])
+      except ValueError as exc:
+        raise ValueError(f"state.conntrack[{i}]: {exc}") from exc
+      out.append((proto, src, dst, int(entry.get("src_port", 0)),
+                  int(entry.get("dst_port", 0))))
+      continue
+    if proto not in _CONNTRACK_PROTO_NUM:
+      raise ValueError(
+        f"state.conntrack[{i}].proto must be one of "
+        f"tcp/udp/icmp for an IPv4 flow; got {proto!r}"
       )
     src = _ipv4_str_to_int(entry["src_ip"], f"state.conntrack[{i}].src_ip")
     dst = _ipv4_str_to_int(entry["dst_ip"], f"state.conntrack[{i}].dst_ip")
@@ -1882,7 +1974,7 @@ def _strip_truncated_fields(
   # in it is readable — the emitter's nested bounds check is one test
   # over all three, so a frame cut anywhere inside them leaves the NAT
   # with no inner tuple at all rather than a partial one.
-  if truncate_to < l3_end + 8 + 20 + _INNER_L4_BYTES:
+  if truncate_to < l3_end + 8 + (40 if is_v6 else 20) + _INNER_L4_BYTES:
     for key in _INNER_GATED_KEYS:
       out.pop(key, None)
   return out

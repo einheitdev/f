@@ -58,6 +58,12 @@ The remaining failures:
 
 Skipped at run time: "should implement NodePort and HealthCheckNodePort correctly when ExternalTrafficPolicy changes" needs three schedulable nodes. It is a health-check-port spec too.
 
+### Dual stack
+
+`--dual-stack` creates the cluster with `ipFamily: dual` (pod subnets `10.244.0.0/16,fd00:10:244::/56`, IPv4 first, so the pods' primary address -- the one the suites probe -- is IPv4, and every pod has an IPv6 address too, policed by the same policy). The suites' own IPv6 and dual-stack specs stay skipped: IPv6 Services are not f's yet (docs/kubernetes.md § IPv6).
+
+Run 2026-11-30, branch `ipv6-pods`, Kubernetes v1.37.0, no kube-proxy, `routing: native`, `--focus` on the NetworkPolicy suite: **46 passed, 0 failed**, 5 skipped by the list (SCTP), 0 skipped at run time -- the single-stack result, unchanged.
+
 ### What the suites found
 
 The first run, against f 0.7.0 as released (with `--num-nodes` not yet passed, so one more Services spec skipped itself), gave NetworkPolicy 46 passed and 0 failed, and Services 33 passed and 11 failed. Eight of the failures were f bugs, fixed on this branch:

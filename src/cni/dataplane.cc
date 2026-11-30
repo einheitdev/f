@@ -228,6 +228,120 @@ auto AddRoute(Rtnl& nl, Ipv4 dst, int dst_len, Ipv4 gateway, int oif,
   return nl.Ack(msg);
 }
 
+auto AddRoute6(Rtnl& nl, const Ipv6& dst, int dst_len,
+               const std::optional<Ipv6>& gateway, int oif) -> int {
+  NlMsg msg(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_REPLACE);
+  rtmsg rt{};
+  rt.rtm_family = AF_INET6;
+  rt.rtm_dst_len = static_cast<uint8_t>(dst_len);
+  rt.rtm_table = RT_TABLE_MAIN;
+  rt.rtm_protocol = RTPROT_STATIC;
+  rt.rtm_scope = RT_SCOPE_UNIVERSE;
+  rt.rtm_type = RTN_UNICAST;
+  msg.Put(rt);
+  if (dst_len > 0) msg.Attr(RTA_DST, dst.data(), dst.size());
+  if (gateway) msg.Attr(RTA_GATEWAY, gateway->data(), gateway->size());
+  msg.AttrVal<uint32_t>(RTA_OIF, static_cast<uint32_t>(oif));
+  return nl.Ack(msg);
+}
+
+/// A permanent neighbour entry: `dst` (4 or 16 bytes) is `mac` on
+/// `ifindex`, and nothing is ever solicited for it.
+auto AddPermanentNeigh(Rtnl& nl, uint8_t family, const void* dst,
+                       size_t dst_len, int ifindex,
+                       const std::array<uint8_t, 6>& mac) -> int {
+  NlMsg msg(RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_REPLACE);
+  ndmsg nd{};
+  nd.ndm_family = family;
+  nd.ndm_ifindex = ifindex;
+  nd.ndm_state = NUD_PERMANENT;
+  nd.ndm_type = RTN_UNICAST;
+  msg.Put(nd);
+  msg.Attr(NDA_DST, dst, dst_len);
+  msg.Attr(NDA_LLADDR, mac.data(), mac.size());
+  return nl.Ack(msg);
+}
+
+/// IPv6 on `ifname`, in the namespace this thread is in. A container's
+/// interfaces can be made with it disabled; an address or route on one
+/// is refused until it is not.
+auto EnableIpv6(const std::string& ifname) -> std::expected<void, std::string> {
+  const auto path =
+      std::format("/proc/sys/net/ipv6/conf/{}/disable_ipv6", ifname);
+  std::ofstream out(path);
+  if (!out) {
+    return std::unexpected(std::format(
+        "cannot enable IPv6 on {} ({}): is IPv6 disabled on this node?",
+        ifname, path));
+  }
+  out << "0\n";
+  out.flush();
+  if (!out) return std::unexpected(std::format("cannot write {}", path));
+  return {};
+}
+
+/// The pod side's IPv6, inside its namespace: the address as a /128
+/// without duplicate-address detection, the gateway as a link route,
+/// the default via it, and the gateway's permanent neighbour entry.
+auto ConfigurePod6(Rtnl& nl, const std::string& ifname, int idx,
+                   const PodAddressing& a,
+                   const std::array<uint8_t, 6>& host_mac)
+    -> std::expected<void, std::string> {
+  if (auto en = EnableIpv6(ifname); !en) {
+    return en;
+  }
+  {
+    NlMsg msg(RTM_NEWADDR, NLM_F_CREATE | NLM_F_REPLACE);
+    ifaddrmsg ifa{};
+    ifa.ifa_family = AF_INET6;
+    ifa.ifa_prefixlen = 128;
+    ifa.ifa_scope = RT_SCOPE_UNIVERSE;
+    ifa.ifa_flags = IFA_F_NODAD;
+    ifa.ifa_index = static_cast<uint32_t>(idx);
+    msg.Put(ifa);
+    msg.Attr(IFA_ADDRESS, a.address6->data(), a.address6->size());
+    msg.AttrVal<uint32_t>(IFA_FLAGS, IFA_F_NODAD);
+    if (int rc = nl.Ack(msg); rc != 0) {
+      return std::unexpected(std::format("add {}/128 to {}: {}",
+                                         FormatIpv6(*a.address6), ifname,
+                                         Errno(rc)));
+    }
+  }
+  if (int rc = AddRoute6(nl, a.gateway6, 128, std::nullopt, idx); rc != 0) {
+    return std::unexpected(std::format("route {} dev {}: {}",
+                                       FormatIpv6(a.gateway6), ifname,
+                                       Errno(rc)));
+  }
+  if (int rc = AddRoute6(nl, Ipv6{}, 0, a.gateway6, idx); rc != 0) {
+    return std::unexpected(std::format("default via {} dev {}: {}",
+                                       FormatIpv6(a.gateway6), ifname,
+                                       Errno(rc)));
+  }
+  if (int rc = AddPermanentNeigh(nl, AF_INET6, a.gateway6.data(),
+                                 a.gateway6.size(), idx, host_mac);
+      rc != 0) {
+    return std::unexpected(std::format("neighbour {} on {}: {}",
+                                       FormatIpv6(a.gateway6), ifname,
+                                       Errno(rc)));
+  }
+  return {};
+}
+
+/// 32 hex digits, as /proc/net/if_inet6 and ipv6_route print an
+/// address; nullopt for anything else.
+auto ParseHex6(const std::string& hex) -> std::optional<Ipv6> {
+  if (hex.size() != 32) return std::nullopt;
+  Ipv6 out{};
+  for (size_t i = 0; i < 16; ++i) {
+    unsigned v = 0;
+    if (std::sscanf(hex.c_str() + (i * 2), "%2x", &v) != 1) {
+      return std::nullopt;
+    }
+    out[i] = static_cast<uint8_t>(v);
+  }
+  return out;
+}
+
 class LinuxDataplane : public Dataplane {
  public:
   auto NetnsExists(const std::string& netns) -> bool override {
@@ -346,19 +460,18 @@ class LinuxDataplane : public Dataplane {
                                          Errno(rc)));
     }
     {
-      NlMsg msg(RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_REPLACE);
-      ndmsg nd{};
-      nd.ndm_family = AF_INET;
-      nd.ndm_ifindex = idx;
-      nd.ndm_state = NUD_PERMANENT;
-      nd.ndm_type = RTN_UNICAST;
-      msg.Put(nd);
-      msg.AttrVal<uint32_t>(NDA_DST, htonl(a.gateway));
-      msg.Attr(NDA_LLADDR, host_mac->data(), host_mac->size());
-      if (int rc = nl.Ack(msg); rc != 0) {
+      const uint32_t gw = htonl(a.gateway);
+      if (int rc = AddPermanentNeigh(nl, AF_INET, &gw, sizeof(gw), idx,
+                                     *host_mac);
+          rc != 0) {
         return std::unexpected(std::format("neighbour {} on {}: {}",
                                            FormatIpv4(a.gateway), ifname,
                                            Errno(rc)));
+      }
+    }
+    if (a.address6) {
+      if (auto r6 = ConfigurePod6(nl, ifname, idx, a, *host_mac); !r6) {
+        return std::unexpected(r6.error());
       }
     }
     auto mac = MacOf(ifname);
@@ -379,6 +492,34 @@ class LinuxDataplane : public Dataplane {
         rc != 0) {
       return std::unexpected(std::format("route {}/32 dev {}: {}",
                                          FormatIpv4(address), host_ifname,
+                                         Errno(rc)));
+    }
+    return {};
+  }
+
+  auto AddHostRoute6(const std::string& host_ifname, const Ipv6& address,
+                     const MacText& pod_mac)
+      -> std::expected<void, std::string> override {
+    const auto mac = ParseMacBytes(pod_mac);
+    if (!mac) return std::unexpected(std::format("{} is not a MAC", pod_mac));
+    const int idx = static_cast<int>(::if_nametoindex(host_ifname.c_str()));
+    if (idx == 0) {
+      return std::unexpected(std::format("{} does not exist", host_ifname));
+    }
+    if (auto en = EnableIpv6(host_ifname); !en) {
+      return en;
+    }
+    Rtnl nl;
+    if (int rc = AddRoute6(nl, address, 128, std::nullopt, idx); rc != 0) {
+      return std::unexpected(std::format("route {}/128 dev {}: {}",
+                                         FormatIpv6(address), host_ifname,
+                                         Errno(rc)));
+    }
+    if (int rc = AddPermanentNeigh(nl, AF_INET6, address.data(),
+                                   address.size(), idx, *mac);
+        rc != 0) {
+      return std::unexpected(std::format("neighbour {} on {}: {}",
+                                         FormatIpv6(address), host_ifname,
                                          Errno(rc)));
     }
     return {};
@@ -432,6 +573,28 @@ class LinuxDataplane : public Dataplane {
         // network-order word.
         const auto raw = static_cast<uint32_t>(std::stoul(gw, nullptr, 16));
         view.default_gateway = ntohl(raw);
+      }
+    }
+    // IPv6: the interface's global addresses, and the default route.
+    std::ifstream addrs("/proc/self/net/if_inet6");
+    while (std::getline(addrs, line)) {
+      std::istringstream in_line(line);
+      std::string hex, index, plen, scope, flags, dev;
+      in_line >> hex >> index >> plen >> scope >> flags >> dev;
+      // Scope 00 is global; link-local (20) is the kernel's own.
+      if (dev != ifname || scope != "00") continue;
+      if (auto a = ParseHex6(hex)) view.addresses6.push_back(*a);
+    }
+    std::ifstream routes6("/proc/self/net/ipv6_route");
+    while (std::getline(routes6, line)) {
+      std::istringstream in_line(line);
+      std::string dst, dst_len, src, src_len, next_hop, metric, ref, use,
+          flags, dev;
+      in_line >> dst >> dst_len >> src >> src_len >> next_hop >> metric >>
+          ref >> use >> flags >> dev;
+      if (dev == ifname && dst_len == "00" &&
+          dst == std::string(32, '0')) {
+        view.default_gateway6 = ParseHex6(next_hop);
       }
     }
     return view;

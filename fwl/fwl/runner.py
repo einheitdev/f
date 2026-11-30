@@ -718,9 +718,7 @@ def _bpf_oracle(
     program, case.table_data or {}
   ).items():
     map_init[name] = entries
-  ct_seed = _build_conntrack_map_init(case.conntrack_seed)
-  if ct_seed:
-    map_init["conntrack"] = ct_seed
+  map_init.update(_build_conntrack_map_init(case.conntrack_seed))
   for name, entries in _build_nat_map_init(case).items():
     map_init[name] = entries
   map_init.update(_endpoint_map_init(c_source, case.endpoint_ident))
@@ -947,9 +945,7 @@ def _bpf_map_init(program, case, c_source):
     program, case.table_data or {}
   ).items():
     map_init[name] = entries
-  ct_seed = _build_conntrack_map_init(case.conntrack_seed)
-  if ct_seed:
-    map_init["conntrack"] = ct_seed
+  map_init.update(_build_conntrack_map_init(case.conntrack_seed))
   for name, entries in _build_nat_map_init(case).items():
     map_init[name] = entries
   map_init.update(_endpoint_map_init(c_source, case.endpoint_ident))
@@ -1182,9 +1178,7 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
     program, case.table_data or {}
   ).items():
     map_init[name] = entries
-  ct_seed = _build_conntrack_map_init(case.conntrack_seed)
-  if ct_seed:
-    map_init["conntrack"] = ct_seed
+  map_init.update(_build_conntrack_map_init(case.conntrack_seed))
   # Seed `fwl_nat` / `fwl_nat_cfg` here too. The single-packet path has
   # always done this; omitting it meant a sequence that declared
   # `state.nat` was run with those maps empty on this oracle and seeded
@@ -1437,30 +1431,42 @@ def _build_map_init(
 
 def _build_conntrack_map_init(
   seed: tuple,
-) -> dict[bytes, bytes]:
-  """Translate the conntrack seed into `conntrack` map key/value bytes.
+) -> dict[str, dict[bytes, bytes]]:
+  """Translate the conntrack seed into map key/value bytes, by map.
 
-  Each seed tuple `(proto, src_u32, dst_u32, sport, dport)` is packed
-  to match the BPF program's `struct fwl_conn_key` memory layout (===
+  An IPv4 tuple `(proto, src_u32, dst_u32, sport, dport)` goes to
+  `conntrack`, packed as the BPF program's `struct fwl_conn_key` (===
   the daemon's ConnKey): network-order addresses (big-endian, matching
   the program's raw `ip->saddr`), host-order ports (little-endian u16
   on the x86 test host, matching the bpf_ntohs'd port vars), the
-  protocol byte, and 3 pad bytes. The value is an ESTABLISHED
-  `struct fwl_conn_value` (state = 1).
+  protocol byte, and 3 pad bytes. An IPv6 tuple (its addresses
+  `ipaddress.IPv6Address`) goes to `conntrack6` as `struct
+  fwl_conn_key6` (=== ConnKey6): the 16 address bytes as on the wire,
+  then the same ports, protocol and padding. The value is an
+  ESTABLISHED `struct fwl_conn_value` (state = 1) for both. Empty maps
+  are left out.
   """
+  import ipaddress
   import time
-  entries: dict[bytes, bytes] = {}
+  out: dict[str, dict[bytes, bytes]] = {}
   now_ns = time.monotonic_ns()
   value = struct.pack("<QQB7x", now_ns, 1, 1)
   for proto, src, dst, sport, dport in seed:
+    if isinstance(src, ipaddress.IPv6Address):
+      proto_num = pkt._CONNTRACK6_PROTO_NUM[proto]
+      key = (src.packed + dst.packed
+             + struct.pack("<H", sport) + struct.pack("<H", dport)
+             + struct.pack("<B", proto_num) + b"\x00\x00\x00")
+      out.setdefault("conntrack6", {})[key] = value
+      continue
     proto_num = pkt._CONNTRACK_PROTO_NUM[proto]
     key = (
       struct.pack(">I", src) + struct.pack(">I", dst)
       + struct.pack("<H", sport) + struct.pack("<H", dport)
       + struct.pack("<B", proto_num) + b"\x00\x00\x00"
     )
-    entries[key] = value
-  return entries
+    out.setdefault("conntrack", {})[key] = value
+  return out
 
 
 _NAT_TYPE_NUM = {"snat": 1, "dnat": 2}

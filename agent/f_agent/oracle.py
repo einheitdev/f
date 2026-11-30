@@ -26,6 +26,12 @@ case states the expected connectivity, in the style of the upstream
 `network-policy-api` / cyclonus matrices, and the reference must
 reproduce it before the datapath is compared against it.
 
+**IPv6.** Both sides take a family: `check(..., family=6)` probes every
+pair by the pods' IPv6 addresses (a dual-stack cluster's), through the
+IPv6 half of the generated policy, and the reference matches ipBlocks
+against those addresses -- so an IPv4 block admits no IPv6 connection,
+as Kubernetes says. Services are IPv4's alone and are not probed.
+
 **Deliberate differences**, which both sides encode and docs/kubernetes.md
 states: traffic from the node itself to its own pods is always allowed
 (kubelet probes), and SCTP is not enforced -- a port with protocol SCTP
@@ -71,17 +77,24 @@ class End:
   node: str | None = None
 
 class Reference:
-  """NetworkPolicy semantics, straight from the API objects."""
+  """NetworkPolicy semantics, straight from the API objects.
 
-  def __init__(self, cluster):
+  `family`: which of a pod's addresses a connection uses, 4 or 6.
+  """
+
+  def __init__(self, cluster, family=4):
     self.c = cluster
+    self.family = family
 
   def _ns_labels(self, ns):
     n = self.c.namespaces.get(ns)
     return n.labels if n else {"kubernetes.io/metadata.name": ns}
 
   def _ip(self, end):
-    return self.c.pods[end.pod].ip if end.pod else end.ip
+    if not end.pod:
+      return end.ip
+    pod = self.c.pods[end.pod]
+    return pod.ip6 if self.family == 6 else pod.ip
 
   def _policies(self, pod, ptype):
     out = []
@@ -183,9 +196,10 @@ class Datapath:
   """
 
   def __init__(self, cluster, fwl_modules, config=None, plans=None,
-               allocators=None):
+               allocators=None, family=4):
     self.c = cluster
     self.fwl = fwl_modules
+    self.family = family
     self.nodes = {}
     self.tunnel = bool(config and config.tunnel)
     # With a tunnel the sender's identity travels, so every node must
@@ -244,18 +258,23 @@ class Datapath:
     return end.node
 
   def _ip(self, end):
-    return self.c.pods[end.pod].ip if end.pod else end.ip
+    if not end.pod:
+      return end.ip
+    pod = self.c.pods[end.pod]
+    return pod.ip6 if self.family == 6 else pod.ip
 
   def _eval(self, node, hook, end, packet, carried=None):
     n = self.nodes[node]
-    # What f-cni recorded for the pod's veth: its one address, which the
-    # @tc_ingress source check holds what it sends to. The Services
-    # flow maps are the node's, shared by its hooks as the BPF maps are.
+    # What f-cni recorded for the pod's veth: its addresses, one per
+    # family, which the @tc_ingress source check holds what it sends
+    # to. The Services flow maps are the node's, shared by its hooks as
+    # the BPF maps are.
+    pod = self.c.pods[end.pod]
     return self.fwl.interpreter.evaluate_full(
       n[hook], packet, conntrack=n["ct"], table_data=n["tables"],
       endpoint_ident=n["plan"].pod_idents[end.pod],
-      endpoint_addrs=(self._ip(end),), services=n["svc"],
-      carried_ident=carried)
+      endpoint_addrs=tuple(a for a in (pod.ip, pod.ip6) if a),
+      services=n["svc"], carried_ident=carried)
 
   def _run(self, node, hook, end, packet, carried=None):
     result = self._eval(node, hook, end, packet, carried)
@@ -275,7 +294,8 @@ class Datapath:
     return self._run(self._node_of(src), "ingress", src, packet)
 
   def _packet(self, proto, src_ip, dst_ip, sport, dport, syn, ack):
-    fields = {"proto": proto.lower(), "src_ip": src_ip, "dst_ip": dst_ip,
+    builder = proto.lower() + ("6" if self.family == 6 else "")
+    fields = {"proto": builder, "src_ip": src_ip, "dst_ip": dst_ip,
               "src_port": sport, "dst_port": dport}
     if proto == "TCP":
       fields.update(syn=syn, ack=ack)
@@ -330,17 +350,22 @@ class Datapath:
 # ---------------------------------------------------------------------------
 
 def check(cluster, fwl_modules, ends, probes, config=None, services=(),
-          allocators=None):
+          allocators=None, family=4):
   """Every mismatch between Reference and Datapath, as strings.
 
   `ends` are End values; `probes` (proto, port) pairs; `services`
   (ClusterIP, backend End) pairs, each probed from every pod through
   the ClusterIP, which the sender's own hook must translate.
   `allocators` (node -> Allocator) numbers each node its own way.
+  `family` 6 probes by the pods' IPv6 addresses (`ends` that are bare
+  addresses are IPv6 too); Services are not probed then.
   """
-  ref = Reference(cluster)
-  dp = Datapath(cluster, fwl_modules, config, allocators=allocators)
+  ref = Reference(cluster, family)
+  dp = Datapath(cluster, fwl_modules, config, allocators=allocators,
+                family=family)
   bad = []
+  if family == 6:
+    services = ()
   for proto, port in probes:
     for vip, backend in services:
       for src in ends:
@@ -397,7 +422,9 @@ def cluster_from_doc(doc):
   """A Cluster from a corpus document's `cluster` and `policies`."""
   c = model.Cluster()
   for name, n in doc["cluster"]["nodes"].items():
-    c.nodes[name] = model.Node(name, tuple(n["ips"]), n.get("podCIDR", ""))
+    c.nodes[name] = model.Node(name, tuple(n["ips"]), n.get("podCIDR", ""),
+                               tuple(n.get("ips6") or ()),
+                               n.get("podCIDR6", ""))
   for name, lbls in doc["cluster"]["namespaces"].items():
     c.namespaces[name] = model.Namespace(
       name, {"kubernetes.io/metadata.name": name, **(lbls or {})})
@@ -407,7 +434,7 @@ def cluster_from_doc(doc):
                          for x in p.get("ports", [])))
     c.pods[key] = model.Pod(ns, name, labels=dict(p.get("labels", {})),
                             ip=p["ip"], node=p["node"], phase="Running",
-                            ports=ports)
+                            ports=ports, ip6=p.get("ip6", ""))
   # A Service per ClusterIP, exposing the model's ports by number (a
   # numeric targetPort, as the e2e suite's Services have), and its
   # EndpointSlice naming the one backend.

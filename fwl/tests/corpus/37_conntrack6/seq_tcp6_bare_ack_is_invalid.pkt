@@ -1,0 +1,17 @@
+name: "an IPv6 TCP segment without SYN and without an entry reads invalid"
+source_fw: |
+  @xdp(eth0)
+  drop if conntrack(pkt).state == invalid
+  allow if conntrack(pkt).state == established
+  allow if pkt.dst_ip6 in 2001:db8::/32 and pkt.proto == tcp
+  default drop
+sequence:
+  - name: bare ACK, no entry (invalid, dropped before the allow)
+    builder: tcp6(src_ip="2001:db8::1", dst_ip="2001:db8::2", src_port=5000, dst_port=443, ack=true)
+    expected: { bpf_action: drop }
+  - name: SYN (new, allowed by the address rule)
+    builder: tcp6(src_ip="2001:db8::1", dst_ip="2001:db8::2", src_port=5000, dst_port=443, syn=true)
+    expected: { bpf_action: allow }
+  - name: the same bare ACK (now established)
+    builder: tcp6(src_ip="2001:db8::1", dst_ip="2001:db8::2", src_port=5000, dst_port=443, ack=true)
+    expected: { bpf_action: allow }

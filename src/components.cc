@@ -81,57 +81,34 @@ auto IfaceMgr::SetState(const nlohmann::json& j)
 // ConntrackMgr
 // ============================================================
 
-auto ConntrackMgr::GetState() const -> nlohmann::json {
+namespace {
+
+/// How many keys `fd` holds; 0 for no map.
+template <typename Key>
+auto CountEntries(int fd) -> uint32_t {
   uint32_t entries = 0;
-  if (map_fd >= 0) {
-    ConnKey key{}, next{};
-    while (bpf_map_get_next_key(
-               map_fd, &key, &next) == 0) {
-      entries++;
-      key = next;
-    }
+  if (fd < 0) return 0;
+  Key key{}, next{};
+  while (bpf_map_get_next_key(fd, &key, &next) == 0) {
+    entries++;
+    key = next;
   }
-  return {
-      {"enabled", enabled},
-      {"timeout_s", timeout_s},
-      {"closed_timeout_s", closed_timeout_s},
-      {"closed", last_closed},
-      {"gc_interval_s", gc_interval_s},
-      {"entries", entries},
-      {"total_evicted", total_evicted},
-  };
+  return entries;
 }
 
-auto ConntrackMgr::SetState(const nlohmann::json& j)
-    -> bool {
-  if (j.contains("enabled")) {
-    enabled = j["enabled"].get<bool>();
-  }
-  if (j.contains("timeout_s")) {
-    timeout_s = j["timeout_s"].get<uint32_t>();
-  }
-  if (j.contains("gc_interval_s")) {
-    gc_interval_s = j["gc_interval_s"].get<uint32_t>();
-  }
-  return true;
-}
-
-auto ConntrackMgr::RunGc(uint64_t now_ns) -> uint32_t {
-  if (map_fd < 0 || !enabled || timeout_s == 0) {
-    return 0;
-  }
-  uint64_t timeout_ns =
-      static_cast<uint64_t>(timeout_s) * 1'000'000'000ULL;
-  const uint64_t closed_ns =
-      static_cast<uint64_t>(closed_timeout_s) * 1'000'000'000ULL;
-  ConnKey key{}, next{};
+/// One conntrack map's sweep: delete every entry idle past its limit
+/// (`closed_ns` for a closed or reset connection, `timeout_ns`
+/// otherwise). Adds the closed entries it saw to `closed_seen`.
+template <typename Key>
+auto SweepConntrackMap(int fd, uint64_t now_ns, uint64_t timeout_ns,
+                       uint64_t closed_ns, uint32_t& closed_seen)
+    -> uint32_t {
+  if (fd < 0) return 0;
+  Key key{}, next{};
   ConnValue val{};
-  std::vector<ConnKey> stale;
-  uint32_t closed_seen = 0;
-  while (bpf_map_get_next_key(
-             map_fd, &key, &next) == 0) {
-    if (bpf_map_lookup_elem(
-            map_fd, &next, &val) == 0) {
+  std::vector<Key> stale;
+  while (bpf_map_get_next_key(fd, &key, &next) == 0) {
+    if (bpf_map_lookup_elem(fd, &next, &val) == 0) {
       // A connection both ends have finished with is not idle
       // traffic waiting to resume; it is over. The datapath sets one
       // `state` bit per direction on a FIN, so both bits mean each
@@ -154,13 +131,59 @@ auto ConntrackMgr::RunGc(uint64_t now_ns) -> uint32_t {
     }
     key = next;
   }
-  last_closed = closed_seen;
   uint32_t evicted = 0;
   for (const auto& k : stale) {
-    if (bpf_map_delete_elem(map_fd, &k) == 0) {
+    if (bpf_map_delete_elem(fd, &k) == 0) {
       evicted++;
     }
   }
+  return evicted;
+}
+
+}  // namespace
+
+auto ConntrackMgr::GetState() const -> nlohmann::json {
+  return {
+      {"enabled", enabled},
+      {"timeout_s", timeout_s},
+      {"closed_timeout_s", closed_timeout_s},
+      {"closed", last_closed},
+      {"gc_interval_s", gc_interval_s},
+      {"entries", CountEntries<ConnKey>(map_fd)},
+      // The IPv6 flows, in `conntrack6`: 0 when no unit tracks IPv6.
+      {"entries6", CountEntries<ConnKey6>(map6_fd)},
+      {"total_evicted", total_evicted},
+  };
+}
+
+auto ConntrackMgr::SetState(const nlohmann::json& j)
+    -> bool {
+  if (j.contains("enabled")) {
+    enabled = j["enabled"].get<bool>();
+  }
+  if (j.contains("timeout_s")) {
+    timeout_s = j["timeout_s"].get<uint32_t>();
+  }
+  if (j.contains("gc_interval_s")) {
+    gc_interval_s = j["gc_interval_s"].get<uint32_t>();
+  }
+  return true;
+}
+
+auto ConntrackMgr::RunGc(uint64_t now_ns) -> uint32_t {
+  if ((map_fd < 0 && map6_fd < 0) || !enabled || timeout_s == 0) {
+    return 0;
+  }
+  const uint64_t timeout_ns =
+      static_cast<uint64_t>(timeout_s) * 1'000'000'000ULL;
+  const uint64_t closed_ns =
+      static_cast<uint64_t>(closed_timeout_s) * 1'000'000'000ULL;
+  uint32_t closed_seen = 0;
+  uint32_t evicted = SweepConntrackMap<ConnKey>(
+      map_fd, now_ns, timeout_ns, closed_ns, closed_seen);
+  evicted += SweepConntrackMap<ConnKey6>(map6_fd, now_ns, timeout_ns,
+                                         closed_ns, closed_seen);
+  last_closed = closed_seen;
   total_evicted += evicted;
   return evicted;
 }

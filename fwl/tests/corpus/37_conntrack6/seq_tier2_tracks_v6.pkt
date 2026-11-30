@@ -1,0 +1,16 @@
+name: "a Tier 2 program that parses IPv6 tracks its flows"
+source_fw: |
+  @xdp(eth0)
+  def firewall(pkt):
+    if conntrack(pkt).state == established:
+      allow
+    if pkt.src_ip6 in 2001:db8:1::/48 and pkt.proto == udp:
+      allow
+    drop
+sequence:
+  - name: the query (new, allowed by the address)
+    builder: udp6(src_ip="2001:db8:1::5", dst_ip="2001:db8:9::9", src_port=4000, dst_port=123)
+    expected: { bpf_action: allow }
+  - name: the answer (established)
+    builder: udp6(src_ip="2001:db8:9::9", dst_ip="2001:db8:1::5", src_port=123, dst_port=4000)
+    expected: { bpf_action: allow }

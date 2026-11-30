@@ -291,6 +291,9 @@ struct ZoneBundleHandles {
   /// The shared, bpffs-pinned conntrack map fd (cross-zone state), or
   /// -1 when no zone program uses conntrack.
   int conntrack_fd = -1;
+  /// The shared `conntrack6` map fd (IPv6 flows), or -1 when no zone
+  /// program both reads conntrack state and parses IPv6.
+  int conntrack6_fd = -1;
   /// The shared, bpffs-pinned NAT reply-mapping map fd (`fwl_nat`), or
   /// -1 when no zone program uses NAT. Read to report active
   /// translations (`show nat`).

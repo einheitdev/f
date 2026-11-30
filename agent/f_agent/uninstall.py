@@ -119,6 +119,11 @@ def pre_stop(client, namespace, name, conf_dir, bin_dir, run_dir,
         sync_routes({}, node_name)
       except Exception as exc:  # noqa: BLE001 - best effort on the way out
         LOG.warning("pre-stop: routes: %s", exc)
+      # A dual-stack node's IPv6 routes too; nothing on a node with none.
+      try:
+        sync_routes({}, node_name, family=6)
+      except Exception as exc:  # noqa: BLE001 - best effort on the way out
+        LOG.warning("pre-stop: IPv6 routes: %s", exc)
       # The VXLAN device of `routing: tunnel`, if this node made one.
       try:
         remove_tunnel()

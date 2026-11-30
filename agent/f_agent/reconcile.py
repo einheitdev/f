@@ -429,9 +429,12 @@ class Reconciler:
       want = plan.pod_idents.get(key, ids.INIT)
       row = rows.get(host)
       if row is None or not row.get("present", True):
+        # Both of a dual-stack pod's addresses, as f-cni attached it.
+        addrs = [rec["address"]] + ([rec["address6"]]
+                                    if rec.get("address6") else [])
         attaches.append({"ifname": host, "ident": want,
                          "zone": self.config.zone,
-                         "addrs": [rec["address"]], "mac": rec["mac"]})
+                         "addrs": addrs, "mac": rec["mac"]})
       elif row.get("ident") != want:
         # The zone named, as fd needs it once the policy has several
         # endpoints zones (the uplink's, for NodePorts).

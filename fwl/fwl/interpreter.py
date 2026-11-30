@@ -95,16 +95,17 @@ _TERMINAL_ACTION_TO_XDP = {
 # The interpreter is the conntrack oracle: it carries a table of
 # forward 5-tuple keys and decides new/established/invalid the same way
 # the emitted BPF program does (FWL_V04_SPEC.md § 4.3 "Semantics"),
-# without sharing code with the emitter. v0.4 tracks IPv4 only — the
-# daemon's `conntrack` map is keyed on 32-bit addresses — so an IPv6
-# or non-IP frame is always NEW and never creates an entry. RELATED is
+# without sharing code with the emitter. IPv4 is always tracked; IPv6
+# only by a program that reads conntrack AND parses IPv6 (`_tracks_v6`,
+# the emitter's `conntrack6`), and in any other an IPv6 frame is NEW
+# and creates nothing. A non-IP frame is always NEW. RELATED is
 # an ICMP error whose EMBEDDED datagram names a tracked flow — the only
 # way an error can be classified at all, because it carries no ports of
 # its own and its own 5-tuple therefore matches nothing.
 
 
-# Sentinel for "this frame is not conntracked" — an IPv6 frame (v0.4
-# conntrack is IPv4-only) or a frame with no readable IPv4 5-tuple.
+# Sentinel for "this frame is not conntracked" — an IPv6 frame in a
+# program that does not track IPv6, or a frame with no readable 5-tuple.
 _UNTRACKED = None
 
 
@@ -131,19 +132,32 @@ def _nat_hash(a: int, b: int, p: int, q: int) -> int:
   return h ^ (h >> 15)
 
 
-def _ct_key(packet: dict[str, Any]) -> tuple | None:
+def _ct_key(packet: dict[str, Any], v6: bool = False) -> tuple | None:
   """Forward 5-tuple key for `packet`, or `_UNTRACKED` when untracked.
 
-  Untracked covers IPv6 frames (v0.4 conntrack is IPv4-only) and frames
-  with no readable IPv4 5-tuple (non-IP or truncated below L3). Ports
-  default to 0 for ICMP and any frame without an L4 header, mirroring
-  the BPF key (where the port fields stay 0).
+  Untracked covers IPv6 frames unless `v6` (the program tracks IPv6)
+  and frames with no readable 5-tuple (non-IP or truncated below L3).
+  Ports default to 0 for ICMP and any frame without an L4 header,
+  mirroring the BPF key (where the port fields stay 0). An IPv6 key
+  holds `ipaddress.IPv6Address` objects where an IPv4 key holds ints,
+  so the two families can never name one flow.
   """
+  if packet.get("ether_type") == 0x86DD:
+    if not v6:
+      return _UNTRACKED
+    src6 = packet.get("src_ip6")
+    dst6 = packet.get("dst_ip6")
+    proto = packet.get("proto")
+    if src6 is None or dst6 is None or proto is None:
+      return _UNTRACKED
+    return (proto, ipaddress.IPv6Address(src6),
+            ipaddress.IPv6Address(dst6),
+            int(packet.get("src_port") or 0),
+            int(packet.get("dst_port") or 0))
   src = packet.get("src_ip")
   dst = packet.get("dst_ip")
   proto = packet.get("proto")
-  if (packet.get("ether_type") == 0x86DD
-      or src is None or dst is None or proto is None):
+  if src is None or dst is None or proto is None:
     return _UNTRACKED
   sport = int(packet.get("src_port") or 0)
   dport = int(packet.get("dst_port") or 0)
@@ -184,6 +198,35 @@ def _icmp_inner_key(packet: dict[str, Any]) -> tuple | None:
   )
 
 
+# ICMPv6 types that carry the datagram that provoked them (RFC 4443):
+# destination unreachable, packet too big, time exceeded, parameter
+# problem. Mirrors the emitter's `fwl_ct6_icmp_related`.
+_ICMP6_ERROR_TYPES = frozenset({1, 2, 3, 4})
+
+
+def _icmp6_inner_key(packet: dict[str, Any]) -> tuple | None:
+  """Forward 5-tuple of the datagram embedded in an ICMPv6 error.
+
+  The IPv6 counterpart of `_icmp_inner_key`, as an IPv6 key: None for
+  anything that is not an ICMPv6 error carrying a readable embedded
+  IPv6 header and transport ports.
+  """
+  if packet.get("proto") != "icmp6":
+    return None
+  if packet.get("icmp6_type") not in _ICMP6_ERROR_TYPES:
+    return None
+  proto = packet.get("_inner_proto")
+  src = packet.get("_inner_src_ip")
+  dst = packet.get("_inner_dst_ip")
+  if proto is None or src is None or dst is None:
+    return None
+  return (
+    proto, ipaddress.IPv6Address(src), ipaddress.IPv6Address(dst),
+    int(packet.get("_inner_src_port") or 0),
+    int(packet.get("_inner_dst_port") or 0),
+  )
+
+
 class ConntrackTable:
   """Mutable set of forward 5-tuple keys, the interpreter's CT state.
 
@@ -199,16 +242,24 @@ class ConntrackTable:
   def __init__(self, entries=None):
     self._fwd: set[tuple] = set(entries or ())
 
-  def state_for(self, packet: dict[str, Any]) -> ast.CtState:
-    """Classify `packet` against the current table."""
-    key = _ct_key(packet)
+  def state_for(self, packet: dict[str, Any],
+                v6: bool = False) -> ast.CtState:
+    """Classify `packet` against the current table.
+
+    `v6`: the program tracks IPv6 flows (`_tracks_v6`); otherwise an
+    IPv6 frame is NEW whatever the table holds.
+    """
+    key = _ct_key(packet, v6)
     if key is None:
       return ast.CtState.NEW
     proto, src, dst, sport, dport = key
     rev = (proto, dst, src, dport, sport)
     if key in self._fwd or rev in self._fwd:
       return ast.CtState.ESTABLISHED
-    inner = _icmp_inner_key(packet)
+    if packet.get("ether_type") == 0x86DD:
+      inner = _icmp6_inner_key(packet)
+    else:
+      inner = _icmp_inner_key(packet)
     if inner is not None:
       i_proto, i_src, i_dst, i_sport, i_dport = inner
       i_rev = (i_proto, i_dst, i_src, i_dport, i_sport)
@@ -220,9 +271,9 @@ class ConntrackTable:
       return ast.CtState.INVALID
     return ast.CtState.NEW
 
-  def create(self, packet: dict[str, Any]) -> None:
+  def create(self, packet: dict[str, Any], v6: bool = False) -> None:
     """Insert `packet`'s forward key (no-op for untracked frames)."""
-    key = _ct_key(packet)
+    key = _ct_key(packet, v6)
     if key is not None:
       self._fwd.add(key)
 
@@ -387,6 +438,14 @@ class NatState:
       False,
     )
     return got is not None
+
+
+def _tracks_v6(program: ast.Program) -> bool:
+  """Whether `program` tracks IPv6 flows: it reads conntrack state and
+  has the IPv6 parse path. Mirrors the emitter's `_tracks_v6`, written
+  separately (oracle independence)."""
+  return (_program_uses_conntrack(program)
+          and _program_touches_v6_surface(program))
 
 
 def _program_uses_conntrack(program: ast.Program) -> bool:
@@ -697,8 +756,9 @@ def _evaluate_policy(
     # conntrack entry.
     return EvalResult(action=XdpAction.PASS)
   uses_ct = _program_uses_conntrack(program)
+  track6 = _tracks_v6(program)
   ct = conntrack if conntrack is not None else ConntrackTable()
-  ct_state = ct.state_for(packet)
+  ct_state = ct.state_for(packet, track6)
   # pkt.zone's constant value is the @xdp block's zone (the hook
   # argument); works for a Program (delegates to programs[0]) or a
   # ZoneProgram passed directly by the cross-zone runner (v0.4 § 6.4).
@@ -737,7 +797,7 @@ def _evaluate_policy(
     admits = result is XdpAction.PASS or (
       result is XdpAction.REDIRECT and program.hook.is_tc)
     if uses_ct and admits and ct_state == ast.CtState.NEW:
-      ct.create(packet)
+      ct.create(packet, track6)
     return EvalResult(
       action=action, redirect_zone=ctx.redirect_zone,
       output_packet=ctx.work if ctx.nat_fired else None,
@@ -757,7 +817,7 @@ def _evaluate_policy(
       admits = rule.action == ast.Action.ALLOW or (
         rule.action == ast.Action.REDIRECT and program.hook.is_tc)
       if uses_ct and admits and ct_state == ast.CtState.NEW:
-        ct.create(packet)
+        ct.create(packet, track6)
       return EvalResult(
         action=_TERMINAL_ACTION_TO_XDP[rule.action],
         counter_changes=counters,
@@ -802,7 +862,7 @@ def _evaluate_policy(
     # (no `default` clause) does not.
     if (uses_ct and program.default.action == ast.Action.ALLOW
         and ct_state == ast.CtState.NEW):
-      ct.create(packet)
+      ct.create(packet, track6)
   else:
     action = XdpAction.PASS
   return EvalResult(

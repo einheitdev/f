@@ -1198,6 +1198,7 @@ auto EngineInit(Engine& e,
     }
     e.zone_bundle = *zb;
     e.conntrack.map_fd = e.zone_bundle.conntrack_fd;
+    e.conntrack.map6_fd = e.zone_bundle.conntrack6_fd;
     // Garbage collection is gated on `enabled`, which was only ever
     // set by ApplyConfig — the single-program rule path. A bundle
     // deployment (i.e. every v0.4 deployment) therefore never
@@ -1212,7 +1213,8 @@ auto EngineInit(Engine& e,
     // (a policy that never reads conntrack(pkt).state has none, and
     // there is nothing to collect). The struct defaults — 300 s
     // idle timeout, 30 s sweep — are the documented ones.
-    if (e.zone_bundle.conntrack_fd >= 0) {
+    if (e.zone_bundle.conntrack_fd >= 0 ||
+        e.zone_bundle.conntrack6_fd >= 0) {
       e.conntrack.enabled = true;
       spdlog::info(
           "Conntrack GC enabled (timeout {}s, sweep every {}s).",

@@ -1,0 +1,20 @@
+name: "an IPv4 entry and an IPv6 entry are kept apart"
+source_fw: |
+  @xdp(eth0)
+  allow if conntrack(pkt).state == established
+  allow if pkt.src_ip in 10.0.0.0/8 and pkt.proto == tcp and pkt.tcp.syn
+  allow if pkt.src_ip6 in 2001:db8:1::/48 and pkt.proto == tcp and pkt.tcp.syn
+  default drop
+sequence:
+  - name: v4 SYN (creates a v4 entry)
+    builder: tcp(src_ip="10.0.0.1", dst_ip="10.0.0.2", src_port=5000, dst_port=80, syn=true)
+    expected: { bpf_action: allow }
+  - name: a v6 segment with the same ports reads invalid, not established
+    builder: tcp6(src_ip="2001:db8:2::2", dst_ip="2001:db8:1::1", src_port=80, dst_port=5000, ack=true)
+    expected: { bpf_action: drop }
+  - name: v6 SYN (creates a v6 entry)
+    builder: tcp6(src_ip="2001:db8:1::1", dst_ip="2001:db8:2::2", src_port=5000, dst_port=80, syn=true)
+    expected: { bpf_action: allow }
+  - name: now its reply is established
+    builder: tcp6(src_ip="2001:db8:2::2", dst_ip="2001:db8:1::1", src_port=80, dst_port=5000, ack=true)
+    expected: { bpf_action: allow }
