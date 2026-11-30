@@ -182,6 +182,16 @@ def _table_value(name: str, kind: str, attrs: dict) -> str | None:
       ),
       span=_span(tok),
     ))
+  if value == "ipv4" and kind not in ast.TABLE_ADDR_VALUE_KINDS:
+    raise FwlException(FwlError(
+      category="syntax",
+      message=(
+        f"table '{name}' is kind = {kind} and declares value = ipv4; "
+        f"an address value (a tunnel endpoint) is carried by a table "
+        f"keyed by IPv4 (kind = cidr4 | ipv4)"
+      ),
+      span=_span(tok),
+    ))
   if kind not in ast.TABLE_ADDRESS_KINDS:
     raise FwlException(FwlError(
       category="syntax",
@@ -488,9 +498,10 @@ class _ToAst(Transformer):
     """
     kw_tok, name_tok = children[0], children[1]
     name = str(name_tok)
-    switches = {"source_check": True, "snat_remote": False}
+    switches = {"source_check": None, "snat_remote": False}
     services = None
     masquerade = None
+    tunnel = None
     seen: set[str] = set()
     for key, value, span in children[2:]:
       if key in seen:
@@ -506,13 +517,16 @@ class _ToAst(Transformer):
       if key == "masquerade":
         masquerade = ast.TableRef(name=value, span=span)
         continue
+      if key == "tunnel":
+        tunnel = ast.TableRef(name=value, span=span)
+        continue
       if key not in switches:
         raise FwlException(FwlError(
           category="syntax",
           message=(
             f"endpoints '{name}': unknown attribute '{key}' (the "
-            f"attributes are services, masquerade, snat_remote and "
-            f"source_check)"
+            f"attributes are services, masquerade, snat_remote, "
+            f"source_check and tunnel)"
           ),
           span=span,
         ))
@@ -525,8 +539,27 @@ class _ToAst(Transformer):
           span=span,
         ))
       switches[key] = value == "on"
+    # A tunnel zone's source check is its decapsulation's: the inner
+    # source is checked against the node the packet came from, never
+    # against an address recorded for the device. `source_check = on`
+    # on one asks for a check that would drop every packet.
+    if tunnel is not None and switches["source_check"]:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"endpoints '{name}' has tunnel = {tunnel.name} and "
+          f"source_check = on; a tunnel's sources are remote pods, "
+          f"checked against the node each came from, not against an "
+          f"address of the device"
+        ),
+        span=_span(kw_tok),
+      ))
+    source_check = switches["source_check"]
+    if source_check is None:
+      source_check = tunnel is None
     return ast.EndpointsDecl(
-      name=name, span=_span(kw_tok), source_check=switches["source_check"],
+      name=name, span=_span(kw_tok), source_check=source_check,
+      tunnel=tunnel,
       services=services,
       backends=(ast.TableRef(name="", span=services.span)
                 if services is not None else None),
@@ -1065,25 +1098,42 @@ class _ToAst(Transformer):
       field=lvalue, op="in", operand=operand, span=span
     )
 
-  def ident_call(self, children) -> tuple[ast.FieldRef, ast.TableRef]:
-    """`ident(<address field>, <table>)` -> (field, table reference)."""
-    ident_tok, field_tok, table_tok = children
+  def ident_call(self, children) -> tuple:
+    """`ident(<address field>, <table>[, tunnel])` -> (field, table
+    reference, span, carried)."""
+    ident_tok, field_tok, table_tok = children[:3]
     field = ast.FieldRef(name=str(field_tok), span=_span(field_tok))
     table = ast.TableRef(name=str(table_tok), span=_span(table_tok))
-    return field, table, _span(ident_tok)
+    carried = False
+    if len(children) > 3:
+      word = children[3]
+      if str(word) != "tunnel":
+        raise FwlException(FwlError(
+          category="syntax",
+          message=(
+            f"ident({field_tok}, {table_tok}, {word}): the third "
+            f"argument is `tunnel` (the identity a tunnel carried, else "
+            f"the table's), not '{word}'"
+          ),
+          span=_span(word),
+        ))
+      carried = True
+    return field, table, _span(ident_tok), carried
 
   def ident_compare(self, children) -> ast.Comparison:
     """`ident(f, t) <op> <rvalue>`. The analyzer narrows op and rvalue."""
-    (field, table, span), op, rvalue = children
+    (field, table, span, carried), op, rvalue = children
     return ast.Comparison(
       field=field, op=op, operand=rvalue, span=span, lookup=table,
+      carried=carried,
     )
 
   def ident_in(self, children) -> ast.Comparison:
     """`ident(f, t) in <set>`: a list of identities, or a selector table."""
-    (field, table, span), operand = children
+    (field, table, span, carried), operand = children
     return ast.Comparison(
       field=field, op="in", operand=operand, span=span, lookup=table,
+      carried=carried,
     )
 
   def endpoint_compare(self, children) -> ast.Comparison:

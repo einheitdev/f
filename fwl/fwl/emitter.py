@@ -591,6 +591,19 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     ),
   ),
   _MapKind(
+    r"fwl_tun_stats", MapScope.SHARED,
+    "Encapsulation: per-CPU counts of packets given a tunnel key and "
+    "packets decapsulated, and of each reason one was dropped (no "
+    "node, no known source, a destination on this node, no key, a "
+    "source the sending node does not hold, a reserved identity). A "
+    "property of the node's tunnel device, read as one figure",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "a tally of what the running programs did. A reload starts it "
+      "again, as it starts the zone counters"
+    ),
+  ),
+  _MapKind(
     r"fwl_masq_stats", MapScope.SHARED,
     "Masquerade and SNAT to a remote backend: per-CPU counts of "
     "packets masqueraded, Service flows sent on to another node, their "
@@ -2513,6 +2526,224 @@ def _emit_masquerade(
     helpers += _MASQ_OUT_TEMPLATE.format(
       zone_id=log_abi.zone_id(e.name), table_id=e.masquerade.table_id)
   return _MASQ_DECL, helpers
+
+
+# --- Encapsulation: a tunnel zone (FWL_V04_SPEC.md § Encapsulation) ---
+#
+# `endpoints overlay { tunnel = nodes }` puts the zone's programs on a
+# collect_md tunnel device (`ip link add f_vxlan type vxlan external`):
+# the kernel does the UDP/IP encapsulation, GSO and checksums, and the
+# program only says where each packet goes and what it carries.
+#
+# - @tc_egress, behind every pass of the rules: the stack routed a packet
+#   for another node's pod (or address) into the device. The node map
+#   gives the node holding the destination; the sender's identity is its
+#   endpoint's (`fwl_ep_addr4`, which the pods' source check vouches for)
+#   or, for an address the node map files under itself -- a node's own --
+#   REMOTE_NODE, which is what the receiving node calls this one. The
+#   key is set with `bpf_skb_set_tunnel_key`: the remote node as the
+#   outer destination, the identity as the VXLAN network identifier.
+#   Anything else is dropped and counted: a collect_md device drops a
+#   packet with no key anyway, and a packet the receiver would refuse
+#   should not cross the network.
+# - @tc_ingress, before the rules: the device decapsulated a packet. Its
+#   key names the node it came from and the identity it carried. The
+#   inner source must be an address the node map files under that very
+#   node -- a node vouches for its own pods and nothing else -- and the
+#   identity may not be HOST, which is the receiving node's own. The
+#   identity is then stamped on the skb's mark, where every later tc
+#   program on this node reads it (`ident(pkt.src_ip, t, tunnel)`), and
+#   the frame is made PACKET_HOST: its destination MAC is the sending
+#   node's device's, and the stack would drop it as another host's.
+#
+# The stamp: bits 8-11 hold FWL_TUN_MARK_MAGIC, bits 16-31 the low 16
+# bits of the identity and bits 0-7 the high 8. Bits 12-15 are left
+# alone, because kube-proxy's iptables marks (0x4000, 0x8000) live there.
+# A mark never survives into a pod: crossing a veth into another
+# namespace scrubs it.
+TUN_STATS_MAP = "fwl_tun_stats"
+TUN_MARK_MAGIC = 0x00000A00
+TUN_MARK_MASK = 0x00000F00
+
+
+def tunnel_mark(ident: int) -> int:
+  """The skb mark a decapsulation stamps for `ident` (24 bits)."""
+  return (((ident & 0xFFFF) << 16) | TUN_MARK_MAGIC
+          | ((ident >> 16) & 0xFF))
+
+
+_TUN_MARK_DECL = f"""\
+#define FWL_TUN_MARK_MAGIC 0x{TUN_MARK_MAGIC:08X}u
+#define FWL_TUN_MARK_MASK  0x{TUN_MARK_MASK:08X}u
+#define FWL_TUN_IDENT_MAX  0x{ast.TUNNEL_IDENT_MAX:06X}u
+
+static __always_inline __u32 fwl_tun_mark(__u32 id) {{
+  return ((id & 0xFFFFu) << 16) | FWL_TUN_MARK_MAGIC | ((id >> 16) & 0xFFu);
+}}
+
+// 1 and the identity a tunnel carried, when this skb was decapsulated
+// on this node and stamped; 0 otherwise.
+static __always_inline int fwl_tun_carried(struct __sk_buff *ctx,
+                                           __u32 *id) {{
+  __u32 m = ctx->mark;
+  if ((m & FWL_TUN_MARK_MASK) != FWL_TUN_MARK_MAGIC) return 0;
+  *id = (m >> 16) | ((m & 0xFFu) << 16);
+  return 1;
+}}
+"""
+
+_TUN_DECL = """\
+#define FWL_TUN_STAT_ENCAPSULATED 0
+#define FWL_TUN_STAT_DECAPSULATED 1
+#define FWL_TUN_STAT_NO_NODE      2
+#define FWL_TUN_STAT_NO_SOURCE    3
+#define FWL_TUN_STAT_LOCAL        4
+#define FWL_TUN_STAT_NO_KEY       5
+#define FWL_TUN_STAT_BAD_SOURCE   6
+#define FWL_TUN_STAT_BAD_IDENT    7
+#define FWL_TUN_STAT_NOT_IP       8
+#define FWL_TUN_STAT_ERROR        9
+#define FWL_TUN_STAT_SLOTS        10
+
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, FWL_TUN_STAT_SLOTS);
+  __type(key, __u32);
+  __type(value, __u64);
+} fwl_tun_stats SEC(".maps");
+"""
+
+_TUN_HELPERS_TEMPLATE = """\
+static __always_inline int fwl_tun_drop(__u32 slot) {{
+  __u64 *c = bpf_map_lookup_elem(&fwl_tun_stats, &slot);
+  if (c) __sync_fetch_and_add(c, 1);
+  return XDP_DROP;
+}}
+
+static __always_inline void fwl_tun_stat(__u32 slot) {{
+  __u64 *c = bpf_map_lookup_elem(&fwl_tun_stats, &slot);
+  if (c) __sync_fetch_and_add(c, 1);
+}}
+
+// The node map: the tunnel endpoint (host order) of the node that holds
+// `addr` (host order), or 0.
+static __always_inline __u32 fwl_tun_node(__u32 addr) {{
+  return fwl_tbl_{table_id}_ident_v4(addr);
+}}
+"""
+
+_TUN_OUT_TEMPLATE = """\
+// @tc_egress of the tunnel zone, behind every pass of its rules: give
+// the packet the key the device encapsulates it with.
+static __always_inline int fwl_tun_out(struct __sk_buff *ctx) {{
+  void *data = (void *)(long)ctx->data;
+  void *data_end = (void *)(long)ctx->data_end;
+  struct ethhdr *eth = data;
+  if ((void *)(eth + 1) > data_end || ctx->vlan_present ||
+      eth->h_proto != bpf_htons(ETH_P_IP))
+    return fwl_tun_drop(FWL_TUN_STAT_NOT_IP);
+  struct iphdr *ip = (void *)(eth + 1);
+  if ((void *)(ip + 1) > data_end)
+    return fwl_tun_drop(FWL_TUN_STAT_NOT_IP);
+  __u32 src = bpf_ntohl(ip->saddr);
+  __u32 node = fwl_tun_node(bpf_ntohl(ip->daddr));
+  if (!node) return fwl_tun_drop(FWL_TUN_STAT_NO_NODE);
+  __u32 snode = fwl_tun_node(src);
+  __u32 id;
+  if (snode && snode == src) {{
+    // A node's own address: this node, as the receiver will call it.
+    id = {remote_node}u;
+  }} else {{
+    __be32 s4 = ip->saddr;
+    struct fwl_ep_addr *ep = bpf_map_lookup_elem(&fwl_ep_addr4, &s4);
+    if (!ep) return fwl_tun_drop(FWL_TUN_STAT_NO_SOURCE);
+    id = ep->ident;
+  }}
+  // Into the tunnel and back to this very node: a route that should
+  // not exist, and a loop if it did.
+  if (snode && snode == node) return fwl_tun_drop(FWL_TUN_STAT_LOCAL);
+  if (id == 0 || id > FWL_TUN_IDENT_MAX)
+    return fwl_tun_drop(FWL_TUN_STAT_BAD_IDENT);
+  struct bpf_tunnel_key key = {{}};
+  key.remote_ipv4 = node;
+  key.tunnel_id = id;
+  key.tunnel_ttl = 64;
+  if (bpf_skb_set_tunnel_key(ctx, &key, sizeof(key), 0))
+    return fwl_tun_drop(FWL_TUN_STAT_ERROR);
+  fwl_tun_stat(FWL_TUN_STAT_ENCAPSULATED);
+  return XDP_PASS;
+}}
+
+static __always_inline int fwl_tun_out_r(struct __sk_buff *ctx, int r) {{
+  return r == XDP_PASS ? fwl_tun_out(ctx) : r;
+}}
+"""
+
+_TUN_IN_TEMPLATE = """\
+// @tc_ingress of the tunnel zone, before its rules: check what the
+// device decapsulated and stamp the identity it carried.
+static __always_inline int fwl_tun_in(struct __sk_buff *ctx) {{
+  // Nothing from before the decapsulation speaks for the inner packet.
+  ctx->mark = 0;
+  struct bpf_tunnel_key key = {{}};
+  if (bpf_skb_get_tunnel_key(ctx, &key, sizeof(key), 0))
+    return fwl_tun_drop(FWL_TUN_STAT_NO_KEY);
+  void *data = (void *)(long)ctx->data;
+  void *data_end = (void *)(long)ctx->data_end;
+  struct ethhdr *eth = data;
+  if ((void *)(eth + 1) > data_end || ctx->vlan_present ||
+      eth->h_proto != bpf_htons(ETH_P_IP))
+    return fwl_tun_drop(FWL_TUN_STAT_NOT_IP);
+  struct iphdr *ip = (void *)(eth + 1);
+  if ((void *)(ip + 1) > data_end)
+    return fwl_tun_drop(FWL_TUN_STAT_NOT_IP);
+  // A node speaks for its own pods and its own address, nothing else.
+  __u32 snode = fwl_tun_node(bpf_ntohl(ip->saddr));
+  if (!snode || snode != key.remote_ipv4)
+    return fwl_tun_drop(FWL_TUN_STAT_BAD_SOURCE);
+  __u32 id = key.tunnel_id;
+  if (id == 0 || id == {host}u || id > FWL_TUN_IDENT_MAX)
+    return fwl_tun_drop(FWL_TUN_STAT_BAD_IDENT);
+  ctx->mark = fwl_tun_mark(id);
+  // The inner destination MAC is the sending node's device's.
+  bpf_skb_change_type(ctx, 0 /* PACKET_HOST */);
+  fwl_tun_stat(FWL_TUN_STAT_DECAPSULATED);
+  return FWL_CONTINUE;
+}}
+"""
+
+_TUN_IN_CALL = (
+  "  {\n"
+  "    int _tun = fwl_tun_in(ctx);\n"
+  "    if (_tun != FWL_CONTINUE) return _tun;\n"
+  "  }\n"
+)
+
+
+def tun_stat_names(c_source: str) -> dict[int, str]:
+  """Slot -> name for `fwl_tun_stats`, read off the emitted #defines."""
+  return {
+    int(n): name.lower() for name, n in re.findall(
+      r"#define FWL_TUN_STAT_(\w+)\s+(\d+)", c_source)
+    if name != "SLOTS"
+  }
+
+
+def _emit_tunnel(e: ast.EndpointsDecl, hook: str) -> tuple[str, str]:
+  """(declarations, helpers) for a tc object of a tunnel zone."""
+  helpers = _TUN_HELPERS_TEMPLATE.format(table_id=e.tunnel.table_id)
+  if hook == ast.HOOK_TC_INGRESS:
+    helpers += _TUN_IN_TEMPLATE.format(host=ast.IDENT_HOST)
+  else:
+    helpers += _TUN_OUT_TEMPLATE.format(remote_node=ast.IDENT_REMOTE_NODE)
+  return _TUN_DECL, helpers
+
+
+def _route_through_tun_out(text: str) -> str:
+  """Every pass of a tunnel zone's @tc_egress body, through the key
+  (`fwl_tun_out`)."""
+  text = text.replace("return XDP_PASS;", "return fwl_tun_out(ctx);")
+  return text.replace("return _r;", "return fwl_tun_out_r(ctx, _r);")
 
 
 def _route_through_zone_out(text: str) -> str:
@@ -4778,6 +5009,11 @@ def _emit_ident_compare(cmp: ast.Comparison) -> str:
     gate = "v4_ok"
     read = (f"fwl_tbl_{table.table_id}_ident_v4("
             f"{_FIELD_TO_C[cmp.field.name]})")
+    if cmp.carried:
+      # § Encapsulation: the identity the tunnel stamped, when there is
+      # one; the table's for everything that did not arrive through it.
+      read = (f"({{ __u32 _fwl_c; fwl_tun_carried(ctx, &_fwl_c) ? _fwl_c "
+              f": {read}; }})")
   else:
     gate = "v6_ok"
     hi_var, lo_var = _IP6_FIELD_TO_C[cmp.field.name]
@@ -6485,8 +6721,15 @@ def _emit_zone_source(
     (e for e in (endpoints or ())
      if target.is_tc and e.name == zone_name and e.translates_addresses),
     None)
+  # Encapsulation: a tunnel device's zone, which asks the node map and,
+  # encapsulating, the address maps who sent a packet.
+  tun_zone = next(
+    (e for e in (endpoints or ())
+     if target.is_tc and e.name == zone_name and e.tunnel is not None),
+    None)
   ep_addr_decl = (_maybe_pin(_EP_ADDR_DECL, pinned_shared)
-                  if deliveries or guarded or masq_zone is not None
+                  if (deliveries or guarded or masq_zone is not None
+                      or tun_zone is not None)
                   else "")
   guard_decl = _maybe_pin(_EP_GUARD_DECL, pinned_shared) if guarded else ""
 
@@ -6563,6 +6806,22 @@ def _emit_zone_source(
       table_block += "\n" + _emit_fed_table(
         names.table(mref.table_id), mref.table_id,
         (tables or {})[mref.resolved], pinned_shared)
+
+  # The tunnel's stats, its key helpers, and the node map in both of
+  # the zone's objects; the stamp reader wherever a rule reads it.
+  tun_decl = ""
+  tun_helpers = ""
+  if tun_zone is not None:
+    tun_decl, tun_helpers = _emit_tunnel(tun_zone, zp.hook.kind)
+    tun_decl = _maybe_pin(tun_decl, pinned_shared)
+    tref = tun_zone.tunnel
+    if all(r.table_id != tref.table_id for r in _collect_table_refs(units)):
+      table_block += "\n" + _emit_fed_table(
+        names.table(tref.table_id), tref.table_id,
+        (tables or {})[tref.resolved], pinned_shared)
+  if target.is_tc and (tun_zone is not None or any(
+      True for u in units for _ in analyzer.carried_reads(u))):
+    tun_decl = _TUN_MARK_DECL + tun_decl
 
   counter_slots = _allocate_counter_slots_units(units)
   has_log = any(_program_uses_log(u) for u in units)
@@ -6647,6 +6906,8 @@ def _emit_zone_source(
   # translation reads it.
   if masq_zone is not None and zp.hook.kind == ast.HOOK_TC_INGRESS:
     tc_pull += _MASQ_IN_CALL
+  if tun_zone is not None and zp.hook.kind == ast.HOOK_TC_INGRESS:
+    tc_pull += _TUN_IN_CALL
   if svc_zone is not None:
     svc_decl, svc_helpers = _emit_services(
       svc_zone, tables or {}, zp.hook.kind, pinned_shared)
@@ -6654,6 +6915,7 @@ def _emit_zone_source(
     if zp.hook.kind == ast.HOOK_TC_INGRESS:
       tc_pull += SVC_XLATE_CALL
   route_helpers += masq_helpers
+  route_helpers += tun_helpers
   svc_egress = (svc_zone is not None
                 and zp.hook.kind == ast.HOOK_TC_EGRESS)
   # Where every pass of the body goes: the Services reverse, then the
@@ -6668,11 +6930,18 @@ def _emit_zone_source(
     elif (zp.hook.kind == ast.HOOK_TC_INGRESS
           and masq_zone.snat_remote):
       route_out = _route_through_svc_remote
+  if tun_zone is not None and zp.hook.kind == ast.HOOK_TC_EGRESS:
+    route_out = _route_through_tun_out
+    # A frame the prelude does not parse as IP leaves early; it must
+    # meet the key too, which refuses it, rather than reach a device
+    # that drops it uncounted.
+    prelude = _route_through_tun_out(prelude)
 
   maps_block = (
     f"{log_decl}{log_sample_decl}{counter_decl}{rl_maps}{geoip_block}"
     f"{table_block}{conntrack_decl}{nat_decl}{devmaps}{rl_t2_block}"
     f"{endpoint_decl}{ep_addr_decl}{ep_decl}{guard_decl}{svc_decl}"
+    f"{tun_decl}"
   )
 
   if plan.split:

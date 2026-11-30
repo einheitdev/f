@@ -238,8 +238,10 @@ comparison    : lvalue comp_op rvalue          -> value_compare
 // RELEASE_GAP_MAP.md IV-A1/IV-A2). A miss reads as identity 0, the
 // reserved "world" identity, never as an absent value. Only an
 // address field is admitted: a table keyed by anything else has no
-// identity to give.
-ident_call    : IDENT "(" (IP_FIELD | IP6_FIELD) "," IDENTIFIER ")"
+// identity to give. A third argument, `tunnel`, makes it the identity
+// a tunnel carried for the packet when it arrived through one
+// (FWL_V04_SPEC.md § Encapsulation); the analyzer checks the word.
+ident_call    : IDENT "(" (IP_FIELD | IP6_FIELD) "," IDENTIFIER ("," IDENTIFIER)? ")"
 
 ct_state_list : "[" CT_STATE_KEYWORD ("," CT_STATE_KEYWORD)* "]"
 

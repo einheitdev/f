@@ -1,0 +1,19 @@
+name: "a tunnel carries the sender's identity, so only pkt.src_ip may be read through it"
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 256
+    source = "/var/lib/f/tables/ipcache.txt"
+    writable = true
+  }
+  endpoints pods
+  @tc_egress(pods)
+  drop if ident(pkt.dst_ip, ipcache, tunnel) == 400
+
+test_packet:
+  builder: tcp()
+
+expected:
+  compiles: false
+  compile_error_pattern: "only pkt.src_ip"

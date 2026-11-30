@@ -1,0 +1,19 @@
+name: "ident() reads identities, and the node map holds addresses"
+source_fw: |
+  table nodes {
+    kind = cidr4
+    value = ipv4
+    max = 256
+    source = "/var/lib/f/tables/nodes.txt"
+    writable = true
+  }
+  endpoints pods
+  @tc_egress(pods)
+  drop if ident(pkt.src_ip, nodes) == 2
+
+test_packet:
+  builder: tcp()
+
+expected:
+  compiles: false
+  compile_error_pattern: "maps addresses to addresses"

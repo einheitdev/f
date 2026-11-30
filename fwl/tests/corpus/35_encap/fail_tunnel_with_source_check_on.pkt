@@ -1,0 +1,19 @@
+name: "a tunnel's sources are remote pods, checked against their node"
+source_fw: |
+  table nodes {
+    kind = cidr4
+    value = ipv4
+    max = 256
+    source = "/var/lib/f/tables/nodes.txt"
+    writable = true
+  }
+  endpoints overlay { tunnel = nodes source_check = on }
+  @tc_egress(overlay)
+  allow
+
+test_packet:
+  builder: tcp()
+
+expected:
+  compiles: false
+  compile_error_pattern: "source_check = on"

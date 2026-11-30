@@ -1,0 +1,19 @@
+name: "the third argument of ident() is the word tunnel"
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 256
+    source = "/var/lib/f/tables/ipcache.txt"
+    writable = true
+  }
+  endpoints pods
+  @tc_egress(pods)
+  drop if ident(pkt.src_ip, ipcache, carried) == 400
+
+test_packet:
+  builder: tcp()
+
+expected:
+  compiles: false
+  compile_error_pattern: "the third argument is `tunnel`"

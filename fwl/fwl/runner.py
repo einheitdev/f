@@ -18,6 +18,7 @@ from typing import Any
 
 from . import (
   analyzer, ast, bpf_runner, emitter, endpoint_oracle, interpreter, log_abi,
+  tunnel_oracle,
   netns_oracle,
   parser, pkt, service_lb, table_entries,
 )
@@ -238,6 +239,12 @@ def _check_services(expected: dict, stats: dict | None,
   return None
 
 
+def _tun_named(c_source: str, deltas: dict[int, int]) -> dict:
+  """Tunnel slot deltas by the names the emitted #defines give them."""
+  names = emitter.tun_stat_names(c_source)
+  return {names.get(k, str(k)): v for k, v in deltas.items()}
+
+
 def _service_named(c_source: str, deltas: dict[int, int]) -> dict:
   """Services slot deltas by the names the emitted #defines give them."""
   names = emitter.service_stat_names(c_source)
@@ -247,6 +254,58 @@ def _service_named(c_source: str, deltas: dict[int, int]) -> dict:
 def _masq_zone(program: ast.Program) -> ast.EndpointsDecl | None:
   """The zone of a one-block program, when it translates sources."""
   return analyzer.nat_zone(program, program.programs[0])
+
+
+def _tunnel_zone(program: ast.Program) -> ast.EndpointsDecl | None:
+  """The zone of a one-block program, when it is a tunnel's."""
+  return analyzer.tunnel_zone(program, program.programs[0])
+
+
+def _carried_of(mark: int | None) -> int | None:
+  """The identity a mark carries as a tunnel stamp, or None."""
+  if mark is None or (mark & emitter.TUN_MARK_MASK) != emitter.TUN_MARK_MAGIC:
+    return None
+  return (mark >> 16) | ((mark & 0xFF) << 16)
+
+
+def _node_addrs(program: ast.Program, table_data: dict) -> tuple:
+  """The tunnel endpoints a tunnel zone's node map holds: its values."""
+  tun = _tunnel_zone(program)
+  if tun is None:
+    return ()
+  out = set()
+  for text in (table_data or {}).get(tun.tunnel.resolved, ()):
+    e = table_entries.parse(tun.tunnel.kind, tun.tunnel.value, text)
+    if e is not None:
+      out.add(e.value)
+  return tuple(sorted(out))
+
+
+def _check_tunnel(expected: dict, stats: dict | None, encap,
+                  carried, oracle: str) -> str | None:
+  """Compare `tunnel_stats` (complete), `encap` and `carried_ident`."""
+  want = expected.get("tunnel_stats")
+  if want is not None and stats is not None and dict(stats) != dict(want):
+    return (f"tunnel_stats: expected {dict(want)}, got {dict(stats)} "
+            f"({oracle})")
+  if "encap" in expected:
+    w = expected["encap"]
+    want_e = None if w == "none" else {
+      "remote": int(ipaddress.IPv4Address(str(w["remote"]))),
+      "ident": int(w["ident"])}
+    if want_e != encap:
+      def show(e):
+        return "none" if e is None else (
+          f"{ipaddress.IPv4Address(e['remote'])} ident {e['ident']}")
+      return (f"encap: expected {show(want_e)}, got {show(encap)} "
+              f"({oracle})")
+  if "carried_ident" in expected:
+    w = expected["carried_ident"]
+    want_c = None if w == "none" else int(w)
+    if want_c != carried:
+      return (f"carried_ident: expected {w}, got "
+              f"{'none' if carried is None else carried} ({oracle})")
+  return None
 
 
 def _masq_named(c_source: str, deltas: dict[int, int]) -> dict:
@@ -465,8 +524,16 @@ def _interpreter_oracle(
     endpoint_addrs=case.endpoint_addrs,
     services=svc_state,
     endpoints=_case_endpoints(program, case),
+    carried_ident=case.carried_ident,
+    tunnel_key=case.tunnel_key,
   )
   action, output_packet = result.action, result.output_packet
+  tun_diff = _check_tunnel(
+    case.expected, result.tunnel_stats, result.encap,
+    (result.carried_ident if _tunnel_zone(program) is not None
+     else case.carried_ident), "interpreter")
+  if tun_diff:
+    return OracleResult("interpreter", "fail", tun_diff)
   svc_diff = _check_services(
     case.expected, result.service_stats, (svc_state.fwd, svc_state.rev),
     "interpreter")
@@ -671,10 +738,19 @@ def _bpf_oracle(
   # about, not pods to deliver to: the plain test run, with them in the
   # address maps.
   masq = _masq_zone(program)
-  if masq is not None:
+  tun = _tunnel_zone(program)
+  if masq is not None or (tun is not None
+                          and case.hook == ast.HOOK_TC_EGRESS):
     map_init.update(_endpoint_addr_map_init(c_source, endpoints))
   try:
-    if endpoints and masq is None:
+    if tun is not None:
+      # The tunnel key exists only on a real device (`tunnel_oracle`).
+      map_init.pop(emitter.ENDPOINT_MAP, None)
+      result = tunnel_oracle.run(
+        c_source, case.packet.raw, map_init, n_slots, case.hook,
+        endpoints, case.tunnel_key, case.endpoint_ident,
+        _node_addrs(program, case.table_data or {}))
+    elif endpoints and masq is None:
       # The program runs on a pod's veth among the case's endpoints, and
       # the delivery is which pod the kernel handed the frame to
       # (`endpoint_oracle`). It writes the endpoint maps itself, with
@@ -697,8 +773,14 @@ def _bpf_oracle(
         },
       )
     else:
+      mark = (None if case.carried_ident is None
+              else emitter.tunnel_mark(case.carried_ident))
+      if mark is None and "carried_ident" in case.expected and (
+          case.hook != ast.HOOK_XDP):
+        # A mark of 0 read back is "no stamp", the same as the input.
+        mark = 0
       result = bpf_runner.run_full(
-        c_source, case.packet.raw, map_init, n_slots, has_log
+        c_source, case.packet.raw, map_init, n_slots, has_log, mark=mark
       )
   except bpf_runner.BpfUnavailable as exc:
     try:
@@ -737,6 +819,22 @@ def _bpf_oracle(
       )
     return OracleResult("bpf", "fail", f"BPF_PROG_RUN error: {exc}")
 
+  if tun is not None:
+    diff = _check_tunnel(case.expected, result.tunnel_stats, result.encap,
+                         _carried_of(result.mark), "bpf")
+    if diff is None and case.hook == ast.HOOK_TC_INGRESS:
+      diff = _check_delivery(case.expected, result.delivered,
+                             result.endpoint_stats, "bpf")
+    if diff:
+      return OracleResult("bpf", "fail", diff)
+  elif case.hook != ast.HOOK_XDP and not endpoints and (
+      case.topology is None):
+    diff = _check_tunnel(
+      case.expected,
+      {k: v for k, v in _tun_named(c_source, result.tunnel_deltas).items()},
+      None, _carried_of(result.mark_out), "bpf")
+    if diff:
+      return OracleResult("bpf", "fail", diff)
   if result.action != expected:
     return OracleResult(
       "bpf", "fail",
@@ -746,7 +844,7 @@ def _bpf_oracle(
     diff = _check_forwarding(case, result.egress, result.route_stats, "bpf")
     if diff:
       return OracleResult("bpf", "fail", diff)
-  if endpoints and masq is None:
+  if endpoints and masq is None and tun is None:
     diff = _check_delivery(case.expected, result.delivered,
                            result.endpoint_stats, "bpf")
     if diff:
@@ -757,7 +855,8 @@ def _bpf_oracle(
     "bpf")
   if spoof_diff:
     return OracleResult("bpf", "fail", spoof_diff)
-  if (not endpoints or masq is not None) and case.topology is None:
+  if ((not endpoints or masq is not None) and case.topology is None
+      and tun is None):
     svc_diff = _check_services(
       case.expected, _service_named(c_source, result.service_deltas),
       _service_bpf_flows(result.service_flows), "bpf")
@@ -1805,7 +1904,7 @@ def _build_geoip_map_init(
 def _table_shapes(program: ast.Program) -> dict[str, tuple[str, bool]]:
   """Canonical table name -> (kind, carries a value), for every read."""
   return {
-    ref.resolved: (ref.kind, ref.value is not None)
+    ref.resolved: (ref.kind, ref.value)
     for ref in analyzer.table_refs(program)
   }
 
@@ -1833,7 +1932,7 @@ def _canonical_tables(
       e = table_entries.parse(kind, valued, t)
       if e is not None:
         by_key[table_entries.key_text(kind, e.key)] = (
-          table_entries.text(kind, e)
+          table_entries.text(kind, e, valued)
         )
     out[name] = list(by_key.values())
   return out
@@ -1878,7 +1977,7 @@ def _apply_table_ops(
       e = table_entries.parse(kind, valued, t)
       if e is not None:
         by_key[table_entries.key_text(kind, e.key)] = (
-          table_entries.text(kind, e)
+          table_entries.text(kind, e, valued)
         )
     tables[name] = list(by_key.values())
   for name, texts in (step.table_del or {}).items():
@@ -1906,7 +2005,7 @@ def _read_tables(program: ast.Program):
     # declares. It is also the SHARED name a bundle uses, since a
     # table is bundle-global.
     yield (emitter.MapNames().table(ref.table_id), ref.kind,
-           ref.value is not None, ref.resolved)
+           ref.value, ref.resolved)
 
 
 def _build_table_map_ops(program: ast.Program, step) -> tuple:

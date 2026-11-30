@@ -1,0 +1,41 @@
+name: "a decapsulated packet for no local pod goes to the stack, and keeps its stamp there"
+source_fw: |
+  table nodes {
+    kind = cidr4
+    value = ipv4
+    max = 256
+    source = "/var/lib/f/tables/nodes.txt"
+    writable = true
+  }
+
+  endpoints pods
+  endpoints overlay { tunnel = nodes }
+
+  @tc_ingress(overlay)
+  redirect to pods
+
+  @tc_egress(pods)
+  allow
+
+hook: tc_ingress
+ingress_zone: overlay
+tunnel: {remote: "172.18.0.3", ident: 400}
+endpoints:
+  - ifname: vpod
+    addr: "10.244.0.10"
+    mac: "02:00:00:00:01:02"
+    host_mac: "02:00:00:00:01:01"
+    ident: 300
+    zone: pods
+table_data:
+  nodes: ["10.244.0.0/24=172.18.0.2", "172.18.0.2/32=172.18.0.2", "10.244.1.0/24=172.18.0.3", "172.18.0.3/32=172.18.0.3"]
+
+test_packet:
+  builder: tcp(src_ip="10.244.1.20", dst_ip="10.244.0.99", src_port=40000, dst_port=80, syn=true)
+
+expected:
+  bpf_action: allow
+  tunnel_stats: {decapsulated: 1}
+  delivered_to: none
+  endpoint_stats: {miss: 1}
+  carried_ident: 400

@@ -1,0 +1,17 @@
+name: "the node map carries a value"
+source_fw: |
+  table nodes {
+    kind = cidr4
+    max = 8
+    source = "n.txt"
+  }
+  endpoints overlay { tunnel = nodes }
+  @tc_egress(overlay)
+  allow
+
+test_packet:
+  builder: tcp()
+
+expected:
+  compiles: false
+  compile_error_pattern: "with no value"

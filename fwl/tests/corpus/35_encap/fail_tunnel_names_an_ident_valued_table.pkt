@@ -1,0 +1,19 @@
+name: "the node map maps addresses to addresses, not identities"
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 256
+    source = "/var/lib/f/tables/ipcache.txt"
+    writable = true
+  }
+  endpoints overlay { tunnel = ipcache }
+  @tc_egress(overlay)
+  allow
+
+test_packet:
+  builder: tcp()
+
+expected:
+  compiles: false
+  compile_error_pattern: "value = ipv4"
