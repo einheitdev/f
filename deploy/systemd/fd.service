@@ -65,11 +65,8 @@ RestrictSUIDSGID=true
 SystemCallArchitectures=native
 
 # Bundles are state, under /var/lib/f (StateDirectory= below creates
-# it). The `-` path is the pre-0.2 location, writable for one release
-# so that a box still booting from it can also reload into it; it is
-# ignored where it does not exist. Remove it with kLegacyBundleDir in
-# include/f/paths.h.
-ReadWritePaths=/sys/fs/bpf /var/lib/f /var/log/f -/usr/share/f/compiled
+# it). The old /usr/share/f/compiled is no longer read or written.
+ReadWritePaths=/sys/fs/bpf /var/lib/f /var/log/f
 StateDirectory=f
 
 # /run/f is shared: fd puts control.sock there and f-confd puts

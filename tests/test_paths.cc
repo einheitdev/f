@@ -31,13 +31,16 @@ TEST(BundleDirTest, ANamedDirectoryWinsEvenWhenEmpty) {
   EXPECT_TRUE(c.warning.empty());
 }
 
-TEST(BundleDirTest, AnUpgradedBoxBootsFromWhereItsBundlesAre) {
+TEST(BundleDirTest, TheOldPathIsNeverReadButIsExplained) {
+  // 0.6.0 was the last release that booted from the old path. A box
+  // still carrying its bundles there gets the new location -- where fd
+  // will refuse for want of a `current` -- and the exact move to make.
   auto c = ChooseBundleDir("", Having({kLegacyBundleDir}));
-  EXPECT_EQ(c.dir, kLegacyBundleDir);
-  // And says so, with what to do about it.
+  EXPECT_EQ(c.dir, kBundleDir);
   EXPECT_NE(c.warning.find(kLegacyBundleDir), std::string::npos);
-  EXPECT_NE(c.warning.find(kBundleDir), std::string::npos);
-  EXPECT_NE(c.warning.find("next release"), std::string::npos);
+  EXPECT_NE(c.warning.find(std::string("mv ") + kLegacyBundleDir),
+            std::string::npos);
+  EXPECT_NE(c.warning.find("no longer reads"), std::string::npos);
 }
 
 TEST(BundleDirTest, TheNewLocationWinsOnceItHasACurrent) {

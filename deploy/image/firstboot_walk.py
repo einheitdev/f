@@ -254,11 +254,11 @@ def collect_firstboot(key, walk, phase):
                f"{allows} `default allow`")
 
   # The bundle, and `current` on it.
-  rc, link, _ = sh(key, "readlink /usr/share/f/compiled/current")
+  rc, link, _ = sh(key, "readlink /var/lib/f/compiled/current")
   walk.check(phase, "bundle-current-linked",
              rc == 0 and link.startswith("v-"),
              f"current -> {link or '(nothing)'}")
-  rc, objs, _ = sh(key, "ls /usr/share/f/compiled/current/")
+  rc, objs, _ = sh(key, "ls /var/lib/f/compiled/current/")
   walk.fact(phase, "bundle_contents", objs)
   walk.check(phase, "bundle-has-objects",
              "manifest.json" in objs and ".bpf.o" in objs,
@@ -272,7 +272,7 @@ def check_marker_last(key, walk, phase):
   later boot — so the ordering is the property, not the file.
   """
   paths = ["/etc/f/system.yaml", "/etc/f/rules.fw",
-           "/usr/share/f/compiled/current",
+           "/var/lib/f/compiled/current",
            "/var/lib/f/firstboot.json", "/etc/f/.provisioned"]
   rc, out, err = sh(key, "stat -c '%n %.9Y' " + " ".join(paths))
   if rc != 0:
@@ -602,7 +602,7 @@ def reset_for_reprovision(out, ports):
                  "etc/f/rules.fw", "var/lib/f/firstboot.json"):
       vm.run(["sudo", "rm", "-f", str(rootfs / path)])
     vm.run(["sudo", "bash", "-c",
-            f"rm -rf {rootfs}/usr/share/f/compiled/* "
+            f"rm -rf {rootfs}/var/lib/f/compiled/* "
             f"{rootfs}/etc/systemd/network/10-f-*"])
   edit_offline(Path(out) / "disk.img", out, action)
   return document
@@ -657,7 +657,7 @@ def truncate_one_object(out):
 
   def action(rootfs):
     """Cut the first zone object down to 64 bytes."""
-    current = rootfs / "usr/share/f/compiled/current"
+    current = rootfs / "var/lib/f/compiled/current"
     listing = subprocess.run(
       ["sudo", "bash", "-c",
        f"ls {current}/*.bpf.o | grep -v fwl_egress | head -1"],
@@ -720,7 +720,7 @@ def break_bundle(out):
 
   def action(rootfs):
     """Remove `current` and every bundle it could point at."""
-    compiled = rootfs / "usr/share/f/compiled"
+    compiled = rootfs / "var/lib/f/compiled"
     listing = subprocess.run(["sudo", "ls", "-la", str(compiled)],
                              capture_output=True, text=True)
     removed.append(listing.stdout)
@@ -769,7 +769,7 @@ def phase_broken(out, walk):
                       "| grep 'Init failed' | tail -1")
   walk.fact("broken", "fd_journal", log)
   walk.check("broken", "fd-says-why",
-             "Init failed" in log and "/usr/share/f/compiled" in log,
+             "Init failed" in log and "/var/lib/f/compiled" in log,
              log[:200] or "(fd never said why)")
 
   # `prog/xdp`, not `xdp`: the flag word appears on the link line of
