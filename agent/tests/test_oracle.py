@@ -11,6 +11,7 @@ import yaml
 
 from fwl import analyzer, ast, interpreter, parser, pkt
 
+from f_agent import identity as ids
 from f_agent import oracle
 from f_agent import translate
 
@@ -241,3 +242,62 @@ def test_without_the_source_check_a_forgery_gets_through():
                      80, cluster.pods["x/c"].ip)
   finally:
     interpreter.check_endpoint_source = real
+
+TUNNEL = translate.Config(routing="tunnel")
+
+@pytest.mark.parametrize("case", CASES, ids=[c["name"] for c in CASES])
+def test_datapath_agrees_with_the_reference_through_the_tunnel(case):
+  """With encapsulation, a pod on another node is judged by the
+  receiver as the identity its node carried, not by address."""
+  cluster = oracle.cluster_from_doc(case_doc(case))
+  bad = oracle.check(cluster, FWL, ends_of(cluster), PROBES,
+                     config=TUNNEL, services=services_of())
+  assert not bad, "\n".join(bad[:40])
+
+def _per_node_numbering(cluster):
+  """Each node numbers label sets from its own base: what per-node
+  allocation was."""
+  out = {}
+  for k, name in enumerate(sorted(cluster.nodes)):
+    a = ids.Allocator()
+    a._next["pod"] = ids.FIRST_POD + 1000 * k
+    out[name] = a
+  return out
+
+def test_the_oracle_catches_identities_numbered_per_node_with_a_tunnel():
+  """Vacuity: a carried identity must mean the same on every node.
+
+  Number each node's label sets from its own base and the receiver
+  reads the sender's number as some other label set, or none: the
+  cross-node verdicts go wrong. Natively the same numbering is
+  harmless, because nothing carries a number between nodes -- which is
+  also the proof that the tunnel's datapath reads the carried identity
+  and not the receiver's ipcache.
+  """
+  case = next(c for c in CASES if c["name"] == "matchExpressions In, from "
+              "any namespace")
+  cluster = oracle.cluster_from_doc(case_doc(case))
+  bad = oracle.check(cluster, FWL, ends_of(cluster), [("TCP", 80)],
+                     config=TUNNEL,
+                     allocators=_per_node_numbering(cluster))
+  assert bad, "per-node numbering went unnoticed through the tunnel"
+  native = oracle.check(cluster, FWL, ends_of(cluster), [("TCP", 80)],
+                        allocators=_per_node_numbering(cluster))
+  assert not native, native
+
+def test_the_oracle_catches_a_receiver_that_ignores_the_carried_identity():
+  """Vacuity: the receiver's tunnel read is what makes the numbering
+  matter. With it reading the ipcache instead, per-node numbering in
+  tunnel mode goes unnoticed again."""
+  case = next(c for c in CASES if c["name"] == "matchExpressions In, from "
+              "any namespace")
+  cluster = oracle.cluster_from_doc(case_doc(case))
+  real = translate._SITES["ingress_tunnel"]
+  translate._SITES["ingress_tunnel"] = translate._SITES["ingress"]
+  try:
+    bad = oracle.check(cluster, FWL, ends_of(cluster), [("TCP", 80)],
+                       config=TUNNEL,
+                       allocators=_per_node_numbering(cluster))
+  finally:
+    translate._SITES["ingress_tunnel"] = real
+  assert not bad, bad

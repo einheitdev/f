@@ -44,6 +44,17 @@ judged by its address like any other destination. kube-proxy is not
 needed; where it still runs, it never sees a pod's packet to a
 ClusterIP, which f has already translated.
 
+**Encapsulation** (`routing: tunnel`, docs/kubernetes.md "Routing"). The
+node's collect_md VXLAN device is an endpoints zone of its own,
+`overlay { tunnel = nodes }`, where `nodes` maps every node's podCIDR and
+address to the node. What the stack routes into the device leaves with
+the sender's identity as the VNI; what arrives is checked against the
+node it came from, stamped with that identity, and delivered. The
+receiver's own ingress check then reads the sender as the identity the
+tunnel carried (`ident(pkt.src_ip, ipcache, tunnel)`) rather than as
+whatever its ipcache says of the address, which is why pod identities
+are numbered cluster-wide (identity.py).
+
 **Identities.** Reserved: 0 world (an address nothing covers), 1 host
 (this node's addresses), 2 remote-node (other nodes' addresses), 3 init
 (a pod f-cni attached that the agent has not labelled). Pods get one
@@ -75,6 +86,9 @@ from f_agent import services as svcs
 # The endpoints zone of the node's uplink, when NodePorts are served or
 # pods' traffic out of the cluster is masqueraded.
 UPLINK_ZONE = "uplink"
+# The endpoints zone of the node's tunnel device, in `routing: tunnel`.
+TUNNEL_ZONE = "overlay"
+ROUTING_MODES = ("native", "tunnel")
 
 # How big each table's map is, fixed when the policy is compiled.
 IPCACHE_MAX = 65536
@@ -86,6 +100,8 @@ SVC_BACKENDS_MAX = 65536
 # The cluster's own ranges, never masqueraded: every node's podCIDR and
 # address, and what the operator adds.
 CLUSTER_MAX = 4096
+# The node map: two entries per node (its podCIDR, its address).
+NODES_MAX = 8192
 
 @dataclasses.dataclass
 class Config:
@@ -108,6 +124,15 @@ class Config:
   # Ranges inside the cluster beyond the nodes' podCIDRs and addresses
   # (the service CIDR, a routed pod network), never masqueraded.
   cluster_cidrs: tuple = ()
+  # How a pod reaches a pod on another node: "native" (the node's
+  # routing table, one L2) or "tunnel" (VXLAN, carrying the sender's
+  # identity).
+  routing: str = "native"
+
+  @property
+  def tunnel(self):
+    """Whether pods reach other nodes' pods through the tunnel."""
+    return self.routing == "tunnel"
 
 def has_uplink(config):
   """Whether the node's uplink is an endpoints zone of the policy."""
@@ -386,6 +411,12 @@ _SITES = {
   "ingress": ("pkt.endpoint in {}",
               "ident(pkt.src_ip, ipcache) in {}",
               "ident(pkt.src_ip, cidrcache) in {}"),
+  # The same with a tunnel: a sender on another node is the identity its
+  # node carried, a sender on this one its address's. An ipBlock is
+  # about addresses wherever the sender is.
+  "ingress_tunnel": ("pkt.endpoint in {}",
+                     "ident(pkt.src_ip, ipcache, tunnel) in {}",
+                     "ident(pkt.src_ip, cidrcache) in {}"),
 }
 
 def _term_cond(term, site):
@@ -410,7 +441,9 @@ def _drop_unless(guard, terms, site):
   return lines
 
 def _table(name, kind, max_entries, table_dir, valued=False, extra=""):
-  value = "\n  value = ident" if valued else ""
+  value = ""
+  if valued:
+    value = "\n  value = " + ("ident" if valued is True else valued)
   return (f"table {name} {{\n  kind = {kind}{value}\n  max = {max_entries}\n"
           f"{extra}"
           f"  source = \"{table_dir}/{name}.txt\"\n  writable = true\n}}\n")
@@ -438,6 +471,9 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
                     config.table_dir))
   if config.masquerade:
     out.append(_table("cluster", "cidr4", CLUSTER_MAX, config.table_dir))
+  if config.tunnel:
+    out.append(_table("nodes", "cidr4", NODES_MAX, config.table_dir,
+                      valued="ipv4"))
   out.append(_table("iso_in", "ident", SELECTOR_MAX, config.table_dir))
   out.append(_table("iso_eg", "ident", SELECTOR_MAX, config.table_dir))
   for name in sorted(selectors):
@@ -453,6 +489,15 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
     f"endpoints {config.zone} {{ services = services }}",
     "",
   ]
+  if config.tunnel:
+    out += [
+      "# The node's VXLAN device. What the stack routes into it leaves",
+      "# for the node holding the destination, carrying the sender's",
+      "# identity; what arrives is checked against the node it came from,",
+      "# stamped with the identity it carried, and delivered.",
+      f"endpoints {TUNNEL_ZONE} {{ tunnel = nodes }}",
+      "",
+    ]
   if has_uplink(config):
     attrs = []
     lines = ["# The node's uplink. Sources from the wire are anybody's."]
@@ -477,6 +522,15 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
       "allow",
       "",
     ]
+  if config.tunnel:
+    out += [
+      f"@tc_ingress({TUNNEL_ZONE})",
+      f"redirect to {config.zone}",
+      "",
+      f"@tc_egress({TUNNEL_ZONE})",
+      "allow",
+      "",
+    ]
   out += [
     "# What a pod sends: its egress policy, then the destination's",
     "# ingress policy, before conntrack admits the flow. Both read the",
@@ -498,7 +552,8 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
     "allow if conntrack(pkt).state in [established, related]",
     f"allow if ident(pkt.src_ip, ipcache) == {ids.HOST}",
   ]
-  out += _drop_unless("pkt.endpoint in iso_in", ingress_terms, "ingress")
+  out += _drop_unless("pkt.endpoint in iso_in", ingress_terms,
+                      "ingress_tunnel" if config.tunnel else "ingress")
   out += ["allow", ""]
   return "\n".join(out)
 
@@ -542,6 +597,23 @@ def cluster_ranges(cluster, extra=()):
       out.add(str(net))
   return out
 
+def node_map(cluster):
+  """The `nodes` table: every node's podCIDR and its own address, each
+  mapped to the node's address -- where the tunnel sends a packet for
+  it, and the node a decapsulated packet from it must have come from.
+  The same on every node: this node is in it too."""
+  out = set()
+  for node in cluster.nodes.values():
+    if not node.internal_ips:
+      continue
+    addr = str(ipaddress.IPv4Address(node.internal_ips[0]))
+    if node.pod_cidr:
+      net = ipaddress.ip_network(node.pod_cidr, strict=False)
+      if net.version == 4:
+        out.add(f"{net}={addr}")
+    out.add(f"{addr}/32={addr}")
+  return out
+
 def translate(cluster, allocator, config, extra_pod_ips=None,
               numbers=None):
   """Translate a cluster snapshot into a Plan, allocating identities.
@@ -551,6 +623,10 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
   """
   warnings = []
   by_ip = _pick_pods(cluster, extra_pod_ips or {})
+  # A cluster-wide allocator numbers every new label set in one write.
+  prepare = getattr(allocator, "prepare", None)
+  if prepare is not None:
+    prepare([cluster.identity_key(p) for p in by_ip.values()])
   pod_idents = {}
   key_of = {}
   live = set()
@@ -613,6 +689,9 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
   if config.masquerade:
     tables["cluster"] = cluster_ranges(cluster, config.cluster_cidrs)
     roles["cluster"] = "cluster"
+  if config.tunnel:
+    tables["nodes"] = node_map(cluster)
+    roles["nodes"] = "nodes"
   fronts, backs, svc_warnings = svcs.plan(
     cluster, numbers if numbers is not None else svcs.Numbers(),
     config.node_name, config.nodeports)

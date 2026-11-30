@@ -112,6 +112,7 @@ class Agent:
     self.stop = threading.Event()
     self.conf_written = False
     self.removing = False
+    self.tunnel_mtu = None
 
   def once(self, cluster):
     """One reconciliation pass over `cluster`."""
@@ -120,11 +121,28 @@ class Agent:
              for r in records.values() if r.get("namespace")}
     t0 = time.monotonic()
     me = cluster.nodes.get(self.args.node_name)
+    if self._tunnel and me is not None:
+      self.ensure_tunnel(me)
+    refresh = getattr(self.allocator, "refresh", None)
+    if refresh is not None:
+      try:
+        refresh()
+      except Exception as exc:  # noqa: BLE001 - the last map stands
+        LOG.warning("identities: cannot read the cluster's numbering: %s",
+                    exc)
     if (translate.has_uplink(self.rec.config) and me is not None
         and not self.rec.uplink):
       self.find_uplink(me)
     plan = translate.translate(cluster, self.allocator, self.rec.config,
                                extra, numbers=self.numbers)
+    # One node forgets the label sets nobody has: the first by name.
+    collect = getattr(self.allocator, "collect", None)
+    if (collect is not None and cluster.nodes
+        and min(cluster.nodes) == self.args.node_name):
+      try:
+        collect()
+      except Exception as exc:  # noqa: BLE001 - retried next pass
+        LOG.warning("identities: collection: %s", exc)
     self.allocator.save()
     self.numbers.save()
     stats = self.rec.sync(plan, records, node.link_exists)
@@ -135,7 +153,8 @@ class Agent:
                (time.monotonic() - t0) * 1000)
     if self.args.routes:
       try:
-        node.sync_routes(cluster.nodes, self.args.node_name)
+        node.sync_routes(cluster.nodes, self.args.node_name,
+                         tunnel=self.tunnel_route(me))
       except Exception as exc:  # noqa: BLE001 - logged, retried next pass
         LOG.warning("routes: %s", exc)
     me = cluster.nodes.get(self.args.node_name)
@@ -147,11 +166,57 @@ class Agent:
       self.removing = True
     if (self.rec.ready and me and me.pod_cidr and self.args.cni_conf_dir
         and not self.removing):
-      doc = node.conflist(me.pod_cidr, mtu=self.args.mtu,
+      doc = node.conflist(me.pod_cidr, mtu=self.pod_mtu(),
                           zone=self.args.zone, socket=self.args.fd_socket)
       if node.write_conflist(self.args.cni_conf_dir, doc):
         LOG.info("cni: wrote %s for podCIDR %s", os.path.join(
           self.args.cni_conf_dir, node.CONFLIST), me.pod_cidr)
+
+  @property
+  def _tunnel(self):
+    """Whether this node's pods reach the others through the tunnel."""
+    return bool(getattr(self.rec.config, "tunnel", False))
+
+  def pod_mtu(self):
+    """The pods' MTU: `--mtu` when given; with a tunnel, the device's
+    (the uplink's less VXLAN's 50 bytes); else 1500."""
+    if self.args.mtu:
+      return self.args.mtu
+    if self._tunnel and self.tunnel_mtu:
+      return self.tunnel_mtu
+    return 1500
+
+  def tunnel_route(self, me):
+    """The route into the tunnel, {"dev", "src"}, or None (native)."""
+    if not self._tunnel:
+      return None
+    if not self.rec.tunnel_dev or me is None or not me.internal_ips:
+      raise RuntimeError("the tunnel device is not up yet")
+    return {"dev": self.rec.tunnel_dev, "src": me.internal_ips[0]}
+
+  def ensure_tunnel(self, me):
+    """The node's VXLAN device, made once, sized to the uplink."""
+    if self.rec.tunnel_dev and node.link_exists(self.rec.tunnel_dev):
+      return
+    try:
+      ifname, _addr = node.uplink_and_address_of(me.internal_ips)
+    except Exception as exc:  # noqa: BLE001 - logged, retried next pass
+      LOG.warning("tunnel: cannot find the uplink: %s", exc)
+      return
+    under = node.link_mtu(ifname) if ifname else None
+    if under is None:
+      LOG.warning("tunnel: no interface holds %s; the device waits",
+                  ", ".join(me.internal_ips))
+      return
+    self.tunnel_mtu = under - node.VXLAN_OVERHEAD
+    try:
+      node.ensure_tunnel(self.tunnel_mtu)
+    except Exception as exc:  # noqa: BLE001 - logged, retried next pass
+      LOG.warning("tunnel: cannot make %s: %s", node.TUNNEL_DEVICE, exc)
+      return
+    self.rec.tunnel_dev = node.TUNNEL_DEVICE
+    LOG.info("tunnel: %s up, mtu %d (uplink %s, %d)", node.TUNNEL_DEVICE,
+             self.tunnel_mtu, ifname, under)
 
   def find_uplink(self, me):
     """The interface holding this node's InternalIP, its address and its
@@ -213,7 +278,19 @@ def build_parser():
   p.add_argument("--fd-socket", default="/run/f/control.sock")
   p.add_argument("--fwl", default="/usr/bin/fwl")
   p.add_argument("--zone", default="pods")
-  p.add_argument("--mtu", type=int, default=int(env("F_MTU", "1500")))
+  p.add_argument("--mtu", type=int, default=int(env("F_MTU", "0") or 0),
+                 help="the pods' MTU (default: 1500, or with a tunnel "
+                      "the uplink's less 50)")
+  p.add_argument("--routing", choices=translate.ROUTING_MODES,
+                 default=env("F_ROUTING", "") or "native",
+                 help="how pods reach other nodes' pods: native (one L2, "
+                      "routes via each node) or tunnel (VXLAN, carrying "
+                      "the sender's identity)")
+  p.add_argument("--identities", choices=("cluster", "node"),
+                 default=env("F_IDENTITIES", "") or "cluster",
+                 help="number pod identities in the cluster's ConfigMap "
+                      "(the default; required by --routing tunnel) or "
+                      "per node")
   p.add_argument("--state-dir", default="/var/lib/f/agent")
   p.add_argument("--table-dir", default="/var/lib/f/tables")
   p.add_argument("--compiled-dir", default="/var/lib/f/compiled")
@@ -265,6 +342,14 @@ def build_parser():
   p.add_argument("-v", "--verbose", action="store_true")
   return p
 
+def _sa_namespace():
+  """The service account's namespace, or kube-system."""
+  try:
+    with open(os.path.join(kube.SA_DIR, "namespace"), encoding="utf-8") as fh:
+      return fh.read().strip()
+  except OSError:
+    return "kube-system"
+
 def main(argv=None):
   """Entry point."""
   args = build_parser().parse_args(argv)
@@ -278,25 +363,23 @@ def main(argv=None):
   config = translate.Config(
     node_name=args.node_name, table_dir=args.table_dir, zone=args.zone,
     deliver=args.deliver, nodeports=args.nodeports,
-    masquerade=args.masquerade,
+    masquerade=args.masquerade, routing=args.routing,
     cluster_cidrs=tuple(c.strip() for c in args.cluster_cidrs.split(",")
                         if c.strip()))
-  LOG.info("node %s, zone %s, delivery %s, NodePorts %s, masquerade %s, "
-           "API %s", config.node_name, config.zone,
+  if config.tunnel and args.identities != "cluster":
+    LOG.error("--routing tunnel carries identities between nodes, which "
+              "needs --identities cluster")
+    return 2
+  LOG.info("node %s, zone %s, routing %s, identities per %s, delivery %s, "
+           "NodePorts %s, masquerade %s, API %s", config.node_name,
+           config.zone, config.routing, args.identities,
            "on" if config.deliver else "off",
            "on" if config.nodeports else "off",
            "on" if config.masquerade else "off",
            f"{args.api_host}:{args.api_port or 443}" if args.api_host
            else "the kubernetes Service")
   if args.pre_stop:
-    namespace = args.namespace
-    if not namespace:
-      try:
-        with open(os.path.join(kube.SA_DIR, "namespace"),
-                  encoding="utf-8") as fh:
-          namespace = fh.read().strip()
-      except OSError:
-        namespace = "kube-system"
+    namespace = args.namespace or _sa_namespace()
     client = kube.Client.in_cluster(args.api_host, args.api_port)
     uninstall.pre_stop(client, namespace, args.daemonset,
                        args.cni_conf_dir, args.cni_bin_dir, args.run_dir,
@@ -304,6 +387,7 @@ def main(argv=None):
     return 0
   fd = fdctl.FdClient(args.fd_socket)
   allocator = ids.Allocator(os.path.join(args.state_dir, "identities.json"))
+  namespace = args.namespace or _sa_namespace()
   paths = reconcile.Paths(state_dir=args.state_dir,
                           compiled_dir=args.compiled_dir,
                           record_dir=args.record_dir)
@@ -319,6 +403,9 @@ def main(argv=None):
   uninstall.clear_stale(args.run_dir)
   store = Store()
   client = kube.Client.in_cluster(args.api_host, args.api_port)
+  if args.identities == "cluster":
+    allocator = ids.ClusterAllocator(
+      ids.ConfigMapStore(client, namespace), local=allocator)
   informers = [kube.Informer(client, path, kind, store.apply)
                for kind, path, _f, _a in RESOURCES]
   numbers = svcs.Numbers(os.path.join(args.state_dir, "services.json"))

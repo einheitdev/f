@@ -2,7 +2,7 @@
 #
 # RELEASE_GAP_MAP.md IV-A2. docs/kubernetes.md is the long form: what
 # works, what each container needs and why, and what is not done yet
-# (one L2, IPv4 only). f translates Services itself, at each pod's veth,
+# (IPv4 only). f translates Services itself, at each pod's veth,
 # so kube-proxy is not needed for pods; see "Without kube-proxy" below.
 #
 #   kubectl apply -f deploy/k8s/f-cni.yaml
@@ -47,6 +47,15 @@
 # nodes' podCIDRs and addresses that are inside the cluster too (the
 # service CIDR, a routed network), comma-separated.
 #
+# Routing between nodes: `routing: native` (the default) routes each
+# node's podCIDR via that node's address, so the nodes must share an L2
+# (or the network must route the pod CIDRs). `routing: tunnel` sends pod
+# traffic between nodes through a VXLAN device (UDP 8472 between the
+# nodes' addresses, which is all they need of each other), carrying the
+# sender's identity, and gives pods an MTU 50 bytes below the uplink's.
+# Pod identities are numbered cluster-wide, in the ConfigMap
+# kube-system/f-identities, which the agents write.
+#
 # Images: replace ghcr.io/einheitdev/f:0.6.0 and f-compiler:0.6.0 with what
 # `ci/build.py image` built (and `kind load docker-image`ed) or the
 # release workflow pushed. The agent runs in the compiler image because
@@ -63,7 +72,7 @@ metadata:
   name: f-agent
 rules:
   # Everything translation reads, and nothing it does not: the agent
-  # writes to fd, never to the API. Services and their EndpointSlices
+  # writes to fd, and to the API only the identity numbering (below). Services and their EndpointSlices
   # for the frontend and backend tables the datapath translates with.
   - apiGroups: [""]
     resources: [pods, namespaces, nodes, services]
@@ -79,6 +88,36 @@ rules:
   - apiGroups: [apps]
     resources: [daemonsets]
     verbs: [get]
+---
+# The cluster's identity numbering (f_agent/identity.py): one ConfigMap,
+# written by compare-and-swap. `create` cannot be narrowed to a name.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: f-agent-identities
+  namespace: kube-system
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [f-identities]
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: f-agent-identities
+  namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: f-agent-identities
+subjects:
+  - kind: ServiceAccount
+    name: f-agent
+    namespace: kube-system
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -108,6 +147,10 @@ data:
   # the nodes' podCIDRs and addresses:
   #   masquerade: "0"
   #   cluster-cidrs: "10.96.0.0/12"
+  # How pods reach other nodes' pods: native (one L2) or tunnel (VXLAN):
+  #   routing: tunnel
+  # The pods' MTU (default 1500, or with a tunnel the uplink's less 50):
+  #   mtu: "1450"
   # No file watcher and no compile in fd: the agent compiles and hands
   # fd the bundle (opcode 28, `fctl load`).
   fd.yaml: |
@@ -331,6 +374,18 @@ spec:
                   name: f-cni-config
                   key: cluster-cidrs
                   optional: true
+            - name: F_ROUTING
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: routing
+                  optional: true
+            - name: F_MTU
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: mtu
+                  optional: true
           lifecycle:
             # Only a deletion of the DaemonSet removes the CNI
             # configuration and plugin (f_agent/uninstall.py).
@@ -340,7 +395,8 @@ spec:
           securityContext:
             # Root to open fd's socket (0600 root) and write the CNI
             # configuration; NET_ADMIN for the routes to other nodes'
-            # pods. No BPF: fd is the only writer of the maps.
+            # pods and the VXLAN device. No BPF: fd is the only writer
+            # of the maps.
             runAsUser: 0
             allowPrivilegeEscalation: false
             capabilities:
