@@ -1,0 +1,16 @@
+name: "an 802.1Q-tagged frame from a pod is dropped"
+# A pod's veth carries no VLAN; a tag is something to hide behind.
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:244::10"]
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80, vlan_id=10)
+
+expected:
+  bpf_action: drop
+  spoof_stats: {l2: 1}

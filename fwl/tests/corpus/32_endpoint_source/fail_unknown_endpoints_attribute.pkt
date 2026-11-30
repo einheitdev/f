@@ -1,0 +1,13 @@
+name: "an endpoints declaration names only the attributes it has"
+source_fw: |
+  endpoints pods { spoofing = allowed }
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false

@@ -402,10 +402,50 @@ class _ToAst(Transformer):
 
   def ENDPOINT_FIELD(self, tok): return tok
 
+  def endpoints_attr(self, children) -> tuple[str, str, Span]:
+    """One `<name> = <value>` inside an endpoints declaration."""
+    key_tok, value_tok = children
+    return (str(key_tok), str(value_tok), _span(key_tok))
+
   def endpoints_decl(self, children) -> ast.EndpointsDecl:
-    """`endpoints <name>` (IV-A4): a zone attached at runtime."""
-    kw_tok, name_tok = children
-    return ast.EndpointsDecl(name=str(name_tok), span=_span(kw_tok))
+    """`endpoints <name> [{ source_check = on|off }]` (IV-A4).
+
+    A zone attached at runtime. The attribute set is checked here, as a
+    table's is: an unknown key or value has no meaning further down.
+    """
+    kw_tok, name_tok = children[0], children[1]
+    name = str(name_tok)
+    source_check = True
+    seen: set[str] = set()
+    for key, value, span in children[2:]:
+      if key in seen:
+        raise FwlException(FwlError(
+          category="syntax",
+          message=f"endpoints '{name}' repeats attribute '{key}'",
+          span=span,
+        ))
+      seen.add(key)
+      if key != "source_check":
+        raise FwlException(FwlError(
+          category="syntax",
+          message=(
+            f"endpoints '{name}': unknown attribute '{key}' (the one "
+            f"attribute is source_check)"
+          ),
+          span=span,
+        ))
+      if value not in ("on", "off"):
+        raise FwlException(FwlError(
+          category="syntax",
+          message=(
+            f"endpoints '{name}': source_check is on or off, not "
+            f"'{value}'"
+          ),
+          span=span,
+        ))
+      source_check = value == "on"
+    return ast.EndpointsDecl(name=name, span=_span(kw_tok),
+                             source_check=source_check)
 
   # Action tuples are 7-tuples:
   #   (Action, span, counter_name, log_sample, redirect_zone,

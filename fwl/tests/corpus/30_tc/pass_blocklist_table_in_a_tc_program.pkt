@@ -16,6 +16,7 @@ table_data:
   blocked: ["203.0.113.0/24"]
 
 hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
 test_packet:
   builder: tcp(src_ip="10.244.0.10", dst_ip="203.0.113.7", dst_port=443)
 

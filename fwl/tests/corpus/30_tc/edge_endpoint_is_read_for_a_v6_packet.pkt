@@ -9,6 +9,7 @@ source_fw: |
   default allow
 
 hook: tc_ingress
+endpoint_addrs: ["fd00:10::5"]
 endpoint_ident: 5
 test_packet:
   builder: tcp6(src_ip="fd00:10::5", dst_ip="fd00:20::9", dst_port=80)

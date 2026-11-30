@@ -1,0 +1,13 @@
+name: "source_check is on or off"
+source_fw: |
+  endpoints pods { source_check = loose }
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false

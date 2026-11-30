@@ -12,6 +12,7 @@ source_fw: |
   default drop
 
 hook: tc_ingress
+sender: vfe
 endpoints:
   - ifname: vfe
     addrs: ["10.244.0.10", "fd00:244::10"]

@@ -1,0 +1,17 @@
+name: "a genuine frame reaches the rules"
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  count sent
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:244::10"]
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.30", dst_port=80)
+
+expected:
+  bpf_action: allow
+  spoof_stats: {}
+  counter_changes: {sent: 1}

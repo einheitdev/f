@@ -77,6 +77,9 @@ class EndpointResult:
   endpoint_stats: dict[str, int]
   # Endpoint interfaces whose pod received the frame, in case order.
   delivered: list[str]
+  # `fwl_ep_guard` slots the test run moved (slot -> delta): what the
+  # source check dropped. Empty for an object without it.
+  guard_deltas: dict[int, int] = field(default_factory=dict)
   # The ring buffer is not read in the namespace; `pkt` refuses an
   # endpoints case that asserts log events, so this stays empty.
   log_events: list = field(default_factory=list)
@@ -89,11 +92,17 @@ def run(
   n_counter_slots: int,
   endpoints: tuple,
   endpoint_ident: int | None,
+  sender: str | None = None,
+  sender_addrs: tuple = (),
 ) -> EndpointResult:
   """Run `c_source` against `packet` among `endpoints`. See module doc.
 
   `map_init` must not hold the endpoint maps: their keys and values
   need the ifindexes the namespace hands out, so the child writes them.
+  `sender` names the endpoint the program runs for, whose veth it is
+  attached to and whose pod sends the frame; without one the oracle
+  builds a pod of its own, recorded with `sender_addrs`. Either way the
+  running endpoint's addresses are what its source check reads.
   Raises BpfUnavailable when not root, NetnsError when the child fails.
   """
   if not bpf_runner.can_build_netns():
@@ -118,6 +127,8 @@ def run(
       "reads_ident": f"{emitter.ENDPOINT_MAP} SEC" in c_source,
       "endpoint_ident": endpoint_ident,
       "rotate": PLANT_IFINDEX_ROTATION,
+      "sender": sender,
+      "sender_addrs": [str(a) for a in sender_addrs],
       "endpoints": [
         {"ifname": e.ifname, "addrs": [str(a) for a in e.addrs],
          "mac": e.mac, "host_mac": e.host_mac, "ident": e.ident,
@@ -144,6 +155,7 @@ def run(
     counter_deltas={int(k): v for k, v in out["counter_deltas"].items()},
     endpoint_stats=out["endpoint_stats"],
     delivered=out["delivered"],
+    guard_deltas={int(k): v for k, v in out["guard_deltas"].items()},
   )
 
 
@@ -295,10 +307,14 @@ def _child(request: dict[str, Any]) -> dict[str, Any]:
       pods.append(pod)
       socks[ep.ifname] = _veth_into(pod, ep.ifname, ep.host_mac,
                                     f"fwlq{k}", ep.mac)
-    sender = _Pod()
-    pods.append(sender)
-    send_sock = _veth_into(sender, _SENDER, _SENDER_MAC, _SENDER_PEER,
-                           _SENDER_PEER_MAC)
+    if request.get("sender"):
+      # The program runs on one of the case's own endpoints.
+      send_sock = socks[request["sender"]]
+    else:
+      sender = _Pod()
+      pods.append(sender)
+      send_sock = _veth_into(sender, _SENDER, _SENDER_MAC, _SENDER_PEER,
+                             _SENDER_PEER_MAC)
     return _run_in_node(request, endpoints, socks, send_sock)
   finally:
     for s in socks.values():
@@ -318,7 +334,8 @@ def _run_in_node(request, endpoints, socks, send_sock) -> dict[str, Any]:
       bpf_runner._populate_map(libbpf, obj, name, {
         bytes.fromhex(k): bytes.fromhex(v) for k, v in entries.items()
       })
-    sender_ifindex = socket.if_nametoindex(_SENDER)
+    sender_name = request.get("sender") or _SENDER
+    sender_ifindex = socket.if_nametoindex(sender_name)
     ident = request["endpoint_ident"]
     if request["reads_ident"] and ident is not None:
       # Under the test run the program sees loopback; attached, the
@@ -339,10 +356,35 @@ def _run_in_node(request, endpoints, socks, send_sock) -> dict[str, Any]:
         emitter.EP_ADDR_MAP6).items():
       if libbpf.bpf_object__find_map_by_name(obj, name.encode()):
         bpf_runner._populate_map(libbpf, obj, name, entries)
+    # The endpoint the program runs for, as its source check sees it:
+    # one of the case's, or the oracle's own pod with `sender_addrs`.
+    if request.get("sender"):
+      running = next(e for e in endpoints if e.ifname == request["sender"])
+    else:
+      running = ep_addrs.Endpoint(
+        ifname=_SENDER,
+        addrs=tuple(ipaddress.ip_address(a)
+                    for a in request.get("sender_addrs", ())),
+        mac=_SENDER_PEER_MAC, host_mac=_SENDER_MAC, ident=ident or 1,
+        zone=endpoints[0].zone if endpoints else "")
+
+    def file_running(ifindex: int) -> None:
+      if not running.addrs:
+        return
+      for name, entries in ep_addrs.map_entries(
+          (running,), lambda _n: ifindex, emitter.EP_ADDR_MAP4,
+          emitter.EP_ADDR_MAP6).items():
+        if libbpf.bpf_object__find_map_by_name(obj, name.encode()):
+          bpf_runner._populate_map(libbpf, obj, name, entries)
+
+    # Under the test run the program sees loopback, attached the veth:
+    # the running endpoint's addresses are filed under each in turn.
+    file_running(bpf_runner.TC_TEST_ADDR_IFINDEX)
     prog_fd, prog_type = bpf_runner._resolve_entry_prog(libbpf, obj)
     packet = bytes.fromhex(request["packet"])
 
     names = {int(k): v for k, v in request["stat_names"].items()}
+    guard_before = bpf_runner.read_percpu_slots(libbpf, obj, b"fwl_ep_guard")
     before = _stat_totals(libbpf, obj, names)
     pre_counters = bpf_runner._read_counter_totals(
       libbpf, obj, request["n_counter_slots"]
@@ -350,6 +392,9 @@ def _run_in_node(request, endpoints, socks, send_sock) -> dict[str, Any]:
     action, out = bpf_runner._bpf_prog_test_run_out(prog_fd, packet,
                                                     prog_type)
     after = _stat_totals(libbpf, obj, names)
+    guard_after = bpf_runner.read_percpu_slots(libbpf, obj, b"fwl_ep_guard")
+    guard = {k: v - guard_before.get(k, 0) for k, v in guard_after.items()
+             if v - guard_before.get(k, 0)}
     stats = {n: after[n] - before.get(n, 0) for n in after
              if after[n] - before.get(n, 0)}
     counters = bpf_runner._read_counter_totals(
@@ -358,6 +403,7 @@ def _run_in_node(request, endpoints, socks, send_sock) -> dict[str, Any]:
     deltas = {s: counters[s] - pre_counters.get(s, 0) for s in counters
               if counters[s] - pre_counters.get(s, 0)}
 
+    file_running(sender_ifindex)
     rc = libbpf.bpf_prog_attach_opts(prog_fd, sender_ifindex,
                                      _BPF_TCX_INGRESS, None)
     if rc != 0:
@@ -372,6 +418,7 @@ def _run_in_node(request, endpoints, socks, send_sock) -> dict[str, Any]:
       "counter_deltas": {str(k): v for k, v in deltas.items()},
       "endpoint_stats": stats,
       "delivered": delivered,
+      "guard_deltas": {str(k): v for k, v in guard.items()},
     }
   finally:
     libbpf.bpf_object__close(obj)

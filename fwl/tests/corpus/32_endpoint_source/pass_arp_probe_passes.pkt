@@ -1,0 +1,16 @@
+name: "an ARP probe from 0.0.0.0 passes"
+# RFC 5227: a probe claims nothing.
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:244::10"]
+test_packet:
+  builder: eth(ethertype=0x0806, payload_hex="0001080006040001020000000102000000000000000000000af40001")
+
+expected:
+  bpf_action: allow
+  spoof_stats: {}

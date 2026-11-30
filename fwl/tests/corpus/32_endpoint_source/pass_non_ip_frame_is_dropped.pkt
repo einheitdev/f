@@ -1,0 +1,16 @@
+name: "a frame that is not IPv4, IPv6 or ARP is dropped"
+# LLDP here; nothing a pod sends to its node.
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:244::10"]
+test_packet:
+  builder: eth(ethertype=0x88cc, payload_len=46)
+
+expected:
+  bpf_action: drop
+  spoof_stats: {l2: 1}

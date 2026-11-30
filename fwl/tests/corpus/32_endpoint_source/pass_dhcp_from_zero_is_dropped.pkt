@@ -1,0 +1,17 @@
+name: "a DHCP discover from 0.0.0.0 is dropped"
+# A pod is addressed by IPAM and runs no DHCP client; 0.0.0.0 is not
+# its address.
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:244::10"]
+test_packet:
+  builder: udp(src_ip="0.0.0.0", dst_ip="255.255.255.255", src_port=68, dst_port=67)
+
+expected:
+  bpf_action: drop
+  spoof_stats: {src4: 1}

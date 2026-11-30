@@ -182,7 +182,7 @@ class TestTheEmitter:
 
   def test_no_endpoint_map_when_nothing_reads_it(self):
     src = emitter.emit(_analyze("endpoints pods\n@tc_ingress(pods)\nallow\n"))
-    assert emitter.ENDPOINT_MAP not in src
+    assert f"{emitter.ENDPOINT_MAP} SEC" not in src
 
   def test_an_xdp_only_token_in_a_tc_object_is_refused(self):
     with pytest.raises(FwlException) as exc:

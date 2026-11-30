@@ -1,0 +1,16 @@
+name: "an endpoint fd recorded no address for has no IP source to send from"
+# Attached with an identity only: every IP frame it sends is dropped,
+# which fd says in the attach's reply.
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+
+expected:
+  bpf_action: drop
+  spoof_stats: {src4: 1}

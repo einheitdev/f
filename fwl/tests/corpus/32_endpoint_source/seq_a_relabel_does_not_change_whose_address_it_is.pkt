@@ -1,0 +1,23 @@
+name: "a relabel changes the identity, not the addresses checked"
+# fd rewrites an endpoint's identity in place; its addresses, and so
+# what its pod may send from, stay as they were.
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_ident: 3
+endpoint_addrs: ["10.244.0.10"]
+sequence:
+  - name: as init
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+    expected: { bpf_action: allow }
+  - name: relabelled, still its own address
+    endpoint_ident: 2000
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+    expected: { bpf_action: allow }
+  - name: relabelled, and forging
+    builder: tcp(src_ip="10.244.0.99", dst_ip="10.244.0.20", dst_port=80)
+    expected: { bpf_action: drop }

@@ -12,6 +12,7 @@ source_fw: |
 
 ingress_zone: pods
 hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
 test_packet:
   builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
 

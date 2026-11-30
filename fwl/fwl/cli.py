@@ -400,6 +400,7 @@ def _manifest_endpoints(program: ast.Program,
   progs = []
   reads = False
   delivers = False
+  checked: list[str] = []
   for zp in program.programs:
     if not zp.hook.is_tc:
       continue
@@ -407,6 +408,9 @@ def _manifest_endpoints(program: ast.Program,
     reads = reads or any(True for _ in analyzer.endpoint_reads(zp))
     targets = analyzer.endpoint_deliveries(zp)
     delivers = delivers or bool(targets)
+    guarded = emitter.source_checked(zp, program.endpoints)
+    if guarded:
+      checked.append(zp.zone_name)
     progs.append({
       "zone": zp.zone_name,
       "hook": zp.hook.kind,
@@ -415,17 +419,27 @@ def _manifest_endpoints(program: ast.Program,
       "program": emitter.target_for(zp).entry,
       "rules": rulemeta.zone_rules(zp),
       "delivers": targets,
+      "source_check": guarded,
+      # The analyzer gave the zone this block; the policy has none.
+      "implied": zp.implied,
     })
   return {
     "zones": [e.name for e in program.endpoints],
     "programs": progs,
     "map": emitter.ENDPOINT_MAP if reads else None,
     "max": emitter.ENDPOINT_MAP_MAX,
+    # The address maps exist when some program delivers or checks its
+    # pods' sources; the delivery tally only for the first, the source
+    # check's for the second.
     "addr_maps": (
       {"v4": emitter.EP_ADDR_MAP4, "v6": emitter.EP_ADDR_MAP6,
-       "stats": emitter.EP_STATS_MAP}
-      if delivers else None),
+       "stats": emitter.EP_STATS_MAP if delivers else None,
+       "guard": emitter.EP_GUARD_MAP if checked else None}
+      if delivers or checked else None),
     "addr_max": emitter.EP_ADDR_MAP_MAX,
+    # The endpoints zones whose @tc_ingress program drops what a pod
+    # sends from an address fd has not recorded for its veth.
+    "source_check": checked,
   }
 
 
@@ -700,10 +714,13 @@ def _emit_bundle_dir(program: ast.Program, bundle_dir: Path,
   total = len(programs_meta)
   ep_programs = (endpoints_meta or {}).get("programs", [])
   ep_built = sum(1 for p in ep_programs if p["object"] is not None)
-  click.echo(
-    f"wrote bundle: {built}/{total} zone program(s) compiled to "
-    f"{bundle_dir}"
-  )
+  if total or not ep_programs:
+    click.echo(
+      f"wrote bundle: {built}/{total} zone program(s) compiled to "
+      f"{bundle_dir}"
+    )
+  else:
+    click.echo(f"wrote bundle: endpoints only, to {bundle_dir}")
   if ep_programs:
     click.echo(
       f"endpoints: {ep_built}/{len(ep_programs)} tc program(s) compiled, "
