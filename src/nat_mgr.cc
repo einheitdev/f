@@ -4,6 +4,7 @@
 #include "f/nat_mgr.h"
 
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include <bpf/bpf.h>
@@ -27,6 +28,62 @@ auto NumPossibleCpus() -> int {
   return n;
 }
 
+/// Count a hash map's entries by walking its keys.
+template <typename Key>
+auto CountKeys(int fd) -> uint32_t {
+  if (fd < 0) return 0;
+  uint32_t n = 0;
+  Key key{}, next{};
+  while (bpf_map_get_next_key(fd, &key, &next) == 0) {
+    n++;
+    key = next;
+  }
+  return n;
+}
+
+/// One sweep of a reply-mapping map (`fwl_nat` or `fwl_nat6`): a
+/// mapping goes when its anchor in `ct_fd` is gone AND it has been idle
+/// for `grace_ns` (NatMgr's two conditions). `anchor` maps a mapping
+/// key to its conntrack key. Returns {freed, live}.
+template <typename Key, typename Value, typename CtKey, typename AnchorFn>
+auto SweepMappings(int fd, int ct_fd, uint64_t now_ns, uint64_t grace_ns,
+                   AnchorFn anchor) -> std::pair<uint32_t, uint32_t> {
+  if (fd < 0) return {0, 0};
+  Key key{}, next{};
+  Value val{};
+  std::vector<Key> dead;
+  uint32_t live = 0;
+  while (bpf_map_get_next_key(fd, &key, &next) == 0) {
+    key = next;
+    live++;
+    if (bpf_map_lookup_elem(fd, &next, &val) != 0) continue;
+    // Condition 1: the flow is over. Conntrack is the only authority
+    // on that, and its own GC has already run this tick.
+    if (ct_fd >= 0) {
+      CtKey c = anchor(next);
+      ConnValue cv{};
+      if (bpf_map_lookup_elem(ct_fd, &c, &cv) == 0) {
+        continue;  // still anchored: the flow is alive
+      }
+    }
+    // Condition 2: and the mapping itself has gone quiet. This is what
+    // makes "free when the flow ends" safe in the one case where the
+    // anchor lies — a conntrack table at its own cap silently refuses
+    // the insert, and the mapping would otherwise be reclaimed out
+    // from under traffic that is still flowing.
+    if (now_ns <= val.last_seen_ns ||
+        now_ns - val.last_seen_ns < grace_ns) {
+      continue;
+    }
+    dead.push_back(next);
+  }
+  uint32_t freed = 0;
+  for (const auto& k : dead) {
+    if (bpf_map_delete_elem(fd, &k) == 0) freed++;
+  }
+  return {freed, live};
+}
+
 }  // namespace
 
 auto NatMgr::Anchor(const FwlNatKey& k) -> ConnKey {
@@ -42,15 +99,23 @@ auto NatMgr::Anchor(const FwlNatKey& k) -> ConnKey {
   return c;
 }
 
+auto NatMgr::Anchor6(const FwlNat6Key& k) -> ConnKey6 {
+  // As Anchor: the reply-direction key with both endpoints swapped.
+  ConnKey6 c{};
+  std::memcpy(c.src_addr, k.dst_addr, sizeof(c.src_addr));
+  std::memcpy(c.dst_addr, k.src_addr, sizeof(c.dst_addr));
+  c.src_port = k.dst_port;
+  c.dst_port = k.src_port;
+  c.proto = k.proto;
+  return c;
+}
+
 auto NatMgr::Entries() const -> uint32_t {
-  if (map_fd < 0) return 0;
-  uint32_t n = 0;
-  FwlNatKey key{}, next{};
-  while (bpf_map_get_next_key(map_fd, &key, &next) == 0) {
-    n++;
-    key = next;
-  }
-  return n;
+  return CountKeys<FwlNatKey>(map_fd);
+}
+
+auto NatMgr::Entries6() const -> uint32_t {
+  return CountKeys<FwlNat6Key>(map6_fd);
 }
 
 auto NatMgr::Stat(FwlNatStat slot) const -> uint64_t {
@@ -74,7 +139,7 @@ auto NatMgr::GetState() const -> nlohmann::json {
                            max_entries)
                      : 0;
   uint64_t refused = Stat(kFwlNatStatRefused);
-  return {
+  nlohmann::json out = {
       {"enabled", enabled},
       {"entries", entries},
       {"max_entries", max_entries},
@@ -98,6 +163,13 @@ auto NatMgr::GetState() const -> nlohmann::json {
       // object would say so.
       {"icmp_error", Stat(kFwlNatStatIcmpErr)},
   };
+  // The IPv6 mappings, only where a zone translates IPv6: an IPv4-only
+  // node reports what it always did. The tally above counts both.
+  if (map6_fd >= 0) {
+    out["entries6"] = Entries6();
+    out["max_entries6"] = max_entries6;
+  }
+  return out;
 }
 
 auto NatMgr::SetState(const nlohmann::json& j) -> bool {
@@ -111,46 +183,17 @@ auto NatMgr::SetState(const nlohmann::json& j) -> bool {
 }
 
 auto NatMgr::RunGc(uint64_t now_ns) -> uint32_t {
-  if (map_fd < 0 || !enabled) return 0;
+  if ((map_fd < 0 && map6_fd < 0) || !enabled) return 0;
   uint64_t grace_ns =
       static_cast<uint64_t>(grace_s) * 1'000'000'000ULL;
-
-  FwlNatKey key{}, next{};
-  FwlNatValue val{};
-  std::vector<FwlNatKey> dead;
-  uint32_t live = 0;
-  while (bpf_map_get_next_key(map_fd, &key, &next) == 0) {
-    key = next;
-    live++;
-    if (bpf_map_lookup_elem(map_fd, &next, &val) != 0) continue;
-    // Condition 1: the flow is over. Conntrack is the only authority
-    // on that, and its own GC has already run this tick.
-    if (conntrack_fd >= 0) {
-      ConnKey anchor = Anchor(next);
-      ConnValue cv{};
-      if (bpf_map_lookup_elem(conntrack_fd, &anchor, &cv) == 0) {
-        continue;  // still anchored: the flow is alive
-      }
-    }
-    // Condition 2: and the mapping itself has gone quiet. This is what
-    // makes "free when the flow ends" safe in the one case where the
-    // anchor lies — a conntrack table at its own cap silently refuses
-    // the insert, and the mapping would otherwise be reclaimed out
-    // from under traffic that is still flowing.
-    if (now_ns <= val.last_seen_ns ||
-        now_ns - val.last_seen_ns < grace_ns) {
-      continue;
-    }
-    dead.push_back(next);
-  }
-
-  uint32_t freed = 0;
-  for (const auto& k : dead) {
-    if (bpf_map_delete_elem(map_fd, &k) == 0) freed++;
-  }
-  total_reclaimed += freed;
+  auto [freed, live] = SweepMappings<FwlNatKey, FwlNatValue, ConnKey>(
+      map_fd, conntrack_fd, now_ns, grace_ns, &NatMgr::Anchor);
+  // The IPv6 mappings, against their own anchors in conntrack6.
+  auto [freed6, live6] = SweepMappings<FwlNat6Key, FwlNat6Value, ConnKey6>(
+      map6_fd, conntrack6_fd, now_ns, grace_ns, &NatMgr::Anchor6);
+  total_reclaimed += freed + freed6;
   if (live > high_water) high_water = live;
-  return freed;
+  return freed + freed6;
 }
 
 auto NatMgr::MaybeRunGc(uint64_t now_ns, uint32_t gc_interval_s)

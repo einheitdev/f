@@ -940,6 +940,75 @@ TEST_F(ZoneAddressTest, ARebindWritesTheNewSlotsBeforeAnyProgram) {
   EXPECT_EQ(log_[1], "zone addr 52=172.18.0.3");
 }
 
+// IPv6 source NAT: a zone that translates IPv6 has its IPv6 address
+// written into its IPv6 slots too, from the same endpoint.
+class ZoneAddress6Test : public ZoneAddressTest {
+ protected:
+  void SetUp() override {
+    ZoneAddressTest::SetUp();
+    mgr_.write_zone_addr6 = [this](int fd,
+                                   const std::array<uint8_t, 16>& addr) {
+      char text[INET6_ADDRSTRLEN] = {};
+      inet_ntop(AF_INET6, addr.data(), text, sizeof(text));
+      writes_.push_back(std::format("{}={}", fd, text));
+      return 0;
+    };
+  }
+
+  /// The uplink of UplinkBundle, translating IPv6 too.
+  static auto DualBundle() -> ZoneBundleHandles {
+    auto b = UplinkBundle();
+    b.endpoint_nat6_cfg["uplink"] = {61, 62};
+    return b;
+  }
+
+  /// Attach the uplink with `addrs`.
+  auto AttachUplink(const std::vector<std::string>& addrs,
+                    const ZoneBundleHandles& b) -> nlohmann::json {
+    EndpointRequest r;
+    r.ifname = "up0";
+    r.ident = 1;
+    r.zone = "uplink";
+    std::vector<EndpointAddr> parsed;
+    for (const auto& a : addrs) parsed.push_back(*ParseEndpointAddr(a));
+    r.addrs = parsed;
+    r.mac = ParseMac("02:42:ac:12:00:03");
+    return AttachEndpoint(mgr_, b, &map_, r, &addrs_);
+  }
+};
+
+TEST_F(ZoneAddress6Test, AnAttachWithBothFamiliesFillsBothSlots) {
+  auto b = DualBundle();
+  ASSERT_TRUE(AttachUplink({"172.18.0.3", "fc00:f853:ccd:e793::3"}, b)
+                  .value("ok", false));
+  EXPECT_EQ(writes_, (std::vector<std::string>{
+                         "41=172.18.0.3", "42=172.18.0.3",
+                         "61=fc00:f853:ccd:e793::3",
+                         "62=fc00:f853:ccd:e793::3"}));
+  const auto list = ListEndpoints(mgr_, b);
+  EXPECT_EQ(list["zone_addresses"]["uplink"], "172.18.0.3");
+  EXPECT_EQ(list["zone_addresses6"]["uplink"], "fc00:f853:ccd:e793::3");
+}
+
+TEST_F(ZoneAddress6Test, NoIpv6AddressIsAllZero) {
+  auto b = DualBundle();
+  ASSERT_TRUE(AttachUplink({"172.18.0.3"}, b).value("ok", false));
+  EXPECT_EQ(writes_, (std::vector<std::string>{
+                         "41=172.18.0.3", "42=172.18.0.3", "61=::",
+                         "62=::"}));
+  EXPECT_EQ(ZoneAddress6(mgr_, "uplink"), (std::array<uint8_t, 16>{}));
+  EXPECT_EQ(ListEndpoints(mgr_, b)["zone_addresses6"]["uplink"], "");
+}
+
+TEST_F(ZoneAddress6Test, AnIpv4OnlyBundleWritesNoIpv6Slot) {
+  auto b = UplinkBundle();
+  ASSERT_TRUE(AttachUplink({"172.18.0.3", "fc00:f853:ccd:e793::3"}, b)
+                  .value("ok", false));
+  EXPECT_EQ(writes_, (std::vector<std::string>{"41=172.18.0.3",
+                                               "42=172.18.0.3"}));
+  EXPECT_FALSE(ListEndpoints(mgr_, b).contains("zone_addresses6"));
+}
+
 TEST_F(ZoneAddressTest, AZoneThatDoesNotTranslateIsNeverWritten) {
   ASSERT_TRUE(AttachAt("vapi", 2000, {"10.244.0.20"}, Bundle())
                   .value("ok", false));

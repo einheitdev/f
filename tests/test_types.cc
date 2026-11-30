@@ -66,6 +66,26 @@ TEST(TypesTest, FwlNatValueFieldOffsets) {
   EXPECT_EQ(offsetof(FwlNatValue, nat_type), 14);
 }
 
+TEST(TypesTest, FwlNat6KeyFieldOffsets) {
+  // Byte-compatible with the emitter's `struct fwl_nat6_key`: the
+  // mapping GC walks `fwl_nat6` and deletes by it.
+  EXPECT_EQ(sizeof(FwlNat6Key), 40);
+  EXPECT_EQ(offsetof(FwlNat6Key, src_addr), 0);
+  EXPECT_EQ(offsetof(FwlNat6Key, dst_addr), 16);
+  EXPECT_EQ(offsetof(FwlNat6Key, src_port), 32);
+  EXPECT_EQ(offsetof(FwlNat6Key, dst_port), 34);
+  EXPECT_EQ(offsetof(FwlNat6Key, proto), 36);
+}
+
+TEST(TypesTest, FwlNat6ValueFieldOffsets) {
+  EXPECT_EQ(sizeof(FwlNat6Value), 32);
+  EXPECT_EQ(offsetof(FwlNat6Value, last_seen_ns), 0);
+  EXPECT_EQ(offsetof(FwlNat6Value, new_addr), 8);
+  EXPECT_EQ(offsetof(FwlNat6Value, new_port), 24);
+  EXPECT_EQ(offsetof(FwlNat6Value, nat_type), 26);
+  EXPECT_EQ(sizeof(FwlNat6Cfg), 16);
+}
+
 TEST(TypesTest, EndpointAddrValueFieldOffsets) {
   // Byte-compatible with the emitter's `struct fwl_ep_addr` (IV-A3) and
   // with fwl/endpoint_addrs.py encode_value, which the oracles use.

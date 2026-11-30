@@ -311,5 +311,132 @@ TEST_F(NatGcMapTest, WithoutAConntrackFdNothingIsFreedEarly) {
   EXPECT_EQ(mgr.RunGc(1100 * kSec), 1u);
 }
 
+// ============================================================
+// IPv6 mappings (`fwl_nat6`, anchored in `conntrack6`)
+// ============================================================
+
+auto Ip6(const char* s, uint32_t out[4]) -> void {
+  struct in6_addr a {};
+  inet_pton(AF_INET6, s, &a);
+  std::memcpy(out, &a, 16);
+}
+
+/// One IPv6 masquerade mapping as `fwl_masq6_snat` installs it: the
+/// reply direction, `peer:pport` -> `node:tport`.
+auto Masq6Key(const char* peer, uint16_t pport, const char* node,
+              uint16_t tport) -> FwlNat6Key {
+  FwlNat6Key k{};
+  Ip6(peer, k.src_addr);
+  Ip6(node, k.dst_addr);
+  k.src_port = pport;
+  k.dst_port = tport;
+  k.proto = 6;
+  return k;
+}
+
+TEST(NatAnchorTest, Anchor6IsThePostNatForwardTuple) {
+  // fwl_masq6_snat: pod fd00:10:244::10:40000 -> 2001:db8:1::1:443 as
+  // the node fc00::3:62000; the conntrack6 entry it inserts is the
+  // forward direction after translation, spelled out here.
+  FwlNat6Key mapping = Masq6Key("2001:db8:1::1", 443, "fc00::3", 62000);
+  ConnKey6 a = NatMgr::Anchor6(mapping);
+  uint32_t node[4], peer[4];
+  Ip6("fc00::3", node);
+  Ip6("2001:db8:1::1", peer);
+  EXPECT_EQ(0, std::memcmp(a.src_addr, node, 16));
+  EXPECT_EQ(0, std::memcmp(a.dst_addr, peer, 16));
+  EXPECT_EQ(a.src_port, 62000);
+  EXPECT_EQ(a.dst_port, 443);
+  EXPECT_EQ(a.proto, 6);
+  for (unsigned char b : a.pad) EXPECT_EQ(b, 0);
+}
+
+TEST(NatMgrTest, AnIpv4OnlyStateHasNoIpv6Keys) {
+  // A node that translates no IPv6 reports what it always did.
+  NatMgr n;
+  EXPECT_FALSE(n.GetState().contains("entries6"));
+  n.map6_fd = 1000000;
+  EXPECT_TRUE(n.GetState().contains("entries6"));
+}
+
+class NatGc6MapTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    nat6_fd = bpf_map_create(BPF_MAP_TYPE_HASH, "fwl_nat6",
+                             sizeof(FwlNat6Key), sizeof(FwlNat6Value),
+                             1024, nullptr);
+    ct6_fd = bpf_map_create(BPF_MAP_TYPE_HASH, "conntrack6",
+                            sizeof(ConnKey6), sizeof(ConnValue), 1024,
+                            nullptr);
+    nat_fd = bpf_map_create(BPF_MAP_TYPE_HASH, "fwl_nat",
+                            sizeof(FwlNatKey), sizeof(FwlNatValue),
+                            1024, nullptr);
+    if (nat6_fd < 0 || ct6_fd < 0 || nat_fd < 0) {
+      GTEST_SKIP() << "bpf_map_create failed (needs CAP_BPF)";
+    }
+    mgr.map_fd = nat_fd;
+    mgr.map6_fd = nat6_fd;
+    mgr.conntrack6_fd = ct6_fd;
+    mgr.enabled = true;
+    mgr.grace_s = 30;
+  }
+
+  void TearDown() override {
+    for (int fd : {nat6_fd, ct6_fd, nat_fd}) {
+      if (fd >= 0) close(fd);
+    }
+  }
+
+  void Install(const FwlNat6Key& k, uint64_t last_seen_ns, bool anchored) {
+    FwlNat6Value v{};
+    v.last_seen_ns = last_seen_ns;
+    Ip6("fd00:10:244::10", v.new_addr);
+    v.new_port = 40000;
+    v.nat_type = 2;
+    ASSERT_EQ(bpf_map_update_elem(nat6_fd, &k, &v, BPF_ANY), 0);
+    if (anchored) {
+      ConnKey6 a = NatMgr::Anchor6(k);
+      ConnValue cv{};
+      cv.last_seen_ns = last_seen_ns;
+      cv.packets = 1;
+      cv.state = 1;
+      ASSERT_EQ(bpf_map_update_elem(ct6_fd, &a, &cv, BPF_ANY), 0);
+    }
+  }
+
+  int nat6_fd = -1;
+  int ct6_fd = -1;
+  int nat_fd = -1;
+  NatMgr mgr;
+};
+
+TEST_F(NatGc6MapTest, ReclaimsOnlyTheDeadIpv6Mappings) {
+  FwlNat6Key live = Masq6Key("2001:db8:1::1", 443, "fc00::3", 62000);
+  FwlNat6Key busy = Masq6Key("2001:db8:1::2", 443, "fc00::3", 62001);
+  FwlNat6Key dead = Masq6Key("2001:db8:1::3", 443, "fc00::3", 62002);
+  Install(live, 10 * kSec, true);
+  Install(busy, 995 * kSec, false);
+  Install(dead, 10 * kSec, false);
+  ASSERT_EQ(mgr.Entries6(), 3u);
+  EXPECT_EQ(mgr.RunGc(1000 * kSec), 1u);
+  FwlNat6Value v{};
+  EXPECT_EQ(bpf_map_lookup_elem(nat6_fd, &live, &v), 0);
+  EXPECT_EQ(bpf_map_lookup_elem(nat6_fd, &busy, &v), 0);
+  EXPECT_NE(bpf_map_lookup_elem(nat6_fd, &dead, &v), 0);
+  EXPECT_EQ(mgr.total_reclaimed, 1u);
+  EXPECT_EQ(mgr.GetState()["entries6"].get<uint32_t>(), 2u);
+}
+
+TEST_F(NatGc6MapTest, AnIpv4AnchorDoesNotKeepAnIpv6MappingAlive) {
+  // The IPv6 mapping is asked of conntrack6, never of conntrack: an
+  // IPv6 sweep against the IPv4 table would read every mapping as
+  // unanchored (or, with the fds crossed, read garbage).
+  mgr.conntrack_fd = ct6_fd;
+  mgr.conntrack6_fd = -1;
+  Install(Masq6Key("2001:db8:1::1", 443, "fc00::3", 62000), 10 * kSec,
+          true);
+  EXPECT_EQ(mgr.RunGc(1000 * kSec), 1u);
+}
+
 }  // namespace
 }  // namespace f

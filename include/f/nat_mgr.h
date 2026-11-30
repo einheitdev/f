@@ -94,6 +94,14 @@ struct NatMgr : Component {
   /// `max_entries` of `fwl_nat`, read from the map itself rather than
   /// assumed, so occupancy is a percentage of the real cap.
   uint32_t max_entries = 0;
+  /// `fwl_nat6` -- the IPv6 reply mappings of the tc NAT (`masquerade6`,
+  /// `snat_remote` over IPv6 Services) -- or -1 when no zone translates
+  /// IPv6. Swept on the same rule, against `conntrack6`.
+  int map6_fd = -1;
+  /// `conntrack6`, the IPv6 mappings' anchors. Set from ConntrackMgr.
+  int conntrack6_fd = -1;
+  /// `max_entries` of `fwl_nat6`, read from the map.
+  uint32_t max_entries6 = 0;
 
   bool enabled = false;
   /// Minimum idle time before an unanchored mapping may be reclaimed.
@@ -118,6 +126,8 @@ struct NatMgr : Component {
 
   /// Count the live mappings. -1 is impossible; 0 when there is no map.
   auto Entries() const -> uint32_t;
+  /// Count the live IPv6 mappings; 0 when there is no `fwl_nat6`.
+  auto Entries6() const -> uint32_t;
 
   /// Sum one `fwl_nat_stats` slot across every CPU.
   auto Stat(FwlNatStat slot) const -> uint64_t;
@@ -136,6 +146,8 @@ struct NatMgr : Component {
   /// with the two endpoints swapped. `fwl_snat_egress` inserts exactly
   /// this tuple, and so does `fwl_dnat_ingress`.
   static auto Anchor(const FwlNatKey& k) -> ConnKey;
+  /// The same for an IPv6 mapping: its `conntrack6` key.
+  static auto Anchor6(const FwlNat6Key& k) -> ConnKey6;
 };
 
 }  // namespace f

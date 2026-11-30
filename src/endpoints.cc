@@ -569,6 +569,27 @@ auto EndpointMgr::WriteZoneAddr(int fd, uint32_t addr) const -> int {
   return bpf_map_update_elem(fd, &key, &cfg, BPF_ANY) ? -errno : 0;
 }
 
+auto EndpointMgr::WriteZoneAddr6(int fd,
+                                 const std::array<uint8_t, 16>& addr) const
+    -> int {
+  if (write_zone_addr6) return write_zone_addr6(fd, addr);
+  uint32_t key = 0;
+  FwlNat6Cfg cfg{};
+  std::memcpy(cfg.masq_addr, addr.data(), sizeof(cfg.masq_addr));
+  return bpf_map_update_elem(fd, &key, &cfg, BPF_ANY) ? -errno : 0;
+}
+
+auto ZoneAddress6(const EndpointMgr& mgr, const std::string& zone)
+    -> std::array<uint8_t, 16> {
+  for (const auto& [name, ep] : mgr.endpoints) {
+    if (ep.zone != zone) continue;
+    for (const auto& a : ep.addrs) {
+      if (a.family == AF_INET6) return a.bytes;
+    }
+  }
+  return {};
+}
+
 auto ZoneAddress(const EndpointMgr& mgr, const std::string& zone)
     -> uint32_t {
   for (const auto& [name, ep] : mgr.endpoints) {
@@ -603,6 +624,27 @@ auto WriteZoneAddresses(const EndpointMgr& mgr,
                    "is masqueraded or sent on until one is", zone);
     } else {
       spdlog::info("endpoints zone '{}' address {}", zone, text);
+    }
+  }
+  // The zones that translate IPv6 too, into their IPv6 slots.
+  for (const auto& [zone, fds] : bundle.endpoint_nat6_cfg) {
+    const auto addr = ZoneAddress6(mgr, zone);
+    char text[INET6_ADDRSTRLEN] = {};
+    inet_ntop(AF_INET6, addr.data(), text, sizeof(text));
+    for (int fd : fds) {
+      int err = mgr.WriteZoneAddr6(fd, addr);
+      if (err) {
+        spdlog::error("endpoints zone '{}': cannot write its IPv6 address "
+                      "{} (map fd {}): {}; it does not translate IPv6 "
+                      "until it is written", zone, text, fd, Errno(err));
+      }
+    }
+    if (addr == std::array<uint8_t, 16>{}) {
+      spdlog::warn("endpoints zone '{}' translates IPv6 and no endpoint "
+                   "attached to it has an IPv6 address: no IPv6 is "
+                   "masqueraded or sent on until one is", zone);
+    } else {
+      spdlog::info("endpoints zone '{}' IPv6 address {}", zone, text);
     }
   }
 }
@@ -1036,6 +1078,19 @@ auto ListEndpoints(EndpointMgr& mgr, const ZoneBundleHandles& bundle)
     nat[zone] = std::string(text);
   }
   reply["zone_addresses"] = nat;
+  // The IPv6 ones, only where a zone translates IPv6.
+  if (!bundle.endpoint_nat6_cfg.empty()) {
+    json nat6 = json::object();
+    for (const auto& [zone, fds] : bundle.endpoint_nat6_cfg) {
+      const auto addr = ZoneAddress6(mgr, zone);
+      char text[INET6_ADDRSTRLEN] = {};
+      if (addr != std::array<uint8_t, 16>{}) {
+        inet_ntop(AF_INET6, addr.data(), text, sizeof(text));
+      }
+      nat6[zone] = std::string(text);
+    }
+    reply["zone_addresses6"] = nat6;
+  }
   return reply;
 }
 
