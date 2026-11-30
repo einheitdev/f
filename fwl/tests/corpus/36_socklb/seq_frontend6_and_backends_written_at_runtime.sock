@@ -1,0 +1,46 @@
+name: "an IPv6 frontend and its backend written at runtime translate the next connect"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table services6 {
+    kind = service6
+    max = 64
+    backends = svc_backends6
+    source = "/var/lib/f/tables/services6.txt"
+    writable = true
+  }
+  table svc_backends6 {
+    kind = backend6
+    max = 256
+    source = "/var/lib/f/tables/svc_backends6.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services services6 = services6 sockets = host }
+
+  @tc_ingress(pods)
+  allow
+
+table_data: {}
+
+steps:
+  - {op: connect, proto: tcp, dst: "[fd00:96::10]:80", expect: {untranslated: true}}
+  - table_add: {svc_backends6: ["7/[fd00:244::20]:8080"]}
+  - table_add: {services6: ["[fd00:96::10]:80/tcp=7"]}
+  - {op: connect, proto: tcp, dst: "[fd00:96::10]:80", expect: {backend: "[fd00:244::20]:8080", peer: "[fd00:96::10]:80"}}
+  - table_del: {services6: ["[fd00:96::10]:80/tcp=7"]}
+  - {op: connect, proto: tcp, dst: "[fd00:96::10]:80", expect: {untranslated: true}}
+
+expected:
+  sock_stats: {connect: 1, selected: 1, reversed: 1}

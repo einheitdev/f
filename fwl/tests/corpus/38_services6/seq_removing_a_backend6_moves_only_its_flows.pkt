@@ -1,0 +1,69 @@
+name: "removing an IPv6 backend moves only the flows it held"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table services6 {
+    kind = service6
+    max = 64
+    backends = svc_backends6
+    source = "/var/lib/f/tables/services6.txt"
+    writable = true
+  }
+  table svc_backends6 {
+    kind = backend6
+    max = 256
+    source = "/var/lib/f/tables/svc_backends6.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services services6 = services6 }
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:244::10"]
+table_data:
+  services6: ["[fd00:96::10]:80/tcp=7"]
+  svc_backends6: ["7/[fd00:244::20]:8080", "7/[fd00:244::21]:8080", "7/[fd00:244::22]:8080"]
+
+sequence:
+  - name: "port 40001 is on fd00:244::21"
+    builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:96::10", src_port=40001, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip6: "fd00:244::21"
+  - name: "port 40000 is on fd00:244::20"
+    builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:96::10", src_port=40000, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip6: "fd00:244::20"
+  - name: "fd00:244::21 goes; its flow is reselected"
+    table_del:
+      svc_backends6: ["7/[fd00:244::21]:8080"]
+    builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:96::10", src_port=40001, dst_port=80, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip6: "fd00:244::22"
+      service_stats: {translated: 1, selected: 1}
+  - name: "the other flow is where it was"
+    builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:96::10", src_port=40000, dst_port=80, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip6: "fd00:244::20"
+      service_stats: {translated: 1}

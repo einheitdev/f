@@ -642,8 +642,13 @@ def _evaluate_ingress(program, packet, args, decl, masq, svc, nat, ct,
   svc_stats: dict[str, int] = {}
   remote = False
   if decl is not None:
-    out = translate_service(work, decl, table_data or {},
-                            _service_slots(program, decl), svc)
+    if decl.services6 is not None and _svc6_flow(work) is not None:
+      out = translate_service6(work, decl, table_data or {},
+                               _service_slots(program, decl, True), svc,
+                               endpoints)
+    else:
+      out = translate_service(work, decl, table_data or {},
+                              _service_slots(program, decl), svc)
     rewrite.update(out.rewrite)
     if out.action is not None:
       return EvalResult(
@@ -1902,6 +1907,11 @@ def _nat_work_init(packet: dict[str, Any]) -> dict[str, Any]:
   for k in ("src_ip", "dst_ip", "src_port", "dst_port", "proto"):
     if packet.get(k) is not None:
       work[k] = packet[k]
+  # IPv6 addresses in their canonical spelling, which is how the BPF
+  # oracle's frame decoder reports them.
+  for k in ("src_ip6", "dst_ip6"):
+    if packet.get(k) is not None:
+      work[k] = str(ipaddress.IPv6Address(_ipv6_to_int(packet[k])))
   for inner, out in (
     ("_inner_src_ip", "inner_src_ip"),
     ("_inner_dst_ip", "inner_dst_ip"),
@@ -2893,9 +2903,10 @@ def _service_decl(program) -> "ast.EndpointsDecl | None":
               None)
 
 
-def _service_slots(program, decl) -> int:
+def _service_slots(program, decl, v6: bool = False) -> int:
   """The selection table size the frontend table declares."""
-  t = next(t for t in program.tables if t.name == decl.services.resolved)
+  ref = decl.services6 if v6 else decl.services
+  t = next(t for t in program.tables if t.name == ref.resolved)
   return t.slots
 
 
@@ -2915,6 +2926,24 @@ def _svc_flow(packet: dict[str, Any]) -> tuple | None:
       or packet.get("dst_port") is None):
     return None
   return (_ipv4_to_int(packet["src_ip"]), _ipv4_to_int(packet["dst_ip"]),
+          int(packet["src_port"]), int(packet["dst_port"]), proto)
+
+
+def _svc6_flow(packet: dict[str, Any]) -> tuple | None:
+  """The IPv6 flow translation reads, or None: anything but untagged
+  IPv6 whose next header is TCP or UDP, with both ports. Addresses are
+  `ipaddress.IPv6Address`, as `service_lb` keys an IPv6 flow."""
+  if "vlan_id" in packet or packet.get("ether_type") != 0x86DD:
+    return None
+  proto = service_lb.PROTOS.get(packet.get("proto"))
+  if proto is None:
+    return None
+  if (packet.get("src_ip6") is None or packet.get("dst_ip6") is None
+      or packet.get("src_port") is None
+      or packet.get("dst_port") is None):
+    return None
+  return (ipaddress.IPv6Address(_ipv6_to_int(packet["src_ip6"])),
+          ipaddress.IPv6Address(_ipv6_to_int(packet["dst_ip6"])),
           int(packet["src_port"]), int(packet["dst_port"]), proto)
 
 
@@ -2943,6 +2972,99 @@ def _svc_reject(packet: dict[str, Any]) -> ServiceOutcome:
   return ServiceOutcome(packet={**out, **rewrite},
                         action=XdpAction.REDIRECT, rewrite=rewrite,
                         stats={"no_backend": 1})
+
+
+def _svc6_reject(packet: dict[str, Any]) -> ServiceOutcome:
+  """An IPv6 frontend with no backend, from a pod: ICMPv6 destination
+  unreachable, port unreachable (1/4) from the frontend, carrying the
+  refused packet's header, handed back into the pod (REDIRECT)."""
+  rewrite = {
+    "proto": "icmp6", "icmp6_type": 1, "icmp6_code": 4,
+    "src_ip6": str(ipaddress.IPv6Address(_ipv6_to_int(packet["dst_ip6"]))),
+    "dst_ip6": str(ipaddress.IPv6Address(_ipv6_to_int(packet["src_ip6"]))),
+    "inner_src_ip6": str(ipaddress.IPv6Address(
+      _ipv6_to_int(packet["src_ip6"]))),
+    "inner_dst_ip6": str(ipaddress.IPv6Address(
+      _ipv6_to_int(packet["dst_ip6"]))),
+    "inner_src_port": int(packet["src_port"]),
+    "inner_dst_port": int(packet["dst_port"]),
+  }
+  out = {k: v for k, v in packet.items()
+         if k not in ("src_port", "dst_port")}
+  return ServiceOutcome(packet={**out, **rewrite},
+                        action=XdpAction.REDIRECT, rewrite=rewrite,
+                        stats={"no_backend": 1})
+
+
+def translate_service6(packet: dict[str, Any], decl, table_data,
+                       slots: int, state: ServiceState,
+                       endpoints: tuple = ()) -> ServiceOutcome:
+  """@tc_ingress: `translate_service` for an IPv6 frontend.
+
+  The same steps over the zone's `services6` / `backends6` tables, the
+  IPv6 selection (`service_lb.Backend6`) and IPv6 flows in the same
+  `state` (their addresses are IPv6Address, so they never meet an IPv4
+  flow). A frontend with no backend answers ICMPv6 port unreachable.
+
+  On a `snat_remote` zone (a NodePort) there is no IPv6 source NAT: a
+  flow whose backend is not a local endpoint (`endpoints`, the addresses
+  `fd` recorded) is dropped once it is chosen, counted `no_backend`.
+  """
+  flow = _svc6_flow(packet)
+  if flow is None or decl.services6 is None:
+    return ServiceOutcome(packet=packet)
+  src, dst, sport, dport, proto = flow
+  hr = state.rev.get(flow)
+  if hr is not None and hr[2]:
+    vip, vport, _ = hr
+    rewrite = {"src_ip6": str(vip), "src_port": vport,
+               "dst_ip6": str(src)}
+    return ServiceOutcome(packet={**packet, **rewrite},
+                          action=XdpAction.REDIRECT, rewrite=rewrite,
+                          stats={"hairpin": 1})
+  front = table_entries.lookup(
+    "service6", _svc_entries(table_data, decl.services6),
+    (int(dst), dport, proto))
+  if front is None:
+    return ServiceOutcome(packet=packet)
+  number = front.value & service_lb.NUMBER_MAX
+  affinity = bool(front.value & service_lb.AFFINITY_FLAG)
+  backends = {service_lb.Backend6(e.key[1], e.key[2])
+              for e in _svc_entries(table_data, decl.backends6)
+              if e.key[0] == number}
+  stats: dict[str, int] = {}
+  have = state.fwd.get(flow)
+  if (have is not None and have[2] == number
+      and service_lb.Backend6(int(have[0]), have[1]) in backends):
+    be = service_lb.Backend6(int(have[0]), have[1])
+  else:
+    be = service_lb.select(service_lb.population(backends, slots),
+                           src, dst, sport, dport, proto, affinity)
+    if be is None:
+      if decl.snat_remote:
+        return ServiceOutcome(packet=packet, action=XdpAction.DROP,
+                              stats={"no_backend": 1})
+      return _svc6_reject(packet)
+    state.fwd[flow] = (ipaddress.IPv6Address(be.ip), be.port, number)
+    stats["selected"] = 1
+  be_ip = ipaddress.IPv6Address(be.ip)
+  if decl.snat_remote and not any(be_ip in e.addrs for e in endpoints):
+    stats["no_backend"] = 1
+    return ServiceOutcome(packet=packet, action=XdpAction.DROP,
+                          stats=stats)
+  hairpin = be_ip == src
+  state.rev[(be_ip, dst if hairpin else src, be.port, sport, proto)] = (
+    dst, dport, hairpin)
+  rewrite = {"dst_ip6": str(be_ip), "dst_port": be.port}
+  stats["translated"] = 1
+  if hairpin:
+    rewrite["src_ip6"] = str(dst)
+    stats["hairpin"] = 1
+    return ServiceOutcome(packet={**packet, **rewrite},
+                          action=XdpAction.REDIRECT, rewrite=rewrite,
+                          stats=stats)
+  return ServiceOutcome(packet={**packet, **rewrite}, rewrite=rewrite,
+                        stats=stats)
 
 
 def translate_service(packet: dict[str, Any], decl, table_data,
@@ -3014,10 +3136,17 @@ def translate_service(packet: dict[str, Any], decl, table_data,
 def reverse_service(packet: dict[str, Any],
                     state: ServiceState) -> dict[str, Any] | None:
   """@tc_egress, on a pass: the reply's source, translated back to the
-  frontend its flow was addressed to; None when it is no such reply."""
+  frontend its flow was addressed to; None when it is no such reply.
+  An IPv6 reply is looked up among the IPv6 flows."""
   flow = _svc_flow(packet)
   if flow is None:
-    return None
+    flow = _svc6_flow(packet)
+    if flow is None:
+      return None
+    hit = state.rev.get(flow)
+    if hit is None or hit[2]:
+      return None
+    return {"src_ip6": str(hit[0]), "src_port": hit[1]}
   hit = state.rev.get(flow)
   if hit is None or hit[2]:
     return None

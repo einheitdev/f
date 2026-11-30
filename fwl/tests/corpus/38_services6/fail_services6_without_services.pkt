@@ -1,0 +1,14 @@
+name: "services6 alone is refused in this version"
+source_fw: |
+  table services6 { kind = service6 max = 64 backends = svc_backends6 source = "/s6.txt" writable = true }
+  table svc_backends6 { kind = backend6 max = 64 source = "/b6.txt" writable = true }
+  endpoints pods { services6 = services6 }
+  @tc_ingress(pods)
+  allow
+
+test_packet:
+  builder: tcp6(src_ip="fd00:244::10", dst_port=80)
+
+expected:
+  compiles: false
+  compile_error_pattern: "no services"

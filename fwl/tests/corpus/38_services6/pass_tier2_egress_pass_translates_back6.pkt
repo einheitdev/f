@@ -1,0 +1,56 @@
+name: "under Tier 2, a pass of the egress block still gives an IPv6 reply its frontend"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table services6 {
+    kind = service6
+    max = 64
+    backends = svc_backends6
+    source = "/var/lib/f/tables/services6.txt"
+    writable = true
+  }
+  table svc_backends6 {
+    kind = backend6
+    max = 256
+    source = "/var/lib/f/tables/svc_backends6.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services services6 = services6 }
+
+  @tc_egress(pods)
+  def firewall(pkt):
+    if pkt.src_ip6 == fd00:244::20:
+      allow
+    drop
+
+hook: tc_egress
+endpoint_addrs: ["10.244.0.10", "fd00:244::10"]
+table_data:
+  services6: ["[fd00:96::10]:80/tcp=7"]
+  svc_backends6: ["7/[fd00:244::20]:8080"]
+state:
+  services:
+    rev:
+      - {flow: "[fd00:244::20]:8080 > [fd00:244::10]:40000 tcp", frontend: "[fd00:96::10]:80"}
+
+test_packet:
+  builder: tcp6(src_ip="fd00:244::20", dst_ip="fd00:244::10", src_port=8080, dst_port=40000, syn=true, ack=true)
+
+expected:
+  bpf_action: allow
+  output_packet:
+    src_ip6: "fd00:96::10"
+    src_port: 80
+  service_stats: {reversed: 1}

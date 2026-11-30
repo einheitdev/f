@@ -593,6 +593,27 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     ),
   ),
   _MapKind(
+    r"fwl_svc6_fwd", MapScope.SHARED,
+    "IPv6 Services: the backend each translated IPv6 flow was given, "
+    "keyed by the client's 5-tuple to the frontend. fwl_svc_fwd's "
+    "IPv6 twin, declared only when a zone names `services6`",
+    lifetime=MapLifetime.FLOW,
+    lifetime_why=(
+      "keyed by the 5-tuple, which no policy defines; as fwl_svc_fwd"
+    ),
+  ),
+  _MapKind(
+    r"fwl_svc6_rev", MapScope.SHARED,
+    "IPv6 Services: each translated IPv6 flow's reply tuple -> the "
+    "frontend the reply is translated back to. fwl_svc_rev's IPv6 "
+    "twin",
+    lifetime=MapLifetime.FLOW,
+    lifetime_why=(
+      "keyed by the reply's 5-tuple; losing it cuts every IPv6 "
+      "connection made through a Service, as for fwl_svc_rev"
+    ),
+  ),
+  _MapKind(
     r"fwl_svc_stats", MapScope.SHARED,
     "Services: per-CPU counts of translations, selections, refusals "
     "for want of a backend, reverse translations and hairpins. A "
@@ -626,6 +647,20 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
       "UDP client translated before it read its answers from the "
       "backend's own address, which a resolver refuses"
     ),
+  ),
+  _MapKind(
+    r"fwl_sock6_fwd", MapScope.SHARED,
+    "socket-level IPv6 Services: fwl_sock_fwd's IPv6 twin, declared "
+    "only when the sockets zone names `services6`",
+    lifetime=MapLifetime.FLOW,
+    lifetime_why=("keyed by a socket, which no policy defines; as "
+                  "fwl_sock_fwd"),
+  ),
+  _MapKind(
+    r"fwl_sock6_rev", MapScope.SHARED,
+    "socket-level IPv6 Services: fwl_sock_rev's IPv6 twin",
+    lifetime=MapLifetime.FLOW,
+    lifetime_why=("keyed by live sockets; as fwl_sock_rev"),
   ),
   _MapKind(
     r"fwl_sock_stats", MapScope.SHARED,
@@ -754,7 +789,8 @@ def persistent_map_names(
     if kind.lifetime is not MapLifetime.FLOW:
       continue
     if kind.base in ("fwl_flow", CONNTRACK6_MAP, SVC_FWD_MAP, SVC_REV_MAP,
-                     SOCK_FWD_MAP, SOCK_REV_MAP):
+                     SOCK_FWD_MAP, SOCK_REV_MAP, SVC6_FWD_MAP,
+                     SVC6_REV_MAP, SOCK6_FWD_MAP, SOCK6_REV_MAP):
       # Program-dependent, like a table: a unit that never reads
       # flow.<field> declares no such map, and naming it here would
       # send `fd` looking for a pin no object contains. Added below
@@ -786,10 +822,17 @@ def persistent_map_names(
     lb_names = service_lb_map_names(program)
     if lb_names:
       names.extend((SVC_FWD_MAP, SVC_REV_MAP))
+    v6 = any(e.services6 is not None
+             for e in getattr(program, "endpoints", ()))
+    if v6:
+      names.extend((SVC6_FWD_MAP, SVC6_REV_MAP))
     for name in sorted(lb_names):
       names.append(name)
-    if analyzer.socket_zone(program) is not None:
+    sock = analyzer.socket_zone(program)
+    if sock is not None:
       names.extend((SOCK_FWD_MAP, SOCK_REV_MAP))
+      if sock.services6 is not None:
+        names.extend((SOCK6_FWD_MAP, SOCK6_REV_MAP))
   return tuple(names)
 
 
@@ -797,10 +840,11 @@ def service_lb_map_names(program: "ast.Program") -> list[str]:
   """The `fwl_svclb_<id>` of every frontend table a zone translates."""
   out: list[str] = []
   for e in getattr(program, "endpoints", ()):
-    if e.services is not None and e.services.table_id >= 0:
-      name = svc_lb_map(e.services.table_id)
-      if name not in out:
-        out.append(name)
+    for ref in (e.services, e.services6):
+      if ref is not None and ref.table_id >= 0:
+        name = svc_lb_map(ref.table_id)
+        if name not in out:
+          out.append(name)
   return out
 
 
@@ -2130,6 +2174,482 @@ SVC_XLATE_CALL = (
 )
 
 
+# --- Services over IPv6 (`services6 = <table>`) ------------------------
+#
+# The same translation for an IPv6 frontend, at the same two places,
+# with maps of its own: a `kind = service6` frontend table, its `kind =
+# backend6` backend table, the selection map `fd` derives from it
+# (`fwl_svclb_<id>`, 20-byte slots), and the flow maps `fwl_svc6_fwd` /
+# `fwl_svc6_rev`. They are compiled in only when a zone names
+# `services6`, so an IPv4-only bundle is the bytes it always was --
+# conntrack6 was added the same way. The IPv4 helpers (the hash mixer,
+# the tally, the hairpin hand-back, the checksum folder) are shared:
+# `services6` needs `services` in this version.
+#
+# What differs from IPv4, and why:
+#
+#   * the parse takes an untagged IPv6 frame whose next header is TCP or
+#     UDP. A fragment, or any extension header, has another next header
+#     and is left alone, as an IPv4 fragment is;
+#   * there is no IP header checksum, and an address is four words: the
+#     L4 checksum is fixed with one `bpf_csum_diff` over the 16 bytes
+#     and `bpf_l4_csum_replace(.., 0, diff, BPF_F_PSEUDO_HDR)`, the
+#     pattern that is right for CHECKSUM_PARTIAL (a pod's packets);
+#   * the hash feeds each address as its four words (service_lb.py);
+#   * a frontend with no backend answers ICMPv6 destination unreachable,
+#     port unreachable (type 1, code 4) from the frontend, carrying the
+#     refused packet's IPv6 header and first 8 transport bytes, which a
+#     TCP or connected UDP socket reads as ECONNREFUSED.
+SVC6_FWD_MAP = "fwl_svc6_fwd"
+SVC6_REV_MAP = "fwl_svc6_rev"
+# Inside the IPv6 translation of a `snat_remote` zone (the uplink, a
+# NodePort): there is no IPv6 source NAT yet, so a flow can be given
+# only a backend on this node -- a pod, or the node itself -- which sees
+# the client's own address and replies through this node. A backend on
+# another node would answer the client directly, from an address the
+# client never spoke to, so the packet is dropped instead, counted as
+# having no backend. f-agent writes an IPv6 NodePort's frontend with
+# this node's backends only, so this is the guard, not the policy.
+SVC6_REMOTE_GUARD = """\
+  {{
+    struct fwl_ep_key6 k6 = {{}};
+    __builtin_memcpy(k6.addr, be.ip, 16);
+    if (!bpf_map_lookup_elem(&fwl_ep_addr6, &k6)) {{
+      fwl_svc_stat(FWL_SVC_STAT_NO_BACKEND);
+      return XDP_DROP;
+    }}
+  }}
+"""
+
+_SVC6_DECL_TEMPLATE = """\
+// Services over IPv6. `include/f/services.h` holds the same layouts.
+#define FWL_SVC6_SLOTS {slots}u
+
+struct fwl_svc6_key {{
+  __be32 vip[4];
+  __be16 port;
+  __u8 proto;
+  __u8 pad;
+}};
+
+struct fwl_be6_key {{
+  __u32 number;
+  __be32 ip[4];
+  __be16 port;
+  __u16 pad;
+}};
+
+struct fwl_be6 {{
+  __be32 ip[4];
+  __be16 port;
+  __u16 pad;
+}};
+
+struct fwl_svc6_lb {{
+  __u32 count;
+  __u32 pad;
+  struct fwl_be6 slot[{slots}];
+}};
+
+struct fwl_svc6_flow {{
+  __be32 saddr[4];
+  __be32 daddr[4];
+  __be16 sport;
+  __be16 dport;
+  __u8 proto;
+  __u8 pad[3];
+}};
+
+struct fwl_svc6_fwd_val {{
+  __be32 ip[4];
+  __be16 port;
+  __u16 pad;
+  __u32 number;
+}};
+
+struct fwl_svc6_rev_val {{
+  __be32 addr[4];
+  __be16 port;
+  __u8 flags;
+  __u8 pad;
+}};
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __type(key, struct fwl_svc6_key);
+  __type(value, __u32);
+  __uint(max_entries, {svc_max});
+}} {svc_map} SEC(".maps");
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __type(key, struct fwl_be6_key);
+  __type(value, __u8);
+  __uint(max_entries, {be_max});
+}} {be_map} SEC(".maps");
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __type(key, __u32);
+  __type(value, struct fwl_svc6_lb);
+  __uint(max_entries, {svc_max});
+}} {lb_map} SEC(".maps");
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __type(key, struct fwl_svc6_flow);
+  __type(value, struct fwl_svc6_fwd_val);
+  __uint(max_entries, {flow_max});
+}} {fwd_map} SEC(".maps");
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __type(key, struct fwl_svc6_flow);
+  __type(value, struct fwl_svc6_rev_val);
+  __uint(max_entries, {flow_max});
+}} {rev_map} SEC(".maps");
+"""
+
+# The IPv6 selection, shared by the per-packet translation and the
+# socket programs as the IPv4 one is. Uses `fwl_svc_mix` from
+# `_SVC_SELECT_TEMPLATE`, which every object with IPv6 Services also
+# has.
+_SVC6_SELECT_TEMPLATE = """\
+static __always_inline int fwl_svc6_eq(const __be32 *a, const __be32 *b) {{
+  return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
+}}
+
+static __always_inline void fwl_svc6_cpy(__be32 *to, const __be32 *from) {{
+  to[0] = from[0];
+  to[1] = from[1];
+  to[2] = from[2];
+  to[3] = from[3];
+}}
+
+// fwl/fwl/service_lb.py flow_hash6: each address as its four words.
+static __always_inline __u32 fwl_svc6_flow_hash(
+    const struct fwl_svc6_flow *f, int affinity) {{
+  __u32 h = 0x9E3779B9u;
+  h = fwl_svc_mix(h ^ bpf_ntohl(f->saddr[0]));
+  h = fwl_svc_mix(h ^ bpf_ntohl(f->saddr[1]));
+  h = fwl_svc_mix(h ^ bpf_ntohl(f->saddr[2]));
+  h = fwl_svc_mix(h ^ bpf_ntohl(f->saddr[3]));
+  h = fwl_svc_mix(h ^ bpf_ntohl(f->daddr[0]));
+  h = fwl_svc_mix(h ^ bpf_ntohl(f->daddr[1]));
+  h = fwl_svc_mix(h ^ bpf_ntohl(f->daddr[2]));
+  h = fwl_svc_mix(h ^ bpf_ntohl(f->daddr[3]));
+  __u32 sport = affinity ? 0 : bpf_ntohs(f->sport);
+  h = fwl_svc_mix(h ^ ((sport << 16) | bpf_ntohs(f->dport)));
+  return fwl_svc_mix(h ^ f->proto);
+}}
+
+static __always_inline int fwl_svc6_alive(__u32 number, const __be32 *ip,
+                                          __be16 port) {{
+  struct fwl_be6_key bk = {{}};
+  bk.number = number;
+  fwl_svc6_cpy(bk.ip, ip);
+  bk.port = port;
+  return bpf_map_lookup_elem(&{be_map}, &bk) != 0;
+}}
+
+static __always_inline int fwl_svc6_select(const struct fwl_svc6_flow *f,
+                                           __u32 number, int affinity,
+                                           struct fwl_be6 *out) {{
+  struct fwl_svc6_lb *lb = bpf_map_lookup_elem(&{lb_map}, &number);
+  if (!lb || lb->count == 0) return -1;
+  __u32 idx = fwl_svc6_flow_hash(f, affinity) % FWL_SVC6_SLOTS;
+  asm volatile("" : "+r"(idx));
+  if (idx >= FWL_SVC6_SLOTS) return -1;
+  *out = lb->slot[idx];
+  return (out->ip[0] | out->ip[1] | out->ip[2] | out->ip[3]) ? 0 : -1;
+}}
+"""
+
+_SVC6_HELPERS_TEMPLATE = _SVC6_SELECT_TEMPLATE + """
+// Untagged IPv6, next header TCP or UDP (so no extension header and no
+// fragment): the one shape an IPv6 frontend is translated in.
+static __always_inline __u8 fwl_svc6_parse(struct __sk_buff *ctx,
+                                           struct fwl_svc6_flow *f) {{
+  void *data = (void *)(long)ctx->data;
+  void *data_end = (void *)(long)ctx->data_end;
+  struct ethhdr *eth = data;
+  if ((void *)(eth + 1) > data_end) return 0;
+  if (eth->h_proto != bpf_htons(ETH_P_IPV6)) return 0;
+  struct ipv6hdr *ip6 = (void *)(eth + 1);
+  if ((void *)(ip6 + 1) > data_end) return 0;
+  if (ip6->nexthdr != IPPROTO_TCP && ip6->nexthdr != IPPROTO_UDP)
+    return 0;
+  __be16 *ports = (void *)(ip6 + 1);
+  if ((void *)(ports + 2) > data_end) return 0;
+  __builtin_memcpy(f->saddr, &ip6->saddr, 16);
+  __builtin_memcpy(f->daddr, &ip6->daddr, 16);
+  f->sport = ports[0];
+  f->dport = ports[1];
+  f->proto = ip6->nexthdr;
+  return ip6->nexthdr;
+}}
+
+#define FWL_SVC6_IP_OFF 14
+#define FWL_SVC6_SADDR  (FWL_SVC6_IP_OFF + 8)
+#define FWL_SVC6_DADDR  (FWL_SVC6_IP_OFF + 24)
+#define FWL_SVC6_SPORT  (FWL_SVC6_IP_OFF + 40)
+#define FWL_SVC6_DPORT  (FWL_SVC6_IP_OFF + 42)
+
+// Rewrite one IPv6 address and its port, fixing the L4 checksum (the
+// address through the pseudo-header, by its difference; the port
+// plainly). There is no IP header checksum. Invalidates every packet
+// pointer. 0, or -1 on a helper failure.
+static __always_inline int fwl_svc6_rewrite(
+    struct __sk_buff *ctx, __u8 proto, __u32 addr_off, const __be32 *from_a,
+    const __be32 *to_a, __u32 port_off, __be16 from_p, __be16 to_p) {{
+  __u32 csum_off = FWL_SVC6_IP_OFF + 40 + (proto == IPPROTO_TCP ? 16 : 6);
+  __u64 mangled = proto == IPPROTO_UDP ? BPF_F_MARK_MANGLED_0 : 0;
+  if (!fwl_svc6_eq(from_a, to_a)) {{
+    __be32 from[4], to[4];
+    fwl_svc6_cpy(from, from_a);
+    fwl_svc6_cpy(to, to_a);
+    __s64 diff = bpf_csum_diff(from, 16, to, 16, 0);
+    if (diff < 0) return -1;
+    if (bpf_l4_csum_replace(ctx, csum_off, 0, (__u32)diff,
+                            mangled | BPF_F_PSEUDO_HDR))
+      return -1;
+    if (bpf_skb_store_bytes(ctx, addr_off, to, 16, 0)) return -1;
+  }}
+  if (from_p != to_p) {{
+    if (bpf_l4_csum_replace(ctx, csum_off, from_p, to_p,
+                            mangled | sizeof(to_p)))
+      return -1;
+    if (bpf_skb_store_bytes(ctx, port_off, &to_p, sizeof(to_p), 0))
+      return -1;
+  }}
+  return 0;
+}}
+
+// A frontend with no backend: ICMPv6 destination unreachable, port
+// unreachable (type 1, code 4) from the frontend, carrying the refused
+// packet's IPv6 header and first 8 transport bytes, handed back into
+// the pod as a hairpin is. 14 + 40 + 8 + 48 bytes.
+#define FWL_SVC6_REJECT_LEN (FWL_SVC6_IP_OFF + 40 + 8 + 48)
+static __always_inline int fwl_svc6_reject(struct __sk_buff *ctx,
+                                           const struct fwl_svc6_flow *f) {{
+  // 40 bytes of IPv6 header, 8 of ICMPv6, 48 of the packet refused.
+  __u8 buf[96] = {{}};
+  if (bpf_skb_load_bytes(ctx, FWL_SVC6_IP_OFF, buf + 48, 48))
+    return XDP_DROP;
+  __u8 macs[12];
+  if (bpf_skb_load_bytes(ctx, 0, macs, sizeof(macs))) return XDP_DROP;
+  if (bpf_skb_change_tail(ctx, FWL_SVC6_REJECT_LEN, 0)) return XDP_DROP;
+  struct ipv6hdr *ip6 = (struct ipv6hdr *)buf;
+  buf[0] = 0x60;
+  ip6->payload_len = bpf_htons(8 + 48);
+  ip6->nexthdr = IPPROTO_ICMPV6;
+  ip6->hop_limit = 64;
+  __builtin_memcpy(&ip6->saddr, f->daddr, 16);
+  __builtin_memcpy(&ip6->daddr, f->saddr, 16);
+  // Destination unreachable (1), port unreachable (4).
+  buf[40] = 1;
+  buf[41] = 4;
+  // The checksum covers the pseudo-header -- both addresses, the
+  // upper-layer length and the next header -- and the message.
+  __be32 tail[2] = {{bpf_htonl(8 + 48), bpf_htonl(IPPROTO_ICMPV6)}};
+  __s64 s = bpf_csum_diff(0, 0, (__be32 *)(buf + 8), 32, 0);
+  if (s < 0) return XDP_DROP;
+  s = bpf_csum_diff(0, 0, tail, sizeof(tail), (__u32)s);
+  if (s < 0) return XDP_DROP;
+  s = bpf_csum_diff(0, 0, (__be32 *)(buf + 40), 56, (__u32)s);
+  if (s < 0) return XDP_DROP;
+  __u32 c = (__u32)s;
+  c = (c & 0xFFFF) + (c >> 16);
+  c = (c & 0xFFFF) + (c >> 16);
+  __u16 icsum = (__u16)~c;
+  __builtin_memcpy(buf + 42, &icsum, sizeof(icsum));
+  if (bpf_skb_store_bytes(ctx, FWL_SVC6_IP_OFF, buf, sizeof(buf), 0))
+    return XDP_DROP;
+  __u8 swapped[12];
+  __builtin_memcpy(swapped, macs + 6, 6);
+  __builtin_memcpy(swapped + 6, macs, 6);
+  if (bpf_skb_store_bytes(ctx, 0, swapped, sizeof(swapped), 0))
+    return XDP_DROP;
+  return bpf_redirect_peer(ctx->ifindex, 0);
+}}
+"""
+
+_SVC6_XLATE_TEMPLATE = """\
+// @tc_ingress: translate a packet to an IPv6 Service frontend, before
+// the policy reads it. FWL_CONTINUE to go on to the rules (translated
+// or not); a verdict otherwise.
+static __always_inline int fwl_svc6_xlate(struct __sk_buff *ctx) {{
+  struct fwl_svc6_flow f = {{}};
+  __u8 proto = fwl_svc6_parse(ctx, &f);
+  if (!proto) return FWL_CONTINUE;
+
+  // The reply of a pod that reached itself through its Service.
+  struct fwl_svc6_rev_val *hr = bpf_map_lookup_elem(&{rev_map}, &f);
+  if (hr && (hr->flags & FWL_SVC_REV_HAIRPIN)) {{
+    __be32 vip[4];
+    fwl_svc6_cpy(vip, hr->addr);
+    __be16 vport = hr->port;
+    if (fwl_svc6_rewrite(ctx, proto, FWL_SVC6_SADDR, f.saddr, vip,
+                         FWL_SVC6_SPORT, f.sport, vport) ||
+        fwl_svc6_rewrite(ctx, proto, FWL_SVC6_DADDR, f.daddr, f.saddr,
+                         FWL_SVC6_DPORT, f.dport, f.dport)) {{
+      fwl_svc_stat(FWL_SVC_STAT_ERROR);
+      return XDP_DROP;
+    }}
+    return fwl_svc_hairpin(ctx);
+  }}
+
+  struct fwl_svc6_key k = {{}};
+  fwl_svc6_cpy(k.vip, f.daddr);
+  k.port = f.dport;
+  k.proto = proto;
+  __u32 *sv = bpf_map_lookup_elem(&{svc_map}, &k);
+  if (!sv) return FWL_CONTINUE;
+  __u32 number = *sv & FWL_SVC_NUMBER_MASK;
+  int affinity = (*sv & FWL_SVC_AFFINITY) != 0;
+
+  // The backend this flow already has, if it is still a backend.
+  struct fwl_be6 be = {{}};
+  int fresh = 1;
+  struct fwl_svc6_fwd_val *fw = bpf_map_lookup_elem(&{fwd_map}, &f);
+  if (fw && fw->number == number &&
+      fwl_svc6_alive(number, fw->ip, fw->port)) {{
+    fwl_svc6_cpy(be.ip, fw->ip);
+    be.port = fw->port;
+    fresh = 0;
+  }}
+  if (fresh) {{
+    if (fwl_svc6_select(&f, number, affinity, &be)) {{
+      fwl_svc_stat(FWL_SVC_STAT_NO_BACKEND);
+      return {no_backend};
+    }}
+    struct fwl_svc6_fwd_val nv = {{}};
+    fwl_svc6_cpy(nv.ip, be.ip);
+    nv.port = be.port;
+    nv.number = number;
+    bpf_map_update_elem(&{fwd_map}, &f, &nv, BPF_ANY);
+    fwl_svc_stat(FWL_SVC_STAT_SELECTED);
+  }}
+{remote_guard}
+  // The reply's tuple, and the frontend it is translated back to.
+  int hairpin = fwl_svc6_eq(be.ip, f.saddr);
+  struct fwl_svc6_flow rk = {{}};
+  fwl_svc6_cpy(rk.saddr, be.ip);
+  fwl_svc6_cpy(rk.daddr, hairpin ? f.daddr : f.saddr);
+  rk.sport = be.port;
+  rk.dport = f.sport;
+  rk.proto = proto;
+  struct fwl_svc6_rev_val want = {{}};
+  fwl_svc6_cpy(want.addr, f.daddr);
+  want.port = f.dport;
+  want.flags = hairpin ? FWL_SVC_REV_HAIRPIN : 0;
+  struct fwl_svc6_rev_val *have = bpf_map_lookup_elem(&{rev_map}, &rk);
+  if (!have || !fwl_svc6_eq(have->addr, want.addr) ||
+      have->port != want.port || have->flags != want.flags)
+    bpf_map_update_elem(&{rev_map}, &rk, &want, BPF_ANY);
+
+  if (fwl_svc6_rewrite(ctx, proto, FWL_SVC6_DADDR, f.daddr, be.ip,
+                       FWL_SVC6_DPORT, f.dport, be.port)) {{
+    fwl_svc_stat(FWL_SVC_STAT_ERROR);
+    return XDP_DROP;
+  }}
+  fwl_svc_stat(FWL_SVC_STAT_TRANSLATED);
+  if (hairpin) {{
+    if (fwl_svc6_rewrite(ctx, proto, FWL_SVC6_SADDR, f.saddr, f.daddr,
+                         FWL_SVC6_SPORT, f.sport, f.sport)) {{
+      fwl_svc_stat(FWL_SVC_STAT_ERROR);
+      return XDP_DROP;
+    }}
+    return fwl_svc_hairpin(ctx);
+  }}
+  return FWL_CONTINUE;
+}}
+"""
+
+_SVC6_OUT_TEMPLATE = """\
+// @tc_egress: an IPv6 reply translated back to its frontend.
+static __always_inline int fwl_svc6_out(struct __sk_buff *ctx) {{
+  struct fwl_svc6_flow f = {{}};
+  __u8 proto = fwl_svc6_parse(ctx, &f);
+  if (!proto) return XDP_PASS;
+  struct fwl_svc6_rev_val *rv = bpf_map_lookup_elem(&{rev_map}, &f);
+  if (!rv || (rv->flags & FWL_SVC_REV_HAIRPIN)) return XDP_PASS;
+  __be32 addr[4];
+  fwl_svc6_cpy(addr, rv->addr);
+  __be16 port = rv->port;
+  if (fwl_svc6_rewrite(ctx, proto, FWL_SVC6_SADDR, f.saddr, addr,
+                       FWL_SVC6_SPORT, f.sport, port)) {{
+    fwl_svc_stat(FWL_SVC_STAT_ERROR);
+    return XDP_DROP;
+  }}
+  fwl_svc_stat(FWL_SVC_STAT_REVERSED);
+  return XDP_PASS;
+}}
+
+// Both families' reverse: every pass of a zone with IPv6 Services.
+static __always_inline int fwl_svc_out46(struct __sk_buff *ctx) {{
+  int r = fwl_svc_out(ctx);
+  if (r != XDP_PASS) return r;
+  return fwl_svc6_out(ctx);
+}}
+
+static __always_inline int fwl_svc_out46_r(struct __sk_buff *ctx, int r) {{
+  return r == XDP_PASS ? fwl_svc_out46(ctx) : r;
+}}
+"""
+
+SVC6_XLATE_CALL = (
+  "  {\n"
+  "    int _svc6 = fwl_svc6_xlate(ctx);\n"
+  "    if (_svc6 != FWL_CONTINUE) return _svc6;\n"
+  "  }\n"
+)
+
+
+def _svc6_format(e: ast.EndpointsDecl,
+                 decls: dict[str, ast.TableDecl]) -> dict:
+  """The substitutions of the IPv6 Services templates for zone `e`."""
+  svc_decl = decls[e.services6.resolved]
+  be_decl = decls[e.backends6.resolved]
+  names = MapNames()
+  return {
+    "slots": svc_decl.slots,
+    "svc_max": svc_decl.max_entries,
+    "be_max": be_decl.max_entries,
+    "flow_max": SVC_FLOW_MAX,
+    "svc_map": names.table(e.services6.table_id),
+    "be_map": names.table(e.backends6.table_id),
+    "lb_map": svc_lb_map(e.services6.table_id),
+    "fwd_map": SVC6_FWD_MAP,
+    "rev_map": SVC6_REV_MAP,
+    "remote_guard": SVC6_REMOTE_GUARD if e.snat_remote else "",
+    "no_backend": ("XDP_DROP" if e.snat_remote
+                   else "fwl_svc6_reject(ctx, &f)"),
+  }
+
+
+def _emit_services6(
+  e: ast.EndpointsDecl, decls: dict[str, ast.TableDecl], hook: str,
+  pinned: bool,
+) -> tuple[str, str]:
+  """(map declarations, helpers) of the IPv6 translation, for a tc
+  object of a zone with `services6`; appended after the IPv4 ones."""
+  fmt = _svc6_format(e, decls)
+  decl = _maybe_pin(_SVC6_DECL_TEMPLATE.format(**fmt), pinned)
+  helpers = _SVC6_HELPERS_TEMPLATE.format(**fmt)
+  if hook == ast.HOOK_TC_INGRESS:
+    helpers += _SVC6_XLATE_TEMPLATE.format(**fmt)
+  else:
+    helpers += _SVC6_OUT_TEMPLATE.format(**fmt)
+  return decl, helpers
+
+
+def _route_through_svc_out46(text: str) -> str:
+  """Every pass of a @tc_egress body, through both families' reverse."""
+  text = text.replace("return XDP_PASS;", "return fwl_svc_out46(ctx);")
+  return text.replace("return _r;", "return fwl_svc_out46_r(ctx, _r);")
+
+
 def service_stat_names(c_source: str) -> dict[int, str]:
   """Slot -> name for `fwl_svc_stats`, read off the emitted #defines."""
   return {
@@ -2232,6 +2752,8 @@ SOCK_CFG_MAP = "fwl_sock_cfg"
 SOCK_STATS_MAP = "fwl_sock_stats"
 SOCK_FWD_MAP = "fwl_sock_fwd"
 SOCK_REV_MAP = "fwl_sock_rev"
+SOCK6_FWD_MAP = "fwl_sock6_fwd"
+SOCK6_REV_MAP = "fwl_sock6_rev"
 # Attach type (as `fd` and the oracle name it) -> entry program.
 SOCK_PROGRAMS = {
   "connect4": "fwl_sock_conn4",
@@ -2452,6 +2974,213 @@ char _license[] SEC("license") = "GPL";
 """
 
 
+# The IPv6 socket programs: connect6 / sendmsg6 / recvmsg6 /
+# getpeername6, the IPv4 four over the zone's `services6` tables, with
+# the IPv6 selection and their own socket maps. Appended to the socket
+# object only when the zone names `services6`; the IPv4 helpers (the
+# tally, the namespace check, the protocol) are the object's already.
+SOCK6_PROGRAMS = {
+  "connect6": "fwl_sock_conn6",
+  "sendmsg6": "fwl_sock_send6",
+  "recvmsg6": "fwl_sock_recv6",
+  "getpeername6": "fwl_sock_peer6",
+}
+
+_SOCK6_DECL_TEMPLATE = """\
+// A socket and an IPv6 address it was translated from (fwl_sock6_fwd:
+// the frontend) or to (fwl_sock6_rev: the backend). 32 bytes, no
+// padding the compiler could leave unwritten.
+struct fwl_sock6_key {{
+  __u64 cookie;
+  __be32 addr[4];
+  __be16 port;
+  __u8 proto;
+  __u8 pad;
+  __u32 pad2;
+}};
+
+struct fwl_sock6_rev_val {{
+  __be32 vip[4];
+  __be16 port;
+  __u16 pad;
+}};
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __type(key, struct fwl_sock6_key);
+  __type(value, struct fwl_svc6_fwd_val);
+  __uint(max_entries, {flow_max});
+}} fwl_sock6_fwd SEC(".maps");
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __type(key, struct fwl_sock6_key);
+  __type(value, struct fwl_sock6_rev_val);
+  __uint(max_entries, {flow_max});
+}} fwl_sock6_rev SEC(".maps");
+"""
+
+_SOCK6_TEMPLATE = """\
+// The IPv6 flow as the socket knows it at the hook, as fwl_sock_flow.
+static __always_inline void fwl_sock6_flow(struct bpf_sock_addr *ctx,
+                                           const __be32 *src, __u64 cookie,
+                                           __u8 proto,
+                                           struct fwl_svc6_flow *f) {{
+  struct bpf_sock *sk = ctx->sk;
+  __u32 sport = 0;
+  fwl_svc6_cpy(f->saddr, src);
+  if (sk) {{
+    if (!(src[0] | src[1] | src[2] | src[3])) {{
+      f->saddr[0] = sk->src_ip6[0];
+      f->saddr[1] = sk->src_ip6[1];
+      f->saddr[2] = sk->src_ip6[2];
+      f->saddr[3] = sk->src_ip6[3];
+    }}
+    sport = sk->src_port;
+  }}
+  if (!sport)
+    sport = fwl_svc_mix((__u32)cookie ^ (__u32)(cookie >> 32)) & 0xFFFFu;
+  f->daddr[0] = ctx->user_ip6[0];
+  f->daddr[1] = ctx->user_ip6[1];
+  f->daddr[2] = ctx->user_ip6[2];
+  f->daddr[3] = ctx->user_ip6[3];
+  f->sport = bpf_htons((__u16)sport);
+  f->dport = (__be16)ctx->user_port;
+  f->proto = proto;
+}}
+
+// connect6 (`send` 0) or sendmsg6 (`send` 1) to an IPv6 frontend: the
+// address becomes one of its backends; 0 refuses the call (EPERM).
+static __always_inline int fwl_sock6_xlate(struct bpf_sock_addr *ctx,
+                                           const __be32 *src, int send) {{
+  __u8 proto = fwl_sock_proto(ctx);
+  if (!proto) return 1;
+  struct fwl_svc6_key k = {{}};
+  k.vip[0] = ctx->user_ip6[0];
+  k.vip[1] = ctx->user_ip6[1];
+  k.vip[2] = ctx->user_ip6[2];
+  k.vip[3] = ctx->user_ip6[3];
+  k.port = (__be16)ctx->user_port;
+  k.proto = proto;
+  __u32 *sv = bpf_map_lookup_elem(&{svc_map}, &k);
+  if (!sv) return 1;
+  if (!fwl_sock_in_host(ctx)) {{
+    fwl_sock_stat(FWL_SOCK_STAT_OTHER_NETNS);
+    return 1;
+  }}
+  __u32 number = *sv & FWL_SVC_NUMBER_MASK;
+  int affinity = (*sv & FWL_SVC_AFFINITY) != 0;
+  __u64 cookie = bpf_get_socket_cookie(ctx);
+
+  struct fwl_sock6_key fk = {{}};
+  fk.cookie = cookie;
+  fwl_svc6_cpy(fk.addr, k.vip);
+  fk.port = k.port;
+  fk.proto = proto;
+  struct fwl_be6 be = {{}};
+  struct fwl_svc6_fwd_val *fw = bpf_map_lookup_elem(&fwl_sock6_fwd, &fk);
+  if (fw && fw->number == number &&
+      fwl_svc6_alive(number, fw->ip, fw->port)) {{
+    fwl_svc6_cpy(be.ip, fw->ip);
+    be.port = fw->port;
+  }} else {{
+    struct fwl_svc6_flow f = {{}};
+    fwl_sock6_flow(ctx, src, cookie, proto, &f);
+    if (fwl_svc6_select(&f, number, affinity, &be)) {{
+      fwl_sock_stat(FWL_SOCK_STAT_NO_BACKEND);
+      return 0;
+    }}
+    struct fwl_svc6_fwd_val nv = {{}};
+    fwl_svc6_cpy(nv.ip, be.ip);
+    nv.port = be.port;
+    nv.number = number;
+    bpf_map_update_elem(&fwl_sock6_fwd, &fk, &nv, BPF_ANY);
+    fwl_sock_stat(FWL_SOCK_STAT_SELECTED);
+  }}
+
+  struct fwl_sock6_key rk = {{}};
+  rk.cookie = cookie;
+  fwl_svc6_cpy(rk.addr, be.ip);
+  rk.port = be.port;
+  rk.proto = proto;
+  struct fwl_sock6_rev_val want = {{}};
+  fwl_svc6_cpy(want.vip, k.vip);
+  want.port = k.port;
+  struct fwl_sock6_rev_val *have =
+      bpf_map_lookup_elem(&fwl_sock6_rev, &rk);
+  if (!have || !fwl_svc6_eq(have->vip, want.vip) ||
+      have->port != want.port)
+    bpf_map_update_elem(&fwl_sock6_rev, &rk, &want, BPF_ANY);
+
+  ctx->user_ip6[0] = be.ip[0];
+  ctx->user_ip6[1] = be.ip[1];
+  ctx->user_ip6[2] = be.ip[2];
+  ctx->user_ip6[3] = be.ip[3];
+  ctx->user_port = be.port;
+  fwl_sock_stat(send ? FWL_SOCK_STAT_SENDMSG : FWL_SOCK_STAT_CONNECT);
+  return 1;
+}}
+
+// recvmsg6 / getpeername6: an IPv6 backend this socket was translated
+// to reads as the frontend it asked for.
+static __always_inline void fwl_sock6_unxlate(struct bpf_sock_addr *ctx) {{
+  __u8 proto = fwl_sock_proto(ctx);
+  if (!proto) return;
+  struct fwl_sock6_key rk = {{}};
+  rk.cookie = bpf_get_socket_cookie(ctx);
+  rk.addr[0] = ctx->user_ip6[0];
+  rk.addr[1] = ctx->user_ip6[1];
+  rk.addr[2] = ctx->user_ip6[2];
+  rk.addr[3] = ctx->user_ip6[3];
+  rk.port = (__be16)ctx->user_port;
+  rk.proto = proto;
+  struct fwl_sock6_rev_val *rv = bpf_map_lookup_elem(&fwl_sock6_rev, &rk);
+  if (!rv) return;
+  ctx->user_ip6[0] = rv->vip[0];
+  ctx->user_ip6[1] = rv->vip[1];
+  ctx->user_ip6[2] = rv->vip[2];
+  ctx->user_ip6[3] = rv->vip[3];
+  ctx->user_port = rv->port;
+  fwl_sock_stat(FWL_SOCK_STAT_REVERSED);
+}}
+
+SEC("cgroup/connect6")
+int fwl_sock_conn6(struct bpf_sock_addr *ctx) {{
+  __be32 none[4] = {{}};
+  return fwl_sock6_xlate(ctx, none, 0);
+}}
+
+SEC("cgroup/sendmsg6")
+int fwl_sock_send6(struct bpf_sock_addr *ctx) {{
+  __be32 src[4] = {{ctx->msg_src_ip6[0], ctx->msg_src_ip6[1],
+                   ctx->msg_src_ip6[2], ctx->msg_src_ip6[3]}};
+  return fwl_sock6_xlate(ctx, src, 1);
+}}
+
+SEC("cgroup/recvmsg6")
+int fwl_sock_recv6(struct bpf_sock_addr *ctx) {{
+  fwl_sock6_unxlate(ctx);
+  return 1;
+}}
+
+SEC("cgroup/getpeername6")
+int fwl_sock_peer6(struct bpf_sock_addr *ctx) {{
+  fwl_sock6_unxlate(ctx);
+  return 1;
+}}
+"""
+
+
+def sock_programs(program: ast.Program) -> dict[str, str]:
+  """Attach type -> entry program of the bundle's socket object: the
+  IPv4 four, and the IPv6 four when the zone names `services6`."""
+  out = dict(SOCK_PROGRAMS)
+  e = analyzer.socket_zone(program)
+  if e is not None and e.services6 is not None:
+    out.update(SOCK6_PROGRAMS)
+  return out
+
+
 def sock_stat_names(c_source: str) -> dict[int, str]:
   """Slot -> name for `fwl_sock_stats`, read off the emitted #defines."""
   return {
@@ -2485,6 +3214,17 @@ def emit_socket_object(program: ast.Program,
     f"{_SVC_SELECT_TEMPLATE.format(**fmt)}\n"
     f"{_SOCK_TEMPLATE.format(**fmt)}"
   )
+  if e.services6 is not None:
+    # IPv6: its own frontend, backend and selection maps (pinned by the
+    # tc objects' names), its own socket maps and four more programs.
+    fmt6 = _svc6_format(e, table_decls_by_name(program))
+    src += (
+      f"\n// IPv6 Services, as the zone '{e.name}' translates them.\n"
+      f"{_maybe_pin(_SVC6_DECL_TEMPLATE.format(**fmt6), pinned)}\n"
+      f"{_maybe_pin(_SOCK6_DECL_TEMPLATE.format(**fmt6), pinned)}\n"
+      f"{_SVC6_SELECT_TEMPLATE.format(**fmt6)}\n"
+      f"{_SOCK6_TEMPLATE.format(**fmt6)}"
+    )
   _check_map_scopes(src, MapNames(zone="fwl_sock" if pinned else None))
   return src
 
@@ -7556,23 +8296,36 @@ def _emit_zone_source(
     tc_pull += _MASQ_IN_CALL
   if tun_zone is not None and zp.hook.kind == ast.HOOK_TC_INGRESS:
     tc_pull += _TUN_IN_CALL
+  svc6 = svc_zone is not None and svc_zone.services6 is not None
   if svc_zone is not None:
     svc_decl, svc_helpers = _emit_services(
       svc_zone, tables or {}, zp.hook.kind, pinned_shared)
     route_helpers += svc_helpers
     if zp.hook.kind == ast.HOOK_TC_INGRESS:
       tc_pull += SVC_XLATE_CALL
+    # IPv6 Services: their own maps and translation, after IPv4's (whose
+    # helpers they use), only when the zone names `services6`.
+    if svc6:
+      decl6, helpers6 = _emit_services6(
+        svc_zone, tables or {}, zp.hook.kind, pinned_shared)
+      svc_decl += decl6
+      route_helpers += helpers6
+      if zp.hook.kind == ast.HOOK_TC_INGRESS:
+        tc_pull += SVC6_XLATE_CALL
   route_helpers += masq_helpers
   route_helpers += tun_helpers
   svc_egress = (svc_zone is not None
                 and zp.hook.kind == ast.HOOK_TC_EGRESS)
   # Where every pass of the body goes: the Services reverse, then the
   # masquerade (@tc_egress); the send to a remote backend (@tc_ingress).
-  route_out = _route_through_svc_out if svc_egress else None
+  route_out = None
+  if svc_egress:
+    route_out = _route_through_svc_out46 if svc6 else _route_through_svc_out
+  svc_out_fn = "fwl_svc_out46" if svc6 else "fwl_svc_out"
   if masq_zone is not None:
     if zp.hook.kind == ast.HOOK_TC_EGRESS and masq_zone.masquerade:
       route_helpers += _ZONE_OUT_TEMPLATE.format(
-        svc="  int r = fwl_svc_out(ctx);\n"
+        svc=f"  int r = {svc_out_fn}(ctx);\n"
             "  if (r != XDP_PASS) return r;\n" if svc_egress else "")
       route_out = _route_through_zone_out
     elif (zp.hook.kind == ast.HOOK_TC_INGRESS

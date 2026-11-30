@@ -61,9 +61,13 @@ CGROUP_PREFIX = "fwl-sock-oracle."
 # <linux/bpf.h> enum bpf_attach_type.
 ATTACH_TYPES = {
   "connect4": 10,
+  "connect6": 11,
   "sendmsg4": 14,
+  "sendmsg6": 15,
   "recvmsg4": 19,
+  "recvmsg6": 20,
   "getpeername4": 29,
+  "getpeername6": 30,
 }
 _BPF_F_ALLOW_MULTI = 1 << 1
 # <asm-generic/socket.h>
@@ -111,6 +115,11 @@ def run(c_source: str, map_init: dict[str, dict[bytes, bytes]],
       "backends": backends,
       "addresses": addresses,
       "stat_names": emitter.sock_stat_names(c_source),
+      # The IPv6 programs too, when the object has them.
+      "programs": {
+        **emitter.SOCK_PROGRAMS,
+        **(emitter.SOCK6_PROGRAMS if "fwl_sock_conn6" in c_source
+           else {})},
     }
     env = dict(os.environ)
     env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent)
@@ -138,8 +147,18 @@ def _sh(*args: str) -> None:
 
 
 def _split(text: str) -> tuple[str, int]:
+  """`a:p` or `[a6]:p` -> (address, port)."""
   host, port = text.rsplit(":", 1)
-  return host, int(port)
+  return host.strip("[]"), int(port)
+
+
+def _family(host: str) -> int:
+  return socket.AF_INET6 if ":" in host else socket.AF_INET
+
+
+def _text(host: str, port: int) -> str:
+  """The `.sock` spelling: brackets around an IPv6 address."""
+  return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
 
 class _Servers:
@@ -150,14 +169,15 @@ class _Servers:
     self.socks = []
     for text in backends:
       host, port = _split(text)
-      name = f"{host}:{port}".encode()
-      t = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+      name = _text(str(ipaddress.ip_address(host)), port).encode()
+      fam = _family(host)
+      t = socket.socket(fam, socket.SOCK_STREAM)
       t.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
       t.bind((host, port))
       t.listen(64)
       t.setblocking(False)
       self.sel.register(t, selectors.EVENT_READ, ("tcp", name))
-      u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+      u = socket.socket(fam, socket.SOCK_DGRAM)
       u.bind((host, port))
       u.setblocking(False)
       self.sel.register(u, selectors.EVENT_READ, ("udp", name))
@@ -286,8 +306,11 @@ def _child(request: dict[str, Any]) -> dict[str, Any]:
   addrs = set(request["addresses"])
   addrs |= {_split(b)[0] for b in request["backends"]}
   for a in sorted(addrs):
-    ipaddress.IPv4Address(a)
-    _sh("ip", "addr", "add", f"{a}/32", "dev", "lo")
+    if ipaddress.ip_address(a).version == 6:
+      # No duplicate-address detection: the address is usable at once.
+      _sh("ip", "-6", "addr", "add", f"{a}/128", "dev", "lo", "nodad")
+    else:
+      _sh("ip", "addr", "add", f"{a}/32", "dev", "lo")
   servers = _Servers(request["backends"])
   libbpf = bpf_runner._open_libbpf()
   _bind_attach(libbpf)
@@ -315,7 +338,7 @@ def _child(request: dict[str, Any]) -> dict[str, Any]:
       libbpf, obj, emitter.SOCK_STATS_MAP.encode())
     cgroup = _make_cgroup()
     cg_fd = os.open(cgroup, os.O_RDONLY | os.O_DIRECTORY)
-    for hook, prog_name in emitter.SOCK_PROGRAMS.items():
+    for hook, prog_name in request["programs"].items():
       prog = libbpf.bpf_object__find_program_by_name(
         obj, prog_name.encode())
       if not prog:
@@ -359,8 +382,9 @@ def _child(request: dict[str, Any]) -> dict[str, Any]:
 
 
 def _name(s: socket.socket) -> list:
-  host, port = s.getsockname()
-  return [int(ipaddress.IPv4Address(host)), port]
+  """The bound address (an int, of either family) and port."""
+  host, port = s.getsockname()[:2]
+  return [int(ipaddress.ip_address(host)), port]
 
 
 def _worker_op(op: dict, socks: dict[str, socket.socket]) -> dict:
@@ -373,7 +397,7 @@ def _worker_op(op: dict, socks: dict[str, socket.socket]) -> dict:
   name = op.get("socket")
   s = socks.get(name) if name else None
   if s is None:
-    s = socket.socket(socket.AF_INET,
+    s = socket.socket(_family(_split(op["dst"])[0]),
                       socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.settimeout(_TIMEOUT_S)
@@ -398,7 +422,8 @@ def _worker_op(op: dict, socks: dict[str, socket.socket]) -> dict:
       s.sendto(b"?", dst)
       data, peer = s.recvfrom(64)
     report.update(verdict="translated", backend=data.decode(),
-                  seen=f"{peer[0]}:{peer[1]}")
+                  seen=_text(str(ipaddress.ip_address(peer[0])),
+                             peer[1]))
   except PermissionError as exc:
     report.update(verdict="refused", errno=exc.errno)
   except OSError as exc:

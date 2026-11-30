@@ -1,0 +1,14 @@
+name: "services6 must name a service6 table"
+source_fw: |
+  table services { kind = service max = 64 backends = svc_backends source = "/s.txt" writable = true }
+  table svc_backends { kind = backend max = 64 source = "/b.txt" writable = true }
+  endpoints pods { services = services services6 = services }
+  @tc_ingress(pods)
+  allow
+
+test_packet:
+  builder: tcp6(src_ip="fd00:244::10", dst_port=80)
+
+expected:
+  compiles: false
+  compile_error_pattern: "kind = service6"

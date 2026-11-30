@@ -1,0 +1,63 @@
+name: "adding an IPv6 backend moves no established flow, and a new flow may land on it"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table services6 {
+    kind = service6
+    max = 64
+    backends = svc_backends6
+    source = "/var/lib/f/tables/services6.txt"
+    writable = true
+  }
+  table svc_backends6 {
+    kind = backend6
+    max = 256
+    source = "/var/lib/f/tables/svc_backends6.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services services6 = services6 }
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:244::10"]
+table_data:
+  services6: ["[fd00:96::10]:80/tcp=7"]
+  svc_backends6: ["7/[fd00:244::20]:8080", "7/[fd00:244::21]:8080", "7/[fd00:244::22]:8080"]
+
+sequence:
+  - name: "port 40008 is on fd00:244::20"
+    builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:96::10", src_port=40008, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip6: "fd00:244::20"
+  - name: "fd00:244::23 arrives and wins port 40008's slot; the flow stays"
+    table_add:
+      svc_backends6: ["7/[fd00:244::23]:8080"]
+    builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:96::10", src_port=40008, dst_port=80, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip6: "fd00:244::20"
+      service_stats: {translated: 1}
+  - name: "a new flow on that slot goes to the newcomer"
+    builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:96::10", src_port=40009, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip6: "fd00:244::23"
+      service_stats: {translated: 1, selected: 1}
