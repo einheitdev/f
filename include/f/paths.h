@@ -29,14 +29,15 @@ inline constexpr const char* kConfigDir = "/etc/f";
 inline constexpr const char* kStateDir = "/var/lib/f";
 inline constexpr const char* kRuntimeDir = "/run/f";
 inline constexpr const char* kBundleDir = "/var/lib/f/compiled";
-/// Read, never written, and only when kBundleDir has no `current`.
-/// Remove after the release that follows 0.5.0, the first that moved it.
+/// Never read or written since 0.7.0. Only looked at to explain why a
+/// box upgraded from 0.5.x has no bundle.
 inline constexpr const char* kLegacyBundleDir = "/usr/share/f/compiled";
 
 /// Which bundle root a process should use, and why.
 struct BundleDirChoice {
   std::string dir;
-  /// Non-empty when the legacy path was chosen: the sentence to log.
+  /// Non-empty when bundles were found only at the legacy path: the
+  /// sentence to log. `dir` is still the new location.
   std::string warning;
 };
 
@@ -52,10 +53,11 @@ inline auto HasCurrent(const std::string& dir) -> bool {
 /// Pick the bundle root.
 ///
 /// An explicit choice (a flag, a config key) always wins, even when
-/// nothing is there: whoever named a directory meant it, and quietly
-/// reading another one would be a box running a policy from somewhere
-/// nobody asked for. With no explicit choice, the default is used
-/// unless it has no `current` and the legacy path does.
+/// nothing is there: whoever named a directory meant it. With no
+/// explicit choice it is kBundleDir. The old path is never used -- 0.6.0
+/// was the last release that read it -- but a box whose only bundles
+/// are still there is told exactly how to move them, since fd will now
+/// refuse to start for want of a `current`.
 ///
 /// @param explicit_dir  the directory named by the operator, or empty
 /// @param has_current   injectable for tests; HasCurrent by default
@@ -65,12 +67,12 @@ inline auto ChooseBundleDir(
         HasCurrent) -> BundleDirChoice {
   if (!explicit_dir.empty()) return {explicit_dir, ""};
   if (!has_current(kBundleDir) && has_current(kLegacyBundleDir)) {
-    return {kLegacyBundleDir,
-            std::string("bundles are still under ") + kLegacyBundleDir +
-                ", which this release reads but will not write. Move "
-                "them: mv " + kLegacyBundleDir + "/* " + kBundleDir +
-                "/ and set watch.compiled_dir in /etc/f/fd.yaml to " +
-                kBundleDir + ". The next release does not look there."};
+    return {kBundleDir,
+            std::string("bundles are only under ") + kLegacyBundleDir +
+                ", which this release no longer reads (0.6.0 was the "
+                "last). Move them: mv " + kLegacyBundleDir + "/* " +
+                kBundleDir + "/ and remove watch.compiled_dir from "
+                "/etc/f/fd.yaml if it names the old path."};
   }
   return {kBundleDir, ""};
 }

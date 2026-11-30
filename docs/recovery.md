@@ -267,7 +267,7 @@ $ einheit-f show storage
 reload; `f-sysconf prune` does it now.
 ```
 
-**Compiled bundles.** Every reload writes a new timestamped directory under `/var/lib/f/compiled/` and repoints `current`. `fd` prunes after each successful reload — after the symlink moves, so the running policy is already `current` and therefore never a candidate. Tidying up must not be able to cause an outage. By hand: `f-sysconf prune --dry-run`, then `f-sysconf prune`. Until 2026-11-29 bundles lived under `/usr/share/f/compiled/`; a box that still has them there and nothing under `/var/lib/f/compiled/current` boots from the old path for one release and logs `bundles are still under /usr/share/f/compiled` with the two commands that move them.
+**Compiled bundles.** Every reload writes a new timestamped directory under `/var/lib/f/compiled/` and repoints `current`. `fd` prunes after each successful reload — after the symlink moves, so the running policy is already `current` and therefore never a candidate. Tidying up must not be able to cause an outage. By hand: `f-sysconf prune --dry-run`, then `f-sysconf prune`. Until 2026-11-29 bundles lived under `/usr/share/f/compiled/`. Since 0.7.0 `fd` no longer reads that path: a box whose only bundles are still there refuses to start and logs `bundles are only under /usr/share/f/compiled` with the commands that move them.
 
 **Dropped logs.** This is the row to read. journald's default answer to a high event rate is to discard silently, and a broadcast storm is exactly a high event rate — so the default trades away the minute most worth having. `apply system` writes `/etc/systemd/journald.conf.d/10-f.conf` with `RateLimitBurst=0`, which disables the limiter and leaves the disk cap as the only bound.
 

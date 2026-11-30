@@ -326,8 +326,8 @@ $ sudo apt install $(grep -v '^#' ci/build-deps.txt) dpkg-dev file
 $ cmake --preset release
 $ cmake --build --preset release
 $ cpack --config build-release/CPackConfig.cmake -B build-release/pkg
-CPack: - package: /…/f/build-release/pkg/f-firewall_0.6.0-1_amd64.deb generated.
-CPack: - package: /…/f/build-release/pkg/f-firewall-0.6.0-Linux.tar.gz generated.
+CPack: - package: /…/f/build-release/pkg/f-firewall_0.7.0-1_amd64.deb generated.
+CPack: - package: /…/f/build-release/pkg/f-firewall-0.7.0-Linux.tar.gz generated.
 ```
 
 `cmake --preset release` fetches `einheit-cli` and `einheit-ui` at the commits pinned in `cmake/frameworks.cmake`, and the other libraries at the tags in `cmake/deps.cmake`, so the machine needs to reach GitHub. It fetches no test framework: the release preset builds no tests.
@@ -337,7 +337,7 @@ CPack: - package: /…/f/build-release/pkg/f-firewall-0.6.0-Linux.tar.gz generat
 ### 2. Install it
 
 ```
-$ sudo apt install ./build-release/pkg/f-firewall_0.6.0-1_amd64.deb
+$ sudo apt install ./build-release/pkg/f-firewall_0.7.0-1_amd64.deb
 ```
 
 apt brings in what `f` needs and does not ship. The shared libraries were worked out from the binaries when the package was built; the rest is declared, because nothing can see it from a binary:
@@ -361,7 +361,7 @@ The package starts nothing. `fd` refuses to start without a compiled bundle, and
 | `/usr/share/f` | the `fd.yaml` template, `system.yaml.example`, the provisioning example, the manifest, firstboot |
 | `/usr/share/einheit-ui` | the dashboard's pages and assets |
 | `/etc/f` | configuration: `fd.yaml` (copied from the template if there is none), `system.yaml`, `rules.fw` |
-| `/var/lib/f` | state: compiled bundles under `compiled/`, revisions, leases. Bundles were under `/usr/share/f/compiled` before 0.2, and `fd` still boots from there for one release if it finds nothing here. |
+| `/var/lib/f` | state: compiled bundles under `compiled/`, revisions, leases. Bundles were under `/usr/share/f/compiled` before 0.6.0. 0.6.0 was the last release that still booted from there; from 0.7.0 `fd` only says how to move them. |
 
 A box that had an install from before 2026-11-29 has binaries in `/usr/local/bin`, which is ahead of `/usr/bin` on PATH. `f-install verify` lists each one as must-not-be-present; delete them.
 
