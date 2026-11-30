@@ -264,9 +264,9 @@ def scenario(run, results, docker):
   sticky = run.kj("get", "svc", "-n", "demo", "sticky")["spec"]["clusterIP"]
   aff = {c: answers(run, c, f"http://{sticky}/hostname", 10)
          for c in clients}
+  shown = {c: dict(a) for c, a in aff.items()}
   results["6. sessionAffinity ClientIP keeps a client on one backend"] = (
-    all(len(a) == 1 and None not in a for a in aff.values()),
-    f"{ {c: dict(a) for c, a in aff.items()} }")
+    all(len(a) == 1 and None not in a for a in aff.values()), f"{shown}")
 
   solo_pod = next(iter(base.pods(run, "demo", "app=solo")))
   solo_ip = run.kj("get", "svc", "-n", "demo", "solo")["spec"]["clusterIP"]
