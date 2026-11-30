@@ -29,6 +29,12 @@ connections for the old pod's grace period). A frontend with no
 backend at all keeps its entry: the datapath refuses its connections,
 as kube-proxy's REJECT does, rather than routing a ClusterIP nowhere.
 
+**internalTrafficPolicy: Local**: a ClusterIP is translated only to
+the endpoints on this node (each node's tables are its own, and every
+client of a ClusterIP -- a pod at its veth, the node at its sockets --
+is translated on its own node), terminating ones standing in as above
+when none is ready; with none at all it refuses.
+
 **NodePort** (`nodeports`): this node's InternalIPs at the Service's
 nodePort, translated on the node's own uplink. With
 `externalTrafficPolicy: Local`, to the backends ON THIS NODE, and the
@@ -117,6 +123,8 @@ def plan(cluster, numbers, node_name="", nodeports=False):
   live = set()
   me = cluster.nodes.get(node_name)
   for svc in sorted(cluster.services.values(), key=lambda s: s.key):
+    if not svc.proxied:
+      continue
     for port in svc.ports:
       if port.protocol not in ("TCP", "UDP"):
         warnings.append(f"service {svc.key} port {port.port}/"
@@ -124,7 +132,11 @@ def plan(cluster, numbers, node_name="", nodeports=False):
                         f"translated")
         continue
       proto = port.protocol.lower()
-      addrs = [(ip, port.port, None) for ip in svc.cluster_ips]
+      # internalTrafficPolicy `Local`: a ClusterIP reaches this node's
+      # endpoints only, and with none here it refuses, as kube-proxy
+      # does. The tables are per node, so the client is always here.
+      inside = node_name if svc.internal_local and node_name else None
+      addrs = [(ip, port.port, inside) for ip in svc.cluster_ips]
       if (nodeports and port.node_port and me is not None
           and svc.type in ("NodePort", "LoadBalancer")):
         # `Local`: this node's backends only. `Cluster`: all of them.

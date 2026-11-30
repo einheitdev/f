@@ -185,6 +185,12 @@ def _ipv4s(values):
       continue
   return tuple(keep)
 
+# Labels that take a Service away from the default proxy (kube-proxy's
+# own reading, pkg/proxy/servicechangetracker and the apiserver's
+# well-known labels).
+NOT_PROXIED = ("service.kubernetes.io/service-proxy-name",
+               "service.kubernetes.io/headless")
+
 @dataclasses.dataclass
 class Service:
   """A Service: its ClusterIPs (IPv4) and ports, which f translates."""
@@ -197,6 +203,14 @@ class Service:
   type: str = "ClusterIP"
   # externalTrafficPolicy: Local.
   local_only: bool = False
+  # internalTrafficPolicy: Local -- the ClusterIP reaches only the
+  # endpoints on the client's own node.
+  internal_local: bool = False
+  # False when the Service is labelled for another proxy
+  # (service.kubernetes.io/service-proxy-name) or as headless
+  # (service.kubernetes.io/headless): kube-proxy leaves those alone,
+  # and so does f.
+  proxied: bool = True
 
   @property
   def key(self):
@@ -220,7 +234,10 @@ class Service:
                cluster_ips=_ipv4s(ips), ports=ports,
                affinity=spec.get("sessionAffinity") == "ClientIP",
                type=spec.get("type") or "ClusterIP",
-               local_only=spec.get("externalTrafficPolicy") == "Local")
+               local_only=spec.get("externalTrafficPolicy") == "Local",
+               internal_local=spec.get("internalTrafficPolicy") == "Local",
+               proxied=not any(k in (meta.get("labels") or {})
+                               for k in NOT_PROXIED))
 
 @dataclasses.dataclass(frozen=True)
 class Endpoint:
