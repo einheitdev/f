@@ -372,6 +372,31 @@ target_link_libraries(libf-engine PUBLIC
 add_dependencies(libf-engine f-version)
 
 # ============================================================================
+# CNI plugin (RELEASE_GAP_MAP IV-A2)
+#
+# The CNI contract, host-local IPAM, the veth plumbing and a ZMTP
+# client for fd's socket. No libzmq, no spdlog, no libbpf: f-cni runs on
+# the node outside f's image, so it links nothing it would have to find
+# there (include/f/cni/zmtp.h).
+# ============================================================================
+add_library(libf-cni STATIC
+  src/cni/dataplane.cc
+  src/cni/ipam.cc
+  src/cni/plugin.cc
+  src/cni/spec.cc
+  src/cni/zmtp.cc
+)
+
+target_include_directories(libf-cni PUBLIC
+  ${PROJECT_SOURCE_DIR}/include
+)
+
+target_link_libraries(libf-cni PUBLIC
+  libf-sha256
+  nlohmann_json::nlohmann_json
+)
+
+# ============================================================================
 # einheit-cli framework (cmake/frameworks.cmake says where from)
 # ============================================================================
 set(EINHEIT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
@@ -438,6 +463,13 @@ target_link_libraries(f-confd PRIVATE
 add_executable(fd cmd/fd.cc)
 target_link_libraries(fd PRIVATE
   libf-engine CLI11::CLI11 yaml-cpp::yaml-cpp)
+
+# ============================================================================
+# f-cni — the CNI plugin, static (it runs on the node, not in the image)
+# ============================================================================
+add_executable(f-cni cmd/f_cni.cc)
+target_link_libraries(f-cni PRIVATE libf-cni)
+target_link_options(f-cni PRIVATE -static)
 
 # ============================================================================
 # f-sysconf — system configuration model tool
@@ -527,7 +559,7 @@ set(F_LOG /var/log/f)
 # library. systemd reads <prefix>/lib/systemd/system.
 set(F_UNIT_DIR lib/systemd/system)
 
-install(TARGETS fd fctl f-sysconf f-confd einheit-f einheit-f-ui
+install(TARGETS fd fctl f-sysconf f-confd einheit-f einheit-f-ui f-cni
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
   COMPONENT f
 )

@@ -32,6 +32,14 @@ foreach(test_source ${test_sources})
       libf-lease
       GTest::gtest_main
     )
+  elseif(test_name MATCHES "^test_cni")
+    # cppzmq for the one test that holds f-cni's own ZMTP client against
+    # a real libzmq REP socket; the plugin itself links no libzmq.
+    target_link_libraries(${test_name} PRIVATE
+      libf-cni
+      cppzmq
+      GTest::gtest_main
+    )
   elseif(test_name MATCHES "^test_confd")
     target_link_libraries(${test_name} PRIVATE
       libf-confd
