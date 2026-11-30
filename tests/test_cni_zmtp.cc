@@ -30,7 +30,12 @@ template <typename F>
 auto Serve(zmq::context_t& ctx, const std::string& path, int n, F reply)
     -> std::thread {
   auto rep = std::make_shared<zmq::socket_t>(ctx, zmq::socket_type::rep);
-  rep->set(zmq::sockopt::linger, 0);
+  // Not 0. The socket is destroyed as soon as the thread has sent its
+  // last reply, and linger 0 discards whatever is not yet flushed: under
+  // load a 70,000-byte reply was cut off and the client, correctly, saw
+  // the peer close the connection (CI on 110d554, about 1 run in 300
+  // here). fd's own socket stays open; only this test server closed early.
+  rep->set(zmq::sockopt::linger, 2000);
   rep->bind("ipc://" + path);
   return std::thread([rep, n, reply] {
     for (int i = 0; i < n; ++i) {
