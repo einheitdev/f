@@ -211,4 +211,104 @@ TEST_F(ConntrackTeardownTest, TheIdleTimeoutStillAppliesToOpenFlows) {
   EXPECT_FALSE(Exists(old_conn));
 }
 
+// ============================================================
+// IPv6 flows: `conntrack6`, swept by the same rule
+// ============================================================
+
+class Conntrack6GcTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    fd6 = bpf_map_create(BPF_MAP_TYPE_HASH, "conntrack6",
+                         sizeof(ConnKey6), sizeof(ConnValue), 1024,
+                         nullptr);
+    if (fd6 < 0) {
+      GTEST_SKIP() << "bpf_map_create failed (needs CAP_BPF)";
+    }
+    mgr.map6_fd = fd6;
+    mgr.enabled = true;
+    mgr.timeout_s = 300;
+    mgr.closed_timeout_s = 10;
+  }
+
+  void TearDown() override {
+    if (fd6 >= 0) close(fd6);
+  }
+
+  auto Insert(uint16_t port, uint8_t state, uint64_t last_seen_ns)
+      -> ConnKey6 {
+    ConnKey6 k{};
+    // fd00::1 -> fd00::2, as the 16 bytes on the wire.
+    reinterpret_cast<uint8_t*>(k.src_addr)[0] = 0xfd;
+    reinterpret_cast<uint8_t*>(k.src_addr)[15] = 1;
+    reinterpret_cast<uint8_t*>(k.dst_addr)[0] = 0xfd;
+    reinterpret_cast<uint8_t*>(k.dst_addr)[15] = 2;
+    k.src_port = port;
+    k.dst_port = 80;
+    k.proto = 6;
+    ConnValue v{};
+    v.last_seen_ns = last_seen_ns;
+    v.packets = 1;
+    v.state = state;
+    EXPECT_EQ(bpf_map_update_elem(fd6, &k, &v, 0), 0);
+    return k;
+  }
+
+  auto Exists(const ConnKey6& k) -> bool {
+    ConnValue v{};
+    return bpf_map_lookup_elem(fd6, &k, &v) == 0;
+  }
+
+  int fd6 = -1;
+  ConntrackMgr mgr;
+};
+
+TEST_F(Conntrack6GcTest, AnIpv6OnlyMapIsSweptWithNoIpv4Map) {
+  // A map6 without a map is still collected: nothing in the GC may
+  // hinge on the IPv4 fd alone, or IPv6 entries fill the table.
+  constexpr uint64_t kSec = 1'000'000'000ULL;
+  auto idle = Insert(2000, 0, 1 * kSec);
+  auto live = Insert(2001, 0, 390 * kSec);
+  EXPECT_EQ(mgr.RunGc(400 * kSec), 1u);
+  EXPECT_FALSE(Exists(idle));
+  EXPECT_TRUE(Exists(live));
+  EXPECT_EQ(mgr.total_evicted, 1u);
+}
+
+TEST_F(Conntrack6GcTest, ClosedIpv6FlowsGoEarlyAndAreCounted) {
+  constexpr uint64_t kSec = 1'000'000'000ULL;
+  auto closed = Insert(2002, kConnFinBoth, 1 * kSec);
+  auto reset = Insert(2003, kConnReset, 1 * kSec);
+  auto open_conn = Insert(2004, 0, 1 * kSec);
+  EXPECT_EQ(mgr.RunGc(61 * kSec), 2u);
+  EXPECT_FALSE(Exists(closed));
+  EXPECT_FALSE(Exists(reset));
+  EXPECT_TRUE(Exists(open_conn));
+  EXPECT_EQ(mgr.last_closed, 2u);
+}
+
+TEST_F(Conntrack6GcTest, BothFamiliesAreSweptInOnePass) {
+  constexpr uint64_t kSec = 1'000'000'000ULL;
+  int fd4 = bpf_map_create(BPF_MAP_TYPE_HASH, "conntrack", sizeof(ConnKey),
+                           sizeof(ConnValue), 1024, nullptr);
+  ASSERT_GE(fd4, 0);
+  mgr.map_fd = fd4;
+  ConnKey k4{};
+  k4.src_addr = 0x0a000001;
+  k4.dst_addr = 0x0a000002;
+  k4.src_port = 3000;
+  k4.dst_port = 80;
+  k4.proto = 6;
+  ConnValue v4{};
+  v4.last_seen_ns = 1 * kSec;
+  ASSERT_EQ(bpf_map_update_elem(fd4, &k4, &v4, 0), 0);
+  auto k6 = Insert(2005, 0, 1 * kSec);
+  EXPECT_EQ(mgr.GetState()["entries"].get<uint32_t>(), 1u);
+  EXPECT_EQ(mgr.GetState()["entries6"].get<uint32_t>(), 1u);
+  EXPECT_EQ(mgr.RunGc(400 * kSec), 2u);
+  EXPECT_FALSE(Exists(k6));
+  ConnValue out{};
+  EXPECT_NE(bpf_map_lookup_elem(fd4, &k4, &out), 0);
+  close(fd4);
+}
+
 }  // namespace f

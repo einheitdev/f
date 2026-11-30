@@ -1175,6 +1175,8 @@ auto BundlePinnedDeclarations(const std::string& bundle_dir,
 /// restart and resets only on reboot — where bpffs is empty and there
 /// is nothing to adopt. So the ages an adopted table carries are
 /// directly comparable with the ones the incoming program will write.
+/// `Key` is ConnKey for `conntrack`, ConnKey6 for `conntrack6`.
+template <typename Key>
 auto SweepAdoptedConntrack(const std::string& path,
                            uint32_t timeout_s) -> uint32_t {
   if (timeout_s == 0) {
@@ -1190,9 +1192,9 @@ auto SweepAdoptedConntrack(const std::string& path,
           .count());
   uint64_t timeout_ns =
       static_cast<uint64_t>(timeout_s) * 1'000'000'000ULL;
-  ConnKey key{}, next{};
+  Key key{}, next{};
   ConnValue val{};
-  std::vector<ConnKey> stale;
+  std::vector<Key> stale;
   while (bpf_map_get_next_key(fd, &key, &next) == 0) {
     if (bpf_map_lookup_elem(fd, &next, &val) == 0 &&
         now_ns > val.last_seen_ns &&
@@ -1339,7 +1341,11 @@ auto ReconcilePinnedMaps(std::string_view bundle_dir,
       case PinVerdict::kAdopt: {
         report.adopted.push_back(name);
         if (policy == PinPolicy::kColdBoot && name == "conntrack") {
-          report.conntrack_swept += SweepAdoptedConntrack(
+          report.conntrack_swept += SweepAdoptedConntrack<ConnKey>(
+              entry.path().string(), conntrack_timeout_s);
+        }
+        if (policy == PinPolicy::kColdBoot && name == "conntrack6") {
+          report.conntrack_swept += SweepAdoptedConntrack<ConnKey6>(
               entry.path().string(), conntrack_timeout_s);
         }
         break;
@@ -1404,6 +1410,7 @@ auto CloseZoneBundle(ZoneBundleHandles& handles) -> void {
   handles.objs.clear();
   handles.programs.clear();
   handles.conntrack_fd = -1;
+  handles.conntrack6_fd = -1;
   handles.nat_fd = -1;
   handles.nat_stats_fd = -1;
   handles.route_stats_fd = -1;
@@ -1495,6 +1502,10 @@ auto SyncObjectMaps(
   if (handles.conntrack_fd < 0) {
     int ct = FindMap(obj, "conntrack");
     if (ct >= 0) handles.conntrack_fd = ct;
+  }
+  if (handles.conntrack6_fd < 0) {
+    int ct6 = FindMap(obj, "conntrack6");
+    if (ct6 >= 0) handles.conntrack6_fd = ct6;
   }
 
   // Populate this object's geoip LPM tries from the bundle's

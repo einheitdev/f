@@ -37,6 +37,17 @@ TEST(TypesTest, ConnKeyFieldOffsets) {
   EXPECT_EQ(offsetof(ConnKey, proto), 12);
 }
 
+TEST(TypesTest, ConnKey6FieldOffsets) {
+  // Byte-compatible with the emitter's `struct fwl_conn_key6` (the
+  // `conntrack6` map): the GC walks and deletes by it.
+  EXPECT_EQ(sizeof(ConnKey6), 40);
+  EXPECT_EQ(offsetof(ConnKey6, src_addr), 0);
+  EXPECT_EQ(offsetof(ConnKey6, dst_addr), 16);
+  EXPECT_EQ(offsetof(ConnKey6, src_port), 32);
+  EXPECT_EQ(offsetof(ConnKey6, dst_port), 34);
+  EXPECT_EQ(offsetof(ConnKey6, proto), 36);
+}
+
 TEST(TypesTest, FwlNatKeyFieldOffsets) {
   // Byte-compatible with the emitter's `struct fwl_nat_key`; `show nat`
   // and the mapping GC both read the shared `fwl_nat` map through it.

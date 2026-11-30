@@ -60,6 +60,19 @@ struct ConnKey {
   uint8_t pad[3];
 };
 
+/// IPv6 connection tracking key, of the `conntrack6` map: what the
+/// emitter's `struct fwl_conn_key6` declares, for a unit that reads
+/// conntrack state and parses IPv6. Addresses are the 16 bytes on the
+/// wire, ports host order, as in ConnKey. Its value is ConnValue.
+struct ConnKey6 {
+  uint32_t src_addr[4];
+  uint32_t dst_addr[4];
+  uint16_t src_port;
+  uint16_t dst_port;
+  uint8_t proto;
+  uint8_t pad[3];
+};
+
 /// Connection tracking value.
 struct ConnValue {
   uint64_t last_seen_ns;

@@ -28,6 +28,9 @@ inline constexpr uint8_t kConnReset = 0x04;
 
 struct ConntrackMgr : Component {
   int map_fd = -1;
+  /// The `conntrack6` map (ConnKey6 -> ConnValue), or -1 when no unit
+  /// of the bundle tracks IPv6. Swept by the same rule as `map_fd`.
+  int map6_fd = -1;
   bool enabled = false;
   uint32_t timeout_s = 300;
   uint32_t gc_interval_s = 30;
