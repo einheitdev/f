@@ -198,6 +198,7 @@ class Datapath:
         "egress": self._block(program, cfg.zone, "tc_egress"),
         "tables": self._table_data(plan),
         "ct": self.fwl.interpreter.ConntrackTable(),
+        "svc": self.fwl.interpreter.ServiceState(),
       }
 
   def _block(self, program, zone, hook):
@@ -224,6 +225,7 @@ class Datapath:
     """Forget every flow, on every node."""
     for n in self.nodes.values():
       n["ct"] = self.fwl.interpreter.ConntrackTable()
+      n["svc"] = self.fwl.interpreter.ServiceState()
 
   def _node_of(self, end):
     if end.pod:
@@ -233,14 +235,18 @@ class Datapath:
   def _ip(self, end):
     return self.c.pods[end.pod].ip if end.pod else end.ip
 
-  def _run(self, node, hook, end, packet):
+  def _eval(self, node, hook, end, packet):
     n = self.nodes[node]
     # What f-cni recorded for the pod's veth: its one address, which the
-    # @tc_ingress source check holds what it sends to.
-    result = self.fwl.interpreter.evaluate_full(
+    # @tc_ingress source check holds what it sends to. The Services
+    # flow maps are the node's, shared by its hooks as the BPF maps are.
+    return self.fwl.interpreter.evaluate_full(
       n[hook], packet, conntrack=n["ct"], table_data=n["tables"],
       endpoint_ident=n["plan"].pod_idents[end.pod],
-      endpoint_addrs=(self._ip(end),))
+      endpoint_addrs=(self._ip(end),), services=n["svc"])
+
+  def _run(self, node, hook, end, packet):
+    result = self._eval(node, hook, end, packet)
     return result.action != self.fwl.interpreter.XdpAction.DROP
 
   def forged(self, src, dst, proto, dport, as_ip):
@@ -260,15 +266,20 @@ class Datapath:
            vip=None):
     """One packet from `src` to `dst`: whether it is delivered.
 
-    `vip`: the sender addressed a Service's ClusterIP, and kube-proxy
-    on the sender's node rewrote it to `dst` after the sender's hook.
+    `vip`: the sender addressed a Service's ClusterIP, and the sender's
+    own hook must translate it to `dst` -- a packet that leaves the
+    sender's veth still addressed to the ClusterIP is not delivered.
     """
     src_node, dst_node = self._node_of(src), self._node_of(dst)
     first = self._packet(proto, self._ip(src), vip or self._ip(dst),
                          sport, dport, syn, ack)
     # The sender's veth, on the sender's node.
-    if src.pod and not self._run(src_node, "ingress", src, first):
-      return False
+    if src.pod:
+      out = self._eval(src_node, "ingress", src, first)
+      if out.action == self.fwl.interpreter.XdpAction.DROP:
+        return False
+      if vip and (out.output_packet or {}).get("dst_ip") != self._ip(dst):
+        return False
     second = self._packet(proto, self._ip(src), self._ip(dst), sport,
                           dport, syn, ack)
     # The receiver's veth, on the receiver's node: its own conntrack.
@@ -277,14 +288,20 @@ class Datapath:
     return True
 
   def reply_via_service(self, backend, client, proto, port, vip):
-    """A backend's reply through kube-proxy's reverse NAT."""
+    """A backend's reply to a connection made through a ClusterIP.
+
+    It leaves the backend's veth from the backend's own address, and
+    reaches the client only if the client's veth translates it back to
+    the ClusterIP -- what the client's socket is connected to.
+    """
     out = self._packet(proto, self._ip(backend), self._ip(client), port,
                        40000, True, True)
     if not self._run(self._node_of(backend), "ingress", backend, out):
       return False
-    seen = self._packet(proto, vip, self._ip(client), port, 40000, True,
-                        True)
-    return self._run(self._node_of(client), "egress", client, seen)
+    seen = self._eval(self._node_of(client), "egress", client, out)
+    if seen.action == self.fwl.interpreter.XdpAction.DROP:
+      return False
+    return (seen.output_packet or {}).get("src_ip") == vip
 
 # ---------------------------------------------------------------------------
 # The comparison
@@ -295,7 +312,7 @@ def check(cluster, fwl_modules, ends, probes, config=None, services=()):
 
   `ends` are End values; `probes` (proto, port) pairs; `services`
   (ClusterIP, backend End) pairs, each probed from every pod through
-  the ClusterIP as kube-proxy would carry it.
+  the ClusterIP, which the sender's own hook must translate.
   """
   ref = Reference(cluster)
   dp = Datapath(cluster, fwl_modules, config)
@@ -335,8 +352,8 @@ def check(cluster, fwl_modules, ends, probes, config=None, services=()):
 def _reply_via(dp, backend, src, proto, port, vip):
   """The backend's reply to a connection made through a ClusterIP.
 
-  The backend's hook sees the real addresses; the client's hook sees
-  the reply after kube-proxy turned its source back into the VIP.
+  The backend's hook and the client's rules see the real addresses; the
+  client's hook gives the reply the ClusterIP back.
   """
   return dp.reply_via_service(backend, src, proto, port, vip)
 
@@ -367,8 +384,21 @@ def cluster_from_doc(doc):
     c.pods[key] = model.Pod(ns, name, labels=dict(p.get("labels", {})),
                             ip=p["ip"], node=p["node"], phase="Running",
                             ports=ports)
-  for vip, backend in (doc["cluster"].get("services") or {}).items():
-    c.services[f"svc/{vip}"] = model.Service("svc", vip, (vip,))
+  # A Service per ClusterIP, exposing the model's ports by number (a
+  # numeric targetPort, as the e2e suite's Services have), and its
+  # EndpointSlice naming the one backend.
+  ports = tuple(sorted((x["name"], x["port"], x.get("protocol", "TCP"))
+                       for x in doc["cluster"].get("ports") or []))
+  for i, (vip, backend) in enumerate(
+      sorted((doc["cluster"].get("services") or {}).items())):
+    name = f"svc{i}"
+    c.services[f"svc/{name}"] = model.Service(
+      "svc", name, (vip,),
+      tuple(model.ServicePort(n, port, proto, port)
+            for n, port, proto in ports))
+    c.slices[f"svc/{name}-1"] = model.EndpointSlice(
+      "svc", f"{name}-1", name, ports,
+      (model.Endpoint(c.pods[backend].ip, node=c.pods[backend].node),))
   for i, pol in enumerate(doc.get("policies") or []):
     meta = pol.get("metadata", {})
     ns = meta.get("namespace", "default")

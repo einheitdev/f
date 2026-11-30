@@ -8,6 +8,9 @@ verbs take it:
   - `ipv4`/`ipv6`: one address (a host-length prefix is accepted);
   - `ident`: a u32;
   - `port`: a u16;
+  - `service` (a Service frontend): `<vip>:<port>/<tcp|udp>`, valued
+    with a service number and optionally `+affinity`;
+  - `backend`: `<service number>/<address>:<port>`, a set;
 
 and, for a table that carries values, `<key>=<value>` or `<key> <value>`
 -- the second is a line of the table's file.
@@ -28,8 +31,15 @@ from dataclasses import dataclass
 from typing import Union
 
 from . import ast
+from . import service_lb
 
-Key = Union[ipaddress.IPv4Network, ipaddress.IPv6Network, int]
+Key = Union[ipaddress.IPv4Network, ipaddress.IPv6Network, int, tuple]
+
+# `10.96.0.10:53/udp` and `7/10.244.1.5:53`. The address is dotted
+# quad only: a Service frontend is IPv4 in this version.
+_SVC_RE = re.compile(r"^(\d+\.\d+\.\d+\.\d+):(\d+)/([a-z]+)$")
+_BE_RE = re.compile(r"^(\d+)/(\d+\.\d+\.\d+\.\d+):(\d+)$")
+_SVC_VALUE_RE = re.compile(r"^(0x[0-9a-fA-F]+|\d+)(\+affinity)?$")
 
 _INT_RE = re.compile(r"^(0x[0-9a-fA-F]+|\d+)$")
 
@@ -61,10 +71,72 @@ def _parse_int(text: str, hi: int, what: str) -> int:
     raise EntryError(f"{what} {n} is outside 0..{hi}")
   return n
 
+def _parse_v4(text: str) -> int:
+  try:
+    return int(ipaddress.IPv4Address(text))
+  except ValueError as exc:
+    raise EntryError(f"'{text}' is not an IPv4 address") from exc
+
+def _parse_port(text: str, what: str) -> int:
+  n = _parse_int(text, 0xFFFF, what)
+  if n == 0:
+    raise EntryError(f"{what} 0 is not a port a flow can use")
+  return n
+
+def parse_service_key(text: str) -> tuple[int, int, int]:
+  """`<vip>:<port>/<proto>` -> (address, port, protocol number)."""
+  m = _SVC_RE.match(text.strip())
+  if not m:
+    raise EntryError(
+      f"'{text}' is not a Service frontend, written "
+      f"<address>:<port>/<tcp|udp>")
+  proto = service_lb.PROTOS.get(m.group(3))
+  if proto is None:
+    raise EntryError(
+      f"'{text}': protocol '{m.group(3)}' is not tcp or udp")
+  return (_parse_v4(m.group(1)), _parse_port(m.group(2), "a port"), proto)
+
+def parse_service_value(text: str) -> int:
+  """`<number>[+affinity]` -> the frontend's u32 value."""
+  m = _SVC_VALUE_RE.match(text.strip())
+  if not m:
+    raise EntryError(
+      f"'{text}' is not a service number, written <n> or <n>+affinity")
+  n = int(m.group(1), 0)
+  if not 1 <= n <= service_lb.NUMBER_MAX:
+    raise EntryError(
+      f"service number {n} is outside 1..{service_lb.NUMBER_MAX}")
+  return n | (service_lb.AFFINITY_FLAG if m.group(2) else 0)
+
+def parse_backend_key(text: str) -> tuple[int, int, int]:
+  """`<number>/<address>:<port>` -> (number, address, port)."""
+  m = _BE_RE.match(text.strip())
+  if not m:
+    raise EntryError(
+      f"'{text}' is not a backend, written <service number>/"
+      f"<address>:<port>")
+  n = _parse_int(m.group(1), service_lb.NUMBER_MAX, "a service number")
+  if n == 0:
+    raise EntryError(f"'{text}': service number 0 names no service")
+  return (n, _parse_v4(m.group(2)), _parse_port(m.group(3), "a port"))
+
+def service_value_text(value: int) -> str:
+  """The canonical spelling of a frontend's value."""
+  n = value & service_lb.NUMBER_MAX
+  return f"{n}+affinity" if value & service_lb.AFFINITY_FLAG else str(n)
+
 def check_shape(text) -> None:
   """Refuse what no kind of table could hold. Used where the kind is
   not known yet (the `.pkt` loader, before the policy is compiled)."""
   k, v = split(str(text))
+  if _SVC_RE.match(k):
+    parse_service_key(k)
+    if v is not None:
+      parse_service_value(v)
+    return
+  if _BE_RE.match(k):
+    parse_backend_key(k)
+    return
   if v is not None:
     _parse_int(v, ast.IDENT_MAX, "an identity")
   if _INT_RE.match(k):
@@ -86,6 +158,15 @@ def parse(kind: str, valued: bool, text) -> Entry | None:
   exactly like a miss (ast.IDENT_MISS).
   """
   k, v = split(str(text))
+  if kind == "service":
+    if v is None:
+      raise EntryError(
+        f"'{text}' has no service number, written <frontend>=<n>")
+    return Entry(parse_service_key(k), parse_service_value(v))
+  if kind == "backend":
+    if v is not None:
+      raise EntryError(f"'{text}' has a value and a backend table is a set")
+    return Entry(parse_backend_key(k), None)
   if valued:
     if v is None:
       raise EntryError(
@@ -121,8 +202,24 @@ def parse(kind: str, valued: bool, text) -> Entry | None:
     )
   return Entry(net, value)
 
+def parse_key(kind: str, text) -> Key | None:
+  """Parse a key alone, as `del` names one; None for the other family."""
+  if kind == "service":
+    return parse_service_key(str(text))
+  if kind == "backend":
+    return parse_backend_key(str(text))
+  e = parse(kind, False, text)
+  return None if e is None else e.key
+
 def key_text(kind: str, key: Key) -> str:
   """The canonical spelling of a key, as `fd` prints it."""
+  if kind == "service":
+    ip, port, proto = key
+    return (f"{ipaddress.IPv4Address(ip)}:{port}/"
+            f"{service_lb.PROTO_NAMES[proto]}")
+  if kind == "backend":
+    n, ip, port = key
+    return f"{n}/{ipaddress.IPv4Address(ip)}:{port}"
   if kind in ("ident", "port"):
     return str(key)
   if kind in ("ipv4", "ipv6"):
@@ -132,15 +229,28 @@ def key_text(kind: str, key: Key) -> str:
 def text(kind: str, entry: Entry) -> str:
   """The canonical spelling of an entry: `<key>` or `<key>=<value>`."""
   k = key_text(kind, entry.key)
-  return k if entry.value is None else f"{k}={entry.value}"
+  if entry.value is None:
+    return k
+  if kind == "service":
+    return f"{k}={service_value_text(entry.value)}"
+  return f"{k}={entry.value}"
 
 def key_bytes(kind: str, key: Key) -> bytes:
   """The kernel key `fd` writes for `key` in a table of `kind`.
 
   Tries are `{__u32 prefixlen (host order); address (network order)}`;
   address hashes the bare address in network order; `ident` a host-
-  order u32 and `port` a host-order u16 -- the emitter's layouts.
+  order u32 and `port` a host-order u16 -- the emitter's layouts. A
+  frontend is `{__be32 vip; __be16 port; __u8 proto; __u8 pad}` and a
+  backend `{__u32 number (host order); __be32 ip; __be16 port; __u16
+  pad}`, `struct fwl_svc_key` and `struct fwl_be_key` in the emitter.
   """
+  if kind == "service":
+    ip, port, proto = key
+    return struct.pack(">IHBB", ip, port, proto, 0)
+  if kind == "backend":
+    n, ip, port = key
+    return struct.pack("=I", n) + struct.pack(">IHH", ip, port, 0)
   if kind == "ident":
     return struct.pack("=I", key)
   if kind == "port":
@@ -167,7 +277,7 @@ def lookup(kind: str, entries, value) -> Entry | None:
   ipBlock with an `except` expressible as a more specific prefix
   carrying a different identity.
   """
-  if kind in ("ident", "port"):
+  if kind in ("ident", "port", "service", "backend"):
     for e in entries:
       if e.key == value:
         return e

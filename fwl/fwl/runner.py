@@ -19,7 +19,7 @@ from typing import Any
 from . import (
   analyzer, ast, bpf_runner, emitter, endpoint_oracle, interpreter, log_abi,
   netns_oracle,
-  parser, pkt, table_entries,
+  parser, pkt, service_lb, table_entries,
 )
 from . import endpoint_addrs as ep_addrs
 from . import topology as topo
@@ -161,6 +161,89 @@ def _guard_named(c_source: str, deltas: dict[int, int]) -> dict[str, int]:
   return {names.get(k, str(k)): v for k, v in deltas.items()}
 
 
+def _service_state(case: pkt.PktCase) -> interpreter.ServiceState:
+  """A private copy of the case's `state.services` for the interpreter."""
+  fwd, rev = case.service_seed
+  return interpreter.ServiceState(fwd=dict(fwd), rev=dict(rev))
+
+
+def _service_lb_init(program: ast.Program,
+                     tables: dict[str, list[str]]) -> dict:
+  """The selection maps `fd` would derive from `tables` (Services).
+
+  `{fwl_svclb_<id>: {number: value}}` for every frontend table a zone
+  translates, from its backend table alone, by `service_lb` -- the
+  definition `fd`'s C++ is held to. A number with no backend has no
+  entry, as `fd` writes none.
+  """
+  out: dict[str, dict[bytes, bytes]] = {}
+  decls = {t.name: t for t in program.tables}
+  for e in program.endpoints:
+    if e.services is None or e.services.table_id < 0:
+      continue
+    slots = decls[e.services.resolved].slots
+    groups: dict[int, set] = {}
+    for text in tables.get(e.backends.resolved, ()):
+      ent = table_entries.parse("backend", False, text)
+      groups.setdefault(ent.key[0], set()).add(
+        service_lb.Backend(ent.key[1], ent.key[2]))
+    out[emitter.svc_lb_map(e.services.table_id)] = {
+      struct.pack("=I", n): service_lb.lb_value_bytes(
+        service_lb.population(bs, slots), slots, len(bs))
+      for n, bs in groups.items()
+    }
+  return out
+
+
+def _service_flow_init(c_source: str, case: pkt.PktCase) -> dict:
+  """The case's `state.services` as seeds of the two flow maps."""
+  fwd, rev = case.service_seed
+  out: dict[str, dict[bytes, bytes]] = {}
+  if f"{emitter.SVC_FWD_MAP} SEC" not in c_source:
+    return out
+  if fwd:
+    out[emitter.SVC_FWD_MAP] = {
+      service_lb.flow_key_bytes(k): service_lb.fwd_value_bytes(v)
+      for k, v in fwd.items()}
+  if rev:
+    out[emitter.SVC_REV_MAP] = {
+      service_lb.flow_key_bytes(k): service_lb.rev_value_bytes(v)
+      for k, v in rev.items()}
+  return out
+
+
+def _service_bpf_flows(dumps: dict) -> tuple[dict, dict]:
+  """The BPF oracle's flow-map dumps in the interpreter's tuple form."""
+  fwd = {service_lb.flow_from_bytes(k): service_lb.fwd_from_bytes(v)
+         for k, v in dumps.get(emitter.SVC_FWD_MAP, {}).items()}
+  rev = {service_lb.flow_from_bytes(k): service_lb.rev_from_bytes(v)
+         for k, v in dumps.get(emitter.SVC_REV_MAP, {}).items()}
+  return fwd, rev
+
+
+def _check_services(expected: dict, stats: dict | None,
+                    flows: tuple | None, oracle: str) -> str | None:
+  """Compare `service_stats` and `service_flows`, each a complete set."""
+  want = expected.get("service_stats")
+  if want is not None and stats is not None and dict(stats) != dict(want):
+    return (f"service_stats: expected {dict(want)}, got {dict(stats)} "
+            f"({oracle})")
+  if "service_flows" in expected and flows is not None:
+    wfwd, wrev = service_lb.parse_flows(expected["service_flows"],
+                                        "service_flows")
+    if (wfwd, wrev) != (flows[0], flows[1]):
+      return (f"service_flows: expected "
+              f"{service_lb.describe_flows(wfwd, wrev)}, got "
+              f"{service_lb.describe_flows(flows[0], flows[1])} ({oracle})")
+  return None
+
+
+def _service_named(c_source: str, deltas: dict[int, int]) -> dict:
+  """Services slot deltas by the names the emitted #defines give them."""
+  names = emitter.service_stat_names(c_source)
+  return {names.get(k, str(k)): v for k, v in deltas.items()}
+
+
 def _interpreter_deliver(program, endpoints, result, fields):
   """Deliver a frame the policy redirected into an endpoints zone, or None.
 
@@ -171,7 +254,10 @@ def _interpreter_deliver(program, endpoints, result, fields):
   without its `endpoints:` must show.
   """
   if (not program.hook.is_tc
-      or result.action != interpreter.XdpAction.REDIRECT):
+      or result.action != interpreter.XdpAction.REDIRECT
+      or result.redirect_zone is None):
+    # No zone: a Services hairpin, handed back into the pod it came
+    # from rather than delivered by the policy.
     return None
   return interpreter.deliver_to_endpoint(
     {**fields, **(result.output_packet or {})}, endpoints,
@@ -309,6 +395,7 @@ def _interpreter_oracle(
     )
 
   program = _zone_program(program, case.ingress_zone, case.hook)
+  svc_state = _service_state(case)
   result = interpreter.evaluate_full(
     program, case.packet.fields, _private_rl_state(case, program),
     geoip_data=(case.geoip_data or None),
@@ -317,8 +404,14 @@ def _interpreter_oracle(
     table_data=(case.table_data or None),
     endpoint_ident=case.endpoint_ident,
     endpoint_addrs=case.endpoint_addrs,
+    services=svc_state,
   )
   action, output_packet = result.action, result.output_packet
+  svc_diff = _check_services(
+    case.expected, result.service_stats, (svc_state.fwd, svc_state.rev),
+    "interpreter")
+  if svc_diff:
+    return OracleResult("interpreter", "fail", svc_diff)
   spoof_diff = _check_spoof(
     case.expected,
     {result.guard_drop: 1} if result.guard_drop else {}, "interpreter")
@@ -500,6 +593,8 @@ def _bpf_oracle(
     map_init[name] = entries
   map_init.update(_endpoint_map_init(c_source, case.endpoint_ident))
   map_init.update(_source_addr_map_init(c_source, program, case))
+  map_init.update(_service_lb_init(program, case.table_data or {}))
+  map_init.update(_service_flow_init(c_source, case))
   counter_slots = _parse_counter_table(c_source)
   n_slots = len(counter_slots)
   has_log = any(
@@ -591,6 +686,12 @@ def _bpf_oracle(
     "bpf")
   if spoof_diff:
     return OracleResult("bpf", "fail", spoof_diff)
+  if not endpoints and case.topology is None:
+    svc_diff = _check_services(
+      case.expected, _service_named(c_source, result.service_deltas),
+      _service_bpf_flows(result.service_flows), "bpf")
+    if svc_diff:
+      return OracleResult("bpf", "fail", svc_diff)
 
   want_op = case.expected.get("output_packet")
   if want_op is not None:
@@ -680,6 +781,8 @@ def _bpf_map_init(program, case, c_source):
     map_init.update(_endpoint_addr_map_init(
       c_source, _case_endpoints(program, case), case.sender))
   map_init.update(_source_addr_map_init(c_source, program, case))
+  map_init.update(_service_lb_init(program, case.table_data or {}))
+  map_init.update(_service_flow_init(c_source, case))
   n_slots = len(_parse_counter_table(c_source))
   has_log = any(r.action == ast.Action.LOG for r in program.rules)
   return map_init, n_slots, has_log
@@ -799,6 +902,7 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
   # step's `endpoint_ident` the way `fd` changes it on a running box.
   endpoint_ident = case.endpoint_ident
   endpoints = _case_endpoints(program, case)
+  svc_state = _service_state(case)
   for i, step in enumerate(case.sequence):
     want = _EXPECTED_TO_XDP[step.expected.get("bpf_action", "allow")]
     _apply_table_ops(program, tables, step)
@@ -810,8 +914,14 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
       program, step.packet.fields, rl_state,
       geoip_data=(case.geoip_data or None), conntrack=ct, nat=nat,
       table_data=(tables or None), endpoint_ident=endpoint_ident,
-      endpoint_addrs=case.endpoint_addrs,
+      endpoint_addrs=case.endpoint_addrs, services=svc_state,
     )
+    svc_diff = _check_services(
+      step.expected, res.service_stats, (svc_state.fwd, svc_state.rev),
+      "interpreter")
+    if svc_diff:
+      return OracleResult(
+        "interpreter", "fail", f"step {i} ({step.name}): {svc_diff}")
     dlv = _interpreter_deliver(program, endpoints, res, step.packet.fields)
     action = dlv.action if dlv is not None else res.action
     if action != want:
@@ -902,6 +1012,8 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
   endpoints = _case_endpoints(program, case) if case.endpoints else ()
   map_init.update(_endpoint_addr_map_init(c_source, endpoints, case.sender))
   map_init.update(_source_addr_map_init(c_source, program, case))
+  map_init.update(_service_lb_init(program, case.table_data or {}))
+  map_init.update(_service_flow_init(c_source, case))
   counter_slots = _parse_counter_table(c_source)
   has_log = any(r.action == ast.Action.LOG for r in program.rules)
   packets = [step.packet.raw for step in case.sequence]
@@ -921,6 +1033,22 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
       step_ops, _endpoint_step_ops(c_source, case.sequence)):
     t_up.update(e_up)
     t_del.update(e_del)
+  # Services: `fd` rederives a selection map whenever its backend table
+  # changes, so a step that writes tables rewrites the selection map
+  # from the tables as the step leaves them.
+  tables = _canonical_tables(program, case.table_data or {})
+  prev_lb = _service_lb_init(program, tables)
+  for step, (t_up, t_del) in zip(case.sequence, step_ops):
+    if not (step.table_add or step.table_del):
+      continue
+    _apply_table_ops(program, tables, step)
+    lb = _service_lb_init(program, tables)
+    for name, entries in lb.items():
+      t_up.setdefault(name, {}).update(entries)
+      gone = [k for k in prev_lb.get(name, {}) if k not in entries]
+      if gone:
+        t_del.setdefault(name, []).extend(gone)
+    prev_lb = lb
   try:
     results = bpf_runner.run_sequence(
       c_source, packets, map_init, len(counter_slots), has_log,
@@ -957,6 +1085,13 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
         "bpf")
       if diff:
         return OracleResult("bpf", "fail", f"step {i} ({step.name}): {diff}")
+    if not endpoints:
+      svc_diff = _check_services(
+        step.expected, _service_named(c_source, res.service_deltas),
+        _service_bpf_flows(res.service_flows), "bpf")
+      if svc_diff:
+        return OracleResult(
+          "bpf", "fail", f"step {i} ({step.name}): {svc_diff}")
     want_op = step.expected.get("output_packet")
     if want_op is not None:
       op_diff = _check_output_packet(
@@ -1624,8 +1759,8 @@ def _del_key(kind: str, text) -> str | None:
     raise table_entries.EntryError(
       f"table_del entry '{text}' carries a value; del takes keys"
     )
-  e = table_entries.parse(kind, False, k)
-  return None if e is None else table_entries.key_text(kind, e.key)
+  key = table_entries.parse_key(kind, k)
+  return None if key is None else table_entries.key_text(kind, key)
 
 
 def _apply_table_ops(
@@ -1706,9 +1841,9 @@ def _build_table_map_ops(program: ast.Program, step) -> tuple:
     for t in (step.table_del or {}).get(name, ()):
       if _del_key(kind, t) is None:
         continue
-      e = table_entries.parse(kind, False, table_entries.split(t)[0])
+      key = table_entries.parse_key(kind, table_entries.split(t)[0])
       deletes.setdefault(map_name, []).append(
-        table_entries.key_bytes(kind, e.key)
+        table_entries.key_bytes(kind, key)
       )
   return updates, deletes
 

@@ -1616,7 +1616,7 @@ A table is a named set of prefixes whose contents come from outside the rule tex
 
 ```fwl
 table badhosts {
-  kind = cidr4                           # cidr4 | cidr6 | ipv4 | ipv6 | port | ident
+  kind = cidr4                           # cidr4 | cidr6 | ipv4 | ipv6 | port | ident | service | backend
   max = 100000                           # capacity, fixed when the map is created
   source = "/var/lib/f/tables/badhosts.txt"
   writable = true                        # optional; default false
@@ -1637,6 +1637,7 @@ default allow
 | `ipv4`, `ipv6` | one address | hash | `<address field> in t` | `192.0.2.10` (`/32` or `/128` accepted) |
 | `port` | a port | hash | `<port field> in t` | `443` |
 | `ident` | a u32 identity | hash | `ident(...) in t` | `1234` (decimal or `0x` hex) |
+| `service`, `backend` | a Service frontend; a backend of a service number | hash | never: read by the zone that names them (§ Services) | `10.96.0.10:53/udp=7`; `7/10.244.1.20:5353` |
 
 `value = ident` is valid on the four address kinds and makes every entry map its key to a u32 identity; such a table is read with `ident()` (below) and still answers `in` (any covering entry). `value` is refused on `port` and `ident`, beside `ttl`, and with any type other than `ident`: an identity keyed by an identity is not a question any rule asks, and a value type nobody implemented must not parse.
 
@@ -2039,6 +2040,86 @@ frontend → api, the same `fd` and the same hooks, `redirect to pods` with no r
 | routed, clsact | 91.9, 90.1 | 6.8, 8.0 | 11.2, 23.7 |
 
 Delivery carried 2–4 % more in every paired run. The latency figures are within the run-to-run noise of a shared machine (earlier runs put routed p50 at 6.6–6.9 µs as well). On veths, where a GSO skb crosses the node as one object, the host stack's forward path is a small part of a packet's cost; the point of IV-A3 is that the datapath, not the routing table, decides where a pod's packet goes, which is what the next steps (service maps, identity-aware routing) need. Small-packet rates on real NICs were not measured.
+
+## Services — a ClusterIP translated at the pod's veth
+
+A Kubernetes Service is a frontend — an address and a port that belong to no machine — and a set of backends that changes while connections run. f translates it in the datapath, at the veth of the pod that sends to it, so a cluster running f needs no kube-proxy for its pods. This section is the language half; `docs/kubernetes.md` § Services is how f-agent fills it.
+
+### Construct
+
+```fwl
+table services {
+  kind = service                  # <vip>:<port>/<tcp|udp> -> a service number
+  max = 4096
+  backends = svc_backends         # the backend table its numbers index
+  slots = 1021                    # optional: each service's selection table
+  source = "/var/lib/f/tables/services.txt"
+  writable = true
+}
+
+table svc_backends {
+  kind = backend                  # <service number>/<address>:<port>
+  max = 65536
+  source = "/var/lib/f/tables/svc_backends.txt"
+  writable = true
+}
+
+endpoints pods { services = services }
+
+@tc_ingress(pods)                 # translated BEFORE these rules
+allow if conntrack(pkt).state in [established, related]
+allow if pkt.proto == tcp and pkt.dst_port == 8080    # the backend's port
+default drop
+```
+
+A `service` entry is `10.96.0.10:53/udp=7`: the frontend, and the service number its backends are filed under; `=7+affinity` is ClientIP session affinity. A `backend` entry is `7/10.244.1.20:5353`. Both are runtime tables like any other (§ Tables): written through `fd`'s `table` verbs and `table batch`, file-first, adopted across reloads. Neither may be read by a rule — `pkt.dst_ip in services` is a compile error — because what reads them is the zone.
+
+### Why a zone attribute, and not a verb
+
+LAYER7_SEGMENT.md sketched `balance to web by src_ip`, a rule action. A NetworkPolicy, though, is about the backend pod, never the ClusterIP: every rule of the policy must read the translated packet, and so must conntrack and IV-A3 delivery. A translation that is one rule among others would make "which rules see which address" depend on rule order, and would break the invariant § NAT states — conditions read the packet as it arrived. Translation is therefore a property of the hook, like conntrack's lookup: the zone's `@tc_ingress` program translates before the prelude parses the packet, and its `@tc_egress` program translates the reply back behind every pass, after its rules. Between a client's socket and its veth the frontend exists; everywhere else the flow is the backend. A zone with `services` is given both blocks (empty, `allow`) when its policy writes only one, because without the egress half a reply reaches the client from the backend's own address and its socket refuses it.
+
+A verb remains the right shape for what LAYER7_SEGMENT.md calls remembered, first-packet decisions (SNI); a ClusterIP is not one.
+
+### Selection: rendezvous-filled slots
+
+Each service number has a table of `slots` backends (default 1021, at most 16381), which `fd` derives from the backend table — at every load before any program attaches, and after every write to the backend table, inside the map change — into `fwl_svclb_<id>`. The program hashes the flow (MurmurHash3's finaliser over the 5-tuple; the source port left out under affinity) modulo `slots` and reads the backend in that slot. One hash and one lookup per new flow, whatever the number of backends.
+
+The table is filled by **rendezvous hashing**, not Maglev's permutation: slot *s* goes to the backend with the highest `score(s, backend)`, ties to the smaller (address, port). Maglev balances to within a slot but moves some slots between surviving backends when one leaves; here removing backend N changes exactly the slots N held and adding one exactly the slots it wins, so **removing backend N moves only N's flows**, exactly, and an addition moves flows only to the newcomer. The price is balance: each backend's share is binomial, ±√(slots/n) — about 5 % at 1021 slots and three backends. `fwl/fwl/service_lb.py` is the one definition; `src/services.cc` is held to it by golden vectors (`tests/test_services.cc`, `fwl/tests/unit/test_services.py`).
+
+### Flow state
+
+- `fwl_svc_fwd` (LRU, 65,536): each translated flow's backend and service number. A later packet keeps that backend for as long as it is still in the backend table — so a scale-up moves no established connection, and a flow whose backend left is reselected on its next packet (which, for TCP, the backend that is gone will not answer).
+- `fwl_svc_rev` (LRU, 65,536): the reply's 5-tuple → the frontend to give it back.
+
+Both are `FLOW` maps: kept across a reload and an `fd` restart. LRU, so a node with more concurrent translated flows than that loses the oldest; nothing sweeps them.
+
+### Semantics
+
+At `@tc_ingress`, after the zone's source check and before anything else, for an untagged IPv4 TCP or UDP packet with no options and not a fragment:
+
+1. a reply to a hairpinned flow (below) is translated back and handed to the pod;
+2. a packet to no frontend is left alone;
+3. the remembered backend, if still a backend, or the slot's; a frontend with no backend **drops** (a Service with no endpoint refuses, as kube-proxy's REJECT does);
+4. the reply tuple is recorded, the destination address and port rewritten (`bpf_l3/l4_csum_replace`, correct for CHECKSUM_PARTIAL);
+5. a pod whose Service chose itself (hairpin) gets the frontend as its source too and is handed straight back into its namespace with `bpf_redirect_peer`: the kernel drops a packet from its own address, and the stack would route it through the pod's egress program, which never admitted it. A pod talking to itself is not policed.
+
+At `@tc_egress`, every TC_ACT_OK — rule, default, Tier 2 statement, split stage — returns through the reverse translation: a packet whose 5-tuple is a recorded reply gets the frontend as its source.
+
+Everything else — ICMP, IPv6, a fragment, an ICMP error about a translated flow — is not translated. ICMP errors and IPv6 Services are not done.
+
+### NodePort
+
+An endpoints zone on the node's uplink, `endpoints uplink { services = services source_check = off }`, with the uplink attached to it (`endpoint attach eth0 1 zone uplink`), translates what arrives from the wire exactly as a pod's zone translates what a pod sends, and its egress program translates the replies back as they leave. Frontends `<node address>:<nodePort>/<proto>` with backends on this node are `externalTrafficPolicy: Local` — the backend sees the client's own address. A backend on another node would need the source translated too, so that the reply returns through this node; that is not done.
+
+### Stats and the `.pkt` additions
+
+`fwl_svc_stats` (per-CPU): `translated`, `selected` (a new choice), `no_backend`, `reversed`, `hairpin`, `error`. A `.pkt` may seed `state.services: {fwd: [{flow, backend, number}], rev: [{flow, frontend, hairpin}]}` (a flow is `"<src>:<sport> > <dst>:<dport> <tcp|udp>"`) and assert `expected.service_stats` (the complete set of slots moved) and `expected.service_flows` (the complete contents of both maps afterwards). `table_data` seeds the frontend and backend tables, and the BPF oracle writes the selection map `fd` would derive from them (`runner._service_lb_init`); a sequence step's `table_add`/`table_del` rewrites it as `fd` does.
+
+### What the oracles prove, and what they do not
+
+`fwl/tests/corpus/33_services`: 52 cases — selection to each of three backends, the declared slot count, UDP, TCP and UDP on one port, affinity, everything left untranslated, no backend, another number's backends, a forgery dropped before translation, rules reading the backend's identity and port, hairpin both ways, remembered and reselected backends, the reply translated back after an established rule, under Tier 2 and an implied block, and 5 sequences (adding a backend moves no flow, removing one moves only its flows, scale to zero and back, a frontend written and deleted at runtime, affinity switched on) — 42 run on BPF as root, all three oracles agreeing, plus 10 refusals. `fwl/tests/unit/test_services.py` holds the stability property over random backend sets and plants 25 defects that each go red in the oracle they are in: no translation, no reverse, rules handed the untranslated packet, forgotten flows, the source port left out of the hash (both oracles); the xlate call removed, the reverse routing removed, affinity ignored, the liveness check skipped, a remembered backend never used or used for another number, no-backend read as "leave it", the hairpin's source or port wrong, the L4 checksum left alone (caught by the oracle's checksum recomputation), and a selection map filled by a modulo instead of rendezvous (BPF).
+
+They cannot prove `fd`'s derivation of the selection map (`tests/test_services.cc`, against the same golden vectors), the real checksum states of a veth, delivery through the stack, or LRU behaviour under pressure. `tests/system/test_services.py` runs the real `fd` with pods on veths: 12/12 under tcx and clsact.
 
 ## Compilation
 

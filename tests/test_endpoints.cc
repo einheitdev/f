@@ -831,5 +831,22 @@ TEST_F(EndpointsTest, ListShowsTheAddresses) {
   EXPECT_EQ(list["endpoints"][0]["mac"], "02:00:00:00:02:02");
 }
 
+TEST_F(EndpointsTest, ARelabelWithoutAZoneKeepsItsOwnAmongSeveral) {
+  // Services: a pods zone and the node's uplink. A pod is attached into
+  // pods; its relabel, which names no zone, stays there, and a fresh
+  // attach with no zone is still refused as ambiguous.
+  auto b = Bundle();
+  b.endpoint_zones = {"pods", "uplink"};
+  b.endpoint_zone_ids["uplink"] = 0x1234u;
+  ASSERT_EQ(Attach("vfe", 3, b, "pods")["ok"], true);
+  auto relabel = Attach("vfe", 1234, b);
+  EXPECT_EQ(relabel["ok"], true) << relabel.dump();
+  EXPECT_EQ(relabel["zone"], "pods");
+  EXPECT_EQ(relabel["relabelled"], true);
+  auto fresh = Attach("vapi", 2000, b);
+  EXPECT_TRUE(fresh.contains("error")) << fresh.dump();
+}
+
+
 }  // namespace
 }  // namespace f

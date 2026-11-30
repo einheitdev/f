@@ -115,3 +115,14 @@ def sync_routes(nodes, self_name, run=default_run):
 def link_exists(name):
   """Whether a network interface of that name exists here."""
   return os.path.exists(f"/sys/class/net/{name}")
+
+def uplink_of(addresses, run=default_run):
+  """The interface that holds one of `addresses` (the node's
+  InternalIPs), or None: where NodePorts arrive."""
+  text = run(["ip", "-j", "-4", "addr", "show"])
+  want = set(addresses)
+  for link in json.loads(text or "[]"):
+    for a in link.get("addr_info") or []:
+      if a.get("local") in want:
+        return link.get("ifname")
+  return None

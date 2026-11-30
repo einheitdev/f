@@ -2,7 +2,7 @@
 
 `f` can be a cluster's CNI: it gives pods their network and enforces NetworkPolicy, with the same compiled-and-verified datapath it runs on an appliance. This is RELEASE_GAP_MAP.md IV-A2, built on the runtime tables (IV-A1), the tc target attached per pod (IV-A4) and forwarding to endpoints (IV-A3).
 
-**Status: v0, verified on a two-node kind cluster** (see [Verified](#verified)). One L2 between nodes, IPv4, Services by kube-proxy. Read [Not done yet](#not-done-yet) before putting it anywhere that matters.
+**Status: v0, verified on a two-node kind cluster, with and without kube-proxy** (see [Verified](#verified)). One L2 between nodes, IPv4, Services translated by f itself (ClusterIP, NodePort to local backends). Read [Not done yet](#not-done-yet) before putting it anywhere that matters.
 
 ## What runs where
 
@@ -10,7 +10,7 @@
 |---|---|---|
 | `f-cni` | `/opt/cni/bin` on every node, run by the container runtime per pod | the pod's veth, its address from the node's podCIDR (host-local, in process), its routes, and `endpoint attach` in `fd` |
 | `fd` | the DaemonSet, privileged, host network | the datapath: one `@tc_ingress` and one `@tc_egress` program, attached to every pod's veth at runtime |
-| `f-agent` | the DaemonSet, beside `fd`, in the compiler image | watches the API; numbers identities; translates NetworkPolicies into one fwl policy over selector tables; keeps `fd`'s tables and endpoints in step; compiles only when the selectors change |
+| `f-agent` | the DaemonSet, beside `fd`, in the compiler image | watches the API; numbers identities; translates NetworkPolicies into one fwl policy over selector tables, and Services and EndpointSlices into the frontend and backend tables; keeps `fd`'s tables and endpoints in step; compiles only when the selectors change |
 
 `deploy/k8s/f-cni.yaml` is the DaemonSet, its RBAC and `fd`'s configuration. The pod's init containers copy `f-cni` onto the node, mount a bpffs at `/sys/fs/bpf` if the node has none, and compile the empty cluster's policy (`f-agent --bootstrap`) so `fd` has a bundle to boot; `fd` and `f-agent` then run side by side. The agent writes the CNI configuration (`/etc/cni/net.d/05-f.conflist`) only once `fd` runs the cluster policy, so the kubelet reports the node's network ready exactly when an ADD can succeed.
 
@@ -20,7 +20,7 @@ The agent runs in the compiler image (`f-compiler`), not in `fd`'s, because it c
 
 ## Installing
 
-Requirements: Linux 6.6 or later on the nodes (tcx; clsact is the fallback), a cluster created with no CNI, a controller manager that allocates node pod CIDRs (`--allocate-node-cidrs`, the default for kind and for kubeadm with a pod subnet), nodes on one L2, kube-proxy.
+Requirements: Linux 6.6 or later on the nodes (tcx; clsact is the fallback), a cluster created with no CNI, a controller manager that allocates node pod CIDRs (`--allocate-node-cidrs`, the default for kind and for kubeadm with a pod subnet), nodes on one L2. kube-proxy is optional: see [Without kube-proxy](#without-kube-proxy).
 
 ```
 $ ci/build.py image --cli-dir ../cli --ui-dir ../ui      # f:<tag>, f-compiler:<tag>
@@ -84,16 +84,19 @@ The agent turns every NetworkPolicy in the cluster into **one** fwl policy (`/va
 |---|---|---|
 | `ipcache` | `cidr4`, `value = ident` | every pod's `/32` and its identity; the nodes' addresses as host / remote-node |
 | `cidrcache` | `cidr4`, `value = ident` | one identity per prefix any ipBlock names (declared only when one does) |
-| `svc_vips` | `ipv4` | every Service's ClusterIP |
+| `services` | `service` | one frontend per ClusterIP and port: `<ip>:<port>/<proto>=<number>[+affinity]` |
+| `svc_backends` | `backend` | `<number>/<address>:<port>` per ready endpoint |
 | `iso_in`, `iso_eg` | `ident` | the identities some policy isolates for ingress / egress, and `init` |
 | `s_<digest>` | `ident` | one per selector: the identities it matches |
 
 A selector is a policy's subject (its namespace and podSelector), a peer (podSelector, namespaceSelector, both), a subject or peer narrowed to one number of a named port, or an ipBlock with its excepts. Its table's name is a digest of its canonical definition, so two policies that select the same pods share one table.
 
 ```
-@tc_ingress(pods)                      # what a pod sends
+endpoints pods { services = services } # Services translated at the veth
+
+@tc_ingress(pods)                      # what a pod sends, a Service's
+                                       # frontend already translated
 allow if conntrack(pkt).state in [established, related]
-allow if pkt.dst_ip in svc_vips        # judged after kube-proxy's DNAT, below
 drop if pkt.endpoint in iso_eg and not (<the sender's egress rules>)
 drop if ident(pkt.dst_ip, ipcache) in iso_in and not (<the destination's ingress rules>)
 allow
@@ -102,8 +105,7 @@ allow
 allow if conntrack(pkt).state in [established, related]
 allow if ident(pkt.src_ip, ipcache) == 1
 drop if pkt.endpoint in iso_in and not (<the receiver's ingress rules>)
-drop if ident(pkt.src_ip, ipcache) in iso_eg and not (<the sender's egress rules>)
-allow
+allow                                  # a Service reply: translated back
 ```
 
 One rule of a policy is `(pkt.endpoint in s_subject and ident(pkt.src_ip, ipcache) in s_peer and pkt.proto == tcp and pkt.dst_port == 80)`, read from whichever side of the connection the hook is on. Nothing is attached to the node's own interfaces: what arrives there is the stack's until it is delivered to a pod's veth, where the pod's `@tc_egress` program judges it.
@@ -115,7 +117,7 @@ A pod may send only from the address f-cni gave it. The zone's source check -- o
 This is what the rest of the policy stands on:
 
 - **ipBlock peers** are matched by address (the `cidrcache`), at the sender's hook as much as at the receiver's: without the check, a pod outside an allowed block could send from an address inside it. `agent/tests/test_oracle.py` holds exactly that case, and goes red with the check removed.
-- **Every check by address** -- the receiver's hook reading the sender from the ipcache, the other node's hooks, kube-proxy's DNAT -- believes the source.
+- **Every check by address** -- the receiver's hook reading the sender from the ipcache, the other node's hooks, a Service's translation -- believes the source.
 - **Conntrack** is keyed by addresses and ports: without the check, a pod could inject into another pod's established connection.
 
 `einheit-f show endpoints` (`spoofed`) shows the tally; `kubectl -n kube-system logs ds/f -c fd` shows nothing per packet.
@@ -124,13 +126,25 @@ This is what the rest of the policy stands on:
 
 NetworkPolicy allows a connection when the sender's egress policy and the receiver's ingress policy both allow it, and then allows its replies. Conntrack is one map per node, and a hit in **either** direction reads `established`. So a flow the sender's hook admits reads `established` at the receiver's hook on the same node -- the very first packet, not only later ones. Checked only at the receiver, the receiver's ingress policy would be bypassed by every pod on its own node. The translation oracle measures exactly that when the sender-side check is removed: every same-node pod reaches a pod that admits nothing, and only the pods of the other node are refused (`agent/tests/test_oracle.py`, the first vacuity test).
 
-So the destination's ingress policy is checked in the **sender's** hook, before conntrack admits the flow, with the destination's identity read from the ipcache and the sender's from `pkt.endpoint` -- which also means a pod cannot claim another pod's identity by forging its source address. The receiver's own hook checks it again for traffic nothing on this node admitted: other nodes, the node itself, the outside, and a Service's DNAT. Every node holds every pod's identity and every policy, so both checks give the same answer.
+So the destination's ingress policy is checked in the **sender's** hook, before conntrack admits the flow, with the destination's identity read from the ipcache and the sender's from `pkt.endpoint` -- which also means a pod cannot claim another pod's identity by forging its source address. The receiver's own hook checks it again for traffic nothing on this node admitted: other nodes, the node itself, the outside. The sender's egress policy is checked at the sender's hook only: a pod on another node was judged by its own node's hook, which holds every policy too. Every node holds every pod's identity and every policy, so both checks give the same answer.
 
 ### Services
 
-Services are kube-proxy's in this version. A pod's packet to a ClusterIP meets the sender's hook before kube-proxy's DNAT has picked a backend, but NetworkPolicy is about the backend pod. So the sender's hook admits a ClusterIP (`svc_vips`) unjudged, and the **receiver's** hook, which sees the packet after the DNAT, checks the sender's egress policy as well as its own ingress policy -- the sender's identity read by address, the receiver's as `pkt.endpoint`. That is the common case of an egress policy that allows DNS to `kube-dns` pods by selector: the pod resolves names through the DNS Service, and the e2e checks it.
+Services are f's own. The endpoints zone names the `services` table, so a pod's packet to a Service frontend is translated to one of its backends at the pod's own veth, **before** any rule reads it, and the reply is given the frontend back at the client's veth after its rules pass it (docs/FWL_V04_SPEC.md § Services). Every check above therefore reads the backend: the sender's egress policy and the backend's ingress policy are judged on the backend pod at the sender's hook, exactly as for a connection made to the pod's own address. A backend that is not a pod -- the API server behind the `kubernetes` Service, a hostNetwork pod -- is judged by its address like any destination, which closes the hole kube-proxy's version left (egress policy toward a non-pod backend through its ClusterIP).
 
-A Service whose backend is not a pod on an f veth -- the API server, a hostNetwork pod -- has no receiving hook, and egress policy toward it **through its ClusterIP** is not enforced. That waits for f's own service maps (rank B).
+The agent watches Services and EndpointSlices (`agent/f_agent/services.py`). Each ClusterIP and port is a frontend with a service number of its own (kept in `/var/lib/f/agent/services.json`), `+affinity` for `sessionAffinity: ClientIP`; each ready endpoint at the slice's port for that port's name is a backend (terminating-but-serving endpoints only when none is ready). A Service with no endpoint keeps its frontend, and its connections are refused. Scaling, a rollout, a new Service: a `table batch`, backends before their frontend and frontends removed before their backends, and never a compile. `fd` derives each service's selection table from the backends; removing a backend moves only that backend's flows, and adding one moves no established flow.
+
+ClientIP affinity is stateless: a client hashes to one slot whatever its source port, so it keeps its backend while that backend lives, with no timeout (`sessionAffinityConfig.clientIP.timeoutSeconds` is not read).
+
+A pod reaching itself through its Service (hairpin) is answered from the ClusterIP and is not policed, as a pod talking to itself is not.
+
+### Without kube-proxy
+
+f translates every pod's Service traffic, so where kube-proxy still runs it never sees a pod's packet to a ClusterIP (f has already translated it) and only serves the node's own processes. To run with none (kind: `networking.kubeProxyMode: none`; kubeadm: `--skip-phases=addon/kube-proxy`):
+
+- **Give the agent the API server's address.** It runs on the host network, and nothing translates a ClusterIP for the host: set `api-host` (an IP -- the agent's DNS is the cluster's, itself a Service) and `api-port` in the `f-cni-config` ConfigMap. They become `F_API_HOST` / `F_API_PORT`. The pods' own `kubernetes` Service (CoreDNS uses it) is translated by f to the API server's endpoints.
+- **NodePorts:** `nodeports: "1"` in the same ConfigMap. The agent adds an `uplink` endpoints zone, attaches the interface that holds the node's InternalIP to it, and writes `<node address>:<nodePort>` frontends with **this node's** backends. That is `externalTrafficPolicy: Local` -- the backend sees the client's own address -- for both policies: a node with no backend of its own does not serve the port, because sending the client to another node would need its source translated as well.
+- **Not served without kube-proxy:** a ClusterIP from the node's own processes and hostNetwork pods (that needs socket-level translation, cgroup `connect4`, which is not built); NodePort to another node's backend (needs SNAT); LoadBalancer and externalIPs; IPv6 and SCTP Services; ICMP errors about a translated flow.
 
 ### ipBlock
 
@@ -149,7 +163,7 @@ A named port resolves against the pod the traffic is delivered to: the subject f
 | a pod created, deleted, rescheduled; a Deployment scaled | no: ipcache and selector entries, an endpoint attach or relabel |
 | a pod or namespace relabelled | no: a new identity, its selector memberships, a relabel |
 | a new namespace, a new node | no |
-| a Service created or deleted | no: `svc_vips` |
+| a Service created, scaled, rolled out or deleted | no: `services` and `svc_backends` entries |
 | a NetworkPolicy created, deleted, or its selectors, peers or ports edited | yes, one |
 | a pod whose named port (used by a policy) has a number no other pod had | yes, one |
 
@@ -164,7 +178,6 @@ Pod churn is one `table batch` of everything added -- selectors, then the isolat
 - **SCTP.** fwl has no SCTP match. A port with protocol SCTP allows nothing, and the agent logs a warning naming the policy.
 - **IPv6.** Pods get IPv4 only; an IPv6 ipBlock matches nothing, with a warning.
 - **Traffic from the node to its own pods** is always allowed, as most CNIs do and as kubelet probes need. The oracle and its truth tables encode this.
-- **Egress to non-pod backends through a ClusterIP**, above.
 
 ## IV-A6: the translation oracle
 
@@ -180,13 +193,17 @@ The three oracles of fwl prove that a compiled policy, given its tables, does wh
 
 ## Datapath delivery
 
-IV-A3's `redirect to pods` -- delivering pod -> pod in the datapath, past the node's routing table -- is **off** by default (`f-agent --deliver` turns it on). With kube-proxy providing Services, the reply of a connection a pod made through a ClusterIP must go through the node's stack so kube-proxy can turn its source back into the ClusterIP; delivered straight to the client, it arrives from the backend's own address and the client's socket refuses it. Admitted traffic therefore takes the stack, as `allow` sends it. Delivery comes back with f's own service maps, which translate in the datapath.
+IV-A3's `redirect to pods` -- delivering pod -> pod in the datapath, past the node's routing table -- is **off** by default (`f-agent --deliver`, or `F_DELIVER=1`, turns it on). It used to have to be: kube-proxy turned a Service reply's source back into the ClusterIP in the node's stack, which delivery skips. f's own reverse translation runs at the client's `@tc_egress`, which a delivered frame passes through, so delivery is now compatible with Services; it stays off by default until it has run in a cluster.
 
 ## Verified
 
 - **Unit:** `tests/test_cni_*.cc` (spec shapes, IPAM idempotence, exhaustion, release and reuse order, every verb against a fake kernel and a fake `fd`, ZMTP against libzmq); `agent/tests` (translation and churn, the reconciler's ordering against a fake `fd`, the informer against a fake API server including 410 Gone, the oracle and its corpus).
 - **System, as root:** `tests/system/test_cni.py` -- the real `fd` in a node namespace, the real `f-cni` executed as a runtime does, the agent's translation and reconciler: ADD, relabel, one compile per policy change and none per pod, DEL, CHECK, STATUS, and re-attach after an `fd` restart. `tests/system/test_endpoint_robust.py` -- an endpoints-only bundle arms with no XDP interface while one whose only XDP zone is absent is still refused; a forged source is dropped and counted while the real one passes; a deleted veth's endpoint is dropped and its address reused; a clean restart under `on_stop: keep` loses nothing of a 1 kHz stream (against ~300 ms under `detach`), adopts every endpoint and keeps denying; an uninstall detaches even under `keep`.
 - **A real cluster:** `tests/e2e/kind_cni.py`, kind with two nodes and no other CNI: nodes Ready and CoreDNS addressed by f-cni; pod -> pod on a node and across, by IP, ClusterIP and DNS; a NetworkPolicy enforced on the same node and across, one compile per node; scaling a Deployment 2 -> 6 -> 1 -> 3 with no compile and every replica policed; deletion restoring traffic; agent restarts; every `fd` restarted while pods are probed throughout (288 allowed probes, none failed, no denied probe passed, every endpoint adopted, no agent re-attach); egress through Services; and the uninstall, after which neither node has `05-f.conflist` or `/opt/cni/bin/f-cni`. 9/9 on 2026-11-30.
+
+- **Services, as root:** `tests/system/test_services.py` -- the real `fd` in a node namespace, pods on veths, no kube-proxy and no iptables: TCP through a ClusterIP spread over three backends, UDP answered from the ClusterIP, NetworkPolicy judged on the backend, scale down and up with a connection held across both and no recompile, a backend behind the uplink, hairpin, no backend refused, affinity, reload and SIGKILL keeping the connection, a NodePort to a local backend that sees the client. 12/12 under tcx and clsact.
+- **A cluster without kube-proxy:** `tests/e2e/kind_services.py`, kind with `kubeProxyMode: none`, two nodes: no kube-proxy pod and no `KUBE-SERVICES` rule on either node, CoreDNS reaching the API server through the `kubernetes` ClusterIP; pods on both nodes reaching a Service by ClusterIP and by DNS name, answered by every replica; scaling 2 -> 4 -> 1 -> 3 with the answers following the running replicas within about 2 s and no compile; a NetworkPolicy on the backends enforced through the Service as directly, one compile per node; a NodePort with `externalTrafficPolicy: Local` answered on each node by that node's backend, which saw the other node's address; ClientIP affinity; hairpin; a Service with no endpoint refused. 8/8 on 2026-11-30.
+- **With kube-proxy still installed:** `tests/e2e/kind_cni.py` against the same images, 9/9 on 2026-11-30 -- ClusterIP and DNS through f's translation (kube-proxy bypassed), egress policy toward the DNS pods through the kube-dns ClusterIP, every fd restarted with 331 allowed probes and none failed.
 
 ## Operating
 
@@ -220,7 +237,7 @@ After the removal:
 
 Against "replace Cilium in a basic cluster":
 
-- **Services in the datapath** (ClusterIP with Maglev over runtime backend maps; then NodePort, `externalTrafficPolicy: Local`, session affinity, hairpin). kube-proxy is required, and egress policy to non-pod backends through a ClusterIP is not enforced.
+- **Services, the rest**: a ClusterIP from the node's own processes and hostNetwork pods without kube-proxy (socket-level translation, cgroup `connect4`); NodePort to another node's backend, so `externalTrafficPolicy: Cluster` on a node with no local backend (needs SNAT); LoadBalancer and externalIPs; IPv6 Services; ICMP errors about a translated flow; the affinity timeout; the upstream Service conformance suite.
 - **Encapsulation** (VXLAN / GENEVE) for nodes not on one L2, and with it cluster-wide identity allocation.
 - **Masquerade** of pod traffic leaving the cluster. Pods reach other pods, Services and nodes; reaching the internet needs the network to route the pod CIDR, or SNAT that f does not do yet.
 - **IPv6 / dual stack**, SCTP.

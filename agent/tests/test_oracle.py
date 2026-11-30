@@ -92,28 +92,60 @@ def services_of():
           for vip, pod in DOC["cluster"]["services"].items()]
 
 def test_the_oracle_catches_egress_judged_on_the_clusterip():
-  """Vacuity: without the receiver's egress check, a Service is a hole.
+  """Vacuity: policy judged before the translation is a hole.
 
-  The sender's hook admits a ClusterIP unjudged; if the receiver did
-  not ask the sender's egress policy, an egress-isolated pod would
-  reach any pod through its Service.
+  With f translating Services at the sender's veth, the sender's egress
+  policy and the destination's ingress policy are judged on the backend.
+  Hand the rules the packet as the client addressed it -- what judging
+  before the DNAT means -- and x/*, whose egress allows only `y`, is
+  refused the Service whose backend is in `y`: the rules see the
+  ClusterIP, which is no pod of `y`.
   """
-  case = next(c for c in CASES if c["name"] == "deny all egress in x")
+  case = next(c for c in CASES if c["name"] == "x egress only to y on "
+              "tcp/80")
   cluster = oracle.cluster_from_doc(case_doc(case))
-  real = translate._drop_unless
+  real = interpreter.translate_service
 
-  def without(guard, terms, site):
-    if site == "egress_at_receiver":
-      return []
-    return real(guard, terms, site)
-  translate._drop_unless = without
+  def late(packet, *a):
+    out = real(packet, *a)
+    out.packet = packet
+    return out
+  interpreter.translate_service = late
   try:
     bad = oracle.check(cluster, FWL, ends_of(cluster), [("TCP", 80)],
                        services=services_of())
   finally:
-    translate._drop_unless = real
-  assert bad and all("10.96.0." in b and b.startswith("x/") for b in bad), \
-    bad
+    interpreter.translate_service = real
+  assert any(b.startswith("x/") and "10.96.0.11" in b
+             and "datapath False" in b for b in bad), bad
+  assert all("10.96.0." in b for b in bad), bad
+
+def test_the_oracle_catches_a_service_left_untranslated():
+  """Vacuity: a datapath that leaves the ClusterIP alone goes red."""
+  case = next(c for c in CASES if c["name"] == "no policy allows everything")
+  cluster = oracle.cluster_from_doc(case_doc(case))
+  real = interpreter.translate_service
+  interpreter.translate_service = (
+    lambda packet, *a: interpreter.ServiceOutcome(packet=packet))
+  try:
+    bad = oracle.check(cluster, FWL, ends_of(cluster), [("TCP", 80)],
+                       services=services_of())
+  finally:
+    interpreter.translate_service = real
+  assert bad and all("10.96.0." in b for b in bad), bad
+
+def test_the_oracle_catches_a_reply_not_translated_back():
+  """Vacuity: a reply reaching the client from the backend's address."""
+  case = next(c for c in CASES if c["name"] == "no policy allows everything")
+  cluster = oracle.cluster_from_doc(case_doc(case))
+  real = interpreter.reverse_service
+  interpreter.reverse_service = lambda *a: None
+  try:
+    bad = oracle.check(cluster, FWL, ends_of(cluster), [("UDP", 81)],
+                       services=services_of())
+  finally:
+    interpreter.reverse_service = real
+  assert bad and all("reply was dropped" in b for b in bad), bad
 
 def test_the_oracle_catches_a_missing_sender_side_check():
   """Vacuity: drop the sender-side ingress check and the oracle sees it.

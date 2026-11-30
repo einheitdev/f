@@ -12,6 +12,7 @@ from lark.exceptions import VisitError
 from lark.indenter import Indenter
 
 from . import ast
+from . import service_lb
 from .errors import FwlError, FwlException, Span
 
 
@@ -114,7 +115,8 @@ def _span(token_or_tree) -> Span:
 # was guessed would be wrong silently, and `source` has no sensible
 # default at all.
 _TABLE_ATTRS = frozenset(
-  {"kind", "max", "source", "ttl", "writable", "value"}
+  {"kind", "max", "source", "ttl", "writable", "value", "backends",
+   "slots"}
 )
 
 # A table is either fed from outside (`source`) or written by rules
@@ -192,6 +194,77 @@ def _table_value(name: str, kind: str, attrs: dict) -> str | None:
       span=_span(tok),
     ))
   return value
+
+
+def _table_service_attrs(name: str, kind: str, attrs: dict,
+                         span: Span) -> tuple[str | None, int | None]:
+  """`backends` and `slots` of a Service frontend table, validated.
+
+  A frontend table (`kind = service`) names the backend table its
+  service numbers index and, optionally, the size of each service's
+  selection table; no other kind takes either. A frontend's value is
+  its service number, so `value` is not written on one.
+  """
+  for key in ("backends", "slots"):
+    if key in attrs and kind != "service":
+      raise FwlException(FwlError(
+        category="syntax",
+        message=(
+          f"table '{name}' is kind = {kind} and declares '{key}', which "
+          f"only a Service frontend table (kind = service) takes"
+        ),
+        span=_span(attrs[key]),
+      ))
+  if kind != "service":
+    return None, None
+  if "value" in attrs:
+    raise FwlException(FwlError(
+      category="syntax",
+      message=(
+        f"table '{name}' is kind = service, whose entries carry a "
+        f"service number; it takes no 'value'"
+      ),
+      span=_span(attrs["value"]),
+    ))
+  if "ttl" in attrs:
+    raise FwlException(FwlError(
+      category="syntax",
+      message=(
+        f"table '{name}' is kind = service and declares a 'ttl'; "
+        f"Service frontends are fed, never remembered by a rule"
+      ),
+      span=_span(attrs["ttl"]),
+    ))
+  tok = attrs.get("backends")
+  if tok is None or tok.type != "IDENTIFIER":
+    raise FwlException(FwlError(
+      category="syntax",
+      message=(
+        f"table '{name}' is kind = service and needs 'backends = "
+        f"<table>', the kind = backend table its service numbers index"
+      ),
+      span=_span(tok) if tok is not None else span,
+    ))
+  slots = service_lb.DEFAULT_SLOTS
+  stok = attrs.get("slots")
+  if stok is not None:
+    if stok.type != "INTEGER":
+      raise FwlException(FwlError(
+        category="syntax",
+        message=f"table '{name}' needs an integer 'slots', got '{stok}'",
+        span=_span(stok),
+      ))
+    slots = _parse_int(str(stok))
+    if not 1 <= slots <= service_lb.MAX_SLOTS:
+      raise FwlException(FwlError(
+        category="syntax",
+        message=(
+          f"table '{name}' declares slots = {slots}; a selection table "
+          f"has 1..{service_lb.MAX_SLOTS} slots"
+        ),
+        span=_span(stok),
+      ))
+  return str(tok), slots
 
 
 _PROTO_FROM_KEYWORD = {
@@ -416,6 +489,7 @@ class _ToAst(Transformer):
     kw_tok, name_tok = children[0], children[1]
     name = str(name_tok)
     source_check = True
+    services = None
     seen: set[str] = set()
     for key, value, span in children[2:]:
       if key in seen:
@@ -425,12 +499,15 @@ class _ToAst(Transformer):
           span=span,
         ))
       seen.add(key)
+      if key == "services":
+        services = ast.TableRef(name=value, span=span)
+        continue
       if key != "source_check":
         raise FwlException(FwlError(
           category="syntax",
           message=(
-            f"endpoints '{name}': unknown attribute '{key}' (the one "
-            f"attribute is source_check)"
+            f"endpoints '{name}': unknown attribute '{key}' (the "
+            f"attributes are services and source_check)"
           ),
           span=span,
         ))
@@ -444,8 +521,11 @@ class _ToAst(Transformer):
           span=span,
         ))
       source_check = value == "on"
-    return ast.EndpointsDecl(name=name, span=_span(kw_tok),
-                             source_check=source_check)
+    return ast.EndpointsDecl(
+      name=name, span=_span(kw_tok), source_check=source_check,
+      services=services,
+      backends=(ast.TableRef(name="", span=services.span)
+                if services is not None else None))
 
   # Action tuples are 7-tuples:
   #   (Action, span, counter_name, log_sample, redirect_zone,
@@ -706,6 +786,9 @@ class _ToAst(Transformer):
         span=span,
       ))
     value = _table_value(name, kind, attrs)
+    backends, slots = _table_service_attrs(name, kind, attrs, span)
+    if kind == "service":
+      value = "service"
     if "ttl" in attrs:
       if value is not None:
         raise FwlException(FwlError(
@@ -782,6 +865,7 @@ class _ToAst(Transformer):
     return ast.TableDecl(
       name=name, kind=kind, max_entries=max_entries, source=source,
       span=span, writable=_table_writable(name, attrs), value=value,
+      backends=backends, slots=slots,
     )
 
   def table_alias(self, children) -> ast.TableAlias:

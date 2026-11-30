@@ -1,0 +1,53 @@
+name: "a Service created while the policy runs is translated from its next packet"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+table_data:
+  services: []
+
+sequence:
+  - name: "no frontend yet: untouched"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40000, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "10.96.0.10"
+      service_stats: {}
+  - name: "backends, then the frontend"
+    table_add:
+      svc_backends: ["7/10.244.0.20:8080"]
+      services: ["10.96.0.10:80/tcp=7"]
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40001, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "10.244.0.20"
+      service_stats: {translated: 1, selected: 1}
+  - name: "the frontend is deleted: untouched again"
+    table_del:
+      services: ["10.96.0.10:80/tcp"]
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40002, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "10.96.0.10"
+      service_stats: {}

@@ -21,6 +21,8 @@
 #include <set>
 #include <utility>
 
+#include "f/services.h"
+
 namespace f {
 
 namespace {
@@ -204,10 +206,15 @@ auto FileHeader(const TableSpec& s) -> std::string {
       "{}"
       "Change it with `einheit-f table add|del|replace {}`, or edit\n"
       "it and run `einheit-f table reload {}`.",
-      s.name, TableKindName(s), s.valued ? ", value = ident" : "",
+      s.name, TableKindName(s),
+      s.valued && s.shape != TableKeyShape::kService ? ", value = ident"
+                                                       : "",
       s.max_entries,
-      s.valued ? "One entry per line: the key, a space, its identity.\n"
-               : "",
+      s.shape == TableKeyShape::kService
+          ? "One frontend per line: the key, a space, its service "
+            "number.\n"
+      : s.valued ? "One entry per line: the key, a space, its identity.\n"
+                 : "",
       s.name, s.name);
 }
 
@@ -219,7 +226,7 @@ auto Lines(const TableSpec& spec, const EntrySet& set)
   out.reserve(set.size());
   for (const auto& [k, v] : set) {
     auto line = FormatTableKey(spec, k);
-    if (spec.valued) line += " " + std::to_string(v);
+    if (spec.valued) line += " " + FormatTableValue(spec, v);
     out.push_back(std::move(line));
   }
   return out;
@@ -359,6 +366,18 @@ auto ApplyDiff(LiveTable& t, const Diff& d) -> std::optional<std::string> {
   for (const auto& k : d.dels) t.entries.erase(k);
   for (const auto& r : d.adds) t.entries.emplace(r.key, r.value);
   for (const auto& [r, _] : d.updates) t.entries[r.key] = r.value;
+  if (!t.on_change.empty()) {
+    // Services: the numbers whose backends this changed, so each
+    // selection map derived from this table is rebuilt for them alone.
+    std::set<uint32_t> numbers;
+    auto note = [&](const TableKey& k) {
+      numbers.insert(SvcBackendFromKey(k).first);
+    };
+    for (const auto& k : d.dels) note(k);
+    for (const auto& r : d.adds) note(r.key);
+    for (const auto& [r, _] : d.updates) note(r.key);
+    for (const auto& hook : t.on_change) hook(t, numbers);
+  }
   return std::nullopt;
 }
 
@@ -524,7 +543,13 @@ auto Row(const LiveTable& t, const TableStore& store) -> json {
       {"writes_since_load", t.writes_since_load},
       {"loaded_at", t.loaded_at_s},
   };
-  if (s.valued) row["value"] = "ident";
+  if (s.valued) {
+    row["value"] = s.shape == TableKeyShape::kService ? "service" : "ident";
+  }
+  if (!s.backends.empty()) {
+    row["backends"] = s.backends;
+    row["slots"] = s.slots;
+  }
   if (!s.learned) {
     row["source"] = s.source;
     row["count"] = t.entries.size();
@@ -566,7 +591,122 @@ auto ParseU32(std::string_view text) -> std::optional<uint32_t> {
   return static_cast<uint32_t>(n);
 }
 
+/// `<address>:<port>` -> (address in network order, port), or a
+/// sentence. The port is 1..65535.
+auto ParseAddrPort(std::string_view text)
+    -> std::expected<std::pair<uint32_t, uint16_t>, std::string> {
+  const auto colon = text.rfind(':');
+  if (colon == std::string_view::npos) {
+    return std::unexpected(std::format("'{}' has no :<port>", text));
+  }
+  const std::string addr(text.substr(0, colon));
+  uint32_t ip = 0;
+  if (inet_pton(AF_INET, addr.c_str(), &ip) != 1) {
+    return std::unexpected(
+        std::format("'{}' is not an IPv4 address", addr));
+  }
+  auto port = ParseU32(text.substr(colon + 1));
+  if (!port || *port == 0 || *port > UINT16_MAX) {
+    return std::unexpected(std::format(
+        "'{}' is not a port (1..65535)", text.substr(colon + 1)));
+  }
+  return std::make_pair(ip, static_cast<uint16_t>(*port));
+}
+
+/// `<vip>:<port>/<tcp|udp>` -> {__be32 vip; __be16 port; __u8 proto;
+/// __u8 pad}.
+auto ParseServiceKey(std::string_view text)
+    -> std::expected<TableKey, std::string> {
+  const auto slash = text.rfind('/');
+  if (slash == std::string_view::npos) {
+    return std::unexpected(std::format(
+        "'{}' is not a Service frontend, written "
+        "<address>:<port>/<tcp|udp>",
+        text));
+  }
+  const auto proto_text = text.substr(slash + 1);
+  uint8_t proto = 0;
+  if (proto_text == "tcp") {
+    proto = 6;
+  } else if (proto_text == "udp") {
+    proto = 17;
+  } else {
+    return std::unexpected(std::format(
+        "'{}': protocol '{}' is not tcp or udp", text, proto_text));
+  }
+  auto ap = ParseAddrPort(text.substr(0, slash));
+  if (!ap) return std::unexpected(std::format("'{}': {}", text, ap.error()));
+  TableKey key(8, 0);
+  const uint16_t port = htons(ap->second);
+  std::memcpy(key.data(), &ap->first, 4);
+  std::memcpy(key.data() + 4, &port, 2);
+  key[6] = proto;
+  return key;
+}
+
+/// `<number>/<address>:<port>` -> {__u32 number; __be32 ip; __be16
+/// port; __u16 pad}.
+auto ParseBackendKey(std::string_view text)
+    -> std::expected<TableKey, std::string> {
+  const auto slash = text.find('/');
+  if (slash == std::string_view::npos) {
+    return std::unexpected(std::format(
+        "'{}' is not a backend, written <service number>/<address>:<port>",
+        text));
+  }
+  auto number = ParseU32(text.substr(0, slash));
+  if (!number || *number == 0 || *number > kSvcNumberMask) {
+    return std::unexpected(std::format(
+        "'{}': the service number is 1..{}", text, kSvcNumberMask));
+  }
+  auto ap = ParseAddrPort(text.substr(slash + 1));
+  if (!ap) return std::unexpected(std::format("'{}': {}", text, ap.error()));
+  TableKey key(12, 0);
+  const uint16_t port = htons(ap->second);
+  std::memcpy(key.data(), &*number, 4);
+  std::memcpy(key.data() + 4, &ap->first, 4);
+  std::memcpy(key.data() + 8, &port, 2);
+  return key;
+}
+
+/// A frontend's value: `<number>` or `<number>+affinity`.
+auto ParseServiceValue(std::string_view text)
+    -> std::expected<uint32_t, std::string> {
+  bool affinity = false;
+  constexpr std::string_view kAffinity = "+affinity";
+  if (text.ends_with(kAffinity)) {
+    affinity = true;
+    text.remove_suffix(kAffinity.size());
+  }
+  auto n = ParseU32(text);
+  if (!n || *n == 0 || *n > kSvcNumberMask) {
+    return std::unexpected(std::format(
+        "'{}' is not a service number (1..{}, optionally +affinity)", text,
+        kSvcNumberMask));
+  }
+  return *n | (affinity ? kSvcAffinity : 0u);
+}
+
+/// `addr:port`, from network-order bytes.
+auto FormatAddrPort(const uint8_t* ip, const uint8_t* port) -> std::string {
+  char buf[INET_ADDRSTRLEN] = {};
+  inet_ntop(AF_INET, ip, buf, sizeof(buf));
+  uint16_t p = 0;
+  std::memcpy(&p, port, 2);
+  return std::format("{}:{}", buf, ntohs(p));
+}
+
 }  // namespace
+
+auto FormatTableValue(const TableSpec& spec, uint32_t value)
+    -> std::string {
+  if (spec.shape == TableKeyShape::kService) {
+    auto out = std::to_string(value & kSvcNumberMask);
+    if (value & kSvcAffinity) out += "+affinity";
+    return out;
+  }
+  return std::to_string(value);
+}
 
 auto CanonicalPrefix(const GeoipTrieEntry& e) -> GeoipTrieEntry {
   GeoipTrieEntry out = e;
@@ -639,6 +779,10 @@ auto TableKindName(const TableSpec& spec) -> std::string {
       return "ident";
     case TableKeyShape::kPort:
       return "port";
+    case TableKeyShape::kService:
+      return "service";
+    case TableKeyShape::kBackend:
+      return "backend";
   }
   return "?";
 }
@@ -653,6 +797,10 @@ auto TableKeySize(const TableSpec& spec) -> uint32_t {
       return 4;
     case TableKeyShape::kPort:
       return 2;
+    case TableKeyShape::kService:
+      return 8;
+    case TableKeyShape::kBackend:
+      return 12;
   }
   return 0;
 }
@@ -714,6 +862,10 @@ auto ParseTableKey(std::string_view text, const TableSpec& spec)
       std::memcpy(key.data(), &port, 2);
       return key;
     }
+    case TableKeyShape::kService:
+      return ParseServiceKey(item);
+    case TableKeyShape::kBackend:
+      return ParseBackendKey(item);
   }
   return std::unexpected("has a kind this daemon cannot parse");
 }
@@ -739,6 +891,13 @@ auto ParseTableRow(std::string_view text, const TableSpec& spec)
           "'{}' has no identity; this table maps each key to one, "
           "written <key>=<identity>",
           item));
+    }
+    if (spec.shape == TableKeyShape::kService) {
+      auto sv = ParseServiceValue(*value_text);
+      if (!sv) return std::unexpected(std::format("'{}': {}", item, sv.error()));
+      auto key = ParseTableKey(key_text, spec);
+      if (!key) return std::unexpected(key.error());
+      return TableRow{std::move(*key), *sv};
     }
     auto v = ParseU32(*value_text);
     if (!v) {
@@ -788,6 +947,18 @@ auto FormatTableKey(const TableSpec& spec, const TableKey& key)
       std::memcpy(&n, key.data(), 2);
       return std::to_string(n);
     }
+    case TableKeyShape::kService: {
+      if (key.size() < 8) return "?";
+      return std::format("{}/{}", FormatAddrPort(key.data(), key.data() + 4),
+                         key[6] == 6 ? "tcp" : key[6] == 17 ? "udp" : "?");
+    }
+    case TableKeyShape::kBackend: {
+      if (key.size() < 12) return "?";
+      uint32_t n = 0;
+      std::memcpy(&n, key.data(), 4);
+      return std::format("{}/{}", n,
+                         FormatAddrPort(key.data() + 4, key.data() + 8));
+    }
   }
   return "?";
 }
@@ -795,7 +966,7 @@ auto FormatTableKey(const TableSpec& spec, const TableKey& key)
 auto FormatTableRow(const TableSpec& spec, const TableRow& row)
     -> std::string {
   auto out = FormatTableKey(spec, row.key);
-  if (spec.valued) out += "=" + std::to_string(row.value);
+  if (spec.valued) out += "=" + FormatTableValue(spec, row.value);
   return out;
 }
 
@@ -1051,7 +1222,8 @@ auto BuildTableStore(
     const std::vector<TableSpec>& specs,
     const std::map<std::string, std::string>& aliases,
     const std::map<std::string, int>& fds, int64_t now_s,
-    const std::function<std::unique_ptr<TableMap>(int)>& make_map)
+    const std::function<std::unique_ptr<TableMap>(int)>& make_map,
+    const std::function<std::unique_ptr<SvcLbMap>(int)>& make_lb)
     -> TableStore {
   TableStore store;
   store.aliases = aliases;
@@ -1077,6 +1249,36 @@ auto BuildTableStore(
       }
     }
     store.tables.emplace(spec.name, std::move(t));
+  }
+  // Services: each frontend table's selection map follows its backend
+  // table. The hook runs inside the backend table's map change, so a
+  // batch that writes backends before frontends has every selection in
+  // place before the frontend that reads it appears.
+  for (const auto& spec : specs) {
+    if (spec.shape != TableKeyShape::kService || spec.lb_map.empty()) {
+      continue;
+    }
+    auto fd = fds.find(spec.lb_map);
+    auto back = store.tables.find(spec.backends);
+    if (fd == fds.end() || back == store.tables.end()) continue;
+    std::shared_ptr<SvcLbMap> lb = make_lb(fd->second);
+    if (lb == nullptr) continue;
+    back->second.on_change.push_back(
+        [lb, slots = spec.slots, name = spec.name](
+            const LiveTable& t, const std::set<uint32_t>& numbers) {
+          auto r = SyncSvcLb(*lb, slots, t.entries, &numbers);
+          if (!r) {
+            spdlog::error("services '{}': the selection of {} service(s) "
+                          "could not be rewritten ({}); their new "
+                          "connections reach the old backends until the "
+                          "next load",
+                          name, numbers.size(), r.error());
+            return;
+          }
+          spdlog::info("services '{}': {} selection table(s) rewritten, "
+                       "{} removed",
+                       name, r->written, r->erased);
+        });
   }
   return store;
 }

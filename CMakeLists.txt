@@ -346,6 +346,7 @@ add_library(libf-engine STATIC
   src/nat_mgr.cc
   src/neigh_mgr.cc
   src/route_mgr.cc
+  src/services.cc
   src/tables.cc
   src/tc_egress.cc
   src/watcher.cc

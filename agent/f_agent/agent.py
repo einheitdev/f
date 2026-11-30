@@ -2,11 +2,16 @@
 
 RELEASE_GAP_MAP.md IV-A2. One per node (a DaemonSet), beside `fd`:
 
-  * watches Pods, Namespaces, NetworkPolicies and Nodes (kube.py);
+  * watches Pods, Namespaces, NetworkPolicies, Nodes, Services and
+    EndpointSlices (kube.py);
   * numbers identities (identity.py) and translates the policies into
     one fwl policy over selectors plus its tables (translate.py);
-  * makes `fd` enforce it -- table writes on pod churn, a compile and a
-    load only when the selectors change (reconcile.py);
+  * translates Services and their EndpointSlices into the frontend and
+    backend tables `fd` translates ClusterIPs with, so no kube-proxy is
+    needed (services.py);
+  * makes `fd` enforce it -- table writes on pod churn and on every
+    Service or endpoint change, a compile and a load only when the
+    selectors change (reconcile.py);
   * relabels each pod's endpoint from the provisional `init` identity
     f-cni attached it with, as soon as f-cni's record appears;
   * writes the CNI configuration once `fd` runs the policy, and routes
@@ -35,6 +40,7 @@ from f_agent import kube
 from f_agent import model
 from f_agent import node
 from f_agent import reconcile
+from f_agent import services as svcs
 from f_agent import translate
 from f_agent import uninstall
 
@@ -48,6 +54,8 @@ RESOURCES = (
    model.Policy, "policies"),
   ("nodes", "/api/v1/nodes", model.Node, "nodes"),
   ("services", "/api/v1/services", model.Service, "services"),
+  ("endpointslices", "/apis/discovery.k8s.io/v1/endpointslices",
+   model.EndpointSlice, "slices"),
 )
 
 class Store:
@@ -61,7 +69,7 @@ class Store:
 
   @staticmethod
   def _key(kind, obj):
-    if kind in ("pods", "networkpolicies", "services"):
+    if kind in ("pods", "networkpolicies", "services", "endpointslices"):
       return f"{obj.namespace}/{obj.name}"
     return obj.name
 
@@ -93,12 +101,14 @@ class Store:
 class Agent:
   """The loop: wait for a change, translate, reconcile."""
 
-  def __init__(self, args, fd, store, reconciler, allocator):
+  def __init__(self, args, fd, store, reconciler, allocator,
+               numbers=None):
     self.args = args
     self.fd = fd
     self.store = store
     self.rec = reconciler
     self.allocator = allocator
+    self.numbers = numbers if numbers is not None else svcs.Numbers()
     self.stop = threading.Event()
     self.conf_written = False
     self.removing = False
@@ -109,9 +119,18 @@ class Agent:
     extra = {f"{r.get('namespace')}/{r.get('pod')}": r["address"]
              for r in records.values() if r.get("namespace")}
     t0 = time.monotonic()
+    me = cluster.nodes.get(self.args.node_name)
+    if (getattr(self.rec.config, "nodeports", False) and me is not None
+        and not self.rec.uplink):
+      try:
+        self.rec.uplink = node.uplink_of(me.internal_ips)
+        LOG.info("nodeports: the uplink is %s", self.rec.uplink)
+      except Exception as exc:  # noqa: BLE001 - logged, retried next pass
+        LOG.warning("nodeports: cannot find the uplink: %s", exc)
     plan = translate.translate(cluster, self.allocator, self.rec.config,
-                               extra)
+                               extra, numbers=self.numbers)
     self.allocator.save()
+    self.numbers.save()
     stats = self.rec.sync(plan, records, node.link_exists)
     if stats["compiled"] or stats["entries"] or stats["relabels"]:
       LOG.info("sync: %s, %d table entries written, %d endpoints "
@@ -195,8 +214,12 @@ def build_parser():
                       "and tell fd to detach; then exit (the DaemonSet's "
                       "preStop hook)")
   p.add_argument("--deliver", action="store_true",
-                 help="deliver pod -> pod in the datapath (IV-A3); not "
-                      "with kube-proxy (docs/kubernetes.md)")
+                 default=env("F_DELIVER", "") == "1",
+                 help="deliver pod -> pod in the datapath (IV-A3)")
+  p.add_argument("--nodeports", action="store_true",
+                 default=env("F_NODEPORTS", "") == "1",
+                 help="serve NodePorts on this node's uplink, to this "
+                      "node's backends (docs/kubernetes.md)")
   p.add_argument("--no-routes", dest="routes", action="store_false",
                  help="do not route other nodes' podCIDRs")
   p.add_argument("--api-host", default=env("F_API_HOST"))
@@ -226,9 +249,13 @@ def main(argv=None):
     return 2
   config = translate.Config(node_name=args.node_name,
                             table_dir=args.table_dir, zone=args.zone,
-                            deliver=args.deliver)
-  LOG.info("node %s, zone %s, delivery %s", config.node_name,
-           config.zone, "on" if config.deliver else "off")
+                            deliver=args.deliver, nodeports=args.nodeports)
+  LOG.info("node %s, zone %s, delivery %s, NodePorts %s, API %s",
+           config.node_name, config.zone,
+           "on" if config.deliver else "off",
+           "on" if config.nodeports else "off",
+           f"{args.api_host}:{args.api_port or 443}" if args.api_host
+           else "the kubernetes Service")
   if args.pre_stop:
     namespace = args.namespace
     if not namespace:
@@ -262,7 +289,8 @@ def main(argv=None):
   client = kube.Client.in_cluster(args.api_host, args.api_port)
   informers = [kube.Informer(client, path, kind, store.apply)
                for kind, path, _f, _a in RESOURCES]
-  agent = Agent(args, fd, store, rec, allocator)
+  numbers = svcs.Numbers(os.path.join(args.state_dir, "services.json"))
+  agent = Agent(args, fd, store, rec, allocator, numbers)
 
   def stop(_sig, _frame):
     LOG.info("stopping")

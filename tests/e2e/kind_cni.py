@@ -8,7 +8,8 @@ deploy/k8s/f-cni.yaml, and checks, printing a transcript:
   1. every node goes Ready and every pod gets an address from its node's
      podCIDR -- CoreDNS included, which is the cluster's own proof;
   2. pods reach each other on one node and across nodes, by pod IP, by
-     Service ClusterIP (kube-proxy) and by DNS name;
+     Service ClusterIP (translated by f, kube-proxy present but
+     bypassed) and by DNS name;
   3. a NetworkPolicy -- the servers accept tcp/80 from role=frontend
      only -- takes effect: frontend still connects, `other` does not,
      on the same node and across; and it is exactly one compile per

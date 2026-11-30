@@ -43,6 +43,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -50,6 +51,7 @@
 #include <nlohmann/json.hpp>
 
 #include "f/bpf_loader.h"
+#include "f/services.h"
 
 namespace f {
 
@@ -102,6 +104,10 @@ auto ParseTableRow(std::string_view text, const TableSpec& spec)
 /// address for an address hash, decimal for an identity or a port.
 auto FormatTableKey(const TableSpec& spec, const TableKey& key)
     -> std::string;
+
+/// The canonical text of a value: the identity, or a frontend's
+/// service number with `+affinity` when bit 31 is set.
+auto FormatTableValue(const TableSpec& spec, uint32_t value) -> std::string;
 
 /// The canonical text of an entry as the verbs echo it: the key, then
 /// `=<identity>` for a value table.
@@ -175,6 +181,13 @@ struct LiveTable {
   /// "add", "del", "replace", "reload" or "batch"; empty until the
   /// first write.
   std::string last_op;
+  /// Services: called after every change to this table's map with the
+  /// table as it now stands and the service numbers the change touched
+  /// -- how a backend table keeps the selection maps derived from it
+  /// (f/services.h) in step. Empty for every other table.
+  std::vector<std::function<void(const LiveTable&,
+                                 const std::set<uint32_t>&)>>
+      on_change;
 };
 
 /// The tables of the running bundle, by full name.
@@ -233,12 +246,19 @@ inline constexpr size_t kTableListMax = 4096;
 /// object declares. Each table's mirror is read from its map, so it
 /// reports what the kernel holds rather than what the loader meant to
 /// write. `make_map` is injected for the tests.
+///
+/// Services: a frontend table's selection map (`lb_map`) is found in
+/// `fds` too, and its backend table is given an `on_change` hook that
+/// rederives the selection of every service number a write touches
+/// (f/services.h). `make_lb` is injected for the tests.
 auto BuildTableStore(
     const std::vector<TableSpec>& specs,
     const std::map<std::string, std::string>& aliases,
     const std::map<std::string, int>& fds, int64_t now_s,
     const std::function<std::unique_ptr<TableMap>(int)>& make_map =
-        MakeBpfTableMap) -> TableStore;
+        MakeBpfTableMap,
+    const std::function<std::unique_ptr<SvcLbMap>(int)>& make_lb =
+        MakeBpfSvcLbMap) -> TableStore;
 
 /// `table add <name> <entry>...`: insert every entry, or none.
 ///

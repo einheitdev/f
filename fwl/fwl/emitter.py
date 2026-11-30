@@ -540,6 +540,57 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     ),
   ),
   _MapKind(
+    r"fwl_svclb_(\d+)", MapScope.SHARED,
+    "Services: one selection table per service number of frontend "
+    "table <id>, which `fd` derives from that table's backend table at "
+    "every load and after every write to it. Bundle-global for the "
+    "reason the tables it is derived from are: every zone that "
+    "translates a frontend must pick the backend the others would",
+    lifetime=MapLifetime.EXTERNAL,
+    lifetime_why=(
+      "the contents are a function of the backend table's file, which "
+      "`fd` recomputes and rewrites at every load before any program "
+      "attaches. Adopting the pin keeps every service translatable "
+      "during the reload; the rewrite corrects whatever it held"
+    ),
+  ),
+  _MapKind(
+    r"fwl_svc_fwd", MapScope.SHARED,
+    "Services: the backend each translated flow was given, keyed by "
+    "the client's 5-tuple to the frontend. One per node, because a "
+    "flow is the node's, whichever endpoint sent it",
+    lifetime=MapLifetime.FLOW,
+    lifetime_why=(
+      "keyed by the 5-tuple, which no policy defines. Discarding it "
+      "on a reload would reselect every established flow, and a flow "
+      "whose slot had moved to a newer backend would be cut"
+    ),
+  ),
+  _MapKind(
+    r"fwl_svc_rev", MapScope.SHARED,
+    "Services: each translated flow's reply tuple -> the frontend the "
+    "reply is translated back to. Written by the client's @tc_ingress "
+    "and read by its @tc_egress, so it is one map for both",
+    lifetime=MapLifetime.FLOW,
+    lifetime_why=(
+      "keyed by the reply's 5-tuple. A reply whose entry is gone "
+      "reaches the client from the backend's own address and its "
+      "socket refuses it, so losing this map on a reload cuts every "
+      "connection made through a Service"
+    ),
+  ),
+  _MapKind(
+    r"fwl_svc_stats", MapScope.SHARED,
+    "Services: per-CPU counts of translations, selections, refusals "
+    "for want of a backend, reverse translations and hairpins. A "
+    "property of the node's datapath, read as one figure",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "a tally of what the running programs did. A reload starts it "
+      "again, as it starts the zone counters"
+    ),
+  ),
+  _MapKind(
     r"fwl_scratch", MapScope.PRIVATE,
     "per-packet per-CPU parse metadata for THIS object's tail-call "
     "chain; never pinned, or two split zones would cross-wire their "
@@ -617,7 +668,7 @@ def persistent_map_names(
       continue
     if kind.lifetime is not MapLifetime.FLOW:
       continue
-    if kind.base == "fwl_flow":
+    if kind.base in ("fwl_flow", SVC_FWD_MAP, SVC_REV_MAP):
       # Program-dependent, like a table: a unit that never reads
       # flow.<field> declares no such map, and naming it here would
       # send `fd` looking for a pin no object contains. Added below
@@ -644,7 +695,23 @@ def persistent_map_names(
       names.append("fwl_flow")
     for name in sorted(table_map_names(program)):
       names.append(name)
+    lb_names = service_lb_map_names(program)
+    if lb_names:
+      names.extend((SVC_FWD_MAP, SVC_REV_MAP))
+    for name in sorted(lb_names):
+      names.append(name)
   return tuple(names)
+
+
+def service_lb_map_names(program: "ast.Program") -> list[str]:
+  """The `fwl_svclb_<id>` of every frontend table a zone translates."""
+  out: list[str] = []
+  for e in getattr(program, "endpoints", ()):
+    if e.services is not None and e.services.table_id >= 0:
+      name = svc_lb_map(e.services.table_id)
+      if name not in out:
+        out.append(name)
+  return out
 
 
 def check_learned_name_collisions(program: "ast.Program") -> None:
@@ -1512,6 +1579,439 @@ def endpoint_stat_names(c_source: str) -> dict[int, str]:
       r"#define FWL_EP_STAT_(\w+)\s+(\d+)", c_source)
     if name != "SLOTS"
   }
+
+
+# --- Services: translation at the pod's veth --------------------------
+#
+# An endpoints zone that names `services = <table>` translates a packet
+# addressed to a Service frontend to one of the frontend's backends in
+# its @tc_ingress program, BEFORE the prelude parses it: every rule,
+# conntrack and delivery then read the backend, which is what
+# NetworkPolicy is judged on. The replies are translated back in the
+# zone's @tc_egress program AFTER the rules have passed them, so the
+# rules there read the reply as it travelled (from the backend), which
+# is also what conntrack holds. Between a client's socket and its veth
+# the Service address exists; everywhere else the flow is the backend.
+#
+# Selection is a table of FWL_SVC_SLOTS backends per service, filled by
+# `fd` from the backend table by rendezvous hashing
+# (`fwl/fwl/service_lb.py`, the one definition): the flow hashes to a
+# slot, the slot names a backend. A flow's choice is remembered in
+# `fwl_svc_fwd` for as long as the backend is still in the backend
+# table, so adding a backend moves no established flow; removing one
+# moves exactly that backend's flows, which reselect on their next
+# packet. `fwl_svc_rev` holds each translated flow's reply tuple and
+# the frontend it came from.
+#
+# A pod that reaches itself through its Service (hairpin) is translated
+# on both sides -- the source becomes the Service address -- and handed
+# straight back into the pod with bpf_redirect_peer: the kernel drops a
+# packet that arrives from the pod's own address, and the stack would
+# route it back through the pod's egress program, which never admitted
+# it. A pod talking to itself is not policed, as it is not without
+# Services.
+#
+# Rewrites use the skb helpers, not XDP's direct writes: a pod's packet
+# on a veth is usually CHECKSUM_PARTIAL, whose L4 checksum field holds
+# only the pseudo-header sum, and `bpf_l4_csum_replace` is what updates
+# it correctly for that state and for every other.
+SVC_FLOW_MAX = 65536
+SVC_FWD_MAP = "fwl_svc_fwd"
+SVC_REV_MAP = "fwl_svc_rev"
+SVC_STATS_MAP = "fwl_svc_stats"
+
+
+def svc_lb_map(table_id: int) -> str:
+  """The selection map `fd` derives for frontend table `table_id`."""
+  return f"fwl_svclb_{table_id}"
+
+
+_SVC_DECL_TEMPLATE = """\
+// Services. `include/f/services.h` holds the same layouts for fd.
+#define FWL_SVC_SLOTS {slots}u
+#define FWL_SVC_NUMBER_MASK 0x00FFFFFFu
+#define FWL_SVC_AFFINITY 0x80000000u
+#define FWL_SVC_REV_HAIRPIN 1
+
+#define FWL_SVC_STAT_TRANSLATED 0
+#define FWL_SVC_STAT_SELECTED   1
+#define FWL_SVC_STAT_NO_BACKEND 2
+#define FWL_SVC_STAT_REVERSED   3
+#define FWL_SVC_STAT_HAIRPIN    4
+#define FWL_SVC_STAT_ERROR      5
+#define FWL_SVC_STAT_SLOTS      6
+
+struct fwl_svc_key {{
+  __be32 vip;
+  __be16 port;
+  __u8 proto;
+  __u8 pad;
+}};
+
+struct fwl_be_key {{
+  __u32 number;
+  __be32 ip;
+  __be16 port;
+  __u16 pad;
+}};
+
+struct fwl_be {{
+  __be32 ip;
+  __be16 port;
+  __u16 pad;
+}};
+
+struct fwl_svc_lb {{
+  __u32 count;
+  __u32 pad;
+  struct fwl_be slot[{slots}];
+}};
+
+struct fwl_svc_flow {{
+  __be32 saddr;
+  __be32 daddr;
+  __be16 sport;
+  __be16 dport;
+  __u8 proto;
+  __u8 pad[3];
+}};
+
+struct fwl_svc_fwd_val {{
+  __be32 ip;
+  __be16 port;
+  __u16 pad;
+  __u32 number;
+}};
+
+struct fwl_svc_rev_val {{
+  __be32 addr;
+  __be16 port;
+  __u8 flags;
+  __u8 pad;
+}};
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __type(key, struct fwl_svc_key);
+  __type(value, __u32);
+  __uint(max_entries, {svc_max});
+}} {svc_map} SEC(".maps");
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __type(key, struct fwl_be_key);
+  __type(value, __u8);
+  __uint(max_entries, {be_max});
+}} {be_map} SEC(".maps");
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __type(key, __u32);
+  __type(value, struct fwl_svc_lb);
+  __uint(max_entries, {svc_max});
+}} {lb_map} SEC(".maps");
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __type(key, struct fwl_svc_flow);
+  __type(value, struct fwl_svc_fwd_val);
+  __uint(max_entries, {flow_max});
+}} {fwd_map} SEC(".maps");
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __type(key, struct fwl_svc_flow);
+  __type(value, struct fwl_svc_rev_val);
+  __uint(max_entries, {flow_max});
+}} {rev_map} SEC(".maps");
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, FWL_SVC_STAT_SLOTS);
+  __type(key, __u32);
+  __type(value, __u64);
+}} {stats_map} SEC(".maps");
+"""
+
+_SVC_HELPERS_TEMPLATE = """\
+static __always_inline void fwl_svc_stat(__u32 slot) {{
+  __u64 *c = bpf_map_lookup_elem(&{stats_map}, &slot);
+  if (c) __sync_fetch_and_add(c, 1);
+}}
+
+// MurmurHash3's finaliser, and the flow hash built from it: the same
+// arithmetic as fwl/fwl/service_lb.py, on host-order values.
+static __always_inline __u32 fwl_svc_mix(__u32 h) {{
+  h ^= h >> 16;
+  h *= 0x85EBCA6Bu;
+  h ^= h >> 13;
+  h *= 0xC2B2AE35u;
+  h ^= h >> 16;
+  return h;
+}}
+
+static __always_inline __u32 fwl_svc_flow_hash(
+    const struct fwl_svc_flow *f, int affinity) {{
+  __u32 h = fwl_svc_mix(0x9E3779B9u ^ bpf_ntohl(f->saddr));
+  h = fwl_svc_mix(h ^ bpf_ntohl(f->daddr));
+  __u32 sport = affinity ? 0 : bpf_ntohs(f->sport);
+  h = fwl_svc_mix(h ^ ((sport << 16) | bpf_ntohs(f->dport)));
+  return fwl_svc_mix(h ^ f->proto);
+}}
+
+// Untagged IPv4 with no options, TCP or UDP, not a fragment: the one
+// shape a frontend can be translated in. Anything else is left alone
+// and meets the policy as it is. Returns the protocol, or 0.
+static __always_inline __u8 fwl_svc_parse(struct __sk_buff *ctx,
+                                          struct fwl_svc_flow *f) {{
+  void *data = (void *)(long)ctx->data;
+  void *data_end = (void *)(long)ctx->data_end;
+  struct ethhdr *eth = data;
+  if ((void *)(eth + 1) > data_end) return 0;
+  if (eth->h_proto != bpf_htons(ETH_P_IP)) return 0;
+  struct iphdr *ip = (void *)(eth + 1);
+  if ((void *)(ip + 1) > data_end) return 0;
+  if (ip->ihl != 5) return 0;
+  if (ip->frag_off & bpf_htons(0x3FFF)) return 0;
+  if (ip->protocol != IPPROTO_TCP && ip->protocol != IPPROTO_UDP) return 0;
+  __be16 *ports = (void *)(ip + 1);
+  if ((void *)(ports + 2) > data_end) return 0;
+  f->saddr = ip->saddr;
+  f->daddr = ip->daddr;
+  f->sport = ports[0];
+  f->dport = ports[1];
+  f->proto = ip->protocol;
+  return ip->protocol;
+}}
+
+#define FWL_SVC_IP_OFF  14
+#define FWL_SVC_IP_CSUM (FWL_SVC_IP_OFF + 10)
+#define FWL_SVC_SADDR   (FWL_SVC_IP_OFF + 12)
+#define FWL_SVC_DADDR   (FWL_SVC_IP_OFF + 16)
+#define FWL_SVC_SPORT   (FWL_SVC_IP_OFF + 20)
+#define FWL_SVC_DPORT   (FWL_SVC_IP_OFF + 22)
+
+// Rewrite one address and its port, fixing the IPv4 header checksum and
+// the L4 checksum (pseudo-header for the address, plain for the port).
+// A UDP checksum of 0 means "none" and stays 0 (BPF_F_MARK_MANGLED_0).
+// Invalidates every packet pointer. 0, or -1 on a helper failure.
+static __always_inline int fwl_svc_rewrite(
+    struct __sk_buff *ctx, __u8 proto, __u32 addr_off, __be32 from_a,
+    __be32 to_a, __u32 port_off, __be16 from_p, __be16 to_p) {{
+  __u32 csum_off = FWL_SVC_IP_OFF + 20 + (proto == IPPROTO_TCP ? 16 : 6);
+  __u64 mangled = proto == IPPROTO_UDP ? BPF_F_MARK_MANGLED_0 : 0;
+  if (from_a != to_a) {{
+    if (bpf_l4_csum_replace(ctx, csum_off, from_a, to_a,
+                            mangled | BPF_F_PSEUDO_HDR | sizeof(to_a)))
+      return -1;
+    if (bpf_l3_csum_replace(ctx, FWL_SVC_IP_CSUM, from_a, to_a,
+                            sizeof(to_a)))
+      return -1;
+    if (bpf_skb_store_bytes(ctx, addr_off, &to_a, sizeof(to_a), 0))
+      return -1;
+  }}
+  if (from_p != to_p) {{
+    if (bpf_l4_csum_replace(ctx, csum_off, from_p, to_p,
+                            mangled | sizeof(to_p)))
+      return -1;
+    if (bpf_skb_store_bytes(ctx, port_off, &to_p, sizeof(to_p), 0))
+      return -1;
+  }}
+  return 0;
+}}
+
+// Hand a hairpinned frame back into the pod it came from, its MACs
+// swapped as the node's side of the veth would have addressed it.
+static __always_inline int fwl_svc_hairpin(struct __sk_buff *ctx) {{
+  __u8 macs[12];
+  if (bpf_skb_load_bytes(ctx, 0, macs, sizeof(macs))) return XDP_DROP;
+  __u8 swapped[12];
+  __builtin_memcpy(swapped, macs + 6, 6);
+  __builtin_memcpy(swapped + 6, macs, 6);
+  if (bpf_skb_store_bytes(ctx, 0, swapped, sizeof(swapped), 0))
+    return XDP_DROP;
+  fwl_svc_stat(FWL_SVC_STAT_HAIRPIN);
+  return bpf_redirect_peer(ctx->ifindex, 0);
+}}
+"""
+
+_SVC_XLATE_TEMPLATE = """\
+// @tc_ingress: translate a packet to a Service frontend, before the
+// policy reads it. FWL_CONTINUE to go on to the rules (translated or
+// not); a verdict otherwise.
+static __always_inline int fwl_svc_xlate(struct __sk_buff *ctx) {{
+  struct fwl_svc_flow f = {{}};
+  __u8 proto = fwl_svc_parse(ctx, &f);
+  if (!proto) return FWL_CONTINUE;
+
+  // The reply of a pod that reached itself through its Service.
+  struct fwl_svc_rev_val *hr = bpf_map_lookup_elem(&{rev_map}, &f);
+  if (hr && (hr->flags & FWL_SVC_REV_HAIRPIN)) {{
+    __be32 vip = hr->addr;
+    __be16 vport = hr->port;
+    if (fwl_svc_rewrite(ctx, proto, FWL_SVC_SADDR, f.saddr, vip,
+                        FWL_SVC_SPORT, f.sport, vport) ||
+        fwl_svc_rewrite(ctx, proto, FWL_SVC_DADDR, f.daddr, f.saddr,
+                        FWL_SVC_DPORT, f.dport, f.dport)) {{
+      fwl_svc_stat(FWL_SVC_STAT_ERROR);
+      return XDP_DROP;
+    }}
+    return fwl_svc_hairpin(ctx);
+  }}
+
+  struct fwl_svc_key k = {{
+    .vip = f.daddr, .port = f.dport, .proto = proto, .pad = 0 }};
+  __u32 *sv = bpf_map_lookup_elem(&{svc_map}, &k);
+  if (!sv) return FWL_CONTINUE;
+  __u32 number = *sv & FWL_SVC_NUMBER_MASK;
+  int affinity = (*sv & FWL_SVC_AFFINITY) != 0;
+
+  // The backend this flow already has, if it is still a backend.
+  struct fwl_be be = {{}};
+  int fresh = 1;
+  struct fwl_svc_fwd_val *fw = bpf_map_lookup_elem(&{fwd_map}, &f);
+  if (fw && fw->number == number) {{
+    struct fwl_be_key bk = {{
+      .number = number, .ip = fw->ip, .port = fw->port, .pad = 0 }};
+    if (bpf_map_lookup_elem(&{be_map}, &bk)) {{
+      be.ip = fw->ip;
+      be.port = fw->port;
+      fresh = 0;
+    }}
+  }}
+  if (fresh) {{
+    struct fwl_svc_lb *lb = bpf_map_lookup_elem(&{lb_map}, &number);
+    if (!lb || lb->count == 0) {{
+      fwl_svc_stat(FWL_SVC_STAT_NO_BACKEND);
+      return XDP_DROP;
+    }}
+    __u32 idx = fwl_svc_flow_hash(&f, affinity) % FWL_SVC_SLOTS;
+    // The verifier does not carry a range through `%`, and clang drops
+    // a bound it can prove redundant; the empty asm keeps the bound in
+    // the program for the verifier to read.
+    asm volatile("" : "+r"(idx));
+    if (idx >= FWL_SVC_SLOTS) return XDP_DROP;
+    be = lb->slot[idx];
+    if (!be.ip) {{
+      fwl_svc_stat(FWL_SVC_STAT_NO_BACKEND);
+      return XDP_DROP;
+    }}
+    struct fwl_svc_fwd_val nv = {{
+      .ip = be.ip, .port = be.port, .pad = 0, .number = number }};
+    bpf_map_update_elem(&{fwd_map}, &f, &nv, BPF_ANY);
+    fwl_svc_stat(FWL_SVC_STAT_SELECTED);
+  }}
+
+  // The reply's tuple, and the frontend it is translated back to.
+  int hairpin = be.ip == f.saddr;
+  struct fwl_svc_flow rk = {{}};
+  rk.saddr = be.ip;
+  rk.daddr = hairpin ? f.daddr : f.saddr;
+  rk.sport = be.port;
+  rk.dport = f.sport;
+  rk.proto = proto;
+  struct fwl_svc_rev_val want = {{
+    .addr = f.daddr, .port = f.dport,
+    .flags = hairpin ? FWL_SVC_REV_HAIRPIN : 0, .pad = 0 }};
+  struct fwl_svc_rev_val *have = bpf_map_lookup_elem(&{rev_map}, &rk);
+  if (!have || have->addr != want.addr || have->port != want.port ||
+      have->flags != want.flags)
+    bpf_map_update_elem(&{rev_map}, &rk, &want, BPF_ANY);
+
+  if (fwl_svc_rewrite(ctx, proto, FWL_SVC_DADDR, f.daddr, be.ip,
+                      FWL_SVC_DPORT, f.dport, be.port)) {{
+    fwl_svc_stat(FWL_SVC_STAT_ERROR);
+    return XDP_DROP;
+  }}
+  fwl_svc_stat(FWL_SVC_STAT_TRANSLATED);
+  if (hairpin) {{
+    if (fwl_svc_rewrite(ctx, proto, FWL_SVC_SADDR, f.saddr, f.daddr,
+                        FWL_SVC_SPORT, f.sport, f.sport)) {{
+      fwl_svc_stat(FWL_SVC_STAT_ERROR);
+      return XDP_DROP;
+    }}
+    return fwl_svc_hairpin(ctx);
+  }}
+  return FWL_CONTINUE;
+}}
+"""
+
+_SVC_OUT_TEMPLATE = """\
+// @tc_egress: translate a reply back to the frontend its flow was
+// addressed to, after the policy passed it. Every TC_ACT_OK of this
+// program returns through here.
+static __always_inline int fwl_svc_out(struct __sk_buff *ctx) {{
+  struct fwl_svc_flow f = {{}};
+  __u8 proto = fwl_svc_parse(ctx, &f);
+  if (!proto) return XDP_PASS;
+  struct fwl_svc_rev_val *rv = bpf_map_lookup_elem(&{rev_map}, &f);
+  if (!rv || (rv->flags & FWL_SVC_REV_HAIRPIN)) return XDP_PASS;
+  __be32 addr = rv->addr;
+  __be16 port = rv->port;
+  if (fwl_svc_rewrite(ctx, proto, FWL_SVC_SADDR, f.saddr, addr,
+                      FWL_SVC_SPORT, f.sport, port)) {{
+    fwl_svc_stat(FWL_SVC_STAT_ERROR);
+    return XDP_DROP;
+  }}
+  fwl_svc_stat(FWL_SVC_STAT_REVERSED);
+  return XDP_PASS;
+}}
+
+static __always_inline int fwl_svc_out_r(struct __sk_buff *ctx, int r) {{
+  return r == XDP_PASS ? fwl_svc_out(ctx) : r;
+}}
+"""
+
+SVC_XLATE_CALL = (
+  "  {\n"
+  "    int _svc = fwl_svc_xlate(ctx);\n"
+  "    if (_svc != FWL_CONTINUE) return _svc;\n"
+  "  }\n"
+)
+
+
+def service_stat_names(c_source: str) -> dict[int, str]:
+  """Slot -> name for `fwl_svc_stats`, read off the emitted #defines."""
+  return {
+    int(n): name.lower() for name, n in re.findall(
+      r"#define FWL_SVC_STAT_(\w+)\s+(\d+)", c_source)
+    if name != "SLOTS"
+  }
+
+
+def _emit_services(
+  e: ast.EndpointsDecl, decls: dict[str, ast.TableDecl], hook: str,
+  pinned: bool,
+) -> tuple[str, str]:
+  """(map declarations, helpers) for a tc object of a Services zone."""
+  svc_decl = decls[e.services.resolved]
+  be_decl = decls[e.backends.resolved]
+  names = MapNames()
+  fmt = {
+    "slots": svc_decl.slots,
+    "svc_max": svc_decl.max_entries,
+    "be_max": be_decl.max_entries,
+    "flow_max": SVC_FLOW_MAX,
+    "svc_map": names.table(e.services.table_id),
+    "be_map": names.table(e.backends.table_id),
+    "lb_map": svc_lb_map(e.services.table_id),
+    "fwd_map": SVC_FWD_MAP,
+    "rev_map": SVC_REV_MAP,
+    "stats_map": SVC_STATS_MAP,
+  }
+  decl = _maybe_pin(_SVC_DECL_TEMPLATE.format(**fmt), pinned)
+  helpers = _SVC_HELPERS_TEMPLATE.format(**fmt)
+  if hook == ast.HOOK_TC_INGRESS:
+    helpers += _SVC_XLATE_TEMPLATE.format(**fmt)
+  else:
+    helpers += _SVC_OUT_TEMPLATE.format(**fmt)
+  return decl, helpers
+
+
+def _route_through_svc_out(text: str) -> str:
+  """Every pass of a @tc_egress body, through the reverse translation."""
+  text = text.replace("return XDP_PASS;", "return fwl_svc_out(ctx);")
+  return text.replace("return _r;", "return fwl_svc_out_r(ctx, _r);")
 
 
 _RL_FIELD_TO_C = {
@@ -5589,10 +6089,27 @@ def _emit_zone_source(
         pinned_shared,
       )
 
+  # Services: the frontend, backend and selection maps and the flow
+  # maps, and the translation that runs before the prelude (ingress) or
+  # behind every pass (egress).
+  svc_zone = next(
+    (e for e in (endpoints or ())
+     if target.is_tc and e.name == zone_name and e.services is not None),
+    None)
+  svc_decl = ""
+  if svc_zone is not None:
+    svc_decl, svc_helpers = _emit_services(
+      svc_zone, tables or {}, zp.hook.kind, pinned_shared)
+    route_helpers += svc_helpers
+    if zp.hook.kind == ast.HOOK_TC_INGRESS:
+      tc_pull += SVC_XLATE_CALL
+  svc_egress = (svc_zone is not None
+                and zp.hook.kind == ast.HOOK_TC_EGRESS)
+
   maps_block = (
     f"{log_decl}{log_sample_decl}{counter_decl}{rl_maps}{geoip_block}"
     f"{table_block}{conntrack_decl}{nat_decl}{devmaps}{rl_t2_block}"
-    f"{endpoint_decl}{ep_addr_decl}{ep_decl}{guard_decl}"
+    f"{endpoint_decl}{ep_addr_decl}{ep_decl}{guard_decl}{svc_decl}"
   )
 
   if plan.split:
@@ -5601,6 +6118,8 @@ def _emit_zone_source(
       names, zp, plan, counter_slots, ct_create, zone_name,
       tc_pull + prelude, nat_denat, redirect_create,
     )
+    if svc_egress:
+      programs = _route_through_svc_out(programs)
     scratch_struct = _emit_scratch_struct(zp)
     # The scratch + prog_array are object-private transients (per-packet
     # per-CPU metadata; this zone's own stage table). They must NOT pin
@@ -5641,6 +6160,9 @@ char _license[] SEC("license") = "GPL";
       for i, r in enumerate(zp.rules)
     )
     final_stmt = _emit_final_stmt(zp, ct_create)
+  if svc_egress:
+    body = _route_through_svc_out(body)
+    final_stmt = _route_through_svc_out(final_stmt)
 
   src = f"""{_HEADER}{tc_decl}
 {maps_block}

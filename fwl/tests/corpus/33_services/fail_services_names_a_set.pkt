@@ -1,0 +1,20 @@
+name: "services names a table that is not kind = service"
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 64
+    source = "/var/lib/f/tables/ipcache.txt"
+    writable = true
+  }
+
+  endpoints pods { services = ipcache }
+
+  @tc_ingress(pods)
+  allow
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false

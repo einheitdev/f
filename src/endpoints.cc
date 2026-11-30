@@ -674,7 +674,17 @@ auto AttachEndpoint(EndpointMgr& mgr, const ZoneBundleHandles& bundle,
                     EndpointIdentityMap* map, const EndpointRequest& req,
                     EndpointAddressMap* addr_map) -> json {
   const auto t0 = std::chrono::steady_clock::now();
-  auto zone = ResolveZone(bundle, req.zone);
+  // A relabel that names no zone keeps the endpoint's own: with several
+  // endpoints zones (pods, the uplink) an agent relabelling a pod must
+  // not have to say again where it was attached.
+  std::string asked = req.zone;
+  if (asked.empty()) {
+    if (auto known = mgr.endpoints.find(req.ifname);
+        known != mgr.endpoints.end()) {
+      asked = known->second.zone;
+    }
+  }
+  auto zone = ResolveZone(bundle, asked);
   if (!zone) return Refusal(zone.error());
   const uint32_t ident = static_cast<uint32_t>(req.ident.value_or(0));
   if (ident == 0) return Refusal("an attach needs an identity other than 0");

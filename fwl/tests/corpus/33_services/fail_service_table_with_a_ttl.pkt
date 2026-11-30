@@ -1,0 +1,24 @@
+name: "a frontend table is fed, never remembered"
+source_fw: |
+  table services {
+    kind = service
+    max = 8
+    backends = b
+    ttl = 60
+  }
+  table b {
+    kind = backend
+    max = 8
+    source = "/y"
+  }
+
+  endpoints pods { services = services }
+
+  @tc_ingress(pods)
+  allow
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false

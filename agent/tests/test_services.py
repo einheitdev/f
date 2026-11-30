@@ -1,0 +1,234 @@
+"""Services and EndpointSlices into the frontend and backend tables:
+what is written, what never compiles, and in what order fd sees it."""
+
+import os
+
+from f_agent import identity as ids
+from f_agent import model
+from f_agent import reconcile
+from f_agent import services as svcs
+from f_agent import translate
+from test_reconcile import env  # noqa: F401 - the fixture
+
+WEB = {
+  "metadata": {"namespace": "web", "name": "web"},
+  "spec": {"clusterIP": "10.96.0.10", "clusterIPs": ["10.96.0.10"],
+           "type": "ClusterIP",
+           "ports": [{"name": "http", "port": 80, "protocol": "TCP",
+                      "targetPort": "http"},
+                     {"name": "dns", "port": 53, "protocol": "UDP",
+                      "targetPort": 5353}]},
+}
+
+def slice_doc(name, addrs, ready=True, terminating=False, node="n1",
+              service="web"):
+  return {
+    "metadata": {"namespace": "web", "name": name,
+                 "labels": {"kubernetes.io/service-name": service}},
+    "addressType": "IPv4",
+    "ports": [{"name": "http", "port": 8080, "protocol": "TCP"},
+              {"name": "dns", "port": 5353, "protocol": "UDP"}],
+    "endpoints": [{"addresses": [a], "nodeName": node,
+                   "conditions": {"ready": ready, "serving": True,
+                                  "terminating": terminating}}
+                  for a in addrs],
+  }
+
+def cluster(addrs=("10.244.1.20", "10.244.1.21"), svc=None, slices=None):
+  c = model.Cluster()
+  c.nodes["n1"] = model.Node("n1", ("172.18.0.2",), "10.244.1.0/24")
+  c.nodes["n2"] = model.Node("n2", ("172.18.0.3",), "10.244.2.0/24")
+  s = model.Service.from_api(svc or WEB)
+  c.services[s.key] = s
+  for doc in slices if slices is not None else [slice_doc("web-1", addrs)]:
+    sl = model.EndpointSlice.from_api(doc)
+    c.slices[sl.key] = sl
+  return c
+
+def test_the_api_objects_are_read():
+  s = model.Service.from_api(WEB)
+  assert s.cluster_ips == ("10.96.0.10",)
+  assert [(p.name, p.port, p.protocol) for p in s.ports] == [
+    ("http", 80, "TCP"), ("dns", 53, "UDP")]
+  sl = model.EndpointSlice.from_api(slice_doc("x", ["10.244.1.20"]))
+  assert sl.service == "web"
+  assert sl.endpoints[0] == model.Endpoint("10.244.1.20", True, True, False,
+                                           "n1")
+  v6 = dict(slice_doc("y", ["10.244.1.20"]), addressType="IPv6")
+  assert model.EndpointSlice.from_api(v6).endpoints == ()
+
+def test_each_port_is_a_frontend_with_its_backends():
+  fronts, backs, warnings = svcs.plan(cluster(), svcs.Numbers())
+  assert fronts == {"10.96.0.10:80/tcp=1", "10.96.0.10:53/udp=2"}
+  assert backs == {"1/10.244.1.20:8080", "1/10.244.1.21:8080",
+                   "2/10.244.1.20:5353", "2/10.244.1.21:5353"}
+  assert not warnings
+
+def test_affinity_marks_the_frontend():
+  doc = {**WEB, "spec": {**WEB["spec"], "sessionAffinity": "ClientIP"}}
+  fronts, _, _ = svcs.plan(cluster(svc=doc), svcs.Numbers())
+  assert all(f.endswith("+affinity") for f in fronts)
+
+def test_only_ready_endpoints_and_terminating_ones_as_a_last_resort():
+  c = cluster(slices=[slice_doc("a", ["10.244.1.20"]),
+                      slice_doc("b", ["10.244.1.21"], ready=False,
+                                terminating=True)])
+  _, backs, _ = svcs.plan(c, svcs.Numbers())
+  assert not any("10.244.1.21" in b for b in backs)
+  c = cluster(slices=[slice_doc("b", ["10.244.1.21"], ready=False,
+                                terminating=True)])
+  _, backs, _ = svcs.plan(c, svcs.Numbers())
+  assert "1/10.244.1.21:8080" in backs
+
+def test_a_service_with_no_endpoint_keeps_its_frontend():
+  fronts, backs, _ = svcs.plan(cluster(slices=[]), svcs.Numbers())
+  assert len(fronts) == 2 and not backs
+
+def test_a_headless_service_and_another_services_slice_add_nothing():
+  doc = {**WEB, "spec": {**WEB["spec"], "clusterIP": "None",
+                         "clusterIPs": ["None"]}}
+  fronts, _, _ = svcs.plan(cluster(svc=doc), svcs.Numbers())
+  assert not fronts
+  c = cluster(slices=[slice_doc("x", ["10.244.9.9"], service="other")])
+  _, backs, _ = svcs.plan(c, svcs.Numbers())
+  assert not backs
+
+def test_sctp_is_said_and_skipped():
+  doc = {**WEB, "spec": {**WEB["spec"], "ports": [
+    {"name": "s", "port": 9, "protocol": "SCTP"}]}}
+  fronts, _, warnings = svcs.plan(cluster(svc=doc), svcs.Numbers())
+  assert not fronts and "SCTP" in warnings[0]
+
+def test_nodeports_go_to_this_nodes_backends_only():
+  doc = {**WEB, "spec": {**WEB["spec"], "type": "NodePort", "ports": [
+    {"name": "http", "port": 80, "protocol": "TCP", "nodePort": 30080}]}}
+  c = cluster(svc=doc, slices=[
+    slice_doc("a", ["10.244.1.20"], node="n1"),
+    slice_doc("b", ["10.244.2.20"], node="n2")])
+  fronts, backs, _ = svcs.plan(c, svcs.Numbers(), "n1", nodeports=True)
+  nodeport = next(f for f in fronts if f.startswith("172.18.0.2:30080"))
+  n = nodeport.split("=")[1]
+  assert {b for b in backs if b.startswith(f"{n}/")} == {
+    f"{n}/10.244.1.20:8080"}
+  # The ClusterIP still reaches both.
+  cip = next(f for f in fronts if f.startswith("10.96.0.10:80"))
+  m = cip.split("=")[1]
+  assert {b for b in backs if b.startswith(f"{m}/")} == {
+    f"{m}/10.244.1.20:8080", f"{m}/10.244.2.20:8080"}
+  off, _, _ = svcs.plan(c, svcs.Numbers(), "n1", nodeports=False)
+  assert not any("30080" in f for f in off)
+
+def test_numbers_survive_a_restart_and_are_forgotten_with_the_service(
+    tmp_path):
+  path = str(tmp_path / "services.json")
+  numbers = svcs.Numbers(path)
+  fronts, _, _ = svcs.plan(cluster(), numbers)
+  numbers.save()
+  again, _, _ = svcs.plan(cluster(), svcs.Numbers(path))
+  assert again == fronts
+  empty = model.Cluster()
+  numbers.retain(set())
+  numbers.save()
+  assert svcs.plan(empty, svcs.Numbers(path))[0] == set()
+  # A number is not reused for a different frontend.
+  n = svcs.Numbers(path)
+  assert n.get("10.96.0.99:80/tcp") == 3
+
+def test_scaling_a_service_is_table_contents_never_text():
+  a = translate.translate(cluster(("10.244.1.20",)), ids.Allocator(),
+                          translate.Config(node_name="n1"))
+  b = translate.translate(cluster(("10.244.1.20", "10.244.1.21",
+                                   "10.244.1.22")), ids.Allocator(),
+                          translate.Config(node_name="n1"))
+  none = translate.translate(model.Cluster(), ids.Allocator(),
+                             translate.Config(node_name="n1"))
+  assert a.text == b.text == none.text
+  assert len(b.tables["svc_backends"]) == 6
+  assert a.roles["services"] == "service"
+  assert a.roles["svc_backends"] == "backend"
+
+def test_the_policy_names_the_tables_and_judges_after_translation():
+  p = translate.translate(cluster(), ids.Allocator(),
+                          translate.Config(node_name="n1"))
+  assert "endpoints pods { services = services }" in p.text
+  assert "kind = service\n  max = 4096\n  backends = svc_backends" in p.text
+  assert "svc_vips" not in p.text
+  # The sender's egress is no longer re-judged at the receiver.
+  assert "ident(pkt.src_ip, ipcache) in iso_eg" not in p.text
+
+def test_the_generated_policy_compiles_with_nodeports():
+  from fwl import analyzer, parser
+  for nodeports in (False, True):
+    p = translate.translate(cluster(), ids.Allocator(),
+                            translate.Config(node_name="n1",
+                                             nodeports=nodeports))
+    program = analyzer.analyze(parser.parse(p.text))
+    zones = {e.name: e for e in program.endpoints}
+    assert zones["pods"].services.resolved == "services"
+    assert ("uplink" in zones) == nodeports
+    if nodeports:
+      assert zones["uplink"].source_check is False
+
+def sync(rec, c):
+  plan = translate.translate(c, ids.Allocator(), rec.config)
+  return rec.sync(plan, {}, lambda n: True)
+
+def test_backends_land_before_their_frontend_and_go_after_it(env):  # noqa: F811
+  fd, rec, _config, _paths, compiled, _tmp = env
+  sync(rec, model.Cluster())
+  fd.calls.clear()
+  stats = sync(rec, cluster())
+  assert not stats["compiled"] and len(compiled) == 1
+  (batch,) = [c for c in fd.calls if c[0] == "batch"]
+  tables = [t for _op, t, _e in batch[1]]
+  assert tables.index("svc_backends") < tables.index("services")
+  fd.calls.clear()
+  sync(rec, model.Cluster())
+  (batch,) = [c for c in fd.calls if c[0] == "batch"]
+  tables = [t for _op, t, _e in batch[1]]
+  assert all(op == "del" for op, _t, _e in batch[1])
+  assert tables.index("services") < tables.index("svc_backends")
+
+def test_a_scale_event_is_one_backend_entry(env):  # noqa: F811
+  fd, rec, _config, _paths, compiled, _tmp = env
+  sync(rec, cluster(("10.244.1.20",)))
+  fd.calls.clear()
+  sync(rec, cluster(("10.244.1.20", "10.244.1.21")))
+  (batch,) = [c for c in fd.calls if c[0] == "batch"]
+  assert batch[1] == [("add", "svc_backends",
+                       ("1/10.244.1.21:8080", "2/10.244.1.21:5353"))]
+  assert len(compiled) == 1
+
+def test_the_tables_files_read_back(tmp_path):
+  p = tmp_path / "services.txt"
+  p.write_text("# fd\n10.96.0.10:80/tcp 2+affinity\n10.96.0.10:53/udp=1\n")
+  assert reconcile.read_table_file(str(p), "service") == {
+    "10.96.0.10:80/tcp": "2+affinity", "10.96.0.10:53/udp": "1"}
+  q = tmp_path / "svc_backends.txt"
+  q.write_text("2/10.244.1.20:8080\n")
+  assert reconcile.read_table_file(str(q), "backend") == {
+    "2/10.244.1.20:8080": None}
+  assert os.path.exists(q)
+
+def test_the_uplink_is_the_interface_with_the_nodes_address():
+  from f_agent import node
+  out = ('[{"ifname": "lo", "addr_info": [{"local": "127.0.0.1"}]},'
+         ' {"ifname": "eth0", "addr_info": [{"local": "172.18.0.2"}]}]')
+  assert node.uplink_of(("172.18.0.2",), run=lambda argv: out) == "eth0"
+  assert node.uplink_of(("10.9.9.9",), run=lambda argv: out) is None
+
+def test_with_nodeports_the_uplink_is_attached_to_its_zone(env):  # noqa: F811
+  _fd, rec, config, _paths, _compiled, _tmp = env
+  plan = translate.translate(cluster(), ids.Allocator(), config)
+  rec.uplink = "eth0"
+  attaches, _ = rec.endpoint_moves(plan, {}, {"endpoints": []},
+                                   lambda n: True)
+  assert attaches == []
+  rec.config = translate.Config(node_name="n1", nodeports=True)
+  attaches, _ = rec.endpoint_moves(plan, {}, {"endpoints": []},
+                                   lambda n: True)
+  assert attaches == [{"ifname": "eth0", "ident": ids.HOST,
+                       "zone": translate.UPLINK_ZONE}]
+  listed = {"endpoints": [{"endpoint": "eth0", "zone": "uplink",
+                           "present": True, "ident": 1}]}
+  assert rec.endpoint_moves(plan, {}, listed, lambda n: True)[0] == []

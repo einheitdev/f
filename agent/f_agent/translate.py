@@ -32,19 +32,17 @@ destination's identity read from the ipcache, and the sender's from
 traffic that comes from anywhere else (another node, the node itself,
 outside the cluster), where nothing on this node admitted it first.
 
-**Services** (kube-proxy's, in this version). A pod's packet to a
-ClusterIP meets the sender's hook addressed to the Service, before
-kube-proxy's DNAT has picked a backend -- but NetworkPolicy is about
-the backend pod. So the sender's hook admits a ClusterIP destination
-(the `svc_vips` table, written from the Services the agent watches)
-without judging it, and the RECEIVER's hook, which sees the packet after
-the DNAT, checks the sender's egress policy as well as its own ingress
-policy, the sender's identity read by address. Every node holds every
-pod's identity and every policy, so the receiver's node answers the
-sender's egress question as the sender's node would. A backend that is
-not a pod on an f veth -- the API server, a hostNetwork pod -- has no
-receiving hook, and egress policy toward it through a ClusterIP is not
-enforced; that waits for f's own service maps (IV rank B).
+**Services** are f's own (docs/kubernetes.md, "Services"). The endpoints
+zone names the `services` table, so a pod's packet to a Service frontend
+is translated to a backend at the pod's own @tc_ingress, BEFORE any rule
+reads it, and the reply is translated back at its @tc_egress after the
+rules pass it. Every check site therefore sees the backend: the sender's
+egress policy and the destination's ingress policy are judged on the
+backend pod at the sender's hook, as for any pod-to-pod connection, and
+a backend that is not a pod (the API server, a hostNetwork pod) is
+judged by its address like any other destination. kube-proxy is not
+needed; where it still runs, it never sees a pod's packet to a
+ClusterIP, which f has already translated.
 
 **Identities.** Reserved: 0 world (an address nothing covers), 1 host
 (this node's addresses), 2 remote-node (other nodes' addresses), 3 init
@@ -72,12 +70,18 @@ import json
 
 from f_agent import identity as ids
 from f_agent import labels
+from f_agent import services as svcs
+
+# The endpoints zone of the node's uplink, when NodePorts are served.
+UPLINK_ZONE = "uplink"
 
 # How big each table's map is, fixed when the policy is compiled.
 IPCACHE_MAX = 65536
 CIDRCACHE_MAX = 16384
 SELECTOR_MAX = 8192
-VIPS_MAX = 16384
+# Service frontends (a ClusterIP and port each) and their backends.
+SERVICES_MAX = 4096
+SVC_BACKENDS_MAX = 65536
 
 @dataclasses.dataclass
 class Config:
@@ -86,9 +90,11 @@ class Config:
   table_dir: str = "/var/lib/f/tables"
   zone: str = "pods"
   # `redirect to <zone>` (IV-A3 delivery) for an admitted packet, where
-  # `allow` hands it to the node's stack. Off by default: kube-proxy's
-  # reverse NAT of a Service reply needs the stack (docs/kubernetes.md).
+  # `allow` hands it to the node's stack. Off by default.
   deliver: bool = False
+  # NodePort: this node's InternalIPs at each nodePort are frontends too
+  # (services.py), translated on the node's uplink (`uplink`).
+  nodeports: bool = False
 
 @dataclasses.dataclass(frozen=True)
 class PodSel:
@@ -363,11 +369,6 @@ _SITES = {
   "ingress": ("pkt.endpoint in {}",
               "ident(pkt.src_ip, ipcache) in {}",
               "ident(pkt.src_ip, cidrcache) in {}"),
-  # @tc_egress, the sender's egress policy, read after kube-proxy's
-  # DNAT: the sender by address, the receiver as endpoint.
-  "egress_at_receiver": ("ident(pkt.src_ip, ipcache) in {}",
-                         "pkt.endpoint in {}",
-                         "ident(pkt.dst_ip, cidrcache) in {}"),
 }
 
 def _term_cond(term, site):
@@ -391,9 +392,10 @@ def _drop_unless(guard, terms, site):
   lines.append("  )")
   return lines
 
-def _table(name, kind, max_entries, table_dir, valued=False):
+def _table(name, kind, max_entries, table_dir, valued=False, extra=""):
   value = "\n  value = ident" if valued else ""
   return (f"table {name} {{\n  kind = {kind}{value}\n  max = {max_entries}\n"
+          f"{extra}"
           f"  source = \"{table_dir}/{name}.txt\"\n  writable = true\n}}\n")
 
 def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
@@ -413,7 +415,10 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
   if use_cidrcache:
     out.append(_table("cidrcache", "cidr4", CIDRCACHE_MAX, config.table_dir,
                       valued=True))
-  out.append(_table("svc_vips", "ipv4", VIPS_MAX, config.table_dir))
+  out.append(_table("services", "service", SERVICES_MAX, config.table_dir,
+                    extra="  backends = svc_backends\n"))
+  out.append(_table("svc_backends", "backend", SVC_BACKENDS_MAX,
+                    config.table_dir))
   out.append(_table("iso_in", "ident", SELECTOR_MAX, config.table_dir))
   out.append(_table("iso_eg", "ident", SELECTOR_MAX, config.table_dir))
   for name in sorted(selectors):
@@ -423,16 +428,31 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
     "# The pods' veths are the only hooks: an endpoints-only bundle. Each",
     "# pod may send only from the address f-cni gave it (the zone's",
     "# source check, on by default), which is what lets every check below",
-    "# read a sender's identity by its address.",
-    f"endpoints {config.zone}",
+    "# read a sender's identity by its address. A packet to a Service",
+    "# frontend is translated to a backend before any rule below reads",
+    "# it, and its reply translated back after the rules pass it.",
+    f"endpoints {config.zone} {{ services = services }}",
     "",
+  ]
+  if config.nodeports:
+    out += [
+      "# The node's uplink: NodePorts, translated to this node's own",
+      "# backends as they arrive. Sources from the wire are anybody's.",
+      f"endpoints {UPLINK_ZONE} {{ services = services source_check = off }}",
+      "",
+      f"@tc_ingress({UPLINK_ZONE})",
+      "allow",
+      "",
+      f"@tc_egress({UPLINK_ZONE})",
+      "allow",
+      "",
+    ]
+  out += [
     "# What a pod sends: its egress policy, then the destination's",
-    "# ingress policy, before conntrack admits the flow.",
+    "# ingress policy, before conntrack admits the flow. Both read the",
+    "# backend of a Service, never its ClusterIP.",
     f"@tc_ingress({config.zone})",
     "allow if conntrack(pkt).state in [established, related]",
-    "# A Service's ClusterIP: judged after kube-proxy's DNAT, at the",
-    "# backend's hook, where the backend is known.",
-    "allow if pkt.dst_ip in svc_vips",
   ]
   out += _drop_unless("pkt.endpoint in iso_eg", egress_terms, "egress")
   out += _drop_unless("ident(pkt.dst_ip, ipcache) in iso_in", ingress_terms,
@@ -440,17 +460,15 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
   out += [
     admit,
     "",
-    "# What is delivered to a pod: its ingress policy, and the sender's",
-    "# egress policy, for traffic no pod's hook on this node admitted --",
-    "# other nodes, a Service's DNAT, the outside, the node itself, which",
+    "# What is delivered to a pod: its ingress policy, for traffic no",
+    "# pod's hook on this node admitted -- other nodes (whose own hooks",
+    "# judged the sender's egress), the outside, the node itself, which",
     "# is always allowed (kubelet probes).",
     f"@tc_egress({config.zone})",
     "allow if conntrack(pkt).state in [established, related]",
     f"allow if ident(pkt.src_ip, ipcache) == {ids.HOST}",
   ]
   out += _drop_unless("pkt.endpoint in iso_in", ingress_terms, "ingress")
-  out += _drop_unless("ident(pkt.src_ip, ipcache) in iso_eg", egress_terms,
-                      "egress_at_receiver")
   out += ["allow", ""]
   return "\n".join(out)
 
@@ -478,8 +496,13 @@ def _pick_pods(cluster, extra):
       by_ip[ip] = dataclasses.replace(pod, ip=ip)
   return by_ip
 
-def translate(cluster, allocator, config, extra_pod_ips=None):
-  """Translate a cluster snapshot into a Plan, allocating identities."""
+def translate(cluster, allocator, config, extra_pod_ips=None,
+              numbers=None):
+  """Translate a cluster snapshot into a Plan, allocating identities.
+
+  `numbers` numbers the Service frontends (services.Numbers); a fresh,
+  unsaved one when None.
+  """
   warnings = []
   by_ip = _pick_pods(cluster, extra_pod_ips or {})
   pod_idents = {}
@@ -541,9 +564,14 @@ def translate(cluster, allocator, config, extra_pod_ips=None):
       pod_ips.add(ip)
   tables["ipcache"] = ipcache
   roles["ipcache"] = "ipcache"
-  tables["svc_vips"] = {ip for svc in cluster.services.values()
-                        for ip in svc.cluster_ips}
-  roles["svc_vips"] = "vips"
+  fronts, backs, svc_warnings = svcs.plan(
+    cluster, numbers if numbers is not None else svcs.Numbers(),
+    config.node_name, config.nodeports)
+  warnings += svc_warnings
+  tables["services"] = fronts
+  roles["services"] = "service"
+  tables["svc_backends"] = backs
+  roles["svc_backends"] = "backend"
   if block_sels:
     tables["cidrcache"] = {f"{p}={i}" for p, i in cidr_ids.items()}
     roles["cidrcache"] = "cidrcache"

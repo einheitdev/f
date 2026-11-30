@@ -372,6 +372,16 @@ def _manifest_tables(program: ast.Program) -> dict:
       # for a pin that was never created.
       "referenced": decl.name in referenced,
     }
+    if decl.kind == "service":
+      # Services: the backend table this frontend table's numbers index,
+      # the size of each selection table, and the map `fd` derives the
+      # selection into -- so the daemon rebuilds it from the backend
+      # table's file and never re-derives the name.
+      tables[decl.name].update({
+        "backends": decl.backends,
+        "slots": decl.slots,
+        "lb_map": emitter.svc_lb_map(ids[decl.name]),
+      })
   aliases = {a.name: a.target for a in program.table_aliases}
   return {"tables": tables, "table_aliases": aliases}
 
