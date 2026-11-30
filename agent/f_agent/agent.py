@@ -257,6 +257,7 @@ def main(argv=None):
       LOG.error("bootstrap: fwl refused the empty policy: %s", exc)
       return 1
     return 0
+  uninstall.clear_stale(args.run_dir)
   store = Store()
   client = kube.Client.in_cluster(args.api_host, args.api_port)
   informers = [kube.Informer(client, path, kind, store.apply)

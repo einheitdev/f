@@ -124,6 +124,18 @@ def pre_stop(client, namespace, name, conf_dir, bin_dir, run_dir,
     fh.write(("uninstall" if uninstall else "keep") + "\n")
   return uninstall
 
+def clear_stale(run_dir):
+  """Remove a decision a previous stop left behind.
+
+  fd's preStop proceeds as soon as it sees one, so a stale decision
+  would let it stop before this pod's hook has decided. Called when the
+  agent starts, which is before any stop of this pod.
+  """
+  try:
+    os.unlink(os.path.join(run_dir, DECISION))
+  except FileNotFoundError:
+    pass
+
 def uninstalling(run_dir):
   """Whether a pre-stop decided this node's f is being removed."""
   return os.path.exists(os.path.join(run_dir, UNINSTALL_MARKER))

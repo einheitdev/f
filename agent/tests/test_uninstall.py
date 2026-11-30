@@ -134,3 +134,11 @@ def test_the_agent_does_not_write_the_conflist_back(tmp_path, monkeypatch):
   b = agent.Agent(args, None, agent.Store(), Rec(), Alloc())
   b.once(cluster)
   assert (conf / node.CONFLIST).exists()
+
+def test_a_stale_decision_is_cleared_at_start(tmp_path):
+  # fd's preStop proceeds on any decision it finds; one left by an
+  # earlier stop must not stand in for this pod's.
+  (tmp_path / uninstall.DECISION).write_text("keep\n")
+  uninstall.clear_stale(str(tmp_path))
+  assert not (tmp_path / uninstall.DECISION).exists()
+  uninstall.clear_stale(str(tmp_path))
