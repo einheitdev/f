@@ -316,3 +316,14 @@ def test_a_service_labelled_for_another_proxy_is_left_alone(label):
   # Removing the label brings it back.
   fronts, _, _ = svcs.plan(cluster(svc=WEB), svcs.Numbers())
   assert len(fronts) == 2
+
+@pytest.mark.parametrize("label", ["service.kubernetes.io/service-proxy-name",
+                                   "service.kubernetes.io/headless"])
+def test_a_slice_labelled_for_another_proxy_adds_no_backend(label):
+  # kube-proxy filters EndpointSlices by the same labels as Services.
+  doc = slice_doc("web-1", ["10.244.1.20"])
+  doc["metadata"]["labels"][label] = "x"
+  c = cluster(slices=[doc, slice_doc("web-2", ["10.244.1.21"])])
+  fronts, backs, _ = svcs.plan(c, svcs.Numbers())
+  assert len(fronts) == 2
+  assert backs == {"1/10.244.1.21:8080", "2/10.244.1.21:5353"}

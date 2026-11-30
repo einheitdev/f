@@ -185,9 +185,9 @@ def _ipv4s(values):
       continue
   return tuple(keep)
 
-# Labels that take a Service away from the default proxy (kube-proxy's
-# own reading, pkg/proxy/servicechangetracker and the apiserver's
-# well-known labels).
+# Labels that take a Service, or one EndpointSlice of it, away from the
+# default proxy: kube-proxy lists both through a label selector that
+# requires each to be absent.
 NOT_PROXIED = ("service.kubernetes.io/service-proxy-name",
                "service.kubernetes.io/headless")
 
@@ -257,6 +257,10 @@ class EndpointSlice:
   # (name, port, protocol) per port of the slice.
   ports: tuple = ()
   endpoints: tuple = ()
+  # False when labelled for another proxy or headless (NOT_PROXIED):
+  # kube-proxy watches EndpointSlices through the same label filter as
+  # Services, so such a slice is no Service's backends.
+  proxied: bool = True
 
   @property
   def key(self):
@@ -288,7 +292,9 @@ class EndpointSlice:
                name=meta.get("name", ""),
                service=(meta.get("labels") or {}).get(
                  "kubernetes.io/service-name", ""),
-               ports=ports, endpoints=eps)
+               ports=ports, endpoints=eps,
+               proxied=not any(k in (meta.get("labels") or {})
+                               for k in NOT_PROXIED))
 
 @dataclasses.dataclass
 class Cluster:

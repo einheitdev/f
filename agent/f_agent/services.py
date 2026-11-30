@@ -95,7 +95,8 @@ class Numbers:
 
 def _slices_of(cluster, svc):
   return [s for s in cluster.slices.values()
-          if s.namespace == svc.namespace and s.service == svc.name]
+          if s.namespace == svc.namespace and s.service == svc.name
+          and s.proxied]
 
 def backends_of(cluster, svc, port, node=None):
   """The (address, port) a service port is translated to.
