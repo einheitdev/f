@@ -1,0 +1,37 @@
+name: "an IPv6 packet for a local pod is delivered, hop limit one less"
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  drop if pkt.proto == tcp and pkt.dst_port == 22
+  redirect to pods
+
+hook: tc_ingress
+endpoints:
+  - ifname: vfe
+    addrs: ["10.244.0.10", "fd00:244::10"]
+    mac: "02:00:00:00:01:02"
+    host_mac: "02:00:00:00:01:01"
+    ident: 1234
+  - ifname: vapi
+    addrs: ["10.244.0.20", "fd00:244::20"]
+    mac: "02:00:00:00:02:02"
+    host_mac: "02:00:00:00:02:01"
+    ident: 2000
+  - ifname: vdb
+    addr: "10.244.0.30"
+    mac: "02:00:00:00:03:02"
+    host_mac: "02:00:00:00:03:01"
+    ident: 3000
+
+test_packet:
+  builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:244::20", dst_port=80)
+
+expected:
+  bpf_action: redirect
+  delivered_to: vapi
+  endpoint_stats: {delivered: 1}
+  output_packet:
+    eth_dst: "02:00:00:00:02:02"
+    eth_src: "02:00:00:00:02:01"
+    hop_limit: 63

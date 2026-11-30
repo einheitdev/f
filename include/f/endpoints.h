@@ -37,10 +37,23 @@
 /// reload moves every endpoint onto the new programs atomically and a
 /// restart after a crash adopts what is still attached. A clean stop
 /// detaches every endpoint and removes the record.
+///
+/// **Where a pod lives (IV-A3).** An endpoint attached with addresses
+/// (`ip <addr>`, one per family, and the pod's `mac`) also gets an
+/// entry per address in the endpoint address maps (`fwl_ep_addr4` /
+/// `fwl_ep_addr6`): ifindex, identity, zone, the pod's MAC and the MAC
+/// of the node's side of its veth, which `fd` reads itself. A
+/// `redirect to <endpoints zone>` in another pod's `@tc_ingress`
+/// program looks the destination up there and delivers straight to
+/// this veth. The addresses go in AFTER the programs are on and come
+/// out BEFORE they come off: a delivery through this veth's egress hook
+/// must never find that hook empty.
 
 #ifndef INCLUDE_F_ENDPOINTS_H_
 #define INCLUDE_F_ENDPOINTS_H_
 
+#include <array>
+#include <compare>
 #include <cstdint>
 #include <expected>
 #include <functional>
@@ -54,6 +67,7 @@
 #include <nlohmann/json.hpp>
 
 #include "f/bpf_loader.h"
+#include "f/types.h"
 
 namespace f {
 
@@ -141,12 +155,59 @@ class EndpointIdentityMap {
 /// write).
 auto MakeBpfEndpointMap(int fd) -> std::unique_ptr<EndpointIdentityMap>;
 
+/// A MAC address.
+using Mac = std::array<uint8_t, 6>;
+
+/// One endpoint address (IV-A3), IPv4 or IPv6, in network order.
+struct EndpointAddr {
+  /// AF_INET or AF_INET6.
+  int family = 0;
+  /// The address; the first four bytes for IPv4.
+  std::array<uint8_t, 16> bytes{};
+  /// The address as text, the way inet_ntop writes it.
+  auto Text() const -> std::string;
+  auto operator<=>(const EndpointAddr&) const = default;
+};
+
+/// `10.244.0.20` or `fd00::20`; nullopt for anything else.
+auto ParseEndpointAddr(std::string_view text) -> std::optional<EndpointAddr>;
+
+/// `02:00:00:00:02:02`; nullopt for anything else.
+auto ParseMac(std::string_view text) -> std::optional<Mac>;
+
+/// Lower-case, colon-separated.
+auto MacText(const Mac& mac) -> std::string;
+
+/// The endpoint address maps: address -> where the pod is. An
+/// interface for the tests; MakeBpfEndpointAddressMap is the real one.
+class EndpointAddressMap {
+ public:
+  virtual ~EndpointAddressMap() = default;
+  /// Write (or overwrite in place) the entry for `addr`.
+  virtual auto Set(const EndpointAddr& addr, const EndpointAddrValue& value)
+      -> int = 0;
+  /// Remove the entry; an absent one is not an error.
+  virtual auto Erase(const EndpointAddr& addr) -> int = 0;
+};
+
+/// The maps behind `v4_fd` / `v6_fd`, or nullptr when both are < 0 (no
+/// program of the policy delivers, so there is nothing to write).
+auto MakeBpfEndpointAddressMap(int v4_fd, int v6_fd)
+    -> std::unique_ptr<EndpointAddressMap>;
+
 /// One attached endpoint, as `fd` records it.
 struct Endpoint {
   std::string ifname;
   int ifindex = 0;
   uint32_t ident = 0;
   std::string zone;
+  /// IV-A3: the pod's addresses, at most one per family, and the two
+  /// MACs a delivery addresses a frame with. Empty for an endpoint
+  /// attached without addresses, which no delivery reaches.
+  std::vector<EndpointAddr> addrs;
+  Mac mac{};
+  /// The node's side of the veth, read by `fd` at attach.
+  Mac host_mac{};
   TcMode mode = TcMode::kTcx;
   /// clsact only: `fd` created the qdisc on this interface and so may
   /// remove it at detach.
@@ -170,6 +231,8 @@ struct EndpointMgr {
   std::function<int(const std::string&)> ifindex_of;
   /// Injected for the tests; TcxAvailable otherwise.
   std::function<bool()> tcx_available;
+  /// Injected for the tests; SIOCGIFHWADDR otherwise.
+  std::function<std::optional<Mac>(const std::string&)> mac_of;
 
   /// The kernel for `m`, made on first use.
   auto Kernel(TcMode m) -> TcKernel&;
@@ -177,14 +240,22 @@ struct EndpointMgr {
   auto Mode() -> TcMode;
   /// The ifindex of `name`, or 0.
   auto IfIndex(const std::string& name) const -> int;
+  /// The MAC of `name`, or nullopt.
+  auto MacOf(const std::string& name) const -> std::optional<Mac>;
 };
 
-/// `{"ifname": ..., "ident": N, "zone": ...}`; `zone` optional when the
-/// bundle declares exactly one endpoints zone.
+/// `{"ifname": ..., "ident": N, "zone": ..., "addrs": [...], "mac": ...}`;
+/// `zone` optional when the bundle declares exactly one endpoints zone.
+/// IV-A3: `addrs` (one per family) and `mac`, the pod's, are what a
+/// delivery needs; `mac` is required with addresses. Absent, a relabel
+/// keeps the addresses the endpoint has; present, even empty, they are
+/// replaced.
 struct EndpointRequest {
   std::string ifname;
   std::optional<uint64_t> ident;
   std::string zone;
+  std::optional<std::vector<EndpointAddr>> addrs;
+  std::optional<Mac> mac;
 };
 
 /// Parse an attach or detach payload. `need_ident` for attach.
@@ -200,15 +271,23 @@ auto ParseEndpointRequest(std::string_view payload, bool need_ident)
 /// a pod's identity changing is. One attached under a different
 /// ifindex is a veth that was deleted and made again with the same
 /// name: the old record is dropped and this is a new attach.
+///
+/// IV-A3: with addresses, each goes into `addr_map` once the programs
+/// are on; an address another endpoint owns is refused. A relabel
+/// rewrites every address entry with the new identity.
 auto AttachEndpoint(EndpointMgr& mgr, const ZoneBundleHandles& bundle,
-                    EndpointIdentityMap* map, const EndpointRequest& req)
+                    EndpointIdentityMap* map, const EndpointRequest& req,
+                    EndpointAddressMap* addr_map = nullptr)
     -> nlohmann::json;
 
 /// Take the bundle's programs off an endpoint's hooks, then delete its
 /// identity. Detaching one that is not attached is not an error; the
 /// reply says so, so an agent can resend its state.
+/// IV-A3: its addresses come out of `addr_map` first.
 auto DetachEndpoint(EndpointMgr& mgr, EndpointIdentityMap* map,
-                    const std::string& ifname) -> nlohmann::json;
+                    const std::string& ifname,
+                    EndpointAddressMap* addr_map = nullptr)
+    -> nlohmann::json;
 
 /// Every attached endpoint, with each hook asked of the kernel: is the
 /// running bundle's program on it right now.
@@ -230,12 +309,17 @@ struct EndpointRebindReport {
 /// (or was made again: a different ifindex), whose zone the new bundle
 /// no longer declares, or whose hook now holds someone else's program,
 /// is taken off and dropped.
+///
+/// IV-A3: the addresses go into `bundle`'s address maps after the
+/// programs, under the zone id the new bundle gives the zone.
 auto RebindEndpoints(EndpointMgr& mgr, const ZoneBundleHandles& bundle,
-                     EndpointIdentityMap* map) -> EndpointRebindReport;
+                     EndpointIdentityMap* map,
+                     EndpointAddressMap* addr_map = nullptr)
+    -> EndpointRebindReport;
 
 /// Detach every endpoint and remove the record. `fd` stopping.
-auto DetachAllEndpoints(EndpointMgr& mgr, EndpointIdentityMap* map)
-    -> void;
+auto DetachAllEndpoints(EndpointMgr& mgr, EndpointIdentityMap* map,
+                        EndpointAddressMap* addr_map = nullptr) -> void;
 
 /// Read the record into `mgr.endpoints` (cold boot). False when there
 /// is none or it does not parse.

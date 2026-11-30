@@ -189,6 +189,31 @@ struct FwlNatCfg {
   uint32_t masq_addr;
 };
 
+// IV-A3: one local endpoint address, as `fd` writes it into
+// `fwl_ep_addr4` (key: the IPv4 address, network order) and
+// `fwl_ep_addr6` (key: the 16 address bytes). The emitter's
+// `struct fwl_ep_addr`, byte for byte: a delivering tc program reads
+// it to re-address a frame to the pod and hand it to `ifindex`.
+// `zone` is the zone_id (FNV-1a of the name, the manifest's
+// `zone_ids`) of the endpoint's endpoints zone; the MACs are the
+// pod's own and that of the node's side of its veth.
+struct EndpointAddrValue {
+  uint32_t ifindex;
+  uint32_t ident;
+  uint32_t zone;
+  uint8_t mac[6];
+  uint8_t host_mac[6];
+};
+
+// `fwl_ep_stats` slots: what a delivery did (per-CPU u64).
+enum FwlEpStat : uint32_t {
+  kFwlEpStatDelivered = 0,
+  kFwlEpStatMiss = 1,
+  kFwlEpStatTtl = 2,
+  kFwlEpStatNotIp = 3,
+  kFwlEpStatSlots = 4,
+};
+
 // `LpmKey`, `RuleKey`, `RuleValue`, `RuleCounter`, `FwConfig`, `Action`,
 // `Event` and `EventType` were here. They described the map and ring
 // ABI of `bpf/fw.bpf.c`, the v0.1 single-program datapath, and went

@@ -28,6 +28,7 @@ from typing import Any
 import yaml
 
 from . import table_entries
+from . import endpoint_addrs as ep_addrs
 from . import topology as topo
 
 
@@ -104,6 +105,9 @@ class PktCase:
   # it on, which `pkt.endpoint` reads. None is no entry: world.
   hook: str = "xdp"
   endpoint_ident: int | None = None
+  # IV-A3: the local endpoints `fd` has attached with addresses, which
+  # a `redirect to <endpoints zone>` delivers to (`endpoint_addrs`).
+  endpoints: tuple = ()
   # Phase 5 NAT. `nat_masq_ip` is the masquerade source (the WAN IP the
   # `state.nat.masq_ip` block supplies, a 32-bit int) and `nat_mappings`
   # the pre-seeded reply mappings for return-traffic de-NAT: each a tuple
@@ -224,8 +228,9 @@ _VLAN_BUILDER_FIELDS = frozenset({
 # guard and the NAT helper's `ip->ihl != 5` bail-out; `udp_csum_zero`
 # emits the RFC 768 "no checksum" datagram the NAT rewrite must leave
 # alone. Both are branch-coverage instruments: nothing else in the
-# builder language can produce those frames.
-_IPV4_EDGE_FIELDS = frozenset({"ihl"})
+# builder language can produce those frames. `ttl` (IV-A3) is the
+# header byte a delivery decrements, and below 2 refuses to.
+_IPV4_EDGE_FIELDS = frozenset({"ihl", "ttl"})
 # The raw L2 builder. Every other builder in this file produces an IPv4
 # or IPv6 frame, so the EtherType is always 0x0800 or 0x86DD and the
 # emitted program's non-IP arm — `fwl_l3p != ETH_P_IP && fwl_l3p !=
@@ -285,11 +290,12 @@ _BUILDER_FIELD_TABLE: dict[str, frozenset[str]] = {
   # values are RFC 4291 IPv6 strings, so the type is unambiguous to
   # the loader. src_ip6 and dst_ip6 are NOT separate fields on the v6
   # builders.
-  "tcp6": _TCP_BUILDER_FIELDS | _VLAN_BUILDER_FIELDS,
+  # `hop_limit` (IV-A3) is the header byte a delivery decrements.
+  "tcp6": _TCP_BUILDER_FIELDS | _VLAN_BUILDER_FIELDS | {"hop_limit"},
   "udp6": frozenset({"src_ip", "dst_ip", "src_port",
-                     "dst_port"}) | _VLAN_BUILDER_FIELDS,
+                     "dst_port", "hop_limit"}) | _VLAN_BUILDER_FIELDS,
   "icmp6": frozenset({"src_ip", "dst_ip", "type",
-                      "code"}) | _VLAN_BUILDER_FIELDS,
+                      "code", "hop_limit"}) | _VLAN_BUILDER_FIELDS,
 }
 
 # TCP flag bit positions in the flags byte (TCP header offset 13).
@@ -717,10 +723,18 @@ def _build_v6_packet(fields: dict[str, Any]) -> Packet:
     }
 
   payload_len = len(l4)
+  hop_limit = int(fields.get("hop_limit", 64))
+  if not 0 <= hop_limit <= 255:
+    raise ValueError(f"hop_limit must be 0..255: {hop_limit}")
+  if "hop_limit" in fields:
+    # Only when the case names it: no FWL field reads it, and every
+    # decoded v6 packet before IV-A3 lacked the key.
+    decoded["hop_limit"] = hop_limit
   # IPv6 fixed header: 4 bytes version+TC+flow, 2 bytes payload length,
   # 1 byte next header, 1 byte hop limit, 16 bytes src, 16 bytes dst.
   ipv6_header = (
-    struct.pack(">IHBB", 0x60000000, payload_len, next_header, 64)
+    struct.pack(">IHBB", 0x60000000, payload_len, next_header,
+                hop_limit)
     + _ipv6_to_bytes(src, "src_ip")
     + _ipv6_to_bytes(dst, "dst_ip")
   )
@@ -933,6 +947,8 @@ def build_packet(fields: dict[str, Any]) -> Packet:
   # `ttl:` existed, so an unset field keeps every existing .pkt byte
   # for byte identical.
   ttl = int(fields.get("ttl", 64))
+  if not 0 <= ttl <= 255:
+    raise ValueError(f"ttl must be 0..255: {ttl}")
   ip_header = struct.pack(
     ">BBHHHBBH4s4s",
     0x40 | (ihl & 0x0F),          # version=4, IHL as requested
@@ -1050,6 +1066,9 @@ _TOP_LEVEL_KEYS = frozenset({
   # v0.4 § 6.3: the interfaces, routes and neighbours a redirect is
   # forwarded through (`fwl.topology`). Single-packet cases only.
   "topology",
+  # IV-A3: the local endpoints a delivery is looked up in
+  # (`fwl.endpoint_addrs`).
+  "endpoints",
 })
 _TEST_PACKET_KEYS = frozenset({"builder", "truncate_to"})
 _EXPECTED_KEYS = frozenset({
@@ -1070,6 +1089,10 @@ _EXPECTED_KEYS = frozenset({
   # `fwl_route_stats` slots the forward incremented ({name: delta}, the
   # complete set — a slot not listed must not have moved).
   "egress", "route_stats",
+  # IV-A3, with `endpoints:`: the endpoint a delivery reached (its
+  # interface name, or `none` for the stack), and the `fwl_ep_stats`
+  # slots it incremented (the complete set, as `route_stats`).
+  "delivered_to", "endpoint_stats",
 })
 # v0.4 adds `conntrack`; Phase 5 adds `nat` (masquerade IP + pre-seeded
 # reply mappings) alongside the v0.1 `rate_limit` bucket state.
@@ -1084,6 +1107,8 @@ _OUTPUT_PACKET_KEYS = frozenset({
   # v0.4 § 6.3: a routed frame is re-addressed to its next hop and its
   # TTL decremented. MACs are lower-case colon-separated strings.
   "eth_src", "eth_dst", "ttl",
+  # IV-A3: a delivered IPv6 frame's hop limit, decremented.
+  "hop_limit",
 })
 _NAT_STATE_KEYS = frozenset({"masq_ip", "mappings"})
 _NAT_MAPPING_KEYS = frozenset({
@@ -1407,6 +1432,14 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
           f"sequence[{i}].expected.{key} needs a topology, which a "
           f"sequence case cannot carry"
         )
+    if "endpoint_stats" in raw["expected"]:
+      raise ValueError(
+        f"sequence[{i}].expected.endpoint_stats is read in the netns "
+        f"oracle, which runs single-packet cases only")
+    if "delivered_to" in raw["expected"] and not doc.get("endpoints"):
+      raise ValueError(
+        f"sequence[{i}].expected.delivered_to requires an endpoints "
+        f"block")
     _reject_unknown_keys(
       raw["expected"], _EXPECTED_KEYS, f"sequence[{i}].expected"
     )
@@ -1458,7 +1491,19 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
     hook=_parse_hook(doc),
     endpoint_ident=_parse_endpoint_ident(
       doc.get("endpoint_ident"), "endpoint_ident"),
+    endpoints=_parse_endpoints(doc),
   )
+
+
+def _parse_endpoints(doc: dict) -> tuple:
+  """The case's `endpoints:` block, or () when it has none."""
+  if doc.get("endpoints") is None:
+    return ()
+  if _parse_hook(doc) != "tc_ingress":
+    # Only a @tc_ingress block delivers; anywhere else the block would
+    # be read by nothing and a delivery assertion checked against none.
+    raise ValueError("an endpoints block needs `hook: tc_ingress`")
+  return ep_addrs.parse(doc["endpoints"])
 
 
 def load(path: Path) -> PktCase:
@@ -1515,6 +1560,15 @@ def load(path: Path) -> PktCase:
     # The netns oracle attaches XDP; a tc program in a topology would
     # be checked by the interpreter alone.
     raise ValueError("a topology case must be an xdp case")
+  for key in ("delivered_to", "endpoint_stats"):
+    if key in doc["expected"] and not doc.get("endpoints"):
+      raise ValueError(f"expected.{key} requires an endpoints block")
+  if net is not None and doc.get("endpoints") is not None:
+    raise ValueError("a case has a topology or endpoints, not both")
+  if doc.get("endpoints") is not None and doc["expected"].get(
+      "log_events"):
+    # The endpoint oracle does not read the log ring either.
+    raise ValueError("an endpoints case cannot assert log_events")
   if net is not None and doc["expected"].get("log_events"):
     # The netns oracle does not read the log ring; asserting events
     # there would be checked by one oracle only.
@@ -1537,6 +1591,7 @@ def load(path: Path) -> PktCase:
     nat_masq_ip=nat_masq_ip,
     nat_mappings=nat_mappings,
     topology=net,
+    endpoints=_parse_endpoints(doc),
   )
 
 

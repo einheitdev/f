@@ -675,11 +675,14 @@ auto HandleRequest(Engine& e, const std::string& req_str)
         return json({{"error", ep_req.error()}}).dump();
       }
       auto map = MakeBpfEndpointMap(e.zone_bundle.endpoint_map_fd);
+      auto addrs = MakeBpfEndpointAddressMap(
+          e.zone_bundle.endpoint_addr4_fd, e.zone_bundle.endpoint_addr6_fd);
       if (attach) {
         return AttachEndpoint(e.endpoints, e.zone_bundle, map.get(),
-                              *ep_req).dump();
+                              *ep_req, addrs.get()).dump();
       }
-      return DetachEndpoint(e.endpoints, map.get(), ep_req->ifname).dump();
+      return DetachEndpoint(e.endpoints, map.get(), ep_req->ifname,
+                            addrs.get()).dump();
     }
     case Cmd::kEndpointList:
       return ListEndpoints(e.endpoints, e.zone_bundle).dump();
@@ -722,7 +725,10 @@ auto AttachEndpoints(Engine& e, std::string_view when) -> void {
     return;
   }
   auto map = MakeBpfEndpointMap(e.zone_bundle.endpoint_map_fd);
-  auto report = RebindEndpoints(e.endpoints, e.zone_bundle, map.get());
+  auto addrs = MakeBpfEndpointAddressMap(e.zone_bundle.endpoint_addr4_fd,
+                                         e.zone_bundle.endpoint_addr6_fd);
+  auto report =
+      RebindEndpoints(e.endpoints, e.zone_bundle, map.get(), addrs.get());
   spdlog::info("{}: {} endpoint(s) moved onto this bundle's programs, {} "
                "dropped", when, report.moved, report.dropped.size());
 }
@@ -1540,7 +1546,9 @@ auto EngineStop(Engine& e) -> void {
   // l8_05 defect one hook over.
   {
     auto map = MakeBpfEndpointMap(e.zone_bundle.endpoint_map_fd);
-    DetachAllEndpoints(e.endpoints, map.get());
+    auto addrs = MakeBpfEndpointAddressMap(e.zone_bundle.endpoint_addr4_fd,
+                                           e.zone_bundle.endpoint_addr6_fd);
+    DetachAllEndpoints(e.endpoints, map.get(), addrs.get());
   }
   if (!e.zone_bundle.programs.empty()) {
     DetachZoneBundle(e.zone_bundle);

@@ -131,6 +131,9 @@ class TestTheEmitter:
       if path.parent == _TC:
         continue
       case = pkt.load(path)
+      if case.hook != ast.HOOK_XDP:
+        # A tc case outside 30_tc (31_endpoint_forward, IV-A3).
+        continue
       try:
         program = _analyze(case.source_fw)
         one = fwl_runner._zone_program(program, case.ingress_zone)

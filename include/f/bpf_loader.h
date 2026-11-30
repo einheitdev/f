@@ -326,6 +326,18 @@ struct ZoneBundleHandles {
   int endpoint_map_fd = -1;
   /// Its capacity, from the manifest: past it an attach is refused.
   uint32_t endpoint_map_max = 0;
+  /// IV-A3: the shared endpoint address maps (`fwl_ep_addr4` /
+  /// `fwl_ep_addr6`, address -> EndpointAddrValue) fd writes on an
+  /// attach with addresses, or -1 when no program delivers to an
+  /// endpoint; their capacity; and the delivery tally.
+  int endpoint_addr4_fd = -1;
+  int endpoint_addr6_fd = -1;
+  int endpoint_stats_fd = -1;
+  uint32_t endpoint_addr_max = 0;
+  /// The manifest's `zone_ids` for the endpoints zones: the id an
+  /// address entry carries, which a delivery compares against the zone
+  /// its policy named.
+  std::map<std::string, uint32_t> endpoint_zone_ids;
 };
 
 /// Every interface a loaded bundle is attached to, zone by zone, in

@@ -560,8 +560,12 @@ def evaluate_full(
     result = _exec_tier2(program.function, packet, ctx, state)
     action = result if result is not None else XdpAction.PASS
     # An explicit `allow` statement (result is PASS, not the
-    # fall-through None) of a NEW packet creates conntrack state.
-    if uses_ct and result is XdpAction.PASS and ct_state == ast.CtState.NEW:
+    # fall-through None) of a NEW packet creates conntrack state, and
+    # so does a delivery to an endpoint (IV-A3): in a tc block every
+    # redirect is one, and it admits the packet as `allow` does.
+    admits = result is XdpAction.PASS or (
+      result is XdpAction.REDIRECT and program.hook.is_tc)
+    if uses_ct and admits and ct_state == ast.CtState.NEW:
       ct.create(packet)
     return EvalResult(
       action=action, redirect_zone=ctx.redirect_zone,
@@ -579,8 +583,9 @@ def evaluate_full(
       ):
         continue
     if rule.action in _TERMINAL_ACTION_TO_XDP:
-      if (uses_ct and rule.action == ast.Action.ALLOW
-          and ct_state == ast.CtState.NEW):
+      admits = rule.action == ast.Action.ALLOW or (
+        rule.action == ast.Action.REDIRECT and program.hook.is_tc)
+      if uses_ct and admits and ct_state == ast.CtState.NEW:
         ct.create(packet)
       return EvalResult(
         action=_TERMINAL_ACTION_TO_XDP[rule.action],
@@ -2470,4 +2475,68 @@ def forward_redirect(
       "eth_src": net.interface(egress).mac,
       "ttl": ttl - 1,
     },
+  )
+
+
+# --- IV-A3 delivery model --------------------------------------------
+#
+# What happens to a packet AFTER a @tc_ingress policy said `redirect to
+# <endpoints zone>`: which local endpoint it is delivered to, and with
+# which header -- or that it goes to the stack instead. Modelled from
+# the spec (FWL_V04_SPEC.md § Forwarding to endpoints) over the case's
+# `endpoints:` block, never from the emitted C.
+
+
+@dataclass
+class DeliveryOutcome:
+  """Where an admitted packet goes, and what it looks like when it does.
+
+  `action` is REDIRECT when the packet is delivered and PASS when it
+  is handed to the stack. `delivered_to` names the endpoint's
+  interface, or None. `rewrite` holds the header fields delivery
+  changed (eth_dst, eth_src, and ttl or hop_limit). `stats` are the
+  `fwl_ep_stats` slots the delivery incremented, by name.
+  """
+  action: XdpAction
+  delivered_to: str | None = None
+  rewrite: dict[str, Any] = field(default_factory=dict)
+  stats: dict[str, int] = field(default_factory=dict)
+
+
+def deliver_to_endpoint(packet: dict[str, Any], endpoints,
+                        zone: str) -> DeliveryOutcome:
+  """Deliver a packet the policy redirected into endpoints zone `zone`.
+
+  `packet` is the frame's decoded fields; `endpoints` the local
+  endpoints (`endpoint_addrs.Endpoint`, zones resolved). The packet is
+  delivered when its destination address belongs to an endpoint of
+  `zone` and its TTL (hop limit) would survive one more hop; it is
+  then re-addressed as a router re-addresses a frame: the endpoint's
+  MAC as destination, the node's side of its veth as source, TTL one
+  less. Anything else -- no owner, another zone's endpoint, an
+  expiring TTL, a tagged or non-IP frame -- is the stack's.
+  """
+  def stack(stat: str) -> DeliveryOutcome:
+    return DeliveryOutcome(XdpAction.PASS, stats={stat: 1})
+
+  if "vlan_id" in packet:
+    return stack("not_ip")
+  if "dst_ip" in packet:
+    dst = ipaddress.ip_address(packet["dst_ip"])
+    hop_field, hops = "ttl", int(packet.get("ttl", 64))
+  elif "dst_ip6" in packet:
+    dst = ipaddress.ip_address(packet["dst_ip6"])
+    hop_field, hops = "hop_limit", int(packet.get("hop_limit", 64))
+  else:
+    return stack("not_ip")
+  owner = next((e for e in endpoints if dst in e.addrs), None)
+  if owner is None or owner.zone != zone:
+    return stack("miss")
+  if hops <= 1:
+    return stack("ttl")
+  return DeliveryOutcome(
+    XdpAction.REDIRECT, delivered_to=owner.ifname,
+    rewrite={"eth_dst": owner.mac, "eth_src": owner.host_mac,
+             hop_field: hops - 1},
+    stats={"delivered": 1},
   )

@@ -205,6 +205,29 @@ TEST_F(EndpointCliTest, TheBodyCarriesInterfaceIdentityAndZone) {
       fw::EndpointRequestBody({"vapi", "123456789012"}).has_value());
 }
 
+TEST_F(EndpointCliTest, TheBodyCarriesAddressesAndTheMac) {
+  // IV-A3: `ip` once per family and `mac`, after the optional zone.
+  auto body = fw::EndpointRequestBody(
+      {"vapi", "2000", "pods", "ip", "10.244.0.20", "ip", "fd00::20",
+       "mac", "02:00:00:00:02:02"});
+  ASSERT_TRUE(body.has_value()) << body.error();
+  EXPECT_EQ((*body)["zone"], "pods");
+  EXPECT_EQ((*body)["addrs"],
+            nlohmann::json::array({"10.244.0.20", "fd00::20"}));
+  EXPECT_EQ((*body)["mac"], "02:00:00:00:02:02");
+  auto no_zone = fw::EndpointRequestBody(
+      {"vapi", "2000", "ip", "10.244.0.20", "mac", "02:00:00:00:02:02"});
+  ASSERT_TRUE(no_zone.has_value());
+  EXPECT_FALSE(no_zone->contains("zone"));
+  // Without addresses the body has none: a relabel keeps them.
+  EXPECT_FALSE(fw::EndpointRequestBody({"vapi", "2000"})->contains("addrs"));
+  EXPECT_FALSE(fw::EndpointRequestBody({"vapi", "2000", "ip"}).has_value());
+  EXPECT_FALSE(fw::EndpointRequestBody(
+                   {"vapi", "2000", "pods", "extra"}).has_value());
+  EXPECT_FALSE(fw::EndpointRequestBody(
+                   {"vapi", "2000", "mac", "a", "mac", "b"}).has_value());
+}
+
 TEST_F(EndpointCliTest, AttachSendsTheEndpointOpcodeWithJson) {
   FakeFd fd(Socket(), R"({"ok":true,"endpoint":"vapi","attached":true})");
   auto tx = Transport();

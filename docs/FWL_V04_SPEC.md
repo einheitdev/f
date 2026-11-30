@@ -1846,7 +1846,7 @@ allow
 
 **The miss rule is ident()'s.** An interface `fd` has no entry for reads identity 0, world: a value, so `pkt.endpoint == 0` is true for it and `in sel` is true exactly when `sel` holds 0. `fd` never writes 0 (an attach with identity 0 is refused), so 0 always means "fd knows nothing about this interface". The read is not gated on any parse flag: every packet on the interface belongs to its endpoint, IP or not.
 
-**What a tc block cannot do.** `redirect` is refused — forwarding to an endpoint is IV-A3's lookup, not a policy verdict, and the devmap XDP redirects through does not exist at this hook — and so is a redirect to an endpoints zone from an XDP block, since no devmap can hold interfaces that come and go. NAT (`masquerade`, `snat`, `dnat`) is refused: address translation for pods is the service work (ClusterIP, Part IV rank B), and the NAT helpers rewrite through an `xdp_md`. `pkt.endpoint` is refused in an `@xdp` block, which has no endpoint, and inside a shared helper, which may be called from one — the rule `pkt.zone` already follows. A redirect or a NAT action reached through a helper is refused as if written in the block. Everything else is available: every match, tables and `ident()`, counters, `log`, `rate_limit`, `remember`, `flow.ttl`, geoip, and conntrack, which is the bundle's one shared map — so a flow a pod's egress rule admitted is `established` when its reply is delivered to the other pod, as the example above relies on.
+**What a tc block cannot do.** `redirect to <listed zone>` is refused — the devmap XDP redirects through does not exist at this hook — and so is a redirect to an endpoints zone from an XDP block. `redirect to <endpoints zone>` from `@tc_ingress` is the one redirect a tc block may make: delivery to a local endpoint by lookup (IV-A3, § Forwarding to endpoints below). NAT (`masquerade`, `snat`, `dnat`) is refused: address translation for pods is the service work (ClusterIP, Part IV rank B), and the NAT helpers rewrite through an `xdp_md`. `pkt.endpoint` is refused in an `@xdp` block, which has no endpoint, and inside a shared helper, which may be called from one — the rule `pkt.zone` already follows. A redirect or a NAT action reached through a helper is refused as if written in the block. Everything else is available: every match, tables and `ident()`, counters, `log`, `rate_limit`, `remember`, `flow.ttl`, geoip, and conntrack, which is the bundle's one shared map — so a flow a pod's egress rule admitted is `established` when its reply is delivered to the other pod, as the example above relies on.
 
 ### Semantics
 
@@ -1879,11 +1879,11 @@ An skb's headers need not all be in its linear part, and `data`..`data_end` reac
 
 ### Attaching at runtime
 
-`fd` loads the endpoint objects with the bundle, under the same pin root, and attaches them to nothing. Three control opcodes then move one interface in or out (`include/f/protocol.h`, `src/endpoints.cc`), and `einheit-f` carries them as `endpoint attach <ifname> <identity> [<zone>]`, `endpoint detach <ifname>` and `show endpoints`:
+`fd` loads the endpoint objects with the bundle, under the same pin root, and attaches them to nothing. Three control opcodes then move one interface in or out (`include/f/protocol.h`, `src/endpoints.cc`), and `einheit-f` carries them as `endpoint attach <ifname> <identity> [<zone>] [ip <addr>]... [mac <mac>]`, `endpoint detach <ifname>` and `show endpoints`:
 
 | Opcode | Payload | Effect |
 |---|---|---|
-| 25 | `{"ifname", "ident", "zone"?}` | write the identity into `fwl_endpoints`, then put the zone's programs on both hooks |
+| 25 | `{"ifname", "ident", "zone"?, "addrs"?, "mac"?}` | write the identity into `fwl_endpoints`, then put the zone's programs on both hooks, then (IV-A3) each address into the endpoint address maps |
 | 26 | `{"ifname"}` | take the programs off both hooks, then delete the identity |
 | 27 | none | every attached endpoint, each hook asked of the kernel |
 
@@ -1904,6 +1904,113 @@ Measured on Linux 6.12 in a network namespace (`tests/system/test_endpoints.py`)
 A `.pkt` case names the block with `hook: tc_ingress` or `hook: tc_egress` (default `xdp`) beside `ingress_zone`, and the endpoint's identity with `endpoint_ident: N` (absent: no entry, world). A `sequence:` step may carry `endpoint_ident: N` to relabel the endpoint before its packet, or `endpoint_ident: detach` to delete its entry, applied by both oracles to the same loaded object or the same carried state. The interpreter evaluates the block with that identity as `pkt.endpoint`; the BPF oracle runs the object under `BPF_PROG_TEST_RUN` as `sched_cls` — the kernel builds the skb on the namespace's loopback device, Ethernet header included — writes the identity into `fwl_endpoints` under loopback's ifindex, 1, and reads `TC_ACT_OK` / `TC_ACT_SHOT` back as allow / drop, refusing any other code.
 
 `fwl/tests/corpus/30_tc` holds 42 cases that agree across all three oracles on BPF, and `fwl/tests/unit/test_tc_target.py` plants each defect they exist to catch and requires red: the identity removed, a sequence's relabels removed, the case run on the other hook, the miss identity moved in both oracles, the identity written under the wrong ifindex (BPF alone must go red), and a tc return code read with XDP's numbering. The oracles prove the program — that given this identity and these tables, it enforces this policy. They cannot prove the attach path — order, refusal, the incumbent rule, reload, adoption, stop — which is `fd`'s, tested by `tests/test_endpoints.cc` against a fake kernel and, against the real one in network namespaces in both modes, by `tests/system/test_endpoints.py`.
+
+## Forwarding to endpoints — delivery by lookup (IV-A3)
+
+Until IV-A3 a tc program on a pod's veth passed or dropped, and a packet from one pod to another reached it because the kernel had a /32 route per pod. With IV-A3 the datapath delivers it: a `@tc_ingress` policy that admits a packet may hand it straight to the local pod that owns its destination address, and the node's routing table is not consulted. The policy still decides first. Delivery is what happens to a packet the policy admitted.
+
+### Construct
+
+```fwl
+endpoints pods
+
+@tc_ingress(pods)
+drop if pkt.proto == tcp and pkt.dst_port == 22
+redirect to pods
+
+@tc_egress(pods)
+allow if pkt.endpoint in [2000, 2001] and pkt.proto == tcp and pkt.dst_port == 80
+allow if conntrack(pkt).state == established
+default drop
+```
+
+- `redirect to <endpoints zone>` is a terminal action, a Tier 1 rule action or a Tier 2 statement, written in a `@tc_ingress` block. It admits the packet as `allow` does (an admitted NEW flow is tracked, as an `allow` tracks it) and then delivers it: if the packet's destination address belongs to an endpoint of the named zone, the frame is re-addressed and handed to that endpoint's veth; otherwise it goes to the host stack exactly as `allow` would have sent it.
+- The zone named may be the block's own or another endpoints zone (`@tc_ingress(pods) redirect to vms`). Only an endpoint of the named zone is delivered to: an address that belongs to an endpoint of another zone is a miss.
+- Refused, each with its reason: the same redirect in an `@xdp` block (below, "Uplink to pod") and in a `@tc_egress` block, which runs on what is already being delivered to its endpoint and from which the kernel cannot deliver into a pod; in a shared helper, which may be called from an `@xdp` block; and, as before, `redirect to <listed zone>` from any tc block.
+
+### Where a pod lives: the endpoint address maps
+
+**Decision: a separate map per family, keyed by address, written by the same attach.** `fwl_endpoints` stays as it is (ifindex → identity, read by `pkt.endpoint`). Beside it, `fwl_ep_addr4` (`__be32` → value) and `fwl_ep_addr6` (16 bytes → value) hold one entry per endpoint address, and the value is
+
+| Field | Bytes | Meaning |
+|---|---|---|
+| `ifindex` | 4 | the node's side of the endpoint's veth: where the frame is handed |
+| `ident` | 4 | the endpoint's identity, as in `fwl_endpoints` |
+| `zone` | 4 | `zone_id` of its endpoints zone (FNV-1a, the manifest's `zone_ids`) |
+| `mac` | 6 | the pod's own MAC: the frame's new destination |
+| `host_mac` | 6 | the MAC of the node's side of the veth: the frame's new source |
+
+(`struct fwl_ep_addr` in the emitter, `EndpointAddrValue` in `include/f/types.h`, pinned by `tests/test_types.cc`.) Both maps are `MapScope.SHARED` and `MapLifetime.POLICY`, the classification `fwl_endpoints` has and for the same reason: `fd` rewrites them from its own record into a new bundle's maps before it moves an endpoint, so an adopted pin could only carry entries for interfaces that are gone. 4096 entries each. A third shared map, `fwl_ep_stats` (per-CPU), counts what deliveries did: `delivered`, `miss`, `ttl`, `not_ip`.
+
+Why separate and not one map keyed by address that also serves `pkt.endpoint`: the two questions have different keys. `pkt.endpoint` asks about the interface the program runs on and has no address to ask with (an ARP frame, a packet from an address the pod does not own); delivery asks about a destination address and has no interface yet. One map keyed by ifindex cannot answer the second, one keyed by address cannot answer the first, and a pod with an IPv4 and an IPv6 address is two delivery keys and one identity. Writing both from the one attach keeps them consistent by construction.
+
+The attach carries the addresses: `endpoint attach <ifname> <identity> [<zone>] [ip <addr>]... [mac <mac>]` on the CLI, `{"ifname", "ident", "zone"?, "addrs": [...], "mac"}` on the wire (opcode 25, unchanged). At most one address per family; `mac` is required with addresses, because a delivered frame must carry the pod's MAC and `fd` cannot read it from the node (it lives in the pod's namespace); `host_mac` is read by `fd` from the veth (`SIOCGIFHWADDR`).
+
+- **Order.** Identity, then the programs, then the addresses; on detach the reverse: addresses out first. Another pod's delivery reaches this veth once its address is in the map, and a delivery into a policed zone runs this veth's egress program, so that program must already be on.
+- **Ownership.** An address belongs to one endpoint: an attach naming an address another endpoint has is refused before anything is written. Capacity is refused, never evicted.
+- **Relabel and readdress.** A second attach on the same interface and ifindex rewrites every address entry with the new identity; if it names addresses (`addrs`, even empty) they replace the set — new entries in, then dropped ones out; without `addrs` the set is kept, so the IV-A4 relabel is unchanged.
+- **Reload, crash, stop.** The record in `/run/f/endpoints.json` carries the addresses and both MACs. A reload or a cold-boot adoption writes them into the new bundle's maps after the endpoint's programs are replaced (`RebindEndpoints`); an endpoint whose addresses cannot be written is taken off and dropped, as one whose hook cannot be is. A policy that does not deliver has no address maps: the addresses are still recorded, for the reload that brings one. A clean stop takes them out with everything else.
+
+### The datapath
+
+`fwl_ep_deliver` (emitted into an object that delivers, and only there), after the policy admitted the packet:
+
+1. Untagged IPv4 or IPv6 only; anything else is the stack's (`not_ip`).
+2. Look up the destination address. No entry, or an entry of another zone: the stack's (`miss`).
+3. TTL (hop limit) of 1 or less: the stack's (`ttl`), which drops it and sends the time-exceeded a router owes.
+4. Decrement the TTL with the RFC 1141 incremental checksum update (the header's ones' complement sum is unchanged, so an skb with `CHECKSUM_COMPLETE` stays valid), or the hop limit; destination MAC := `mac`, source MAC := `host_mac` — the frame a kernel router would have put on that veth.
+5. Hand it over, and return `TC_ACT_REDIRECT`:
+   - **into a zone with no `@tc_egress` block: `bpf_redirect_peer(ifindex)`**, into the pod's own namespace. The node's stack and the veth's egress hook are both skipped; nothing polices delivery into that zone, so nothing is skipped that would have.
+   - **into a zone with a `@tc_egress` block: `bpf_redirect(ifindex, 0)`**, to the egress of the node's side of the veth. That hook runs — the destination's own policy, with `pkt.endpoint` the destination's identity — and the frame then crosses the veth into the pod. The node's IP stack (route lookup, netfilter, the forward path) is still skipped.
+
+The packet pointers are re-derived from the context at step 1, so a delivery in the last stage of a split pipeline works as one in a single program. The choice in step 5 is made at compile time from the destination zone's declaration (`EndpointsDecl.hooks`, stamped by the analyzer), and is a constant at the call site.
+
+**Why not `bpf_redirect_peer` everywhere.** Measured on Linux 6.12 in network namespaces: a frame `bpf_redirect_peer` hands to a veth's peer never meets that veth's egress hook — a `TC_ACT_SHOT` program there did not stop it — while one `bpf_redirect` hands to the veth's egress does. In this language the policy of what a pod receives *is* that egress hook, so `bpf_redirect_peer` into a policed zone would deliver what the destination's policy never saw. Planting exactly that defect (`peer` forced on) turns `tests/system/test_endpoint_forward.py` check 2 red: tcp/22, a reverse connection and a non-frontend sender all connect. Cilium solves the same problem by running the destination's policy in the sender's program before `bpf_redirect_peer`; that is a compile of the `@tc_egress` block into the `@tc_ingress` object, keyed by the destination's identity, and it is not done here.
+
+**Kernel support.** `bpf_redirect_peer` is Linux 5.10, `bpf_redirect` from tc much older; the documented floor is 6.6 (`docs/container.md`), so neither needs a fallback. `bpf_redirect_peer` refuses a peer in the caller's own namespace, which a pod never is.
+
+### Uplink to pod: the stack's, in this version
+
+An `@xdp` program on the uplink could look the destination up the same way and `bpf_redirect` the frame to the pod's veth. It is refused, and traffic from the uplink to a pod takes the host stack (the uplink's XDP program `allow`s it, the kernel routes it by the pod's /32, the veth's egress program polices it). Investigated on Linux 6.12, XDP on one veth redirecting to another (`ndo_xdp_xmit`):
+
+| The pod's side of the veth | Result |
+|---|---|
+| nothing (the default) | frame silently dropped: `xdp_xmit` counted on the node's side, nothing received in the pod |
+| GRO turned on (`ethtool -K eth0 gro on`) | delivered |
+| an XDP program (`XDP_PASS`) attached | delivered |
+| GRO on, a `TC_ACT_SHOT` program on the node side's egress | delivered — the egress hook never ran |
+
+So the XDP path is (a) a black hole unless the CNI has turned on NAPI inside every pod's namespace, which `fd` cannot observe from the node, and (b) a bypass of the destination's `@tc_egress` policy whenever it works. Making it safe means both a per-endpoint statement that the pod side is XDP-ready and the destination's egress policy compiled into the uplink's object, the same work as Cilium-style `bpf_redirect_peer` above. The cost of not doing it is the host stack on the uplink → pod path: one FIB lookup, the forward path and netfilter hooks, per packet. On this test bed that path was not slower than delivery (below), and a real NIC is where it would show; XDP NodePort acceleration (Part IV rank C) is the place to measure and win it.
+
+### Pod to off-node
+
+A destination that is not a local endpoint — another node's pod, the world, the node itself — is a `miss` and goes to the stack, exactly as `allow` sends it, and the kernel routes it. `bpf_redirect_neigh` (a FIB lookup and neighbour resolution from tc) would skip the stack for it too; it is not used in this version because the routing decision is the stack's either way and the measured gain on pod → pod was nil (below). It is the obvious next step for native routing on one L2.
+
+### What the oracles prove, and what they do not
+
+A `.pkt` case with `hook: tc_ingress` may carry an `endpoints:` block — the endpoints `fd` has attached with addresses (`fwl/fwl/endpoint_addrs.py`) — and assert `delivered_to: <ifname> | none`, `endpoint_stats: {...}` (the complete set of `fwl_ep_stats` slots that moved), and the rewritten header in `output_packet` (`eth_dst`, `eth_src`, `ttl`, and `hop_limit` for IPv6; the IPv4 builders take `ttl=` and the IPv6 ones `hop_limit=`). A TC_ACT_REDIRECT verdict reads as `bpf_action: redirect`.
+
+- The **interpreter** models delivery from this spec (`interpreter.deliver_to_endpoint`), never from the C: owner by address and zone, the TTL rule, the rewrite, the stat.
+- The **BPF oracle** runs the object, as root, in network namespaces (`fwl/fwl/endpoint_oracle.py`): one veth per endpoint with the pod's side in a namespace of its own, a sender pod, the address maps filled with the ifindexes the kernel gave out. `BPF_PROG_TEST_RUN` yields the verdict, the rewritten frame and the stats; then the program is attached (tcx) to the sender's veth, the frame is sent from inside the sender pod, and the oracle reports which pods received exactly that frame. A delivery is therefore what the kernel did. A sequence case runs under `BPF_PROG_TEST_RUN` only, and identifies the endpoint by the rewritten destination MAC.
+
+`fwl/tests/corpus/31_endpoint_forward` holds 22 cases (17 single packets that are delivered or declined, 3 sequences, 2 refusals) that agree across all three oracles on BPF. `fwl/tests/unit/test_endpoint_forward.py` plants the defects and requires red: the endpoints removed (every delivery case), a delivery model that took the verdict for the delivery (interpreter), each endpoint's addresses filed under the next endpoint's ifindex with MACs untouched (only the endpoint oracle can see it, and it does), the TTL or hop-limit decrement, the MAC rewrite, the zone check and the TTL guard each cut from the emitted helper (BPF), and a delivery that opens no conntrack flow (both oracles).
+
+What the oracles cannot prove: that the destination's `@tc_egress` program runs on a delivered frame (the endpoint oracle attaches one program), and anything of `fd`'s write path. The first is `tests/system/test_endpoint_forward.py` check 2, with its planted defect above; the second is `tests/test_endpoints.cc` against a fake kernel and the same system test against the real one.
+
+### Measured
+
+`tests/system/test_endpoint_forward.py`, as root on Linux 6.12, the real `fd` in a node namespace, three pods on veths, the node's /32 routes to the pods deleted: with `api` attached without an address `frontend → api` cannot connect and `ip route get` on the node says `Network is unreachable`; re-attached with its address (a map write, about 0.5 ms) it connects and `fwl_ep_stats.delivered` counts it, with the routing table unchanged. tcp/22, `api → frontend` and a non-frontend sender stay denied. A third pod attached with an address is reachable on its first connection with no compile; detached, it is not. A reload and an `fd` SIGKILL and restart keep delivering. From outside the cluster `api` is reachable only with its /32 route back.
+
+frontend → api, the same `fd` and the same hooks, `redirect to pods` with no routes against `allow` with the routes, alternated (delivered, routed, delivered, routed) in each attach mode; iperf3, one TCP stream for 5 s; 32-byte TCP request/response, 5000 round trips over one connection:
+
+| | throughput, Gbit/s | RR p50, µs | RR p99, µs |
+|---|---|---|---|
+| delivered, tcx | 93.7, 95.9 | 7.0, 6.6 | 20.7, 17.0 |
+| routed, tcx | 91.3, 91.7 | 13.1, 15.7 | 74.6, 46.1 |
+| delivered, clsact | 93.1, 94.1 | 7.1, 10.0 | 14.4, 22.1 |
+| routed, clsact | 91.9, 90.1 | 6.8, 8.0 | 11.2, 23.7 |
+
+Delivery carried 2–4 % more in every paired run. The latency figures are within the run-to-run noise of a shared machine (earlier runs put routed p50 at 6.6–6.9 µs as well). On veths, where a GSO skb crosses the node as one object, the host stack's forward path is a small part of a packet's cost; the point of IV-A3 is that the datapath, not the routing table, decides where a pod's packet goes, which is what the next steps (service maps, identity-aware routing) need. Small-packet rates on real NICs were not measured.
 
 ## Compilation
 

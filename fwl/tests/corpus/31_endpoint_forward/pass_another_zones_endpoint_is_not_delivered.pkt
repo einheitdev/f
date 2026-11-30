@@ -1,0 +1,34 @@
+name: "redirect to pods does not deliver to an endpoint of another zone"
+# 10.244.1.5 is a VM's, attached in zone `vms`. A redirect into `pods`
+# is not that redirect, so the packet goes to the stack.
+source_fw: |
+  endpoints pods
+  endpoints vms
+
+  @tc_ingress(pods)
+  redirect to pods
+
+  @tc_ingress(vms)
+  allow
+
+hook: tc_ingress
+ingress_zone: pods
+endpoints:
+  - ifname: vapi
+    addr: "10.244.0.20"
+    mac: "02:00:00:00:02:02"
+    host_mac: "02:00:00:00:02:01"
+    ident: 2000
+  - ifname: tapvm
+    addr: "10.244.1.5"
+    mac: "02:00:00:00:05:02"
+    host_mac: "02:00:00:00:05:01"
+    ident: 5000
+    zone: vms
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.5", dst_port=80)
+
+expected:
+  bpf_action: allow
+  delivered_to: none
+  endpoint_stats: {miss: 1}

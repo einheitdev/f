@@ -1,0 +1,39 @@
+name: "a Tier 2 body delivers with a redirect statement"
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  def from_pod(pkt):
+    if pkt.proto == tcp and pkt.dst_port == 22:
+      drop
+    redirect to pods
+
+hook: tc_ingress
+endpoints:
+  - ifname: vfe
+    addrs: ["10.244.0.10", "fd00:244::10"]
+    mac: "02:00:00:00:01:02"
+    host_mac: "02:00:00:00:01:01"
+    ident: 1234
+  - ifname: vapi
+    addrs: ["10.244.0.20", "fd00:244::20"]
+    mac: "02:00:00:00:02:02"
+    host_mac: "02:00:00:00:02:01"
+    ident: 2000
+  - ifname: vdb
+    addr: "10.244.0.30"
+    mac: "02:00:00:00:03:02"
+    host_mac: "02:00:00:00:03:01"
+    ident: 3000
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.20", dst_ip="10.244.0.10", dst_port=8080)
+
+expected:
+  bpf_action: redirect
+  delivered_to: vfe
+  endpoint_stats: {delivered: 1}
+  output_packet:
+    eth_dst: "02:00:00:00:01:02"
+    eth_src: "02:00:00:00:01:01"
+    ttl: 63

@@ -55,6 +55,17 @@ TEST(TypesTest, FwlNatValueFieldOffsets) {
   EXPECT_EQ(offsetof(FwlNatValue, nat_type), 14);
 }
 
+TEST(TypesTest, EndpointAddrValueFieldOffsets) {
+  // Byte-compatible with the emitter's `struct fwl_ep_addr` (IV-A3) and
+  // with fwl/endpoint_addrs.py encode_value, which the oracles use.
+  EXPECT_EQ(sizeof(EndpointAddrValue), 24);
+  EXPECT_EQ(offsetof(EndpointAddrValue, ifindex), 0);
+  EXPECT_EQ(offsetof(EndpointAddrValue, ident), 4);
+  EXPECT_EQ(offsetof(EndpointAddrValue, zone), 8);
+  EXPECT_EQ(offsetof(EndpointAddrValue, mac), 12);
+  EXPECT_EQ(offsetof(EndpointAddrValue, host_mac), 18);
+}
+
 TEST(TypesTest, ProtoValues) {
   EXPECT_EQ(static_cast<uint8_t>(Proto::kAny), 0);
   EXPECT_EQ(static_cast<uint8_t>(Proto::kIcmp), 1);

@@ -12,9 +12,13 @@
 
 #include <gtest/gtest.h>
 
+#include <sys/socket.h>
+
+#include <cerrno>
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -123,12 +127,41 @@ class FakeMap final : public EndpointIdentityMap {
   Log* log_;
 };
 
+/// The address maps (IV-A3), writing into the same log.
+class FakeAddrMap final : public EndpointAddressMap {
+ public:
+  explicit FakeAddrMap(Log* log) : log_(log) {}
+  auto Set(const EndpointAddr& addr, const EndpointAddrValue& v)
+      -> int override {
+    if (fail_next) {
+      fail_next = false;
+      return -E2BIG;
+    }
+    entries[addr.Text()] = v;
+    log_->push_back(std::format("addr set {}={}/{}", addr.Text(), v.ifindex,
+                                v.ident));
+    return 0;
+  }
+  auto Erase(const EndpointAddr& addr) -> int override {
+    entries.erase(addr.Text());
+    log_->push_back(std::format("addr erase {}", addr.Text()));
+    return 0;
+  }
+  std::map<std::string, EndpointAddrValue> entries;
+  bool fail_next = false;
+
+ private:
+  Log* log_;
+};
+
 /// A bundle with one endpoints zone and both its programs.
 auto Bundle(uint32_t ingress_id = 101, uint32_t egress_id = 102)
     -> ZoneBundleHandles {
   ZoneBundleHandles b;
   b.endpoint_zones = {"pods"};
   b.endpoint_map_max = 4096;
+  b.endpoint_addr_max = 8192;
+  b.endpoint_zone_ids = {{"pods", 0x8EC19E4Du}};
   b.endpoint_programs.push_back(EndpointProgram{
       "pods", TcHook::kIngress, static_cast<int>(ingress_id),
       ingress_id, "fwl_tc_ingress"});
@@ -152,6 +185,11 @@ class EndpointsTest : public ::testing::Test {
       auto it = ifaces_.find(name);
       return it == ifaces_.end() ? 0 : it->second;
     };
+    mgr_.mac_of = [this](const std::string& name) -> std::optional<Mac> {
+      auto it = ifaces_.find(name);
+      if (it == ifaces_.end()) return std::nullopt;
+      return Mac{0x02, 0, 0, 0, static_cast<uint8_t>(it->second), 0x01};
+    };
     for (FakeTc* k : {tc_, cls_}) {
       for (uint32_t id : {101u, 102u, 201u, 202u}) {
         k->Register(static_cast<int>(id), id,
@@ -167,13 +205,29 @@ class EndpointsTest : public ::testing::Test {
     r.ifname = ifname;
     r.ident = ident;
     r.zone = std::move(zone);
-    return AttachEndpoint(mgr_, b, &map_, r);
+    return AttachEndpoint(mgr_, b, &map_, r, &addrs_);
+  }
+
+  /// An attach with addresses (IV-A3).
+  auto AttachAt(const std::string& ifname, uint64_t ident,
+                std::vector<std::string> addrs, const ZoneBundleHandles& b,
+                std::optional<std::string> mac = "02:00:00:00:00:99")
+      -> nlohmann::json {
+    EndpointRequest r;
+    r.ifname = ifname;
+    r.ident = ident;
+    std::vector<EndpointAddr> parsed;
+    for (const auto& a : addrs) parsed.push_back(*ParseEndpointAddr(a));
+    r.addrs = parsed;
+    if (mac) r.mac = ParseMac(*mac);
+    return AttachEndpoint(mgr_, b, &map_, r, &addrs_);
   }
 
   Log log_;
   FakeTc* tc_ = nullptr;
   FakeTc* cls_ = nullptr;
   FakeMap map_{&log_};
+  FakeAddrMap addrs_{&log_};
   EndpointMgr mgr_;
   std::map<std::string, int> ifaces_{{"vfe", 11}, {"vapi", 12},
                                      {"vthird", 13}, {"up0", 2}};
@@ -474,6 +528,215 @@ TEST_F(EndpointsTest, ListAsksTheKernel) {
       after["endpoints"][0]["hooks"]["tc_ingress"]["attached"].get<bool>());
   EXPECT_TRUE(
       after["endpoints"][0]["hooks"]["tc_egress"]["attached"].get<bool>());
+}
+
+// --- IV-A3: where a pod lives ---------------------------------------
+
+TEST(EndpointParse, AddressesAndMacs) {
+  auto v4 = ParseEndpointAddr("10.244.0.20");
+  ASSERT_TRUE(v4.has_value());
+  EXPECT_EQ(v4->family, AF_INET);
+  EXPECT_EQ(v4->bytes[0], 10);
+  EXPECT_EQ(v4->bytes[3], 20);
+  EXPECT_EQ(v4->Text(), "10.244.0.20");
+  auto v6 = ParseEndpointAddr("fd00::20");
+  ASSERT_TRUE(v6.has_value());
+  EXPECT_EQ(v6->family, AF_INET6);
+  EXPECT_EQ(v6->Text(), "fd00::20");
+  EXPECT_FALSE(ParseEndpointAddr("10.244.0.0/24"));
+  EXPECT_FALSE(ParseEndpointAddr("pod"));
+  auto mac = ParseMac("02:00:00:00:02:0A");
+  ASSERT_TRUE(mac.has_value());
+  EXPECT_EQ(MacText(*mac), "02:00:00:00:02:0a");
+  EXPECT_FALSE(ParseMac("02:00:00:00:02"));
+  EXPECT_FALSE(ParseMac("02-00-00-00-02-02"));
+  EXPECT_FALSE(ParseMac("02:00:00:00:02:0g"));
+}
+
+TEST(EndpointParse, RequestsWithAddresses) {
+  auto ok = ParseEndpointRequest(
+      R"({"ifname":"vapi","ident":2000,"addrs":["10.244.0.20","fd00::20"],)"
+      R"("mac":"02:00:00:00:02:02"})", true);
+  ASSERT_TRUE(ok.has_value()) << ok.error();
+  ASSERT_TRUE(ok->addrs.has_value());
+  EXPECT_EQ(ok->addrs->size(), 2u);
+  EXPECT_TRUE(ok->mac.has_value());
+  // A relabel without addresses keeps them: absent is not empty.
+  auto plain = ParseEndpointRequest(R"({"ifname":"v","ident":5})", true);
+  EXPECT_FALSE(plain->addrs.has_value());
+  // Addresses need the pod's MAC.
+  auto no_mac = ParseEndpointRequest(
+      R"({"ifname":"v","ident":5,"addrs":["10.0.0.1"]})", true);
+  ASSERT_FALSE(no_mac.has_value());
+  EXPECT_NE(no_mac.error().find("mac"), std::string::npos);
+  // One per family.
+  EXPECT_FALSE(ParseEndpointRequest(
+      R"({"ifname":"v","ident":5,"addrs":["10.0.0.1","10.0.0.2"],)"
+      R"("mac":"02:00:00:00:00:01"})", true));
+  EXPECT_FALSE(ParseEndpointRequest(
+      R"({"ifname":"v","ident":5,"addrs":["nope"],)"
+      R"("mac":"02:00:00:00:00:01"})", true));
+  EXPECT_FALSE(ParseEndpointRequest(
+      R"({"ifname":"v","ident":5,"addrs":"10.0.0.1",)"
+      R"("mac":"02:00:00:00:00:01"})", true));
+  EXPECT_FALSE(ParseEndpointRequest(
+      R"({"ifname":"v","ident":5,"mac":"zz"})", true));
+}
+
+TEST_F(EndpointsTest, AddressesGoInAfterTheProgramsAreOn) {
+  auto r = AttachAt("vapi", 2000, {"10.244.0.20", "fd00::20"}, Bundle(),
+                    "02:00:00:00:02:02");
+  ASSERT_TRUE(r.value("ok", false)) << r.dump();
+  ASSERT_EQ(log_.size(), 5u);
+  EXPECT_EQ(log_[0], "map set 12=2000");
+  EXPECT_EQ(log_[1], "attach 12 tc_ingress 101");
+  EXPECT_EQ(log_[2], "attach 12 tc_egress 102");
+  EXPECT_EQ(log_[3], "addr set 10.244.0.20=12/2000");
+  EXPECT_EQ(log_[4], "addr set fd00::20=12/2000");
+  const auto& v = addrs_.entries.at("10.244.0.20");
+  EXPECT_EQ(v.zone, 0x8EC19E4Du);
+  EXPECT_EQ(v.mac[5], 0x02);
+  EXPECT_EQ(v.mac[4], 0x02);
+  // The node's side, read by fd: the fake gives ifindex 12 in byte 4.
+  EXPECT_EQ(v.host_mac[4], 12);
+  EXPECT_EQ(r["addrs"], nlohmann::json::array({"10.244.0.20", "fd00::20"}));
+  EXPECT_EQ(r["host_mac"], "02:00:00:00:0c:01");
+}
+
+TEST_F(EndpointsTest, DetachTakesTheAddressesOutFirst) {
+  ASSERT_TRUE(AttachAt("vapi", 2000, {"10.244.0.20"}, Bundle())
+                  .value("ok", false));
+  log_.clear();
+  auto r = DetachEndpoint(mgr_, &map_, "vapi", &addrs_);
+  ASSERT_TRUE(r["detached"].get<bool>());
+  ASSERT_EQ(log_.size(), 4u);
+  EXPECT_EQ(log_[0], "addr erase 10.244.0.20");
+  EXPECT_EQ(log_[1], "detach 12 tc_ingress 101");
+  EXPECT_EQ(log_[3], "map erase 12");
+  EXPECT_TRUE(addrs_.entries.empty());
+}
+
+TEST_F(EndpointsTest, AnAddressBelongsToOneEndpoint) {
+  ASSERT_TRUE(AttachAt("vapi", 2000, {"10.244.0.20"}, Bundle())
+                  .value("ok", false));
+  log_.clear();
+  auto r = AttachAt("vfe", 1234, {"10.244.0.20"}, Bundle());
+  ASSERT_TRUE(r.contains("error"));
+  EXPECT_NE(r["error"].get<std::string>().find("vapi"), std::string::npos);
+  // Refused before anything was written.
+  EXPECT_TRUE(log_.empty());
+  EXPECT_FALSE(mgr_.endpoints.contains("vfe"));
+}
+
+TEST_F(EndpointsTest, ARelabelRewritesEveryAddressEntry) {
+  ASSERT_TRUE(AttachAt("vapi", 2000, {"10.244.0.20", "fd00::20"}, Bundle())
+                  .value("ok", false));
+  log_.clear();
+  // Without addresses in the request: the ones it has are kept.
+  auto r = Attach("vapi", 2001, Bundle());
+  ASSERT_TRUE(r.value("relabelled", false)) << r.dump();
+  EXPECT_EQ(log_, (Log{"map set 12=2001", "addr set 10.244.0.20=12/2001",
+                       "addr set fd00::20=12/2001"}));
+  EXPECT_EQ(mgr_.endpoints.at("vapi").addrs.size(), 2u);
+}
+
+TEST_F(EndpointsTest, AReaddressReplacesTheSet) {
+  ASSERT_TRUE(AttachAt("vapi", 2000, {"10.244.0.20", "fd00::20"}, Bundle())
+                  .value("ok", false));
+  log_.clear();
+  auto r = AttachAt("vapi", 2000, {"10.244.0.21"}, Bundle());
+  ASSERT_TRUE(r.value("readdressed", false)) << r.dump();
+  EXPECT_FALSE(r.value("relabelled", true));
+  // New in, then old out.
+  EXPECT_EQ(log_, (Log{"addr set 10.244.0.21=12/2000",
+                       "addr erase 10.244.0.20", "addr erase fd00::20"}));
+  EXPECT_EQ(addrs_.entries.size(), 1u);
+}
+
+TEST_F(EndpointsTest, AFailedAddressWriteUndoesTheAttach) {
+  addrs_.fail_next = true;
+  auto r = AttachAt("vapi", 2000, {"10.244.0.20"}, Bundle());
+  ASSERT_TRUE(r.contains("error")) << r.dump();
+  EXPECT_TRUE(tc_->On(12, TcHook::kIngress).empty());
+  EXPECT_TRUE(tc_->On(12, TcHook::kEgress).empty());
+  EXPECT_FALSE(map_.entries.contains(12));
+  EXPECT_FALSE(mgr_.endpoints.contains("vapi"));
+}
+
+TEST_F(EndpointsTest, AddressesAreRecordedWhenNothingDelivers) {
+  // A policy with no delivery has no address maps; the addresses are
+  // still fd's to remember, for the reload that brings one.
+  EndpointRequest r;
+  r.ifname = "vapi";
+  r.ident = 2000;
+  r.addrs = std::vector<EndpointAddr>{*ParseEndpointAddr("10.244.0.20")};
+  r.mac = ParseMac("02:00:00:00:02:02");
+  auto reply = AttachEndpoint(mgr_, Bundle(), &map_, r, nullptr);
+  ASSERT_TRUE(reply.value("ok", false)) << reply.dump();
+  EXPECT_FALSE(reply["deliverable"].get<bool>());
+  EXPECT_EQ(mgr_.endpoints.at("vapi").addrs.size(), 1u);
+  FakeAddrMap next(&log_);
+  log_.clear();
+  auto report = RebindEndpoints(mgr_, Bundle(201, 202), &map_, &next);
+  EXPECT_EQ(report.moved, 1u);
+  EXPECT_TRUE(next.entries.contains("10.244.0.20"));
+  EXPECT_EQ(log_.back(), "addr set 10.244.0.20=12/2000");
+}
+
+TEST_F(EndpointsTest, RebindWithoutAZoneIdDropsTheEndpoint) {
+  ASSERT_TRUE(AttachAt("vapi", 2000, {"10.244.0.20"}, Bundle())
+                  .value("ok", false));
+  auto old = Bundle(201, 202);
+  old.endpoint_zone_ids.clear();
+  FakeAddrMap next(&log_);
+  auto report = RebindEndpoints(mgr_, old, &map_, &next);
+  EXPECT_EQ(report.moved, 0u);
+  ASSERT_EQ(report.dropped.size(), 1u);
+  EXPECT_NE(report.dropped[0].find("zone id"), std::string::npos);
+  EXPECT_TRUE(tc_->On(12, TcHook::kIngress).empty());
+}
+
+TEST_F(EndpointsTest, AFullAddressMapRefuses) {
+  auto b = Bundle();
+  b.endpoint_addr_max = 1;
+  ASSERT_TRUE(AttachAt("vapi", 2000, {"10.244.0.20"}, b).value("ok", false));
+  auto r = AttachAt("vfe", 1234, {"10.244.0.10"}, b, "02:00:00:00:01:02");
+  ASSERT_TRUE(r.contains("error"));
+  EXPECT_FALSE(mgr_.endpoints.contains("vfe"));
+}
+
+TEST_F(EndpointsTest, StoppingTakesTheAddressesOut) {
+  ASSERT_TRUE(AttachAt("vapi", 2000, {"10.244.0.20"}, Bundle())
+                  .value("ok", false));
+  DetachAllEndpoints(mgr_, &map_, &addrs_);
+  EXPECT_TRUE(addrs_.entries.empty());
+}
+
+TEST_F(EndpointsTest, TheRecordKeepsTheAddresses) {
+  auto dir = std::filesystem::temp_directory_path() /
+             std::format("f-endpoints-addr-{}", ::getpid());
+  std::filesystem::create_directories(dir);
+  mgr_.record_path = (dir / "endpoints.json").string();
+  ASSERT_TRUE(AttachAt("vapi", 2000, {"10.244.0.20", "fd00::20"}, Bundle(),
+                       "02:00:00:00:02:02").value("ok", false));
+  EndpointMgr fresh;
+  fresh.record_path = mgr_.record_path;
+  ASSERT_TRUE(ReadEndpointRecord(fresh));
+  const auto& ep = fresh.endpoints.at("vapi");
+  ASSERT_EQ(ep.addrs.size(), 2u);
+  EXPECT_EQ(ep.addrs[1].Text(), "fd00::20");
+  EXPECT_EQ(MacText(ep.mac), "02:00:00:00:02:02");
+  EXPECT_EQ(MacText(ep.host_mac), "02:00:00:00:0c:01");
+  std::filesystem::remove_all(dir);
+}
+
+TEST_F(EndpointsTest, ListShowsTheAddresses) {
+  ASSERT_TRUE(AttachAt("vapi", 2000, {"10.244.0.20"}, Bundle(),
+                       "02:00:00:00:02:02").value("ok", false));
+  auto list = ListEndpoints(mgr_, Bundle());
+  EXPECT_EQ(list["endpoints"][0]["addrs"],
+            nlohmann::json::array({"10.244.0.20"}));
+  EXPECT_EQ(list["endpoints"][0]["mac"], "02:00:00:00:02:02");
 }
 
 }  // namespace

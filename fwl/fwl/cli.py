@@ -387,16 +387,26 @@ def _manifest_endpoints(program: ast.Program,
   endpoint map's name when some program reads `pkt.endpoint`, so `fd`
   knows whether there is an identity to write, and `max` its capacity:
   past it an attach is refused rather than evicting a pod.
+
+  IV-A3: `addr_maps` names the endpoint address maps (IPv4, IPv6 and
+  the delivery tally) when some program delivers to an endpoint
+  (`redirect to <endpoints zone>`), so `fd` knows there are addresses
+  to write, and `addr_max` their capacity; each program lists the
+  zones it `delivers` to. An older `fd` reads neither, attaches
+  endpoints with no addresses, and every delivery falls to the stack.
   """
   if not program.endpoints:
     return None
   progs = []
   reads = False
+  delivers = False
   for zp in program.programs:
     if not zp.hook.is_tc:
       continue
     stem = emitter.object_stem(zp)
     reads = reads or any(True for _ in analyzer.endpoint_reads(zp))
+    targets = analyzer.endpoint_deliveries(zp)
+    delivers = delivers or bool(targets)
     progs.append({
       "zone": zp.zone_name,
       "hook": zp.hook.kind,
@@ -404,12 +414,18 @@ def _manifest_endpoints(program: ast.Program,
       "object": f"{stem}.bpf.o" if compiled.get(stem) else None,
       "program": emitter.target_for(zp).entry,
       "rules": rulemeta.zone_rules(zp),
+      "delivers": targets,
     })
   return {
     "zones": [e.name for e in program.endpoints],
     "programs": progs,
     "map": emitter.ENDPOINT_MAP if reads else None,
     "max": emitter.ENDPOINT_MAP_MAX,
+    "addr_maps": (
+      {"v4": emitter.EP_ADDR_MAP4, "v6": emitter.EP_ADDR_MAP6,
+       "stats": emitter.EP_STATS_MAP}
+      if delivers else None),
+    "addr_max": emitter.EP_ADDR_MAP_MAX,
   }
 
 

@@ -1,0 +1,41 @@
+name: "a zone with a @tc_egress block is delivered through that hook"
+# bpf_redirect to the egress of the node's side of the veth, so the
+# destination's own policy runs; the frame still reaches the pod.
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  redirect to pods
+
+  @tc_egress(pods)
+  allow if pkt.proto == tcp and pkt.dst_port == 80
+  default drop
+
+hook: tc_ingress
+endpoints:
+  - ifname: vfe
+    addrs: ["10.244.0.10", "fd00:244::10"]
+    mac: "02:00:00:00:01:02"
+    host_mac: "02:00:00:00:01:01"
+    ident: 1234
+  - ifname: vapi
+    addrs: ["10.244.0.20", "fd00:244::20"]
+    mac: "02:00:00:00:02:02"
+    host_mac: "02:00:00:00:02:01"
+    ident: 2000
+  - ifname: vdb
+    addr: "10.244.0.30"
+    mac: "02:00:00:00:03:02"
+    host_mac: "02:00:00:00:03:01"
+    ident: 3000
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+
+expected:
+  bpf_action: redirect
+  delivered_to: vapi
+  endpoint_stats: {delivered: 1}
+  output_packet:
+    eth_dst: "02:00:00:00:02:02"
+    ttl: 63
