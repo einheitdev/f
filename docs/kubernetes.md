@@ -2,7 +2,7 @@
 
 `f` can be a cluster's CNI: it gives pods their network and enforces NetworkPolicy, with the same compiled-and-verified datapath it runs on an appliance. This is RELEASE_GAP_MAP.md IV-A2, built on the runtime tables (IV-A1), the tc target attached per pod (IV-A4) and forwarding to endpoints (IV-A3).
 
-**Status: v0, verified on a two-node kind cluster, with and without kube-proxy** (see [Verified](#verified)). One L2 between nodes, IPv4, Services translated by f itself (ClusterIP, NodePort to local backends). Read [Not done yet](#not-done-yet) before putting it anywhere that matters.
+**Status: v0, verified on a two-node kind cluster, with and without kube-proxy** (see [Verified](#verified)). One L2 between nodes, IPv4, Services translated by f itself (ClusterIP, NodePort with either `externalTrafficPolicy`), pods' traffic out of the cluster masqueraded. Read [Not done yet](#not-done-yet) before putting it anywhere that matters.
 
 ## What runs where
 
@@ -14,7 +14,7 @@
 
 `deploy/k8s/f-cni.yaml` is the DaemonSet, its RBAC and `fd`'s configuration. The pod's init containers copy `f-cni` onto the node, mount a bpffs at `/sys/fs/bpf` if the node has none, and compile the empty cluster's policy (`f-agent --bootstrap`) so `fd` has a bundle to boot; `fd` and `f-agent` then run side by side. The agent writes the CNI configuration (`/etc/cni/net.d/05-f.conflist`) only once `fd` runs the cluster policy, so the kubelet reports the node's network ready exactly when an ADD can succeed.
 
-The bundle is **endpoints only**: the pods' veths are its only hooks, and `fd` attaches nothing to the node's own interfaces. `fd` is armed -- `fctl health` exits 0, `net.ipv4.ip_forward` is 1 -- when the endpoint programs are loaded, before the first pod exists; every pod is policed from its first packet because each attach is all or nothing (`docs/FWL_V04_SPEC.md`, "Attaching at runtime").
+The bundle is **endpoints only**: the pods' veths are its hooks, and the node's uplink, attached to an endpoints zone of its own (see [Leaving the cluster](#leaving-the-cluster-masquerade)); `fd` attaches no XDP program. `fd` is armed -- `fctl health` exits 0, `net.ipv4.ip_forward` is 1 -- when the endpoint programs are loaded, before the first pod exists; every pod is policed from its first packet because each attach is all or nothing (`docs/FWL_V04_SPEC.md`, "Attaching at runtime").
 
 The agent runs in the compiler image (`f-compiler`), not in `fd`'s, because it compiles: it is the compiler sidecar of RELEASE_GAP_MAP I-B3, and `fd`'s privileged image stays without a toolchain. It hands `fd` each bundle through `kLoadBundle` (opcode 28; `fctl load <version>`), which stages, applies and commits a bundle already on disk exactly as a reload does after its own compile.
 
@@ -86,6 +86,7 @@ The agent turns every NetworkPolicy in the cluster into **one** fwl policy (`/va
 | `cidrcache` | `cidr4`, `value = ident` | one identity per prefix any ipBlock names (declared only when one does) |
 | `services` | `service` | one frontend per ClusterIP and port: `<ip>:<port>/<proto>=<number>[+affinity]` |
 | `svc_backends` | `backend` | `<number>/<address>:<port>` per ready endpoint |
+| `cluster` | `cidr4` | every node's podCIDR and InternalIP, and `cluster-cidrs`: never masqueraded (declared only with masquerade on) |
 | `iso_in`, `iso_eg` | `ident` | the identities some policy isolates for ingress / egress, and `init` |
 | `s_<digest>` | `ident` | one per selector: the identities it matches |
 
@@ -143,8 +144,29 @@ A pod reaching itself through its Service (hairpin) is answered from the Cluster
 f translates every pod's Service traffic, so where kube-proxy still runs it never sees a pod's packet to a ClusterIP (f has already translated it) and only serves the node's own processes. To run with none (kind: `networking.kubeProxyMode: none`; kubeadm: `--skip-phases=addon/kube-proxy`):
 
 - **Give the agent the API server's address.** It runs on the host network, and nothing translates a ClusterIP for the host: set `api-host` (an IP -- the agent's DNS is the cluster's, itself a Service) and `api-port` in the `f-cni-config` ConfigMap. They become `F_API_HOST` / `F_API_PORT`. The pods' own `kubernetes` Service (CoreDNS uses it) is translated by f to the API server's endpoints.
-- **NodePorts:** `nodeports: "1"` in the same ConfigMap. The agent adds an `uplink` endpoints zone, attaches the interface that holds the node's InternalIP to it, and writes `<node address>:<nodePort>` frontends with **this node's** backends. That is `externalTrafficPolicy: Local` -- the backend sees the client's own address -- for both policies: a node with no backend of its own does not serve the port, because sending the client to another node would need its source translated as well.
-- **Not served without kube-proxy:** a ClusterIP from the node's own processes and hostNetwork pods (that needs socket-level translation, cgroup `connect4`, which is not built); NodePort to another node's backend (needs SNAT); LoadBalancer and externalIPs; IPv6 and SCTP Services; ICMP errors about a translated flow.
+- **NodePorts:** `nodeports: "1"` in the same ConfigMap. The uplink zone (below) gets `services = services` and `snat_remote = on`, and the agent writes `<node address>:<nodePort>` frontends. `externalTrafficPolicy: Local`: this node's backends only, the backend sees the client's own address, and a node with none refuses the port. `Cluster` (the default): every backend. One on this node still sees the client; one on another node is reached with **this node's address** as the source, so its reply comes back here to be given the frontend: the uplink's `@tc_ingress` translates the destination, then (after its rules) the source, and sends the packet on by a FIB lookup; the reply is translated back and sent back out the same way (docs/FWL_V04_SPEC.md § Masquerade). Both nodes' kubelets, the API server, every pod: nothing else changes.
+- **Not served without kube-proxy:** a ClusterIP from the node's own processes and hostNetwork pods (that needs socket-level translation, cgroup `connect4`, which is not built); LoadBalancer and externalIPs; IPv6 and SCTP Services; ICMP errors about a translated flow.
+
+### Leaving the cluster: masquerade
+
+A pod's address belongs to the cluster: nothing beyond the nodes routes it back. So a pod's packet to an address **outside the cluster** leaves its node with the node's address, and the reply is given the pod back on its way in. f does it on the node's own uplink -- the interface holding its InternalIP -- which the agent attaches to an endpoints zone of its own, `uplink`, **with the node's address** (`endpoint attach <if> 1 zone uplink ip <InternalIP> mac <its MAC>`): that address is what `fd` gives the zone's programs to translate to (`einheit-f show endpoints` prints it under `zone_addresses`).
+
+```
+table cluster { kind = cidr4 ... }      # every podCIDR and node, and cluster-cidrs
+
+endpoints uplink { source_check = off masquerade = cluster }
+                                        # + services = services snat_remote = on
+                                        #   with NodePorts
+```
+
+- **What is masqueraded:** TCP, UDP and ping from a pod on this node to an address the `cluster` table does not cover. The table holds every node's podCIDR and InternalIP, and whatever `cluster-cidrs` names (the service CIDR, a routed network): pod -> pod, pod -> node and pod -> API server keep the pod's address, so NetworkPolicy and the receiving node still see the pod. The table is written as nodes come and go, never compiled.
+- **Where:** at the uplink's `@tc_egress`, after its rules and after a Service reply was given its frontend -- the last thing before the wire. **NetworkPolicy is judged before:** the pod's own veth ran its egress policy on the pod's identity and the destination's ingress by address (an `ipBlock` included) before the node's stack routed the packet to the uplink. Nothing after the masquerade reads the pod's source.
+- **The reply** is translated back at the uplink's `@tc_ingress`, before anything else reads it, and the stack routes it to the pod as any packet for it.
+- **Ports:** 61440-65535, never the pod's own: above Linux's default ephemeral range (32768-60999), so a masqueraded flow never collides with a socket of the node's to the same server. The agent warns at start when the node's `net.ipv4.ip_local_port_range` reaches into it. 4096 ports per server address and port: that many concurrent flows from one node to one `ip:port`.
+- **Mappings** are the XDP NAT's: `fwl_nat`, kept across reloads and restarts, swept by `fd`'s collector once the flow's conntrack entry is gone (`fctl status`, `nat`).
+- **Turning it off:** `masquerade: "0"` in `f-cni-config`, for a network that routes the pod CIDRs to the nodes: the pod's address then reaches the outside as it is.
+
+Not translated (docs/FWL_V04_SPEC.md § Masquerade, "Not translated"): IPv6, IP fragments, ICMP errors about a masqueraded flow (a path-MTU error stops at the node), two pods pinging one address at the same moment (the second is refused).
 
 ### ipBlock
 
@@ -203,7 +225,9 @@ IV-A3's `redirect to pods` -- delivering pod -> pod in the datapath, past the no
 
 - **Services, as root:** `tests/system/test_services.py` -- the real `fd` in a node namespace, pods on veths, no kube-proxy and no iptables: TCP through a ClusterIP spread over three backends, UDP answered from the ClusterIP, NetworkPolicy judged on the backend, scale down and up with a connection held across both and no recompile, a backend behind the uplink, hairpin, no backend refused, affinity, reload and SIGKILL keeping the connection, a NodePort to a local backend that sees the client. 12/12 under tcx and clsact.
 - **A cluster without kube-proxy:** `tests/e2e/kind_services.py`, kind with `kubeProxyMode: none`, two nodes: no kube-proxy pod and no `KUBE-SERVICES` rule on either node, CoreDNS reaching the API server through the `kubernetes` ClusterIP; pods on both nodes reaching a Service by ClusterIP and by DNS name, answered by every replica; scaling 2 -> 4 -> 1 -> 3 with the answers following the running replicas within about 2 s and no compile; a NetworkPolicy on the backends enforced through the Service as directly, one compile per node; a NodePort with `externalTrafficPolicy: Local` answered on each node by that node's backend, which saw the other node's address; ClientIP affinity; hairpin; a Service with no endpoint refused. 8/8 on 2026-11-30.
-- **With kube-proxy still installed:** `tests/e2e/kind_cni.py` against the same images, 9/9 on 2026-11-30 -- ClusterIP and DNS through f's translation (kube-proxy bypassed), egress policy toward the DNS pods through the kube-dns ClusterIP, every fd restarted with 331 allowed probes and none failed.
+- **Masquerade and NodePort to another node, as root:** `tests/system/test_masquerade.py` -- the real `fd` on node A, a second node B with a pod and no `fd`, a router and an "internet" host behind it that routes nothing back to the pods: a pod reaches the internet host over TCP, UDP and ping, which sees node A; pod -> pod on node B keeps the pod's address; a pod whose egress policy forbids the internet does not reach it and nothing is masqueraded for it; NodePort via node A reaches the backend on node B (TCP and UDP), which sees node A, and the client is answered from the frontend; a NodePort to a backend on node A keeps the client; `fd` reports the zone's address, the tally and the NAT collector; a reload and an `fd` SIGKILL keep a masqueraded connection. 11/11 under tcx and clsact.
+- **Masquerade and `externalTrafficPolicy: Cluster` in a real cluster:** `tests/e2e/kind_masq.py`, kind with `kubeProxyMode: none`, two nodes, and "the internet": a container on kind's docker network that is no node and routes nothing back to the pods. Every node attached its uplink with its own address and holds every podCIDR and node in its `cluster` table; pods on both nodes reach the internet host over TCP and UDP from their node's address on a port from 61440-65535, and ping it; pod -> pod across nodes keeps the pod's address; a pod whose egress policy allows only the cluster does not reach the internet host while one whose policy names the host's /32 does; a NodePort with `externalTrafficPolicy: Cluster` via the node without a backend is answered by the other node's, which sees the first node's address, and via the backend's own node keeps the client; with `Local` the node without a backend refuses and the other keeps the client; none of it compiles. 8/8 on 2026-11-30.
+- **With kube-proxy still installed:** `tests/e2e/kind_cni.py` against the same images, 9/9 on 2026-11-30 -- ClusterIP and DNS through f's translation (kube-proxy bypassed), egress policy toward the DNS pods through the kube-dns ClusterIP, every fd restarted with 331 allowed probes and none failed. Both rerun against the masquerade build (masquerade on by default) on 2026-11-30: `kind_services.py` 8/8, `kind_cni.py` 9/9 (476 allowed probes through every fd restart, none failed).
 
 ## Operating
 
@@ -237,9 +261,9 @@ After the removal:
 
 Against "replace Cilium in a basic cluster":
 
-- **Services, the rest**: a ClusterIP from the node's own processes and hostNetwork pods without kube-proxy (socket-level translation, cgroup `connect4`); NodePort to another node's backend, so `externalTrafficPolicy: Cluster` on a node with no local backend (needs SNAT); LoadBalancer and externalIPs; IPv6 Services; ICMP errors about a translated flow; the affinity timeout; the upstream Service conformance suite.
+- **Services, the rest**: a ClusterIP from the node's own processes and hostNetwork pods without kube-proxy (socket-level translation, cgroup `connect4`); LoadBalancer and externalIPs; IPv6 Services; ICMP errors about a translated flow; the affinity timeout; the upstream Service conformance suite.
 - **Encapsulation** (VXLAN / GENEVE) for nodes not on one L2, and with it cluster-wide identity allocation.
-- **Masquerade** of pod traffic leaving the cluster. Pods reach other pods, Services and nodes; reaching the internet needs the network to route the pod CIDR, or SNAT that f does not do yet.
+- **Masquerade, the rest**: IPv6, IP fragments, ICMP errors about a masqueraded flow (path MTU), ping's identifier (two pods pinging one address at once).
 - **IPv6 / dual stack**, SCTP.
 - **Per-endpoint source exceptions**: the source check is per zone (`source_check = off`), not per pod; a pod that routes for others needs its own zone.
 - **Scale**: rules are walked first-match per packet; the (selector, proto, port) lowering into a lookup map is designed (`docs/FWL_V04_SPEC.md`) and not built. tcx attach costs 50-70 ms per pod.
