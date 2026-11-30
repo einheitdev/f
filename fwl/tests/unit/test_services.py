@@ -539,11 +539,18 @@ class TestTheCorpusIsNotVacuous:
      "  if (fw && fw->number == number &&",
      "  if (fw && (number = fw->number, 1) &&"),
     # No backend reads as "leave it alone".
-    ("pass_frontend_with_no_backend_drops",
-     "    if (fwl_svc_select(&f, number, affinity, &be)) {\n"
-     "      fwl_svc_stat(FWL_SVC_STAT_NO_BACKEND);\n      return XDP_DROP;",
-     "    if (fwl_svc_select(&f, number, affinity, &be)) {\n"
-     "      return FWL_CONTINUE;"),
+    ("pass_frontend_with_no_backend_refuses_with_icmp",
+     "  if (bpf_skb_load_bytes(ctx, FWL_SVC_IP_OFF, buf + 28, 28)) "
+     "return XDP_DROP;",
+     "  return FWL_CONTINUE;"),
+    # The refusal sent as something other than an ICMP error.
+    ("pass_udp_frontend_with_no_backend_refuses_with_icmp",
+     "  buf[20] = 3;\n  buf[21] = 3;",
+     "  buf[20] = 8;\n  buf[21] = 3;"),
+    # The refusal carrying the packet's own header from the wrong place.
+    ("pass_frontend_with_no_backend_refuses_with_icmp",
+     "buf + 28, 28)) return XDP_DROP;",
+     "buf + 28, 28)) return XDP_DROP; buf[28 + 22] ^= 1;"),
     # The hairpin's source left as the pod's own address.
     ("pass_hairpin_hands_the_packet_back_from_the_service",
      "    if (fwl_svc_rewrite(ctx, proto, FWL_SVC_SADDR, f.saddr, f.daddr,",

@@ -35,7 +35,8 @@ Service address exists nowhere but in the `services` table.
      ClusterIP;
   7. hairpin: the only backend of a Service reaching itself through it
      connects, and sees the ClusterIP as its peer;
-  8. a Service with no backend refuses the connection;
+  8. a Service with no backend refuses the connection, TCP and UDP,
+     at once (ICMP port unreachable);
   9. ClientIP affinity: every connection of a client reaches one backend;
   10. a policy reload and an fd SIGKILL + restart keep an established
      connection through a ClusterIP, and keep translating;
@@ -207,6 +208,35 @@ for _ in range(int(sys.argv[3])):
     print("", flush=True)
 """
 
+# Why a TCP connect and a connected UDP send fail: "refused" (the
+# ICMP port unreachable a frontend with no backend answers with),
+# "timeout", or "ok".
+REFUSAL = r"""
+import socket, sys
+addr = (sys.argv[1], int(sys.argv[2]))
+def tcp():
+  try:
+    socket.create_connection(addr, timeout=2).close()
+    return "ok"
+  except ConnectionRefusedError:
+    return "refused"
+  except OSError:
+    return "timeout"
+def udp():
+  s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+  s.settimeout(2)
+  s.connect(addr)
+  s.send(b"q")
+  try:
+    s.recv(512)
+    return "ok"
+  except ConnectionRefusedError:
+    return "refused"
+  except OSError:
+    return "timeout"
+print(tcp() if sys.argv[3] == "tcp" else udp())
+"""
+
 # A connected UDP query: recv() sees only datagrams from the address
 # the socket is connected to, so an answer from the backend's own
 # address -- an untranslated reply -- times out.
@@ -282,6 +312,11 @@ def fetch_many(pod, addr, n, port=80):
   """`n` fetches: the server names that answered (None for a failure)."""
   out = in_ns(PODS[pod][0], FETCH_MANY, addr, port, n).splitlines()
   return [line.split()[0] if line else None for line in out]
+
+
+def refusal(pod, addr, port, proto):
+  """How a `proto` connection from `pod` to addr:port fails, if it does."""
+  return in_ns(PODS[pod][0], REFUSAL, addr, port, proto)
 
 
 def query(pod, addr, port=53):
@@ -487,7 +522,7 @@ def run(mode):
           be(7, "be1", 8081), be(7, "be2", 8081), be(7, "be3", 8081)]),
         ("add", "services",
          [f"{WEB}:80/tcp=1", f"{DNS}:53/udp=2", f"{API}:443/tcp=3",
-          f"{SELF}:80/tcp=4", f"{EMPTY}:80/tcp=5",
+          f"{SELF}:80/tcp=4", f"{EMPTY}:80/tcp=5", f"{EMPTY}:53/udp=9",
           f"{STICKY}:80/tcp=6+affinity", f"{WEB}:81/tcp=7",
           f"{NODE_IP}:{NODEPORT}/tcp=8"]),
         ("add", "svc_backends", [be(8, "be2")]))
@@ -566,12 +601,16 @@ def run(mode):
         f"answer={hp}")
 
     # 8. No backend.
+    # It is told so at once (ICMP port unreachable, ECONNREFUSED), as
+    # under kube-proxy, rather than left to time out.
     t0 = time.monotonic()
-    none = fetch("client", EMPTY)
+    how = (refusal("client", EMPTY, 80, "tcp"),
+           refusal("client", EMPTY, 53, "udp"))
+    took = time.monotonic() - t0
     results["8. a Service with no backend refuses the connection"] = (
-        none is None and fd.stats().get("no_backend", 0) >= 1,
-        f"answer={none} after {time.monotonic() - t0:.1f}s "
-        f"stats={fd.stats()}")
+        how == ("refused", "refused") and took < 2
+        and fd.stats().get("no_backend", 0) >= 2,
+        f"tcp/udp {how} after {took:.1f}s stats={fd.stats()}")
 
     # 9. Affinity.
     sticky = fetch_many("client", STICKY, 20)

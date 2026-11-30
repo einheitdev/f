@@ -1943,6 +1943,56 @@ static __always_inline int fwl_svc_hairpin(struct __sk_buff *ctx) {{
   fwl_svc_stat(FWL_SVC_STAT_HAIRPIN);
   return bpf_redirect_peer(ctx->ifindex, 0);
 }}
+
+// The checksum of `len` bytes (a multiple of 4) at `buf`, folded.
+static __always_inline __u16 fwl_svc_csum(void *buf, __u32 len) {{
+  __s64 s = bpf_csum_diff(0, 0, (__be32 *)buf, len, 0);
+  if (s < 0) return 0;
+  __u32 c = (__u32)s;
+  c = (c & 0xFFFF) + (c >> 16);
+  c = (c & 0xFFFF) + (c >> 16);
+  return (__u16)~c;
+}}
+
+// A frontend with no backend refuses the packet as kube-proxy's REJECT
+// does: the pod gets ICMP port unreachable from the frontend, carrying
+// its own IP header and first 8 transport bytes, so its connect() fails
+// at once with ECONNREFUSED (and a connected UDP socket learns the
+// same) instead of timing out. The frame is rebuilt in place -- MACs
+// swapped, 14 + 20 + 8 + 28 bytes -- and handed back into the pod, as
+// a hairpin is. FWL_SVC_REJECT_LEN is that length.
+#define FWL_SVC_REJECT_LEN (FWL_SVC_IP_OFF + 20 + 8 + 28)
+static __always_inline int fwl_svc_reject(struct __sk_buff *ctx,
+                                          const struct fwl_svc_flow *f) {{
+  // 20 bytes of IP header, 8 of ICMP, 28 of the packet refused.
+  __u8 buf[56] = {{}};
+  if (bpf_skb_load_bytes(ctx, FWL_SVC_IP_OFF, buf + 28, 28)) return XDP_DROP;
+  __u8 macs[12];
+  if (bpf_skb_load_bytes(ctx, 0, macs, sizeof(macs))) return XDP_DROP;
+  if (bpf_skb_change_tail(ctx, FWL_SVC_REJECT_LEN, 0)) return XDP_DROP;
+  struct iphdr *ip = (struct iphdr *)buf;
+  ip->version = 4;
+  ip->ihl = 5;
+  ip->tot_len = bpf_htons(20 + 8 + 28);
+  ip->ttl = 64;
+  ip->protocol = IPPROTO_ICMP;
+  ip->saddr = f->daddr;
+  ip->daddr = f->saddr;
+  ip->check = fwl_svc_csum(buf, 20);
+  // Destination unreachable (3), port unreachable (3).
+  buf[20] = 3;
+  buf[21] = 3;
+  __u16 icsum = fwl_svc_csum(buf + 20, 36);
+  __builtin_memcpy(buf + 22, &icsum, sizeof(icsum));
+  if (bpf_skb_store_bytes(ctx, FWL_SVC_IP_OFF, buf, sizeof(buf), 0))
+    return XDP_DROP;
+  __u8 swapped[12];
+  __builtin_memcpy(swapped, macs + 6, 6);
+  __builtin_memcpy(swapped + 6, macs, 6);
+  if (bpf_skb_store_bytes(ctx, 0, swapped, sizeof(swapped), 0))
+    return XDP_DROP;
+  return bpf_redirect_peer(ctx->ifindex, 0);
+}}
 """
 
 _SVC_XLATE_TEMPLATE = """\
@@ -1989,7 +2039,7 @@ static __always_inline int fwl_svc_xlate(struct __sk_buff *ctx) {{
   if (fresh) {{
     if (fwl_svc_select(&f, number, affinity, &be)) {{
       fwl_svc_stat(FWL_SVC_STAT_NO_BACKEND);
-      return XDP_DROP;
+      return {no_backend};
     }}
     struct fwl_svc_fwd_val nv = {{
       .ip = be.ip, .port = be.port, .pad = 0, .number = number }};
@@ -2108,6 +2158,11 @@ def _svc_format(e: ast.EndpointsDecl,
     "stats_map": SVC_STATS_MAP,
     "remote_reset": SVC_CB_RESET if e.snat_remote else "",
     "remote_mark": SVC_REMOTE_MARK if e.snat_remote else "",
+    # A pod is refused with ICMP, handed back into it. The uplink (a
+    # NodePort, `snat_remote`) still drops: there is no peer to hand a
+    # frame to, and sending one out would meet the uplink's egress.
+    "no_backend": ("XDP_DROP" if e.snat_remote
+                   else "fwl_svc_reject(ctx, &f)"),
   }
 
 

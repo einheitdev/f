@@ -1,4 +1,4 @@
-name: "a Service with no ready backend refuses the connection"
+name: "a UDP frontend with no backend refuses with ICMP port unreachable too"
 source_fw: |
   table services {
     kind = service
@@ -22,13 +22,20 @@ source_fw: |
 hook: tc_ingress
 endpoint_addrs: ["10.244.0.10"]
 table_data:
-  services: ["10.96.0.10:80/tcp=7"]
+  services: ["10.96.0.10:53/udp=7"]
 
 test_packet:
-  builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40000, dst_port=80, syn=true)
+  builder: udp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40000, dst_port=53)
 
 expected:
-  bpf_action: drop
+  bpf_action: redirect
+  output_packet:
+    src_ip: "10.96.0.10"
+    dst_ip: "10.244.0.10"
+    inner_src_ip: "10.244.0.10"
+    inner_dst_ip: "10.96.0.10"
+    inner_src_port: 40000
+    inner_dst_port: 53
   service_stats: {no_backend: 1}
   service_flows:
     fwd: []
