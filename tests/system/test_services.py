@@ -45,11 +45,28 @@ Service address exists nowhere but in the `services` table.
      this node, which sees the client's own address, and the reply
      leaves from the node's address.
 
+The same over IPv6, every pod dual-stack (a /128 beside its /32, the
+link-local gateway `fe80::1` as a permanent neighbour) and the zones
+naming `services6` beside `services`:
+
+  12. an IPv6 ClusterIP answers over TCP from all three backends;
+  13. an IPv6 UDP query is answered from the ClusterIP;
+  14. NetworkPolicy is judged on the IPv6 backend;
+  15. a backend behind the uplink answers through an IPv6 ClusterIP;
+  16. IPv6 hairpin;
+  17. an IPv6 Service with no backend refuses at once (ICMPv6 port
+      unreachable: ECONNREFUSED for TCP and connected UDP);
+  18. IPv6 ClientIP affinity;
+  19. an IPv6 connection through a ClusterIP survives the reload and
+      the SIGKILL + restart of check 10;
+  20. an IPv6 NodePort to a local backend, which sees the client.
+
 Run once per attach mode (`--mode tcx`, `--mode clsact`, or both).
 Needs root. Attaches to nothing outside the namespaces it creates.
 """
 
 import argparse
+import ipaddress
 import json
 import os
 import pathlib
@@ -77,7 +94,20 @@ PODS = {
     "be4": ("ffsb4", "sb4", "10.244.0.23", 2000),
 }
 GATEWAY = "10.244.0.1"
+GATEWAY6 = "fe80::1"
+# Each pod's IPv6 address, beside its IPv4 one.
+PODS6 = {"client": "fd00:244::10", "outsider": "fd00:244::11",
+         "be1": "fd00:244::20", "be2": "fd00:244::21",
+         "be3": "fd00:244::22", "be4": "fd00:244::23"}
 REMOTE = "10.244.1.20"
+REMOTE6 = "fd00:244:1::20"
+WEB6 = "fd00:96::10"
+DNS6 = "fd00:96::53"
+API6 = "fd00:96::1"
+SELF6 = "fd00:96::12"
+EMPTY6 = "fd00:96::13"
+STICKY6 = "fd00:96::14"
+NODE_IP6 = "fc00::1"
 WEB = "10.96.0.10"
 DNS = "10.96.0.53"
 API = "10.96.0.1"
@@ -113,6 +143,29 @@ table ipcache {{
   writable = true
 }}
 
+table services6 {{
+  kind = service6
+  max = 64
+  backends = svc_backends6
+  source = "{work}/services6.txt"
+  writable = true
+}}
+
+table svc_backends6 {{
+  kind = backend6
+  max = 256
+  source = "{work}/svc_backends6.txt"
+  writable = true
+}}
+
+table ipcache6 {{
+  kind = cidr6
+  value = ident
+  max = 1024
+  source = "{work}/ipcache6.txt"
+  writable = true
+}}
+
 table sel_client {{
   kind = ident
   max = 64
@@ -127,8 +180,9 @@ table sel_api {{
   writable = true
 }}
 
-endpoints pods {{ services = services }}
-endpoints uplink {{ services = services source_check = off }}
+endpoints pods {{ services = services services6 = services6 }}
+endpoints uplink {{ services = services services6 = services6
+                   source_check = off }}
 
 @tc_ingress(uplink)
 allow
@@ -138,7 +192,10 @@ allow
 
 @tc_ingress(pods)
 allow if conntrack(pkt).state in [established, related]
-drop if ident(pkt.dst_ip, ipcache) in sel_api and not (pkt.endpoint in sel_client)
+drop if ident(pkt.dst_ip, ipcache) in sel_api and
+  not (pkt.endpoint in sel_client)
+drop if ident(pkt.dst_ip6, ipcache6) in sel_api and
+  not (pkt.endpoint in sel_client)
 allow
 
 @tc_egress(pods)
@@ -150,9 +207,11 @@ allow
 # Every reply carries the peer the server saw, for the hairpin check.
 SERVER = r"""
 import socket, sys, threading
-name, addr = sys.argv[1], sys.argv[2]
-def web():
-  s = socket.socket()
+name = sys.argv[1]
+def fam(addr):
+  return socket.AF_INET6 if ":" in addr else socket.AF_INET
+def web(addr):
+  s = socket.socket(fam(addr))
   s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
   s.bind((addr, 8080))
   s.listen(128)
@@ -160,8 +219,8 @@ def web():
     c, peer = s.accept()
     c.sendall(f"{name} {peer[0]}\n".encode())
     c.close()
-def echo():
-  s = socket.socket()
+def echo(addr):
+  s = socket.socket(fam(addr))
   s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
   s.bind((addr, 8081))
   s.listen(16)
@@ -175,14 +234,16 @@ def echo():
         c.sendall(name.encode() + b":" + b)
       c.close()
     threading.Thread(target=loop, daemon=True).start()
-def udp():
-  s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+def udp(addr):
+  s = socket.socket(fam(addr), socket.SOCK_DGRAM)
   s.bind((addr, 5353))
   while True:
     b, peer = s.recvfrom(512)
     s.sendto(name.encode(), peer)
-for f in (web, echo, udp):
-  threading.Thread(target=f, daemon=True).start()
+# Every address of the pod: its IPv4 one and, dual-stack, its IPv6 one.
+for addr in sys.argv[2:]:
+  for f in (web, echo, udp):
+    threading.Thread(target=f, args=(addr,), daemon=True).start()
 threading.Event().wait()
 """
 
@@ -223,7 +284,8 @@ def tcp():
   except OSError:
     return "timeout"
 def udp():
-  s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+  s = socket.socket(socket.AF_INET6 if ":" in addr[0] else socket.AF_INET,
+                    socket.SOCK_DGRAM)
   s.settimeout(2)
   s.connect(addr)
   s.send(b"q")
@@ -242,7 +304,8 @@ print(tcp() if sys.argv[3] == "tcp" else udp())
 # address -- an untranslated reply -- times out.
 QUERY = r"""
 import socket, sys
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s = socket.socket(socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET,
+                  socket.SOCK_DGRAM)
 s.settimeout(1)
 s.connect((sys.argv[1], int(sys.argv[2])))
 s.send(b"q")
@@ -406,10 +469,10 @@ class Fd:
     return json.loads(reply)
 
   def attach(self, pod):
-    """`attach endpoint` with the pod's identity, address and MAC."""
+    """`attach endpoint` with the pod's identity, addresses and MAC."""
     ns, dev, addr, ident = PODS[pod]
     return self.ask("attach", {"ifname": dev, "ident": ident,
-                               "zone": "pods", "addrs": [addr],
+                               "zone": "pods", "addrs": [addr, PODS6[pod]],
                                "mac": mac(ns, "eth0")})
 
   def batch(self, *ops):
@@ -442,6 +505,16 @@ def build_network():
   sh("ip", "-n", OTHER, "route", "add", "10.244.0.0/24", "via",
      "192.0.2.1")
   sh("ip", "-n", NODE, "route", "add", f"{REMOTE}/32", "via", "192.0.2.2")
+  # The same over IPv6: the uplink's addresses, the remote backend and
+  # the routes both ways.
+  sh("ip", "-n", NODE, "addr", "add", f"{NODE_IP6}/64", "dev", "up0",
+     "nodad")
+  sh("ip", "-n", OTHER, "addr", "add", "fc00::2/64", "dev", "up1", "nodad")
+  sh("ip", "-n", OTHER, "addr", "add", f"{REMOTE6}/128", "dev", "lo")
+  sh("ip", "-n", OTHER, "route", "add", "fd00:244::/64", "via", NODE_IP6)
+  sh("ip", "-n", NODE, "route", "add", f"{REMOTE6}/128", "via", "fc00::2")
+  sh("ip", "netns", "exec", NODE, "sysctl", "-qw",
+     "net.ipv6.conf.all.forwarding=1")
   for key in ("all", "default"):
     sh("ip", "netns", "exec", NODE, "sysctl", "-qw",
        f"net.ipv4.conf.{key}.rp_filter=0")
@@ -463,12 +536,27 @@ def build_network():
        mac(ns, "eth0"), "dev", dev, "nud", "permanent")
     sh("ip", "-n", ns, "neigh", "replace", GATEWAY, "lladdr",
        mac(NODE, dev), "dev", "eth0", "nud", "permanent")
+    # IPv6, as f-cni gives it: a /128, the link-local gateway as a
+    # permanent neighbour, and the node's /128 route and neighbour.
+    addr6 = PODS6[name]
+    sh("ip", "-n", ns, "addr", "add", f"{addr6}/128", "dev", "eth0",
+       "nodad")
+    sh("ip", "-n", ns, "-6", "route", "add", GATEWAY6, "dev", "eth0")
+    sh("ip", "-n", ns, "-6", "route", "add", "default", "via", GATEWAY6,
+       "dev", "eth0")
+    sh("ip", "-n", ns, "-6", "neigh", "replace", GATEWAY6, "lladdr",
+       mac(NODE, dev), "dev", "eth0", "nud", "permanent")
+    sh("ip", "-n", NODE, "-6", "route", "replace", f"{addr6}/128", "dev",
+       dev)
+    sh("ip", "-n", NODE, "-6", "neigh", "replace", addr6, "lladdr",
+       mac(ns, "eth0"), "dev", dev, "nud", "permanent")
     servers.append(subprocess.Popen(
         ["ip", "netns", "exec", ns, sys.executable, "-c", SERVER, name,
-         addr], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+         addr, addr6],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
   servers.append(subprocess.Popen(
       ["ip", "netns", "exec", OTHER, sys.executable, "-c", SERVER,
-       "remote", REMOTE],
+       "remote", REMOTE, REMOTE6],
       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
   time.sleep(0.5)
   return servers
@@ -477,6 +565,19 @@ def build_network():
 def be(n, pod, port=8080):
   """A backend entry: service `n` -> pod's address."""
   return f"{n}/{PODS[pod][2]}:{port}"
+
+
+def be6(n, pod, port=8080):
+  """An IPv6 backend entry: service `n` -> pod's IPv6 address."""
+  return f"{n}/[{PODS6[pod]}]:{port}"
+
+
+def same(a, b):
+  """Two IPv6 addresses alike, whatever their spelling."""
+  try:
+    return ipaddress.ip_address(a) == ipaddress.ip_address(b)
+  except ValueError:
+    return False
 
 
 def run(mode):
@@ -525,7 +626,23 @@ def run(mode):
           f"{SELF}:80/tcp=4", f"{EMPTY}:80/tcp=5", f"{EMPTY}:53/udp=9",
           f"{STICKY}:80/tcp=6+affinity", f"{WEB}:81/tcp=7",
           f"{NODE_IP}:{NODEPORT}/tcp=8"]),
-        ("add", "svc_backends", [be(8, "be2")]))
+        ("add", "svc_backends", [be(8, "be2")]),
+        # IPv6: the same Services by their IPv6 ClusterIPs, numbered
+        # apart (their backends are the IPv6 table's).
+        ("add", "ipcache6",
+         [f"{PODS6[p]}/128={PODS[p][3]}" for p in PODS6]),
+        ("add", "svc_backends6",
+         [be6(11, "be1"), be6(11, "be2"), be6(11, "be3"),
+          f"12/[{PODS6['be1']}]:5353", f"13/[{REMOTE6}]:8080",
+          be6(14, "be1"), be6(16, "be1"), be6(16, "be2"), be6(16, "be3"),
+          be6(17, "be1", 8081), be6(17, "be2", 8081),
+          be6(17, "be3", 8081), be6(18, "be2")]),
+        ("add", "services6",
+         [f"[{WEB6}]:80/tcp=11", f"[{DNS6}]:53/udp=12",
+          f"[{API6}]:443/tcp=13", f"[{SELF6}]:80/tcp=14",
+          f"[{EMPTY6}]:80/tcp=15", f"[{EMPTY6}]:53/udp=19",
+          f"[{STICKY6}]:80/tcp=16+affinity", f"[{WEB6}]:81/tcp=17",
+          f"[{NODE_IP6}]:{NODEPORT}/tcp=18"]))
     results["0. fd up, pods attached, Services written in one batch"] = (
         started and attached and w.get("ok") is True,
         f"started={started} attached={attached} batch={w.get('ok') or w}")
@@ -566,8 +683,8 @@ def run(mode):
     w = fd.batch(("del", "svc_backends", [be(1, "be1"), be(7, "be1", 8081)]))
     after = fetch_many("client", WEB, 30)
     kept = hold.ping("b") if hold else ""
-    no_compile = sorted(p.name for p in (work / "bundles").iterdir()) == \
-        bundles
+    no_compile = (sorted(p.name for p in (work / "bundles").iterdir())
+                  == bundles)
     results["4. scale down: the removed backend gets nothing new, an "
             "established connection carries on"] = (
         hold is not None and w.get("ok") is True and None not in after
@@ -618,6 +735,49 @@ def run(mode):
         None not in sticky and len(set(sticky)) == 1,
         f"answers={sorted(set(sticky))}")
 
+    # IPv6: 12-18, on the same node and bundle. A connection is held
+    # open through an IPv6 ClusterIP for check 19.
+    names = fetch_many("client", WEB6, 30)
+    spread = {n for n in names if n}
+    results["12. an IPv6 ClusterIP answers over TCP from all three "
+            "backends"] = (
+        None not in names and spread == {"be1", "be2", "be3"},
+        f"answers={len([n for n in names if n])}/30 from {sorted(spread)}")
+    answer = query("client", DNS6)
+    results["13. an IPv6 UDP query is answered from the ClusterIP"] = (
+        answer == "be1", f"answer={answer!r}")
+    denied_svc = fetch("outsider", WEB6)
+    denied_direct = fetch("outsider", PODS6["be1"], 8080)
+    allowed = fetch("client", WEB6)
+    results["14. NetworkPolicy is judged on the IPv6 backend, not the "
+            "ClusterIP"] = (
+        denied_svc is None and denied_direct is None and allowed is not None,
+        f"outsider->svc={denied_svc} outsider->be1={denied_direct} "
+        f"client->svc={allowed}")
+    r = in_ns(PODS["client"][0], FETCH, API6, 443)
+    results["15. a backend that is no pod here answers through an IPv6 "
+            "ClusterIP"] = (r.startswith("remote"), f"answer={r!r}")
+    hp = fetch("be1", SELF6)
+    results["16. IPv6 hairpin: a pod reaches itself through its "
+            "Service"] = (
+        hp is not None and hp[0] == "be1" and same(hp[1], SELF6),
+        f"answer={hp}")
+    t0 = time.monotonic()
+    how = (refusal("client", EMPTY6, 80, "tcp"),
+           refusal("client", EMPTY6, 53, "udp"))
+    took = time.monotonic() - t0
+    results["17. an IPv6 Service with no backend refuses the "
+            "connection"] = (
+        how == ("refused", "refused") and took < 2,
+        f"tcp/udp {how} after {took:.1f}s stats={fd.stats()}")
+    sticky = fetch_many("client", STICKY6, 20)
+    results["18. IPv6 ClientIP affinity keeps a client on one backend"] = (
+        None not in sticky and len(set(sticky)) == 1,
+        f"answers={sorted(set(sticky))}")
+    hold6 = Hold("client", WEB6, 81)
+    holds.append(hold6)
+    first6 = hold6.ping("a6")
+
     # 10. Reload, then SIGKILL and restart.
     rel = fd.ask("reload")
     k1 = hold.ping("d") if hold else ""
@@ -638,6 +798,13 @@ def run(mode):
         f"after_reload={k1!r} while_dead={while_dead!r} restarted={up} "
         f"endpoints={len(attached.get('endpoints', []))} "
         f"after_restart={k2!r} fresh={fresh}")
+    kept6 = hold6.ping("g6")
+    fresh6 = fetch("client", WEB6)
+    want6 = first6.split(":")[0]
+    results["19. an IPv6 connection through a ClusterIP survives the "
+            "reload and the restart"] = (
+        bool(want6) and kept6.startswith(want6) and fresh6 is not None,
+        f"held on {first6!r} -> {kept6!r} fresh={fresh6}")
 
     # 11. NodePort, from the other side of the uplink.
     up = fd.ask("attach", {"ifname": "up0", "ident": 1, "zone": "uplink"})
@@ -646,6 +813,11 @@ def run(mode):
             "which sees the client"] = (
         up.get("ok") is True and line == "be2 192.0.2.2",
         f"attach={up.get('ok') or up} answer={line!r}")
+    line6 = in_ns(OTHER, FETCH, NODE_IP6, NODEPORT).split()
+    results["20. IPv6 NodePort: the uplink translates to a local backend, "
+            "which sees the client"] = (
+        len(line6) == 2 and line6[0] == "be2" and same(line6[1], "fc00::2"),
+        f"answer={line6!r}")
   finally:
     for h in holds:
       h.close()
@@ -675,8 +847,8 @@ def main(modes):
       for name, (passed, detail) in results.items():
         print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
         ok &= passed
-      # Twelve checks, 0 to 11. Fewer means one never ran.
-      ok &= len(results) == 12
+      # Twenty-one checks, 0 to 20. Fewer means one never ran.
+      ok &= len(results) == 21
   finally:
     if PINS.exists() and not pins_existed:
       PINS.unlink()
