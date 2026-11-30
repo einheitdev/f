@@ -23,6 +23,14 @@
 #                 runs the policy, which is when the kubelet reports the
 #                 node's network ready
 #
+# Stopping. fd runs with `on_stop: keep`: a DaemonSet update leaves
+# every pod's veth policed by the last policy and the next fd adopts it,
+# so pods keep their network through the restart. Deleting the
+# DaemonSet is an uninstall: the agent's preStop hook sees it, removes
+# 05-f.conflist and /opt/cni/bin/f-cni (so the next CNI's pods do not
+# fail ADD against a plugin that is gone), and tells fd to detach
+# everything at its stop. docs/kubernetes.md, "Switching CNIs".
+#
 # Images: replace ghcr.io/einheitdev/f:edge and f-compiler:edge with what
 # `ci/build.py image` built (and `kind load docker-image`ed) or the
 # release workflow pushed. The agent runs in the compiler image because
@@ -47,6 +55,11 @@ rules:
   - apiGroups: [networking.k8s.io]
     resources: [networkpolicies]
     verbs: [get, list, watch]
+  # The preStop hook asks whether its own DaemonSet is being deleted:
+  # only then does it take the CNI configuration away.
+  - apiGroups: [apps]
+    resources: [daemonsets]
+    verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -85,6 +98,9 @@ data:
       max_load_attempts: 2
     endpoints:
       tc: auto
+    # A stop (a DaemonSet update) leaves the datapath attached for the
+    # next fd to adopt, as a crash would; an uninstall still detaches.
+    on_stop: keep
 ---
 apiVersion: apps/v1
 kind: DaemonSet
@@ -114,7 +130,9 @@ spec:
       # node is not-ready precisely until this pod has run.
       tolerations:
         - operator: Exists
-      terminationGracePeriodSeconds: 20
+      # The agent's preStop asks the API one question; fd's waits up to
+      # 10 s for its answer.
+      terminationGracePeriodSeconds: 30
       initContainers:
         - name: install-cni
           image: ghcr.io/einheitdev/f:edge
@@ -195,6 +213,27 @@ spec:
             - name: bpffs
               mountPath: /sys/fs/bpf
               mountPropagation: Bidirectional
+          lifecycle:
+            # fd must not stop before it knows whether this is an update
+            # (keep the datapath) or an uninstall (detach it): the
+            # agent's preStop decides and says so in /run/f. Bounded, so
+            # an agent that is not running costs ten seconds, not the
+            # grace period.
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - |
+                    i=0
+                    while [ "$i" -lt 100 ]; do
+                      if [ -e /run/f/stop-decided ]; then
+                        rm -f /run/f/stop-decided
+                        exit 0
+                      fi
+                      sleep 0.1
+                      i=$((i + 1))
+                    done
           startupProbe:
             exec:
               command: ["/usr/bin/fctl", "health", "--quiet"]
@@ -227,6 +266,18 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: F_DAEMONSET
+              value: f
+          lifecycle:
+            # Only a deletion of the DaemonSet removes the CNI
+            # configuration and plugin (f_agent/uninstall.py).
+            preStop:
+              exec:
+                command: ["/usr/bin/f-agent", "--pre-stop"]
           securityContext:
             # Root to open fd's socket (0600 root) and write the CNI
             # configuration; NET_ADMIN for the routes to other nodes'
@@ -243,6 +294,9 @@ spec:
               mountPath: /run/f
             - name: cni-conf
               mountPath: /etc/cni/net.d
+            # For the preStop hook to remove the plugin on uninstall.
+            - name: cni-bin
+              mountPath: /opt/cni/bin
             - name: tmp
               mountPath: /tmp
           resources:

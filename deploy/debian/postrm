@@ -1,9 +1,26 @@
 #!/bin/sh
 # f-firewall postrm. /etc/f and /var/lib/f are left alone on remove;
 # they are the box's configuration and its policy history.
+#
+# On remove and purge, f's Kubernetes CNI configuration and plugin go:
+# a 05-f.conflist left behind names a plugin that is no longer on the
+# node, and every new pod would fail its ADD against it until somebody
+# deleted the file. Only a conflist that names f-cni is removed, and
+# only f's own plugin, so another CNI's files are never touched.
+# DPKG_ROOT is dpkg's --root, and what the package test runs this under.
 set -e
 
-if [ -d /run/systemd/system ]; then
+case "$1" in
+  remove|purge)
+    conf="${DPKG_ROOT:-}/etc/cni/net.d/05-f.conflist"
+    if [ -f "$conf" ] && grep -q '"type": *"f-cni"' "$conf"; then
+      rm -f "$conf"
+    fi
+    rm -f "${DPKG_ROOT:-}/opt/cni/bin/f-cni"
+    ;;
+esac
+
+if [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ]; then
   systemctl daemon-reload || true
 fi
 exit 0
