@@ -2010,6 +2010,16 @@ auto RenderTableWrite(const Response& resp, Renderer& renderer) -> void {
   }
 }
 
+/// An endpoint's addresses, comma-separated, or `-`.
+auto JoinAddrs(const json& addrs) -> std::string {
+  std::string out;
+  for (const auto& a : addrs) {
+    if (!a.is_string()) continue;
+    out += (out.empty() ? "" : ", ") + a.get<std::string>();
+  }
+  return out.empty() ? "-" : out;
+}
+
 /// `endpoint attach|detach` -- what fd did to the interface.
 auto RenderEndpointWrite(const Response& resp, Renderer& renderer) -> void {
   const auto j = ParseData(resp);
@@ -2027,6 +2037,9 @@ auto RenderEndpointWrite(const Response& resp, Renderer& renderer) -> void {
     out << std::format("relabelled {}: identity {} -> {}\n", name,
                        j.value("previous_ident", 0u),
                        j.value("ident", 0u));
+  } else if (j.value("readdressed", false)) {
+    out << std::format("readdressed {}: {}\n", name,
+                       JoinAddrs(j.value("addrs", json::array())));
   } else if (j.value("attached", false)) {
     out << std::format("attached {} (ifindex {}) to zone {} as identity "
                        "{}, via {}\n",
@@ -2035,6 +2048,16 @@ auto RenderEndpointWrite(const Response& resp, Renderer& renderer) -> void {
   } else {
     out << std::format("{} already has identity {}; nothing to do\n",
                        name, j.value("ident", 0u));
+  }
+  const auto addrs = j.value("addrs", json::array());
+  if (!addrs.empty() && !j.contains("detached")) {
+    out << std::format("delivered to at {} ({}){}\n", JoinAddrs(addrs),
+                       j.value("mac", std::string{"?"}),
+                       j.value("deliverable", true)
+                           ? ""
+                           : "; the running policy delivers to no "
+                             "endpoint, so the addresses are recorded "
+                             "for the next one that does");
   }
   if (j.contains("elapsed_us")) {
     out << std::format("took {}\n", Millis(j.value("elapsed_us",
@@ -2051,6 +2074,7 @@ auto RenderShowEndpoints(const Response& resp, Renderer& renderer)
   AddColumn(t, "ENDPOINT", Align::Left, Priority::High);
   AddColumn(t, "IDENTITY", Align::Right, Priority::High);
   AddColumn(t, "ZONE", Align::Left, Priority::Medium);
+  AddColumn(t, "ADDRESSES", Align::Left, Priority::Medium);
   AddColumn(t, "MODE", Align::Left, Priority::Low);
   AddColumn(t, "INGRESS", Align::Left, Priority::High);
   AddColumn(t, "EGRESS", Align::Left, Priority::High);
@@ -2067,6 +2091,7 @@ auto RenderShowEndpoints(const Response& resp, Renderer& renderer)
         Cell{r.value("endpoint", ""), Semantic::Emphasis},
         Cell{std::to_string(r.value("ident", 0u))},
         Cell{r.value("zone", "")},
+        Cell{JoinAddrs(r.value("addrs", json::array()))},
         Cell{r.value("mode", "")},
         r.value("present", true) ? hook(hooks, "tc_ingress")
                                  : Cell{"interface gone", Semantic::Bad},
@@ -2075,6 +2100,15 @@ auto RenderShowEndpoints(const Response& resp, Renderer& renderer)
     });
   }
   RenderFormatted(t, renderer);
+  if (j.contains("delivery") && j["delivery"].is_object()) {
+    // IV-A3: fwl_ep_stats, as fd read it.
+    const auto& d = j["delivery"];
+    Prose(renderer) << std::format(
+        "delivered to endpoints: {}; to the stack: {} no endpoint, {} "
+        "TTL, {} not IP\n",
+        d.value("delivered", uint64_t{0}), d.value("miss", uint64_t{0}),
+        d.value("ttl", uint64_t{0}), d.value("not_ip", uint64_t{0}));
+  }
   if (rows.empty()) {
     Prose(renderer) << (j.value("zones", json::array()).empty()
                             ? "the running policy declares no endpoints "
@@ -5026,8 +5060,11 @@ class FwAdapter final : public cli::ProductAdapter {
              "identity is what `pkt.endpoint` reads for packets on it, "
              "and is written before the programs go on. Attaching an "
              "endpoint already attached changes its identity in place. "
-             "Refused, changing nothing, when another program fd did "
-             "not attach is on the interface.";
+             "With `ip <addr>` (one per family) and `mac <mac>`, the "
+             "pod's own, other pods' packets for that address are "
+             "delivered straight to this veth by a policy that says "
+             "`redirect to <zone>`. Refused, changing nothing, when "
+             "another program fd did not attach is on the interface.";
     c.role = RoleGate::OperatorOrAdmin;
     c.args = {
         {.name = "ifname", .help = "The pod's host-side veth",
@@ -5037,6 +5074,8 @@ class FwAdapter final : public cli::ProductAdapter {
          .help = "The endpoints zone, when the policy declares several",
          .required = false},
     };
+    // `ip <addr>` and `mac <mac>` follow the zone.
+    c.variadic = true;
     return c;
   }
 

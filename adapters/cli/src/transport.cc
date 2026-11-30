@@ -145,10 +145,10 @@ namespace policy = ::f::policy;
 
 auto EndpointRequestBody(const std::vector<std::string>& args)
     -> std::expected<nlohmann::json, std::string> {
-  if (args.size() < 2 || args.size() > 3) {
-    return std::unexpected(
-        "Usage: endpoint attach <ifname> <identity> [<zone>]");
-  }
+  constexpr const char* kUsage =
+      "Usage: endpoint attach <ifname> <identity> [<zone>] "
+      "[ip <addr>]... [mac <mac>]";
+  if (args.size() < 2) return std::unexpected(kUsage);
   const auto& id = args[1];
   if (id.empty() || id.find_first_not_of("0123456789") != std::string::npos ||
       id.size() > 10) {
@@ -157,7 +157,31 @@ auto EndpointRequestBody(const std::vector<std::string>& args)
   }
   nlohmann::json body = {{"ifname", args[0]},
                          {"ident", std::stoull(id)}};
-  if (args.size() == 3) body["zone"] = args[2];
+  // IV-A3: `ip` and `mac` are keywords, each followed by its value; the
+  // one bare word allowed is the zone, before them. fd checks the
+  // address and the MAC and says why it refuses one.
+  nlohmann::json addrs = nlohmann::json::array();
+  for (size_t i = 2; i < args.size(); ++i) {
+    const auto& a = args[i];
+    if (a == "ip" || a == "mac") {
+      if (i + 1 >= args.size()) {
+        return std::unexpected(std::format("`{}` needs a value. {}", a,
+                                           kUsage));
+      }
+      if (a == "ip") {
+        addrs.push_back(args[++i]);
+      } else if (body.contains("mac")) {
+        return std::unexpected("`mac` is given once");
+      } else {
+        body["mac"] = args[++i];
+      }
+    } else if (i == 2) {
+      body["zone"] = a;
+    } else {
+      return std::unexpected(std::format("unexpected '{}'. {}", a, kUsage));
+    }
+  }
+  if (!addrs.empty()) body["addrs"] = addrs;
   return body;
 }
 

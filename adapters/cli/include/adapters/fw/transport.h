@@ -146,9 +146,10 @@ auto TableRequestBody(const std::vector<std::string>& args,
     -> std::expected<nlohmann::json, std::string>;
 
 /// The JSON fd's `attach endpoint` takes, from `endpoint attach
-/// <ifname> <identity> [<zone>]` (IV-A4). The identity is checked here
-/// only for being a number; fd refuses 0 and anything past u32, with
-/// the reason. Exposed for the tests.
+/// <ifname> <identity> [<zone>] [ip <addr>]... [mac <mac>]` (IV-A4,
+/// IV-A3). The identity is checked here only for being a number; fd
+/// refuses 0 and anything past u32, and checks the addresses and the
+/// MAC, with the reason. Exposed for the tests.
 auto EndpointRequestBody(const std::vector<std::string>& args)
     -> std::expected<nlohmann::json, std::string>;
 
