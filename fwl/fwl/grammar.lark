@@ -51,9 +51,11 @@ program       : top_decl* function_def* xdp_block+
 // An optional attribute block, named like a table's: `source_check =
 // on | off` (on by default -- the zone's @tc_ingress program drops what
 // a pod sends from an address fd has not recorded for its veth).
+// `masquerade = <table>` lexes its key as the NAT action's keyword, so
+// the key is either token.
 endpoints_decl : ENDPOINTS IDENTIFIER ("{" endpoints_attr* "}")?
 
-endpoints_attr : IDENTIFIER "=" IDENTIFIER
+endpoints_attr : (IDENTIFIER | MASQUERADE) "=" IDENTIFIER
 
 xdp_block     : hook_decl body_item*
 

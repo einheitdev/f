@@ -1,0 +1,19 @@
+name: "the cluster's addresses are a set, not a table with values"
+source_fw: |
+  table cluster {
+    kind = cidr4
+    value = ident
+    max = 16
+    source = "/var/lib/f/tables/cluster.txt"
+    writable = true
+  }
+  endpoints uplink { source_check = off masquerade = cluster }
+  @tc_egress(uplink)
+  allow
+
+test_packet:
+  builder: tcp()
+
+expected:
+  compiles: false
+  compile_error_pattern: "a table with values"

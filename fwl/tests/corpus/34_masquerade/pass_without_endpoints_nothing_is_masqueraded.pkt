@@ -1,0 +1,32 @@
+name: "with no endpoint recorded, a pod's address is nobody's and its packet is left alone"
+source_fw: |
+  table cluster {
+    kind = cidr4
+    max = 256
+    source = "/var/lib/f/tables/cluster.txt"
+    writable = true
+  }
+
+  endpoints pods
+  endpoints uplink { source_check = off masquerade = cluster }
+
+  @tc_egress(uplink)
+  allow
+
+hook: tc_egress
+ingress_zone: uplink
+table_data:
+  cluster: ["10.244.0.0/16", "10.96.0.0/12", "172.18.0.2/32", "172.18.0.3/32", "172.18.0.4/32"]
+state:
+  nat:
+    masq_ip: "172.18.0.3"
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="1.1.1.1", src_port=40000, dst_port=443, syn=true)
+
+expected:
+  bpf_action: allow
+  output_packet:
+    src_ip: "10.244.0.10"
+  masq_stats: {}
+  nat_mappings: []

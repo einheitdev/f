@@ -488,8 +488,9 @@ class _ToAst(Transformer):
     """
     kw_tok, name_tok = children[0], children[1]
     name = str(name_tok)
-    source_check = True
+    switches = {"source_check": True, "snat_remote": False}
     services = None
+    masquerade = None
     seen: set[str] = set()
     for key, value, span in children[2:]:
       if key in seen:
@@ -502,12 +503,16 @@ class _ToAst(Transformer):
       if key == "services":
         services = ast.TableRef(name=value, span=span)
         continue
-      if key != "source_check":
+      if key == "masquerade":
+        masquerade = ast.TableRef(name=value, span=span)
+        continue
+      if key not in switches:
         raise FwlException(FwlError(
           category="syntax",
           message=(
             f"endpoints '{name}': unknown attribute '{key}' (the "
-            f"attributes are services and source_check)"
+            f"attributes are services, masquerade, snat_remote and "
+            f"source_check)"
           ),
           span=span,
         ))
@@ -515,17 +520,17 @@ class _ToAst(Transformer):
         raise FwlException(FwlError(
           category="syntax",
           message=(
-            f"endpoints '{name}': source_check is on or off, not "
-            f"'{value}'"
+            f"endpoints '{name}': {key} is on or off, not '{value}'"
           ),
           span=span,
         ))
-      source_check = value == "on"
+      switches[key] = value == "on"
     return ast.EndpointsDecl(
-      name=name, span=_span(kw_tok), source_check=source_check,
+      name=name, span=_span(kw_tok), source_check=switches["source_check"],
       services=services,
       backends=(ast.TableRef(name="", span=services.span)
-                if services is not None else None))
+                if services is not None else None),
+      masquerade=masquerade, snat_remote=switches["snat_remote"])
 
   # Action tuples are 7-tuples:
   #   (Action, span, counter_name, log_sample, redirect_zone,

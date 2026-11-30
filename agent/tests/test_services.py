@@ -3,6 +3,8 @@ what is written, what never compiles, and in what order fd sees it."""
 
 import os
 
+import pytest
+
 from f_agent import identity as ids
 from f_agent import model
 from f_agent import reconcile
@@ -99,24 +101,38 @@ def test_sctp_is_said_and_skipped():
   fronts, _, warnings = svcs.plan(cluster(svc=doc), svcs.Numbers())
   assert not fronts and "SCTP" in warnings[0]
 
-def test_nodeports_go_to_this_nodes_backends_only():
-  doc = {**WEB, "spec": {**WEB["spec"], "type": "NodePort", "ports": [
-    {"name": "http", "port": 80, "protocol": "TCP", "nodePort": 30080}]}}
-  c = cluster(svc=doc, slices=[
+def _nodeport(policy=None):
+  spec = {**WEB["spec"], "type": "NodePort", "ports": [
+    {"name": "http", "port": 80, "protocol": "TCP", "nodePort": 30080}]}
+  if policy is not None:
+    spec["externalTrafficPolicy"] = policy
+  return cluster(svc={**WEB, "spec": spec}, slices=[
     slice_doc("a", ["10.244.1.20"], node="n1"),
     slice_doc("b", ["10.244.2.20"], node="n2")])
+
+def _backends_of(fronts, backs, prefix):
+  n = next(f for f in fronts if f.startswith(prefix)).split("=")[1]
+  return {b for b in backs if b.startswith(f"{n}/")}, n
+
+def test_a_local_nodeport_goes_to_this_nodes_backends_only():
+  c = _nodeport("Local")
   fronts, backs, _ = svcs.plan(c, svcs.Numbers(), "n1", nodeports=True)
-  nodeport = next(f for f in fronts if f.startswith("172.18.0.2:30080"))
-  n = nodeport.split("=")[1]
-  assert {b for b in backs if b.startswith(f"{n}/")} == {
-    f"{n}/10.244.1.20:8080"}
+  got, n = _backends_of(fronts, backs, "172.18.0.2:30080")
+  assert got == {f"{n}/10.244.1.20:8080"}
   # The ClusterIP still reaches both.
-  cip = next(f for f in fronts if f.startswith("10.96.0.10:80"))
-  m = cip.split("=")[1]
-  assert {b for b in backs if b.startswith(f"{m}/")} == {
-    f"{m}/10.244.1.20:8080", f"{m}/10.244.2.20:8080"}
+  got, m = _backends_of(fronts, backs, "10.96.0.10:80")
+  assert got == {f"{m}/10.244.1.20:8080", f"{m}/10.244.2.20:8080"}
   off, _, _ = svcs.plan(c, svcs.Numbers(), "n1", nodeports=False)
   assert not any("30080" in f for f in off)
+
+@pytest.mark.parametrize("policy", [None, "Cluster"])
+def test_a_cluster_nodeport_goes_to_every_backend(policy):
+  # The default: another node's backend is reached from this node's
+  # address (the uplink's snat_remote), so every backend is the port's.
+  c = _nodeport(policy)
+  fronts, backs, _ = svcs.plan(c, svcs.Numbers(), "n1", nodeports=True)
+  got, n = _backends_of(fronts, backs, "172.18.0.2:30080")
+  assert got == {f"{n}/10.244.1.20:8080", f"{n}/10.244.2.20:8080"}
 
 def test_numbers_survive_a_restart_and_are_forgotten_with_the_service(
     tmp_path):
@@ -156,18 +172,25 @@ def test_the_policy_names_the_tables_and_judges_after_translation():
   # The sender's egress is no longer re-judged at the receiver.
   assert "ident(pkt.src_ip, ipcache) in iso_eg" not in p.text
 
-def test_the_generated_policy_compiles_with_nodeports():
+@pytest.mark.parametrize("nodeports,masquerade", [
+  (False, False), (True, False), (False, True), (True, True)])
+def test_the_generated_policy_compiles(nodeports, masquerade):
   from fwl import analyzer, parser
-  for nodeports in (False, True):
-    p = translate.translate(cluster(), ids.Allocator(),
-                            translate.Config(node_name="n1",
-                                             nodeports=nodeports))
-    program = analyzer.analyze(parser.parse(p.text))
-    zones = {e.name: e for e in program.endpoints}
-    assert zones["pods"].services.resolved == "services"
-    assert ("uplink" in zones) == nodeports
-    if nodeports:
-      assert zones["uplink"].source_check is False
+  p = translate.translate(cluster(), ids.Allocator(),
+                          translate.Config(node_name="n1",
+                                           nodeports=nodeports,
+                                           masquerade=masquerade))
+  program = analyzer.analyze(parser.parse(p.text))
+  zones = {e.name: e for e in program.endpoints}
+  assert zones["pods"].services.resolved == "services"
+  assert ("uplink" in zones) == (nodeports or masquerade)
+  if "uplink" in zones:
+    up = zones["uplink"]
+    assert up.source_check is False
+    assert (up.services is not None) == nodeports
+    assert up.snat_remote == nodeports
+    assert (up.masquerade is not None) == masquerade
+  assert ("cluster" in p.tables) == masquerade
 
 def sync(rec, c):
   plan = translate.translate(c, ids.Allocator(), rec.config)
@@ -217,18 +240,31 @@ def test_the_uplink_is_the_interface_with_the_nodes_address():
   assert node.uplink_of(("172.18.0.2",), run=lambda argv: out) == "eth0"
   assert node.uplink_of(("10.9.9.9",), run=lambda argv: out) is None
 
-def test_with_nodeports_the_uplink_is_attached_to_its_zone(env):  # noqa: F811
+def test_the_uplink_is_attached_to_its_zone_with_the_nodes_address(
+    env):  # noqa: F811
   _fd, rec, config, _paths, _compiled, _tmp = env
   plan = translate.translate(cluster(), ids.Allocator(), config)
   rec.uplink = "eth0"
+  rec.config = translate.Config(node_name="n1", nodeports=False,
+                                masquerade=False)
   attaches, _ = rec.endpoint_moves(plan, {}, {"endpoints": []},
                                    lambda n: True)
   assert attaches == []
-  rec.config = translate.Config(node_name="n1", nodeports=True)
-  attaches, _ = rec.endpoint_moves(plan, {}, {"endpoints": []},
-                                   lambda n: True)
-  assert attaches == [{"ifname": "eth0", "ident": ids.HOST,
-                       "zone": translate.UPLINK_ZONE}]
+  rec.uplink_addr, rec.uplink_mac = "172.18.0.2", "02:42:ac:12:00:02"
+  for nodeports, masquerade in ((True, False), (False, True)):
+    rec.config = translate.Config(node_name="n1", nodeports=nodeports,
+                                  masquerade=masquerade)
+    attaches, _ = rec.endpoint_moves(plan, {}, {"endpoints": []},
+                                     lambda n: True)
+    assert attaches == [{"ifname": "eth0", "ident": ids.HOST,
+                         "zone": translate.UPLINK_ZONE,
+                         "addrs": ["172.18.0.2"],
+                         "mac": "02:42:ac:12:00:02"}]
   listed = {"endpoints": [{"endpoint": "eth0", "zone": "uplink",
-                           "present": True, "ident": 1}]}
+                           "present": True, "ident": 1,
+                           "addrs": ["172.18.0.2"]}]}
   assert rec.endpoint_moves(plan, {}, listed, lambda n: True)[0] == []
+  # Attached before it had an address (an older agent): attached again,
+  # with it.
+  listed["endpoints"][0]["addrs"] = []
+  assert rec.endpoint_moves(plan, {}, listed, lambda n: True)[0]

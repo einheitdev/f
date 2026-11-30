@@ -72,6 +72,8 @@ def _norm(role, entry):
     text = entry.strip()
     key, value = text.split("=", 1) if "=" in text else text.split(None, 1)
     return _norm_frontend(key.strip()), value.strip()
+  if role == "cluster":
+    return str(ipaddress.ip_network(entry.strip(), strict=False)), None
   if role == "backend":
     number, rest = entry.strip().split("/", 1)
     addr, port = rest.rsplit(":", 1)
@@ -127,9 +129,11 @@ _VALUED = ("ipcache", "cidrcache", "service")
 # The order tables are written in a batch of additions; removals go in
 # the reverse order. A Service's backends land before its frontend, so
 # `fd` has derived its selection before a packet can find the frontend;
-# a frontend goes before its backends.
-_ROLE_ORDER = {"selector": 0, "iso": 1, "backend": 2, "service": 3,
-               "cidrcache": 4, "ipcache": 5}
+# a frontend goes before its backends. The cluster's ranges go in first
+# and come out last: a new node's pods are never masqueraded on their
+# way to it.
+_ROLE_ORDER = {"cluster": -1, "selector": 0, "iso": 1, "backend": 2,
+               "service": 3, "cidrcache": 4, "ipcache": 5}
 
 class Reconciler:
   """The agent's model of `fd`, and the writes that move it to a Plan."""
@@ -150,9 +154,14 @@ class Reconciler:
     self.compiles = 0
     self.failed_hash = None
     self.ready = False
-    # NodePorts: the node's uplink, attached to the uplink endpoints
-    # zone so NodePorts are translated as they arrive (node.uplink_of).
+    # NodePorts and masquerade: the node's uplink, attached to the
+    # uplink endpoints zone so NodePorts are translated as they arrive
+    # and pods' traffic out of the cluster as it leaves
+    # (node.uplink_of), with the node's address on it, which is the
+    # zone's: the source masquerade and SNAT give a packet.
     self.uplink = None
+    self.uplink_addr = None
+    self.uplink_mac = None
 
   # -- What fd has -----------------------------------------------------------
 
@@ -380,14 +389,19 @@ class Reconciler:
     """
     rows = {r.get("endpoint"): r for r in listed.get("endpoints", [])}
     attaches, stale = [], []
-    if self.config.nodeports and self.uplink:
-      # The node's own interface: no address to deliver to and none to
-      # hold its sources to (the zone checks none), the host identity.
+    if translate.has_uplink(self.config) and self.uplink:
+      # The node's own interface, the host identity, and the node's
+      # address: the zone checks no source, and the address is what
+      # its masquerade and SNAT translate to.
       row = rows.get(self.uplink)
+      want = {"ifname": self.uplink, "ident": ids.HOST,
+              "zone": translate.UPLINK_ZONE}
+      if self.uplink_addr and self.uplink_mac:
+        want.update(addrs=[self.uplink_addr], mac=self.uplink_mac)
       if (row is None or not row.get("present", True)
-          or row.get("zone") != translate.UPLINK_ZONE):
-        attaches.append({"ifname": self.uplink, "ident": ids.HOST,
-                         "zone": translate.UPLINK_ZONE})
+          or row.get("zone") != translate.UPLINK_ZONE
+          or list(row.get("addrs") or []) != list(want.get("addrs", []))):
+        attaches.append(want)
     for host, rec in sorted(records.items()):
       if not link_exists(host):
         stale.append(host)

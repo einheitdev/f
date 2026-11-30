@@ -71,6 +71,9 @@ class EvalResult:
   guard_drop: str | None = None
   # Services: the `fwl_svc_stats` slots this packet moved, by name.
   service_stats: dict[str, int] = field(default_factory=dict)
+  # Masquerade / SNAT to a remote backend: the `fwl_masq_stats` slots
+  # this packet moved, by name.
+  masq_stats: dict[str, int] = field(default_factory=dict)
 
 
 _TERMINAL_ACTION_TO_XDP = {
@@ -498,50 +501,118 @@ def evaluate_full(
   endpoint_ident: int | None = None,
   endpoint_addrs: tuple | None = None,
   services: "ServiceState | None" = None,
+  endpoints: tuple = (),
 ) -> EvalResult:
   """Run `program` against `packet` and return full results.
 
   Services: a block of an endpoints zone that names `services` first
   translates (@tc_ingress) or afterwards translates back (@tc_egress),
   through `services`, the flow maps carried across a sequence (a fresh
-  one when None). See `translate_service` and `reverse_service`. Every
-  other block is `_evaluate_policy` unchanged.
+  one when None). See `translate_service` and `reverse_service`.
+
+  Masquerade: a block of a zone with `masquerade` or `snat_remote`
+  translates replies back first (@tc_ingress), sends a flow translated
+  to a backend no local endpoint owns on (@tc_ingress, after the rules),
+  and masquerades last (@tc_egress), over `nat` -- the reply mappings
+  and the zone's address, `state.nat.masq_ip` -- and `endpoints`, the
+  local endpoints `fd` recorded addresses for. Every other block is
+  `_evaluate_policy` unchanged.
   """
   args = (state, geoip_data, conntrack, nat, table_data, flow_data,
           endpoint_ident, endpoint_addrs)
   decl = _service_decl(program)
-  if decl is None:
+  masq = _nat_zone(program)
+  if decl is None and masq is None:
     return _evaluate_policy(program, packet, *args)
   svc = services if services is not None else ServiceState()
+  ct = conntrack if conntrack is not None else ConntrackTable()
+  nat = nat if nat is not None else NatState()
+  # A tc block has no NAT rule: the zone's translation is modelled here,
+  # around the policy, and the policy is evaluated without it.
+  args = (state, geoip_data, ct, None, table_data, flow_data,
+          endpoint_ident, endpoint_addrs)
   if program.hook.kind == ast.HOOK_TC_INGRESS:
-    # The source check runs before the translation, as the program's
-    # does: a forged frame is never translated.
-    if _source_checked(program):
-      slot = check_endpoint_source(packet, endpoint_addrs)
-      if slot is not None:
-        return EvalResult(action=XdpAction.DROP, guard_drop=slot)
-    out = translate_service(packet, decl, table_data or {},
+    return _evaluate_ingress(program, packet, args, decl, masq, svc, nat,
+                             ct, table_data, endpoints)
+  return _evaluate_egress(program, packet, args, decl, masq, svc, nat, ct,
+                          table_data, endpoints)
+
+
+def _evaluate_ingress(program, packet, args, decl, masq, svc, nat, ct,
+                      table_data, endpoints) -> EvalResult:
+  """@tc_ingress of a translating zone: the source check, the reply
+  translated back, the Services translation, the rules, and the send
+  of a flow translated to a backend on another node."""
+  # The source check runs before the translation, as the program's
+  # does: a forged frame is never translated.
+  if _source_checked(program):
+    slot = check_endpoint_source(packet, args[7])
+    if slot is not None:
+      return EvalResult(action=XdpAction.DROP, guard_drop=slot)
+  head = _nat_work_init(packet)
+  rewrite: dict[str, Any] = {}
+  work = packet
+  if masq is not None:
+    back = translate_reply(packet, masq, nat, endpoints)
+    rewrite.update(back.rewrite)
+    if back.action is not None:
+      return EvalResult(action=back.action, masq_stats=back.stats,
+                        output_packet={**head, **rewrite})
+    work = back.packet
+  svc_stats: dict[str, int] = {}
+  remote = False
+  if decl is not None:
+    out = translate_service(work, decl, table_data or {},
                             _service_slots(program, decl), svc)
+    rewrite.update(out.rewrite)
     if out.action is not None:
       return EvalResult(
         action=out.action, service_stats=out.stats,
-        output_packet=({**_nat_work_init(packet), **out.rewrite}
-                       if out.rewrite else None))
-    result = _evaluate_policy(program, out.packet, *args)
-    result.service_stats = out.stats
-    # The frame as it leaves, translated or not: a case can then assert
-    # that a packet was left alone as well as that one was rewritten.
-    if result.action != XdpAction.DROP:
-      result.output_packet = {**_nat_work_init(out.packet),
-                              **(result.output_packet or {})}
-    return result
+        output_packet=({**head, **rewrite} if rewrite else None))
+    work = out.packet
+    svc_stats = out.stats
+    remote = (masq is not None and masq.snat_remote
+              and "dst_ip" in out.rewrite
+              and _local_endpoint(_ipv4_to_int(out.rewrite["dst_ip"]),
+                                  endpoints) is None)
+  result = _evaluate_policy(program, work, *args)
+  result.service_stats = svc_stats
+  if result.action == XdpAction.PASS and remote:
+    sent = send_to_remote(work, nat, ct)
+    rewrite.update(sent.rewrite)
+    result.action = sent.action
+    result.masq_stats = sent.stats
+    work = sent.packet
+  # The frame as it leaves, translated or not: a case can then assert
+  # that a packet was left alone as well as that one was rewritten.
+  if result.action != XdpAction.DROP:
+    result.output_packet = {**head, **rewrite,
+                            **(result.output_packet or {})}
+  return result
+
+
+def _evaluate_egress(program, packet, args, decl, masq, svc, nat, ct,
+                     table_data, endpoints) -> EvalResult:
+  """@tc_egress of a translating zone: the rules, then on a pass the
+  Services reverse, then the masquerade."""
   result = _evaluate_policy(program, packet, *args)
-  if result.action == XdpAction.PASS:
-    back = reverse_service(packet, svc) or {}
-    result.output_packet = {**_nat_work_init(packet),
-                            **(result.output_packet or {}), **back}
-    if back:
-      result.service_stats = {"reversed": 1}
+  if result.action != XdpAction.PASS:
+    return result
+  back = (reverse_service(packet, svc) if decl is not None else None) or {}
+  if back:
+    result.service_stats = {"reversed": 1}
+  work = {**packet, **back}
+  rewrite = dict(back)
+  if masq is not None and masq.masquerade is not None:
+    out = masquerade_out(work, masq, nat, endpoints, table_data, ct)
+    result.masq_stats = out.stats
+    if out.action is not None:
+      result.action = out.action
+      result.output_packet = None
+      return result
+    rewrite.update(out.rewrite)
+  result.output_packet = {**_nat_work_init(packet),
+                          **(result.output_packet or {}), **rewrite}
   return result
 
 
@@ -2840,3 +2911,220 @@ def reverse_service(packet: dict[str, Any],
   if hit is None or hit[2]:
     return None
   return {"src_ip": _int_to_ipv4(hit[0]), "src_port": hit[1]}
+
+
+# --- Masquerade / SNAT to a remote backend model ----------------------
+#
+# What an endpoints zone with `masquerade = <table>` or `snat_remote =
+# on` does around its policy (FWL_V04_SPEC.md § Masquerade), from the
+# spec, never from the emitted C. The reply mappings are `NatState`,
+# the same model of `fwl_nat` the XDP NAT uses, written as well as read.
+# The FIB lookup that sends a translated packet on is modelled for the
+# oracles' world, which has no route: every send is the stack's,
+# counted `no_route`. That a route sends it is the system tests' claim.
+
+# The masquerade's port range. MUST equal the emitter's
+# FWL_MASQ_PORT_BASE / FWL_MASQ_PORT_MASK: the port is on the wire.
+_MASQ_PORT_BASE = 61440
+_MASQ_PORT_MASK = 0x0FFF
+
+
+@dataclass
+class MasqOutcome:
+  """What the zone's translation did to one packet.
+
+  `action` ends the program (DROP for a refused mapping, PASS for a
+  packet sent on, which in the oracles' world has no route and so is
+  the stack's), or None to go on with `packet`. `rewrite` holds the
+  header fields changed; `stats` the `fwl_masq_stats` slots moved.
+  """
+  packet: dict[str, Any]
+  action: XdpAction | None = None
+  rewrite: dict[str, Any] = field(default_factory=dict)
+  stats: dict[str, int] = field(default_factory=dict)
+
+
+def _nat_zone(program) -> "ast.EndpointsDecl | None":
+  """The endpoints declaration of a tc block whose zone translates
+  sources (`masquerade`, `snat_remote`)."""
+  hook = program.hook
+  if not hook.is_tc:
+    return None
+  return next((e for e in getattr(program, "endpoints", ())
+               if e.name == hook.interface
+               and (e.masquerade is not None or e.snat_remote)), None)
+
+
+def _masq_flow(packet: dict[str, Any]) -> tuple | None:
+  """(proto, src, dst, sport, dport) of a frame the translation reads:
+  untagged IPv4 with no options, TCP or UDP with both ports, or ICMP
+  (ports 0). None for anything else."""
+  if "vlan_id" in packet:
+    return None
+  if packet.get("ether_type") not in (None, 0x0800):
+    return None
+  if packet.get("_ihl", 5) != 5:
+    return None
+  proto = packet.get("proto")
+  if packet.get("src_ip") is None or packet.get("dst_ip") is None:
+    return None
+  src = _ipv4_to_int(packet["src_ip"])
+  dst = _ipv4_to_int(packet["dst_ip"])
+  if proto in ("tcp", "udp"):
+    if packet.get("src_port") is None or packet.get("dst_port") is None:
+      return None
+    return (proto, src, dst, int(packet["src_port"]),
+            int(packet["dst_port"]))
+  if proto == "icmp" and packet.get("icmp_type") is not None:
+    return (proto, src, dst, 0, 0)
+  return None
+
+
+def _local_endpoint(addr: int, endpoints) -> "Any | None":
+  """The local endpoint `fd` recorded `addr` for, or None."""
+  ip = ipaddress.IPv4Address(addr)
+  return next((e for e in endpoints or () if ip in e.addrs), None)
+
+
+def _claim_moved(nat: "NatState", key: tuple, value: tuple,
+                 has_ports: bool) -> int | None:
+  """Claim a reply mapping the masquerade's way, or None when refused.
+
+  With ports, on a port from the masquerade range, probed with the XDP
+  NAT's hash from the first try: the original port is never kept,
+  because the node's own sockets use it. Without (ICMP), on the ports-0
+  key or not at all. A key already holding this flow's value is the
+  flow's own, from an earlier packet.
+  """
+  proto, k_src, k_dst, k_sport, want = key
+  if not has_ports:
+    held = nat._reply.get(key)
+    if held is None:
+      nat._reply[key] = value
+      return 0
+    return 0 if held == value else None
+  h = _nat_hash(value[1], k_src, value[2] or 0, k_sport)
+  for i in range(_NAT_ALLOC_TRIES):
+    cand = _MASQ_PORT_BASE + (
+      (h + i * 2654435761) % 0x100000000 & _MASQ_PORT_MASK)
+    cand_key = (proto, k_src, k_dst, k_sport, cand)
+    held = nat._reply.get(cand_key)
+    if held is None:
+      nat._reply[cand_key] = value
+      return cand
+    if held == value:
+      return cand
+  return None
+
+
+def _masq_snat(work: dict[str, Any], me: int, nat: "NatState",
+               ct: "ConntrackTable") -> dict[str, Any] | None:
+  """Give `work` the source `me`, as `fwl_masq_snat` does: the reply
+  mapping, the translated flow tracked in conntrack, the rewrite.
+  Returns the rewritten fields, or None when refused (nothing done)."""
+  proto, src, dst, sport, dport = _masq_flow(work)
+  has_ports = proto in ("tcp", "udp")
+  got = _claim_moved(nat, (proto, dst, me, dport, sport),
+                     ("dnat", src, sport), has_ports)
+  if got is None:
+    return None
+  rewrite = {"src_ip": _int_to_ipv4(me)}
+  if has_ports:
+    rewrite["src_port"] = got
+  ct.create({**work, **rewrite})
+  return rewrite
+
+
+def _masq_send(work: dict[str, Any], slot: str) -> MasqOutcome:
+  """Send a translated packet on by the FIB: in the oracles' world
+  there is no route, so it is the stack's, counted `no_route`. (`slot`
+  is what a route would have counted.)"""
+  del slot
+  return MasqOutcome(packet=work, action=XdpAction.PASS,
+                     stats={"no_route": 1})
+
+
+def translate_reply(packet: dict[str, Any], decl, nat: "NatState",
+                    endpoints) -> MasqOutcome:
+  """@tc_ingress, first: the reply of a translated flow, translated back.
+
+  An ICMP frame is looked up only as an echo reply. A hit rewrites the
+  recorded side; in a `snat_remote` zone a restored destination that is
+  no local endpoint is a remote backend's reply, sent back out.
+  """
+  flow = _masq_flow(packet)
+  if flow is None:
+    return MasqOutcome(packet=packet)
+  if flow[0] == "icmp" and packet.get("icmp_type") != 0:
+    return MasqOutcome(packet=packet)
+  hit = nat._reply.get(flow)
+  if hit is None:
+    return MasqOutcome(packet=packet)
+  kind, addr, port = hit
+  ports = flow[0] in ("tcp", "udp")
+  if kind == "dnat":
+    rewrite = {"dst_ip": _int_to_ipv4(addr)}
+    if ports:
+      rewrite["dst_port"] = port
+  else:
+    rewrite = {"src_ip": _int_to_ipv4(addr)}
+    if ports:
+      rewrite["src_port"] = port
+  work = {**packet, **rewrite}
+  if (kind == "dnat" and decl.snat_remote
+      and _local_endpoint(addr, endpoints) is None):
+    out = _masq_send(work, "reply_forwarded")
+    out.rewrite = rewrite
+    return out
+  return MasqOutcome(packet=work, rewrite=rewrite)
+
+
+def send_to_remote(work: dict[str, Any], nat: "NatState",
+                   ct: "ConntrackTable") -> MasqOutcome:
+  """@tc_ingress of a `snat_remote` zone, after the rules passed a
+  Service flow translated to a backend on another node: the zone's
+  address as its source, then sent on."""
+  flow = _masq_flow(work)
+  if flow is None or flow[0] not in ("tcp", "udp"):
+    return MasqOutcome(packet=work, action=XdpAction.PASS)
+  if nat.masq_ip is None:
+    return MasqOutcome(packet=work, action=XdpAction.PASS,
+                       stats={"no_address": 1})
+  rewrite = _masq_snat(work, nat.masq_ip, nat, ct)
+  if rewrite is None:
+    return MasqOutcome(packet=work, action=XdpAction.DROP)
+  out = _masq_send({**work, **rewrite}, "forwarded")
+  out.rewrite = rewrite
+  return out
+
+
+def masquerade_out(work: dict[str, Any], decl, nat: "NatState",
+                   endpoints, table_data, ct: "ConntrackTable"
+                   ) -> MasqOutcome:
+  """@tc_egress, last: a local endpoint's packet to outside the cluster
+  leaves from the zone's address.
+
+  Masqueraded: TCP, UDP and an ICMP echo request, from an address `fd`
+  recorded for an endpoint of another zone, to an address the table
+  does not cover. Refused (no mapping to claim): DROP.
+  """
+  flow = _masq_flow(work)
+  if flow is None:
+    return MasqOutcome(packet=work)
+  proto, src, dst = flow[0], flow[1], flow[2]
+  if proto == "icmp" and work.get("icmp_type") != 8:
+    return MasqOutcome(packet=work)
+  owner = _local_endpoint(src, endpoints)
+  if owner is None or owner.zone == decl.name:
+    return MasqOutcome(packet=work)
+  inside = [ipaddress.IPv4Network(str(c), strict=False)
+            for c in (table_data or {}).get(decl.masquerade.resolved, ())]
+  if any(ipaddress.IPv4Address(dst) in n for n in inside):
+    return MasqOutcome(packet=work)
+  if nat.masq_ip is None:
+    return MasqOutcome(packet=work, stats={"no_address": 1})
+  rewrite = _masq_snat(work, nat.masq_ip, nat, ct)
+  if rewrite is None:
+    return MasqOutcome(packet=work, action=XdpAction.DROP)
+  return MasqOutcome(packet={**work, **rewrite}, rewrite=rewrite,
+                     stats={"masqueraded": 1})

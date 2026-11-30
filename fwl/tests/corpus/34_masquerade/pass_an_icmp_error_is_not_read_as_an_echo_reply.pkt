@@ -1,0 +1,52 @@
+name: "an ICMP error is not translated by the ports-0 mapping of an echo to the same address"
+source_fw: |
+  table cluster {
+    kind = cidr4
+    max = 256
+    source = "/var/lib/f/tables/cluster.txt"
+    writable = true
+  }
+
+  endpoints pods
+  endpoints uplink { source_check = off masquerade = cluster }
+
+  @tc_ingress(uplink)
+  allow
+
+hook: tc_ingress
+ingress_zone: uplink
+endpoints:
+  - ifname: vpod
+    addr: "10.244.0.10"
+    mac: "02:00:00:00:01:02"
+    host_mac: "02:00:00:00:01:01"
+    ident: 256
+    zone: pods
+  - ifname: vpod2
+    addr: "10.244.0.11"
+    mac: "02:00:00:00:02:02"
+    host_mac: "02:00:00:00:02:01"
+    ident: 257
+    zone: pods
+  - ifname: eth0
+    addr: "172.18.0.3"
+    mac: "02:42:ac:12:00:03"
+    host_mac: "02:42:ac:12:00:fe"
+    ident: 1
+    zone: uplink
+table_data:
+  cluster: ["10.244.0.0/16", "10.96.0.0/12", "172.18.0.2/32", "172.18.0.3/32", "172.18.0.4/32"]
+state:
+  nat:
+    masq_ip: "172.18.0.3"
+    mappings:
+      - {proto: icmp, src_ip: "1.1.1.1", dst_ip: "172.18.0.3", src_port: 0, dst_port: 0, new_ip: "10.244.0.10", new_port: 0, nat_type: dnat}
+
+test_packet:
+  builder: icmperr(src_ip="1.1.1.1", dst_ip="172.18.0.3", type=3, code=3, inner_proto="udp", inner_src_ip="172.18.0.3", inner_dst_ip="1.1.1.1", inner_src_port=61500, inner_dst_port=53)
+
+expected:
+  bpf_action: allow
+  output_packet:
+    dst_ip: "172.18.0.3"
+  masq_stats: {}

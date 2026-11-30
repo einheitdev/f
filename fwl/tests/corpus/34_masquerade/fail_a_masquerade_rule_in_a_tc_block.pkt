@@ -1,0 +1,13 @@
+name: "masquerade is a zone attribute in a tc program, not a rule"
+source_fw: |
+  endpoints uplink { source_check = off }
+  @tc_egress(uplink)
+  masquerade
+  allow
+
+test_packet:
+  builder: tcp()
+
+expected:
+  compiles: false
+  compile_error_pattern: "not a rule action"

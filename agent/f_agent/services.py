@@ -30,12 +30,13 @@ backend at all keeps its entry: the datapath refuses its connections,
 as kube-proxy's REJECT does, rather than routing a ClusterIP nowhere.
 
 **NodePort** (`nodeports`): this node's InternalIPs at the Service's
-nodePort, translated on the node's own uplink to the backends ON THIS
-NODE. With `externalTrafficPolicy: Local` that is the Service's meaning;
-with `Cluster` it is a subset of it -- a node with no backend of its own
-does not serve the port, because sending the client to another node's
-backend would need its source translated as well, which this version
-does not do.
+nodePort, translated on the node's own uplink. With
+`externalTrafficPolicy: Local`, to the backends ON THIS NODE, and the
+backend sees the client's address; a node with none refuses the port.
+With `Cluster` (the default), to every backend in the cluster: a
+backend on another node is reached with this node's address as the
+source, so its reply comes back here to be translated back (the uplink
+zone's `snat_remote`), and one on this node still sees the client.
 """
 
 import json
@@ -126,8 +127,9 @@ def plan(cluster, numbers, node_name="", nodeports=False):
       addrs = [(ip, port.port, None) for ip in svc.cluster_ips]
       if (nodeports and port.node_port and me is not None
           and svc.type in ("NodePort", "LoadBalancer")):
-        addrs += [(ip, port.node_port, node_name)
-                  for ip in me.internal_ips]
+        # `Local`: this node's backends only. `Cluster`: all of them.
+        only = node_name if svc.local_only else None
+        addrs += [(ip, port.node_port, only) for ip in me.internal_ips]
       for ip, number_port, local in addrs:
         key = f"{ip}:{number_port}/{proto}"
         n = numbers.get(key)

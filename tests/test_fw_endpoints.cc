@@ -334,4 +334,18 @@ TEST_F(EndpointCliTest, TheSourceCheckIsSaidOnAttachAndInTheList) {
       << list;
 }
 
+TEST_F(EndpointCliTest, ShowEndpointsSaysWhatEachZoneMasqueradesAs) {
+  auto list = Render("show endpoints",
+                     {{"zones", {"pods", "uplink"}},
+                      {"endpoints", json::array()},
+                      {"zone_addresses", {{"uplink", "172.18.0.3"}}}});
+  EXPECT_TRUE(Has(list, "zone uplink masquerades as 172.18.0.3")) << list;
+  auto none = Render("show endpoints",
+                     {{"zones", {"pods", "uplink"}},
+                      {"endpoints", json::array()},
+                      {"zone_addresses", {{"uplink", ""}}}});
+  EXPECT_TRUE(Has(none, "zone uplink translates sources and has no "
+                        "address")) << none;
+}
+
 }  // namespace

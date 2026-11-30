@@ -72,7 +72,8 @@ from f_agent import identity as ids
 from f_agent import labels
 from f_agent import services as svcs
 
-# The endpoints zone of the node's uplink, when NodePorts are served.
+# The endpoints zone of the node's uplink, when NodePorts are served or
+# pods' traffic out of the cluster is masqueraded.
 UPLINK_ZONE = "uplink"
 
 # How big each table's map is, fixed when the policy is compiled.
@@ -82,6 +83,9 @@ SELECTOR_MAX = 8192
 # Service frontends (a ClusterIP and port each) and their backends.
 SERVICES_MAX = 4096
 SVC_BACKENDS_MAX = 65536
+# The cluster's own ranges, never masqueraded: every node's podCIDR and
+# address, and what the operator adds.
+CLUSTER_MAX = 4096
 
 @dataclasses.dataclass
 class Config:
@@ -93,8 +97,21 @@ class Config:
   # `allow` hands it to the node's stack. Off by default.
   deliver: bool = False
   # NodePort: this node's InternalIPs at each nodePort are frontends too
-  # (services.py), translated on the node's uplink (`uplink`).
+  # (services.py), translated on the node's uplink (`uplink`); a backend
+  # on another node (`externalTrafficPolicy: Cluster`) is reached with
+  # the node's address as the source (`snat_remote`).
   nodeports: bool = False
+  # Masquerade: a pod's packet to an address outside the cluster leaves
+  # the uplink with the node's address. Off for a network that routes
+  # the pod CIDRs.
+  masquerade: bool = True
+  # Ranges inside the cluster beyond the nodes' podCIDRs and addresses
+  # (the service CIDR, a routed pod network), never masqueraded.
+  cluster_cidrs: tuple = ()
+
+def has_uplink(config):
+  """Whether the node's uplink is an endpoints zone of the policy."""
+  return config is not None and (config.nodeports or config.masquerade)
 
 @dataclasses.dataclass(frozen=True)
 class PodSel:
@@ -419,6 +436,8 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
                     extra="  backends = svc_backends\n"))
   out.append(_table("svc_backends", "backend", SVC_BACKENDS_MAX,
                     config.table_dir))
+  if config.masquerade:
+    out.append(_table("cluster", "cidr4", CLUSTER_MAX, config.table_dir))
   out.append(_table("iso_in", "ident", SELECTOR_MAX, config.table_dir))
   out.append(_table("iso_eg", "ident", SELECTOR_MAX, config.table_dir))
   for name in sorted(selectors):
@@ -434,11 +453,22 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
     f"endpoints {config.zone} {{ services = services }}",
     "",
   ]
-  if config.nodeports:
-    out += [
-      "# The node's uplink: NodePorts, translated to this node's own",
-      "# backends as they arrive. Sources from the wire are anybody's.",
-      f"endpoints {UPLINK_ZONE} {{ services = services source_check = off }}",
+  if has_uplink(config):
+    attrs = []
+    lines = ["# The node's uplink. Sources from the wire are anybody's."]
+    if config.nodeports:
+      attrs += ["services = services"]
+      lines += ["# NodePorts are translated as they arrive; one whose backend",
+                "# is on another node leaves again from the node's address."]
+    attrs += ["source_check = off"]
+    if config.masquerade:
+      attrs += ["masquerade = cluster"]
+      lines += ["# A pod's packet out of the cluster leaves from the node's",
+                "# address, after its own veth's policy judged it."]
+    if config.nodeports:
+      attrs += ["snat_remote = on"]
+    out += lines + [
+      f"endpoints {UPLINK_ZONE} {{ {' '.join(attrs)} }}",
       "",
       f"@tc_ingress({UPLINK_ZONE})",
       "allow",
@@ -495,6 +525,22 @@ def _pick_pods(cluster, extra):
     if have is None or (have.phase != "Running" and pod.phase == "Running"):
       by_ip[ip] = dataclasses.replace(pod, ip=ip)
   return by_ip
+
+def cluster_ranges(cluster, extra=()):
+  """The `cluster` table: every range inside the cluster, which the
+  uplink never masquerades -- each node's podCIDR and address, and the
+  operator's own (`cluster-cidrs`)."""
+  out = set()
+  for node in cluster.nodes.values():
+    if node.pod_cidr:
+      out.add(str(ipaddress.ip_network(node.pod_cidr, strict=False)))
+    for addr in node.internal_ips:
+      out.add(f"{ipaddress.IPv4Address(addr)}/32")
+  for cidr in extra:
+    net = ipaddress.ip_network(cidr.strip(), strict=False)
+    if net.version == 4:
+      out.add(str(net))
+  return out
 
 def translate(cluster, allocator, config, extra_pod_ips=None,
               numbers=None):
@@ -564,6 +610,9 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
       pod_ips.add(ip)
   tables["ipcache"] = ipcache
   roles["ipcache"] = "ipcache"
+  if config.masquerade:
+    tables["cluster"] = cluster_ranges(cluster, config.cluster_cidrs)
+    roles["cluster"] = "cluster"
   fronts, backs, svc_warnings = svcs.plan(
     cluster, numbers if numbers is not None else svcs.Numbers(),
     config.node_name, config.nodeports)

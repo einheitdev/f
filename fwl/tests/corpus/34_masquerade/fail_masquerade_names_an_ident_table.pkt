@@ -1,0 +1,18 @@
+name: "the cluster's addresses are prefixes, not identities"
+source_fw: |
+  table cluster {
+    kind = ident
+    max = 16
+    source = "/var/lib/f/tables/cluster.txt"
+    writable = true
+  }
+  endpoints uplink { source_check = off masquerade = cluster }
+  @tc_egress(uplink)
+  allow
+
+test_packet:
+  builder: tcp()
+
+expected:
+  compiles: false
+  compile_error_pattern: "kind = ident"

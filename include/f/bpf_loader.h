@@ -360,6 +360,13 @@ struct ZoneBundleHandles {
   /// address entry carries, which a delivery compares against the zone
   /// its policy named.
   std::map<std::string, uint32_t> endpoint_zone_ids;
+  /// Masquerade / SNAT to a remote backend: per endpoints zone that
+  /// translates sources, the `fwl_nat_cfg_<object>` map of each of its
+  /// objects. Slot 0 is the zone's address -- the IPv4 address fd
+  /// recorded for the endpoint attached to the zone -- written on
+  /// attach and rebind (f/endpoints.h). Empty for a zone that does not
+  /// translate.
+  std::map<std::string, std::vector<int>> endpoint_nat_cfg;
 };
 
 /// Every interface a loaded bundle is attached to, zone by zone, in

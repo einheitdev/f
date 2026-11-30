@@ -795,6 +795,25 @@ class EndpointsDecl:
   # its declaration names, both bound by the analyzer.
   services: "TableRef | None" = None
   backends: "TableRef | None" = None
+  # Masquerade (`{ masquerade = <table> }`): the zone's @tc_egress
+  # program gives a packet from a local endpoint of another zone, bound
+  # for an address outside that `cidr4` table, the zone's own address
+  # as its source, after every rule and the Services reverse; its
+  # @tc_ingress program translates the replies back before anything
+  # else. The zone's address is the one `fd` recorded for the endpoint
+  # attached to it.
+  masquerade: "TableRef | None" = None
+  # `{ snat_remote = on }`: a Service flow this zone translates to a
+  # backend that is not on this node is given the zone's address as
+  # its source too, and sent on by a FIB lookup, so the reply comes
+  # back through this node (NodePort, `externalTrafficPolicy:
+  # Cluster`). Its reply is translated back and sent on the same way.
+  snat_remote: bool = False
+
+  @property
+  def translates_addresses(self) -> bool:
+    """True when the zone's programs carry the tc NAT (`fwl_nat`)."""
+    return self.masquerade is not None or self.snat_remote
 
   @property
   def polices_delivery(self) -> bool:

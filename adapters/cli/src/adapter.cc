@@ -2125,6 +2125,17 @@ auto RenderShowEndpoints(const Response& resp, Renderer& renderer)
         g.value("src4", uint64_t{0}), g.value("src6", uint64_t{0}),
         g.value("arp", uint64_t{0}), g.value("l2", uint64_t{0}));
   }
+  if (j.contains("zone_addresses") && j["zone_addresses"].is_object()) {
+    // Masquerade: the address each translating zone gives a source.
+    for (const auto& [zone, addr] : j["zone_addresses"].items()) {
+      const std::string a = addr.is_string() ? addr.get<std::string>() : "";
+      Prose(renderer) << (a.empty()
+          ? std::format("zone {} translates sources and has no address: "
+                        "nothing is masqueraded until its endpoint is "
+                        "attached with one\n", zone)
+          : std::format("zone {} masquerades as {}\n", zone, a));
+    }
+  }
   if (rows.empty()) {
     Prose(renderer) << (j.value("zones", json::array()).empty()
                             ? "the running policy declares no endpoints "

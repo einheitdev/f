@@ -1847,7 +1847,7 @@ allow
 
 **The miss rule is ident()'s.** An interface `fd` has no entry for reads identity 0, world: a value, so `pkt.endpoint == 0` is true for it and `in sel` is true exactly when `sel` holds 0. `fd` never writes 0 (an attach with identity 0 is refused), so 0 always means "fd knows nothing about this interface". The read is not gated on any parse flag: every packet on the interface belongs to its endpoint, IP or not.
 
-**What a tc block cannot do.** `redirect to <listed zone>` is refused — the devmap XDP redirects through does not exist at this hook — and so is a redirect to an endpoints zone from an XDP block. `redirect to <endpoints zone>` from `@tc_ingress` is the one redirect a tc block may make: delivery to a local endpoint by lookup (IV-A3, § Forwarding to endpoints below). NAT (`masquerade`, `snat`, `dnat`) is refused: address translation for pods is the service work (ClusterIP, Part IV rank B), and the NAT helpers rewrite through an `xdp_md`. `pkt.endpoint` is refused in an `@xdp` block, which has no endpoint, and inside a shared helper, which may be called from one — the rule `pkt.zone` already follows. A redirect or a NAT action reached through a helper is refused as if written in the block. Everything else is available: every match, tables and `ident()`, counters, `log`, `rate_limit`, `remember`, `flow.ttl`, geoip, and conntrack, which is the bundle's one shared map — so a flow a pod's egress rule admitted is `established` when its reply is delivered to the other pod, as the example above relies on.
+**What a tc block cannot do.** `redirect to <listed zone>` is refused — the devmap XDP redirects through does not exist at this hook — and so is a redirect to an endpoints zone from an XDP block. `redirect to <endpoints zone>` from `@tc_ingress` is the one redirect a tc block may make: delivery to a local endpoint by lookup (IV-A3, § Forwarding to endpoints below). NAT as a rule action (`masquerade`, `snat`, `dnat`) is refused: an endpoints zone translates addresses by its attributes, at a fixed place in its hooks — `services` (§ Services) and `masquerade` / `snat_remote` (§ Masquerade) — never at a place in the rule order. `pkt.endpoint` is refused in an `@xdp` block, which has no endpoint, and inside a shared helper, which may be called from one — the rule `pkt.zone` already follows. A redirect or a NAT action reached through a helper is refused as if written in the block. Everything else is available: every match, tables and `ident()`, counters, `log`, `rate_limit`, `remember`, `flow.ttl`, geoip, and conntrack, which is the bundle's one shared map — so a flow a pod's egress rule admitted is `established` when its reply is delivered to the other pod, as the example above relies on.
 
 ### Semantics
 
@@ -2109,7 +2109,7 @@ Everything else — ICMP, IPv6, a fragment, an ICMP error about a translated flo
 
 ### NodePort
 
-An endpoints zone on the node's uplink, `endpoints uplink { services = services source_check = off }`, with the uplink attached to it (`endpoint attach eth0 1 zone uplink`), translates what arrives from the wire exactly as a pod's zone translates what a pod sends, and its egress program translates the replies back as they leave. Frontends `<node address>:<nodePort>/<proto>` with backends on this node are `externalTrafficPolicy: Local` — the backend sees the client's own address. A backend on another node would need the source translated too, so that the reply returns through this node; that is not done.
+An endpoints zone on the node's uplink, `endpoints uplink { services = services source_check = off }`, with the uplink attached to it (`endpoint attach eth0 1 zone uplink`), translates what arrives from the wire exactly as a pod's zone translates what a pod sends, and its egress program translates the replies back as they leave. Frontends `<node address>:<nodePort>/<proto>` with backends on this node are `externalTrafficPolicy: Local` — the backend sees the client's own address. A backend on another node needs the source translated too, so that the reply returns through this node: that is the zone's `snat_remote` (§ Masquerade), and it makes `externalTrafficPolicy: Cluster`.
 
 ### Stats and the `.pkt` additions
 
@@ -2120,6 +2120,91 @@ An endpoints zone on the node's uplink, `endpoints uplink { services = services 
 `fwl/tests/corpus/33_services`: 52 cases — selection to each of three backends, the declared slot count, UDP, TCP and UDP on one port, affinity, everything left untranslated, no backend, another number's backends, a forgery dropped before translation, rules reading the backend's identity and port, hairpin both ways, remembered and reselected backends, the reply translated back after an established rule, under Tier 2 and an implied block, and 5 sequences (adding a backend moves no flow, removing one moves only its flows, scale to zero and back, a frontend written and deleted at runtime, affinity switched on) — 42 run on BPF as root, all three oracles agreeing, plus 10 refusals. `fwl/tests/unit/test_services.py` holds the stability property over random backend sets and plants 25 defects that each go red in the oracle they are in: no translation, no reverse, rules handed the untranslated packet, forgotten flows, the source port left out of the hash (both oracles); the xlate call removed, the reverse routing removed, affinity ignored, the liveness check skipped, a remembered backend never used or used for another number, no-backend read as "leave it", the hairpin's source or port wrong, the L4 checksum left alone (caught by the oracle's checksum recomputation), and a selection map filled by a modulo instead of rendezvous (BPF).
 
 They cannot prove `fd`'s derivation of the selection map (`tests/test_services.cc`, against the same golden vectors), the real checksum states of a veth, delivery through the stack, or LRU behaviour under pressure. `tests/system/test_services.py` runs the real `fd` with pods on veths: 12/12 under tcx and clsact.
+
+
+## Masquerade — a node's uplink translates sources
+
+A pod's address is the cluster's: nothing beyond the nodes routes it back. So what a pod sends out of the cluster must leave with its node's address, and the reply must be given the pod back on its way in. The same holds for a Service flow a node sends on to a backend on another node — a NodePort with `externalTrafficPolicy: Cluster` — whose reply would otherwise go from the backend straight to the client, which never spoke to it. Both are source NAT at the node's uplink, and both are attributes of the endpoints zone the uplink is attached to.
+
+### Construct
+
+```fwl
+table cluster {                   # every range inside the cluster
+  kind = cidr4
+  max = 4096
+  source = "/var/lib/f/tables/cluster.txt"
+  writable = true
+}
+
+table services {
+  kind = service
+  max = 4096
+  backends = svc_backends
+  source = "/var/lib/f/tables/services.txt"
+  writable = true
+}
+
+table svc_backends {
+  kind = backend
+  max = 65536
+  source = "/var/lib/f/tables/svc_backends.txt"
+  writable = true
+}
+
+endpoints uplink { services = services source_check = off masquerade = cluster snat_remote = on }
+
+@tc_ingress(uplink)               # replies translated back BEFORE these
+allow                             # rules; a remote backend's flow sent
+                                  # on after them
+@tc_egress(uplink)                # masqueraded AFTER these rules
+allow
+```
+
+- `masquerade = <table>` names a `kind = cidr4` set (no `value`, not written by rules): the addresses inside the cluster, which are never masqueraded — f-agent writes every node's podCIDR and InternalIP into it, and the operator's `cluster-cidrs`.
+- `snat_remote = on` (default `off`) needs `services`: it is about the flows the zone's own Services translation sends elsewhere.
+- Either gives the zone both hooks (an empty `allow` block where the policy writes none): the translation is in one and its reverse in the other.
+
+The zone's address — the source both translate to — is not in the policy. It is the IPv4 address `fd` recorded for the endpoint attached to the zone, `endpoint attach <uplink> 1 zone uplink ip <node address> mac <its MAC>`, which `fd` writes into slot 0 of each of the zone's objects' `fwl_nat_cfg_<object>` (the manifest names them under `endpoints.nat`) on the attach and before a reload's programs go on. A zone with no address translates nothing and counts `no_address`.
+
+### Semantics
+
+At the zone's **`@tc_egress`**, after the rules and after the Services reverse (so a Service reply already carries its frontend), a packet is masqueraded when all of these hold:
+
+1. it is untagged IPv4 with no options and not a fragment, and TCP, UDP, or an ICMP echo request;
+2. its source is an address `fd` recorded for a local endpoint of **another** zone (`fwl_ep_addr4`) — a pod on this node, never the node itself, never a forwarded stranger;
+3. its destination is outside the `masquerade` table.
+
+It then gets the zone's address as its source, and TCP and UDP a port from **61440–65535**, chosen from the flow by the XDP NAT's hash and probe (8 tries; § NAT). The original port is never kept: those ports are above Linux's default ephemeral range (32768–60999), so a masqueraded flow never takes a tuple the node's own sockets use — the replies of both arrive addressed to the node. An echo request has no port; its mapping is keyed on ports 0, and a second pod pinging the same address at once is refused. A refused mapping (every probe taken, the table full) drops the packet, counted in `fwl_nat_stats`.
+
+NetworkPolicy is not involved here: the pod's own veth judged the packet — its egress policy on `pkt.endpoint`, the destination's ingress by address — before the stack routed it to the uplink. By the time the masquerade rewrites the source every check that reads it has run.
+
+At the zone's **`@tc_ingress`**, before the Services translation and before any rule, a packet whose 5-tuple is a recorded reply (`fwl_nat`) is given its original destination back — for ICMP, an echo reply only; an error carries somebody else's datagram, and its own ports-0 key would read as an echo's. The rules then read the reply as the pod will receive it, and the stack routes it to the pod.
+
+With **`snat_remote = on`**, at the zone's `@tc_ingress`:
+
+- a packet the Services translation gives a backend with no `fwl_ep_addr4` entry — not a pod on this node, not the node's own address — is marked; once the rules pass it, it is given the zone's address as its source (port and mapping as above) and **sent on by the FIB**: `bpf_fib_lookup` on the translated packet, TTL one less (RFC 1141), the next hop's MACs and `bpf_redirect` to the egress of the route's interface, or `bpf_redirect_neigh` when the kernel has no neighbour entry yet. The stack cannot do it: it drops a packet arriving with the node's own address as its source. A packet to a local backend is not marked, and keeps the client's address;
+- the reply of such a flow, translated back, has a destination that is no local endpoint — the client — and is sent back out the same way, past the rules. Its egress hook gives it its frontend (the Services reverse) and leaves it alone (its source is the node's own endpoint);
+- with no route (forwarding off, no entry, a TTL that would expire) the packet is the stack's, counted `no_route`.
+
+Every translated flow is tracked in conntrack under its translated 5-tuple, which is the anchor `fd`'s NAT collector asks before it frees a mapping (§ NAT, "Mapping lifetime"): the tc NAT shares the XDP NAT's `fwl_nat`, its key and value, its tally and its collector.
+
+Rewrites use the skb checksum helpers, as the Services translation does: a packet on a veth is usually `CHECKSUM_PARTIAL`, whose L4 checksum holds only the pseudo-header sum.
+
+### Not translated
+
+IPv6; an IP fragment, the first one included (a UDP datagram larger than the path's MTU, either way, is lost: there is no fragment tracking at this hook); ICMP errors about a masqueraded flow (no RFC 5508 translation at this hook yet: a path-MTU error reaches the node, not the pod); an echo request colliding with another pod's to the same address.
+
+### Stats and the `.pkt` additions
+
+`fwl_masq_stats` (per-CPU, packets): `masqueraded`, `forwarded` (a Service flow sent on to a remote backend), `reply_forwarded`, `no_route`, `no_address`. A `.pkt` for a translating zone's block takes `endpoints:` as the address maps the program asks (in `hook: tc_egress` as well as `tc_ingress`), the zone's address as `state.nat.masq_ip` and reply mappings as `state.nat.mappings`, and asserts `expected.masq_stats` (the complete set of slots moved) and `expected.nat_mappings` (the complete contents of `fwl_nat` afterwards, in `state.nat.mappings` form).
+
+### What the oracles prove, and what they do not
+
+`fwl/tests/corpus/34_masquerade`: 45 cases — masquerade of TCP, UDP and an echo request, everything left alone (the cluster's ranges, the node's own traffic, a stranger's, another ICMP type, IPv6, no endpoints, no address), port probing and refusal, the rules' place on both sides, Tier 2 and an implied block, a Service reply given its frontend and not masqueraded, replies translated back, an ICMP error not read as an echo, NodePort to a remote backend translated both ways (TCP, UDP, established), to a local backend and to the node's own address left with the client, a remote backend's reply sent back, and a sequence of two pods on one port — 39 run on BPF as root with all three oracles agreeing, plus 6 refusals. The oracles' world has no route, so every send is `no_route`; the BPF oracle runs such an object in a network namespace of its own, so the answer is not the test machine's routing table.
+
+`fwl/tests/unit/test_masquerade.py` plants 21 defects, each red in the oracle it is in (no masquerade, no reverse, no send, the port kept, the cluster ignored, the node masqueraded, the zone check, the table check, the source check, every ICMP type, an ICMP error read as an echo, the reply left to the stack, a refused claim translated anyway, a flow's own port not recognised, the L4 checksum left alone, the remote mark gone, the address maps left empty); runs the NAT round trip both ways through the BPF maps themselves (what the egress object left in `fwl_nat`, byte for byte, translating the reply in the ingress object; a NodePort flow and its backend's reply), checking the conntrack anchor; and sends a translated packet through a real FIB in a namespace — a route with a known neighbour (`TC_ACT_REDIRECT`, the hop's MACs, TTL 63, valid checksums) and one without (`bpf_redirect_neigh`).
+
+They cannot prove that a redirect leaves the interface, that the egress hook then gives a remote backend's reply its frontend, or `fd`'s writes. `tests/system/test_masquerade.py` runs the real `fd` on a node namespace with a second node and an "internet" behind a router: 11/11 under tcx and clsact.
 
 ## Compilation
 

@@ -120,13 +120,9 @@ class Agent:
              for r in records.values() if r.get("namespace")}
     t0 = time.monotonic()
     me = cluster.nodes.get(self.args.node_name)
-    if (getattr(self.rec.config, "nodeports", False) and me is not None
+    if (translate.has_uplink(self.rec.config) and me is not None
         and not self.rec.uplink):
-      try:
-        self.rec.uplink = node.uplink_of(me.internal_ips)
-        LOG.info("nodeports: the uplink is %s", self.rec.uplink)
-      except Exception as exc:  # noqa: BLE001 - logged, retried next pass
-        LOG.warning("nodeports: cannot find the uplink: %s", exc)
+      self.find_uplink(me)
     plan = translate.translate(cluster, self.allocator, self.rec.config,
                                extra, numbers=self.numbers)
     self.allocator.save()
@@ -156,6 +152,30 @@ class Agent:
       if node.write_conflist(self.args.cni_conf_dir, doc):
         LOG.info("cni: wrote %s for podCIDR %s", os.path.join(
           self.args.cni_conf_dir, node.CONFLIST), me.pod_cidr)
+
+  def find_uplink(self, me):
+    """The interface holding this node's InternalIP, its address and its
+    MAC: the uplink zone's endpoint (NodePorts, masquerade)."""
+    try:
+      ifname, addr = node.uplink_and_address_of(me.internal_ips)
+    except Exception as exc:  # noqa: BLE001 - logged, retried next pass
+      LOG.warning("uplink: cannot find it: %s", exc)
+      return
+    if ifname is None:
+      LOG.warning("uplink: no interface holds %s", ", ".join(
+        me.internal_ips))
+      return
+    self.rec.uplink = ifname
+    self.rec.uplink_addr = addr
+    self.rec.uplink_mac = node.mac_of(ifname)
+    LOG.info("uplink: %s, address %s", ifname, addr)
+    ports = node.ephemeral_ports()
+    if ports and ports[1] >= node.MASQ_PORT_FIRST:
+      LOG.warning("uplink: this node's ephemeral ports (%d-%d) reach into "
+                  "the masquerade's (%d-65535); a node socket and a "
+                  "masqueraded flow to the same server can collide. Set "
+                  "net.ipv4.ip_local_port_range below %d", ports[0],
+                  ports[1], node.MASQ_PORT_FIRST, node.MASQ_PORT_FIRST)
 
   def run(self):
     """Until stopped."""
@@ -218,8 +238,16 @@ def build_parser():
                  help="deliver pod -> pod in the datapath (IV-A3)")
   p.add_argument("--nodeports", action="store_true",
                  default=env("F_NODEPORTS", "") == "1",
-                 help="serve NodePorts on this node's uplink, to this "
-                      "node's backends (docs/kubernetes.md)")
+                 help="serve NodePorts on this node's uplink "
+                      "(docs/kubernetes.md)")
+  p.add_argument("--no-masquerade", dest="masquerade", action="store_false",
+                 default=env("F_MASQUERADE", "1") != "0",
+                 help="do not masquerade pods' traffic out of the cluster "
+                      "(a network that routes the pod CIDRs)")
+  p.add_argument("--cluster-cidrs", default=env("F_CLUSTER_CIDRS", ""),
+                 help="comma-separated ranges inside the cluster beyond "
+                      "the nodes' podCIDRs and addresses, never "
+                      "masqueraded (the service CIDR, a routed network)")
   p.add_argument("--no-routes", dest="routes", action="store_false",
                  help="do not route other nodes' podCIDRs")
   p.add_argument("--api-host", default=env("F_API_HOST"))
@@ -247,13 +275,17 @@ def main(argv=None):
   if not args.node_name:
     LOG.error("--node-name (or NODE_NAME) is required")
     return 2
-  config = translate.Config(node_name=args.node_name,
-                            table_dir=args.table_dir, zone=args.zone,
-                            deliver=args.deliver, nodeports=args.nodeports)
-  LOG.info("node %s, zone %s, delivery %s, NodePorts %s, API %s",
-           config.node_name, config.zone,
+  config = translate.Config(
+    node_name=args.node_name, table_dir=args.table_dir, zone=args.zone,
+    deliver=args.deliver, nodeports=args.nodeports,
+    masquerade=args.masquerade,
+    cluster_cidrs=tuple(c.strip() for c in args.cluster_cidrs.split(",")
+                        if c.strip()))
+  LOG.info("node %s, zone %s, delivery %s, NodePorts %s, masquerade %s, "
+           "API %s", config.node_name, config.zone,
            "on" if config.deliver else "off",
            "on" if config.nodeports else "off",
+           "on" if config.masquerade else "off",
            f"{args.api_host}:{args.api_port or 443}" if args.api_host
            else "the kubernetes Service")
   if args.pre_stop:

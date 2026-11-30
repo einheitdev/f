@@ -226,6 +226,14 @@ class TestOmission:
         "@tc_ingress(pods)\n"
         "allow\n"
       )),
+      # The masquerade's tally exists only in a tc object of a zone
+      # that translates sources.
+      emitter.emit(_analyze(
+        'table c {\n  kind = cidr4\n  max = 8\n  source = "c.txt"\n}\n'
+        "endpoints up { source_check = off masquerade = c }\n"
+        "@tc_egress(up)\n"
+        "allow\n"
+      )),
     ]
     matched: set[str] = set()
     for src in sources:
