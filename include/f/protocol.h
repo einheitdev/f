@@ -146,6 +146,16 @@ enum class Cmd : uint8_t {
   /// Every attached endpoint, each hook asked of the kernel. Empty
   /// payload.
   kEndpointList = 27,
+
+  /// Load a bundle that is already compiled: `{"version": "<dir>"}`,
+  /// a directory directly under the compiled directory. Staged, applied
+  /// and made `current` exactly as a reload's own bundle is, and old
+  /// bundles pruned after. No compile: the compiler runs elsewhere --
+  /// the CNI agent, in a container that has clang where `fd`'s does
+  /// not (RELEASE_GAP_MAP I-B3) -- and `fd` only loads what it wrote.
+  /// Refused while a confirmed reload is waiting, whose way back must
+  /// not move under it.
+  kLoadBundle = 28,
 };
 
 }  // namespace f

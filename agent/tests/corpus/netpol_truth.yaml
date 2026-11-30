@@ -1,0 +1,338 @@
+# NetworkPolicy truth tables, IV-A6.
+#
+# The cluster is the upstream e2e / cyclonus model: namespaces x, y, z,
+# pods a, b, c in each, every pod serving 80 and 81 on TCP and UDP under
+# the names serve-<port>-<proto>. Pods are spread over two nodes so half
+# of every matrix crosses a node. `ext` is an address outside the
+# cluster; node:n1 and node:n2 are the nodes' own addresses.
+#
+# `expect` gives, per probe, an ordered list of [verdict, "src -> dst"]
+# rules; the LAST rule that matches a pair decides it. A side is `*`,
+# `x/*`, `*/a`, `x/a`, `ext`, `node:n1`, or `host` -- the node a
+# destination pod runs on, which may always reach its own pods
+# (docs/kubernetes.md). The reference evaluator must reproduce every
+# expectation (test_oracle.py) before the datapath is compared against
+# it on every pair and every probe.
+
+cluster:
+  nodes:
+    n1: {ips: [172.18.0.2], podCIDR: 10.244.1.0/24}
+    n2: {ips: [172.18.0.3], podCIDR: 10.244.2.0/24}
+  namespaces:
+    x: {ns: x}
+    y: {ns: y}
+    z: {ns: z}
+  pods:
+    x/a: {node: n1, ip: 10.244.1.10, labels: {pod: a}}
+    x/b: {node: n2, ip: 10.244.2.10, labels: {pod: b}}
+    x/c: {node: n1, ip: 10.244.1.11, labels: {pod: c}}
+    y/a: {node: n2, ip: 10.244.2.11, labels: {pod: a}}
+    y/b: {node: n1, ip: 10.244.1.12, labels: {pod: b}}
+    y/c: {node: n2, ip: 10.244.2.12, labels: {pod: c}}
+    z/a: {node: n1, ip: 10.244.1.13, labels: {pod: a}}
+    z/b: {node: n2, ip: 10.244.2.13, labels: {pod: b}}
+    z/c: {node: n1, ip: 10.244.1.14, labels: {pod: c}}
+  ports:
+    - {name: serve-80-tcp, protocol: TCP, port: 80}
+    - {name: serve-81-tcp, protocol: TCP, port: 81}
+    - {name: serve-80-udp, protocol: UDP, port: 80}
+    - {name: serve-81-udp, protocol: UDP, port: 81}
+  others:
+    ext: 192.0.2.10
+  # ClusterIP -> the backend kube-proxy picks. Every pod is probed
+  # through each, as well as directly.
+  services:
+    10.96.0.10: z/a
+    10.96.0.11: y/b
+
+cases:
+  - name: no policy allows everything
+    policies: []
+    expect:
+      TCP/80: [[allow, "* -> *"]]
+      UDP/81: [[allow, "* -> *"]]
+
+  - name: deny all ingress in x
+    policies:
+      - metadata: {namespace: x, name: deny-all}
+        spec: {podSelector: {}, policyTypes: [Ingress]}
+    expect:
+      TCP/80: [[allow, "* -> *"], [deny, "* -> x/*"], [allow, "host -> *"]]
+      UDP/80: [[allow, "* -> *"], [deny, "* -> x/*"], [allow, "host -> *"]]
+
+  - name: ingress in x only from x
+    policies:
+      - metadata: {namespace: x, name: same-ns}
+        spec:
+          podSelector: {}
+          ingress: [{from: [{podSelector: {}}]}]
+    expect:
+      TCP/80: [[allow, "* -> *"], [deny, "* -> x/*"], [allow, "x/* -> x/*"],
+               [allow, "host -> *"]]
+
+  - name: x/a on tcp/80 only from namespace y
+    policies:
+      - metadata: {namespace: x, name: from-y}
+        spec:
+          podSelector: {matchLabels: {pod: a}}
+          ingress:
+            - from: [{namespaceSelector: {matchLabels: {ns: y}}}]
+              ports: [{protocol: TCP, port: 80}]
+    expect:
+      TCP/80: [[allow, "* -> *"], [deny, "* -> x/a"], [allow, "y/* -> x/a"],
+               [allow, "host -> *"]]
+      TCP/81: [[allow, "* -> *"], [deny, "* -> x/a"], [allow, "host -> *"]]
+      UDP/80: [[allow, "* -> *"], [deny, "* -> x/a"], [allow, "host -> *"]]
+
+  - name: a namespace and a pod selector in one peer are AND
+    policies:
+      - metadata: {namespace: x, name: and}
+        spec:
+          podSelector: {matchLabels: {pod: a}}
+          ingress:
+            - from:
+                - namespaceSelector: {matchLabels: {ns: y}}
+                  podSelector: {matchLabels: {pod: b}}
+    expect:
+      TCP/80: [[allow, "* -> *"], [deny, "* -> x/a"], [allow, "y/b -> x/a"],
+               [allow, "host -> *"]]
+
+  - name: two peers are OR
+    policies:
+      - metadata: {namespace: x, name: or}
+        spec:
+          podSelector: {matchLabels: {pod: a}}
+          ingress:
+            - from:
+                - namespaceSelector: {matchLabels: {ns: y}}
+                - podSelector: {matchLabels: {pod: b}}
+    expect:
+      TCP/80: [[allow, "* -> *"], [deny, "* -> x/a"], [allow, "y/* -> x/a"],
+               [allow, "x/b -> x/a"], [allow, "host -> *"]]
+
+  - name: deny all egress in x
+    policies:
+      - metadata: {namespace: x, name: no-egress}
+        spec: {podSelector: {}, policyTypes: [Egress]}
+    expect:
+      TCP/80: [[allow, "* -> *"], [deny, "x/* -> *"]]
+      UDP/81: [[allow, "* -> *"], [deny, "x/* -> *"]]
+
+  - name: x egress only to y on tcp/80
+    policies:
+      - metadata: {namespace: x, name: egress-y}
+        spec:
+          podSelector: {}
+          policyTypes: [Egress]
+          egress:
+            - to: [{namespaceSelector: {matchLabels: {ns: y}}}]
+              ports: [{protocol: TCP, port: 80}]
+    expect:
+      TCP/80: [[allow, "* -> *"], [deny, "x/* -> *"], [allow, "x/* -> y/*"]]
+      TCP/81: [[allow, "* -> *"], [deny, "x/* -> *"]]
+
+  - name: ipBlock with an except, ingress
+    policies:
+      - metadata: {namespace: x, name: block}
+        spec:
+          podSelector: {matchLabels: {pod: a}}
+          ingress:
+            - from:
+                - ipBlock: {cidr: 10.244.0.0/16, except: [10.244.2.0/24]}
+    expect:
+      TCP/80: [[allow, "* -> *"], [deny, "* -> x/a"],
+               [allow, "x/c -> x/a"], [allow, "y/b -> x/a"],
+               [allow, "z/a -> x/a"], [allow, "z/c -> x/a"],
+               [allow, "host -> *"]]
+
+  - name: egress to one pod by its /32
+    policies:
+      - metadata: {namespace: x, name: to-ya}
+        spec:
+          podSelector: {matchLabels: {pod: b}}
+          policyTypes: [Egress]
+          egress: [{to: [{ipBlock: {cidr: 10.244.2.11/32}}]}]
+    expect:
+      TCP/80: [[allow, "* -> *"], [deny, "x/b -> *"], [allow, "x/b -> y/a"]]
+
+  - name: egress to the world but not the cluster
+    policies:
+      - metadata: {namespace: y, name: world-only}
+        spec:
+          podSelector: {}
+          policyTypes: [Egress]
+          egress:
+            - to: [{ipBlock: {cidr: 0.0.0.0/0, except: [10.244.0.0/16]}}]
+    expect:
+      TCP/80: [[allow, "* -> *"], [deny, "y/* -> *"], [allow, "y/* -> ext"],
+               [allow, "y/* -> node:*"]]
+
+  - name: a named port, ingress
+    policies:
+      - metadata: {namespace: x, name: named}
+        spec:
+          podSelector: {matchLabels: {pod: a}}
+          ingress: [{ports: [{port: serve-81-tcp}]}]
+    expect:
+      TCP/80: [[allow, "* -> *"], [deny, "* -> x/a"], [allow, "host -> *"]]
+      TCP/81: [[allow, "* -> *"]]
+
+  - name: a named port resolving differently per pod
+    pods:
+      z/a: {ports: [{name: web, protocol: TCP, port: 80}]}
+      z/b: {ports: [{name: web, protocol: TCP, port: 81}]}
+    policies:
+      - metadata: {namespace: z, name: web}
+        spec:
+          podSelector: {}
+          ingress: [{ports: [{protocol: TCP, port: web}]}]
+    expect:
+      TCP/80: [[allow, "* -> *"], [deny, "* -> z/*"], [allow, "* -> z/a"],
+               [allow, "host -> *"]]
+      TCP/81: [[allow, "* -> *"], [deny, "* -> z/*"], [allow, "* -> z/b"],
+               [allow, "host -> *"]]
+
+  - name: a named port, egress, resolved on the destination
+    policies:
+      - metadata: {namespace: x, name: to-z-udp}
+        spec:
+          podSelector: {}
+          policyTypes: [Egress]
+          egress:
+            - to: [{namespaceSelector: {matchLabels: {ns: z}}}]
+              ports: [{protocol: UDP, port: serve-80-udp}]
+    expect:
+      UDP/80: [[allow, "* -> *"], [deny, "x/* -> *"], [allow, "x/* -> z/*"]]
+      UDP/81: [[allow, "* -> *"], [deny, "x/* -> *"]]
+      TCP/80: [[allow, "* -> *"], [deny, "x/* -> *"]]
+
+  - name: a port range, from outside only
+    policies:
+      - metadata: {namespace: y, name: range}
+        spec:
+          podSelector: {}
+          ingress:
+            - from: [{ipBlock: {cidr: 192.0.2.0/24}}]
+              ports: [{protocol: TCP, port: 80, endPort: 81}]
+    expect:
+      TCP/80: [[allow, "* -> *"], [deny, "* -> y/*"], [allow, "ext -> y/*"],
+               [allow, "host -> *"]]
+      TCP/81: [[allow, "* -> *"], [deny, "* -> y/*"], [allow, "ext -> y/*"],
+               [allow, "host -> *"]]
+      UDP/80: [[allow, "* -> *"], [deny, "* -> y/*"], [allow, "host -> *"]]
+
+  - name: two policies on one pod are a union
+    policies:
+      - metadata: {namespace: x, name: from-y}
+        spec:
+          podSelector: {matchLabels: {pod: a}}
+          ingress: [{from: [{namespaceSelector: {matchLabels: {ns: y}}}]}]
+      - metadata: {namespace: x, name: from-z}
+        spec:
+          podSelector: {matchLabels: {pod: a}}
+          ingress: [{from: [{namespaceSelector: {matchLabels: {ns: z}}}]}]
+    expect:
+      TCP/80: [[allow, "* -> *"], [deny, "* -> x/a"], [allow, "y/* -> x/a"],
+               [allow, "z/* -> x/a"], [allow, "host -> *"]]
+
+  - name: policyTypes Egress ignores ingress rules
+    policies:
+      - metadata: {namespace: x, name: egress-only}
+        spec:
+          podSelector: {matchLabels: {pod: a}}
+          policyTypes: [Egress]
+          ingress: [{from: [{podSelector: {matchLabels: {pod: b}}}]}]
+    expect:
+      TCP/80: [[allow, "* -> *"], [deny, "x/a -> *"]]
+
+  - name: matchExpressions In, from any namespace
+    policies:
+      - metadata: {namespace: x, name: exprs}
+        spec:
+          podSelector: {}
+          ingress:
+            - from:
+                - namespaceSelector: {}
+                  podSelector:
+                    matchExpressions:
+                      - {key: pod, operator: In, values: [a, b]}
+    expect:
+      TCP/80: [[allow, "* -> *"], [deny, "* -> x/*"], [allow, "*/a -> x/*"],
+               [allow, "*/b -> x/*"], [allow, "host -> *"]]
+
+  - name: matchExpressions NotIn and DoesNotExist
+    policies:
+      - metadata: {namespace: x, name: notin}
+        spec:
+          podSelector:
+            matchExpressions: [{key: pod, operator: NotIn, values: [a]}]
+          ingress:
+            - from:
+                - namespaceSelector:
+                    matchExpressions: [{key: ns, operator: Exists}]
+                  podSelector:
+                    matchExpressions: [{key: tier, operator: DoesNotExist}]
+                    matchLabels: {pod: c}
+    expect:
+      TCP/80: [[allow, "* -> *"], [deny, "* -> x/b"], [deny, "* -> x/c"],
+               [allow, "*/c -> x/b"], [allow, "*/c -> x/c"],
+               [allow, "host -> *"]]
+
+  - name: both ends' policies must agree
+    policies:
+      - metadata: {namespace: x, name: a-out}
+        spec:
+          podSelector: {matchLabels: {pod: a}}
+          policyTypes: [Egress]
+          egress:
+            - to:
+                - namespaceSelector: {matchLabels: {ns: y}}
+                  podSelector: {matchLabels: {pod: b}}
+              ports: [{protocol: TCP, port: 80}]
+      - metadata: {namespace: y, name: b-in}
+        spec:
+          podSelector: {matchLabels: {pod: b}}
+          ingress:
+            - from:
+                - namespaceSelector: {matchLabels: {ns: x}}
+                  podSelector: {matchLabels: {pod: a}}
+              ports: [{protocol: TCP, port: 80}]
+    expect:
+      TCP/80: [[allow, "* -> *"], [deny, "x/a -> *"], [deny, "* -> y/b"],
+               [allow, "x/a -> y/b"], [allow, "host -> *"]]
+      TCP/81: [[allow, "* -> *"], [deny, "x/a -> *"], [deny, "* -> y/b"],
+               [allow, "host -> *"]]
+
+  - name: an egress allowed that the destination refuses, same node
+    # x/c and y/b share n1: the flow x/c's hook would admit must not
+    # read established at y/b's hook.
+    policies:
+      - metadata: {namespace: y, name: b-closed}
+        spec: {podSelector: {matchLabels: {pod: b}}, policyTypes: [Ingress]}
+    expect:
+      TCP/80: [[allow, "* -> *"], [deny, "* -> y/b"], [allow, "host -> *"]]
+
+  - name: a protocol-only port
+    policies:
+      - metadata: {namespace: x, name: udp-only}
+        spec:
+          podSelector: {matchLabels: {pod: a}}
+          ingress: [{ports: [{protocol: UDP}]}]
+    expect:
+      UDP/80: [[allow, "* -> *"]]
+      UDP/81: [[allow, "* -> *"]]
+      TCP/80: [[allow, "* -> *"], [deny, "* -> x/a"], [allow, "host -> *"]]
+
+  - name: an empty rule allows everything to the pods it selects
+    policies:
+      - metadata: {namespace: x, name: deny}
+        spec: {podSelector: {}, policyTypes: [Ingress, Egress]}
+      - metadata: {namespace: x, name: open-a}
+        spec:
+          podSelector: {matchLabels: {pod: a}}
+          policyTypes: [Ingress, Egress]
+          ingress: [{}]
+          egress: [{}]
+    expect:
+      TCP/80: [[allow, "* -> *"], [deny, "* -> x/b"], [deny, "* -> x/c"],
+               [deny, "x/b -> *"], [deny, "x/c -> *"], [allow, "host -> *"]]

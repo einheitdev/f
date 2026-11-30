@@ -1,0 +1,363 @@
+/// @file test_cni_plugin.cc
+/// @brief f-cni's verbs against a fake kernel and a fake `fd`: what ADD
+/// asks of each and in which order, that a failed ADD leaves nothing
+/// behind, that DEL is idempotent, CHECK, STATUS and GC.
+
+#include <gtest/gtest.h>
+
+#include <unistd.h>
+
+#include <filesystem>
+#include <fstream>
+#include <list>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include "f/cni/plugin.h"
+
+namespace f::cni {
+namespace {
+
+namespace fs = std::filesystem;
+using json = nlohmann::json;
+
+/// Links and pods as a map; every call recorded.
+class FakeDataplane : public Dataplane {
+ public:
+  std::set<std::string> netns{"/run/netns/pod"};
+  std::set<std::string> links;
+  std::map<std::string, PodView> pods;
+  std::vector<std::string> calls;
+  std::string fail_at;
+
+  auto NetnsExists(const std::string& n) -> bool override {
+    return netns.contains(n);
+  }
+  auto LinkExists(const std::string& l) -> bool override {
+    return links.contains(l);
+  }
+  auto CreateVeth(const VethSpec& s)
+      -> std::expected<MacText, std::string> override {
+    calls.push_back("veth " + s.host_ifname + " " + s.pod_ifname);
+    if (fail_at == "veth") return std::unexpected("veth failed");
+    links.insert(s.host_ifname);
+    pods[s.netns + "/" + s.pod_ifname] = PodView{false, 0, 0};
+    return MacText("02:00:00:00:00:01");
+  }
+  auto ConfigurePod(const std::string& n, const std::string& i,
+                    const PodAddressing& a)
+      -> std::expected<MacText, std::string> override {
+    calls.push_back("pod " + FormatIpv4(a.address) + " via " +
+                    FormatIpv4(a.gateway) + " lladdr " + a.host_mac);
+    if (fail_at == "pod") return std::unexpected("pod failed");
+    pods[n + "/" + i] = PodView{true, a.address, a.gateway};
+    return MacText("02:00:00:00:00:02");
+  }
+  auto AddHostRoute(const std::string& h, Ipv4 a)
+      -> std::expected<void, std::string> override {
+    calls.push_back("route " + FormatIpv4(a) + " dev " + h);
+    if (fail_at == "route") return std::unexpected("route failed");
+    return {};
+  }
+  auto DeleteLink(const std::string& l)
+      -> std::expected<bool, std::string> override {
+    calls.push_back("del " + l);
+    return links.erase(l) > 0;
+  }
+  auto InspectPod(const std::string& n, const std::string& i)
+      -> std::expected<PodView, std::string> override {
+    auto it = pods.find(n + "/" + i);
+    if (it == pods.end()) return std::unexpected("no such interface");
+    return it->second;
+  }
+};
+
+/// fd as the plugin sees it: attach / detach / list, or not there.
+struct FakeFd {
+  bool up = true;
+  bool refuse = false;
+  bool have_zone = true;
+  std::map<std::string, json> endpoints;
+  std::vector<std::string> ops;
+
+  auto Call() -> FdCall {
+    return [this](const std::string&, uint8_t op,
+                  const std::string& payload) -> FdReply {
+      if (!up) return FdReply{false, json(), "connect: refused"};
+      const auto j = json::parse(payload.empty() ? "{}" : payload);
+      switch (op) {
+        case kOpEndpointAttach:
+          ops.push_back("attach " + j["ifname"].get<std::string>() + " " +
+                        std::to_string(j["ident"].get<uint32_t>()));
+          if (refuse) return FdReply{true, json{{"error", "no"}}, ""};
+          endpoints[j["ifname"]] = json{{"endpoint", j["ifname"]},
+                                        {"present", true},
+                                        {"ident", j["ident"]},
+                                        {"addrs", j["addrs"]}};
+          return FdReply{true, json{{"ok", true}}, ""};
+        case kOpEndpointDetach:
+          ops.push_back("detach " + j["ifname"].get<std::string>());
+          endpoints.erase(j["ifname"].get<std::string>());
+          return FdReply{true, json{{"ok", true}}, ""};
+        case kOpEndpointList: {
+          json rows = json::array();
+          for (const auto& [_, r] : endpoints) rows.push_back(r);
+          return FdReply{
+              true,
+              json{{"endpoints", rows},
+                   {"zones", have_zone ? json::array({"pods"})
+                                       : json::array()}},
+              ""};
+        }
+        default:
+          return FdReply{true, json{{"error", "unknown command"}}, ""};
+      }
+    };
+  }
+};
+
+class PluginTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    root_ = fs::temp_directory_path() /
+            ("f_cni_plugin_" + std::to_string(::getpid()) + "_" +
+             ::testing::UnitTest::GetInstance()->current_test_info()->name());
+    fs::remove_all(root_);
+  }
+  void TearDown() override { fs::remove_all(root_); }
+
+  auto Conf(std::string version = "1.0.0", std::string subnet = "10.244.1.0/24")
+      -> json {
+    return json{
+        {"cniVersion", version},
+        {"name", "f"},
+        {"type", "f-cni"},
+        {"recordDir", (root_ / "records").string()},
+        {"ipam",
+         {{"type", "host-local"},
+          {"dataDir", (root_ / "ipam").string()},
+          {"ranges",
+           json::array({json::array({json{{"subnet", subnet}}})})}}}};
+  }
+
+  auto Env(std::string cmd, std::string id = "c1") -> Getenv {
+    std::map<std::string, std::string> v{
+        {"CNI_COMMAND", cmd},
+        {"CNI_CONTAINERID", id},
+        {"CNI_NETNS", "/run/netns/pod"},
+        {"CNI_IFNAME", "eth0"},
+        {"CNI_PATH", "/opt/cni/bin"},
+        {"CNI_ARGS", "K8S_POD_NAMESPACE=default;K8S_POD_NAME=web-0"}};
+    envs_.push_back(std::move(v));
+    const auto* vars = &envs_.back();
+    return [vars](const char* n) -> const char* {
+      auto it = vars->find(n);
+      return it == vars->end() ? nullptr : it->second.c_str();
+    };
+  }
+
+  auto Run(const std::string& cmd, const json& conf, std::string id = "c1")
+      -> Outcome {
+    Plugin p(dp_, fd_.Call());
+    return p.Run(Env(cmd, id), conf.dump());
+  }
+
+  fs::path root_;
+  FakeDataplane dp_;
+  FakeFd fd_;
+  std::list<std::map<std::string, std::string>> envs_;
+};
+
+TEST_F(PluginTest, VersionAnswersWithoutAnyConfiguration) {
+  Plugin p(dp_, fd_.Call());
+  auto out = p.Run(
+      [](const char* n) -> const char* {
+        return std::string(n) == "CNI_COMMAND" ? "VERSION" : nullptr;
+      },
+      R"({"cniVersion":"1.0.0"})");
+  EXPECT_EQ(out.exit_code, 0);
+  const auto j = json::parse(out.stdout_text);
+  EXPECT_EQ(j["cniVersion"], "1.1.0");
+  EXPECT_EQ(j["supportedVersions"].size(), 5u);
+}
+
+TEST_F(PluginTest, AddPlumbsThenAttachesThenRecords) {
+  auto out = Run("ADD", Conf());
+  ASSERT_EQ(out.exit_code, 0) << out.stdout_text;
+  const auto r = json::parse(out.stdout_text);
+  EXPECT_EQ(r["cniVersion"], "1.0.0");
+  EXPECT_EQ(r["ips"][0]["address"], "10.244.1.1/32");
+  EXPECT_EQ(r["ips"][0]["gateway"], "169.254.1.1");
+  EXPECT_EQ(r["interfaces"][1]["mac"], "02:00:00:00:00:02");
+  const auto host = HostVethName("c1", "eth0");
+  ASSERT_EQ(dp_.calls.size(), 3u);
+  EXPECT_EQ(dp_.calls[0], "veth " + host + " eth0");
+  EXPECT_EQ(dp_.calls[1],
+            "pod 10.244.1.1 via 169.254.1.1 lladdr 02:00:00:00:00:01");
+  EXPECT_EQ(dp_.calls[2], "route 10.244.1.1 dev " + host);
+  // Attached under the provisional identity, with the pod's address
+  // and MAC so the datapath can deliver to it.
+  ASSERT_EQ(fd_.ops.size(), 1u);
+  EXPECT_EQ(fd_.ops[0], "attach " + host + " 3");
+  EXPECT_EQ(fd_.endpoints[host]["addrs"][0], "10.244.1.1");
+  // The record the agent relabels from.
+  std::ifstream rec(root_ / "records" / (host + ".json"));
+  ASSERT_TRUE(rec.good());
+  const auto record = json::parse(rec);
+  EXPECT_EQ(record["pod"], "web-0");
+  EXPECT_EQ(record["namespace"], "default");
+  EXPECT_EQ(record["address"], "10.244.1.1");
+  EXPECT_EQ(record["mac"], "02:00:00:00:00:02");
+  EXPECT_EQ(record["hostInterface"], host);
+}
+
+TEST_F(PluginTest, ARetriedAddKeepsItsAddressAndReplacesTheVeth) {
+  ASSERT_EQ(Run("ADD", Conf()).exit_code, 0);
+  dp_.calls.clear();
+  auto again = Run("ADD", Conf());
+  ASSERT_EQ(again.exit_code, 0);
+  EXPECT_EQ(json::parse(again.stdout_text)["ips"][0]["address"],
+            "10.244.1.1/32");
+  EXPECT_EQ(dp_.calls.front(), "del " + HostVethName("c1", "eth0"));
+}
+
+TEST_F(PluginTest, AFailedAddLeavesNothingBehind) {
+  for (const char* where : {"veth", "pod", "route"}) {
+    dp_ = FakeDataplane();
+    dp_.fail_at = where;
+    auto out = Run("ADD", Conf());
+    EXPECT_EQ(out.exit_code, 1) << where;
+    EXPECT_EQ(json::parse(out.stdout_text)["code"], 103) << where;
+    EXPECT_TRUE(dp_.links.empty()) << where;
+    EXPECT_FALSE(fs::exists(root_ / "ipam" / "f" / "10.244.1.1")) << where;
+  }
+  EXPECT_TRUE(fd_.ops.empty());
+}
+
+TEST_F(PluginTest, FdDownIsTryAgainLaterAndUndoesThePlumbing) {
+  fd_.up = false;
+  auto out = Run("ADD", Conf());
+  EXPECT_EQ(out.exit_code, 1);
+  const auto e = json::parse(out.stdout_text);
+  EXPECT_EQ(e["code"], 11);
+  EXPECT_EQ(e["cniVersion"], "1.0.0");
+  EXPECT_TRUE(dp_.links.empty());
+  EXPECT_FALSE(fs::exists(root_ / "ipam" / "f" / "10.244.1.1"));
+  EXPECT_FALSE(fs::exists(root_ / "records"));
+}
+
+TEST_F(PluginTest, FdRefusingIsItsOwnErrorAndUndoes) {
+  fd_.refuse = true;
+  auto out = Run("ADD", Conf());
+  EXPECT_EQ(json::parse(out.stdout_text)["code"], 101);
+  EXPECT_TRUE(dp_.links.empty());
+}
+
+TEST_F(PluginTest, AMissingNamespaceIsAnUnknownContainer) {
+  dp_.netns.clear();
+  auto out = Run("ADD", Conf());
+  EXPECT_EQ(json::parse(out.stdout_text)["code"], 3);
+}
+
+TEST_F(PluginTest, AnExhaustedRangeIsRefusedAndReleasedAddressesReturn) {
+  const auto conf = Conf("1.0.0", "10.244.1.0/30");
+  ASSERT_EQ(Run("ADD", conf, "a").exit_code, 0);
+  ASSERT_EQ(Run("ADD", conf, "b").exit_code, 0);
+  auto full = Run("ADD", conf, "c");
+  EXPECT_EQ(full.exit_code, 1);
+  EXPECT_EQ(json::parse(full.stdout_text)["code"], 100);
+  EXPECT_EQ(dp_.links.size(), 2u);
+  ASSERT_EQ(Run("DEL", conf, "a").exit_code, 0);
+  auto now = Run("ADD", conf, "c");
+  ASSERT_EQ(now.exit_code, 0);
+  EXPECT_EQ(json::parse(now.stdout_text)["ips"][0]["address"],
+            "10.244.1.1/32");
+}
+
+TEST_F(PluginTest, DelUndoesAddInReverseAndIsIdempotent) {
+  ASSERT_EQ(Run("ADD", Conf()).exit_code, 0);
+  const auto host = HostVethName("c1", "eth0");
+  dp_.calls.clear();
+  fd_.ops.clear();
+  auto del = Run("DEL", Conf());
+  EXPECT_EQ(del.exit_code, 0);
+  EXPECT_EQ(del.stdout_text, "");
+  EXPECT_EQ(fd_.ops, std::vector<std::string>{"detach " + host});
+  EXPECT_EQ(dp_.calls, std::vector<std::string>{"del " + host});
+  EXPECT_TRUE(dp_.links.empty());
+  EXPECT_FALSE(fs::exists(root_ / "ipam" / "f" / "10.244.1.1"));
+  EXPECT_FALSE(fs::exists(root_ / "records" / (host + ".json")));
+  // Again, and with fd down, and for a container never added: all fine.
+  EXPECT_EQ(Run("DEL", Conf()).exit_code, 0);
+  fd_.up = false;
+  EXPECT_EQ(Run("DEL", Conf()).exit_code, 0);
+  EXPECT_EQ(Run("DEL", Conf(), "never").exit_code, 0);
+}
+
+TEST_F(PluginTest, CheckPassesOnWhatAddDidAndFailsOnDrift) {
+  auto add = Run("ADD", Conf());
+  ASSERT_EQ(add.exit_code, 0);
+  auto conf = Conf();
+  conf["prevResult"] = json::parse(add.stdout_text);
+  auto ok = Run("CHECK", conf);
+  EXPECT_EQ(ok.exit_code, 0) << ok.stdout_text;
+
+  // No prevResult.
+  EXPECT_EQ(json::parse(Run("CHECK", Conf()).stdout_text)["code"], 7);
+  // fd forgot the endpoint.
+  fd_.endpoints.clear();
+  EXPECT_EQ(json::parse(Run("CHECK", conf).stdout_text)["code"], 102);
+  // The pod's default route moved.
+  ASSERT_EQ(Run("ADD", Conf()).exit_code, 0);
+  dp_.pods["/run/netns/pod/eth0"].default_gateway = *ParseIpv4("10.0.0.1");
+  EXPECT_EQ(json::parse(Run("CHECK", conf).stdout_text)["code"], 102);
+  // The node's veth is gone.
+  dp_.links.clear();
+  EXPECT_EQ(json::parse(Run("CHECK", conf).stdout_text)["code"], 102);
+}
+
+TEST_F(PluginTest, StatusSaysWhetherAnAddCouldWork) {
+  auto conf = Conf("1.1.0");
+  EXPECT_EQ(Run("STATUS", conf).exit_code, 0);
+  fd_.have_zone = false;
+  auto no_zone = Run("STATUS", conf);
+  EXPECT_EQ(json::parse(no_zone.stdout_text)["code"], 50);
+  fd_.up = false;
+  auto down = Run("STATUS", conf);
+  EXPECT_EQ(json::parse(down.stdout_text)["code"], 50);
+}
+
+TEST_F(PluginTest, GcFreesWhatTheRuntimeNoLongerHas) {
+  ASSERT_EQ(Run("ADD", Conf("1.1.0"), "keep").exit_code, 0);
+  ASSERT_EQ(Run("ADD", Conf("1.1.0"), "gone").exit_code, 0);
+  auto conf = Conf("1.1.0");
+  conf["cni.dev/valid-attachments"] =
+      json::array({json{{"containerID", "keep"}, {"ifname", "eth0"}}});
+  fd_.ops.clear();
+  ASSERT_EQ(Run("GC", conf).exit_code, 0);
+  const auto gone = HostVethName("gone", "eth0");
+  EXPECT_EQ(fd_.ops, std::vector<std::string>{"detach " + gone});
+  EXPECT_FALSE(dp_.links.contains(gone));
+  EXPECT_TRUE(dp_.links.contains(HostVethName("keep", "eth0")));
+  EXPECT_FALSE(fs::exists(root_ / "records" / (gone + ".json")));
+}
+
+TEST_F(PluginTest, ErrorsAreInTheConfigurationsVersion) {
+  auto out = Run("ADD", json{{"cniVersion", "0.4.0"}, {"name", "f"}});
+  EXPECT_EQ(out.exit_code, 1);
+  const auto e = json::parse(out.stdout_text);
+  EXPECT_EQ(e["cniVersion"], "0.4.0");
+  EXPECT_EQ(e["code"], 7);
+  // An unsupported version is reported in the plugin's own.
+  auto old = Run("ADD", Conf("0.1.0"));
+  const auto o = json::parse(old.stdout_text);
+  EXPECT_EQ(o["code"], 1);
+  EXPECT_EQ(o["cniVersion"], "1.1.0");
+}
+
+}  // namespace
+}  // namespace f::cni

@@ -1,0 +1,272 @@
+"""f-agent: the node agent of f as a Kubernetes CNI.
+
+RELEASE_GAP_MAP.md IV-A2. One per node (a DaemonSet), beside `fd`:
+
+  * watches Pods, Namespaces, NetworkPolicies and Nodes (kube.py);
+  * numbers identities (identity.py) and translates the policies into
+    one fwl policy over selectors plus its tables (translate.py);
+  * makes `fd` enforce it -- table writes on pod churn, a compile and a
+    load only when the selectors change (reconcile.py);
+  * relabels each pod's endpoint from the provisional `init` identity
+    f-cni attached it with, as soon as f-cni's record appears;
+  * writes the CNI configuration once `fd` runs the policy, and routes
+    the other nodes' podCIDRs (node.py).
+
+**Why Python.** The agent drives the compiler, which is Python, in the
+image that already carries it; IV-A6's oracle runs the translation
+through fwl's own interpreter in-process; and everything it handles is
+JSON from one side and JSON to the other. Nothing it does is on the
+packet path, and its failure mode is the kubelet restarting it, after
+which a list re-derives everything. It uses the standard library only.
+"""
+
+import argparse
+import copy
+import logging
+import os
+import signal
+import sys
+import threading
+import time
+
+from f_agent import fdctl
+from f_agent import identity as ids
+from f_agent import kube
+from f_agent import model
+from f_agent import node
+from f_agent import reconcile
+from f_agent import translate
+
+LOG = logging.getLogger("f-agent")
+
+# (informer kind, API path, model class, Cluster attribute)
+RESOURCES = (
+  ("pods", "/api/v1/pods", model.Pod, "pods"),
+  ("namespaces", "/api/v1/namespaces", model.Namespace, "namespaces"),
+  ("networkpolicies", "/apis/networking.k8s.io/v1/networkpolicies",
+   model.Policy, "policies"),
+  ("nodes", "/api/v1/nodes", model.Node, "nodes"),
+  ("services", "/api/v1/services", model.Service, "services"),
+)
+
+class Store:
+  """The cluster, kept from informer events. Thread-safe."""
+
+  def __init__(self):
+    self.lock = threading.Lock()
+    self.cluster = model.Cluster()
+    self.changed = threading.Event()
+    self.events = 0
+
+  @staticmethod
+  def _key(kind, obj):
+    if kind in ("pods", "networkpolicies", "services"):
+      return f"{obj.namespace}/{obj.name}"
+    return obj.name
+
+  def apply(self, event):
+    """Apply one informer event (kube.Informer's sink)."""
+    etype, kind, payload = event
+    factory, attr = {k: (f, a) for k, _p, f, a in RESOURCES}[kind]
+    with self.lock:
+      table = getattr(self.cluster, attr)
+      if etype == "sync":
+        table.clear()
+        for obj in payload:
+          o = factory.from_api(obj)
+          table[self._key(kind, o)] = o
+      else:
+        o = factory.from_api(payload)
+        if etype == "DELETED":
+          table.pop(self._key(kind, o), None)
+        else:
+          table[self._key(kind, o)] = o
+      self.events += 1
+    self.changed.set()
+
+  def snapshot(self):
+    """A copy to translate from, outside the lock."""
+    with self.lock:
+      return copy.deepcopy(self.cluster)
+
+class Agent:
+  """The loop: wait for a change, translate, reconcile."""
+
+  def __init__(self, args, fd, store, reconciler, allocator):
+    self.args = args
+    self.fd = fd
+    self.store = store
+    self.rec = reconciler
+    self.allocator = allocator
+    self.stop = threading.Event()
+    self.conf_written = False
+
+  def once(self, cluster):
+    """One reconciliation pass over `cluster`."""
+    records = reconcile.read_records(self.args.record_dir)
+    extra = {f"{r.get('namespace')}/{r.get('pod')}": r["address"]
+             for r in records.values() if r.get("namespace")}
+    t0 = time.monotonic()
+    plan = translate.translate(cluster, self.allocator, self.rec.config,
+                               extra)
+    self.allocator.save()
+    stats = self.rec.sync(plan, records, node.link_exists)
+    if stats["compiled"] or stats["entries"] or stats["relabels"]:
+      LOG.info("sync: %s, %d table entries written, %d endpoints "
+               "relabelled, %.0f ms", "COMPILED" if stats["compiled"]
+               else "no compile", stats["entries"], stats["relabels"],
+               (time.monotonic() - t0) * 1000)
+    if self.args.routes:
+      try:
+        node.sync_routes(cluster.nodes, self.args.node_name)
+      except Exception as exc:  # noqa: BLE001 - logged, retried next pass
+        LOG.warning("routes: %s", exc)
+    me = cluster.nodes.get(self.args.node_name)
+    if self.rec.ready and me and me.pod_cidr and self.args.cni_conf_dir:
+      doc = node.conflist(me.pod_cidr, mtu=self.args.mtu,
+                          zone=self.args.zone, socket=self.args.fd_socket)
+      if node.write_conflist(self.args.cni_conf_dir, doc):
+        LOG.info("cni: wrote %s for podCIDR %s", os.path.join(
+          self.args.cni_conf_dir, node.CONFLIST), me.pod_cidr)
+
+  def run(self):
+    """Until stopped."""
+    last_sig = None
+    next_resync = 0.0
+    while not self.stop.is_set():
+      self.store.changed.wait(timeout=self.args.tick)
+      sig = reconcile.records_signature(self.args.record_dir)
+      now = time.monotonic()
+      due = (self.store.changed.is_set() or sig != last_sig
+             or now >= next_resync)
+      if not due:
+        continue
+      # Debounce a burst of events into one pass.
+      time.sleep(self.args.debounce)
+      self.store.changed.clear()
+      try:
+        self.once(self.store.snapshot())
+        last_sig = sig
+        next_resync = now + self.args.resync
+      except fdctl.FdUnreachable as exc:
+        LOG.warning("fd is not answering (%s); retrying", exc)
+        self.stop.wait(1.0)
+      except Exception:  # noqa: BLE001 - one bad pass must not end the loop
+        LOG.exception("sync failed; retrying")
+        self.stop.wait(2.0)
+
+def build_parser():
+  """The command line."""
+  p = argparse.ArgumentParser(
+    prog="f-agent", description="f's Kubernetes node agent")
+  env = os.environ.get
+  p.add_argument("--node-name", default=env("NODE_NAME", ""),
+                 help="this node's name (the downward API's spec.nodeName)")
+  p.add_argument("--fd-socket", default="/run/f/control.sock")
+  p.add_argument("--fwl", default="/usr/bin/fwl")
+  p.add_argument("--uplink", default=env("F_UPLINK", ""),
+                 help="the node's interface (default: the default route's)")
+  p.add_argument("--zone", default="pods")
+  p.add_argument("--mtu", type=int, default=int(env("F_MTU", "1500")))
+  p.add_argument("--state-dir", default="/var/lib/f/agent")
+  p.add_argument("--table-dir", default="/var/lib/f/tables")
+  p.add_argument("--compiled-dir", default="/var/lib/f/compiled")
+  p.add_argument("--record-dir", default="/run/f/cni")
+  p.add_argument("--cni-conf-dir", default="/etc/cni/net.d")
+  p.add_argument("--deliver", action="store_true",
+                 help="deliver pod -> pod in the datapath (IV-A3); not "
+                      "with kube-proxy (docs/kubernetes.md)")
+  p.add_argument("--no-routes", dest="routes", action="store_false",
+                 help="do not route other nodes' podCIDRs")
+  p.add_argument("--api-host", default=env("F_API_HOST"))
+  p.add_argument("--api-port", default=env("F_API_PORT"))
+  p.add_argument("--tick", type=float, default=0.2)
+  p.add_argument("--debounce", type=float, default=0.05)
+  p.add_argument("--resync", type=float, default=5.0,
+                 help="seconds between passes with nothing new, which "
+                      "re-attach what an fd restart dropped")
+  p.add_argument("--bootstrap", action="store_true",
+                 help="compile the empty cluster's policy and make it "
+                      "current if no policy of the agent's is, then exit: "
+                      "fd needs a bundle to start (the DaemonSet's init "
+                      "container)")
+  p.add_argument("-v", "--verbose", action="store_true")
+  return p
+
+def default_uplink():
+  """The interface of the default route, from /proc."""
+  try:
+    with open("/proc/net/route", encoding="ascii") as fh:
+      next(fh)
+      for line in fh:
+        f = line.split()
+        if f[1] == "00000000":
+          return f[0]
+  except (OSError, StopIteration, IndexError):
+    pass
+  return "eth0"
+
+def main(argv=None):
+  """Entry point."""
+  args = build_parser().parse_args(argv)
+  logging.basicConfig(
+    level=logging.DEBUG if args.verbose else logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    stream=sys.stderr)
+  if not args.node_name:
+    LOG.error("--node-name (or NODE_NAME) is required")
+    return 2
+  config = translate.Config(node_name=args.node_name,
+                            uplink=args.uplink or default_uplink(),
+                            table_dir=args.table_dir, zone=args.zone,
+                            deliver=args.deliver)
+  LOG.info("node %s, uplink %s, zone %s, delivery %s", config.node_name,
+           config.uplink, config.zone, "on" if config.deliver else "off")
+  fd = fdctl.FdClient(args.fd_socket)
+  allocator = ids.Allocator(os.path.join(args.state_dir, "identities.json"))
+  paths = reconcile.Paths(state_dir=args.state_dir,
+                          compiled_dir=args.compiled_dir,
+                          record_dir=args.record_dir)
+  rec = reconcile.Reconciler(fd, config, paths, fwl=args.fwl)
+  if args.bootstrap:
+    plan = translate.translate(model.Cluster(), ids.Allocator(), config)
+    try:
+      rec.bootstrap(plan)
+    except reconcile.CompileError as exc:
+      LOG.error("bootstrap: fwl refused the empty policy: %s", exc)
+      return 1
+    return 0
+  store = Store()
+  client = kube.Client.in_cluster(args.api_host, args.api_port)
+  informers = [kube.Informer(client, path, kind, store.apply)
+               for kind, path, _f, _a in RESOURCES]
+  agent = Agent(args, fd, store, rec, allocator)
+
+  def stop(_sig, _frame):
+    LOG.info("stopping")
+    agent.stop.set()
+    for i in informers:
+      i.stop_event.set()
+  signal.signal(signal.SIGTERM, stop)
+  signal.signal(signal.SIGINT, stop)
+
+  for inf in informers:
+    inf.start()
+  while not kube.wait_synced(informers, 30):
+    if agent.stop.is_set():
+      return 0
+    LOG.info("waiting for the first list of %s", ", ".join(
+      i.kind for i in informers if not i.synced.is_set()))
+  while not agent.stop.is_set():
+    try:
+      fd.status()
+      break
+    except fdctl.FdUnreachable as exc:
+      LOG.info("waiting for fd on %s: %s", args.fd_socket, exc)
+      agent.stop.wait(2.0)
+  rec.adopt()
+  agent.run()
+  return 0
+
+if __name__ == "__main__":
+  sys.exit(main())

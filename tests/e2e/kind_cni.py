@@ -1,0 +1,460 @@
+#!/usr/bin/env python3
+"""f as the CNI of a real cluster: kind, two nodes, no other CNI.
+
+RELEASE_GAP_MAP.md IV-A2. Creates a kind cluster with
+`disableDefaultCNI: true` (or uses one), loads the f images, deploys
+deploy/k8s/f-cni.yaml, and checks, printing a transcript:
+
+  1. every node goes Ready and every pod gets an address from its node's
+     podCIDR -- CoreDNS included, which is the cluster's own proof;
+  2. pods reach each other on one node and across nodes, by pod IP, by
+     Service ClusterIP (kube-proxy) and by DNS name;
+  3. a NetworkPolicy -- the servers accept tcp/80 from role=frontend
+     only -- takes effect: frontend still connects, `other` does not,
+     on the same node and across; and it is exactly one compile per
+     node (fd's `reload: ok` lines);
+  4. scaling the server Deployment up and down is NO compile on any
+     node, and the new replicas are policed from their first packet;
+  5. deleting the policy restores `other`, one compile per node;
+  6. with the policy back: restarting every agent compiles nothing (it
+     adopts the running bundle and its tables) and changes nothing;
+  7. restarting every fd (a clean stop takes every endpoint off): the
+     agents re-attach them and the policy holds;
+  8. egress through Services: `other` limited to DNS (kube-dns by
+     namespace and pod selector, on 53) still resolves names through
+     the DNS Service's ClusterIP but cannot reach the server Service;
+     allowed the server too, it can.
+
+Never touches the machine's own network: everything runs inside kind's
+node containers. `--delete` removes the cluster at the end.
+"""
+
+import argparse
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+import time
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+AGNHOST = "registry.k8s.io/e2e-test-images/agnhost:2.53"
+KIND_CONFIG = """kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+networking:
+  disableDefaultCNI: true
+  podSubnet: 10.244.0.0/16
+  serviceSubnet: 10.96.0.0/16
+nodes:
+  - role: control-plane
+  - role: worker
+"""
+
+POLICY = {
+  "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+  "metadata": {"name": "server-from-frontend", "namespace": "demo"},
+  "spec": {
+    "podSelector": {"matchLabels": {"app": "server"}},
+    "ingress": [{
+      "from": [{"podSelector": {"matchLabels": {"role": "frontend"}}}],
+      "ports": [{"protocol": "TCP", "port": 80}]}]}}
+
+class Run:
+  """kubectl / kind / docker, with a transcript."""
+
+  def __init__(self, kind, kubectl, kubeconfig, cluster):
+    self.kind = kind
+    self.kubectl = kubectl
+    self.kubeconfig = kubeconfig
+    self.cluster = cluster
+
+  def sh(self, *argv, check=True, quiet=False, stdin=None):
+    """Run a command; returns its stdout."""
+    if not quiet:
+      print("$", " ".join(map(str, argv)), flush=True)
+    r = subprocess.run(list(map(str, argv)), capture_output=True,
+                       text=True, input=stdin, check=False,
+                       env=self.env())
+    if check and r.returncode != 0:
+      raise RuntimeError(f"{argv[0]} failed ({r.returncode}): "
+                         f"{r.stderr.strip()[-800:]}")
+    return r.stdout
+
+  def env(self):
+    """kubectl's and kind's environment: their caches in the work dir."""
+    return {"KUBECONFIG": str(self.kubeconfig),
+            "HOME": str(self.kubeconfig.parent),
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+
+  def k(self, *argv, **kw):
+    """kubectl."""
+    return self.sh(self.kubectl, *argv, **kw)
+
+  def kj(self, *argv):
+    """kubectl ... -o json, parsed."""
+    return json.loads(self.k(*argv, "-o", "json", quiet=True))
+
+def wait(what, fn, timeout=180, every=2):
+  """Poll `fn` until it returns truthy; that value."""
+  deadline = time.time() + timeout
+  last = None
+  while time.time() < deadline:
+    last = fn()
+    if last:
+      return last
+    time.sleep(every)
+  raise RuntimeError(f"timed out waiting for {what} (last: {last!r})")
+
+def pods(run, ns, selector=None):
+  """Running pods: name -> (ip, node)."""
+  args = ["get", "pods", "-n", ns]
+  if selector:
+    args += ["-l", selector]
+  out = {}
+  for p in run.kj(*args)["items"]:
+    st = p.get("status", {})
+    if st.get("phase") == "Running" and st.get("podIP") and all(
+        c.get("ready") for c in st.get("containerStatuses", [])):
+      if p["metadata"].get("deletionTimestamp"):
+        continue
+      out[p["metadata"]["name"]] = (st["podIP"], p["spec"]["nodeName"])
+  return out
+
+def connect(run, client, target, port=80):
+  """(connected, agnhost's error class) from pod demo/<client>."""
+  r = subprocess.run([run.kubectl, "exec", "-n", "demo", client, "--",
+                      "/agnhost", "connect", f"{target}:{port}",
+                      "--timeout=2s"], capture_output=True, text=True,
+                     env=run.env(), check=False)
+  words = (r.stdout + r.stderr).split()
+  return r.returncode == 0, words[0] if words else ""
+
+def connects(run, client, target, port=80):
+  """Whether pod demo/<client> opens a TCP connection to target:port."""
+  return connect(run, client, target, port)[0]
+
+def reloads(run):
+  """fd's `reload: ok` count per node."""
+  out = {}
+  for p in run.kj("get", "pods", "-n", "kube-system", "-l",
+                  "app.kubernetes.io/name=f")["items"]:
+    log = run.k("logs", "-n", "kube-system", p["metadata"]["name"], "-c",
+                "fd", quiet=True)
+    out[p["spec"]["nodeName"]] = log.count("reload: ok version=")
+  return out
+
+def agent_lines(run, needle):
+  """Agent log lines containing `needle`, every node."""
+  lines = []
+  for p in run.kj("get", "pods", "-n", "kube-system", "-l",
+                  "app.kubernetes.io/name=f")["items"]:
+    log = run.k("logs", "-n", "kube-system", p["metadata"]["name"], "-c",
+                "agent", quiet=True)
+    lines += [f"{p['spec']['nodeName']}: {line}"
+              for line in log.splitlines() if needle in line]
+  return lines
+
+def workloads(nodes):
+  """The demo namespace: servers, a Service, and a client per role and
+  node, pinned so both same-node and cross-node pairs exist."""
+  docs = [{"apiVersion": "v1", "kind": "Namespace",
+           "metadata": {"name": "demo"}}]
+  docs.append({
+    "apiVersion": "apps/v1", "kind": "Deployment",
+    "metadata": {"name": "server", "namespace": "demo"},
+    "spec": {
+      "replicas": 2,
+      "selector": {"matchLabels": {"app": "server"}},
+      "template": {
+        "metadata": {"labels": {"app": "server"}},
+        "spec": {
+          "tolerations": [{"operator": "Exists"}],
+          "topologySpreadConstraints": [{
+            "maxSkew": 1, "topologyKey": "kubernetes.io/hostname",
+            "whenUnsatisfiable": "ScheduleAnyway",
+            "labelSelector": {"matchLabels": {"app": "server"}}}],
+          "containers": [{
+            "name": "netexec", "image": AGNHOST,
+            "args": ["netexec", "--http-port=80"],
+            "ports": [{"name": "http", "containerPort": 80}],
+            "readinessProbe": {"httpGet": {"path": "/healthz",
+                                           "port": 80},
+                               "periodSeconds": 2}}]}}}})
+  docs.append({
+    "apiVersion": "v1", "kind": "Service",
+    "metadata": {"name": "server", "namespace": "demo"},
+    "spec": {"selector": {"app": "server"},
+             "ports": [{"port": 80, "targetPort": 80}]}})
+  for role in ("frontend", "other"):
+    for i, node in enumerate(nodes):
+      docs.append({
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": f"{role}-{i}", "namespace": "demo",
+                     "labels": {"role": role}},
+        "spec": {"nodeName": node,
+                 "tolerations": [{"operator": "Exists"}],
+                 "containers": [{"name": "c", "image": AGNHOST,
+                                 "args": ["pause"]}]}})
+  return {"apiVersion": "v1", "kind": "List", "items": docs}
+
+def matrix(run, clients, targets):
+  """{(client, target name): connects} over pod IPs."""
+  return {(c, t): connects(run, c, ip) for c in clients
+          for t, (ip, _node) in targets.items()}
+
+def show(title, m):
+  """Print a connectivity matrix."""
+  print(f"\n{title}")
+  for (c, t), ok in sorted(m.items()):
+    print(f"  {c:12s} -> {t:28s} {'OK' if ok else 'DENIED'}")
+
+def scenario(run, results):
+  """Checks 1-5, into `results`."""
+  nodes = sorted(n["metadata"]["name"] for n in
+                 run.kj("get", "nodes")["items"])
+  wait("every node Ready", lambda: all(
+    any(c["type"] == "Ready" and c["status"] == "True"
+        for c in n["status"]["conditions"])
+    for n in run.kj("get", "nodes")["items"]), timeout=300)
+  cidrs = {n["metadata"]["name"]: n["spec"].get("podCIDR")
+           for n in run.kj("get", "nodes")["items"]}
+  dns = wait("CoreDNS running", lambda: pods(run, "kube-system",
+                                             "k8s-app=kube-dns"))
+  run.k("apply", "-f", "-", stdin=json.dumps(workloads(nodes)))
+  wait("the demo pods", lambda: len(pods(run, "demo")) >= 6 and
+       pods(run, "demo"), timeout=300)
+  all_pods = {**pods(run, "demo"), **{f"dns/{k}": v
+                                      for k, v in dns.items()}}
+  import ipaddress
+  in_cidr = all(ipaddress.ip_address(ip) in ipaddress.ip_network(
+    cidrs[node]) for ip, node in all_pods.values())
+  print("\nnode podCIDRs:", cidrs)
+  for name, (ip, node) in sorted(all_pods.items()):
+    print(f"  {name:28s} {ip:15s} {node}")
+  results["1. nodes Ready, every pod addressed from its node's podCIDR"] = (
+    in_cidr and len(dns) >= 1, f"{len(all_pods)} pods, podCIDRs {cidrs}")
+
+  servers = pods(run, "demo", "app=server")
+  clients = sorted(pods(run, "demo", "role"))
+  before = matrix(run, clients, servers)
+  show("no policy", before)
+  svc_ip = run.kj("get", "svc", "-n", "demo", "server")["spec"]["clusterIP"]
+  via_svc = all(connects(run, c, svc_ip) for c in clients)
+  via_dns = all(connects(run, c, "server.demo.svc.cluster.local")
+                for c in clients)
+  cross = {(c, t) for c in clients for t, (_ip, n) in servers.items()
+           if pods(run, "demo")[c][1] != n}
+  results["2. pod -> pod on a node and across, by IP, ClusterIP and DNS"] = (
+    all(before.values()) and via_svc and via_dns and bool(cross),
+    f"{sum(before.values())}/{len(before)} pod IP pairs "
+    f"({len(cross)} cross-node), ClusterIP {svc_ip}: {via_svc}, "
+    f"DNS: {via_dns}")
+
+  r0 = reloads(run)
+  run.k("apply", "-f", "-", stdin=json.dumps(POLICY))
+  wait("the policy compiled on every node",
+       lambda: all(reloads(run)[n] >= r0[n] + 1 for n in r0), timeout=120)
+  time.sleep(1)
+  after = matrix(run, clients, servers)
+  show("server-from-frontend applied", after)
+  want = {k: k[0].startswith("frontend") for k in after}
+  r1 = reloads(run)
+  results["3. a NetworkPolicy takes effect, one compile per node"] = (
+    after == want and all(r1[n] == r0[n] + 1 for n in r0),
+    f"reloads {r0} -> {r1}; "
+    f"frontend {sum(v for k, v in after.items() if k[0][0] == 'f')}/"
+    f"{sum(1 for k in after if k[0][0] == 'f')} allowed, other "
+    f"{sum(v for k, v in after.items() if k[0][0] == 'o')}/"
+    f"{sum(1 for k in after if k[0][0] == 'o')} allowed")
+
+  compiles_before = len(agent_lines(run, "policy: compiling"))
+  for replicas in (6, 1, 3):
+    run.k("scale", "deployment/server", "-n", "demo",
+          f"--replicas={replicas}")
+    wait(f"{replicas} server replicas", lambda: len(
+      pods(run, "demo", "app=server")) == replicas and len(
+        run.kj("get", "pods", "-n", "demo", "-l", "app=server")["items"])
+      == replicas, timeout=180)
+  servers = pods(run, "demo", "app=server")
+  churned = matrix(run, clients, servers)
+  show("after scaling server 2 -> 6 -> 1 -> 3", churned)
+  r2 = reloads(run)
+  compiles_after = len(agent_lines(run, "policy: compiling"))
+  writes = agent_lines(run, "sync: no compile")
+  print("\nagent, during the churn (last lines):")
+  for line in writes[-6:]:
+    print("  " + line)
+  results["4. scaling up and down is no compile; replicas are policed"] = (
+    r2 == r1 and compiles_after == compiles_before
+    and churned == {k: k[0].startswith("frontend") for k in churned},
+    f"reloads {r1} -> {r2}, agent compiles {compiles_before} -> "
+    f"{compiles_after}, {len(servers)} replicas checked")
+
+  run.k("delete", "networkpolicy", "-n", "demo", "server-from-frontend")
+  wait("the deletion compiled on every node",
+       lambda: all(reloads(run)[n] == r2[n] + 1 for n in r2), timeout=120)
+  time.sleep(1)
+  restored = matrix(run, clients, servers)
+  show("policy deleted", restored)
+  r3 = reloads(run)
+  results["5. deleting the policy restores traffic, one compile per node"] = (
+    all(restored.values()) and all(r3[n] == r2[n] + 1 for n in r2),
+    f"reloads {r2} -> {r3}, {sum(restored.values())}/{len(restored)}")
+
+def restart(run, container):
+  """SIGTERM PID 1 of `container` in every f pod; wait until it is back."""
+  before = {}
+  for p in run.kj("get", "pods", "-n", "kube-system", "-l",
+                  "app.kubernetes.io/name=f")["items"]:
+    name = p["metadata"]["name"]
+    st = [c for c in p["status"]["containerStatuses"]
+          if c["name"] == container][0]
+    before[name] = st["restartCount"]
+    # The shell's kill: the images carry no procps.
+    run.k("exec", "-n", "kube-system", name, "-c", container, "--",
+          "sh", "-c", "kill -TERM 1")
+
+  def back():
+    items = run.kj("get", "pods", "-n", "kube-system", "-l",
+                   "app.kubernetes.io/name=f")["items"]
+    for p in items:
+      st = [c for c in p["status"]["containerStatuses"]
+            if c["name"] == container][0]
+      if st["restartCount"] <= before[p["metadata"]["name"]] or not (
+          st.get("ready")):
+        return False
+    return True
+  wait(f"{container} restarted on every node", back, timeout=180)
+
+def restarts(run, results, clients):
+  """Checks 6 and 7, with the policy applied again."""
+  servers = pods(run, "demo", "app=server")
+  want = {(c, t): c.startswith("frontend") for c in clients
+          for t in servers}
+  r0 = reloads(run)
+  run.k("apply", "-f", "-", stdin=json.dumps(POLICY))
+  wait("the policy compiled again",
+       lambda: all(reloads(run)[n] == r0[n] + 1 for n in r0), timeout=120)
+  r1 = reloads(run)
+  compiles = len(agent_lines(run, "policy: compiling"))
+  restart(run, "agent")
+  time.sleep(3)
+  adopted = agent_lines(run, "adopted bundle")
+  m6 = matrix(run, clients, servers)
+  r2 = reloads(run)
+  results["6. restarting every agent compiles nothing and changes "
+          "nothing"] = (
+    m6 == want and r2 == r1
+    and len(agent_lines(run, "policy: compiling")) == 0
+    and len(adopted) == len(r1),
+    f"reloads {r1} -> {r2}, compiles before the restart {compiles}, "
+    f"after it 0; {adopted}")
+  restart(run, "fd")
+  wait("every endpoint re-attached", lambda: len(agent_lines(
+    run, "(attached)")) >= len(clients) + len(servers), timeout=60)
+  time.sleep(2)
+  m7 = matrix(run, clients, servers)
+  show("after every fd restarted", m7)
+  results["7. after every fd restarts, the agents re-attach and the "
+          "policy holds"] = (
+    m7 == want,
+    f"{sum(m7.values())}/{len(m7)} allowed (frontend only); "
+    f"{len(agent_lines(run, '(attached)'))} re-attaches")
+  r3 = reloads(run)
+  run.k("delete", "networkpolicy", "-n", "demo", "server-from-frontend")
+  wait("the deletion compiled",
+       lambda: all(reloads(run)[n] >= r3[n] + 1 for n in r3), timeout=120)
+
+DNS_ONLY = {
+  "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+  "metadata": {"name": "other-egress", "namespace": "demo"},
+  "spec": {
+    "podSelector": {"matchLabels": {"role": "other"}},
+    "policyTypes": ["Egress"],
+    "egress": [{
+      "to": [{"namespaceSelector": {"matchLabels": {
+                "kubernetes.io/metadata.name": "kube-system"}},
+              "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
+      "ports": [{"protocol": "UDP", "port": 53},
+                {"protocol": "TCP", "port": 53}]}]}}
+
+def services(run, results):
+  """Check 8: egress policy toward pods behind ClusterIPs."""
+  name = "server.demo.svc.cluster.local"
+  r0 = reloads(run)
+  run.k("apply", "-f", "-", stdin=json.dumps(DNS_ONLY))
+  wait("the egress policy compiled",
+       lambda: all(reloads(run)[n] >= r0[n] + 1 for n in r0), timeout=120)
+  time.sleep(1)
+  other_dns_only = [connect(run, c, name) for c in ("other-0", "other-1")]
+  frontend = [connect(run, c, name) for c in ("frontend-0", "frontend-1")]
+  wider = json.loads(json.dumps(DNS_ONLY))
+  wider["spec"]["egress"].append({
+    "to": [{"podSelector": {"matchLabels": {"app": "server"}}}],
+    "ports": [{"protocol": "TCP", "port": 80}]})
+  r1 = reloads(run)
+  run.k("apply", "-f", "-", stdin=json.dumps(wider))
+  wait("the wider egress policy compiled",
+       lambda: all(reloads(run)[n] >= r1[n] + 1 for n in r1), timeout=120)
+  time.sleep(1)
+  other_wider = [connect(run, c, name) for c in ("other-0", "other-1")]
+  run.k("delete", "networkpolicy", "-n", "demo", "other-egress")
+  print(f"\nother, DNS only: {other_dns_only}\nfrontend: {frontend}\n"
+        f"other, DNS and the server: {other_wider}")
+  results["8. egress through Services: DNS by ClusterIP allowed, the "
+          "server Service only once allowed"] = (
+    all(not ok and why == "TIMEOUT" for ok, why in other_dns_only)
+    and all(ok for ok, _ in frontend) and all(ok for ok, _ in other_wider),
+    f"other DNS-only {other_dns_only} (TIMEOUT: the name resolved, the "
+    f"connection was refused), frontend {frontend}, other widened "
+    f"{other_wider}")
+
+def main():
+  """Create or reuse the cluster, deploy, check, report."""
+  ap = argparse.ArgumentParser(description=__doc__)
+  ap.add_argument("--kind", required=True)
+  ap.add_argument("--kubectl", required=True)
+  ap.add_argument("--work", default=tempfile.gettempdir())
+  ap.add_argument("--name", default="f-cni")
+  ap.add_argument("--image", default="docker.io/library/f:cni-dev")
+  ap.add_argument("--compiler-image",
+                  default="docker.io/library/f-compiler:cni-dev")
+  ap.add_argument("--reuse", action="store_true",
+                  help="the cluster exists and f is deployed on it")
+  ap.add_argument("--delete", action="store_true",
+                  help="delete the cluster at the end")
+  args = ap.parse_args()
+  work = pathlib.Path(args.work)
+  run = Run(args.kind, args.kubectl, work / "kubeconfig", args.name)
+  results = {}
+  try:
+    if not args.reuse:
+      (work / "kind.yaml").write_text(KIND_CONFIG)
+      run.sh(args.kind, "create", "cluster", "--name", args.name,
+             "--config", work / "kind.yaml", "--kubeconfig",
+             work / "kubeconfig")
+      run.sh(args.kind, "load", "docker-image", "--name", args.name,
+             args.image.split("/")[-1], args.compiler_image.split("/")[-1])
+      manifest = (REPO / "deploy" / "k8s" / "f-cni.yaml").read_text()
+      manifest = manifest.replace("ghcr.io/einheitdev/f:edge", args.image)
+      manifest = manifest.replace("ghcr.io/einheitdev/f-compiler:edge",
+                                  args.compiler_image)
+      run.k("apply", "-f", "-", stdin=manifest)
+    scenario(run, results)
+    restarts(run, results, sorted(pods(run, "demo", "role")))
+    services(run, results)
+  except Exception as exc:  # noqa: BLE001 - report what ran, then why
+    print(f"\nstopped: {exc}", flush=True)
+  finally:
+    if args.delete:
+      run.sh(args.kind, "delete", "cluster", "--name", args.name,
+             check=False)
+  print()
+  ok = len(results) == 8
+  for name, (passed, detail) in results.items():
+    print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
+    ok &= passed
+  return 0 if ok else 1
+
+if __name__ == "__main__":
+  sys.exit(main())

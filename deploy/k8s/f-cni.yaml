@@ -1,0 +1,277 @@
+# f as the cluster's CNI: pod networking and NetworkPolicy on every node.
+#
+# RELEASE_GAP_MAP.md IV-A2. docs/kubernetes.md is the long form: what
+# works, what each container needs and why, and what is not done yet
+# (Services are kube-proxy's; one L2, IPv4 only).
+#
+#   kubectl apply -f deploy/k8s/f-cni.yaml
+#
+# For a cluster created with no CNI (kind: `disableDefaultCNI: true`;
+# kubeadm: no CNI applied) whose controller manager allocates node pod
+# CIDRs (`--allocate-node-cidrs`, the kind and kubeadm default with a
+# pod subnet). f-cni takes each node's addresses from Node.spec.podCIDR.
+#
+# One DaemonSet pod per node, on the host network:
+#
+#   install-cni   copies the static f-cni into /opt/cni/bin
+#   mount-bpffs   mounts the bpffs at /sys/fs/bpf if nothing has
+#   bootstrap     compiles the empty cluster's policy if no policy of the
+#                 agent's is current, so fd has a bundle to boot
+#   fd            the datapath: privileged, the node's bpffs shared
+#   agent         f-agent: the API, identities, translation, fd's tables
+#                 and endpoints; writes the CNI configuration once fd
+#                 runs the policy, which is when the kubelet reports the
+#                 node's network ready
+#
+# Images: replace ghcr.io/einheitdev/f:edge and f-compiler:edge with what
+# `ci/build.py image` built (and `kind load docker-image`ed) or the
+# release workflow pushed. The agent runs in the compiler image because
+# it compiles (I-B3); fd's image carries no compiler.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: f-agent
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: f-agent
+rules:
+  # Everything translation reads, and nothing it does not: the agent
+  # writes to fd, never to the API. Services for their ClusterIPs,
+  # which the datapath judges after kube-proxy's DNAT.
+  - apiGroups: [""]
+    resources: [pods, namespaces, nodes, services]
+    verbs: [get, list, watch]
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: f-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: f-agent
+subjects:
+  - kind: ServiceAccount
+    name: f-agent
+    namespace: kube-system
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: f-cni-config
+  namespace: kube-system
+data:
+  # No file watcher and no compile in fd: the agent compiles and hands
+  # fd the bundle (opcode 28, `fctl load`).
+  fd.yaml: |
+    socket: ipc:///run/f/control.sock
+    pin_path: /sys/fs/bpf/f
+    log_level: info
+    conntrack:
+      timeout: 300s
+      gc_interval: 30s
+    watch:
+      enabled: false
+      source: /var/lib/f/agent/unused.fw
+      compiled_dir: /var/lib/f/compiled
+    bundle:
+      on_load_failure: fallback
+      max_load_attempts: 2
+    endpoints:
+      tc: auto
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: f
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: f
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: f
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: f
+    spec:
+      serviceAccountName: f-agent
+      priorityClassName: system-node-critical
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      # Every node, the control plane and not-ready ones included: a
+      # node is not-ready precisely until this pod has run.
+      tolerations:
+        - operator: Exists
+      terminationGracePeriodSeconds: 20
+      initContainers:
+        - name: install-cni
+          image: ghcr.io/einheitdev/f:edge
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-ec"]
+          # Rename into place: a runtime execing the plugin mid-copy
+          # must find the old binary or the new one, not half of one.
+          args:
+            - |
+              cp /usr/bin/f-cni /host/opt/cni/bin/.f-cni.new
+              chmod 0755 /host/opt/cni/bin/.f-cni.new
+              mv -f /host/opt/cni/bin/.f-cni.new /host/opt/cni/bin/f-cni
+          securityContext:
+            runAsUser: 0
+          volumeMounts:
+            - name: cni-bin
+              mountPath: /host/opt/cni/bin
+        - name: mount-bpffs
+          image: ghcr.io/einheitdev/f:edge
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-ec"]
+          # A node whose /sys/fs/bpf is not a bpffs (a kind node, a
+          # minimal distribution) gets one, shared with the node so
+          # the pins outlive this pod. By filesystem type: the hostPath
+          # volume is a mount point whatever is under it.
+          args:
+            - |
+              if [ "$(stat -f -c %T /sys/fs/bpf)" != bpf_fs ]; then
+                mount -t bpf bpf /sys/fs/bpf
+              fi
+              stat -f -c %T /sys/fs/bpf
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - name: bpffs
+              mountPath: /sys/fs/bpf
+              mountPropagation: Bidirectional
+        - name: bootstrap
+          image: ghcr.io/einheitdev/f-compiler:edge
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/bin/f-agent", "--bootstrap"]
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/f
+            - name: tmp
+              mountPath: /tmp
+      containers:
+        - name: fd
+          image: ghcr.io/einheitdev/f:edge
+          imagePullPolicy: IfNotPresent
+          args: ["/usr/bin/fd", "-c", "/etc/f/fd.yaml", "run"]
+          securityContext:
+            # docs/container.md: Bidirectional propagation for the bpffs
+            # needs it, fd writes net.ipv4.ip_forward, and the BPF,
+            # netlink and tc attach work needs CAP_BPF, CAP_NET_ADMIN,
+            # CAP_PERFMON and CAP_SYS_RESOURCE.
+            privileged: true
+          volumeMounts:
+            - name: config
+              mountPath: /etc/f
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/f
+            # The node's /run/f: f-cni, run by the container runtime on
+            # the node, reaches fd's control socket here.
+            - name: run
+              mountPath: /run/f
+            - name: bpffs
+              mountPath: /sys/fs/bpf
+              mountPropagation: Bidirectional
+          startupProbe:
+            exec:
+              command: ["/usr/bin/fctl", "health", "--quiet"]
+            periodSeconds: 5
+            failureThreshold: 18
+          readinessProbe:
+            exec:
+              command: ["/usr/bin/fctl", "health", "--quiet"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - /usr/bin/fctl health --quiet; test $? -ne 2
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+        - name: agent
+          image: ghcr.io/einheitdev/f-compiler:edge
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/bin/f-agent"]
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          securityContext:
+            # Root to open fd's socket (0600 root) and write the CNI
+            # configuration; NET_ADMIN for the routes to other nodes'
+            # pods. No BPF: fd is the only writer of the maps.
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_ADMIN", "DAC_OVERRIDE"]
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/f
+            - name: run
+              mountPath: /run/f
+            - name: cni-conf
+              mountPath: /etc/cni/net.d
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+      volumes:
+        - name: config
+          configMap:
+            name: f-cni-config
+        - name: state
+          hostPath:
+            path: /var/lib/f
+            type: DirectoryOrCreate
+        - name: run
+          hostPath:
+            path: /run/f
+            type: DirectoryOrCreate
+        - name: bpffs
+          hostPath:
+            path: /sys/fs/bpf
+            type: DirectoryOrCreate
+        - name: cni-bin
+          hostPath:
+            path: /opt/cni/bin
+            type: DirectoryOrCreate
+        - name: cni-conf
+          hostPath:
+            path: /etc/cni/net.d
+            type: DirectoryOrCreate
+        - name: tmp
+          emptyDir: {}

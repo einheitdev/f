@@ -1,0 +1,201 @@
+# f as a Kubernetes CNI
+
+`f` can be a cluster's CNI: it gives pods their network and enforces NetworkPolicy, with the same compiled-and-verified datapath it runs on an appliance. This is RELEASE_GAP_MAP.md IV-A2, built on the runtime tables (IV-A1), the tc target attached per pod (IV-A4) and forwarding to endpoints (IV-A3).
+
+**Status: v0, verified on a two-node kind cluster** (see [Verified](#verified)). One L2 between nodes, IPv4, Services by kube-proxy. Read [Not done yet](#not-done-yet) before putting it anywhere that matters.
+
+## What runs where
+
+| piece | where | what it does |
+|---|---|---|
+| `f-cni` | `/opt/cni/bin` on every node, run by the container runtime per pod | the pod's veth, its address from the node's podCIDR (host-local, in process), its routes, and `endpoint attach` in `fd` |
+| `fd` | the DaemonSet, privileged, host network | the datapath: one `@tc_ingress` and one `@tc_egress` program, attached to every pod's veth at runtime |
+| `f-agent` | the DaemonSet, beside `fd`, in the compiler image | watches the API; numbers identities; translates NetworkPolicies into one fwl policy over selector tables; keeps `fd`'s tables and endpoints in step; compiles only when the selectors change |
+
+`deploy/k8s/f-cni.yaml` is the DaemonSet, its RBAC and `fd`'s configuration. The pod's init containers copy `f-cni` onto the node, mount a bpffs at `/sys/fs/bpf` if the node has none, and compile the empty cluster's policy (`f-agent --bootstrap`) so `fd` has a bundle to boot; `fd` and `f-agent` then run side by side. The agent writes the CNI configuration (`/etc/cni/net.d/05-f.conflist`) only once `fd` runs the cluster policy, so the kubelet reports the node's network ready exactly when an ADD can succeed.
+
+The agent runs in the compiler image (`f-compiler`), not in `fd`'s, because it compiles: it is the compiler sidecar of RELEASE_GAP_MAP I-B3, and `fd`'s privileged image stays without a toolchain. It hands `fd` each bundle through `kLoadBundle` (opcode 28; `fctl load <version>`), which stages, applies and commits a bundle already on disk exactly as a reload does after its own compile.
+
+## Installing
+
+Requirements: Linux 6.6 or later on the nodes (tcx; clsact is the fallback), a cluster created with no CNI, a controller manager that allocates node pod CIDRs (`--allocate-node-cidrs`, the default for kind and for kubeadm with a pod subnet), nodes on one L2, kube-proxy.
+
+```
+$ ci/build.py image --cli-dir ../cli --ui-dir ../ui      # f:<tag>, f-compiler:<tag>
+$ kind create cluster --config kind.yaml                 # networking.disableDefaultCNI: true
+$ kind load docker-image f:<tag> f-compiler:<tag>
+$ sed 's#ghcr.io/einheitdev/f:edge#f:<tag>#; s#ghcr.io/einheitdev/f-compiler:edge#f-compiler:<tag>#' \
+    deploy/k8s/f-cni.yaml | kubectl apply -f -
+$ kubectl get nodes                                      # Ready within a minute
+```
+
+`tests/e2e/kind_cni.py` does all of that, then the checks below. On a machine where kind's nodes fail with `inotify_init: too many open files`, raise `fs.inotify.max_user_instances` (kind's known issue; 128 is not enough when root already holds many).
+
+## A pod's network
+
+### Addressing
+
+Every pod gets its address as a `/32` on `eth0`, and two routes: `169.254.1.1` as a link route on `eth0`, and the default via it. A **permanent** neighbour entry maps `169.254.1.1` to the MAC of the node's side of the veth. The gateway is an address that exists nowhere: nothing answers ARP for it and nothing has to, because the pod never asks. This is Cilium's arrangement. Calico's is the same gateway answered by proxy ARP, which needs a sysctl on every veth on the node; the permanent entry needs nothing on the node at all.
+
+The node reaches the pod through a `/32` route on the veth (`RTPROT_STATIC`). Each other node's podCIDR is routed via that node's InternalIP; the agent owns those routes and marks them `proto 249`, so it removes only its own when a node goes away. That is native routing on one L2; there is no encapsulation.
+
+The node side of the veth is `f` and 12 hex digits of SHA-256(container ID / interface), so DEL finds it from the environment alone, and so an operator can tell f's veths from anyone else's.
+
+### ADD and DEL
+
+ADD, in order: an address (host-local's algorithm and its on-disk form under `/var/lib/cni/networks/<network>`, so `ls` reads the same as with the reference plugin), the veth with the pod side created directly inside the pod's namespace, the pod side's addressing, the node's route, then `endpoint attach` in `fd` with the pod's address and MAC under the provisional identity `init` (3), then a record in `/run/f/cni/<veth>.json` naming the pod. Each step that fails undoes the ones before it, so a failed ADD leaves no veth, no address and no endpoint. `fd` not answering is error 11, "try again later", and the kubelet retries.
+
+DEL is the reverse -- `endpoint detach`, the veth, the address, the record -- and every step treats "already gone" as done. `fd` not answering does not fail a DEL: deleting the veth takes its programs with it, and `fd` drops an endpoint whose interface is gone the next time it rebinds.
+
+CHECK reads the pod's addressing back from inside its namespace and asks `fd` whether the endpoint is attached with the address. STATUS says whether `fd` answers and runs a policy with the endpoints zone. GC frees every allocation the runtime no longer lists. VERSION answers 0.3.0 through 1.1.0; a result is in the version the configuration names.
+
+`f-cni` is a static binary that links no libzmq: it runs on the node, outside f's image. It speaks the ZMTP 3 subset `fd`'s REP socket needs itself (`include/f/cni/zmtp.h`), and `tests/test_cni_zmtp.cc` holds it against a real libzmq.
+
+### A new pod
+
+`f-cni` cannot know a pod's labels, so it attaches with `init`. The agent watches `/run/f/cni`, finds the record, and relabels the endpoint with the pod's identity -- one map write -- typically within a few hundred milliseconds of the ADD (the tick is 200 ms). `init` is isolated in both directions: until the relabel, the pod can answer its node (kubelet probes) and nothing else. That is fail-closed by design, and it means an application that connects in its first instant may see one retry.
+
+## Identities
+
+An identity is the u32 the datapath reads with `ident()` and `pkt.endpoint` (`docs/FWL_V04_SPEC.md`, "Reading an identity").
+
+| identity | meaning |
+|---|---|
+| 0 | world: an address nothing in the ipcache covers |
+| 1 | host: this node's own addresses |
+| 2 | remote-node: the other nodes' addresses |
+| 3 | init: a pod `f-cni` attached that the agent has not labelled |
+| 256 and up | one per distinct (namespace, labels, namespace labels, named ports) |
+| 0x01000000 and up | one per distinct ipBlock prefix |
+
+Two pods that agree on all four parts of the key are indistinguishable to every NetworkPolicy, so they share an identity; changing any part (a pod relabelled, its namespace relabelled) is a relabel, never a compile.
+
+**Allocated per node.** Each node's agent watches every pod in the cluster and numbers the label sets itself. That is correct because an identity never leaves the node: the receiving node reads a packet's identity from its own ipcache, by address. A cluster-wide allocation (a CRD or a lease per identity, as Cilium has) becomes necessary once an identity travels in the packet -- encapsulation carrying the sender's identity -- and is future work with encapsulation. The numbering is kept in `/var/lib/f/agent/identities.json`, so an agent restart rewrites no table entry.
+
+## Policy
+
+### The generated policy
+
+The agent turns every NetworkPolicy in the cluster into **one** fwl policy (`/var/lib/f/agent/policy/<version>.fw`), whose rules name tables and nothing else:
+
+| table | kind | holds |
+|---|---|---|
+| `ipcache` | `cidr4`, `value = ident` | every pod's `/32` and its identity; the nodes' addresses as host / remote-node |
+| `cidrcache` | `cidr4`, `value = ident` | one identity per prefix any ipBlock names (declared only when one does) |
+| `svc_vips` | `ipv4` | every Service's ClusterIP |
+| `iso_in`, `iso_eg` | `ident` | the identities some policy isolates for ingress / egress, and `init` |
+| `s_<digest>` | `ident` | one per selector: the identities it matches |
+
+A selector is a policy's subject (its namespace and podSelector), a peer (podSelector, namespaceSelector, both), a subject or peer narrowed to one number of a named port, or an ipBlock with its excepts. Its table's name is a digest of its canonical definition, so two policies that select the same pods share one table.
+
+```
+@tc_ingress(pods)                      # what a pod sends
+allow if conntrack(pkt).state in [established, related]
+allow if pkt.dst_ip in svc_vips        # judged after kube-proxy's DNAT, below
+drop if pkt.endpoint in iso_eg and not (<the sender's egress rules>)
+drop if ident(pkt.dst_ip, ipcache) in iso_in and not (<the destination's ingress rules>)
+allow
+
+@tc_egress(pods)                       # what is delivered to a pod
+allow if conntrack(pkt).state in [established, related]
+allow if ident(pkt.src_ip, ipcache) == 1
+drop if pkt.endpoint in iso_in and not (<the receiver's ingress rules>)
+drop if ident(pkt.src_ip, ipcache) in iso_eg and not (<the sender's egress rules>)
+allow
+```
+
+One rule of a policy is `(pkt.endpoint in s_subject and ident(pkt.src_ip, ipcache) in s_peer and pkt.proto == tcp and pkt.dst_port == 80)`, read from whichever side of the connection the hook is on. The node's uplink gets an `@xdp` block that only counts: a pass that matched no rule creates no conntrack entry, so nothing arriving there reads `established` at a pod before its policy has seen it.
+
+### Where each direction is enforced, and why twice
+
+NetworkPolicy allows a connection when the sender's egress policy and the receiver's ingress policy both allow it, and then allows its replies. Conntrack is one map per node, and a hit in **either** direction reads `established`. So a flow the sender's hook admits reads `established` at the receiver's hook on the same node -- the very first packet, not only later ones. Checked only at the receiver, the receiver's ingress policy would be bypassed by every pod on its own node. The translation oracle measures exactly that when the sender-side check is removed: every same-node pod reaches a pod that admits nothing, and only the pods of the other node are refused (`agent/tests/test_oracle.py`, the first vacuity test).
+
+So the destination's ingress policy is checked in the **sender's** hook, before conntrack admits the flow, with the destination's identity read from the ipcache and the sender's from `pkt.endpoint` -- which also means a pod cannot claim another pod's identity by forging its source address. The receiver's own hook checks it again for traffic nothing on this node admitted: other nodes, the node itself, the outside, and a Service's DNAT. Every node holds every pod's identity and every policy, so both checks give the same answer.
+
+### Services
+
+Services are kube-proxy's in this version. A pod's packet to a ClusterIP meets the sender's hook before kube-proxy's DNAT has picked a backend, but NetworkPolicy is about the backend pod. So the sender's hook admits a ClusterIP (`svc_vips`) unjudged, and the **receiver's** hook, which sees the packet after the DNAT, checks the sender's egress policy as well as its own ingress policy -- the sender's identity read by address, the receiver's as `pkt.endpoint`. That is the common case of an egress policy that allows DNS to `kube-dns` pods by selector: the pod resolves names through the DNS Service, and the e2e checks it.
+
+A Service whose backend is not a pod on an f veth -- the API server, a hostNetwork pod -- has no receiving hook, and egress policy toward it **through its ClusterIP** is not enforced. That waits for f's own service maps (rank B).
+
+### ipBlock
+
+An ipBlock is matched through its own longest-prefix table, the `cidrcache`, which holds one identity per distinct prefix any ipBlock names (its `cidr` and each `except`). An address's identity there is that of the longest such prefix covering it, so `cidr C except E...` is the set of prefix identities P with P inside C and inside no E -- exact, because CIDRs nest. It is a separate table from the ipcache because an ipBlock matches a pod's address too (the upstream e2e suite selects pods by `/32` ipBlocks), and one address cannot carry two identities in one table.
+
+### Named ports
+
+A named port resolves against the pod the traffic is delivered to: the subject for ingress, the peer for egress. The rule becomes one term per number the name resolves to among the matching pods, each over a selector narrowed to the pods that resolve it so. That is exact even when replicas disagree about the number, at a price stated below.
+
+### When a compile happens
+
+**Exactly when the generated text changes.** The text is a function of: the NetworkPolicies' selectors (pod selectors, namespace selectors, ipBlocks and their excepts), the rule structure around them (directions, peers, protocols, ports, endPorts, policyTypes), and -- the one thing pods contribute -- the set of numbers a named port **used by some policy** resolves to. So:
+
+| change | compile? |
+|---|---|
+| a pod created, deleted, rescheduled; a Deployment scaled | no: ipcache and selector entries, an endpoint attach or relabel |
+| a pod or namespace relabelled | no: a new identity, its selector memberships, a relabel |
+| a new namespace, a new node | no |
+| a Service created or deleted | no: `svc_vips` |
+| a NetworkPolicy created, deleted, or its selectors, peers or ports edited | yes, one |
+| a pod whose named port (used by a policy) has a number no other pod had | yes, one |
+
+A compile is logged by the agent (`policy: compiling <version> (<reason>)`) and by `fd` (`reload: ok version=`), once per node. The e2e counts the latter.
+
+### The order of writes
+
+Pod churn is one `table batch` of everything added -- selectors, then the isolation sets, then the address caches, so the datapath never reads an identity no selector holds yet -- then the endpoint relabels, then one batch of everything removed in the reverse order. A policy change first brings every table both bundles have up to date, letting the isolation sets only **lose** members (a pod the new policy stops isolating is let go now; one it newly isolates waits for the rules that let its allowed traffic through), then writes the new tables' files full, compiles, loads, and completes. What `fd` holds is learned at start from the running bundle's manifest and the tables' own files, which are authoritative.
+
+### What is not enforced
+
+- **SCTP.** fwl has no SCTP match. A port with protocol SCTP allows nothing, and the agent logs a warning naming the policy.
+- **IPv6.** Pods get IPv4 only; an IPv6 ipBlock matches nothing, with a warning.
+- **Traffic from the node to its own pods** is always allowed, as most CNIs do and as kubelet probes need. The oracle and its truth tables encode this.
+- **Egress to non-pod backends through a ClusterIP**, above.
+
+## IV-A6: the translation oracle
+
+The three oracles of fwl prove that a compiled policy, given its tables, does what its text says. They cannot prove that the agent wrote the right text and the right contents for a cluster's NetworkPolicies. `agent/f_agent/oracle.py` is that proof's other half:
+
+- `Reference` evaluates NetworkPolicy straight from the API objects, with its own selector matching: no code is shared with `translate.py`, so a misreading there is not repeated here.
+- `Datapath` runs what the agent produced, **one plan per node** with each node's own numbering, through fwl's parser, analyzer and interpreter: the tables as `table_data`, `pkt.endpoint` the endpoint's identity, conntrack shared between one node's hooks as the BPF map is.
+- `check` compares them over every source, destination, protocol and port of a cluster, directly and through two ClusterIPs: the first packet, a retransmission that must not pass where the first did not, and the reply of every allowed connection.
+
+`agent/tests/corpus/netpol_truth.yaml` holds 23 cases in the upstream e2e / cyclonus model (namespaces x, y, z; pods a, b, c; ports 80 and 81 on TCP and UDP; two nodes; an outside address; each node's own address), each with its expected connectivity, which the reference must reproduce before the datapath is compared against it. Three planted defects go red: no sender-side ingress check, excepts ignored, a pod-selector peer that forgets its namespace; a fourth, no receiver-side egress check, opens every Service.
+
+**How far it goes.** It proves the translation into text and tables, through the interpreter, for the shapes in the corpus. It does not run the generated policy on BPF (the fwl corpus proves the interpreter and BPF agree for every construct the policy uses, and `tests/system/test_cni.py` and the e2e run it for real), it does not take the upstream `network-policy-api` conformance suite as input yet (the corpus is written in its model, by hand), and it does not cover what the agent does with time: ordering, restarts and 410s are `agent/tests/test_reconcile.py` and `agent/tests/test_kube.py`.
+
+## Datapath delivery
+
+IV-A3's `redirect to pods` -- delivering pod -> pod in the datapath, past the node's routing table -- is **off** by default (`f-agent --deliver` turns it on). With kube-proxy providing Services, the reply of a connection a pod made through a ClusterIP must go through the node's stack so kube-proxy can turn its source back into the ClusterIP; delivered straight to the client, it arrives from the backend's own address and the client's socket refuses it. Admitted traffic therefore takes the stack, as `allow` sends it. Delivery comes back with f's own service maps, which translate in the datapath.
+
+## Verified
+
+- **Unit:** `tests/test_cni_*.cc` (spec shapes, IPAM idempotence, exhaustion, release and reuse order, every verb against a fake kernel and a fake `fd`, ZMTP against libzmq); `agent/tests` (translation and churn, the reconciler's ordering against a fake `fd`, the informer against a fake API server including 410 Gone, the oracle and its corpus).
+- **System, as root:** `tests/system/test_cni.py` -- the real `fd` in a node namespace, the real `f-cni` executed as a runtime does, the agent's translation and reconciler: ADD, relabel, one compile per policy change and none per pod, DEL, CHECK, STATUS, and re-attach after an `fd` restart.
+- **A real cluster:** `tests/e2e/kind_cni.py`, kind with two nodes and no other CNI: nodes Ready and CoreDNS addressed by f-cni; pod -> pod on a node and across, by IP, ClusterIP and DNS; a NetworkPolicy enforced on the same node and across, one compile per node; scaling a Deployment 2 -> 6 -> 1 -> 3 with no compile and every replica policed; deletion restoring traffic; agent and `fd` restarts; egress through Services.
+
+## Operating
+
+```
+$ kubectl -n kube-system logs ds/f -c agent           # compiles, table writes, relabels
+$ kubectl -n kube-system logs ds/f -c fd | grep audit # every table write and endpoint change
+$ kubectl -n kube-system exec ds/f -c fd -- einheit-f show endpoints
+$ kubectl -n kube-system exec ds/f -c fd -- einheit-f show table iso_in
+$ kubectl -n kube-system exec ds/f -c agent -- cat /var/lib/f/agent/loaded.json   # selectors, by name
+```
+
+A clean stop of `fd` (a DaemonSet update) takes every endpoint off and lowers `net.ipv4.ip_forward`: the node stops forwarding pod traffic until the new `fd` is up and the agent has re-attached the endpoints, a few seconds. A crash leaves them attached and policed. Both are `fd`'s fail-closed rules (`docs/FWL_V04_SPEC.md`, "Attaching at runtime").
+
+## Not done yet
+
+Against "replace Cilium in a basic cluster":
+
+- **Services in the datapath** (ClusterIP with Maglev over runtime backend maps; then NodePort, `externalTrafficPolicy: Local`, session affinity, hairpin). kube-proxy is required, and egress policy to non-pod backends through a ClusterIP is not enforced.
+- **Encapsulation** (VXLAN / GENEVE) for nodes not on one L2, and with it cluster-wide identity allocation.
+- **Masquerade** of pod traffic leaving the cluster. Pods reach other pods, Services and nodes; reaching the internet needs the network to route the pod CIDR, or SNAT that f does not do yet.
+- **IPv6 / dual stack**, SCTP.
+- **An endpoints-only bundle**: today the generated policy also attaches a counting `@xdp` program to the node's uplink, because `fd` counts XDP interfaces to decide that it is armed.
+- **Uninstall**: deleting the DaemonSet leaves `05-f.conflist` behind, so new pods fail ADD until it is removed.
+- **Scale**: rules are walked first-match per packet; the (selector, proto, port) lowering into a lookup map is designed (`docs/FWL_V04_SPEC.md`) and not built. tcx attach costs 50-70 ms per pod.
+- **Observability**: per-flow verdicts, Hubble-grade export, `fctl health` for endpoints.
+- **Conformance**: the upstream NetworkPolicy and Service e2e suites have not been run.

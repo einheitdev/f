@@ -7,7 +7,11 @@
 #             that runs privileged, and several hundred MB of clang
 #             have no business in it (RELEASE_GAP_MAP I-B3).
 #   compiler  fwl, clang and the BPF headers, unprivileged. It writes
-#             bundles into /var/lib/f/compiled, which fd loads.
+#             bundles into /var/lib/f/compiled, which fd loads. It also
+#             carries f-agent, the Kubernetes node agent, because the
+#             agent compiles: it is the compiler sidecar of I-B3.
+#             f-cni, the CNI plugin, is in the runtime image, from which
+#             an init container copies it onto the node.
 #
 #   docker build -t f:dev .
 #   docker build -t f-compiler:dev --target compiler .
@@ -68,14 +72,15 @@ FROM ${BASE} AS compiler
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       python3 python3-lark python3-click python3-yaml \
-      clang llvm libbpf-dev tini \
+      clang llvm libbpf-dev tini iproute2 \
  && rm -rf /var/lib/apt/lists/*
-COPY --from=builder /out/usr/bin/fwl /usr/bin/fwl
+COPY --from=builder /out/usr/bin/fwl /out/usr/bin/f-agent /usr/bin/
 COPY --from=builder /out/usr/lib/f/python /usr/lib/f/python
 VOLUME ["/etc/f", "/var/lib/f"]
 # `fwl version` imports the grammar, lark and click: an image whose
-# compiler cannot start fails here rather than in a pod.
-RUN fwl version
+# compiler cannot start fails here rather than in a pod. The agent's
+# --help imports every module of it.
+RUN fwl version && f-agent --help >/dev/null
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/bin/fwl"]
 CMD ["--help"]
 
@@ -87,11 +92,13 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /out/usr/bin/fd /out/usr/bin/fctl \
      /out/usr/bin/f-confd /out/usr/bin/f-sysconf \
-     /out/usr/bin/einheit-f /out/usr/bin/einheit-f-ui /usr/bin/
+     /out/usr/bin/einheit-f /out/usr/bin/einheit-f-ui \
+     /out/usr/bin/f-cni /usr/bin/
 COPY --from=builder /out/usr/share/f /usr/share/f
 COPY --from=builder /out/usr/share/einheit-ui /usr/share/einheit-ui
 RUN mkdir -p /etc/f /var/lib/f/compiled /run/f \
- && fctl --help >/dev/null && einheit-f --help >/dev/null
+ && fctl --help >/dev/null && einheit-f --help >/dev/null \
+ && CNI_COMMAND=VERSION f-cni </dev/null >/dev/null
 
 # The three directories f writes (include/f/paths.h). The host's bpffs
 # is the fourth mount, at /sys/fs/bpf, and it is not declared here:

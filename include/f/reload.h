@@ -80,6 +80,18 @@ auto RunCompiler(std::string_view fwl_path,
 auto RevertPolicy(Engine& e, const std::string& version)
     -> std::expected<void, std::string>;
 
+/// Whether `version` may name a bundle directory under the compiled
+/// directory: one path component of letters, digits, `.`, `_` and `-`,
+/// not starting with `.` (so never `.`, `..` or the staged link).
+auto IsBundleVersionName(std::string_view version) -> bool;
+
+/// Load the already-compiled bundle `<compiled_dir>/<version>`: stage
+/// `current`, apply, commit, prune (kLoadBundle). What a reload does
+/// after its compile, without the compile. On any failure the running
+/// policy is untouched.
+auto LoadCompiledBundle(Engine& e, std::string_view version)
+    -> std::expected<ReloadResult, Error<ReloadError>>;
+
 auto ApplyBundle(Engine& e, std::string_view bundle_dir)
     -> std::expected<ReloadResult, Error<ReloadError>>;
 

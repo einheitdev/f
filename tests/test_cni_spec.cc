@@ -1,0 +1,246 @@
+/// @file test_cni_spec.cc
+/// @brief f-cni against the CNI 1.1 contract: environment, configuration,
+/// result and error shapes, version negotiation.
+
+#include <gtest/gtest.h>
+
+#include <map>
+#include <string>
+
+#include <nlohmann/json.hpp>
+
+#include "f/cni/spec.h"
+
+namespace f::cni {
+namespace {
+
+using json = nlohmann::json;
+
+auto EnvOf(std::map<std::string, std::string> vars) -> Getenv {
+  return [vars = std::move(vars)](const char* name) -> const char* {
+    auto it = vars.find(name);
+    return it == vars.end() ? nullptr : it->second.c_str();
+  };
+}
+
+auto Conf(std::string version = "1.0.0") -> json {
+  return json{{"cniVersion", version},
+              {"name", "f"},
+              {"type", "f-cni"},
+              {"ipam",
+               {{"type", "host-local"},
+                {"ranges", json::array({json::array(
+                               {json{{"subnet", "10.244.1.0/24"}}})})}}}};
+}
+
+TEST(CniEnv, AddNeedsContainerNetnsAndIfname) {
+  auto ok = ParseEnv(EnvOf({{"CNI_COMMAND", "ADD"},
+                            {"CNI_CONTAINERID", "abc123"},
+                            {"CNI_NETNS", "/var/run/netns/x"},
+                            {"CNI_IFNAME", "eth0"},
+                            {"CNI_ARGS",
+                             "K8S_POD_NAMESPACE=default;"
+                             "K8S_POD_NAME=web-1;IgnoreUnknown=1"}}));
+  ASSERT_TRUE(ok.has_value());
+  EXPECT_EQ(ok->command, Command::kAdd);
+  EXPECT_EQ(ok->args.at("K8S_POD_NAME"), "web-1");
+  EXPECT_EQ(ok->args.at("K8S_POD_NAMESPACE"), "default");
+
+  for (const char* missing : {"CNI_CONTAINERID", "CNI_NETNS", "CNI_IFNAME"}) {
+    std::map<std::string, std::string> vars{
+        {"CNI_COMMAND", "ADD"},
+        {"CNI_CONTAINERID", "abc123"},
+        {"CNI_NETNS", "/var/run/netns/x"},
+        {"CNI_IFNAME", "eth0"}};
+    vars.erase(missing);
+    auto r = ParseEnv(EnvOf(vars));
+    ASSERT_FALSE(r.has_value()) << missing;
+    EXPECT_EQ(r.error().code, ErrorCode::kInvalidEnv) << missing;
+  }
+}
+
+TEST(CniEnv, DelMayComeAfterTheNamespaceIsGone) {
+  auto r = ParseEnv(EnvOf({{"CNI_COMMAND", "DEL"},
+                           {"CNI_CONTAINERID", "abc123"},
+                           {"CNI_IFNAME", "eth0"}}));
+  EXPECT_TRUE(r.has_value());
+}
+
+TEST(CniEnv, VersionStatusAndGcNeedOnlyTheVerb) {
+  for (const char* verb : {"VERSION", "STATUS", "GC"}) {
+    EXPECT_TRUE(ParseEnv(EnvOf({{"CNI_COMMAND", verb}})).has_value()) << verb;
+  }
+}
+
+TEST(CniEnv, RefusesAnUnknownVerbAndMalformedIds) {
+  EXPECT_EQ(ParseEnv(EnvOf({{"CNI_COMMAND", "UP"}})).error().code,
+            ErrorCode::kInvalidEnv);
+  EXPECT_EQ(ParseEnv(EnvOf({})).error().code, ErrorCode::kInvalidEnv);
+  auto bad_id = ParseEnv(EnvOf({{"CNI_COMMAND", "DEL"},
+                                {"CNI_CONTAINERID", "-starts-with-dash"},
+                                {"CNI_IFNAME", "eth0"}}));
+  EXPECT_EQ(bad_id.error().code, ErrorCode::kInvalidEnv);
+  auto bad_if = ParseEnv(EnvOf({{"CNI_COMMAND", "DEL"},
+                                {"CNI_CONTAINERID", "abc"},
+                                {"CNI_IFNAME", "a-name-far-too-long"}}));
+  EXPECT_EQ(bad_if.error().code, ErrorCode::kInvalidEnv);
+}
+
+TEST(CniEnv, ContainerIdAndIfnameShapes) {
+  EXPECT_TRUE(ValidContainerId("a1b2_c.d-e"));
+  EXPECT_FALSE(ValidContainerId(""));
+  EXPECT_FALSE(ValidContainerId("_x"));
+  EXPECT_FALSE(ValidContainerId("a/b"));
+  EXPECT_TRUE(ValidIfName("eth0"));
+  EXPECT_TRUE(ValidIfName("123456789012345"));
+  EXPECT_FALSE(ValidIfName("1234567890123456"));
+  EXPECT_FALSE(ValidIfName("."));
+  EXPECT_FALSE(ValidIfName(".."));
+  EXPECT_FALSE(ValidIfName("a b"));
+  EXPECT_FALSE(ValidIfName("a/b"));
+  EXPECT_FALSE(ValidIfName("a:b"));
+}
+
+TEST(CniConf, ReadsTheRangeAndTheDefaults) {
+  auto c = ParseNetConf(Conf().dump(), Command::kAdd);
+  ASSERT_TRUE(c.has_value()) << c.error().msg;
+  EXPECT_EQ(c->range.subnet.prefix, 24);
+  EXPECT_EQ(FormatIpv4(c->range.start), "10.244.1.1");
+  EXPECT_EQ(FormatIpv4(c->range.end), "10.244.1.254");
+  EXPECT_EQ(c->socket, "/run/f/control.sock");
+  EXPECT_EQ(c->zone, "pods");
+  EXPECT_EQ(c->init_identity, 3u);
+  EXPECT_EQ(FormatIpv4(c->gateway), "169.254.1.1");
+  EXPECT_EQ(c->data_dir, "/var/lib/cni/networks");
+}
+
+TEST(CniConf, ReadsTheOptions) {
+  auto j = Conf();
+  j["mtu"] = 1450;
+  j["socket"] = "ipc:///run/f/x.sock";
+  j["zone"] = "vms";
+  j["initIdentity"] = 7;
+  j["ipam"]["ranges"][0][0]["rangeStart"] = "10.244.1.10";
+  j["ipam"]["ranges"][0][0]["rangeEnd"] = "10.244.1.20";
+  j["ipam"]["ranges"][0][0]["gateway"] = "10.244.1.10";
+  j["ipam"]["dataDir"] = "/tmp/x";
+  auto c = ParseNetConf(j.dump(), Command::kAdd);
+  ASSERT_TRUE(c.has_value()) << c.error().msg;
+  EXPECT_EQ(c->mtu, 1450);
+  EXPECT_EQ(c->socket, "/run/f/x.sock");
+  EXPECT_EQ(c->zone, "vms");
+  EXPECT_EQ(c->init_identity, 7u);
+  EXPECT_EQ(FormatIpv4(c->range.start), "10.244.1.10");
+  EXPECT_EQ(FormatIpv4(c->range.end), "10.244.1.20");
+  EXPECT_EQ(FormatIpv4(c->range.reserved), "10.244.1.10");
+  EXPECT_EQ(c->data_dir, "/tmp/x");
+}
+
+TEST(CniConf, VersionNegotiation) {
+  for (const char* v : {"0.3.0", "0.3.1", "0.4.0", "1.0.0", "1.1.0"}) {
+    EXPECT_TRUE(ParseNetConf(Conf(v).dump(), Command::kAdd).has_value()) << v;
+  }
+  auto old = ParseNetConf(Conf("0.2.0").dump(), Command::kAdd);
+  ASSERT_FALSE(old.has_value());
+  EXPECT_EQ(old.error().code, ErrorCode::kIncompatibleVersion);
+  // CHECK first exists in 0.4.0.
+  auto check = ParseNetConf(Conf("0.3.1").dump(), Command::kCheck);
+  ASSERT_FALSE(check.has_value());
+  EXPECT_EQ(check.error().code, ErrorCode::kIncompatibleVersion);
+  EXPECT_TRUE(ParseNetConf(Conf("0.4.0").dump(), Command::kCheck).has_value());
+}
+
+TEST(CniConf, RefusesWhatItCannotDo) {
+  EXPECT_EQ(ParseNetConf("not json", Command::kAdd).error().code,
+            ErrorCode::kDecodeFailure);
+  auto j = Conf();
+  j["ipam"]["type"] = "dhcp";
+  EXPECT_EQ(ParseNetConf(j.dump(), Command::kAdd).error().code,
+            ErrorCode::kUnsupportedField);
+  j = Conf();
+  j["ipam"]["ranges"][0][0]["subnet"] = "fd00::/64";
+  EXPECT_EQ(ParseNetConf(j.dump(), Command::kAdd).error().code,
+            ErrorCode::kInvalidConfig);
+  j = Conf();
+  j["ipam"]["ranges"][0][0]["rangeStart"] = "10.9.9.9";
+  EXPECT_EQ(ParseNetConf(j.dump(), Command::kAdd).error().code,
+            ErrorCode::kInvalidConfig);
+  j = Conf();
+  j.erase("name");
+  EXPECT_EQ(ParseNetConf(j.dump(), Command::kAdd).error().code,
+            ErrorCode::kInvalidConfig);
+  j = Conf();
+  j["initIdentity"] = 0;
+  EXPECT_EQ(ParseNetConf(j.dump(), Command::kAdd).error().code,
+            ErrorCode::kInvalidConfig);
+}
+
+TEST(CniConf, ReadsValidAttachmentsForGc) {
+  auto j = Conf("1.1.0");
+  j["cni.dev/valid-attachments"] =
+      json::array({json{{"containerID", "a"}, {"ifname", "eth0"}}});
+  auto c = ParseNetConf(j.dump(), Command::kGc);
+  ASSERT_TRUE(c.has_value()) << c.error().msg;
+  ASSERT_EQ(c->valid_attachments.size(), 1u);
+  EXPECT_EQ(c->valid_attachments[0].container_id, "a");
+}
+
+TEST(CniResult, ShapeFollowsTheVersion) {
+  AddResult r{"f0123456789ab", "aa:bb:cc:dd:ee:01", "eth0",
+              "aa:bb:cc:dd:ee:02", "/var/run/netns/x",
+              *ParseIpv4("10.244.1.7"), *ParseIpv4("169.254.1.1")};
+  const auto v1 = ResultJson(r, "1.1.0");
+  EXPECT_EQ(v1["cniVersion"], "1.1.0");
+  ASSERT_EQ(v1["interfaces"].size(), 2u);
+  EXPECT_EQ(v1["interfaces"][1]["sandbox"], "/var/run/netns/x");
+  EXPECT_FALSE(v1["interfaces"][0].contains("sandbox"));
+  EXPECT_EQ(v1["ips"][0]["address"], "10.244.1.7/32");
+  EXPECT_EQ(v1["ips"][0]["gateway"], "169.254.1.1");
+  EXPECT_EQ(v1["ips"][0]["interface"], 1);
+  EXPECT_FALSE(v1["ips"][0].contains("version"));
+  EXPECT_EQ(v1["routes"][0]["dst"], "0.0.0.0/0");
+  const auto v04 = ResultJson(r, "0.4.0");
+  EXPECT_EQ(v04["ips"][0]["version"], "4");
+}
+
+TEST(CniResult, VersionAndErrorShapes) {
+  const auto v = VersionJson();
+  EXPECT_EQ(v["cniVersion"], "1.1.0");
+  EXPECT_EQ(v["supportedVersions"].size(), 5u);
+  const auto e = ErrorJson({ErrorCode::kTryAgainLater, "busy", "why"},
+                           "1.0.0");
+  EXPECT_EQ(e["cniVersion"], "1.0.0");
+  EXPECT_EQ(e["code"], 11);
+  EXPECT_EQ(e["msg"], "busy");
+  EXPECT_EQ(e["details"], "why");
+  EXPECT_FALSE(ErrorJson({ErrorCode::kIoFailure, "x", ""}, "1.0.0")
+                   .contains("details"));
+}
+
+TEST(CniNames, HostVethIsDeterministicAndFitsIfnamsiz) {
+  const auto a = HostVethName("container-1", "eth0");
+  EXPECT_EQ(a, HostVethName("container-1", "eth0"));
+  EXPECT_NE(a, HostVethName("container-2", "eth0"));
+  EXPECT_NE(a, HostVethName("container-1", "net1"));
+  EXPECT_EQ(a.size(), 13u);
+  EXPECT_EQ(a[0], 'f');
+  EXPECT_TRUE(ValidIfName(a));
+}
+
+TEST(CniAddr, Ipv4AndPrefixes) {
+  EXPECT_EQ(FormatIpv4(*ParseIpv4("10.0.0.1")), "10.0.0.1");
+  EXPECT_FALSE(ParseIpv4("10.0.0").has_value());
+  EXPECT_FALSE(ParseIpv4("::1").has_value());
+  auto c = ParseCidr4("10.244.1.77/24");
+  ASSERT_TRUE(c.has_value());
+  EXPECT_EQ(FormatIpv4(c->network), "10.244.1.0");
+  EXPECT_EQ(FormatIpv4(c->Last()), "10.244.1.255");
+  EXPECT_TRUE(c->Contains(*ParseIpv4("10.244.1.200")));
+  EXPECT_FALSE(c->Contains(*ParseIpv4("10.244.2.1")));
+  EXPECT_FALSE(ParseCidr4("10.0.0.0/33").has_value());
+  EXPECT_TRUE(VersionAtLeast("1.0.0", 0, 4, 0));
+  EXPECT_FALSE(VersionAtLeast("0.3.1", 0, 4, 0));
+}
+
+}  // namespace
+}  // namespace f::cni

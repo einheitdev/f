@@ -4,8 +4,8 @@
 
 | image | target | runs | privilege |
 |---|---|---|---|
-| `f` | `runtime` (the default) | `fd`, `fctl`, `f-confd`, `f-sysconf`, `einheit-f`, `einheit-f-ui`, under `tini` | `fd` needs a privileged container; the rest do not |
-| `f-compiler` | `compiler` | `fwl`, `clang`, the BPF headers | none |
+| `f` | `runtime` (the default) | `fd`, `fctl`, `f-confd`, `f-sysconf`, `einheit-f`, `einheit-f-ui`, under `tini`; and `f-cni`, which an init container copies onto a Kubernetes node | `fd` needs a privileged container; the rest do not |
+| `f-compiler` | `compiler` | `fwl`, `clang`, the BPF headers; and `f-agent`, the Kubernetes node agent, which compiles | none for the compiler; the agent needs `NET_ADMIN` for its routes |
 
 They are separate because the compiler is several hundred MB of toolchain that has no business inside the one container that runs privileged. The compiler writes a bundle into `/var/lib/f/compiled`; `fd` loads `current` from there.
 
@@ -90,6 +90,8 @@ $ docker exec -it f einheit-f
 The image's `HEALTHCHECK` is `fctl health`: exit 0 means armed, 1 means `fd` answers and is not filtering, 2 means `fd` does not answer. The control socket is served from `fd`'s main loop, so an answer proves the loop is alive rather than only the process.
 
 ## Kubernetes
+
+As the cluster's CNI -- pod networking and NetworkPolicy on every node -- f is `deploy/k8s/f-cni.yaml`, described in [kubernetes.md](kubernetes.md). That one has been run, on kind. What follows is the other shape, f as a firewall on a dedicated node.
 
 `deploy/k8s/f.yaml` is an example DaemonSet for a dedicated node: the compiler as an init container, `fd` privileged on the host network with the host bpffs mounted `Bidirectional`, `einheit-f-ui` beside it bound to the node's loopback, and `fctl health` as the startup, readiness and liveness probe.
 

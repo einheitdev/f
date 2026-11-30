@@ -48,6 +48,15 @@ TEST(ProtocolTest, TheTableVerbsHaveTheirOwnNumbers) {
   EXPECT_EQ(static_cast<uint8_t>(Cmd::kTableBatch), 24);
 }
 
+TEST(ProtocolTest, TheEndpointAndLoadVerbsHaveTheirOwnNumbers) {
+  // f-cni and f-agent speak these numbers without linking this header
+  // (src/cni/fd_client.cc, agent/f_agent/fdctl.py): they must not move.
+  EXPECT_EQ(static_cast<uint8_t>(Cmd::kEndpointAttach), 25);
+  EXPECT_EQ(static_cast<uint8_t>(Cmd::kEndpointDetach), 26);
+  EXPECT_EQ(static_cast<uint8_t>(Cmd::kEndpointList), 27);
+  EXPECT_EQ(static_cast<uint8_t>(Cmd::kLoadBundle), 28);
+}
+
 TEST(ProtocolTest, RetiredOpcodesAreNotReused) {
   // 1, 2, 6, 7 and 8 were kApplyConfig, kGetCounters, kGetFirewall,
   // kGetRules and kClearCounters. Handing one of those numbers to a new
@@ -62,7 +71,9 @@ TEST(ProtocolTest, RetiredOpcodesAreNotReused) {
                       Cmd::kGetFwlRules, Cmd::kTableAdd,
                       Cmd::kTableDel, Cmd::kTableReplace,
                       Cmd::kTableList, Cmd::kTableReload,
-                      Cmd::kTableBatch}) {
+                      Cmd::kTableBatch, Cmd::kEndpointAttach,
+                      Cmd::kEndpointDetach, Cmd::kEndpointList,
+                      Cmd::kLoadBundle}) {
       EXPECT_NE(static_cast<uint8_t>(live), retired)
           << "opcode " << static_cast<int>(retired)
           << " belonged to the v0.1 single-program surface";
