@@ -90,13 +90,22 @@ SKIPS = (
 )
 
 
-def kind_config(node_storage=None):
+def kind_config(node_storage=None, dual_stack=False):
   """The kind cluster's config; with `node_storage`, each node's
   containerd keeps its images in a directory of its own under it, not
-  in docker's storage (the suites pull a few GB of images)."""
-  if not node_storage:
-    return KIND_CONFIG
+  in docker's storage (the suites pull a few GB of images). With
+  `dual_stack`, a pod and a service subnet of each family (IPv4
+  first, so the pods' primary address, which the suites probe, is
+  IPv4)."""
   out = KIND_CONFIG
+  if dual_stack:
+    out = out.replace(
+      "  podSubnet: 10.244.0.0/16\n  serviceSubnet: 10.96.0.0/16\n",
+      "  ipFamily: dual\n"
+      "  podSubnet: 10.244.0.0/16,fd00:10:244::/56\n"
+      "  serviceSubnet: 10.96.0.0/16,fd00:10:96::/112\n")
+  if not node_storage:
+    return out
   for role in ("control-plane", "worker"):
     out = out.replace(
       f"  - role: {role}\n",
@@ -269,7 +278,8 @@ def deploy(run, args, work):
     for role in ("control-plane", "worker"):
       (pathlib.Path(args.node_storage) / role).mkdir(parents=True,
                                                      exist_ok=True)
-  (work / "kind.yaml").write_text(kind_config(args.node_storage))
+  (work / "kind.yaml").write_text(kind_config(args.node_storage,
+                                              args.dual_stack))
   run.sh(args.kind, "create", "cluster", "--name", args.name, "--config",
          work / "kind.yaml", "--kubeconfig", work / "kubeconfig")
   # A local build (f:dev) is known to containerd as docker.io/library/...
@@ -374,6 +384,10 @@ def main():
                   help="keep each node's containerd (its images) in a "
                   "directory under this one rather than in docker's "
                   "storage; written as root, remove it with sudo")
+  ap.add_argument("--dual-stack", action="store_true",
+                  help="a dual-stack cluster (ipFamily: dual): every pod "
+                  "has an IPv6 address too, which the suites do not "
+                  "probe (their IPv6 specs stay skipped)")
   ap.add_argument("--reuse", action="store_true",
                   help="the cluster exists and f is deployed on it")
   ap.add_argument("--delete", action="store_true",

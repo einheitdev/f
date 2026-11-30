@@ -58,6 +58,20 @@ nodes:
   - role: worker
 """
 
+def kind_config(node_storage=None):
+  """The cluster's config; with `node_storage`, each node's containerd
+  keeps its images in DIR/<role> rather than in docker's storage."""
+  out = KIND_CONFIG
+  if not node_storage:
+    return out
+  for role in ("control-plane", "worker"):
+    out = out.replace(
+      f"  - role: {role}\n",
+      f"  - role: {role}\n    extraMounts:\n"
+      f"      - hostPath: {pathlib.Path(node_storage) / role}\n"
+      f"        containerPath: /var/lib/containerd\n")
+  return out
+
 POLICY = {
   "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
   "metadata": {"name": "server-from-frontend", "namespace": "demo"},
@@ -519,6 +533,9 @@ def main():
                   help="delete the cluster at the end")
   ap.add_argument("--docker", default="docker",
                   help="to look inside kind's node containers")
+  ap.add_argument("--node-storage", default="",
+                  help="keep each node's containerd under DIR/<role> "
+                  "(written as root; remove it with sudo)")
   args = ap.parse_args()
   work = pathlib.Path(args.work)
   run = Run(args.kind, args.kubectl, work / "kubeconfig", args.name)
@@ -531,7 +548,11 @@ def main():
                     args.compiler_image, manifest)
   try:
     if not args.reuse:
-      (work / "kind.yaml").write_text(KIND_CONFIG)
+      if args.node_storage:
+        for role in ("control-plane", "worker"):
+          (pathlib.Path(args.node_storage) / role).mkdir(parents=True,
+                                                         exist_ok=True)
+      (work / "kind.yaml").write_text(kind_config(args.node_storage))
       run.sh(args.kind, "create", "cluster", "--name", args.name,
              "--config", work / "kind.yaml", "--kubeconfig",
              work / "kubeconfig")
