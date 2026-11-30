@@ -103,7 +103,7 @@ class Agent:
   """The loop: wait for a change, translate, reconcile."""
 
   def __init__(self, args, fd, store, reconciler, allocator,
-               numbers=None):
+               numbers=None, ipv6_forwarding=node.ensure_ipv6_forwarding):
     self.args = args
     self.fd = fd
     self.store = store
@@ -114,12 +114,20 @@ class Agent:
     self.conf_written = False
     self.removing = False
     self.tunnel_mtu = None
+    # What has been said about IPv6, so it is said once per change.
+    self.ipv6_said = None
+    # Raises the node's IPv6 forwarding (injected: tests run on a box
+    # whose sysctls are not theirs to change).
+    self.ipv6_forwarding = ipv6_forwarding
 
   def once(self, cluster):
     """One reconciliation pass over `cluster`."""
     records = reconcile.read_records(self.args.record_dir)
     extra = {f"{r.get('namespace')}/{r.get('pod')}": r["address"]
              for r in records.values() if r.get("namespace")}
+    extra6 = {f"{r.get('namespace')}/{r.get('pod')}": r["address6"]
+              for r in records.values()
+              if r.get("namespace") and r.get("address6")}
     t0 = time.monotonic()
     me = cluster.nodes.get(self.args.node_name)
     if self._tunnel and me is not None:
@@ -135,7 +143,9 @@ class Agent:
         and not self.rec.uplink):
       self.find_uplink(me)
     plan = translate.translate(cluster, self.allocator, self.rec.config,
-                               extra, numbers=self.numbers)
+                               extra, numbers=self.numbers,
+                               extra_pod_ips6=extra6)
+    self.check_ipv6(cluster, me)
     # One node forgets the label sets nobody has: the first by name.
     collect = getattr(self.allocator, "collect", None)
     if (collect is not None and cluster.nodes
@@ -158,6 +168,11 @@ class Agent:
                          tunnel=self.tunnel_route(me))
       except Exception as exc:  # noqa: BLE001 - logged, retried next pass
         LOG.warning("routes: %s", exc)
+      if translate.dual_stack(cluster, self.rec.config):
+        try:
+          node.sync_routes(cluster.nodes, self.args.node_name, family=6)
+        except Exception as exc:  # noqa: BLE001 - logged, retried next pass
+          LOG.warning("routes (IPv6): %s", exc)
     me = cluster.nodes.get(self.args.node_name)
     # Sticky: once the pre-stop hook has decided f is being removed and
     # taken the configuration away, this loop must not put it back in
@@ -167,11 +182,66 @@ class Agent:
       self.removing = True
     if (self.rec.ready and me and me.pod_cidr and self.args.cni_conf_dir
         and not self.removing):
+      # IPv6 for this node's pods once the policy that polices it runs:
+      # `plan` was translated for a dual-stack cluster, so the bundle
+      # `fd` holds now has the IPv6 tables and checks.
+      cidr6 = (me.pod_cidr6
+               if translate.dual_stack(cluster, self.rec.config) else None)
       doc = node.conflist(me.pod_cidr, mtu=self.pod_mtu(),
-                          zone=self.args.zone, socket=self.args.fd_socket)
+                          zone=self.args.zone, socket=self.args.fd_socket,
+                          pod_cidr6=cidr6)
       if node.write_conflist(self.args.cni_conf_dir, doc):
         LOG.info("cni: wrote %s for podCIDR %s", os.path.join(
-          self.args.cni_conf_dir, node.CONFLIST), me.pod_cidr)
+          self.args.cni_conf_dir, node.CONFLIST),
+          f"{me.pod_cidr} and {cidr6}" if cidr6 else me.pod_cidr)
+
+  def check_ipv6(self, cluster, me):
+    """Say what IPv6 the pods get, once per change; on a dual-stack
+    node, make sure the node forwards IPv6."""
+    has6 = any(n.pod_cidr6 for n in cluster.nodes.values())
+    config = self.rec.config
+    if not has6:
+      state = "none"
+    elif self._tunnel:
+      state = "tunnel"
+    elif not config.ipv6:
+      state = "off"
+    else:
+      state = "dual"
+    forwarding = None
+    if state == "dual" and me is not None and me.pod_cidr6:
+      forwarding = self.ipv6_forwarding()
+      if forwarding == "raised":
+        LOG.warning("ipv6: raised net.ipv6.conf.all.forwarding to 1: the "
+                    "node routes its pods' IPv6. Interfaces with "
+                    "accept_ra=1 now ignore router advertisements")
+    if (state, forwarding) == self.ipv6_said:
+      return
+    self.ipv6_said = (state, forwarding)
+    if forwarding == "absent":
+      LOG.error("ipv6: this node has no IPv6 (no %s), but its podCIDRs "
+                "include %s: f-cni's ADD fails until it has",
+                node.IPV6_FORWARDING, me.pod_cidr6)
+    elif forwarding == "refused":
+      LOG.error("ipv6: net.ipv6.conf.all.forwarding is 0 on this node and "
+                "the agent cannot raise it (/proc/sys is read-only here): "
+                "pods' IPv6 does not leave the node until it is set "
+                "(sysctl -w net.ipv6.conf.all.forwarding=1; kubeadm "
+                "requires it of a dual-stack node)")
+    if state == "tunnel":
+      LOG.warning("ipv6: the cluster is dual-stack, but routing: tunnel "
+                  "carries IPv4 only. Pods get IPv4 addresses only, an "
+                  "IPv6 ipBlock matches nothing, and the kubelet reports "
+                  "each pod with one IP. Use routing: native for IPv6 "
+                  "(docs/kubernetes.md)")
+    elif state == "off":
+      LOG.warning("ipv6: the cluster is dual-stack, but IPv6 is turned "
+                  "off (ipv6: \"0\"): pods get IPv4 addresses only")
+    elif state == "dual":
+      LOG.info("ipv6: dual-stack; pods get an IPv6 address too (podCIDR "
+               "%s), policed as IPv4 is. IPv6 Services and IPv6 traffic "
+               "out of the cluster are not translated",
+               me.pod_cidr6 if me is not None else "unknown")
 
   @property
   def _tunnel(self):
@@ -340,6 +410,11 @@ def build_parser():
                       "masqueraded (the service CIDR, a routed network)")
   p.add_argument("--no-routes", dest="routes", action="store_false",
                  help="do not route other nodes' podCIDRs")
+  p.add_argument("--no-ipv6", dest="ipv6", action="store_false",
+                 default=env("F_IPV6", "1") != "0",
+                 help="give pods IPv4 only, even on a dual-stack cluster "
+                      "(where some node has an IPv6 podCIDR, pods get an "
+                      "IPv6 address too)")
   p.add_argument("--no-socket-lb", dest="socket_lb", action="store_false",
                  default=env("F_SOCKET_LB", "1") != "0",
                  help="do not translate ClusterIPs for the node's own "
@@ -417,7 +492,7 @@ def main(argv=None):
     node_name=args.node_name, table_dir=args.table_dir, zone=args.zone,
     deliver=args.deliver, nodeports=args.nodeports,
     masquerade=args.masquerade, routing=args.routing,
-    sockets=args.socket_lb,
+    sockets=args.socket_lb, ipv6=args.ipv6,
     cluster_cidrs=tuple(c.strip() for c in args.cluster_cidrs.split(",")
                         if c.strip()))
   if config.tunnel and args.identities != "cluster":
@@ -426,12 +501,13 @@ def main(argv=None):
     return 2
   addrs = api_addresses(args)
   LOG.info("node %s, zone %s, routing %s, identities per %s, delivery %s, "
-           "NodePorts %s, masquerade %s, socket LB %s, API %s",
+           "NodePorts %s, masquerade %s, socket LB %s, IPv6 %s, API %s",
            config.node_name, config.zone, config.routing, args.identities,
            "on" if config.deliver else "off",
            "on" if config.nodeports else "off",
            "on" if config.masquerade else "off",
            "on" if config.sockets else "off",
+           "where the cluster has it" if config.ipv6 else "off",
            ", then ".join(f"{h}:{p}" for h, p in addrs if h))
   if args.pre_stop:
     namespace = args.namespace or _sa_namespace()

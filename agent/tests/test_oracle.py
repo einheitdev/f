@@ -160,10 +160,10 @@ def test_the_oracle_catches_a_missing_sender_side_check():
   cluster = oracle.cluster_from_doc(case_doc(case))
   real = translate._drop_unless
 
-  def without(guard, terms, site):
+  def without(guard, terms, site, families=(4,)):
     if site == "ingress_at_sender":
       return []
-    return real(guard, terms, site)
+    return real(guard, terms, site, families)
   translate._drop_unless = without
   try:
     bad = oracle.check(cluster, FWL, ends_of(cluster), [("TCP", 80)])

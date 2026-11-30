@@ -72,6 +72,19 @@ because CIDRs nest. A separate table from the pods' ipcache because an
 ipBlock matches a pod's address too (the upstream e2e suite selects
 pods by `/32` ipBlocks), and one address cannot carry both identities in
 one table.
+
+**IPv6** (a dual-stack cluster: some node has an IPv6 podCIDR, and the
+routing is native). Every pod has an IPv6 address beside its IPv4 one,
+under the same identity. The address caches have an IPv6 twin each,
+`ipcache6` and `cidrcache6`, and every check that reads an address is
+written once per family: a rule allows a connection of either family
+whose addresses its peers name, an ipBlock only its own family's. The
+checks that read no address -- `pkt.endpoint`, the ports -- are shared.
+Conntrack tracks IPv6 because the policy parses it (`conntrack6`), so a
+reply is admitted on IPv6 exactly as on IPv4. A cluster with no IPv6
+podCIDR gets exactly the IPv4 text it always did. Services and
+masquerade are IPv4's alone: an IPv6 ClusterIP is not translated, and a
+pod's IPv6 packet leaves the cluster with its own address.
 """
 
 import dataclasses
@@ -133,11 +146,23 @@ class Config:
   # translated at connect / sendmsg by fd's cgroup programs, so the node
   # needs no kube-proxy for its own traffic either.
   sockets: bool = True
+  # IPv6 for pods where the cluster has an IPv6 pod network (some node
+  # has an IPv6 podCIDR). The tunnel carries no IPv6, so `routing:
+  # tunnel` never has it, whatever this says.
+  ipv6: bool = True
 
   @property
   def tunnel(self):
     """Whether pods reach other nodes' pods through the tunnel."""
     return self.routing == "tunnel"
+
+def dual_stack(cluster, config):
+  """Whether pods get IPv6 too: some node has an IPv6 podCIDR, IPv6 is
+  not turned off, and the routing is native (the tunnel carries IPv4
+  only)."""
+  if config is None or not config.ipv6 or config.tunnel:
+    return False
+  return any(n.pod_cidr6 for n in cluster.nodes.values())
 
 def has_uplink(config):
   """Whether the node's uplink is an endpoints zone of the policy."""
@@ -205,9 +230,16 @@ class BlockSel:
   cidr: str
   excepts: tuple = ()
 
+  @property
+  def family(self):
+    """4 or 6: the family of every address the block can match."""
+    return ipaddress.ip_network(self.cidr).version
+
   def contains(self, prefix):
     """Whether every address of `prefix` is in the block."""
     net = ipaddress.ip_network(prefix)
+    if net.version != self.family:
+      return False
     if not net.subnet_of(ipaddress.ip_network(self.cidr)):
       return False
     return not any(net.subnet_of(ipaddress.ip_network(e))
@@ -276,7 +308,7 @@ def policy_types(spec):
     return list(spec["policyTypes"])
   return ["Ingress"] + (["Egress"] if "egress" in spec else [])
 
-def _peer(peer, namespace, warnings, where):
+def _peer(peer, namespace, warnings, where, ipv6=False):
   if "ipBlock" in peer:
     block = peer["ipBlock"] or {}
     cidr = block.get("cidr", "")
@@ -286,9 +318,10 @@ def _peer(peer, namespace, warnings, where):
       warnings.append(f"{where}: ipBlock {cidr!r} is not a prefix; it "
                       "matches nothing")
       return None
-    if net.version != 4:
-      warnings.append(f"{where}: ipBlock {cidr} is IPv6, which this "
-                      "version does not enforce; it matches nothing")
+    if net.version == 6 and not ipv6:
+      warnings.append(f"{where}: ipBlock {cidr} is IPv6, and the cluster's "
+                      "pods have no IPv6 (no node has an IPv6 podCIDR, or "
+                      "routing is tunnel); it matches nothing")
       return None
     excepts = []
     for e in block.get("except") or []:
@@ -297,7 +330,7 @@ def _peer(peer, namespace, warnings, where):
       except ValueError:
         warnings.append(f"{where}: except {e!r} is not a prefix; ignored")
         continue
-      if en.version == 4:
+      if en.version == net.version:
         excepts.append(str(en))
     return BlockSel(str(net), tuple(sorted(set(excepts))))
   pod = peer.get("podSelector")
@@ -323,11 +356,12 @@ def _port(port, warnings, where):
     value = int(value)
   return proto, value, end
 
-def terms_for(policy, universe, warnings):
+def terms_for(policy, universe, warnings, ipv6=False):
   """The (direction, Term) pairs one NetworkPolicy allows.
 
   `universe` is every IdentityKey in the cluster, which named ports
-  resolve against.
+  resolve against. `ipv6`: the cluster's pods have IPv6, so an IPv6
+  ipBlock is a peer rather than nothing.
   """
   spec = policy.spec
   subject = PodSel.make(policy.namespace, spec.get("podSelector") or {})
@@ -343,7 +377,8 @@ def terms_for(policy, universe, warnings):
       peers = rule.get(peer_field) or []
       ports = rule.get("ports") or []
       peer_list = ["any"] if not peers else [
-        p for p in (_peer(x or {}, policy.namespace, warnings, where)
+        p for p in (_peer(x or {}, policy.namespace, warnings, where,
+                          ipv6)
                     for x in peers) if p is not None]
       port_list = [None] if not ports else [
         p for p in (_port(x or {}, warnings, where) for x in ports)
@@ -424,8 +459,21 @@ _SITES = {
                      "ident(pkt.src_ip, cidrcache) in {}"),
 }
 
-def _term_cond(term, site):
+def _v6(read):
+  """The IPv6 spelling of one address read of `_SITES`."""
+  return (read.replace("pkt.src_ip,", "pkt.src_ip6,")
+          .replace("pkt.dst_ip,", "pkt.dst_ip6,")
+          .replace(", ipcache)", ", ipcache6)")
+          .replace(", cidrcache)", ", cidrcache6)"))
+
+def _term_cond(term, site, family=4):
+  """One term as a condition at `site`, for packets of `family`; None
+  when the term cannot match that family (an ipBlock of the other)."""
   local_t, pod_t, block_t = _SITES[site]
+  if family == 6:
+    local_t, pod_t, block_t = _v6(local_t), _v6(pod_t), _v6(block_t)
+  if isinstance(term.peer, BlockSel) and term.peer.family != family:
+    return None
   conds = [local_t.format(term.local.name())]
   if isinstance(term.peer, PodSel):
     conds.append(pod_t.format(term.peer.name()))
@@ -434,9 +482,15 @@ def _term_cond(term, site):
   conds += _port_cond(term)
   return " and ".join(conds)
 
-def _drop_unless(guard, terms, site):
-  """`drop if <guard> and not (<any term>)`, one term per line."""
-  conds = sorted({_term_cond(t, site) for t in terms})
+def _drop_unless(guard, terms, site, families=(4,)):
+  """`drop if <guard> and not (<any term>)`, one term per line.
+
+  `families`: the address families the guard admits packets of. A term
+  is written once per family it can match; one that reads no address
+  (an "any" peer, its ports) is the same text for both, written once.
+  """
+  conds = sorted({c for f in families for t in terms
+                  if (c := _term_cond(t, site, f)) is not None})
   if not conds:
     return [f"drop if {guard}"]
   lines = [f"drop if {guard} and not ("]
@@ -454,8 +508,14 @@ def _table(name, kind, max_entries, table_dir, valued=False, extra=""):
           f"  source = \"{table_dir}/{name}.txt\"\n  writable = true\n}}\n")
 
 def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
-           npolicies):
-  """The policy text. Deterministic: the same inputs, the same bytes."""
+           npolicies, dual=False, use_cidrcache6=False):
+  """The policy text. Deterministic: the same inputs, the same bytes.
+
+  `dual`: the pods have IPv6 too, so the address caches have their
+  IPv6 twins and every address check is written for both families.
+  Without it the text is the IPv4 policy it always was.
+  """
+  families = (4, 6) if dual else (4,)
   out = [
     "# The cluster's NetworkPolicies, written by f-agent. Do not edit:",
     "# the agent rewrites this file, and recompiles only when it changes.",
@@ -470,6 +530,12 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
   if use_cidrcache:
     out.append(_table("cidrcache", "cidr4", CIDRCACHE_MAX, config.table_dir,
                       valued=True))
+  if dual:
+    out.append(_table("ipcache6", "cidr6", IPCACHE_MAX, config.table_dir,
+                      valued=True))
+  if use_cidrcache6:
+    out.append(_table("cidrcache6", "cidr6", CIDRCACHE_MAX,
+                      config.table_dir, valued=True))
   out.append(_table("services", "service", SERVICES_MAX, config.table_dir,
                     extra="  backends = svc_backends\n"))
   out.append(_table("svc_backends", "backend", SVC_BACKENDS_MAX,
@@ -552,9 +618,15 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
     f"@tc_ingress({config.zone})",
     "allow if conntrack(pkt).state in [established, related]",
   ]
-  out += _drop_unless("pkt.endpoint in iso_eg", egress_terms, "egress")
+  out += _drop_unless("pkt.endpoint in iso_eg", egress_terms, "egress",
+                      families)
   out += _drop_unless("ident(pkt.dst_ip, ipcache) in iso_in", ingress_terms,
                       "ingress_at_sender")
+  if dual:
+    # Written even with no term: besides the check, it is what makes
+    # this hook parse IPv6, and so track IPv6 flows in conntrack6.
+    out += _drop_unless("ident(pkt.dst_ip6, ipcache6) in iso_in",
+                        ingress_terms, "ingress_at_sender", (6,))
   out += [
     admit,
     "",
@@ -566,8 +638,12 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
     "allow if conntrack(pkt).state in [established, related]",
     f"allow if ident(pkt.src_ip, ipcache) == {ids.HOST}",
   ]
+  if dual:
+    # The node's IPv6 addresses; also what makes this hook track IPv6.
+    out.append(f"allow if ident(pkt.src_ip6, ipcache6) == {ids.HOST}")
   out += _drop_unless("pkt.endpoint in iso_in", ingress_terms,
-                      "ingress_tunnel" if config.tunnel else "ingress")
+                      "ingress_tunnel" if config.tunnel else "ingress",
+                      families)
   out += ["allow", ""]
   return "\n".join(out)
 
@@ -579,7 +655,8 @@ def _pick_pods(cluster, extra):
   """Pods with an address, one per address.
 
   `extra` are local pods f-cni has attached that the API has not given
-  an address yet (pod key -> address), from the CNI records.
+  an address yet (pod key -> address), from the CNI records. A pod is
+  keyed by its IPv4 address; its IPv6 one rides along (`ip6`).
   """
   by_ip = {}
   for pod in sorted(cluster.pods.values(), key=lambda p: p.key):
@@ -628,14 +705,28 @@ def node_map(cluster):
     out.add(f"{addr}/32={addr}")
   return out
 
+def _pod_ips6(by_ip, extra6):
+  """{IPv6 address: pod key}: the IPv6 address of every pod with an IPv4
+  one, and f-cni's records for those the API has not addressed yet
+  (`extra6`, pod key -> IPv6 address). One pod per address, as for
+  IPv4: the pod that owns the IPv4 address owns its IPv6 one."""
+  out = {}
+  for pod in by_ip.values():
+    ip6 = pod.ip6 or extra6.get(pod.key, "")
+    if ip6:
+      out.setdefault(str(ipaddress.IPv6Address(ip6)), pod.key)
+  return out
+
 def translate(cluster, allocator, config, extra_pod_ips=None,
-              numbers=None):
+              numbers=None, extra_pod_ips6=None):
   """Translate a cluster snapshot into a Plan, allocating identities.
 
   `numbers` numbers the Service frontends (services.Numbers); a fresh,
-  unsaved one when None.
+  unsaved one when None. `extra_pod_ips6` are the IPv6 addresses of
+  f-cni's records (pod key -> address), on a dual-stack node.
   """
   warnings = []
+  dual = dual_stack(cluster, config)
   by_ip = _pick_pods(cluster, extra_pod_ips or {})
   # A cluster-wide allocator numbers every new label set in one write.
   prepare = getattr(allocator, "prepare", None)
@@ -659,7 +750,7 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
     for d in policy_types(spec):
       if d in subjects:
         subjects[d].append(subject)
-    for direction, term in terms_for(policy, universe, warnings):
+    for direction, term in terms_for(policy, universe, warnings, dual):
       (ingress_terms if direction == "Ingress" else egress_terms).append(term)
 
   pod_sels, block_sels = {}, {}
@@ -671,10 +762,12 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
       block_sels[t.peer.name()] = t.peer
   selectors = {**pod_sels, **block_sels}
 
-  # The cidrcache: one identity per prefix any ipBlock names.
+  # The cidrcaches: one identity per prefix any ipBlock names, in the
+  # table of its family.
   prefixes = sorted({p for b in block_sels.values()
                      for p in (b.cidr,) + b.excepts},
-                    key=lambda p: ipaddress.ip_network(p))
+                    key=lambda p: (ipaddress.ip_network(p).version,
+                                   ipaddress.ip_network(p)))
   cidr_ids = {}
   for p in prefixes:
     cidr_ids[p] = allocator.get("cidr", p)
@@ -700,6 +793,28 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
       pod_ips.add(ip)
   tables["ipcache"] = ipcache
   roles["ipcache"] = "ipcache"
+  if dual:
+    # The same identities, by IPv6 address: every pod's /128 and the
+    # nodes' own IPv6 addresses.
+    ipcache6 = set()
+    pod_ips6 = _pod_ips6(by_ip, extra_pod_ips6 or {})
+    keyed = {p.key: p for p in by_ip.values()}
+    for ip6, key in pod_ips6.items():
+      ident = pod_idents.get(key, ids.INIT)
+      ipcache6.add(f"{ip6}/128={ident}")
+    for key, ip6 in sorted((extra_pod_ips6 or {}).items()):
+      addr = str(ipaddress.IPv6Address(ip6))
+      if key not in keyed and addr not in pod_ips6:
+        ipcache6.add(f"{addr}/128={ids.INIT}")
+        pod_ips6[addr] = key
+    for node in cluster.nodes.values():
+      ident = ids.HOST if node.name == config.node_name else ids.REMOTE_NODE
+      for addr in node.internal_ips6:
+        addr = str(ipaddress.IPv6Address(addr))
+        if addr not in pod_ips6:
+          ipcache6.add(f"{addr}/128={ident}")
+    tables["ipcache6"] = ipcache6
+    roles["ipcache6"] = "ipcache"
   if config.masquerade:
     tables["cluster"] = cluster_ranges(cluster, config.cluster_cidrs)
     roles["cluster"] = "cluster"
@@ -714,9 +829,17 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
   roles["services"] = "service"
   tables["svc_backends"] = backs
   roles["svc_backends"] = "backend"
-  if block_sels:
-    tables["cidrcache"] = {f"{p}={i}" for p, i in cidr_ids.items()}
+  cidrs4 = {p: i for p, i in cidr_ids.items()
+            if ipaddress.ip_network(p).version == 4}
+  cidrs6 = {p: i for p, i in cidr_ids.items() if p not in cidrs4}
+  use_cidrcache = any(b.family == 4 for b in block_sels.values())
+  use_cidrcache6 = any(b.family == 6 for b in block_sels.values())
+  if use_cidrcache:
+    tables["cidrcache"] = {f"{p}={i}" for p, i in cidrs4.items()}
     roles["cidrcache"] = "cidrcache"
+  if use_cidrcache6:
+    tables["cidrcache6"] = {f"{p}={i}" for p, i in cidrs6.items()}
+    roles["cidrcache6"] = "cidrcache"
   for direction, name in (("Ingress", "iso_in"), ("Egress", "iso_eg")):
     members = {str(ids.INIT)}
     for key, ident in universe.items():
@@ -732,7 +855,8 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
     roles[name] = "selector"
 
   text = render(config, ingress_terms, egress_terms, selectors,
-                bool(block_sels), len(cluster.policies))
+                use_cidrcache, len(cluster.policies), dual=dual,
+                use_cidrcache6=use_cidrcache6)
   return Plan(text=text, tables=tables, roles=roles,
               selectors={n: s.describe() for n, s in selectors.items()},
               pod_idents=pod_idents, warnings=warnings,

@@ -62,15 +62,18 @@ def test_an_uninstall_removes_the_conflist_plugin_and_routes(tmp_path):
   client = FakeClient(404)
   assert uninstall.pre_stop(
     client, "kube-system", "f", str(conf), str(bins), str(run),
-    node_name="n1", sync_routes=lambda nodes, me: routed.append((nodes, me)))
+    node_name="n1",
+    sync_routes=lambda nodes, me, family=4: routed.append(
+      (nodes, me, family)))
   assert client.paths == ["/apis/apps/v1/namespaces/kube-system/"
                           "daemonsets/f"]
   assert not (conf / node.CONFLIST).exists()
   assert not (bins / "f-cni").exists()
   # Another plugin is not f's to remove.
   assert (bins / "bridge").exists()
-  # Every route of the agent's goes: no node wants any.
-  assert routed == [({}, "n1")]
+  # Every route of the agent's goes, of both families: no node wants
+  # any.
+  assert routed == [({}, "n1", 4), ({}, "n1", 6)]
   assert uninstall.uninstalling(str(run))
   assert (run / uninstall.DECISION).read_text() == "uninstall\n"
 

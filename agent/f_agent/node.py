@@ -22,6 +22,13 @@ f-cni-config, docs/kubernetes.md "Routing"):
 Either way the routes carry their own protocol number, so the agent can
 tell its routes from the node's own and remove only those whose node is
 gone, and a change of mode replaces them in place.
+
+**IPv6** (a dual-stack cluster, natively routed): the conflist gives
+f-cni the node's IPv6 podCIDR as a second range set, and every other
+node's IPv6 podCIDR is routed via that node's IPv6 InternalIP, with the
+same protocol number. The node must forward IPv6
+(`net.ipv6.conf.all.forwarding`, which kubeadm already requires of a
+dual-stack node); the agent raises it if it is not, and says so.
 """
 
 import ipaddress
@@ -44,8 +51,12 @@ VXLAN_PORT = 8472
 VXLAN_OVERHEAD = 50
 
 def conflist(pod_cidr, mtu=1500, zone="pods", socket="/run/f/control.sock",
-             record_dir="/run/f/cni", init_identity=3):
-  """The CNI network configuration list for this node."""
+             record_dir="/run/f/cni", init_identity=3, pod_cidr6=None):
+  """The CNI network configuration list for this node. `pod_cidr6`, on
+  a dual-stack node: its IPv6 podCIDR, a second range set."""
+  ranges = [[{"subnet": pod_cidr}]]
+  if pod_cidr6:
+    ranges.append([{"subnet": pod_cidr6}])
   return {
     "cniVersion": "1.0.0",
     "name": "f",
@@ -58,7 +69,7 @@ def conflist(pod_cidr, mtu=1500, zone="pods", socket="/run/f/control.sock",
       "initIdentity": init_identity,
       "ipam": {
         "type": "host-local",
-        "ranges": [[{"subnet": pod_cidr}]],
+        "ranges": ranges,
         "dataDir": "/var/lib/cni/networks",
       },
     }],
@@ -89,19 +100,22 @@ def remove_conflist(conf_dir):
   except FileNotFoundError:
     pass
 
-def desired_routes(nodes, self_name, tunnel=None):
+def desired_routes(nodes, self_name, tunnel=None, family=4):
   """{podCIDR: route} for every other node with both, where a route is
   {"via": address} (native) or {"dev": device, "src": address} into the
-  tunnel (`tunnel` = {"dev", "src"})."""
+  tunnel (`tunnel` = {"dev", "src"}). `family` 6: the IPv6 podCIDRs, via
+  the nodes' IPv6 InternalIPs (native only: the tunnel is IPv4's)."""
   out = {}
   for node in nodes.values():
-    if node.name == self_name or not node.pod_cidr or not node.internal_ips:
+    cidr, addrs = ((node.pod_cidr6, node.internal_ips6) if family == 6
+                   else (node.pod_cidr, node.internal_ips))
+    if node.name == self_name or not cidr or not addrs:
       continue
-    dst = str(ipaddress.ip_network(node.pod_cidr, strict=False))
-    if tunnel:
+    dst = str(ipaddress.ip_network(cidr, strict=False))
+    if tunnel and family == 4:
       out[dst] = {"dev": tunnel["dev"], "src": tunnel["src"]}
-    else:
-      out[dst] = {"via": node.internal_ips[0]}
+    elif not tunnel:
+      out[dst] = {"via": str(ipaddress.ip_address(addrs[0]))}
   return out
 
 def default_run(argv):
@@ -109,10 +123,11 @@ def default_run(argv):
   return subprocess.run(argv, check=True, capture_output=True,
                         text=True).stdout
 
-def current_routes(run=default_run):
+def current_routes(run=default_run, family=4):
   """The agent's routes now: {dst: route}, as `desired_routes` says."""
   out = {}
-  text = run(["ip", "-j", "-4", "route", "show", "proto", str(ROUTE_PROTO)])
+  text = run(["ip", "-j", f"-{family}", "route", "show", "proto",
+              str(ROUTE_PROTO)])
   for r in json.loads(text or "[]"):
     if not r.get("dst"):
       continue
@@ -127,18 +142,19 @@ def _route_argv(route):
     return ["via", route["via"]]
   return ["dev", route["dev"], "src", route["src"]]
 
-def sync_routes(nodes, self_name, run=default_run, tunnel=None):
-  """Make the agent's routes the desired ones; the changes made."""
-  want = desired_routes(nodes, self_name, tunnel)
-  have = current_routes(run)
+def sync_routes(nodes, self_name, run=default_run, tunnel=None, family=4):
+  """Make the agent's routes of `family` the desired ones; the changes
+  made."""
+  want = desired_routes(nodes, self_name, tunnel, family)
+  have = current_routes(run, family)
   changes = []
   for dst, route in sorted(want.items()):
     if have.get(dst) != route:
-      run(["ip", "-4", "route", "replace", dst] + _route_argv(route)
+      run(["ip", f"-{family}", "route", "replace", dst] + _route_argv(route)
           + ["proto", str(ROUTE_PROTO)])
       changes.append(f"+{dst} {' '.join(_route_argv(route))}")
   for dst in sorted(set(have) - set(want)):
-    run(["ip", "-4", "route", "del", dst, "proto", str(ROUTE_PROTO)])
+    run(["ip", f"-{family}", "route", "del", dst, "proto", str(ROUTE_PROTO)])
     changes.append(f"-{dst}")
   for c in changes:
     LOG.info("route %s", c)
@@ -164,6 +180,32 @@ def remove_tunnel(name=TUNNEL_DEVICE, run=default_run):
   """Delete the device, and the routes into it with it."""
   if link_exists(name):
     run(["ip", "link", "del", name])
+
+IPV6_FORWARDING = "/proc/sys/net/ipv6/conf/all/forwarding"
+
+def ensure_ipv6_forwarding(path=IPV6_FORWARDING):
+  """Make the node forward IPv6. Pods' IPv6 between nodes is routed by
+  the node. `all.forwarding` also makes the node ignore router
+  advertisements on interfaces whose accept_ra is 1 -- which is why
+  kubeadm checks it rather than setting it, and why the agent logs that
+  it did.
+
+  Returns "on" (it was), "raised", "absent" (the node has no IPv6) or
+  "refused" (it is off and cannot be written: a container whose
+  /proc/sys is read-only, as the agent's is unless privileged).
+  """
+  try:
+    with open(path, encoding="utf-8") as fh:
+      if fh.read().strip() == "1":
+        return "on"
+  except FileNotFoundError:
+    return "absent"
+  try:
+    with open(path, "w", encoding="utf-8") as fh:
+      fh.write("1\n")
+  except OSError:
+    return "refused"
+  return "raised"
 
 def link_mtu(ifname, sys_net="/sys/class/net"):
   """The MTU of interface `ifname`, or None."""

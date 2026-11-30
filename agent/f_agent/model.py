@@ -64,6 +64,9 @@ class Pod:
   phase: str = ""
   # (name, protocol, number) of every named container port.
   ports: tuple = ()
+  # The pod's IPv6 address, on a dual-stack cluster; "" otherwise. A
+  # pod is keyed by its IPv4 address (`ip`); this is its second.
+  ip6: str = ""
 
   @property
   def key(self):
@@ -93,10 +96,18 @@ class Pod:
           ports.append((p["name"], p.get("protocol", "TCP"),
                         int(p["containerPort"])))
     ip = status.get("podIP", "") or ""
+    ip6 = ""
+    if ":" in ip:
+      ip6, ip = ip, ""
     for entry in status.get("podIPs", []) or []:
       addr = entry.get("ip", "")
       if addr and ":" not in addr:
         ip = addr
+        break
+    for entry in status.get("podIPs", []) or []:
+      addr = entry.get("ip", "")
+      if ":" in addr:
+        ip6 = addr
         break
     return cls(namespace=meta.get("namespace", "default"),
                name=meta.get("name", ""), uid=meta.get("uid", ""),
@@ -104,7 +115,7 @@ class Pod:
                node=spec.get("nodeName", "") or "",
                host_network=bool(spec.get("hostNetwork", False)),
                phase=status.get("phase", "") or "",
-               ports=tuple(sorted(set(ports))))
+               ports=tuple(sorted(set(ports))), ip6=ip6)
 
 @dataclasses.dataclass
 class Namespace:
@@ -124,26 +135,42 @@ class Namespace:
 
 @dataclasses.dataclass
 class Node:
-  """A node: its addresses and its pod CIDR."""
+  """A node: its addresses and its pod CIDRs, one per family.
+
+  `internal_ips` and `pod_cidr` are IPv4; on a dual-stack cluster the
+  node also has `internal_ips6` and `pod_cidr6` (Node.spec.podCIDRs
+  holds one range per family).
+  """
   name: str
   internal_ips: tuple = ()
   pod_cidr: str = ""
+  internal_ips6: tuple = ()
+  pod_cidr6: str = ""
 
   @classmethod
   def from_api(cls, obj):
     """From a v1 Node object."""
     meta = obj.get("metadata", {})
     spec = obj.get("spec", {})
-    addrs = tuple(a["address"]
-                  for a in obj.get("status", {}).get("addresses", []) or []
-                  if a.get("type") == "InternalIP"
-                  and ":" not in a.get("address", ""))
+    internal = [a.get("address", "")
+                for a in obj.get("status", {}).get("addresses", []) or []
+                if a.get("type") == "InternalIP"]
+    addrs = tuple(a for a in internal if a and ":" not in a)
+    addrs6 = tuple(a for a in internal if ":" in a)
     cidr = spec.get("podCIDR", "") or ""
+    cidr6 = ""
+    if ":" in cidr:
+      cidr6, cidr = cidr, ""
     for c in spec.get("podCIDRs", []) or []:
       if ":" not in c:
         cidr = c
         break
-    return cls(name=meta.get("name", ""), internal_ips=addrs, pod_cidr=cidr)
+    for c in spec.get("podCIDRs", []) or []:
+      if ":" in c:
+        cidr6 = c
+        break
+    return cls(name=meta.get("name", ""), internal_ips=addrs, pod_cidr=cidr,
+               internal_ips6=addrs6, pod_cidr6=cidr6)
 
 @dataclasses.dataclass
 class Policy:
