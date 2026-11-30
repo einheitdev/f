@@ -1,0 +1,143 @@
+"""IV-A6: the truth tables, the reference against them, and the
+translation against the reference through fwl's interpreter."""
+
+import copy
+import dataclasses
+import fnmatch
+import pathlib
+
+import pytest
+import yaml
+
+from fwl import analyzer, ast, interpreter, parser, pkt
+
+from f_agent import oracle
+from f_agent import translate
+
+CORPUS = pathlib.Path(__file__).parent / "corpus" / "netpol_truth.yaml"
+DOC = yaml.safe_load(CORPUS.read_text())
+FWL = type("Fwl", (), {"analyzer": analyzer, "ast": ast,
+                       "interpreter": interpreter, "parser": parser,
+                       "pkt": pkt})
+PROBES = [("TCP", 80), ("TCP", 81), ("UDP", 80), ("UDP", 81)]
+
+def case_doc(case):
+  """The base cluster with the case's pod overrides and policies."""
+  cluster = copy.deepcopy(DOC["cluster"])
+  for key, pod in cluster["pods"].items():
+    pod.setdefault("ports", copy.deepcopy(cluster["ports"]))
+    pod.update(copy.deepcopy((case.get("pods") or {}).get(key, {})))
+  return {"cluster": cluster, "policies": case.get("policies") or []}
+
+def ends_of(cluster):
+  """Every pod, the outside address and each node's own address."""
+  ends = [oracle.End(pod=k) for k in sorted(cluster.pods)]
+  ends.append(oracle.End(ip=DOC["cluster"]["others"]["ext"]))
+  for name, n in sorted(cluster.nodes.items()):
+    ends.append(oracle.End(ip=n.internal_ips[0], node=name))
+  return ends
+
+def name_of(end):
+  if end.pod:
+    return end.pod
+  return f"node:{end.node}" if end.node else "ext"
+
+def expected(rules, cluster, src, dst):
+  """The verdict a case's ordered [verdict, "src -> dst"] rules give."""
+  verdict = None
+  for v, pattern in rules:
+    s, d = (x.strip() for x in pattern.split("->"))
+    if s == "host":
+      ok_s = (src.node is not None and dst.pod is not None
+              and cluster.pods[dst.pod].node == src.node)
+    else:
+      ok_s = fnmatch.fnmatchcase(name_of(src), s)
+    if ok_s and fnmatch.fnmatchcase(name_of(dst), d):
+      verdict = v == "allow"
+  assert verdict is not None, f"no rule covers {name_of(src)} -> " \
+                              f"{name_of(dst)}"
+  return verdict
+
+CASES = DOC["cases"]
+
+@pytest.mark.parametrize("case", CASES, ids=[c["name"] for c in CASES])
+def test_reference_reproduces_the_truth_table(case):
+  cluster = oracle.cluster_from_doc(case_doc(case))
+  ref = oracle.Reference(cluster)
+  ends = ends_of(cluster)
+  wrong = []
+  for probe, rules in case["expect"].items():
+    proto, port = probe.split("/")
+    for s in ends:
+      for d in ends:
+        if s == d or (s.pod is None and d.pod is None):
+          continue
+        want = expected(rules, cluster, s, d)
+        got = ref.allowed(s, d, proto, int(port))
+        if got != want:
+          wrong.append(f"{probe} {name_of(s)} -> {name_of(d)}: "
+                       f"table {want}, reference {got}")
+  assert not wrong, "\n".join(wrong)
+
+@pytest.mark.parametrize("case", CASES, ids=[c["name"] for c in CASES])
+def test_datapath_agrees_with_the_reference(case):
+  cluster = oracle.cluster_from_doc(case_doc(case))
+  bad = oracle.check(cluster, FWL, ends_of(cluster), PROBES)
+  assert not bad, "\n".join(bad[:40])
+
+def test_the_oracle_catches_a_missing_sender_side_check():
+  """Vacuity: drop the sender-side ingress check and the oracle sees it.
+
+  Without it, the conntrack entry the sender's hook creates for the
+  very first packet makes that packet `established` at a receiver on
+  the same node, whatever the receiver's policy: every same-node pod
+  reaches y/b, and only the pods of the other node are refused.
+  """
+  case = next(c for c in CASES if "destination refuses" in c["name"])
+  cluster = oracle.cluster_from_doc(case_doc(case))
+  real = translate._drop_unless
+
+  def without(guard, terms, site):
+    if site == "ingress_at_sender":
+      return []
+    return real(guard, terms, site)
+  translate._drop_unless = without
+  try:
+    bad = oracle.check(cluster, FWL, ends_of(cluster), [("TCP", 80)])
+  finally:
+    translate._drop_unless = real
+  same_node = {"x/a", "x/c", "z/a", "z/c"}
+  assert {b.split(" ")[0] for b in bad} == same_node, bad
+  assert all("-> y/b" in b and "datapath True" in b for b in bad), bad
+
+def test_the_oracle_catches_an_except_ignored():
+  """Vacuity: a block selector that ignores its excepts goes red."""
+  case = next(c for c in CASES if c["name"] == "ipBlock with an except, "
+              "ingress")
+  cluster = oracle.cluster_from_doc(case_doc(case))
+  real = translate.BlockSel.contains
+
+  def ignoring(self, prefix):
+    return real(dataclasses.replace(self, excepts=()), prefix)
+  translate.BlockSel.contains = ignoring
+  try:
+    bad = oracle.check(cluster, FWL, ends_of(cluster), [("TCP", 80)])
+  finally:
+    translate.BlockSel.contains = real
+  assert any("10.244.2" in b or "x/b -> x/a" in b or "y/a -> x/a" in b
+             for b in bad), bad
+
+def test_the_oracle_catches_a_selector_without_its_namespace():
+  """Vacuity: a podSelector peer that forgets its namespace goes red."""
+  case = next(c for c in CASES if c["name"] == "two peers are OR")
+  cluster = oracle.cluster_from_doc(case_doc(case))
+  real = translate.PodSel.matches
+
+  def loose(self, key):
+    return real(dataclasses.replace(self, namespace=None), key)
+  translate.PodSel.matches = loose
+  try:
+    bad = oracle.check(cluster, FWL, ends_of(cluster), [("TCP", 80)])
+  finally:
+    translate.PodSel.matches = real
+  assert bad
