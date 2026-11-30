@@ -418,41 +418,16 @@ auto ApplyBundle(Engine& e, std::string_view bundle_dir)
           dir.string()));
 }
 
-auto ReloadFromSource(Engine& e)
+namespace {
+
+/// The half of a reload after the compile: stage `current`, apply the
+/// bundle, commit `current`, prune. Shared by ReloadFromSource and
+/// LoadCompiledBundle so a bundle compiled elsewhere goes on through
+/// exactly the steps one compiled here does.
+auto InstallBundle(Engine& e, const std::string& version)
     -> std::expected<ReloadResult, Error<ReloadError>> {
-  if (e.watcher.source_path.empty()
-      || e.watcher.compiled_dir.empty()) {
-    return MakeError(ReloadError::kIoError,
-                     "watcher not configured");
-  }
-
-  auto version = MakeVersionId(e.watcher.compiled_dir);
-  auto bundle_dir =
+  const auto bundle_dir =
       std::filesystem::path(e.watcher.compiled_dir) / version;
-
-  std::error_code ec;
-  std::filesystem::create_directories(bundle_dir, ec);
-  if (ec) {
-    return MakeError(
-        ReloadError::kIoError,
-        std::format("mkdir {}: {}",
-                    bundle_dir.string(), ec.message()));
-  }
-
-  spdlog::info("reload: compiling {} -> {}",
-               e.watcher.source_path, bundle_dir.string());
-
-  // v0.4: `fwl compile --bundle` signals success via exit status
-  // and the bundle's manifest.json (validated in ApplyBundle) —
-  // there is no JSON envelope on stdout anymore.
-  auto compiled = RunCompiler(
-      e.watcher.fwl_path,
-      e.watcher.source_path,
-      bundle_dir.string());
-  if (!compiled) {
-    return std::unexpected(compiled.error());
-  }
-
   // `current` is what the next boot loads and what a confirmed reload
   // records as pending. It used to be moved AFTER the attach, with a
   // failure only logged: the kernel ran the new policy, `current`
@@ -514,6 +489,86 @@ auto ReloadFromSource(Engine& e)
 
   spdlog::info("reload: ok version={}", applied->version);
   return applied;
+}
+
+}  // namespace
+
+auto IsBundleVersionName(std::string_view version) -> bool {
+  if (version.empty() || version.size() > 128 || version[0] == '.') {
+    return false;
+  }
+  for (char c : version) {
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+                    c == '-';
+    if (!ok) return false;
+  }
+  return true;
+}
+
+auto LoadCompiledBundle(Engine& e, std::string_view version)
+    -> std::expected<ReloadResult, Error<ReloadError>> {
+  if (e.watcher.compiled_dir.empty()) {
+    return MakeError(ReloadError::kIoError,
+                     "no compiled directory is configured "
+                     "(fd.yaml watch.compiled_dir)");
+  }
+  if (!IsBundleVersionName(version)) {
+    return MakeError(
+        ReloadError::kManifestInvalid,
+        std::format("'{}' is not a bundle version: one directory name "
+                    "under {}, of letters, digits, '.', '_' and '-'",
+                    version, e.watcher.compiled_dir));
+  }
+  const auto dir = std::filesystem::path(e.watcher.compiled_dir) /
+                   std::string(version);
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(dir / "manifest.json", ec)) {
+    return MakeError(ReloadError::kManifestInvalid,
+                     std::format("{} holds no manifest.json: not a "
+                                 "compiled bundle",
+                                 dir.string()));
+  }
+  spdlog::info("reload: loading the compiled bundle {}", dir.string());
+  return InstallBundle(e, std::string(version));
+}
+
+auto ReloadFromSource(Engine& e)
+    -> std::expected<ReloadResult, Error<ReloadError>> {
+  if (e.watcher.source_path.empty()
+      || e.watcher.compiled_dir.empty()) {
+    return MakeError(ReloadError::kIoError,
+                     "watcher not configured");
+  }
+
+  auto version = MakeVersionId(e.watcher.compiled_dir);
+  auto bundle_dir =
+      std::filesystem::path(e.watcher.compiled_dir) / version;
+
+  std::error_code ec;
+  std::filesystem::create_directories(bundle_dir, ec);
+  if (ec) {
+    return MakeError(
+        ReloadError::kIoError,
+        std::format("mkdir {}: {}",
+                    bundle_dir.string(), ec.message()));
+  }
+
+  spdlog::info("reload: compiling {} -> {}",
+               e.watcher.source_path, bundle_dir.string());
+
+  // v0.4: `fwl compile --bundle` signals success via exit status
+  // and the bundle's manifest.json (validated in ApplyBundle) —
+  // there is no JSON envelope on stdout anymore.
+  auto compiled = RunCompiler(
+      e.watcher.fwl_path,
+      e.watcher.source_path,
+      bundle_dir.string());
+  if (!compiled) {
+    return std::unexpected(compiled.error());
+  }
+
+  return InstallBundle(e, version);
 }
 
 }  // namespace f

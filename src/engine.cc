@@ -400,6 +400,33 @@ auto HandleRequest(Engine& e, const std::string& req_str)
           {"program_updated", r->program_updated},
       }).dump();
     }
+    case Cmd::kLoadBundle: {
+      // A bundle compiled by someone else -- the CNI agent -- loaded
+      // through the reload path's own stage / apply / commit, so the
+      // two cannot disagree about what `current` means.
+      const auto j = json::parse(req_str.substr(1), nullptr, false);
+      if (j.is_discarded() || !j.is_object() || !j.contains("version") ||
+          !j["version"].is_string()) {
+        return json({{"error",
+                      "payload is {\"version\": \"<bundle directory>\"}"}})
+            .dump();
+      }
+      if (e.confirm.armed) {
+        return json({{"error",
+                      "a confirmed reload is waiting; confirm it, or let "
+                      "it revert, before loading another bundle"}})
+            .dump();
+      }
+      auto r = LoadCompiledBundle(e, j["version"].get<std::string>());
+      if (!r) {
+        return json({{"error", r.error().message}}).dump();
+      }
+      return json({
+          {"status", "loaded"},
+          {"version", r->version},
+          {"program_updated", r->program_updated},
+      }).dump();
+    }
     case Cmd::kReloadProgConfirmed: {
       const std::string arg = req_str.substr(1);
       long minutes = 0;

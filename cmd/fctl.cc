@@ -11,6 +11,7 @@
 #include <thread>
 
 #include <CLI/CLI.hpp>
+#include <nlohmann/json.hpp>
 #include <zmq.hpp>
 
 #include "f/engine.h"
@@ -20,13 +21,13 @@
 namespace {
 
 auto SendCmd(const std::string& addr, f::Cmd cmd,
-             const std::string& payload = "")
+             const std::string& payload = "", int timeout_ms = 3000)
     -> std::string {
   zmq::context_t ctx(1);
   zmq::socket_t sock(ctx, zmq::socket_type::req);
   sock.set(zmq::sockopt::linger, 0);
-  sock.set(zmq::sockopt::rcvtimeo, 3000);
-  sock.set(zmq::sockopt::sndtimeo, 3000);
+  sock.set(zmq::sockopt::rcvtimeo, timeout_ms);
+  sock.set(zmq::sockopt::sndtimeo, timeout_ms);
 
   try {
     sock.connect(addr);
@@ -74,6 +75,13 @@ int main(int argc, char** argv) {
   bool quiet = false;
   health->add_flag("-q,--quiet", quiet, "Print nothing; exit status only");
   app.add_subcommand("stop", "Stop engine");
+  auto* load = app.add_subcommand(
+      "load", "Load an already-compiled bundle under the compiled "
+              "directory and make it current (no compile)");
+  std::string load_version;
+  load->add_option("version", load_version,
+                   "The bundle's directory name, e.g. v-20261130T1015Z")
+      ->required();
 
   CLI11_PARSE(app, argc, argv);
 
@@ -102,6 +110,15 @@ int main(int argc, char** argv) {
                    h.reason);
     }
     return static_cast<int>(h.code);
+  }
+
+  if (name == "load") {
+    const std::string reply =
+        SendCmd(socket_addr, f::Cmd::kLoadBundle,
+                nlohmann::json{{"version", load_version}}.dump(),
+                120000);
+    std::println("{}", reply);
+    return reply.find("\"error\"") == std::string::npos ? 0 : 1;
   }
 
   if (name == "stop") {

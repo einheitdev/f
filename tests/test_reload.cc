@@ -104,6 +104,50 @@ TEST(ReloadApplyBundle, AManifestWithNoProgramsIsRefused) {
 
 // v0.4 § 6.2: the routing signal ApplyBundle and EngineInit use to
 // decide whether a directory holds a loadable bundle at all.
+TEST(LoadCompiledBundle, VersionNamesAreOneSafeComponent) {
+  EXPECT_TRUE(IsBundleVersionName("20261130T101500Z-3fa2c1"));
+  EXPECT_TRUE(IsBundleVersionName("v-1"));
+  EXPECT_TRUE(IsBundleVersionName("a.b_c"));
+  EXPECT_FALSE(IsBundleVersionName(""));
+  EXPECT_FALSE(IsBundleVersionName("."));
+  EXPECT_FALSE(IsBundleVersionName(".."));
+  EXPECT_FALSE(IsBundleVersionName(".current.new"));
+  EXPECT_FALSE(IsBundleVersionName("../etc"));
+  EXPECT_FALSE(IsBundleVersionName("a/b"));
+  EXPECT_FALSE(IsBundleVersionName("current version"));
+  EXPECT_FALSE(IsBundleVersionName(std::string(129, 'a')));
+}
+
+TEST(LoadCompiledBundle, RefusesWithoutACompiledDirectory) {
+  Engine e;
+  auto r = LoadCompiledBundle(e, "v-1");
+  ASSERT_FALSE(r.has_value());
+  EXPECT_NE(r.error().message.find("compiled directory"),
+            std::string::npos);
+}
+
+TEST(LoadCompiledBundle, RefusesAPathAndAMissingBundle) {
+  const auto base = fs::temp_directory_path() /
+                    ("f_load_" + std::to_string(::getpid()));
+  fs::create_directories(base / "compiled" / "empty");
+  Engine e;
+  e.watcher.compiled_dir = (base / "compiled").string();
+  auto escape = LoadCompiledBundle(e, "../x");
+  ASSERT_FALSE(escape.has_value());
+  EXPECT_NE(escape.error().message.find("not a bundle version"),
+            std::string::npos);
+  auto missing = LoadCompiledBundle(e, "nope");
+  ASSERT_FALSE(missing.has_value());
+  EXPECT_NE(missing.error().message.find("no manifest.json"),
+            std::string::npos);
+  auto empty = LoadCompiledBundle(e, "empty");
+  ASSERT_FALSE(empty.has_value());
+  // Nothing was staged: `current` was never touched.
+  EXPECT_FALSE(fs::exists(base / "compiled" / ".current.new"));
+  EXPECT_FALSE(fs::exists(base / "compiled" / "current"));
+  fs::remove_all(base);
+}
+
 TEST(ZoneBundleRouting, MultiZoneManifestDetected) {
   auto tmp = fs::temp_directory_path() / "fwl_multizone_detect";
   fs::remove_all(tmp);
