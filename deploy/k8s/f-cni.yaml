@@ -37,7 +37,15 @@
 # must be given the API server's own address. Set `api-host` (an IP:
 # the agent resolves through the cluster DNS, which is a Service too) and
 # `api-port` in the f-cni-config ConfigMap below. `nodeports: "1"` serves
-# NodePorts on each node's uplink, to that node's own backends.
+# NodePorts on each node's uplink: `externalTrafficPolicy: Local` to that
+# node's own backends, `Cluster` to every backend, one on another node
+# reached from the node's address.
+#
+# Pods' traffic to outside the cluster leaves each node from the node's
+# address (masquerade). `masquerade: "0"` turns that off for a network
+# that routes the pod CIDRs; `cluster-cidrs` names ranges beyond the
+# nodes' podCIDRs and addresses that are inside the cluster too (the
+# service CIDR, a routed network), comma-separated.
 #
 # Images: replace ghcr.io/einheitdev/f:0.6.0 and f-compiler:0.6.0 with what
 # `ci/build.py image` built (and `kind load docker-image`ed) or the
@@ -96,6 +104,10 @@ data:
   #   api-port: "6443"
   # NodePorts on each node's uplink:
   #   nodeports: "1"
+  # Masquerade (on unless "0"), and ranges inside the cluster beyond
+  # the nodes' podCIDRs and addresses:
+  #   masquerade: "0"
+  #   cluster-cidrs: "10.96.0.0/12"
   # No file watcher and no compile in fd: the agent compiles and hands
   # fd the bundle (opcode 28, `fctl load`).
   fd.yaml: |
@@ -306,6 +318,18 @@ spec:
                 configMapKeyRef:
                   name: f-cni-config
                   key: nodeports
+                  optional: true
+            - name: F_MASQUERADE
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: masquerade
+                  optional: true
+            - name: F_CLUSTER_CIDRS
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: cluster-cidrs
                   optional: true
           lifecycle:
             # Only a deletion of the DaemonSet removes the CNI

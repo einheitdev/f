@@ -119,10 +119,40 @@ def link_exists(name):
 def uplink_of(addresses, run=default_run):
   """The interface that holds one of `addresses` (the node's
   InternalIPs), or None: where NodePorts arrive."""
+  return uplink_and_address_of(addresses, run)[0]
+
+def uplink_and_address_of(addresses, run=default_run):
+  """(interface, address): the interface that holds one of `addresses`
+  (the node's InternalIPs) and which one, or (None, None). The address
+  is the uplink zone's: what masquerade and SNAT translate to."""
   text = run(["ip", "-j", "-4", "addr", "show"])
   want = set(addresses)
   for link in json.loads(text or "[]"):
     for a in link.get("addr_info") or []:
       if a.get("local") in want:
-        return link.get("ifname")
-  return None
+        return link.get("ifname"), a.get("local")
+  return None, None
+
+def mac_of(ifname, sys_net="/sys/class/net"):
+  """The MAC address of interface `ifname`, or None."""
+  try:
+    with open(os.path.join(sys_net, ifname, "address"),
+              encoding="utf-8") as fh:
+      return fh.read().strip() or None
+  except OSError:
+    return None
+
+# The masquerade's ports (FWL_V04_SPEC.md § Masquerade): a range above
+# Linux's default ephemeral range, so the node's own sockets never hold
+# one. A node whose range reaches into it can see a masqueraded flow's
+# reply and its own socket's collide.
+MASQ_PORT_FIRST = 61440
+
+def ephemeral_ports(path="/proc/sys/net/ipv4/ip_local_port_range"):
+  """(first, last) of the node's ephemeral port range, or None."""
+  try:
+    with open(path, encoding="utf-8") as fh:
+      first, last = (int(x) for x in fh.read().split()[:2])
+    return first, last
+  except (OSError, ValueError):
+    return None
