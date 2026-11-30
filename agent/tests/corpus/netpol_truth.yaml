@@ -39,8 +39,8 @@ cluster:
     - {name: serve-81-udp, protocol: UDP, port: 81}
   others:
     ext: 192.0.2.10
-  # ClusterIP -> the backend kube-proxy picks. Every pod is probed
-  # through each, as well as directly.
+  # ClusterIP -> its one backend, which the sender's own veth translates
+  # to. Every pod is probed through each, as well as directly.
   services:
     10.96.0.10: z/a
     10.96.0.11: y/b

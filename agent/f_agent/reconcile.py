@@ -39,6 +39,7 @@ import subprocess
 import tempfile
 
 from f_agent import identity as ids
+from f_agent import translate
 
 LOG = logging.getLogger("f-agent.reconcile")
 
@@ -66,9 +67,23 @@ def _norm(role, entry):
     key, value = entry.split(sep, 1) if sep else entry.split(None, 1)
     net = ipaddress.ip_network(key.strip(), strict=False)
     return str(net), int(value.strip(), 0)
-  if role == "vips":
-    return str(ipaddress.ip_address(entry.strip().split("/")[0])), None
+  if role == "service":
+    # `<vip>:<port>/<proto>=<n>[+affinity]`, or the file's `<key> <n>`.
+    text = entry.strip()
+    key, value = text.split("=", 1) if "=" in text else text.split(None, 1)
+    return _norm_frontend(key.strip()), value.strip()
+  if role == "backend":
+    number, rest = entry.strip().split("/", 1)
+    addr, port = rest.rsplit(":", 1)
+    return (f"{int(number)}/{ipaddress.IPv4Address(addr)}:{int(port)}",
+            None)
   return str(int(entry.strip(), 0)), None
+
+def _norm_frontend(key):
+  """`<vip>:<port>/<proto>`, canonical."""
+  rest, proto = key.rsplit("/", 1)
+  addr, port = rest.rsplit(":", 1)
+  return f"{ipaddress.IPv4Address(addr)}:{int(port)}/{proto.lower()}"
 
 def read_table_file(path, role):
   """The entries of a table's source file, as {key: value}."""
@@ -104,12 +119,17 @@ def _desired(plan, name):
   return dict(_norm(role, e) for e in plan.tables[name])
 
 def _entry(role, key, value):
-  return f"{key}={value}" if role in ("ipcache", "cidrcache") else key
+  return f"{key}={value}" if role in _VALUED else key
+
+# The roles whose entries carry a value.
+_VALUED = ("ipcache", "cidrcache", "service")
 
 # The order tables are written in a batch of additions; removals go in
-# the reverse order.
-_ROLE_ORDER = {"selector": 0, "iso": 1, "vips": 2, "cidrcache": 3,
-               "ipcache": 4}
+# the reverse order. A Service's backends land before its frontend, so
+# `fd` has derived its selection before a packet can find the frontend;
+# a frontend goes before its backends.
+_ROLE_ORDER = {"selector": 0, "iso": 1, "backend": 2, "service": 3,
+               "cidrcache": 4, "ipcache": 5}
 
 class Reconciler:
   """The agent's model of `fd`, and the writes that move it to a Plan."""
@@ -130,6 +150,9 @@ class Reconciler:
     self.compiles = 0
     self.failed_hash = None
     self.ready = False
+    # NodePorts: the node's uplink, attached to the uplink endpoints
+    # zone so NodePorts are translated as they arrive (node.uplink_of).
+    self.uplink = None
 
   # -- What fd has -----------------------------------------------------------
 
@@ -255,7 +278,7 @@ class Reconciler:
           k, v = _norm(role, e)
           self.have[name][k] = v
         else:
-          valued = role in ("ipcache", "cidrcache")
+          valued = role in _VALUED
           key = _norm(role, f"{e}=0" if valued else e)[0]
           self.have[name].pop(key, None)
 
@@ -357,6 +380,14 @@ class Reconciler:
     """
     rows = {r.get("endpoint"): r for r in listed.get("endpoints", [])}
     attaches, stale = [], []
+    if self.config.nodeports and self.uplink:
+      # The node's own interface: no address to deliver to and none to
+      # hold its sources to (the zone checks none), the host identity.
+      row = rows.get(self.uplink)
+      if (row is None or not row.get("present", True)
+          or row.get("zone") != translate.UPLINK_ZONE):
+        attaches.append({"ifname": self.uplink, "ident": ids.HOST,
+                         "zone": translate.UPLINK_ZONE})
     for host, rec in sorted(records.items()):
       if not link_exists(host):
         stale.append(host)

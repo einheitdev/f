@@ -164,12 +164,44 @@ class Policy:
     return cls(namespace=meta.get("namespace", "default"),
                name=meta.get("name", ""), spec=obj.get("spec", {}) or {})
 
+@dataclasses.dataclass(frozen=True)
+class ServicePort:
+  """One port of a Service, as its frontends and backends are keyed."""
+  name: str
+  port: int
+  protocol: str
+  # A number, or the name of a container port (resolved by the
+  # EndpointSlice controller, whose slices carry the number).
+  target_port: object = None
+  node_port: int = 0
+
+def _ipv4s(values):
+  keep = []
+  for ip in values:
+    try:
+      if ip and ipaddress.ip_address(ip).version == 4:
+        keep.append(ip)
+    except ValueError:
+      continue
+  return tuple(keep)
+
 @dataclasses.dataclass
 class Service:
-  """A Service's ClusterIPs (IPv4), which kube-proxy translates."""
+  """A Service: its ClusterIPs (IPv4) and ports, which f translates."""
   namespace: str
   name: str
   cluster_ips: tuple = ()
+  ports: tuple = ()
+  # sessionAffinity: ClientIP.
+  affinity: bool = False
+  type: str = "ClusterIP"
+  # externalTrafficPolicy: Local.
+  local_only: bool = False
+
+  @property
+  def key(self):
+    """namespace/name."""
+    return f"{self.namespace}/{self.name}"
 
   @classmethod
   def from_api(cls, obj):
@@ -177,15 +209,69 @@ class Service:
     meta = obj.get("metadata", {})
     spec = obj.get("spec", {}) or {}
     ips = list(spec.get("clusterIPs") or [spec.get("clusterIP") or ""])
-    keep = []
-    for ip in ips:
-      try:
-        if ip and ipaddress.ip_address(ip).version == 4:
-          keep.append(ip)
-      except ValueError:
-        continue
+    ports = tuple(ServicePort(
+        name=p.get("name", "") or "", port=int(p.get("port", 0) or 0),
+        protocol=(p.get("protocol") or "TCP").upper(),
+        target_port=p.get("targetPort"),
+        node_port=int(p.get("nodePort", 0) or 0))
+        for p in spec.get("ports") or [] if p.get("port"))
     return cls(namespace=meta.get("namespace", "default"),
-               name=meta.get("name", ""), cluster_ips=tuple(keep))
+               name=meta.get("name", ""),
+               cluster_ips=_ipv4s(ips), ports=ports,
+               affinity=spec.get("sessionAffinity") == "ClientIP",
+               type=spec.get("type") or "ClusterIP",
+               local_only=spec.get("externalTrafficPolicy") == "Local")
+
+@dataclasses.dataclass(frozen=True)
+class Endpoint:
+  """One endpoint of an EndpointSlice: its address and its conditions."""
+  address: str
+  ready: bool = True
+  serving: bool = True
+  terminating: bool = False
+  node: str = ""
+
+@dataclasses.dataclass
+class EndpointSlice:
+  """An EndpointSlice: the backends of one Service, and their ports."""
+  namespace: str
+  name: str
+  service: str = ""
+  # (name, port, protocol) per port of the slice.
+  ports: tuple = ()
+  endpoints: tuple = ()
+
+  @property
+  def key(self):
+    """namespace/name."""
+    return f"{self.namespace}/{self.name}"
+
+  @classmethod
+  def from_api(cls, obj):
+    """From a discovery.k8s.io/v1 EndpointSlice object."""
+    meta = obj.get("metadata", {})
+    if obj.get("addressType", "IPv4") != "IPv4":
+      eps = ()
+    else:
+      eps = []
+      for e in obj.get("endpoints") or []:
+        cond = e.get("conditions") or {}
+        # An unset `ready` is ready (the API's own reading).
+        ready = cond.get("ready") is not False
+        serving = cond.get("serving", ready) is not False
+        for addr in _ipv4s(e.get("addresses") or []):
+          eps.append(Endpoint(addr, ready=ready, serving=serving,
+                              terminating=bool(cond.get("terminating")),
+                              node=e.get("nodeName", "") or ""))
+      eps = tuple(eps)
+    ports = tuple((p.get("name", "") or "", int(p["port"]),
+                   (p.get("protocol") or "TCP").upper())
+                  for p in obj.get("ports") or [] if p.get("port"))
+    return cls(namespace=meta.get("namespace", "default"),
+               name=meta.get("name", ""),
+               service=(meta.get("labels") or {}).get(
+                 "kubernetes.io/service-name", ""),
+               ports=ports, endpoints=eps)
 
 @dataclasses.dataclass
 class Cluster:
@@ -195,6 +281,7 @@ class Cluster:
   policies: dict = dataclasses.field(default_factory=dict)
   nodes: dict = dataclasses.field(default_factory=dict)
   services: dict = dataclasses.field(default_factory=dict)
+  slices: dict = dataclasses.field(default_factory=dict)
 
   def identity_key(self, pod):
     """The IdentityKey of `pod`."""
