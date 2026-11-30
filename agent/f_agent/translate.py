@@ -128,6 +128,11 @@ class Config:
   # routing table, one L2) or "tunnel" (VXLAN, carrying the sender's
   # identity).
   routing: str = "native"
+  # Socket-level Services: the node's own sockets -- its processes and
+  # hostNetwork pods, this agent among them -- have a ClusterIP
+  # translated at connect / sendmsg by fd's cgroup programs, so the node
+  # needs no kube-proxy for its own traffic either.
+  sockets: bool = True
 
   @property
   def tunnel(self):
@@ -486,9 +491,18 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
     "# read a sender's identity by its address. A packet to a Service",
     "# frontend is translated to a backend before any rule below reads",
     "# it, and its reply translated back after the rules pass it.",
-    f"endpoints {config.zone} {{ services = services }}",
-    "",
   ]
+  if config.sockets:
+    out += [
+      "# The node's own sockets (its processes, hostNetwork pods) have",
+      "# the same frontends translated as they connect, by fd's cgroup",
+      "# programs; the packets then carry the backend and the node's",
+      "# address, and are judged as the node's.",
+      f"endpoints {config.zone} {{ services = services sockets = host }}",
+      "",
+    ]
+  else:
+    out += [f"endpoints {config.zone} {{ services = services }}", ""]
   if config.tunnel:
     out += [
       "# The node's VXLAN device. What the stack routes into it leaves",

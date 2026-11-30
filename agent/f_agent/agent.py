@@ -7,8 +7,9 @@ RELEASE_GAP_MAP.md IV-A2. One per node (a DaemonSet), beside `fd`:
   * numbers identities (identity.py) and translates the policies into
     one fwl policy over selectors plus its tables (translate.py);
   * translates Services and their EndpointSlices into the frontend and
-    backend tables `fd` translates ClusterIPs with, so no kube-proxy is
-    needed (services.py);
+    backend tables `fd` translates ClusterIPs with -- per packet at each
+    pod's veth, and at connect time for the node's own sockets, this
+    agent's among them -- so no kube-proxy is needed (services.py);
   * makes `fd` enforce it -- table writes on pod churn and on every
     Service or endpoint change, a compile and a load only when the
     selectors change (reconcile.py);
@@ -268,6 +269,18 @@ class Agent:
         LOG.exception("sync failed; retrying")
         self.stop.wait(2.0)
 
+def _wait_for_fd(fd, args, stop=None):
+  """Until fd answers: True, or False when stopped first."""
+  stop = stop or threading.Event()
+  while not stop.is_set():
+    try:
+      fd.status()
+      return True
+    except fdctl.FdUnreachable as exc:
+      LOG.info("waiting for fd on %s: %s", args.fd_socket, exc)
+      stop.wait(2.0)
+  return False
+
 def build_parser():
   """The command line."""
   p = argparse.ArgumentParser(
@@ -327,7 +340,17 @@ def build_parser():
                       "masqueraded (the service CIDR, a routed network)")
   p.add_argument("--no-routes", dest="routes", action="store_false",
                  help="do not route other nodes' podCIDRs")
-  p.add_argument("--api-host", default=env("F_API_HOST"))
+  p.add_argument("--no-socket-lb", dest="socket_lb", action="store_false",
+                 default=env("F_SOCKET_LB", "1") != "0",
+                 help="do not translate ClusterIPs for the node's own "
+                      "sockets (cgroup connect4/sendmsg4); kube-proxy "
+                      "then has to, or api-host must be the API server")
+  p.add_argument("--api-host", default=env("F_API_HOST"),
+                 help="the API server's address. With socket-level "
+                      "Services, how a new node first reaches it: written "
+                      "as the kubernetes Service's backend until the API "
+                      "names its own, and tried when the ClusterIP does "
+                      "not answer. Without, the agent's only address")
   p.add_argument("--api-port", default=env("F_API_PORT"))
   p.add_argument("--tick", type=float, default=0.2)
   p.add_argument("--debounce", type=float, default=0.05)
@@ -341,6 +364,36 @@ def build_parser():
                       "container)")
   p.add_argument("-v", "--verbose", action="store_true")
   return p
+
+def api_addresses(args, environ=None):
+  """Where the agent reaches the API, in order: [(host, port), ...].
+
+  With socket-level Services the `kubernetes` Service's ClusterIP (the
+  in-cluster environment), which fd translates for this agent's socket
+  like any node process's, then `api-host` if given. Without, `api-host`
+  if given, else the ClusterIP (which kube-proxy must translate).
+  """
+  environ = os.environ if environ is None else environ
+  svc_host = environ.get("KUBERNETES_SERVICE_HOST")
+  svc = ((svc_host, environ.get("KUBERNETES_SERVICE_PORT", "443"))
+         if svc_host else None)
+  given = (args.api_host, args.api_port or "443") if args.api_host else None
+  if args.socket_lb and svc:
+    return [svc] + ([given] if given else [])
+  return [given or svc]
+
+def seed_api(args, fd, numbers, environ=None):
+  """Write the `kubernetes` frontend's first backend (services.seed_api)
+  when the agent will reach the API through its ClusterIP and api-host
+  says where the API server is. Logged, never fatal: the ClusterIP may
+  already work (kube-proxy, fd's tables from before a restart)."""
+  addrs = api_addresses(args, environ)
+  if not args.socket_lb or len(addrs) < 2:
+    return
+  try:
+    LOG.info("api: %s", svcs.seed_api(fd, numbers, addrs[0], addrs[1]))
+  except (RuntimeError, fdctl.FdUnreachable) as exc:
+    LOG.warning("api: cannot seed the kubernetes Service: %s", exc)
 
 def _sa_namespace():
   """The service account's namespace, or kube-system."""
@@ -364,23 +417,25 @@ def main(argv=None):
     node_name=args.node_name, table_dir=args.table_dir, zone=args.zone,
     deliver=args.deliver, nodeports=args.nodeports,
     masquerade=args.masquerade, routing=args.routing,
+    sockets=args.socket_lb,
     cluster_cidrs=tuple(c.strip() for c in args.cluster_cidrs.split(",")
                         if c.strip()))
   if config.tunnel and args.identities != "cluster":
     LOG.error("--routing tunnel carries identities between nodes, which "
               "needs --identities cluster")
     return 2
+  addrs = api_addresses(args)
   LOG.info("node %s, zone %s, routing %s, identities per %s, delivery %s, "
-           "NodePorts %s, masquerade %s, API %s", config.node_name,
-           config.zone, config.routing, args.identities,
+           "NodePorts %s, masquerade %s, socket LB %s, API %s",
+           config.node_name, config.zone, config.routing, args.identities,
            "on" if config.deliver else "off",
            "on" if config.nodeports else "off",
            "on" if config.masquerade else "off",
-           f"{args.api_host}:{args.api_port or 443}" if args.api_host
-           else "the kubernetes Service")
+           "on" if config.sockets else "off",
+           ", then ".join(f"{h}:{p}" for h, p in addrs if h))
   if args.pre_stop:
     namespace = args.namespace or _sa_namespace()
-    client = kube.Client.in_cluster(args.api_host, args.api_port)
+    client = kube.Client.in_cluster(*addrs[0], fallbacks=addrs[1:])
     uninstall.pre_stop(client, namespace, args.daemonset,
                        args.cni_conf_dir, args.cni_bin_dir, args.run_dir,
                        node_name=args.node_name, routes=args.routes)
@@ -402,13 +457,19 @@ def main(argv=None):
     return 0
   uninstall.clear_stale(args.run_dir)
   store = Store()
-  client = kube.Client.in_cluster(args.api_host, args.api_port)
+  numbers = svcs.Numbers(os.path.join(args.state_dir, "services.json"))
+  if config.sockets:
+    # The API is a ClusterIP away, translated by fd: fd first, and the
+    # kubernetes frontend in its tables, before the first list.
+    if not _wait_for_fd(fd, args):
+      return 0
+    seed_api(args, fd, numbers)
+  client = kube.Client.in_cluster(*addrs[0], fallbacks=addrs[1:])
   if args.identities == "cluster":
     allocator = ids.ClusterAllocator(
       ids.ConfigMapStore(client, namespace), local=allocator)
   informers = [kube.Informer(client, path, kind, store.apply)
                for kind, path, _f, _a in RESOURCES]
-  numbers = svcs.Numbers(os.path.join(args.state_dir, "services.json"))
   agent = Agent(args, fd, store, rec, allocator, numbers)
 
   def stop(_sig, _frame):
@@ -426,13 +487,8 @@ def main(argv=None):
       return 0
     LOG.info("waiting for the first list of %s", ", ".join(
       i.kind for i in informers if not i.synced.is_set()))
-  while not agent.stop.is_set():
-    try:
-      fd.status()
-      break
-    except fdctl.FdUnreachable as exc:
-      LOG.info("waiting for fd on %s: %s", args.fd_socket, exc)
-      agent.stop.wait(2.0)
+  if not _wait_for_fd(fd, args, agent.stop):
+    return 0
   rec.adopt()
   agent.run()
   return 0

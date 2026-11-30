@@ -140,6 +140,41 @@ def plan(cluster, numbers, node_name="", nodeports=False):
   numbers.retain(live)
   return frontends, backends, warnings
 
+def seed_api(fd, numbers, frontend, backend):
+  """Give the `kubernetes` frontend a backend before the API is read.
+
+  With socket-level Services this agent reaches the API server through
+  its ClusterIP (`frontend`, the in-cluster KUBERNETES_SERVICE_HOST and
+  _PORT), translated by fd's cgroup programs like any node socket's --
+  which needs the frontend in fd's tables, and those are written from
+  the API. On a node where fd's tables already hold it (they are files,
+  kept across restarts) nothing is written. On a new node the
+  configured address (`api-host`, `backend`) is written as its one
+  backend, under the number the frontend will keep, and the first sync
+  from the API replaces it with the `kubernetes` EndpointSlice: from
+  then on the agent follows the API server wherever it moves.
+
+  Returns what was done, for the log, or raises RuntimeError when fd
+  refuses.
+  """
+  key = f"{frontend[0]}:{int(frontend[1])}/tcp"
+  have = fd.table_list("services")
+  if "error" in have:
+    raise RuntimeError(f"cannot read fd's services table: {have['error']}")
+  for entry in have.get("entries", ()):
+    if str(entry).split("=", 1)[0] == key:
+      return f"{key} is already in fd's tables"
+  n = numbers.get(key)
+  numbers.save()
+  target = f"{backend[0]}:{int(backend[1])}"
+  reply = fd.table_batch([
+    {"op": "add", "table": "svc_backends", "entries": [f"{n}/{target}"]},
+    {"op": "add", "table": "services", "entries": [f"{key}={n}"]},
+  ])
+  if "error" in reply:
+    raise RuntimeError(f"fd refused the API's frontend: {reply['error']}")
+  return f"{key} -> {target} written, until the API says otherwise"
+
 def frontend_count(cluster):
   """How many frontends the cluster's Services make (for sizing)."""
   return sum(len(s.cluster_ips) * len(s.ports)

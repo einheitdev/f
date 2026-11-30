@@ -2,8 +2,9 @@
 #
 # RELEASE_GAP_MAP.md IV-A2. docs/kubernetes.md is the long form: what
 # works, what each container needs and why, and what is not done yet
-# (IPv4 only). f translates Services itself, at each pod's veth,
-# so kube-proxy is not needed for pods; see "Without kube-proxy" below.
+# (IPv4 only). f translates Services itself -- at each pod's veth, and
+# for the node's own sockets (its processes, hostNetwork pods) at
+# connect time -- so kube-proxy is not needed; see "Without kube-proxy".
 #
 #   kubectl apply -f deploy/k8s/f-cni.yaml
 #
@@ -32,11 +33,16 @@
 # fail ADD against a plugin that is gone), and tells fd to detach
 # everything at its stop. docs/kubernetes.md, "Switching CNIs".
 #
-# Without kube-proxy (kind: `kubeProxyMode: none`): the agent runs on the
-# host network, where nothing translates the `kubernetes` Service, so it
-# must be given the API server's own address. Set `api-host` (an IP:
-# the agent resolves through the cluster DNS, which is a Service too) and
-# `api-port` in the f-cni-config ConfigMap below. `nodeports: "1"` serves
+# Without kube-proxy (kind: `kubeProxyMode: none`): fd's socket programs
+# (on the node's root cgroup, mounted into fd at /host/sys/fs/cgroup)
+# translate every ClusterIP for the node's own sockets, the agent's
+# among them, so the agent reaches the API through the `kubernetes`
+# Service. A NEW node's fd has no frontend yet: set `api-host` (an IP)
+# and `api-port` in the f-cni-config ConfigMap below, which the agent
+# writes as that Service's backend until the API names its own, and
+# tries when the ClusterIP does not answer. `socket-lb: "0"` turns the
+# socket programs off (kube-proxy then serves the node's sockets, or
+# `api-host` is the agent's only address). `nodeports: "1"` serves
 # NodePorts on each node's uplink: `externalTrafficPolicy: Local` to that
 # node's own backends, `Cluster` to every backend, one on another node
 # reached from the node's address.
@@ -138,9 +144,12 @@ metadata:
   name: f-cni-config
   namespace: kube-system
 data:
-  # The API server, for a cluster without kube-proxy (see the header):
+  # The API server, how a new node first reaches it in a cluster without
+  # kube-proxy (see the header):
   #   api-host: "172.18.0.2"
   #   api-port: "6443"
+  # ClusterIPs for the node's own sockets (on unless "0"):
+  #   socket-lb: "0"
   # NodePorts on each node's uplink:
   #   nodeports: "1"
   # Masquerade (on unless "0"), and ranges inside the cluster beyond
@@ -169,6 +178,11 @@ data:
       max_load_attempts: 2
     endpoints:
       tc: auto
+    # The node's root cgroup (hostPath /sys/fs/cgroup), whose every
+    # process -- kubelet, hostNetwork pods, the agent -- has a ClusterIP
+    # translated as it connects. A pod's socket is left to its veth.
+    sockets:
+      cgroup: /host/sys/fs/cgroup
     # A stop (a DaemonSet update) leaves the datapath attached for the
     # next fd to adopt, as a crash would; an uninstall still detaches.
     on_stop: keep
@@ -284,6 +298,11 @@ spec:
             - name: bpffs
               mountPath: /sys/fs/bpf
               mountPropagation: Bidirectional
+            # The node's cgroup v2 root: fd attaches the socket programs
+            # to it (the container's own /sys/fs/cgroup is its own cgroup
+            # namespace's, which covers fd alone).
+            - name: cgroup
+              mountPath: /host/sys/fs/cgroup
           lifecycle:
             # fd must not stop before it knows whether this is an update
             # (keep the datapath) or an uninstall (detach it): the
@@ -386,6 +405,12 @@ spec:
                   name: f-cni-config
                   key: mtu
                   optional: true
+            - name: F_SOCKET_LB
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: socket-lb
+                  optional: true
           lifecycle:
             # Only a deletion of the DaemonSet removes the CNI
             # configuration and plugin (f_agent/uninstall.py).
@@ -434,6 +459,10 @@ spec:
           hostPath:
             path: /sys/fs/bpf
             type: DirectoryOrCreate
+        - name: cgroup
+          hostPath:
+            path: /sys/fs/cgroup
+            type: Directory
         - name: cni-bin
           hostPath:
             path: /opt/cni/bin
