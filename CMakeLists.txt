@@ -583,6 +583,16 @@ install(DIRECTORY fwl/fwl/
   PATTERN "VERSION" EXCLUDE
 )
 install(FILES VERSION DESTINATION lib/f/python/fwl COMPONENT f)
+# The Kubernetes node agent: a second package beside the compiler, which
+# it runs, and its own launcher (deploy/f_agent_launcher.py).
+install(PROGRAMS deploy/f_agent_launcher.py
+  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-agent COMPONENT f)
+install(DIRECTORY agent/f_agent/
+  DESTINATION lib/f/python/f_agent
+  COMPONENT f
+  PATTERN "__pycache__" EXCLUDE
+  PATTERN "*.pyc" EXCLUDE
+)
 
 install(FILES
   deploy/fd.yaml

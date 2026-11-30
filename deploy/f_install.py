@@ -124,8 +124,9 @@ class Item:
   verify_command: list = dataclasses.field(default_factory=list)
   installed_by: str = ""
   # python-package only: where the package tree goes. The launcher is
-  # `dest`.
+  # `dest`, installed from `launcher` (the compiler's by default).
   lib_dest: str = ""
+  launcher: str = ""
 
   @property
   def required(self):
@@ -570,7 +571,8 @@ def _install_python_package(item, repo_root, root):
   shutil.rmtree(stale, ignore_errors=True)
   launcher = _under(root, item.dest)
   launcher.parent.mkdir(parents=True, exist_ok=True)
-  _replace_file(Path(repo_root) / FWL_LAUNCHER, launcher, "0755")
+  _replace_file(Path(repo_root) / (item.launcher or FWL_LAUNCHER),
+                launcher, "0755")
   return Action(item, True, f"{src} -> {final}, launcher {launcher}")
 _STATE_LABEL = {
   State.PRESENT: "ok",

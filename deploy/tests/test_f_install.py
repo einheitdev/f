@@ -224,12 +224,13 @@ def test_optional_missing_is_degraded_not_incomplete(tmp_path,
   assert _finding(report, "networkd-examples").state is State.MISSING
 def _complete_a_staged_root(root):
   """Stand in for the pieces `stage --no-fwl` leaves out."""
-  fwl = root / "usr/bin/fwl"
-  fwl.parent.mkdir(parents=True, exist_ok=True)
-  fwl.write_text("#!/bin/sh\n")
-  package = root / "usr/lib/f/python/fwl"
-  package.mkdir(parents=True, exist_ok=True)
-  (package / "__init__.py").write_text("")
+  for launcher, name in (("fwl", "fwl"), ("f-agent", "f_agent")):
+    path = root / "usr/bin" / launcher
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\n")
+    package = root / "usr/lib/f/python" / name
+    package.mkdir(parents=True, exist_ok=True)
+    (package / "__init__.py").write_text("")
 def test_a_shadowing_networkd_unit_is_a_conflict(tmp_path, manifest):
   """The v0.1 example that quietly takes eth0 away from the model."""
   build = _fake_build_dir(tmp_path, manifest)

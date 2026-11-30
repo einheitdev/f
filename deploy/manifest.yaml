@@ -130,6 +130,22 @@ components:
     needed_by: einheit-f-ui.service
     why: The web dashboard.
 
+  - id: f-cni
+    group: binaries
+    kind: binary
+    source: f-cni
+    dest: "{prefix}/bin/f-cni"
+    mode: "0755"
+    requirement: optional
+    required_when: the box is a Kubernetes node running f as its CNI
+    needed_by: Kubernetes nodes (f as the cluster's CNI)
+    why: >-
+      The CNI plugin the container runtime runs from /opt/cni/bin for
+      every pod: the veth, the pod's address from the node's podCIDR,
+      and the endpoint attach in fd. Static, because it runs on the
+      node and not in f's image. An appliance never runs it; a
+      Kubernetes node without it starts no pod (docs/kubernetes.md).
+
   # -- The compiler ---------------------------------------------------
 
   - id: fwl
@@ -153,6 +169,25 @@ components:
       /etc/f/fd.yaml (`watch.fwl`) to compile a bundle, and the CLI
       runs `fwl check` before it will commit. A box without it can
       run the policy it booted with and can never change it.
+
+  - id: f-agent
+    group: compiler
+    kind: python-package
+    source: agent/f_agent
+    dest: "{prefix}/bin/f-agent"
+    lib_dest: "{prefix}/lib/f/python"
+    launcher: deploy/f_agent_launcher.py
+    requirement: optional
+    required_when: the box is a Kubernetes node running f as its CNI
+    needed_by: Kubernetes nodes (f as the cluster's CNI)
+    provided_by: this package; the standard library and fwl
+    verify_command: ["f-agent", "--help"]
+    why: >-
+      The node agent: watches the Kubernetes API, numbers identities,
+      translates NetworkPolicies into one policy over selector tables,
+      and keeps fd's tables and endpoints in step with the cluster.
+      Needs fwl beside it, because it compiles. An appliance never
+      runs it.
 
   # -- The web UI's own files -----------------------------------------
 

@@ -127,7 +127,11 @@ def step_test(runner, opts):
              cwd=REPO / "deploy", env={"F_BUILD_DIR": str(build_dir)})
   runner.run([opts.python, "-m", "pytest", "-q", "-p",
               "no:cacheprovider", "ci/tests"], cwd=REPO)
-  runner.run([opts.python, "-m", "flake8", "deploy", "ci"], cwd=REPO)
+  runner.run([opts.python, "-m", "flake8", "deploy", "ci", "agent"],
+             cwd=REPO)
+  # The CNI agent's tests import fwl from the tree beside them.
+  runner.run([opts.python, "-m", "pytest", "-q", "-p",
+              "no:cacheprovider", "tests"], cwd=REPO / "agent")
   runner.run([opts.python, "-m", "pytest", "-q", "-p",
               "no:cacheprovider"], cwd=REPO / "fwl")
   runner.run([opts.python, "-m", "flake8", "fwl"], cwd=REPO / "fwl")
@@ -238,6 +242,9 @@ def step_image(runner, opts):
   runtime, compiler = built["runtime"], built["compiler"]
   for binary in ("fd", "fctl", "einheit-f", "einheit-f-ui", "f-confd"):
     runner.run([*run, runtime, binary, "--help"])
+  # The CNI plugin speaks only CNI: VERSION is its --help.
+  runner.run([*run, "-e", "CNI_COMMAND=VERSION", runtime, "f-cni"])
+  runner.run([*run, "--entrypoint", "f-agent", compiler, "--help"])
   runner.run([*run, runtime, "einheit-f", "show", "version"])
   # With no fd behind it the probe must say "unreachable", not pass.
   try:
