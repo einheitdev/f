@@ -45,14 +45,12 @@ Service of both families. D6 is then replaced by f's IPv6 Services:
   S4. a hostNetwork pod reaches the IPv6 ClusterIP, and the cluster DNS
       answers its AAAA query with it;
   S5. IPv6 NodePort, `externalTrafficPolicy: Local` and `Cluster`, from
-      the other node: answered by a backend on the node addressed,
-      which sees the client's own IPv6 address; the IPv4 NodePorts
-      alike;
-  S6. IPv6 NodePort `Cluster` to a Service whose only backend is on
-      the other node: over IPv4 every node answers (sending it on from
-      its own address), over IPv6 only the backend's node does -- no
-      IPv6 source NAT yet (docs/kubernetes.md § IPv6), checked as
-      documented;
+      the other node: `Local` answered by a backend on the node
+      addressed, which sees the client's own IPv6 address; `Cluster` by
+      some backend; the IPv4 NodePorts alike;
+  S6. NodePort `Cluster` to a Service whose only backend is on the
+      other node: every node answers, over IPv6 as over IPv4 (sending
+      it on from its own address);
   S7. IPv6 ClientIP affinity keeps a pod on one backend;
   S8. an IPv6 ClusterIP with no endpoint refuses the connection;
   S9. egress NetworkPolicy through an IPv6 Service is judged on its
@@ -591,10 +589,10 @@ def services6_f(run, results, docker):
           "addressed, seeing the client; IPv4 alike"] = (
     all(name == np_local[t] and seen == addrs[c][fam]
         for (c, t, port, fam), (name, seen) in nport.items()
-        if not (fam == "4" and port == NODEPORT_CLUSTER))
+        if port != NODEPORT_CLUSTER)
     and all(name in np_local.values()
             for (c, t, port, fam), (name, _s) in nport.items()
-            if fam == "4" and port == NODEPORT_CLUSTER),
+            if port == NODEPORT_CLUSTER),
     f"{nport}")
 
   lone_node = nodes[-1]
@@ -609,12 +607,9 @@ def services6_f(run, results, docker):
         lone[(client, target, fam)] = curl(
           docker, client, f"http://{host}:{NODEPORT_LONE}/hostname")
   print(f"\nNodePort Cluster, the backend on {lone_node} only: {lone}")
-  results["S6. IPv6 NodePort Cluster reaches only the backend's own node "
-          "(no IPv6 source NAT, as documented); IPv4 every node"] = (
-    all(v == "lone" for (_c, _t, fam), v in lone.items() if fam == "4")
-    and all((v == "lone") == (t == lone_node)
-            for (_c, t, fam), v in lone.items() if fam == "6"),
-    f"{lone}")
+  results["S6. NodePort Cluster to a Service whose one backend is on "
+          "another node: every node answers, over IPv6 as over IPv4"] = (
+    all(v == "lone" for v in lone.values()), f"{lone}")
 
   _s4, s6 = cluster_ips(run, "sticky6")
   sticky = [wget(run, "frontend-0", f"http://[{s6}]/hostname")
