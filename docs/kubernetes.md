@@ -2,7 +2,7 @@
 
 `f` can be a cluster's CNI: it gives pods their network and enforces NetworkPolicy, with the same compiled-and-verified datapath it runs on an appliance. This is RELEASE_GAP_MAP.md IV-A2, built on the runtime tables (IV-A1), the tc target attached per pod (IV-A4) and forwarding to endpoints (IV-A3).
 
-**Status: v0, verified on a two-node kind cluster, with and without kube-proxy** (see [Verified](#verified)). One L2 between nodes, IPv4, Services translated by f itself (ClusterIP, NodePort with either `externalTrafficPolicy`), pods' traffic out of the cluster masqueraded. Read [Not done yet](#not-done-yet) before putting it anywhere that matters.
+**Status: v0, verified on a two-node kind cluster, with and without kube-proxy, natively routed and through a VXLAN tunnel** (see [Verified](#verified)). Nodes on one L2 (`routing: native`) or anywhere their addresses reach each other over UDP 8472 (`routing: tunnel`), IPv4, Services translated by f itself (ClusterIP, NodePort with either `externalTrafficPolicy`), pods' traffic out of the cluster masqueraded, pod identities numbered cluster-wide. Read [Not done yet](#not-done-yet) before putting it anywhere that matters.
 
 ## What runs where
 
@@ -10,7 +10,7 @@
 |---|---|---|
 | `f-cni` | `/opt/cni/bin` on every node, run by the container runtime per pod | the pod's veth, its address from the node's podCIDR (host-local, in process), its routes, and `endpoint attach` in `fd` |
 | `fd` | the DaemonSet, privileged, host network | the datapath: one `@tc_ingress` and one `@tc_egress` program, attached to every pod's veth at runtime |
-| `f-agent` | the DaemonSet, beside `fd`, in the compiler image | watches the API; numbers identities; translates NetworkPolicies into one fwl policy over selector tables, and Services and EndpointSlices into the frontend and backend tables; keeps `fd`'s tables and endpoints in step; compiles only when the selectors change |
+| `f-agent` | the DaemonSet, beside `fd`, in the compiler image | watches the API; numbers identities (cluster-wide, in the ConfigMap `kube-system/f-identities`); makes the node's VXLAN device in `routing: tunnel`; translates NetworkPolicies into one fwl policy over selector tables, and Services and EndpointSlices into the frontend and backend tables; keeps `fd`'s tables and endpoints in step; compiles only when the selectors change |
 
 `deploy/k8s/f-cni.yaml` is the DaemonSet, its RBAC and `fd`'s configuration. The pod's init containers copy `f-cni` onto the node, mount a bpffs at `/sys/fs/bpf` if the node has none, and compile the empty cluster's policy (`f-agent --bootstrap`) so `fd` has a bundle to boot; `fd` and `f-agent` then run side by side. The agent writes the CNI configuration (`/etc/cni/net.d/05-f.conflist`) only once `fd` runs the cluster policy, so the kubelet reports the node's network ready exactly when an ADD can succeed.
 
@@ -20,7 +20,7 @@ The agent runs in the compiler image (`f-compiler`), not in `fd`'s, because it c
 
 ## Installing
 
-Requirements: Linux 6.6 or later on the nodes (tcx; clsact is the fallback), a cluster created with no CNI, a controller manager that allocates node pod CIDRs (`--allocate-node-cidrs`, the default for kind and for kubeadm with a pod subnet), nodes on one L2. kube-proxy is optional: see [Without kube-proxy](#without-kube-proxy).
+Requirements: Linux 6.6 or later on the nodes (tcx; clsact is the fallback), a cluster created with no CNI, a controller manager that allocates node pod CIDRs (`--allocate-node-cidrs`, the default for kind and for kubeadm with a pod subnet), and nodes either on one L2 (the default, `routing: native`) or able to reach each other's addresses on UDP 8472 (`routing: tunnel`; see [Routing between nodes](#routing-between-nodes)). kube-proxy is optional: see [Without kube-proxy](#without-kube-proxy).
 
 ```
 $ ci/build.py image --cli-dir ../cli --ui-dir ../ui      # f:<tag>, f-compiler:<tag>
@@ -39,7 +39,43 @@ $ kubectl get nodes                                      # Ready within a minute
 
 Every pod gets its address as a `/32` on `eth0`, and two routes: `169.254.1.1` as a link route on `eth0`, and the default via it. A **permanent** neighbour entry maps `169.254.1.1` to the MAC of the node's side of the veth. The gateway is an address that exists nowhere: nothing answers ARP for it and nothing has to, because the pod never asks. This is Cilium's arrangement. Calico's is the same gateway answered by proxy ARP, which needs a sysctl on every veth on the node; the permanent entry needs nothing on the node at all.
 
-The node reaches the pod through a `/32` route on the veth (`RTPROT_STATIC`). Each other node's podCIDR is routed via that node's InternalIP; the agent owns those routes and marks them `proto 249`, so it removes only its own when a node goes away. That is native routing on one L2; there is no encapsulation.
+The node reaches the pod through a `/32` route on the veth (`RTPROT_STATIC`). Each other node's podCIDR is routed by the agent -- via that node's InternalIP (native) or into the node's VXLAN device (tunnel), [below](#routing-between-nodes) -- and marked `proto 249`, so it removes only its own when a node goes away.
+
+### Routing between nodes
+
+`routing` in the `f-cni-config` ConfigMap (`F_ROUTING`, `f-agent --routing`):
+
+| | `native` (the default) | `tunnel` |
+|---|---|---|
+| a pod's packet to another node's pod | routed via that node's InternalIP | routed into `f_vxlan`, encapsulated in UDP 8472 between the two nodes' InternalIPs |
+| what the network between nodes must do | carry the pod ranges: one L2, or routes | carry the nodes' own addresses and UDP 8472 -- what every cloud network does |
+| the receiving node judges a remote pod by | its ipcache, by address | the identity the sender's node carried in the VXLAN header |
+| pods' MTU | 1500 (`mtu` to change) | the uplink's less 50 (`mtu` to change) |
+
+In `tunnel` mode the agent makes the node's device once -- `ip link add f_vxlan type vxlan external dstport 8472 nolearning`, ARP off, its MTU the uplink's less 50 -- and attaches it to the policy's tunnel zone (`endpoint attach f_vxlan 2 zone overlay`). It routes every other node's podCIDR `dev f_vxlan src <this node's InternalIP>`, and writes the **node map**, `nodes`: every node's podCIDR and its InternalIP as a `/32`, each mapped to the node's InternalIP, this node's included -- one table write per node joining or leaving, never a compile.
+
+```
+table nodes { kind = cidr4 value = ipv4 ... }   # podCIDR or node -> node
+
+endpoints overlay { tunnel = nodes }
+
+@tc_ingress(overlay)                  # checked, stamped with the identity
+redirect to pods                      # it carried, delivered
+
+@tc_egress(overlay)                   # given its key: the destination's
+allow                                 # node, the sender's identity as VNI
+```
+
+What happens to a pod's packet for a pod on another node (docs/FWL_V04_SPEC.md § Encapsulation):
+
+1. The sender's veth judges it exactly as natively: its egress policy, the destination's ingress policy, conntrack.
+2. The node routes it into `f_vxlan`. The device's `@tc_egress` gives it a key: the node map's node for the destination as the outer destination, and the sender's identity -- the pod's, or remote-node for the node's own traffic -- as the VXLAN network identifier. The kernel encapsulates it and sends it from the node's address.
+3. The receiving node's device decapsulates it. Its `@tc_ingress` checks that the inner source is an address the node map files under the node the packet came from -- a node vouches for its own pods and nothing else -- and that the identity is not host, then stamps the identity on the packet (the skb mark) and delivers it to the pod's veth.
+4. The pod's own `@tc_egress` judges its ingress policy with the sender read as `ident(pkt.src_ip, ipcache, tunnel)`: the identity the tunnel carried. The receiving node needs no ipcache entry for the remote pod, and an entry that is stale or wrong does not change the verdict.
+
+Replies take the same way back. Nothing of a pod's address appears on the network between the nodes outside a VXLAN header, which is why the pod ranges need not be routable there. Masquerade is unchanged: a packet leaving the cluster is not for the tunnel, and an encapsulated packet leaves the uplink from the node's own address. A NodePort sent on to another node's backend (`snat_remote`) finds the route into the device and is encapsulated like the node's own traffic.
+
+Switching modes is a ConfigMap change and a rollout of the DaemonSet: the routes are replaced in place, and the generated policy (which gains or loses the tunnel zone) is compiled once per node. Pods keep their MTU until they are recreated, so going to `tunnel`, recreate them.
 
 The node side of the veth is `f` and 12 hex digits of SHA-256(container ID / interface), so DEL finds it from the environment alone, and so an operator can tell f's veths from anyone else's.
 
@@ -72,7 +108,16 @@ An identity is the u32 the datapath reads with `ident()` and `pkt.endpoint` (`do
 
 Two pods that agree on all four parts of the key are indistinguishable to every NetworkPolicy, so they share an identity; changing any part (a pod relabelled, its namespace relabelled) is a relabel, never a compile.
 
-**Allocated per node.** Each node's agent watches every pod in the cluster and numbers the label sets itself. That is correct because an identity never leaves the node: the receiving node reads a packet's identity from its own ipcache, by address. A cluster-wide allocation (a CRD or a lease per identity, as Cilium has) becomes necessary once an identity travels in the packet -- encapsulation carrying the sender's identity -- and is future work with encapsulation. The numbering is kept in `/var/lib/f/agent/identities.json`, so an agent restart rewrites no table entry.
+**Numbered cluster-wide.** With a tunnel the sender's identity travels in the packet and the receiving node's policy is judged on it, so "300" must mean the same label set on every node. The numbering is one ConfigMap, `kube-system/f-identities`: for each label set (the four parts of the key above) a digest of its canonical form, holding its number, and `next`. An agent that meets a label set with no number writes the next one by compare-and-swap on the ConfigMap's `resourceVersion`; on a conflict it re-reads, and adopts a number another node gave first. So two nodes never give one label set two numbers or two label sets one, whichever node sees a pod first. Every new label set an agent meets in one pass is one write.
+
+- Numbers run from 256 to 2^24-1, a VXLAN network identifier; the reserved identities (0 world, 1 host, 2 remote-node, 3 init) are unchanged.
+- A label set no pod in the cluster has had for ten minutes is forgotten by one agent, the one on the node whose name sorts first. Numbers are not reused before the counter wraps, so a node that has not yet seen the removal meets no other label set under the old number.
+- ipBlock identities (0x01000000 and up) stay each node's own, in `/var/lib/f/agent/identities.json`: they are read from the node's cidrcache by address and never travel.
+- If the API cannot be read, the agent keeps the last numbering it saw; a pod whose label set has no number yet stays `init` (isolated) until one is written.
+
+Why a ConfigMap. A hash of the label set needs no writer, but 2^24 numbers and a few thousand label sets collide (the birthday bound passes 1% at about 580 label sets), and resolving a collision consistently needs an arbiter -- which is an allocation. A CRD per identity, Cilium's CiliumIdentity, is a CRD to install and upgrade, RBAC on a new API group and a watch per object for what is, at this size, one small map. One ConfigMap holds about 25,000 label sets in its 1 MiB, an atomic update covers a batch, and RBAC narrows `update` to that one name; the CRD remains the way past that size. Native routing uses the same numbering (`--identities node` keeps the old per-node one, which `routing: tunnel` refuses): one code path, and every node shows the same number for the same pod.
+
+Upgrading from a release that numbered per node renumbers once: every pod is relabelled in a burst of table writes and endpoint relabels on each node, with no compile.
 
 ## Policy
 
@@ -87,6 +132,7 @@ The agent turns every NetworkPolicy in the cluster into **one** fwl policy (`/va
 | `services` | `service` | one frontend per ClusterIP and port: `<ip>:<port>/<proto>=<number>[+affinity]` |
 | `svc_backends` | `backend` | `<number>/<address>:<port>` per ready endpoint |
 | `cluster` | `cidr4` | every node's podCIDR and InternalIP, and `cluster-cidrs`: never masqueraded (declared only with masquerade on) |
+| `nodes` | `cidr4`, `value = ipv4` | every node's podCIDR and InternalIP, mapped to the node's InternalIP: where the tunnel sends a packet, and which node a decapsulated one must come from (declared only with `routing: tunnel`) |
 | `iso_in`, `iso_eg` | `ident` | the identities some policy isolates for ingress / egress, and `init` |
 | `s_<digest>` | `ident` | one per selector: the identities it matches |
 
@@ -108,6 +154,8 @@ allow if ident(pkt.src_ip, ipcache) == 1
 drop if pkt.endpoint in iso_in and not (<the receiver's ingress rules>)
 allow                                  # a Service reply: translated back
 ```
+
+With `routing: tunnel` the receiver's ingress rules read a pod peer as `ident(pkt.src_ip, ipcache, tunnel) in s_peer` -- the identity the tunnel carried, for a sender on another node -- and the tunnel zone of [Routing between nodes](#routing-between-nodes) is added. The sender's hook still reads destinations by address: a remote pod's identity is in the ipcache because every node watches every pod.
 
 One rule of a policy is `(pkt.endpoint in s_subject and ident(pkt.src_ip, ipcache) in s_peer and pkt.proto == tcp and pkt.dst_port == 80)`, read from whichever side of the connection the hook is on. Nothing is attached to the node's own interfaces: what arrives there is the stack's until it is delivered to a pod's veth, where the pod's `@tc_egress` program judges it.
 
@@ -229,6 +277,9 @@ IV-A3's `redirect to pods` -- delivering pod -> pod in the datapath, past the no
 - **Masquerade and `externalTrafficPolicy: Cluster` in a real cluster:** `tests/e2e/kind_masq.py`, kind with `kubeProxyMode: none`, two nodes, and "the internet": a container on kind's docker network that is no node and routes nothing back to the pods. Every node attached its uplink with its own address and holds every podCIDR and node in its `cluster` table; pods on both nodes reach the internet host over TCP and UDP from their node's address on a port from 61440-65535, and ping it; pod -> pod across nodes keeps the pod's address; a pod whose egress policy allows only the cluster does not reach the internet host while one whose policy names the host's /32 does; a NodePort with `externalTrafficPolicy: Cluster` via the node without a backend is answered by the other node's, which sees the first node's address, and via the backend's own node keeps the client; with `Local` the node without a backend refuses and the other keeps the client; none of it compiles. 8/8 on 2026-11-30.
 - **With kube-proxy still installed:** `tests/e2e/kind_cni.py` against the same images, 9/9 on 2026-11-30 -- ClusterIP and DNS through f's translation (kube-proxy bypassed), egress policy toward the DNS pods through the kube-dns ClusterIP, every fd restarted with 331 allowed probes and none failed. Both rerun against the masquerade build (masquerade on by default) on 2026-11-30: `kind_services.py` 8/8, `kind_cni.py` 9/9 (476 allowed probes through every fd restart, none failed).
 
+- **Encapsulation, as root:** `tests/system/test_encap.py` -- two nodes as network namespaces, each running the real `fd`, joined only through a router on two subnets that routes no pod range, each with a VXLAN device in the tunnel zone. No way across before the tunnel zone is attached; frontend reaches the api pod across the nodes and api sees the pod; what the router carried was VXLAN between the nodes' addresses with VNI 1000 one way and 2000 back and no pod address outside it; another pod is refused, and still is when the receiving node's ipcache claims its address is frontend's; ping both ways; 300 KB across at an MTU of 1450; VXLAN forged from the router claiming frontend's identity refused (`bad_source`); a node dropped from the other's node map at runtime refused and restored with no recompile. 10/10 under tcx and clsact.
+- **Encapsulation in a real cluster:** `tests/e2e/kind_encap.py`, kind with `kubeProxyMode: none`, two nodes, `routing: tunnel`, NodePorts on. Each node made `f_vxlan` (collect_md, UDP 8472, MTU 1450 on a 1500-byte eth0), routes the other podCIDR into it, and gives pods MTU 1450; `f-identities` numbered every label set and both nodes' ipcaches agree on every pod; pod -> pod across the nodes by IP, ClusterIP and DNS; `tcpdump` on a node's eth0 saw only VXLAN between the two nodes' addresses, the VNI the sending pod's identity, and no un-encapsulated pod packet; masquerade to an outside host and a NodePort (`Cluster`) via the node without the backend across the tunnel; a NetworkPolicy by identity enforced on the node and across; the server's node's ipcache rewritten to swap two remote clients' identities changed no verdict; 2 MB across the tunnel; nothing compiled but the policy. 9/9 on 2026-11-30. The native-routing tests rerun against the same images, with identities now numbered cluster-wide: `kind_cni.py` 9/9, `kind_services.py` 8/8, `kind_masq.py` 8/8.
+
 ## Operating
 
 ```
@@ -262,7 +313,7 @@ After the removal:
 Against "replace Cilium in a basic cluster":
 
 - **Services, the rest**: a ClusterIP from the node's own processes and hostNetwork pods without kube-proxy (socket-level translation, cgroup `connect4`); LoadBalancer and externalIPs; IPv6 Services; ICMP errors about a translated flow; the affinity timeout; the upstream Service conformance suite.
-- **Encapsulation** (VXLAN / GENEVE) for nodes not on one L2, and with it cluster-wide identity allocation.
+- **Encapsulation, the rest**: IPv6 inside or outside the tunnel; GENEVE (for anything wider than 24 bits); encapsulating straight from the pod's veth instead of through the node's forward path; encryption (the underlay must not let a host spoof a node's address, as with Cilium's unencrypted VXLAN); a CRD for identities past what one ConfigMap holds.
 - **Masquerade, the rest**: IPv6, IP fragments, ICMP errors about a masqueraded flow (path MTU), ping's identifier (two pods pinging one address at once).
 - **IPv6 / dual stack**, SCTP.
 - **Per-endpoint source exceptions**: the source check is per zone (`source_check = off`), not per pod; a pod that routes for others needs its own zone.

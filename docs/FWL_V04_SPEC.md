@@ -1639,7 +1639,7 @@ default allow
 | `ident` | a u32 identity | hash | `ident(...) in t` | `1234` (decimal or `0x` hex) |
 | `service`, `backend` | a Service frontend; a backend of a service number | hash | never: read by the zone that names them (§ Services) | `10.96.0.10:53/udp=7`; `7/10.244.1.20:5353` |
 
-`value = ident` is valid on the four address kinds and makes every entry map its key to a u32 identity; such a table is read with `ident()` (below) and still answers `in` (any covering entry). `value` is refused on `port` and `ident`, beside `ttl`, and with any type other than `ident`: an identity keyed by an identity is not a question any rule asks, and a value type nobody implemented must not parse.
+`value = ident` is valid on the four address kinds and makes every entry map its key to a u32 identity; such a table is read with `ident()` (below) and still answers `in` (any covering entry). `value = ipv4` is valid on `cidr4` and `ipv4` and maps each key to an IPv4 address -- a tunnel endpoint, the node map an endpoints zone's `tunnel` reads (§ Encapsulation) -- written `10.244.1.0/24=172.18.0.3`, held as the same host-order u32 an identity is, 0.0.0.0 refused as identity 0 is; `ident()` refuses it, because what it holds is not an identity. `value` is refused on `port` and `ident`, beside `ttl`, and with any other type: an identity keyed by an identity is not a question any rule asks, and a value type nobody implemented must not parse.
 
 Exactly one of `source` (a **fed** table: its contents are a file on the box) and `ttl` (a **learned** table: rules write it with `remember`, CONVERSATIONAL_RULES.md) is given. A learned table is `ipv4` or `ipv6`: a rule has one address to remember. `writable` is valid only on a fed table and takes `true` or `false`; `writable` beside `ttl` is a compile error, because a learned table already has a writer and a second one would hand entries a lifetime no rule gave them.
 
@@ -2205,6 +2205,100 @@ IPv6; an IP fragment, the first one included (a UDP datagram larger than the pat
 `fwl/tests/unit/test_masquerade.py` plants 21 defects, each red in the oracle it is in (no masquerade, no reverse, no send, the port kept, the cluster ignored, the node masqueraded, the zone check, the table check, the source check, every ICMP type, an ICMP error read as an echo, the reply left to the stack, a refused claim translated anyway, a flow's own port not recognised, the L4 checksum left alone, the remote mark gone, the address maps left empty); runs the NAT round trip both ways through the BPF maps themselves (what the egress object left in `fwl_nat`, byte for byte, translating the reply in the ingress object; a NodePort flow and its backend's reply), checking the conntrack anchor; and sends a translated packet through a real FIB in a namespace — a route with a known neighbour (`TC_ACT_REDIRECT`, the hop's MACs, TTL 63, valid checksums) and one without (`bpf_redirect_neigh`).
 
 They cannot prove that a redirect leaves the interface, that the egress hook then gives a remote backend's reply its frontend, or `fd`'s writes. `tests/system/test_masquerade.py` runs the real `fd` on a node namespace with a second node and an "internet" behind a router: 11/11 under tcx and clsact.
+
+## Encapsulation -- a tunnel zone carries the sender's identity
+
+Native routing needs every node on one L2, or a network that routes the pod ranges; most cloud networks are neither. With encapsulation a pod's packet to another node's pod crosses the network inside UDP between the two nodes' own addresses, which is all the network has to carry. And because the sender's node puts the sender's identity in the header, the receiving node judges its policy on who sent the packet rather than on what its own ipcache says of the address. This section is the language half; `docs/kubernetes.md` § Routing is how f-agent drives it.
+
+### Construct
+
+```fwl
+table nodes {                       # the node map
+  kind = cidr4
+  value = ipv4                      # podCIDR or node address -> the node
+  max = 8192
+  source = "/var/lib/f/tables/nodes.txt"
+  writable = true
+}
+
+table ipcache {
+  kind = cidr4
+  value = ident
+  max = 65536
+  source = "/var/lib/f/tables/ipcache.txt"
+  writable = true
+}
+
+table s_frontend {
+  kind = ident
+  max = 1024
+  source = "/var/lib/f/tables/s_frontend.txt"
+  writable = true
+}
+
+endpoints pods
+endpoints overlay { tunnel = nodes }
+
+@tc_ingress(overlay)                # decapsulated, checked and stamped
+redirect to pods                    #   BEFORE these rules
+
+@tc_egress(overlay)                 # given its key AFTER these rules
+allow
+
+@tc_egress(pods)                    # a remote sender, as its node carried it
+allow if ident(pkt.src_ip, ipcache, tunnel) in s_frontend and pkt.proto == tcp and pkt.dst_port == 80
+```
+
+- `tunnel = <table>` names the node map: a fed `cidr4` (or `ipv4`) table with `value = ipv4`, holding every node's podCIDR and every node's own address (as a `/32`), each mapped to that node's address. The same on every node: a node is in its own map.
+- The zone's endpoint is a **collect_md tunnel device** -- `ip link add f_vxlan type vxlan external dstport 8472 nolearning`, ARP off -- attached like any endpoint (`endpoint attach f_vxlan 2 zone overlay`, as remote-node, with no address). The kernel does the UDP/IP encapsulation, GSO and checksums; the programs only say where each packet goes and what it carries.
+- A tunnel zone checks no source in the pods' sense (its decapsulation is the check; `source_check = on` is refused), translates no Service and masquerades nothing (`services`, `masquerade`, `snat_remote` beside `tunnel` are refused): what crosses it was already judged and translated at the pods' and the uplink's zones. It is given both hooks.
+- `ident(pkt.src_ip, <table>, tunnel)` is the identity a tunnel carried for this packet, when a tunnel zone on this node decapsulated it, and `ident(pkt.src_ip, <table>)` otherwise. Only `pkt.src_ip` (a tunnel carries the sender's identity), only in a tc block (the stamp is on an skb), never in a helper (which an `@xdp` block may call).
+
+### Decisions, and why
+
+**A kernel tunnel device in collect_md mode, driven from tc, not encapsulation in BPF.** `bpf_skb_set_tunnel_key` on an `external` VXLAN device is Cilium's arrangement. Building the outer headers in the program (`bpf_skb_adjust_room` and four header writes) would have made GSO, the outer checksum, the outer route and the neighbour of the next hop the program's problem; the device does all of them, and segments a 64 KB GSO packet after encapsulation. The cost is one device per node and a route per remote podCIDR into it, both the agent's.
+
+**VXLAN, not GENEVE.** The identity fits a VXLAN network identifier: 24 bits, and every identity that travels is a pod's (256 .. 2^24-1) or remote-node; the ipBlock identities (0x01000000 and up) are read from the receiver's own cidrcache by address and never travel. VXLAN is what every cloud network and NIC offloads already know, and needs no option parsing at either end; GENEVE would carry the identity in a TLV option (`bpf_skb_set_tunnel_opt`), worth it once something beyond 24 bits has to travel. UDP 8472, Linux's VXLAN default and Flannel's and Cilium's, not IANA's 4789: a node running another VXLAN on 4789 is left alone.
+
+**Encapsulate at the device's egress, not at the pod's veth.** A pod's packet for another node's pod is admitted at its veth (its egress policy, the destination's ingress policy, conntrack), routed by the node into `f_vxlan`, and given its key there. One place gives every packet into the tunnel its key: a pod's, the node's own (kubelet, a host process, a NodePort sent on to a remote backend by `snat_remote`, whose FIB lookup lands on the device), with the same identity rule for all of them. Redirecting from the pod's veth straight into the device would skip the node's forward path for pod traffic (Cilium does), at the price of a second place that must agree; it is an optimisation left for later.
+
+**The receiver stamps the identity on the skb mark.** Decapsulation happens on the device; the receiver's policy runs at the destination pod's veth. The mark is the one per-packet field that survives from one tc hook to another on the node -- `bpf_redirect` to the veth's egress (IV-A3 delivery) and the stack's forward path both keep it -- and is scrubbed when the packet crosses into the pod's namespace, so no pod can forge it in either direction. The encoding leaves bits 12-15 alone, where kube-proxy's iptables marks live.
+
+**A node vouches for its own pods and nothing else.** A decapsulated packet's inner source must be an address the node map files under the node the outer header came from. Without the check, anything that can reach a node's UDP 8472 could claim any identity for any address; with it, it can claim one only for a pod of the node it impersonates, which needs the underlay to let it spoof that node's address. That is the same trust Cilium's unencrypted VXLAN has; WireGuard or IPsec on the underlay (out of scope, RELEASE_GAP_MAP IV rank D) is what removes it. `host` is never accepted from a tunnel: it is the receiving node's own.
+
+### Semantics
+
+At the tunnel zone's **`@tc_egress`**, behind every pass of its rules -- the prelude's non-IP early-out included, so a frame that is not IP is refused and counted rather than reaching a device that drops it uncounted -- a packet is given its key when:
+
+1. it is untagged IPv4 (`not_ip` otherwise);
+2. the node map covers its destination, by longest prefix (`no_node` otherwise): the node is the outer destination;
+3. its source is a node's own address (the node map files it under itself) -- then the identity is **remote-node** (2), which is what the receiving node calls this one, even though the uplink zone records the node's address as host -- or an address `fd` recorded for a local endpoint (`fwl_ep_addr4`), whose identity it carries (`no_source` otherwise: a stranger routed through this node, another node's pod sent onward);
+4. the destination's node is not the source's (`local`: a route into the tunnel for this very node is a loop);
+5. the identity fits 24 bits and is not 0 (`bad_ident`).
+
+Then `bpf_skb_set_tunnel_key` with the node as `remote_ipv4`, the identity as `tunnel_id` and TTL 64 (`error` if it fails), counted `encapsulated`, and the packet goes on to the device. Anything refused is dropped: a collect_md device drops a packet with no key anyway, and a packet the receiver would refuse should not cross the network.
+
+At the tunnel zone's **`@tc_ingress`**, before its rules: the mark is cleared; `bpf_skb_get_tunnel_key` (`no_key` without one); the inner packet must be untagged IPv4 (`not_ip`); the node map's node for its source must be the key's `remote_ipv4` (`bad_source`); the identity may be neither 0 nor host (`bad_ident`). Then the identity is stamped on the mark, the frame made `PACKET_HOST` (its destination MAC is the sending node's device's, and the stack would otherwise drop it as another host's), counted `decapsulated`, and the rules run. `redirect to pods` delivers it to the pod (IV-A3: TTL one less, the pod's MACs, through the veth's egress hook, where the pod's policy reads the stamp); a miss is the stack's, stamp and all.
+
+The stamp: `mark = (ident & 0xFFFF) << 16 | 0x0A00 | (ident >> 16) & 0xFF`; a mark whose bits 8-11 are not `0xA` carries none. `ident(pkt.src_ip, t, tunnel)` reads it with `fwl_tun_carried`, and falls back to `ident(pkt.src_ip, t)`; it is gated on `v4_ok` as every read of `pkt.src_ip` is. A carried identity is the answer whatever it is -- the table is not consulted.
+
+MTU: the outer IPv4, UDP and VXLAN headers and the inner Ethernet header are 50 bytes, so a device on a 1500-byte uplink has an MTU of 1450 and so do the pods (f-cni's `mtu`, which the agent sets).
+
+### Not done in this version
+
+IPv6, inside or outside (dropped, counted `not_ip`); GENEVE; encapsulation straight from the pod's veth; encryption; a key for traffic the stack routes into the device from a pod of another node (refused, `no_source`: a node does not transit for others).
+
+### Stats and the `.pkt` additions
+
+`fwl_tun_stats` (per-CPU, shared, POLICY lifetime): `encapsulated`, `decapsulated`, `no_node`, `no_source`, `local`, `no_key`, `bad_source`, `bad_ident`, `not_ip`, `error`. A `.pkt` case of a tunnel zone's `@tc_ingress` takes `tunnel: {remote: <address>, ident: N}`, the key the device decapsulated the packet with; any tc case may take `carried_ident: N`, the stamp the packet arrived with. Both may assert `expected.tunnel_stats` (the complete set of slots moved), `expected.encap` (`{remote, ident}` or `none`, the key a tunnel zone's `@tc_egress` gave the packet) and `expected.carried_ident` (the stamp after the program, or `none`). A tunnel zone's `@tc_egress` case takes `endpoints:` as the address maps it asks who sent a packet.
+
+### What the oracles prove, and what they do not
+
+The interpreter models both steps from this section (`interpreter.decapsulate`, `interpreter.encapsulate`), never from the C. `BPF_PROG_TEST_RUN` cannot run a tunnel zone's programs meaningfully: its skb carries no tunnel key to read, and the key a program sets is never seen, because nothing encapsulates. So a tunnel zone's case runs on a **real VXLAN device** (`fwl/fwl/tunnel_oracle.py`): a node namespace with a collect_md device and an underlay to a peer namespace that owns every node address. An encapsulation case runs the program once under `BPF_PROG_TEST_RUN` for its verdict and stats, then attaches it to the device's egress, writes the case's frame onto the device with a packet socket, and reports what the peer received on UDP 8472 -- the outer destination (`IP_PKTINFO`), the VNI, and the inner frame, which must be the case's own. A decapsulation case attaches the program to the device's ingress, has the peer send the case's frame inside VXLAN from `tunnel.remote` with `tunnel.ident` as the VNI, and reports the stats, the pod that received the frame, and the mark: as an observer program on the pod's veth egress saw it, or for a frame passed to the stack as a raw socket on the node received it (`SO_RCVMARK`). A pod zone's read of the stamp runs under `BPF_PROG_TEST_RUN` with the mark in the skb context (`ctx_in`), and reads the mark back.
+
+`fwl/tests/corpus/35_encap`: 43 cases -- 15 encapsulations (TCP, UDP, ping, the node's own traffic as remote-node, another node's address, the longest prefix, every refusal, the rules first, Tier 2, an implied block), 13 decapsulations (delivered with the stamp, remote-node, to the stack stamped, an expiring TTL, every refusal, the rules reading the carried identity over the ipcache's, an implied block), 5 stamp reads in a pod's zone, 10 refusals -- 33 run on BPF as root with all three oracles agreeing. `no_key` cannot be produced on a real device, which always builds a key; `tests/unit/test_encap.py` holds the model to it. That file plants defects and requires red in their oracle: an interpreter that carries host, never stamps, trusts any node, or ignores the stamp; an object that sets no key, never decapsulates, carries a constant VNI, carries the node as host, names the wrong node, loops, carries a stranger, believes a node about another's pods, accepts host, stamps nothing, leaves the frame another host's, or ignores the mark; and an oracle that stamps nothing.
+
+What the oracles cannot prove: that the stamp survives from the device to the pod's veth across `fd`'s real attachment, routing between real nodes, MTU and GSO, or the agent's node map. `tests/system/test_encap.py` runs the real `fd` on two nodes joined only by a router: 10/10 under tcx and clsact.
 
 ## Compilation
 
