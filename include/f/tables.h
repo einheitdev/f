@@ -109,6 +109,10 @@ auto FormatTableKey(const TableSpec& spec, const TableKey& key)
 /// service number with `+affinity` when bit 31 is set.
 auto FormatTableValue(const TableSpec& spec, uint32_t value) -> std::string;
 
+/// The value type a valued table declares, as fwl spells it: "ident",
+/// "ipv4" or "service". Empty for a set.
+auto TableValueName(const TableSpec& spec) -> std::string;
+
 /// The canonical text of an entry as the verbs echo it: the key, then
 /// `=<identity>` for a value table.
 auto FormatTableRow(const TableSpec& spec, const TableRow& row)

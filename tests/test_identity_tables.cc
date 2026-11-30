@@ -164,6 +164,31 @@ TEST(ParseTableRow, AValueIsRequiredOnAValueTableAndRefusedOnASet) {
                                 Spec(TableKeyShape::kPrefix, false, true)));
 }
 
+// The node map of a tunnel zone (FWL_V04_SPEC.md § Encapsulation):
+// podCIDR -> the node's address, held as a host-order u32.
+TEST(ParseTableRow, AnAddressValueIsAHostOrderU32PrintedDotted) {
+  auto spec = Spec(TableKeyShape::kPrefix, false, true);
+  spec.addr_value = true;
+  auto a = f::ParseTableRow("10.244.1.0/24=172.18.0.3", spec);
+  auto b = f::ParseTableRow("10.244.1.0/24 172.18.0.3", spec);
+  ASSERT_TRUE(a.has_value()) << a.error();
+  ASSERT_TRUE(b.has_value()) << b.error();
+  EXPECT_EQ(a->value, 0xAC120003u);
+  EXPECT_EQ(a->key, b->key);
+  EXPECT_EQ(f::FormatTableRow(spec, *a), "10.244.1.0/24=172.18.0.3");
+  EXPECT_EQ(f::TableValueName(spec), "ipv4");
+}
+
+TEST(ParseTableRow, AnAddressValueRefusesZeroAndAnIdentity) {
+  auto spec = Spec(TableKeyShape::kPrefix, false, true);
+  spec.addr_value = true;
+  auto zero = f::ParseTableRow("10.244.1.0/24=0.0.0.0", spec);
+  ASSERT_FALSE(zero.has_value());
+  EXPECT_NE(zero.error().find("table del"), std::string::npos);
+  EXPECT_FALSE(f::ParseTableRow("10.244.1.0/24=7", spec).has_value());
+  EXPECT_FALSE(f::ParseTableRow("10.244.1.0/24", spec).has_value());
+}
+
 TEST(ParseTableKey, AnIdentityIsAU32InHostOrder) {
   auto spec = Spec(TableKeyShape::kIdent);
   auto k = f::ParseTableKey("1234", spec);
@@ -268,6 +293,22 @@ TEST_F(ManifestTest, EveryKindAndTheValueAreRead) {
   EXPECT_EQ(by["hosts"].source, "/h");
   EXPECT_TRUE(by["seen"].learned);
   EXPECT_EQ(by["seen"].ttl_s, 60u);
+}
+
+TEST_F(ManifestTest, AnAddressValueIsRead) {
+  Write(R"({"tables": {"nodes": {"id": 0, "map": "fwl_tbl_0",
+    "kind": "cidr4", "value": "ipv4", "max": 8, "source": "/n",
+    "ttl": null, "writable": true, "lifetime": "external"}}})");
+  auto specs = f::ParseTableSpecs(dir_.string());
+  ASSERT_TRUE(specs.has_value()) << specs.error().message;
+  EXPECT_TRUE((*specs)[0].valued);
+  EXPECT_TRUE((*specs)[0].addr_value);
+}
+
+TEST_F(ManifestTest, AnAddressValueOnAnIpv6TableIsRefused) {
+  Write(R"({"tables": {"nodes": {"id": 0, "map": "fwl_tbl_0",
+    "kind": "cidr6", "value": "ipv4", "max": 8, "source": "/n"}}})");
+  EXPECT_FALSE(f::ParseTableSpecs(dir_.string()).has_value());
 }
 
 TEST_F(ManifestTest, AnOlderBundlesExactTableIsStillLearned) {

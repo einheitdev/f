@@ -445,13 +445,24 @@ auto ParseTableSpecs(std::string_view bundle_dir)
       // The one value type. Anything else is a compiler newer than
       // this daemon, and guessing at a value layout would write
       // identities the program reads as something else.
-      if (!row["value"].is_string() ||
-          row["value"].get<std::string>() != "ident") {
+      const bool ident = row["value"].is_string() &&
+                         row["value"].get<std::string>() == "ident";
+      const bool addr = row["value"].is_string() &&
+                        row["value"].get<std::string>() == "ipv4";
+      if (!ident && !addr) {
         return MakeError(BpfError::kLoadFailed,
             std::format("manifest table '{}' has value '{}'; this fd "
-                        "knows only value = ident",
+                        "knows value = ident and value = ipv4",
                         name, row["value"].dump()));
       }
+      if (addr && spec.v6) {
+        return MakeError(BpfError::kLoadFailed,
+            std::format("manifest table '{}' is kind = {} with value = "
+                        "ipv4; an address value is carried by an IPv4 "
+                        "table",
+                        name, kind));
+      }
+      spec.addr_value = addr;
       if (spec.shape != TableKeyShape::kPrefix &&
           spec.shape != TableKeyShape::kAddress) {
         return MakeError(BpfError::kLoadFailed,
@@ -1832,7 +1843,8 @@ auto LoadZoneBundle(std::string_view bundle_dir,
     }
     spdlog::info("table '{}' ({}, kind = {}{}): {} entries from {}{}",
                  spec.name, spec.map_name, TableKindName(spec),
-                 spec.valued ? ", value = ident" : "", entries->size(),
+                 spec.valued ? ", value = " + TableValueName(spec) : "",
+                 entries->size(),
                  spec.source, spec.writable ? " (writable)" : "");
     table_entries[spec.map_name] = std::move(*entries);
     table_spec[spec.map_name] = spec;
