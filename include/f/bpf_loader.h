@@ -93,6 +93,12 @@ enum class TableKeyShape : uint8_t {
   kIdent,
   /// `port`: a hash on a u16 port, host order.
   kPort,
+  /// `service`: a Service frontend, {__be32 vip; __be16 port; __u8
+  /// proto; __u8 pad}, valued with a service number (f/services.h).
+  kService,
+  /// `backend`: {__u32 number; __be32 ip; __be16 port; __u16 pad}, a
+  /// set: the backends of every service number.
+  kBackend,
 };
 
 /// The kernel key bytes of one table entry. Order is the map's own.
@@ -156,6 +162,12 @@ struct TableSpec {
   /// list is a state, not a broken feeder. A table that is not writable
   /// keeps every refusal ReadTableFeed has.
   bool writable = false;
+  /// A frontend table (kService): the backend table its numbers index,
+  /// the size of each service's selection table, and the map fd
+  /// derives that table into (f/services.h). Empty / 0 otherwise.
+  std::string backends;
+  uint32_t slots = 0;
+  std::string lb_map;
 };
 
 /// One loaded zone program within a multi-zone bundle.

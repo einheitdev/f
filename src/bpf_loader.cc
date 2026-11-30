@@ -33,6 +33,7 @@
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
+#include "f/services.h"
 #include "f/types.h"
 
 #include <bpf/bpf.h>
@@ -396,6 +397,8 @@ auto ParseTableSpecs(std::string_view bundle_dir)
             {"ipv6", {TableKeyShape::kAddress, true}},
             {"ident", {TableKeyShape::kIdent, false}},
             {"port", {TableKeyShape::kPort, false}},
+            {"service", {TableKeyShape::kService, false}},
+            {"backend", {TableKeyShape::kBackend, false}},
         };
     auto known = kKinds.find(kind);
     if (known == kKinds.end()) {
@@ -419,7 +422,26 @@ auto ParseTableSpecs(std::string_view bundle_dir)
                       "rules; only an address can be remembered",
                       name, kind));
     }
-    if (row.contains("value") && !row["value"].is_null()) {
+    if (spec.shape == TableKeyShape::kService) {
+      // A Service frontend: valued with its service number, and the
+      // backend table and selection map fd derives (f/services.h).
+      if (!row.contains("value") || !row["value"].is_string() ||
+          row["value"].get<std::string>() != "service" ||
+          !row.contains("backends") || !row["backends"].is_string() ||
+          !row.contains("slots") || !row["slots"].is_number_unsigned() ||
+          row["slots"].get<uint32_t>() == 0 || !row.contains("lb_map") ||
+          !row["lb_map"].is_string()) {
+        return MakeError(BpfError::kLoadFailed,
+            std::format("manifest table '{}' is kind = service and does "
+                        "not name its value, backends, slots and "
+                        "lb_map",
+                        name));
+      }
+      spec.valued = true;
+      spec.backends = row["backends"].get<std::string>();
+      spec.slots = row["slots"].get<uint32_t>();
+      spec.lb_map = row["lb_map"].get<std::string>();
+    } else if (row.contains("value") && !row["value"].is_null()) {
       // The one value type. Anything else is a compiler newer than
       // this daemon, and guessing at a value layout would write
       // identities the program reads as something else.
@@ -1479,6 +1501,38 @@ auto SyncObjectMaps(
         "present",
         map_name, synced->added, synced->updated, synced->removed,
         synced->unchanged);
+  }
+  // Services: each selection map this object declares, derived from
+  // its backend table's rows as just read -- before any program is
+  // attached, so a frontend is translatable from the first packet. A
+  // diff, as the tables are: an adopted map is rewritten in place and
+  // a service whose backends are gone loses its entry.
+  for (const auto& spec : table_specs) {
+    if (spec.shape != TableKeyShape::kService || spec.lb_map.empty() ||
+        table_done.contains(spec.lb_map)) {
+      continue;
+    }
+    int lfd = FindMap(obj, spec.lb_map.c_str());
+    if (lfd < 0) continue;
+    table_done.insert(spec.lb_map);
+    std::map<TableKey, uint32_t> rows;
+    for (const auto& b : table_specs) {
+      if (b.name != spec.backends) continue;
+      if (auto it = table_entries.find(b.map_name);
+          it != table_entries.end()) {
+        for (const auto& r : it->second) rows[r.key] = 0;
+      }
+    }
+    auto lb = MakeBpfSvcLbMap(lfd);
+    auto synced = SyncSvcLb(*lb, spec.slots, rows, nullptr);
+    if (!synced) {
+      return std::format("selection map '{}' of table '{}': {}",
+                         spec.lb_map, spec.name, synced.error());
+    }
+    handles.table_fds[spec.lb_map] = lfd;
+    spdlog::info("services '{}': {} selection tables written, {} removed "
+                 "({} slots each)",
+                 spec.name, synced->written, synced->erased, spec.slots);
   }
   // Every table map this object declares, fed or learned, so the
   // write path and `table list` hold the fd the program reads. The
