@@ -2131,7 +2131,60 @@ At `@tc_ingress`, after the zone's source check and before anything else, for an
 
 At `@tc_egress`, every TC_ACT_OK — rule, default, Tier 2 statement, split stage — returns through the reverse translation: a packet whose 5-tuple is a recorded reply gets the frontend as its source.
 
-Everything else — ICMP, IPv6, a fragment, an ICMP error about a translated flow — is not translated. ICMP errors and IPv6 Services are not done.
+Everything else — ICMP, a fragment, an ICMP error about a translated flow — is not translated. ICMP errors are not done. IPv6 is translated by `services6` (§ IPv6 Services, below), never by `services`.
+
+### IPv6 Services: `services6`
+
+```fwl
+table services {                  # the IPv4 tables, as above
+  kind = service
+  max = 4096
+  backends = svc_backends
+  source = "/var/lib/f/tables/services.txt"
+  writable = true
+}
+
+table svc_backends {
+  kind = backend
+  max = 65536
+  source = "/var/lib/f/tables/svc_backends.txt"
+  writable = true
+}
+
+table services6 {
+  kind = service6                 # [<vip6>]:<port>/<tcp|udp> -> a service number
+  max = 4096
+  backends = svc_backends6
+  source = "/var/lib/f/tables/services6.txt"
+  writable = true
+}
+
+table svc_backends6 {
+  kind = backend6                 # <service number>/[<address6>]:<port>
+  max = 65536
+  source = "/var/lib/f/tables/svc_backends6.txt"
+  writable = true
+}
+
+endpoints pods { services = services services6 = services6 }
+
+@tc_ingress(pods)                 # both families translated BEFORE these rules
+allow
+```
+
+An IPv6 frontend is `[fd00:10:96::a]:53/udp=7` and an IPv6 backend `7/[fd00:10:244:1::14]:5353`, the address in brackets as a URL writes it. A `service6` table's numbers index its own `backend6` table: an IPv4 and an IPv6 frontend may share a number and still have their own backends. `services6` needs `services` in this version (the IPv6 translation uses the IPv4 one's helpers and counts in the same `fwl_svc_stats`), and refuses a table of the other kind either way round.
+
+The translation is the IPv4 one, step for step, on an untagged IPv6 frame whose next header is TCP or UDP -- so neither a fragment nor any extension header, which have other next headers -- after the IPv4 translation at `@tc_ingress` and beside it at `@tc_egress` (every pass returns through both reverses, `fwl_svc_out46`). What differs:
+
+- **Its own maps**, compiled in only when a zone names `services6`, as `conntrack6` is: the frontend and backend tables, the selection map `fwl_svclb_<id>` (20-byte slots, `{__be32 ip[4]; __be16 port; __u16 pad}`), and the FLOW maps `fwl_svc6_fwd` and `fwl_svc6_rev` (LRU, 65,536 each, kept across reloads). A policy without `services6` emits exactly what it did before this section existed; the IPv4 corpus is held to that byte for byte.
+- **The selection** is the same rendezvous fill and flow hash with each address fed to the hash chain as its four 32-bit words, most significant first, where IPv4 feeds its one (`service_lb.score6`, `flow_hash6`; `SvcScore6` / `SvcFlowHash6` in `fd`, held to the same golden vectors).
+- **Checksums**: there is no IP header checksum; an address rewrite fixes the L4 checksum by `bpf_csum_diff` over the 16 bytes and `bpf_l4_csum_replace(.., 0, diff, BPF_F_PSEUDO_HDR)`, correct for CHECKSUM_PARTIAL, which is what a pod's packet is.
+- **No backend** answers ICMPv6 destination unreachable, port unreachable (type 1, code 4) from the frontend, carrying the refused packet's IPv6 header and first 8 transport bytes, its checksum over the pseudo-header, handed back into the pod. A connected UDP socket fails at once with `ECONNREFUSED`. A TCP connect does too, after its SYN's first retransmission (about 1 s): the error arrives while the connecting socket is still locked by its own `connect()`, and the kernel's IPv6 TCP drops an error it cannot take then (`TcpExtLockDroppedIcmps`); the retransmitted SYN's error is taken.
+- **On a `snat_remote` zone** (the uplink, NodePort) there is no IPv6 source NAT yet: an IPv6 flow may be given only a backend on this node -- an address with an `fwl_ep_addr6` entry, a pod or the node's own (the agent attaches the uplink with the node's IPv6 address beside its IPv4 one) -- which sees the client's address. A flow whose backend is elsewhere is dropped once chosen, counted `no_backend`: sent on unchanged, its backend would answer the client from an address the client never spoke to. f-agent writes an IPv6 NodePort's frontend with this node's backends only, whatever its `externalTrafficPolicy`; this is the guard behind it.
+
+Stats, the `.pkt` additions and the oracles are as for IPv4: a flow in `state.services` / `expected.service_flows` with IPv6 addresses is written `"[fd00::10]:40000 > [fd00:96::10]:80 tcp"`, a backend `"[fd00::20]:8080"`, and `expected.output_packet` takes `src_ip6`, `dst_ip6`, `icmp6_type`, `icmp6_code`, `inner_src_ip6` and `inner_dst_ip6`. The BPF oracle decodes an IPv6 output frame and recomputes its TCP, UDP or ICMPv6 checksum over the pseudo-header (the `tcp6` / `udp6` builders write valid ones).
+
+`fwl/tests/corpus/38_services6`: 50 cases -- selection to each of three backends, the declared slot count, TCP and UDP, affinity, everything left untranslated (another address, port or protocol, ICMPv6, an IPv4 packet to the IPv4 address an IPv4-mapped frontend spells), a forged source dropped first, the rules reading the backend, no backend (TCP and UDP), another number's backends and IPv4 backends of the same number not used, hairpin both ways, remembered and reselected backends, the reply translated back (under Tier 2, an implied block, a dropping rule), IPv4 translated as before beside it, NodePort to a local backend (TCP, UDP, the node's own address), to a remote one (dropped) and with none, its reply, a pod's IPv6 not masqueraded, and 4 sequences (a removal moving only its flows, an addition moving none, scale to zero and back, a frontend written and deleted at runtime) -- 44 on BPF as root with all three oracles agreeing, plus 6 refusals. `fwl/tests/unit/test_services6.py` holds the golden vectors and plants 24 defects, each red in the oracle it is in: in the interpreter, no translation, no IPv6 reverse, the rules handed the ClusterIP, the source port left out of the hash, the NodePort guard gone; in the program, the call removed, the reverse routed through IPv4's alone, the source port, affinity, a word of the address left out of the hash, the liveness check, the remembered backend never used or used for another number, no backend read as "leave it", the refusal's type, its pseudo-header, the bytes it carries, the hairpin's source and port, the L4 checksum left alone, the reverse's address, the NodePort guard gone or asking about the client, and a selection map filled by the IPv4 score.
 
 ### NodePort
 
@@ -2163,6 +2216,9 @@ The bundle gains one object, `fwl_sock.bpf.o`, beside the zone objects: four cgr
 | `sendmsg4` | `fwl_sock_send4` | the same, per datagram, for an unconnected UDP socket |
 | `recvmsg4` | `fwl_sock_recv4` | a datagram from a backend the socket was translated to reads as from the frontend |
 | `getpeername4` | `fwl_sock_peer4` | the peer of a translated socket reads as the frontend |
+| `connect6`, `sendmsg6`, `recvmsg6`, `getpeername6` | `fwl_sock_conn6`, `fwl_sock_send6`, `fwl_sock_recv6`, `fwl_sock_peer6` | the same for IPv6 sockets, over the zone's `services6` tables, when it names them |
+
+With `services6` the object has eight programs: the IPv6 four choose through the IPv6 selection (`fwl_svc6_select`, the same text the per-packet translation has) and keep their own `fwl_sock6_fwd` / `fwl_sock6_rev`, keyed by the socket's cookie and a 16-byte address. An IPv4 address written as an IPv4-mapped IPv6 one (`::ffff:10.96.0.10`) on an IPv6 socket is not a frontend: neither the IPv4 programs (the kernel runs connect6 for it) nor the IPv6 ones (the `service6` table holds no mapped address) translate it. `fd` attaches the eight; an attach of a bundle without IPv6 Services takes fd's own programs off the IPv6 hooks.
 
 **Choosing.** The programs choose through the very functions the per-packet translation uses -- the flow hash, the selection table's slot, the liveness check (`fwl_svc_select`, `fwl_svc_alive`, emitted from one template into both objects). What differs is the flow. At `connect4` the kernel has chosen neither the socket's source address nor its port: it picks them after the hook, by routing to the destination the hook returns. So the socket path hashes the tuple as the socket knows it at the hook: its bound address (or the source a `sendmsg` names), its bound port, and for a port the kernel has not chosen yet a stand-in drawn from the socket's cookie, so that the node's connections spread over the backends as a pod's do. For a socket bound before it connects, and every UDP socket past its first send (the kernel binds it before `sendmsg4` runs), that is the 5-tuple its packets carry, and **the choice is exactly the per-packet path's for that 5-tuple**. With ClientIP affinity, which leaves the port out, every unbound socket of the node hashes the same empty source: the node is one client and keeps one backend.
 
@@ -2188,6 +2244,8 @@ The bundle gains one object, `fwl_sock.bpf.o`, beside the zone objects: four cgr
 `BPF_PROG_TEST_RUN` cannot run a `sock_addr` program: the kernel has no test run for the type, and what it rewrites only exists inside the system call. `fwl/fwl/sock_oracle.py` makes the system calls. In a child process in a fresh network namespace it puts the case's backends on `lo` and serves each on TCP and UDP (answering with its own address and port), loads the object, seeds the maps `fd` would write, creates a cgroup of its own (`/sys/fs/cgroup/fwl-sock-oracle.<pid>`, removed when the run ends; never the root), attaches the four programs to it, and runs a worker process that joins that cgroup before it opens a socket and performs the case's operations: `connect`, `sendto`, then `recv`/`recvfrom`/`getpeername`, reporting the socket's cookie and bound address, the backend that answered and what the application was told. A second worker in a namespace of its own is a pod's socket. A frontend is on no interface and routed nowhere, so a call left untranslated fails rather than reaching something by accident.
 
 `fwl/fwl/socklb.py` is the reference model: the programs step for step in Python, with `service_lb` doing the selection, writing the state the programs write (each socket's backend, the reverse entries, the stats) and predicting every choice exactly from the cookie and bound address the kernel reported. Corpus `fwl/tests/corpus/36_socklb`: 18 `.sock` cases -- TCP and UDP, connected and not, bound and unbound, affinity, no frontend, another protocol, a pod's socket, no backend, another number's backends, one socket and two frontends, TCP and UDP on one port, a removal moving only its sockets, an addition moving none, frontends and backends written at runtime -- in which the kernel and the model agree on every step and on the stats and both meet the case's expectations; plus 4 refusals and a `.pkt` showing the per-packet translation unchanged with `sockets = host`.
+
+IPv6: 11 more `.sock` cases -- a connect and a bound connect taking its tuple's backend, UDP connected and not, no backend, a pod's socket, no frontend, affinity, an IPv4 and an IPv6 frontend side by side on one node, a removal moving only its sockets, a frontend written at runtime -- run as IPv6 system calls, and `test_socklb.py` plants the same 12 defects in the IPv6 programs (plus a word of the source left out of the hash), each red in the kernel, and holds the IPv6 socket path to the IPv6 per-packet path for the same 5-tuple.
 
 `fwl/tests/unit/test_socklb.py` plants 12 defects, each red in the kernel: pods translated at the socket, recvmsg or getpeername not reversed, sendmsg or connect untranslated, no backend let through, a socket's backend not remembered, a dead remembered backend kept, the bound port or the bound address not hashed, the frontend hashed as the source, and the cookie stand-in removed (every unbound socket on one backend). And it holds the two paths to each other: over random backend sets, a socket bound to `src:sport` connecting to a frontend reaches the backend `@tc_ingress` gives a SYN with the same 5-tuple under BPF_PROG_TEST_RUN, before and after a backend is removed, and only the removed backend's tuples move.
 
