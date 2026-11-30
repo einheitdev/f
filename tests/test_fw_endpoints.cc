@@ -334,6 +334,34 @@ TEST_F(EndpointCliTest, TheSourceCheckIsSaidOnAttachAndInTheList) {
       << list;
 }
 
+TEST_F(EndpointCliTest, ShowEndpointsSaysWhetherTheNodesSocketsAreServed) {
+  auto on = Render("show endpoints",
+                   {{"zones", {"pods"}},
+                    {"endpoints", json::array()},
+                    {"sockets", {{"declared", true}, {"attached", true},
+                                 {"zone", "pods"},
+                                 {"cgroup", "/host/sys/fs/cgroup"}}}});
+  EXPECT_TRUE(Has(on, "the node's own sockets: the Services of zone pods "
+                      "are translated as they connect (cgroup "
+                      "/host/sys/fs/cgroup)")) << on;
+  auto off = Render(
+      "show endpoints",
+      {{"zones", {"pods"}},
+       {"endpoints", json::array()},
+       {"sockets", {{"declared", true}, {"attached", false},
+                    {"zone", "pods"}, {"cgroup", "/sys/fs/cgroup"},
+                    {"hooks", {{"connect4", true}, {"sendmsg4", false},
+                               {"recvmsg4", true},
+                               {"getpeername4", true}}}}}});
+  EXPECT_TRUE(Has(off, "NOT translated: sendmsg4 not on cgroup "
+                       "/sys/fs/cgroup")) << off;
+  auto none = Render("show endpoints",
+                     {{"zones", {"pods"}},
+                      {"endpoints", json::array()},
+                      {"sockets", {{"declared", false}}}});
+  EXPECT_FALSE(Has(none, "own sockets")) << none;
+}
+
 TEST_F(EndpointCliTest, ShowEndpointsSaysWhatEachZoneMasqueradesAs) {
   auto list = Render("show endpoints",
                      {{"zones", {"pods", "uplink"}},

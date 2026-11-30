@@ -711,8 +711,12 @@ auto HandleRequest(Engine& e, const std::string& req_str)
       return DetachEndpoint(e.endpoints, map.get(), ep_req->ifname,
                             addrs.get()).dump();
     }
-    case Cmd::kEndpointList:
-      return ListEndpoints(e.endpoints, e.zone_bundle).dump();
+    case Cmd::kEndpointList: {
+      auto list = ListEndpoints(e.endpoints, e.zone_bundle);
+      // Socket-level Services: the node's own sockets, beside the pods.
+      list["sockets"] = SocketStatus(e.sockets, e.zone_bundle);
+      return list.dump();
+    }
     case Cmd::kTableList: {
       const std::string payload = req_str.substr(1);
       if (payload.empty()) {
