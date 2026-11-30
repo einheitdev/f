@@ -2,6 +2,7 @@
 /// @brief Reload pipeline implementation.
 
 #include "f/reload.h"
+#include "f/sockets.h"
 
 #include <spawn.h>
 #include <sys/wait.h>
@@ -333,6 +334,16 @@ auto ApplyBundle(Engine& e, std::string_view bundle_dir)
           RebindEndpoints(e.endpoints, *loaded, map.get(), addrs.get());
       spdlog::info("reload: {} endpoint(s) moved onto the new programs, "
                    "{} dropped", moved.moved, moved.dropped.size());
+    }
+    // Socket-level Services: the new programs into the old ones' places
+    // on the cgroup, atomically per hook, while the old still exist.
+    // Not a failed reload: the XDP and endpoint programs are already
+    // the new bundle's. The old socket programs stay on, over the same
+    // pinned tables, and `fctl status` shows them as not the running
+    // bundle's.
+    if (auto sock = AttachSockets(e.sockets, *loaded); !sock) {
+      spdlog::error("reload: {}; the node's sockets keep the previous "
+                    "bundle's programs", sock.error());
     }
     CloseZoneBundle(e.zone_bundle);
     e.zone_bundle = *loaded;

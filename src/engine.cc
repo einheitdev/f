@@ -1224,6 +1224,15 @@ auto EngineInit(Engine& e,
     if (ReadEndpointRecord(e.endpoints)) {
       AttachEndpoints(e, "cold boot");
     }
+    // Socket-level Services: the node's own sockets, translated from
+    // the moment the bundle is in. A bundle that declares them and
+    // cannot attach them is a failed load, as one whose egress tracker
+    // cannot attach is; one with none takes a previous fd's off.
+    if (auto sock = AttachSockets(e.sockets, e.zone_bundle); !sock) {
+      spdlog::error("{}", sock.error());
+      BundleGuardNoteFailure(e.guard, guard_version, sock.error());
+      return MakeError(EngineError::kBpfLoadFailed, sock.error());
+    }
     // Record the attached interfaces for status reporting.
     e.ifaces.Record(AttachedIfindexes(e.zone_bundle));
     // Both numbers, because the first one alone was the whole
@@ -1727,6 +1736,8 @@ auto EngineStop(Engine& e) -> void {
                                            e.zone_bundle.endpoint_addr6_fd);
     DetachAllEndpoints(e.endpoints, map.get(), addrs.get());
   }
+  // And the node's sockets go back to the kernel's own routing.
+  DetachSockets(e.sockets);
   if (!e.zone_bundle.programs.empty()) {
     DetachZoneBundle(e.zone_bundle);
   }
@@ -1774,6 +1785,7 @@ auto GetFullState(const Engine& e) -> nlohmann::json {
   // get quietly wrong.
   j["tables"] = TableStatus(e.tables);
   j["endpoints"] = EndpointStatus(e.endpoints, e.zone_bundle);
+  j["sockets"] = SocketStatus(e.sockets, e.zone_bundle);
   if (e.confirm.armed) {
     j["policy_pending"] = e.confirm.pending;
     j["policy_revert_to"] = e.confirm.revert_to;

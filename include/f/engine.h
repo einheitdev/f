@@ -21,6 +21,7 @@
 #include "f/conntrack_mgr.h"
 #include "f/egress_mgr.h"
 #include "f/endpoints.h"
+#include "f/sockets.h"
 #include "f/error.h"
 #include "f/iface_mgr.h"
 #include "f/link_watch.h"
@@ -139,6 +140,10 @@ struct Engine {
   /// tc hooks. `endpoints.record_path` is kEndpointsPath for the daemon
   /// and empty for a test engine, for the reason table_pins_path is.
   EndpointMgr endpoints;
+  /// Socket-level Services: the bundle's cgroup programs, on the cgroup
+  /// fd.yaml names (`sockets.cgroup`), for the node's own sockets
+  /// (f/sockets.h). Attached at every load of a bundle that has them.
+  SocketMgr sockets;
   /// Link deletions from RTNETLINK: an endpoint whose veth vanished
   /// without a DEL is dropped as soon as the kernel says so
   /// (f/link_watch.h). Opened by EngineInit; closed is not an error,

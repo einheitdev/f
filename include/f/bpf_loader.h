@@ -263,6 +263,28 @@ struct EndpointProgram {
   ZoneRules rules;
 };
 
+/// The cgroup hooks of socket-level Services (f/sockets.h), in the order
+/// `fd` attaches them.
+enum class SockHook : uint8_t {
+  kConnect4,
+  kSendmsg4,
+  kRecvmsg4,
+  kGetpeername4,
+};
+
+/// `connect4`, `sendmsg4`, `recvmsg4`, `getpeername4`: the manifest's
+/// words for them.
+auto SockHookName(SockHook hook) -> std::string_view;
+
+/// One loaded program of the bundle's socket object (`fwl_sock.bpf.o`):
+/// loaded with the bundle, attached by `fd` to a cgroup (f/sockets.h).
+struct SockProgram {
+  SockHook hook = SockHook::kConnect4;
+  int prog_fd = -1;
+  uint32_t prog_id = 0;
+  std::string name;
+};
+
 /// Result of loading a multi-zone bundle: one entry per @xdp block.
 struct ZoneBundleHandles {
   std::vector<ZoneProgramHandle> programs;
@@ -373,6 +395,15 @@ struct ZoneBundleHandles {
   /// attach and rebind (f/endpoints.h). Empty for a zone that does not
   /// translate.
   std::map<std::string, std::vector<int>> endpoint_nat_cfg;
+  /// Socket-level Services: the socket object's four programs, empty
+  /// when the bundle has none (no zone with `sockets = host`); the zone
+  /// whose frontends they translate; the object's own configuration map
+  /// (`fwl_sock_cfg`: the namespace cookie fd writes before attaching)
+  /// and its tally (`fwl_sock_stats`).
+  std::vector<SockProgram> sock_programs;
+  std::string sock_zone;
+  int sock_cfg_fd = -1;
+  int sock_stats_fd = -1;
 };
 
 /// Every interface a loaded bundle is attached to, zone by zone, in

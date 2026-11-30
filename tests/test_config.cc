@@ -465,6 +465,24 @@ TEST(OnStopConfigTest, AnUnknownValueIsNamedAndDetaches) {
   EXPECT_NE(cfg->problems[0].find("linger"), std::string::npos);
 }
 
+TEST(SocketsConfigTest, TheNodesRootByDefaultAndAnAbsolutePathRead) {
+  auto none = ParseConfigString("log_level: info\n");
+  ASSERT_TRUE(none.has_value());
+  EXPECT_EQ(none->sockets_cgroup, "/sys/fs/cgroup");
+  auto set = ParseConfigString("sockets:\n  cgroup: /run/f/cgroup\n");
+  ASSERT_TRUE(set.has_value());
+  EXPECT_EQ(set->sockets_cgroup, "/run/f/cgroup");
+  EXPECT_TRUE(set->problems.empty());
+}
+
+TEST(SocketsConfigTest, ARelativePathIsNamedAndTheDefaultKept) {
+  auto cfg = ParseConfigString("sockets:\n  cgroup: kubepods\n");
+  ASSERT_TRUE(cfg.has_value());
+  EXPECT_EQ(cfg->sockets_cgroup, "/sys/fs/cgroup");
+  ASSERT_EQ(cfg->problems.size(), 1u);
+  EXPECT_NE(cfg->problems[0].find("kubepods"), std::string::npos);
+}
+
 TEST(ConntrackConfigTest, DefaultsAreTheDocumentedOnes) {
   auto cfg = ParseConfigString("log_level: info\n");
   ASSERT_TRUE(cfg.has_value());
