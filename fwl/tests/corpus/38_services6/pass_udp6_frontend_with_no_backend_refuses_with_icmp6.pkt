@@ -1,0 +1,54 @@
+name: "a UDP datagram to an IPv6 frontend with no backend is refused with ICMPv6, grown to carry the whole header"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table services6 {
+    kind = service6
+    max = 64
+    backends = svc_backends6
+    source = "/var/lib/f/tables/services6.txt"
+    writable = true
+  }
+  table svc_backends6 {
+    kind = backend6
+    max = 256
+    source = "/var/lib/f/tables/svc_backends6.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services services6 = services6 }
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:244::10"]
+table_data:
+  services6: ["[fd00:96::a]:53/udp=3"]
+
+test_packet:
+  builder: udp6(src_ip="fd00:244::10", dst_ip="fd00:96::a", src_port=33333, dst_port=53)
+
+expected:
+  bpf_action: redirect
+  output_packet:
+    src_ip6: "fd00:96::a"
+    dst_ip6: "fd00:244::10"
+    icmp6_type: 1
+    icmp6_code: 4
+    inner_src_ip6: "fd00:244::10"
+    inner_dst_ip6: "fd00:96::a"
+    inner_src_port: 33333
+    inner_dst_port: 53
+  service_stats: {no_backend: 1}

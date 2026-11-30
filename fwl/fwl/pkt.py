@@ -835,8 +835,36 @@ def _build_v6_packet(fields: dict[str, Any]) -> Packet:
     fields.get("inner_vlan_id"), fields.get("inner_vlan_priority"),
   )
   decoded = vlan_decoded if is_qinq else {**decoded, **vlan_decoded}
+  if next_header in (_IPPROTO_TCP, _IPPROTO_UDP) and proto != "icmp6err":
+    # A valid TCP/UDP checksum over the IPv6 pseudo-header, as the IPv4
+    # builders write one, so an IPv6 Services rewrite (an incremental
+    # update) can be checked on the wire by the BPF oracle.
+    l4 = _l4_checksum6(ipv6_header[8:24], ipv6_header[24:40],
+                       next_header, l4)
   raw = eth + ipv6_header + l4
   return Packet(raw=raw, fields=decoded)
+
+
+def _l4_checksum6(src: bytes, dst: bytes, proto_num: int,
+                  l4: bytes) -> bytes:
+  """`l4` with its TCP or UDP checksum filled in over the IPv6
+  pseudo-header (RFC 8200 § 8.1)."""
+  off = 16 if proto_num == _IPPROTO_TCP else 6
+  seg = l4[:off] + b"\x00\x00" + l4[off + 2:]
+  data = (src + dst + len(seg).to_bytes(4, "big")
+          + bytes([0, 0, 0, proto_num]) + seg)
+  if len(data) % 2:
+    data += b"\x00"
+  total = 0
+  for i in range(0, len(data), 2):
+    total += (data[i] << 8) | data[i + 1]
+  while total >> 16:
+    total = (total & 0xFFFF) + (total >> 16)
+  csum = (~total) & 0xFFFF
+  if proto_num == _IPPROTO_UDP and csum == 0:
+    # RFC 8200: a computed UDP checksum of 0 is sent as 0xFFFF.
+    csum = 0xFFFF
+  return seg[:off] + csum.to_bytes(2, "big") + seg[off + 2:]
 
 
 # Ethernet's minimum payload. 46 + 14 = the 60-byte frame a real NIC
@@ -1233,6 +1261,11 @@ _OUTPUT_PACKET_KEYS = frozenset({
   "eth_src", "eth_dst", "ttl",
   # IV-A3: a delivered IPv6 frame's hop limit, decremented.
   "hop_limit",
+  # IPv6 Services: the rewritten IPv6 addresses (canonical spelling),
+  # and the ICMPv6 port unreachable a frontend with no backend answers,
+  # with the refused packet it carries.
+  "src_ip6", "dst_ip6", "icmp6_type", "icmp6_code",
+  "inner_src_ip6", "inner_dst_ip6",
 })
 _NAT_STATE_KEYS = frozenset({"masq_ip", "mappings"})
 _NAT_MAPPING_KEYS = frozenset({

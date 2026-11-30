@@ -800,6 +800,12 @@ class EndpointsDecl:
   # its declaration names, both bound by the analyzer.
   services: "TableRef | None" = None
   backends: "TableRef | None" = None
+  # IPv6 Services (`{ services6 = <table> }`): the same translation for
+  # IPv6 frontends, from a `kind = service6` table whose `backends` is a
+  # `kind = backend6` table. Its own maps (`fwl_svc6_*`), compiled in
+  # only when a zone names one, so an IPv4-only bundle is unchanged.
+  services6: "TableRef | None" = None
+  backends6: "TableRef | None" = None
   # Masquerade (`{ masquerade = <table> }`): the zone's @tc_egress
   # program gives a packet from a local endpoint of another zone, bound
   # for an address outside that `cidr4` table, the zone's own address
@@ -869,7 +875,7 @@ class ZoneDecl:
 # that does not.
 TABLE_KINDS: tuple[str, ...] = (
   "cidr4", "cidr6", "ipv4", "ipv6", "ident", "port", "service",
-  "backend",
+  "backend", "service6", "backend6",
 )
 
 # kind -> what its entries and its LHS must be: an address family, or
@@ -883,13 +889,24 @@ TABLE_KIND_FAMILY: dict[str, str] = {
   "port": "port",
   "service": "service",
   "backend": "backend",
+  "service6": "service6",
+  "backend6": "backend6",
 }
 
 # Services: a frontend table (`kind = service`, `<vip>:<port>/<proto>`
 # -> a service number) and its backend table (`kind = backend`,
 # `<number>/<address>:<port>`). Read by the endpoints zone that names
 # them (`endpoints pods { services = <table> }`), never by a rule.
-TABLE_SERVICE_KINDS: frozenset[str] = frozenset({"service", "backend"})
+# `service6` / `backend6` are the same over IPv6
+# (`[<vip6>]:<port>/<proto>`, `<number>/[<address6>]:<port>`), read by
+# a zone's `services6`.
+TABLE_SERVICE_KINDS: frozenset[str] = frozenset(
+  {"service", "backend", "service6", "backend6"})
+
+# The frontend kinds, which carry a service number and name a backend
+# table: kind -> the kind its `backends` must be.
+TABLE_FRONTEND_KINDS: dict[str, str] = {
+  "service": "backend", "service6": "backend6"}
 
 # The kinds keyed by an address: the only ones `ident(...)` can read and
 # the only ones that may carry a `value`.

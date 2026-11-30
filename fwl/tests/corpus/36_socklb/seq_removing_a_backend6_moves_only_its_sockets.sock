@@ -1,0 +1,52 @@
+name: "removing an IPv6 backend moves only the sockets it had"
+# Of the bound tuples, 40003 and 40006 (on ::22) move; the rest stay.
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table services6 {
+    kind = service6
+    max = 64
+    backends = svc_backends6
+    source = "/var/lib/f/tables/services6.txt"
+    writable = true
+  }
+  table svc_backends6 {
+    kind = backend6
+    max = 256
+    source = "/var/lib/f/tables/svc_backends6.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services services6 = services6 sockets = host }
+
+  @tc_ingress(pods)
+  allow
+
+table_data:
+  services6: ["[fd00:96::10]:53/udp=7"]
+  svc_backends6: ["7/[fd00:244::20]:8080", "7/[fd00:244::21]:8080", "7/[fd00:244::22]:8080"]
+
+steps:
+  - {op: sendto, proto: udp, bind: "[fd00::1]:40000", dst: "[fd00:96::10]:53", expect: {backend: "[fd00:244::21]:8080"}}
+  - {op: sendto, proto: udp, bind: "[fd00::1]:40003", dst: "[fd00:96::10]:53", expect: {backend: "[fd00:244::22]:8080"}}
+  - {op: sendto, proto: udp, socket: kept, bind: "[fd00::1]:40002", dst: "[fd00:96::10]:53", expect: {backend: "[fd00:244::20]:8080"}}
+  - {op: sendto, proto: udp, socket: moved, bind: "[fd00::1]:40006", dst: "[fd00:96::10]:53", expect: {backend: "[fd00:244::22]:8080"}}
+  - table_del: {svc_backends6: ["7/[fd00:244::22]:8080"]}
+  - {op: sendto, proto: udp, bind: "[fd00::1]:40000", dst: "[fd00:96::10]:53", expect: {backend: "[fd00:244::21]:8080"}}
+  - {op: sendto, proto: udp, bind: "[fd00::1]:40003", dst: "[fd00:96::10]:53", expect: {backend: "[fd00:244::20]:8080"}}
+  - {op: sendto, proto: udp, socket: kept, dst: "[fd00:96::10]:53", expect: {backend: "[fd00:244::20]:8080", from: "[fd00:96::10]:53"}}
+  - {op: sendto, proto: udp, socket: moved, dst: "[fd00:96::10]:53", expect: {backend: "[fd00:244::21]:8080", from: "[fd00:96::10]:53"}}
+
+expected:
+  sock_stats: {sendmsg: 8, selected: 7, reversed: 8}

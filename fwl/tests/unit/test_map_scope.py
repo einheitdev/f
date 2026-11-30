@@ -250,6 +250,20 @@ class TestOmission:
         "@tc_egress(up)\n"
         "allow\n"
       )),
+      # The IPv6 Services maps (and the IPv6 socket maps) exist only
+      # where the zone names `services6`.
+      emitter.emit_socket_object(_analyze(
+        'table s {\n  kind = service\n  max = 8\n  backends = b\n'
+        '  source = "s.txt"\n}\n'
+        'table b {\n  kind = backend\n  max = 8\n  source = "b.txt"\n}\n'
+        'table s6 {\n  kind = service6\n  max = 8\n  backends = b6\n'
+        '  source = "s6.txt"\n}\n'
+        'table b6 {\n  kind = backend6\n  max = 8\n  source = "b6.txt"\n'
+        '}\n'
+        "endpoints pods { services = s services6 = s6 sockets = host }\n"
+        "@tc_ingress(pods)\n"
+        "allow\n"
+      )),
       # The socket maps exist only in the socket object of a bundle
       # whose Services zone has `sockets = host`.
       emitter.emit_socket_object(_analyze(

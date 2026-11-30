@@ -30,7 +30,10 @@ reproduce it before the datapath is compared against it.
 pair by the pods' IPv6 addresses (a dual-stack cluster's), through the
 IPv6 half of the generated policy, and the reference matches ipBlocks
 against those addresses -- so an IPv4 block admits no IPv6 connection,
-as Kubernetes says. Services are IPv4's alone and are not probed.
+as Kubernetes says. A dual-stack Service's IPv6 ClusterIP is probed over
+IPv6 as its IPv4 one is over IPv4: the sender's hook must translate it
+to the backend before the rules judge the sender's egress (`check`'s
+`services`, given the IPv6 ClusterIPs for `family=6`).
 
 **Deliberate differences**, which both sides encode and docs/kubernetes.md
 states: traffic from the node itself to its own pods is always allowed
@@ -317,7 +320,8 @@ class Datapath:
       out = self._eval(src_node, "ingress", src, first)
       if out.action == self.fwl.interpreter.XdpAction.DROP:
         return False
-      if vip and (out.output_packet or {}).get("dst_ip") != self._ip(dst):
+      if vip and not self._same(
+          (out.output_packet or {}).get(self._dst_key), self._ip(dst)):
         return False
     second = self._packet(proto, self._ip(src), self._ip(dst), sport,
                           dport, syn, ack)
@@ -343,7 +347,22 @@ class Datapath:
       self._carried(backend, self._node_of(backend), self._node_of(client)))
     if seen.action == self.fwl.interpreter.XdpAction.DROP:
       return False
-    return (seen.output_packet or {}).get("src_ip") == vip
+    return self._same((seen.output_packet or {}).get(self._src_key), vip)
+
+  @property
+  def _src_key(self):
+    return "src_ip6" if self.family == 6 else "src_ip"
+
+  @property
+  def _dst_key(self):
+    return "dst_ip6" if self.family == 6 else "dst_ip"
+
+  @staticmethod
+  def _same(a, b):
+    """Two addresses alike, whatever their spelling (IPv6's vary)."""
+    if a is None or b is None:
+      return False
+    return ipaddress.ip_address(str(a)) == ipaddress.ip_address(str(b))
 
 # ---------------------------------------------------------------------------
 # The comparison
@@ -358,14 +377,12 @@ def check(cluster, fwl_modules, ends, probes, config=None, services=(),
   the ClusterIP, which the sender's own hook must translate.
   `allocators` (node -> Allocator) numbers each node its own way.
   `family` 6 probes by the pods' IPv6 addresses (`ends` that are bare
-  addresses are IPv6 too); Services are not probed then.
+  addresses are IPv6 too), and `services` are then IPv6 ClusterIPs.
   """
   ref = Reference(cluster, family)
   dp = Datapath(cluster, fwl_modules, config, allocators=allocators,
                 family=family)
   bad = []
-  if family == 6:
-    services = ()
   for proto, port in probes:
     for vip, backend in services:
       for src in ends:
@@ -440,16 +457,27 @@ def cluster_from_doc(doc):
   # EndpointSlice naming the one backend.
   ports = tuple(sorted((x["name"], x["port"], x.get("protocol", "TCP"))
                        for x in doc["cluster"].get("ports") or []))
+  # A dual-stack corpus (`services6`, IPv6 ClusterIP -> the same backend)
+  # gives each Service an IPv6 ClusterIP and an IPv6 slice as well.
+  vip6_of = {b: v for v, b in (doc["cluster"].get("services6")
+                               or {}).items()}
   for i, (vip, backend) in enumerate(
       sorted((doc["cluster"].get("services") or {}).items())):
     name = f"svc{i}"
+    vip6 = vip6_of.get(backend)
     c.services[f"svc/{name}"] = model.Service(
       "svc", name, (vip,),
       tuple(model.ServicePort(n, port, proto, port)
-            for n, port, proto in ports))
+            for n, port, proto in ports),
+      cluster_ips6=(vip6,) if vip6 else ())
     c.slices[f"svc/{name}-1"] = model.EndpointSlice(
       "svc", f"{name}-1", name, ports,
       (model.Endpoint(c.pods[backend].ip, node=c.pods[backend].node),))
+    if vip6:
+      c.slices[f"svc/{name}-6"] = model.EndpointSlice(
+        "svc", f"{name}-6", name, ports,
+        (model.Endpoint(c.pods[backend].ip6, node=c.pods[backend].node),),
+        family=6)
   for i, pol in enumerate(doc.get("policies") or []):
     meta = pol.get("metadata", {})
     ns = meta.get("namespace", "default")

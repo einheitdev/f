@@ -597,36 +597,49 @@ auto ParseU32(std::string_view text) -> std::optional<uint32_t> {
 
 /// `<address>:<port>` -> (address in network order, port), or a
 /// sentence. The port is 1..65535.
-auto ParseAddrPort(std::string_view text)
-    -> std::expected<std::pair<uint32_t, uint16_t>, std::string> {
+auto ParseAddrPort(std::string_view text, bool v6)
+    -> std::expected<std::pair<std::vector<uint8_t>, uint16_t>,
+                     std::string> {
   const auto colon = text.rfind(':');
   if (colon == std::string_view::npos) {
     return std::unexpected(std::format("'{}' has no :<port>", text));
   }
-  const std::string addr(text.substr(0, colon));
-  uint32_t ip = 0;
-  if (inet_pton(AF_INET, addr.c_str(), &ip) != 1) {
-    return std::unexpected(
-        std::format("'{}' is not an IPv4 address", addr));
+  std::string_view addr_text = text.substr(0, colon);
+  // An IPv6 address is written in brackets, as a URL writes it, so the
+  // port's colon is not one of the address's.
+  if (v6) {
+    if (addr_text.size() < 2 || addr_text.front() != '[' ||
+        addr_text.back() != ']') {
+      return std::unexpected(std::format(
+          "'{}' is not [<IPv6 address>]:<port>", text));
+    }
+    addr_text = addr_text.substr(1, addr_text.size() - 2);
+  }
+  const std::string addr(addr_text);
+  std::vector<uint8_t> ip(v6 ? 16 : 4, 0);
+  if (inet_pton(v6 ? AF_INET6 : AF_INET, addr.c_str(), ip.data()) != 1) {
+    return std::unexpected(std::format("'{}' is not an IPv{} address",
+                                       addr, v6 ? 6 : 4));
   }
   auto port = ParseU32(text.substr(colon + 1));
   if (!port || *port == 0 || *port > UINT16_MAX) {
     return std::unexpected(std::format(
         "'{}' is not a port (1..65535)", text.substr(colon + 1)));
   }
-  return std::make_pair(ip, static_cast<uint16_t>(*port));
+  return std::make_pair(std::move(ip), static_cast<uint16_t>(*port));
 }
 
 /// `<vip>:<port>/<tcp|udp>` -> {__be32 vip; __be16 port; __u8 proto;
-/// __u8 pad}.
-auto ParseServiceKey(std::string_view text)
+/// __u8 pad}; with `v6` (`service6`), `[<vip6>]:<port>/<proto>` ->
+/// {__be32 vip[4]; __be16 port; __u8 proto; __u8 pad}.
+auto ParseServiceKey(std::string_view text, bool v6)
     -> std::expected<TableKey, std::string> {
   const auto slash = text.rfind('/');
   if (slash == std::string_view::npos) {
     return std::unexpected(std::format(
         "'{}' is not a Service frontend, written "
-        "<address>:<port>/<tcp|udp>",
-        text));
+        "{}:<port>/<tcp|udp>",
+        text, v6 ? "[<address>]" : "<address>"));
   }
   const auto proto_text = text.substr(slash + 1);
   uint8_t proto = 0;
@@ -638,38 +651,41 @@ auto ParseServiceKey(std::string_view text)
     return std::unexpected(std::format(
         "'{}': protocol '{}' is not tcp or udp", text, proto_text));
   }
-  auto ap = ParseAddrPort(text.substr(0, slash));
+  auto ap = ParseAddrPort(text.substr(0, slash), v6);
   if (!ap) return std::unexpected(std::format("'{}': {}", text, ap.error()));
-  TableKey key(8, 0);
+  const size_t alen = ap->first.size();
+  TableKey key(alen + 4, 0);
   const uint16_t port = htons(ap->second);
-  std::memcpy(key.data(), &ap->first, 4);
-  std::memcpy(key.data() + 4, &port, 2);
-  key[6] = proto;
+  std::memcpy(key.data(), ap->first.data(), alen);
+  std::memcpy(key.data() + alen, &port, 2);
+  key[alen + 2] = proto;
   return key;
 }
 
 /// `<number>/<address>:<port>` -> {__u32 number; __be32 ip; __be16
-/// port; __u16 pad}.
-auto ParseBackendKey(std::string_view text)
+/// port; __u16 pad}; with `v6` (`backend6`), `<number>/[<address6>]:
+/// <port>` -> {__u32 number; __be32 ip[4]; __be16 port; __u16 pad}.
+auto ParseBackendKey(std::string_view text, bool v6)
     -> std::expected<TableKey, std::string> {
   const auto slash = text.find('/');
   if (slash == std::string_view::npos) {
     return std::unexpected(std::format(
-        "'{}' is not a backend, written <service number>/<address>:<port>",
-        text));
+        "'{}' is not a backend, written <service number>/{}:<port>",
+        text, v6 ? "[<address>]" : "<address>"));
   }
   auto number = ParseU32(text.substr(0, slash));
   if (!number || *number == 0 || *number > kSvcNumberMask) {
     return std::unexpected(std::format(
         "'{}': the service number is 1..{}", text, kSvcNumberMask));
   }
-  auto ap = ParseAddrPort(text.substr(slash + 1));
+  auto ap = ParseAddrPort(text.substr(slash + 1), v6);
   if (!ap) return std::unexpected(std::format("'{}': {}", text, ap.error()));
-  TableKey key(12, 0);
+  const size_t alen = ap->first.size();
+  TableKey key(alen + 8, 0);
   const uint16_t port = htons(ap->second);
   std::memcpy(key.data(), &*number, 4);
-  std::memcpy(key.data() + 4, &ap->first, 4);
-  std::memcpy(key.data() + 8, &port, 2);
+  std::memcpy(key.data() + 4, ap->first.data(), alen);
+  std::memcpy(key.data() + 4 + alen, &port, 2);
   return key;
 }
 
@@ -691,12 +707,14 @@ auto ParseServiceValue(std::string_view text)
   return *n | (affinity ? kSvcAffinity : 0u);
 }
 
-/// `addr:port`, from network-order bytes.
-auto FormatAddrPort(const uint8_t* ip, const uint8_t* port) -> std::string {
-  char buf[INET_ADDRSTRLEN] = {};
-  inet_ntop(AF_INET, ip, buf, sizeof(buf));
+/// `addr:port`, from network-order bytes; `[addr6]:port` with `v6`.
+auto FormatAddrPort(const uint8_t* ip, const uint8_t* port, bool v6 = false)
+    -> std::string {
+  char buf[INET6_ADDRSTRLEN] = {};
+  inet_ntop(v6 ? AF_INET6 : AF_INET, ip, buf, sizeof(buf));
   uint16_t p = 0;
   std::memcpy(&p, port, 2);
+  if (v6) return std::format("[{}]:{}", buf, ntohs(p));
   return std::format("{}:{}", buf, ntohs(p));
 }
 
@@ -796,9 +814,9 @@ auto TableKindName(const TableSpec& spec) -> std::string {
     case TableKeyShape::kPort:
       return "port";
     case TableKeyShape::kService:
-      return "service";
+      return spec.v6 ? "service6" : "service";
     case TableKeyShape::kBackend:
-      return "backend";
+      return spec.v6 ? "backend6" : "backend";
   }
   return "?";
 }
@@ -814,9 +832,9 @@ auto TableKeySize(const TableSpec& spec) -> uint32_t {
     case TableKeyShape::kPort:
       return 2;
     case TableKeyShape::kService:
-      return 8;
+      return spec.v6 ? 20 : 8;
     case TableKeyShape::kBackend:
-      return 12;
+      return spec.v6 ? 24 : 12;
   }
   return 0;
 }
@@ -879,9 +897,9 @@ auto ParseTableKey(std::string_view text, const TableSpec& spec)
       return key;
     }
     case TableKeyShape::kService:
-      return ParseServiceKey(item);
+      return ParseServiceKey(item, spec.v6);
     case TableKeyShape::kBackend:
-      return ParseBackendKey(item);
+      return ParseBackendKey(item, spec.v6);
   }
   return std::unexpected("has a kind this daemon cannot parse");
 }
@@ -910,7 +928,9 @@ auto ParseTableRow(std::string_view text, const TableSpec& spec)
     }
     if (spec.shape == TableKeyShape::kService) {
       auto sv = ParseServiceValue(*value_text);
-      if (!sv) return std::unexpected(std::format("'{}': {}", item, sv.error()));
+      if (!sv) {
+        return std::unexpected(std::format("'{}': {}", item, sv.error()));
+      }
       auto key = ParseTableKey(key_text, spec);
       if (!key) return std::unexpected(key.error());
       return TableRow{std::move(*key), *sv};
@@ -984,16 +1004,21 @@ auto FormatTableKey(const TableSpec& spec, const TableKey& key)
       return std::to_string(n);
     }
     case TableKeyShape::kService: {
-      if (key.size() < 8) return "?";
-      return std::format("{}/{}", FormatAddrPort(key.data(), key.data() + 4),
-                         key[6] == 6 ? "tcp" : key[6] == 17 ? "udp" : "?");
+      const size_t alen = spec.v6 ? 16 : 4;
+      if (key.size() < alen + 4) return "?";
+      const uint8_t proto = key[alen + 2];
+      return std::format(
+          "{}/{}", FormatAddrPort(key.data(), key.data() + alen, spec.v6),
+          proto == 6 ? "tcp" : proto == 17 ? "udp" : "?");
     }
     case TableKeyShape::kBackend: {
-      if (key.size() < 12) return "?";
+      const size_t alen = spec.v6 ? 16 : 4;
+      if (key.size() < alen + 8) return "?";
       uint32_t n = 0;
       std::memcpy(&n, key.data(), 4);
       return std::format("{}/{}", n,
-                         FormatAddrPort(key.data() + 4, key.data() + 8));
+                         FormatAddrPort(key.data() + 4,
+                                        key.data() + 4 + alen, spec.v6));
     }
   }
   return "?";
@@ -1300,9 +1325,9 @@ auto BuildTableStore(
     std::shared_ptr<SvcLbMap> lb = make_lb(fd->second);
     if (lb == nullptr) continue;
     back->second.on_change.push_back(
-        [lb, slots = spec.slots, name = spec.name](
+        [lb, slots = spec.slots, name = spec.name, v6 = spec.v6](
             const LiveTable& t, const std::set<uint32_t>& numbers) {
-          auto r = SyncSvcLb(*lb, slots, t.entries, &numbers);
+          auto r = SyncSvcLb(*lb, slots, t.entries, &numbers, v6);
           if (!r) {
             spdlog::error("services '{}': the selection of {} service(s) "
                           "could not be rewritten ({}); their new "

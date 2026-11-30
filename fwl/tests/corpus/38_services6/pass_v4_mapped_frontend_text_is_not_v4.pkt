@@ -1,0 +1,49 @@
+name: "an IPv4 packet to the IPv4 address an IPv6 frontend spells is not translated by it"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table services6 {
+    kind = service6
+    max = 64
+    backends = svc_backends6
+    source = "/var/lib/f/tables/services6.txt"
+    writable = true
+  }
+  table svc_backends6 {
+    kind = backend6
+    max = 256
+    source = "/var/lib/f/tables/svc_backends6.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services services6 = services6 }
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:244::10"]
+table_data:
+  services6: ["[::ffff:10.96.0.10]:80/tcp=7"]
+  svc_backends6: ["7/[fd00:244::20]:8080"]
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40000, dst_port=80, syn=true)
+
+expected:
+  bpf_action: allow
+  output_packet:
+    dst_ip: "10.96.0.10"
+    dst_port: 80
+  service_stats: {}

@@ -202,15 +202,22 @@ class ServicePort:
   target_port: object = None
   node_port: int = 0
 
-def _ipv4s(values):
+def _ips(values, version):
   keep = []
   for ip in values:
     try:
-      if ip and ipaddress.ip_address(ip).version == 4:
-        keep.append(ip)
+      if ip and ipaddress.ip_address(ip).version == version:
+        keep.append(str(ipaddress.ip_address(ip)) if version == 6 else ip)
     except ValueError:
       continue
   return tuple(keep)
+
+def _ipv4s(values):
+  return _ips(values, 4)
+
+def _ipv6s(values):
+  """The IPv6 addresses among `values`, in canonical spelling."""
+  return _ips(values, 6)
 
 # Labels that take a Service, or one EndpointSlice of it, away from the
 # default proxy: kube-proxy lists both through a label selector that
@@ -220,7 +227,11 @@ NOT_PROXIED = ("service.kubernetes.io/service-proxy-name",
 
 @dataclasses.dataclass
 class Service:
-  """A Service: its ClusterIPs (IPv4) and ports, which f translates."""
+  """A Service: its ClusterIPs and ports, which f translates.
+
+  `cluster_ips` are its IPv4 ClusterIPs and `cluster_ips6` its IPv6 ones
+  (a dual-stack Service has one of each in `spec.clusterIPs`).
+  """
   namespace: str
   name: str
   cluster_ips: tuple = ()
@@ -238,6 +249,7 @@ class Service:
   # (service.kubernetes.io/headless): kube-proxy leaves those alone,
   # and so does f.
   proxied: bool = True
+  cluster_ips6: tuple = ()
 
   @property
   def key(self):
@@ -258,7 +270,8 @@ class Service:
         for p in spec.get("ports") or [] if p.get("port"))
     return cls(namespace=meta.get("namespace", "default"),
                name=meta.get("name", ""),
-               cluster_ips=_ipv4s(ips), ports=ports,
+               cluster_ips=_ipv4s(ips), cluster_ips6=_ipv6s(ips),
+               ports=ports,
                affinity=spec.get("sessionAffinity") == "ClientIP",
                type=spec.get("type") or "ClusterIP",
                local_only=spec.get("externalTrafficPolicy") == "Local",
@@ -288,6 +301,9 @@ class EndpointSlice:
   # kube-proxy watches EndpointSlices through the same label filter as
   # Services, so such a slice is no Service's backends.
   proxied: bool = True
+  # The slice's `addressType`: 4 (IPv4) or 6 (IPv6). A dual-stack
+  # Service has a slice of each; an FQDN slice has no endpoints here.
+  family: int = 4
 
   @property
   def key(self):
@@ -298,7 +314,9 @@ class EndpointSlice:
   def from_api(cls, obj):
     """From a discovery.k8s.io/v1 EndpointSlice object."""
     meta = obj.get("metadata", {})
-    if obj.get("addressType", "IPv4") != "IPv4":
+    kind = obj.get("addressType", "IPv4")
+    family = 6 if kind == "IPv6" else 4
+    if kind not in ("IPv4", "IPv6"):
       eps = ()
     else:
       eps = []
@@ -307,7 +325,7 @@ class EndpointSlice:
         # An unset `ready` is ready (the API's own reading).
         ready = cond.get("ready") is not False
         serving = cond.get("serving", ready) is not False
-        for addr in _ipv4s(e.get("addresses") or []):
+        for addr in _ips(e.get("addresses") or [], family):
           eps.append(Endpoint(addr, ready=ready, serving=serving,
                               terminating=bool(cond.get("terminating")),
                               node=e.get("nodeName", "") or ""))
@@ -321,7 +339,8 @@ class EndpointSlice:
                  "kubernetes.io/service-name", ""),
                ports=ports, endpoints=eps,
                proxied=not any(k in (meta.get("labels") or {})
-                               for k in NOT_PROXIED))
+                               for k in NOT_PROXIED),
+               family=family)
 
 @dataclasses.dataclass
 class Cluster:

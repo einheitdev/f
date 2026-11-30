@@ -215,23 +215,26 @@ def _table_service_attrs(name: str, kind: str, attrs: dict,
   selection table; no other kind takes either. A frontend's value is
   its service number, so `value` is not written on one.
   """
+  frontend = kind in ast.TABLE_FRONTEND_KINDS
   for key in ("backends", "slots"):
-    if key in attrs and kind != "service":
+    if key in attrs and not frontend:
       raise FwlException(FwlError(
         category="syntax",
         message=(
           f"table '{name}' is kind = {kind} and declares '{key}', which "
-          f"only a Service frontend table (kind = service) takes"
+          f"only a Service frontend table (kind = service or "
+          f"service6) takes"
         ),
         span=_span(attrs[key]),
       ))
-  if kind != "service":
+  if not frontend:
     return None, None
+  back_kind = ast.TABLE_FRONTEND_KINDS[kind]
   if "value" in attrs:
     raise FwlException(FwlError(
       category="syntax",
       message=(
-        f"table '{name}' is kind = service, whose entries carry a "
+        f"table '{name}' is kind = {kind}, whose entries carry a "
         f"service number; it takes no 'value'"
       ),
       span=_span(attrs["value"]),
@@ -240,7 +243,7 @@ def _table_service_attrs(name: str, kind: str, attrs: dict,
     raise FwlException(FwlError(
       category="syntax",
       message=(
-        f"table '{name}' is kind = service and declares a 'ttl'; "
+        f"table '{name}' is kind = {kind} and declares a 'ttl'; "
         f"Service frontends are fed, never remembered by a rule"
       ),
       span=_span(attrs["ttl"]),
@@ -250,8 +253,9 @@ def _table_service_attrs(name: str, kind: str, attrs: dict,
     raise FwlException(FwlError(
       category="syntax",
       message=(
-        f"table '{name}' is kind = service and needs 'backends = "
-        f"<table>', the kind = backend table its service numbers index"
+        f"table '{name}' is kind = {kind} and needs 'backends = "
+        f"<table>', the kind = {back_kind} table its service numbers "
+        f"index"
       ),
       span=_span(tok) if tok is not None else span,
     ))
@@ -500,6 +504,7 @@ class _ToAst(Transformer):
     name = str(name_tok)
     switches = {"source_check": None, "snat_remote": False}
     services = None
+    services6 = None
     masquerade = None
     tunnel = None
     sockets = None
@@ -514,6 +519,9 @@ class _ToAst(Transformer):
       seen.add(key)
       if key == "services":
         services = ast.TableRef(name=value, span=span)
+        continue
+      if key == "services6":
+        services6 = ast.TableRef(name=value, span=span)
         continue
       if key == "masquerade":
         masquerade = ast.TableRef(name=value, span=span)
@@ -541,8 +549,8 @@ class _ToAst(Transformer):
           category="syntax",
           message=(
             f"endpoints '{name}': unknown attribute '{key}' (the "
-            f"attributes are services, masquerade, snat_remote, "
-            f"sockets, source_check and tunnel)"
+            f"attributes are services, services6, masquerade, "
+            f"snat_remote, sockets, source_check and tunnel)"
           ),
           span=span,
         ))
@@ -579,6 +587,9 @@ class _ToAst(Transformer):
       services=services,
       backends=(ast.TableRef(name="", span=services.span)
                 if services is not None else None),
+      services6=services6,
+      backends6=(ast.TableRef(name="", span=services6.span)
+                 if services6 is not None else None),
       masquerade=masquerade, snat_remote=switches["snat_remote"],
       sockets=sockets[0] if sockets else None,
       sockets_span=sockets[1] if sockets else None)
@@ -843,7 +854,7 @@ class _ToAst(Transformer):
       ))
     value = _table_value(name, kind, attrs)
     backends, slots = _table_service_attrs(name, kind, attrs, span)
-    if kind == "service":
+    if kind in ast.TABLE_FRONTEND_KINDS:
       value = "service"
     if "ttl" in attrs:
       if value is not None:

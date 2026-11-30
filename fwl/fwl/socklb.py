@@ -52,6 +52,14 @@ A corpus case (`tests/corpus/36_socklb/*.sock`) is YAML:
 The model and the kernel must agree on every step (the backend each
 socket reached, what it read back, refusals) and on the stats; both
 must satisfy the case's own `expect`s.
+
+IPv6: a policy whose sockets zone names `services6` has the IPv6
+programs too (connect6, sendmsg6, recvmsg6, getpeername6). A step's
+`dst`, `bind` and `expect` addresses are then written in brackets,
+`[fd00:96::10]:80`, and the step runs on an IPv6 socket; the tables are
+the `service6` / `backend6` ones. An IPv6 address is an
+`ipaddress.IPv6Address` in an endpoint tuple, as in `service_lb`'s
+flows, so the two families never meet.
 """
 
 from __future__ import annotations
@@ -82,9 +90,17 @@ def parse_endpoint(text: str) -> tuple[int, int]:
   return service_lb.parse_endpoint(text)
 
 
-def endpoint_text(ep: tuple[int, int]) -> str:
-  """(address, port) -> `"<address>:<port>"`."""
+def endpoint_text(ep: tuple) -> str:
+  """(address, port) -> `"<address>:<port>"`, or `"[<address>]:<port>"`
+  for an IPv6 one."""
+  if isinstance(ep[0], ipaddress.IPv6Address):
+    return f"[{ep[0]}]:{ep[1]}"
   return f"{ipaddress.IPv4Address(ep[0])}:{ep[1]}"
+
+
+def is_v6(ep: tuple | None) -> bool:
+  """Whether an endpoint tuple is IPv6."""
+  return ep is not None and isinstance(ep[0], ipaddress.IPv6Address)
 
 
 def standin_port(cookie: int) -> int:
@@ -100,8 +116,9 @@ class SocketFacts:
   cookie: int
   # The bound address and port at the hook: (0, 0) for an unbound
   # socket's connect; a UDP socket's sendto is autobound first, so its
-  # port is known and its address is 0 unless bound.
-  src: int = 0
+  # port is known and its address is 0 unless bound. An IPv6 socket's
+  # address is an IPv6Address.
+  src: Any = 0
   sport: int = 0
   # Whether the socket is in the namespace the programs translate.
   host: bool = True
@@ -128,18 +145,24 @@ class Outcome:
 @dataclass
 class Tables:
   """The frontend and backend tables, as `fd` would hold them."""
-  # (vip, port, proto) -> (number, affinity)
-  frontends: dict[tuple[int, int, int], tuple[int, bool]] = field(
-    default_factory=dict)
+  # (vip, port, proto) -> (number, affinity); an IPv6 vip is an
+  # IPv6Address.
+  frontends: dict[tuple, tuple[int, bool]] = field(default_factory=dict)
   # number -> {Backend}
   backends: dict[int, set] = field(default_factory=dict)
+  # number -> {Backend6}: the `backend6` table's own numbers.
+  backends6: dict[int, set] = field(default_factory=dict)
 
   def apply(self, table: str, kind: str, rows: list[str], add: bool):
     """A `table_add` / `table_del` of rows of the `kind` table."""
+    v6 = kind in ("service6", "backend6")
     for text in rows:
-      ent = table_entries.parse(kind, kind == "service", text)
-      if kind == "service":
+      ent = table_entries.parse(kind, kind in ("service", "service6"),
+                                text)
+      if kind in ("service", "service6"):
         vip, port, proto = ent.key
+        if v6:
+          vip = ipaddress.IPv6Address(vip)
         if add:
           self.frontends[(vip, port, proto)] = (
             ent.value & service_lb.NUMBER_MAX,
@@ -148,26 +171,29 @@ class Tables:
           self.frontends.pop((vip, port, proto), None)
       else:
         number, ip, port = ent.key
-        group = self.backends.setdefault(number, set())
-        b = service_lb.Backend(ip, port)
+        groups = self.backends6 if v6 else self.backends
+        group = groups.setdefault(number, set())
+        b = (service_lb.Backend6 if v6 else service_lb.Backend)(ip, port)
         if add:
           group.add(b)
         else:
           group.discard(b)
           if not group:
-            del self.backends[number]
+            del groups[number]
 
-  def selection(self, number: int, slots: int) -> list:
+  def selection(self, number: int, slots: int, v6: bool = False) -> list:
     """The selection table `fd` derives for `number`."""
-    return service_lb.population(self.backends.get(number, ()), slots)
+    groups = self.backends6 if v6 else self.backends
+    return service_lb.population(groups.get(number, ()), slots)
 
 
 class Model:
   """The socket programs, in Python, with the state they write."""
 
-  def __init__(self, tables: Tables, slots: int):
+  def __init__(self, tables: Tables, slots: int, slots6: int = 0):
     self.tables = tables
     self.slots = slots
+    self.slots6 = slots6
     # (cookie, vip, vport, proto) -> (ip, port, number)
     self.fwd: dict[tuple, tuple] = {}
     # (cookie, ip, port, proto) -> (vip, vport)
@@ -179,8 +205,10 @@ class Model:
 
   def translate(self, facts: SocketFacts, proto: int, dst: tuple[int, int],
                 send: bool) -> Outcome:
-    """connect4 (`send` False) or sendmsg4 (`send` True)."""
+    """connect4 (`send` False) or sendmsg4 (`send` True); connect6 and
+    sendmsg6 for an IPv6 `dst`."""
     vip, vport = dst
+    v6 = is_v6(dst)
     front = self.tables.frontends.get((vip, vport, proto))
     if front is None:
       return Outcome("untranslated")
@@ -190,19 +218,23 @@ class Model:
     number, affinity = front
     fkey = (facts.cookie, vip, vport, proto)
     have = self.fwd.get(fkey)
-    alive = self.tables.backends.get(number, set())
+    alive = (self.tables.backends6 if v6
+             else self.tables.backends).get(number, set())
+    be_cls = service_lb.Backend6 if v6 else service_lb.Backend
     if (have is not None and have[2] == number
-        and service_lb.Backend(have[0], have[1]) in alive):
+        and be_cls(int(have[0]), have[1]) in alive):
       be = (have[0], have[1])
     else:
       sport = facts.sport or standin_port(facts.cookie)
       chosen = service_lb.select(
-        self.tables.selection(number, self.slots), facts.src, vip, sport,
-        vport, proto, affinity)
+        self.tables.selection(number, self.slots6 if v6 else self.slots,
+                              v6),
+        int(facts.src), int(vip), sport, vport, proto, affinity)
       if chosen is None:
         self._bump("no_backend")
         return Outcome("refused")
-      be = (chosen.ip, chosen.port)
+      be = ((ipaddress.IPv6Address(chosen.ip) if v6 else chosen.ip),
+            chosen.port)
       self.fwd[fkey] = (be[0], be[1], number)
       self._bump("selected")
     self.rev[(facts.cookie, be[0], be[1], proto)] = (vip, vport)
@@ -325,14 +357,15 @@ def check_expect(step: Step, out: Outcome) -> list[str]:
 
 def run_model(case_tables: Tables, slots: int, steps: list[Step],
               facts: list[SocketFacts | None],
-              kinds: dict[str, str]) -> tuple[list[Outcome | None], dict]:
+              kinds: dict[str, str],
+              slots6: int = 0) -> tuple[list[Outcome | None], dict]:
   """The model over a case, given the facts the kernel run reported
   for each operation step (None for a table step).
 
   `kinds` maps a table name to its kind (`service` / `backend`).
   Returns each step's outcome and the stats.
   """
-  model = Model(case_tables, slots)
+  model = Model(case_tables, slots, slots6)
   outs: list[Outcome | None] = []
   for step, f in zip(steps, facts):
     if step.op in ("table_add", "table_del"):
@@ -366,6 +399,8 @@ def facts_from(report: dict[str, Any], step: Step) -> SocketFacts:
     src, sport = report.get("pre", (0, 0))
   else:
     src, sport = report.get("post", (0, 0))
+  if is_v6(step.dst):
+    src = ipaddress.IPv6Address(int(src))
   return SocketFacts(cookie=int(report["cookie"]), src=src, sport=sport,
                      host=step.netns == "host")
 
@@ -403,6 +438,22 @@ def _map_writes(before: dict, after: dict) -> dict:
   return out
 
 
+def zone_tables(program, zone) -> tuple[dict[str, str], int, int]:
+  """The sockets zone's tables: name -> kind for its frontend and
+  backend tables (both families), and the IPv4 and IPv6 slot counts
+  (0 for a family the zone does not translate)."""
+  decls = {t.name: t for t in program.tables}
+  kinds = {zone.services.resolved: "service",
+           zone.backends.resolved: "backend"}
+  slots = decls[zone.services.resolved].slots
+  slots6 = 0
+  if zone.services6 is not None:
+    kinds[zone.services6.resolved] = "service6"
+    kinds[zone.backends6.resolved] = "backend6"
+    slots6 = decls[zone.services6.resolved].slots
+  return kinds, slots, slots6
+
+
 def run_case(case: Case, c_source: str | None = None) -> CaseResult:
   """Run `case` through the kernel (`sock_oracle`) and the model, and
   compare them with each other and with the case's expectations.
@@ -420,10 +471,7 @@ def run_case(case: Case, c_source: str | None = None) -> CaseResult:
   zone = analyzer.socket_zone(program)
   if zone is None:
     raise ValueError(f"{case.path}: no endpoints zone has sockets = host")
-  decls = {t.name: t for t in program.tables}
-  kinds = {zone.services.resolved: "service",
-           zone.backends.resolved: "backend"}
-  slots = decls[zone.services.resolved].slots
+  kinds, slots, slots6 = zone_tables(program, zone)
   if c_source is None:
     c_source = emitter.emit_socket_object(program, pinned=False)
 
@@ -439,12 +487,15 @@ def run_case(case: Case, c_source: str | None = None) -> CaseResult:
   backends: set[str] = set()
   addresses: set[str] = set()
 
-  def note_backends(rows):
+  def note_backends(rows, v6=False):
     for text in rows:
-      _n, ip, port = table_entries.parse_backend_key(text)
-      backends.add(endpoint_text((ip, port)))
+      _n, ip, port = table_entries.parse_backend_key(text, v6)
+      backends.add(endpoint_text(
+        (ipaddress.IPv6Address(ip) if v6 else ip, port)))
 
   note_backends(data.get(zone.backends.resolved, ()))
+  if zone.backends6 is not None:
+    note_backends(data.get(zone.backends6.resolved, ()), True)
   for step in case.steps:
     if step.op in ("table_add", "table_del"):
       for name, rows in step.tables.items():
@@ -455,6 +506,9 @@ def run_case(case: Case, c_source: str | None = None) -> CaseResult:
                      if table_entries.split(r)[0] not in keys] + rows
           if name == zone.backends.resolved:
             note_backends(rows)
+          if (zone.backends6 is not None
+              and name == zone.backends6.resolved):
+            note_backends(rows, True)
         else:
           gone = {table_entries.split(r)[0] for r in rows}
           have[:] = [r for r in have
@@ -464,7 +518,7 @@ def run_case(case: Case, c_source: str | None = None) -> CaseResult:
       current = nxt
       continue
     if step.bind:
-      addresses.add(str(ipaddress.IPv4Address(step.bind[0])))
+      addresses.add(endpoint_text(step.bind).rsplit(":", 1)[0].strip("[]"))
     wire.append({
       "op": step.op,
       "proto": "tcp" if step.proto == PROTOS["tcp"] else "udp",
@@ -479,7 +533,8 @@ def run_case(case: Case, c_source: str | None = None) -> CaseResult:
   facts = [facts_from(r, s) if r is not None else None
            for r, s in zip(run.reports, case.steps)]
   model, model_stats = run_model(
-    tables_from(case.table_data, kinds), slots, case.steps, facts, kinds)
+    tables_from(case.table_data, kinds), slots, case.steps, facts, kinds,
+    slots6)
 
   failures: list[str] = []
   for i, (step, k, m) in enumerate(zip(case.steps, kernel, model)):

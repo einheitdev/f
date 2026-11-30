@@ -18,10 +18,16 @@
 /// backend N moves only N's flows" exact. `fwl/fwl/service_lb.py` is
 /// the same definition in Python, which every oracle reads;
 /// tests/test_services.cc holds the two to the same golden vectors.
+///
+/// IPv6 (`service6` / `backend6` tables) is the same definition with
+/// each address fed to the hash chain as its four 32-bit words, most
+/// significant first, where IPv4 feeds its one; its selection map has
+/// 20-byte slots, `{__be32 ip[4]; __be16 port; __u16 pad}`.
 
 #ifndef INCLUDE_F_SERVICES_H_
 #define INCLUDE_F_SERVICES_H_
 
+#include <array>
 #include <compare>
 #include <cstdint>
 #include <expected>
@@ -49,6 +55,14 @@ struct SvcBackend {
   auto operator<=>(const SvcBackend&) const = default;
 };
 
+/// One IPv6 backend: the address as four host-order words, the most
+/// significant first, and the port.
+struct SvcBackend6 {
+  std::array<uint32_t, 4> ip{};
+  uint16_t port = 0;
+  auto operator<=>(const SvcBackend6&) const = default;
+};
+
 /// MurmurHash3's 32-bit finaliser.
 auto SvcMix32(uint32_t h) -> uint32_t;
 
@@ -61,20 +75,43 @@ auto SvcFlowHash(uint32_t src, uint32_t dst, uint16_t sport,
                  uint16_t dport, uint8_t proto, bool affinity)
     -> uint32_t;
 
+/// The rendezvous score of IPv6 `backend` for `slot`.
+auto SvcScore6(uint32_t slot, const SvcBackend6& backend) -> uint32_t;
+
+/// The IPv6 program's flow hash (fwl_svc6_flow_hash).
+auto SvcFlowHash6(const std::array<uint32_t, 4>& src,
+                  const std::array<uint32_t, 4>& dst, uint16_t sport,
+                  uint16_t dport, uint8_t proto, bool affinity)
+    -> uint32_t;
+
 /// The selection table for `backends`: `slots` entries, each the
 /// backend with the highest score for that slot. Empty for none.
 auto SvcPopulation(std::vector<SvcBackend> backends, uint32_t slots)
     -> std::vector<SvcBackend>;
+
+/// The IPv6 selection table for `backends`, as SvcPopulation.
+auto SvcPopulation6(std::vector<SvcBackend6> backends, uint32_t slots)
+    -> std::vector<SvcBackend6>;
 
 /// The `fwl_svclb_<id>` value for one service: `{__u32 count; __u32
 /// pad; {__be32 ip; __be16 port; __u16 pad} slot[slots]}`.
 auto SvcLbValue(const std::vector<SvcBackend>& table, uint32_t slots,
                 uint32_t count) -> std::vector<uint8_t>;
 
+/// The IPv6 value: `{__u32 count; __u32 pad; {__be32 ip[4]; __be16
+/// port; __u16 pad} slot[slots]}`.
+auto SvcLb6Value(const std::vector<SvcBackend6>& table, uint32_t slots,
+                 uint32_t count) -> std::vector<uint8_t>;
+
 /// A backend table key -- `{__u32 number; __be32 ip; __be16 port; __u16
 /// pad}` -- as (number, backend).
 auto SvcBackendFromKey(const TableKey& key)
     -> std::pair<uint32_t, SvcBackend>;
+
+/// A `backend6` table key -- `{__u32 number; __be32 ip[4]; __be16 port;
+/// __u16 pad}` -- as (number, backend).
+auto SvcBackend6FromKey(const TableKey& key)
+    -> std::pair<uint32_t, SvcBackend6>;
 
 /// The selection map, as the derivation needs it. An interface so the
 /// derivation is testable without bpffs: the tests hold a fake that
@@ -106,10 +143,11 @@ struct SvcLbReport {
 /// ignored value). `numbers` limits it to those service numbers; null
 /// is every number, including the ones `lb` holds that have no backend
 /// left. A number with no backend has no entry: the program reads that
-/// as "no backend" and refuses the connection.
+/// as "no backend" and refuses the connection. `v6`: `backends` is a
+/// `backend6` table and `lb` an IPv6 selection map.
 auto SyncSvcLb(SvcLbMap& lb, uint32_t slots,
                const std::map<TableKey, uint32_t>& backends,
-               const std::set<uint32_t>* numbers)
+               const std::set<uint32_t>* numbers, bool v6 = false)
     -> std::expected<SvcLbReport, std::string>;
 
 }  // namespace f

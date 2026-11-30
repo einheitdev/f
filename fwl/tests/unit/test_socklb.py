@@ -59,6 +59,35 @@ endpoints pods { services = services sockets = host source_check = off }
 allow
 """
 
+TABLES6 = """
+table services6 {
+  kind = service6
+  max = 64
+  backends = svc_backends6
+  source = "/var/lib/f/tables/services6.txt"
+  writable = true
+}
+table svc_backends6 {
+  kind = backend6
+  max = 256
+  source = "/var/lib/f/tables/svc_backends6.txt"
+  writable = true
+}
+"""
+
+# Dual stack: the IPv4 programs and the IPv6 four.
+POLICY6 = TABLES + TABLES6 + """
+endpoints pods { services = services services6 = services6 sockets = host
+                 source_check = off }
+
+@tc_ingress(pods)
+allow
+"""
+
+# Where the IPv6 half of a dual-stack socket object starts: an IPv6
+# plant is made after it, so it cannot land in the IPv4 programs.
+V6_MARK = "// IPv6 Services, as the zone"
+
 
 def _program(text: str):
   return analyzer.analyze(parser.parse(text))
@@ -115,12 +144,10 @@ def test_sock_case_model_meets_expectations(path: Path) -> None:
   case = socklb.load(path)
   program = _program(case.source_fw)
   zone = analyzer.socket_zone(program)
-  kinds = {zone.services.resolved: "service",
-           zone.backends.resolved: "backend"}
-  slots = {t.name: t for t in program.tables}[zone.services.resolved].slots
+  kinds, slots, slots6 = socklb.zone_tables(program, zone)
   outs, stats = socklb.run_model(
     socklb.tables_from(case.table_data, kinds), slots, case.steps,
-    _synthetic_facts(case), kinds)
+    _synthetic_facts(case), kinds, slots6)
   bad = []
   for i, (step, out) in enumerate(zip(case.steps, outs)):
     if out is not None:
@@ -323,24 +350,81 @@ PLANTS = {
 }
 
 
+# The same defects planted in the IPv6 programs (connect6, sendmsg6,
+# recvmsg6, getpeername6), plus one in the IPv6 hash.
+PLANTS6 = {
+  "IPv6: pods translated at the socket":
+    ("if (!fwl_sock_in_host(ctx)) {", "if (0) {"),
+  "IPv6: recvmsg not given the frontend":
+    ("int fwl_sock_recv6(struct bpf_sock_addr *ctx) {\n"
+     "  fwl_sock6_unxlate(ctx);",
+     "int fwl_sock_recv6(struct bpf_sock_addr *ctx) {\n"),
+  "IPv6: getpeername not given the frontend":
+    ("int fwl_sock_peer6(struct bpf_sock_addr *ctx) {\n"
+     "  fwl_sock6_unxlate(ctx);",
+     "int fwl_sock_peer6(struct bpf_sock_addr *ctx) {\n"),
+  "IPv6: sendmsg not translated":
+    ("return fwl_sock6_xlate(ctx, src, 1);", "return 1;"),
+  "IPv6: connect not translated":
+    ("return fwl_sock6_xlate(ctx, none, 0);", "return 1;"),
+  "IPv6: no backend let through":
+    ("fwl_sock_stat(FWL_SOCK_STAT_NO_BACKEND);\n      return 0;",
+     "fwl_sock_stat(FWL_SOCK_STAT_NO_BACKEND);\n      return 1;"),
+  "IPv6: a socket's backend not remembered":
+    ("if (fw && fw->number == number &&", "if (0 && fw &&"),
+  "IPv6: a dead remembered backend kept":
+    ("      fwl_svc6_alive(number, fw->ip, fw->port)) {", "      1) {"),
+  "IPv6: the bound port not hashed":
+    ("    sport = sk->src_port;", "    sport = 0;"),
+  "IPv6: the bound address not hashed":
+    ("    if (!(src[0] | src[1] | src[2] | src[3])) {", "    if (0) {"),
+  "IPv6: the frontend hashed as the source":
+    ("  f->sport = bpf_htons((__u16)sport);",
+     "  fwl_svc6_cpy(f->saddr, f->daddr);\n"
+     "  f->sport = bpf_htons((__u16)sport);"),
+  "IPv6: a word of the source not hashed":
+    ("  h = fwl_svc_mix(h ^ bpf_ntohl(f->saddr[3]));\n", ""),
+}
+
+
+def _red_case(source: str, planted: str) -> str | None:
+  """The first corpus case of the policy `source` compiles to that
+  fails with `planted` for its socket object, or None."""
+  ran = 0
+  for path in SOCK_CASES:
+    case = socklb.load(path)
+    if _sock_source_of(case) != source:
+      continue
+    ran += 1
+    if socklb.run_case(case, c_source=planted).failures:
+      return path.stem
+  assert ran, "no corpus case is written against this policy"
+  return None
+
+
 @pytest.mark.parametrize("what", sorted(PLANTS))
 def test_planted_defect_goes_red(what: str) -> None:
-  """Every planted defect fails at least one corpus case."""
+  """Every planted defect fails at least one corpus case of the
+  IPv4-only policy."""
   _kernel_or_skip()
   old, new = PLANTS[what]
   src = _sock_source()
   assert src.count(old) == 1, f"plant site for '{what}' moved"
-  planted = src.replace(old, new)
-  red = None
-  for path in SOCK_CASES:
-    case = socklb.load(path)
-    # Every case declares the tables POLICY does, so the socket object
-    # is the same text and the plant applies as it stands.
-    assert _sock_source_of(case) == src
-    if socklb.run_case(case, c_source=planted).failures:
-      red = path.stem
-      break
-  assert red, f"no corpus case notices '{what}'"
+  assert _red_case(src, src.replace(old, new)), (
+    f"no corpus case notices '{what}'")
+
+
+@pytest.mark.parametrize("what", sorted(PLANTS6))
+def test_planted_defect_goes_red_ipv6(what: str) -> None:
+  """Every defect planted in the IPv6 programs fails at least one
+  corpus case of the dual-stack policy."""
+  _kernel_or_skip()
+  old, new = PLANTS6[what]
+  src = emitter.emit_socket_object(_program(POLICY6), pinned=False)
+  head, tail = src.split(V6_MARK, 1)
+  assert tail.count(old) == 1, f"plant site for '{what}' moved"
+  planted = head + V6_MARK + tail.replace(old, new)
+  assert _red_case(src, planted), f"no corpus case notices '{what}'"
 
 
 def _sock_source_of(case: socklb.Case) -> str:
@@ -429,5 +513,72 @@ def test_same_tuple_same_backend_on_both_paths() -> None:
       assert after_sock[i] == _per_packet_backend(
         program, after, "10.0.0.1", p, "10.96.0.10", 80), (trial, p)
       gone_ep = gone.split("/", 1)[1]
+      if before_sock[i] != gone_ep:
+        assert after_sock[i] == before_sock[i]
+
+
+def _syn6(src: str, sport: int, dst: str, dport: int) -> bytes:
+  """An Ethernet + IPv6 + TCP SYN, the checksum left at zero."""
+  ip = (struct.pack("!IHBB", 0x60000000, 20, 6, 64)
+        + ipaddress.IPv6Address(src).packed
+        + ipaddress.IPv6Address(dst).packed)
+  tcp = struct.pack("!HHIIBBHHH", sport, dport, 1, 0, 0x50, 0x02, 65535,
+                    0, 0)
+  return b"\x02" * 6 + b"\x04" * 6 + b"\x86\xdd" + ip + tcp
+
+
+def _per_packet_backend6(program, data, src, sport, vip, vport) -> str:
+  """The backend `@tc_ingress` translates an IPv6 SYN with this tuple
+  to, in the `.sock` spelling."""
+  zp = runner._zone_program(program, "pods", "tc_ingress")
+  c = emitter.emit(zp)
+  maps = runner._build_table_map_init(program, data)
+  maps.update(runner._service_lb_init(program, data))
+  out = bpf_runner.run_full(c, _syn6(src, sport, vip, vport), maps)
+  pkt = out.output_packet
+  dst = ipaddress.IPv6Address(pkt[38:54])
+  port = struct.unpack("!H", pkt[56:58])[0]
+  return f"[{dst}]:{port}"
+
+
+def test_same_tuple_same_backend_on_both_paths_ipv6() -> None:
+  """The IPv6 programs and the IPv6 per-packet translation choose
+  alike: a socket bound to `[src]:sport` reaches the backend
+  `@tc_ingress` gives an IPv6 SYN with the same 5-tuple, before and
+  after a backend is removed, and only the removed backend's tuples
+  move."""
+  _kernel_or_skip()
+  program = _program(POLICY6)
+  rng = random.Random(66)
+  vip = ipaddress.IPv6Address("fd00:96::10")
+  me = ipaddress.IPv6Address("fd00::1")
+  for trial in range(3):
+    n = rng.randrange(2, 6)
+    rows = [f"7/[fd00:244:{trial}::{10 + i:x}]:8080" for i in range(n)]
+    data = {"services6": [f"[{vip}]:80/tcp=7"], "svc_backends6": rows}
+    ports = rng.sample(range(41000, 42000), 12)
+    gone = rng.choice(rows)
+    after = {"services6": data["services6"],
+             "svc_backends6": [r for r in rows if r != gone]}
+    case = socklb.Case(
+      path=Path(f"trial6-{trial}"), name="both paths", source_fw=POLICY6,
+      table_data=data, expected={},
+      steps=[socklb.Step(op="connect", proto=6, bind=(me, p), dst=(vip, 80))
+             for p in ports]
+      + [socklb.Step(op="table_del", tables={"svc_backends6": [gone]})]
+      + [socklb.Step(op="connect", proto=6, bind=(me, p), dst=(vip, 80))
+         for p in ports])
+    result = socklb.run_case(case)
+    assert not result.failures, result.failures
+    k = result.kernel
+    before_sock = [socklb.endpoint_text(o.backend) for o in k[:12]]
+    after_sock = [socklb.endpoint_text(o.backend) for o in k[13:]]
+    gone_ep = socklb.endpoint_text(
+      socklb.parse_endpoint(gone.split("/", 1)[1]))
+    for i, p in enumerate(ports):
+      assert before_sock[i] == _per_packet_backend6(
+        program, data, str(me), p, str(vip), 80), (trial, p)
+      assert after_sock[i] == _per_packet_backend6(
+        program, after, str(me), p, str(vip), 80), (trial, p)
       if before_sock[i] != gone_ep:
         assert after_sock[i] == before_sock[i]

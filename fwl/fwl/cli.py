@@ -373,7 +373,7 @@ def _manifest_tables(program: ast.Program) -> dict:
       # for a pin that was never created.
       "referenced": decl.name in referenced,
     }
-    if decl.kind == "service":
+    if decl.kind in ast.TABLE_FRONTEND_KINDS:
       # Services: the backend table this frontend table's numbers index,
       # the size of each selection table, and the map `fd` derives the
       # selection into -- so the daemon rebuilds it from the backend
@@ -487,7 +487,7 @@ def _manifest_sockets(program: ast.Program, files: dict[str, str],
     "scope": zone.sockets,
     "source": src,
     "object": obj if compiled else None,
-    "programs": dict(emitter.SOCK_PROGRAMS),
+    "programs": emitter.sock_programs(program),
     "config": emitter.SOCK_CFG_MAP,
     "stats": emitter.SOCK_STATS_MAP,
   }

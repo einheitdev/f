@@ -17,6 +17,7 @@
 #include <bpf/bpf.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <filesystem>
 #include <format>
@@ -367,6 +368,156 @@ TEST_F(ServiceStoreTest, AFailedSelectionWriteDoesNotFailTheTableWrite) {
   auto j = f::TableAdd(store_, Req("svc_backends", {"7/10.244.0.20:8080"}));
   EXPECT_FALSE(j.contains("error")) << j.dump();
   EXPECT_FALSE(lb_->values.contains(7));
+}
+
+// --- IPv6: `service6` / `backend6`, and the IPv6 selection ------------
+
+auto Ip6(const char* text) -> std::array<uint32_t, 4> {
+  uint8_t raw[16] = {};
+  EXPECT_EQ(inet_pton(AF_INET6, text, raw), 1) << text;
+  std::array<uint32_t, 4> out{};
+  for (size_t w = 0; w < 4; ++w) {
+    uint32_t be = 0;
+    std::memcpy(&be, raw + 4 * w, 4);
+    out[w] = ntohl(be);
+  }
+  return out;
+}
+
+auto Spec6(f::TableKeyShape shape, const std::string& name) -> TableSpec {
+  auto s = Spec(shape, name);
+  s.v6 = true;
+  return s;
+}
+
+TEST(ServiceSelection6, GoldenVectorsMatchServiceLbPy) {
+  // fwl/tests/unit/test_services6.py pins the same numbers.
+  const f::SvcBackend6 b{Ip6("fd00:244::20"), 8080};
+  EXPECT_EQ(b.ip[0], 0xFD000244u);
+  EXPECT_EQ(b.ip[3], 0x20u);
+  EXPECT_EQ(f::SvcScore6(0, b), 0xED8160E5u);
+  EXPECT_EQ(f::SvcScore6(7, b), 0xDCFA555Du);
+  EXPECT_EQ(f::SvcFlowHash6(Ip6("fd00:244::20"), Ip6("fd00:96::10"), 40000,
+                            80, 6, false),
+            0x28856A0Fu);
+  EXPECT_EQ(f::SvcFlowHash6(Ip6("fd00:244::20"), Ip6("fd00:96::10"), 40000,
+                            80, 6, true),
+            0xA54A5D1Au);
+  const auto table = f::SvcPopulation6(
+      {{Ip6("fd00:244::20"), 8080}, {Ip6("fd00:244::21"), 8080},
+       {Ip6("fd00:244::22"), 8080}},
+      13);
+  const std::vector<uint32_t> want = {0x20, 0x21, 0x21, 0x20, 0x22,
+                                      0x22, 0x21, 0x20, 0x22, 0x21,
+                                      0x21, 0x22, 0x22};
+  ASSERT_EQ(table.size(), want.size());
+  for (size_t i = 0; i < want.size(); ++i) {
+    EXPECT_EQ(table[i].ip[3], want[i]) << i;
+  }
+}
+
+TEST(ServiceSelection6, RemovingOneMovesOnlyItsSlots) {
+  std::mt19937 rng(66);
+  for (int round = 0; round < 30; ++round) {
+    std::set<f::SvcBackend6> set;
+    const size_t n = 2 + rng() % 8;
+    while (set.size() < n) {
+      set.insert({{static_cast<uint32_t>(rng()), 0, 0,
+                   static_cast<uint32_t>(rng())},
+                  static_cast<uint16_t>(1 + rng() % 65535)});
+    }
+    std::vector<f::SvcBackend6> all(set.begin(), set.end());
+    const auto gone = all[rng() % all.size()];
+    std::vector<f::SvcBackend6> left;
+    for (const auto& b : all) {
+      if (b != gone) left.push_back(b);
+    }
+    const auto before = f::SvcPopulation6(all, 251);
+    const auto after = f::SvcPopulation6(left, 251);
+    for (size_t s = 0; s < before.size(); ++s) {
+      if (before[s] != gone) EXPECT_EQ(after[s], before[s]) << s;
+    }
+  }
+}
+
+TEST(ServiceSelection6, TheValueIsTheProgramsLayout) {
+  const auto v = f::SvcLb6Value({{Ip6("fd00::1"), 8080}}, 3, 1);
+  ASSERT_EQ(v.size(), 8u + 20 * 3);
+  EXPECT_EQ(v[0], 1);
+  const std::vector<uint8_t> slot = {0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                     0,    0, 0, 0, 0, 1, 0x1F, 0x90, 0,
+                                     0};
+  EXPECT_TRUE(std::equal(slot.begin(), slot.end(), v.begin() + 8));
+  EXPECT_TRUE(std::all_of(v.begin() + 28, v.end(),
+                          [](uint8_t b) { return b == 0; }));
+}
+
+TEST(ServiceKinds6, AFrontendRoundTrips) {
+  const auto s = Spec6(f::TableKeyShape::kService, "services6");
+  auto row = f::ParseTableRow("[fd00:96::a]:53/udp=7+affinity", s);
+  ASSERT_TRUE(row.has_value()) << row.error();
+  ASSERT_EQ(row->key.size(), 20u);
+  EXPECT_EQ(row->key[0], 0xfd);
+  EXPECT_EQ(row->key[15], 0x0a);
+  EXPECT_EQ(row->key[17], 53);
+  EXPECT_EQ(row->key[18], 17);
+  EXPECT_EQ(row->value, 7u | f::kSvcAffinity);
+  EXPECT_EQ(f::FormatTableRow(s, *row), "[fd00:96::a]:53/udp=7+affinity");
+  EXPECT_EQ(f::TableKindName(s), "service6");
+  EXPECT_EQ(f::TableKeySize(s), 20u);
+}
+
+TEST(ServiceKinds6, ABackendRoundTrips) {
+  const auto s = Spec6(f::TableKeyShape::kBackend, "svc_backends6");
+  auto row = f::ParseTableRow("7/[fd00:244::20]:8080", s);
+  ASSERT_TRUE(row.has_value()) << row.error();
+  ASSERT_EQ(row->key.size(), 24u);
+  auto [n, b] = f::SvcBackend6FromKey(row->key);
+  EXPECT_EQ(n, 7u);
+  EXPECT_EQ(b, (f::SvcBackend6{Ip6("fd00:244::20"), 8080}));
+  EXPECT_EQ(f::FormatTableRow(s, *row), "7/[fd00:244::20]:8080");
+  EXPECT_EQ(f::TableKindName(s), "backend6");
+  EXPECT_EQ(f::TableKeySize(s), 24u);
+}
+
+TEST(ServiceKinds6, RefusesWhatTheMapsCannotHold) {
+  const auto svc = Spec6(f::TableKeyShape::kService, "services6");
+  const auto be = Spec6(f::TableKeyShape::kBackend, "svc_backends6");
+  for (const char* bad :
+       {"fd00::1:80/tcp=1", "[fd00::1]:80/tcp", "[10.96.0.10]:80/tcp=1",
+        "10.96.0.10:80/tcp=1", "[fd00::1]:0/tcp=1", "[fd00::1:80/tcp=1"}) {
+    EXPECT_FALSE(f::ParseTableRow(bad, svc).has_value()) << bad;
+  }
+  for (const char* bad : {"0/[fd00::1]:80", "7/fd00::1:80",
+                          "7/10.244.0.20:80", "7/[fd00::1]:80=1"}) {
+    EXPECT_FALSE(f::ParseTableRow(bad, be).has_value()) << bad;
+  }
+}
+
+TEST(ServiceKinds6, SyncFillsTheIpv6Map) {
+  // The IPv6 derivation through the same SyncSvcLb, by its key layout.
+  std::vector<std::string> log;
+  FakeLb lb(&log);
+  const auto be = Spec6(f::TableKeyShape::kBackend, "b6");
+  std::map<TableKey, uint32_t> rows;
+  for (const char* t : {"7/[fd00:244::20]:8080", "7/[fd00:244::21]:8080",
+                        "9/[fd00:244::30]:53"}) {
+    rows[f::ParseTableRow(t, be)->key] = 0;
+  }
+  auto r = f::SyncSvcLb(lb, 13, rows, nullptr, true);
+  ASSERT_TRUE(r.has_value()) << r.error();
+  EXPECT_EQ(r->written, 2u);
+  EXPECT_EQ(lb.values.at(7),
+            f::SvcLb6Value(f::SvcPopulation6({{Ip6("fd00:244::20"), 8080},
+                                              {Ip6("fd00:244::21"), 8080}},
+                                             13),
+                           13, 2));
+  EXPECT_EQ(lb.values.at(9).size(), 8u + 20 * 13);
+  rows.clear();
+  r = f::SyncSvcLb(lb, 13, rows, nullptr, true);
+  ASSERT_TRUE(r.has_value());
+  EXPECT_EQ(r->erased, 2u);
+  EXPECT_TRUE(lb.values.empty());
 }
 
 // --- A real map -------------------------------------------------------

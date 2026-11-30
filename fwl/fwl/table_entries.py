@@ -12,6 +12,8 @@ the way `fd`'s verbs take it:
   - `service` (a Service frontend): `<vip>:<port>/<tcp|udp>`, valued
     with a service number and optionally `+affinity`;
   - `backend`: `<service number>/<address>:<port>`, a set;
+  - `service6` / `backend6`: the same over IPv6, the address in
+    brackets: `[fd00:96::10]:80/tcp`, `7/[fd00:244::20]:8080`;
 
 and, for a table that carries values, `<key>=<value>` or `<key> <value>`
 -- the second is a line of the table's file.
@@ -36,10 +38,13 @@ from . import service_lb
 
 Key = Union[ipaddress.IPv4Network, ipaddress.IPv6Network, int, tuple]
 
-# `10.96.0.10:53/udp` and `7/10.244.1.5:53`. The address is dotted
-# quad only: a Service frontend is IPv4 in this version.
+# `10.96.0.10:53/udp` and `7/10.244.1.5:53`: dotted quad. The IPv6
+# kinds have their own spellings, below.
 _SVC_RE = re.compile(r"^(\d+\.\d+\.\d+\.\d+):(\d+)/([a-z]+)$")
 _BE_RE = re.compile(r"^(\d+)/(\d+\.\d+\.\d+\.\d+):(\d+)$")
+# The IPv6 spellings: the address in brackets, as a URL writes it.
+_SVC6_RE = re.compile(r"^\[([0-9A-Fa-f:.]+)\]:(\d+)/([a-z]+)$")
+_BE6_RE = re.compile(r"^(\d+)/\[([0-9A-Fa-f:.]+)\]:(\d+)$")
 _SVC_VALUE_RE = re.compile(r"^(0x[0-9a-fA-F]+|\d+)(\+affinity)?$")
 
 _INT_RE = re.compile(r"^(0x[0-9a-fA-F]+|\d+)$")
@@ -78,24 +83,35 @@ def _parse_v4(text: str) -> int:
   except ValueError as exc:
     raise EntryError(f"'{text}' is not an IPv4 address") from exc
 
+def _parse_v6(text: str) -> int:
+  try:
+    return int(ipaddress.IPv6Address(text))
+  except ValueError as exc:
+    raise EntryError(f"'{text}' is not an IPv6 address") from exc
+
 def _parse_port(text: str, what: str) -> int:
   n = _parse_int(text, 0xFFFF, what)
   if n == 0:
     raise EntryError(f"{what} 0 is not a port a flow can use")
   return n
 
-def parse_service_key(text: str) -> tuple[int, int, int]:
-  """`<vip>:<port>/<proto>` -> (address, port, protocol number)."""
-  m = _SVC_RE.match(text.strip())
+def parse_service_key(text: str,
+                      v6: bool = False) -> tuple[int, int, int]:
+  """`<vip>:<port>/<proto>` -> (address, port, protocol number).
+
+  `v6`: a `service6` key, `[<vip6>]:<port>/<proto>`.
+  """
+  m = (_SVC6_RE if v6 else _SVC_RE).match(text.strip())
   if not m:
     raise EntryError(
-      f"'{text}' is not a Service frontend, written "
-      f"<address>:<port>/<tcp|udp>")
+      f"'{text}' is not {'an IPv6' if v6 else 'a'} Service frontend, "
+      f"written {'[<address>]' if v6 else '<address>'}:<port>/<tcp|udp>")
   proto = service_lb.PROTOS.get(m.group(3))
   if proto is None:
     raise EntryError(
       f"'{text}': protocol '{m.group(3)}' is not tcp or udp")
-  return (_parse_v4(m.group(1)), _parse_port(m.group(2), "a port"), proto)
+  addr = _parse_v6(m.group(1)) if v6 else _parse_v4(m.group(1))
+  return (addr, _parse_port(m.group(2), "a port"), proto)
 
 def parse_service_value(text: str) -> int:
   """`<number>[+affinity]` -> the frontend's u32 value."""
@@ -109,17 +125,22 @@ def parse_service_value(text: str) -> int:
       f"service number {n} is outside 1..{service_lb.NUMBER_MAX}")
   return n | (service_lb.AFFINITY_FLAG if m.group(2) else 0)
 
-def parse_backend_key(text: str) -> tuple[int, int, int]:
-  """`<number>/<address>:<port>` -> (number, address, port)."""
-  m = _BE_RE.match(text.strip())
+def parse_backend_key(text: str,
+                      v6: bool = False) -> tuple[int, int, int]:
+  """`<number>/<address>:<port>` -> (number, address, port).
+
+  `v6`: a `backend6` key, `<number>/[<address6>]:<port>`.
+  """
+  m = (_BE6_RE if v6 else _BE_RE).match(text.strip())
   if not m:
     raise EntryError(
-      f"'{text}' is not a backend, written <service number>/"
-      f"<address>:<port>")
+      f"'{text}' is not {'an IPv6' if v6 else 'a'} backend, written "
+      f"<service number>/{'[<address>]' if v6 else '<address>'}:<port>")
   n = _parse_int(m.group(1), service_lb.NUMBER_MAX, "a service number")
   if n == 0:
     raise EntryError(f"'{text}': service number 0 names no service")
-  return (n, _parse_v4(m.group(2)), _parse_port(m.group(3), "a port"))
+  addr = _parse_v6(m.group(2)) if v6 else _parse_v4(m.group(2))
+  return (n, addr, _parse_port(m.group(3), "a port"))
 
 def service_value_text(value: int) -> str:
   """The canonical spelling of a frontend's value."""
@@ -137,6 +158,14 @@ def check_shape(text) -> None:
     return
   if _BE_RE.match(k):
     parse_backend_key(k)
+    return
+  if _SVC6_RE.match(k):
+    parse_service_key(k, v6=True)
+    if v is not None:
+      parse_service_value(v)
+    return
+  if _BE6_RE.match(k):
+    parse_backend_key(k, v6=True)
     return
   if v is not None and not re.match(r"^\d+\.\d+\.\d+\.\d+$", v):
     _parse_int(v, ast.IDENT_MAX, "an identity")
@@ -162,15 +191,16 @@ def parse(kind: str, valued, text) -> Entry | None:
   exactly like a miss (ast.IDENT_MISS).
   """
   k, v = split(str(text))
-  if kind == "service":
+  if kind in ("service", "service6"):
     if v is None:
       raise EntryError(
         f"'{text}' has no service number, written <frontend>=<n>")
-    return Entry(parse_service_key(k), parse_service_value(v))
-  if kind == "backend":
+    return Entry(parse_service_key(k, kind == "service6"),
+                 parse_service_value(v))
+  if kind in ("backend", "backend6"):
     if v is not None:
       raise EntryError(f"'{text}' has a value and a backend table is a set")
-    return Entry(parse_backend_key(k), None)
+    return Entry(parse_backend_key(k, kind == "backend6"), None)
   if valued == "ipv4":
     if v is None:
       raise EntryError(
@@ -220,10 +250,10 @@ def parse(kind: str, valued, text) -> Entry | None:
 
 def parse_key(kind: str, text) -> Key | None:
   """Parse a key alone, as `del` names one; None for the other family."""
-  if kind == "service":
-    return parse_service_key(str(text))
-  if kind == "backend":
-    return parse_backend_key(str(text))
+  if kind in ("service", "service6"):
+    return parse_service_key(str(text), kind == "service6")
+  if kind in ("backend", "backend6"):
+    return parse_backend_key(str(text), kind == "backend6")
   e = parse(kind, False, text)
   return None if e is None else e.key
 
@@ -236,6 +266,13 @@ def key_text(kind: str, key: Key) -> str:
   if kind == "backend":
     n, ip, port = key
     return f"{n}/{ipaddress.IPv4Address(ip)}:{port}"
+  if kind == "service6":
+    ip, port, proto = key
+    return (f"[{ipaddress.IPv6Address(ip)}]:{port}/"
+            f"{service_lb.PROTO_NAMES[proto]}")
+  if kind == "backend6":
+    n, ip, port = key
+    return f"{n}/[{ipaddress.IPv6Address(ip)}]:{port}"
   if kind in ("ident", "port"):
     return str(key)
   if kind in ("ipv4", "ipv6"):
@@ -250,7 +287,7 @@ def text(kind: str, entry: Entry, valued=None) -> str:
   k = key_text(kind, entry.key)
   if entry.value is None:
     return k
-  if kind == "service":
+  if kind in ("service", "service6"):
     return f"{k}={service_value_text(entry.value)}"
   if valued == "ipv4":
     return f"{k}={ipaddress.IPv4Address(entry.value)}"
@@ -265,6 +302,8 @@ def key_bytes(kind: str, key: Key) -> bytes:
   frontend is `{__be32 vip; __be16 port; __u8 proto; __u8 pad}` and a
   backend `{__u32 number (host order); __be32 ip; __be16 port; __u16
   pad}`, `struct fwl_svc_key` and `struct fwl_be_key` in the emitter.
+  The IPv6 kinds are the same with a 16-byte address: `struct
+  fwl_svc6_key` and `struct fwl_be6_key`.
   """
   if kind == "service":
     ip, port, proto = key
@@ -272,6 +311,13 @@ def key_bytes(kind: str, key: Key) -> bytes:
   if kind == "backend":
     n, ip, port = key
     return struct.pack("=I", n) + struct.pack(">IHH", ip, port, 0)
+  if kind == "service6":
+    ip, port, proto = key
+    return ip.to_bytes(16, "big") + struct.pack(">HBB", port, proto, 0)
+  if kind == "backend6":
+    n, ip, port = key
+    return (struct.pack("=I", n) + ip.to_bytes(16, "big")
+            + struct.pack(">HH", port, 0))
   if kind == "ident":
     return struct.pack("=I", key)
   if kind == "port":
@@ -298,7 +344,8 @@ def lookup(kind: str, entries, value) -> Entry | None:
   ipBlock with an `except` expressible as a more specific prefix
   carrying a different identity.
   """
-  if kind in ("ident", "port", "service", "backend"):
+  if kind in ("ident", "port", "service", "backend", "service6",
+              "backend6"):
     for e in entries:
       if e.key == value:
         return e

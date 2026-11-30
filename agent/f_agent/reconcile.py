@@ -82,15 +82,22 @@ def _norm(role, entry):
   if role == "backend":
     number, rest = entry.strip().split("/", 1)
     addr, port = rest.rsplit(":", 1)
-    return (f"{int(number)}/{ipaddress.IPv4Address(addr)}:{int(port)}",
-            None)
+    return f"{int(number)}/{_norm_addr(addr)}:{int(port)}", None
   return str(int(entry.strip(), 0)), None
 
+def _norm_addr(addr):
+  """An address as a frontend or backend spells it: dotted IPv4, or an
+  IPv6 one in brackets (`service6` / `backend6`)."""
+  addr = addr.strip()
+  if addr.startswith("["):
+    return f"[{ipaddress.IPv6Address(addr.strip('[]'))}]"
+  return str(ipaddress.IPv4Address(addr))
+
 def _norm_frontend(key):
-  """`<vip>:<port>/<proto>`, canonical."""
+  """`<vip>:<port>/<proto>` or `[<vip6>]:<port>/<proto>`, canonical."""
   rest, proto = key.rsplit("/", 1)
   addr, port = rest.rsplit(":", 1)
-  return f"{ipaddress.IPv4Address(addr)}:{int(port)}/{proto.lower()}"
+  return f"{_norm_addr(addr)}:{int(port)}/{proto.lower()}"
 
 def read_table_file(path, role):
   """The entries of a table's source file, as {key: value}."""
@@ -168,6 +175,10 @@ class Reconciler:
     self.uplink = None
     self.uplink_addr = None
     self.uplink_mac = None
+    # The node's IPv6 InternalIP on a dual-stack cluster, recorded for
+    # the uplink beside the IPv4 one: an IPv6 NodePort whose backend is
+    # the node itself (a hostNetwork pod) is then a local backend.
+    self.uplink_addr6 = None
     # Encapsulation: the node's VXLAN device, once the agent made it,
     # attached to the tunnel zone.
     self.tunnel_dev = None
@@ -407,7 +418,9 @@ class Reconciler:
       want = {"ifname": self.uplink, "ident": ids.HOST,
               "zone": translate.UPLINK_ZONE}
       if self.uplink_addr and self.uplink_mac:
-        want.update(addrs=[self.uplink_addr], mac=self.uplink_mac)
+        want.update(addrs=[self.uplink_addr] + (
+          [self.uplink_addr6] if self.uplink_addr6 else []),
+                    mac=self.uplink_mac)
       if (row is None or not row.get("present", True)
           or row.get("zone") != translate.UPLINK_ZONE
           or list(row.get("addrs") or []) != list(want.get("addrs", []))):

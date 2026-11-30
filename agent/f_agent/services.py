@@ -43,6 +43,19 @@ With `Cluster` (the default), to every backend in the cluster: a
 backend on another node is reached with this node's address as the
 source, so its reply comes back here to be translated back (the uplink
 zone's `snat_remote`), and one on this node still sees the client.
+
+**IPv6** (a dual-stack cluster, `plan(..., ipv6=True)`): a Service's
+IPv6 ClusterIPs are frontends of their own, in `services6` (kind =
+service6, `[<ClusterIP>]:<port>/<proto>`), and its IPv6 EndpointSlice's
+endpoints their backends, in `svc_backends6` (`<n>/[<address>]:<port>`):
+the same rules for each family, with numbers from the same allocation.
+An IPv6 NodePort is `[<IPv6 InternalIP>]:<nodePort>`, translated to
+this node's backends ONLY whatever its `externalTrafficPolicy`: a
+backend on another node would need the reply brought back through this
+node, which is IPv6 source NAT, not done yet (the datapath drops such a
+flow rather than send it on). So `Cluster` over IPv6 behaves as `Local`:
+a node with no backend of its own refuses the port, and the backend sees
+the client's address.
 """
 
 import json
@@ -93,18 +106,19 @@ class Numbers:
                 sort_keys=True)
     os.replace(tmp, self.path)
 
-def _slices_of(cluster, svc):
+def _slices_of(cluster, svc, family=4):
   return [s for s in cluster.slices.values()
           if s.namespace == svc.namespace and s.service == svc.name
-          and s.proxied]
+          and s.proxied and getattr(s, "family", 4) == family]
 
-def backends_of(cluster, svc, port, node=None):
+def backends_of(cluster, svc, port, node=None, family=4):
   """The (address, port) a service port is translated to.
 
-  `node` limits them to endpoints on that node (NodePort).
+  `node` limits them to endpoints on that node (NodePort). `family` is
+  the address family of the slices read: 6 for an IPv6 ClusterIP's.
   """
   ready, standby = set(), set()
-  for sl in _slices_of(cluster, svc):
+  for sl in _slices_of(cluster, svc, family):
     number = next((p for n, p, proto in sl.ports
                    if n == port.name and proto == port.protocol), None)
     if number is None:
@@ -118,9 +132,18 @@ def backends_of(cluster, svc, port, node=None):
         standby.add((ep.address, number))
   return sorted(ready or standby)
 
-def plan(cluster, numbers, node_name="", nodeports=False):
-  """(frontend entries, backend entries, warnings) for the tables."""
-  frontends, backends, warnings = set(), set(), []
+def plan_tables(cluster, numbers, node_name="", nodeports=False,
+                ipv6=False):
+  """The Services tables: {table name: entries}, and warnings.
+
+  `services` / `svc_backends` always; `services6` / `svc_backends6` too
+  with `ipv6` (the pods have IPv6: a dual-stack cluster).
+  """
+  tables = {"services": set(), "svc_backends": set()}
+  if ipv6:
+    tables["services6"] = set()
+    tables["svc_backends6"] = set()
+  warnings = []
   live = set()
   me = cluster.nodes.get(node_name)
   for svc in sorted(cluster.services.values(), key=lambda s: s.key):
@@ -137,21 +160,44 @@ def plan(cluster, numbers, node_name="", nodeports=False):
       # endpoints only, and with none here it refuses, as kube-proxy
       # does. The tables are per node, so the client is always here.
       inside = node_name if svc.internal_local and node_name else None
-      addrs = [(ip, port.port, inside) for ip in svc.cluster_ips]
-      if (nodeports and port.node_port and me is not None
-          and svc.type in ("NodePort", "LoadBalancer")):
+      node_port = (nodeports and port.node_port and me is not None
+                   and svc.type in ("NodePort", "LoadBalancer"))
+      # (family, frontend table, backend table, [(key, local node)]).
+      fams = []
+      addrs = [(f"{ip}:{port.port}", inside) for ip in svc.cluster_ips]
+      if node_port:
         # `Local`: this node's backends only. `Cluster`: all of them.
         only = node_name if svc.local_only else None
-        addrs += [(ip, port.node_port, only) for ip in me.internal_ips]
-      for ip, number_port, local in addrs:
-        key = f"{ip}:{number_port}/{proto}"
-        n = numbers.get(key)
-        live.add(key)
-        frontends.add(f"{key}={n}{'+affinity' if svc.affinity else ''}")
-        for addr, target in backends_of(cluster, svc, port, local):
-          backends.add(f"{n}/{addr}:{target}")
+        addrs += [(f"{ip}:{port.node_port}", only)
+                  for ip in me.internal_ips]
+      fams.append((4, "services", "svc_backends", addrs))
+      if ipv6:
+        addrs6 = [(f"[{ip}]:{port.port}", inside)
+                  for ip in getattr(svc, "cluster_ips6", ())]
+        if node_port:
+          # This node's backends only, whatever the policy: no IPv6
+          # source NAT yet (the module's docstring).
+          addrs6 += [(f"[{ip}]:{port.node_port}", node_name)
+                     for ip in me.internal_ips6]
+        fams.append((6, "services6", "svc_backends6", addrs6))
+      for family, ftable, btable, addrs in fams:
+        for front, local in addrs:
+          key = f"{front}/{proto}"
+          n = numbers.get(key)
+          live.add(key)
+          tables[ftable].add(
+            f"{key}={n}{'+affinity' if svc.affinity else ''}")
+          for addr, target in backends_of(cluster, svc, port, local,
+                                          family):
+            spelled = f"[{addr}]" if family == 6 else addr
+            tables[btable].add(f"{n}/{spelled}:{target}")
   numbers.retain(live)
-  return frontends, backends, warnings
+  return tables, warnings
+
+def plan(cluster, numbers, node_name="", nodeports=False):
+  """(frontend entries, backend entries, warnings): the IPv4 tables."""
+  tables, warnings = plan_tables(cluster, numbers, node_name, nodeports)
+  return tables["services"], tables["svc_backends"], warnings
 
 def seed_api(fd, numbers, frontend, backend):
   """Give the `kubernetes` frontend a backend before the API is read.
@@ -190,5 +236,5 @@ def seed_api(fd, numbers, frontend, backend):
 
 def frontend_count(cluster):
   """How many frontends the cluster's Services make (for sizing)."""
-  return sum(len(s.cluster_ips) * len(s.ports)
-             for s in cluster.services.values())
+  return sum((len(s.cluster_ips) + len(getattr(s, "cluster_ips6", ())))
+             * len(s.ports) for s in cluster.services.values())

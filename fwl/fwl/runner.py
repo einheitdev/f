@@ -180,19 +180,27 @@ def _service_lb_init(program: ast.Program,
   out: dict[str, dict[bytes, bytes]] = {}
   decls = {t.name: t for t in program.tables}
   for e in program.endpoints:
-    if e.services is None or e.services.table_id < 0:
-      continue
-    slots = decls[e.services.resolved].slots
-    groups: dict[int, set] = {}
-    for text in tables.get(e.backends.resolved, ()):
-      ent = table_entries.parse("backend", False, text)
-      groups.setdefault(ent.key[0], set()).add(
-        service_lb.Backend(ent.key[1], ent.key[2]))
-    out[emitter.svc_lb_map(e.services.table_id)] = {
-      struct.pack("=I", n): service_lb.lb_value_bytes(
-        service_lb.population(bs, slots), slots, len(bs))
-      for n, bs in groups.items()
-    }
+    for front, back, v6 in ((e.services, e.backends, False),
+                            (e.services6, e.backends6, True)):
+      if front is None or front.table_id < 0:
+        continue
+      slots = decls[front.resolved].slots
+      be_cls = service_lb.Backend6 if v6 else service_lb.Backend
+      value = (service_lb.lb6_value_bytes if v6
+               else service_lb.lb_value_bytes)
+      groups: dict[int, set] = {}
+      for text in tables.get(back.resolved, ()):
+        ent = table_entries.parse("backend6" if v6 else "backend", False,
+                                  text)
+        if ent is None:
+          continue
+        groups.setdefault(ent.key[0], set()).add(
+          be_cls(ent.key[1], ent.key[2]))
+      out[emitter.svc_lb_map(front.table_id)] = {
+        struct.pack("=I", n): value(
+          service_lb.population(bs, slots), slots, len(bs))
+        for n, bs in groups.items()
+      }
   return out
 
 
@@ -202,23 +210,29 @@ def _service_flow_init(c_source: str, case: pkt.PktCase) -> dict:
   out: dict[str, dict[bytes, bytes]] = {}
   if f"{emitter.SVC_FWD_MAP} SEC" not in c_source:
     return out
-  if fwd:
-    out[emitter.SVC_FWD_MAP] = {
-      service_lb.flow_key_bytes(k): service_lb.fwd_value_bytes(v)
-      for k, v in fwd.items()}
-  if rev:
-    out[emitter.SVC_REV_MAP] = {
-      service_lb.flow_key_bytes(k): service_lb.rev_value_bytes(v)
-      for k, v in rev.items()}
+  # Each family's flows go to its own pair of maps.
+  for v6, fwd_map, rev_map in (
+      (False, emitter.SVC_FWD_MAP, emitter.SVC_REV_MAP),
+      (True, emitter.SVC6_FWD_MAP, emitter.SVC6_REV_MAP)):
+    f = {k: v for k, v in fwd.items() if service_lb.is_v6_flow(k) == v6}
+    r = {k: v for k, v in rev.items() if service_lb.is_v6_flow(k) == v6}
+    if f:
+      out[fwd_map] = {service_lb.flow_key_bytes(k):
+                      service_lb.fwd_value_bytes(v) for k, v in f.items()}
+    if r:
+      out[rev_map] = {service_lb.flow_key_bytes(k):
+                      service_lb.rev_value_bytes(v) for k, v in r.items()}
   return out
 
 
 def _service_bpf_flows(dumps: dict) -> tuple[dict, dict]:
   """The BPF oracle's flow-map dumps in the interpreter's tuple form."""
   fwd = {service_lb.flow_from_bytes(k): service_lb.fwd_from_bytes(v)
-         for k, v in dumps.get(emitter.SVC_FWD_MAP, {}).items()}
+         for m in (emitter.SVC_FWD_MAP, emitter.SVC6_FWD_MAP)
+         for k, v in dumps.get(m, {}).items()}
   rev = {service_lb.flow_from_bytes(k): service_lb.rev_from_bytes(v)
-         for k, v in dumps.get(emitter.SVC_REV_MAP, {}).items()}
+         for m in (emitter.SVC_REV_MAP, emitter.SVC6_REV_MAP)
+         for k, v in dumps.get(m, {}).items()}
   return fwd, rev
 
 
@@ -626,6 +640,9 @@ def _input_header(case: pkt.PktCase) -> dict[str, Any]:
   for key in ("ttl", "src_ip", "dst_ip", "src_port", "dst_port"):
     if key in case.packet.fields:
       out[key] = case.packet.fields[key]
+  for key in ("src_ip6", "dst_ip6"):
+    if key in case.packet.fields:
+      out[key] = str(ipaddress.IPv6Address(case.packet.fields[key]))
   if case.packet.fields.get("ether_type") == 0x86DD:
     out["hop_limit"] = case.packet.fields.get("hop_limit", 64)
   return out
@@ -1570,8 +1587,10 @@ def _decode_output_packet(raw: bytes) -> dict[str, Any]:
     out["eth_src"] = ":".join(f"{b:02x}" for b in raw[6:12])
   if len(raw) >= 54 and ((raw[12] << 8) | raw[13]) == 0x86DD:
     # IV-A3: a delivered IPv6 frame's hop limit is decremented. IPv6
-    # carries no other field a rewrite here touches.
+    # Services rewrite the addresses and ports, and refuse with an
+    # ICMPv6 error carrying the refused packet.
     out["hop_limit"] = raw[21]
+    out.update(_decode_v6(raw))
     return out
   off = _l3_offset(raw)
   if off is None:
@@ -1593,6 +1612,66 @@ def _decode_output_packet(raw: bytes) -> dict[str, Any]:
     out.pop("dst_port", None)
     out.update(inner)
   return out
+
+
+def _decode_v6(raw: bytes) -> dict[str, Any]:
+  """An IPv6 frame's addresses (canonical spelling), its ports for TCP
+  or UDP, and for an ICMPv6 error (RFC 4443 types 1-4) the embedded
+  datagram's tuple, as `inner_*` -- the IPv6 counterpart of what
+  `_decode_output_packet` reports for IPv4."""
+  out: dict[str, Any] = {
+    "src_ip6": str(ipaddress.IPv6Address(raw[22:38])),
+    "dst_ip6": str(ipaddress.IPv6Address(raw[38:54])),
+  }
+  nh = raw[20]
+  l4 = 54
+  if nh in (6, 17) and len(raw) >= l4 + 4:
+    out["src_port"] = (raw[l4] << 8) | raw[l4 + 1]
+    out["dst_port"] = (raw[l4 + 2] << 8) | raw[l4 + 3]
+  elif nh == 58 and len(raw) >= l4 + 8 + 40 + 4 and 1 <= raw[l4] <= 4:
+    out["icmp6_type"] = raw[l4]
+    out["icmp6_code"] = raw[l4 + 1]
+    in_ip = l4 + 8
+    out["inner_src_ip6"] = str(ipaddress.IPv6Address(
+      raw[in_ip + 8:in_ip + 24]))
+    out["inner_dst_ip6"] = str(ipaddress.IPv6Address(
+      raw[in_ip + 24:in_ip + 40]))
+    if raw[in_ip + 6] in (6, 17):
+      in_l4 = in_ip + 40
+      out["inner_src_port"] = (raw[in_l4] << 8) | raw[in_l4 + 1]
+      out["inner_dst_port"] = (raw[in_l4 + 2] << 8) | raw[in_l4 + 3]
+  return out
+
+
+def _checksum_diag6(raw: bytes) -> str | None:
+  """`_checksum_diag` for an untagged IPv6 frame: the TCP, UDP or
+  ICMPv6 checksum over the pseudo-header (RFC 8200 § 8.1), bounded by
+  the payload length. None when valid or not applicable -- including a
+  TCP or UDP checksum of 0, which only the `.pkt` builders write (a
+  frame never checksummed cannot show a rewrite broke it)."""
+  if len(raw) < 54:
+    return None
+  nh = raw[20]
+  plen = (raw[18] << 8) | raw[19]
+  if nh not in (6, 17, 58) or 54 + plen > len(raw):
+    return None
+  seg = raw[54:54 + plen]
+  if nh == 6 and len(seg) >= 20:
+    stored = (seg[16] << 8) | seg[17]
+  elif nh == 17 and len(seg) >= 8:
+    stored = (seg[6] << 8) | seg[7]
+  elif nh == 58 and len(seg) >= 4:
+    stored = (seg[2] << 8) | seg[3]
+  else:
+    return None
+  if stored == 0:
+    # Never checksummed (the builders' ICMPv6), or UDP's "none".
+    return None
+  pseudo = raw[22:54] + plen.to_bytes(4, "big") + bytes([0, 0, 0, nh])
+  if _ones_sum(pseudo + seg) != 0xFFFF:
+    name = {6: "TCP", 17: "UDP", 58: "ICMPv6"}[nh]
+    return f"{name} checksum invalid after rewrite (IPv6)"
+  return None
 
 
 # ICMPv4 types that carry the datagram that provoked them (RFC 792).
@@ -1652,6 +1731,8 @@ def _checksum_diag(raw: bytes) -> str | None:
   """
   if len(raw) < 14:
     return None  # not even an Ethernet header
+  if ((raw[12] << 8) | raw[13]) == 0x86DD:
+    return _checksum_diag6(raw)
   off = 14
   if ((raw[12] << 8) | raw[13]) == 0x8100 and len(raw) >= 18:
     off = 18

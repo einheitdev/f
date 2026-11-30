@@ -98,6 +98,11 @@ auto TcHookName(TcHook hook) -> std::string_view {
   return hook == TcHook::kIngress ? "tc_ingress" : "tc_egress";
 }
 
+auto IsSockHook6(SockHook hook) -> bool {
+  return hook == SockHook::kConnect6 || hook == SockHook::kSendmsg6 ||
+         hook == SockHook::kRecvmsg6 || hook == SockHook::kGetpeername6;
+}
+
 auto SockHookName(SockHook hook) -> std::string_view {
   switch (hook) {
     case SockHook::kConnect4:
@@ -108,6 +113,14 @@ auto SockHookName(SockHook hook) -> std::string_view {
       return "recvmsg4";
     case SockHook::kGetpeername4:
       return "getpeername4";
+    case SockHook::kConnect6:
+      return "connect6";
+    case SockHook::kSendmsg6:
+      return "sendmsg6";
+    case SockHook::kRecvmsg6:
+      return "recvmsg6";
+    case SockHook::kGetpeername6:
+      return "getpeername6";
   }
   return "?";
 }
@@ -413,6 +426,8 @@ auto ParseTableSpecs(std::string_view bundle_dir)
             {"port", {TableKeyShape::kPort, false}},
             {"service", {TableKeyShape::kService, false}},
             {"backend", {TableKeyShape::kBackend, false}},
+            {"service6", {TableKeyShape::kService, true}},
+            {"backend6", {TableKeyShape::kBackend, true}},
         };
     auto known = kKinds.find(kind);
     if (known == kKinds.end()) {
@@ -446,10 +461,10 @@ auto ParseTableSpecs(std::string_view bundle_dir)
           row["slots"].get<uint32_t>() == 0 || !row.contains("lb_map") ||
           !row["lb_map"].is_string()) {
         return MakeError(BpfError::kLoadFailed,
-            std::format("manifest table '{}' is kind = service and does "
+            std::format("manifest table '{}' is kind = {} and does "
                         "not name its value, backends, slots and "
                         "lb_map",
-                        name));
+                        name, kind));
       }
       spec.valued = true;
       spec.backends = row["backends"].get<std::string>();
@@ -1567,7 +1582,7 @@ auto SyncObjectMaps(
       }
     }
     auto lb = MakeBpfSvcLbMap(lfd);
-    auto synced = SyncSvcLb(*lb, spec.slots, rows, nullptr);
+    auto synced = SyncSvcLb(*lb, spec.slots, rows, nullptr, spec.v6);
     if (!synced) {
       return std::format("selection map '{}' of table '{}': {}",
                          spec.lb_map, spec.name, synced.error());
@@ -1859,8 +1874,12 @@ auto LoadSocketPrograms(
   RecordPinnedMaps(obj, pin_root_str, label, pinned_by);
   const auto progs = sm.value("programs", json::object());
   for (auto hook : {SockHook::kConnect4, SockHook::kSendmsg4,
-                    SockHook::kRecvmsg4, SockHook::kGetpeername4}) {
+                    SockHook::kRecvmsg4, SockHook::kGetpeername4,
+                    SockHook::kConnect6, SockHook::kSendmsg6,
+                    SockHook::kRecvmsg6, SockHook::kGetpeername6}) {
     const std::string key{SockHookName(hook)};
+    // The IPv6 four are there only when the zone names `services6`.
+    if (IsSockHook6(hook) && !progs.contains(key)) continue;
     const std::string name = progs.value(key, std::string{});
     struct bpf_program* prog =
         name.empty() ? nullptr

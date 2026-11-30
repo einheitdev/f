@@ -145,6 +145,11 @@ class Agent:
     plan = translate.translate(cluster, self.allocator, self.rec.config,
                                extra, numbers=self.numbers,
                                extra_pod_ips6=extra6)
+    # IPv6 NodePorts: the node's IPv6 InternalIP is the uplink's too.
+    self.rec.uplink_addr6 = (
+      me.internal_ips6[0] if me is not None and me.internal_ips6
+      and self.rec.config.nodeports
+      and translate.dual_stack(cluster, self.rec.config) else None)
     self.check_ipv6(cluster, me)
     # One node forgets the label sets nobody has: the first by name.
     collect = getattr(self.allocator, "collect", None)

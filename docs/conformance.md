@@ -22,13 +22,13 @@ python3 tests/e2e/kind_conformance.py \
 
 ## What runs
 
-In scope: every spec whose name matches `\[sig-network\] (Netpol|NetworkPolicy)` (suite "NetworkPolicy") or `\[sig-network\] Services ` (suite "Services"). Against Kubernetes v1.37.0 that is 51 NetworkPolicy specs and 51 Services specs.
+In scope: every spec whose name matches `\[sig-network\] (Netpol|NetworkPolicy)` (suite "NetworkPolicy") or `\[sig-network\] Services ` (suite "Services"), and with `--dual-stack` also `\[sig-network\] \[Feature:IPv6DualStack\]` (suite "DualStack"). Against Kubernetes v1.37.0 that is 51 NetworkPolicy specs, 51 Services specs and 23 DualStack specs.
 
 Skipped, by `SKIPS` in `tests/e2e/kind_conformance.py` (the first match names the reason):
 
 | pattern | reason |
 |---|---|
-| `IPv6`, `Dual-Stack`, `[Feature:IPv6DualStack]` | f is IPv4 only (docs/IPV6_STANCE.md) |
+| `IPv6`, `Dual-Stack`, `[Feature:IPv6DualStack]` | single-stack runs only: there is no IPv6 to test. With `--dual-stack` this entry is dropped (`SKIPS_DUAL`) and `[Feature:IPv6DualStack]` runs, as `[Feature:NetworkPolicy]` does. |
 | `SCTP` | fwl has no SCTP match; SCTP policy ports allow nothing and SCTP Services are not translated |
 | `LoadBalancer`, `ESIPP` | no LoadBalancer Services |
 | `ExternalIP`, `externalIP` | no externalIPs |
@@ -60,9 +60,21 @@ Skipped at run time: "should implement NodePort and HealthCheckNodePort correctl
 
 ### Dual stack
 
-`--dual-stack` creates the cluster with `ipFamily: dual` (pod subnets `10.244.0.0/16,fd00:10:244::/56`, IPv4 first, so the pods' primary address -- the one the suites probe -- is IPv4, and every pod has an IPv6 address too, policed by the same policy). The suites' own IPv6 and dual-stack specs stay skipped: IPv6 Services are not f's yet (docs/kubernetes.md § IPv6).
+`--dual-stack` creates the cluster with `ipFamily: dual` (pod subnets `10.244.0.0/16,fd00:10:244::/56`, service subnets `10.96.0.0/16,fd00:10:96::/112`, IPv4 first, so the pods' primary address -- the one most specs probe -- is IPv4, and every pod has an IPv6 address too, policed by the same policy), still with no kube-proxy: f translates both families' ClusterIPs and NodePorts. The dual-stack specs run, and the suites' IPv6 specs with them.
 
-Run 2026-11-30, branch `ipv6-pods`, Kubernetes v1.37.0, no kube-proxy, `routing: native`, `--focus` on the NetworkPolicy suite: **46 passed, 0 failed**, 5 skipped by the list (SCTP), 0 skipped at run time -- the single-stack result, unchanged.
+Run 2026-11-30, branch `ipv6-services`, Kubernetes v1.37.0, no kube-proxy, `routing: native`, `docker.io/library/f:svc6` and `f-compiler:svc6` (0.7.0 with this branch's `fd`, `f-cni`, compiler and agent):
+
+| suite | passed | failed | skipped by the list | skipped at run time |
+|---|---|---|---|---|
+| NetworkPolicy | 46 | 0 | 5 (SCTP) | 0 |
+| Services | 42 | 3 | 5 (1 LoadBalancer, 1 SCTP, 2 `[Disruptive]`, 1 externalIPs) | 1 |
+| DualStack | 15 | 7 | 1 (SCTP) | 0 |
+
+NetworkPolicy and Services are the single-stack results, unchanged, with the same three documented failures. The 15 DualStack passes: through an IPv6 ClusterIP, large requests (TCP and UDP), ClientIP session affinity (TCP and UDP) and endpoints updated as the Service scales (TCP and UDP); pods reached on both addresses; Services created with IPv4, IPv6, IPv4+IPv6 and IPv6+IPv4 ClusterIPs and a single-stack one from the primary range; both families in pod and host IPs; a dual-stack node.
+
+The seven DualStack failures are one documented limit, at the same step of each: "Granular Checks: Services Secondary IP Family" -- pod-Service, node-Service and endpoint-Service over http and udp, and service endpoints using hostNetwork -- each dials the IPv6 ClusterIP first (which passes) and then the Service's NodePort on a node's IPv6 address, with `externalTrafficPolicy: Cluster`, expecting both nodes' endpoints to answer. f answers an IPv6 NodePort from that node's own endpoints only: reaching another node's needs IPv6 source NAT to bring the reply back, which is not done yet (docs/kubernetes.md § IPv6). Every one of the seven retrieved exactly the local endpoint.
+
+The earlier run on branch `ipv6-pods` (IPv6 for pods only, the IPv6 specs still skipped) gave NetworkPolicy 46 passed, 0 failed.
 
 ### What the suites found
 

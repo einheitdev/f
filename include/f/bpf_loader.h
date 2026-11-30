@@ -95,9 +95,11 @@ enum class TableKeyShape : uint8_t {
   kPort,
   /// `service`: a Service frontend, {__be32 vip; __be16 port; __u8
   /// proto; __u8 pad}, valued with a service number (f/services.h).
+  /// `service6` (v6): the same with a 16-byte address.
   kService,
   /// `backend`: {__u32 number; __be32 ip; __be16 port; __u16 pad}, a
-  /// set: the backends of every service number.
+  /// set: the backends of every service number. `backend6` (v6): the
+  /// same with a 16-byte address.
   kBackend,
 };
 
@@ -270,11 +272,20 @@ enum class SockHook : uint8_t {
   kSendmsg4,
   kRecvmsg4,
   kGetpeername4,
+  /// IPv6 Services (`services6`): the same four for IPv6 sockets.
+  kConnect6,
+  kSendmsg6,
+  kRecvmsg6,
+  kGetpeername6,
 };
 
-/// `connect4`, `sendmsg4`, `recvmsg4`, `getpeername4`: the manifest's
-/// words for them.
+/// `connect4`, `sendmsg4`, `recvmsg4`, `getpeername4`, and the IPv6
+/// `connect6` ... `getpeername6`: the manifest's words for them.
 auto SockHookName(SockHook hook) -> std::string_view;
+
+/// Whether `hook` is one of the IPv6 four, which a bundle has only when
+/// its sockets zone names `services6`.
+auto IsSockHook6(SockHook hook) -> bool;
 
 /// One loaded program of the bundle's socket object (`fwl_sock.bpf.o`):
 /// loaded with the bundle, attached by `fd` to a cgroup (f/sockets.h).

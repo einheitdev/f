@@ -907,60 +907,81 @@ def _imply_source_checks(program: ast.Program) -> None:
 
 
 def _bind_services(program: ast.Program) -> None:
-  """Bind each endpoints zone's `services = <table>` (Services).
+  """Bind each endpoints zone's `services = <table>` (Services) and
+  `services6 = <table>` (the same over IPv6).
 
-  The frontend table must be `kind = service` and the backend table
-  its declaration names `kind = backend`; the zone's TableRefs are
-  pointed at both so table resolution stamps them like any other
-  reference. A zone with Services translates in its @tc_ingress program
-  and translates replies back in its @tc_egress program, so it is given
-  an empty block (it allows) on a hook its policy writes none for:
-  without the second, a reply would reach the client from the
-  backend's own address and the client's socket would refuse it.
-  Idempotent, because a program may be analyzed twice.
+  The frontend table must be `kind = service` (`service6`) and the
+  backend table its declaration names `kind = backend` (`backend6`);
+  the zone's TableRefs are pointed at both so table resolution stamps
+  them like any other reference. A zone with Services translates in
+  its @tc_ingress program and translates replies back in its @tc_egress
+  program, so it is given an empty block (it allows) on a hook its
+  policy writes none for: without the second, a reply would reach the
+  client from the backend's own address and the client's socket would
+  refuse it. Idempotent, because a program may be analyzed twice.
+
+  `services6` needs `services` in this version: the IPv6 translation
+  reuses the IPv4 one's helpers and tally (one `fwl_svc_stats` for the
+  node), and every cluster that has IPv6 Services also has IPv4 ones.
   """
   decls = {t.name: t for t in program.tables}
   aliases = {a.name: a.target for a in program.table_aliases}
   have = {(zp.zone_name, zp.hook.kind) for zp in program.programs}
   for e in program.endpoints:
-    if e.services is None:
-      continue
-    target = aliases.get(e.services.name, e.services.name)
-    decl = decls.get(target)
-    if decl is None:
+    if e.services6 is not None and e.services is None:
       raise FwlException(FwlError(
         category="semantic",
         message=(
-          f"endpoints '{e.name}' names services = {e.services.name}, "
-          f"which is not a declared table"
+          f"endpoints '{e.name}' has services6 = {e.services6.name} and "
+          f"no services; IPv6 Services are translated beside IPv4 ones "
+          f"in this version, so name both (services = <table> "
+          f"services6 = <table>)"
         ),
-        span=e.services.span,
+        span=e.services6.span,
       ))
-    if decl.kind != "service":
-      raise FwlException(FwlError(
-        category="semantic",
-        message=(
-          f"endpoints '{e.name}' names services = {e.services.name}, "
-          f"a table of kind = {decl.kind}; Services are read from a "
-          f"frontend table, kind = service"
-        ),
-        span=e.services.span,
-      ))
-    back = decls.get(aliases.get(decl.backends, decl.backends))
-    if back is None or back.kind != "backend":
-      what = ("is not a declared table" if back is None
-              else f"is kind = {back.kind}")
-      raise FwlException(FwlError(
-        category="semantic",
-        message=(
-          f"table '{decl.name}' names backends = {decl.backends}, which "
-          f"{what}; a frontend table's service numbers index a table of "
-          f"kind = backend"
-        ),
-        span=decl.span,
-      ))
-    e.backends.name = back.name
-    _imply_both_hooks(program, e, have)
+    for attr, ref, back_ref in (("services", e.services, e.backends),
+                                ("services6", e.services6, e.backends6)):
+      if ref is None:
+        continue
+      want = "service" if attr == "services" else "service6"
+      target = aliases.get(ref.name, ref.name)
+      decl = decls.get(target)
+      if decl is None:
+        raise FwlException(FwlError(
+          category="semantic",
+          message=(
+            f"endpoints '{e.name}' names {attr} = {ref.name}, which is "
+            f"not a declared table"
+          ),
+          span=ref.span,
+        ))
+      if decl.kind != want:
+        raise FwlException(FwlError(
+          category="semantic",
+          message=(
+            f"endpoints '{e.name}' names {attr} = {ref.name}, a table "
+            f"of kind = {decl.kind}; {attr} are read from a frontend "
+            f"table, kind = {want}"
+          ),
+          span=ref.span,
+        ))
+      back_kind = ast.TABLE_FRONTEND_KINDS[want]
+      back = decls.get(aliases.get(decl.backends, decl.backends))
+      if back is None or back.kind != back_kind:
+        what = ("is not a declared table" if back is None
+                else f"is kind = {back.kind}")
+        raise FwlException(FwlError(
+          category="semantic",
+          message=(
+            f"table '{decl.name}' names backends = {decl.backends}, "
+            f"which {what}; a frontend table's service numbers index a "
+            f"table of kind = {back_kind}"
+          ),
+          span=decl.span,
+        ))
+      back_ref.name = back.name
+    if e.services is not None:
+      _imply_both_hooks(program, e, have)
   _bind_sockets(program)
   _bind_masquerade(program, decls, aliases, have)
   _bind_tunnel(program, decls, aliases, have)
@@ -1030,6 +1051,7 @@ def _bind_tunnel(program: ast.Program, decls: dict, aliases: dict,
     if e.tunnel is None:
       continue
     for what, on in (("services", e.services is not None),
+                     ("services6", e.services6 is not None),
                      ("masquerade", e.masquerade is not None),
                      ("snat_remote", e.snat_remote)):
       if on:
@@ -2740,6 +2762,10 @@ def table_refs(program: ast.Program):
       yield e.services
       if e.backends.name:
         yield e.backends
+    if e.services6 is not None and e.backends6 is not None:
+      yield e.services6
+      if e.backends6.name:
+        yield e.backends6
     # Masquerade: the zone reads the cluster's addresses itself.
     if e.masquerade is not None:
       yield e.masquerade
@@ -2877,7 +2903,8 @@ def _resolve_tables(program: ast.Program) -> None:
       if isinstance(operand, ast.TableRef) and operand.resolved:
         read.add(operand.resolved)
   for e in program.endpoints:
-    for ref in (e.services, e.backends, e.masquerade, e.tunnel):
+    for ref in (e.services, e.backends, e.services6, e.backends6,
+                e.masquerade, e.tunnel):
       if ref is not None and ref.resolved:
         read.add(ref.resolved)
 

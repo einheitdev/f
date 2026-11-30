@@ -34,6 +34,13 @@ same slot and therefore the same backend.
 
 All arithmetic is on host-order integers: an IPv4 address is its
 network-order bytes read big-endian, a port its number.
+
+IPv6 (`service6` / `backend6`) is the same definition with the address
+fed to the chain as its four 32-bit words, most significant first,
+where IPv4 feeds its one: the score is `mix(mix(SEED ^ slot) ^ w0) ...
+^ w3) ^ port`, the flow hash `SEED ^ src words ^ dst words ^ ports ^
+proto`, each step through `mix32`. An IPv4 address is the one-word case
+of the same chain, so the two families are one definition, not two.
 """
 
 from __future__ import annotations
@@ -74,10 +81,22 @@ def mix32(h: int) -> int:
   h ^= h >> 16
   return h
 
+def words6(ip: int) -> tuple[int, int, int, int]:
+  """An IPv6 address (a 128-bit int) as four host-order u32 words, the
+  most significant first: its network-order bytes, four at a time."""
+  return tuple((ip >> (96 - 32 * i)) & _M32 for i in range(4))
+
 def score(slot: int, ip: int, port: int) -> int:
   """The rendezvous score of backend `ip:port` for `slot`."""
   h = mix32(SEED ^ slot)
   h = mix32(h ^ ip)
+  return mix32(h ^ port)
+
+def score6(slot: int, ip: int, port: int) -> int:
+  """The rendezvous score of IPv6 backend `[ip]:port` for `slot`."""
+  h = mix32(SEED ^ slot)
+  for w in words6(ip):
+    h = mix32(h ^ w)
   return mix32(h ^ port)
 
 def flow_hash(src: int, dst: int, sport: int, dport: int, proto: int,
@@ -85,6 +104,15 @@ def flow_hash(src: int, dst: int, sport: int, dport: int, proto: int,
   """The program's hash of a flow. Affinity drops the source port."""
   h = mix32(SEED ^ src)
   h = mix32(h ^ dst)
+  h = mix32(h ^ (((0 if affinity else sport) << 16) | dport))
+  return mix32(h ^ proto)
+
+def flow_hash6(src: int, dst: int, sport: int, dport: int, proto: int,
+               affinity: bool) -> int:
+  """The IPv6 program's hash of a flow (`fwl_svc6_flow_hash`)."""
+  h = SEED
+  for w in words6(src) + words6(dst):
+    h = mix32(h ^ w)
   h = mix32(h ^ (((0 if affinity else sport) << 16) | dport))
   return mix32(h ^ proto)
 
@@ -97,6 +125,15 @@ class Backend:
   def __str__(self) -> str:
     return f"{ipaddress.IPv4Address(self.ip)}:{self.port}"
 
+@dataclass(frozen=True, order=True)
+class Backend6:
+  """One IPv6 backend: the address as a 128-bit int, and a port."""
+  ip: int
+  port: int
+
+  def __str__(self) -> str:
+    return f"[{ipaddress.IPv6Address(self.ip)}]:{self.port}"
+
 def population(backends: Iterable[Backend], slots: int) -> list[Backend]:
   """The selection table for a backend set: `slots` entries, each the
   backend with the highest score for that slot. Empty for no backends.
@@ -104,12 +141,13 @@ def population(backends: Iterable[Backend], slots: int) -> list[Backend]:
   bs = sorted(set(backends))
   if not bs:
     return []
+  sc_fn = score6 if isinstance(bs[0], Backend6) else score
   out = []
   for s in range(slots):
     best = bs[0]
-    best_score = score(s, best.ip, best.port)
+    best_score = sc_fn(s, best.ip, best.port)
     for b in bs[1:]:
-      sc = score(s, b.ip, b.port)
+      sc = sc_fn(s, b.ip, b.port)
       # Strictly greater: on a tie the smaller backend, which comes
       # first in sorted order, keeps the slot.
       if sc > best_score:
@@ -122,7 +160,8 @@ def select(table: Sequence[Backend], src: int, dst: int, sport: int,
   """The backend a new flow is translated to, or None (no backends)."""
   if not table:
     return None
-  h = flow_hash(src, dst, sport, dport, proto, affinity)
+  hash_fn = flow_hash6 if isinstance(table[0], Backend6) else flow_hash
+  h = hash_fn(int(src), int(dst), sport, dport, proto, affinity)
   return table[h % len(table)]
 
 def lb_value_bytes(table: Sequence[Backend], slots: int,
@@ -140,6 +179,17 @@ def lb_value_bytes(table: Sequence[Backend], slots: int,
   out += bytes(8 * (slots - len(table)))
   return bytes(out)
 
+def lb6_value_bytes(table: Sequence[Backend6], slots: int,
+                    count: int) -> bytes:
+  """The `fwl_svclb_<id>` value of a `service6` table: `{__u32 count;
+  __u32 pad; struct {__be32 ip[4]; __be16 port; __u16 pad;}
+  slot[slots]}`, 20 bytes a slot."""
+  out = bytearray(struct.pack("=II", count, 0))
+  for b in table:
+    out += b.ip.to_bytes(16, "big") + b.port.to_bytes(2, "big") + bytes(2)
+  out += bytes(20 * (slots - len(table)))
+  return bytes(out)
+
 # --- The flow maps, as the oracles seed and read them ----------------
 #
 # `fwl_svc_fwd`: a client's flow to a frontend -> (backend address,
@@ -147,10 +197,38 @@ def lb_value_bytes(table: Sequence[Backend], slots: int,
 # (frontend address, frontend port, hairpin). A flow is `(src, dst,
 # sport, dport, proto)` of host-order ints; in a `.pkt` it is written
 # `"<src>:<sport> > <dst>:<dport> <tcp|udp>"`.
+#
+# An IPv6 flow (`fwl_svc6_fwd`, `fwl_svc6_rev`) is the same tuple with
+# its addresses `ipaddress.IPv6Address` -- so the two families can share
+# a dict without one's address reading as the other's -- and is written
+# with the addresses in brackets: `"[fd00::10]:40000 > [fd00::1]:80
+# tcp"`.
 
 _FLOW_KEY = struct.Struct(">IIHHB3x")
 _FWD_VAL = struct.Struct(">IHH")
 _REV_VAL = struct.Struct(">IHBB")
+_FLOW6_KEY = struct.Struct(">16s16sHHB3x")
+_FWD6_VAL = struct.Struct(">16sHH")
+_REV6_VAL = struct.Struct(">16sHBB")
+
+
+def _addr_text(a) -> str:
+  if isinstance(a, ipaddress.IPv6Address):
+    return f"[{a}]"
+  return str(ipaddress.IPv4Address(a))
+
+
+def _parse_addr(text: str):
+  """`10.0.0.1` -> an int; `[fd00::1]` -> an IPv6Address."""
+  text = text.strip()
+  if text.startswith("[") and text.endswith("]"):
+    return ipaddress.IPv6Address(text[1:-1])
+  return int(ipaddress.IPv4Address(text))
+
+
+def is_v6_flow(flow: tuple) -> bool:
+  """Whether `flow` is an IPv6 one (its addresses IPv6Address)."""
+  return isinstance(flow[0], ipaddress.IPv6Address)
 
 
 def parse_flow(text: str) -> tuple[int, int, int, int, int]:
@@ -160,9 +238,10 @@ def parse_flow(text: str) -> tuple[int, int, int, int, int]:
     dst_part, proto = right.split()
     src_ip, src_port = left.strip().rsplit(":", 1)
     dst_ip, dst_port = dst_part.rsplit(":", 1)
-    return (int(ipaddress.IPv4Address(src_ip)),
-            int(ipaddress.IPv4Address(dst_ip)),
-            int(src_port), int(dst_port), PROTOS[proto])
+    src, dst = _parse_addr(src_ip), _parse_addr(dst_ip)
+    if type(src) is not type(dst):
+      raise ValueError("mixed families")
+    return (src, dst, int(src_port), int(dst_port), PROTOS[proto])
   except (ValueError, KeyError) as exc:
     raise ValueError(
       f"'{text}' is not a flow, written "
@@ -172,49 +251,73 @@ def parse_flow(text: str) -> tuple[int, int, int, int, int]:
 def flow_text(flow: tuple) -> str:
   """The `.pkt` spelling of a flow tuple."""
   s, d, sp, dp, proto = flow
-  return (f"{ipaddress.IPv4Address(s)}:{sp} > "
-          f"{ipaddress.IPv4Address(d)}:{dp} {PROTO_NAMES[proto]}")
+  return (f"{_addr_text(s)}:{sp} > "
+          f"{_addr_text(d)}:{dp} {PROTO_NAMES[proto]}")
 
 
 def parse_endpoint(text: str) -> tuple[int, int]:
-  """`"<address>:<port>"` -> (address, port)."""
+  """`"<address>:<port>"` -> (address, port); `"[<address6>]:<port>"`
+  -> (IPv6Address, port)."""
   try:
     ip, port = str(text).rsplit(":", 1)
-    return int(ipaddress.IPv4Address(ip)), int(port)
+    return _parse_addr(ip), int(port)
   except ValueError as exc:
     raise ValueError(f"'{text}' is not <address>:<port>") from exc
 
 
 def flow_key_bytes(flow: tuple) -> bytes:
-  """`struct fwl_svc_flow`."""
+  """`struct fwl_svc_flow`, or `struct fwl_svc6_flow` for IPv6."""
+  if is_v6_flow(flow):
+    s, d, sp, dp, proto = flow
+    return _FLOW6_KEY.pack(s.packed, d.packed, sp, dp, proto)
   return _FLOW_KEY.pack(*flow)
 
 
 def flow_from_bytes(raw: bytes) -> tuple:
-  """`struct fwl_svc_flow` -> a flow tuple."""
+  """`struct fwl_svc_flow` (16 bytes) or `struct fwl_svc6_flow` (40)
+  -> a flow tuple."""
+  if len(raw) >= _FLOW6_KEY.size:
+    s, d, sp, dp, proto = _FLOW6_KEY.unpack(raw[:_FLOW6_KEY.size])
+    return (ipaddress.IPv6Address(s), ipaddress.IPv6Address(d), sp, dp,
+            proto)
   return _FLOW_KEY.unpack(raw[:_FLOW_KEY.size])
 
 
 def fwd_value_bytes(value: tuple) -> bytes:
-  """`struct fwl_svc_fwd_val` for (ip, port, number)."""
+  """`struct fwl_svc_fwd_val` (or `fwl_svc6_fwd_val`) for (ip, port,
+  number)."""
   ip, port, number = value
+  if isinstance(ip, ipaddress.IPv6Address):
+    return _FWD6_VAL.pack(ip.packed, port, 0) + struct.pack("=I", number)
   return _FWD_VAL.pack(ip, port, 0) + struct.pack("=I", number)
 
 
 def fwd_from_bytes(raw: bytes) -> tuple:
-  """`struct fwl_svc_fwd_val` -> (ip, port, number)."""
+  """`struct fwl_svc_fwd_val` (12 bytes) or `fwl_svc6_fwd_val` (24) ->
+  (ip, port, number)."""
+  if len(raw) >= 24:
+    ip, port, _ = _FWD6_VAL.unpack(raw[:20])
+    return (ipaddress.IPv6Address(ip), port,
+            struct.unpack("=I", raw[20:24])[0])
   ip, port, _ = _FWD_VAL.unpack(raw[:8])
   return (ip, port, struct.unpack("=I", raw[8:12])[0])
 
 
 def rev_value_bytes(value: tuple) -> bytes:
-  """`struct fwl_svc_rev_val` for (address, port, hairpin)."""
+  """`struct fwl_svc_rev_val` (or `fwl_svc6_rev_val`) for (address,
+  port, hairpin)."""
   addr, port, hairpin = value
+  if isinstance(addr, ipaddress.IPv6Address):
+    return _REV6_VAL.pack(addr.packed, port, 1 if hairpin else 0, 0)
   return _REV_VAL.pack(addr, port, 1 if hairpin else 0, 0)
 
 
 def rev_from_bytes(raw: bytes) -> tuple:
-  """`struct fwl_svc_rev_val` -> (address, port, hairpin)."""
+  """`struct fwl_svc_rev_val` (8 bytes) or `fwl_svc6_rev_val` (20) ->
+  (address, port, hairpin)."""
+  if len(raw) >= _REV6_VAL.size:
+    addr, port, flags, _ = _REV6_VAL.unpack(raw[:_REV6_VAL.size])
+    return (ipaddress.IPv6Address(addr), port, bool(flags & 1))
   addr, port, flags, _ = _REV_VAL.unpack(raw[:8])
   return (addr, port, bool(flags & 1))
 
@@ -243,11 +346,11 @@ def parse_flows(raw: dict, where: str) -> tuple[dict, dict]:
 def describe_flows(fwd: dict, rev: dict) -> str:
   """A readable dump of the two maps, for a diff."""
   lines = []
-  for k, (ip, port, n) in sorted(fwd.items()):
+  for k, (ip, port, n) in sorted(fwd.items(), key=lambda i: str(i)):
     lines.append(f"fwd {flow_text(k)} -> "
-                 f"{ipaddress.IPv4Address(ip)}:{port} #{n}")
-  for k, (a, port, hp) in sorted(rev.items()):
+                 f"{_addr_text(ip)}:{port} #{n}")
+  for k, (a, port, hp) in sorted(rev.items(), key=lambda i: str(i)):
     lines.append(f"rev {flow_text(k)} -> "
-                 f"{ipaddress.IPv4Address(a)}:{port}"
+                 f"{_addr_text(a)}:{port}"
                  f"{' hairpin' if hp else ''}")
   return "; ".join(lines) or "(empty)"

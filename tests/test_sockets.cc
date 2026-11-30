@@ -86,11 +86,13 @@ class FakeCgroup final : public CgroupKernel {
   }
 };
 
-/// A bundle whose socket programs have ids base+0..base+3.
-auto Bundle(uint32_t base) -> ZoneBundleHandles {
+/// A bundle whose socket programs have ids base+0..base+7, one per hook
+/// (IPv4 and IPv6); with `v6` false the IPv4 four only.
+auto Bundle(uint32_t base, bool v6 = true) -> ZoneBundleHandles {
   ZoneBundleHandles b;
   uint32_t i = 0;
   for (auto hook : kSockHooks) {
+    if (!v6 && IsSockHook6(hook)) continue;
     SockProgram p;
     p.hook = hook;
     p.prog_id = base + i++;
@@ -257,6 +259,42 @@ TEST(SocketsTest, StatusAsksTheKernel) {
   EXPECT_TRUE(st["hooks"]["connect4"].get<bool>());
 }
 
+TEST(SocketsTest, AnIpv4OnlyBundleTakesOursOffTheIpv6Hooks) {
+  // After a bundle with IPv6 Services, one without: the IPv6 hooks must
+  // not keep programs whose maps nothing writes any more.
+  Fixture f;
+  ASSERT_TRUE(AttachSockets(f.mgr, Bundle(100)).has_value());
+  ASSERT_EQ(f.k->hooks[SockHook::kConnect6].size(), 1u);
+  f.k->hooks[SockHook::kRecvmsg6].push_back({960, "systemd_v6"});
+  ASSERT_TRUE(AttachSockets(f.mgr, Bundle(200, false)).has_value());
+  for (auto hook : kSockHooks) {
+    if (IsSockHook6(hook)) {
+      for (const auto& a : f.k->hooks[hook]) {
+        EXPECT_FALSE(IsFwlSockProgramName(a.name)) << SockHookName(hook);
+      }
+      EXPECT_FALSE(f.mgr.attached.contains(hook));
+    } else {
+      ASSERT_EQ(f.k->hooks[hook].size(), 1u);
+      EXPECT_GE(f.k->hooks[hook][0].id, 200u);
+    }
+  }
+  // Somebody else's program on an IPv6 hook is left alone.
+  ASSERT_EQ(f.k->hooks[SockHook::kRecvmsg6].size(), 1u);
+  EXPECT_EQ(f.k->hooks[SockHook::kRecvmsg6][0].name, "systemd_v6");
+}
+
+TEST(SocketsTest, AForeignProgramOnAnIpv6HookRefusesADualStackAttach) {
+  Fixture f;
+  f.k->hooks[SockHook::kSendmsg6].push_back({901, "cil_sock6_send"});
+  auto r = AttachSockets(f.mgr, Bundle(100));
+  ASSERT_FALSE(r.has_value());
+  EXPECT_NE(r.error().find("sendmsg6"), std::string::npos);
+  EXPECT_TRUE(f.k->hooks[SockHook::kConnect4].empty());
+  // An IPv4-only bundle does not touch the IPv6 hooks' owners.
+  EXPECT_TRUE(AttachSockets(f.mgr, Bundle(200, false)).has_value());
+  ASSERT_EQ(f.k->hooks[SockHook::kSendmsg6].size(), 1u);
+}
+
 TEST(SocketsTest, NamesAndAttachTypes) {
   EXPECT_TRUE(IsFwlSockProgramName("fwl_sock_conn4"));
   EXPECT_FALSE(IsFwlSockProgramName("fwl_tc_ingress"));
@@ -267,6 +305,13 @@ TEST(SocketsTest, NamesAndAttachTypes) {
   EXPECT_EQ(SockAttachType(SockHook::kSendmsg4), 14);
   EXPECT_EQ(SockAttachType(SockHook::kRecvmsg4), 19);
   EXPECT_EQ(SockAttachType(SockHook::kGetpeername4), 29);
+  EXPECT_EQ(SockAttachType(SockHook::kConnect6), 11);
+  EXPECT_EQ(SockAttachType(SockHook::kSendmsg6), 15);
+  EXPECT_EQ(SockAttachType(SockHook::kRecvmsg6), 20);
+  EXPECT_EQ(SockAttachType(SockHook::kGetpeername6), 30);
+  EXPECT_EQ(SockHookName(SockHook::kSendmsg6), "sendmsg6");
+  EXPECT_TRUE(IsSockHook6(SockHook::kGetpeername6));
+  EXPECT_FALSE(IsSockHook6(SockHook::kGetpeername4));
 }
 
 }  // namespace

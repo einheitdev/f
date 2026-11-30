@@ -653,7 +653,8 @@ def _load_and_run_seq(
                     if v - prev_svc.get(k, 0)}
       prev_svc = svc
       flows = {}
-      for name in (b"fwl_svc_fwd", b"fwl_svc_rev"):
+      for name in (b"fwl_svc_fwd", b"fwl_svc_rev", b"fwl_svc6_fwd",
+                   b"fwl_svc6_rev"):
         dump = dump_map(libbpf, obj, name)
         if dump is not None:
           flows[name.decode()] = dump
