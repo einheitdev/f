@@ -187,7 +187,8 @@ auto MacOf(const std::string& ifname) -> std::optional<MacText> {
                      m[2], m[3], m[4], m[5]);
 }
 
-auto ParseMacBytes(const MacText& text) -> std::optional<std::array<uint8_t, 6>> {
+auto ParseMacBytes(const MacText& text)
+    -> std::optional<std::array<uint8_t, 6>> {
   std::array<uint8_t, 6> out{};
   unsigned v[6];
   if (std::sscanf(text.c_str(), "%x:%x:%x:%x:%x:%x", &v[0], &v[1], &v[2],

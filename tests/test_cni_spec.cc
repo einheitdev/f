@@ -38,8 +38,9 @@ TEST(CniEnv, AddNeedsContainerNetnsAndIfname) {
                             {"CNI_CONTAINERID", "abc123"},
                             {"CNI_NETNS", "/var/run/netns/x"},
                             {"CNI_IFNAME", "eth0"},
-                            {"CNI_ARGS", "K8S_POD_NAMESPACE=default;"
-                                         "K8S_POD_NAME=web-1;IgnoreUnknown=1"}}));
+                            {"CNI_ARGS",
+                             "K8S_POD_NAMESPACE=default;"
+                             "K8S_POD_NAME=web-1;IgnoreUnknown=1"}}));
   ASSERT_TRUE(ok.has_value());
   EXPECT_EQ(ok->command, Command::kAdd);
   EXPECT_EQ(ok->args.at("K8S_POD_NAME"), "web-1");

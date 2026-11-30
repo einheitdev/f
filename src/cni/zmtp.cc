@@ -90,7 +90,9 @@ auto SendFrame(int fd, uint8_t flags, std::string_view body)
     head.push_back(flags);
     head.push_back(static_cast<uint8_t>(body.size()));
   }
-  if (auto w = WriteAll(fd, head.data(), head.size()); !w) return w;
+  if (auto w = WriteAll(fd, head.data(), head.size()); !w) {
+    return w;
+  }
   return WriteAll(fd, body.data(), body.size());
 }
 
@@ -101,7 +103,9 @@ struct Frame {
 
 auto ReadFrame(int fd) -> std::expected<Frame, ZmtpError> {
   Frame f;
-  if (auto r = ReadAll(fd, &f.flags, 1); !r) return std::unexpected(r.error());
+  if (auto r = ReadAll(fd, &f.flags, 1); !r) {
+    return std::unexpected(r.error());
+  }
   if ((f.flags & ~(kFlagMore | kFlagLong | kFlagCommand)) != 0) {
     return Garbled(std::format("frame flags 0x{:02x} are not ZMTP 3",
                                f.flags));
@@ -115,7 +119,9 @@ auto ReadFrame(int fd) -> std::expected<Frame, ZmtpError> {
     for (uint8_t x : b) size = (size << 8) | x;
   } else {
     uint8_t b = 0;
-    if (auto r = ReadAll(fd, &b, 1); !r) return std::unexpected(r.error());
+    if (auto r = ReadAll(fd, &b, 1); !r) {
+      return std::unexpected(r.error());
+    }
     size = b;
   }
   // A reply from fd is a JSON document; one past a gigabyte is a peer

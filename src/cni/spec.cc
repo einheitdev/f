@@ -34,7 +34,7 @@ auto SplitVersion(std::string_view v) -> std::optional<std::array<int, 3>> {
     if (part.empty()) return std::nullopt;
     auto [p, ec] = std::from_chars(part.data(), part.data() + part.size(),
                                    out[i]);
-    if (ec != std::errc{} || p != part.data() + part.size()) {
+    if (ec != std::errc() || p != part.data() + part.size()) {
       return std::nullopt;
     }
     at = dot + 1;
@@ -252,7 +252,7 @@ auto ParseCidr4(std::string_view text) -> std::optional<Cidr4> {
   const auto len = text.substr(slash + 1);
   int prefix = -1;
   auto [p, ec] = std::from_chars(len.data(), len.data() + len.size(), prefix);
-  if (ec != std::errc{} || p != len.data() + len.size() || prefix < 0 ||
+  if (ec != std::errc() || p != len.data() + len.size() || prefix < 0 ||
       prefix > 32) {
     return std::nullopt;
   }
