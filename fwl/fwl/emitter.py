@@ -482,6 +482,34 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     ),
   ),
   _MapKind(
+    r"fwl_ep_addr[46]", MapScope.SHARED,
+    "the endpoint address maps (IV-A3): a local endpoint's IPv4 or "
+    "IPv6 address -> the interface it is delivered through, its MAC, "
+    "the MAC of the node's side of its veth, its identity and its "
+    "endpoints zone, written by `fd` on `attach endpoint ... ip`. One "
+    "map per family for the node: every tc object that delivers asks "
+    "the same question about the same pods",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "the contents are `fd`'s record of the endpoints it attached, "
+      "rewritten into the new bundle's maps before any endpoint is "
+      "moved onto the new programs -- the rule `fwl_endpoints` "
+      "follows, for the same reason: an adopted pin would deliver to "
+      "an ifindex the kernel may since have given to another veth"
+    ),
+  ),
+  _MapKind(
+    r"fwl_ep_stats", MapScope.SHARED,
+    "the delivery tally (IV-A3): per-CPU counts of frames delivered to "
+    "an endpoint, and of the ones handed to the stack instead and why. "
+    "A property of the node's datapath, read as one figure",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "a tally of what the running programs did. A reload starts it "
+      "again, as it starts the zone counters"
+    ),
+  ),
+  _MapKind(
     r"fwl_endpoints", MapScope.SHARED,
     "the endpoint map (IV-A4): ifindex -> the identity of the endpoint "
     "on that interface, written by `fd` on `attach endpoint`. Keyed "
@@ -1099,6 +1127,223 @@ static __always_inline __u32 fwl_endpoint_ident(struct __sk_buff *ctx) {{
   return id ? *id : {miss}u;
 }}
 """
+
+
+# IV-A3: delivery to a local endpoint by lookup.
+#
+# `redirect to <endpoints zone>` in a @tc_ingress block admits the
+# packet as `allow` does and then asks where its destination lives. A
+# local endpoint's address is in `fwl_ep_addr4` / `fwl_ep_addr6`, which
+# `fd` writes on `attach endpoint ... ip <addr> mac <mac>`; the frame is
+# re-addressed as a router would -- destination MAC the pod's, source
+# MAC the node's side of the pod's veth, TTL or hop limit decremented --
+# and handed straight to that veth. Anything else (no entry, an entry
+# of another endpoints zone, a TTL about to expire, a frame that is not
+# untagged IPv4 or IPv6) goes to the host stack exactly as `allow` would
+# have sent it, which is where off-node traffic is routed.
+#
+# How the frame is handed over depends on the DESTINATION zone:
+#
+# - a zone with no @tc_egress block: `bpf_redirect_peer`, into the
+#   pod's own namespace, which skips the node's stack and the veth's
+#   egress hook altogether;
+# - a zone with one: `bpf_redirect` to the egress of the node's side of
+#   the veth, so that program -- the destination's own policy -- still
+#   runs, and the frame then crosses the veth into the pod. The node's
+#   IP stack (routing, netfilter) is skipped all the same.
+#
+# `bpf_redirect_peer` would skip the egress hook, so using it into a
+# policed zone would deliver what that zone's policy has not seen.
+# Measured on Linux 6.12 (FWL_V04_SPEC.md § Forwarding to endpoints).
+# Both helpers are older than the documented kernel floor (6.6).
+EP_ADDR_MAP4 = "fwl_ep_addr4"
+EP_ADDR_MAP6 = "fwl_ep_addr6"
+EP_STATS_MAP = "fwl_ep_stats"
+# Two addresses per endpoint, one of each family, at the endpoint
+# map's capacity.
+EP_ADDR_MAP_MAX = 4096
+
+# `fwl_ep_stats` slots. Read by name by the oracles and the system test
+# from these #defines, never restated.
+_EP_DECL = f"""\
+#ifndef TC_ACT_REDIRECT
+#define TC_ACT_REDIRECT 7
+#endif
+
+#define FWL_EP_STAT_DELIVERED 0
+#define FWL_EP_STAT_MISS      1
+#define FWL_EP_STAT_TTL       2
+#define FWL_EP_STAT_NOT_IP    3
+#define FWL_EP_STAT_SLOTS     4
+
+// What `fd` writes per local endpoint address. `include/f/types.h`
+// EndpointAddrValue is the same 24 bytes, pinned by tests/test_types.cc.
+struct fwl_ep_addr {{
+  __u32 ifindex;     // the node's side of the endpoint's veth
+  __u32 ident;       // the endpoint's identity, as in fwl_endpoints
+  __u32 zone;        // zone_id() of its endpoints zone
+  __u8 mac[6];       // the endpoint's own MAC: the new destination
+  __u8 host_mac[6];  // the node's side of its veth: the new source
+}};
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __type(key, __be32);
+  __type(value, struct fwl_ep_addr);
+  __uint(max_entries, {EP_ADDR_MAP_MAX});
+}} {EP_ADDR_MAP4} SEC(".maps");
+
+struct fwl_ep_key6 {{
+  __u8 addr[16];
+}};
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __type(key, struct fwl_ep_key6);
+  __type(value, struct fwl_ep_addr);
+  __uint(max_entries, {EP_ADDR_MAP_MAX});
+}} {EP_ADDR_MAP6} SEC(".maps");
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, FWL_EP_STAT_SLOTS);
+  __type(key, __u32);
+  __type(value, __u64);
+}} {EP_STATS_MAP} SEC(".maps");
+"""
+
+_EP_HELPERS = """\
+static __always_inline void fwl_ep_stat(__u32 slot) {
+  __u64 *c = bpf_map_lookup_elem(&fwl_ep_stats, &slot);
+  if (c) __sync_fetch_and_add(c, 1);
+}
+
+// Deliver an admitted frame to the local endpoint that owns its
+// destination address, or hand it to the stack. `zone` is the zone_id
+// of the endpoints zone the policy named: an address of another zone's
+// endpoint is not this redirect's to deliver. `peer` is a compile-time
+// constant: nonzero when the destination zone has no @tc_egress block
+// (see the comment above `_EP_DECL` in the emitter).
+//
+// The packet pointers are taken here, after the policy has run, from
+// the context: the prelude's are not in scope in a split pipeline's
+// last stage, and nothing between this read and the writes below calls
+// a helper that could move the packet.
+static __always_inline int fwl_ep_deliver(struct __sk_buff *ctx,
+                                          __u32 zone, int peer) {
+  void *data = (void *)(long)ctx->data;
+  void *data_end = (void *)(long)ctx->data_end;
+  struct ethhdr *eth = data;
+  if ((void *)(eth + 1) > data_end) {
+    fwl_ep_stat(FWL_EP_STAT_NOT_IP);
+    return TC_ACT_OK;
+  }
+  struct fwl_ep_addr *ep = 0;
+  if (eth->h_proto == bpf_htons(ETH_P_IP)) {
+    struct iphdr *ip = (void *)(eth + 1);
+    if ((void *)(ip + 1) > data_end) {
+      fwl_ep_stat(FWL_EP_STAT_NOT_IP);
+      return TC_ACT_OK;
+    }
+    __be32 k4 = ip->daddr;
+    ep = bpf_map_lookup_elem(&fwl_ep_addr4, &k4);
+    if (!ep || ep->zone != zone) {
+      fwl_ep_stat(FWL_EP_STAT_MISS);
+      return TC_ACT_OK;
+    }
+    // A router decrements. At 1 the packet dies, and the ICMP
+    // time-exceeded that says so is the stack's to send.
+    if (ip->ttl <= 1) {
+      fwl_ep_stat(FWL_EP_STAT_TTL);
+      return TC_ACT_OK;
+    }
+    // RFC 1141: the incremental update for a TTL decrement. The IPv4
+    // header's ones' complement sum is unchanged by the pair of
+    // writes, so an skb carrying CHECKSUM_COMPLETE stays valid.
+    __u32 check = (__u32)ip->check;
+    check += (__u32)bpf_htons(0x0100);
+    ip->check = (__u16)(check + (check >= 0xFFFF));
+    ip->ttl--;
+  } else if (eth->h_proto == bpf_htons(ETH_P_IPV6)) {
+    struct ipv6hdr *ip6 = (void *)(eth + 1);
+    if ((void *)(ip6 + 1) > data_end) {
+      fwl_ep_stat(FWL_EP_STAT_NOT_IP);
+      return TC_ACT_OK;
+    }
+    struct fwl_ep_key6 k6 = {};
+    __builtin_memcpy(k6.addr, &ip6->daddr, 16);
+    ep = bpf_map_lookup_elem(&fwl_ep_addr6, &k6);
+    if (!ep || ep->zone != zone) {
+      fwl_ep_stat(FWL_EP_STAT_MISS);
+      return TC_ACT_OK;
+    }
+    if (ip6->hop_limit <= 1) {
+      fwl_ep_stat(FWL_EP_STAT_TTL);
+      return TC_ACT_OK;
+    }
+    // IPv6 has no header checksum.
+    ip6->hop_limit--;
+  } else {
+    // A tagged frame, ARP, anything that is not IP: the stack's.
+    fwl_ep_stat(FWL_EP_STAT_NOT_IP);
+    return TC_ACT_OK;
+  }
+  __builtin_memcpy(eth->h_dest, ep->mac, ETH_ALEN);
+  __builtin_memcpy(eth->h_source, ep->host_mac, ETH_ALEN);
+  fwl_ep_stat(FWL_EP_STAT_DELIVERED);
+  if (peer) return bpf_redirect_peer(ep->ifindex, 0);
+  return bpf_redirect(ep->ifindex, 0);
+}
+"""
+
+# One per destination zone, under the name `_redirect_return` calls: a
+# tc object redirects only to endpoints zones (the analyzer refuses
+# anything else there), so `fwl_redirect_<zone>` is a delivery in a tc
+# object and a devmap redirect in an XDP one, and never both.
+_EP_ZONE_TEMPLATE = """\
+static __always_inline int fwl_redirect_{zone}(struct __sk_buff *ctx) {{
+  // {how}
+  return fwl_ep_deliver(ctx, 0x{zone_id:08X}u, {peer});
+}}
+"""
+
+
+def _emit_endpoint_delivery(
+  zones: list[str], endpoints: list[ast.EndpointsDecl], pinned: bool,
+) -> tuple[str, str]:
+  """(map declarations, helpers) for an object that delivers (IV-A3).
+
+  Empty for an object that does not. `endpoints` are the unit's
+  declarations, stamped by the analyzer with the hooks each has a
+  block for, which is what decides `bpf_redirect_peer` against
+  `bpf_redirect` per destination.
+  """
+  if not zones:
+    return "", ""
+  by_name = {e.name: e for e in endpoints}
+  fns = []
+  for z in zones:
+    decl = by_name.get(z)
+    policed = decl.polices_delivery if decl is not None else True
+    how = (
+      f"'{z}' has a @tc_egress block: through the egress hook of the "
+      f"node's side of the veth, so it runs"
+      if policed else
+      f"'{z}' has no @tc_egress block: into the pod's own namespace"
+    )
+    fns.append(_EP_ZONE_TEMPLATE.format(
+      zone=z, zone_id=log_abi.zone_id(z), peer=0 if policed else 1,
+      how=how))
+  return _maybe_pin(_EP_DECL, pinned), _EP_HELPERS + "\n" + "\n".join(fns)
+
+
+def endpoint_stat_names(c_source: str) -> dict[int, str]:
+  """Slot -> name for `fwl_ep_stats`, read off the emitted #defines."""
+  return {
+    int(n): name.lower() for name, n in re.findall(
+      r"#define FWL_EP_STAT_(\w+)\s+(\d+)", c_source)
+    if name != "SLOTS"
+  }
 
 
 _RL_FIELD_TO_C = {
@@ -3722,6 +3967,7 @@ def _emit_rule(
   names: MapNames, rule: ast.Rule, idx: int,
   counter_slots: dict[str, int],
   ct_create: str = "", zone_name: str | None = None,
+  redirect_create: str = "",
 ) -> str:
   """Emit C statements for one rule.
 
@@ -3731,6 +3977,9 @@ def _emit_rule(
   side effect nor return fires. `ct_create` (non-empty only when the
   program reads conntrack) is the entry-creation snippet prepended to
   an `allow` return so an allowed NEW flow is tracked.
+  `redirect_create` is the same snippet for a `redirect`, non-empty
+  only in a tc object, where every redirect is a delivery to an
+  endpoint (IV-A3) and admits the packet as `allow` does.
   """
   overflow_slot = counter_slots.get(RATE_LIMIT_OVERFLOW_COUNTER)
   if rule.action in ast.TERMINAL_ACTIONS:
@@ -3739,8 +3988,12 @@ def _emit_rule(
     else:
       ret = _TERMINAL_ACTION_TO_RETURN[rule.action]
     # Only an `allow` creates conntrack state. A `redirect` forwards the
-    # frame but (pre-NAT, v0.4 § 6) does not yet open a tracked flow.
+    # frame but (pre-NAT, v0.4 § 6) does not yet open a tracked flow --
+    # except a delivery to an endpoint (IV-A3), which is an `allow`
+    # with a destination.
     create = ct_create if rule.action == ast.Action.ALLOW else ""
+    if rule.action == ast.Action.REDIRECT:
+      create = redirect_create
     if rule.modifier is not None:
       fire_block = _emit_rate_limit_gate(
         names, rule.modifier, idx, ret, overflow_slot, create
@@ -4871,6 +5124,7 @@ def emit(program: ast.Program, *, split: bool | None = None) -> str:
     program.programs[0], pinned_shared=False, helpers=program.helpers,
     split=split, tables=table_decls_by_name(program),
     iface_counts=zone_iface_counts(program.zones),
+    endpoints=program.endpoints,
   )
 
 
@@ -4880,6 +5134,7 @@ def _emit_zone_source(
   split: bool | None = None,
   tables: dict[str, ast.TableDecl] | None = None,
   iface_counts: dict[str, int] | None = None,
+  endpoints: list[ast.EndpointsDecl] | None = None,
 ) -> str:
   """Emit one zone's complete BPF C source.
 
@@ -4912,6 +5167,10 @@ def _emit_zone_source(
 
   `iface_counts` is `zone_iface_counts(program.zones)`: how many
   interfaces each redirect destination declares (`_emit_route_helpers`).
+
+  `endpoints` are the unit's endpoints declarations (IV-A3): a tc
+  object's redirects are deliveries into them, and how each is
+  delivered depends on the destination's own hooks.
 
   Tier 1: prelude + per-rule blocks + final return.
   Tier 2: prelude + locals declaration + statement-by-statement body.
@@ -5024,8 +5283,16 @@ def _emit_zone_source(
     for z in _collect_redirect_zones(u):
       if z not in redirect_zones:
         redirect_zones.append(z)
+  # IV-A3: in a tc object every redirect is a delivery to an endpoints
+  # zone, which has no devmap and no FIB lookup -- its own lookup, maps
+  # and helpers instead.
+  deliveries: list[str] = []
+  if target.is_tc:
+    deliveries, redirect_zones = redirect_zones, []
   devmaps = _emit_devmaps(redirect_zones, pinned_shared)
   route_helpers = _emit_route_helpers(redirect_zones, iface_counts)
+  ep_decl, ep_helpers = _emit_endpoint_delivery(
+    deliveries, endpoints or [], pinned_shared)
 
   # Phase 5 NAT. Emit the maps + helpers when this program uses NAT, or
   # when forced (a bundle where some other zone does — so return traffic
@@ -5058,6 +5325,7 @@ def _emit_zone_source(
   if any(_program_uses_flow(u) for u in units):
     conntrack_decl += "\n" + _maybe_pin(_FLOW_DECL, pinned_shared)
   ct_create = _emit_ct_create() if uses_ct else ""
+  redirect_create = ct_create if deliveries else ""
 
   # The bundle-wide half (fwl_nat, fwl_nat_stats) and this zone's own
   # masquerade source, which is a per-zone fact and takes its name from
@@ -5120,6 +5388,7 @@ def _emit_zone_source(
     + "\n"
     for h in reachable
   )
+  route_helpers += ep_helpers
 
   # Tier 2 bucket helpers come after the counter array they may tick
   # the overflow slot in, and before any body that calls them.
@@ -5145,14 +5414,14 @@ def _emit_zone_source(
   maps_block = (
     f"{log_decl}{log_sample_decl}{counter_decl}{rl_maps}{geoip_block}"
     f"{table_block}{conntrack_decl}{nat_decl}{devmaps}{rl_t2_block}"
-    f"{endpoint_decl}"
+    f"{endpoint_decl}{ep_decl}"
   )
 
   if plan.split:
     # v0.4 § 6.6: N-program tail-call pipeline in one object.
     programs = _emit_split_programs(
       names, zp, plan, counter_slots, ct_create, zone_name,
-      tc_pull + prelude, nat_denat,
+      tc_pull + prelude, nat_denat, redirect_create,
     )
     scratch_struct = _emit_scratch_struct(zp)
     # The scratch + prog_array are object-private transients (per-packet
@@ -5181,14 +5450,16 @@ char _license[] SEC("license") = "GPL";
 
   if zp.function is not None:
     body, _ = _emit_tier2_body(
-      names, zp.function, counter_slots, zp, ct_create, zone_name
+      names, zp.function, counter_slots, zp, ct_create, zone_name,
+      redirect_create,
     )
     # Tier 2 fall-through is an implicit XDP_PASS (no rule "allowed"
     # the packet), so it does not create conntrack state.
     final_stmt = "return XDP_PASS;"
   else:
     body = "".join(
-      _emit_rule(names, r, i, counter_slots, ct_create, zone_name)
+      _emit_rule(names, r, i, counter_slots, ct_create, zone_name,
+                 redirect_create)
       for i, r in enumerate(zp.rules)
     )
     final_stmt = _emit_final_stmt(zp, ct_create)
@@ -5364,6 +5635,7 @@ def _emit_split_programs(
   zone_name: str | None,
   prelude: str,
   nat_denat: str,
+  redirect_create: str = "",
 ) -> str:
   """Emit the N `fwl_stage_i` programs of a split pipeline (v0.4 § 6.6).
 
@@ -5392,14 +5664,16 @@ def _emit_split_programs(
       continue
     if stage.kind == "policy":
       body, _ = _emit_tier2_body(
-        names, zp.function, counter_slots, zp, ct_create, zone_name
+        names, zp.function, counter_slots, zp, ct_create, zone_name,
+        redirect_create,
       )
       tail = "  return XDP_PASS;\n"
     else:
       lo, hi = stage.rule_range
       body = "".join(
         _emit_rule(
-          names, zp.rules[i], i, counter_slots, ct_create, zone_name
+          names, zp.rules[i], i, counter_slots, ct_create, zone_name,
+          redirect_create,
         )
         for i in range(lo, hi)
       )
@@ -5494,6 +5768,7 @@ def emit_bundle(program: ast.Program) -> dict[str, str]:
       zp, pinned_shared=True, force_nat=bundle_nat,
       helpers=program.helpers, tables=table_decls_by_name(program),
       iface_counts=zone_iface_counts(program.zones),
+      endpoints=program.endpoints,
     )
   # The egress tracker is part of the bundle's map graph, not an extra
   # beside it: it declares the same pinned `conntrack`. Emitting it here
@@ -6176,6 +6451,7 @@ def _emit_tier2_body(
   program: ast.Program,
   ct_create: str = "",
   zone_name: str | None = None,
+  redirect_create: str = "",
 ) -> tuple[str, str]:
   """Emit the body of a Tier 2 function. Returns (body, final_return)."""
   locals_: dict[str, ast.LocalType] = {}
@@ -6193,7 +6469,7 @@ def _emit_tier2_body(
     decl_block += "\n"
   ctx = _Tier2EmitCtx(
     locals=locals_, counter_slots=counter_slots, ct_create=ct_create,
-    zone_name=zone_name, names=names,
+    zone_name=zone_name, names=names, redirect_create=redirect_create,
   )
   body_text = _emit_tier2_stmts(func.body, ctx, indent="  ")
   return decl_block + body_text, "XDP_PASS"
@@ -6202,10 +6478,12 @@ def _emit_tier2_body(
 class _Tier2EmitCtx:
   """Mutable context threaded through Tier 2 emission."""
   def __init__(self, *, locals, counter_slots, names,
-               ct_create="", zone_name=None):
+               ct_create="", zone_name=None, redirect_create=""):
     self.locals = locals
     self.counter_slots = counter_slots
     self.ct_create = ct_create
+    # IV-A3: a delivery admits as `allow` does (see `_emit_rule`).
+    self.redirect_create = redirect_create
     # The @xdp block's zone, for folding pkt.zone (v0.4 § 6.4).
     self.zone_name = zone_name
     # The names this object's maps are emitted under (v0.4 § 6.2).
@@ -6226,7 +6504,8 @@ def _emit_tier2_stmt(stmt, ctx: _Tier2EmitCtx, indent: str) -> str:
     if stmt.action == ast.Action.DROP:
       return f"{indent}return XDP_DROP;\n"
     if stmt.action == ast.Action.REDIRECT:
-      return f"{indent}return {_redirect_return(stmt.redirect_zone)};\n"
+      return (f"{indent}{ctx.redirect_create}"
+              f"return {_redirect_return(stmt.redirect_zone)};\n")
     if stmt.action == ast.Action.LOG:
       return (
         f"{indent}{{\n{indent}  "

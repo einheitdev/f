@@ -774,9 +774,20 @@ class EndpointsDecl:
   detach and never a compile. It shares the zone namespace -- `pkt.zone`
   compares against it like any zone -- and is the only thing a
   `@tc_ingress` / `@tc_egress` block may name.
+
+  `hooks` is filled by the analyzer: the tc hooks the unit has a block
+  for on this zone. IV-A3 delivery reads it -- a zone with a
+  `@tc_egress` block polices what is delivered to its members, so a
+  frame delivered into one must pass through that hook.
   """
   name: str
   span: Span
+  hooks: tuple[str, ...] = ()
+
+  @property
+  def polices_delivery(self) -> bool:
+    """True when the zone has a `@tc_egress` block (IV-A3)."""
+    return HOOK_TC_EGRESS in self.hooks
 
 
 @dataclass(frozen=True)

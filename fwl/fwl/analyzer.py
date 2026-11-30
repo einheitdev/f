@@ -114,8 +114,9 @@ def analyze(program: ast.Program) -> ast.Program:
   helper_names = _analyze_helpers(program, declared)
   for zp in program.programs:
     _check_zone_references(zp, declared, endpoint_zones)
-    _check_hook_constructs(zp, program.helpers)
+    _check_hook_constructs(zp, program.helpers, endpoint_zones)
     _analyze_program(zp, helper_names)
+  _record_endpoint_hooks(program)
   # v0.4 § 6.7 rate-limit scope. Both passes are bundle-wide by
   # construction — a global bucket's slot number and the "how many
   # zones does this rule reach" question are properties of the unit,
@@ -561,16 +562,19 @@ def _check_zone_references(
   pkt.zone reference in a file with no zone declarations is a compile
   error (there are no zones to name).
 
-  An `endpoints` zone is a zone `pkt.zone` may name, and never a
-  redirect destination (IV-A3: forwarding to an endpoint is a lookup,
-  not a policy verdict).
+  An `endpoints` zone is a zone `pkt.zone` may name. It is a redirect
+  destination only from a `@tc_ingress` block (IV-A3): there a
+  redirect is delivery by lookup -- the packet's destination address
+  in the endpoint address map -- and everywhere else it is refused,
+  with the reason (`_check_redirect_target`).
   """
   endpoint_zones = endpoint_zones or {}
   compare_names: dict = {**declared, **endpoint_zones}
+  hook = zp.hook.kind
   for rule in zp.rules:
     if rule.action == ast.Action.REDIRECT:
       _check_redirect_target(
-        rule.redirect_zone, declared, rule.span, endpoint_zones)
+        rule.redirect_zone, declared, rule.span, endpoint_zones, hook)
     _check_zone_compares(rule.condition, compare_names)
   if zp.default is not None and zp.default.action == ast.Action.REDIRECT:
     # default admits only allow/drop at the grammar level, so this is
@@ -578,23 +582,47 @@ def _check_zone_references(
     _check_redirect_target(None, declared, zp.default.span)
   if zp.function is not None:
     _check_zone_refs_stmts(
-      zp.function.body, compare_names, declared, endpoint_zones)
+      zp.function.body, compare_names, declared, endpoint_zones, hook)
 
 
 def _check_redirect_target(
   zone_name: str | None, declared: dict[str, ast.ZoneDecl], span,
-  endpoint_zones: dict | None = None,
+  endpoint_zones: dict | None = None, hook: str = ast.HOOK_XDP,
 ) -> None:
-  """Raise if a redirect names a missing/undeclared zone."""
+  """Raise if a redirect names a missing/undeclared zone.
+
+  IV-A3: `redirect to <endpoints zone>` is delivery to a local endpoint
+  by lookup, and only a `@tc_ingress` block may ask for it -- what a
+  pod sends is the one place on a node where the kernel offers a
+  delivery that skips the host stack and can still run the
+  destination's own policy. From XDP the frame would skip the
+  destination's `@tc_egress` program, and from `@tc_egress` the packet
+  is already being delivered (FWL_V04_SPEC.md § Forwarding to
+  endpoints).
+  """
   if endpoint_zones and zone_name in endpoint_zones:
+    if hook == ast.HOOK_TC_INGRESS:
+      return
+    if hook == ast.HOOK_TC_EGRESS:
+      why = (
+        "a @tc_egress program runs on what is already being delivered "
+        "to its endpoint, and the kernel delivers into a pod only from "
+        "an ingress hook. Write it in @tc_ingress, where a pod's "
+        "packets are sent from")
+    else:
+      why = (
+        "delivery from XDP would hand the frame straight to the pod's "
+        "veth and skip that veth's @tc_egress program, which is where "
+        "an endpoint's own policy is enforced; and it is dropped "
+        "unless the pod's side of the veth has NAPI turned on, which "
+        "fd cannot see from the node. Traffic from an uplink to a pod "
+        "takes the host stack in this version: `allow` it")
     raise FwlException(FwlError(
       category="semantic",
       message=(
-        f"redirect to '{zone_name}', an `endpoints` zone: its members "
-        f"are attached at runtime, so no compiled devmap can hold "
-        f"them. Forwarding to an endpoint is a lookup the datapath "
-        f"makes, not a verdict a rule names (RELEASE_GAP_MAP.md "
-        f"IV-A3)"
+        f"redirect to '{zone_name}', an `endpoints` zone, from "
+        f"@{hook}: {why} (RELEASE_GAP_MAP.md IV-A3, FWL_V04_SPEC.md "
+        f"§ Forwarding to endpoints)"
       ),
       span=span,
     ))
@@ -653,7 +681,7 @@ def _check_zone_compares(
 
 def _check_zone_refs_stmts(
   stmts, declared: dict, redirect_zones: dict | None = None,
-  endpoint_zones: dict | None = None,
+  endpoint_zones: dict | None = None, hook: str = ast.HOOK_XDP,
 ) -> None:
   """Walk Tier 2 statements validating redirect + pkt.zone references.
 
@@ -667,20 +695,20 @@ def _check_zone_refs_stmts(
     if isinstance(s, ast.ActionStmt):
       if s.action == ast.Action.REDIRECT:
         _check_redirect_target(
-          s.redirect_zone, redirect_zones, s.span, endpoint_zones)
+          s.redirect_zone, redirect_zones, s.span, endpoint_zones, hook)
     elif isinstance(s, ast.AssignStmt):
       _check_zone_compares(s.rhs, declared)
     elif isinstance(s, ast.IfStmt):
       _check_zone_compares(s.cond, declared)
       _check_zone_refs_stmts(
-        s.body, declared, redirect_zones, endpoint_zones)
+        s.body, declared, redirect_zones, endpoint_zones, hook)
       for cond, body in s.elif_branches:
         _check_zone_compares(cond, declared)
         _check_zone_refs_stmts(
-          body, declared, redirect_zones, endpoint_zones)
+          body, declared, redirect_zones, endpoint_zones, hook)
       if s.else_body is not None:
         _check_zone_refs_stmts(
-          s.else_body, declared, redirect_zones, endpoint_zones)
+          s.else_body, declared, redirect_zones, endpoint_zones, hook)
 
 
 def _endpoint_reads(node):
@@ -714,7 +742,9 @@ def _endpoint_reads_in_stmts(stmts):
 
 
 def _block_actions(zp: ast.ZoneProgram, helpers) -> list:
-  """(action, span) for every action a block can take, helpers included.
+  """(action, span, redirect zone) of every action a block can take.
+
+  Helpers included.
 
   The helpers are the ones the block can reach, transitively, because
   a helper's `redirect` is the calling block's redirect.
@@ -726,7 +756,7 @@ def _block_actions(zp: ast.ZoneProgram, helpers) -> list:
   def walk(stmts):
     for s in stmts:
       if isinstance(s, ast.ActionStmt):
-        out.append((s.action, s.span))
+        out.append((s.action, s.span, s.redirect_zone))
       elif isinstance(s, ast.CallStmt):
         if s.name in by_name and s.name not in seen:
           seen.add(s.name)
@@ -739,22 +769,27 @@ def _block_actions(zp: ast.ZoneProgram, helpers) -> list:
           walk(s.else_body)
 
   for rule in zp.rules:
-    out.append((rule.action, rule.span))
+    out.append((rule.action, rule.span, rule.redirect_zone))
   if zp.function is not None:
     walk(zp.function.body)
   return out
 
 
-def _check_hook_constructs(zp: ast.ZoneProgram, helpers) -> None:
-  """Refuse what a block's hook cannot do (IV-A4).
+def _check_hook_constructs(
+  zp: ast.ZoneProgram, helpers, endpoint_zones: dict | None = None,
+) -> None:
+  """Refuse what a block's hook cannot do (IV-A4, IV-A3).
 
   `pkt.endpoint` exists only in a tc block: an XDP program is attached
   to a zone's interfaces at load and has no endpoint to be. A tc block
-  may not `redirect` (IV-A3: the endpoint's forwarding is a lookup, and
-  the devmap XDP redirects through does not exist at this hook) and may
-  not NAT -- service translation is the agent's ClusterIP work (Part IV
-  rank B), and the XDP NAT helpers rewrite through an `xdp_md`.
+  may not `redirect` to a listed zone -- the devmap XDP redirects
+  through does not exist at this hook -- and only `@tc_ingress` may
+  `redirect to` an endpoints zone, which is delivery by lookup (IV-A3,
+  `_check_redirect_target`). A tc block may not NAT -- service
+  translation is the agent's ClusterIP work (Part IV rank B), and the
+  XDP NAT helpers rewrite through an `xdp_md`.
   """
+  endpoint_zones = endpoint_zones or {}
   if not zp.hook.is_tc:
     reads = list(_endpoint_reads_in_rules(zp))
     if reads:
@@ -769,14 +804,22 @@ def _check_hook_constructs(zp: ast.ZoneProgram, helpers) -> None:
         span=reads[0].span,
       ))
     return
-  for action, span in _block_actions(zp, helpers):
+  for action, span, target in _block_actions(zp, helpers):
     if action == ast.Action.REDIRECT:
+      if target in endpoint_zones:
+        # Delivery: allowed from @tc_ingress, refused with its reason
+        # anywhere else.
+        _check_redirect_target(target, {}, span, endpoint_zones,
+                               zp.hook.kind)
+        continue
       raise FwlException(FwlError(
         category="semantic",
         message=(
-          f"redirect in @{zp.hook.kind}({zp.zone_name}): a tc program "
-          f"passes or drops. Forwarding to an endpoint is a lookup the "
-          f"datapath makes, not a verdict (RELEASE_GAP_MAP.md IV-A3)"
+          f"redirect to '{target}' in @{zp.hook.kind}({zp.zone_name}): "
+          f"a tc program passes, drops, or delivers to an endpoint "
+          f"(`redirect to <endpoints zone>`, from @tc_ingress). A "
+          f"listed zone is reached through its devmap, which exists "
+          f"only at the XDP hook"
         ),
         span=span,
       ))
@@ -791,6 +834,44 @@ def _check_hook_constructs(zp: ast.ZoneProgram, helpers) -> None:
         ),
         span=span,
       ))
+
+
+def _record_endpoint_hooks(program: ast.Program) -> None:
+  """Stamp each endpoints declaration with the hooks it has blocks for.
+
+  IV-A3: how a frame is delivered to an endpoint depends on whether the
+  destination zone polices what is delivered to it (a `@tc_egress`
+  block), and a delivering object is emitted on its own, without the
+  rest of the unit. The declaration is what travels with it.
+  """
+  hooks: dict[str, list[str]] = {}
+  for zp in program.programs:
+    if zp.hook.is_tc:
+      hooks.setdefault(zp.zone_name, []).append(zp.hook.kind)
+  # The declarations are written in place, as the pass writes a
+  # GeoIp's call_index: the parsed program is the one the caller holds.
+  for e in program.endpoints:
+    object.__setattr__(e, "hooks", tuple(sorted(hooks.get(e.name, ()))))
+
+
+def endpoint_deliveries(zp: ast.ZoneProgram) -> list[str]:
+  """The endpoints zones a tc block delivers to, in first-seen order.
+
+  `redirect to <endpoints zone>` (IV-A3). The analyzer admits no other
+  redirect in a tc block, and a helper cannot deliver -- helpers are
+  checked against the listed zones alone -- so the block's own rules
+  and body are the whole answer. Empty for an XDP block. Public so the
+  emitter, the manifest and the oracles ask one walk.
+  """
+  if not zp.hook.is_tc:
+    return []
+  seen: set[str] = set()
+  out: list[str] = []
+  for action, _span, target in _block_actions(zp, ()):
+    if action == ast.Action.REDIRECT and target and target not in seen:
+      seen.add(target)
+      out.append(target)
+  return out
 
 
 def endpoint_reads(zp: ast.ZoneProgram):

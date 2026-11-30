@@ -209,6 +209,13 @@ class TestOmission:
         "allow if pkt.endpoint == 7\n"
         "default drop\n"
       )),
+      # The endpoint address maps and the delivery tally exist only in
+      # a tc object that delivers to an endpoint (IV-A3).
+      emitter.emit(_analyze(
+        "endpoints pods\n"
+        "@tc_ingress(pods)\n"
+        "redirect to pods\n"
+      )),
     ]
     matched: set[str] = set()
     for src in sources:
