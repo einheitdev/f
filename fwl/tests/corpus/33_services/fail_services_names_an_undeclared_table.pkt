@@ -1,0 +1,12 @@
+name: "services names no table"
+source_fw: |
+  endpoints pods { services = nothing }
+
+  @tc_ingress(pods)
+  allow
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false

@@ -1,0 +1,17 @@
+name: "slots belongs to a frontend table"
+source_fw: |
+  table t {
+    kind = ipv4
+    max = 8
+    slots = 7
+    source = "/x"
+  }
+
+  @tc_ingress(pods)
+  allow
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false

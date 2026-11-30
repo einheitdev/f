@@ -1,0 +1,26 @@
+name: "backends must be kind = backend"
+source_fw: |
+  table services {
+    kind = service
+    max = 8
+    backends = ipcache
+    source = "/x"
+  }
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 64
+    source = "/var/lib/f/tables/ipcache.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+
+  @tc_ingress(pods)
+  allow
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false

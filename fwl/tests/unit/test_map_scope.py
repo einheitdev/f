@@ -216,6 +216,16 @@ class TestOmission:
         "@tc_ingress(pods)\n"
         "redirect to pods\n"
       )),
+      # The Services maps exist only in a tc object of a zone that
+      # names `services`.
+      emitter.emit(_analyze(
+        'table s {\n  kind = service\n  max = 8\n  backends = b\n'
+        '  source = "s.txt"\n}\n'
+        'table b {\n  kind = backend\n  max = 8\n  source = "b.txt"\n}\n'
+        "endpoints pods { services = s }\n"
+        "@tc_ingress(pods)\n"
+        "allow\n"
+      )),
     ]
     matched: set[str] = set()
     for src in sources:

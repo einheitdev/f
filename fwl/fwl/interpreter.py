@@ -15,6 +15,7 @@ from enum import Enum
 from typing import Any
 
 from . import ast
+from . import service_lb
 from . import table_entries
 from . import topology as topo
 
@@ -68,6 +69,8 @@ class EvalResult:
   # source check dropped the frame under (src4, src6, arp, l2), or None
   # when it passed or there was no check.
   guard_drop: str | None = None
+  # Services: the `fwl_svc_stats` slots this packet moved, by name.
+  service_stats: dict[str, int] = field(default_factory=dict)
 
 
 _TERMINAL_ACTION_TO_XDP = {
@@ -494,8 +497,67 @@ def evaluate_full(
   flow_data: dict | None = None,
   endpoint_ident: int | None = None,
   endpoint_addrs: tuple | None = None,
+  services: "ServiceState | None" = None,
 ) -> EvalResult:
   """Run `program` against `packet` and return full results.
+
+  Services: a block of an endpoints zone that names `services` first
+  translates (@tc_ingress) or afterwards translates back (@tc_egress),
+  through `services`, the flow maps carried across a sequence (a fresh
+  one when None). See `translate_service` and `reverse_service`. Every
+  other block is `_evaluate_policy` unchanged.
+  """
+  args = (state, geoip_data, conntrack, nat, table_data, flow_data,
+          endpoint_ident, endpoint_addrs)
+  decl = _service_decl(program)
+  if decl is None:
+    return _evaluate_policy(program, packet, *args)
+  svc = services if services is not None else ServiceState()
+  if program.hook.kind == ast.HOOK_TC_INGRESS:
+    # The source check runs before the translation, as the program's
+    # does: a forged frame is never translated.
+    if _source_checked(program):
+      slot = check_endpoint_source(packet, endpoint_addrs)
+      if slot is not None:
+        return EvalResult(action=XdpAction.DROP, guard_drop=slot)
+    out = translate_service(packet, decl, table_data or {},
+                            _service_slots(program, decl), svc)
+    if out.action is not None:
+      return EvalResult(
+        action=out.action, service_stats=out.stats,
+        output_packet=({**_nat_work_init(packet), **out.rewrite}
+                       if out.rewrite else None))
+    result = _evaluate_policy(program, out.packet, *args)
+    result.service_stats = out.stats
+    # The frame as it leaves, translated or not: a case can then assert
+    # that a packet was left alone as well as that one was rewritten.
+    if result.action != XdpAction.DROP:
+      result.output_packet = {**_nat_work_init(out.packet),
+                              **(result.output_packet or {})}
+    return result
+  result = _evaluate_policy(program, packet, *args)
+  if result.action == XdpAction.PASS:
+    back = reverse_service(packet, svc) or {}
+    result.output_packet = {**_nat_work_init(packet),
+                            **(result.output_packet or {}), **back}
+    if back:
+      result.service_stats = {"reversed": 1}
+  return result
+
+
+def _evaluate_policy(
+  program: ast.Program,
+  packet: dict[str, Any],
+  state: dict[Any, dict[Any, int]] | None = None,
+  geoip_data: dict[str, list[str]] | None = None,
+  conntrack: ConntrackTable | None = None,
+  nat: "NatState | None" = None,
+  table_data: dict[str, list[str]] | None = None,
+  flow_data: dict | None = None,
+  endpoint_ident: int | None = None,
+  endpoint_addrs: tuple | None = None,
+) -> EvalResult:
+  """Run `program`'s rules against `packet` and return full results.
 
   Like evaluate() but also returns counter_changes and log_events.
 
@@ -2621,3 +2683,160 @@ def deliver_to_endpoint(packet: dict[str, Any], endpoints,
              hop_field: hops - 1},
     stats={"delivered": 1},
   )
+
+
+# --- Services model ---------------------------------------------------
+#
+# What an endpoints zone with `services = <table>` does around its
+# policy (FWL_V04_SPEC.md § Services), from the spec and
+# `service_lb` -- the selection definition `fd` fills the program's
+# table with -- never from the emitted C. The two flow maps are state
+# the program writes, so they are modelled as written, not only read.
+
+
+@dataclass
+class ServiceState:
+  """`fwl_svc_fwd` and `fwl_svc_rev`, as the programs leave them.
+
+  Keys are flows `(src, dst, sport, dport, proto)` of host-order ints.
+  `fwd` maps a client's flow to a frontend to `(backend ip, backend
+  port, service number)`; `rev` maps the reply's flow to `(frontend
+  ip, frontend port, hairpin)`.
+  """
+  fwd: dict = field(default_factory=dict)
+  rev: dict = field(default_factory=dict)
+
+
+@dataclass
+class ServiceOutcome:
+  """What translation did to one packet at @tc_ingress.
+
+  `action` is a verdict that ends the program before any rule (DROP for
+  a frontend with no backend, REDIRECT for a hairpin handed back to the
+  pod), or None to go on to the policy with `packet`. `rewrite` holds
+  the header fields the translation changed; `stats` the
+  `fwl_svc_stats` slots it moved, by name.
+  """
+  packet: dict[str, Any]
+  action: XdpAction | None = None
+  rewrite: dict[str, Any] = field(default_factory=dict)
+  stats: dict[str, int] = field(default_factory=dict)
+
+
+def _service_decl(program) -> "ast.EndpointsDecl | None":
+  """The endpoints declaration of a tc block whose zone has Services."""
+  hook = program.hook
+  if not hook.is_tc:
+    return None
+  return next((e for e in getattr(program, "endpoints", ())
+               if e.name == hook.interface and e.services is not None),
+              None)
+
+
+def _service_slots(program, decl) -> int:
+  """The selection table size the frontend table declares."""
+  t = next(t for t in program.tables if t.name == decl.services.resolved)
+  return t.slots
+
+
+def _svc_flow(packet: dict[str, Any]) -> tuple | None:
+  """The flow translation reads, or None for a frame it leaves alone:
+  anything but untagged IPv4 TCP or UDP with no options and both
+  ports."""
+  if "vlan_id" in packet:
+    return None
+  if packet.get("ether_type") not in (None, 0x0800):
+    return None
+  proto = service_lb.PROTOS.get(packet.get("proto"))
+  if proto is None or packet.get("_ihl", 5) != 5:
+    return None
+  if (packet.get("src_ip") is None or packet.get("dst_ip") is None
+      or packet.get("src_port") is None
+      or packet.get("dst_port") is None):
+    return None
+  return (_ipv4_to_int(packet["src_ip"]), _ipv4_to_int(packet["dst_ip"]),
+          int(packet["src_port"]), int(packet["dst_port"]), proto)
+
+
+def _svc_entries(table_data, ref: ast.TableRef) -> list:
+  out = []
+  for text in table_data.get(ref.resolved, ()):
+    e = table_entries.parse(ref.kind, ref.value is not None, text)
+    if e is not None:
+      out.append(e)
+  return out
+
+
+def translate_service(packet: dict[str, Any], decl, table_data,
+                      slots: int, state: ServiceState) -> ServiceOutcome:
+  """@tc_ingress: translate a packet to a frontend to a backend.
+
+  In order: the reply of a pod that reached itself through its Service
+  (a hairpin entry in `rev`) is translated back and handed to the pod;
+  a packet to no frontend is left alone; a flow keeps the backend
+  `fwd` remembers while that backend is still in the backend table;
+  otherwise the backend is chosen from the selection table `fd` would
+  build (`service_lb`), and a frontend with no backends drops. The
+  reply's tuple is recorded in `rev`. A pod reaching itself is given
+  the frontend as its source and handed back (REDIRECT).
+  """
+  flow = _svc_flow(packet)
+  if flow is None:
+    return ServiceOutcome(packet=packet)
+  src, dst, sport, dport, proto = flow
+  hr = state.rev.get(flow)
+  if hr is not None and hr[2]:
+    vip, vport, _ = hr
+    rewrite = {"src_ip": _int_to_ipv4(vip), "src_port": vport,
+               "dst_ip": _int_to_ipv4(src)}
+    return ServiceOutcome(packet={**packet, **rewrite},
+                          action=XdpAction.REDIRECT, rewrite=rewrite,
+                          stats={"hairpin": 1})
+  front = table_entries.lookup(
+    "service", _svc_entries(table_data, decl.services), (dst, dport, proto))
+  if front is None:
+    return ServiceOutcome(packet=packet)
+  number = front.value & service_lb.NUMBER_MAX
+  affinity = bool(front.value & service_lb.AFFINITY_FLAG)
+  backends = {service_lb.Backend(e.key[1], e.key[2])
+              for e in _svc_entries(table_data, decl.backends)
+              if e.key[0] == number}
+  stats: dict[str, int] = {}
+  have = state.fwd.get(flow)
+  if (have is not None and have[2] == number
+      and service_lb.Backend(have[0], have[1]) in backends):
+    be = service_lb.Backend(have[0], have[1])
+  else:
+    be = service_lb.select(service_lb.population(backends, slots),
+                           src, dst, sport, dport, proto, affinity)
+    if be is None:
+      return ServiceOutcome(packet=packet, action=XdpAction.DROP,
+                            stats={"no_backend": 1})
+    state.fwd[flow] = (be.ip, be.port, number)
+    stats["selected"] = 1
+  hairpin = be.ip == src
+  state.rev[(be.ip, dst if hairpin else src, be.port, sport, proto)] = (
+    dst, dport, hairpin)
+  rewrite = {"dst_ip": _int_to_ipv4(be.ip), "dst_port": be.port}
+  stats["translated"] = 1
+  if hairpin:
+    rewrite["src_ip"] = _int_to_ipv4(dst)
+    stats["hairpin"] = 1
+    return ServiceOutcome(packet={**packet, **rewrite},
+                          action=XdpAction.REDIRECT, rewrite=rewrite,
+                          stats=stats)
+  return ServiceOutcome(packet={**packet, **rewrite}, rewrite=rewrite,
+                        stats=stats)
+
+
+def reverse_service(packet: dict[str, Any],
+                    state: ServiceState) -> dict[str, Any] | None:
+  """@tc_egress, on a pass: the reply's source, translated back to the
+  frontend its flow was addressed to; None when it is no such reply."""
+  flow = _svc_flow(packet)
+  if flow is None:
+    return None
+  hit = state.rev.get(flow)
+  if hit is None or hit[2]:
+    return None
+  return {"src_ip": _int_to_ipv4(hit[0]), "src_port": hit[1]}

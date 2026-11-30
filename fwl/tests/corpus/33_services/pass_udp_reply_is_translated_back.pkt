@@ -1,0 +1,36 @@
+name: "a DNS answer reaches the client from the DNS ClusterIP"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+
+  @tc_egress(pods)
+  allow
+
+hook: tc_egress
+state:
+  services:
+    rev:
+      - {flow: "10.244.0.30:53 > 10.244.0.10:53000 udp", frontend: "10.96.0.10:53"}
+
+test_packet:
+  builder: udp(src_ip="10.244.0.30", dst_ip="10.244.0.10", src_port=53, dst_port=53000)
+
+expected:
+  bpf_action: allow
+  output_packet:
+    src_ip: "10.96.0.10"
+    src_port: 53
+  service_stats: {reversed: 1}

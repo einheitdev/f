@@ -28,6 +28,7 @@ from typing import Any
 
 import yaml
 
+from . import service_lb
 from . import table_entries
 from . import endpoint_addrs as ep_addrs
 from . import topology as topo
@@ -127,6 +128,10 @@ class PktCase:
   # interfaces, routes and neighbours (`fwl.topology`). None for a case
   # that asserts only the verdict and the destination zone.
   topology: topo.Topology | None = None
+  # Services: `state.services`, the flow maps as the case starts --
+  # (fwd, rev) dicts in `service_lb`'s tuple form, both empty when the
+  # block is absent.
+  service_seed: tuple = ({}, {})
 
 
 @dataclass(frozen=True)
@@ -1117,10 +1122,14 @@ _EXPECTED_KEYS = frozenset({
   # Per-endpoint anti-spoofing: the `fwl_ep_guard` slots the source
   # check incremented (the complete set: {} for a frame it passed).
   "spoof_stats",
+  # Services: the `fwl_svc_stats` slots the packet moved (the complete
+  # set), and the flow maps after it (`{fwd: [...], rev: [...]}`, the
+  # complete contents of both).
+  "service_stats", "service_flows",
 })
 # v0.4 adds `conntrack`; Phase 5 adds `nat` (masquerade IP + pre-seeded
 # reply mappings) alongside the v0.1 `rate_limit` bucket state.
-_STATE_KEYS = frozenset({"rate_limit", "conntrack", "nat"})
+_STATE_KEYS = frozenset({"rate_limit", "conntrack", "nat", "services"})
 _OUTPUT_PACKET_KEYS = frozenset({
   "src_ip", "dst_ip", "src_port", "dst_port",
   # RFC 5508: an ICMP error is translated in TWO places at once, and
@@ -1468,6 +1477,7 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
       raise ValueError(
         f"sequence[{i}].expected.delivered_to requires an endpoints "
         f"block")
+    _check_service_expectations(raw["expected"], f"sequence[{i}].expected")
     _reject_unknown_keys(
       raw["expected"], _EXPECTED_KEYS, f"sequence[{i}].expected"
     )
@@ -1523,7 +1533,26 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
     endpoints=endpoints,
     endpoint_addrs=source_addrs,
     sender=sender,
+    service_seed=_parse_service_seed(doc),
   )
+
+
+def _parse_service_seed(doc: dict) -> tuple:
+  """`state.services` as (fwd, rev) dicts; both empty when absent."""
+  raw = (doc.get("state") or {}).get("services")
+  if raw is None:
+    return ({}, {})
+  return service_lb.parse_flows(raw, "state.services")
+
+
+def _check_service_expectations(expected: dict, where: str) -> None:
+  """Refuse a malformed `service_flows` / `service_stats` assertion."""
+  if "service_flows" in expected:
+    service_lb.parse_flows(expected["service_flows"],
+                           f"{where}.service_flows")
+  stats = expected.get("service_stats")
+  if stats is not None and not isinstance(stats, dict):
+    raise ValueError(f"{where}.service_stats must be a mapping")
 
 
 def _parse_source(doc: dict, endpoints: tuple) -> tuple[tuple, str | None]:
@@ -1659,6 +1688,13 @@ def load(path: Path) -> PktCase:
   if "spoof_stats" in doc["expected"] and _parse_hook(doc) != "tc_ingress":
     raise ValueError("expected.spoof_stats needs `hook: tc_ingress`, the "
                      "hook the source check runs at")
+  _check_service_expectations(doc["expected"], "expected")
+  if doc.get("endpoints") is not None and (
+      "service_flows" in doc["expected"]
+      or "service_stats" in doc["expected"]):
+    raise ValueError("the endpoint oracle does not read the Services "
+                     "maps; assert service_flows / service_stats on a "
+                     "case without an endpoints block")
   return PktCase(
     name=doc["name"],
     source_fw=doc["source_fw"],
@@ -1678,6 +1714,7 @@ def load(path: Path) -> PktCase:
     endpoints=endpoints,
     endpoint_addrs=source_addrs,
     sender=sender,
+    service_seed=_parse_service_seed(doc),
   )
 
 

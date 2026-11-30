@@ -103,6 +103,7 @@ def analyze(program: ast.Program) -> ast.Program:
   endpoint_zones = _collect_endpoint_zones(program, declared)
   _check_xdp_zone_bindings(program, declared, endpoint_zones)
   _imply_source_checks(program)
+  _bind_services(program)
   # TABLES.md: tables are bundle-global, so they resolve once over the
   # whole unit and before any per-zone pass — which is also what lets a
   # reference from a shared helper resolve at all. The pass stamps each
@@ -857,6 +858,84 @@ def _imply_source_checks(program: ast.Program) -> None:
                       kind=ast.HOOK_TC_INGRESS),
         implied=True,
       ))
+
+
+def _bind_services(program: ast.Program) -> None:
+  """Bind each endpoints zone's `services = <table>` (Services).
+
+  The frontend table must be `kind = service` and the backend table
+  its declaration names `kind = backend`; the zone's TableRefs are
+  pointed at both so table resolution stamps them like any other
+  reference. A zone with Services translates in its @tc_ingress program
+  and translates replies back in its @tc_egress program, so it is given
+  an empty block (it allows) on a hook its policy writes none for:
+  without the second, a reply would reach the client from the
+  backend's own address and the client's socket would refuse it.
+  Idempotent, because a program may be analyzed twice.
+  """
+  decls = {t.name: t for t in program.tables}
+  aliases = {a.name: a.target for a in program.table_aliases}
+  have = {(zp.zone_name, zp.hook.kind) for zp in program.programs}
+  for e in program.endpoints:
+    if e.services is None:
+      continue
+    target = aliases.get(e.services.name, e.services.name)
+    decl = decls.get(target)
+    if decl is None:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"endpoints '{e.name}' names services = {e.services.name}, "
+          f"which is not a declared table"
+        ),
+        span=e.services.span,
+      ))
+    if decl.kind != "service":
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"endpoints '{e.name}' names services = {e.services.name}, "
+          f"a table of kind = {decl.kind}; Services are read from a "
+          f"frontend table, kind = service"
+        ),
+        span=e.services.span,
+      ))
+    back = decls.get(aliases.get(decl.backends, decl.backends))
+    if back is None or back.kind != "backend":
+      what = ("is not a declared table" if back is None
+              else f"is kind = {back.kind}")
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"table '{decl.name}' names backends = {decl.backends}, which "
+          f"{what}; a frontend table's service numbers index a table of "
+          f"kind = backend"
+        ),
+        span=decl.span,
+      ))
+    e.backends.name = back.name
+    for hook in (ast.HOOK_TC_INGRESS, ast.HOOK_TC_EGRESS):
+      if (e.name, hook) not in have:
+        program.programs.append(ast.ZoneProgram(
+          hook=ast.Hook(interface=e.name, span=e.span, kind=hook),
+          implied=True,
+        ))
+        have.add((e.name, hook))
+
+
+def service_zone(program, zp: ast.ZoneProgram) -> ast.EndpointsDecl | None:
+  """The endpoints declaration of a tc block whose zone has Services.
+
+  None for an XDP block, for a zone without `services`, and for a bare
+  ZoneProgram, which carries no declarations. Public so the emitter,
+  the manifest and the interpreter ask one question.
+  """
+  if not zp.hook.is_tc:
+    return None
+  for e in getattr(program, "endpoints", ()):
+    if e.name == zp.zone_name and e.services is not None:
+      return e
+  return None
 
 
 def _record_endpoint_hooks(program: ast.Program) -> None:
@@ -2470,6 +2549,14 @@ def table_refs(program: ast.Program):
     for operand in _walk_operands_in_stmts(helper.body):
       if isinstance(operand, ast.TableRef):
         yield operand
+  # Services: an endpoints zone reads its frontend and backend tables
+  # itself, so they are referenced -- and get maps, manifest rows and
+  # oracle seeds -- exactly when some zone names them.
+  for e in getattr(program, "endpoints", ()):
+    if e.services is not None and e.backends is not None:
+      yield e.services
+      if e.backends.name:
+        yield e.backends
 
 
 def table_map_id(program: ast.Program) -> dict[str, int]:
@@ -2600,6 +2687,10 @@ def _resolve_tables(program: ast.Program) -> None:
     for operand in _walk_operands_in_stmts(helper.body):
       if isinstance(operand, ast.TableRef) and operand.resolved:
         read.add(operand.resolved)
+  for e in program.endpoints:
+    for ref in (e.services, e.backends):
+      if ref is not None and ref.resolved:
+        read.add(ref.resolved)
 
   written: set[str] = set()
   for rule, decl in _remember_targets(program, decls):
@@ -2695,6 +2786,17 @@ def _check_table_family(
   """
   if ref.family == want:
     return
+  if ref.family in ast.TABLE_SERVICE_KINDS:
+    raise FwlException(FwlError(
+      category="semantic",
+      message=(
+        f"table '{ref.resolved}' is kind = {ref.family}: it is read by "
+        f"the endpoints zone that names it (`endpoints <zone> {{ "
+        f"services = ... }}`), which translates Services before any "
+        f"rule runs, and cannot be matched against {field_label}"
+      ),
+      span=ref.span or span,
+    ))
   if ref.family == "ident":
     raise FwlException(FwlError(
       category="semantic",

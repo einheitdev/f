@@ -71,6 +71,12 @@ class RunResult:
   # (slot -> delta), empty for an object without the source check. The
   # runner names the slots from the emitted #defines.
   guard_deltas: dict[int, int] = field(default_factory=dict)
+  # Services: `fwl_svc_stats` slots this run moved (slot -> delta), and
+  # every entry of `fwl_svc_fwd` / `fwl_svc_rev` after it, by map name
+  # ({key bytes: value bytes}). Empty for an object without Services.
+  service_deltas: dict[int, int] = field(default_factory=dict)
+  service_flows: dict[str, dict[bytes, bytes]] = field(
+    default_factory=dict)
 
 
 @dataclass
@@ -447,6 +453,14 @@ def _bind_libbpf_signatures(libbpf) -> None:
   libbpf.bpf_map_lookup_elem.argtypes = [
     ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p
   ]
+  libbpf.bpf_map_get_next_key.restype = ctypes.c_int
+  libbpf.bpf_map_get_next_key.argtypes = [
+    ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p
+  ]
+  libbpf.bpf_map__key_size.restype = ctypes.c_uint32
+  libbpf.bpf_map__key_size.argtypes = [ctypes.c_void_p]
+  libbpf.bpf_map__value_size.restype = ctypes.c_uint32
+  libbpf.bpf_map__value_size.argtypes = [ctypes.c_void_p]
   libbpf.ring_buffer__new.restype = ctypes.c_void_p
   libbpf.ring_buffer__new.argtypes = [
     ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
@@ -522,6 +536,7 @@ def _load_and_run_seq(
     # actually checked (it was accepted and ignored until then).
     prev_totals: dict[int, int] = {}
     prev_guard = read_percpu_slots(libbpf, obj, b"fwl_ep_guard")
+    prev_svc = read_percpu_slots(libbpf, obj, b"fwl_svc_stats")
     for i, packet in enumerate(packets):
       if step_map_ops and i < len(step_map_ops) and step_map_ops[i]:
         updates, deletes = step_map_ops[i]
@@ -557,12 +572,23 @@ def _load_and_run_seq(
       guard_deltas = {k: v - prev_guard.get(k, 0) for k, v in guard.items()
                       if v - prev_guard.get(k, 0)}
       prev_guard = guard
+      svc = read_percpu_slots(libbpf, obj, b"fwl_svc_stats")
+      svc_deltas = {k: v - prev_svc.get(k, 0) for k, v in svc.items()
+                    if v - prev_svc.get(k, 0)}
+      prev_svc = svc
+      flows = {}
+      for name in (b"fwl_svc_fwd", b"fwl_svc_rev"):
+        dump = dump_map(libbpf, obj, name)
+        if dump is not None:
+          flows[name.decode()] = dump
       results.append(RunResult(
         action=action,
         counter_deltas=counter_deltas,
         log_events=log_events,
         output_packet=out_packet,
         guard_deltas=guard_deltas,
+        service_deltas=svc_deltas,
+        service_flows=flows,
       ))
     return results
   finally:
@@ -772,6 +798,26 @@ def read_percpu_slots(libbpf, obj, name: bytes,
       break
     totals[slot] = sum(struct.unpack_from(f"<{nr_cpus}Q", bytes(buf)))
   return totals
+
+
+def dump_map(libbpf, obj, name: bytes) -> dict[bytes, bytes] | None:
+  """Every entry of a (non-per-CPU) hash map; None if the object has
+  no map of that name."""
+  bpf_map = libbpf.bpf_object__find_map_by_name(obj, name)
+  if not bpf_map:
+    return None
+  fd = libbpf.bpf_map__fd(bpf_map)
+  ksz = libbpf.bpf_map__key_size(bpf_map)
+  vsz = libbpf.bpf_map__value_size(bpf_map)
+  out: dict[bytes, bytes] = {}
+  key = None
+  nxt = (ctypes.c_ubyte * ksz)()
+  while libbpf.bpf_map_get_next_key(fd, key, nxt) == 0:
+    val = (ctypes.c_ubyte * vsz)()
+    if libbpf.bpf_map_lookup_elem(fd, nxt, val) == 0:
+      out[bytes(nxt)] = bytes(val)
+    key = (ctypes.c_ubyte * ksz).from_buffer_copy(bytes(nxt))
+  return out
 
 
 def _read_counter_totals(

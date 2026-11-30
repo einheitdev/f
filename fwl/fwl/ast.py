@@ -787,6 +787,14 @@ class EndpointsDecl:
   # frame whose source is not an address `fd` recorded for the veth it
   # arrived on. On unless `{ source_check = off }`.
   source_check: bool = True
+  # Services (`{ services = <table> }`): the zone's @tc_ingress program
+  # translates a packet to a Service frontend in that table to one of
+  # its backends before any rule reads it, and its @tc_egress program
+  # translates the replies back after the rules have passed them.
+  # `services` is the frontend table and `backends` the backend table
+  # its declaration names, both bound by the analyzer.
+  services: "TableRef | None" = None
+  backends: "TableRef | None" = None
 
   @property
   def polices_delivery(self) -> bool:
@@ -818,7 +826,8 @@ class ZoneDecl:
 # refused at parse: an unimplemented kind that parses is worse than one
 # that does not.
 TABLE_KINDS: tuple[str, ...] = (
-  "cidr4", "cidr6", "ipv4", "ipv6", "ident", "port",
+  "cidr4", "cidr6", "ipv4", "ipv6", "ident", "port", "service",
+  "backend",
 )
 
 # kind -> what its entries and its LHS must be: an address family, or
@@ -830,7 +839,15 @@ TABLE_KIND_FAMILY: dict[str, str] = {
   "ipv6": "ipv6",
   "ident": "ident",
   "port": "port",
+  "service": "service",
+  "backend": "backend",
 }
+
+# Services: a frontend table (`kind = service`, `<vip>:<port>/<proto>`
+# -> a service number) and its backend table (`kind = backend`,
+# `<number>/<address>:<port>`). Read by the endpoints zone that names
+# them (`endpoints pods { services = <table> }`), never by a rule.
+TABLE_SERVICE_KINDS: frozenset[str] = frozenset({"service", "backend"})
 
 # The kinds keyed by an address: the only ones `ident(...)` can read and
 # the only ones that may carry a `value`.
@@ -892,7 +909,14 @@ class TableDecl:
   writable: bool = False
   # `value = ident`: every entry carries a u32 identity, read with
   # `ident(field, table)`. None for a set, which answers only `in`.
+  # "service" for a frontend table, whose entries carry a service
+  # number.
   value: str | None = None
+  # A frontend table's backend table (`backends = <table>`) and the
+  # size of each service's selection table (`slots = <n>`). None for
+  # every other kind.
+  backends: str | None = None
+  slots: int | None = None
 
 
 @dataclass(frozen=True)

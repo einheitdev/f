@@ -1,0 +1,41 @@
+name: "a reply admitted by conntrack under the backend's tuple is translated back"
+# Conntrack holds the flow as it left the client's veth: to the backend.
+# The rules read the reply before it is translated back, so it matches.
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+
+  @tc_egress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  default drop
+
+hook: tc_egress
+state:
+  services:
+    rev:
+      - {flow: "10.244.0.20:8080 > 10.244.0.10:40000 tcp", frontend: "10.96.0.10:80"}
+  conntrack:
+    - {src_ip: "10.244.0.10", dst_ip: "10.244.0.20", src_port: 40000, dst_port: 8080, proto: tcp}
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.20", dst_ip="10.244.0.10", src_port=8080, dst_port=40000, ack=true)
+
+expected:
+  bpf_action: allow
+  output_packet:
+    src_ip: "10.96.0.10"
+    src_port: 80
+  service_stats: {reversed: 1}
