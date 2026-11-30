@@ -69,6 +69,9 @@ def dual_doc(case, v6_blocks):
     n["podCIDR6"] = v6_of(n["podCIDR"])
   for p in doc["cluster"]["pods"].values():
     p["ip6"] = v6_of(p["ip"])
+  # Each Service gets an IPv6 ClusterIP, mapped as every address is.
+  doc["cluster"]["services6"] = {
+    v6_of(vip): pod for vip, pod in doc["cluster"]["services"].items()}
   if v6_blocks:
     doc["policies"] = copy.deepcopy(doc["policies"])
     _map_blocks(doc["policies"])
@@ -107,6 +110,22 @@ def test_the_datapath_agrees_over_ipv6(case):
   cluster = oracle.cluster_from_doc(dual_doc(case, v6_blocks=True))
   bad = oracle.check(cluster, truth.FWL, ends6(cluster), truth.PROBES,
                      family=6)
+  assert not bad, "\n".join(bad[:40])
+
+def services6_of():
+  """(IPv6 ClusterIP, backend End) for the corpus's Services."""
+  return [(v6_of(vip), oracle.End(pod=pod))
+          for vip, pod in truth.DOC["cluster"]["services"].items()]
+
+@pytest.mark.parametrize("case", CASES, ids=IDS)
+def test_the_datapath_agrees_through_ipv6_services(case):
+  # Every pod to every IPv6 ClusterIP: the sender's hook translates it
+  # to the backend, and the sender's egress and the backend's ingress
+  # are judged on the backend, as for IPv4; the reply comes back from
+  # the ClusterIP.
+  cluster = oracle.cluster_from_doc(dual_doc(case, v6_blocks=True))
+  bad = oracle.check(cluster, truth.FWL, ends6(cluster), truth.PROBES,
+                     services=services6_of(), family=6)
   assert not bad, "\n".join(bad[:40])
 
 @pytest.mark.parametrize("case", CASES, ids=IDS)
@@ -178,6 +197,47 @@ def test_no_sender_side_ipv6_check_goes_red(monkeypatch):
                      family=6)
   assert bad and all("-> y/b" in b and "datapath True" in b for b in bad), \
     bad
+
+def test_ipv6_egress_judged_on_the_clusterip_goes_red(monkeypatch):
+  """The IPv6 translation done, but the rules handed the packet as the
+  client addressed it: an egress policy that names the backend's pods
+  refuses the Service. What the IPv6 Services oracle exists to catch."""
+  case = _case("x egress only to y on tcp/80")
+  cluster = oracle.cluster_from_doc(dual_doc(case, v6_blocks=True))
+  real = interpreter.translate_service6
+
+  def late(packet, *a, **k):
+    out = real(packet, *a, **k)
+    out.packet = packet
+    return out
+  monkeypatch.setattr(interpreter, "translate_service6", late)
+  bad = oracle.check(cluster, truth.FWL, ends6(cluster), [("TCP", 80)],
+                     services=services6_of(), family=6)
+  assert any("reference True, datapath False" in b for b in bad), bad
+
+def test_an_ipv6_service_left_untranslated_goes_red(monkeypatch):
+  case = _case("no policy allows everything")
+  cluster = oracle.cluster_from_doc(dual_doc(case, v6_blocks=True))
+  monkeypatch.setattr(
+    interpreter, "translate_service6",
+    lambda packet, *a, **k: interpreter.ServiceOutcome(packet=packet))
+  bad = oracle.check(cluster, truth.FWL, ends6(cluster), [("TCP", 80)],
+                     services=services6_of(), family=6)
+  assert bad and all("reference True, datapath False" in b for b in bad)
+
+def test_an_ipv6_reply_not_translated_back_goes_red(monkeypatch):
+  case = _case("no policy allows everything")
+  cluster = oracle.cluster_from_doc(dual_doc(case, v6_blocks=True))
+  real = interpreter.reverse_service
+
+  def v4_only(packet, state):
+    if packet.get("ether_type") == 0x86DD:
+      return None
+    return real(packet, state)
+  monkeypatch.setattr(interpreter, "reverse_service", v4_only)
+  bad = oracle.check(cluster, truth.FWL, ends6(cluster), [("TCP", 80)],
+                     services=services6_of(), family=6)
+  assert bad and all("the reply was dropped" in b for b in bad), bad
 
 def test_ipv6_excepts_ignored_go_red(monkeypatch):
   case = _case("ipBlock with an except, ingress")

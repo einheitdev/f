@@ -82,8 +82,11 @@ whose addresses its peers name, an ipBlock only its own family's. The
 checks that read no address -- `pkt.endpoint`, the ports -- are shared.
 Conntrack tracks IPv6 because the policy parses it (`conntrack6`), so a
 reply is admitted on IPv6 exactly as on IPv4. A cluster with no IPv6
-podCIDR gets exactly the IPv4 text it always did. Services and
-masquerade are IPv4's alone: an IPv6 ClusterIP is not translated, and a
+podCIDR gets exactly the IPv4 text it always did. IPv6 Services are
+translated beside IPv4's: the pods' zone (and the uplink's, with
+NodePorts) also names `services6`, whose tables hold the IPv6 ClusterIPs
+and their IPv6 endpoints (services.py), so egress policy judges an IPv6
+Service by its backends, as for IPv4. Masquerade is IPv4's alone: a
 pod's IPv6 packet leaves the cluster with its own address.
 """
 
@@ -540,6 +543,14 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
                     extra="  backends = svc_backends\n"))
   out.append(_table("svc_backends", "backend", SVC_BACKENDS_MAX,
                     config.table_dir))
+  if dual:
+    out.append(_table("services6", "service6", SERVICES_MAX,
+                      config.table_dir, extra="  backends = svc_backends6\n"))
+    out.append(_table("svc_backends6", "backend6", SVC_BACKENDS_MAX,
+                      config.table_dir))
+  # IPv6 Services beside IPv4's, on a dual-stack cluster.
+  svc_attrs = "services = services services6 = services6" if dual else (
+    "services = services")
   if config.masquerade:
     out.append(_table("cluster", "cidr4", CLUSTER_MAX, config.table_dir))
   if config.tunnel:
@@ -564,11 +575,11 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
       "# the same frontends translated as they connect, by fd's cgroup",
       "# programs; the packets then carry the backend and the node's",
       "# address, and are judged as the node's.",
-      f"endpoints {config.zone} {{ services = services sockets = host }}",
+      f"endpoints {config.zone} {{ {svc_attrs} sockets = host }}",
       "",
     ]
   else:
-    out += [f"endpoints {config.zone} {{ services = services }}", ""]
+    out += [f"endpoints {config.zone} {{ {svc_attrs} }}", ""]
   if config.tunnel:
     out += [
       "# The node's VXLAN device. What the stack routes into it leaves",
@@ -582,9 +593,12 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
     attrs = []
     lines = ["# The node's uplink. Sources from the wire are anybody's."]
     if config.nodeports:
-      attrs += ["services = services"]
+      attrs += [svc_attrs]
       lines += ["# NodePorts are translated as they arrive; one whose backend",
                 "# is on another node leaves again from the node's address."]
+      if dual:
+        lines += ["# An IPv6 NodePort reaches this node's backends only (no",
+                  "# IPv6 source NAT yet)."]
     attrs += ["source_check = off"]
     if config.masquerade:
       attrs += ["masquerade = cluster"]
@@ -821,14 +835,13 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
   if config.tunnel:
     tables["nodes"] = node_map(cluster)
     roles["nodes"] = "nodes"
-  fronts, backs, svc_warnings = svcs.plan(
+  svc_tables, svc_warnings = svcs.plan_tables(
     cluster, numbers if numbers is not None else svcs.Numbers(),
-    config.node_name, config.nodeports)
+    config.node_name, config.nodeports, ipv6=dual)
   warnings += svc_warnings
-  tables["services"] = fronts
-  roles["services"] = "service"
-  tables["svc_backends"] = backs
-  roles["svc_backends"] = "backend"
+  for name, entries in svc_tables.items():
+    tables[name] = entries
+    roles[name] = "backend" if name.startswith("svc_backends") else "service"
   cidrs4 = {p: i for p, i in cidr_ids.items()
             if ipaddress.ip_network(p).version == 4}
   cidrs6 = {p: i for p, i in cidr_ids.items() if p not in cidrs4}
