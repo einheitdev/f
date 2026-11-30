@@ -1,7 +1,7 @@
 """The language telling the truth about conntrack's family coverage.
 
-v0.4 conntrack is IPv4-only. The datapath has always been honest — an
-IPv6 frame leaves `ct_state` at 0, which reads NEW — but nothing told
+Conntrack tracks IPv6 only in a zone that parses IPv6. In any other an
+IPv6 frame leaves `ct_state` at 0, which reads NEW, and nothing told
 the person writing the policy, so
 
     allow if conntrack(pkt).state == established
@@ -28,7 +28,7 @@ def test_a_stateful_rule_with_no_v6_story_is_named():
   w = _warnings(_zone(
     "allow if conntrack(pkt).state == established\ndrop"))
   assert len(w) == 1
-  assert "IPv4-only" in w[0]
+  assert "tracks IPv6 only in a zone that parses" in w[0]
 
 
 def test_it_is_said_once_per_zone_not_once_per_rule():
@@ -63,18 +63,18 @@ def test_a_policy_without_conntrack_says_nothing():
   assert w == []
 
 
-def test_a_v6_only_rule_testing_conntrack_is_called_out_separately():
-  """The unambiguous bug: a conntrack test that is dead code.
+def test_a_v6_only_rule_testing_conntrack_is_no_longer_dead_code():
+  """A conntrack test on IPv6 in a zone that parses IPv6 works now.
 
-  This rule can only match IPv6, where ct_state is always NEW, so
-  `== established` never fires. That is worth naming per rule, and it
-  is rare -- zero occurrences across the whole corpus.
+  It used to be named as dead code: ct_state was always NEW on IPv6.
+  Such a zone tracks IPv6 in `conntrack6`, so the rule means what it
+  says and nothing is said about it.
   """
   w = _warnings(_zone(
     "allow if conntrack(pkt).state == established "
     "and pkt.src_ip6 in 2001:db8::/32\n"
     "drop"))
-  assert any("only ever sees IPv6" in m for m in w)
+  assert w == []
 
 
 def test_the_warning_never_stops_a_compile():

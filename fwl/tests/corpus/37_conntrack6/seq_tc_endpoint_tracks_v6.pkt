@@ -1,0 +1,40 @@
+name: "a pod's tc program tracks its IPv6 flows by identity, as the CNI's policy does"
+source_fw: |
+  table ipcache6 {
+    kind = cidr6
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/ipcache6.txt"
+    writable = true
+  }
+
+  table sel_api {
+    kind = ident
+    max = 1024
+    source = "/var/lib/f/tables/sel_api.txt"
+    writable = true
+  }
+
+  endpoints pods { source_check = off }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  allow if ident(pkt.dst_ip6, ipcache6) in sel_api and pkt.proto == tcp and pkt.dst_port == 80
+  default drop
+
+table_data:
+  ipcache6: ["fd00:10:244::10/128=1234", "fd00:10:244::20/128=2000"]
+  sel_api: [2000]
+hook: tc_ingress
+endpoint_ident: 1234
+
+sequence:
+  - name: to the api pod on 80 (allowed, tracked)
+    builder: tcp6(src_ip="fd00:10:244::10", dst_ip="fd00:10:244::20", src_port=40000, dst_port=80, syn=true)
+    expected: { bpf_action: allow }
+  - name: to the api pod on 81 (no rule admits it)
+    builder: tcp6(src_ip="fd00:10:244::10", dst_ip="fd00:10:244::20", src_port=40000, dst_port=81, syn=true)
+    expected: { bpf_action: drop }
+  - name: the api pod's answer from 80 is established (no rule names it)
+    builder: tcp6(src_ip="fd00:10:244::20", dst_ip="fd00:10:244::10", src_port=80, dst_port=40000, syn=true, ack=true)
+    expected: { bpf_action: allow }

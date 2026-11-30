@@ -1,4 +1,4 @@
-name: "an IPv6 packet reads new (v0.4 conntrack is IPv4-only)"
+name: "an IPv6 SYN with no entry reads new"
 source_fw: |
   @xdp(eth0)
   allow if conntrack(pkt).state == established

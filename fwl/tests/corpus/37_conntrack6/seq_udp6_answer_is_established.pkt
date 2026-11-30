@@ -1,0 +1,16 @@
+name: "an IPv6 UDP answer comes back on the query's entry"
+source_fw: |
+  @xdp(eth0)
+  allow if conntrack(pkt).state == established
+  allow if pkt.dst_ip6 == 2001:db8::53 and pkt.proto == udp and pkt.dst_port == 53
+  default drop
+sequence:
+  - name: an answer before any query (new, no rule)
+    builder: udp6(src_ip="2001:db8::53", dst_ip="2001:db8::7", src_port=53, dst_port=33000)
+    expected: { bpf_action: drop }
+  - name: the query (new, allowed)
+    builder: udp6(src_ip="2001:db8::7", dst_ip="2001:db8::53", src_port=33000, dst_port=53)
+    expected: { bpf_action: allow }
+  - name: the answer (established)
+    builder: udp6(src_ip="2001:db8::53", dst_ip="2001:db8::7", src_port=53, dst_port=33000)
+    expected: { bpf_action: allow }

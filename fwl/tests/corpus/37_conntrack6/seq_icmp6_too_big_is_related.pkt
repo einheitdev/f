@@ -1,0 +1,20 @@
+name: "an IPv6 packet-too-big about a tracked flow is related; about another flow it is new"
+source_fw: |
+  @xdp(eth0)
+  allow if conntrack(pkt).state == established
+  allow if conntrack(pkt).state == related
+  allow if pkt.src_ip6 in 2001:db8:1::/48 and pkt.proto == tcp and pkt.tcp.syn
+  default drop
+sequence:
+  - name: SYN out (creates the entry)
+    builder: tcp6(src_ip="2001:db8:1::10", dst_ip="2001:db8:2::20", src_port=40000, dst_port=443, syn=true)
+    expected: { bpf_action: allow }
+  - name: a router's packet-too-big naming that flow (related)
+    builder: icmp6err(src_ip="2001:db8:ff::1", dst_ip="2001:db8:1::10", type=2, mtu=1280, inner_proto="tcp", inner_src_ip="2001:db8:1::10", inner_dst_ip="2001:db8:2::20", inner_src_port=40000, inner_dst_port=443)
+    expected: { bpf_action: allow }
+  - name: one naming a flow nobody opened (new, dropped)
+    builder: icmp6err(src_ip="2001:db8:ff::1", dst_ip="2001:db8:1::10", type=2, mtu=1280, inner_proto="tcp", inner_src_ip="2001:db8:1::10", inner_dst_ip="2001:db8:2::20", inner_src_port=40001, inner_dst_port=443)
+    expected: { bpf_action: drop }
+  - name: destination unreachable naming the reverse direction (related)
+    builder: icmp6err(src_ip="2001:db8:2::20", dst_ip="2001:db8:1::10", type=1, code=4, inner_proto="tcp", inner_src_ip="2001:db8:2::20", inner_dst_ip="2001:db8:1::10", inner_src_port=443, inner_dst_port=40000)
+    expected: { bpf_action: allow }

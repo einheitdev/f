@@ -204,6 +204,19 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     ),
   ),
   _MapKind(
+    r"conntrack6", MapScope.SHARED,
+    "the IPv6 half of `conntrack`, keyed by the flow's 5-tuple with "
+    "16-byte addresses: a flow established on one zone is ESTABLISHED "
+    "for every other zone, exactly as for IPv4",
+    lifetime=MapLifetime.FLOW,
+    lifetime_why=(
+      "the same argument as `conntrack`, for the other family: an "
+      "established connection is a fact about the wire. Declared only "
+      "by a unit that reads conntrack state AND parses IPv6, so it is "
+      "named in the manifest only then, as `fwl_flow` is"
+    ),
+  ),
+  _MapKind(
     r"fwl_nat", MapScope.SHARED,
     "keyed by the flow 5-tuple; the egress zone installs the reply "
     "mapping that the ingress zone consumes",
@@ -740,8 +753,8 @@ def persistent_map_names(
       continue
     if kind.lifetime is not MapLifetime.FLOW:
       continue
-    if kind.base in ("fwl_flow", SVC_FWD_MAP, SVC_REV_MAP, SOCK_FWD_MAP,
-                     SOCK_REV_MAP):
+    if kind.base in ("fwl_flow", CONNTRACK6_MAP, SVC_FWD_MAP, SVC_REV_MAP,
+                     SOCK_FWD_MAP, SOCK_REV_MAP):
       # Program-dependent, like a table: a unit that never reads
       # flow.<field> declares no such map, and naming it here would
       # send `fd` looking for a pin no object contains. Added below
@@ -766,6 +779,8 @@ def persistent_map_names(
   if program is not None:
     if any(_program_uses_flow(u) for u in program.programs):
       names.append("fwl_flow")
+    if any(_tracks_v6(u) for u in program.programs):
+      names.append(CONNTRACK6_MAP)
     for name in sorted(table_map_names(program)):
       names.append(name)
     lb_names = service_lb_map_names(program)
@@ -3265,6 +3280,93 @@ struct {
 """
 
 
+# IPv6 conntrack. A map of its own rather than a wider key for both
+# families: the IPv4 key is the daemon's `ConnKey`, pinned and adopted
+# across reloads by its definition, and every IPv4-only policy keeps
+# exactly the map (and the emitted C) it had. Declared only by a unit
+# that reads conntrack state AND has the IPv6 parse path
+# (`_tracks_v6`): a program that never parses IPv6 cannot key an IPv6
+# flow, and its IPv6 frames read NEW as they always did. The layout
+# MUST byte-match include/f/types.h `ConnKey6` (40 bytes): the
+# addresses as the 16 bytes on the wire, ports host order, as for IPv4.
+# The value is the IPv4 map's, so the daemon ages both with one rule.
+CONNTRACK6_MAP = "conntrack6"
+
+_CONNTRACK6_DECL = """\
+struct fwl_conn_key6 {
+  __u32 src_addr[4];
+  __u32 dst_addr[4];
+  __u16 src_port;
+  __u16 dst_port;
+  __u8  proto;
+  __u8  pad[3];
+};
+
+struct {
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(max_entries, 65536);
+  __type(key, struct fwl_conn_key6);
+  __type(value, struct fwl_conn_value);
+} conntrack6 SEC(".maps");
+"""
+
+
+# RELATED for IPv6: an ICMPv6 error (RFC 4443 types 1-4: destination
+# unreachable, packet too big, time exceeded, parameter problem) names
+# its flow in the datagram it carries, as an ICMPv4 error does. The
+# embedded IPv6 header is read at its fixed offset; one whose next
+# header is not TCP, UDP or ICMPv6 (an extension header) names nothing
+# this map could hold. Packet too big is the one that matters: IPv6
+# routers never fragment, so path-MTU discovery is how a flow survives
+# a smaller link at all.
+_CONNTRACK6_HELPERS = """\
+static __always_inline int fwl_ct6_icmp_related(
+    struct ipv6hdr *ip6, void *data_end) {
+  struct fwl_icmp_err *ic = (void *)(ip6 + 1);
+  if ((void *)(ic + 1) > data_end) return 0;
+  if (ic->type < 1 || ic->type > 4) return 0;
+  struct ipv6hdr *in6 = (void *)(ic + 1);
+  if ((void *)(in6 + 1) > data_end) return 0;
+  __u8 in_proto = in6->nexthdr;
+  if (in_proto != IPPROTO_TCP && in_proto != IPPROTO_UDP &&
+      in_proto != IPPROTO_ICMPV6)
+    return 0;
+  // The 8 transport bytes an error must carry, read for the ports of
+  // TCP and UDP; an embedded ICMPv6 echo keys with ports 0, as its own
+  // flow does.
+  struct fwl_inner_l4 *in_l4 = (void *)(in6 + 1);
+  if ((void *)(in_l4 + 1) > data_end) return 0;
+  __u16 sp = 0, dp = 0;
+  if (in_proto != IPPROTO_ICMPV6) {
+    sp = bpf_ntohs(in_l4->source);
+    dp = bpf_ntohs(in_l4->dest);
+  }
+  struct fwl_conn_key6 _f = {
+    .src_port = sp, .dst_port = dp, .proto = in_proto,
+  };
+  __builtin_memcpy(_f.src_addr, &in6->saddr, 16);
+  __builtin_memcpy(_f.dst_addr, &in6->daddr, 16);
+  if (bpf_map_lookup_elem(&conntrack6, &_f)) return 1;
+  struct fwl_conn_key6 _r = {
+    .src_port = dp, .dst_port = sp, .proto = in_proto,
+  };
+  __builtin_memcpy(_r.src_addr, &in6->daddr, 16);
+  __builtin_memcpy(_r.dst_addr, &in6->saddr, 16);
+  return bpf_map_lookup_elem(&conntrack6, &_r) != 0;
+}
+"""
+
+
+def _tracks_v6(zp: ast.Program | ast.ZoneProgram) -> bool:
+  """Whether `zp`'s object tracks IPv6 flows in `conntrack6`.
+
+  Exactly when it reads conntrack state and has the IPv6 parse path:
+  the two things an IPv6 key is made of. The interpreter's
+  `_tracks_v6` decides the same thing separately.
+  """
+  return _program_uses_conntrack(zp) and _is_v6_active(zp)
+
+
 # The RELATED classifier. Emitted with the conntrack map (it is a
 # conntrack property, not a NAT one — a policy with no NAT anywhere
 # still has to admit the errors its own outbound flows provoke).
@@ -4731,7 +4833,8 @@ def _stmts_activate_v6(stmts) -> bool:
 
 
 def _emit_parse_prelude(
-  program: ast.Program, early_out: str = "XDP_PASS"
+  program: ast.Program, early_out: str = "XDP_PASS",
+  ct6: bool | None = None,
 ) -> str:
   """Emit the packet-parsing prelude.
 
@@ -4752,6 +4855,11 @@ def _emit_parse_prelude(
   variables (proto, src_port, ...) plus src_ip6_hi/lo and
   dst_ip6_hi/lo. The two paths share variable storage so the
   rule-emission code can reference them uniformly.
+
+  `ct6` is whether the object tracks IPv6 flows (`_tracks_v6` of the
+  zone, which a helper's own prelude is told rather than re-deriving:
+  its locals must exist wherever the zone's entry creation names them).
+  None derives it from `program`.
   """
   fields = _referenced_fields(program)
   if not fields:
@@ -4787,6 +4895,8 @@ def _emit_parse_prelude(
   v6_active = _is_v6_active(program)
   uses_ct = _program_uses_conntrack(program)
   uses_flow = _program_uses_flow(program)
+  if ct6 is None:
+    ct6 = _tracks_v6(program)
 
   decls: list[str] = ["__u8 proto = 0;"]
   # v4_ok gates every v4-field comparison so that v6-packet (or non-IP
@@ -4876,6 +4986,14 @@ def _emit_parse_prelude(
     decls.append("__u32 ct_k_src = 0, ct_k_dst = 0;")
     decls.append("__u16 ct_k_sport = 0, ct_k_dport = 0;")
     decls.append("__u8 ct_k_proto = 0;")
+  # The IPv6 key, for an object that tracks IPv6: the addresses as the
+  # bytes on the wire, in two u64 halves each (a split pipeline's
+  # scratch holds scalars), and ct_v6 gating creation as ct_v4 does.
+  # The ports and protocol are the shared ct_k_* above.
+  if ct6:
+    decls.append("__u8 ct_v6 = 0;")
+    decls.append("__u64 ct_k6_s0 = 0, ct_k6_s1 = 0;")
+    decls.append("__u64 ct_k6_d0 = 0, ct_k6_d1 = 0;")
 
   decl_block = "\n".join("  " + d for d in decls)
 
@@ -5087,7 +5205,8 @@ def _emit_parse_prelude(
 
   v6_branch = ""
   if v6_active:
-    v6_branch = _emit_v6_branch(fields, needs_l4, needs_tcp, needs_icmp6)
+    v6_branch = _emit_v6_branch(fields, needs_l4, needs_tcp, needs_icmp6,
+                                ct6=ct6 and uses_ct)
 
   # v0.4 VLAN dispatch. Emitted in EVERY prelude (not just programs
   # that read vlan fields) so an existing IPv4/IPv6 rule still matches
@@ -5164,9 +5283,67 @@ def _emit_parse_prelude(
 """
 
 
+def _emit_ct6_block() -> str:
+  """The IPv6 branch's conntrack probe: the IPv4 one, over `conntrack6`.
+
+  Same classification (a hit either way is ESTABLISHED, a SYN-less TCP
+  miss INVALID, an ICMPv6 error naming a tracked flow RELATED), same
+  refresh and teardown marks, so the daemon's GC reads both maps with
+  one rule. The ports are the L4 parse's, read at the fixed offset: a
+  frame behind an extension header keys with ports 0 and its own next
+  header, and so never matches a TCP or UDP flow.
+  """
+  return """
+        ct_v6 = 1;
+        __builtin_memcpy(&ct_k6_s0, (__u8 *)&ip6->saddr, 8);
+        __builtin_memcpy(&ct_k6_s1, (__u8 *)&ip6->saddr + 8, 8);
+        __builtin_memcpy(&ct_k6_d0, (__u8 *)&ip6->daddr, 8);
+        __builtin_memcpy(&ct_k6_d1, (__u8 *)&ip6->daddr + 8, 8);
+        ct_k_sport = src_port;
+        ct_k_dport = dst_port;
+        ct_k_proto = proto;
+        struct fwl_conn_key6 _ct6_f = {
+          .src_port = src_port, .dst_port = dst_port, .proto = proto,
+        };
+        __builtin_memcpy(_ct6_f.src_addr, &ct_k6_s0, 8);
+        __builtin_memcpy((__u8 *)_ct6_f.src_addr + 8, &ct_k6_s1, 8);
+        __builtin_memcpy(_ct6_f.dst_addr, &ct_k6_d0, 8);
+        __builtin_memcpy((__u8 *)_ct6_f.dst_addr + 8, &ct_k6_d1, 8);
+        struct fwl_conn_key6 _ct6_r = {
+          .src_port = dst_port, .dst_port = src_port, .proto = proto,
+        };
+        __builtin_memcpy(_ct6_r.src_addr, &ct_k6_d0, 8);
+        __builtin_memcpy((__u8 *)_ct6_r.src_addr + 8, &ct_k6_d1, 8);
+        __builtin_memcpy(_ct6_r.dst_addr, &ct_k6_s0, 8);
+        __builtin_memcpy((__u8 *)_ct6_r.dst_addr + 8, &ct_k6_s1, 8);
+        __u8 _ct6_rev = 0;
+        struct fwl_conn_value *_ct6_v =
+          bpf_map_lookup_elem(&conntrack6, &_ct6_f);
+        if (!_ct6_v) {
+          _ct6_v = bpf_map_lookup_elem(&conntrack6, &_ct6_r);
+          _ct6_rev = 1;
+        }
+        if (_ct6_v) {
+          ct_state = 1;
+          _ct6_v->last_seen_ns = bpf_ktime_get_ns();
+          _ct6_v->packets += 1;
+          // Teardown marks, as for IPv4 (see the IPv4 branch).
+          if (proto == IPPROTO_TCP) {
+            if (tcp_fin)
+              _ct6_v->state |= _ct6_rev ? 0x02 : 0x01;
+            if (tcp_rst)
+              _ct6_v->state |= 0x04;
+          }
+        } else if (proto == IPPROTO_ICMPV6) {
+          ct_state = fwl_ct6_icmp_related(ip6, data_end) ? 2 : 0;
+        } else if (proto == IPPROTO_TCP && !tcp_syn) {
+          ct_state = 3;
+        }"""
+
+
 def _emit_v6_branch(
   fields: set[str], needs_l4: bool, needs_tcp: bool,
-  needs_icmp6: bool = False,
+  needs_icmp6: bool = False, ct6: bool = False,
 ) -> str:
   """Emit the IPv6 parse branch for the dual-stack prelude (v0.2).
 
@@ -5177,6 +5354,9 @@ def _emit_v6_branch(
   offset when next_header == IPPROTO_ICMPV6. Other next_header values
   (extension headers) leave the L4/ICMP fields at zero so rules
   touching them fall through.
+
+  `ct6`: the object tracks IPv6 flows, so the branch probes `conntrack6`
+  exactly as the IPv4 branch probes `conntrack` (`_emit_ct6_block`).
   """
   reads: list[str] = []
   if ast.FIELD_SRC_IP6 in fields:
@@ -5262,6 +5442,8 @@ def _emit_v6_branch(
           }}
         }}"""
   l4_block = l4_block + icmp6_block
+  if ct6:
+    l4_block += _emit_ct6_block()
 
   # `l3` / `l3_proto` are the VLAN-aware L3 pointer + EtherType the
   # prelude computes once (offset 14 untagged, 18 tagged); deriving
@@ -5772,15 +5954,42 @@ def _emit_vlan_compare(cmp: ast.Comparison) -> str:
   return f"(vlan_ok && ({c_field} {cmp.op} {val}))"
 
 
-def _emit_ct_create(indent: str = "    ") -> str:
+def _emit_ct_create(indent: str = "    ", ct6: bool = False) -> str:
   """Conntrack entry-creation snippet (the body before an allow return).
 
   Inserts the forward 5-tuple when the packet is an allowed NEW IPv4
   flow (`ct_v4 && ct_state == 0`). BPF_NOEXIST keeps it idempotent and
   lets the daemon's slow path win an insert race. Mirrors the
   interpreter's `ConntrackTable.create` on an explicit allow.
+
+  `ct6`: the object tracks IPv6 too, and an allowed NEW IPv6 flow
+  (`ct_v6 && ct_state == 0`) is inserted into `conntrack6` the same
+  way. Without it the snippet is byte for byte what it always was.
   """
-  return (
+  v6 = ""
+  if ct6:
+    v6 = (
+      f"if (ct_v6 && ct_state == 0) {{\n"
+      f"{indent}  struct fwl_conn_key6 _ct6_ck = {{\n"
+      f"{indent}    .src_port = ct_k_sport, .dst_port = ct_k_dport,\n"
+      f"{indent}    .proto = ct_k_proto,\n"
+      f"{indent}  }};\n"
+      f"{indent}  __builtin_memcpy(_ct6_ck.src_addr, &ct_k6_s0, 8);\n"
+      f"{indent}  __builtin_memcpy("
+      f"(__u8 *)_ct6_ck.src_addr + 8, &ct_k6_s1, 8);\n"
+      f"{indent}  __builtin_memcpy(_ct6_ck.dst_addr, &ct_k6_d0, 8);\n"
+      f"{indent}  __builtin_memcpy("
+      f"(__u8 *)_ct6_ck.dst_addr + 8, &ct_k6_d1, 8);\n"
+      f"{indent}  struct fwl_conn_value _ct6_cv = {{\n"
+      f"{indent}    .last_seen_ns = bpf_ktime_get_ns(),"
+      f" .packets = 1, .state = 1,\n"
+      f"{indent}  }};\n"
+      f"{indent}  bpf_map_update_elem("
+      f"&conntrack6, &_ct6_ck, &_ct6_cv, BPF_NOEXIST);\n"
+      f"{indent}}}\n"
+      f"{indent}"
+    )
+  return v6 + (
     f"if (ct_v4 && ct_state == 0) {{\n"
     f"{indent}  struct fwl_conn_key _ct_ck = {{\n"
     f"{indent}    .src_addr = ct_k_src, .dst_addr = ct_k_dst,\n"
@@ -6945,7 +7154,8 @@ def _emit_helper_function(
   call site propagates.
   """
   synth = _synth_unit(zp, func)
-  prelude = _emit_parse_prelude(synth, early_out="FWL_CONTINUE")
+  prelude = _emit_parse_prelude(synth, early_out="FWL_CONTINUE",
+                                ct6=_tracks_v6(zp))
   body, _ = _emit_tier2_body(
     names, func, counter_slots, synth, ct_create, zone_name
   )
@@ -7190,13 +7400,18 @@ def _emit_zone_source(
   # the map (for the post-NAT insert) but never reads a state.
   if uses_ct:
     conntrack_decl += _CONNTRACK_HELPERS
+  # IPv6 flows, in an object that parses IPv6 (`_tracks_v6`).
+  ct6 = _tracks_v6(zp)
+  if ct6:
+    conntrack_decl += ("\n" + _maybe_pin(_CONNTRACK6_DECL, pinned_shared)
+                       + _CONNTRACK6_HELPERS)
   # The per-flow record rides alongside the conntrack declaration
   # rather than inside it: the two are keyed the same way and mean
   # different things, and merging them would tie a policy feature to
   # a struct the daemon owns byte-for-byte in include/f/types.h.
   if any(_program_uses_flow(u) for u in units):
     conntrack_decl += "\n" + _maybe_pin(_FLOW_DECL, pinned_shared)
-  ct_create = _emit_ct_create() if uses_ct else ""
+  ct_create = _emit_ct_create(ct6=ct6) if uses_ct else ""
   redirect_create = ct_create if deliveries else ""
 
   # The bundle-wide half (fwl_nat, fwl_nat_stats) and this zone's own
@@ -7546,6 +7761,12 @@ def _scratch_members(zp: ast.ZoneProgram) -> list[tuple[str, str]]:
       ("__u32", "ct_k_src"), ("__u32", "ct_k_dst"),
       ("__u16", "ct_k_sport"), ("__u16", "ct_k_dport"),
       ("__u8", "ct_k_proto"),
+    ]
+  if _tracks_v6(zp):
+    m += [
+      ("__u8", "ct_v6"),
+      ("__u64", "ct_k6_s0"), ("__u64", "ct_k6_s1"),
+      ("__u64", "ct_k6_d0"), ("__u64", "ct_k6_d1"),
     ]
   return m
 

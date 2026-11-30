@@ -1,0 +1,14 @@
+name: "a seeded IPv6 entry reads established in the reverse direction"
+source_fw: |
+  @xdp(eth0)
+  allow if conntrack(pkt).state == established
+  allow if pkt.src_ip6 == ::1
+  default drop
+state:
+  conntrack:
+    - { proto: tcp, src_ip: "2001:db8::10", dst_ip: "2001:db8::20", src_port: 41000, dst_port: 22 }
+test_packet:
+  builder: tcp6(src_ip="2001:db8::20", dst_ip="2001:db8::10", src_port=22, dst_port=41000, ack=true)
+expected:
+  compiles: true
+  bpf_action: allow

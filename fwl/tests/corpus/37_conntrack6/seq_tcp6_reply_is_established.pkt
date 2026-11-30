@@ -1,0 +1,19 @@
+name: "an IPv6 TCP flow a rule admitted reads established both ways"
+source_fw: |
+  @xdp(eth0)
+  allow if conntrack(pkt).state == established
+  allow if pkt.src_ip6 in 2001:db8:1::/48 and pkt.proto == tcp and pkt.tcp.syn and pkt.dst_port == 80
+  default drop
+sequence:
+  - name: SYN from the allowed side (new, allowed, creates the entry)
+    builder: tcp6(src_ip="2001:db8:1::10", dst_ip="2001:db8:2::20", src_port=40000, dst_port=80, syn=true)
+    expected: { bpf_action: allow }
+  - name: SYN-ACK back (the reverse key, established)
+    builder: tcp6(src_ip="2001:db8:2::20", dst_ip="2001:db8:1::10", src_port=80, dst_port=40000, syn=true, ack=true)
+    expected: { bpf_action: allow }
+  - name: ACK forward (the forward key, established)
+    builder: tcp6(src_ip="2001:db8:1::10", dst_ip="2001:db8:2::20", src_port=40000, dst_port=80, ack=true)
+    expected: { bpf_action: allow }
+  - name: the same server from another client port (no entry, no rule)
+    builder: tcp6(src_ip="2001:db8:2::20", dst_ip="2001:db8:1::10", src_port=80, dst_port=40001, ack=true)
+    expected: { bpf_action: drop }
