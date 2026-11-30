@@ -2867,6 +2867,24 @@ def _svc_entries(table_data, ref: ast.TableRef) -> list:
   return out
 
 
+def _svc_reject(packet: dict[str, Any]) -> ServiceOutcome:
+  """A frontend with no backend, from a pod: ICMP port unreachable from
+  the frontend, carrying the refused packet's header, handed back into
+  the pod (REDIRECT), as kube-proxy's REJECT answers."""
+  rewrite = {
+    "proto": "icmp", "icmp_type": 3, "icmp_code": 3,
+    "src_ip": packet["dst_ip"], "dst_ip": packet["src_ip"],
+    "inner_src_ip": packet["src_ip"], "inner_dst_ip": packet["dst_ip"],
+    "inner_src_port": int(packet["src_port"]),
+    "inner_dst_port": int(packet["dst_port"]),
+  }
+  out = {k: v for k, v in packet.items()
+         if k not in ("src_port", "dst_port")}
+  return ServiceOutcome(packet={**out, **rewrite},
+                        action=XdpAction.REDIRECT, rewrite=rewrite,
+                        stats={"no_backend": 1})
+
+
 def translate_service(packet: dict[str, Any], decl, table_data,
                       slots: int, state: ServiceState) -> ServiceOutcome:
   """@tc_ingress: translate a packet to a frontend to a backend.
@@ -2876,7 +2894,9 @@ def translate_service(packet: dict[str, Any], decl, table_data,
   a packet to no frontend is left alone; a flow keeps the backend
   `fwd` remembers while that backend is still in the backend table;
   otherwise the backend is chosen from the selection table `fd` would
-  build (`service_lb`), and a frontend with no backends drops. The
+  build (`service_lb`), and a frontend with no backends refuses: ICMP
+  port unreachable back into the pod, or a drop on a `snat_remote`
+  zone (the uplink), which has no pod to hand it to. The
   reply's tuple is recorded in `rev`. A pod reaching itself is given
   the frontend as its source and handed back (REDIRECT).
   """
@@ -2910,8 +2930,10 @@ def translate_service(packet: dict[str, Any], decl, table_data,
     be = service_lb.select(service_lb.population(backends, slots),
                            src, dst, sport, dport, proto, affinity)
     if be is None:
-      return ServiceOutcome(packet=packet, action=XdpAction.DROP,
-                            stats={"no_backend": 1})
+      if decl.snat_remote:
+        return ServiceOutcome(packet=packet, action=XdpAction.DROP,
+                              stats={"no_backend": 1})
+      return _svc_reject(packet)
     state.fwd[flow] = (be.ip, be.port, number)
     stats["selected"] = 1
   hairpin = be.ip == src

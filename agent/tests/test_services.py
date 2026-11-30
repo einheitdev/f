@@ -268,3 +268,62 @@ def test_the_uplink_is_attached_to_its_zone_with_the_nodes_address(
   # with it.
   listed["endpoints"][0]["addrs"] = []
   assert rec.endpoint_moves(plan, {}, listed, lambda n: True)[0]
+
+def _internal(policy, slices):
+  spec = {**WEB["spec"], "ports": [
+    {"name": "http", "port": 80, "protocol": "TCP"}]}
+  if policy is not None:
+    spec["internalTrafficPolicy"] = policy
+  return cluster(svc={**WEB, "spec": spec}, slices=slices)
+
+def test_an_internal_local_clusterip_goes_to_this_nodes_backends_only():
+  both = [slice_doc("a", ["10.244.1.20"], node="n1"),
+          slice_doc("b", ["10.244.2.20"], node="n2")]
+  fronts, backs, _ = svcs.plan(_internal("Local", both), svcs.Numbers(),
+                               "n1")
+  got, n = _backends_of(fronts, backs, "10.96.0.10:80")
+  assert got == {f"{n}/10.244.1.20:8080"}
+  fronts, backs, _ = svcs.plan(_internal("Cluster", both), svcs.Numbers(),
+                               "n1")
+  got, n = _backends_of(fronts, backs, "10.96.0.10:80")
+  assert len(got) == 2
+
+def test_an_internal_local_clusterip_with_none_here_refuses():
+  # The frontend stays, with no backend: its connections are refused.
+  there = [slice_doc("b", ["10.244.2.20"], node="n2")]
+  fronts, backs, _ = svcs.plan(_internal("Local", there), svcs.Numbers(),
+                               "n1")
+  assert fronts == {"10.96.0.10:80/tcp=1"} and not backs
+
+def test_an_internal_local_clusterip_falls_back_to_local_terminating():
+  # A terminating endpoint here stands in, never a ready one elsewhere.
+  c = _internal("Local", [
+    slice_doc("a", ["10.244.1.20"], node="n1", ready=False,
+              terminating=True),
+    slice_doc("b", ["10.244.2.20"], node="n2")])
+  fronts, backs, _ = svcs.plan(c, svcs.Numbers(), "n1")
+  got, n = _backends_of(fronts, backs, "10.96.0.10:80")
+  assert got == {f"{n}/10.244.1.20:8080"}
+
+@pytest.mark.parametrize("label", ["service.kubernetes.io/service-proxy-name",
+                                   "service.kubernetes.io/headless"])
+def test_a_service_labelled_for_another_proxy_is_left_alone(label):
+  # As kube-proxy does: no frontend, so its ClusterIP is not translated.
+  doc = {"metadata": {**WEB["metadata"], "labels": {label: "x"}},
+         "spec": WEB["spec"]}
+  fronts, backs, _ = svcs.plan(cluster(svc=doc), svcs.Numbers())
+  assert not fronts and not backs
+  # Removing the label brings it back.
+  fronts, _, _ = svcs.plan(cluster(svc=WEB), svcs.Numbers())
+  assert len(fronts) == 2
+
+@pytest.mark.parametrize("label", ["service.kubernetes.io/service-proxy-name",
+                                   "service.kubernetes.io/headless"])
+def test_a_slice_labelled_for_another_proxy_adds_no_backend(label):
+  # kube-proxy filters EndpointSlices by the same labels as Services.
+  doc = slice_doc("web-1", ["10.244.1.20"])
+  doc["metadata"]["labels"][label] = "x"
+  c = cluster(slices=[doc, slice_doc("web-2", ["10.244.1.21"])])
+  fronts, backs, _ = svcs.plan(c, svcs.Numbers())
+  assert len(fronts) == 2
+  assert backs == {"1/10.244.1.21:8080", "2/10.244.1.21:5353"}

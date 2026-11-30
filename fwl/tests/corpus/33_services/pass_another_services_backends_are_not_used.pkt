@@ -29,7 +29,14 @@ test_packet:
   builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40000, dst_port=80, syn=true)
 
 expected:
-  bpf_action: drop
+  bpf_action: redirect
+  output_packet:
+    src_ip: "10.96.0.10"
+    dst_ip: "10.244.0.10"
+    inner_src_ip: "10.244.0.10"
+    inner_dst_ip: "10.96.0.10"
+    inner_src_port: 40000
+    inner_dst_port: 80
   service_stats: {no_backend: 1}
   service_flows:
     fwd: []
