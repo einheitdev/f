@@ -1,0 +1,19 @@
+name: "the cluster's IPv6 addresses are a set, not a table with values"
+source_fw: |
+  table cluster6 {
+    kind = cidr6
+    value = ident
+    max = 16
+    source = "/var/lib/f/tables/cluster6.txt"
+    writable = true
+  }
+  endpoints uplink { source_check = off masquerade6 = cluster6 }
+  @tc_egress(uplink)
+  allow
+
+test_packet:
+  builder: tcp6()
+
+expected:
+  compiles: false
+  compile_error_pattern: "a table with values"

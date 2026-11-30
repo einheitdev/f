@@ -1,0 +1,90 @@
+name: "an IPv6 NodePort flow to a backend on this node keeps the client's address: only a remote backend's flow is given the node's"
+source_fw: |
+  table cluster {
+    kind = cidr4
+    max = 256
+    source = "/var/lib/f/tables/cluster.txt"
+    writable = true
+  }
+  table cluster6 {
+    kind = cidr6
+    max = 256
+    source = "/var/lib/f/tables/cluster6.txt"
+    writable = true
+  }
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table services6 {
+    kind = service6
+    max = 64
+    backends = svc_backends6
+    source = "/var/lib/f/tables/services6.txt"
+    writable = true
+  }
+  table svc_backends6 {
+    kind = backend6
+    max = 256
+    source = "/var/lib/f/tables/svc_backends6.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services services6 = services6 }
+  endpoints uplink { services = services services6 = services6 source_check = off masquerade = cluster masquerade6 = cluster6 snat_remote = on }
+
+  @tc_ingress(uplink)
+  allow
+
+hook: tc_ingress
+ingress_zone: uplink
+endpoints:
+  - ifname: vpod
+    addrs: ["10.244.0.10", "fd00:10:244::10"]
+    mac: "02:00:00:00:01:02"
+    host_mac: "02:00:00:00:01:01"
+    ident: 256
+    zone: pods
+  - ifname: vpod2
+    addrs: ["10.244.0.11", "fd00:10:244::11"]
+    mac: "02:00:00:00:02:02"
+    host_mac: "02:00:00:00:02:01"
+    ident: 257
+    zone: pods
+  - ifname: eth0
+    addrs: ["172.18.0.3", "fc00:f853:ccd:e793::3"]
+    mac: "02:42:ac:12:00:03"
+    host_mac: "02:42:ac:12:00:fe"
+    ident: 1
+    zone: uplink
+table_data:
+  cluster: ["10.244.0.0/16", "10.96.0.0/12", "172.18.0.2/32", "172.18.0.3/32", "172.18.0.4/32"]
+  cluster6: ["fd00:10:244::/56", "fd00:10:96::/112", "fc00:f853:ccd:e793::2/128", "fc00:f853:ccd:e793::3/128", "fc00:f853:ccd:e793::4/128"]
+  services6: ["[fc00:f853:ccd:e793::3]:30090/tcp=11", "[fc00:f853:ccd:e793::3]:30053/udp=10", "[fc00:f853:ccd:e793::3]:30080/tcp=9"]
+  svc_backends6: ["11/[fd00:10:244:1::20]:8080", "10/[fd00:10:244:1::20]:5353", "9/[fd00:10:244::10]:8080"]
+state:
+  nat:
+    masq_ip6: "fc00:f853:ccd:e793::3"
+
+test_packet:
+  builder: tcp6(src_ip="2001:db8::5", dst_ip="fc00:f853:ccd:e793::3", src_port=51000, dst_port=30080, syn=true)
+
+expected:
+  bpf_action: allow
+  output_packet:
+    src_ip6: "2001:db8::5"
+    dst_ip6: "fd00:10:244::10"
+    src_port: 51000
+    dst_port: 8080
+  service_stats: {translated: 1, selected: 1}
+  masq_stats: {}
+  nat_mappings: []

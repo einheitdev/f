@@ -668,7 +668,8 @@ def _load_and_run_seq(
       prev_tun = tun
       nat_maps = {}
       if masq:
-        for name in (b"fwl_nat", b"conntrack"):
+        for name in (b"fwl_nat", b"conntrack", b"fwl_nat6",
+                     b"conntrack6"):
           dump = dump_map(libbpf, obj, name)
           if dump is not None:
             nat_maps[name.decode()] = dump

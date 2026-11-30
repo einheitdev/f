@@ -506,6 +506,7 @@ class _ToAst(Transformer):
     services = None
     services6 = None
     masquerade = None
+    masquerade6 = None
     tunnel = None
     sockets = None
     seen: set[str] = set()
@@ -525,6 +526,9 @@ class _ToAst(Transformer):
         continue
       if key == "masquerade":
         masquerade = ast.TableRef(name=value, span=span)
+        continue
+      if key == "masquerade6":
+        masquerade6 = ast.TableRef(name=value, span=span)
         continue
       if key == "tunnel":
         tunnel = ast.TableRef(name=value, span=span)
@@ -550,7 +554,8 @@ class _ToAst(Transformer):
           message=(
             f"endpoints '{name}': unknown attribute '{key}' (the "
             f"attributes are services, services6, masquerade, "
-            f"snat_remote, sockets, source_check and tunnel)"
+            f"masquerade6, snat_remote, sockets, source_check and "
+            f"tunnel)"
           ),
           span=span,
         ))
@@ -590,7 +595,8 @@ class _ToAst(Transformer):
       services6=services6,
       backends6=(ast.TableRef(name="", span=services6.span)
                  if services6 is not None else None),
-      masquerade=masquerade, snat_remote=switches["snat_remote"],
+      masquerade=masquerade, masquerade6=masquerade6,
+      snat_remote=switches["snat_remote"],
       sockets=sockets[0] if sockets else None,
       sockets_span=sockets[1] if sockets else None)
 

@@ -331,8 +331,14 @@ def _masq_named(c_source: str, deltas: dict[int, int]) -> dict:
 _PROTO_NAME = {n: p for p, n in pkt._CONNTRACK_PROTO_NUM.items()}
 
 
-def _nat_from_bytes(dump: dict[bytes, bytes]) -> dict:
-  """`fwl_nat` as the BPF oracle dumped it, in NatState's tuple form."""
+_PROTO6_NAME = {n: p for p, n in pkt._CONNTRACK6_PROTO_NUM.items()}
+
+
+def _nat_from_bytes(dump: dict[bytes, bytes],
+                    dump6: dict[bytes, bytes] | None = None) -> dict:
+  """`fwl_nat` (and `fwl_nat6`, when given) as the BPF oracle dumped
+  them, in NatState's tuple form: IPv4 addresses as ints, IPv6 ones as
+  `ipaddress.IPv6Address`."""
   kinds = {n: k for k, n in _NAT_TYPE_NUM.items()}
   out = {}
   for key, value in dump.items():
@@ -342,17 +348,29 @@ def _nat_from_bytes(dump: dict[bytes, bytes]) -> dict:
     new_port, kind = struct.unpack_from("<HB", value, 12)
     out[(_PROTO_NAME.get(proto, str(proto)), src, dst, sport, dport)] = (
       kinds.get(kind, str(kind)), new, new_port)
+  # struct fwl_nat6_key: two 16-byte addresses, the ports, the proto;
+  # struct fwl_nat6_value: the stamp, the 16-byte address, port, kind.
+  for key, value in (dump6 or {}).items():
+    src = ipaddress.IPv6Address(key[0:16])
+    dst = ipaddress.IPv6Address(key[16:32])
+    sport, dport, proto = struct.unpack_from("<HHB", key, 32)
+    new = ipaddress.IPv6Address(value[8:24])
+    new_port, kind = struct.unpack_from("<HB", value, 24)
+    out[(_PROTO6_NAME.get(proto, str(proto)), src, dst, sport, dport)] = (
+      kinds.get(kind, str(kind)), new, new_port)
   return out
 
 
 def _describe_nat(mappings: dict) -> str:
   """Reply mappings, sorted, as `proto src:sp > dst:dp -> kind new:np`."""
   def ip(v):
+    if isinstance(v, ipaddress.IPv6Address):
+      return f"[{v}]"
     return str(ipaddress.IPv4Address(v))
   return "[" + ", ".join(
     f"{k[0]} {ip(k[1])}:{k[3]} > {ip(k[2])}:{k[4]} -> "
     f"{v[0]} {ip(v[1])}:{v[2]}"
-    for k, v in sorted(mappings.items())) + "]"
+    for k, v in sorted(mappings.items(), key=lambda kv: str(kv))) + "]"
 
 
 def _check_masq(expected: dict, stats: dict | None, mappings: dict | None,
@@ -880,7 +898,8 @@ def _bpf_oracle(
   if masq is not None:
     masq_diff = _check_masq(
       case.expected, _masq_named(c_source, result.masq_deltas),
-      _nat_from_bytes(result.nat_maps.get("fwl_nat", {})), "bpf")
+      _nat_from_bytes(result.nat_maps.get("fwl_nat", {}),
+                      result.nat_maps.get("fwl_nat6")), "bpf")
     if masq_diff:
       return OracleResult("bpf", "fail", masq_diff)
 
@@ -1290,7 +1309,8 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
     if _masq_zone(program) is not None:
       masq_diff = _check_masq(
         step.expected, _masq_named(c_source, res.masq_deltas),
-        _nat_from_bytes(res.nat_maps.get("fwl_nat", {})), "bpf")
+        _nat_from_bytes(res.nat_maps.get("fwl_nat", {}),
+                        res.nat_maps.get("fwl_nat6")), "bpf")
       if masq_diff:
         return OracleResult(
           "bpf", "fail", f"step {i} ({step.name}): {masq_diff}")
@@ -1529,12 +1549,14 @@ def _build_nat_state(case: pkt.PktCase):
 
   Returns None when the case declares no NAT state (so the interpreter
   runs unchanged)."""
-  if case.nat_masq_ip is None and not case.nat_mappings:
+  if (case.nat_masq_ip is None and case.nat_masq_ip6 is None
+      and not case.nat_mappings):
     return None  # no state.nat block: interpreter runs without NAT seed
   reply = {}
   for proto, src, dst, sport, dport, new, new_port, kind in case.nat_mappings:
     reply[(proto, src, dst, sport, dport)] = (kind, new, new_port)
-  return interpreter.NatState(masq_ip=case.nat_masq_ip, mappings=reply)
+  return interpreter.NatState(masq_ip=case.nat_masq_ip, mappings=reply,
+                              masq_ip6=case.nat_masq_ip6)
 
 
 def _build_nat_map_init(case: pkt.PktCase) -> dict[str, dict[bytes, bytes]]:
@@ -1546,10 +1568,27 @@ def _build_nat_map_init(case: pkt.PktCase) -> dict[str, dict[bytes, bytes]]:
     out["fwl_nat_cfg"] = {
       struct.pack("<I", 0): struct.pack(">I", case.nat_masq_ip)
     }
-  if case.nat_mappings:
+  if case.nat_masq_ip6 is not None:
+    out["fwl_nat6_cfg"] = {struct.pack("<I", 0): case.nat_masq_ip6.packed}
+  v6 = [m for m in case.nat_mappings
+        if isinstance(m[1], ipaddress.IPv6Address)]
+  if v6:
+    # struct fwl_nat6_key (40 bytes) / fwl_nat6_value (32), stamped now
+    # as an IPv4 seed is.
+    entries6: dict[bytes, bytes] = {}
+    for proto, src, dst, sport, dport, new, new_port, kind in v6:
+      key = (src.packed + dst.packed + struct.pack("<HHB", sport, dport,
+             pkt._CONNTRACK6_PROTO_NUM[proto]) + b"\x00" * 3)
+      value = (struct.pack("<Q", time.monotonic_ns()) + new.packed
+               + struct.pack("<HB", new_port, _NAT_TYPE_NUM[kind])
+               + b"\x00" * 5)
+      entries6[key] = value
+    out["fwl_nat6"] = entries6
+  v4 = [m for m in case.nat_mappings
+        if not isinstance(m[1], ipaddress.IPv6Address)]
+  if v4:
     entries: dict[bytes, bytes] = {}
-    for proto, src, dst, sport, dport, new, new_port, kind in \
-        case.nat_mappings:
+    for proto, src, dst, sport, dport, new, new_port, kind in v4:
       proto_num = pkt._CONNTRACK_PROTO_NUM[proto]
       key = (struct.pack(">I", src) + struct.pack(">I", dst)
              + struct.pack("<H", sport) + struct.pack("<H", dport)

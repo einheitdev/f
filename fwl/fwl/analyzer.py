@@ -1053,6 +1053,7 @@ def _bind_tunnel(program: ast.Program, decls: dict, aliases: dict,
     for what, on in (("services", e.services is not None),
                      ("services6", e.services6 is not None),
                      ("masquerade", e.masquerade is not None),
+                     ("masquerade6", e.masquerade6 is not None),
                      ("snat_remote", e.snat_remote)):
       if on:
         raise FwlException(FwlError(
@@ -1141,34 +1142,43 @@ def _bind_masquerade(program: ast.Program, decls: dict, aliases: dict,
         ),
         span=e.span,
       ))
-    if e.masquerade is not None:
-      target = aliases.get(e.masquerade.name, e.masquerade.name)
-      decl = decls.get(target)
-      if decl is None:
-        raise FwlException(FwlError(
-          category="semantic",
-          message=(
-            f"endpoints '{e.name}' names masquerade = "
-            f"{e.masquerade.name}, which is not a declared table"
-          ),
-          span=e.masquerade.span,
-        ))
-      if decl.kind != "cidr4" or decl.value or decl.ttl_s is not None:
-        what = (f"kind = {decl.kind}" if decl.kind != "cidr4"
-                else "a table with values" if decl.value
-                else "a table rules write")
-        raise FwlException(FwlError(
-          category="semantic",
-          message=(
-            f"endpoints '{e.name}' names masquerade = "
-            f"{e.masquerade.name}, {what}; the addresses inside the "
-            f"cluster, which are never masqueraded, are a cidr4 set "
-            f"(kind = cidr4, no value)"
-          ),
-          span=e.masquerade.span,
-        ))
+    for attr, ref, kind in (("masquerade", e.masquerade, "cidr4"),
+                            ("masquerade6", e.masquerade6, "cidr6")):
+      if ref is not None:
+        _check_cluster_set(e, attr, ref, kind, decls, aliases)
     if e.translates_addresses:
       _imply_both_hooks(program, e, have)
+
+
+def _check_cluster_set(e: ast.EndpointsDecl, attr: str, ref: ast.TableRef,
+                       kind: str, decls: dict, aliases: dict) -> None:
+  """`masquerade` / `masquerade6` names a set of `kind` (cidr4 / cidr6)
+  with no value that no rule writes: the addresses inside the cluster,
+  which are never masqueraded."""
+  target = aliases.get(ref.name, ref.name)
+  decl = decls.get(target)
+  if decl is None:
+    raise FwlException(FwlError(
+      category="semantic",
+      message=(
+        f"endpoints '{e.name}' names {attr} = {ref.name}, which is not "
+        f"a declared table"
+      ),
+      span=ref.span,
+    ))
+  if decl.kind != kind or decl.value or decl.ttl_s is not None:
+    what = (f"kind = {decl.kind}" if decl.kind != kind
+            else "a table with values" if decl.value
+            else "a table rules write")
+    raise FwlException(FwlError(
+      category="semantic",
+      message=(
+        f"endpoints '{e.name}' names {attr} = {ref.name}, {what}; the "
+        f"addresses inside the cluster, which are never masqueraded, "
+        f"are a {kind} set (kind = {kind}, no value)"
+      ),
+      span=ref.span,
+    ))
 
 
 def nat_zone(program, zp: ast.ZoneProgram) -> ast.EndpointsDecl | None:
@@ -2769,6 +2779,8 @@ def table_refs(program: ast.Program):
     # Masquerade: the zone reads the cluster's addresses itself.
     if e.masquerade is not None:
       yield e.masquerade
+    if e.masquerade6 is not None:
+      yield e.masquerade6
     # Encapsulation: the zone reads the node map itself.
     if e.tunnel is not None:
       yield e.tunnel
@@ -2904,7 +2916,7 @@ def _resolve_tables(program: ast.Program) -> None:
         read.add(operand.resolved)
   for e in program.endpoints:
     for ref in (e.services, e.backends, e.services6, e.backends6,
-                e.masquerade, e.tunnel):
+                e.masquerade, e.masquerade6, e.tunnel):
       if ref is not None and ref.resolved:
         read.add(ref.resolved)
 

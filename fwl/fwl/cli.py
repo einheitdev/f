@@ -416,13 +416,20 @@ def _manifest_endpoints(program: ast.Program,
   # address slot of each of its objects, which fd writes from the
   # address of the endpoint attached to the zone.
   nat: dict[str, list[str]] = {}
+  # The same for the zones that translate IPv6 too: the
+  # `fwl_nat6_cfg_<object>` slots fd writes the zone's IPv6 address into.
+  nat6: dict[str, list[str]] = {}
   for zp in program.programs:
     if not zp.hook.is_tc:
       continue
     stem = emitter.object_stem(zp)
-    if analyzer.nat_zone(program, zp) is not None:
+    nz = analyzer.nat_zone(program, zp)
+    if nz is not None:
       nat.setdefault(zp.zone_name, []).append(
         emitter.MapNames(zp.unit_name).nat_cfg())
+      if nz.translates6:
+        nat6.setdefault(zp.zone_name, []).append(
+          emitter.MapNames(zp.unit_name).nat6_cfg())
     reads = reads or any(True for _ in analyzer.endpoint_reads(zp))
     targets = analyzer.endpoint_deliveries(zp)
     delivers = delivers or bool(targets)
@@ -441,7 +448,7 @@ def _manifest_endpoints(program: ast.Program,
       # The analyzer gave the zone this block; the policy has none.
       "implied": zp.implied,
     })
-  return {
+  out = {
     "zones": [e.name for e in program.endpoints],
     "programs": progs,
     "map": emitter.ENDPOINT_MAP if reads else None,
@@ -462,6 +469,11 @@ def _manifest_endpoints(program: ast.Program,
     # address into: the IPv4 address of the endpoint attached to it.
     "nat": {z: sorted(n) for z, n in nat.items()},
   }
+  # Only where a zone translates IPv6, so an IPv4-only manifest is the
+  # one it always was: zone -> the slots of its IPv6 address.
+  if nat6:
+    out["nat6"] = {z: sorted(n) for z, n in nat6.items()}
+  return out
 
 
 def _manifest_sockets(program: ast.Program, files: dict[str, str],
