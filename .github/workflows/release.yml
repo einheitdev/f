@@ -49,6 +49,9 @@ jobs:
         with:
           files: dist/*
           fail_on_unmatched_files: true
+          # The notes a stranger reads on the release page. 0.5.0 shipped
+          # with an empty one.
+          body_path: docs/RELEASE_${{ github.ref_name }}.md
           draft: false
           prerelease: false
 

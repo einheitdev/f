@@ -26,7 +26,7 @@ Requirements: Linux 6.6 or later on the nodes (tcx; clsact is the fallback), a c
 $ ci/build.py image --cli-dir ../cli --ui-dir ../ui      # f:<tag>, f-compiler:<tag>
 $ kind create cluster --config kind.yaml                 # networking.disableDefaultCNI: true
 $ kind load docker-image f:<tag> f-compiler:<tag>
-$ sed 's#ghcr.io/einheitdev/f:edge#f:<tag>#; s#ghcr.io/einheitdev/f-compiler:edge#f-compiler:<tag>#' \
+$ sed -E 's#ghcr.io/einheitdev/f:[^ ]+#f:<tag>#; s#ghcr.io/einheitdev/f-compiler:[^ ]+#f-compiler:<tag>#' \
     deploy/k8s/f-cni.yaml | kubectl apply -f -
 $ kubectl get nodes                                      # Ready within a minute
 ```

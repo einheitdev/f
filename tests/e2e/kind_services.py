@@ -32,6 +32,7 @@ import argparse
 import collections
 import json
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -314,9 +315,11 @@ def main():
     api = next(a["address"] for a in cp["status"]["addresses"]
                if a["type"] == "InternalIP")
     manifest = (REPO / "deploy" / "k8s" / "f-cni.yaml").read_text()
-    manifest = manifest.replace("ghcr.io/einheitdev/f:edge", args.image)
-    manifest = manifest.replace("ghcr.io/einheitdev/f-compiler:edge",
-                                args.compiler_image)
+    # Any tag: the manifest names the released images, and the test runs
+    # the ones it built.
+    manifest = re.sub(r"ghcr\.io/einheitdev/f:\S+", args.image, manifest)
+    manifest = re.sub(r"ghcr\.io/einheitdev/f-compiler:\S+",
+                      args.compiler_image, manifest)
     anchor = "  name: f-cni-config\n  namespace: kube-system\ndata:\n"
     assert anchor in manifest
     manifest = manifest.replace(anchor, anchor + (
