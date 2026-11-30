@@ -2,7 +2,7 @@
 
 `f` can be a cluster's CNI: it gives pods their network and enforces NetworkPolicy, with the same compiled-and-verified datapath it runs on an appliance. This is RELEASE_GAP_MAP.md IV-A2, built on the runtime tables (IV-A1), the tc target attached per pod (IV-A4) and forwarding to endpoints (IV-A3).
 
-**Status: v0, verified on a two-node kind cluster, with and without kube-proxy, natively routed and through a VXLAN tunnel** (see [Verified](#verified)). Nodes on one L2 (`routing: native`) or anywhere their addresses reach each other over UDP 8472 (`routing: tunnel`), IPv4, Services translated by f itself (ClusterIP, NodePort with either `externalTrafficPolicy`) for pods at their veths and for the node's own processes and hostNetwork pods at their sockets, pods' traffic out of the cluster masqueraded, pod identities numbered cluster-wide. Read [Not done yet](#not-done-yet) before putting it anywhere that matters.
+**Status: v0, verified on a two-node kind cluster, with and without kube-proxy, natively routed and through a VXLAN tunnel** (see [Verified](#verified)). Nodes on one L2 (`routing: native`) or anywhere their addresses reach each other over UDP 8472 (`routing: tunnel`), IPv4, and IPv6 for pods on a dual-stack cluster natively routed ([IPv6](#ipv6-dual-stack): addresses, routing and NetworkPolicy; not Services or masquerade), Services translated by f itself (ClusterIP, NodePort with either `externalTrafficPolicy`) for pods at their veths and for the node's own processes and hostNetwork pods at their sockets, pods' traffic out of the cluster masqueraded, pod identities numbered cluster-wide. Read [Not done yet](#not-done-yet) before putting it anywhere that matters.
 
 ## What runs where
 
@@ -79,6 +79,26 @@ Switching modes is a ConfigMap change and a rollout of the DaemonSet: the routes
 
 The node side of the veth is `f` and 12 hex digits of SHA-256(container ID / interface), so DEL finds it from the environment alone, and so an operator can tell f's veths from anyone else's.
 
+### IPv6 (dual stack)
+
+On a dual-stack cluster -- kind's `ipFamily: dual`, kubeadm with a pod and a service subnet of each family -- every node has an IPv6 podCIDR beside its IPv4 one (`Node.spec.podCIDRs`). With `routing: native`, f gives every pod an IPv6 address too and polices it as it polices IPv4. Nothing is configured: the agent sees the IPv6 podCIDRs.
+
+- **Addressing.** The agent's conflist carries the node's IPv6 podCIDR as a second host-local range set, so f-cni allocates one address of each family per pod (`last_reserved_ip.1` beside `.0` in the same directory). The pod gets its IPv6 address as a `/128` (no duplicate-address detection: IPAM made it unique), the gateway `fe80::1` as a link route, the default via it, and a **permanent** neighbour entry mapping `fe80::1` to the MAC of the node's side of the veth -- the IPv4 arrangement, with a link-local gateway that exists nowhere. The node reaches the pod through a `/128` route on the veth **and a permanent neighbour entry for the pod's address**, so neither side ever sends neighbour discovery across the veth and nothing a pod's policy isolates can stand between the node and its pod. The ADD result, the record the agent relabels from and `endpoint attach` carry both addresses; the source check admits each.
+- **Routing.** Each other node's IPv6 podCIDR is routed via that node's IPv6 InternalIP, with the agent's protocol number (249), as IPv4 is; the uninstall removes both families' routes. The node must forward IPv6 (`net.ipv6.conf.all.forwarding=1`, which kubeadm already requires of a dual-stack node and kind sets). The agent checks it at each pass; it raises it where it can and otherwise logs an error once -- its own container's `/proc/sys` is read-only.
+- **Identities and policy.** A pod's IPv6 address carries its identity, in `ipcache6`; the nodes' IPv6 addresses are host / remote-node; an IPv6 ipBlock gets prefix identities in `cidrcache6` as an IPv4 one does in `cidrcache`. Every address check of [the generated policy](#the-generated-policy) is written for both families, so a NetworkPolicy allows exactly the same pairs over IPv6 as over IPv4, and an ipBlock only its own family's. A cluster with no IPv6 podCIDR gets the IPv4 text, byte for byte, it always did.
+- **Conntrack.** Both pod hooks parse IPv6, which is what makes fwl track IPv6 flows (`conntrack6`): replies, retransmissions and ICMPv6 errors about a flow are judged as for IPv4. `fd` ages both maps with one rule.
+
+**What IPv6 does not do yet**, and how it fails:
+
+| | what happens | phase |
+|---|---|---|
+| an IPv6 ClusterIP or NodePort | f does not translate it. With kube-proxy installed, kube-proxy does, in the node's stack, after the client's veth: the client's egress policy is judged on the ClusterIP -- an address outside the cluster, so an egress-isolated client is refused unless an ipBlock admits it (fails closed) -- and the backend's ingress on the client. Without kube-proxy nothing answers it: the connection times out. Socket-level Services are IPv4 only, so a node's own IPv6 sockets are not translated either. | 2 |
+| a pod's IPv6 to outside the cluster | not masqueraded: it leaves with the pod's own address, after the pod's egress policy judged it. Answered where the network routes the nodes' IPv6 podCIDRs to them, otherwise it times out. | 2 |
+| `routing: tunnel` | carries IPv4 only. On a dual-stack cluster in tunnel mode pods get IPv4 only, the agent logs it once, and an IPv6 ipBlock matches nothing. | 3 |
+| an IPv6-only cluster | not supported: f-cni needs an IPv4 range. | -- |
+
+`ipv6: "0"` in `f-cni-config` (`f-agent --no-ipv6`) gives pods IPv4 only on a dual-stack cluster.
+
 ### ADD and DEL
 
 ADD, in order: an address (host-local's algorithm and its on-disk form under `/var/lib/cni/networks/<network>`, so `ls` reads the same as with the reference plugin), the veth with the pod side created directly inside the pod's namespace, the pod side's addressing, the node's route, then `endpoint attach` in `fd` with the pod's address and MAC under the provisional identity `init` (3), then a record in `/run/f/cni/<veth>.json` naming the pod. Each step that fails undoes the ones before it, so a failed ADD leaves no veth, no address and no endpoint. `fd` not answering is error 11, "try again later", and the kubelet retries.
@@ -129,6 +149,8 @@ The agent turns every NetworkPolicy in the cluster into **one** fwl policy (`/va
 |---|---|---|
 | `ipcache` | `cidr4`, `value = ident` | every pod's `/32` and its identity; the nodes' addresses as host / remote-node |
 | `cidrcache` | `cidr4`, `value = ident` | one identity per prefix any ipBlock names (declared only when one does) |
+| `ipcache6` | `cidr6`, `value = ident` | dual stack only: every pod's IPv6 `/128` under the identity of its IPv4 address; the nodes' IPv6 addresses as host / remote-node |
+| `cidrcache6` | `cidr6`, `value = ident` | dual stack only: one identity per prefix any IPv6 ipBlock names (declared only when one does) |
 | `services` | `service` | one frontend per ClusterIP and port: `<ip>:<port>/<proto>=<number>[+affinity]` |
 | `svc_backends` | `backend` | `<number>/<address>:<port>` per ready endpoint |
 | `cluster` | `cidr4` | every node's podCIDR and InternalIP, and `cluster-cidrs`: never masqueraded (declared only with masquerade on) |
@@ -157,11 +179,13 @@ allow                                  # a Service reply: translated back
 
 With `routing: tunnel` the receiver's ingress rules read a pod peer as `ident(pkt.src_ip, ipcache, tunnel) in s_peer` -- the identity the tunnel carried, for a sender on another node -- and the tunnel zone of [Routing between nodes](#routing-between-nodes) is added. The sender's hook still reads destinations by address: a remote pod's identity is in the ipcache because every node watches every pod.
 
+On a dual-stack cluster every check that reads an address is written once per family -- `ident(pkt.src_ip6, ipcache6)` beside `ident(pkt.src_ip, ipcache)`, a second sender-side ingress rule guarded by `ident(pkt.dst_ip6, ipcache6) in iso_in`, and `allow if ident(pkt.src_ip6, ipcache6) == 1` for the node -- while the checks that read no address (`pkt.endpoint`, the ports, an "any" peer) are shared; an ipBlock is written only for its own family. Both hooks then parse IPv6, so conntrack tracks IPv6 flows too (`conntrack6`, docs/FWL_V04_SPEC.md § Conntrack): a reply is admitted on IPv6 exactly as on IPv4.
+
 One rule of a policy is `(pkt.endpoint in s_subject and ident(pkt.src_ip, ipcache) in s_peer and pkt.proto == tcp and pkt.dst_port == 80)`, read from whichever side of the connection the hook is on. Nothing is attached to the node's own interfaces: what arrives there is the stack's until it is delivered to a pod's veth, where the pod's `@tc_egress` program judges it.
 
 ### Source addresses
 
-A pod may send only from the address f-cni gave it. The zone's source check -- on by default for every endpoints zone, `docs/FWL_V04_SPEC.md` "Source addresses" -- runs in the pod's `@tc_ingress` program before any rule and drops, and counts in `fwl_ep_guard`, a frame whose source is not the address `fd` recorded for **that veth** at `endpoint attach ... ip`. ARP must claim the pod's own address (or be a probe from 0.0.0.0); IPv6 link-local and `::` sources are let through to the node only (neighbour discovery, router solicitation, duplicate-address detection); VLAN tags and other EtherTypes are dropped. A pod has no DHCP: f-cni assigns its address.
+A pod may send only from the addresses f-cni gave it, one per family. The zone's source check -- on by default for every endpoints zone, `docs/FWL_V04_SPEC.md` "Source addresses" -- runs in the pod's `@tc_ingress` program before any rule and drops, and counts in `fwl_ep_guard`, a frame whose source is not the address `fd` recorded for **that veth** at `endpoint attach ... ip`. ARP must claim the pod's own address (or be a probe from 0.0.0.0); IPv6 link-local and `::` sources are let through to the node only (neighbour discovery, router solicitation, duplicate-address detection); VLAN tags and other EtherTypes are dropped. A pod has no DHCP: f-cni assigns its address.
 
 This is what the rest of the policy stands on:
 
@@ -195,7 +219,7 @@ f translates every pod's Service traffic at its veth and the node's own at its s
 
 - **The API server.** `f-agent` runs on the host network and reaches the API through the `kubernetes` Service's ClusterIP like any process of the node -- so it follows the API server through its EndpointSlice, wherever it moves, rather than one configured address. A **new** node's `fd` has no frontend yet, and the frontends are written from the API: set `api-host` (an IP -- the agent's DNS is the cluster's, itself a Service) and `api-port` in the `f-cni-config` ConfigMap (`F_API_HOST` / `F_API_PORT`). Before its first list, an agent whose `fd` holds no `kubernetes` frontend writes `api-host:api-port` as that frontend's one backend, under the number the frontend will keep; the first sync replaces it with the EndpointSlice's. `fd`'s tables are files kept across restarts, so a node that has run once never needs the seed again: `tests/e2e/kind_socklb.py` points `api-host` at an address where nothing answers, restarts every agent, and each lists through the ClusterIP. `api-host` is also tried when the ClusterIP does not answer. Without socket-level Services (`socket-lb: "0"`) it is the agent's only address, as before.
 - **NodePorts:** `nodeports: "1"` in the same ConfigMap. The uplink zone (below) gets `services = services` and `snat_remote = on`, and the agent writes `<node address>:<nodePort>` frontends. `externalTrafficPolicy: Local`: this node's backends only, the backend sees the client's own address, and a node with none refuses the port. `Cluster` (the default): every backend. One on this node still sees the client; one on another node is reached with **this node's address** as the source, so its reply comes back here to be given the frontend: the uplink's `@tc_ingress` translates the destination, then (after its rules) the source, and sends the packet on by a FIB lookup; the reply is translated back and sent back out the same way (docs/FWL_V04_SPEC.md § Masquerade). The node's own processes reach a NodePort on the node's own address too, through the socket programs. Both nodes' kubelets, the API server, every pod: nothing else changes.
-- **Not served without kube-proxy:** a NodePort on `127.0.0.1` (kube-proxy's `route_localnet`); LoadBalancer and externalIPs; IPv6 and SCTP Services; ICMP errors about a translated flow.
+- **Not served without kube-proxy:** a NodePort on `127.0.0.1` (kube-proxy's `route_localnet`); LoadBalancer and externalIPs; IPv6 and SCTP Services; ICMP errors about a translated flow. An IPv6 ClusterIP is routed by the node like any address and answered by nothing: a connection to it times out.
 
 ### Leaving the cluster: masquerade
 
@@ -216,7 +240,7 @@ endpoints uplink { source_check = off masquerade = cluster }
 - **Mappings** are the XDP NAT's: `fwl_nat`, kept across reloads and restarts, swept by `fd`'s collector once the flow's conntrack entry is gone (`fctl status`, `nat`).
 - **Turning it off:** `masquerade: "0"` in `f-cni-config`, for a network that routes the pod CIDRs to the nodes: the pod's address then reaches the outside as it is.
 
-Not translated (docs/FWL_V04_SPEC.md § Masquerade, "Not translated"): IPv6, IP fragments, ICMP errors about a masqueraded flow (a path-MTU error stops at the node), two pods pinging one address at the same moment (the second is refused).
+Not translated (docs/FWL_V04_SPEC.md § Masquerade, "Not translated"): IPv6 (a pod's IPv6 packet to an address outside the cluster leaves with the pod's own address: it is answered where the network routes the nodes' IPv6 podCIDRs back to them, and otherwise times out), IP fragments, ICMP errors about a masqueraded flow (a path-MTU error stops at the node), two pods pinging one address at the same moment (the second is refused).
 
 ### ipBlock
 
@@ -248,7 +272,7 @@ Pod churn is one `table batch` of everything added -- selectors, then the isolat
 ### What is not enforced
 
 - **SCTP.** fwl has no SCTP match. A port with protocol SCTP allows nothing, and the agent logs a warning naming the policy.
-- **IPv6.** Pods get IPv4 only; an IPv6 ipBlock matches nothing, with a warning.
+- **IPv6 where the pods have none.** On a cluster with no IPv6 podCIDR, with `routing: tunnel` or with `ipv6: "0"`, pods get IPv4 only and an IPv6 ipBlock matches nothing, with a warning. On a dual-stack cluster an IPv6 ipBlock is enforced like an IPv4 one ([IPv6](#ipv6-dual-stack)).
 - **Traffic from the node to its own pods** is always allowed, as most CNIs do and as kubelet probes need. The oracle and its truth tables encode this.
 
 ## IV-A6: the translation oracle
@@ -285,6 +309,8 @@ IV-A3's `redirect to pods` -- delivering pod -> pod in the datapath, past the no
 - **The node's own sockets, as root:** `tests/system/test_socklb.py` -- the real `fd` in a node namespace, pods on veths, a second node behind the uplink, and the socket programs on a cgroup the test makes for the run and removes. A node process in that cgroup reaches a ClusterIP over TCP from all three backends, each seeing the node's address while `getpeername()` says the ClusterIP; UDP is answered from the ClusterIP, unconnected and connected; a hostNetwork pod's process in a child cgroup is translated too; the per-packet translation counted none of it (37 connects and a datagram through the socket programs); a pod's process in the same cgroup is translated at its veth, not the socket; a node process outside the cgroup is not translated; an isolated backend admits the node as host, refuses it once the node's address reads remote-node, and admits it again with remote-node selected; a backend on the other node sees the node's uplink address; no backend refuses at once (EPERM); a scale-down and a reload keep a held connection, the reload and a SIGKILL + restart replacing the programs in place with one per hook, and the node keeping its ClusterIPs while `fd` is dead; a clean stop takes them off. 14/14 under tcx and clsact.
 - **The node's own sockets in a real cluster:** `tests/e2e/kind_socklb.py`, kind with `kubeProxyMode: none`, two nodes, NodePorts on. Every node's `fd` has its four programs on the node's root cgroup; each agent seeded the `kubernetes` frontend from `api-host` and lists through `10.96.0.1:443`; `curl` on each kind node reaches a ClusterIP answered by all four replicas on both nodes, each seeing the node's own address, and a NodePort on the node's own address; a hostNetwork pod reaches the ClusterIP and resolves the Service by name through CoreDNS's ClusterIP; the kubelet's HTTP readiness probe aimed at a ClusterIP passes and one at a ClusterIP with no endpoint does not; with a frontend-only NetworkPolicy each node reaches the backend pinned to it and not the other node's, and with one node's `/32` added as an ipBlock that node reaches both; with `api-host` pointing where nothing answers, every restarted agent lists through the ClusterIP and a Service made afterwards is translated from the node. 7/7 with `routing: native` and 7/7 with `routing: tunnel` on 2026-11-30. Rerun against the same images, with the node's sockets translated by default: `kind_services.py` 8/8 (no kube-proxy), `kind_cni.py` 9/9 (kube-proxy installed; 479 allowed probes through every `fd` restart, none failed).
 
+- **Dual stack in a real cluster:** `tests/e2e/kind_dualstack.py`, kind with `ipFamily: dual` (pod subnets `10.244.0.0/16,fd00:10:244::/56`), two nodes, `routing: native`, kube-proxy installed. kind_cni.py's IPv4 checks 1-8 on the dual-stack cluster, unchanged (392 allowed probes through every `fd` restart, none failed); every pod and CoreDNS with an address of each family from its node's podCIDRs, both held by `fd`; pod -> pod over IPv6 on one node and across (12/12, 6 cross-node); a NetworkPolicy admitting the same 6 of 12 pairs over IPv6 as over IPv4, and still after every agent restarted, with no compile; an IPv6 ipBlock with an except admitting every client over IPv6 but the excepted `/128`, and none over IPv4; a pod sending from another pod's IPv6 address dropped at its own veth and counted (`spoofed.src6`) while its own address connects; an IPv6 ClusterIP answered through kube-proxy for an unisolated client and refused to one whose egress policy names only DNS; the uninstall leaving no conflist, plugin or route of either family. 16/16 on 2026-11-30. `agent/tests/test_dualstack.py` runs every truth table of the oracle's corpus over IPv6 as well. The upstream NetworkPolicy suite on a dual-stack cluster (`kind_conformance.py --dual-stack`): 46 passed, 0 failed ([conformance.md](conformance.md)). The IPv4-only cluster, against the same images: `kind_cni.py` 9/9 (487 allowed probes through every `fd` restart, none failed).
+
 ## Operating
 
 ```
@@ -318,10 +344,10 @@ After the removal:
 
 Against "replace Cilium in a basic cluster":
 
-- **Services, the rest**: LoadBalancer and externalIPs (and their health-check node ports); IPv6 Services; ICMP errors about a translated flow; the affinity timeout.
-- **Encapsulation, the rest**: IPv6 inside or outside the tunnel; GENEVE (for anything wider than 24 bits); encapsulating straight from the pod's veth instead of through the node's forward path; encryption (the underlay must not let a host spoof a node's address, as with Cilium's unencrypted VXLAN); a CRD for identities past what one ConfigMap holds.
-- **Masquerade, the rest**: IPv6, IP fragments, ICMP errors about a masqueraded flow (path MTU), ping's identifier (two pods pinging one address at once).
-- **IPv6 / dual stack**, SCTP.
+- **Services, the rest**: LoadBalancer and externalIPs (and their health-check node ports); IPv6 Services (phase 2 of IPv6); ICMP errors about a translated flow; the affinity timeout.
+- **Encapsulation, the rest**: IPv6 inside or outside the tunnel (phase 3 of IPv6; dual stack is native routing only until then); GENEVE (for anything wider than 24 bits); encapsulating straight from the pod's veth instead of through the node's forward path; encryption (the underlay must not let a host spoof a node's address, as with Cilium's unencrypted VXLAN); a CRD for identities past what one ConfigMap holds.
+- **Masquerade, the rest**: IPv6 (phase 2 of IPv6), IP fragments, ICMP errors about a masqueraded flow (path MTU), ping's identifier (two pods pinging one address at once).
+- **IPv6, the rest**: Services, masquerade and the tunnel (above); an IPv6-only cluster (f-cni needs an IPv4 range on every node); SCTP.
 - **Per-endpoint source exceptions**: the source check is per zone (`source_check = off`), not per pod; a pod that routes for others needs its own zone.
 - **Scale**: rules are walked first-match per packet; the (selector, proto, port) lowering into a lookup map is designed (`docs/FWL_V04_SPEC.md`) and not built. tcx attach costs 50-70 ms per pod.
 - **Observability**: per-flow verdicts, Hubble-grade export, a per-pod spoof tally (`fwl_ep_guard` is per node).
