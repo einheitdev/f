@@ -295,10 +295,21 @@ class Fd:
     return json.loads(reply), us
 
   def attach(self, pod_or_dev, ident=None):
-    """`attach endpoint`; a pod name or a bare interface."""
+    """`attach endpoint`; a pod name or a bare interface.
+
+    A pod is attached with its address and MAC, as f-cni attaches one:
+    the zone's @tc_ingress program checks that a pod sends from the
+    address fd recorded for its veth, and drops everything from one
+    recorded with none.
+    """
     dev = PODS[pod_or_dev][1] if pod_or_dev in PODS else pod_or_dev
     ident = ident if ident is not None else PODS[pod_or_dev][3]
-    return self.ask("attach", {"ifname": dev, "ident": ident})
+    body = {"ifname": dev, "ident": ident}
+    if pod_or_dev in PODS:
+      ns, _dev, addr, _ident = PODS[pod_or_dev]
+      body["addrs"] = [addr]
+      body["mac"] = mac(ns, "eth0")
+    return self.ask("attach", body)
 
   def detach(self, pod):
     """`detach endpoint`."""
