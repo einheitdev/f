@@ -1095,6 +1095,15 @@ auto DecidePinFate(std::string_view name,
   if (same) {
     return PinVerdict::kAdopt;
   }
+  // A Services selection map (`fwl_svclb_<id>`) holds nothing of its
+  // own: fd derives it from the backend table at every load, before any
+  // program attaches, so a reshaped one is discarded on a reload too.
+  // Its name is the frontend table's id, which shifts when a table is
+  // added before it (a policy's first ipBlock of each family on a
+  // dual-stack cluster moves the ids by two), and an IPv4 table's id
+  // then names the pin an IPv6 table's selection left, of another
+  // size. Deferring would refuse every policy from then on.
+  if (name.starts_with("fwl_svclb_")) return PinVerdict::kDiscard;
   // The definition moved — a compiler upgrade that changed a struct or
   // a capacity, or something else pinned at this name. libbpf will
   // refuse to reuse it, so the state is unreachable either way; all

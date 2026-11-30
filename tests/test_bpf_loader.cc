@@ -939,6 +939,22 @@ TEST(DecidePinFateTest, AdoptionStillRequiresTheDefinitionToMatch) {
             PinVerdict::kAdopt);
 }
 
+TEST(DecidePinFateTest, AReshapedSelectionMapIsDiscardedOnAReload) {
+  // fwl_svclb_<id> is derived by fd at every load, so a pin of another
+  // shape (an IPv6 table's selection, its id now an IPv4 table's) goes,
+  // where a flow-keyed map's defers; one that still fits is adopted.
+  const std::vector<std::string> persistent = {"fwl_svclb_4"};
+  auto have = SomeShape();
+  auto want = have;
+  want.value_size = 8176;
+  for (auto policy : {PinPolicy::kColdBoot, PinPolicy::kReload}) {
+    EXPECT_EQ(DecidePinFate("fwl_svclb_4", persistent, &want, have, policy),
+              PinVerdict::kDiscard);
+    EXPECT_EQ(DecidePinFate("fwl_svclb_4", persistent, &have, have, policy),
+              PinVerdict::kAdopt);
+  }
+}
+
 TEST(DecidePinFateTest, ColdBootDiscardsWhatItCannotReuse) {
   // No running policy to fall back on: deferring to the loader means
   // fd exits, systemd restarts it, and it fails the same way forever
