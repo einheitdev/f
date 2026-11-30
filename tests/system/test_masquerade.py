@@ -32,6 +32,29 @@ either node runs iptables.
   10. a reload and an fd SIGKILL + restart keep a masqueraded
      connection and keep masquerading.
 
+The same over IPv6, every pod and node dual-stack (a pod's /128 beside
+its /32, the link-local gateway `fe80::1` as a permanent neighbour; the
+internet behind the router at 2001:db8:7::7, which routes nothing back
+to the pods' IPv6 range either), the uplink zone with `masquerade6 =
+cluster6` and `services6`:
+
+  11. a pod reaches the internet host over IPv6 TCP, which sees node A's
+      IPv6 address, and the reply comes back;
+  12. IPv6 UDP the same way;
+  13. ping6 from a pod is answered;
+  14. pod -> pod on node B over IPv6 keeps the pod's address;
+  15. IPv6 egress policy is judged on the pod before the masquerade;
+  16. an IPv6 NodePort via node A to node B's backend (TCP and UDP):
+      the backend sees node A's IPv6 address;
+  17. an IPv6 NodePort to a backend on node A keeps the client's;
+  18. path MTU: the internet's link is 1280 bytes, so a pod's large
+      IPv6 TCP segments draw packet too big from the router, sent to
+      node A's address; translated back to the pod, they lower its path
+      MTU and the transfer completes;
+  19. fd reports the zone's IPv6 address, and an IPv6 connection
+      survives a reload.
+
+`--ipv4-only` runs checks 0-10 on the IPv4-only policy instead.
 Run once per attach mode (`--mode tcx`, `--mode clsact`, or both).
 Needs root. Attaches to nothing outside the namespaces it creates.
 """
@@ -62,6 +85,19 @@ B_IP = "192.0.2.2"
 R_IP = "192.0.2.254"
 NET_IP = "198.51.100.7"
 GATEWAY = "10.244.0.1"
+A_IP6 = "fc00:2::1"
+B_IP6 = "fc00:2::2"
+R_IP6 = "fc00:2::fe"
+NET_IP6 = "2001:db8:7::7"
+GATEWAY6 = "fe80::1"
+# pod -> its IPv6 address.
+PODS6 = {"pa": "fd00:244::10", "pdeny": "fd00:244::11",
+         "pb": "fd00:244:1::20"}
+NODEPORT6 = 30090
+NODEPORT6_UDP = 30054
+NODEPORT6_LOCAL = 30091
+# Set by cli(): whether the run is dual-stack.
+DUAL = True
 PODS = {
   # pod -> (namespace, node, host-side veth, address, identity)
   "pa": ("ffmpa", NODE_A, "mpa", "10.244.0.10", 1234),
@@ -97,9 +133,9 @@ table cluster {{
   writable = true
 }}
 
-endpoints pods {{ services = services }}
-endpoints uplink {{ services = services source_check = off \
-masquerade = cluster snat_remote = on }}
+{tables6}endpoints pods {{ services = services{svc6} }}
+endpoints uplink {{ services = services{svc6} source_check = off \
+masquerade = cluster{masq6} snat_remote = on }}
 
 @tc_ingress(uplink)
 allow
@@ -110,19 +146,59 @@ allow
 # The sender's egress policy: identity 1300 may not reach the internet.
 @tc_ingress(pods)
 drop if pkt.endpoint == 1300 and pkt.dst_ip in [198.51.100.0/24]
-allow
+{deny6}allow
 
 @tc_egress(pods)
 allow
 """
 
+# The IPv6 half of the policy, on a dual-stack run.
+TABLES6 = """table services6 {{
+  kind = service6
+  max = 64
+  backends = svc_backends6
+  source = "{work}/services6.txt"
+  writable = true
+}}
+
+table svc_backends6 {{
+  kind = backend6
+  max = 256
+  source = "{work}/svc_backends6.txt"
+  writable = true
+}}
+
+table cluster6 {{
+  kind = cidr6
+  max = 64
+  source = "{work}/cluster6.txt"
+  writable = true
+}}
+
+"""
+DENY6 = ("drop if pkt.endpoint == 1300 and pkt.dst_ip6 in "
+         "[2001:db8:7::/64]\n")
+
+
+def policy(work):
+  """The policy, dual-stack unless the run is IPv4 only."""
+  return POLICY.format(
+    work=work, tables6=TABLES6.format(work=work) if DUAL else "",
+    svc6=" services6 = services6" if DUAL else "",
+    masq6=" masquerade6 = cluster6" if DUAL else "",
+    deny6=DENY6 if DUAL else "")
+
+
 # tcp/8080: send "<name> <peer>" and close. tcp/8081: echo, for a
-# connection held open. udp/5353: answer "<name> <peer>".
+# connection held open. tcp/8082: read to the end, answer the byte
+# count. udp/5353: answer "<name> <peer>". Each on the address it is
+# given, of either family.
 SERVER = r"""
 import socket, sys, threading
 name, addr = sys.argv[1], sys.argv[2]
+fam = socket.AF_INET6 if ":" in addr else socket.AF_INET
 def web():
-  s = socket.socket()
+  s = socket.socket(fam)
   s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
   s.bind((addr, 8080))
   s.listen(128)
@@ -131,7 +207,7 @@ def web():
     c.sendall(f"{name} {peer[0]}\n".encode())
     c.close()
 def echo():
-  s = socket.socket()
+  s = socket.socket(fam)
   s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
   s.bind((addr, 8081))
   s.listen(16)
@@ -145,13 +221,30 @@ def echo():
         c.sendall(name.encode() + b":" + b)
       c.close()
     threading.Thread(target=loop, daemon=True).start()
+def sink():
+  s = socket.socket(fam)
+  s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+  s.bind((addr, 8082))
+  s.listen(16)
+  while True:
+    c, _ = s.accept()
+    def count(c=c):
+      n = 0
+      while True:
+        b = c.recv(65536)
+        if not b:
+          break
+        n += len(b)
+      c.sendall(f"{n}\n".encode())
+      c.close()
+    threading.Thread(target=count, daemon=True).start()
 def udp():
-  s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+  s = socket.socket(fam, socket.SOCK_DGRAM)
   s.bind((addr, 5353))
   while True:
     b, peer = s.recvfrom(512)
     s.sendto(f"{name} {peer[0]}".encode(), peer)
-for f in (web, echo, udp):
+for f in (web, echo, sink, udp):
   threading.Thread(target=f, daemon=True).start()
 threading.Event().wait()
 """
@@ -165,9 +258,22 @@ except OSError:
   pass
 """
 
+# Send `n` bytes on one connection, then read the server's count.
+SEND = r"""
+import socket, sys
+try:
+  s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=8)
+  s.sendall(b"x" * int(sys.argv[3]))
+  s.shutdown(socket.SHUT_WR)
+  print(s.makefile().readline().strip())
+except OSError:
+  pass
+"""
+
 QUERY = r"""
 import socket, sys
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+fam = socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET
+s = socket.socket(fam, socket.SOCK_DGRAM)
 s.settimeout(2)
 s.connect((sys.argv[1], int(sys.argv[2])))
 s.send(b"q")
@@ -237,9 +343,16 @@ def query(ns, addr, port=5353):
 
 
 def ping(ns, addr):
-  """Whether one ping from `ns` to `addr` is answered."""
+  """Whether one ping from `ns` to `addr` (either family) is answered."""
   return sh("ip", "netns", "exec", ns, "ping", "-c", "1", "-W", "2", addr,
             check=False, quiet=True).returncode == 0
+
+
+def send(ns, addr, port, n):
+  """Send `n` bytes over TCP from `ns`: the count the server read, or
+  None."""
+  line = in_ns(ns, SEND, addr, port, n)
+  return int(line) if line.isdigit() else None
 
 
 def mac(ns, dev):
@@ -324,10 +437,11 @@ class Fd:
     return json.loads(reply)
 
   def attach(self, pod):
-    """`attach endpoint` with the pod's identity, address and MAC."""
+    """`attach endpoint` with the pod's identity, addresses and MAC."""
     ns, _node, dev, addr, ident = PODS[pod]
+    addrs = [addr] + ([PODS6[pod]] if DUAL else [])
     return self.ask("attach", {"ifname": dev, "ident": ident,
-                               "zone": "pods", "addrs": [addr],
+                               "zone": "pods", "addrs": addrs,
                                "mac": mac(ns, "eth0")})
 
   def batch(self, *ops):
@@ -340,6 +454,59 @@ class Fd:
     r = sh("ip", "netns", "exec", NODE_A, sys.executable, "-c", STATS,
            self.work / "bpffs" / "f" / "fwl_masq_stats", quiet=True)
     return json.loads(r.stdout or "{}")
+
+  def nat_stats(self):
+    """`fwl_nat_stats` from its pin: the slots by their header names."""
+    r = sh("ip", "netns", "exec", NODE_A, sys.executable, "-c",
+           STATS.replace('"masqueraded", "forwarded", "reply_forwarded", '
+                         '"no_route",\n         "no_address"',
+                         '"installed", "realloc", "refused", "table_full",'
+                         '\n         "denat", "icmp_error"'),
+           self.work / "bpffs" / "f" / "fwl_nat_stats", quiet=True)
+    return json.loads(r.stdout or "{}")
+
+
+def build_network6(servers):
+  """The IPv6 half: addresses on the L2, the router and the internet,
+  routes between the nodes' pod ranges, and each pod's /128."""
+  for ns in [NODE_A, NODE_B, ROUTER, NET] + [p[0] for p in PODS.values()]:
+    sh("ip", "netns", "exec", ns, "sysctl", "-qw",
+       "net.ipv6.conf.all.accept_dad=0")
+  for ns, addr in ((NODE_A, A_IP6), (NODE_B, B_IP6), (ROUTER, R_IP6)):
+    sh("ip", "-n", ns, "addr", "add", f"{addr}/64", "dev", "up0", "nodad")
+  sh("ip", "-n", ROUTER, "addr", "add", "2001:db8:7::1/64", "dev", "wan0",
+     "nodad")
+  sh("ip", "-n", NET, "addr", "add", f"{NET_IP6}/64", "dev", "eth0", "nodad")
+  sh("ip", "-n", NET, "-6", "route", "add", "default", "via",
+     "2001:db8:7::1")
+  # The internet's link is narrower than the nodes' (path MTU, check 18).
+  sh("ip", "-n", ROUTER, "link", "set", "wan0", "mtu", "1280")
+  for ns in (ROUTER, NODE_A, NODE_B):
+    sh("ip", "netns", "exec", ns, "sysctl", "-qw",
+       "net.ipv6.conf.all.forwarding=1")
+  for ns in (NODE_A, NODE_B):
+    sh("ip", "-n", ns, "-6", "route", "add", "default", "via", R_IP6)
+  sh("ip", "-n", NODE_A, "-6", "route", "add", "fd00:244:1::/64", "via",
+     B_IP6)
+  sh("ip", "-n", NODE_B, "-6", "route", "add", "fd00:244::/64", "via", A_IP6)
+  for name, (ns, node, dev, _addr, _ident) in PODS.items():
+    addr6 = PODS6[name]
+    sh("ip", "-n", ns, "addr", "add", f"{addr6}/128", "dev", "eth0", "nodad")
+    sh("ip", "-n", ns, "-6", "route", "add", GATEWAY6, "dev", "eth0")
+    sh("ip", "-n", ns, "-6", "route", "add", "default", "via", GATEWAY6,
+       "dev", "eth0")
+    sh("ip", "-n", ns, "-6", "neigh", "replace", GATEWAY6, "lladdr",
+       mac(node, dev), "dev", "eth0", "nud", "permanent")
+    sh("ip", "-n", node, "-6", "route", "replace", f"{addr6}/128", "dev",
+       dev)
+    sh("ip", "-n", node, "-6", "neigh", "replace", addr6, "lladdr",
+       mac(ns, "eth0"), "dev", dev, "nud", "permanent")
+    servers.append(subprocess.Popen(
+        ["ip", "netns", "exec", ns, sys.executable, "-c", SERVER, name,
+         addr6], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+  servers.append(subprocess.Popen(
+      ["ip", "netns", "exec", NET, sys.executable, "-c", SERVER, "net",
+       NET_IP6], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
 
 
 def build_network():
@@ -400,6 +567,8 @@ def build_network():
   servers.append(subprocess.Popen(
       ["ip", "netns", "exec", NET, sys.executable, "-c", SERVER, "net",
        NET_IP], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+  if DUAL:
+    build_network6(servers)
   time.sleep(0.5)
   return servers
 
@@ -429,7 +598,7 @@ def run(mode):
         f"  compiled_dir: {work}/bundles\n"
         f"  fwl: {wrapper}\n"
         f"endpoints:\n  tc: {mode}\n")
-    (work / "rules.fw").write_text(POLICY.format(work=work))
+    (work / "rules.fw").write_text(policy(work))
     sh(*FWL, "compile", work / "rules.fw", "--bundle",
        work / "bundles" / "v1")
     os.symlink("v1", work / "bundles" / "current")
@@ -439,8 +608,20 @@ def run(mode):
     time.sleep(0.5)
     attached = all(fd.attach(p).get("ok") is True for p in ("pa", "pdeny"))
     up = fd.ask("attach", {"ifname": "up0", "ident": 1, "zone": "uplink",
-                           "addrs": [A_IP], "mac": mac(NODE_A, "up0")})
+                           "addrs": [A_IP] + ([A_IP6] if DUAL else []),
+                           "mac": mac(NODE_A, "up0")})
+    batch6 = [] if not DUAL else [
+        ("add", "cluster6", ["fd00:244::/32", f"{A_IP6}/128",
+                             f"{B_IP6}/128"]),
+        ("add", "svc_backends6",
+         [f"4/[{PODS6['pb']}]:8080", f"5/[{PODS6['pb']}]:5353",
+          f"6/[{PODS6['pa']}]:8080"]),
+        ("add", "services6",
+         [f"[{A_IP6}]:{NODEPORT6}/tcp=4",
+          f"[{A_IP6}]:{NODEPORT6_UDP}/udp=5",
+          f"[{A_IP6}]:{NODEPORT6_LOCAL}/tcp=6"])]
     w = fd.batch(
+        *batch6,
         ("add", "cluster", ["10.244.0.0/16", f"{A_IP}/32", f"{B_IP}/32"]),
         ("add", "svc_backends",
          [f"1/{PODS['pb'][3]}:8080", f"2/{PODS['pb'][3]}:5353",
@@ -514,12 +695,21 @@ def run(mode):
         f"zone_addresses={listed.get('zone_addresses')} stats={stats} "
         f"gc={'NAT mapping GC enabled' in log}")
 
+    if DUAL:
+      run6(fd, results, holds)
+
     # 10. Reload, then SIGKILL and restart, under a held connection.
     hold = Hold(pa, NET_IP, 8081)
+    hold6 = Hold(pa, NET_IP6, 8081) if DUAL else None
+    if hold6:
+      holds.append(hold6)
+      h6 = [hold6.ping("a")]
     holds.append(hold)
     k0 = hold.ping("a")
     rel = fd.ask("reload")
     k1 = hold.ping("b")
+    if hold6:
+      h6.append(hold6.ping("b"))
     fd.stop(signal.SIGKILL)
     while_dead = hold.ping("c")
     restarted = fd.start()
@@ -534,6 +724,14 @@ def run(mode):
         f"held={k0!r},{k1!r},{while_dead!r},{k2!r} "
         f"reload={rel.get('status') or rel.get('error')} "
         f"restarted={restarted} fresh={fresh}")
+    if hold6:
+      h6.append(hold6.ping("d"))
+      listed = fd.ask("list")
+      results["19. fd reports the zone's IPv6 address, and an IPv6 "
+              "connection survives a reload and a restart"] = (
+          listed.get("zone_addresses6", {}).get("uplink") == A_IP6
+          and hold6.opened and h6 == ["net:a", "net:b", "net:d"],
+          f"zone_addresses6={listed.get('zone_addresses6')} held={h6}")
   finally:
     for h in holds:
       h.close()
@@ -547,6 +745,52 @@ def run(mode):
     sh("umount", work / "bpffs", check=False, quiet=True)
     print("logs in", work)
   return results
+
+
+def run6(fd, results, holds):
+  """Checks 11-18: the IPv6 half, on the running fd."""
+  del holds
+  pa = PODS["pa"][0]
+  got = fetch(pa, NET_IP6)
+  results["11. a pod reaches the internet over IPv6 from node A's IPv6 "
+          "address, and the reply comes back"] = (
+      got == ("net", A_IP6), f"answer={got}")
+  got = query(pa, NET_IP6)
+  results["12. a pod's IPv6 UDP to the internet is masqueraded and "
+          "answered"] = (got == ("net", A_IP6), f"answer={got}")
+  results["13. a pod's ping6 to the internet is answered"] = (
+      ping(pa, NET_IP6), "")
+  got = fetch(pa, PODS6["pb"])
+  results["14. pod -> pod on another node over IPv6 keeps the pod's "
+          "address"] = (got == ("pb", PODS6["pa"]), f"answer={got}")
+  stats_before = fd.masq_stats()
+  denied = fetch(PODS["pdeny"][0], NET_IP6)
+  stats_after = fd.masq_stats()
+  results["15. IPv6 egress policy is judged on the pod before the "
+          "masquerade"] = (
+      denied is None and stats_after.get("masqueraded") ==
+      stats_before.get("masqueraded"),
+      f"denied pod={denied} masqueraded "
+      f"{stats_before.get('masqueraded')} -> "
+      f"{stats_after.get('masqueraded')}")
+  tcp = fetch(NET, A_IP6, NODEPORT6)
+  udp = query(NET, A_IP6, NODEPORT6_UDP)
+  results["16. an IPv6 NodePort via node A reaches node B's backend, "
+          "which sees node A's IPv6 address (TCP and UDP)"] = (
+      tcp == ("pb", A_IP6) and udp == ("pb", A_IP6),
+      f"tcp={tcp} udp={udp}")
+  got = fetch(NET, A_IP6, NODEPORT6_LOCAL)
+  results["17. an IPv6 NodePort to a backend on node A keeps the "
+          "client's address"] = (got == ("pa", NET_IP6), f"answer={got}")
+  before = fd.nat_stats().get("icmp_error", 0)
+  n = 60000
+  got = send(pa, NET_IP6, 8082, n)
+  after = fd.nat_stats().get("icmp_error", 0)
+  results["18. packet too big reaches the pod: a transfer over a "
+          "1280-byte link completes"] = (
+      got == n and after > before,
+      f"server read {got} of {n}; ICMPv6 errors translated "
+      f"{before} -> {after}")
 
 
 def main(modes):
@@ -564,8 +808,9 @@ def main(modes):
       for name, (passed, detail) in results.items():
         print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
         ok &= passed
-      # Eleven checks, 0 to 10. Fewer means one never ran.
-      ok &= len(results) == 11
+      # Eleven checks, 0 to 10, and the IPv6 ones, 11 to 19. Fewer means
+      # one never ran.
+      ok &= len(results) == (20 if DUAL else 11)
   finally:
     if PINS.exists() and not pins_existed:
       PINS.unlink()
@@ -576,7 +821,7 @@ def main(modes):
 
 def cli():
   """Parse arguments, check for root, and run."""
-  global FD, FWL
+  global FD, FWL, DUAL
   ap = argparse.ArgumentParser(description=__doc__)
   ap.add_argument("--fd", default="build/fd", help="path to the fd binary")
   ap.add_argument(
@@ -584,7 +829,10 @@ def cli():
     help="the compiler, as a command; split like a shell word list")
   ap.add_argument("--mode", choices=("tcx", "clsact", "both"),
                   default="both", help="how tc programs are attached")
+  ap.add_argument("--ipv4-only", action="store_true",
+                  help="the IPv4-only policy and checks 0-10")
   args = ap.parse_args()
+  DUAL = not args.ipv4_only
   if os.geteuid() != 0:
     print("this test attaches real tc programs and needs root",
           file=sys.stderr)
