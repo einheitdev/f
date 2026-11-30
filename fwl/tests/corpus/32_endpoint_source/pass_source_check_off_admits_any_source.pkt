@@ -1,0 +1,16 @@
+name: "with source_check off, a forged source reaches the policy"
+# The escape hatch, for an endpoint that legitimately sends from
+# addresses fd does not know: a router or VM behind its veth.
+source_fw: |
+  endpoints pods { source_check = off }
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:244::10"]
+test_packet:
+  builder: tcp(src_ip="10.244.0.20", dst_ip="10.244.0.30", dst_port=80)
+
+expected:
+  bpf_action: allow

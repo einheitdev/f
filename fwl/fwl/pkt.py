@@ -19,6 +19,7 @@ agent-generated code would be a security and correctness footgun for
 zero gain — the mini-language is ~80 lines of straightforward parsing.
 """
 from __future__ import annotations
+import ipaddress
 import re
 import struct
 from dataclasses import dataclass
@@ -108,6 +109,13 @@ class PktCase:
   # IV-A3: the local endpoints `fd` has attached with addresses, which
   # a `redirect to <endpoints zone>` delivers to (`endpoint_addrs`).
   endpoints: tuple = ()
+  # Per-endpoint anti-spoofing: the addresses `fd` recorded for the
+  # endpoint the program runs for, which a @tc_ingress source check
+  # holds the frame's source to. `sender` names one of `endpoints:` as
+  # that endpoint instead (its addresses; its identity is still
+  # `endpoint_ident`). Neither: none recorded.
+  endpoint_addrs: tuple = ()
+  sender: str | None = None
   # Phase 5 NAT. `nat_masq_ip` is the masquerade source (the WAN IP the
   # `state.nat.masq_ip` block supplies, a 32-bit int) and `nat_mappings`
   # the pre-seeded reply mappings for return-traffic de-NAT: each a tuple
@@ -802,6 +810,9 @@ def _eth_payload(fields: dict[str, Any]) -> bytes:
   return b"\x00" * length
 
 
+_ETH_P_ARP = 0x0806
+
+
 def _build_eth_frame(fields: dict[str, Any]) -> Packet:
   """Build a non-IP Ethernet frame: ARP, LLDP, an STP BPDU, junk.
 
@@ -833,6 +844,13 @@ def _build_eth_frame(fields: dict[str, Any]) -> Packet:
   resolved = _ETH_P_8021Q if is_qinq else ether_type
   decoded: dict[str, Any] = {"ether_type": resolved}
   decoded.update(vlan_decoded)
+  # An Ethernet / IPv4 ARP body's sender address, for the endpoint
+  # source check (interpreter.check_endpoint_source), which reads it
+  # where the emitted check does: offset 14 of a body whose first six
+  # bytes say htype 1, ptype 0x0800, hlen 6, plen 4.
+  if (resolved == _ETH_P_ARP and len(payload) >= 18
+      and payload[:6] == b"\x00\x01\x08\x00\x06\x04"):
+    decoded["arp_spa"] = str(ipaddress.IPv4Address(payload[14:18]))
   return Packet(raw=eth + payload, fields=decoded)
 
 
@@ -1063,6 +1081,9 @@ _TOP_LEVEL_KEYS = frozenset({
   # IV-A4: which hook of that zone (`xdp`, `tc_ingress`, `tc_egress`),
   # and the identity the endpoint map holds for the interface.
   "hook", "endpoint_ident",
+  # Per-endpoint anti-spoofing: the running endpoint's recorded
+  # addresses, or which of `endpoints:` it is.
+  "endpoint_addrs", "sender",
   # v0.4 § 6.3: the interfaces, routes and neighbours a redirect is
   # forwarded through (`fwl.topology`). Single-packet cases only.
   "topology",
@@ -1093,6 +1114,9 @@ _EXPECTED_KEYS = frozenset({
   # interface name, or `none` for the stack), and the `fwl_ep_stats`
   # slots it incremented (the complete set, as `route_stats`).
   "delivered_to", "endpoint_stats",
+  # Per-endpoint anti-spoofing: the `fwl_ep_guard` slots the source
+  # check incremented (the complete set: {} for a frame it passed).
+  "spoof_stats",
 })
 # v0.4 adds `conntrack`; Phase 5 adds `nat` (masquerade IP + pre-seeded
 # reply mappings) alongside the v0.1 `rate_limit` bucket state.
@@ -1432,6 +1456,10 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
           f"sequence[{i}].expected.{key} needs a topology, which a "
           f"sequence case cannot carry"
         )
+    if "spoof_stats" in raw["expected"]:
+      raise ValueError(
+        f"sequence[{i}].expected.spoof_stats: the source check's tally "
+        f"is asserted on single-packet cases")
     if "endpoint_stats" in raw["expected"]:
       raise ValueError(
         f"sequence[{i}].expected.endpoint_stats is read in the netns "
@@ -1465,6 +1493,8 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
     # need it carried across steps, and nothing does that yet.
     raise ValueError("a sequence case cannot carry a topology")
   _seq_nat = _parse_nat_state((doc.get("state") or {}).get("nat"))
+  endpoints = _parse_endpoints(doc)
+  source_addrs, sender = _parse_source(doc, endpoints)
   return PktCase(
     name=doc["name"],
     source_fw=doc["source_fw"],
@@ -1489,10 +1519,60 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
     sequence=tuple(steps),
     ingress_zone=doc.get("ingress_zone"),
     hook=_parse_hook(doc),
-    endpoint_ident=_parse_endpoint_ident(
-      doc.get("endpoint_ident"), "endpoint_ident"),
-    endpoints=_parse_endpoints(doc),
+    endpoint_ident=_sender_ident(doc, endpoints, sender),
+    endpoints=endpoints,
+    endpoint_addrs=source_addrs,
+    sender=sender,
   )
+
+
+def _parse_source(doc: dict, endpoints: tuple) -> tuple[tuple, str | None]:
+  """(`endpoint_addrs`, `sender`) of a case, validated."""
+  raw = doc.get("endpoint_addrs")
+  sender = doc.get("sender")
+  if (raw is not None or sender is not None) and \
+      _parse_hook(doc) not in ("tc_ingress", "tc_egress"):
+    raise ValueError("endpoint_addrs / sender describe an endpoint: a tc "
+                     "case's")
+  if raw is not None and sender is not None:
+    raise ValueError("a case names its endpoint's addresses or its "
+                     "sender, not both")
+  addrs: list = []
+  if raw is not None:
+    if not isinstance(raw, list):
+      raise ValueError("endpoint_addrs must be a list of addresses")
+    for text in raw:
+      try:
+        a = ipaddress.ip_address(str(text))
+      except ValueError as exc:
+        raise ValueError(f"endpoint_addrs: {text!r} is not an "
+                         f"address") from exc
+      if any(b.version == a.version for b in addrs):
+        raise ValueError("endpoint_addrs: one address per family, as fd "
+                         "records them")
+      for e in endpoints:
+        if a in e.addrs:
+          raise ValueError(f"endpoint_addrs: {a} is endpoint "
+                           f"{e.ifname}'s; name it as the sender")
+      addrs.append(a)
+  if sender is not None:
+    match = [e for e in endpoints if e.ifname == str(sender)]
+    if not match:
+      raise ValueError(f"sender {sender!r} is not one of the endpoints")
+    addrs = list(match[0].addrs)
+    sender = str(sender)
+  return tuple(addrs), sender
+
+
+def _sender_ident(doc: dict, endpoints: tuple, sender: str | None):
+  """`endpoint_ident`, as the case gives it.
+
+  Not defaulted from the sender's entry: what `fwl_endpoints` holds for
+  the interface and what the address map holds are written separately
+  by `fd`, and a case about one must not change the other.
+  """
+  del endpoints, sender
+  return _parse_endpoint_ident(doc.get("endpoint_ident"), "endpoint_ident")
 
 
 def _parse_endpoints(doc: dict) -> tuple:
@@ -1574,6 +1654,11 @@ def load(path: Path) -> PktCase:
     # there would be checked by one oracle only.
     raise ValueError("a topology case cannot assert log_events")
 
+  endpoints = _parse_endpoints(doc)
+  source_addrs, sender = _parse_source(doc, endpoints)
+  if "spoof_stats" in doc["expected"] and _parse_hook(doc) != "tc_ingress":
+    raise ValueError("expected.spoof_stats needs `hook: tc_ingress`, the "
+                     "hook the source check runs at")
   return PktCase(
     name=doc["name"],
     source_fw=doc["source_fw"],
@@ -1586,12 +1671,13 @@ def load(path: Path) -> PktCase:
     conntrack_seed=conntrack_seed,
     ingress_zone=doc.get("ingress_zone"),
     hook=_parse_hook(doc),
-    endpoint_ident=_parse_endpoint_ident(
-      doc.get("endpoint_ident"), "endpoint_ident"),
+    endpoint_ident=_sender_ident(doc, endpoints, sender),
     nat_masq_ip=nat_masq_ip,
     nat_mappings=nat_mappings,
     topology=net,
-    endpoints=_parse_endpoints(doc),
+    endpoints=endpoints,
+    endpoint_addrs=source_addrs,
+    sender=sender,
   )
 
 

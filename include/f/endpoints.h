@@ -225,8 +225,10 @@ struct EndpointMgr {
   /// The mode new attaches use, decided on first use.
   std::optional<TcMode> mode;
   /// Injected for the tests; MakeTcxKernel / MakeClsactKernel otherwise.
-  std::unique_ptr<TcKernel> tcx;
-  std::unique_ptr<TcKernel> clsact;
+  /// Mutable because Kernel() makes them on first use, which a status
+  /// read (const) may be the first to need.
+  mutable std::unique_ptr<TcKernel> tcx;
+  mutable std::unique_ptr<TcKernel> clsact;
   /// Injected for the tests; if_nametoindex otherwise. 0 means absent.
   std::function<int(const std::string&)> ifindex_of;
   /// Injected for the tests; TcxAvailable otherwise.
@@ -235,7 +237,7 @@ struct EndpointMgr {
   std::function<std::optional<Mac>(const std::string&)> mac_of;
 
   /// The kernel for `m`, made on first use.
-  auto Kernel(TcMode m) -> TcKernel&;
+  auto Kernel(TcMode m) const -> TcKernel&;
   /// The mode new attaches use.
   auto Mode() -> TcMode;
   /// The ifindex of `name`, or 0.
@@ -321,6 +323,32 @@ auto RebindEndpoints(EndpointMgr& mgr, const ZoneBundleHandles& bundle,
 auto DetachAllEndpoints(EndpointMgr& mgr, EndpointIdentityMap* map,
                         EndpointAddressMap* addr_map = nullptr) -> void;
 
+/// Drop every endpoint recorded under `ifindex`: its addresses, its
+/// identity and its record. Called when RTNETLINK says the interface
+/// was deleted (f/link_watch.h), so nothing is detached from the
+/// kernel -- the programs went with the device. Matched by ifindex,
+/// never by name: a veth made again under the same name is a new
+/// ifindex and keeps its record. Returns the names dropped.
+auto DropEndpointsOnIfindex(EndpointMgr& mgr, EndpointIdentityMap* map,
+                            EndpointAddressMap* addr_map, int ifindex,
+                            std::string_view why = "its interface was "
+                                                   "deleted")
+    -> std::vector<std::string>;
+
+/// Drop every endpoint whose interface is gone or was made again (a
+/// different ifindex under the name): the rescan after a netlink
+/// overflow, and the periodic backstop. Returns the names dropped.
+auto PruneVanishedEndpoints(EndpointMgr& mgr, EndpointIdentityMap* map,
+                            EndpointAddressMap* addr_map)
+    -> std::vector<std::string>;
+
+/// The endpoints whose interface is present and on which some hook the
+/// bundle has a program for does not run it, asked of the kernel. What
+/// `fctl health` refuses on: a pod fd has recorded and does not police.
+auto UnpolicedEndpoints(const EndpointMgr& mgr,
+                        const ZoneBundleHandles& bundle)
+    -> std::vector<std::string>;
+
 /// Read the record into `mgr.endpoints` (cold boot). False when there
 /// is none or it does not parse.
 auto ReadEndpointRecord(EndpointMgr& mgr) -> bool;
@@ -328,8 +356,12 @@ auto ReadEndpointRecord(EndpointMgr& mgr) -> bool;
 /// Write `mgr.endpoints` to the record (tmp + rename). False on failure.
 auto WriteEndpointRecord(const EndpointMgr& mgr) -> bool;
 
-/// One line for `fctl status`: the count, the mode.
-auto EndpointStatus(const EndpointMgr& mgr) -> nlohmann::json;
+/// The `endpoints` section of `fctl status`: the count, the mode, how
+/// many tc programs the bundle loaded for its endpoints zones, and the
+/// endpoints not policed right now (UnpolicedEndpoints) -- which is
+/// what `fctl health` judges an endpoints-only node by.
+auto EndpointStatus(const EndpointMgr& mgr, const ZoneBundleHandles& bundle)
+    -> nlohmann::json;
 
 }  // namespace f
 

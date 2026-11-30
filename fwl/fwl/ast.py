@@ -783,6 +783,10 @@ class EndpointsDecl:
   name: str
   span: Span
   hooks: tuple[str, ...] = ()
+  # Per-endpoint anti-spoofing: the zone's @tc_ingress program drops a
+  # frame whose source is not an address `fd` recorded for the veth it
+  # arrived on. On unless `{ source_check = off }`.
+  source_check: bool = True
 
   @property
   def polices_delivery(self) -> bool:
@@ -924,6 +928,11 @@ class ZoneProgram:
   # pipeline stage. Each value b means rules[b:] start a fresh stage.
   # Empty when the source has no `chain` markers.
   chain_boundaries: tuple[int, ...] = ()
+  # True for the @tc_ingress block the analyzer gives a source-checked
+  # endpoints zone whose policy writes none: it checks the source and
+  # allows, which is what no block at all would have done minus the
+  # check. Never set by the parser.
+  implied: bool = False
 
   @property
   def zone_name(self) -> str:

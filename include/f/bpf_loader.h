@@ -334,6 +334,16 @@ struct ZoneBundleHandles {
   int endpoint_addr6_fd = -1;
   int endpoint_stats_fd = -1;
   uint32_t endpoint_addr_max = 0;
+  /// Whether some program delivers to an endpoint (`redirect to
+  /// <endpoints zone>`), from the manifest's per-program `delivers`.
+  /// The address maps exist without delivery when a zone checks its
+  /// endpoints' sources, so their presence no longer says it.
+  bool endpoint_delivers = false;
+  /// The endpoints zones whose @tc_ingress program checks that a pod
+  /// sends from the address fd recorded for it, and the tally of what
+  /// that check dropped (`fwl_ep_guard`), or -1.
+  std::vector<std::string> endpoint_source_checked;
+  int endpoint_guard_fd = -1;
   /// The manifest's `zone_ids` for the endpoints zones: the id an
   /// address entry carries, which a delivery compares against the zone
   /// its policy named.

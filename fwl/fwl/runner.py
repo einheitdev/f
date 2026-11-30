@@ -107,14 +107,58 @@ def _case_endpoints(program: ast.Program, case: pkt.PktCase) -> tuple:
   return ep_addrs.resolve_zones(case.endpoints, program.hook.interface)
 
 
-def _endpoint_addr_map_init(c_source: str, endpoints: tuple) -> dict:
-  """The address maps' seed for the BPF_PROG_TEST_RUN oracle (IV-A3)."""
+def _endpoint_addr_map_init(c_source: str, endpoints: tuple,
+                            sender: str | None = None) -> dict:
+  """The address maps' seed for the BPF_PROG_TEST_RUN oracle (IV-A3).
+
+  The `sender`, when the case names one, is the endpoint the program
+  runs for, so its addresses are filed under the ifindex the test run
+  shows the program: the source check compares the two.
+  """
   if not endpoints or f"{emitter.EP_ADDR_MAP4} SEC" not in c_source:
     return {}
   index = {e.ifname: _EP_TEST_IFINDEX_BASE + k
            for k, e in enumerate(endpoints)}
+  if sender is not None:
+    index[sender] = bpf_runner.TC_TEST_ADDR_IFINDEX
   return ep_addrs.map_entries(endpoints, index.__getitem__,
                               emitter.EP_ADDR_MAP4, emitter.EP_ADDR_MAP6)
+
+
+def _source_addr_map_init(c_source: str, program: ast.Program,
+                          case: pkt.PktCase) -> dict:
+  """The address maps' seed for a case's `endpoint_addrs`.
+
+  What `fd` writes for the endpoint the program runs for, under the
+  ifindex BPF_PROG_TEST_RUN shows it (loopback). Nothing for a case
+  with `endpoints:`, which seeds them all (`_endpoint_addr_map_init`
+  and the endpoint oracle), or an object without the maps.
+  """
+  if (case.endpoints or not case.endpoint_addrs
+      or f"{emitter.EP_ADDR_MAP4} SEC" not in c_source):
+    return {}
+  me = ep_addrs.Endpoint(
+    ifname="fwltest", addrs=case.endpoint_addrs, mac="0a:fe:00:00:00:02",
+    host_mac="0a:fe:00:00:00:01", ident=case.endpoint_ident or 1,
+    zone=program.hook.interface)
+  return ep_addrs.map_entries((me,),
+                              lambda _: bpf_runner.TC_TEST_ADDR_IFINDEX,
+                              emitter.EP_ADDR_MAP4, emitter.EP_ADDR_MAP6)
+
+
+def _check_spoof(expected: dict, got: dict[str, int] | None,
+                 oracle: str) -> str | None:
+  """Compare `spoof_stats` (the complete set of guard slots moved)."""
+  want = expected.get("spoof_stats")
+  if want is None or got is None or dict(got) == dict(want):
+    return None
+  return f"spoof_stats: expected {dict(want)}, got {dict(got)} ({oracle})"
+
+
+def _guard_named(c_source: str, deltas: dict[int, int]) -> dict[str, int]:
+  """Guard slot deltas by the names the emitted #defines give them."""
+  names = emitter.guard_stat_names(c_source)
+  return {names.get(k, str(k)): v for k, v in deltas.items()}
 
 
 def _interpreter_deliver(program, endpoints, result, fields):
@@ -272,8 +316,14 @@ def _interpreter_oracle(
     nat=_build_nat_state(case),
     table_data=(case.table_data or None),
     endpoint_ident=case.endpoint_ident,
+    endpoint_addrs=case.endpoint_addrs,
   )
   action, output_packet = result.action, result.output_packet
+  spoof_diff = _check_spoof(
+    case.expected,
+    {result.guard_drop: 1} if result.guard_drop else {}, "interpreter")
+  if spoof_diff:
+    return OracleResult("interpreter", "fail", spoof_diff)
   endpoints = _case_endpoints(program, case)
   dlv = _interpreter_deliver(program, endpoints, result, case.packet.fields)
   if dlv is not None:
@@ -449,6 +499,7 @@ def _bpf_oracle(
   for name, entries in _build_nat_map_init(case).items():
     map_init[name] = entries
   map_init.update(_endpoint_map_init(c_source, case.endpoint_ident))
+  map_init.update(_source_addr_map_init(c_source, program, case))
   counter_slots = _parse_counter_table(c_source)
   n_slots = len(counter_slots)
   has_log = any(
@@ -465,7 +516,8 @@ def _bpf_oracle(
       map_init.pop(emitter.ENDPOINT_MAP, None)
       result = endpoint_oracle.run(
         c_source, case.packet.raw, map_init, n_slots, endpoints,
-        case.endpoint_ident,
+        case.endpoint_ident, sender=case.sender,
+        sender_addrs=() if case.sender else case.endpoint_addrs,
       )
     elif case.topology is not None:
       # The program runs inside the case's network, and the egress is
@@ -533,6 +585,12 @@ def _bpf_oracle(
                            result.endpoint_stats, "bpf")
     if diff:
       return OracleResult("bpf", "fail", diff)
+  guard = getattr(result, "guard_deltas", None)
+  spoof_diff = _check_spoof(
+    case.expected, None if guard is None else _guard_named(c_source, guard),
+    "bpf")
+  if spoof_diff:
+    return OracleResult("bpf", "fail", spoof_diff)
 
   want_op = case.expected.get("output_packet")
   if want_op is not None:
@@ -620,7 +678,8 @@ def _bpf_map_init(program, case, c_source):
   map_init.update(_endpoint_map_init(c_source, case.endpoint_ident))
   if case.endpoints:
     map_init.update(_endpoint_addr_map_init(
-      c_source, _case_endpoints(program, case)))
+      c_source, _case_endpoints(program, case), case.sender))
+  map_init.update(_source_addr_map_init(c_source, program, case))
   n_slots = len(_parse_counter_table(c_source))
   has_log = any(r.action == ast.Action.LOG for r in program.rules)
   return map_init, n_slots, has_log
@@ -751,6 +810,7 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
       program, step.packet.fields, rl_state,
       geoip_data=(case.geoip_data or None), conntrack=ct, nat=nat,
       table_data=(tables or None), endpoint_ident=endpoint_ident,
+      endpoint_addrs=case.endpoint_addrs,
     )
     dlv = _interpreter_deliver(program, endpoints, res, step.packet.fields)
     action = dlv.action if dlv is not None else res.action
@@ -840,7 +900,8 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
     map_init[name] = entries
   map_init.update(_endpoint_map_init(c_source, case.endpoint_ident))
   endpoints = _case_endpoints(program, case) if case.endpoints else ()
-  map_init.update(_endpoint_addr_map_init(c_source, endpoints))
+  map_init.update(_endpoint_addr_map_init(c_source, endpoints, case.sender))
+  map_init.update(_source_addr_map_init(c_source, program, case))
   counter_slots = _parse_counter_table(c_source)
   has_log = any(r.action == ast.Action.LOG for r in program.rules)
   packets = [step.packet.raw for step in case.sequence]

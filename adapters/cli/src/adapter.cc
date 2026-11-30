@@ -2059,6 +2059,13 @@ auto RenderEndpointWrite(const Response& resp, Renderer& renderer) -> void {
                              "endpoint, so the addresses are recorded "
                              "for the next one that does");
   }
+  if (j.value("source_check", false) && !addrs.empty()) {
+    out << std::format("sends only from {}: anything else is dropped\n",
+                       JoinAddrs(addrs));
+  }
+  if (j.contains("warning") && j["warning"].is_string()) {
+    out << "warning: " << j["warning"].get<std::string>() << "\n";
+  }
   if (j.contains("elapsed_us")) {
     out << std::format("took {}\n", Millis(j.value("elapsed_us",
                                                      int64_t{0})));
@@ -2108,6 +2115,15 @@ auto RenderShowEndpoints(const Response& resp, Renderer& renderer)
         "TTL, {} not IP\n",
         d.value("delivered", uint64_t{0}), d.value("miss", uint64_t{0}),
         d.value("ttl", uint64_t{0}), d.value("not_ip", uint64_t{0}));
+  }
+  if (j.contains("spoofed") && j["spoofed"].is_object()) {
+    // fwl_ep_guard: what the zones' source checks dropped.
+    const auto& g = j["spoofed"];
+    Prose(renderer) << std::format(
+        "dropped as forged: {} IPv4, {} IPv6, {} ARP, {} not IP or "
+        "tagged\n",
+        g.value("src4", uint64_t{0}), g.value("src6", uint64_t{0}),
+        g.value("arp", uint64_t{0}), g.value("l2", uint64_t{0}));
   }
   if (rows.empty()) {
     Prose(renderer) << (j.value("zones", json::array()).empty()

@@ -1,0 +1,17 @@
+name: "a pod sending from the address fd recorded for its veth passes"
+# The check is invisible to a well-behaved pod: the frame reaches the
+# rules, and nothing is counted.
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:244::10"]
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+
+expected:
+  bpf_action: allow
+  spoof_stats: {}

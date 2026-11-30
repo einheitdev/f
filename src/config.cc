@@ -230,6 +230,18 @@ auto ParseConfigString(std::string_view yaml)
     }
   }
 
+  // What a clean stop does.
+  if (auto n = doc["on_stop"]; n) {
+    std::string mode;
+    text(n, "on_stop", mode);
+    if (mode == "detach" || mode == "keep") {
+      cfg.on_stop_keep = mode == "keep";
+    } else {
+      problem(std::format(
+          "on_stop: '{}' is not detach or keep; using detach", mode));
+    }
+  }
+
   // Autoreload with nothing to reload from. Turned off rather than
   // refused: the box still filters, and a watcher polling the empty
   // string would have reported itself on while reloading nothing.

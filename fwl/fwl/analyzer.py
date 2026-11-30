@@ -102,6 +102,7 @@ def analyze(program: ast.Program) -> ast.Program:
   declared = _collect_declared_zones(program)
   endpoint_zones = _collect_endpoint_zones(program, declared)
   _check_xdp_zone_bindings(program, declared, endpoint_zones)
+  _imply_source_checks(program)
   # TABLES.md: tables are bundle-global, so they resolve once over the
   # whole unit and before any per-zone pass — which is also what lets a
   # reference from a shared helper resolve at all. The pass stamps each
@@ -833,6 +834,28 @@ def _check_hook_constructs(
           f"(ClusterIP), not policy"
         ),
         span=span,
+      ))
+
+
+def _imply_source_checks(program: ast.Program) -> None:
+  """Give a source-checked endpoints zone with no @tc_ingress block one.
+
+  The source check runs in the program on what a pod sends. A zone
+  whose policy writes no such block would otherwise have nothing on
+  that hook and its pods could send from any address -- which every
+  check that reads a pod by its address (another pod's hook, another
+  node, an ipBlock) would believe. The block given is empty: it checks
+  and allows, which is what no block did, minus the forgery. Idempotent,
+  because a program may be analyzed twice.
+  """
+  have = {zp.zone_name for zp in program.programs
+          if zp.hook.kind == ast.HOOK_TC_INGRESS}
+  for e in program.endpoints:
+    if e.source_check and e.name not in have:
+      program.programs.append(ast.ZoneProgram(
+        hook=ast.Hook(interface=e.name, span=e.span,
+                      kind=ast.HOOK_TC_INGRESS),
+        implied=True,
       ))
 
 

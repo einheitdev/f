@@ -1,0 +1,16 @@
+name: "a link-local source to a global destination is dropped"
+# No router forwards a link-local source, and delivery would.
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:244::10"]
+test_packet:
+  builder: tcp6(src_ip="fe80::1:2", dst_ip="fd00:244::20", dst_port=80)
+
+expected:
+  bpf_action: drop
+  spoof_stats: {src6: 1}

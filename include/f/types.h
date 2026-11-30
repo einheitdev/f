@@ -214,6 +214,22 @@ enum FwlEpStat : uint32_t {
   kFwlEpStatSlots = 4,
 };
 
+// `fwl_ep_guard` slots: what an endpoint's source check dropped
+// (per-CPU u64). The emitter's FWL_EP_GUARD_* #defines; a frame the
+// check passes is not counted.
+enum FwlEpGuard : uint32_t {
+  // IPv4 (or ARP) from an address fd has not recorded for this veth.
+  kFwlEpGuardSrc4 = 0,
+  // IPv6 from an address fd has not recorded for this veth, or a
+  // link-local / unspecified source used for anything but the link.
+  kFwlEpGuardSrc6 = 1,
+  // An ARP whose sender address is not the endpoint's.
+  kFwlEpGuardArp = 2,
+  // Neither IPv4, IPv6 nor ARP, or a VLAN tag: nothing a pod sends.
+  kFwlEpGuardL2 = 3,
+  kFwlEpGuardSlots = 4,
+};
+
 // `LpmKey`, `RuleKey`, `RuleValue`, `RuleCounter`, `FwConfig`, `Action`,
 // `Event` and `EventType` were here. They described the map and ring
 // ABI of `bpf/fw.bpf.c`, the v0.1 single-program datapath, and went

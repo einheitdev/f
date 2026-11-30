@@ -1,0 +1,15 @@
+name: "a pod fd recorded with IPv4 only sends no global IPv6"
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+test_packet:
+  builder: udp6(src_ip="fd00:244::10", dst_ip="fd00:244::20", dst_port=53)
+
+expected:
+  bpf_action: drop
+  spoof_stats: {src6: 1}

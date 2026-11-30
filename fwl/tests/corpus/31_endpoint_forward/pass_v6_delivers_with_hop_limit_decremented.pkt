@@ -7,6 +7,7 @@ source_fw: |
   redirect to pods
 
 hook: tc_ingress
+sender: vfe
 endpoints:
   - ifname: vfe
     addrs: ["10.244.0.10", "fd00:244::10"]

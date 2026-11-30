@@ -1,0 +1,16 @@
+name: "an ARP claiming another pod's address is dropped"
+# What poisons a neighbour table, refused before it reaches one.
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:244::10"]
+test_packet:
+  builder: eth(ethertype=0x0806, payload_hex="00010800060400010200000001020af400140000000000000af40001")
+
+expected:
+  bpf_action: drop
+  spoof_stats: {arp: 1}

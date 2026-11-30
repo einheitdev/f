@@ -14,6 +14,8 @@
 
 `deploy/k8s/f-cni.yaml` is the DaemonSet, its RBAC and `fd`'s configuration. The pod's init containers copy `f-cni` onto the node, mount a bpffs at `/sys/fs/bpf` if the node has none, and compile the empty cluster's policy (`f-agent --bootstrap`) so `fd` has a bundle to boot; `fd` and `f-agent` then run side by side. The agent writes the CNI configuration (`/etc/cni/net.d/05-f.conflist`) only once `fd` runs the cluster policy, so the kubelet reports the node's network ready exactly when an ADD can succeed.
 
+The bundle is **endpoints only**: the pods' veths are its only hooks, and `fd` attaches nothing to the node's own interfaces. `fd` is armed -- `fctl health` exits 0, `net.ipv4.ip_forward` is 1 -- when the endpoint programs are loaded, before the first pod exists; every pod is policed from its first packet because each attach is all or nothing (`docs/FWL_V04_SPEC.md`, "Attaching at runtime").
+
 The agent runs in the compiler image (`f-compiler`), not in `fd`'s, because it compiles: it is the compiler sidecar of RELEASE_GAP_MAP I-B3, and `fd`'s privileged image stays without a toolchain. It hands `fd` each bundle through `kLoadBundle` (opcode 28; `fctl load <version>`), which stages, applies and commits a bundle already on disk exactly as a reload does after its own compile.
 
 ## Installing
@@ -104,7 +106,19 @@ drop if ident(pkt.src_ip, ipcache) in iso_eg and not (<the sender's egress rules
 allow
 ```
 
-One rule of a policy is `(pkt.endpoint in s_subject and ident(pkt.src_ip, ipcache) in s_peer and pkt.proto == tcp and pkt.dst_port == 80)`, read from whichever side of the connection the hook is on. The node's uplink gets an `@xdp` block that only counts: a pass that matched no rule creates no conntrack entry, so nothing arriving there reads `established` at a pod before its policy has seen it.
+One rule of a policy is `(pkt.endpoint in s_subject and ident(pkt.src_ip, ipcache) in s_peer and pkt.proto == tcp and pkt.dst_port == 80)`, read from whichever side of the connection the hook is on. Nothing is attached to the node's own interfaces: what arrives there is the stack's until it is delivered to a pod's veth, where the pod's `@tc_egress` program judges it.
+
+### Source addresses
+
+A pod may send only from the address f-cni gave it. The zone's source check -- on by default for every endpoints zone, `docs/FWL_V04_SPEC.md` "Source addresses" -- runs in the pod's `@tc_ingress` program before any rule and drops, and counts in `fwl_ep_guard`, a frame whose source is not the address `fd` recorded for **that veth** at `endpoint attach ... ip`. ARP must claim the pod's own address (or be a probe from 0.0.0.0); IPv6 link-local and `::` sources are let through to the node only (neighbour discovery, router solicitation, duplicate-address detection); VLAN tags and other EtherTypes are dropped. A pod has no DHCP: f-cni assigns its address.
+
+This is what the rest of the policy stands on:
+
+- **ipBlock peers** are matched by address (the `cidrcache`), at the sender's hook as much as at the receiver's: without the check, a pod outside an allowed block could send from an address inside it. `agent/tests/test_oracle.py` holds exactly that case, and goes red with the check removed.
+- **Every check by address** -- the receiver's hook reading the sender from the ipcache, the other node's hooks, kube-proxy's DNAT -- believes the source.
+- **Conntrack** is keyed by addresses and ports: without the check, a pod could inject into another pod's established connection.
+
+`einheit-f show endpoints` (`spoofed`) shows the tally; `kubectl -n kube-system logs ds/f -c fd` shows nothing per packet.
 
 ### Where each direction is enforced, and why twice
 
@@ -171,8 +185,8 @@ IV-A3's `redirect to pods` -- delivering pod -> pod in the datapath, past the no
 ## Verified
 
 - **Unit:** `tests/test_cni_*.cc` (spec shapes, IPAM idempotence, exhaustion, release and reuse order, every verb against a fake kernel and a fake `fd`, ZMTP against libzmq); `agent/tests` (translation and churn, the reconciler's ordering against a fake `fd`, the informer against a fake API server including 410 Gone, the oracle and its corpus).
-- **System, as root:** `tests/system/test_cni.py` -- the real `fd` in a node namespace, the real `f-cni` executed as a runtime does, the agent's translation and reconciler: ADD, relabel, one compile per policy change and none per pod, DEL, CHECK, STATUS, and re-attach after an `fd` restart.
-- **A real cluster:** `tests/e2e/kind_cni.py`, kind with two nodes and no other CNI: nodes Ready and CoreDNS addressed by f-cni; pod -> pod on a node and across, by IP, ClusterIP and DNS; a NetworkPolicy enforced on the same node and across, one compile per node; scaling a Deployment 2 -> 6 -> 1 -> 3 with no compile and every replica policed; deletion restoring traffic; agent and `fd` restarts; egress through Services.
+- **System, as root:** `tests/system/test_cni.py` -- the real `fd` in a node namespace, the real `f-cni` executed as a runtime does, the agent's translation and reconciler: ADD, relabel, one compile per policy change and none per pod, DEL, CHECK, STATUS, and re-attach after an `fd` restart. `tests/system/test_endpoint_robust.py` -- an endpoints-only bundle arms with no XDP interface while one whose only XDP zone is absent is still refused; a forged source is dropped and counted while the real one passes; a deleted veth's endpoint is dropped and its address reused; a clean restart under `on_stop: keep` loses nothing of a 1 kHz stream (against ~300 ms under `detach`), adopts every endpoint and keeps denying; an uninstall detaches even under `keep`.
+- **A real cluster:** `tests/e2e/kind_cni.py`, kind with two nodes and no other CNI: nodes Ready and CoreDNS addressed by f-cni; pod -> pod on a node and across, by IP, ClusterIP and DNS; a NetworkPolicy enforced on the same node and across, one compile per node; scaling a Deployment 2 -> 6 -> 1 -> 3 with no compile and every replica policed; deletion restoring traffic; agent restarts; every `fd` restarted while pods are probed throughout (288 allowed probes, none failed, no denied probe passed, every endpoint adopted, no agent re-attach); egress through Services; and the uninstall, after which neither node has `05-f.conflist` or `/opt/cni/bin/f-cni`. 9/9 on 2026-11-30.
 
 ## Operating
 
@@ -184,7 +198,23 @@ $ kubectl -n kube-system exec ds/f -c fd -- einheit-f show table iso_in
 $ kubectl -n kube-system exec ds/f -c agent -- cat /var/lib/f/agent/loaded.json   # selectors, by name
 ```
 
-A clean stop of `fd` (a DaemonSet update) takes every endpoint off and lowers `net.ipv4.ip_forward`: the node stops forwarding pod traffic until the new `fd` is up and the agent has re-attached the endpoints, a few seconds. A crash leaves them attached and policed. Both are `fd`'s fail-closed rules (`docs/FWL_V04_SPEC.md`, "Attaching at runtime").
+**Restarts are not outages.** The DaemonSet runs `fd` with `on_stop: keep`: a clean stop (a DaemonSet update, a `kubectl delete pod`) leaves every pod's veth policed by the last policy, the endpoint record in `/run/f` and `net.ipv4.ip_forward` as they are, exactly as a crash would, and the next `fd` adopts the endpoints onto its bundle's programs. Measured with a 1 kHz UDP stream between two pods across `SIGTERM` and a new `fd` (`tests/system/test_endpoint_robust.py`): no packet lost, against a gap of about 260-300 ms under the appliance's default `on_stop: detach` -- and on a node that gap ran on until the agent re-attached every pod. While no `fd` runs, nothing changes: an ADD is answered "try again later" (CNI error 11) and the kubelet retries, and policy edits wait for the new `fd`.
+
+**A pod deleted without a DEL** -- a runtime crash, a node hard-reset under the kubelet -- takes its veth with it; `fd` sees the link go (RTNETLINK) and drops the endpoint, its identity and its address entries within a few hundred milliseconds, so the address can be given to the next pod. `kubectl -n kube-system logs ds/f -c fd | grep "endpoint audit: dropped"` shows each.
+
+## Switching CNIs
+
+**Removing f.** `kubectl delete -f deploy/k8s/f-cni.yaml`. As each node's pod stops, the agent's preStop hook (`f-agent --pre-stop`) asks the API whether its DaemonSet is being deleted -- gone, marked for deletion, or the agent's own RBAC already gone -- and only then removes `/etc/cni/net.d/05-f.conflist` (if it names f-cni), `/opt/cni/bin/f-cni` and the agent's routes to the other nodes' pods, and tells `fd` to detach everything at its stop, overriding `on_stop: keep`. A DaemonSet update is not a deletion, so it keeps the configuration: removing it then would make the node NotReady for the restart. If the API cannot be asked, the hook keeps everything and says so (`kubectl logs` of the stopping pod); remove the two files by hand. On a node with the `.deb`, `apt remove f-firewall` removes the same two files (postrm), and nothing of another CNI's.
+
+After the removal:
+
+- `fd`'s stop lowered `net.ipv4.ip_forward` (f no longer filters, so it no longer forwards). The next CNI or the node's own sysctl configuration raises it; on a bare node, `sysctl -w net.ipv4.ip_forward=1`.
+- The pods that were running keep f's veths and addresses until they are recreated, now unpoliced. Recreate them (`kubectl rollout restart`, or drain each node) once the next CNI is installed.
+- f's pins under `/sys/fs/bpf/f` hold no program and go at the next reboot; `rm -rf /sys/fs/bpf/f` removes them now. `/var/lib/f` (identities, the policy history) is left, as the `.deb` leaves it.
+
+**Installing f in another CNI's place.** Remove the other CNI as its documentation says, including its configuration in `/etc/cni/net.d` -- a conflist that sorts before `05-f.conflist` wins -- then apply `f-cni.yaml` and recreate the pods. `fd` refuses to attach to a veth that already runs another program (it names it), so a pod still on the old CNI's datapath is left alone rather than double-policed.
+
+**Coming back to f** after removing it is a plain install: the start finds no record and no marker, and fails closed until it is armed.
 
 ## Not done yet
 
@@ -194,8 +224,7 @@ Against "replace Cilium in a basic cluster":
 - **Encapsulation** (VXLAN / GENEVE) for nodes not on one L2, and with it cluster-wide identity allocation.
 - **Masquerade** of pod traffic leaving the cluster. Pods reach other pods, Services and nodes; reaching the internet needs the network to route the pod CIDR, or SNAT that f does not do yet.
 - **IPv6 / dual stack**, SCTP.
-- **An endpoints-only bundle**: today the generated policy also attaches a counting `@xdp` program to the node's uplink, because `fd` counts XDP interfaces to decide that it is armed.
-- **Uninstall**: deleting the DaemonSet leaves `05-f.conflist` behind, so new pods fail ADD until it is removed.
+- **Per-endpoint source exceptions**: the source check is per zone (`source_check = off`), not per pod; a pod that routes for others needs its own zone.
 - **Scale**: rules are walked first-match per packet; the (selector, proto, port) lowering into a lookup map is designed (`docs/FWL_V04_SPEC.md`) and not built. tcx attach costs 50-70 ms per pod.
-- **Observability**: per-flow verdicts, Hubble-grade export, `fctl health` for endpoints.
+- **Observability**: per-flow verdicts, Hubble-grade export, a per-pod spoof tally (`fwl_ep_guard` is per node).
 - **Conformance**: the upstream NetworkPolicy and Service e2e suites have not been run.

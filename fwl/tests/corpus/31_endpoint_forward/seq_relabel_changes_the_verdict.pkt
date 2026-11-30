@@ -25,6 +25,7 @@ source_fw: |
   default drop
 
 hook: tc_ingress
+sender: vfe
 table_data:
   ipcache: ["10.244.0.20/32=2000", "10.244.0.30/32=3000"]
   sel_api: [2000]

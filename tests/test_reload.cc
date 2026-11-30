@@ -183,6 +183,31 @@ TEST(ZoneBundleRouting, AV01ManifestIsNotABundle) {
   fs::remove_all(tmp);
 }
 
+TEST(ZoneBundleRouting, AnEndpointsOnlyBundleIsABundle) {
+  // A Kubernetes node's policy: no @xdp block, its tc programs under
+  // `endpoints`. An empty `programs` with no endpoint program is still
+  // not one.
+  auto tmp = fs::temp_directory_path() / "fwl_endpoints_only_detect";
+  fs::remove_all(tmp);
+  fs::create_directories(tmp);
+  json manifest = {
+      {"version", "0.4"},
+      {"zones", json::array()},
+      {"programs", json::array()},
+      {"endpoints",
+       {{"zones", {"pods"}},
+        {"programs",
+         {{{"zone", "pods"}, {"hook", "tc_ingress"},
+           {"object", "pods.tc_ingress.bpf.o"}}}}}},
+  };
+  WriteFile(tmp / "manifest.json", manifest.dump());
+  EXPECT_TRUE(IsMultiZoneBundle(tmp.string()));
+  manifest["endpoints"]["programs"] = json::array();
+  WriteFile(tmp / "manifest.json", manifest.dump());
+  EXPECT_FALSE(IsMultiZoneBundle(tmp.string()));
+  fs::remove_all(tmp);
+}
+
 TEST(ZoneBundleRouting, MissingManifestIsNotMultiZone) {
   auto tmp = fs::temp_directory_path() / "fwl_nomanifest_detect";
   fs::remove_all(tmp);

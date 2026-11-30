@@ -1,0 +1,37 @@
+name: "a pod forging another pod's address is dropped, not delivered"
+# vfe sends as vapi. The address is in the maps -- vapi's, under
+# vapi's veth -- so a check that asked only "is it a pod's" would
+# pass it; the check asks whose veth.
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  redirect to pods
+
+hook: tc_ingress
+sender: vfe
+endpoints:
+  - ifname: vfe
+    addrs: ["10.244.0.10", "fd00:244::10"]
+    mac: "02:00:00:00:01:02"
+    host_mac: "02:00:00:00:01:01"
+    ident: 1234
+  - ifname: vapi
+    addrs: ["10.244.0.20", "fd00:244::20"]
+    mac: "02:00:00:00:02:02"
+    host_mac: "02:00:00:00:02:01"
+    ident: 2000
+  - ifname: vdb
+    addr: "10.244.0.30"
+    mac: "02:00:00:00:03:02"
+    host_mac: "02:00:00:00:03:01"
+    ident: 3000
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.20", dst_ip="10.244.0.30", dst_port=80)
+
+expected:
+  bpf_action: drop
+  spoof_stats: {src4: 1}
+  delivered_to: none
+  endpoint_stats: {}

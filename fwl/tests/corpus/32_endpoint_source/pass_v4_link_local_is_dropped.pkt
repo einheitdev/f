@@ -1,0 +1,17 @@
+name: "an IPv4 link-local source is dropped"
+# 169.254.1.1 is the pod's gateway, a route and never a source; no pod
+# has a 169.254/16 address of its own.
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:244::10"]
+test_packet:
+  builder: tcp(src_ip="169.254.7.7", dst_ip="10.244.0.20", dst_port=80)
+
+expected:
+  bpf_action: drop
+  spoof_stats: {src4: 1}

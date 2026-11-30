@@ -443,6 +443,28 @@ TEST(ConntrackConfigTest, TimeoutAndSweepRoundTrip) {
   std::filesystem::remove(path);
 }
 
+TEST(OnStopConfigTest, DetachIsTheDefaultAndKeepIsRead) {
+  auto none = ParseConfigString("log_level: info\n");
+  ASSERT_TRUE(none.has_value());
+  EXPECT_FALSE(none->on_stop_keep);
+  auto keep = ParseConfigString("on_stop: keep\n");
+  ASSERT_TRUE(keep.has_value());
+  EXPECT_TRUE(keep->on_stop_keep);
+  EXPECT_TRUE(keep->problems.empty());
+  auto detach = ParseConfigString("on_stop: detach\n");
+  ASSERT_TRUE(detach.has_value());
+  EXPECT_FALSE(detach->on_stop_keep);
+}
+
+TEST(OnStopConfigTest, AnUnknownValueIsNamedAndDetaches) {
+  // The safe reading of a typo is the appliance's stop.
+  auto cfg = ParseConfigString("on_stop: linger\n");
+  ASSERT_TRUE(cfg.has_value());
+  EXPECT_FALSE(cfg->on_stop_keep);
+  ASSERT_EQ(cfg->problems.size(), 1u);
+  EXPECT_NE(cfg->problems[0].find("linger"), std::string::npos);
+}
+
 TEST(ConntrackConfigTest, DefaultsAreTheDocumentedOnes) {
   auto cfg = ParseConfigString("log_level: info\n");
   ASSERT_TRUE(cfg.has_value());

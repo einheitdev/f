@@ -1,14 +1,18 @@
 name: "an 802.1Q-tagged frame is not delivered"
 # Its next hop is a property of its VLAN, which a pod's veth does not
-# have; the stack decides.
+# have; the stack decides. With the zone's source check on, the check
+# drops a tagged frame before delivery is asked
+# (32_endpoint_source/pass_tagged_frame_is_dropped), so this case turns
+# it off to reach the delivery's own answer.
 source_fw: |
-  endpoints pods
+  endpoints pods { source_check = off }
 
   @tc_ingress(pods)
   drop if pkt.proto == tcp and pkt.dst_port == 22
   redirect to pods
 
 hook: tc_ingress
+sender: vfe
 endpoints:
   - ifname: vfe
     addrs: ["10.244.0.10", "fd00:244::10"]

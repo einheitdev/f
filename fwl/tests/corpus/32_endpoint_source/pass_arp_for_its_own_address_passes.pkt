@@ -1,0 +1,17 @@
+name: "an ARP from the pod's own address passes the check and the policy"
+# The node resolving a pod, and the pod answering: the reply's sender
+# is the pod's address. ARP then takes the prelude's non-IP way out.
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  default drop
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:244::10"]
+test_packet:
+  builder: eth(ethertype=0x0806, payload_hex="00010800060400010200000001020af4000a0000000000000af40001")
+
+expected:
+  bpf_action: allow
+  spoof_stats: {}

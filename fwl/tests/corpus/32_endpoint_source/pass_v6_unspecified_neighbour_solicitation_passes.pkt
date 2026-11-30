@@ -1,0 +1,17 @@
+name: "a duplicate-address probe from :: passes"
+# RFC 4862 DAD: the one thing an address that is not yet anyone's may
+# be used for.
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:244::10"]
+test_packet:
+  builder: icmp6(src_ip="::", dst_ip="ff02::1:ff00:10", type=135)
+
+expected:
+  bpf_action: allow
+  spoof_stats: {}

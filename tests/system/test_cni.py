@@ -186,7 +186,7 @@ class World:
     self.cluster.nodes["n1"] = model.Node("n1", (NODE_IP,), PODCIDR)
     self.cluster.namespaces["web"] = model.Namespace(
       "web", {"kubernetes.io/metadata.name": "web"})
-    self.config = translate.Config(node_name="n1", uplink="eth0",
+    self.config = translate.Config(node_name="n1",
                                    table_dir=str(work / "tables"))
     self.paths = reconcile.Paths(state_dir=str(work / "agent"),
                                  compiled_dir=str(work / "bundles"),

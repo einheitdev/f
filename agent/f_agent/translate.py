@@ -83,7 +83,6 @@ VIPS_MAX = 16384
 class Config:
   """What the translation needs to know about this node."""
   node_name: str = ""
-  uplink: str = "eth0"
   table_dir: str = "/var/lib/f/tables"
   zone: str = "pods"
   # `redirect to <zone>` (IV-A3 delivery) for an admitted packet, where
@@ -421,14 +420,11 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
     out.append(_table(name, "ident", SELECTOR_MAX, config.table_dir))
   admit = f"redirect to {config.zone}" if config.deliver else "allow"
   out += [
-    f"zone uplink = [{config.uplink}]",
+    "# The pods' veths are the only hooks: an endpoints-only bundle. Each",
+    "# pod may send only from the address f-cni gave it (the zone's",
+    "# source check, on by default), which is what lets every check below",
+    "# read a sender's identity by its address.",
     f"endpoints {config.zone}",
-    "",
-    "# The node's own interface: counted, never judged. A pass that",
-    "# matched no rule creates no conntrack entry, so nothing arriving",
-    "# here reads `established` at a pod before its policy has seen it.",
-    "@xdp(uplink)",
-    "count uplink_packets",
     "",
     "# What a pod sends: its egress policy, then the destination's",
     "# ingress policy, before conntrack admits the flow.",

@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
 #include <format>
 #include <fstream>
 #include <print>
@@ -55,6 +56,16 @@ auto RunEngine(const std::string& sock_addr,
   engine.endpoints.record_path = f::kEndpointsPath;
   if (auto pref = f::ParseTcModePreference(cfg.endpoints_tc); pref) {
     engine.endpoints.preference = *pref;
+  }
+  // What a clean stop leaves (fd.yaml `on_stop`), and the two markers
+  // that tell a start a datapath was kept and a stop that f is being
+  // uninstalled. Before EngineInit, which reads the first.
+  engine.keep_datapath_on_stop = cfg.on_stop_keep;
+  engine.kept_marker_path = f::kDatapathKeptPath;
+  engine.uninstall_marker_path = f::kUninstallMarkerPath;
+  if (cfg.on_stop_keep) {
+    spdlog::info("on_stop: keep -- a clean stop leaves the datapath "
+                 "attached for the next start to adopt");
   }
   // Set before EngineInit, because EngineInit is where the guard runs
   // and the guard runs before anything opens the bundle.
@@ -270,6 +281,18 @@ int main(int argc, char** argv) {
   // to close the box because a stale pid file looks like a running
   // engine is the failure this subcommand exists to prevent.
   if (sub->get_name() == "close-forwarding") {
+    // With `on_stop: keep` the datapath a stopped fd leaves is still
+    // filtering, which is the point of the setting; closing the box
+    // under it would be the outage it exists to avoid. The marker is
+    // written only by a stop that kept it, never by an uninstall.
+    std::error_code ec;
+    if (cfg.on_stop_keep &&
+        std::filesystem::exists(f::kDatapathKeptPath, ec)) {
+      spdlog::info(
+          "forwarding: left as it is (on_stop: keep, and the stopped "
+          "fd's datapath is still attached and filtering).");
+      return 0;
+    }
     f::RouteMgr route;
     auto wrote = route.WriteForwarding(false);
     if (!wrote) {

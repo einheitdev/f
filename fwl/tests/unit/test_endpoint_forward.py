@@ -189,16 +189,29 @@ class TestTheEmitter:
     meta = cli._manifest_endpoints(program, {})
     assert meta["addr_maps"] == {"v4": emitter.EP_ADDR_MAP4,
                                  "v6": emitter.EP_ADDR_MAP6,
-                                 "stats": emitter.EP_STATS_MAP}
+                                 "stats": emitter.EP_STATS_MAP,
+                                 "guard": emitter.EP_GUARD_MAP}
     assert meta["addr_max"] == emitter.EP_ADDR_MAP_MAX
     by = {(p["zone"], p["hook"]): p for p in meta["programs"]}
     assert by[("vms", "tc_ingress")]["delivers"] == ["vms", "pods"]
     assert by[("pods", "tc_egress")]["delivers"] == []
 
   def test_no_delivery_no_address_maps(self):
+    # Neither delivery nor a source check: nothing reads an address.
+    meta = cli._manifest_endpoints(_analyze(
+      "endpoints pods { source_check = off }\n@tc_ingress(pods)\nallow\n"),
+      {})
+    assert meta["addr_maps"] is None
+    assert meta["source_check"] == []
+
+  def test_a_source_check_alone_names_the_maps_and_no_tally(self):
     meta = cli._manifest_endpoints(
       _analyze("endpoints pods\n@tc_ingress(pods)\nallow\n"), {})
-    assert meta["addr_maps"] is None
+    assert meta["addr_maps"] == {"v4": emitter.EP_ADDR_MAP4,
+                                 "v6": emitter.EP_ADDR_MAP6,
+                                 "stats": None,
+                                 "guard": emitter.EP_GUARD_MAP}
+    assert meta["source_check"] == ["pods"]
 
 
 class TestTheEndpointTable:

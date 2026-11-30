@@ -1376,6 +1376,9 @@ auto CloseZoneBundle(ZoneBundleHandles& handles) -> void {
   handles.endpoint_addr6_fd = -1;
   handles.endpoint_stats_fd = -1;
   handles.endpoint_addr_max = 0;
+  handles.endpoint_delivers = false;
+  handles.endpoint_source_checked.clear();
+  handles.endpoint_guard_fd = -1;
   handles.endpoint_zone_ids.clear();
 }
 
@@ -1534,11 +1537,22 @@ auto LoadEndpointPrograms(
   std::string addr4_name;
   std::string addr6_name;
   std::string stats_name;
+  std::string guard_name;
   if (em.contains("addr_maps") && em["addr_maps"].is_object()) {
     const auto& am = em["addr_maps"];
     addr4_name = am.value("v4", std::string{});
     addr6_name = am.value("v6", std::string{});
-    stats_name = am.value("stats", std::string{});
+    stats_name = am.value("stats", json()).is_string()
+                     ? am["stats"].get<std::string>()
+                     : std::string{};
+    guard_name = am.value("guard", json()).is_string()
+                     ? am["guard"].get<std::string>()
+                     : std::string{};
+  }
+  for (const auto& z : em.value("source_check", json::array())) {
+    if (z.is_string()) {
+      handles.endpoint_source_checked.push_back(z.get<std::string>());
+    }
   }
   handles.endpoint_addr_max = em.value("addr_max", 0u);
   if (manifest.contains("zone_ids") && manifest["zone_ids"].is_object()) {
@@ -1626,6 +1640,13 @@ auto LoadEndpointPrograms(
     if (!stats_name.empty() && handles.endpoint_stats_fd < 0) {
       handles.endpoint_stats_fd = FindMap(obj, stats_name.c_str());
     }
+    if (!guard_name.empty() && handles.endpoint_guard_fd < 0) {
+      handles.endpoint_guard_fd = FindMap(obj, guard_name.c_str());
+    }
+    if (p.value("delivers", json::array()).is_array() &&
+        !p["delivers"].empty()) {
+      handles.endpoint_delivers = true;
+    }
     spdlog::info("loaded endpoints zone '{}' {} ({}, prog id {}); "
                  "attached at runtime", zone, hook_name, ep.name,
                  ep.prog_id);
@@ -1645,6 +1666,15 @@ auto LoadEndpointPrograms(
                     "'{}' / '{}' and no endpoint object declares them, so "
                     "every delivery would fall to the stack", bundle_dir,
                     addr4_name, addr6_name));
+  }
+  // A zone whose source check reads maps no object declares would drop
+  // everything its pods send; refusing the load says why first.
+  if (!handles.endpoint_source_checked.empty() &&
+      (handles.endpoint_addr4_fd < 0 || handles.endpoint_addr6_fd < 0)) {
+    return Failed(
+        std::format("bundle {}: endpoints zone(s) check their pods' "
+                    "source addresses and no endpoint object declares "
+                    "the address maps", bundle_dir));
   }
   return std::nullopt;
 }
@@ -2348,7 +2378,16 @@ auto LoadZoneBundle(std::string_view bundle_dir,
   // makes the cold-boot path exit loudly instead of coming up naked.
   // The common cause is compiling a bundle on a host without clang,
   // which emits `"object": null` for every zone.
-  if (handles.programs.empty()) {
+  // An endpoints-only bundle -- the shape of a Kubernetes node's
+  // policy, whose pods' veths are its only hooks -- names no @xdp block
+  // at all and is armed by its endpoint programs. That is a manifest
+  // with an EMPTY program list and loaded tc programs, which is a
+  // different thing from a manifest that lists XDP programs and yields
+  // none: the rule above still holds for the second.
+  const bool endpoints_only =
+      manifest.value("programs", json::array()).empty() &&
+      !handles.endpoint_programs.empty();
+  if (handles.programs.empty() && !endpoints_only) {
     return bail(BpfError::kLoadFailed,
         std::format("bundle {} has no loadable zone programs "
                     "(every manifest entry lacks a compiled "
@@ -2381,7 +2420,7 @@ auto LoadZoneBundle(std::string_view bundle_dir,
     attached += p.ifindexes.size();
     bare.push_back(std::format("{} [{}]", p.zone, Join(p.interfaces)));
   }
-  if (attached == 0) {
+  if (attached == 0 && !endpoints_only) {
     return bail(BpfError::kAttachFailed,
         std::format("bundle {} loaded {} zone program(s) but attached "
                     "to ZERO interfaces — the firewall would be "
@@ -2403,7 +2442,18 @@ auto LoadZoneBundle(std::string_view bundle_dir,
   // trade. A box that filters correctly and cannot resolve a name is
   // not a working appliance, and the alternative — carry on and log —
   // is precisely "report success having attached to nothing".
-  if (BundleDeclaresEgressTracker(bundle_dir)) {
+  if (endpoints_only && BundleDeclaresEgressTracker(bundle_dir)) {
+    // The tracker goes on the ports the XDP datapath is on, to give a
+    // flow this box originates a conntrack entry before its reply comes
+    // back through XDP. An endpoints-only bundle has no such port, and
+    // no reply of the node's own flows meets an f program there; every
+    // flow a pod is part of gets its entry from the `allow` that admits
+    // it in the pod's own tc program. Nothing to attach, and not a
+    // failure.
+    spdlog::info("bundle {}: endpoints only, so the egress tracker has no "
+                 "port to go on; the pods' own programs track their flows",
+                 bundle_dir);
+  } else if (BundleDeclaresEgressTracker(bundle_dir)) {
     std::vector<EgressTarget> targets;
     // Deduplicated: there is one egress chain per interface whatever
     // the zone list says, so an interface named by two zone programs
@@ -2490,8 +2540,12 @@ auto IsMultiZoneBundle(std::string_view bundle_dir) -> bool {
   // per @xdp block); the legacy single-program manifest has none.
   // "zones" stays empty when the source declares no named zones, so
   // it must not gate the routing signal for the cold-boot and
-  // hot-reload paths.
-  return !manifest.value("programs", json::array()).empty();
+  // hot-reload paths. An endpoints-only bundle (IV-A4) has no @xdp
+  // block and lists its tc programs under "endpoints" instead.
+  if (!manifest.value("programs", json::array()).empty()) return true;
+  const auto em = manifest.value("endpoints", json());
+  return em.is_object() &&
+         !em.value("programs", json::array()).empty();
 }
 
 auto DetachZoneBundle(const ZoneBundleHandles& handles) -> void {

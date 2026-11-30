@@ -1,0 +1,15 @@
+name: "a link-local source to a link-local destination passes"
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:244::10"]
+test_packet:
+  builder: icmp6(src_ip="fe80::1:2", dst_ip="fe80::1", type=135)
+
+expected:
+  bpf_action: allow
+  spoof_stats: {}

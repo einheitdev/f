@@ -235,10 +235,19 @@ class Datapath:
 
   def _run(self, node, hook, end, packet):
     n = self.nodes[node]
+    # What f-cni recorded for the pod's veth: its one address, which the
+    # @tc_ingress source check holds what it sends to.
     result = self.fwl.interpreter.evaluate_full(
       n[hook], packet, conntrack=n["ct"], table_data=n["tables"],
-      endpoint_ident=n["plan"].pod_idents[end.pod])
+      endpoint_ident=n["plan"].pod_idents[end.pod],
+      endpoint_addrs=(self._ip(end),))
     return result.action != self.fwl.interpreter.XdpAction.DROP
+
+  def forged(self, src, dst, proto, dport, as_ip):
+    """Whether `src`'s hook lets out a packet claiming to be `as_ip`."""
+    packet = self._packet(proto, as_ip, self._ip(dst), 40000, dport, True,
+                          False)
+    return self._run(self._node_of(src), "ingress", src, packet)
 
   def _packet(self, proto, src_ip, dst_ip, sport, dport, syn, ack):
     fields = {"proto": proto.lower(), "src_ip": src_ip, "dst_ip": dst_ip,

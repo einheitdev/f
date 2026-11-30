@@ -510,6 +510,18 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     ),
   ),
   _MapKind(
+    r"fwl_ep_guard", MapScope.SHARED,
+    "the source check's tally (per-endpoint anti-spoofing): per-CPU "
+    "counts of frames a pod sent from an address fd did not record for "
+    "its veth, by kind. A property of the node's datapath, read as one "
+    "figure",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "a tally of what the running programs dropped. A reload starts it "
+      "again, as it starts the zone counters"
+    ),
+  ),
+  _MapKind(
     r"fwl_endpoints", MapScope.SHARED,
     "the endpoint map (IV-A4): ifindex -> the identity of the endpoint "
     "on that interface, written by `fd` on `attach endpoint`. Keyed "
@@ -1165,7 +1177,7 @@ EP_ADDR_MAP_MAX = 4096
 
 # `fwl_ep_stats` slots. Read by name by the oracles and the system test
 # from these #defines, never restated.
-_EP_DECL = f"""\
+_EP_STATS_DECL = f"""\
 #ifndef TC_ACT_REDIRECT
 #define TC_ACT_REDIRECT 7
 #endif
@@ -1176,6 +1188,17 @@ _EP_DECL = f"""\
 #define FWL_EP_STAT_NOT_IP    3
 #define FWL_EP_STAT_SLOTS     4
 
+struct {{
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, FWL_EP_STAT_SLOTS);
+  __type(key, __u32);
+  __type(value, __u64);
+}} {EP_STATS_MAP} SEC(".maps");
+"""
+
+# The address maps themselves, which delivery and the source check
+# (below) both read: declared once in an object that does either.
+_EP_ADDR_DECL = f"""\
 // What `fd` writes per local endpoint address. `include/f/types.h`
 // EndpointAddrValue is the same 24 bytes, pinned by tests/test_types.cc.
 struct fwl_ep_addr {{
@@ -1203,13 +1226,6 @@ struct {{
   __type(value, struct fwl_ep_addr);
   __uint(max_entries, {EP_ADDR_MAP_MAX});
 }} {EP_ADDR_MAP6} SEC(".maps");
-
-struct {{
-  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-  __uint(max_entries, FWL_EP_STAT_SLOTS);
-  __type(key, __u32);
-  __type(value, __u64);
-}} {EP_STATS_MAP} SEC(".maps");
 """
 
 _EP_HELPERS = """\
@@ -1223,7 +1239,7 @@ static __always_inline void fwl_ep_stat(__u32 slot) {
 // of the endpoints zone the policy named: an address of another zone's
 // endpoint is not this redirect's to deliver. `peer` is a compile-time
 // constant: nonzero when the destination zone has no @tc_egress block
-// (see the comment above `_EP_DECL` in the emitter).
+// (see the comment above `_EP_STATS_DECL` in the emitter).
 //
 // The packet pointers are taken here, after the policy has run, from
 // the context: the prelude's are not in scope in a split pipeline's
@@ -1334,7 +1350,159 @@ def _emit_endpoint_delivery(
     fns.append(_EP_ZONE_TEMPLATE.format(
       zone=z, zone_id=log_abi.zone_id(z), peer=0 if policed else 1,
       how=how))
-  return _maybe_pin(_EP_DECL, pinned), _EP_HELPERS + "\n" + "\n".join(fns)
+  return (_maybe_pin(_EP_STATS_DECL, pinned),
+          _EP_HELPERS + "\n" + "\n".join(fns))
+
+
+# --- Per-endpoint anti-spoofing ----------------------------------------
+#
+# Every check after the sender's own hook reads a pod by its source
+# ADDRESS: the receiver's hook and every hook on another node look the
+# sender up in the ipcache (`ident(pkt.src_ip, ipcache)`), and an
+# ipBlock peer is an address range. A pod that forged another pod's
+# address would be judged as that pod everywhere but at its own veth.
+# So the @tc_ingress program of an endpoints zone -- what a pod sends --
+# first checks that the frame's source is an address `fd` recorded for
+# THIS veth (`endpoint attach ... ip`, `fwl_ep_addr4`/`6`, whose entry
+# carries the ifindex), and drops and counts it otherwise, before any
+# rule runs. On by default for every endpoints zone; `endpoints <zone>
+# { source_check = off }` turns it off, and the analyzer gives a zone
+# with no @tc_ingress block of its own one that only checks and allows.
+#
+# What passes, and why (FWL_V04_SPEC.md § Source addresses):
+#
+# - IPv4 whose source is this endpoint's recorded address. Nothing else:
+#   not 0.0.0.0 (a pod is addressed by IPAM and runs no DHCP client), not
+#   169.254/16 (the pod's gateway is a route, never a source).
+# - ARP whose sender address is this endpoint's, or 0.0.0.0 (an RFC 5227
+#   probe, which claims nothing): the node's neighbour table for this
+#   veth is the only thing an ARP reaches.
+# - IPv6 whose source is this endpoint's recorded address; a link-local
+#   source (fe80::/10) only to a link-local or multicast destination --
+#   neighbour discovery, router solicitation, MLD, all to the node --
+#   because a router must not forward a link-local source and delivery
+#   would; the unspecified source (::) only for a neighbour
+#   solicitation, which is duplicate-address detection.
+# - Nothing that is not IPv4, IPv6 or ARP, and no VLAN tag.
+#
+# A frame whose header the check cannot read is counted as L2.
+EP_GUARD_MAP = "fwl_ep_guard"
+
+_EP_GUARD_DECL = f"""\
+#define FWL_EP_GUARD_SRC4  0
+#define FWL_EP_GUARD_SRC6  1
+#define FWL_EP_GUARD_ARP   2
+#define FWL_EP_GUARD_L2    3
+#define FWL_EP_GUARD_SLOTS 4
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, FWL_EP_GUARD_SLOTS);
+  __type(key, __u32);
+  __type(value, __u64);
+}} {EP_GUARD_MAP} SEC(".maps");
+"""
+
+_EP_GUARD_HELPERS = """\
+static __always_inline int fwl_ep_guard_drop(__u32 slot) {
+  __u64 *c = bpf_map_lookup_elem(&fwl_ep_guard, &slot);
+  if (c) __sync_fetch_and_add(c, 1);
+  return 0;
+}
+
+// Whether `addr` is an IPv4 address fd recorded for interface `ifindex`.
+static __always_inline int fwl_ep_mine4(__be32 addr, __u32 ifindex) {
+  struct fwl_ep_addr *ep = bpf_map_lookup_elem(&fwl_ep_addr4, &addr);
+  return ep && ep->ifindex == ifindex;
+}
+
+// 1 when the frame's source is this endpoint's own (see the comment
+// above `_EP_GUARD_DECL` in the emitter for what passes); 0, counted,
+// when it is not. Reads the packet from the context, before the parse
+// prelude takes its pointers.
+static __always_inline int fwl_ep_source_ok(struct __sk_buff *ctx) {
+  void *data = (void *)(long)ctx->data;
+  void *data_end = (void *)(long)ctx->data_end;
+  __u32 ifindex = ctx->ifindex;
+  struct ethhdr *eth = data;
+  if ((void *)(eth + 1) > data_end || ctx->vlan_present)
+    return fwl_ep_guard_drop(FWL_EP_GUARD_L2);
+  if (eth->h_proto == bpf_htons(ETH_P_IP)) {
+    struct iphdr *ip = (void *)(eth + 1);
+    if ((void *)(ip + 1) > data_end)
+      return fwl_ep_guard_drop(FWL_EP_GUARD_L2);
+    if (fwl_ep_mine4(ip->saddr, ifindex))
+      return 1;
+    return fwl_ep_guard_drop(FWL_EP_GUARD_SRC4);
+  }
+  if (eth->h_proto == bpf_htons(ETH_P_IPV6)) {
+    struct ipv6hdr *ip6 = (void *)(eth + 1);
+    if ((void *)(ip6 + 1) > data_end)
+      return fwl_ep_guard_drop(FWL_EP_GUARD_L2);
+    __u8 *s6 = (__u8 *)&ip6->saddr;
+    __u8 *d6 = (__u8 *)&ip6->daddr;
+    if (s6[0] == 0xfe && (s6[1] & 0xc0) == 0x80) {
+      // Link-local: only to the link.
+      if (d6[0] == 0xff || (d6[0] == 0xfe && (d6[1] & 0xc0) == 0x80))
+        return 1;
+      return fwl_ep_guard_drop(FWL_EP_GUARD_SRC6);
+    }
+    __u64 hi, lo;
+    __builtin_memcpy(&hi, s6, 8);
+    __builtin_memcpy(&lo, s6 + 8, 8);
+    if ((hi | lo) == 0) {
+      // Unspecified: duplicate-address detection's solicitation only.
+      __u8 *icmp6 = (__u8 *)(ip6 + 1);
+      if (ip6->nexthdr == 58 && (void *)(icmp6 + 1) <= data_end &&
+          icmp6[0] == 135)
+        return 1;
+      return fwl_ep_guard_drop(FWL_EP_GUARD_SRC6);
+    }
+    struct fwl_ep_key6 k6 = {};
+    __builtin_memcpy(k6.addr, s6, 16);
+    struct fwl_ep_addr *ep = bpf_map_lookup_elem(&fwl_ep_addr6, &k6);
+    if (ep && ep->ifindex == ifindex)
+      return 1;
+    return fwl_ep_guard_drop(FWL_EP_GUARD_SRC6);
+  }
+  if (eth->h_proto == bpf_htons(ETH_P_ARP)) {
+    // Ethernet / IPv4 ARP: htype 1, ptype 0x0800, hlen 6, plen 4, then
+    // op, the sender's MAC and the sender's address at offset 14.
+    __u8 *arp = (__u8 *)(eth + 1);
+    if ((void *)(arp + 18) > data_end)
+      return fwl_ep_guard_drop(FWL_EP_GUARD_ARP);
+    if (arp[0] != 0 || arp[1] != 1 || arp[2] != 0x08 || arp[3] != 0 ||
+        arp[4] != 6 || arp[5] != 4)
+      return fwl_ep_guard_drop(FWL_EP_GUARD_ARP);
+    __be32 spa;
+    __builtin_memcpy(&spa, arp + 14, 4);
+    if (spa == 0 || fwl_ep_mine4(spa, ifindex))
+      return 1;
+    return fwl_ep_guard_drop(FWL_EP_GUARD_ARP);
+  }
+  return fwl_ep_guard_drop(FWL_EP_GUARD_L2);
+}
+"""
+
+_EP_GUARD_CALL = "  if (!fwl_ep_source_ok(ctx)) return TC_ACT_SHOT;\n"
+
+
+def source_checked(zp: ast.ZoneProgram,
+                   endpoints: list[ast.EndpointsDecl]) -> bool:
+  """Whether `zp` is a @tc_ingress block whose zone checks sources."""
+  if zp.hook.kind != ast.HOOK_TC_INGRESS:
+    return False
+  decl = next((e for e in endpoints if e.name == zp.zone_name), None)
+  return decl is not None and decl.source_check
+
+
+def guard_stat_names(c_source: str) -> dict[int, str]:
+  """Slot -> name for `fwl_ep_guard`, read off the emitted #defines."""
+  return {
+    int(n): name.lower() for name, n in re.findall(
+      r"#define FWL_EP_GUARD_(\w+)\s+(\d+)", c_source)
+    if name != "SLOTS"
+  }
 
 
 def endpoint_stat_names(c_source: str) -> dict[int, str]:
@@ -5293,6 +5461,12 @@ def _emit_zone_source(
   route_helpers = _emit_route_helpers(redirect_zones, iface_counts)
   ep_decl, ep_helpers = _emit_endpoint_delivery(
     deliveries, endpoints or [], pinned_shared)
+  # The address maps serve delivery and the source check alike; an
+  # object that does either declares them once.
+  guarded = target.is_tc and source_checked(zp, endpoints or [])
+  ep_addr_decl = (_maybe_pin(_EP_ADDR_DECL, pinned_shared)
+                  if deliveries or guarded else "")
+  guard_decl = _maybe_pin(_EP_GUARD_DECL, pinned_shared) if guarded else ""
 
   # Phase 5 NAT. Emit the maps + helpers when this program uses NAT, or
   # when forced (a bundle where some other zone does — so return traffic
@@ -5389,6 +5563,8 @@ def _emit_zone_source(
     for h in reachable
   )
   route_helpers += ep_helpers
+  if guarded:
+    route_helpers += _EP_GUARD_HELPERS
 
   # Tier 2 bucket helpers come after the counter array they may tick
   # the overflow slot in, and before any body that calls them.
@@ -5403,6 +5579,8 @@ def _emit_zone_source(
   if target.is_tc:
     tc_decl = _TC_DECL
     tc_pull = "  fwl_tc_linearize(ctx);\n"
+    if guarded:
+      tc_pull += _EP_GUARD_CALL
     if any(True for u in units for _ in analyzer.endpoint_reads(u)):
       endpoint_decl = _maybe_pin(
         _ENDPOINT_DECL_TEMPLATE.format(
@@ -5414,7 +5592,7 @@ def _emit_zone_source(
   maps_block = (
     f"{log_decl}{log_sample_decl}{counter_decl}{rl_maps}{geoip_block}"
     f"{table_block}{conntrack_decl}{nat_decl}{devmaps}{rl_t2_block}"
-    f"{endpoint_decl}{ep_decl}"
+    f"{endpoint_decl}{ep_addr_decl}{ep_decl}{guard_decl}"
   )
 
   if plan.split:

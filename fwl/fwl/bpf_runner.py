@@ -21,7 +21,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import log_abi
@@ -67,6 +67,10 @@ class RunResult:
   # program). Phase 5 output-packet verification compares this against
   # the .pkt's expected.output_packet.
   output_packet: bytes = b""
+  # Per-endpoint anti-spoofing: `fwl_ep_guard` slots this run moved
+  # (slot -> delta), empty for an object without the source check. The
+  # runner names the slots from the emitted #defines.
+  guard_deltas: dict[int, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -517,6 +521,7 @@ def _load_and_run_seq(
     # ever compared once a sequence step's `counter_changes` was
     # actually checked (it was accepted and ignored until then).
     prev_totals: dict[int, int] = {}
+    prev_guard = read_percpu_slots(libbpf, obj, b"fwl_ep_guard")
     for i, packet in enumerate(packets):
       if step_map_ops and i < len(step_map_ops) and step_map_ops[i]:
         updates, deletes = step_map_ops[i]
@@ -548,11 +553,16 @@ def _load_and_run_seq(
           if delta:
             counter_deltas[slot] = delta
         prev_totals = totals
+      guard = read_percpu_slots(libbpf, obj, b"fwl_ep_guard")
+      guard_deltas = {k: v - prev_guard.get(k, 0) for k, v in guard.items()
+                      if v - prev_guard.get(k, 0)}
+      prev_guard = guard
       results.append(RunResult(
         action=action,
         counter_deltas=counter_deltas,
         log_events=log_events,
         output_packet=out_packet,
+        guard_deltas=guard_deltas,
       ))
     return results
   finally:
@@ -576,6 +586,12 @@ BPF_PROG_TYPE_XDP = 6
 # the same place `fd` writes the identity of a real endpoint, keyed by
 # its veth's ifindex.
 TC_TEST_IFINDEX = 1
+# The same interface, for the endpoint address maps a source check reads
+# (`endpoint_addrs`). A name of its own so that the vacuity test that
+# moves the IDENTITY to the wrong ifindex moves only the identity: with
+# both moved, the source check would drop the case's packet and hide
+# the defect it plants.
+TC_TEST_ADDR_IFINDEX = TC_TEST_IFINDEX
 
 
 def _resolve_entry_prog(libbpf, obj) -> tuple[int, int]:
@@ -731,6 +747,31 @@ def _setup_ring_buffer(libbpf, obj, log_events, abi_errors):
   if not rb:
     return None
   return rb
+
+
+def read_percpu_slots(libbpf, obj, name: bytes,
+                      max_slots: int = 64) -> dict[int, int]:
+  """A per-CPU u64 array's every slot, summed across CPUs; {} if absent.
+
+  Totals since the object was loaded; a caller wanting one run's
+  effect subtracts the reading before it.
+  """
+  bpf_map = libbpf.bpf_object__find_map_by_name(obj, name)
+  if not bpf_map:
+    return {}
+  fd = libbpf.bpf_map__fd(bpf_map)
+  try:
+    nr_cpus = num_possible_cpus()
+  except OSError:
+    nr_cpus = 1
+  totals: dict[int, int] = {}
+  for slot in range(max_slots):
+    key = ctypes.c_uint32(slot)
+    buf = (ctypes.c_ubyte * (8 * nr_cpus))()
+    if libbpf.bpf_map_lookup_elem(fd, ctypes.byref(key), buf) != 0:
+      break
+    totals[slot] = sum(struct.unpack_from(f"<{nr_cpus}Q", bytes(buf)))
+  return totals
 
 
 def _read_counter_totals(

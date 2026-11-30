@@ -1,0 +1,15 @@
+name: "anything else from :: is dropped"
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:244::10"]
+test_packet:
+  builder: udp6(src_ip="::", dst_ip="ff02::1:2", src_port=546, dst_port=547)
+
+expected:
+  bpf_action: drop
+  spoof_stats: {src6: 1}

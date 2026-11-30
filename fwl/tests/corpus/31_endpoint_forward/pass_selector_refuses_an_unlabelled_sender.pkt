@@ -15,6 +15,7 @@ source_fw: |
   default drop
 
 hook: tc_ingress
+sender: vdb
 endpoint_ident: 3000
 table_data:
   sel_frontend: [1234]

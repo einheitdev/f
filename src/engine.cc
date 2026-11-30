@@ -817,23 +817,84 @@ auto AttachNeighMgr(Engine& e) -> void {
   }
 }
 
+auto JudgeArming(size_t xdp_programs, size_t xdp_interfaces,
+                 size_t endpoint_programs, size_t endpoints)
+    -> DatapathArming {
+  if (xdp_programs > 0) {
+    if (xdp_interfaces == 0) {
+      return {false,
+              "NO interface is running an f program, so nothing is being "
+              "filtered"};
+    }
+    if (endpoint_programs == 0) {
+      return {true, std::format("datapath armed on {} interface(s)",
+                                xdp_interfaces)};
+    }
+    return {true, std::format("datapath armed on {} interface(s) and {} "
+                              "endpoint(s)", xdp_interfaces, endpoints)};
+  }
+  if (endpoint_programs > 0) {
+    return {true, std::format("datapath armed: {} endpoint program(s) "
+                              "loaded, {} endpoint(s) attached",
+                              endpoint_programs, endpoints)};
+  }
+  return {false, "NO program is loaded, so nothing is being filtered"};
+}
+
+auto DatapathArmed(const Engine& e) -> DatapathArming {
+  return JudgeArming(e.zone_bundle.programs.size(), e.ifaces.count(),
+                     e.zone_bundle.endpoint_programs.size(),
+                     e.endpoints.endpoints.size());
+}
+
 auto SetForwardingFromDatapath(Engine& e, std::string_view when)
     -> void {
   // One fact, one knob. Not the zone count, not whether any zone
-  // redirects — the number of interfaces the KERNEL accepted an XDP
-  // program on. A policy analysis can be wrong about whether this box
-  // routes; this cannot be wrong about whether it filters.
-  if (e.ifaces.count() > 0) {
-    e.route.SetForwarding(
-        true, std::format("{}: datapath armed on {} interface(s)",
-                          when, e.ifaces.count()));
-  } else {
-    e.route.SetForwarding(
-        false,
-        std::format("{}: NO interface is running an f program, so "
-                    "nothing is being filtered",
-                    when));
+  // redirects — what the KERNEL accepted: XDP programs on interfaces,
+  // or the endpoint programs every pod's veth gets on attach. A policy
+  // analysis can be wrong about whether this box routes; this cannot
+  // be wrong about whether it filters.
+  const auto arming = DatapathArmed(e);
+  e.route.SetForwarding(arming.armed,
+                        std::format("{}: {}", when, arming.summary));
+}
+
+auto ServiceLinkEvents(Engine& e, const LinkDrain& drain,
+                       std::int64_t now_s, std::int64_t sweep_s)
+    -> std::vector<std::string> {
+  std::vector<std::string> dropped;
+  if (e.endpoints.endpoints.empty()) {
+    e.last_endpoint_sweep_s = now_s;
+    return dropped;
   }
+  bool any_deleted = false;
+  for (const auto& ev : drain.events) any_deleted |= ev.deleted;
+  if (!any_deleted && !drain.overflowed &&
+      now_s - e.last_endpoint_sweep_s < sweep_s) {
+    return dropped;
+  }
+  auto map = MakeBpfEndpointMap(e.zone_bundle.endpoint_map_fd);
+  auto addrs = MakeBpfEndpointAddressMap(e.zone_bundle.endpoint_addr4_fd,
+                                         e.zone_bundle.endpoint_addr6_fd);
+  for (const auto& ev : drain.events) {
+    if (!ev.deleted) continue;
+    auto d = DropEndpointsOnIfindex(
+        e.endpoints, map.get(), addrs.get(), ev.ifindex,
+        std::format("RTNETLINK: {} (ifindex {}) was deleted",
+                    ev.name.empty() ? std::string("its interface") : ev.name,
+                    ev.ifindex));
+    dropped.insert(dropped.end(), d.begin(), d.end());
+  }
+  if (drain.overflowed) {
+    spdlog::warn("endpoints: the link watch overflowed and lost events; "
+                 "rescanning every endpoint");
+  }
+  if (drain.overflowed || now_s - e.last_endpoint_sweep_s >= sweep_s) {
+    e.last_endpoint_sweep_s = now_s;
+    auto d = PruneVanishedEndpoints(e.endpoints, map.get(), addrs.get());
+    dropped.insert(dropped.end(), d.begin(), d.end());
+  }
+  return dropped;
 }
 
 auto AttachEgressMgr(Engine& e, std::string_view bundle_dir) -> void {
@@ -851,7 +912,10 @@ auto AttachEgressMgr(Engine& e, std::string_view bundle_dir) -> void {
   // policy ever reads the state, so `conntrack_fd >= 0` said yes for a
   // masquerade-only policy and produced a red status row and an ERROR
   // per load on a box with nothing wrong with it.
-  e.egress.tracker_declared = BundleDeclaresEgressTracker(bundle_dir);
+  // An endpoints-only bundle has no XDP port for the tracker to go on,
+  // and needs none (LoadZoneBundle); it declares one that is not missed.
+  e.egress.tracker_declared = BundleDeclaresEgressTracker(bundle_dir) &&
+                              !e.zone_bundle.programs.empty();
   e.egress.bundle_predates_tracker =
       !ManifestHasEgressField(bundle_dir);
   // POLICY-lifetime map, so the pin is discarded on a reload and the
@@ -932,8 +996,38 @@ auto EngineInit(Engine& e,
   // already exists (EngineStop detaches XDP) and buys the guarantee
   // that fd's own refusal to start is enough, on its own, to stop the
   // box routing.
-  e.route.SetForwarding(
-      false, "fd is starting: the datapath is not armed yet");
+  //
+  // The one exception is a previous fd that stopped with `on_stop:
+  // keep`, or was killed, on a box configured to keep: its programs
+  // are still in the packet path and still filtering, so lowering the
+  // knob under them would be an outage for every pod and protect
+  // nothing. The marker a keep stop writes, or an endpoint record a
+  // kill left behind, is that evidence.
+  bool kept = false;
+  if (e.keep_datapath_on_stop) {
+    std::error_code ec;
+    kept = !e.kept_marker_path.empty() &&
+           std::filesystem::exists(e.kept_marker_path, ec);
+    if (!kept && !e.endpoints.record_path.empty()) {
+      EndpointMgr probe;
+      probe.record_path = e.endpoints.record_path;
+      kept = ReadEndpointRecord(probe) && !probe.endpoints.empty();
+    }
+  }
+  if (!e.uninstall_marker_path.empty()) {
+    // A marker from an uninstall that never reached a stop: this start
+    // is a new install, and must not detach at its own stop for it.
+    std::error_code ec;
+    std::filesystem::remove(e.uninstall_marker_path, ec);
+  }
+  if (kept) {
+    spdlog::info("fd is starting with on_stop: keep and a previous fd's "
+                 "datapath still attached: net.ipv4.ip_forward is left "
+                 "as it is until this bundle replaces it");
+  } else {
+    e.route.SetForwarding(
+        false, "fd is starting: the datapath is not armed yet");
+  }
 
   // v0.4 § 6.2 cold-boot: load every zone program in the bundle staged
   // at <bundle_dir>/current and attach them per-zone from the
@@ -1146,7 +1240,8 @@ auto EngineInit(Engine& e,
     // open or a successful attach of the first program. A daemon that
     // is merely still running was the state that produced every
     // silent failure in this file's history.
-    if (e.ifaces.count() > 0 && !guard_version.empty()) {
+    const auto arming = DatapathArmed(e);
+    if (arming.armed && !guard_version.empty()) {
       auto committed = BundleGuardCommit(e.guard, guard_version);
       if (!committed) {
         spdlog::warn(
@@ -1160,7 +1255,7 @@ auto EngineInit(Engine& e,
             "bundle guard: '{}' is attached and is now the "
             "last-known-good.", guard_version);
       }
-    } else if (e.ifaces.count() == 0) {
+    } else if (!arming.armed) {
       BundleGuardNoteFailure(
           e.guard, guard_version,
           "the bundle loaded but attached to no interface");
@@ -1173,6 +1268,20 @@ auto EngineInit(Engine& e,
     // from the same place, so "systemd says ready" and "the kernel
     // forwards" cannot disagree.
     SetForwardingFromDatapath(e, "cold boot");
+    if (!e.kept_marker_path.empty()) {
+      std::error_code ec;
+      std::filesystem::remove(e.kept_marker_path, ec);
+    }
+    // After the adoption above, so the endpoints it kept are the ones
+    // whose deletion is watched; one deleted in between is caught by
+    // the first rescan.
+    std::string why;
+    if (!e.links.Open(&why)) {
+      spdlog::warn("endpoints: cannot watch link deletions ({}); a veth "
+                   "that vanishes without a DEL is dropped by the "
+                   "periodic rescan instead", why);
+    }
+    e.last_endpoint_sweep_s = static_cast<std::int64_t>(CurrentTimeS());
   }
 
 
@@ -1383,7 +1492,8 @@ auto EngineRun(Engine& e, std::stop_token stop)
   // With Type=notify, systemd holds network.target until this
   // datagram arrives, so the ordering is enforced rather than
   // observed.
-  if (e.ifaces.count() == 0) {
+  const auto arming = DatapathArmed(e);
+  if (!arming.armed) {
     // Nothing is attached, so nothing is being filtered. Staying
     // silent here makes systemd fail the unit on TimeoutStartSec
     // instead of reporting a healthy firewall that filters nothing
@@ -1399,10 +1509,7 @@ auto EngineRun(Engine& e, std::stop_token stop)
         "STATUS=datapath NOT armed: 0 interfaces attached, "
         "forwarding off\n");
   } else {
-    NotifySystemd(
-        std::format("READY=1\nSTATUS=datapath armed on {} "
-                    "interface(s)\n",
-                    e.ifaces.count()));
+    NotifySystemd(std::format("READY=1\nSTATUS={}\n", arming.summary));
   }
 
   // The v0.1 ring-buffer slow path started here, gated on
@@ -1419,11 +1526,21 @@ auto EngineRun(Engine& e, std::stop_token stop)
          e.state.load(std::memory_order_acquire) !=
              EngineState::kStopping) {
     try {
+      // The link watch beside the control socket: a deleted veth is
+      // handled within one turn of the loop, not on the next sweep.
       zmq::pollitem_t items[] = {
           {static_cast<void*>(*e.ctrl_socket),
-           0, ZMQ_POLLIN, 0}};
-      zmq::poll(items, 1,
+           0, ZMQ_POLLIN, 0},
+          {nullptr, e.links.Fd(), ZMQ_POLLIN, 0}};
+      const int n_items = e.links.Fd() >= 0 ? 2 : 1;
+      zmq::poll(items, n_items,
                 std::chrono::milliseconds(100));
+      LinkDrain drain;
+      if (n_items == 2 && (items[1].revents & ZMQ_POLLIN)) {
+        drain = e.links.Drain();
+      }
+      ServiceLinkEvents(e, drain,
+                        static_cast<std::int64_t>(CurrentTimeS()));
 
       if (items[0].revents & ZMQ_POLLIN) {
         zmq::message_t request;
@@ -1550,6 +1667,39 @@ auto EngineRun(Engine& e, std::stop_token stop)
 
 auto EngineStop(Engine& e) -> void {
   WatcherStop(e.watcher);
+  e.links.Close();
+  bool uninstall = false;
+  if (!e.uninstall_marker_path.empty()) {
+    std::error_code ec;
+    uninstall = std::filesystem::exists(e.uninstall_marker_path, ec);
+    std::filesystem::remove(e.uninstall_marker_path, ec);
+  }
+  if (e.keep_datapath_on_stop && !uninstall) {
+    // `on_stop: keep`: leave the kernel exactly as a SIGKILL would. The
+    // endpoints stay policed by this bundle, forwarding stays as it is,
+    // and the record stays for the next start to adopt -- so a
+    // DaemonSet update is not an outage for every pod on the node.
+    const auto arming = DatapathArmed(e);
+    if (!e.kept_marker_path.empty()) {
+      std::ofstream(e.kept_marker_path) << arming.summary << "\n";
+    }
+    spdlog::info("fd is stopping with on_stop: keep: the datapath stays "
+                 "attached ({}), {} endpoint(s) recorded for the next "
+                 "start to adopt", arming.summary,
+                 e.endpoints.endpoints.size());
+    e.ctrl_socket.reset();
+    e.zmq_ctx.reset();
+    if (e.socket_addr.starts_with("ipc://")) {
+      std::filesystem::remove(e.socket_addr.substr(6));
+    }
+    e.state.store(EngineState::kNotRunning);
+    spdlog::info("Engine stopped.");
+    return;
+  }
+  if (uninstall) {
+    spdlog::warn("fd is stopping because f is being uninstalled: "
+                 "everything is detached, whatever on_stop says");
+  }
   // Before the detach, not after, and this ordering is the whole
   // point. Between "no XDP program on any port" and "the kernel stops
   // routing" there must be no window in which this box is a plain
@@ -1623,7 +1773,7 @@ auto GetFullState(const Engine& e) -> nlohmann::json {
   // This is where that is said rather than left for `show policy` to
   // get quietly wrong.
   j["tables"] = TableStatus(e.tables);
-  j["endpoints"] = EndpointStatus(e.endpoints);
+  j["endpoints"] = EndpointStatus(e.endpoints, e.zone_bundle);
   if (e.confirm.armed) {
     j["policy_pending"] = e.confirm.pending;
     j["policy_revert_to"] = e.confirm.revert_to;

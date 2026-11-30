@@ -64,6 +64,10 @@ class EvalResult:
   # runner compares this against `expected.output_packet` and the BPF
   # oracle's captured frame.
   output_packet: dict[str, Any] | None = None
+  # Per-endpoint anti-spoofing: the `fwl_ep_guard` slot a @tc_ingress
+  # source check dropped the frame under (src4, src6, arp, l2), or None
+  # when it passed or there was no check.
+  guard_drop: str | None = None
 
 
 _TERMINAL_ACTION_TO_XDP = {
@@ -489,10 +493,17 @@ def evaluate_full(
   table_data: dict[str, list[str]] | None = None,
   flow_data: dict | None = None,
   endpoint_ident: int | None = None,
+  endpoint_addrs: tuple | None = None,
 ) -> EvalResult:
   """Run `program` against `packet` and return full results.
 
   Like evaluate() but also returns counter_changes and log_events.
+
+  Per-endpoint anti-spoofing: a `@tc_ingress` block of a zone that
+  checks sources (the default) first runs `check_endpoint_source` over
+  `endpoint_addrs`, the addresses `fd` recorded for the endpoint the
+  program runs for. None is an endpoint with no address recorded, whose
+  every IP frame is dropped.
 
   IV-A4: a `@tc_ingress` / `@tc_egress` block evaluates exactly as an
   XDP block does -- the same prelude early-out, the same rules, PASS
@@ -518,6 +529,10 @@ def evaluate_full(
   # every sequence whose case declared no `state:` block, so the
   # mutation landed in a throwaway and the next step started from
   # nothing again.
+  if _source_checked(program):
+    slot = check_endpoint_source(packet, endpoint_addrs)
+    if slot is not None:
+      return EvalResult(action=XdpAction.DROP, guard_drop=slot)
   state = resolve_bucket_state(program, state)
   geoip_data = geoip_data or {}
   packet = _gate_v6_packet_for_v01_program(program, packet)
@@ -2476,6 +2491,72 @@ def forward_redirect(
       "ttl": ttl - 1,
     },
   )
+
+
+# --- Per-endpoint anti-spoofing model --------------------------------
+#
+# What a pod may send from, modelled from the spec (FWL_V04_SPEC.md §
+# Source addresses) over the decoded frame and the addresses `fd`
+# recorded for the endpoint, never from the emitted C. The slot names
+# are the `fwl_ep_guard` slots.
+
+_ETH_P_ARP = 0x0806
+
+
+def _source_checked(program: ast.Program) -> bool:
+  """Whether the block is a @tc_ingress of a source-checked zone.
+
+  `program` is a one-block Program or, from the cross-zone runner, a
+  bare ZoneProgram, which carries no declarations and so no check.
+  """
+  hook = program.hook
+  if hook.kind != ast.HOOK_TC_INGRESS:
+    return False
+  decl = next((e for e in getattr(program, "endpoints", ())
+               if e.name == hook.interface), None)
+  return decl is not None and decl.source_check
+
+
+def check_endpoint_source(packet: dict[str, Any],
+                          addrs: tuple | None) -> str | None:
+  """The guard slot a pod's frame is dropped under, or None to pass it.
+
+  `addrs` are the endpoint's recorded addresses (ipaddress objects or
+  strings); None or empty is an endpoint with none. Passes:
+
+    * IPv4 from a recorded address;
+    * ARP whose sender is a recorded IPv4 address or 0.0.0.0;
+    * IPv6 from a recorded address; from fe80::/10 only to fe80::/10 or
+      ff00::/8; from :: only as a neighbour solicitation (ICMPv6 135);
+
+  and drops a VLAN-tagged frame, a frame that is none of those three,
+  and one whose header did not parse (slot l2).
+  """
+  mine = {ipaddress.ip_address(str(a)) for a in (addrs or ())}
+  if "vlan_id" in packet:
+    return "l2"
+  if "src_ip" in packet:
+    ok = ipaddress.ip_address(packet["src_ip"]) in mine
+    return None if ok else "src4"
+  if "src_ip6" in packet:
+    src = ipaddress.IPv6Address(packet["src_ip6"])
+    dst = ipaddress.IPv6Address(packet["dst_ip6"])
+    if src.is_link_local:
+      to_link = dst.is_link_local or dst.is_multicast
+      return None if to_link else "src6"
+    if src.is_unspecified:
+      dad = (packet.get("proto") == "icmp6"
+             and packet.get("icmp6_type") == 135)
+      return None if dad else "src6"
+    return None if src in mine else "src6"
+  if packet.get("ether_type") == _ETH_P_ARP:
+    spa = packet.get("arp_spa")
+    if spa is None:
+      return "arp"
+    sender = ipaddress.IPv4Address(spa)
+    probe = sender == ipaddress.IPv4Address(0)
+    return None if probe or sender in mine else "arp"
+  return "l2"
 
 
 # --- IV-A3 delivery model --------------------------------------------

@@ -12,6 +12,7 @@ source_fw: |
   default drop
 
 hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
 test_packet:
   builder: udp(src_ip="10.244.0.10", dst_port=53)
 

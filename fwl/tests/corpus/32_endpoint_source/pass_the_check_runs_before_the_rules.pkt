@@ -1,0 +1,18 @@
+name: "a forged frame is dropped before any rule sees it"
+# The counter would move for any frame the rules saw.
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  count sent
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:244::10"]
+test_packet:
+  builder: tcp(src_ip="10.244.0.20", dst_ip="10.244.0.30", dst_port=80)
+
+expected:
+  bpf_action: drop
+  spoof_stats: {src4: 1}
+  counter_changes: {}

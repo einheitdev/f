@@ -30,12 +30,16 @@ struct Health {
   std::string reason;
 };
 
-/// Judge a raw `kGetStatus` reply. Healthy means: fd answered, and
-/// every interface it manages is running an XDP program according to
-/// the kernel (`xdp_attached` is queried live, not remembered), and
-/// there is at least one. Anything that is not a JSON object, or that
-/// carries an "error" key, is unreachable — that is the shape fctl
-/// itself produces on a timeout or a refused connect.
+/// Judge a raw `kGetStatus` reply. Healthy means: fd answered; every
+/// interface it manages is running an XDP program according to the
+/// kernel (`xdp_attached` is queried live, not remembered); every
+/// endpoint it has recorded runs its programs on every hook the bundle
+/// has one for (`endpoints.unpoliced`, also asked of the kernel); and
+/// there is something in the packet path -- at least one XDP interface,
+/// or, for an endpoints-only bundle, its endpoint programs loaded.
+/// Anything that is not a JSON object, or that carries an "error" key,
+/// is unreachable — that is the shape fctl itself produces on a timeout
+/// or a refused connect.
 auto JudgeHealth(const std::string& status_reply) -> Health;
 
 }  // namespace f
