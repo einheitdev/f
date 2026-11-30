@@ -240,35 +240,70 @@ class Datapath:
       endpoint_ident=n["plan"].pod_idents[end.pod])
     return result.action != self.fwl.interpreter.XdpAction.DROP
 
-  def send(self, src, dst, proto, sport, dport, syn=True, ack=False):
-    """One packet from `src` to `dst`: whether it is delivered."""
-    fields = {"proto": proto.lower(), "src_ip": self._ip(src),
-              "dst_ip": self._ip(dst), "src_port": sport,
-              "dst_port": dport}
+  def _packet(self, proto, src_ip, dst_ip, sport, dport, syn, ack):
+    fields = {"proto": proto.lower(), "src_ip": src_ip, "dst_ip": dst_ip,
+              "src_port": sport, "dst_port": dport}
     if proto == "TCP":
       fields.update(syn=syn, ack=ack)
-    packet = self.fwl.pkt.build_packet(fields).fields
+    return self.fwl.pkt.build_packet(fields).fields
+
+  def send(self, src, dst, proto, sport, dport, syn=True, ack=False,
+           vip=None):
+    """One packet from `src` to `dst`: whether it is delivered.
+
+    `vip`: the sender addressed a Service's ClusterIP, and kube-proxy
+    on the sender's node rewrote it to `dst` after the sender's hook.
+    """
     src_node, dst_node = self._node_of(src), self._node_of(dst)
+    first = self._packet(proto, self._ip(src), vip or self._ip(dst),
+                         sport, dport, syn, ack)
     # The sender's veth, on the sender's node.
-    if src.pod and not self._run(src_node, "ingress", src, packet):
+    if src.pod and not self._run(src_node, "ingress", src, first):
       return False
+    second = self._packet(proto, self._ip(src), self._ip(dst), sport,
+                          dport, syn, ack)
     # The receiver's veth, on the receiver's node: its own conntrack.
-    if dst.pod and not self._run(dst_node, "egress", dst, packet):
+    if dst.pod and not self._run(dst_node, "egress", dst, second):
       return False
     return True
+
+  def reply_via_service(self, backend, client, proto, port, vip):
+    """A backend's reply through kube-proxy's reverse NAT."""
+    out = self._packet(proto, self._ip(backend), self._ip(client), port,
+                       40000, True, True)
+    if not self._run(self._node_of(backend), "ingress", backend, out):
+      return False
+    seen = self._packet(proto, vip, self._ip(client), port, 40000, True,
+                        True)
+    return self._run(self._node_of(client), "egress", client, seen)
 
 # ---------------------------------------------------------------------------
 # The comparison
 # ---------------------------------------------------------------------------
 
-def check(cluster, fwl_modules, ends, probes, config=None):
+def check(cluster, fwl_modules, ends, probes, config=None, services=()):
   """Every mismatch between Reference and Datapath, as strings.
 
-  `ends` are End values; `probes` (proto, port) pairs.
+  `ends` are End values; `probes` (proto, port) pairs; `services`
+  (ClusterIP, backend End) pairs, each probed from every pod through
+  the ClusterIP as kube-proxy would carry it.
   """
   ref = Reference(cluster)
   dp = Datapath(cluster, fwl_modules, config)
   bad = []
+  for proto, port in probes:
+    for vip, backend in services:
+      for src in ends:
+        if src.pod is None or src == backend:
+          continue
+        want = ref.allowed(src, backend, proto, port)
+        dp.reset()
+        got = dp.send(src, backend, proto, 40000, port, vip=vip)
+        label = f"{_name(src)} -> {vip} ({_name(backend)}) {proto}/{port}"
+        if got != want:
+          bad.append(f"{label}: reference {want}, datapath {got}")
+        elif got and not _reply_via(dp, backend, src, proto, port, vip):
+          bad.append(f"{label}: allowed, but the reply was dropped")
   for proto, port in probes:
     for src in ends:
       for dst in ends:
@@ -287,6 +322,14 @@ def check(cluster, fwl_modules, ends, probes, config=None):
                                  ack=True):
           bad.append(f"{label}: allowed, but the reply was dropped")
   return bad
+
+def _reply_via(dp, backend, src, proto, port, vip):
+  """The backend's reply to a connection made through a ClusterIP.
+
+  The backend's hook sees the real addresses; the client's hook sees
+  the reply after kube-proxy turned its source back into the VIP.
+  """
+  return dp.reply_via_service(backend, src, proto, port, vip)
 
 def _name(end):
   if end.pod:
@@ -315,6 +358,8 @@ def cluster_from_doc(doc):
     c.pods[key] = model.Pod(ns, name, labels=dict(p.get("labels", {})),
                             ip=p["ip"], node=p["node"], phase="Running",
                             ports=ports)
+  for vip, backend in (doc["cluster"].get("services") or {}).items():
+    c.services[f"svc/{vip}"] = model.Service("svc", vip, (vip,))
   for i, pol in enumerate(doc.get("policies") or []):
     meta = pol.get("metadata", {})
     ns = meta.get("namespace", "default")

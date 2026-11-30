@@ -165,12 +165,36 @@ class Policy:
                name=meta.get("name", ""), spec=obj.get("spec", {}) or {})
 
 @dataclasses.dataclass
+class Service:
+  """A Service's ClusterIPs (IPv4), which kube-proxy translates."""
+  namespace: str
+  name: str
+  cluster_ips: tuple = ()
+
+  @classmethod
+  def from_api(cls, obj):
+    """From a v1 Service object."""
+    meta = obj.get("metadata", {})
+    spec = obj.get("spec", {}) or {}
+    ips = list(spec.get("clusterIPs") or [spec.get("clusterIP") or ""])
+    keep = []
+    for ip in ips:
+      try:
+        if ip and ipaddress.ip_address(ip).version == 4:
+          keep.append(ip)
+      except ValueError:
+        continue
+    return cls(namespace=meta.get("namespace", "default"),
+               name=meta.get("name", ""), cluster_ips=tuple(keep))
+
+@dataclasses.dataclass
 class Cluster:
   """A snapshot of everything translation reads."""
   pods: dict = dataclasses.field(default_factory=dict)
   namespaces: dict = dataclasses.field(default_factory=dict)
   policies: dict = dataclasses.field(default_factory=dict)
   nodes: dict = dataclasses.field(default_factory=dict)
+  services: dict = dataclasses.field(default_factory=dict)
 
   def identity_key(self, pod):
     """The IdentityKey of `pod`."""

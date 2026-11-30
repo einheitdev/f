@@ -1,6 +1,7 @@
 """The reconciler against a fake fd and a fake compiler: what is written,
 in what order, and when a compile happens."""
 
+import datetime
 import json
 import os
 
@@ -254,3 +255,18 @@ def test_table_files_read_both_forms(tmp_path):
   q.write_text("# header\n256\n0x101\n")
   assert reconcile.read_table_file(str(q), "selector") == {
     "256": None, "257": None}
+
+def test_bootstrap_keeps_an_armed_policy_and_restages_one_never_armed(env):
+  fd, rec, config, paths, compiled, _tmp = env
+  empty = translate.translate(model.Cluster(), ids.Allocator(), config)
+  assert rec.bootstrap(empty)
+  first = os.readlink(os.path.join(paths.compiled_dir, "current"))
+  # fd never armed it (no last-known-good): a fresh name, so fd's guard
+  # does not hold a failure outside the bundle against it forever.
+  rec.now = lambda: datetime.datetime(2030, 1, 1)
+  assert rec.bootstrap(empty)
+  second = os.readlink(os.path.join(paths.compiled_dir, "current"))
+  assert second != first
+  os.symlink(second, os.path.join(paths.compiled_dir, "last-known-good"))
+  assert not rec.bootstrap(empty)
+  assert len(compiled) == 2

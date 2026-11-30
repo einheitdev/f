@@ -39,12 +39,14 @@ from f_agent import translate
 
 LOG = logging.getLogger("f-agent")
 
+# (informer kind, API path, model class, Cluster attribute)
 RESOURCES = (
-  ("pods", "/api/v1/pods", model.Pod),
-  ("namespaces", "/api/v1/namespaces", model.Namespace),
+  ("pods", "/api/v1/pods", model.Pod, "pods"),
+  ("namespaces", "/api/v1/namespaces", model.Namespace, "namespaces"),
   ("networkpolicies", "/apis/networking.k8s.io/v1/networkpolicies",
-   model.Policy),
-  ("nodes", "/api/v1/nodes", model.Node),
+   model.Policy, "policies"),
+  ("nodes", "/api/v1/nodes", model.Node, "nodes"),
+  ("services", "/api/v1/services", model.Service, "services"),
 )
 
 class Store:
@@ -58,16 +60,16 @@ class Store:
 
   @staticmethod
   def _key(kind, obj):
-    if kind in ("pods", "networkpolicies"):
+    if kind in ("pods", "networkpolicies", "services"):
       return f"{obj.namespace}/{obj.name}"
     return obj.name
 
   def apply(self, event):
     """Apply one informer event (kube.Informer's sink)."""
     etype, kind, payload = event
-    factory = {k: f for k, _p, f in RESOURCES}[kind]
+    factory, attr = {k: (f, a) for k, _p, f, a in RESOURCES}[kind]
     with self.lock:
-      table = getattr(self.cluster, kind)
+      table = getattr(self.cluster, attr)
       if etype == "sync":
         table.clear()
         for obj in payload:
@@ -237,7 +239,7 @@ def main(argv=None):
   store = Store()
   client = kube.Client.in_cluster(args.api_host, args.api_port)
   informers = [kube.Informer(client, path, kind, store.apply)
-               for kind, path, _f in RESOURCES]
+               for kind, path, _f, _a in RESOURCES]
   agent = Agent(args, fd, store, rec, allocator)
 
   def stop(_sig, _frame):

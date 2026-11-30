@@ -196,3 +196,18 @@ def test_the_agent_store_replaces_on_sync():
   store.apply(("ADDED", "namespaces", {"metadata": {"name": "x"}}))
   ns = store.snapshot().namespaces["x"]
   assert ns.labels["kubernetes.io/metadata.name"] == "x"
+
+def test_the_store_files_every_kind_where_translation_reads_it():
+  from f_agent import agent
+  store = agent.Store()
+  store.apply(("sync", "networkpolicies", [
+    {"metadata": {"name": "p", "namespace": "x"},
+     "spec": {"podSelector": {}}}]))
+  store.apply(("sync", "nodes", [
+    {"metadata": {"name": "n1"}, "spec": {"podCIDR": "10.244.1.0/24"},
+     "status": {"addresses": [{"type": "InternalIP",
+                               "address": "172.18.0.2"}]}}]))
+  c = store.snapshot()
+  assert set(c.policies) == {"x/p"}
+  assert c.nodes["n1"].pod_cidr == "10.244.1.0/24"
+  assert c.nodes["n1"].internal_ips == ("172.18.0.2",)

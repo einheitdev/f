@@ -66,6 +66,8 @@ def _norm(role, entry):
     key, value = entry.split(sep, 1) if sep else entry.split(None, 1)
     net = ipaddress.ip_network(key.strip(), strict=False)
     return str(net), int(value.strip(), 0)
+  if role == "vips":
+    return str(ipaddress.ip_address(entry.strip().split("/")[0])), None
   return str(int(entry.strip(), 0)), None
 
 def read_table_file(path, role):
@@ -106,7 +108,8 @@ def _entry(role, key, value):
 
 # The order tables are written in a batch of additions; removals go in
 # the reverse order.
-_ROLE_ORDER = {"selector": 0, "iso": 1, "cidrcache": 2, "ipcache": 3}
+_ROLE_ORDER = {"selector": 0, "iso": 1, "vips": 2, "cidrcache": 3,
+               "ipcache": 4}
 
 class Reconciler:
   """The agent's model of `fd`, and the writes that move it to a Plan."""
@@ -170,13 +173,25 @@ class Reconciler:
     policy of an empty cluster -- every pod isolated as `init`, no rule
     -- and stages it; `fd` boots from it and the agent takes over. A
     `current` this agent already wrote is left alone: a restart of the
-    pod must not throw the running policy away. True when it staged one.
+    pod must not throw the running policy away -- unless `fd` never
+    armed it (it is not `last-known-good`): fd's bundle guard counts a
+    version's failed starts and quarantines it by name, so a bundle that
+    failed for a reason outside it (no bpffs yet) would otherwise never
+    be tried again. A fresh name is a fresh count. True when it staged
+    one.
     """
     self.adopt()
-    if self.loaded is not None:
-      LOG.info("bootstrap: %s is current; nothing to do",
-               self.loaded["version"])
+    current = os.path.join(self.paths.compiled_dir, "current")
+    lkg = os.path.join(self.paths.compiled_dir, "last-known-good")
+    armed = (os.path.lexists(lkg)
+             and os.path.realpath(lkg) == os.path.realpath(current))
+    if self.loaded is not None and armed:
+      LOG.info("bootstrap: %s is current and fd has armed it; nothing "
+               "to do", self.loaded["version"])
       return False
+    if self.loaded is not None:
+      LOG.info("bootstrap: %s is current but fd never armed it; staging "
+               "the empty policy under a new name", self.loaded["version"])
     for n in plan.tables:
       write_table_file(os.path.join(self.config.table_dir, f"{n}.txt"),
                        plan.roles[n], _desired(plan, n))

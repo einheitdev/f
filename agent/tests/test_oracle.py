@@ -82,8 +82,38 @@ def test_reference_reproduces_the_truth_table(case):
 @pytest.mark.parametrize("case", CASES, ids=[c["name"] for c in CASES])
 def test_datapath_agrees_with_the_reference(case):
   cluster = oracle.cluster_from_doc(case_doc(case))
-  bad = oracle.check(cluster, FWL, ends_of(cluster), PROBES)
+  bad = oracle.check(cluster, FWL, ends_of(cluster), PROBES,
+                     services=services_of())
   assert not bad, "\n".join(bad[:40])
+
+def services_of():
+  """(ClusterIP, backend End) for the corpus's Services."""
+  return [(vip, oracle.End(pod=pod))
+          for vip, pod in DOC["cluster"]["services"].items()]
+
+def test_the_oracle_catches_egress_judged_on_the_clusterip():
+  """Vacuity: without the receiver's egress check, a Service is a hole.
+
+  The sender's hook admits a ClusterIP unjudged; if the receiver did
+  not ask the sender's egress policy, an egress-isolated pod would
+  reach any pod through its Service.
+  """
+  case = next(c for c in CASES if c["name"] == "deny all egress in x")
+  cluster = oracle.cluster_from_doc(case_doc(case))
+  real = translate._drop_unless
+
+  def without(guard, terms, site):
+    if site == "egress_at_receiver":
+      return []
+    return real(guard, terms, site)
+  translate._drop_unless = without
+  try:
+    bad = oracle.check(cluster, FWL, ends_of(cluster), [("TCP", 80)],
+                       services=services_of())
+  finally:
+    translate._drop_unless = real
+  assert bad and all("10.96.0." in b and b.startswith("x/") for b in bad), \
+    bad
 
 def test_the_oracle_catches_a_missing_sender_side_check():
   """Vacuity: drop the sender-side ingress check and the oracle sees it.
