@@ -1,0 +1,61 @@
+name: "relabelling the destination in the ipcache turns delivery into a drop"
+# The policy delivers only to api pods, by the destination's identity.
+# One map write moves the pod out of the selector and the next packet
+# is dropped; a second moves it back and it is delivered again.
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/ipcache.txt"
+    writable = true
+  }
+
+  table sel_api {
+    kind = ident
+    max = 64
+    source = "/var/lib/f/tables/sel_api.txt"
+    writable = true
+  }
+
+  endpoints pods
+
+  @tc_ingress(pods)
+  redirect to pods if ident(pkt.dst_ip, ipcache) in sel_api
+  default drop
+
+hook: tc_ingress
+table_data:
+  ipcache: ["10.244.0.20/32=2000", "10.244.0.30/32=3000"]
+  sel_api: [2000]
+endpoints:
+  - ifname: vfe
+    addrs: ["10.244.0.10", "fd00:244::10"]
+    mac: "02:00:00:00:01:02"
+    host_mac: "02:00:00:00:01:01"
+    ident: 1234
+  - ifname: vapi
+    addrs: ["10.244.0.20", "fd00:244::20"]
+    mac: "02:00:00:00:02:02"
+    host_mac: "02:00:00:00:02:01"
+    ident: 2000
+  - ifname: vdb
+    addr: "10.244.0.30"
+    mac: "02:00:00:00:03:02"
+    host_mac: "02:00:00:00:03:01"
+    ident: 3000
+
+sequence:
+  - name: an api pod, delivered
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+    expected: { bpf_action: redirect, delivered_to: vapi }
+  - name: relabelled out of the selector
+    table_add:
+      ipcache: ["10.244.0.20/32=3000"]
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+    expected: { bpf_action: drop, delivered_to: none }
+  - name: the other pod relabelled into it
+    table_add:
+      ipcache: ["10.244.0.30/32=2000"]
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.30", dst_port=80)
+    expected: { bpf_action: redirect, delivered_to: vdb }

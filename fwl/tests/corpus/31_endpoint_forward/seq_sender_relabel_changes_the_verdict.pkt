@@ -1,0 +1,48 @@
+name: "relabelling the sending pod turns its deliveries off and on"
+source_fw: |
+  table sel_frontend {
+    kind = ident
+    max = 64
+    source = "/var/lib/f/tables/sel_frontend.txt"
+    writable = true
+  }
+
+  endpoints pods
+
+  @tc_ingress(pods)
+  redirect to pods if pkt.endpoint in sel_frontend
+  default drop
+
+hook: tc_ingress
+endpoint_ident: 1234
+table_data:
+  sel_frontend: [1234]
+endpoints:
+  - ifname: vfe
+    addrs: ["10.244.0.10", "fd00:244::10"]
+    mac: "02:00:00:00:01:02"
+    host_mac: "02:00:00:00:01:01"
+    ident: 1234
+  - ifname: vapi
+    addrs: ["10.244.0.20", "fd00:244::20"]
+    mac: "02:00:00:00:02:02"
+    host_mac: "02:00:00:00:02:01"
+    ident: 2000
+  - ifname: vdb
+    addr: "10.244.0.30"
+    mac: "02:00:00:00:03:02"
+    host_mac: "02:00:00:00:03:01"
+    ident: 3000
+
+sequence:
+  - name: a frontend, delivered
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+    expected: { bpf_action: redirect, delivered_to: vapi }
+  - name: relabelled to 999
+    endpoint_ident: 999
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+    expected: { bpf_action: drop, delivered_to: none }
+  - name: relabelled back
+    endpoint_ident: 1234
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+    expected: { bpf_action: redirect, delivered_to: vapi }

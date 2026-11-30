@@ -17,9 +17,11 @@ from pathlib import Path
 from typing import Any
 
 from . import (
-  analyzer, ast, bpf_runner, emitter, interpreter, log_abi, netns_oracle,
+  analyzer, ast, bpf_runner, emitter, endpoint_oracle, interpreter, log_abi,
+  netns_oracle,
   parser, pkt, table_entries,
 )
+from . import endpoint_addrs as ep_addrs
 from . import topology as topo
 from .errors import FwlException
 
@@ -87,6 +89,89 @@ def _endpoint_map_init(c_source: str, ident) -> dict:
   return {emitter.ENDPOINT_MAP: {
     struct.pack("<I", bpf_runner.TC_TEST_IFINDEX): struct.pack("<I", ident),
   }}
+
+
+# IV-A3: the ifindex the BPF_PROG_TEST_RUN oracle files endpoint N's
+# addresses under. Nothing executes the redirect there, so any value
+# that is not loopback's will do; the endpoint oracle uses real ones.
+_EP_TEST_IFINDEX_BASE = 100
+
+
+def _case_endpoints(program: ast.Program, case: pkt.PktCase) -> tuple:
+  """The case's endpoints with their zones filled in (IV-A3).
+
+  An entry that names no zone belongs to the endpoints zone the case's
+  block is written for, which is what `fd` resolves an attach without
+  `zone` to when the policy declares one.
+  """
+  return ep_addrs.resolve_zones(case.endpoints, program.hook.interface)
+
+
+def _endpoint_addr_map_init(c_source: str, endpoints: tuple) -> dict:
+  """The address maps' seed for the BPF_PROG_TEST_RUN oracle (IV-A3)."""
+  if not endpoints or f"{emitter.EP_ADDR_MAP4} SEC" not in c_source:
+    return {}
+  index = {e.ifname: _EP_TEST_IFINDEX_BASE + k
+           for k, e in enumerate(endpoints)}
+  return ep_addrs.map_entries(endpoints, index.__getitem__,
+                              emitter.EP_ADDR_MAP4, emitter.EP_ADDR_MAP6)
+
+
+def _interpreter_deliver(program, endpoints, result, fields):
+  """Deliver a frame the policy redirected into an endpoints zone, or None.
+
+  None when the program is not a tc block or did not redirect: the
+  verdict stands as evaluated. A tc block's every redirect is into an
+  endpoints zone (the analyzer refuses anything else there), and with
+  no endpoints at all it is the stack's -- which is what a case run
+  without its `endpoints:` must show.
+  """
+  if (not program.hook.is_tc
+      or result.action != interpreter.XdpAction.REDIRECT):
+    return None
+  return interpreter.deliver_to_endpoint(
+    {**fields, **(result.output_packet or {})}, endpoints,
+    result.redirect_zone)
+
+
+def _delivered_name(delivered) -> str:
+  """A delivery as a .pkt names it: one interface, `none`, or several."""
+  if not delivered:
+    return "none"
+  if len(delivered) == 1:
+    return delivered[0]
+  return ",".join(sorted(delivered))
+
+
+def _check_delivery(expected: dict, delivered, stats, oracle: str):
+  """Compare `delivered_to` and `endpoint_stats` against the .pkt.
+
+  `endpoint_stats` is the complete set of slots that moved, so a case
+  naming {delivered: 1} fails on a run that also counted a miss.
+  `stats` None means this oracle cannot read the tally.
+  """
+  want = expected.get("delivered_to")
+  got = _delivered_name(delivered)
+  if want is not None and str(want) != got:
+    return f"delivered_to: expected {want}, got {got} ({oracle})"
+  want_stats = expected.get("endpoint_stats")
+  if want_stats is not None and stats is not None and (
+      dict(stats) != dict(want_stats)):
+    return (f"endpoint_stats: expected {dict(want_stats)}, got "
+            f"{dict(stats)} ({oracle})")
+  return None
+
+
+def _delivered_by_mac(action, raw: bytes, endpoints) -> list[str]:
+  """Which endpoint a test-run frame was re-addressed to, by its MAC.
+
+  What the BPF_PROG_TEST_RUN oracle can see of a delivery: the verdict
+  and the frame. The endpoint oracle sees the interface itself.
+  """
+  if action != interpreter.XdpAction.REDIRECT or len(raw) < 6:
+    return []
+  dst = _mac_str(raw[0:6])
+  return [e.ifname for e in endpoints if e.mac == dst]
 
 
 def _endpoint_step_ops(c_source: str, steps) -> list:
@@ -189,6 +274,21 @@ def _interpreter_oracle(
     endpoint_ident=case.endpoint_ident,
   )
   action, output_packet = result.action, result.output_packet
+  endpoints = _case_endpoints(program, case)
+  dlv = _interpreter_deliver(program, endpoints, result, case.packet.fields)
+  if dlv is not None:
+    action = dlv.action
+  if case.endpoints or "delivered_to" in case.expected:
+    diff = _check_delivery(
+      case.expected, [dlv.delivered_to] if dlv and dlv.delivered_to else [],
+      dlv.stats if dlv else {}, "interpreter")
+    if diff:
+      return OracleResult("interpreter", "fail", diff)
+    # As with a topology: the frame's header is part of the claim.
+    output_packet = {
+      **_input_header(case), **(result.output_packet or {}),
+      **(dlv.rewrite if dlv is not None else {}),
+    }
   if case.topology is not None:
     fwd = _interpreter_forward(program, case, result)
     if fwd is not None:
@@ -251,6 +351,8 @@ def _input_header(case: pkt.PktCase) -> dict[str, Any]:
   for key in ("ttl", "src_ip", "dst_ip", "src_port", "dst_port"):
     if key in case.packet.fields:
       out[key] = case.packet.fields[key]
+  if case.packet.fields.get("ether_type") == 0x86DD:
+    out["hop_limit"] = case.packet.fields.get("hop_limit", 64)
   return out
 
 
@@ -353,8 +455,19 @@ def _bpf_oracle(
     r.action == ast.Action.LOG for r in program.rules
   )
 
+  endpoints = _case_endpoints(program, case) if case.endpoints else ()
   try:
-    if case.topology is not None:
+    if endpoints:
+      # The program runs on a pod's veth among the case's endpoints, and
+      # the delivery is which pod the kernel handed the frame to
+      # (`endpoint_oracle`). It writes the endpoint maps itself, with
+      # the ifindexes the namespace gives out.
+      map_init.pop(emitter.ENDPOINT_MAP, None)
+      result = endpoint_oracle.run(
+        c_source, case.packet.raw, map_init, n_slots, endpoints,
+        case.endpoint_ident,
+      )
+    elif case.topology is not None:
       # The program runs inside the case's network, and the egress is
       # what the kernel transmitted (`netns_oracle`).
       result = netns_oracle.run(
@@ -413,6 +526,11 @@ def _bpf_oracle(
     )
   if case.topology is not None:
     diff = _check_forwarding(case, result.egress, result.route_stats, "bpf")
+    if diff:
+      return OracleResult("bpf", "fail", diff)
+  if endpoints:
+    diff = _check_delivery(case.expected, result.delivered,
+                           result.endpoint_stats, "bpf")
     if diff:
       return OracleResult("bpf", "fail", diff)
 
@@ -500,6 +618,9 @@ def _bpf_map_init(program, case, c_source):
   for name, entries in _build_nat_map_init(case).items():
     map_init[name] = entries
   map_init.update(_endpoint_map_init(c_source, case.endpoint_ident))
+  if case.endpoints:
+    map_init.update(_endpoint_addr_map_init(
+      c_source, _case_endpoints(program, case)))
   n_slots = len(_parse_counter_table(c_source))
   has_log = any(r.action == ast.Action.LOG for r in program.rules)
   return map_init, n_slots, has_log
@@ -618,6 +739,7 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
   # The endpoint's identity, carried across steps and changed by a
   # step's `endpoint_ident` the way `fd` changes it on a running box.
   endpoint_ident = case.endpoint_ident
+  endpoints = _case_endpoints(program, case)
   for i, step in enumerate(case.sequence):
     want = _EXPECTED_TO_XDP[step.expected.get("bpf_action", "allow")]
     _apply_table_ops(program, tables, step)
@@ -630,12 +752,24 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
       geoip_data=(case.geoip_data or None), conntrack=ct, nat=nat,
       table_data=(tables or None), endpoint_ident=endpoint_ident,
     )
-    if res.action != want:
+    dlv = _interpreter_deliver(program, endpoints, res, step.packet.fields)
+    action = dlv.action if dlv is not None else res.action
+    if action != want:
       return OracleResult(
         "interpreter", "fail",
         f"step {i} ({step.name}): expected {want.value}, "
-        f"got {res.action.value}",
+        f"got {action.value}",
       )
+    if endpoints or "delivered_to" in step.expected:
+      diff = _check_delivery(
+        step.expected,
+        [dlv.delivered_to] if dlv and dlv.delivered_to else [], None,
+        "interpreter")
+      if diff:
+        return OracleResult(
+          "interpreter", "fail", f"step {i} ({step.name}): {diff}")
+      if dlv is not None and dlv.rewrite:
+        res.output_packet = {**(res.output_packet or {}), **dlv.rewrite}
     # A sequence step may assert `output_packet` — the schema has always
     # allowed it — but nothing checked it, so the assertion was a no-op
     # and a case could claim to verify a rewrite while verifying only
@@ -705,6 +839,8 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
   for name, entries in _build_nat_map_init(case).items():
     map_init[name] = entries
   map_init.update(_endpoint_map_init(c_source, case.endpoint_ident))
+  endpoints = _case_endpoints(program, case) if case.endpoints else ()
+  map_init.update(_endpoint_addr_map_init(c_source, endpoints))
   counter_slots = _parse_counter_table(c_source)
   has_log = any(r.action == ast.Action.LOG for r in program.rules)
   packets = [step.packet.raw for step in case.sequence]
@@ -753,6 +889,13 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
         f"step {i} ({step.name}): expected {want.value}, "
         f"got {res.action.value}",
       )
+    if endpoints or "delivered_to" in step.expected:
+      diff = _check_delivery(
+        step.expected,
+        _delivered_by_mac(res.action, res.output_packet, endpoints), None,
+        "bpf")
+      if diff:
+        return OracleResult("bpf", "fail", f"step {i} ({step.name}): {diff}")
     want_op = step.expected.get("output_packet")
     if want_op is not None:
       op_diff = _check_output_packet(
@@ -1032,6 +1175,11 @@ def _decode_output_packet(raw: bytes) -> dict[str, Any]:
     # v0.4 § 6.3: a routed frame is re-addressed to its next hop.
     out["eth_dst"] = ":".join(f"{b:02x}" for b in raw[0:6])
     out["eth_src"] = ":".join(f"{b:02x}" for b in raw[6:12])
+  if len(raw) >= 54 and ((raw[12] << 8) | raw[13]) == 0x86DD:
+    # IV-A3: a delivered IPv6 frame's hop limit is decremented. IPv6
+    # carries no other field a rewrite here touches.
+    out["hop_limit"] = raw[21]
+    return out
   off = _l3_offset(raw)
   if off is None:
     return out

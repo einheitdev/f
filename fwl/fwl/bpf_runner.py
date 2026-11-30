@@ -828,15 +828,19 @@ def _bpf_prog_test_run(prog_fd: int, packet: bytes) -> XdpAction:
 def tc_verdict(retval: int) -> XdpAction:
   """A tc program's return code as the verdict the oracles compare.
 
-  TC_ACT_OK (0) hands the packet on, TC_ACT_SHOT (2) drops it; FWL's
-  tc programs return nothing else. Anything else -- TC_ACT_UNSPEC (-1)
-  above all, which under tcx is TCX_NEXT and means "the next program
-  decides" -- is not a verdict and is refused rather than read as one.
+  TC_ACT_OK (0) hands the packet on, TC_ACT_SHOT (2) drops it, and
+  TC_ACT_REDIRECT (7) is a delivery to an endpoint (IV-A3: what
+  `bpf_redirect_peer` and `bpf_redirect` return); FWL's tc programs
+  return nothing else. Anything else -- TC_ACT_UNSPEC (-1) above all,
+  which under tcx is TCX_NEXT and means "the next program decides" --
+  is not a verdict and is refused rather than read as one.
   """
   if retval == 0:
     return XdpAction.PASS
   if retval == 2:
     return XdpAction.DROP
+  if retval == 7:
+    return XdpAction.REDIRECT
   raise RuntimeError(f"unexpected tc retval {retval}")
 
 

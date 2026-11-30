@@ -1,0 +1,35 @@
+name: "a pod's packet for a VM is delivered into the vms zone"
+# The same pair as the case above, with the redirect naming `vms`.
+source_fw: |
+  endpoints pods
+  endpoints vms
+
+  @tc_ingress(pods)
+  redirect to vms if pkt.dst_ip in [10.244.1.0/24]
+  redirect to pods
+
+  @tc_ingress(vms)
+  allow
+
+hook: tc_ingress
+ingress_zone: pods
+endpoints:
+  - ifname: vapi
+    addr: "10.244.0.20"
+    mac: "02:00:00:00:02:02"
+    host_mac: "02:00:00:00:02:01"
+    ident: 2000
+  - ifname: tapvm
+    addr: "10.244.1.5"
+    mac: "02:00:00:00:05:02"
+    host_mac: "02:00:00:00:05:01"
+    ident: 5000
+    zone: vms
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.5", dst_port=80)
+
+expected:
+  bpf_action: redirect
+  redirect_zone: vms
+  delivered_to: tapvm
+  endpoint_stats: {delivered: 1}

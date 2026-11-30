@@ -1,0 +1,42 @@
+name: "a delivered SYN opens the flow its next segment is established in"
+# Delivery admits as `allow` does, and so creates the conntrack entry.
+# Without that, the second segment -- no SYN -- reads NEW and drops.
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  redirect to pods if pkt.proto == tcp and pkt.tcp.syn
+  redirect to pods if conntrack(pkt).state == established
+  default drop
+
+hook: tc_ingress
+endpoints:
+  - ifname: vfe
+    addrs: ["10.244.0.10", "fd00:244::10"]
+    mac: "02:00:00:00:01:02"
+    host_mac: "02:00:00:00:01:01"
+    ident: 1234
+  - ifname: vapi
+    addrs: ["10.244.0.20", "fd00:244::20"]
+    mac: "02:00:00:00:02:02"
+    host_mac: "02:00:00:00:02:01"
+    ident: 2000
+  - ifname: vdb
+    addr: "10.244.0.30"
+    mac: "02:00:00:00:03:02"
+    host_mac: "02:00:00:00:03:01"
+    ident: 3000
+
+sequence:
+  - name: the SYN, delivered
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=80, syn=true)
+    expected: { bpf_action: redirect, delivered_to: vapi }
+  - name: the next segment, established
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=80, ack=true)
+    expected:
+      bpf_action: redirect
+      delivered_to: vapi
+      output_packet: { ttl: 63, eth_dst: "02:00:00:00:02:02" }
+  - name: a segment of a flow nobody opened
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40001, dst_port=80, ack=true)
+    expected: { bpf_action: drop, delivered_to: none }

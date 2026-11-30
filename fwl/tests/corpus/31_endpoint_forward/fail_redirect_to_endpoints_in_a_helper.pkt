@@ -1,0 +1,22 @@
+name: "a shared helper cannot deliver to endpoints"
+# A helper may be called from an @xdp block, which cannot deliver.
+source_fw: |
+  zone up = [up0]
+  endpoints pods
+
+  def out(pkt):
+    redirect to pods
+
+  @xdp(up)
+  allow
+
+  @tc_ingress(pods)
+  def from_pod(pkt):
+    out(pkt)
+    allow
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false

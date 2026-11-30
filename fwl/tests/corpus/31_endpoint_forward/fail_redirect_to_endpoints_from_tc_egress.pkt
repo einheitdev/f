@@ -1,0 +1,15 @@
+name: "delivery from @tc_egress is refused"
+# What is delivered to a pod is already being delivered; the kernel
+# hands a frame into a pod only from an ingress hook.
+source_fw: |
+  endpoints pods
+
+  @tc_egress(pods)
+  redirect to pods
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false
+  compile_error_pattern: "@tc_egress"
