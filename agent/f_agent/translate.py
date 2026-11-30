@@ -86,8 +86,12 @@ podCIDR gets exactly the IPv4 text it always did. IPv6 Services are
 translated beside IPv4's: the pods' zone (and the uplink's, with
 NodePorts) also names `services6`, whose tables hold the IPv6 ClusterIPs
 and their IPv6 endpoints (services.py), so egress policy judges an IPv6
-Service by its backends, as for IPv4. Masquerade is IPv4's alone: a
-pod's IPv6 packet leaves the cluster with its own address.
+Service by its backends, as for IPv4. IPv6 masquerade (`masquerade6`,
+following `masquerade` unless set) gives a pod's IPv6 packet to outside
+the cluster the node's IPv6 address on the uplink, which leaves alone
+everything in `cluster6` (every node's IPv6 podCIDR and address, and the
+IPv6 `cluster-cidrs`); an IPv6 NodePort's backend on another node is
+reached from the node's IPv6 address, as an IPv4 one's is.
 """
 
 import dataclasses
@@ -137,6 +141,10 @@ class Config:
   # the uplink with the node's address. Off for a network that routes
   # the pod CIDRs.
   masquerade: bool = True
+  # IPv6 masquerade on a dual-stack cluster: None follows `masquerade`;
+  # False for a network that routes the IPv6 pod CIDRs to the nodes
+  # (many do), True to masquerade IPv6 even where IPv4 is not.
+  masquerade6: bool | None = None
   # Ranges inside the cluster beyond the nodes' podCIDRs and addresses
   # (the service CIDR, a routed pod network), never masqueraded.
   cluster_cidrs: tuple = ()
@@ -159,6 +167,11 @@ class Config:
     """Whether pods reach other nodes' pods through the tunnel."""
     return self.routing == "tunnel"
 
+  @property
+  def masq6(self):
+    """Whether pods' IPv6 is masqueraded (on a dual-stack cluster)."""
+    return self.masquerade if self.masquerade6 is None else self.masquerade6
+
 def dual_stack(cluster, config):
   """Whether pods get IPv6 too: some node has an IPv6 podCIDR, IPv6 is
   not turned off, and the routing is native (the tunnel carries IPv4
@@ -167,9 +180,14 @@ def dual_stack(cluster, config):
     return False
   return any(n.pod_cidr6 for n in cluster.nodes.values())
 
-def has_uplink(config):
-  """Whether the node's uplink is an endpoints zone of the policy."""
-  return config is not None and (config.nodeports or config.masquerade)
+def has_uplink(config, dual=None):
+  """Whether the node's uplink is an endpoints zone of the policy. IPv6
+  masquerade alone asks for it only on a dual-stack cluster (`dual`;
+  None when the caller cannot tell, which counts it)."""
+  if config is None:
+    return False
+  masq6 = config.masq6 and (dual is None or dual)
+  return config.nodeports or config.masquerade or masq6
 
 @dataclasses.dataclass(frozen=True)
 class PodSel:
@@ -553,6 +571,8 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
     "services = services")
   if config.masquerade:
     out.append(_table("cluster", "cidr4", CLUSTER_MAX, config.table_dir))
+  if dual and config.masq6:
+    out.append(_table("cluster6", "cidr6", CLUSTER_MAX, config.table_dir))
   if config.tunnel:
     out.append(_table("nodes", "cidr4", NODES_MAX, config.table_dir,
                       valued="ipv4"))
@@ -589,21 +609,21 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
       f"endpoints {TUNNEL_ZONE} {{ tunnel = nodes }}",
       "",
     ]
-  if has_uplink(config):
+  if has_uplink(config, dual):
     attrs = []
     lines = ["# The node's uplink. Sources from the wire are anybody's."]
     if config.nodeports:
       attrs += [svc_attrs]
       lines += ["# NodePorts are translated as they arrive; one whose backend",
                 "# is on another node leaves again from the node's address."]
-      if dual:
-        lines += ["# An IPv6 NodePort reaches this node's backends only (no",
-                  "# IPv6 source NAT yet)."]
     attrs += ["source_check = off"]
     if config.masquerade:
       attrs += ["masquerade = cluster"]
       lines += ["# A pod's packet out of the cluster leaves from the node's",
                 "# address, after its own veth's policy judged it."]
+    if dual and config.masq6:
+      attrs += ["masquerade6 = cluster6"]
+      lines += ["# And a pod's IPv6 packet from the node's IPv6 address."]
     if config.nodeports:
       attrs += ["snat_remote = on"]
     out += lines + [
@@ -699,6 +719,23 @@ def cluster_ranges(cluster, extra=()):
   for cidr in extra:
     net = ipaddress.ip_network(cidr.strip(), strict=False)
     if net.version == 4:
+      out.add(str(net))
+  return out
+
+def cluster_ranges6(cluster, extra=()):
+  """The `cluster6` table: every IPv6 range inside the cluster, which
+  the uplink never masquerades -- each node's IPv6 podCIDR and IPv6
+  address, and the IPv6 ranges of `cluster-cidrs` (the IPv6 service
+  CIDR, a routed network)."""
+  out = set()
+  for node in cluster.nodes.values():
+    if node.pod_cidr6:
+      out.add(str(ipaddress.ip_network(node.pod_cidr6, strict=False)))
+    for addr in node.internal_ips6:
+      out.add(f"{ipaddress.IPv6Address(addr)}/128")
+  for cidr in extra:
+    net = ipaddress.ip_network(cidr.strip(), strict=False)
+    if net.version == 6:
       out.add(str(net))
   return out
 
@@ -832,6 +869,9 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
   if config.masquerade:
     tables["cluster"] = cluster_ranges(cluster, config.cluster_cidrs)
     roles["cluster"] = "cluster"
+  if dual and config.masq6:
+    tables["cluster6"] = cluster_ranges6(cluster, config.cluster_cidrs)
+    roles["cluster6"] = "cluster"
   if config.tunnel:
     tables["nodes"] = node_map(cluster)
     roles["nodes"] = "nodes"

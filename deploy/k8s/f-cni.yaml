@@ -64,11 +64,12 @@
 #
 # Dual stack: on a cluster whose nodes have an IPv6 podCIDR as well
 # (Node.spec.podCIDRs) and `routing: native`, every pod gets an IPv6
-# address too, and NetworkPolicy holds on IPv6 as on IPv4. IPv6
-# Services and IPv6 masquerade are not done: an IPv6 ClusterIP is left
-# to kube-proxy if there is one, and a pod's IPv6 to outside the cluster
-# leaves with its own address. `routing: tunnel` carries IPv4 only, so
-# pods get IPv4 only there. The nodes must forward IPv6
+# address too, and NetworkPolicy, Services, NodePorts and masquerade
+# hold on IPv6 as on IPv4. IPv6 masquerade follows `masquerade` unless
+# `masquerade6` says otherwise: `masquerade6: "0"` for a network that
+# routes the nodes' IPv6 pod CIDRs to them, so pods' IPv6 leaves with
+# their own addresses. `routing: tunnel` carries IPv4 only, so pods get
+# IPv4 only there. The nodes must forward IPv6
 # (net.ipv6.conf.all.forwarding=1). `ipv6: "0"` gives pods IPv4 only.
 #
 # Images: replace ghcr.io/einheitdev/f:0.7.0 and f-compiler:0.7.0 with what
@@ -164,7 +165,10 @@ data:
   # Masquerade (on unless "0"), and ranges inside the cluster beyond
   # the nodes' podCIDRs and addresses:
   #   masquerade: "0"
-  #   cluster-cidrs: "10.96.0.0/12"
+  #   cluster-cidrs: "10.96.0.0/12,fd00:10:96::/112"
+  # IPv6 masquerade on a dual-stack cluster (follows masquerade unless
+  # "0" or "1"):
+  #   masquerade6: "0"
   # How pods reach other nodes' pods: native (one L2) or tunnel (VXLAN):
   #   routing: tunnel
   # The pods' MTU (default 1500, or with a tunnel the uplink's less 50):
@@ -397,6 +401,12 @@ spec:
                 configMapKeyRef:
                   name: f-cni-config
                   key: masquerade
+                  optional: true
+            - name: F_MASQUERADE6
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: masquerade6
                   optional: true
             - name: F_CLUSTER_CIDRS
               valueFrom:

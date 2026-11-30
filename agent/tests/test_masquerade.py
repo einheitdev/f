@@ -142,3 +142,130 @@ def test_the_agent_finds_the_uplink_once(monkeypatch):
   a.find_uplink(_cluster(1).nodes["n1"])
   assert (a.rec.uplink, a.rec.uplink_addr, a.rec.uplink_mac) == (
     "eth0", "172.18.0.2", "02:42:ac:12:00:02")
+
+
+# --- IPv6 masquerade (`masquerade6`) -----------------------------------
+
+
+def _dual(nodes=2):
+  c = _cluster(nodes)
+  for i, n in enumerate(c.nodes.values(), 1):
+    n.internal_ips6 = (f"fc00:f853:ccd:e793::{i + 1}",)
+    n.pod_cidr6 = f"fd00:10:244:{i}::/64"
+  return c
+
+
+def _uplink(p):
+  return next(ln for ln in p.text.splitlines()
+              if ln.startswith("endpoints uplink"))
+
+
+def test_cluster6_is_every_ipv6_podcidr_and_node_address():
+  got = translate.cluster_ranges6(_dual(), ("10.96.0.0/12",
+                                            "fd00:10:96::/112"))
+  assert got == {"fd00:10:244:1::/64", "fd00:10:244:2::/64",
+                 "fc00:f853:ccd:e793::2/128", "fc00:f853:ccd:e793::3/128",
+                 "fd00:10:96::/112"}
+  # And the IPv4 table takes none of them.
+  assert all(":" not in r for r in translate.cluster_ranges(
+    _dual(), ("10.96.0.0/12", "fd00:10:96::/112")))
+
+
+def test_ipv6_masquerade_follows_masquerade_by_default():
+  p = translate.translate(_dual(), ids.Allocator(),
+                          translate.Config(node_name="n1"))
+  line = _uplink(p)
+  assert "masquerade = cluster" in line
+  assert "masquerade6 = cluster6" in line
+  assert "kind = cidr6" in p.text.split("table cluster6", 1)[1]
+  assert p.roles["cluster6"] == "cluster"
+  assert "fd00:10:244:2::/64" in p.tables["cluster6"]
+  # Off with IPv4's masquerade, unless said otherwise.
+  p = translate.translate(_dual(), ids.Allocator(),
+                          translate.Config(node_name="n1",
+                                           masquerade=False))
+  assert "endpoints uplink" not in p.text and "cluster6" not in p.tables
+
+
+def test_masquerade6_off_for_a_routed_ipv6_pod_network():
+  p = translate.translate(_dual(), ids.Allocator(),
+                          translate.Config(node_name="n1",
+                                           masquerade6=False))
+  assert "masquerade6" not in p.text and "cluster6" not in p.tables
+  assert "masquerade = cluster" in _uplink(p)
+
+
+def test_masquerade6_on_alone():
+  p = translate.translate(_dual(), ids.Allocator(),
+                          translate.Config(node_name="n1", masquerade=False,
+                                           masquerade6=True))
+  assert _uplink(p) == (
+    "endpoints uplink { source_check = off masquerade6 = cluster6 }")
+  assert "cluster" not in p.tables and p.tables["cluster6"]
+
+
+def test_an_ipv4_only_cluster_ignores_masquerade6():
+  # Not dual stack: the text and tables are the ones IPv4 always had,
+  # whatever masquerade6 says.
+  def run(**config):
+    return translate.translate(_cluster(), ids.Allocator(),
+                               translate.Config(node_name="n1", **config))
+  base = run()
+  for m6 in (None, True, False):
+    got = run(masquerade6=m6)
+    assert got.text == base.text and got.tables == base.tables
+  off = run(masquerade=False)
+  assert run(masquerade=False, masquerade6=True).text == off.text
+
+
+def test_the_ipv6_policy_compiles_with_both_translations():
+  from fwl import analyzer, emitter, parser
+  p = translate.translate(_dual(), ids.Allocator(),
+                          translate.Config(node_name="n1", nodeports=True))
+  program = analyzer.analyze(parser.parse(p.text))
+  uplink = next(e for e in program.endpoints if e.name == "uplink")
+  assert uplink.masquerade6.resolved == "cluster6"
+  assert uplink.snat_remote and uplink.translates6
+  files = emitter.emit_bundle(program)
+  assert "fwl_masq6_out" in files["uplink.tc_egress.bpf.c"]
+  assert "fwl_svc6_remote" in files["uplink.tc_ingress.bpf.c"]
+
+
+def test_a_node_joining_writes_its_ipv6_ranges_and_no_compile(
+    env):  # noqa: F811
+  fd, rec, _config, _paths, compiled, _tmp = env
+
+  def sync(c):
+    plan = translate.translate(c, ids.Allocator(), rec.config)
+    return rec.sync(plan, {}, lambda n: True)
+  sync(_dual(1))
+  assert len(compiled) == 1
+  fd.calls.clear()
+  stats = sync(_dual(2))
+  assert not stats["compiled"] and len(compiled) == 1
+  (batch,) = [c for c in fd.calls if c[0] == "batch"]
+  added = {(t, e) for op, t, es in batch[1] if op == "add" for e in es}
+  assert ("cluster6", "fd00:10:244:2::/64") in added
+  assert ("cluster6", "fc00:f853:ccd:e793::3/128") in added
+
+
+def test_the_masquerade6_flag(monkeypatch):
+  args = agent.build_parser().parse_args(["--node-name", "n1"])
+  assert args.masquerade6 == ""
+  args = agent.build_parser().parse_args(
+    ["--node-name", "n1", "--masquerade6", "0"])
+  assert args.masquerade6 == "0"
+  monkeypatch.setenv("F_MASQUERADE6", "1")
+  args = agent.build_parser().parse_args(["--node-name", "n1"])
+  assert args.masquerade6 == "1"
+
+
+def test_masq6_follows_unless_set():
+  assert translate.Config().masq6
+  assert not translate.Config(masquerade=False).masq6
+  assert translate.Config(masquerade=False, masquerade6=True).masq6
+  assert not translate.Config(masquerade6=False).masq6
+  assert translate.has_uplink(translate.Config(masquerade=False,
+                                               masquerade6=True))
+  assert not translate.has_uplink(
+    translate.Config(masquerade=False, masquerade6=True), dual=False)
