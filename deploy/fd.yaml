@@ -75,3 +75,17 @@ watch:
 bundle:
   on_load_failure: fallback
   max_load_attempts: 2
+
+# What a clean stop (`systemctl stop fd`, SIGTERM) does to the datapath.
+#
+#   detach   fail-closed, and the default: net.ipv4.ip_forward is
+#            lowered, every XDP and endpoint program comes off, and the
+#            endpoint record is removed. What an appliance wants: a
+#            stopped firewall forwards nothing.
+#   keep     the datapath stays exactly as a crash would leave it --
+#            every program attached, every pod policed by the last
+#            policy, forwarding as it is -- and the next start adopts
+#            it. What a Kubernetes node wants (deploy/k8s/f-cni.yaml):
+#            a DaemonSet update must not cut every pod's network. An
+#            uninstall (f-agent's preStop marker) still detaches.
+on_stop: detach

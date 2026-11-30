@@ -306,4 +306,32 @@ TEST_F(EndpointCliTest, ShowEndpointsSaysWhichHooksHoldThePolicy) {
                   "declares no endpoints zone"));
 }
 
+TEST_F(EndpointCliTest, TheSourceCheckIsSaidOnAttachAndInTheList) {
+  // A source-checked attach names the addresses the pod may send from,
+  // and fd's warning for one with none reaches the operator.
+  auto addressed = Render(
+      "endpoint attach",
+      {{"ok", true}, {"endpoint", "vapi"}, {"ifindex", 12},
+       {"zone", "pods"}, {"ident", 2000}, {"attached", true},
+       {"mode", "tcx"}, {"addrs", {"10.244.0.20"}},
+       {"mac", "02:00:00:00:02:02"}, {"deliverable", false},
+       {"source_check", true}});
+  EXPECT_TRUE(Has(addressed, "sends only from 10.244.0.20")) << addressed;
+  auto bare = Render(
+      "endpoint attach",
+      {{"ok", true}, {"endpoint", "vapi"}, {"ifindex", 12},
+       {"zone", "pods"}, {"ident", 2000}, {"attached", true},
+       {"mode", "tcx"}, {"source_check", true},
+       {"warning", "every IP packet it sends is dropped"}});
+  EXPECT_TRUE(Has(bare, "warning: every IP packet")) << bare;
+  auto list = Render("show endpoints",
+                     {{"zones", {"pods"}},
+                      {"endpoints", json::array()},
+                      {"source_check", {"pods"}},
+                      {"spoofed", {{"src4", 7}, {"src6", 1}, {"arp", 2},
+                                   {"l2", 0}}}});
+  EXPECT_TRUE(Has(list, "dropped as forged: 7 IPv4, 1 IPv6, 2 ARP"))
+      << list;
+}
+
 }  // namespace

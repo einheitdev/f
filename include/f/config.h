@@ -82,6 +82,14 @@ struct DaemonConfig {
   // the kernel has it, clsact where it does not), `tcx` or `clsact`.
   std::string endpoints_tc = "auto";
 
+  // ---- What a clean stop does, from `on_stop:` ----
+  //
+  // `detach` (the default): fail-closed -- forwarding lowered, every
+  // XDP and endpoint program taken off, the record removed. `keep`:
+  // the datapath stays exactly as a SIGKILL leaves it and the next
+  // start adopts it, so pods keep their network across a restart.
+  bool on_stop_keep = false;
+
   // ---- Anti-lockout settings, from the `bundle:` block ----
   int bundle_max_attempts = 2;
   GuardPolicy bundle_policy = GuardPolicy::kFallback;

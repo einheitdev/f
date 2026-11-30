@@ -296,6 +296,33 @@ auto ReadDeliveryStats(int fd) -> json {
   return out;
 }
 
+/// `fwl_ep_guard`, summed across CPUs, by slot name: what the source
+/// check dropped since the bundle was loaded.
+auto ReadGuardStats(int fd) -> json {
+  static constexpr const char* kNames[] = {"src4", "src6", "arp", "l2"};
+  static_assert(std::size(kNames) == kFwlEpGuardSlots);
+  const int ncpu = libbpf_num_possible_cpus();
+  json out = json::object();
+  if (ncpu <= 0) return out;
+  std::vector<uint64_t> per_cpu(static_cast<size_t>(ncpu));
+  for (uint32_t slot = 0; slot < kFwlEpGuardSlots; ++slot) {
+    if (bpf_map_lookup_elem(fd, &slot, per_cpu.data()) != 0) continue;
+    uint64_t total = 0;
+    for (uint64_t v : per_cpu) total += v;
+    out[kNames[slot]] = total;
+  }
+  return out;
+}
+
+/// Whether `zone`'s @tc_ingress program checks its endpoints' sources.
+auto SourceChecked(const ZoneBundleHandles& bundle, const std::string& zone)
+    -> bool {
+  for (const auto& z : bundle.endpoint_source_checked) {
+    if (z == zone) return true;
+  }
+  return false;
+}
+
 auto AddrCount(const EndpointMgr& mgr) -> size_t {
   size_t n = 0;
   for (const auto& [name, ep] : mgr.endpoints) n += ep.addrs.size();
@@ -509,7 +536,7 @@ auto MacText(const Mac& mac) -> std::string {
                      mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
-auto EndpointMgr::Kernel(TcMode m) -> TcKernel& {
+auto EndpointMgr::Kernel(TcMode m) const -> TcKernel& {
   auto& slot = m == TcMode::kTcx ? tcx : clsact;
   if (!slot) slot = m == TcMode::kTcx ? MakeTcxKernel() : MakeClsactKernel();
   return *slot;
@@ -844,7 +871,20 @@ auto AttachEndpoint(EndpointMgr& mgr, const ZoneBundleHandles& bundle,
     reply["mac"] = MacText(ep.mac);
     reply["host_mac"] = MacText(ep.host_mac);
     // Recorded either way; delivered to only when the policy delivers.
-    reply["deliverable"] = addr_map != nullptr;
+    reply["deliverable"] = bundle.endpoint_delivers;
+  }
+  if (SourceChecked(bundle, ep.zone)) {
+    reply["source_check"] = true;
+    if (ep.addrs.empty()) {
+      // Said, not refused: an attach without addresses is still how a
+      // pod is isolated before its address is known.
+      reply["warning"] = std::format(
+          "zone '{}' checks the source address of everything its pods "
+          "send, and {} was attached with none: every IP packet it sends "
+          "is dropped until it is attached with `ip`", ep.zone,
+          req.ifname);
+      spdlog::warn("endpoint audit: {}", reply["warning"].get<std::string>());
+    }
   }
   return reply;
 }
@@ -917,12 +957,17 @@ auto ListEndpoints(EndpointMgr& mgr, const ZoneBundleHandles& bundle)
   for (const auto& z : bundle.endpoint_zones) zones.push_back(z);
   json reply{{"endpoints", rows}, {"zones", zones},
              {"capacity", bundle.endpoint_map_max},
-             {"delivers", bundle.endpoint_addr4_fd >= 0 ||
-                              bundle.endpoint_addr6_fd >= 0},
+             {"delivers", bundle.endpoint_delivers},
              {"mode", mgr.mode ? std::string(TcModeName(*mgr.mode))
                                : std::string("undecided")}};
   if (bundle.endpoint_stats_fd >= 0) {
     reply["delivery"] = ReadDeliveryStats(bundle.endpoint_stats_fd);
+  }
+  json checked = json::array();
+  for (const auto& z : bundle.endpoint_source_checked) checked.push_back(z);
+  reply["source_check"] = checked;
+  if (bundle.endpoint_guard_fd >= 0) {
+    reply["spoofed"] = ReadGuardStats(bundle.endpoint_guard_fd);
   }
   return reply;
 }
@@ -962,6 +1007,21 @@ auto RebindEndpoints(EndpointMgr& mgr, const ZoneBundleHandles& bundle,
         continue;
       }
     }
+    // The addresses go into the new bundle's maps BEFORE its programs
+    // replace the old ones on this veth, under the zone id the new
+    // bundle gives the zone. An attach orders them the other way, so a
+    // delivery never finds an empty egress hook; here the hook is never
+    // empty -- the old program is on it until the atomic replace -- and
+    // the new maps are read by nothing until a new program is on some
+    // hook. Written after, the new ingress program's source check would
+    // drop everything the pod sent between the replace and the write.
+    auto written = WriteAddrs(addr_map, bundle, ep);
+    if (!written) {
+      UnbindEndpoint(mgr, ep);
+      if (map != nullptr) map->Erase(ep.ifindex);
+      give_up(written.error());
+      continue;
+    }
     auto& k = mgr.Kernel(ep.mode);
     bool ok = true;
     for (TcHook hook : kHooks) {
@@ -973,6 +1033,7 @@ auto RebindEndpoints(EndpointMgr& mgr, const ZoneBundleHandles& bundle,
       auto bound = BindHook(k, name, ep.ifindex, hook, *prog);
       if (!bound) {
         ok = false;
+        EraseAddrs(addr_map, ep.addrs);
         UnbindEndpoint(mgr, ep);
         if (map != nullptr) map->Erase(ep.ifindex);
         give_up(bound.error());
@@ -980,15 +1041,6 @@ auto RebindEndpoints(EndpointMgr& mgr, const ZoneBundleHandles& bundle,
       }
     }
     if (!ok) continue;
-    // IV-A3: into the new bundle's address maps once its programs are
-    // on, under the zone id the new bundle gives the zone.
-    auto written = WriteAddrs(addr_map, bundle, ep);
-    if (!written) {
-      UnbindEndpoint(mgr, ep);
-      if (map != nullptr) map->Erase(ep.ifindex);
-      give_up(written.error());
-      continue;
-    }
     ++report.moved;
   }
   for (const auto& name : drop) mgr.endpoints.erase(name);
@@ -1082,10 +1134,85 @@ auto WriteEndpointRecord(const EndpointMgr& mgr) -> bool {
   return !ec;
 }
 
-auto EndpointStatus(const EndpointMgr& mgr) -> json {
+auto DropEndpointsOnIfindex(EndpointMgr& mgr, EndpointIdentityMap* map,
+                            EndpointAddressMap* addr_map, int ifindex,
+                            std::string_view why)
+    -> std::vector<std::string> {
+  std::vector<std::string> dropped;
+  for (auto it = mgr.endpoints.begin(); it != mgr.endpoints.end();) {
+    const Endpoint& ep = it->second;
+    if (ep.ifindex != ifindex) {
+      ++it;
+      continue;
+    }
+    // Addresses first, as on a detach: from here no delivery and no
+    // source check can find this endpoint.
+    EraseAddrs(addr_map, ep.addrs);
+    if (map != nullptr) map->Erase(ep.ifindex);
+    spdlog::warn("endpoint audit: dropped {} (ifindex {}) ident {} zone {} "
+                 "addrs {}: {}", ep.ifname, ep.ifindex, ep.ident, ep.zone,
+                 AddrsJson(ep.addrs).dump(), why);
+    dropped.push_back(it->first);
+    it = mgr.endpoints.erase(it);
+  }
+  if (!dropped.empty()) WriteEndpointRecord(mgr);
+  return dropped;
+}
+
+auto PruneVanishedEndpoints(EndpointMgr& mgr, EndpointIdentityMap* map,
+                            EndpointAddressMap* addr_map)
+    -> std::vector<std::string> {
+  std::vector<int> gone;
+  for (const auto& [name, ep] : mgr.endpoints) {
+    if (mgr.IfIndex(name) != ep.ifindex) gone.push_back(ep.ifindex);
+  }
+  std::vector<std::string> dropped;
+  for (int ifindex : gone) {
+    auto d = DropEndpointsOnIfindex(
+        mgr, map, addr_map, ifindex,
+        "its interface is gone or was made again (rescan)");
+    dropped.insert(dropped.end(), d.begin(), d.end());
+  }
+  return dropped;
+}
+
+auto UnpolicedEndpoints(const EndpointMgr& mgr,
+                        const ZoneBundleHandles& bundle)
+    -> std::vector<std::string> {
+  std::vector<std::string> out;
+  for (const auto& [name, ep] : mgr.endpoints) {
+    if (mgr.IfIndex(name) != ep.ifindex) continue;
+    for (TcHook hook : kHooks) {
+      const EndpointProgram* prog = FindProgram(bundle, ep.zone, hook);
+      if (prog == nullptr) continue;
+      bool ours = false;
+      auto st = mgr.Kernel(ep.mode).Query(ep.ifindex, hook);
+      if (st) {
+        for (const auto& p : st->progs) ours |= p.id == prog->prog_id;
+      }
+      if (!ours) {
+        out.push_back(std::format("{} {}", name, TcHookName(hook)));
+      }
+    }
+  }
+  return out;
+}
+
+auto EndpointStatus(const EndpointMgr& mgr, const ZoneBundleHandles& bundle)
+    -> json {
+  json zones = json::array();
+  for (const auto& z : bundle.endpoint_zones) zones.push_back(z);
+  json checked = json::array();
+  for (const auto& z : bundle.endpoint_source_checked) checked.push_back(z);
+  json unpoliced = json::array();
+  for (const auto& u : UnpolicedEndpoints(mgr, bundle)) unpoliced.push_back(u);
   return json{{"attached", mgr.endpoints.size()},
               {"mode", mgr.mode ? std::string(TcModeName(*mgr.mode))
-                                : std::string("undecided")}};
+                                : std::string("undecided")},
+              {"zones", zones},
+              {"programs", bundle.endpoint_programs.size()},
+              {"source_check", checked},
+              {"unpoliced", unpoliced}};
 }
 
 }  // namespace f

@@ -23,6 +23,7 @@
 #include "f/endpoints.h"
 #include "f/error.h"
 #include "f/iface_mgr.h"
+#include "f/link_watch.h"
 #include "f/nat_mgr.h"
 #include "f/neigh_mgr.h"
 #include "f/route_mgr.h"
@@ -138,6 +139,30 @@ struct Engine {
   /// tc hooks. `endpoints.record_path` is kEndpointsPath for the daemon
   /// and empty for a test engine, for the reason table_pins_path is.
   EndpointMgr endpoints;
+  /// Link deletions from RTNETLINK: an endpoint whose veth vanished
+  /// without a DEL is dropped as soon as the kernel says so
+  /// (f/link_watch.h). Opened by EngineInit; closed is not an error,
+  /// the periodic rescan below still catches it.
+  LinkWatch links;
+  /// When the last rescan of every endpoint against the kernel ran.
+  std::int64_t last_endpoint_sweep_s = 0;
+
+  /// `on_stop: keep` in fd.yaml: a clean stop leaves the datapath --
+  /// every XDP program, every endpoint's tc programs, the record and
+  /// `net.ipv4.ip_forward` -- exactly as a SIGKILL would, and the next
+  /// start adopts it. For a Kubernetes node, where a stop is a
+  /// DaemonSet update and pods must keep their network through it.
+  /// Off by default: an appliance's stop is fail-closed.
+  bool keep_datapath_on_stop = false;
+  /// Written by a keep stop, read and removed by the next start, which
+  /// then knows the programs in the packet path are a previous fd's
+  /// and does not lower forwarding under them. Empty: none (tests).
+  std::string kept_marker_path;
+  /// Written by f-agent's preStop hook when f is being uninstalled
+  /// (its DaemonSet deleted): a stop that finds it detaches everything
+  /// whatever `on_stop` says, so nothing of f stays in the packet path.
+  /// Empty: none (tests).
+  std::string uninstall_marker_path;
 
   // Source file-watcher / hot-reload state (ReloadFromSource reads
   // source_path, compiled_dir, fwl_path from here).
@@ -184,6 +209,49 @@ inline constexpr const char* kTablePinsPath =
 // interfaces that no longer exist.
 inline constexpr const char* kEndpointsPath =
     "/run/f/endpoints.json";
+
+// Engine::kept_marker_path and Engine::uninstall_marker_path for the
+// daemon. In /run: both describe this boot's packet path.
+inline constexpr const char* kDatapathKeptPath = "/run/f/datapath-kept";
+inline constexpr const char* kUninstallMarkerPath = "/run/f/uninstalling";
+
+/// Whether the datapath is armed, and the sentence that says so.
+struct DatapathArming {
+  bool armed = false;
+  std::string summary;
+};
+
+/// The arming rule, from counts: armed when every kind of hook the
+/// bundle declares is in the packet path.
+///
+/// - A bundle with @xdp programs is armed when the kernel accepted one
+///   on at least one interface -- the appliance's rule, unchanged.
+/// - An endpoints-only bundle (no @xdp block: a Kubernetes node) is
+///   armed when its tc programs are loaded. Its hooks are the pods'
+///   veths, attached at runtime, each all-or-nothing, so every endpoint
+///   fd attaches is policed from its first packet; a node with no pod
+///   yet has nothing unpoliced to forward. Counting the attached
+///   endpoints instead would raise and lower `ip_forward` with the
+///   first and last pod -- a host-wide toggle in a loop.
+/// - Anything else is not armed.
+///
+/// Endpoints whose hooks are not on right now are `fctl health`'s to
+/// report (EndpointStatus), not a reason to stop forwarding for every
+/// other pod.
+auto JudgeArming(size_t xdp_programs, size_t xdp_interfaces,
+                 size_t endpoint_programs, size_t endpoints)
+    -> DatapathArming;
+
+/// JudgeArming over the engine's loaded bundle.
+auto DatapathArmed(const Engine& e) -> DatapathArming;
+
+/// The periodic and event-driven endpoint upkeep of the main loop:
+/// drain the link watch and drop the endpoints whose interface was
+/// deleted, and every `sweep_s` (or after a netlink overflow) rescan
+/// all of them. Public for the tests.
+auto ServiceLinkEvents(Engine& e, const LinkDrain& drain,
+                       std::int64_t now_s, std::int64_t sweep_s = 30)
+    -> std::vector<std::string>;
 
 auto AcquirePidLock(const char* path, int* holder) -> int;
 

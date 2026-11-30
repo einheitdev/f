@@ -61,6 +61,57 @@ TEST(HealthTest, GarbageIsUnreachableNotHealthy) {
   EXPECT_EQ(JudgeHealth("[1,2]").code, HealthCode::kUnreachable);
 }
 
+auto EpStatus(const std::string& interfaces, const std::string& endpoints)
+    -> std::string {
+  return R"({"pid":7,"interfaces":{"count":0,"interfaces":)" + interfaces +
+         R"(},"endpoints":)" + endpoints + "}";
+}
+
+TEST(HealthTest, AnEndpointsOnlyNodeWithItsProgramsIsHealthy) {
+  // A Kubernetes node: no XDP interface, the pods' veths are the hooks.
+  // Healthy before its first pod, too -- nothing is unpoliced.
+  for (const char* attached : {"0", "3"}) {
+    const auto h = JudgeHealth(EpStatus(
+        "[]", std::string(R"({"attached":)") + attached +
+                  R"(,"programs":2,"unpoliced":[]})"));
+    EXPECT_EQ(h.code, HealthCode::kHealthy) << h.reason;
+    EXPECT_NE(h.reason.find("2 endpoint program"), std::string::npos);
+  }
+}
+
+TEST(HealthTest, NoInterfaceAndNoEndpointProgramIsStillUnhealthy) {
+  // The appliance's rule: an fd with nothing in the packet path.
+  const auto h = JudgeHealth(
+      EpStatus("[]", R"({"attached":0,"programs":0,"unpoliced":[]})"));
+  EXPECT_EQ(h.code, HealthCode::kUnhealthy);
+  // And an older fd, whose endpoints section has no program count.
+  EXPECT_EQ(JudgeHealth(EpStatus("[]", R"({"attached":0})")).code,
+            HealthCode::kUnhealthy);
+}
+
+TEST(HealthTest, AnUnpolicedEndpointIsUnhealthyAndNamed) {
+  const auto h = JudgeHealth(EpStatus(
+      "[]", R"({"attached":2,"programs":2,)"
+            R"("unpoliced":["f0123 tc_ingress","f4567 tc_egress"]})"));
+  EXPECT_EQ(h.code, HealthCode::kUnhealthy);
+  EXPECT_NE(h.reason.find("f0123 tc_ingress"), std::string::npos);
+  EXPECT_NE(h.reason.find("1 more"), std::string::npos);
+}
+
+TEST(HealthTest, AMixedBundleNeedsItsInterfacesToo) {
+  const auto ok = JudgeHealth(EpStatus(
+      R"([{"name":"eth0","ifindex":2,"xdp_attached":true}])",
+      R"({"attached":4,"programs":2,"unpoliced":[]})"));
+  EXPECT_EQ(ok.code, HealthCode::kHealthy);
+  EXPECT_NE(ok.reason.find("1 interface(s) and 4 endpoint"),
+            std::string::npos);
+  const auto bad = JudgeHealth(EpStatus(
+      R"([{"name":"eth0","ifindex":2,"xdp_attached":false}])",
+      R"({"attached":4,"programs":2,"unpoliced":[]})"));
+  EXPECT_EQ(bad.code, HealthCode::kUnhealthy);
+  EXPECT_NE(bad.reason.find("eth0"), std::string::npos);
+}
+
 TEST(HealthTest, ExitCodesAreDistinct) {
   // Scripts branch on these; "fd said no" and "nobody answered" must
   // not collapse into one number.

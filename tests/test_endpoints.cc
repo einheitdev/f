@@ -14,6 +14,7 @@
 
 #include <sys/socket.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <filesystem>
 #include <map>
@@ -680,7 +681,98 @@ TEST_F(EndpointsTest, AddressesAreRecordedWhenNothingDelivers) {
   auto report = RebindEndpoints(mgr_, Bundle(201, 202), &map_, &next);
   EXPECT_EQ(report.moved, 1u);
   EXPECT_TRUE(next.entries.contains("10.244.0.20"));
-  EXPECT_EQ(log_.back(), "addr set 10.244.0.20=12/2000");
+  // Into the new maps BEFORE the new programs replace the old: a new
+  // ingress program checks the pod's source against them from its
+  // first packet.
+  auto at = [&](const std::string& line) {
+    return std::find(log_.begin(), log_.end(), line) - log_.begin();
+  };
+  EXPECT_LT(at("addr set 10.244.0.20=12/2000"),
+            at("replace 12 tc_ingress 101->201"));
+  EXPECT_LT(at("addr set 10.244.0.20=12/2000"),
+            at("replace 12 tc_egress 102->202"));
+}
+
+TEST_F(EndpointsTest, AFailedRebindReplaceTakesTheNewAddressesOut) {
+  ASSERT_TRUE(AttachAt("vapi", 2000, {"10.244.0.20"}, Bundle())
+                  .value("ok", false));
+  tc_->Plant(12, TcHook::kEgress, 999, "theirs");
+  FakeAddrMap next(&log_);
+  auto report = RebindEndpoints(mgr_, Bundle(201, 202), &map_, &next);
+  EXPECT_EQ(report.moved, 0u);
+  EXPECT_TRUE(next.entries.empty());
+  EXPECT_FALSE(mgr_.endpoints.contains("vapi"));
+}
+
+TEST_F(EndpointsTest, AVanishedVethIsDroppedAddressesFirst) {
+  ASSERT_TRUE(AttachAt("vapi", 2000, {"10.244.0.20"}, Bundle())
+                  .value("ok", false));
+  ASSERT_TRUE(AttachAt("vfe", 1234, {"10.244.0.10"}, Bundle(),
+                       "02:00:00:00:00:98").value("ok", false));
+  ifaces_.erase("vapi");
+  log_.clear();
+  auto dropped = DropEndpointsOnIfindex(mgr_, &map_, &addrs_, 12);
+  EXPECT_EQ(dropped, std::vector<std::string>{"vapi"});
+  // Nothing is detached: the programs went with the device.
+  EXPECT_EQ(log_, (Log{"addr erase 10.244.0.20", "map erase 12"}));
+  EXPECT_FALSE(addrs_.entries.contains("10.244.0.20"));
+  EXPECT_TRUE(addrs_.entries.contains("10.244.0.10"));
+  // Its address is free for the next pod.
+  EXPECT_TRUE(AttachAt("vthird", 3000, {"10.244.0.20"}, Bundle(),
+                       "02:00:00:00:00:97").value("ok", false));
+}
+
+TEST_F(EndpointsTest, ADeletionUnderAnotherIfindexIsNotThisEndpoint) {
+  ASSERT_TRUE(Attach("vapi", 2000, Bundle()).value("ok", false));
+  EXPECT_TRUE(DropEndpointsOnIfindex(mgr_, &map_, &addrs_, 99).empty());
+  EXPECT_TRUE(mgr_.endpoints.contains("vapi"));
+}
+
+TEST_F(EndpointsTest, PruneDropsOnlyWhatTheKernelNoLongerHas) {
+  ASSERT_TRUE(Attach("vfe", 1234, Bundle()).value("ok", false));
+  ASSERT_TRUE(Attach("vapi", 2000, Bundle()).value("ok", false));
+  ASSERT_TRUE(Attach("vthird", 3000, Bundle()).value("ok", false));
+  ifaces_.erase("vfe");
+  // Made again under its name: a new ifindex.
+  ifaces_["vthird"] = 33;
+  auto dropped = PruneVanishedEndpoints(mgr_, &map_, &addrs_);
+  std::sort(dropped.begin(), dropped.end());
+  EXPECT_EQ(dropped, (std::vector<std::string>{"vfe", "vthird"}));
+  EXPECT_EQ(mgr_.endpoints.size(), 1u);
+  EXPECT_EQ(map_.entries, (std::map<int, uint32_t>{{12, 2000}}));
+}
+
+TEST_F(EndpointsTest, UnpolicedNamesAHookWithoutFdsProgram) {
+  auto b = Bundle();
+  ASSERT_TRUE(Attach("vfe", 1234, b).value("ok", false));
+  ASSERT_TRUE(Attach("vapi", 2000, b).value("ok", false));
+  EXPECT_TRUE(UnpolicedEndpoints(mgr_, b).empty());
+  // Removed out of band.
+  tc_->Detach(12, TcHook::kEgress, 102);
+  EXPECT_EQ(UnpolicedEndpoints(mgr_, b),
+            std::vector<std::string>{"vapi tc_egress"});
+  // A vanished veth is the link watch's, not unpoliced.
+  ifaces_.erase("vapi");
+  EXPECT_TRUE(UnpolicedEndpoints(mgr_, b).empty());
+  auto st = EndpointStatus(mgr_, b);
+  EXPECT_EQ(st["programs"], 2);
+  EXPECT_EQ(st["attached"], 2);
+}
+
+TEST_F(EndpointsTest, ASourceCheckedZoneWarnsOfAnAttachWithoutAddresses) {
+  auto b = Bundle();
+  b.endpoint_source_checked = {"pods"};
+  auto bare = Attach("vapi", 2000, b);
+  ASSERT_TRUE(bare.value("ok", false)) << bare.dump();
+  EXPECT_TRUE(bare["source_check"].get<bool>());
+  ASSERT_TRUE(bare.contains("warning"));
+  EXPECT_NE(bare["warning"].get<std::string>().find("dropped"),
+            std::string::npos);
+  auto addressed = AttachAt("vfe", 1234, {"10.244.0.10"}, b);
+  ASSERT_TRUE(addressed.value("ok", false));
+  EXPECT_FALSE(addressed.contains("warning"));
+  auto list = ListEndpoints(mgr_, b);
+  EXPECT_EQ(list["source_check"], nlohmann::json::array({"pods"}));
 }
 
 TEST_F(EndpointsTest, RebindWithoutAZoneIdDropsTheEndpoint) {
