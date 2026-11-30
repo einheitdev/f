@@ -1,0 +1,42 @@
+name: "a Service with no ready backend refuses the connection: ICMP port unreachable from the frontend, back into the pod"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+table_data:
+  services: ["10.96.0.10:80/tcp=7"]
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40000, dst_port=80, syn=true)
+
+expected:
+  bpf_action: redirect
+  output_packet:
+    src_ip: "10.96.0.10"
+    dst_ip: "10.244.0.10"
+    inner_src_ip: "10.244.0.10"
+    inner_dst_ip: "10.96.0.10"
+    inner_src_port: 40000
+    inner_dst_port: 80
+  service_stats: {no_backend: 1}
+  service_flows:
+    fwd: []
+    rev: []

@@ -1,0 +1,159 @@
+"""Unit tests for kind_conformance's selection and report parsing."""
+
+import io
+import pathlib
+import re
+import sys
+import tarfile
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import kind_conformance as kc  # noqa: E402
+
+NETPOL = ("[sig-network] Netpol NetworkPolicy between server and client "
+          "should support a 'default-deny-ingress' policy "
+          "[Feature:NetworkPolicy]")
+SCTP = ("[sig-network] Netpol [Feature:SCTPConnectivity] [LinuxOnly] "
+        "NetworkPolicy between server and client using SCTP should "
+        "support a 'default-deny-ingress' policy [Feature:NetworkPolicy]")
+API = ("[sig-network] NetworkPolicy API should support creating "
+       "NetworkPolicy API operations")
+SVC = ("[sig-network] Services should serve a basic endpoint from pods "
+       "[Conformance]")
+EXTIP = ("[sig-network] Services should be possible to connect to a "
+         "service via ExternalIP when the external IP is not assigned to "
+         "a node")
+ETP = ("[sig-network] Services should support externalTrafficPolicy=Local "
+       "for type=NodePort")
+LB = ("[sig-network] Services should serve endpoints on same port and "
+      "different protocol for internal traffic on Type LoadBalancer")
+DISRUPT = ("[sig-network] Services should work after restarting apiserver "
+           "[Disruptive]")
+OTHER = "[sig-network] Networking should provide Internet connection"
+
+
+def test_suite_of():
+  """Both suites are recognised; other sig-network specs are not."""
+  assert kc.suite_of(NETPOL) == "NetworkPolicy"
+  assert kc.suite_of(API) == "NetworkPolicy"
+  assert kc.suite_of(SVC) == "Services"
+  assert kc.suite_of(OTHER) is None
+
+
+def test_skip_reason():
+  """Each listed category is skipped, NetworkPolicy itself is not."""
+  assert kc.skip_reason(NETPOL) is None
+  assert kc.skip_reason(SVC) is None
+  assert kc.skip_reason(ETP) is None
+  assert kc.skip_reason(SCTP).startswith("SCTP")
+  assert kc.skip_reason(EXTIP).startswith("externalIPs")
+  assert kc.skip_reason(LB).startswith("LoadBalancer")
+  assert kc.skip_reason(DISRUPT).startswith("[Disruptive]")
+  assert kc.skip_reason("[sig-network] Services x [Feature:Foo]")
+  assert kc.skip_reason("[sig-network] Services x [Serial]")
+  assert kc.skip_reason("[sig-network] Services x [Flaky]")
+  assert kc.skip_reason("[sig-network] Services x IPv6")
+
+
+def test_regexes_select_like_python():
+  """The ginkgo regexes agree with suite_of and skip_reason.
+
+  They are also plain enough for RE2: no lookaround.
+  """
+  focus, skip = kc.ginkgo_focus(), kc.ginkgo_skip()
+  assert "(?=" not in skip and "(?!" not in skip
+  for name in (NETPOL, SCTP, API, SVC, EXTIP, ETP, LB, DISRUPT, OTHER):
+    runs = bool(re.search(focus, name)) and not re.search(skip, name)
+    want = kc.suite_of(name) is not None and kc.skip_reason(name) is None
+    assert runs == want, name
+
+
+JUNIT = f"""<?xml version="1.0" encoding="UTF-8"?>
+<testsuites><testsuite name="Kubernetes e2e suite">
+<testcase name="[SynchronizedBeforeSuite]" status="passed"></testcase>
+<testcase name="[It] {NETPOL}" status="passed"></testcase>
+<testcase name="[It] {API}" status="failed">
+  <failure message="timed out" type="failed">trace</failure></testcase>
+<testcase name="[It] {SCTP}" status="skipped">
+  <skipped message="skipped"></skipped></testcase>
+<testcase name="[It] {SVC}" status="skipped">
+  <skipped message="skipped - Requires at least 2 nodes"></skipped>
+</testcase>
+<testcase name="[It] {ETP}" status="skipped">
+  <skipped message="skipped"></skipped></testcase>
+<testcase name="[It] {OTHER}" status="skipped">
+  <skipped message="skipped"></skipped></testcase>
+</testsuite></testsuites>
+"""
+
+
+def test_parse_junit():
+  """Names lose ginkgo's prefix; suite nodes that passed are dropped."""
+  cases = kc.parse_junit(JUNIT)
+  assert (NETPOL, "passed", "") in cases
+  assert (API, "failed", "timed out") in cases
+  assert not any(n.startswith("[Synchronized") for n, _, _ in cases)
+
+
+def test_summarize_and_report():
+  """Counts per suite, each kind of skip told apart."""
+  s = kc.summarize(kc.parse_junit(JUNIT))
+  assert set(s) == {"NetworkPolicy", "Services"}
+  np, sv = s["NetworkPolicy"], s["Services"]
+  assert (np["passed"], np["failed"], np["skipped_listed"]) == (1, 1, 1)
+  assert np["failures"] == [(API, "timed out")]
+  assert np["listed"] == {kc.skip_reason(SCTP): 1}
+  assert (sv["skipped_runtime"], sv["not_selected"]) == (1, 1)
+  out = io.StringIO()
+  kc.report(s, out)
+  text = out.getvalue()
+  assert "NetworkPolicy: 1 passed, 1 failed, 1 skipped by the list" in text
+  assert f"FAIL  {API}" in text
+  assert "Requires at least 2 nodes" in text
+
+
+def test_summarize_suite_failure():
+  """A failed suite-level node is reported, under "suite"."""
+  junit = ('<testsuites><testsuite><testcase name="[SynchronizedBeforeSuite]">'
+           '<failure message="no nodes"/></testcase></testsuite></testsuites>')
+  s = kc.summarize(kc.parse_junit(junit))
+  assert s["suite"]["failed"] == 1
+
+
+def test_fetch_tests(tmp_path):
+  """The two binaries come out of the tarball once, then from the cache."""
+  payload = io.BytesIO()
+  with tarfile.open(fileobj=payload, mode="w:gz") as tar:
+    for name in ("e2e.test", "ginkgo", "other"):
+      data = name.encode()
+      info = tarfile.TarInfo(f"kubernetes/test/bin/{name}")
+      info.size = len(data)
+      tar.addfile(info, io.BytesIO(data))
+  urls = []
+
+  def opener(url):
+    """A fake urlopen serving the tarball."""
+    urls.append(url)
+    return io.BytesIO(payload.getvalue())
+
+  e2e, ginkgo = kc.fetch_tests("v1.37.0", tmp_path, opener)
+  assert urls == [kc.DL.format(version="v1.37.0")]
+  assert e2e.read_bytes() == b"e2e.test"
+  assert ginkgo.read_bytes() == b"ginkgo"
+  assert not (tmp_path / "v1.37.0" / "other").exists()
+  kc.fetch_tests("v1.37.0", tmp_path, opener)
+  assert len(urls) == 1
+
+
+def test_e2e_argv(tmp_path):
+  """ginkgo runs e2e.test with kubectl, the node count and both regexes."""
+  class Args:
+    """The options e2e_argv reads."""
+    procs, timeout, focus, kubectl = 4, "1h", "", "/opt/k/kubectl"
+  argv = [str(a) for a in kc.e2e_argv("e2e.test", "ginkgo", Args, tmp_path,
+                                      tmp_path / "r", 2)]
+  assert argv[:2] == ["ginkgo", "--procs=4"]
+  assert argv[argv.index("--") - 1] == "e2e.test"
+  assert "--kubectl-path=/opt/k/kubectl" in argv
+  assert "--num-nodes=2" in argv
+  assert f"--ginkgo.focus={kc.ginkgo_focus()}" in argv
+  assert f"--ginkgo.skip={kc.ginkgo_skip()}" in argv
