@@ -9,7 +9,11 @@ upstream `e2e.test` of the cluster's own Kubernetes version over two
 suites:
 
   * NetworkPolicy: `[sig-network] Netpol ...` and the NetworkPolicy API;
-  * Services: `[sig-network] Services ...`.
+  * Services: `[sig-network] Services ...`;
+  * with `--dual-stack`, DualStack: `[sig-network] [Feature:IPv6DualStack]
+    ...`, the dual-stack specs (ClusterIPs of both families, pod and
+    node to Service over IPv6); and the IPv6 specs of the other two are
+    no longer skipped (`SKIPS_DUAL`).
 
 What f declares unsupported is skipped by an explicit list, `SKIPS`, each
 entry with its reason; everything else in scope runs, documented limits
@@ -59,6 +63,13 @@ SUITES = {
   "Services": r"\[sig-network\] Services ",
 }
 
+# On a dual-stack cluster, the dual-stack specs too: f serves IPv6
+# ClusterIPs and NodePorts.
+SUITES_DUAL = {
+  **SUITES,
+  "DualStack": r"\[sig-network\] \[Feature:IPv6DualStack\]",
+}
+
 # What is not run, and why. Each entry is (regex over the spec's full
 # text, reason). The first match names the reason in the report.
 SKIPS = (
@@ -90,6 +101,21 @@ SKIPS = (
 )
 
 
+# On a dual-stack cluster: the same list without the IPv6 entry, and with
+# [Feature:IPv6DualStack] let through as [Feature:NetworkPolicy] is. RE2
+# has no lookahead, so the feature pattern spells "not N, and not I, IP,
+# IPv": every feature name but those starting with N or IPv.
+SKIPS_DUAL = tuple(
+  (r"\[Feature:(?:[^IN\]]|I[^P\]]|IP[^v\]])[^\]]*\]", reason)
+  if pattern.startswith(r"\[Feature:") else (pattern, reason)
+  for pattern, reason in SKIPS[1:])
+
+
+def selection(dual_stack=False):
+  """(suites, skips) for a single-stack or a dual-stack cluster."""
+  return (SUITES_DUAL, SKIPS_DUAL) if dual_stack else (SUITES, SKIPS)
+
+
 def kind_config(node_storage=None, dual_stack=False):
   """The kind cluster's config; with `node_storage`, each node's
   containerd keeps its images in a directory of its own under it, not
@@ -115,9 +141,9 @@ def kind_config(node_storage=None, dual_stack=False):
   return out
 
 
-def suite_of(name):
+def suite_of(name, suites=SUITES):
   """The suite a spec belongs to, or None when it is out of scope."""
-  for suite, pattern in SUITES.items():
+  for suite, pattern in suites.items():
     if re.search(pattern, name):
       return suite
   return None
@@ -177,7 +203,7 @@ def parse_junit(text):
   return out
 
 
-def summarize(cases, skips=SKIPS):
+def summarize(cases, skips=SKIPS, suites=SUITES):
   """Per-suite counts and failures from parsed JUnit cases.
 
   Returns {suite: {"passed": n, "failed": n, "skipped_listed": n,
@@ -190,7 +216,7 @@ def summarize(cases, skips=SKIPS):
   """
   out = {}
   for name, status, message in cases:
-    suite = suite_of(name)
+    suite = suite_of(name, suites)
     if suite is None:
       if status != "failed":
         continue
@@ -328,7 +354,8 @@ def wait_ready(run):
 
 def e2e_argv(e2e, ginkgo, args, work, report_dir, nodes):
   """The ginkgo command line that runs the suites on `nodes` nodes."""
-  focus = args.focus or ginkgo_focus()
+  suites, skips = selection(getattr(args, "dual_stack", False))
+  focus = args.focus or ginkgo_focus(suites)
   return [ginkgo, f"--procs={args.procs}", f"--timeout={args.timeout}",
           "--no-color", "--silence-skips", e2e, "--",
           f"--kubeconfig={work / 'kubeconfig'}", "--provider=skeleton",
@@ -338,7 +365,7 @@ def e2e_argv(e2e, ginkgo, args, work, report_dir, nodes):
           # at least 2 nodes (not -1)").
           f"--num-nodes={nodes}",
           f"--report-dir={report_dir}", f"--ginkgo.focus={focus}",
-          f"--ginkgo.skip={ginkgo_skip()}"]
+          f"--ginkgo.skip={ginkgo_skip(skips)}"]
 
 
 def run_e2e(run, argv, log):
@@ -386,8 +413,8 @@ def main():
                   "storage; written as root, remove it with sudo")
   ap.add_argument("--dual-stack", action="store_true",
                   help="a dual-stack cluster (ipFamily: dual): every pod "
-                  "has an IPv6 address too, which the suites do not "
-                  "probe (their IPv6 specs stay skipped)")
+                  "has an IPv6 address too, and the dual-stack and IPv6 "
+                  "specs run as well (SUITES_DUAL, SKIPS_DUAL)")
   ap.add_argument("--reuse", action="store_true",
                   help="the cluster exists and f is deployed on it")
   ap.add_argument("--delete", action="store_true",
@@ -415,12 +442,13 @@ def main():
       raise RuntimeError(f"no JUnit report (ginkgo exited {rc}); see "
                          f"{work / 'e2e.log'}")
     cases = [c for j in junits for c in parse_junit(j.read_text())]
-    summary = summarize(cases)
+    suites, skips = selection(args.dual_stack)
+    summary = summarize(cases, skips, suites)
     print(f"\nKubernetes {version}, e2e.test exited {rc}")
     report(summary)
     (work / "results.json").write_text(json.dumps(
-      {"version": version, "focus": args.focus or ginkgo_focus(),
-       "skip": [list(s) for s in SKIPS], "summary": summary}, indent=2))
+      {"version": version, "focus": args.focus or ginkgo_focus(suites),
+       "skip": [list(s) for s in skips], "summary": summary}, indent=2))
   except Exception as exc:  # noqa: BLE001 - report what ran, then why
     print(f"\nstopped: {exc}", flush=True)
   finally:

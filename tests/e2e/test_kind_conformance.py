@@ -178,3 +178,51 @@ def test_kind_config_dual_stack():
   both = kc.kind_config("/data/n", dual_stack=True)
   assert "ipFamily: dual" in both
   assert both.count("containerPath: /var/lib/containerd") == 2
+
+
+DUAL = ("[sig-network] [Feature:IPv6DualStack] should function for "
+        "pod-Service: http")
+DUAL_SCTP = ("[sig-network] [Feature:IPv6DualStack] should function for "
+             "pod-Service: sctp [Feature:SCTPConnectivity]")
+DUAL_LB = ("[sig-network] [Feature:IPv6DualStack] should create a "
+           "LoadBalancer of both families")
+SVC6 = ("[sig-network] Services should be able to reach the IPv6 "
+        "ClusterIP")
+
+
+def test_dual_stack_selection():
+  """On a dual-stack cluster the dual-stack and IPv6 specs run, and
+  everything else listed stays skipped; single-stack is unchanged."""
+  suites, skips = kc.selection(dual_stack=True)
+  assert kc.suite_of(DUAL, suites) == "DualStack"
+  assert kc.suite_of(DUAL) is None
+  assert kc.skip_reason(DUAL, skips) is None
+  assert kc.skip_reason(SVC6, skips) is None
+  assert kc.skip_reason(SVC6) is not None
+  assert kc.skip_reason(DUAL_SCTP, skips).startswith("SCTP")
+  assert kc.skip_reason(DUAL_LB, skips).startswith("LoadBalancer")
+  assert kc.skip_reason(NETPOL, skips) is None
+  assert kc.skip_reason("[sig-network] Services x [Feature:Foo]", skips)
+  assert kc.skip_reason("[sig-network] Services x [Feature:IPMasq]", skips)
+  assert kc.selection() == (kc.SUITES, kc.SKIPS)
+  focus, skip = kc.ginkgo_focus(suites), kc.ginkgo_skip(skips)
+  assert "(?=" not in skip and "(?!" not in skip
+  for name in (NETPOL, SCTP, SVC, DUAL, DUAL_SCTP, DUAL_LB, SVC6, OTHER,
+               EXTIP, LB, DISRUPT):
+    runs = bool(re.search(focus, name)) and not re.search(skip, name)
+    want = (kc.suite_of(name, suites) is not None
+            and kc.skip_reason(name, skips) is None)
+    assert runs == want, name
+
+
+def test_e2e_argv_dual_stack(tmp_path):
+  """--dual-stack selects the dual-stack suite and list."""
+  class Args:
+    """The options e2e_argv reads."""
+    procs, timeout, focus, kubectl = 4, "1h", "", "/opt/k/kubectl"
+    dual_stack = True
+  suites, skips = kc.selection(True)
+  argv = [str(a) for a in kc.e2e_argv("e2e.test", "ginkgo", Args, tmp_path,
+                                      tmp_path / "r", 2)]
+  assert f"--ginkgo.focus={kc.ginkgo_focus(suites)}" in argv
+  assert f"--ginkgo.skip={kc.ginkgo_skip(skips)}" in argv
