@@ -1,0 +1,31 @@
+name: "an unconnected UDP socket's datagram reaches a backend and its answer reads as from the frontend"
+# What a resolver checks: the answer's source is the server it asked.
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services sockets = host }
+
+  @tc_ingress(pods)
+  allow
+
+table_data:
+  services: ["10.96.0.10:53/udp=7"]
+  svc_backends: ["7/10.244.0.20:8080", "7/10.244.0.21:8080", "7/10.244.0.22:8080"]
+
+steps:
+  - {op: sendto, proto: udp, dst: "10.96.0.10:53", expect: {backend: any, from: "10.96.0.10:53"}}
+
+expected:
+  sock_stats: {sendmsg: 1, selected: 1, reversed: 1}

@@ -2136,6 +2136,25 @@ auto RenderShowEndpoints(const Response& resp, Renderer& renderer)
           : std::format("zone {} masquerades as {}\n", zone, a));
     }
   }
+  if (j.contains("sockets") && j["sockets"].is_object() &&
+      j["sockets"].value("declared", false)) {
+    // Socket-level Services: the cgroup programs for the node's own
+    // sockets, as fd asked the kernel.
+    const auto& so = j["sockets"];
+    std::string off;
+    for (const auto& [hook, on] : so.value("hooks", json::object()).items()) {
+      if (!on.is_boolean() || !on.get<bool>()) {
+        off += (off.empty() ? "" : ", ") + hook;
+      }
+    }
+    Prose(renderer) << (so.value("attached", false)
+        ? std::format("the node's own sockets: the Services of zone {} "
+                      "are translated as they connect (cgroup {})\n",
+                      so.value("zone", ""), so.value("cgroup", ""))
+        : std::format("the node's own sockets are NOT translated: {} not "
+                      "on cgroup {}\n", off.empty() ? "the programs" : off,
+                      so.value("cgroup", "")));
+  }
   if (rows.empty()) {
     Prose(renderer) << (j.value("zones", json::array()).empty()
                             ? "the running policy declares no endpoints "

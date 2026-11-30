@@ -502,6 +502,7 @@ class _ToAst(Transformer):
     services = None
     masquerade = None
     tunnel = None
+    sockets = None
     seen: set[str] = set()
     for key, value, span in children[2:]:
       if key in seen:
@@ -520,13 +521,28 @@ class _ToAst(Transformer):
       if key == "tunnel":
         tunnel = ast.TableRef(name=value, span=span)
         continue
+      if key == "sockets":
+        # Socket-level Services: which sockets this zone's frontends are
+        # translated for at connect / sendmsg time. `host` is the node's
+        # own network namespace; `off` (the default) is none.
+        if value not in ("host", "off"):
+          raise FwlException(FwlError(
+            category="syntax",
+            message=(
+              f"endpoints '{name}': sockets is host or off, not "
+              f"'{value}' (pods are translated per packet at their veth)"
+            ),
+            span=span,
+          ))
+        sockets = (value, span) if value == "host" else None
+        continue
       if key not in switches:
         raise FwlException(FwlError(
           category="syntax",
           message=(
             f"endpoints '{name}': unknown attribute '{key}' (the "
             f"attributes are services, masquerade, snat_remote, "
-            f"source_check and tunnel)"
+            f"sockets, source_check and tunnel)"
           ),
           span=span,
         ))
@@ -563,7 +579,9 @@ class _ToAst(Transformer):
       services=services,
       backends=(ast.TableRef(name="", span=services.span)
                 if services is not None else None),
-      masquerade=masquerade, snat_remote=switches["snat_remote"])
+      masquerade=masquerade, snat_remote=switches["snat_remote"],
+      sockets=sockets[0] if sockets else None,
+      sockets_span=sockets[1] if sockets else None)
 
   # Action tuples are 7-tuples:
   #   (Action, span, counter_name, log_sample, redirect_zone,

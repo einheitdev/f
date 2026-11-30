@@ -1,0 +1,33 @@
+name: "a frontend with no backend refuses the connect and the datagram (EPERM)"
+# Number 8 has a backend; 7 has none, and is refused, as the per-packet
+# path drops.
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services sockets = host }
+
+  @tc_ingress(pods)
+  allow
+
+table_data:
+  services: ["10.96.0.10:80/tcp=7", "10.96.0.10:53/udp=7"]
+  svc_backends: ["8/10.244.0.20:8080"]
+
+steps:
+  - {op: connect, proto: tcp, dst: "10.96.0.10:80", expect: {refused: true}}
+  - {op: sendto, proto: udp, dst: "10.96.0.10:53", expect: {refused: true}}
+
+expected:
+  sock_stats: {no_backend: 2}

@@ -166,7 +166,7 @@ def test_scaling_a_service_is_table_contents_never_text():
 def test_the_policy_names_the_tables_and_judges_after_translation():
   p = translate.translate(cluster(), ids.Allocator(),
                           translate.Config(node_name="n1"))
-  assert "endpoints pods { services = services }" in p.text
+  assert "endpoints pods { services = services sockets = host }" in p.text
   assert "kind = service\n  max = 4096\n  backends = svc_backends" in p.text
   assert "svc_vips" not in p.text
   # The sender's egress is no longer re-judged at the receiver.

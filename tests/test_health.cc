@@ -112,6 +112,26 @@ TEST(HealthTest, AMixedBundleNeedsItsInterfacesToo) {
   EXPECT_NE(bad.reason.find("eth0"), std::string::npos);
 }
 
+TEST(HealthTest, SocketProgramsOffTheCgroupAreUnhealthy) {
+  // Socket-level Services: the endpoints are policed, but a bundle that
+  // translates the node's sockets and is not on the cgroup leaves every
+  // ClusterIP unreachable from the node and hostNetwork pods.
+  const auto st = [](const std::string& sockets) {
+    return R"({"pid":7,"interfaces":{"count":0,"interfaces":[]},)"
+           R"("endpoints":{"attached":1,"programs":2,"unpoliced":[]},)"
+           R"("sockets":)" + sockets + "}";
+  };
+  EXPECT_EQ(JudgeHealth(st(R"({"declared":false})")).code,
+            HealthCode::kHealthy);
+  EXPECT_EQ(JudgeHealth(st(R"({"declared":true,"attached":true,)"
+                           R"("cgroup":"/sys/fs/cgroup"})")).code,
+            HealthCode::kHealthy);
+  const auto bad = JudgeHealth(st(R"({"declared":true,"attached":false,)"
+                                  R"("cgroup":"/run/f/cgroup"})"));
+  EXPECT_EQ(bad.code, HealthCode::kUnhealthy);
+  EXPECT_NE(bad.reason.find("/run/f/cgroup"), std::string::npos);
+}
+
 TEST(HealthTest, ExitCodesAreDistinct) {
   // Scripts branch on these; "fd said no" and "nobody answered" must
   // not collapse into one number.

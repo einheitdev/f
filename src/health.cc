@@ -52,6 +52,16 @@ auto JudgeHealth(const std::string& status_reply) -> Health {
                             : std::string("?"),
                         unpoliced.size() - 1)};
   }
+  // Socket-level Services: a bundle that translates the node's sockets
+  // and whose programs are not all on the cgroup leaves the node's
+  // processes and hostNetwork pods without their ClusterIPs.
+  const auto so = j.value("sockets", nlohmann::json::object());
+  if (so.value("declared", false) && !so.value("attached", false)) {
+    return {HealthCode::kUnhealthy,
+            std::format("the socket programs are not all on {}: the "
+                        "node's own sockets reach no ClusterIP",
+                        so.value("cgroup", std::string("the cgroup")))};
+  }
   if (no_ifs) {
     return {HealthCode::kHealthy,
             std::format("datapath armed: {} endpoint program(s) loaded, "

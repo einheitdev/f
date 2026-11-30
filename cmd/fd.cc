@@ -57,6 +57,8 @@ auto RunEngine(const std::string& sock_addr,
   if (auto pref = f::ParseTcModePreference(cfg.endpoints_tc); pref) {
     engine.endpoints.preference = *pref;
   }
+  // Socket-level Services: the cgroup a bundle's socket programs go on.
+  engine.sockets.cgroup_path = cfg.sockets_cgroup;
   // What a clean stop leaves (fd.yaml `on_stop`), and the two markers
   // that tell a start a datapath was kept and a stop that f is being
   // uninstalled. Before EngineInit, which reads the first.

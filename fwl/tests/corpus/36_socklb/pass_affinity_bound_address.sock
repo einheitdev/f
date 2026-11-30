@@ -1,0 +1,32 @@
+name: "ClientIP affinity: sockets bound to one address reach one backend whatever their ports"
+# Without affinity 40000 and 40004 reach .21 and .22 (the bound case above).
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services sockets = host }
+
+  @tc_ingress(pods)
+  allow
+
+table_data:
+  services: ["10.96.0.10:80/tcp=7+affinity"]
+  svc_backends: ["7/10.244.0.20:8080", "7/10.244.0.21:8080", "7/10.244.0.22:8080"]
+
+steps:
+  - {op: connect, proto: tcp, bind: "10.0.0.1:40000", dst: "10.96.0.10:80", expect: {backend: "10.244.0.20:8080"}}
+  - {op: connect, proto: tcp, bind: "10.0.0.1:40004", dst: "10.96.0.10:80", expect: {backend: "10.244.0.20:8080"}}
+
+expected:
+  sock_stats: {connect: 2, selected: 2, reversed: 2}

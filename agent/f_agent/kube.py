@@ -48,9 +48,13 @@ class Client:
   """HTTP(S) to one API server, with a bearer token."""
 
   def __init__(self, host, port, scheme="https", token=None, ca_file=None,
-               timeout=30.0, token_file=None):
+               timeout=30.0, token_file=None, fallbacks=()):
     self.host = host
     self.port = int(port)
+    # Where to try when `host` does not answer, in order: (host, port).
+    # The address that last answered is tried first.
+    self.addrs = [(host, self.port)] + [(h, int(p)) for h, p in fallbacks]
+    self._good = 0
     self.scheme = scheme
     self._token = token
     self._token_file = token_file
@@ -60,12 +64,12 @@ class Client:
       self._ssl = ssl.create_default_context(cafile=ca_file)
 
   @classmethod
-  def in_cluster(cls, host=None, port=None):
+  def in_cluster(cls, host=None, port=None, fallbacks=()):
     """The pod's service account; host/port override the service env."""
     host = host or os.environ["KUBERNETES_SERVICE_HOST"]
     port = port or os.environ.get("KUBERNETES_SERVICE_PORT", "443")
     return cls(host, port, token_file=os.path.join(SA_DIR, "token"),
-               ca_file=os.path.join(SA_DIR, "ca.crt"))
+               ca_file=os.path.join(SA_DIR, "ca.crt"), fallbacks=fallbacks)
 
   def _headers(self):
     h = {"Accept": "application/json"}
@@ -78,22 +82,41 @@ class Client:
       h["Authorization"] = f"Bearer {token}"
     return h
 
-  def _conn(self, timeout):
+  def _conn(self, timeout, host=None, port=None):
+    host = host or self.host
+    port = port or self.port
     if self.scheme == "https":
-      return http.client.HTTPSConnection(self.host, self.port,
-                                         timeout=timeout, context=self._ssl)
-    return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+      return http.client.HTTPSConnection(host, port, timeout=timeout,
+                                         context=self._ssl)
+    return http.client.HTTPConnection(host, port, timeout=timeout)
 
   def _request(self, method, path, params=None, body=None, timeout=None):
     url = path + ("?" + urllib.parse.urlencode(params) if params else "")
-    conn = self._conn(timeout or self.timeout)
     headers = self._headers()
     data = None
     if body is not None:
       data = json.dumps(body).encode()
       headers["Content-Type"] = "application/json"
-    conn.request(method, url, body=data, headers=headers)
-    return conn, conn.getresponse()
+    order = [self._good] + [i for i in range(len(self.addrs))
+                            if i != self._good]
+    failed = None
+    for i in order:
+      host, port = self.addrs[i]
+      conn = self._conn(timeout or self.timeout, host, port)
+      try:
+        conn.request(method, url, body=data, headers=headers)
+        resp = conn.getresponse()
+      except OSError as exc:
+        conn.close()
+        if len(self.addrs) > 1:
+          LOG.warning("API at %s:%s: %s", host, port, exc)
+        failed = exc
+        continue
+      if i != self._good:
+        LOG.info("API: now reached at %s:%s", host, port)
+        self._good = i
+      return conn, resp
+    raise failed
 
   def get(self, path, params=None):
     """GET a JSON document."""

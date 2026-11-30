@@ -464,6 +464,35 @@ def _manifest_endpoints(program: ast.Program,
   }
 
 
+def _manifest_sockets(program: ast.Program, files: dict[str, str],
+                      bundle_dir: Path, isa: str) -> dict | None:
+  """The manifest's `sockets` block, or None: the socket object,
+  compiled with the bundle's ISA, and what `fd` needs to attach it.
+
+  `programs` maps each cgroup attach type to its entry program; `zone`
+  is the endpoints zone whose frontends it translates and `scope` whose
+  sockets (`host`: the namespace `fd` runs in, whose cookie `fd` writes
+  into `config` before the programs go on). A declared object that did
+  not compile is `null`, which `fd` refuses to load, as it refuses a
+  zone's.
+  """
+  zone = analyzer.socket_zone(program)
+  src = emitter.SOCK_SOURCE
+  if zone is None or src not in files:
+    return None
+  obj = src.replace(".bpf.c", ".bpf.o")
+  compiled = _compile_one(files[src], bundle_dir, obj, isa)
+  return {
+    "zone": zone.name,
+    "scope": zone.sockets,
+    "source": src,
+    "object": obj if compiled else None,
+    "programs": dict(emitter.SOCK_PROGRAMS),
+    "config": emitter.SOCK_CFG_MAP,
+    "stats": emitter.SOCK_STATS_MAP,
+  }
+
+
 def _manifest_zones(program: ast.Program) -> list[dict]:
   """Every zone the daemon must attach to, with its interfaces.
 
@@ -659,6 +688,7 @@ def _emit_bundle_dir(program: ast.Program, bundle_dir: Path,
     }
 
   endpoints_meta = _manifest_endpoints(program, compiled_objects)
+  sockets_meta = _manifest_sockets(program, files, bundle_dir, isa)
 
   manifest = {
     "version": "0.4",
@@ -703,6 +733,12 @@ def _emit_bundle_dir(program: ast.Program, bundle_dir: Path,
     # rather than trying to attach a tc object as XDP. `null` when the
     # policy declares no endpoints zone.
     "endpoints": endpoints_meta,
+    # Socket-level Services: the cgroup programs fd attaches for the
+    # node's own sockets (connect4, sendmsg4, recvmsg4, getpeername4).
+    # Its own key, like `endpoints`, so an fd that does not know it
+    # loads the rest and leaves the node's sockets untranslated, as
+    # before. `null` when no endpoints zone has `sockets = host`.
+    "sockets": sockets_meta,
     # The identity of the policy TEXT this bundle was compiled from,
     # so a box can be asked whether the `.fw` on disk is still the one
     # in the packet path. `null` when the caller built the bundle from
@@ -742,6 +778,13 @@ def _emit_bundle_dir(program: ast.Program, bundle_dir: Path,
     )
   else:
     click.echo(f"wrote bundle: endpoints only, to {bundle_dir}")
+  if sockets_meta is not None:
+    built_sock = sockets_meta["object"] is not None
+    click.echo(
+      f"sockets: {'compiled' if built_sock else 'NOT compiled'} "
+      f"(cgroup connect4/sendmsg4/recvmsg4/getpeername4 for the node's "
+      f"own sockets, zone '{sockets_meta['zone']}'), attached by `fd`"
+    )
   if ep_programs:
     click.echo(
       f"endpoints: {ep_built}/{len(ep_programs)} tc program(s) compiled, "

@@ -98,6 +98,20 @@ auto TcHookName(TcHook hook) -> std::string_view {
   return hook == TcHook::kIngress ? "tc_ingress" : "tc_egress";
 }
 
+auto SockHookName(SockHook hook) -> std::string_view {
+  switch (hook) {
+    case SockHook::kConnect4:
+      return "connect4";
+    case SockHook::kSendmsg4:
+      return "sendmsg4";
+    case SockHook::kRecvmsg4:
+      return "recvmsg4";
+    case SockHook::kGetpeername4:
+      return "getpeername4";
+  }
+  return "?";
+}
+
 auto EndpointProgramEntries(const nlohmann::json& manifest)
     -> nlohmann::json {
   using nlohmann::json;
@@ -1414,6 +1428,12 @@ auto CloseZoneBundle(ZoneBundleHandles& handles) -> void {
   handles.endpoint_guard_fd = -1;
   handles.endpoint_zone_ids.clear();
   handles.endpoint_nat_cfg.clear();
+  // Closed and not detached: on a reload fd has already replaced them
+  // on the cgroup with the incoming bundle's (f/sockets.h).
+  handles.sock_programs.clear();
+  handles.sock_zone.clear();
+  handles.sock_cfg_fd = -1;
+  handles.sock_stats_fd = -1;
 }
 
 // See bpf_loader.h for what these two are for.
@@ -1778,6 +1798,93 @@ auto LoadEndpointPrograms(
                     "source addresses and no endpoint object declares "
                     "the address maps", bundle_dir));
   }
+  return std::nullopt;
+}
+
+/// Socket-level Services: load the bundle's socket object -- four cgroup
+/// programs over the Services maps the endpoint objects declared, which
+/// the common pin root resolves to the same kernel maps -- into
+/// `handles`, attached to nothing: `fd` puts them on its cgroup once
+/// the namespace cookie is written (f/sockets.h). A declared object
+/// that did not compile is refused, as an endpoint object is: a policy
+/// that says it translates the node's sockets and cannot must not load
+/// as if it did.
+auto LoadSocketPrograms(
+    const nlohmann::json& manifest, const std::filesystem::path& dir,
+    std::string_view bundle_dir, const std::string& pin_root_str,
+    std::map<std::string, std::string>& pinned_by,
+    ZoneBundleHandles& handles,
+    const std::function<std::optional<std::string>(struct bpf_object*)>&
+        sync_object) -> LoadFailure {
+  using nlohmann::json;
+  if (!manifest.contains("sockets") || !manifest["sockets"].is_object()) {
+    return std::nullopt;
+  }
+  const auto& sm = manifest["sockets"];
+  if (!sm.value("object", json()).is_string()) {
+    return Failed(std::format(
+        "bundle {}: the socket object (sockets = host) was not compiled "
+        "-- recompile the bundle on a host with clang", bundle_dir));
+  }
+  const std::string obj_path =
+      (dir / sm["object"].get<std::string>()).string();
+  LIBBPF_OPTS(bpf_object_open_opts, open_opts);
+  open_opts.pin_root_path = pin_root_str.c_str();
+  struct bpf_object* obj =
+      bpf_object__open_file(obj_path.c_str(), &open_opts);
+  if (!obj) {
+    return Failed(std::format("open {} failed", obj_path));
+  }
+  const std::string label = "sockets";
+  if (int err = bpf_object__load(obj); err) {
+    std::string conflict =
+        ExplainPinConflict(obj, pin_root_str, label, pinned_by);
+    bpf_object__close(obj);
+    return Failed(std::format(
+        "load {} failed: {}", obj_path,
+        conflict.empty() ? std::strerror(-err) : conflict));
+  }
+  handles.objs.push_back(obj);
+  RecordPinnedMaps(obj, pin_root_str, label, pinned_by);
+  const auto progs = sm.value("programs", json::object());
+  for (auto hook : {SockHook::kConnect4, SockHook::kSendmsg4,
+                    SockHook::kRecvmsg4, SockHook::kGetpeername4}) {
+    const std::string key{SockHookName(hook)};
+    const std::string name = progs.value(key, std::string{});
+    struct bpf_program* prog =
+        name.empty() ? nullptr
+                     : bpf_object__find_program_by_name(obj, name.c_str());
+    if (prog == nullptr) {
+      return Failed(std::format("bundle {}: the socket object has no {} "
+                                "program ('{}')", bundle_dir, key, name));
+    }
+    SockProgram sp;
+    sp.hook = hook;
+    sp.prog_fd = bpf_program__fd(prog);
+    sp.name = bpf_program__name(prog);
+    struct bpf_prog_info pinfo = {};
+    uint32_t plen = sizeof(pinfo);
+    if (bpf_prog_get_info_by_fd(sp.prog_fd, &pinfo, &plen) == 0) {
+      sp.prog_id = pinfo.id;
+    }
+    handles.sock_programs.push_back(std::move(sp));
+  }
+  if (auto failed = sync_object(obj)) {
+    return std::pair{BpfError::kMapUpdateFailed, *failed};
+  }
+  handles.sock_zone = sm.value("zone", std::string{});
+  handles.sock_cfg_fd =
+      FindMap(obj, sm.value("config", std::string{"fwl_sock_cfg"}).c_str());
+  handles.sock_stats_fd = FindMap(
+      obj, sm.value("stats", std::string{"fwl_sock_stats"}).c_str());
+  if (handles.sock_cfg_fd < 0) {
+    return Failed(std::format("bundle {}: the socket object declares no "
+                              "configuration map, so nothing would say "
+                              "whose sockets to translate", bundle_dir));
+  }
+  spdlog::info("loaded the socket object for zone '{}' ({} programs); "
+               "attached to a cgroup by fd", handles.sock_zone,
+               handles.sock_programs.size());
   return std::nullopt;
 }
 
@@ -2461,6 +2568,11 @@ auto LoadZoneBundle(std::string_view bundle_dir,
   if (auto failed = LoadEndpointPrograms(manifest, dir, bundle_dir,
                                          pin_root_str, pinned_by, handles,
                                          sync_object)) {
+    return bail(failed->first, failed->second);
+  }
+  if (auto failed = LoadSocketPrograms(manifest, dir, bundle_dir,
+                                       pin_root_str, pinned_by, handles,
+                                       sync_object)) {
     return bail(failed->first, failed->second);
   }
 

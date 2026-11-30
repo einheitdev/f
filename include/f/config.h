@@ -82,6 +82,13 @@ struct DaemonConfig {
   // the kernel has it, clsact where it does not), `tcx` or `clsact`.
   std::string endpoints_tc = "auto";
 
+  // ---- Socket-level Services, from the `sockets:` block ----
+  //
+  // The cgroup v2 directory a bundle's socket programs (connect4,
+  // sendmsg4, recvmsg4, getpeername4) are attached to: every process
+  // beneath it has its sockets translated. The node's root by default.
+  std::string sockets_cgroup = "/sys/fs/cgroup";
+
   // ---- What a clean stop does, from `on_stop:` ----
   //
   // `detach` (the default): fail-closed -- forwarding lowered, every

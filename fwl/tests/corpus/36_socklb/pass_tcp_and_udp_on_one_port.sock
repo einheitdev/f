@@ -1,0 +1,31 @@
+name: "TCP and UDP frontends on one address and port are two services"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services sockets = host }
+
+  @tc_ingress(pods)
+  allow
+
+table_data:
+  services: ["10.96.0.10:53/tcp=7", "10.96.0.10:53/udp=8"]
+  svc_backends: ["7/10.244.0.20:8080", "8/10.244.0.30:8080"]
+
+steps:
+  - {op: connect, proto: tcp, dst: "10.96.0.10:53", expect: {backend: "10.244.0.20:8080", peer: "10.96.0.10:53"}}
+  - {op: sendto, proto: udp, dst: "10.96.0.10:53", expect: {backend: "10.244.0.30:8080", from: "10.96.0.10:53"}}
+
+expected:
+  sock_stats: {connect: 1, sendmsg: 1, selected: 2, reversed: 2}

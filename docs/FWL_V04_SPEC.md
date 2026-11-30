@@ -2121,6 +2121,52 @@ An endpoints zone on the node's uplink, `endpoints uplink { services = services 
 
 They cannot prove `fd`'s derivation of the selection map (`tests/test_services.cc`, against the same golden vectors), the real checksum states of a veth, delivery through the stack, or LRU behaviour under pressure. `tests/system/test_services.py` runs the real `fd` with pods on veths: 12/12 under tcx and clsact.
 
+### The node's own sockets: `sockets = host`
+
+A pod's packet to a frontend meets the translation at its veth. The node's own processes -- the kubelet, a hostNetwork pod, the CNI's own agent -- have no veth: their packets leave through the node's stack and its uplink and never cross a pod's `@tc_ingress`. Without kube-proxy nothing translates a ClusterIP for them. `sockets = host` translates the zone's frontends for them too, at the socket:
+
+```
+endpoints pods { services = services sockets = host }
+```
+
+The bundle gains one object, `fwl_sock.bpf.o`, beside the zone objects: four cgroup `sock_addr` programs over the zone's frontend, backend and selection maps, pinned by the same names as the `@tc_ingress` object's, so `fd`'s one table write and one selection-map derivation serve both. The manifest names it under `sockets` (the zone, the programs per attach type, the configuration map); `fd` attaches the programs to one cgroup v2 directory, the node's root by default (`sockets: { cgroup: ... }` in fd.yaml), so every process beneath it is covered (`include/f/sockets.h`).
+
+| hook | program | what it does |
+|---|---|---|
+| `connect4` | `fwl_sock_conn4` | a TCP or UDP connect to a frontend goes to one of its backends instead; a frontend with no backend refuses the call (`EPERM`) |
+| `sendmsg4` | `fwl_sock_send4` | the same, per datagram, for an unconnected UDP socket |
+| `recvmsg4` | `fwl_sock_recv4` | a datagram from a backend the socket was translated to reads as from the frontend |
+| `getpeername4` | `fwl_sock_peer4` | the peer of a translated socket reads as the frontend |
+
+**Choosing.** The programs choose through the very functions the per-packet translation uses -- the flow hash, the selection table's slot, the liveness check (`fwl_svc_select`, `fwl_svc_alive`, emitted from one template into both objects). What differs is the flow. At `connect4` the kernel has chosen neither the socket's source address nor its port: it picks them after the hook, by routing to the destination the hook returns. So the socket path hashes the tuple as the socket knows it at the hook: its bound address (or the source a `sendmsg` names), its bound port, and for a port the kernel has not chosen yet a stand-in drawn from the socket's cookie, so that the node's connections spread over the backends as a pod's do. For a socket bound before it connects, and every UDP socket past its first send (the kernel binds it before `sendmsg4` runs), that is the 5-tuple its packets carry, and **the choice is exactly the per-packet path's for that 5-tuple**. With ClientIP affinity, which leaves the port out, every unbound socket of the node hashes the same empty source: the node is one client and keeps one backend.
+
+**Memory.** `fwl_sock_fwd` (LRU, 65,536) keeps each socket's backend per frontend, keyed by the socket's cookie, for as long as that backend is still in the backend table -- a long-lived UDP socket stays where it was sent, as a flow does in `fwl_svc_fwd`. `fwl_sock_rev` (LRU, 65,536) maps (socket, backend) to the frontend recvmsg and getpeername give back. Both are FLOW maps, kept across reloads and restarts; nothing deletes an entry when its socket closes, so LRU is what ends it.
+
+**Whose sockets.** Only sockets in the network namespace `fd` runs in. `fd` writes that namespace's cookie into the object's own `fwl_sock_cfg` before the programs go on, and the programs compare it with `bpf_get_netns_cookie`; until it is written, nothing is translated. A pod's process sits in a cgroup under the node's root too, but its socket is in the pod's namespace, so the programs leave it alone (`other_netns`) and the pod's veth translates its packets: NetworkPolicy is then judged at the sender's hook with the pod's identity, as before. Why pods stay on the per-packet path:
+
+- it is the path where the pod's identity, its source check and the destination's ingress policy are judged before the packet leaves the pod's veth (docs/kubernetes.md, "Where each direction is enforced"), with the translated backend in hand, and it is the path the three oracles prove;
+- the socket path covers sockets only -- not raw sockets, not a pod that forwards for others, not a process outside the cgroup the programs are on -- so the per-packet path has to stay for pods anyway, and one translation per pod packet is one place to reason about;
+- a mesh sidecar that redirects a pod's connections inside the pod's namespace (and reads the original destination) expects to see the ClusterIP, which a socket translation would have replaced (Cilium's `bpf-lb-sock-hostns-only` exists for this);
+- what the socket path saves -- a rewrite per packet -- is small beside the rest of a pod's datapath; it is the node's sockets that had no path at all.
+
+**Not translated twice.** A socket translated at connect sends its first packet to the backend. The per-packet translation at a veth looks for a frontend and finds a backend, so it leaves the flow alone; the reply is the backend's to the node's own address, which no reverse entry names. `tests/system/test_socklb.py` counts it: 37 node connections and a datagram through the socket programs, and the per-packet `translated` unchanged.
+
+**Policy.** The packets of a socket-translated flow carry the node's own address -- the kernel routes to the backend and picks the source as for any connection of the node -- so the backend's NetworkPolicy reads the node's identity: host on the backend's own node, remote-node on another (by address natively; carried in the VXLAN header through a tunnel, where a node's own address is stamped remote-node).
+
+**Stats.** `fwl_sock_stats` (per-CPU): `connect`, `sendmsg` (translated), `selected` (a new choice), `no_backend`, `reversed` (recvmsg and getpeername), `other_netns` (a frontend asked for from another namespace, left for its veth).
+
+**Refused.** `sockets` other than `host` or `off`; `sockets = host` without `services`; two zones with it (one set of programs on one cgroup translates one frontend table).
+
+### What the socket oracle proves
+
+`BPF_PROG_TEST_RUN` cannot run a `sock_addr` program: the kernel has no test run for the type, and what it rewrites only exists inside the system call. `fwl/fwl/sock_oracle.py` makes the system calls. In a child process in a fresh network namespace it puts the case's backends on `lo` and serves each on TCP and UDP (answering with its own address and port), loads the object, seeds the maps `fd` would write, creates a cgroup of its own (`/sys/fs/cgroup/fwl-sock-oracle.<pid>`, removed when the run ends; never the root), attaches the four programs to it, and runs a worker process that joins that cgroup before it opens a socket and performs the case's operations: `connect`, `sendto`, then `recv`/`recvfrom`/`getpeername`, reporting the socket's cookie and bound address, the backend that answered and what the application was told. A second worker in a namespace of its own is a pod's socket. A frontend is on no interface and routed nowhere, so a call left untranslated fails rather than reaching something by accident.
+
+`fwl/fwl/socklb.py` is the reference model: the programs step for step in Python, with `service_lb` doing the selection, writing the state the programs write (each socket's backend, the reverse entries, the stats) and predicting every choice exactly from the cookie and bound address the kernel reported. Corpus `fwl/tests/corpus/36_socklb`: 18 `.sock` cases -- TCP and UDP, connected and not, bound and unbound, affinity, no frontend, another protocol, a pod's socket, no backend, another number's backends, one socket and two frontends, TCP and UDP on one port, a removal moving only its sockets, an addition moving none, frontends and backends written at runtime -- in which the kernel and the model agree on every step and on the stats and both meet the case's expectations; plus 4 refusals and a `.pkt` showing the per-packet translation unchanged with `sockets = host`.
+
+`fwl/tests/unit/test_socklb.py` plants 12 defects, each red in the kernel: pods translated at the socket, recvmsg or getpeername not reversed, sendmsg or connect untranslated, no backend let through, a socket's backend not remembered, a dead remembered backend kept, the bound port or the bound address not hashed, the frontend hashed as the source, and the cookie stand-in removed (every unbound socket on one backend). And it holds the two paths to each other: over random backend sets, a socket bound to `src:sport` connecting to a frontend reaches the backend `@tc_ingress` gives a SYN with the same 5-tuple under BPF_PROG_TEST_RUN, before and after a backend is removed, and only the removed backend's tuples move.
+
+What it cannot prove is `fd`'s attach (`tests/test_sockets.cc` against a fake cgroup; `tests/system/test_socklb.py` for real, 14/14 under tcx and clsact) and a node's whole life with the kubelet, hostNetwork pods and DNS (`tests/e2e/kind_socklb.py`).
+
 
 ## Masquerade — a node's uplink translates sources
 

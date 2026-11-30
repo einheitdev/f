@@ -230,6 +230,21 @@ auto ParseConfigString(std::string_view yaml)
     }
   }
 
+  // Socket-level Services.
+  if (auto so = doc["sockets"]; so && so.IsMap()) {
+    if (auto n = so["cgroup"]; n) {
+      std::string path;
+      text(n, "sockets.cgroup", path);
+      if (path.starts_with("/")) {
+        cfg.sockets_cgroup = path;
+      } else {
+        problem(std::format(
+            "sockets.cgroup: '{}' is not an absolute path; using {}", path,
+            cfg.sockets_cgroup));
+      }
+    }
+  }
+
   // What a clean stop does.
   if (auto n = doc["on_stop"]; n) {
     std::string mode;
