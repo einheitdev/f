@@ -242,5 +242,112 @@ TEST(CniAddr, Ipv4AndPrefixes) {
   EXPECT_FALSE(VersionAtLeast("0.3.1", 0, 4, 0));
 }
 
+TEST(CniAddr, Ipv6AndPrefixes) {
+  EXPECT_EQ(FormatIpv6(*ParseIpv6("fd00:10:244:1:0:0:0:7")),
+            "fd00:10:244:1::7");
+  EXPECT_FALSE(ParseIpv6("10.0.0.1").has_value());
+  EXPECT_FALSE(ParseIpv6("fd00::1::2").has_value());
+  auto c = ParseCidr6("fd00:10:244:1::77/64");
+  ASSERT_TRUE(c.has_value());
+  EXPECT_EQ(FormatIpv6(c->network), "fd00:10:244:1::");
+  EXPECT_EQ(FormatIpv6(c->Last()), "fd00:10:244:1:ffff:ffff:ffff:ffff");
+  EXPECT_TRUE(c->Contains(*ParseIpv6("fd00:10:244:1:1::")));
+  EXPECT_FALSE(c->Contains(*ParseIpv6("fd00:10:244:2::1")));
+  // A prefix that ends inside a byte.
+  auto odd = ParseCidr6("fd00::f7/125");
+  EXPECT_EQ(FormatIpv6(odd->First()), "fd00::f0");
+  EXPECT_EQ(FormatIpv6(odd->Last()), "fd00::f7");
+  EXPECT_FALSE(ParseCidr6("fd00::/129").has_value());
+  EXPECT_FALSE(ParseCidr6("10.0.0.0/8").has_value());
+  EXPECT_EQ(FormatIpv6(NextIpv6(*ParseIpv6("fd00::ffff"))), "fd00::1:0");
+  EXPECT_EQ(FormatIpv6(NextIpv6(*ParseIpv6(
+                "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"))),
+            "::");
+  EXPECT_EQ(FormatIpv6(DefaultGateway6()), "fe80::1");
+}
+
+TEST(CniConf, ReadsADualStackRangeInEitherOrder) {
+  auto j = Conf();
+  j["ipam"]["ranges"].push_back(
+      json::array({json{{"subnet", "fd00:10:244:1::/64"}}}));
+  auto c = ParseNetConf(j.dump(), Command::kAdd);
+  ASSERT_TRUE(c.has_value()) << c.error().msg;
+  ASSERT_TRUE(c->range6.has_value());
+  EXPECT_EQ(FormatIpv4(c->range.start), "10.244.1.1");
+  EXPECT_EQ(FormatIpv6(c->range6->start), "fd00:10:244:1::1");
+  EXPECT_EQ(FormatIpv6(c->range6->end), "fd00:10:244:1:ffff:ffff:ffff:ffff");
+  EXPECT_FALSE(c->range6->reserved.has_value());
+  EXPECT_EQ(FormatIpv6(c->gateway6), "fe80::1");
+  // IPv6 first, as a cluster whose primary family is IPv6 lists it.
+  auto r = Conf();
+  r["ipam"]["ranges"] = json::array(
+      {json::array({json{{"subnet", "fd00:10:244:1::/64"},
+                         {"rangeStart", "fd00:10:244:1::100"},
+                         {"gateway", "fd00:10:244:1::100"}}}),
+       json::array({json{{"subnet", "10.244.1.0/24"}}})});
+  auto rc = ParseNetConf(r.dump(), Command::kAdd);
+  ASSERT_TRUE(rc.has_value()) << rc.error().msg;
+  EXPECT_EQ(FormatIpv6(rc->range6->start), "fd00:10:244:1::100");
+  EXPECT_EQ(FormatIpv6(*rc->range6->reserved), "fd00:10:244:1::100");
+  EXPECT_EQ(rc->range.subnet.prefix, 24);
+}
+
+TEST(CniConf, ASingleStackConfigurationHasNoIpv6) {
+  auto c = ParseNetConf(Conf().dump(), Command::kAdd);
+  ASSERT_TRUE(c.has_value());
+  EXPECT_FALSE(c->range6.has_value());
+}
+
+TEST(CniConf, RefusesAnIpv6RangeItCannotServe) {
+  auto with6 = [](json range6) {
+    auto j = Conf();
+    j["ipam"]["ranges"].push_back(json::array({range6}));
+    return ParseNetConf(j.dump(), Command::kAdd);
+  };
+  // Too wide, too narrow, outside its subnet, not IPv6.
+  EXPECT_FALSE(with6(json{{"subnet", "fd00::/32"}}).has_value());
+  EXPECT_FALSE(with6(json{{"subnet", "fd00::/127"}}).has_value());
+  EXPECT_FALSE(with6(json{{"subnet", "fd00::/64"},
+                          {"rangeStart", "fd01::1"}})
+                   .has_value());
+  EXPECT_FALSE(with6(json{{"subnet", "fd00::/64"},
+                          {"rangeEnd", "10.0.0.1"}})
+                   .has_value());
+  // Two of a family, three sets, a set of two ranges.
+  auto j = Conf();
+  j["ipam"]["ranges"].push_back(
+      json::array({json{{"subnet", "10.244.2.0/24"}}}));
+  EXPECT_FALSE(ParseNetConf(j.dump(), Command::kAdd).has_value());
+  j = Conf();
+  j["ipam"]["ranges"].push_back(json::array({json{{"subnet", "fd00::/64"}}}));
+  j["ipam"]["ranges"].push_back(json::array({json{{"subnet", "fd01::/64"}}}));
+  EXPECT_FALSE(ParseNetConf(j.dump(), Command::kAdd).has_value());
+  j = Conf();
+  j["ipam"]["ranges"][0].push_back(json{{"subnet", "fd00::/64"}});
+  EXPECT_FALSE(ParseNetConf(j.dump(), Command::kAdd).has_value());
+  // gateway6 must be link-local.
+  j = Conf();
+  j["gateway6"] = "fd00::1";
+  EXPECT_FALSE(ParseNetConf(j.dump(), Command::kAdd).has_value());
+  j["gateway6"] = "fe80::cafe";
+  auto c = ParseNetConf(j.dump(), Command::kAdd);
+  ASSERT_TRUE(c.has_value());
+  EXPECT_EQ(FormatIpv6(c->gateway6), "fe80::cafe");
+}
+
+TEST(CniResult, ADualStackResultCarriesBothFamilies) {
+  AddResult r{"f0123456789ab", "aa:bb:cc:dd:ee:01", "eth0",
+              "aa:bb:cc:dd:ee:02", "/var/run/netns/x",
+              *ParseIpv4("10.244.1.7"), *ParseIpv4("169.254.1.1"),
+              *ParseIpv6("fd00:10:244:1::7"), DefaultGateway6()};
+  const auto v = ResultJson(r, "1.1.0");
+  ASSERT_EQ(v["ips"].size(), 2u);
+  EXPECT_EQ(v["ips"][1]["address"], "fd00:10:244:1::7/128");
+  EXPECT_EQ(v["ips"][1]["gateway"], "fe80::1");
+  ASSERT_EQ(v["routes"].size(), 2u);
+  EXPECT_EQ(v["routes"][1]["dst"], "::/0");
+  EXPECT_EQ(ResultJson(r, "0.3.1")["ips"][1]["version"], "6");
+}
+
 }  // namespace
 }  // namespace f::cni

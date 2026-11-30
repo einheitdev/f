@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <cstring>
 #include <format>
 
 #include "f/sha256.h"
@@ -58,31 +59,14 @@ auto ParseArgs(std::string_view text) -> std::map<std::string, std::string> {
   return out;
 }
 
-/// The range of `ipam`: `ranges: [[{subnet, rangeStart, rangeEnd,
-/// gateway}]]`, or the older flat `subnet` beside them.
-auto ParseRange(const json& ipam) -> std::expected<Range, CniError> {
-  const json* r = &ipam;
-  if (ipam.contains("ranges")) {
-    const auto& ranges = ipam["ranges"];
-    if (!ranges.is_array() || ranges.size() != 1 || !ranges[0].is_array() ||
-        ranges[0].size() != 1 || !ranges[0][0].is_object()) {
-      return Fail(ErrorCode::kInvalidConfig,
-                  "ipam.ranges must hold exactly one range set of one "
-                  "IPv4 range",
-                  "f-cni allocates one IPv4 address per pod from the "
-                  "node's podCIDR");
-    }
-    r = &ranges[0][0];
-  }
-  if (!r->contains("subnet") || !(*r)["subnet"].is_string()) {
-    return Fail(ErrorCode::kInvalidConfig, "ipam has no subnet");
-  }
-  const auto subnet = ParseCidr4((*r)["subnet"].get<std::string>());
+/// One IPv4 range, `{subnet, rangeStart, rangeEnd, gateway}`.
+auto ParseRange4(const json& r) -> std::expected<Range, CniError> {
+  const auto subnet = ParseCidr4(r["subnet"].get<std::string>());
   if (!subnet || subnet->prefix > 30 || subnet->prefix < 8) {
     return Fail(ErrorCode::kInvalidConfig,
                 std::format("ipam subnet {} is not an IPv4 prefix of "
                             "/8 to /30",
-                            (*r)["subnet"].dump()));
+                            r["subnet"].dump()));
   }
   Range out;
   out.subnet = *subnet;
@@ -91,13 +75,13 @@ auto ParseRange(const json& ipam) -> std::expected<Range, CniError> {
   for (const auto& [key, field] :
        {std::pair{"rangeStart", &out.start}, std::pair{"rangeEnd", &out.end},
         std::pair{"gateway", &out.reserved}}) {
-    if (!r->contains(key)) continue;
-    const auto& v = (*r)[key];
+    if (!r.contains(key)) continue;
+    const auto& v = r[key];
     auto a = v.is_string() ? ParseIpv4(v.get<std::string>()) : std::nullopt;
     if (!a || !subnet->Contains(*a)) {
       return Fail(ErrorCode::kInvalidConfig,
                   std::format("ipam {} {} is not an address in {}", key,
-                              v.dump(), (*r)["subnet"].dump()));
+                              v.dump(), r["subnet"].dump()));
     }
     *field = *a;
   }
@@ -106,6 +90,98 @@ auto ParseRange(const json& ipam) -> std::expected<Range, CniError> {
                 "ipam rangeStart is after rangeEnd");
   }
   return out;
+}
+
+/// One IPv6 range. A node's IPv6 podCIDR is a /64 by default; anything
+/// from /48 to /126 is accepted.
+auto ParseRange6(const json& r) -> std::expected<Range6, CniError> {
+  const auto subnet = ParseCidr6(r["subnet"].get<std::string>());
+  if (!subnet || subnet->prefix > 126 || subnet->prefix < 48) {
+    return Fail(ErrorCode::kInvalidConfig,
+                std::format("ipam subnet {} is not an IPv6 prefix of "
+                            "/48 to /126",
+                            r["subnet"].dump()));
+  }
+  Range6 out;
+  out.subnet = *subnet;
+  out.start = NextIpv6(subnet->First());
+  out.end = subnet->Last();
+  for (const char* key : {"rangeStart", "rangeEnd", "gateway"}) {
+    if (!r.contains(key)) continue;
+    const auto& v = r[key];
+    auto a = v.is_string() ? ParseIpv6(v.get<std::string>()) : std::nullopt;
+    if (!a || !subnet->Contains(*a)) {
+      return Fail(ErrorCode::kInvalidConfig,
+                  std::format("ipam {} {} is not an address in {}", key,
+                              v.dump(), r["subnet"].dump()));
+    }
+    if (std::string_view(key) == "rangeStart") out.start = *a;
+    if (std::string_view(key) == "rangeEnd") out.end = *a;
+    if (std::string_view(key) == "gateway") out.reserved = *a;
+  }
+  if (out.start > out.end) {
+    return Fail(ErrorCode::kInvalidConfig,
+                "ipam rangeStart is after rangeEnd");
+  }
+  return out;
+}
+
+/// The ranges of `ipam`: `ranges: [[{subnet, ...}]]` with one IPv4 range
+/// set and, on a dual-stack node, one IPv6 range set (either order), or
+/// the older flat `subnet` beside them (IPv4).
+auto ParseRanges(const json& ipam, Range& range4,
+                 std::optional<Range6>& range6)
+    -> std::expected<void, CniError> {
+  std::vector<const json*> sets;
+  if (ipam.contains("ranges")) {
+    const auto& ranges = ipam["ranges"];
+    bool shaped = ranges.is_array() && !ranges.empty() && ranges.size() <= 2;
+    for (size_t i = 0; shaped && i < ranges.size(); ++i) {
+      shaped = ranges[i].is_array() && ranges[i].size() == 1 &&
+               ranges[i][0].is_object();
+      if (shaped) sets.push_back(&ranges[i][0]);
+    }
+    if (!shaped) {
+      return Fail(ErrorCode::kInvalidConfig,
+                  "ipam.ranges must hold one range set of one IPv4 "
+                  "range, and at most one more of one IPv6 range",
+                  "f-cni allocates one address per family per pod from "
+                  "the node's podCIDRs");
+    }
+  } else {
+    sets.push_back(&ipam);
+  }
+  bool have4 = false;
+  for (const json* r : sets) {
+    if (!r->contains("subnet") || !(*r)["subnet"].is_string()) {
+      return Fail(ErrorCode::kInvalidConfig, "ipam has no subnet");
+    }
+    const auto text = (*r)["subnet"].get<std::string>();
+    if (text.find(':') != std::string::npos) {
+      if (range6) {
+        return Fail(ErrorCode::kInvalidConfig,
+                    "ipam.ranges holds two IPv6 range sets");
+      }
+      auto r6 = ParseRange6(*r);
+      if (!r6) return std::unexpected(r6.error());
+      range6 = *r6;
+      continue;
+    }
+    if (have4) {
+      return Fail(ErrorCode::kInvalidConfig,
+                  "ipam.ranges holds two IPv4 range sets");
+    }
+    auto r4 = ParseRange4(*r);
+    if (!r4) return std::unexpected(r4.error());
+    range4 = *r4;
+    have4 = true;
+  }
+  if (!have4) {
+    return Fail(ErrorCode::kInvalidConfig, "ipam has no IPv4 range",
+                "f-cni gives every pod an IPv4 address; an IPv6-only "
+                "network is not supported");
+  }
+  return {};
 }
 
 auto ParseAttachments(const json& conf)
@@ -261,6 +337,79 @@ auto ParseCidr4(std::string_view text) -> std::optional<Cidr4> {
   return c;
 }
 
+auto ParseIpv6(std::string_view text) -> std::optional<Ipv6> {
+  std::string s(text);
+  in6_addr a{};
+  if (s.empty() || inet_pton(AF_INET6, s.c_str(), &a) != 1) {
+    return std::nullopt;
+  }
+  Ipv6 out{};
+  std::memcpy(out.data(), &a, out.size());
+  return out;
+}
+
+auto FormatIpv6(const Ipv6& addr) -> std::string {
+  std::array<char, INET6_ADDRSTRLEN> buf{};
+  if (inet_ntop(AF_INET6, addr.data(), buf.data(), buf.size()) == nullptr) {
+    return "::";
+  }
+  return std::string(buf.data());
+}
+
+auto NextIpv6(Ipv6 addr) -> Ipv6 {
+  for (int i = 15; i >= 0; --i) {
+    if (++addr[i] != 0) break;
+  }
+  return addr;
+}
+
+auto DefaultGateway6() -> Ipv6 {
+  Ipv6 g{};
+  g[0] = 0xfe;
+  g[1] = 0x80;
+  g[15] = 0x01;
+  return g;
+}
+
+auto Cidr6::First() const -> Ipv6 {
+  Ipv6 out = network;
+  for (int i = 0; i < 16; ++i) {
+    const int bits = std::clamp(prefix - (i * 8), 0, 8);
+    out[i] &= static_cast<uint8_t>(0xFF00 >> bits);
+  }
+  return out;
+}
+
+auto Cidr6::Last() const -> Ipv6 {
+  Ipv6 out = First();
+  for (int i = 0; i < 16; ++i) {
+    const int bits = std::clamp(prefix - (i * 8), 0, 8);
+    out[i] |= static_cast<uint8_t>(0xFF >> bits);
+  }
+  return out;
+}
+
+auto Cidr6::Contains(const Ipv6& addr) const -> bool {
+  return addr >= First() && addr <= Last();
+}
+
+auto ParseCidr6(std::string_view text) -> std::optional<Cidr6> {
+  const size_t slash = text.find('/');
+  if (slash == std::string_view::npos) return std::nullopt;
+  const auto addr = ParseIpv6(text.substr(0, slash));
+  if (!addr) return std::nullopt;
+  const auto len = text.substr(slash + 1);
+  int prefix = -1;
+  auto [p, ec] = std::from_chars(len.data(), len.data() + len.size(), prefix);
+  if (ec != std::errc() || p != len.data() + len.size() || prefix < 0 ||
+      prefix > 128) {
+    return std::nullopt;
+  }
+  Cidr6 c{*addr, prefix};
+  c.network = c.First();
+  return c;
+}
+
 auto VersionAtLeast(std::string_view version, int major, int minor,
                     int patch) -> bool {
   const auto v = SplitVersion(version);
@@ -346,6 +495,17 @@ auto ParseNetConf(std::string_view text, Command command)
     if (!g) return Fail(ErrorCode::kInvalidConfig, "gateway is not IPv4");
     out.gateway = *g;
   }
+  if (conf.contains("gateway6")) {
+    const auto& v = conf["gateway6"];
+    auto g = v.is_string() ? ParseIpv6(v.get<std::string>()) : std::nullopt;
+    // A link-local address: the pod reaches it on its own link, which
+    // is the node's side of the veth and nothing else.
+    if (!g || (*g)[0] != 0xfe || ((*g)[1] & 0xc0) != 0x80) {
+      return Fail(ErrorCode::kInvalidConfig,
+                  "gateway6 is not an IPv6 link-local address");
+    }
+    out.gateway6 = *g;
+  }
   if (conf.contains("prevResult")) out.prev_result = conf["prevResult"];
   auto attachments = ParseAttachments(conf);
   if (!attachments) return std::unexpected(attachments.error());
@@ -370,9 +530,9 @@ auto ParseNetConf(std::string_view text, Command command)
     }
     out.data_dir = ipam["dataDir"].get<std::string>();
   }
-  auto range = ParseRange(ipam);
-  if (!range) return std::unexpected(range.error());
-  out.range = *range;
+  if (auto ranges = ParseRanges(ipam, out.range, out.range6); !ranges) {
+    return std::unexpected(ranges.error());
+  }
   return out;
 }
 
@@ -381,6 +541,17 @@ auto ResultJson(const AddResult& r, std::string_view version) -> json {
           {"gateway", FormatIpv4(r.gateway)},
           {"interface", 1}};
   if (!VersionAtLeast(version, 1, 0, 0)) ip["version"] = "4";
+  json ips = json::array({ip});
+  json routes = json::array(
+      {json{{"dst", "0.0.0.0/0"}, {"gw", FormatIpv4(r.gateway)}}});
+  if (r.address6) {
+    json ip6{{"address", FormatIpv6(*r.address6) + "/128"},
+             {"gateway", FormatIpv6(r.gateway6)},
+             {"interface", 1}};
+    if (!VersionAtLeast(version, 1, 0, 0)) ip6["version"] = "6";
+    ips.push_back(ip6);
+    routes.push_back(json{{"dst", "::/0"}, {"gw", FormatIpv6(r.gateway6)}});
+  }
   return json{
       {"cniVersion", std::string(version)},
       {"interfaces",
@@ -388,9 +559,8 @@ auto ResultJson(const AddResult& r, std::string_view version) -> json {
                     json{{"name", r.pod_ifname},
                          {"mac", r.pod_mac},
                          {"sandbox", r.sandbox}}})},
-      {"ips", json::array({ip})},
-      {"routes", json::array({json{{"dst", "0.0.0.0/0"},
-                                   {"gw", FormatIpv4(r.gateway)}}})},
+      {"ips", ips},
+      {"routes", routes},
       {"dns", json::object()},
   };
 }

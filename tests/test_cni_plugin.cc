@@ -53,14 +53,30 @@ class FakeDataplane : public Dataplane {
       -> std::expected<MacText, std::string> override {
     calls.push_back("pod " + FormatIpv4(a.address) + " via " +
                     FormatIpv4(a.gateway) + " lladdr " + a.host_mac);
+    if (a.address6) {
+      calls.push_back("pod6 " + FormatIpv6(*a.address6) + " via " +
+                      FormatIpv6(a.gateway6));
+    }
     if (fail_at == "pod") return std::unexpected("pod failed");
-    pods[n + "/" + i] = PodView{true, a.address, a.gateway};
+    PodView view{true, a.address, a.gateway, {}, std::nullopt};
+    if (a.address6) {
+      view.addresses6.push_back(*a.address6);
+      view.default_gateway6 = a.gateway6;
+    }
+    pods[n + "/" + i] = view;
     return MacText("02:00:00:00:00:02");
   }
   auto AddHostRoute(const std::string& h, Ipv4 a)
       -> std::expected<void, std::string> override {
     calls.push_back("route " + FormatIpv4(a) + " dev " + h);
     if (fail_at == "route") return std::unexpected("route failed");
+    return {};
+  }
+  auto AddHostRoute6(const std::string& h, const Ipv6& a, const MacText& m)
+      -> std::expected<void, std::string> override {
+    calls.push_back("route6 " + FormatIpv6(a) + " dev " + h + " lladdr " +
+                    m);
+    if (fail_at == "route6") return std::unexpected("route6 failed");
     return {};
   }
   auto DeleteLink(const std::string& l)
@@ -344,6 +360,134 @@ TEST_F(PluginTest, GcFreesWhatTheRuntimeNoLongerHas) {
   EXPECT_FALSE(dp_.links.contains(gone));
   EXPECT_TRUE(dp_.links.contains(HostVethName("keep", "eth0")));
   EXPECT_FALSE(fs::exists(root_ / "records" / (gone + ".json")));
+}
+
+// ---------------------------------------------------------------------
+// Dual stack: a second range set, of IPv6
+// ---------------------------------------------------------------------
+
+class DualStackTest : public PluginTest {
+ protected:
+  auto Conf6(std::string version = "1.0.0",
+             std::string subnet6 = "fd00:10:244:1::/64") -> json {
+    auto conf = Conf(version);
+    conf["ipam"]["ranges"].push_back(
+        json::array({json{{"subnet", subnet6}}}));
+    return conf;
+  }
+};
+
+TEST_F(DualStackTest, AddGivesBothFamiliesAndAttachesBoth) {
+  auto out = Run("ADD", Conf6());
+  ASSERT_EQ(out.exit_code, 0) << out.stdout_text;
+  const auto r = json::parse(out.stdout_text);
+  ASSERT_EQ(r["ips"].size(), 2u);
+  EXPECT_EQ(r["ips"][0]["address"], "10.244.1.1/32");
+  EXPECT_EQ(r["ips"][1]["address"], "fd00:10:244:1::1/128");
+  EXPECT_EQ(r["ips"][1]["gateway"], "fe80::1");
+  EXPECT_EQ(r["ips"][1]["interface"], 1);
+  ASSERT_EQ(r["routes"].size(), 2u);
+  EXPECT_EQ(r["routes"][1]["dst"], "::/0");
+  EXPECT_EQ(r["routes"][1]["gw"], "fe80::1");
+  const auto host = HostVethName("c1", "eth0");
+  // The IPv4 steps as on a single-stack node, then the pod's IPv6 and
+  // the node's /128 with the pod's MAC as a permanent neighbour.
+  ASSERT_EQ(dp_.calls.size(), 5u);
+  EXPECT_EQ(dp_.calls[2], "pod6 fd00:10:244:1::1 via fe80::1");
+  EXPECT_EQ(dp_.calls[3], "route " + std::string("10.244.1.1 dev ") + host);
+  EXPECT_EQ(dp_.calls[4], "route6 fd00:10:244:1::1 dev " + host +
+                              " lladdr 02:00:00:00:00:02");
+  const auto addrs = fd_.endpoints[host]["addrs"];
+  ASSERT_EQ(addrs.size(), 2u);
+  EXPECT_EQ(addrs[1], "fd00:10:244:1::1");
+  std::ifstream rec(root_ / "records" / (host + ".json"));
+  const auto record = json::parse(rec);
+  EXPECT_EQ(record["address6"], "fd00:10:244:1::1");
+  EXPECT_TRUE(fs::exists(root_ / "ipam" / "f" / "fd00:10:244:1::1"));
+  EXPECT_TRUE(fs::exists(root_ / "ipam" / "f" / "last_reserved_ip.1"));
+}
+
+TEST_F(DualStackTest, OldVersionsLabelEachAddressWithItsFamily) {
+  auto out = Run("ADD", Conf6("0.4.0"));
+  ASSERT_EQ(out.exit_code, 0);
+  const auto r = json::parse(out.stdout_text);
+  EXPECT_EQ(r["ips"][0]["version"], "4");
+  EXPECT_EQ(r["ips"][1]["version"], "6");
+}
+
+TEST_F(DualStackTest, ASingleStackNodeTouchesNoIpv6) {
+  auto out = Run("ADD", Conf());
+  ASSERT_EQ(out.exit_code, 0);
+  EXPECT_EQ(json::parse(out.stdout_text)["ips"].size(), 1u);
+  for (const auto& c : dp_.calls) {
+    EXPECT_FALSE(c.starts_with("pod6") || c.starts_with("route6")) << c;
+  }
+  EXPECT_FALSE(fs::exists(root_ / "ipam" / "f" / "last_reserved_ip.1"));
+}
+
+TEST_F(DualStackTest, AFailedIpv6StepLeavesNeitherAddressBehind) {
+  for (const char* where : {"pod", "route6"}) {
+    dp_ = FakeDataplane();
+    dp_.fail_at = where;
+    auto out = Run("ADD", Conf6());
+    EXPECT_EQ(out.exit_code, 1) << where;
+    EXPECT_TRUE(dp_.links.empty()) << where;
+    EXPECT_FALSE(fs::exists(root_ / "ipam" / "f" / "10.244.1.1")) << where;
+    EXPECT_FALSE(fs::exists(root_ / "ipam" / "f" / "fd00:10:244:1::1"))
+        << where;
+  }
+  EXPECT_TRUE(fd_.ops.empty());
+}
+
+TEST_F(DualStackTest, AnExhaustedIpv6RangeFreesTheIpv4Address) {
+  const auto conf = Conf6("1.0.0", "fd00:10:244:1::/126");
+  ASSERT_EQ(Run("ADD", conf, "a").exit_code, 0);
+  ASSERT_EQ(Run("ADD", conf, "b").exit_code, 0);
+  ASSERT_EQ(Run("ADD", conf, "c").exit_code, 0);
+  auto full = Run("ADD", conf, "d");
+  EXPECT_EQ(json::parse(full.stdout_text)["code"], 100);
+  EXPECT_FALSE(fs::exists(root_ / "ipam" / "f" / "10.244.1.4"));
+}
+
+TEST_F(DualStackTest, DelFreesBoth) {
+  ASSERT_EQ(Run("ADD", Conf6()).exit_code, 0);
+  ASSERT_EQ(Run("DEL", Conf6()).exit_code, 0);
+  EXPECT_FALSE(fs::exists(root_ / "ipam" / "f" / "10.244.1.1"));
+  EXPECT_FALSE(fs::exists(root_ / "ipam" / "f" / "fd00:10:244:1::1"));
+  // A DEL whose configuration lost its IPv6 range still frees it.
+  ASSERT_EQ(Run("ADD", Conf6(), "c2").exit_code, 0);
+  ASSERT_EQ(Run("DEL", Conf(), "c2").exit_code, 0);
+  EXPECT_FALSE(fs::exists(root_ / "ipam" / "f" / "fd00:10:244:1::2"));
+}
+
+TEST_F(DualStackTest, CheckReadsTheIpv6SideBack) {
+  auto add = Run("ADD", Conf6());
+  ASSERT_EQ(add.exit_code, 0);
+  auto conf = Conf6();
+  conf["prevResult"] = json::parse(add.stdout_text);
+  EXPECT_EQ(Run("CHECK", conf).exit_code, 0);
+  // The pod lost its IPv6 default route.
+  dp_.pods["/run/netns/pod/eth0"].default_gateway6.reset();
+  EXPECT_EQ(json::parse(Run("CHECK", conf).stdout_text)["code"], 102);
+  // fd has the endpoint with its IPv4 address only.
+  ASSERT_EQ(Run("ADD", Conf6()).exit_code, 0);
+  const auto host = HostVethName("c1", "eth0");
+  fd_.endpoints[host]["addrs"] = json::array({"10.244.1.1"});
+  EXPECT_EQ(json::parse(Run("CHECK", conf).stdout_text)["code"], 102);
+}
+
+TEST_F(DualStackTest, GcFreesBothFamiliesAndDetachesOnce) {
+  ASSERT_EQ(Run("ADD", Conf6("1.1.0"), "keep").exit_code, 0);
+  ASSERT_EQ(Run("ADD", Conf6("1.1.0"), "gone").exit_code, 0);
+  auto conf = Conf6("1.1.0");
+  conf["cni.dev/valid-attachments"] =
+      json::array({json{{"containerID", "keep"}, {"ifname", "eth0"}}});
+  fd_.ops.clear();
+  ASSERT_EQ(Run("GC", conf).exit_code, 0);
+  EXPECT_EQ(fd_.ops, std::vector<std::string>{
+                         "detach " + HostVethName("gone", "eth0")});
+  EXPECT_FALSE(fs::exists(root_ / "ipam" / "f" / "fd00:10:244:1::2"));
+  EXPECT_TRUE(fs::exists(root_ / "ipam" / "f" / "fd00:10:244:1::1"));
 }
 
 TEST_F(PluginTest, ErrorsAreInTheConfigurationsVersion) {

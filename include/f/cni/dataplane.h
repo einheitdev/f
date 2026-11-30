@@ -22,6 +22,15 @@
 /// which `fd`'s delivery does not need (IV-A3) but everything the
 /// host stack routes -- traffic from the node, from other nodes and
 /// through kube-proxy -- does.
+///
+/// **IPv6**, on a dual-stack node, is the same arrangement: the pod's
+/// address as a /128 (no duplicate-address detection: IPAM made it
+/// unique), the gateway `fe80::1` as a link route, the default via it,
+/// and a permanent neighbour entry for it. The node's /128 route to the
+/// pod comes with a permanent neighbour entry for the pod's address
+/// too, so neither side ever sends neighbour discovery across the veth:
+/// nothing the pod's policy might isolate stands between the node and
+/// its pod.
 
 #ifndef INCLUDE_F_CNI_DATAPLANE_H_
 #define INCLUDE_F_CNI_DATAPLANE_H_
@@ -30,6 +39,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "f/cni/spec.h"
 
@@ -52,6 +62,9 @@ struct PodAddressing {
   Ipv4 gateway = 0;
   /// The node side's MAC: the gateway's permanent neighbour entry.
   MacText host_mac;
+  /// The pod's IPv6 address, on a dual-stack node, and its gateway.
+  std::optional<Ipv6> address6;
+  Ipv6 gateway6{};
 };
 
 /// What CHECK reads back from inside the pod.
@@ -60,6 +73,10 @@ struct PodView {
   Ipv4 address = 0;
   /// The default route's gateway, or 0 when there is none.
   Ipv4 default_gateway = 0;
+  /// The global IPv6 addresses on the interface (not link-local).
+  std::vector<Ipv6> addresses6;
+  /// The IPv6 default route's gateway, if there is one.
+  std::optional<Ipv6> default_gateway6;
 };
 
 /// The kernel operations of the plugin.
@@ -83,6 +100,12 @@ class Dataplane {
   /// The node's /32 route to the pod through `host_ifname`, replacing
   /// any route a previous pod with the address left.
   virtual auto AddHostRoute(const std::string& host_ifname, Ipv4 address)
+      -> std::expected<void, std::string> = 0;
+  /// The node's /128 route to the pod's IPv6 address through
+  /// `host_ifname`, and a permanent neighbour entry mapping it to the
+  /// pod's MAC; IPv6 on `host_ifname` is enabled first.
+  virtual auto AddHostRoute6(const std::string& host_ifname,
+                             const Ipv6& address, const MacText& pod_mac)
       -> std::expected<void, std::string> = 0;
   /// Delete a link in the node's namespace (the peer goes with it).
   /// False when there was none.
