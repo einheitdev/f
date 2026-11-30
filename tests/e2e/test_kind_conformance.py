@@ -157,3 +157,13 @@ def test_e2e_argv(tmp_path):
   assert "--num-nodes=2" in argv
   assert f"--ginkgo.focus={kc.ginkgo_focus()}" in argv
   assert f"--ginkgo.skip={kc.ginkgo_skip()}" in argv
+
+
+def test_kind_config():
+  """Each node's containerd moves to a directory of its own, or stays."""
+  assert kc.kind_config() == kc.KIND_CONFIG
+  text = kc.kind_config("/data/n")
+  assert "hostPath: /data/n/control-plane\n" in text
+  assert "hostPath: /data/n/worker\n" in text
+  assert text.count("containerPath: /var/lib/containerd") == 2
+  assert 'kubeProxyMode: "none"' in text

@@ -31,6 +31,7 @@ import re
 import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.request
 import xml.etree.ElementTree as ET
 
@@ -87,6 +88,22 @@ SKIPS = (
   (r"\[Feature:[^N\]][^\]]*\]",
    "[Feature:...]: optional, not conformance"),
 )
+
+
+def kind_config(node_storage=None):
+  """The kind cluster's config; with `node_storage`, each node's
+  containerd keeps its images in a directory of its own under it, not
+  in docker's storage (the suites pull a few GB of images)."""
+  if not node_storage:
+    return KIND_CONFIG
+  out = KIND_CONFIG
+  for role in ("control-plane", "worker"):
+    out = out.replace(
+      f"  - role: {role}\n",
+      f"  - role: {role}\n    extraMounts:\n"
+      f"      - hostPath: {pathlib.Path(node_storage) / role}\n"
+      f"        containerPath: /var/lib/containerd\n")
+  return out
 
 
 def suite_of(name):
@@ -248,7 +265,11 @@ def fetch_tests(version, cache, opener=urllib.request.urlopen):
 
 def deploy(run, args, work):
   """Create the cluster, load the images, deploy f, wait for it."""
-  (work / "kind.yaml").write_text(KIND_CONFIG)
+  if args.node_storage:
+    for role in ("control-plane", "worker"):
+      (pathlib.Path(args.node_storage) / role).mkdir(parents=True,
+                                                     exist_ok=True)
+  (work / "kind.yaml").write_text(kind_config(args.node_storage))
   run.sh(args.kind, "create", "cluster", "--name", args.name, "--config",
          work / "kind.yaml", "--kubeconfig", work / "kubeconfig")
   # A local build (f:dev) is known to containerd as docker.io/library/...
@@ -330,10 +351,13 @@ def main():
   ap = argparse.ArgumentParser(description=__doc__)
   ap.add_argument("--kind", required=True)
   ap.add_argument("--kubectl", required=True)
-  ap.add_argument("--work", default="/tmp/claude-1000/conformance",
+  ap.add_argument("--work",
+                  default=str(pathlib.Path(tempfile.gettempdir())
+                              / "f-conformance"),
                   help="kubeconfig, logs, reports")
-  ap.add_argument("--cache", default="/tmp/claude-1000/conformance/cache",
-                  help="where the upstream test binaries are kept")
+  ap.add_argument("--cache", default="",
+                  help="where the upstream test binaries are kept "
+                  "(default: <work>/cache)")
   ap.add_argument("--name", default="f-conformance")
   ap.add_argument("--image", default="ghcr.io/einheitdev/f:0.7.0")
   ap.add_argument("--compiler-image",
@@ -346,6 +370,10 @@ def main():
   ap.add_argument("--focus", default="",
                   help="run only specs matching this (default: both "
                   "suites); the skip list still applies")
+  ap.add_argument("--node-storage", default="",
+                  help="keep each node's containerd (its images) in a "
+                  "directory under this one rather than in docker's "
+                  "storage; written as root, remove it with sudo")
   ap.add_argument("--reuse", action="store_true",
                   help="the cluster exists and f is deployed on it")
   ap.add_argument("--delete", action="store_true",
@@ -360,7 +388,7 @@ def main():
       deploy(run, args, work)
     wait_ready(run)
     version = server_version(run)
-    e2e, ginkgo = fetch_tests(version, args.cache)
+    e2e, ginkgo = fetch_tests(version, args.cache or work / "cache")
     report_dir = work / "report"
     report_dir.mkdir(exist_ok=True)
     for old in report_dir.glob("junit*.xml"):

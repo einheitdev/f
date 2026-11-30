@@ -318,11 +318,11 @@ After the removal:
 
 Against "replace Cilium in a basic cluster":
 
-- **Services, the rest**: LoadBalancer and externalIPs; IPv6 Services; ICMP errors about a translated flow; the affinity timeout; the upstream Service conformance suite.
+- **Services, the rest**: LoadBalancer and externalIPs (and their health-check node ports); IPv6 Services; ICMP errors about a translated flow; the affinity timeout.
 - **Encapsulation, the rest**: IPv6 inside or outside the tunnel; GENEVE (for anything wider than 24 bits); encapsulating straight from the pod's veth instead of through the node's forward path; encryption (the underlay must not let a host spoof a node's address, as with Cilium's unencrypted VXLAN); a CRD for identities past what one ConfigMap holds.
 - **Masquerade, the rest**: IPv6, IP fragments, ICMP errors about a masqueraded flow (path MTU), ping's identifier (two pods pinging one address at once).
 - **IPv6 / dual stack**, SCTP.
 - **Per-endpoint source exceptions**: the source check is per zone (`source_check = off`), not per pod; a pod that routes for others needs its own zone.
 - **Scale**: rules are walked first-match per packet; the (selector, proto, port) lowering into a lookup map is designed (`docs/FWL_V04_SPEC.md`) and not built. tcx attach costs 50-70 ms per pod.
 - **Observability**: per-flow verdicts, Hubble-grade export, a per-pod spoof tally (`fwl_ep_guard` is per node).
-- **Conformance**: the upstream NetworkPolicy and Service e2e suites have not been run.
+- **Conformance**: the upstream NetworkPolicy and Services e2e suites run with `tests/e2e/kind_conformance.py`; the last results and the skip list are in [conformance.md](conformance.md). NetworkPolicy passes 46 of 46 run, Services 42 of 45, the three failures being the documented limits above.
