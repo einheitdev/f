@@ -1,0 +1,419 @@
+"""Make `fd` enforce a Plan: tables, the compiled policy, endpoints.
+
+Two kinds of change, and they are kept apart on purpose:
+
+**Pod churn** -- a pod created, deleted or relabelled, a namespace
+relabelled -- changes table contents and endpoint identities and never
+the policy text, so it is `table batch` and `endpoint attach`, with no
+compile and no reload. Ordering, per burst: one batch of everything
+added (selectors, then the isolation sets, then the address caches, so
+the datapath never reads an identity no selector holds yet), then the
+endpoint relabels, then one batch of everything removed in the reverse
+order.
+
+**A policy change** -- the set of selectors or the rules over them --
+changes the text, and only then is the policy compiled and loaded:
+
+  A. while the old bundle runs: every table both bundles have is
+     brought up to date, except that the isolation sets only LOSE
+     members (a pod the new policy no longer isolates is let go now; one
+     it newly isolates waits for the rules that let its allowed traffic
+     through);
+  B. the files of tables only the new policy has are written with their
+     contents, so they load full; the text is compiled and `fd` loads it
+     (opcode 28) -- one compile, one reload, logged as such;
+  C. everything is brought to the plan, as for churn.
+
+What `fd` holds is learned, not assumed: at start the agent reads the
+running bundle's manifest and the tables' files (which are
+authoritative, docs/FWL_V04_SPEC.md "Persistence") and diffs from there.
+"""
+
+import dataclasses
+import datetime
+import ipaddress
+import json
+import logging
+import os
+import subprocess
+import tempfile
+
+from f_agent import identity as ids
+
+LOG = logging.getLogger("f-agent.reconcile")
+
+@dataclasses.dataclass
+class Paths:
+  """Where everything lives on the node."""
+  state_dir: str = "/var/lib/f/agent"
+  compiled_dir: str = "/var/lib/f/compiled"
+  record_dir: str = "/run/f/cni"
+
+class CompileError(Exception):
+  """fwl refused the generated policy."""
+
+def run_fwl(fwl, source, bundle_dir):
+  """`fwl compile <source> --bundle <dir>`; CompileError on failure."""
+  r = subprocess.run([fwl, "compile", source, "--bundle", bundle_dir],
+                     capture_output=True, text=True, check=False)
+  if r.returncode != 0:
+    raise CompileError((r.stdout + r.stderr).strip()[-2000:])
+
+def _norm(role, entry):
+  """(key, value): the canonical form of one table entry."""
+  if role in ("ipcache", "cidrcache"):
+    sep = "=" if "=" in entry else None
+    key, value = entry.split(sep, 1) if sep else entry.split(None, 1)
+    net = ipaddress.ip_network(key.strip(), strict=False)
+    return str(net), int(value.strip(), 0)
+  return str(int(entry.strip(), 0)), None
+
+def read_table_file(path, role):
+  """The entries of a table's source file, as {key: value}."""
+  out = {}
+  try:
+    with open(path, encoding="utf-8") as fh:
+      for line in fh:
+        line = line.split("#", 1)[0].strip()
+        if line:
+          k, v = _norm(role, line)
+          out[k] = v
+  except FileNotFoundError:
+    pass
+  return out
+
+def write_table_file(path, role, entries):
+  """A new table's file, before its first load (tmp + rename)."""
+  lines = []
+  for k, v in sorted(entries.items()):
+    lines.append(f"{k} {v}" if v is not None else k)
+  d = os.path.dirname(path)
+  os.makedirs(d, exist_ok=True)
+  fd, tmp = tempfile.mkstemp(dir=d, prefix=".agent-")
+  with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    fh.write("# written by f-agent before the table's first load; fd owns "
+             "it from then on\n")
+    fh.write("".join(line + "\n" for line in lines))
+  os.chmod(tmp, 0o644)
+  os.replace(tmp, path)
+
+def _desired(plan, name):
+  role = plan.roles[name]
+  return dict(_norm(role, e) for e in plan.tables[name])
+
+def _entry(role, key, value):
+  return f"{key}={value}" if role in ("ipcache", "cidrcache") else key
+
+# The order tables are written in a batch of additions; removals go in
+# the reverse order.
+_ROLE_ORDER = {"selector": 0, "iso": 1, "cidrcache": 2, "ipcache": 3}
+
+class Reconciler:
+  """The agent's model of `fd`, and the writes that move it to a Plan."""
+
+  def __init__(self, fd, config, paths, fwl="/usr/bin/fwl", compiler=run_fwl,
+               now=None):
+    self.fd = fd
+    self.config = config
+    self.paths = paths
+    self.fwl = fwl
+    self.compiler = compiler
+    self.now = now or (lambda: datetime.datetime.now(datetime.timezone.utc))
+    # The running bundle: its version, its text's digest, its tables.
+    self.loaded = None
+    # table name -> {key: value}, what fd's maps hold.
+    self.have = {}
+    self.roles = {}
+    self.compiles = 0
+    self.failed_hash = None
+    self.ready = False
+
+  # -- What fd has -----------------------------------------------------------
+
+  def adopt(self):
+    """Learn what `fd` runs: the bundle `current` names, and its tables."""
+    current = os.path.join(self.paths.compiled_dir, "current")
+    manifest = os.path.join(current, "manifest.json")
+    record = os.path.join(self.paths.state_dir, "loaded.json")
+    self.loaded = None
+    self.have = {}
+    try:
+      with open(manifest, encoding="utf-8") as fh:
+        doc = json.load(fh)
+      with open(record, encoding="utf-8") as fh:
+        mine = json.load(fh)
+    except (OSError, ValueError):
+      LOG.info("no bundle of this agent's is current; the first sync "
+               "compiles")
+      return
+    version = os.path.basename(os.path.realpath(current))
+    if mine.get("version") != version:
+      LOG.info("current bundle %s is not the agent's last (%s); the first "
+               "sync compiles", version, mine.get("version"))
+      return
+    self.roles = dict(mine.get("roles", {}))
+    tables = doc.get("tables") or {}
+    for name, t in tables.items():
+      role = self.roles.get(name)
+      if role is None:
+        continue
+      self.have[name] = read_table_file(t["source"], role)
+    self.loaded = {"version": version, "text_hash": mine.get("text_hash"),
+                   "tables": set(self.have)}
+    LOG.info("adopted bundle %s: %d tables", version, len(self.have))
+
+  def bootstrap(self, plan):
+    """Compile `plan` and make it `current`, with no `fd` running.
+
+    `fd` refuses to start without a bundle, and the cluster policy needs
+    `fd` to be loaded. So the DaemonSet's init container compiles the
+    policy of an empty cluster -- every pod isolated as `init`, no rule
+    -- and stages it; `fd` boots from it and the agent takes over. A
+    `current` this agent already wrote is left alone: a restart of the
+    pod must not throw the running policy away. True when it staged one.
+    """
+    self.adopt()
+    if self.loaded is not None:
+      LOG.info("bootstrap: %s is current; nothing to do",
+               self.loaded["version"])
+      return False
+    for n in plan.tables:
+      write_table_file(os.path.join(self.config.table_dir, f"{n}.txt"),
+                       plan.roles[n], _desired(plan, n))
+    version = self._version(plan)
+    source = self._write_source(version, plan)
+    bundle = os.path.join(self.paths.compiled_dir, version)
+    self.compiler(self.fwl, source, bundle)
+    current = os.path.join(self.paths.compiled_dir, "current")
+    staged = os.path.join(self.paths.compiled_dir, ".current.new")
+    if os.path.lexists(staged):
+      os.unlink(staged)
+    os.symlink(version, staged)
+    os.replace(staged, current)
+    self.loaded = {"version": version, "text_hash": plan.text_hash,
+                   "tables": set(plan.tables)}
+    self.roles = dict(plan.roles)
+    self._record(plan)
+    LOG.info("bootstrap: staged %s as current", version)
+    return True
+
+  def _write_source(self, version, plan):
+    policy_dir = os.path.join(self.paths.state_dir, "policy")
+    os.makedirs(policy_dir, exist_ok=True)
+    source = os.path.join(policy_dir, f"{version}.fw")
+    with open(source, "w", encoding="utf-8") as fh:
+      fh.write(plan.text)
+    return source
+
+  # -- Table writes ----------------------------------------------------------
+
+  def _ops(self, targets):
+    """Two batches (adds, dels) moving each table in `targets` there."""
+    adds, dels = [], []
+    names = sorted(targets, key=lambda n: (_ROLE_ORDER[self.roles[n]], n))
+    for name in names:
+      role = self.roles[name]
+      have = self.have.get(name, {})
+      want = targets[name]
+      add = [_entry(role, k, v) for k, v in sorted(want.items())
+             if k not in have or have[k] != v]
+      rem = sorted(k for k in have if k not in want)
+      if add:
+        adds.append({"op": "add", "table": name, "entries": add})
+      if rem:
+        dels.append({"op": "del", "table": name, "entries": rem})
+    dels.reverse()
+    return adds, dels
+
+  def _batch(self, ops, targets):
+    if not ops:
+      return
+    reply = self.fd.table_batch(ops)
+    if reply.get("error"):
+      raise RuntimeError(f"fd refused a table batch: {reply['error']}")
+    for op in ops:
+      name = op["table"]
+      self.have[name] = dict(self.have.get(name, {}))
+      role = self.roles[name]
+      for e in op["entries"]:
+        if op["op"] == "add":
+          k, v = _norm(role, e)
+          self.have[name][k] = v
+        else:
+          valued = role in ("ipcache", "cidrcache")
+          key = _norm(role, f"{e}=0" if valued else e)[0]
+          self.have[name].pop(key, None)
+
+  def write_tables(self, plan, between=None):
+    """Bring every loaded table to `plan`: adds, `between()`, dels."""
+    targets = {n: _desired(plan, n) for n in plan.tables
+               if self.loaded and n in self.loaded["tables"]}
+    adds, dels = self._ops(targets)
+    self._batch(adds, targets)
+    if between:
+      between()
+    self._batch(dels, targets)
+    return sum(len(o["entries"]) for o in adds + dels)
+
+  # -- Policy changes --------------------------------------------------------
+
+  def _version(self, plan):
+    stamp = self.now().strftime("%Y%m%dT%H%M%SZ")
+    return f"agent-{stamp}-{plan.text_hash[:10]}"
+
+  def change_policy(self, plan, reason):
+    """Phases A, B, C of a policy change (module docstring)."""
+    if plan.text_hash == self.failed_hash:
+      return False
+    old = set(self.loaded["tables"]) if self.loaded else set()
+    new = set(plan.tables)
+    self.roles.update(plan.roles)
+    # A.
+    if self.loaded:
+      targets = {}
+      for n in old & new:
+        want = _desired(plan, n)
+        if plan.roles[n] == "iso":
+          want = {k: v for k, v in want.items() if k in self.have.get(n, {})}
+        if plan.roles[n] == "cidrcache":
+          continue
+        targets[n] = want
+      adds, dels = self._ops(targets)
+      self._batch(adds, targets)
+      self._batch(dels, targets)
+    # B.
+    for n in new - old:
+      want = _desired(plan, n)
+      write_table_file(os.path.join(self.config.table_dir, f"{n}.txt"),
+                       plan.roles[n], want)
+      self.have[n] = want
+    version = self._version(plan)
+    source = self._write_source(version, plan)
+    bundle = os.path.join(self.paths.compiled_dir, version)
+    LOG.info("policy: compiling %s (%s): %d selectors, %d warnings",
+             version, reason, len(plan.selector_names()),
+             len(plan.warnings))
+    for w in plan.warnings:
+      LOG.warning("policy: %s", w)
+    try:
+      self.compiler(self.fwl, source, bundle)
+    except CompileError as exc:
+      LOG.error("policy: fwl refused %s; the running policy stays: %s",
+                version, exc)
+      self.failed_hash = plan.text_hash
+      for n in new - old:
+        self.have.pop(n, None)
+      return False
+    reply = self.fd.load_bundle(version)
+    if reply.get("error"):
+      LOG.error("policy: fd refused to load %s: %s", version,
+                reply["error"])
+      self.failed_hash = plan.text_hash
+      for n in new - old:
+        self.have.pop(n, None)
+      return False
+    self.compiles += 1
+    self.loaded = {"version": version, "text_hash": plan.text_hash,
+                   "tables": new}
+    for n in old - new:
+      self.have.pop(n, None)
+    self._record(plan)
+    LOG.info("policy: loaded %s (compile #%d of this agent)", version,
+             self.compiles)
+    return True
+
+  def _record(self, plan):
+    os.makedirs(self.paths.state_dir, exist_ok=True)
+    path = os.path.join(self.paths.state_dir, "loaded.json")
+    fd, tmp = tempfile.mkstemp(dir=self.paths.state_dir, prefix=".loaded.")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+      json.dump({"version": self.loaded["version"],
+                 "text_hash": plan.text_hash, "roles": plan.roles,
+                 "selectors": plan.selectors}, fh, sort_keys=True, indent=1)
+    os.replace(tmp, path)
+
+  # -- Endpoints -------------------------------------------------------------
+
+  def endpoint_moves(self, plan, records, listed, link_exists):
+    """The attaches (and stale records) that bring endpoints to `plan`.
+
+    Returns (attaches, stale_records); an attach is the kwargs of
+    FdClient.endpoint_attach.
+    """
+    rows = {r.get("endpoint"): r for r in listed.get("endpoints", [])}
+    attaches, stale = [], []
+    for host, rec in sorted(records.items()):
+      if not link_exists(host):
+        stale.append(host)
+        continue
+      key = f"{rec.get('namespace')}/{rec.get('pod')}"
+      want = plan.pod_idents.get(key, ids.INIT)
+      row = rows.get(host)
+      if row is None or not row.get("present", True):
+        attaches.append({"ifname": host, "ident": want,
+                         "zone": self.config.zone,
+                         "addrs": [rec["address"]], "mac": rec["mac"]})
+      elif row.get("ident") != want:
+        attaches.append({"ifname": host, "ident": want})
+    return attaches, stale
+
+  def sync(self, plan, records, link_exists):
+    """One pass: the policy if its text changed, tables, endpoints."""
+    stats = {"compiled": False, "entries": 0, "relabels": 0}
+    if self.loaded is None or plan.text_hash != self.loaded["text_hash"]:
+      reason = ("first policy" if self.loaded is None
+                else "the selectors or rules changed")
+      stats["compiled"] = self.change_policy(plan, reason)
+      if self.loaded is None:
+        return stats
+    self.roles.update(plan.roles)
+    listed = self.fd.endpoint_list()
+    attaches, stale = self.endpoint_moves(plan, records, listed, link_exists)
+
+    def relabel():
+      for a in attaches:
+        r = self.fd.endpoint_attach(**a)
+        if r.get("error"):
+          LOG.warning("endpoint %s: fd refused: %s", a["ifname"],
+                      r["error"])
+        else:
+          stats["relabels"] += 1
+          LOG.info("endpoint %s: identity %s%s", a["ifname"], a["ident"],
+                   " (attached)" if "addrs" in a else "")
+
+    stats["entries"] = self.write_tables(plan, between=relabel)
+    for host in stale:
+      try:
+        os.unlink(os.path.join(self.paths.record_dir, f"{host}.json"))
+      except OSError:
+        pass
+    self.ready = True
+    return stats
+
+def read_records(record_dir):
+  """f-cni's records: host interface -> record."""
+  out = {}
+  try:
+    names = os.listdir(record_dir)
+  except FileNotFoundError:
+    return out
+  for name in names:
+    if not name.endswith(".json"):
+      continue
+    try:
+      with open(os.path.join(record_dir, name), encoding="utf-8") as fh:
+        rec = json.load(fh)
+    except (OSError, ValueError):
+      continue
+    if rec.get("hostInterface") and rec.get("address"):
+      out[rec["hostInterface"]] = rec
+  return out
+
+def records_signature(record_dir):
+  """Changes when a record is added, removed or rewritten."""
+  try:
+    return tuple(sorted((e.name, e.stat().st_mtime_ns)
+                        for e in os.scandir(record_dir)
+                        if e.name.endswith(".json")))
+  except FileNotFoundError:
+    return ()
