@@ -400,7 +400,10 @@ class Reconciler:
                          "zone": self.config.zone,
                          "addrs": [rec["address"]], "mac": rec["mac"]})
       elif row.get("ident") != want:
-        attaches.append({"ifname": host, "ident": want})
+        # The zone named, as fd needs it once the policy has several
+        # endpoints zones (the uplink's, for NodePorts).
+        attaches.append({"ifname": host, "ident": want,
+                         "zone": self.config.zone})
     return attaches, stale
 
   def sync(self, plan, records, link_exists):
