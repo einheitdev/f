@@ -182,15 +182,26 @@ class Datapath:
   import the compiler at run time.
   """
 
-  def __init__(self, cluster, fwl_modules, config=None, plans=None):
+  def __init__(self, cluster, fwl_modules, config=None, plans=None,
+               allocators=None):
     self.c = cluster
     self.fwl = fwl_modules
     self.nodes = {}
+    self.tunnel = bool(config and config.tunnel)
+    # With a tunnel the sender's identity travels, so every node must
+    # number alike: one allocator for the cluster, as the ConfigMap is.
+    # `allocators` (node -> Allocator) overrides that, for the test that
+    # plants a per-node numbering.
+    shared = ids.Allocator()
     for name in sorted(cluster.nodes):
       cfg = dataclasses.replace(config or translate.Config(),
                                 node_name=name)
+      # (An empty Allocator is falsy: it has a length.)
+      alloc = (allocators or {}).get(name)
+      if alloc is None:
+        alloc = shared if self.tunnel else ids.Allocator()
       plan = (plans or {}).get(name) or translate.translate(
-        cluster, ids.Allocator(), cfg)
+        cluster, alloc, cfg)
       program = self.fwl.analyzer.analyze(self.fwl.parser.parse(plan.text))
       self.nodes[name] = {
         "plan": plan,
@@ -235,7 +246,7 @@ class Datapath:
   def _ip(self, end):
     return self.c.pods[end.pod].ip if end.pod else end.ip
 
-  def _eval(self, node, hook, end, packet):
+  def _eval(self, node, hook, end, packet, carried=None):
     n = self.nodes[node]
     # What f-cni recorded for the pod's veth: its one address, which the
     # @tc_ingress source check holds what it sends to. The Services
@@ -243,11 +254,19 @@ class Datapath:
     return self.fwl.interpreter.evaluate_full(
       n[hook], packet, conntrack=n["ct"], table_data=n["tables"],
       endpoint_ident=n["plan"].pod_idents[end.pod],
-      endpoint_addrs=(self._ip(end),), services=n["svc"])
+      endpoint_addrs=(self._ip(end),), services=n["svc"],
+      carried_ident=carried)
 
-  def _run(self, node, hook, end, packet):
-    result = self._eval(node, hook, end, packet)
+  def _run(self, node, hook, end, packet, carried=None):
+    result = self._eval(node, hook, end, packet, carried)
     return result.action != self.fwl.interpreter.XdpAction.DROP
+
+  def _carried(self, src, src_node, dst_node):
+    """The identity a packet from `src` arrives with on `dst_node`: the
+    one its own node numbered it with, when it crossed the tunnel."""
+    if not self.tunnel or not src.pod or src_node == dst_node:
+      return None
+    return self.nodes[src_node]["plan"].pod_idents[src.pod]
 
   def forged(self, src, dst, proto, dport, as_ip):
     """Whether `src`'s hook lets out a packet claiming to be `as_ip`."""
@@ -283,7 +302,8 @@ class Datapath:
     second = self._packet(proto, self._ip(src), self._ip(dst), sport,
                           dport, syn, ack)
     # The receiver's veth, on the receiver's node: its own conntrack.
-    if dst.pod and not self._run(dst_node, "egress", dst, second):
+    if dst.pod and not self._run(dst_node, "egress", dst, second,
+                                 self._carried(src, src_node, dst_node)):
       return False
     return True
 
@@ -298,7 +318,9 @@ class Datapath:
                        40000, True, True)
     if not self._run(self._node_of(backend), "ingress", backend, out):
       return False
-    seen = self._eval(self._node_of(client), "egress", client, out)
+    seen = self._eval(
+      self._node_of(client), "egress", client, out,
+      self._carried(backend, self._node_of(backend), self._node_of(client)))
     if seen.action == self.fwl.interpreter.XdpAction.DROP:
       return False
     return (seen.output_packet or {}).get("src_ip") == vip
@@ -307,15 +329,17 @@ class Datapath:
 # The comparison
 # ---------------------------------------------------------------------------
 
-def check(cluster, fwl_modules, ends, probes, config=None, services=()):
+def check(cluster, fwl_modules, ends, probes, config=None, services=(),
+          allocators=None):
   """Every mismatch between Reference and Datapath, as strings.
 
   `ends` are End values; `probes` (proto, port) pairs; `services`
   (ClusterIP, backend End) pairs, each probed from every pod through
   the ClusterIP, which the sender's own hook must translate.
+  `allocators` (node -> Allocator) numbers each node its own way.
   """
   ref = Reference(cluster)
-  dp = Datapath(cluster, fwl_modules, config)
+  dp = Datapath(cluster, fwl_modules, config, allocators=allocators)
   bad = []
   for proto, port in probes:
     for vip, backend in services:

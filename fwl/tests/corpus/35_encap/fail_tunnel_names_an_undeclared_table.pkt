@@ -1,0 +1,12 @@
+name: "the node map must be declared"
+source_fw: |
+  endpoints overlay { tunnel = nodes }
+  @tc_egress(overlay)
+  allow
+
+test_packet:
+  builder: tcp()
+
+expected:
+  compiles: false
+  compile_error_pattern: "not a declared table"

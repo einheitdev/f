@@ -100,7 +100,8 @@ def ask(client, namespace, name):
     return None, None
 
 def pre_stop(client, namespace, name, conf_dir, bin_dir, run_dir,
-             node_name="", routes=True, sync_routes=node.sync_routes):
+             node_name="", routes=True, sync_routes=node.sync_routes,
+             remove_tunnel=node.remove_tunnel):
   """The hook. Returns True when it uninstalled."""
   status, doc = ask(client, namespace, name)
   uninstall, why = decide(status, doc)
@@ -118,6 +119,11 @@ def pre_stop(client, namespace, name, conf_dir, bin_dir, run_dir,
         sync_routes({}, node_name)
       except Exception as exc:  # noqa: BLE001 - best effort on the way out
         LOG.warning("pre-stop: routes: %s", exc)
+      # The VXLAN device of `routing: tunnel`, if this node made one.
+      try:
+        remove_tunnel()
+      except Exception as exc:  # noqa: BLE001 - best effort on the way out
+        LOG.warning("pre-stop: tunnel device: %s", exc)
   else:
     LOG.info("pre-stop: %s; the CNI configuration stays", why)
   with open(os.path.join(run_dir, DECISION), "w", encoding="utf-8") as fh:

@@ -226,6 +226,14 @@ class TestOmission:
         "@tc_ingress(pods)\n"
         "allow\n"
       )),
+      # The tunnel's tally exists only in a tc object of a tunnel zone.
+      emitter.emit(_analyze(
+        'table n {\n  kind = cidr4\n  value = ipv4\n  max = 8\n'
+        '  source = "n.txt"\n}\n'
+        "endpoints t { tunnel = n }\n"
+        "@tc_egress(t)\n"
+        "allow\n"
+      )),
       # The masquerade's tally exists only in a tc object of a zone
       # that translates sources.
       emitter.emit(_analyze(

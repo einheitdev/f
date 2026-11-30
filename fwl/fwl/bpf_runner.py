@@ -82,6 +82,10 @@ class RunResult:
   # object without them.
   masq_deltas: dict[int, int] = field(default_factory=dict)
   nat_maps: dict[str, dict[bytes, bytes]] = field(default_factory=dict)
+  # Encapsulation: `fwl_tun_stats` slots this run moved, and the skb's
+  # mark as the program left it (a tc run given a mark; None otherwise).
+  tunnel_deltas: dict[int, int] = field(default_factory=dict)
+  mark_out: int | None = None
 
 
 @dataclass
@@ -318,6 +322,7 @@ def run_full(
   counter_slots: int = 0,
   has_log: bool = False,
   netns_setup: list[list[str]] | None = None,
+  mark: int | None = None,
 ) -> RunResult:
   """Compile, load, and run `c_source` against `packet`.
 
@@ -330,6 +335,10 @@ def run_full(
   `netns_setup`, commands run inside that namespace before the load,
   builds the routes a test wants; without it the namespace has none,
   and forwarding is off, which is the oracles' world.
+
+  `mark`, for a tc object, is the skb mark the run starts with (the
+  stamp a tunnel's decapsulation leaves, § Encapsulation); the mark
+  the program left is `RunResult.mark_out`.
   """
   if not _can_load_bpf():
     raise BpfUnavailable(
@@ -340,7 +349,7 @@ def run_full(
   # the file afterwards, so the temp dir goes with it.
   with compile_c(c_source) as result:
     args = (result.obj_path, packet, map_init or {}, counter_slots,
-            has_log)
+            has_log, mark)
     if netns_setup is not None or asks_the_fib(c_source):
       return in_private_netns(_load_and_run, args, netns_setup or [])
     return _load_and_run(*args)
@@ -536,10 +545,11 @@ def _load_and_run(
   map_init: dict[str, dict[bytes, bytes]],
   counter_slots: int = 0,
   has_log: bool = False,
+  mark: int | None = None,
 ) -> RunResult:
   """Load `obj_path` via libbpf and BPF_PROG_RUN against `packet`."""
   results = _load_and_run_seq(
-    obj_path, [packet], map_init, counter_slots, has_log
+    obj_path, [packet], map_init, counter_slots, has_log, mark=mark
   )
   return results[0]
 
@@ -551,6 +561,7 @@ def _load_and_run_seq(
   counter_slots: int = 0,
   has_log: bool = False,
   step_map_ops: list | None = None,
+  mark: int | None = None,
 ) -> list[RunResult]:
   """Load `obj_path` once and BPF_PROG_RUN each packet in order.
 
@@ -596,6 +607,7 @@ def _load_and_run_seq(
     prev_guard = read_percpu_slots(libbpf, obj, b"fwl_ep_guard")
     prev_svc = read_percpu_slots(libbpf, obj, b"fwl_svc_stats")
     prev_masq = read_percpu_slots(libbpf, obj, b"fwl_masq_stats")
+    prev_tun = read_percpu_slots(libbpf, obj, b"fwl_tun_stats")
     for i, packet in enumerate(packets):
       if step_map_ops and i < len(step_map_ops) and step_map_ops[i]:
         updates, deletes = step_map_ops[i]
@@ -608,8 +620,13 @@ def _load_and_run_seq(
       rb = _setup_ring_buffer(
         libbpf, obj, log_events, abi_errors
       ) if has_log else None
-      action, out_packet = _bpf_prog_test_run_out(
-        prog_fd, packet, prog_type)
+      mark_out = None
+      if mark is not None:
+        action, out_packet, mark_out = bpf_prog_test_run_mark(
+          prog_fd, packet, mark)
+      else:
+        action, out_packet = _bpf_prog_test_run_out(
+          prog_fd, packet, prog_type)
       if rb:
         libbpf.ring_buffer__consume(rb)
         libbpf.ring_buffer__free(rb)
@@ -644,6 +661,10 @@ def _load_and_run_seq(
       masq_deltas = {k: v - prev_masq.get(k, 0) for k, v in masq.items()
                      if v - prev_masq.get(k, 0)}
       prev_masq = masq
+      tun = read_percpu_slots(libbpf, obj, b"fwl_tun_stats")
+      tun_deltas = {k: v - prev_tun.get(k, 0) for k, v in tun.items()
+                    if v - prev_tun.get(k, 0)}
+      prev_tun = tun
       nat_maps = {}
       if masq:
         for name in (b"fwl_nat", b"conntrack"):
@@ -660,6 +681,8 @@ def _load_and_run_seq(
         service_flows=flows,
         masq_deltas=masq_deltas,
         nat_maps=nat_maps,
+        tunnel_deltas=tun_deltas,
+        mark_out=mark_out,
       ))
     return results
   finally:
@@ -976,6 +999,50 @@ _NR_BPF_BY_MACHINE = {
   "riscv64": 280,
 }
 _NR_BPF = _NR_BPF_BY_MACHINE.get(platform.machine(), 321)
+
+
+# The head of `struct __sk_buff` (<linux/bpf.h>): len, pkt_type, mark.
+# BPF_PROG_TEST_RUN takes a shorter context than the whole struct and
+# zero-fills the rest; of these three only `mark` may be nonzero.
+_SKB_CTX_HEAD = 12
+_SKB_MARK_OFFSET = 8
+# What the kernel copies back is the whole struct: a smaller buffer is
+# ENOSPC. Larger than any `struct __sk_buff` so far.
+_SKB_CTX_OUT = 512
+
+
+def bpf_prog_test_run_mark(
+  prog_fd: int, packet: bytes, mark: int,
+) -> tuple[XdpAction, bytes, int]:
+  """BPF_PROG_TEST_RUN of a tc program on an skb carrying `mark`.
+
+  Returns the verdict, the frame and the mark the program left. The
+  kernel copies `mark` into the skb it builds and back out of it after
+  the run (`convert___skb_to_skb`, `convert_skb_to___skb`).
+  """
+  libc = ctypes.CDLL("libc.so.6", use_errno=True)
+  libc.syscall.restype = ctypes.c_long
+  data_in = (ctypes.c_ubyte * len(packet)).from_buffer_copy(packet)
+  data_out = (ctypes.c_ubyte * max(len(packet) + 256, 1500))()
+  ctx_in = (ctypes.c_ubyte * _SKB_CTX_HEAD)()
+  struct.pack_into("<I", ctx_in, _SKB_MARK_OFFSET, mark & 0xFFFFFFFF)
+  ctx_out = (ctypes.c_ubyte * _SKB_CTX_OUT)()
+  attr = _BpfAttrTestRun(
+    prog_fd=prog_fd, retval=0, data_size_in=len(packet),
+    data_size_out=len(data_out), data_in=ctypes.addressof(data_in),
+    data_out=ctypes.addressof(data_out), repeat=1, duration=0,
+    ctx_size_in=_SKB_CTX_HEAD, ctx_size_out=_SKB_CTX_OUT,
+    ctx_in=ctypes.addressof(ctx_in), ctx_out=ctypes.addressof(ctx_out),
+    flags=0, cpu=0, batch_size=0,
+  )
+  rc = libc.syscall(_NR_BPF, _BPF_PROG_TEST_RUN, ctypes.byref(attr),
+                    ctypes.sizeof(attr))
+  if rc < 0:
+    err = ctypes.get_errno()
+    raise OSError(err, f"BPF_PROG_TEST_RUN failed: errno={err}")
+  out = bytes(data_out[:attr.data_size_out])
+  (mark_out,) = struct.unpack_from("<I", bytes(ctx_out), _SKB_MARK_OFFSET)
+  return tc_verdict(ctypes.c_int32(attr.retval).value), out, mark_out
 
 
 def _bpf_prog_test_run(prog_fd: int, packet: bytes) -> XdpAction:

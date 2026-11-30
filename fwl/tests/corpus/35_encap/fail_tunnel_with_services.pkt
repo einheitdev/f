@@ -1,0 +1,30 @@
+name: "a tunnel zone translates no Service"
+source_fw: |
+  table nodes {
+    kind = cidr4
+    value = ipv4
+    max = 256
+    source = "/var/lib/f/tables/nodes.txt"
+    writable = true
+  }
+  table s {
+    kind = service
+    max = 8
+    backends = b
+    source = "s.txt"
+  }
+  table b {
+    kind = backend
+    max = 8
+    source = "b.txt"
+  }
+  endpoints overlay { tunnel = nodes services = s }
+  @tc_egress(overlay)
+  allow
+
+test_packet:
+  builder: tcp()
+
+expected:
+  compiles: false
+  compile_error_pattern: "and services"

@@ -1,0 +1,35 @@
+name: "a carried identity is the answer even when it is world-like: the ipcache's entry is not consulted"
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 256
+    source = "/var/lib/f/tables/ipcache.txt"
+    writable = true
+  }
+  table s_peer {
+    kind = ident
+    max = 64
+    source = "/var/lib/f/tables/s_peer.txt"
+    writable = true
+  }
+
+  endpoints pods
+
+  @tc_egress(pods)
+  allow if ident(pkt.src_ip, ipcache, tunnel) in s_peer
+  drop
+
+hook: tc_egress
+endpoint_ident: 300
+carried_ident: 402
+table_data:
+  ipcache: ["10.244.1.20/32=400"]
+  s_peer: ["400"]
+
+test_packet:
+  builder: tcp(src_ip="10.244.1.20", dst_ip="10.244.0.10", src_port=40000, dst_port=80, syn=true)
+
+expected:
+  bpf_action: drop
+  carried_ident: 402

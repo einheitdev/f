@@ -74,6 +74,13 @@ class EvalResult:
   # Masquerade / SNAT to a remote backend: the `fwl_masq_stats` slots
   # this packet moved, by name.
   masq_stats: dict[str, int] = field(default_factory=dict)
+  # Encapsulation: the `fwl_tun_stats` slots this packet moved, by name;
+  # the tunnel key a tunnel zone's @tc_egress gave it ({"remote": the
+  # node's address as an int, "ident": the identity carried}), or None;
+  # and the identity a tunnel zone's @tc_ingress stamped on it, or None.
+  tunnel_stats: dict[str, int] = field(default_factory=dict)
+  encap: dict[str, int] | None = None
+  carried_ident: int | None = None
 
 
 _TERMINAL_ACTION_TO_XDP = {
@@ -502,8 +509,18 @@ def evaluate_full(
   endpoint_addrs: tuple | None = None,
   services: "ServiceState | None" = None,
   endpoints: tuple = (),
+  carried_ident: int | None = None,
+  tunnel_key: dict | None = None,
 ) -> EvalResult:
   """Run `program` against `packet` and return full results.
+
+  Encapsulation: `carried_ident` is the identity a tunnel zone's
+  decapsulation stamped on the packet before it reached this program
+  (the skb mark), read by `ident(pkt.src_ip, t, tunnel)`; None for a
+  packet that did not arrive through a tunnel. A tunnel zone's own
+  blocks are modelled around the policy (`decapsulate`, `encapsulate`):
+  `tunnel_key` is the key the device decapsulated the packet with,
+  {"remote": address int, "ident": int}, or None for none.
 
   Services: a block of an endpoints zone that names `services` first
   translates (@tc_ingress) or afterwards translates back (@tc_egress),
@@ -519,7 +536,11 @@ def evaluate_full(
   `_evaluate_policy` unchanged.
   """
   args = (state, geoip_data, conntrack, nat, table_data, flow_data,
-          endpoint_ident, endpoint_addrs)
+          endpoint_ident, endpoint_addrs, carried_ident)
+  tun = _tunnel_zone(program)
+  if tun is not None:
+    return _evaluate_tunnel(program, packet, args, tun, table_data or {},
+                            endpoints, tunnel_key)
   decl = _service_decl(program)
   masq = _nat_zone(program)
   if decl is None and masq is None:
@@ -530,7 +551,7 @@ def evaluate_full(
   # A tc block has no NAT rule: the zone's translation is modelled here,
   # around the policy, and the policy is evaluated without it.
   args = (state, geoip_data, ct, None, table_data, flow_data,
-          endpoint_ident, endpoint_addrs)
+          endpoint_ident, endpoint_addrs, carried_ident)
   if program.hook.kind == ast.HOOK_TC_INGRESS:
     return _evaluate_ingress(program, packet, args, decl, masq, svc, nat,
                              ct, table_data, endpoints)
@@ -627,6 +648,7 @@ def _evaluate_policy(
   flow_data: dict | None = None,
   endpoint_ident: int | None = None,
   endpoint_addrs: tuple | None = None,
+  carried_ident: int | None = None,
 ) -> EvalResult:
   """Run `program`'s rules against `packet` and return full results.
 
@@ -689,6 +711,7 @@ def _evaluate_policy(
     flow_data=flow_data,
     endpoint_ident=endpoint_ident,
   )
+  ctx.carried_ident = carried_ident
   ctx.ct = ct
   # Seed the NAT working packet with the input header fields, then apply
   # ingress de-NAT (return traffic) before any rule evaluates — the BPF
@@ -1618,6 +1641,9 @@ class _Ctx:
     # runs on -- `pkt.endpoint`. None when it holds nothing, which reads
     # as world.
     self.endpoint_ident = endpoint_ident
+    # § Encapsulation: the identity a tunnel stamped on the packet, read
+    # by `ident(pkt.src_ip, t, tunnel)`; None when none did.
+    self.carried_ident: int | None = None
     # TABLES.md: canonical table name -> its CIDR strings, mirroring
     # what the bundle's payload holds for `fwl_tbl_<id>`. Keyed by the
     # resolved name rather than the id, because a .pkt names tables the
@@ -2312,7 +2338,7 @@ def _resolve_table(node: ast.TableRef, ctx: "_Ctx") -> list:
     return cached
   out = []
   for text in ctx.table_data.get(node.resolved, ()):
-    entry = table_entries.parse(node.kind, node.value is not None, text)
+    entry = table_entries.parse(node.kind, node.value, text)
     if entry is not None:
       out.append(entry)
   ctx._resolved[key] = out
@@ -2366,7 +2392,10 @@ def _eval_ident_compare(
       addr = _ipv4_to_int(actual)
     else:
       addr = _ipv6_to_int(actual)
-    ident = _table_ident(addr, cmp.lookup, ctx)
+    if cmp.carried and ctx.carried_ident is not None:
+      ident = ctx.carried_ident
+    else:
+      ident = _table_ident(addr, cmp.lookup, ctx)
   operand = cmp.operand
   if cmp.op == "==":
     return ident == operand.value  # type: ignore[union-attr]
@@ -2832,7 +2861,7 @@ def _svc_flow(packet: dict[str, Any]) -> tuple | None:
 def _svc_entries(table_data, ref: ast.TableRef) -> list:
   out = []
   for text in table_data.get(ref.resolved, ()):
-    e = table_entries.parse(ref.kind, ref.value is not None, text)
+    e = table_entries.parse(ref.kind, ref.value, text)
     if e is not None:
       out.append(e)
   return out
@@ -3128,3 +3157,137 @@ def masquerade_out(work: dict[str, Any], decl, nat: "NatState",
     return MasqOutcome(packet=work, action=XdpAction.DROP)
   return MasqOutcome(packet={**work, **rewrite}, rewrite=rewrite,
                      stats={"masqueraded": 1})
+
+
+# --- Encapsulation model ----------------------------------------------
+#
+# What a tunnel zone (`endpoints overlay { tunnel = nodes }`) does around
+# its policy (FWL_V04_SPEC.md § Encapsulation), from the spec, never from
+# the emitted C: the decapsulation's checks and stamp before the
+# @tc_ingress rules, the key after the @tc_egress rules pass a packet.
+
+
+@dataclass
+class TunnelOutcome:
+  """What a tunnel zone's own step did to one packet.
+
+  `action` is DROP when it refused the packet, else None. `stat` is the
+  `fwl_tun_stats` slot moved. `remote` and `ident` are the key: the
+  node's address (an int) and the identity carried.
+  """
+  stat: str
+  action: XdpAction | None = None
+  remote: int | None = None
+  ident: int | None = None
+
+
+def _tunnel_zone(program) -> "ast.EndpointsDecl | None":
+  """The endpoints declaration of a tc block whose zone is a tunnel's."""
+  hook = program.hook
+  if not hook.is_tc:
+    return None
+  return next((e for e in getattr(program, "endpoints", ())
+               if e.name == hook.interface and e.tunnel is not None), None)
+
+
+def tunnel_node(addr: int, decl, table_data) -> int:
+  """The node map's value for `addr`: the tunnel endpoint of the node
+  that holds it, as an int, or 0 when no entry covers it."""
+  ref = decl.tunnel
+  entries = []
+  for text in table_data.get(ref.resolved, ()):
+    e = table_entries.parse(ref.kind, ref.value, text)
+    if e is not None:
+      entries.append(e)
+  found = table_entries.lookup(ref.kind, entries, addr)
+  return 0 if found is None else found.value
+
+
+def _tunnel_ipv4(packet: dict[str, Any]) -> bool:
+  """Whether the frame is untagged IPv4, the one thing a tunnel takes."""
+  if "vlan_id" in packet:
+    return False
+  if packet.get("ether_type") not in (None, 0x0800):
+    return False
+  return packet.get("src_ip") is not None and packet.get("dst_ip") is not None
+
+
+def decapsulate(packet: dict[str, Any], decl, table_data,
+                key: dict | None) -> TunnelOutcome:
+  """The tunnel zone's @tc_ingress step, before its rules.
+
+  A packet with no key is refused (`no_key`), as is one that is not
+  untagged IPv4. The inner source must be an address the node map files
+  under the very node the key names as the sender (`bad_source`), and
+  the identity may be neither 0 nor HOST, which is the receiving node's
+  own (`bad_ident`). Otherwise the identity is stamped.
+  """
+  if key is None:
+    return TunnelOutcome("no_key", XdpAction.DROP)
+  if not _tunnel_ipv4(packet):
+    return TunnelOutcome("not_ip", XdpAction.DROP)
+  snode = tunnel_node(_ipv4_to_int(packet["src_ip"]), decl, table_data)
+  if not snode or snode != key["remote"]:
+    return TunnelOutcome("bad_source", XdpAction.DROP)
+  ident = key["ident"]
+  if ident in (0, ast.IDENT_HOST) or ident > ast.TUNNEL_IDENT_MAX:
+    return TunnelOutcome("bad_ident", XdpAction.DROP)
+  return TunnelOutcome("decapsulated", None, key["remote"], ident)
+
+
+def encapsulate(packet: dict[str, Any], decl, table_data,
+                endpoints) -> TunnelOutcome:
+  """The tunnel zone's @tc_egress step, after its rules passed a packet.
+
+  The destination's node from the node map (`no_node` without one); the
+  sender's identity: REMOTE_NODE for an address the node map files under
+  itself (a node's own), else the identity `fd` recorded for the local
+  endpoint that owns the source (`no_source` for neither). A destination
+  on the sender's own node is a loop (`local`).
+  """
+  if not _tunnel_ipv4(packet):
+    return TunnelOutcome("not_ip", XdpAction.DROP)
+  src = _ipv4_to_int(packet["src_ip"])
+  node = tunnel_node(_ipv4_to_int(packet["dst_ip"]), decl, table_data)
+  if not node:
+    return TunnelOutcome("no_node", XdpAction.DROP)
+  snode = tunnel_node(src, decl, table_data)
+  if snode and snode == src:
+    ident = ast.IDENT_REMOTE_NODE
+  else:
+    ep = _local_endpoint(src, endpoints)
+    if ep is None:
+      return TunnelOutcome("no_source", XdpAction.DROP)
+    ident = ep.ident
+  if snode and snode == node:
+    return TunnelOutcome("local", XdpAction.DROP)
+  if ident == 0 or ident > ast.TUNNEL_IDENT_MAX:
+    return TunnelOutcome("bad_ident", XdpAction.DROP)
+  return TunnelOutcome("encapsulated", None, node, ident)
+
+
+def _evaluate_tunnel(program, packet, args, decl, table_data, endpoints,
+                     key) -> EvalResult:
+  """A tunnel zone's block: decapsulation and its stamp, then the rules
+  (@tc_ingress); the rules, then the key (@tc_egress)."""
+  if program.hook.kind == ast.HOOK_TC_INGRESS:
+    out = decapsulate(packet, decl, table_data, key)
+    if out.action is not None:
+      return EvalResult(action=out.action, tunnel_stats={out.stat: 1})
+    # The stamp is on the packet before the rules read it, and stays
+    # there whatever they decide.
+    args = args[:8] + (out.ident,)
+    result = _evaluate_policy(program, packet, *args)
+    result.tunnel_stats = {out.stat: 1}
+    result.carried_ident = out.ident
+    return result
+  result = _evaluate_policy(program, packet, *args)
+  if result.action != XdpAction.PASS:
+    return result
+  out = encapsulate(packet, decl, table_data, endpoints)
+  result.tunnel_stats = {out.stat: 1}
+  if out.action is not None:
+    result.action = out.action
+    return result
+  result.encap = {"remote": out.remote, "ident": out.ident}
+  return result

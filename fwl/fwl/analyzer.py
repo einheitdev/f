@@ -238,6 +238,17 @@ def _reject_helper_unsupported(func: ast.FunctionDef) -> None:
       span=call.span,
     ))
   _reject_zone_field_stmts(func.name, func.body)
+  for cmp in _endpoint_reads_in_stmts(func.body, _is_carried_read):
+    raise FwlException(FwlError(
+      category="semantic",
+      message=(
+        f"ident(..., tunnel) is not supported inside a helper def "
+        f"'{func.name}': a shared helper may be called from an @xdp "
+        f"block, which has no tunnel stamp to read. Read it in the tc "
+        f"block and branch there"
+      ),
+      span=cmp.span,
+    ))
   for cmp in _endpoint_reads_in_stmts(func.body):
     raise FwlException(FwlError(
       category="semantic",
@@ -713,34 +724,56 @@ def _check_zone_refs_stmts(
           s.else_body, declared, redirect_zones, endpoint_zones, hook)
 
 
-def _endpoint_reads(node):
-  """Yield every `pkt.endpoint` comparison under a condition node."""
+def _is_endpoint_read(cmp: ast.Comparison) -> bool:
+  return isinstance(cmp.lookup, ast.EndpointRef)
+
+
+def _is_carried_read(cmp: ast.Comparison) -> bool:
+  return cmp.carried
+
+
+def _endpoint_reads(node, pred=_is_endpoint_read):
+  """Yield every `pkt.endpoint` comparison under a condition node (or
+  every comparison `pred` picks)."""
   if node is None:
     return
   if isinstance(node, ast.Comparison):
-    if isinstance(node.lookup, ast.EndpointRef):
+    if pred(node):
       yield node
     return
   if isinstance(node, ast.NotOp):
-    yield from _endpoint_reads(node.inner)
+    yield from _endpoint_reads(node.inner, pred)
   elif isinstance(node, (ast.AndOp, ast.OrOp)):
     for c in node.operands:
-      yield from _endpoint_reads(c)
+      yield from _endpoint_reads(c, pred)
 
 
-def _endpoint_reads_in_stmts(stmts):
-  """Yield every `pkt.endpoint` comparison in a Tier 2 body."""
+def _endpoint_reads_in_stmts(stmts, pred=_is_endpoint_read):
+  """Yield every `pkt.endpoint` comparison in a Tier 2 body (or every
+  comparison `pred` picks)."""
   for s in stmts:
     if isinstance(s, ast.AssignStmt):
-      yield from _endpoint_reads(s.rhs)
+      yield from _endpoint_reads(s.rhs, pred)
     elif isinstance(s, ast.IfStmt):
-      yield from _endpoint_reads(s.cond)
-      yield from _endpoint_reads_in_stmts(s.body)
+      yield from _endpoint_reads(s.cond, pred)
+      yield from _endpoint_reads_in_stmts(s.body, pred)
       for cond, body in s.elif_branches:
-        yield from _endpoint_reads(cond)
-        yield from _endpoint_reads_in_stmts(body)
+        yield from _endpoint_reads(cond, pred)
+        yield from _endpoint_reads_in_stmts(body, pred)
       if s.else_body is not None:
-        yield from _endpoint_reads_in_stmts(s.else_body)
+        yield from _endpoint_reads_in_stmts(s.else_body, pred)
+
+
+def carried_reads(zp: ast.ZoneProgram):
+  """Every `ident(pkt.src_ip, t, tunnel)` comparison in a block.
+
+  What decides whether a tc object carries the stamp reader. Public so
+  the emitter asks the same walk.
+  """
+  for rule in zp.rules:
+    yield from _endpoint_reads(rule.condition, _is_carried_read)
+  if zp.function is not None:
+    yield from _endpoint_reads_in_stmts(zp.function.body, _is_carried_read)
 
 
 def _block_actions(zp: ast.ZoneProgram, helpers) -> list:
@@ -793,6 +826,18 @@ def _check_hook_constructs(
   """
   endpoint_zones = endpoint_zones or {}
   if not zp.hook.is_tc:
+    carried = list(carried_reads(zp))
+    if carried:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"ident(..., tunnel) in @xdp({zp.zone_name}): the identity a "
+          f"tunnel carried is stamped on the skb by a tunnel zone's "
+          f"@tc_ingress program, and an XDP program has no skb. Read "
+          f"it in a @tc_ingress / @tc_egress block"
+        ),
+        span=carried[0].span,
+      ))
     reads = list(_endpoint_reads_in_rules(zp))
     if reads:
       raise FwlException(FwlError(
@@ -917,6 +962,78 @@ def _bind_services(program: ast.Program) -> None:
     e.backends.name = back.name
     _imply_both_hooks(program, e, have)
   _bind_masquerade(program, decls, aliases, have)
+  _bind_tunnel(program, decls, aliases, have)
+
+
+def _bind_tunnel(program: ast.Program, decls: dict, aliases: dict,
+                 have: set) -> None:
+  """Check each endpoints zone's `tunnel = <table>` (§ Encapsulation).
+
+  The table is the node map: a `cidr4` or `ipv4` table with `value =
+  ipv4`, fed (the agent writes it from Node objects), mapping every
+  node's podCIDR and address to that node's tunnel endpoint. A tunnel
+  zone is a device's and nothing else's: it translates no Service and
+  masquerades nothing, because what it sends is already judged and
+  what it receives is somebody else's pods. It is given both hooks --
+  encapsulation in one, decapsulation in the other -- because a
+  collect_md device drops a packet with no key, and a decapsulated
+  packet with no stamp is judged as world.
+  """
+  for e in program.endpoints:
+    if e.tunnel is None:
+      continue
+    for what, on in (("services", e.services is not None),
+                     ("masquerade", e.masquerade is not None),
+                     ("snat_remote", e.snat_remote)):
+      if on:
+        raise FwlException(FwlError(
+          category="semantic",
+          message=(
+            f"endpoints '{e.name}' has tunnel = {e.tunnel.name} and "
+            f"{what}; a tunnel zone's endpoint is the tunnel device, "
+            f"and what crosses it is translated (or not) at the pods' "
+            f"and the uplink's zones"
+          ),
+          span=e.span,
+        ))
+    target = aliases.get(e.tunnel.name, e.tunnel.name)
+    decl = decls.get(target)
+    if decl is None:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"endpoints '{e.name}' names tunnel = {e.tunnel.name}, which "
+          f"is not a declared table"
+        ),
+        span=e.tunnel.span,
+      ))
+    if (decl.kind not in ast.TABLE_ADDR_VALUE_KINDS or decl.value != "ipv4"
+        or decl.ttl_s is not None):
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"endpoints '{e.name}' names tunnel = {e.tunnel.name}, a table "
+          f"of kind = {decl.kind}"
+          f"{', value = ' + decl.value if decl.value else ' with no value'}"
+          f"; the node map is kind = cidr4 (or ipv4) with value = ipv4: "
+          f"each node's podCIDR and address, mapped to the node's "
+          f"tunnel endpoint"
+        ),
+        span=e.tunnel.span,
+      ))
+    _imply_both_hooks(program, e, have)
+
+
+def tunnel_zone(program, zp: ast.ZoneProgram) -> ast.EndpointsDecl | None:
+  """The endpoints declaration of a tc block whose zone is a tunnel's,
+  or None. Public so the emitter, the manifest and the oracles ask one
+  question."""
+  if not zp.hook.is_tc:
+    return None
+  for e in getattr(program, "endpoints", ()):
+    if e.name == zp.zone_name and e.tunnel is not None:
+      return e
+  return None
 
 
 def _imply_both_hooks(program: ast.Program, e: ast.EndpointsDecl,
@@ -2634,6 +2751,9 @@ def table_refs(program: ast.Program):
     # Masquerade: the zone reads the cluster's addresses itself.
     if e.masquerade is not None:
       yield e.masquerade
+    # Encapsulation: the zone reads the node map itself.
+    if e.tunnel is not None:
+      yield e.tunnel
 
 
 def table_map_id(program: ast.Program) -> dict[str, int]:
@@ -2765,7 +2885,7 @@ def _resolve_tables(program: ast.Program) -> None:
       if isinstance(operand, ast.TableRef) and operand.resolved:
         read.add(operand.resolved)
   for e in program.endpoints:
-    for ref in (e.services, e.backends, e.masquerade):
+    for ref in (e.services, e.backends, e.masquerade, e.tunnel):
       if ref is not None and ref.resolved:
         read.add(ref.resolved)
 
@@ -2932,6 +3052,27 @@ def _check_ident_comparison(cmp: ast.Comparison) -> None:
     _check_ident_rhs(cmp, ast.FIELD_ENDPOINT)
     return
   label = f"ident({field}, {table.name})"
+  if cmp.carried and field != ast.FIELD_SRC_IP:
+    raise FwlException(FwlError(
+      category="semantic",
+      message=(
+        f"ident({field}, {table.name}, tunnel): a tunnel carries the "
+        f"SENDER's identity, so only pkt.src_ip may be read through it"
+      ),
+      span=cmp.span,
+    ))
+  if cmp.carried:
+    label = f"ident({field}, {table.name}, tunnel)"
+  if table.value == "ipv4":
+    raise FwlException(FwlError(
+      category="semantic",
+      message=(
+        f"table '{table.resolved}' maps addresses to addresses (value = "
+        f"ipv4), not to identities, so {label} has nothing to read. "
+        f"Test membership with `{field} in {table.name}`"
+      ),
+      span=table.span or cmp.span,
+    ))
   if table.value != "ident":
     raise FwlException(FwlError(
       category="semantic",

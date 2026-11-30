@@ -1,0 +1,18 @@
+name: "an address value is carried by a table keyed by IPv4"
+source_fw: |
+  table nodes {
+    kind = cidr6
+    value = ipv4
+    max = 8
+    source = "n.txt"
+  }
+  endpoints pods
+  @tc_egress(pods)
+  allow
+
+test_packet:
+  builder: tcp()
+
+expected:
+  compiles: false
+  compile_error_pattern: "keyed by IPv4"

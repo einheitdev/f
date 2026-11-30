@@ -28,6 +28,7 @@ from typing import Any
 
 import yaml
 
+from . import ast
 from . import service_lb
 from . import table_entries
 from . import endpoint_addrs as ep_addrs
@@ -132,6 +133,14 @@ class PktCase:
   # (fwd, rev) dicts in `service_lb`'s tuple form, both empty when the
   # block is absent.
   service_seed: tuple = ({}, {})
+  # Encapsulation (FWL_V04_SPEC.md § Encapsulation). `tunnel_key` is the
+  # key a tunnel zone's device decapsulated the packet with, {"remote":
+  # the sending node's address as an int, "ident": the identity}, for a
+  # `hook: tc_ingress` case of a tunnel zone; None is no key. And
+  # `carried_ident` is the identity a decapsulation on this node stamped
+  # on the packet before the program met it (the skb mark), or None.
+  tunnel_key: dict | None = None
+  carried_ident: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1095,6 +1104,9 @@ _TOP_LEVEL_KEYS = frozenset({
   # IV-A3: the local endpoints a delivery is looked up in
   # (`fwl.endpoint_addrs`).
   "endpoints",
+  # Encapsulation: the key a tunnel device decapsulated the packet with,
+  # and the identity a decapsulation stamped on it.
+  "tunnel", "carried_ident",
 })
 _TEST_PACKET_KEYS = frozenset({"builder", "truncate_to"})
 _EXPECTED_KEYS = frozenset({
@@ -1130,6 +1142,11 @@ _EXPECTED_KEYS = frozenset({
   # complete set), and `fwl_nat` after it (the complete contents, each
   # entry in `state.nat.mappings` form).
   "masq_stats", "nat_mappings",
+  # Encapsulation: the `fwl_tun_stats` slots the packet moved (the
+  # complete set); the key a tunnel zone's @tc_egress gave it
+  # (`{remote: <address>, ident: N}`, or `none`); and the identity a
+  # tunnel zone's @tc_ingress stamped on it (N, or `none`).
+  "tunnel_stats", "encap", "carried_ident",
 })
 # v0.4 adds `conntrack`; Phase 5 adds `nat` (masquerade IP + pre-seeded
 # reply mappings) alongside the v0.1 `rate_limit` bucket state.
@@ -1503,6 +1520,10 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
         allow_detach=True,
       ),
     ))
+  if doc.get("tunnel") is not None or doc.get("carried_ident") is not None:
+    # The tunnel oracle sends one packet through real devices; a
+    # sequence would need them carried across steps.
+    raise ValueError("a sequence case cannot carry tunnel / carried_ident")
   if doc.get("topology") is not None:
     # The netns oracle builds the box once per packet; a sequence would
     # need it carried across steps, and nothing does that yet.
@@ -1574,7 +1595,8 @@ def _check_masq_expectations(expected: dict, where: str) -> None:
 # An endpoints zone that translates sources: its case's `endpoints:` are
 # the addresses the program asks about, and the plain test run reads
 # every map, the Services maps included.
-_TRANSLATES_RE = re.compile(r"\b(masquerade\s*=|snat_remote\s*=\s*on)")
+_TRANSLATES_RE = re.compile(
+  r"\b(masquerade\s*=|snat_remote\s*=\s*on|tunnel\s*=)")
 
 
 def _translates(doc: dict) -> bool:
@@ -1720,6 +1742,7 @@ def load(path: Path) -> PktCase:
                      "hook the source check runs at")
   _check_service_expectations(doc["expected"], "expected")
   _check_masq_expectations(doc["expected"], "expected")
+  tunnel_key, carried = _parse_tunnel(doc)
   if doc.get("endpoints") is not None and not _translates(doc) and (
       "service_flows" in doc["expected"]
       or "service_stats" in doc["expected"]):
@@ -1746,7 +1769,44 @@ def load(path: Path) -> PktCase:
     endpoint_addrs=source_addrs,
     sender=sender,
     service_seed=_parse_service_seed(doc),
+    tunnel_key=tunnel_key,
+    carried_ident=carried,
   )
+
+
+def _parse_tunnel(doc: dict) -> tuple[dict | None, int | None]:
+  """(`tunnel`, `carried_ident`) of a single-packet case, validated."""
+  hook = _parse_hook(doc)
+  key = None
+  raw = doc.get("tunnel")
+  if raw is not None:
+    if hook != "tc_ingress" or not re.search(
+        r"\btunnel\s*=", str(doc.get("source_fw", ""))):
+      raise ValueError("tunnel: is the key a tunnel device decapsulated "
+                       "the packet with: a `hook: tc_ingress` case of a "
+                       "tunnel zone's")
+    if not isinstance(raw, dict) or set(raw) != {"remote", "ident"}:
+      raise ValueError("tunnel: needs exactly remote (an address) and "
+                       "ident")
+    ident = int(raw["ident"])
+    if not 0 <= ident <= ast.TUNNEL_IDENT_MAX:
+      raise ValueError("tunnel.ident is a VNI: 0..16777215")
+    key = {"remote": _ipv4_str_to_int(raw["remote"], "tunnel.remote"),
+           "ident": ident}
+  carried = doc.get("carried_ident")
+  if carried is not None:
+    if hook not in ("tc_ingress", "tc_egress"):
+      raise ValueError("carried_ident is the stamp on an skb: a tc case's")
+    carried = int(carried)
+    if not 0 <= carried <= ast.TUNNEL_IDENT_MAX:
+      raise ValueError("carried_ident is 0..16777215")
+  exp = doc.get("expected") or {}
+  if "encap" in exp and exp["encap"] != "none":
+    e = exp["encap"]
+    if not isinstance(e, dict) or set(e) != {"remote", "ident"}:
+      raise ValueError("expected.encap is {remote, ident} or none")
+    _ipv4_str_to_int(e["remote"], "expected.encap.remote")
+  return key, carried
 
 
 def _strip_truncated_fields(

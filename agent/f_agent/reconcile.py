@@ -74,6 +74,11 @@ def _norm(role, entry):
     return _norm_frontend(key.strip()), value.strip()
   if role == "cluster":
     return str(ipaddress.ip_network(entry.strip(), strict=False)), None
+  if role == "nodes":
+    text = entry.strip()
+    key, value = text.split("=", 1) if "=" in text else text.split(None, 1)
+    return (str(ipaddress.ip_network(key.strip(), strict=False)),
+            str(ipaddress.IPv4Address(value.strip())))
   if role == "backend":
     number, rest = entry.strip().split("/", 1)
     addr, port = rest.rsplit(":", 1)
@@ -124,16 +129,17 @@ def _entry(role, key, value):
   return f"{key}={value}" if role in _VALUED else key
 
 # The roles whose entries carry a value.
-_VALUED = ("ipcache", "cidrcache", "service")
+_VALUED = ("ipcache", "cidrcache", "service", "nodes")
 
 # The order tables are written in a batch of additions; removals go in
 # the reverse order. A Service's backends land before its frontend, so
 # `fd` has derived its selection before a packet can find the frontend;
 # a frontend goes before its backends. The cluster's ranges go in first
 # and come out last: a new node's pods are never masqueraded on their
-# way to it.
-_ROLE_ORDER = {"cluster": -1, "selector": 0, "iso": 1, "backend": 2,
-               "service": 3, "cidrcache": 4, "ipcache": 5}
+# way to it. The node map goes in before them: a pod on a new node is
+# reachable through the tunnel before anything names it.
+_ROLE_ORDER = {"nodes": -2, "cluster": -1, "selector": 0, "iso": 1,
+               "backend": 2, "service": 3, "cidrcache": 4, "ipcache": 5}
 
 class Reconciler:
   """The agent's model of `fd`, and the writes that move it to a Plan."""
@@ -162,6 +168,9 @@ class Reconciler:
     self.uplink = None
     self.uplink_addr = None
     self.uplink_mac = None
+    # Encapsulation: the node's VXLAN device, once the agent made it,
+    # attached to the tunnel zone.
+    self.tunnel_dev = None
 
   # -- What fd has -----------------------------------------------------------
 
@@ -288,7 +297,8 @@ class Reconciler:
           self.have[name][k] = v
         else:
           valued = role in _VALUED
-          key = _norm(role, f"{e}=0" if valued else e)[0]
+          fill = "0.0.0.1" if role == "nodes" else "0"
+          key = _norm(role, f"{e}={fill}" if valued else e)[0]
           self.have[name].pop(key, None)
 
   def write_tables(self, plan, between=None):
@@ -402,6 +412,15 @@ class Reconciler:
           or row.get("zone") != translate.UPLINK_ZONE
           or list(row.get("addrs") or []) != list(want.get("addrs", []))):
         attaches.append(want)
+    if self.config.tunnel and self.tunnel_dev:
+      # The VXLAN device: what it sends is the node's own (remote-node,
+      # as the other side calls it); it records no address.
+      row = rows.get(self.tunnel_dev)
+      if (row is None or not row.get("present", True)
+          or row.get("zone") != translate.TUNNEL_ZONE):
+        attaches.append({"ifname": self.tunnel_dev,
+                         "ident": ids.REMOTE_NODE,
+                         "zone": translate.TUNNEL_ZONE})
     for host, rec in sorted(records.items()):
       if not link_exists(host):
         stale.append(host)

@@ -80,7 +80,8 @@ def _format_condition(node: ast.Condition) -> str:
   if isinstance(node, ast.Comparison):
     lhs = node.field.name
     if isinstance(node.lookup, ast.TableRef):
-      lhs = f"ident({lhs}, {node.lookup.name})"
+      lhs = (f"ident({lhs}, {node.lookup.name}, tunnel)" if node.carried
+             else f"ident({lhs}, {node.lookup.name})")
     return f"{lhs} {node.op} {_format_operand(node.operand)}"
   if isinstance(node, ast.BoolField):
     return node.field.name

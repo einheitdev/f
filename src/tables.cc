@@ -161,7 +161,8 @@ auto ParseAll(const LiveTable& t, const std::vector<std::string>& texts)
       return std::unexpected(std::format(
           "table '{}' (kind = {}{}): entry {} {}. Nothing was written",
           t.spec.name, TableKindName(t.spec),
-          t.spec.valued ? ", value = ident" : "", i + 1, row.error()));
+          t.spec.valued ? ", value = " + TableValueName(t.spec) : "", i + 1,
+          row.error()));
     }
     auto [it, fresh] = out.emplace(row->key, row->value);
     if (!fresh && it->second != row->value) {
@@ -207,12 +208,15 @@ auto FileHeader(const TableSpec& s) -> std::string {
       "Change it with `einheit-f table add|del|replace {}`, or edit\n"
       "it and run `einheit-f table reload {}`.",
       s.name, TableKindName(s),
-      s.valued && s.shape != TableKeyShape::kService ? ", value = ident"
-                                                       : "",
+      s.valued && s.shape != TableKeyShape::kService
+          ? ", value = " + TableValueName(s)
+          : "",
       s.max_entries,
       s.shape == TableKeyShape::kService
           ? "One frontend per line: the key, a space, its service "
             "number.\n"
+      : s.addr_value
+          ? "One entry per line: the key, a space, its address.\n"
       : s.valued ? "One entry per line: the key, a space, its identity.\n"
                  : "",
       s.name, s.name);
@@ -544,7 +548,7 @@ auto Row(const LiveTable& t, const TableStore& store) -> json {
       {"loaded_at", t.loaded_at_s},
   };
   if (s.valued) {
-    row["value"] = s.shape == TableKeyShape::kService ? "service" : "ident";
+    row["value"] = TableValueName(s);
   }
   if (!s.backends.empty()) {
     row["backends"] = s.backends;
@@ -698,8 +702,20 @@ auto FormatAddrPort(const uint8_t* ip, const uint8_t* port) -> std::string {
 
 }  // namespace
 
+auto TableValueName(const TableSpec& spec) -> std::string {
+  if (!spec.valued) return "";
+  if (spec.shape == TableKeyShape::kService) return "service";
+  return spec.addr_value ? "ipv4" : "ident";
+}
+
 auto FormatTableValue(const TableSpec& spec, uint32_t value)
     -> std::string {
+  if (spec.addr_value) {
+    const uint32_t be = htonl(value);
+    char buf[INET_ADDRSTRLEN] = {};
+    inet_ntop(AF_INET, &be, buf, sizeof(buf));
+    return buf;
+  }
   if (spec.shape == TableKeyShape::kService) {
     auto out = std::to_string(value & kSvcNumberMask);
     if (value & kSvcAffinity) out += "+affinity";
@@ -898,6 +914,26 @@ auto ParseTableRow(std::string_view text, const TableSpec& spec)
       auto key = ParseTableKey(key_text, spec);
       if (!key) return std::unexpected(key.error());
       return TableRow{std::move(*key), *sv};
+    }
+    if (spec.addr_value) {
+      in_addr a{};
+      const std::string vt(*value_text);
+      if (inet_pton(AF_INET, vt.c_str(), &a) != 1) {
+        return std::unexpected(std::format(
+            "'{}': '{}' is not an IPv4 address (this table maps each key "
+            "to one, a tunnel endpoint)",
+            item, *value_text));
+      }
+      if (a.s_addr == 0) {
+        return std::unexpected(std::format(
+            "'{}' maps to 0.0.0.0, which is what a key no entry covers "
+            "reads as. An entry that reads like a miss is a delete; use "
+            "`table del`",
+            item));
+      }
+      auto key = ParseTableKey(key_text, spec);
+      if (!key) return std::unexpected(key.error());
+      return TableRow{std::move(*key), ntohl(a.s_addr)};
     }
     auto v = ParseU32(*value_text);
     if (!v) {

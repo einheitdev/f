@@ -1,8 +1,9 @@
 """One model of a table entry, shared by every oracle (TABLES.md).
 
 A table's key is its declared `kind` and its value, when it has one, a
-u32 identity (`value = ident`). An entry is written the way `fd`'s
-verbs take it:
+u32 identity (`value = ident`) or an IPv4 address (`value = ipv4`, a
+tunnel endpoint), both a host-order u32 in the map. An entry is written
+the way `fd`'s verbs take it:
 
   - `cidr4`/`cidr6`: a prefix, or a bare address meaning one host;
   - `ipv4`/`ipv6`: one address (a host-length prefix is accepted);
@@ -137,7 +138,7 @@ def check_shape(text) -> None:
   if _BE_RE.match(k):
     parse_backend_key(k)
     return
-  if v is not None:
+  if v is not None and not re.match(r"^\d+\.\d+\.\d+\.\d+$", v):
     _parse_int(v, ast.IDENT_MAX, "an identity")
   if _INT_RE.match(k):
     _parse_int(k, ast.IDENT_MAX, "an integer key")
@@ -147,8 +148,11 @@ def check_shape(text) -> None:
   except ValueError as exc:
     raise EntryError(str(exc)) from exc
 
-def parse(kind: str, valued: bool, text) -> Entry | None:
+def parse(kind: str, valued, text) -> Entry | None:
   """Parse one entry for a table of `kind`.
+
+  `valued` is the table's value type -- "ident", "ipv4" -- or None for
+  a set; True means "ident", for callers from before there were two.
 
   Returns None for an address of the other family: the compiler and
   `fd` refuse such a source, so it can only come from a `.pkt`, and
@@ -167,7 +171,19 @@ def parse(kind: str, valued: bool, text) -> Entry | None:
     if v is not None:
       raise EntryError(f"'{text}' has a value and a backend table is a set")
     return Entry(parse_backend_key(k), None)
-  if valued:
+  if valued == "ipv4":
+    if v is None:
+      raise EntryError(
+        f"'{text}' has no value; this table maps each key to an IPv4 "
+        f"address, written <key>=<address>"
+      )
+    value = _parse_v4(v)
+    if value == 0:
+      raise EntryError(
+        f"'{text}' maps to 0.0.0.0, which is what a miss reads; delete "
+        f"the entry instead"
+      )
+  elif valued:
     if v is None:
       raise EntryError(
         f"'{text}' has no value; this table maps each key to an identity"
@@ -226,13 +242,18 @@ def key_text(kind: str, key: Key) -> str:
     return str(key.network_address)
   return str(key)
 
-def text(kind: str, entry: Entry) -> str:
-  """The canonical spelling of an entry: `<key>` or `<key>=<value>`."""
+def text(kind: str, entry: Entry, valued=None) -> str:
+  """The canonical spelling of an entry: `<key>` or `<key>=<value>`.
+
+  `valued` is the table's value type, as `parse` takes it.
+  """
   k = key_text(kind, entry.key)
   if entry.value is None:
     return k
   if kind == "service":
     return f"{k}={service_value_text(entry.value)}"
+  if valued == "ipv4":
+    return f"{k}={ipaddress.IPv4Address(entry.value)}"
   return f"{k}={entry.value}"
 
 def key_bytes(kind: str, key: Key) -> bytes:

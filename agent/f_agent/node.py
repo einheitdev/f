@@ -7,13 +7,24 @@ pods onto it -- exactly when an ADD can succeed. It carries the node's
 own podCIDR (Node.spec.podCIDR) as f-cni's host-local range, which is
 why the agent writes it rather than a static file in the image.
 
-**Native routing on one L2** (RELEASE_GAP_MAP IV rank B): every other
-node's podCIDR is routed via that node's InternalIP. The routes carry
-their own protocol number, so the agent can tell its routes from the
-node's own and remove only those whose node is gone. Encapsulation, for
-nodes that are not on one L2, is not done (IV rank C).
+**Routes to the other nodes' pods**, in one of two modes (`routing` in
+f-cni-config, docs/kubernetes.md "Routing"):
+
+  * native (the default): every other node's podCIDR via that node's
+    InternalIP. The nodes must share an L2, or the network between them
+    must route the pod CIDRs.
+  * tunnel: every other node's podCIDR into the node's collect_md VXLAN
+    device, `f_vxlan`, from the node's own address. The device is the
+    tunnel zone's endpoint: its egress program gives each packet the
+    remote node and the sender's identity, and the kernel encapsulates.
+    Only the nodes' addresses need to reach each other (UDP 8472).
+
+Either way the routes carry their own protocol number, so the agent can
+tell its routes from the node's own and remove only those whose node is
+gone, and a change of mode replaces them in place.
 """
 
+import ipaddress
 import json
 import logging
 import os
@@ -25,6 +36,12 @@ LOG = logging.getLogger("f-agent.node")
 # The `proto` of the agent's routes; iproute2 prints it as a number.
 ROUTE_PROTO = 249
 CONFLIST = "05-f.conflist"
+# Encapsulation: the device, its UDP port (Linux's VXLAN default, and
+# Flannel's and Cilium's), and what it costs a packet: the outer IPv4
+# (20), UDP (8) and VXLAN (8) headers and the inner Ethernet header (14).
+TUNNEL_DEVICE = "f_vxlan"
+VXLAN_PORT = 8472
+VXLAN_OVERHEAD = 50
 
 def conflist(pod_cidr, mtu=1500, zone="pods", socket="/run/f/control.sock",
              record_dir="/run/f/cni", init_identity=3):
@@ -72,13 +89,19 @@ def remove_conflist(conf_dir):
   except FileNotFoundError:
     pass
 
-def desired_routes(nodes, self_name):
-  """{podCIDR: via} for every other node with both."""
+def desired_routes(nodes, self_name, tunnel=None):
+  """{podCIDR: route} for every other node with both, where a route is
+  {"via": address} (native) or {"dev": device, "src": address} into the
+  tunnel (`tunnel` = {"dev", "src"})."""
   out = {}
   for node in nodes.values():
     if node.name == self_name or not node.pod_cidr or not node.internal_ips:
       continue
-    out[node.pod_cidr] = node.internal_ips[0]
+    dst = str(ipaddress.ip_network(node.pod_cidr, strict=False))
+    if tunnel:
+      out[dst] = {"dev": tunnel["dev"], "src": tunnel["src"]}
+    else:
+      out[dst] = {"via": node.internal_ips[0]}
   return out
 
 def default_run(argv):
@@ -87,30 +110,68 @@ def default_run(argv):
                         text=True).stdout
 
 def current_routes(run=default_run):
-  """The agent's routes now: {dst: via}."""
+  """The agent's routes now: {dst: route}, as `desired_routes` says."""
   out = {}
   text = run(["ip", "-j", "-4", "route", "show", "proto", str(ROUTE_PROTO)])
   for r in json.loads(text or "[]"):
-    if r.get("dst") and r.get("gateway"):
-      out[r["dst"]] = r["gateway"]
+    if not r.get("dst"):
+      continue
+    if r.get("gateway"):
+      out[r["dst"]] = {"via": r["gateway"]}
+    elif r.get("dev"):
+      out[r["dst"]] = {"dev": r["dev"], "src": r.get("prefsrc")}
   return out
 
-def sync_routes(nodes, self_name, run=default_run):
+def _route_argv(route):
+  if "via" in route:
+    return ["via", route["via"]]
+  return ["dev", route["dev"], "src", route["src"]]
+
+def sync_routes(nodes, self_name, run=default_run, tunnel=None):
   """Make the agent's routes the desired ones; the changes made."""
-  want = desired_routes(nodes, self_name)
+  want = desired_routes(nodes, self_name, tunnel)
   have = current_routes(run)
   changes = []
-  for dst, via in sorted(want.items()):
-    if have.get(dst) != via:
-      run(["ip", "-4", "route", "replace", dst, "via", via, "proto",
-           str(ROUTE_PROTO)])
-      changes.append(f"+{dst} via {via}")
+  for dst, route in sorted(want.items()):
+    if have.get(dst) != route:
+      run(["ip", "-4", "route", "replace", dst] + _route_argv(route)
+          + ["proto", str(ROUTE_PROTO)])
+      changes.append(f"+{dst} {' '.join(_route_argv(route))}")
   for dst in sorted(set(have) - set(want)):
     run(["ip", "-4", "route", "del", dst, "proto", str(ROUTE_PROTO)])
     changes.append(f"-{dst}")
   for c in changes:
     LOG.info("route %s", c)
   return changes
+
+def ensure_tunnel(mtu, name=TUNNEL_DEVICE, port=VXLAN_PORT,
+                  run=default_run):
+  """Make the node's collect_md VXLAN device, `mtu` and up; True when it
+  had to be made. `external` is collect_md: the tunnel zone's egress
+  program gives each packet its key, so the device learns nothing and
+  floods nothing. ARP is off: the routes into it have no next hop to
+  resolve, and the inner destination MAC is the device's own."""
+  made = False
+  if not link_exists(name):
+    run(["ip", "link", "add", name, "type", "vxlan", "external",
+         "dstport", str(port), "nolearning"])
+    made = True
+    LOG.info("tunnel: made %s (vxlan external, udp %d)", name, port)
+  run(["ip", "link", "set", name, "mtu", str(mtu), "arp", "off", "up"])
+  return made
+
+def remove_tunnel(name=TUNNEL_DEVICE, run=default_run):
+  """Delete the device, and the routes into it with it."""
+  if link_exists(name):
+    run(["ip", "link", "del", name])
+
+def link_mtu(ifname, sys_net="/sys/class/net"):
+  """The MTU of interface `ifname`, or None."""
+  try:
+    with open(os.path.join(sys_net, ifname, "mtu"), encoding="utf-8") as fh:
+      return int(fh.read().strip())
+  except (OSError, ValueError):
+    return None
 
 def link_exists(name):
   """Whether a network interface of that name exists here."""

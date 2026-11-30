@@ -139,6 +139,12 @@ struct TableSpec {
   /// The datapath reads it with `ident(field, table)`; a miss reads as
   /// identity 0, so no entry may map to 0.
   bool valued = false;
+  /// `value = ipv4` (with `valued`): the value is an IPv4 address -- a
+  /// tunnel endpoint, the node map of an endpoints zone's `tunnel`
+  /// (docs/FWL_V04_SPEC.md § Encapsulation) -- held as the same host-
+  /// order u32 an identity is, written and printed dotted. 0.0.0.0 is
+  /// refused as identity 0 is: it is what a miss reads.
+  bool addr_value = false;
   /// The capacity the map was created with. A feed longer than this
   /// is refused, never truncated.
   uint32_t max_entries = 0;

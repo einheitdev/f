@@ -1,0 +1,19 @@
+name: "the stamp lives on an skb, and an XDP block has none"
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 256
+    source = "/var/lib/f/tables/ipcache.txt"
+    writable = true
+  }
+  zone wan = [eth0]
+  @xdp(wan)
+  drop if ident(pkt.src_ip, ipcache, tunnel) == 400
+
+test_packet:
+  builder: tcp()
+
+expected:
+  compiles: false
+  compile_error_pattern: "XDP program has no skb"

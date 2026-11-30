@@ -1,0 +1,36 @@
+name: "a packet the tunnel zone's own rules drop is never given a key"
+source_fw: |
+  table nodes {
+    kind = cidr4
+    value = ipv4
+    max = 256
+    source = "/var/lib/f/tables/nodes.txt"
+    writable = true
+  }
+
+  endpoints pods
+  endpoints overlay { tunnel = nodes }
+
+  @tc_egress(overlay)
+  drop if pkt.proto == udp
+  allow
+
+hook: tc_egress
+ingress_zone: overlay
+endpoints:
+  - ifname: vpod
+    addr: "10.244.0.10"
+    mac: "02:00:00:00:01:02"
+    host_mac: "02:00:00:00:01:01"
+    ident: 300
+    zone: pods
+table_data:
+  nodes: ["10.244.0.0/24=172.18.0.2", "172.18.0.2/32=172.18.0.2", "10.244.1.0/24=172.18.0.3", "172.18.0.3/32=172.18.0.3"]
+
+test_packet:
+  builder: udp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=5353, dst_port=53)
+
+expected:
+  bpf_action: drop
+  tunnel_stats: {}
+  encap: none

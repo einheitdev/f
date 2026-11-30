@@ -381,6 +381,11 @@ class Comparison:
   # field, so every walk that decides which headers a program parses,
   # and which guards it needs, sees the read it really makes.
   lookup: "TableRef | EndpointRef | None" = None
+  # `ident(pkt.src_ip, t, tunnel)` (§ Encapsulation): the identity a
+  # tunnel carried for this packet, when it arrived through one, and
+  # the table's otherwise. Only on `ident()` of `pkt.src_ip`, only in a
+  # tc block.
+  carried: bool = False
 
 
 @dataclass(frozen=True)
@@ -809,6 +814,15 @@ class EndpointsDecl:
   # back through this node (NodePort, `externalTrafficPolicy:
   # Cluster`). Its reply is translated back and sent on the same way.
   snat_remote: bool = False
+  # Encapsulation (`{ tunnel = <table> }`): the zone's endpoint is a
+  # collect_md tunnel device (VXLAN). Its @tc_egress program gives every
+  # packet the stack sends into the device a tunnel key -- the node that
+  # holds the destination, from that `cidr4`/`ipv4` table with `value =
+  # ipv4`, and the sender's identity as the VNI -- after its rules; its
+  # @tc_ingress program reads the key of every packet the device
+  # decapsulated, checks the inner source against the node it came
+  # from, and stamps the carried identity on the packet before its rules.
+  tunnel: "TableRef | None" = None
 
   @property
   def translates_addresses(self) -> bool:
@@ -874,10 +888,25 @@ TABLE_ADDRESS_KINDS: frozenset[str] = frozenset(
   {"cidr4", "cidr6", "ipv4", "ipv6"}
 )
 
-# The value types a table may carry (`value = ...`). One, deliberately:
-# a u32 identity, read with `ident(...)`. A table with no `value` is a
-# set and answers only `in`.
-TABLE_VALUE_TYPES: tuple[str, ...] = ("ident",)
+# The value types a table may carry (`value = ...`): a u32 identity,
+# read with `ident(...)`, and an IPv4 address -- a tunnel endpoint, read
+# by an endpoints zone's `tunnel` (the node map: podCIDR -> the node
+# that holds it). Both are four bytes, a host-order u32 in the map. A
+# table with no `value` is a set and answers only `in`.
+TABLE_VALUE_TYPES: tuple[str, ...] = ("ident", "ipv4")
+
+# The kinds that may carry an IPv4 value: the node map is keyed by the
+# IPv4 prefixes and addresses of the cluster.
+TABLE_ADDR_VALUE_KINDS: frozenset[str] = frozenset({"cidr4", "ipv4"})
+
+# Encapsulation (FWL_V04_SPEC.md § Encapsulation). The reserved
+# identities a tunnel treats specially: a node's own traffic is carried
+# as REMOTE_NODE (what the receiving node calls the sender), and HOST is
+# never accepted from a tunnel -- it is the receiving node's own. A
+# carried identity is the 24 bits of a VXLAN network identifier.
+IDENT_HOST: int = 1
+IDENT_REMOTE_NODE: int = 2
+TUNNEL_IDENT_MAX: int = 0xFFFFFF
 
 # What `ident(...)` reads when no entry covers the address: the reserved
 # identity 0, "world" -- an address the ipcache does not know. A miss is

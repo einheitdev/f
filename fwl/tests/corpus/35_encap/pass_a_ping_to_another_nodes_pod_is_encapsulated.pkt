@@ -1,0 +1,35 @@
+name: "a pod's ping to a pod on another node is encapsulated with the pod's identity"
+source_fw: |
+  table nodes {
+    kind = cidr4
+    value = ipv4
+    max = 256
+    source = "/var/lib/f/tables/nodes.txt"
+    writable = true
+  }
+
+  endpoints pods
+  endpoints overlay { tunnel = nodes }
+
+  @tc_egress(overlay)
+  allow
+
+hook: tc_egress
+ingress_zone: overlay
+endpoints:
+  - ifname: vpod
+    addr: "10.244.0.10"
+    mac: "02:00:00:00:01:02"
+    host_mac: "02:00:00:00:01:01"
+    ident: 300
+    zone: pods
+table_data:
+  nodes: ["10.244.0.0/24=172.18.0.2", "172.18.0.2/32=172.18.0.2", "10.244.1.0/24=172.18.0.3", "172.18.0.3/32=172.18.0.3"]
+
+test_packet:
+  builder: icmp(src_ip="10.244.0.10", dst_ip="10.244.1.20", type=8, code=0)
+
+expected:
+  bpf_action: allow
+  tunnel_stats: {encapsulated: 1}
+  encap: {remote: "172.18.0.3", ident: 300}

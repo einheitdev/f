@@ -138,7 +138,8 @@ def render_condition(node: ast.Condition) -> str:
     if isinstance(node.lookup, ast.TableRef):
       # The name as written, alias and all, so the rendered rule reads
       # like the source line it came from.
-      lhs = f"ident({lhs}, {node.lookup.name})"
+      lhs = (f"ident({lhs}, {node.lookup.name}, tunnel)" if node.carried
+             else f"ident({lhs}, {node.lookup.name})")
     return f"{lhs} {node.op} {render_operand(node.operand)}"
   if isinstance(node, ast.BoolField):
     return node.field.name

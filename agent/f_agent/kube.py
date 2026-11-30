@@ -108,6 +108,18 @@ class Client:
     finally:
       conn.close()
 
+  def send(self, method, path, body):
+    """POST / PUT a JSON document; the answer. ApiError on non-2xx (409:
+    somebody else changed it first)."""
+    conn, resp = self._request(method, path, body=body)
+    try:
+      raw = resp.read().decode()
+      if resp.status // 100 != 2:
+        raise ApiError(resp.status, raw)
+      return json.loads(raw) if raw else {}
+    finally:
+      conn.close()
+
   def watch(self, path, params, read_timeout):
     """Yield watch events, one JSON object per line, until the stream ends.
 

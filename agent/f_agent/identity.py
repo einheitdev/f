@@ -1,4 +1,4 @@
-"""Numeric identities, allocated per node.
+"""Numeric identities: cluster-wide for pods, per node for ipBlocks.
 
 An identity is the u32 the datapath reads with `ident()` and
 `pkt.endpoint` (docs/FWL_V04_SPEC.md, "Reading an identity"). The agent
@@ -6,26 +6,43 @@ gives one to every distinct IdentityKey (model.py) among the cluster's
 pods and one to every distinct ipBlock prefix, and the selector tables
 are sets of them.
 
-**Per node, in v0.** Each node's agent watches every pod in the cluster
-and numbers the label sets itself. That is correct as long as an
-identity never leaves the node: the datapath reads a packet's identity
-from the receiving node's own ipcache, by address, so node A's "300" and
-node B's "300" never meet. They would meet once an identity travels in
-the packet -- an encapsulation header carrying the sender's identity,
-as Cilium's VXLAN does -- and that needs a cluster-wide allocation (a
-CRD or a lease per identity). That is future work, with encapsulation
-(RELEASE_GAP_MAP IV rank C).
+**A pod's identity is the cluster's** (`ClusterAllocator`). With
+encapsulation the sender's identity travels in the packet (the VXLAN
+network identifier, docs/FWL_V04_SPEC.md § Encapsulation) and the
+receiving node judges its policy on that number, so "300" must mean the
+same label set on every node. The numbering lives in one ConfigMap,
+`kube-system/f-identities`: a key per label set (a digest of its
+canonical form) holding its number, and `next`. Any agent that meets a
+label set with no number writes the next one by compare-and-swap on the
+ConfigMap's resourceVersion; a conflict is re-read, and a label set
+another node numbered first is adopted. Two nodes therefore never give
+one label set two numbers, and never give two label sets one. Numbers
+run from 256 to 2^24-1 (a VNI), are not reused until they wrap, and a
+label set no pod in the cluster has had for `GC_GRACE_S` is forgotten
+by one agent, the node whose name sorts first (`collect`).
 
-Numbers survive an agent restart: the allocation is written to a file
-under the agent's state directory, so a restart that re-lists the same
-cluster rewrites no table entry. A number is never reused while the
-file lives; an identity nobody holds any more is forgotten when it is
-released, and the next new label set takes a fresh number.
+Why not a hash of the labels: 2^24 numbers and a few thousand label sets
+collide (the birthday bound passes 1% at about 580), and resolving a
+collision needs an arbiter, which is an allocation. Why not a CRD per
+identity (Cilium's CiliumIdentity): a CRD to install and upgrade and a
+watch per object for what is, at this size, one small map; the
+ConfigMap's 1 MiB holds some 25,000 label sets, and the CRD remains the
+path past that.
+
+**An ipBlock prefix's identity is the node's** (`Allocator`, space
+"cidr"): it is read from the node's own cidrcache, by address, and
+never travels. The per-node numbering is kept in a file under the
+agent's state directory, so a restart rewrites no table entry.
 """
 
+import hashlib
 import json
+import logging
 import os
 import tempfile
+import time
+
+LOG = logging.getLogger("f-agent.identity")
 
 WORLD = 0
 HOST = 1
@@ -37,6 +54,10 @@ RESERVED = {WORLD: "world", HOST: "host", REMOTE_NODE: "remote-node",
 
 FIRST_POD = 256
 FIRST_CIDR = 0x01000000
+# The last pod identity: a VXLAN network identifier is 24 bits.
+LAST_POD = 0xFFFFFF
+# How long a label set no pod has keeps its number.
+GC_GRACE_S = 600.0
 
 class Allocator:
   """Identities by key, in two ranges: pods and CIDRs."""
@@ -93,3 +114,166 @@ class Allocator:
 
   def __len__(self):
     return len(self._ids)
+
+class AllocationError(Exception):
+  """The cluster's numbering could not be written."""
+
+def digest(key):
+  """The ConfigMap key of an IdentityKey: a digest of its canonical form
+  (a ConfigMap key is [-._a-zA-Z0-9], and a label set is not)."""
+  text = json.dumps(key.to_json(), sort_keys=True)
+  return "i" + hashlib.sha256(text.encode()).hexdigest()[:40]
+
+class ConfigMapStore:
+  """`kube-system/f-identities` through the API, compare-and-swap."""
+
+  def __init__(self, client, namespace, name="f-identities"):
+    self.client = client
+    self.namespace = namespace
+    self.name = name
+
+  @property
+  def _path(self):
+    return f"/api/v1/namespaces/{self.namespace}/configmaps/{self.name}"
+
+  def read(self):
+    """(data, resourceVersion); ({}, None) when it does not exist."""
+    from f_agent import kube
+    try:
+      doc = self.client.get(self._path)
+    except kube.ApiError as exc:
+      if exc.status == 404:
+        return {}, None
+      raise
+    return dict(doc.get("data") or {}), doc["metadata"]["resourceVersion"]
+
+  def write(self, data, rv):
+    """Replace the data if the ConfigMap is still at `rv` (None: create
+    it); False when somebody else wrote first."""
+    from f_agent import kube
+    body = {"apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": self.name, "namespace": self.namespace,
+                         "labels": {"app.kubernetes.io/name": "f"}},
+            "data": data}
+    try:
+      if rv is None:
+        self.client.send("POST", f"/api/v1/namespaces/{self.namespace}"
+                         "/configmaps", body)
+      else:
+        body["metadata"]["resourceVersion"] = rv
+        self.client.send("PUT", self._path, body)
+    except kube.ApiError as exc:
+      if exc.status == 409:
+        return False
+      raise
+    return True
+
+class ClusterAllocator:
+  """Pod identities from the cluster's ConfigMap; ipBlocks from `local`.
+
+  The same interface as Allocator (`get`, `retain`, `save`), plus
+  `refresh` (re-read the map), `prepare` (number every key in one
+  write) and `collect` (forget label sets nobody has).
+  """
+
+  def __init__(self, store, local=None, clock=time.monotonic):
+    self.store = store
+    self.local = local if local is not None else Allocator()
+    self.clock = clock
+    self._data = {}
+    self._rv = None
+    self._live = set()
+    self._unused_since = {}
+    self.writes = 0
+
+  def refresh(self):
+    """Re-read the cluster's numbering."""
+    self._data, self._rv = self.store.read()
+
+  def number(self, key):
+    """The cluster's number for IdentityKey `key`, or None."""
+    v = self._data.get(digest(key))
+    return int(v) if v is not None else None
+
+  def _next(self, data):
+    used = {int(v) for k, v in data.items() if k != "next"}
+    n = int(data.get("next", FIRST_POD))
+    for _ in range(LAST_POD - FIRST_POD + 2):
+      if n > LAST_POD:
+        n = FIRST_POD
+      if n not in used:
+        return n
+      n += 1
+    raise AllocationError("every pod identity (256..2^24-1) is in use")
+
+  def prepare(self, keys, attempts=16):
+    """Give every key in `keys` a number, in as few writes as conflicts
+    allow. Raises AllocationError when it cannot."""
+    for _ in range(attempts):
+      want = sorted({digest(k) for k in keys} - set(self._data))
+      if not want:
+        return
+      data = dict(self._data)
+      for d in want:
+        n = self._next(data)
+        data[d] = str(n)
+        data["next"] = str(n + 1)
+      if self.store.write(data, self._rv):
+        self.writes += 1
+        LOG.info("identities: numbered %d new label set(s)", len(want))
+        self.refresh()
+        continue
+      self.refresh()
+    raise AllocationError("the identity ConfigMap kept changing under us")
+
+  def get(self, space, key):
+    """The identity of `key` in `space` ("pod" or "cidr")."""
+    if space != "pod":
+      return self.local.get(space, key)
+    n = self.number(key)
+    if n is None:
+      self.prepare([key])
+      n = self.number(key)
+    return n
+
+  def retain(self, live):
+    """Forget the per-node ipBlock identities not in `live`, and note
+    which label sets the cluster still has (for `collect`)."""
+    self.local.retain([(s, k) for s, k in live if s != "pod"])
+    self._live = {digest(k) for s, k in live if s == "pod"}
+
+  def collect(self, attempts=4):
+    """Forget the label sets no pod has had for GC_GRACE_S. Run by one
+    node only (the caller decides which); numbers are not reused until
+    the counter wraps, so a node that has not yet seen the removal
+    meets no other label set under the old number."""
+    now = self.clock()
+    gone = set()
+    for d in self._data:
+      if d == "next" or d in self._live:
+        self._unused_since.pop(d, None)
+        continue
+      since = self._unused_since.setdefault(d, now)
+      if now - since >= GC_GRACE_S:
+        gone.add(d)
+    if not gone:
+      return 0
+    for _ in range(attempts):
+      data = {k: v for k, v in self._data.items() if k not in gone}
+      if self.store.write(data, self._rv):
+        self.writes += 1
+        for d in gone:
+          self._unused_since.pop(d, None)
+        LOG.info("identities: forgot %d label set(s) no pod has", len(gone))
+        self.refresh()
+        return len(gone)
+      self.refresh()
+      gone &= set(self._data) - self._live
+    return 0
+
+  def save(self):
+    """Write the per-node half."""
+    self.local.save()
+
+  def __len__(self):
+    return len([k for k in self._data if k != "next"]) + len(self.local)
