@@ -244,6 +244,61 @@ def _service_named(c_source: str, deltas: dict[int, int]) -> dict:
   return {names.get(k, str(k)): v for k, v in deltas.items()}
 
 
+def _masq_zone(program: ast.Program) -> ast.EndpointsDecl | None:
+  """The zone of a one-block program, when it translates sources."""
+  return analyzer.nat_zone(program, program.programs[0])
+
+
+def _masq_named(c_source: str, deltas: dict[int, int]) -> dict:
+  """Masquerade slot deltas by the names the emitted #defines give them."""
+  names = emitter.masq_stat_names(c_source)
+  return {names.get(k, str(k)): v for k, v in deltas.items()}
+
+
+_PROTO_NAME = {n: p for p, n in pkt._CONNTRACK_PROTO_NUM.items()}
+
+
+def _nat_from_bytes(dump: dict[bytes, bytes]) -> dict:
+  """`fwl_nat` as the BPF oracle dumped it, in NatState's tuple form."""
+  kinds = {n: k for k, n in _NAT_TYPE_NUM.items()}
+  out = {}
+  for key, value in dump.items():
+    src, dst = struct.unpack_from(">II", key, 0)
+    sport, dport, proto = struct.unpack_from("<HHB", key, 8)
+    new = struct.unpack_from(">I", value, 8)[0]
+    new_port, kind = struct.unpack_from("<HB", value, 12)
+    out[(_PROTO_NAME.get(proto, str(proto)), src, dst, sport, dport)] = (
+      kinds.get(kind, str(kind)), new, new_port)
+  return out
+
+
+def _describe_nat(mappings: dict) -> str:
+  """Reply mappings, sorted, as `proto src:sp > dst:dp -> kind new:np`."""
+  def ip(v):
+    return str(ipaddress.IPv4Address(v))
+  return "[" + ", ".join(
+    f"{k[0]} {ip(k[1])}:{k[3]} > {ip(k[2])}:{k[4]} -> "
+    f"{v[0]} {ip(v[1])}:{v[2]}"
+    for k, v in sorted(mappings.items())) + "]"
+
+
+def _check_masq(expected: dict, stats: dict | None, mappings: dict | None,
+                oracle: str) -> str | None:
+  """Compare `masq_stats` and `nat_mappings`, each a complete set."""
+  want = expected.get("masq_stats")
+  if want is not None and stats is not None and dict(stats) != dict(want):
+    return (f"masq_stats: expected {dict(want)}, got {dict(stats)} "
+            f"({oracle})")
+  if "nat_mappings" in expected and mappings is not None:
+    _, seeded = pkt._parse_nat_state(
+      {"mappings": expected["nat_mappings"]})
+    wmap = {m[:5]: (m[7], m[5], m[6]) for m in seeded}
+    if wmap != dict(mappings):
+      return (f"nat_mappings: expected {_describe_nat(wmap)}, got "
+              f"{_describe_nat(dict(mappings))} ({oracle})")
+  return None
+
+
 def _interpreter_deliver(program, endpoints, result, fields):
   """Deliver a frame the policy redirected into an endpoints zone, or None.
 
@@ -396,15 +451,20 @@ def _interpreter_oracle(
 
   program = _zone_program(program, case.ingress_zone, case.hook)
   svc_state = _service_state(case)
+  masq = _masq_zone(program)
+  nat_state = _build_nat_state(case)
+  if masq is not None and nat_state is None:
+    nat_state = interpreter.NatState()
   result = interpreter.evaluate_full(
     program, case.packet.fields, _private_rl_state(case, program),
     geoip_data=(case.geoip_data or None),
     conntrack=interpreter.ConntrackTable(case.conntrack_seed),
-    nat=_build_nat_state(case),
+    nat=nat_state,
     table_data=(case.table_data or None),
     endpoint_ident=case.endpoint_ident,
     endpoint_addrs=case.endpoint_addrs,
     services=svc_state,
+    endpoints=_case_endpoints(program, case),
   )
   action, output_packet = result.action, result.output_packet
   svc_diff = _check_services(
@@ -412,6 +472,11 @@ def _interpreter_oracle(
     "interpreter")
   if svc_diff:
     return OracleResult("interpreter", "fail", svc_diff)
+  masq_diff = _check_masq(
+    case.expected, result.masq_stats,
+    nat_state._reply if masq is not None else None, "interpreter")
+  if masq_diff:
+    return OracleResult("interpreter", "fail", masq_diff)
   spoof_diff = _check_spoof(
     case.expected,
     {result.guard_drop: 1} if result.guard_drop else {}, "interpreter")
@@ -602,8 +667,14 @@ def _bpf_oracle(
   )
 
   endpoints = _case_endpoints(program, case) if case.endpoints else ()
+  # A translating zone's endpoints are the addresses its program asks
+  # about, not pods to deliver to: the plain test run, with them in the
+  # address maps.
+  masq = _masq_zone(program)
+  if masq is not None:
+    map_init.update(_endpoint_addr_map_init(c_source, endpoints))
   try:
-    if endpoints:
+    if endpoints and masq is None:
       # The program runs on a pod's veth among the case's endpoints, and
       # the delivery is which pod the kernel handed the frame to
       # (`endpoint_oracle`). It writes the endpoint maps itself, with
@@ -675,7 +746,7 @@ def _bpf_oracle(
     diff = _check_forwarding(case, result.egress, result.route_stats, "bpf")
     if diff:
       return OracleResult("bpf", "fail", diff)
-  if endpoints:
+  if endpoints and masq is None:
     diff = _check_delivery(case.expected, result.delivered,
                            result.endpoint_stats, "bpf")
     if diff:
@@ -686,12 +757,18 @@ def _bpf_oracle(
     "bpf")
   if spoof_diff:
     return OracleResult("bpf", "fail", spoof_diff)
-  if not endpoints and case.topology is None:
+  if (not endpoints or masq is not None) and case.topology is None:
     svc_diff = _check_services(
       case.expected, _service_named(c_source, result.service_deltas),
       _service_bpf_flows(result.service_flows), "bpf")
     if svc_diff:
       return OracleResult("bpf", "fail", svc_diff)
+  if masq is not None:
+    masq_diff = _check_masq(
+      case.expected, _masq_named(c_source, result.masq_deltas),
+      _nat_from_bytes(result.nat_maps.get("fwl_nat", {})), "bpf")
+    if masq_diff:
+      return OracleResult("bpf", "fail", masq_diff)
 
   want_op = case.expected.get("output_packet")
   if want_op is not None:
@@ -915,6 +992,7 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
       geoip_data=(case.geoip_data or None), conntrack=ct, nat=nat,
       table_data=(tables or None), endpoint_ident=endpoint_ident,
       endpoint_addrs=case.endpoint_addrs, services=svc_state,
+      endpoints=endpoints,
     )
     svc_diff = _check_services(
       step.expected, res.service_stats, (svc_state.fwd, svc_state.rev),
@@ -922,6 +1000,13 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
     if svc_diff:
       return OracleResult(
         "interpreter", "fail", f"step {i} ({step.name}): {svc_diff}")
+    masq_diff = _check_masq(
+      step.expected, res.masq_stats,
+      nat._reply if _masq_zone(program) is not None else None,
+      "interpreter")
+    if masq_diff:
+      return OracleResult(
+        "interpreter", "fail", f"step {i} ({step.name}): {masq_diff}")
     dlv = _interpreter_deliver(program, endpoints, res, step.packet.fields)
     action = dlv.action if dlv is not None else res.action
     if action != want:
@@ -1085,13 +1170,20 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
         "bpf")
       if diff:
         return OracleResult("bpf", "fail", f"step {i} ({step.name}): {diff}")
-    if not endpoints:
+    if not endpoints or _masq_zone(program) is not None:
       svc_diff = _check_services(
         step.expected, _service_named(c_source, res.service_deltas),
         _service_bpf_flows(res.service_flows), "bpf")
       if svc_diff:
         return OracleResult(
           "bpf", "fail", f"step {i} ({step.name}): {svc_diff}")
+    if _masq_zone(program) is not None:
+      masq_diff = _check_masq(
+        step.expected, _masq_named(c_source, res.masq_deltas),
+        _nat_from_bytes(res.nat_maps.get("fwl_nat", {})), "bpf")
+      if masq_diff:
+        return OracleResult(
+          "bpf", "fail", f"step {i} ({step.name}): {masq_diff}")
     want_op = step.expected.get("output_packet")
     if want_op is not None:
       op_diff = _check_output_packet(

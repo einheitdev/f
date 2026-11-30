@@ -1,0 +1,50 @@
+name: "the masquerade runs after the rules: a packet they drop installs nothing"
+source_fw: |
+  table cluster {
+    kind = cidr4
+    max = 256
+    source = "/var/lib/f/tables/cluster.txt"
+    writable = true
+  }
+
+  endpoints pods
+  endpoints uplink { source_check = off masquerade = cluster }
+
+  @tc_egress(uplink)
+  drop if pkt.proto == tcp and pkt.dst_port == 25
+  allow
+
+hook: tc_egress
+ingress_zone: uplink
+endpoints:
+  - ifname: vpod
+    addr: "10.244.0.10"
+    mac: "02:00:00:00:01:02"
+    host_mac: "02:00:00:00:01:01"
+    ident: 256
+    zone: pods
+  - ifname: vpod2
+    addr: "10.244.0.11"
+    mac: "02:00:00:00:02:02"
+    host_mac: "02:00:00:00:02:01"
+    ident: 257
+    zone: pods
+  - ifname: eth0
+    addr: "172.18.0.3"
+    mac: "02:42:ac:12:00:03"
+    host_mac: "02:42:ac:12:00:fe"
+    ident: 1
+    zone: uplink
+table_data:
+  cluster: ["10.244.0.0/16", "10.96.0.0/12", "172.18.0.2/32", "172.18.0.3/32", "172.18.0.4/32"]
+state:
+  nat:
+    masq_ip: "172.18.0.3"
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="1.1.1.1", src_port=40000, dst_port=25, syn=true)
+
+expected:
+  bpf_action: drop
+  masq_stats: {}
+  nat_mappings: []

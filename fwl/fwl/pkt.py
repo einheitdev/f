@@ -1126,6 +1126,10 @@ _EXPECTED_KEYS = frozenset({
   # set), and the flow maps after it (`{fwd: [...], rev: [...]}`, the
   # complete contents of both).
   "service_stats", "service_flows",
+  # Masquerade: the `fwl_masq_stats` slots the packet moved (the
+  # complete set), and `fwl_nat` after it (the complete contents, each
+  # entry in `state.nat.mappings` form).
+  "masq_stats", "nat_mappings",
 })
 # v0.4 adds `conntrack`; Phase 5 adds `nat` (masquerade IP + pre-seeded
 # reply mappings) alongside the v0.1 `rate_limit` bucket state.
@@ -1478,6 +1482,7 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
         f"sequence[{i}].expected.delivered_to requires an endpoints "
         f"block")
     _check_service_expectations(raw["expected"], f"sequence[{i}].expected")
+    _check_masq_expectations(raw["expected"], f"sequence[{i}].expected")
     _reject_unknown_keys(
       raw["expected"], _EXPECTED_KEYS, f"sequence[{i}].expected"
     )
@@ -1555,6 +1560,28 @@ def _check_service_expectations(expected: dict, where: str) -> None:
     raise ValueError(f"{where}.service_stats must be a mapping")
 
 
+def _check_masq_expectations(expected: dict, where: str) -> None:
+  """Refuse a malformed `nat_mappings` / `masq_stats` assertion."""
+  if "nat_mappings" in expected:
+    if not isinstance(expected["nat_mappings"], list):
+      raise ValueError(f"{where}.nat_mappings must be a list")
+    _parse_nat_state({"mappings": expected["nat_mappings"]})
+  stats = expected.get("masq_stats")
+  if stats is not None and not isinstance(stats, dict):
+    raise ValueError(f"{where}.masq_stats must be a mapping")
+
+
+# An endpoints zone that translates sources: its case's `endpoints:` are
+# the addresses the program asks about, and the plain test run reads
+# every map, the Services maps included.
+_TRANSLATES_RE = re.compile(r"\b(masquerade\s*=|snat_remote\s*=\s*on)")
+
+
+def _translates(doc: dict) -> bool:
+  """Whether a case's policy has a zone that translates sources."""
+  return bool(_TRANSLATES_RE.search(str(doc.get("source_fw", ""))))
+
+
 def _parse_source(doc: dict, endpoints: tuple) -> tuple[tuple, str | None]:
   """(`endpoint_addrs`, `sender`) of a case, validated."""
   raw = doc.get("endpoint_addrs")
@@ -1608,9 +1635,12 @@ def _parse_endpoints(doc: dict) -> tuple:
   """The case's `endpoints:` block, or () when it has none."""
   if doc.get("endpoints") is None:
     return ()
-  if _parse_hook(doc) != "tc_ingress":
+  if _parse_hook(doc) != "tc_ingress" and not (
+      _parse_hook(doc) == "tc_egress" and _translates(doc)):
     # Only a @tc_ingress block delivers; anywhere else the block would
-    # be read by nothing and a delivery assertion checked against none.
+    # be read by nothing and a delivery assertion checked against none
+    # -- except a masquerade, which asks the address maps whose packet
+    # it is.
     raise ValueError("an endpoints block needs `hook: tc_ingress`")
   return ep_addrs.parse(doc["endpoints"])
 
@@ -1689,7 +1719,8 @@ def load(path: Path) -> PktCase:
     raise ValueError("expected.spoof_stats needs `hook: tc_ingress`, the "
                      "hook the source check runs at")
   _check_service_expectations(doc["expected"], "expected")
-  if doc.get("endpoints") is not None and (
+  _check_masq_expectations(doc["expected"], "expected")
+  if doc.get("endpoints") is not None and not _translates(doc) and (
       "service_flows" in doc["expected"]
       or "service_stats" in doc["expected"]):
     raise ValueError("the endpoint oracle does not read the Services "

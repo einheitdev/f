@@ -1,0 +1,25 @@
+name: "snat_remote is on or off"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  endpoints uplink { services = services snat_remote = yes }
+  @tc_ingress(uplink)
+  allow
+
+test_packet:
+  builder: tcp()
+
+expected:
+  compiles: false
+  compile_error_pattern: "on or off"

@@ -591,6 +591,18 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     ),
   ),
   _MapKind(
+    r"fwl_masq_stats", MapScope.SHARED,
+    "Masquerade and SNAT to a remote backend: per-CPU counts of "
+    "packets masqueraded, Service flows sent on to another node, their "
+    "replies sent back, sends with no route, and translations with no "
+    "zone address. A property of the node's uplink, read as one figure",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "a tally of what the running programs did; the mappings are in "
+      "fwl_nat, which is FLOW and is kept"
+    ),
+  ),
+  _MapKind(
     r"fwl_scratch", MapScope.PRIVATE,
     "per-packet per-CPU parse metadata for THIS object's tail-call "
     "chain; never pinned, or two split zones would cross-wire their "
@@ -1112,7 +1124,7 @@ def object_stem(zp: ast.ZoneProgram) -> str:
 # would reject the program at load with a message about a helper id;
 # the compile is refused here instead, naming the construct.
 _XDP_ONLY_TOKENS = ("xdp_md", "XDP_", "bpf_redirect_map", "bpf_xdp_",
-                    "bpf_fib_lookup")
+                    "fwl_route_l2")
 
 _COMMENT_RE = re.compile(r"//[^\n]*")
 
@@ -1840,7 +1852,7 @@ _SVC_XLATE_TEMPLATE = """\
 // policy reads it. FWL_CONTINUE to go on to the rules (translated or
 // not); a verdict otherwise.
 static __always_inline int fwl_svc_xlate(struct __sk_buff *ctx) {{
-  struct fwl_svc_flow f = {{}};
+{remote_reset}  struct fwl_svc_flow f = {{}};
   __u8 proto = fwl_svc_parse(ctx, &f);
   if (!proto) return FWL_CONTINUE;
 
@@ -1932,7 +1944,7 @@ static __always_inline int fwl_svc_xlate(struct __sk_buff *ctx) {{
     }}
     return fwl_svc_hairpin(ctx);
   }}
-  return FWL_CONTINUE;
+{remote_mark}  return FWL_CONTINUE;
 }}
 """
 
@@ -1998,6 +2010,8 @@ def _emit_services(
     "fwd_map": SVC_FWD_MAP,
     "rev_map": SVC_REV_MAP,
     "stats_map": SVC_STATS_MAP,
+    "remote_reset": SVC_CB_RESET if e.snat_remote else "",
+    "remote_mark": SVC_REMOTE_MARK if e.snat_remote else "",
   }
   decl = _maybe_pin(_SVC_DECL_TEMPLATE.format(**fmt), pinned)
   helpers = _SVC_HELPERS_TEMPLATE.format(**fmt)
@@ -2012,6 +2026,507 @@ def _route_through_svc_out(text: str) -> str:
   """Every pass of a @tc_egress body, through the reverse translation."""
   text = text.replace("return XDP_PASS;", "return fwl_svc_out(ctx);")
   return text.replace("return _r;", "return fwl_svc_out_r(ctx, _r);")
+
+
+# --- Masquerade and SNAT to a remote backend (tc) ---------------------
+#
+# An endpoints zone on the node's uplink translates sources, in two
+# cases, with the one reply-mapping table the XDP NAT keeps (`fwl_nat`,
+# its key, its value, its collector in `fd`):
+#
+#   * `masquerade = <table>`: at the zone's @tc_egress, after the rules
+#     and after the Services reverse, a packet whose source is a local
+#     endpoint of ANOTHER zone (a pod: `fwl_ep_addr4`) and whose
+#     destination is outside the table (the cluster's own ranges) leaves
+#     with the zone's address as its source. NetworkPolicy has long
+#     since judged it, at the pod's own veth, on the pod's address.
+#   * `snat_remote = on`: at the zone's @tc_ingress, a Service flow
+#     translated to a backend that is not on this node (no
+#     `fwl_ep_addr4` entry) is given the zone's address as its source
+#     after the rules passed it, and sent on by a FIB lookup -- the
+#     node's stack would drop a packet arriving with its own address as
+#     the source. That is NodePort with `externalTrafficPolicy:
+#     Cluster`.
+#
+# Both replies arrive at the zone's @tc_ingress addressed to the node,
+# and are translated back before anything else reads them. A reply
+# whose destination is then not a local endpoint is a remote backend's,
+# and is sent back out by the same FIB lookup, where the zone's
+# @tc_egress gives it its frontend; a masqueraded pod's reply goes on
+# to the stack, which routes it to the pod.
+#
+# The zone's address is slot 0 of its `fwl_nat_cfg_<zone>`, which `fd`
+# writes from the IPv4 address recorded for the endpoint attached to
+# the zone (`endpoint attach <uplink> ... ip <node address>`).
+#
+# Ports. The translated port is never the original: it is always taken
+# from FWL_MASQ_PORT_BASE + 0..FWL_MASQ_PORT_MASK, a range above the
+# kernel's default ephemeral range (32768-60999), so a masqueraded flow
+# cannot take a tuple the node's own sockets are using -- the replies of
+# both arrive addressed to the node. The probe is the XDP NAT's, with
+# its hash, so a later packet of a flow lands on the port it was given.
+# ICMP has no port: an echo request is translated by address only, its
+# mapping keyed on ports 0, and a second pod pinging the same address
+# at once is refused (dropped, counted) rather than given the first
+# one's replies.
+#
+# Rewrites use the skb helpers, as the Services translation does: on a
+# veth a packet is usually CHECKSUM_PARTIAL, whose L4 checksum field
+# holds only the pseudo-header sum, which XDP's incremental update
+# would corrupt.
+MASQ_STATS_MAP = "fwl_masq_stats"
+
+_MASQ_DECL = """\
+#define FWL_MASQ_PORT_BASE 61440u
+#define FWL_MASQ_PORT_MASK 0x0fffu
+
+#define FWL_MASQ_STAT_MASQUERADED     0
+#define FWL_MASQ_STAT_FORWARDED       1
+#define FWL_MASQ_STAT_REPLY_FORWARDED 2
+#define FWL_MASQ_STAT_NO_ROUTE        3
+#define FWL_MASQ_STAT_NO_ADDRESS      4
+#define FWL_MASQ_STAT_SLOTS           5
+
+// Set in ctx->cb[0] by the Services translation when it chose a backend
+// that is not on this node; read when the rules pass the packet.
+#define FWL_SVC_CB_REMOTE 0x52454d31u
+
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, FWL_MASQ_STAT_SLOTS);
+  __type(key, __u32);
+  __type(value, __u64);
+} fwl_masq_stats SEC(".maps");
+"""
+
+_MASQ_HELPERS_TEMPLATE = """\
+static __always_inline void fwl_masq_stat(__u32 slot) {{
+  __u64 *c = bpf_map_lookup_elem(&fwl_masq_stats, &slot);
+  if (c) __sync_fetch_and_add(c, 1);
+}}
+
+static __always_inline void fwl_nat_stat(__u32 slot) {{
+  __u64 *c = bpf_map_lookup_elem(&fwl_nat_stats, &slot);
+  if (c) __sync_fetch_and_add(c, 1);
+}}
+
+// The XDP NAT's port spread (`fwl_nat_hash`), the same arithmetic, so
+// the interpreter recomputes one sequence for both.
+static __always_inline __u32 fwl_nat_hash(
+    __be32 a, __be32 b, __u16 p, __u16 q) {{
+  __u32 h = 2166136261u;
+  h = (h ^ bpf_ntohl(a)) * 16777619u;
+  h = (h ^ bpf_ntohl(b)) * 16777619u;
+  h = (h ^ (__u32)p) * 16777619u;
+  h = (h ^ (__u32)q) * 16777619u;
+  h ^= h >> 15;
+  return h;
+}}
+
+struct fwl_masq_pkt {{
+  __be32 saddr;
+  __be32 daddr;
+  __be16 sport;
+  __be16 dport;
+  __u8 proto;
+  __u8 icmp_type;
+}};
+
+// Untagged IPv4 with no options and not a fragment: TCP and UDP with
+// their ports, ICMP with its type. Anything else is not translated.
+// Returns the protocol, or 0.
+static __always_inline __u8 fwl_masq_parse(struct __sk_buff *ctx,
+                                           struct fwl_masq_pkt *p) {{
+  void *data = (void *)(long)ctx->data;
+  void *data_end = (void *)(long)ctx->data_end;
+  struct ethhdr *eth = data;
+  if ((void *)(eth + 1) > data_end) return 0;
+  if (eth->h_proto != bpf_htons(ETH_P_IP)) return 0;
+  struct iphdr *ip = (void *)(eth + 1);
+  if ((void *)(ip + 1) > data_end) return 0;
+  if (ip->ihl != 5) return 0;
+  if (ip->frag_off & bpf_htons(0x3FFF)) return 0;
+  __u8 *l4 = (void *)(ip + 1);
+  if ((void *)(l4 + 4) > data_end) return 0;
+  if (ip->protocol == IPPROTO_TCP || ip->protocol == IPPROTO_UDP) {{
+    __be16 *ports = (void *)l4;
+    p->sport = ports[0];
+    p->dport = ports[1];
+  }} else if (ip->protocol == IPPROTO_ICMP) {{
+    p->icmp_type = l4[0];
+  }} else {{
+    return 0;
+  }}
+  p->saddr = ip->saddr;
+  p->daddr = ip->daddr;
+  p->proto = ip->protocol;
+  return ip->protocol;
+}}
+
+#define FWL_MASQ_IP_OFF  14
+#define FWL_MASQ_IP_CSUM (FWL_MASQ_IP_OFF + 10)
+#define FWL_MASQ_TTL     (FWL_MASQ_IP_OFF + 8)
+#define FWL_MASQ_SADDR   (FWL_MASQ_IP_OFF + 12)
+#define FWL_MASQ_DADDR   (FWL_MASQ_IP_OFF + 16)
+#define FWL_MASQ_SPORT   (FWL_MASQ_IP_OFF + 20)
+#define FWL_MASQ_DPORT   (FWL_MASQ_IP_OFF + 22)
+
+// Rewrite one address and, for TCP and UDP, its port, fixing the IPv4
+// header checksum and the L4 checksum (pseudo-header for the address,
+// plain for the port; ICMP's covers neither). A UDP checksum of 0 means
+// "none" and stays 0. Invalidates every packet pointer. 0, or -1.
+static __always_inline int fwl_masq_rewrite(
+    struct __sk_buff *ctx, __u8 proto, __u32 addr_off, __be32 from_a,
+    __be32 to_a, __u32 port_off, __be16 from_p, __be16 to_p) {{
+  int ports = proto == IPPROTO_TCP || proto == IPPROTO_UDP;
+  __u32 csum_off = FWL_MASQ_IP_OFF + 20 + (proto == IPPROTO_TCP ? 16 : 6);
+  __u64 mangled = proto == IPPROTO_UDP ? BPF_F_MARK_MANGLED_0 : 0;
+  if (from_a != to_a) {{
+    if (ports && bpf_l4_csum_replace(ctx, csum_off, from_a, to_a,
+                                     mangled | BPF_F_PSEUDO_HDR |
+                                     sizeof(to_a)))
+      return -1;
+    if (bpf_l3_csum_replace(ctx, FWL_MASQ_IP_CSUM, from_a, to_a,
+                            sizeof(to_a)))
+      return -1;
+    if (bpf_skb_store_bytes(ctx, addr_off, &to_a, sizeof(to_a), 0))
+      return -1;
+  }}
+  if (ports && from_p != to_p) {{
+    if (bpf_l4_csum_replace(ctx, csum_off, from_p, to_p,
+                            mangled | sizeof(to_p)))
+      return -1;
+    if (bpf_skb_store_bytes(ctx, port_off, &to_p, sizeof(to_p), 0))
+      return -1;
+  }}
+  return 0;
+}}
+
+// Claim a reply mapping. With ports, on a port from the masquerade
+// range, probing as the XDP NAT does when it moves one; `rk->dst_port`
+// holds the original source port on entry and the claimed one after.
+// Without (ICMP), on its ports-0 key or not at all. 0 and the port in
+// `*got`, or -1 with nothing installed.
+static __always_inline int fwl_masq_claim(
+    struct fwl_nat_key *rk, struct fwl_nat_value *rv, int has_ports,
+    __u16 *got) {{
+  __u16 want = rk->dst_port;
+  if (!has_ports) {{
+    long rc = bpf_map_update_elem(&fwl_nat, rk, rv, BPF_NOEXIST);
+    if (rc == 0) {{
+      *got = 0;
+      fwl_nat_stat(FWL_NAT_STAT_INSTALLED);
+      return 0;
+    }}
+    if (rc == -7) {{
+      fwl_nat_stat(FWL_NAT_STAT_TABLE_FULL);
+      fwl_nat_stat(FWL_NAT_STAT_REFUSED);
+      return -1;
+    }}
+    struct fwl_nat_value *ex = bpf_map_lookup_elem(&fwl_nat, rk);
+    if (ex && ex->new_addr == rv->new_addr &&
+        ex->new_port == rv->new_port && ex->nat_type == rv->nat_type) {{
+      ex->last_seen_ns = rv->last_seen_ns;
+      *got = 0;
+      return 0;
+    }}
+    fwl_nat_stat(FWL_NAT_STAT_REFUSED);
+    return -1;
+  }}
+  __u32 h = fwl_nat_hash(rv->new_addr, rk->src_addr, want, rk->src_port);
+  for (int i = 0; i < FWL_NAT_ALLOC_TRIES; i++) {{
+    __u16 cand = (__u16)(FWL_MASQ_PORT_BASE
+                         + ((h + (__u32)i * 2654435761u)
+                            & FWL_MASQ_PORT_MASK));
+    rk->dst_port = cand;
+    long rc = bpf_map_update_elem(&fwl_nat, rk, rv, BPF_NOEXIST);
+    if (rc == 0) {{
+      *got = cand;
+      fwl_nat_stat(FWL_NAT_STAT_INSTALLED);
+      return 0;
+    }}
+    if (rc == -7) {{
+      fwl_nat_stat(FWL_NAT_STAT_TABLE_FULL);
+      fwl_nat_stat(FWL_NAT_STAT_REFUSED);
+      rk->dst_port = want;
+      return -1;
+    }}
+    // Our own earlier claim: a later packet of this flow.
+    struct fwl_nat_value *cx = bpf_map_lookup_elem(&fwl_nat, rk);
+    if (cx && cx->new_addr == rv->new_addr &&
+        cx->new_port == rv->new_port && cx->nat_type == rv->nat_type) {{
+      cx->last_seen_ns = rv->last_seen_ns;
+      *got = cand;
+      return 0;
+    }}
+  }}
+  rk->dst_port = want;
+  fwl_nat_stat(FWL_NAT_STAT_REFUSED);
+  return -1;
+}}
+
+// Give packet `p` the source `me`: claim the reply mapping, track the
+// translated flow in conntrack (the mapping's anchor, which `fd`'s
+// collector asks before it frees the mapping), and rewrite. 0, or -1
+// when no mapping could be claimed and nothing was touched.
+static __always_inline int fwl_masq_snat(struct __sk_buff *ctx,
+                                         const struct fwl_masq_pkt *p,
+                                         __be32 me) {{
+  int has_ports = p->proto != IPPROTO_ICMP;
+  __u64 now = bpf_ktime_get_ns();
+  struct fwl_nat_key rk = {{
+    .src_addr = p->daddr, .dst_addr = me,
+    .src_port = bpf_ntohs(p->dport), .dst_port = bpf_ntohs(p->sport),
+    .proto = p->proto,
+  }};
+  struct fwl_nat_value rv = {{
+    .last_seen_ns = now, .new_addr = p->saddr,
+    .new_port = bpf_ntohs(p->sport), .nat_type = FWL_NAT_DNAT,
+  }};
+  __u16 got = 0;
+  if (fwl_masq_claim(&rk, &rv, has_ports, &got) != 0) return -1;
+  struct fwl_conn_key ck = {{
+    .src_addr = me, .dst_addr = p->daddr,
+    .src_port = got, .dst_port = bpf_ntohs(p->dport), .proto = p->proto,
+  }};
+  struct fwl_conn_value *cv = bpf_map_lookup_elem(&conntrack, &ck);
+  if (cv) {{
+    cv->last_seen_ns = now;
+    cv->packets += 1;
+  }} else {{
+    struct fwl_conn_value nv = {{
+      .last_seen_ns = now, .packets = 1, .state = 1,
+    }};
+    bpf_map_update_elem(&conntrack, &ck, &nv, BPF_NOEXIST);
+  }}
+  __be16 new_sport = has_ports ? bpf_htons(got) : p->sport;
+  return fwl_masq_rewrite(ctx, p->proto, FWL_MASQ_SADDR, p->saddr, me,
+                          FWL_MASQ_SPORT, p->sport, new_sport);
+}}
+
+// This zone's own address, or 0.
+static __always_inline __be32 fwl_masq_addr(void) {{
+  __u32 k = 0;
+  struct fwl_nat_cfg *cfg = bpf_map_lookup_elem(&{cfg_map}, &k);
+  return cfg ? cfg->masq_addr : 0;
+}}
+
+// Send a translated packet on as a router would, past the node's stack:
+// the route and the next hop from the FIB, the TTL one less (RFC 1141,
+// so the header checksum stays right), the MACs of the hop. `slot` is
+// counted when it is sent. With no route -- forwarding off, no entry,
+// a TTL that would expire -- the packet is the stack's, counted.
+static __always_inline int fwl_masq_fib(struct __sk_buff *ctx, __u32 slot) {{
+  void *data = (void *)(long)ctx->data;
+  void *data_end = (void *)(long)ctx->data_end;
+  struct iphdr *ip = data + FWL_MASQ_IP_OFF;
+  if ((void *)(ip + 1) > data_end) return XDP_DROP;
+  struct bpf_fib_lookup fib = {{}};
+  fib.family = AF_INET;
+  fib.tos = ip->tos;
+  fib.l4_protocol = ip->protocol;
+  fib.tot_len = bpf_ntohs(ip->tot_len);
+  fib.ipv4_src = ip->saddr;
+  fib.ipv4_dst = ip->daddr;
+  fib.ifindex = ctx->ifindex;
+  __u8 ttl = ip->ttl;
+  if (ttl <= 1) {{
+    fwl_masq_stat(FWL_MASQ_STAT_NO_ROUTE);
+    return XDP_PASS;
+  }}
+  long rc = bpf_fib_lookup(ctx, &fib, sizeof(fib), 0);
+  if (rc != BPF_FIB_LKUP_RET_SUCCESS && rc != BPF_FIB_LKUP_RET_NO_NEIGH) {{
+    fwl_masq_stat(FWL_MASQ_STAT_NO_ROUTE);
+    return XDP_PASS;
+  }}
+  __be16 old_w = 0, new_w = 0;
+  if (bpf_skb_load_bytes(ctx, FWL_MASQ_TTL, &old_w, sizeof(old_w)))
+    return XDP_DROP;
+  new_w = old_w;
+  ((__u8 *)&new_w)[0] = ttl - 1;
+  if (bpf_l3_csum_replace(ctx, FWL_MASQ_IP_CSUM, old_w, new_w,
+                          sizeof(new_w)) ||
+      bpf_skb_store_bytes(ctx, FWL_MASQ_TTL, &new_w, sizeof(new_w), 0))
+    return XDP_DROP;
+  fwl_masq_stat(slot);
+  if (rc == BPF_FIB_LKUP_RET_NO_NEIGH) {{
+    struct bpf_redir_neigh nh = {{
+      .nh_family = AF_INET, .ipv4_nh = fib.ipv4_dst }};
+    return bpf_redirect_neigh(fib.ifindex, &nh, sizeof(nh), 0);
+  }}
+  __u8 macs[12];
+  __builtin_memcpy(macs, fib.dmac, 6);
+  __builtin_memcpy(macs + 6, fib.smac, 6);
+  if (bpf_skb_store_bytes(ctx, 0, macs, sizeof(macs), 0)) return XDP_DROP;
+  return bpf_redirect(fib.ifindex, 0);
+}}
+"""
+
+# @tc_ingress, before the Services translation: the reply of a
+# translated flow, translated back.
+_MASQ_IN_TEMPLATE = """\
+// @tc_ingress: a reply to a masqueraded or source-translated flow gets
+// its original destination back, before anything reads it. FWL_CONTINUE
+// to go on (translated or not); a verdict otherwise.
+static __always_inline int fwl_masq_in(struct __sk_buff *ctx) {{
+  struct fwl_masq_pkt p = {{}};
+  __u8 proto = fwl_masq_parse(ctx, &p);
+  if (!proto) return FWL_CONTINUE;
+  // An echo reply is the only ICMP a mapping is installed for; an
+  // error carries somebody's datagram, and its own ports-0 key would
+  // read as an echo's.
+  if (proto == IPPROTO_ICMP && p.icmp_type != 0) return FWL_CONTINUE;
+  struct fwl_nat_key k = {{
+    .src_addr = p.saddr, .dst_addr = p.daddr,
+    .src_port = bpf_ntohs(p.sport), .dst_port = bpf_ntohs(p.dport),
+    .proto = proto,
+  }};
+  struct fwl_nat_value *v = bpf_map_lookup_elem(&fwl_nat, &k);
+  if (!v) return FWL_CONTINUE;
+  v->last_seen_ns = bpf_ktime_get_ns();
+  fwl_nat_stat(FWL_NAT_STAT_DENAT);
+  __be32 addr = v->new_addr;
+  __be16 port = proto == IPPROTO_ICMP ? 0 : bpf_htons(v->new_port);
+  if (v->nat_type == FWL_NAT_DNAT) {{
+    if (fwl_masq_rewrite(ctx, proto, FWL_MASQ_DADDR, p.daddr, addr,
+                         FWL_MASQ_DPORT, p.dport, port))
+      return XDP_DROP;
+{reply_forward}  }} else if (v->nat_type == FWL_NAT_SNAT) {{
+    if (fwl_masq_rewrite(ctx, proto, FWL_MASQ_SADDR, p.saddr, addr,
+                         FWL_MASQ_SPORT, p.sport, port))
+      return XDP_DROP;
+  }}
+  return FWL_CONTINUE;
+}}
+"""
+
+# Inside `fwl_masq_in`, for a zone with `snat_remote`: the reply of a
+# flow sent on to another node's backend goes back the way it came.
+_MASQ_REPLY_FORWARD = """\
+    // Not a local endpoint's: the reply of a flow this node sent on to
+    // another node's backend, which goes back out the same way.
+    if (!bpf_map_lookup_elem(&fwl_ep_addr4, &addr))
+      return fwl_masq_fib(ctx, FWL_MASQ_STAT_REPLY_FORWARDED);
+"""
+
+_MASQ_IN_CALL = (
+  "  {\n"
+  "    int _nat = fwl_masq_in(ctx);\n"
+  "    if (_nat != FWL_CONTINUE) return _nat;\n"
+  "  }\n"
+)
+
+_MASQ_OUT_TEMPLATE = """\
+// @tc_egress, after the rules and the Services reverse: a local
+// endpoint's packet to outside the cluster leaves from this zone's
+// address.
+static __always_inline int fwl_masq_out(struct __sk_buff *ctx) {{
+  struct fwl_masq_pkt p = {{}};
+  __u8 proto = fwl_masq_parse(ctx, &p);
+  if (!proto) return XDP_PASS;
+  if (proto == IPPROTO_ICMP && p.icmp_type != 8) return XDP_PASS;
+  struct fwl_ep_addr *ep = bpf_map_lookup_elem(&fwl_ep_addr4, &p.saddr);
+  if (!ep || ep->zone == 0x{zone_id:08X}u) return XDP_PASS;
+  if (fwl_tbl_{table_id}_v4(bpf_ntohl(p.daddr))) return XDP_PASS;
+  __be32 me = fwl_masq_addr();
+  if (!me) {{
+    fwl_masq_stat(FWL_MASQ_STAT_NO_ADDRESS);
+    return XDP_PASS;
+  }}
+  if (fwl_masq_snat(ctx, &p, me)) return XDP_DROP;
+  fwl_masq_stat(FWL_MASQ_STAT_MASQUERADED);
+  return XDP_PASS;
+}}
+"""
+
+# @tc_ingress of a `snat_remote` zone: every pass of the policy goes
+# through this, which sends a Service flow on to another node's backend.
+_SVC_REMOTE_TEMPLATE = """\
+// @tc_ingress, after the rules passed a packet the Services translation
+// gave a backend on another node: the source becomes this zone's
+// address, so the reply comes back here, and it is sent on.
+static __always_inline int fwl_svc_remote(struct __sk_buff *ctx) {{
+  if (ctx->cb[0] != FWL_SVC_CB_REMOTE) return XDP_PASS;
+  ctx->cb[0] = 0;
+  struct fwl_masq_pkt p = {{}};
+  __u8 proto = fwl_masq_parse(ctx, &p);
+  if (proto != IPPROTO_TCP && proto != IPPROTO_UDP) return XDP_PASS;
+  __be32 me = fwl_masq_addr();
+  if (!me) {{
+    fwl_masq_stat(FWL_MASQ_STAT_NO_ADDRESS);
+    return XDP_PASS;
+  }}
+  if (fwl_masq_snat(ctx, &p, me)) return XDP_DROP;
+  return fwl_masq_fib(ctx, FWL_MASQ_STAT_FORWARDED);
+}}
+
+static __always_inline int fwl_svc_remote_r(struct __sk_buff *ctx, int r) {{
+  return r == XDP_PASS ? fwl_svc_remote(ctx) : r;
+}}
+"""
+
+# @tc_egress of a masquerading zone: every pass goes through the
+# Services reverse (when the zone has Services), then the masquerade.
+_ZONE_OUT_TEMPLATE = """\
+static __always_inline int fwl_zone_out(struct __sk_buff *ctx) {{
+{svc}  return fwl_masq_out(ctx);
+}}
+
+static __always_inline int fwl_zone_out_r(struct __sk_buff *ctx, int r) {{
+  return r == XDP_PASS ? fwl_zone_out(ctx) : r;
+}}
+"""
+
+# Inside the Services translation of a `snat_remote` zone.
+SVC_CB_RESET = "  ctx->cb[0] = 0;\n"
+SVC_REMOTE_MARK = (
+  "  if (!bpf_map_lookup_elem(&fwl_ep_addr4, &be.ip))\n"
+  "    ctx->cb[0] = FWL_SVC_CB_REMOTE;\n"
+)
+
+
+def masq_stat_names(c_source: str) -> dict[int, str]:
+  """Slot -> name for `fwl_masq_stats`, read off the emitted #defines."""
+  return {
+    int(n): name.lower() for name, n in re.findall(
+      r"#define FWL_MASQ_STAT_(\w+)\s+(\d+)", c_source)
+    if name != "SLOTS"
+  }
+
+
+def _emit_masquerade(
+  e: ast.EndpointsDecl, hook: str, cfg_map: str,
+) -> tuple[str, str]:
+  """(declarations, helpers) for a tc object of a translating zone.
+
+  The declarations are this file's own stats map; `fwl_nat`, the zone's
+  address slot, conntrack and the endpoint address maps are declared by
+  the caller, which shares them with the rest of the bundle.
+  """
+  helpers = _MASQ_HELPERS_TEMPLATE.format(cfg_map=cfg_map)
+  if hook == ast.HOOK_TC_INGRESS:
+    helpers += _MASQ_IN_TEMPLATE.format(
+      reply_forward=_MASQ_REPLY_FORWARD if e.snat_remote else "")
+    if e.snat_remote:
+      helpers += _SVC_REMOTE_TEMPLATE.format()
+  elif e.masquerade is not None:
+    helpers += _MASQ_OUT_TEMPLATE.format(
+      zone_id=log_abi.zone_id(e.name), table_id=e.masquerade.table_id)
+  return _MASQ_DECL, helpers
+
+
+def _route_through_zone_out(text: str) -> str:
+  """Every pass of a masquerading @tc_egress body, through the Services
+  reverse and the masquerade (`fwl_zone_out`)."""
+  text = text.replace("return XDP_PASS;", "return fwl_zone_out(ctx);")
+  return text.replace("return _r;", "return fwl_zone_out_r(ctx, _r);")
+
+
+def _route_through_svc_remote(text: str) -> str:
+  """Every pass of a `snat_remote` @tc_ingress body, through the send
+  to a remote backend (`fwl_svc_remote`)."""
+  text = text.replace("return XDP_PASS;", "return fwl_svc_remote(ctx);")
+  return text.replace("return _r;", "return fwl_svc_remote_r(ctx, _r);")
 
 
 _RL_FIELD_TO_C = {
@@ -5964,8 +6479,15 @@ def _emit_zone_source(
   # The address maps serve delivery and the source check alike; an
   # object that does either declares them once.
   guarded = target.is_tc and source_checked(zp, endpoints or [])
+  # Masquerade / SNAT to a remote backend: the zone's own tc NAT, which
+  # asks the address maps who is a local endpoint.
+  masq_zone = next(
+    (e for e in (endpoints or ())
+     if target.is_tc and e.name == zone_name and e.translates_addresses),
+    None)
   ep_addr_decl = (_maybe_pin(_EP_ADDR_DECL, pinned_shared)
-                  if deliveries or guarded else "")
+                  if deliveries or guarded or masq_zone is not None
+                  else "")
   guard_decl = _maybe_pin(_EP_GUARD_DECL, pinned_shared) if guarded else ""
 
   # Phase 5 NAT. Emit the maps + helpers when this program uses NAT, or
@@ -5985,7 +6507,7 @@ def _emit_zone_source(
   # emitted — even in a program that never reads conntrack(pkt).state.
   conntrack_decl = (
     _maybe_pin(_CONNTRACK_DECL, pinned_shared)
-    if (uses_ct or nat_active) else ""
+    if (uses_ct or nat_active or masq_zone is not None) else ""
   )
   # The RELATED classifier is only referenced by the prelude's ct
   # block, so it follows `uses_ct` alone — a NAT-only program declares
@@ -6017,6 +6539,30 @@ def _emit_zone_source(
     )
     nat_helpers = _NAT_HELPERS.replace("FWL_NAT_CFG_MAP", nat_cfg_name)
   nat_denat = "  fwl_nat_denat(ctx);\n" if nat_active else ""
+  # The tc NAT shares the XDP NAT's table, tally and address slot.
+  masq_helpers = ""
+  if masq_zone is not None:
+    nat_cfg_name = names.nat_cfg()
+    masq_decl, masq_helpers = _emit_masquerade(
+      masq_zone, zp.hook.kind, nat_cfg_name)
+    nat_decl = (
+      _maybe_pin(_NAT_DECL, pinned_shared)
+      + "\n"
+      + _maybe_pin(
+        _NAT_CFG_DECL_TEMPLATE.format(name=nat_cfg_name), pinned_shared
+      )
+      + "\n"
+      + _maybe_pin(masq_decl, pinned_shared)
+    )
+    # The zone's objects both carry the table it names, as both carry
+    # its Services tables: the egress one reads it.
+    mref = masq_zone.masquerade
+    if (mref is not None
+        and all(r.table_id != mref.table_id
+                for r in _collect_table_refs(units))):
+      table_block += "\n" + _emit_fed_table(
+        names.table(mref.table_id), mref.table_id,
+        (tables or {})[mref.resolved], pinned_shared)
 
   counter_slots = _allocate_counter_slots_units(units)
   has_log = any(_program_uses_log(u) for u in units)
@@ -6097,14 +6643,31 @@ def _emit_zone_source(
      if target.is_tc and e.name == zone_name and e.services is not None),
     None)
   svc_decl = ""
+  # A reply to a translated flow is translated back before the Services
+  # translation reads it.
+  if masq_zone is not None and zp.hook.kind == ast.HOOK_TC_INGRESS:
+    tc_pull += _MASQ_IN_CALL
   if svc_zone is not None:
     svc_decl, svc_helpers = _emit_services(
       svc_zone, tables or {}, zp.hook.kind, pinned_shared)
     route_helpers += svc_helpers
     if zp.hook.kind == ast.HOOK_TC_INGRESS:
       tc_pull += SVC_XLATE_CALL
+  route_helpers += masq_helpers
   svc_egress = (svc_zone is not None
                 and zp.hook.kind == ast.HOOK_TC_EGRESS)
+  # Where every pass of the body goes: the Services reverse, then the
+  # masquerade (@tc_egress); the send to a remote backend (@tc_ingress).
+  route_out = _route_through_svc_out if svc_egress else None
+  if masq_zone is not None:
+    if zp.hook.kind == ast.HOOK_TC_EGRESS and masq_zone.masquerade:
+      route_helpers += _ZONE_OUT_TEMPLATE.format(
+        svc="  int r = fwl_svc_out(ctx);\n"
+            "  if (r != XDP_PASS) return r;\n" if svc_egress else "")
+      route_out = _route_through_zone_out
+    elif (zp.hook.kind == ast.HOOK_TC_INGRESS
+          and masq_zone.snat_remote):
+      route_out = _route_through_svc_remote
 
   maps_block = (
     f"{log_decl}{log_sample_decl}{counter_decl}{rl_maps}{geoip_block}"
@@ -6118,8 +6681,8 @@ def _emit_zone_source(
       names, zp, plan, counter_slots, ct_create, zone_name,
       tc_pull + prelude, nat_denat, redirect_create,
     )
-    if svc_egress:
-      programs = _route_through_svc_out(programs)
+    if route_out is not None:
+      programs = route_out(programs)
     scratch_struct = _emit_scratch_struct(zp)
     # The scratch + prog_array are object-private transients (per-packet
     # per-CPU metadata; this zone's own stage table). They must NOT pin
@@ -6160,9 +6723,9 @@ char _license[] SEC("license") = "GPL";
       for i, r in enumerate(zp.rules)
     )
     final_stmt = _emit_final_stmt(zp, ct_create)
-  if svc_egress:
-    body = _route_through_svc_out(body)
-    final_stmt = _route_through_svc_out(final_stmt)
+  if route_out is not None:
+    body = route_out(body)
+    final_stmt = route_out(final_stmt)
 
   src = f"""{_HEADER}{tc_decl}
 {maps_block}

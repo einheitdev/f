@@ -77,6 +77,11 @@ class RunResult:
   service_deltas: dict[int, int] = field(default_factory=dict)
   service_flows: dict[str, dict[bytes, bytes]] = field(
     default_factory=dict)
+  # Masquerade: `fwl_masq_stats` slots this run moved, and every entry
+  # of `fwl_nat` and `conntrack` after it, by map name. Empty for an
+  # object without them.
+  masq_deltas: dict[int, int] = field(default_factory=dict)
+  nat_maps: dict[str, dict[bytes, bytes]] = field(default_factory=dict)
 
 
 @dataclass
@@ -312,10 +317,19 @@ def run_full(
   map_init: dict[str, dict[bytes, bytes]] | None = None,
   counter_slots: int = 0,
   has_log: bool = False,
+  netns_setup: list[list[str]] | None = None,
 ) -> RunResult:
   """Compile, load, and run `c_source` against `packet`.
 
   Returns the XDP action, counter deltas, and log events.
+
+  A tc object that asks the FIB (`bpf_fib_lookup`) is run in a network
+  namespace of its own, because under BPF_PROG_TEST_RUN the lookup
+  reads the routes of the namespace the run is in: in the caller's, the
+  answer would be whatever this machine's routing table says.
+  `netns_setup`, commands run inside that namespace before the load,
+  builds the routes a test wants; without it the namespace has none,
+  and forwarding is off, which is the oracles' world.
   """
   if not _can_load_bpf():
     raise BpfUnavailable(
@@ -325,10 +339,52 @@ def run_full(
   # The object is read by the loader inside the block; nothing needs
   # the file afterwards, so the temp dir goes with it.
   with compile_c(c_source) as result:
-    return _load_and_run(
-      result.obj_path, packet, map_init or {},
-      counter_slots, has_log,
-    )
+    args = (result.obj_path, packet, map_init or {}, counter_slots,
+            has_log)
+    if netns_setup is not None or asks_the_fib(c_source):
+      return in_private_netns(_load_and_run, args, netns_setup or [])
+    return _load_and_run(*args)
+
+
+def asks_the_fib(c_source: str) -> bool:
+  """Whether a tc object looks routes up (an XDP object's FIB lookups
+  are the topology oracle's, which builds the namespace it runs in)."""
+  return 'SEC("tc")' in c_source and "bpf_fib_lookup(" in c_source
+
+
+def in_private_netns(fn, args: tuple, setup: list[list[str]]):
+  """Run `fn(*args)` in a child process in a new network namespace.
+
+  The child runs each `setup` command first. Its result (or exception)
+  comes back pickled over a pipe; the caller's namespace is untouched.
+  """
+  import pickle
+  r, w = os.pipe()
+  pid = os.fork()
+  if pid == 0:
+    try:
+      os.close(r)
+      os.unshare(os.CLONE_NEWNET)
+      for cmd in setup:
+        subprocess.run(cmd, check=True, capture_output=True)
+      out = ("ok", fn(*args))
+    except BaseException as exc:  # pylint: disable=broad-except
+      out = ("err", RuntimeError(f"in a private netns: {exc!r}"))
+    try:
+      data = pickle.dumps(out)
+    except Exception as exc:  # pylint: disable=broad-except
+      data = pickle.dumps(("err", RuntimeError(repr(exc))))
+    with os.fdopen(w, "wb") as fh:
+      fh.write(data)
+    os._exit(0)
+  os.close(w)
+  with os.fdopen(r, "rb") as fh:
+    data = fh.read()
+  os.waitpid(pid, 0)
+  kind, value = pickle.loads(data)
+  if kind == "err":
+    raise value
+  return value
 
 
 def run_sequence(
@@ -358,10 +414,12 @@ def run_sequence(
       "unprivileged_bpf_disabled is set"
     )
   with compile_c(c_source) as result, pinned_to_one_cpu():
-    return _load_and_run_seq(
-      result.obj_path, packets, map_init or {}, counter_slots, has_log,
-      step_map_ops,
-    )
+    args = (result.obj_path, packets, map_init or {}, counter_slots,
+            has_log, step_map_ops)
+    # As `run_full`: a FIB lookup reads the namespace the run is in.
+    if asks_the_fib(c_source):
+      return in_private_netns(_load_and_run_seq, args, [])
+    return _load_and_run_seq(*args)
 
 
 @contextlib.contextmanager
@@ -537,6 +595,7 @@ def _load_and_run_seq(
     prev_totals: dict[int, int] = {}
     prev_guard = read_percpu_slots(libbpf, obj, b"fwl_ep_guard")
     prev_svc = read_percpu_slots(libbpf, obj, b"fwl_svc_stats")
+    prev_masq = read_percpu_slots(libbpf, obj, b"fwl_masq_stats")
     for i, packet in enumerate(packets):
       if step_map_ops and i < len(step_map_ops) and step_map_ops[i]:
         updates, deletes = step_map_ops[i]
@@ -581,6 +640,16 @@ def _load_and_run_seq(
         dump = dump_map(libbpf, obj, name)
         if dump is not None:
           flows[name.decode()] = dump
+      masq = read_percpu_slots(libbpf, obj, b"fwl_masq_stats")
+      masq_deltas = {k: v - prev_masq.get(k, 0) for k, v in masq.items()
+                     if v - prev_masq.get(k, 0)}
+      prev_masq = masq
+      nat_maps = {}
+      if masq:
+        for name in (b"fwl_nat", b"conntrack"):
+          dump = dump_map(libbpf, obj, name)
+          if dump is not None:
+            nat_maps[name.decode()] = dump
       results.append(RunResult(
         action=action,
         counter_deltas=counter_deltas,
@@ -589,6 +658,8 @@ def _load_and_run_seq(
         guard_deltas=guard_deltas,
         service_deltas=svc_deltas,
         service_flows=flows,
+        masq_deltas=masq_deltas,
+        nat_maps=nat_maps,
       ))
     return results
   finally:

@@ -1,0 +1,12 @@
+name: "snat_remote translates Service flows, so it needs services"
+source_fw: |
+  endpoints uplink { source_check = off snat_remote = on }
+  @tc_ingress(uplink)
+  allow
+
+test_packet:
+  builder: tcp()
+
+expected:
+  compiles: false
+  compile_error_pattern: "no services"

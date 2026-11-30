@@ -1,0 +1,12 @@
+name: "masquerade names a table nobody declared"
+source_fw: |
+  endpoints uplink { source_check = off masquerade = cluster }
+  @tc_egress(uplink)
+  allow
+
+test_packet:
+  builder: tcp()
+
+expected:
+  compiles: false
+  compile_error_pattern: "not a declared table"

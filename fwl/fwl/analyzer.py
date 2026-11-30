@@ -830,9 +830,10 @@ def _check_hook_constructs(
         category="semantic",
         message=(
           f"{action.value} in @{zp.hook.kind}({zp.zone_name}): NAT is "
-          f"not available to a tc program in this version. Address "
-          f"translation for endpoints is the service work "
-          f"(ClusterIP), not policy"
+          f"not a rule action in a tc program. An endpoints zone "
+          f"translates addresses by its attributes, at a fixed place "
+          f"in its hooks: `services = <table>`, `masquerade = <table>` "
+          f"and `snat_remote = on`"
         ),
         span=span,
       ))
@@ -914,13 +915,86 @@ def _bind_services(program: ast.Program) -> None:
         span=decl.span,
       ))
     e.backends.name = back.name
-    for hook in (ast.HOOK_TC_INGRESS, ast.HOOK_TC_EGRESS):
-      if (e.name, hook) not in have:
-        program.programs.append(ast.ZoneProgram(
-          hook=ast.Hook(interface=e.name, span=e.span, kind=hook),
-          implied=True,
+    _imply_both_hooks(program, e, have)
+  _bind_masquerade(program, decls, aliases, have)
+
+
+def _imply_both_hooks(program: ast.Program, e: ast.EndpointsDecl,
+                      have: set) -> None:
+  """Give endpoints zone `e` an empty block on each hook it lacks."""
+  for hook in (ast.HOOK_TC_INGRESS, ast.HOOK_TC_EGRESS):
+    if (e.name, hook) not in have:
+      program.programs.append(ast.ZoneProgram(
+        hook=ast.Hook(interface=e.name, span=e.span, kind=hook),
+        implied=True,
+      ))
+      have.add((e.name, hook))
+
+
+def _bind_masquerade(program: ast.Program, decls: dict, aliases: dict,
+                     have: set) -> None:
+  """Check each endpoints zone's `masquerade` and `snat_remote`.
+
+  `masquerade = <table>` names the addresses inside the cluster, which
+  are never masqueraded: a `cidr4` set (no value), because it is asked
+  one question, whether an address is covered. `snat_remote = on`
+  translates the source of a Service flow, so it needs the zone's
+  `services`. Either gives the zone both hooks: the translation is in
+  one and its reverse in the other, and a reply that meets no reverse
+  reaches the pod addressed to the node.
+  """
+  for e in program.endpoints:
+    if e.snat_remote and e.services is None:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"endpoints '{e.name}' has snat_remote = on and no services: "
+          f"it translates the source of a Service flow sent on to "
+          f"another node, so the zone must translate Services "
+          f"(`services = <table>`)"
+        ),
+        span=e.span,
+      ))
+    if e.masquerade is not None:
+      target = aliases.get(e.masquerade.name, e.masquerade.name)
+      decl = decls.get(target)
+      if decl is None:
+        raise FwlException(FwlError(
+          category="semantic",
+          message=(
+            f"endpoints '{e.name}' names masquerade = "
+            f"{e.masquerade.name}, which is not a declared table"
+          ),
+          span=e.masquerade.span,
         ))
-        have.add((e.name, hook))
+      if decl.kind != "cidr4" or decl.value or decl.ttl_s is not None:
+        what = (f"kind = {decl.kind}" if decl.kind != "cidr4"
+                else "a table with values" if decl.value
+                else "a table rules write")
+        raise FwlException(FwlError(
+          category="semantic",
+          message=(
+            f"endpoints '{e.name}' names masquerade = "
+            f"{e.masquerade.name}, {what}; the addresses inside the "
+            f"cluster, which are never masqueraded, are a cidr4 set "
+            f"(kind = cidr4, no value)"
+          ),
+          span=e.masquerade.span,
+        ))
+    if e.translates_addresses:
+      _imply_both_hooks(program, e, have)
+
+
+def nat_zone(program, zp: ast.ZoneProgram) -> ast.EndpointsDecl | None:
+  """The endpoints declaration of a tc block whose zone translates
+  addresses (`masquerade`, `snat_remote`), or None. Public so the
+  emitter, the manifest and the oracles ask one question."""
+  if not zp.hook.is_tc:
+    return None
+  for e in getattr(program, "endpoints", ()):
+    if e.name == zp.zone_name and e.translates_addresses:
+      return e
+  return None
 
 
 def service_zone(program, zp: ast.ZoneProgram) -> ast.EndpointsDecl | None:
@@ -2557,6 +2631,9 @@ def table_refs(program: ast.Program):
       yield e.services
       if e.backends.name:
         yield e.backends
+    # Masquerade: the zone reads the cluster's addresses itself.
+    if e.masquerade is not None:
+      yield e.masquerade
 
 
 def table_map_id(program: ast.Program) -> dict[str, int]:
@@ -2688,7 +2765,7 @@ def _resolve_tables(program: ast.Program) -> None:
       if isinstance(operand, ast.TableRef) and operand.resolved:
         read.add(operand.resolved)
   for e in program.endpoints:
-    for ref in (e.services, e.backends):
+    for ref in (e.services, e.backends, e.masquerade):
       if ref is not None and ref.resolved:
         read.add(ref.resolved)
 

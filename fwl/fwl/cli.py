@@ -411,10 +411,17 @@ def _manifest_endpoints(program: ast.Program,
   reads = False
   delivers = False
   checked: list[str] = []
+  # Masquerade / SNAT to a remote backend: per translating zone, the
+  # address slot of each of its objects, which fd writes from the
+  # address of the endpoint attached to the zone.
+  nat: dict[str, list[str]] = {}
   for zp in program.programs:
     if not zp.hook.is_tc:
       continue
     stem = emitter.object_stem(zp)
+    if analyzer.nat_zone(program, zp) is not None:
+      nat.setdefault(zp.zone_name, []).append(
+        emitter.MapNames(zp.unit_name).nat_cfg())
     reads = reads or any(True for _ in analyzer.endpoint_reads(zp))
     targets = analyzer.endpoint_deliveries(zp)
     delivers = delivers or bool(targets)
@@ -445,11 +452,14 @@ def _manifest_endpoints(program: ast.Program,
       {"v4": emitter.EP_ADDR_MAP4, "v6": emitter.EP_ADDR_MAP6,
        "stats": emitter.EP_STATS_MAP if delivers else None,
        "guard": emitter.EP_GUARD_MAP if checked else None}
-      if delivers or checked else None),
+      if delivers or checked or nat else None),
     "addr_max": emitter.EP_ADDR_MAP_MAX,
     # The endpoints zones whose @tc_ingress program drops what a pod
     # sends from an address fd has not recorded for its veth.
     "source_check": checked,
+    # zone -> the `fwl_nat_cfg_<object>` maps fd writes the zone's
+    # address into: the IPv4 address of the endpoint attached to it.
+    "nat": {z: sorted(n) for z, n in nat.items()},
   }
 
 
