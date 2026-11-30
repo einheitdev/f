@@ -1372,6 +1372,11 @@ auto CloseZoneBundle(ZoneBundleHandles& handles) -> void {
   handles.endpoint_zones.clear();
   handles.endpoint_map_fd = -1;
   handles.endpoint_map_max = 0;
+  handles.endpoint_addr4_fd = -1;
+  handles.endpoint_addr6_fd = -1;
+  handles.endpoint_stats_fd = -1;
+  handles.endpoint_addr_max = 0;
+  handles.endpoint_zone_ids.clear();
 }
 
 // See bpf_loader.h for what these two are for.
@@ -1524,6 +1529,27 @@ auto LoadEndpointPrograms(
   const std::string map_name =
       em.value("map", json()).is_string() ? em["map"].get<std::string>()
                                           : std::string{};
+  // IV-A3: the address maps, when some program delivers to an endpoint,
+  // and the zone ids an address entry is filed under.
+  std::string addr4_name;
+  std::string addr6_name;
+  std::string stats_name;
+  if (em.contains("addr_maps") && em["addr_maps"].is_object()) {
+    const auto& am = em["addr_maps"];
+    addr4_name = am.value("v4", std::string{});
+    addr6_name = am.value("v6", std::string{});
+    stats_name = am.value("stats", std::string{});
+  }
+  handles.endpoint_addr_max = em.value("addr_max", 0u);
+  if (manifest.contains("zone_ids") && manifest["zone_ids"].is_object()) {
+    for (const auto& z : handles.endpoint_zones) {
+      if (manifest["zone_ids"].contains(z) &&
+          manifest["zone_ids"][z].is_number_unsigned()) {
+        handles.endpoint_zone_ids[z] =
+            manifest["zone_ids"][z].get<uint32_t>();
+      }
+    }
+  }
   for (const auto& p : EndpointProgramEntries(manifest)) {
     const std::string zone = p.value("zone", std::string{});
     const std::string hook_name = p.value("hook", std::string{});
@@ -1589,6 +1615,17 @@ auto LoadEndpointPrograms(
     if (!map_name.empty() && handles.endpoint_map_fd < 0) {
       handles.endpoint_map_fd = FindMap(obj, map_name.c_str());
     }
+    // Pinned by name, so whichever object declares them first holds the
+    // one kernel map every delivering object reads.
+    if (!addr4_name.empty() && handles.endpoint_addr4_fd < 0) {
+      handles.endpoint_addr4_fd = FindMap(obj, addr4_name.c_str());
+    }
+    if (!addr6_name.empty() && handles.endpoint_addr6_fd < 0) {
+      handles.endpoint_addr6_fd = FindMap(obj, addr6_name.c_str());
+    }
+    if (!stats_name.empty() && handles.endpoint_stats_fd < 0) {
+      handles.endpoint_stats_fd = FindMap(obj, stats_name.c_str());
+    }
     spdlog::info("loaded endpoints zone '{}' {} ({}, prog id {}); "
                  "attached at runtime", zone, hook_name, ep.name,
                  ep.prog_id);
@@ -1600,6 +1637,14 @@ auto LoadEndpointPrograms(
                     "no endpoint object declares it, so `pkt.endpoint` "
                     "would read world for every pod", bundle_dir,
                     map_name));
+  }
+  if ((!addr4_name.empty() && handles.endpoint_addr4_fd < 0) ||
+      (!addr6_name.empty() && handles.endpoint_addr6_fd < 0)) {
+    return Failed(
+        std::format("bundle {}: the manifest names endpoint address maps "
+                    "'{}' / '{}' and no endpoint object declares them, so "
+                    "every delivery would fall to the stack", bundle_dir,
+                    addr4_name, addr6_name));
   }
   return std::nullopt;
 }

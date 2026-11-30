@@ -3,15 +3,20 @@
 
 #include "f/endpoints.h"
 
+#include <arpa/inet.h>
 #include <net/if.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <sstream>
 #include <string>
@@ -182,8 +187,119 @@ class BpfEndpointMap final : public EndpointIdentityMap {
   int fd_;
 };
 
+/// The two address maps behind one interface: v4 keyed by the 4-byte
+/// address, v6 by the 16. A family whose map the bundle lacks is a
+/// no-op, as the identity map is when nothing reads it.
+class BpfEndpointAddressMap final : public EndpointAddressMap {
+ public:
+  BpfEndpointAddressMap(int v4_fd, int v6_fd) : v4_(v4_fd), v6_(v6_fd) {}
+  auto Set(const EndpointAddr& addr, const EndpointAddrValue& value)
+      -> int override {
+    int fd = addr.family == AF_INET ? v4_ : v6_;
+    if (fd < 0) return 0;
+    return bpf_map_update_elem(fd, addr.bytes.data(), &value, BPF_ANY)
+               ? -errno
+               : 0;
+  }
+  auto Erase(const EndpointAddr& addr) -> int override {
+    int fd = addr.family == AF_INET ? v4_ : v6_;
+    if (fd < 0) return 0;
+    if (bpf_map_delete_elem(fd, addr.bytes.data()) != 0 && errno != ENOENT) {
+      return -errno;
+    }
+    return 0;
+  }
+
+ private:
+  int v4_;
+  int v6_;
+};
+
 auto Errno(int err) -> std::string {
   return std::strerror(err < 0 ? -err : err);
+}
+
+auto AddrsJson(const std::vector<EndpointAddr>& addrs) -> json {
+  json out = json::array();
+  for (const auto& a : addrs) out.push_back(a.Text());
+  return out;
+}
+
+/// The entry every address of `ep` gets, under the zone id `zone_id`.
+auto AddrValue(const Endpoint& ep, uint32_t zone_id) -> EndpointAddrValue {
+  EndpointAddrValue v = {};
+  v.ifindex = static_cast<uint32_t>(ep.ifindex);
+  v.ident = ep.ident;
+  v.zone = zone_id;
+  std::copy(ep.mac.begin(), ep.mac.end(), v.mac);
+  std::copy(ep.host_mac.begin(), ep.host_mac.end(), v.host_mac);
+  return v;
+}
+
+/// Write every address of `ep` into `addr_map`. All or nothing: on a
+/// failure the ones written are erased again.
+auto WriteAddrs(EndpointAddressMap* addr_map, const ZoneBundleHandles& bundle,
+                const Endpoint& ep) -> std::expected<void, std::string> {
+  if (addr_map == nullptr || ep.addrs.empty()) return {};
+  auto zid = bundle.endpoint_zone_ids.find(ep.zone);
+  if (zid == bundle.endpoint_zone_ids.end()) {
+    return std::unexpected(std::format(
+        "the bundle names no zone id for endpoints zone '{}'; recompile "
+        "it with this fwl", ep.zone));
+  }
+  const EndpointAddrValue value = AddrValue(ep, zid->second);
+  for (size_t i = 0; i < ep.addrs.size(); ++i) {
+    int err = addr_map->Set(ep.addrs[i], value);
+    if (err) {
+      for (size_t j = 0; j < i; ++j) addr_map->Erase(ep.addrs[j]);
+      return std::unexpected(std::format("address map write {}: {}",
+                                         ep.addrs[i].Text(), Errno(err)));
+    }
+  }
+  return {};
+}
+
+auto EraseAddrs(EndpointAddressMap* addr_map,
+                const std::vector<EndpointAddr>& addrs) -> void {
+  if (addr_map == nullptr) return;
+  for (const auto& a : addrs) addr_map->Erase(a);
+}
+
+/// The endpoint other than `self` that owns `addr`, or empty.
+auto OwnerOf(const EndpointMgr& mgr, const EndpointAddr& addr,
+             const std::string& self) -> std::string {
+  for (const auto& [name, ep] : mgr.endpoints) {
+    if (name == self) continue;
+    for (const auto& a : ep.addrs) {
+      if (a == addr) return name;
+    }
+  }
+  return {};
+}
+
+/// `fwl_ep_stats`, summed across CPUs, by slot name (IV-A3): what
+/// deliveries did since the bundle was loaded.
+auto ReadDeliveryStats(int fd) -> json {
+  static constexpr const char* kNames[] = {"delivered", "miss", "ttl",
+                                           "not_ip"};
+  static_assert(std::size(kNames) == kFwlEpStatSlots);
+  const int ncpu = libbpf_num_possible_cpus();
+  json out = json::object();
+  if (ncpu <= 0) return out;
+  std::vector<uint64_t> per_cpu(static_cast<size_t>(ncpu));
+  for (uint32_t slot = 0; slot < kFwlEpStatSlots; ++slot) {
+    if (bpf_map_lookup_elem(fd, &slot, per_cpu.data()) != 0) continue;
+    uint64_t total = 0;
+    for (uint64_t v : per_cpu) total += v;
+    out[kNames[slot]] = total;
+  }
+  return out;
+}
+
+auto AddrCount(const EndpointMgr& mgr) -> size_t {
+  size_t n = 0;
+  for (const auto& [name, ep] : mgr.endpoints) n += ep.addrs.size();
+  return n;
 }
 
 /// The bundle's program for (zone, hook), or nullptr.
@@ -338,6 +454,61 @@ auto MakeBpfEndpointMap(int fd) -> std::unique_ptr<EndpointIdentityMap> {
   return std::make_unique<BpfEndpointMap>(fd);
 }
 
+auto MakeBpfEndpointAddressMap(int v4_fd, int v6_fd)
+    -> std::unique_ptr<EndpointAddressMap> {
+  if (v4_fd < 0 && v6_fd < 0) return nullptr;
+  return std::make_unique<BpfEndpointAddressMap>(v4_fd, v6_fd);
+}
+
+auto EndpointAddr::Text() const -> std::string {
+  char buf[INET6_ADDRSTRLEN] = {};
+  if (inet_ntop(family, bytes.data(), buf, sizeof(buf)) == nullptr) return "?";
+  return buf;
+}
+
+auto ParseEndpointAddr(std::string_view text) -> std::optional<EndpointAddr> {
+  const std::string t(text);
+  EndpointAddr a;
+  if (inet_pton(AF_INET, t.c_str(), a.bytes.data()) == 1) {
+    a.family = AF_INET;
+    return a;
+  }
+  if (inet_pton(AF_INET6, t.c_str(), a.bytes.data()) == 1) {
+    a.family = AF_INET6;
+    return a;
+  }
+  return std::nullopt;
+}
+
+auto ParseMac(std::string_view text) -> std::optional<Mac> {
+  if (text.size() != 17) return std::nullopt;
+  Mac mac{};
+  for (size_t i = 0; i < 6; ++i) {
+    if (i > 0 && text[i * 3 - 1] != ':') return std::nullopt;
+    unsigned v = 0;
+    for (size_t j = 0; j < 2; ++j) {
+      const char c = text[i * 3 + j];
+      v <<= 4;
+      if (c >= '0' && c <= '9') {
+        v |= static_cast<unsigned>(c - '0');
+      } else if (c >= 'a' && c <= 'f') {
+        v |= static_cast<unsigned>(c - 'a' + 10);
+      } else if (c >= 'A' && c <= 'F') {
+        v |= static_cast<unsigned>(c - 'A' + 10);
+      } else {
+        return std::nullopt;
+      }
+    }
+    mac[i] = static_cast<uint8_t>(v);
+  }
+  return mac;
+}
+
+auto MacText(const Mac& mac) -> std::string {
+  return std::format("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", mac[0],
+                     mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
 auto EndpointMgr::Kernel(TcMode m) -> TcKernel& {
   auto& slot = m == TcMode::kTcx ? tcx : clsact;
   if (!slot) slot = m == TcMode::kTcx ? MakeTcxKernel() : MakeClsactKernel();
@@ -362,6 +533,22 @@ auto EndpointMgr::Mode() -> TcMode {
 auto EndpointMgr::IfIndex(const std::string& name) const -> int {
   if (ifindex_of) return ifindex_of(name);
   return static_cast<int>(if_nametoindex(name.c_str()));
+}
+
+auto EndpointMgr::MacOf(const std::string& name) const -> std::optional<Mac> {
+  if (mac_of) return mac_of(name);
+  int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return std::nullopt;
+  struct ifreq ifr = {};
+  std::snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", name.c_str());
+  const int rc = ioctl(fd, SIOCGIFHWADDR, &ifr);
+  close(fd);
+  if (rc != 0) return std::nullopt;
+  Mac mac{};
+  for (size_t i = 0; i < mac.size(); ++i) {
+    mac[i] = static_cast<uint8_t>(ifr.ifr_hwaddr.sa_data[i]);
+  }
+  return mac;
 }
 
 auto ParseEndpointRequest(std::string_view payload, bool need_ident)
@@ -397,6 +584,45 @@ auto ParseEndpointRequest(std::string_view payload, bool need_ident)
     }
     r.ident = v.get<uint64_t>();
   }
+  if (j.contains("addrs")) {
+    if (!j["addrs"].is_array()) {
+      return std::unexpected("\"addrs\" is a list of addresses");
+    }
+    std::vector<EndpointAddr> addrs;
+    for (const auto& a : j["addrs"]) {
+      auto parsed =
+          a.is_string() ? ParseEndpointAddr(a.get<std::string>())
+                        : std::nullopt;
+      if (!parsed) {
+        return std::unexpected(std::format(
+            "{} is not an IPv4 or IPv6 address", a.dump()));
+      }
+      for (const auto& b : addrs) {
+        if (b.family == parsed->family) {
+          return std::unexpected(std::format(
+              "{} and {}: an endpoint has one address per family",
+              b.Text(), parsed->Text()));
+        }
+      }
+      addrs.push_back(*parsed);
+    }
+    r.addrs = std::move(addrs);
+  }
+  if (j.contains("mac")) {
+    auto mac = j["mac"].is_string() ? ParseMac(j["mac"].get<std::string>())
+                                    : std::nullopt;
+    if (!mac) {
+      return std::unexpected(std::format(
+          "{} is not a MAC address (02:00:00:00:02:02)", j["mac"].dump()));
+    }
+    r.mac = *mac;
+  }
+  if (r.addrs && !r.addrs->empty() && !r.mac) {
+    return std::unexpected(
+        "\"mac\" is required with addresses: a delivered frame is "
+        "addressed to the pod's own MAC, and fd cannot read it from the "
+        "node");
+  }
   if (need_ident) {
     if (!r.ident) {
       return std::unexpected(
@@ -418,8 +644,8 @@ auto ParseEndpointRequest(std::string_view payload, bool need_ident)
 }
 
 auto AttachEndpoint(EndpointMgr& mgr, const ZoneBundleHandles& bundle,
-                    EndpointIdentityMap* map, const EndpointRequest& req)
-    -> json {
+                    EndpointIdentityMap* map, const EndpointRequest& req,
+                    EndpointAddressMap* addr_map) -> json {
   const auto t0 = std::chrono::steady_clock::now();
   auto zone = ResolveZone(bundle, req.zone);
   if (!zone) return Refusal(zone.error());
@@ -435,6 +661,19 @@ auto AttachEndpoint(EndpointMgr& mgr, const ZoneBundleHandles& bundle,
         "endpoint is a pod's own interface", req.ifname));
   }
 
+  // IV-A3: an address belongs to one endpoint. Checked before anything
+  // is written, against every endpoint but this interface's own record.
+  if (req.addrs) {
+    for (const auto& a : *req.addrs) {
+      const std::string owner = OwnerOf(mgr, a, req.ifname);
+      if (!owner.empty()) {
+        return Refusal(std::format(
+            "{} is endpoint '{}''s address; detach it, or attach it "
+            "without the address, first", a.Text(), owner));
+      }
+    }
+  }
+
   // Already attached: a relabel, or a veth made again under its name.
   auto it = mgr.endpoints.find(req.ifname);
   if (it != mgr.endpoints.end()) {
@@ -444,7 +683,18 @@ auto AttachEndpoint(EndpointMgr& mgr, const ZoneBundleHandles& bundle,
           "attaching it to '{}'", req.ifname, it->second.zone, *zone));
     }
     if (it->second.ifindex == ifindex) {
-      const uint32_t before = it->second.ident;
+      Endpoint& ep = it->second;
+      const uint32_t before = ep.ident;
+      Endpoint next = ep;
+      next.ident = ident;
+      if (req.addrs) next.addrs = *req.addrs;
+      if (req.mac) next.mac = *req.mac;
+      if (!next.addrs.empty() && next.mac == Mac{}) {
+        return Refusal(std::format(
+            "{}: addresses need the pod's \"mac\"", req.ifname));
+      }
+      const bool readdressed =
+          next.addrs != ep.addrs || next.mac != ep.mac;
       if (map != nullptr && before != ident) {
         int err = map->Set(ifindex, ident);
         if (err) {
@@ -452,21 +702,44 @@ auto AttachEndpoint(EndpointMgr& mgr, const ZoneBundleHandles& bundle,
                                    req.ifname, Errno(err)));
         }
       }
-      it->second.ident = ident;
+      // Every address entry carries the identity, so a relabel rewrites
+      // them all; addresses dropped from the set go after the new ones
+      // are in.
+      if (before != ident || readdressed) {
+        auto written = WriteAddrs(addr_map, bundle, next);
+        if (!written) {
+          if (map != nullptr && before != ident) map->Set(ifindex, before);
+          return Refusal(std::format("relabel {}: {}", req.ifname,
+                                     written.error()));
+        }
+        std::vector<EndpointAddr> gone;
+        for (const auto& a : ep.addrs) {
+          if (std::find(next.addrs.begin(), next.addrs.end(), a) ==
+              next.addrs.end()) {
+            gone.push_back(a);
+          }
+        }
+        EraseAddrs(addr_map, gone);
+      }
+      ep = next;
       WriteEndpointRecord(mgr);
       spdlog::info("endpoint audit: relabel {} (ifindex {}) {} -> {} in {} "
-                   "({} us)", req.ifname, ifindex, before, ident, *zone,
-                   SinceUs(t0));
+                   "addrs {}{} ({} us)", req.ifname, ifindex, before,
+                   ident, *zone, AddrsJson(ep.addrs).dump(),
+                   readdressed ? " (readdressed)" : "", SinceUs(t0));
       return json{{"ok", true}, {"endpoint", req.ifname},
                   {"ifindex", ifindex}, {"ident", ident},
                   {"previous_ident", before}, {"zone", *zone},
-                  {"relabelled", before != ident}, {"attached", false},
-                  {"mode", TcModeName(it->second.mode)},
+                  {"relabelled", before != ident},
+                  {"readdressed", readdressed}, {"attached", false},
+                  {"addrs", AddrsJson(ep.addrs)},
+                  {"mode", TcModeName(ep.mode)},
                   {"elapsed_us", SinceUs(t0)}};
     }
     spdlog::info("endpoint audit: {} was ifindex {} and is now {}; the "
                  "old record is dropped", req.ifname, it->second.ifindex,
                  ifindex);
+    EraseAddrs(addr_map, it->second.addrs);
     if (map != nullptr) map->Erase(it->second.ifindex);
     mgr.endpoints.erase(it);
   }
@@ -484,6 +757,25 @@ auto AttachEndpoint(EndpointMgr& mgr, const ZoneBundleHandles& bundle,
   ep.ifindex = ifindex;
   ep.ident = ident;
   ep.zone = *zone;
+  if (req.addrs) ep.addrs = *req.addrs;
+  if (req.mac) ep.mac = *req.mac;
+  if (!ep.addrs.empty()) {
+    if (bundle.endpoint_addr_max > 0 &&
+        AddrCount(mgr) + ep.addrs.size() > bundle.endpoint_addr_max) {
+      return Refusal(std::format(
+          "{} endpoint addresses are recorded and the address maps hold "
+          "{}; refusing rather than evicting one", AddrCount(mgr),
+          bundle.endpoint_addr_max));
+    }
+    // The source a delivered frame carries: the node's side of the veth,
+    // as a frame the kernel routed to the pod would.
+    auto host_mac = mgr.MacOf(req.ifname);
+    if (!host_mac) {
+      return Refusal(std::format("attach {}: cannot read its MAC",
+                                 req.ifname));
+    }
+    ep.host_mac = *host_mac;
+  }
   ep.mode = mgr.Mode();
   auto& k = mgr.Kernel(ep.mode);
 
@@ -520,27 +812,46 @@ auto AttachEndpoint(EndpointMgr& mgr, const ZoneBundleHandles& bundle,
     }
     hooks.emplace_back(TcHookName(hook));
   }
+  // IV-A3: the addresses last. From here other pods' deliveries reach
+  // this veth, and its egress program is already on to police them.
+  auto written = WriteAddrs(addr_map, bundle, ep);
+  if (!written) {
+    for (TcHook h : kHooks) UnbindHook(k, ifindex, h);
+    if (ep.created_qdisc) k.Release(ifindex);
+    if (map != nullptr) map->Erase(ifindex);
+    return Refusal(std::format("attach {}: {}", req.ifname, written.error()));
+  }
   mgr.endpoints[req.ifname] = ep;
   if (!WriteEndpointRecord(mgr)) {
     spdlog::warn("endpoints: cannot write {}; a restart will not adopt {}",
                  mgr.record_path, req.ifname);
   }
   spdlog::info("endpoint audit: attach {} (ifindex {}) ident {} zone {} "
-               "via {} [{}] ({} attached, {} us)", req.ifname, ifindex,
-               ident, *zone, TcModeName(ep.mode),
+               "via {} [{}] addrs {} ({} attached, {} us)", req.ifname,
+               ifindex, ident, *zone, TcModeName(ep.mode),
                hooks.empty() ? "" : hooks.front() +
                    (hooks.size() > 1 ? ", " + hooks.back() : ""),
-               mgr.endpoints.size(), SinceUs(t0));
-  return json{{"ok", true}, {"endpoint", req.ifname}, {"ifindex", ifindex},
-              {"ident", ident}, {"zone", *zone}, {"attached", true},
-              {"relabelled", false}, {"hooks", hooks},
-              {"mode", TcModeName(ep.mode)},
-              {"endpoints", mgr.endpoints.size()},
-              {"elapsed_us", SinceUs(t0)}};
+               AddrsJson(ep.addrs).dump(), mgr.endpoints.size(),
+               SinceUs(t0));
+  json reply{{"ok", true}, {"endpoint", req.ifname}, {"ifindex", ifindex},
+             {"ident", ident}, {"zone", *zone}, {"attached", true},
+             {"relabelled", false}, {"hooks", hooks},
+             {"addrs", AddrsJson(ep.addrs)},
+             {"mode", TcModeName(ep.mode)},
+             {"endpoints", mgr.endpoints.size()},
+             {"elapsed_us", SinceUs(t0)}};
+  if (!ep.addrs.empty()) {
+    reply["mac"] = MacText(ep.mac);
+    reply["host_mac"] = MacText(ep.host_mac);
+    // Recorded either way; delivered to only when the policy delivers.
+    reply["deliverable"] = addr_map != nullptr;
+  }
+  return reply;
 }
 
 auto DetachEndpoint(EndpointMgr& mgr, EndpointIdentityMap* map,
-                    const std::string& ifname) -> json {
+                    const std::string& ifname, EndpointAddressMap* addr_map)
+    -> json {
   const auto t0 = std::chrono::steady_clock::now();
   auto it = mgr.endpoints.find(ifname);
   if (it == mgr.endpoints.end()) {
@@ -549,10 +860,13 @@ auto DetachEndpoint(EndpointMgr& mgr, EndpointIdentityMap* map,
                 {"elapsed_us", SinceUs(t0)}};
   }
   const Endpoint ep = it->second;
-  // Programs off first, identity last: the reverse of the attach, so no
-  // packet of this interface is judged as world while it is policed.
-  // An interface that no longer exists (the pod's veth went with it)
-  // has nothing left to detach; the record and the entry still go.
+  // Addresses first (IV-A3), so no delivery finds this veth's egress
+  // hook empty; then programs; identity last: the reverse of the
+  // attach, so no packet of this interface is judged as world while it
+  // is policed. An interface that no longer exists (the pod's veth went
+  // with it) has nothing left to detach; the record and the entries
+  // still go.
+  EraseAddrs(addr_map, ep.addrs);
   if (mgr.IfIndex(ep.ifname) == ep.ifindex) UnbindEndpoint(mgr, ep);
   if (map != nullptr) map->Erase(ep.ifindex);
   mgr.endpoints.erase(it);
@@ -588,21 +902,34 @@ auto ListEndpoints(EndpointMgr& mgr, const ZoneBundleHandles& bundle)
           json{{"program", prog->name}, {"prog_id", prog->prog_id},
                {"attached", ours}};
     }
-    rows.push_back(json{{"endpoint", name}, {"ifindex", ep.ifindex},
-                        {"ident", ep.ident}, {"zone", ep.zone},
-                        {"mode", TcModeName(ep.mode)},
-                        {"present", present}, {"hooks", hooks}});
+    json row{{"endpoint", name}, {"ifindex", ep.ifindex},
+             {"ident", ep.ident}, {"zone", ep.zone},
+             {"mode", TcModeName(ep.mode)},
+             {"present", present}, {"hooks", hooks},
+             {"addrs", AddrsJson(ep.addrs)}};
+    if (!ep.addrs.empty()) {
+      row["mac"] = MacText(ep.mac);
+      row["host_mac"] = MacText(ep.host_mac);
+    }
+    rows.push_back(std::move(row));
   }
   json zones = json::array();
   for (const auto& z : bundle.endpoint_zones) zones.push_back(z);
-  return json{{"endpoints", rows}, {"zones", zones},
-              {"capacity", bundle.endpoint_map_max},
-              {"mode", mgr.mode ? std::string(TcModeName(*mgr.mode))
-                                : std::string("undecided")}};
+  json reply{{"endpoints", rows}, {"zones", zones},
+             {"capacity", bundle.endpoint_map_max},
+             {"delivers", bundle.endpoint_addr4_fd >= 0 ||
+                              bundle.endpoint_addr6_fd >= 0},
+             {"mode", mgr.mode ? std::string(TcModeName(*mgr.mode))
+                               : std::string("undecided")}};
+  if (bundle.endpoint_stats_fd >= 0) {
+    reply["delivery"] = ReadDeliveryStats(bundle.endpoint_stats_fd);
+  }
+  return reply;
 }
 
 auto RebindEndpoints(EndpointMgr& mgr, const ZoneBundleHandles& bundle,
-                     EndpointIdentityMap* map) -> EndpointRebindReport {
+                     EndpointIdentityMap* map,
+                     EndpointAddressMap* addr_map) -> EndpointRebindReport {
   EndpointRebindReport report;
   std::vector<std::string> drop;
   for (auto& entry : mgr.endpoints) {
@@ -652,7 +979,17 @@ auto RebindEndpoints(EndpointMgr& mgr, const ZoneBundleHandles& bundle,
         break;
       }
     }
-    if (ok) ++report.moved;
+    if (!ok) continue;
+    // IV-A3: into the new bundle's address maps once its programs are
+    // on, under the zone id the new bundle gives the zone.
+    auto written = WriteAddrs(addr_map, bundle, ep);
+    if (!written) {
+      UnbindEndpoint(mgr, ep);
+      if (map != nullptr) map->Erase(ep.ifindex);
+      give_up(written.error());
+      continue;
+    }
+    ++report.moved;
   }
   for (const auto& name : drop) mgr.endpoints.erase(name);
   for (const auto& why : report.dropped) {
@@ -662,8 +999,10 @@ auto RebindEndpoints(EndpointMgr& mgr, const ZoneBundleHandles& bundle,
   return report;
 }
 
-auto DetachAllEndpoints(EndpointMgr& mgr, EndpointIdentityMap* map) -> void {
+auto DetachAllEndpoints(EndpointMgr& mgr, EndpointIdentityMap* map,
+                        EndpointAddressMap* addr_map) -> void {
   for (const auto& [name, ep] : mgr.endpoints) {
+    EraseAddrs(addr_map, ep.addrs);
     if (mgr.IfIndex(name) == ep.ifindex) UnbindEndpoint(mgr, ep);
     if (map != nullptr) map->Erase(ep.ifindex);
     spdlog::info("endpoint audit: detach {} (ifindex {}): fd stopping",
@@ -694,6 +1033,16 @@ auto ReadEndpointRecord(EndpointMgr& mgr) -> bool {
                     ? TcMode::kClsact
                     : TcMode::kTcx;
       ep.created_qdisc = r.value("created_qdisc", false);
+      for (const auto& a : r.value("addrs", json::array())) {
+        if (!a.is_string()) continue;
+        if (auto parsed = ParseEndpointAddr(a.get<std::string>())) {
+          ep.addrs.push_back(*parsed);
+        }
+      }
+      if (auto m = ParseMac(r.value("mac", std::string{}))) ep.mac = *m;
+      if (auto m = ParseMac(r.value("host_mac", std::string{}))) {
+        ep.host_mac = *m;
+      }
       if (ep.ifname.empty() || ep.ifindex <= 0 || ep.ident == 0) continue;
       mgr.endpoints[ep.ifname] = ep;
     }
@@ -710,10 +1059,16 @@ auto WriteEndpointRecord(const EndpointMgr& mgr) -> bool {
   if (mgr.record_path.empty()) return true;
   json rows = json::array();
   for (const auto& [name, ep] : mgr.endpoints) {
-    rows.push_back(json{{"ifname", name}, {"ifindex", ep.ifindex},
-                        {"ident", ep.ident}, {"zone", ep.zone},
-                        {"mode", TcModeName(ep.mode)},
-                        {"created_qdisc", ep.created_qdisc}});
+    json row{{"ifname", name}, {"ifindex", ep.ifindex},
+             {"ident", ep.ident}, {"zone", ep.zone},
+             {"mode", TcModeName(ep.mode)},
+             {"created_qdisc", ep.created_qdisc}};
+    if (!ep.addrs.empty()) {
+      row["addrs"] = AddrsJson(ep.addrs);
+      row["mac"] = MacText(ep.mac);
+      row["host_mac"] = MacText(ep.host_mac);
+    }
+    rows.push_back(std::move(row));
   }
   const std::string tmp = mgr.record_path + ".tmp";
   {
