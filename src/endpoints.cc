@@ -562,6 +562,51 @@ auto EndpointMgr::IfIndex(const std::string& name) const -> int {
   return static_cast<int>(if_nametoindex(name.c_str()));
 }
 
+auto EndpointMgr::WriteZoneAddr(int fd, uint32_t addr) const -> int {
+  if (write_zone_addr) return write_zone_addr(fd, addr);
+  uint32_t key = 0;
+  FwlNatCfg cfg{addr};
+  return bpf_map_update_elem(fd, &key, &cfg, BPF_ANY) ? -errno : 0;
+}
+
+auto ZoneAddress(const EndpointMgr& mgr, const std::string& zone)
+    -> uint32_t {
+  for (const auto& [name, ep] : mgr.endpoints) {
+    if (ep.zone != zone) continue;
+    for (const auto& a : ep.addrs) {
+      if (a.family != AF_INET) continue;
+      uint32_t addr = 0;
+      std::memcpy(&addr, a.bytes.data(), sizeof(addr));
+      return addr;
+    }
+  }
+  return 0;
+}
+
+auto WriteZoneAddresses(const EndpointMgr& mgr,
+                        const ZoneBundleHandles& bundle) -> void {
+  for (const auto& [zone, fds] : bundle.endpoint_nat_cfg) {
+    const uint32_t addr = ZoneAddress(mgr, zone);
+    char text[INET_ADDRSTRLEN] = {};
+    inet_ntop(AF_INET, &addr, text, sizeof(text));
+    for (int fd : fds) {
+      int err = mgr.WriteZoneAddr(fd, addr);
+      if (err) {
+        spdlog::error("endpoints zone '{}': cannot write its address {} "
+                      "(map fd {}): {}; it does not translate until it "
+                      "is written", zone, text, fd, Errno(err));
+      }
+    }
+    if (addr == 0) {
+      spdlog::warn("endpoints zone '{}' translates sources and no "
+                   "endpoint attached to it has an IPv4 address: nothing "
+                   "is masqueraded or sent on until one is", zone);
+    } else {
+      spdlog::info("endpoints zone '{}' address {}", zone, text);
+    }
+  }
+}
+
 auto EndpointMgr::MacOf(const std::string& name) const -> std::optional<Mac> {
   if (mac_of) return mac_of(name);
   int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
@@ -759,6 +804,7 @@ auto AttachEndpoint(EndpointMgr& mgr, const ZoneBundleHandles& bundle,
         EraseAddrs(addr_map, gone);
       }
       ep = next;
+      if (readdressed) WriteZoneAddresses(mgr, bundle);
       WriteEndpointRecord(mgr);
       spdlog::info("endpoint audit: relabel {} (ifindex {}) {} -> {} in {} "
                    "addrs {}{} ({} us)", req.ifname, ifindex, before,
@@ -859,6 +905,7 @@ auto AttachEndpoint(EndpointMgr& mgr, const ZoneBundleHandles& bundle,
     return Refusal(std::format("attach {}: {}", req.ifname, written.error()));
   }
   mgr.endpoints[req.ifname] = ep;
+  if (!ep.addrs.empty()) WriteZoneAddresses(mgr, bundle);
   if (!WriteEndpointRecord(mgr)) {
     spdlog::warn("endpoints: cannot write {}; a restart will not adopt {}",
                  mgr.record_path, req.ifname);
@@ -979,6 +1026,16 @@ auto ListEndpoints(EndpointMgr& mgr, const ZoneBundleHandles& bundle)
   if (bundle.endpoint_guard_fd >= 0) {
     reply["spoofed"] = ReadGuardStats(bundle.endpoint_guard_fd);
   }
+  // Masquerade: each translating zone's address, as its programs read
+  // it ("" for none).
+  json nat = json::object();
+  for (const auto& [zone, fds] : bundle.endpoint_nat_cfg) {
+    const uint32_t addr = ZoneAddress(mgr, zone);
+    char text[INET_ADDRSTRLEN] = {};
+    if (addr != 0) inet_ntop(AF_INET, &addr, text, sizeof(text));
+    nat[zone] = std::string(text);
+  }
+  reply["zone_addresses"] = nat;
   return reply;
 }
 
@@ -987,6 +1044,9 @@ auto RebindEndpoints(EndpointMgr& mgr, const ZoneBundleHandles& bundle,
                      EndpointAddressMap* addr_map) -> EndpointRebindReport {
   EndpointRebindReport report;
   std::vector<std::string> drop;
+  // The new bundle's address slots are new maps: written before any of
+  // its programs goes on a hook, so none of them runs without one.
+  WriteZoneAddresses(mgr, bundle);
   for (auto& entry : mgr.endpoints) {
     const std::string& name = entry.first;
     Endpoint& ep = entry.second;

@@ -1402,6 +1402,7 @@ auto CloseZoneBundle(ZoneBundleHandles& handles) -> void {
   handles.endpoint_source_checked.clear();
   handles.endpoint_guard_fd = -1;
   handles.endpoint_zone_ids.clear();
+  handles.endpoint_nat_cfg.clear();
 }
 
 // See bpf_loader.h for what these two are for.
@@ -1618,6 +1619,16 @@ auto LoadEndpointPrograms(
       }
     }
   }
+  // Masquerade: zone -> the address slot of each of its objects.
+  std::map<std::string, std::vector<std::string>> nat_cfg_names;
+  if (em.contains("nat") && em["nat"].is_object()) {
+    for (const auto& [z, names] : em["nat"].items()) {
+      if (!names.is_array()) continue;
+      for (const auto& n : names) {
+        if (n.is_string()) nat_cfg_names[z].push_back(n.get<std::string>());
+      }
+    }
+  }
   for (const auto& p : EndpointProgramEntries(manifest)) {
     const std::string zone = p.value("zone", std::string{});
     const std::string hook_name = p.value("hook", std::string{});
@@ -1701,6 +1712,22 @@ auto LoadEndpointPrograms(
         !p["delivers"].empty()) {
       handles.endpoint_delivers = true;
     }
+    // The tc NAT shares the XDP NAT's table and tally: NatMgr sweeps
+    // and reports them whichever kind of object declared them.
+    if (handles.nat_fd < 0) {
+      int nf = FindMap(obj, "fwl_nat");
+      if (nf >= 0) handles.nat_fd = nf;
+    }
+    if (handles.nat_stats_fd < 0) {
+      int ns = FindMap(obj, "fwl_nat_stats");
+      if (ns >= 0) handles.nat_stats_fd = ns;
+    }
+    if (auto it = nat_cfg_names.find(zone); it != nat_cfg_names.end()) {
+      for (const auto& name : it->second) {
+        int cfg = FindMap(obj, name.c_str());
+        if (cfg >= 0) handles.endpoint_nat_cfg[zone].push_back(cfg);
+      }
+    }
     spdlog::info("loaded endpoints zone '{}' {} ({}, prog id {}); "
                  "attached at runtime", zone, hook_name, ep.name,
                  ep.prog_id);
@@ -1720,6 +1747,16 @@ auto LoadEndpointPrograms(
                     "'{}' / '{}' and no endpoint object declares them, so "
                     "every delivery would fall to the stack", bundle_dir,
                     addr4_name, addr6_name));
+  }
+  // A translating zone with no address slot would translate to nothing
+  // and say so on every packet; refusing the load says why first.
+  for (const auto& [zone, names] : nat_cfg_names) {
+    if (handles.endpoint_nat_cfg[zone].size() != names.size()) {
+      return Failed(
+          std::format("bundle {}: endpoints zone '{}' translates sources "
+                      "and its objects do not all declare its address "
+                      "slot", bundle_dir, zone));
+    }
   }
   // A zone whose source check reads maps no object declares would drop
   // everything its pods send; refusing the load says why first.

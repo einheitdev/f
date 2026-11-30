@@ -12,11 +12,14 @@
 
 #include <gtest/gtest.h>
 
+#include <arpa/inet.h>
 #include <sys/socket.h>
 
 #include <algorithm>
 #include <cerrno>
+#include <cstring>
 #include <filesystem>
+#include <format>
 #include <map>
 #include <memory>
 #include <optional>
@@ -847,6 +850,102 @@ TEST_F(EndpointsTest, ARelabelWithoutAZoneKeepsItsOwnAmongSeveral) {
   EXPECT_TRUE(fresh.contains("error")) << fresh.dump();
 }
 
+// Masquerade: a translating zone's address is the IPv4 address recorded
+// for the endpoint attached to it, written into the address slot of
+// each of its objects.
+class ZoneAddressTest : public EndpointsTest {
+ protected:
+  void SetUp() override {
+    EndpointsTest::SetUp();
+    mgr_.write_zone_addr = [this](int fd, uint32_t addr) {
+      char text[INET_ADDRSTRLEN] = {};
+      inet_ntop(AF_INET, &addr, text, sizeof(text));
+      writes_.push_back(std::format("{}={}", fd, text));
+      return 0;
+    };
+  }
+
+  /// A pods zone, and an uplink zone whose two objects translate.
+  static auto UplinkBundle() -> ZoneBundleHandles {
+    auto b = Bundle();
+    b.endpoint_zones = {"pods", "uplink"};
+    b.endpoint_zone_ids["uplink"] = 0x1234u;
+    b.endpoint_nat_cfg["uplink"] = {41, 42};
+    return b;
+  }
+
+  std::vector<std::string> writes_;
+};
+
+TEST_F(ZoneAddressTest, AnAttachWithAnAddressGivesTheZoneIt) {
+  auto b = UplinkBundle();
+  EndpointRequest r;
+  r.ifname = "up0";
+  r.ident = 1;
+  r.zone = "uplink";
+  r.addrs = std::vector<EndpointAddr>{*ParseEndpointAddr("172.18.0.3")};
+  r.mac = ParseMac("02:42:ac:12:00:03");
+  auto reply = AttachEndpoint(mgr_, b, &map_, r, &addrs_);
+  ASSERT_TRUE(reply.value("ok", false)) << reply.dump();
+  EXPECT_EQ(writes_, (std::vector<std::string>{"41=172.18.0.3",
+                                               "42=172.18.0.3"}));
+  uint32_t want = 0;
+  std::memcpy(&want, r.addrs->front().bytes.data(), sizeof(want));
+  EXPECT_EQ(ZoneAddress(mgr_, "uplink"), want);
+  EXPECT_EQ(ListEndpoints(mgr_, b)["zone_addresses"]["uplink"],
+            "172.18.0.3");
+}
+
+TEST_F(ZoneAddressTest, APodsAddressIsNotTheUplinksAndNoAddressIsZero) {
+  auto b = UplinkBundle();
+  EndpointRequest r;
+  r.ifname = "vapi";
+  r.ident = 2000;
+  r.zone = "pods";
+  r.addrs = std::vector<EndpointAddr>{*ParseEndpointAddr("10.244.0.20")};
+  r.mac = ParseMac("02:00:00:00:02:02");
+  ASSERT_TRUE(AttachEndpoint(mgr_, b, &map_, r, &addrs_).value("ok", false));
+  // The pods zone translates nothing; the uplink has no endpoint yet.
+  EXPECT_EQ(writes_, (std::vector<std::string>{"41=0.0.0.0",
+                                               "42=0.0.0.0"}));
+  EXPECT_EQ(ZoneAddress(mgr_, "uplink"), 0u);
+  EXPECT_EQ(ListEndpoints(mgr_, b)["zone_addresses"]["uplink"], "");
+}
+
+TEST_F(ZoneAddressTest, ARebindWritesTheNewSlotsBeforeAnyProgram) {
+  auto b = UplinkBundle();
+  EndpointRequest r;
+  r.ifname = "up0";
+  r.ident = 1;
+  r.zone = "uplink";
+  r.addrs = std::vector<EndpointAddr>{*ParseEndpointAddr("172.18.0.3")};
+  r.mac = ParseMac("02:42:ac:12:00:03");
+  ASSERT_TRUE(AttachEndpoint(mgr_, b, &map_, r, &addrs_).value("ok", false));
+  writes_.clear();
+  log_.clear();
+  auto next = Bundle(201, 202);
+  next.endpoint_zones = {"pods", "uplink"};
+  next.endpoint_zone_ids["uplink"] = 0x1234u;
+  next.endpoint_nat_cfg["uplink"] = {51, 52};
+  mgr_.write_zone_addr = [this](int fd, uint32_t addr) {
+    char text[INET_ADDRSTRLEN] = {};
+    inet_ntop(AF_INET, &addr, text, sizeof(text));
+    log_.push_back(std::format("zone addr {}={}", fd, text));
+    return 0;
+  };
+  auto report = RebindEndpoints(mgr_, next, &map_, &addrs_);
+  EXPECT_EQ(report.moved, 1u);
+  ASSERT_GE(log_.size(), 2u);
+  EXPECT_EQ(log_[0], "zone addr 51=172.18.0.3");
+  EXPECT_EQ(log_[1], "zone addr 52=172.18.0.3");
+}
+
+TEST_F(ZoneAddressTest, AZoneThatDoesNotTranslateIsNeverWritten) {
+  ASSERT_TRUE(AttachAt("vapi", 2000, {"10.244.0.20"}, Bundle())
+                  .value("ok", false));
+  EXPECT_TRUE(writes_.empty());
+  EXPECT_TRUE(ListEndpoints(mgr_, Bundle())["zone_addresses"].empty());
+}
 
 }  // namespace
 }  // namespace f

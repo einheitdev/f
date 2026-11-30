@@ -235,6 +235,10 @@ struct EndpointMgr {
   std::function<bool()> tcx_available;
   /// Injected for the tests; SIOCGIFHWADDR otherwise.
   std::function<std::optional<Mac>(const std::string&)> mac_of;
+  /// Injected for the tests; a write of slot 0 of the `fwl_nat_cfg_*`
+  /// map `fd` otherwise. Masquerade: `addr` (network order, 0 for none)
+  /// is the zone's address. Returns 0 or -errno.
+  std::function<int(int fd, uint32_t addr)> write_zone_addr;
 
   /// The kernel for `m`, made on first use.
   auto Kernel(TcMode m) const -> TcKernel&;
@@ -244,7 +248,22 @@ struct EndpointMgr {
   auto IfIndex(const std::string& name) const -> int;
   /// The MAC of `name`, or nullopt.
   auto MacOf(const std::string& name) const -> std::optional<Mac>;
+  /// Write `addr` into the address slot `fd` (write_zone_addr).
+  auto WriteZoneAddr(int fd, uint32_t addr) const -> int;
 };
+
+/// Masquerade: the address an endpoints zone that translates sources
+/// has -- the first IPv4 address of the first endpoint (by interface
+/// name) attached to it with one -- network order, or 0.
+auto ZoneAddress(const EndpointMgr& mgr, const std::string& zone)
+    -> uint32_t;
+
+/// Write every translating zone's address (ZoneAddress) into its
+/// objects' address slots (`ZoneBundleHandles::endpoint_nat_cfg`).
+/// Called after an attach or relabel, and by a rebind before the new
+/// programs go on, so a reload never runs them without an address.
+auto WriteZoneAddresses(const EndpointMgr& mgr,
+                        const ZoneBundleHandles& bundle) -> void;
 
 /// `{"ifname": ..., "ident": N, "zone": ..., "addrs": [...], "mac": ...}`;
 /// `zone` optional when the bundle declares exactly one endpoints zone.
