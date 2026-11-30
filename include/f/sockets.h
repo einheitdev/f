@@ -13,7 +13,9 @@
 ///     before the kernel routes anything, choosing it with the per-packet
 ///     path's own selection over the same pinned maps;
 ///   * `recvmsg4` / `getpeername4` give the application the frontend
-///     back.
+///     back;
+///   * with IPv6 Services (`services6`), `connect6` / `sendmsg6` /
+///     `recvmsg6` / `getpeername6` do the same for IPv6 sockets.
 ///
 /// `fd` attaches the four to one cgroup v2 directory -- the node's root,
 /// `sockets.cgroup` in fd.yaml -- so every process beneath it is
@@ -57,10 +59,14 @@ namespace f {
 /// The cgroup `fd` attaches to when fd.yaml names none.
 inline constexpr std::string_view kDefaultSocketCgroup = "/sys/fs/cgroup";
 
-/// Every socket hook, in attach order.
+/// Every socket hook, in attach order. A bundle without IPv6 Services
+/// has programs for the first four only; the IPv6 four are still swept
+/// of `fd`'s programs when it detaches, or when it attaches such a
+/// bundle after one that had them.
 inline constexpr SockHook kSockHooks[] = {
-    SockHook::kConnect4, SockHook::kSendmsg4, SockHook::kRecvmsg4,
-    SockHook::kGetpeername4};
+    SockHook::kConnect4, SockHook::kSendmsg4,    SockHook::kRecvmsg4,
+    SockHook::kGetpeername4, SockHook::kConnect6, SockHook::kSendmsg6,
+    SockHook::kRecvmsg6, SockHook::kGetpeername6};
 
 /// The kernel's attach type for a hook (BPF_CGROUP_INET4_CONNECT, ...).
 auto SockAttachType(SockHook hook) -> int;

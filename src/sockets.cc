@@ -151,6 +151,14 @@ auto SockAttachType(SockHook hook) -> int {
       return BPF_CGROUP_UDP4_RECVMSG;
     case SockHook::kGetpeername4:
       return BPF_CGROUP_INET4_GETPEERNAME;
+    case SockHook::kConnect6:
+      return BPF_CGROUP_INET6_CONNECT;
+    case SockHook::kSendmsg6:
+      return BPF_CGROUP_UDP6_SENDMSG;
+    case SockHook::kRecvmsg6:
+      return BPF_CGROUP_UDP6_RECVMSG;
+    case SockHook::kGetpeername6:
+      return BPF_CGROUP_INET6_GETPEERNAME;
   }
   return -1;
 }
@@ -261,6 +269,18 @@ auto AttachSockets(SocketMgr& mgr, const ZoneBundleHandles& bundle)
       }
     }
     mgr.attached[p.hook] = p.prog_id;
+  }
+  // A hook this bundle has no program for (the IPv6 four, after a
+  // bundle that had IPv6 Services) loses ours: a program left there
+  // would translate with maps nothing writes any more.
+  for (auto hook : kSockHooks) {
+    if (now.contains(hook)) continue;
+    auto q = k.Query(cg.get(), hook);
+    if (!q) continue;
+    for (const auto& a : *q) {
+      if (IsFwlSockProgramName(a.name)) k.Detach(cg.get(), hook, a.id);
+    }
+    mgr.attached.erase(hook);
   }
   mgr.netns = *cookie;
   spdlog::info("sockets: zone '{}' translated for the sockets of {} "

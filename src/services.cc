@@ -86,19 +86,41 @@ auto SvcFlowHash(uint32_t src, uint32_t dst, uint16_t sport,
   return SvcMix32(h ^ proto);
 }
 
-auto SvcPopulation(std::vector<SvcBackend> backends, uint32_t slots)
-    -> std::vector<SvcBackend> {
+auto SvcScore6(uint32_t slot, const SvcBackend6& backend) -> uint32_t {
+  uint32_t h = SvcMix32(kSeed ^ slot);
+  for (uint32_t w : backend.ip) h = SvcMix32(h ^ w);
+  return SvcMix32(h ^ backend.port);
+}
+
+auto SvcFlowHash6(const std::array<uint32_t, 4>& src,
+                  const std::array<uint32_t, 4>& dst, uint16_t sport,
+                  uint16_t dport, uint8_t proto, bool affinity)
+    -> uint32_t {
+  uint32_t h = kSeed;
+  for (uint32_t w : src) h = SvcMix32(h ^ w);
+  for (uint32_t w : dst) h = SvcMix32(h ^ w);
+  const uint32_t sp = affinity ? 0 : sport;
+  h = SvcMix32(h ^ ((sp << 16) | dport));
+  return SvcMix32(h ^ proto);
+}
+
+namespace {
+
+// The rendezvous fill, for either family's backend and score.
+template <typename B, typename Score>
+auto Populate(std::vector<B> backends, uint32_t slots, Score score)
+    -> std::vector<B> {
   std::sort(backends.begin(), backends.end());
   backends.erase(std::unique(backends.begin(), backends.end()),
                  backends.end());
-  std::vector<SvcBackend> out;
+  std::vector<B> out;
   if (backends.empty()) return out;
   out.reserve(slots);
   for (uint32_t s = 0; s < slots; ++s) {
-    const SvcBackend* best = &backends[0];
-    uint32_t best_score = SvcScore(s, *best);
+    const B* best = &backends[0];
+    uint32_t best_score = score(s, *best);
     for (size_t i = 1; i < backends.size(); ++i) {
-      const uint32_t sc = SvcScore(s, backends[i]);
+      const uint32_t sc = score(s, backends[i]);
       // Strictly greater: on a tie the smaller backend, first in
       // sorted order, keeps the slot.
       if (sc > best_score) {
@@ -109,6 +131,24 @@ auto SvcPopulation(std::vector<SvcBackend> backends, uint32_t slots)
     out.push_back(*best);
   }
   return out;
+}
+
+}  // namespace
+
+auto SvcPopulation(std::vector<SvcBackend> backends, uint32_t slots)
+    -> std::vector<SvcBackend> {
+  return Populate(std::move(backends), slots,
+                  [](uint32_t s, const SvcBackend& b) {
+                    return SvcScore(s, b);
+                  });
+}
+
+auto SvcPopulation6(std::vector<SvcBackend6> backends, uint32_t slots)
+    -> std::vector<SvcBackend6> {
+  return Populate(std::move(backends), slots,
+                  [](uint32_t s, const SvcBackend6& b) {
+                    return SvcScore6(s, b);
+                  });
 }
 
 auto SvcLbValue(const std::vector<SvcBackend>& table, uint32_t slots,
@@ -122,6 +162,40 @@ auto SvcLbValue(const std::vector<SvcBackend>& table, uint32_t slots,
     std::memcpy(out.data() + 8 + 8 * i + 4, &port, sizeof(port));
   }
   return out;
+}
+
+auto SvcLb6Value(const std::vector<SvcBackend6>& table, uint32_t slots,
+                 uint32_t count) -> std::vector<uint8_t> {
+  std::vector<uint8_t> out(8 + 20 * static_cast<size_t>(slots), 0);
+  std::memcpy(out.data(), &count, sizeof(count));
+  for (size_t i = 0; i < table.size() && i < slots; ++i) {
+    uint8_t* slot = out.data() + 8 + 20 * i;
+    for (size_t w = 0; w < 4; ++w) {
+      const uint32_t be = htonl(table[i].ip[w]);
+      std::memcpy(slot + 4 * w, &be, sizeof(be));
+    }
+    const uint16_t port = htons(table[i].port);
+    std::memcpy(slot + 16, &port, sizeof(port));
+  }
+  return out;
+}
+
+auto SvcBackend6FromKey(const TableKey& key)
+    -> std::pair<uint32_t, SvcBackend6> {
+  uint32_t number = 0;
+  SvcBackend6 b;
+  if (key.size() >= 22) {
+    std::memcpy(&number, key.data(), sizeof(number));
+    for (size_t w = 0; w < 4; ++w) {
+      uint32_t be = 0;
+      std::memcpy(&be, key.data() + 4 + 4 * w, sizeof(be));
+      b.ip[w] = ntohl(be);
+    }
+    uint16_t port = 0;
+    std::memcpy(&port, key.data() + 20, sizeof(port));
+    b.port = ntohs(port);
+  }
+  return {number, b};
 }
 
 auto SvcBackendFromKey(const TableKey& key)
@@ -141,13 +215,20 @@ auto MakeBpfSvcLbMap(int map_fd) -> std::unique_ptr<SvcLbMap> {
   return std::make_unique<BpfSvcLbMap>(map_fd);
 }
 
-auto SyncSvcLb(SvcLbMap& lb, uint32_t slots,
-               const std::map<TableKey, uint32_t>& backends,
-               const std::set<uint32_t>* numbers)
+namespace {
+
+// SyncSvcLb for one family: B the backend, `from_key` its key reader,
+// `populate` and `value` its fill and map value.
+template <typename B, typename FromKey, typename Populate,
+          typename Value>
+auto SyncFamily(SvcLbMap& lb, uint32_t slots,
+                const std::map<TableKey, uint32_t>& backends,
+                const std::set<uint32_t>* numbers, FromKey from_key,
+                Populate populate, Value value)
     -> std::expected<SvcLbReport, std::string> {
-  std::map<uint32_t, std::vector<SvcBackend>> groups;
+  std::map<uint32_t, std::vector<B>> groups;
   for (const auto& [key, _] : backends) {
-    auto [number, b] = SvcBackendFromKey(key);
+    auto [number, b] = from_key(key);
     if (numbers != nullptr && !numbers->contains(number)) continue;
     groups[number].push_back(b);
   }
@@ -165,8 +246,8 @@ auto SyncSvcLb(SvcLbMap& lb, uint32_t slots,
   }
   SvcLbReport report;
   for (const auto& [number, bs] : groups) {
-    const auto table = SvcPopulation(bs, slots);
-    if (auto err = lb.Write(number, SvcLbValue(
+    const auto table = populate(bs, slots);
+    if (auto err = lb.Write(number, value(
             table, slots, static_cast<uint32_t>(bs.size())))) {
       return std::unexpected("service " + std::to_string(number) + ": " +
                              *err);
@@ -181,6 +262,22 @@ auto SyncSvcLb(SvcLbMap& lb, uint32_t slots,
     report.erased++;
   }
   return report;
+}
+
+}  // namespace
+
+auto SyncSvcLb(SvcLbMap& lb, uint32_t slots,
+               const std::map<TableKey, uint32_t>& backends,
+               const std::set<uint32_t>* numbers, bool v6)
+    -> std::expected<SvcLbReport, std::string> {
+  if (v6) {
+    return SyncFamily<SvcBackend6>(lb, slots, backends, numbers,
+                                   SvcBackend6FromKey, SvcPopulation6,
+                                   SvcLb6Value);
+  }
+  return SyncFamily<SvcBackend>(lb, slots, backends, numbers,
+                                SvcBackendFromKey, SvcPopulation,
+                                SvcLbValue);
 }
 
 }  // namespace f
