@@ -36,6 +36,7 @@ from f_agent import model
 from f_agent import node
 from f_agent import reconcile
 from f_agent import translate
+from f_agent import uninstall
 
 LOG = logging.getLogger("f-agent")
 
@@ -100,6 +101,7 @@ class Agent:
     self.allocator = allocator
     self.stop = threading.Event()
     self.conf_written = False
+    self.removing = False
 
   def once(self, cluster):
     """One reconciliation pass over `cluster`."""
@@ -122,7 +124,14 @@ class Agent:
       except Exception as exc:  # noqa: BLE001 - logged, retried next pass
         LOG.warning("routes: %s", exc)
     me = cluster.nodes.get(self.args.node_name)
-    if self.rec.ready and me and me.pod_cidr and self.args.cni_conf_dir:
+    # Sticky: once the pre-stop hook has decided f is being removed and
+    # taken the configuration away, this loop must not put it back in
+    # the moments before its own SIGTERM.
+    if not self.removing and uninstall.uninstalling(self.args.run_dir):
+      LOG.warning("cni: f is being removed; the configuration stays gone")
+      self.removing = True
+    if (self.rec.ready and me and me.pod_cidr and self.args.cni_conf_dir
+        and not self.removing):
       doc = node.conflist(me.pod_cidr, mtu=self.args.mtu,
                           zone=self.args.zone, socket=self.args.fd_socket)
       if node.write_conflist(self.args.cni_conf_dir, doc):
@@ -164,8 +173,6 @@ def build_parser():
                  help="this node's name (the downward API's spec.nodeName)")
   p.add_argument("--fd-socket", default="/run/f/control.sock")
   p.add_argument("--fwl", default="/usr/bin/fwl")
-  p.add_argument("--uplink", default=env("F_UPLINK", ""),
-                 help="the node's interface (default: the default route's)")
   p.add_argument("--zone", default="pods")
   p.add_argument("--mtu", type=int, default=int(env("F_MTU", "1500")))
   p.add_argument("--state-dir", default="/var/lib/f/agent")
@@ -173,6 +180,20 @@ def build_parser():
   p.add_argument("--compiled-dir", default="/var/lib/f/compiled")
   p.add_argument("--record-dir", default="/run/f/cni")
   p.add_argument("--cni-conf-dir", default="/etc/cni/net.d")
+  p.add_argument("--cni-bin-dir", default="/opt/cni/bin",
+                 help="where the plugin is installed (removed by "
+                      "--pre-stop on uninstall)")
+  p.add_argument("--run-dir", default="/run/f",
+                 help="fd's run directory, shared with fd")
+  p.add_argument("--daemonset", default=env("F_DAEMONSET", "f"),
+                 help="the DaemonSet this agent runs in")
+  p.add_argument("--namespace", default=env("POD_NAMESPACE", ""),
+                 help="its namespace (default: the service account's)")
+  p.add_argument("--pre-stop", action="store_true",
+                 help="the pod is stopping: if its DaemonSet is being "
+                      "deleted, remove the CNI configuration and plugin "
+                      "and tell fd to detach; then exit (the DaemonSet's "
+                      "preStop hook)")
   p.add_argument("--deliver", action="store_true",
                  help="deliver pod -> pod in the datapath (IV-A3); not "
                       "with kube-proxy (docs/kubernetes.md)")
@@ -193,19 +214,6 @@ def build_parser():
   p.add_argument("-v", "--verbose", action="store_true")
   return p
 
-def default_uplink():
-  """The interface of the default route, from /proc."""
-  try:
-    with open("/proc/net/route", encoding="ascii") as fh:
-      next(fh)
-      for line in fh:
-        f = line.split()
-        if f[1] == "00000000":
-          return f[0]
-  except (OSError, StopIteration, IndexError):
-    pass
-  return "eth0"
-
 def main(argv=None):
   """Entry point."""
   args = build_parser().parse_args(argv)
@@ -217,11 +225,24 @@ def main(argv=None):
     LOG.error("--node-name (or NODE_NAME) is required")
     return 2
   config = translate.Config(node_name=args.node_name,
-                            uplink=args.uplink or default_uplink(),
                             table_dir=args.table_dir, zone=args.zone,
                             deliver=args.deliver)
-  LOG.info("node %s, uplink %s, zone %s, delivery %s", config.node_name,
-           config.uplink, config.zone, "on" if config.deliver else "off")
+  LOG.info("node %s, zone %s, delivery %s", config.node_name,
+           config.zone, "on" if config.deliver else "off")
+  if args.pre_stop:
+    namespace = args.namespace
+    if not namespace:
+      try:
+        with open(os.path.join(kube.SA_DIR, "namespace"),
+                  encoding="utf-8") as fh:
+          namespace = fh.read().strip()
+      except OSError:
+        namespace = "kube-system"
+    client = kube.Client.in_cluster(args.api_host, args.api_port)
+    uninstall.pre_stop(client, namespace, args.daemonset,
+                       args.cni_conf_dir, args.cni_bin_dir, args.run_dir,
+                       node_name=args.node_name, routes=args.routes)
+    return 0
   fd = fdctl.FdClient(args.fd_socket)
   allocator = ids.Allocator(os.path.join(args.state_dir, "identities.json"))
   paths = reconcile.Paths(state_dir=args.state_dir,

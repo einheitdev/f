@@ -171,3 +171,41 @@ def test_the_oracle_catches_a_selector_without_its_namespace():
   finally:
     translate.PodSel.matches = real
   assert bad
+
+def test_a_pod_cannot_claim_another_pods_address():
+  """Per-endpoint anti-spoofing, through the generated policy.
+
+  A pod peer is judged by the sender's endpoint identity at its own
+  hook, but an ipBlock peer can only be judged by address: in "ipBlock
+  with an except, ingress" x/a admits 10.244.0.0/16 except node n2's
+  /24, and x/b (on n2) that sent as x/c would match the block. The
+  sender's @tc_ingress source check drops the forgery first, for every
+  pod outside the block.
+  """
+  case = next(c for c in CASES if c["name"] == "ipBlock with an except, "
+              "ingress")
+  cluster = oracle.cluster_from_doc(case_doc(case))
+  dp = oracle.Datapath(cluster, FWL)
+  inside = cluster.pods["x/c"].ip
+  for src in ("x/b", "y/a", "y/c", "z/b"):
+    dp.reset()
+    assert not dp.forged(oracle.End(pod=src), oracle.End(pod="x/a"),
+                         "TCP", 80, inside), src
+  # And the real x/c still reaches it.
+  dp.reset()
+  assert dp.send(oracle.End(pod="x/c"), oracle.End(pod="x/a"), "TCP",
+                 40000, 80)
+
+def test_without_the_source_check_a_forgery_gets_through():
+  """Vacuity: with the check gone, the same forgery is admitted."""
+  case = next(c for c in CASES if c["name"] == "ipBlock with an except, "
+              "ingress")
+  cluster = oracle.cluster_from_doc(case_doc(case))
+  dp = oracle.Datapath(cluster, FWL)
+  real = interpreter.check_endpoint_source
+  interpreter.check_endpoint_source = lambda packet, addrs: None
+  try:
+    assert dp.forged(oracle.End(pod="x/b"), oracle.End(pod="x/a"), "TCP",
+                     80, cluster.pods["x/c"].ip)
+  finally:
+    interpreter.check_endpoint_source = real
