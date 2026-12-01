@@ -26,7 +26,13 @@ transcript:
   7. `externalTrafficPolicy: Local` on the node with no backend is
      refused, on the node with one is answered and keeps the client;
   8. no compile for any of it: the internet traffic, the NodePorts, a
-     node's address in the `cluster` table.
+     node's address in the `cluster` table;
+  9. path MTU: a host beyond a 1280-byte link, routed through the other
+     node (a dummy device of that MTU in its container), is pinged from
+     a pod with 1400 bytes; the other node, a router here, answers
+     fragmentation needed to the pod's node's address, about the
+     masqueraded echo, and the pod's own routing cache then holds the
+     path MTU of 1280 -- it reached the pod, translated back.
 
 `--dual-stack` creates the cluster with `ipFamily: dual` (still no
 kube-proxy), makes the Services dual-stack and repeats the checks over
@@ -78,6 +84,10 @@ NODEPORT_CLUSTER = 30090
 NODEPORT_LOCAL = 30091
 INTERNET = "f-masq-internet"
 MASQ_PORTS = range(61440, 65536)
+# Check 9: a host beyond a narrow link, and that link's MTU.
+FAR_NET = "203.0.113.0/24"
+FAR_HOST = "203.0.113.7"
+FAR_MTU = 1280
 
 
 def workloads(nodes, dual_stack=False):
@@ -336,8 +346,60 @@ def scenario(run, results, docker, internet_ip, internet_ip6=None):
   results["8. none of it compiles: masquerade, NodePorts, the cluster "
           "table"] = (
     r2 == r1, f"reloads after the egress policies {r1}, at the end {r2}")
+
+  path_mtu(run, results, docker, nodes, node_ips, clients)
   if internet_ip6 is not None:
     scenario6(run, results, docker, internet_ip6, nodes, r1)
+
+
+def pod_netns(docker, node, pod_ip):
+  """The network namespace on kind node `node` holding `pod_ip`, or
+  None."""
+  names = subprocess.run([docker, "exec", node, "ip", "netns", "list"],
+                         capture_output=True, text=True,
+                         check=False).stdout.split()
+  for ns in (n for n in names if n.startswith("cni-")):
+    addrs = subprocess.run(
+      [docker, "exec", node, "ip", "-n", ns, "-4", "-o", "addr", "show"],
+      capture_output=True, text=True, check=False).stdout
+    if f" {pod_ip}/" in addrs:
+      return ns
+  return None
+
+
+def path_mtu(run, results, docker, nodes, node_ips, clients):
+  """Check 9: fragmentation needed about a masqueraded flow reaches the
+  pod. The first node routes FAR_NET into a dummy device of FAR_MTU, so
+  it is the router that cannot forward a larger packet; the second
+  node's pod pings a host there, its node masquerades the echo and
+  routes it through the first."""
+  router, sender = nodes[0], nodes[1]
+  pod, (pod_ip, _n) = next((c, v) for c, v in clients.items()
+                           if v[1] == sender)
+  for argv in (["ip", "link", "add", "fpmtu0", "mtu", str(FAR_MTU),
+                "type", "dummy"],
+               ["ip", "link", "set", "fpmtu0", "up"],
+               ["ip", "route", "replace", FAR_NET, "dev", "fpmtu0"]):
+    run.sh(docker, "exec", router, *argv)
+  run.sh(docker, "exec", sender, "ip", "route", "replace", FAR_NET, "via",
+         node_ips[router])
+  ns = pod_netns(docker, sender, pod_ip)
+  before = (run.sh(docker, "exec", sender, "ip", "-n", ns, "route", "get",
+                   FAR_HOST, quiet=True, check=False) if ns else "")
+  # One echo of 1400 bytes, DF set (Linux's default for ping): no answer
+  # is expected, only the router's error.
+  pod_exec(run, pod, "busybox", "ping", "-c", "1", "-W", "2", "-s", "1400",
+           FAR_HOST)
+  after = (run.sh(docker, "exec", sender, "ip", "-n", ns, "route", "get",
+                  FAR_HOST, quiet=True, check=False) if ns else "")
+  learned = re.search(r"\bmtu (\d+)", after)
+  results["9. path MTU: fragmentation needed about a pod's masqueraded "
+          "echo reaches the pod, whose routing cache then holds the "
+          "narrower link's MTU"] = (
+    ns is not None and "mtu" not in before and learned is not None
+    and int(learned.group(1)) == FAR_MTU,
+    f"{pod} on {sender} via {router}: before {before.strip()!r}; after "
+    f"{after.strip()!r}")
 
 
 def scenario6(run, results, docker, internet_ip6, nodes, r1):
@@ -522,7 +584,7 @@ def main():
              check=False)
       run.sh(args.docker, "rm", "-f", INTERNET, check=False)
   print()
-  ok = len(results) == (16 if args.dual_stack else 8)
+  ok = len(results) == (17 if args.dual_stack else 9)
   for name, (passed, detail) in results.items():
     print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
     ok &= passed

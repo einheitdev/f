@@ -30,7 +30,12 @@ either node runs iptables.
   9. what fd reports: the uplink zone's address, the masquerade tally
      (masqueraded, forwarded, reply_forwarded), the NAT collector on;
   10. a reload and an fd SIGKILL + restart keep a masqueraded
-     connection and keep masquerading.
+     connection and keep masquerading;
+  20. path MTU: the internet's link is 1280 bytes, so a pod's large TCP
+     segments (DF set) draw fragmentation needed from the router, sent
+     to node A's address; translated back to the pod, outer destination
+     and embedded source and port, they lower its path MTU and the
+     transfer completes.
 
 The same over IPv6, every pod and node dual-stack (a pod's /128 beside
 its /32, the link-local gateway `fe80::1` as a permanent neighbour; the
@@ -54,7 +59,7 @@ cluster6` and `services6`:
   19. fd reports the zone's IPv6 address, and an IPv6 connection
       survives a reload.
 
-`--ipv4-only` runs checks 0-10 on the IPv4-only policy instead.
+`--ipv4-only` runs checks 0-10 and 20 on the IPv4-only policy instead.
 Run once per attach mode (`--mode tcx`, `--mode clsact`, or both).
 Needs root. Attaches to nothing outside the namespaces it creates.
 """
@@ -479,8 +484,6 @@ def build_network6(servers):
   sh("ip", "-n", NET, "addr", "add", f"{NET_IP6}/64", "dev", "eth0", "nodad")
   sh("ip", "-n", NET, "-6", "route", "add", "default", "via",
      "2001:db8:7::1")
-  # The internet's link is narrower than the nodes' (path MTU, check 18).
-  sh("ip", "-n", ROUTER, "link", "set", "wan0", "mtu", "1280")
   for ns in (ROUTER, NODE_A, NODE_B):
     sh("ip", "netns", "exec", ns, "sysctl", "-qw",
        "net.ipv6.conf.all.forwarding=1")
@@ -533,6 +536,9 @@ def build_network():
      "name", "eth0", "netns", NET)
   sh("ip", "-n", ROUTER, "addr", "add", "198.51.100.1/24", "dev", "wan0")
   sh("ip", "-n", ROUTER, "link", "set", "wan0", "up")
+  # The internet's link is narrower than the nodes' (path MTU, checks 18
+  # and 20).
+  sh("ip", "-n", ROUTER, "link", "set", "wan0", "mtu", "1280")
   sh("ip", "-n", NET, "addr", "add", f"{NET_IP}/24", "dev", "eth0")
   sh("ip", "-n", NET, "link", "set", "eth0", "up")
   sh("ip", "-n", NET, "route", "add", "default", "via", "198.51.100.1")
@@ -695,6 +701,17 @@ def run(mode):
         f"zone_addresses={listed.get('zone_addresses')} stats={stats} "
         f"gc={'NAT mapping GC enabled' in log}")
 
+    # 20. Path MTU over IPv4: fragmentation needed, translated back.
+    before = fd.nat_stats().get("icmp_error", 0)
+    n = 60000
+    got = send(pa, NET_IP, 8082, n)
+    after = fd.nat_stats().get("icmp_error", 0)
+    results["20. fragmentation needed reaches the pod: a transfer over a "
+            "1280-byte link completes"] = (
+        got == n and after > before,
+        f"server read {got} of {n}; ICMP errors translated "
+        f"{before} -> {after}")
+
     if DUAL:
       run6(fd, results, holds)
 
@@ -808,9 +825,9 @@ def main(modes):
       for name, (passed, detail) in results.items():
         print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
         ok &= passed
-      # Eleven checks, 0 to 10, and the IPv6 ones, 11 to 19. Fewer means
-      # one never ran.
-      ok &= len(results) == (20 if DUAL else 11)
+      # Twelve checks, 0 to 10 and 20, and the IPv6 ones, 11 to 19.
+      # Fewer means one never ran.
+      ok &= len(results) == (21 if DUAL else 12)
   finally:
     if PINS.exists() and not pins_existed:
       PINS.unlink()
@@ -830,7 +847,7 @@ def cli():
   ap.add_argument("--mode", choices=("tcx", "clsact", "both"),
                   default="both", help="how tc programs are attached")
   ap.add_argument("--ipv4-only", action="store_true",
-                  help="the IPv4-only policy and checks 0-10")
+                  help="the IPv4-only policy and checks 0-10 and 20")
   args = ap.parse_args()
   DUAL = not args.ipv4_only
   if os.geteuid() != 0:

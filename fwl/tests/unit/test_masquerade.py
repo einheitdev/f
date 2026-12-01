@@ -10,8 +10,11 @@ and the interpreter to that, plant each defect the `34_masquerade`
 corpus exists to catch and require the corpus to go red under the
 oracle the defect is in, run the NAT round trip through the BPF maps
 themselves, and send a translated packet through a real FIB in a
-network namespace.
+network namespace. An ICMP error about a translated flow -- above all
+fragmentation needed, which is path-MTU discovery -- is translated back
+off the datagram it carries, as `test_masquerade6.py` holds IPv6's.
 """
+import dataclasses
 import ipaddress
 import json
 import struct
@@ -103,6 +106,24 @@ _REMOTE = _named(
   "pass_nodeport_to_a_remote_backend_is_translated_both_ways",
   "pass_udp_nodeport_to_a_remote_backend_is_translated_both_ways",
   "pass_an_established_nodeport_flow_keeps_its_port",
+)
+# ICMP errors about a translated flow, given back to the pod (or, in a
+# `snat_remote` zone, sent back to a NodePort client), and those left
+# alone.
+_ERRORS = _named(
+  "pass_frag_needed_about_a_tcp_flow_reaches_the_pod",
+  "pass_frag_needed_about_a_udp_flow_reaches_the_pod",
+  "pass_frag_needed_about_a_ping_reaches_the_pod",
+  "pass_time_exceeded_reaches_the_pod",
+  "pass_port_unreachable_reaches_the_pod",
+  "pass_an_error_about_a_nodeport_flow_is_sent_back_to_its_client",
+)
+_ERRORS_LEFT_ALONE = _named(
+  "pass_an_error_about_no_mapping_is_left_alone",
+  "pass_a_truncated_error_is_left_alone",
+  "pass_an_error_whose_mapping_is_no_pod_is_left_alone",
+  "pass_an_error_about_another_address_is_left_alone",
+  "pass_an_icmp_error_is_not_read_as_an_echo_reply",
 )
 
 
@@ -459,7 +480,10 @@ class TestTheCorpusIsNotVacuous:
   @pytest.mark.parametrize("stem,which,cut,paste", [
     # An ICMP error read as the echo reply its ports-0 key matches.
     ("pass_an_icmp_error_is_not_read_as_an_echo_reply", "_MASQ_IN_TEMPLATE",
-     "  if (proto == IPPROTO_ICMP && p.icmp_type != 0) return FWL_CONTINUE;",
+     "  if (proto == IPPROTO_ICMP) {{\n"
+     "    if (FWL_ICMP_IS_ERROR(p.icmp_type)) return fwl_masq_err(ctx, &p);\n"
+     "    if (p.icmp_type != 0) return FWL_CONTINUE;\n"
+     "  }}\n",
      ""),
     # A remote backend's reply left to the stack.
     ("pass_a_remote_backends_reply_is_sent_back", "_MASQ_REPLY_FORWARD",
@@ -512,6 +536,120 @@ class TestTheCorpusIsNotVacuous:
     text = getattr(emitter, which)
     assert text.count(cut) == 1, (which, cut)
     monkeypatch.setattr(emitter, which, text.replace(cut, paste))
+
+
+class TestIcmpErrorsAreNotVacuous:
+  """Each part of the ICMP-error translation, planted wrong, goes red."""
+
+  def test_there_are_enough_cases(self):
+    assert len(_ERRORS) == 6
+    assert len(_ERRORS_LEFT_ALONE) == 5
+
+  # The interpreter.
+
+  @pytest.mark.parametrize("path", _ERRORS, ids=lambda p: p.stem)
+  def test_an_interpreter_that_never_translates_an_error_goes_red(
+      self, monkeypatch, path):
+    monkeypatch.setattr(
+      interpreter, "_translate_error",
+      lambda packet, *a: interpreter.MasqOutcome(packet=packet))
+    assert _statuses(fwl_runner.run_case(pkt.load(path)))[
+      "interpreter"] == "fail"
+
+  def test_an_interpreter_that_translates_for_no_pod_goes_red(
+      self, monkeypatch):
+    real = interpreter._translate_error
+
+    def anyone(packet, decl, nat, endpoints):
+      return real(packet, dataclasses.replace(decl, snat_remote=True),
+                  nat, endpoints)
+    monkeypatch.setattr(interpreter, "_translate_error", anyone)
+    path = _DIR / "pass_an_error_whose_mapping_is_no_pod_is_left_alone.pkt"
+    assert _statuses(fwl_runner.run_case(pkt.load(path)))[
+      "interpreter"] == "fail"
+
+  def test_an_interpreter_that_reads_the_outer_key_goes_red(
+      self, monkeypatch):
+    # The error's own ports-0 tuple consulted as an echo reply's.
+    real = interpreter.translate_reply
+
+    def outer(packet, decl, nat, endpoints):
+      return real({**packet, "icmp_type": 0}, decl, nat, endpoints)
+    monkeypatch.setattr(interpreter, "translate_reply", outer)
+    path = _DIR / "pass_an_icmp_error_is_not_read_as_an_echo_reply.pkt"
+    assert _statuses(fwl_runner.run_case(pkt.load(path)))[
+      "interpreter"] == "fail"
+
+  # The emitted program.
+
+  @_SKIP_NO_BPF
+  @pytest.mark.parametrize("path", _ERRORS, ids=lambda p: p.stem)
+  def test_an_object_that_never_translates_an_error_goes_red(
+      self, monkeypatch, path):
+    TestTheCorpusIsNotVacuous._plant(
+      monkeypatch, "_MASQ_IN_TEMPLATE",
+      "    if (FWL_ICMP_IS_ERROR(p.icmp_type)) return fwl_masq_err(ctx, &p);\n",
+      "")
+    statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
+    assert statuses["interpreter"] == "pass", statuses
+    assert statuses["bpf"] == "fail", statuses
+
+  @_SKIP_NO_BPF
+  @pytest.mark.parametrize("stem,which,cut,paste", [
+    # The outer destination left as the node: the pod never gets it.
+    ("pass_frag_needed_about_a_tcp_flow_reaches_the_pod",
+     "_MASQ_IN_TEMPLATE",
+     "  if (fwl_masq_rewrite(ctx, IPPROTO_ICMP, FWL_MASQ_DADDR, p->daddr, "
+     "pod,\n                       0, 0, 0))\n    return XDP_DROP;\n",
+     ""),
+    # The embedded source left as the node: the pod's stack discards it.
+    ("pass_frag_needed_about_a_ping_reaches_the_pod", "_MASQ_IN_TEMPLATE",
+     "      bpf_skb_store_bytes(ctx, FWL_MASQ_IN_SADDR, &pod, sizeof(pod), 0))",
+     "      0)"),
+    # The embedded header's checksum left alone: only the recomputation
+    # sees it.
+    ("pass_frag_needed_about_a_ping_reaches_the_pod", "_MASQ_IN_TEMPLATE",
+     "  if (bpf_l3_csum_replace(ctx, FWL_MASQ_IN_CSUM, in_src, pod, "
+     "sizeof(pod)) ||\n",
+     "  if ("),
+    # The embedded port left as the node's.
+    ("pass_frag_needed_about_a_udp_flow_reaches_the_pod",
+     "_MASQ_IN_TEMPLATE",
+     "  if (in_sport != pod_port) {{", "  if (0) {{"),
+    # The ICMP checksum left alone for the embedded port.
+    ("pass_frag_needed_about_a_tcp_flow_reaches_the_pod",
+     "_MASQ_IN_TEMPLATE",
+     "    if (bpf_l3_csum_replace(ctx, FWL_MASQ_ICSUM, in_sport, pod_port,\n"
+     "                            sizeof(pod_port)) ||\n",
+     "    if ("),
+    # An echo's error keyed on its identifier, not ports 0.
+    ("pass_frag_needed_about_a_ping_reaches_the_pod", "_MASQ_IN_TEMPLATE",
+     "  if (in_proto == IPPROTO_TCP || in_proto == IPPROTO_UDP) {{\n"
+     "    in_sport = in.sport;",
+     "  if (in_proto != 0) {{\n    in_sport = in.sport;"),
+    # An error translated for a mapping to no pod of this node.
+    ("pass_an_error_whose_mapping_is_no_pod_is_left_alone",
+     "_MASQ_ERR_LOCAL_ONLY", "  if (!local) return FWL_CONTINUE;\n", ""),
+    # A datagram from another address read as the node's.
+    ("pass_an_error_about_another_address_is_left_alone",
+     "_MASQ_IN_TEMPLATE",
+     "  if (in_src != p->daddr) return FWL_CONTINUE;\n", ""),
+    # Fewer than the 8 embedded transport bytes accepted.
+    ("pass_a_truncated_error_is_left_alone", "_MASQ_IN_TEMPLATE",
+     "  if (bpf_skb_load_bytes(ctx, FWL_MASQ_IN_IP, &in, sizeof(in)))",
+     "  if (bpf_skb_load_bytes(ctx, FWL_MASQ_IN_IP, &in, 24))"),
+    # A NodePort client's error left to the stack, not sent back.
+    ("pass_an_error_about_a_nodeport_flow_is_sent_back_to_its_client",
+     "_MASQ_ERR_FORWARD",
+     "  if (!local) return fwl_masq_fib(ctx, FWL_MASQ_STAT_REPLY_FORWARDED);"
+     "\n", ""),
+  ])
+  def test_a_broken_error_translation_fails_on_bpf(
+      self, monkeypatch, stem, which, cut, paste):
+    TestTheCorpusIsNotVacuous._plant(monkeypatch, which, cut, paste)
+    statuses = _statuses(fwl_runner.run_case(pkt.load(_DIR / f"{stem}.pkt")))
+    assert statuses["interpreter"] == "pass", statuses
+    assert statuses["bpf"] == "fail", statuses
 
 
 def _ip(text):
@@ -585,6 +723,35 @@ class TestTheRoundTripOnBpf:
     assert (got["dst_ip"], got["dst_port"]) == ("10.244.0.10", 40000)
     assert fwl_runner._checksum_diag(back.output_packet) is None
 
+  @pytest.mark.parametrize("proto,builder", [
+    ("tcp", 'tcp(src_ip="10.244.0.10", dst_ip="1.1.1.1", src_port=40000, '
+     'dst_port=443, syn=true)'),
+    ("udp", 'udp(src_ip="10.244.0.10", dst_ip="1.1.1.1", src_port=40000, '
+     'dst_port=443)'),
+    ("icmp", 'icmp(src_ip="10.244.0.10", dst_ip="1.1.1.1", type=8)'),
+  ])
+  def test_frag_needed_about_a_masqueraded_flow_reaches_its_pod(
+      self, proto, builder):
+    # Path MTU behind the node: what the egress object claimed is what
+    # a router's error carries, and the ingress object gives it back.
+    out, _ = self._run("tc_egress", builder)
+    sent = self._fields(out.output_packet)
+    assert sent["src_ip"] == _NODE
+    port = sent.get("src_port", 0) if proto != "icmp" else 0
+    ports = (f", inner_src_port={port}, inner_dst_port=443"
+             if proto != "icmp" else "")
+    back, _ = self._run(
+      "tc_ingress", f'icmperr(src_ip="198.51.100.1", dst_ip="{_NODE}", '
+      f'type=3, code=4, mtu=1400, inner_proto="{proto}", '
+      f'inner_src_ip="{_NODE}", inner_dst_ip="1.1.1.1"{ports})',
+      seed_nat=out.nat_maps["fwl_nat"])
+    got = self._fields(back.output_packet)
+    assert (got["dst_ip"], got["inner_src_ip"]) == (
+      "10.244.0.10", "10.244.0.10")
+    if proto != "icmp":
+      assert got["inner_src_port"] == 40000
+    assert fwl_runner._checksum_diag(back.output_packet) is None
+
   def test_a_nodeport_flow_sent_on_comes_back_to_its_client(self):
     tables = {"services": [f"{_NODE}:30080/tcp=7"],
               "svc_backends": ["7/10.244.1.20:8080"]}
@@ -633,6 +800,45 @@ class TestTheRoundTripOnBpf:
     assert fwl_runner._checksum_diag(raw) is None
     stats = fwl_runner._masq_named(c, out.masq_deltas)
     assert stats == {"forwarded": 1}
+
+  @pytest.mark.skipif(not bpf_runner.can_build_netns(),
+                      reason="needs CAP_SYS_ADMIN for a network namespace")
+  def test_an_error_for_a_nodeport_client_is_sent_back_by_the_fib(self):
+    # A remote backend's fragmentation needed about a NodePort flow this
+    # node sent on: translated back to the client and routed out, as
+    # the flow's reply is.
+    setup = [
+      ["ip", "link", "set", "lo", "up"],
+      ["sysctl", "-qw", "net.ipv4.conf.all.forwarding=1"],
+      ["sysctl", "-qw", "net.ipv4.conf.lo.forwarding=1"],
+      ["ip", "link", "add", "up0", "address", "02:42:ac:12:00:03",
+       "type", "dummy"],
+      ["ip", "addr", "add", f"{_NODE}/24", "dev", "up0"],
+      ["ip", "link", "set", "up0", "up"],
+      ["ip", "neigh", "replace", "172.18.0.1", "lladdr",
+       "02:42:ac:12:00:01", "dev", "up0", "nud", "permanent"],
+      ["ip", "route", "add", "203.0.113.0/24", "via", "172.18.0.1"],
+    ]
+    # fwl_nat_value: stamp, the client (network order), its port, DNAT.
+    seed = {_nat_key(6, "10.244.1.20", _NODE, 8080, 61703):
+            struct.pack("<Q", 0) + struct.pack(">I", _ip("203.0.113.5"))
+            + struct.pack("<HBB", 51000, 2, 0)}
+    out, c = self._run(
+      "tc_ingress", f'icmperr(src_ip="10.244.1.20", dst_ip="{_NODE}", '
+      'type=3, code=4, mtu=1400, inner_proto="tcp", '
+      f'inner_src_ip="{_NODE}", inner_dst_ip="10.244.1.20", '
+      'inner_src_port=61703, inner_dst_port=8080, ttl=64)',
+      seed_nat=seed, setup=setup)
+    assert out.action == interpreter.XdpAction.REDIRECT
+    raw = out.output_packet
+    assert raw[0:6] == bytes.fromhex("0242ac120001")
+    assert raw[14 + 8] == 63
+    got = self._fields(raw)
+    assert (got["dst_ip"], got["inner_src_ip"], got["inner_src_port"]) == (
+      "203.0.113.5", "203.0.113.5", 51000)
+    assert fwl_runner._checksum_diag(raw) is None
+    assert fwl_runner._masq_named(c, out.masq_deltas) == {
+      "reply_forwarded": 1}
 
   @pytest.mark.skipif(not bpf_runner.can_build_netns(),
                       reason="needs CAP_SYS_ADMIN for a network namespace")

@@ -2178,13 +2178,102 @@ static __always_inline int fwl_svc_xlate(struct __sk_buff *ctx) {{
 """
 
 _SVC_OUT_TEMPLATE = """\
+// An ICMP error's own checksum, and the datagram it carries: its IPv4
+// header after the 8 bytes of the error's own, then its first transport
+// bytes.
+#define FWL_SVC_ICSUM     (FWL_SVC_IP_OFF + 22)
+#define FWL_SVC_IN_IP     (FWL_SVC_IP_OFF + 28)
+#define FWL_SVC_IN_CSUM   (FWL_SVC_IN_IP + 10)
+#define FWL_SVC_IN_DADDR  (FWL_SVC_IN_IP + 16)
+#define FWL_SVC_IN_DPORT  (FWL_SVC_IN_IP + 22)
+
+// The datagram an ICMP error carries, as far as it must: the 20-byte
+// header and the first 8 transport bytes (RFC 792).
+struct fwl_svc_inner {{
+  struct iphdr ip;
+  __be16 sport;
+  __be16 dport;
+  __u32 rest;
+}};
+
+// @tc_egress: an ICMP error (types 3, 4, 5, 11, 12) about a translated
+// flow, on its way to the client. The datagram it carries is the one
+// the client's packet became -- to the backend -- so that datagram,
+// reversed, is the reply tuple `fwl_svc_rev` holds (RFC 5508 § 4.2,
+// as the masquerade reads an error). The datagram is given its
+// frontend back as its destination, address and port, so the client's
+// socket takes it -- fragmentation needed, port unreachable -- and the
+// error itself the frontend as its source, as a reply has (whoever
+// sent it: a backend or a router between; Linux's NAT does the same).
+// Anything else goes on untouched: no whole embedded header and 8
+// transport bytes, an embedded header with options or a fragment's,
+// an error not sent to the datagram's own source, no reply tuple, or
+// a hairpin's.
+//
+// Checksums: the outer header's for its source; the embedded header's
+// for its destination, which absorbs that change exactly, so the ICMP
+// checksum moves only for the embedded port. The embedded transport
+// checksum is not touched: it covers a payload the error does not
+// carry. All are plain replacements in a field (bpf_l3_csum_replace):
+// ICMP has no pseudo-header.
+static __always_inline int fwl_svc_err(struct __sk_buff *ctx) {{
+  void *data = (void *)(long)ctx->data;
+  void *data_end = (void *)(long)ctx->data_end;
+  struct ethhdr *eth = data;
+  if ((void *)(eth + 1) > data_end) return XDP_PASS;
+  if (eth->h_proto != bpf_htons(ETH_P_IP)) return XDP_PASS;
+  struct iphdr *ip = (void *)(eth + 1);
+  if ((void *)(ip + 1) > data_end) return XDP_PASS;
+  if (ip->ihl != 5 || ip->protocol != IPPROTO_ICMP) return XDP_PASS;
+  if (ip->frag_off & bpf_htons(0x3FFF)) return XDP_PASS;
+  __u8 *ic = (void *)(ip + 1);
+  if ((void *)(ic + 1) > data_end) return XDP_PASS;
+  if (!FWL_ICMP_IS_ERROR(ic[0])) return XDP_PASS;
+  __be32 out_src = ip->saddr;
+  __be32 out_dst = ip->daddr;
+  struct fwl_svc_inner in = {{}};
+  if (bpf_skb_load_bytes(ctx, FWL_SVC_IN_IP, &in, sizeof(in)))
+    return XDP_PASS;
+  if (in.ip.ihl != 5 || (in.ip.frag_off & bpf_htons(0x1FFF)))
+    return XDP_PASS;
+  __u8 proto = in.ip.protocol;
+  if (proto != IPPROTO_TCP && proto != IPPROTO_UDP) return XDP_PASS;
+  if (in.ip.saddr != out_dst) return XDP_PASS;
+  struct fwl_svc_flow rk = {{}};
+  rk.saddr = in.ip.daddr;
+  rk.daddr = in.ip.saddr;
+  rk.sport = in.dport;
+  rk.dport = in.sport;
+  rk.proto = proto;
+  struct fwl_svc_rev_val *rv = bpf_map_lookup_elem(&{rev_map}, &rk);
+  if (!rv || (rv->flags & FWL_SVC_REV_HAIRPIN)) return XDP_PASS;
+  __be32 addr = rv->addr;
+  __be16 port = rv->port;
+  __be32 be_ip = in.ip.daddr;
+  __be16 be_port = in.dport;
+  if (bpf_l3_csum_replace(ctx, FWL_SVC_IN_CSUM, be_ip, addr,
+                          sizeof(addr)) ||
+      bpf_skb_store_bytes(ctx, FWL_SVC_IN_DADDR, &addr, sizeof(addr), 0) ||
+      bpf_l3_csum_replace(ctx, FWL_SVC_ICSUM, be_port, port,
+                          sizeof(port)) ||
+      bpf_skb_store_bytes(ctx, FWL_SVC_IN_DPORT, &port, sizeof(port), 0) ||
+      bpf_l3_csum_replace(ctx, FWL_SVC_IP_CSUM, out_src, addr,
+                          sizeof(addr)) ||
+      bpf_skb_store_bytes(ctx, FWL_SVC_SADDR, &addr, sizeof(addr), 0)) {{
+    fwl_svc_stat(FWL_SVC_STAT_ERROR);
+    return XDP_DROP;
+  }}
+  fwl_svc_stat(FWL_SVC_STAT_REVERSED);
+  return XDP_PASS;
+}}
+
 // @tc_egress: translate a reply back to the frontend its flow was
 // addressed to, after the policy passed it. Every TC_ACT_OK of this
 // program returns through here.
 static __always_inline int fwl_svc_out(struct __sk_buff *ctx) {{
   struct fwl_svc_flow f = {{}};
   __u8 proto = fwl_svc_parse(ctx, &f);
-  if (!proto) return XDP_PASS;
+  if (!proto) return fwl_svc_err(ctx);
   struct fwl_svc_rev_val *rv = bpf_map_lookup_elem(&{rev_map}, &f);
   if (!rv || (rv->flags & FWL_SVC_REV_HAIRPIN)) return XDP_PASS;
   __be32 addr = rv->addr;
@@ -3597,8 +3686,95 @@ static __always_inline int fwl_masq_fib(struct __sk_buff *ctx, __u32 slot) {{
 """
 
 # @tc_ingress, before the Services translation: the reply of a
-# translated flow, translated back.
+# translated flow, or an ICMP error about one, translated back.
 _MASQ_IN_TEMPLATE = """\
+// An ICMP error's own checksum, and the datagram it carries: its IPv4
+// header after the 8 bytes of the error's own, then its first transport
+// bytes.
+#define FWL_MASQ_ICSUM     (FWL_MASQ_IP_OFF + 22)
+#define FWL_MASQ_IN_IP     (FWL_MASQ_IP_OFF + 28)
+#define FWL_MASQ_IN_CSUM   (FWL_MASQ_IN_IP + 10)
+#define FWL_MASQ_IN_SADDR  (FWL_MASQ_IN_IP + 12)
+#define FWL_MASQ_IN_SPORT  (FWL_MASQ_IN_IP + 20)
+
+// The datagram an ICMP error carries, as far as it must: the 20-byte
+// header and the first 8 transport bytes (RFC 792).
+struct fwl_masq_inner {{
+  struct iphdr ip;
+  __be16 sport;
+  __be16 dport;
+  __u32 rest;
+}};
+
+// An ICMP error (types 3, 4, 5, 11, 12) about a flow this zone
+// translated, sent to the zone's address: the datagram it carries is
+// the translated one (from the zone's address and port), so its
+// reversed tuple is the mapping's key (RFC 5508 § 4.2). The error is
+// given the pod as its destination, and the datagram the pod's own
+// address and port, so the pod's socket takes it -- fragmentation
+// needed above all, which is how a pod behind the node learns a
+// smaller path MTU. An echo request was translated by address only,
+// keyed on ports 0. Anything else goes on untouched: no whole embedded
+// header and 8 transport bytes, an embedded header with options or a
+// fragment's, no mapping, or -- in a zone without `snat_remote` -- a
+// mapping to no local endpoint. With `snat_remote`, an error for a
+// NodePort flow's client is sent back out by the FIB, as its reply is,
+// and its egress hook gives it the frontend.
+//
+// Checksums: the outer header's for its destination; the embedded
+// header's for its source, which absorbs that change exactly, so the
+// ICMP checksum moves only for the embedded port. The embedded
+// transport checksum is not touched: it covers a payload the error
+// does not carry, and no receiver reads it. All three are plain
+// replacements in a field (bpf_l3_csum_replace): ICMP has no
+// pseudo-header, so the skb's checksum state does not matter.
+static __always_inline int fwl_masq_err(struct __sk_buff *ctx,
+                                        const struct fwl_masq_pkt *p) {{
+  struct fwl_masq_inner in = {{}};
+  if (bpf_skb_load_bytes(ctx, FWL_MASQ_IN_IP, &in, sizeof(in)))
+    return FWL_CONTINUE;
+  if (in.ip.ihl != 5 || (in.ip.frag_off & bpf_htons(0x1FFF)))
+    return FWL_CONTINUE;
+  __u8 in_proto = in.ip.protocol;
+  __be16 in_sport = 0, in_dport = 0;
+  if (in_proto == IPPROTO_TCP || in_proto == IPPROTO_UDP) {{
+    in_sport = in.sport;
+    in_dport = in.dport;
+  }} else if (in_proto != IPPROTO_ICMP || ((__u8 *)&in.sport)[0] != 8) {{
+    return FWL_CONTINUE;
+  }}
+  __be32 in_src = in.ip.saddr;
+  if (in_src != p->daddr) return FWL_CONTINUE;
+  struct fwl_nat_key k = {{
+    .src_addr = in.ip.daddr, .dst_addr = in_src,
+    .src_port = bpf_ntohs(in_dport), .dst_port = bpf_ntohs(in_sport),
+    .proto = in_proto,
+  }};
+  struct fwl_nat_value *v = bpf_map_lookup_elem(&fwl_nat, &k);
+  if (!v || v->nat_type != FWL_NAT_DNAT) return FWL_CONTINUE;
+  __be32 pod = v->new_addr;
+  int local = bpf_map_lookup_elem(&fwl_ep_addr4, &pod) != 0;
+{err_not_local}  __be16 pod_port =
+      in_proto == IPPROTO_ICMP ? 0 : bpf_htons(v->new_port);
+  v->last_seen_ns = bpf_ktime_get_ns();
+  fwl_nat_stat(FWL_NAT_STAT_DENAT);
+  fwl_nat_stat(FWL_NAT_STAT_ICMPERR);
+  if (fwl_masq_rewrite(ctx, IPPROTO_ICMP, FWL_MASQ_DADDR, p->daddr, pod,
+                       0, 0, 0))
+    return XDP_DROP;
+  if (bpf_l3_csum_replace(ctx, FWL_MASQ_IN_CSUM, in_src, pod, sizeof(pod)) ||
+      bpf_skb_store_bytes(ctx, FWL_MASQ_IN_SADDR, &pod, sizeof(pod), 0))
+    return XDP_DROP;
+  if (in_sport != pod_port) {{
+    if (bpf_l3_csum_replace(ctx, FWL_MASQ_ICSUM, in_sport, pod_port,
+                            sizeof(pod_port)) ||
+        bpf_skb_store_bytes(ctx, FWL_MASQ_IN_SPORT, &pod_port,
+                            sizeof(pod_port), 0))
+      return XDP_DROP;
+  }}
+{err_forward}  return FWL_CONTINUE;
+}}
+
 // @tc_ingress: a reply to a masqueraded or source-translated flow gets
 // its original destination back, before anything reads it. FWL_CONTINUE
 // to go on (translated or not); a verdict otherwise.
@@ -3606,10 +3782,13 @@ static __always_inline int fwl_masq_in(struct __sk_buff *ctx) {{
   struct fwl_masq_pkt p = {{}};
   __u8 proto = fwl_masq_parse(ctx, &p);
   if (!proto) return FWL_CONTINUE;
-  // An echo reply is the only ICMP a mapping is installed for; an
-  // error carries somebody's datagram, and its own ports-0 key would
-  // read as an echo's.
-  if (proto == IPPROTO_ICMP && p.icmp_type != 0) return FWL_CONTINUE;
+  // An error is about the datagram it carries, never its own ports-0
+  // key, which would read as an echo's. An echo reply is the only other
+  // ICMP a mapping is installed for.
+  if (proto == IPPROTO_ICMP) {{
+    if (FWL_ICMP_IS_ERROR(p.icmp_type)) return fwl_masq_err(ctx, &p);
+    if (p.icmp_type != 0) return FWL_CONTINUE;
+  }}
   struct fwl_nat_key k = {{
     .src_addr = p.saddr, .dst_addr = p.daddr,
     .src_port = bpf_ntohs(p.sport), .dst_port = bpf_ntohs(p.dport),
@@ -3642,6 +3821,13 @@ _MASQ_REPLY_FORWARD = """\
     if (!bpf_map_lookup_elem(&fwl_ep_addr4, &addr))
       return fwl_masq_fib(ctx, FWL_MASQ_STAT_REPLY_FORWARDED);
 """
+
+# Inside `fwl_masq_err`. A zone without `snat_remote` translates an
+# error only for a pod of this node, as IPv6 does; one with it sends an
+# error for a NodePort flow's client back out, as it sends the reply.
+_MASQ_ERR_LOCAL_ONLY = "  if (!local) return FWL_CONTINUE;\n"
+_MASQ_ERR_FORWARD = (
+  "  if (!local) return fwl_masq_fib(ctx, FWL_MASQ_STAT_REPLY_FORWARDED);\n")
 
 _MASQ_IN_CALL = (
   "  {\n"
@@ -4284,7 +4470,9 @@ def _emit_masquerade(
     helpers += _MASQ6_HELPERS_TEMPLATE.format(cfg6_map=cfg6_map)
   if hook == ast.HOOK_TC_INGRESS:
     helpers += _MASQ_IN_TEMPLATE.format(
-      reply_forward=_MASQ_REPLY_FORWARD if e.snat_remote else "")
+      reply_forward=_MASQ_REPLY_FORWARD if e.snat_remote else "",
+      err_not_local="" if e.snat_remote else _MASQ_ERR_LOCAL_ONLY,
+      err_forward=_MASQ_ERR_FORWARD if e.snat_remote else "")
     if v6:
       helpers += _MASQ6_IN_TEMPLATE.format(
         reply_forward=_MASQ6_REPLY_FORWARD if e.snat_remote else "")
