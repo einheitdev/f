@@ -72,7 +72,17 @@ Run 2026-11-30, branch `ipv6-services`, Kubernetes v1.37.0, no kube-proxy, `rout
 
 NetworkPolicy and Services are the single-stack results, unchanged, with the same three documented failures. The 15 DualStack passes: through an IPv6 ClusterIP, large requests (TCP and UDP), ClientIP session affinity (TCP and UDP) and endpoints updated as the Service scales (TCP and UDP); pods reached on both addresses; Services created with IPv4, IPv6, IPv4+IPv6 and IPv6+IPv4 ClusterIPs and a single-stack one from the primary range; both families in pod and host IPs; a dual-stack node.
 
-The seven DualStack failures are one documented limit, at the same step of each: "Granular Checks: Services Secondary IP Family" -- pod-Service, node-Service and endpoint-Service over http and udp, and service endpoints using hostNetwork -- each dials the IPv6 ClusterIP first (which passes) and then the Service's NodePort on a node's IPv6 address, with `externalTrafficPolicy: Cluster`, expecting both nodes' endpoints to answer. f answers an IPv6 NodePort from that node's own endpoints only: reaching another node's needs IPv6 source NAT to bring the reply back, which is not done yet (docs/kubernetes.md § IPv6). Every one of the seven retrieved exactly the local endpoint.
+The seven DualStack failures are one documented limit, at the same step of each: "Granular Checks: Services Secondary IP Family" -- pod-Service, node-Service and endpoint-Service over http and udp, and service endpoints using hostNetwork -- each dials the IPv6 ClusterIP first (which passes) and then the Service's NodePort on a node's IPv6 address, with `externalTrafficPolicy: Cluster`, expecting both nodes' endpoints to answer. f answers an IPv6 NodePort from that node's own endpoints only: reaching another node's needs IPv6 source NAT to bring the reply back, which was not done yet (it is now, below). Every one of the seven retrieved exactly the local endpoint.
+
+Run 2026-12-01, branch `ipv6-snat` (IPv6 source NAT: masquerade and NodePort `Cluster` to another node's backend), the same cluster shape, `docker.io/library/f:snat-dev` and `f-compiler:snat-dev` (0.7.0 with this branch's `fd`, `f-cni`, compiler and agent):
+
+| suite | passed | failed | skipped by the list | skipped at run time |
+|---|---|---|---|---|
+| NetworkPolicy | 46 | 0 | 5 (SCTP) | 0 |
+| Services | 42 | 3 | 5 (1 LoadBalancer, 1 SCTP, 2 `[Disruptive]`, 1 externalIPs) | 1 |
+| DualStack | 21 | 1 | 1 (SCTP) | 0 |
+
+NetworkPolicy and Services unchanged. Six of the seven DualStack failures above now pass: an IPv6 NodePort with `externalTrafficPolicy: Cluster` reaches the other node's endpoint, sent on from the node's IPv6 address. The seventh, "Granular Checks: Services Secondary IP Family ... should function for service endpoints using hostNetwork", now passes every NodePort step and fails at a later one the earlier run never reached: "handle large requests: udp(hostNetwork)", a 2000-byte UDP request from a pod to the IPv6 ClusterIP whose endpoints are the nodes' own addresses (34 tries, no answer; the large HTTP request just before it passes). A 2000-byte datagram does not fit a 1500-byte path, so it and its reply travel as IPv6 fragments, which neither the Services translation nor its reverse translates (docs/FWL_V04_SPEC.md § Services). That is the likely cause, but it is not confirmed: the same-sized request to pod endpoints ("should be able to handle large requests: udp") passes, and why the two differ has not been worked out.
 
 The earlier run on branch `ipv6-pods` (IPv6 for pods only, the IPv6 specs still skipped) gave NetworkPolicy 46 passed, 0 failed.
 

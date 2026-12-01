@@ -1,0 +1,27 @@
+name: "masquerade6 names a declared table"
+source_fw: |
+  table cluster {
+    kind = cidr4
+    max = 256
+    source = "/var/lib/f/tables/cluster.txt"
+    writable = true
+  }
+  table cluster6 {
+    kind = cidr6
+    max = 256
+    source = "/var/lib/f/tables/cluster6.txt"
+    writable = true
+  }
+
+  endpoints pods
+  endpoints uplink { source_check = off masquerade6 = nosuch }
+
+  @tc_egress(uplink)
+  allow
+
+test_packet:
+  builder: tcp6()
+
+expected:
+  compiles: false
+  compile_error_pattern: "not a declared table"

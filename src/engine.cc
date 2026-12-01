@@ -113,6 +113,12 @@ auto Ipv4Str(uint32_t netorder) -> std::string {
   return buf;
 }
 
+auto Ipv6Str(const uint32_t addr[4]) -> std::string {
+  char buf[INET6_ADDRSTRLEN] = {};
+  inet_ntop(AF_INET6, addr, buf, sizeof(buf));
+  return buf;
+}
+
 // Report the masquerade source address of every masquerading zone into
 // `out`, read back off the very maps the XDP programs read.
 //
@@ -590,6 +596,40 @@ auto HandleRequest(Engine& e, const std::string& req_str)
           }
         }
       }
+      // The IPv6 tc NAT's mappings (`fwl_nat6`), in the same list: an
+      // IPv6 reply mapping is always the reply of an outbound
+      // masquerade or SNAT, so its direction is "snat".
+      int fd6 = e.zone_bundle.nat6_fd;
+      if (fd6 >= 0 && arr.size() < kMaxDumpEntries) {
+        FwlNat6Key key6{}, next6{};
+        FwlNat6Value val6{};
+        bool has6 = bpf_map_get_next_key(fd6, nullptr, &next6) == 0;
+        while (has6) {
+          if (bpf_map_lookup_elem(fd6, &next6, &val6) == 0) {
+            uint64_t idle_ns = now_ns > val6.last_seen_ns
+                                   ? now_ns - val6.last_seen_ns
+                                   : 0;
+            arr.push_back({
+                {"proto", next6.proto == 58 ? std::string("icmp6")
+                                            : ProtoName(next6.proto)},
+                {"orig_src", Ipv6Str(next6.src_addr)},
+                {"orig_dst", Ipv6Str(next6.dst_addr)},
+                {"orig_src_port", next6.src_port},
+                {"orig_dst_port", next6.dst_port},
+                {"new_addr", Ipv6Str(val6.new_addr)},
+                {"new_port", val6.new_port},
+                {"type", val6.nat_type == 2 ? "snat" : "dnat"},
+                {"idle_s", idle_ns / 1'000'000'000ULL},
+            });
+          }
+          key6 = next6;
+          has6 = bpf_map_get_next_key(fd6, &key6, &next6) == 0;
+          if (arr.size() >= kMaxDumpEntries) {
+            j["truncated"] = true;
+            break;
+          }
+        }
+      }
       j["translations"] = arr;
       // The masquerade source addresses the datapath is actually
       // holding, read back per zone off the maps the programs read.
@@ -944,6 +984,18 @@ auto AttachEgressMgr(Engine& e, std::string_view bundle_dir) -> void {
 auto AttachNatMgr(Engine& e) -> void {
   e.nat.map_fd = e.zone_bundle.nat_fd;
   e.nat.stats_fd = e.zone_bundle.nat_stats_fd;
+  // The IPv6 tc NAT's mappings, anchored in conntrack6 as the IPv4 ones
+  // are in conntrack, and taken from the same ConntrackMgr.
+  e.nat.map6_fd = e.zone_bundle.nat6_fd;
+  e.nat.conntrack6_fd = e.conntrack.map6_fd;
+  e.nat.max_entries6 = 0;
+  if (e.nat.map6_fd >= 0) {
+    struct bpf_map_info info6 = {};
+    uint32_t len6 = sizeof(info6);
+    if (bpf_obj_get_info_by_fd(e.nat.map6_fd, &info6, &len6) == 0) {
+      e.nat.max_entries6 = info6.max_entries;
+    }
+  }
   // One conntrack fd, held in two places, taken from one source: a
   // mapping is reclaimed on the say-so of the conntrack entry behind
   // it, so the two managers must be looking at the same table.

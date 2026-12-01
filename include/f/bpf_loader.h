@@ -309,6 +309,9 @@ struct ZoneBundleHandles {
   /// -1 when no zone program uses NAT. Read to report active
   /// translations (`show nat`).
   int nat_fd = -1;
+  /// The shared `fwl_nat6` map fd (the tc NAT's IPv6 reply mappings),
+  /// or -1 when no endpoints zone translates IPv6.
+  int nat6_fd = -1;
   /// The shared `fwl_nat_stats` per-CPU tally fd, or -1. Counts what
   /// the datapath did with the table: mappings claimed, source ports
   /// reallocated around a collision, and allocations REFUSED (a
@@ -409,6 +412,11 @@ struct ZoneBundleHandles {
   /// attach and rebind (f/endpoints.h). Empty for a zone that does not
   /// translate.
   std::map<std::string, std::vector<int>> endpoint_nat_cfg;
+  /// The same for the zones that translate IPv6 too (`masquerade6`,
+  /// `snat_remote` over IPv6 Services): the `fwl_nat6_cfg_<object>` map
+  /// of each of their objects, whose slot 0 is the IPv6 address fd
+  /// recorded for the zone's endpoint. Empty for an IPv4-only bundle.
+  std::map<std::string, std::vector<int>> endpoint_nat6_cfg;
   /// Socket-level Services: the socket object's four programs, empty
   /// when the bundle has none (no zone with `sockets = host`); the zone
   /// whose frontends they translate; the object's own configuration map

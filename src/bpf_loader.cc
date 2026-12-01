@@ -1095,6 +1095,15 @@ auto DecidePinFate(std::string_view name,
   if (same) {
     return PinVerdict::kAdopt;
   }
+  // A Services selection map (`fwl_svclb_<id>`) holds nothing of its
+  // own: fd derives it from the backend table at every load, before any
+  // program attaches, so a reshaped one is discarded on a reload too.
+  // Its name is the frontend table's id, which shifts when a table is
+  // added before it (a policy's first ipBlock of each family on a
+  // dual-stack cluster moves the ids by two), and an IPv4 table's id
+  // then names the pin an IPv6 table's selection left, of another
+  // size. Deferring would refuse every policy from then on.
+  if (name.starts_with("fwl_svclb_")) return PinVerdict::kDiscard;
   // The definition moved — a compiler upgrade that changed a struct or
   // a capacity, or something else pinned at this name. libbpf will
   // refuse to reuse it, so the state is unreachable either way; all
@@ -1427,6 +1436,7 @@ auto CloseZoneBundle(ZoneBundleHandles& handles) -> void {
   handles.conntrack_fd = -1;
   handles.conntrack6_fd = -1;
   handles.nat_fd = -1;
+  handles.nat6_fd = -1;
   handles.nat_stats_fd = -1;
   handles.route_stats_fd = -1;
   handles.neigh_wanted_fd = -1;
@@ -1450,6 +1460,7 @@ auto CloseZoneBundle(ZoneBundleHandles& handles) -> void {
   handles.endpoint_guard_fd = -1;
   handles.endpoint_zone_ids.clear();
   handles.endpoint_nat_cfg.clear();
+  handles.endpoint_nat6_cfg.clear();
   // Closed and not detached: on a reload fd has already replaced them
   // on the cgroup with the incoming bundle's (f/sockets.h).
   handles.sock_programs.clear();
@@ -1678,14 +1689,19 @@ auto LoadEndpointPrograms(
   }
   // Masquerade: zone -> the address slot of each of its objects.
   std::map<std::string, std::vector<std::string>> nat_cfg_names;
-  if (em.contains("nat") && em["nat"].is_object()) {
-    for (const auto& [z, names] : em["nat"].items()) {
+  std::map<std::string, std::vector<std::string>> nat6_cfg_names;
+  // `nat6` likewise, for the slots of the zone's IPv6 address.
+  auto read_slots = [&em](const char* key, auto* into) {
+    if (!em.contains(key) || !em[key].is_object()) return;
+    for (const auto& [z, names] : em[key].items()) {
       if (!names.is_array()) continue;
       for (const auto& n : names) {
-        if (n.is_string()) nat_cfg_names[z].push_back(n.get<std::string>());
+        if (n.is_string()) (*into)[z].push_back(n.get<std::string>());
       }
     }
-  }
+  };
+  read_slots("nat", &nat_cfg_names);
+  read_slots("nat6", &nat6_cfg_names);
   for (const auto& p : EndpointProgramEntries(manifest)) {
     const std::string zone = p.value("zone", std::string{});
     const std::string hook_name = p.value("hook", std::string{});
@@ -1779,10 +1795,20 @@ auto LoadEndpointPrograms(
       int ns = FindMap(obj, "fwl_nat_stats");
       if (ns >= 0) handles.nat_stats_fd = ns;
     }
+    if (handles.nat6_fd < 0) {
+      int nf6 = FindMap(obj, "fwl_nat6");
+      if (nf6 >= 0) handles.nat6_fd = nf6;
+    }
     if (auto it = nat_cfg_names.find(zone); it != nat_cfg_names.end()) {
       for (const auto& name : it->second) {
         int cfg = FindMap(obj, name.c_str());
         if (cfg >= 0) handles.endpoint_nat_cfg[zone].push_back(cfg);
+      }
+    }
+    if (auto it = nat6_cfg_names.find(zone); it != nat6_cfg_names.end()) {
+      for (const auto& name : it->second) {
+        int cfg = FindMap(obj, name.c_str());
+        if (cfg >= 0) handles.endpoint_nat6_cfg[zone].push_back(cfg);
       }
     }
     spdlog::info("loaded endpoints zone '{}' {} ({}, prog id {}); "
@@ -1813,6 +1839,14 @@ auto LoadEndpointPrograms(
           std::format("bundle {}: endpoints zone '{}' translates sources "
                       "and its objects do not all declare its address "
                       "slot", bundle_dir, zone));
+    }
+  }
+  for (const auto& [zone, names] : nat6_cfg_names) {
+    if (handles.endpoint_nat6_cfg[zone].size() != names.size()) {
+      return Failed(
+          std::format("bundle {}: endpoints zone '{}' translates IPv6 "
+                      "sources and its objects do not all declare its "
+                      "IPv6 address slot", bundle_dir, zone));
     }
   }
   // A zone whose source check reads maps no object declares would drop

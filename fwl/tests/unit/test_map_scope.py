@@ -250,6 +250,14 @@ class TestOmission:
         "@tc_egress(up)\n"
         "allow\n"
       )),
+      # The IPv6 tc NAT's maps exist only in a zone that translates
+      # IPv6.
+      emitter.emit(_analyze(
+        'table c6 {\n  kind = cidr6\n  max = 8\n  source = "c6.txt"\n}\n'
+        "endpoints up { source_check = off masquerade6 = c6 }\n"
+        "@tc_egress(up)\n"
+        "allow\n"
+      )),
       # The IPv6 Services maps (and the IPv6 socket maps) exist only
       # where the zone names `services6`.
       emitter.emit_socket_object(_analyze(

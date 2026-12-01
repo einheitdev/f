@@ -1,0 +1,27 @@
+name: "the cluster's IPv6 addresses are a cidr6 set, not a cidr4 one"
+source_fw: |
+  table cluster {
+    kind = cidr4
+    max = 256
+    source = "/var/lib/f/tables/cluster.txt"
+    writable = true
+  }
+  table cluster6 {
+    kind = cidr6
+    max = 256
+    source = "/var/lib/f/tables/cluster6.txt"
+    writable = true
+  }
+
+  endpoints pods
+  endpoints uplink { source_check = off masquerade6 = cluster }
+
+  @tc_egress(uplink)
+  allow
+
+test_packet:
+  builder: tcp6()
+
+expected:
+  compiles: false
+  compile_error_pattern: "kind = cidr4"

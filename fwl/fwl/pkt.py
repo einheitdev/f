@@ -125,6 +125,10 @@ class PktCase:
   # new_port, kind)` where kind is 'snat' or 'dnat'.
   nat_masq_ip: int = None  # type: ignore[assignment]
   nat_mappings: tuple = ()
+  # The zone's IPv6 address (`state.nat.masq_ip6`), an
+  # `ipaddress.IPv6Address`, or None. An IPv6 mapping in `nat_mappings`
+  # carries IPv6Address objects where an IPv4 one carries ints.
+  nat_masq_ip6: Any = None
   # v0.4 § 6.3: the network a redirect is forwarded through — the box's
   # interfaces, routes and neighbours (`fwl.topology`). None for a case
   # that asserts only the verdict and the destination zone.
@@ -613,8 +617,9 @@ def _build_icmp6_error_body(
   its second word), the 40-byte IPv6 header of the datagram that
   provoked it and that datagram's first 8 transport bytes. As with
   `icmperr`, the embedded datagram defaults to the mirror image of the
-  error -- sent by the error's destination -- and its checksums are
-  zero: nothing here reads or rewrites them.
+  error -- sent by the error's destination -- and its own checksums
+  are zero: nothing here reads them. The error's ICMPv6 checksum is
+  filled in by `_build_v6_packet`, so a rewrite can be checked.
   """
   icmp6_type = fields.get("type", 2)
   icmp6_code = fields.get("code", 0)
@@ -801,7 +806,8 @@ def _build_v6_packet(fields: dict[str, Any]) -> Packet:
     next_header = _IPPROTO_ICMPV6
     proto_str = "icmp6"
     # type defaults to 128 (Echo Request); code defaults to 0.
-    # checksum, id, seq are left zero for tests.
+    # id and seq are left zero for tests; the checksum is filled in
+    # below, over the pseudo-header.
     icmp6_type = fields.get("type", 128)
     icmp6_code = fields.get("code", 0)
     l4 = struct.pack(">BBHHH", icmp6_type, icmp6_code, 0, 0, 0)
@@ -835,10 +841,11 @@ def _build_v6_packet(fields: dict[str, Any]) -> Packet:
     fields.get("inner_vlan_id"), fields.get("inner_vlan_priority"),
   )
   decoded = vlan_decoded if is_qinq else {**decoded, **vlan_decoded}
-  if next_header in (_IPPROTO_TCP, _IPPROTO_UDP) and proto != "icmp6err":
-    # A valid TCP/UDP checksum over the IPv6 pseudo-header, as the IPv4
-    # builders write one, so an IPv6 Services rewrite (an incremental
-    # update) can be checked on the wire by the BPF oracle.
+  if next_header in (_IPPROTO_TCP, _IPPROTO_UDP, _IPPROTO_ICMPV6):
+    # A valid TCP, UDP or ICMPv6 checksum over the IPv6 pseudo-header,
+    # as the IPv4 builders write one, so an IPv6 rewrite (an incremental
+    # update: Services, the IPv6 NAT) can be checked on the wire by the
+    # BPF oracle.
     l4 = _l4_checksum6(ipv6_header[8:24], ipv6_header[24:40],
                        next_header, l4)
   raw = eth + ipv6_header + l4
@@ -847,9 +854,9 @@ def _build_v6_packet(fields: dict[str, Any]) -> Packet:
 
 def _l4_checksum6(src: bytes, dst: bytes, proto_num: int,
                   l4: bytes) -> bytes:
-  """`l4` with its TCP or UDP checksum filled in over the IPv6
+  """`l4` with its TCP, UDP or ICMPv6 checksum filled in over the IPv6
   pseudo-header (RFC 8200 § 8.1)."""
-  off = 16 if proto_num == _IPPROTO_TCP else 6
+  off = {_IPPROTO_TCP: 16, _IPPROTO_UDP: 6}.get(proto_num, 2)
   seg = l4[:off] + b"\x00\x00" + l4[off + 2:]
   data = (src + dst + len(seg).to_bytes(4, "big")
           + bytes([0, 0, 0, proto_num]) + seg)
@@ -1267,7 +1274,7 @@ _OUTPUT_PACKET_KEYS = frozenset({
   "src_ip6", "dst_ip6", "icmp6_type", "icmp6_code",
   "inner_src_ip6", "inner_dst_ip6",
 })
-_NAT_STATE_KEYS = frozenset({"masq_ip", "mappings"})
+_NAT_STATE_KEYS = frozenset({"masq_ip", "masq_ip6", "mappings"})
 _NAT_MAPPING_KEYS = frozenset({
   "proto", "src_ip", "dst_ip", "src_port", "dst_port",
   "new_ip", "new_port", "nat_type",
@@ -1334,9 +1341,9 @@ def _parse_nat_state(raw: Any) -> tuple:
       raise ValueError(f"state.nat.mappings[{i}] must be a mapping")
     _reject_unknown_keys(m, _NAT_MAPPING_KEYS, f"state.nat.mappings[{i}]")
     proto = m.get("proto")
-    if proto not in _CONNTRACK_PROTO_NUM:
+    if proto not in _CONNTRACK_PROTO_NUM and proto != "icmp6":
       raise ValueError(
-        f"state.nat.mappings[{i}].proto must be tcp/udp/icmp"
+        f"state.nat.mappings[{i}].proto must be tcp/udp/icmp/icmp6"
       )
     kind = m.get("nat_type")
     if kind not in ("snat", "dnat"):
@@ -1344,17 +1351,39 @@ def _parse_nat_state(raw: Any) -> tuple:
         f"state.nat.mappings[{i}].nat_type must be snat or dnat"
       )
     w = f"state.nat.mappings[{i}]"
+    # An IPv6 mapping (`fwl_nat6`): every address IPv6, the proto tcp,
+    # udp or icmp6.
+    v6 = ":" in str(m.get("src_ip", ""))
+    addr = _ipv6_mapping_addr if v6 else _ipv4_str_to_int
+    if v6 and proto == "icmp" or not v6 and proto == "icmp6":
+      raise ValueError(f"{w}.proto {proto} is not of its addresses' family")
     out.append((
       proto,
-      _ipv4_str_to_int(m["src_ip"], f"{w}.src_ip"),
-      _ipv4_str_to_int(m["dst_ip"], f"{w}.dst_ip"),
+      addr(m["src_ip"], f"{w}.src_ip"),
+      addr(m["dst_ip"], f"{w}.dst_ip"),
       int(m.get("src_port", 0)),
       int(m.get("dst_port", 0)),
-      _ipv4_str_to_int(m["new_ip"], f"{w}.new_ip"),
+      addr(m["new_ip"], f"{w}.new_ip"),
       int(m.get("new_port", 0)),
       kind,
     ))
   return (masq_ip, tuple(out))
+
+
+def _ipv6_mapping_addr(text: Any, where: str):
+  """An IPv6 address of a `state.nat` entry, as `ipaddress.IPv6Address`."""
+  import ipaddress as _ipaddress
+  try:
+    return _ipaddress.IPv6Address(str(text))
+  except _ipaddress.AddressValueError as e:
+    raise ValueError(f"{where}: not an IPv6 address: {text!r}") from e
+
+
+def _parse_nat_masq6(raw: Any):
+  """`state.nat.masq_ip6`, the zone's IPv6 address, or None."""
+  if not isinstance(raw, dict) or raw.get("masq_ip6") is None:
+    return None
+  return _ipv6_mapping_addr(raw["masq_ip6"], "state.nat.masq_ip6")
 
 
 def _parse_conntrack_seed(raw: Any) -> tuple:
@@ -1677,6 +1706,7 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
     # assertion looked present and did nothing.
     nat_masq_ip=_seq_nat[0],
     nat_mappings=_seq_nat[1],
+    nat_masq_ip6=_parse_nat_masq6((doc.get("state") or {}).get("nat")),
     sequence=tuple(steps),
     ingress_zone=doc.get("ingress_zone"),
     hook=_parse_hook(doc),
@@ -1721,7 +1751,7 @@ def _check_masq_expectations(expected: dict, where: str) -> None:
 # the addresses the program asks about, and the plain test run reads
 # every map, the Services maps included.
 _TRANSLATES_RE = re.compile(
-  r"\b(masquerade\s*=|snat_remote\s*=\s*on|tunnel\s*=)")
+  r"\b(masquerade6?\s*=|snat_remote\s*=\s*on|tunnel\s*=)")
 
 
 def _translates(doc: dict) -> bool:
@@ -1889,6 +1919,7 @@ def load(path: Path) -> PktCase:
     endpoint_ident=_sender_ident(doc, endpoints, sender),
     nat_masq_ip=nat_masq_ip,
     nat_mappings=nat_mappings,
+    nat_masq_ip6=_parse_nat_masq6((doc.get("state") or {}).get("nat")),
     topology=net,
     endpoints=endpoints,
     endpoint_addrs=source_addrs,

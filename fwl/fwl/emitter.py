@@ -321,6 +321,33 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     private_name=r"fwl_nat_cfg_{zone}",
   ),
   _MapKind(
+    r"fwl_nat6", MapScope.SHARED,
+    "the IPv6 half of `fwl_nat`, keyed by the reply's 5-tuple with "
+    "16-byte addresses: the uplink's @tc_egress (or a NodePort's "
+    "@tc_ingress) installs the mapping its @tc_ingress consumes",
+    lifetime=MapLifetime.FLOW,
+    lifetime_why=(
+      "the same argument as `fwl_nat`: a reply whose mapping is gone "
+      "reaches the node addressed to it rather than the pod that sent "
+      "the request. Declared only when a zone translates IPv6, so it "
+      "is named in the manifest only then, as `conntrack6` is"
+    ),
+  ),
+  _MapKind(
+    r"fwl_nat6_cfg", MapScope.PRIVATE,
+    "slot 0 is THIS zone's IPv6 source, the IPv6 address of the "
+    "endpoint attached to it: a per-zone fact, for the reason "
+    "`fwl_nat_cfg` is one",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "written by the daemon at every load from the address it "
+      "recorded for the zone's endpoint, before the programs go on; a "
+      "stale value would translate to an address the node no longer "
+      "has"
+    ),
+    private_name=r"fwl_nat6_cfg_{zone}",
+  ),
+  _MapKind(
     r"fwl_log_events", MapScope.SHARED,
     "one ring buffer per bundle; every record carries the zone id of "
     "the object that wrote it, so the per-zone rule_index they share "
@@ -790,7 +817,8 @@ def persistent_map_names(
       continue
     if kind.base in ("fwl_flow", CONNTRACK6_MAP, SVC_FWD_MAP, SVC_REV_MAP,
                      SOCK_FWD_MAP, SOCK_REV_MAP, SVC6_FWD_MAP,
-                     SVC6_REV_MAP, SOCK6_FWD_MAP, SOCK6_REV_MAP):
+                     SVC6_REV_MAP, SOCK6_FWD_MAP, SOCK6_REV_MAP,
+                     NAT6_MAP):
       # Program-dependent, like a table: a unit that never reads
       # flow.<field> declares no such map, and naming it here would
       # send `fd` looking for a pin no object contains. Added below
@@ -815,8 +843,13 @@ def persistent_map_names(
   if program is not None:
     if any(_program_uses_flow(u) for u in program.programs):
       names.append("fwl_flow")
-    if any(_tracks_v6(u) for u in program.programs):
+    nat6 = any(e.translates6 for e in getattr(program, "endpoints", ()))
+    if nat6 or any(_tracks_v6(u) for u in program.programs):
+      # The IPv6 tc NAT anchors its mappings in conntrack6 even in a
+      # zone whose rules read no conntrack state.
       names.append(CONNTRACK6_MAP)
+    if nat6:
+      names.append(NAT6_MAP)
     for name in sorted(table_map_names(program)):
       names.append(name)
     lb_names = service_lb_map_names(program)
@@ -1017,6 +1050,10 @@ class MapNames:
   def nat_cfg(self) -> str:
     """This zone's masquerade source address slot."""
     return self.qualified("fwl_nat_cfg")
+
+  def nat6_cfg(self) -> str:
+    """This zone's IPv6 masquerade source address slot."""
+    return self.qualified("fwl_nat6_cfg")
 
   def geoip(self, call_index: int) -> str:
     """The LPM trie backing geoip call site `call_index`."""
@@ -2203,21 +2240,17 @@ SVC_XLATE_CALL = (
 SVC6_FWD_MAP = "fwl_svc6_fwd"
 SVC6_REV_MAP = "fwl_svc6_rev"
 # Inside the IPv6 translation of a `snat_remote` zone (the uplink, a
-# NodePort): there is no IPv6 source NAT yet, so a flow can be given
-# only a backend on this node -- a pod, or the node itself -- which sees
-# the client's own address and replies through this node. A backend on
-# another node would answer the client directly, from an address the
-# client never spoke to, so the packet is dropped instead, counted as
-# having no backend. f-agent writes an IPv6 NodePort's frontend with
-# this node's backends only, so this is the guard, not the policy.
-SVC6_REMOTE_GUARD = """\
+# NodePort): a backend that is not on this node -- no `fwl_ep_addr6`
+# entry, so neither a pod here nor the node itself -- is marked, as the
+# IPv4 translation marks one, and once the rules pass the packet it is
+# given the zone's IPv6 address as its source and sent on by the FIB
+# (`fwl_svc6_remote`), so the reply comes back through this node.
+SVC6_REMOTE_MARK = """\
   {{
     struct fwl_ep_key6 k6 = {{}};
     __builtin_memcpy(k6.addr, be.ip, 16);
-    if (!bpf_map_lookup_elem(&fwl_ep_addr6, &k6)) {{
-      fwl_svc_stat(FWL_SVC_STAT_NO_BACKEND);
-      return XDP_DROP;
-    }}
+    if (!bpf_map_lookup_elem(&fwl_ep_addr6, &k6))
+      ctx->cb[0] = FWL_SVC_CB_REMOTE;
   }}
 """
 
@@ -2622,7 +2655,7 @@ def _svc6_format(e: ast.EndpointsDecl,
     "lb_map": svc_lb_map(e.services6.table_id),
     "fwd_map": SVC6_FWD_MAP,
     "rev_map": SVC6_REV_MAP,
-    "remote_guard": SVC6_REMOTE_GUARD if e.snat_remote else "",
+    "remote_guard": SVC6_REMOTE_MARK if e.snat_remote else "",
     "no_backend": ("XDP_DROP" if e.snat_remote
                    else "fwl_svc6_reject(ctx, &f)"),
   }
@@ -3651,7 +3684,7 @@ static __always_inline int fwl_svc_remote(struct __sk_buff *ctx) {{
   ctx->cb[0] = 0;
   struct fwl_masq_pkt p = {{}};
   __u8 proto = fwl_masq_parse(ctx, &p);
-  if (proto != IPPROTO_TCP && proto != IPPROTO_UDP) return XDP_PASS;
+  if (proto != IPPROTO_TCP && proto != IPPROTO_UDP) return {not_v4};
   __be32 me = fwl_masq_addr();
   if (!me) {{
     fwl_masq_stat(FWL_MASQ_STAT_NO_ADDRESS);
@@ -3686,6 +3719,547 @@ SVC_REMOTE_MARK = (
 )
 
 
+# --- IPv6 source NAT: masquerade6 and snat_remote over services6 --------
+#
+# The IPv4 translation above, for IPv6, with maps of its own: `fwl_nat6`
+# (the reply mappings, 16-byte addresses; `fd`'s collector sweeps it
+# against `conntrack6` as it sweeps `fwl_nat` against `conntrack`) and
+# the zone's IPv6 address in slot 0 of `fwl_nat6_cfg_<zone>`, which `fd`
+# writes from the IPv6 address recorded for the zone's endpoint. Both
+# are compiled in only when a zone translates IPv6 -- `masquerade6 =
+# <cidr6 set>`, or `snat_remote = on` with `services6` -- so an
+# IPv4-only bundle is the bytes it always was. The stats are IPv4's
+# (`fwl_masq_stats`, `fwl_nat_stats`): one tally for the uplink.
+#
+# What differs from IPv4, and why:
+#
+#   * the parse takes an untagged IPv6 frame whose next header is TCP,
+#     UDP or ICMPv6: a fragment or an extension header has another next
+#     header and is left alone, as an IPv4 fragment is;
+#   * there is no IP header checksum, but TCP's, UDP's and ICMPv6's
+#     cover the pseudo-header, so an address rewrite fixes the L4
+#     checksum by one `bpf_csum_diff` over the 16 bytes with
+#     BPF_F_PSEUDO_HDR -- ICMPv6's too, which ICMPv4's never needed;
+#   * an echo request (128) is translated by address only, its mapping
+#     keyed on ports 0 and its reply (129) translated back, as IPv4's;
+#   * an ICMPv6 error (types 1-4: destination unreachable, packet too
+#     big, time exceeded, parameter problem) about a masqueraded flow is
+#     translated back to the pod off the datagram it carries: the outer
+#     destination and the embedded source and port. IPv6 routers never
+#     fragment, so without this a pod behind the node could never learn
+#     a smaller path MTU;
+#   * never masqueraded: a destination in the `cidr6` set, link-local
+#     (fe80::/10) or multicast (ff00::/8);
+#   * the FIB send decrements the hop limit, which no checksum covers.
+NAT6_MAP = "fwl_nat6"
+
+_MASQ6_DECL = """\
+#ifndef AF_INET6
+#define AF_INET6 10
+#endif
+
+// The IPv6 reply mappings. `include/f/types.h` FwlNat6Key / FwlNat6Value
+// are the same 40 and 32 bytes.
+struct fwl_nat6_key {
+  __u32 src_addr[4];
+  __u32 dst_addr[4];
+  __u16 src_port;
+  __u16 dst_port;
+  __u8  proto;
+  __u8  pad[3];
+};
+
+struct fwl_nat6_value {
+  __u64 last_seen_ns;
+  __u32 new_addr[4];
+  __u16 new_port;
+  __u8  nat_type;
+  __u8  pad[5];
+};
+
+struct {
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(max_entries, 65536);
+  __type(key, struct fwl_nat6_key);
+  __type(value, struct fwl_nat6_value);
+} fwl_nat6 SEC(".maps");
+
+struct fwl_nat6_cfg {
+  __u32 masq_addr[4];
+};
+"""
+
+_NAT6_CFG_DECL_TEMPLATE = """\
+struct {{
+  __uint(type, BPF_MAP_TYPE_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, struct fwl_nat6_cfg);
+}} {name} SEC(".maps");
+"""
+
+_MASQ6_HELPERS_TEMPLATE = """\
+static __always_inline int fwl_masq6_eq(const __be32 *a, const __be32 *b) {{
+  return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
+}}
+
+static __always_inline void fwl_masq6_cpy(__be32 *to, const __be32 *from) {{
+  to[0] = from[0];
+  to[1] = from[1];
+  to[2] = from[2];
+  to[3] = from[3];
+}}
+
+// `fwl_nat_hash` over IPv6: each address as its four words, most
+// significant first. fwl/fwl/interpreter.py `_nat6_hash` is the same.
+static __always_inline __u32 fwl_nat6_hash(
+    const __be32 *a, const __be32 *b, __u16 p, __u16 q) {{
+  __u32 h = 2166136261u;
+  for (int i = 0; i < 4; i++) h = (h ^ bpf_ntohl(a[i])) * 16777619u;
+  for (int i = 0; i < 4; i++) h = (h ^ bpf_ntohl(b[i])) * 16777619u;
+  h = (h ^ (__u32)p) * 16777619u;
+  h = (h ^ (__u32)q) * 16777619u;
+  h ^= h >> 15;
+  return h;
+}}
+
+struct fwl_masq6_pkt {{
+  __be32 saddr[4];
+  __be32 daddr[4];
+  __be16 sport;
+  __be16 dport;
+  __u8 proto;
+  __u8 icmp_type;
+}};
+
+// Untagged IPv6 whose next header is TCP or UDP (with their ports) or
+// ICMPv6 (with its type): so no extension header and no fragment.
+// Returns the next header, or 0.
+static __always_inline __u8 fwl_masq6_parse(struct __sk_buff *ctx,
+                                            struct fwl_masq6_pkt *p) {{
+  void *data = (void *)(long)ctx->data;
+  void *data_end = (void *)(long)ctx->data_end;
+  struct ethhdr *eth = data;
+  if ((void *)(eth + 1) > data_end) return 0;
+  if (eth->h_proto != bpf_htons(ETH_P_IPV6)) return 0;
+  struct ipv6hdr *ip6 = (void *)(eth + 1);
+  if ((void *)(ip6 + 1) > data_end) return 0;
+  __u8 *l4 = (void *)(ip6 + 1);
+  if ((void *)(l4 + 4) > data_end) return 0;
+  __u8 nh = ip6->nexthdr;
+  if (nh == IPPROTO_TCP || nh == IPPROTO_UDP) {{
+    __be16 *ports = (void *)l4;
+    p->sport = ports[0];
+    p->dport = ports[1];
+  }} else if (nh == IPPROTO_ICMPV6) {{
+    p->icmp_type = l4[0];
+  }} else {{
+    return 0;
+  }}
+  __builtin_memcpy(p->saddr, &ip6->saddr, 16);
+  __builtin_memcpy(p->daddr, &ip6->daddr, 16);
+  p->proto = nh;
+  return nh;
+}}
+
+#define FWL_MASQ6_IP_OFF  14
+#define FWL_MASQ6_HOP     (FWL_MASQ6_IP_OFF + 7)
+#define FWL_MASQ6_SADDR   (FWL_MASQ6_IP_OFF + 8)
+#define FWL_MASQ6_DADDR   (FWL_MASQ6_IP_OFF + 24)
+#define FWL_MASQ6_SPORT   (FWL_MASQ6_IP_OFF + 40)
+#define FWL_MASQ6_DPORT   (FWL_MASQ6_IP_OFF + 42)
+#define FWL_MASQ6_ICSUM   (FWL_MASQ6_IP_OFF + 42)
+// An ICMPv6 error's embedded datagram: its IPv6 header after the 8
+// bytes of the error's own, then its first transport bytes.
+#define FWL_MASQ6_IN_IP   (FWL_MASQ6_IP_OFF + 48)
+#define FWL_MASQ6_IN_NH   (FWL_MASQ6_IN_IP + 6)
+#define FWL_MASQ6_IN_SADDR (FWL_MASQ6_IN_IP + 8)
+#define FWL_MASQ6_IN_DADDR (FWL_MASQ6_IN_IP + 24)
+#define FWL_MASQ6_IN_SPORT (FWL_MASQ6_IN_IP + 40)
+
+// Rewrite one IPv6 address and, for TCP and UDP, its port, fixing the
+// L4 checksum -- the address through the pseudo-header, by its
+// difference, for ICMPv6 as for TCP and UDP; the port plainly. A UDP
+// checksum the helpers mark mangled stays valid. Invalidates every
+// packet pointer. 0, or -1.
+static __always_inline int fwl_masq6_rewrite(
+    struct __sk_buff *ctx, __u8 proto, __u32 addr_off,
+    const __be32 *from_a, const __be32 *to_a, __u32 port_off,
+    __be16 from_p, __be16 to_p) {{
+  int ports = proto == IPPROTO_TCP || proto == IPPROTO_UDP;
+  __u32 csum_off = FWL_MASQ6_IP_OFF + 40 +
+                   (proto == IPPROTO_TCP ? 16 :
+                    proto == IPPROTO_UDP ? 6 : 2);
+  __u64 mangled = proto == IPPROTO_UDP ? BPF_F_MARK_MANGLED_0 : 0;
+  if (!fwl_masq6_eq(from_a, to_a)) {{
+    __be32 from[4], to[4];
+    fwl_masq6_cpy(from, from_a);
+    fwl_masq6_cpy(to, to_a);
+    __s64 diff = bpf_csum_diff(from, 16, to, 16, 0);
+    if (diff < 0) return -1;
+    if (bpf_l4_csum_replace(ctx, csum_off, 0, (__u32)diff,
+                            mangled | BPF_F_PSEUDO_HDR))
+      return -1;
+    if (bpf_skb_store_bytes(ctx, addr_off, to, 16, 0)) return -1;
+  }}
+  if (ports && from_p != to_p) {{
+    if (bpf_l4_csum_replace(ctx, csum_off, from_p, to_p,
+                            mangled | sizeof(to_p)))
+      return -1;
+    if (bpf_skb_store_bytes(ctx, port_off, &to_p, sizeof(to_p), 0))
+      return -1;
+  }}
+  return 0;
+}}
+
+static __always_inline int fwl_nat6_same(const struct fwl_nat6_value *a,
+                                         const struct fwl_nat6_value *b) {{
+  return fwl_masq6_eq(a->new_addr, b->new_addr) &&
+         a->new_port == b->new_port && a->nat_type == b->nat_type;
+}}
+
+// `fwl_masq_claim` for IPv6: a port from the masquerade range by the
+// same probe, or for an echo request (no ports) its ports-0 key or
+// nothing. 0 and the port in `*got`, or -1 with nothing installed.
+static __always_inline int fwl_masq6_claim(
+    struct fwl_nat6_key *rk, struct fwl_nat6_value *rv, int has_ports,
+    __u16 *got) {{
+  __u16 want = rk->dst_port;
+  if (!has_ports) {{
+    long rc = bpf_map_update_elem(&fwl_nat6, rk, rv, BPF_NOEXIST);
+    if (rc == 0) {{
+      *got = 0;
+      fwl_nat_stat(FWL_NAT_STAT_INSTALLED);
+      return 0;
+    }}
+    if (rc == -7) {{
+      fwl_nat_stat(FWL_NAT_STAT_TABLE_FULL);
+      fwl_nat_stat(FWL_NAT_STAT_REFUSED);
+      return -1;
+    }}
+    struct fwl_nat6_value *ex = bpf_map_lookup_elem(&fwl_nat6, rk);
+    if (ex && fwl_nat6_same(ex, rv)) {{
+      ex->last_seen_ns = rv->last_seen_ns;
+      *got = 0;
+      return 0;
+    }}
+    fwl_nat_stat(FWL_NAT_STAT_REFUSED);
+    return -1;
+  }}
+  __u32 h = fwl_nat6_hash(rv->new_addr, rk->src_addr, want, rk->src_port);
+  for (int i = 0; i < FWL_NAT_ALLOC_TRIES; i++) {{
+    __u16 cand = (__u16)(FWL_MASQ_PORT_BASE
+                         + ((h + (__u32)i * 2654435761u)
+                            & FWL_MASQ_PORT_MASK));
+    rk->dst_port = cand;
+    long rc = bpf_map_update_elem(&fwl_nat6, rk, rv, BPF_NOEXIST);
+    if (rc == 0) {{
+      *got = cand;
+      fwl_nat_stat(FWL_NAT_STAT_INSTALLED);
+      return 0;
+    }}
+    if (rc == -7) {{
+      fwl_nat_stat(FWL_NAT_STAT_TABLE_FULL);
+      fwl_nat_stat(FWL_NAT_STAT_REFUSED);
+      rk->dst_port = want;
+      return -1;
+    }}
+    // Our own earlier claim: a later packet of this flow.
+    struct fwl_nat6_value *cx = bpf_map_lookup_elem(&fwl_nat6, rk);
+    if (cx && fwl_nat6_same(cx, rv)) {{
+      cx->last_seen_ns = rv->last_seen_ns;
+      *got = cand;
+      return 0;
+    }}
+  }}
+  rk->dst_port = want;
+  fwl_nat_stat(FWL_NAT_STAT_REFUSED);
+  return -1;
+}}
+
+// Give packet `p` the source `me`: claim the reply mapping, track the
+// translated flow in conntrack6 (the mapping's anchor, which `fd`'s
+// collector asks before it frees the mapping), and rewrite. 0, or -1
+// when no mapping could be claimed and nothing was touched.
+static __always_inline int fwl_masq6_snat(struct __sk_buff *ctx,
+                                          const struct fwl_masq6_pkt *p,
+                                          const __be32 *me) {{
+  int has_ports = p->proto != IPPROTO_ICMPV6;
+  __u64 now = bpf_ktime_get_ns();
+  struct fwl_nat6_key rk = {{}};
+  fwl_masq6_cpy(rk.src_addr, p->daddr);
+  fwl_masq6_cpy(rk.dst_addr, me);
+  rk.src_port = bpf_ntohs(p->dport);
+  rk.dst_port = bpf_ntohs(p->sport);
+  rk.proto = p->proto;
+  struct fwl_nat6_value rv = {{}};
+  rv.last_seen_ns = now;
+  fwl_masq6_cpy(rv.new_addr, p->saddr);
+  rv.new_port = bpf_ntohs(p->sport);
+  rv.nat_type = FWL_NAT_DNAT;
+  __u16 got = 0;
+  if (fwl_masq6_claim(&rk, &rv, has_ports, &got) != 0) return -1;
+  struct fwl_conn_key6 ck = {{}};
+  fwl_masq6_cpy(ck.src_addr, me);
+  fwl_masq6_cpy(ck.dst_addr, p->daddr);
+  ck.src_port = got;
+  ck.dst_port = bpf_ntohs(p->dport);
+  ck.proto = p->proto;
+  struct fwl_conn_value *cv = bpf_map_lookup_elem(&conntrack6, &ck);
+  if (cv) {{
+    cv->last_seen_ns = now;
+    cv->packets += 1;
+  }} else {{
+    struct fwl_conn_value nv = {{
+      .last_seen_ns = now, .packets = 1, .state = 1,
+    }};
+    bpf_map_update_elem(&conntrack6, &ck, &nv, BPF_NOEXIST);
+  }}
+  __be16 new_sport = has_ports ? bpf_htons(got) : p->sport;
+  return fwl_masq6_rewrite(ctx, p->proto, FWL_MASQ6_SADDR, p->saddr, me,
+                           FWL_MASQ6_SPORT, p->sport, new_sport);
+}}
+
+// This zone's own IPv6 address into `out`: 1, or 0 for none.
+static __always_inline int fwl_masq6_addr(__be32 *out) {{
+  __u32 k = 0;
+  struct fwl_nat6_cfg *cfg = bpf_map_lookup_elem(&{cfg6_map}, &k);
+  if (!cfg) return 0;
+  fwl_masq6_cpy(out, cfg->masq_addr);
+  return (out[0] | out[1] | out[2] | out[3]) != 0;
+}}
+
+// `fwl_masq_fib` for IPv6: the route and the next hop from the FIB, the
+// hop limit one less (no checksum covers it), the hop's MACs. With no
+// route -- forwarding off, no entry, a hop limit that would expire --
+// the packet is the stack's, counted.
+static __always_inline int fwl_masq6_fib(struct __sk_buff *ctx,
+                                         __u32 slot) {{
+  void *data = (void *)(long)ctx->data;
+  void *data_end = (void *)(long)ctx->data_end;
+  struct ipv6hdr *ip6 = data + FWL_MASQ6_IP_OFF;
+  if ((void *)(ip6 + 1) > data_end) return XDP_DROP;
+  struct bpf_fib_lookup fib = {{}};
+  fib.family = AF_INET6;
+  fib.flowinfo = *(__be32 *)ip6 & bpf_htonl(0x0FFFFFFF);
+  fib.l4_protocol = ip6->nexthdr;
+  fib.tot_len = bpf_ntohs(ip6->payload_len) + 40;
+  __builtin_memcpy(fib.ipv6_src, &ip6->saddr, 16);
+  __builtin_memcpy(fib.ipv6_dst, &ip6->daddr, 16);
+  fib.ifindex = ctx->ifindex;
+  __u8 hop = ip6->hop_limit;
+  if (hop <= 1) {{
+    fwl_masq_stat(FWL_MASQ_STAT_NO_ROUTE);
+    return XDP_PASS;
+  }}
+  long rc = bpf_fib_lookup(ctx, &fib, sizeof(fib), 0);
+  if (rc != BPF_FIB_LKUP_RET_SUCCESS && rc != BPF_FIB_LKUP_RET_NO_NEIGH) {{
+    fwl_masq_stat(FWL_MASQ_STAT_NO_ROUTE);
+    return XDP_PASS;
+  }}
+  __u8 next = hop - 1;
+  if (bpf_skb_store_bytes(ctx, FWL_MASQ6_HOP, &next, sizeof(next), 0))
+    return XDP_DROP;
+  fwl_masq_stat(slot);
+  if (rc == BPF_FIB_LKUP_RET_NO_NEIGH) {{
+    struct bpf_redir_neigh nh = {{ .nh_family = AF_INET6 }};
+    __builtin_memcpy(nh.ipv6_nh, fib.ipv6_dst, 16);
+    return bpf_redirect_neigh(fib.ifindex, &nh, sizeof(nh), 0);
+  }}
+  __u8 macs[12];
+  __builtin_memcpy(macs, fib.dmac, 6);
+  __builtin_memcpy(macs + 6, fib.smac, 6);
+  if (bpf_skb_store_bytes(ctx, 0, macs, sizeof(macs), 0)) return XDP_DROP;
+  return bpf_redirect(fib.ifindex, 0);
+}}
+"""
+
+# @tc_ingress, after the IPv4 reverse and before the Services
+# translation: an IPv6 reply, or an ICMPv6 error about a translated
+# flow, translated back.
+_MASQ6_IN_TEMPLATE = """\
+// An ICMPv6 error (types 1-4) about a flow this zone translated, sent
+// to the zone's address: the datagram it carries is the translated one
+// (from the zone's address and port), so its reversed tuple is the
+// mapping's key. The error is given the pod as its destination, and
+// the datagram the pod's own address and port, so the pod's socket
+// takes it -- packet too big above all, which is how a pod behind the
+// node learns a smaller path MTU. Only for a mapping back to a local
+// endpoint; anything else goes on untouched.
+static __always_inline int fwl_masq6_err(struct __sk_buff *ctx,
+                                         const struct fwl_masq6_pkt *p) {{
+  __u8 in_nh = 0;
+  if (bpf_skb_load_bytes(ctx, FWL_MASQ6_IN_NH, &in_nh, 1))
+    return FWL_CONTINUE;
+  if (in_nh != IPPROTO_TCP && in_nh != IPPROTO_UDP &&
+      in_nh != IPPROTO_ICMPV6)
+    return FWL_CONTINUE;
+  __be32 in_src[4], in_dst[4];
+  __be16 in_ports[2] = {{0, 0}};
+  if (bpf_skb_load_bytes(ctx, FWL_MASQ6_IN_SADDR, in_src, 16) ||
+      bpf_skb_load_bytes(ctx, FWL_MASQ6_IN_DADDR, in_dst, 16) ||
+      bpf_skb_load_bytes(ctx, FWL_MASQ6_IN_SPORT, in_ports, 4))
+    return FWL_CONTINUE;
+  // An echo request was translated by address only, keyed on ports 0.
+  if (in_nh == IPPROTO_ICMPV6) {{
+    if (((__u8 *)in_ports)[0] != 128) return FWL_CONTINUE;
+    in_ports[0] = 0;
+    in_ports[1] = 0;
+  }}
+  if (!fwl_masq6_eq(in_src, p->daddr)) return FWL_CONTINUE;
+  struct fwl_nat6_key k = {{}};
+  fwl_masq6_cpy(k.src_addr, in_dst);
+  fwl_masq6_cpy(k.dst_addr, in_src);
+  k.src_port = bpf_ntohs(in_ports[1]);
+  k.dst_port = bpf_ntohs(in_ports[0]);
+  k.proto = in_nh;
+  struct fwl_nat6_value *v = bpf_map_lookup_elem(&fwl_nat6, &k);
+  if (!v || v->nat_type != FWL_NAT_DNAT) return FWL_CONTINUE;
+  struct fwl_ep_key6 ek = {{}};
+  __builtin_memcpy(ek.addr, v->new_addr, 16);
+  if (!bpf_map_lookup_elem(&fwl_ep_addr6, &ek)) return FWL_CONTINUE;
+  __be32 pod[4];
+  fwl_masq6_cpy(pod, v->new_addr);
+  __be16 pod_port = in_nh == IPPROTO_ICMPV6 ? 0 : bpf_htons(v->new_port);
+  v->last_seen_ns = bpf_ktime_get_ns();
+  fwl_nat_stat(FWL_NAT_STAT_DENAT);
+  fwl_nat_stat(FWL_NAT_STAT_ICMPERR);
+  // The outer destination: through the pseudo-header.
+  if (fwl_masq6_rewrite(ctx, IPPROTO_ICMPV6, FWL_MASQ6_DADDR, p->daddr,
+                        pod, 0, 0, 0))
+    return XDP_DROP;
+  // The embedded source and port: plain bytes of the ICMPv6 message.
+  __s64 diff = bpf_csum_diff(in_src, 16, pod, 16, 0);
+  if (diff < 0) return XDP_DROP;
+  if (bpf_l4_csum_replace(ctx, FWL_MASQ6_ICSUM, 0, (__u32)diff, 0) ||
+      bpf_skb_store_bytes(ctx, FWL_MASQ6_IN_SADDR, pod, 16, 0))
+    return XDP_DROP;
+  if (in_nh != IPPROTO_ICMPV6 && in_ports[0] != pod_port) {{
+    if (bpf_l4_csum_replace(ctx, FWL_MASQ6_ICSUM, in_ports[0], pod_port,
+                            sizeof(pod_port)) ||
+        bpf_skb_store_bytes(ctx, FWL_MASQ6_IN_SPORT, &pod_port,
+                            sizeof(pod_port), 0))
+      return XDP_DROP;
+  }}
+  return FWL_CONTINUE;
+}}
+
+// @tc_ingress: an IPv6 reply to a masqueraded or source-translated flow
+// gets its original destination back, before anything reads it.
+// FWL_CONTINUE to go on (translated or not); a verdict otherwise.
+static __always_inline int fwl_masq6_in(struct __sk_buff *ctx) {{
+  struct fwl_masq6_pkt p = {{}};
+  __u8 proto = fwl_masq6_parse(ctx, &p);
+  if (!proto) return FWL_CONTINUE;
+  if (proto == IPPROTO_ICMPV6) {{
+    if (p.icmp_type >= 1 && p.icmp_type <= 4)
+      return fwl_masq6_err(ctx, &p);
+    // An echo reply is the only other ICMPv6 a mapping is for.
+    if (p.icmp_type != 129) return FWL_CONTINUE;
+  }}
+  struct fwl_nat6_key k = {{}};
+  fwl_masq6_cpy(k.src_addr, p.saddr);
+  fwl_masq6_cpy(k.dst_addr, p.daddr);
+  k.src_port = bpf_ntohs(p.sport);
+  k.dst_port = bpf_ntohs(p.dport);
+  k.proto = proto;
+  struct fwl_nat6_value *v = bpf_map_lookup_elem(&fwl_nat6, &k);
+  if (!v || v->nat_type != FWL_NAT_DNAT) return FWL_CONTINUE;
+  v->last_seen_ns = bpf_ktime_get_ns();
+  fwl_nat_stat(FWL_NAT_STAT_DENAT);
+  __be32 addr[4];
+  fwl_masq6_cpy(addr, v->new_addr);
+  __be16 port = proto == IPPROTO_ICMPV6 ? 0 : bpf_htons(v->new_port);
+  if (fwl_masq6_rewrite(ctx, proto, FWL_MASQ6_DADDR, p.daddr, addr,
+                        FWL_MASQ6_DPORT, p.dport, port))
+    return XDP_DROP;
+{reply_forward}  return FWL_CONTINUE;
+}}
+"""
+
+# Inside `fwl_masq6_in`, for a zone with `snat_remote`.
+_MASQ6_REPLY_FORWARD = """\
+  // Not a local endpoint's: the reply of a flow this node sent on to
+  // another node's backend, which goes back out the same way.
+  {
+    struct fwl_ep_key6 ek = {};
+    __builtin_memcpy(ek.addr, addr, 16);
+    if (!bpf_map_lookup_elem(&fwl_ep_addr6, &ek))
+      return fwl_masq6_fib(ctx, FWL_MASQ_STAT_REPLY_FORWARDED);
+  }
+"""
+
+_MASQ6_IN_CALL = (
+  "  {\n"
+  "    int _nat6 = fwl_masq6_in(ctx);\n"
+  "    if (_nat6 != FWL_CONTINUE) return _nat6;\n"
+  "  }\n"
+)
+
+_MASQ6_OUT_TEMPLATE = """\
+// @tc_egress, after the rules and the Services reverse: a local
+// endpoint's IPv6 packet to outside the cluster -- not in the cluster's
+// set, not link-local, not multicast -- leaves from this zone's IPv6
+// address.
+static __always_inline int fwl_masq6_out(struct __sk_buff *ctx) {{
+  struct fwl_masq6_pkt p = {{}};
+  __u8 proto = fwl_masq6_parse(ctx, &p);
+  if (!proto) return XDP_PASS;
+  if (proto == IPPROTO_ICMPV6 && p.icmp_type != 128) return XDP_PASS;
+  struct fwl_ep_key6 k6 = {{}};
+  __builtin_memcpy(k6.addr, p.saddr, 16);
+  struct fwl_ep_addr *ep = bpf_map_lookup_elem(&fwl_ep_addr6, &k6);
+  if (!ep || ep->zone == 0x{zone_id:08X}u) return XDP_PASS;
+  __u32 d0 = bpf_ntohl(p.daddr[0]);
+  if ((d0 & 0xFFC00000u) == 0xFE800000u || (d0 >> 24) == 0xFFu)
+    return XDP_PASS;
+  __u64 hi = ((__u64)d0 << 32) | bpf_ntohl(p.daddr[1]);
+  __u64 lo = ((__u64)bpf_ntohl(p.daddr[2]) << 32) | bpf_ntohl(p.daddr[3]);
+  if (fwl_tbl_{table_id}_v6(hi, lo)) return XDP_PASS;
+  __be32 me[4];
+  if (!fwl_masq6_addr(me)) {{
+    fwl_masq_stat(FWL_MASQ_STAT_NO_ADDRESS);
+    return XDP_PASS;
+  }}
+  if (fwl_masq6_snat(ctx, &p, me)) return XDP_DROP;
+  fwl_masq_stat(FWL_MASQ_STAT_MASQUERADED);
+  return XDP_PASS;
+}}
+"""
+
+# @tc_ingress of a `snat_remote` zone with IPv6 Services: what
+# `fwl_svc_remote` does when the packet is not IPv4.
+_SVC6_REMOTE_TEMPLATE = """\
+// @tc_ingress, after the rules passed an IPv6 packet the Services
+// translation gave a backend on another node: the zone's IPv6 address
+// as its source, and sent on.
+static __always_inline int fwl_svc6_remote(struct __sk_buff *ctx) {
+  struct fwl_masq6_pkt p = {};
+  __u8 proto = fwl_masq6_parse(ctx, &p);
+  if (proto != IPPROTO_TCP && proto != IPPROTO_UDP) return XDP_PASS;
+  __be32 me[4];
+  if (!fwl_masq6_addr(me)) {
+    fwl_masq_stat(FWL_MASQ_STAT_NO_ADDRESS);
+    return XDP_PASS;
+  }
+  if (fwl_masq6_snat(ctx, &p, me)) return XDP_DROP;
+  return fwl_masq6_fib(ctx, FWL_MASQ_STAT_FORWARDED);
+}
+
+"""
+
+# @tc_egress of a zone that masquerades both families.
+_ZONE_OUT46_TEMPLATE = """\
+static __always_inline int fwl_zone_out(struct __sk_buff *ctx) {{
+{svc}{v4}  return fwl_masq6_out(ctx);
+}}
+
+static __always_inline int fwl_zone_out_r(struct __sk_buff *ctx, int r) {{
+  return r == XDP_PASS ? fwl_zone_out(ctx) : r;
+}}
+"""
+
+
 def masq_stat_names(c_source: str) -> dict[int, str]:
   """Slot -> name for `fwl_masq_stats`, read off the emitted #defines."""
   return {
@@ -3696,7 +4270,7 @@ def masq_stat_names(c_source: str) -> dict[int, str]:
 
 
 def _emit_masquerade(
-  e: ast.EndpointsDecl, hook: str, cfg_map: str,
+  e: ast.EndpointsDecl, hook: str, cfg_map: str, cfg6_map: str = "",
 ) -> tuple[str, str]:
   """(declarations, helpers) for a tc object of a translating zone.
 
@@ -3705,15 +4279,30 @@ def _emit_masquerade(
   the caller, which shares them with the rest of the bundle.
   """
   helpers = _MASQ_HELPERS_TEMPLATE.format(cfg_map=cfg_map)
+  v6 = e.translates6
+  if v6:
+    helpers += _MASQ6_HELPERS_TEMPLATE.format(cfg6_map=cfg6_map)
   if hook == ast.HOOK_TC_INGRESS:
     helpers += _MASQ_IN_TEMPLATE.format(
       reply_forward=_MASQ_REPLY_FORWARD if e.snat_remote else "")
+    if v6:
+      helpers += _MASQ6_IN_TEMPLATE.format(
+        reply_forward=_MASQ6_REPLY_FORWARD if e.snat_remote else "")
     if e.snat_remote:
-      helpers += _SVC_REMOTE_TEMPLATE.format()
-  elif e.masquerade is not None:
-    helpers += _MASQ_OUT_TEMPLATE.format(
-      zone_id=log_abi.zone_id(e.name), table_id=e.masquerade.table_id)
-  return _MASQ_DECL, helpers
+      if e.services6 is not None:
+        helpers += _SVC6_REMOTE_TEMPLATE
+      helpers += _SVC_REMOTE_TEMPLATE.format(
+        not_v4=("fwl_svc6_remote(ctx)" if e.services6 is not None
+                else "XDP_PASS"))
+  else:
+    if e.masquerade is not None:
+      helpers += _MASQ_OUT_TEMPLATE.format(
+        zone_id=log_abi.zone_id(e.name), table_id=e.masquerade.table_id)
+    if e.masquerade6 is not None:
+      helpers += _MASQ6_OUT_TEMPLATE.format(
+        zone_id=log_abi.zone_id(e.name), table_id=e.masquerade6.table_id)
+  decl = _MASQ_DECL + (_MASQ6_DECL if v6 else "")
+  return decl, helpers
 
 
 # --- Encapsulation: a tunnel zone (FWL_V04_SPEC.md § Encapsulation) ---
@@ -8145,6 +8734,9 @@ def _emit_zone_source(
   if ct6:
     conntrack_decl += ("\n" + _maybe_pin(_CONNTRACK6_DECL, pinned_shared)
                        + _CONNTRACK6_HELPERS)
+  elif masq_zone is not None and masq_zone.translates6:
+    # The IPv6 tc NAT's anchor, in a zone whose rules track no IPv6.
+    conntrack_decl += "\n" + _maybe_pin(_CONNTRACK6_DECL, pinned_shared)
   # The per-flow record rides alongside the conntrack declaration
   # rather than inside it: the two are keyed the same way and mean
   # different things, and merging them would tie a policy feature to
@@ -8174,8 +8766,9 @@ def _emit_zone_source(
   masq_helpers = ""
   if masq_zone is not None:
     nat_cfg_name = names.nat_cfg()
+    nat6_cfg_name = names.nat6_cfg() if masq_zone.translates6 else ""
     masq_decl, masq_helpers = _emit_masquerade(
-      masq_zone, zp.hook.kind, nat_cfg_name)
+      masq_zone, zp.hook.kind, nat_cfg_name, nat6_cfg_name)
     nat_decl = (
       _maybe_pin(_NAT_DECL, pinned_shared)
       + "\n"
@@ -8185,15 +8778,18 @@ def _emit_zone_source(
       + "\n"
       + _maybe_pin(masq_decl, pinned_shared)
     )
-    # The zone's objects both carry the table it names, as both carry
-    # its Services tables: the egress one reads it.
-    mref = masq_zone.masquerade
-    if (mref is not None
-        and all(r.table_id != mref.table_id
-                for r in _collect_table_refs(units))):
-      table_block += "\n" + _emit_fed_table(
-        names.table(mref.table_id), mref.table_id,
-        (tables or {})[mref.resolved], pinned_shared)
+    if nat6_cfg_name:
+      nat_decl += "\n" + _maybe_pin(
+        _NAT6_CFG_DECL_TEMPLATE.format(name=nat6_cfg_name), pinned_shared)
+    # The zone's objects both carry the tables it names, as both carry
+    # its Services tables: the egress one reads them.
+    for mref in (masq_zone.masquerade, masq_zone.masquerade6):
+      if (mref is not None
+          and all(r.table_id != mref.table_id
+                  for r in _collect_table_refs(units))):
+        table_block += "\n" + _emit_fed_table(
+          names.table(mref.table_id), mref.table_id,
+          (tables or {})[mref.resolved], pinned_shared)
 
   # The tunnel's stats, its key helpers, and the node map in both of
   # the zone's objects; the stamp reader wherever a rule reads it.
@@ -8294,6 +8890,8 @@ def _emit_zone_source(
   # translation reads it.
   if masq_zone is not None and zp.hook.kind == ast.HOOK_TC_INGRESS:
     tc_pull += _MASQ_IN_CALL
+    if masq_zone.translates6:
+      tc_pull += _MASQ6_IN_CALL
   if tun_zone is not None and zp.hook.kind == ast.HOOK_TC_INGRESS:
     tc_pull += _TUN_IN_CALL
   svc6 = svc_zone is not None and svc_zone.services6 is not None
@@ -8323,10 +8921,18 @@ def _emit_zone_source(
     route_out = _route_through_svc_out46 if svc6 else _route_through_svc_out
   svc_out_fn = "fwl_svc_out46" if svc6 else "fwl_svc_out"
   if masq_zone is not None:
-    if zp.hook.kind == ast.HOOK_TC_EGRESS and masq_zone.masquerade:
-      route_helpers += _ZONE_OUT_TEMPLATE.format(
-        svc=f"  int r = {svc_out_fn}(ctx);\n"
-            "  if (r != XDP_PASS) return r;\n" if svc_egress else "")
+    svc_call = (f"  int r = {svc_out_fn}(ctx);\n"
+                "  if (r != XDP_PASS) return r;\n" if svc_egress else "")
+    if (zp.hook.kind == ast.HOOK_TC_EGRESS
+        and masq_zone.masquerade6 is not None):
+      route_helpers += _ZONE_OUT46_TEMPLATE.format(
+        svc=svc_call,
+        v4=("  int m = fwl_masq_out(ctx);\n"
+            "  if (m != XDP_PASS) return m;\n"
+            if masq_zone.masquerade is not None else ""))
+      route_out = _route_through_zone_out
+    elif zp.hook.kind == ast.HOOK_TC_EGRESS and masq_zone.masquerade:
+      route_helpers += _ZONE_OUT_TEMPLATE.format(svc=svc_call)
       route_out = _route_through_zone_out
     elif (zp.hook.kind == ast.HOOK_TC_INGRESS
           and masq_zone.snat_remote):

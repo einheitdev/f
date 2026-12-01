@@ -814,6 +814,13 @@ class EndpointsDecl:
   # else. The zone's address is the one `fd` recorded for the endpoint
   # attached to it.
   masquerade: "TableRef | None" = None
+  # IPv6 masquerade (`{ masquerade6 = <table> }`): the same for a pod's
+  # IPv6 packet, bound for an address outside that `cidr6` table (and
+  # never to a link-local or multicast one), translated to the zone's
+  # IPv6 address. Its own maps (`fwl_nat6`, `fwl_nat6_cfg_<zone>`),
+  # compiled in only when a zone translates IPv6, so an IPv4-only
+  # bundle is unchanged.
+  masquerade6: "TableRef | None" = None
   # `{ snat_remote = on }`: a Service flow this zone translates to a
   # backend that is not on this node is given the zone's address as
   # its source too, and sent on by a FIB lookup, so the reply comes
@@ -842,7 +849,15 @@ class EndpointsDecl:
   @property
   def translates_addresses(self) -> bool:
     """True when the zone's programs carry the tc NAT (`fwl_nat`)."""
-    return self.masquerade is not None or self.snat_remote
+    return (self.masquerade is not None or self.masquerade6 is not None
+            or self.snat_remote)
+
+  @property
+  def translates6(self) -> bool:
+    """True when the zone's programs carry the IPv6 tc NAT (`fwl_nat6`):
+    IPv6 masquerade, or `snat_remote` over IPv6 Services."""
+    return self.masquerade6 is not None or (
+      self.snat_remote and self.services6 is not None)
 
   @property
   def polices_delivery(self) -> bool:

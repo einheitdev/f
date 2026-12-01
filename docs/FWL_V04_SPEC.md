@@ -2180,11 +2180,11 @@ The translation is the IPv4 one, step for step, on an untagged IPv6 frame whose 
 - **The selection** is the same rendezvous fill and flow hash with each address fed to the hash chain as its four 32-bit words, most significant first, where IPv4 feeds its one (`service_lb.score6`, `flow_hash6`; `SvcScore6` / `SvcFlowHash6` in `fd`, held to the same golden vectors).
 - **Checksums**: there is no IP header checksum; an address rewrite fixes the L4 checksum by `bpf_csum_diff` over the 16 bytes and `bpf_l4_csum_replace(.., 0, diff, BPF_F_PSEUDO_HDR)`, correct for CHECKSUM_PARTIAL, which is what a pod's packet is.
 - **No backend** answers ICMPv6 destination unreachable, port unreachable (type 1, code 4) from the frontend, carrying the refused packet's IPv6 header and first 8 transport bytes, its checksum over the pseudo-header, handed back into the pod. A connected UDP socket fails at once with `ECONNREFUSED`. A TCP connect does too, after its SYN's first retransmission (about 1 s): the error arrives while the connecting socket is still locked by its own `connect()`, and the kernel's IPv6 TCP drops an error it cannot take then (`TcpExtLockDroppedIcmps`); the retransmitted SYN's error is taken.
-- **On a `snat_remote` zone** (the uplink, NodePort) there is no IPv6 source NAT yet: an IPv6 flow may be given only a backend on this node -- an address with an `fwl_ep_addr6` entry, a pod or the node's own (the agent attaches the uplink with the node's IPv6 address beside its IPv4 one) -- which sees the client's address. A flow whose backend is elsewhere is dropped once chosen, counted `no_backend`: sent on unchanged, its backend would answer the client from an address the client never spoke to. f-agent writes an IPv6 NodePort's frontend with this node's backends only, whatever its `externalTrafficPolicy`; this is the guard behind it.
+- **On a `snat_remote` zone** (the uplink, NodePort) a backend on this node -- an address with an `fwl_ep_addr6` entry, a pod or the node's own -- sees the client's address, and one elsewhere is marked as IPv4's is: once the rules pass the packet it is given the zone's IPv6 address as its source and sent on by the IPv6 FIB, so its reply comes back through this node (§ Masquerade, "IPv6").
 
 Stats, the `.pkt` additions and the oracles are as for IPv4: a flow in `state.services` / `expected.service_flows` with IPv6 addresses is written `"[fd00::10]:40000 > [fd00:96::10]:80 tcp"`, a backend `"[fd00::20]:8080"`, and `expected.output_packet` takes `src_ip6`, `dst_ip6`, `icmp6_type`, `icmp6_code`, `inner_src_ip6` and `inner_dst_ip6`. The BPF oracle decodes an IPv6 output frame and recomputes its TCP, UDP or ICMPv6 checksum over the pseudo-header (the `tcp6` / `udp6` builders write valid ones).
 
-`fwl/tests/corpus/38_services6`: 50 cases -- selection to each of three backends, the declared slot count, TCP and UDP, affinity, everything left untranslated (another address, port or protocol, ICMPv6, an IPv4 packet to the IPv4 address an IPv4-mapped frontend spells), a forged source dropped first, the rules reading the backend, no backend (TCP and UDP), another number's backends and IPv4 backends of the same number not used, hairpin both ways, remembered and reselected backends, the reply translated back (under Tier 2, an implied block, a dropping rule), IPv4 translated as before beside it, NodePort to a local backend (TCP, UDP, the node's own address), to a remote one (dropped) and with none, its reply, a pod's IPv6 not masqueraded, and 4 sequences (a removal moving only its flows, an addition moving none, scale to zero and back, a frontend written and deleted at runtime) -- 44 on BPF as root with all three oracles agreeing, plus 6 refusals. `fwl/tests/unit/test_services6.py` holds the golden vectors and plants 24 defects, each red in the oracle it is in: in the interpreter, no translation, no IPv6 reverse, the rules handed the ClusterIP, the source port left out of the hash, the NodePort guard gone; in the program, the call removed, the reverse routed through IPv4's alone, the source port, affinity, a word of the address left out of the hash, the liveness check, the remembered backend never used or used for another number, no backend read as "leave it", the refusal's type, its pseudo-header, the bytes it carries, the hairpin's source and port, the L4 checksum left alone, the reverse's address, the NodePort guard gone or asking about the client, and a selection map filled by the IPv4 score.
+`fwl/tests/corpus/38_services6`: 49 cases -- selection to each of three backends, the declared slot count, TCP and UDP, affinity, everything left untranslated (another address, port or protocol, ICMPv6, an IPv4 packet to the IPv4 address an IPv4-mapped frontend spells), a forged source dropped first, the rules reading the backend, no backend (TCP and UDP), another number's backends and IPv4 backends of the same number not used, hairpin both ways, remembered and reselected backends, the reply translated back (under Tier 2, an implied block, a dropping rule), IPv4 translated as before beside it, NodePort to a local backend (TCP, UDP, the node's own address) and with none, its reply, a pod's IPv6 not masqueraded without `masquerade6`, and 4 sequences (a removal moving only its flows, an addition moving none, scale to zero and back, a frontend written and deleted at runtime) -- 43 on BPF as root with all three oracles agreeing, plus 6 refusals. An IPv6 NodePort to a remote backend is `39_masquerade6`'s (§ Masquerade). `fwl/tests/unit/test_services6.py` holds the golden vectors and plants 21 defects, each red in the oracle it is in: in the interpreter, no translation, no IPv6 reverse, the rules handed the ClusterIP, the source port left out of the hash; in the program, the call removed, the reverse routed through IPv4's alone, the source port, affinity, a word of the address left out of the hash, the liveness check, the remembered backend never used or used for another number, no backend read as "leave it", the refusal's type, its pseudo-header, the bytes it carries, the hairpin's source and port, the L4 checksum left alone, the reverse's address, and a selection map filled by the IPv4 score.
 
 ### NodePort
 
@@ -2291,8 +2291,9 @@ allow
 ```
 
 - `masquerade = <table>` names a `kind = cidr4` set (no `value`, not written by rules): the addresses inside the cluster, which are never masqueraded — f-agent writes every node's podCIDR and InternalIP into it, and the operator's `cluster-cidrs`.
+- `masquerade6 = <table>` names a `kind = cidr6` set, the same for IPv6 (§ IPv6, below). Either attribute may be given without the other.
 - `snat_remote = on` (default `off`) needs `services`: it is about the flows the zone's own Services translation sends elsewhere.
-- Either gives the zone both hooks (an empty `allow` block where the policy writes none): the translation is in one and its reverse in the other.
+- Any of them gives the zone both hooks (an empty `allow` block where the policy writes none): the translation is in one and its reverse in the other.
 
 The zone's address — the source both translate to — is not in the policy. It is the IPv4 address `fd` recorded for the endpoint attached to the zone, `endpoint attach <uplink> 1 zone uplink ip <node address> mac <its MAC>`, which `fd` writes into slot 0 of each of the zone's objects' `fwl_nat_cfg_<object>` (the manifest names them under `endpoints.nat`) on the attach and before a reload's programs go on. A zone with no address translates nothing and counts `no_address`.
 
@@ -2320,13 +2321,69 @@ Every translated flow is tracked in conntrack under its translated 5-tuple, whic
 
 Rewrites use the skb checksum helpers, as the Services translation does: a packet on a veth is usually `CHECKSUM_PARTIAL`, whose L4 checksum holds only the pseudo-header sum.
 
+### IPv6
+
+The same two translations for IPv6, compiled in only when a zone translates IPv6: `masquerade6 = <cidr6 set>`, or `snat_remote = on` with `services6` (§ IPv6 Services). A zone that names neither carries none of it, and an IPv4-only policy emits exactly what it did before this section existed.
+
+```fwl
+table cluster6 {                  # every IPv6 range inside the cluster
+  kind = cidr6
+  max = 4096
+  source = "/var/lib/f/tables/cluster6.txt"
+  writable = true
+}
+
+table services {
+  kind = service
+  max = 4096
+  backends = svc_backends
+  source = "/var/lib/f/tables/services.txt"
+  writable = true
+}
+
+table svc_backends {
+  kind = backend
+  max = 65536
+  source = "/var/lib/f/tables/svc_backends.txt"
+  writable = true
+}
+
+table services6 {
+  kind = service6
+  max = 4096
+  backends = svc_backends6
+  source = "/var/lib/f/tables/services6.txt"
+  writable = true
+}
+
+table svc_backends6 {
+  kind = backend6
+  max = 65536
+  source = "/var/lib/f/tables/svc_backends6.txt"
+  writable = true
+}
+
+endpoints uplink { services = services services6 = services6 source_check = off masquerade6 = cluster6 snat_remote = on }
+
+@tc_egress(uplink)                # both hooks given; IPv6 masqueraded
+allow                             # after these rules
+```
+
+- **The zone's IPv6 address** is slot 0 of each of its objects' `fwl_nat6_cfg_<object>` (16 bytes; the manifest names them under `endpoints.nat6`), which `fd` writes from the IPv6 address recorded for the zone's endpoint (`endpoint attach <uplink> ... ip <IPv4> ip <IPv6>`), as it writes the IPv4 slot. With none, nothing IPv6 is translated, counted `no_address`.
+- **Masqueraded** at `@tc_egress`, after the rules and both families' Services reverse: an untagged IPv6 frame whose next header is TCP, UDP or ICMPv6 (so no extension header and no fragment), TCP and UDP or an echo request (128), from an address `fd` recorded for a local endpoint of another zone (`fwl_ep_addr6`), to a destination outside the `masquerade6` set and **never** link-local (`fe80::/10`) or multicast (`ff00::/8`), whatever the set says. Ports from 61440-65535 by the same probe, with the hash fed each address as its four 32-bit words; an echo request keyed on ports 0, a second pod pinging the same address at once refused.
+- **Translated back** at `@tc_ingress`, after the IPv4 reverse and before the Services translation: a reply whose 5-tuple is a recorded mapping (`fwl_nat6`), TCP, UDP or an echo reply (129).
+- **ICMPv6 errors** (types 1-4: destination unreachable, packet too big, time exceeded, parameter problem) about a masqueraded flow are translated back too, which IPv4's are not at this hook: an error sent to the zone's address carrying a datagram from the zone's address names its mapping by that datagram's reversed tuple, and is given the pod as its destination and the pod's own address and port inside, so the pod's socket takes it. IPv6 routers never fragment, so packet too big is how a pod behind the node learns a smaller path MTU at all. Only an error whose mapping leads back to a local endpoint is translated; the embedded datagram's own L4 checksum is not touched (no receiver reads it), the error's ICMPv6 checksum is kept right. Counted in `fwl_nat_stats` as `denat` and `icmp_error`.
+- **`snat_remote`**: an IPv6 Service flow given a backend with no `fwl_ep_addr6` entry is marked, and once the rules pass it gets the zone's IPv6 address as its source and is sent on by `bpf_fib_lookup` with `AF_INET6`: hop limit one less (no checksum covers it), the next hop's MACs, or `bpf_redirect_neigh` with no neighbour entry; with no route, the stack's, counted `no_route`. Its reply is translated back and sent back out the same way.
+- **Checksums**: no IP header checksum, but TCP's, UDP's and ICMPv6's cover the pseudo-header, so an address rewrite fixes the L4 checksum by `bpf_csum_diff` over the 16 bytes with `BPF_F_PSEUDO_HDR` -- ICMPv6's included, which ICMPv4's never needed. A UDP checksum is never left 0 (invalid over IPv6): the helpers' mangled-zero marking keeps it 0xFFFF.
+- **Maps**: `fwl_nat6` (hash, 65,536; key `{__u32 src[4], dst[4]; __u16 sport, dport; __u8 proto, pad[3]}`, 40 bytes; value `{__u64 last_seen_ns; __u32 new_addr[4]; __u16 new_port; __u8 nat_type, pad[5]}`, 32 bytes; FLOW, kept across reloads), anchored in `conntrack6` under the translated flow's 5-tuple -- declared by the uplink's objects even when their rules read no conntrack state -- and swept by `fd`'s collector on `fwl_nat`'s rule. The tallies are IPv4's: `fwl_masq_stats` and `fwl_nat_stats` count both families.
+
 ### Not translated
 
-IPv6; an IP fragment, the first one included (a UDP datagram larger than the path's MTU, either way, is lost: there is no fragment tracking at this hook); ICMP errors about a masqueraded flow (no RFC 5508 translation at this hook yet: a path-MTU error reaches the node, not the pod); an echo request colliding with another pod's to the same address.
+IP fragments of either family, the first one included (a UDP datagram larger than the path's MTU, either way, is lost: there is no fragment tracking at this hook); an IPv6 extension header; ICMPv4 errors about a masqueraded flow (no RFC 5508 translation at this hook for IPv4: a path-MTU error reaches the node, not the pod; IPv6's are translated, above); an echo request colliding with another pod's to the same address, in either family (the identifier is not translated).
 
 ### Stats and the `.pkt` additions
 
-`fwl_masq_stats` (per-CPU, packets): `masqueraded`, `forwarded` (a Service flow sent on to a remote backend), `reply_forwarded`, `no_route`, `no_address`. A `.pkt` for a translating zone's block takes `endpoints:` as the address maps the program asks (in `hook: tc_egress` as well as `tc_ingress`), the zone's address as `state.nat.masq_ip` and reply mappings as `state.nat.mappings`, and asserts `expected.masq_stats` (the complete set of slots moved) and `expected.nat_mappings` (the complete contents of `fwl_nat` afterwards, in `state.nat.mappings` form).
+`fwl_masq_stats` (per-CPU, packets): `masqueraded`, `forwarded` (a Service flow sent on to a remote backend), `reply_forwarded`, `no_route`, `no_address`. A `.pkt` for a translating zone's block takes `endpoints:` as the address maps the program asks (in `hook: tc_egress` as well as `tc_ingress`), the zone's address as `state.nat.masq_ip` (and its IPv6 one as `state.nat.masq_ip6`) and reply mappings as `state.nat.mappings`, and asserts `expected.masq_stats` (the complete set of slots moved) and `expected.nat_mappings` (the complete contents of `fwl_nat` and `fwl_nat6` afterwards, in `state.nat.mappings` form; an IPv6 mapping is written with IPv6 addresses and proto `tcp`, `udp` or `icmp6`). The `icmp6` and `icmp6err` builders write a valid ICMPv6 checksum, so the BPF oracle's recomputation checks an ICMPv6 rewrite as it does TCP's and UDP's.
 
 ### What the oracles prove, and what they do not
 
@@ -2334,7 +2391,9 @@ IPv6; an IP fragment, the first one included (a UDP datagram larger than the pat
 
 `fwl/tests/unit/test_masquerade.py` plants 21 defects, each red in the oracle it is in (no masquerade, no reverse, no send, the port kept, the cluster ignored, the node masqueraded, the zone check, the table check, the source check, every ICMP type, an ICMP error read as an echo, the reply left to the stack, a refused claim translated anyway, a flow's own port not recognised, the L4 checksum left alone, the remote mark gone, the address maps left empty); runs the NAT round trip both ways through the BPF maps themselves (what the egress object left in `fwl_nat`, byte for byte, translating the reply in the ingress object; a NodePort flow and its backend's reply), checking the conntrack anchor; and sends a translated packet through a real FIB in a namespace — a route with a known neighbour (`TC_ACT_REDIRECT`, the hop's MACs, TTL 63, valid checksums) and one without (`bpf_redirect_neigh`).
 
-They cannot prove that a redirect leaves the interface, that the egress hook then gives a remote backend's reply its frontend, or `fd`'s writes. `tests/system/test_masquerade.py` runs the real `fd` on a node namespace with a second node and an "internet" behind a router: 11/11 under tcx and clsact.
+They cannot prove that a redirect leaves the interface, that the egress hook then gives a remote backend's reply its frontend, or `fd`'s writes. `tests/system/test_masquerade.py` runs the real `fd` on a node namespace with a second node and an "internet" behind a router: 11/11 under tcx and clsact on the IPv4 policy (`--ipv4-only`), 20/20 dual-stack.
+
+IPv6: `fwl/tests/corpus/39_masquerade6`, 47 cases -- masquerade of TCP, UDP and an echo request, everything left alone (the cluster's IPv6 ranges, link-local, multicast, the node's own traffic, a stranger's, an echo reply, no IPv6 zone address), IPv4 masqueraded beside it and left alone by `masquerade6` alone, port probing and refusal, a second pod's ping refused, the rules' place on both sides, Tier 2 and an implied block, replies translated back (TCP, UDP, echo), an echo request to the node left alone, packet too big, port unreachable and an error about a ping given back to the pod, an error with no mapping or with a mapping to no pod left alone, NodePort to a remote backend translated both ways (TCP, UDP, established, no IPv6 address), its reply sent back, a local backend keeping the client, the rules dropping it, and a sequence of two pods on one port -- 44 run on BPF as root with all three oracles agreeing, plus 3 refusals. `fwl/tests/unit/test_masquerade6.py` plants 33 defects, each red in the oracle it is in (7 in the interpreter, 26 in the program: among them the ICMPv6 checksum left as ICMPv4's, a word of the destination dropped from the cluster lookup, the hash reading one word, the error's embedded address, port or checksum left alone, the remote mark gone or asking about the client, IPv4's send falling through without IPv6's); runs the round trip through the BPF maps (TCP, ping, packet too big about a masqueraded flow, a NodePort flow), checking the conntrack6 anchor; and sends through a real IPv6 FIB in a namespace (a known neighbour: hop limit 63, the hop's MACs; none: `bpf_redirect_neigh`; a hop limit of 1: the stack's).
 
 ## Encapsulation -- a tunnel zone carries the sender's identity
 

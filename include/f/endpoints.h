@@ -239,6 +239,11 @@ struct EndpointMgr {
   /// map `fd` otherwise. Masquerade: `addr` (network order, 0 for none)
   /// is the zone's address. Returns 0 or -errno.
   std::function<int(int fd, uint32_t addr)> write_zone_addr;
+  /// Injected for the tests; a write of slot 0 of a `fwl_nat6_cfg_*`
+  /// map `fd` otherwise: `addr` is the zone's IPv6 address (all zero
+  /// for none). Returns 0 or -errno.
+  std::function<int(int fd, const std::array<uint8_t, 16>& addr)>
+      write_zone_addr6;
 
   /// The kernel for `m`, made on first use.
   auto Kernel(TcMode m) const -> TcKernel&;
@@ -250,6 +255,9 @@ struct EndpointMgr {
   auto MacOf(const std::string& name) const -> std::optional<Mac>;
   /// Write `addr` into the address slot `fd` (write_zone_addr).
   auto WriteZoneAddr(int fd, uint32_t addr) const -> int;
+  /// Write IPv6 `addr` into the address slot `fd` (write_zone_addr6).
+  auto WriteZoneAddr6(int fd, const std::array<uint8_t, 16>& addr) const
+      -> int;
 };
 
 /// Masquerade: the address an endpoints zone that translates sources
@@ -258,8 +266,16 @@ struct EndpointMgr {
 auto ZoneAddress(const EndpointMgr& mgr, const std::string& zone)
     -> uint32_t;
 
+/// IPv6 masquerade: the IPv6 address of an endpoints zone that
+/// translates IPv6 -- the first IPv6 address of the first endpoint (by
+/// interface name) attached to it with one -- or all zero.
+auto ZoneAddress6(const EndpointMgr& mgr, const std::string& zone)
+    -> std::array<uint8_t, 16>;
+
 /// Write every translating zone's address (ZoneAddress) into its
-/// objects' address slots (`ZoneBundleHandles::endpoint_nat_cfg`).
+/// objects' address slots (`ZoneBundleHandles::endpoint_nat_cfg`), and
+/// a zone that translates IPv6 its IPv6 address (ZoneAddress6) into
+/// `endpoint_nat6_cfg`.
 /// Called after an attach or relabel, and by a rebind before the new
 /// programs go on, so a reload never runs them without an address.
 auto WriteZoneAddresses(const EndpointMgr& mgr,

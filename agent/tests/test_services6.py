@@ -140,17 +140,20 @@ def _nodeport(policy):
   return {**WEB, "spec": spec}
 
 @pytest.mark.parametrize("policy", ["Local", "Cluster"])
-def test_an_ipv6_nodeport_goes_to_this_nodes_backends_only(policy):
-  # No IPv6 source NAT: whatever the policy, an IPv6 NodePort reaches
-  # this node's endpoints, which see the client's address.
+def test_an_ipv6_nodeport_keeps_its_traffic_policy(policy):
+  # As over IPv4: `Local` reaches this node's endpoints only, `Cluster`
+  # every endpoint -- one on another node through the uplink's IPv6
+  # source NAT (`snat_remote` over `services6`).
   tables, _ = svcs.plan_tables(cluster(svc=_nodeport(policy)),
                                svcs.Numbers(), "n1", nodeports=True,
                                ipv6=True)
   n = next(int(f.split("=")[1]) for f in tables["services6"]
            if f.startswith("[fc00::2]:30080/tcp"))
-  assert {b for b in tables["svc_backends6"] if b.startswith(f"{n}/")} == {
-    f"{n}/[fd00:10:244:1::14]:8080"}
-  # IPv4 keeps its policy: Cluster reaches n2's backend too.
+  want6 = ({f"{n}/[fd00:10:244:1::14]:8080"} if policy == "Local"
+           else {f"{n}/[fd00:10:244:1::14]:8080",
+                 f"{n}/[fd00:10:244:2::15]:8080"})
+  assert {b for b in tables["svc_backends6"]
+          if b.startswith(f"{n}/")} == want6
   n4 = next(int(f.split("=")[1]) for f in tables["services"]
             if f.startswith("172.18.0.2:30080/tcp"))
   want4 = ({f"{n4}/10.244.1.20:8080"} if policy == "Local"

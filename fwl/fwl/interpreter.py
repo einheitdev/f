@@ -293,8 +293,14 @@ class NatState:
   inbound DNAT). Addresses are stored as 32-bit ints (the
   `_ipv4_to_int` convention); ports as ints.
   """
-  def __init__(self, masq_ip=None, mappings=None):
+  def __init__(self, masq_ip=None, mappings=None, masq_ip6=None):
     self.masq_ip = masq_ip
+    # The zone's IPv6 address (`state.nat.masq_ip6`, the slot of
+    # `fwl_nat6_cfg`), an `ipaddress.IPv6Address`, or None. An IPv6
+    # mapping's addresses are IPv6Address objects where an IPv4 one's
+    # are ints, so the two families never name one key, as in
+    # conntrack.
+    self.masq_ip6 = masq_ip6
     self._reply: dict[tuple, tuple] = dict(mappings or {})
 
   def denat(self, packet: dict[str, Any]) -> tuple | None:
@@ -634,13 +640,15 @@ def _evaluate_ingress(program, packet, args, decl, masq, svc, nat, ct,
   work = packet
   if masq is not None:
     back = translate_reply(packet, masq, nat, endpoints)
+    if masq.translates6 and _masq6_flow(packet) is not None:
+      back = translate_reply6(packet, masq, nat, endpoints)
     rewrite.update(back.rewrite)
     if back.action is not None:
       return EvalResult(action=back.action, masq_stats=back.stats,
                         output_packet={**head, **rewrite})
     work = back.packet
   svc_stats: dict[str, int] = {}
-  remote = False
+  remote = remote6 = False
   if decl is not None:
     if decl.services6 is not None and _svc6_flow(work) is not None:
       out = translate_service6(work, decl, table_data or {},
@@ -660,10 +668,15 @@ def _evaluate_ingress(program, packet, args, decl, masq, svc, nat, ct,
               and "dst_ip" in out.rewrite
               and _local_endpoint(_ipv4_to_int(out.rewrite["dst_ip"]),
                                   endpoints) is None)
+    remote6 = (masq is not None and masq.snat_remote
+               and "dst_ip6" in out.rewrite
+               and _local_endpoint6(out.rewrite["dst_ip6"],
+                                    endpoints) is None)
+    remote = remote or remote6
   result = _evaluate_policy(program, work, *args)
   result.service_stats = svc_stats
   if result.action == XdpAction.PASS and remote:
-    sent = send_to_remote(work, nat, ct)
+    sent = (send_to_remote6 if remote6 else send_to_remote)(work, nat, ct)
     rewrite.update(sent.rewrite)
     result.action = sent.action
     result.masq_stats = sent.stats
@@ -688,8 +701,14 @@ def _evaluate_egress(program, packet, args, decl, masq, svc, nat, ct,
     result.service_stats = {"reversed": 1}
   work = {**packet, **back}
   rewrite = dict(back)
-  if masq is not None and masq.masquerade is not None:
-    out = masquerade_out(work, masq, nat, endpoints, table_data, ct)
+  if masq is not None and (
+      masq.masquerade is not None or masq.masquerade6 is not None):
+    if _masq6_flow(work) is not None:
+      out = (masquerade6_out(work, masq, nat, endpoints, table_data, ct)
+             if masq.masquerade6 is not None else MasqOutcome(packet=work))
+    else:
+      out = (masquerade_out(work, masq, nat, endpoints, table_data, ct)
+             if masq.masquerade is not None else MasqOutcome(packet=work))
     result.masq_stats = out.stats
     if out.action is not None:
       result.action = out.action
@@ -1907,6 +1926,12 @@ def _nat_work_init(packet: dict[str, Any]) -> dict[str, Any]:
   for k in ("src_ip", "dst_ip", "src_port", "dst_port", "proto"):
     if packet.get(k) is not None:
       work[k] = packet[k]
+  # An ICMPv6 error's type and code, as the decoder reports them for an
+  # IPv6 frame (an IPv6 NAT translates one without changing either).
+  if packet.get("ether_type") == 0x86DD:
+    for k in ("icmp6_type", "icmp6_code"):
+      if packet.get(k) is not None:
+        work[k] = packet[k]
   # IPv6 addresses in their canonical spelling, which is how the BPF
   # oracle's frame decoder reports them.
   for k in ("src_ip6", "dst_ip6"):
@@ -1920,6 +1945,12 @@ def _nat_work_init(packet: dict[str, Any]) -> dict[str, Any]:
   ):
     if packet.get(inner) is not None:
       work[out] = packet[inner]
+  # An ICMPv6 error's embedded addresses, as the decoder names them.
+  if packet.get("ether_type") == 0x86DD:
+    for inner, out in (("_inner_src_ip", "inner_src_ip6"),
+                       ("_inner_dst_ip", "inner_dst_ip6")):
+      if packet.get(inner) is not None:
+        work[out] = str(ipaddress.IPv6Address(packet[inner]))
   return work
 
 
@@ -3006,9 +3037,10 @@ def translate_service6(packet: dict[str, Any], decl, table_data,
   `state` (their addresses are IPv6Address, so they never meet an IPv4
   flow). A frontend with no backend answers ICMPv6 port unreachable.
 
-  On a `snat_remote` zone (a NodePort) there is no IPv6 source NAT: a
-  flow whose backend is not a local endpoint (`endpoints`, the addresses
-  `fd` recorded) is dropped once it is chosen, counted `no_backend`.
+  On a `snat_remote` zone (a NodePort) a flow whose backend is not a
+  local endpoint (`endpoints`, the addresses `fd` recorded) is
+  translated like any other; the caller then gives it the zone's IPv6
+  address and sends it on (`send_to_remote6`).
   """
   flow = _svc6_flow(packet)
   if flow is None or decl.services6 is None:
@@ -3048,10 +3080,6 @@ def translate_service6(packet: dict[str, Any], decl, table_data,
     state.fwd[flow] = (ipaddress.IPv6Address(be.ip), be.port, number)
     stats["selected"] = 1
   be_ip = ipaddress.IPv6Address(be.ip)
-  if decl.snat_remote and not any(be_ip in e.addrs for e in endpoints):
-    stats["no_backend"] = 1
-    return ServiceOutcome(packet=packet, action=XdpAction.DROP,
-                          stats=stats)
   hairpin = be_ip == src
   state.rev[(be_ip, dst if hairpin else src, be.port, sport, proto)] = (
     dst, dport, hairpin)
@@ -3192,7 +3220,7 @@ def _nat_zone(program) -> "ast.EndpointsDecl | None":
     return None
   return next((e for e in getattr(program, "endpoints", ())
                if e.name == hook.interface
-               and (e.masquerade is not None or e.snat_remote)), None)
+               and e.translates_addresses), None)
 
 
 def _masq_flow(packet: dict[str, Any]) -> tuple | None:
@@ -3364,6 +3392,229 @@ def masquerade_out(work: dict[str, Any], decl, nat: "NatState",
   if nat.masq_ip is None:
     return MasqOutcome(packet=work, stats={"no_address": 1})
   rewrite = _masq_snat(work, nat.masq_ip, nat, ct)
+  if rewrite is None:
+    return MasqOutcome(packet=work, action=XdpAction.DROP)
+  return MasqOutcome(packet={**work, **rewrite}, rewrite=rewrite,
+                     stats={"masqueraded": 1})
+
+
+# --- IPv6 source NAT model ---------------------------------------------
+#
+# `masquerade6 = <cidr6 set>` and `snat_remote` over `services6`
+# (FWL_V04_SPEC.md § Masquerade, "IPv6"), from the spec: the IPv4 model
+# above with 16-byte addresses, ICMPv6 echo (128 out, 129 back), the
+# never-masqueraded link-local and multicast ranges, and ICMPv6 errors
+# translated back to the pod off the datagram they carry. Mappings live
+# in the same `NatState`, keyed by `ipaddress.IPv6Address`.
+
+
+def _nat6_hash(a, b, p: int, q: int) -> int:
+  """The emitter's `fwl_nat6_hash`: FNV-1a over each address's four
+  32-bit words, most significant first, then the two ports, then the
+  same final shift as `_nat_hash`."""
+  h = 2166136261
+  words = []
+  for addr in (a, b):
+    v = int(addr)
+    words += [(v >> s) & _U32 for s in (96, 64, 32, 0)]
+  for word in words + [p & 0xFFFF, q & 0xFFFF]:
+    h = ((h ^ word) * 16777619) & _U32
+  return h ^ (h >> 15)
+
+
+def _masq6_flow(packet: dict[str, Any]) -> tuple | None:
+  """(proto, src, dst, sport, dport) of a frame the IPv6 translation
+  reads: untagged IPv6 whose next header is TCP or UDP (both ports) or
+  ICMPv6 (ports 0), addresses as `ipaddress.IPv6Address`. None for
+  anything else."""
+  if "vlan_id" in packet or packet.get("ether_type") != 0x86DD:
+    return None
+  if packet.get("src_ip6") is None or packet.get("dst_ip6") is None:
+    return None
+  src = ipaddress.IPv6Address(_ipv6_to_int(packet["src_ip6"]))
+  dst = ipaddress.IPv6Address(_ipv6_to_int(packet["dst_ip6"]))
+  proto = packet.get("proto")
+  if proto in ("tcp", "udp"):
+    if packet.get("src_port") is None or packet.get("dst_port") is None:
+      return None
+    return (proto, src, dst, int(packet["src_port"]),
+            int(packet["dst_port"]))
+  if proto == "icmp6" and packet.get("icmp6_type") is not None:
+    return (proto, src, dst, 0, 0)
+  return None
+
+
+def _local_endpoint6(addr, endpoints) -> "Any | None":
+  """The local endpoint `fd` recorded IPv6 address `addr` for, or None."""
+  ip = ipaddress.IPv6Address(_ipv6_to_int(addr) if isinstance(addr, str)
+                             else int(addr))
+  return next((e for e in endpoints or () if ip in e.addrs), None)
+
+
+def _claim_moved6(nat: "NatState", key: tuple, value: tuple,
+                  has_ports: bool) -> int | None:
+  """`_claim_moved` for an IPv6 mapping: the same probe, with the IPv6
+  hash."""
+  proto, k_src, k_dst, k_sport, want = key
+  if not has_ports:
+    held = nat._reply.get(key)
+    if held is None:
+      nat._reply[key] = value
+      return 0
+    return 0 if held == value else None
+  h = _nat6_hash(value[1], k_src, value[2] or 0, k_sport)
+  for i in range(_NAT_ALLOC_TRIES):
+    cand = _MASQ_PORT_BASE + (
+      (h + i * 2654435761) % 0x100000000 & _MASQ_PORT_MASK)
+    cand_key = (proto, k_src, k_dst, k_sport, cand)
+    held = nat._reply.get(cand_key)
+    if held is None:
+      nat._reply[cand_key] = value
+      return cand
+    if held == value:
+      return cand
+  return None
+
+
+def _masq6_snat(work: dict[str, Any], me, nat: "NatState",
+                ct: "ConntrackTable") -> dict[str, Any] | None:
+  """`_masq_snat` for IPv6: the reply mapping, the translated flow in
+  conntrack6, the rewritten fields; None when refused."""
+  proto, src, dst, sport, dport = _masq6_flow(work)
+  has_ports = proto in ("tcp", "udp")
+  got = _claim_moved6(nat, (proto, dst, me, dport, sport),
+                      ("dnat", src, sport), has_ports)
+  if got is None:
+    return None
+  rewrite = {"src_ip6": str(me)}
+  if has_ports:
+    rewrite["src_port"] = got
+  ct.create({**work, **rewrite}, v6=True)
+  return rewrite
+
+
+# ICMPv6 errors (RFC 4443): destination unreachable, packet too big,
+# time exceeded, parameter problem. Each carries the datagram that
+# provoked it.
+_ICMP6_ERROR_TYPES = frozenset({1, 2, 3, 4})
+
+
+def _translate_error6(packet: dict[str, Any], nat: "NatState",
+                      endpoints) -> MasqOutcome:
+  """An ICMPv6 error about a translated flow, given back to its pod.
+
+  The datagram it carries is the translated one -- from the zone's
+  address and port -- and was sent to the error's destination, so its
+  reversed tuple is the mapping's key. Translated only for a mapping
+  back to a local endpoint: the outer destination and the embedded
+  source and port become the pod's.
+  """
+  inner = packet.get("_inner_proto")
+  if inner not in ("tcp", "udp", "icmp6"):
+    return MasqOutcome(packet=packet)
+  if (packet.get("_inner_src_ip") is None
+      or packet.get("_inner_dst_ip") is None):
+    return MasqOutcome(packet=packet)
+  in_src = ipaddress.IPv6Address(packet["_inner_src_ip"])
+  in_dst = ipaddress.IPv6Address(packet["_inner_dst_ip"])
+  outer_dst = ipaddress.IPv6Address(_ipv6_to_int(packet["dst_ip6"]))
+  if in_src != outer_dst:
+    return MasqOutcome(packet=packet)
+  sport = int(packet.get("_inner_src_port") or 0)
+  dport = int(packet.get("_inner_dst_port") or 0)
+  hit = nat._reply.get((inner, in_dst, in_src, dport, sport))
+  if hit is None or hit[0] != "dnat":
+    return MasqOutcome(packet=packet)
+  pod = hit[1]
+  if _local_endpoint6(pod, endpoints) is None:
+    return MasqOutcome(packet=packet)
+  rewrite = {"dst_ip6": str(pod), "inner_src_ip6": str(pod)}
+  work = {**packet, "dst_ip6": str(pod), "_inner_src_ip": str(pod)}
+  if inner != "icmp6":
+    rewrite["inner_src_port"] = hit[2]
+    work["_inner_src_port"] = hit[2]
+  return MasqOutcome(packet=work, rewrite=rewrite)
+
+
+def translate_reply6(packet: dict[str, Any], decl, nat: "NatState",
+                     endpoints) -> MasqOutcome:
+  """`translate_reply` for IPv6: a reply (TCP, UDP, an echo reply) to
+  a translated flow, or an ICMPv6 error about one, translated back; in
+  a `snat_remote` zone a restored destination that is no local
+  endpoint is a remote backend's reply, sent back out."""
+  flow = _masq6_flow(packet)
+  if flow is None:
+    return MasqOutcome(packet=packet)
+  if flow[0] == "icmp6":
+    kind = packet.get("icmp6_type")
+    if kind in _ICMP6_ERROR_TYPES:
+      return _translate_error6(packet, nat, endpoints)
+    if kind != 129:
+      return MasqOutcome(packet=packet)
+  hit = nat._reply.get(flow)
+  if hit is None or hit[0] != "dnat":
+    return MasqOutcome(packet=packet)
+  _, addr, port = hit
+  rewrite = {"dst_ip6": str(addr)}
+  if flow[0] in ("tcp", "udp"):
+    rewrite["dst_port"] = port
+  work = {**packet, **rewrite}
+  if decl.snat_remote and _local_endpoint6(addr, endpoints) is None:
+    out = _masq_send(work, "reply_forwarded")
+    out.rewrite = rewrite
+    return out
+  return MasqOutcome(packet=work, rewrite=rewrite)
+
+
+def send_to_remote6(work: dict[str, Any], nat: "NatState",
+                    ct: "ConntrackTable") -> MasqOutcome:
+  """`send_to_remote` for an IPv6 Service flow: the zone's IPv6
+  address as its source, then sent on."""
+  flow = _masq6_flow(work)
+  if flow is None or flow[0] not in ("tcp", "udp"):
+    return MasqOutcome(packet=work, action=XdpAction.PASS)
+  if nat.masq_ip6 is None:
+    return MasqOutcome(packet=work, action=XdpAction.PASS,
+                       stats={"no_address": 1})
+  rewrite = _masq6_snat(work, nat.masq_ip6, nat, ct)
+  if rewrite is None:
+    return MasqOutcome(packet=work, action=XdpAction.DROP)
+  out = _masq_send({**work, **rewrite}, "forwarded")
+  out.rewrite = rewrite
+  return out
+
+
+# Never masqueraded, whatever the cluster's set says: link-local
+# (fe80::/10) and multicast (ff00::/8).
+_NEVER_MASQ6 = (ipaddress.IPv6Network("fe80::/10"),
+                ipaddress.IPv6Network("ff00::/8"))
+
+
+def masquerade6_out(work: dict[str, Any], decl, nat: "NatState",
+                    endpoints, table_data, ct: "ConntrackTable"
+                    ) -> MasqOutcome:
+  """`masquerade_out` for IPv6: TCP, UDP and an ICMPv6 echo request
+  from an address `fd` recorded for an endpoint of another zone, to an
+  address the `masquerade6` set does not cover and that is neither
+  link-local nor multicast, leaves from the zone's IPv6 address."""
+  flow = _masq6_flow(work)
+  if flow is None:
+    return MasqOutcome(packet=work)
+  proto, src, dst = flow[0], flow[1], flow[2]
+  if proto == "icmp6" and work.get("icmp6_type") != 128:
+    return MasqOutcome(packet=work)
+  owner = _local_endpoint6(src, endpoints)
+  if owner is None or owner.zone == decl.name:
+    return MasqOutcome(packet=work)
+  if any(dst in n for n in _NEVER_MASQ6):
+    return MasqOutcome(packet=work)
+  inside = [ipaddress.IPv6Network(str(c), strict=False)
+            for c in (table_data or {}).get(decl.masquerade6.resolved, ())]
+  if any(dst in n for n in inside):
+    return MasqOutcome(packet=work)
+  if nat.masq_ip6 is None:
+    return MasqOutcome(packet=work, stats={"no_address": 1})
+  rewrite = _masq6_snat(work, nat.masq_ip6, nat, ct)
   if rewrite is None:
     return MasqOutcome(packet=work, action=XdpAction.DROP)
   return MasqOutcome(packet={**work, **rewrite}, rewrite=rewrite,

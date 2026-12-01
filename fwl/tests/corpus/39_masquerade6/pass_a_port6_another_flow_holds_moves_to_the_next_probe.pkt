@@ -1,0 +1,63 @@
+name: "a masquerade port another pod's IPv6 flow holds is skipped for the next probe"
+source_fw: |
+  table cluster {
+    kind = cidr4
+    max = 256
+    source = "/var/lib/f/tables/cluster.txt"
+    writable = true
+  }
+  table cluster6 {
+    kind = cidr6
+    max = 256
+    source = "/var/lib/f/tables/cluster6.txt"
+    writable = true
+  }
+
+  endpoints pods
+  endpoints uplink { source_check = off masquerade = cluster masquerade6 = cluster6 }
+
+  @tc_egress(uplink)
+  allow
+
+hook: tc_egress
+ingress_zone: uplink
+endpoints:
+  - ifname: vpod
+    addrs: ["10.244.0.10", "fd00:10:244::10"]
+    mac: "02:00:00:00:01:02"
+    host_mac: "02:00:00:00:01:01"
+    ident: 256
+    zone: pods
+  - ifname: vpod2
+    addrs: ["10.244.0.11", "fd00:10:244::11"]
+    mac: "02:00:00:00:02:02"
+    host_mac: "02:00:00:00:02:01"
+    ident: 257
+    zone: pods
+  - ifname: eth0
+    addrs: ["172.18.0.3", "fc00:f853:ccd:e793::3"]
+    mac: "02:42:ac:12:00:03"
+    host_mac: "02:42:ac:12:00:fe"
+    ident: 1
+    zone: uplink
+table_data:
+  cluster: ["10.244.0.0/16", "10.96.0.0/12", "172.18.0.2/32", "172.18.0.3/32", "172.18.0.4/32"]
+  cluster6: ["fd00:10:244::/56", "fd00:10:96::/112", "fc00:f853:ccd:e793::2/128", "fc00:f853:ccd:e793::3/128", "fc00:f853:ccd:e793::4/128"]
+state:
+  nat:
+    masq_ip6: "fc00:f853:ccd:e793::3"
+    mappings:
+      - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 65121, new_ip: "fd00:10:244::11", new_port: 30000, nat_type: dnat}
+
+test_packet:
+  builder: tcp6(src_ip="fd00:10:244::10", dst_ip="2001:db8:1::1", src_port=40000, dst_port=443, syn=true)
+
+expected:
+  bpf_action: allow
+  output_packet:
+    src_ip6: "fc00:f853:ccd:e793::3"
+    src_port: 63506
+  masq_stats: {masqueraded: 1}
+  nat_mappings:
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 65121, new_ip: "fd00:10:244::11", new_port: 30000, nat_type: dnat}
+    - {proto: tcp, src_ip: "2001:db8:1::1", dst_ip: "fc00:f853:ccd:e793::3", src_port: 443, dst_port: 63506, new_ip: "fd00:10:244::10", new_port: 40000, nat_type: dnat}

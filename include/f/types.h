@@ -107,6 +107,29 @@ struct FwlNatValue {
   uint8_t pad;
 };
 
+/// IPv6 NAT reply-mapping entry in the shared `fwl_nat6` map (the tc
+/// NAT's `masquerade6` and `snat_remote` over IPv6 Services): the
+/// emitter's `struct fwl_nat6_key` / `fwl_nat6_value`, 40 and 32 bytes.
+/// Addresses are the 16 bytes on the wire, ports host order, as in
+/// FwlNatKey. Anchored in `conntrack6` (ConnKey6), as FwlNatKey is in
+/// `conntrack`.
+struct FwlNat6Key {
+  uint32_t src_addr[4];
+  uint32_t dst_addr[4];
+  uint16_t src_port;
+  uint16_t dst_port;
+  uint8_t proto;
+  uint8_t pad[3];
+};
+struct FwlNat6Value {
+  /// The datapath's last-touch stamp, as in FwlNatValue.
+  uint64_t last_seen_ns;
+  uint32_t new_addr[4];
+  uint16_t new_port;
+  uint8_t nat_type;
+  uint8_t pad[5];
+};
+
 /// Slots in the shared `fwl_nat_stats` per-CPU array. Numbered by the
 /// FWL emitter's NAT header, not by any policy, so slot i means the
 /// same event under every compilation.
@@ -200,6 +223,12 @@ enum FwlEgressStat : uint32_t {
 // redirect to the same uplink.
 struct FwlNatCfg {
   uint32_t masq_addr;
+};
+
+// One zone's IPv6 source (`fwl_nat6_cfg_<zone>`, slot 0): the 16 bytes
+// of the IPv6 address fd recorded for the zone's endpoint, or zero.
+struct FwlNat6Cfg {
+  uint32_t masq_addr[4];
 };
 
 // IV-A3: one local endpoint address, as `fd` writes it into

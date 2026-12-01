@@ -275,7 +275,7 @@ class TestTheCorpusIsNotVacuous:
     assert len(_REVERSING) >= 4
     assert len(_cases("seq_")) >= 4
     assert len(_cases("fail_")) >= 6
-    assert len(_cases("pass_nodeport6_")) >= 5
+    assert len(_cases("pass_nodeport6_")) >= 4
 
   @pytest.mark.parametrize("path", _CASES, ids=lambda p: p.stem)
   def test_every_case_passes_as_written(self, path):
@@ -434,41 +434,9 @@ class TestTheCorpusIsNotVacuous:
     assert statuses["interpreter"] == "pass", statuses
     assert statuses["bpf"] == "fail", statuses
 
-  def test_an_interpreter_sending_ipv6_nodeports_on_goes_red(
-      self, monkeypatch):
-    # The no-IPv6-source-NAT guard dropped from the model: a NodePort
-    # flow to another node's backend would be translated and leave.
-    real = interpreter.translate_service6
-
-    def unguarded(packet, decl, *a):
-      class D:
-        def __getattr__(self, name):
-          return False if name == "snat_remote" else getattr(decl, name)
-      out = real(packet, D(), *a)
-      return out
-    monkeypatch.setattr(interpreter, "translate_service6", unguarded)
-    path = _DIR / "pass_nodeport6_to_a_remote_backend_is_dropped.pkt"
-    statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
-    assert statuses["interpreter"] == "fail", statuses
-
-  @_SKIP_NO_BPF
-  def test_an_object_without_the_remote_guard_goes_red(self, monkeypatch):
-    monkeypatch.setattr(emitter, "SVC6_REMOTE_GUARD", "")
-    path = _DIR / "pass_nodeport6_to_a_remote_backend_is_dropped.pkt"
-    statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
-    assert statuses["interpreter"] == "pass", statuses
-    assert statuses["bpf"] == "fail", statuses
-
-  @_SKIP_NO_BPF
-  def test_a_guard_that_reads_the_wrong_address_goes_red(self, monkeypatch):
-    # The guard asking about the client instead of the backend: the
-    # node's own NodePort backend reads as remote.
-    monkeypatch.setattr(emitter, "SVC6_REMOTE_GUARD",
-                        emitter.SVC6_REMOTE_GUARD.replace(
-                          "k6.addr, be.ip, 16", "k6.addr, f.saddr, 16"))
-    path = _DIR / "pass_nodeport6_to_the_nodes_own_address_is_local.pkt"
-    statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
-    assert statuses["bpf"] == "fail", statuses
+  # The NodePort's remote backend over IPv6 -- once a guard that dropped
+  # it, now the mark that sends it on with the node's IPv6 address -- is
+  # held by tests/unit/test_masquerade6.py against 39_masquerade6.
 
   @_SKIP_NO_BPF
   def test_a_selection_map_from_the_ipv4_definition_goes_red(

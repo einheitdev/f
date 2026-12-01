@@ -145,11 +145,13 @@ class Agent:
     plan = translate.translate(cluster, self.allocator, self.rec.config,
                                extra, numbers=self.numbers,
                                extra_pod_ips6=extra6)
-    # IPv6 NodePorts: the node's IPv6 InternalIP is the uplink's too.
+    # IPv6 NodePorts and masquerade: the node's IPv6 InternalIP is the
+    # uplink's too, and the source both translate an IPv6 packet to.
+    config = self.rec.config
     self.rec.uplink_addr6 = (
       me.internal_ips6[0] if me is not None and me.internal_ips6
-      and self.rec.config.nodeports
-      and translate.dual_stack(cluster, self.rec.config) else None)
+      and (config.nodeports or config.masq6)
+      and translate.dual_stack(cluster, config) else None)
     self.check_ipv6(cluster, me)
     # One node forgets the label sets nobody has: the first by name.
     collect = getattr(self.allocator, "collect", None)
@@ -409,6 +411,12 @@ def build_parser():
                  default=env("F_MASQUERADE", "1") != "0",
                  help="do not masquerade pods' traffic out of the cluster "
                       "(a network that routes the pod CIDRs)")
+  p.add_argument("--masquerade6", choices=("", "0", "1"),
+                 default=env("F_MASQUERADE6", ""),
+                 help="masquerade pods' IPv6 out of the cluster on a "
+                      "dual-stack cluster: 1, 0 (a network that routes "
+                      "the IPv6 pod CIDRs), or unset to follow "
+                      "--no-masquerade")
   p.add_argument("--cluster-cidrs", default=env("F_CLUSTER_CIDRS", ""),
                  help="comma-separated ranges inside the cluster beyond "
                       "the nodes' podCIDRs and addresses, never "
@@ -496,7 +504,10 @@ def main(argv=None):
   config = translate.Config(
     node_name=args.node_name, table_dir=args.table_dir, zone=args.zone,
     deliver=args.deliver, nodeports=args.nodeports,
-    masquerade=args.masquerade, routing=args.routing,
+    masquerade=args.masquerade,
+    masquerade6=(None if args.masquerade6 == ""
+                 else args.masquerade6 == "1"),
+    routing=args.routing,
     sockets=args.socket_lb, ipv6=args.ipv6,
     cluster_cidrs=tuple(c.strip() for c in args.cluster_cidrs.split(",")
                         if c.strip()))
@@ -506,11 +517,13 @@ def main(argv=None):
     return 2
   addrs = api_addresses(args)
   LOG.info("node %s, zone %s, routing %s, identities per %s, delivery %s, "
-           "NodePorts %s, masquerade %s, socket LB %s, IPv6 %s, API %s",
+           "NodePorts %s, masquerade %s (IPv6 %s), socket LB %s, IPv6 %s, "
+           "API %s",
            config.node_name, config.zone, config.routing, args.identities,
            "on" if config.deliver else "off",
            "on" if config.nodeports else "off",
            "on" if config.masquerade else "off",
+           "on" if config.masq6 else "off",
            "on" if config.sockets else "off",
            "where the cluster has it" if config.ipv6 else "off",
            ", then ".join(f"{h}:{p}" for h, p in addrs if h))

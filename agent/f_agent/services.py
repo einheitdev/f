@@ -49,13 +49,11 @@ IPv6 ClusterIPs are frontends of their own, in `services6` (kind =
 service6, `[<ClusterIP>]:<port>/<proto>`), and its IPv6 EndpointSlice's
 endpoints their backends, in `svc_backends6` (`<n>/[<address>]:<port>`):
 the same rules for each family, with numbers from the same allocation.
-An IPv6 NodePort is `[<IPv6 InternalIP>]:<nodePort>`, translated to
-this node's backends ONLY whatever its `externalTrafficPolicy`: a
-backend on another node would need the reply brought back through this
-node, which is IPv6 source NAT, not done yet (the datapath drops such a
-flow rather than send it on). So `Cluster` over IPv6 behaves as `Local`:
-a node with no backend of its own refuses the port, and the backend sees
-the client's address.
+An IPv6 NodePort is `[<IPv6 InternalIP>]:<nodePort>`, with the same
+`externalTrafficPolicy` as IPv4: `Local` to this node's backends, which
+see the client's address; `Cluster` to every backend, one on another
+node reached from this node's IPv6 address (the uplink's `snat_remote`
+over IPv6 Services).
 """
 
 import json
@@ -175,9 +173,9 @@ def plan_tables(cluster, numbers, node_name="", nodeports=False,
         addrs6 = [(f"[{ip}]:{port.port}", inside)
                   for ip in getattr(svc, "cluster_ips6", ())]
         if node_port:
-          # This node's backends only, whatever the policy: no IPv6
-          # source NAT yet (the module's docstring).
-          addrs6 += [(f"[{ip}]:{port.node_port}", node_name)
+          # As for IPv4: `Local` this node's backends, `Cluster` all.
+          only = node_name if svc.local_only else None
+          addrs6 += [(f"[{ip}]:{port.node_port}", only)
                      for ip in me.internal_ips6]
         fams.append((6, "services6", "svc_backends6", addrs6))
       for family, ftable, btable, addrs in fams:
