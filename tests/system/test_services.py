@@ -61,6 +61,15 @@ naming `services6` beside `services`:
       the SIGKILL + restart of check 10;
   20. an IPv6 NodePort to a local backend, which sees the client.
 
+And path MTU through a Service:
+
+  21. the node's route to the backend behind the uplink is 1280 bytes,
+      so a client's large TCP upload through a ClusterIP draws
+      fragmentation needed from the node, about the translated segment
+      (to the backend); given its ClusterIP back -- the error's source
+      and the embedded destination and port -- it lowers the client's
+      path MTU and the transfer completes.
+
 Run once per attach mode (`--mode tcx`, `--mode clsact`, or both).
 Needs root. Attaches to nothing outside the namespaces it creates.
 """
@@ -114,6 +123,7 @@ API = "10.96.0.1"
 SELF = "10.96.0.12"
 EMPTY = "10.96.0.13"
 STICKY = "10.96.0.14"
+BIG = "10.96.0.15"
 NODE_IP = "192.0.2.1"
 NODEPORT = 30080
 OPS = {"reload": 4, "batch": 24, "attach": 25, "detach": 26, "list": 27}
@@ -203,7 +213,8 @@ allow
 """
 
 # tcp/8080: send the server's name and close. tcp/8081: echo, for a
-# connection held open across the checks. udp/5353: answer the name.
+# connection held open across the checks. tcp/8082: read to the end,
+# answer the byte count. udp/5353: answer the name.
 # Every reply carries the peer the server saw, for the hairpin check.
 SERVER = r"""
 import socket, sys, threading
@@ -234,6 +245,23 @@ def echo(addr):
         c.sendall(name.encode() + b":" + b)
       c.close()
     threading.Thread(target=loop, daemon=True).start()
+def sink(addr):
+  s = socket.socket(fam(addr))
+  s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+  s.bind((addr, 8082))
+  s.listen(16)
+  while True:
+    c, _ = s.accept()
+    def count(c=c):
+      n = 0
+      while True:
+        b = c.recv(65536)
+        if not b:
+          break
+        n += len(b)
+      c.sendall(f"{n}\n".encode())
+      c.close()
+    threading.Thread(target=count, daemon=True).start()
 def udp(addr):
   s = socket.socket(fam(addr), socket.SOCK_DGRAM)
   s.bind((addr, 5353))
@@ -242,7 +270,7 @@ def udp(addr):
     s.sendto(name.encode(), peer)
 # Every address of the pod: its IPv4 one and, dual-stack, its IPv6 one.
 for addr in sys.argv[2:]:
-  for f in (web, echo, udp):
+  for f in (web, echo, sink, udp):
     threading.Thread(target=f, args=(addr,), daemon=True).start()
 threading.Event().wait()
 """
@@ -311,6 +339,18 @@ s.connect((sys.argv[1], int(sys.argv[2])))
 s.send(b"q")
 try:
   print(s.recv(512).decode())
+except OSError:
+  pass
+"""
+
+# Send `n` bytes on one connection, then read the server's count.
+SEND = r"""
+import socket, sys
+try:
+  s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=8)
+  s.sendall(b"x" * int(sys.argv[3]))
+  s.shutdown(socket.SHUT_WR)
+  print(s.makefile().readline().strip())
 except OSError:
   pass
 """
@@ -504,7 +544,9 @@ def build_network():
   sh("ip", "-n", OTHER, "addr", "add", f"{REMOTE}/32", "dev", "lo")
   sh("ip", "-n", OTHER, "route", "add", "10.244.0.0/24", "via",
      "192.0.2.1")
-  sh("ip", "-n", NODE, "route", "add", f"{REMOTE}/32", "via", "192.0.2.2")
+  # Narrower than the pods' links, as a tunnel is (path MTU, check 21).
+  sh("ip", "-n", NODE, "route", "add", f"{REMOTE}/32", "via", "192.0.2.2",
+     "mtu", "1280")
   # The same over IPv6: the uplink's addresses, the remote backend and
   # the routes both ways.
   sh("ip", "-n", NODE, "addr", "add", f"{NODE_IP6}/64", "dev", "up0",
@@ -619,13 +661,14 @@ def run(mode):
         ("add", "svc_backends",
          [be(1, "be1"), be(1, "be2"), be(1, "be3"),
           f"2/{PODS['be1'][2]}:5353", f"3/{REMOTE}:8080",
+          f"10/{REMOTE}:8082",
           be(4, "be1"), be(6, "be1"), be(6, "be2"), be(6, "be3"),
           be(7, "be1", 8081), be(7, "be2", 8081), be(7, "be3", 8081)]),
         ("add", "services",
          [f"{WEB}:80/tcp=1", f"{DNS}:53/udp=2", f"{API}:443/tcp=3",
           f"{SELF}:80/tcp=4", f"{EMPTY}:80/tcp=5", f"{EMPTY}:53/udp=9",
           f"{STICKY}:80/tcp=6+affinity", f"{WEB}:81/tcp=7",
-          f"{NODE_IP}:{NODEPORT}/tcp=8"]),
+          f"{NODE_IP}:{NODEPORT}/tcp=8", f"{BIG}:80/tcp=10"]),
         ("add", "svc_backends", [be(8, "be2")]),
         # IPv6: the same Services by their IPv6 ClusterIPs, numbered
         # apart (their backends are the IPv6 table's).
@@ -734,6 +777,15 @@ def run(mode):
     results["9. ClientIP affinity keeps a client on one backend"] = (
         None not in sticky and len(set(sticky)) == 1,
         f"answers={sorted(set(sticky))}")
+
+    # 21. Path MTU through a ClusterIP: fragmentation needed from the
+    # node, about the translated segment, given the ClusterIP back.
+    n = 60000
+    line = in_ns(PODS["client"][0], SEND, BIG, 80, n)
+    got = int(line) if line.isdigit() else None
+    results["21. fragmentation needed about a Service flow reaches the "
+            "client: a transfer over a 1280-byte route completes"] = (
+        got == n, f"server read {got} of {n}")
 
     # IPv6: 12-18, on the same node and bundle. A connection is held
     # open through an IPv6 ClusterIP for check 19.
@@ -847,8 +899,8 @@ def main(modes):
       for name, (passed, detail) in results.items():
         print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
         ok &= passed
-      # Twenty-one checks, 0 to 20. Fewer means one never ran.
-      ok &= len(results) == 21
+      # Twenty-two checks, 0 to 21. Fewer means one never ran.
+      ok &= len(results) == 22
   finally:
     if PINS.exists() and not pins_existed:
       PINS.unlink()
