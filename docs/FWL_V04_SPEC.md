@@ -1642,7 +1642,7 @@ A table is a named set of prefixes whose contents come from outside the rule tex
 
 ```fwl
 table badhosts {
-  kind = cidr4                           # cidr4 | cidr6 | ipv4 | ipv6 | port | ident | service | backend
+  kind = cidr4                           # cidr4 | cidr6 | ipv4 | ipv6 | port | ident | service | backend | origin
   max = 100000                           # capacity, fixed when the map is created
   source = "/var/lib/f/tables/badhosts.txt"
   writable = true                        # optional; default false
@@ -1664,6 +1664,7 @@ default allow
 | `port` | a port | hash | `<port field> in t` | `443` |
 | `ident` | a u32 identity | hash | `ident(...) in t` | `1234` (decimal or `0x` hex) |
 | `service`, `backend` | a Service frontend; a backend of a service number | hash | never: read by the zone that names them (§ Services) | `10.96.0.10:53/udp=7`; `7/10.244.1.20:5353` |
+| `origin`, `origin6` | a service number and a source prefix | LPM trie | never: read by the zone through its frontend table's `origins` (§ Services, "Origins") | `7/203.0.113.0/24=7` |
 
 `value = ident` is valid on the four address kinds and makes every entry map its key to a u32 identity; such a table is read with `ident()` (below) and still answers `in` (any covering entry). `value = ipv4` is valid on `cidr4` and `ipv4` and maps each key to an IPv4 address -- a tunnel endpoint, the node map an endpoints zone's `tunnel` reads (§ Encapsulation) -- written `10.244.1.0/24=172.18.0.3`, held as the same host-order u32 an identity is, 0.0.0.0 refused as identity 0 is; `ident()` refuses it, because what it holds is not an identity. `value` is refused on `port` and `ident`, beside `ttl`, and with any other type: an identity keyed by an identity is not a question any rule asks, and a value type nobody implemented must not parse.
 
@@ -2106,6 +2107,53 @@ LAYER7_SEGMENT.md sketched `balance to web by src_ip`, a rule action. A NetworkP
 
 A verb remains the right shape for what LAYER7_SEGMENT.md calls remembered, first-packet decisions (SNI); a ClusterIP is not one.
 
+### Origins: a frontend's sources classified (`origins = <table>`)
+
+A Kubernetes LoadBalancer address is a frontend whose meaning depends on who sends to it. `loadBalancerSourceRanges` admits some sources and refuses the rest; `externalTrafficPolicy: Local` sends a client from outside the cluster to this node's backends only, so that it keeps its own address, while a pod or the node reaching the same address is short-circuited to every backend, as a ClusterIP would be (kube-proxy's firewall chain and the `--cluster-cidr` / `--src-type LOCAL` rules of its external chain). Both are one decision taken by source, before the selection: which backends may this source reach, if any. A frontend table may name a table that takes it:
+
+```fwl
+table services {
+  kind = service
+  max = 4096
+  backends = svc_backends
+  origins = svc_origins           # optional: kind = origin
+  source = "/var/lib/f/tables/services.txt"
+  writable = true
+}
+
+table svc_origins {
+  kind = origin                   # <number>/<source prefix> -> a number
+  max = 65536
+  source = "/var/lib/f/tables/svc_origins.txt"
+  writable = true
+}
+
+table svc_backends {
+  kind = backend
+  max = 65536
+  source = "/var/lib/f/tables/svc_backends.txt"
+  writable = true
+}
+
+endpoints pods { services = services }
+
+@tc_ingress(pods)
+allow
+```
+
+An origin entry is `<number>/<prefix>=<number>`: `7/203.0.113.0/24=7` admits sources in 203.0.113.0/24 to service 7's own backends, `7/0.0.0.0/0=8` sends every other source to service 8's backends. A bare address is one host. `kind = origin6` holds IPv6 prefixes and is named by a `service6` table's `origins`. The key is an LPM trie key whose first 32 bits are the number, `{__u32 prefixlen (32 + the prefix's); __u32 number (host order); address (network order)}` (`struct fwl_svc_origin_key`, `fwl_svc6_origin_key`), so one trie holds every frontend's prefixes and a lookup never crosses from one number to another.
+
+A frontend opts in with its value's flag: `192.0.2.80:80/tcp=7+origins` (bit 30; `+affinity` beside it is `7+affinity+origins`). For such a frontend, after its lookup and before anything else:
+
+- the longest prefix under its number that covers the packet's source gives the number whose backends are selected from (and which `fwl_svc_fwd` remembers), and the flow goes on as for any frontend: remembered backend, selection, refusal with none, the reply's tuple, hairpin;
+- a source no prefix of its number covers is **dropped** and counted `filtered` (slot 6 of `fwl_svc_stats`, defined only in a bundle with origins), as kube-proxy's firewall drops it.
+
+A frontend without the flag never reads the table, and a policy whose frontend tables name no origins emits exactly what it did before origins existed: the corpus is held to that byte for byte (4675 files). The socket programs (§ The node's own sockets) read the frontend's own number and ignore the flag: the node's own processes reach every backend, as kube-proxy's short circuit sends them, and source ranges are not applied to them.
+
+Refused: `origins` on a table that is not a frontend table, naming an undeclared table or one of another kind (`service` takes `origin`, `service6` takes `origin6`); `value` or `ttl` on an origin table; an origin table read by a rule.
+
+`fwl/tests/corpus/40_origins`: 29 cases -- a source in range translated, out of range dropped and counted, an empty origin table, another number's prefixes not admitting, an unmarked frontend ignoring the table, the number an origin gives used and remembered, the longest prefix deciding, a number with no backend refused, a remembered flow kept and one of the frontend's own number reselected, affinity beside origins, a `Local` address from the wire reaching this node's backend and keeping the client (IPv4 and IPv6), a ranged address sent on to a remote backend from the node's address, out of range and with no local backend dropped at the uplink, the IPv6 cases, an IPv4 origin not classifying IPv6, and 2 sequences (a range written and removed at runtime, a frontend switched from every backend to a local set) -- 22 on BPF as root with all three oracles agreeing, plus 7 refusals. `fwl/tests/unit/test_origins.py` plants 13 defects, each red in its oracle: in the interpreter, origins ignored, the frontend's own number kept, the shortest prefix taken; in the program, the check removed, a miss let through, the origin's number not used, the flag misread, the number left out of the key, the destination classified instead of the source, an IPv6 key matching nothing, the IPv6 source never copied, the IPv6 origin's number not used, and the trie seeded with the number in the wrong byte order.
+
 ### Selection: rendezvous-filled slots
 
 Each service number has a table of `slots` backends (default 1021, at most 16381), which `fd` derives from the backend table — at every load before any program attaches, and after every write to the backend table, inside the map change — into `fwl_svclb_<id>`. The program hashes the flow (MurmurHash3's finaliser over the 5-tuple; the source port left out under affinity) modulo `slots` and reads the backend in that slot. One hash and one lookup per new flow, whatever the number of backends.
@@ -2199,13 +2247,13 @@ An endpoints zone on the node's uplink, `endpoints uplink { services = services 
 
 ### Stats and the `.pkt` additions
 
-`fwl_svc_stats` (per-CPU): `translated`, `selected` (a new choice), `no_backend`, `reversed`, `hairpin`, `error`. A `.pkt` may seed `state.services: {fwd: [{flow, backend, number}], rev: [{flow, frontend, hairpin}]}` (a flow is `"<src>:<sport> > <dst>:<dport> <tcp|udp>"`) and assert `expected.service_stats` (the complete set of slots moved) and `expected.service_flows` (the complete contents of both maps afterwards). `table_data` seeds the frontend and backend tables, and the BPF oracle writes the selection map `fd` would derive from them (`runner._service_lb_init`); a sequence step's `table_add`/`table_del` rewrites it as `fd` does.
+`fwl_svc_stats` (per-CPU): `translated`, `selected` (a new choice), `no_backend`, `reversed`, `hairpin`, `error`, and `filtered` (a source an origin table refused) in a bundle with origins. A `.pkt` may seed `state.services: {fwd: [{flow, backend, number}], rev: [{flow, frontend, hairpin}]}` (a flow is `"<src>:<sport> > <dst>:<dport> <tcp|udp>"`) and assert `expected.service_stats` (the complete set of slots moved) and `expected.service_flows` (the complete contents of both maps afterwards). `table_data` seeds the frontend and backend tables, and the BPF oracle writes the selection map `fd` would derive from them (`runner._service_lb_init`); a sequence step's `table_add`/`table_del` rewrites it as `fd` does.
 
 ### What the oracles prove, and what they do not
 
 `fwl/tests/corpus/33_services`: 59 cases — selection to each of three backends, the declared slot count, UDP, TCP and UDP on one port, affinity, everything left untranslated, no backend, another number's backends, a forgery dropped before translation, rules reading the backend's identity and port, hairpin both ways, remembered and reselected backends, the reply translated back after an established rule, under Tier 2 and an implied block, ICMP errors given the frontend back (fragmentation needed and port unreachable from a backend, time exceeded from a router) and left alone (about an untranslated flow, cut short, about a hairpin), and 5 sequences (adding a backend moves no flow, removing one moves only its flows, scale to zero and back, a frontend written and deleted at runtime, affinity switched on) — 49 run on BPF as root, all three oracles agreeing, plus 10 refusals. `fwl/tests/unit/test_services.py` holds the stability property over random backend sets and plants 36 defects that each go red in the oracle they are in: no translation, no reverse, rules handed the untranslated packet, forgotten flows, the source port left out of the hash (both oracles); the xlate call removed, the reverse routing removed, affinity ignored, the liveness check skipped, a remembered backend never used or used for another number, no-backend read as "leave it", the hairpin's source or port wrong, the L4 checksum left alone (caught by the oracle's checksum recomputation), and a selection map filled by a modulo instead of rendezvous (BPF); for ICMP errors, no reverse and a hairpin's reversed (interpreter), and in the program no reverse, the embedded destination, its header checksum, the embedded port, the ICMP checksum for it, the error's source, the outer checksum for it, a hairpin's reversed, and fewer than 8 transport bytes.
 
-They cannot prove `fd`'s derivation of the selection map (`tests/test_services.cc`, against the same golden vectors), the real checksum states of a veth, delivery through the stack, or LRU behaviour under pressure. `tests/system/test_services.py` runs the real `fd` with pods on veths, including a 60000-byte upload through a ClusterIP to a backend behind a 1280-byte route, which completes only if the node's fragmentation needed reaches the client with the ClusterIP restored: 22/22 under tcx and clsact, with the IPv6 checks.
+They cannot prove `fd`'s derivation of the selection map (`tests/test_services.cc`, against the same golden vectors), the real checksum states of a veth, delivery through the stack, or LRU behaviour under pressure. `tests/system/test_services.py` runs the real `fd` with pods on veths, including a 60000-byte upload through a ClusterIP to a backend behind a 1280-byte route, which completes only if the node's fragmentation needed reaches the client with the ClusterIP restored, and LoadBalancer addresses with origins (a `Local` split, source ranges written at runtime, an external IP, both families) from the other side of the uplink: 27/27 under tcx and clsact, with the IPv6 checks.
 
 ### The node's own sockets: `sockets = host`
 
