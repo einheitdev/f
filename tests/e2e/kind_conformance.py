@@ -26,10 +26,19 @@ same with each failure's message.
 
 Never touches the machine's own network: everything runs inside kind's
 node containers. `--delete` removes the cluster at the end.
+
+`--kubeconfig PATH` runs the same suites against a cluster this harness
+did not make -- a managed one, such as Google Kubernetes Engine with f
+deployed as docs/gke.md says -- with the caller's environment, so the
+kubeconfig's credential plugin (gke-gcloud-auth-plugin) finds its binary
+and credentials. kind is not needed then, nothing is deployed and
+nothing is deleted; the test binaries are those of the upstream release
+the server's version names (v1.36.4 for v1.36.4-gke.2377000).
 """
 
 import argparse
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -264,6 +273,28 @@ def server_version(run):
                           quiet=True))["serverVersion"]["gitVersion"]
 
 
+def upstream_version(version):
+  """The upstream release a server's version is built from: a managed
+  cluster's v1.36.4-gke.2377000 runs the tests of v1.36.4, which is what
+  dl.k8s.io has. An upstream version is returned as it is."""
+  m = re.match(r"v\d+\.\d+\.\d+", version)
+  if not m:
+    raise ValueError(f"not a Kubernetes version: {version!r}")
+  if version[m.end():].startswith(("-alpha", "-beta", "-rc")):
+    return version
+  return m.group(0)
+
+
+class Existing(base.Run):
+  """kubectl against a cluster this harness did not create: the caller's
+  environment, with KUBECONFIG, so an exec credential plugin finds its
+  binary on PATH and its credentials under HOME."""
+
+  def env(self):
+    """The caller's environment and the kubeconfig."""
+    return {**os.environ, "KUBECONFIG": str(self.kubeconfig)}
+
+
 def fetch_tests(version, cache, opener=urllib.request.urlopen):
   """(e2e.test, ginkgo) of `version`, downloaded into `cache` once."""
   where = pathlib.Path(cache) / version
@@ -350,13 +381,14 @@ def wait_ready(run):
     run, "kube-system", "k8s-app=kube-dns"), timeout=300)
 
 
-def e2e_argv(e2e, ginkgo, args, work, report_dir, nodes):
+def e2e_argv(e2e, ginkgo, args, work, report_dir, nodes, kubeconfig=None):
   """The ginkgo command line that runs the suites on `nodes` nodes."""
   suites, skips = selection(getattr(args, "dual_stack", False))
   focus = args.focus or ginkgo_focus(suites)
+  kubeconfig = kubeconfig or work / "kubeconfig"
   return [ginkgo, f"--procs={args.procs}", f"--timeout={args.timeout}",
           "--no-color", "--silence-skips", e2e, "--",
-          f"--kubeconfig={work / 'kubeconfig'}", "--provider=skeleton",
+          f"--kubeconfig={kubeconfig}", "--provider=skeleton",
           # The specs exec into pods with kubectl; it is not on PATH.
           f"--kubectl-path={pathlib.Path(args.kubectl).resolve()}",
           # Specs that need N nodes read this, not the API ("Requires
@@ -384,7 +416,8 @@ def run_e2e(run, argv, log):
 def main():
   """Create or reuse the cluster, fetch the tests, run, report."""
   ap = argparse.ArgumentParser(description=__doc__)
-  ap.add_argument("--kind", required=True)
+  ap.add_argument("--kind", default="",
+                  help="kind's binary (not needed with --kubeconfig)")
   ap.add_argument("--kubectl", required=True)
   ap.add_argument("--work",
                   default=str(pathlib.Path(tempfile.gettempdir())
@@ -415,26 +448,38 @@ def main():
                   "specs run as well (SUITES_DUAL, SKIPS_DUAL)")
   ap.add_argument("--reuse", action="store_true",
                   help="the cluster exists and f is deployed on it")
+  ap.add_argument("--kubeconfig", default="",
+                  help="run against this existing cluster (GKE, any "
+                  "cluster with f deployed) in the caller's environment; "
+                  "implies --reuse, and --delete does nothing")
   ap.add_argument("--delete", action="store_true",
                   help="delete the cluster at the end")
   args = ap.parse_args()
   work = pathlib.Path(args.work)
   work.mkdir(parents=True, exist_ok=True)
-  run = base.Run(args.kind, args.kubectl, work / "kubeconfig", args.name)
+  if args.kubeconfig:
+    run = Existing(None, args.kubectl,
+                   pathlib.Path(args.kubeconfig).resolve(), None)
+    args.reuse, args.delete = True, False
+  elif not args.kind:
+    ap.error("--kind is required unless --kubeconfig names a cluster")
+  else:
+    run = base.Run(args.kind, args.kubectl, work / "kubeconfig", args.name)
   summary = None
   try:
     if not args.reuse:
       deploy(run, args, work)
     wait_ready(run)
     version = server_version(run)
-    e2e, ginkgo = fetch_tests(version, args.cache or work / "cache")
+    e2e, ginkgo = fetch_tests(upstream_version(version),
+                              args.cache or work / "cache")
     report_dir = work / "report"
     report_dir.mkdir(exist_ok=True)
     for old in report_dir.glob("junit*.xml"):
       old.unlink()
     nodes = len(run.kj("get", "nodes")["items"])
-    rc = run_e2e(run, e2e_argv(e2e, ginkgo, args, work, report_dir, nodes),
-                 work / "e2e.log")
+    rc = run_e2e(run, e2e_argv(e2e, ginkgo, args, work, report_dir, nodes,
+                               run.kubeconfig), work / "e2e.log")
     junits = sorted(report_dir.glob("junit*.xml"))
     if not junits:
       raise RuntimeError(f"no JUnit report (ginkgo exited {rc}); see "

@@ -163,6 +163,43 @@ def test_e2e_argv(tmp_path):
   assert f"--ginkgo.skip={kc.ginkgo_skip()}" in argv
 
 
+def test_e2e_argv_existing_kubeconfig(tmp_path):
+  """An existing cluster's kubeconfig is passed as given."""
+  class Args:
+    """The options e2e_argv reads."""
+    procs, timeout, focus, kubectl = 4, "1h", "", "/opt/k/kubectl"
+  argv = [str(a) for a in kc.e2e_argv("e2e.test", "ginkgo", Args, tmp_path,
+                                      tmp_path / "r", 2,
+                                      pathlib.Path("/k/gke.yaml"))]
+  assert "--kubeconfig=/k/gke.yaml" in argv
+  assert f"--kubeconfig={tmp_path / 'kubeconfig'}" not in argv
+
+
+def test_upstream_version():
+  """A managed cluster's version names the upstream release's tests."""
+  assert kc.upstream_version("v1.36.4-gke.2377000") == "v1.36.4"
+  assert kc.upstream_version("v1.30.2-eks-1552ad0") == "v1.30.2"
+  assert kc.upstream_version("v1.37.0") == "v1.37.0"
+  assert kc.upstream_version("v1.38.0-rc.1") == "v1.38.0-rc.1"
+  try:
+    kc.upstream_version("1.36")
+  except ValueError:
+    pass
+  else:
+    raise AssertionError("not a version")
+
+
+def test_existing_cluster_keeps_the_callers_environment(monkeypatch):
+  """The credential plugin needs the caller's PATH and HOME."""
+  monkeypatch.setenv("PATH", "/plugin/bin:/usr/bin")
+  monkeypatch.setenv("HOME", "/home/someone")
+  run = kc.Existing(None, "kubectl", pathlib.Path("/k/gke.yaml"), None)
+  env = run.env()
+  assert env["PATH"] == "/plugin/bin:/usr/bin"
+  assert env["HOME"] == "/home/someone"
+  assert env["KUBECONFIG"] == "/k/gke.yaml"
+
+
 def test_kind_config():
   """Each node's containerd moves to a directory of its own, or stays."""
   assert kc.kind_config() == kc.KIND_CONFIG
