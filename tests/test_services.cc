@@ -390,6 +390,88 @@ auto Spec6(f::TableKeyShape shape, const std::string& name) -> TableSpec {
   return s;
 }
 
+TEST(ServiceKinds, AFrontendMayCarryOrigins) {
+  const auto s = Spec(f::TableKeyShape::kService, "services");
+  auto row = f::ParseTableRow("192.0.2.80:80/tcp=7+origins", s);
+  ASSERT_TRUE(row.has_value()) << row.error();
+  EXPECT_EQ(row->value, 7u | f::kSvcOrigins);
+  EXPECT_EQ(f::FormatTableRow(s, *row), "192.0.2.80:80/tcp=7+origins");
+  // Either order; one canonical spelling.
+  auto both = f::ParseTableRow("192.0.2.80:80/tcp=7+origins+affinity", s);
+  ASSERT_TRUE(both.has_value()) << both.error();
+  EXPECT_EQ(both->value, 7u | f::kSvcOrigins | f::kSvcAffinity);
+  EXPECT_EQ(f::FormatTableRow(s, *both),
+            "192.0.2.80:80/tcp=7+affinity+origins");
+  EXPECT_FALSE(f::ParseTableRow("192.0.2.80:80/tcp=7+origins+origins", s)
+                   .has_value());
+  EXPECT_FALSE(
+      f::ParseTableRow("192.0.2.80:80/tcp=7+local", s).has_value());
+}
+
+auto OriginSpec(bool v6) -> TableSpec {
+  auto s = Spec(f::TableKeyShape::kOrigin, v6 ? "svc_origins6" :
+                                                "svc_origins");
+  s.valued = true;
+  s.v6 = v6;
+  return s;
+}
+
+TEST(OriginKinds, OriginKeyLayout) {
+  // fwl/tests/unit/test_origins.py pins the same bytes: the prefix
+  // length counts the number's 32 bits, the number is host order and
+  // the address network order, its host bits cleared.
+  const auto s = OriginSpec(false);
+  auto row = f::ParseTableRow("7/203.0.113.9/24=9", s);
+  ASSERT_TRUE(row.has_value()) << row.error();
+  const std::vector<uint8_t> key = {56, 0, 0, 0, 7, 0, 0, 0,
+                                    203, 0, 113, 0};
+  EXPECT_EQ(row->key, key);
+  EXPECT_EQ(row->value, 9u);
+  EXPECT_EQ(f::FormatTableRow(s, *row), "7/203.0.113.0/24=9");
+  EXPECT_EQ(f::TableKindName(s), "origin");
+  EXPECT_EQ(f::TableKeySize(s), 12u);
+  // A line of the table's file, and a bare address as one host.
+  auto line = f::ParseTableRow("8/10.0.0.1 8", s);
+  ASSERT_TRUE(line.has_value()) << line.error();
+  EXPECT_EQ(f::FormatTableRow(s, *line), "8/10.0.0.1/32=8");
+}
+
+TEST(OriginKinds, HostBitsSetByAnotherWriterAreOneNode) {
+  // A key read back with host bits set is the same trie node as its
+  // canonical spelling, and keeps its number.
+  const auto s = OriginSpec(false);
+  const TableKey raw = {56, 0, 0, 0, 7, 0, 0, 0, 203, 0, 113, 9};
+  const TableKey canonical = {56, 0, 0, 0, 7, 0, 0, 0, 203, 0, 113, 0};
+  EXPECT_EQ(f::CanonicalTableKey(s, raw), canonical);
+}
+
+TEST(OriginKinds, AnOrigin6RoundTrips) {
+  const auto s = OriginSpec(true);
+  auto row = f::ParseTableRow("12/fd00:244::/56=13", s);
+  ASSERT_TRUE(row.has_value()) << row.error();
+  ASSERT_EQ(row->key.size(), 24u);
+  EXPECT_EQ(row->key[0], 32 + 56);
+  EXPECT_EQ(row->key[4], 12);
+  EXPECT_EQ(row->key[8], 0xfd);
+  EXPECT_EQ(row->key[11], 0x44);
+  EXPECT_EQ(row->value, 13u);
+  EXPECT_EQ(f::FormatTableRow(s, *row), "12/fd00:244::/56=13");
+  EXPECT_EQ(f::TableKindName(s), "origin6");
+  EXPECT_EQ(f::TableKeySize(s), 24u);
+}
+
+TEST(OriginKinds, RefusesWhatTheTrieCannotHold) {
+  const auto s = OriginSpec(false);
+  for (const char* bad :
+       {"7/10.0.0.0/8", "0/10.0.0.0/8=7", "7/10.0.0.0/8=0",
+        "7/10.0.0.0/8=16777216", "7/fd00::/8=7", "10.0.0.0/8=7",
+        "7/10.0.0.0/33=7"}) {
+    EXPECT_FALSE(f::ParseTableRow(bad, s).has_value()) << bad;
+  }
+  EXPECT_FALSE(f::ParseTableRow("7/10.0.0.0/8=7", OriginSpec(true))
+                   .has_value());
+}
+
 TEST(ServiceSelection6, GoldenVectorsMatchServiceLbPy) {
   // fwl/tests/unit/test_services6.py pins the same numbers.
   const f::SvcBackend6 b{Ip6("fd00:244::20"), 8080};

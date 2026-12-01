@@ -215,6 +215,9 @@ auto FileHeader(const TableSpec& s) -> std::string {
       s.shape == TableKeyShape::kService
           ? "One frontend per line: the key, a space, its service "
             "number.\n"
+      : s.shape == TableKeyShape::kOrigin
+          ? "One origin per line: the key, a space, the service number "
+            "its sources reach.\n"
       : s.addr_value
           ? "One entry per line: the key, a space, its address.\n"
       : s.valued ? "One entry per line: the key, a space, its identity.\n"
@@ -689,22 +692,83 @@ auto ParseBackendKey(std::string_view text, bool v6)
   return key;
 }
 
-/// A frontend's value: `<number>` or `<number>+affinity`.
+/// A frontend's value: `<number>`, then optionally `+affinity` and
+/// `+origins`, each at most once and in either order.
 auto ParseServiceValue(std::string_view text)
     -> std::expected<uint32_t, std::string> {
-  bool affinity = false;
-  constexpr std::string_view kAffinity = "+affinity";
-  if (text.ends_with(kAffinity)) {
-    affinity = true;
-    text.remove_suffix(kAffinity.size());
+  const auto whole = text;
+  uint32_t flags = 0;
+  constexpr std::pair<std::string_view, uint32_t> kFlags[] = {
+      {"+affinity", kSvcAffinity}, {"+origins", kSvcOrigins}};
+  for (bool more = true; more;) {
+    more = false;
+    for (const auto& [name, bit] : kFlags) {
+      if (text.ends_with(name) && (flags & bit) == 0) {
+        flags |= bit;
+        text.remove_suffix(name.size());
+        more = true;
+      }
+    }
   }
   auto n = ParseU32(text);
   if (!n || *n == 0 || *n > kSvcNumberMask) {
     return std::unexpected(std::format(
-        "'{}' is not a service number (1..{}, optionally +affinity)", text,
-        kSvcNumberMask));
+        "'{}' is not a service number (1..{}, optionally +affinity and "
+        "+origins)",
+        whole, kSvcNumberMask));
   }
-  return *n | (affinity ? kSvcAffinity : 0u);
+  return *n | flags;
+}
+
+/// An origin key: its prefix length counts the number's 32 bits, then
+/// come the number (host order) and the address (network order).
+constexpr uint32_t kOriginNumberBits = 32;
+constexpr size_t kOriginAddrOffset = 8;
+
+/// An origin key's number and prefix, or nothing for a short key.
+auto DecodeOriginKey(const TableKey& key, bool v6)
+    -> std::optional<std::pair<uint32_t, GeoipTrieEntry>> {
+  const size_t alen = v6 ? sizeof(in6_addr) : sizeof(in_addr);
+  if (key.size() < kOriginAddrOffset + alen) {
+    return std::nullopt;
+  }
+  GeoipTrieEntry e;
+  e.v6 = v6;
+  uint32_t number = 0;
+  std::memcpy(&e.prefixlen, key.data(), sizeof(e.prefixlen));
+  e.prefixlen = e.prefixlen >= kOriginNumberBits
+                    ? e.prefixlen - kOriginNumberBits
+                    : 0;
+  std::memcpy(&number, key.data() + sizeof(e.prefixlen), sizeof(number));
+  std::memcpy(e.addr, key.data() + kOriginAddrOffset, alen);
+  return std::pair{number, e};
+}
+
+/// `<number>/<prefix>` -> {__u32 prefixlen (32 + the prefix's); __u32
+/// number; address}, the host bits cleared; a bare address is a host.
+auto ParseOriginKey(std::string_view text, bool v6)
+    -> std::expected<TableKey, std::string> {
+  const auto slash = text.find('/');
+  if (slash == std::string_view::npos) {
+    return std::unexpected(std::format(
+        "'{}' is not an origin, written <service number>/<prefix>", text));
+  }
+  auto number = ParseU32(text.substr(0, slash));
+  if (!number || *number == 0 || *number > kSvcNumberMask) {
+    return std::unexpected(std::format(
+        "'{}': the service number is 1..{}", text, kSvcNumberMask));
+  }
+  auto e = ParseTableEntry(text.substr(slash + 1), v6);
+  if (!e) {
+    return std::unexpected(std::format("'{}': {}", text, e.error()));
+  }
+  const size_t alen = v6 ? sizeof(in6_addr) : sizeof(in_addr);
+  TableKey key(kOriginAddrOffset + alen, 0);
+  const uint32_t prefixlen = kOriginNumberBits + e->prefixlen;
+  std::memcpy(key.data(), &prefixlen, sizeof(prefixlen));
+  std::memcpy(key.data() + sizeof(prefixlen), &*number, sizeof(*number));
+  std::memcpy(key.data() + kOriginAddrOffset, e->addr, alen);
+  return key;
 }
 
 /// `addr:port`, from network-order bytes; `[addr6]:port` with `v6`.
@@ -723,6 +787,7 @@ auto FormatAddrPort(const uint8_t* ip, const uint8_t* port, bool v6 = false)
 auto TableValueName(const TableSpec& spec) -> std::string {
   if (!spec.valued) return "";
   if (spec.shape == TableKeyShape::kService) return "service";
+  if (spec.shape == TableKeyShape::kOrigin) return "number";
   return spec.addr_value ? "ipv4" : "ident";
 }
 
@@ -737,6 +802,7 @@ auto FormatTableValue(const TableSpec& spec, uint32_t value)
   if (spec.shape == TableKeyShape::kService) {
     auto out = std::to_string(value & kSvcNumberMask);
     if (value & kSvcAffinity) out += "+affinity";
+    if (value & kSvcOrigins) out += "+origins";
     return out;
   }
   return std::to_string(value);
@@ -817,6 +883,8 @@ auto TableKindName(const TableSpec& spec) -> std::string {
       return spec.v6 ? "service6" : "service";
     case TableKeyShape::kBackend:
       return spec.v6 ? "backend6" : "backend";
+    case TableKeyShape::kOrigin:
+      return spec.v6 ? "origin6" : "origin";
   }
   return "?";
 }
@@ -835,6 +903,9 @@ auto TableKeySize(const TableSpec& spec) -> uint32_t {
       return spec.v6 ? 20 : 8;
     case TableKeyShape::kBackend:
       return spec.v6 ? 24 : 12;
+    case TableKeyShape::kOrigin:
+      return static_cast<uint32_t>(
+          kOriginAddrOffset + (spec.v6 ? sizeof(in6_addr) : sizeof(in_addr)));
   }
   return 0;
 }
@@ -900,6 +971,8 @@ auto ParseTableKey(std::string_view text, const TableSpec& spec)
       return ParseServiceKey(item, spec.v6);
     case TableKeyShape::kBackend:
       return ParseBackendKey(item, spec.v6);
+    case TableKeyShape::kOrigin:
+      return ParseOriginKey(item, spec.v6);
   }
   return std::unexpected("has a kind this daemon cannot parse");
 }
@@ -934,6 +1007,17 @@ auto ParseTableRow(std::string_view text, const TableSpec& spec)
       auto key = ParseTableKey(key_text, spec);
       if (!key) return std::unexpected(key.error());
       return TableRow{std::move(*key), *sv};
+    }
+    if (spec.shape == TableKeyShape::kOrigin) {
+      auto n = ParseU32(*value_text);
+      if (!n || *n == 0 || *n > kSvcNumberMask) {
+        return std::unexpected(std::format(
+            "'{}': '{}' is not a service number (1..{})", item,
+            *value_text, kSvcNumberMask));
+      }
+      auto key = ParseTableKey(key_text, spec);
+      if (!key) return std::unexpected(key.error());
+      return TableRow{std::move(*key), *n};
     }
     if (spec.addr_value) {
       in_addr a{};
@@ -1020,6 +1104,14 @@ auto FormatTableKey(const TableSpec& spec, const TableKey& key)
                          FormatAddrPort(key.data() + 4,
                                         key.data() + 4 + alen, spec.v6));
     }
+    case TableKeyShape::kOrigin: {
+      const auto origin = DecodeOriginKey(key, spec.v6);
+      if (!origin) {
+        return "?";
+      }
+      return std::format("{}/{}", origin->first,
+                         FormatTableEntry(origin->second));
+    }
   }
   return "?";
 }
@@ -1033,6 +1125,19 @@ auto FormatTableRow(const TableSpec& spec, const TableRow& row)
 
 auto CanonicalTableKey(const TableSpec& spec, const TableKey& key)
     -> TableKey {
+  if (spec.shape == TableKeyShape::kOrigin) {
+    // The number's 32 bits, then the prefix: clear the prefix's host
+    // bits as for a trie, and keep the number.
+    const auto origin = DecodeOriginKey(key, spec.v6);
+    if (!origin) {
+      return key;
+    }
+    const auto canonical = CanonicalPrefix(origin->second);
+    TableKey out = key;
+    std::memcpy(out.data() + kOriginAddrOffset, canonical.addr,
+                spec.v6 ? sizeof(in6_addr) : sizeof(in_addr));
+    return out;
+  }
   if (spec.shape != TableKeyShape::kPrefix) return key;
   GeoipTrieEntry e;
   e.v6 = spec.v6;

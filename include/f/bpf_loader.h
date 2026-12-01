@@ -101,6 +101,11 @@ enum class TableKeyShape : uint8_t {
   /// set: the backends of every service number. `backend6` (v6): the
   /// same with a 16-byte address.
   kBackend,
+  /// `origin`: a frontend's sources by service number, an LPM trie
+  /// {__u32 prefixlen (32 + the prefix's); __u32 number; __be32 addr},
+  /// valued with the service number those sources reach. `origin6`
+  /// (v6): the same with a 16-byte address.
+  kOrigin,
 };
 
 /// The kernel key bytes of one table entry. Order is the map's own.
