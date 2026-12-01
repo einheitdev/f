@@ -3161,13 +3161,53 @@ def translate_service(packet: dict[str, Any], decl, table_data,
                         stats=stats)
 
 
+def _reverse_service_error(packet: dict[str, Any],
+                           state: ServiceState) -> dict[str, Any] | None:
+  """An ICMP error about a translated flow, on its way to the client.
+
+  The datagram it carries is the one the client's packet became (to
+  the backend), so that datagram reversed is a recorded reply tuple.
+  The datagram gets its frontend back as its destination, address and
+  port, and the error the frontend as its source, as a reply has. None
+  for anything else: not an untagged IPv4 ICMP error with no options,
+  no whole embedded datagram (no `_inner_*` fields), not TCP or UDP
+  inside, not sent to the datagram's source, no reply tuple, a
+  hairpin's.
+  """
+  if "vlan_id" in packet or packet.get("ether_type") not in (None, 0x0800):
+    return None
+  if packet.get("proto") != "icmp" or packet.get("_ihl", 5) != 5:
+    return None
+  if packet.get("icmp_type") not in _ICMP_ERROR_TYPES:
+    return None
+  proto = service_lb.PROTOS.get(packet.get("_inner_proto"))
+  if (proto is None or packet.get("_inner_src_ip") is None
+      or packet.get("_inner_dst_ip") is None):
+    return None
+  in_src = _ipv4_to_int(packet["_inner_src_ip"])
+  if in_src != _ipv4_to_int(packet["dst_ip"]):
+    return None
+  hit = state.rev.get((_ipv4_to_int(packet["_inner_dst_ip"]), in_src,
+                       int(packet.get("_inner_dst_port") or 0),
+                       int(packet.get("_inner_src_port") or 0), proto))
+  if hit is None or hit[2]:
+    return None
+  vip = _int_to_ipv4(hit[0])
+  return {"src_ip": vip, "inner_dst_ip": vip, "inner_dst_port": hit[1]}
+
+
 def reverse_service(packet: dict[str, Any],
                     state: ServiceState) -> dict[str, Any] | None:
   """@tc_egress, on a pass: the reply's source, translated back to the
   frontend its flow was addressed to; None when it is no such reply.
-  An IPv6 reply is looked up among the IPv6 flows."""
+  An IPv6 reply is looked up among the IPv6 flows; an IPv4 ICMP error
+  about a translated flow is translated off the datagram it carries
+  (`_reverse_service_error`)."""
   flow = _svc_flow(packet)
   if flow is None:
+    err = _reverse_service_error(packet, state)
+    if err is not None:
+      return err
     flow = _svc6_flow(packet)
     if flow is None:
       return None

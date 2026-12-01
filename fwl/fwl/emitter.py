@@ -2178,13 +2178,102 @@ static __always_inline int fwl_svc_xlate(struct __sk_buff *ctx) {{
 """
 
 _SVC_OUT_TEMPLATE = """\
+// An ICMP error's own checksum, and the datagram it carries: its IPv4
+// header after the 8 bytes of the error's own, then its first transport
+// bytes.
+#define FWL_SVC_ICSUM     (FWL_SVC_IP_OFF + 22)
+#define FWL_SVC_IN_IP     (FWL_SVC_IP_OFF + 28)
+#define FWL_SVC_IN_CSUM   (FWL_SVC_IN_IP + 10)
+#define FWL_SVC_IN_DADDR  (FWL_SVC_IN_IP + 16)
+#define FWL_SVC_IN_DPORT  (FWL_SVC_IN_IP + 22)
+
+// The datagram an ICMP error carries, as far as it must: the 20-byte
+// header and the first 8 transport bytes (RFC 792).
+struct fwl_svc_inner {{
+  struct iphdr ip;
+  __be16 sport;
+  __be16 dport;
+  __u32 rest;
+}};
+
+// @tc_egress: an ICMP error (types 3, 4, 5, 11, 12) about a translated
+// flow, on its way to the client. The datagram it carries is the one
+// the client's packet became -- to the backend -- so that datagram,
+// reversed, is the reply tuple `fwl_svc_rev` holds (RFC 5508 § 4.2,
+// as the masquerade reads an error). The datagram is given its
+// frontend back as its destination, address and port, so the client's
+// socket takes it -- fragmentation needed, port unreachable -- and the
+// error itself the frontend as its source, as a reply has (whoever
+// sent it: a backend or a router between; Linux's NAT does the same).
+// Anything else goes on untouched: no whole embedded header and 8
+// transport bytes, an embedded header with options or a fragment's,
+// an error not sent to the datagram's own source, no reply tuple, or
+// a hairpin's.
+//
+// Checksums: the outer header's for its source; the embedded header's
+// for its destination, which absorbs that change exactly, so the ICMP
+// checksum moves only for the embedded port. The embedded transport
+// checksum is not touched: it covers a payload the error does not
+// carry. All are plain replacements in a field (bpf_l3_csum_replace):
+// ICMP has no pseudo-header.
+static __always_inline int fwl_svc_err(struct __sk_buff *ctx) {{
+  void *data = (void *)(long)ctx->data;
+  void *data_end = (void *)(long)ctx->data_end;
+  struct ethhdr *eth = data;
+  if ((void *)(eth + 1) > data_end) return XDP_PASS;
+  if (eth->h_proto != bpf_htons(ETH_P_IP)) return XDP_PASS;
+  struct iphdr *ip = (void *)(eth + 1);
+  if ((void *)(ip + 1) > data_end) return XDP_PASS;
+  if (ip->ihl != 5 || ip->protocol != IPPROTO_ICMP) return XDP_PASS;
+  if (ip->frag_off & bpf_htons(0x3FFF)) return XDP_PASS;
+  __u8 *ic = (void *)(ip + 1);
+  if ((void *)(ic + 1) > data_end) return XDP_PASS;
+  if (!FWL_ICMP_IS_ERROR(ic[0])) return XDP_PASS;
+  __be32 out_src = ip->saddr;
+  __be32 out_dst = ip->daddr;
+  struct fwl_svc_inner in = {{}};
+  if (bpf_skb_load_bytes(ctx, FWL_SVC_IN_IP, &in, sizeof(in)))
+    return XDP_PASS;
+  if (in.ip.ihl != 5 || (in.ip.frag_off & bpf_htons(0x1FFF)))
+    return XDP_PASS;
+  __u8 proto = in.ip.protocol;
+  if (proto != IPPROTO_TCP && proto != IPPROTO_UDP) return XDP_PASS;
+  if (in.ip.saddr != out_dst) return XDP_PASS;
+  struct fwl_svc_flow rk = {{}};
+  rk.saddr = in.ip.daddr;
+  rk.daddr = in.ip.saddr;
+  rk.sport = in.dport;
+  rk.dport = in.sport;
+  rk.proto = proto;
+  struct fwl_svc_rev_val *rv = bpf_map_lookup_elem(&{rev_map}, &rk);
+  if (!rv || (rv->flags & FWL_SVC_REV_HAIRPIN)) return XDP_PASS;
+  __be32 addr = rv->addr;
+  __be16 port = rv->port;
+  __be32 be_ip = in.ip.daddr;
+  __be16 be_port = in.dport;
+  if (bpf_l3_csum_replace(ctx, FWL_SVC_IN_CSUM, be_ip, addr,
+                          sizeof(addr)) ||
+      bpf_skb_store_bytes(ctx, FWL_SVC_IN_DADDR, &addr, sizeof(addr), 0) ||
+      bpf_l3_csum_replace(ctx, FWL_SVC_ICSUM, be_port, port,
+                          sizeof(port)) ||
+      bpf_skb_store_bytes(ctx, FWL_SVC_IN_DPORT, &port, sizeof(port), 0) ||
+      bpf_l3_csum_replace(ctx, FWL_SVC_IP_CSUM, out_src, addr,
+                          sizeof(addr)) ||
+      bpf_skb_store_bytes(ctx, FWL_SVC_SADDR, &addr, sizeof(addr), 0)) {{
+    fwl_svc_stat(FWL_SVC_STAT_ERROR);
+    return XDP_DROP;
+  }}
+  fwl_svc_stat(FWL_SVC_STAT_REVERSED);
+  return XDP_PASS;
+}}
+
 // @tc_egress: translate a reply back to the frontend its flow was
 // addressed to, after the policy passed it. Every TC_ACT_OK of this
 // program returns through here.
 static __always_inline int fwl_svc_out(struct __sk_buff *ctx) {{
   struct fwl_svc_flow f = {{}};
   __u8 proto = fwl_svc_parse(ctx, &f);
-  if (!proto) return XDP_PASS;
+  if (!proto) return fwl_svc_err(ctx);
   struct fwl_svc_rev_val *rv = bpf_map_lookup_elem(&{rev_map}, &f);
   if (!rv || (rv->flags & FWL_SVC_REV_HAIRPIN)) return XDP_PASS;
   __be32 addr = rv->addr;

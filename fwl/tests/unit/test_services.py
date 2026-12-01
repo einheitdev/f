@@ -10,6 +10,10 @@ model to that; then they plant each defect the `33_services` corpus
 exists to catch and require the corpus to go red under the oracle the
 defect is in.
 
+An ICMP error from a backend about a translated flow is translated
+back too, off the datagram it carries, so the client's socket takes it
+with the frontend restored (`TestIcmpErrorsAreNotVacuous`).
+
 The selection's property -- removing backend N moves only N's flows,
 and adding one moves flows only to it -- is checked here over random
 backend sets, because it is the reason the table is filled by
@@ -418,6 +422,18 @@ _STICKY = [_DIR / "seq_adding_a_backend_moves_no_established_flow.pkt",
            _DIR / "pass_flow_keeps_the_backend_it_was_given.pkt"]
 _LIVENESS = [_DIR / "pass_flow_whose_backend_left_is_reselected.pkt",
              _DIR / "seq_removing_a_backend_moves_only_its_flows.pkt"]
+# ICMP errors about a translated flow, given the frontend back, and
+# those left alone.
+_ERRORS = [_DIR / f"{s}.pkt" for s in (
+  "pass_an_error_from_a_backend_reaches_the_client_from_the_frontend",
+  "pass_port_unreachable_from_a_backend_reaches_the_client",
+  "pass_an_error_from_a_router_is_given_the_frontend",
+)]
+_ERRORS_LEFT_ALONE = [_DIR / f"{s}.pkt" for s in (
+  "pass_an_error_about_an_untranslated_flow_is_untouched",
+  "pass_a_truncated_error_is_untouched",
+  "pass_an_error_about_a_hairpin_is_untouched",
+)]
 
 
 class TestTheCorpusIsNotVacuous:
@@ -618,3 +634,95 @@ class TestTheCorpusIsNotVacuous:
       statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
       red += statuses["bpf"] == "fail"
     assert red >= 1
+
+
+class TestIcmpErrorsAreNotVacuous:
+  """Each part of the ICMP-error reverse, planted wrong, goes red."""
+
+  def test_the_cases_exist(self):
+    assert all(p.exists() for p in _ERRORS + _ERRORS_LEFT_ALONE)
+
+  @pytest.mark.parametrize("path", _ERRORS, ids=lambda p: p.stem)
+  def test_an_interpreter_that_never_reverses_an_error_goes_red(
+      self, monkeypatch, path):
+    monkeypatch.setattr(interpreter, "_reverse_service_error",
+                        lambda *a: None)
+    statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
+    assert statuses["interpreter"] == "fail", statuses
+
+  def test_an_interpreter_that_reverses_a_hairpin_goes_red(
+      self, monkeypatch):
+    # Every reply tuple read as no hairpin's.
+    real = interpreter._reverse_service_error
+
+    def unflagged(packet, state):
+      return real(packet, interpreter.ServiceState(
+        fwd=state.fwd,
+        rev={f: (v[0], v[1], False) for f, v in state.rev.items()}))
+    monkeypatch.setattr(interpreter, "_reverse_service_error", unflagged)
+    path = _DIR / "pass_an_error_about_a_hairpin_is_untouched.pkt"
+    statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
+    assert statuses["interpreter"] == "fail", statuses
+
+  @_SKIP_NO_BPF
+  @pytest.mark.parametrize("path", _ERRORS, ids=lambda p: p.stem)
+  def test_an_object_that_never_reverses_an_error_goes_red(
+      self, monkeypatch, path):
+    self._plant(monkeypatch, "  if (!proto) return fwl_svc_err(ctx);",
+                "  if (!proto) return XDP_PASS;")
+    statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
+    assert statuses["interpreter"] == "pass", statuses
+    assert statuses["bpf"] == "fail", statuses
+
+  @_SKIP_NO_BPF
+  @pytest.mark.parametrize("stem,cut,paste", [
+    # The embedded destination left as the backend: the client's stack
+    # finds no socket for it.
+    ("pass_an_error_from_a_backend_reaches_the_client_from_the_frontend",
+     "      bpf_skb_store_bytes(ctx, FWL_SVC_IN_DADDR, &addr, sizeof(addr), 0)"
+     " ||\n", ""),
+    # The embedded header's checksum left alone.
+    ("pass_an_error_from_a_backend_reaches_the_client_from_the_frontend",
+     "  if (bpf_l3_csum_replace(ctx, FWL_SVC_IN_CSUM, be_ip, addr,\n"
+     "                          sizeof(addr)) ||\n", "  if ("),
+    # The embedded port left as the backend's.
+    ("pass_port_unreachable_from_a_backend_reaches_the_client",
+     "      bpf_skb_store_bytes(ctx, FWL_SVC_IN_DPORT, &port, sizeof(port), 0)"
+     " ||\n", ""),
+    # The ICMP checksum left alone for the embedded port.
+    ("pass_port_unreachable_from_a_backend_reaches_the_client",
+     "      bpf_l3_csum_replace(ctx, FWL_SVC_ICSUM, be_port, port,\n"
+     "                          sizeof(port)) ||\n", ""),
+    # The error's source left as whoever sent it.
+    ("pass_an_error_from_a_router_is_given_the_frontend",
+     "      bpf_skb_store_bytes(ctx, FWL_SVC_SADDR, &addr, sizeof(addr), 0))",
+     "      0)"),
+    # The outer header's checksum left alone for its source.
+    ("pass_an_error_from_a_router_is_given_the_frontend",
+     "      bpf_l3_csum_replace(ctx, FWL_SVC_IP_CSUM, out_src, addr,\n"
+     "                          sizeof(addr)) ||\n", ""),
+    # A hairpin's reply tuple read as a reply's.
+    ("pass_an_error_about_a_hairpin_is_untouched",
+     "  if (!rv || (rv->flags & FWL_SVC_REV_HAIRPIN)) return XDP_PASS;\n"
+     "  __be32 addr = rv->addr;\n  __be16 port = rv->port;\n"
+     "  __be32 be_ip",
+     "  if (!rv) return XDP_PASS;\n"
+     "  __be32 addr = rv->addr;\n  __be16 port = rv->port;\n"
+     "  __be32 be_ip"),
+    # Fewer than the 8 embedded transport bytes accepted.
+    ("pass_a_truncated_error_is_untouched",
+     "  if (bpf_skb_load_bytes(ctx, FWL_SVC_IN_IP, &in, sizeof(in)))",
+     "  if (bpf_skb_load_bytes(ctx, FWL_SVC_IN_IP, &in, 24))"),
+  ])
+  def test_a_broken_error_reverse_fails_on_bpf(self, monkeypatch, stem, cut,
+                                               paste):
+    self._plant(monkeypatch, cut, paste)
+    statuses = _statuses(fwl_runner.run_case(pkt.load(_DIR / f"{stem}.pkt")))
+    assert statuses["interpreter"] == "pass", statuses
+    assert statuses["bpf"] == "fail", statuses
+
+  @staticmethod
+  def _plant(monkeypatch, cut, paste):
+    text = emitter._SVC_OUT_TEMPLATE
+    assert text.count(cut) == 1, cut
+    monkeypatch.setattr(emitter, "_SVC_OUT_TEMPLATE", text.replace(cut, paste))
