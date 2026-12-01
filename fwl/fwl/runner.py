@@ -1718,7 +1718,9 @@ def _decode_output_packet(raw: bytes) -> dict[str, Any]:
   out["src_ip"] = ".".join(str(b) for b in raw[off + 12:off + 16])
   out["dst_ip"] = ".".join(str(b) for b in raw[off + 16:off + 20])
   l4 = off + ihl
-  if len(raw) >= l4 + 4:
+  # A later fragment's bytes there are payload, not ports.
+  later = ((raw[off + 6] << 8) | raw[off + 7]) & 0x1FFF
+  if len(raw) >= l4 + 4 and not later:
     out["src_port"] = (raw[l4] << 8) | raw[l4 + 1]
     out["dst_port"] = (raw[l4 + 2] << 8) | raw[l4 + 3]
   inner = _decode_embedded_datagram(raw, off, ihl)
@@ -1743,6 +1745,11 @@ def _decode_v6(raw: bytes) -> dict[str, Any]:
   }
   nh = raw[20]
   l4 = 54
+  if nh == 44 and len(raw) >= l4 + 8:
+    # A fragment header: the ports are a first fragment's, after it.
+    later = ((raw[l4 + 2] << 8) | raw[l4 + 3]) & 0xFFF8
+    nh = 0 if later else raw[l4]
+    l4 += 8
   if nh in (6, 17) and len(raw) >= l4 + 4:
     out["src_port"] = (raw[l4] << 8) | raw[l4 + 1]
     out["dst_port"] = (raw[l4 + 2] << 8) | raw[l4 + 3]
@@ -1771,9 +1778,14 @@ def _checksum_diag6(raw: bytes) -> str | None:
     return None
   nh = raw[20]
   plen = (raw[18] << 8) | raw[19]
-  if nh not in (6, 17, 58) or 54 + plen > len(raw):
+  if 54 + plen > len(raw):
     return None
   seg = raw[54:54 + plen]
+  if nh == 44 and len(seg) >= 8:
+    return _checksum_diag_frag(raw[22:54], seg[0], seg[8:],
+                               ((seg[2] << 8) | seg[3]) & 0xFFF8, True)
+  if nh not in (6, 17, 58):
+    return None
   if nh == 6 and len(seg) >= 20:
     stored = (seg[16] << 8) | seg[17]
   elif nh == 17 and len(seg) >= 8:
@@ -1789,6 +1801,45 @@ def _checksum_diag6(raw: bytes) -> str | None:
   if _ones_sum(pseudo + seg) != 0xFFFF:
     name = {6: "TCP", 17: "UDP", 58: "ICMPv6"}[nh]
     return f"{name} checksum invalid after rewrite (IPv6)"
+  return None
+
+
+def _checksum_diag_frag(addrs: bytes, proto: int, seg: bytes, off: int,
+                        v6: bool) -> str | None:
+  """`_checksum_diag` for a fragment's transport bytes `seg`.
+
+  The transport checksum is the whole datagram's, and a fragment holds
+  only part of it. The `.pkt` builders make the rest of a fragmented
+  datagram zeros, `pkt.FRAG_DATAGRAM_LEN` bytes in all, so a first
+  fragment's checksum can be checked on its own: over the pseudo-header
+  for that length (`addrs` is source and destination) and the bytes it
+  carries. A later fragment carries only zeros, and a translation that
+  wrote anything into them -- a port, a checksum -- wrote into payload.
+  """
+  if off:
+    if any(seg):
+      return "a later fragment's payload changed"
+    return None
+  length = pkt.FRAG_DATAGRAM_LEN
+  if proto == 6 and len(seg) >= 20:
+    stored = (seg[16] << 8) | seg[17]
+  elif proto == 17 and len(seg) >= 8:
+    stored = (seg[6] << 8) | seg[7]
+  elif proto in (1, 58) and len(seg) >= 4:
+    stored = (seg[2] << 8) | seg[3]
+  else:
+    return None
+  if stored == 0:
+    return None
+  if proto == 1:
+    pseudo = b""
+  elif v6:
+    pseudo = addrs + length.to_bytes(4, "big") + bytes([0, 0, 0, proto])
+  else:
+    pseudo = addrs + bytes([0, proto]) + length.to_bytes(2, "big")
+  if _ones_sum(pseudo + seg) != 0xFFFF:
+    name = {6: "TCP", 17: "UDP", 1: "ICMP", 58: "ICMPv6"}[proto]
+    return f"{name} checksum invalid after rewrite (first fragment)"
   return None
 
 
@@ -1866,6 +1917,12 @@ def _checksum_diag(raw: bytes) -> str | None:
   proto = raw[off + 9]
   l4 = off + ihl
   seg = raw[l4:]
+  frag = (raw[off + 6] << 8) | raw[off + 7]
+  if frag & 0x3FFF:
+    total = (raw[off + 2] << 8) | raw[off + 3]
+    return _checksum_diag_frag(
+      raw[off + 12:off + 20], proto, raw[l4:off + total],
+      (frag & 0x1FFF) << 3, False)
   if proto == 1:
     # ICMP has no pseudo-header: its checksum covers the ICMP header
     # and everything after it, which for an error is the whole embedded

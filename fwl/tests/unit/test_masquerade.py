@@ -599,8 +599,9 @@ class TestIcmpErrorsAreNotVacuous:
     # The outer destination left as the node: the pod never gets it.
     ("pass_frag_needed_about_a_tcp_flow_reaches_the_pod",
      "_MASQ_IN_TEMPLATE",
-     "  if (fwl_masq_rewrite(ctx, IPPROTO_ICMP, FWL_MASQ_DADDR, p->daddr, "
-     "pod,\n                       0, 0, 0))\n    return XDP_DROP;\n",
+     "  if (fwl_masq_rewrite(ctx, IPPROTO_ICMP, p->l4, FWL_MASQ_DADDR, "
+     "p->daddr,\n                       pod, 0, 0, 0))\n"
+     "    return XDP_DROP;\n",
      ""),
     # The embedded source left as the node: the pod's stack discards it.
     ("pass_frag_needed_about_a_ping_reaches_the_pod", "_MASQ_IN_TEMPLATE",

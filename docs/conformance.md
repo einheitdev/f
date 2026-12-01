@@ -39,6 +39,16 @@ Everything else in scope runs, including the specs for limits f documents, so th
 
 ## Results
 
+Run 2026-12-01, branch `fragments` (IP fragments translated through Services and masquerade, both families: docs/FWL_V04_SPEC.md § IP fragments), Kubernetes v1.37.0, no kube-proxy, `routing: native`, `--dual-stack`, the released `ghcr.io/einheitdev/f:0.8.0` and `docker.io/library/f-compiler:frag` (the released 0.8.0 compiler image with this branch's `fwl` package; the branch changes nothing else):
+
+| suite | passed | failed | skipped by the list | skipped at run time |
+|---|---|---|---|---|
+| NetworkPolicy | 46 | 0 | 5 (SCTP) | 0 |
+| Services | 47 | 0 | 3 (1 SCTP, 2 `[Disruptive]`) | 1 |
+| DualStack | 22 | 0 | 1 (SCTP) | 0 |
+
+The last DualStack failure, "Granular Checks: Services Secondary IP Family ... should function for service endpoints using hostNetwork" (its "handle large requests: udp(hostNetwork)" step, a 2000-byte UDP request to the IPv6 ClusterIP whose endpoints are the nodes' own addresses), passes: the request and its reply cross as IPv6 fragments, and the later fragments are now translated as their first is. Every spec that runs passes.
+
 Run 2026-12-01, branch `affinity-timeout` (ClientIP affinity honours `sessionAffinityConfig.clientIP.timeoutSeconds`, docs/kubernetes.md § Services), Kubernetes v1.37.0, no kube-proxy, `routing: native`, `docker.io/library/f:aff-dev` and `f-compiler:aff-dev` (0.7.0 with this branch's `fd`, `f-cni`, compiler and agent):
 
 | suite | passed | failed | skipped by the list | skipped at run time |
@@ -120,7 +130,7 @@ Run 2026-12-01, branch `ipv6-snat` (IPv6 source NAT: masquerade and NodePort `Cl
 | Services | 42 | 3 | 5 (1 LoadBalancer, 1 SCTP, 2 `[Disruptive]`, 1 externalIPs) | 1 |
 | DualStack | 21 | 1 | 1 (SCTP) | 0 |
 
-NetworkPolicy and Services unchanged. Six of the seven DualStack failures above now pass: an IPv6 NodePort with `externalTrafficPolicy: Cluster` reaches the other node's endpoint, sent on from the node's IPv6 address. The seventh, "Granular Checks: Services Secondary IP Family ... should function for service endpoints using hostNetwork", now passes every NodePort step and fails at a later one the earlier run never reached: "handle large requests: udp(hostNetwork)", a 2000-byte UDP request from a pod to the IPv6 ClusterIP whose endpoints are the nodes' own addresses (34 tries, no answer; the large HTTP request just before it passes). A 2000-byte datagram does not fit a 1500-byte path, so it and its reply travel as IPv6 fragments, which neither the Services translation nor its reverse translates (docs/FWL_V04_SPEC.md § Services). That is the likely cause, but it is not confirmed: the same-sized request to pod endpoints ("should be able to handle large requests: udp") passes, and why the two differ has not been worked out.
+NetworkPolicy and Services unchanged. Six of the seven DualStack failures above now pass: an IPv6 NodePort with `externalTrafficPolicy: Cluster` reaches the other node's endpoint, sent on from the node's IPv6 address. The seventh, "Granular Checks: Services Secondary IP Family ... should function for service endpoints using hostNetwork", now passes every NodePort step and fails at a later one the earlier run never reached: "handle large requests: udp(hostNetwork)", a 2000-byte UDP request from a pod to the IPv6 ClusterIP whose endpoints are the nodes' own addresses (34 tries, no answer; the large HTTP request just before it passes). A 2000-byte datagram does not fit a 1500-byte path, so it and its reply travel as IPv6 fragments, which neither the Services translation nor its reverse translates (docs/FWL_V04_SPEC.md § Services). That is the likely cause, but it is not confirmed: the same-sized request to pod endpoints ("should be able to handle large requests: udp") passes, and why the two differ has not been worked out. Translating fragments (branch `fragments`, above) made it pass.
 
 The earlier run on branch `ipv6-pods` (IPv6 for pods only, the IPv6 specs still skipped) gave NetworkPolicy 46 passed, 0 failed.
 

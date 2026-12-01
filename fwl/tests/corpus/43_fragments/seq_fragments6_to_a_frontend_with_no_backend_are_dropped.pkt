@@ -1,0 +1,49 @@
+name: "an IPv6 frontend with no backend drops a datagram's fragments: a refusal would carry no ports"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table services6 {
+    kind = service6
+    max = 64
+    backends = svc_backends6
+    source = "/var/lib/f/tables/services6.txt"
+    writable = true
+  }
+  table svc_backends6 {
+    kind = backend6
+    max = 256
+    source = "/var/lib/f/tables/svc_backends6.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services services6 = services6 }
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:10:244::10"]
+table_data:
+  services6: ["[fd00:10:96::a]:53/udp=3"]
+sequence:
+  - name: "the first fragment is dropped"
+    builder: udp6(src_ip="fd00:10:244::10", dst_ip="fd00:10:96::a", src_port=53000, dst_port=53, frag_id=8)
+    expected:
+      bpf_action: drop
+      service_stats: {no_backend: 1}
+  - name: "so is the later one"
+    builder: udp6(src_ip="fd00:10:244::10", dst_ip="fd00:10:96::a", frag_id=8, frag_offset=24)
+    expected:
+      bpf_action: drop
+      service_stats: {no_backend: 1}

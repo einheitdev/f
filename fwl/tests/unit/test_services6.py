@@ -395,10 +395,10 @@ class TestTheCorpusIsNotVacuous:
      "buf + 48, 48))\n    return XDP_DROP;\n  buf[48 + 9] ^= 1;"),
     # The hairpin's source left as the pod's own address.
     ("pass_hairpin6_hands_the_packet_back_from_the_service",
-     "    if (fwl_svc6_rewrite(ctx, proto, FWL_SVC6_SADDR, f.saddr, "
-     "f.daddr,",
-     "    if (fwl_svc6_rewrite(ctx, proto, FWL_SVC6_SADDR, f.saddr, "
-     "f.saddr,"),
+     "    if (fwl_svc6_rewrite(ctx, proto, l4, FWL_SVC6_SADDR, "
+     "f.saddr, f.daddr,",
+     "    if (fwl_svc6_rewrite(ctx, proto, l4, FWL_SVC6_SADDR, "
+     "f.saddr, f.saddr,"),
     # The hairpin reply's port left as the backend's.
     ("pass_hairpin6_reply_returns_from_the_frontend",
      "                         FWL_SVC6_SPORT, f.sport, vport) ||",
@@ -406,7 +406,8 @@ class TestTheCorpusIsNotVacuous:
     # The L4 checksum left alone for an address change: caught only by
     # the oracle's recomputation over the IPv6 pseudo-header.
     ("pass_clusterip6_translates_to_its_backend",
-     "    if (bpf_l4_csum_replace(ctx, csum_off, 0, (__u32)diff,\n"
+     "    if (l4 &&\n"
+     "        bpf_l4_csum_replace(ctx, csum_off, 0, (__u32)diff,\n"
      "                            mangled | BPF_F_PSEUDO_HDR))\n"
      "      return -1;\n", ""),
     # The reply translated back with the frontend's port only.
