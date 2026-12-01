@@ -345,6 +345,7 @@ add_library(libf-engine STATIC
   src/link_watch.cc
   src/nat_mgr.cc
   src/neigh_mgr.cc
+  src/observe.cc
   src/route_mgr.cc
   src/services.cc
   src/sockets.cc

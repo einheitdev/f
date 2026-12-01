@@ -410,6 +410,10 @@ struct ZoneBundleHandles {
   /// that check dropped (`fwl_ep_guard`), or -1.
   std::vector<std::string> endpoint_source_checked;
   int endpoint_guard_fd = -1;
+  /// Services: the shared tally of the translations (`fwl_svc_stats`,
+  /// per-CPU, `kSvcStatNames` in f/observe.h), or -1 when no endpoints
+  /// zone names a frontend table.
+  int svc_stats_fd = -1;
   /// The manifest's `zone_ids` for the endpoints zones: the id an
   /// address entry carries, which a delivery compares against the zone
   /// its policy named.

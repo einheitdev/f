@@ -687,6 +687,18 @@ auto HandleRequest(Engine& e, const std::string& req_str)
             p.zone, p.counters,
             p.counters_fd >= 0 ? &map : nullptr));
       }
+      // And the endpoints zones' programs, one per hook, each under the
+      // name of the hook it serves (`pods/tc_ingress`): a `count` in a
+      // tc block is the policy's as much as one in an @xdp block is.
+      // Only those that declare a counter, so a bundle without any
+      // answers what it always did.
+      for (const auto& p : e.zone_bundle.endpoint_programs) {
+        if (p.counters.slots.empty()) continue;
+        BpfCounterMap map(p.counters_fd);
+        zones.push_back(ReadZoneCounters(
+            std::format("{}/{}", p.zone, TcHookName(p.hook)), p.counters,
+            p.counters_fd >= 0 ? &map : nullptr));
+      }
       return ZoneCountersToJson(zones).dump();
     }
     case Cmd::kGetFwlRules: {
@@ -1851,6 +1863,10 @@ auto GetFullState(const Engine& e) -> nlohmann::json {
         e.confirm.deadline_s -
         static_cast<std::int64_t>(CurrentTimeS());
   }
+  // Every policy load since this daemon started: what a metrics
+  // exporter needs to say "the agent's last compile was refused" without
+  // reading the journal.
+  j["reloads"] = ReloadStatsToJson(e.reloads);
   j["autoreload"] = e.watcher.running.load();
   j["autoreload_interval_s"] =
       static_cast<int64_t>(e.watcher.interval.count());

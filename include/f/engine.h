@@ -27,6 +27,7 @@
 #include "f/link_watch.h"
 #include "f/nat_mgr.h"
 #include "f/neigh_mgr.h"
+#include "f/observe.h"
 #include "f/route_mgr.h"
 #include "f/protocol.h"
 #include "f/tables.h"
@@ -184,6 +185,11 @@ struct Engine {
 
   // Uptime tracking.
   uint64_t start_time_s = 0;
+
+  /// Every policy load attempted since this daemon started, and how it
+  /// went (f/observe.h): `fctl status`'s `reloads`, which f-agent
+  /// exports as metrics.
+  ReloadStats reloads;
 };
 
 // PID lock. Under /run/f, never /tmp: a root daemon writing a

@@ -520,7 +520,9 @@ auto IsBundleVersionName(std::string_view version) -> bool {
   return true;
 }
 
-auto LoadCompiledBundle(Engine& e, std::string_view version)
+namespace {
+
+auto LoadCompiledBundleImpl(Engine& e, std::string_view version)
     -> std::expected<ReloadResult, Error<ReloadError>> {
   if (e.watcher.compiled_dir.empty()) {
     return MakeError(ReloadError::kIoError,
@@ -545,6 +547,31 @@ auto LoadCompiledBundle(Engine& e, std::string_view version)
   }
   spdlog::info("reload: loading the compiled bundle {}", dir.string());
   return InstallBundle(e, std::string(version));
+}
+
+using Clock = std::chrono::steady_clock;
+
+auto MsSince(Clock::time_point t0) -> double {
+  return std::chrono::duration<double, std::milli>(Clock::now() - t0)
+      .count();
+}
+
+auto WallSeconds() -> int64_t {
+  return std::chrono::duration_cast<std::chrono::seconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+}  // namespace
+
+auto LoadCompiledBundle(Engine& e, std::string_view version)
+    -> std::expected<ReloadResult, Error<ReloadError>> {
+  const auto t0 = Clock::now();
+  auto r = LoadCompiledBundleImpl(e, version);
+  ReloadOutcome out{.kind = ReloadKind::kLoad, .load_ms = MsSince(t0)};
+  if (!r) out.error = r.error().message;
+  RecordReload(e.reloads, out, WallSeconds());
+  return r;
 }
 
 auto ReloadFromSource(Engine& e)
@@ -574,15 +601,26 @@ auto ReloadFromSource(Engine& e)
   // v0.4: `fwl compile --bundle` signals success via exit status
   // and the bundle's manifest.json (validated in ApplyBundle) —
   // there is no JSON envelope on stdout anymore.
+  ReloadOutcome out{.kind = ReloadKind::kCompile};
+  const auto t0 = Clock::now();
   auto compiled = RunCompiler(
       e.watcher.fwl_path,
       e.watcher.source_path,
       bundle_dir.string());
+  out.compile_ms = MsSince(t0);
   if (!compiled) {
+    out.compile_failed = true;
+    out.error = compiled.error().message;
+    RecordReload(e.reloads, out, WallSeconds());
     return std::unexpected(compiled.error());
   }
 
-  return InstallBundle(e, version);
+  const auto t1 = Clock::now();
+  auto installed = InstallBundle(e, version);
+  out.load_ms = MsSince(t1);
+  if (!installed) out.error = installed.error().message;
+  RecordReload(e.reloads, out, WallSeconds());
+  return installed;
 }
 
 }  // namespace f
