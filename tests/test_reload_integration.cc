@@ -5,20 +5,29 @@
 /// validates the bundle artifacts and `current` symlink. Skips
 /// if `fwl` is not on PATH.
 ///
-/// The actual XDP attach + program swap is not exercised here
-/// (needs CAP_BPF + a real interface). That path is validated
-/// manually via /tmp/test_fwl_xdp during development; full
-/// end-to-end verification with privileges is a future addition.
+/// With privileges, several tests really attach XDP to `lo`, some
+/// with `default drop`. Each test therefore runs in a network
+/// namespace of its own and goes back to the original one in
+/// TearDown: a leftover program on the host's loopback dropped every
+/// local TCP connection on a developer box (2026-12-01). A process
+/// that could attach but cannot make the namespace skips instead.
 
+#include <fcntl.h>
+#include <net/if.h>
+#include <sched.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <string>
 #include <thread>
 
 #include <nlohmann/json.hpp>
@@ -32,6 +41,35 @@ namespace {
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
+
+/// True if this process may attach programs to an interface, i.e. it
+/// holds CAP_NET_ADMIN (bit 12 of CapEff).
+auto MayAttach() -> bool {
+  std::ifstream status("/proc/self/status");
+  std::string line;
+  while (std::getline(status, line)) {
+    if (line.starts_with("CapEff:")) {
+      auto eff = std::stoull(line.substr(7), nullptr, 16);
+      return (eff >> 12) & 1;
+    }
+  }
+  return false;
+}
+
+/// Brings `lo` up in the calling thread's network namespace.
+auto LoopbackUp() -> bool {
+  int s = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (s < 0) return false;
+  ifreq ifr{};
+  std::snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "lo");
+  bool ok = ::ioctl(s, SIOCGIFFLAGS, &ifr) == 0;
+  if (ok) {
+    ifr.ifr_flags |= IFF_UP;
+    ok = ::ioctl(s, SIOCSIFFLAGS, &ifr) == 0;
+  }
+  ::close(s);
+  return ok;
+}
 
 /// Skip test if fwl isn't on PATH.
 auto FwlAvailable() -> bool {
@@ -50,6 +88,18 @@ class ReloadIntegrationTest : public ::testing::Test {
   void SetUp() override {
     if (!FwlAvailable()) {
       GTEST_SKIP() << "fwl not on PATH";
+    }
+    // A namespace of our own before anything can attach, so `lo` here
+    // is never the host's. Threads the engine starts later inherit it.
+    host_netns_ = ::open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC);
+    if (host_netns_ < 0 || ::unshare(CLONE_NEWNET) != 0 ||
+        !LoopbackUp()) {
+      if (MayAttach()) {
+        GTEST_SKIP() << "could attach to the host's lo but cannot make "
+                        "a network namespace of its own";
+      }
+    } else {
+      isolated_ = true;
     }
     // Per PROCESS and per test, not one fixed name. `ctest` runs each
     // discovered test as its own process, so a shared directory means
@@ -83,12 +133,22 @@ class ReloadIntegrationTest : public ::testing::Test {
     if (!workdir_.empty()) {
       fs::remove_all(workdir_);
     }
+    // Back to the original namespace; the private one, and whatever
+    // was attached in it, goes away with its last reference.
+    if (isolated_) {
+      EXPECT_EQ(::setns(host_netns_, CLONE_NEWNET), 0);
+    }
+    if (host_netns_ >= 0) {
+      ::close(host_netns_);
+    }
   }
 
   fs::path workdir_;
   fs::path source_;
   fs::path compiled_;
   std::unique_ptr<Engine> engine_;
+  int host_netns_ = -1;
+  bool isolated_ = false;
 };
 
 // Helper: locate the most recent bundle dir (regardless of
