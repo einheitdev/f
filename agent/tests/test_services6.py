@@ -147,15 +147,24 @@ def test_an_ipv6_nodeport_keeps_its_traffic_policy(policy):
   tables, _ = svcs.plan_tables(cluster(svc=_nodeport(policy)),
                                svcs.Numbers(), "n1", nodeports=True,
                                ipv6=True)
-  n = next(int(f.split("=")[1]) for f in tables["services6"]
-           if f.startswith("[fc00::2]:30080/tcp"))
+
+  def outside(table, origins, key, everyone):
+    # The number a source outside the cluster is given: the frontend's
+    # own (Cluster), or the one its origins name for "everyone" (Local).
+    n = next(int(f.split("=")[1].split("+")[0]) for f in tables[table]
+             if f.startswith(key))
+    if policy == "Cluster":
+      return n
+    return next(int(o.split("=")[1]) for o in tables[origins]
+                if o.startswith(f"{n}/{everyone}="))
+  n = outside("services6", "svc_origins6", "[fc00::2]:30080/tcp", "::/0")
   want6 = ({f"{n}/[fd00:10:244:1::14]:8080"} if policy == "Local"
            else {f"{n}/[fd00:10:244:1::14]:8080",
                  f"{n}/[fd00:10:244:2::15]:8080"})
   assert {b for b in tables["svc_backends6"]
           if b.startswith(f"{n}/")} == want6
-  n4 = next(int(f.split("=")[1]) for f in tables["services"]
-            if f.startswith("172.18.0.2:30080/tcp"))
+  n4 = outside("services", "svc_origins", "172.18.0.2:30080/tcp",
+               "0.0.0.0/0")
   want4 = ({f"{n4}/10.244.1.20:8080"} if policy == "Local"
            else {f"{n4}/10.244.1.20:8080", f"{n4}/10.244.2.21:8080"})
   assert {b for b in tables["svc_backends"]

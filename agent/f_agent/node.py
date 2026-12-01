@@ -123,6 +123,18 @@ def default_run(argv):
   return subprocess.run(argv, check=True, capture_output=True,
                         text=True).stdout
 
+def describe_error(exc):
+  """A failed command's error as one line: its stderr when it has one
+  (`ip` says why on stderr; the exception only gives the exit status)."""
+  stderr = getattr(exc, "stderr", None)
+  if isinstance(stderr, bytes):
+    stderr = stderr.decode(errors="replace")
+  argv = getattr(exc, "cmd", None)
+  if stderr and stderr.strip():
+    what = " ".join(map(str, argv)) if argv else "command"
+    return f"{what}: {stderr.strip().splitlines()[-1]}"
+  return str(exc)
+
 def current_routes(run=default_run, family=4):
   """The agent's routes now: {dst: route}, as `desired_routes` says."""
   out = {}

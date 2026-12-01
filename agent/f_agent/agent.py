@@ -43,12 +43,17 @@ from f_agent import kube
 from f_agent import metrics
 from f_agent import model
 from f_agent import node
+from f_agent import proxyhealth
 from f_agent import reconcile
 from f_agent import services as svcs
+from f_agent import taint
 from f_agent import translate
 from f_agent import uninstall
 
 LOG = logging.getLogger("f-agent")
+
+# The pods' MTU when nothing says otherwise and the uplink is not known.
+DEFAULT_MTU = 1500
 
 # (informer kind, API path, model class, Cluster attribute)
 RESOURCES = (
@@ -107,7 +112,7 @@ class Agent:
 
   def __init__(self, args, fd, store, reconciler, allocator,
                numbers=None, ipv6_forwarding=node.ensure_ipv6_forwarding,
-               health=None):
+               health=None, taints=None):
     self.args = args
     self.fd = fd
     self.store = store
@@ -121,6 +126,10 @@ class Agent:
     self.conf_written = False
     self.removing = False
     self.tunnel_mtu = None
+    # Natively routed, the pods' MTU is the uplink's: found once.
+    self.native_mtu = None
+    # The last error routing each family's podCIDRs, said once.
+    self.route_errors = {}
     # What has been said about IPv6, so it is said once per change.
     self.ipv6_said = None
     # Raises the node's IPv6 forwarding (injected: tests run on a box
@@ -133,6 +142,12 @@ class Agent:
     # Drop events (drops.py): told the cluster after each pass, so it
     # can name the pods on both ends. None while they are off.
     self.drops = None
+    # The node's not-ready taint, removed once the CNI configuration is
+    # f's (taint.py); None: never touched.
+    self.taints = taints
+    # kube-proxy's /healthz, answered in its place (proxyhealth.py);
+    # None while off.
+    self.proxy_health = None
 
   def once(self, cluster):
     """One reconciliation pass over `cluster`."""
@@ -144,6 +159,8 @@ class Agent:
               if r.get("namespace") and r.get("address6")}
     t0 = time.monotonic()
     me = cluster.nodes.get(self.args.node_name)
+    if self.proxy_health is not None and me is not None:
+      self.proxy_health.node_taints(me.taints)
     if self._tunnel and me is not None:
       self.ensure_tunnel(me)
     refresh = getattr(self.allocator, "refresh", None)
@@ -200,13 +217,15 @@ class Agent:
       try:
         node.sync_routes(cluster.nodes, self.args.node_name,
                          tunnel=self.tunnel_route(me))
+        self.route_failed(4, None)
       except Exception as exc:  # noqa: BLE001 - logged, retried next pass
-        LOG.warning("routes: %s", exc)
+        self.route_failed(4, exc)
       if translate.dual_stack(cluster, self.rec.config):
         try:
           node.sync_routes(cluster.nodes, self.args.node_name, family=6)
+          self.route_failed(6, None)
         except Exception as exc:  # noqa: BLE001 - logged, retried next pass
-          LOG.warning("routes (IPv6): %s", exc)
+          self.route_failed(6, exc)
     me = cluster.nodes.get(self.args.node_name)
     # Sticky: once the pre-stop hook has decided f is being removed and
     # taken the configuration away, this loop must not put it back in
@@ -221,13 +240,16 @@ class Agent:
       # `fd` holds now has the IPv6 tables and checks.
       cidr6 = (me.pod_cidr6
                if translate.dual_stack(cluster, self.rec.config) else None)
-      doc = node.conflist(me.pod_cidr, mtu=self.pod_mtu(),
+      doc = node.conflist(me.pod_cidr, mtu=self.pod_mtu(me),
                           zone=self.args.zone, socket=self.args.fd_socket,
                           pod_cidr6=cidr6)
       if node.write_conflist(self.args.cni_conf_dir, doc):
         LOG.info("cni: wrote %s for podCIDR %s", os.path.join(
           self.args.cni_conf_dir, node.CONFLIST),
           f"{me.pod_cidr} and {cidr6}" if cidr6 else me.pod_cidr)
+      # The node's network is f's from here: pods may come.
+      if self.taints is not None:
+        self.taints.update(me.taints)
 
   def check_ipv6(self, cluster, me):
     """Say what IPv6 the pods get, once per change; on a dual-stack
@@ -277,19 +299,57 @@ class Agent:
                "is (masquerade6 follows masquerade unless set)",
                me.pod_cidr6 if me is not None else "unknown")
 
+  def route_failed(self, family, exc):
+    """Log a failure to route the other nodes' podCIDRs once per
+    distinct error, not every pass (retried every pass all the same),
+    and when it clears."""
+    said = self.route_errors.get(family)
+    text = None if exc is None else node.describe_error(exc)
+    if text == said:
+      return
+    self.route_errors[family] = text
+    which = "routes" if family == 4 else "routes (IPv6)"
+    if text is None:
+      LOG.info("%s: in place again", which)
+      return
+    LOG.warning("%s: %s", which, text)
+    if "invalid gateway" in text or "unreachable" in text.lower():
+      LOG.warning("%s: the other nodes' addresses are not on this node's "
+                  "link (a /32 uplink, as on Google Cloud), so they cannot "
+                  "be next hops. Where the network routes the pod CIDRs "
+                  "to their nodes (GKE VPC-native), set routes: \"0\" in "
+                  "f-cni-config; elsewhere use routing: tunnel "
+                  "(docs/kubernetes.md)", which)
+
   @property
   def _tunnel(self):
     """Whether this node's pods reach the others through the tunnel."""
     return bool(getattr(self.rec.config, "tunnel", False))
 
-  def pod_mtu(self):
+  def pod_mtu(self, me=None):
     """The pods' MTU: `--mtu` when given; with a tunnel, the device's
-    (the uplink's less VXLAN's 50 bytes); else 1500."""
+    (the uplink's less VXLAN's 50 bytes); natively, the uplink's (the
+    interface holding `me`'s InternalIP: 1460 on Google Cloud, 1500 on
+    most networks); 1500 when no interface holds it."""
     if self.args.mtu:
       return self.args.mtu
-    if self._tunnel and self.tunnel_mtu:
-      return self.tunnel_mtu
-    return 1500
+    if self._tunnel:
+      return self.tunnel_mtu or DEFAULT_MTU
+    if self.native_mtu is None and me is not None:
+      self.native_mtu = self.uplink_mtu(me)
+    return self.native_mtu or DEFAULT_MTU
+
+  def uplink_mtu(self, me):
+    """The MTU of the interface holding `me`'s InternalIP, or None."""
+    try:
+      ifname, _addr = node.uplink_and_address_of(me.internal_ips)
+    except Exception as exc:  # noqa: BLE001 - 1500 stands, retried
+      LOG.warning("mtu: cannot find the uplink: %s", exc)
+      return None
+    mtu = node.link_mtu(ifname) if ifname else None
+    if mtu:
+      LOG.info("mtu: pods get %d, the MTU of %s (the uplink)", mtu, ifname)
+    return mtu
 
   def tunnel_route(self, me):
     """The route into the tunnel, {"dev", "src"}, or None (native)."""
@@ -365,6 +425,8 @@ class Agent:
       try:
         self.once(self.store.snapshot())
         self.stats.sync_ok()
+        if self.proxy_health is not None:
+          self.proxy_health.ok()
         last_sig = sig
         next_resync = now + self.args.resync
       except fdctl.FdUnreachable as exc:
@@ -401,8 +463,8 @@ def build_parser():
   p.add_argument("--fwl", default="/usr/bin/fwl")
   p.add_argument("--zone", default="pods")
   p.add_argument("--mtu", type=int, default=int(env("F_MTU", "0") or 0),
-                 help="the pods' MTU (default: 1500, or with a tunnel "
-                      "the uplink's less 50)")
+                 help="the pods' MTU (default: the uplink's, or with a "
+                      "tunnel the uplink's less 50)")
   p.add_argument("--routing", choices=translate.ROUTING_MODES,
                  default=env("F_ROUTING", "") or "native",
                  help="how pods reach other nodes' pods: native (one L2, "
@@ -454,7 +516,10 @@ def build_parser():
                       "the nodes' podCIDRs and addresses, never "
                       "masqueraded (the service CIDR, a routed network)")
   p.add_argument("--no-routes", dest="routes", action="store_false",
-                 help="do not route other nodes' podCIDRs")
+                 default=env("F_ROUTES", "1") != "0",
+                 help="do not route other nodes' podCIDRs: the network "
+                      "between the nodes routes them (GKE VPC-native's "
+                      "alias IP ranges; docs/gke.md)")
   p.add_argument("--no-ipv6", dest="ipv6", action="store_false",
                  default=env("F_IPV6", "1") != "0",
                  help="give pods IPv4 only, even on a dual-stack cluster "
@@ -484,6 +549,17 @@ def build_parser():
                  default=env("F_DROP_EVENTS", ""),
                  help="record the policy's drops for `f-agent drops`: on "
                  "(100 a second), off (the default), or a rate a second")
+  p.add_argument("--ready-taint",
+                 default=env("F_READY_TAINT", taint.DEFAULT_KEY),
+                 help="remove the taint of this key from the node once its "
+                 "network is f's (a node pool's nodes carry it so that "
+                 "pods wait for f; docs/gke.md); \"\" never touches the "
+                 "node's taints")
+  p.add_argument("--proxy-healthz-port", type=int,
+                 default=int(env("F_PROXY_HEALTHZ", "") or 0),
+                 help="answer kube-proxy's /healthz on this port (10256) "
+                 "in a cluster without kube-proxy, for a cloud load "
+                 "balancer that asks it (GKE; docs/gke.md); 0: off")
   p.add_argument("--tick", type=float, default=0.2)
   p.add_argument("--debounce", type=float, default=0.05)
   p.add_argument("--resync", type=float, default=5.0,
@@ -639,13 +715,22 @@ def main(argv=None):
       ids.ConfigMapStore(client, namespace), local=allocator)
   informers = [kube.Informer(client, path, kind, store.apply)
                for kind, path, _f, _a in RESOURCES]
-  agent = Agent(args, fd, store, rec, allocator, numbers)
+  agent = Agent(args, fd, store, rec, allocator, numbers,
+                taints=(taint.Remover(client, args.node_name,
+                                      args.ready_taint)
+                        if args.ready_taint else None))
   rec.stats.info = {"node": config.node_name, "routing": config.routing,
                     "identities": args.identities}
   if config.drop_events:
     agent.drops = drop_events.DropWatcher(fd)
     agent.drops.start()
   exporter = start_metrics(args, fd, rec.stats, drops=agent.drops)
+  proxy_endpoint = None
+  if args.proxy_healthz_port:
+    agent.proxy_health = proxyhealth.State(config.node_name)
+    proxy_endpoint = proxyhealth.Endpoint(args.proxy_healthz_port,
+                                          agent.proxy_health)
+    proxy_endpoint.start()
 
   def stop(_sig, _frame):
     LOG.info("stopping")
@@ -669,6 +754,8 @@ def main(argv=None):
     agent.run()
   finally:
     agent.health.close()
+    if proxy_endpoint is not None:
+      proxy_endpoint.close()
     if exporter is not None:
       exporter.close()
     if agent.drops is not None:

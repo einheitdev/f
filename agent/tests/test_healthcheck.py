@@ -176,6 +176,10 @@ def test_a_port_in_use_is_said_and_tried_again(checks, caplog):
   checks.update({port: hc.Check("web", "web", 1)}, healthy=True)
   assert checks.ports() == []
   assert "cannot listen on port" in caplog.text
+  # Said once while it stays held (kube-proxy bound it first), not at
+  # every pass.
+  checks.update({port: hc.Check("web", "web", 1)}, healthy=True)
+  assert caplog.text.count("cannot listen on port") == 1
   holder.close()
   checks.update({port: hc.Check("web", "web", 1)}, healthy=True)
   assert checks.ports() == [port]
