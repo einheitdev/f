@@ -45,8 +45,12 @@ def test_skip_reason():
   assert kc.skip_reason(SVC) is None
   assert kc.skip_reason(ETP) is None
   assert kc.skip_reason(SCTP).startswith("SCTP")
-  assert kc.skip_reason(EXTIP).startswith("externalIPs")
-  assert kc.skip_reason(LB).startswith("LoadBalancer")
+  # LoadBalancer Services and externalIPs are f's: their specs run.
+  assert kc.skip_reason(EXTIP) is None
+  assert kc.skip_reason(LB) is None
+  assert kc.skip_reason(
+    "[sig-network] LoadBalancers [Feature:LoadBalancer] should work "
+    "[Slow]").startswith("[Feature:")
   assert kc.skip_reason(DISRUPT).startswith("[Disruptive]")
   assert kc.skip_reason("[sig-network] Services x [Feature:Foo]")
   assert kc.skip_reason("[sig-network] Services x [Serial]")
@@ -200,7 +204,7 @@ def test_dual_stack_selection():
   assert kc.skip_reason(SVC6, skips) is None
   assert kc.skip_reason(SVC6) is not None
   assert kc.skip_reason(DUAL_SCTP, skips).startswith("SCTP")
-  assert kc.skip_reason(DUAL_LB, skips).startswith("LoadBalancer")
+  assert kc.skip_reason(DUAL_LB, skips) is None
   assert kc.skip_reason(NETPOL, skips) is None
   assert kc.skip_reason("[sig-network] Services x [Feature:Foo]", skips)
   assert kc.skip_reason("[sig-network] Services x [Feature:IPMasq]", skips)

@@ -73,20 +73,18 @@ SUITES_DUAL = {
 # What is not run, and why. Each entry is (regex over the spec's full
 # text, reason). The first match names the reason in the report.
 SKIPS = (
-  # f is IPv4 only: pods, Services, masquerade and the tunnel
-  # (docs/IPV6_STANCE.md, release notes "Known limits").
+  # A single-stack cluster has no IPv6 to test; `--dual-stack` runs
+  # these (SKIPS_DUAL drops this entry).
   (r"IPv6|[Dd]ual[- ]?[Ss]tack|\[Feature:IPv6DualStack\]",
-   "IPv6 / dual stack: f is IPv4 only"),
+   "IPv6 / dual stack: a single-stack cluster has no IPv6"),
   # fwl has no SCTP match; SCTP policy ports allow nothing and SCTP
   # Services are not translated (docs/kubernetes.md "What is not
   # enforced").
   (r"SCTP", "SCTP: not supported"),
-  # No LoadBalancer Services: no cloud provider in kind, and f does not
-  # implement them (release notes "Known limits"). ESIPP specs are all
-  # LoadBalancer ones.
-  (r"LoadBalancer|ESIPP", "LoadBalancer: not implemented"),
-  # No externalIPs (release notes "Known limits").
-  (r"[Ee]xternal ?IPs?\b|externalIP", "externalIPs: not implemented"),
+  # LoadBalancer Services and externalIPs are f's (docs/kubernetes.md
+  # § Services) and run. The specs that need a cloud's load balancer
+  # are `[sig-network] LoadBalancers ... [Feature:LoadBalancer]`,
+  # outside both suites, and skipped below as an optional feature.
   # The suite's own categories that do not belong in a shared run.
   (r"\[Serial\]", "[Serial]: needs the whole cluster to itself"),
   (r"\[Disruptive\]", "[Disruptive]: restarts or breaks nodes"),
