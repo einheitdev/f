@@ -146,6 +146,9 @@ class Node:
   pod_cidr: str = ""
   internal_ips6: tuple = ()
   pod_cidr6: str = ""
+  # The keys of the node's taints: only the agent's own not-ready taint
+  # is read (taint.py), and nothing that compares nodes looks at them.
+  taints: tuple = dataclasses.field(default=(), compare=False)
 
   @classmethod
   def from_api(cls, obj):
@@ -169,8 +172,9 @@ class Node:
       if ":" in c:
         cidr6 = c
         break
+    taints = tuple(t.get("key", "") for t in spec.get("taints", []) or [])
     return cls(name=meta.get("name", ""), internal_ips=addrs, pod_cidr=cidr,
-               internal_ips6=addrs6, pod_cidr6=cidr6)
+               internal_ips6=addrs6, pod_cidr6=cidr6, taints=taints)
 
 @dataclasses.dataclass
 class Policy:

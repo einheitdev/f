@@ -90,13 +90,14 @@ class Client:
                                          context=self._ssl)
     return http.client.HTTPConnection(host, port, timeout=timeout)
 
-  def _request(self, method, path, params=None, body=None, timeout=None):
+  def _request(self, method, path, params=None, body=None, timeout=None,
+               content_type="application/json"):
     url = path + ("?" + urllib.parse.urlencode(params) if params else "")
     headers = self._headers()
     data = None
     if body is not None:
       data = json.dumps(body).encode()
-      headers["Content-Type"] = "application/json"
+      headers["Content-Type"] = content_type
     order = [self._good] + [i for i in range(len(self.addrs))
                             if i != self._good]
     failed = None
@@ -131,10 +132,12 @@ class Client:
     finally:
       conn.close()
 
-  def send(self, method, path, body):
-    """POST / PUT a JSON document; the answer. ApiError on non-2xx (409:
-    somebody else changed it first)."""
-    conn, resp = self._request(method, path, body=body)
+  def send(self, method, path, body, content_type="application/json"):
+    """POST / PUT / PATCH a JSON document (a PATCH names its kind in
+    `content_type`); the answer. ApiError on non-2xx (409: somebody else
+    changed it first)."""
+    conn, resp = self._request(method, path, body=body,
+                               content_type=content_type)
     try:
       raw = resp.read().decode()
       if resp.status // 100 != 2:

@@ -202,6 +202,44 @@ def test_the_pods_mtu_leaves_room_for_the_tunnel(monkeypatch, tmp_path):
     == 9000
 
 
+def test_native_pods_get_the_uplinks_mtu(monkeypatch):
+  # Google Cloud's networks carry 1460 bytes: a pod at 1500 would send
+  # segments the network between the nodes drops.
+  args = agent.build_parser().parse_args(["--node-name", "n1"])
+
+  class Native:
+    config = translate.Config(node_name="n1")
+    tunnel_dev = None
+  me = _cluster(1).nodes["n1"]
+  asked = []
+
+  def uplink(addresses):
+    asked.append(addresses)
+    return "eth0", addresses[0]
+  monkeypatch.setattr(node, "uplink_and_address_of", uplink)
+  monkeypatch.setattr(node, "link_mtu",
+                      lambda i: 1460 if i == "eth0" else None)
+  a = agent.Agent(args, None, agent.Store(), Native(), None)
+  assert a.pod_mtu(me) == 1460
+  # Found once, not per pass.
+  assert a.pod_mtu(me) == 1460 and len(asked) == 1
+  # --mtu wins.
+  args = agent.build_parser().parse_args(["--node-name", "n1", "--mtu",
+                                          "1400"])
+  assert agent.Agent(args, None, agent.Store(), Native(),
+                     None).pod_mtu(me) == 1400
+  # No interface holds the address yet: 1500, and asked again later.
+  monkeypatch.setattr(node, "uplink_and_address_of",
+                      lambda _a: (None, None))
+  args = agent.build_parser().parse_args(["--node-name", "n1"])
+  a = agent.Agent(args, None, agent.Store(), Native(), None)
+  assert a.pod_mtu(me) == 1500
+  monkeypatch.setattr(node, "uplink_and_address_of",
+                      lambda _a: ("ens4", "10.0.0.2"))
+  monkeypatch.setattr(node, "link_mtu", lambda _i: 1460)
+  assert a.pod_mtu(me) == 1460
+
+
 def test_the_flags(monkeypatch):
   args = agent.build_parser().parse_args(["--node-name", "n1"])
   assert args.routing == "native" and args.identities == "cluster"

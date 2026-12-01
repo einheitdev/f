@@ -54,9 +54,11 @@
 # service CIDR, a routed network), comma-separated.
 #
 # Routing between nodes: `routing: native` (the default) routes each
-# node's podCIDR via that node's address, so the nodes must share an L2
-# (or the network must route the pod CIDRs). `routing: tunnel` sends pod
-# traffic between nodes through a VXLAN device (UDP 8472 between the
+# node's podCIDR via that node's address, so the nodes must share an L2;
+# where the network itself routes the pod CIDRs to their nodes (GKE's
+# VPC-native clusters, docs/gke.md), `routes: "0"` adds no route and
+# leaves it to the network. Pods' MTU is the uplink's. `routing: tunnel`
+# sends pod traffic between nodes through a VXLAN device (UDP 8472 between the
 # nodes' addresses, which is all they need of each other), carrying the
 # sender's identity, and gives pods an MTU 50 bytes below the uplink's.
 # Pod identities are numbered cluster-wide, in the ConfigMap
@@ -115,6 +117,12 @@ rules:
   - apiGroups: [apps]
     resources: [daemonsets]
     verbs: [get]
+  # The node's not-ready taint (f_agent/taint.py): a node pool that
+  # gives new nodes `f.einheit.dev/agent-not-ready` (docs/gke.md) has
+  # it removed by the agent once the node's network is f's.
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [patch]
 ---
 # The cluster's identity numbering (f_agent/identity.py): one ConfigMap,
 # written by compare-and-swap. `create` cannot be narrowed to a name.
@@ -182,7 +190,10 @@ data:
   #   masquerade6: "0"
   # How pods reach other nodes' pods: native (one L2) or tunnel (VXLAN):
   #   routing: tunnel
-  # The pods' MTU (default 1500, or with a tunnel the uplink's less 50):
+  # Natively, whether the agent routes each node's podCIDR via that node
+  # (on unless "0"; "0" where the network routes them, as GKE's does):
+  #   routes: "0"
+  # The pods' MTU (default the uplink's, or with a tunnel its less 50):
   #   mtu: "1450"
   # IPv6 for pods on a dual-stack cluster (on unless "0"):
   #   ipv6: "0"
@@ -442,6 +453,12 @@ spec:
                 configMapKeyRef:
                   name: f-cni-config
                   key: routing
+                  optional: true
+            - name: F_ROUTES
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: routes
                   optional: true
             - name: F_MTU
               valueFrom:
