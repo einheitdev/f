@@ -35,6 +35,7 @@ import sys
 import threading
 import time
 
+from f_agent import drops as drop_events
 from f_agent import fdctl
 from f_agent import healthcheck
 from f_agent import identity as ids
@@ -129,6 +130,9 @@ class Agent:
     # here (healthcheck.py); injected so tests bind no port.
     self.health = health if health is not None else (
       healthcheck.HealthChecks())
+    # Drop events (drops.py): told the cluster after each pass, so it
+    # can name the pods on both ends. None while they are off.
+    self.drops = None
 
   def once(self, cluster):
     """One reconciliation pass over `cluster`."""
@@ -175,6 +179,8 @@ class Agent:
     self.numbers.save()
     try:
       metrics.observe_plan(self.stats, cluster, plan, records)
+      if self.drops is not None:
+        self.drops.update(cluster, records)
     except Exception as exc:  # noqa: BLE001 - metrics never fail a pass
       LOG.debug("metrics: %s", exc)
     stats = self.rec.sync(plan, records, node.link_exists)
@@ -474,6 +480,10 @@ def build_parser():
   p.add_argument("--metrics-address", default=env("F_METRICS_ADDRESS", ""),
                  help="the address to serve metrics on (default: every "
                  "address of the node)")
+  p.add_argument("--drop-events", type=drop_events.parse_rate,
+                 default=env("F_DROP_EVENTS", ""),
+                 help="record the policy's drops for `f-agent drops`: on "
+                 "(100 a second), off (the default), or a rate a second")
   p.add_argument("--tick", type=float, default=0.2)
   p.add_argument("--debounce", type=float, default=0.05)
   p.add_argument("--resync", type=float, default=5.0,
@@ -525,14 +535,21 @@ def _sa_namespace():
   except OSError:
     return "kube-system"
 
-def start_metrics(args, fd, stats, make=metrics.Exporter):
+def _drops_off(_path):
+  return (200, '{"enabled": false, "events": [], "next": 0}\n',
+          "application/json")
+
+def start_metrics(args, fd, stats, make=metrics.Exporter, drops=None):
   """The metrics endpoint on `--metrics-port`, or None when it is 0 or
   the port cannot be had (logged: the agent's work does not depend on
-  it)."""
+  it). `drops`, a DropWatcher, adds its series and `/drops`."""
   if not args.metrics_port:
     LOG.info("metrics: off (--metrics-port 0)")
     return None
-  exporter = make(fd, stats)
+  exporter = make(fd, stats,
+                  extra=[drops.samples] if drops is not None else [],
+                  routes={"/drops": drops.route if drops is not None
+                          else _drops_off})
   try:
     exporter.start(args.metrics_port, args.metrics_address or None)
   except OSError as exc:
@@ -543,7 +560,10 @@ def start_metrics(args, fd, stats, make=metrics.Exporter):
   return exporter
 
 def main(argv=None):
-  """Entry point."""
+  """Entry point. `f-agent drops ...` is drops.cli."""
+  argv = sys.argv[1:] if argv is None else argv
+  if argv[:1] == ["drops"]:
+    return drop_events.cli(argv[1:])
   args = build_parser().parse_args(argv)
   logging.basicConfig(
     level=logging.DEBUG if args.verbose else logging.INFO,
@@ -560,6 +580,7 @@ def main(argv=None):
                  else args.masquerade6 == "1"),
     routing=args.routing,
     sockets=args.socket_lb, ipv6=args.ipv6,
+    drop_events=args.drop_events,
     cluster_cidrs=tuple(c.strip() for c in args.cluster_cidrs.split(",")
                         if c.strip()))
   if config.tunnel and args.identities != "cluster":
@@ -578,6 +599,9 @@ def main(argv=None):
            "on" if config.sockets else "off",
            "where the cluster has it" if config.ipv6 else "off",
            ", then ".join(f"{h}:{p}" for h, p in addrs if h))
+  if config.drop_events:
+    LOG.info("drop events: on, at most %d a second (f-agent drops)",
+             config.drop_events)
   if args.pre_stop:
     namespace = args.namespace or _sa_namespace()
     client = kube.Client.in_cluster(*addrs[0], fallbacks=addrs[1:])
@@ -618,7 +642,10 @@ def main(argv=None):
   agent = Agent(args, fd, store, rec, allocator, numbers)
   rec.stats.info = {"node": config.node_name, "routing": config.routing,
                     "identities": args.identities}
-  exporter = start_metrics(args, fd, rec.stats)
+  if config.drop_events:
+    agent.drops = drop_events.DropWatcher(fd)
+    agent.drops.start()
+  exporter = start_metrics(args, fd, rec.stats, drops=agent.drops)
 
   def stop(_sig, _frame):
     LOG.info("stopping")
@@ -644,6 +671,8 @@ def main(argv=None):
     agent.health.close()
     if exporter is not None:
       exporter.close()
+    if agent.drops is not None:
+      agent.drops.close()
   return 0
 
 if __name__ == "__main__":

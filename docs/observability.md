@@ -127,6 +127,15 @@ Every name starts with `f_`. A counter ends in `_total` and starts at zero when 
 | `f_agent_service_backends` | gauge | `family` | Service backends in `fd`'s tables |
 | `f_agent_scrape_errors_total` | counter | `what` | scrapes that could not read part of `fd`'s state (`status`, `endpoints`, `tables`, `counters`) |
 
+### Drop events
+
+Present with `drop-events` on (below).
+
+| metric | type | labels | meaning |
+|---|---|---|---|
+| `f_policy_drops_total` | counter | `namespace`, `policy`, `direction` | NetworkPolicy drops this agent read and attributed: `namespace` is the refused pod's -- the source for `direction="egress"` (its egress policy refused), the destination for `"ingress"`; `policy` the NetworkPolicies isolating it in that direction, sorted and comma-separated. Recorded drops only: at the rate's limit, more are dropped than recorded |
+| `f_drop_events_total` | counter | `result` (`recorded`, `suppressed`, `lost`) | the datapath's tally since the running policy was loaded: written to the ring, dropped past the rate without a record, and lost to a full ring. The three add up to every NetworkPolicy drop on the node; the tally restarts when a policy change is compiled |
+
 ### Alerts worth having
 
 ```
@@ -140,4 +149,38 @@ rate(f_service_packets_total{event="no_backend"}[5m]) > 0
 increase(f_nat_events_total{event="refused"}[5m]) > 0
 # A pod sends from an address it was not given.
 increase(f_endpoint_spoofed_total[5m]) > 0
+# A namespace's pods are being refused (drop events on).
+sum by (namespace) (rate(f_policy_drops_total[5m])) > 1
 ```
+
+## Seeing drops: why was this dropped
+
+A counter says that something was refused; a drop event says which packet, between which pods, and by what. Drop events are off by default and cost nothing then: the policy `fd` runs is byte for byte the one it runs without them.
+
+**Turning them on.** In the `f-cni-config` ConfigMap, `drop-events: "on"` (at most 100 records a second per node) or a number (that many a second), then `kubectl -n kube-system rollout restart ds/f`. The agent recompiles the policy once, with the pods' zone declared `drop_events` (`docs/FWL_V04_SPEC.md`, Drop events); every pod keeps its connections through it, as through any policy change.
+
+**Reading them.** On the node the pod runs on -- either end's, since each node records the drops its own pods' veths made:
+
+```
+$ kubectl -n kube-system get pods -l app.kubernetes.io/name=f -o wide   # which f pod is on which node
+$ kubectl -n kube-system exec f-7xk2p -c agent -- f-agent drops
+2026-12-01T10:04:31Z  ingress demo/other-6d4f9 -> demo/server-0:80/tcp  policy demo/allow-frontend  (pods tc_ingress rule 2)
+2026-12-01T10:04:32Z  egress  demo/other-6d4f9 -> 10.96.0.10:53/udp  policy demo/dns-only  (pods tc_ingress rule 1)
+$ kubectl -n kube-system exec f-7xk2p -c agent -- f-agent drops -f          # follow
+$ kubectl -n kube-system exec f-7xk2p -c agent -- f-agent drops --json --namespace demo
+```
+
+Each line is one dropped packet: the time; the direction of the check that refused it; the source and destination (a pod as `namespace/name`, a node as `node/<name>`, anything else as its address) with the destination port and protocol; the pod the refusing policy protects and the NetworkPolicies that isolate it in that direction; and the zone, program and rule of the compiled policy that dropped it.
+
+- **egress**: the source pod's egress policy does not allow the destination. The policies named select the source.
+- **ingress**: the destination pod's ingress policy does not allow the source. The policies named select the destination. It is checked at the sender's veth for a sender on the same node (`tc_ingress`, before the flow is admitted) and at the receiver's veth for everything else (`tc_egress`): traffic from another node, from the node itself, from outside.
+
+NetworkPolicy has no deny rule, so no one policy "dropped" the packet: the pod is isolated by every policy that selects it, and none of them allows the packet. To let it through, add the peer to one of the policies named (or a new one selecting the same pod). A connection to a Service is judged on the backend it was translated to, so the destination is the backend pod, never the ClusterIP.
+
+`--json` gives every field: both ends with their kind and address, the refused pod, the policies, the protocol and ports, and `zone`, `hook`, `rule_index`, `line` (the line of the compiled policy in `/var/lib/f/agent/policy/<version>.fw`) and the pod's veth.
+
+**What is recorded.** Every packet a NetworkPolicy check drops, up to the rate; past it, packets are still dropped and counted (`f_drop_events_total{result="suppressed"}`) but not recorded. Not recorded, because they are not policy drops and have tallies of their own: the source check's drops of forged sources (`f_endpoint_spoofed_total`), connections to a Service with no ready backend (`f_service_packets_total{event="no_backend"}`, answered with an ICMP unreachable), and masquerade refusals (`f_nat_events_total{event="refused"}`).
+
+**How it works.** The datapath writes one 72-byte record per recorded drop into a ring buffer (`fwl_drop_events`); `fd` drains it every turn of its control loop, names each record from the running bundle (the zone, the rule's text and line, the veth and its identity) and keeps the last 2048, which `fd`'s control socket hands out (opcode 29). The agent polls that every second, names both ends from its own view of the cluster (pod and node addresses, both families) and the policies from the NetworkPolicies it translates, keeps the last 2000 and serves them at `/drops` on the metrics port -- which is what `f-agent drops` reads. An address the agent cannot place (outside the cluster, or a pod already gone) is shown as the address.
+
+**Limits.** Records are per node: a drop is on the node whose veth made it. The rate is per node, not per pod, so one noisy pod can use the budget of a quiet one. `fd` and the agent keep events in memory only: a restart of either starts empty. A drop from a pod's veth whose policy is not a NetworkPolicy check (none today) is shown with direction `other`.

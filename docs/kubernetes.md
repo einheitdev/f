@@ -350,7 +350,7 @@ IV-A3's `redirect to pods` -- delivering pod -> pod in the datapath, past the no
 
 ## Operating
 
-**Metrics.** Every node's agent serves Prometheus metrics at `:9890/metrics` -- `fd`'s datapath counters (Services, NAT, conntrack, the source check, reloads) and its own (passes, compiles, table writes, the cluster it sees) -- and the pods carry the `prometheus.io` scrape annotations. [observability.md](observability.md) lists every metric and how to scrape them.
+**Metrics.** Every node's agent serves Prometheus metrics at `:9890/metrics` -- `fd`'s datapath counters (Services, NAT, conntrack, the source check, reloads) and its own (passes, compiles, table writes, the cluster it sees) -- and the pods carry the `prometheus.io` scrape annotations. With `drop-events: "on"`, `kubectl -n kube-system exec <f pod> -c agent -- f-agent drops` lists the recent NetworkPolicy drops on that node with the pods on both ends and the policies that refused them. [observability.md](observability.md) lists every metric, how to scrape them, and how to read drops.
 
 ```
 $ kubectl -n kube-system logs ds/f -c agent           # compiles, table writes, relabels
@@ -389,5 +389,5 @@ Against "replace Cilium in a basic cluster":
 - **IPv6, the rest**: the tunnel (above); an IPv6-only cluster (f-cni needs an IPv4 range on every node, and `services6` needs `services` in the language); SCTP.
 - **Per-endpoint source exceptions**: the source check is per zone (`source_check = off`), not per pod; a pod that routes for others needs its own zone.
 - **Scale**: rules are walked first-match per packet; the (selector, proto, port) lowering into a lookup map is designed (`docs/FWL_V04_SPEC.md`) and not built. tcx attach costs 50-70 ms per pod.
-- **Observability**: per-flow verdicts, Hubble-grade export, a per-pod spoof tally (`fwl_ep_guard` is per node).
+- **Observability** ([observability.md](observability.md) is what there is: metrics on every node, and NetworkPolicy drops with pods named): allowed-flow records, Hubble-grade export, exact per-namespace drop counts past the drop-event rate, a per-pod spoof tally (`fwl_ep_guard` is per node), drops in `einheit-f`.
 - **Conformance**: the upstream NetworkPolicy and Services e2e suites run with `tests/e2e/kind_conformance.py`; the last results and the skip list are in [conformance.md](conformance.md). NetworkPolicy passes 46 of 46 run, Services 47 of 47 (LoadBalancer, externalIP and affinity-timeout specs included); on a dual-stack cluster the same, and the dual-stack specs 21 of 22 (with IPv6 source NAT; 15 of 22 before it), the one failure a 2000-byte UDP request to an IPv6 ClusterIP with hostNetwork endpoints, likely the fragment limit.

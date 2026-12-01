@@ -141,6 +141,19 @@ CATALOGUE = {
   "f_agent_scrape_errors_total": (COUNTER, "Scrapes that could not read "
                                   "part of fd's state, by what (status, "
                                   "endpoints, tables, counters)."),
+  # -- drop events -----------------------------------------------------------
+  "f_policy_drops_total": (COUNTER, "NetworkPolicy drops this agent read "
+                           "from fd's drop events, by the namespace of the "
+                           "pod the refusing policy protects, the policies "
+                           "isolating it (comma-separated), and direction "
+                           "(egress: the source's policy; ingress: the "
+                           "destination's). Recorded drops only: see "
+                           "f_drop_events_total for the suppressed."),
+  "f_drop_events_total": (COUNTER, "The datapath's drop-event tally since "
+                          "the running policy was loaded, by result: "
+                          "recorded, suppressed (past the rate), lost (the "
+                          "ring was full). Present only with drop-events "
+                          "on."),
 }
 
 _NAME = re.compile(r"^[a-zA-Z_:][a-zA-Z0-9_:]*$")

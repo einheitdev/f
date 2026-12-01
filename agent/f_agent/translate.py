@@ -164,6 +164,11 @@ class Config:
   # has an IPv6 podCIDR). The tunnel carries no IPv6, so `routing:
   # tunnel` never has it, whatever this says.
   ipv6: bool = True
+  # Drop events (docs/observability.md): the pods' zone records each
+  # packet its policy drops, at most this many a second across the
+  # node, for `f-agent drops` and f_policy_drops_total. 0, the default,
+  # records nothing and leaves the policy text as it was.
+  drop_events: int = 0
 
   @property
   def tunnel(self):
@@ -593,6 +598,10 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
   # IPv6 Services beside IPv4's, on a dual-stack cluster.
   svc_attrs = "services = services services6 = services6" if dual else (
     "services = services")
+  # Drop events, on the pods' zone only: its rules are the ones a
+  # NetworkPolicy drops by.
+  pod_attrs = svc_attrs + (f" drop_events = {config.drop_events}"
+                           if config.drop_events else "")
   if config.masquerade:
     out.append(_table("cluster", "cidr4", CLUSTER_MAX, config.table_dir))
   if dual and config.masq6:
@@ -619,11 +628,11 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
       "# the same frontends translated as they connect, by fd's cgroup",
       "# programs; the packets then carry the backend and the node's",
       "# address, and are judged as the node's.",
-      f"endpoints {config.zone} {{ {svc_attrs} sockets = host }}",
+      f"endpoints {config.zone} {{ {pod_attrs} sockets = host }}",
       "",
     ]
   else:
-    out += [f"endpoints {config.zone} {{ {svc_attrs} }}", ""]
+    out += [f"endpoints {config.zone} {{ {pod_attrs} }}", ""]
   if config.tunnel:
     out += [
       "# The node's VXLAN device. What the stack routes into it leaves",

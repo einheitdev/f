@@ -27,6 +27,7 @@ OPS = {
   "endpoint_detach": 26,
   "endpoint_list": 27,
   "load_bundle": 28,
+  "drops": 29,
 }
 
 _MORE = 0x01

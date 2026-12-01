@@ -1,0 +1,283 @@
+"""Drop events, the agent's half: the policy attribute, naming both ends
+and the refusing policies, the watcher, `/drops` and `f-agent drops`."""
+
+import http.client
+import io
+import json
+
+import pytest
+
+from f_agent import agent
+from f_agent import drops
+from f_agent import fdctl
+from f_agent import identity as ids
+from f_agent import metrics
+from f_agent import model
+from f_agent import translate
+
+def cluster():
+  """web/fe (isolated for ingress by allow-be, for egress by lock-fe),
+  web/be, and db/pg, on two nodes; web/fe has an IPv6 address too."""
+  c = model.Cluster()
+  c.nodes["n1"] = model.Node("n1", ("172.18.0.2",), "10.244.1.0/24")
+  c.nodes["n2"] = model.Node("n2", ("172.18.0.3",), "10.244.2.0/24")
+  for ns in ("web", "db"):
+    c.namespaces[ns] = model.Namespace(
+      ns, {"kubernetes.io/metadata.name": ns})
+  c.pods["web/fe"] = model.Pod("web", "fe", labels={"app": "fe"},
+                               ip="10.244.1.10", ip6="fd00:10:244:1::a",
+                               node="n1", phase="Running")
+  c.pods["web/be"] = model.Pod("web", "be", labels={"app": "be"},
+                               ip="10.244.2.10", node="n2", phase="Running")
+  c.pods["db/pg"] = model.Pod("db", "pg", labels={"app": "pg"},
+                              ip="10.244.2.11", node="n2", phase="Running")
+  c.policies["web/allow-be"] = model.Policy("web", "allow-be", {
+    "podSelector": {"matchLabels": {"app": "fe"}},
+    "ingress": [{"from": [{"podSelector": {"matchLabels": {"app": "be"}}}]}]})
+  c.policies["web/lock-fe"] = model.Policy("web", "lock-fe", {
+    "podSelector": {"matchLabels": {"app": "fe"}},
+    "policyTypes": ["Egress"], "egress": []})
+  c.policies["web/all"] = model.Policy("web", "all", {
+    "podSelector": {}, "policyTypes": ["Ingress"], "ingress": []})
+  return c
+
+RECORDS = {"fabc": {"hostInterface": "fabc", "address": "10.244.1.10",
+                    "namespace": "web", "pod": "fe"}}
+
+EGRESS_RULE = "drop if pkt.endpoint in iso_eg and not ((...))"
+INGRESS_AT_SENDER = "drop if ident(pkt.dst_ip, ipcache) in iso_in and not (...)"
+INGRESS_RULE = "drop if pkt.endpoint in iso_in and not ((...))"
+
+def event(rule, src, dst, **kw):
+  ev = {"seq": 1, "time_ns": 1764583200 * 10**9, "zone": "pods",
+        "hook": "tc_ingress", "rule_index": 1, "rule": rule, "line": 40,
+        "ifindex": 7, "endpoint": "fabc", "ident": 300, "family": 4,
+        "proto": "tcp", "src": src, "dst": dst, "src_port": 40000,
+        "dst_port": 5432}
+  ev.update(kw)
+  return ev
+
+# -- the policy --------------------------------------------------------------
+
+@pytest.mark.parametrize("text,want", [
+  ("", 0), ("off", 0), ("0", 0), ("on", 100), ("1", 100), ("250", 250)])
+def test_the_setting(text, want):
+  assert drops.parse_rate(text) == want
+
+def test_a_rate_out_of_range_is_refused():
+  with pytest.raises(ValueError):
+    drops.parse_rate("2000000")
+
+def test_the_pods_zone_records_and_nothing_else_changes():
+  c = cluster()
+  plain = translate.translate(c, ids.Allocator(),
+                              translate.Config(node_name="n1",
+                                               nodeports=True))
+  on = translate.translate(c, ids.Allocator(),
+                           translate.Config(node_name="n1", nodeports=True,
+                                            drop_events=20))
+  assert "drop_events" not in plain.text
+  line = [ln for ln in on.text.splitlines()
+          if ln.startswith("endpoints pods")]
+  assert line == ["endpoints pods { services = services drop_events = 20 "
+                  "sockets = host }"]
+  # The uplink records nothing: its blocks drop nothing a policy says.
+  assert on.text.count("drop_events") == 1
+  assert on.text.replace(" drop_events = 20", "") == plain.text
+  assert on.tables == plain.tables
+
+# -- naming ------------------------------------------------------------------
+
+def test_an_egress_drop_names_the_source_and_its_policy():
+  d = drops.Directory(cluster(), RECORDS)
+  ev = drops.explain(event(EGRESS_RULE, "10.244.1.10", "10.244.2.11"), d)
+  assert ev["direction"] == "egress"
+  assert ev["src"] == {"kind": "pod", "namespace": "web", "name": "fe",
+                       "address": "10.244.1.10"}
+  assert ev["dst"]["name"] == "pg" and ev["dst"]["namespace"] == "db"
+  assert (ev["namespace"], ev["pod"]) == ("web", "fe")
+  assert ev["policies"] == ["lock-fe"]
+
+def test_an_ingress_drop_at_the_sender_names_the_destinations_policies():
+  d = drops.Directory(cluster(), RECORDS)
+  ev = drops.explain(event(INGRESS_AT_SENDER, "10.244.2.11",
+                           "10.244.1.10"), d)
+  assert ev["direction"] == "ingress"
+  assert (ev["namespace"], ev["pod"]) == ("web", "fe")
+  assert ev["policies"] == ["all", "allow-be"]
+
+def test_an_ingress_drop_from_outside_and_from_a_node():
+  d = drops.Directory(cluster(), RECORDS)
+  ev = drops.explain(event(INGRESS_RULE, "192.0.2.7", "10.244.2.10",
+                           hook="tc_egress"), d)
+  assert ev["src"]["kind"] == "external"
+  assert (ev["namespace"], ev["pod"], ev["policies"]) == (
+    "web", "be", ["all"])
+  ev = drops.explain(event(INGRESS_RULE, "172.18.0.3", "10.244.2.10"), d)
+  assert ev["src"] == {"kind": "node", "namespace": "", "name": "n2",
+                       "address": "172.18.0.3"}
+
+def test_an_ipv6_address_is_the_pods_too():
+  d = drops.Directory(cluster(), RECORDS)
+  ev = drops.explain(event(EGRESS_RULE, "fd00:10:244:1:0::a",
+                           "fd00:10:244:2::b", family=6), d)
+  assert (ev["src"]["namespace"], ev["src"]["name"]) == ("web", "fe")
+  assert ev["dst"]["kind"] == "external"
+
+def test_an_address_no_pod_has_falls_back_to_the_endpoints_pod():
+  d = drops.Directory(cluster(), RECORDS)
+  ev = drops.explain(event(INGRESS_RULE, "fe80::1", "ff02::2",
+                           hook="tc_egress", family=6), d)
+  assert (ev["namespace"], ev["pod"]) == ("web", "fe")
+  assert ev["policies"] == ["all", "allow-be"]
+
+def test_a_rule_of_no_check_falls_back_to_the_endpoints_pod():
+  d = drops.Directory(cluster(), RECORDS)
+  ev = drops.explain(event("default drop", "10.244.1.10", "1.1.1.1"), d)
+  assert ev["direction"] == "other"
+  assert (ev["namespace"], ev["pod"], ev["policies"]) == ("web", "fe", [])
+
+def test_a_line_names_both_ends_and_the_policy():
+  d = drops.Directory(cluster(), RECORDS)
+  line = drops.format_event(drops.explain(
+    event(EGRESS_RULE, "10.244.1.10", "10.244.2.11"), d))
+  assert line == ("2025-12-01T10:00:00Z  egress  web/fe -> db/pg:5432/tcp"
+                  "  policy web/lock-fe  (pods tc_ingress rule 1)")
+
+# -- the watcher -------------------------------------------------------------
+
+class FakeFd:
+  def __init__(self, replies):
+    self.replies = list(replies)
+    self.asked = []
+
+  def call(self, op, body=None, timeout=15.0):
+    assert op == "drops"
+    self.asked.append(body["since"])
+    return self.replies.pop(0)
+
+def test_the_watcher_explains_counts_and_asks_from_where_it_left():
+  ev1 = event(EGRESS_RULE, "10.244.1.10", "10.244.2.11", seq=4)
+  ev2 = event(INGRESS_AT_SENDER, "10.244.2.11", "10.244.1.10", seq=5)
+  fd = FakeFd([
+    {"enabled": True, "events": [ev1, ev2], "next": 5,
+     "stats": {"recorded": 2, "suppressed": 7, "lost": 0}},
+    {"enabled": True, "events": [ev1], "next": 6, "stats": {}}])
+  w = drops.DropWatcher(fd)
+  w.update(cluster(), RECORDS)
+  assert w.poll() == 2
+  assert w.poll() == 1
+  assert fd.asked == [0, 5]
+  rec = w.recent()
+  assert [e["seq"] for e in rec["events"]] == [1, 2, 3] and rec["next"] == 3
+  assert [e["seq"] for e in w.recent(2)["events"]] == [3]
+  # An agent restarted under its reader: everything kept.
+  assert len(w.recent(99)["events"]) == 3
+  text = metrics.render(w.samples())
+  assert ('f_policy_drops_total{direction="egress",namespace="web",'
+          'policy="lock-fe"} 2') in text
+  assert ('f_policy_drops_total{direction="ingress",namespace="web",'
+          'policy="all,allow-be"} 1') in text
+  assert 'f_drop_events_total{result="lost"} 0' in text
+
+def test_without_drop_events_there_is_no_tally():
+  w = drops.DropWatcher(FakeFd([{"enabled": False, "events": [],
+                                 "next": 0, "stats": {}}]))
+  w.poll()
+  assert w.samples() == []
+
+def test_a_refusal_from_fd_is_an_error():
+  w = drops.DropWatcher(FakeFd([{"error": "unknown command"}]))
+  with pytest.raises(fdctl.FdProtocolError):
+    w.poll()
+
+def test_the_route_serves_json():
+  w = drops.DropWatcher(FakeFd([{"enabled": True, "events": [
+    event(EGRESS_RULE, "10.244.1.10", "10.244.2.11")], "next": 1,
+    "stats": {}}]))
+  w.update(cluster(), RECORDS)
+  w.poll()
+  code, body, ctype = w.route("/drops?since=0&limit=5")
+  assert (code, ctype) == (200, "application/json")
+  doc = json.loads(body)
+  assert doc["enabled"] and doc["events"][0]["src"]["name"] == "fe"
+
+# -- `f-agent drops` ---------------------------------------------------------
+
+def _explained():
+  d = drops.Directory(cluster(), RECORDS)
+  ev = drops.explain(event(EGRESS_RULE, "10.244.1.10", "10.244.2.11"), d)
+  ev["seq"] = 1
+  return ev
+
+def test_the_command_prints_the_recent_drops():
+  out = io.StringIO()
+  rc = drops.cli([], out=out, get=lambda url, since, limit: {
+    "enabled": True, "events": [_explained()], "next": 1})
+  assert rc == 0
+  assert "web/fe -> db/pg:5432/tcp" in out.getvalue()
+
+def test_the_command_filters_and_speaks_json():
+  out = io.StringIO()
+  drops.cli(["--json", "--namespace", "db"], out=out,
+            get=lambda *a: {"enabled": True, "events": [_explained()]})
+  assert out.getvalue() == ""
+  drops.cli(["--json"], out=out,
+            get=lambda *a: {"enabled": True, "events": [_explained()]})
+  assert json.loads(out.getvalue())["pod"] == "fe"
+
+def test_the_command_says_when_drop_events_are_off(capsys):
+  rc = drops.cli([], get=lambda *a: {"enabled": False, "events": []})
+  assert rc == 1
+  assert "drop-events" in capsys.readouterr().err
+
+def test_the_command_says_when_the_agent_is_not_there(capsys):
+  def down(*_a):
+    raise OSError("connection refused")
+  assert drops.cli([], get=down) == 2
+  assert "cannot reach" in capsys.readouterr().err
+
+def test_follow_asks_from_where_it_left():
+  asked = []
+
+  def get(_url, since, _limit):
+    asked.append(since)
+    return {"enabled": True, "events": [_explained()] if not asked[1:]
+            else [], "next": 1}
+
+  class Done(Exception):
+    pass
+
+  def sleep(_s):
+    if len(asked) >= 3:
+      raise Done()
+  with pytest.raises(Done):
+    drops.cli(["-f"], out=io.StringIO(), get=get, sleep=sleep)
+  assert asked == [0, 1, 1]
+
+def test_main_hands_drops_to_the_command(monkeypatch):
+  seen = []
+  monkeypatch.setattr(drops, "cli", lambda argv: seen.append(argv) or 0)
+  assert agent.main(["drops", "-f"]) == 0
+  assert seen == [["-f"]]
+
+def test_the_setting_reaches_the_config(monkeypatch):
+  monkeypatch.setenv("F_DROP_EVENTS", "on")
+  assert agent.build_parser().parse_args([]).drop_events == 100
+  assert agent.build_parser().parse_args(
+    ["--drop-events", "off"]).drop_events == 0
+
+def test_drops_is_served_off_when_drop_events_are():
+  args = agent.build_parser().parse_args(
+    ["--metrics-port", "0"])
+  assert agent.start_metrics(args, None, metrics.AgentStats()) is None
+  exp = metrics.Exporter(None, metrics.AgentStats(),
+                         routes={"/drops": agent._drops_off})
+  port = exp.start(0, "127.0.0.1")
+  try:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn.request("GET", "/drops")
+    body = json.loads(conn.getresponse().read())
+    assert body == {"enabled": False, "events": [], "next": 0}
+  finally:
+    exp.close()
