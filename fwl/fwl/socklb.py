@@ -46,6 +46,11 @@ A corpus case (`tests/corpus/36_socklb/*.sock`) is YAML:
           untranslated: true          # left alone (no route here)
       - table_add: {svc_backends: ["1/10.244.0.23:8080"]}
       - table_del: {svc_backends: ["1/10.244.0.20:8080"]}
+      - advance: 20         # seconds pass (ClientIP affinity timeouts)
+    state:                  # optional: affinity entries as the case
+      aff:                  # starts, as a `.pkt`'s state.services.aff
+        - {number: 1, client: 10.0.0.1, backend: 10.244.0.20:8080,
+           gen: 0, age: 5}
     expected:
       sock_stats: {connect: 1, selected: 1, reversed: 1}
 
@@ -64,6 +69,7 @@ flows, so the two families never meet.
 
 from __future__ import annotations
 
+import dataclasses
 import ipaddress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -152,10 +158,23 @@ class Tables:
   backends: dict[int, set] = field(default_factory=dict)
   # number -> {Backend6}: the `backend6` table's own numbers.
   backends6: dict[int, set] = field(default_factory=dict)
+  # number -> ClientIP affinity timeout in seconds (`kind = affinity`).
+  timeouts: dict[int, int] = field(default_factory=dict)
+  # The families whose frontend table names an affinity table: only
+  # their programs keep affinity state at all.
+  affinity_families: set = field(default_factory=set)
 
   def apply(self, table: str, kind: str, rows: list[str], add: bool):
     """A `table_add` / `table_del` of rows of the `kind` table."""
     v6 = kind in ("service6", "backend6")
+    if kind == "affinity":
+      for text in rows:
+        if add:
+          ent = table_entries.parse(kind, "seconds", text)
+          self.timeouts[ent.key] = ent.value
+        else:
+          self.timeouts.pop(table_entries.parse_key(kind, text), None)
+      return
     for text in rows:
       ent = table_entries.parse(kind, kind in ("service", "service6"),
                                 text)
@@ -198,6 +217,9 @@ class Model:
     self.fwd: dict[tuple, tuple] = {}
     # (cookie, ip, port, proto) -> (vip, vport)
     self.rev: dict[tuple, tuple] = {}
+    # (number, client) -> service_lb.Affine: `fwl_svc_aff`, shared with
+    # the per-packet translation.
+    self.aff: dict[tuple, service_lb.Affine] = {}
     self.stats = {n: 0 for n in STAT_NAMES}
 
   def _bump(self, name: str) -> None:
@@ -221,15 +243,24 @@ class Model:
     alive = (self.tables.backends6 if v6
              else self.tables.backends).get(number, set())
     be_cls = service_lb.Backend6 if v6 else service_lb.Backend
+    stateful = affinity and (6 if v6 else 4) in self.tables.affinity_families
     if (have is not None and have[2] == number
         and be_cls(int(have[0]), have[1]) in alive):
       be = (have[0], have[1])
+      if stateful:
+        service_lb.affine_touch(self.aff, number, facts.src, be[0], be[1])
     else:
       sport = facts.sport or standin_port(facts.cookie)
-      chosen = service_lb.select(
-        self.tables.selection(number, self.slots6 if v6 else self.slots,
-                              v6),
-        int(facts.src), int(vip), sport, vport, proto, affinity)
+      table = self.tables.selection(number,
+                                    self.slots6 if v6 else self.slots, v6)
+      timeout = self.tables.timeouts.get(number) if stateful else None
+      if timeout is None:
+        chosen = service_lb.select(table, int(facts.src), int(vip), sport,
+                                   vport, proto, affinity)
+      else:
+        chosen = service_lb.affine_select(
+          self.aff, number, facts.src, timeout, table,
+          {be_cls(b.ip, b.port) for b in alive}, vip, vport, proto)
       if chosen is None:
         self._bump("no_backend")
         return Outcome("refused")
@@ -265,6 +296,8 @@ class Step:
   netns: str = "host"
   expect: dict = field(default_factory=dict)
   tables: dict[str, list[str]] = field(default_factory=dict)
+  # An `advance` step: the seconds that pass.
+  seconds: float = 0.0
 
 
 @dataclass
@@ -276,6 +309,8 @@ class Case:
   table_data: dict[str, list[str]]
   steps: list[Step]
   expected: dict
+  # `state.aff`: affinity entries as the case starts.
+  affinity_seed: dict = field(default_factory=dict)
 
 
 _OP_KEYS = {"op", "proto", "dst", "bind", "socket", "netns", "expect"}
@@ -289,7 +324,7 @@ def load(path: Path) -> Case:
   if not isinstance(raw, dict):
     raise ValueError(f"{where}: not a mapping")
   unknown = set(raw) - {"name", "source_fw", "table_data", "steps",
-                        "expected"}
+                        "expected", "state"}
   if unknown:
     raise ValueError(f"{where}: unknown keys {sorted(unknown)}")
   steps = []
@@ -297,6 +332,12 @@ def load(path: Path) -> Case:
     at = f"{where}: steps[{i}]"
     if not isinstance(s, dict):
       raise ValueError(f"{at}: not a mapping")
+    if "advance" in s:
+      if len(s) != 1 or isinstance(s["advance"], bool) or not isinstance(
+          s["advance"], (int, float)) or s["advance"] < 0:
+        raise ValueError(f"{at}: an advance step is `advance: <seconds>`")
+      steps.append(Step(op="advance", seconds=float(s["advance"])))
+      continue
     if "table_add" in s or "table_del" in s:
       if len(s) != 1:
         raise ValueError(f"{at}: a table step has one key")
@@ -324,11 +365,18 @@ def load(path: Path) -> Case:
       bind=parse_endpoint(s["bind"]) if s.get("bind") else None,
       socket=s.get("socket"), netns=s.get("netns", "host"),
       expect=expect))
+  state = raw.get("state") or {}
+  if not isinstance(state, dict) or set(state) - {"aff"}:
+    raise ValueError(f"{where}: state holds aff only")
+  seed = (service_lb.parse_affinity(state["aff"], f"{where}: state.aff",
+                                    seed=True)
+          if state.get("aff") is not None else {})
   return Case(path=Path(path), name=str(raw.get("name", path)),
               source_fw=str(raw.get("source_fw", "")),
               table_data={k: list(v) for k, v in
                           (raw.get("table_data") or {}).items()},
-              steps=steps, expected=dict(raw.get("expected") or {}))
+              steps=steps, expected=dict(raw.get("expected") or {}),
+              affinity_seed=seed)
 
 
 def check_expect(step: Step, out: Outcome) -> list[str]:
@@ -358,16 +406,24 @@ def check_expect(step: Step, out: Outcome) -> list[str]:
 def run_model(case_tables: Tables, slots: int, steps: list[Step],
               facts: list[SocketFacts | None],
               kinds: dict[str, str],
-              slots6: int = 0) -> tuple[list[Outcome | None], dict]:
+              slots6: int = 0,
+              affinity_seed: dict | None = None,
+              ) -> tuple[list[Outcome | None], dict]:
   """The model over a case, given the facts the kernel run reported
-  for each operation step (None for a table step).
+  for each operation step (None for a table or advance step).
 
   `kinds` maps a table name to its kind (`service` / `backend`).
   Returns each step's outcome and the stats.
   """
   model = Model(case_tables, slots, slots6)
+  model.aff = {k: dataclasses.replace(v)
+               for k, v in (affinity_seed or {}).items()}
   outs: list[Outcome | None] = []
   for step, f in zip(steps, facts):
+    if step.op == "advance":
+      service_lb.age_affinity(model.aff, step.seconds)
+      outs.append(None)
+      continue
     if step.op in ("table_add", "table_del"):
       for name, rows in step.tables.items():
         case_tables.apply(name, kinds[name], rows,
@@ -384,9 +440,11 @@ def run_model(case_tables: Tables, slots: int, steps: list[Step],
 
 
 def tables_from(table_data: dict[str, list[str]],
-                kinds: dict[str, str]) -> Tables:
-  """The case's starting tables."""
-  t = Tables()
+                kinds: dict[str, str],
+                affinity_families=()) -> Tables:
+  """The case's starting tables. `affinity_families`: the families
+  (4, 6) whose frontend table names an affinity table."""
+  t = Tables(affinity_families=set(affinity_families))
   for name, rows in table_data.items():
     if name in kinds:
       t.apply(name, kinds[name], rows, True)
@@ -418,6 +476,14 @@ class CaseResult:
   model_stats: dict[str, int]
 
 
+@dataclass
+class _SeedOnly:
+  """What `runner._service_flow_init` reads of a case: no flows, and
+  the affinity entries a `.sock` case starts with."""
+  affinity_seed: dict
+  service_seed: tuple = ({}, {})
+
+
 def kernel_outcome(report: dict) -> Outcome:
   """An oracle report in the model's terms."""
   backend = (parse_endpoint(report["backend"])
@@ -439,9 +505,9 @@ def _map_writes(before: dict, after: dict) -> dict:
 
 
 def zone_tables(program, zone) -> tuple[dict[str, str], int, int]:
-  """The sockets zone's tables: name -> kind for its frontend and
-  backend tables (both families), and the IPv4 and IPv6 slot counts
-  (0 for a family the zone does not translate)."""
+  """The sockets zone's tables: name -> kind for its frontend, backend
+  and affinity tables (both families), and the IPv4 and IPv6 slot
+  counts (0 for a family the zone does not translate)."""
   decls = {t.name: t for t in program.tables}
   kinds = {zone.services.resolved: "service",
            zone.backends.resolved: "backend"}
@@ -451,7 +517,18 @@ def zone_tables(program, zone) -> tuple[dict[str, str], int, int]:
     kinds[zone.services6.resolved] = "service6"
     kinds[zone.backends6.resolved] = "backend6"
     slots6 = decls[zone.services6.resolved].slots
+  for ref in affinity_refs(zone).values():
+    kinds[ref.resolved] = "affinity"
   return kinds, slots, slots6
+
+
+def affinity_refs(zone) -> dict:
+  """Family (4, 6) -> the affinity table its frontend table names."""
+  out = {}
+  for fam, ref in ((4, zone.affinity), (6, zone.affinity6)):
+    if ref is not None and ref.name:
+      out[fam] = ref
+  return out
 
 
 def run_case(case: Case, c_source: str | None = None) -> CaseResult:
@@ -483,6 +560,9 @@ def run_case(case: Case, c_source: str | None = None) -> CaseResult:
   data = {k: list(v) for k, v in case.table_data.items()}
   init = maps_for(data)
   current = init
+  seeds = runner._service_flow_init(
+    c_source, _SeedOnly(case.affinity_seed))
+  init = {**init, **seeds}
   wire: list[dict] = []
   backends: set[str] = set()
   addresses: set[str] = set()
@@ -497,6 +577,11 @@ def run_case(case: Case, c_source: str | None = None) -> CaseResult:
   if zone.backends6 is not None:
     note_backends(data.get(zone.backends6.resolved, ()), True)
   for step in case.steps:
+    if step.op == "advance":
+      ns = int(step.seconds * 1e9)
+      wire.append({"age": {m: ns for m in (emitter.SVC_AFF_MAP,
+                                           emitter.SVC6_AFF_MAP)}})
+      continue
     if step.op in ("table_add", "table_del"):
       for name, rows in step.tables.items():
         have = data.setdefault(name, [])
@@ -533,8 +618,8 @@ def run_case(case: Case, c_source: str | None = None) -> CaseResult:
   facts = [facts_from(r, s) if r is not None else None
            for r, s in zip(run.reports, case.steps)]
   model, model_stats = run_model(
-    tables_from(case.table_data, kinds), slots, case.steps, facts, kinds,
-    slots6)
+    tables_from(case.table_data, kinds, affinity_refs(zone)), slots,
+    case.steps, facts, kinds, slots6, case.affinity_seed)
 
   failures: list[str] = []
   for i, (step, k, m) in enumerate(zip(case.steps, kernel, model)):

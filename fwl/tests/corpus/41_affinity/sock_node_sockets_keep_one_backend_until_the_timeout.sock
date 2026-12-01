@@ -1,0 +1,45 @@
+name: "the node's unbound sockets keep one backend until the node has been silent past the timeout"
+# Every unbound socket of the node is one client, the empty
+# source: generation 0 is .22, generation 1 .20.
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    affinity = svc_affinity
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table svc_affinity {
+    kind = affinity
+    max = 64
+    source = "/var/lib/f/tables/svc_affinity.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services sockets = host }
+
+  @tc_ingress(pods)
+  allow
+
+table_data:
+  services: ["10.96.0.10:80/tcp=7+affinity"]
+  svc_backends: ["7/10.244.0.20:8080", "7/10.244.0.21:8080", "7/10.244.0.22:8080"]
+  svc_affinity: ["7=10"]
+
+steps:
+  - {op: connect, proto: tcp, dst: "10.96.0.10:80", expect: {backend: "10.244.0.22:8080"}}
+  - advance: 5
+  - {op: connect, proto: tcp, dst: "10.96.0.10:80", expect: {backend: "10.244.0.22:8080"}}
+  - advance: 20
+  - {op: connect, proto: tcp, dst: "10.96.0.10:80", expect: {backend: "10.244.0.20:8080"}}
+  - {op: connect, proto: tcp, dst: "10.96.0.10:80", expect: {backend: "10.244.0.20:8080"}}
+
+expected:
+  sock_stats: {connect: 4, selected: 4, reversed: 4}

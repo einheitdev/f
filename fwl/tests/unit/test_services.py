@@ -400,7 +400,7 @@ class TestTheLoader:
      "not a flow"),
     ("    rev:\n      - {flow: \"1.1.1.1:1 > 2.2.2.2:2 tcp\"}\n",
      "needs flow and frontend"),
-    ("    other: []\n", "fwd and rev"),
+    ("    other: []\n", "fwd, rev and aff"),
   ])
   def test_refusals(self, tmp_path, block, match):
     with pytest.raises(ValueError, match=match):

@@ -1,0 +1,58 @@
+name: "a flow keeps the backend it has after its client's timeout"
+# Affinity chooses for new flows; an established one is not cut.
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    affinity = svc_affinity
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table svc_affinity {
+    kind = affinity
+    max = 64
+    source = "/var/lib/f/tables/svc_affinity.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+table_data:
+  services: ["10.96.0.10:80/tcp=7+affinity"]
+  svc_backends: ["7/10.244.0.20:8080", "7/10.244.0.21:8080", "7/10.244.0.22:8080"]
+  svc_affinity: ["7=30"]
+state:
+  services:
+    fwd:
+      - {flow: "10.244.0.10:40000 > 10.96.0.10:80 tcp", backend: "10.244.0.20:8080", number: 7}
+    aff:
+      - {number: 7, client: "10.244.0.10", backend: "10.244.0.21:8080", gen: 0, age: 60}
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40000, dst_port=80, ack=true)
+
+expected:
+  bpf_action: allow
+  output_packet:
+    dst_ip: "10.244.0.20"
+    dst_port: 8080
+  service_stats: {translated: 1}
+  service_flows:
+    fwd:
+      - {flow: "10.244.0.10:40000 > 10.96.0.10:80 tcp", backend: "10.244.0.20:8080", number: 7}
+    rev:
+      - {flow: "10.244.0.20:8080 > 10.244.0.10:40000 tcp", frontend: "10.96.0.10:80"}
+    aff:
+      - {number: 7, client: "10.244.0.10", backend: "10.244.0.21:8080", gen: 0}

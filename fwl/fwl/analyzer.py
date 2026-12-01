@@ -939,9 +939,10 @@ def _bind_services(program: ast.Program) -> None:
         ),
         span=e.services6.span,
       ))
-    for attr, ref, back_ref, origin_ref in (
-        ("services", e.services, e.backends, e.origins),
-        ("services6", e.services6, e.backends6, e.origins6)):
+    for attr, ref, back_ref, origin_ref, aff_ref in (
+        ("services", e.services, e.backends, e.origins, e.affinity),
+        ("services6", e.services6, e.backends6, e.origins6,
+         e.affinity6)):
       if ref is None:
         continue
       want = "service" if attr == "services" else "service6"
@@ -997,6 +998,22 @@ def _bind_services(program: ast.Program) -> None:
             span=decl.span,
           ))
         origin_ref.name = origin.name
+      if decl.affinity is not None and aff_ref is not None:
+        aff_kind = ast.TABLE_AFFINITY_KINDS[want]
+        aff = decls.get(aliases.get(decl.affinity, decl.affinity))
+        if aff is None or aff.kind != aff_kind:
+          what = ("is not a declared table" if aff is None
+                  else f"is kind = {aff.kind}")
+          raise FwlException(FwlError(
+            category="semantic",
+            message=(
+              f"table '{decl.name}' names affinity = {decl.affinity}, "
+              f"which {what}; a frontend's affinity timeouts are read "
+              f"from a table of kind = {aff_kind}"
+            ),
+            span=decl.span,
+          ))
+        aff_ref.name = aff.name
     if e.services is not None:
       _imply_both_hooks(program, e, have)
   _bind_sockets(program)
@@ -2791,12 +2808,16 @@ def table_refs(program: ast.Program):
         yield e.backends
       if e.origins is not None and e.origins.name:
         yield e.origins
+      if e.affinity is not None and e.affinity.name:
+        yield e.affinity
     if e.services6 is not None and e.backends6 is not None:
       yield e.services6
       if e.backends6.name:
         yield e.backends6
       if e.origins6 is not None and e.origins6.name:
         yield e.origins6
+      if e.affinity6 is not None and e.affinity6.name:
+        yield e.affinity6
     # Masquerade: the zone reads the cluster's addresses itself.
     if e.masquerade is not None:
       yield e.masquerade
@@ -2937,6 +2958,7 @@ def _resolve_tables(program: ast.Program) -> None:
         read.add(operand.resolved)
   for e in program.endpoints:
     for ref in (e.services, e.backends, e.services6, e.backends6,
+                e.origins, e.origins6, e.affinity, e.affinity6,
                 e.masquerade, e.masquerade6, e.tunnel):
       if ref is not None and ref.resolved:
         read.add(ref.resolved)

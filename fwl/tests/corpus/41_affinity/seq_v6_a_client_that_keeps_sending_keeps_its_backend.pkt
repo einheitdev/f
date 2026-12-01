@@ -1,0 +1,72 @@
+name: "IPv6: every packet of a client's flow keeps its backend fresh"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    affinity = svc_affinity
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table svc_affinity {
+    kind = affinity
+    max = 64
+    source = "/var/lib/f/tables/svc_affinity.txt"
+    writable = true
+  }
+  table services6 {
+    kind = service6
+    max = 64
+    backends = svc_backends6
+    affinity = svc_affinity
+    source = "/var/lib/f/tables/services6.txt"
+    writable = true
+  }
+  table svc_backends6 {
+    kind = backend6
+    max = 256
+    source = "/var/lib/f/tables/svc_backends6.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services services6 = services6 }
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:10:244::10"]
+table_data:
+  services: []
+  svc_backends: []
+  services6: ["[fd00:10:96::a]:80/tcp=7+affinity"]
+  svc_backends6: ["7/[fd00:10:244::20]:8080", "7/[fd00:10:244::21]:8080", "7/[fd00:10:244::22]:8080"]
+  svc_affinity: ["7=10"]
+
+sequence:
+  - name: "a first flow: ::22"
+    builder: tcp6(src_ip="fd00:10:244::10", dst_ip="fd00:10:96::a", src_port=40000, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip6: "fd00:10:244::22"
+  - name: "eight seconds later the flow sends again"
+    advance: 8
+    builder: tcp6(src_ip="fd00:10:244::10", dst_ip="fd00:10:96::a", src_port=40000, dst_port=80, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip6: "fd00:10:244::22"
+  - name: "eight more: a new flow keeps ::22"
+    advance: 8
+    builder: tcp6(src_ip="fd00:10:244::10", dst_ip="fd00:10:96::a", src_port=40001, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip6: "fd00:10:244::22"

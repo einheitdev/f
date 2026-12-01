@@ -10,8 +10,10 @@ Methodology reference: docs/F_DEVELOPMENT_METHODOLOGY.md:132-181.
 from __future__ import annotations
 import ipaddress
 import re
+import dataclasses
 import struct
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -165,7 +167,19 @@ def _guard_named(c_source: str, deltas: dict[int, int]) -> dict[str, int]:
 def _service_state(case: pkt.PktCase) -> interpreter.ServiceState:
   """A private copy of the case's `state.services` for the interpreter."""
   fwd, rev = case.service_seed
-  return interpreter.ServiceState(fwd=dict(fwd), rev=dict(rev))
+  aff = {k: dataclasses.replace(v) for k, v in case.affinity_seed.items()}
+  return interpreter.ServiceState(fwd=dict(fwd), rev=dict(rev), aff=aff)
+
+
+# The affinity maps, by family: an IPv4 client's entries go to the
+# first, an IPv6 client's to the second.
+_AFF_MAPS = (emitter.SVC_AFF_MAP, emitter.SVC6_AFF_MAP)
+
+
+def _interp_flows(state: interpreter.ServiceState) -> tuple:
+  """The interpreter's Services maps in the form `_check_services`
+  compares."""
+  return (state.fwd, state.rev, service_lb.affinity_view(state.aff))
 
 
 def _service_lb_init(program: ast.Program,
@@ -208,12 +222,12 @@ def _service_flow_init(c_source: str, case: pkt.PktCase) -> dict:
   """The case's `state.services` as seeds of the two flow maps."""
   fwd, rev = case.service_seed
   out: dict[str, dict[bytes, bytes]] = {}
-  if f"{emitter.SVC_FWD_MAP} SEC" not in c_source:
-    return out
   # Each family's flows go to its own pair of maps.
   for v6, fwd_map, rev_map in (
       (False, emitter.SVC_FWD_MAP, emitter.SVC_REV_MAP),
       (True, emitter.SVC6_FWD_MAP, emitter.SVC6_REV_MAP)):
+    if f"{fwd_map} SEC" not in c_source:
+      continue
     f = {k: v for k, v in fwd.items() if service_lb.is_v6_flow(k) == v6}
     r = {k: v for k, v in rev.items() if service_lb.is_v6_flow(k) == v6}
     if f:
@@ -222,10 +236,23 @@ def _service_flow_init(c_source: str, case: pkt.PktCase) -> dict:
     if r:
       out[rev_map] = {service_lb.flow_key_bytes(k):
                       service_lb.rev_value_bytes(v) for k, v in r.items()}
+  # Affinity entries, each stamped its age before now: the program
+  # compares that stamp with its own clock, which is this one
+  # (bpf_ktime_get_ns is CLOCK_MONOTONIC).
+  now = time.monotonic_ns()
+  for v6, name in zip((False, True), _AFF_MAPS):
+    if f"{name} SEC" not in c_source:
+      continue
+    entries = {service_lb.aff_key_bytes(*k):
+               service_lb.aff_value_bytes(v, now)
+               for k, v in case.affinity_seed.items()
+               if service_lb.is_v6_flow(k[1:]) == v6}
+    if entries:
+      out[name] = entries
   return out
 
 
-def _service_bpf_flows(dumps: dict) -> tuple[dict, dict]:
+def _service_bpf_flows(dumps: dict) -> tuple[dict, dict, dict]:
   """The BPF oracle's flow-map dumps in the interpreter's tuple form."""
   fwd = {service_lb.flow_from_bytes(k): service_lb.fwd_from_bytes(v)
          for m in (emitter.SVC_FWD_MAP, emitter.SVC6_FWD_MAP)
@@ -233,12 +260,19 @@ def _service_bpf_flows(dumps: dict) -> tuple[dict, dict]:
   rev = {service_lb.flow_from_bytes(k): service_lb.rev_from_bytes(v)
          for m in (emitter.SVC_REV_MAP, emitter.SVC6_REV_MAP)
          for k, v in dumps.get(m, {}).items()}
-  return fwd, rev
+  now = time.monotonic_ns()
+  aff = dict(service_lb.aff_from_bytes(k, v, now)
+             for m in _AFF_MAPS for k, v in dumps.get(m, {}).items())
+  return fwd, rev, service_lb.affinity_view(aff)
 
 
 def _check_services(expected: dict, stats: dict | None,
                     flows: tuple | None, oracle: str) -> str | None:
-  """Compare `service_stats` and `service_flows`, each a complete set."""
+  """Compare `service_stats` and `service_flows`, each a complete set.
+
+  `flows` is (fwd, rev, affinity view). The affinity entries are
+  compared, as a complete set, only when the expectation names `aff`.
+  """
   want = expected.get("service_stats")
   if want is not None and stats is not None and dict(stats) != dict(want):
     return (f"service_stats: expected {dict(want)}, got {dict(stats)} "
@@ -250,6 +284,14 @@ def _check_services(expected: dict, stats: dict | None,
       return (f"service_flows: expected "
               f"{service_lb.describe_flows(wfwd, wrev)}, got "
               f"{service_lb.describe_flows(flows[0], flows[1])} ({oracle})")
+    raw = expected["service_flows"].get("aff")
+    if raw is not None:
+      want_aff = service_lb.affinity_view(service_lb.parse_affinity(
+        raw, "service_flows.aff", seed=False))
+      if want_aff != flows[2]:
+        return (f"service_flows.aff: expected "
+                f"{service_lb.describe_affinity(want_aff)}, got "
+                f"{service_lb.describe_affinity(flows[2])} ({oracle})")
   return None
 
 
@@ -567,7 +609,7 @@ def _interpreter_oracle(
   if tun_diff:
     return OracleResult("interpreter", "fail", tun_diff)
   svc_diff = _check_services(
-    case.expected, result.service_stats, (svc_state.fwd, svc_state.rev),
+    case.expected, result.service_stats, _interp_flows(svc_state),
     "interpreter")
   if svc_diff:
     return OracleResult("interpreter", "fail", svc_diff)
@@ -1113,6 +1155,7 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
   svc_state = _service_state(case)
   for i, step in enumerate(case.sequence):
     want = _EXPECTED_TO_XDP[step.expected.get("bpf_action", "allow")]
+    service_lb.age_affinity(svc_state.aff, step.advance)
     _apply_table_ops(program, tables, step)
     if step.endpoint_ident == "detach":
       endpoint_ident = None
@@ -1126,7 +1169,7 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
       endpoints=endpoints,
     )
     svc_diff = _check_services(
-      step.expected, res.service_stats, (svc_state.fwd, svc_state.rev),
+      step.expected, res.service_stats, _interp_flows(svc_state),
       "interpreter")
     if svc_diff:
       return OracleResult(
@@ -1263,6 +1306,12 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
       if gone:
         t_del.setdefault(name, []).extend(gone)
     prev_lb = lb
+  # A step's `advance`: the program's clock cannot be moved, so every
+  # affinity entry's timestamp is moved back instead, before the packet.
+  step_ops = [
+    (t_up, t_del, {m: int(step.advance * 1e9) for m in _AFF_MAPS
+                   if f"{m} SEC" in c_source} if step.advance else {})
+    for step, (t_up, t_del) in zip(case.sequence, step_ops)]
   try:
     results = bpf_runner.run_sequence(
       c_source, packets, map_init, len(counter_slots), has_log,

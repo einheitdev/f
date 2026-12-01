@@ -116,7 +116,7 @@ def _span(token_or_tree) -> Span:
 # default at all.
 _TABLE_ATTRS = frozenset(
   {"kind", "max", "source", "ttl", "writable", "value", "backends",
-   "slots", "origins"}
+   "slots", "origins", "affinity"}
 )
 
 # A table is either fed from outside (`source`) or written by rules
@@ -208,18 +208,19 @@ def _table_value(name: str, kind: str, attrs: dict) -> str | None:
 
 def _table_service_attrs(
   name: str, kind: str, attrs: dict, span: Span
-) -> tuple[str | None, int | None, str | None]:
-  """`backends`, `slots` and `origins` of a Service frontend table.
+) -> tuple[str | None, int | None, str | None, str | None]:
+  """`backends`, `slots`, `origins` and `affinity` of a frontend table.
 
   A frontend table (`kind = service`) names the backend table its
   service numbers index and, optionally, the size of each service's
-  selection table and the origin table that classifies the sources of
-  a frontend marked `+origins`; no other kind takes any of them. A
-  frontend's value is its service number, so `value` is not written
-  on one.
+  selection table, the origin table that classifies the sources of a
+  frontend marked `+origins`, and the affinity table that gives a
+  frontend marked `+affinity` its timeout; no other kind takes any of
+  them. A frontend's value is its service number, so `value` is not
+  written on one.
   """
   frontend = kind in ast.TABLE_FRONTEND_KINDS
-  for key in ("backends", "slots", "origins"):
+  for key in ("backends", "slots", "origins", "affinity"):
     if key in attrs and not frontend:
       raise FwlException(FwlError(
         category="syntax",
@@ -231,7 +232,7 @@ def _table_service_attrs(
         span=_span(attrs[key]),
       ))
   if not frontend:
-    return None, None, None
+    return None, None, None, None
   back_kind = ast.TABLE_FRONTEND_KINDS[kind]
   if "value" in attrs:
     raise FwlException(FwlError(
@@ -281,20 +282,22 @@ def _table_service_attrs(
         ),
         span=_span(stok),
       ))
-  origins = None
-  otok = attrs.get("origins")
-  if otok is not None:
+  named = {}
+  for key in ("origins", "affinity"):
+    otok = attrs.get(key)
+    if otok is None:
+      continue
     if otok.type != "IDENTIFIER":
       raise FwlException(FwlError(
         category="syntax",
         message=(
-          f"table '{name}' needs a table name for 'origins', got "
+          f"table '{name}' needs a table name for '{key}', got "
           f"'{otok}'"
         ),
         span=_span(otok),
       ))
-    origins = str(otok)
-  return str(tok), slots, origins
+    named[key] = str(otok)
+  return str(tok), slots, named.get("origins"), named.get("affinity")
 
 
 _PROTO_FROM_KEYWORD = {
@@ -610,11 +613,15 @@ class _ToAst(Transformer):
                 if services is not None else None),
       origins=(ast.TableRef(name="", span=services.span)
                if services is not None else None),
+      affinity=(ast.TableRef(name="", span=services.span)
+                if services is not None else None),
       services6=services6,
       backends6=(ast.TableRef(name="", span=services6.span)
                  if services6 is not None else None),
       origins6=(ast.TableRef(name="", span=services6.span)
                 if services6 is not None else None),
+      affinity6=(ast.TableRef(name="", span=services6.span)
+                 if services6 is not None else None),
       masquerade=masquerade, masquerade6=masquerade6,
       snat_remote=switches["snat_remote"],
       sockets=sockets[0] if sockets else None,
@@ -879,14 +886,28 @@ class _ToAst(Transformer):
         span=span,
       ))
     value = _table_value(name, kind, attrs)
-    backends, slots, origins = _table_service_attrs(
+    backends, slots, origins, affinity = _table_service_attrs(
       name, kind, attrs, span)
     if kind in ast.TABLE_FRONTEND_KINDS:
       value = "service"
     elif kind in ast.TABLE_ORIGIN_KINDS.values():
       # An origin's value is the service number its sources reach.
       value = "number"
+    elif kind in ast.TABLE_AFFINITY_KINDS.values():
+      # An affinity entry's value is its frontend's timeout.
+      value = "seconds"
     if "ttl" in attrs:
+      if value is not None and "value" not in attrs:
+        # An origin's or an affinity entry's value is implied by its
+        # kind; there is no `value` attribute to point at.
+        raise FwlException(FwlError(
+          category="syntax",
+          message=(
+            f"table '{name}' is kind = {kind} and declares a 'ttl'; "
+            f"its entries are fed, never remembered by a rule"
+          ),
+          span=_span(attrs["ttl"]),
+        ))
       if value is not None:
         raise FwlException(FwlError(
           category="syntax",
@@ -963,6 +984,7 @@ class _ToAst(Transformer):
       name=name, kind=kind, max_entries=max_entries, source=source,
       span=span, writable=_table_writable(name, attrs), value=value,
       backends=backends, slots=slots, origins=origins,
+      affinity=affinity,
     )
 
   def table_alias(self, children) -> ast.TableAlias:
