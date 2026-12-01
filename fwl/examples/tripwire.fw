@@ -1,0 +1,17 @@
+# Tripwire: nobody honest connects to telnet any more, so whoever
+# tries is scanning. Remember them, and drop everything they send --
+# the website included -- for an hour. Everyone else is untouched.
+#
+# The first packet to port 23 is dropped too: it is the one that
+# trips the wire. Learned and expired at XDP, with no userspace.
+
+table intruders {
+  kind = ipv4
+  max = 1000000
+  ttl = 3600
+}
+
+@xdp(eth0)
+remember pkt.src_ip in intruders if pkt.proto == tcp and pkt.dst_port == 23
+drop if pkt.src_ip in intruders
+default allow
