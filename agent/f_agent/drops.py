@@ -1,0 +1,363 @@
+"""Why was this dropped: the policy's drop events, with pods named.
+
+docs/observability.md, "Seeing drops". With `drop-events` on, the pods'
+zone of the policy records each packet a NetworkPolicy check drops
+(fwl's `drop_events`), and `fd` keeps the most recent, named by zone,
+hook, rule and endpoint (opcode 29). This module is the agent's half:
+
+  * `Directory` -- the cluster as the last pass saw it, by address:
+    which pod (or node) an address is, and which NetworkPolicies select
+    a pod for a direction;
+  * `explain` -- one of fd's events, with both ends named, the check
+    that refused it (the sender's egress policy, or the receiver's
+    ingress policy, wherever it was checked) and the policies that
+    isolate the pod it protects;
+  * `DropWatcher` -- polls fd, keeps the recent explained events, and
+    counts them for f_policy_drops_total;
+  * `cli` -- `f-agent drops`, which reads the running agent's `/drops`
+    on the node (`kubectl exec ds/f -c agent -- f-agent drops`).
+
+**Which check.** The translated policy drops in three places
+(translate.py, `_SITES`): the sender's veth checks the sender's egress
+policy (`pkt.endpoint in iso_eg ...`) and then the destination's
+ingress policy (`ident(pkt.dst_ip, ipcache) in iso_in ...`), and the
+receiver's veth checks the receiver's ingress policy (`pkt.endpoint in
+iso_in ...`) for traffic nothing on its node admitted. The rule fd names
+says which: `iso_eg` is an egress check, whose subject is the source;
+`iso_in` an ingress check, whose subject is the destination.
+
+**Which policy.** NetworkPolicy has no deny: a packet is dropped because
+its subject is isolated in that direction -- some policy selects it --
+and none of the policies that select it allow the packet. The policies
+named are those selecting the subject for the direction; the drop is
+theirs collectively.
+"""
+
+import argparse
+import collections
+import datetime
+import ipaddress
+import json
+import logging
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from f_agent import fdctl
+from f_agent import labels
+from f_agent import metrics
+from f_agent import translate
+
+LOG = logging.getLogger("f-agent")
+
+# How many explained events the agent keeps for `/drops`.
+KEEP = 2000
+
+def parse_rate(text):
+  """`drop-events` as a rate a second: "", "0" and "off" are 0, "on"
+  and "1" the default (100), any other number itself."""
+  text = (text or "").strip().lower()
+  if text in ("", "0", "off", "false", "no"):
+    return 0
+  if text in ("on", "1", "true", "yes"):
+    return 100
+  value = int(text)
+  if not 1 <= value <= 1_000_000:
+    raise ValueError(f"drop-events {text!r} is not 0-1000000")
+  return value
+
+def _norm(address):
+  try:
+    return ipaddress.ip_address(address).compressed
+  except ValueError:
+    return address
+
+class Directory:
+  """Who an address is, and which policies select a pod."""
+
+  def __init__(self, cluster=None, records=None):
+    self.by_address = {}
+    self.by_endpoint = {}
+    self.pods = {}
+    self.policies = {}
+    if cluster is None:
+      return
+    for pod in cluster.pods.values():
+      if pod.host_network:
+        continue
+      self.pods[pod.key] = pod
+      for a in (pod.ip, pod.ip6):
+        if a:
+          self.by_address[_norm(a)] = ("pod", pod.namespace, pod.name)
+    for node in cluster.nodes.values():
+      for a in tuple(node.internal_ips) + tuple(
+          getattr(node, "internal_ips6", ()) or ()):
+        self.by_address.setdefault(_norm(a), ("node", "", node.name))
+    for rec in (records or {}).values():
+      ns, name = rec.get("namespace"), rec.get("pod")
+      if ns and name:
+        self.by_endpoint[rec.get("hostInterface")] = (ns, name)
+        for key in ("address", "address6"):
+          if rec.get(key):
+            self.by_address.setdefault(_norm(rec[key]), ("pod", ns, name))
+    for policy in cluster.policies.values():
+      self.policies.setdefault(policy.namespace, []).append(policy)
+
+  def who(self, address):
+    """{"kind": pod|node|external, "namespace", "name", "address"}."""
+    kind, ns, name = self.by_address.get(_norm(address),
+                                         ("external", "", ""))
+    return {"kind": kind, "namespace": ns, "name": name,
+            "address": address}
+
+  def selecting(self, namespace, name, direction):
+    """The names of the policies isolating pod `namespace/name` in
+    `direction` ("Ingress" or "Egress"), sorted."""
+    pod = self.pods.get(f"{namespace}/{name}")
+    if pod is None:
+      return []
+    out = []
+    for policy in self.policies.get(namespace, ()):
+      if direction not in translate.policy_types(policy.spec):
+        continue
+      try:
+        if labels.matches(policy.spec.get("podSelector") or {},
+                          pod.labels):
+          out.append(policy.name)
+      except labels.SelectorError:
+        continue
+    return sorted(out)
+
+def direction_of(rule):
+  """"egress", "ingress", or "" from the rule text fd named."""
+  if "iso_eg" in rule:
+    return "egress"
+  if "iso_in" in rule:
+    return "ingress"
+  return ""
+
+def explain(event, directory):
+  """One of fd's drop events with its ends, its check and its policies.
+
+  `subject` is the pod the refusing policy protects: the source for an
+  egress check, the destination for an ingress one, else the pod whose
+  veth the program ran on.
+  """
+  src = directory.who(event.get("src", ""))
+  dst = directory.who(event.get("dst", ""))
+  direction = direction_of(event.get("rule", ""))
+  if direction == "egress":
+    subject = src
+  elif direction == "ingress":
+    subject = dst
+  else:
+    subject = {}
+  if subject.get("kind") != "pod":
+    # An address no pod has (a multicast destination, a link-local
+    # source): the pod is the one whose veth the program ran on.
+    ns, name = directory.by_endpoint.get(event.get("endpoint"), ("", ""))
+    subject = {"kind": "pod" if name else "", "namespace": ns, "name": name}
+  policies = []
+  if subject.get("kind") == "pod" and direction:
+    policies = directory.selecting(subject["namespace"], subject["name"],
+                                   direction.capitalize())
+  return {
+    "time": event.get("time_ns", 0) / 1e9,
+    "direction": direction or "other",
+    "src": src,
+    "dst": dst,
+    "proto": event.get("proto", ""),
+    "src_port": event.get("src_port", 0),
+    "dst_port": event.get("dst_port", 0),
+    "namespace": subject.get("namespace", ""),
+    "pod": subject.get("name", ""),
+    "policies": policies,
+    "zone": event.get("zone", ""),
+    "hook": event.get("hook", ""),
+    "rule_index": event.get("rule_index"),
+    "line": event.get("line", 0),
+    "endpoint": event.get("endpoint", ""),
+  }
+
+def _end(who):
+  if who["kind"] == "pod":
+    return f"{who['namespace']}/{who['name']}"
+  if who["kind"] == "node":
+    return f"node/{who['name']}"
+  return who["address"] or "?"
+
+def format_event(ev):
+  """One explained event as a line of `f-agent drops`."""
+  when = datetime.datetime.fromtimestamp(
+    ev["time"], datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+  port = (f":{ev['dst_port']}" if ev.get("dst_port") else "")
+  by = ",".join(ev["policies"]) or "-"
+  return (f"{when}  {ev['direction']:<7} {_end(ev['src'])} -> "
+          f"{_end(ev['dst'])}{port}/{ev['proto']}  "
+          f"policy {ev['namespace'] or '-'}/{by}  "
+          f"({ev['zone']} {ev['hook']} rule {ev['rule_index']})")
+
+class DropWatcher:
+  """Follows fd's drop events, explains and counts them."""
+
+  def __init__(self, fd, interval=1.0, keep=KEEP,
+               clock=time.monotonic):
+    self.fd = fd
+    self.interval = interval
+    self._lock = threading.Lock()
+    self._directory = Directory()
+    self._recent = collections.deque(maxlen=keep)
+    self._seq = 0
+    self._since = 0
+    self._counts = collections.Counter()
+    self._tally = {}
+    self.enabled = False
+    self._clock = clock
+    self.stop = threading.Event()
+    self._thread = None
+
+  def update(self, cluster, records):
+    """The cluster as this pass saw it (Agent.once)."""
+    directory = Directory(cluster, records)
+    with self._lock:
+      self._directory = directory
+
+  def poll(self):
+    """Ask fd once; the number of new events."""
+    reply = self.fd.call("drops", {"since": self._since}, timeout=5.0)
+    if reply.get("error"):
+      raise fdctl.FdProtocolError(reply["error"])
+    with self._lock:
+      directory = self._directory
+    explained = [explain(e, directory) for e in reply.get("events") or ()]
+    with self._lock:
+      self.enabled = bool(reply.get("enabled"))
+      self._tally = dict(reply.get("stats") or {})
+      self._since = reply.get("next", self._since)
+      for ev in explained:
+        self._seq += 1
+        ev["seq"] = self._seq
+        self._recent.append(ev)
+        self._counts[(ev["namespace"], ",".join(ev["policies"]),
+                      ev["direction"])] += 1
+    return len(explained)
+
+  def recent(self, since=0, limit=500):
+    """The kept events numbered after `since`, oldest first, and the
+    number to ask from next."""
+    with self._lock:
+      rows = [e for e in self._recent if e["seq"] > since][:limit]
+      nxt = rows[-1]["seq"] if rows else max(since, 0)
+      if since > self._seq:
+        rows = list(self._recent)[:limit]
+        nxt = rows[-1]["seq"] if rows else 0
+      return {"enabled": self.enabled, "events": rows, "next": nxt}
+
+  def samples(self):
+    """f_policy_drops_total and f_drop_events_total."""
+    with self._lock:
+      counts = dict(self._counts)
+      tally = dict(self._tally)
+      enabled = self.enabled
+    out = [metrics.Sample("f_policy_drops_total", n, namespace=ns,
+                          policy=pol, direction=d)
+           for (ns, pol, d), n in sorted(counts.items())]
+    if enabled:
+      for result in ("recorded", "suppressed", "lost"):
+        out.append(metrics.Sample("f_drop_events_total",
+                                  tally.get(result, 0), result=result))
+    return out
+
+  def route(self, path):
+    """`/drops?since=N&limit=M`, for the exporter."""
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+    since = int((query.get("since") or ["0"])[0])
+    limit = int((query.get("limit") or ["500"])[0])
+    return (200, json.dumps(self.recent(since, limit)) + "\n",
+            "application/json")
+
+  def run(self):
+    """Poll until stopped. fd's absence is waited out quietly."""
+    while not self.stop.is_set():
+      try:
+        self.poll()
+      except fdctl.FdUnreachable:
+        pass
+      except Exception as exc:  # noqa: BLE001 - the watcher must go on
+        LOG.debug("drops: %s", exc)
+      self.stop.wait(self.interval)
+
+  def start(self):
+    """Run in a thread of its own."""
+    self._thread = threading.Thread(target=self.run, name="drops",
+                                    daemon=True)
+    self._thread.start()
+
+  def close(self):
+    """Stop the thread."""
+    self.stop.set()
+    if self._thread is not None:
+      self._thread.join(timeout=5)
+
+def fetch(url, since=0, limit=500, timeout=5.0):
+  """GET the running agent's `/drops`."""
+  q = urllib.parse.urlencode({"since": since, "limit": limit})
+  with urllib.request.urlopen(f"{url}/drops?{q}", timeout=timeout) as r:
+    return json.loads(r.read().decode())
+
+def cli(argv=None, out=sys.stdout, get=fetch, sleep=time.sleep):
+  """`f-agent drops`: the recent policy drops on this node."""
+  ap = argparse.ArgumentParser(
+    prog="f-agent drops",
+    description="Recent NetworkPolicy drops on this node, with the pods "
+    "on both ends and the policies that isolate the refused one. Reads "
+    "the running agent (drop-events must be on).")
+  ap.add_argument("-f", "--follow", action="store_true",
+                  help="keep printing new drops")
+  ap.add_argument("-n", "--limit", type=int, default=50,
+                  help="at most this many recent drops (default 50)")
+  ap.add_argument("--json", action="store_true",
+                  help="one JSON object per drop")
+  ap.add_argument("--namespace", default="",
+                  help="only drops whose refused pod is in this namespace")
+  ap.add_argument("--url", default=f"http://127.0.0.1:{metrics.DEFAULT_PORT}",
+                  help="the agent's metrics endpoint")
+  ap.add_argument("--interval", type=float, default=1.0)
+  args = ap.parse_args(argv)
+  try:
+    reply = get(args.url, 0, 100000)
+  except (OSError, urllib.error.URLError) as exc:
+    print(f"f-agent drops: cannot reach the agent at {args.url}: {exc}",
+          file=sys.stderr)
+    return 2
+  if not reply.get("enabled"):
+    print("f-agent drops: drop events are off on this node; set "
+          "drop-events: \"on\" in the f-cni-config ConfigMap "
+          "(docs/observability.md)", file=sys.stderr)
+    return 1
+  events = reply.get("events") or []
+  if args.namespace:
+    events = [e for e in events if e.get("namespace") == args.namespace]
+  events = events[-args.limit:] if args.limit > 0 else events
+
+  def show(rows):
+    for e in rows:
+      if args.namespace and e.get("namespace") != args.namespace:
+        continue
+      print(json.dumps(e, sort_keys=True) if args.json
+            else format_event(e), file=out, flush=True)
+
+  show(events)
+  since = reply.get("next", 0)
+  while args.follow:
+    sleep(args.interval)
+    try:
+      reply = get(args.url, since, 1000)
+    except (OSError, urllib.error.URLError):
+      continue
+    show(reply.get("events") or [])
+    since = reply.get("next", since)
+  return 0

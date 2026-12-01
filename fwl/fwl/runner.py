@@ -19,7 +19,8 @@ from pathlib import Path
 from typing import Any
 
 from . import (
-  analyzer, ast, bpf_runner, emitter, endpoint_oracle, interpreter, log_abi,
+  analyzer, ast, bpf_runner, drop_abi, emitter, endpoint_oracle,
+  interpreter, log_abi,
   tunnel_oracle,
   netns_oracle,
   parser, pkt, service_lb, table_entries,
@@ -174,6 +175,9 @@ def _service_state(case: pkt.PktCase) -> interpreter.ServiceState:
 # The affinity maps, by family: an IPv4 client's entries go to the
 # first, an IPv6 client's to the second.
 _AFF_MAPS = (emitter.SVC_AFF_MAP, emitter.SVC6_AFF_MAP)
+# The maps a step's `advance` ages: the affinity entries, and the drop
+# events' one window, whose start is a timestamp too.
+_AGED_MAPS = _AFF_MAPS + ("fwl_drop_rl",)
 
 
 def _interp_flows(state: interpreter.ServiceState) -> tuple:
@@ -679,6 +683,10 @@ def _interpreter_oracle(
   )
   if log_diff:
     return OracleResult("interpreter", "fail", log_diff)
+  drop_diff = _check_drops(case.expected, result.drop_events,
+                           result.drop_stats, "interpreter")
+  if drop_diff:
+    return OracleResult("interpreter", "fail", drop_diff)
   return OracleResult("interpreter", "pass", "")
 
 
@@ -1005,6 +1013,11 @@ def _bpf_oracle(
     if log_diff:
       return OracleResult("bpf", "fail", log_diff)
 
+  if not endpoints and case.topology is None and tun is None:
+    drop_diff = _check_drops(case.expected, *_bpf_drops(result, program),
+                             "bpf")
+    if drop_diff:
+      return OracleResult("bpf", "fail", drop_diff)
   return OracleResult("bpf", "pass", "")
 
 
@@ -1153,9 +1166,13 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
   endpoint_ident = case.endpoint_ident
   endpoints = _case_endpoints(program, case)
   svc_state = _service_state(case)
+  # The node's drop-event budget, carried across the steps as the BPF
+  # oracle's window is, and moved by each step's `advance`.
+  drops = interpreter.DropLimiter(interpreter.drop_events_rate(program))
   for i, step in enumerate(case.sequence):
     want = _EXPECTED_TO_XDP[step.expected.get("bpf_action", "allow")]
     service_lb.age_affinity(svc_state.aff, step.advance)
+    drops.advance(step.advance)
     _apply_table_ops(program, tables, step)
     if step.endpoint_ident == "detach":
       endpoint_ident = None
@@ -1166,8 +1183,13 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
       geoip_data=(case.geoip_data or None), conntrack=ct, nat=nat,
       table_data=(tables or None), endpoint_ident=endpoint_ident,
       endpoint_addrs=case.endpoint_addrs, services=svc_state,
-      endpoints=endpoints,
+      endpoints=endpoints, drops=drops,
     )
+    drop_diff = _check_drops(step.expected, res.drop_events,
+                             res.drop_stats, "interpreter")
+    if drop_diff:
+      return OracleResult(
+        "interpreter", "fail", f"step {i} ({step.name}): {drop_diff}")
     svc_diff = _check_services(
       step.expected, res.service_stats, _interp_flows(svc_state),
       "interpreter")
@@ -1309,7 +1331,7 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
   # A step's `advance`: the program's clock cannot be moved, so every
   # affinity entry's timestamp is moved back instead, before the packet.
   step_ops = [
-    (t_up, t_del, {m: int(step.advance * 1e9) for m in _AFF_MAPS
+    (t_up, t_del, {m: int(step.advance * 1e9) for m in _AGED_MAPS
                    if f"{m} SEC" in c_source} if step.advance else {})
     for step, (t_up, t_del) in zip(case.sequence, step_ops)]
   try:
@@ -1403,6 +1425,11 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
           f"0x{e.zone_id:08X} resolves to {got!r}, but this object "
           f"was emitted for zone {emitted_zone!r}",
         )
+    drop_diff = _check_drops(step.expected, *_bpf_drops(res, program),
+                             "bpf")
+    if drop_diff:
+      return OracleResult(
+        "bpf", "fail", f"step {i} ({step.name}): {drop_diff}")
     expected_le = step.expected.get("log_events", [])
     if expected_le:
       bpf_log = [
@@ -1927,6 +1954,38 @@ def _slot_deltas_to_named(
     for slot, delta in slot_deltas.items()
     if slot in slot_to_name
   }
+
+
+def _check_drops(expected: dict, events, stats, oracle: str) -> str:
+  """Compare a packet's drop events and drop tally, each when asserted.
+
+  Both are complete claims: `drop_events` is every record the packet
+  wrote, every field of each; `drop_stats` every slot it moved.
+  """
+  if "drop_events" in expected:
+    want = expected["drop_events"]
+    got = [dataclasses.asdict(e) for e in events]
+    if want != got:
+      return f"{oracle}: drop_events {got}, expected {want}"
+  if "drop_stats" in expected:
+    want_s = {k: v for k, v in expected["drop_stats"].items() if v}
+    if want_s != stats:
+      return f"{oracle}: drop_stats {stats}, expected {want_s}"
+  return ""
+
+
+def _bpf_drops(result, program) -> tuple[list, dict]:
+  """A BPF run's drop events, their zone ids resolved through this
+  compilation's own table, and its tally by slot name."""
+  by_id = {
+    f"0x{zid:08X}": name for name, zid in
+    log_abi.zone_ids(emitter.emitting_zone_names(program)).items()
+  }
+  events = [dataclasses.replace(e, zone=by_id.get(e.zone, e.zone))
+            for e in result.drop_events]
+  stats = {drop_abi.STATS[k]: v for k, v in result.drop_deltas.items()
+           if k < len(drop_abi.STATS)}
+  return events, stats
 
 
 def _check_log_events(

@@ -1260,6 +1260,15 @@ _EXPECTED_KEYS = frozenset({
   # (`{remote: <address>, ident: N}`, or `none`); and the identity a
   # tunnel zone's @tc_ingress stamped on it (N, or `none`).
   "tunnel_stats", "encap", "carried_ident",
+  # Drop events: the `fwl_drop_events` records the packet wrote (the
+  # complete list, each a mapping of the fields `DROP_EVENT_KEYS` names,
+  # every one compared), and the `fwl_drop_stats` slots it moved (the
+  # complete set: {} for a packet no rule dropped).
+  "drop_events", "drop_stats",
+})
+DROP_EVENT_KEYS = frozenset({
+  "zone", "hook", "rule", "family", "proto", "src", "dst", "src_port",
+  "dst_port",
 })
 # v0.4 adds `conntrack`; Phase 5 adds `nat` (masquerade IP + pre-seeded
 # reply mappings) alongside the v0.1 `rate_limit` bucket state.
@@ -1745,6 +1754,35 @@ def _parse_affinity_seed(doc: dict) -> dict:
                                    seed=True)
 
 
+def _check_drop_expectations(doc: dict, expected: dict, where: str) -> None:
+  """`drop_events` / `drop_stats` where the BPF oracle reads them.
+
+  The plain tc run reads the drop ring; the endpoint, topology and
+  tunnel oracles do not, and an assertion only the interpreter checks
+  is no assertion.
+  """
+  if "drop_events" not in expected and "drop_stats" not in expected:
+    return
+  for key in ("endpoints", "topology", "tunnel"):
+    if doc.get(key) is not None:
+      raise ValueError(
+        f"{where}: drop events are read by the plain tc run, not by "
+        f"the oracle a case with `{key}` runs in")
+  events = expected.get("drop_events", [])
+  if not isinstance(events, list):
+    raise ValueError(f"{where}.drop_events is a list")
+  for j, ev in enumerate(events):
+    if not isinstance(ev, dict) or set(ev) != DROP_EVENT_KEYS:
+      raise ValueError(
+        f"{where}.drop_events[{j}] names every field: "
+        f"{', '.join(sorted(DROP_EVENT_KEYS))}")
+  stats = expected.get("drop_stats", {})
+  if not isinstance(stats, dict) or not set(stats) <= {
+      "recorded", "suppressed", "lost"}:
+    raise ValueError(
+      f"{where}.drop_stats is a mapping of recorded, suppressed, lost")
+
+
 def _parse_advance(raw, where: str) -> float:
   """A step's `advance`: seconds, not negative; 0 when absent."""
   if raw is None:
@@ -1921,6 +1959,11 @@ def load(path: Path) -> PktCase:
     # The netns oracle does not read the log ring; asserting events
     # there would be checked by one oracle only.
     raise ValueError("a topology case cannot assert log_events")
+  _check_drop_expectations(doc, doc["expected"], "expected")
+  for i, raw in enumerate(doc.get("sequence") or ()):
+    if isinstance(raw, dict) and isinstance(raw.get("expected"), dict):
+      _check_drop_expectations(doc, raw["expected"],
+                               f"sequence[{i}].expected")
 
   endpoints = _parse_endpoints(doc)
   source_addrs, sender = _parse_source(doc, endpoints)

@@ -1,0 +1,21 @@
+name: "a tunnel zone's drops are its decapsulation's"
+source_fw: |
+  table nodes {
+    kind = cidr4
+    value = ipv4
+    max = 64
+    source = "/var/lib/f/tables/nodes.txt"
+    writable = true
+  }
+  endpoints overlay { tunnel = nodes drop_events = on }
+
+  @tc_ingress(overlay)
+  allow
+
+hook: tc_ingress
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false
+  compile_error_pattern: "tunnel zone"

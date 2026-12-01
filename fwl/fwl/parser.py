@@ -12,6 +12,7 @@ from lark.exceptions import VisitError
 from lark.indenter import Indenter
 
 from . import ast
+from . import drop_abi
 from . import service_lb
 from .errors import FwlError, FwlException, Span
 
@@ -108,6 +109,30 @@ def _span(token_or_tree) -> Span:
   line = getattr(token_or_tree, "line", None) or 1
   column = getattr(token_or_tree, "column", None) or 1
   return Span(line=line, column=column)
+
+
+def _drop_events_rate(zone: str, value: str, span: Span) -> int:
+  """`drop_events = on | off | <records per second>`, as a rate (0 off).
+
+  `on` is `drop_abi.DEFAULT_RATE`. A rate is a whole number from 1 to
+  `drop_abi.MAX_RATE`: 0 would be `off` spelt as a number, and a rate
+  past the ring's capacity per second records nothing more, it only
+  loses more.
+  """
+  if value == "off":
+    return 0
+  if value == "on":
+    return drop_abi.DEFAULT_RATE
+  if value.isdigit() and 1 <= int(value) <= drop_abi.MAX_RATE:
+    return int(value)
+  raise FwlException(FwlError(
+    category="syntax",
+    message=(
+      f"endpoints '{zone}': drop_events is on, off, or records per "
+      f"second from 1 to {drop_abi.MAX_RATE}, not '{value}'"
+    ),
+    span=span,
+  ))
 
 
 # The attribute set a `table` declaration must carry, exactly.
@@ -528,6 +553,7 @@ class _ToAst(Transformer):
     masquerade6 = None
     tunnel = None
     sockets = None
+    drop_events = (0, None)
     seen: set[str] = set()
     for key, value, span in children[2:]:
       if key in seen:
@@ -567,14 +593,17 @@ class _ToAst(Transformer):
           ))
         sockets = (value, span) if value == "host" else None
         continue
+      if key == "drop_events":
+        drop_events = (_drop_events_rate(name, value, span), span)
+        continue
       if key not in switches:
         raise FwlException(FwlError(
           category="syntax",
           message=(
             f"endpoints '{name}': unknown attribute '{key}' (the "
-            f"attributes are services, services6, masquerade, "
-            f"masquerade6, snat_remote, sockets, source_check and "
-            f"tunnel)"
+            f"attributes are drop_events, services, services6, "
+            f"masquerade, masquerade6, snat_remote, sockets, "
+            f"source_check and tunnel)"
           ),
           span=span,
         ))
@@ -625,7 +654,8 @@ class _ToAst(Transformer):
       masquerade=masquerade, masquerade6=masquerade6,
       snat_remote=switches["snat_remote"],
       sockets=sockets[0] if sockets else None,
-      sockets_span=sockets[1] if sockets else None)
+      sockets_span=sockets[1] if sockets else None,
+      drop_events=drop_events[0], drop_events_span=drop_events[1])
 
   # Action tuples are 7-tuples:
   #   (Action, span, counter_name, log_sample, redirect_zone,

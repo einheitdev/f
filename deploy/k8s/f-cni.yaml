@@ -72,6 +72,17 @@
 # IPv4 only there. The nodes must forward IPv6
 # (net.ipv6.conf.all.forwarding=1). `ipv6: "0"` gives pods IPv4 only.
 #
+# Metrics: every node's f-agent serves Prometheus metrics -- fd's
+# counters and its own -- at :9890/metrics on the node's addresses, and
+# the pods carry the prometheus.io scrape annotations. `metrics-port`
+# moves it (change the annotation and the containerPort with it); "0"
+# turns it off. docs/observability.md lists every metric.
+# `drop-events: "on"` records each packet a NetworkPolicy drops (at most
+# 100 a second per node, or the number given), for
+# `kubectl -n kube-system exec ds/f -c agent -- f-agent drops` and the
+# f_policy_drops_total metric; off by default, and the policy is then
+# exactly what it is without it.
+#
 # Images: replace ghcr.io/einheitdev/f:0.7.0 and f-compiler:0.7.0 with what
 # `ci/build.py image` built (and `kind load docker-image`ed) or the
 # release workflow pushed. The agent runs in the compiler image because
@@ -175,6 +186,11 @@ data:
   #   mtu: "1450"
   # IPv6 for pods on a dual-stack cluster (on unless "0"):
   #   ipv6: "0"
+  # The node port f-agent serves /metrics on (default 9890, "0": off):
+  #   metrics-port: "9890"
+  # Record the policy's drops for `f-agent drops` ("on", or a rate a
+  # second; off by default):
+  #   drop-events: "on"
   # No file watcher and no compile in fd: the agent compiles and hands
   # fd the bundle (opcode 28, `fctl load`).
   fd.yaml: |
@@ -221,6 +237,13 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: f
+      # f-agent's metrics (docs/observability.md), for a Prometheus that
+      # discovers pods by these annotations. With the Prometheus
+      # Operator, use the PodMonitor in docs/observability.md instead.
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9890"
+        prometheus.io/path: /metrics
     spec:
       serviceAccountName: f-agent
       priorityClassName: system-node-critical
@@ -438,6 +461,24 @@ spec:
                   name: f-cni-config
                   key: ipv6
                   optional: true
+            - name: F_METRICS_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: metrics-port
+                  optional: true
+            - name: F_DROP_EVENTS
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: drop-events
+                  optional: true
+          # On the host network, so this is the node's port 9890. Named
+          # for a PodMonitor or ServiceMonitor to select.
+          ports:
+            - name: metrics
+              containerPort: 9890
+              protocol: TCP
           lifecycle:
             # Only a deletion of the DaemonSet removes the CNI
             # configuration and plugin (f_agent/uninstall.py).

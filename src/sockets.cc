@@ -2,6 +2,7 @@
 /// @brief Socket-level Services: attaching the bundle's cgroup programs.
 
 #include "f/sockets.h"
+#include "f/observe.h"
 
 #include <bpf/bpf.h>
 #include <fcntl.h>
@@ -335,6 +336,12 @@ auto SocketStatus(const SocketMgr& mgr, const ZoneBundleHandles& bundle)
   }
   j["hooks"] = hooks;
   j["attached"] = all;
+  // What the programs did: translations, selections, and the sockets of
+  // other namespaces they left alone.
+  if (bundle.sock_stats_fd >= 0) {
+    j["stats"] = NameSlots(kSockStatNames,
+                           ReadPerCpuSlots(bundle.sock_stats_fd));
+  }
   return j;
 }
 

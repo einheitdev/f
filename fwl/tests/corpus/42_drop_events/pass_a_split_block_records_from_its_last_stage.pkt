@@ -1,0 +1,24 @@
+name: "a block split into stages records a drop from any of them"
+# `chain` cuts the block into a tail-call pipeline; the helper is one
+# function of the object, and a drop in a later stage names the rule by
+# its index in the whole block.
+source_fw: |
+  endpoints pods { drop_events = on source_check = off }
+
+  @tc_ingress(pods)
+  allow if pkt.proto == udp
+  chain b
+  allow if pkt.proto == tcp and pkt.dst_port == 80
+  chain c
+  drop if pkt.proto == tcp and pkt.dst_port == 25
+  default allow
+
+hook: tc_ingress
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40000, dst_port=25)
+
+expected:
+  bpf_action: drop
+  drop_events:
+    - {zone: pods, hook: tc_ingress, rule: 2, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.1.20", src_port: 40000, dst_port: 25}
+  drop_stats: {recorded: 1}

@@ -1,0 +1,20 @@
+name: "a frame the source check drops is the check's, not a drop event"
+# The source check runs before the rules and has its own tally; a drop
+# event is a rule's or the default's. A forged frame moves the one and
+# not the other.
+source_fw: |
+  endpoints pods { drop_events = on }
+
+  @tc_ingress(pods)
+  default drop
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+test_packet:
+  builder: tcp(src_ip="10.244.0.99", dst_ip="10.244.1.20", src_port=40000, dst_port=80)
+
+expected:
+  bpf_action: drop
+  spoof_stats: {src4: 1}
+  drop_events: []
+  drop_stats: {}

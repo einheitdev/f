@@ -1,0 +1,19 @@
+name: "a zone without drop_events records nothing"
+# The same drop as pass_a_rule_drop_is_recorded, in a zone that does
+# not ask: no ring, no tally, and the object is the one it always was.
+source_fw: |
+  endpoints pods { source_check = off }
+
+  @tc_ingress(pods)
+  allow if pkt.proto == udp
+  drop if pkt.proto == tcp and pkt.dst_port == 22
+  default allow
+
+hook: tc_ingress
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40000, dst_port=22)
+
+expected:
+  bpf_action: drop
+  drop_events: []
+  drop_stats: {}

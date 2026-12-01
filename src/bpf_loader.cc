@@ -1483,6 +1483,9 @@ auto CloseZoneBundle(ZoneBundleHandles& handles) -> void {
   handles.endpoint_delivers = false;
   handles.endpoint_source_checked.clear();
   handles.endpoint_guard_fd = -1;
+  handles.svc_stats_fd = -1;
+  handles.drop_events_fd = -1;
+  handles.drop_stats_fd = -1;
   handles.endpoint_zone_ids.clear();
   handles.endpoint_nat_cfg.clear();
   handles.endpoint_nat6_cfg.clear();
@@ -1805,6 +1808,17 @@ auto LoadEndpointPrograms(
     }
     if (!guard_name.empty() && handles.endpoint_guard_fd < 0) {
       handles.endpoint_guard_fd = FindMap(obj, guard_name.c_str());
+    }
+    // Shared by every object of a Services zone, both families.
+    if (handles.svc_stats_fd < 0) {
+      handles.svc_stats_fd = FindMap(obj, "fwl_svc_stats");
+    }
+    // Pinned by name: one ring and one tally for every recording object.
+    if (handles.drop_events_fd < 0) {
+      handles.drop_events_fd = FindMap(obj, "fwl_drop_events");
+    }
+    if (handles.drop_stats_fd < 0) {
+      handles.drop_stats_fd = FindMap(obj, "fwl_drop_stats");
     }
     if (p.value("delivers", json::array()).is_array() &&
         !p["delivers"].empty()) {

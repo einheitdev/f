@@ -17,6 +17,7 @@
 #include <zmq.hpp>
 
 #include "f/bpf_loader.h"
+#include "f/drop_events.h"
 #include "f/bundle_guard.h"
 #include "f/conntrack_mgr.h"
 #include "f/egress_mgr.h"
@@ -27,6 +28,7 @@
 #include "f/link_watch.h"
 #include "f/nat_mgr.h"
 #include "f/neigh_mgr.h"
+#include "f/observe.h"
 #include "f/route_mgr.h"
 #include "f/protocol.h"
 #include "f/tables.h"
@@ -184,6 +186,17 @@ struct Engine {
 
   // Uptime tracking.
   uint64_t start_time_s = 0;
+
+  /// Every policy load attempted since this daemon started, and how it
+  /// went (f/observe.h): `fctl status`'s `reloads`, which f-agent
+  /// exports as metrics.
+  ReloadStats reloads;
+
+  /// The policy's drop events (f/drop_events.h): the ring's consumer,
+  /// rebound to the running bundle's ring every turn of the loop, and
+  /// the most recent events, named, for `drops`.
+  DropReader drop_reader;
+  DropEventLog drop_log;
 };
 
 // PID lock. Under /run/f, never /tmp: a root daemon writing a
@@ -257,6 +270,15 @@ auto DatapathArmed(const Engine& e) -> DatapathArming;
 auto ServiceLinkEvents(Engine& e, const LinkDrain& drain,
                        std::int64_t now_s, std::int64_t sweep_s = 30)
     -> std::vector<std::string>;
+
+/// The drop events' upkeep of the main loop: follow the running
+/// bundle's ring (a reload replaces it), drain it, and name and keep
+/// what it held. The count kept. Public for the tests.
+auto ServiceDropEvents(Engine& e) -> size_t;
+
+/// `drops` (opcode 29) for `payload`, `{"since": N, "max": M}`.
+auto DropEventsAnswer(Engine& e, std::string_view payload)
+    -> nlohmann::json;
 
 auto AcquirePidLock(const char* path, int* holder) -> int;
 

@@ -25,8 +25,9 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import drop_abi
 from . import log_abi
-from .interpreter import XdpAction
+from .interpreter import DropEvent, XdpAction
 
 
 class BpfUnavailable(RuntimeError):
@@ -87,6 +88,11 @@ class RunResult:
   # mark as the program left it (a tc run given a mark; None otherwise).
   tunnel_deltas: dict[int, int] = field(default_factory=dict)
   mark_out: int | None = None
+  # Drop events: the `fwl_drop_events` records this run wrote, and the
+  # `fwl_drop_stats` slots it moved (slot -> delta). Empty for an object
+  # of a zone without `drop_events`.
+  drop_events: list[DropEvent] = field(default_factory=list)
+  drop_deltas: dict[int, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -583,6 +589,7 @@ def _load_and_run_seq(
       ctypes.get_errno(), "bpf_object__open_file failed"
     )
   rb = None
+  drop_rb = None
   try:
     if libbpf.bpf_object__load(obj) != 0:
       raise OSError(
@@ -611,6 +618,9 @@ def _load_and_run_seq(
     prev_svc = read_percpu_slots(libbpf, obj, b"fwl_svc_stats")
     prev_masq = read_percpu_slots(libbpf, obj, b"fwl_masq_stats")
     prev_tun = read_percpu_slots(libbpf, obj, b"fwl_tun_stats")
+    prev_drop = read_percpu_slots(libbpf, obj, b"fwl_drop_stats")
+    drop_events: list[DropEvent] = []
+    drop_errors: list[str] = []
     for i, packet in enumerate(packets):
       if step_map_ops and i < len(step_map_ops) and step_map_ops[i]:
         updates, deletes = step_map_ops[i][:2]
@@ -626,6 +636,9 @@ def _load_and_run_seq(
       rb = _setup_ring_buffer(
         libbpf, obj, log_events, abi_errors
       ) if has_log else None
+      if drop_rb is None:
+        drop_rb = _setup_drop_ring(libbpf, obj, drop_events, drop_errors)
+      del drop_events[:]
       mark_out = None
       if mark is not None:
         action, out_packet, mark_out = bpf_prog_test_run_mark(
@@ -641,6 +654,15 @@ def _load_and_run_seq(
         raise RuntimeError(
           "fwl_log_events record rejected: " + abi_errors[0]
         )
+      if drop_rb:
+        libbpf.ring_buffer__consume(drop_rb)
+      if drop_errors:
+        raise RuntimeError(
+          "fwl_drop_events record rejected: " + drop_errors[0])
+      drop = read_percpu_slots(libbpf, obj, b"fwl_drop_stats")
+      drop_deltas = {k: v - prev_drop.get(k, 0) for k, v in drop.items()
+                     if v - prev_drop.get(k, 0)}
+      prev_drop = drop
 
       counter_deltas: dict[int, int] = {}
       if counter_slots > 0:
@@ -691,11 +713,15 @@ def _load_and_run_seq(
         nat_maps=nat_maps,
         tunnel_deltas=tun_deltas,
         mark_out=mark_out,
+        drop_events=list(drop_events),
+        drop_deltas=drop_deltas,
       ))
     return results
   finally:
     if rb:
       libbpf.ring_buffer__free(rb)
+    if drop_rb:
+      libbpf.ring_buffer__free(drop_rb)
     libbpf.bpf_object__close(obj)
 
 
@@ -875,6 +901,42 @@ def _setup_ring_buffer(libbpf, obj, log_events, abi_errors):
   if not rb:
     return None
   return rb
+
+
+def _setup_drop_ring(libbpf, obj, events, errors):
+  """A ring buffer consumer for `fwl_drop_events`, or None when the
+  object has none. Records the shared `drop_abi` decoder rejects are
+  collected in `errors` and raised by the caller, as for the log ring.
+  A record's zone is its id, `0x%08X`: the runner resolves it through
+  the compilation's own table, as it does a log event's."""
+  bpf_map = libbpf.bpf_object__find_map_by_name(obj, b"fwl_drop_events")
+  if not bpf_map:
+    return None
+  fd = libbpf.bpf_map__fd(bpf_map)
+
+  @_RING_BUFFER_SAMPLE_FN
+  def callback(ctx, data, size):
+    raw = ctypes.string_at(data, min(size, drop_abi.SIZE))
+    try:
+      ev = drop_abi.decode(raw)
+    except drop_abi.DropAbiError as exc:
+      errors.append(str(exc))
+      return 0
+    rule = ev["rule_index"]
+    events.append(DropEvent(
+      zone=f"0x{ev['zone_id']:08X}",
+      hook=drop_abi.HOOK_NAMES.get(ev["hook"], str(ev["hook"])),
+      rule="default" if rule == drop_abi.RULE_DEFAULT else rule,
+      family=ev["family"],
+      proto=drop_abi.proto_name(ev["proto"]) if ev["family"] else "0",
+      src=ev["src"], dst=ev["dst"],
+      src_port=ev["src_port"], dst_port=ev["dst_port"],
+    ))
+    return 0
+
+  _setup_drop_ring._active_cb = callback  # type: ignore[attr-defined]
+  rb = libbpf.ring_buffer__new(fd, callback, None, None)
+  return rb or None
 
 
 def read_percpu_slots(libbpf, obj, name: bytes,

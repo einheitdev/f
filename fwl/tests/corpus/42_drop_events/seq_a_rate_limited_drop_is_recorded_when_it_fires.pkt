@@ -1,0 +1,25 @@
+name: "a rate-limited drop rule is recorded only for the packets it drops"
+# `limited by` drops past its own budget; under it the rule does not
+# fire, the packet falls through, and there is no drop to record.
+source_fw: |
+  endpoints pods { drop_events = on source_check = off }
+
+  @tc_ingress(pods)
+  drop if pkt.proto == udp limited by rate_limit(1, per=src_ip)
+  default allow
+
+hook: tc_ingress
+sequence:
+  - name: "under the rule's budget: allowed"
+    builder: udp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=5000, dst_port=53)
+    expected:
+      bpf_action: allow
+      drop_events: []
+      drop_stats: {}
+  - name: "past it: dropped by rule 0, and recorded"
+    builder: udp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=5001, dst_port=53)
+    expected:
+      bpf_action: drop
+      drop_events:
+        - {zone: pods, hook: tc_ingress, rule: 0, family: 4, proto: udp, src: "10.244.0.10", dst: "10.244.1.20", src_port: 5001, dst_port: 53}
+      drop_stats: {recorded: 1}

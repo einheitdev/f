@@ -1,0 +1,21 @@
+name: "a drop in the zone's @tc_egress program names that hook"
+# Both of a zone's programs carry its zone id. The hook is what tells a
+# reader whether the sender's or the receiver's side refused it.
+source_fw: |
+  endpoints pods { drop_events = on }
+
+  @tc_egress(pods)
+  allow if pkt.proto == udp
+  allow if pkt.proto == tcp and pkt.dst_port == 80
+  drop if pkt.proto == tcp
+  default allow
+
+hook: tc_egress
+test_packet:
+  builder: tcp(src_ip="10.244.1.30", dst_ip="10.244.0.10", src_port=51000, dst_port=5432)
+
+expected:
+  bpf_action: drop
+  drop_events:
+    - {zone: pods, hook: tc_egress, rule: 2, family: 4, proto: tcp, src: "10.244.1.30", dst: "10.244.0.10", src_port: 51000, dst_port: 5432}
+  drop_stats: {recorded: 1}

@@ -103,6 +103,7 @@ def analyze(program: ast.Program) -> ast.Program:
   endpoint_zones = _collect_endpoint_zones(program, declared)
   _check_xdp_zone_bindings(program, declared, endpoint_zones)
   _imply_source_checks(program)
+  _check_drop_events(program)
   _bind_services(program)
   # TABLES.md: tables are bundle-global, so they resolve once over the
   # whole unit and before any per-zone pass — which is also what lets a
@@ -882,6 +883,55 @@ def _check_hook_constructs(
         ),
         span=span,
       ))
+
+
+def _check_drop_events(program: ast.Program) -> None:
+  """`drop_events` where a drop can be named, at one rate per bundle.
+
+  A drop event names the rule that dropped the packet by its position
+  in its block, which a Tier 1 block has and a Tier 2 body does not; a
+  tunnel zone's drops are its decapsulation's, which the attribute does
+  not record. The rate is the node's -- one window for every program --
+  so two zones asking for two rates would each be told the other's.
+  """
+  rates: dict[int, str] = {}
+  for e in program.endpoints:
+    if not e.drop_events:
+      continue
+    span = e.drop_events_span or e.span
+    if e.tunnel is not None:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"endpoints '{e.name}' has tunnel = {e.tunnel.name} and "
+          f"drop_events; a tunnel zone's drops are its decapsulation's, "
+          f"which drop events do not record"
+        ),
+        span=span,
+      ))
+    for zp in program.programs:
+      if zp.zone_name == e.name and zp.function is not None:
+        raise FwlException(FwlError(
+          category="semantic",
+          message=(
+            f"endpoints '{e.name}' has drop_events and a Tier 2 "
+            f"{zp.hook.kind} block; a drop event names the rule that "
+            f"dropped the packet, and a Tier 2 body has no rules"
+          ),
+          span=span,
+        ))
+    rates.setdefault(e.drop_events, e.name)
+  if len(rates) > 1:
+    named = ", ".join(f"'{z}' {r}" for r, z in sorted(rates.items()))
+    raise FwlException(FwlError(
+      category="semantic",
+      message=(
+        f"zones ask for different drop_events rates ({named}); the rate "
+        f"is the node's, one budget for every zone, so name one"
+      ),
+      span=next(e.drop_events_span or e.span for e in program.endpoints
+                if e.drop_events),
+    ))
 
 
 def _imply_source_checks(program: ast.Program) -> None:

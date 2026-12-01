@@ -687,6 +687,18 @@ auto HandleRequest(Engine& e, const std::string& req_str)
             p.zone, p.counters,
             p.counters_fd >= 0 ? &map : nullptr));
       }
+      // And the endpoints zones' programs, one per hook, each under the
+      // name of the hook it serves (`pods/tc_ingress`): a `count` in a
+      // tc block is the policy's as much as one in an @xdp block is.
+      // Only those that declare a counter, so a bundle without any
+      // answers what it always did.
+      for (const auto& p : e.zone_bundle.endpoint_programs) {
+        if (p.counters.slots.empty()) continue;
+        BpfCounterMap map(p.counters_fd);
+        zones.push_back(ReadZoneCounters(
+            std::format("{}/{}", p.zone, TcHookName(p.hook)), p.counters,
+            p.counters_fd >= 0 ? &map : nullptr));
+      }
       return ZoneCountersToJson(zones).dump();
     }
     case Cmd::kGetFwlRules: {
@@ -750,6 +762,9 @@ auto HandleRequest(Engine& e, const std::string& req_str)
       }
       return DetachEndpoint(e.endpoints, map.get(), ep_req->ifname,
                             addrs.get()).dump();
+    }
+    case Cmd::kGetDropEvents: {
+      return DropEventsAnswer(e, req_str.substr(1)).dump();
     }
     case Cmd::kEndpointList: {
       auto list = ListEndpoints(e.endpoints, e.zone_bundle);
@@ -939,6 +954,49 @@ auto ServiceLinkEvents(Engine& e, const LinkDrain& drain,
     dropped.insert(dropped.end(), d.begin(), d.end());
   }
   return dropped;
+}
+
+auto ServiceDropEvents(Engine& e) -> size_t {
+  if (!e.drop_reader.Bind(e.zone_bundle.drop_events_fd)) return 0;
+  e.drop_reader.Drain();
+  if (e.drop_reader.pending.empty()) return 0;
+  // The records' stamps are CLOCK_MONOTONIC; the offset to the wall
+  // clock, taken once per drain, puts them on the wall.
+  const auto wall = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  const auto mono = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  const size_t n = e.drop_reader.pending.size();
+  for (const auto& rec : e.drop_reader.pending) {
+    e.drop_log.Add(NameDropRecord(rec, e.zone_bundle, e.endpoints,
+                                  wall - mono));
+  }
+  e.drop_reader.pending.clear();
+  return n;
+}
+
+auto DropEventsAnswer(Engine& e, std::string_view payload)
+    -> nlohmann::json {
+  uint64_t since = 0;
+  size_t max = 512;
+  if (!payload.empty()) {
+    const auto j = json::parse(payload, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) {
+      return json{{"error", "payload is {\"since\": N, \"max\": M}"}};
+    }
+    if (j.contains("since") && j["since"].is_number_unsigned()) {
+      since = j["since"].get<uint64_t>();
+    }
+    if (j.contains("max") && j["max"].is_number_unsigned()) {
+      max = std::min<size_t>(j["max"].get<size_t>(), 4096);
+    }
+  }
+  // What the ring held when asked, so an answer is never a turn late.
+  ServiceDropEvents(e);
+  const auto stats = ReadPerCpuSlots(e.zone_bundle.drop_stats_fd);
+  return DropEventsReply(e.drop_log, since, max,
+                         e.zone_bundle.drop_events_fd >= 0, stats,
+                         e.drop_reader.decode_errors);
 }
 
 auto AttachEgressMgr(Engine& e, std::string_view bundle_dir) -> void {
@@ -1608,6 +1666,7 @@ auto EngineRun(Engine& e, std::stop_token stop)
       }
       ServiceLinkEvents(e, drain,
                         static_cast<std::int64_t>(CurrentTimeS()));
+      ServiceDropEvents(e);
 
       if (items[0].revents & ZMQ_POLLIN) {
         zmq::message_t request;
@@ -1851,6 +1910,10 @@ auto GetFullState(const Engine& e) -> nlohmann::json {
         e.confirm.deadline_s -
         static_cast<std::int64_t>(CurrentTimeS());
   }
+  // Every policy load since this daemon started: what a metrics
+  // exporter needs to say "the agent's last compile was refused" without
+  // reading the journal.
+  j["reloads"] = ReloadStatsToJson(e.reloads);
   j["autoreload"] = e.watcher.running.load();
   j["autoreload_interval_s"] =
       static_cast<int64_t>(e.watcher.interval.count());

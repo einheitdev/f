@@ -1,0 +1,37 @@
+name: "a Service with no backend refuses the connection, which is not a policy drop"
+# The refusal is the Services translation's -- an ICMP unreachable
+# sent back to the client, counted as no_backend -- and the rules never
+# saw the packet, so nothing is recorded though the block's default is
+# drop.
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services drop_events = on source_check = off }
+
+  @tc_ingress(pods)
+  default drop
+
+hook: tc_ingress
+table_data:
+  services: ["10.96.0.10:80/tcp=7"]
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40000, dst_port=80, syn=true)
+
+expected:
+  bpf_action: redirect
+  service_stats: {no_backend: 1}
+  drop_events: []
+  drop_stats: {}

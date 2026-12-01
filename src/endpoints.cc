@@ -2,6 +2,7 @@
 /// @brief Endpoints attached at runtime (IV-A4); see f/endpoints.h.
 
 #include "f/endpoints.h"
+#include "f/observe.h"
 
 #include <arpa/inet.h>
 #include <net/if.h>
@@ -1067,6 +1068,12 @@ auto ListEndpoints(EndpointMgr& mgr, const ZoneBundleHandles& bundle)
   reply["source_check"] = checked;
   if (bundle.endpoint_guard_fd >= 0) {
     reply["spoofed"] = ReadGuardStats(bundle.endpoint_guard_fd);
+  }
+  // Services: what the translations did since the bundle was loaded,
+  // `filtered` included where some frontend is classified by source.
+  if (bundle.svc_stats_fd >= 0) {
+    const auto slots = ReadPerCpuSlots(bundle.svc_stats_fd);
+    reply["services"] = NameSlots(kSvcStatNames, slots);
   }
   // Masquerade: each translating zone's address, as its programs read
   // it ("" for none).

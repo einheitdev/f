@@ -19,6 +19,7 @@ import re
 
 from . import analyzer
 from . import ast
+from . import drop_abi
 from . import log_abi
 from . import splitter
 from .errors import FwlError, FwlException
@@ -558,6 +559,38 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     lifetime=MapLifetime.POLICY,
     lifetime_why=(
       "a tally of what the running programs dropped. A reload starts it "
+      "again, as it starts the zone counters"
+    ),
+  ),
+  _MapKind(
+    r"fwl_drop_events", MapScope.SHARED,
+    "drop events: one ring buffer for the bundle, written by every "
+    "program of a zone with `drop_events`; each record carries its "
+    "zone id and hook, so one consumer reads them all",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "an unconsumed record names a rule by its index in the "
+      "compilation that wrote it; read against the next policy it names "
+      "the wrong rule"
+    ),
+  ),
+  _MapKind(
+    r"fwl_drop_rl", MapScope.SHARED,
+    "drop events: the one window of the node's rate, shared by every "
+    "recording program so the budget is the node's",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "a second's budget; the next policy starts its own"
+    ),
+  ),
+  _MapKind(
+    r"fwl_drop_stats", MapScope.SHARED,
+    "drop events: per-CPU counts of records written, suppressed by the "
+    "rate and lost to a full ring. A property of the node's datapath, "
+    "read as one figure",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "a tally of what the running programs did. A reload starts it "
       "again, as it starts the zone counters"
     ),
   ),
@@ -1752,6 +1785,33 @@ static __always_inline int fwl_ep_source_ok(struct __sk_buff *ctx) {
 """
 
 _EP_GUARD_CALL = "  if (!fwl_ep_source_ok(ctx)) return TC_ACT_SHOT;\n"
+
+# Drop events: the return every policy drop of a recording object takes
+# instead of `return XDP_DROP;` (`drop_abi.HELPER_TEMPLATE`).
+DROP_EVENT_RETURN = "return fwl_drop_event(ctx, {rule});"
+
+
+def drop_events_rate(zp: ast.ZoneProgram,
+                     endpoints: list[ast.EndpointsDecl]) -> int:
+  """The `drop_events` rate of `zp`'s zone; 0 when it records none."""
+  if zp.hook.kind not in (ast.HOOK_TC_INGRESS, ast.HOOK_TC_EGRESS):
+    return 0
+  decl = next((e for e in endpoints if e.name == zp.zone_name), None)
+  return decl.drop_events if decl is not None else 0
+
+
+def _record_drops(text: str, rule: int | None) -> str:
+  """`text` (one rule's C, or the default's) with its policy drop
+  returning through the drop-event helper. `rule` None is the default.
+
+  A Tier 1 rule's C returns XDP_DROP only for its own `drop` (a
+  rate-limited one's included): a tc block carries no NAT rule, and the
+  Services, masquerade and source-check refusals are in helpers, not in
+  a rule's text.
+  """
+  ret = DROP_EVENT_RETURN.format(
+    rule="FWL_DROP_DEFAULT" if rule is None else rule)
+  return text.replace("return XDP_DROP;", ret)
 
 
 def source_checked(zp: ast.ZoneProgram,
@@ -9303,6 +9363,11 @@ def _emit_zone_source(
                       or tun_zone is not None)
                   else "")
   guard_decl = _maybe_pin(_EP_GUARD_DECL, pinned_shared) if guarded else ""
+  # Drop events: only in a zone that asks, so every other object is
+  # what it was before they existed.
+  drop_rate = drop_events_rate(zp, endpoints or []) if target.is_tc else 0
+  drop_decl = (_maybe_pin(drop_abi.c_decl(drop_rate), pinned_shared)
+               if drop_rate else "")
 
   # Phase 5 NAT. Emit the maps + helpers when this program uses NAT, or
   # when forced (a bundle where some other zone does — so return traffic
@@ -9453,6 +9518,10 @@ def _emit_zone_source(
   route_helpers += ep_helpers
   if guarded:
     route_helpers += _EP_GUARD_HELPERS
+  if drop_rate:
+    route_helpers += drop_abi.helper(
+      zone_name, drop_abi.HOOK_TC_INGRESS
+      if zp.hook.kind == ast.HOOK_TC_INGRESS else drop_abi.HOOK_TC_EGRESS)
 
   # Tier 2 bucket helpers come after the counter array they may tick
   # the overflow slot in, and before any body that calls them.
@@ -9547,7 +9616,7 @@ def _emit_zone_source(
     f"{log_decl}{log_sample_decl}{counter_decl}{rl_maps}{geoip_block}"
     f"{table_block}{conntrack_decl}{nat_decl}{devmaps}{rl_t2_block}"
     f"{endpoint_decl}{ep_addr_decl}{ep_decl}{guard_decl}{svc_decl}"
-    f"{tun_decl}"
+    f"{tun_decl}{drop_decl}"
   )
 
   if plan.split:
@@ -9555,6 +9624,7 @@ def _emit_zone_source(
     programs = _emit_split_programs(
       names, zp, plan, counter_slots, ct_create, zone_name,
       tc_pull + prelude, nat_denat, redirect_create,
+      drop_events=bool(drop_rate),
     )
     if route_out is not None:
       programs = route_out(programs)
@@ -9595,9 +9665,14 @@ char _license[] SEC("license") = "GPL";
     body = "".join(
       _emit_rule(names, r, i, counter_slots, ct_create, zone_name,
                  redirect_create)
+      if not drop_rate else _record_drops(
+        _emit_rule(names, r, i, counter_slots, ct_create, zone_name,
+                   redirect_create), i)
       for i, r in enumerate(zp.rules)
     )
     final_stmt = _emit_final_stmt(zp, ct_create)
+    if drop_rate:
+      final_stmt = _record_drops(final_stmt, None)
   if route_out is not None:
     body = route_out(body)
     final_stmt = route_out(final_stmt)
@@ -9780,6 +9855,7 @@ def _emit_split_programs(
   prelude: str,
   nat_denat: str,
   redirect_create: str = "",
+  drop_events: bool = False,
 ) -> str:
   """Emit the N `fwl_stage_i` programs of a split pipeline (v0.4 § 6.6).
 
@@ -9818,11 +9894,17 @@ def _emit_split_programs(
         _emit_rule(
           names, zp.rules[i], i, counter_slots, ct_create, zone_name,
           redirect_create,
-        )
+        ) if not drop_events else _record_drops(_emit_rule(
+          names, zp.rules[i], i, counter_slots, ct_create, zone_name,
+          redirect_create,
+        ), i)
         for i in range(lo, hi)
       )
       if stage.is_last:
-        tail = f"  {_emit_final_stmt(zp, ct_create)}\n"
+        final = _emit_final_stmt(zp, ct_create)
+        if drop_events:
+          final = _record_drops(final, None)
+        tail = f"  {final}\n"
       else:
         tail = (
           f"  bpf_tail_call(ctx, &{stages_map}, {stage.index + 1});\n"

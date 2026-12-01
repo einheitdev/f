@@ -861,6 +861,14 @@ class EndpointsDecl:
   # cgroup; the per-packet translation at the veth is unchanged.
   sockets: str | None = None
   sockets_span: "Span | None" = None
+  # Drop events (`{ drop_events = on | <rate> }`): the zone's tc
+  # programs record each packet a rule or the default drops into the
+  # bundle's `fwl_drop_events` ring, at most this many per second across
+  # the node, and count what they recorded, suppressed and lost
+  # (`fwl/drop_abi.py`). 0, the default, records nothing and emits
+  # nothing: the zone's objects are what they were without it.
+  drop_events: int = 0
+  drop_events_span: "Span | None" = None
 
   @property
   def translates_addresses(self) -> bool:

@@ -16,6 +16,8 @@ import struct
 # include/f/protocol.h; tests/test_protocol.cc pins these numbers.
 OPS = {
   "status": 3,
+  "fwl_counters": 12,
+  "fwl_rules": 13,
   "table_add": 19,
   "table_del": 20,
   "table_replace": 21,
@@ -25,6 +27,7 @@ OPS = {
   "endpoint_detach": 26,
   "endpoint_list": 27,
   "load_bundle": 28,
+  "drops": 29,
 }
 
 _MORE = 0x01

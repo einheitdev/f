@@ -2607,6 +2607,63 @@ The interpreter models both steps from this section (`interpreter.decapsulate`, 
 
 What the oracles cannot prove: that the stamp survives from the device to the pod's veth across `fd`'s real attachment, routing between real nodes, MTU and GSO, or the agent's node map. `tests/system/test_encap.py` runs the real `fd` on two nodes joined only by a router: 10/10 under tcx and clsact.
 
+## Drop events -- why a pod's packet was dropped
+
+A counter says how many packets a policy dropped; it cannot say whose. An endpoints zone declared with `drop_events` has its tc programs record each packet a rule or the zone's default drops, with the rule, the program and the packet, into one ring buffer for the bundle, so a consumer -- `fd`, and through it f-agent on a Kubernetes node -- can say which pod's packet to which pod was refused, by what. The log action (§ 6.8) is not this: it is a rule of its own, evaluated beside the drop, and its record names neither the hook nor an IPv6 address.
+
+### Construct
+
+```
+endpoints pods { drop_events = on }       # at most 100 records a second
+endpoints pods { drop_events = 20 }       # at most 20
+endpoints pods { drop_events = off }      # the default: nothing recorded
+```
+
+`on` is 100. A number is records per second, 1 to 1000000. Refused: any other value (`drop_events is on, off, or records per second ...`); the attribute on a tunnel zone, whose drops are its decapsulation's; on a zone with a Tier 2 block, which has no rule for a record to name; and two zones asking for two rates, because the rate is the node's (below).
+
+### What is recorded
+
+A packet dropped by a `drop` rule of the zone's `@tc_ingress` or `@tc_egress` block (a `drop ... limited by` rule when it fires), or by the block's `default drop`. Nothing else: the source check's drops (§ Source addresses) have their tally, `fwl_ep_guard`; a Service with no backend, a masquerade refusal and a tunnel's refusals have theirs (`fwl_svc_stats`, `fwl_masq_stats`, `fwl_tun_stats`). A frame that is neither IPv4 nor IPv6 leaves the block before its rules and is never a policy drop.
+
+The record is the packet as the rules saw it -- after a Services translation, so a refused connection to a ClusterIP names the backend the rules judged -- read from the frame by the helper the drop returns through, not from the block's own parse: an IPv6 packet at an IPv4 policy's default is recorded with its IPv6 addresses.
+
+### The record (v1)
+
+`fwl/fwl/drop_abi.py` states the layout once, for the C the emitter writes and for every consumer (`include/f/drop_events.h` in `fd`). 72 bytes, little-endian:
+
+| offset | field | |
+|---|---|---|
+| 0 | `magic` u32 | `0x46445250` ("FDRP"); a consumer refuses any other |
+| 4 | `version` u16 | 1 |
+| 6 | `event_size` u16 | 72 |
+| 8 | `timestamp_ns` u64 | `bpf_ktime_get_ns()` (CLOCK_MONOTONIC) |
+| 16 | `zone_id` u32 | the zone's id (§ 6.8, `manifest.json` `zone_ids`) |
+| 20 | `rule_index` u32 | the rule's position in its block, every rule counted; `0xFFFFFFFF` for the default |
+| 24 | `ifindex` u32 | the interface the program ran on (a pod's veth) |
+| 28 | `hook` u8 | 1 `tc_ingress`, 2 `tc_egress` |
+| 29 | `family` u8 | 4, 6, or 0 |
+| 30 | `proto` u8 | the IP protocol (the IPv6 next header) |
+| 32 | `src_port`, `dst_port` u16 | host order; 0 unless TCP or UDP (and an IPv4 packet's first fragment) |
+| 36 | `src`, `dst` 16 bytes each | network order, an IPv4 address in the first four |
+
+The rule index is the one the manifest's rule table and `fd`'s `rules` give: `(zone_id, hook, rule_index)` names a rule of a running bundle.
+
+### The rate, and the tally
+
+One window for the node (`fwl_drop_rl`, shared by every recording program): it opens at the first drop after the last one closed, lasts a second, and holds the rate's records; a drop past them is dropped all the same and counted `suppressed`. The ring (`fwl_drop_events`) is 256 KiB, about 3200 records; a record it has no room for is counted `lost`. `fwl_drop_stats` (per-CPU) counts `recorded`, `suppressed` and `lost`, so the three add up to every policy drop of the recording zones. The window's count is read and raised without a lock, so concurrent CPUs may record a few more than the rate.
+
+### Byte identity
+
+A zone without the attribute (or with `off`) emits exactly what it did before the attribute existed: no map, no helper, every drop a plain `return TC_ACT_SHOT;`. Held over the corpus by comparing every emitted object with the previous compiler's.
+
+### `.pkt` additions
+
+`expected.drop_events` is the complete list of records a packet wrote, each with every field: `zone`, `hook`, `rule` (an index, or `default`), `family`, `proto`, `src`, `dst`, `src_port`, `dst_port`. `expected.drop_stats` is the complete set of `fwl_drop_stats` slots it moved (`{}` for a packet no rule dropped). Both are read by the plain tc run, so a case with `endpoints:`, `topology:` or `tunnel:` cannot carry them. A sequence's `advance` moves the window as it ages affinity entries.
+
+### What the oracles prove, and what they do not
+
+The interpreter models the record from the packet's fields and the window as a clock moved by `advance`; the BPF oracle reads the ring and the tally after each run, and resolves the zone through the compilation's own table. `fwl/tests/unit/test_drop_events.py` plants the defects -- an object that records nothing, one naming the next rule, the wrong hook, the ports at the wrong offset, IPv6 addresses cut short, a window that never reopens, a record counted as suppressed, a model without the rate -- and requires the corpus (`fwl/tests/corpus/42_drop_events`) to go red. A ring filling up (`lost`) is not reachable from one test run.
+
 ## Compilation
 
 The two constructs activate parse paths the same way v0.2 fields do:

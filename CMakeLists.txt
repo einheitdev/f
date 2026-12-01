@@ -336,6 +336,7 @@ add_library(libf-engine STATIC
   src/bundle_guard.cc
   src/bundle_verify.cc
   src/config.cc
+  src/drop_events.cc
   src/engine.cc
   src/health.cc
   src/reload.cc
@@ -345,6 +346,7 @@ add_library(libf-engine STATIC
   src/link_watch.cc
   src/nat_mgr.cc
   src/neigh_mgr.cc
+  src/observe.cc
   src/route_mgr.cc
   src/services.cc
   src/sockets.cc
