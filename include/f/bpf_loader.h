@@ -414,6 +414,10 @@ struct ZoneBundleHandles {
   /// per-CPU, `kSvcStatNames` in f/observe.h), or -1 when no endpoints
   /// zone names a frontend table.
   int svc_stats_fd = -1;
+  /// Drop events: the bundle's `fwl_drop_events` ring and its tally
+  /// (`fwl_drop_stats`), or -1 when no endpoints zone records drops.
+  int drop_events_fd = -1;
+  int drop_stats_fd = -1;
   /// The manifest's `zone_ids` for the endpoints zones: the id an
   /// address entry carries, which a delivery compares against the zone
   /// its policy named.

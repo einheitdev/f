@@ -156,6 +156,14 @@ enum class Cmd : uint8_t {
   /// Refused while a confirmed reload is waiting, whose way back must
   /// not move under it.
   kLoadBundle = 28,
+
+  /// The policy's recent drop events (f/drop_events.h): `{"since": N,
+  /// "max": M}`, both optional. The events numbered after `since`,
+  /// oldest first, each named -- zone, hook, rule, endpoint -- and the
+  /// next number to ask from; whether the running bundle records drops
+  /// at all, and its tally of records written, suppressed by the rate
+  /// and lost to a full ring. What f-agent's `drops` reads.
+  kGetDropEvents = 29,
 };
 
 }  // namespace f
