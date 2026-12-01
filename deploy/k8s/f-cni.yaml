@@ -12,6 +12,9 @@
 # kubeadm: no CNI applied) whose controller manager allocates node pod
 # CIDRs (`--allocate-node-cidrs`, the kind and kubeadm default with a
 # pod subnet). f-cni takes each node's addresses from Node.spec.podCIDR.
+# On Google Kubernetes Engine (Standard), docs/gke.md: the cni-bin
+# volume at /home/kubernetes/bin, `routes: "0"`, and a node-pool taint
+# the agent removes (f.einheit.dev/agent-not-ready).
 #
 # One DaemonSet pod per node, on the host network:
 #

@@ -16,6 +16,7 @@ Two audiences, and they want opposite things. Somebody commissioning a box wants
 | looking for a config key | [reference/system-yaml.md](reference/system-yaml.md) |
 | in trouble | [recovery.md](recovery.md) — the ways this has actually gone wrong, and what to do |
 | running f as a Kubernetes cluster's CNI | [kubernetes.md](kubernetes.md) — f-cni, f-agent, NetworkPolicy, and what is not done yet |
+| running f as the CNI of a Google Kubernetes Engine cluster | [gke.md](gke.md) — the install, step by step, and what was verified there |
 
 ## The FWL language
 

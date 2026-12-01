@@ -18,6 +18,7 @@ python3 tests/e2e/kind_conformance.py \
 - It prints, per suite, how many specs passed, failed, were skipped by the list and skipped themselves at run time, and names every failure. `results.json` in `--work` holds the same with each failure's message; `e2e.log` holds ginkgo's transcript.
 - `--focus REGEX` narrows the run (the skip list still applies), for re-running one failure.
 - `--node-storage DIR` keeps each node's containerd, and so the few GB of images the suites pull, in `DIR/<role>` instead of docker's storage. It is written as root; remove it with `sudo rm -rf` afterwards. Without it a nearly full `/var` fails a run with `ImagePullBackOff` ("no space left on device"), which then reads as every spec failing.
+- `--kubeconfig PATH` runs the suites against a cluster that already has f -- a managed one, such as GKE ([gke.md](gke.md)) -- in the caller's environment, so the kubeconfig's credential plugin (`gke-gcloud-auth-plugin`) works; `--kind` is not needed, nothing is deployed or deleted, and the test binaries are the upstream release the server's version is built from (`v1.36.4` for `v1.36.4-gke.2377000`). Results [below](#google-kubernetes-engine).
 - kind needs more than the default 128 inotify instances (`sysctl fs.inotify.max_user_instances=1024`), or kubelet fails with `inotify_init: too many open files` and kubeadm times out.
 
 ## What runs
@@ -133,3 +134,23 @@ The first run, against f 0.7.0 as released (with `--num-nodes` not yet passed, s
 - **A Service with no endpoint timed out instead of refusing** (2 specs: "rejected when no endpoints exist", "rejected for evicted pods"). The datapath dropped the packet. It now answers a pod with ICMP port unreachable from the ClusterIP, as kube-proxy's REJECT does, so `connect()` fails at once with `ECONNREFUSED` (`fwl_svc_reject` in `fwl/fwl/emitter.py`; docs/FWL_V04_SPEC.md § Services). A NodePort with no backend still drops.
 
 The other three were the documented limits above.
+
+## Google Kubernetes Engine
+
+The same two suites against a GKE Standard cluster with f as its CNI, installed as [gke.md](gke.md) says, with `--kubeconfig` (no kind, nothing deployed by the harness). Run 2026-12-01, branch `gke`, GKE 1.36.4-gke.2377000 (Container-Optimized OS, kernel 6.12), `e2e.test` of v1.36.4 (50 NetworkPolicy and 51 Services specs in scope), `fd` 0.8.0 as released, the branch's agent, `routing: native` with `routes: "0"`, NodePorts on. Unlike the kind runs kube-proxy is installed, as GKE installs it: f translates first, so it carries none of the suites' traffic (the second row removes it).
+
+```
+$ PATH=<dir with gke-gcloud-auth-plugin>:$PATH python3 tests/e2e/kind_conformance.py \
+    --kubeconfig ~/.kube/config --kubectl $(command -v kubectl) --work /tmp/f-gke
+```
+
+| cluster | NetworkPolicy | Services | skipped by the list | skipped at run time |
+|---|---|---|---|---|
+| two nodes, kube-proxy installed | 45 passed, 0 failed | 46 passed, 0 failed | 5 + 3 (SCTP, `[Disruptive]`) | 2 |
+| two nodes, kube-proxy removed | 45 passed, 0 failed | 46 passed, 0 failed | 5 + 3 | 2 |
+| three nodes, kube-proxy installed | 45 passed, 0 failed | 47 passed, 0 failed | 5 + 3 | 1 |
+
+Skipped at run time: "should be possible to connect to a service via ExternalIP when the external IP is not assigned to a node" -- GKE runs the `DenyServiceExternalIPs` admission plugin, so the spec cannot make its Service -- and, on two nodes, "should implement NodePort and HealthCheckNodePort correctly when ExternalTrafficPolicy changes" (three schedulable nodes). On three nodes that spec ran for the first time anywhere and failed: from a hostNetwork pod on a node without an endpoint, the node's own `Local` NodePort refused, where kube-proxy short-circuits the node's own traffic (`--src-type LOCAL`) to every endpoint. Fixed on the branch (`agent/f_agent/services.py`: a `Local` NodePort is classified by source, the node's own addresses reaching every backend, everything else this node's, so a pod is still refused as "should fallback to local terminating endpoints ... externalTrafficPolicy=Local" requires); the third row is with the fix.
+
+The `[sig-network] LoadBalancers` specs (`[Feature:LoadBalancer]`), which need a cloud load balancer and so never ran on kind, were run with ginkgo directly (`--ginkgo.focus='\[sig-network\] LoadBalancers'`, the same skips) against the three-node cluster: 15 of 17 passed with the final agent (and 15 of 18 with the three-node Services spec added, on the agent before the fix): `Cluster` and `Local` LoadBalancers reached from outside and from pods, TCP and UDP, changing type and ports, one created without a NodePort, source ranges, session affinity and switching it, UDP kept while the server pod cycles on the same and on another node, the cleanup finalizer, and `Local` targeting only the nodes with endpoints. The two failures are "should not have connectivity disruption during rolling update" with `externalTrafficPolicy` `Cluster` and `Local`: between 34% and 79% of the requests the test runner sent to the load balancer during a DaemonSet rolling update succeeded (lowest with six specs running at once), against a 95% threshold. They are not f's: run alone with f's NodePort translation turned off (kube-proxy serving the load balancer) the `Cluster` spec reached 72%, and with f removed altogether -- GKE's own CNI and kube-proxy -- 78%, failing the same way. Not investigated further.
+
