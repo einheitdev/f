@@ -116,7 +116,7 @@ def _span(token_or_tree) -> Span:
 # default at all.
 _TABLE_ATTRS = frozenset(
   {"kind", "max", "source", "ttl", "writable", "value", "backends",
-   "slots"}
+   "slots", "origins"}
 )
 
 # A table is either fed from outside (`source`) or written by rules
@@ -206,17 +206,20 @@ def _table_value(name: str, kind: str, attrs: dict) -> str | None:
   return value
 
 
-def _table_service_attrs(name: str, kind: str, attrs: dict,
-                         span: Span) -> tuple[str | None, int | None]:
-  """`backends` and `slots` of a Service frontend table, validated.
+def _table_service_attrs(
+  name: str, kind: str, attrs: dict, span: Span
+) -> tuple[str | None, int | None, str | None]:
+  """`backends`, `slots` and `origins` of a Service frontend table.
 
   A frontend table (`kind = service`) names the backend table its
   service numbers index and, optionally, the size of each service's
-  selection table; no other kind takes either. A frontend's value is
-  its service number, so `value` is not written on one.
+  selection table and the origin table that classifies the sources of
+  a frontend marked `+origins`; no other kind takes any of them. A
+  frontend's value is its service number, so `value` is not written
+  on one.
   """
   frontend = kind in ast.TABLE_FRONTEND_KINDS
-  for key in ("backends", "slots"):
+  for key in ("backends", "slots", "origins"):
     if key in attrs and not frontend:
       raise FwlException(FwlError(
         category="syntax",
@@ -228,7 +231,7 @@ def _table_service_attrs(name: str, kind: str, attrs: dict,
         span=_span(attrs[key]),
       ))
   if not frontend:
-    return None, None
+    return None, None, None
   back_kind = ast.TABLE_FRONTEND_KINDS[kind]
   if "value" in attrs:
     raise FwlException(FwlError(
@@ -278,7 +281,20 @@ def _table_service_attrs(name: str, kind: str, attrs: dict,
         ),
         span=_span(stok),
       ))
-  return str(tok), slots
+  origins = None
+  otok = attrs.get("origins")
+  if otok is not None:
+    if otok.type != "IDENTIFIER":
+      raise FwlException(FwlError(
+        category="syntax",
+        message=(
+          f"table '{name}' needs a table name for 'origins', got "
+          f"'{otok}'"
+        ),
+        span=_span(otok),
+      ))
+    origins = str(otok)
+  return str(tok), slots, origins
 
 
 _PROTO_FROM_KEYWORD = {
@@ -592,9 +608,13 @@ class _ToAst(Transformer):
       services=services,
       backends=(ast.TableRef(name="", span=services.span)
                 if services is not None else None),
+      origins=(ast.TableRef(name="", span=services.span)
+               if services is not None else None),
       services6=services6,
       backends6=(ast.TableRef(name="", span=services6.span)
                  if services6 is not None else None),
+      origins6=(ast.TableRef(name="", span=services6.span)
+                if services6 is not None else None),
       masquerade=masquerade, masquerade6=masquerade6,
       snat_remote=switches["snat_remote"],
       sockets=sockets[0] if sockets else None,
@@ -859,9 +879,13 @@ class _ToAst(Transformer):
         span=span,
       ))
     value = _table_value(name, kind, attrs)
-    backends, slots = _table_service_attrs(name, kind, attrs, span)
+    backends, slots, origins = _table_service_attrs(
+      name, kind, attrs, span)
     if kind in ast.TABLE_FRONTEND_KINDS:
       value = "service"
+    elif kind in ast.TABLE_ORIGIN_KINDS.values():
+      # An origin's value is the service number its sources reach.
+      value = "number"
     if "ttl" in attrs:
       if value is not None:
         raise FwlException(FwlError(
@@ -938,7 +962,7 @@ class _ToAst(Transformer):
     return ast.TableDecl(
       name=name, kind=kind, max_entries=max_entries, source=source,
       span=span, writable=_table_writable(name, attrs), value=value,
-      backends=backends, slots=slots,
+      backends=backends, slots=slots, origins=origins,
     )
 
   def table_alias(self, children) -> ast.TableAlias:

@@ -219,6 +219,19 @@ def _ipv6s(values):
   """The IPv6 addresses among `values`, in canonical spelling."""
   return _ips(values, 6)
 
+def _networks(values):
+  """`values` as canonical networks (host bits cleared), in order;
+  what does not parse is left out, as the API server would refuse it."""
+  out = []
+  for v in values:
+    try:
+      net = str(ipaddress.ip_network(str(v).strip(), strict=False))
+    except ValueError:
+      continue
+    if net not in out:
+      out.append(net)
+  return tuple(out)
+
 # Labels that take a Service, or one EndpointSlice of it, away from the
 # default proxy: kube-proxy lists both through a label selector that
 # requires each to be absent.
@@ -250,6 +263,20 @@ class Service:
   # and so does f.
   proxied: bool = True
   cluster_ips6: tuple = ()
+  # spec.externalIPs, by family: frontends on any Service type.
+  external_ips: tuple = ()
+  external_ips6: tuple = ()
+  # A LoadBalancer's status.loadBalancer.ingress[].ip, by family, less
+  # those with `ipMode: Proxy` (the load balancer proxies: traffic to
+  # that address must reach it, not be short-circuited on the node).
+  lb_ips: tuple = ()
+  lb_ips6: tuple = ()
+  # spec.loadBalancerSourceRanges, as canonical networks: who may reach
+  # the LoadBalancer addresses. Empty: everybody.
+  source_ranges: tuple = ()
+  # spec.healthCheckNodePort: a LoadBalancer with
+  # `externalTrafficPolicy: Local` (0 otherwise).
+  health_check_node_port: int = 0
 
   @property
   def key(self):
@@ -268,6 +295,15 @@ class Service:
         target_port=p.get("targetPort"),
         node_port=int(p.get("nodePort", 0) or 0))
         for p in spec.get("ports") or [] if p.get("port"))
+    # The load balancer's addresses are a LoadBalancer's only, and one
+    # that proxies (ipMode: Proxy) keeps its traffic: kube-proxy leaves
+    # such an address alone so it reaches the load balancer.
+    lb = []
+    if (spec.get("type") or "ClusterIP") == "LoadBalancer":
+      for ing in ((obj.get("status") or {}).get("loadBalancer") or {}).get(
+          "ingress") or []:
+        if ing.get("ip") and ing.get("ipMode", "VIP") != "Proxy":
+          lb.append(ing["ip"])
     return cls(namespace=meta.get("namespace", "default"),
                name=meta.get("name", ""),
                cluster_ips=_ipv4s(ips), cluster_ips6=_ipv6s(ips),
@@ -277,7 +313,14 @@ class Service:
                local_only=spec.get("externalTrafficPolicy") == "Local",
                internal_local=spec.get("internalTrafficPolicy") == "Local",
                proxied=not any(k in (meta.get("labels") or {})
-                               for k in NOT_PROXIED))
+                               for k in NOT_PROXIED),
+               external_ips=_ipv4s(spec.get("externalIPs") or []),
+               external_ips6=_ipv6s(spec.get("externalIPs") or []),
+               lb_ips=_ipv4s(lb), lb_ips6=_ipv6s(lb),
+               source_ranges=_networks(
+                 spec.get("loadBalancerSourceRanges") or []),
+               health_check_node_port=int(
+                 spec.get("healthCheckNodePort") or 0))
 
 @dataclasses.dataclass(frozen=True)
 class Endpoint:

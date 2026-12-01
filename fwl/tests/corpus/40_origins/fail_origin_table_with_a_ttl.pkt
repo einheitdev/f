@@ -1,0 +1,17 @@
+name: "an origin table is fed, never remembered by a rule"
+source_fw: |
+  table o {
+    kind = origin
+    max = 8
+    ttl = 60
+  }
+
+  @tc_ingress(pods)
+  allow
+
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false

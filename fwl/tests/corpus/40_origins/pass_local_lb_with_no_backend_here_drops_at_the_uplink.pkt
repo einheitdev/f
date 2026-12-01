@@ -1,0 +1,66 @@
+name: "a Local LoadBalancer address on a node with no backend of its own drops what the wire brings, as a NodePort with none does"
+source_fw: |
+  table cluster {
+    kind = cidr4
+    max = 256
+    source = "/var/lib/f/tables/cluster.txt"
+    writable = true
+  }
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    origins = svc_origins
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table svc_origins {
+    kind = origin
+    max = 256
+    source = "/var/lib/f/tables/svc_origins.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+  endpoints uplink { services = services source_check = off masquerade = cluster snat_remote = on }
+
+  @tc_ingress(uplink)
+  allow
+
+hook: tc_ingress
+ingress_zone: uplink
+endpoints:
+  - ifname: vpod
+    addrs: ["10.244.0.10", "fd00:244::10"]
+    mac: "02:00:00:00:01:02"
+    host_mac: "02:00:00:00:01:01"
+    ident: 256
+    zone: pods
+  - ifname: eth0
+    addrs: ["172.18.0.3", "fc00:f853:ccd:e793::3"]
+    mac: "02:42:ac:12:00:03"
+    host_mac: "02:42:ac:12:00:fe"
+    ident: 1
+    zone: uplink
+
+table_data:
+  cluster: ["10.244.0.0/16", "172.18.0.0/16"]
+  services: ["192.0.2.80:80/tcp=7+origins"]
+  svc_backends: ["7/10.244.1.20:8080"]
+  svc_origins: ["7/0.0.0.0/0=8", "7/10.244.0.0/16=7"]
+state:
+  nat:
+    masq_ip: "172.18.0.3"
+
+test_packet:
+  builder: tcp(src_ip="203.0.113.5", dst_ip="192.0.2.80", src_port=51000, dst_port=80, syn=true)
+
+expected:
+  bpf_action: drop
+  service_stats: {no_backend: 1}

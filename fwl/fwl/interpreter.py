@@ -2987,6 +2987,23 @@ def _svc_entries(table_data, ref: ast.TableRef) -> list:
   return out
 
 
+def _svc_origin(table_data, ref, front, number: int, src: int):
+  """The number a frontend's flow from `src` reaches, or None.
+
+  A frontend whose value carries `+origins` is classified by its
+  table's origins: the longest prefix of `number` covering the source
+  gives the number whose backends are chosen from, and a source none
+  covers is refused (None). Without the flag, `number` itself.
+  """
+  if not front.value & service_lb.ORIGINS_FLAG:
+    return number
+  if ref is None or not ref.name:
+    return None
+  hit = table_entries.lookup(ref.kind, _svc_entries(table_data, ref),
+                             (number, int(src)))
+  return None if hit is None else hit.value & service_lb.NUMBER_MAX
+
+
 def _svc_reject(packet: dict[str, Any]) -> ServiceOutcome:
   """A frontend with no backend, from a pod: ICMP port unreachable from
   the frontend, carrying the refused packet's header, handed back into
@@ -3059,7 +3076,11 @@ def translate_service6(packet: dict[str, Any], decl, table_data,
     (int(dst), dport, proto))
   if front is None:
     return ServiceOutcome(packet=packet)
-  number = front.value & service_lb.NUMBER_MAX
+  number = _svc_origin(table_data, decl.origins6, front,
+                       front.value & service_lb.NUMBER_MAX, src)
+  if number is None:
+    return ServiceOutcome(packet=packet, action=XdpAction.DROP,
+                          stats={"filtered": 1})
   affinity = bool(front.value & service_lb.AFFINITY_FLAG)
   backends = {service_lb.Backend6(e.key[1], e.key[2])
               for e in _svc_entries(table_data, decl.backends6)
@@ -3126,7 +3147,11 @@ def translate_service(packet: dict[str, Any], decl, table_data,
     "service", _svc_entries(table_data, decl.services), (dst, dport, proto))
   if front is None:
     return ServiceOutcome(packet=packet)
-  number = front.value & service_lb.NUMBER_MAX
+  number = _svc_origin(table_data, decl.origins, front,
+                       front.value & service_lb.NUMBER_MAX, src)
+  if number is None:
+    return ServiceOutcome(packet=packet, action=XdpAction.DROP,
+                          stats={"filtered": 1})
   affinity = bool(front.value & service_lb.AFFINITY_FLAG)
   backends = {service_lb.Backend(e.key[1], e.key[2])
               for e in _svc_entries(table_data, decl.backends)

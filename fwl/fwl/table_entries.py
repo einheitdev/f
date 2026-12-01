@@ -14,6 +14,10 @@ the way `fd`'s verbs take it:
   - `backend`: `<service number>/<address>:<port>`, a set;
   - `service6` / `backend6`: the same over IPv6, the address in
     brackets: `[fd00:96::10]:80/tcp`, `7/[fd00:244::20]:8080`;
+  - `origin` (a frontend's origins): `<service number>/<prefix>`, a
+    prefix of sources under a service number, valued with the number
+    whose backends those sources reach: `7/203.0.113.0/24=7`; a bare
+    address is one host. `origin6`: the same with an IPv6 prefix;
 
 and, for a table that carries values, `<key>=<value>` or `<key> <value>`
 -- the second is a line of the table's file.
@@ -45,7 +49,10 @@ _BE_RE = re.compile(r"^(\d+)/(\d+\.\d+\.\d+\.\d+):(\d+)$")
 # The IPv6 spellings: the address in brackets, as a URL writes it.
 _SVC6_RE = re.compile(r"^\[([0-9A-Fa-f:.]+)\]:(\d+)/([a-z]+)$")
 _BE6_RE = re.compile(r"^(\d+)/\[([0-9A-Fa-f:.]+)\]:(\d+)$")
-_SVC_VALUE_RE = re.compile(r"^(0x[0-9a-fA-F]+|\d+)(\+affinity)?$")
+_SVC_VALUE_RE = re.compile(
+  r"^(0x[0-9a-fA-F]+|\d+)((?:\+affinity|\+origins)*)$")
+# `7/203.0.113.0/24`, `7/fd00::/64`: a number, then a prefix.
+_ORIGIN_RE = re.compile(r"^(\d+)/([0-9A-Fa-f:.]+(?:/\d+)?)$")
 
 _INT_RE = re.compile(r"^(0x[0-9a-fA-F]+|\d+)$")
 
@@ -114,16 +121,47 @@ def parse_service_key(text: str,
   return (addr, _parse_port(m.group(2), "a port"), proto)
 
 def parse_service_value(text: str) -> int:
-  """`<number>[+affinity]` -> the frontend's u32 value."""
+  """`<number>[+affinity][+origins]` -> the frontend's u32 value."""
   m = _SVC_VALUE_RE.match(text.strip())
-  if not m:
+  flags = m.group(2).split("+")[1:] if m else []
+  if not m or len(set(flags)) != len(flags):
     raise EntryError(
-      f"'{text}' is not a service number, written <n> or <n>+affinity")
+      f"'{text}' is not a service number, written <n>, optionally "
+      f"followed by +affinity and +origins")
   n = int(m.group(1), 0)
   if not 1 <= n <= service_lb.NUMBER_MAX:
     raise EntryError(
       f"service number {n} is outside 1..{service_lb.NUMBER_MAX}")
-  return n | (service_lb.AFFINITY_FLAG if m.group(2) else 0)
+  return (n | (service_lb.AFFINITY_FLAG if "affinity" in flags else 0)
+          | (service_lb.ORIGINS_FLAG if "origins" in flags else 0))
+
+def _parse_number(text: str, what: str) -> int:
+  n = _parse_int(text, service_lb.NUMBER_MAX, what)
+  if n == 0:
+    raise EntryError(f"{what} 0 names no service")
+  return n
+
+def parse_origin_key(text: str, v6: bool = False):
+  """`<number>/<prefix>` -> (number, network).
+
+  `v6`: an `origin6` key, the prefix IPv6. A bare address is a host.
+  Raises EntryError for a prefix of the other family: an origin table
+  holds one family, and an entry of the other could never match.
+  """
+  m = _ORIGIN_RE.match(text.strip())
+  if not m:
+    raise EntryError(
+      f"'{text}' is not an origin, written <service number>/<prefix>")
+  n = _parse_number(m.group(1), "a service number")
+  try:
+    net = ipaddress.ip_network(m.group(2), strict=False)
+  except ValueError as exc:
+    raise EntryError(f"'{text}': {exc}") from exc
+  if (net.version == 6) != v6:
+    raise EntryError(
+      f"'{text}': an {'origin6' if v6 else 'origin'} table holds IPv"
+      f"{6 if v6 else 4} prefixes")
+  return (n, net)
 
 def parse_backend_key(text: str,
                       v6: bool = False) -> tuple[int, int, int]:
@@ -144,8 +182,12 @@ def parse_backend_key(text: str,
 
 def service_value_text(value: int) -> str:
   """The canonical spelling of a frontend's value."""
-  n = value & service_lb.NUMBER_MAX
-  return f"{n}+affinity" if value & service_lb.AFFINITY_FLAG else str(n)
+  out = str(value & service_lb.NUMBER_MAX)
+  if value & service_lb.AFFINITY_FLAG:
+    out += "+affinity"
+  if value & service_lb.ORIGINS_FLAG:
+    out += "+origins"
+  return out
 
 def check_shape(text) -> None:
   """Refuse what no kind of table could hold. Used where the kind is
@@ -166,6 +208,11 @@ def check_shape(text) -> None:
     return
   if _BE6_RE.match(k):
     parse_backend_key(k, v6=True)
+    return
+  if _ORIGIN_RE.match(k):
+    parse_origin_key(k, v6=":" in k)
+    if v is not None:
+      _parse_number(v, "a service number")
     return
   if v is not None and not re.match(r"^\d+\.\d+\.\d+\.\d+$", v):
     _parse_int(v, ast.IDENT_MAX, "an identity")
@@ -201,6 +248,12 @@ def parse(kind: str, valued, text) -> Entry | None:
     if v is not None:
       raise EntryError(f"'{text}' has a value and a backend table is a set")
     return Entry(parse_backend_key(k, kind == "backend6"), None)
+  if kind in ("origin", "origin6"):
+    if v is None:
+      raise EntryError(
+        f"'{text}' has no service number, written <origin>=<n>")
+    return Entry(parse_origin_key(k, kind == "origin6"),
+                 _parse_number(v, "a service number"))
   if valued == "ipv4":
     if v is None:
       raise EntryError(
@@ -254,6 +307,8 @@ def parse_key(kind: str, text) -> Key | None:
     return parse_service_key(str(text), kind == "service6")
   if kind in ("backend", "backend6"):
     return parse_backend_key(str(text), kind == "backend6")
+  if kind in ("origin", "origin6"):
+    return parse_origin_key(str(text), kind == "origin6")
   e = parse(kind, False, text)
   return None if e is None else e.key
 
@@ -273,6 +328,9 @@ def key_text(kind: str, key: Key) -> str:
   if kind == "backend6":
     n, ip, port = key
     return f"{n}/[{ipaddress.IPv6Address(ip)}]:{port}"
+  if kind in ("origin", "origin6"):
+    n, net = key
+    return f"{n}/{net}"
   if kind in ("ident", "port"):
     return str(key)
   if kind in ("ipv4", "ipv6"):
@@ -303,7 +361,10 @@ def key_bytes(kind: str, key: Key) -> bytes:
   backend `{__u32 number (host order); __be32 ip; __be16 port; __u16
   pad}`, `struct fwl_svc_key` and `struct fwl_be_key` in the emitter.
   The IPv6 kinds are the same with a 16-byte address: `struct
-  fwl_svc6_key` and `struct fwl_be6_key`.
+  fwl_svc6_key` and `struct fwl_be6_key`. An origin is a trie key
+  whose first 32 bits are the number: `{__u32 prefixlen (32 + the
+  prefix's, host order); __u32 number (host order); address (network
+  order)}`, `struct fwl_svc_origin_key` (`fwl_svc6_origin_key`).
   """
   if kind == "service":
     ip, port, proto = key
@@ -318,6 +379,11 @@ def key_bytes(kind: str, key: Key) -> bytes:
     n, ip, port = key
     return (struct.pack("=I", n) + ip.to_bytes(16, "big")
             + struct.pack(">HH", port, 0))
+  if kind in ("origin", "origin6"):
+    n, net = key
+    width = 4 if kind == "origin" else 16
+    return (struct.pack("=II", 32 + net.prefixlen, n)
+            + int(net.network_address).to_bytes(width, "big"))
   if kind == "ident":
     return struct.pack("=I", key)
   if kind == "port":
@@ -350,6 +416,20 @@ def lookup(kind: str, entries, value) -> Entry | None:
       if e.key == value:
         return e
     return None
+  if kind in ("origin", "origin6"):
+    # `value` is (number, address): the longest prefix of that number.
+    number, addr = value
+    addr = int(addr)
+    width = 32 if kind == "origin" else 128
+    best = None
+    for e in entries:
+      n, net = e.key
+      bits = net.prefixlen
+      mask = ((1 << bits) - 1) << (width - bits) if bits else 0
+      if n == number and (addr & mask) == int(net.network_address):
+        if best is None or net.prefixlen > best.key[1].prefixlen:
+          best = e
+    return best
   width = 32 if kind in ("cidr4", "ipv4") else 128
   best = None
   for e in entries:

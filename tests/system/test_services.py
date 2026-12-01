@@ -70,6 +70,22 @@ And path MTU through a Service:
       and the embedded destination and port -- it lowers the client's
       path MTU and the transfer completes.
 
+LoadBalancer addresses and externalIPs, with the frontend tables'
+origins (`origins = svc_origins`), the other node standing in for the
+outside and routing the addresses to this node:
+
+  22. a Local LoadBalancer address (`+origins`, the pods' range to the
+      number of every backend, everything else to this node's set):
+      the outside reaches the local set's backend, which sees it, and a
+      pod reaches the other backends -- kube-proxy's short circuit;
+  23. source ranges: a LoadBalancer address whose only range is
+      elsewhere drops the outside and a pod (counted `filtered`); the
+      outside's /32 written at runtime admits it, and still not the pod;
+  24. an externalIP (a plain frontend) reached from the outside, which
+      the backend sees, and from a pod;
+  25. 22 over IPv6;
+  26. 23 over IPv6.
+
 Run once per attach mode (`--mode tcx`, `--mode clsact`, or both).
 Needs root. Attaches to nothing outside the namespaces it creates.
 """
@@ -126,6 +142,13 @@ STICKY = "10.96.0.14"
 BIG = "10.96.0.15"
 NODE_IP = "192.0.2.1"
 NODEPORT = 30080
+# LoadBalancer addresses and an external IP, routed to this node by the
+# other node (checks 22-26).
+LB = "198.51.100.80"
+RANGED = "198.51.100.81"
+EXT = "198.51.100.82"
+LB6 = "2001:db8:80::80"
+RANGED6 = "2001:db8:80::81"
 OPS = {"reload": 4, "batch": 24, "attach": 25, "detach": 26, "list": 27}
 RECORD = pathlib.Path("/run/f/endpoints.json")
 PINS = pathlib.Path("/run/f/table-pins.json")
@@ -134,7 +157,22 @@ POLICY = """table services {{
   kind = service
   max = 64
   backends = svc_backends
+  origins = svc_origins
   source = "{work}/services.txt"
+  writable = true
+}}
+
+table svc_origins {{
+  kind = origin
+  max = 64
+  source = "{work}/svc_origins.txt"
+  writable = true
+}}
+
+table svc_origins6 {{
+  kind = origin6
+  max = 64
+  source = "{work}/svc_origins6.txt"
   writable = true
 }}
 
@@ -157,6 +195,7 @@ table services6 {{
   kind = service6
   max = 64
   backends = svc_backends6
+  origins = svc_origins6
   source = "{work}/services6.txt"
   writable = true
 }}
@@ -380,7 +419,7 @@ if fd < 0:
 ncpu = os.sysconf("SC_NPROCESSORS_CONF")
 out = {}
 names = ("translated", "selected", "no_backend", "reversed", "hairpin",
-         "error")
+         "error", "filtered")
 for slot, name in enumerate(names):
   key = ctypes.c_uint32(slot)
   buf = (ctypes.c_ubyte * (8 * ncpu))()
@@ -555,6 +594,12 @@ def build_network():
   sh("ip", "-n", OTHER, "addr", "add", f"{REMOTE6}/128", "dev", "lo")
   sh("ip", "-n", OTHER, "route", "add", "fd00:244::/64", "via", NODE_IP6)
   sh("ip", "-n", NODE, "route", "add", f"{REMOTE6}/128", "via", "fc00::2")
+  # The outside's way to the LoadBalancer addresses and the external IP:
+  # this node, as a load balancer or a router would send them.
+  for addr in (LB, RANGED, EXT):
+    sh("ip", "-n", OTHER, "route", "add", f"{addr}/32", "via", "192.0.2.1")
+  for addr in (LB6, RANGED6):
+    sh("ip", "-n", OTHER, "route", "add", f"{addr}/128", "via", NODE_IP6)
   sh("ip", "netns", "exec", NODE, "sysctl", "-qw",
      "net.ipv6.conf.all.forwarding=1")
   for key in ("all", "default"):
@@ -870,6 +915,78 @@ def run(mode):
             "which sees the client"] = (
         len(line6) == 2 and line6[0] == "be2" and same(line6[1], "fc00::2"),
         f"answer={line6!r}")
+
+    # 22-26. LoadBalancer addresses and an external IP. Number 20 is a
+    # Local address: the pods' range reaches its own backends (be1,
+    # be3), anything else the local set, 21 (be2) -- the agent's
+    # split, with every pod here standing in for both. 22 admits only
+    # 203.0.113.0/24. 23 is an external IP, from anywhere.
+    w = fd.batch(
+        ("add", "svc_backends",
+         [be(20, "be1"), be(20, "be3"), be(21, "be2"), be(22, "be2"),
+          be(23, "be2")]),
+        ("add", "svc_origins",
+         ["20/0.0.0.0/0=21", "20/10.244.0.0/24=20",
+          "22/203.0.113.0/24=22"]),
+        ("add", "services",
+         [f"{LB}:80/tcp=20+origins", f"{RANGED}:80/tcp=22+origins",
+          f"{EXT}:80/tcp=23"]),
+        ("add", "svc_backends6",
+         [be6(24, "be1"), be6(24, "be3"), be6(25, "be2"), be6(26, "be2")]),
+        ("add", "svc_origins6",
+         ["24/::/0=25", "24/fd00:244::/64=24", "26/2001:db8:5::/48=26"]),
+        ("add", "services6",
+         [f"[{LB6}]:80/tcp=24+origins", f"[{RANGED6}]:80/tcp=26+origins"]))
+    outside = in_ns(OTHER, FETCH, LB, 80)
+    inside = fetch_many("client", LB, 20)
+    results["22. a Local LoadBalancer address: the outside reaches this "
+            "node's set and is seen, a pod every backend"] = (
+        w.get("ok") is True and outside == "be2 192.0.2.2"
+        and set(inside) == {"be1", "be3"},
+        f"batch={w.get('ok') or w} outside={outside!r} "
+        f"pod={sorted(set(map(str, inside)))}")
+
+    before = fd.stats().get("filtered", 0)
+    out_dropped = in_ns(OTHER, FETCH, RANGED, 80)
+    pod_dropped = fetch("client", RANGED)
+    counted = fd.stats().get("filtered", 0) - before
+    w = fd.batch(("add", "svc_origins", ["22/192.0.2.2/32=22"]))
+    out_admitted = in_ns(OTHER, FETCH, RANGED, 80)
+    pod_still = fetch("client", RANGED)
+    results["23. source ranges: out of range dropped and counted; a range "
+            "written at runtime admits its source only"] = (
+        out_dropped == "" and pod_dropped is None and counted >= 2
+        and w.get("ok") is True and out_admitted == "be2 192.0.2.2"
+        and pod_still is None,
+        f"outside {out_dropped!r} -> {out_admitted!r}, pod {pod_dropped} "
+        f"-> {pod_still}, filtered +{counted}")
+
+    outside = in_ns(OTHER, FETCH, EXT, 80)
+    pod = fetch("client", EXT)
+    results["24. an external IP is reached from the outside, which the "
+            "backend sees, and from a pod"] = (
+        outside == "be2 192.0.2.2" and pod is not None and pod[0] == "be2",
+        f"outside={outside!r} pod={pod}")
+
+    outside6 = in_ns(OTHER, FETCH, LB6, 80).split()
+    inside6 = fetch_many("client", LB6, 20)
+    results["25. a Local IPv6 LoadBalancer address: the outside reaches "
+            "this node's set and is seen, a pod every backend"] = (
+        len(outside6) == 2 and outside6[0] == "be2"
+        and same(outside6[1], "fc00::2")
+        and set(inside6) == {"be1", "be3"},
+        f"outside={outside6!r} pod={sorted(set(map(str, inside6)))}")
+
+    out_dropped6 = in_ns(OTHER, FETCH, RANGED6, 80)
+    pod_dropped6 = fetch("client", RANGED6)
+    w = fd.batch(("add", "svc_origins6", ["26/fc00::2/128=26"]))
+    out_admitted6 = in_ns(OTHER, FETCH, RANGED6, 80).split()
+    results["26. IPv6 source ranges: out of range dropped; a range "
+            "written at runtime admits its source"] = (
+        out_dropped6 == "" and pod_dropped6 is None and w.get("ok") is True
+        and len(out_admitted6) == 2 and out_admitted6[0] == "be2",
+        f"outside {out_dropped6!r} -> {out_admitted6!r}, pod "
+        f"{pod_dropped6}")
   finally:
     for h in holds:
       h.close()
@@ -899,8 +1016,8 @@ def main(modes):
       for name, (passed, detail) in results.items():
         print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
         ok &= passed
-      # Twenty-two checks, 0 to 21. Fewer means one never ran.
-      ok &= len(results) == 22
+      # Twenty-seven checks, 0 to 26. Fewer means one never ran.
+      ok &= len(results) == 27
   finally:
     if PINS.exists() and not pins_existed:
       PINS.unlink()

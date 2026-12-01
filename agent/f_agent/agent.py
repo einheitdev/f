@@ -36,6 +36,7 @@ import threading
 import time
 
 from f_agent import fdctl
+from f_agent import healthcheck
 from f_agent import identity as ids
 from f_agent import kube
 from f_agent import model
@@ -103,7 +104,8 @@ class Agent:
   """The loop: wait for a change, translate, reconcile."""
 
   def __init__(self, args, fd, store, reconciler, allocator,
-               numbers=None, ipv6_forwarding=node.ensure_ipv6_forwarding):
+               numbers=None, ipv6_forwarding=node.ensure_ipv6_forwarding,
+               health=None):
     self.args = args
     self.fd = fd
     self.store = store
@@ -119,6 +121,10 @@ class Agent:
     # Raises the node's IPv6 forwarding (injected: tests run on a box
     # whose sysctls are not theirs to change).
     self.ipv6_forwarding = ipv6_forwarding
+    # The health-check node ports of Local LoadBalancers, served from
+    # here (healthcheck.py); injected so tests bind no port.
+    self.health = health if health is not None else (
+      healthcheck.HealthChecks())
 
   def once(self, cluster):
     """One reconciliation pass over `cluster`."""
@@ -164,6 +170,13 @@ class Agent:
     self.allocator.save()
     self.numbers.save()
     stats = self.rec.sync(plan, records, node.link_exists)
+    # What a cloud load balancer asks this node, now that fd holds this
+    # pass's Services. Served with the LoadBalancer addresses they are
+    # for: with NodePorts on.
+    self.health.update(
+      healthcheck.desired(cluster, self.args.node_name)
+      if getattr(self.rec.config, "nodeports", False) else {},
+      healthy=True)
     if stats["compiled"] or stats["entries"] or stats["relabels"]:
       LOG.info("sync: %s, %d table entries written, %d endpoints "
                "relabelled, %.0f ms", "COMPILED" if stats["compiled"]
@@ -341,6 +354,8 @@ class Agent:
         next_resync = now + self.args.resync
       except fdctl.FdUnreachable as exc:
         LOG.warning("fd is not answering (%s); retrying", exc)
+        # A load balancer asking now is told this node is not healthy.
+        self.health.update(self.health.checks(), healthy=False)
         self.stop.wait(1.0)
       except Exception:  # noqa: BLE001 - one bad pass must not end the loop
         LOG.exception("sync failed; retrying")
@@ -584,7 +599,10 @@ def main(argv=None):
   if not _wait_for_fd(fd, args, agent.stop):
     return 0
   rec.adopt()
-  agent.run()
+  try:
+    agent.run()
+  finally:
+    agent.health.close()
   return 0
 
 if __name__ == "__main__":

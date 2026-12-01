@@ -428,6 +428,8 @@ auto ParseTableSpecs(std::string_view bundle_dir)
             {"backend", {TableKeyShape::kBackend, false}},
             {"service6", {TableKeyShape::kService, true}},
             {"backend6", {TableKeyShape::kBackend, true}},
+            {"origin", {TableKeyShape::kOrigin, false}},
+            {"origin6", {TableKeyShape::kOrigin, true}},
         };
     auto known = kKinds.find(kind);
     if (known == kKinds.end()) {
@@ -470,6 +472,17 @@ auto ParseTableSpecs(std::string_view bundle_dir)
       spec.backends = row["backends"].get<std::string>();
       spec.slots = row["slots"].get<uint32_t>();
       spec.lb_map = row["lb_map"].get<std::string>();
+    } else if (spec.shape == TableKeyShape::kOrigin) {
+      // A frontend's origins: valued with the service number a source
+      // reaches (docs/FWL_V04_SPEC.md § Services, "Origins").
+      if (!row.contains("value") || !row["value"].is_string() ||
+          row["value"].get<std::string>() != "number") {
+        return MakeError(BpfError::kLoadFailed,
+            std::format("manifest table '{}' is kind = {} and does "
+                        "not name its value (number)",
+                        name, kind));
+      }
+      spec.valued = true;
     } else if (row.contains("value") && !row["value"].is_null()) {
       // The one value type. Anything else is a compiler newer than
       // this daemon, and guessing at a value layout would write

@@ -1810,8 +1810,7 @@ _SVC_DECL_TEMPLATE = """\
 #define FWL_SVC_STAT_REVERSED   3
 #define FWL_SVC_STAT_HAIRPIN    4
 #define FWL_SVC_STAT_ERROR      5
-#define FWL_SVC_STAT_SLOTS      6
-
+{stat_slots}
 struct fwl_svc_key {{
   __be32 vip;
   __be16 port;
@@ -1902,7 +1901,7 @@ struct {{
   __type(key, __u32);
   __type(value, __u64);
 }} {stats_map} SEC(".maps");
-"""
+{origin_decl}"""
 
 # The selection, and nothing that reads a packet: the per-packet
 # translation (`_SVC_HELPERS_TEMPLATE`) and the socket programs
@@ -2121,7 +2120,7 @@ static __always_inline int fwl_svc_xlate(struct __sk_buff *ctx) {{
   if (!sv) return FWL_CONTINUE;
   __u32 number = *sv & FWL_SVC_NUMBER_MASK;
   int affinity = (*sv & FWL_SVC_AFFINITY) != 0;
-
+{origin_check}
   // The backend this flow already has, if it is still a backend.
   struct fwl_be be = {{}};
   int fresh = 1;
@@ -2430,7 +2429,7 @@ struct {{
   __type(value, struct fwl_svc6_rev_val);
   __uint(max_entries, {flow_max});
 }} {rev_map} SEC(".maps");
-"""
+{origin_decl}"""
 
 # The IPv6 selection, shared by the per-packet translation and the
 # socket programs as the IPv4 one is. Uses `fwl_svc_mix` from
@@ -2629,7 +2628,7 @@ static __always_inline int fwl_svc6_xlate(struct __sk_buff *ctx) {{
   if (!sv) return FWL_CONTINUE;
   __u32 number = *sv & FWL_SVC_NUMBER_MASK;
   int affinity = (*sv & FWL_SVC_AFFINITY) != 0;
-
+{origin_check}
   // The backend this flow already has, if it is still a backend.
   struct fwl_be6 be = {{}};
   int fresh = 1;
@@ -2747,6 +2746,7 @@ def _svc6_format(e: ast.EndpointsDecl,
     "remote_guard": SVC6_REMOTE_MARK if e.snat_remote else "",
     "no_backend": ("XDP_DROP" if e.snat_remote
                    else "fwl_svc6_reject(ctx, &f)"),
+    **_svc_origin_format(e.origins6, decls, v6=True),
   }
 
 
@@ -2820,7 +2820,123 @@ def _svc_format(e: ast.EndpointsDecl,
     # frame to, and sending one out would meet the uplink's egress.
     "no_backend": ("XDP_DROP" if e.snat_remote
                    else "fwl_svc_reject(ctx, &f)"),
+    "stat_slots": _svc_stat_slots(decls),
+    **_svc_origin_format(e.origins, decls, v6=False),
   }
+
+
+# --- Origins: a frontend's sources classified (`origins = <table>`) ---
+#
+# A frontend table may name an origin table (`kind = origin`, `origin6`
+# for `service6`), an LPM trie keyed by a service number and a source
+# prefix -- `{__u32 prefixlen; __u32 number; address}`, the number's 32
+# bits always matched -- and valued with a service number. A frontend
+# whose value carries `+origins` is translated only for a source some
+# prefix of its number covers, and to the backends of the number the
+# longest one gives; any other source is dropped (`filtered`). That is
+# kube-proxy's firewall and its short circuit in one lookup: a
+# LoadBalancer's `loadBalancerSourceRanges` are the prefixes there
+# are, and `externalTrafficPolicy: Local` maps the cluster's own
+# sources to the number of every backend and the rest to the number of
+# this node's. A frontend without the flag never reads the table, and
+# a policy whose frontend tables name no origins emits exactly what it
+# did before origins existed: both are held to that byte for byte.
+SVC_ORIGINS_FLAG = 0x40000000
+
+_SVC_STAT_SLOTS = "#define FWL_SVC_STAT_SLOTS      6\n"
+_SVC_STAT_SLOTS_ORIGINS = """\
+#define FWL_SVC_STAT_FILTERED   6
+#define FWL_SVC_STAT_SLOTS      7
+#define FWL_SVC_ORIGINS 0x40000000u
+"""
+
+_SVC_ORIGIN_DECL = """
+struct fwl_svc_origin_key {{
+  __u32 prefixlen;
+  __u32 number;
+  __be32 addr;
+}};
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+  __type(key, struct fwl_svc_origin_key);
+  __type(value, __u32);
+  __uint(max_entries, {origin_max});
+  __uint(map_flags, BPF_F_NO_PREALLOC);
+}} {origin_map} SEC(".maps");
+"""
+
+_SVC6_ORIGIN_DECL = """
+struct fwl_svc6_origin_key {{
+  __u32 prefixlen;
+  __u32 number;
+  __be32 addr[4];
+}};
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+  __type(key, struct fwl_svc6_origin_key);
+  __type(value, __u32);
+  __uint(max_entries, {origin_max});
+  __uint(map_flags, BPF_F_NO_PREALLOC);
+}} {origin_map} SEC(".maps");
+"""
+
+_SVC_ORIGIN_CHECK = """\
+  // Origins: the source decides. One no prefix of this number covers
+  // is refused; a covered one reaches the backends of the number its
+  // longest prefix gives.
+  if (*sv & FWL_SVC_ORIGINS) {{
+    struct fwl_svc_origin_key ok = {{
+      .prefixlen = 64, .number = number, .addr = f.saddr }};
+    __u32 *on = bpf_map_lookup_elem(&{origin_map}, &ok);
+    if (!on) {{
+      fwl_svc_stat(FWL_SVC_STAT_FILTERED);
+      return XDP_DROP;
+    }}
+    number = *on & FWL_SVC_NUMBER_MASK;
+  }}
+"""
+
+_SVC6_ORIGIN_CHECK = """\
+  // Origins, as for IPv4 (fwl_svc_xlate).
+  if (*sv & FWL_SVC_ORIGINS) {{
+    struct fwl_svc6_origin_key ok = {{}};
+    ok.prefixlen = 160;
+    ok.number = number;
+    fwl_svc6_cpy(ok.addr, f.saddr);
+    __u32 *on = bpf_map_lookup_elem(&{origin_map}, &ok);
+    if (!on) {{
+      fwl_svc_stat(FWL_SVC_STAT_FILTERED);
+      return XDP_DROP;
+    }}
+    number = *on & FWL_SVC_NUMBER_MASK;
+  }}
+"""
+
+
+def _svc_stat_slots(decls: dict[str, ast.TableDecl]) -> str:
+  """`fwl_svc_stats`' slot definitions: with `filtered` when some
+  frontend table of the unit names origins. One answer for the whole
+  bundle, because every object declares the one shared map."""
+  if any(d.origins for d in decls.values()
+         if d.kind in ast.TABLE_FRONTEND_KINDS):
+    return _SVC_STAT_SLOTS_ORIGINS
+  return _SVC_STAT_SLOTS
+
+
+def _svc_origin_format(ref, decls: dict[str, ast.TableDecl],
+                       v6: bool) -> dict:
+  """`origin_decl` and `origin_check` for a frontend table's origins,
+  both empty when it names none."""
+  if ref is None or not ref.name:
+    return {"origin_decl": "", "origin_check": ""}
+  sub = {"origin_map": MapNames().table(ref.table_id),
+         "origin_max": decls[ref.resolved].max_entries}
+  decl = _SVC6_ORIGIN_DECL if v6 else _SVC_ORIGIN_DECL
+  check = _SVC6_ORIGIN_CHECK if v6 else _SVC_ORIGIN_CHECK
+  return {"origin_decl": decl.format(**sub),
+          "origin_check": check.format(**sub)}
 
 
 def _route_through_svc_out(text: str) -> str:

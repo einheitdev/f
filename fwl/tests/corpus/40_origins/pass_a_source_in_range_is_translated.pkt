@@ -1,0 +1,52 @@
+name: "a LoadBalancer address marked +origins is translated for a source its number has a prefix for"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    origins = svc_origins
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table svc_origins {
+    kind = origin
+    max = 256
+    source = "/var/lib/f/tables/svc_origins.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+
+  @tc_ingress(pods)
+  allow
+
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+table_data:
+  services: ["192.0.2.80:80/tcp=7+origins"]
+  svc_backends: ["7/10.244.0.20:8080"]
+  svc_origins: ["7/10.244.0.0/16=7"]
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="192.0.2.80", src_port=40000, dst_port=80, syn=true)
+
+expected:
+  bpf_action: allow
+  output_packet:
+    src_ip: "10.244.0.10"
+    dst_ip: "10.244.0.20"
+    src_port: 40000
+    dst_port: 8080
+  service_stats: {translated: 1, selected: 1}
+  service_flows:
+    fwd:
+      - {flow: "10.244.0.10:40000 > 192.0.2.80:80 tcp", backend: "10.244.0.20:8080", number: 7}
+    rev:
+      - {flow: "10.244.0.20:8080 > 10.244.0.10:40000 tcp", frontend: "192.0.2.80:80"}

@@ -63,9 +63,11 @@ DEFAULT_SLOTS = 1021
 MAX_SLOTS = 16381
 
 # The service number lives in the low 24 bits of a frontend's value;
-# bit 31 is ClientIP session affinity.
+# bit 31 is ClientIP session affinity, and bit 30 that the frontend's
+# sources are classified by its table's origins (`+origins`).
 NUMBER_MAX = 0x00FFFFFF
 AFFINITY_FLAG = 0x80000000
+ORIGINS_FLAG = 0x40000000
 
 PROTOS = {"tcp": 6, "udp": 17}
 PROTO_NAMES = {v: k for k, v in PROTOS.items()}

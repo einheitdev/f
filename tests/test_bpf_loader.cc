@@ -270,6 +270,45 @@ TEST_F(TableSpecTest, ParsesATableTheRulesWrite) {
   EXPECT_TRUE(s.source.empty());
 }
 
+TEST_F(TableSpecTest, ParsesAnOriginTableOfEitherFamily) {
+  // A frontend table's origins: an LPM trie keyed by a service number
+  // and a prefix, valued with the number its sources reach.
+  WriteManifest(R"({
+  "tables": {
+    "svc_origins": {"id": 3, "map": "fwl_tbl_3", "kind": "origin",
+                    "value": "number", "max": 512, "source": "/o",
+                    "writable": true, "referenced": true},
+    "svc_origins6": {"id": 4, "map": "fwl_tbl_4", "kind": "origin6",
+                     "value": "number", "max": 512, "source": "/o6",
+                     "writable": true, "referenced": true}
+  }
+})");
+  auto specs = ParseTableSpecs(scratch_.string());
+  ASSERT_TRUE(specs.has_value()) << specs.error().message;
+  ASSERT_EQ(specs->size(), 2u);
+  for (const auto& s : *specs) {
+    EXPECT_EQ(s.shape, f::TableKeyShape::kOrigin) << s.name;
+    EXPECT_TRUE(s.valued) << s.name;
+    EXPECT_EQ(s.v6, s.name == "svc_origins6");
+  }
+}
+
+TEST_F(TableSpecTest, AnOriginTableWithoutItsValueIsRefused) {
+  // Without the value the daemon would write a set's presence byte
+  // where the program reads a service number.
+  WriteManifest(R"({
+  "tables": {
+    "svc_origins": {"id": 3, "map": "fwl_tbl_3", "kind": "origin",
+                    "max": 512, "source": "/o", "referenced": true}
+  }
+})");
+  auto specs = ParseTableSpecs(scratch_.string());
+  ASSERT_FALSE(specs.has_value());
+  EXPECT_NE(specs.error().message.find("value (number)"),
+            std::string::npos)
+      << specs.error().message;
+}
+
 TEST_F(TableSpecTest, AWrittenTableWithoutATtlIsRefused) {
   // Entries would never expire and the map would fill with history
   // nobody asked to keep.

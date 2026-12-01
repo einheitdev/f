@@ -806,6 +806,13 @@ class EndpointsDecl:
   # only when a zone names one, so an IPv4-only bundle is unchanged.
   services6: "TableRef | None" = None
   backends6: "TableRef | None" = None
+  # A frontend table's `origins = <table>` (`kind = origin`, and
+  # `origin6` for `services6`), bound by the analyzer like `backends`:
+  # a frontend whose value carries `+origins` is translated only for a
+  # source that table classifies under its number, and to the number
+  # it gives. Unnamed (an empty name) when the frontend table has none.
+  origins: "TableRef | None" = None
+  origins6: "TableRef | None" = None
   # Masquerade (`{ masquerade = <table> }`): the zone's @tc_egress
   # program gives a packet from a local endpoint of another zone, bound
   # for an address outside that `cidr4` table, the zone's own address
@@ -890,7 +897,7 @@ class ZoneDecl:
 # that does not.
 TABLE_KINDS: tuple[str, ...] = (
   "cidr4", "cidr6", "ipv4", "ipv6", "ident", "port", "service",
-  "backend", "service6", "backend6",
+  "backend", "service6", "backend6", "origin", "origin6",
 )
 
 # kind -> what its entries and its LHS must be: an address family, or
@@ -906,6 +913,8 @@ TABLE_KIND_FAMILY: dict[str, str] = {
   "backend": "backend",
   "service6": "service6",
   "backend6": "backend6",
+  "origin": "origin",
+  "origin6": "origin6",
 }
 
 # Services: a frontend table (`kind = service`, `<vip>:<port>/<proto>`
@@ -916,12 +925,24 @@ TABLE_KIND_FAMILY: dict[str, str] = {
 # (`[<vip6>]:<port>/<proto>`, `<number>/[<address6>]:<port>`), read by
 # a zone's `services6`.
 TABLE_SERVICE_KINDS: frozenset[str] = frozenset(
-  {"service", "backend", "service6", "backend6"})
+  {"service", "backend", "service6", "backend6", "origin", "origin6"})
 
 # The frontend kinds, which carry a service number and name a backend
 # table: kind -> the kind its `backends` must be.
 TABLE_FRONTEND_KINDS: dict[str, str] = {
   "service": "backend", "service6": "backend6"}
+
+# A frontend table's origins (`origins = <table>`): kind -> the kind
+# that table must be. An origin entry, `<number>/<prefix>=<number>`,
+# classifies a frontend's sources by longest prefix: a source no entry
+# of the frontend's number covers is refused, and one that is covered
+# is translated to the backends of the number the entry gives. It is
+# how a LoadBalancer's `loadBalancerSourceRanges` and its
+# `externalTrafficPolicy: Local` (in-cluster sources to every backend,
+# the rest to this node's) are written (docs/FWL_V04_SPEC.md §
+# Services, "Origins").
+TABLE_ORIGIN_KINDS: dict[str, str] = {
+  "service": "origin", "service6": "origin6"}
 
 # The kinds keyed by an address: the only ones `ident(...)` can read and
 # the only ones that may carry a `value`.
@@ -1006,6 +1027,8 @@ class TableDecl:
   # every other kind.
   backends: str | None = None
   slots: int | None = None
+  # A frontend table's origin table (`origins = <table>`), or None.
+  origins: str | None = None
 
 
 @dataclass(frozen=True)

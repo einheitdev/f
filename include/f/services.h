@@ -44,9 +44,11 @@
 namespace f {
 
 /// A frontend's value: the service number in the low 24 bits, ClientIP
-/// session affinity in bit 31.
+/// session affinity in bit 31, and in bit 30 that its sources are
+/// classified by the frontend table's origins (`+origins`).
 inline constexpr uint32_t kSvcNumberMask = 0x00FFFFFFu;
 inline constexpr uint32_t kSvcAffinity = 0x80000000u;
+inline constexpr uint32_t kSvcOrigins = 0x40000000u;
 
 /// One backend, host order.
 struct SvcBackend {

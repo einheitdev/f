@@ -1,0 +1,64 @@
+name: "of two IPv6 prefixes covering the source the longer one gives the number"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    origins = svc_origins
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table svc_origins {
+    kind = origin
+    max = 256
+    source = "/var/lib/f/tables/svc_origins.txt"
+    writable = true
+  }
+  table services6 {
+    kind = service6
+    max = 64
+    backends = svc_backends6
+    origins = svc_origins6
+    source = "/var/lib/f/tables/services6.txt"
+    writable = true
+  }
+  table svc_backends6 {
+    kind = backend6
+    max = 256
+    source = "/var/lib/f/tables/svc_backends6.txt"
+    writable = true
+  }
+  table svc_origins6 {
+    kind = origin6
+    max = 256
+    source = "/var/lib/f/tables/svc_origins6.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services services6 = services6 }
+
+  @tc_ingress(pods)
+  allow
+
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:244::10"]
+table_data:
+  services6: ["[2001:db8:80::1]:80/tcp=7+origins"]
+  svc_backends6: ["7/[fd00:244:1::30]:8080", "8/[fd00:244::20]:8080"]
+  svc_origins6: ["7/::/0=7", "7/fd00:244::/56=8"]
+
+test_packet:
+  builder: tcp6(src_ip="fd00:244::10", dst_ip="2001:db8:80::1", src_port=40000, dst_port=80, syn=true)
+
+expected:
+  bpf_action: allow
+  output_packet:
+    dst_ip6: "fd00:244::20"
+  service_stats: {translated: 1, selected: 1}

@@ -117,6 +117,9 @@ SELECTOR_MAX = 8192
 # Service frontends (a ClusterIP and port each) and their backends.
 SERVICES_MAX = 4096
 SVC_BACKENDS_MAX = 65536
+# LoadBalancer addresses and externalIPs classified by source: each
+# one's source ranges and, with `Local`, every node's pod CIDR.
+SVC_ORIGINS_MAX = 65536
 # The cluster's own ranges, never masqueraded: every node's podCIDR and
 # address, and what the operator adds.
 CLUSTER_MAX = 4096
@@ -529,12 +532,15 @@ def _table(name, kind, max_entries, table_dir, valued=False, extra=""):
           f"  source = \"{table_dir}/{name}.txt\"\n  writable = true\n}}\n")
 
 def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
-           npolicies, dual=False, use_cidrcache6=False):
+           npolicies, dual=False, use_cidrcache6=False, origins=False):
   """The policy text. Deterministic: the same inputs, the same bytes.
 
   `dual`: the pods have IPv6 too, so the address caches have their
   IPv6 twins and every address check is written for both families.
-  Without it the text is the IPv4 policy it always was.
+  Without it the text is the IPv4 policy it always was. `origins`:
+  some LoadBalancer address or external IP is classified by source
+  (services.uses_origins), so the frontend tables name origin tables;
+  without it the text is what it was before they existed.
   """
   families = (4, 6) if dual else (4,)
   out = [
@@ -558,14 +564,22 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
     out.append(_table("cidrcache6", "cidr6", CIDRCACHE_MAX,
                       config.table_dir, valued=True))
   out.append(_table("services", "service", SERVICES_MAX, config.table_dir,
-                    extra="  backends = svc_backends\n"))
+                    extra="  backends = svc_backends\n" + (
+                      "  origins = svc_origins\n" if origins else "")))
   out.append(_table("svc_backends", "backend", SVC_BACKENDS_MAX,
                     config.table_dir))
+  if origins:
+    out.append(_table("svc_origins", "origin", SVC_ORIGINS_MAX,
+                      config.table_dir))
   if dual:
     out.append(_table("services6", "service6", SERVICES_MAX,
-                      config.table_dir, extra="  backends = svc_backends6\n"))
+                      config.table_dir, extra="  backends = svc_backends6\n"
+                      + ("  origins = svc_origins6\n" if origins else "")))
     out.append(_table("svc_backends6", "backend6", SVC_BACKENDS_MAX,
                       config.table_dir))
+    if origins:
+      out.append(_table("svc_origins6", "origin6", SVC_ORIGINS_MAX,
+                        config.table_dir))
   # IPv6 Services beside IPv4's, on a dual-stack cluster.
   svc_attrs = "services = services services6 = services6" if dual else (
     "services = services")
@@ -881,7 +895,9 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
   warnings += svc_warnings
   for name, entries in svc_tables.items():
     tables[name] = entries
-    roles[name] = "backend" if name.startswith("svc_backends") else "service"
+    roles[name] = ("backend" if name.startswith("svc_backends")
+                   else "origin" if name.startswith("svc_origins")
+                   else "service")
   cidrs4 = {p: i for p, i in cidr_ids.items()
             if ipaddress.ip_network(p).version == 4}
   cidrs6 = {p: i for p, i in cidr_ids.items() if p not in cidrs4}
@@ -909,7 +925,8 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
 
   text = render(config, ingress_terms, egress_terms, selectors,
                 use_cidrcache, len(cluster.policies), dual=dual,
-                use_cidrcache6=use_cidrcache6)
+                use_cidrcache6=use_cidrcache6,
+                origins="svc_origins" in svc_tables)
   return Plan(text=text, tables=tables, roles=roles,
               selectors={n: s.describe() for n, s in selectors.items()},
               pod_idents=pod_idents, warnings=warnings,

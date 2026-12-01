@@ -298,12 +298,27 @@ def main():
   ap.add_argument("--delete", action="store_true",
                   help="delete the cluster at the end")
   ap.add_argument("--docker", default="docker")
+  ap.add_argument("--node-storage", default="",
+                  help="keep each node's containerd under DIR/<role> "
+                       "(as root; `sudo rm -rf` it afterwards)")
   args = ap.parse_args()
   work = pathlib.Path(args.work)
   run = base.Run(args.kind, args.kubectl, work / "kubeconfig", args.name)
   results = {}
   try:
-    (work / "kind.yaml").write_text(KIND_CONFIG)
+    config = KIND_CONFIG
+    if args.node_storage:
+      # Each node's images in a directory of its own, not docker's
+      # storage, which a nearly full /var cannot hold.
+      for role in ("control-plane", "worker"):
+        (pathlib.Path(args.node_storage) / role).mkdir(parents=True,
+                                                       exist_ok=True)
+        config = config.replace(
+          f"  - role: {role}\n",
+          f"  - role: {role}\n    extraMounts:\n"
+          f"      - hostPath: {pathlib.Path(args.node_storage) / role}\n"
+          f"        containerPath: /var/lib/containerd\n")
+    (work / "kind.yaml").write_text(config)
     run.sh(args.kind, "create", "cluster", "--name", args.name,
            "--config", work / "kind.yaml", "--kubeconfig",
            work / "kubeconfig")
