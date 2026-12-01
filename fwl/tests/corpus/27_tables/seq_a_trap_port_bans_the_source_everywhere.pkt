@@ -1,0 +1,44 @@
+name: "examples/trap_ban.fw: one touch of a trap port bans the source from every port"
+source_fw: |
+  # Touch a trap port once, or open connections too fast, and you are
+  # gone from every port for an hour.
+  #
+  # The ban is decided and enforced in the NIC driver (XDP), before the
+  # kernel allocates the packet: no daemon tailing logs, no round trip
+  # to userspace, and the ban list is kept across a policy reload as
+  # long as the table keeps its name and size.
+  #
+  # `limited by` fires once the source has ALREADY used its budget this
+  # second, so the second `remember` bans the 51st SYN, not the first.
+  # Budgets are per receive CPU (docs/fwl/07-rate-limiting.md).
+
+  table banned {
+    kind = ipv4
+    max = 1000000
+    ttl = 3600
+  }
+
+  @xdp(eth0)
+  drop if pkt.src_ip in banned
+  remember pkt.src_ip in banned if pkt.proto == tcp and pkt.dst_port in [23, 445, 3389]
+  remember pkt.src_ip in banned if pkt.proto == tcp and pkt.tcp.syn and not pkt.tcp.ack limited by rate_limit(50, per=src_ip)
+  drop if pkt.src_ip in banned
+  default allow
+
+sequence:
+  - name: "a scanner probes SMB"
+    builder: tcp(src_ip="203.0.113.7", dst_port=445, syn=true)
+    expected:
+      bpf_action: drop
+  - name: "the same source can no longer reach the web server"
+    builder: tcp(src_ip="203.0.113.7", dst_port=443, syn=true)
+    expected:
+      bpf_action: drop
+  - name: "nor anything else"
+    builder: udp(src_ip="203.0.113.7", dst_port=53)
+    expected:
+      bpf_action: drop
+  - name: "everyone else still can"
+    builder: tcp(src_ip="198.51.100.9", dst_port=443, syn=true)
+    expected:
+      bpf_action: allow

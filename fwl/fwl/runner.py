@@ -1181,7 +1181,10 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
     res = interpreter.evaluate_full(
       program, step.packet.fields, rl_state,
       geoip_data=(case.geoip_data or None), conntrack=ct, nat=nat,
-      table_data=(tables or None), endpoint_ident=endpoint_ident,
+      # `tables`, never `tables or None`: an empty dict is the one
+      # `remember` writes into, and None would hand every step a
+      # fresh one, forgetting what the steps before it learned.
+      table_data=tables, endpoint_ident=endpoint_ident,
       endpoint_addrs=case.endpoint_addrs, services=svc_state,
       endpoints=endpoints, drops=drops,
     )
