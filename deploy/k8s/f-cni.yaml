@@ -197,6 +197,9 @@ data:
   #   mtu: "1450"
   # IPv6 for pods on a dual-stack cluster (on unless "0"):
   #   ipv6: "0"
+  # Without kube-proxy, answer its /healthz on this port, which a cloud
+  # load balancer asks (GKE: 10256; off unless set):
+  #   proxy-healthz: "10256"
   # The node port f-agent serves /metrics on (default 9890, "0": off):
   #   metrics-port: "9890"
   # Record the policy's drops for `f-agent drops` ("on", or a rate a
@@ -459,6 +462,12 @@ spec:
                 configMapKeyRef:
                   name: f-cni-config
                   key: routes
+                  optional: true
+            - name: F_PROXY_HEALTHZ
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: proxy-healthz
                   optional: true
             - name: F_MTU
               valueFrom:

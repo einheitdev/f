@@ -169,6 +169,9 @@ class HealthChecks:
     self._healthy = False
     # port -> (server, its thread).
     self._servers = {}
+    # Ports another process holds (kube-proxy, where it still runs and
+    # bound first), said once each rather than at every update.
+    self._refused = set()
 
   def ports(self):
     """The ports being served now."""
@@ -198,10 +201,14 @@ class HealthChecks:
       try:
         server = self._make(port, self._answer_for(port))
       except OSError as exc:
-        LOG.warning("health check: cannot listen on port %d for %s/%s: "
-                    "%s", port, checks[port].namespace, checks[port].name,
-                    exc)
+        if port not in self._refused:
+          self._refused.add(port)
+          LOG.warning("health check: cannot listen on port %d for %s/%s: "
+                      "%s (kube-proxy, where it runs, serves the same "
+                      "answer); trying again at each pass", port,
+                      checks[port].namespace, checks[port].name, exc)
         continue
+      self._refused.discard(port)
       thread = threading.Thread(target=server.serve_forever,
                                 name=f"healthcheck-{port}", daemon=True)
       thread.start()

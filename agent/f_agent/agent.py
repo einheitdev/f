@@ -43,6 +43,7 @@ from f_agent import kube
 from f_agent import metrics
 from f_agent import model
 from f_agent import node
+from f_agent import proxyhealth
 from f_agent import reconcile
 from f_agent import services as svcs
 from f_agent import taint
@@ -144,6 +145,9 @@ class Agent:
     # The node's not-ready taint, removed once the CNI configuration is
     # f's (taint.py); None: never touched.
     self.taints = taints
+    # kube-proxy's /healthz, answered in its place (proxyhealth.py);
+    # None while off.
+    self.proxy_health = None
 
   def once(self, cluster):
     """One reconciliation pass over `cluster`."""
@@ -155,6 +159,8 @@ class Agent:
               if r.get("namespace") and r.get("address6")}
     t0 = time.monotonic()
     me = cluster.nodes.get(self.args.node_name)
+    if self.proxy_health is not None and me is not None:
+      self.proxy_health.node_taints(me.taints)
     if self._tunnel and me is not None:
       self.ensure_tunnel(me)
     refresh = getattr(self.allocator, "refresh", None)
@@ -419,6 +425,8 @@ class Agent:
       try:
         self.once(self.store.snapshot())
         self.stats.sync_ok()
+        if self.proxy_health is not None:
+          self.proxy_health.ok()
         last_sig = sig
         next_resync = now + self.args.resync
       except fdctl.FdUnreachable as exc:
@@ -547,6 +555,11 @@ def build_parser():
                  "network is f's (a node pool's nodes carry it so that "
                  "pods wait for f; docs/gke.md); \"\" never touches the "
                  "node's taints")
+  p.add_argument("--proxy-healthz-port", type=int,
+                 default=int(env("F_PROXY_HEALTHZ", "") or 0),
+                 help="answer kube-proxy's /healthz on this port (10256) "
+                 "in a cluster without kube-proxy, for a cloud load "
+                 "balancer that asks it (GKE; docs/gke.md); 0: off")
   p.add_argument("--tick", type=float, default=0.2)
   p.add_argument("--debounce", type=float, default=0.05)
   p.add_argument("--resync", type=float, default=5.0,
@@ -712,6 +725,12 @@ def main(argv=None):
     agent.drops = drop_events.DropWatcher(fd)
     agent.drops.start()
   exporter = start_metrics(args, fd, rec.stats, drops=agent.drops)
+  proxy_endpoint = None
+  if args.proxy_healthz_port:
+    agent.proxy_health = proxyhealth.State(config.node_name)
+    proxy_endpoint = proxyhealth.Endpoint(args.proxy_healthz_port,
+                                          agent.proxy_health)
+    proxy_endpoint.start()
 
   def stop(_sig, _frame):
     LOG.info("stopping")
@@ -735,6 +754,8 @@ def main(argv=None):
     agent.run()
   finally:
     agent.health.close()
+    if proxy_endpoint is not None:
+      proxy_endpoint.close()
     if exporter is not None:
       exporter.close()
     if agent.drops is not None:
