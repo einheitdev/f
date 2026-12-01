@@ -22,7 +22,11 @@ NodePorts on, and checks, printing a transcript:
      backend sees the client's own address (no SNAT);
   6. `sessionAffinity: ClientIP` keeps a client on one backend;
   7. hairpin: the only backend of a Service reaches itself through it;
-  8. a Service with no ready endpoint refuses the connection.
+  8. a Service with no ready endpoint refuses the connection;
+  9. `sessionAffinityConfig.clientIP.timeoutSeconds` (5 s): a client
+     fetching every second for twice the timeout stays on one backend;
+     silent for longer than the timeout it may move, and within a few
+     tries does; changing the timeout compiles nothing.
 
 Never touches the machine's own network: everything runs inside kind's
 node containers. `--delete` removes the cluster at the end.
@@ -55,6 +59,8 @@ nodes:
   - role: worker
 """
 NODEPORT = 30080
+# The timed Service's ClientIP affinity timeout, in seconds (check 9).
+TIMEOUT = 5
 
 
 def fetch(run, client, url):
@@ -110,6 +116,9 @@ def workloads(nodes):
           service("server", {"app": "server"}),
           service("sticky", {"app": "server"},
                   sessionAffinity="ClientIP"),
+          service("timed", {"app": "server"}, sessionAffinity="ClientIP",
+                  sessionAffinityConfig={"clientIP": {
+                    "timeoutSeconds": TIMEOUT}}),
           service("local", {"app": "server"}, type="NodePort",
                   externalTrafficPolicy="Local",
                   ports=[{"name": "web", "port": 80, "targetPort": "http",
@@ -284,6 +293,33 @@ def scenario(run, results, docker):
   results["8. a Service with no endpoint refuses the connection"] = (
     not refused[0], f"{nobody}: {refused}")
 
+  timed = run.kj("get", "svc", "-n", "demo", "timed")["spec"]["clusterIP"]
+  url = f"http://{timed}/hostname"
+  r3 = base.reloads(run)
+  kept = []
+  end = time.time() + 2 * TIMEOUT
+  while time.time() < end:
+    kept.append(fetch(run, "frontend-0", url))
+    time.sleep(1)
+  moved, tries = None, 0
+  for tries in range(1, 9):
+    time.sleep(TIMEOUT + 2)
+    now = fetch(run, "frontend-0", url)
+    if now is not None and now != kept[0]:
+      moved = now
+      break
+  run.k("patch", "svc", "-n", "demo", "timed", "--type=merge", "-p",
+        json.dumps({"spec": {"sessionAffinityConfig": {"clientIP": {
+          "timeoutSeconds": 600}}}}))
+  time.sleep(3)
+  r4 = base.reloads(run)
+  results["9. an affinity timeout: a client in use stays, a silent one "
+          "moves, a new timeout compiles nothing"] = (
+    None not in kept and len(set(kept)) == 1 and moved is not None
+    and r4 == r3,
+    f"{len(kept)} fetches on {sorted(set(map(str, kept)))}; moved to "
+    f"{moved} after {tries} silence(s); reloads {r3} -> {r4}")
+
 
 def main():
   """Create the cluster, deploy, check, report."""
@@ -349,7 +385,7 @@ def main():
       run.sh(args.kind, "delete", "cluster", "--name", args.name,
              check=False)
   print()
-  ok = len(results) == 8
+  ok = len(results) == 9
   for name, (passed, detail) in results.items():
     print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
     ok &= passed
