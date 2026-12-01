@@ -1,0 +1,19 @@
+name: "the rate is the node's: two zones may not ask for two"
+source_fw: |
+  endpoints pods { drop_events = 10 source_check = off }
+  endpoints infra { drop_events = 20 source_check = off }
+
+  @tc_ingress(pods)
+  allow
+
+  @tc_ingress(infra)
+  allow
+
+hook: tc_ingress
+ingress_zone: pods
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false
+  compile_error_pattern: "different drop_events rates"

@@ -1,0 +1,16 @@
+name: "a number is the budget in records a second"
+source_fw: |
+  endpoints pods { drop_events = 5 source_check = off }
+
+  @tc_egress(pods)
+  default drop
+
+hook: tc_egress
+test_packet:
+  builder: udp(src_ip="10.244.1.30", dst_ip="10.244.0.10", src_port=5353, dst_port=5353)
+
+expected:
+  bpf_action: drop
+  drop_events:
+    - {zone: pods, hook: tc_egress, rule: default, family: 4, proto: udp, src: "10.244.1.30", dst: "10.244.0.10", src_port: 5353, dst_port: 5353}
+  drop_stats: {recorded: 1}

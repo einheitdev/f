@@ -1,0 +1,17 @@
+name: "an ICMPv6 drop is recorded with its protocol and ports of zero"
+source_fw: |
+  endpoints pods { drop_events = on source_check = off }
+
+  @tc_egress(pods)
+  drop if pkt.proto == icmp6
+  default allow
+
+hook: tc_egress
+test_packet:
+  builder: icmp6(src_ip="fd00:10:244::10", dst_ip="fd00:10:244:1::20")
+
+expected:
+  bpf_action: drop
+  drop_events:
+    - {zone: pods, hook: tc_egress, rule: 0, family: 6, proto: icmp6, src: "fd00:10:244::10", dst: "fd00:10:244:1::20", src_port: 0, dst_port: 0}
+  drop_stats: {recorded: 1}

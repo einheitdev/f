@@ -52,10 +52,11 @@ program       : top_decl* function_def* xdp_block+
 // on | off` (on by default -- the zone's @tc_ingress program drops what
 // a pod sends from an address fd has not recorded for its veth).
 // `masquerade = <table>` lexes its key as the NAT action's keyword, so
-// the key is either token.
+// the key is either token. A value is a name, or a number for the one
+// attribute that takes one (`drop_events = <records per second>`).
 endpoints_decl : ENDPOINTS IDENTIFIER ("{" endpoints_attr* "}")?
 
-endpoints_attr : (IDENTIFIER | MASQUERADE) "=" IDENTIFIER
+endpoints_attr : (IDENTIFIER | MASQUERADE) "=" (IDENTIFIER | INTEGER)
 
 xdp_block     : hook_decl body_item*
 

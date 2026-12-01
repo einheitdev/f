@@ -1,0 +1,36 @@
+name: "half a second on, the window that suppressed is still open"
+source_fw: |
+  endpoints pods { drop_events = 1 source_check = off }
+
+  @tc_egress(pods)
+  drop if pkt.proto == udp
+  default allow
+
+hook: tc_egress
+sequence:
+  - name: "recorded"
+    builder: udp(src_ip="10.244.1.30", dst_ip="10.244.0.10", src_port=1000, dst_port=2000)
+    expected:
+      bpf_action: drop
+      drop_stats: {recorded: 1}
+  - name: "half a second later: suppressed"
+    advance: 0.5
+    builder: udp(src_ip="10.244.1.30", dst_ip="10.244.0.10", src_port=1001, dst_port=2000)
+    expected:
+      bpf_action: drop
+      drop_events: []
+      drop_stats: {suppressed: 1}
+  - name: "an admitted packet moves nothing"
+    builder: tcp(src_ip="10.244.1.30", dst_ip="10.244.0.10", src_port=1002, dst_port=2000)
+    expected:
+      bpf_action: allow
+      drop_events: []
+      drop_stats: {}
+  - name: "a full second after the window opened: recorded"
+    advance: 0.5
+    builder: udp(src_ip="10.244.1.30", dst_ip="10.244.0.10", src_port=1003, dst_port=2000)
+    expected:
+      bpf_action: drop
+      drop_events:
+        - {zone: pods, hook: tc_egress, rule: 0, family: 4, proto: udp, src: "10.244.1.30", dst: "10.244.0.10", src_port: 1003, dst_port: 2000}
+      drop_stats: {recorded: 1}

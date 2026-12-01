@@ -1,0 +1,37 @@
+name: "past the second's budget a drop is counted as suppressed, and the next second records again"
+source_fw: |
+  endpoints pods { drop_events = 2 source_check = off }
+
+  @tc_ingress(pods)
+  default drop
+
+hook: tc_ingress
+sequence:
+  - name: "the first drop opens the window"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40000, dst_port=81)
+    expected:
+      bpf_action: drop
+      drop_events:
+        - {zone: pods, hook: tc_ingress, rule: default, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.1.20", src_port: 40000, dst_port: 81}
+      drop_stats: {recorded: 1}
+  - name: "the second fills it"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40000, dst_port=82)
+    expected:
+      bpf_action: drop
+      drop_events:
+        - {zone: pods, hook: tc_ingress, rule: default, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.1.20", src_port: 40000, dst_port: 82}
+      drop_stats: {recorded: 1}
+  - name: "the third is dropped all the same, and not recorded"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40000, dst_port=83)
+    expected:
+      bpf_action: drop
+      drop_events: []
+      drop_stats: {suppressed: 1}
+  - name: "a second later the budget is whole again"
+    advance: 1
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40000, dst_port=84)
+    expected:
+      bpf_action: drop
+      drop_events:
+        - {zone: pods, hook: tc_ingress, rule: default, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.1.20", src_port: 40000, dst_port: 84}
+      drop_stats: {recorded: 1}

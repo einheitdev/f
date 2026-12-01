@@ -1,0 +1,23 @@
+name: "the rule index is the rule's position, counting count and log rules"
+# The index a record carries is the one the manifest's rule table and
+# fd's `rules` name: every rule of the block, terminal or not.
+source_fw: |
+  endpoints pods { drop_events = on source_check = off }
+
+  @tc_ingress(pods)
+  count seen
+  allow if pkt.proto == udp
+  count tcp_seen if pkt.proto == tcp
+  drop if pkt.proto == tcp and pkt.dst_port in 20..23
+  default allow
+
+hook: tc_ingress
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40000, dst_port=21)
+
+expected:
+  bpf_action: drop
+  counter_changes: {seen: 1, tcp_seen: 1}
+  drop_events:
+    - {zone: pods, hook: tc_ingress, rule: 3, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.1.20", src_port: 40000, dst_port: 21}
+  drop_stats: {recorded: 1}

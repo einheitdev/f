@@ -15,6 +15,7 @@ from enum import Enum
 from typing import Any
 
 from . import ast
+from . import drop_abi
 from . import service_lb
 from . import table_entries
 from . import topology as topo
@@ -81,6 +82,98 @@ class EvalResult:
   tunnel_stats: dict[str, int] = field(default_factory=dict)
   encap: dict[str, int] | None = None
   carried_ident: int | None = None
+  # Drop events: the rule a Tier 1 block's policy dropped the packet by
+  # (its index, or `drop_abi.RULE_DEFAULT` for the default) and the
+  # packet as the rules saw it; None when no rule or default dropped it.
+  # `evaluate_full` turns them into the record a zone with `drop_events`
+  # writes (`drop_events`) and the tally slot it moved (`drop_stats`).
+  drop_rule: int | None = None
+  drop_packet: dict[str, Any] | None = None
+  drop_events: list["DropEvent"] = field(default_factory=list)
+  drop_stats: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class DropEvent:
+  """One `fwl_drop_events` record, as the oracles compare it.
+
+  `rule` is the rule's index in its block, or "default"; `family` 4, 6,
+  or 0 for a frame that is neither (whose addresses are "").
+  """
+  zone: str
+  hook: str
+  rule: int | str
+  family: int
+  proto: str
+  src: str
+  dst: str
+  src_port: int
+  dst_port: int
+
+
+class DropLimiter:
+  """The node's drop-event budget: `rate` records a second.
+
+  The model of `fwl_drop_rl`: a window opens at the first drop after
+  the last one closed, a second long, and holds up to `rate` records;
+  a drop past them is suppressed. The oracles have no clock: a
+  sequence's `advance` moves this one, as it ages the BPF window.
+  """
+
+  def __init__(self, rate: int):
+    self.rate = rate
+    self.now = 0.0
+    self.start: float | None = None
+    self.count = 0
+
+  def advance(self, seconds: float) -> None:
+    """Let `seconds` pass."""
+    self.now += seconds
+
+  def offer(self) -> bool:
+    """Whether one more drop is recorded now (and count it)."""
+    if self.start is None or self.now - self.start >= 1.0:
+      self.start = self.now
+      self.count = 0
+    if self.count < self.rate:
+      self.count += 1
+      return True
+    return False
+
+
+def drop_events_rate(program) -> int:
+  """The `drop_events` rate of a tc block's zone; 0 for none."""
+  hook = program.hook
+  if hook.kind not in (ast.HOOK_TC_INGRESS, ast.HOOK_TC_EGRESS):
+    return 0
+  decl = next((e for e in getattr(program, "endpoints", ())
+               if e.name == hook.interface), None)
+  return decl.drop_events if decl is not None else 0
+
+
+def build_drop_event(program, packet: dict[str, Any],
+                     rule: int) -> DropEvent:
+  """The record a recording block writes for `packet`, dropped by
+  `rule`: what the frame says, as the helper reads it."""
+  if "src_ip6" in packet:
+    family = 6
+    src = ipaddress.IPv6Address(packet["src_ip6"]).compressed
+    dst = ipaddress.IPv6Address(packet["dst_ip6"]).compressed
+  elif "src_ip" in packet:
+    family = 4
+    src, dst = str(packet["src_ip"]), str(packet["dst_ip"])
+  else:
+    family, src, dst = 0, "", ""
+  proto = str(packet.get("proto", "")) if family else "0"
+  ports = proto in ("tcp", "udp")
+  return DropEvent(
+    zone=program.hook.interface,
+    hook=program.hook.kind,
+    rule="default" if rule == drop_abi.RULE_DEFAULT else rule,
+    family=family, proto=proto, src=src, dst=dst,
+    src_port=int(packet.get("src_port", 0)) if ports else 0,
+    dst_port=int(packet.get("dst_port", 0)) if ports else 0,
+  )
 
 
 _TERMINAL_ACTION_TO_XDP = {
@@ -576,8 +669,13 @@ def evaluate_full(
   endpoints: tuple = (),
   carried_ident: int | None = None,
   tunnel_key: dict | None = None,
+  drops: DropLimiter | None = None,
 ) -> EvalResult:
   """Run `program` against `packet` and return full results.
+
+  Drop events: a block of a zone with `drop_events` records a packet its
+  rules or its default dropped, if `drops` (the node's budget, carried
+  across a sequence; a fresh one when None) allows; see `DropLimiter`.
 
   Encapsulation: `carried_ident` is the identity a tunnel zone's
   decapsulation stamped on the packet before it reached this program
@@ -600,6 +698,27 @@ def evaluate_full(
   local endpoints `fd` recorded addresses for. Every other block is
   `_evaluate_policy` unchanged.
   """
+  result = _evaluate_full(
+    program, packet, state, geoip_data, conntrack, nat, table_data,
+    flow_data, endpoint_ident, endpoint_addrs, services, endpoints,
+    carried_ident, tunnel_key)
+  rate = drop_events_rate(program)
+  if rate and result.drop_rule is not None:
+    drops = drops if drops is not None else DropLimiter(rate)
+    if drops.offer():
+      result.drop_events = [build_drop_event(
+        program, result.drop_packet, result.drop_rule)]
+      result.drop_stats = {"recorded": 1}
+    else:
+      result.drop_stats = {"suppressed": 1}
+  return result
+
+
+def _evaluate_full(program, packet, state, geoip_data, conntrack, nat,
+                   table_data, flow_data, endpoint_ident, endpoint_addrs,
+                   services, endpoints, carried_ident,
+                   tunnel_key) -> EvalResult:
+  """`evaluate_full` before drop events."""
   args = (state, geoip_data, conntrack, nat, table_data, flow_data,
           endpoint_ident, endpoint_addrs, carried_ident)
   tun = _tunnel_zone(program)
@@ -773,6 +892,9 @@ def _evaluate_policy(
       return EvalResult(action=XdpAction.DROP, guard_drop=slot)
   state = resolve_bucket_state(program, state)
   geoip_data = geoip_data or {}
+  # The frame as it is, before the v0.1 gate reshapes it: what a drop
+  # event's helper reads.
+  frame = packet
   packet = _gate_v6_packet_for_v01_program(program, packet)
   if _non_ip_early_out(program, packet):
     # The compiled program returns here, before the rules and before
@@ -842,6 +964,7 @@ def _evaluate_policy(
         rule.action == ast.Action.REDIRECT and program.hook.is_tc)
       if uses_ct and admits and ct_state == ast.CtState.NEW:
         ct.create(packet, track6)
+      dropped = rule.action == ast.Action.DROP
       return EvalResult(
         action=_TERMINAL_ACTION_TO_XDP[rule.action],
         counter_changes=counters,
@@ -851,6 +974,8 @@ def _evaluate_policy(
           if rule.action == ast.Action.REDIRECT else None
         ),
         output_packet=ctx.work if ctx.nat_fired else None,
+        drop_rule=idx if dropped else None,
+        drop_packet=frame if dropped else None,
       )
     if rule.action in ast.NAT_ACTIONS and _nat_can_parse(packet):
       # Non-terminal rewrite: translate the working packet and fall
@@ -889,11 +1014,15 @@ def _evaluate_policy(
       ct.create(packet, track6)
   else:
     action = XdpAction.PASS
+  dropped = (program.default is not None
+             and program.default.action == ast.Action.DROP)
   return EvalResult(
     action=action,
     counter_changes=counters,
     log_events=log_events,
     output_packet=ctx.work if ctx.nat_fired else None,
+    drop_rule=drop_abi.RULE_DEFAULT if dropped else None,
+    drop_packet=frame if dropped else None,
   )
 
 

@@ -1,0 +1,20 @@
+name: "an IPv6 packet at an IPv4 policy's default drop is recorded as IPv6"
+# The block parses no IPv6 -- its rules name IPv4 only -- and the record
+# still carries the frame's own addresses: the helper reads the frame,
+# not the block's parse.
+source_fw: |
+  endpoints pods { drop_events = on source_check = off }
+
+  @tc_ingress(pods)
+  allow if pkt.dst_ip == 10.96.0.10
+  default drop
+
+hook: tc_ingress
+test_packet:
+  builder: udp6(src_ip="fd00:10:244::10", dst_ip="fd00:10:96::a", src_port=40003, dst_port=53)
+
+expected:
+  bpf_action: drop
+  drop_events:
+    - {zone: pods, hook: tc_ingress, rule: default, family: 6, proto: udp, src: "fd00:10:244::10", dst: "fd00:10:96::a", src_port: 40003, dst_port: 53}
+  drop_stats: {recorded: 1}

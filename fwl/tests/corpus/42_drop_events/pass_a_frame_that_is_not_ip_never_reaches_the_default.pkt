@@ -1,0 +1,20 @@
+name: "a frame that is neither IPv4 nor IPv6 leaves before the rules: nothing to record"
+# The block's parse passes a non-IP frame before any rule or the
+# default reads it (a pod's own such frames are the source check's),
+# so a `default drop` never sees one and no record is written.
+source_fw: |
+  endpoints pods { drop_events = on source_check = off }
+
+  @tc_egress(pods)
+  allow if pkt.endpoint == 7
+  default drop
+
+hook: tc_egress
+endpoint_ident: 9
+test_packet:
+  builder: eth(ethertype=0x88b5)
+
+expected:
+  bpf_action: allow
+  drop_events: []
+  drop_stats: {}

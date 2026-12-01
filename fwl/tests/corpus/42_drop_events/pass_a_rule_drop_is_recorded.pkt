@@ -1,0 +1,22 @@
+name: "a rule's drop is recorded with the rule, the hook and the packet"
+# The zone records its policy's drops. The record names the rule by its
+# index in the block, the program by its hook, and the packet by its
+# addresses, protocol and ports as the frame carries them.
+source_fw: |
+  endpoints pods { drop_events = on source_check = off }
+
+  @tc_ingress(pods)
+  allow if pkt.proto == udp
+  drop if pkt.proto == tcp and pkt.dst_port == 22
+  default allow
+
+hook: tc_ingress
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40000, dst_port=22)
+
+expected:
+  compiles: true
+  bpf_action: drop
+  drop_events:
+    - {zone: pods, hook: tc_ingress, rule: 1, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.1.20", src_port: 40000, dst_port: 22}
+  drop_stats: {recorded: 1}

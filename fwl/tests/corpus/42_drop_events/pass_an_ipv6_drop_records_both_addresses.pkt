@@ -1,0 +1,17 @@
+name: "an IPv6 drop is recorded with its sixteen-byte addresses"
+source_fw: |
+  endpoints pods { drop_events = on source_check = off }
+
+  @tc_ingress(pods)
+  drop if pkt.dst_ip6 == fd00:10:244:1::20 and pkt.proto == tcp and pkt.dst_port == 22
+  default allow
+
+hook: tc_ingress
+test_packet:
+  builder: tcp6(src_ip="fd00:10:244::10", dst_ip="fd00:10:244:1::20", src_port=40002, dst_port=22)
+
+expected:
+  bpf_action: drop
+  drop_events:
+    - {zone: pods, hook: tc_ingress, rule: 0, family: 6, proto: tcp, src: "fd00:10:244::10", dst: "fd00:10:244:1::20", src_port: 40002, dst_port: 22}
+  drop_stats: {recorded: 1}

@@ -1,0 +1,14 @@
+name: "drop_events = loud is refused"
+source_fw: |
+  endpoints pods { drop_events = loud }
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false
+  compile_error_pattern: "drop_events is on, off"

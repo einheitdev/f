@@ -1,0 +1,15 @@
+name: "drop_events = off is the zone without the attribute"
+source_fw: |
+  endpoints pods { drop_events = off source_check = off }
+
+  @tc_ingress(pods)
+  default drop
+
+hook: tc_ingress
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40000, dst_port=22)
+
+expected:
+  bpf_action: drop
+  drop_events: []
+  drop_stats: {}
