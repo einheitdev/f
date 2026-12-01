@@ -1,0 +1,20 @@
+name: "an origin table is read by the zone, never by a rule"
+source_fw: |
+  table o {
+    kind = origin
+    max = 8
+    source = "/o"
+  }
+
+  endpoints pods {}
+
+  @tc_ingress(pods)
+  drop if pkt.src_ip in o
+  allow
+
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false

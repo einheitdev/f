@@ -1,0 +1,58 @@
+name: "a source range added while the policy runs admits from the next packet, and removed refuses again"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    origins = svc_origins
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table svc_origins {
+    kind = origin
+    max = 256
+    source = "/var/lib/f/tables/svc_origins.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+
+  @tc_ingress(pods)
+  allow
+
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+table_data:
+  services: ["192.0.2.80:80/tcp=7+origins"]
+  svc_backends: ["7/10.244.0.20:8080"]
+  svc_origins: ["7/203.0.113.0/24=7"]
+
+sequence:
+  - name: "not in range: dropped"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="192.0.2.80", src_port=40000, dst_port=80, syn=true)
+    expected:
+      bpf_action: drop
+      service_stats: {filtered: 1}
+  - name: "the pod's range is added: translated"
+    table_add:
+      svc_origins: ["7/10.244.0.0/24=7"]
+    builder: tcp(src_ip="10.244.0.10", dst_ip="192.0.2.80", src_port=40001, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "10.244.0.20"
+      service_stats: {translated: 1, selected: 1}
+  - name: "and removed: a new flow is dropped again"
+    table_del:
+      svc_origins: ["7/10.244.0.0/24"]
+    builder: tcp(src_ip="10.244.0.10", dst_ip="192.0.2.80", src_port=40002, dst_port=80, syn=true)
+    expected:
+      bpf_action: drop
+      service_stats: {filtered: 1}

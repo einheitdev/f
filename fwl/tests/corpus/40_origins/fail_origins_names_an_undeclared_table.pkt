@@ -1,0 +1,28 @@
+name: "origins must name a declared table"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    origins = nowhere
+    source = "/s"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/b"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+
+  @tc_ingress(pods)
+  allow
+
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false

@@ -1,0 +1,33 @@
+name: "origins must name a kind = origin table, not a set of prefixes"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    origins = ranges
+    source = "/s"
+    writable = true
+  }
+  table ranges {
+    kind = cidr4
+    max = 64
+    source = "/r"
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/b"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+
+  @tc_ingress(pods)
+  allow
+
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false

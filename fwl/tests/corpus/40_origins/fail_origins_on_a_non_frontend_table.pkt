@@ -1,0 +1,23 @@
+name: "origins belongs to a frontend table"
+source_fw: |
+  table t {
+    kind = ipv4
+    max = 8
+    origins = o
+    source = "/x"
+  }
+  table o {
+    kind = origin
+    max = 8
+    source = "/o"
+  }
+
+  @tc_ingress(pods)
+  allow
+
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false
