@@ -50,6 +50,10 @@ inline constexpr uint32_t kSvcNumberMask = 0x00FFFFFFu;
 inline constexpr uint32_t kSvcAffinity = 0x80000000u;
 inline constexpr uint32_t kSvcOrigins = 0x40000000u;
 
+/// The longest ClientIP affinity timeout an `affinity` table holds, in
+/// seconds: Kubernetes refuses a `timeoutSeconds` above a day.
+inline constexpr uint32_t kSvcAffinityMaxSeconds = 86400u;
+
 /// One backend, host order.
 struct SvcBackend {
   uint32_t ip = 0;

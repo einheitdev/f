@@ -12,7 +12,14 @@ compile:
     for `sessionAffinity: ClientIP`, `+affinity`;
   * `svc_backends` (kind = backend): `<number>/<address>:<port>`, one
     entry per ready endpoint of that frontend's EndpointSlices, at the
-    port the slice gives the service port's name.
+    port the slice gives the service port's name;
+  * `svc_affinity` (kind = affinity), while some Service has
+    `sessionAffinity: ClientIP`: `<number>=<seconds>` for each of its
+    frontends, its `sessionAffinityConfig.clientIP.timeoutSeconds`
+    (10800 by default). A client keeps the backend it was given while
+    it keeps using the frontend, and may be given another once it has
+    been silent that long, as kube-proxy does (docs/FWL_V04_SPEC.md §
+    Services, "Affinity timeouts"). One table serves both families.
 
 `fd` derives each number's selection table from its backends, so a
 scale event is backend entries added or removed, nothing else.
@@ -226,6 +233,13 @@ def uses_origins(cluster, nodeports):
         return True
   return False
 
+def uses_affinity(cluster):
+  """Whether any served Service has ClientIP affinity: the affinity
+  table is in the policy exactly then."""
+  return any(svc.proxied and svc.affinity
+             and any(p.protocol in ("TCP", "UDP") for p in svc.ports)
+             for svc in cluster.services.values())
+
 def plan_tables(cluster, numbers, node_name="", nodeports=False,
                 ipv6=False):
   """The Services tables: {table name: entries}, and warnings.
@@ -234,7 +248,8 @@ def plan_tables(cluster, numbers, node_name="", nodeports=False,
   with `ipv6` (the pods have IPv6: a dual-stack cluster); and the
   origin tables, `svc_origins` (and `svc_origins6`), when some
   LoadBalancer address or external IP is classified by source
-  (`uses_origins`).
+  (`uses_origins`); and `svc_affinity` when some Service has ClientIP
+  affinity (`uses_affinity`).
   """
   tables = {"services": set(), "svc_backends": set()}
   if ipv6:
@@ -245,6 +260,8 @@ def plan_tables(cluster, numbers, node_name="", nodeports=False,
     tables["svc_origins"] = set()
     if ipv6:
       tables["svc_origins6"] = set()
+  if uses_affinity(cluster):
+    tables["svc_affinity"] = set()
   warnings = []
   live = set()
   me = cluster.nodes.get(node_name)
@@ -292,6 +309,13 @@ def plan_tables(cluster, numbers, node_name="", nodeports=False,
                      for ip in me.internal_ips6]
         fams.append((6, "services6", "svc_backends6", addrs6))
       affinity = "+affinity" if svc.affinity else ""
+
+      def timeout(n, svc=svc):
+        # The frontend's own number carries its timeout; the number an
+        # origin sends a flow to reads the frontend's.
+        if svc.affinity:
+          tables["svc_affinity"].add(f"{n}={svc.affinity_timeout}")
+
       for family, ftable, btable, addrs in fams:
 
         def add_backends(n, local, family=family, btable=btable):
@@ -305,6 +329,7 @@ def plan_tables(cluster, numbers, node_name="", nodeports=False,
           n = numbers.get(key)
           live.add(key)
           tables[ftable].add(f"{key}={n}{affinity}")
+          timeout(n)
           add_backends(n, local)
         for front, ranges in ext[family]:
           key = f"{front}/{proto}"
@@ -313,6 +338,7 @@ def plan_tables(cluster, numbers, node_name="", nodeports=False,
           if not (svc.local_only or ranges):
             # Cluster, from anywhere: a ClusterIP's twin.
             tables[ftable].add(f"{key}={n}{affinity}")
+            timeout(n)
             add_backends(n, None)
             continue
           if not origins:
@@ -335,6 +361,7 @@ def plan_tables(cluster, numbers, node_name="", nodeports=False,
                                             family).items():
             tables[otable].add(f"{n}/{net}={target}")
           tables[ftable].add(f"{key}={n}{affinity}+origins")
+          timeout(n)
   numbers.retain(live)
   return tables, warnings
 

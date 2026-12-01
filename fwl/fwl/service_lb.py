@@ -69,6 +69,10 @@ NUMBER_MAX = 0x00FFFFFF
 AFFINITY_FLAG = 0x80000000
 ORIGINS_FLAG = 0x40000000
 
+# The longest ClientIP affinity timeout, in seconds: Kubernetes refuses
+# a `timeoutSeconds` above a day.
+AFFINITY_MAX_S = 86400
+
 PROTOS = {"tcp": 6, "udp": 17}
 PROTO_NAMES = {v: k for k, v in PROTOS.items()}
 
@@ -325,9 +329,13 @@ def rev_from_bytes(raw: bytes) -> tuple:
 
 
 def parse_flows(raw: dict, where: str) -> tuple[dict, dict]:
-  """A `.pkt` `{fwd: [...], rev: [...]}` block -> (fwd, rev) dicts."""
-  if not isinstance(raw, dict) or set(raw) - {"fwd", "rev"}:
-    raise ValueError(f"{where}: expected a mapping of fwd and rev")
+  """A `.pkt` `{fwd: [...], rev: [...]}` block -> (fwd, rev) dicts.
+
+  The block may also hold `aff`, the affinity entries, which
+  `parse_affinity` reads.
+  """
+  if not isinstance(raw, dict) or set(raw) - {"fwd", "rev", "aff"}:
+    raise ValueError(f"{where}: expected a mapping of fwd, rev and aff")
   fwd: dict = {}
   rev: dict = {}
   for i, e in enumerate(raw.get("fwd") or ()):
@@ -355,4 +363,184 @@ def describe_flows(fwd: dict, rev: dict) -> str:
     lines.append(f"rev {flow_text(k)} -> "
                  f"{_addr_text(a)}:{port}"
                  f"{' hairpin' if hp else ''}")
+  return "; ".join(lines) or "(empty)"
+
+
+# --- ClientIP affinity with a timeout --------------------------------
+#
+# A frontend marked `+affinity` whose number has an entry in its
+# table's affinity table (`timeoutSeconds`) keeps each client on the
+# backend it was given in `fwl_svc_aff` (`fwl_svc6_aff` for IPv6),
+# keyed by the number the backend was chosen from and the client's
+# address. While the client keeps sending -- a new flow, or a packet
+# of one that already has that backend -- the entry is refreshed; once
+# the client has been silent for longer than the timeout, its next new
+# flow is chosen again with the entry's generation one higher. The
+# generation stands in for the source port in the flow hash (affinity
+# leaves the port out), so generation 0 is exactly the stateless
+# affinity hash and every later one an independent draw: the backend
+# MAY change after the timeout, which is all kube-proxy promises, and
+# every oracle can say which one it is. A remembered backend that has
+# left the backend table is chosen again at the same generation, which
+# is the backend the stateless hash would now give.
+#
+# The oracles have no clock. An entry's `age` is the seconds since its
+# client was last seen; a `.pkt` seeds it and a sequence step's
+# `advance` adds to every entry's, which the BPF oracle does by moving
+# each entry's timestamp back (`bpf_runner.age_map`).
+
+AFFINITY_GEN_MASK = 0xFFFF
+
+
+@dataclass
+class Affine:
+  """One client's remembered backend: an `fwl_svc_aff` entry.
+
+  `ip` is an int, or an `ipaddress.IPv6Address` for an IPv6 backend;
+  `age` the seconds since the client was last seen.
+  """
+  ip: object
+  port: int
+  gen: int = 0
+  age: float = 0.0
+
+
+def _be_of(client, ip, port):
+  if isinstance(client, ipaddress.IPv6Address):
+    return Backend6(int(ip), port)
+  return Backend(int(ip), port)
+
+
+def affine_select(aff: dict, number: int, client, timeout: int,
+                  table: Sequence, alive, dst, dport: int,
+                  proto: int):
+  """A new flow's backend under ClientIP affinity with a timeout.
+
+  `aff` maps (number, client) to an `Affine` and is updated as the
+  program updates its map; `table` is the number's selection table and
+  `alive` its backends. None when the number has no backend, which
+  leaves `aff` as it was.
+  """
+  ent = aff.get((number, client))
+  gen = 0
+  if ent is not None:
+    if ent.age <= timeout:
+      be = _be_of(client, ent.ip, ent.port)
+      if be in alive:
+        ent.age = 0.0
+        return be
+      gen = ent.gen
+    else:
+      gen = (ent.gen + 1) & AFFINITY_GEN_MASK
+  be = select(table, client, dst, gen, dport, proto, False)
+  if be is None:
+    return None
+  ip = (ipaddress.IPv6Address(be.ip)
+        if isinstance(client, ipaddress.IPv6Address) else be.ip)
+  aff[(number, client)] = Affine(ip, be.port, gen, 0.0)
+  return be
+
+
+def affine_touch(aff: dict, number: int, client, ip, port: int) -> None:
+  """A packet of a flow that already has backend `ip:port`: its client
+  is still using that backend, so an entry naming it is refreshed."""
+  ent = aff.get((number, client))
+  if ent is not None and (int(ent.ip), ent.port) == (int(ip), port):
+    ent.age = 0.0
+
+
+def age_affinity(aff: dict, seconds: float) -> None:
+  """`seconds` pass for every client: each entry grows that much older."""
+  for ent in aff.values():
+    ent.age += seconds
+
+
+_AFF_KEY = struct.Struct("=I4s")
+_AFF6_KEY = struct.Struct("=I16s")
+_AFF_VAL = struct.Struct("=Q4s2sH")
+_AFF6_VAL = struct.Struct("=Q16s2sH4x")
+_NS = 1_000_000_000
+
+
+def aff_key_bytes(number: int, client) -> bytes:
+  """`struct fwl_svc_aff_key` (`fwl_svc6_aff_key` for an IPv6 client):
+  `{__u32 number (host order); client address (network order)}`."""
+  if isinstance(client, ipaddress.IPv6Address):
+    return _AFF6_KEY.pack(number, client.packed)
+  return _AFF_KEY.pack(number, int(client).to_bytes(4, "big"))
+
+
+def aff_value_bytes(ent: Affine, now_ns: int) -> bytes:
+  """`struct fwl_svc_aff_val` (`fwl_svc6_aff_val`): `{__u64 seen;
+  backend address; __be16 port; __u16 gen}`, `seen` the monotonic time
+  `ent.age` seconds before `now_ns`."""
+  seen = max(0, now_ns - int(ent.age * _NS))
+  port = ent.port.to_bytes(2, "big")
+  if isinstance(ent.ip, ipaddress.IPv6Address):
+    return _AFF6_VAL.pack(seen, ent.ip.packed, port, ent.gen)
+  return _AFF_VAL.pack(seen, int(ent.ip).to_bytes(4, "big"), port,
+                       ent.gen)
+
+
+def aff_from_bytes(key: bytes, value: bytes, now_ns: int):
+  """A map entry -> ((number, client), Affine), its age from `now_ns`."""
+  if len(key) >= _AFF6_KEY.size:
+    number, client = _AFF6_KEY.unpack(key[:_AFF6_KEY.size])
+    seen, ip, port, gen = _AFF6_VAL.unpack(value[:_AFF6_VAL.size])
+    client, ip = ipaddress.IPv6Address(client), ipaddress.IPv6Address(ip)
+  else:
+    number, client = _AFF_KEY.unpack(key[:_AFF_KEY.size])
+    seen, ip, port, gen = _AFF_VAL.unpack(value[:_AFF_VAL.size])
+    client, ip = int.from_bytes(client, "big"), int.from_bytes(ip, "big")
+  age = max(0, now_ns - seen) / _NS
+  return ((number, client),
+          Affine(ip, int.from_bytes(port, "big"), gen, age))
+
+
+def parse_affinity(raw, where: str, seed: bool) -> dict:
+  """A `.pkt` list of affinity entries -> {(number, client): Affine}.
+
+  Each is `{number, client, backend, gen}`, and a seed (`seed`) may
+  also give `age`, the seconds since the client was last seen (0 when
+  absent). An IPv6 client and backend are written in brackets.
+  """
+  if not isinstance(raw, list):
+    raise ValueError(f"{where}: expected a list of affinity entries")
+  allowed = {"number", "client", "backend", "gen"} | (
+    {"age"} if seed else set())
+  out: dict = {}
+  for i, e in enumerate(raw):
+    if (not isinstance(e, dict) or set(e) - allowed
+        or not {"number", "client", "backend"} <= set(e)):
+      raise ValueError(
+        f"{where}[{i}]: needs number, client, backend"
+        f"{', optionally gen' + (' and age' if seed else '')}")
+    client = _parse_addr(str(e["client"]))
+    ip, port = parse_endpoint(e["backend"])
+    if type(client) is not type(ip):
+      raise ValueError(f"{where}[{i}]: client and backend of two families")
+    gen = int(e.get("gen", 0))
+    if not 0 <= gen <= AFFINITY_GEN_MASK:
+      raise ValueError(f"{where}[{i}]: gen is 0..{AFFINITY_GEN_MASK}")
+    out[(int(e["number"]), client)] = Affine(
+      ip, port, gen, float(e.get("age", 0)))
+  return out
+
+
+def affinity_view(aff: dict) -> dict:
+  """What an assertion compares: (number, client) -> (ip, port, gen),
+  the age left out (the oracles' clocks differ by how long a run
+  takes)."""
+  return {k: (int(v.ip), v.port, v.gen) for k, v in aff.items()}
+
+
+def describe_affinity(view: dict) -> str:
+  """A readable dump of an `affinity_view`, for a diff."""
+  lines = []
+  for (n, client), (ip, port, gen) in sorted(view.items(),
+                                             key=lambda i: str(i)):
+    be = (ipaddress.IPv6Address(ip)
+          if isinstance(client, ipaddress.IPv6Address) else ip)
+    lines.append(f"aff #{n} {_addr_text(client)} -> "
+                 f"{_addr_text(be)}:{port} gen {gen}")
   return "; ".join(lines) or "(empty)"

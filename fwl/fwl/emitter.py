@@ -641,6 +641,28 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     ),
   ),
   _MapKind(
+    r"fwl_svc_aff", MapScope.SHARED,
+    "Services: ClientIP affinity with a timeout -- (service number, "
+    "client address) -> the backend that client was given, the "
+    "generation it was chosen at and when the client was last seen. "
+    "One per node, written by every zone's translation and by the "
+    "socket programs, so a client is one client on every path",
+    lifetime=MapLifetime.FLOW,
+    lifetime_why=(
+      "keyed by clients, which no policy defines. Discarding it on a "
+      "reload would hand every client a fresh choice before its "
+      "timeout, which is what affinity promises not to do"
+    ),
+  ),
+  _MapKind(
+    r"fwl_svc6_aff", MapScope.SHARED,
+    "IPv6 Services: fwl_svc_aff's IPv6 twin, declared only when a "
+    "`services6` frontend table names an affinity table",
+    lifetime=MapLifetime.FLOW,
+    lifetime_why=("keyed by clients, which no policy defines; as "
+                  "fwl_svc_aff"),
+  ),
+  _MapKind(
     r"fwl_svc_stats", MapScope.SHARED,
     "Services: per-CPU counts of translations, selections, refusals "
     "for want of a backend, reverse translations and hairpins. A "
@@ -818,7 +840,7 @@ def persistent_map_names(
     if kind.base in ("fwl_flow", CONNTRACK6_MAP, SVC_FWD_MAP, SVC_REV_MAP,
                      SOCK_FWD_MAP, SOCK_REV_MAP, SVC6_FWD_MAP,
                      SVC6_REV_MAP, SOCK6_FWD_MAP, SOCK6_REV_MAP,
-                     NAT6_MAP):
+                     NAT6_MAP, SVC_AFF_MAP, SVC6_AFF_MAP):
       # Program-dependent, like a table: a unit that never reads
       # flow.<field> declares no such map, and naming it here would
       # send `fd` looking for a pin no object contains. Added below
@@ -861,6 +883,13 @@ def persistent_map_names(
       names.extend((SVC6_FWD_MAP, SVC6_REV_MAP))
     for name in sorted(lb_names):
       names.append(name)
+    # Affinity state exists where a frontend table names an affinity
+    # table, per family.
+    eps = getattr(program, "endpoints", ())
+    if any(e.affinity is not None and e.affinity.name for e in eps):
+      names.append(SVC_AFF_MAP)
+    if any(e.affinity6 is not None and e.affinity6.name for e in eps):
+      names.append(SVC6_AFF_MAP)
     sock = analyzer.socket_zone(program)
     if sock is not None:
       names.extend((SOCK_FWD_MAP, SOCK_REV_MAP))
@@ -1788,6 +1817,8 @@ def endpoint_stat_names(c_source: str) -> dict[int, str]:
 # it correctly for that state and for every other.
 SVC_FLOW_MAX = 65536
 SVC_FWD_MAP = "fwl_svc_fwd"
+SVC_AFF_MAP = "fwl_svc_aff"
+SVC6_AFF_MAP = "fwl_svc6_aff"
 SVC_REV_MAP = "fwl_svc_rev"
 SVC_STATS_MAP = "fwl_svc_stats"
 
@@ -1901,7 +1932,7 @@ struct {{
   __type(key, __u32);
   __type(value, __u64);
 }} {stats_map} SEC(".maps");
-{origin_decl}"""
+{origin_decl}{aff_decl}"""
 
 # The selection, and nothing that reads a packet: the per-packet
 # translation (`_SVC_HELPERS_TEMPLATE`) and the socket programs
@@ -1962,7 +1993,7 @@ static __always_inline void fwl_svc_stat(__u32 slot) {{
   __u64 *c = bpf_map_lookup_elem(&{stats_map}, &slot);
   if (c) __sync_fetch_and_add(c, 1);
 }}
-""" + _SVC_SELECT_TEMPLATE + """
+""" + _SVC_SELECT_TEMPLATE + """{aff_helpers}
 
 // Untagged IPv4 with no options, TCP or UDP, not a fragment: the one
 // shape a frontend can be translated in. Anything else is left alone
@@ -2120,7 +2151,7 @@ static __always_inline int fwl_svc_xlate(struct __sk_buff *ctx) {{
   if (!sv) return FWL_CONTINUE;
   __u32 number = *sv & FWL_SVC_NUMBER_MASK;
   int affinity = (*sv & FWL_SVC_AFFINITY) != 0;
-{origin_check}
+{aff_front}{origin_check}
   // The backend this flow already has, if it is still a backend.
   struct fwl_be be = {{}};
   int fresh = 1;
@@ -2130,9 +2161,9 @@ static __always_inline int fwl_svc_xlate(struct __sk_buff *ctx) {{
     be.ip = fw->ip;
     be.port = fw->port;
     fresh = 0;
-  }}
+{aff_touch}  }}
   if (fresh) {{
-    if (fwl_svc_select(&f, number, affinity, &be)) {{
+    if ({select}) {{
       fwl_svc_stat(FWL_SVC_STAT_NO_BACKEND);
       return {no_backend};
     }}
@@ -2429,7 +2460,7 @@ struct {{
   __type(value, struct fwl_svc6_rev_val);
   __uint(max_entries, {flow_max});
 }} {rev_map} SEC(".maps");
-{origin_decl}"""
+{origin_decl}{aff_decl}"""
 
 # The IPv6 selection, shared by the per-packet translation and the
 # socket programs as the IPv4 one is. Uses `fwl_svc_mix` from
@@ -2486,7 +2517,7 @@ static __always_inline int fwl_svc6_select(const struct fwl_svc6_flow *f,
 }}
 """
 
-_SVC6_HELPERS_TEMPLATE = _SVC6_SELECT_TEMPLATE + """
+_SVC6_HELPERS_TEMPLATE = _SVC6_SELECT_TEMPLATE + """{aff_helpers}
 // Untagged IPv6, next header TCP or UDP (so no extension header and no
 // fragment): the one shape an IPv6 frontend is translated in.
 static __always_inline __u8 fwl_svc6_parse(struct __sk_buff *ctx,
@@ -2628,7 +2659,7 @@ static __always_inline int fwl_svc6_xlate(struct __sk_buff *ctx) {{
   if (!sv) return FWL_CONTINUE;
   __u32 number = *sv & FWL_SVC_NUMBER_MASK;
   int affinity = (*sv & FWL_SVC_AFFINITY) != 0;
-{origin_check}
+{aff_front}{origin_check}
   // The backend this flow already has, if it is still a backend.
   struct fwl_be6 be = {{}};
   int fresh = 1;
@@ -2638,9 +2669,9 @@ static __always_inline int fwl_svc6_xlate(struct __sk_buff *ctx) {{
     fwl_svc6_cpy(be.ip, fw->ip);
     be.port = fw->port;
     fresh = 0;
-  }}
+{aff_touch}  }}
   if (fresh) {{
-    if (fwl_svc6_select(&f, number, affinity, &be)) {{
+    if ({select}) {{
       fwl_svc_stat(FWL_SVC_STAT_NO_BACKEND);
       return {no_backend};
     }}
@@ -2747,6 +2778,9 @@ def _svc6_format(e: ast.EndpointsDecl,
     "no_backend": ("XDP_DROP" if e.snat_remote
                    else "fwl_svc6_reject(ctx, &f)"),
     **_svc_origin_format(e.origins6, decls, v6=True),
+    **_svc_affinity_format(
+      e.affinity6, decls, v6=True,
+      declared=e.affinity.name if e.affinity is not None else ""),
   }
 
 
@@ -2822,6 +2856,7 @@ def _svc_format(e: ast.EndpointsDecl,
                    else "fwl_svc_reject(ctx, &f)"),
     "stat_slots": _svc_stat_slots(decls),
     **_svc_origin_format(e.origins, decls, v6=False),
+    **_svc_affinity_format(e.affinity, decls, v6=False),
   }
 
 
@@ -2937,6 +2972,266 @@ def _svc_origin_format(ref, decls: dict[str, ast.TableDecl],
   check = _SVC6_ORIGIN_CHECK if v6 else _SVC_ORIGIN_CHECK
   return {"origin_decl": decl.format(**sub),
           "origin_check": check.format(**sub)}
+
+
+# --- Affinity timeouts (`affinity = <table>`) ------------------------
+#
+# ClientIP session affinity without a timeout is a hash: the flow hash
+# with the source port left out, so every connection of one client
+# lands on one slot. Kubernetes' `timeoutSeconds` needs state. A
+# frontend table may name an affinity table (`kind = affinity`, a hash
+# of service number -> seconds); a frontend marked `+affinity` whose
+# own number has an entry there chooses through `fwl_svc_choose`:
+#
+#   * `fwl_svc_aff` (LRU, 65,536; `fwl_svc6_aff` for IPv6) remembers,
+#     per (number chosen from, client address), the backend, the
+#     generation it was chosen at and when the client was last seen;
+#   * a new flow of a client seen within the timeout whose backend is
+#     still a backend gets that backend, and the entry is refreshed;
+#   * a client silent for longer is chosen again with the generation
+#     one higher standing in for the source port in the flow hash, so
+#     the backend may change -- all kube-proxy promises -- and every
+#     oracle can say which one it is; generation 0 is the stateless
+#     hash exactly, so a first choice is what it always was;
+#   * a remembered backend that has left is chosen again at the same
+#     generation: the backend the hash now gives, never a black hole;
+#   * every packet of a flow that already has that backend refreshes
+#     the entry (`fwl_svc_aff_touch`): a client sticks while it keeps
+#     using the Service, not merely while it keeps opening connections.
+#
+# A frontend without the flag, or whose number has no entry, chooses
+# exactly as before, and a policy whose frontend tables name no
+# affinity table emits exactly what it did before this existed. The
+# socket programs choose through the same function over the same maps,
+# so a node socket and a pod packet from one client address agree.
+_SVC_AFF_DECL = """
+struct fwl_svc_aff_key {{
+  __u32 number;
+  __be32 client;
+}};
+
+struct fwl_svc_aff_val {{
+  __u64 seen;
+  __be32 ip;
+  __be16 port;
+  __u16 gen;
+}};
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __type(key, struct fwl_svc_aff_key);
+  __type(value, struct fwl_svc_aff_val);
+  __uint(max_entries, {flow_max});
+}} fwl_svc_aff SEC(".maps");
+"""
+
+_SVC6_AFF_DECL = """
+struct fwl_svc6_aff_key {{
+  __u32 number;
+  __be32 client[4];
+}};
+
+struct fwl_svc6_aff_val {{
+  __u64 seen;
+  __be32 ip[4];
+  __be16 port;
+  __u16 gen;
+  __u32 pad;
+}};
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __type(key, struct fwl_svc6_aff_key);
+  __type(value, struct fwl_svc6_aff_val);
+  __uint(max_entries, {flow_max});
+}} fwl_svc6_aff SEC(".maps");
+"""
+
+# The affinity table: a frontend's number -> its timeout in seconds.
+_SVC_AFF_TABLE_DECL = """
+struct {{
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __type(key, __u32);
+  __type(value, __u32);
+  __uint(max_entries, {aff_max});
+}} {aff_map} SEC(".maps");
+"""
+
+_SVC_AFF_HELPERS = """
+#ifndef FWL_SVC_AFF_NS
+#define FWL_SVC_AFF_NS 1000000000ull
+#endif
+
+// A packet of a flow that already has backend ip:port: its client is
+// still using it, so the client's affinity entry is refreshed if it
+// names that backend.
+static __always_inline void fwl_svc_aff_touch(__be32 client,
+                                              __u32 number, __be32 ip,
+                                              __be16 port) {{
+  struct fwl_svc_aff_key ak = {{ .number = number, .client = client }};
+  struct fwl_svc_aff_val *a = bpf_map_lookup_elem(&fwl_svc_aff, &ak);
+  if (a && a->ip == ip && a->port == port) a->seen = bpf_ktime_get_ns();
+}}
+
+// The backend of a new flow `f` to service `number` of the frontend
+// numbered `front`. Under ClientIP affinity with a timeout (`front` has
+// an entry in the affinity table) the client keeps its remembered
+// backend while it is seen within the timeout and that backend lives;
+// otherwise it is chosen again, at the next generation once the
+// timeout has passed. 0, or -1 when the service has no backend.
+static __always_inline int fwl_svc_choose(const struct fwl_svc_flow *f,
+                                          __u32 front, __u32 number,
+                                          int affinity,
+                                          struct fwl_be *out) {{
+  if (!affinity) return fwl_svc_select(f, number, 0, out);
+  __u32 *secs = bpf_map_lookup_elem(&{aff_map}, &front);
+  if (!secs) return fwl_svc_select(f, number, 1, out);
+  struct fwl_svc_aff_key ak = {{ .number = number, .client = f->saddr }};
+  __u64 now = bpf_ktime_get_ns();
+  __u16 gen = 0;
+  struct fwl_svc_aff_val *a = bpf_map_lookup_elem(&fwl_svc_aff, &ak);
+  if (a) {{
+    if (now - a->seen <= (__u64)*secs * FWL_SVC_AFF_NS) {{
+      if (fwl_svc_alive(number, a->ip, a->port)) {{
+        out->ip = a->ip;
+        out->port = a->port;
+        out->pad = 0;
+        a->seen = now;
+        return 0;
+      }}
+      gen = a->gen;
+    }} else {{
+      gen = a->gen + 1;
+    }}
+  }}
+  // The generation stands in for the source port affinity leaves out:
+  // generation 0 is the stateless affinity hash.
+  struct fwl_svc_flow g = *f;
+  g.sport = bpf_htons(gen);
+  if (fwl_svc_select(&g, number, 0, out)) return -1;
+  struct fwl_svc_aff_val nv = {{
+    .seen = now, .ip = out->ip, .port = out->port, .gen = gen }};
+  bpf_map_update_elem(&fwl_svc_aff, &ak, &nv, BPF_ANY);
+  return 0;
+}}
+"""
+
+_SVC6_AFF_HELPERS = """
+// Defined by the IPv4 helpers too, when the IPv4 frontend table also
+// names an affinity table.
+#ifndef FWL_SVC_AFF_NS
+#define FWL_SVC_AFF_NS 1000000000ull
+#endif
+
+// fwl_svc_aff_touch, for an IPv6 client.
+static __always_inline void fwl_svc6_aff_touch(const __be32 *client,
+                                               __u32 number,
+                                               const __be32 *ip,
+                                               __be16 port) {{
+  struct fwl_svc6_aff_key ak = {{}};
+  ak.number = number;
+  fwl_svc6_cpy(ak.client, client);
+  struct fwl_svc6_aff_val *a = bpf_map_lookup_elem(&fwl_svc6_aff, &ak);
+  if (a && fwl_svc6_eq(a->ip, ip) && a->port == port)
+    a->seen = bpf_ktime_get_ns();
+}}
+
+// fwl_svc_choose, for an IPv6 flow.
+static __always_inline int fwl_svc6_choose(const struct fwl_svc6_flow *f,
+                                           __u32 front, __u32 number,
+                                           int affinity,
+                                           struct fwl_be6 *out) {{
+  if (!affinity) return fwl_svc6_select(f, number, 0, out);
+  __u32 *secs = bpf_map_lookup_elem(&{aff_map}, &front);
+  if (!secs) return fwl_svc6_select(f, number, 1, out);
+  struct fwl_svc6_aff_key ak = {{}};
+  ak.number = number;
+  fwl_svc6_cpy(ak.client, f->saddr);
+  __u64 now = bpf_ktime_get_ns();
+  __u16 gen = 0;
+  struct fwl_svc6_aff_val *a = bpf_map_lookup_elem(&fwl_svc6_aff, &ak);
+  if (a) {{
+    if (now - a->seen <= (__u64)*secs * FWL_SVC_AFF_NS) {{
+      if (fwl_svc6_alive(number, a->ip, a->port)) {{
+        fwl_svc6_cpy(out->ip, a->ip);
+        out->port = a->port;
+        out->pad = 0;
+        a->seen = now;
+        return 0;
+      }}
+      gen = a->gen;
+    }} else {{
+      gen = a->gen + 1;
+    }}
+  }}
+  struct fwl_svc6_flow g = *f;
+  g.sport = bpf_htons(gen);
+  if (fwl_svc6_select(&g, number, 0, out)) return -1;
+  struct fwl_svc6_aff_val nv = {{}};
+  nv.seen = now;
+  fwl_svc6_cpy(nv.ip, out->ip);
+  nv.port = out->port;
+  nv.gen = gen;
+  bpf_map_update_elem(&fwl_svc6_aff, &ak, &nv, BPF_ANY);
+  return 0;
+}}
+"""
+
+_SVC_AFF_SOCK_TOUCH = """    if (affinity) {{
+      struct fwl_svc_flow tf = {{}};
+      fwl_sock_flow(ctx, src, cookie, proto, &tf);
+      fwl_svc_aff_touch(tf.saddr, number, be.ip, be.port);
+    }}
+"""
+
+_SVC6_AFF_SOCK_TOUCH = """    if (affinity) {{
+      struct fwl_svc6_flow tf = {{}};
+      fwl_sock6_flow(ctx, src, cookie, proto, &tf);
+      fwl_svc6_aff_touch(tf.saddr, number, be.ip, be.port);
+    }}
+"""
+
+
+def _svc_affinity_format(ref, decls: dict[str, ast.TableDecl], v6: bool,
+                         declared: str = "") -> dict:
+  """The affinity-timeout substitutions of a frontend table: the maps,
+  the helpers, and the choice and refresh at each call site; the
+  stateless selection, exactly as before, when it names no affinity
+  table. `declared` is a table the IPv4 declarations already hold (an
+  IPv6 frontend table naming the IPv4 one's affinity table)."""
+  fn = "fwl_svc6" if v6 else "fwl_svc"
+  if ref is None or not ref.name:
+    return {
+      "aff_decl": "", "aff_helpers": "", "aff_front": "",
+      "aff_touch": "",
+      "select": f"{fn}_select(&f, number, affinity, &be)",
+      "sock_aff_touch": "",
+      "sock_select": f"{fn}_select(&f, number, affinity, &be)",
+    }
+  sub = {"aff_map": MapNames().table(ref.table_id),
+         "aff_max": decls[ref.resolved].max_entries,
+         "flow_max": SVC_FLOW_MAX}
+  decl = (_SVC6_AFF_DECL if v6 else _SVC_AFF_DECL).format(**sub)
+  if ref.resolved != declared:
+    decl += _SVC_AFF_TABLE_DECL.format(**sub)
+  touch = ("    if (affinity) fwl_svc6_aff_touch(f.saddr, number, be.ip, "
+           "be.port);\n" if v6 else
+           "    if (affinity) fwl_svc_aff_touch(f.saddr, number, be.ip, "
+           "be.port);\n")
+  return {
+    "aff_decl": decl,
+    "aff_helpers": (_SVC6_AFF_HELPERS if v6
+                    else _SVC_AFF_HELPERS).format(**sub),
+    # The frontend's own number: the timeout is the frontend's, read
+    # before an origin may send the flow to another number's backends.
+    "aff_front": "  __u32 front = number;\n",
+    "aff_touch": touch,
+    "select": f"{fn}_choose(&f, front, number, affinity, &be)",
+    "sock_aff_touch": (_SVC6_AFF_SOCK_TOUCH if v6
+                       else _SVC_AFF_SOCK_TOUCH).format(),
+    # The socket programs read the frontend's own number: no origins.
+    "sock_select": f"{fn}_choose(&f, number, number, affinity, &be)",
+  }
 
 
 def _route_through_svc_out(text: str) -> str:
@@ -3141,10 +3436,10 @@ static __always_inline int fwl_sock_xlate(struct bpf_sock_addr *ctx,
       fwl_svc_alive(number, fw->ip, fw->port)) {{
     be.ip = fw->ip;
     be.port = fw->port;
-  }} else {{
+{sock_aff_touch}  }} else {{
     struct fwl_svc_flow f = {{}};
     fwl_sock_flow(ctx, src, cookie, proto, &f);
-    if (fwl_svc_select(&f, number, affinity, &be)) {{
+    if ({sock_select}) {{
       fwl_sock_stat(FWL_SOCK_STAT_NO_BACKEND);
       return 0;
     }}
@@ -3321,10 +3616,10 @@ static __always_inline int fwl_sock6_xlate(struct bpf_sock_addr *ctx,
       fwl_svc6_alive(number, fw->ip, fw->port)) {{
     fwl_svc6_cpy(be.ip, fw->ip);
     be.port = fw->port;
-  }} else {{
+{sock_aff_touch}  }} else {{
     struct fwl_svc6_flow f = {{}};
     fwl_sock6_flow(ctx, src, cookie, proto, &f);
-    if (fwl_svc6_select(&f, number, affinity, &be)) {{
+    if ({sock_select}) {{
       fwl_sock_stat(FWL_SOCK_STAT_NO_BACKEND);
       return 0;
     }}
@@ -3449,7 +3744,7 @@ def emit_socket_object(program: ast.Program,
     f"{_maybe_pin(_SVC_DECL_TEMPLATE.format(**fmt), pinned)}\n"
     f"{_SOCK_CFG_DECL}\n"
     f"{_maybe_pin(_SOCK_DECL_TEMPLATE.format(**fmt), pinned)}\n"
-    f"{_SVC_SELECT_TEMPLATE.format(**fmt)}\n"
+    f"{_SVC_SELECT_TEMPLATE.format(**fmt)}{fmt['aff_helpers']}\n"
     f"{_SOCK_TEMPLATE.format(**fmt)}"
   )
   if e.services6 is not None:
@@ -3460,7 +3755,7 @@ def emit_socket_object(program: ast.Program,
       f"\n// IPv6 Services, as the zone '{e.name}' translates them.\n"
       f"{_maybe_pin(_SVC6_DECL_TEMPLATE.format(**fmt6), pinned)}\n"
       f"{_maybe_pin(_SOCK6_DECL_TEMPLATE.format(**fmt6), pinned)}\n"
-      f"{_SVC6_SELECT_TEMPLATE.format(**fmt6)}\n"
+      f"{_SVC6_SELECT_TEMPLATE.format(**fmt6)}{fmt6['aff_helpers']}\n"
       f"{_SOCK6_TEMPLATE.format(**fmt6)}"
     )
   _check_map_scopes(src, MapNames(zone="fwl_sock" if pinned else None))

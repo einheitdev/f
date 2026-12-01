@@ -1,0 +1,45 @@
+name: "a UDP socket that keeps sending keeps its client's backend fresh"
+# Sixteen seconds after the first datagram and a 10-second
+# timeout: only socket a's datagram at eight keeps the node on .22
+# for socket b (generation 1 would be .21).
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    affinity = svc_affinity
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table svc_affinity {
+    kind = affinity
+    max = 64
+    source = "/var/lib/f/tables/svc_affinity.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services sockets = host }
+
+  @tc_ingress(pods)
+  allow
+
+table_data:
+  services: ["10.96.0.10:53/udp=7+affinity"]
+  svc_backends: ["7/10.244.0.20:53", "7/10.244.0.21:53", "7/10.244.0.22:53"]
+  svc_affinity: ["7=10"]
+
+steps:
+  - {op: sendto, proto: udp, socket: a, dst: "10.96.0.10:53", expect: {backend: "10.244.0.22:53"}}
+  - advance: 8
+  - {op: sendto, proto: udp, socket: a, dst: "10.96.0.10:53", expect: {backend: "10.244.0.22:53"}}
+  - advance: 8
+  - {op: sendto, proto: udp, socket: b, dst: "10.96.0.10:53", expect: {backend: "10.244.0.22:53"}}
+
+expected:
+  sock_stats: {sendmsg: 3, selected: 2, reversed: 3}

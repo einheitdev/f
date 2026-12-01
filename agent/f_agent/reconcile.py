@@ -86,6 +86,11 @@ def _norm(role, entry):
     number, prefix = key.strip().split("/", 1)
     net = ipaddress.ip_network(prefix.strip(), strict=False)
     return f"{int(number)}/{net}", int(value.strip(), 0)
+  if role == "affinity":
+    # `<n>=<seconds>`, or the file's `<n> <seconds>`.
+    text = entry.strip()
+    key, value = text.split("=", 1) if "=" in text else text.split(None, 1)
+    return str(int(key.strip(), 0)), int(value.strip(), 0)
   if role == "backend":
     number, rest = entry.strip().split("/", 1)
     addr, port = rest.rsplit(":", 1)
@@ -143,19 +148,21 @@ def _entry(role, key, value):
   return f"{key}={value}" if role in _VALUED else key
 
 # The roles whose entries carry a value.
-_VALUED = ("ipcache", "cidrcache", "service", "nodes", "origin")
+_VALUED = ("ipcache", "cidrcache", "service", "nodes", "origin",
+           "affinity")
 
 # The order tables are written in a batch of additions; removals go in
 # the reverse order. A Service's backends land before its frontend, so
 # `fd` has derived its selection before a packet can find the frontend;
-# a frontend goes before its backends. A frontend's origins go in after
-# the backends they name and before the frontend that reads them, and
-# come out after it. The cluster's ranges go in first
+# a frontend goes before its backends. A frontend's origins and its
+# affinity timeout go in after the backends and before the frontend
+# that reads them, and come out after it. The cluster's ranges go in first
 # and come out last: a new node's pods are never masqueraded on their
 # way to it. The node map goes in before them: a pod on a new node is
 # reachable through the tunnel before anything names it.
 _ROLE_ORDER = {"nodes": -2, "cluster": -1, "selector": 0, "iso": 1,
-               "backend": 2, "origin": 3, "service": 4, "cidrcache": 5,
+               "backend": 2, "origin": 3, "affinity": 3, "service": 4,
+               "cidrcache": 5,
                "ipcache": 6}
 
 class Reconciler:

@@ -1,0 +1,74 @@
+name: "a client keeps its backend within the timeout and may get another after it"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    affinity = svc_affinity
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table svc_affinity {
+    kind = affinity
+    max = 64
+    source = "/var/lib/f/tables/svc_affinity.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+table_data:
+  services: ["10.96.0.10:80/tcp=7+affinity"]
+  svc_backends: ["7/10.244.0.20:8080", "7/10.244.0.21:8080", "7/10.244.0.22:8080"]
+  svc_affinity: ["7=10"]
+
+sequence:
+  - name: "a first flow: generation 0, .21"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40000, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "10.244.0.21"
+  - name: "five seconds later a new flow keeps .21"
+    advance: 5
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40001, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "10.244.0.21"
+  - name: "twenty silent seconds later the client is chosen again: .22"
+    advance: 20
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40002, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "10.244.0.22"
+      service_flows:
+        fwd:
+          - {flow: "10.244.0.10:40000 > 10.96.0.10:80 tcp", backend: "10.244.0.21:8080", number: 7}
+          - {flow: "10.244.0.10:40001 > 10.96.0.10:80 tcp", backend: "10.244.0.21:8080", number: 7}
+          - {flow: "10.244.0.10:40002 > 10.96.0.10:80 tcp", backend: "10.244.0.22:8080", number: 7}
+        rev:
+          - {flow: "10.244.0.21:8080 > 10.244.0.10:40000 tcp", frontend: "10.96.0.10:80"}
+          - {flow: "10.244.0.21:8080 > 10.244.0.10:40001 tcp", frontend: "10.96.0.10:80"}
+          - {flow: "10.244.0.22:8080 > 10.244.0.10:40002 tcp", frontend: "10.96.0.10:80"}
+        aff:
+          - {number: 7, client: "10.244.0.10", backend: "10.244.0.22:8080", gen: 1}
+  - name: "and keeps .22 after that"
+    advance: 3
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40003, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "10.244.0.22"

@@ -430,6 +430,7 @@ auto ParseTableSpecs(std::string_view bundle_dir)
             {"backend6", {TableKeyShape::kBackend, true}},
             {"origin", {TableKeyShape::kOrigin, false}},
             {"origin6", {TableKeyShape::kOrigin, true}},
+            {"affinity", {TableKeyShape::kAffinity, false}},
         };
     auto known = kKinds.find(kind);
     if (known == kKinds.end()) {
@@ -480,6 +481,17 @@ auto ParseTableSpecs(std::string_view bundle_dir)
         return MakeError(BpfError::kLoadFailed,
             std::format("manifest table '{}' is kind = {} and does "
                         "not name its value (number)",
+                        name, kind));
+      }
+      spec.valued = true;
+    } else if (spec.shape == TableKeyShape::kAffinity) {
+      // A frontend's affinity timeout: valued with seconds
+      // (docs/FWL_V04_SPEC.md § Services, "Affinity timeouts").
+      if (!row.contains("value") || !row["value"].is_string() ||
+          row["value"].get<std::string>() != "seconds") {
+        return MakeError(BpfError::kLoadFailed,
+            std::format("manifest table '{}' is kind = {} and does "
+                        "not name its value (seconds)",
                         name, kind));
       }
       spec.valued = true;

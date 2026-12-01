@@ -35,18 +35,37 @@ Skipped, by `SKIPS` in `tests/e2e/kind_conformance.py` (the first match names th
 | `[Flaky]` | marked unreliable upstream |
 | `[Feature:X]` for X not starting with N | optional features. The specs that need a cloud's load balancer are all `[sig-network] LoadBalancers ... [Feature:LoadBalancer]`, outside both suites as well: kind has no load balancer to provision, and f is no load balancer (docs/loadbalancer.md). Every Netpol spec is tagged `[Feature:NetworkPolicy]` and runs: NetworkPolicy is what f is for. The pattern is RE2 (ginkgo's), so it cannot say "except NetworkPolicy" with a lookahead; in scope the only feature it skips is `SCTPConnectivity`, already skipped by `SCTP`. |
 
-Everything else in scope runs, including the specs for limits f documents (session affinity timeout), so those count as failures rather than disappearing. LoadBalancer Services and externalIPs are f's since branch `loadbalancer` (docs/kubernetes.md § Services), and the Services specs about them, which need no cloud -- a LoadBalancer's ClusterIP with TCP and UDP on one port, an external IP reached from a pod, the health-check node port with only terminating endpoints -- run.
+Everything else in scope runs, including the specs for limits f documents, so those count as failures rather than disappearing. LoadBalancer Services and externalIPs are f's since branch `loadbalancer` (docs/kubernetes.md § Services), and the Services specs about them, which need no cloud -- a LoadBalancer's ClusterIP with TCP and UDP on one port, an external IP reached from a pod, the health-check node port with only terminating endpoints -- run.
 
 ## Results
 
-Run 2026-12-01, branch `loadbalancer` (LoadBalancer addresses, externalIPs, source ranges and the health-check node port), Kubernetes v1.37.0, no kube-proxy, `routing: native`, `docker.io/library/f:lb-dev` and `f-compiler:lb-dev` (0.7.0 with this branch's `fd`, `f-cni`, compiler and agent), with the LoadBalancer and externalIP entries gone from the skip list:
+Run 2026-12-01, branch `affinity-timeout` (ClientIP affinity honours `sessionAffinityConfig.clientIP.timeoutSeconds`, docs/kubernetes.md § Services), Kubernetes v1.37.0, no kube-proxy, `routing: native`, `docker.io/library/f:aff-dev` and `f-compiler:aff-dev` (0.7.0 with this branch's `fd`, `f-cni`, compiler and agent):
+
+| suite | passed | failed | skipped by the list | skipped at run time |
+|---|---|---|---|---|
+| NetworkPolicy | 46 | 0 | 5 (SCTP) | 0 |
+| Services | 47 | 0 | 3 (1 SCTP, 2 `[Disruptive]`) | 1 |
+
+The two session-affinity timeout specs, ClusterIP and NodePort, pass: every Services spec that runs passes. "should implement NodePort and HealthCheckNodePort correctly when ExternalTrafficPolicy changes" still skips itself (three schedulable nodes).
+
+The same branch and images with `--dual-stack`:
+
+| suite | passed | failed | skipped by the list | skipped at run time |
+|---|---|---|---|---|
+| NetworkPolicy | 46 | 0 | 5 (SCTP) | 0 |
+| Services | 47 | 0 | 3 (1 SCTP, 2 `[Disruptive]`) | 1 |
+| DualStack | 21 | 1 | 1 (SCTP) | 0 |
+
+DualStack unchanged: the one failure is still the 2000-byte UDP request to an IPv6 ClusterIP with hostNetwork endpoints (below).
+
+The earlier run, before affinity timeouts: branch `loadbalancer` (LoadBalancer addresses, externalIPs, source ranges and the health-check node port), Kubernetes v1.37.0, no kube-proxy, `routing: native`, `docker.io/library/f:lb-dev` and `f-compiler:lb-dev` (0.7.0 with this branch's `fd`, `f-cni`, compiler and agent), with the LoadBalancer and externalIP entries gone from the skip list:
 
 | suite | passed | failed | skipped by the list | skipped at run time |
 |---|---|---|---|---|
 | NetworkPolicy | 46 | 0 | 5 (SCTP) | 0 |
 | Services | 45 | 2 | 3 (1 SCTP, 2 `[Disruptive]`) | 1 |
 
-Up from 42 passed and 3 failed: "should fail health check node port if there are only terminating endpoints" passes (f-agent answers the port, 503 once only terminating endpoints are left), and the two specs the list used to skip run and pass: "should serve endpoints on same port and different protocol for internal traffic on Type LoadBalancer" and "should be possible to connect to a service via ExternalIP when the external IP is not assigned to a node". The two failures are the session-affinity timeout, below. "should implement NodePort and HealthCheckNodePort correctly when ExternalTrafficPolicy changes" still skips itself: it needs three schedulable nodes.
+Up from 42 passed and 3 failed: "should fail health check node port if there are only terminating endpoints" passes (f-agent answers the port, 503 once only terminating endpoints are left), and the two specs the list used to skip run and pass: "should serve endpoints on same port and different protocol for internal traffic on Type LoadBalancer" and "should be possible to connect to a service via ExternalIP when the external IP is not assigned to a node". The two failures were the session-affinity timeout, below, since lifted. "should implement NodePort and HealthCheckNodePort correctly when ExternalTrafficPolicy changes" still skips itself: it needs three schedulable nodes.
 
 The same branch and images with `--dual-stack` (still no kube-proxy):
 
@@ -71,8 +90,8 @@ The remaining failures:
 
 | spec | class | why |
 |---|---|---|
-| Services should have session affinity timeout work for service with type clusterIP [LinuxOnly] | documented limit | ClientIP affinity is a stateless hash of the client: it keeps a client on one backend for as long as that backend lives, and `sessionAffinityConfig.clientIP.timeoutSeconds` is not read (docs/kubernetes.md § Services). |
-| Services should have session affinity timeout work for NodePort service [LinuxOnly] | documented limit | the same, through a NodePort. |
+| Services should have session affinity timeout work for service with type clusterIP [LinuxOnly] | documented limit, since lifted | ClientIP affinity was a stateless hash of the client and `sessionAffinityConfig.clientIP.timeoutSeconds` was not read. The datapath now remembers each client's backend and chooses again once the client has been silent past the timeout, and the spec passes (above). |
+| Services should have session affinity timeout work for NodePort service [LinuxOnly] | documented limit, since lifted | the same, through a NodePort. |
 | Services should fail health check node port if there are only terminating endpoints | documented limit, since lifted | it probes the Service's `healthCheckNodePort`, which exists only for a LoadBalancer Service with `externalTrafficPolicy: Local` and which kube-proxy serves. f had no LoadBalancer Services and served no health-check port; f-agent serves it now, and the spec passes (above). |
 
 Skipped at run time: "should implement NodePort and HealthCheckNodePort correctly when ExternalTrafficPolicy changes" needs three schedulable nodes. It is a health-check-port spec too.

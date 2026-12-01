@@ -472,6 +472,49 @@ TEST(OriginKinds, RefusesWhatTheTrieCannotHold) {
                    .has_value());
 }
 
+auto AffinitySpec() -> TableSpec {
+  auto s = Spec(f::TableKeyShape::kAffinity, "svc_affinity");
+  s.valued = true;
+  return s;
+}
+
+TEST(AffinityKinds, AffinityKeyLayout) {
+  // fwl/tests/unit/test_affinity.py pins the same bytes: the key is the
+  // service number and the value the timeout in seconds, both host
+  // order.
+  const auto s = AffinitySpec();
+  auto row = f::ParseTableRow("7=10800", s);
+  ASSERT_TRUE(row.has_value()) << row.error();
+  const std::vector<uint8_t> key = {7, 0, 0, 0};
+  EXPECT_EQ(row->key, key);
+  EXPECT_EQ(row->value, 10800u);
+  EXPECT_EQ(f::FormatTableRow(s, *row), "7=10800");
+  EXPECT_EQ(f::TableKindName(s), "affinity");
+  EXPECT_EQ(f::TableValueName(s), "seconds");
+  EXPECT_EQ(f::TableKeySize(s), 4u);
+  // A line of the table's file.
+  auto line = f::ParseTableRow("8 30", s);
+  ASSERT_TRUE(line.has_value()) << line.error();
+  EXPECT_EQ(f::FormatTableRow(s, *line), "8=30");
+  // A key alone, as `table del` names one.
+  auto key8 = f::ParseTableKey("8", s);
+  ASSERT_TRUE(key8.has_value()) << key8.error();
+  EXPECT_EQ(*key8, line->key);
+}
+
+TEST(AffinityKinds, RefusesWhatIsNoTimeout) {
+  const auto s = AffinitySpec();
+  // No value, number 0 or past 24 bits, 0 seconds, more than a day.
+  for (const char* bad :
+       {"7", "0=30", "16777216=30", "7=0", "7=86401", "7=ten",
+        "10.0.0.1=30"}) {
+    EXPECT_FALSE(f::ParseTableRow(bad, s).has_value()) << bad;
+  }
+  auto day = f::ParseTableRow("7=86400", s);
+  ASSERT_TRUE(day.has_value()) << day.error();
+  EXPECT_EQ(day->value, f::kSvcAffinityMaxSeconds);
+}
+
 TEST(ServiceSelection6, GoldenVectorsMatchServiceLbPy) {
   // fwl/tests/unit/test_services6.py pins the same numbers.
   const f::SvcBackend6 b{Ip6("fd00:244::20"), 8080};

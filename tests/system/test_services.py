@@ -86,6 +86,17 @@ outside and routing the addresses to this node:
   25. 22 over IPv6;
   26. 23 over IPv6.
 
+ClientIP affinity with a timeout (`affinity = svc_affinity`: 5 seconds
+for the IPv4 frontend, so that a reload fits inside it, 3 for the IPv6
+one):
+
+  27. a client fetching twice a second for twice the timeout stays on
+      one backend; silent for longer than the timeout, its next fetch
+      may go elsewhere and, within a few tries, does; a reload then
+      keeps it on that new backend, which the stateless hash would not
+      give it;
+  28. 27 over IPv6, without the reload.
+
 Run once per attach mode (`--mode tcx`, `--mode clsact`, or both).
 Needs root. Attaches to nothing outside the namespaces it creates.
 """
@@ -140,6 +151,11 @@ SELF = "10.96.0.12"
 EMPTY = "10.96.0.13"
 STICKY = "10.96.0.14"
 BIG = "10.96.0.15"
+# ClientIP affinity with a timeout (checks 27 and 28), in seconds.
+TIMED = "10.96.0.16"
+TIMED6 = "fd00:96::16"
+TIMEOUT = 5
+TIMEOUT6 = 3
 NODE_IP = "192.0.2.1"
 NODEPORT = 30080
 # LoadBalancer addresses and an external IP, routed to this node by the
@@ -158,7 +174,15 @@ POLICY = """table services {{
   max = 64
   backends = svc_backends
   origins = svc_origins
+  affinity = svc_affinity
   source = "{work}/services.txt"
+  writable = true
+}}
+
+table svc_affinity {{
+  kind = affinity
+  max = 64
+  source = "{work}/svc_affinity.txt"
   writable = true
 }}
 
@@ -196,6 +220,7 @@ table services6 {{
   max = 64
   backends = svc_backends6
   origins = svc_origins6
+  affinity = svc_affinity
   source = "{work}/services6.txt"
   writable = true
 }}
@@ -464,6 +489,29 @@ def refusal(pod, addr, port, proto):
 def query(pod, addr, port=53):
   """A connected UDP query: the answering server's name or ""."""
   return in_ns(PODS[pod][0], QUERY, addr, port)
+
+
+def stays_then_moves(pod, addr, timeout):
+  """ClientIP affinity with a `timeout`, from `pod` to `addr`.
+
+  Fetches twice a second for twice the timeout, then waits out the
+  timeout before each further fetch, up to eight times, until one
+  reaches another backend. Returns (the backends of the first phase,
+  the backend it moved to or None, how many silences that took).
+  """
+  kept = []
+  end = time.monotonic() + 2 * timeout
+  while time.monotonic() < end:
+    got = fetch(pod, addr)
+    kept.append(got[0] if got else None)
+    time.sleep(0.5)
+  for tries in range(1, 9):
+    time.sleep(timeout + 1.5)
+    got = fetch(pod, addr)
+    now = got[0] if got else None
+    if now is not None and now != kept[0]:
+      return kept, now, tries
+  return kept, None, 8
 
 
 def mac(ns, dev):
@@ -875,6 +923,40 @@ def run(mode):
     holds.append(hold6)
     first6 = hold6.ping("a6")
 
+    # 27-28. ClientIP affinity with a timeout.
+    w = fd.batch(
+        ("add", "svc_backends", [be(27, "be1"), be(27, "be2"),
+                                 be(27, "be3")]),
+        ("add", "svc_backends6", [be6(28, "be1"), be6(28, "be2"),
+                                  be6(28, "be3")]),
+        ("add", "svc_affinity", [f"27={TIMEOUT}", f"28={TIMEOUT6}"]),
+        ("add", "services", [f"{TIMED}:80/tcp=27+affinity"]),
+        ("add", "services6", [f"[{TIMED6}]:80/tcp=28+affinity"]))
+    kept, moved, tries = stays_then_moves("client", TIMED, TIMEOUT)
+    # The new backend is the client's second generation or later: lost
+    # state would hand it its first again. The reload has to fit in the
+    # timeout for that to mean anything.
+    t0 = time.monotonic()
+    rel = fd.ask("reload")
+    took = time.monotonic() - t0
+    after = [fetch("client", TIMED) for _ in range(3)]
+    after = [a[0] if a else None for a in after]
+    results["27. affinity with a timeout: a client in use stays, one "
+            "silent past the timeout moves, and a reload keeps it"] = (
+        w.get("ok") is True and None not in kept and len(set(kept)) == 1
+        and moved is not None and rel.get("status") == "reloaded"
+        and took < TIMEOUT - 1 and after == [moved] * 3,
+        f"batch={w.get('ok') or w} {len(kept)} fetches on "
+        f"{sorted(set(map(str, kept)))}, moved to {moved} after {tries} "
+        f"silence(s), after a {took:.1f}s reload={after} "
+        f"({rel.get('status') or rel.get('error')})")
+    kept6, moved6, tries6 = stays_then_moves("client", TIMED6, TIMEOUT6)
+    results["28. IPv6 affinity with a timeout: a client in use stays, one "
+            "silent past the timeout moves"] = (
+        None not in kept6 and len(set(kept6)) == 1 and moved6 is not None,
+        f"{len(kept6)} fetches on {sorted(set(map(str, kept6)))}, moved "
+        f"to {moved6} after {tries6} silence(s)")
+
     # 10. Reload, then SIGKILL and restart.
     rel = fd.ask("reload")
     k1 = hold.ping("d") if hold else ""
@@ -1016,8 +1098,8 @@ def main(modes):
       for name, (passed, detail) in results.items():
         print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
         ok &= passed
-      # Twenty-seven checks, 0 to 26. Fewer means one never ran.
-      ok &= len(results) == 27
+      # Twenty-nine checks, 0 to 28. Fewer means one never ran.
+      ok &= len(results) == 29
   finally:
     if PINS.exists() and not pins_existed:
       PINS.unlink()

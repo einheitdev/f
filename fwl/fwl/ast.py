@@ -813,6 +813,15 @@ class EndpointsDecl:
   # it gives. Unnamed (an empty name) when the frontend table has none.
   origins: "TableRef | None" = None
   origins6: "TableRef | None" = None
+  # A frontend table's `affinity = <table>` (`kind = affinity`), bound
+  # by the analyzer like `origins`: a frontend whose value carries
+  # `+affinity` and whose number has an entry there keeps each client on
+  # the backend it was given until that client has sent it nothing for
+  # the entry's seconds (`timeoutSeconds`). Unnamed when the frontend
+  # table has none: affinity is then the stateless hash of the client.
+  # `services` and `services6` may name the same table.
+  affinity: "TableRef | None" = None
+  affinity6: "TableRef | None" = None
   # Masquerade (`{ masquerade = <table> }`): the zone's @tc_egress
   # program gives a packet from a local endpoint of another zone, bound
   # for an address outside that `cidr4` table, the zone's own address
@@ -897,7 +906,7 @@ class ZoneDecl:
 # that does not.
 TABLE_KINDS: tuple[str, ...] = (
   "cidr4", "cidr6", "ipv4", "ipv6", "ident", "port", "service",
-  "backend", "service6", "backend6", "origin", "origin6",
+  "backend", "service6", "backend6", "origin", "origin6", "affinity",
 )
 
 # kind -> what its entries and its LHS must be: an address family, or
@@ -915,6 +924,7 @@ TABLE_KIND_FAMILY: dict[str, str] = {
   "backend6": "backend6",
   "origin": "origin",
   "origin6": "origin6",
+  "affinity": "affinity",
 }
 
 # Services: a frontend table (`kind = service`, `<vip>:<port>/<proto>`
@@ -925,7 +935,8 @@ TABLE_KIND_FAMILY: dict[str, str] = {
 # (`[<vip6>]:<port>/<proto>`, `<number>/[<address6>]:<port>`), read by
 # a zone's `services6`.
 TABLE_SERVICE_KINDS: frozenset[str] = frozenset(
-  {"service", "backend", "service6", "backend6", "origin", "origin6"})
+  {"service", "backend", "service6", "backend6", "origin", "origin6",
+   "affinity"})
 
 # The frontend kinds, which carry a service number and name a backend
 # table: kind -> the kind its `backends` must be.
@@ -943,6 +954,16 @@ TABLE_FRONTEND_KINDS: dict[str, str] = {
 # Services, "Origins").
 TABLE_ORIGIN_KINDS: dict[str, str] = {
   "service": "origin", "service6": "origin6"}
+
+# A frontend table's affinity timeouts (`affinity = <table>`): kind ->
+# the kind that table must be. An affinity entry, `<number>=<seconds>`,
+# is ClientIP session affinity's `timeoutSeconds` for the frontend of
+# that number: a client keeps the backend it was given while it keeps
+# sending, and may be given another once it has been silent that long.
+# The key is a number, not an address, so one table serves both
+# families (docs/FWL_V04_SPEC.md § Services, "Affinity timeouts").
+TABLE_AFFINITY_KINDS: dict[str, str] = {
+  "service": "affinity", "service6": "affinity"}
 
 # The kinds keyed by an address: the only ones `ident(...)` can read and
 # the only ones that may carry a `value`.
@@ -1029,6 +1050,8 @@ class TableDecl:
   slots: int | None = None
   # A frontend table's origin table (`origins = <table>`), or None.
   origins: str | None = None
+  # A frontend table's affinity table (`affinity = <table>`), or None.
+  affinity: str | None = None
 
 
 @dataclass(frozen=True)

@@ -532,7 +532,8 @@ def _table(name, kind, max_entries, table_dir, valued=False, extra=""):
           f"  source = \"{table_dir}/{name}.txt\"\n  writable = true\n}}\n")
 
 def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
-           npolicies, dual=False, use_cidrcache6=False, origins=False):
+           npolicies, dual=False, use_cidrcache6=False, origins=False,
+           affinity=False):
   """The policy text. Deterministic: the same inputs, the same bytes.
 
   `dual`: the pods have IPv6 too, so the address caches have their
@@ -540,8 +541,12 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
   Without it the text is the IPv4 policy it always was. `origins`:
   some LoadBalancer address or external IP is classified by source
   (services.uses_origins), so the frontend tables name origin tables;
-  without it the text is what it was before they existed.
+  without it the text is what it was before they existed. `affinity`:
+  some Service has ClientIP affinity (services.uses_affinity), so the
+  frontend tables name the affinity table that holds its timeouts;
+  without it the text is what it was before that existed.
   """
+  aff_attr = "  affinity = svc_affinity\n" if affinity else ""
   families = (4, 6) if dual else (4,)
   out = [
     "# The cluster's NetworkPolicies, written by f-agent. Do not edit:",
@@ -565,16 +570,21 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
                       config.table_dir, valued=True))
   out.append(_table("services", "service", SERVICES_MAX, config.table_dir,
                     extra="  backends = svc_backends\n" + (
-                      "  origins = svc_origins\n" if origins else "")))
+                      "  origins = svc_origins\n" if origins else "")
+                    + aff_attr))
   out.append(_table("svc_backends", "backend", SVC_BACKENDS_MAX,
                     config.table_dir))
   if origins:
     out.append(_table("svc_origins", "origin", SVC_ORIGINS_MAX,
                       config.table_dir))
+  if affinity:
+    out.append(_table("svc_affinity", "affinity", SERVICES_MAX,
+                      config.table_dir))
   if dual:
     out.append(_table("services6", "service6", SERVICES_MAX,
                       config.table_dir, extra="  backends = svc_backends6\n"
-                      + ("  origins = svc_origins6\n" if origins else "")))
+                      + ("  origins = svc_origins6\n" if origins else "")
+                      + aff_attr))
     out.append(_table("svc_backends6", "backend6", SVC_BACKENDS_MAX,
                       config.table_dir))
     if origins:
@@ -897,6 +907,7 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
     tables[name] = entries
     roles[name] = ("backend" if name.startswith("svc_backends")
                    else "origin" if name.startswith("svc_origins")
+                   else "affinity" if name == "svc_affinity"
                    else "service")
   cidrs4 = {p: i for p, i in cidr_ids.items()
             if ipaddress.ip_network(p).version == 4}
@@ -926,7 +937,8 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
   text = render(config, ingress_terms, egress_terms, selectors,
                 use_cidrcache, len(cluster.policies), dual=dual,
                 use_cidrcache6=use_cidrcache6,
-                origins="svc_origins" in svc_tables)
+                origins="svc_origins" in svc_tables,
+                affinity="svc_affinity" in svc_tables)
   return Plan(text=text, tables=tables, roles=roles,
               selectors={n: s.describe() for n, s in selectors.items()},
               pod_idents=pod_idents, warnings=warnings,

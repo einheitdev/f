@@ -1,0 +1,56 @@
+name: "a UDP client seen within its timeout keeps its backend"
+# The hash would give .20.
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    affinity = svc_affinity
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table svc_affinity {
+    kind = affinity
+    max = 64
+    source = "/var/lib/f/tables/svc_affinity.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+table_data:
+  services: ["10.96.0.10:53/udp=9+affinity"]
+  svc_backends: ["9/10.244.0.20:53", "9/10.244.0.21:53", "9/10.244.0.22:53"]
+  svc_affinity: ["9=30"]
+state:
+  services:
+    aff:
+      - {number: 9, client: "10.244.0.10", backend: "10.244.0.21:53", gen: 0, age: 5}
+
+test_packet:
+  builder: udp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40000, dst_port=53)
+
+expected:
+  bpf_action: allow
+  output_packet:
+    dst_ip: "10.244.0.21"
+    dst_port: 53
+  service_stats: {translated: 1, selected: 1}
+  service_flows:
+    fwd:
+      - {flow: "10.244.0.10:40000 > 10.96.0.10:53 udp", backend: "10.244.0.21:53", number: 9}
+    rev:
+      - {flow: "10.244.0.21:53 > 10.244.0.10:40000 udp", frontend: "10.96.0.10:53"}
+    aff:
+      - {number: 9, client: "10.244.0.10", backend: "10.244.0.21:53", gen: 0}

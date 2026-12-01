@@ -251,6 +251,9 @@ class Service:
   ports: tuple = ()
   # sessionAffinity: ClientIP.
   affinity: bool = False
+  # sessionAffinityConfig.clientIP.timeoutSeconds under ClientIP:
+  # Kubernetes defaults it to 10800 (three hours). 0 without affinity.
+  affinity_timeout: int = 0
   type: str = "ClusterIP"
   # externalTrafficPolicy: Local.
   local_only: bool = False
@@ -304,11 +307,14 @@ class Service:
           "ingress") or []:
         if ing.get("ip") and ing.get("ipMode", "VIP") != "Proxy":
           lb.append(ing["ip"])
+    affinity = spec.get("sessionAffinity") == "ClientIP"
     return cls(namespace=meta.get("namespace", "default"),
                name=meta.get("name", ""),
                cluster_ips=_ipv4s(ips), cluster_ips6=_ipv6s(ips),
                ports=ports,
-               affinity=spec.get("sessionAffinity") == "ClientIP",
+               affinity=affinity,
+               affinity_timeout=(_affinity_timeout(spec) if affinity
+                                 else 0),
                type=spec.get("type") or "ClusterIP",
                local_only=spec.get("externalTrafficPolicy") == "Local",
                internal_local=spec.get("internalTrafficPolicy") == "Local",
@@ -321,6 +327,22 @@ class Service:
                  spec.get("loadBalancerSourceRanges") or []),
                health_check_node_port=int(
                  spec.get("healthCheckNodePort") or 0))
+
+# ClientIP affinity's timeout when a Service gives none, and the
+# longest Kubernetes accepts (core/v1 defaults and validation).
+AFFINITY_TIMEOUT_DEFAULT = 10800
+AFFINITY_TIMEOUT_MAX = 86400
+
+def _affinity_timeout(spec):
+  """`sessionAffinityConfig.clientIP.timeoutSeconds`, in seconds, as the
+  API server would default and bound it."""
+  cfg = ((spec.get("sessionAffinityConfig") or {}).get("clientIP")
+         or {})
+  try:
+    secs = int(cfg.get("timeoutSeconds") or AFFINITY_TIMEOUT_DEFAULT)
+  except (TypeError, ValueError):
+    secs = AFFINITY_TIMEOUT_DEFAULT
+  return min(max(secs, 1), AFFINITY_TIMEOUT_MAX)
 
 @dataclasses.dataclass(frozen=True)
 class Endpoint:

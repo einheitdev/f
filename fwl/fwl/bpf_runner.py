@@ -20,6 +20,7 @@ import platform
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -412,10 +413,12 @@ def run_sequence(
 
   `step_map_ops[i]`, when given, is `(updates, deletes)` written into
   the loaded object's maps before packet `i` runs: `{map: {key: val}}`
-  and `{map: [key]}`. That is the oracle's model of `fd` changing a
-  table between two packets on a running box, and it is applied to the
-  same loaded object, so a program that baked the table in at load
-  cannot pass a case that changes it.
+  and `{map: [key]}`, optionally followed by `{map: ns}`, maps whose
+  entries are first made that much older (`age_map`). That is the
+  oracle's model of `fd` changing a table between two packets on a
+  running box, and it is applied to the same loaded object, so a
+  program that baked the table in at load cannot pass a case that
+  changes it.
   """
   if not _can_load_bpf():
     raise BpfUnavailable(
@@ -610,7 +613,10 @@ def _load_and_run_seq(
     prev_tun = read_percpu_slots(libbpf, obj, b"fwl_tun_stats")
     for i, packet in enumerate(packets):
       if step_map_ops and i < len(step_map_ops) and step_map_ops[i]:
-        updates, deletes = step_map_ops[i]
+        updates, deletes = step_map_ops[i][:2]
+        ages = step_map_ops[i][2] if len(step_map_ops[i]) > 2 else {}
+        for map_name, ns in ages.items():
+          age_map(libbpf, obj, map_name, ns)
         for map_name, entries in updates.items():
           _populate_map(libbpf, obj, map_name, entries)
         for map_name, keys in deletes.items():
@@ -654,7 +660,7 @@ def _load_and_run_seq(
       prev_svc = svc
       flows = {}
       for name in (b"fwl_svc_fwd", b"fwl_svc_rev", b"fwl_svc6_fwd",
-                   b"fwl_svc6_rev"):
+                   b"fwl_svc6_rev", b"fwl_svc_aff", b"fwl_svc6_aff"):
         dump = dump_map(libbpf, obj, name)
         if dump is not None:
           flows[name.decode()] = dump
@@ -914,6 +920,26 @@ def dump_map(libbpf, obj, name: bytes) -> dict[bytes, bytes] | None:
       out[bytes(nxt)] = bytes(val)
     key = (ctypes.c_ubyte * ksz).from_buffer_copy(bytes(nxt))
   return out
+
+
+def age_map(libbpf, obj, name, ns: int) -> None:
+  """Make every entry of map `name` `ns` nanoseconds older.
+
+  The entry's value starts with its `__u64` last-seen timestamp (the
+  affinity maps, `fwl_svc_aff` / `fwl_svc6_aff`), which is moved back,
+  never below 0. The oracles cannot move the program's clock, so this
+  is how time passes between two steps. A map the object lacks is left
+  alone.
+  """
+  key_name = name if isinstance(name, bytes) else name.encode()
+  dump = dump_map(libbpf, obj, key_name)
+  if not dump:
+    return
+  aged = {}
+  for k, v in dump.items():
+    seen = int.from_bytes(v[:8], sys.byteorder)
+    aged[k] = max(0, seen - ns).to_bytes(8, sys.byteorder) + v[8:]
+  _populate_map(libbpf, obj, key_name.decode(), aged)
 
 
 def _read_counter_totals(

@@ -22,7 +22,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -137,6 +137,10 @@ class PktCase:
   # (fwd, rev) dicts in `service_lb`'s tuple form, both empty when the
   # block is absent.
   service_seed: tuple = ({}, {})
+  # `state.services.aff`: the affinity entries as the case starts,
+  # (number, client) -> `service_lb.Affine` with the seconds since each
+  # client was last seen; empty when absent.
+  affinity_seed: dict = field(default_factory=dict)
   # Encapsulation (FWL_V04_SPEC.md § Encapsulation). `tunnel_key` is the
   # key a tunnel zone's device decapsulated the packet with, {"remote":
   # the sending node's address as an int, "ident": the identity}, for a
@@ -170,6 +174,10 @@ class PktStep:
   # box. An int writes the endpoint map's entry, `detach` deletes it,
   # and None (absent) leaves it as the previous step left it.
   endpoint_ident: int | str | None = None
+  # Seconds that pass before this step's packet: every affinity entry
+  # grows that much older (`service_lb.age_affinity`). The oracles have
+  # no clock; this is how a sequence reaches a timeout.
+  advance: float = 0.0
 
 
 _BUILDER_RE = re.compile(
@@ -1281,7 +1289,7 @@ _NAT_MAPPING_KEYS = frozenset({
 })
 _SEQUENCE_STEP_KEYS = frozenset({
   "name", "builder", "truncate_to", "expected", "table_add", "table_del",
-  "endpoint_ident",
+  "endpoint_ident", "advance",
 })
 _CONNTRACK_ENTRY_KEYS = frozenset({
   "src_ip", "dst_ip", "src_port", "dst_port", "proto",
@@ -1673,6 +1681,7 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
         raw.get("endpoint_ident"), f"sequence[{i}].endpoint_ident",
         allow_detach=True,
       ),
+      advance=_parse_advance(raw.get("advance"), f"sequence[{i}].advance"),
     ))
   if doc.get("tunnel") is not None or doc.get("carried_ident") is not None:
     # The tunnel oracle sends one packet through real devices; a
@@ -1715,6 +1724,7 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
     endpoint_addrs=source_addrs,
     sender=sender,
     service_seed=_parse_service_seed(doc),
+    affinity_seed=_parse_affinity_seed(doc),
   )
 
 
@@ -1726,11 +1736,33 @@ def _parse_service_seed(doc: dict) -> tuple:
   return service_lb.parse_flows(raw, "state.services")
 
 
+def _parse_affinity_seed(doc: dict) -> dict:
+  """`state.services.aff` as {(number, client): Affine}; {} if absent."""
+  raw = (doc.get("state") or {}).get("services")
+  if not isinstance(raw, dict) or raw.get("aff") is None:
+    return {}
+  return service_lb.parse_affinity(raw["aff"], "state.services.aff",
+                                   seed=True)
+
+
+def _parse_advance(raw, where: str) -> float:
+  """A step's `advance`: seconds, not negative; 0 when absent."""
+  if raw is None:
+    return 0.0
+  if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw < 0:
+    raise ValueError(f"{where} must be a number of seconds, not negative")
+  return float(raw)
+
+
 def _check_service_expectations(expected: dict, where: str) -> None:
   """Refuse a malformed `service_flows` / `service_stats` assertion."""
   if "service_flows" in expected:
     service_lb.parse_flows(expected["service_flows"],
                            f"{where}.service_flows")
+    aff = expected["service_flows"].get("aff")
+    if aff is not None:
+      service_lb.parse_affinity(aff, f"{where}.service_flows.aff",
+                                seed=False)
   stats = expected.get("service_stats")
   if stats is not None and not isinstance(stats, dict):
     raise ValueError(f"{where}.service_stats must be a mapping")
@@ -1925,6 +1957,7 @@ def load(path: Path) -> PktCase:
     endpoint_addrs=source_addrs,
     sender=sender,
     service_seed=_parse_service_seed(doc),
+    affinity_seed=_parse_affinity_seed(doc),
     tunnel_key=tunnel_key,
     carried_ident=carried,
   )

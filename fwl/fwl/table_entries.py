@@ -18,6 +18,9 @@ the way `fd`'s verbs take it:
     prefix of sources under a service number, valued with the number
     whose backends those sources reach: `7/203.0.113.0/24=7`; a bare
     address is one host. `origin6`: the same with an IPv6 prefix;
+  - `affinity` (a frontend's affinity timeout): `<service number>`,
+    valued with ClientIP session affinity's timeout in seconds,
+    1..86400 as Kubernetes allows: `7=10800`;
 
 and, for a table that carries values, `<key>=<value>` or `<key> <value>`
 -- the second is a line of the table's file.
@@ -189,6 +192,13 @@ def service_value_text(value: int) -> str:
     out += "+origins"
   return out
 
+def parse_affinity_seconds(text: str) -> int:
+  """An affinity entry's value: a timeout in seconds, 1..86400."""
+  n = _parse_int(text, service_lb.AFFINITY_MAX_S, "a timeout in seconds")
+  if n == 0:
+    raise EntryError("a timeout of 0 seconds would expire every client")
+  return n
+
 def check_shape(text) -> None:
   """Refuse what no kind of table could hold. Used where the kind is
   not known yet (the `.pkt` loader, before the policy is compiled)."""
@@ -254,6 +264,12 @@ def parse(kind: str, valued, text) -> Entry | None:
         f"'{text}' has no service number, written <origin>=<n>")
     return Entry(parse_origin_key(k, kind == "origin6"),
                  _parse_number(v, "a service number"))
+  if kind == "affinity":
+    if v is None:
+      raise EntryError(
+        f"'{text}' has no timeout, written <service number>=<seconds>")
+    return Entry(_parse_number(k, "a service number"),
+                 parse_affinity_seconds(v))
   if valued == "ipv4":
     if v is None:
       raise EntryError(
@@ -309,6 +325,8 @@ def parse_key(kind: str, text) -> Key | None:
     return parse_backend_key(str(text), kind == "backend6")
   if kind in ("origin", "origin6"):
     return parse_origin_key(str(text), kind == "origin6")
+  if kind == "affinity":
+    return _parse_number(str(text).strip(), "a service number")
   e = parse(kind, False, text)
   return None if e is None else e.key
 
@@ -331,7 +349,7 @@ def key_text(kind: str, key: Key) -> str:
   if kind in ("origin", "origin6"):
     n, net = key
     return f"{n}/{net}"
-  if kind in ("ident", "port"):
+  if kind in ("ident", "port", "affinity"):
     return str(key)
   if kind in ("ipv4", "ipv6"):
     return str(key.network_address)
@@ -364,7 +382,8 @@ def key_bytes(kind: str, key: Key) -> bytes:
   fwl_svc6_key` and `struct fwl_be6_key`. An origin is a trie key
   whose first 32 bits are the number: `{__u32 prefixlen (32 + the
   prefix's, host order); __u32 number (host order); address (network
-  order)}`, `struct fwl_svc_origin_key` (`fwl_svc6_origin_key`).
+  order)}`, `struct fwl_svc_origin_key` (`fwl_svc6_origin_key`). An
+  affinity entry's key is its service number, a host-order u32.
   """
   if kind == "service":
     ip, port, proto = key
@@ -384,7 +403,7 @@ def key_bytes(kind: str, key: Key) -> bytes:
     width = 4 if kind == "origin" else 16
     return (struct.pack("=II", 32 + net.prefixlen, n)
             + int(net.network_address).to_bytes(width, "big"))
-  if kind == "ident":
+  if kind in ("ident", "affinity"):
     return struct.pack("=I", key)
   if kind == "port":
     return struct.pack("=H", key)
@@ -411,7 +430,7 @@ def lookup(kind: str, entries, value) -> Entry | None:
   carrying a different identity.
   """
   if kind in ("ident", "port", "service", "backend", "service6",
-              "backend6"):
+              "backend6", "affinity"):
     for e in entries:
       if e.key == value:
         return e

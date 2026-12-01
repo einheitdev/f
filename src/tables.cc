@@ -218,6 +218,9 @@ auto FileHeader(const TableSpec& s) -> std::string {
       : s.shape == TableKeyShape::kOrigin
           ? "One origin per line: the key, a space, the service number "
             "its sources reach.\n"
+      : s.shape == TableKeyShape::kAffinity
+          ? "One frontend per line: its service number, a space, its "
+            "ClientIP affinity timeout in seconds.\n"
       : s.addr_value
           ? "One entry per line: the key, a space, its address.\n"
       : s.valued ? "One entry per line: the key, a space, its identity.\n"
@@ -788,6 +791,7 @@ auto TableValueName(const TableSpec& spec) -> std::string {
   if (!spec.valued) return "";
   if (spec.shape == TableKeyShape::kService) return "service";
   if (spec.shape == TableKeyShape::kOrigin) return "number";
+  if (spec.shape == TableKeyShape::kAffinity) return "seconds";
   return spec.addr_value ? "ipv4" : "ident";
 }
 
@@ -885,6 +889,8 @@ auto TableKindName(const TableSpec& spec) -> std::string {
       return spec.v6 ? "backend6" : "backend";
     case TableKeyShape::kOrigin:
       return spec.v6 ? "origin6" : "origin";
+    case TableKeyShape::kAffinity:
+      return "affinity";
   }
   return "?";
 }
@@ -906,6 +912,8 @@ auto TableKeySize(const TableSpec& spec) -> uint32_t {
     case TableKeyShape::kOrigin:
       return static_cast<uint32_t>(
           kOriginAddrOffset + (spec.v6 ? sizeof(in6_addr) : sizeof(in_addr)));
+    case TableKeyShape::kAffinity:
+      return 4;
   }
   return 0;
 }
@@ -973,6 +981,16 @@ auto ParseTableKey(std::string_view text, const TableSpec& spec)
       return ParseBackendKey(item, spec.v6);
     case TableKeyShape::kOrigin:
       return ParseOriginKey(item, spec.v6);
+    case TableKeyShape::kAffinity: {
+      auto n = ParseU32(item);
+      if (!n || *n == 0 || *n > kSvcNumberMask) {
+        return std::unexpected(std::format(
+            "'{}' is not a service number (1..{})", item, kSvcNumberMask));
+      }
+      TableKey key(4, 0);
+      std::memcpy(key.data(), &*n, 4);
+      return key;
+    }
   }
   return std::unexpected("has a kind this daemon cannot parse");
 }
@@ -1018,6 +1036,19 @@ auto ParseTableRow(std::string_view text, const TableSpec& spec)
       auto key = ParseTableKey(key_text, spec);
       if (!key) return std::unexpected(key.error());
       return TableRow{std::move(*key), *n};
+    }
+    if (spec.shape == TableKeyShape::kAffinity) {
+      // 0 would expire every client at once; Kubernetes refuses it and
+      // anything above a day.
+      auto secs = ParseU32(*value_text);
+      if (!secs || *secs == 0 || *secs > kSvcAffinityMaxSeconds) {
+        return std::unexpected(std::format(
+            "'{}': '{}' is not a timeout in seconds (1..{})", item,
+            *value_text, kSvcAffinityMaxSeconds));
+      }
+      auto key = ParseTableKey(key_text, spec);
+      if (!key) return std::unexpected(key.error());
+      return TableRow{std::move(*key), *secs};
     }
     if (spec.addr_value) {
       in_addr a{};
@@ -1077,7 +1108,8 @@ auto FormatTableKey(const TableSpec& spec, const TableKey& key)
       inet_ntop(spec.v6 ? AF_INET6 : AF_INET, key.data(), buf, sizeof(buf));
       return buf;
     }
-    case TableKeyShape::kIdent: {
+    case TableKeyShape::kIdent:
+    case TableKeyShape::kAffinity: {
       uint32_t n = 0;
       std::memcpy(&n, key.data(), 4);
       return std::to_string(n);

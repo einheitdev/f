@@ -1,0 +1,56 @@
+name: "a LoadBalancer client past its timeout is chosen again"
+# Generation 0 is .11 and generation 1 .10.
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    affinity = svc_affinity
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table svc_affinity {
+    kind = affinity
+    max = 64
+    source = "/var/lib/f/tables/svc_affinity.txt"
+    writable = true
+  }
+
+  endpoints uplink { services = services source_check = off }
+
+  @tc_ingress(uplink)
+  allow
+
+hook: tc_ingress
+ingress_zone: uplink
+table_data:
+  services: ["192.0.2.80:80/tcp=8+affinity"]
+  svc_backends: ["8/10.244.0.10:8080", "8/10.244.0.11:8080"]
+  svc_affinity: ["8=30"]
+state:
+  services:
+    aff:
+      - {number: 8, client: "203.0.113.5", backend: "10.244.0.11:8080", gen: 0, age: 100}
+
+test_packet:
+  builder: tcp(src_ip="203.0.113.5", dst_ip="192.0.2.80", src_port=51000, dst_port=80, syn=true)
+
+expected:
+  bpf_action: allow
+  output_packet:
+    dst_ip: "10.244.0.10"
+    dst_port: 8080
+  service_stats: {translated: 1, selected: 1}
+  service_flows:
+    fwd:
+      - {flow: "203.0.113.5:51000 > 192.0.2.80:80 tcp", backend: "10.244.0.10:8080", number: 8}
+    rev:
+      - {flow: "10.244.0.10:8080 > 203.0.113.5:51000 tcp", frontend: "192.0.2.80:80"}
+    aff:
+      - {number: 8, client: "203.0.113.5", backend: "10.244.0.10:8080", gen: 1}

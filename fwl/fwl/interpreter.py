@@ -2902,10 +2902,13 @@ class ServiceState:
   Keys are flows `(src, dst, sport, dport, proto)` of host-order ints.
   `fwd` maps a client's flow to a frontend to `(backend ip, backend
   port, service number)`; `rev` maps the reply's flow to `(frontend
-  ip, frontend port, hairpin)`.
+  ip, frontend port, hairpin)`. `aff` is `fwl_svc_aff` and
+  `fwl_svc6_aff`: (service number, client) -> `service_lb.Affine`,
+  each entry's age in seconds since its client was last seen.
   """
   fwd: dict = field(default_factory=dict)
   rev: dict = field(default_factory=dict)
+  aff: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -3004,6 +3007,36 @@ def _svc_origin(table_data, ref, front, number: int, src: int):
   return None if hit is None else hit.value & service_lb.NUMBER_MAX
 
 
+def _svc_timeout(table_data, ref, front: int) -> int | None:
+  """The affinity timeout of the frontend numbered `front`, in seconds,
+  or None: the frontend table names no affinity table, or the table
+  has no entry for that number (affinity is then the stateless
+  hash)."""
+  if ref is None or not ref.name:
+    return None
+  hit = table_entries.lookup("affinity", _svc_entries(table_data, ref),
+                             front)
+  return None if hit is None else hit.value
+
+
+def _svc_choose(state, table_data, ref, front_value: int, number: int,
+                src, dst, sport: int, dport: int, proto: int,
+                backends: set, slots: int):
+  """A new flow's backend (`fwl_svc_choose`): the stateless selection,
+  or under ClientIP affinity with a timeout the client's remembered
+  backend or a new one (`service_lb.affine_select`)."""
+  affinity = bool(front_value & service_lb.AFFINITY_FLAG)
+  table = service_lb.population(backends, slots)
+  timeout = (_svc_timeout(table_data, ref,
+                          front_value & service_lb.NUMBER_MAX)
+             if affinity else None)
+  if timeout is None:
+    return service_lb.select(table, src, dst, sport, dport, proto,
+                             affinity)
+  return service_lb.affine_select(state.aff, number, src, timeout, table,
+                                  backends, dst, dport, proto)
+
+
 def _svc_reject(packet: dict[str, Any]) -> ServiceOutcome:
   """A frontend with no backend, from a pod: ICMP port unreachable from
   the frontend, carrying the refused packet's header, handed back into
@@ -3090,9 +3123,12 @@ def translate_service6(packet: dict[str, Any], decl, table_data,
   if (have is not None and have[2] == number
       and service_lb.Backend6(int(have[0]), have[1]) in backends):
     be = service_lb.Backend6(int(have[0]), have[1])
+    if affinity and decl.affinity6 is not None and decl.affinity6.name:
+      service_lb.affine_touch(state.aff, number, src, be.ip, be.port)
   else:
-    be = service_lb.select(service_lb.population(backends, slots),
-                           src, dst, sport, dport, proto, affinity)
+    be = _svc_choose(state, table_data, decl.affinity6, front.value,
+                     number, src, dst, sport, dport, proto, backends,
+                     slots)
     if be is None:
       if decl.snat_remote:
         return ServiceOutcome(packet=packet, action=XdpAction.DROP,
@@ -3123,9 +3159,12 @@ def translate_service(packet: dict[str, Any], decl, table_data,
   In order: the reply of a pod that reached itself through its Service
   (a hairpin entry in `rev`) is translated back and handed to the pod;
   a packet to no frontend is left alone; a flow keeps the backend
-  `fwd` remembers while that backend is still in the backend table;
+  `fwd` remembers while that backend is still in the backend table
+  (refreshing its client's affinity entry, under a timeout);
   otherwise the backend is chosen from the selection table `fd` would
-  build (`service_lb`), and a frontend with no backends refuses: ICMP
+  build (`service_lb`) -- under ClientIP affinity with a timeout, the
+  client's remembered one while it is fresh (`_svc_choose`) -- and a
+  frontend with no backends refuses: ICMP
   port unreachable back into the pod, or a drop on a `snat_remote`
   zone (the uplink), which has no pod to hand it to. The
   reply's tuple is recorded in `rev`. A pod reaching itself is given
@@ -3161,9 +3200,12 @@ def translate_service(packet: dict[str, Any], decl, table_data,
   if (have is not None and have[2] == number
       and service_lb.Backend(have[0], have[1]) in backends):
     be = service_lb.Backend(have[0], have[1])
+    if affinity and decl.affinity is not None and decl.affinity.name:
+      service_lb.affine_touch(state.aff, number, src, be.ip, be.port)
   else:
-    be = service_lb.select(service_lb.population(backends, slots),
-                           src, dst, sport, dport, proto, affinity)
+    be = _svc_choose(state, table_data, decl.affinity, front.value,
+                     number, src, dst, sport, dport, proto, backends,
+                     slots)
     if be is None:
       if decl.snat_remote:
         return ServiceOutcome(packet=packet, action=XdpAction.DROP,

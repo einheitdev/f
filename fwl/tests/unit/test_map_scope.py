@@ -272,6 +272,21 @@ class TestOmission:
         "@tc_ingress(pods)\n"
         "allow\n"
       )),
+      # The affinity state exists only where a frontend table names an
+      # affinity table, per family.
+      emitter.emit_socket_object(_analyze(
+        'table s {\n  kind = service\n  max = 8\n  backends = b\n'
+        '  affinity = a\n  source = "s.txt"\n}\n'
+        'table b {\n  kind = backend\n  max = 8\n  source = "b.txt"\n}\n'
+        'table a {\n  kind = affinity\n  max = 8\n  source = "a.txt"\n}\n'
+        'table s6 {\n  kind = service6\n  max = 8\n  backends = b6\n'
+        '  affinity = a\n  source = "s6.txt"\n}\n'
+        'table b6 {\n  kind = backend6\n  max = 8\n  source = "b6.txt"\n'
+        '}\n'
+        "endpoints pods { services = s services6 = s6 sockets = host }\n"
+        "@tc_ingress(pods)\n"
+        "allow\n"
+      )),
       # The socket maps exist only in the socket object of a bundle
       # whose Services zone has `sockets = host`.
       emitter.emit_socket_object(_analyze(

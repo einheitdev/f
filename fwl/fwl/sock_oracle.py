@@ -93,7 +93,8 @@ def run(c_source: str, map_init: dict[str, dict[bytes, bytes]],
 
   `steps` are dicts: `{"op": "connect"|"sendto", "proto": "tcp"|"udp",
   "dst": "a:p", "bind": "a:p"|None, "socket": name|None, "netns":
-  "host"|"other"}` or `{"writes": {map: {key hex: value hex | None}}}`.
+  "host"|"other"}`, `{"writes": {map: {key hex: value hex | None}}}`,
+  or `{"age": {map: ns}}` (every entry of the map made `ns` older).
   `backends` are served (`<address>:<port>`, TCP and UDP); `addresses`
   are put on `lo` for a socket to bind to.
   """
@@ -353,6 +354,11 @@ def _child(request: dict[str, Any]) -> dict[str, Any]:
     for step in request["steps"]:
       if "writes" in step:
         _write_maps(libbpf, obj, step["writes"])
+        reports.append(None)
+        continue
+      if "age" in step:
+        for name, ns in step["age"].items():
+          bpf_runner.age_map(libbpf, obj, name, int(ns))
         reports.append(None)
         continue
       where = step.get("netns", "host")

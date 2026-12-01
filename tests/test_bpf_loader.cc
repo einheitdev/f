@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -305,6 +306,43 @@ TEST_F(TableSpecTest, AnOriginTableWithoutItsValueIsRefused) {
   auto specs = ParseTableSpecs(scratch_.string());
   ASSERT_FALSE(specs.has_value());
   EXPECT_NE(specs.error().message.find("value (number)"),
+            std::string::npos)
+      << specs.error().message;
+}
+
+TEST_F(TableSpecTest, ParsesAnAffinityTable) {
+  // A frontend table's affinity timeouts: a hash keyed by a service
+  // number, valued with seconds; one table serves both families.
+  WriteManifest(R"({
+  "tables": {
+    "svc_affinity": {"id": 5, "map": "fwl_tbl_5", "kind": "affinity",
+                     "value": "seconds", "max": 4096, "source": "/a",
+                     "writable": true, "referenced": true}
+  }
+})");
+  auto specs = ParseTableSpecs(scratch_.string());
+  ASSERT_TRUE(specs.has_value()) << specs.error().message;
+  ASSERT_EQ(specs->size(), 1u);
+  const TableSpec& s = specs->front();
+  EXPECT_EQ(s.shape, f::TableKeyShape::kAffinity);
+  EXPECT_TRUE(s.valued);
+  EXPECT_FALSE(s.v6);
+  EXPECT_FALSE(s.learned);
+}
+
+TEST_F(TableSpecTest, AnAffinityTableWithoutItsValueIsRefused) {
+  // Without the value the daemon would write a set's presence byte
+  // where the program reads a timeout.
+  WriteManifest(R"({
+  "tables": {
+    "svc_affinity": {"id": 5, "map": "fwl_tbl_5", "kind": "affinity",
+                     "value": "ident", "max": 64, "source": "/a",
+                     "referenced": true}
+  }
+})");
+  auto specs = ParseTableSpecs(scratch_.string());
+  ASSERT_FALSE(specs.has_value());
+  EXPECT_NE(specs.error().message.find("value (seconds)"),
             std::string::npos)
       << specs.error().message;
 }
@@ -1307,6 +1345,149 @@ TEST_F(TablePinReloadTest, ATableWhoseCapacityGrewIsRefilledNotDeferred) {
                                     0);
   EXPECT_FALSE(std::filesystem::exists(root_ / "fwl_tbl_0"));
   ASSERT_EQ(report.tables_rekeyed.size(), 1u);
+}
+
+// --- ClientIP affinity survives a reload (MapLifetime.FLOW) --------
+//
+// `fwl_svc_aff` remembers which backend each client of a Service with
+// an affinity timeout was given. A reload that discarded it would give
+// every client a fresh choice before its timeout, which is what
+// affinity promises not to do, so the compiler names it in
+// `persistent_maps` exactly when a frontend table names an affinity
+// table (fwl/tests/unit/test_affinity.py). This is the decision applied
+// on a real pin with a real entry, both ways.
+
+class AffinityPinReloadTest : public ::testing::Test {
+ protected:
+  // struct fwl_svc_aff_key / fwl_svc_aff_val, as the emitter declares
+  // them: {__u32 number; __be32 client} -> {__u64 seen; __be32 ip;
+  // __be16 port; __u16 gen}.
+  static constexpr uint32_t kKeySize = 8;
+  static constexpr uint32_t kValueSize = 16;
+  static constexpr uint32_t kMax = 65536;
+  using Key = std::array<uint8_t, kKeySize>;
+  using Value = std::array<uint8_t, kValueSize>;
+  // Client 10.244.0.10 of service 7 ...
+  static constexpr Key kClient = {7, 0, 0, 0, 10, 244, 0, 10};
+  // ... was given 10.244.0.21:8080, at generation 0.
+  static constexpr Value kGiven = {0, 0, 0, 0, 0, 0, 0, 0,
+                                   10, 244, 0, 21, 0x1f, 0x90, 0, 0};
+  static constexpr size_t kLastOctet = 11;
+
+  void SetUp() override {
+    root_ = std::filesystem::path("/sys/fs/bpf") /
+            std::format("fwl-aff-{}", ::getpid());
+    std::error_code ec;
+    std::filesystem::create_directories(root_, ec);
+    if (ec) {
+      GTEST_SKIP() << "cannot create " << root_.string()
+                   << " (needs root and a mounted bpffs)";
+    }
+    aff_fd_ = bpf_map_create(BPF_MAP_TYPE_LRU_HASH, "fwl_svc_aff",
+                             kKeySize, kValueSize, kMax, nullptr);
+    if (aff_fd_ < 0) GTEST_SKIP() << "bpf_map_create failed (CAP_BPF)";
+    if (bpf_obj_pin(aff_fd_, (root_ / "fwl_svc_aff").c_str()) != 0) {
+      GTEST_SKIP() << "bpf_obj_pin failed";
+    }
+    ASSERT_EQ(bpf_map_update_elem(aff_fd_, kClient.data(), kGiven.data(),
+                                  BPF_ANY),
+              0);
+  }
+
+  void TearDown() override {
+    if (aff_fd_ >= 0) ::close(aff_fd_);
+    std::error_code ec;
+    std::filesystem::remove_all(root_, ec);
+    std::filesystem::remove_all(scratch_, ec);
+  }
+
+  /// A bundle whose object declares `fwl_svc_aff` as the emitter does,
+  /// and whose manifest names `persistent`.
+  auto WriteBundle(const std::string& persistent) -> bool {
+    scratch_ = std::filesystem::temp_directory_path() /
+               std::format("fwl-affbundle-{}", ::getpid());
+    std::filesystem::create_directories(scratch_);
+    std::ofstream(scratch_ / "manifest.json") << std::format(R"({{
+  "version": "0.4",
+  "zones": [{{"name": "wan", "interfaces": ["eth0"]}}],
+  "programs": [{{"zone": "wan", "source": "wan.bpf.c",
+                "object": "wan.bpf.o"}}],
+  "persistent_maps": [{}]
+}})", persistent);
+    std::ofstream(scratch_ / "wan.bpf.c") << R"(
+#include <linux/bpf.h>
+#include <bpf/bpf_helpers.h>
+
+struct fwl_svc_aff_key {
+  __u32 number;
+  __u32 client;
+};
+
+struct fwl_svc_aff_val {
+  __u64 seen;
+  __u32 ip;
+  __u16 port;
+  __u16 gen;
+};
+
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __type(key, struct fwl_svc_aff_key);
+  __type(value, struct fwl_svc_aff_val);
+  __uint(max_entries, 65536);
+  __uint(pinning, LIBBPF_PIN_BY_NAME);
+} fwl_svc_aff SEC(".maps");
+
+char _license[] SEC("license") = "GPL";
+)";
+    auto cmd = std::format(
+        "clang -O2 -g -target bpf "
+        "-I/usr/include/x86_64-linux-gnu -I/usr/include/aarch64-linux-gnu "
+        "-c {} -o {} 2>/dev/null",
+        (scratch_ / "wan.bpf.c").string(),
+        (scratch_ / "wan.bpf.o").string());
+    return std::system(cmd.c_str()) == 0;
+  }
+
+  /// The backend's last octet the pinned entry still names, or -1.
+  auto RememberedOctet() -> int {
+    int fd = bpf_obj_get((root_ / "fwl_svc_aff").c_str());
+    if (fd < 0) return -1;
+    Value value = {};
+    const int rc = bpf_map_lookup_elem(fd, kClient.data(), value.data());
+    ::close(fd);
+    return rc == 0 ? value.at(kLastOctet) : -1;
+  }
+
+  std::filesystem::path root_;
+  std::filesystem::path scratch_;
+  int aff_fd_ = -1;
+};
+
+TEST_F(AffinityPinReloadTest, AReloadKeepsEveryClientsBackend) {
+  if (!WriteBundle(R"("conntrack", "fwl_svc_aff")")) {
+    GTEST_SKIP() << "clang unavailable";
+  }
+  for (auto policy : {PinPolicy::kReload, PinPolicy::kColdBoot}) {
+    auto report = ReconcilePinnedMaps(scratch_.string(), root_.string(),
+                                      policy, 0);
+    EXPECT_NE(std::find(report.adopted.begin(), report.adopted.end(),
+                        "fwl_svc_aff"),
+              report.adopted.end());
+    EXPECT_EQ(RememberedOctet(), kGiven.at(kLastOctet));
+  }
+}
+
+TEST_F(AffinityPinReloadTest, APolicyWithoutAffinityTimeoutsSweepsIt) {
+  // No frontend table names an affinity table any more: nothing reads
+  // the state, and a later policy must not inherit choices of any age.
+  if (!WriteBundle(R"("conntrack")")) GTEST_SKIP() << "clang unavailable";
+  auto report = ReconcilePinnedMaps(scratch_.string(), root_.string(),
+                                    PinPolicy::kReload, 0);
+  EXPECT_NE(std::find(report.discarded.begin(), report.discarded.end(),
+                      "fwl_svc_aff"),
+            report.discarded.end());
+  EXPECT_FALSE(std::filesystem::exists(root_ / "fwl_svc_aff"));
 }
 
 TEST(DecideTablePinFateTest, TheOwnerDecidesThenTheShape) {

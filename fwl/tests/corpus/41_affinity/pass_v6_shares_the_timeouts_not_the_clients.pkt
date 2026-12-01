@@ -1,0 +1,72 @@
+name: "IPv6 and IPv4 frontends of one number share a timeout table, not their clients"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    affinity = svc_affinity
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table svc_affinity {
+    kind = affinity
+    max = 64
+    source = "/var/lib/f/tables/svc_affinity.txt"
+    writable = true
+  }
+  table services6 {
+    kind = service6
+    max = 64
+    backends = svc_backends6
+    affinity = svc_affinity
+    source = "/var/lib/f/tables/services6.txt"
+    writable = true
+  }
+  table svc_backends6 {
+    kind = backend6
+    max = 256
+    source = "/var/lib/f/tables/svc_backends6.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services services6 = services6 }
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:10:244::10"]
+table_data:
+  services: ["10.96.0.10:80/tcp=7+affinity"]
+  svc_backends: ["7/10.244.0.20:8080", "7/10.244.0.21:8080", "7/10.244.0.22:8080"]
+  services6: ["[fd00:10:96::a]:80/tcp=7+affinity"]
+  svc_backends6: ["7/[fd00:10:244::20]:8080", "7/[fd00:10:244::21]:8080", "7/[fd00:10:244::22]:8080"]
+  svc_affinity: ["7=30"]
+state:
+  services:
+    aff:
+      - {number: 7, client: "10.244.0.10", backend: "10.244.0.20:8080", gen: 0, age: 10}
+
+test_packet:
+  builder: tcp6(src_ip="fd00:10:244::10", dst_ip="fd00:10:96::a", src_port=40000, dst_port=80, syn=true)
+
+expected:
+  bpf_action: allow
+  output_packet:
+    dst_ip6: "fd00:10:244::22"
+    dst_port: 8080
+  service_stats: {translated: 1, selected: 1}
+  service_flows:
+    fwd:
+      - {flow: "[fd00:10:244::10]:40000 > [fd00:10:96::a]:80 tcp", backend: "[fd00:10:244::22]:8080", number: 7}
+    rev:
+      - {flow: "[fd00:10:244::22]:8080 > [fd00:10:244::10]:40000 tcp", frontend: "[fd00:10:96::a]:80"}
+    aff:
+      - {number: 7, client: "10.244.0.10", backend: "10.244.0.20:8080", gen: 0}
+      - {number: 7, client: "[fd00:10:244::10]", backend: "[fd00:10:244::22]:8080", gen: 0}
