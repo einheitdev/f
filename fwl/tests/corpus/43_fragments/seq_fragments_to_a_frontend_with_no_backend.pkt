@@ -1,0 +1,43 @@
+name: "a frontend with no backend refuses a datagram's first fragment and drops the rest"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+table_data:
+  services: ["10.96.0.10:53/udp=9"]
+sequence:
+  - name: "the first fragment is refused with port unreachable"
+    builder: udp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=53000, dst_port=53, frag_id=21)
+    expected:
+      bpf_action: redirect
+      output_packet:
+        src_ip: "10.96.0.10"
+        dst_ip: "10.244.0.10"
+        inner_src_ip: "10.244.0.10"
+        inner_dst_ip: "10.96.0.10"
+        inner_src_port: 53000
+        inner_dst_port: 53
+      service_stats: {no_backend: 1}
+  - name: "the later fragment is dropped"
+    builder: udp(src_ip="10.244.0.10", dst_ip="10.96.0.10", frag_id=21, frag_offset=24)
+    expected:
+      bpf_action: drop
+      service_stats: {no_backend: 1}

@@ -758,30 +758,39 @@ def _evaluate_ingress(program, packet, args, decl, masq, svc, nat, ct,
   rewrite: dict[str, Any] = {}
   work = packet
   if masq is not None:
-    back = translate_reply(packet, masq, nat, endpoints)
-    if masq.translates6 and _masq6_flow(packet) is not None:
-      back = translate_reply6(packet, masq, nat, endpoints)
-    rewrite.update(back.rewrite)
+    view, later = frag_view(packet, svc.frags)
+    back = translate_reply(view, masq, nat, endpoints)
+    if masq.translates6 and _masq6_flow(view) is not None:
+      back = translate_reply6(view, masq, nat, endpoints)
+    work, shown = frag_result(packet, view, later, back.packet,
+                              back.rewrite)
+    rewrite.update(shown)
     if back.action is not None:
       return EvalResult(action=back.action, masq_stats=back.stats,
                         output_packet={**head, **rewrite})
-    work = back.packet
   svc_stats: dict[str, int] = {}
   remote = remote6 = False
   if decl is not None:
-    if decl.services6 is not None and _svc6_flow(work) is not None:
-      out = translate_service6(work, decl, table_data or {},
+    view, later = frag_view(work, svc.frags)
+    if decl.services6 is not None and _svc6_flow(view) is not None:
+      out = translate_service6(view, decl, table_data or {},
                                _service_slots(program, decl, True), svc,
                                endpoints)
     else:
-      out = translate_service(work, decl, table_data or {},
+      out = translate_service(view, decl, table_data or {},
                               _service_slots(program, decl), svc)
-    rewrite.update(out.rewrite)
+    if out.stats.get("no_backend") and out.action == XdpAction.REDIRECT:
+      if later or (view is not work and view.get("ether_type") == 0x86DD):
+        # A fragment the program cannot refuse: a later one has no
+        # header, an IPv6 one would carry its fragment header.
+        out = ServiceOutcome(packet=view, action=XdpAction.DROP,
+                             stats=out.stats)
+    work, shown = frag_result(work, view, later, out.packet, out.rewrite)
+    rewrite.update(shown)
     if out.action is not None:
       return EvalResult(
         action=out.action, service_stats=out.stats,
         output_packet=({**head, **rewrite} if rewrite else None))
-    work = out.packet
     svc_stats = out.stats
     remote = (masq is not None and masq.snat_remote
               and "dst_ip" in out.rewrite
@@ -795,11 +804,12 @@ def _evaluate_ingress(program, packet, args, decl, masq, svc, nat, ct,
   result = _evaluate_policy(program, work, *args)
   result.service_stats = svc_stats
   if result.action == XdpAction.PASS and remote:
-    sent = (send_to_remote6 if remote6 else send_to_remote)(work, nat, ct)
-    rewrite.update(sent.rewrite)
+    view, later = frag_view(work, svc.frags)
+    sent = (send_to_remote6 if remote6 else send_to_remote)(view, nat, ct)
+    work, shown = frag_result(work, view, later, sent.packet, sent.rewrite)
+    rewrite.update(shown)
     result.action = sent.action
     result.masq_stats = sent.stats
-    work = sent.packet
   # The frame as it leaves, translated or not: a case can then assert
   # that a packet was left alone as well as that one was rewritten.
   if result.action != XdpAction.DROP:
@@ -815,25 +825,28 @@ def _evaluate_egress(program, packet, args, decl, masq, svc, nat, ct,
   result = _evaluate_policy(program, packet, *args)
   if result.action != XdpAction.PASS:
     return result
-  back = (reverse_service(packet, svc) if decl is not None else None) or {}
+  view, later = frag_view(packet, svc.frags)
+  back = (reverse_service(view, svc) if decl is not None else None) or {}
   if back:
     result.service_stats = {"reversed": 1}
-  work = {**packet, **back}
-  rewrite = dict(back)
+  work, rewrite = frag_result(packet, view, later, {**view, **back}, back)
+  rewrite = dict(rewrite)
   if masq is not None and (
       masq.masquerade is not None or masq.masquerade6 is not None):
-    if _masq6_flow(work) is not None:
-      out = (masquerade6_out(work, masq, nat, endpoints, table_data, ct)
-             if masq.masquerade6 is not None else MasqOutcome(packet=work))
+    view, later = frag_view(work, svc.frags)
+    if _masq6_flow(view) is not None:
+      out = (masquerade6_out(view, masq, nat, endpoints, table_data, ct)
+             if masq.masquerade6 is not None else MasqOutcome(packet=view))
     else:
-      out = (masquerade_out(work, masq, nat, endpoints, table_data, ct)
-             if masq.masquerade is not None else MasqOutcome(packet=work))
+      out = (masquerade_out(view, masq, nat, endpoints, table_data, ct)
+             if masq.masquerade is not None else MasqOutcome(packet=view))
     result.masq_stats = out.stats
     if out.action is not None:
       result.action = out.action
       result.output_packet = None
       return result
-    rewrite.update(out.rewrite)
+    _, shown = frag_result(work, view, later, out.packet, out.rewrite)
+    rewrite.update(shown)
   result.output_packet = {**_nat_work_init(packet),
                           **(result.output_packet or {}), **rewrite}
   return result
@@ -2055,6 +2068,11 @@ def _nat_work_init(packet: dict[str, Any]) -> dict[str, Any]:
   for k in ("src_ip", "dst_ip", "src_port", "dst_port", "proto"):
     if packet.get(k) is not None:
       work[k] = packet[k]
+  # A first fragment's ports, which the decoder reads after an IPv6
+  # fragment header although the rules do not.
+  l4 = packet.get("_frag_l4")
+  if l4 is not None and packet.get("_frag_proto") in ("tcp", "udp"):
+    work["src_port"], work["dst_port"] = l4[0], l4[1]
   # An ICMPv6 error's type and code, as the decoder reports them for an
   # IPv6 frame (an IPv6 NAT translates one without changing either).
   if packet.get("ether_type") == 0x86DD:
@@ -3034,10 +3052,14 @@ class ServiceState:
   ip, frontend port, hairpin)`. `aff` is `fwl_svc_aff` and
   `fwl_svc6_aff`: (service number, client) -> `service_lb.Affine`,
   each entry's age in seconds since its client was last seen.
+  `frags` is `fwl_frag`, which both translations read through: (family,
+  source, destination, identification, protocol) -> a first fragment's
+  (source port, destination port, ICMP type) (`frag_view`).
   """
   fwd: dict = field(default_factory=dict)
   rev: dict = field(default_factory=dict)
   aff: dict = field(default_factory=dict)
+  frags: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -3054,6 +3076,98 @@ class ServiceOutcome:
   action: XdpAction | None = None
   rewrite: dict[str, Any] = field(default_factory=dict)
   stats: dict[str, int] = field(default_factory=dict)
+
+
+# IP fragments (FWL_V04_SPEC.md § Fragments): what a translation reads of
+# a fragment. Every step of both translations reads a packet through
+# `frag_view`, as every parse of the program reads through `fwl_frag4`
+# / `fwl_frag6`, and shows what it rewrote through `frag_result`.
+
+_FRAG_PROTOS = frozenset({"tcp", "udp", "icmp", "icmp6"})
+_PORT_KEYS = ("src_port", "dst_port")
+
+
+def frag_view(packet: dict[str, Any],
+              frags: dict) -> tuple[dict[str, Any], bool]:
+  """The packet as a translation reads it, and whether it is a later
+  fragment.
+
+  Anything that is no fragment is returned as it is. A first fragment's
+  transport bytes are remembered in `frags`, keyed by family, both
+  addresses, the identification and the protocol; a later fragment is
+  given its first fragment's. Either is read with its upper-layer
+  protocol and its ports (or ICMP type), which the rules do not see in
+  an IPv6 fragment or a later one. A later fragment whose first was not
+  seen, and an ICMP error that is a fragment, are returned as they are,
+  which no translation reads.
+  """
+  fid = packet.get("_frag_id")
+  proto = packet.get("_frag_proto")
+  if fid is None or "vlan_id" in packet or proto not in _FRAG_PROTOS:
+    return packet, False
+  v6 = packet.get("ether_type") == 0x86DD
+  if v6:
+    src, dst = (_ipv6_to_int(packet["src_ip6"]),
+                _ipv6_to_int(packet["dst_ip6"]))
+  elif packet.get("_ihl", 5) != 5:
+    return packet, False
+  else:
+    src, dst = (_ipv4_to_int(packet["src_ip"]),
+                _ipv4_to_int(packet["dst_ip"]))
+  key = (6 if v6 else 4, src, dst, fid, proto)
+  later = packet.get("_frag_offset", 0) != 0
+  if later:
+    l4 = frags.get(key)
+  else:
+    l4 = packet.get("_frag_l4")
+    if l4 is not None:
+      frags[key] = l4
+  if l4 is None:
+    return packet, False
+  sport, dport, icmp_type = l4
+  view = {**packet, "proto": proto}
+  if proto == "icmp":
+    if icmp_type in _ICMP_ERROR_TYPES:
+      return packet, False
+    view["icmp_type"] = icmp_type
+  elif proto == "icmp6":
+    if icmp_type is None or icmp_type < 128:
+      return packet, False
+    view["icmp6_type"] = icmp_type
+  else:
+    view["src_port"] = sport
+    view["dst_port"] = dport
+  return view, later
+
+
+def frag_result(work: dict[str, Any], view: dict[str, Any], later: bool,
+                packet: dict[str, Any],
+                rewrite: dict[str, Any]) -> tuple[dict, dict]:
+  """What a translation of `view` (read from `work`) did, as the frame
+  shows it: (the packet the next step and the rules read, the rewrite
+  the frame carries).
+
+  For anything that is no fragment, the translation's own `packet` and
+  `rewrite`. A later fragment has no ports to rewrite. And the rules
+  read a fragment as `work` with the rewritten addresses: an IPv6
+  fragment or a later one shows them no ports, whatever the
+  translation wrote in the first fragment.
+  """
+  if view is work:
+    return packet, rewrite
+  if later:
+    rewrite = {k: v for k, v in rewrite.items() if k not in _PORT_KEYS}
+  hidden = later or work.get("ether_type") == 0x86DD
+  seen = {k: v for k, v in rewrite.items()
+          if not (hidden and k in _PORT_KEYS)}
+  out = {**work, **seen}
+  if not later and work.get("_frag_l4") is not None:
+    # The first fragment's header now carries the rewritten ports, which
+    # is what the next step reads there.
+    sport, dport, icmp_type = work["_frag_l4"]
+    out["_frag_l4"] = (rewrite.get("src_port", sport),
+                       rewrite.get("dst_port", dport), icmp_type)
+  return out, rewrite
 
 
 def _service_decl(program) -> "ast.EndpointsDecl | None":

@@ -569,8 +569,10 @@ class TestTheCorpusIsNotVacuous:
      "buf + 28, 28)) return XDP_DROP; buf[28 + 22] ^= 1;"),
     # The hairpin's source left as the pod's own address.
     ("pass_hairpin_hands_the_packet_back_from_the_service",
-     "    if (fwl_svc_rewrite(ctx, proto, FWL_SVC_SADDR, f.saddr, f.daddr,",
-     "    if (fwl_svc_rewrite(ctx, proto, FWL_SVC_SADDR, f.saddr, f.saddr,"),
+     "    if (fwl_svc_rewrite(ctx, proto, l4, FWL_SVC_SADDR, f.saddr, "
+     "f.daddr,",
+     "    if (fwl_svc_rewrite(ctx, proto, l4, FWL_SVC_SADDR, f.saddr, "
+     "f.saddr,"),
     # The reply's port left as the backend's.
     ("pass_hairpin_reply_returns_from_the_frontend",
      "                        FWL_SVC_SPORT, f.sport, vport) ||",
@@ -598,9 +600,10 @@ class TestTheCorpusIsNotVacuous:
     # The L4 checksum left alone for an address change: the frame
     # reaches the backend, which discards it. Caught by the oracle's
     # checksum recomputation, not by any field comparison.
-    cut = ("    if (bpf_l4_csum_replace(ctx, csum_off, from_a, to_a,\n"
-           "                            mangled | BPF_F_PSEUDO_HDR | "
-           "sizeof(to_a)))\n      return -1;\n")
+    cut = ("    if (l4 && bpf_l4_csum_replace(ctx, csum_off, from_a, to_a,\n"
+           "                                  mangled | BPF_F_PSEUDO_HDR |\n"
+           "                                  sizeof(to_a)))\n"
+           "      return -1;\n")
     text = emitter._SVC_HELPERS_TEMPLATE
     assert text.count(cut) == 1
     monkeypatch.setattr(emitter, "_SVC_HELPERS_TEMPLATE",

@@ -793,6 +793,21 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     ),
   ),
   _MapKind(
+    r"fwl_frag", MapScope.SHARED,
+    "IP fragments: a datagram's first transport bytes (ports, or an "
+    "ICMP type), keyed by both addresses, the identification and the "
+    "protocol, as a translation read them in the first fragment, for "
+    "the later ones. Every parse writes under the addresses it read, "
+    "so two objects remember the same bytes for the same key and one "
+    "map per node serves the datagram on every hook it crosses",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "an entry lives for the milliseconds between a datagram's first "
+      "fragment and its last. Discarding it on a reload loses at most "
+      "the datagrams in flight, which the sender retries"
+    ),
+  ),
+  _MapKind(
     r"fwl_scratch", MapScope.PRIVATE,
     "per-packet per-CPU parse metadata for THIS object's tail-call "
     "chain; never pinned, or two split zones would cross-wire their "
@@ -1841,6 +1856,146 @@ def endpoint_stat_names(c_source: str) -> dict[int, str]:
   }
 
 
+# --- IP fragments, for the address translations (tc) ------------------
+#
+# Only a datagram's first fragment carries its transport header; the
+# later ones carry payload and nothing else. A translation needs the
+# ports (or, for an echo, the ICMP type) to find its flow, so every
+# parse of the Services translation and of the masquerade reads them
+# through `fwl_frag4` / `fwl_frag6`: a first fragment's are remembered
+# in `fwl_frag`, keyed by what every fragment of one datagram carries
+# alike -- both addresses, the identification and the protocol -- and a
+# later fragment is given its first fragment's. The translation then
+# runs as for any packet of the flow, and rewrites what a later
+# fragment has: its addresses (and an IPv4 header checksum). The
+# transport checksum covers the whole datagram but sits in the first
+# fragment, and is updated there, by the same differences.
+#
+# Each parse remembers under the addresses it reads, before its own
+# rewrite, so a datagram's later fragments, which pass every parse in
+# the same order as its first, find what the first left at each one.
+#
+# A later fragment that arrives before its first finds nothing and is
+# left alone, as every fragment was before this: dropping it would
+# drop the fragments of every flow nothing translates. Its datagram
+# cannot be reassembled where it arrives, untranslated, and is lost;
+# the sender's retry is what recovers. Linux sends a datagram's
+# fragments in order, so this is a matter of reordering on the way.
+#
+# IPv6: a fragment header straight after the fixed header, and no other
+# extension header, is what is read.
+FRAG_MAP = "fwl_frag"
+FRAG_MAX = 8192
+
+_FRAG_DECL = f"""\
+// IP fragments: the first four transport bytes of each datagram's first
+// fragment, for its later fragments, which carry none.
+#define FWL_FRAG_V4_L4 (14 + 20)
+#define FWL_FRAG_V6_L4 (14 + 40)
+
+struct fwl_frag_key {{
+  __be32 saddr[4];
+  __be32 daddr[4];
+  __be32 id;
+  __u8 proto;
+  __u8 family;
+  __u16 pad;
+}};
+
+struct fwl_frag_l4 {{
+  __u8 b[4];
+}};
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __type(key, struct fwl_frag_key);
+  __type(value, struct fwl_frag_l4);
+  __uint(max_entries, {FRAG_MAX});
+}} {FRAG_MAP} SEC(".maps");
+"""
+
+_FRAG_HELPERS = """\
+// The protocols whose first transport bytes are remembered.
+static __always_inline int fwl_frag_proto(__u8 proto) {
+  return proto == IPPROTO_TCP || proto == IPPROTO_UDP ||
+         proto == IPPROTO_ICMP || proto == IPPROTO_ICMPV6;
+}
+
+// A fragment's first transport bytes: read at `l4` (the first fragment,
+// which also remembers them under `k`), or the first fragment's when
+// `later`. The offset of the transport header, 0 for a later fragment
+// (it has none), or -1: cut short, or a later fragment whose first was
+// not seen.
+static __always_inline int fwl_frag_read(struct fwl_frag_key *k, int later,
+                                         __u8 *l4, void *data_end, int off,
+                                         struct fwl_frag_l4 *h) {
+  if (k->family && !fwl_frag_proto(k->proto)) return -1;
+  if (later) {
+    struct fwl_frag_l4 *got = bpf_map_lookup_elem(&fwl_frag, k);
+    if (!got) return -1;
+    *h = *got;
+    return 0;
+  }
+  if ((void *)(l4 + 4) > data_end) return -1;
+  __builtin_memcpy(h->b, l4, 4);
+  if (k->family) bpf_map_update_elem(&fwl_frag, k, h, BPF_ANY);
+  return off;
+}
+
+// The first four transport bytes of the IPv4 packet at `ip` (no
+// options) into `*h`, and the offset of its transport header in the
+// frame: FWL_FRAG_V4_L4, 0 for a later fragment, -1 for nothing to read.
+static __always_inline int fwl_frag4(struct iphdr *ip, void *data_end,
+                                     struct fwl_frag_l4 *h) {
+  struct fwl_frag_key k = {};
+  __u16 frag = bpf_ntohs(ip->frag_off);
+  if (frag & 0x3FFF) {
+    k.saddr[0] = ip->saddr;
+    k.daddr[0] = ip->daddr;
+    k.id = ip->id;
+    k.proto = ip->protocol;
+    k.family = 4;
+  }
+  return fwl_frag_read(&k, (frag & 0x1FFF) != 0, (void *)(ip + 1),
+                       data_end, FWL_FRAG_V4_L4, h);
+}
+
+struct fwl_frag6_hdr {
+  __u8 nexthdr;
+  __u8 reserved;
+  __be16 frag_off;
+  __be32 id;
+};
+
+// `fwl_frag4` for the IPv6 packet at `ip6`: its upper-layer protocol in
+// `*nh` -- the fixed header's next header, or a fragment header's --
+// and the offset of its transport header: FWL_FRAG_V6_L4, 8 more after
+// a fragment header, 0 for a later fragment, -1 for nothing to read.
+static __always_inline int fwl_frag6(struct ipv6hdr *ip6, void *data_end,
+                                     __u8 *nh, struct fwl_frag_l4 *h) {
+  struct fwl_frag_key k = {};
+  __u8 *l4 = (void *)(ip6 + 1);
+  int off = FWL_FRAG_V6_L4;
+  int later = 0;
+  *nh = ip6->nexthdr;
+  if (ip6->nexthdr == 44) {
+    struct fwl_frag6_hdr *fh = (void *)(ip6 + 1);
+    if ((void *)(fh + 1) > data_end) return -1;
+    *nh = fh->nexthdr;
+    __builtin_memcpy(k.saddr, &ip6->saddr, 16);
+    __builtin_memcpy(k.daddr, &ip6->daddr, 16);
+    k.id = fh->id;
+    k.proto = fh->nexthdr;
+    k.family = 6;
+    later = (bpf_ntohs(fh->frag_off) & 0xFFF8) != 0;
+    l4 = (void *)(fh + 1);
+    off += 8;
+  }
+  return fwl_frag_read(&k, later, l4, data_end, off, h);
+}
+"""
+
+
 # --- Services: translation at the pod's veth --------------------------
 #
 # An endpoints zone that names `services = <table>` translates a packet
@@ -2055,11 +2210,15 @@ static __always_inline void fwl_svc_stat(__u32 slot) {{
 }}
 """ + _SVC_SELECT_TEMPLATE + """{aff_helpers}
 
-// Untagged IPv4 with no options, TCP or UDP, not a fragment: the one
-// shape a frontend can be translated in. Anything else is left alone
-// and meets the policy as it is. Returns the protocol, or 0.
+// Untagged IPv4 with no options, TCP or UDP: the one shape a frontend
+// can be translated in. A fragment is read through `fwl_frag4`, a later
+// one with its first fragment's ports. Anything else is left alone and
+// meets the policy as it is. Returns the protocol, or 0, and the offset
+// of the transport header in `*l4` (0: a later fragment, which has
+// none).
 static __always_inline __u8 fwl_svc_parse(struct __sk_buff *ctx,
-                                          struct fwl_svc_flow *f) {{
+                                          struct fwl_svc_flow *f,
+                                          __u32 *l4) {{
   void *data = (void *)(long)ctx->data;
   void *data_end = (void *)(long)ctx->data_end;
   struct ethhdr *eth = data;
@@ -2068,15 +2227,18 @@ static __always_inline __u8 fwl_svc_parse(struct __sk_buff *ctx,
   struct iphdr *ip = (void *)(eth + 1);
   if ((void *)(ip + 1) > data_end) return 0;
   if (ip->ihl != 5) return 0;
-  if (ip->frag_off & bpf_htons(0x3FFF)) return 0;
   if (ip->protocol != IPPROTO_TCP && ip->protocol != IPPROTO_UDP) return 0;
-  __be16 *ports = (void *)(ip + 1);
-  if ((void *)(ports + 2) > data_end) return 0;
+  struct fwl_frag_l4 h = {{}};
+  int off = fwl_frag4(ip, data_end, &h);
+  if (off < 0) return 0;
+  __be16 ports[2];
+  __builtin_memcpy(ports, h.b, 4);
   f->saddr = ip->saddr;
   f->daddr = ip->daddr;
   f->sport = ports[0];
   f->dport = ports[1];
   f->proto = ip->protocol;
+  *l4 = off;
   return ip->protocol;
 }}
 
@@ -2084,21 +2246,26 @@ static __always_inline __u8 fwl_svc_parse(struct __sk_buff *ctx,
 #define FWL_SVC_IP_CSUM (FWL_SVC_IP_OFF + 10)
 #define FWL_SVC_SADDR   (FWL_SVC_IP_OFF + 12)
 #define FWL_SVC_DADDR   (FWL_SVC_IP_OFF + 16)
-#define FWL_SVC_SPORT   (FWL_SVC_IP_OFF + 20)
-#define FWL_SVC_DPORT   (FWL_SVC_IP_OFF + 22)
+// The ports, within the transport header.
+#define FWL_SVC_SPORT   0
+#define FWL_SVC_DPORT   2
 
 // Rewrite one address and its port, fixing the IPv4 header checksum and
 // the L4 checksum (pseudo-header for the address, plain for the port).
-// A UDP checksum of 0 means "none" and stays 0 (BPF_F_MARK_MANGLED_0).
-// Invalidates every packet pointer. 0, or -1 on a helper failure.
+// The transport header is at `l4`; 0 is a later fragment, which has
+// none, so only its address and header checksum change. A UDP checksum
+// of 0 means "none" and stays 0 (BPF_F_MARK_MANGLED_0). Invalidates
+// every packet pointer. 0, or -1 on a helper failure.
 static __always_inline int fwl_svc_rewrite(
-    struct __sk_buff *ctx, __u8 proto, __u32 addr_off, __be32 from_a,
-    __be32 to_a, __u32 port_off, __be16 from_p, __be16 to_p) {{
-  __u32 csum_off = FWL_SVC_IP_OFF + 20 + (proto == IPPROTO_TCP ? 16 : 6);
+    struct __sk_buff *ctx, __u8 proto, __u32 l4, __u32 addr_off,
+    __be32 from_a, __be32 to_a, __u32 port_off, __be16 from_p,
+    __be16 to_p) {{
+  __u32 csum_off = l4 + (proto == IPPROTO_TCP ? 16 : 6);
   __u64 mangled = proto == IPPROTO_UDP ? BPF_F_MARK_MANGLED_0 : 0;
   if (from_a != to_a) {{
-    if (bpf_l4_csum_replace(ctx, csum_off, from_a, to_a,
-                            mangled | BPF_F_PSEUDO_HDR | sizeof(to_a)))
+    if (l4 && bpf_l4_csum_replace(ctx, csum_off, from_a, to_a,
+                                  mangled | BPF_F_PSEUDO_HDR |
+                                  sizeof(to_a)))
       return -1;
     if (bpf_l3_csum_replace(ctx, FWL_SVC_IP_CSUM, from_a, to_a,
                             sizeof(to_a)))
@@ -2106,11 +2273,11 @@ static __always_inline int fwl_svc_rewrite(
     if (bpf_skb_store_bytes(ctx, addr_off, &to_a, sizeof(to_a), 0))
       return -1;
   }}
-  if (from_p != to_p) {{
+  if (l4 && from_p != to_p) {{
     if (bpf_l4_csum_replace(ctx, csum_off, from_p, to_p,
                             mangled | sizeof(to_p)))
       return -1;
-    if (bpf_skb_store_bytes(ctx, port_off, &to_p, sizeof(to_p), 0))
+    if (bpf_skb_store_bytes(ctx, l4 + port_off, &to_p, sizeof(to_p), 0))
       return -1;
   }}
   return 0;
@@ -2187,7 +2354,8 @@ _SVC_XLATE_TEMPLATE = """\
 // not); a verdict otherwise.
 static __always_inline int fwl_svc_xlate(struct __sk_buff *ctx) {{
 {remote_reset}  struct fwl_svc_flow f = {{}};
-  __u8 proto = fwl_svc_parse(ctx, &f);
+  __u32 l4 = 0;
+  __u8 proto = fwl_svc_parse(ctx, &f, &l4);
   if (!proto) return FWL_CONTINUE;
 
   // The reply of a pod that reached itself through its Service.
@@ -2195,9 +2363,9 @@ static __always_inline int fwl_svc_xlate(struct __sk_buff *ctx) {{
   if (hr && (hr->flags & FWL_SVC_REV_HAIRPIN)) {{
     __be32 vip = hr->addr;
     __be16 vport = hr->port;
-    if (fwl_svc_rewrite(ctx, proto, FWL_SVC_SADDR, f.saddr, vip,
+    if (fwl_svc_rewrite(ctx, proto, l4, FWL_SVC_SADDR, f.saddr, vip,
                         FWL_SVC_SPORT, f.sport, vport) ||
-        fwl_svc_rewrite(ctx, proto, FWL_SVC_DADDR, f.daddr, f.saddr,
+        fwl_svc_rewrite(ctx, proto, l4, FWL_SVC_DADDR, f.daddr, f.saddr,
                         FWL_SVC_DPORT, f.dport, f.dport)) {{
       fwl_svc_stat(FWL_SVC_STAT_ERROR);
       return XDP_DROP;
@@ -2225,6 +2393,8 @@ static __always_inline int fwl_svc_xlate(struct __sk_buff *ctx) {{
   if (fresh) {{
     if ({select}) {{
       fwl_svc_stat(FWL_SVC_STAT_NO_BACKEND);
+      // A later fragment has no header to refuse: dropped.
+      if (!l4) return XDP_DROP;
       return {no_backend};
     }}
     struct fwl_svc_fwd_val nv = {{
@@ -2249,14 +2419,14 @@ static __always_inline int fwl_svc_xlate(struct __sk_buff *ctx) {{
       have->flags != want.flags)
     bpf_map_update_elem(&{rev_map}, &rk, &want, BPF_ANY);
 
-  if (fwl_svc_rewrite(ctx, proto, FWL_SVC_DADDR, f.daddr, be.ip,
+  if (fwl_svc_rewrite(ctx, proto, l4, FWL_SVC_DADDR, f.daddr, be.ip,
                       FWL_SVC_DPORT, f.dport, be.port)) {{
     fwl_svc_stat(FWL_SVC_STAT_ERROR);
     return XDP_DROP;
   }}
   fwl_svc_stat(FWL_SVC_STAT_TRANSLATED);
   if (hairpin) {{
-    if (fwl_svc_rewrite(ctx, proto, FWL_SVC_SADDR, f.saddr, f.daddr,
+    if (fwl_svc_rewrite(ctx, proto, l4, FWL_SVC_SADDR, f.saddr, f.daddr,
                         FWL_SVC_SPORT, f.sport, f.sport)) {{
       fwl_svc_stat(FWL_SVC_STAT_ERROR);
       return XDP_DROP;
@@ -2362,13 +2532,14 @@ static __always_inline int fwl_svc_err(struct __sk_buff *ctx) {{
 // program returns through here.
 static __always_inline int fwl_svc_out(struct __sk_buff *ctx) {{
   struct fwl_svc_flow f = {{}};
-  __u8 proto = fwl_svc_parse(ctx, &f);
+  __u32 l4 = 0;
+  __u8 proto = fwl_svc_parse(ctx, &f, &l4);
   if (!proto) return fwl_svc_err(ctx);
   struct fwl_svc_rev_val *rv = bpf_map_lookup_elem(&{rev_map}, &f);
   if (!rv || (rv->flags & FWL_SVC_REV_HAIRPIN)) return XDP_PASS;
   __be32 addr = rv->addr;
   __be16 port = rv->port;
-  if (fwl_svc_rewrite(ctx, proto, FWL_SVC_SADDR, f.saddr, addr,
+  if (fwl_svc_rewrite(ctx, proto, l4, FWL_SVC_SADDR, f.saddr, addr,
                       FWL_SVC_SPORT, f.sport, port)) {{
     fwl_svc_stat(FWL_SVC_STAT_ERROR);
     return XDP_DROP;
@@ -2578,10 +2749,14 @@ static __always_inline int fwl_svc6_select(const struct fwl_svc6_flow *f,
 """
 
 _SVC6_HELPERS_TEMPLATE = _SVC6_SELECT_TEMPLATE + """{aff_helpers}
-// Untagged IPv6, next header TCP or UDP (so no extension header and no
-// fragment): the one shape an IPv6 frontend is translated in.
+// Untagged IPv6 whose upper-layer protocol is TCP or UDP, with no
+// extension header or with a fragment header alone (`fwl_frag6`; a
+// later fragment has its first fragment's ports): the one shape an IPv6
+// frontend is translated in. The offset of the transport header in
+// `*l4`, 0 for a later fragment.
 static __always_inline __u8 fwl_svc6_parse(struct __sk_buff *ctx,
-                                           struct fwl_svc6_flow *f) {{
+                                           struct fwl_svc6_flow *f,
+                                           __u32 *l4) {{
   void *data = (void *)(long)ctx->data;
   void *data_end = (void *)(long)ctx->data_end;
   struct ethhdr *eth = data;
@@ -2589,32 +2764,40 @@ static __always_inline __u8 fwl_svc6_parse(struct __sk_buff *ctx,
   if (eth->h_proto != bpf_htons(ETH_P_IPV6)) return 0;
   struct ipv6hdr *ip6 = (void *)(eth + 1);
   if ((void *)(ip6 + 1) > data_end) return 0;
-  if (ip6->nexthdr != IPPROTO_TCP && ip6->nexthdr != IPPROTO_UDP)
-    return 0;
-  __be16 *ports = (void *)(ip6 + 1);
-  if ((void *)(ports + 2) > data_end) return 0;
+  __u8 nh = 0;
+  struct fwl_frag_l4 h = {{}};
+  int off = fwl_frag6(ip6, data_end, &nh, &h);
+  if (off < 0) return 0;
+  if (nh != IPPROTO_TCP && nh != IPPROTO_UDP) return 0;
+  __be16 ports[2];
+  __builtin_memcpy(ports, h.b, 4);
   __builtin_memcpy(f->saddr, &ip6->saddr, 16);
   __builtin_memcpy(f->daddr, &ip6->daddr, 16);
   f->sport = ports[0];
   f->dport = ports[1];
-  f->proto = ip6->nexthdr;
-  return ip6->nexthdr;
+  f->proto = nh;
+  *l4 = off;
+  return nh;
 }}
 
 #define FWL_SVC6_IP_OFF 14
 #define FWL_SVC6_SADDR  (FWL_SVC6_IP_OFF + 8)
 #define FWL_SVC6_DADDR  (FWL_SVC6_IP_OFF + 24)
-#define FWL_SVC6_SPORT  (FWL_SVC6_IP_OFF + 40)
-#define FWL_SVC6_DPORT  (FWL_SVC6_IP_OFF + 42)
+// The ports, within the transport header.
+#define FWL_SVC6_SPORT  0
+#define FWL_SVC6_DPORT  2
 
 // Rewrite one IPv6 address and its port, fixing the L4 checksum (the
 // address through the pseudo-header, by its difference; the port
-// plainly). There is no IP header checksum. Invalidates every packet
-// pointer. 0, or -1 on a helper failure.
+// plainly). The transport header is at `l4`; 0 is a later fragment,
+// which has none, so only its address changes. There is no IP header
+// checksum. Invalidates every packet pointer. 0, or -1 on a helper
+// failure.
 static __always_inline int fwl_svc6_rewrite(
-    struct __sk_buff *ctx, __u8 proto, __u32 addr_off, const __be32 *from_a,
-    const __be32 *to_a, __u32 port_off, __be16 from_p, __be16 to_p) {{
-  __u32 csum_off = FWL_SVC6_IP_OFF + 40 + (proto == IPPROTO_TCP ? 16 : 6);
+    struct __sk_buff *ctx, __u8 proto, __u32 l4, __u32 addr_off,
+    const __be32 *from_a, const __be32 *to_a, __u32 port_off,
+    __be16 from_p, __be16 to_p) {{
+  __u32 csum_off = l4 + (proto == IPPROTO_TCP ? 16 : 6);
   __u64 mangled = proto == IPPROTO_UDP ? BPF_F_MARK_MANGLED_0 : 0;
   if (!fwl_svc6_eq(from_a, to_a)) {{
     __be32 from[4], to[4];
@@ -2622,16 +2805,17 @@ static __always_inline int fwl_svc6_rewrite(
     fwl_svc6_cpy(to, to_a);
     __s64 diff = bpf_csum_diff(from, 16, to, 16, 0);
     if (diff < 0) return -1;
-    if (bpf_l4_csum_replace(ctx, csum_off, 0, (__u32)diff,
+    if (l4 &&
+        bpf_l4_csum_replace(ctx, csum_off, 0, (__u32)diff,
                             mangled | BPF_F_PSEUDO_HDR))
       return -1;
     if (bpf_skb_store_bytes(ctx, addr_off, to, 16, 0)) return -1;
   }}
-  if (from_p != to_p) {{
+  if (l4 && from_p != to_p) {{
     if (bpf_l4_csum_replace(ctx, csum_off, from_p, to_p,
                             mangled | sizeof(to_p)))
       return -1;
-    if (bpf_skb_store_bytes(ctx, port_off, &to_p, sizeof(to_p), 0))
+    if (bpf_skb_store_bytes(ctx, l4 + port_off, &to_p, sizeof(to_p), 0))
       return -1;
   }}
   return 0;
@@ -2692,7 +2876,8 @@ _SVC6_XLATE_TEMPLATE = """\
 // or not); a verdict otherwise.
 static __always_inline int fwl_svc6_xlate(struct __sk_buff *ctx) {{
   struct fwl_svc6_flow f = {{}};
-  __u8 proto = fwl_svc6_parse(ctx, &f);
+  __u32 l4 = 0;
+  __u8 proto = fwl_svc6_parse(ctx, &f, &l4);
   if (!proto) return FWL_CONTINUE;
 
   // The reply of a pod that reached itself through its Service.
@@ -2701,9 +2886,9 @@ static __always_inline int fwl_svc6_xlate(struct __sk_buff *ctx) {{
     __be32 vip[4];
     fwl_svc6_cpy(vip, hr->addr);
     __be16 vport = hr->port;
-    if (fwl_svc6_rewrite(ctx, proto, FWL_SVC6_SADDR, f.saddr, vip,
+    if (fwl_svc6_rewrite(ctx, proto, l4, FWL_SVC6_SADDR, f.saddr, vip,
                          FWL_SVC6_SPORT, f.sport, vport) ||
-        fwl_svc6_rewrite(ctx, proto, FWL_SVC6_DADDR, f.daddr, f.saddr,
+        fwl_svc6_rewrite(ctx, proto, l4, FWL_SVC6_DADDR, f.daddr, f.saddr,
                          FWL_SVC6_DPORT, f.dport, f.dport)) {{
       fwl_svc_stat(FWL_SVC_STAT_ERROR);
       return XDP_DROP;
@@ -2733,6 +2918,9 @@ static __always_inline int fwl_svc6_xlate(struct __sk_buff *ctx) {{
   if (fresh) {{
     if ({select}) {{
       fwl_svc_stat(FWL_SVC_STAT_NO_BACKEND);
+      // A fragment is dropped: the refusal would carry the fragment
+      // header and no ports, which names no socket.
+      if (l4 != FWL_FRAG_V6_L4) return XDP_DROP;
       return {no_backend};
     }}
     struct fwl_svc6_fwd_val nv = {{}};
@@ -2760,14 +2948,14 @@ static __always_inline int fwl_svc6_xlate(struct __sk_buff *ctx) {{
       have->port != want.port || have->flags != want.flags)
     bpf_map_update_elem(&{rev_map}, &rk, &want, BPF_ANY);
 
-  if (fwl_svc6_rewrite(ctx, proto, FWL_SVC6_DADDR, f.daddr, be.ip,
+  if (fwl_svc6_rewrite(ctx, proto, l4, FWL_SVC6_DADDR, f.daddr, be.ip,
                        FWL_SVC6_DPORT, f.dport, be.port)) {{
     fwl_svc_stat(FWL_SVC_STAT_ERROR);
     return XDP_DROP;
   }}
   fwl_svc_stat(FWL_SVC_STAT_TRANSLATED);
   if (hairpin) {{
-    if (fwl_svc6_rewrite(ctx, proto, FWL_SVC6_SADDR, f.saddr, f.daddr,
+    if (fwl_svc6_rewrite(ctx, proto, l4, FWL_SVC6_SADDR, f.saddr, f.daddr,
                          FWL_SVC6_SPORT, f.sport, f.sport)) {{
       fwl_svc_stat(FWL_SVC_STAT_ERROR);
       return XDP_DROP;
@@ -2782,14 +2970,15 @@ _SVC6_OUT_TEMPLATE = """\
 // @tc_egress: an IPv6 reply translated back to its frontend.
 static __always_inline int fwl_svc6_out(struct __sk_buff *ctx) {{
   struct fwl_svc6_flow f = {{}};
-  __u8 proto = fwl_svc6_parse(ctx, &f);
+  __u32 l4 = 0;
+  __u8 proto = fwl_svc6_parse(ctx, &f, &l4);
   if (!proto) return XDP_PASS;
   struct fwl_svc6_rev_val *rv = bpf_map_lookup_elem(&{rev_map}, &f);
   if (!rv || (rv->flags & FWL_SVC_REV_HAIRPIN)) return XDP_PASS;
   __be32 addr[4];
   fwl_svc6_cpy(addr, rv->addr);
   __be16 port = rv->port;
-  if (fwl_svc6_rewrite(ctx, proto, FWL_SVC6_SADDR, f.saddr, addr,
+  if (fwl_svc6_rewrite(ctx, proto, l4, FWL_SVC6_SADDR, f.saddr, addr,
                        FWL_SVC6_SPORT, f.sport, port)) {{
     fwl_svc_stat(FWL_SVC_STAT_ERROR);
     return XDP_DROP;
@@ -3924,11 +4113,14 @@ struct fwl_masq_pkt {{
   __be16 dport;
   __u8 proto;
   __u8 icmp_type;
+  // The offset of the transport header; 0 for a later fragment.
+  __u16 l4;
 }};
 
-// Untagged IPv4 with no options and not a fragment: TCP and UDP with
-// their ports, ICMP with its type. Anything else is not translated.
-// Returns the protocol, or 0.
+// Untagged IPv4 with no options: TCP and UDP with their ports, ICMP
+// with its type, a later fragment's from its first fragment
+// (`fwl_frag4`). An ICMP error that is a fragment is not read. Anything
+// else is not translated. Returns the protocol, or 0.
 static __always_inline __u8 fwl_masq_parse(struct __sk_buff *ctx,
                                            struct fwl_masq_pkt *p) {{
   void *data = (void *)(long)ctx->data;
@@ -3939,21 +4131,26 @@ static __always_inline __u8 fwl_masq_parse(struct __sk_buff *ctx,
   struct iphdr *ip = (void *)(eth + 1);
   if ((void *)(ip + 1) > data_end) return 0;
   if (ip->ihl != 5) return 0;
-  if (ip->frag_off & bpf_htons(0x3FFF)) return 0;
-  __u8 *l4 = (void *)(ip + 1);
-  if ((void *)(l4 + 4) > data_end) return 0;
-  if (ip->protocol == IPPROTO_TCP || ip->protocol == IPPROTO_UDP) {{
-    __be16 *ports = (void *)l4;
+  if (ip->protocol != IPPROTO_TCP && ip->protocol != IPPROTO_UDP &&
+      ip->protocol != IPPROTO_ICMP)
+    return 0;
+  struct fwl_frag_l4 h = {{}};
+  int off = fwl_frag4(ip, data_end, &h);
+  if (off < 0) return 0;
+  if (ip->protocol == IPPROTO_ICMP) {{
+    p->icmp_type = h.b[0];
+    if (FWL_ICMP_IS_ERROR(h.b[0]) && (ip->frag_off & bpf_htons(0x3FFF)))
+      return 0;
+  }} else {{
+    __be16 ports[2];
+    __builtin_memcpy(ports, h.b, 4);
     p->sport = ports[0];
     p->dport = ports[1];
-  }} else if (ip->protocol == IPPROTO_ICMP) {{
-    p->icmp_type = l4[0];
-  }} else {{
-    return 0;
   }}
   p->saddr = ip->saddr;
   p->daddr = ip->daddr;
   p->proto = ip->protocol;
+  p->l4 = off;
   return ip->protocol;
 }}
 
@@ -3962,18 +4159,22 @@ static __always_inline __u8 fwl_masq_parse(struct __sk_buff *ctx,
 #define FWL_MASQ_TTL     (FWL_MASQ_IP_OFF + 8)
 #define FWL_MASQ_SADDR   (FWL_MASQ_IP_OFF + 12)
 #define FWL_MASQ_DADDR   (FWL_MASQ_IP_OFF + 16)
-#define FWL_MASQ_SPORT   (FWL_MASQ_IP_OFF + 20)
-#define FWL_MASQ_DPORT   (FWL_MASQ_IP_OFF + 22)
+// The ports, within the transport header.
+#define FWL_MASQ_SPORT   0
+#define FWL_MASQ_DPORT   2
 
 // Rewrite one address and, for TCP and UDP, its port, fixing the IPv4
 // header checksum and the L4 checksum (pseudo-header for the address,
-// plain for the port; ICMP's covers neither). A UDP checksum of 0 means
-// "none" and stays 0. Invalidates every packet pointer. 0, or -1.
+// plain for the port; ICMP's covers neither). The transport header is
+// at `l4`; 0 is a later fragment, which has none, so only its address
+// and header checksum change. A UDP checksum of 0 means "none" and
+// stays 0. Invalidates every packet pointer. 0, or -1.
 static __always_inline int fwl_masq_rewrite(
-    struct __sk_buff *ctx, __u8 proto, __u32 addr_off, __be32 from_a,
-    __be32 to_a, __u32 port_off, __be16 from_p, __be16 to_p) {{
-  int ports = proto == IPPROTO_TCP || proto == IPPROTO_UDP;
-  __u32 csum_off = FWL_MASQ_IP_OFF + 20 + (proto == IPPROTO_TCP ? 16 : 6);
+    struct __sk_buff *ctx, __u8 proto, __u32 l4, __u32 addr_off,
+    __be32 from_a, __be32 to_a, __u32 port_off, __be16 from_p,
+    __be16 to_p) {{
+  int ports = l4 && (proto == IPPROTO_TCP || proto == IPPROTO_UDP);
+  __u32 csum_off = l4 + (proto == IPPROTO_TCP ? 16 : 6);
   __u64 mangled = proto == IPPROTO_UDP ? BPF_F_MARK_MANGLED_0 : 0;
   if (from_a != to_a) {{
     if (ports && bpf_l4_csum_replace(ctx, csum_off, from_a, to_a,
@@ -3990,7 +4191,7 @@ static __always_inline int fwl_masq_rewrite(
     if (bpf_l4_csum_replace(ctx, csum_off, from_p, to_p,
                             mangled | sizeof(to_p)))
       return -1;
-    if (bpf_skb_store_bytes(ctx, port_off, &to_p, sizeof(to_p), 0))
+    if (bpf_skb_store_bytes(ctx, l4 + port_off, &to_p, sizeof(to_p), 0))
       return -1;
   }}
   return 0;
@@ -4094,8 +4295,8 @@ static __always_inline int fwl_masq_snat(struct __sk_buff *ctx,
     bpf_map_update_elem(&conntrack, &ck, &nv, BPF_NOEXIST);
   }}
   __be16 new_sport = has_ports ? bpf_htons(got) : p->sport;
-  return fwl_masq_rewrite(ctx, p->proto, FWL_MASQ_SADDR, p->saddr, me,
-                          FWL_MASQ_SPORT, p->sport, new_sport);
+  return fwl_masq_rewrite(ctx, p->proto, p->l4, FWL_MASQ_SADDR, p->saddr,
+                          me, FWL_MASQ_SPORT, p->sport, new_sport);
 }}
 
 // This zone's own address, or 0.
@@ -4230,8 +4431,8 @@ static __always_inline int fwl_masq_err(struct __sk_buff *ctx,
   v->last_seen_ns = bpf_ktime_get_ns();
   fwl_nat_stat(FWL_NAT_STAT_DENAT);
   fwl_nat_stat(FWL_NAT_STAT_ICMPERR);
-  if (fwl_masq_rewrite(ctx, IPPROTO_ICMP, FWL_MASQ_DADDR, p->daddr, pod,
-                       0, 0, 0))
+  if (fwl_masq_rewrite(ctx, IPPROTO_ICMP, p->l4, FWL_MASQ_DADDR, p->daddr,
+                       pod, 0, 0, 0))
     return XDP_DROP;
   if (bpf_l3_csum_replace(ctx, FWL_MASQ_IN_CSUM, in_src, pod, sizeof(pod)) ||
       bpf_skb_store_bytes(ctx, FWL_MASQ_IN_SADDR, &pod, sizeof(pod), 0))
@@ -4272,11 +4473,11 @@ static __always_inline int fwl_masq_in(struct __sk_buff *ctx) {{
   __be32 addr = v->new_addr;
   __be16 port = proto == IPPROTO_ICMP ? 0 : bpf_htons(v->new_port);
   if (v->nat_type == FWL_NAT_DNAT) {{
-    if (fwl_masq_rewrite(ctx, proto, FWL_MASQ_DADDR, p.daddr, addr,
+    if (fwl_masq_rewrite(ctx, proto, p.l4, FWL_MASQ_DADDR, p.daddr, addr,
                          FWL_MASQ_DPORT, p.dport, port))
       return XDP_DROP;
 {reply_forward}  }} else if (v->nat_type == FWL_NAT_SNAT) {{
-    if (fwl_masq_rewrite(ctx, proto, FWL_MASQ_SADDR, p.saddr, addr,
+    if (fwl_masq_rewrite(ctx, proto, p.l4, FWL_MASQ_SADDR, p.saddr, addr,
                          FWL_MASQ_SPORT, p.sport, port))
       return XDP_DROP;
   }}
@@ -4487,11 +4688,15 @@ struct fwl_masq6_pkt {{
   __be16 dport;
   __u8 proto;
   __u8 icmp_type;
+  // The offset of the transport header; 0 for a later fragment.
+  __u16 l4;
 }};
 
-// Untagged IPv6 whose next header is TCP or UDP (with their ports) or
-// ICMPv6 (with its type): so no extension header and no fragment.
-// Returns the next header, or 0.
+// Untagged IPv6 whose upper-layer protocol is TCP or UDP (with their
+// ports) or ICMPv6 (with its type), with no extension header or with a
+// fragment header alone (`fwl_frag6`; a later fragment has its first
+// fragment's). An ICMPv6 error that is a fragment is not read. Returns
+// the upper-layer protocol, or 0.
 static __always_inline __u8 fwl_masq6_parse(struct __sk_buff *ctx,
                                             struct fwl_masq6_pkt *p) {{
   void *data = (void *)(long)ctx->data;
@@ -4501,21 +4706,25 @@ static __always_inline __u8 fwl_masq6_parse(struct __sk_buff *ctx,
   if (eth->h_proto != bpf_htons(ETH_P_IPV6)) return 0;
   struct ipv6hdr *ip6 = (void *)(eth + 1);
   if ((void *)(ip6 + 1) > data_end) return 0;
-  __u8 *l4 = (void *)(ip6 + 1);
-  if ((void *)(l4 + 4) > data_end) return 0;
-  __u8 nh = ip6->nexthdr;
+  __u8 nh = 0;
+  struct fwl_frag_l4 h = {{}};
+  int off = fwl_frag6(ip6, data_end, &nh, &h);
+  if (off < 0) return 0;
   if (nh == IPPROTO_TCP || nh == IPPROTO_UDP) {{
-    __be16 *ports = (void *)l4;
+    __be16 ports[2];
+    __builtin_memcpy(ports, h.b, 4);
     p->sport = ports[0];
     p->dport = ports[1];
   }} else if (nh == IPPROTO_ICMPV6) {{
-    p->icmp_type = l4[0];
+    p->icmp_type = h.b[0];
+    if (h.b[0] < 128 && off != FWL_FRAG_V6_L4) return 0;
   }} else {{
     return 0;
   }}
   __builtin_memcpy(p->saddr, &ip6->saddr, 16);
   __builtin_memcpy(p->daddr, &ip6->daddr, 16);
   p->proto = nh;
+  p->l4 = off;
   return nh;
 }}
 
@@ -4523,8 +4732,9 @@ static __always_inline __u8 fwl_masq6_parse(struct __sk_buff *ctx,
 #define FWL_MASQ6_HOP     (FWL_MASQ6_IP_OFF + 7)
 #define FWL_MASQ6_SADDR   (FWL_MASQ6_IP_OFF + 8)
 #define FWL_MASQ6_DADDR   (FWL_MASQ6_IP_OFF + 24)
-#define FWL_MASQ6_SPORT   (FWL_MASQ6_IP_OFF + 40)
-#define FWL_MASQ6_DPORT   (FWL_MASQ6_IP_OFF + 42)
+// The ports, within the transport header.
+#define FWL_MASQ6_SPORT   0
+#define FWL_MASQ6_DPORT   2
 #define FWL_MASQ6_ICSUM   (FWL_MASQ6_IP_OFF + 42)
 // An ICMPv6 error's embedded datagram: its IPv6 header after the 8
 // bytes of the error's own, then its first transport bytes.
@@ -4536,17 +4746,17 @@ static __always_inline __u8 fwl_masq6_parse(struct __sk_buff *ctx,
 
 // Rewrite one IPv6 address and, for TCP and UDP, its port, fixing the
 // L4 checksum -- the address through the pseudo-header, by its
-// difference, for ICMPv6 as for TCP and UDP; the port plainly. A UDP
-// checksum the helpers mark mangled stays valid. Invalidates every
-// packet pointer. 0, or -1.
+// difference, for ICMPv6 as for TCP and UDP; the port plainly. The
+// transport header is at `l4`; 0 is a later fragment, which has none,
+// so only its address changes. A UDP checksum the helpers mark mangled
+// stays valid. Invalidates every packet pointer. 0, or -1.
 static __always_inline int fwl_masq6_rewrite(
-    struct __sk_buff *ctx, __u8 proto, __u32 addr_off,
+    struct __sk_buff *ctx, __u8 proto, __u32 l4, __u32 addr_off,
     const __be32 *from_a, const __be32 *to_a, __u32 port_off,
     __be16 from_p, __be16 to_p) {{
-  int ports = proto == IPPROTO_TCP || proto == IPPROTO_UDP;
-  __u32 csum_off = FWL_MASQ6_IP_OFF + 40 +
-                   (proto == IPPROTO_TCP ? 16 :
-                    proto == IPPROTO_UDP ? 6 : 2);
+  int ports = l4 && (proto == IPPROTO_TCP || proto == IPPROTO_UDP);
+  __u32 csum_off = l4 + (proto == IPPROTO_TCP ? 16 :
+                         proto == IPPROTO_UDP ? 6 : 2);
   __u64 mangled = proto == IPPROTO_UDP ? BPF_F_MARK_MANGLED_0 : 0;
   if (!fwl_masq6_eq(from_a, to_a)) {{
     __be32 from[4], to[4];
@@ -4554,8 +4764,8 @@ static __always_inline int fwl_masq6_rewrite(
     fwl_masq6_cpy(to, to_a);
     __s64 diff = bpf_csum_diff(from, 16, to, 16, 0);
     if (diff < 0) return -1;
-    if (bpf_l4_csum_replace(ctx, csum_off, 0, (__u32)diff,
-                            mangled | BPF_F_PSEUDO_HDR))
+    if (l4 && bpf_l4_csum_replace(ctx, csum_off, 0, (__u32)diff,
+                                  mangled | BPF_F_PSEUDO_HDR))
       return -1;
     if (bpf_skb_store_bytes(ctx, addr_off, to, 16, 0)) return -1;
   }}
@@ -4563,7 +4773,7 @@ static __always_inline int fwl_masq6_rewrite(
     if (bpf_l4_csum_replace(ctx, csum_off, from_p, to_p,
                             mangled | sizeof(to_p)))
       return -1;
-    if (bpf_skb_store_bytes(ctx, port_off, &to_p, sizeof(to_p), 0))
+    if (bpf_skb_store_bytes(ctx, l4 + port_off, &to_p, sizeof(to_p), 0))
       return -1;
   }}
   return 0;
@@ -4673,8 +4883,9 @@ static __always_inline int fwl_masq6_snat(struct __sk_buff *ctx,
     bpf_map_update_elem(&conntrack6, &ck, &nv, BPF_NOEXIST);
   }}
   __be16 new_sport = has_ports ? bpf_htons(got) : p->sport;
-  return fwl_masq6_rewrite(ctx, p->proto, FWL_MASQ6_SADDR, p->saddr, me,
-                           FWL_MASQ6_SPORT, p->sport, new_sport);
+  return fwl_masq6_rewrite(ctx, p->proto, p->l4, FWL_MASQ6_SADDR,
+                           p->saddr, me, FWL_MASQ6_SPORT, p->sport,
+                           new_sport);
 }}
 
 // This zone's own IPv6 address into `out`: 1, or 0 for none.
@@ -4782,8 +4993,8 @@ static __always_inline int fwl_masq6_err(struct __sk_buff *ctx,
   fwl_nat_stat(FWL_NAT_STAT_DENAT);
   fwl_nat_stat(FWL_NAT_STAT_ICMPERR);
   // The outer destination: through the pseudo-header.
-  if (fwl_masq6_rewrite(ctx, IPPROTO_ICMPV6, FWL_MASQ6_DADDR, p->daddr,
-                        pod, 0, 0, 0))
+  if (fwl_masq6_rewrite(ctx, IPPROTO_ICMPV6, p->l4, FWL_MASQ6_DADDR,
+                        p->daddr, pod, 0, 0, 0))
     return XDP_DROP;
   // The embedded source and port: plain bytes of the ICMPv6 message.
   __s64 diff = bpf_csum_diff(in_src, 16, pod, 16, 0);
@@ -4827,7 +5038,7 @@ static __always_inline int fwl_masq6_in(struct __sk_buff *ctx) {{
   __be32 addr[4];
   fwl_masq6_cpy(addr, v->new_addr);
   __be16 port = proto == IPPROTO_ICMPV6 ? 0 : bpf_htons(v->new_port);
-  if (fwl_masq6_rewrite(ctx, proto, FWL_MASQ6_DADDR, p.daddr, addr,
+  if (fwl_masq6_rewrite(ctx, proto, p.l4, FWL_MASQ6_DADDR, p.daddr, addr,
                         FWL_MASQ6_DPORT, p.dport, port))
     return XDP_DROP;
 {reply_forward}  return FWL_CONTINUE;
@@ -9563,6 +9774,11 @@ def _emit_zone_source(
   if tun_zone is not None and zp.hook.kind == ast.HOOK_TC_INGRESS:
     tc_pull += _TUN_IN_CALL
   svc6 = svc_zone is not None and svc_zone.services6 is not None
+  # IP fragments: every parse of either translation reads through them.
+  frag_decl = ""
+  if svc_zone is not None or masq_zone is not None:
+    frag_decl = _maybe_pin(_FRAG_DECL, pinned_shared)
+    route_helpers += _FRAG_HELPERS
   if svc_zone is not None:
     svc_decl, svc_helpers = _emit_services(
       svc_zone, tables or {}, zp.hook.kind, pinned_shared)
@@ -9615,8 +9831,8 @@ def _emit_zone_source(
   maps_block = (
     f"{log_decl}{log_sample_decl}{counter_decl}{rl_maps}{geoip_block}"
     f"{table_block}{conntrack_decl}{nat_decl}{devmaps}{rl_t2_block}"
-    f"{endpoint_decl}{ep_addr_decl}{ep_decl}{guard_decl}{svc_decl}"
-    f"{tun_decl}{drop_decl}"
+    f"{endpoint_decl}{ep_addr_decl}{ep_decl}{guard_decl}{frag_decl}"
+    f"{svc_decl}{tun_decl}{drop_decl}"
   )
 
   if plan.split:

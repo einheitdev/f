@@ -536,13 +536,13 @@ class TestTheCorpusIsNotVacuous:
     # cover the pseudo-header. Only the checksum recomputation sees it.
     ("pass_pod6_to_the_outside_leaves_from_the_node",
      "_MASQ6_HELPERS_TEMPLATE",
-     "    if (bpf_l4_csum_replace(ctx, csum_off, 0, (__u32)diff,\n"
-     "                            mangled | BPF_F_PSEUDO_HDR))\n"
+     "    if (l4 && bpf_l4_csum_replace(ctx, csum_off, 0, (__u32)diff,\n"
+     "                                  mangled | BPF_F_PSEUDO_HDR))\n"
      "      return -1;\n", ""),
     # ICMPv6's left alone as ICMPv4's would be, which covers no address.
     ("pass_ping6_from_a_pod_is_masqueraded_by_address",
      "_MASQ6_HELPERS_TEMPLATE",
-     "    if (bpf_l4_csum_replace(ctx, csum_off, 0, (__u32)diff,\n",
+     "    if (l4 && bpf_l4_csum_replace(ctx, csum_off, 0, (__u32)diff,\n",
      "    if (ports && bpf_l4_csum_replace(ctx, csum_off, 0, (__u32)diff,\n"),
     # An echo reply's mapping not read: the reply stays the node's.
     ("pass_an_echo_reply6_reaches_the_pod", "_MASQ6_IN_TEMPLATE",

@@ -1,0 +1,58 @@
+name: "an IPv6 UDP datagram's fragments to a ClusterIP all go where its first went"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table services6 {
+    kind = service6
+    max = 64
+    backends = svc_backends6
+    source = "/var/lib/f/tables/services6.txt"
+    writable = true
+  }
+  table svc_backends6 {
+    kind = backend6
+    max = 256
+    source = "/var/lib/f/tables/svc_backends6.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services services6 = services6 }
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:10:244::10"]
+table_data:
+  services6: ["[fd00:10:96::a]:53/udp=3", "[fd00:10:96::b]:8080/udp=4"]
+  svc_backends6: ["3/[fd00:10:244::53]:5353", "4/[fc00:f853:ccd:e793::3]:8080"]
+sequence:
+  - name: "the first fragment is translated, ports and all"
+    builder: udp6(src_ip="fd00:10:244::10", dst_ip="fd00:10:96::a", src_port=53000, dst_port=53, frag_id=70000)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip6: "fd00:10:244::10"
+        dst_ip6: "fd00:10:244::53"
+        src_port: 53000
+        dst_port: 5353
+      service_stats: {translated: 1, selected: 1}
+  - name: "the later fragment goes to the same backend"
+    builder: udp6(src_ip="fd00:10:244::10", dst_ip="fd00:10:96::a", frag_id=70000, frag_offset=24)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip6: "fd00:10:244::10"
+        dst_ip6: "fd00:10:244::53"
+      service_stats: {translated: 1}

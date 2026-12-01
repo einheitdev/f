@@ -1,0 +1,61 @@
+name: "an IPv6 later fragment that arrives before its first is left alone"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table services6 {
+    kind = service6
+    max = 64
+    backends = svc_backends6
+    source = "/var/lib/f/tables/services6.txt"
+    writable = true
+  }
+  table svc_backends6 {
+    kind = backend6
+    max = 256
+    source = "/var/lib/f/tables/svc_backends6.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services services6 = services6 }
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:10:244::10"]
+table_data:
+  services6: ["[fd00:10:96::a]:53/udp=3", "[fd00:10:96::b]:8080/udp=4"]
+  svc_backends6: ["3/[fd00:10:244::53]:5353", "4/[fc00:f853:ccd:e793::3]:8080"]
+sequence:
+  - name: "a later fragment, its first not seen: not translated"
+    builder: udp6(src_ip="fd00:10:244::10", dst_ip="fd00:10:96::a", frag_id=5, frag_offset=24)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip6: "fd00:10:96::a"
+      service_stats: {}
+  - name: "the first fragment is translated"
+    builder: udp6(src_ip="fd00:10:244::10", dst_ip="fd00:10:96::a", src_port=53000, dst_port=53, frag_id=5)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip6: "fd00:10:244::53"
+      service_stats: {translated: 1, selected: 1}
+  - name: "another datagram's later fragment is not"
+    builder: udp6(src_ip="fd00:10:244::10", dst_ip="fd00:10:96::a", frag_id=6, frag_offset=24)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip6: "fd00:10:96::a"
+      service_stats: {}

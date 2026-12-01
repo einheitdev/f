@@ -308,15 +308,37 @@ _ICMP_ERR_BUILDER_FIELDS = frozenset({
   "inner_proto", "inner_src_ip", "inner_dst_ip",
   "inner_src_port", "inner_dst_port", "inner_len",
 })
+# IP fragments: one fragment of a datagram, which the builders make the
+# transport header and zeros, FRAG_DATAGRAM_LEN bytes in all. `frag_id`
+# (the identification) makes the frame a fragment; `frag_offset` is in
+# bytes, a multiple of 8 (0, the default, is the first fragment, which
+# carries the header and FRAG_FIRST_LEN bytes of the datagram; any other
+# carries FRAG_LATER_LEN bytes of zeros); `more_fragments` is the M flag,
+# set by default on a first fragment and clear on a later one. The
+# transport checksum is the whole datagram's, which is why the rest of
+# it is zeros: the BPF oracle can then check a translated first
+# fragment's on its own. IPv6 puts a fragment header after the fixed
+# header.
+_FRAG_BUILDER_FIELDS = frozenset({
+  "frag_id", "frag_offset", "more_fragments",
+})
+FRAG_DATAGRAM_LEN = 40
+FRAG_FIRST_LEN = 24
+FRAG_LATER_LEN = FRAG_DATAGRAM_LEN - FRAG_FIRST_LEN
+# What an IPv6 fragment's decoded `proto` is: the parse prelude reads the
+# fixed header's next header, 44, which is no protocol a rule can name.
+FRAG6_PROTO = "ipv6-frag"
 _BUILDER_FIELD_TABLE: dict[str, frozenset[str]] = {
   "eth": _ETH_BUILDER_FIELDS | _VLAN_BUILDER_FIELDS,
   "tcp": (_TCP_BUILDER_FIELDS | _VLAN_BUILDER_FIELDS
-          | _IPV4_EDGE_FIELDS),
+          | _IPV4_EDGE_FIELDS | _FRAG_BUILDER_FIELDS),
   "udp": (frozenset({"src_ip", "dst_ip", "src_port", "dst_port",
                      "udp_csum_zero"})
-          | _VLAN_BUILDER_FIELDS | _IPV4_EDGE_FIELDS),
+          | _VLAN_BUILDER_FIELDS | _IPV4_EDGE_FIELDS
+          | _FRAG_BUILDER_FIELDS),
   "icmp": (frozenset({"src_ip", "dst_ip", "type", "code"})
-           | _VLAN_BUILDER_FIELDS | _IPV4_EDGE_FIELDS),
+           | _VLAN_BUILDER_FIELDS | _IPV4_EDGE_FIELDS
+           | _FRAG_BUILDER_FIELDS),
   "icmperr": (_ICMP_ERR_BUILDER_FIELDS | _VLAN_BUILDER_FIELDS
               | _IPV4_EDGE_FIELDS),
   # v0.2 IPv6 builders. Per PKT_V02_SPEC.md, the field names src_ip
@@ -325,11 +347,14 @@ _BUILDER_FIELD_TABLE: dict[str, frozenset[str]] = {
   # the loader. src_ip6 and dst_ip6 are NOT separate fields on the v6
   # builders.
   # `hop_limit` (IV-A3) is the header byte a delivery decrements.
-  "tcp6": _TCP_BUILDER_FIELDS | _VLAN_BUILDER_FIELDS | {"hop_limit"},
-  "udp6": frozenset({"src_ip", "dst_ip", "src_port",
-                     "dst_port", "hop_limit"}) | _VLAN_BUILDER_FIELDS,
-  "icmp6": frozenset({"src_ip", "dst_ip", "type",
-                      "code", "hop_limit"}) | _VLAN_BUILDER_FIELDS,
+  "tcp6": (_TCP_BUILDER_FIELDS | _VLAN_BUILDER_FIELDS | {"hop_limit"}
+           | _FRAG_BUILDER_FIELDS),
+  "udp6": (frozenset({"src_ip", "dst_ip", "src_port",
+                      "dst_port", "hop_limit"}) | _VLAN_BUILDER_FIELDS
+           | _FRAG_BUILDER_FIELDS),
+  "icmp6": (frozenset({"src_ip", "dst_ip", "type",
+                       "code", "hop_limit"}) | _VLAN_BUILDER_FIELDS
+            | _FRAG_BUILDER_FIELDS),
   # An ICMPv6 error (RFC 4443) carrying the datagram that provoked it:
   # the IPv6 counterpart of `icmperr`, for conntrack's RELATED.
   "icmp6err": (frozenset({
@@ -423,6 +448,7 @@ _IPPROTO_TCP = 6
 _IPPROTO_UDP = 17
 _IPPROTO_ICMP = 1
 _IPPROTO_ICMPV6 = 58
+_IPPROTO_FRAGMENT = 44
 _DEFAULT_V6_SRC = "2001:db8::1"
 _DEFAULT_V6_DST = "2001:db8::2"
 
@@ -764,6 +790,7 @@ def _build_v6_packet(fields: dict[str, Any]) -> Packet:
   the v6-surface-activation rule the interpreter applies separately.
   """
   proto = fields["proto"]
+  frag = _frag_fields(fields, 0xFFFFFFFF)
   src = fields.get("src_ip", _DEFAULT_V6_SRC)
   dst = fields.get("dst_ip", _DEFAULT_V6_DST)
 
@@ -795,7 +822,7 @@ def _build_v6_packet(fields: dict[str, Any]) -> Packet:
     proto_str = "udp"
     src_port = fields.get("src_port", 12345)
     dst_port = fields.get("dst_port", 53)
-    udp_len = 8
+    udp_len = FRAG_DATAGRAM_LEN if frag else 8
     l4 = struct.pack(">HHHH", src_port, dst_port, udp_len, 0)
     decoded = {
       "ether_type": _ETH_P_IPV6,
@@ -828,7 +855,10 @@ def _build_v6_packet(fields: dict[str, Any]) -> Packet:
       "icmp6_code": icmp6_code,
     }
 
-  payload_len = len(l4)
+  if frag is not None:
+    # The whole datagram, so its checksum is the datagram's.
+    l4 = l4 + bytes(FRAG_DATAGRAM_LEN - len(l4))
+  payload_len = len(l4) if frag is None else 8 + _frag_wire_len(frag)
   hop_limit = int(fields.get("hop_limit", 64))
   if not 0 <= hop_limit <= 255:
     raise ValueError(f"hop_limit must be 0..255: {hop_limit}")
@@ -839,7 +869,8 @@ def _build_v6_packet(fields: dict[str, Any]) -> Packet:
   # IPv6 fixed header: 4 bytes version+TC+flow, 2 bytes payload length,
   # 1 byte next header, 1 byte hop limit, 16 bytes src, 16 bytes dst.
   ipv6_header = (
-    struct.pack(">IHBB", 0x60000000, payload_len, next_header,
+    struct.pack(">IHBB", 0x60000000, payload_len,
+                next_header if frag is None else _IPPROTO_FRAGMENT,
                 hop_limit)
     + _ipv6_to_bytes(src, "src_ip")
     + _ipv6_to_bytes(dst, "dst_ip")
@@ -856,6 +887,12 @@ def _build_v6_packet(fields: dict[str, Any]) -> Packet:
     # BPF oracle.
     l4 = _l4_checksum6(ipv6_header[8:24], ipv6_header[24:40],
                        next_header, l4)
+  if frag is not None:
+    fid, off, more = frag
+    l4 = (struct.pack(">BBHI", next_header, 0, off | int(more), fid)
+          + _frag_wire(l4, frag))
+    if not is_qinq:
+      decoded = _frag_decoded(decoded, frag, proto_str, True)
   raw = eth + ipv6_header + l4
   return Packet(raw=raw, fields=decoded)
 
@@ -1003,6 +1040,7 @@ def build_packet(fields: dict[str, Any]) -> Packet:
     return _build_v6_packet(fields)
   src_ip = fields.get("src_ip", "1.1.1.1")
   dst_ip = fields.get("dst_ip", "2.2.2.2")
+  frag = _frag_fields(fields, 0xFFFF)
 
   if proto == "tcp":
     proto_num = _IPPROTO_TCP
@@ -1037,7 +1075,7 @@ def build_packet(fields: dict[str, Any]) -> Packet:
     proto_num = _IPPROTO_UDP
     src_port = fields.get("src_port", 12345)
     dst_port = fields.get("dst_port", 53)
-    udp_len = 8
+    udp_len = FRAG_DATAGRAM_LEN if frag else 8
     l4 = struct.pack(
       ">HHHH", src_port, dst_port, udp_len, 0
     )
@@ -1078,6 +1116,9 @@ def build_packet(fields: dict[str, Any]) -> Packet:
     l4, decoded = _build_icmp_error_body(fields, src_ip, dst_ip)
   else:
     raise ValueError(f"unknown proto: {proto!r}")
+  if frag is not None:
+    # The whole datagram, so its checksum is the datagram's.
+    l4 = l4 + bytes(FRAG_DATAGRAM_LEN - len(l4))
 
   ihl = _validated_ihl(fields.get("ihl"))
   # ihl > 5 means IP options: (ihl-5)*4 bytes between the fixed header
@@ -1087,7 +1128,12 @@ def build_packet(fields: dict[str, Any]) -> Packet:
   # sizeof(struct iphdr)` guard exists to reject.
   opt_len = max(0, (ihl - 5) * 4)
   options = b"\x01" * opt_len
-  total_len = 20 + opt_len + len(l4)
+  wire_len = len(l4) if frag is None else _frag_wire_len(frag)
+  total_len = 20 + opt_len + wire_len
+  frag_id, frag_word = 0, 0
+  if frag is not None:
+    frag_id = frag[0]
+    frag_word = (0x2000 if frag[2] else 0) | (frag[1] >> 3)
   # 64 is what Linux sends and what every corpus packet meant before
   # `ttl:` existed, so an unset field keeps every existing .pkt byte
   # for byte identical.
@@ -1099,8 +1145,8 @@ def build_packet(fields: dict[str, Any]) -> Packet:
     0x40 | (ihl & 0x0F),          # version=4, IHL as requested
     0,                            # DSCP/ECN
     total_len,
-    0,                            # id
-    0,                            # flags + frag offset
+    frag_id,                      # id
+    frag_word,                    # flags + frag offset
     ttl,                          # TTL
     proto_num,
     0,                            # checksum placeholder
@@ -1142,8 +1188,78 @@ def build_packet(fields: dict[str, Any]) -> Packet:
   # outer VLAN fields (mirrors the emitter leaving v4_ok/l4_ok at 0).
   decoded = vlan_decoded if is_qinq else {**decoded, **vlan_decoded}
   decoded = _apply_ihl_to_decoded(decoded, ihl, is_qinq)
+  if frag is not None:
+    l4 = _frag_wire(l4, frag)
+    if not is_qinq:
+      decoded = _frag_decoded(decoded, frag, decoded.get("proto"), False)
   raw = eth + ip_header + options + l4
   return Packet(raw=raw, fields=decoded)
+
+
+def _frag_fields(fields: dict[str, Any],
+                 id_max: int) -> tuple[int, int, bool] | None:
+  """(identification, offset in bytes, M flag) of a fragment builder, or
+  None for a frame that is no fragment."""
+  if "frag_id" not in fields:
+    if "frag_offset" in fields or "more_fragments" in fields:
+      raise ValueError("frag_offset and more_fragments need a frag_id")
+    return None
+  fid = fields["frag_id"]
+  if isinstance(fid, bool) or not isinstance(fid, int) or not (
+      0 <= fid <= id_max):
+    raise ValueError(f"frag_id must be an integer 0..{id_max}: {fid!r}")
+  off = fields.get("frag_offset", 0)
+  if (isinstance(off, bool) or not isinstance(off, int)
+      or not 0 <= off <= 0xFFF8 or off % 8):
+    raise ValueError(
+      f"frag_offset must be a multiple of 8 in 0..65528: {off!r}")
+  more = fields.get("more_fragments", off == 0)
+  if not isinstance(more, bool):
+    raise ValueError(f"more_fragments must be true or false: {more!r}")
+  return fid, off, more
+
+
+def _frag_wire_len(frag: tuple[int, int, bool]) -> int:
+  """How many bytes of the datagram fragment `frag` carries."""
+  return FRAG_FIRST_LEN if frag[1] == 0 else FRAG_LATER_LEN
+
+
+def _frag_wire(l4: bytes, frag: tuple[int, int, bool]) -> bytes:
+  """The bytes fragment `frag` carries of the datagram `l4`: its first
+  FRAG_FIRST_LEN, or zeros, which is what the rest of it is."""
+  if frag[1] == 0:
+    return l4[:FRAG_FIRST_LEN]
+  return bytes(FRAG_LATER_LEN)
+
+
+def _frag_decoded(decoded: dict[str, Any], frag: tuple[int, int, bool],
+                  proto: Any, v6: bool) -> dict[str, Any]:
+  """A fragment's decoded fields.
+
+  What the rules read, as the parse prelude reads it: a later fragment
+  has no transport header, so no port, TCP flag or ICMP field; an IPv6
+  fragment's protocol is its fixed header's next header (FRAG6_PROTO),
+  behind which the prelude reads nothing. Underscored, for what the
+  translations read: `_frag_id`, `_frag_offset`, `_frag_more`, the
+  upper-layer protocol `_frag_proto` and, for a first fragment,
+  `_frag_l4` -- (source port, destination port, ICMP type), None where
+  the protocol has none.
+  """
+  out = {k: v for k, v in decoded.items() if k not in _FRAG_BUILDER_FIELDS}
+  fid, off, more = frag
+  out["_frag_id"] = fid
+  out["_frag_offset"] = off
+  out["_frag_more"] = more
+  out["_frag_proto"] = proto
+  if off == 0:
+    out["_frag_l4"] = (decoded.get("src_port"), decoded.get("dst_port"),
+                       decoded.get("icmp6_type" if v6 else "icmp_type"))
+  if off or v6:
+    for key in _L4_GATED_KEYS + _ICMP_GATED_KEYS:
+      out.pop(key, None)
+  if v6:
+    out["proto"] = FRAG6_PROTO
+  return out
 
 
 # Builder-only keys: they shape the frame but are not FWL packet
