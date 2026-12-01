@@ -350,6 +350,8 @@ IV-A3's `redirect to pods` -- delivering pod -> pod in the datapath, past the no
 
 ## Operating
 
+**Metrics.** Every node's agent serves Prometheus metrics at `:9890/metrics` -- `fd`'s datapath counters (Services, NAT, conntrack, the source check, reloads) and its own (passes, compiles, table writes, the cluster it sees) -- and the pods carry the `prometheus.io` scrape annotations. [observability.md](observability.md) lists every metric and how to scrape them.
+
 ```
 $ kubectl -n kube-system logs ds/f -c agent           # compiles, table writes, relabels
 $ kubectl -n kube-system logs ds/f -c fd | grep audit # every table write and endpoint change

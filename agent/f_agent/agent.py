@@ -39,6 +39,7 @@ from f_agent import fdctl
 from f_agent import healthcheck
 from f_agent import identity as ids
 from f_agent import kube
+from f_agent import metrics
 from f_agent import model
 from f_agent import node
 from f_agent import reconcile
@@ -110,6 +111,9 @@ class Agent:
     self.fd = fd
     self.store = store
     self.rec = reconciler
+    # What the metrics endpoint reports: the reconciler's own record,
+    # with this loop's passes added to it.
+    self.stats = getattr(reconciler, "stats", None) or metrics.AgentStats()
     self.allocator = allocator
     self.numbers = numbers if numbers is not None else svcs.Numbers()
     self.stop = threading.Event()
@@ -169,6 +173,10 @@ class Agent:
         LOG.warning("identities: collection: %s", exc)
     self.allocator.save()
     self.numbers.save()
+    try:
+      metrics.observe_plan(self.stats, cluster, plan, records)
+    except Exception as exc:  # noqa: BLE001 - metrics never fail a pass
+      LOG.debug("metrics: %s", exc)
     stats = self.rec.sync(plan, records, node.link_exists)
     # What a cloud load balancer asks this node, now that fd holds this
     # pass's Services. Served with the LoadBalancer addresses they are
@@ -350,14 +358,17 @@ class Agent:
       self.store.changed.clear()
       try:
         self.once(self.store.snapshot())
+        self.stats.sync_ok()
         last_sig = sig
         next_resync = now + self.args.resync
       except fdctl.FdUnreachable as exc:
+        self.stats.inc("syncs", result="failed")
         LOG.warning("fd is not answering (%s); retrying", exc)
         # A load balancer asking now is told this node is not healthy.
         self.health.update(self.health.checks(), healthy=False)
         self.stop.wait(1.0)
       except Exception:  # noqa: BLE001 - one bad pass must not end the loop
+        self.stats.inc("syncs", result="failed")
         LOG.exception("sync failed; retrying")
         self.stop.wait(2.0)
 
@@ -455,6 +466,14 @@ def build_parser():
                       "names its own, and tried when the ClusterIP does "
                       "not answer. Without, the agent's only address")
   p.add_argument("--api-port", default=env("F_API_PORT"))
+  p.add_argument("--metrics-port", type=int,
+                 default=int(env("F_METRICS_PORT", "") or
+                             metrics.DEFAULT_PORT),
+                 help="serve Prometheus metrics on this port of the node "
+                 "(0: off; docs/observability.md)")
+  p.add_argument("--metrics-address", default=env("F_METRICS_ADDRESS", ""),
+                 help="the address to serve metrics on (default: every "
+                 "address of the node)")
   p.add_argument("--tick", type=float, default=0.2)
   p.add_argument("--debounce", type=float, default=0.05)
   p.add_argument("--resync", type=float, default=5.0,
@@ -505,6 +524,23 @@ def _sa_namespace():
       return fh.read().strip()
   except OSError:
     return "kube-system"
+
+def start_metrics(args, fd, stats, make=metrics.Exporter):
+  """The metrics endpoint on `--metrics-port`, or None when it is 0 or
+  the port cannot be had (logged: the agent's work does not depend on
+  it)."""
+  if not args.metrics_port:
+    LOG.info("metrics: off (--metrics-port 0)")
+    return None
+  exporter = make(fd, stats)
+  try:
+    exporter.start(args.metrics_port, args.metrics_address or None)
+  except OSError as exc:
+    LOG.error("metrics: cannot listen on port %d: %s; set metrics-port in "
+              "the f-cni-config ConfigMap to a free one", args.metrics_port,
+              exc)
+    return None
+  return exporter
 
 def main(argv=None):
   """Entry point."""
@@ -580,6 +616,9 @@ def main(argv=None):
   informers = [kube.Informer(client, path, kind, store.apply)
                for kind, path, _f, _a in RESOURCES]
   agent = Agent(args, fd, store, rec, allocator, numbers)
+  rec.stats.info = {"node": config.node_name, "routing": config.routing,
+                    "identities": args.identities}
+  exporter = start_metrics(args, fd, rec.stats)
 
   def stop(_sig, _frame):
     LOG.info("stopping")
@@ -603,6 +642,8 @@ def main(argv=None):
     agent.run()
   finally:
     agent.health.close()
+    if exporter is not None:
+      exporter.close()
   return 0
 
 if __name__ == "__main__":

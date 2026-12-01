@@ -37,8 +37,10 @@ import logging
 import os
 import subprocess
 import tempfile
+import time
 
 from f_agent import identity as ids
+from f_agent import metrics
 from f_agent import translate
 
 LOG = logging.getLogger("f-agent.reconcile")
@@ -169,8 +171,10 @@ class Reconciler:
   """The agent's model of `fd`, and the writes that move it to a Plan."""
 
   def __init__(self, fd, config, paths, fwl="/usr/bin/fwl", compiler=run_fwl,
-               now=None):
+               now=None, stats=None):
     self.fd = fd
+    # What the metrics endpoint reports of this reconciler's work.
+    self.stats = stats if stats is not None else metrics.AgentStats()
     self.config = config
     self.paths = paths
     self.fwl = fwl
@@ -314,7 +318,10 @@ class Reconciler:
       return
     reply = self.fd.table_batch(ops)
     if reply.get("error"):
+      self.stats.inc("table_batches", result="failed")
       raise RuntimeError(f"fd refused a table batch: {reply['error']}")
+    self.stats.inc("table_batches", result="ok")
+    self.stats.inc("table_entries", sum(len(o["entries"]) for o in ops))
     for op in ops:
       name = op["table"]
       self.have[name] = dict(self.have.get(name, {}))
@@ -380,9 +387,11 @@ class Reconciler:
              len(plan.warnings))
     for w in plan.warnings:
       LOG.warning("policy: %s", w)
+    t0 = time.monotonic()
     try:
       self.compiler(self.fwl, source, bundle)
     except CompileError as exc:
+      self.stats.inc("compiles", result="compile_failed")
       LOG.error("policy: fwl refused %s; the running policy stays: %s",
                 version, exc)
       self.failed_hash = plan.text_hash
@@ -391,6 +400,7 @@ class Reconciler:
       return False
     reply = self.fd.load_bundle(version)
     if reply.get("error"):
+      self.stats.inc("compiles", result="load_failed")
       LOG.error("policy: fd refused to load %s: %s", version,
                 reply["error"])
       self.failed_hash = plan.text_hash
@@ -398,6 +408,8 @@ class Reconciler:
         self.have.pop(n, None)
       return False
     self.compiles += 1
+    self.stats.inc("compiles", result="ok")
+    self.stats.set("last_compile_seconds", time.monotonic() - t0)
     self.loaded = {"version": version, "text_hash": plan.text_hash,
                    "tables": new}
     for n in old - new:
@@ -489,9 +501,11 @@ class Reconciler:
       for a in attaches:
         r = self.fd.endpoint_attach(**a)
         if r.get("error"):
+          self.stats.inc("endpoint_updates", result="failed")
           LOG.warning("endpoint %s: fd refused: %s", a["ifname"],
                       r["error"])
         else:
+          self.stats.inc("endpoint_updates", result="ok")
           stats["relabels"] += 1
           LOG.info("endpoint %s: identity %s%s", a["ifname"], a["ident"],
                    " (attached)" if "addrs" in a else "")
