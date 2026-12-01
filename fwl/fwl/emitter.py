@@ -3058,7 +3058,9 @@ struct {{
 """
 
 _SVC_AFF_HELPERS = """
+#ifndef FWL_SVC_AFF_NS
 #define FWL_SVC_AFF_NS 1000000000ull
+#endif
 
 // A packet of a flow that already has backend ip:port: its client is
 // still using it, so the client's affinity entry is refreshed if it
@@ -3115,6 +3117,12 @@ static __always_inline int fwl_svc_choose(const struct fwl_svc_flow *f,
 """
 
 _SVC6_AFF_HELPERS = """
+// Defined by the IPv4 helpers too, when the IPv4 frontend table also
+// names an affinity table.
+#ifndef FWL_SVC_AFF_NS
+#define FWL_SVC_AFF_NS 1000000000ull
+#endif
+
 // fwl_svc_aff_touch, for an IPv6 client.
 static __always_inline void fwl_svc6_aff_touch(const __be32 *client,
                                                __u32 number,
@@ -3168,9 +3176,6 @@ static __always_inline int fwl_svc6_choose(const struct fwl_svc6_flow *f,
   return 0;
 }}
 """
-
-# FWL_SVC_AFF_NS is defined once, by the IPv4 helpers, which an object
-# with IPv6 Services always has; the IPv6 helpers use it.
 
 _SVC_AFF_SOCK_TOUCH = """    if (affinity) {{
       struct fwl_svc_flow tf = {{}};

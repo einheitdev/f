@@ -24,7 +24,8 @@ from pathlib import Path
 
 import pytest
 
-from fwl import analyzer, ast, cli, emitter, interpreter, parser, pkt
+from fwl import analyzer, ast, bpf_runner, cli, emitter, interpreter
+from fwl import parser, pkt
 from fwl import runner as fwl_runner
 from fwl import service_lb, socklb, table_entries
 from fwl.errors import FwlException
@@ -226,6 +227,25 @@ class TestTheLanguage:
       assert text.count("} fwl_tbl_2 SEC") <= 1, name
       if "fwl_svc6_choose" in text:
         assert "} fwl_svc6_aff SEC" in text
+
+  def test_one_family_alone_compiles(self):
+    # Only the IPv6 frontend table, or only the IPv4 one, names the
+    # affinity table: each object still has every helper it calls.
+    v6_only = _WITH6.replace(
+      "  backends = svc_backends\n  affinity = svc_affinity\n",
+      "  backends = svc_backends\n")
+    v4_only = _WITH6.replace(
+      "  backends = svc_backends6\n  affinity = svc_affinity\n",
+      "  backends = svc_backends6\n")
+    for text, state in ((v6_only, "fwl_svc6_aff"), (v4_only, "fwl_svc_aff")):
+      program = _program(text)
+      files = emitter.emit_bundle(program)
+      files["fwl_sock.bpf.c"] = emitter.emit_socket_object(program)
+      for name, c in files.items():
+        if name.endswith(".c"):
+          bpf_runner.check_compiles(c)
+      assert set(emitter.persistent_map_names(program)) & {
+        "fwl_svc_aff", "fwl_svc6_aff"} == {state}
 
   def test_affinity_state_survives_a_reload(self):
     # FLOW: kept across a reload and an fd restart, as the flows are.
