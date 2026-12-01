@@ -259,8 +259,8 @@ class Agent:
                   "off (ipv6: \"0\"): pods get IPv4 addresses only")
     elif state == "dual":
       LOG.info("ipv6: dual-stack; pods get an IPv6 address too (podCIDR "
-               "%s), policed as IPv4 is. IPv6 Services and IPv6 traffic "
-               "out of the cluster are not translated",
+               "%s), policed, load-balanced and masqueraded as IPv4 "
+               "is (masquerade6 follows masquerade unless set)",
                me.pod_cidr6 if me is not None else "unknown")
 
   @property
