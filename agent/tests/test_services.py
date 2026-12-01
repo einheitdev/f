@@ -114,11 +114,22 @@ def _backends_of(fronts, backs, prefix):
   n = next(f for f in fronts if f.startswith(prefix)).split("=")[1]
   return {b for b in backs if b.startswith(f"{n}/")}, n
 
-def test_a_local_nodeport_goes_to_this_nodes_backends_only():
+def test_a_local_nodeport_goes_to_this_nodes_backends_but_for_the_node():
   c = _nodeport("Local")
+  tables, _ = svcs.plan_tables(c, svcs.Numbers(), "n1", nodeports=True)
+  fronts, backs = tables["services"], tables["svc_backends"]
+  key = next(f for f in fronts if f.startswith("172.18.0.2:30080"))
+  n = key.split("=")[1].split("+")[0]
+  assert key.endswith("+origins")
+  # From anywhere but this node: this node's backends, under a number
+  # of their own; from the node itself: every backend.
+  local = next(o.split("=")[1] for o in tables["svc_origins"]
+               if o.startswith(f"{n}/0.0.0.0/0="))
+  assert {b for b in backs if b.startswith(f"{local}/")} == {
+    f"{local}/10.244.1.20:8080"}
+  assert {b for b in backs if b.startswith(f"{n}/")} == {
+    f"{n}/10.244.1.20:8080", f"{n}/10.244.2.20:8080"}
   fronts, backs, _ = svcs.plan(c, svcs.Numbers(), "n1", nodeports=True)
-  got, n = _backends_of(fronts, backs, "172.18.0.2:30080")
-  assert got == {f"{n}/10.244.1.20:8080"}
   # The ClusterIP still reaches both.
   got, m = _backends_of(fronts, backs, "10.96.0.10:80")
   assert got == {f"{m}/10.244.1.20:8080", f"{m}/10.244.2.20:8080"}

@@ -225,7 +225,9 @@ def test_a_local_external_ip_is_split_like_a_load_balancer():
 def test_a_proxying_address_has_no_frontend():
   t = tables(cluster(lb_doc(mode="Proxy", policy="Local")))
   assert not any(f.startswith("192.0.2.80") for f in t["services"])
-  assert "svc_origins" not in t
+  # The only origins are the `Local` NodePort's, not the address's.
+  n, _ = number_of(t["services"], "172.18.0.2:30080/tcp")
+  assert {e.split("/", 1)[0] for e in t["svc_origins"]} == {str(n)}
 
 def test_ipv6_addresses_are_ipv6_frontends_with_ipv6_origins():
   t = tables(cluster(lb_doc(ips=("192.0.2.80", "2001:db8::80"),
@@ -252,12 +254,30 @@ def test_an_ipv6_local_lb_without_ranges_splits_by_the_ipv6_cluster():
   assert got["fc00::2/128"] == n6
   assert got["::/0"] != n6
 
-def test_the_nodeport_keeps_working_as_today():
-  plain = tables(cluster(lb_doc(ips=(), policy="Local")))
-  lb = tables(cluster(lb_doc(policy="Local")))
-  n, flags = number_of(lb["services"], "172.18.0.2:30080/tcp")
-  assert flags == "" and backends(lb, n) == {"10.244.1.20:8080"}
-  assert number_of(plain["services"], "172.18.0.2:30080/tcp")[1] == ""
+def test_a_local_nodeport_short_circuits_the_node_only():
+  # kube-proxy's short circuit for a NodePort is `--src-type LOCAL`: the
+  # node itself reaches every backend through a `Local` NodePort
+  # (upstream: "should implement NodePort and HealthCheckNodePort
+  # correctly when ExternalTrafficPolicy changes", from a hostNetwork
+  # pod on a node with no endpoint), while a pod, like the wire, gets
+  # this node's backends and is refused on a node with none (upstream:
+  # "should fallback to local terminating endpoints when there are no
+  # ready endpoints with externalTrafficPolicy=Local").
+  for doc in (lb_doc(ips=(), policy="Local"), lb_doc(policy="Local")):
+    t = tables(cluster(doc))
+    n, flags = number_of(t["services"], "172.18.0.2:30080/tcp")
+    assert flags == "origins"
+    got = origins(t, n)
+    local = got["0.0.0.0/0"]
+    assert got == {"0.0.0.0/0": local, "172.18.0.2/32": n}
+    assert backends(t, n) == {"10.244.1.20:8080", "10.244.2.21:8080"}
+    assert backends(t, local) == {"10.244.1.20:8080"}
+
+def test_a_cluster_nodeport_needs_no_origins():
+  t = tables(cluster(lb_doc(ips=())))
+  n, flags = number_of(t["services"], "172.18.0.2:30080/tcp")
+  assert flags == "" and "svc_origins" not in t
+  assert backends(t, n) == {"10.244.1.20:8080", "10.244.2.21:8080"}
 
 def test_an_address_change_moves_the_frontend_and_forgets_the_old():
   numbers = svcs.Numbers()
@@ -341,6 +361,15 @@ def test_the_policy_with_origins_compiles(dual):
   files = emitter.emit_bundle(program)
   assert "FWL_SVC_STAT_FILTERED" in files["uplink.tc_ingress.bpf.c"]
   assert ("svc_origins6" in p.tables) == dual
+
+def test_a_local_nodeport_alone_brings_the_origins_and_compiles():
+  from fwl import analyzer, emitter, parser
+  p = plan(cluster(lb_doc(ips=(), policy="Local")))
+  assert "  origins = svc_origins\n" in p.text
+  program = analyzer.analyze(parser.parse(p.text))
+  zones = {e.name: e for e in program.endpoints}
+  assert zones["uplink"].origins.resolved == "svc_origins"
+  assert emitter.emit_bundle(program)
 
 def test_the_tables_files_read_back(tmp_path):
   p = tmp_path / "svc_origins.txt"

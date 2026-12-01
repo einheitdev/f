@@ -44,8 +44,13 @@ when none is ready; with none at all it refuses.
 
 **NodePort** (`nodeports`): this node's InternalIPs at the Service's
 nodePort, translated on the node's own uplink. With
-`externalTrafficPolicy: Local`, to the backends ON THIS NODE, and the
-backend sees the client's address; a node with none refuses the port.
+`externalTrafficPolicy: Local`, a client reaches the backends ON THIS
+NODE, and the backend sees its address; a node with none refuses the
+port -- a pod's packet included, as kube-proxy refuses it. Only the node
+itself is short-circuited, as kube-proxy short-circuits `--src-type
+LOCAL`: its own addresses reach the backends a ClusterIP would. So the
+frontend carries `+origins` (below), with this node's addresses as the
+only inside sources, and the node's sockets read it as a ClusterIP.
 With `Cluster` (the default), to every backend in the cluster: a
 backend on another node is reached with this node's address as the
 source, so its reply comes back here to be translated back (the uplink
@@ -220,6 +225,11 @@ def external_frontends(svc, family):
   out += [(ip, ()) for ip in ext if ip not in lb]
   return out
 
+def has_node_ports(svc):
+  """Whether `svc` has a NodePort of a protocol f translates."""
+  return svc.type in ("NodePort", "LoadBalancer") and any(
+    p.node_port and p.protocol in ("TCP", "UDP") for p in svc.ports)
+
 def uses_origins(cluster, nodeports):
   """Whether any served frontend is classified by source: the origin
   tables are in the policy exactly then."""
@@ -231,6 +241,9 @@ def uses_origins(cluster, nodeports):
     if svc.lb_ips or svc.lb_ips6 or svc.external_ips or svc.external_ips6:
       if any(p.protocol in ("TCP", "UDP") for p in svc.ports):
         return True
+    # A `Local` NodePort: the cluster's own clients are short-circuited.
+    if svc.local_only and has_node_ports(svc):
+      return True
   return False
 
 def uses_affinity(cluster):
@@ -267,6 +280,10 @@ def plan_tables(cluster, numbers, node_name="", nodeports=False,
   me = cluster.nodes.get(node_name)
   ours = {4: _inside(cluster, node_name, 4),
           6: _inside(cluster, node_name, 6)}
+  # This node's own addresses: what a `Local` NodePort short-circuits.
+  own = {f: {ipaddress.ip_network(ip) for ip in (
+    (me.internal_ips if f == 4 else me.internal_ips6)
+    if me is not None else ())} for f in (4, 6)}
   for svc in sorted(cluster.services.values(), key=lambda s: s.key):
     if not svc.proxied:
       continue
@@ -286,26 +303,37 @@ def plan_tables(cluster, numbers, node_name="", nodeports=False,
       # (family, frontend table, backend table, [(key, local node)]).
       fams = []
       addrs = [(f"{ip}:{port.port}", inside) for ip in svc.cluster_ips]
-      if node_port:
-        # `Local`: this node's backends only. `Cluster`: all of them.
-        only = node_name if svc.local_only else None
-        addrs += [(f"{ip}:{port.node_port}", only)
-                  for ip in me.internal_ips]
-      # LoadBalancer addresses and externalIPs: (key, local, ranges).
+      # LoadBalancer addresses and externalIPs, and `Local` NodePorts:
+      # (key, ranges, the sources short-circuited to every backend).
       ext = {4: [], 6: []}
+      if node_port:
+        if svc.local_only:
+          # `Local`: this node's backends, but for the node itself, which
+          # reaches a ClusterIP's (kube-proxy's `--src-type LOCAL`). A pod
+          # is refused on a node without one, as under kube-proxy.
+          ext[4] += [(f"{ip}:{port.node_port}", (), own[4])
+                     for ip in me.internal_ips]
+          if ipv6:
+            ext[6] += [(f"[{ip}]:{port.node_port}", (), own[6])
+                       for ip in me.internal_ips6]
+        else:
+          # `Cluster`: every backend, from anywhere.
+          addrs += [(f"{ip}:{port.node_port}", None)
+                    for ip in me.internal_ips]
       if nodeports and me is not None:
         for family in (4, 6):
           for ip, ranges in external_frontends(svc, family):
             ext[family].append((f"{ip}:{port.port}" if family == 4
-                                else f"[{ip}]:{port.port}", ranges))
+                                else f"[{ip}]:{port.port}", ranges,
+                                ours[family]))
       fams.append((4, "services", "svc_backends", addrs))
       if ipv6:
         addrs6 = [(f"[{ip}]:{port.port}", inside)
                   for ip in getattr(svc, "cluster_ips6", ())]
-        if node_port:
-          # As for IPv4: `Local` this node's backends, `Cluster` all.
-          only = node_name if svc.local_only else None
-          addrs6 += [(f"[{ip}]:{port.node_port}", only)
+        if node_port and not svc.local_only:
+          # As for IPv4: `Cluster` all; `Local` is classified by source
+          # (above).
+          addrs6 += [(f"[{ip}]:{port.node_port}", None)
                      for ip in me.internal_ips6]
         fams.append((6, "services6", "svc_backends6", addrs6))
       affinity = "+affinity" if svc.affinity else ""
@@ -331,7 +359,7 @@ def plan_tables(cluster, numbers, node_name="", nodeports=False,
           tables[ftable].add(f"{key}={n}{affinity}")
           timeout(n)
           add_backends(n, local)
-        for front, ranges in ext[family]:
+        for front, ranges, inside_srcs in ext[family]:
           key = f"{front}/{proto}"
           n = numbers.get(key)
           live.add(key)
@@ -357,7 +385,7 @@ def plan_tables(cluster, numbers, node_name="", nodeports=False,
             add_backends(local, node_name)
           otable = "svc_origins" if family == 4 else "svc_origins6"
           for net, target in origin_entries(n, local, list(ranges),
-                                            ours[family],
+                                            inside_srcs,
                                             family).items():
             tables[otable].add(f"{n}/{net}={target}")
           tables[ftable].add(f"{key}={n}{affinity}+origins")
