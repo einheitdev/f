@@ -106,6 +106,10 @@ enum class TableKeyShape : uint8_t {
   /// valued with the service number those sources reach. `origin6`
   /// (v6): the same with a 16-byte address.
   kOrigin,
+  /// `affinity`: ClientIP affinity timeouts, a hash on a u32 service
+  /// number (host order) valued with the frontend's timeout in seconds
+  /// (docs/FWL_V04_SPEC.md § Services, "Affinity timeouts").
+  kAffinity,
 };
 
 /// The kernel key bytes of one table entry. Order is the map's own.
