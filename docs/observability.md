@@ -126,7 +126,7 @@ Every name starts with `f_`. A counter ends in `_total` and starts at zero when 
 | `f_agent_syncs_total` | counter | `result` (`ok`, `failed`) | reconciliation passes; a pass runs on every API event and at least every 5 s |
 | `f_agent_last_sync_success_timestamp_seconds` | gauge | | Unix time of the last pass that brought `fd` to the cluster |
 | `f_agent_last_sync_age_seconds` | gauge | | seconds since that pass, at this scrape; absent before the first |
-| `f_agent_compiles_total` | counter | `result` (`ok`, `compile_failed`, `load_failed`) | policy compiles: only when the selectors or the rules change, never for pod churn |
+| `f_agent_compiles_total` | counter | `result` (`ok`, `compile_failed`, `load_failed`) | policy compiles: only when the node's configuration, the cluster's address families or its Services' features change, never for pod churn or a NetworkPolicy |
 | `f_agent_last_compile_seconds` | gauge | | how long the last compile and load took |
 | `f_agent_table_entries_written_total` | counter | | table entries added or removed through `fd` |
 | `f_agent_table_batches_total` | counter | `result` | table batches sent to `fd`; a `failed` one fails its pass, which is retried |
@@ -134,7 +134,9 @@ Every name starts with `f_`. A counter ends in `_total` and starts at zero when 
 | `f_agent_identities` | gauge | | distinct pod identities (label sets) in the cluster |
 | `f_agent_pods` | gauge | `scope` (`cluster`, `node`) | pods with an address in the cluster; those attached on this node |
 | `f_agent_network_policies` | gauge | | NetworkPolicies in the cluster |
-| `f_agent_selectors` | gauge | | selector tables the translated policy names |
+| `f_agent_selectors` | gauge | | distinct selectors (pod, namespace, ipBlock) the NetworkPolicies name; their identities are entries of the policy tables `pol_in` / `pol_eg` |
+| `f_agent_policy_stale` | gauge | | 1 while this node does not enforce the cluster's NetworkPolicies as written (fwl or `fd` refused the translated policy, or `fd` refused its tables) and keeps enforcing what it had; 0 when it does. [kubernetes.md § When a policy cannot be enforced](kubernetes.md#when-a-policy-cannot-be-enforced) |
+| `f_agent_policy_stale_policies` | gauge | | NetworkPolicies not in force as written while `f_agent_policy_stale` is 1: created or changed since the last pass in force, or deleted and still enforced |
 | `f_agent_services` | gauge | | Services in the cluster |
 | `f_agent_service_frontends` | gauge | `family` | Service frontends (an address and a port each) in `fd`'s tables |
 | `f_agent_service_backends` | gauge | `family` | Service backends in `fd`'s tables |
@@ -158,6 +160,10 @@ Present with `drop-events` on (below).
 ```
 # A node's agent has not brought fd to the cluster for two minutes.
 f_agent_last_sync_age_seconds > 120 or f_fd_up == 0
+# The node does not enforce the cluster's NetworkPolicies as written: a
+# compile, a load or a table write was refused, and the node keeps
+# enforcing what it had. Events on the Node and the policies say which.
+f_agent_policy_stale == 1
 # A policy change was refused: the node keeps enforcing the previous one.
 increase(f_agent_compiles_total{result!="ok"}[10m]) > 0
 # Services the node does not translate: a table is at services-max.

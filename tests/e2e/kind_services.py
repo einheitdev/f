@@ -15,8 +15,8 @@ NodePorts on, and checks, printing a transcript:
   3. scaling the backends 2 -> 4 -> 1 -> 3 shifts the answers to exactly
      the running replicas within seconds, with no compile on any node;
   4. a NetworkPolicy on the backends (tcp/80 from role=frontend only) is
-     enforced through the Service, on the same node and across, one
-     compile per node;
+     enforced through the Service, on the same node and across, with no
+     compile (table writes);
   5. NodePort with `externalTrafficPolicy: Local`: each node's address
      at the nodePort is answered by a backend on that node, and the
      backend sees the client's own address (no SNAT);
@@ -213,10 +213,11 @@ def scenario(run, results, docker):
     ok3 and r1 == r0, f"reloads {r0} -> {r1}; " + "; ".join(steps))
 
   servers = base.pods(run, "demo", "app=server")
+  p1 = base.in_force(run)
   run.k("apply", "-f", "-", stdin=json.dumps(base.POLICY).replace(
     '"port": 80', '"port": 8080'))
-  base.wait("the policy compiled on every node",
-            lambda: all(base.reloads(run)[n] >= r1[n] + 1 for n in r1),
+  base.wait("the policy in force on every node",
+            lambda: all(base.in_force(run)[n] >= p1[n] + 1 for n in p1),
             timeout=120)
   time.sleep(1)
   through = {c: fetch(run, c, f"http://{svc_ip}/hostname") is not None
@@ -230,12 +231,13 @@ def scenario(run, results, docker):
           "Service"] = (
     all(v == c.startswith("frontend") for c, v in through.items())
     and all(v == c.startswith("frontend") for c, v in direct.items())
-    and all(r2[n] == r1[n] + 1 for n in r1),
+    and r2 == r1,
     f"through the ClusterIP {through}; direct {direct}; reloads "
     f"{r1} -> {r2}")
+  p2 = base.in_force(run)
   run.k("delete", "networkpolicy", "-n", "demo", "server-from-frontend")
-  base.wait("the deletion compiled",
-            lambda: all(base.reloads(run)[n] >= r2[n] + 1 for n in r2),
+  base.wait("the deletion in force",
+            lambda: all(base.in_force(run)[n] >= p2[n] + 1 for n in p2),
             timeout=120)
 
   node_ips = {n["metadata"]["name"]: next(

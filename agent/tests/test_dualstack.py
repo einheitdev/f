@@ -173,7 +173,9 @@ def test_an_ipv6_peer_read_as_world_goes_red(monkeypatch):
   matches no peer, and the policy's own pods are refused."""
   case = _case("ingress in x only from x")
   cluster = oracle.cluster_from_doc(dual_doc(case, v6_blocks=True))
-  monkeypatch.setattr(translate, "_v6", lambda read: read)
+  monkeypatch.setattr(translate, "_SITES", {
+    site: (table, {4: reads[4], 6: reads[4]})
+    for site, (table, reads) in translate._SITES.items()})
   bad = oracle.check(cluster, truth.FWL, ends6(cluster), [("TCP", 80)],
                      family=6)
   assert any(b.startswith("x/") and "-> x/" in b
@@ -186,12 +188,12 @@ def test_no_sender_side_ipv6_check_goes_red(monkeypatch):
   cluster = oracle.cluster_from_doc(dual_doc(case, v6_blocks=True))
   real = translate._drop_unless
 
-  def without(guard, terms, site, families=(4,)):
+  def without(guard, site, families=(4,), blocks=()):
     # The guard kept, so the hook still parses (and tracks) IPv6, and
     # the check itself reduced to one that never fires for TCP.
     if site == "ingress_at_sender" and families == (6,):
       return [f"drop if {guard} and pkt.proto == udp and pkt.proto == tcp"]
-    return real(guard, terms, site, families)
+    return real(guard, site, families, blocks)
   monkeypatch.setattr(translate, "_drop_unless", without)
   bad = oracle.check(cluster, truth.FWL, ends6(cluster), [("TCP", 80)],
                      family=6)

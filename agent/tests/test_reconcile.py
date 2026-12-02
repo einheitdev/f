@@ -21,10 +21,13 @@ class FakeFd:
     self.endpoints = {}
     self.loaded = None
     self.refuse_load = False
+    self.refuse_batch = False
 
   def table_batch(self, ops):
     self.calls.append(("batch", [(o["op"], o["table"], tuple(o["entries"]))
                                  for o in ops]))
+    if self.refuse_batch:
+      return {"error": "table pol_in: 262145 entries, max 262144"}
     for o in ops:
       t = self.tables.setdefault(o["table"], {})
       for e in o["entries"]:
@@ -164,7 +167,7 @@ def test_removal_leaves_the_ipcache_first(env):
   assert batch[1][0][:2] == ("del", "ipcache")
   assert all(op == "del" for op, _t, _e in batch[1])
 
-def test_a_policy_change_compiles_and_isolation_only_shrinks_first(env):
+def test_a_policy_change_is_tables_admissions_before_isolation(env):
   fd, rec, _c, _p, compiled, _tmp = env
   alloc = ids.Allocator()
   sync(rec, alloc, cluster(2, policy=False))
@@ -172,15 +175,21 @@ def test_a_policy_change_compiles_and_isolation_only_shrinks_first(env):
                                rec.config).pod_idents["web/p0"])
   fd.calls.clear()
   _plan, stats = sync(rec, alloc, cluster(2, policy=True))
-  assert stats["compiled"] and len(compiled) == 2
-  load = [i for i, c in enumerate(fd.calls) if c[0] == "load"][0]
-  before = [c for c in fd.calls[:load] if c[0] == "batch"]
-  after = [c for c in fd.calls[load:] if c[0] == "batch"]
-  # The pods join iso_in only after the rules that admit them loaded.
-  assert not any(t == "iso_in" and fe in e and op == "add"
-                 for b in before for op, t, e in b[1])
-  assert any(t == "iso_in" and fe in e and op == "add"
-             for b in after for op, t, e in b[1])
+  assert not stats["compiled"] and len(compiled) == 1
+  assert stats["in_force"]
+  (batch,) = [c for c in fd.calls if c[0] == "batch"]
+  tables = [t for _op, t, _e in batch[1]]
+  # What the policy admits lands before the isolation that needs it.
+  assert tables.index("pol_in") < tables.index("iso_in")
+  assert any(t == "iso_in" and fe in e for _op, t, e in batch[1])
+  assert any(t == "pol_in" and f"{fe}/{fe}/any" in e
+             for _op, t, e in batch[1])
+  # And leaves after it.
+  fd.calls.clear()
+  sync(rec, alloc, cluster(2, policy=False))
+  (batch,) = [c for c in fd.calls if c[0] == "batch"]
+  tables = [t for _op, t, _e in batch[1]]
+  assert tables.index("iso_in") < tables.index("pol_in")
 
 def test_records_relabel_init_and_reattach_after_an_fd_restart(env):
   fd, rec, _c, paths, _compiled, _tmp = env
@@ -216,19 +225,84 @@ def test_a_record_whose_veth_is_gone_is_removed(env):
   assert not os.path.exists(path)
   assert not [c for c in fd.calls if c[0] == "attach"]
 
+def with_block(c):
+  """`c` with a NetworkPolicy naming the cluster's first ipBlock: a text
+  change that adds a table (the cidrcache)."""
+  c.policies["web/blk"] = model.Policy("web", "blk", {
+    "podSelector": {}, "ingress": [{"from": [
+      {"ipBlock": {"cidr": "192.0.2.0/24"}}]}]})
+  return c
+
 def test_a_refused_compile_or_load_keeps_the_running_policy(env):
   fd, rec, _c, _p, compiled, _tmp = env
   alloc = ids.Allocator()
   sync(rec, alloc, cluster(1, policy=False))
   first = rec.loaded["version"]
   fd.refuse_load = True
-  _plan, stats = sync(rec, alloc, cluster(1, policy=True))
+  # A text change with a new table the running program lacks.
+  _plan, stats = sync(rec, alloc, with_block(cluster(1)))
   assert not stats["compiled"]
   assert rec.loaded["version"] == first
-  # The same text is not retried in a loop.
+  assert not stats["in_force"]
+  assert stats["stale_reason"] == ("load_failed", "verifier said no")
+  # The same text is not retried in a loop, and stays stale.
   n = len(compiled)
-  sync(rec, alloc, cluster(1, policy=True))
-  assert len(compiled) == n
+  _plan, stats = sync(rec, alloc, with_block(cluster(1)))
+  assert len(compiled) == n and not stats["in_force"]
+  # A text change that adds no table leaves the policy whole: the tables
+  # are written, and in force, whatever fd thinks of the text.
+  rec.config.drop_events = 5
+  _plan, stats = sync(rec, alloc, cluster(1, policy=True))
+  assert not stats["compiled"] and stats["in_force"]
+  # The ipBlock in a text that loads ends it.
+  fd.refuse_load = False
+  _plan, stats = sync(rec, alloc, with_block(cluster(1)))
+  assert stats["compiled"] and stats["in_force"]
+  assert stats["stale_reason"] is None
+
+def test_a_refused_compile_says_why(env):
+  _fd, rec, _c, _p, _compiled, _tmp = env
+  alloc = ids.Allocator()
+  sync(rec, alloc, cluster(1))
+
+  def refuse(fwl, source, bundle):
+    raise reconcile.CompileError("rule 3 is too large")
+  rec.compiler = refuse
+  _plan, stats = sync(rec, alloc, with_block(cluster(1)))
+  assert not stats["in_force"]
+  assert stats["stale_reason"] == ("compile_failed", "rule 3 is too large")
+
+def test_isolation_only_shrinks_under_a_program_without_the_plans_tables(
+    env):
+  fd, rec, _c, _p, _compiled, _tmp = env
+  alloc = ids.Allocator()
+  sync(rec, alloc, cluster(2, policy=False))
+  fd.refuse_load = True
+  plan = translate.translate(cluster(2, policy=True), alloc, rec.config)
+  # A plan with a table the running program does not have, whose text
+  # fd refuses: the running program cannot express its admissions.
+  plan.text += "\n# another table\n"
+  plan.tables["pol_more"] = set()
+  plan.roles["pol_more"] = "policy"
+  fe = str(plan.pod_idents["web/p0"])
+  fd.calls.clear()
+  stats = rec.sync(plan, {}, lambda n: False)
+  assert not stats["in_force"]
+  added = [(t, e) for c in fd.calls if c[0] == "batch"
+           for op, t, e in c[1] if op == "add"]
+  assert not any(t == "iso_in" and fe in e for t, e in added)
+  # The admissions are written all the same: they only admit.
+  assert any(t == "pol_in" for t, _e in added)
+
+def test_a_refused_table_batch_raises_and_writes_nothing(env):
+  fd, rec, _c, _p, _compiled, _tmp = env
+  alloc = ids.Allocator()
+  sync(rec, alloc, cluster(2, policy=False))
+  have = {k: dict(v) for k, v in rec.have.items()}
+  fd.refuse_batch = True
+  with pytest.raises(reconcile.TableWriteError):
+    sync(rec, alloc, cluster(2, policy=True))
+  assert rec.have == have
 
 def test_a_restarted_agent_adopts_and_writes_nothing(env):
   fd, rec, config, paths, compiled, _tmp = env
@@ -255,6 +329,12 @@ def test_table_files_read_both_forms(tmp_path):
   q.write_text("# header\n256\n0x101\n")
   assert reconcile.read_table_file(str(q), "selector") == {
     "256": None, "257": None}
+  r = tmp_path / "p.txt"
+  r.write_text("# header\n5/300/tcp/80\n5/4294967295/6/0-65535\n"
+               "0x10/7/17/8080-8087\n5/300/udp/53-53\n5/*/any\n")
+  assert reconcile.read_table_file(str(r), "policy") == {
+    "5/300/tcp/80": None, "5/*/tcp": None, "16/7/udp/8080-8087": None,
+    "5/300/udp/53": None, "5/*/any": None}
 
 def test_bootstrap_keeps_an_armed_policy_and_restages_one_never_armed(env):
   fd, rec, config, paths, compiled, _tmp = env

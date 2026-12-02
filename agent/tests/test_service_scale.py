@@ -579,10 +579,11 @@ def test_a_refused_policy_and_resize_are_not_tried_every_pass(agent_pass):
   a.once(snapshot(c))
   for i in range(100, 4200):
     add_service(c, i)
-  # A policy change in the same pass, which fwl refuses as well.
+  # A policy change in the same pass that changes the text (the first
+  # ipBlock), which fwl refuses as well.
   c.policies["web/fe"] = model.Policy("web", "fe", {
     "podSelector": {"matchLabels": {"app": "fe"}},
-    "ingress": [{"from": [{"podSelector": {}}]}]})
+    "ingress": [{"from": [{"ipBlock": {"cidr": "192.0.2.0/24"}}]}]})
   tried = []
 
   def refuse(fwl, source, bundle):

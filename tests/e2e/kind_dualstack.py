@@ -6,8 +6,8 @@ one), deploys deploy/k8s/f-cni.yaml with `routing: native`, and checks,
 printing a transcript:
 
   IPv4, as on a single-stack cluster: kind_cni.py's checks 1-8 (nodes
-  Ready, pod -> pod by IP, ClusterIP and DNS, a NetworkPolicy with one
-  compile per node, scaling with none, deletion, agent and fd restarts
+  Ready, pod -> pod by IP, ClusterIP and DNS, a NetworkPolicy with no
+  compile, scaling with none, deletion, agent and fd restarts
   with no outage, egress through Services) on this cluster, unchanged.
 
   D1. every pod has an address of each family, each from its node's
@@ -169,19 +169,19 @@ def fd_endpoints(run):
   return out
 
 def apply_and_wait(run, doc, what):
-  """Apply `doc` and wait for one compile on every node."""
-  r0 = base.reloads(run)
+  """Apply `doc` and wait until every node has it in force."""
+  p0 = base.in_force(run)
   run.k("apply", "-f", "-", stdin=json.dumps(doc))
-  base.wait(what, lambda: all(base.reloads(run)[n] >= r0[n] + 1 for n in r0),
-            timeout=120)
+  base.wait(what, lambda: all(base.in_force(run)[n] >= p0[n] + 1
+                              for n in p0), timeout=120)
   time.sleep(1)
 
 def delete_and_wait(run, kind, ns, name):
-  """Delete a NetworkPolicy and wait for its compile on every node."""
-  r0 = base.reloads(run)
+  """Delete a NetworkPolicy and wait until every node has it out."""
+  p0 = base.in_force(run)
   run.k("delete", kind, "-n", ns, name)
   base.wait(f"{name} deleted on every node", lambda: all(
-    base.reloads(run)[n] >= r0[n] + 1 for n in r0), timeout=120)
+    base.in_force(run)[n] >= p0[n] + 1 for n in p0), timeout=120)
   time.sleep(1)
 
 def addresses(run, results):
@@ -223,7 +223,7 @@ def connectivity(run, results, clients):
     all(open6.values()) and cross > 0,
     f"{sum(open6.values())}/{len(open6)} pairs ({cross} cross-node)")
 
-  apply_and_wait(run, base.POLICY, "server-from-frontend compiled")
+  apply_and_wait(run, base.POLICY, "server-from-frontend in force")
   m4 = matrix(run, clients, servers, 4)
   m6 = matrix(run, clients, servers, 6)
   base.show("server-from-frontend, IPv4", m4)
@@ -257,7 +257,7 @@ def ip_block(run, results, clients):
         "from": [{"ipBlock": {"cidr": "fd00:10:244::/56",
                               "except": [f"{excluded}/128"]}}],
         "ports": [{"protocol": "TCP", "port": 80}]}]}}
-  apply_and_wait(run, policy, "the IPv6 ipBlock policy compiled")
+  apply_and_wait(run, policy, "the IPv6 ipBlock policy in force")
   m6 = matrix(run, clients, servers, 6)
   m4 = matrix(run, clients, servers, 4)
   base.show("ipBlock fd00:10:244::/56 except other-0, IPv6", m6)
@@ -359,7 +359,7 @@ def services6(run, results):
   except RuntimeError:
     frontend = base.connect(run, "frontend-0", target(v6))
   frontend4 = base.connect(run, "frontend-0", v4)
-  apply_and_wait(run, DNS_ONLY, "other's egress policy compiled")
+  apply_and_wait(run, DNS_ONLY, "other's egress policy in force")
   other = base.connect(run, "other-0", target(v6))
   delete_and_wait(run, "networkpolicy", "demo", "other-egress")
   run.k("delete", "svc", "-n", "demo", "server6")

@@ -298,17 +298,18 @@ def scenario(run, results, docker, internet_ip):
 
   # 6. A NetworkPolicy by identity, across the nodes.
   r0 = base.reloads(run)
+  p0 = base.in_force(run)
   run.k("apply", "-f", "-", stdin=json.dumps(base.POLICY))
-  base.wait("the policy compiled on every node",
-            lambda: all(base.reloads(run)[n] >= r0[n] + 1 for n in r0),
+  base.wait("the policy in force on every node",
+            lambda: all(base.in_force(run)[n] >= p0[n] + 1 for n in p0),
             timeout=120)
   time.sleep(1)
   policed = {c: base.connects(run, c, ip_of["server"]) for c in clients}
   r1 = base.reloads(run)
   results["6. a NetworkPolicy by identity: frontend reaches the server, "
           "other does not, on its node and across"] = (
-    policed == {c: c.startswith("frontend") for c in clients},
-    f"{policed}; reloads {r0} -> {r1}")
+    policed == {c: c.startswith("frontend") for c in clients}
+    and r1 == r0, f"{policed}; reloads {r0} -> {r1}")
 
   # 7. The carried identity decides, not the server node's ipcache.
   server_node = node_of["server"]

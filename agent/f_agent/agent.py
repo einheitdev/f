@@ -50,6 +50,7 @@ from f_agent import podcidr
 from f_agent import proxyhealth
 from f_agent import reconcile
 from f_agent import services as svcs
+from f_agent import stale
 from f_agent import taint
 from f_agent import translate
 from f_agent import uninstall
@@ -126,7 +127,7 @@ class Agent:
   def __init__(self, args, fd, store, reconciler, allocator,
                numbers=None, ipv6_forwarding=node.ensure_ipv6_forwarding,
                health=None, taints=None, pod_cidrs=None, events=None,
-               monotonic=time.monotonic):
+               monotonic=time.monotonic, policy_health=None):
     self.args = args
     self.fd = fd
     self.store = store
@@ -176,6 +177,14 @@ class Agent:
     self.events = events
     # The Services the last pass left out, said when it changes.
     self.dropped = ()
+    # Whether the node enforces the cluster's NetworkPolicies, said in
+    # the log, Events and f_agent_policy_stale when it does not
+    # (stale.py). Without a client it says so in the log and metrics.
+    self.policy_health = policy_health if policy_health is not None else (
+      stale.PolicyHealth(self.stats, getattr(args, "node_name", "")))
+    # The translation's warnings as last said: a NetworkPolicy change
+    # compiles nothing, so they are said here, when they change.
+    self.warned = ()
 
   def once(self, cluster):
     """One reconciliation pass over `cluster`."""
@@ -251,7 +260,19 @@ class Agent:
         self.drops.update(cluster, records)
     except Exception as exc:  # noqa: BLE001 - metrics never fail a pass
       LOG.debug("metrics: %s", exc)
-    stats = self.rec.sync(plan, records, node.link_exists)
+    warnings = tuple(getattr(plan, "warnings", ()))
+    if warnings != self.warned:
+      self.warned = warnings
+      for w in warnings:
+        LOG.warning("policy: %s", w)
+    try:
+      stats = self.rec.sync(plan, records, node.link_exists)
+    except reconcile.TableWriteError as exc:
+      self.policy_health.observe(cluster, False, "tables_refused", str(exc))
+      raise
+    reason, detail = stats.get("stale_reason") or (None, "")
+    self.policy_health.observe(cluster, stats.get("in_force", True), reason,
+                               detail)
     # What a cloud load balancer asks this node, now that fd holds this
     # pass's Services. Served with the LoadBalancer addresses they are
     # for: with NodePorts on.
@@ -940,7 +961,9 @@ def main(argv=None):
                                              args.node_name,
                                              args.pod_cidr_pool,
                                              args.pod_cidr_size)
-                           if args.pod_cidr_pool else None))
+                           if args.pod_cidr_pool else None),
+                policy_health=stale.PolicyHealth(
+                  rec.stats, args.node_name, post=stale.poster(client)))
   if args.pod_cidr_pool:
     LOG.info("podcidr: nodes without a podCIDR get a /%d of %s",
              args.pod_cidr_size, args.pod_cidr_pool)

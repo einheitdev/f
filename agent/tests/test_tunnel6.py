@@ -40,7 +40,7 @@ def test_a_dual_stack_tunnel_carries_ipv6():
   assert "table nodes6 {\n  kind = cidr6\n  value = ipv4\n" in p.text
   # An IPv6 ipBlock is about addresses wherever the sender is, as an
   # IPv4 one is: never a carried read.
-  assert "ident(pkt.src_ip6, cidrcache6) in" in p.text
+  assert "ident(pkt.src_ip6, cidrcache6)) in pol_in" in p.text
   assert "cidrcache6, tunnel" not in p.text
   assert p.roles["nodes6"] == "nodes"
   assert "ipcache6" in p.tables and not p.warnings
@@ -52,8 +52,8 @@ def test_the_receivers_ipv6_read_is_the_carried_one():
     "ingress": [{"from": [{"podSelector": {"matchLabels": {"app": "x"}}}]}]})
   p = _plan(c)
   egress = p.text.split("@tc_egress(pods)")[1]
-  assert "ident(pkt.src_ip6, ipcache6, tunnel) in s_" in egress
-  assert "ident(pkt.src_ip, ipcache, tunnel) in s_" in egress
+  assert "ident(pkt.src_ip6, ipcache6, tunnel)) in pol_in" in egress
+  assert "ident(pkt.src_ip, ipcache, tunnel)) in pol_in" in egress
   # Natively the same rule reads the ipcache by address.
   native = translate.translate(c, ids.Allocator(),
                                translate.Config(node_name="n1"))
@@ -169,16 +169,20 @@ def test_the_oracle_catches_an_ipv6_receiver_that_reads_the_ipcache():
   read, and not the IPv4 one, that the test above depends on."""
   case = _case("matchExpressions In, from any namespace")
   cluster = oracle.cluster_from_doc(dual.dual_doc(case, v6_blocks=True))
-  real = translate._v6
+  real = translate._SITES
 
-  def address_read(read):
-    return real(read).replace(", ipcache6, tunnel)", ", ipcache6)")
-  translate._v6 = address_read
+  def address_read(reads):
+    local, peers = reads
+    return local, tuple(p.replace(", ipcache6, tunnel)", ", ipcache6)")
+                        for p in peers)
+  translate._SITES = {
+    site: (table, {4: reads[4], 6: address_read(reads[6])})
+    for site, (table, reads) in real.items()}
   try:
     bad = oracle.check(cluster, truth.FWL, dual.ends6(cluster),
                        [("TCP", 80)], config=TUNNEL,
                        allocators=truth._per_node_numbering(cluster),
                        family=6)
   finally:
-    translate._v6 = real
+    translate._SITES = real
   assert not bad, bad

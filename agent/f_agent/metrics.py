@@ -131,8 +131,19 @@ CATALOGUE = {
                    "pod with an address), node (those attached on this "
                    "node)."),
   "f_agent_network_policies": (GAUGE, "NetworkPolicies in the cluster."),
-  "f_agent_selectors": (GAUGE, "Selector tables the translated policy "
-                        "names."),
+  "f_agent_selectors": (GAUGE, "Distinct selectors (pod, namespace, "
+                        "ipBlock) the NetworkPolicies name; their "
+                        "identities are entries of the policy tables."),
+  "f_agent_policy_stale": (GAUGE, "1 while this node does not enforce the "
+                           "cluster's NetworkPolicies as written -- fwl or "
+                           "fd refused the translated policy, or fd "
+                           "refused its tables -- and keeps enforcing "
+                           "what it had; 0 when it does. Alert on it."),
+  "f_agent_policy_stale_policies": (GAUGE, "NetworkPolicies not in force "
+                                    "as written while "
+                                    "f_agent_policy_stale is 1: created or "
+                                    "changed since the last pass in force, "
+                                    "or deleted and still enforced."),
   "f_agent_services": (GAUGE, "Services in the cluster."),
   "f_agent_service_frontends": (GAUGE, "Service frontends (an address and "
                                 "port each) in fd's tables, by family."),
