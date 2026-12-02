@@ -41,6 +41,23 @@ Everything else in scope runs, including the specs for limits f documents, so th
 
 ## Results
 
+Run 2026-12-02, the 0.8.2 release check: branch `rel082` (master at `f7b71e9`, with NetworkPolicy as policy tables, incremental Service planning and the 4-tuple reuse fix, plus the two fixes below), Kubernetes v1.37.0, no kube-proxy, `docker.io/library/f:rel082` and `f-compiler:rel082`: the released `ghcr.io/einheitdev/f:0.8.1` with the branch's `fd`, `fctl` and `f-cni` built on the host with the release preset and Debian 13's `loopback` plugin at `/usr/lib/f/cni/loopback`, and the released `f-compiler:0.8.1` with the branch's `fwl` and `f_agent` packages.
+
+| cluster | NetworkPolicy | Services | DualStack |
+|---|---|---|---|
+| `--dual-stack`, `routing: native` | 46 passed, 0 failed | 47 passed, 0 failed | 22 passed, 0 failed |
+| `--dual-stack --routing tunnel` | 46 passed, 0 failed | 47 passed, 0 failed | 22 passed, 0 failed |
+| `--ipv6-only`, `routing: native` | 46 passed, 0 failed | 47 passed, 0 failed | - |
+
+Skipped as in the runs below: 5 NetworkPolicy, 1 Services and 1 DualStack spec for SCTP, 2 Services specs `[Disruptive]`, and "should implement NodePort and HealthCheckNodePort correctly when ExternalTrafficPolicy changes" (three schedulable nodes). The same three runs before the two fixes gave the same counts: the suites exercise neither.
+
+The kind scripts that wait for the agent's `policy: in force:` line rather than a compile, run for the first time since policy tables, found two bugs the suites do not reach:
+
+- **An IPv6 ipBlock on a dual-stack cluster was never enforced** (`kind_dualstack.py` D4 timed out). The first ipBlock of a family adds `cidrcache6` reads to the pods' `@tc_ingress`, and the verifier refused the program (`combined stack size of 2 calls is 560. Too large`): every IPv6 table read built its 20-byte key in the frame. The agent kept the policy it had and reported it, as it should (`policy STALE on node ...`, `f_agent_policy_stale`). Fixed: the key is built in a per-CPU slot, as a policy pair's is (`fwl_v6_key`, FWL_V04_SPEC.md § Policy over identities at scale). The agent's policy text for a dual-stack node with ipBlocks of both families, in the 16 shapes of native and tunnel routing, NodePorts, drop events, origins and affinity, was refused by the verifier in all 16 before and loads in all 16 after; the pods' `@tc_ingress` frame went from 504 to 456 bytes, which with the 56 of its subprogram is exactly the verifier's 512 on the widest of those shapes.
+- **Every scrape of the agent's `/metrics` answered 500** (`kind_observe.py` check 1), from the first pass on: four gauges the Services planning added (`f_agent_last_sync_seconds`, `f_agent_service_table_size`, `f_agent_service_table_wanted`, `f_agent_services_unprogrammed`) were set and documented but missing from the agent's catalogue, which refuses an unknown name. Fixed, and `agent/tests/test_metrics.py` now holds every gauge the agent sets to the catalogue.
+
+With the fixes: `kind_cni.py` 9/9, `kind_dualstack.py` 16/16, `kind_encap.py` 9/9 (given `--node-storage`, which it alone lacked: its nodes could not unpack the compiler image on a nearly full `/var`), `kind_masq.py` 9/9 and with `--dual-stack` 17/17, `kind_observe.py` 7/7, `kind_services.py` 9/9. `kind_cni.py`, `kind_masq.py` (IPv4) and `kind_services.py` ran against the images before the fixes, which change nothing an IPv4-only cluster runs.
+
 Run 2026-12-02, branch `ipv6-tunnel` (pods' IPv6 inside the IPv4 VXLAN tunnel on a dual-stack cluster; IPv6-only clusters with `routing: native`), Kubernetes v1.37.0, no kube-proxy, `docker.io/library/f:ipv6-dev` and `f-compiler:ipv6-dev`: the released `ghcr.io/einheitdev/f:0.8.1` with this branch's `fd`, `fctl` and `f-cni` built on the host (Debian 13, as the image), and the released `f-compiler:0.8.1` with this branch's `fwl` and `f_agent` packages.
 
 `--dual-stack --routing tunnel`:
