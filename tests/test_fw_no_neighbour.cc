@@ -27,12 +27,14 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include "adapters/fw/adapter.h"
 #include "einheit/cli/command_tree.h"
 #include "einheit/cli/protocol/envelope.h"
 #include "einheit/cli/render/table.h"
 #include "einheit/cli/render/terminal_caps.h"
+#include "support/command_spec.h"
 
 namespace {
 
@@ -45,13 +47,11 @@ class NoNeighbourTest : public ::testing::Test {
  protected:
   void SetUp() override {
     adapter_ = einheit::adapters::fw::NewFwAdapter();
+    commands_ = adapter_->Commands();
   }
 
   auto Spec(const std::string& path) -> const cli::CommandSpec* {
-    for (const auto& c : adapter_->Commands()) {
-      if (c.path == path) return &c;
-    }
-    return nullptr;
+    return f::test::FindSpec(commands_, path);
   }
 
   auto Render(const std::string& path, const json& data) -> std::string {
@@ -121,6 +121,8 @@ class NoNeighbourTest : public ::testing::Test {
   }
 
   std::unique_ptr<cli::ProductAdapter> adapter_;
+  // Commands() returns by value; FindSpec points into this copy.
+  std::vector<cli::CommandSpec> commands_;
 };
 
 TEST_F(NoNeighbourTest, ABoxThatHasRoutedNothingIsToldWhatToDo) {

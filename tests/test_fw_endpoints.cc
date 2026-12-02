@@ -32,6 +32,7 @@
 #include "einheit/cli/protocol/envelope.h"
 #include "einheit/cli/render/table.h"
 #include "einheit/cli/render/terminal_caps.h"
+#include "support/command_spec.h"
 
 namespace {
 
@@ -105,6 +106,7 @@ class EndpointCliTest : public ::testing::Test {
     fs::remove_all(dir_);
     fs::create_directories(dir_);
     adapter_ = fw::NewFwAdapter();
+    commands_ = adapter_->Commands();
   }
   void TearDown() override { fs::remove_all(dir_); }
 
@@ -140,10 +142,7 @@ class EndpointCliTest : public ::testing::Test {
   }
 
   auto Spec(const std::string& path) -> const cli::CommandSpec* {
-    for (const auto& c : adapter_->Commands()) {
-      if (c.path == path) return &c;
-    }
-    return nullptr;
+    return f::test::FindSpec(commands_, path);
   }
 
   auto Render(const std::string& path, const json& data,
@@ -176,6 +175,8 @@ class EndpointCliTest : public ::testing::Test {
 
   fs::path dir_;
   std::unique_ptr<cli::ProductAdapter> adapter_;
+  // Commands() returns by value; FindSpec points into this copy.
+  std::vector<cli::CommandSpec> commands_;
 };
 
 TEST_F(EndpointCliTest, TheVerbsExistWithTheRolesTheyNeed) {
