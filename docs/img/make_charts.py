@@ -5,10 +5,13 @@ Run from anywhere: python3 docs/img/make_charts.py. Writes PNGs next to
 this file. Every number here is quoted from the measurement it came from:
 f.planning/rig-evidence/RFC2544_10G_2026-08-23.md and
 ACL_SCALING_2026-08-23.md for f, Netgate's published pfSense Plus
-datasheets for the appliances.
+datasheets for the appliances. The CNI charts read the newest
+docs/perf-data/cni-gke-*.json, tests/perf/cni_bench.py's output.
 """
 
+import json
 import pathlib
+import statistics
 
 import matplotlib
 
@@ -27,6 +30,15 @@ GRID = "#383838"
 BLUE = "#338ced"
 ORANGE = "#e76624"
 NEUTRAL = "#5c5c5c"
+AQUA = "#00a888"
+
+# The CNI comparison on GKE (docs/performance.md § Kubernetes CNI): the
+# raw results of tests/perf/cni_bench.py, one file per day measured.
+CNI_DATA = OUT.parent / "perf-data"
+# (cni as detected, label, color): f, then the eBPF peer, then iptables.
+CNI_ORDER = [("f", "f", BLUE),
+             ("dataplane-v2", "Dataplane V2 (Cilium)", ORANGE),
+             ("calico", "Calico + kube-proxy", AQUA)]
 
 # Bidirectional L3 forwarding at IMIX, Gb/s: (label, price, no ACLs,
 # 10,000 ACLs or prefixes). None where no figure is published.
@@ -149,11 +161,159 @@ def rules_vs_table():
   plt.close(fig)
 
 
+def cni_data():
+  """The newest GKE CNI comparison, as written by tests/perf/cni_bench.py.
+
+  Returns:
+    [(label, color, results)] in CNI_ORDER, or [] when there is none.
+  """
+  files = sorted(CNI_DATA.glob("cni-gke-*.json"))
+  if not files:
+    return []
+  clusters = json.loads(files[-1].read_text())["clusters"]
+  by_cni = {c["cluster"]["cni"]: c for c in clusters}
+  return [(label, color, by_cni[cni]) for cni, label, color in CNI_ORDER
+          if cni in by_cni]
+
+
+def median(result, path, test, metric):
+  """One summarized median from a cluster's results.
+
+  Returns:
+    The median; "no connection" when every run of it failed; None when
+    it was not measured.
+  """
+  try:
+    s = result["summary"][path][test][metric]
+  except KeyError:
+    return None
+  if s["median"] is None:
+    return "no connection" if s["failed"] else None
+  return s["median"]
+
+
+def grouped_bars(ax, groups, series, fmt, xlabel, title):
+  """Horizontal bars, one group per row label, one bar per CNI.
+
+  Args:
+    ax: The axes.
+    groups: Row labels, top to bottom.
+    series: [(label, color, [value per group])]; a value is a number, a
+      string (written where the bar would be, for a failure) or None
+      (not measured: nothing drawn).
+    fmt: Formats a value for its direct label.
+    xlabel: Axis label.
+    title: Panel title.
+  """
+  n = len(series)
+  height = 0.8 / n
+  top = max((v for _, _, vs in series for v in vs
+             if isinstance(v, (int, float))), default=1)
+  for i, (label, color, values) in enumerate(series):
+    ys = [len(groups) - 1 - g + (n - 1 - i - (n - 1) / 2) * height
+          for g in range(len(groups))]
+    vs = [v if isinstance(v, (int, float)) else 0 for v in values]
+    ax.barh(ys, vs, height=height, color=color, edgecolor=SURFACE,
+            linewidth=2, label=label)
+    weight = "bold" if label == "f" else "normal"
+    for y, v in zip(ys, values):
+      if isinstance(v, str):
+        ax.text(top * 0.01, y, v, va="center", fontsize=9, color=TEXT,
+                fontweight=weight)
+      elif v:
+        ax.text(v + top * 0.01, y, fmt(v), va="center", fontsize=9,
+                color=TEXT, fontweight=weight)
+  ax.set_yticks(range(len(groups)), groups[::-1])
+  ax.tick_params(axis="y", length=0)
+  ax.set_xlim(0, top * 1.22)
+  ax.xaxis.set_major_formatter(ticker.FuncFormatter(
+      lambda v, _: f"{v:,.0f}" if v >= 10 else f"{v:g}"))
+  ax.grid(axis="x", color=GRID, linewidth=0.8)
+  ax.set_axisbelow(True)
+  ax.set_xlabel(xlabel)
+  ax.set_title(title, pad=12)
+
+
+def legend_on_top(fig, ax):
+  """One legend for the figure, above the panels."""
+  handles, labels = ax.get_legend_handles_labels()
+  fig.legend(handles, labels, loc="upper center", ncol=len(labels),
+             frameon=False, labelcolor=TEXT, bbox_to_anchor=(0.5, 1.0))
+
+
+CNI_PATHS = [("same_node", "same node"), ("cross_node", "across nodes"),
+             ("service", "ClusterIP,\nacross nodes"),
+             ("policy_20", "across nodes,\n21 policies"),
+             ("policy_100", "across nodes,\n101 policies")]
+
+
+def cni_latency(data):
+  """TCP_RR p50 latency and TCP_CRR rate per path, every CNI."""
+  fig, (left, right) = plt.subplots(1, 2, figsize=(11, 6.0), dpi=160)
+  groups = [g for _, g in CNI_PATHS]
+  rr = [(label, color, [median(r, p, "tcp_rr", "p50_latency")
+                        for p, _ in CNI_PATHS]) for label, color, r in data]
+  crr = [(label, color, [median(r, p, "tcp_crr", "transaction_rate")
+                         for p, _ in CNI_PATHS]) for label, color, r in data]
+  grouped_bars(left, groups, rr, lambda v: f"{v:.0f} µs",
+               "µs, median of 5 runs (lower is better)",
+               "TCP request/response, p50 latency")
+  grouped_bars(right, groups, crr, lambda v: f"{v:,.0f}",
+               "connections/s, median of 5 runs (higher is better)",
+               "TCP connect/request/close rate")
+  right.set_yticklabels([])
+  legend_on_top(fig, left)
+  fig.text(0.01, 0.01,
+           "GKE 1.36, 3 x n2-standard-8 (gVNIC), europe-west1-b. netperf, "
+           "1-byte messages, one flow.",
+           color=TEXT_2, fontsize=9)
+  fig.tight_layout(rect=(0, 0.04, 1, 0.94), w_pad=2)
+  fig.savefig(OUT / "cni-latency.png")
+  plt.close(fig)
+
+
+def cni_services(data):
+  """A new Service's creation to its first connection, by Service count."""
+  fig, ax = plt.subplots(figsize=(11, 4.4), dpi=160)
+  totals = sorted({s["total"] for _, _, r in data
+                   for s in r.get("scale", {}).get("steps", [])})
+  series = []
+  for label, color, r in data:
+    steps = {s["total"]: s for s in r.get("scale", {}).get("steps", [])}
+    values = []
+    for total in totals:
+      s = steps.get(total)
+      if s is None:
+        values.append(None)
+        continue
+      t = [x.get("create_to_connect_s") for x in s["probe"]["reps"]]
+      ok = [x for x in t if x is not None]
+      if len(ok) == len(t) and ok:
+        values.append(statistics.median(ok))
+      else:
+        timeout = s["probe"].get("timeout_s", 60)
+        values.append(f"{len(t) - len(ok)} of {len(t)} never answered "
+                      f"(waited {timeout:.0f} s)")
+    series.append((label, color, values))
+  groups = [f"{t:,} Services" if t else "no other Services" for t in totals]
+  grouped_bars(ax, groups, series, lambda v: f"{v:.2f} s",
+               "seconds, median of 5 (lower is better)",
+               "A new Service: created to first connection through it")
+  legend_on_top(fig, ax)
+  fig.tight_layout(rect=(0, 0, 1, 0.93))
+  fig.savefig(OUT / "cni-services.png")
+  plt.close(fig)
+
+
 def main():
   """Draws every chart."""
   style()
   appliances()
   rules_vs_table()
+  data = cni_data()
+  if data:
+    cni_latency(data)
+    cni_services(data)
 
 
 if __name__ == "__main__":

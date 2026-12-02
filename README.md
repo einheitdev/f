@@ -53,6 +53,8 @@ f replaces the CNI and kube-proxy: pod networking, NetworkPolicy, Services of ev
 | Services | 47 / 0 | 47 / 0 |
 | DualStack | 22 / 0 | not run |
 
+On three identical GKE clusters f had lower pod-to-pod latency and a higher connection rate than Dataplane V2 and Calico, and did not yet enforce 101 NetworkPolicies on one pod: [measured, with what it does worse](docs/performance.md#kubernetes-cni).
+
 [Kubernetes guide](docs/kubernetes.md) · [GKE](docs/gke.md) · [conformance](docs/conformance.md) · [metrics](docs/observability.md)
 
 ## Install
