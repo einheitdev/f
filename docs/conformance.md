@@ -19,6 +19,7 @@ python3 tests/e2e/kind_conformance.py \
 - `--focus REGEX` narrows the run (the skip list still applies), for re-running one failure.
 - `--node-storage DIR` keeps each node's containerd, and so the few GB of images the suites pull, in `DIR/<role>` instead of docker's storage. It is written as root; remove it with `sudo rm -rf` afterwards. Without it a nearly full `/var` fails a run with `ImagePullBackOff` ("no space left on device"), which then reads as every spec failing.
 - `--kubeconfig PATH` runs the suites against a cluster that already has f -- a managed one, such as GKE ([gke.md](gke.md)) -- in the caller's environment, so the kubeconfig's credential plugin (`gke-gcloud-auth-plugin`) works; `--kind` is not needed, nothing is deployed or deleted, and the test binaries are the upstream release the server's version is built from (`v1.36.4` for `v1.36.4-gke.2377000`). Results [below](#google-kubernetes-engine).
+- `--ipv6-only` creates the cluster with `ipFamily: ipv6` (pod subnet `fd00:10:244::/56`, service subnet `fd00:10:96::/112`): nodes, pods and Services have IPv6 alone. NetworkPolicy and Services run with their IPv6 specs, and the dual-stack specs are skipped (`SKIPS_IPV6`). It needs `--routing native` (the tunnel's underlay is IPv4) and refuses `--dual-stack`. `--routing tunnel --dual-stack` runs the three suites with pods' IPv6 inside the IPv4 tunnel.
 - kind needs more than the default 128 inotify instances (`sysctl fs.inotify.max_user_instances=1024`), or kubelet fails with `inotify_init: too many open files` and kubeadm times out.
 
 ## What runs
@@ -39,6 +40,8 @@ Skipped, by `SKIPS` in `tests/e2e/kind_conformance.py` (the first match names th
 Everything else in scope runs, including the specs for limits f documents, so those count as failures rather than disappearing. LoadBalancer Services and externalIPs are f's since branch `loadbalancer` (docs/kubernetes.md § Services), and the Services specs about them, which need no cloud -- a LoadBalancer's ClusterIP with TCP and UDP on one port, an external IP reached from a pod, the health-check node port with only terminating endpoints -- run.
 
 ## Results
+
+Not yet run: `--routing tunnel --dual-stack` (IPv6 through the tunnel) and `--ipv6-only` (branch `ipv6-tunnel`). The branch changes `fd` and `f-cni`, so it needs a real image build, and the build host's `/var` ran out of space during it (2026-12-02); the runs wait for room on that disk.
 
 Run 2026-12-01, branch `fragments` (IP fragments translated through Services and masquerade, both families: docs/FWL_V04_SPEC.md § IP fragments), Kubernetes v1.37.0, no kube-proxy, `routing: native`, `--dual-stack`, the released `ghcr.io/einheitdev/f:0.8.0` and `docker.io/library/f-compiler:frag` (the released 0.8.0 compiler image with this branch's `fwl` package; the branch changes nothing else):
 
