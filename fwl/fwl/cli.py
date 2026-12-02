@@ -164,8 +164,9 @@ def _echo_warnings(program: ast.Program) -> None:
 @main.command()
 @click.argument("source", type=click.Path(exists=True, path_type=Path))
 @click.option(
-  "-o", "--output", type=click.Path(path_type=Path), default=None,
-  help="Write generated C to this path instead of stdout.",
+  "-o", "--output", type=click.Path(path_type=Path, dir_okay=False),
+  default=None,
+  help="Write generated C to this file instead of stdout.",
 )
 @click.option(
   "--bundle", "bundle_dir", type=click.Path(path_type=Path), default=None,
@@ -231,7 +232,14 @@ def compile(source: Path, output: Path | None, bundle_dir: Path | None,
   if output is None:
     click.echo(c_source, nl=False)
   else:
-    output.write_text(c_source, encoding="utf-8")
+    # A missing directory or a read-only path is the user's to fix;
+    # say which, rather than print a Python stack.
+    try:
+      output.write_text(c_source, encoding="utf-8")
+    except OSError as exc:
+      click.echo(f"error: cannot write {output}: {exc.strerror}",
+                 err=True)
+      sys.exit(1)
 
 
 def _collect_bundle_geoip(
