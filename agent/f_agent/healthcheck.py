@@ -40,6 +40,8 @@ import logging
 import socket
 import threading
 
+from f_agent import services as svcs
+
 LOG = logging.getLogger("f-agent.healthcheck")
 
 @dataclasses.dataclass(frozen=True)
@@ -66,35 +68,40 @@ def status(check, healthy):
   """200 with a local ready endpoint and a healthy proxy, else 503."""
   return 200 if check.endpoints > 0 and healthy else 503
 
-def _local_ready(cluster, svc, node_name):
+def _local_ready(cluster, svc, node_name, index=None):
   """The distinct ready endpoints of `svc` on `node_name`, counted in
-  the Service's first family (its first ClusterIP's)."""
+  the Service's first family (its first ClusterIP's). `index` is
+  services.slice_index(cluster), when the caller has it."""
   family = 4 if svc.cluster_ips or not svc.cluster_ips6 else 6
+  if index is None:
+    index = svcs.slice_index(cluster)
   seen = set()
-  for sl in cluster.slices.values():
-    if (sl.namespace != svc.namespace or sl.service != svc.name
-        or not sl.proxied or getattr(sl, "family", 4) != family):
+  for sl in index.get((svc.namespace, svc.name), ()):
+    if getattr(sl, "family", 4) != family:
       continue
     for ep in sl.endpoints:
       if ep.node == node_name and ep.ready:
         seen.add(ep.address)
   return len(seen)
 
-def desired(cluster, node_name):
-  """{port: Check}: every health-check node port this node answers."""
+def desired(cluster, node_name, index=None):
+  """{port: Check}: every health-check node port this node answers.
+  `index` is services.slice_index(cluster), when the caller has it."""
   out = {}
-  for svc in sorted(cluster.services.values(), key=lambda s: s.key):
-    port = getattr(svc, "health_check_node_port", 0)
-    if (not svc.proxied or svc.type != "LoadBalancer"
-        or not svc.local_only or not port):
-      continue
+  wanted = [svc for svc in cluster.services.values()
+            if svc.proxied and svc.type == "LoadBalancer"
+            and svc.local_only and getattr(svc, "health_check_node_port", 0)]
+  if wanted and index is None:
+    index = svcs.slice_index(cluster)
+  for svc in sorted(wanted, key=lambda s: s.key):
+    port = svc.health_check_node_port
     if port in out:
       LOG.warning("health check: port %d is claimed by %s/%s and %s; "
                   "answering for the first", port, out[port].namespace,
                   out[port].name, svc.key)
       continue
     out[port] = Check(svc.namespace, svc.name,
-                      _local_ready(cluster, svc, node_name))
+                      _local_ready(cluster, svc, node_name, index))
   return out
 
 class _Handler(http.server.BaseHTTPRequestHandler):

@@ -44,3 +44,22 @@ def test_what_the_manifest_sets_the_agent_reads(monkeypatch):
   args = agent.build_parser().parse_args([])
   assert agent.metrics_host(args.metrics_address,
                             args.host_ip) == "172.18.0.4"
+
+def test_services_max_comes_from_the_configmap(monkeypatch):
+  ref = agent_env()["F_SERVICES_MAX"]["valueFrom"]["configMapKeyRef"]
+  assert ref["key"] == "services-max"
+  assert '#   services-max: "65536"' in MANIFEST.read_text()
+  assert agent.build_parser().parse_args([]).services_max == 65536
+  monkeypatch.setenv("F_SERVICES_MAX", "16384")
+  assert agent.build_parser().parse_args([]).services_max == 16384
+
+def test_the_agent_may_post_events():
+  for doc in yaml.safe_load_all(MANIFEST.read_text()):
+    if doc and doc.get("kind") == "ClusterRole":
+      rules = [r for r in doc["rules"] if "events" in r["resources"]]
+      assert rules and "create" in rules[0]["verbs"]
+      return
+  raise AssertionError("no ClusterRole")
+
+def test_a_services_max_under_one_is_refused():
+  assert agent.main(["--node-name", "a", "--services-max", "0"]) == 2
