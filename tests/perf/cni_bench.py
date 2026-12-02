@@ -315,6 +315,36 @@ def detect_cni(pod_names):
       break
   return cni, any(re.search(AGENTS["kube-proxy"], n) for n in pod_names)
 
+# f-agent's metrics a policy phase records on every node: whether the
+# node enforces the cluster's NetworkPolicies as written, and how the
+# compiles went (docs/observability.md).
+AGENT_METRICS = ("f_agent_policy_stale", "f_agent_policy_stale_policies",
+                 "f_agent_compiles_total")
+
+def parse_metrics(text, names=AGENT_METRICS):
+  """Reads the named series from a Prometheus text exposition.
+
+  Args:
+    text: The /metrics answer.
+    names: Metric names to keep.
+
+  Returns:
+    {series as written, labels included: value}, for the series of the
+    named metrics.
+  """
+  out = {}
+  for line in text.splitlines():
+    if not line or line.startswith("#"):
+      continue
+    series, _, value = line.rpartition(" ")
+    name = series.split("{", 1)[0]
+    if name in names:
+      try:
+        out[series] = float(value)
+      except ValueError:
+        continue
+  return out
+
 def command(kind, test, target, duration):
   """The client's command line for one test.
 
@@ -531,9 +561,9 @@ class Kubectl:
     """Runs kubectl with -o json and decodes the answer."""
     return json.loads(self(*args, "-o", "json", **kw))
 
-  def apply(self, obj):
+  def apply(self, obj, timeout=300):
     """Applies an object (a List) given as a dict."""
-    return self("apply", "-f", "-", stdin=json.dumps(obj))
+    return self("apply", "-f", "-", stdin=json.dumps(obj), timeout=timeout)
 
   def exec(self, pod, argv, timeout=300, check=True):
     """Runs argv in a pod of the benchmark's namespace."""
@@ -573,6 +603,10 @@ class Bench:
     if len(nodes) < 3:
       raise RuntimeError("three schedulable nodes are needed")
     self.nodes = [n["metadata"]["name"] for n in nodes[:3]]
+    self.node_ips = {
+        n["metadata"]["name"]: next(
+            (a["address"] for a in n["status"].get("addresses", [])
+             if a["type"] == "InternalIP"), None) for n in nodes[:3]}
     pods = self.k.json("get", "pods", "-n", "kube-system")["items"]
     names = [p["metadata"]["name"] for p in pods]
     cni, kube_proxy = detect_cni(names)
@@ -744,6 +778,23 @@ class Bench:
     except RuntimeError:
       return False
 
+  def agent_metrics(self, port=9890):
+    """f-agent's policy metrics on every node, read from the client pod.
+
+    Returns:
+      {node: parse_metrics()'s answer, or the error}.
+    """
+    out = {}
+    for node, ip in self.node_ips.items():
+      script = ("import urllib.request as u; print(u.urlopen("
+                f"'http://{ip}:{port}/metrics', timeout=5).read().decode())")
+      try:
+        out[node] = parse_metrics(self.k.exec(
+            "client", ["python3", "-c", script], timeout=60))
+      except (RuntimeError, subprocess.TimeoutExpired) as e:
+        out[node] = {"error": str(e)[:200]}
+    return out
+
   def collision(self):
     """A direct connection reusing a recent ClusterIP connection's 4-tuple.
 
@@ -794,10 +845,14 @@ class Bench:
     checks["unlabelled_before"] = self.reachable("srv-same", ip,
                                                  NETPERF_PORT)
     t0 = time.time()
-    self.k.apply(policies(count))
+    # kubectl creates the policies one request at a time: 1,001 of them
+    # take minutes, which the wait below must not count against the CNI.
+    self.k.apply(policies(count), timeout=900)
+    applied = time.time()
+    checks["applied_after_s"] = applied - t0
     # Until the unlabelled pod is refused, the policies are not in force.
     enforced = None
-    while time.time() - t0 < 120:
+    while time.time() - applied < 120:
       if not self.reachable("srv-same", ip, NETPERF_PORT, timeout=2):
         enforced = time.time() - t0
         break
@@ -807,6 +862,8 @@ class Bench:
     checks["unlabelled_refused"] = not self.reachable("srv-same", ip,
                                                       NETPERF_PORT)
     checks["client_allowed"] = self.reachable("client", ip, NETPERF_PORT)
+    if self.out["cluster"]["cni"] == "f":
+      checks["agent_metrics"] = self.agent_metrics()
     log(f"policy {count} checks {checks}")
     self.targets[f"policy_{count}"] = ip
     d = self.args.duration
@@ -909,7 +966,8 @@ REPORT_ROWS = [
 REPORT_PATHS = [("same_node", "same node"), ("cross_node", "across nodes"),
                 ("service", "ClusterIP, backend on another node"),
                 ("policy_20", "across nodes, 20 + 1 policies"),
-                ("policy_100", "across nodes, 100 + 1 policies")]
+                ("policy_100", "across nodes, 100 + 1 policies"),
+                ("policy_1000", "across nodes, 1,000 + 1 policies")]
 
 def fmt_summary(s, scale, spec):
   """`median (min-max)` of a summary, or why there is none."""
@@ -1048,8 +1106,9 @@ def report(doc):
         v = "connects" if v["direct_after_vip_ok"] else (
             "times out: " + str(v["direct_same_sport"].get("error")))
       elif isinstance(v, dict):
+        # Per-node detail (agent_metrics) stays in the file.
         v = ", ".join(f"{a} {round(b, 1) if isinstance(b, float) else b}"
-                      for a, b in v.items())
+                      for a, b in v.items() if not isinstance(b, dict))
       cells.append(str(v))
     out[-1] += f"| {k} | " + " | ".join(cells) + " |\n"
   return "\n".join(out)
@@ -1102,7 +1161,7 @@ def main(argv=None):
   p.add_argument("--reps", type=int, default=3)
   p.add_argument("--duration", type=int, default=15,
                  help="seconds per throughput and RR test")
-  p.add_argument("--policies", default="20,100",
+  p.add_argument("--policies", default="20,100,1000",
                  help="counts of non-matching policies on the server, "
                  "each a phase of its own; 0 or empty skips")
   # GKE's default Service range is a /20: 4,094 ClusterIPs in all.

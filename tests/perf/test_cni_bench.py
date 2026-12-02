@@ -281,3 +281,28 @@ def test_fmt_cores():
                                     "n2": {"f": {"cpu_ns": 30e9}}}}
   assert cb.fmt_cores(before, after, "f") == "2.00"
   assert cb.fmt_cores(before, after, "calico") == "-"
+
+METRICS = """# HELP f_agent_policy_stale 1 while ...
+# TYPE f_agent_policy_stale gauge
+f_agent_policy_stale 0
+f_agent_policy_stale_policies 0
+f_agent_compiles_total{result="ok"} 3
+f_agent_compiles_total{result="compile_failed"} 0
+f_agent_services 12
+"""
+
+def test_parse_metrics():
+  """Only the named metrics, every series of each, labels kept."""
+  r = cb.parse_metrics(METRICS)
+  assert r == {"f_agent_policy_stale": 0.0,
+               "f_agent_policy_stale_policies": 0.0,
+               'f_agent_compiles_total{result="ok"}': 3.0,
+               'f_agent_compiles_total{result="compile_failed"}': 0.0}
+
+def test_report_leaves_out_per_node_detail():
+  """A check's nested per-node dict is not printed in the table."""
+  doc = {"clusters": [{"label": "f", "checks": {"policy_1000": {
+      "client_allowed": True, "agent_metrics": {"n1": {"x": 1.0}}}}}]}
+  text = cb.report(doc)
+  assert "client_allowed True" in text
+  assert "agent_metrics" not in text
