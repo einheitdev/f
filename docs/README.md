@@ -17,6 +17,8 @@ Two audiences, and they want opposite things. Somebody commissioning a box wants
 | in trouble | [recovery.md](recovery.md) — the ways this has actually gone wrong, and what to do |
 | running f as a Kubernetes cluster's CNI | [kubernetes.md](kubernetes.md) — f-cni, f-agent, NetworkPolicy, and what is not done yet |
 | running f as the CNI of a Google Kubernetes Engine cluster | [gke.md](gke.md) — the install, step by step, and what was verified there |
+| asking how fast it is | [performance.md](performance.md) — RFC 2544 on the rig, against appliances, and the tuning that mattered |
+| building it, running it from a checkout, or running the tests | [building.md](building.md) |
 
 ## The FWL language
 
