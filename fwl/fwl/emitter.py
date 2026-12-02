@@ -850,6 +850,17 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     ),
   ),
   _MapKind(
+    r"fwl_v6_key", MapScope.PRIVATE,
+    "the key an IPv6 table's lookup is built in (an ipv6 or cidr6 "
+    "table's membership or identity read): per-CPU, per packet, never "
+    "pinned",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "never pinned, so nothing of it reaches bpffs to be adopted; "
+      "its contents do not outlive one lookup"
+    ),
+  ),
+  _MapKind(
     r"fwl_stages", MapScope.PRIVATE,
     "this object's own stage prog_array; never pinned, for the same "
     "reason as fwl_scratch",
@@ -9723,6 +9734,35 @@ _V6_KEY_BYTES = """\
 """
 
 
+# An IPv6 table's key is built in a one-slot per-CPU array, as a policy
+# table's is (POLICY_KEY_MAP), not on the stack: every inlined read
+# put 20 more bytes in the frame, and a dual-stack pod hook reading
+# `ipcache6` and `cidrcache6` (an IPv6 ipBlock) outgrew its 512 bytes
+# -- "combined stack size of 2 calls is 560" on a kind cluster. One
+# layout serves the tries and the hashes: a hash is given `ip`. Every
+# IPv6 table emits the declaration, guarded, since more than one path
+# emits tables into an object (the zone's own, masquerade's, the
+# tunnel's).
+V6_KEY_MAP = "fwl_v6_key"
+_V6_KEY_DECL = f"""\
+#ifndef FWL_V6_KEY_DECLARED
+#define FWL_V6_KEY_DECLARED
+struct fwl_v6_key {{
+  __u32 prefixlen;
+  __u8  ip[16];
+}};
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __type(key, __u32);
+  __type(value, struct fwl_v6_key);
+  __uint(max_entries, 1);
+}} {V6_KEY_MAP} SEC(".maps");
+#endif
+"""
+_V6_KEY_BYTES_PTR = _V6_KEY_BYTES.replace("key.ip[", "k->ip[")
+
+
 def _emit_fed_table(trie: str, tid: int, decl, pinned_shared: bool) -> str:
   """The map and lookup helpers for one fed table (TABLES.md).
 
@@ -9788,9 +9828,15 @@ def _emit_fed_table(trie: str, tid: int, decl, pinned_shared: bool) -> str:
     )
     suffix = "v4"
   elif kind in ("cidr6", "ipv6"):
-    init = "{ .prefixlen = 128 }" if lpm else "{}"
     sig = "\n    __u64 hi, __u64 lo"
-    build = f"  {key_type} key = {init};\n" + _V6_KEY_BYTES
+    build = (
+      "  __u32 slot = 0;\n"
+      f"  struct fwl_v6_key *k = bpf_map_lookup_elem(&{V6_KEY_MAP}, "
+      "&slot);\n"
+      "  if (!k) return {miss};\n"
+      + ("  k->prefixlen = 128;\n" if lpm else "")
+      + _V6_KEY_BYTES_PTR
+    )
     suffix = "v6"
   elif kind == "ident":
     sig = "__u32 id"
@@ -9800,10 +9846,14 @@ def _emit_fed_table(trie: str, tid: int, decl, pinned_shared: bool) -> str:
     sig = "__u16 port"
     build = "  __u16 key = port;\n"
     suffix = "port"
+  # The lookup's key: on the stack, or the per-CPU IPv6 slot.
+  keyp = "&key"
+  if kind in ("cidr6", "ipv6"):
+    keyp = "k" if lpm else "k->ip"
   helpers = (
     f"static __always_inline int fwl_tbl_{tid}_{suffix}({sig}) {{\n"
-    f"{build}"
-    f"  return bpf_map_lookup_elem(&{trie}, &key) != 0;\n"
+    f"{build.replace('{miss}', '0')}"
+    f"  return bpf_map_lookup_elem(&{trie}, {keyp}) != 0;\n"
     "}\n"
   )
   if decl.value:
@@ -9811,12 +9861,14 @@ def _emit_fed_table(trie: str, tid: int, decl, pinned_shared: bool) -> str:
       "\n"
       f"static __always_inline __u32 fwl_tbl_{tid}_ident_{suffix}("
       f"{sig}) {{\n"
-      f"{build}"
-      f"  __u32 *v = bpf_map_lookup_elem(&{trie}, &key);\n"
+      f"{build.replace('{miss}', f'{ast.IDENT_MISS}u')}"
+      f"  __u32 *v = bpf_map_lookup_elem(&{trie}, {keyp});\n"
       f"  return v ? *v : {ast.IDENT_MISS}u;\n"
       "}\n"
     )
   head = (key_struct + "\n") if key_struct else ""
+  if kind in ("cidr6", "ipv6"):
+    head = _V6_KEY_DECL + "\n" + head
   return head + _maybe_pin(map_decl, pinned_shared) + "\n" + helpers
 
 
