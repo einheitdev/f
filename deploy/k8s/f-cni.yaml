@@ -88,7 +88,7 @@
 # f_policy_drops_total metric; off by default, and the policy is then
 # exactly what it is without it.
 #
-# Images: replace ghcr.io/einheitdev/f:0.8.0 and f-compiler:0.8.0 with what
+# Images: replace ghcr.io/einheitdev/f:0.8.1 and f-compiler:0.8.1 with what
 # `ci/build.py image` built (and `kind load docker-image`ed) or the
 # release workflow pushed. The agent runs in the compiler image because
 # it compiles (I-B3); fd's image carries no compiler.
@@ -275,7 +275,7 @@ spec:
       terminationGracePeriodSeconds: 30
       initContainers:
         - name: install-cni
-          image: ghcr.io/einheitdev/f:0.8.0
+          image: ghcr.io/einheitdev/f:0.8.1
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "-ec"]
           # Rename into place: a runtime execing the plugin mid-copy
@@ -291,7 +291,7 @@ spec:
             - name: cni-bin
               mountPath: /host/opt/cni/bin
         - name: mount-bpffs
-          image: ghcr.io/einheitdev/f:0.8.0
+          image: ghcr.io/einheitdev/f:0.8.1
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "-ec"]
           # A node whose /sys/fs/bpf is not a bpffs (a kind node, a
@@ -311,7 +311,7 @@ spec:
               mountPath: /sys/fs/bpf
               mountPropagation: Bidirectional
         - name: bootstrap
-          image: ghcr.io/einheitdev/f-compiler:0.8.0
+          image: ghcr.io/einheitdev/f-compiler:0.8.1
           imagePullPolicy: IfNotPresent
           command: ["/usr/bin/f-agent", "--bootstrap"]
           env:
@@ -331,7 +331,7 @@ spec:
               mountPath: /tmp
       containers:
         - name: fd
-          image: ghcr.io/einheitdev/f:0.8.0
+          image: ghcr.io/einheitdev/f:0.8.1
           imagePullPolicy: IfNotPresent
           args: ["/usr/bin/fd", "-c", "/etc/f/fd.yaml", "run"]
           securityContext:
@@ -403,7 +403,7 @@ spec:
               cpu: 100m
               memory: 64Mi
         - name: agent
-          image: ghcr.io/einheitdev/f-compiler:0.8.0
+          image: ghcr.io/einheitdev/f-compiler:0.8.1
           imagePullPolicy: IfNotPresent
           command: ["/usr/bin/f-agent"]
           env:
