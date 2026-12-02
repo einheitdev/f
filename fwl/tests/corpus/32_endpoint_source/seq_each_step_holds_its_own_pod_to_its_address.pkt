@@ -1,0 +1,36 @@
+name: "a step on another pod's veth is held to that pod's address"
+# One node's hook, two pods' veths: a step names the veth it meets by
+# its identity and its addresses, as fd records each. Each pod may send
+# from its own address and not from the other's; an address no longer
+# the endpoint's (the first pod's, once the second's veth is meant) is
+# refused, which only a step that really replaced the addresses can
+# show.
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_ident: 2000
+endpoint_addrs: ["10.244.0.10"]
+sequence:
+  - name: the first pod, from its own address
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+    expected: { bpf_action: allow }
+  - name: the second pod's veth, from the first pod's address
+    endpoint_ident: 2001
+    endpoint_addrs: ["10.244.0.11", "fd00:10:244::11"]
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+    expected: { bpf_action: drop }
+  - name: the second pod, from its own address
+    builder: tcp(src_ip="10.244.0.11", dst_ip="10.244.0.20", dst_port=80)
+    expected: { bpf_action: allow }
+  - name: the second pod, from its own IPv6 address
+    builder: tcp6(src_ip="fd00:10:244::11", dst_ip="fd00:10:244::20", dst_port=80)
+    expected: { bpf_action: allow }
+  - name: back to the first pod, which has no IPv6 address
+    endpoint_ident: 2000
+    endpoint_addrs: ["10.244.0.10"]
+    builder: tcp6(src_ip="fd00:10:244::11", dst_ip="fd00:10:244::20", dst_port=80)
+    expected: { bpf_action: drop }

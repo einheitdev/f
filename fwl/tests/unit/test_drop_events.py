@@ -9,6 +9,7 @@ sides, the `.pkt` loader and the interpreter's model to that, and then
 plant the defects the `42_drop_events` corpus exists to catch and
 require it to go red.
 """
+import hashlib
 import re
 import shutil
 import struct
@@ -244,7 +245,7 @@ class TestTheAbi:
                   size=drop_abi.SIZE, ts=5, zid=0x1234, rule=3, ifindex=9,
                   hook=2, family=4, proto=6, sport=40000, dport=22,
                   src=bytes([10, 0, 0, 1]) + bytes(12),
-                  dst=bytes([10, 0, 0, 2]) + bytes(12))
+                  dst=bytes([10, 0, 0, 2]) + bytes(12), pid=0xABCD1234)
     fields.update(over)
     return struct.pack(drop_abi.FORMAT, *fields.values())
 
@@ -253,7 +254,29 @@ class TestTheAbi:
     assert ev == {"timestamp_ns": 5, "zone_id": 0x1234, "rule_index": 3,
                   "ifindex": 9, "hook": 2, "family": 4, "proto": 6,
                   "src_port": 40000, "dst_port": 22, "src": "10.0.0.1",
-                  "dst": "10.0.0.2"}
+                  "dst": "10.0.0.2", "policy_id": 0xABCD1234}
+
+  def test_a_version_1_record_has_no_policy_id(self):
+    # Version 1 wrote zeros where version 2 writes the policy id; a
+    # reader must not take whatever is there for one.
+    ev = drop_abi.decode(self._record(version=1))
+    assert ev["policy_id"] == 0 and ev["rule_index"] == 3
+
+  def test_the_policy_id_is_the_manifest_digest_cut_to_32_bits(self):
+    text = "endpoints pods\n"
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    assert drop_abi.policy_id_of(text) == int(digest[:8], 16)
+    assert drop_abi.policy_id(digest) == drop_abi.policy_id_of(text)
+    assert drop_abi.policy_id("") == 0
+    program = parser.parse(_POLICY)
+    assert program.source_sha256 == hashlib.sha256(
+      _POLICY.encode()).hexdigest()
+
+  def test_the_object_stamps_its_policy_id(self):
+    files = _bundle(_POLICY)
+    want = f"ev->policy_id = 0x{drop_abi.policy_id_of(_POLICY):08X}u;"
+    stamped = [n for n, c in files.items() if want in c]
+    assert len(stamped) == 2, sorted(files)
 
   def test_an_ipv6_record_decodes(self):
     src = bytes.fromhex("fd000010024400000000000000000010")
@@ -261,7 +284,7 @@ class TestTheAbi:
     assert ev["src"] == "fd00:10:244::10"
 
   @pytest.mark.parametrize("over,match", [
-    ({"magic": 1}, "magic"), ({"version": 2}, "version"),
+    ({"magic": 1}, "magic"), ({"version": 3}, "version"),
     ({"size": 40}, "declares 40 bytes")])
   def test_a_foreign_header_is_refused(self, over, match):
     with pytest.raises(drop_abi.DropAbiError, match=match):
@@ -366,6 +389,34 @@ class TestTheCorpusIsNotVacuous:
     monkeypatch.setattr(emitter, "DROP_EVENT_RETURN",
                         "return fwl_drop_event(ctx, {rule} + 1);")
     statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
+    assert statuses["bpf"] == "fail", statuses
+
+  @pytest.mark.parametrize("path", _RECORDING, ids=lambda p: p.stem)
+  def test_a_model_naming_the_next_rule_goes_red(self, monkeypatch, path):
+    # The interpreter's half of the rule id: a model off by one is red
+    # on every recording case, as the object off by one is.
+    real = interpreter.build_drop_event
+
+    def shifted(program, packet, rule):
+      bumped = rule if rule == drop_abi.RULE_DEFAULT else rule + 1
+      if rule == drop_abi.RULE_DEFAULT:
+        bumped = 0
+      return real(program, packet, bumped)
+    monkeypatch.setattr(interpreter, "build_drop_event", shifted)
+    statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
+    assert statuses["interpreter"] == "fail", statuses
+
+  @_SKIP_NO_BPF
+  @pytest.mark.parametrize("path", _RECORDING, ids=lambda p: p.stem)
+  def test_a_record_of_another_policy_goes_red(self, monkeypatch, path):
+    # A record whose policy id is not its compilation's cannot be
+    # resolved to the rule it names; the oracle refuses it.
+    monkeypatch.setattr(drop_abi, "HELPER_TEMPLATE",
+                        drop_abi.HELPER_TEMPLATE.replace(
+                          "ev->policy_id = 0x{policy_id:08X}u;",
+                          "ev->policy_id = 0x{policy_id:08X}u ^ 1u;"))
+    statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
+    assert statuses["interpreter"] == "pass", statuses
     assert statuses["bpf"] == "fail", statuses
 
   @pytest.mark.parametrize("path", _SUPPRESSING, ids=lambda p: p.stem)

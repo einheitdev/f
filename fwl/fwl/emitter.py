@@ -10276,6 +10276,7 @@ def emit(program: ast.Program, *, split: bool | None = None) -> str:
     split=split, tables=table_decls_by_name(program),
     iface_counts=zone_iface_counts(program.zones),
     endpoints=program.endpoints,
+    policy_id=drop_abi.policy_id(program.source_sha256),
   )
 
 
@@ -10286,8 +10287,12 @@ def _emit_zone_source(
   tables: dict[str, ast.TableDecl] | None = None,
   iface_counts: dict[str, int] | None = None,
   endpoints: list[ast.EndpointsDecl] | None = None,
+  policy_id: int = 0,
 ) -> str:
   """Emit one zone's complete BPF C source.
+
+  `policy_id` is `drop_abi.policy_id` of the unit's source text, which
+  a drop-recording object stamps into every record.
 
   `zp` is a single @xdp block. `pinned_shared` controls whether the
   bpffs-backed maps carry LIBBPF_PIN_BY_NAME (v0.4 § 6.2), and is true
@@ -10630,7 +10635,8 @@ def _emit_zone_source(
   if drop_rate:
     route_helpers += drop_abi.helper(
       zone_name, drop_abi.HOOK_TC_INGRESS
-      if zp.hook.kind == ast.HOOK_TC_INGRESS else drop_abi.HOOK_TC_EGRESS)
+      if zp.hook.kind == ast.HOOK_TC_INGRESS else drop_abi.HOOK_TC_EGRESS,
+      policy_id)
 
   # Tier 2 bucket helpers come after the counter array they may tick
   # the overflow slot in, and before any body that calls them.
@@ -11111,6 +11117,7 @@ def emit_bundle(program: ast.Program) -> dict[str, str]:
       helpers=program.helpers, tables=table_decls_by_name(program),
       iface_counts=zone_iface_counts(program.zones),
       endpoints=program.endpoints,
+      policy_id=drop_abi.policy_id(program.source_sha256),
     )
   # The egress tracker is part of the bundle's map graph, not an extra
   # beside it: it declares the same pinned `conntrack`. Emitting it here

@@ -342,3 +342,44 @@ class TestTheCorpusIsNotVacuous:
     statuses = _statuses(fwl_runner.run_case(pkt.load(_DIR / f"{stem}.pkt")))
     assert statuses["interpreter"] == "pass", statuses
     assert statuses["bpf"] == "fail", statuses
+
+
+class TestAStepNamesItsSender:
+  """A sequence step's `endpoint_addrs`: another pod's veth, one hook."""
+
+  _CASE = _DIR / "seq_each_step_holds_its_own_pod_to_its_address.pkt"
+
+  def test_it_passes_as_written(self):
+    result = fwl_runner.run_case(pkt.load(self._CASE))
+    assert result.passed, [(o.name, o.status, o.detail)
+                           for o in result.oracles]
+
+  def test_an_interpreter_that_keeps_the_first_addresses_goes_red(self):
+    case = pkt.load(self._CASE)
+    kept = dataclasses.replace(case, sequence=tuple(
+      dataclasses.replace(s, endpoint_addrs=None) for s in case.sequence))
+    # The spec still says what the steps' addresses mean; a model that
+    # never changed them admits the second pod's forged frame.
+    kept = dataclasses.replace(kept, sequence=tuple(
+      dataclasses.replace(k, expected=s.expected)
+      for k, s in zip(kept.sequence, case.sequence)))
+    statuses = _statuses(fwl_runner.run_case(kept))
+    assert statuses["interpreter"] == "fail", statuses
+
+  @_SKIP_NO_BPF
+  def test_an_object_whose_maps_keep_the_first_addresses_goes_red(
+      self, monkeypatch):
+    monkeypatch.setattr(
+      fwl_runner, "_source_step_ops",
+      lambda c, p, case: [({}, {}) for _ in case.sequence])
+    statuses = _statuses(fwl_runner.run_case(pkt.load(self._CASE)))
+    assert statuses["interpreter"] == "pass", statuses
+    assert statuses["bpf"] == "fail", statuses
+
+  def test_a_step_with_two_addresses_of_a_family_is_refused(self, tmp_path):
+    text = self._CASE.read_text().replace(
+      '["10.244.0.11", "fd00:10:244::11"]', '["10.244.0.11", "10.0.0.1"]')
+    path = tmp_path / "case.pkt"
+    path.write_text(text)
+    with pytest.raises(ValueError, match="one address per family"):
+      pkt.load(path)
