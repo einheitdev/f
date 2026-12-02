@@ -1,0 +1,29 @@
+name: "a reply's later fragments belong to the connection its first fragment does"
+# What a pod isolated for ingress receives: a large DNS answer. The
+# later fragment is read with its first fragment's ports, so conntrack
+# finds the pod's own query, as it found the first fragment's.
+source_fw: |
+  endpoints pods
+
+  @tc_egress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  allow if pkt.proto == tcp and pkt.dst_port == 80
+  default drop
+
+hook: tc_egress
+state:
+  conntrack:
+    - { src_ip: "10.244.0.10", dst_ip: "10.244.0.30", src_port: 40000, dst_port: 53, proto: udp }
+sequence:
+  - name: "the answer's first fragment: established"
+    builder: udp(src_ip="10.244.0.30", dst_ip="10.244.0.10", src_port=53, dst_port=40000, frag_id=41)
+    expected:
+      bpf_action: allow
+  - name: "its later fragment, read with ports 53 and 40000: established"
+    builder: udp(src_ip="10.244.0.30", dst_ip="10.244.0.10", frag_id=41, frag_offset=24)
+    expected:
+      bpf_action: allow
+  - name: "a later fragment of an answer whose first was never seen: dropped"
+    builder: udp(src_ip="10.244.0.30", dst_ip="10.244.0.10", frag_id=42, frag_offset=24)
+    expected:
+      bpf_action: drop

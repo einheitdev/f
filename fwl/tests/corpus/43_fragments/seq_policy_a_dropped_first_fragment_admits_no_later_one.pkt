@@ -1,0 +1,60 @@
+name: "a later fragment is read with its first fragment's ports only when the rules admitted that one"
+# The first fragment is dropped (its source is banned); the ban is
+# lifted before the later fragment arrives, which a port rule would
+# admit if it were read with the first fragment's port -- it is not,
+# because the first was never admitted. The zone translates Services,
+# whose translation remembers every first fragment it reads: the rules
+# keep entries of their own.
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table banned {
+    kind = cidr4
+    max = 64
+    source = "/var/lib/f/tables/banned.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+
+  @tc_ingress(pods)
+  drop if pkt.src_ip in banned
+  allow if pkt.proto == udp and pkt.dst_port == 53
+  default drop
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+table_data:
+  services: []
+  svc_backends: []
+  banned: ["10.244.0.10/32"]
+sequence:
+  - name: "the first fragment, from a banned source: dropped"
+    builder: udp(src_ip="10.244.0.10", dst_ip="10.244.0.30", src_port=53000, dst_port=53, frag_id=7)
+    expected:
+      bpf_action: drop
+  - name: "the ban lifted, its later fragment still reads no port: dropped"
+    table_del:
+      banned: ["10.244.0.10/32"]
+    builder: udp(src_ip="10.244.0.10", dst_ip="10.244.0.30", frag_id=7, frag_offset=24)
+    expected:
+      bpf_action: drop
+  - name: "the sender's retry, a new datagram: its first fragment is admitted"
+    builder: udp(src_ip="10.244.0.10", dst_ip="10.244.0.30", src_port=53000, dst_port=53, frag_id=8)
+    expected:
+      bpf_action: allow
+  - name: "and its later fragment with it"
+    builder: udp(src_ip="10.244.0.10", dst_ip="10.244.0.30", frag_id=8, frag_offset=24)
+    expected:
+      bpf_action: allow

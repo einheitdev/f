@@ -1884,6 +1884,19 @@ def endpoint_stat_names(c_source: str) -> dict[int, str]:
 #
 # IPv6: a fragment header straight after the fixed header, and no other
 # extension header, is what is read.
+#
+# The rules of a tc block read a fragment through the same table, in
+# entries of their own (`rules` set in the key): whatever admits a first
+# fragment whose transport header is whole -- an allow, a delivery, the
+# default -- remembers what the rules read of it, under the addresses
+# they read it with (`fwl_frag_note`), and the prelude gives a later
+# fragment of that datagram those ports, TCP flags or ICMP type and code
+# (`fwl_frag_rules4` / `fwl_frag_rules6`). A later fragment whose first
+# was not admitted here reads no transport field, which is the
+# tiny-fragment rule as it always was: a rule that admits by port drops
+# it. Their own entries, because a translation remembers every first
+# fragment it reads, admitted or not, and a cut-short one too. An IPv6
+# fragment's protocol is its upper layer's in a tc block.
 FRAG_MAP = "fwl_frag"
 FRAG_MAX = 8192
 
@@ -1899,11 +1912,16 @@ struct fwl_frag_key {{
   __be32 id;
   __u8 proto;
   __u8 family;
-  __u16 pad;
+  // 1: what a tc block's rules admitted; 0: what a translation read.
+  __u8 rules;
+  __u8 pad;
 }};
 
 struct fwl_frag_l4 {{
   __u8 b[4];
+  // The TCP flags (byte 13 of the header), in a rules entry.
+  __u8 flags;
+  __u8 pad[3];
 }};
 
 struct {{
@@ -1994,6 +2012,93 @@ static __always_inline int fwl_frag6(struct ipv6hdr *ip6, void *data_end,
   return fwl_frag_read(&k, later, l4, data_end, off, h);
 }
 """
+
+# The rules' half: a tc block whose prelude reads a transport field.
+_FRAG_RULES_HELPERS = """\
+// The rules' entry of the later IPv4 fragment at `ip` (no options), or
+// NULL: its first fragment was not admitted here.
+static __always_inline struct fwl_frag_l4 *fwl_frag_rules4(
+    struct iphdr *ip) {
+  struct fwl_frag_key k = {};
+  k.saddr[0] = ip->saddr;
+  k.daddr[0] = ip->daddr;
+  k.id = ip->id;
+  k.proto = ip->protocol;
+  k.family = 4;
+  k.rules = 1;
+  return bpf_map_lookup_elem(&fwl_frag, &k);
+}
+
+// The rules' entry of the later IPv6 fragment at `ip6`, whose fragment
+// header is at `fh`, or NULL.
+static __always_inline struct fwl_frag_l4 *fwl_frag_rules6(
+    struct ipv6hdr *ip6, __u8 *fh) {
+  struct fwl_frag_key k = {};
+  __builtin_memcpy(k.saddr, &ip6->saddr, 16);
+  __builtin_memcpy(k.daddr, &ip6->daddr, 16);
+  __builtin_memcpy(&k.id, fh + 4, 4);
+  k.proto = fh[0];
+  k.family = 6;
+  k.rules = 1;
+  return bpf_map_lookup_elem(&fwl_frag, &k);
+}
+
+// Called by whatever admits a packet, before the return: a first
+// fragment -- untagged, IPv4 with no options or IPv6 with a fragment
+// header straight after the fixed header -- whose transport header is
+// whole (TCP's 20 bytes, at least the ports of the others) is
+// remembered for its datagram's later fragments, as the rules read it.
+// Anything else is left alone.
+static __noinline int fwl_frag_note(struct __sk_buff *ctx) {
+  void *data = (void *)(long)ctx->data;
+  void *data_end = (void *)(long)ctx->data_end;
+  struct ethhdr *eth = data;
+  struct fwl_frag_key k = {};
+  struct fwl_frag_l4 v = {};
+  __u8 *l4;
+  if ((void *)(eth + 1) > data_end) return 0;
+  if (eth->h_proto == bpf_htons(ETH_P_IP)) {
+    struct iphdr *ip = (void *)(eth + 1);
+    if ((void *)(ip + 1) > data_end || ip->ihl != 5) return 0;
+    __u16 frag = bpf_ntohs(ip->frag_off);
+    if (!(frag & 0x2000) || (frag & 0x1FFF)) return 0;
+    k.saddr[0] = ip->saddr;
+    k.daddr[0] = ip->daddr;
+    k.id = ip->id;
+    k.proto = ip->protocol;
+    k.family = 4;
+    l4 = (void *)(ip + 1);
+  } else if (eth->h_proto == bpf_htons(ETH_P_IPV6)) {
+    struct ipv6hdr *ip6 = (void *)(eth + 1);
+    if ((void *)(ip6 + 1) > data_end || ip6->nexthdr != 44) return 0;
+    struct fwl_frag6_hdr *fh = (void *)(ip6 + 1);
+    if ((void *)(fh + 1) > data_end) return 0;
+    if (bpf_ntohs(fh->frag_off) & 0xFFF8) return 0;
+    __builtin_memcpy(k.saddr, &ip6->saddr, 16);
+    __builtin_memcpy(k.daddr, &ip6->daddr, 16);
+    k.id = fh->id;
+    k.proto = fh->nexthdr;
+    k.family = 6;
+    l4 = (void *)(fh + 1);
+  } else {
+    return 0;
+  }
+  k.rules = 1;
+  if (k.proto == IPPROTO_TCP) {
+    if ((void *)(l4 + 20) > data_end) return 0;
+    v.flags = l4[13];
+  } else if (!fwl_frag_proto(k.proto) || (void *)(l4 + 4) > data_end) {
+    return 0;
+  }
+  __builtin_memcpy(v.b, l4, 4);
+  bpf_map_update_elem(&fwl_frag, &k, &v, BPF_ANY);
+  return 0;
+}
+"""
+
+# What precedes the return of whatever admits a packet, in an object
+# whose rules read fragments (`_FRAG_RULES_HELPERS`).
+FRAG_NOTE_CALL = "fwl_frag_note(ctx);\n    "
 
 
 # --- Services: translation at the pod's veth --------------------------
@@ -6946,6 +7051,14 @@ _TCP_FLAG_VARS = (
 )
 
 
+def _parses_transport(program: ast.Program) -> bool:
+  """Whether `program`'s prelude parses a transport header: it reads a
+  port, a TCP flag or an ICMP or ICMPv6 field (conntrack reads ports)."""
+  fields = _referenced_fields(program)
+  return (_needs_l4(fields) or _needs_icmp(fields)
+          or _needs_icmp6(fields))
+
+
 def _needs_l4(fields: set[str]) -> bool:
   """True iff any port or TCP-flag field is referenced."""
   return bool(fields & (ast.PORT_FIELDS | ast.TCP_FLAG_FIELDS))
@@ -7031,9 +7144,54 @@ def _stmts_activate_v6(stmts) -> bool:
   return False
 
 
+# TCP flags by their bit in byte 13 of the header, for a later fragment
+# given its first fragment's (`fwl_frag_note`'s `flags`).
+_TCP_FLAG_BITS = {
+  "fin": 0, "syn": 1, "rst": 2, "psh": 3,
+  "ack": 4, "urg": 5, "ece": 6, "cwr": 7,
+}
+
+
+def _frag_rules_reads(fields: set[str], proto: str, indent: str,
+                      v6: bool = False) -> list[str]:
+  """The reads a later fragment is given from its first fragment's rules
+  entry (`fwl_fr`), for `proto` ("tcp", "udp" or "icmp"): the same
+  locals, gated the same way, as the transport header's own parse."""
+  out: list[str] = []
+  if proto in ("tcp", "udp"):
+    reads = []
+    if ast.FIELD_SRC_PORT in fields:
+      reads.append("src_port = ((__u16)fwl_fr->b[0] << 8) | fwl_fr->b[1];")
+    if ast.FIELD_DST_PORT in fields:
+      reads.append("dst_port = ((__u16)fwl_fr->b[2] << 8) | fwl_fr->b[3];")
+    if proto == "tcp":
+      for field_const, c_var, bit in _TCP_FLAG_VARS:
+        if field_const in fields:
+          reads.append(
+            f"{c_var} = (fwl_fr->flags >> {_TCP_FLAG_BITS[bit]}) & 1;")
+    if not reads:
+      return []
+    name = "IPPROTO_TCP" if proto == "tcp" else "IPPROTO_UDP"
+    out.append(f"{indent}if (proto == {name}) {{")
+    out.append(f"{indent}  l4_ok = 1;")
+  else:
+    fam = "icmp6" if v6 else "icmp"
+    reads = []
+    if (ast.FIELD_ICMP6_TYPE if v6 else ast.FIELD_ICMP_TYPE) in fields:
+      reads.append(f"{fam}_type = fwl_fr->b[0];")
+    if (ast.FIELD_ICMP6_CODE if v6 else ast.FIELD_ICMP_CODE) in fields:
+      reads.append(f"{fam}_code = fwl_fr->b[1];")
+    name = "IPPROTO_ICMPV6" if v6 else "IPPROTO_ICMP"
+    out.append(f"{indent}if (proto == {name}) {{")
+    out.append(f"{indent}  {fam}_ok = 1;")
+  out += [f"{indent}  {r}" for r in reads]
+  out.append(f"{indent}}}")
+  return out
+
+
 def _emit_parse_prelude(
   program: ast.Program, early_out: str = "XDP_PASS",
-  ct6: bool | None = None,
+  ct6: bool | None = None, frag_rules: bool = False,
 ) -> str:
   """Emit the packet-parsing prelude.
 
@@ -7059,6 +7217,13 @@ def _emit_parse_prelude(
   zone, which a helper's own prelude is told rather than re-deriving:
   its locals must exist wherever the zone's entry creation names them).
   None derives it from `program`.
+
+  `frag_rules`: a tc block, whose rules read IP fragments through
+  `fwl_frag` (FWL_V04_SPEC.md § IP fragments, "The rules"): a later
+  fragment is given its first fragment's transport fields when that was
+  admitted here, and an IPv6 fragment is read through its fragment
+  header. The object then declares the table and `_FRAG_RULES_HELPERS`
+  whenever this prelude parses a transport header.
   """
   fields = _referenced_fields(program)
   if not fields:
@@ -7290,6 +7455,28 @@ def _emit_parse_prelude(
     # every port, TCP-flag, and ICMP type/code guard fails closed,
     # while pkt.proto / src_ip / dst_ip (read outside this block)
     # still match — exactly what FWL_V01_SPEC:204 specifies.
+    later_block = ""
+    if frag_rules:
+      # A later fragment whose first fragment was admitted here reads
+      # that one's transport fields (`fwl_frag_note`); untagged and with
+      # no options, as the translations read fragments.
+      lines = []
+      if tcp_branch:
+        lines += _frag_rules_reads(fields, "tcp", "            ")
+      if udp_branch:
+        lines += _frag_rules_reads(fields, "udp", "            ")
+      if needs_icmp:
+        lines += _frag_rules_reads(fields, "icmp", "            ")
+      if lines:
+        later = "\n".join(lines)
+        later_block = f""" else if (!fwl_first_frag &&
+                   ip_hlen == sizeof(struct iphdr) &&
+                   l3 == (void *)(eth + 1)) {{
+          struct fwl_frag_l4 *fwl_fr = fwl_frag_rules4(ip);
+          if (fwl_fr) {{
+{later}
+          }}
+        }}"""
     l4_block = f"""
         __u32 ip_hlen = ip->ihl * 4;
         __u8 fwl_first_frag =
@@ -7297,7 +7484,7 @@ def _emit_parse_prelude(
         if (fwl_first_frag && ip_hlen >= sizeof(struct iphdr) &&
             (void *)ip + ip_hlen <= data_end) \
 {{{tcp_block}{udp_block}{icmp_block}
-        }}"""
+        }}{later_block}"""
 
   # v0.4 conntrack lookup, emitted inside the IPv4 branch where `ip` is
   # in scope. Builds the forward + reverse 5-tuple keys from the
@@ -7405,7 +7592,7 @@ def _emit_parse_prelude(
   v6_branch = ""
   if v6_active:
     v6_branch = _emit_v6_branch(fields, needs_l4, needs_tcp, needs_icmp6,
-                                ct6=ct6 and uses_ct)
+                                ct6=ct6 and uses_ct, frag_rules=frag_rules)
 
   # v0.4 VLAN dispatch. Emitted in EVERY prelude (not just programs
   # that read vlan fields) so an existing IPv4/IPv6 rule still matches
@@ -7542,7 +7729,7 @@ def _emit_ct6_block() -> str:
 
 def _emit_v6_branch(
   fields: set[str], needs_l4: bool, needs_tcp: bool,
-  needs_icmp6: bool = False, ct6: bool = False,
+  needs_icmp6: bool = False, ct6: bool = False, frag_rules: bool = False,
 ) -> str:
   """Emit the IPv6 parse branch for the dual-stack prelude (v0.2).
 
@@ -7556,6 +7743,12 @@ def _emit_v6_branch(
 
   `ct6`: the object tracks IPv6 flows, so the branch probes `conntrack6`
   exactly as the IPv4 branch probes `conntrack` (`_emit_ct6_block`).
+
+  `frag_rules` (a tc block): a fragment header straight after the fixed
+  header of an untagged frame is read through. The protocol is its next
+  header; a first fragment's transport header is parsed behind it, and a
+  later fragment is given its first fragment's fields when that was
+  admitted here (`fwl_frag_rules6`), and reads none otherwise.
   """
   reads: list[str] = []
   if ast.FIELD_SRC_IP6 in fields:
@@ -7581,7 +7774,9 @@ def _emit_v6_branch(
     read_block = "\n" + read_block
 
   # IPv6 L4 parse: fixed offset, TCP/UDP only. Extension headers
-  # (next_header in {0, 43, 44, ...}) leave L4 fields at zero.
+  # (next_header in {0, 43, 44, ...}) leave L4 fields at zero -- except,
+  # in a tc block, a fragment header (`frag_rules`).
+  l4_at = "(void *)fwl_l4" if frag_rules else "(void *)(ip6 + 1)"
   l4_block = ""
   if needs_l4:
     port_tcp: list[str] = []
@@ -7603,7 +7798,7 @@ def _emit_v6_branch(
     if tcp_branch:
       tcp_block = f"""
         if (proto == IPPROTO_TCP) {{
-          struct tcphdr *tcp = (void *)(ip6 + 1);
+          struct tcphdr *tcp = {l4_at};
           if ((void *)(tcp + 1) <= data_end) {{
             l4_ok = 1;
 {tcp_branch}
@@ -7613,7 +7808,7 @@ def _emit_v6_branch(
     if udp_branch:
       udp_block = f"""
         if (proto == IPPROTO_UDP) {{
-          struct udphdr *udp = (void *)(ip6 + 1);
+          struct udphdr *udp = {l4_at};
           if ((void *)(udp + 1) <= data_end) {{
             l4_ok = 1;
 {udp_branch}
@@ -7634,13 +7829,50 @@ def _emit_v6_branch(
     icmp6_read_block = "\n".join(icmp6_reads)
     icmp6_block = f"""
         if (proto == IPPROTO_ICMPV6) {{
-          struct fwl_icmphdr *icmp6 = (void *)(ip6 + 1);
+          struct fwl_icmphdr *icmp6 = {l4_at};
           if ((void *)(icmp6 + 1) <= data_end) {{
             icmp6_ok = 1;
 {icmp6_read_block}
           }}
         }}"""
   l4_block = l4_block + icmp6_block
+  frag_head = ""
+  if frag_rules and l4_block:
+    # A fragment header: its next header is the protocol; a first
+    # fragment's transport header follows it, a later fragment has none
+    # and reads its first fragment's, if that was admitted here.
+    lines = []
+    if needs_l4:
+      lines += _frag_rules_reads(fields, "tcp", "              ")
+      lines += _frag_rules_reads(fields, "udp", "              ")
+    if needs_icmp6:
+      lines += _frag_rules_reads(fields, "icmp", "              ", v6=True)
+    later = "\n".join(lines)
+    frag_head = f"""
+        __u8 *fwl_l4 = (void *)(ip6 + 1);
+        __u8 fwl_later = 0;
+        if (proto == 44 && l3 == (void *)(eth + 1) &&
+            (void *)(fwl_l4 + 8) <= data_end) {{
+          proto = fwl_l4[0];
+          fwl_later = ((((__u16)fwl_l4[2] << 8) | fwl_l4[3]) & 0xFFF8) != 0;
+          if (fwl_later) {{
+            struct fwl_frag_l4 *fwl_fr = fwl_frag_rules6(ip6, fwl_l4);
+            if (fwl_fr) {{
+{later}
+            }}
+          }}
+          fwl_l4 += 8;
+        }}"""
+    l4_block = f"""
+        if (!fwl_later) {{{l4_block}
+        }}"""
+  elif frag_rules:
+    # Nothing behind it is read; the protocol still is.
+    frag_head = """
+        if (proto == 44 && l3 == (void *)(eth + 1) &&
+            (void *)((__u8 *)(ip6 + 1) + 8) <= data_end)
+          proto = *(__u8 *)(ip6 + 1);"""
+  l4_block = frag_head + l4_block
   if ct6:
     l4_block += _emit_ct6_block()
 
@@ -9342,6 +9574,7 @@ def _emit_helper_function(
   zp: ast.ZoneProgram,
   ct_create: str,
   zone_name: str | None,
+  frag_rules: bool = False,
 ) -> str:
   """Emit one helper `def` as a `static __noinline` BPF function (v0.4
   § 6.5).
@@ -9354,7 +9587,7 @@ def _emit_helper_function(
   """
   synth = _synth_unit(zp, func)
   prelude = _emit_parse_prelude(synth, early_out="FWL_CONTINUE",
-                                ct6=_tracks_v6(zp))
+                                ct6=_tracks_v6(zp), frag_rules=frag_rules)
   body, _ = _emit_tier2_body(
     names, func, counter_slots, synth, ct_create, zone_name
   )
@@ -9530,7 +9763,7 @@ def _emit_zone_source(
   # account for helper usage — the maps are declared once, shared by the
   # body and its `static __noinline` helper functions.
   units = [zp] + [_synth_unit(zp, h) for h in reachable]
-  prelude = _emit_parse_prelude(zp)
+  prelude = _emit_parse_prelude(zp, frag_rules=target.is_tc)
   rl_maps = _emit_rl_maps(zp, names, pinned_shared)
   geoip_block = _emit_geoip_maps_and_helpers(zp, names)
   table_block = _emit_table_maps_and_helpers(
@@ -9619,6 +9852,12 @@ def _emit_zone_source(
   if any(_program_uses_flow(u) for u in units):
     conntrack_decl += "\n" + _maybe_pin(_FLOW_DECL, pinned_shared)
   ct_create = _emit_ct_create(ct6=ct6) if uses_ct else ""
+  # IP fragments: in a tc object whose rules read a transport field, a
+  # first fragment is remembered by whatever admits it, as conntrack
+  # state is created, for its datagram's later fragments.
+  frag_reads = target.is_tc and any(_parses_transport(u) for u in units)
+  if frag_reads:
+    ct_create += FRAG_NOTE_CALL
   redirect_create = ct_create if deliveries else ""
 
   # The bundle-wide half (fwl_nat, fwl_nat_stats) and this zone's own
@@ -9721,7 +9960,8 @@ def _emit_zone_source(
   )
   helper_defs = "".join(
     _emit_helper_function(
-      names, h, counter_slots, zp, ct_create, zone_name
+      names, h, counter_slots, zp, ct_create, zone_name,
+      frag_rules=target.is_tc,
     )
     + "\n"
     for h in reachable
@@ -9776,9 +10016,11 @@ def _emit_zone_source(
   svc6 = svc_zone is not None and svc_zone.services6 is not None
   # IP fragments: every parse of either translation reads through them.
   frag_decl = ""
-  if svc_zone is not None or masq_zone is not None:
+  if svc_zone is not None or masq_zone is not None or frag_reads:
     frag_decl = _maybe_pin(_FRAG_DECL, pinned_shared)
     route_helpers += _FRAG_HELPERS
+  if frag_reads:
+    route_helpers += _FRAG_RULES_HELPERS
   if svc_zone is not None:
     svc_decl, svc_helpers = _emit_services(
       svc_zone, tables or {}, zp.hook.kind, pinned_shared)

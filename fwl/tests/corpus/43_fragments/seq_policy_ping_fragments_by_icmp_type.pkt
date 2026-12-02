@@ -1,0 +1,23 @@
+name: "a later ICMP fragment is read with its first fragment's type"
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow if pkt.proto == icmp and pkt.icmp.type == 8 and pkt.icmp.code == 0
+  default drop
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+sequence:
+  - name: "a large echo request's first fragment: admitted"
+    builder: icmp(src_ip="10.244.0.10", dst_ip="10.244.0.30", type=8, frag_id=31)
+    expected:
+      bpf_action: allow
+  - name: "its later fragment, read as an echo request: admitted"
+    builder: icmp(src_ip="10.244.0.10", dst_ip="10.244.0.30", frag_id=31, frag_offset=24)
+    expected:
+      bpf_action: allow
+  - name: "a later fragment whose first was never seen: dropped"
+    builder: icmp(src_ip="10.244.0.10", dst_ip="10.244.0.30", frag_id=32, frag_offset=24)
+    expected:
+      bpf_action: drop

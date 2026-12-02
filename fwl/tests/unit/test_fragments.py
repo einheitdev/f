@@ -424,3 +424,232 @@ class TestTheCorpusIsNotVacuous:
     text = getattr(emitter, which)
     assert text.count(cut) == 1, (which, cut)
     monkeypatch.setattr(emitter, which, text.replace(cut, paste))
+
+
+# --- the rules: a later fragment read with its first fragment's fields ---
+
+
+_POLICY = _cases("seq_policy_")
+
+
+def _policy(stem: str) -> Path:
+  return _DIR / f"{stem}.pkt"
+
+
+class TestRulesModel:
+  """`frag_rules_view`, the model of the rules' half of `fwl_frag`."""
+
+  _FIRST = ('udp(src_ip="10.0.0.1", dst_ip="10.0.0.2", src_port=1000, '
+            'dst_port=53, frag_id=7)')
+  _LATER = ('udp(src_ip="10.0.0.1", dst_ip="10.0.0.2", frag_id=7, '
+            'frag_offset=24)')
+
+  def test_a_first_fragment_is_remembered_only_when_admitted(self):
+    frags: dict = {}
+    view, note = interpreter.frag_rules_view(_build(self._FIRST).fields,
+                                             frags)
+    assert view["dst_port"] == 53 and note is not None
+    # Reading it remembers nothing: an admit does.
+    assert frags == {}
+    later, _ = interpreter.frag_rules_view(_build(self._LATER).fields,
+                                           frags)
+    assert "dst_port" not in later
+    frags[note[0]] = note[1]
+    later, again = interpreter.frag_rules_view(_build(self._LATER).fields,
+                                               frags)
+    assert (later["src_port"], later["dst_port"]) == (1000, 53)
+    assert again is None
+
+  def test_the_rules_keep_entries_apart_from_the_translations(self):
+    frags: dict = {}
+    interpreter.frag_view(_build(self._FIRST).fields, frags)
+    later, _ = interpreter.frag_rules_view(_build(self._LATER).fields,
+                                           frags)
+    assert "dst_port" not in later
+
+  def test_an_ipv6_fragment_is_read_through_its_header(self):
+    first = _build('tcp6(src_ip="fd00::1", dst_ip="fd00::2", src_port=9, '
+                   'dst_port=80, syn=true, frag_id=5)').fields
+    assert first["proto"] == pkt.FRAG6_PROTO and "dst_port" not in first
+    view, note = interpreter.frag_rules_view(first, {})
+    assert view["proto"] == "tcp" and view["dst_port"] == 80
+    assert view["syn"] is True and note is not None
+    later = _build('tcp6(src_ip="fd00::1", dst_ip="fd00::2", frag_id=5, '
+                   'frag_offset=24)').fields
+    view, _ = interpreter.frag_rules_view(later, {note[0]: note[1]})
+    assert view["proto"] == "tcp" and view["syn"] is True
+    unknown, _ = interpreter.frag_rules_view(later, {})
+    assert unknown["proto"] == "tcp" and "syn" not in unknown
+
+  def test_what_is_not_read(self):
+    for text in (
+        'udp(src_ip="10.0.0.1", dst_ip="10.0.0.2", dst_port=53)',
+        'udp(src_ip="10.0.0.1", dst_ip="10.0.0.2", dst_port=53, '
+        'frag_id=7, vlan_id=10)',
+        'udp(src_ip="10.0.0.1", dst_ip="10.0.0.2", dst_port=53, '
+        'frag_id=7, ihl=6)'):
+      packet = _build(text).fields
+      assert interpreter.frag_rules_view(packet, {}) == (packet, None)
+
+  def test_a_translated_first_fragment_is_read_with_its_new_ports(self):
+    work = _build(self._FIRST).fields
+    view, later = interpreter.frag_view(work, {})
+    rewrite = {"dst_ip": "10.0.0.3", "dst_port": 5353}
+    seen, _ = interpreter.frag_result(work, view, later,
+                                      {**view, **rewrite}, rewrite)
+    view, note = interpreter.frag_rules_view(seen, {})
+    assert view["dst_port"] == 5353 and note[1]["dst_port"] == 5353
+
+
+class TestRulesEmitter:
+  """Which objects read fragments for their rules, and where they note
+  a first one."""
+
+  _PORTS = ("endpoints pods\n@tc_ingress(pods)\n"
+            "allow if pkt.proto == udp and pkt.dst_port == 53\n"
+            "default drop\n")
+
+  def test_a_tc_object_reading_ports_declares_the_table(self):
+    files = emitter.emit_bundle(_program(self._PORTS))
+    text = files["pods.tc_ingress.bpf.c"]
+    assert text.count("} fwl_frag SEC(") == 1
+    assert "fwl_frag_rules4(ip)" in text
+    assert "fwl_frag_rules6(" in text
+    # The admit notes, before its return; the default drop does not.
+    assert text.count("fwl_frag_note(ctx);\n    return TC_ACT_OK;") == 1
+    assert "fwl_frag_note(ctx);\n    return TC_ACT_SHOT;" not in text
+
+  def test_an_xdp_object_keeps_the_tiny_fragment_rule_alone(self):
+    text = emitter.emit(_program(
+      "@xdp(eth0)\nallow if pkt.proto == udp and pkt.dst_port == 53\n"
+      "default drop\n"))
+    assert "fwl_frag" not in text
+
+  def test_a_tc_object_reading_no_transport_field_has_no_table(self):
+    files = emitter.emit_bundle(_program(
+      "endpoints pods\n@tc_ingress(pods)\n"
+      "allow if pkt.dst_ip6 == fd00::1\ndefault drop\n"))
+    text = files["pods.tc_ingress.bpf.c"]
+    assert "fwl_frag" not in text
+    # It still reads an IPv6 fragment's protocol through the header.
+    assert "proto = *(__u8 *)(ip6 + 1);" in text
+
+
+class TestTheRulesCorpusIsNotVacuous:
+  """Plant each defect in one oracle, require that oracle to go red."""
+
+  def test_there_are_enough_cases(self):
+    assert len(_POLICY) >= 7
+
+  # The interpreter.
+
+  @pytest.mark.parametrize("path", _POLICY, ids=lambda p: p.stem)
+  def test_an_interpreter_that_reads_no_later_fragment_goes_red(
+      self, monkeypatch, path):
+    monkeypatch.setattr(interpreter, "frag_rules_view",
+                        lambda packet, frags: (packet, None))
+    statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
+    assert statuses["interpreter"] == "fail", statuses
+
+  def test_an_interpreter_remembering_what_it_did_not_admit_goes_red(
+      self, monkeypatch):
+    real = interpreter.frag_rules_view
+
+    def eager(packet, frags):
+      view, note = real(packet, frags)
+      if note is not None:
+        frags[note[0]] = note[1]
+      return view, note
+    monkeypatch.setattr(interpreter, "frag_rules_view", eager)
+    statuses = _statuses(fwl_runner.run_case(pkt.load(_policy(
+      "seq_policy_a_dropped_first_fragment_admits_no_later_one"))))
+    assert statuses["interpreter"] == "fail", statuses
+
+  def test_an_interpreter_giving_a_later_fragment_no_flags_goes_red(
+      self, monkeypatch):
+    real = interpreter.frag_rules_view
+
+    def flagless(packet, frags):
+      view, note = real(packet, frags)
+      if packet.get("_frag_offset"):
+        view = {k: v for k, v in view.items() if k != "syn"}
+      return view, note
+    monkeypatch.setattr(interpreter, "frag_rules_view", flagless)
+    statuses = _statuses(fwl_runner.run_case(pkt.load(_policy(
+      "seq_policy_tcp_fragments_carry_their_firsts_flags"))))
+    assert statuses["interpreter"] == "fail", statuses
+
+  # The emitted program.
+
+  @_SKIP_NO_BPF
+  @pytest.mark.parametrize("path", _POLICY, ids=lambda p: p.stem)
+  def test_an_object_that_never_notes_goes_red(self, monkeypatch, path):
+    monkeypatch.setattr(emitter, "FRAG_NOTE_CALL", "")
+    statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
+    assert statuses["interpreter"] == "pass", statuses
+    assert statuses["bpf"] == "fail", statuses
+
+  @_SKIP_NO_BPF
+  @pytest.mark.parametrize("stem,cut,paste", [
+    # The note writes nothing.
+    ("seq_policy_udp_port_admits_every_fragment",
+     "  bpf_map_update_elem(&fwl_frag, &k, &v, BPF_ANY);\n", ""),
+    # The rules read the translations' entries: what the Services
+    # translation remembered of a first fragment the rules dropped.
+    ("seq_policy_a_dropped_first_fragment_admits_no_later_one",
+     "  k.family = 4;\n  k.rules = 1;\n  return", "  k.family = 4;\n"
+     "  return"),
+    # The identification out of the key, in either family.
+    ("seq_policy_udp_port_admits_every_fragment",
+     "  k.daddr[0] = ip->daddr;\n  k.id = ip->id;\n  k.proto = ip->protocol;"
+     "\n  k.family = 4;\n  k.rules = 1;\n  return",
+     "  k.daddr[0] = ip->daddr;\n  k.proto = ip->protocol;"
+     "\n  k.family = 4;\n  k.rules = 1;\n  return"),
+    ("seq_policy_udp6_port_admits_every_fragment",
+     "  __builtin_memcpy(&k.id, fh + 4, 4);\n", ""),
+    # A TCP first fragment's flags not remembered.
+    ("seq_policy_tcp_fragments_carry_their_firsts_flags",
+     "    v.flags = l4[13];\n", ""),
+    # Noted whatever the protocol: an ICMP first fragment's type lost.
+    ("seq_policy_ping_fragments_by_icmp_type",
+     "  __builtin_memcpy(v.b, l4, 4);\n", ""),
+  ])
+  def test_a_broken_rules_path_fails_on_bpf(self, monkeypatch, stem, cut,
+                                            paste):
+    text = emitter._FRAG_RULES_HELPERS
+    assert text.count(cut) == 1, cut
+    monkeypatch.setattr(emitter, "_FRAG_RULES_HELPERS",
+                        text.replace(cut, paste))
+    statuses = _statuses(fwl_runner.run_case(pkt.load(_policy(stem))))
+    assert statuses["interpreter"] == "pass", statuses
+    assert statuses["bpf"] == "fail", statuses
+
+  @_SKIP_NO_BPF
+  @pytest.mark.parametrize("stem,cut,paste", [
+    # A later IPv6 fragment's payload parsed as its transport header.
+    ("seq_policy_udp6_port_admits_every_fragment",
+     "fwl_later = ((", "fwl_later = 0 & (("),
+    # An IPv6 fragment's protocol read as the fragment header.
+    ("seq_policy_udp6_port_admits_every_fragment",
+     "          proto = fwl_l4[0];\n", ""),
+  ])
+  def test_a_broken_prelude_fails_on_bpf(self, monkeypatch, stem, cut,
+                                         paste):
+    real = emitter._emit_parse_prelude
+
+    def broken(*args, **kwargs):
+      text = real(*args, **kwargs)
+      return text.replace(cut, paste)
+    monkeypatch.setattr(emitter, "_emit_parse_prelude", broken)
+    statuses = _statuses(fwl_runner.run_case(pkt.load(_policy(stem))))
+    assert statuses["interpreter"] == "pass", statuses
+    assert statuses["bpf"] == "fail", statuses
+
+  @_SKIP_NO_BPF
+  def test_an_object_reading_the_wrong_flag_goes_red(self, monkeypatch):
+    monkeypatch.setattr(emitter, "_TCP_FLAG_BITS",
+                        {k: 7 for k in emitter._TCP_FLAG_BITS})
+    statuses = _statuses(fwl_runner.run_case(pkt.load(_policy(
+      "seq_policy_tcp_fragments_carry_their_firsts_flags"))))
+    assert statuses["interpreter"] == "pass", statuses
+    assert statuses["bpf"] == "fail", statuses
