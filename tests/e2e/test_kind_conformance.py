@@ -267,3 +267,71 @@ def test_e2e_argv_dual_stack(tmp_path):
                                       tmp_path / "r", 2)]
   assert f"--ginkgo.focus={kc.ginkgo_focus(suites)}" in argv
   assert f"--ginkgo.skip={kc.ginkgo_skip(skips)}" in argv
+
+
+def test_kind_config_ipv6_only():
+  """IPv6 subnets alone, with or without node storage; never both
+  families' options at once."""
+  text = kc.kind_config(ipv6_only=True)
+  assert "  ipFamily: ipv6\n" in text
+  assert "podSubnet: fd00:10:244::/56\n" in text
+  assert "serviceSubnet: fd00:10:96::/112\n" in text
+  assert "10.244." not in text and "10.96." not in text
+  both = kc.kind_config("/data/n", ipv6_only=True)
+  assert "ipFamily: ipv6" in both
+  assert both.count("containerPath: /var/lib/containerd") == 2
+  try:
+    kc.kind_config(dual_stack=True, ipv6_only=True)
+  except ValueError:
+    pass
+  else:
+    raise AssertionError("dual-stack and IPv6-only at once was accepted")
+
+
+def test_ipv6_only_selection():
+  """On an IPv6-only cluster the two suites' IPv6 specs run, the
+  dual-stack ones are skipped (with the reason that says why), and
+  everything else listed stays skipped."""
+  suites, skips = kc.selection(ipv6_only=True)
+  assert suites == kc.SUITES
+  assert kc.skip_reason(SVC6, skips) is None
+  assert kc.skip_reason(DUAL, skips).startswith("dual stack")
+  assert kc.skip_reason(DUAL_LB, skips).startswith("dual stack")
+  assert kc.skip_reason(SCTP, skips).startswith("SCTP")
+  assert kc.skip_reason(NETPOL, skips) is None
+  assert kc.skip_reason(DISRUPT, skips) is not None
+  assert kc.skip_reason("[sig-network] Services x [Feature:Foo]", skips)
+  focus, skip = kc.ginkgo_focus(suites), kc.ginkgo_skip(skips)
+  assert "(?=" not in skip and "(?!" not in skip
+  for name in (NETPOL, SCTP, SVC, DUAL, SVC6, OTHER, EXTIP, LB, DISRUPT):
+    runs = bool(re.search(focus, name)) and not re.search(skip, name)
+    want = (kc.suite_of(name, suites) is not None
+            and kc.skip_reason(name, skips) is None)
+    assert runs == want, name
+
+
+def test_e2e_argv_ipv6_only(tmp_path):
+  """--ipv6-only selects the IPv6-only list."""
+  class Args:
+    """The options e2e_argv reads."""
+    procs, timeout, focus, kubectl = 4, "1h", "", "/opt/k/kubectl"
+    dual_stack, ipv6_only = False, True
+  suites, skips = kc.selection(ipv6_only=True)
+  argv = [str(a) for a in kc.e2e_argv("e2e.test", "ginkgo", Args, tmp_path,
+                                      tmp_path / "r", 2)]
+  assert f"--ginkgo.focus={kc.ginkgo_focus(suites)}" in argv
+  assert f"--ginkgo.skip={kc.ginkgo_skip(skips)}" in argv
+
+
+def test_check_args():
+  """IPv6-only is natively routed and single-family; the rest runs."""
+  class Args:
+    """The options check_args reads."""
+    dual_stack, ipv6_only, routing = False, False, "tunnel"
+  assert kc.check_args(Args) is None
+  Args.ipv6_only = True
+  assert "--routing native" in kc.check_args(Args)
+  Args.routing = "native"
+  assert kc.check_args(Args) is None
+  Args.dual_stack = True
+  assert "one or the other" in kc.check_args(Args)
