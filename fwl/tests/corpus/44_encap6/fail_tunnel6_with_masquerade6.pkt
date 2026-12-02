@@ -1,0 +1,21 @@
+name: "a tunnel6 zone masquerades nothing"
+source_fw: |
+  table nodes6 {
+    kind = cidr6
+    value = ipv4
+    max = 8
+    source = "nodes6.txt"
+  }
+  table c6 {
+    kind = cidr6
+    max = 8
+    source = "c6.txt"
+  }
+  endpoints overlay { tunnel6 = nodes6 masquerade6 = c6 }
+
+test_packet:
+  builder: tcp6(src_ip="fd00::1", dst_port=80)
+
+expected:
+  compiles: false
+  compile_error_pattern: "tunnel6 = nodes6 and masquerade6"

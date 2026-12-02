@@ -1,0 +1,23 @@
+name: "a tunnel carries the sender's identity: the IPv6 destination's cannot be read through it"
+source_fw: |
+  table ipcache6 {
+    kind = cidr6
+    value = ident
+    max = 8
+    source = "ipcache6.txt"
+  }
+  table s {
+    kind = ident
+    max = 8
+    source = "s.txt"
+  }
+  endpoints pods
+  @tc_egress(pods)
+  allow if ident(pkt.dst_ip6, ipcache6, tunnel) in s
+
+test_packet:
+  builder: tcp6(src_ip="fd00::1", dst_port=80)
+
+expected:
+  compiles: false
+  compile_error_pattern: "only pkt.src_ip or pkt.src_ip6"

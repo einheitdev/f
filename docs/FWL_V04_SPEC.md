@@ -1666,7 +1666,7 @@ default allow
 | `service`, `backend` | a Service frontend; a backend of a service number | hash | never: read by the zone that names them (§ Services) | `10.96.0.10:53/udp=7`; `7/10.244.1.20:5353` |
 | `origin`, `origin6` | a service number and a source prefix | LPM trie | never: read by the zone through its frontend table's `origins` (§ Services, "Origins") | `7/203.0.113.0/24=7` |
 
-`value = ident` is valid on the four address kinds and makes every entry map its key to a u32 identity; such a table is read with `ident()` (below) and still answers `in` (any covering entry). `value = ipv4` is valid on `cidr4` and `ipv4` and maps each key to an IPv4 address -- a tunnel endpoint, the node map an endpoints zone's `tunnel` reads (§ Encapsulation) -- written `10.244.1.0/24=172.18.0.3`, held as the same host-order u32 an identity is, 0.0.0.0 refused as identity 0 is; `ident()` refuses it, because what it holds is not an identity. `value` is refused on `port` and `ident`, beside `ttl`, and with any other type: an identity keyed by an identity is not a question any rule asks, and a value type nobody implemented must not parse.
+`value = ident` is valid on the four address kinds and makes every entry map its key to a u32 identity; such a table is read with `ident()` (below) and still answers `in` (any covering entry). `value = ipv4` is valid on the four address kinds and maps each key to an IPv4 address -- a tunnel endpoint, the node map an endpoints zone's `tunnel` (IPv4 keys) or `tunnel6` (IPv6 keys) reads (§ Encapsulation) -- written `10.244.1.0/24=172.18.0.3`, held as the same host-order u32 an identity is, 0.0.0.0 refused as identity 0 is; `ident()` refuses it, because what it holds is not an identity. `value` is refused on `port` and `ident`, beside `ttl`, and with any other type: an identity keyed by an identity is not a question any rule asks, and a value type nobody implemented must not parse.
 
 Exactly one of `source` (a **fed** table: its contents are a file on the box) and `ttl` (a **learned** table: rules write it with `remember`, CONVERSATIONAL_RULES.md) is given. A learned table is `ipv4` or `ipv6`: a rule has one address to remember. `writable` is valid only on a fed table and takes `true` or `false`; `writable` beside `ttl` is a compile error, because a learned table already has a writer and a second one would hand entries a lifetime no rule gave them.
 
@@ -2585,7 +2585,8 @@ allow if ident(pkt.src_ip, ipcache, tunnel) in s_frontend and pkt.proto == tcp a
 - `tunnel = <table>` names the node map: a fed `cidr4` (or `ipv4`) table with `value = ipv4`, holding every node's podCIDR and every node's own address (as a `/32`), each mapped to that node's address. The same on every node: a node is in its own map.
 - The zone's endpoint is a **collect_md tunnel device** -- `ip link add f_vxlan type vxlan external dstport 8472 nolearning`, ARP off -- attached like any endpoint (`endpoint attach f_vxlan 2 zone overlay`, as remote-node, with no address). The kernel does the UDP/IP encapsulation, GSO and checksums; the programs only say where each packet goes and what it carries.
 - A tunnel zone checks no source in the pods' sense (its decapsulation is the check; `source_check = on` is refused), translates no Service and masquerades nothing (`services`, `masquerade`, `snat_remote` beside `tunnel` are refused): what crosses it was already judged and translated at the pods' and the uplink's zones. It is given both hooks.
-- `ident(pkt.src_ip, <table>, tunnel)` is the identity a tunnel carried for this packet, when a tunnel zone on this node decapsulated it, and `ident(pkt.src_ip, <table>)` otherwise. Only `pkt.src_ip` (a tunnel carries the sender's identity), only in a tc block (the stamp is on an skb), never in a helper (which an `@xdp` block may call).
+- `tunnel6 = <table>` names the IPv6 node map, beside or instead of `tunnel` (§ IPv6 over the tunnel, below). A zone that names either is a tunnel zone, and every rule of this list holds for it.
+- `ident(pkt.src_ip, <table>, tunnel)` is the identity a tunnel carried for this packet, when a tunnel zone on this node decapsulated it, and `ident(pkt.src_ip, <table>)` otherwise; `ident(pkt.src_ip6, <table>, tunnel)` the same for an IPv6 sender. Only a source address (a tunnel carries the sender's identity), only in a tc block (the stamp is on an skb), never in a helper (which an `@xdp` block may call).
 
 ### Decisions, and why
 
@@ -2617,9 +2618,50 @@ The stamp: `mark = (ident & 0xFFFF) << 16 | 0x0A00 | (ident >> 16) & 0xFF`; a ma
 
 MTU: the outer IPv4, UDP and VXLAN headers and the inner Ethernet header are 50 bytes, so a device on a 1500-byte uplink has an MTU of 1450 and so do the pods (f-cni's `mtu`, which the agent sets).
 
+### IPv6 over the tunnel: `tunnel6`
+
+```fwl
+table nodes6 {                      # the IPv6 node map
+  kind = cidr6
+  value = ipv4                      # IPv6 podCIDR or node address -> the node's IPv4 endpoint
+  max = 8192
+  source = "/var/lib/f/tables/nodes6.txt"
+  writable = true
+}
+
+endpoints overlay { tunnel = nodes tunnel6 = nodes6 }
+
+@tc_egress(pods)                    # a remote IPv6 sender, as its node carried it
+allow if ident(pkt.src_ip6, ipcache6, tunnel) in s_frontend
+```
+
+A dual-stack cluster's pods send IPv6 across the same device and the same IPv4 underlay as IPv4: the inner packet is IPv6, the outer header IPv4 between the two nodes' addresses, the VNI the sender's identity. `tunnel6` names a fed `cidr6` (or `ipv6`) table with `value = ipv4`: every node's IPv6 podCIDR and every node's own IPv6 address (as a `/128`), each mapped to that node's IPv4 tunnel endpoint -- the value `tunnel`'s map gives the same node. A zone may name `tunnel6` alone; each family crosses only if its map is named, and the other is refused (`not_ip`). A zone with `tunnel` alone emits exactly what it did before `tunnel6` existed, and so does every policy that reads no `ident(pkt.src_ip6, t, tunnel)`.
+
+At **`@tc_egress`**, an untagged IPv6 frame is given its key when:
+
+1. the IPv6 node map covers its destination (`no_node` otherwise): the node is the outer destination;
+2. its source is an address `fd` recorded for a local endpoint (`fwl_ep_addr6`) with any identity but host -- the identity it carries; or, failing that, an address the IPv6 node map covers -- **remote-node** (2), a node's own address, which the uplink zone records as host or which nothing records (`no_source` for neither);
+3. the destination's node is not the source's (`local`), and the identity fits 24 bits and is not 0 (`bad_ident`).
+
+Then the key is IPv4's: the node as `remote_ipv4`, the identity as `tunnel_id`, TTL 64, flags 0.
+
+Why the identity rule differs from IPv4's. IPv4 recognises a node's own address because the node map maps it to itself; the IPv6 map's value is an IPv4 address, never the IPv6 source, so that test cannot be written. The endpoint record says who a pod is; anything else the IPv6 map covers is carried as remote-node. That includes a packet of another node's pod routed through this one (IPv4 refuses it as `no_source`): it is carried as remote-node from this node, and the receiver, whose node map files that source under the other node, refuses it as `bad_source`. A node still vouches only for its own pods and its own address, end to end.
+
+At **`@tc_ingress`**, the key is read as for IPv4 (an IPv4 underlay: flags 0); an IPv6 inner packet's source must be an address the IPv6 node map files under the key's `remote_ipv4` (`bad_source`), and the identity, the stamp and `PACKET_HOST` are IPv4's. `redirect to pods` delivers it by its IPv6 destination (IV-A3).
+
+MTU: the outer header is IPv4, so the overhead is IPv4's 50 bytes for an IPv6 inner packet too.
+
+**The underlay family is the node map's value family.** `value = ipv4` is an IPv4 underlay. An IPv6 underlay -- nodes with IPv6 addresses only -- is a node map with `value = ipv6` (16 bytes), keyed with `BPF_F_TUNINFO_IPV6` and `remote_ipv6`, read back the same way at `@tc_ingress`, with 70 bytes of overhead (outer IPv6 40, UDP 8, VXLAN 8, inner Ethernet 14); the collect_md device already opens both an IPv4 and an IPv6 socket. Designed, not built: `value = ipv6` does not parse, and `fd`'s table values are u32s.
+
+`fwl/tests/corpus/44_encap6`: 38 cases -- 16 encapsulations (TCP, UDP, ICMPv6 echo, the node's own IPv6 address recorded as host and not recorded at all, another node's IPv6 address, the longest IPv6 prefix, IPv4 beside it, every refusal, the rules first, Tier 2, a `tunnel6`-only zone carrying IPv6 and refusing IPv4), 9 decapsulations (delivered with the stamp, UDP, remote-node, to the stack stamped, another node's source and no node's, host, IPv4 refused by a `tunnel6`-only zone and delivered beside IPv6), 3 stamp reads by `ident(pkt.src_ip6, t, tunnel)`, 10 refusals -- 28 run on BPF as root (on a real VXLAN device, `tunnel_oracle` now building IPv6 inner frames) with all three oracles agreeing. `fwl/tests/unit/test_encap6.py` plants defects and requires red in their oracle: an interpreter that reads the IPv6 node map as IPv4's, carries the uplink's host record, never stamps, trusts any node, or ignores the stamp; an object that sets no key, never decapsulates, carries a constant VNI, carries the uplink's host record, refuses the node's own unrecorded address, names the wrong node, loops, carries a stranger, refuses IPv6 with `tunnel6`, carries IPv4 without `tunnel`, believes a node about another's pods, checks the source against nothing, accepts host, stamps nothing, or leaves the frame another host's. `tests/system/test_encap.py` carries IPv6 between its two real `fd`s too (checks 10-13).
+
+### Encryption, later
+
+Out of scope here, and designed to slot in without changing how identities travel. The boundary is the key: the tunnel zone's programs only decide the outer destination and the VNI, and the kernel device does the encapsulation. Encryption belongs below that boundary -- IPsec transport mode or WireGuard between the nodes' underlay addresses, selected by the outer UDP 8472 flow, or a device that encrypts what the VXLAN device emits -- so the VNI, the receiver's `bad_source` check against the outer source and the stamp stay as they are, with the outer source then authenticated rather than merely routable. A design that moved encapsulation into BPF would have to carry the identity itself; this one does not.
+
 ### Not done in this version
 
-IPv6, inside or outside (dropped, counted `not_ip`); GENEVE; encapsulation straight from the pod's veth; encryption; a key for traffic the stack routes into the device from a pod of another node (refused, `no_source`: a node does not transit for others).
+An IPv6 underlay (designed above); GENEVE; encapsulation straight from the pod's veth; encryption (above); a key for traffic the stack routes into the device from a pod of another node over IPv4 (refused, `no_source`: a node does not transit for others; over IPv6 the receiver refuses it, above).
 
 ### Stats and the `.pkt` additions
 
