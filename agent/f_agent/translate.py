@@ -976,7 +976,8 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
       roles["nodes6"] = "nodes"
   svc_tables, svc_warnings = svcs.plan_tables(
     cluster, numbers if numbers is not None else svcs.Numbers(),
-    config.node_name, config.nodeports, ipv6=dual)
+    config.node_name, config.nodeports, ipv6=dual,
+    remote_nodeports=config.tunnel)
   warnings += svc_warnings
   for name, entries in svc_tables.items():
     tables[name] = entries

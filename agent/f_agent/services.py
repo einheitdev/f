@@ -253,8 +253,24 @@ def uses_affinity(cluster):
              and any(p.protocol in ("TCP", "UDP") for p in svc.ports)
              for svc in cluster.services.values())
 
+def _peer_nodeports(cluster, node_name, svc, port, family):
+  """[(frontend, local node)]: every other node's NodePort of `port`,
+  each reaching what that node's own uplink would give a pod -- every
+  backend with `Cluster`, that node's backends with `Local`."""
+  out = []
+  for peer in sorted(cluster.nodes.values(), key=lambda n: n.name):
+    if peer.name == node_name:
+      continue
+    local = peer.name if svc.local_only else None
+    if family == 4:
+      out += [(f"{ip}:{port.node_port}", local) for ip in peer.internal_ips]
+    else:
+      out += [(f"[{ip}]:{port.node_port}", local)
+              for ip in peer.internal_ips6]
+  return out
+
 def plan_tables(cluster, numbers, node_name="", nodeports=False,
-                ipv6=False):
+                ipv6=False, remote_nodeports=False):
   """The Services tables: {table name: entries}, and warnings.
 
   `services` / `svc_backends` always; `services6` / `svc_backends6` too
@@ -263,6 +279,13 @@ def plan_tables(cluster, numbers, node_name="", nodeports=False,
   LoadBalancer address or external IP is classified by source
   (`uses_origins`); and `svc_affinity` when some Service has ClientIP
   affinity (`uses_affinity`).
+
+  `remote_nodeports` (`routing: tunnel`) adds every other node's
+  NodePorts as frontends here, so a pod's packet to one is translated
+  at its own veth, as a ClusterIP is, and its reply is translated back
+  there. Left to the other node's uplink, the reply of a backend on that
+  node would be routed into the tunnel, past the uplink that alone
+  could give it the NodePort back.
   """
   tables = {"services": set(), "svc_backends": set()}
   if ipv6:
@@ -320,6 +343,8 @@ def plan_tables(cluster, numbers, node_name="", nodeports=False,
           # `Cluster`: every backend, from anywhere.
           addrs += [(f"{ip}:{port.node_port}", None)
                     for ip in me.internal_ips]
+      if node_port and remote_nodeports:
+        addrs += _peer_nodeports(cluster, node_name, svc, port, 4)
       if nodeports and me is not None:
         for family in (4, 6):
           for ip, ranges in external_frontends(svc, family):
@@ -335,6 +360,8 @@ def plan_tables(cluster, numbers, node_name="", nodeports=False,
           # (above).
           addrs6 += [(f"[{ip}]:{port.node_port}", None)
                      for ip in me.internal_ips6]
+        if node_port and remote_nodeports:
+          addrs6 += _peer_nodeports(cluster, node_name, svc, port, 6)
         fams.append((6, "services6", "svc_backends6", addrs6))
       affinity = "+affinity" if svc.affinity else ""
 
