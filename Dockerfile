@@ -86,15 +86,17 @@ FROM ${BASE} AS compiler
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       python3 python3-lark python3-click python3-yaml \
-      clang llvm libbpf-dev tini iproute2 \
+      clang llvm libbpf-dev tini iproute2 wireguard-tools \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /out/usr/bin/fwl /out/usr/bin/f-agent /usr/bin/
 COPY --from=builder /out/usr/lib/f/python /usr/lib/f/python
 VOLUME ["/etc/f", "/var/lib/f"]
 # `fwl version` imports the grammar, lark and click: an image whose
 # compiler cannot start fails here rather than in a pod. The agent's
-# --help imports every module of it.
-RUN fwl version && f-agent --help >/dev/null
+# --help imports every module of it. `wg` configures the WireGuard
+# device of `encryption: wireguard` (f_agent/wireguard.py); the kernel
+# module is the node's.
+RUN fwl version && f-agent --help >/dev/null && wg --version >/dev/null
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/bin/fwl"]
 CMD ["--help"]
 

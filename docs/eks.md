@@ -183,6 +183,19 @@ So the nodes' check goes, as Calico requires on AWS too. It lets an instance sen
 
 The alternative that keeps the check -- every pod's packet to another node through the tunnel, its replies translated back on the far side's tunnel device -- needs the tunnel zone to translate NodePort replies, which it does not today ([kubernetes.md § Not done yet](kubernetes.md#not-done-yet)).
 
+### With WireGuard
+
+**Untested on EKS.** `encryption: wireguard` ([kubernetes.md § Encryption between nodes](kubernetes.md#encryption-between-nodes)) has not run on an EKS cluster, nor yet on kind; what follows is what its design says, not what was measured.
+
+With it, most of the list above stops leaving a node with a pod's address: a pod's packet to another node's pod, a node's own traffic to a pod on another node and its reply, and a pod's packet to another node's own address (TCP and UDP below port 61440, and ICMP) and its reply all travel inside WireGuard's UDP between the two nodes' VPC addresses, which the check lets through. Two things still leave with a pod's address, and need the check off:
+
+- the reply of a NodePort or LoadBalancer flow with `externalTrafficPolicy: Cluster` that a node sent on to a backend on another node (addressed to the first node at a masquerade port, translated back only by its uplink) -- every load balancer of AWS's that targets every node's NodePort sends such flows;
+- a pod's packet to another node's own address at a port of 61440 or above.
+
+So WireGuard does not by itself let the check stay on; it would where nothing uses `Cluster` NodePorts or LoadBalancers. Keeping it on for those too needs the reverse translation on the WireGuard device ([kubernetes.md § Not done yet](kubernetes.md#not-done-yet)).
+
+The cluster security group must admit UDP 51871 (`wireguard-port`) between the nodes; check that the group your nodes share admits it. The nodes' kernel must have the wireguard module (mainline since 5.6; the Amazon Linux 2023 nodes below ran 6.18; not checked on them). The VPC's MTU of 9001 gives the device and the pods 8941. Amazon Linux's own filtering of sources by route is left as it is on every interface but `f_wg`, where the DaemonSet's `wireguard` init container turns it off ([kubernetes.md § Encryption between nodes](kubernetes.md#encryption-between-nodes)). `pod-cidr-pool` is unchanged: WireGuard routes the pod ranges, the VPC never sees them. And kube-proxy's drop of conntrack-`INVALID` packets ([below](#kube-proxy)) should not bite: a packet out of WireGuard is routed by the node's stack and seen by netfilter both ways, unlike one the tunnel hands to the pod.
+
 ### Nodes that turn it off themselves
 
 A node group's nodes can turn the check off as they boot, with a policy on the node role that allows it and a command before the node joins:

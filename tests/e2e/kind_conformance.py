@@ -21,7 +21,9 @@ suites:
 `--routing tunnel` runs f with VXLAN between the nodes instead of
 native routes; on a dual-stack cluster pods' IPv6 crosses the tunnel
 too. An IPv6-only cluster is natively routed: the tunnel's underlay is
-IPv4.
+IPv4. `--encryption wireguard` sends pods' traffic between the nodes
+through WireGuard instead of either (the host kernel, which kind's nodes
+share, needs the wireguard module loaded).
 
 What f declares unsupported is skipped by an explicit list, `SKIPS`, each
 entry with its reason; everything else in scope runs, documented limits
@@ -440,8 +442,11 @@ def deploy(run, args, work):
   assert anchor in manifest
   manifest = manifest.replace(anchor, anchor + (
     f'  api-host: "{api}"\n  api-port: "6443"\n  nodeports: "1"\n'
-    f'  routing: {args.routing}\n'))
-  print(f"API server {api}:6443 as the seed; routing {args.routing}")
+    f'  routing: {args.routing}\n'
+    + (f'  encryption: {args.encryption}\n' if args.encryption != "none"
+       else "")))
+  print(f"API server {api}:6443 as the seed; routing {args.routing}, "
+        f"encryption {args.encryption}")
   run.k("apply", "-f", "-", stdin=manifest)
   # Workloads on both nodes: several Services specs need two schedulable
   # nodes, and the NetworkPolicy specs then cross nodes too.
@@ -524,6 +529,10 @@ def main():
                   default="ghcr.io/einheitdev/f-compiler:0.8.2")
   ap.add_argument("--routing", choices=("native", "tunnel"),
                   default="native")
+  ap.add_argument("--encryption", choices=("none", "wireguard"),
+                  default="none",
+                  help="wireguard: pods' traffic between the nodes through "
+                  "WireGuard (the host needs the wireguard module)")
   ap.add_argument("--procs", type=int, default=6,
                   help="ginkgo's parallel processes")
   ap.add_argument("--timeout", default="4h")

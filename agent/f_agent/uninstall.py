@@ -101,7 +101,7 @@ def ask(client, namespace, name):
 
 def pre_stop(client, namespace, name, conf_dir, bin_dir, run_dir,
              node_name="", routes=True, sync_routes=node.sync_routes,
-             remove_tunnel=node.remove_tunnel):
+             remove_tunnel=node.remove_tunnel, remove_wireguard=None):
   """The hook. Returns True when it uninstalled."""
   status, doc = ask(client, namespace, name)
   uninstall, why = decide(status, doc)
@@ -129,6 +129,13 @@ def pre_stop(client, namespace, name, conf_dir, bin_dir, run_dir,
         remove_tunnel()
       except Exception as exc:  # noqa: BLE001 - best effort on the way out
         LOG.warning("pre-stop: tunnel device: %s", exc)
+    # The WireGuard device of `encryption: wireguard`, and the rules
+    # into its table. The key stays on the node, for a reinstall.
+    if remove_wireguard is not None:
+      try:
+        remove_wireguard()
+      except Exception as exc:  # noqa: BLE001 - best effort on the way out
+        LOG.warning("pre-stop: WireGuard device: %s", exc)
   else:
     LOG.info("pre-stop: %s; the CNI configuration stays", why)
   with open(os.path.join(run_dir, DECISION), "w", encoding="utf-8") as fh:

@@ -19,6 +19,11 @@ f-cni-config, docs/kubernetes.md "Routing"):
     remote node and the sender's identity, and the kernel encapsulates.
     Only the nodes' addresses need to reach each other (UDP 8472).
 
+With `encryption: wireguard` neither: every other node's podCIDR goes
+into the node's WireGuard device, `f_wg`, from the node's own address
+(wireguard.py has the device, its peers, and the table that sends the
+pods' packets for other nodes' own addresses into it too).
+
 Either way the routes carry their own protocol number, so the agent can
 tell its routes from the node's own and remove only those whose node is
 gone, and a change of mode replaces them in place.
@@ -103,22 +108,31 @@ def remove_conflist(conf_dir):
   except FileNotFoundError:
     pass
 
-def desired_routes(nodes, self_name, tunnel=None, family=4):
+def desired_routes(nodes, self_name, tunnel=None, family=4,
+                   wireguard=False):
   """{podCIDR: route} for every other node with both, where a route is
   {"via": address} (native) or {"dev": device, "src": address} into the
   tunnel (`tunnel` = {"dev", "src"}, `src` this node's address of
   `family`). `family` 6: the IPv6 podCIDRs, via the nodes' IPv6
   InternalIPs, or into the tunnel -- whose underlay is IPv4, so a node
-  with no IPv4 InternalIP cannot be reached through it."""
+  with no IPv4 InternalIP cannot be reached through it.
+
+  `wireguard`: `tunnel` is the WireGuard device, which reaches a node by
+  whichever address it publishes. Every other node's podCIDR goes into
+  it, addressed or not, keyed or not: the device drops what no peer's
+  allowed IPs cover, so a node not yet a peer is unreachable rather than
+  reached in the clear."""
   out = {}
   for node in nodes.values():
     cidr, addrs = ((node.pod_cidr6, node.internal_ips6) if family == 6
                    else (node.pod_cidr, node.internal_ips))
-    if node.name == self_name or not cidr or not addrs:
+    if node.name == self_name or not cidr:
+      continue
+    if not addrs and not (tunnel and wireguard):
       continue
     dst = str(ipaddress.ip_network(cidr, strict=False))
     if tunnel:
-      if node.internal_ips:
+      if node.internal_ips or wireguard:
         out[dst] = {"dev": tunnel["dev"], "src": tunnel["src"]}
     else:
       out[dst] = {"via": str(ipaddress.ip_address(addrs[0]))}
@@ -158,12 +172,15 @@ def current_routes(run=default_run, family=4):
 def _route_argv(route):
   if "via" in route:
     return ["via", route["via"]]
+  if not route.get("src"):
+    return ["dev", route["dev"]]
   return ["dev", route["dev"], "src", route["src"]]
 
-def sync_routes(nodes, self_name, run=default_run, tunnel=None, family=4):
+def sync_routes(nodes, self_name, run=default_run, tunnel=None, family=4,
+                wireguard=False):
   """Make the agent's routes of `family` the desired ones; the changes
   made."""
-  want = desired_routes(nodes, self_name, tunnel, family)
+  want = desired_routes(nodes, self_name, tunnel, family, wireguard)
   have = current_routes(run, family)
   changes = []
   for dst, route in sorted(want.items()):
