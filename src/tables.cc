@@ -12,6 +12,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -221,6 +222,8 @@ auto FileHeader(const TableSpec& s) -> std::string {
       : s.shape == TableKeyShape::kAffinity
           ? "One frontend per line: its service number, a space, its "
             "ClientIP affinity timeout in seconds.\n"
+      : s.shape == TableKeyShape::kPolicy
+          ? "One rule per line: <local>/<peer>/<proto>[/<ports>].\n"
       : s.addr_value
           ? "One entry per line: the key, a space, its address.\n"
       : s.valued ? "One entry per line: the key, a space, its identity.\n"
@@ -774,6 +777,210 @@ auto ParseOriginKey(std::string_view text, bool v6)
   return key;
 }
 
+/// A policy key: {__u32 prefixlen; __u32 local; __u32 peer; __u8 proto;
+/// __be16 port; __u8 pad}. Every prefix this daemon writes covers both
+/// identities; fwl's emitter and agent write the same 16 bytes.
+constexpr size_t kPolicyKeySize = 16;
+constexpr size_t kPolicyLocalOffset = 4;
+constexpr size_t kPolicyPeerOffset = 8;
+constexpr size_t kPolicyProtoOffset = 12;
+constexpr size_t kPolicyPortOffset = 13;
+/// The prefix lengths: both identities (any protocol), then the
+/// protocol (any port), then the port's 16 bits.
+constexpr uint32_t kPolicyAnyProto = 64;
+constexpr uint32_t kPolicyAnyPort = 72;
+constexpr uint32_t kPolicyPortBits = 16;
+/// The bits the trie compares: everything after the prefix length.
+constexpr uint32_t kPolicyDataBits = 96;
+/// The peer of a rule that admits every peer.
+constexpr uint32_t kPolicyAnyPeer = 0xFFFFFFFFu;
+constexpr uint8_t kProtoTcp = 6;
+constexpr uint8_t kProtoUdp = 17;
+
+/// `key` with every bit beyond its prefix cleared, the trie's way (most
+/// significant bit of each byte first): the node the trie holds it as.
+auto CanonicalPolicyKey(const TableKey& key) -> TableKey {
+  if (key.size() < kPolicyKeySize) {
+    return key;
+  }
+  TableKey out = key;
+  uint32_t prefixlen = 0;
+  std::memcpy(&prefixlen, out.data(), sizeof(prefixlen));
+  const uint32_t len = std::min(prefixlen, kPolicyDataBits);
+  uint8_t* data = out.data() + sizeof(prefixlen);
+  for (uint32_t bit = len; bit < kPolicyDataBits; ++bit) {
+    data[bit / 8] &= static_cast<uint8_t>(~(0x80u >> (bit % 8)));
+  }
+  return out;
+}
+
+/// A policy entry's protocol: `any` (0), `tcp`, `udp` or 1..255.
+auto ParsePolicyProto(std::string_view text) -> std::optional<uint8_t> {
+  if (text == "any")
+    return 0;
+  if (text == "tcp")
+    return kProtoTcp;
+  if (text == "udp")
+    return kProtoUdp;
+  auto n = ParseU32(text);
+  if (!n || *n == 0 || *n > UINT8_MAX)
+    return std::nullopt;
+  return static_cast<uint8_t>(*n);
+}
+
+/// `<port>` (1..65535) or an aligned block `<lo>-<hi>` -> the block's
+/// first port and its prefix bits (16 for one port, 0 for all of them).
+auto ParsePolicyPorts(std::string_view text, std::string_view item)
+    -> std::expected<std::pair<uint16_t, uint32_t>, std::string> {
+  const auto dash = text.find('-');
+  if (dash == std::string_view::npos) {
+    auto port = ParseU32(text);
+    if (!port || *port == 0 || *port > UINT16_MAX) {
+      return std::unexpected(
+          std::format("'{}': '{}' is not a port (1..65535)", item, text));
+    }
+    return std::make_pair(static_cast<uint16_t>(*port), kPolicyPortBits);
+  }
+  auto lo = ParseU32(text.substr(0, dash));
+  auto hi = ParseU32(text.substr(dash + 1));
+  if (!lo || !hi || *lo > UINT16_MAX || *hi > UINT16_MAX) {
+    return std::unexpected(std::format(
+        "'{}': '{}' is not a port block <lo>-<hi> (0..65535)", item, text));
+  }
+  if (*hi < *lo) {
+    return std::unexpected(
+        std::format("'{}': port block '{}' ends before it starts", item, text));
+  }
+  if (*hi == 0) {
+    return std::unexpected(
+        std::format("'{}': port 0 is not a port a flow can use", item));
+  }
+  // A trie node is a block of 2^n ports starting at a multiple of 2^n.
+  const uint32_t size = *hi - *lo + 1;
+  if (!std::has_single_bit(size) || *lo % size != 0) {
+    return std::unexpected(std::format(
+        "'{}': port block '{}' is not aligned: its size must be a power "
+        "of two and its first port a multiple of that size",
+        item, text));
+  }
+  return std::make_pair(
+      static_cast<uint16_t>(*lo),
+      kPolicyPortBits - static_cast<uint32_t>(std::countr_zero(size)));
+}
+
+/// `<local>/<peer>/<proto>[/<ports>]` -> the 16-byte policy key.
+auto ParsePolicyKey(std::string_view text)
+    -> std::expected<TableKey, std::string> {
+  std::vector<std::string_view> parts;
+  for (size_t start = 0;;) {
+    const auto slash = text.find('/', start);
+    parts.push_back(text.substr(start, slash - start));
+    if (slash == std::string_view::npos)
+      break;
+    start = slash + 1;
+  }
+  if (parts.size() < 3 || parts.size() > 4) {
+    return std::unexpected(
+        std::format("'{}' is not a policy entry, written "
+                    "<local>/<peer>/<proto>[/<ports>]",
+                    text));
+  }
+  if (parts[0] == "*") {
+    return std::unexpected(
+        std::format("'{}': the local identity is one identity, not *", text));
+  }
+  auto local = ParseU32(parts[0]);
+  if (!local) {
+    return std::unexpected(
+        std::format("'{}': '{}' is not an identity (a u32, decimal or 0x hex)",
+                    text, parts[0]));
+  }
+  auto peer = parts[1] == "*" ? std::optional<uint32_t>(kPolicyAnyPeer)
+                              : ParseU32(parts[1]);
+  if (!peer) {
+    return std::unexpected(std::format(
+        "'{}': '{}' is not a peer identity (a u32, decimal or 0x hex, "
+        "or *)",
+        text, parts[1]));
+  }
+  auto proto = ParsePolicyProto(parts[2]);
+  if (!proto) {
+    return std::unexpected(
+        std::format("'{}': '{}' is not a protocol (any, tcp, udp or 1..255)",
+                    text, parts[2]));
+  }
+  uint32_t prefixlen = *proto == 0 ? kPolicyAnyProto : kPolicyAnyPort;
+  uint16_t port = 0;
+  if (parts.size() == 4) {
+    if (*proto == 0) {
+      return std::unexpected(
+          std::format("'{}': any protocol takes no ports", text));
+    }
+    if (*proto != kProtoTcp && *proto != kProtoUdp) {
+      return std::unexpected(std::format(
+          "'{}': ports are for tcp and udp, not protocol {}", text, *proto));
+    }
+    auto ports = ParsePolicyPorts(parts[3], text);
+    if (!ports)
+      return std::unexpected(ports.error());
+    prefixlen += ports->second;
+    // The whole port space is the protocol's node, written no port.
+    port = ports->second == 0 ? 0 : htons(ports->first);
+  }
+  TableKey key(kPolicyKeySize, 0);
+  std::memcpy(key.data(), &prefixlen, sizeof(prefixlen));
+  std::memcpy(key.data() + kPolicyLocalOffset, &*local, sizeof(*local));
+  std::memcpy(key.data() + kPolicyPeerOffset, &*peer, sizeof(*peer));
+  key[kPolicyProtoOffset] = *proto;
+  std::memcpy(key.data() + kPolicyPortOffset, &port, sizeof(port));
+  return key;
+}
+
+/// A policy key's canonical text, or `?` for one no entry spells.
+auto FormatPolicyKey(const TableKey& raw) -> std::string {
+  if (raw.size() < kPolicyKeySize) {
+    return "?";
+  }
+  const auto key = CanonicalPolicyKey(raw);
+  uint32_t prefixlen = 0;
+  uint32_t local = 0;
+  uint32_t peer = 0;
+  uint16_t port = 0;
+  std::memcpy(&prefixlen, key.data(), sizeof(prefixlen));
+  std::memcpy(&local, key.data() + kPolicyLocalOffset, sizeof(local));
+  std::memcpy(&peer, key.data() + kPolicyPeerOffset, sizeof(peer));
+  std::memcpy(&port, key.data() + kPolicyPortOffset, sizeof(port));
+  const uint8_t proto = key[kPolicyProtoOffset];
+  auto out = std::format(
+      "{}/{}", local,
+      peer == kPolicyAnyPeer ? std::string("*") : std::to_string(peer));
+  if (prefixlen == kPolicyAnyProto) {
+    return out + "/any";
+  }
+  if (prefixlen < kPolicyAnyPort ||
+      prefixlen > kPolicyAnyPort + kPolicyPortBits || proto == 0) {
+    return "?";
+  }
+  out += "/";
+  out += proto == kProtoTcp   ? std::string("tcp")
+         : proto == kProtoUdp ? std::string("udp")
+                              : std::to_string(proto);
+  const uint32_t bits = prefixlen - kPolicyAnyPort;
+  if (bits == 0) {
+    return out;
+  }
+  const uint32_t lo = ntohs(port);
+  if ((proto != kProtoTcp && proto != kProtoUdp) ||
+      (bits == kPolicyPortBits && lo == 0)) {
+    return "?";
+  }
+  if (bits == kPolicyPortBits) {
+    return std::format("{}/{}", out, lo);
+  }
+  const uint32_t hi = lo + (1u << (kPolicyPortBits - bits)) - 1;
+  return std::format("{}/{}-{}", out, lo, hi);
+}
+
 /// `addr:port`, from network-order bytes; `[addr6]:port` with `v6`.
 auto FormatAddrPort(const uint8_t* ip, const uint8_t* port, bool v6 = false)
     -> std::string {
@@ -891,6 +1098,8 @@ auto TableKindName(const TableSpec& spec) -> std::string {
       return spec.v6 ? "origin6" : "origin";
     case TableKeyShape::kAffinity:
       return "affinity";
+    case TableKeyShape::kPolicy:
+      return "policy";
   }
   return "?";
 }
@@ -914,6 +1123,8 @@ auto TableKeySize(const TableSpec& spec) -> uint32_t {
           kOriginAddrOffset + (spec.v6 ? sizeof(in6_addr) : sizeof(in_addr)));
     case TableKeyShape::kAffinity:
       return 4;
+    case TableKeyShape::kPolicy:
+      return kPolicyKeySize;
   }
   return 0;
 }
@@ -981,6 +1192,8 @@ auto ParseTableKey(std::string_view text, const TableSpec& spec)
       return ParseBackendKey(item, spec.v6);
     case TableKeyShape::kOrigin:
       return ParseOriginKey(item, spec.v6);
+    case TableKeyShape::kPolicy:
+      return ParsePolicyKey(item);
     case TableKeyShape::kAffinity: {
       auto n = ParseU32(item);
       if (!n || *n == 0 || *n > kSvcNumberMask) {
@@ -1144,6 +1357,8 @@ auto FormatTableKey(const TableSpec& spec, const TableKey& key)
       return std::format("{}/{}", origin->first,
                          FormatTableEntry(origin->second));
     }
+    case TableKeyShape::kPolicy:
+      return FormatPolicyKey(key);
   }
   return "?";
 }
@@ -1169,6 +1384,11 @@ auto CanonicalTableKey(const TableSpec& spec, const TableKey& key)
     std::memcpy(out.data() + kOriginAddrOffset, canonical.addr,
                 spec.v6 ? sizeof(in6_addr) : sizeof(in_addr));
     return out;
+  }
+  if (spec.shape == TableKeyShape::kPolicy) {
+    // Protocol, port and pad bits beyond the prefix are not part of the
+    // node, whoever wrote them.
+    return CanonicalPolicyKey(key);
   }
   if (spec.shape != TableKeyShape::kPrefix) return key;
   GeoipTrieEntry e;

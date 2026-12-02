@@ -431,6 +431,7 @@ auto ParseTableSpecs(std::string_view bundle_dir)
             {"origin", {TableKeyShape::kOrigin, false}},
             {"origin6", {TableKeyShape::kOrigin, true}},
             {"affinity", {TableKeyShape::kAffinity, false}},
+            {"policy", {TableKeyShape::kPolicy, false}},
         };
     auto known = kKinds.find(kind);
     if (known == kKinds.end()) {
@@ -495,6 +496,16 @@ auto ParseTableSpecs(std::string_view bundle_dir)
                         name, kind));
       }
       spec.valued = true;
+    } else if (spec.shape == TableKeyShape::kPolicy) {
+      // NetworkPolicy admission is a set: the program reads presence,
+      // and a value written here would be a layout it never reads.
+      if (row.contains("value") && !row["value"].is_null()) {
+        return MakeError(
+            BpfError::kLoadFailed,
+            std::format("manifest table '{}' is kind = {} with value "
+                        "{}; a policy table is a set and has none",
+                        name, kind, row["value"].dump()));
+      }
     } else if (row.contains("value") && !row["value"].is_null()) {
       // The one value type. Anything else is a compiler newer than
       // this daemon, and guessing at a value layout would write

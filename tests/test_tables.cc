@@ -788,4 +788,140 @@ TEST_F(TableBpfTest, AReplaceOfAFullTableFitsInTheMap) {
   EXPECT_FALSE(Covers("10.0.0.2"));
 }
 
+auto PolicySpec() -> TableSpec {
+  TableSpec s;
+  s.name = "netpol";
+  s.shape = f::TableKeyShape::kPolicy;
+  s.max_entries = 64;
+  s.writable = true;
+  return s;
+}
+
+auto PolicyKey(const char* text) -> TableKey {
+  auto key = f::ParseTableKey(text, PolicySpec());
+  EXPECT_TRUE(key.has_value()) << text << ": " << key.error();
+  return key.value_or(TableKey{});
+}
+
+TEST(PolicyKind, KeyLayoutMatchesFwl) {
+  // fwl writes the same bytes: {__u32 prefixlen; __u32 local; __u32
+  // peer; __u8 proto; __be16 port; __u8 pad}, x86 host order.
+  const std::map<std::string, TableKey> golden = {
+      {"5/300/tcp/80",
+       {0x58, 0, 0, 0, 5, 0, 0, 0, 0x2c, 1, 0, 0, 6, 0x00, 0x50, 0}},
+      {"5/*/udp/8080-8087",
+       {0x55, 0, 0, 0, 5, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0x11, 0x1f, 0x90,
+        0}},
+      {"5/300/tcp", {0x48, 0, 0, 0, 5, 0, 0, 0, 0x2c, 1, 0, 0, 6, 0, 0, 0}},
+      {"5/300/any", {0x40, 0, 0, 0, 5, 0, 0, 0, 0x2c, 1, 0, 0, 0, 0, 0, 0}},
+  };
+  for (const auto& [text, bytes] : golden) {
+    EXPECT_EQ(PolicyKey(text.c_str()), bytes) << text;
+  }
+  EXPECT_EQ(f::TableKindName(PolicySpec()), "policy");
+  EXPECT_EQ(f::TableKeySize(PolicySpec()), 16u);
+}
+
+TEST(PolicyKind, CanonicalFormsRoundTrip) {
+  const auto s = PolicySpec();
+  for (const char* text :
+       {"5/300/tcp/80", "5/*/udp/8080-8087", "5/300/tcp", "5/300/any",
+        "5/300/47", "5/*/any", "0/0/udp/0-1023", "5/300/tcp/65535",
+        "5/300/udp/32768-65535", "4294967294/300/tcp/1"}) {
+    auto row = f::ParseTableRow(text, s);
+    ASSERT_TRUE(row.has_value()) << text << ": " << row.error();
+    EXPECT_EQ(row->value, 0u) << text;
+    EXPECT_EQ(f::FormatTableRow(s, *row), text);
+    EXPECT_EQ(f::FormatTableKey(s, row->key), text);
+    EXPECT_EQ(f::CanonicalTableKey(s, row->key), row->key) << text;
+  }
+}
+
+TEST(PolicyKind, OneNodeHasOneSpelling) {
+  const auto s = PolicySpec();
+  // The whole port space is the protocol's node.
+  EXPECT_EQ(PolicyKey("5/300/tcp/0-65535"), PolicyKey("5/300/tcp"));
+  EXPECT_EQ(f::FormatTableKey(s, PolicyKey("5/300/tcp/0-65535")), "5/300/tcp");
+  // Protocols 6 and 17 are named; a block of one is the port.
+  EXPECT_EQ(f::FormatTableKey(s, PolicyKey("7/9/6/443")), "7/9/tcp/443");
+  EXPECT_EQ(f::FormatTableKey(s, PolicyKey("7/9/17/53")), "7/9/udp/53");
+  EXPECT_EQ(PolicyKey("7/9/tcp/443-443"), PolicyKey("7/9/tcp/443"));
+  // Identities in hex, and the any-peer written as its number.
+  EXPECT_EQ(PolicyKey("0x5/0x12c/tcp/80"), PolicyKey("5/300/tcp/80"));
+  EXPECT_EQ(PolicyKey("5/4294967295/udp"), PolicyKey("5/*/udp"));
+}
+
+TEST(PolicyKind, StrayBitsBeyondThePrefixAreOneNode) {
+  // Another writer's key with protocol, port or pad bits beyond its
+  // prefix is the same trie node as the canonical spelling.
+  const auto s = PolicySpec();
+  const TableKey any_raw = {0x40, 0, 0, 0, 5, 0,    0,    0,
+                            0x2c, 1, 0, 0, 6, 0x00, 0x50, 0x7f};
+  EXPECT_EQ(f::CanonicalTableKey(s, any_raw), PolicyKey("5/300/any"));
+  EXPECT_EQ(f::FormatTableKey(s, any_raw), "5/300/any");
+  const TableKey proto_raw = {0x48, 0, 0, 0, 5, 0,    0,    0,
+                              0x2c, 1, 0, 0, 6, 0x12, 0x34, 1};
+  EXPECT_EQ(f::CanonicalTableKey(s, proto_raw), PolicyKey("5/300/tcp"));
+  // Port 8083 in an 8-port block is the block starting at 8080.
+  const TableKey block_raw = {0x55, 0,    0,    0,    5,    0,    0,    0,
+                              0xff, 0xff, 0xff, 0xff, 0x11, 0x1f, 0x93, 0xff};
+  EXPECT_EQ(f::CanonicalTableKey(s, block_raw), PolicyKey("5/*/udp/8080-8087"));
+  EXPECT_EQ(f::FormatTableKey(s, block_raw), "5/*/udp/8080-8087");
+  const TableKey port_raw = {0x58, 0, 0, 0, 5, 0,    0,    0,
+                             0x2c, 1, 0, 0, 6, 0x00, 0x50, 0x01};
+  EXPECT_EQ(f::CanonicalTableKey(s, port_raw), PolicyKey("5/300/tcp/80"));
+}
+
+TEST(PolicyKind, RefusesWhatNoRuleMeans) {
+  const auto s = PolicySpec();
+  for (const char* bad :
+       {// Missing or extra parts.
+        "5", "5/300", "5/300/tcp/80/1", "5/300/tcp/",
+        // The local identity.
+        "*/300/tcp", "x/300/tcp", "4294967296/300/tcp", "/300/tcp",
+        // The peer.
+        "5/y/tcp", "5/-1/tcp", "5//tcp",
+        // The protocol.
+        "5/300/0", "5/300/256", "5/300/icmp", "5/300/",
+        // Ports where none belong.
+        "5/300/any/80", "5/300/47/80", "5/300/1/80",
+        // Ports no flow uses, blocks the trie cannot hold.
+        "5/300/tcp/0", "5/300/tcp/0-0", "5/300/tcp/65536",
+        "5/300/tcp/8080-8088", "5/300/tcp/8081-8088", "5/300/tcp/8087-8080",
+        "5/300/tcp/0-65536", "5/300/tcp/-80", "5/300/tcp/80-", "5/300/tcp/x",
+        // A set carries no value.
+        "5/300/tcp/80=1", "5/300/tcp/80 1"}) {
+    auto row = f::ParseTableRow(bad, s);
+    ASSERT_FALSE(row.has_value()) << bad;
+    // Every refusal names the entry it refuses.
+    const std::string entry(std::string_view(bad).substr(
+        0, std::string_view(bad).find_first_of("= ")));
+    EXPECT_NE(row.error().find(entry), std::string::npos)
+        << bad << ": " << row.error();
+  }
+}
+
+TEST_F(TableWriteTest, APolicyTableWritesCanonicalRulesTheLoaderReads) {
+  // A set of policy keys through the verbs: the file holds each rule's
+  // canonical text, another spelling of a present rule is the same
+  // entry, and the loader's parser reads the file back as the same keys.
+  AddTable("netpol", 8, /*writable=*/true);
+  Table("netpol").spec.shape = f::TableKeyShape::kPolicy;
+  Seed("netpol", {"5/300/6/80", "5/*/udp/8080-8087", "5/300/tcp/0-65535"});
+  auto lines = FileEntries("netpol");
+  std::sort(lines.begin(), lines.end());
+  EXPECT_EQ(lines, (std::vector<std::string>{"5/*/udp/8080-8087", "5/300/tcp",
+                                             "5/300/tcp/80"}));
+  auto r = f::TableAdd(store_, Req("netpol", {"0x5/300/tcp/80-80"}));
+  ASSERT_FALSE(r.contains("error")) << r.dump();
+  EXPECT_EQ(r["unchanged"], 1);
+  EXPECT_EQ(fakes_["netpol"]->keys.size(), 3u);
+  auto rows = f::ReadTableRows(Table("netpol").spec);
+  ASSERT_TRUE(rows.has_value()) << rows.error().message;
+  std::set<TableKey> got;
+  for (const auto& row : *rows)
+    got.insert(row.key);
+  EXPECT_EQ(got, fakes_["netpol"]->keys);
+}
+
 }  // namespace
