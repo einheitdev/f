@@ -16,6 +16,7 @@ import random
 
 import pytest
 
+from f_agent import healthcheck
 from f_agent import identity as ids
 from f_agent import model
 from f_agent import reconcile
@@ -330,6 +331,72 @@ def test_the_origins_say_what_kube_proxy_says():
       else:
         want = 7
       assert reading == want, (ranges, local, src, got)
+
+# -- A hostname, no address (AWS) ---------------------------------------------
+#
+# AWS's classic and network load balancers write `hostname` and no `ip`
+# into the status. kube-proxy keeps only entries with an `ip` and a VIP
+# mode (pkg/proxy/serviceport.go, newBaseServiceInfo), and applies
+# loadBalancerSourceRanges only to those addresses (its firewall chain
+# is for LoadBalancer VIPs). Such a load balancer reaches the nodes at
+# the node port; f serves that exactly as it serves any NodePort.
+
+def aws_doc(policy=None, ranges=None, hc=0, extra=()):
+  doc = lb_doc(ips=(), policy=policy, ranges=ranges, hc=hc)
+  doc["status"]["loadBalancer"]["ingress"] = [
+    {"hostname": "a1b2-123.eu-west-1.elb.amazonaws.com"}] + list(extra)
+  return doc
+
+def test_a_hostname_is_no_load_balancer_address():
+  s = model.Service.from_api(aws_doc())
+  assert s.lb_ips == () and s.lb_ips6 == ()
+  # An entry with both is an address, as for kube-proxy.
+  both = model.Service.from_api(aws_doc(extra=[
+    {"hostname": "x.example", "ip": "192.0.2.90"}]))
+  assert both.lb_ips == ("192.0.2.90",)
+
+def test_a_hostname_only_lb_is_its_nodeport():
+  t = tables(cluster(aws_doc()))
+  assert {f.split("=")[0] for f in t["services"]} == {
+    "10.96.0.10:80/tcp", "172.18.0.2:30080/tcp"}
+  n, flags = number_of(t["services"], "172.18.0.2:30080/tcp")
+  assert flags == "" and "svc_origins" not in t
+  assert backends(t, n) == {"10.244.1.20:8080", "10.244.2.21:8080"}
+
+def test_a_hostname_only_lb_compiles_to_what_a_nodeport_does():
+  nodeport = plan(cluster(lb_doc(ips=(), kind="NodePort")))
+  aws = plan(cluster(aws_doc()))
+  assert aws.text == nodeport.text
+  assert aws.tables == nodeport.tables
+
+def test_a_hostname_only_local_lb_keeps_the_client_on_this_node():
+  t = tables(cluster(aws_doc(policy="Local", hc=31999)))
+  n, flags = number_of(t["services"], "172.18.0.2:30080/tcp")
+  assert flags == "origins"
+  got = origins(t, n)
+  local = got["0.0.0.0/0"]
+  assert got == {"0.0.0.0/0": local, "172.18.0.2/32": n}
+  assert backends(t, local) == {"10.244.1.20:8080"}
+  # The load balancer's health check finds the nodes with a backend.
+  c = cluster(aws_doc(policy="Local", hc=31999))
+  assert healthcheck.desired(c, "n1")[31999].endpoints == 1
+  for k in list(c.slices):
+    if c.slices[k].name == "web-a":
+      del c.slices[k]
+  assert healthcheck.desired(c, "n1")[31999].endpoints == 0
+
+@pytest.mark.parametrize("policy", [None, "Local"])
+def test_source_ranges_do_not_apply_at_the_nodeport(policy):
+  # As under kube-proxy: the cloud filters at the load balancer (AWS
+  # writes the ranges into its security groups), and a NodePort is
+  # reachable from anywhere that reaches the node.
+  t = tables(cluster(aws_doc(policy=policy, ranges=["203.0.113.0/24"])))
+  n, flags = number_of(t["services"], "172.18.0.2:30080/tcp")
+  if policy is None:
+    assert flags == "" and "svc_origins" not in t
+  else:
+    assert "203.0.113.0/24" not in origins(t, n)
+    assert set(origins(t, n)) == {"0.0.0.0/0", "172.18.0.2/32"}
 
 # -- The policy text, and fd ---------------------------------------------------
 
