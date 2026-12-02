@@ -19,6 +19,7 @@ Two audiences, and they want opposite things. Somebody commissioning a box wants
 | running f as the CNI of a Google Kubernetes Engine cluster | [gke.md](gke.md) — the install, step by step, and what was verified there |
 | asking how fast it is | [performance.md](performance.md) — RFC 2544 on the rig, against appliances, and the tuning that mattered |
 | building it, running it from a checkout, or running the tests | [building.md](building.md) |
+| running f as the CNI of an Amazon EKS cluster | [eks.md](eks.md) — the install, step by step, and what was verified there |
 
 ## The FWL language
 
