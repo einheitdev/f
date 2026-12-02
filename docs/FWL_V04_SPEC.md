@@ -1666,6 +1666,7 @@ default allow
 | `ident` | a u32 identity | hash | `ident(...) in t` | `1234` (decimal or `0x` hex) |
 | `service`, `backend` | a Service frontend; a backend of a service number | hash | never: read by the zone that names them (§ Services) | `10.96.0.10:53/udp=7`; `7/10.244.1.20:5353` |
 | `origin`, `origin6` | a service number and a source prefix | LPM trie | never: read by the zone through its frontend table's `origins` (§ Services, "Origins") | `7/203.0.113.0/24=7` |
+| `policy` | a local identity, a peer identity or `*`, a protocol and a block of destination ports | LPM trie | `(<identity read>, <identity read>) in t` (§ Policy over identities at scale) | `5/300/tcp/80`, `5/*/udp/8080-8087`, `5/300/any` |
 
 `value = ident` is valid on the four address kinds and makes every entry map its key to a u32 identity; such a table is read with `ident()` (below) and still answers `in` (any covering entry). `value = ipv4` is valid on the four address kinds and maps each key to an IPv4 address -- a tunnel endpoint, the node map an endpoints zone's `tunnel` (IPv4 keys) or `tunnel6` (IPv6 keys) reads (§ Encapsulation) -- written `10.244.1.0/24=172.18.0.3`, held as the same host-order u32 an identity is, 0.0.0.0 refused as identity 0 is; `ident()` refuses it, because what it holds is not an identity. `value` is refused on `port` and `ident`, beside `ttl`, and with any other type: an identity keyed by an identity is not a question any rule asks, and a value type nobody implemented must not parse.
 
@@ -1803,17 +1804,80 @@ sequence:
     expected: { bpf_action: drop }
 ```
 
-### Policy over identities at scale — the lowering (designed, not built)
+### Policy over identities at scale — policy tables
 
-`DATA_SOURCES.md` Decision 3: small sets inline, large sets become maps, and the splitter's budget decides where. Today a NetworkPolicy compiles to one rule per (peer selector, protocol, port) the policy allows, each a pair of selector lookups, walked first-match in order. That is right for tens of rules and wrong for thousands: the walk is per packet, every rule is code the verifier must accept, and the ~2,048-rule stage ceiling and ~60 ms per zone of compile time are the limits that bind (RELEASE_GAP_MAP.md Part IV).
+`DATA_SOURCES.md` Decision 3: small sets inline, large sets become maps. Until 0.8.1 a NetworkPolicy compiled to one rule term per (peer selector, protocol, port) it allowed, each a pair of selector lookups, walked first-match: the program grew by about 500 instructions per selector, every selector was a map of its own (and a program may use at most 64), and from about 35 selectors on one pod the program did not load (docs/performance.md, "101 NetworkPolicies on one pod"). A **policy table** holds the same admission as data, so the program is the same size for one NetworkPolicy and for a thousand.
 
-Past the budget the compiler would lower a run of rules into **one policy map** and one lookup:
+```fwl
+table ipcache {
+  kind = cidr4
+  value = ident
+  max = 65536
+  source = "/var/lib/f/tables/ipcache.txt"
+  writable = true
+}
 
-- **Key** `{__u32 peer identity, __u8 proto, __u16 port}`, plus the local endpoint's identity (`pkt.endpoint`, § Endpoints) now that one program serves many pods. **Value** the verdict, and the index of the rule that produced the entry so counters and `show policy` still name a rule.
-- **Lookup** in a fixed order of decreasing specificity, as Cilium's per-endpoint policy map does: `(peer, proto, port)`, then `(peer, proto, any port)`, then `(any peer, proto, port)`; the first hit wins, a miss falls through to the rules after the lowered run. "Any" is a reserved key value, never `0` — `0` is world and is a peer like any other. Port ranges either expand into entries when small or make the map an LPM trie over `(peer, proto, port prefix)`.
-- **Who fills it.** The rules name selectors; the map is keyed by identities. So the compiler emits the map's declaration (an `EXTERNAL`, API-authoritative table) and the lowered tuples `(selector, proto, port, verdict, rule)` into the manifest as data, and the agent expands each selector to its identities and writes the entries, through `table batch`. A pod changing identity is then the agent rewriting that identity's entries; a selector changing membership is entries added or removed; neither recompiles, and the program no longer grows with the policy.
-- **When it is valid.** FWL is first-match; NetworkPolicy is a union of allows. A run of rules may be lowered only if the rules in it commute: all the same terminal action, no non-terminal action (`count`, `log`, `remember`, NAT) among them, no other condition than the identity, protocol and port triple. Anything else stays a rule and bounds the run. The compiler must check this rather than assume it, because a lowered `drop` that overtook an earlier `allow` would be a silent semantic change.
-- **The oracle.** The interpreter keeps evaluating the un-lowered rules; the BPF oracle runs the lowered program with the map seeded from the same `table_data`; the corpus agrees or the lowering is wrong — the same argument `pipeline_equivalence` makes for the splitter. The agent's selector → identity expansion is outside the corpus and is IV-A6's translation oracle.
+table cidrcache {
+  kind = cidr4
+  value = ident
+  max = 16384
+  source = "/var/lib/f/tables/cidrcache.txt"
+  writable = true
+}
+
+table iso_in {
+  kind = ident
+  max = 8192
+  source = "/var/lib/f/tables/iso_in.txt"
+  writable = true
+}
+
+table pol_in {
+  kind = policy
+  max = 262144
+  source = "/var/lib/f/tables/pol_in.txt"
+  writable = true
+}
+
+endpoints pods
+
+@tc_egress(pods)
+drop if pkt.endpoint in iso_in and not (
+    (pkt.endpoint, ident(pkt.src_ip, ipcache)) in pol_in
+    or (pkt.endpoint, ident(pkt.src_ip, cidrcache)) in pol_in
+  )
+allow
+```
+
+**Entries.** `<local>/<peer>/<proto>[/<ports>]`, a set (no value):
+
+| Part | Written | Means |
+|---|---|---|
+| local | a u32 identity | the endpoint whose policy this is; never `*` |
+| peer | a u32 identity, or `*` | the other end; `*` is every peer. `0` is world, a peer like any other |
+| proto | `any`, `tcp`, `udp`, or a number 1..255 | `any` takes no ports; 6 and 17 are spelled `tcp` and `udp` |
+| ports | one port 1..65535, or an aligned block `lo-hi` | only after `tcp` or `udp`; a block is a power of two of ports starting at a multiple of it, so it is one trie prefix. `0-65535` is the same entry as no ports. A range that is not one block is several entries (`8081-8088` is `8081`, `8082-8083`, `8084-8087`, `8088`) |
+
+`5/300/tcp/80` admits identity 300 to identity 5 on tcp/80; `5/*/udp/8080-8087` anyone to 5 on udp/8080-8087; `5/300/tcp` 300 on any tcp port; `5/300/any` 300 on anything.
+
+**The key** is `struct fwl_pol_key {__u32 prefixlen; __u32 local; __u32 peer; __u8 proto; __u8 port[2]; __u8 pad}`: the identities host order, as an `ident` table's; the port network order, so that a prefix of it is a block of ports; `prefixlen` 64 for any protocol, 72 for one protocol and any port, 72 plus the block's prefix bits otherwise (88 for one port); `*` is 0xFFFFFFFF. `fd` writes it (`src/tables.cc`, `ParsePolicyKey`) and `fwl/fwl/table_entries.py` (`key_bytes`) models it for the oracles; `tests/test_tables.cc` (`PolicyKind`) and `fwl/tests/unit/test_policy_tables.py` pin the same bytes.
+
+**The read.** `(A, B) in t` takes two identity reads -- `pkt.endpoint` or `ident(<address>, <table>[, tunnel])`, each with every rule that applies to it alone -- and a table of kind `policy`. It is true when an entry covers A's identity, B's identity or `*`, the packet's IP protocol and its destination port:
+
+- If A's address is not in the packet (an IPv6 packet asked for `pkt.src_ip`) the pair is false, as every comparison on that field is.
+- If B's is not, only an entry for `*` can admit it: "any peer" includes a peer of the other family.
+- The protocol is the packet's (0 for a frame that is not IP). The port is the destination port where the program parsed a transport header (`l4_ok`: TCP or UDP, not truncated); where it did not, the port is unknown, and only an entry for every port covers it -- never a block that happens to hold port 0.
+- The program asks the trie twice at most: `(A, *)`, then `(A, B)` when B was read. The key is built in a one-slot per-CPU array (`fwl_pair_key`, private, never pinned) rather than on the stack, which a dual-stack pod hook does not have to spare.
+
+A policy table is read only this way: `x in t`, `ident(x, t)` and `pkt.endpoint in t` against one are compile errors, as are a `value` and a `ttl` on one.
+
+**Who fills it.** The agent: it expands each NetworkPolicy's selectors to the identities in them and writes one entry per (local identity, peer identity, protocol, port block) through `table batch` -- the admissions before the isolation that needs them, and out after it (`agent/f_agent/translate.py` `policy_entries`, `agent/f_agent/reconcile.py` `_ROLE_ORDER`). A pod changing identity, a selector changing membership, a NetworkPolicy created, edited or deleted: all of them are entries, none is a compile. The entries are a product -- every identity a policy selects times every identity its peers select times its port blocks -- so a policy whose subject and peer are both whole namespaces of many label sets is many entries; the table is a trie that allocates as it fills, and the agent says so, and `fd` refuses the write, past `max`.
+
+**How this departs from the design it replaces.** The design had the compiler recognise a run of rules that commute and lower it into a map itself, emitting the tuples into the manifest for the agent to expand. The agent wrote the rules from those tuples in the first place, so it writes the lowered form directly: the language has a table that means "this pair is admitted on these ports", and no rule is rewritten behind the author's back -- what the interpreter evaluates is what the program does. Lowering a hand-written run of rules automatically remains designed, not built.
+
+**The oracles.** All three read the same entries: the interpreter covers them in `table_entries.policy_covers` / `lookup`, the BPF oracle writes `key_bytes` into the trie, and `fwl/tests/corpus/45_policy_tables` (53 cases: exact ports, blocks and their edges, `*`, world, a peer or a local without an address, protocols by name and number, an unknown port, IPv6 reads, Tier 2, a split pipeline, runtime writes, and nine refusals) agrees in all three. `fwl/tests/unit/test_policy_tables.py` plants a defect in each part of the lookup -- the interpreter ignoring ports or `*`, reading a missing local as world or an unknown port as 0; the program never asking `*`, never asking the peer, stopping its key at the peer, asking the wrong port or protocol, a port in host order, a seed in another layout -- and requires the oracle it is planted in to go red. The agent's expansion is held to the NetworkPolicy reference by IV-A6's oracle (`agent/tests/test_oracle.py`, `agent/tests/test_policy_scale.py`).
+
+**Context fields.** A long chain of identity reads used to make clang keep `&ctx->ifindex` in a register and load through it later, which the verifier refuses ("dereference of modified ctx ptr"). Every read of `ctx->ifindex` and `ctx->mark` a rule makes is now one instruction straight off `ctx` (`fwl_ctx_ifindex`, `fwl_ctx_mark` in the tc preamble), however many there are; `test_policy_tables.py` holds a shape that the plain read made the verifier refuse to loading, and requires the plain read to be refused again.
 
 ## Endpoints — tc programs attached at runtime (IV-A4)
 
