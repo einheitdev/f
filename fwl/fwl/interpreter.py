@@ -721,15 +721,15 @@ def _evaluate_full(program, packet, state, geoip_data, conntrack, nat,
   """`evaluate_full` before drop events."""
   args = (state, geoip_data, conntrack, nat, table_data, flow_data,
           endpoint_ident, endpoint_addrs, carried_ident)
+  svc = services if services is not None else ServiceState()
   tun = _tunnel_zone(program)
   if tun is not None:
     return _evaluate_tunnel(program, packet, args, tun, table_data or {},
-                            endpoints, tunnel_key)
+                            endpoints, tunnel_key, svc.frags)
   decl = _service_decl(program)
   masq = _nat_zone(program)
   if decl is None and masq is None:
-    return _evaluate_policy(program, packet, *args)
-  svc = services if services is not None else ServiceState()
+    return _evaluate_policy(program, packet, *args, frags=svc.frags)
   ct = conntrack if conntrack is not None else ConntrackTable()
   nat = nat if nat is not None else NatState()
   # A tc block has no NAT rule: the zone's translation is modelled here,
@@ -801,7 +801,7 @@ def _evaluate_ingress(program, packet, args, decl, masq, svc, nat, ct,
                and _local_endpoint6(out.rewrite["dst_ip6"],
                                     endpoints) is None)
     remote = remote or remote6
-  result = _evaluate_policy(program, work, *args)
+  result = _evaluate_policy(program, work, *args, frags=svc.frags)
   result.service_stats = svc_stats
   if result.action == XdpAction.PASS and remote:
     view, later = frag_view(work, svc.frags)
@@ -822,7 +822,7 @@ def _evaluate_egress(program, packet, args, decl, masq, svc, nat, ct,
                      table_data, endpoints) -> EvalResult:
   """@tc_egress of a translating zone: the rules, then on a pass the
   Services reverse, then the masquerade."""
-  result = _evaluate_policy(program, packet, *args)
+  result = _evaluate_policy(program, packet, *args, frags=svc.frags)
   if result.action != XdpAction.PASS:
     return result
   view, later = frag_view(packet, svc.frags)
@@ -864,6 +864,7 @@ def _evaluate_policy(
   endpoint_ident: int | None = None,
   endpoint_addrs: tuple | None = None,
   carried_ident: int | None = None,
+  frags: dict | None = None,
 ) -> EvalResult:
   """Run `program`'s rules against `packet` and return full results.
 
@@ -890,6 +891,11 @@ def _evaluate_policy(
   the sequence observes as ESTABLISHED. The implicit fall-through
   XDP_PASS does not create an entry (only an explicit allow rule or
   `default allow` does).
+
+  IP fragments: in a tc block the rules read a fragment through
+  `frag_rules_view` over `frags` (`fwl_frag`, carried across a
+  sequence), and whatever admits a first fragment -- as it would create
+  conntrack state -- remembers it there for the datagram's later ones.
   """
   # `resolve_bucket_state` re-keys a rule-index seed onto the entry a
   # `scope=global` rule actually reads, and returns the caller's own
@@ -914,6 +920,13 @@ def _evaluate_policy(
     # the default. Nothing else runs: no counter, no log event, no
     # conntrack entry.
     return EvalResult(action=XdpAction.PASS)
+  note = None
+  if program.hook.is_tc and frags is not None:
+    packet, note = frag_rules_view(packet, frags)
+
+  def admitted() -> None:
+    if note is not None:
+      frags[note[0]] = note[1]
   uses_ct = _program_uses_conntrack(program)
   track6 = _tracks_v6(program)
   ct = conntrack if conntrack is not None else ConntrackTable()
@@ -957,6 +970,8 @@ def _evaluate_policy(
       result is XdpAction.REDIRECT and program.hook.is_tc)
     if uses_ct and admits and ct_state == ast.CtState.NEW:
       ct.create(packet, track6)
+    if admits:
+      admitted()
     return EvalResult(
       action=action, redirect_zone=ctx.redirect_zone,
       output_packet=ctx.work if ctx.nat_fired else None,
@@ -977,6 +992,8 @@ def _evaluate_policy(
         rule.action == ast.Action.REDIRECT and program.hook.is_tc)
       if uses_ct and admits and ct_state == ast.CtState.NEW:
         ct.create(packet, track6)
+      if admits:
+        admitted()
       dropped = rule.action == ast.Action.DROP
       return EvalResult(
         action=_TERMINAL_ACTION_TO_XDP[rule.action],
@@ -1025,6 +1042,8 @@ def _evaluate_policy(
     if (uses_ct and program.default.action == ast.Action.ALLOW
         and ct_state == ast.CtState.NEW):
       ct.create(packet, track6)
+    if program.default.action == ast.Action.ALLOW:
+      admitted()
   else:
     action = XdpAction.PASS
   dropped = (program.default is not None
@@ -3167,7 +3186,73 @@ def frag_result(work: dict[str, Any], view: dict[str, Any], later: bool,
     sport, dport, icmp_type = work["_frag_l4"]
     out["_frag_l4"] = (rewrite.get("src_port", sport),
                        rewrite.get("dst_port", dport), icmp_type)
+    # And what the rules read of it (`frag_rules_view`).
+    fields = dict(work.get("_frag_fields") or {})
+    fields.update({k: v for k, v in rewrite.items()
+                   if k in _PORT_KEYS and k in fields})
+    out["_frag_fields"] = fields
   return out, rewrite
+
+
+# The rules' half of `fwl_frag` (FWL_V04_SPEC.md § IP fragments, "The
+# rules"): in a tc block, what the rules read of a first fragment that
+# they admitted is remembered under the addresses they read it with, in
+# entries of their own (`_FRAG_RULES` in the key), and a later fragment
+# of that datagram is read with it -- ports, TCP flags, ICMP type and
+# code. Nothing else is: a later fragment whose first was not admitted
+# here, or not seen, reads no transport field, as the prelude's
+# tiny-fragment rule has it.
+
+_FRAG_RULES = "rules"
+# A first fragment's transport header is remembered only when it is
+# whole: a TCP first fragment too short for its flags is not.
+_FRAG_RULES_PROTOS = frozenset({"tcp", "udp", "icmp", "icmp6"})
+
+
+def frag_rules_view(packet: dict[str, Any],
+                    frags: dict) -> tuple[dict[str, Any], tuple | None]:
+  """The packet as a tc block's rules read it, and what an admit of it
+  remembers: (key, fields), or None.
+
+  Anything that is no fragment, a tagged frame, an IPv4 header with
+  options and a frame the prelude does not read as IP (`proto` gone) is
+  returned as it is. An IPv6 fragment is read through its fragment
+  header: its protocol is the upper layer's, and a first fragment's
+  transport header is read behind it. A first fragment's transport
+  fields are what an admit remembers; a later fragment is given those
+  of its datagram's first, when they were remembered, and otherwise
+  reads none.
+  """
+  fid = packet.get("_frag_id")
+  proto = packet.get("_frag_proto")
+  if fid is None or "vlan_id" in packet or "proto" not in packet:
+    return packet, None
+  v6 = packet.get("ether_type") == 0x86DD
+  if v6:
+    if packet.get("src_ip6") is None or packet.get("dst_ip6") is None:
+      return packet, None
+    src, dst = (_ipv6_to_int(packet["src_ip6"]),
+                _ipv6_to_int(packet["dst_ip6"]))
+  elif packet.get("_ihl", 5) != 5:
+    return packet, None
+  else:
+    src, dst = (_ipv4_to_int(packet["src_ip"]),
+                _ipv4_to_int(packet["dst_ip"]))
+  view = dict(packet)
+  if v6:
+    view["proto"] = proto
+  key = (_FRAG_RULES, 6 if v6 else 4, src, dst, fid, proto)
+  if packet.get("_frag_offset", 0) == 0:
+    fields = dict(packet.get("_frag_fields") or {})
+    view.update(fields)
+    first = v6 or packet.get("_frag_more", True)
+    whole = proto in _FRAG_RULES_PROTOS and (
+      proto != "tcp" or "syn" in fields)
+    return view, ((key, fields) if first and whole else None)
+  got = frags.get(key)
+  if got is not None:
+    view.update(got)
+  return view, None
 
 
 def _service_decl(program) -> "ast.EndpointsDecl | None":
@@ -4130,7 +4215,7 @@ def encapsulate(packet: dict[str, Any], decl, table_data,
 
 
 def _evaluate_tunnel(program, packet, args, decl, table_data, endpoints,
-                     key) -> EvalResult:
+                     key, frags=None) -> EvalResult:
   """A tunnel zone's block: decapsulation and its stamp, then the rules
   (@tc_ingress); the rules, then the key (@tc_egress)."""
   if program.hook.kind == ast.HOOK_TC_INGRESS:
@@ -4140,11 +4225,11 @@ def _evaluate_tunnel(program, packet, args, decl, table_data, endpoints,
     # The stamp is on the packet before the rules read it, and stays
     # there whatever they decide.
     args = args[:8] + (out.ident,)
-    result = _evaluate_policy(program, packet, *args)
+    result = _evaluate_policy(program, packet, *args, frags=frags)
     result.tunnel_stats = {out.stat: 1}
     result.carried_ident = out.ident
     return result
-  result = _evaluate_policy(program, packet, *args)
+  result = _evaluate_policy(program, packet, *args, frags=frags)
   if result.action != XdpAction.PASS:
     return result
   out = encapsulate(packet, decl, table_data, endpoints)

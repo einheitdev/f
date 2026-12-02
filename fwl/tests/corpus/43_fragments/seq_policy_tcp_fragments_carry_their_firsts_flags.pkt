@@ -1,0 +1,27 @@
+name: "a later TCP fragment is read with its first fragment's ports and flags"
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow if pkt.proto == tcp and pkt.dst_port == 80 and pkt.tcp.syn
+  default drop
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+sequence:
+  - name: "a SYN's first fragment: admitted"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.30", src_port=40000, dst_port=80, syn=true, frag_id=21)
+    expected:
+      bpf_action: allow
+  - name: "its later fragment, read as a SYN to port 80: admitted"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.30", frag_id=21, frag_offset=24)
+    expected:
+      bpf_action: allow
+  - name: "a first fragment without SYN: dropped"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.30", src_port=40000, dst_port=80, ack=true, frag_id=22)
+    expected:
+      bpf_action: drop
+  - name: "and its later fragment"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.30", frag_id=22, frag_offset=24)
+    expected:
+      bpf_action: drop

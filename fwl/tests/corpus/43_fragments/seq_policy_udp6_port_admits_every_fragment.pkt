@@ -1,0 +1,39 @@
+name: "IPv6: the rules read a fragment through its fragment header, and a later one with its first's ports"
+# An IPv6 fragment's protocol is its upper layer's, and a first
+# fragment's ports are read behind the fragment header; a later one is
+# read with its first fragment's ports when the rules admitted that one.
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow if pkt.proto == udp and pkt.dst_ip6 in [fd00:10:244::/64] and pkt.dst_port == 53
+  allow if pkt.proto == udp and pkt.dst_ip6 == fd00:10:244::99
+  default drop
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:10:244::10"]
+sequence:
+  - name: "the first fragment, to port 53: admitted"
+    builder: udp6(src_ip="fd00:10:244::10", dst_ip="fd00:10:244::30", src_port=53000, dst_port=53, frag_id=70000)
+    expected:
+      bpf_action: allow
+  - name: "its later fragment: admitted"
+    builder: udp6(src_ip="fd00:10:244::10", dst_ip="fd00:10:244::30", frag_id=70000, frag_offset=24)
+    expected:
+      bpf_action: allow
+  - name: "a later fragment whose first was never seen: dropped"
+    builder: udp6(src_ip="fd00:10:244::10", dst_ip="fd00:10:244::30", frag_id=70001, frag_offset=24)
+    expected:
+      bpf_action: drop
+  - name: "a first fragment to port 54: dropped, and its later one"
+    builder: udp6(src_ip="fd00:10:244::10", dst_ip="fd00:10:244::30", src_port=53000, dst_port=54, frag_id=70002)
+    expected:
+      bpf_action: drop
+  - name: "its later fragment"
+    builder: udp6(src_ip="fd00:10:244::10", dst_ip="fd00:10:244::30", frag_id=70002, frag_offset=24)
+    expected:
+      bpf_action: drop
+  - name: "a rule by protocol and address reads UDP, not the fragment header, in any fragment"
+    builder: udp6(src_ip="fd00:10:244::10", dst_ip="fd00:10:244::99", frag_id=70003, frag_offset=24)
+    expected:
+      bpf_action: allow

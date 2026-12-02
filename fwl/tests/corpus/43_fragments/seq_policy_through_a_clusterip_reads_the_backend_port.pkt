@@ -1,0 +1,46 @@
+name: "behind the Services translation the rules read a later fragment with the backend's port"
+# The rules read the backend, never the ClusterIP: the first fragment's
+# entry is kept under the translated addresses, where the later fragment
+# meets the rules once it is translated too.
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+
+  @tc_ingress(pods)
+  allow if pkt.proto == udp and pkt.dst_port == 5353
+  default drop
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+table_data:
+  services: ["10.96.0.10:53/udp=9"]
+  svc_backends: ["9/10.244.0.30:5353"]
+sequence:
+  - name: "the first fragment, translated to port 5353: admitted"
+    builder: udp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=53000, dst_port=53, frag_id=7)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "10.244.0.30"
+        dst_port: 5353
+      service_stats: {translated: 1, selected: 1}
+  - name: "the later fragment, translated and read with port 5353: admitted"
+    builder: udp(src_ip="10.244.0.10", dst_ip="10.96.0.10", frag_id=7, frag_offset=24)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "10.244.0.30"
+      service_stats: {translated: 1}

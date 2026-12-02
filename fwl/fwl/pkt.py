@@ -1243,7 +1243,11 @@ def _frag_decoded(decoded: dict[str, Any], frag: tuple[int, int, bool],
   translations read: `_frag_id`, `_frag_offset`, `_frag_more`, the
   upper-layer protocol `_frag_proto` and, for a first fragment,
   `_frag_l4` -- (source port, destination port, ICMP type), None where
-  the protocol has none.
+  the protocol has none -- and `_frag_fields`, every transport field the
+  prelude reads of a whole header (ports, TCP flags, ICMP type and
+  code), which a tc block's rules read behind an IPv6 fragment header
+  and give the datagram's later fragments (FWL_V04_SPEC.md § IP
+  fragments, "The rules").
   """
   out = {k: v for k, v in decoded.items() if k not in _FRAG_BUILDER_FIELDS}
   fid, off, more = frag
@@ -1254,6 +1258,9 @@ def _frag_decoded(decoded: dict[str, Any], frag: tuple[int, int, bool],
   if off == 0:
     out["_frag_l4"] = (decoded.get("src_port"), decoded.get("dst_port"),
                        decoded.get("icmp6_type" if v6 else "icmp_type"))
+    out["_frag_fields"] = {k: decoded[k]
+                           for k in _L4_GATED_KEYS + _ICMP_GATED_KEYS
+                           if k in decoded}
   if off or v6:
     for key in _L4_GATED_KEYS + _ICMP_GATED_KEYS:
       out.pop(key, None)

@@ -1,0 +1,38 @@
+name: "a rule that admits by port admits the later fragments of a datagram whose first it admitted"
+# A tc block's rules read a later fragment, which carries no ports, with
+# the ports of its datagram's first fragment, when the rules admitted
+# that one here; anything else reads no port and the rule drops it.
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow if pkt.proto == udp and pkt.dst_port == 53
+  default drop
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+sequence:
+  - name: "the first fragment, to port 53: admitted"
+    builder: udp(src_ip="10.244.0.10", dst_ip="10.244.0.30", src_port=53000, dst_port=53, frag_id=7)
+    expected:
+      bpf_action: allow
+  - name: "its later fragment is read with port 53: admitted"
+    builder: udp(src_ip="10.244.0.10", dst_ip="10.244.0.30", frag_id=7, frag_offset=24)
+    expected:
+      bpf_action: allow
+  - name: "a later fragment of a datagram whose first was never seen reads no port: dropped"
+    builder: udp(src_ip="10.244.0.10", dst_ip="10.244.0.30", frag_id=8, frag_offset=24)
+    expected:
+      bpf_action: drop
+  - name: "a first fragment to port 54: dropped"
+    builder: udp(src_ip="10.244.0.10", dst_ip="10.244.0.30", src_port=53000, dst_port=54, frag_id=9)
+    expected:
+      bpf_action: drop
+  - name: "and its later fragment with it"
+    builder: udp(src_ip="10.244.0.10", dst_ip="10.244.0.30", frag_id=9, frag_offset=24)
+    expected:
+      bpf_action: drop
+  - name: "the same identification to another destination is another datagram"
+    builder: udp(src_ip="10.244.0.10", dst_ip="10.244.0.31", frag_id=7, frag_offset=24)
+    expected:
+      bpf_action: drop

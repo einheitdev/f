@@ -29,9 +29,24 @@ The cloud's controller manager creates the load balancer, writes its address int
 - **To the node port** (the load balancer translates to `<node>:<nodePort>`): this is f's NodePort path, which needs nothing more.
 - **Proxied** (`ipMode: Proxy`: the load balancer terminates the connection and opens its own, which some providers do to keep the client's address in a protocol header): f leaves the address alone, so a pod reaching it goes out to the load balancer and comes back through it, as under kube-proxy.
 
+- **A hostname and no address** (AWS's classic and network load balancers with instance targets, which write `status.loadBalancer.ingress[].hostname` and no `ip`): see [below](#a-hostname-and-no-address-aws).
+
 With **`externalTrafficPolicy: Local`** the cloud asks every node's `healthCheckNodePort` (HTTP `/healthz`) and sends traffic only to the nodes that answer 200. f-agent answers it on each node, with kube-proxy's answers: 200 where the node has a ready endpoint, 503 where it has none or only terminating ones. The backend then sees the client's own address. The port is in the NodePort range; the cloud's firewall rules for its health checkers have to admit it, as they would for kube-proxy.
 
 With **`loadBalancerSourceRanges`** most clouds filter at the load balancer as well. f filters on the node too, for traffic that reaches a node some other way and for pods: a source outside every range is dropped and counted (slot `filtered`, the seventh, of the pinned map `fwl_svc_stats`).
+
+## A hostname and no address (AWS)
+
+AWS's load balancers have no fixed address: the controller writes a DNS name into the status (`hostname: a1b2-123.eu-west-1.elb.amazonaws.com`) and no `ip`, and the load balancer forwards to each node at the Service's node port. f serves that traffic as a NodePort, which is what kube-proxy does too: kube-proxy keeps only ingress entries that have an `ip` (and `ipMode: VIP` or none), so a hostname-only entry gives it no rule either (`pkg/proxy/serviceport.go`, `newBaseServiceInfo`). Nothing has to be set beyond `nodeports: "1"`:
+
+- **`externalTrafficPolicy: Cluster`**: the node port reaches every backend; one on another node is reached from the receiving node's address.
+- **`externalTrafficPolicy: Local`**: the node port reaches that node's backends and the backend sees the client's address (the load balancer's, for a classic ELB, which proxies). The load balancer finds the nodes with a backend through the `healthCheckNodePort`, which f-agent answers as above.
+- **`loadBalancerSourceRanges`** is enforced by AWS, which writes the ranges into the load balancer's security group. Neither f nor kube-proxy applies them at the node port: kube-proxy's firewall chain is for LoadBalancer addresses only, and a NodePort is reachable from anywhere that can reach the node. Restrict the node port range at the nodes' own security group, as you would with kube-proxy.
+- **A pod reaching the hostname** resolves it to the load balancer's current addresses and goes out to it, as under kube-proxy; it is not short-circuited to a backend.
+
+f does not resolve the hostname itself. The addresses behind an ELB's name change as AWS scales it, a resolver answer is only as fresh as its TTL, and an address that moved on to another customer's load balancer would still be captured on every node until the next lookup; kube-proxy declines for the same reasons, and the traffic reaches the nodes at the node port regardless. An entry that has both a `hostname` and an `ip` is an address like any other.
+
+An AWS network load balancer with IP targets (the AWS Load Balancer Controller's `target-type: ip`) sends to pods' addresses directly, as on any network that routes the pod CIDRs; the Service is not involved and the pods' NetworkPolicy applies.
 
 ## MetalLB
 
@@ -74,6 +89,6 @@ A source outside the Service's `loadBalancerSourceRanges` is dropped in every ro
 
 ## Limits
 
-- An address in `status.loadBalancer.ingress` that is a `hostname` and no `ip` (as AWS's classic and network load balancers write) is no frontend: such a load balancer reaches the nodes through the node port, which f serves.
+- An entry in `status.loadBalancer.ingress` that is a `hostname` and no `ip` is no frontend, as under kube-proxy; such a load balancer reaches the nodes at the node port, which f serves ([above](#a-hostname-and-no-address-aws)). EKS has not been tried.
 - SCTP ports are not translated.
 - ICMPv6 errors about an IPv6 LoadBalancer flow are not translated back, as for every IPv6 Service (docs/kubernetes.md, "Not done yet").
