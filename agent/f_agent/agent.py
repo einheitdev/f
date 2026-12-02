@@ -16,7 +16,9 @@ RELEASE_GAP_MAP.md IV-A2. One per node (a DaemonSet), beside `fd`:
   * relabels each pod's endpoint from the provisional `init` identity
     f-cni attached it with, as soon as f-cni's record appears;
   * writes the CNI configuration once `fd` runs the policy, and routes
-    the other nodes' podCIDRs (node.py).
+    the other nodes' podCIDRs (node.py);
+  * with `encryption: wireguard`, keeps the node's WireGuard device, its
+    key, its peers and the routes into it (wireguard.py).
 
 **Why Python.** The agent drives the compiler, which is Python, in the
 image that already carries it; IV-A6's oracle runs the translation
@@ -54,6 +56,7 @@ from f_agent import stale
 from f_agent import taint
 from f_agent import translate
 from f_agent import uninstall
+from f_agent import wireguard
 
 LOG = logging.getLogger("f-agent")
 
@@ -127,7 +130,8 @@ class Agent:
   def __init__(self, args, fd, store, reconciler, allocator,
                numbers=None, ipv6_forwarding=node.ensure_ipv6_forwarding,
                health=None, taints=None, pod_cidrs=None, events=None,
-               monotonic=time.monotonic, policy_health=None):
+               monotonic=time.monotonic, policy_health=None, wg=None,
+               wg_publisher=None):
     self.args = args
     self.fd = fd
     self.store = store
@@ -185,6 +189,15 @@ class Agent:
     # The translation's warnings as last said: a NetworkPolicy change
     # compiles nothing, so they are said here, when they change.
     self.warned = ()
+    # The node's WireGuard device (wireguard.Device): kept with
+    # `encryption: wireguard`, removed once without it when an earlier
+    # run left one. And what puts the node's key on its Node object.
+    self.wg = wg
+    self.wg_publisher = wg_publisher
+    # Whether this run has removed what the other transport left: the
+    # WireGuard device and annotations without encryption, the VXLAN
+    # device with it.
+    self.wg_cleared = False
 
   def once(self, cluster):
     """One reconciliation pass over `cluster`."""
@@ -205,6 +218,8 @@ class Agent:
       self.proxy_health.node_taints(me.taints)
     if self._tunnel and me is not None:
       self.ensure_tunnel(me)
+    if me is not None:
+      self.ensure_wireguard(me)
     refresh = getattr(self.allocator, "refresh", None)
     if refresh is not None:
       try:
@@ -289,17 +304,21 @@ class Agent:
                "COMPILED" if stats["compiled"] else "no compile",
                stats["entries"], stats["relabels"], self.planner.planned,
                len(cluster.services), took * 1000)
-    if self.args.routes:
+    if self._wireguard:
+      self.sync_wireguard(cluster, me)
+    if self.args.routes or self._wireguard:
       try:
         node.sync_routes(cluster.nodes, self.args.node_name,
-                         tunnel=self.tunnel_route(me))
+                         tunnel=self.tunnel_route(me),
+                         wireguard=self._wireguard)
         self.route_failed(4, None)
       except Exception as exc:  # noqa: BLE001 - logged, retried next pass
         self.route_failed(4, exc)
       if translate.dual_stack(cluster, self.rec.config):
         try:
           node.sync_routes(cluster.nodes, self.args.node_name, family=6,
-                           tunnel=self.tunnel_route(me, 6))
+                           tunnel=self.tunnel_route(me, 6),
+                           wireguard=self._wireguard)
           self.route_failed(6, None)
         except Exception as exc:  # noqa: BLE001 - logged, retried next pass
           self.route_failed(6, exc)
@@ -310,8 +329,13 @@ class Agent:
     if not self.removing and uninstall.uninstalling(self.args.run_dir):
       LOG.warning("cni: f is being removed; the configuration stays gone")
       self.removing = True
+    # With WireGuard, not before its device is up: the pods' MTU is the
+    # device's, and a pod made at the uplink's would send what the device
+    # cannot carry.
+    wg_ready = not self._wireguard or (self.wg is not None
+                                       and self.wg.mtu is not None)
     if (self.rec.ready and me and (me.pod_cidr or me.pod_cidr6)
-        and self.args.cni_conf_dir and not self.removing):
+        and self.args.cni_conf_dir and not self.removing and wg_ready):
       # IPv6 for this node's pods once the policy that polices it runs:
       # `plan` was translated for a dual-stack cluster, so the bundle
       # `fd` holds now has the IPv6 tables and checks. An IPv6-only
@@ -458,6 +482,11 @@ class Agent:
     """Whether this node's pods reach the others through the tunnel."""
     return bool(getattr(self.rec.config, "tunnel", False))
 
+  @property
+  def _wireguard(self):
+    """Whether this node's pods reach the others through WireGuard."""
+    return bool(getattr(self.rec.config, "wireguard", False))
+
   def pod_mtu(self, me=None):
     """The pods' MTU: `--mtu` when given; with a tunnel, the device's
     (the uplink's less VXLAN's 50 bytes); natively, the uplink's (the
@@ -465,6 +494,8 @@ class Agent:
     most networks); 1500 when no interface holds it."""
     if self.args.mtu:
       return self.args.mtu
+    if self._wireguard:
+      return (self.wg.mtu if self.wg is not None else None) or DEFAULT_MTU
     if self._tunnel:
       return self.tunnel_mtu or DEFAULT_MTU
     if self.native_mtu is None and me is not None:
@@ -485,7 +516,15 @@ class Agent:
 
   def tunnel_route(self, me, family=4):
     """The route into the tunnel for `family`, {"dev", "src"} with this
-    node's InternalIP of that family as the source, or None (native)."""
+    node's InternalIP of that family as the source, or None (native).
+    With WireGuard, into its device; the source is the node's address
+    of the family where it has one (every peer allows it), none where
+    it has not (an IPv6-only node's IPv4 routes, which no pod uses)."""
+    if self._wireguard:
+      if self.wg is None or self.wg.mtu is None or me is None:
+        raise RuntimeError("the WireGuard device is not up yet")
+      srcs = me.internal_ips if family == 4 else me.internal_ips6
+      return {"dev": self.wg.name, "src": srcs[0] if srcs else None}
     if not self._tunnel:
       return None
     if not self.rec.tunnel_dev or me is None:
@@ -519,6 +558,110 @@ class Agent:
     self.rec.tunnel_dev = node.TUNNEL_DEVICE
     LOG.info("tunnel: %s up, mtu %d (uplink %s, %d)", node.TUNNEL_DEVICE,
              self.tunnel_mtu, ifname, under)
+
+  def ensure_wireguard(self, me):
+    """With encryption, the node's WireGuard device, made once and sized
+    to the uplink, and its key and endpoint on the node's Node object;
+    the VXLAN device of an earlier `routing: tunnel` removed. Without,
+    the device and annotations an earlier run left removed, once."""
+    if not self._wireguard:
+      if self.wg_cleared:
+        return
+      if self.wg is not None:
+        try:
+          self.wg.remove()
+        except Exception as exc:  # noqa: BLE001 - logged, retried next pass
+          LOG.warning("wireguard: cannot remove %s: %s", self.wg.name, exc)
+          return
+      if self.wg_publisher is not None and not self.wg_publisher.update(
+          {wireguard.KEY_ANNOTATION: me.wg_key,
+           wireguard.ENDPOINT_ANNOTATION: me.wg_endpoint}, None) and (
+             me.wg_key or me.wg_endpoint):
+        return
+      self.wg_cleared = True
+      return
+    if self.wg is None:
+      return
+    if not self.wg_cleared and node.link_exists(node.TUNNEL_DEVICE):
+      try:
+        node.remove_tunnel()
+        LOG.info("wireguard: removed %s, which carried pods' traffic "
+                 "before", node.TUNNEL_DEVICE)
+      except Exception as exc:  # noqa: BLE001 - logged, retried next pass
+        LOG.warning("wireguard: cannot remove %s: %s", node.TUNNEL_DEVICE,
+                    exc)
+    self.wg_cleared = True
+    endpoint = wireguard.endpoint_address(me)
+    if endpoint is None:
+      LOG.warning("wireguard: node %s has no InternalIP to be reached at; "
+                  "the device waits", me.name)
+      return
+    if self.wg.mtu is None:
+      try:
+        ifname, _addr = node.uplink_and_address_of(_addresses(me))
+      except Exception as exc:  # noqa: BLE001 - logged, retried next pass
+        LOG.warning("wireguard: cannot find the uplink: %s", exc)
+        return
+      under = node.link_mtu(ifname) if ifname else None
+      if under is None:
+        LOG.warning("wireguard: no interface holds %s; the device waits",
+                    endpoint)
+        return
+      mtu = under - wireguard.overhead(endpoint)
+      try:
+        self.wg.ensure(mtu)
+      except Exception as exc:  # noqa: BLE001 - logged, retried next pass
+        LOG.warning("wireguard: cannot make %s: %s", self.wg.name,
+                    node.describe_error(exc))
+        return
+      LOG.info("wireguard: %s up, mtu %d (uplink %s, %d, less %d for an "
+               "IPv%d endpoint)", self.wg.name, mtu, ifname, under,
+               wireguard.overhead(endpoint),
+               6 if ":" in endpoint else 4)
+    elif not self.wg.exists(self.wg.name):
+      # Deleted under the agent: made again, peers and all.
+      try:
+        self.wg.ensure(self.wg.mtu)
+      except Exception as exc:  # noqa: BLE001 - logged, retried next pass
+        LOG.warning("wireguard: cannot make %s: %s", self.wg.name,
+                    node.describe_error(exc))
+        return
+    if self.wg_publisher is not None:
+      self.wg_publisher.update(
+        {wireguard.KEY_ANNOTATION: me.wg_key,
+         wireguard.ENDPOINT_ANNOTATION: me.wg_endpoint},
+        wireguard.annotations(self.wg.public, wireguard.format_endpoint(
+          endpoint, self.wg.port)))
+
+  def sync_wireguard(self, cluster, me):
+    """The device's peers: every other node that publishes a key; and
+    the table and rules that send this node's pods' packets for the
+    other nodes' own addresses into it. Logged, retried next pass."""
+    if self.wg is None or self.wg.mtu is None or me is None:
+      return
+    peers, problems = wireguard.desired_peers(
+      cluster.nodes, self.args.node_name, self.wg.public)
+    self.wg.say(problems)
+    self.stats.set("wireguard_peers", len(peers))
+    try:
+      self.wg.sync_peers(peers)
+    except Exception as exc:  # noqa: BLE001 - logged, retried next pass
+      LOG.warning("wireguard: peers: %s", node.describe_error(exc))
+      self.wg.applied = None
+    families = (4, 6) if translate.dual_stack(cluster, self.rec.config) else (
+      4,)
+    for family in families:
+      cidr = me.pod_cidr6 if family == 6 else me.pod_cidr
+      try:
+        changes = wireguard.sync_table(cluster.nodes, self.args.node_name,
+                                       family, self.wg.name, self.wg.run)
+        changes += wireguard.sync_rules(cidr, family, self.wg.run)
+      except Exception as exc:  # noqa: BLE001 - logged, retried next pass
+        LOG.warning("wireguard: routes to other nodes (IPv%d): %s", family,
+                    node.describe_error(exc))
+        continue
+      for c in changes:
+        LOG.info("wireguard: %s", c)
 
   def find_uplink(self, me):
     """The interface holding this node's InternalIP, its address and its
@@ -612,6 +755,19 @@ def build_parser():
                  help="how pods reach other nodes' pods: native (one L2, "
                       "routes via each node) or tunnel (VXLAN, carrying "
                       "the sender's identity)")
+  p.add_argument("--encryption", choices=translate.ENCRYPTION_MODES,
+                 default=env("F_ENCRYPTION", "") or "none",
+                 help="wireguard: pods' traffic between nodes goes through "
+                      "each node's WireGuard device, whatever --routing "
+                      "says (docs/kubernetes.md, Encryption between "
+                      "nodes); none (the default): in the clear")
+  p.add_argument("--wireguard-port", type=int,
+                 default=int(env("F_WIREGUARD_PORT", "") or
+                             wireguard.DEFAULT_PORT),
+                 help="the UDP port of every node's WireGuard device")
+  p.add_argument("--wireguard-key", default=wireguard.DEFAULT_KEY_FILE,
+                 help="this node's WireGuard private key, made there if "
+                      "missing (delete it and restart to rotate)")
   p.add_argument("--identities", choices=("cluster", "node"),
                  default=env("F_IDENTITIES", "") or "cluster",
                  help="number pod identities in the cluster's ConfigMap "
@@ -879,7 +1035,7 @@ def main(argv=None):
     masquerade=args.masquerade,
     masquerade6=(None if args.masquerade6 == ""
                  else args.masquerade6 == "1"),
-    routing=args.routing,
+    routing=args.routing, encryption=args.encryption,
     sockets=args.socket_lb, ipv6=args.ipv6,
     drop_events=args.drop_events,
     services_max=args.services_max,
@@ -900,11 +1056,23 @@ def main(argv=None):
     LOG.error("--routing tunnel carries identities between nodes, which "
               "needs --identities cluster")
     return 2
+  if not 0 < args.wireguard_port < 65536:
+    LOG.error("wireguard-port %d: not a port", args.wireguard_port)
+    return 2
+  if config.wireguard and args.routing == "tunnel":
+    LOG.warning("encryption: wireguard carries pods' traffic between "
+                "nodes; routing: tunnel is not used (no %s)",
+                node.TUNNEL_DEVICE)
+  if config.wireguard and not args.routes:
+    LOG.warning("encryption: wireguard routes every other node's podCIDR "
+                "into %s; routes: \"0\" does not apply", wireguard.DEVICE)
   addrs = api_addresses(args)
-  LOG.info("node %s, zone %s, routing %s, identities per %s, delivery %s, "
-           "NodePorts %s, masquerade %s (IPv6 %s), socket LB %s, IPv6 %s, "
-           "API %s",
-           config.node_name, config.zone, config.routing, args.identities,
+  LOG.info("node %s, zone %s, routing %s, encryption %s, identities per "
+           "%s, delivery %s, NodePorts %s, masquerade %s (IPv6 %s), socket "
+           "LB %s, IPv6 %s, API %s",
+           config.node_name, config.zone,
+           "wireguard" if config.wireguard else config.routing,
+           config.encryption, args.identities,
            "on" if config.deliver else "off",
            "on" if config.nodeports else "off",
            "on" if config.masquerade else "off",
@@ -920,7 +1088,9 @@ def main(argv=None):
     client = kube.Client.in_cluster(*addrs[0], fallbacks=addrs[1:])
     uninstall.pre_stop(client, namespace, args.daemonset,
                        args.cni_conf_dir, args.cni_bin_dir, args.run_dir,
-                       node_name=args.node_name, routes=args.routes)
+                       node_name=args.node_name,
+                       routes=args.routes or config.wireguard,
+                       remove_wireguard=wireguard.Device().remove)
     return 0
   fd = fdctl.FdClient(args.fd_socket)
   allocator = ids.Allocator(os.path.join(args.state_dir, "identities.json"))
@@ -963,11 +1133,14 @@ def main(argv=None):
                                              args.pod_cidr_size)
                            if args.pod_cidr_pool else None),
                 policy_health=stale.PolicyHealth(
-                  rec.stats, args.node_name, post=stale.poster(client)))
+                  rec.stats, args.node_name, post=stale.poster(client)),
+                wg=wireguard.Device(args.wireguard_key, args.wireguard_port),
+                wg_publisher=wireguard.Publisher(client, args.node_name))
   if args.pod_cidr_pool:
     LOG.info("podcidr: nodes without a podCIDR get a /%d of %s",
              args.pod_cidr_size, args.pod_cidr_pool)
   rec.stats.info = {"node": config.node_name, "routing": config.routing,
+                    "encryption": config.encryption,
                     "identities": args.identities}
   if config.drop_events:
     agent.drops = drop_events.DropWatcher(fd)

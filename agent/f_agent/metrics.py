@@ -149,6 +149,10 @@ CATALOGUE = {
                                 "port each) in fd's tables, by family."),
   "f_agent_service_backends": (GAUGE, "Service backends in fd's tables, "
                                "by family."),
+  "f_agent_wireguard_peers": (GAUGE, "Other nodes this node's WireGuard "
+                              "device has as peers (encryption: "
+                              "wireguard); a node not yet a peer is "
+                              "unreachable from this node's pods."),
   "f_agent_scrape_errors_total": (COUNTER, "Scrapes that could not read "
                                   "part of fd's state, by what (status, "
                                   "endpoints, tables, counters)."),
