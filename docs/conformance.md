@@ -42,7 +42,15 @@ Everything else in scope runs, including the specs for limits f documents, so th
 
 ## Results
 
-**`--encryption wireguard`: not run yet.** Branch `wireguard` adds the option; the run needs the wireguard module loaded on the host, which the machine the results below come from did not have (2026-12-02). The expected shape is the native one: dual stack, NetworkPolicy 46/0, Services 47/0, DualStack 22/0.
+Run 2026-12-02, branch `wireguard` (`encryption: wireguard`, [kubernetes.md § Encryption between nodes](kubernetes.md#encryption-between-nodes)), Kubernetes v1.37.0, no kube-proxy, `--dual-stack --encryption wireguard`: the released `ghcr.io/einheitdev/f:0.8.1` with the branch's `fd`, `fctl` and `f-cni` built on the host, and the released `f-compiler:0.8.1` with the branch's `fwl` and `f_agent` packages and `wg` (wireguard-tools 1.0.20210914, which links only libc) from the host. Every node made `f_wg` at MTU 1440 under eth0's 1500 and had the other as its one peer.
+
+| suite | passed | failed | skipped by the list | skipped at run time |
+|---|---|---|---|---|
+| NetworkPolicy | 46 | 0 | 5 (SCTP) | 0 |
+| Services | 47 | 0 | 3 (1 SCTP, 2 `[Disruptive]`) | 1 |
+| DualStack | 22 | 0 | 1 (SCTP) | 0 |
+
+The same as natively routed and through the tunnel. What the suites did not catch: none of them reaches a NodePort from **outside** the cluster, and that, sent on to a backend on another node, failed on this cluster -- kind's nodes filter sources by route (`net.ipv4.conf.all.rp_filter = 1`), and the forwarded SYN, arriving through `f_wg` from the first node's address at a masquerade port, has its reply route by the uplink. Found by hand afterwards, fixed (the DaemonSet's `wireguard` init container turns the filter off on `f_wg` alone), and checked by hand on the same cluster: from the host, a NodePort on the control-plane node answered by the worker's pod. The suites were not rerun with the fix (the machine's `/var` ran short); it touches no path they reach.
 
 Run 2026-12-02, branch `ipv6-tunnel` (pods' IPv6 inside the IPv4 VXLAN tunnel on a dual-stack cluster; IPv6-only clusters with `routing: native`), Kubernetes v1.37.0, no kube-proxy, `docker.io/library/f:ipv6-dev` and `f-compiler:ipv6-dev`: the released `ghcr.io/einheitdev/f:0.8.1` with this branch's `fd`, `fctl` and `f-cni` built on the host (Debian 13, as the image), and the released `f-compiler:0.8.1` with this branch's `fwl` and `f_agent` packages.
 
