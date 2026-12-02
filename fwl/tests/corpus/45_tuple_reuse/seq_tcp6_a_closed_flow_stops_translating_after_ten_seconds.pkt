@@ -1,0 +1,73 @@
+name: "IPv6: a TCP flow closed both ways stops translating ten seconds after its last packet"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table services6 {
+    kind = service6
+    max = 64
+    backends = svc_backends6
+    source = "/var/lib/f/tables/services6.txt"
+    writable = true
+  }
+  table svc_backends6 {
+    kind = backend6
+    max = 256
+    source = "/var/lib/f/tables/svc_backends6.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services services6 = services6 }
+
+  @tc_ingress(pods)
+  allow
+
+  @tc_egress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:244::10"]
+table_data:
+  services6: ["[fd00:96::10]:80/tcp=7", "[fd00:96::10]:53/udp=8"]
+  svc_backends6: ["7/[fd00:244::20]:8080", "8/[fd00:244::20]:5353"]
+
+sequence:
+  - name: "a connection through the IPv6 ClusterIP"
+    builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:96::10", src_port=40000, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+  - name: "the client closes"
+    builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:96::10", src_port=40000, dst_port=80, fin=true, ack=true)
+    expected:
+      bpf_action: allow
+  - name: "so does the backend, from the ClusterIP"
+    hook: tc_egress
+    builder: tcp6(src_ip="fd00:244::20", dst_ip="fd00:244::10", src_port=8080, dst_port=40000, fin=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip6: "fd00:96::10"
+      service_flows:
+        fwd:
+          - {flow: "[fd00:244::10]:40000 > [fd00:96::10]:80 tcp", backend: "[fd00:244::20]:8080", number: 7}
+        rev:
+          - {flow: "[fd00:244::20]:8080 > [fd00:244::10]:40000 tcp", frontend: "[fd00:96::10]:80", state: [replied, fin_out, fin_in]}
+  - name: "eleven seconds on, a retransmitted FIN is left alone"
+    hook: tc_egress
+    advance: 11
+    builder: tcp6(src_ip="fd00:244::20", dst_ip="fd00:244::10", src_port=8080, dst_port=40000, fin=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip6: "fd00:244::20"
+      service_stats: {}

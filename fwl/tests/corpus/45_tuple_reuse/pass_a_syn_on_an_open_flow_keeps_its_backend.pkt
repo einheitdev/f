@@ -1,0 +1,44 @@
+name: "a SYN on a tuple whose connection is open -- a retransmission -- keeps the backend"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+
+  @tc_ingress(pods)
+  allow
+
+  @tc_egress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+table_data:
+  services: ["10.96.0.10:80/tcp=7"]
+  svc_backends: ["7/10.244.0.20:8080", "7/10.244.0.21:8080"]
+state:
+  services:
+    fwd:
+      - {flow: "10.244.0.10:40000 > 10.96.0.10:80 tcp", backend: "10.244.0.20:8080", number: 7}
+    rev:
+      - {flow: "10.244.0.20:8080 > 10.244.0.10:40000 tcp", frontend: "10.96.0.10:80", state: [replied], age: 1}
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40000, dst_port=80, syn=true)
+
+expected:
+  bpf_action: allow
+  output_packet:
+    dst_ip: "10.244.0.20"
+  service_stats: {translated: 1}

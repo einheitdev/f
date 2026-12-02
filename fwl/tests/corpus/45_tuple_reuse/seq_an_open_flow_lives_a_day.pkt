@@ -1,0 +1,60 @@
+name: "an answered TCP flow keeps translating through an hour's silence, and stops after a day's"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+
+  @tc_ingress(pods)
+  allow
+
+  @tc_egress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+table_data:
+  services: ["10.96.0.10:80/tcp=7", "10.96.0.10:53/udp=8"]
+  svc_backends: ["7/10.244.0.20:8080", "8/10.244.0.20:5353"]
+
+sequence:
+  - name: "a connection through the ClusterIP"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40000, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+  - name: "answered"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.0.20", dst_ip="10.244.0.10", src_port=8080, dst_port=40000, syn=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "10.96.0.10"
+  - name: "an hour of silence, then data: still the ClusterIP"
+    hook: tc_egress
+    advance: 3600
+    builder: tcp(src_ip="10.244.0.20", dst_ip="10.244.0.10", src_port=8080, dst_port=40000, ack=true, psh=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "10.96.0.10"
+      service_stats: {reversed: 1}
+  - name: "a day and an hour of silence: the flow is over"
+    hook: tc_egress
+    advance: 90000
+    builder: tcp(src_ip="10.244.0.20", dst_ip="10.244.0.10", src_port=8080, dst_port=40000, ack=true, psh=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "10.244.0.20"
+      service_stats: {}

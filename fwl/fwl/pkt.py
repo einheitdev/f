@@ -178,6 +178,12 @@ class PktStep:
   # grows that much older (`service_lb.age_affinity`). The oracles have
   # no clock; this is how a sequence reaches a timeout.
   advance: float = 0.0
+  # The hook this step's packet meets, when it is not the case's: the
+  # other tc hook of the same zone. Its program shares the first one's
+  # bundle-wide maps, as `fd` loads them, so a sequence can follow a
+  # flow through both -- a pod's packet out, its reply back. None is the
+  # case's hook.
+  hook: str | None = None
 
 
 _BUILDER_RE = re.compile(
@@ -1421,7 +1427,7 @@ _NAT_MAPPING_KEYS = frozenset({
 })
 _SEQUENCE_STEP_KEYS = frozenset({
   "name", "builder", "truncate_to", "expected", "table_add", "table_del",
-  "endpoint_ident", "advance",
+  "endpoint_ident", "advance", "hook",
 })
 _CONNTRACK_ENTRY_KEYS = frozenset({
   "src_ip", "dst_ip", "src_port", "dst_port", "proto",
@@ -1814,6 +1820,7 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
         allow_detach=True,
       ),
       advance=_parse_advance(raw.get("advance"), f"sequence[{i}].advance"),
+      hook=_parse_step_hook(doc, raw.get("hook"), f"sequence[{i}].hook"),
     ))
   if doc.get("tunnel") is not None or doc.get("carried_ident") is not None:
     # The tunnel oracle sends one packet through real devices; a
@@ -1906,6 +1913,21 @@ def _check_drop_expectations(doc: dict, expected: dict, where: str) -> None:
       f"{where}.drop_stats is a mapping of recorded, suppressed, lost")
 
 
+def _parse_step_hook(doc: dict, raw, where: str) -> str | None:
+  """A step's `hook`: the other tc hook of the case's zone; None when
+  absent or the case's own."""
+  if raw is None:
+    return None
+  hook = _parse_hook(doc)
+  tc = ("tc_ingress", "tc_egress")
+  if hook not in tc or raw not in tc:
+    raise ValueError(f"{where}: a step may name tc_ingress or tc_egress "
+                     f"in a case whose hook is one of them")
+  if doc.get("endpoints") is not None:
+    raise ValueError(f"{where}: a case with `endpoints` runs one hook")
+  return None if raw == hook else raw
+
+
 def _parse_advance(raw, where: str) -> float:
   """A step's `advance`: seconds, not negative; 0 when absent."""
   if raw is None:
@@ -1919,7 +1941,7 @@ def _check_service_expectations(expected: dict, where: str) -> None:
   """Refuse a malformed `service_flows` / `service_stats` assertion."""
   if "service_flows" in expected:
     service_lb.parse_flows(expected["service_flows"],
-                           f"{where}.service_flows")
+                           f"{where}.service_flows", seed=False)
     aff = expected["service_flows"].get("aff")
     if aff is not None:
       service_lb.parse_affinity(aff, f"{where}.service_flows.aff",

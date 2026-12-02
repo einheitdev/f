@@ -368,8 +368,8 @@ class TestTheCorpusIsNotVacuous:
      "  h = fwl_svc_mix(h ^ bpf_ntohl(f->saddr[3]));\n", ""),
     # A remembered backend used without asking whether it is live.
     ("pass_flow6_whose_backend_left_is_reselected",
-     "      fwl_svc6_alive(number, fw->ip, fw->port)) {",
-     "      1) {"),
+     "      fwl_svc6_alive(number, fw->ip, fw->port) &&",
+     "      1 &&"),
     # A remembered backend never used.
     ("pass_flow6_keeps_the_backend_it_was_given",
      "  if (fw && fw->number == number &&", "  if (0 &&"),
