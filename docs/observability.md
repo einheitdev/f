@@ -70,9 +70,22 @@ $ kubectl -n kube-system exec ds/f -c agent -- python3 -c \
     'import urllib.request; print(urllib.request.urlopen("http://127.0.0.1:9890/metrics").read().decode())'
 ```
 
-**The port.** `metrics-port` in the `f-cni-config` ConfigMap moves it (`"0"` turns it off); change the `prometheus.io/port` annotation and the agent's `metrics` containerPort with it. A port the agent cannot bind is logged as an error and the agent carries on without metrics: its work does not depend on them. `--metrics-address` (env `F_METRICS_ADDRESS`) binds one address instead of every one.
+**The port.** `metrics-port` in the `f-cni-config` ConfigMap moves it (`"0"` turns it off); change the `prometheus.io/port` annotation and the agent's `metrics` containerPort with it. A port the agent cannot bind is logged as an error and the agent carries on without metrics: its work does not depend on them.
 
-**Who may scrape.** The endpoint is unauthenticated and read-only, like the kubelet's and kube-proxy's metrics ports. It says how many pods, Services and policies the cluster has, and, at `/drops` once drop events are on (below), which pods were refused what; restrict the node's port 9890 to the monitoring network where that matters.
+**The address.** The agent binds every address of the node unless `metrics-address` in the same ConfigMap names one:
+
+```yaml
+data:
+  metrics-address: "node"
+```
+
+- **`"node"`** binds the node's own address, `status.hostIP`, which the manifest hands the agent through the downward API (env `F_HOST_IP`). It is the address the pod has, so the `kubernetes-pods` job, a PodMonitor and a ServiceMonitor all still find it; nothing else changes. On a dual-stack node that is the primary family's address only. Use it to keep the port off a node's other interfaces: a public one, the tunnel, a management network.
+- **An address**, such as `"127.0.0.1"` for the node alone (a node-local collector; nothing in the cluster can scrape it then), or one particular address every node is known to have. It is the same on every node, so it has to be an address each node has; one that is not is logged and the node serves no metrics.
+- **Unset or `""`**: every address, as before.
+
+A value the agent cannot use, `"node"` without `F_HOST_IP` or something that is not an IP address, is logged as an error and the node serves no metrics: it does not fall back to every address, which is what the setting is there to prevent. On the command line the setting is `--metrics-address` (env `F_METRICS_ADDRESS`), and `--host-ip` is what `"node"` binds. With the endpoint on the node's address alone, the `127.0.0.1` example above becomes `http://$HOST_IP:9890/metrics` (`kubectl -n kube-system exec ds/f -c agent -- printenv F_HOST_IP`).
+
+**Who may scrape.** The endpoint is unauthenticated and read-only, like the kubelet's and kube-proxy's metrics ports. It says how many pods, Services and policies the cluster has, and, at `/drops` once drop events are on (below), which pods were refused what; restrict the node's port 9890 to the monitoring network where that matters, and set `metrics-address` (above) to keep it off the node's other addresses.
 
 ## The metrics
 

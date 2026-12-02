@@ -81,7 +81,10 @@
 # counters and its own -- at :9890/metrics on the node's addresses, and
 # the pods carry the prometheus.io scrape annotations. `metrics-port`
 # moves it (change the annotation and the containerPort with it); "0"
-# turns it off. docs/observability.md lists every metric.
+# turns it off. `metrics-address` binds one address instead of every
+# one: "node" for the node's own (status.hostIP, which is the address
+# Prometheus discovers the pod at), "127.0.0.1" for the node alone, or
+# any address the node has. docs/observability.md lists every metric.
 # `drop-events: "on"` records each packet a NetworkPolicy drops (at most
 # 100 a second per node, or the number given), for
 # `kubectl -n kube-system exec ds/f -c agent -- f-agent drops` and the
@@ -205,6 +208,9 @@ data:
   #   proxy-healthz: "10256"
   # The node port f-agent serves /metrics on (default 9890, "0": off):
   #   metrics-port: "9890"
+  # The address it binds (default every one of the node's; "node": the
+  # node's own, status.hostIP; or an address such as "127.0.0.1"):
+  #   metrics-address: "node"
   # Record the policy's drops for `f-agent drops` ("on", or a rate a
   # second; off by default):
   #   drop-events: "on"
@@ -496,6 +502,17 @@ spec:
                   name: f-cni-config
                   key: metrics-port
                   optional: true
+            - name: F_METRICS_ADDRESS
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: metrics-address
+                  optional: true
+            # What metrics-address "node" binds.
+            - name: F_HOST_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
             - name: F_DROP_EVENTS
               valueFrom:
                 configMapKeyRef:

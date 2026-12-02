@@ -402,6 +402,73 @@ def test_start_metrics_is_off_at_port_zero_and_survives_a_taken_port():
     assert agent.start_metrics(args, fake_fd(),
                                metrics.AgentStats()) is None
 
+def test_the_metrics_address_is_every_one_a_literal_or_the_node():
+  assert agent.metrics_host("", "172.18.0.2") is None
+  assert agent.metrics_host(None, "") is None
+  assert agent.metrics_host("node", "172.18.0.2") == "172.18.0.2"
+  assert agent.metrics_host(" node ", "fd00::2 ") == "fd00::2"
+  assert agent.metrics_host("10.0.0.1", "172.18.0.2") == "10.0.0.1"
+  assert agent.metrics_host("[::1]", "") == "::1"
+  for bad, host_ip in (("node", ""), ("node", "  "), ("eth0", "1.2.3.4"),
+                       ("localhost", ""), ("node", "nonsense")):
+    with pytest.raises(ValueError):
+      agent.metrics_host(bad, host_ip)
+
+def test_the_metrics_address_follows_the_environment(monkeypatch):
+  args = agent.build_parser().parse_args([])
+  assert args.metrics_address == "" and args.host_ip == ""
+  monkeypatch.setenv("F_METRICS_ADDRESS", "node")
+  monkeypatch.setenv("F_HOST_IP", "172.18.0.3")
+  args = agent.build_parser().parse_args([])
+  assert args.metrics_address == "node" and args.host_ip == "172.18.0.3"
+
+def test_start_metrics_binds_what_the_address_says():
+  started = []
+
+  class Fake:
+    """Records where it was asked to listen."""
+
+    def __init__(self, *_args, **_kwargs):
+      pass
+
+    def start(self, port, host=None):
+      started.append((port, host))
+
+  def run(*argv):
+    args = agent.build_parser().parse_args(list(argv))
+    return agent.start_metrics(args, fake_fd(), metrics.AgentStats(),
+                               make=Fake)
+
+  assert run() is not None
+  assert run("--metrics-address", "node", "--host-ip", "10.1.2.3")
+  assert run("--metrics-address", "127.0.0.1")
+  assert started == [(9890, None), (9890, "10.1.2.3"), (9890, "127.0.0.1")]
+  # "node" with no address to bind serves nothing rather than every
+  # address, and so does a typo.
+  assert run("--metrics-address", "node") is None
+  assert run("--metrics-address", "eth0") is None
+  assert len(started) == 3
+
+def test_metrics_on_the_node_address_are_not_on_loopback():
+  args = agent.build_parser().parse_args(
+    ["--metrics-port", "0", "--metrics-address", "node",
+     "--host-ip", "127.0.0.2"])
+  host = agent.metrics_host(args.metrics_address, args.host_ip)
+  exp = metrics.Exporter(fake_fd(), metrics.AgentStats())
+  try:
+    port = exp.start(0, host)
+  except OSError:
+    pytest.skip("127.0.0.2 cannot be bound here")
+  try:
+    conn = http.client.HTTPConnection("127.0.0.2", port, timeout=5)
+    conn.request("GET", "/metrics")
+    assert conn.getresponse().status == 200
+    conn.close()
+    with pytest.raises(OSError):
+      socket.create_connection(("127.0.0.1", port), timeout=2).close()
+  finally:
+    exp.close()
+
 def test_the_port_defaults_and_follows_the_environment(monkeypatch):
   assert agent.build_parser().parse_args([]).metrics_port == 9890
   monkeypatch.setenv("F_METRICS_PORT", "9123")

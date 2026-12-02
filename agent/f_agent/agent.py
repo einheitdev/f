@@ -28,6 +28,7 @@ which a list re-derives everything. It uses the standard library only.
 
 import argparse
 import copy
+import ipaddress
 import logging
 import os
 import signal
@@ -543,8 +544,13 @@ def build_parser():
                  help="serve Prometheus metrics on this port of the node "
                  "(0: off; docs/observability.md)")
   p.add_argument("--metrics-address", default=env("F_METRICS_ADDRESS", ""),
-                 help="the address to serve metrics on (default: every "
-                 "address of the node)")
+                 help="the address to serve metrics on: an IPv4 or IPv6 "
+                 "address, \"node\" for the node's own (--host-ip), or "
+                 "unset for every address of the node")
+  p.add_argument("--host-ip", default=env("F_HOST_IP", ""),
+                 help="the node's address, as the API reports it "
+                 "(the downward API's status.hostIP); what "
+                 "--metrics-address node binds")
   p.add_argument("--drop-events", type=drop_events.parse_rate,
                  default=env("F_DROP_EVENTS", ""),
                  help="record the policy's drops for `f-agent drops`: on "
@@ -615,23 +621,53 @@ def _drops_off(_path):
   return (200, '{"enabled": false, "events": [], "next": 0}\n',
           "application/json")
 
+def metrics_host(address, host_ip):
+  """The address `--metrics-address` asks to bind: None for every one,
+  the node's own (`host_ip`) for "node", or the literal address given.
+
+  Raises:
+    ValueError: "node" without a host IP, or not an address. The caller
+      serves no metrics then rather than every address: the setting
+      exists to keep the port off the others.
+  """
+  address = (address or "").strip()
+  if not address:
+    return None
+  if address == "node":
+    if not (host_ip or "").strip():
+      raise ValueError("metrics-address \"node\" needs the node's "
+                       "address (F_HOST_IP, the downward API's "
+                       "status.hostIP)")
+    address = host_ip.strip()
+  try:
+    return str(ipaddress.ip_address(address.strip("[]")))
+  except ValueError:
+    raise ValueError("metrics-address %r is not an IP address"
+                     % address) from None
+
 def start_metrics(args, fd, stats, make=metrics.Exporter, drops=None):
   """The metrics endpoint on `--metrics-port`, or None when it is 0 or
-  the port cannot be had (logged: the agent's work does not depend on
-  it). `drops`, a DropWatcher, adds its series and `/drops`."""
+  the port or address cannot be had (logged: the agent's work does not
+  depend on it). `drops`, a DropWatcher, adds its series and `/drops`."""
   if not args.metrics_port:
     LOG.info("metrics: off (--metrics-port 0)")
+    return None
+  try:
+    host = metrics_host(args.metrics_address,
+                        getattr(args, "host_ip", ""))
+  except ValueError as exc:
+    LOG.error("metrics: off: %s", exc)
     return None
   exporter = make(fd, stats,
                   extra=[drops.samples] if drops is not None else [],
                   routes={"/drops": drops.route if drops is not None
                           else _drops_off})
   try:
-    exporter.start(args.metrics_port, args.metrics_address or None)
+    exporter.start(args.metrics_port, host)
   except OSError as exc:
-    LOG.error("metrics: cannot listen on port %d: %s; set metrics-port in "
-              "the f-cni-config ConfigMap to a free one", args.metrics_port,
-              exc)
+    LOG.error("metrics: cannot listen on %s port %d: %s; set metrics-port "
+              "(or metrics-address) in the f-cni-config ConfigMap to a "
+              "free one", host or "every address", args.metrics_port, exc)
     return None
   return exporter
 
