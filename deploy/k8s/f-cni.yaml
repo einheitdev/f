@@ -304,11 +304,23 @@ spec:
           command: ["/bin/sh", "-ec"]
           # Rename into place: a runtime execing the plugin mid-copy
           # must find the old binary or the new one, not half of one.
+          # The runtime also runs `loopback` for every pod's lo; a node
+          # whose only CNI is f has none (an EKS node without the VPC
+          # CNI, docs/eks.md), so it is put in place from the image
+          # where it is missing, and never replaced.
           args:
             - |
               cp /usr/bin/f-cni /host/opt/cni/bin/.f-cni.new
               chmod 0755 /host/opt/cni/bin/.f-cni.new
               mv -f /host/opt/cni/bin/.f-cni.new /host/opt/cni/bin/f-cni
+              lo=/usr/lib/f/cni/loopback
+              d=/host/opt/cni/bin
+              if [ -x "$lo" ] && [ ! -e "$d/loopback" ]; then
+                cp "$lo" "$d/.loopback.new"
+                chmod 0755 "$d/.loopback.new"
+                mv -f "$d/.loopback.new" "$d/loopback"
+                echo "installed loopback"
+              fi
           securityContext:
             runAsUser: 0
           volumeMounts:
