@@ -13,6 +13,7 @@
 #include "einheit/cli/protocol/envelope.h"
 #include "einheit/cli/render/table.h"
 #include "einheit/cli/render/terminal_caps.h"
+#include "support/command_spec.h"
 
 namespace {
 
@@ -25,13 +26,11 @@ class FwAdapterTest : public ::testing::Test {
  protected:
   void SetUp() override {
     adapter_ = einheit::adapters::fw::NewFwAdapter();
+    commands_ = adapter_->Commands();
   }
 
   auto FindCommand(const std::string& path) -> const cli::CommandSpec* {
-    for (const auto& c : adapter_->Commands()) {
-      if (c.path == path) return &c;
-    }
-    return nullptr;
+    return f::test::FindSpec(commands_, path);
   }
 
   auto MakeResponse(const json& data) -> proto::Response {
@@ -57,6 +56,8 @@ class FwAdapterTest : public ::testing::Test {
   }
 
   std::unique_ptr<cli::ProductAdapter> adapter_;
+  // Commands() returns by value; FindSpec points into this copy.
+  std::vector<cli::CommandSpec> commands_;
 };
 
 TEST_F(FwAdapterTest, Metadata) {
@@ -124,10 +125,7 @@ TEST_F(FwAdapterTest, ShowCountersIsBackAgainstTheOtherMap) {
   // this one asks opcode 12 for each zone's own `fwl_counters_<zone>`
   // — the map a policy's `count <name>` statements actually write —
   // and presents the values under the names the policy gave them.
-  const cli::CommandSpec* spec = nullptr;
-  for (const auto& c : adapter_->Commands()) {
-    if (c.path == "show counters") spec = &c;
-  }
+  const auto* spec = f::test::FindSpec(commands_, "show counters");
   ASSERT_NE(spec, nullptr)
       << "`count` is a language feature; something must read it back";
   EXPECT_EQ(spec->wire_command, "show_counters");
