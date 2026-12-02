@@ -64,6 +64,30 @@ def test_a_pushed_image_is_not_loaded(tmp_path):
     FakeRunner(), "runtime")
   assert ref == "ghcr.io/x/f:0.1.0"
   assert "--push" in argv and "--load" not in argv
+def test_a_single_repo_holds_both_images_by_tag(tmp_path):
+  """Docker Hub gets one repository; the compiler is a tag suffix."""
+  o = opts(tmp_path, push=True, image="ghcr.io/x/f", tag="0.9.0",
+           single_repo=("docker.io/someone/f",))
+  runtime, rref = build.image_build_args(o, FakeRunner(), "runtime")
+  compiler, cref = build.image_build_args(o, FakeRunner(), "compiler")
+  assert rref == "ghcr.io/x/f:0.9.0"
+  assert cref == "ghcr.io/x/f-compiler:0.9.0"
+  assert "docker.io/someone/f:0.9.0" in runtime
+  assert "docker.io/someone/f:0.9.0-compiler" in compiler
+  assert "docker.io/someone/f:0.9.0" not in compiler
+def test_single_repo_reaches_the_options():
+  """The flag is repeatable and lands in Options as a tuple."""
+  seen = {}
+
+  def fake_image(runner, opts):
+    seen["repos"] = opts.single_repo
+  build.STEPS["image"], old = fake_image, build.STEPS["image"]
+  try:
+    assert build.main(["image", "--single-repo", "a/f",
+                       "--single-repo", "b/f"], runner=FakeRunner()) == 0
+  finally:
+    build.STEPS["image"] = old
+  assert seen["repos"] == ("a/f", "b/f")
 def test_multi_platform_without_push_is_refused():
   """It would build and then have nowhere to put the result."""
   assert build.main(["image", "--platform", "linux/amd64,linux/arm64"],
