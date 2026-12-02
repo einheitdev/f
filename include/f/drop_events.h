@@ -24,6 +24,7 @@
 #include <expected>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -36,8 +37,10 @@ struct ring_buffer;
 namespace f {
 
 /// `drop_abi.MAGIC` ("FDRP"), `VERSION`, `SIZE` and `RULE_DEFAULT`.
+/// Version 1 is version 2 with the policy id zeroed; both are read.
 inline constexpr uint32_t kDropEventMagic = 0x46445250u;
-inline constexpr uint16_t kDropEventVersion = 1;
+inline constexpr uint16_t kDropEventVersion = 2;
+inline constexpr uint16_t kDropEventVersionOldest = 1;
 inline constexpr size_t kDropEventSize = 72;
 inline constexpr uint32_t kDropRuleDefault = 0xFFFFFFFFu;
 
@@ -55,7 +58,14 @@ struct DropRecord {
   /// Network order; an IPv4 address in the first four bytes.
   uint8_t src[16] = {};
   uint8_t dst[16] = {};
+  /// The first 32 bits of the SHA-256 of the policy text the dropping
+  /// object was compiled from (`drop_abi.policy_id`); 0 when unknown.
+  uint32_t policy_id = 0;
 };
+
+/// `drop_abi.policy_id`: the first 32 bits of a hex SHA-256, 0 for one
+/// that is not one.
+auto PolicyIdOf(std::string_view sha256_hex) -> uint32_t;
 
 /// Unpack one ring record, header first; the error names the mismatch.
 auto DecodeDropRecord(std::span<const uint8_t> raw)
@@ -77,6 +87,12 @@ struct DropEvent {
   /// or empty when the loaded rule table does not have it.
   std::string rule;
   int line = 0;
+  /// The record's policy id, and whether it is the running bundle's:
+  /// `match`, `differs` (the rule was not named: the running bundle's
+  /// rule table is another compilation's) or `unknown` (either side
+  /// has none).
+  uint32_t policy_id = 0;
+  std::string policy_match = "unknown";
   /// The endpoint the program ran for: its interface and identity, or
   /// empty and 0 when no attached endpoint has the ifindex any more.
   uint32_t ifindex = 0;

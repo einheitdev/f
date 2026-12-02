@@ -1227,6 +1227,11 @@ class Program:
   # interface-overlap check -- is about interfaces named at compile
   # time, and an endpoints zone names none.
   endpoints: list[EndpointsDecl] = field(default_factory=list)
+  # The SHA-256 (hex) of the source text the parser read, which the
+  # manifest's `policy_source.sha256` also is; the first 32 bits are the
+  # policy id a drop event carries (`drop_abi.policy_id`). Empty for a
+  # unit not parsed from text.
+  source_sha256: str = ""
   # Non-fatal diagnostics collected by the analyzer (errors.FwlWarning).
   # Rebuilt from scratch on every analyze() call, so re-analyzing a
   # program does not accumulate duplicates.

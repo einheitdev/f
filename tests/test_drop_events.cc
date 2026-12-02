@@ -17,10 +17,17 @@
 namespace f {
 namespace {
 
-/// One record laid out as drop_abi.FORMAT says: "<IHHQIIIBBBxHH16s16s4x".
+/// The policy id the records below carry, as a manifest's
+/// `policy_source.sha256` gives it.
+constexpr uint32_t kPolicyId = 0x9F86D081u;
+constexpr char kPolicySha[] =
+    "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+
+/// One record laid out as drop_abi.FORMAT says: "<IHHQIIIBBBxHH16s16sI".
 auto Record(uint32_t rule, uint8_t hook = 1, uint8_t family = 4,
-            uint32_t magic = kDropEventMagic, uint16_t version = 1,
-            uint16_t size = 72) -> std::vector<uint8_t> {
+            uint32_t magic = kDropEventMagic, uint16_t version = 2,
+            uint16_t size = 72,
+            uint32_t policy = kPolicyId) -> std::vector<uint8_t> {
   std::vector<uint8_t> b(72, 0);
   auto put = [&b](size_t off, const void* v, size_t n) {
     std::memcpy(b.data() + off, v, n);
@@ -41,6 +48,7 @@ auto Record(uint32_t rule, uint8_t hook = 1, uint8_t family = 4,
   b[30] = 6;
   put(32, &sport, 2);
   put(34, &dport, 2);
+  put(68, &policy, 4);
   if (family == 4) {
     const uint8_t src[4] = {10, 244, 0, 10}, dst[4] = {10, 244, 1, 20};
     put(36, src, 4);
@@ -69,13 +77,33 @@ TEST(DecodeDropRecord, ReadsEveryField) {
   EXPECT_EQ(r->dst_port, 22);
   EXPECT_EQ(r->src[0], 10);
   EXPECT_EQ(r->dst[3], 20);
+  EXPECT_EQ(r->policy_id, kPolicyId);
+}
+
+TEST(DecodeDropRecord, AVersionOneRecordHasNoPolicyId) {
+  // Version 1 padded where version 2 writes the policy id: whatever is
+  // there is not one.
+  auto r = DecodeDropRecord(Record(3, 2, 4, kDropEventMagic, 1));
+  ASSERT_TRUE(r.has_value()) << r.error();
+  EXPECT_EQ(r->policy_id, 0u);
+  EXPECT_EQ(r->rule_index, 3u);
+}
+
+TEST(PolicyIdOf, IsTheFirstThirtyTwoBitsOfTheDigest) {
+  EXPECT_EQ(PolicyIdOf(kPolicySha), kPolicyId);
+  EXPECT_EQ(PolicyIdOf("9F86D081"), kPolicyId);
+  EXPECT_EQ(PolicyIdOf(""), 0u);
+  EXPECT_EQ(PolicyIdOf("9f86d08"), 0u);
+  EXPECT_EQ(PolicyIdOf("9f86d08x"), 0u);
 }
 
 TEST(DecodeDropRecord, RefusesAForeignHeader) {
   EXPECT_FALSE(DecodeDropRecord(Record(0, 1, 4, 0x46464646u)).has_value());
-  EXPECT_FALSE(DecodeDropRecord(Record(0, 1, 4, kDropEventMagic, 2))
+  EXPECT_FALSE(DecodeDropRecord(Record(0, 1, 4, kDropEventMagic, 3))
                    .has_value());
-  auto bad_size = DecodeDropRecord(Record(0, 1, 4, kDropEventMagic, 1, 40));
+  EXPECT_FALSE(DecodeDropRecord(Record(0, 1, 4, kDropEventMagic, 0))
+                   .has_value());
+  auto bad_size = DecodeDropRecord(Record(0, 1, 4, kDropEventMagic, 2, 40));
   ASSERT_FALSE(bad_size.has_value());
   EXPECT_NE(bad_size.error().find("40"), std::string::npos);
   const auto raw = Record(0);
@@ -109,6 +137,8 @@ struct Fixture {
     out.zone = "pods";
     out.hook = TcHook::kEgress;
     bundle.endpoint_programs.push_back(out);
+    bundle.policy_source.known = true;
+    bundle.policy_source.sha256 = kPolicySha;
     Endpoint ep;
     ep.ifname = "f0a1b2c3";
     ep.ifindex = 42;
@@ -133,6 +163,35 @@ TEST(NameDropRecord, NamesTheZoneTheRuleAndTheEndpoint) {
   EXPECT_EQ(ev.dst, "10.244.1.20");
   EXPECT_EQ(ev.proto, "tcp");
   EXPECT_EQ(ev.time_ns, 5'000'001'000);
+  EXPECT_EQ(ev.policy_id, kPolicyId);
+  EXPECT_EQ(ev.policy_match, "match");
+  const auto j = DropEventToJson(ev);
+  EXPECT_EQ(j["policy_id"], kPolicyId);
+  EXPECT_EQ(j["policy_match"], "match");
+}
+
+TEST(NameDropRecord, ARecordOfAnotherCompilationIsNotNamedFromThisOne) {
+  // Rule 1 of another policy text is not this bundle's rule 1: the
+  // record keeps its index and says why it has no text.
+  Fixture f;
+  auto r = DecodeDropRecord(
+      Record(1, 1, 4, kDropEventMagic, 2, 72, kPolicyId ^ 1u));
+  ASSERT_TRUE(r.has_value());
+  const auto ev = NameDropRecord(*r, f.bundle, f.endpoints, 0);
+  EXPECT_EQ(ev.rule_index, 1);
+  EXPECT_EQ(ev.policy_match, "differs");
+  EXPECT_TRUE(ev.rule.empty());
+  EXPECT_EQ(ev.line, 0);
+}
+
+TEST(NameDropRecord, AnOldRecordIsNamedFromTheRunningBundle) {
+  // Version 1 carried no policy id: named as before, and said so.
+  Fixture f;
+  auto r = DecodeDropRecord(Record(1, 1, 4, kDropEventMagic, 1));
+  ASSERT_TRUE(r.has_value());
+  const auto ev = NameDropRecord(*r, f.bundle, f.endpoints, 0);
+  EXPECT_EQ(ev.policy_match, "unknown");
+  EXPECT_EQ(ev.line, 8);
 }
 
 TEST(NameDropRecord, TheDefaultIsNamedAsSuch) {

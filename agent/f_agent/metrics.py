@@ -168,10 +168,12 @@ CATALOGUE = {
   "f_policy_drops_total": (COUNTER, "NetworkPolicy drops this agent read "
                            "from fd's drop events, by the namespace of the "
                            "pod the refusing policy protects, the policies "
-                           "isolating it (comma-separated), and direction "
+                           "isolating it (comma-separated), direction "
                            "(egress: the source's policy; ingress: the "
-                           "destination's). Recorded drops only: see "
-                           "f_drop_events_total for the suppressed."),
+                           "destination's) and rule (the dropping rule of "
+                           "the pods' zone, <hook>/<index>). Recorded drops "
+                           "only: see f_drop_events_total for the "
+                           "suppressed."),
   "f_drop_events_total": (COUNTER, "The datapath's drop-event tally since "
                           "the running policy was loaded, by result: "
                           "recorded, suppressed (past the rate), lost (the "

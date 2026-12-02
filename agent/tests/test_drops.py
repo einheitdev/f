@@ -142,7 +142,27 @@ def test_a_line_names_both_ends_and_the_policy():
   line = drops.format_event(drops.explain(
     event(EGRESS_RULE, "10.244.1.10", "10.244.2.11"), d))
   assert line == ("2025-12-01T10:00:00Z  egress  web/fe -> db/pg:5432/tcp"
-                  "  policy web/lock-fe  (pods tc_ingress rule 1)")
+                  "  policy web/lock-fe  (pods tc_ingress rule 1, line 40)")
+
+def test_a_drop_says_which_check_and_rule_and_compilation():
+  d = drops.Directory(cluster(), RECORDS)
+  ev = drops.explain(event(INGRESS_AT_SENDER, "10.244.2.11", "10.244.1.10",
+                           rule_index=2, policy_id=0x9F86D081,
+                           policy_match="match"), d)
+  assert ev["rule_id"] == "tc_ingress/2"
+  assert ev["check"].startswith("the destination's ingress NetworkPolicy")
+  assert (ev["policy_id"], ev["policy_match"]) == (0x9F86D081, "match")
+  assert drops.explain(event(EGRESS_RULE, "10.244.1.10", "10.244.2.11",
+                             rule_index=-1), d)["rule_id"] == \
+    "tc_ingress/default"
+
+def test_a_record_of_another_compilation_says_so():
+  d = drops.Directory(cluster(), RECORDS)
+  line = drops.format_event(drops.explain(
+    event("", "10.244.1.10", "10.244.2.11", line=0, policy_id=0xABCD,
+          policy_match="differs"), d))
+  assert line.endswith("(pods tc_ingress rule 1) [policy 0x0000abcd, not "
+                       "the running one: rule not named]")
 
 # -- the watcher -------------------------------------------------------------
 
@@ -175,9 +195,9 @@ def test_the_watcher_explains_counts_and_asks_from_where_it_left():
   assert len(w.recent(99)["events"]) == 3
   text = metrics.render(w.samples())
   assert ('f_policy_drops_total{direction="egress",namespace="web",'
-          'policy="lock-fe"} 2') in text
+          'policy="lock-fe",rule="tc_ingress/1"} 2') in text
   assert ('f_policy_drops_total{direction="ingress",namespace="web",'
-          'policy="all,allow-be"} 1') in text
+          'policy="all,allow-be",rule="tc_ingress/1"} 1') in text
   assert 'f_drop_events_total{result="lost"} 0' in text
 
 def test_without_drop_events_there_is_no_tally():
