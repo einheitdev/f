@@ -1,0 +1,55 @@
+name: "an isolated pod admits an address its ipBlock covers"
+# 203.0.113.7 reads 16777216 from the cidrcache, which has an entry.
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/ipcache.txt"
+    writable = true
+  }
+
+  table cidrcache {
+    kind = cidr4
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/cidrcache.txt"
+    writable = true
+  }
+
+  table iso_in {
+    kind = ident
+    max = 1024
+    source = "/var/lib/f/tables/iso_in.txt"
+    writable = true
+  }
+
+  table pol_in {
+    kind = policy
+    max = 1024
+    source = "/var/lib/f/tables/pol_in.txt"
+    writable = true
+  }
+
+  endpoints pods
+
+  @tc_egress(pods)
+  drop if pkt.endpoint in iso_in and not (
+      (pkt.endpoint, ident(pkt.src_ip, ipcache)) in pol_in
+      or (pkt.endpoint, ident(pkt.src_ip, cidrcache)) in pol_in
+    )
+  allow
+
+table_data:
+  ipcache: ["10.244.0.10/32=1234", "10.244.0.11/32=1235", "10.244.0.20/32=2000"]
+  cidrcache: ["203.0.113.0/24=16777216"]
+  iso_in: [2000]
+  pol_in: ["2000/1234/tcp/80", "2000/16777216/tcp/80"]
+hook: tc_egress
+endpoint_ident: 2000
+test_packet:
+  builder: tcp(src_ip="203.0.113.7", dst_ip="10.244.0.20", dst_port=80)
+
+expected:
+  compiles: true
+  bpf_action: allow

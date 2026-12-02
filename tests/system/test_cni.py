@@ -15,8 +15,9 @@ namespaces of their own.
      endpoint in `fd` under the `init` identity -- through which only
      the node reaches it;
   2. the agent relabels them from f-cni's records: pod -> pod connects;
-  3. a NetworkPolicy (be accepts tcp/80 from app=fe only) is ONE compile:
-     fe -> be:80 connects, other -> be:80 and fe -> be:81 do not;
+  3. a NetworkPolicy (be accepts tcp/80 from app=fe only) is table
+     writes to the policy tables and NO compile: fe -> be:80 connects,
+     other -> be:80 and fe -> be:81 do not;
   4. a new fe pod (ADD, then the agent's sync) is table writes and a
      relabel, NO compile, and reaches be at once; DEL removes its veth,
      frees its address and detaches it; a second DEL is fine;
@@ -24,7 +25,8 @@ namespaces of their own.
      is gone; STATUS passes; VERSION answers;
   6. `fd` stopped and started (a clean stop detaches every endpoint):
      the agent's next sync re-attaches them, and policy still holds;
-  7. deleting the NetworkPolicy is one compile, and other -> be connects;
+  7. deleting the NetworkPolicy is table writes, no compile, and other ->
+     be connects;
   8. an IPv6-only node's ADD (one range set, of IPv6): the pod has its
      /128, the fe80::1 gateway's permanent neighbour and the default via
      it and no IPv4 at all; the node a /128 route and a permanent
@@ -346,7 +348,7 @@ def run(results):
       s2["relabels"] == 3 and ids.INIT not in relabelled.values() and ok2,
       f"stats={s2} idents={relabelled} fe->be={ok2}")
 
-    # 3. A policy: one compile.
+    # 3. A policy: table writes, no compile.
     reloads = fd.reloads()
     world.cluster.policies["web/be-from-fe"] = BE_FROM_FE
     _plan, s3 = world.sync()
@@ -354,8 +356,9 @@ def run(results):
     fe81 = connects("fcni-fe", addrs["be"], 81)
     other80 = connects("fcni-other", addrs["be"], 80)
     be_out = connects("fcni-be", addrs["other"], 80)
-    results["3. a NetworkPolicy is one compile and is enforced"] = (
-      s3["compiled"] and fd.reloads() == reloads + 1 and fe80
+    results["3. a NetworkPolicy is table writes, no compile, enforced"] = (
+      not s3["compiled"] and fd.reloads() == reloads and s3["in_force"]
+      and s3["entries"] > 0 and fe80
       and not fe81 and not other80 and be_out,
       f"compiled={s3['compiled']} reloads +{fd.reloads() - reloads} "
       f"fe->be:80={fe80} fe->be:81={fe81} other->be:80={other80} "
@@ -417,13 +420,13 @@ def run(results):
       f"restarted={restarted} endpoints before={before} after={after} "
       f"fe->be:80={fe80} other->be:80={other80}")
 
-    # 7. The policy deleted: one compile, traffic restored.
+    # 7. The policy deleted: table writes, traffic restored.
     reloads = fd.reloads()
     del world.cluster.policies["web/be-from-fe"]
     _plan, s7 = world.sync()
     other80 = connects("fcni-other", addrs["be"], 80)
-    results["7. deleting the policy is one compile and restores traffic"] = (
-      s7["compiled"] and fd.reloads() == reloads + 1 and other80,
+    results["7. deleting the policy is table writes and restores traffic"] = (
+      not s7["compiled"] and fd.reloads() == reloads and other80,
       f"compiled={s7['compiled']} reloads +{fd.reloads() - reloads} "
       f"other->be:80={other80}")
 

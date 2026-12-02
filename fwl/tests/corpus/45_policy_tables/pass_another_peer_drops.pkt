@@ -1,0 +1,35 @@
+name: "an entry for one peer does not admit another"
+# 10.244.0.11 is 1235; only 1234 is admitted.
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/ipcache.txt"
+    writable = true
+  }
+
+  table pol {
+    kind = policy
+    max = 1024
+    source = "/var/lib/f/tables/pol.txt"
+    writable = true
+  }
+
+  endpoints pods
+
+  @tc_egress(pods)
+  allow if (pkt.endpoint, ident(pkt.src_ip, ipcache)) in pol
+  default drop
+
+table_data:
+  ipcache: ["10.244.0.10/32=1234", "10.244.0.11/32=1235", "10.244.0.20/32=2000"]
+  pol: ["2000/1234/tcp/80"]
+hook: tc_egress
+endpoint_ident: 2000
+test_packet:
+  builder: tcp(src_ip="10.244.0.11", dst_ip="10.244.0.20", dst_port=80)
+
+expected:
+  compiles: true
+  bpf_action: drop

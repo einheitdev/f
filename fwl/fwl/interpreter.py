@@ -1166,6 +1166,8 @@ def _eval_scalar(
     return bool(val) if val is not None else False
   if isinstance(expr, ast.Comparison):
     return _eval_tier2_comparison(expr, packet, ctx, locals_)
+  if isinstance(expr, ast.PairIn):
+    return _eval_pair_in(expr, packet, ctx)
   if isinstance(expr, ast.ConntrackStateCompare):
     return _eval_ct_state_compare(expr, ctx.ct_state)
   if isinstance(expr, ast.ZoneCompare):
@@ -1626,6 +1628,8 @@ def _condition_touches_v6(node) -> bool:
     return node.name in ast.IP6_FIELDS
   if isinstance(node, ast.Ipv6Literal):
     return True
+  if isinstance(node, ast.PairIn):
+    return any(_condition_touches_v6(r) for r in node.reads)
   if isinstance(node, ast.NotOp):
     return _condition_touches_v6(node.inner)
   if isinstance(node, (ast.AndOp, ast.OrOp)):
@@ -1959,6 +1963,8 @@ def _eval(
   """Evaluate a condition node against a decoded packet."""
   if isinstance(node, ast.Comparison):
     return _eval_comparison(node, packet, ctx)
+  if isinstance(node, ast.PairIn):
+    return _eval_pair_in(node, packet, ctx)
   if isinstance(node, ast.CountCompare):
     cur = (counters or {}).get(node.call.counter_name, 0)
     val = node.operand.value  # type: ignore[union-attr]
@@ -2633,6 +2639,58 @@ def _table_ident(value: int, node: ast.TableRef, ctx: "_Ctx") -> int:
   """
   found = table_entries.lookup(node.kind, _resolve_table(node, ctx), value)
   return ast.IDENT_MISS if found is None else found.value
+
+
+def _read_ident(
+  cmp: ast.Comparison, packet: dict[str, Any], ctx: "_Ctx"
+) -> int | None:
+  """The identity one read gives: `pkt.endpoint`'s, or `ident(...)`'s
+  -- None when the packet carries no such address."""
+  if isinstance(cmp.lookup, ast.EndpointRef):
+    return (ast.IDENT_MISS if ctx.endpoint_ident is None
+            else ctx.endpoint_ident)
+  actual = _packet_value(cmp.field.name, packet)
+  if actual is None:
+    return None
+  if cmp.field.name in ast.IP_FIELDS:
+    addr = _ipv4_to_int(actual)
+  else:
+    addr = _ipv6_to_int(actual)
+  if cmp.carried and ctx.carried_ident is not None:
+    return ctx.carried_ident
+  return _table_ident(addr, cmp.lookup, ctx)
+
+
+# The IP protocol numbers of the decoded packet's `proto` names.
+_PAIR_PROTO_NUM = {"tcp": 6, "udp": 17, "icmp": 1, "icmp6": 58,
+                   "ipv6-frag": 44}
+
+
+def _eval_pair_in(
+  node: ast.PairIn, packet: dict[str, Any], ctx: "_Ctx"
+) -> bool:
+  """`(<local>, <peer>) in <policy table>` (FWL_V04_SPEC.md § Policy
+  over identities at scale).
+
+  False when the local read has no address in the packet. A peer read
+  without one leaves only the any-peer entry to ask. The protocol is
+  the packet's, 0 for a frame that is not IP; the port is its
+  destination port where the packet has one this program reads, and
+  otherwise unknown -- which only an entry for every port covers.
+  """
+  local = _read_ident(node.local, packet, ctx)
+  if local is None:
+    return False
+  peer = _read_ident(node.peer, packet, ctx)
+  is_ip = (packet.get("src_ip") is not None
+           or packet.get("src_ip6") is not None)
+  proto = _PAIR_PROTO_NUM.get(packet.get("proto"), 0) if is_ip else 0
+  port = packet.get("dst_port")
+  port = int(port) if port is not None else None
+  found = table_entries.lookup(
+    node.table.kind, _resolve_table(node.table, ctx),
+    (local, peer, proto, port))
+  return found is not None
 
 
 def _eval_ident_compare(

@@ -12,9 +12,10 @@ transcript:
   2. Service requests move the Services counter: connections from a
      client to a ClusterIP raise f_service_packets_total{event=
      "translated"} on the client's node by at least as many;
-  3. a NetworkPolicy change is a compile and a load on every node:
-     f_agent_compiles_total{result="ok"} and f_reloads_total{result=
-     "ok"} both rise;
+  3. a NetworkPolicy change is table writes on every node and no
+     compile: f_agent_table_entries_written_total rises,
+     f_agent_compiles_total and f_reloads_total do not, and
+     f_agent_policy_stale is 0;
   4. a denied connection (ingress: `other` -> the server, which admits
      role=frontend only) raises f_policy_drops_total{namespace="demo",
      policy="server-from-frontend", direction="ingress"}, and the
@@ -182,12 +183,12 @@ def scenario(run, results):
     f"{client} on {cnode} -> {svc_ip}: {ok}/{n} connected; translated "
     f"{before:.0f} -> {after:.0f}")
 
-  # 3. A policy change: a compile and a load on every node.
+  # 3. A policy change: table writes on every node, no compile.
   m0 = scrape_all(run)
-  r0 = base.reloads(run)
+  p0 = base.in_force(run)
   run.k("apply", "-f", "-", stdin=json.dumps(POLICY))
-  base.wait("the policy compiled on every node",
-            lambda: all(base.reloads(run)[x] >= r0[x] + 1 for x in r0),
+  base.wait("the policy in force on every node",
+            lambda: all(base.in_force(run)[x] >= p0[x] + 1 for x in p0),
             timeout=120)
   time.sleep(2)
   m1 = scrape_all(run)
@@ -196,11 +197,18 @@ def scenario(run, results):
   comp = {x: (total(m0[x], "f_agent_compiles_total", result="ok"),
               total(m1[x], "f_agent_compiles_total", result="ok"))
           for x in nodes}
-  results["3. a policy change raises f_agent_compiles_total and "
-          "f_reloads_total on every node"] = (
-    all(b > a for a, b in rel.values())
-    and all(b > a for a, b in comp.values()),
-    f"f_reloads_total{{ok}} {rel}; f_agent_compiles_total{{ok}} {comp}")
+  written = {x: (total(m0[x], "f_agent_table_entries_written_total"),
+                 total(m1[x], "f_agent_table_entries_written_total"))
+             for x in nodes}
+  stale = {x: total(m1[x], "f_agent_policy_stale") for x in nodes}
+  results["3. a policy change is table writes on every node: "
+          "f_agent_table_entries_written_total rises, no compile"] = (
+    all(b > a for a, b in written.values())
+    and all(b == a for a, b in rel.values())
+    and all(b == a for a, b in comp.values())
+    and not any(stale.values()),
+    f"entries written {written}; f_reloads_total{{ok}} {rel}; "
+    f"f_agent_compiles_total{{ok}} {comp}; f_agent_policy_stale {stale}")
 
   # 4. An ingress denial, counted.
   servers = base.pods(run, "demo", "app=server")
@@ -251,10 +259,10 @@ def scenario(run, results):
     f"{json.dumps(sample[1], sort_keys=True)[:400]}")
 
   # 6. An egress denial.
-  r2 = base.reloads(run)
+  p2 = base.in_force(run)
   run.k("apply", "-f", "-", stdin=json.dumps(EGRESS_POLICY))
-  base.wait("the egress policy compiled on every node",
-            lambda: all(base.reloads(run)[x] >= r2[x] + 1 for x in r2),
+  base.wait("the egress policy in force on every node",
+            lambda: all(base.in_force(run)[x] >= p2[x] + 1 for x in p2),
             timeout=120)
   time.sleep(2)
   elabel = dict(namespace="demo", policy="other-dns-only",

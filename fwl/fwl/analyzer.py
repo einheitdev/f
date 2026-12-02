@@ -742,6 +742,11 @@ def _endpoint_reads(node, pred=_is_endpoint_read):
     if pred(node):
       yield node
     return
+  if isinstance(node, ast.PairIn):
+    for read in node.reads:
+      if pred(read):
+        yield read
+    return
   if isinstance(node, ast.NotOp):
     yield from _endpoint_reads(node.inner, pred)
   elif isinstance(node, (ast.AndOp, ast.OrOp)):
@@ -1676,7 +1681,7 @@ def _infer_scalar_type(
     if bare_field_read:
       _check_dominator(expr.field, guards)
     return ast.LocalType.BOOL
-  if isinstance(expr, ast.Comparison):
+  if isinstance(expr, (ast.Comparison, ast.PairIn)):
     _check_condition(expr, ctx, guards)
     return ast.LocalType.BOOL
   if isinstance(expr, (ast.AndOp, ast.OrOp, ast.NotOp)):
@@ -1755,6 +1760,9 @@ def _check_condition(
   """Walk a condition subtree, type-checking comparisons and locals."""
   if isinstance(cond, ast.Comparison):
     _check_tier2_comparison(cond, ctx, guards)
+    return
+  if isinstance(cond, ast.PairIn):
+    _check_pair_in(cond)
     return
   if isinstance(cond, ast.BoolField):
     return
@@ -2725,6 +2733,12 @@ def _walk_operands(node):
       yield node.lookup
     yield node.operand
     return
+  if isinstance(node, ast.PairIn):
+    for read in node.reads:
+      if isinstance(read.lookup, ast.TableRef):
+        yield read.lookup
+    yield node.table
+    return
   if isinstance(node, ast.NotOp):
     yield from _walk_operands(node.inner)
     return
@@ -2757,6 +2771,8 @@ def _all_fields(node) -> set[str]:
     return out
   if isinstance(node, ast.Comparison):
     out.add(node.field.name)
+  elif isinstance(node, ast.PairIn):
+    out |= {read.field.name for read in node.reads}
   elif isinstance(node, ast.BoolField):
     out.add(node.field.name)
   elif isinstance(node, ast.NotOp):
@@ -3142,6 +3158,17 @@ def _check_table_family(
       ),
       span=ref.span or span,
     ))
+  if ref.family == ast.TABLE_POLICY_KIND:
+    raise FwlException(FwlError(
+      category="semantic",
+      message=(
+        f"table '{ref.resolved}' is kind = policy: it holds pairs of "
+        f"identities with a protocol and ports, and is read only as "
+        f"`(<local>, <peer>) in {ref.name}`, never against "
+        f"{field_label}"
+      ),
+      span=ref.span or span,
+    ))
   if ref.family == "ident":
     raise FwlException(FwlError(
       category="semantic",
@@ -3194,11 +3221,16 @@ def _check_ident_comparison(cmp: ast.Comparison) -> None:
   are labels, not quantities, so only `==`, `!=` and `in` are defined:
   `ident(...) < 1000` would make a numbering scheme into policy.
   """
+  _check_ident_rhs(cmp, _check_ident_read(cmp))
+
+
+def _check_ident_read(cmp: ast.Comparison) -> str:
+  """Type-check the left side of an identity comparison -- or one read
+  of a pair -- and return how a message should name it."""
   table = cmp.lookup
   field = cmp.field.name
   if isinstance(table, ast.EndpointRef):
-    _check_ident_rhs(cmp, ast.FIELD_ENDPOINT)
-    return
+    return ast.FIELD_ENDPOINT
   label = f"ident({field}, {table.name})"
   if cmp.carried and field not in (ast.FIELD_SRC_IP, ast.FIELD_SRC_IP6):
     raise FwlException(FwlError(
@@ -3243,7 +3275,24 @@ def _check_ident_comparison(cmp: ast.Comparison) -> None:
       ),
       span=table.span or cmp.span,
     ))
-  _check_ident_rhs(cmp, label)
+  return label
+
+
+def _check_pair_in(node: ast.PairIn) -> None:
+  """Type-check `(<local>, <peer>) in <table>` (FWL_V04_SPEC.md § Policy
+  over identities at scale): two identity reads and a policy table."""
+  labels = [_check_ident_read(read) for read in node.reads]
+  table = node.table
+  if table.kind != ast.TABLE_POLICY_KIND:
+    raise FwlException(FwlError(
+      category="semantic",
+      message=(
+        f"({labels[0]}, {labels[1]}) in {table.name}: a pair of "
+        f"identities is judged by a table of kind = policy, and "
+        f"'{table.resolved}' is kind = {table.kind}"
+      ),
+      span=table.span or node.span,
+    ))
 
 
 def _check_ident_rhs(cmp: ast.Comparison, label: str) -> None:
@@ -3401,6 +3450,10 @@ def _check(node: ast.Condition, possible: Possible) -> Possible:
     return possible
 
   if isinstance(node, ast.CountCompare):
+    return possible
+
+  if isinstance(node, ast.PairIn):
+    _check_pair_in(node)
     return possible
 
   if isinstance(node, ast.ConntrackStateCompare):

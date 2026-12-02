@@ -10,7 +10,7 @@
 |---|---|---|
 | `f-cni` | `/opt/cni/bin` on every node, run by the container runtime per pod | the pod's veth, its address from the node's podCIDR (host-local, in process), its routes, and `endpoint attach` in `fd` |
 | `fd` | the DaemonSet, privileged, host network | the datapath: one `@tc_ingress` and one `@tc_egress` program, attached to every pod's veth at runtime; four cgroup programs on the node's root cgroup (eight on a dual-stack cluster) that translate ClusterIPs for the node's own sockets |
-| `f-agent` | the DaemonSet, beside `fd`, in the compiler image | watches the API; numbers identities (cluster-wide, in the ConfigMap `kube-system/f-identities`); makes the node's VXLAN device in `routing: tunnel`; translates NetworkPolicies into one fwl policy over selector tables, and Services and EndpointSlices into the frontend and backend tables; keeps `fd`'s tables and endpoints in step; compiles only when the selectors change; answers the health-check node ports of `Local` LoadBalancers |
+| `f-agent` | the DaemonSet, beside `fd`, in the compiler image | watches the API; numbers identities (cluster-wide, in the ConfigMap `kube-system/f-identities`); makes the node's VXLAN device in `routing: tunnel`; translates NetworkPolicies into the entries of two policy tables, and Services and EndpointSlices into the frontend and backend tables; keeps `fd`'s tables and endpoints in step; compiles only when the node's configuration or the cluster's address families or Service features change, never for a NetworkPolicy; answers the health-check node ports of `Local` LoadBalancers |
 
 `deploy/k8s/f-cni.yaml` is the DaemonSet, its RBAC and `fd`'s configuration. The pod's init containers copy `f-cni` onto the node, mount a bpffs at `/sys/fs/bpf` if the node has none, and compile the empty cluster's policy (`f-agent --bootstrap`) so `fd` has a bundle to boot; `fd` and `f-agent` then run side by side. The agent writes the CNI configuration (`/etc/cni/net.d/05-f.conflist`) only once `fd` runs the cluster policy, so the kubelet reports the node's network ready exactly when an ADD can succeed.
 
@@ -163,14 +163,14 @@ Upgrading from a release that numbered per node renumbers once: every pod is rel
 
 ### The generated policy
 
-The agent turns every NetworkPolicy in the cluster into **one** fwl policy (`/var/lib/f/agent/policy/<version>.fw`), whose rules name tables and nothing else:
+The agent compiles **one** fwl policy (`/var/lib/f/agent/policy/<version>.fw`) whose rules name tables and nothing else, and turns every NetworkPolicy in the cluster into entries of two of those tables. The text does not name a NetworkPolicy or a selector, so it is the same for one NetworkPolicy and for a thousand, and so is the program the node runs (docs/FWL_V04_SPEC.md § Policy over identities at scale):
 
 | table | kind | holds |
 |---|---|---|
 | `ipcache` | `cidr4`, `value = ident` | every pod's `/32` and its identity; the nodes' addresses as host / remote-node |
-| `cidrcache` | `cidr4`, `value = ident` | one identity per prefix any ipBlock names (declared only when one does) |
+| `cidrcache` | `cidr4`, `value = ident` | one identity per prefix any ipBlock names (declared only while one does) |
 | `ipcache6` | `cidr6`, `value = ident` | IPv6 pods only (dual stack, IPv6-only): every pod's IPv6 `/128` under the identity of its IPv4 address; the nodes' IPv6 addresses as host / remote-node |
-| `cidrcache6` | `cidr6`, `value = ident` | IPv6 pods only: one identity per prefix any IPv6 ipBlock names (declared only when one does) |
+| `cidrcache6` | `cidr6`, `value = ident` | IPv6 pods only: one identity per prefix any IPv6 ipBlock names (declared only while one does) |
 | `services` | `service` | one frontend per ClusterIP and port: `<ip>:<port>/<proto>=<number>[+affinity]` |
 | `svc_backends` | `backend` | `<number>/<address>:<port>` per ready endpoint |
 | `svc_affinity` | `affinity` | `<number>=<seconds>`: each `sessionAffinity: ClientIP` frontend's `timeoutSeconds`, both families (declared only while some Service has ClientIP affinity) |
@@ -178,9 +178,9 @@ The agent turns every NetworkPolicy in the cluster into **one** fwl policy (`/va
 | `nodes` | `cidr4`, `value = ipv4` | every node's podCIDR and InternalIP, mapped to the node's InternalIP: where the tunnel sends a packet, and which node a decapsulated one must come from (declared only with `routing: tunnel`) |
 | `nodes6` | `cidr6`, `value = ipv4` | every node's IPv6 podCIDR and IPv6 InternalIP, mapped to the node's IPv4 InternalIP: the same, for pods' IPv6 inside the IPv4 tunnel (declared only with `routing: tunnel` on a dual-stack cluster) |
 | `iso_in`, `iso_eg` | `ident` | the identities some policy isolates for ingress / egress, and `init` |
-| `s_<digest>` | `ident` | one per selector: the identities it matches |
+| `pol_in`, `pol_eg` | `policy` | what the NetworkPolicies admit, for ingress / egress: one entry per (local identity, peer identity or `*`, protocol, port block), `<local>/<peer>/<proto>[/<ports>]` |
 
-A selector is a policy's subject (its namespace and podSelector), a peer (podSelector, namespaceSelector, both), a subject or peer narrowed to one number of a named port, or an ipBlock with its excepts. Its table's name is a digest of its canonical definition, so two policies that select the same pods share one table.
+A selector is a policy's subject (its namespace and podSelector), a peer (podSelector, namespaceSelector, both), a subject or peer narrowed to one number of a named port, or an ipBlock with its excepts. The agent expands each to the identities it holds -- pods' identities, or for an ipBlock the cidrcache identities of the prefixes inside it and outside its excepts -- and a term of a policy (its subject, one peer, one protocol and port or range) becomes an entry for every pair of them, at every aligned block of its ports: `<subject identity>/<peer identity>/tcp/80`; a peer of "any" (no `from` / `to`) is `*`; no ports is `any`, a protocol with no port `tcp`, an `endPort` range the fewest aligned blocks that cover it. Two policies that admit the same pair write the same entry once.
 
 ```
 endpoints pods { services = services } # Services translated at the veth
@@ -188,22 +188,30 @@ endpoints pods { services = services } # Services translated at the veth
 @tc_ingress(pods)                      # what a pod sends, a Service's
                                        # frontend already translated
 allow if conntrack(pkt).state in [established, related]
-drop if pkt.endpoint in iso_eg and not (<the sender's egress rules>)
-drop if ident(pkt.dst_ip, ipcache) in iso_in and not (<the destination's ingress rules>)
+drop if pkt.endpoint in iso_eg and not (
+    (pkt.endpoint, ident(pkt.dst_ip, ipcache)) in pol_eg
+  )
+drop if ident(pkt.dst_ip, ipcache) in iso_in and not (
+    (ident(pkt.dst_ip, ipcache), pkt.endpoint) in pol_in
+  )
 allow
 
 @tc_egress(pods)                       # what is delivered to a pod
 allow if conntrack(pkt).state in [established, related]
 allow if ident(pkt.src_ip, ipcache) == 1
-drop if pkt.endpoint in iso_in and not (<the receiver's ingress rules>)
+drop if pkt.endpoint in iso_in and not (
+    (pkt.endpoint, ident(pkt.src_ip, ipcache)) in pol_in
+  )
 allow                                  # a Service reply: translated back
 ```
 
-With `routing: tunnel` the receiver's ingress rules read a pod peer as `ident(pkt.src_ip, ipcache, tunnel) in s_peer` -- the identity the tunnel carried, for a sender on another node -- (and `ident(pkt.src_ip6, ipcache6, tunnel)` for an IPv6 sender on a dual-stack cluster), and the tunnel zone of [Routing between nodes](#routing-between-nodes) is added. The sender's hook still reads destinations by address: a remote pod's identity is in the ipcache because every node watches every pod.
+`(<local>, <peer>) in pol_in` is true when `pol_in` has an entry for that pair -- or for the local identity and `*` -- covering the packet's protocol and destination port: two trie lookups, however many entries. While some ipBlock is in use, each check also asks the pair with the peer read from the cidrcache (`ident(pkt.src_ip, cidrcache)`), whose identities are never a pod's, so one table holds both.
+
+With `routing: tunnel` the receiver's ingress check reads a pod peer as `ident(pkt.src_ip, ipcache, tunnel)` -- the identity the tunnel carried, for a sender on another node -- (and `ident(pkt.src_ip6, ipcache6, tunnel)` for an IPv6 sender on a dual-stack cluster), and the tunnel zone of [Routing between nodes](#routing-between-nodes) is added. The sender's hook still reads destinations by address: a remote pod's identity is in the ipcache because every node watches every pod.
 
 On a dual-stack cluster every check that reads an address is written once per family -- `ident(pkt.src_ip6, ipcache6)` beside `ident(pkt.src_ip, ipcache)`, a second sender-side ingress rule guarded by `ident(pkt.dst_ip6, ipcache6) in iso_in`, and `allow if ident(pkt.src_ip6, ipcache6) == 1` for the node -- while the checks that read no address (`pkt.endpoint`, the ports, an "any" peer) are shared; an ipBlock is written only for its own family. Both hooks then parse IPv6, so conntrack tracks IPv6 flows too (`conntrack6`, docs/FWL_V04_SPEC.md § Conntrack): a reply is admitted on IPv6 exactly as on IPv4.
 
-One rule of a policy is `(pkt.endpoint in s_subject and ident(pkt.src_ip, ipcache) in s_peer and pkt.proto == tcp and pkt.dst_port == 80)`, read from whichever side of the connection the hook is on. Nothing is attached to the node's own interfaces: what arrives there is the stack's until it is delivered to a pod's veth, where the pod's `@tc_egress` program judges it.
+One term of a policy is an entry such as `300/1234/tcp/80` in `pol_in` (pods of identity 1234 may reach pods of identity 300 on tcp/80), read from whichever side of the connection the hook is on. Nothing is attached to the node's own interfaces: what arrives there is the stack's until it is delivered to a pod's veth, where the pod's `@tc_egress` program judges it.
 
 ### Source addresses
 
@@ -311,11 +319,11 @@ An ipBlock is matched through its own longest-prefix table, the `cidrcache`, whi
 
 ### Named ports
 
-A named port resolves against the pod the traffic is delivered to: the subject for ingress, the peer for egress. The rule becomes one term per number the name resolves to among the matching pods, each over a selector narrowed to the pods that resolve it so. That is exact even when replicas disagree about the number, at a price stated below.
+A named port resolves against the pod the traffic is delivered to: the subject for ingress, the peer for egress. The rule becomes one term per number the name resolves to among the matching pods, each over a selector narrowed to the pods that resolve it so -- entries for those pods' identities at that number. That is exact even when replicas disagree about the number; a pod's named ports are part of its identity, so a replica with another number is another identity and other entries, never a compile.
 
 ### When a compile happens
 
-**Exactly when the generated text changes.** The text is a function of: the NetworkPolicies' selectors (pod selectors, namespace selectors, ipBlocks and their excepts), the rule structure around them (directions, peers, protocols, ports, endPorts, policyTypes), and -- the one thing pods contribute -- the set of numbers a named port **used by some policy** resolves to. So:
+**Exactly when the generated text changes.** The text is a function of the node's configuration, the cluster's address families, its Services' features (origins, affinity), and of one thing the NetworkPolicies contribute: whether some ipBlock of each family is in use. What the policies admit is table contents. So:
 
 | change | compile? |
 |---|---|
@@ -326,14 +334,25 @@ A named port resolves against the pod the traffic is delivered to: the subject f
 | a LoadBalancer's address, its source ranges or its policy changed | no: `services`, `svc_backends` and `svc_origins` entries |
 | a Services table more than seven eighths full, or (above its floor) less than a quarter full | yes, one: the table is resized ([Services](#services), "How many") |
 | the first LoadBalancer address or external IP with source ranges or `externalTrafficPolicy: Local`, or the last one going | yes, one: the origin tables join or leave the policy |
-| a NetworkPolicy created, deleted, or its selectors, peers or ports edited | yes, one |
-| a pod whose named port (used by a policy) has a number no other pod had | yes, one |
+| a NetworkPolicy created, deleted, or its selectors, peers or ports edited | no: `pol_in` / `pol_eg` and `iso_in` / `iso_eg` entries |
+| a pod whose named port (used by a policy) has a number no other pod had | no: a new identity and its entries |
+| the first ipBlock of an address family, or the last one going | yes, one: that family's cidrcache joins or leaves the policy |
 
 A compile is logged by the agent (`policy: compiling <version> (<reason>)`) and by `fd` (`reload: ok version=`), once per node. The e2e counts the latter.
 
 ### The order of writes
 
-Pod churn is one `table batch` of everything added -- selectors, then the isolation sets, then the address caches, so the datapath never reads an identity no selector holds yet -- then the endpoint relabels, then one batch of everything removed in the reverse order. A policy change first brings every table both bundles have up to date, letting the isolation sets only **lose** members (a pod the new policy stops isolating is let go now; one it newly isolates waits for the rules that let its allowed traffic through), then writes the new tables' files full, compiles, loads, and completes. What `fd` holds is learned at start from the running bundle's manifest and the tables' own files, which are authoritative.
+Pod churn and NetworkPolicy changes are one `table batch` of everything added -- the policy tables' entries, then the isolation sets, then the address caches, so the datapath never reads an identity no entry admits yet and never isolates a pod before its admissions are in -- then the endpoint relabels, then one batch of everything removed in the reverse order. A text change first brings every table both bundles have up to date, letting the isolation sets only **lose** members (a pod the new policy stops isolating is let go now; one it newly isolates waits for the rules that let its allowed traffic through), then writes the new tables' files full, compiles, loads, and completes. What `fd` holds is learned at start from the running bundle's manifest and the tables' own files, which are authoritative.
+
+### When a policy cannot be enforced
+
+If the cluster's NetworkPolicies cannot be put in force on a node -- `fd` refuses a table batch (a policy table past its `max`), or fwl or `fd` (the verifier) refuses a text that adds a table the policy needs, such as the cidrcache of the first ipBlock -- the node **keeps the program and tables it has** and says so; it does not silently carry on with the older policy, and it does not drop everything until someone notices. While the running program is not the plan's and lacks a table the plan has, the isolation sets only lose members: a pod a new policy would isolate stays unisolated rather than cut off from the traffic that policy admits, because the program cannot express the admissions.
+
+- `f_agent_policy_stale` is 1 for as long as it lasts, and `f_agent_policy_stale_policies` counts the NetworkPolicies not in force as written: created or changed since the last pass that was in force, or deleted and still enforced ([observability.md](observability.md)). Alert on `f_agent_policy_stale == 1`.
+- A Warning Event `NetworkPolicyStale` on the Node and `NetworkPolicyNotEnforced` on each of those NetworkPolicies (`kubectl describe networkpolicy`, `kubectl get events`), once per state, at most 50 policies named.
+- One ERROR line per state in the agent's log: `policy STALE on node <n>: <reason>; the node keeps enforcing what it had and <k> NetworkPolicies are not in force as written (<names>): <detail>`.
+
+A refused text that adds no table -- a Services table resized, the node's configuration changed -- leaves the NetworkPolicies whole, since their tables are written either way: it is counted in `f_agent_compiles_total` and logged, and not stale. When the plan is in force again the gauges go to 0, a Normal Event `NetworkPolicyEnforced` goes on the Node and the log says so. A refused compile or load is not retried until the text changes; a refused table batch is retried every pass. The RBAC for the Events is `create` on `events` (`deploy/k8s/f-cni.yaml`). `agent/f_agent/stale.py`; tests `agent/tests/test_stale.py`.
 
 ### What is not enforced
 
@@ -360,7 +379,7 @@ IV-A3's `redirect to pods` -- delivering pod -> pod in the datapath, past the no
 ## Verified
 
 - **Unit:** `tests/test_cni_*.cc` (spec shapes, IPAM idempotence, exhaustion, release and reuse order, every verb against a fake kernel and a fake `fd`, ZMTP against libzmq); `agent/tests` (translation and churn, the reconciler's ordering against a fake `fd`, the informer against a fake API server including 410 Gone, the oracle and its corpus).
-- **System, as root:** `tests/system/test_cni.py` -- the real `fd` in a node namespace, the real `f-cni` executed as a runtime does, the agent's translation and reconciler: ADD, relabel, one compile per policy change and none per pod, DEL, CHECK, STATUS, and re-attach after an `fd` restart. `tests/system/test_endpoint_robust.py` -- an endpoints-only bundle arms with no XDP interface while one whose only XDP zone is absent is still refused; a forged source is dropped and counted while the real one passes; a deleted veth's endpoint is dropped and its address reused; a clean restart under `on_stop: keep` loses nothing of a 1 kHz stream (against ~300 ms under `detach`), adopts every endpoint and keeps denying; an uninstall detaches even under `keep`.
+- **System, as root:** `tests/system/test_cni.py` -- the real `fd` in a node namespace, the real `f-cni` executed as a runtime does, the agent's translation and reconciler: ADD, relabel, a NetworkPolicy created and deleted as table writes with no compile and none per pod, DEL, CHECK, STATUS, and re-attach after an `fd` restart. `tests/system/test_endpoint_robust.py` -- an endpoints-only bundle arms with no XDP interface while one whose only XDP zone is absent is still refused; a forged source is dropped and counted while the real one passes; a deleted veth's endpoint is dropped and its address reused; a clean restart under `on_stop: keep` loses nothing of a 1 kHz stream (against ~300 ms under `detach`), adopts every endpoint and keeps denying; an uninstall detaches even under `keep`.
 - **A real cluster:** `tests/e2e/kind_cni.py`, kind with two nodes and no other CNI: nodes Ready and CoreDNS addressed by f-cni; pod -> pod on a node and across, by IP, ClusterIP and DNS; a NetworkPolicy enforced on the same node and across, one compile per node; scaling a Deployment 2 -> 6 -> 1 -> 3 with no compile and every replica policed; deletion restoring traffic; agent restarts; every `fd` restarted while pods are probed throughout (288 allowed probes, none failed, no denied probe passed, every endpoint adopted, no agent re-attach); egress through Services; and the uninstall, after which neither node has `05-f.conflist` or `/opt/cni/bin/f-cni`. 9/9 on 2026-11-30.
 
 - **Services, as root:** `tests/system/test_services.py` -- the real `fd` in a node namespace, pods on veths, no kube-proxy and no iptables: TCP through a ClusterIP spread over three backends, UDP answered from the ClusterIP, NetworkPolicy judged on the backend, scale down and up with a connection held across both and no recompile, a backend behind the uplink, hairpin, no backend refused, affinity, reload and SIGKILL keeping the connection, a NodePort to a local backend that sees the client, ClientIP affinity with a timeout of a few seconds (a client in use stays, one silent past the timeout moves, and a reload keeps it where it moved), and a 60000-byte upload through a ClusterIP to a backend behind a 1280-byte route, which completes because the node's fragmentation needed reaches the client with the ClusterIP restored.
@@ -428,6 +447,6 @@ Against "replace Cilium in a basic cluster":
 - **IP fragments, the rest**: a later fragment that overtakes its datagram's first is passed on untranslated, and under a policy that admits by port is dropped, so the datagram is lost until the sender retries; an IPv6 fragment header behind another extension header is not read.
 - **IPv6, the rest**: the tunnel on an IPv6-only cluster (above); an IPv6-only policy without its empty IPv4 half (`services6` needs `services` in the language); SCTP.
 - **Per-endpoint source exceptions**: the source check is per zone (`source_check = off`), not per pod; a pod that routes for others needs its own zone.
-- **Scale**: rules are walked first-match per packet; the (selector, proto, port) lowering into a lookup map is designed (`docs/FWL_V04_SPEC.md`) and not built. tcx attach costs 50-70 ms per pod.
+- **Scale**: NetworkPolicy is two lookups in a policy table per new flow, however many policies (docs/FWL_V04_SPEC.md § Policy over identities at scale): the benchmark's shape compiles to the same 2,140 / 2,170 instructions (the pods' `@tc_ingress` / `@tc_egress`) at 20, 101 and 1,000 policies on one pod, where 0.8.1 grew 500 a selector and stopped loading at about 35. The entries are a product of the identities a policy's subject and peers select and its port blocks, so a policy over whole namespaces of many label sets is many entries (a table holds 262,144; past it `fd` refuses and the node says so). Separately, and before this change too: on a dual-stack cluster, once a policy names an ipBlock of each family, the pods' `@tc_ingress` program needs more than the verifier's 512 bytes of stack (472 + 48 on 0.8.1, 504 + 48 now; mostly register spills), so that node keeps its previous policy and reports it stale. tcx attach costs 50-70 ms per pod.
 - **Observability** ([observability.md](observability.md) is what there is: metrics on every node, and NetworkPolicy drops with pods named): allowed-flow records, Hubble-grade export, exact per-namespace drop counts past the drop-event rate, a per-pod spoof tally (`fwl_ep_guard` is per node), drops in `einheit-f`.
 - **Conformance**: the upstream NetworkPolicy and Services e2e suites run with `tests/e2e/kind_conformance.py`; the last results and the skip list are in [conformance.md](conformance.md). NetworkPolicy passes 46 of 46 run, Services 47 of 47 (LoadBalancer, externalIP and affinity-timeout specs included); on a dual-stack cluster the same, and the dual-stack specs 22 of 22 (21 before IP fragments were translated, 15 before IPv6 source NAT).

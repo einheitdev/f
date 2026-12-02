@@ -34,6 +34,11 @@ DB_FROM_WEB = model.Policy("db", "from-web", {
                                                {"team": "web"}}}],
                "ports": [{"port": "pg"}]}]})
 
+def peers_of(p, local, table="pol_in"):
+  """The peers `local`'s entries in a policy table admit."""
+  return {e.split("/")[1] for e in p.tables[table]
+          if e.split("/")[0] == str(local)}
+
 def plan(c, alloc=None, node="n1"):
   alloc = alloc if alloc is not None else ids.Allocator()
   return translate.translate(c, alloc, translate.Config(node_name=node))
@@ -61,9 +66,11 @@ def test_a_new_label_set_or_namespace_is_table_contents():
                                  phase="Running")
   after = plan(c)
   assert after.text == before.text
-  # ops is labelled team=web, so its pod joined the peer selector.
-  peer = [n for n, d in after.selectors.items() if "namespaces" in d][0]
-  assert str(after.pod_idents["ops/tool"]) in after.tables[peer]
+  # ops is labelled team=web, so its pod is a peer pg admits on 5432.
+  pg = after.pod_idents["db/pg-0"]
+  tool = after.pod_idents["ops/tool"]
+  assert f"{pg}/{tool}/tcp/5432" in after.tables["pol_in"]
+  assert len(peers_of(after, pg)) == len(peers_of(before, pg)) + 1
 
 def test_relabelling_a_namespace_is_a_relabel_not_a_compile():
   c = cluster(2, [DB_FROM_WEB])
@@ -73,16 +80,24 @@ def test_relabelling_a_namespace_is_a_relabel_not_a_compile():
   after = plan(c, alloc)
   assert after.text == before.text
   assert after.pod_idents["web/fe-0"] != before.pod_idents["web/fe-0"]
-  peer = [n for n, d in after.selectors.items() if "namespaces" in d][0]
-  assert str(after.pod_idents["web/fe-0"]) not in after.tables[peer]
+  pg = after.pod_idents["db/pg-0"]
+  assert str(before.pod_idents["web/fe-0"]) in peers_of(before, pg)
+  assert str(after.pod_idents["web/fe-0"]) not in peers_of(after, pg)
 
-def test_a_policy_or_selector_change_is_a_compile():
-  before = plan(cluster(2, [DB_FROM_WEB]))
+def test_a_policy_or_selector_change_is_table_contents_not_a_compile():
+  alloc = ids.Allocator()
+  before = plan(cluster(2, [DB_FROM_WEB]), alloc)
   edited = dataclasses.replace(DB_FROM_WEB, spec={
     **DB_FROM_WEB.spec,
     "podSelector": {"matchLabels": {"app": "pg", "tier": "primary"}}})
-  assert plan(cluster(2, [edited])).text != before.text
-  assert plan(cluster(2)).text != before.text
+  after = plan(cluster(2, [edited]), alloc)
+  gone = plan(cluster(2), alloc)
+  assert after.text == before.text == gone.text
+  # pg is not tier=primary: the edited policy selects no pod.
+  assert before.tables["pol_in"] and not after.tables["pol_in"]
+  assert not gone.tables["pol_in"]
+  pg = str(before.pod_idents["db/pg-0"])
+  assert pg in before.tables["iso_in"] and pg not in gone.tables["iso_in"]
 
 def test_selectors_that_mean_the_same_share_a_table():
   a = translate.PodSel.make("x", {"matchExpressions": [
@@ -97,18 +112,24 @@ def test_a_named_port_compiles_once_per_number():
   web = model.Policy("web", "http", {
     "podSelector": {}, "ingress": [{"ports": [{"port": "http"}]}]})
   first = plan(cluster(3, [web]), alloc)
-  assert "pkt.dst_port == 8080" in first.text
-  # Another replica with the same number: no compile.
-  assert plan(cluster(9, [web]), alloc).text == first.text
-  # A pod whose `http` is 8081: a new selector, a compile.
+  fe = first.pod_idents["web/fe-0"]
+  assert f"{fe}/*/tcp/8080" in first.tables["pol_in"]
+  # Another replica with the same number: nothing changes.
+  assert plan(cluster(9, [web]), alloc).tables["pol_in"] == (
+    first.tables["pol_in"])
+  # A pod whose `http` is 8081: its own label set (its ports are part of
+  # its identity), admitted on 8081 -- entries, no compile.
   c = cluster(3, [web])
   c.pods["web/fe-new"] = model.Pod("web", "fe-new", labels={"app": "fe"},
                                    ip="10.244.1.77", node="n1",
                                    phase="Running",
                                    ports=(("http", "TCP", 8081),))
   second = plan(c, alloc)
-  assert second.text != first.text
-  assert "pkt.dst_port == 8081" in second.text
+  assert second.text == first.text
+  new = second.pod_idents["web/fe-new"]
+  assert new != fe
+  assert f"{new}/*/tcp/8081" in second.tables["pol_in"]
+  assert f"{new}/*/tcp/8080" not in second.tables["pol_in"]
 
 def test_identities_are_per_node_and_stable_across_a_restart(tmp_path):
   path = tmp_path / "ids.json"
@@ -155,22 +176,32 @@ def test_what_is_not_enforced_is_said_and_allows_nothing():
   p = plan(cluster(1, [sctp]))
   assert any("SCTP" in w for w in p.warnings)
   assert any("IPv6" in w for w in p.warnings)
-  # Both rules collapse to nothing: db's pods are isolated, no term.
-  assert "drop if pkt.endpoint in iso_in\n" in p.text
+  # Both rules collapse to nothing: db's pods are isolated, no entry.
+  assert str(p.pod_idents["db/pg-0"]) in p.tables["iso_in"]
+  assert not p.tables["pol_in"]
 
-def test_the_cidrcache_is_declared_only_when_an_ipblock_is_used():
-  assert "cidrcache" not in plan(cluster(1, [DB_FROM_WEB])).text
+def test_an_ipblock_is_cidrcache_and_policy_entries():
+  # The cidrcache is declared only while an ipBlock is in use.
+  plain = plan(cluster(1, [DB_FROM_WEB]))
+  assert "cidrcache" not in plain.text and "cidrcache" not in plain.tables
   blk = model.Policy("db", "blk", {
     "podSelector": {},
     "ingress": [{"from": [{"ipBlock": {"cidr": "10.0.0.0/8",
                                        "except": ["10.1.0.0/16"]}}]}]})
   p = plan(cluster(1, [blk]))
+  # The first ipBlock declares the cidrcache: one compile.
   assert "table cidrcache" in p.text
+  assert "(pkt.endpoint, ident(pkt.src_ip, cidrcache)) in pol_in" in p.text
+  # Another one is entries.
+  blk2 = model.Policy("db", "blk2", {
+    "podSelector": {},
+    "ingress": [{"from": [{"ipBlock": {"cidr": "192.168.0.0/16"}}]}]})
+  assert plan(cluster(1, [blk, blk2])).text == p.text
   cid = {e.split("=")[0]: int(e.split("=")[1])
          for e in p.tables["cidrcache"]}
   assert set(cid) == {"10.0.0.0/8", "10.1.0.0/16"}
-  block = [n for n, d in p.selectors.items() if d.startswith("ipBlock")][0]
-  assert p.tables[block] == {str(cid["10.0.0.0/8"])}
+  # The block's own prefix is a peer; its except is not.
+  assert peers_of(p, p.pod_idents["db/pg-0"]) == {str(cid["10.0.0.0/8"])}
 
 def test_the_text_is_deterministic():
   a = plan(cluster(5, [DB_FROM_WEB]))

@@ -1272,6 +1272,29 @@ class _ToAst(Transformer):
       operand=operand, span=span, lookup=ast.EndpointRef(span=span),
     )
 
+  def pair_endpoint(self, children) -> ast.Comparison:
+    """`pkt.endpoint` as one read of a pair."""
+    (field_tok,) = children
+    span = _span(field_tok)
+    return ast.Comparison(
+      field=ast.FieldRef(name=ast.FIELD_ENDPOINT, span=span),
+      op=ast.READ_OP, operand=None, span=span,
+      lookup=ast.EndpointRef(span=span),
+    )
+
+  def pair_ident(self, children) -> ast.Comparison:
+    """`ident(f, t[, tunnel])` as one read of a pair."""
+    ((field, table, span, carried),) = children
+    return ast.Comparison(
+      field=field, op=ast.READ_OP, operand=None, span=span, lookup=table,
+      carried=carried,
+    )
+
+  def pair_in(self, children) -> ast.PairIn:
+    """`(<local>, <peer>) in <policy table>`."""
+    local, peer, table = children
+    return ast.PairIn(local=local, peer=peer, table=table, span=local.span)
+
   def ct_state_list(self, children) -> tuple[ast.CtState, ...]:
     """`[ <state>, ... ]` on the right of `conntrack(pkt).state in`."""
     return tuple(_CT_STATE_FROM_KEYWORD[str(tok)] for tok in children)

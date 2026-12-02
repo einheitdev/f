@@ -110,6 +110,13 @@ enum class TableKeyShape : uint8_t {
   /// number (host order) valued with the frontend's timeout in seconds
   /// (docs/FWL_V04_SPEC.md § Services, "Affinity timeouts").
   kAffinity,
+  /// `policy`: NetworkPolicy admission, a set in an LPM trie keyed
+  /// {__u32 prefixlen; __u32 local; __u32 peer; __u8 proto; __be16
+  /// port; __u8 pad} (16 bytes). The identities are host order and
+  /// peer 0xFFFFFFFF is any peer; prefixlen 64 is any protocol, 72 one
+  /// protocol and any port, 72 + p a port block of p prefix bits. One
+  /// kind for both families: the key holds identities, not addresses.
+  kPolicy,
 };
 
 /// The kernel key bytes of one table entry. Order is the map's own.

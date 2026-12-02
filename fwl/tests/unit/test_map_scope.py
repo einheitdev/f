@@ -224,6 +224,15 @@ class TestOmission:
         "allow if pkt.endpoint == 7\n"
         "default drop\n"
       )),
+      # A policy table's pair lookup builds its key in `fwl_pair_key`.
+      emitter.emit(_analyze(
+        'table pol {\n  kind = policy\n  max = 8\n'
+        '  source = "p.txt"\n}\n'
+        "endpoints pods\n"
+        "@tc_ingress(pods)\n"
+        "allow if (pkt.endpoint, pkt.endpoint) in pol\n"
+        "default drop\n"
+      )),
       # The endpoint address maps and the delivery tally exist only in
       # a tc object that delivers to an endpoint (IV-A3).
       emitter.emit(_analyze(

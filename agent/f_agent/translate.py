@@ -8,15 +8,21 @@ compile. So:
 
   * a pod appearing, going away or being relabelled is table writes and
     an endpoint relabel, never a compile;
-  * the policy is recompiled when, and only when, its TEXT changes. The
-    text is a function of the selectors the NetworkPolicies name (pod
-    selectors, namespace selectors, ipBlocks with their excepts), of the
-    rule structure around them (directions, peers, protocols, ports) --
-    and of one thing the cluster's pods contribute: the port numbers a
-    named port used by some policy resolves to. A new number for a
-    named port (a pod whose `http` is 8081 where every other pod's was
-    8080) is a new selector and a compile; a pod with a number already
-    seen is not.
+  * a NetworkPolicy created, changed or deleted is table writes too
+    (the first ipBlock of an address family, and the last, excepted:
+    they add and remove that family's cidrcache, a compile each).
+    What the policies allow is held as data, in two policy tables
+    (`pol_in` for ingress, `pol_eg` for egress; FWL_V04_SPEC.md §
+    Policy over identities at scale): one entry per (local identity,
+    peer identity or `*`, protocol, port block) the policies admit,
+    each selector expanded to the identities in it here. The rules
+    that read them are the same whatever the policies say, so the
+    program is the same size for one NetworkPolicy and for a thousand,
+    and the text -- recompiled when, and only when, it changes --
+    depends on the NetworkPolicies only through whether some ipBlock
+    of each address family is in use; otherwise on the node's
+    configuration, the cluster's address families and its Services'
+    features.
 
 **Where each direction is enforced** (docs/kubernetes.md, "Policy"). A
 pod's veth has two hooks: `@tc_ingress`, what the pod sends, and
@@ -125,6 +131,10 @@ ROUTING_MODES = ("native", "tunnel")
 IPCACHE_MAX = 65536
 CIDRCACHE_MAX = 16384
 SELECTOR_MAX = 8192
+# The policy tables: one entry per (local identity, peer identity,
+# protocol, port block) the NetworkPolicies admit, per direction. A
+# trie that allocates as it fills, so the bound costs nothing unused.
+POLICY_MAX = 262144
 # Service frontends (a ClusterIP and port each) and their backends: the
 # least they are sized to. The agent grows them with the cluster
 # (services.table_sizes), up to `services-max` frontends of a family.
@@ -342,7 +352,7 @@ class Plan:
   text: str
   # table name -> entries, as fd takes them.
   tables: dict
-  # table name -> "ipcache" | "cidrcache" | "iso" | "selector"
+  # table name -> "ipcache" | "cidrcache" | "iso" | "policy" | ...
   roles: dict
   # selector table name -> description
   selectors: dict
@@ -364,8 +374,9 @@ class Plan:
     return hashlib.sha256(self.text.encode()).hexdigest()
 
   def selector_names(self):
-    """The selector tables the text names."""
-    return {n for n, r in self.roles.items() if r == "selector"}
+    """The selectors the NetworkPolicies name (their identities are in
+    the policy tables' entries, not in tables of their own)."""
+    return set(self.selectors)
 
 # ---------------------------------------------------------------------------
 # NetworkPolicy -> terms
@@ -492,83 +503,112 @@ def _expand(direction, subject, peer, port, universe, warnings, where):
 # Terms -> fwl text
 # ---------------------------------------------------------------------------
 
-def _port_cond(term):
-  conds = []
-  if term.proto:
-    conds.append(f"pkt.proto == {term.proto}")
-  if term.port is not None:
-    if term.end_port is not None and term.end_port > term.port:
-      conds.append(f"pkt.dst_port in {term.port}..{term.end_port}")
-    else:
-      conds.append(f"pkt.dst_port == {term.port}")
-  return conds
-
-# The three places a term is checked, as (local, pod peer, block peer)
-# reads. See the module docstring.
+# The reads of each place a policy is checked: (local, [peers]) per
+# family, and the policy table it asks. See the module docstring. The
+# peer reads are the ipcache's (pods, the node, other nodes) and the
+# cidrcache's (ipBlock prefixes); their identities never overlap, so
+# one table holds the entries of both.
 _SITES = {
   # @tc_ingress, the sender's egress policy: the sender is the endpoint.
-  "egress": ("pkt.endpoint in {}",
-             "ident(pkt.dst_ip, ipcache) in {}",
-             "ident(pkt.dst_ip, cidrcache) in {}"),
+  "egress": ("pol_eg", {
+    4: ("pkt.endpoint", ("ident(pkt.dst_ip, ipcache)",
+                         "ident(pkt.dst_ip, cidrcache)")),
+    6: ("pkt.endpoint", ("ident(pkt.dst_ip6, ipcache6)",
+                         "ident(pkt.dst_ip6, cidrcache6)"))}),
   # @tc_ingress, the destination's ingress policy, read before the flow
   # is admitted: the destination by address, the sender as endpoint.
-  "ingress_at_sender": ("ident(pkt.dst_ip, ipcache) in {}",
-                        "pkt.endpoint in {}",
-                        "ident(pkt.src_ip, cidrcache) in {}"),
+  "ingress_at_sender": ("pol_in", {
+    4: ("ident(pkt.dst_ip, ipcache)", ("pkt.endpoint",
+                                       "ident(pkt.src_ip, cidrcache)")),
+    6: ("ident(pkt.dst_ip6, ipcache6)", ("pkt.endpoint",
+                                         "ident(pkt.src_ip6, cidrcache6)"))}),
   # @tc_egress, the receiver's ingress policy: the receiver is the
   # endpoint, the sender is read by address.
-  "ingress": ("pkt.endpoint in {}",
-              "ident(pkt.src_ip, ipcache) in {}",
-              "ident(pkt.src_ip, cidrcache) in {}"),
+  "ingress": ("pol_in", {
+    4: ("pkt.endpoint", ("ident(pkt.src_ip, ipcache)",
+                         "ident(pkt.src_ip, cidrcache)")),
+    6: ("pkt.endpoint", ("ident(pkt.src_ip6, ipcache6)",
+                         "ident(pkt.src_ip6, cidrcache6)"))}),
   # The same with a tunnel: a sender on another node is the identity its
   # node carried, a sender on this one its address's. An ipBlock is
   # about addresses wherever the sender is.
-  "ingress_tunnel": ("pkt.endpoint in {}",
-                     "ident(pkt.src_ip, ipcache, tunnel) in {}",
-                     "ident(pkt.src_ip, cidrcache) in {}"),
+  "ingress_tunnel": ("pol_in", {
+    4: ("pkt.endpoint", ("ident(pkt.src_ip, ipcache, tunnel)",
+                         "ident(pkt.src_ip, cidrcache)")),
+    6: ("pkt.endpoint", ("ident(pkt.src_ip6, ipcache6, tunnel)",
+                         "ident(pkt.src_ip6, cidrcache6)"))}),
 }
 
-def _v6(read):
-  """The IPv6 spelling of one address read of `_SITES`; a carried read
-  (`ident(pkt.src_ip, ipcache, tunnel)`) becomes the tunnel's IPv6 one."""
-  return (read.replace("pkt.src_ip,", "pkt.src_ip6,")
-          .replace("pkt.dst_ip,", "pkt.dst_ip6,")
-          .replace(", ipcache)", ", ipcache6)")
-          .replace(", ipcache, tunnel)", ", ipcache6, tunnel)")
-          .replace(", cidrcache)", ", cidrcache6)"))
+def _drop_unless(guard, site, families=(4,), blocks=()):
+  """`drop if <guard> and not (<a pair the policy table admits>)`.
 
-def _term_cond(term, site, family=4):
-  """One term as a condition at `site`, for packets of `family`; None
-  when the term cannot match that family (an ipBlock of the other)."""
-  local_t, pod_t, block_t = _SITES[site]
-  if family == 6:
-    local_t, pod_t, block_t = _v6(local_t), _v6(pod_t), _v6(block_t)
-  if isinstance(term.peer, BlockSel) and term.peer.family != family:
-    return None
-  conds = [local_t.format(term.local.name())]
-  if isinstance(term.peer, PodSel):
-    conds.append(pod_t.format(term.peer.name()))
-  elif isinstance(term.peer, BlockSel):
-    conds.append(block_t.format(term.peer.name()))
-  conds += _port_cond(term)
-  return " and ".join(conds)
-
-def _drop_unless(guard, terms, site, families=(4,)):
-  """`drop if <guard> and not (<any term>)`, one term per line.
-
-  `families`: the address families the guard admits packets of. A term
-  is written once per family it can match; one that reads no address
-  (an "any" peer, its ports) is the same text for both, written once.
+  One pair per (family, peer read); the table holds every term of every
+  NetworkPolicy, so this is the same text for none of them and for a
+  thousand. `families`: the address families whose reads are written;
+  `blocks`: those some ipBlock is of, whose cidrcache is read too.
+  Without one the cidrcache read is left out: it is the difference
+  between fitting and not in the 512 bytes of stack a dual-stack,
+  tunnelled pod hook with NodePorts has (docs/kubernetes.md, "Scale").
   """
-  conds = sorted({c for f in families for t in terms
-                  if (c := _term_cond(t, site, f)) is not None})
-  if not conds:
-    return [f"drop if {guard}"]
+  table, reads = _SITES[site]
+  pairs = []
+  for f in families:
+    local, peers = reads[f]
+    pairs += [f"({local}, {peer}) in {table}" for peer in peers
+              if "cidrcache" not in peer or f in blocks]
   lines = [f"drop if {guard} and not ("]
-  for i, c in enumerate(conds):
-    lines.append(f"    {'or ' if i else ''}({c})")
+  for i, c in enumerate(pairs):
+    lines.append(f"    {'or ' if i else ''}{c}")
   lines.append("  )")
   return lines
+
+def port_blocks(lo, hi):
+  """The aligned blocks of ports covering lo..hi, as (first, last)."""
+  out = []
+  while lo <= hi:
+    size = lo & -lo if lo else 1 << 16
+    while size > hi - lo + 1:
+      size >>= 1
+    out.append((lo, lo + size - 1))
+    lo += size
+  return out
+
+def _port_texts(term):
+  """The `<proto>[/<ports>]` tails one term's entries carry."""
+  if term.proto is None:
+    return ["any"]
+  if term.port is None:
+    return [term.proto]
+  end = term.end_port if (term.end_port is not None
+                          and term.end_port > term.port) else term.port
+  out = []
+  for lo, hi in port_blocks(term.port, end):
+    if lo == 0 and hi == 0xFFFF:
+      out.append(term.proto)
+    else:
+      out.append(f"{term.proto}/{lo}" if lo == hi
+                 else f"{term.proto}/{lo}-{hi}")
+  return out
+
+def policy_entries(terms, members):
+  """The policy table entries that admit what `terms` allow.
+
+  `members(sel)` is the identities a PodSel or BlockSel holds. A term
+  is every (local, peer) of its selectors' identities, at each of its
+  port blocks; an "any" peer is `*`.
+  """
+  out = set()
+  for t in terms:
+    locals_ = members(t.local)
+    if not locals_:
+      continue
+    peers = ["*"] if t.peer == "any" else [str(i) for i in members(t.peer)]
+    tails = _port_texts(t)
+    for local in locals_:
+      for peer in peers:
+        for tail in tails:
+          out.add(f"{local}/{peer}/{tail}")
+  return out
 
 def _table(name, kind, max_entries, table_dir, valued=False, extra=""):
   value = ""
@@ -578,14 +618,23 @@ def _table(name, kind, max_entries, table_dir, valued=False, extra=""):
           f"{extra}"
           f"  source = \"{table_dir}/{name}.txt\"\n  writable = true\n}}\n")
 
-def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
-           npolicies, dual=False, use_cidrcache6=False, origins=False,
-           affinity=False, sizes=None):
+def render(config, dual=False, origins=False, affinity=False, blocks=(),
+           blocks_in=None, blocks_eg=None, sizes=None):
   """The policy text. Deterministic: the same inputs, the same bytes.
+
+  No NetworkPolicy appears in it: what they allow is the contents of
+  the policy tables (`policy_entries`), so creating, changing or
+  deleting one is table writes and never a compile.
 
   `dual`: the pods have IPv6 too, so the address caches have their
   IPv6 twins and every address check is written for both families.
-  Without it the text is the IPv4 policy it always was. `origins`:
+  Without it the text is the IPv4 policy. `blocks`: the families
+  some ipBlock is of (4, 6), whose cidrcache is declared; `blocks_in` /
+  `blocks_eg` (default `blocks`) those an ingress / egress rule's
+  ipBlock is of, whose cidrcache the checks of that direction read.
+  The first ipBlock of a family and direction, and the last going, are
+  a compile.
+  `origins`:
   some LoadBalancer address or external IP is classified by source
   (services.uses_origins), so the frontend tables name origin tables;
   without it the text is what it was before they existed. `affinity`:
@@ -601,25 +650,26 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
     return sizes.get(name) or svcs.floor_of(name)
 
   aff_attr = "  affinity = svc_affinity\n" if affinity else ""
+  blocks_in = blocks if blocks_in is None else blocks_in
+  blocks_eg = blocks if blocks_eg is None else blocks_eg
   families = (4, 6) if dual else (4,)
   out = [
     "# The cluster's NetworkPolicies, written by f-agent. Do not edit:",
     "# the agent rewrites this file, and recompiles only when it changes.",
-    f"# {npolicies} NetworkPolicies, {len(selectors)} selectors.",
-    "#",
+    "# What the NetworkPolicies allow is the contents of pol_in and",
+    "# pol_eg, which the agent writes; this text is the same for any",
+    "# number of them.",
+    "",
   ]
-  for name in sorted(selectors):
-    out.append(f"# {name}: {selectors[name].describe()}")
-  out.append("")
   out.append(_table("ipcache", "cidr4", IPCACHE_MAX, config.table_dir,
                     valued=True))
-  if use_cidrcache:
-    out.append(_table("cidrcache", "cidr4", CIDRCACHE_MAX, config.table_dir,
-                      valued=True))
+  if 4 in blocks:
+    out.append(_table("cidrcache", "cidr4", CIDRCACHE_MAX,
+                      config.table_dir, valued=True))
   if dual:
     out.append(_table("ipcache6", "cidr6", IPCACHE_MAX, config.table_dir,
                       valued=True))
-  if use_cidrcache6:
+  if 6 in blocks:
     out.append(_table("cidrcache6", "cidr6", CIDRCACHE_MAX,
                       config.table_dir, valued=True))
   out.append(_table("services", "service", size("services"),
@@ -666,8 +716,8 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
                         valued="ipv4"))
   out.append(_table("iso_in", "ident", SELECTOR_MAX, config.table_dir))
   out.append(_table("iso_eg", "ident", SELECTOR_MAX, config.table_dir))
-  for name in sorted(selectors):
-    out.append(_table(name, "ident", SELECTOR_MAX, config.table_dir))
+  out.append(_table("pol_in", "policy", POLICY_MAX, config.table_dir))
+  out.append(_table("pol_eg", "policy", POLICY_MAX, config.table_dir))
   admit = f"redirect to {config.zone}" if config.deliver else "allow"
   out += [
     "# The pods' veths are the only hooks: an endpoints-only bundle. Each",
@@ -741,15 +791,15 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
     f"@tc_ingress({config.zone})",
     "allow if conntrack(pkt).state in [established, related]",
   ]
-  out += _drop_unless("pkt.endpoint in iso_eg", egress_terms, "egress",
-                      families)
-  out += _drop_unless("ident(pkt.dst_ip, ipcache) in iso_in", ingress_terms,
-                      "ingress_at_sender")
+  out += _drop_unless("pkt.endpoint in iso_eg", "egress", families,
+                      blocks_eg)
+  out += _drop_unless("ident(pkt.dst_ip, ipcache) in iso_in",
+                      "ingress_at_sender", (4,), blocks_in)
   if dual:
-    # Written even with no term: besides the check, it is what makes
-    # this hook parse IPv6, and so track IPv6 flows in conntrack6.
+    # Besides the check, it is what makes this hook parse IPv6, and so
+    # track IPv6 flows in conntrack6.
     out += _drop_unless("ident(pkt.dst_ip6, ipcache6) in iso_in",
-                        ingress_terms, "ingress_at_sender", (6,))
+                        "ingress_at_sender", (6,), blocks_in)
   out += [
     admit,
     "",
@@ -764,9 +814,9 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
   if dual:
     # The node's IPv6 addresses; also what makes this hook track IPv6.
     out.append(f"allow if ident(pkt.src_ip6, ipcache6) == {ids.HOST}")
-  out += _drop_unless("pkt.endpoint in iso_in", ingress_terms,
+  out += _drop_unless("pkt.endpoint in iso_in",
                       "ingress_tunnel" if config.tunnel else "ingress",
-                      families)
+                      families, blocks_in)
   out += ["allow", ""]
   return "\n".join(out)
 
@@ -1015,12 +1065,12 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
   cidrs4 = {p: i for p, i in cidr_ids.items()
             if ipaddress.ip_network(p).version == 4}
   cidrs6 = {p: i for p, i in cidr_ids.items() if p not in cidrs4}
-  use_cidrcache = any(b.family == 4 for b in block_sels.values())
-  use_cidrcache6 = any(b.family == 6 for b in block_sels.values())
-  if use_cidrcache:
+  blocks = tuple(f for f in (4, 6)
+                 if any(b.family == f for b in block_sels.values()))
+  if 4 in blocks:
     tables["cidrcache"] = {f"{p}={i}" for p, i in cidrs4.items()}
     roles["cidrcache"] = "cidrcache"
-  if use_cidrcache6:
+  if 6 in blocks:
     tables["cidrcache6"] = {f"{p}={i}" for p, i in cidrs6.items()}
     roles["cidrcache6"] = "cidrcache"
   for direction, name in (("Ingress", "iso_in"), ("Egress", "iso_eg")):
@@ -1030,19 +1080,34 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
         members.add(str(ident))
     tables[name] = members
     roles[name] = "iso"
-  for name, sel in pod_sels.items():
-    tables[name] = {str(i) for k, i in universe.items() if sel.matches(k)}
-    roles[name] = "selector"
-  for name, sel in block_sels.items():
-    tables[name] = {str(i) for p, i in cidr_ids.items() if sel.contains(p)}
-    roles[name] = "selector"
+  cache = {}
 
-  text = render(config, ingress_terms, egress_terms, selectors,
-                use_cidrcache, len(cluster.policies), dual=dual,
-                use_cidrcache6=use_cidrcache6,
-                origins="svc_origins" in svc_tables,
-                affinity="svc_affinity" in svc_tables,
-                sizes=planner.sizes)
+  def members(sel):
+    name = sel.name()
+    if name not in cache:
+      if isinstance(sel, BlockSel):
+        cache[name] = sorted(i for p, i in cidr_ids.items()
+                             if sel.contains(p))
+      else:
+        cache[name] = sorted(i for k, i in universe.items()
+                             if sel.matches(k))
+    return cache[name]
+  for name, terms in (("pol_in", ingress_terms), ("pol_eg", egress_terms)):
+    tables[name] = policy_entries(terms, members)
+    roles[name] = "policy"
+    if len(tables[name]) > POLICY_MAX:
+      warnings.append(
+        f"{name}: the NetworkPolicies admit {len(tables[name])} (local, "
+        f"peer, port) entries and the table holds {POLICY_MAX}; fd will "
+        f"refuse the write and the node keeps enforcing what it had")
+
+  def families_of(terms):
+    return tuple(f for f in (4, 6) if any(
+      isinstance(t.peer, BlockSel) and t.peer.family == f for t in terms))
+  text = render(config, dual=dual, origins="svc_origins" in svc_tables,
+                affinity="svc_affinity" in svc_tables, blocks=blocks,
+                blocks_in=families_of(ingress_terms),
+                blocks_eg=families_of(egress_terms), sizes=planner.sizes)
   return Plan(text=text, tables=tables, roles=roles,
               selectors={n: s.describe() for n, s in selectors.items()},
               pod_idents=pod_idents, warnings=warnings,

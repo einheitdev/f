@@ -1,0 +1,36 @@
+name: "local identity 0 is a destination the ipcache does not hold"
+# The counterpart of edge_local_read_without_its_address_is_false.
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/ipcache.txt"
+    writable = true
+  }
+
+  table pol {
+    kind = policy
+    max = 1024
+    source = "/var/lib/f/tables/pol.txt"
+    writable = true
+  }
+
+  endpoints pods { source_check = off }
+
+  @tc_ingress(pods)
+  drop if pkt.dst_ip6 == fd00::dead
+  allow if (ident(pkt.dst_ip, ipcache), pkt.endpoint) in pol
+  default drop
+
+table_data:
+  ipcache: ["10.244.0.10/32=1234", "10.244.0.11/32=1235", "10.244.0.20/32=2000"]
+  pol: ["0/*/any"]
+hook: tc_ingress
+endpoint_ident: 1234
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.9.9.9", dst_port=80)
+
+expected:
+  compiles: true
+  bpf_action: allow

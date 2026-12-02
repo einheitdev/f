@@ -1,0 +1,20 @@
+name: "a policy table a rule would write is refused"
+# Rules can only remember an address.
+source_fw: |
+  table pol {
+    kind = policy
+    max = 16
+    ttl = 60
+  }
+
+  endpoints pods
+
+  @tc_egress(pods)
+  allow if (pkt.endpoint, pkt.endpoint) in pol
+  default drop
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+
+expected:
+  compiles: false

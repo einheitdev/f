@@ -318,16 +318,19 @@ def test_the_oracle_sees_an_ipv6_only_cluster_policed():
   case = next(c for c in truth.CASES if c["name"] == "matchExpressions In, "
               "from any namespace")
   cluster = only6_of(case)
-  real = translate._term_cond
+  real = translate._drop_unless
 
-  def v4_only(term, site, family=4):
-    return None if family == 6 else real(term, site, family)
-  translate._term_cond = v4_only
+  def v4_only(guard, site, families=(4,), blocks=()):
+    # The IPv6 pairs gone: an IPv6 packet's peers are never asked.
+    if families == (6,):
+      return [f"drop if {guard}"]
+    return real(guard, site, tuple(f for f in families if f != 6), blocks)
+  translate._drop_unless = v4_only
   try:
     bad = oracle.check(cluster, truth.FWL, dual.ends6(cluster),
                        [("TCP", 80)], family=6)
   finally:
-    translate._term_cond = real
+    translate._drop_unless = real
   assert bad, "the IPv6-only verdicts did not depend on the IPv6 rules"
 
 def test_the_args_namespace_still_parses():

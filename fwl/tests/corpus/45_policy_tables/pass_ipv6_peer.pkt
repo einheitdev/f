@@ -1,0 +1,35 @@
+name: "an IPv6 peer read through the IPv6 ipcache"
+# Identities have no family: the same entry serves either.
+source_fw: |
+  table ipcache6 {
+    kind = cidr6
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/ipcache6.txt"
+    writable = true
+  }
+
+  table pol {
+    kind = policy
+    max = 1024
+    source = "/var/lib/f/tables/pol.txt"
+    writable = true
+  }
+
+  endpoints pods
+
+  @tc_egress(pods)
+  allow if (pkt.endpoint, ident(pkt.src_ip6, ipcache6)) in pol
+  default drop
+
+table_data:
+  ipcache6: ["fd00::10/128=1234"]
+  pol: ["2000/1234/tcp/80"]
+hook: tc_egress
+endpoint_ident: 2000
+test_packet:
+  builder: tcp6(src_ip="fd00::10", dst_ip="fd00::20", dst_port=80)
+
+expected:
+  compiles: true
+  bpf_action: allow

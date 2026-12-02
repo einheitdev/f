@@ -1,0 +1,29 @@
+name: "one identity tested against a policy table is refused"
+# A policy table is read only as a pair.
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/ipcache.txt"
+    writable = true
+  }
+
+  table pol {
+    kind = policy
+    max = 1024
+    source = "/var/lib/f/tables/pol.txt"
+    writable = true
+  }
+
+  endpoints pods
+
+  @tc_egress(pods)
+  allow if pkt.endpoint in pol
+  default drop
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+
+expected:
+  compiles: false

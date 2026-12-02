@@ -273,7 +273,6 @@ def scenario(run, results, docker, internet_ip, internet_ip6=None):
   base.wait("the demo pods", lambda: len(base.pods(run, "demo")) >= 7,
             timeout=300)
   clients = base.pods(run, "demo", "role=open")
-  r0 = base.reloads(run)
 
   seen = {c: peer(http(run, c, f"http://{internet_ip}:8080/clientip"))
           for c in clients}
@@ -302,10 +301,13 @@ def scenario(run, results, docker, internet_ip, internet_ip6=None):
     all(seen_ip == pod_ips[c] for (c, _o), seen_ip in across.items()),
     f"{across}")
 
+  p0 = base.in_force(run)
   run.k("apply", "-f", "-", stdin=json.dumps(
     egress_policies(internet_ip, internet_ip6)))
-  base.wait("the egress policies compiled on every node",
-            lambda: all(base.reloads(run)[n] >= r0[n] + 1 for n in r0),
+  # Their ipBlocks are the cluster's first: one compile per node for the
+  # cidrcaches, and the policies in force.
+  base.wait("the egress policies in force on every node",
+            lambda: all(base.in_force(run)[n] >= p0[n] + 1 for n in p0),
             timeout=120)
   r1 = base.reloads(run)
   closed = {c: http(run, c, f"http://{internet_ip}:8080/clientip")

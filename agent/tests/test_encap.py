@@ -68,7 +68,8 @@ def test_tunnel_routing_writes_the_zone_and_the_carried_read():
   # The receiver's check reads the sender as carried; the sender's
   # side still reads addresses, and the node itself is still by address.
   egress = p.text[p.text.index("@tc_egress(pods)"):]
-  assert "ident(pkt.src_ip, ipcache, tunnel) in s_" in egress
+  assert ("(pkt.endpoint, ident(pkt.src_ip, ipcache, tunnel)) in pol_in"
+          in egress)
   assert "allow if ident(pkt.src_ip, ipcache) == 1" in egress
   ingress = p.text[p.text.index("@tc_ingress(pods)"):
                    p.text.index("@tc_egress(pods)")]

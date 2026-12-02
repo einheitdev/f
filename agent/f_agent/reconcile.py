@@ -11,8 +11,13 @@ the datapath never reads an identity no selector holds yet), then the
 endpoint relabels, then one batch of everything removed in the reverse
 order.
 
-**A policy change** -- the set of selectors or the rules over them --
-changes the text, and only then is the policy compiled and loaded:
+**A NetworkPolicy change** is table writes too: what the policies
+admit is the contents of the policy tables (translate.py), written in
+the same batches, admissions before the isolation that needs them.
+
+**A text change** -- the node's configuration, the cluster's address
+families, its Services' features; never a NetworkPolicy -- is the only
+thing compiled and loaded:
 
   A. while the old bundle runs: every table both bundles have is
      brought up to date, except that the isolation sets only LOSE
@@ -27,6 +32,17 @@ changes the text, and only then is the policy compiled and loaded:
 What `fd` holds is learned, not assumed: at start the agent reads the
 running bundle's manifest and the tables' files (which are
 authoritative, docs/FWL_V04_SPEC.md "Persistence") and diffs from there.
+
+**When the plan cannot be put in force** -- fwl refuses the text, fd
+refuses the bundle, or fd refuses a table batch (a policy table past its
+size) -- the running program stays, because the node must keep
+forwarding, and `sync` says so: `in_force` False and the reason, which
+the agent turns into a log line, Kubernetes Events and
+`f_agent_policy_stale` (stale.py) when the running program lacks some
+table the plan writes; until then isolation only shrinks, as in
+phase A: a pod the plan newly isolates waits for the rules that admit
+its allowed traffic, rather than being cut off by a program that cannot
+express them.
 """
 
 import dataclasses
@@ -55,6 +71,9 @@ class Paths:
 
 class CompileError(Exception):
   """fwl refused the generated policy."""
+
+class TableWriteError(RuntimeError):
+  """fd refused a table batch; nothing in it was written."""
 
 def run_fwl(fwl, source, bundle_dir):
   """`fwl compile <source> --bundle <dir>`; CompileError on failure."""
@@ -98,7 +117,30 @@ def _norm(role, entry):
     number, rest = entry.strip().split("/", 1)
     addr, port = rest.rsplit(":", 1)
     return f"{int(number)}/{_norm_addr(addr)}:{int(port)}", None
+  if role == "policy":
+    return _norm_policy(entry), None
   return str(int(entry.strip(), 0)), None
+
+# Protocol numbers a policy entry spells by name, as fd prints them.
+_POLICY_PROTOS = {"6": "tcp", "17": "udp"}
+
+def _norm_policy(entry):
+  """`<local>/<peer>/<proto>[/<ports>]`, as fd prints it: a peer of
+  4294967295 is `*`, protocols 6 and 17 are tcp and udp, a block of one
+  port is the port and the block 0-65535 is no ports at all."""
+  parts = entry.strip().split("/")
+  local = str(int(parts[0], 0))
+  peer = parts[1] if parts[1] == "*" else str(int(parts[1], 0))
+  if peer == str(0xFFFFFFFF):
+    peer = "*"
+  proto = _POLICY_PROTOS.get(parts[2], parts[2])
+  out = f"{local}/{peer}/{proto}"
+  if len(parts) > 3:
+    lo, _, hi = parts[3].partition("-")
+    lo, hi = int(lo), int(hi or lo)
+    if (lo, hi) != (0, 0xFFFF):
+      out += f"/{lo}" if lo == hi else f"/{lo}-{hi}"
+  return out
 
 def _norm_addr(addr):
   """An address as a frontend or backend spells it: dotted IPv4, or an
@@ -159,7 +201,10 @@ _VALUED = ("ipcache", "cidrcache", "service", "nodes", "origin",
            "affinity")
 
 # The order tables are written in a batch of additions; removals go in
-# the reverse order. A Service's backends land before its frontend, so
+# the reverse order. What a NetworkPolicy admits (the policy tables)
+# lands before the isolation that needs it, and leaves after it: a pod
+# newly isolated already has its allowed peers. A Service's backends
+# land before its frontend, so
 # `fd` has derived its selection before a packet can find the frontend;
 # a frontend goes before its backends. A frontend's origins and its
 # affinity timeout go in after the backends and before the frontend
@@ -167,7 +212,8 @@ _VALUED = ("ipcache", "cidrcache", "service", "nodes", "origin",
 # and come out last: a new node's pods are never masqueraded on their
 # way to it. The node map goes in before them: a pod on a new node is
 # reachable through the tunnel before anything names it.
-_ROLE_ORDER = {"nodes": -2, "cluster": -1, "selector": 0, "iso": 1,
+_ROLE_ORDER = {"nodes": -2, "cluster": -1, "selector": 0, "policy": 0,
+               "iso": 1,
                "backend": 2, "origin": 3, "affinity": 3, "service": 4,
                "cidrcache": 5,
                "ipcache": 6}
@@ -196,6 +242,9 @@ class Reconciler:
     # refused too (the policy itself), neither is tried again until
     # the cluster changes either.
     self.failed = []
+    # Why the last text was not put in force: (result, detail), None
+    # after a load.
+    self.failure = None
     self.ready = False
     # NodePorts and masquerade: the node's uplink, attached to the
     # uplink endpoints zone so NodePorts are translated as they arrive
@@ -387,7 +436,7 @@ class Reconciler:
     reply = self.fd.table_batch(ops)
     if reply.get("error"):
       self.stats.inc("table_batches", result="failed")
-      raise RuntimeError(f"fd refused a table batch: {reply['error']}")
+      raise TableWriteError(f"fd refused a table batch: {reply['error']}")
     self.stats.inc("table_batches", result="ok")
     self.stats.inc("table_entries", sum(len(o["entries"]) for o in ops))
     for op in ops:
@@ -404,8 +453,11 @@ class Reconciler:
           key = _norm(role, f"{e}={fill}" if valued else e)[0]
           self.have[name].pop(key, None)
 
-  def write_tables(self, plan, between=None):
-    """Bring every loaded table to `plan`: adds, `between()`, dels."""
+  def write_tables(self, plan, between=None, grow_isolation=True):
+    """Bring every loaded table to `plan`: adds, `between()`, dels.
+
+    `grow_isolation` False: the isolation sets only lose members (the
+    running program cannot express the plan's admissions)."""
     # A table the plan sizes otherwise than the running policy is left
     # alone: its maps could not hold it, and only a load of the policy
     # that resizes it writes it (change_policy). That compile failed if
@@ -414,6 +466,11 @@ class Reconciler:
     targets = {n: self._want(plan, n) for n in plan.tables
                if self.loaded and n in self.loaded["tables"]
                and plan.sizes.get(n, running.get(n)) == running.get(n)}
+    if not grow_isolation:
+      for n in targets:
+        if plan.roles[n] == "iso":
+          have = self.have.get(n, {})
+          targets[n] = {k: v for k, v in targets[n].items() if k in have}
     first, adds, dels = self._ops(targets)
     self._batch(first, targets)
     self._batch(adds, targets)
@@ -484,8 +541,6 @@ class Reconciler:
     LOG.info("policy: compiling %s (%s): %d selectors, %d warnings",
              version, reason, len(plan.selector_names()),
              len(plan.warnings))
-    for w in plan.warnings:
-      LOG.warning("policy: %s", w)
     t0 = time.monotonic()
     try:
       self.compiler(self.fwl, source, bundle)
@@ -494,6 +549,7 @@ class Reconciler:
       LOG.error("policy: fwl refused %s; the running policy stays: %s",
                 version, exc)
       self._refused(plan)
+      self.failure = ("compile_failed", str(exc)[-500:])
       undo()
       return False
     reply = self.fd.load_bundle(version)
@@ -502,9 +558,11 @@ class Reconciler:
       LOG.error("policy: fd refused to load %s: %s", version,
                 reply["error"])
       self._refused(plan)
+      self.failure = ("load_failed", str(reply["error"])[-500:])
       undo()
       return False
     self.compiles += 1
+    self.failure = None
     self.stats.inc("compiles", result="ok")
     self.stats.set("last_compile_seconds", time.monotonic() - t0)
     self.loaded = {"version": version, "text_hash": plan.text_hash,
@@ -589,14 +647,28 @@ class Reconciler:
     return attaches, stale
 
   def sync(self, plan, records, link_exists):
-    """One pass: the policy if its text changed, tables, endpoints."""
-    stats = {"compiled": False, "entries": 0, "relabels": 0}
+    """One pass: the policy if its text changed, tables, endpoints.
+
+    `in_force` in the answer: whether what the plan's NetworkPolicies
+    admit is in force -- fd runs its text, or a running text with every
+    table it writes (a refused resize of the Services tables leaves the
+    policy whole) -- and if not, `stale_reason`: the compile or load
+    that was refused. A refused table batch raises TableWriteError.
+    """
+    stats = {"compiled": False, "entries": 0, "relabels": 0,
+             "in_force": False, "stale_reason": None}
     if self.loaded is None or plan.text_hash != self.loaded["text_hash"]:
       reason = ("first policy" if self.loaded is None
-                else "the selectors or rules changed")
+                else "the node's configuration or the cluster's Service "
+                "features changed")
       stats["compiled"] = self.change_policy(plan, reason)
       if self.loaded is None:
+        stats["stale_reason"] = (self.failure or ("compile_failed", ""))
         return stats
+    current = (plan.text_hash == self.loaded["text_hash"]
+               or set(plan.tables) <= self.loaded["tables"])
+    if not current:
+      stats["stale_reason"] = self.failure or ("compile_failed", "")
     self.roles.update(plan.roles)
     listed = self.fd.endpoint_list()
     attaches, stale = self.endpoint_moves(plan, records, listed, link_exists)
@@ -614,13 +686,15 @@ class Reconciler:
           LOG.info("endpoint %s: identity %s%s", a["ifname"], a["ident"],
                    " (attached)" if "addrs" in a else "")
 
-    stats["entries"] = self.write_tables(plan, between=relabel)
+    stats["entries"] = self.write_tables(plan, between=relabel,
+                                         grow_isolation=current)
     for host in stale:
       try:
         os.unlink(os.path.join(self.paths.record_dir, f"{host}.json"))
       except OSError:
         pass
     self.ready = True
+    stats["in_force"] = current
     return stats
 
 def read_records(record_dir):

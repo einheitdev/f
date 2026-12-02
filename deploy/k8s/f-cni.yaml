@@ -135,8 +135,11 @@ rules:
   - apiGroups: [""]
     resources: [nodes]
     verbs: [patch]
-  # A Warning Event on a Service the node's tables cannot hold
-  # (f_agent/events.py).
+  # Events where the node cannot do what an object asks: a
+  # Service its tables cannot hold (f_agent/events.py), and the Node and
+  # the NetworkPolicies when it cannot enforce them as written
+  # (f_agent/stale.py; docs/kubernetes.md, "When a policy cannot be
+  # enforced"). Events only: no other object is written.
   - apiGroups: [""]
     resources: [events]
     verbs: [create]

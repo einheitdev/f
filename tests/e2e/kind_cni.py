@@ -12,11 +12,12 @@ deploy/k8s/f-cni.yaml, and checks, printing a transcript:
      bypassed) and by DNS name;
   3. a NetworkPolicy -- the servers accept tcp/80 from role=frontend
      only -- takes effect: frontend still connects, `other` does not,
-     on the same node and across; and it is exactly one compile per
-     node (fd's `reload: ok` lines);
+     on the same node and across; and it is table writes, no compile on
+     any node (no `reload: ok` in fd's log; each agent's `policy: in
+     force:` line says when it is in force);
   4. scaling the server Deployment up and down is NO compile on any
      node, and the new replicas are policed from their first packet;
-  5. deleting the policy restores `other`, one compile per node;
+  5. deleting the policy restores `other`, again with no compile;
   6. with the policy back: restarting every agent compiles nothing (it
      adopts the running bundle and its tables) and changes nothing;
   7. restarting every fd under `on_stop: keep`: connections probed
@@ -165,6 +166,14 @@ def reloads(run):
     out[p["spec"]["nodeName"]] = log.count("reload: ok version=")
   return out
 
+def in_force(run):
+  """The agent's `policy: in force:` count per node: a changed set of
+  NetworkPolicies in force, which is table writes and no compile (what
+  a NetworkPolicy change was before policy tables: `reloads`)."""
+  return {n: sum(1 for line in agent_lines(run, "policy: in force:")
+                 if line.startswith(f"{n}: "))
+          for n in reloads(run)}
+
 def agent_lines(run, needle):
   """Agent log lines containing `needle`, every node."""
   lines = []
@@ -273,16 +282,17 @@ def scenario(run, results):
     f"DNS: {via_dns}")
 
   r0 = reloads(run)
+  p0 = in_force(run)
   run.k("apply", "-f", "-", stdin=json.dumps(POLICY))
-  wait("the policy compiled on every node",
-       lambda: all(reloads(run)[n] >= r0[n] + 1 for n in r0), timeout=120)
+  wait("the policy in force on every node",
+       lambda: all(in_force(run)[n] >= p0[n] + 1 for n in p0), timeout=120)
   time.sleep(1)
   after = matrix(run, clients, servers)
   show("server-from-frontend applied", after)
   want = {k: k[0].startswith("frontend") for k in after}
   r1 = reloads(run)
-  results["3. a NetworkPolicy takes effect, one compile per node"] = (
-    after == want and all(r1[n] == r0[n] + 1 for n in r0),
+  results["3. a NetworkPolicy takes effect, no compile on any node"] = (
+    after == want and r1 == r0,
     f"reloads {r0} -> {r1}; "
     f"frontend {sum(v for k, v in after.items() if k[0][0] == 'f')}/"
     f"{sum(1 for k in after if k[0][0] == 'f')} allowed, other "
@@ -312,15 +322,16 @@ def scenario(run, results):
     f"reloads {r1} -> {r2}, agent compiles {compiles_before} -> "
     f"{compiles_after}, {len(servers)} replicas checked")
 
+  p2 = in_force(run)
   run.k("delete", "networkpolicy", "-n", "demo", "server-from-frontend")
-  wait("the deletion compiled on every node",
-       lambda: all(reloads(run)[n] == r2[n] + 1 for n in r2), timeout=120)
+  wait("the deletion in force on every node",
+       lambda: all(in_force(run)[n] >= p2[n] + 1 for n in p2), timeout=120)
   time.sleep(1)
   restored = matrix(run, clients, servers)
   show("policy deleted", restored)
   r3 = reloads(run)
-  results["5. deleting the policy restores traffic, one compile per node"] = (
-    all(restored.values()) and all(r3[n] == r2[n] + 1 for n in r2),
+  results["5. deleting the policy restores traffic, no compile"] = (
+    all(restored.values()) and r3 == r2,
     f"reloads {r2} -> {r3}, {sum(restored.values())}/{len(restored)}")
 
 def restart(run, container):
@@ -353,10 +364,10 @@ def restarts(run, results, clients):
   servers = pods(run, "demo", "app=server")
   want = {(c, t): c.startswith("frontend") for c in clients
           for t in servers}
-  r0 = reloads(run)
+  p0 = in_force(run)
   run.k("apply", "-f", "-", stdin=json.dumps(POLICY))
-  wait("the policy compiled again",
-       lambda: all(reloads(run)[n] == r0[n] + 1 for n in r0), timeout=120)
+  wait("the policy in force again",
+       lambda: all(in_force(run)[n] >= p0[n] + 1 for n in p0), timeout=120)
   r1 = reloads(run)
   compiles = len(agent_lines(run, "policy: compiling"))
   restart(run, "agent")
@@ -442,10 +453,10 @@ def restarts(run, results, clients):
     f"{len(probes['allowed_failed'])} failed; {probes['denied']} "
     f"denied probes, {len(probes['denied_passed'])} passed; "
     f"{reattached} agent re-attaches; adopted: {adopted}")
-  r3 = reloads(run)
+  p3 = in_force(run)
   run.k("delete", "networkpolicy", "-n", "demo", "server-from-frontend")
-  wait("the deletion compiled",
-       lambda: all(reloads(run)[n] >= r3[n] + 1 for n in r3), timeout=120)
+  wait("the deletion in force",
+       lambda: all(in_force(run)[n] >= p3[n] + 1 for n in p3), timeout=120)
 
 DNS_ONLY = {
   "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
@@ -463,10 +474,10 @@ DNS_ONLY = {
 def services(run, results):
   """Check 8: egress policy toward pods behind ClusterIPs."""
   name = "server.demo.svc.cluster.local"
-  r0 = reloads(run)
+  p0 = in_force(run)
   run.k("apply", "-f", "-", stdin=json.dumps(DNS_ONLY))
-  wait("the egress policy compiled",
-       lambda: all(reloads(run)[n] >= r0[n] + 1 for n in r0), timeout=120)
+  wait("the egress policy in force",
+       lambda: all(in_force(run)[n] >= p0[n] + 1 for n in p0), timeout=120)
   time.sleep(1)
   other_dns_only = [connect(run, c, name) for c in ("other-0", "other-1")]
   frontend = [connect(run, c, name) for c in ("frontend-0", "frontend-1")]
@@ -474,10 +485,10 @@ def services(run, results):
   wider["spec"]["egress"].append({
     "to": [{"podSelector": {"matchLabels": {"app": "server"}}}],
     "ports": [{"protocol": "TCP", "port": 80}]})
-  r1 = reloads(run)
+  p1 = in_force(run)
   run.k("apply", "-f", "-", stdin=json.dumps(wider))
-  wait("the wider egress policy compiled",
-       lambda: all(reloads(run)[n] >= r1[n] + 1 for n in r1), timeout=120)
+  wait("the wider egress policy in force",
+       lambda: all(in_force(run)[n] >= p1[n] + 1 for n in p1), timeout=120)
   time.sleep(1)
   other_wider = [connect(run, c, name) for c in ("other-0", "other-1")]
   run.k("delete", "networkpolicy", "-n", "demo", "other-egress")

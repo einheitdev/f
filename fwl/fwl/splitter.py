@@ -260,6 +260,8 @@ def _walk_cond(node):
   elif isinstance(node, (ast.AndOp, ast.OrOp)):
     for c in node.operands:
       yield from _walk_cond(c)
+  elif isinstance(node, ast.PairIn):
+    yield from node.reads
 
 
 def _rule_table_refs(rule: ast.Rule) -> int:
@@ -275,6 +277,10 @@ def _rule_table_refs(rule: ast.Rule) -> int:
   """
   n = 0
   for node in _walk_cond(rule.condition):
+    if isinstance(node, ast.PairIn):
+      # The any-peer entry, then the peer's own: two trie lookups.
+      n += 2
+      continue
     if not isinstance(node, ast.Comparison):
       continue
     n += isinstance(node.operand, ast.TableRef)

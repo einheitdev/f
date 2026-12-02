@@ -1,0 +1,30 @@
+name: "a pair against a selector table is refused"
+# A pair is judged by a policy table; a selector holds single
+# identities.
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/ipcache.txt"
+    writable = true
+  }
+
+  table sel {
+    kind = ident
+    max = 1024
+    source = "/var/lib/f/tables/sel.txt"
+    writable = true
+  }
+
+  endpoints pods
+
+  @tc_egress(pods)
+  allow if (pkt.endpoint, ident(pkt.src_ip, ipcache)) in sel
+  default drop
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+
+expected:
+  compiles: false

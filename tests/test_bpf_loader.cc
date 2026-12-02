@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "f/bpf_loader.h"
+#include "f/tables.h"
 
 namespace f {
 namespace {
@@ -343,6 +344,46 @@ TEST_F(TableSpecTest, AnAffinityTableWithoutItsValueIsRefused) {
   auto specs = ParseTableSpecs(scratch_.string());
   ASSERT_FALSE(specs.has_value());
   EXPECT_NE(specs.error().message.find("value (seconds)"),
+            std::string::npos)
+      << specs.error().message;
+}
+
+TEST_F(TableSpecTest, ParsesAPolicyTableAsASet) {
+  // NetworkPolicy admission: an LPM trie keyed by two identities, a
+  // protocol and a port block, one kind for both families.
+  WriteManifest(R"({
+  "tables": {
+    "netpol": {"id": 6, "map": "fwl_tbl_6", "kind": "policy",
+               "max": 65536, "source": "/p", "writable": true,
+               "referenced": true}
+  }
+})");
+  auto specs = ParseTableSpecs(scratch_.string());
+  ASSERT_TRUE(specs.has_value()) << specs.error().message;
+  ASSERT_EQ(specs->size(), 1u);
+  const TableSpec& s = specs->front();
+  EXPECT_EQ(s.shape, f::TableKeyShape::kPolicy);
+  EXPECT_FALSE(s.valued);
+  EXPECT_FALSE(s.addr_value);
+  EXPECT_FALSE(s.v6);
+  EXPECT_FALSE(s.learned);
+  EXPECT_EQ(TableKeySize(s), 16u);
+  EXPECT_EQ(TableKindName(s), "policy");
+}
+
+TEST_F(TableSpecTest, APolicyTableWithAValueIsRefused) {
+  // The program reads presence; a value written here is a layout it
+  // never reads.
+  WriteManifest(R"({
+  "tables": {
+    "netpol": {"id": 6, "map": "fwl_tbl_6", "kind": "policy",
+               "value": "ident", "max": 64, "source": "/p",
+               "referenced": true}
+  }
+})");
+  auto specs = ParseTableSpecs(scratch_.string());
+  ASSERT_FALSE(specs.has_value());
+  EXPECT_NE(specs.error().message.find("a policy table is a set"),
             std::string::npos)
       << specs.error().message;
 }
