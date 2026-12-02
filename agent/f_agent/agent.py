@@ -44,6 +44,7 @@ from f_agent import kube
 from f_agent import metrics
 from f_agent import model
 from f_agent import node
+from f_agent import podcidr
 from f_agent import proxyhealth
 from f_agent import reconcile
 from f_agent import services as svcs
@@ -113,7 +114,7 @@ class Agent:
 
   def __init__(self, args, fd, store, reconciler, allocator,
                numbers=None, ipv6_forwarding=node.ensure_ipv6_forwarding,
-               health=None, taints=None):
+               health=None, taints=None, pod_cidrs=None):
     self.args = args
     self.fd = fd
     self.store = store
@@ -149,6 +150,9 @@ class Agent:
     # kube-proxy's /healthz, answered in its place (proxyhealth.py);
     # None while off.
     self.proxy_health = None
+    # Gives the node a podCIDR from `pod-cidr-pool` when it has none
+    # (podcidr.py; EKS); None: the controller manager allocates them.
+    self.pod_cidrs = pod_cidrs
 
   def once(self, cluster):
     """One reconciliation pass over `cluster`."""
@@ -161,6 +165,10 @@ class Agent:
               if r.get("namespace") and r.get("address6")}
     t0 = time.monotonic()
     me = cluster.nodes.get(self.args.node_name)
+    # The patched podCIDR comes back through the informer, and the pass
+    # after it writes the CNI configuration.
+    if self.pod_cidrs is not None and me is not None and not me.pod_cidr:
+      self.pod_cidrs.update(me.pod_cidr)
     if self.proxy_health is not None and me is not None:
       self.proxy_health.node_taints(me.taints)
     if self._tunnel and me is not None:
@@ -584,6 +592,15 @@ def build_parser():
                  help="answer kube-proxy's /healthz on this port (10256) "
                  "in a cluster without kube-proxy, for a cloud load "
                  "balancer that asks it (GKE; docs/gke.md); 0: off")
+  p.add_argument("--pod-cidr-pool", default=env("F_POD_CIDR_POOL", ""),
+                 help="give a node without a podCIDR one from this IPv4 "
+                 "range (a cluster whose controller manager allocates "
+                 "none, as EKS's; docs/eks.md)")
+  p.add_argument("--pod-cidr-size", type=int,
+                 default=int(env("F_POD_CIDR_SIZE", "") or
+                             podcidr.DEFAULT_SIZE),
+                 help="the prefix length of each node's block of "
+                 "--pod-cidr-pool")
   p.add_argument("--tick", type=float, default=0.2)
   p.add_argument("--debounce", type=float, default=0.05)
   p.add_argument("--resync", type=float, default=5.0,
@@ -714,6 +731,12 @@ def main(argv=None):
     ipv6_api=":" in os.environ.get("KUBERNETES_SERVICE_HOST", ""),
     cluster_cidrs=tuple(c.strip() for c in args.cluster_cidrs.split(",")
                         if c.strip()))
+  if args.pod_cidr_pool:
+    try:
+      podcidr.parse_pool(args.pod_cidr_pool, args.pod_cidr_size)
+    except ValueError as exc:
+      LOG.error("pod-cidr-pool: %s", exc)
+      return 2
   if config.tunnel and args.identities != "cluster":
     LOG.error("--routing tunnel carries identities between nodes, which "
               "needs --identities cluster")
@@ -773,7 +796,15 @@ def main(argv=None):
   agent = Agent(args, fd, store, rec, allocator, numbers,
                 taints=(taint.Remover(client, args.node_name,
                                       args.ready_taint)
-                        if args.ready_taint else None))
+                        if args.ready_taint else None),
+                pod_cidrs=(podcidr.Allocator(client, namespace,
+                                             args.node_name,
+                                             args.pod_cidr_pool,
+                                             args.pod_cidr_size)
+                           if args.pod_cidr_pool else None))
+  if args.pod_cidr_pool:
+    LOG.info("podcidr: nodes without a podCIDR get a /%d of %s",
+             args.pod_cidr_size, args.pod_cidr_pool)
   rec.stats.info = {"node": config.node_name, "routing": config.routing,
                     "identities": args.identities}
   if config.drop_events:

@@ -11,7 +11,9 @@
 # For a cluster created with no CNI (kind: `disableDefaultCNI: true`;
 # kubeadm: no CNI applied) whose controller manager allocates node pod
 # CIDRs (`--allocate-node-cidrs`, the kind and kubeadm default with a
-# pod subnet). f-cni takes each node's addresses from Node.spec.podCIDR.
+# pod subnet). f-cni takes each node's addresses from Node.spec.podCIDR;
+# where nothing allocates them (Amazon EKS, docs/eks.md), `pod-cidr-pool`
+# has the agents do it, and `routing: tunnel` carries the pod traffic.
 # On Google Kubernetes Engine (Standard), docs/gke.md: the cni-bin
 # volume at /home/kubernetes/bin, `routes: "0"`, and a node-pool taint
 # the agent removes (f.einheit.dev/agent-not-ready).
@@ -134,8 +136,10 @@ rules:
     resources: [nodes]
     verbs: [patch]
 ---
-# The cluster's identity numbering (f_agent/identity.py): one ConfigMap,
-# written by compare-and-swap. `create` cannot be narrowed to a name.
+# The cluster's identity numbering (f_agent/identity.py) and, with
+# pod-cidr-pool, the nodes' claims on it (f_agent/podcidr.py): one
+# ConfigMap each, written by compare-and-swap. `create` cannot be
+# narrowed to a name.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -147,7 +151,7 @@ rules:
     verbs: [create]
   - apiGroups: [""]
     resources: [configmaps]
-    resourceNames: [f-identities]
+    resourceNames: [f-identities, f-pod-cidrs]
     verbs: [get, update]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -207,6 +211,11 @@ data:
   #   mtu: "1450"
   # IPv6 for pods on a dual-stack cluster (on unless "0"):
   #   ipv6: "0"
+  # Give a node without a podCIDR one from this IPv4 range, a /24 or
+  # the size given (a controller manager that allocates none, as EKS's;
+  # docs/eks.md; off unless set):
+  #   pod-cidr-pool: "10.244.0.0/16"
+  #   pod-cidr-size: "24"
   # Without kube-proxy, answer its /healthz on this port, which a cloud
   # load balancer asks (GKE: 10256; off unless set):
   #   proxy-healthz: "10256"
@@ -481,6 +490,18 @@ spec:
                 configMapKeyRef:
                   name: f-cni-config
                   key: proxy-healthz
+                  optional: true
+            - name: F_POD_CIDR_POOL
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: pod-cidr-pool
+                  optional: true
+            - name: F_POD_CIDR_SIZE
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: pod-cidr-size
                   optional: true
             - name: F_MTU
               valueFrom:
