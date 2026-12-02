@@ -125,12 +125,14 @@ ROUTING_MODES = ("native", "tunnel")
 IPCACHE_MAX = 65536
 CIDRCACHE_MAX = 16384
 SELECTOR_MAX = 8192
-# Service frontends (a ClusterIP and port each) and their backends.
-SERVICES_MAX = 4096
-SVC_BACKENDS_MAX = 65536
+# Service frontends (a ClusterIP and port each) and their backends: the
+# least they are sized to. The agent grows them with the cluster
+# (services.table_sizes), up to `services-max` frontends of a family.
+SERVICES_MAX = svcs.FRONTEND_FLOOR
+SVC_BACKENDS_MAX = svcs.BACKEND_FLOOR
 # LoadBalancer addresses and externalIPs classified by source: each
 # one's source ranges and, with `Local`, every node's pod CIDR.
-SVC_ORIGINS_MAX = 65536
+SVC_ORIGINS_MAX = svcs.BACKEND_FLOOR
 # The cluster's own ranges, never masqueraded: every node's podCIDR and
 # address, and what the operator adds.
 CLUSTER_MAX = 4096
@@ -185,6 +187,10 @@ class Config:
   # the policy is then the two-family one, so that `services6` exists
   # for the kubernetes frontend the agent reaches the API through.
   ipv6_api: bool = False
+  # The most Service frontends of one family (`services-max`): the
+  # frontend tables grow with the cluster up to this, and a Service
+  # beyond it is left out, loudly (services.Planner).
+  services_max: int = svcs.FRONTEND_CEILING
 
   @property
   def tunnel(self):
@@ -345,6 +351,12 @@ class Plan:
   warnings: list
   # identity -> IdentityKey JSON, for `show` and the oracle
   identities: dict
+  # Services table -> its size (`max`) in the text.
+  sizes: dict = dataclasses.field(default_factory=dict)
+  # Services left out of the tables for want of room (keys, ns/name),
+  # and how many entries each Services table wanted.
+  dropped: tuple = ()
+  wanted: dict = dataclasses.field(default_factory=dict)
 
   @property
   def text_hash(self):
@@ -568,7 +580,7 @@ def _table(name, kind, max_entries, table_dir, valued=False, extra=""):
 
 def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
            npolicies, dual=False, use_cidrcache6=False, origins=False,
-           affinity=False):
+           affinity=False, sizes=None):
   """The policy text. Deterministic: the same inputs, the same bytes.
 
   `dual`: the pods have IPv6 too, so the address caches have their
@@ -579,8 +591,15 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
   without it the text is what it was before they existed. `affinity`:
   some Service has ClientIP affinity (services.uses_affinity), so the
   frontend tables name the affinity table that holds its timeouts;
-  without it the text is what it was before that existed.
+  without it the text is what it was before that existed. `sizes` is
+  {table: max} for the Services tables (services.table_sizes); a table
+  it does not name has its floor.
   """
+  sizes = sizes or {}
+
+  def size(name):
+    return sizes.get(name) or svcs.floor_of(name)
+
   aff_attr = "  affinity = svc_affinity\n" if affinity else ""
   families = (4, 6) if dual else (4,)
   out = [
@@ -603,27 +622,28 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
   if use_cidrcache6:
     out.append(_table("cidrcache6", "cidr6", CIDRCACHE_MAX,
                       config.table_dir, valued=True))
-  out.append(_table("services", "service", SERVICES_MAX, config.table_dir,
+  out.append(_table("services", "service", size("services"),
+                    config.table_dir,
                     extra="  backends = svc_backends\n" + (
                       "  origins = svc_origins\n" if origins else "")
                     + aff_attr))
-  out.append(_table("svc_backends", "backend", SVC_BACKENDS_MAX,
+  out.append(_table("svc_backends", "backend", size("svc_backends"),
                     config.table_dir))
   if origins:
-    out.append(_table("svc_origins", "origin", SVC_ORIGINS_MAX,
+    out.append(_table("svc_origins", "origin", size("svc_origins"),
                       config.table_dir))
   if affinity:
-    out.append(_table("svc_affinity", "affinity", SERVICES_MAX,
+    out.append(_table("svc_affinity", "affinity", size("svc_affinity"),
                       config.table_dir))
   if dual:
-    out.append(_table("services6", "service6", SERVICES_MAX,
+    out.append(_table("services6", "service6", size("services6"),
                       config.table_dir, extra="  backends = svc_backends6\n"
                       + ("  origins = svc_origins6\n" if origins else "")
                       + aff_attr))
-    out.append(_table("svc_backends6", "backend6", SVC_BACKENDS_MAX,
+    out.append(_table("svc_backends6", "backend6", size("svc_backends6"),
                       config.table_dir))
     if origins:
-      out.append(_table("svc_origins6", "origin6", SVC_ORIGINS_MAX,
+      out.append(_table("svc_origins6", "origin6", size("svc_origins6"),
                         config.table_dir))
   # IPv6 Services beside IPv4's, on a dual-stack cluster.
   svc_attrs = "services = services services6 = services6" if dual else (
@@ -863,12 +883,17 @@ def _pod_ips6(by_ip, extra6):
   return out
 
 def translate(cluster, allocator, config, extra_pod_ips=None,
-              numbers=None, extra_pod_ips6=None):
+              numbers=None, extra_pod_ips6=None, planner=None, sizes=None,
+              resize=True):
   """Translate a cluster snapshot into a Plan, allocating identities.
 
   `numbers` numbers the Service frontends (services.Numbers); a fresh,
   unsaved one when None. `extra_pod_ips6` are the IPv6 addresses of
   f-cni's records (pod key -> address), on a dual-stack node.
+  `planner` (services.Planner) keeps the Services tables from the last
+  pass and plans only the Services that changed; a fresh one when None.
+  `sizes` is {table: max} of the running policy, which the Services
+  tables are sized from -- or, with `resize` False, kept at.
   """
   warnings = []
   dual = dual_stack(cluster, config)
@@ -974,10 +999,12 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
     if dual:
       tables["nodes6"] = node_map6(cluster)
       roles["nodes6"] = "nodes"
-  svc_tables, svc_warnings = svcs.plan_tables(
+  planner = planner if planner is not None else svcs.Planner()
+  svc_tables, svc_warnings = planner.plan(
     cluster, numbers if numbers is not None else svcs.Numbers(),
     config.node_name, config.nodeports, ipv6=dual,
-    remote_nodeports=config.tunnel)
+    remote_nodeports=config.tunnel, sizes=sizes,
+    ceiling=config.services_max, resize=resize)
   warnings += svc_warnings
   for name, entries in svc_tables.items():
     tables[name] = entries
@@ -1014,8 +1041,11 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
                 use_cidrcache, len(cluster.policies), dual=dual,
                 use_cidrcache6=use_cidrcache6,
                 origins="svc_origins" in svc_tables,
-                affinity="svc_affinity" in svc_tables)
+                affinity="svc_affinity" in svc_tables,
+                sizes=planner.sizes)
   return Plan(text=text, tables=tables, roles=roles,
               selectors={n: s.describe() for n, s in selectors.items()},
               pod_idents=pod_idents, warnings=warnings,
-              identities={i: k.to_json() for k, i in universe.items()})
+              identities={i: k.to_json() for k, i in universe.items()},
+              sizes=dict(planner.sizes), dropped=planner.dropped,
+              wanted=dict(planner.wanted))

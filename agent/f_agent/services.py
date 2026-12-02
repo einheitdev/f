@@ -93,8 +93,9 @@ The node's own sockets reach these frontends as a ClusterIP: every
 backend (`Local`'s in-cluster reading), source ranges not applied.
 """
 
+import collections
+import dataclasses
 import ipaddress
-
 import json
 import os
 import tempfile
@@ -108,6 +109,9 @@ class Numbers:
     self.path = path
     self._n = {}
     self._next = 1
+    # Whether the file is behind the allocation: a pass that allocates
+    # or forgets nothing writes nothing.
+    self._dirty = True
     if path and os.path.exists(path):
       try:
         with open(path, encoding="utf-8") as fh:
@@ -115,6 +119,7 @@ class Numbers:
         self._n = {k: int(v) for k, v in doc.get("numbers", {}).items()}
         self._next = max([int(doc.get("next", 1))]
                          + [v + 1 for v in self._n.values()])
+        self._dirty = False
       except (OSError, ValueError, TypeError, AttributeError):
         self._n = {}
 
@@ -125,15 +130,19 @@ class Numbers:
         raise ValueError("service numbers exhausted")
       self._n[frontend] = self._next
       self._next += 1
+      self._dirty = True
     return self._n[frontend]
 
   def retain(self, live):
     """Forget every frontend not in `live`."""
-    self._n = {k: v for k, v in self._n.items() if k in live}
+    kept = {k: v for k, v in self._n.items() if k in live}
+    if len(kept) != len(self._n):
+      self._n = kept
+      self._dirty = True
 
   def save(self):
-    """Write the allocation (tmp + rename)."""
-    if not self.path:
+    """Write the allocation (tmp + rename), if it changed since."""
+    if not self.path or not self._dirty:
       return
     d = os.path.dirname(self.path) or "."
     os.makedirs(d, exist_ok=True)
@@ -142,20 +151,29 @@ class Numbers:
       json.dump({"next": self._next, "numbers": self._n}, fh,
                 sort_keys=True)
     os.replace(tmp, self.path)
+    self._dirty = False
+
+def slice_index(cluster):
+  """{(namespace, service): [EndpointSlice]}: every slice f proxies,
+  by the Service it belongs to -- one pass over the slices, so that
+  reading one Service's is a lookup rather than a scan of them all."""
+  out = {}
+  for sl in cluster.slices.values():
+    if sl.proxied:
+      out.setdefault((sl.namespace, sl.service), []).append(sl)
+  return out
 
 def _slices_of(cluster, svc, family=4):
   return [s for s in cluster.slices.values()
           if s.namespace == svc.namespace and s.service == svc.name
           and s.proxied and getattr(s, "family", 4) == family]
 
-def backends_of(cluster, svc, port, node=None, family=4):
-  """The (address, port) a service port is translated to.
-
-  `node` limits them to endpoints on that node (NodePort). `family` is
-  the address family of the slices read: 6 for an IPv6 ClusterIP's.
-  """
+def _backends(slices, port, node=None, family=4):
+  """backends_of, over the Service's own `slices`."""
   ready, standby = set(), set()
-  for sl in _slices_of(cluster, svc, family):
+  for sl in slices:
+    if getattr(sl, "family", 4) != family:
+      continue
     number = next((p for n, p, proto in sl.ports
                    if n == port.name and proto == port.protocol), None)
     if number is None:
@@ -168,6 +186,14 @@ def backends_of(cluster, svc, port, node=None, family=4):
       elif ep.serving and ep.terminating:
         standby.add((ep.address, number))
   return sorted(ready or standby)
+
+def backends_of(cluster, svc, port, node=None, family=4):
+  """The (address, port) a service port is translated to.
+
+  `node` limits them to endpoints on that node (NodePort). `family` is
+  the address family of the slices read: 6 for an IPv6 ClusterIP's.
+  """
+  return _backends(_slices_of(cluster, svc, family), port, node, family)
 
 def _inside(cluster, node_name, family):
   """The cluster's own sources, as networks of `family`: every node's
@@ -253,21 +279,417 @@ def uses_affinity(cluster):
              and any(p.protocol in ("TCP", "UDP") for p in svc.ports)
              for svc in cluster.services.values())
 
-def _peer_nodeports(cluster, node_name, svc, port, family):
+def _peer_nodeports(peers, svc, port, family):
   """[(frontend, local node)]: every other node's NodePort of `port`,
   each reaching what that node's own uplink would give a pod -- every
-  backend with `Cluster`, that node's backends with `Local`."""
+  backend with `Cluster`, that node's backends with `Local`. `peers`
+  is _Context.peers: (name, IPv4s, IPv6s) of every other node, by
+  name."""
   out = []
-  for peer in sorted(cluster.nodes.values(), key=lambda n: n.name):
-    if peer.name == node_name:
-      continue
-    local = peer.name if svc.local_only else None
+  for name, ips, ips6 in peers:
+    local = name if svc.local_only else None
     if family == 4:
-      out += [(f"{ip}:{port.node_port}", local) for ip in peer.internal_ips]
+      out += [(f"{ip}:{port.node_port}", local) for ip in ips]
     else:
-      out += [(f"[{ip}]:{port.node_port}", local)
-              for ip in peer.internal_ips6]
+      out += [(f"[{ip}]:{port.node_port}", local) for ip in ips6]
   return out
+
+# -- Table sizes ---------------------------------------------------------------
+#
+# Each Services table's map is sized when the policy is compiled
+# (`max`), and `fd` refuses a write that would not fit, whole. So the
+# agent sizes them from what the cluster needs: the smallest power of
+# two from the floor up that leaves an eighth free, kept until the
+# table is over seven eighths full or under a quarter full -- a compile
+# on every node each time a table grows or shrinks, never otherwise. The
+# floors are what the tables always were, so a cluster below them has
+# the policy text it had. A frontend costs the most: its selection
+# table (`fwl_svclb_<id>`, `slots` backends of 8 bytes, 20 for IPv6) is
+# preallocated with the frontend map, about 8 KB per IPv4 frontend and
+# 20 KB per IPv6 one (docs/kubernetes.md § Services, "How many").
+
+FRONTEND_FLOOR = 4096
+# `services-max` in f-cni-config: the most frontends of one family.
+FRONTEND_CEILING = 65536
+BACKEND_FLOOR = 65536
+BACKEND_CEILING = 1 << 20
+
+# Table name -> (floor, whether the ceiling is the frontends').
+_SIZED = {
+  "services": (FRONTEND_FLOOR, True),
+  "services6": (FRONTEND_FLOOR, True),
+  "svc_affinity": (FRONTEND_FLOOR, True),
+  "svc_backends": (BACKEND_FLOOR, False),
+  "svc_backends6": (BACKEND_FLOOR, False),
+  "svc_origins": (BACKEND_FLOOR, False),
+  "svc_origins6": (BACKEND_FLOOR, False),
+}
+
+def floor_of(name):
+  """The size table `name` has with nothing to size it from."""
+  return _SIZED[name][0]
+
+def size_table(count, current, floor, ceiling):
+  """The size of a table that is to hold `count` entries.
+
+  `current` is its size now (None when unknown). Kept while `count` is
+  at most seven eighths of it and at least a quarter (or it is the
+  floor); otherwise the smallest of floor, 2 floor, 4 floor ... with an
+  eighth free. Never above `ceiling`, which the caller enforces by
+  leaving out what does not fit.
+  """
+  floor = min(floor, ceiling)
+  if (current is not None and floor <= current <= ceiling
+      and count * 8 <= current * 7
+      and (count * 4 >= current or current == floor)):
+    return current
+  size = floor
+  while size < ceiling and size * 7 < count * 8:
+    size *= 2
+  return min(size, ceiling)
+
+def table_sizes(counts, current=None, ceiling=FRONTEND_CEILING):
+  """{table: size} for the Services tables in `counts` ({table: number
+  of entries}). `current` is {table: size} of the running policy;
+  `ceiling` the most frontends of one family (`services-max`)."""
+  current = current or {}
+  out = {}
+  for name, count in counts.items():
+    floor, frontends = _SIZED[name]
+    top = ceiling if frontends else max(BACKEND_CEILING, ceiling)
+    out[name] = size_table(count, current.get(name), floor, top)
+  return out
+
+# -- Planning ------------------------------------------------------------------
+
+@dataclasses.dataclass(frozen=True)
+class _Context:
+  """Everything a Service's entries depend on beyond the Service and its
+  slices. When it changes, every Service is planned again."""
+  node_name: str
+  nodeports: bool
+  ipv6: bool
+  remote_nodeports: bool
+  # Some frontend is classified by source: the origin tables exist.
+  origins: bool
+  # This node's (IPv4s, IPv6s), or None when the API has not named it.
+  me: tuple
+  # The cluster's own sources, by family (_inside).
+  ours: tuple
+  # This node's addresses as networks, by family.
+  own: tuple
+  # (name, IPv4s, IPv6s) of every other node, by name.
+  peers: tuple
+
+  @classmethod
+  def of(cls, cluster, node_name, nodeports, ipv6, remote_nodeports):
+    """The context of planning `cluster` on node `node_name`."""
+    me = cluster.nodes.get(node_name)
+    own = tuple(frozenset(ipaddress.ip_network(ip) for ip in (
+      (me.internal_ips if f == 4 else me.internal_ips6)
+      if me is not None else ())) for f in (4, 6))
+    peers = tuple((n.name, tuple(n.internal_ips), tuple(n.internal_ips6))
+                  for n in sorted(cluster.nodes.values(),
+                                  key=lambda n: n.name)
+                  if n.name != node_name)
+    return cls(node_name=node_name, nodeports=bool(nodeports),
+               ipv6=bool(ipv6), remote_nodeports=bool(remote_nodeports),
+               origins=uses_origins(cluster, nodeports),
+               me=(None if me is None else
+                   (tuple(me.internal_ips), tuple(me.internal_ips6))),
+               ours=(frozenset(_inside(cluster, node_name, 4)),
+                     frozenset(_inside(cluster, node_name, 6))),
+               own=own, peers=peers)
+
+@dataclasses.dataclass
+class _Part:
+  """One Service's share of the tables, and what it was planned from."""
+  svc: object
+  slices: tuple
+  # {table: frozenset(entries)}
+  tables: dict
+  # The frontend keys it numbers (Numbers.retain).
+  live: frozenset
+  warnings: tuple
+  # Its oldest number: the order Services are kept in when a table is
+  # full.
+  age: int
+  # {frontend table: numbers it has beyond its frontends there} -- a
+  # `Local` external address's second number, whose selection table
+  # fd keeps in the frontend table's selection map all the same.
+  extra: dict = dataclasses.field(default_factory=dict)
+
+def _plan_service(svc, slices, ctx, numbers):
+  """The entries of one Service, given its proxied `slices` (both
+  families) and the context: a _Part."""
+  tables = collections.defaultdict(set)
+  warnings = []
+  live = set()
+  used = []
+  extra = collections.Counter()
+  if not svc.proxied:
+    return _Part(svc, slices, {}, frozenset(), (), 0)
+
+  def number(key):
+    n = numbers.get(key)
+    if key not in live and key.startswith("local:"):
+      extra["services6" if key.startswith("local:[") else "services"] += 1
+    live.add(key)
+    used.append(n)
+    return n
+
+  node_name = ctx.node_name
+  me = ctx.me
+  for port in svc.ports:
+    if port.protocol not in ("TCP", "UDP"):
+      warnings.append(f"service {svc.key} port {port.port}/"
+                      f"{port.protocol}: only TCP and UDP are "
+                      f"translated")
+      continue
+    proto = port.protocol.lower()
+    # internalTrafficPolicy `Local`: a ClusterIP reaches this node's
+    # endpoints only, and with none here it refuses, as kube-proxy
+    # does. The tables are per node, so the client is always here.
+    inside = node_name if svc.internal_local and node_name else None
+    node_port = (ctx.nodeports and port.node_port and me is not None
+                 and svc.type in ("NodePort", "LoadBalancer"))
+    # (family, frontend table, backend table, [(key, local node)]).
+    fams = []
+    addrs = [(f"{ip}:{port.port}", inside) for ip in svc.cluster_ips]
+    # LoadBalancer addresses and externalIPs, and `Local` NodePorts:
+    # (key, ranges, the sources short-circuited to every backend).
+    ext = {4: [], 6: []}
+    if node_port:
+      if svc.local_only:
+        # `Local`: this node's backends, but for the node itself, which
+        # reaches a ClusterIP's (kube-proxy's `--src-type LOCAL`). A pod
+        # is refused on a node without one, as under kube-proxy.
+        ext[4] += [(f"{ip}:{port.node_port}", (), ctx.own[0])
+                   for ip in me[0]]
+        if ctx.ipv6:
+          ext[6] += [(f"[{ip}]:{port.node_port}", (), ctx.own[1])
+                     for ip in me[1]]
+      else:
+        # `Cluster`: every backend, from anywhere.
+        addrs += [(f"{ip}:{port.node_port}", None) for ip in me[0]]
+    if node_port and ctx.remote_nodeports:
+      addrs += _peer_nodeports(ctx.peers, svc, port, 4)
+    if ctx.nodeports and me is not None:
+      for family in (4, 6):
+        for ip, ranges in external_frontends(svc, family):
+          ext[family].append((f"{ip}:{port.port}" if family == 4
+                              else f"[{ip}]:{port.port}", ranges,
+                              ctx.ours[0 if family == 4 else 1]))
+    fams.append((4, "services", "svc_backends", addrs))
+    if ctx.ipv6:
+      addrs6 = [(f"[{ip}]:{port.port}", inside)
+                for ip in getattr(svc, "cluster_ips6", ())]
+      if node_port and not svc.local_only:
+        # As for IPv4: `Cluster` all; `Local` is classified by source
+        # (above).
+        addrs6 += [(f"[{ip}]:{port.node_port}", None) for ip in me[1]]
+      if node_port and ctx.remote_nodeports:
+        addrs6 += _peer_nodeports(ctx.peers, svc, port, 6)
+      fams.append((6, "services6", "svc_backends6", addrs6))
+    affinity = "+affinity" if svc.affinity else ""
+
+    def timeout(n, svc=svc):
+      # The frontend's own number carries its timeout; the number an
+      # origin sends a flow to reads the frontend's.
+      if svc.affinity:
+        tables["svc_affinity"].add(f"{n}={svc.affinity_timeout}")
+
+    for family, ftable, btable, addrs in fams:
+
+      def add_backends(n, local, family=family, btable=btable,
+                       port=port):
+        for addr, target in _backends(slices, port, local, family):
+          spelled = f"[{addr}]" if family == 6 else addr
+          tables[btable].add(f"{n}/{spelled}:{target}")
+
+      for front, local in addrs:
+        key = f"{front}/{proto}"
+        n = number(key)
+        tables[ftable].add(f"{key}={n}{affinity}")
+        timeout(n)
+        add_backends(n, local)
+      for front, ranges, inside_srcs in ext[family]:
+        key = f"{front}/{proto}"
+        n = number(key)
+        if not (svc.local_only or ranges):
+          # Cluster, from anywhere: a ClusterIP's twin.
+          tables[ftable].add(f"{key}={n}{affinity}")
+          timeout(n)
+          add_backends(n, None)
+          continue
+        if not ctx.origins:
+          continue
+        # In the cluster, what a ClusterIP reaches; from outside, with
+        # `Local`, this node's backends under a number of their own.
+        # With `Local`, the cluster's own sources take kube-proxy's
+        # cluster policy (`internalTrafficPolicy`); with `Cluster`
+        # everybody reaches every backend.
+        add_backends(n, node_name if svc.local_only and svc.internal_local
+                     else None)
+        local = None
+        if svc.local_only:
+          local = number(f"local:{key}")
+          add_backends(local, node_name)
+        otable = "svc_origins" if family == 4 else "svc_origins6"
+        for net, target in origin_entries(n, local, list(ranges),
+                                          inside_srcs,
+                                          family).items():
+          tables[otable].add(f"{n}/{net}={target}")
+        tables[ftable].add(f"{key}={n}{affinity}+origins")
+        timeout(n)
+  return _Part(svc, slices, {k: frozenset(v) for k, v in tables.items()},
+               frozenset(live), tuple(warnings), min(used, default=0),
+               dict(extra))
+
+class Planner:
+  """The Services tables, kept from one pass to the next.
+
+  Each Service's entries are a function of the Service, its
+  EndpointSlices and a context every Service shares (this node's
+  addresses, the other nodes', the configuration). The planner keeps
+  each Service's entries with what they were planned from and plans
+  again only the Services whose objects changed -- the informer gives a
+  changed object a new one -- so a pass over a cluster of ten thousand
+  Services in which one changed plans one, and the tables are kept as
+  counts rather than rebuilt. A changed context plans them all, as does
+  `reset` (the agent's periodic full resync).
+  """
+
+  def __init__(self):
+    self.reset()
+
+  def reset(self):
+    """Forget everything: the next pass plans every Service."""
+    self._ctx = None
+    self._numbers = None
+    self._parts = {}
+    # {table: {entry: how many Services have it}}
+    self._count = {}
+    # {frontend key: how many Services number it}
+    self._live = {}
+    # {frontend table: numbers beyond its frontends} (_Part.extra)
+    self._extra = collections.Counter()
+    # The Services planned by the last pass, for tests and the log.
+    self.planned = 0
+    # What the last pass left out for want of room (service keys), and
+    # how many entries each table wanted.
+    self.dropped = ()
+    self.wanted = {}
+    self.sizes = {}
+
+  def _apply(self, part, sign):
+    for name, entries in part.tables.items():
+      count = self._count.setdefault(name, {})
+      for e in entries:
+        v = count.get(e, 0) + sign
+        if v:
+          count[e] = v
+        else:
+          del count[e]
+    for name, k in part.extra.items():
+      self._extra[name] += sign * k
+    for key in part.live:
+      v = self._live.get(key, 0) + sign
+      if v:
+        self._live[key] = v
+      else:
+        del self._live[key]
+
+  def plan(self, cluster, numbers, node_name="", nodeports=False,
+           ipv6=False, remote_nodeports=False, sizes=None,
+           ceiling=FRONTEND_CEILING, resize=True):
+    """plan_tables, planning only what changed since the last pass.
+
+    `sizes` is {table: size} of the running policy; the tables are
+    sized from it (table_sizes, `ceiling`), or with `resize` False kept
+    at it. Sets `self.sizes`, and `self.dropped`: the Services left out
+    because a table at its size could not hold them, the newest first
+    to go.
+    """
+    ctx = _Context.of(cluster, node_name, nodeports, ipv6,
+                      remote_nodeports)
+    fresh = ctx != self._ctx or numbers is not self._numbers
+    if fresh:
+      self.reset()
+      self._ctx = ctx
+      self._numbers = numbers
+    index = slice_index(cluster)
+    dirty = []
+    seen = set()
+    for svc in cluster.services.values():
+      key = svc.key
+      seen.add(key)
+      slices = tuple(index.get((svc.namespace, svc.name), ()))
+      part = self._parts.get(key)
+      if (part is not None and (part.svc is svc or part.svc == svc)
+          and part.slices == slices):
+        continue
+      dirty.append((key, svc, slices))
+    gone = [k for k in self._parts if k not in seen]
+    for key in gone:
+      self._apply(self._parts.pop(key), -1)
+    # In order, so that a fresh allocation numbers as it always did.
+    for key, svc, slices in sorted(dirty, key=lambda d: d[0]):
+      part = _plan_service(svc, slices, ctx, numbers)
+      old = self._parts.get(key)
+      if old is not None:
+        self._apply(old, -1)
+      self._parts[key] = part
+      self._apply(part, 1)
+    self.planned = len(dirty)
+    if fresh or dirty or gone:
+      numbers.retain(self._live)
+
+    names = ["services", "svc_backends"]
+    if ipv6:
+      names += ["services6", "svc_backends6"]
+    if ctx.origins:
+      names += ["svc_origins"] + (["svc_origins6"] if ipv6 else [])
+    if uses_affinity(cluster):
+      names.append("svc_affinity")
+    # A frontend table's selection map holds every number of its
+    # family, a `Local` address's second one too: sized for both.
+    self.wanted = {n: len(self._count.get(n, ())) + self._extra.get(n, 0)
+                   for n in names}
+    if resize:
+      self.sizes = table_sizes(self.wanted, sizes, ceiling)
+    else:
+      self.sizes = {n: (sizes or {}).get(n, floor_of(n)) for n in names}
+    if all(self.wanted[n] <= self.sizes[n] for n in names):
+      self.dropped = ()
+      tables = {n: set(self._count.get(n, ())) for n in names}
+    else:
+      tables, self.dropped = self._fit(names)
+    warnings = [w for k in sorted(k for k, p in self._parts.items()
+                                  if p.warnings)
+                for w in self._parts[k].warnings]
+    return tables, warnings
+
+  def _fit(self, names):
+    """The tables, of the Services that fit, oldest first; and the keys
+    of those that did not."""
+    tables = {n: set() for n in names}
+    extra = collections.Counter()
+    dropped = []
+    for key, part in sorted(self._parts.items(),
+                            key=lambda kv: (kv[1].age, kv[0])):
+      if not part.tables:
+        continue
+      if all(len(tables[n] | e) + extra[n] + part.extra.get(n, 0)
+             <= self.sizes.get(n, len(e))
+             for n, e in part.tables.items() if n in tables):
+        for n, e in part.tables.items():
+          if n in tables:
+            tables[n] |= e
+        extra.update(part.extra)
+      else:
+        dropped.append(key)
+    return tables, tuple(sorted(dropped))
 
 def plan_tables(cluster, numbers, node_name="", nodeports=False,
                 ipv6=False, remote_nodeports=False):
@@ -286,139 +708,12 @@ def plan_tables(cluster, numbers, node_name="", nodeports=False,
   there. Left to the other node's uplink, the reply of a backend on that
   node would be routed into the tunnel, past the uplink that alone
   could give it the NodePort back.
+
+  Every Service is planned; the agent keeps a Planner instead, which
+  plans only what changed.
   """
-  tables = {"services": set(), "svc_backends": set()}
-  if ipv6:
-    tables["services6"] = set()
-    tables["svc_backends6"] = set()
-  origins = uses_origins(cluster, nodeports)
-  if origins:
-    tables["svc_origins"] = set()
-    if ipv6:
-      tables["svc_origins6"] = set()
-  if uses_affinity(cluster):
-    tables["svc_affinity"] = set()
-  warnings = []
-  live = set()
-  me = cluster.nodes.get(node_name)
-  ours = {4: _inside(cluster, node_name, 4),
-          6: _inside(cluster, node_name, 6)}
-  # This node's own addresses: what a `Local` NodePort short-circuits.
-  own = {f: {ipaddress.ip_network(ip) for ip in (
-    (me.internal_ips if f == 4 else me.internal_ips6)
-    if me is not None else ())} for f in (4, 6)}
-  for svc in sorted(cluster.services.values(), key=lambda s: s.key):
-    if not svc.proxied:
-      continue
-    for port in svc.ports:
-      if port.protocol not in ("TCP", "UDP"):
-        warnings.append(f"service {svc.key} port {port.port}/"
-                        f"{port.protocol}: only TCP and UDP are "
-                        f"translated")
-        continue
-      proto = port.protocol.lower()
-      # internalTrafficPolicy `Local`: a ClusterIP reaches this node's
-      # endpoints only, and with none here it refuses, as kube-proxy
-      # does. The tables are per node, so the client is always here.
-      inside = node_name if svc.internal_local and node_name else None
-      node_port = (nodeports and port.node_port and me is not None
-                   and svc.type in ("NodePort", "LoadBalancer"))
-      # (family, frontend table, backend table, [(key, local node)]).
-      fams = []
-      addrs = [(f"{ip}:{port.port}", inside) for ip in svc.cluster_ips]
-      # LoadBalancer addresses and externalIPs, and `Local` NodePorts:
-      # (key, ranges, the sources short-circuited to every backend).
-      ext = {4: [], 6: []}
-      if node_port:
-        if svc.local_only:
-          # `Local`: this node's backends, but for the node itself, which
-          # reaches a ClusterIP's (kube-proxy's `--src-type LOCAL`). A pod
-          # is refused on a node without one, as under kube-proxy.
-          ext[4] += [(f"{ip}:{port.node_port}", (), own[4])
-                     for ip in me.internal_ips]
-          if ipv6:
-            ext[6] += [(f"[{ip}]:{port.node_port}", (), own[6])
-                       for ip in me.internal_ips6]
-        else:
-          # `Cluster`: every backend, from anywhere.
-          addrs += [(f"{ip}:{port.node_port}", None)
-                    for ip in me.internal_ips]
-      if node_port and remote_nodeports:
-        addrs += _peer_nodeports(cluster, node_name, svc, port, 4)
-      if nodeports and me is not None:
-        for family in (4, 6):
-          for ip, ranges in external_frontends(svc, family):
-            ext[family].append((f"{ip}:{port.port}" if family == 4
-                                else f"[{ip}]:{port.port}", ranges,
-                                ours[family]))
-      fams.append((4, "services", "svc_backends", addrs))
-      if ipv6:
-        addrs6 = [(f"[{ip}]:{port.port}", inside)
-                  for ip in getattr(svc, "cluster_ips6", ())]
-        if node_port and not svc.local_only:
-          # As for IPv4: `Cluster` all; `Local` is classified by source
-          # (above).
-          addrs6 += [(f"[{ip}]:{port.node_port}", None)
-                     for ip in me.internal_ips6]
-        if node_port and remote_nodeports:
-          addrs6 += _peer_nodeports(cluster, node_name, svc, port, 6)
-        fams.append((6, "services6", "svc_backends6", addrs6))
-      affinity = "+affinity" if svc.affinity else ""
-
-      def timeout(n, svc=svc):
-        # The frontend's own number carries its timeout; the number an
-        # origin sends a flow to reads the frontend's.
-        if svc.affinity:
-          tables["svc_affinity"].add(f"{n}={svc.affinity_timeout}")
-
-      for family, ftable, btable, addrs in fams:
-
-        def add_backends(n, local, family=family, btable=btable):
-          for addr, target in backends_of(cluster, svc, port, local,
-                                          family):
-            spelled = f"[{addr}]" if family == 6 else addr
-            tables[btable].add(f"{n}/{spelled}:{target}")
-
-        for front, local in addrs:
-          key = f"{front}/{proto}"
-          n = numbers.get(key)
-          live.add(key)
-          tables[ftable].add(f"{key}={n}{affinity}")
-          timeout(n)
-          add_backends(n, local)
-        for front, ranges, inside_srcs in ext[family]:
-          key = f"{front}/{proto}"
-          n = numbers.get(key)
-          live.add(key)
-          if not (svc.local_only or ranges):
-            # Cluster, from anywhere: a ClusterIP's twin.
-            tables[ftable].add(f"{key}={n}{affinity}")
-            timeout(n)
-            add_backends(n, None)
-            continue
-          if not origins:
-            continue
-          # In the cluster, what a ClusterIP reaches; from outside, with
-          # `Local`, this node's backends under a number of their own.
-          # With `Local`, the cluster's own sources take kube-proxy's
-          # cluster policy (`internalTrafficPolicy`); with `Cluster`
-          # everybody reaches every backend.
-          add_backends(n, node_name if svc.local_only and svc.internal_local
-                       else None)
-          local = None
-          if svc.local_only:
-            local = numbers.get(f"local:{key}")
-            live.add(f"local:{key}")
-            add_backends(local, node_name)
-          otable = "svc_origins" if family == 4 else "svc_origins6"
-          for net, target in origin_entries(n, local, list(ranges),
-                                            inside_srcs,
-                                            family).items():
-            tables[otable].add(f"{n}/{net}={target}")
-          tables[ftable].add(f"{key}={n}{affinity}+origins")
-          timeout(n)
-  numbers.retain(live)
-  return tables, warnings
+  return Planner().plan(cluster, numbers, node_name, nodeports, ipv6,
+                        remote_nodeports)
 
 def plan(cluster, numbers, node_name="", nodeports=False):
   """(frontend entries, backend entries, warnings): the IPv4 tables."""

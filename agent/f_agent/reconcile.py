@@ -41,6 +41,7 @@ import time
 
 from f_agent import identity as ids
 from f_agent import metrics
+from f_agent import services as svcs
 from f_agent import translate
 
 LOG = logging.getLogger("f-agent.reconcile")
@@ -146,6 +147,10 @@ def _desired(plan, name):
   role = plan.roles[name]
   return dict(_norm(role, e) for e in plan.tables[name])
 
+# A value no entry has: `have.get(k, _ABSENT) != v` is "missing or
+# different" in one lookup, for the roles whose value is None too.
+_ABSENT = object()
+
 def _entry(role, key, value):
   return f"{key}={value}" if role in _VALUED else key
 
@@ -186,7 +191,11 @@ class Reconciler:
     self.have = {}
     self.roles = {}
     self.compiles = 0
-    self.failed_hash = None
+    # The texts fwl or fd refused, the last few: a pass whose resize
+    # was refused plans at the running sizes, and if that text is
+    # refused too (the policy itself), neither is tried again until
+    # the cluster changes either.
+    self.failed = []
     self.ready = False
     # NodePorts and masquerade: the node's uplink, attached to the
     # uplink endpoints zone so NodePorts are translated as they arrive
@@ -203,6 +212,51 @@ class Reconciler:
     # Encapsulation: the node's VXLAN device, once the agent made it,
     # attached to the tunnel zone.
     self.tunnel_dev = None
+    # table name -> {entry as planned: (key, value)}: each entry's
+    # canonical form, kept from the last pass so that a pass parses
+    # only the entries that are new (_want).
+    self._norms = {}
+
+  # -- What the plan wants ---------------------------------------------------
+
+  def _want(self, plan, name):
+    """{key: value} of table `name` in `plan`, canonical (_desired),
+    parsing only the entries the last pass did not have."""
+    role = plan.roles[name]
+    old = self._norms.get(name, {})
+    seen = {}
+    out = {}
+    for e in plan.tables[name]:
+      kv = old.get(e)
+      if kv is None:
+        kv = _norm(role, e)
+      seen[e] = kv
+      out[kv[0]] = kv[1]
+    self._norms[name] = seen
+    return out
+
+  def sizes(self):
+    """{table: max} of the Services tables of the running policy; a
+    table its record does not size has its floor (what every policy
+    before sizing had)."""
+    if not self.loaded:
+      return {}
+    got = dict(self.loaded.get("sizes") or {})
+    for name in self.loaded["tables"]:
+      if self.roles.get(name) in ("service", "backend", "origin",
+                                  "affinity"):
+        got.setdefault(name, svcs.floor_of(name))
+    return got
+
+  def resize_failed(self, plan):
+    """Whether `plan` resizes a table and fwl or fd already refused it:
+    the agent then plans at the running sizes instead, so that the
+    tables it writes fit the maps fd has."""
+    if plan.text_hash not in self.failed or self.loaded is None:
+      return False
+    running = self.sizes()
+    return any(running.get(n) != s for n, s in plan.sizes.items()
+               if n in self.loaded["tables"])
 
   # -- What fd has -----------------------------------------------------------
 
@@ -235,7 +289,8 @@ class Reconciler:
         continue
       self.have[name] = read_table_file(t["source"], role)
     self.loaded = {"version": version, "text_hash": mine.get("text_hash"),
-                   "tables": set(self.have)}
+                   "tables": set(self.have),
+                   "sizes": dict(mine.get("sizes") or {})}
     LOG.info("adopted bundle %s: %d tables", version, len(self.have))
 
   def bootstrap(self, plan):
@@ -279,7 +334,7 @@ class Reconciler:
     os.symlink(version, staged)
     os.replace(staged, current)
     self.loaded = {"version": version, "text_hash": plan.text_hash,
-                   "tables": set(plan.tables)}
+                   "tables": set(plan.tables), "sizes": dict(plan.sizes)}
     self.roles = dict(plan.roles)
     self._record(plan)
     LOG.info("bootstrap: staged %s as current", version)
@@ -296,22 +351,35 @@ class Reconciler:
   # -- Table writes ----------------------------------------------------------
 
   def _ops(self, targets):
-    """Two batches (adds, dels) moving each table in `targets` there."""
-    adds, dels = [], []
+    """Three batches (first, adds, dels) moving each table in `targets`
+    there. `first` holds the removals from a table that could not take
+    its additions before them: one at its size, where a Service
+    replacing another would otherwise not fit (fd refuses a write past
+    a table's `max` whole)."""
+    first, adds, dels = [], [], []
     names = sorted(targets, key=lambda n: (_ROLE_ORDER[self.roles[n]], n))
+    sizes = self.sizes()
     for name in names:
       role = self.roles[name]
       have = self.have.get(name, {})
       want = targets[name]
-      add = [_entry(role, k, v) for k, v in sorted(want.items())
-             if k not in have or have[k] != v]
+      add = sorted((k, v) for k, v in want.items()
+                   if have.get(k, _ABSENT) != v)
       rem = sorted(k for k in have if k not in want)
-      if add:
-        adds.append({"op": "add", "table": name, "entries": add})
       if rem:
-        dels.append({"op": "del", "table": name, "entries": rem})
+        fresh = sum(1 for k, _ in add if k not in have)
+        cap = sizes.get(name)
+        op = {"op": "del", "table": name, "entries": rem}
+        if cap is not None and len(have) + fresh > cap:
+          first.append(op)
+        else:
+          dels.append(op)
+      if add:
+        adds.append({"op": "add", "table": name,
+                     "entries": [_entry(role, k, v) for k, v in add]})
+    first.reverse()
     dels.reverse()
-    return adds, dels
+    return first, adds, dels
 
   def _batch(self, ops, targets):
     if not ops:
@@ -338,14 +406,21 @@ class Reconciler:
 
   def write_tables(self, plan, between=None):
     """Bring every loaded table to `plan`: adds, `between()`, dels."""
-    targets = {n: _desired(plan, n) for n in plan.tables
-               if self.loaded and n in self.loaded["tables"]}
-    adds, dels = self._ops(targets)
+    # A table the plan sizes otherwise than the running policy is left
+    # alone: its maps could not hold it, and only a load of the policy
+    # that resizes it writes it (change_policy). That compile failed if
+    # it is still so; the agent's next pass plans at the running size.
+    running = self.sizes()
+    targets = {n: self._want(plan, n) for n in plan.tables
+               if self.loaded and n in self.loaded["tables"]
+               and plan.sizes.get(n, running.get(n)) == running.get(n)}
+    first, adds, dels = self._ops(targets)
+    self._batch(first, targets)
     self._batch(adds, targets)
     if between:
       between()
     self._batch(dels, targets)
-    return sum(len(o["entries"]) for o in adds + dels)
+    return sum(len(o["entries"]) for o in first + adds + dels)
 
   # -- Policy changes --------------------------------------------------------
 
@@ -355,30 +430,54 @@ class Reconciler:
 
   def change_policy(self, plan, reason):
     """Phases A, B, C of a policy change (module docstring)."""
-    if plan.text_hash == self.failed_hash:
+    if plan.text_hash in self.failed:
       return False
     old = set(self.loaded["tables"]) if self.loaded else set()
     new = set(plan.tables)
+    # A table whose size changes is a new map to fd (it discards the
+    # pin of another shape and fills the new one from the file): its
+    # file is written whole, as a new table's is, and nothing is written
+    # to the running one, which could not hold it.
+    running = self.sizes()
+    resized = {n for n in old & new
+               if n in plan.sizes and running.get(n) != plan.sizes[n]}
     self.roles.update(plan.roles)
     # A.
     if self.loaded:
       targets = {}
-      for n in old & new:
-        want = _desired(plan, n)
+      for n in (old & new) - resized:
+        want = self._want(plan, n)
         if plan.roles[n] == "iso":
           want = {k: v for k, v in want.items() if k in self.have.get(n, {})}
         if plan.roles[n] == "cidrcache":
           continue
         targets[n] = want
-      adds, dels = self._ops(targets)
+      first, adds, dels = self._ops(targets)
+      self._batch(first, targets)
       self._batch(adds, targets)
       self._batch(dels, targets)
     # B.
     for n in new - old:
-      want = _desired(plan, n)
+      want = self._want(plan, n)
       write_table_file(os.path.join(self.config.table_dir, f"{n}.txt"),
                        plan.roles[n], want)
       self.have[n] = want
+    for n in sorted(resized):
+      LOG.info("policy: table %s resized from %d to %d entries (%d "
+               "wanted)", n, running.get(n, 0), plan.sizes[n],
+               plan.wanted.get(n, 0))
+      write_table_file(os.path.join(self.config.table_dir, f"{n}.txt"),
+                       plan.roles[n], self._want(plan, n))
+
+    def undo():
+      # What fd holds stays: a new table is forgotten, and a resized
+      # table's file holds what its running map does again, so that an
+      # fd restarting on the running bundle finds a file that fits.
+      for n in new - old:
+        self.have.pop(n, None)
+      for n in resized:
+        write_table_file(os.path.join(self.config.table_dir, f"{n}.txt"),
+                         plan.roles[n], self.have.get(n, {}))
     version = self._version(plan)
     source = self._write_source(version, plan)
     bundle = os.path.join(self.paths.compiled_dir, version)
@@ -394,30 +493,33 @@ class Reconciler:
       self.stats.inc("compiles", result="compile_failed")
       LOG.error("policy: fwl refused %s; the running policy stays: %s",
                 version, exc)
-      self.failed_hash = plan.text_hash
-      for n in new - old:
-        self.have.pop(n, None)
+      self._refused(plan)
+      undo()
       return False
     reply = self.fd.load_bundle(version)
     if reply.get("error"):
       self.stats.inc("compiles", result="load_failed")
       LOG.error("policy: fd refused to load %s: %s", version,
                 reply["error"])
-      self.failed_hash = plan.text_hash
-      for n in new - old:
-        self.have.pop(n, None)
+      self._refused(plan)
+      undo()
       return False
     self.compiles += 1
     self.stats.inc("compiles", result="ok")
     self.stats.set("last_compile_seconds", time.monotonic() - t0)
     self.loaded = {"version": version, "text_hash": plan.text_hash,
-                   "tables": new}
+                   "tables": new, "sizes": dict(plan.sizes)}
     for n in old - new:
       self.have.pop(n, None)
+    for n in resized:
+      self.have[n] = self._want(plan, n)
     self._record(plan)
     LOG.info("policy: loaded %s (compile #%d of this agent)", version,
              self.compiles)
     return True
+
+  def _refused(self, plan):
+    self.failed = (self.failed + [plan.text_hash])[-4:]
 
   def _record(self, plan):
     os.makedirs(self.paths.state_dir, exist_ok=True)
@@ -426,7 +528,9 @@ class Reconciler:
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
       json.dump({"version": self.loaded["version"],
                  "text_hash": plan.text_hash, "roles": plan.roles,
-                 "selectors": plan.selectors}, fh, sort_keys=True, indent=1)
+                 "selectors": plan.selectors,
+                 "sizes": self.loaded.get("sizes") or {}}, fh,
+                sort_keys=True, indent=1)
     os.replace(tmp, path)
 
   # -- Endpoints -------------------------------------------------------------

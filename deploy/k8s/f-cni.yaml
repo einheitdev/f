@@ -135,6 +135,11 @@ rules:
   - apiGroups: [""]
     resources: [nodes]
     verbs: [patch]
+  # A Warning Event on a Service the node's tables cannot hold
+  # (f_agent/events.py).
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create]
 ---
 # The cluster's identity numbering (f_agent/identity.py) and, with
 # pod-cidr-pool, the nodes' claims on it (f_agent/podcidr.py): one
@@ -228,6 +233,12 @@ data:
   # Record the policy's drops for `f-agent drops` ("on", or a rate a
   # second; off by default):
   #   drop-events: "on"
+  # The most Service frontends (a ClusterIP, NodePort or LoadBalancer
+  # address and port each) of one family a node translates. The tables
+  # grow with the cluster up to it, about 8 KB per IPv4 frontend and
+  # 20 KB per IPv6 one of kernel memory; a Service past it is left out,
+  # with a Warning Event (docs/kubernetes.md, Services):
+  #   services-max: "65536"
   # No file watcher and no compile in fd: the agent compiles and hands
   # fd the bundle (opcode 28, `fctl load`).
   fd.yaml: |
@@ -560,6 +571,12 @@ spec:
                 configMapKeyRef:
                   name: f-cni-config
                   key: drop-events
+                  optional: true
+            - name: F_SERVICES_MAX
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: services-max
                   optional: true
           # On the host network, so this is the node's port 9890. Named
           # for a PodMonitor or ServiceMonitor to select.

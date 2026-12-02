@@ -27,7 +27,7 @@ which a list re-derives everything. It uses the standard library only.
 """
 
 import argparse
-import copy
+import dataclasses
 import ipaddress
 import logging
 import os
@@ -38,6 +38,7 @@ import threading
 import time
 
 from f_agent import drops as drop_events
+from f_agent import events as kevents
 from f_agent import fdctl
 from f_agent import healthcheck
 from f_agent import identity as ids
@@ -106,16 +107,26 @@ class Store:
     self.changed.set()
 
   def snapshot(self):
-    """A copy to translate from, outside the lock."""
+    """A copy to translate from, outside the lock.
+
+    The collections are copied and the objects shared: an event never
+    changes an object, it replaces it (`apply` makes a new one), and
+    nothing downstream changes one either. So a snapshot costs a dict
+    copy per collection rather than a deep copy of the cluster, and an
+    object that did not change is the same object from one snapshot to
+    the next, which is how services.Planner knows to skip it.
+    """
     with self.lock:
-      return copy.deepcopy(self.cluster)
+      return model.Cluster(**{f.name: dict(getattr(self.cluster, f.name))
+                              for f in dataclasses.fields(model.Cluster)})
 
 class Agent:
   """The loop: wait for a change, translate, reconcile."""
 
   def __init__(self, args, fd, store, reconciler, allocator,
                numbers=None, ipv6_forwarding=node.ensure_ipv6_forwarding,
-               health=None, taints=None, pod_cidrs=None):
+               health=None, taints=None, pod_cidrs=None, events=None,
+               monotonic=time.monotonic):
     self.args = args
     self.fd = fd
     self.store = store
@@ -154,6 +165,17 @@ class Agent:
     # Gives the node a podCIDR from `pod-cidr-pool` when it has none
     # (podcidr.py; EKS); None: the controller manager allocates them.
     self.pod_cidrs = pod_cidrs
+    # The Services tables, kept between passes so that a pass plans
+    # only the Services that changed (services.Planner); forgotten every
+    # `full_resync` seconds, so that a pass plans every Service again.
+    self.planner = svcs.Planner()
+    self.monotonic = monotonic
+    self.next_full = monotonic() + getattr(args, "full_resync", 300.0)
+    # Warning Events on the Services left out of the tables
+    # (events.Recorder); None: the log and the metric only.
+    self.events = events
+    # The Services the last pass left out, said when it changes.
+    self.dropped = ()
 
   def once(self, cluster):
     """One reconciliation pass over `cluster`."""
@@ -184,9 +206,27 @@ class Agent:
     if (translate.has_uplink(self.rec.config) and me is not None
         and not self.rec.uplink):
       self.find_uplink(me)
+    if self.monotonic() >= self.next_full:
+      # The safety net under planning only what changed: every Service
+      # planned again from the cluster, and the tables diffed whole.
+      self.planner.reset()
+      self.next_full = self.monotonic() + getattr(self.args, "full_resync",
+                                                  300.0)
     plan = translate.translate(cluster, self.allocator, self.rec.config,
                                extra, numbers=self.numbers,
-                               extra_pod_ips6=extra6)
+                               extra_pod_ips6=extra6, planner=self.planner,
+                               sizes=self._sizes())
+    failed = getattr(self.rec, "resize_failed", None)
+    if failed is not None and failed(plan):
+      # fwl or fd refused the policy that resizes a Services table (the
+      # log says why): plan at the sizes fd has, leaving out what does
+      # not fit, rather than write what its maps cannot hold.
+      plan = translate.translate(cluster, self.allocator, self.rec.config,
+                                 extra, numbers=self.numbers,
+                                 extra_pod_ips6=extra6,
+                                 planner=self.planner,
+                                 sizes=self._sizes(), resize=False)
+    self.report_dropped(cluster, plan)
     # IPv6 NodePorts and masquerade: the node's IPv6 InternalIP is the
     # uplink's too, and the source both translate an IPv6 packet to.
     config = self.rec.config
@@ -216,14 +256,18 @@ class Agent:
     # pass's Services. Served with the LoadBalancer addresses they are
     # for: with NodePorts on.
     self.health.update(
-      healthcheck.desired(cluster, self.args.node_name)
+      healthcheck.desired(cluster, self.args.node_name,
+                          svcs.slice_index(cluster))
       if getattr(self.rec.config, "nodeports", False) else {},
       healthy=True)
+    took = time.monotonic() - t0
+    self.stats.set("last_sync_seconds", took)
     if stats["compiled"] or stats["entries"] or stats["relabels"]:
       LOG.info("sync: %s, %d table entries written, %d endpoints "
-               "relabelled, %.0f ms", "COMPILED" if stats["compiled"]
-               else "no compile", stats["entries"], stats["relabels"],
-               (time.monotonic() - t0) * 1000)
+               "relabelled, %d of %d Services planned, %.0f ms",
+               "COMPILED" if stats["compiled"] else "no compile",
+               stats["entries"], stats["relabels"], self.planner.planned,
+               len(cluster.services), took * 1000)
     if self.args.routes:
       try:
         node.sync_routes(cluster.nodes, self.args.node_name,
@@ -263,6 +307,55 @@ class Agent:
       # The node's network is f's from here: pods may come.
       if self.taints is not None:
         self.taints.update(me.taints)
+
+  def _sizes(self):
+    """The Services tables' sizes in the policy fd runs."""
+    sizes = getattr(self.rec, "sizes", None)
+    return sizes() if sizes is not None else {}
+
+  def report_dropped(self, cluster, plan):
+    """Say which Services the tables could not hold: in the log when
+    the set changes, in f_agent_services_unprogrammed, and as a Warning
+    Event on each (events.Recorder)."""
+    dropped = tuple(getattr(plan, "dropped", ()))
+    sizes = getattr(plan, "sizes", {})
+    wanted = getattr(plan, "wanted", {})
+    self.stats.set("services_unprogrammed", len(dropped))
+    for name, size in sizes.items():
+      self.stats.set("service_table_size", size, table=name)
+      self.stats.set("service_table_wanted", wanted.get(name, 0),
+                     table=name)
+    full = sorted(n for n, size in sizes.items()
+                  if wanted.get(n, 0) > size)
+    why = ", ".join(f"{n} wants {wanted[n]} entries and holds {sizes[n]}"
+                    for n in full)
+    if dropped != self.dropped:
+      if dropped:
+        LOG.error("services: %d Services are not translated, the newest "
+                  "first, for want of room (%s; services-max is %d): %s%s",
+                  len(dropped), why,
+                  getattr(self.rec.config, "services_max",
+                          svcs.FRONTEND_CEILING),
+                  ", ".join(dropped[:10]),
+                  " ..." if len(dropped) > 10 else "")
+      elif self.dropped:
+        LOG.info("services: every Service is translated again")
+      self.dropped = dropped
+    if self.events is not None:
+      keep = []
+      items = []
+      for key in dropped:
+        svc = cluster.services.get(key)
+        if svc is None:
+          continue
+        keep.append((svc.namespace, "Service", svc.name, "NotTranslated"))
+        items.append((svc.namespace, "Service", svc.name, "NotTranslated",
+                      f"f-agent on {self.args.node_name} does not "
+                      f"translate this Service: its Services tables are "
+                      f"full ({why}). Raise services-max in the "
+                      f"f-cni-config ConfigMap, or remove Services."))
+      self.events.forget(keep)
+      self.events.warn_all(items)
 
   def check_ipv6(self, cluster, me):
     """Say what IPv6 the pods get, once per change; on a dual-stack
@@ -605,6 +698,15 @@ def build_parser():
                  "--pod-cidr-pool")
   p.add_argument("--tick", type=float, default=0.2)
   p.add_argument("--debounce", type=float, default=0.05)
+  p.add_argument("--full-resync", type=float, default=300.0,
+                 help="seconds between passes that plan every Service "
+                      "again, rather than the ones that changed")
+  p.add_argument("--services-max", type=int,
+                 default=int(env("F_SERVICES_MAX", "") or
+                             svcs.FRONTEND_CEILING),
+                 help="the most Service frontends of one family: the "
+                      "frontend tables grow with the cluster up to this "
+                      "(docs/kubernetes.md, Services)")
   p.add_argument("--resync", type=float, default=5.0,
                  help="seconds between passes with nothing new, which "
                       "re-attach what an fd restart dropped")
@@ -759,9 +861,14 @@ def main(argv=None):
     routing=args.routing,
     sockets=args.socket_lb, ipv6=args.ipv6,
     drop_events=args.drop_events,
+    services_max=args.services_max,
     ipv6_api=":" in os.environ.get("KUBERNETES_SERVICE_HOST", ""),
     cluster_cidrs=tuple(c.strip() for c in args.cluster_cidrs.split(",")
                         if c.strip()))
+  if args.services_max < 1:
+    LOG.error("services-max %d: a node needs room for one Service at "
+              "least", args.services_max)
+    return 2
   if args.pod_cidr_pool:
     try:
       podcidr.parse_pool(args.pod_cidr_pool, args.pod_cidr_size)
@@ -825,6 +932,7 @@ def main(argv=None):
   informers = [kube.Informer(client, path, kind, store.apply)
                for kind, path, _f, _a in RESOURCES]
   agent = Agent(args, fd, store, rec, allocator, numbers,
+                events=kevents.Recorder(client, args.node_name),
                 taints=(taint.Remover(client, args.node_name,
                                       args.ready_taint)
                         if args.ready_taint else None),

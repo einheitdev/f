@@ -138,6 +138,10 @@ Every name starts with `f_`. A counter ends in `_total` and starts at zero when 
 | `f_agent_services` | gauge | | Services in the cluster |
 | `f_agent_service_frontends` | gauge | `family` | Service frontends (an address and a port each) in `fd`'s tables |
 | `f_agent_service_backends` | gauge | `family` | Service backends in `fd`'s tables |
+| `f_agent_service_table_size` | gauge | `table` | each Services table's size (`max`) in the policy the agent planned: it grows with the cluster ([kubernetes.md](kubernetes.md#services), "How many") |
+| `f_agent_service_table_wanted` | gauge | `table` | the entries each Services table would hold with every Service in it |
+| `f_agent_services_unprogrammed` | gauge | | Services left out of this node's tables because a table at `services-max` cannot hold them; each also has a Warning Event `NotTranslated` |
+| `f_agent_last_sync_seconds` | gauge | | how long the last pass took, translation and table writes |
 | `f_agent_scrape_errors_total` | counter | `what` | scrapes that could not read part of `fd`'s state (`status`, `endpoints`, `tables`, `counters`) |
 
 ### Drop events
@@ -156,6 +160,8 @@ Present with `drop-events` on (below).
 f_agent_last_sync_age_seconds > 120 or f_fd_up == 0
 # A policy change was refused: the node keeps enforcing the previous one.
 increase(f_agent_compiles_total{result!="ok"}[10m]) > 0
+# Services the node does not translate: a table is at services-max.
+f_agent_services_unprogrammed > 0
 # Connections to a Service with no ready backend.
 rate(f_service_packets_total{event="no_backend"}[5m]) > 0
 # Masquerade refused packets (the table is full, or ports collide).
