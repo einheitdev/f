@@ -8,12 +8,13 @@ between them, so a pod on node A reaches a pod on node B only through
 the tunnel. Each node has a collect_md VXLAN device attached to the
 policy's tunnel zone, and routes the other node's podCIDR into it:
 
-  endpoints overlay { tunnel = nodes }
+  endpoints overlay { tunnel = nodes tunnel6 = nodes6 }
 
-Node B's policy lets only `frontend` (identity 1000) reach its `api` pod
-on tcp/8080, judged on the identity the tunnel carried. Node B's
-ipcache holds NONE of node A's pods: the receiver needs no entry for a
-remote pod to judge it.
+Every pod is dual-stack. Node B's policy lets only `frontend` (identity
+1000) reach its `api` pod on tcp/8080, judged on the identity the tunnel
+carried, over IPv4 and over IPv6 (`ident(pkt.src_ip6, ipcache6,
+tunnel)`). Node B's ipcaches hold NONE of node A's pods: the receiver
+needs no entry for a remote pod to judge it.
 
   0. both fds up, pods and the VXLAN devices attached, tables written;
   1. before the tunnel zone is attached, pod -> pod across the nodes
@@ -34,7 +35,14 @@ remote pod to judge it.
      server never sees it;
   8. node A's entries removed from node B's node map at runtime: A's
      pods are refused at B, no recompile; put back, they reach it;
-  9. what each fd counted: encapsulated and decapsulated.
+  9. what each fd counted: encapsulated and decapsulated;
+ 10. IPv6 (`tunnel6 = nodes6`): frontend -> api over IPv6 across the
+     nodes connects, and api sees the pod's own IPv6 address;
+ 11. what R carried was the same IPv4 VXLAN, VNI 1000 one way and 2000
+     back, with IPv6 inside, and no pod's IPv6 address on the outside;
+ 12. the other pod is refused over IPv6 too, even when node B's
+     ipcache6 claims its address belongs to frontend;
+ 13. ping6 across the nodes, both ways.
 
 Run once per attach mode (`--mode tcx`, `--mode clsact`, or both).
 Needs root. Attaches to nothing outside the namespaces it creates; each
@@ -74,7 +82,12 @@ PODS = {
   "pother": ("ffepo", NODE_A, "epo", "10.244.0.11", OTHER),
   "pb": ("ffepb", NODE_B, "epb", "10.244.1.20", API),
 }
+# Each pod's IPv6 address, beside its IPv4 one.
+PODS6 = {"pa": "fd00:10:244::10", "pother": "fd00:10:244::11",
+         "pb": "fd00:10:244:1::20"}
+GATEWAY6 = "fe80::1"
 CIDR = {NODE_A: "10.244.0.0/24", NODE_B: "10.244.1.0/24"}
+CIDR6 = {NODE_A: "fd00:10:244::/64", NODE_B: "fd00:10:244:1::/64"}
 ADDR = {NODE_A: A_IP, NODE_B: B_IP}
 OPS = {"reload": 4, "batch": 24, "attach": 25, "detach": 26, "list": 27}
 
@@ -94,6 +107,22 @@ table nodes {{
   writable = true
 }}
 
+table ipcache6 {{
+  kind = cidr6
+  value = ident
+  max = 256
+  source = "{work}/ipcache6.txt"
+  writable = true
+}}
+
+table nodes6 {{
+  kind = cidr6
+  value = ipv4
+  max = 64
+  source = "{work}/nodes6.txt"
+  writable = true
+}}
+
 table frontend {{
   kind = ident
   max = 64
@@ -102,7 +131,7 @@ table frontend {{
 }}
 
 endpoints pods
-endpoints overlay {{ tunnel = nodes }}
+endpoints overlay {{ tunnel = nodes tunnel6 = nodes6 }}
 
 @tc_ingress(overlay)
 redirect to pods
@@ -120,7 +149,10 @@ allow
 @tc_egress(pods)
 allow if conntrack(pkt).state in [established, related]
 allow if pkt.proto == icmp
+allow if pkt.proto == icmp6
 allow if pkt.endpoint == {api} and ident(pkt.src_ip, ipcache, tunnel) \
+in frontend and pkt.proto == tcp and pkt.dst_port == 8080
+allow if pkt.endpoint == {api} and ident(pkt.src_ip6, ipcache6, tunnel) \
 in frontend and pkt.proto == tcp and pkt.dst_port == 8080
 allow if pkt.endpoint != {api}
 drop
@@ -130,8 +162,9 @@ drop
 SERVER = r"""
 import socket, sys, threading
 name, addr = sys.argv[1], sys.argv[2]
+family = socket.AF_INET6 if ":" in addr else socket.AF_INET
 def web():
-  s = socket.socket()
+  s = socket.socket(family)
   s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
   s.bind((addr, 8080))
   s.listen(128)
@@ -140,7 +173,7 @@ def web():
     c.sendall(f"{name} {peer[0]}\n".encode())
     c.close()
 def bulk():
-  s = socket.socket()
+  s = socket.socket(family)
   s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
   s.bind((addr, 8082))
   s.listen(16)
@@ -177,7 +210,8 @@ except OSError:
 print(n)
 """
 
-# On R: every IPv4 frame on its two interfaces for `secs`, as JSON.
+# On R: every IPv4 frame on its two interfaces for `secs`, as JSON, and
+# every IPv6 one's addresses (none should cross: the underlay is IPv4).
 SNIFF = r"""
 import json, select, socket, struct, sys, time
 secs = float(sys.argv[1])
@@ -192,7 +226,14 @@ while time.time() < end:
   r, _, _ = select.select(socks, [], [], 0.1)
   for s in r:
     f, a = s.recvfrom(65535)
-    if a[2] == 4 or len(f) < 34 or f[12:14] != b"\x08\x00":
+    if a[2] == 4:
+      continue
+    if len(f) >= 54 and f[12:14] == b"\x86\xdd":
+      out.append({"src": socket.inet_ntop(socket.AF_INET6, f[22:38]),
+                  "dst": socket.inet_ntop(socket.AF_INET6, f[38:54]),
+                  "proto": f[20]})
+      continue
+    if len(f) < 34 or f[12:14] != b"\x08\x00":
       continue
     ihl = (f[14] & 15) * 4
     src, dst = socket.inet_ntoa(f[26:30]), socket.inet_ntoa(f[30:34])
@@ -208,6 +249,11 @@ while time.time() < end:
         if len(inner) >= 34 and inner[12:14] == b"\x08\x00":
           rec["inner_src"] = socket.inet_ntoa(inner[26:30])
           rec["inner_dst"] = socket.inet_ntoa(inner[30:34])
+        elif len(inner) >= 54 and inner[12:14] == b"\x86\xdd":
+          rec["inner_src"] = socket.inet_ntop(socket.AF_INET6,
+                                              inner[22:38])
+          rec["inner_dst"] = socket.inet_ntop(socket.AF_INET6,
+                                              inner[38:54])
     out.append(rec)
 print(json.dumps(out))
 """
@@ -280,7 +326,7 @@ def fetch(ns, addr, port=8080):
 
 
 def ping(ns, addr):
-  """Whether one ping from `ns` to `addr` is answered."""
+  """Whether one ping from `ns` to `addr` (either family) is answered."""
   return sh("ip", "netns", "exec", ns, "ping", "-c", "1", "-W", "2", addr,
             check=False, quiet=True).returncode == 0
 
@@ -351,7 +397,7 @@ class Fd:
     """`attach endpoint` with the pod's identity, address and MAC."""
     ns, _node, dev, addr, ident = PODS[pod]
     return self.ask("attach", {"ifname": dev, "ident": ident,
-                               "zone": "pods", "addrs": [addr],
+                               "zone": "pods", "addrs": [addr, PODS6[pod]],
                                "mac": mac(ns, "eth0")})
 
   def batch(self, *ops):
@@ -378,6 +424,12 @@ def node_map():
   return out
 
 
+def node_map6():
+  """Both nodes' IPv6 podCIDRs, each mapped to its node's IPv4 address:
+  the underlay stays IPv4."""
+  return [f"{CIDR6[node]}={ADDR[node]}" for node in (NODE_A, NODE_B)]
+
+
 def build_network():
   """Two nodes on two subnets of R, the pods, their servers, and each
   node's VXLAN device with the other node's podCIDR routed into it."""
@@ -396,6 +448,8 @@ def build_network():
     sh("ip", "-n", ns, "link", "set", "up0", "up")
     sh("ip", "-n", ns, "route", "add", "default", "via", rip)
     sh("ip", "netns", "exec", ns, "sysctl", "-qw", "net.ipv4.ip_forward=1")
+    sh("ip", "netns", "exec", ns, "sysctl", "-qw",
+       "net.ipv6.conf.all.forwarding=1")
     for key in ("all", "default"):
       sh("ip", "netns", "exec", ns, "sysctl", "-qw",
          f"net.ipv4.conf.{key}.rp_filter=0")
@@ -408,6 +462,9 @@ def build_network():
      A_IP)
   sh("ip", "-n", NODE_B, "route", "add", CIDR[NODE_A], "dev", VXLAN, "src",
      B_IP)
+  # And the other's IPv6 pods, into the same device.
+  sh("ip", "-n", NODE_A, "-6", "route", "add", CIDR6[NODE_B], "dev", VXLAN)
+  sh("ip", "-n", NODE_B, "-6", "route", "add", CIDR6[NODE_A], "dev", VXLAN)
   for name, (ns, node, dev, addr, _ident) in PODS.items():
     sh("ip", "link", "add", dev, "mtu", MTU, "netns", node, "type", "veth",
        "peer", "name", "eth0", "mtu", MTU, "netns", ns)
@@ -423,9 +480,25 @@ def build_network():
        mac(ns, "eth0"), "dev", dev, "nud", "permanent")
     sh("ip", "-n", ns, "neigh", "replace", GATEWAY, "lladdr",
        mac(node, dev), "dev", "eth0", "nud", "permanent")
-    servers.append(subprocess.Popen(
-        ["ip", "netns", "exec", ns, sys.executable, "-c", SERVER, name,
-         addr], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    # The pod's IPv6, as f-cni gives it: a /128, the link-local gateway
+    # with a permanent neighbour, and the node's /128 route and
+    # neighbour for the pod.
+    addr6 = PODS6[name]
+    sh("ip", "-n", ns, "-6", "addr", "add", f"{addr6}/128", "dev", "eth0",
+       "nodad")
+    sh("ip", "-n", ns, "-6", "route", "add", GATEWAY6, "dev", "eth0")
+    sh("ip", "-n", ns, "-6", "route", "add", "default", "via", GATEWAY6,
+       "dev", "eth0")
+    sh("ip", "-n", ns, "-6", "neigh", "replace", GATEWAY6, "lladdr",
+       mac(node, dev), "dev", "eth0", "nud", "permanent")
+    sh("ip", "-n", node, "-6", "route", "replace", f"{addr6}/128", "dev",
+       dev)
+    sh("ip", "-n", node, "-6", "neigh", "replace", addr6, "lladdr",
+       mac(ns, "eth0"), "dev", dev, "nud", "permanent")
+    for a in (addr, addr6):
+      servers.append(subprocess.Popen(
+          ["ip", "netns", "exec", ns, sys.executable, "-c", SERVER, name,
+           a], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
   time.sleep(0.5)
   return servers
 
@@ -480,12 +553,17 @@ def run(mode):
     # Node A's ipcache: its own pods and B's. Node B's: its own pod
     # only. Both: the node map, and frontend's selector.
     wa = a.batch(("add", "nodes", node_map()),
+                 ("add", "nodes6", node_map6()),
                  ("add", "frontend", [str(FRONTEND)]),
                  ("add", "ipcache", [f"{p[3]}/32={p[4]}"
-                                     for p in PODS.values()]))
+                                     for p in PODS.values()]),
+                 ("add", "ipcache6", [f"{PODS6[n]}/128={p[4]}"
+                                      for n, p in PODS.items()]))
     wb = b.batch(("add", "nodes", node_map()),
+                 ("add", "nodes6", node_map6()),
                  ("add", "frontend", [str(FRONTEND)]),
-                 ("add", "ipcache", [f"{pb_ip}/32={API}"]))
+                 ("add", "ipcache", [f"{pb_ip}/32={API}"]),
+                 ("add", "ipcache6", [f"{PODS6['pb']}/128={API}"]))
     results["0. both fds up, pods attached, tables written"] = (
         started and attached and wa.get("ok") is True
         and wb.get("ok") is True,
@@ -571,7 +649,47 @@ def run(mode):
         and b.compiles() == loads,
         f"removed={cut} restored={again} reloads {loads}->{b.compiles()}")
 
-    # 9. The tallies.
+    # 10 and 11. IPv6 through the same tunnel, watched from R.
+    pb6, pa6 = PODS6["pb"], PODS6["pa"]
+    seen = sniff(4)
+    got6 = fetch(pa, pb6)
+    frames = seen()
+    vx = [f for f in frames if f.get("dport") == 8472]
+    there = [f for f in vx if f.get("inner_src") == pa6]
+    back = [f for f in vx if f.get("inner_src") == pb6]
+    leaked6 = [f for f in frames if ":" in f["src"]
+               and f["src"].startswith("fd00:10:244")]
+    results["10. frontend -> api over IPv6 across the nodes connects, and "
+            "api sees the pod's IPv6 address"] = (
+        got6 == ("pb", pa6), f"answer={got6}")
+    results["11. R carried IPv6 inside IPv4 VXLAN between the nodes, VNI "
+            "= the sender's identity, no pod IPv6 address outside"] = (
+        bool(there) and bool(back) and not leaked6
+        and all(f["src"] == A_IP and f["dst"] == B_IP
+                and f["vni"] == FRONTEND for f in there)
+        and all(f["src"] == B_IP and f["dst"] == A_IP and f["vni"] == API
+                for f in back),
+        f"{len(there)} A->B, {len(back)} B->A, {len(leaked6)} leaked; "
+        f"e.g. {there[:1]}")
+
+    # 12. The other pod over IPv6, whatever B's ipcache6 says.
+    po6 = PODS6["pother"]
+    denied6 = fetch(po, pb6)
+    lie6 = b.batch(("add", "ipcache6", [f"{po6}/128={FRONTEND}"]))
+    still6 = fetch(po, pb6)
+    b.batch(("del", "ipcache6", [f"{po6}/128"]))
+    results["12. a pod the policy does not name is refused over IPv6, even "
+            "with B's ipcache6 claiming it is frontend"] = (
+        denied6 is None and lie6.get("ok") is True and still6 is None,
+        f"refused={denied6 is None} ipcache6 lie={lie6.get('ok') or lie6} "
+        f"then={still6}")
+
+    # 13. ping6, both ways.
+    q1, q2 = ping(pa, pb6), ping(pb, pa6)
+    results["13. ping6 across the nodes, both ways"] = (
+        q1 and q2, f"a->b={q1} b->a={q2}")
+
+    # 9. The tallies, after both families crossed.
     sa, sb = a.tun_stats(), b.tun_stats()
     results["9. each fd counted what it encapsulated and decapsulated"] = (
         sa.get("encapsulated", 0) > 0 and sa.get("decapsulated", 0) > 0
@@ -601,8 +719,8 @@ def main(modes):
     for name, (passed, detail) in results.items():
       print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
       ok &= passed
-    # Ten checks, 0 to 9. Fewer means one never ran.
-    ok &= len(results) == 10
+    # Fourteen checks, 0 to 13. Fewer means one never ran.
+    ok &= len(results) == 14
   return 0 if ok else 1
 
 
