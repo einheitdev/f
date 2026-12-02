@@ -2621,14 +2621,38 @@ MTU: the outer IPv4, UDP and VXLAN headers and the inner Ethernet header are 50 
 ### IPv6 over the tunnel: `tunnel6`
 
 ```fwl
-table nodes6 {                      # the IPv6 node map
-  kind = cidr6
-  value = ipv4                      # IPv6 podCIDR or node address -> the node's IPv4 endpoint
+table nodes {                       # the IPv4 node map, as above
+  kind = cidr4
+  value = ipv4
+  max = 8192
+  source = "/var/lib/f/tables/nodes.txt"
+  writable = true
+}
+
+table nodes6 {                      # the IPv6 node map: IPv6 podCIDR or
+  kind = cidr6                      # node address -> the node's IPv4
+  value = ipv4                      # tunnel endpoint
   max = 8192
   source = "/var/lib/f/tables/nodes6.txt"
   writable = true
 }
 
+table ipcache6 {
+  kind = cidr6
+  value = ident
+  max = 65536
+  source = "/var/lib/f/tables/ipcache6.txt"
+  writable = true
+}
+
+table s_frontend {
+  kind = ident
+  max = 1024
+  source = "/var/lib/f/tables/s_frontend.txt"
+  writable = true
+}
+
+endpoints pods
 endpoints overlay { tunnel = nodes tunnel6 = nodes6 }
 
 @tc_egress(pods)                    # a remote IPv6 sender, as its node carried it
