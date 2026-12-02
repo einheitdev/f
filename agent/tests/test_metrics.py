@@ -108,6 +108,29 @@ def test_every_name_is_f_prefixed_and_every_counter_ends_in_total():
     assert (kind == "counter") == name.endswith("_total"), name
     assert help_text.endswith("."), name
 
+def test_every_gauge_the_agent_sets_is_in_the_catalogue():
+  """A gauge set by name and missing from the catalogue fails every scrape
+  with a 500 (render refuses it): f_agent_last_sync_seconds and the
+  Services table gauges once did, from their first pass on."""
+  src = pathlib.Path(metrics.__file__).resolve().parent
+  names = set()
+  for f in src.glob("*.py"):
+    names |= set(re.findall(r'stats\.set\(\s*"([a-z_0-9]+)"',
+                            f.read_text(encoding="utf-8")))
+  assert names, "no stats.set calls found"
+  missing = sorted(n for n in names
+                   if f"f_agent_{n}" not in metrics.CATALOGUE)
+  assert not missing, f"set but not in the catalogue: {missing}"
+
+def test_a_scrape_renders_after_a_pass_set_every_gauge():
+  stats = metrics.AgentStats()
+  stats.set("last_sync_seconds", 0.1)
+  stats.set("services_unprogrammed", 0)
+  stats.set("service_table_size", 4096, table="services")
+  stats.set("service_table_wanted", 10, table="services")
+  text = metrics.render(stats.samples())
+  assert "f_agent_last_sync_seconds 0.1" in text
+
 def test_every_metric_is_documented():
   doc = (DOCS / "observability.md").read_text(encoding="utf-8")
   missing = [n for n in metrics.CATALOGUE if f"`{n}`" not in doc]

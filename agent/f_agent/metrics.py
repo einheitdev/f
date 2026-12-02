@@ -149,6 +149,18 @@ CATALOGUE = {
                                 "port each) in fd's tables, by family."),
   "f_agent_service_backends": (GAUGE, "Service backends in fd's tables, "
                                "by family."),
+  "f_agent_service_table_size": (GAUGE, "Each Services table's size "
+                                 "(max) in the policy the agent "
+                                 "planned, by table."),
+  "f_agent_service_table_wanted": (GAUGE, "The entries each Services "
+                                   "table would hold with every Service "
+                                   "in it, by table."),
+  "f_agent_services_unprogrammed": (GAUGE, "Services left out of this "
+                                    "node's tables because a table at "
+                                    "services-max cannot hold them."),
+  "f_agent_last_sync_seconds": (GAUGE, "How long the last pass took, "
+                                "translation and table writes, in "
+                                "seconds."),
   "f_agent_scrape_errors_total": (COUNTER, "Scrapes that could not read "
                                   "part of fd's state, by what (status, "
                                   "endpoints, tables, counters)."),
