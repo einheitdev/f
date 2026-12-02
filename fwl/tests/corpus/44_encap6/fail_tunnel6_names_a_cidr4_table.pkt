@@ -1,0 +1,16 @@
+name: "tunnel6 is the IPv6 node map: a cidr4 table is refused"
+source_fw: |
+  table nodes6 {
+    kind = cidr4
+    value = ipv4
+    max = 8
+    source = "nodes6.txt"
+  }
+  endpoints overlay { tunnel6 = nodes6 }
+
+test_packet:
+  builder: tcp6(src_ip="fd00::1", dst_port=80)
+
+expected:
+  compiles: false
+  compile_error_pattern: "kind = cidr6 \\(or ipv6\\) with value = ipv4"

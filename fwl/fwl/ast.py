@@ -383,8 +383,8 @@ class Comparison:
   lookup: "TableRef | EndpointRef | None" = None
   # `ident(pkt.src_ip, t, tunnel)` (§ Encapsulation): the identity a
   # tunnel carried for this packet, when it arrived through one, and
-  # the table's otherwise. Only on `ident()` of `pkt.src_ip`, only in a
-  # tc block.
+  # the table's otherwise. Only on `ident()` of `pkt.src_ip` or
+  # `pkt.src_ip6`, only in a tc block.
   carried: bool = False
 
 
@@ -852,6 +852,14 @@ class EndpointsDecl:
   # decapsulated, checks the inner source against the node it came
   # from, and stamps the carried identity on the packet before its rules.
   tunnel: "TableRef | None" = None
+  # IPv6 over the tunnel (`{ tunnel6 = <table> }`): the same for an
+  # IPv6 inner packet, with the IPv6 node map -- a `cidr6`/`ipv6` table
+  # with `value = ipv4`, each node's IPv6 podCIDR and IPv6 address
+  # mapped to the node's (IPv4) tunnel endpoint. The underlay family is
+  # the node map's value family. A zone that names `tunnel`, `tunnel6`
+  # or both is a tunnel zone; each family crosses only if its map is
+  # named.
+  tunnel6: "TableRef | None" = None
   # Socket-level Services (`{ sockets = host }`): the zone's frontends
   # are also translated for the node's own sockets -- the node's
   # processes and hostNetwork pods -- by cgroup programs at connect and
@@ -869,6 +877,17 @@ class EndpointsDecl:
   # nothing: the zone's objects are what they were without it.
   drop_events: int = 0
   drop_events_span: "Span | None" = None
+
+  @property
+  def is_tunnel(self) -> bool:
+    """True when the zone's endpoint is a tunnel device (`tunnel`,
+    `tunnel6` or both)."""
+    return self.tunnel is not None or self.tunnel6 is not None
+
+  @property
+  def tunnel_maps(self) -> tuple:
+    """The node maps the zone names, IPv4's first."""
+    return tuple(r for r in (self.tunnel, self.tunnel6) if r is not None)
 
   @property
   def translates_addresses(self) -> bool:
@@ -981,14 +1000,17 @@ TABLE_ADDRESS_KINDS: frozenset[str] = frozenset(
 
 # The value types a table may carry (`value = ...`): a u32 identity,
 # read with `ident(...)`, and an IPv4 address -- a tunnel endpoint, read
-# by an endpoints zone's `tunnel` (the node map: podCIDR -> the node
-# that holds it). Both are four bytes, a host-order u32 in the map. A
-# table with no `value` is a set and answers only `in`.
+# by an endpoints zone's `tunnel` or `tunnel6` (the node map: podCIDR ->
+# the node that holds it). Both are four bytes, a host-order u32 in the
+# map. A table with no `value` is a set and answers only `in`.
 TABLE_VALUE_TYPES: tuple[str, ...] = ("ident", "ipv4")
 
-# The kinds that may carry an IPv4 value: the node map is keyed by the
-# IPv4 prefixes and addresses of the cluster.
-TABLE_ADDR_VALUE_KINDS: frozenset[str] = frozenset({"cidr4", "ipv4"})
+# The kinds that may carry an IPv4 value: the node maps, keyed by the
+# IPv4 (`tunnel`) or IPv6 (`tunnel6`) prefixes and addresses of the
+# cluster, each mapped to a node's IPv4 tunnel endpoint.
+TABLE_ADDR_VALUE_KINDS: frozenset[str] = frozenset(
+  {"cidr4", "ipv4", "cidr6", "ipv6"}
+)
 
 # Encapsulation (FWL_V04_SPEC.md § Encapsulation). The reserved
 # identities a tunnel treats specially: a node's own traffic is carried

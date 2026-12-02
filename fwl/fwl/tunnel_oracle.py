@@ -285,6 +285,23 @@ def _encap(request, libbpf, obj, prog_fd, peer, packet) -> dict:
     rx.close()
 
 
+def _inner_destination(packet: bytes) -> tuple:
+  """(family, destination, protocol) of an untagged inner frame, or
+  (None, None, None) for anything else."""
+  if len(packet) >= 34 and packet[12:14] == b"\x08\x00":
+    return 4, socket.inet_ntoa(packet[30:34]), packet[23]
+  if len(packet) >= 54 and packet[12:14] == b"\x86\xdd":
+    return 6, socket.inet_ntop(socket.AF_INET6, packet[38:54]), packet[20]
+  return None, None, None
+
+
+def _enable_ipv6(dev: str) -> None:
+  """IPv6 on `dev` alone, with no address of its own and no DAD."""
+  for key, value in (("addr_gen_mode", "1"), ("accept_dad", "0"),
+                     ("disable_ipv6", "0")):
+    _sysctl(f"net.ipv6.conf.{dev}.{key}", value)
+
+
 def _decap(request, libbpf, obj, prog_fd, peer, packet, socks,
            observers) -> tuple[dict | None, bytes | None, list]:
   """Attach at ingress, send the frame in VXLAN from the peer, observe.
@@ -296,14 +313,24 @@ def _decap(request, libbpf, obj, prog_fd, peer, packet, socks,
   _attach(libbpf, prog_fd, dev, _BPF_TCX_INGRESS)
   key = request["tunnel"]
   # Whatever reaches the stack is for an address of this node's.
-  inner_dst = socket.inet_ntoa(packet[30:34]) if len(packet) >= 34 else None
-  proto = packet[23] if len(packet) >= 24 else None
+  family, inner_dst, proto = _inner_destination(packet)
   raw = None
-  if inner_dst and proto in (1, 6, 17):
+  if family == 4 and proto in (1, 6, 17):
     epo._sh("ip", "link", "add", _DUMMY, "type", "dummy")
     epo._sh("ip", "addr", "add", f"{inner_dst}/32", "dev", _DUMMY)
     epo._sh("ip", "link", "set", _DUMMY, "up")
     raw = socket.socket(socket.AF_INET, socket.SOCK_RAW, proto)
+  elif family == 6 and proto in (6, 17, 58):
+    # IPv6 is off in the node (no DAD or RS chatter); the device the
+    # packet arrives on and the one holding its destination need it.
+    epo._sh("ip", "link", "add", _DUMMY, "type", "dummy")
+    for dev in (_DEV, _DUMMY):
+      _enable_ipv6(dev)
+    epo._sh("ip", "-6", "addr", "add", f"{inner_dst}/128", "dev", _DUMMY,
+            "nodad")
+    epo._sh("ip", "link", "set", _DUMMY, "up")
+    raw = socket.socket(socket.AF_INET6, socket.SOCK_RAW, proto)
+  if raw is not None:
     raw.setsockopt(socket.SOL_SOCKET, _SO_RCVMARK, 1)
     raw.setblocking(False)
   remote = (str(ipaddress.IPv4Address(key["remote"]))

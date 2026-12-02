@@ -4050,13 +4050,16 @@ def _tunnel_zone(program) -> "ast.EndpointsDecl | None":
   if not hook.is_tc:
     return None
   return next((e for e in getattr(program, "endpoints", ())
-               if e.name == hook.interface and e.tunnel is not None), None)
+               if e.name == hook.interface and e.is_tunnel), None)
 
 
-def tunnel_node(addr: int, decl, table_data) -> int:
+def tunnel_node(addr: int, decl, table_data, family: int = 4) -> int:
   """The node map's value for `addr`: the tunnel endpoint of the node
-  that holds it, as an int, or 0 when no entry covers it."""
-  ref = decl.tunnel
+  that holds it, as an int, or 0 when no entry covers it. `family` 6
+  asks the IPv6 node map (`tunnel6`)."""
+  ref = decl.tunnel6 if family == 6 else decl.tunnel
+  if ref is None:
+    return 0
   entries = []
   for text in table_data.get(ref.resolved, ()):
     e = table_entries.parse(ref.kind, ref.value, text)
@@ -4067,7 +4070,7 @@ def tunnel_node(addr: int, decl, table_data) -> int:
 
 
 def _tunnel_ipv4(packet: dict[str, Any]) -> bool:
-  """Whether the frame is untagged IPv4, the one thing a tunnel takes."""
+  """Whether the frame is untagged IPv4."""
   if "vlan_id" in packet:
     return False
   if packet.get("ether_type") not in (None, 0x0800):
@@ -4075,21 +4078,54 @@ def _tunnel_ipv4(packet: dict[str, Any]) -> bool:
   return packet.get("src_ip") is not None and packet.get("dst_ip") is not None
 
 
+def _tunnel_ipv6(packet: dict[str, Any]) -> bool:
+  """Whether the frame is untagged IPv6."""
+  if "vlan_id" in packet:
+    return False
+  if packet.get("ether_type") not in (None, 0x86DD):
+    return False
+  return (packet.get("src_ip6") is not None
+          and packet.get("dst_ip6") is not None)
+
+
+def _tunnel_family(packet: dict[str, Any], decl) -> int | None:
+  """4 or 6: the family a tunnel zone carries this frame as, or None
+  when it carries it not at all -- not untagged IP, or a family whose
+  node map the zone does not name (`tunnel` for IPv4, `tunnel6` for
+  IPv6)."""
+  if decl.tunnel is not None and _tunnel_ipv4(packet):
+    return 4
+  if decl.tunnel6 is not None and _tunnel_ipv6(packet):
+    return 6
+  return None
+
+
+def _tunnel_addrs(packet: dict[str, Any], family: int) -> tuple[int, int]:
+  """(source, destination) of the frame in `family`, as ints."""
+  if family == 6:
+    return (_ipv6_to_int(packet["src_ip6"]), _ipv6_to_int(packet["dst_ip6"]))
+  return _ipv4_to_int(packet["src_ip"]), _ipv4_to_int(packet["dst_ip"])
+
+
 def decapsulate(packet: dict[str, Any], decl, table_data,
                 key: dict | None) -> TunnelOutcome:
   """The tunnel zone's @tc_ingress step, before its rules.
 
-  A packet with no key is refused (`no_key`), as is one that is not
-  untagged IPv4. The inner source must be an address the node map files
-  under the very node the key names as the sender (`bad_source`), and
-  the identity may be neither 0 nor HOST, which is the receiving node's
-  own (`bad_ident`). Otherwise the identity is stamped.
+  A packet with no key is refused (`no_key`), as is one the zone does
+  not carry: not untagged IP, or IPv4 without `tunnel`, IPv6 without
+  `tunnel6` (`not_ip`). The inner source must be an address its
+  family's node map files under the very node the key names as the
+  sender (`bad_source`), and the identity may be neither 0 nor HOST,
+  which is the receiving node's own (`bad_ident`). Otherwise the
+  identity is stamped.
   """
   if key is None:
     return TunnelOutcome("no_key", XdpAction.DROP)
-  if not _tunnel_ipv4(packet):
+  family = _tunnel_family(packet, decl)
+  if family is None:
     return TunnelOutcome("not_ip", XdpAction.DROP)
-  snode = tunnel_node(_ipv4_to_int(packet["src_ip"]), decl, table_data)
+  src, _dst = _tunnel_addrs(packet, family)
+  snode = tunnel_node(src, decl, table_data, family)
   if not snode or snode != key["remote"]:
     return TunnelOutcome("bad_source", XdpAction.DROP)
   ident = key["ident"]
@@ -4102,20 +4138,34 @@ def encapsulate(packet: dict[str, Any], decl, table_data,
                 endpoints) -> TunnelOutcome:
   """The tunnel zone's @tc_egress step, after its rules passed a packet.
 
-  The destination's node from the node map (`no_node` without one); the
-  sender's identity: REMOTE_NODE for an address the node map files under
-  itself (a node's own), else the identity `fd` recorded for the local
-  endpoint that owns the source (`no_source` for neither). A destination
-  on the sender's own node is a loop (`local`).
+  The destination's node from its family's node map (`no_node` without
+  one); the sender's identity. IPv4: REMOTE_NODE for an address the node
+  map files under itself (a node's own), else the identity `fd` recorded
+  for the local endpoint that owns the source (`no_source` for neither).
+  IPv6, whose node map's values are IPv4 and so never the address
+  itself: the identity of the local endpoint that owns the source
+  unless that is HOST (the uplink's record of the node's own address),
+  else REMOTE_NODE for a source the IPv6 node map covers, else
+  `no_source`. A destination on the sender's own node is a loop
+  (`local`).
   """
-  if not _tunnel_ipv4(packet):
+  family = _tunnel_family(packet, decl)
+  if family is None:
     return TunnelOutcome("not_ip", XdpAction.DROP)
-  src = _ipv4_to_int(packet["src_ip"])
-  node = tunnel_node(_ipv4_to_int(packet["dst_ip"]), decl, table_data)
+  src, dst = _tunnel_addrs(packet, family)
+  node = tunnel_node(dst, decl, table_data, family)
   if not node:
     return TunnelOutcome("no_node", XdpAction.DROP)
-  snode = tunnel_node(src, decl, table_data)
-  if snode and snode == src:
+  snode = tunnel_node(src, decl, table_data, family)
+  if family == 6:
+    ep = _local_endpoint6(src, endpoints)
+    if ep is not None and ep.ident != ast.IDENT_HOST:
+      ident = ep.ident
+    elif snode:
+      ident = ast.IDENT_REMOTE_NODE
+    else:
+      return TunnelOutcome("no_source", XdpAction.DROP)
+  elif snode and snode == src:
     ident = ast.IDENT_REMOTE_NODE
   else:
     ep = _local_endpoint(src, endpoints)

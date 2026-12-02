@@ -1,0 +1,35 @@
+name: "the carried identity is the answer even where ipcache6 says a member"
+source_fw: |
+  table ipcache6 {
+    kind = cidr6
+    value = ident
+    max = 256
+    source = "/var/lib/f/tables/ipcache6.txt"
+    writable = true
+  }
+  table s_peer {
+    kind = ident
+    max = 64
+    source = "/var/lib/f/tables/s_peer.txt"
+    writable = true
+  }
+
+  endpoints pods
+
+  @tc_egress(pods)
+  allow if ident(pkt.src_ip6, ipcache6, tunnel) in s_peer
+  drop
+
+hook: tc_egress
+endpoint_ident: 300
+carried_ident: 500
+table_data:
+  ipcache6: ["fd00:10:244:1::20/128=400"]
+  s_peer: ["400"]
+
+test_packet:
+  builder: tcp6(src_ip="fd00:10:244:1::20", dst_ip="fd00:10:244::10", src_port=40000, dst_port=80, syn=true)
+
+expected:
+  bpf_action: drop
+  carried_ident: 500

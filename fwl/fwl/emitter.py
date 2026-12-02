@@ -5376,13 +5376,191 @@ def tun_stat_names(c_source: str) -> dict[int, str]:
   }
 
 
+# IPv6 over the tunnel (`tunnel6 = <table>`): the IPv6 node map is a
+# cidr6/ipv6 table valued with the node's IPv4 tunnel endpoint, so the
+# key is built exactly as for IPv4. A zone with `tunnel6` gets the
+# helpers below, one branch per family it names; a zone with `tunnel`
+# alone keeps the templates above, byte for byte.
+_TUN_NODE6_TEMPLATE = """\
+// The IPv6 node map: the tunnel endpoint (host order) of the node that
+// holds IPv6 address `a`, or 0.
+static __always_inline __u32 fwl_tun_node6(const struct in6_addr *a) {{
+  __u64 hi = ((__u64)bpf_ntohl(a->s6_addr32[0]) << 32) |
+             bpf_ntohl(a->s6_addr32[1]);
+  __u64 lo = ((__u64)bpf_ntohl(a->s6_addr32[2]) << 32) |
+             bpf_ntohl(a->s6_addr32[3]);
+  return fwl_tbl_{table_id}_ident_v6(hi, lo);
+}}
+"""
+
+_TUN_OUT46_HEAD = """\
+// @tc_egress of the tunnel zone, behind every pass of its rules: give
+// the packet the key the device encapsulates it with.
+static __always_inline int fwl_tun_out(struct __sk_buff *ctx) {
+  void *data = (void *)(long)ctx->data;
+  void *data_end = (void *)(long)ctx->data_end;
+  struct ethhdr *eth = data;
+  if ((void *)(eth + 1) > data_end || ctx->vlan_present)
+    return fwl_tun_drop(FWL_TUN_STAT_NOT_IP);
+  __u32 node;
+  __u32 snode;
+  __u32 id;
+"""
+
+_TUN_OUT46_V4 = """\
+  if (eth->h_proto == bpf_htons(ETH_P_IP)) {{
+    struct iphdr *ip = (void *)(eth + 1);
+    if ((void *)(ip + 1) > data_end)
+      return fwl_tun_drop(FWL_TUN_STAT_NOT_IP);
+    __u32 src = bpf_ntohl(ip->saddr);
+    node = fwl_tun_node(bpf_ntohl(ip->daddr));
+    if (!node) return fwl_tun_drop(FWL_TUN_STAT_NO_NODE);
+    snode = fwl_tun_node(src);
+    if (snode && snode == src) {{
+      // A node's own address: this node, as the receiver will call it.
+      id = {remote_node}u;
+    }} else {{
+      __be32 s4 = ip->saddr;
+      struct fwl_ep_addr *ep = bpf_map_lookup_elem(&fwl_ep_addr4, &s4);
+      if (!ep) return fwl_tun_drop(FWL_TUN_STAT_NO_SOURCE);
+      id = ep->ident;
+    }}
+  }} else """
+
+_TUN_OUT46_V6 = """\
+  if (eth->h_proto == bpf_htons(ETH_P_IPV6)) {{
+    struct ipv6hdr *ip6 = (void *)(eth + 1);
+    if ((void *)(ip6 + 1) > data_end)
+      return fwl_tun_drop(FWL_TUN_STAT_NOT_IP);
+    node = fwl_tun_node6(&ip6->daddr);
+    if (!node) return fwl_tun_drop(FWL_TUN_STAT_NO_NODE);
+    snode = fwl_tun_node6(&ip6->saddr);
+    struct fwl_ep_key6 k6 = {{}};
+    __builtin_memcpy(k6.addr, &ip6->saddr, 16);
+    struct fwl_ep_addr *ep = bpf_map_lookup_elem(&fwl_ep_addr6, &k6);
+    if (ep && ep->ident != {host}u) {{
+      id = ep->ident;
+    }} else if (snode) {{
+      // A node's own address (the uplink records it as host, or not at
+      // all): this node, as the receiver will call it. The value is the
+      // node's IPv4 endpoint, so IPv4's "maps to itself" cannot say it.
+      id = {remote_node}u;
+    }} else {{
+      return fwl_tun_drop(FWL_TUN_STAT_NO_SOURCE);
+    }}
+  }} else """
+
+_TUN_OUT46_TAIL = """\
+  {{
+    return fwl_tun_drop(FWL_TUN_STAT_NOT_IP);
+  }}
+  // Into the tunnel and back to this very node: a route that should
+  // not exist, and a loop if it did.
+  if (snode && snode == node) return fwl_tun_drop(FWL_TUN_STAT_LOCAL);
+  if (id == 0 || id > FWL_TUN_IDENT_MAX)
+    return fwl_tun_drop(FWL_TUN_STAT_BAD_IDENT);
+  struct bpf_tunnel_key key = {{}};
+  key.remote_ipv4 = node;
+  key.tunnel_id = id;
+  key.tunnel_ttl = 64;
+  if (bpf_skb_set_tunnel_key(ctx, &key, sizeof(key), 0))
+    return fwl_tun_drop(FWL_TUN_STAT_ERROR);
+  fwl_tun_stat(FWL_TUN_STAT_ENCAPSULATED);
+  return XDP_PASS;
+}}
+
+static __always_inline int fwl_tun_out_r(struct __sk_buff *ctx, int r) {{
+  return r == XDP_PASS ? fwl_tun_out(ctx) : r;
+}}
+"""
+
+_TUN_IN46_HEAD = """\
+// @tc_ingress of the tunnel zone, before its rules: check what the
+// device decapsulated and stamp the identity it carried.
+static __always_inline int fwl_tun_in(struct __sk_buff *ctx) {
+  // Nothing from before the decapsulation speaks for the inner packet.
+  ctx->mark = 0;
+  struct bpf_tunnel_key key = {};
+  if (bpf_skb_get_tunnel_key(ctx, &key, sizeof(key), 0))
+    return fwl_tun_drop(FWL_TUN_STAT_NO_KEY);
+  void *data = (void *)(long)ctx->data;
+  void *data_end = (void *)(long)ctx->data_end;
+  struct ethhdr *eth = data;
+  if ((void *)(eth + 1) > data_end || ctx->vlan_present)
+    return fwl_tun_drop(FWL_TUN_STAT_NOT_IP);
+  // A node speaks for its own pods and its own address, nothing else.
+  __u32 snode;
+"""
+
+_TUN_IN46_V4 = """\
+  if (eth->h_proto == bpf_htons(ETH_P_IP)) {
+    struct iphdr *ip = (void *)(eth + 1);
+    if ((void *)(ip + 1) > data_end)
+      return fwl_tun_drop(FWL_TUN_STAT_NOT_IP);
+    snode = fwl_tun_node(bpf_ntohl(ip->saddr));
+  } else """
+
+_TUN_IN46_V6 = """\
+  if (eth->h_proto == bpf_htons(ETH_P_IPV6)) {
+    struct ipv6hdr *ip6 = (void *)(eth + 1);
+    if ((void *)(ip6 + 1) > data_end)
+      return fwl_tun_drop(FWL_TUN_STAT_NOT_IP);
+    snode = fwl_tun_node6(&ip6->saddr);
+  } else """
+
+_TUN_IN46_TAIL = """\
+  {{
+    return fwl_tun_drop(FWL_TUN_STAT_NOT_IP);
+  }}
+  if (!snode || snode != key.remote_ipv4)
+    return fwl_tun_drop(FWL_TUN_STAT_BAD_SOURCE);
+  __u32 id = key.tunnel_id;
+  if (id == 0 || id == {host}u || id > FWL_TUN_IDENT_MAX)
+    return fwl_tun_drop(FWL_TUN_STAT_BAD_IDENT);
+  ctx->mark = fwl_tun_mark(id);
+  // The inner destination MAC is the sending node's device's.
+  bpf_skb_change_type(ctx, 0 /* PACKET_HOST */);
+  fwl_tun_stat(FWL_TUN_STAT_DECAPSULATED);
+  return FWL_CONTINUE;
+}}
+"""
+
+
+def _tun_helpers46(e: ast.EndpointsDecl) -> str:
+  """The stats helpers and node map readers of a zone with `tunnel6`."""
+  helpers = _TUN_HELPERS_TEMPLATE.format(
+    table_id=e.tunnel.table_id if e.tunnel is not None else 0)
+  if e.tunnel is None:
+    # No IPv4 node map: keep the stats helpers, drop its reader.
+    helpers = helpers[:helpers.index("// The node map:")].rstrip() + "\n"
+  return helpers + "\n" + _TUN_NODE6_TEMPLATE.format(
+    table_id=e.tunnel6.table_id)
+
+
 def _emit_tunnel(e: ast.EndpointsDecl, hook: str) -> tuple[str, str]:
   """(declarations, helpers) for a tc object of a tunnel zone."""
-  helpers = _TUN_HELPERS_TEMPLATE.format(table_id=e.tunnel.table_id)
+  if e.tunnel6 is None:
+    helpers = _TUN_HELPERS_TEMPLATE.format(table_id=e.tunnel.table_id)
+    if hook == ast.HOOK_TC_INGRESS:
+      helpers += _TUN_IN_TEMPLATE.format(host=ast.IDENT_HOST)
+    else:
+      helpers += _TUN_OUT_TEMPLATE.format(
+        remote_node=ast.IDENT_REMOTE_NODE)
+    return _TUN_DECL, helpers
+  helpers = _tun_helpers46(e) + "\n"
+  v4 = e.tunnel is not None
   if hook == ast.HOOK_TC_INGRESS:
-    helpers += _TUN_IN_TEMPLATE.format(host=ast.IDENT_HOST)
+    head = _TUN_IN46_HEAD
+    branches = ([_TUN_IN46_V4] if v4 else []) + [
+      _TUN_IN46_V6, _TUN_IN46_TAIL.format(host=ast.IDENT_HOST)]
   else:
-    helpers += _TUN_OUT_TEMPLATE.format(remote_node=ast.IDENT_REMOTE_NODE)
+    fmt = {"remote_node": ast.IDENT_REMOTE_NODE, "host": ast.IDENT_HOST}
+    head = _TUN_OUT46_HEAD
+    branches = ([_TUN_OUT46_V4.format(**fmt)] if v4 else []) + [
+      _TUN_OUT46_V6.format(**fmt), _TUN_OUT46_TAIL.format()]
+  # One `if ... else if ... else` chain: each branch after the first
+  # continues the line its predecessor's `else ` left open.
+  helpers += head + branches[0] + "".join(b[2:] for b in branches[1:])
   return _TUN_DECL, helpers
 
 
@@ -7832,6 +8010,10 @@ def _emit_ident_compare(cmp: ast.Comparison) -> str:
     gate = "v6_ok"
     hi_var, lo_var = _IP6_FIELD_TO_C[cmp.field.name]
     read = f"fwl_tbl_{table.table_id}_ident_v6({hi_var}, {lo_var})"
+    if cmp.carried:
+      # The same for an IPv6 sender (`tunnel6`).
+      read = (f"({{ __u32 _fwl_c; fwl_tun_carried(ctx, &_fwl_c) ? _fwl_c "
+              f": {read}; }})")
   operand = cmp.operand
   if cmp.op in ("==", "!="):
     test = f"_fwl_id {cmp.op} {operand.value}u"  # type: ignore[union-attr]
@@ -9567,7 +9749,7 @@ def _emit_zone_source(
   # encapsulating, the address maps who sent a packet.
   tun_zone = next(
     (e for e in (endpoints or ())
-     if target.is_tc and e.name == zone_name and e.tunnel is not None),
+     if target.is_tc and e.name == zone_name and e.is_tunnel),
     None)
   ep_addr_decl = (_maybe_pin(_EP_ADDR_DECL, pinned_shared)
                   if (deliveries or guarded or masq_zone is not None
@@ -9673,11 +9855,12 @@ def _emit_zone_source(
   if tun_zone is not None:
     tun_decl, tun_helpers = _emit_tunnel(tun_zone, zp.hook.kind)
     tun_decl = _maybe_pin(tun_decl, pinned_shared)
-    tref = tun_zone.tunnel
-    if all(r.table_id != tref.table_id for r in _collect_table_refs(units)):
-      table_block += "\n" + _emit_fed_table(
-        names.table(tref.table_id), tref.table_id,
-        (tables or {})[tref.resolved], pinned_shared)
+    for tref in tun_zone.tunnel_maps:
+      if all(r.table_id != tref.table_id
+             for r in _collect_table_refs(units)):
+        table_block += "\n" + _emit_fed_table(
+          names.table(tref.table_id), tref.table_id,
+          (tables or {})[tref.resolved], pinned_shared)
   if target.is_tc and (tun_zone is not None or any(
       True for u in units for _ in analyzer.carried_reads(u))):
     tun_decl = _TUN_MARK_DECL + tun_decl

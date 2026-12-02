@@ -1,0 +1,43 @@
+name: "IPv6 UDP is carried as TCP is"
+source_fw: |
+  table nodes {
+    kind = cidr4
+    value = ipv4
+    max = 256
+    source = "/var/lib/f/tables/nodes.txt"
+    writable = true
+  }
+  table nodes6 {
+    kind = cidr6
+    value = ipv4
+    max = 256
+    source = "/var/lib/f/tables/nodes6.txt"
+    writable = true
+  }
+
+  endpoints pods
+  endpoints overlay { tunnel = nodes tunnel6 = nodes6 }
+
+  @tc_egress(overlay)
+  allow
+
+hook: tc_egress
+ingress_zone: overlay
+endpoints:
+  - ifname: vpod
+    addrs: ["10.244.0.10", "fd00:10:244::10"]
+    mac: "02:00:00:00:01:02"
+    host_mac: "02:00:00:00:01:01"
+    ident: 300
+    zone: pods
+table_data:
+  nodes: ["10.244.0.0/24=172.18.0.2", "172.18.0.2/32=172.18.0.2", "10.244.1.0/24=172.18.0.3", "172.18.0.3/32=172.18.0.3"]
+  nodes6: ["fd00:10:244::/64=172.18.0.2", "fc00::2/128=172.18.0.2", "fd00:10:244:1::/64=172.18.0.3", "fc00::3/128=172.18.0.3", "fd00:10:244:1:8000::/65=172.18.0.4"]
+
+test_packet:
+  builder: udp6(src_ip="fd00:10:244::10", dst_ip="fd00:10:244:1::20", src_port=40000, dst_port=53)
+
+expected:
+  bpf_action: allow
+  tunnel_stats: {encapsulated: 1}
+  encap: {remote: "172.18.0.3", ident: 300}

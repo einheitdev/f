@@ -766,7 +766,7 @@ def _endpoint_reads_in_stmts(stmts, pred=_is_endpoint_read):
 
 
 def carried_reads(zp: ast.ZoneProgram):
-  """Every `ident(pkt.src_ip, t, tunnel)` comparison in a block.
+  """Every `ident(pkt.src_ip[6], t, tunnel)` comparison in a block.
 
   What decides whether a tc object carries the stamp reader. Public so
   the emitter asks the same walk.
@@ -899,11 +899,11 @@ def _check_drop_events(program: ast.Program) -> None:
     if not e.drop_events:
       continue
     span = e.drop_events_span or e.span
-    if e.tunnel is not None:
+    if e.is_tunnel:
       raise FwlException(FwlError(
         category="semantic",
         message=(
-          f"endpoints '{e.name}' has tunnel = {e.tunnel.name} and "
+          f"endpoints '{e.name}' has {_tunnel_attr(e)} and "
           f"drop_events; a tunnel zone's drops are its decapsulation's, "
           f"which drop events do not record"
         ),
@@ -1117,13 +1117,33 @@ def socket_zone(program: ast.Program) -> "ast.EndpointsDecl | None":
   return None
 
 
+def _tunnel_attr(e: ast.EndpointsDecl) -> str:
+  """`tunnel = <t>`, `tunnel6 = <t>` or both, as the zone spells them."""
+  pairs = (("tunnel", e.tunnel), ("tunnel6", e.tunnel6))
+  return " and ".join(
+    f"{attr} = {ref.name}" for attr, ref in pairs if ref is not None)
+
+
+# Each node map attribute: the key kinds its table may have, and how
+# the message names them.
+_TUNNEL_MAPS = (
+  ("tunnel", frozenset({"cidr4", "ipv4"}), "cidr4 (or ipv4)", "podCIDR"),
+  ("tunnel6", frozenset({"cidr6", "ipv6"}), "cidr6 (or ipv6)",
+   "IPv6 podCIDR"),
+)
+
+
 def _bind_tunnel(program: ast.Program, decls: dict, aliases: dict,
                  have: set) -> None:
-  """Check each endpoints zone's `tunnel = <table>` (§ Encapsulation).
+  """Check each endpoints zone's `tunnel = <table>` and `tunnel6 =
+  <table>` (§ Encapsulation).
 
-  The table is the node map: a `cidr4` or `ipv4` table with `value =
+  `tunnel` names the node map: a `cidr4` or `ipv4` table with `value =
   ipv4`, fed (the agent writes it from Node objects), mapping every
-  node's podCIDR and address to that node's tunnel endpoint. A tunnel
+  node's podCIDR and address to that node's tunnel endpoint. `tunnel6`
+  names the IPv6 one: a `cidr6` or `ipv6` table with `value = ipv4`,
+  every node's IPv6 podCIDR and IPv6 address mapped to the same
+  (IPv4) tunnel endpoint. A zone names either or both. A tunnel
   zone is a device's and nothing else's: it translates no Service and
   masquerades nothing, because what it sends is already judged and
   what it receives is somebody else's pods. It is given both hooks --
@@ -1132,7 +1152,7 @@ def _bind_tunnel(program: ast.Program, decls: dict, aliases: dict,
   packet with no stamp is judged as world.
   """
   for e in program.endpoints:
-    if e.tunnel is None:
+    if not e.is_tunnel:
       continue
     for what, on in (("services", e.services is not None),
                      ("services6", e.services6 is not None),
@@ -1143,38 +1163,43 @@ def _bind_tunnel(program: ast.Program, decls: dict, aliases: dict,
         raise FwlException(FwlError(
           category="semantic",
           message=(
-            f"endpoints '{e.name}' has tunnel = {e.tunnel.name} and "
+            f"endpoints '{e.name}' has {_tunnel_attr(e)} and "
             f"{what}; a tunnel zone's endpoint is the tunnel device, "
             f"and what crosses it is translated (or not) at the pods' "
             f"and the uplink's zones"
           ),
           span=e.span,
         ))
-    target = aliases.get(e.tunnel.name, e.tunnel.name)
-    decl = decls.get(target)
-    if decl is None:
-      raise FwlException(FwlError(
-        category="semantic",
-        message=(
-          f"endpoints '{e.name}' names tunnel = {e.tunnel.name}, which "
-          f"is not a declared table"
-        ),
-        span=e.tunnel.span,
-      ))
-    if (decl.kind not in ast.TABLE_ADDR_VALUE_KINDS or decl.value != "ipv4"
-        or decl.ttl_s is not None):
-      raise FwlException(FwlError(
-        category="semantic",
-        message=(
-          f"endpoints '{e.name}' names tunnel = {e.tunnel.name}, a table "
-          f"of kind = {decl.kind}"
-          f"{', value = ' + decl.value if decl.value else ' with no value'}"
-          f"; the node map is kind = cidr4 (or ipv4) with value = ipv4: "
-          f"each node's podCIDR and address, mapped to the node's "
-          f"tunnel endpoint"
-        ),
-        span=e.tunnel.span,
-      ))
+    for attr, kinds, kinds_text, cidr_text in _TUNNEL_MAPS:
+      ref = getattr(e, attr)
+      if ref is None:
+        continue
+      target = aliases.get(ref.name, ref.name)
+      decl = decls.get(target)
+      if decl is None:
+        raise FwlException(FwlError(
+          category="semantic",
+          message=(
+            f"endpoints '{e.name}' names {attr} = {ref.name}, which "
+            f"is not a declared table"
+          ),
+          span=ref.span,
+        ))
+      if (decl.kind not in kinds or decl.value != "ipv4"
+          or decl.ttl_s is not None):
+        valued = (", value = " + decl.value if decl.value
+                  else " with no value")
+        raise FwlException(FwlError(
+          category="semantic",
+          message=(
+            f"endpoints '{e.name}' names {attr} = {ref.name}, a table "
+            f"of kind = {decl.kind}{valued}; the {attr} node map is "
+            f"kind = {kinds_text} with value = ipv4: each node's "
+            f"{cidr_text} and address, mapped to the node's tunnel "
+            f"endpoint"
+          ),
+          span=ref.span,
+        ))
     _imply_both_hooks(program, e, have)
 
 
@@ -1185,7 +1210,7 @@ def tunnel_zone(program, zp: ast.ZoneProgram) -> ast.EndpointsDecl | None:
   if not zp.hook.is_tc:
     return None
   for e in getattr(program, "endpoints", ()):
-    if e.name == zp.zone_name and e.tunnel is not None:
+    if e.name == zp.zone_name and e.is_tunnel:
       return e
   return None
 
@@ -2873,9 +2898,8 @@ def table_refs(program: ast.Program):
       yield e.masquerade
     if e.masquerade6 is not None:
       yield e.masquerade6
-    # Encapsulation: the zone reads the node map itself.
-    if e.tunnel is not None:
-      yield e.tunnel
+    # Encapsulation: the zone reads the node maps itself.
+    yield from e.tunnel_maps
 
 
 def table_map_id(program: ast.Program) -> dict[str, int]:
@@ -3009,7 +3033,7 @@ def _resolve_tables(program: ast.Program) -> None:
   for e in program.endpoints:
     for ref in (e.services, e.backends, e.services6, e.backends6,
                 e.origins, e.origins6, e.affinity, e.affinity6,
-                e.masquerade, e.masquerade6, e.tunnel):
+                e.masquerade, e.masquerade6, e.tunnel, e.tunnel6):
       if ref is not None and ref.resolved:
         read.add(ref.resolved)
 
@@ -3176,12 +3200,13 @@ def _check_ident_comparison(cmp: ast.Comparison) -> None:
     _check_ident_rhs(cmp, ast.FIELD_ENDPOINT)
     return
   label = f"ident({field}, {table.name})"
-  if cmp.carried and field != ast.FIELD_SRC_IP:
+  if cmp.carried and field not in (ast.FIELD_SRC_IP, ast.FIELD_SRC_IP6):
     raise FwlException(FwlError(
       category="semantic",
       message=(
         f"ident({field}, {table.name}, tunnel): a tunnel carries the "
-        f"SENDER's identity, so only pkt.src_ip may be read through it"
+        f"SENDER's identity, so only pkt.src_ip or pkt.src_ip6 may be "
+        f"read through it"
       ),
       span=cmp.span,
     ))

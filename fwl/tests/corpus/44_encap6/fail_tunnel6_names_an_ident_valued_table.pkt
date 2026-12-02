@@ -1,0 +1,16 @@
+name: "the IPv6 node map maps to addresses, not identities"
+source_fw: |
+  table nodes6 {
+    kind = cidr6
+    value = ident
+    max = 8
+    source = "nodes6.txt"
+  }
+  endpoints overlay { tunnel6 = nodes6 }
+
+test_packet:
+  builder: tcp6(src_ip="fd00::1", dst_port=80)
+
+expected:
+  compiles: false
+  compile_error_pattern: "value = ident"

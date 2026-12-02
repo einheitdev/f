@@ -1,0 +1,16 @@
+name: "a tunnel6 zone records no drop events"
+source_fw: |
+  table nodes6 {
+    kind = cidr6
+    value = ipv4
+    max = 8
+    source = "nodes6.txt"
+  }
+  endpoints overlay { tunnel6 = nodes6 drop_events = on }
+
+test_packet:
+  builder: tcp6(src_ip="fd00::1", dst_port=80)
+
+expected:
+  compiles: false
+  compile_error_pattern: "drop_events"

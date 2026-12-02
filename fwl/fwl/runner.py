@@ -329,15 +329,16 @@ def _carried_of(mark: int | None) -> int | None:
 
 
 def _node_addrs(program: ast.Program, table_data: dict) -> tuple:
-  """The tunnel endpoints a tunnel zone's node map holds: its values."""
+  """The tunnel endpoints a tunnel zone's node maps hold: their values."""
   tun = _tunnel_zone(program)
   if tun is None:
     return ()
   out = set()
-  for text in (table_data or {}).get(tun.tunnel.resolved, ()):
-    e = table_entries.parse(tun.tunnel.kind, tun.tunnel.value, text)
-    if e is not None:
-      out.add(e.value)
+  for ref in tun.tunnel_maps:
+    for text in (table_data or {}).get(ref.resolved, ()):
+      e = table_entries.parse(ref.kind, ref.value, text)
+      if e is not None:
+        out.add(e.value)
   return tuple(sorted(out))
 
 
