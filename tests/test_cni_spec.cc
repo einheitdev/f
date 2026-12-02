@@ -104,9 +104,9 @@ TEST(CniEnv, ContainerIdAndIfnameShapes) {
 TEST(CniConf, ReadsTheRangeAndTheDefaults) {
   auto c = ParseNetConf(Conf().dump(), Command::kAdd);
   ASSERT_TRUE(c.has_value()) << c.error().msg;
-  EXPECT_EQ(c->range.subnet.prefix, 24);
-  EXPECT_EQ(FormatIpv4(c->range.start), "10.244.1.1");
-  EXPECT_EQ(FormatIpv4(c->range.end), "10.244.1.254");
+  EXPECT_EQ(c->range->subnet.prefix, 24);
+  EXPECT_EQ(FormatIpv4(c->range->start), "10.244.1.1");
+  EXPECT_EQ(FormatIpv4(c->range->end), "10.244.1.254");
   EXPECT_EQ(c->socket, "/run/f/control.sock");
   EXPECT_EQ(c->zone, "pods");
   EXPECT_EQ(c->init_identity, 3u);
@@ -130,9 +130,9 @@ TEST(CniConf, ReadsTheOptions) {
   EXPECT_EQ(c->socket, "/run/f/x.sock");
   EXPECT_EQ(c->zone, "vms");
   EXPECT_EQ(c->init_identity, 7u);
-  EXPECT_EQ(FormatIpv4(c->range.start), "10.244.1.10");
-  EXPECT_EQ(FormatIpv4(c->range.end), "10.244.1.20");
-  EXPECT_EQ(FormatIpv4(c->range.reserved), "10.244.1.10");
+  EXPECT_EQ(FormatIpv4(c->range->start), "10.244.1.10");
+  EXPECT_EQ(FormatIpv4(c->range->end), "10.244.1.20");
+  EXPECT_EQ(FormatIpv4(c->range->reserved), "10.244.1.10");
   EXPECT_EQ(c->data_dir, "/tmp/x");
 }
 
@@ -158,7 +158,7 @@ TEST(CniConf, RefusesWhatItCannotDo) {
   EXPECT_EQ(ParseNetConf(j.dump(), Command::kAdd).error().code,
             ErrorCode::kUnsupportedField);
   j = Conf();
-  j["ipam"]["ranges"][0][0]["subnet"] = "fd00::/64";
+  j["ipam"]["ranges"][0][0]["subnet"] = "10.0.0.0/7";
   EXPECT_EQ(ParseNetConf(j.dump(), Command::kAdd).error().code,
             ErrorCode::kInvalidConfig);
   j = Conf();
@@ -273,7 +273,7 @@ TEST(CniConf, ReadsADualStackRangeInEitherOrder) {
   auto c = ParseNetConf(j.dump(), Command::kAdd);
   ASSERT_TRUE(c.has_value()) << c.error().msg;
   ASSERT_TRUE(c->range6.has_value());
-  EXPECT_EQ(FormatIpv4(c->range.start), "10.244.1.1");
+  EXPECT_EQ(FormatIpv4(c->range->start), "10.244.1.1");
   EXPECT_EQ(FormatIpv6(c->range6->start), "fd00:10:244:1::1");
   EXPECT_EQ(FormatIpv6(c->range6->end), "fd00:10:244:1:ffff:ffff:ffff:ffff");
   EXPECT_FALSE(c->range6->reserved.has_value());
@@ -289,7 +289,7 @@ TEST(CniConf, ReadsADualStackRangeInEitherOrder) {
   ASSERT_TRUE(rc.has_value()) << rc.error().msg;
   EXPECT_EQ(FormatIpv6(rc->range6->start), "fd00:10:244:1::100");
   EXPECT_EQ(FormatIpv6(*rc->range6->reserved), "fd00:10:244:1::100");
-  EXPECT_EQ(rc->range.subnet.prefix, 24);
+  EXPECT_EQ(rc->range->subnet.prefix, 24);
 }
 
 TEST(CniConf, ASingleStackConfigurationHasNoIpv6) {
@@ -347,6 +347,90 @@ TEST(CniResult, ADualStackResultCarriesBothFamilies) {
   ASSERT_EQ(v["routes"].size(), 2u);
   EXPECT_EQ(v["routes"][1]["dst"], "::/0");
   EXPECT_EQ(ResultJson(r, "0.3.1")["ips"][1]["version"], "6");
+}
+
+// ---------------------------------------------------------------------
+// IPv6-only: one range set, of IPv6
+// ---------------------------------------------------------------------
+
+auto Conf6Only(std::string version = "1.0.0") -> json {
+  auto j = Conf(version);
+  j["ipam"]["ranges"] =
+      json::array({json::array({json{{"subnet", "fd00:10:244:1::/64"}}})});
+  return j;
+}
+
+TEST(CniConf, ReadsAnIpv6OnlyRange) {
+  auto c = ParseNetConf(Conf6Only().dump(), Command::kAdd);
+  ASSERT_TRUE(c.has_value()) << c.error().msg;
+  EXPECT_FALSE(c->range.has_value());
+  ASSERT_TRUE(c->range6.has_value());
+  EXPECT_EQ(FormatIpv6(c->range6->start), "fd00:10:244:1::1");
+  // Every verb that reads ipam takes it.
+  for (auto cmd : {Command::kDel, Command::kCheck, Command::kGc}) {
+    EXPECT_TRUE(ParseNetConf(Conf6Only("1.1.0").dump(), cmd).has_value());
+  }
+}
+
+TEST(CniConf, AnIpv4ConfigurationStillHasItsRange) {
+  auto c = ParseNetConf(Conf().dump(), Command::kAdd);
+  ASSERT_TRUE(c.has_value());
+  ASSERT_TRUE(c->range.has_value());
+  EXPECT_FALSE(c->range6.has_value());
+}
+
+TEST(CniConf, RefusesNoRangeAndTwoIpv6Sets) {
+  auto j = Conf();
+  j["ipam"]["ranges"] = json::array();
+  EXPECT_EQ(ParseNetConf(j.dump(), Command::kAdd).error().code,
+            ErrorCode::kInvalidConfig);
+  j = Conf6Only();
+  j["ipam"]["ranges"].push_back(json::array({json{{"subnet", "fd01::/64"}}}));
+  const auto two = ParseNetConf(j.dump(), Command::kAdd);
+  ASSERT_FALSE(two.has_value());
+  EXPECT_EQ(two.error().msg, "ipam.ranges holds two IPv6 range sets");
+  // No ranges and no subnet at all.
+  j = Conf();
+  j["ipam"].erase("ranges");
+  EXPECT_FALSE(ParseNetConf(j.dump(), Command::kAdd).has_value());
+  // The flat `subnet` is IPv4's.
+  j["ipam"]["subnet"] = "fd00:10:244:1::/64";
+  EXPECT_FALSE(ParseNetConf(j.dump(), Command::kAdd).has_value());
+  j["ipam"]["subnet"] = "10.244.1.0/24";
+  EXPECT_TRUE(ParseNetConf(j.dump(), Command::kAdd).has_value());
+}
+
+TEST(CniResult, AnIpv6OnlyResultHasNoIpv4) {
+  AddResult r{"f0123456789ab",      "aa:bb:cc:dd:ee:01",
+              "eth0",               "aa:bb:cc:dd:ee:02",
+              "/var/run/netns/x",   std::nullopt,
+              0,                    *ParseIpv6("fd00:10:244:1::7"),
+              DefaultGateway6()};
+  const auto v = ResultJson(r, "1.0.0");
+  ASSERT_EQ(v["ips"].size(), 1u);
+  EXPECT_EQ(v["ips"][0]["address"], "fd00:10:244:1::7/128");
+  EXPECT_EQ(v["ips"][0]["gateway"], "fe80::1");
+  EXPECT_EQ(v["ips"][0]["interface"], 1);
+  EXPECT_FALSE(v["ips"][0].contains("version"));
+  ASSERT_EQ(v["routes"].size(), 1u);
+  EXPECT_EQ(v["routes"][0], (json{{"dst", "::/0"}, {"gw", "fe80::1"}}));
+  const auto old = ResultJson(r, "0.4.0");
+  ASSERT_EQ(old["ips"].size(), 1u);
+  EXPECT_EQ(old["ips"][0]["version"], "6");
+}
+
+TEST(CniResult, AnIpv4ResultIsUnchanged) {
+  AddResult r{"f0123456789ab", "aa:bb:cc:dd:ee:01", "eth0",
+              "aa:bb:cc:dd:ee:02", "/var/run/netns/x",
+              *ParseIpv4("10.244.1.7"), *ParseIpv4("169.254.1.1")};
+  EXPECT_EQ(ResultJson(r, "1.0.0").dump(),
+            R"({"cniVersion":"1.0.0","dns":{},"interfaces":[)"
+            R"({"mac":"aa:bb:cc:dd:ee:01","name":"f0123456789ab"},)"
+            R"({"mac":"aa:bb:cc:dd:ee:02","name":"eth0",)"
+            R"("sandbox":"/var/run/netns/x"}],"ips":[)"
+            R"({"address":"10.244.1.7/32","gateway":"169.254.1.1",)"
+            R"("interface":1}],"routes":[)"
+            R"({"dst":"0.0.0.0/0","gw":"169.254.1.1"}]})");
 }
 
 }  // namespace
