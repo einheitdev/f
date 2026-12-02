@@ -211,6 +211,8 @@ def test_the_device_configuration_is_what_wg_syncconf_reads():
     "AllowedIPs = 10.244.3.0/24, 172.18.0.4/32\n"
     "Endpoint = 172.18.0.4:51871\nPersistentKeepalive = 25\n")
   assert wireguard.config_text([], 1) == "[Interface]\nListenPort = 1\n"
+  assert wireguard.config_text([], 1, _key(9)) == (
+    f"[Interface]\nPrivateKey = {_key(9)}\nListenPort = 1\n")
 
 # --- The device ---------------------------------------------------------------
 
@@ -260,7 +262,9 @@ def test_peers_are_synced_only_when_they_change(tmp_path):
   peers, _ = wireguard.desired_peers(_cluster(2).nodes, "n1", _key(1))
   assert dev.sync_peers(peers)
   assert run.ran == [["wg", "syncconf", "f_wg", "/dev/stdin"]]
-  assert run.stdin == [wireguard.config_text(peers, 51871)]
+  assert run.stdin == [wireguard.config_text(peers, 51871, dev.private)]
+  # The key is in what wg reads: syncconf clears what is left out.
+  assert f"PrivateKey = {dev.private}\n" in run.stdin[0]
   assert not dev.sync_peers(peers)
   assert dev.sync_peers([]) and len(run.ran) == 2
 
@@ -767,3 +771,23 @@ def test_no_cni_configuration_before_the_device_is_up(tmp_path, monkeypatch):
   a.once(c)
   doc = json.loads((conf / node.CONFLIST).read_text())
   assert doc["plugins"][0]["mtu"] == 1440
+
+def test_a_table_that_does_not_exist_yet_is_empty():
+  # `ip route show table 249` before any route was put in it: exit 2,
+  # "Error: ipv4: FIB table does not exist." -- not a failure.
+  ran = []
+
+  def run(argv, stdin=None):
+    ran.append(argv)
+    if argv[:3] == ["ip", "-j", "-4"]:
+      raise subprocess.CalledProcessError(
+        2, argv, stderr="Error: ipv4: FIB table does not exist.\n")
+    return ""
+  assert wireguard.sync_table(_cluster(2).nodes, "n1", 4, run=run) == [
+    "+172.18.0.3/32 table 249"]
+
+  def broken(argv, stdin=None):
+    raise subprocess.CalledProcessError(1, argv, stderr="Operation not "
+                                        "permitted")
+  with pytest.raises(subprocess.CalledProcessError):
+    wireguard.sync_table(_cluster(2).nodes, "n1", 4, run=broken)

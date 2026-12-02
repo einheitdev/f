@@ -306,11 +306,16 @@ def desired_peers(nodes, self_name, own_key=None):
                     f"is a peer")
   return [p for p in peers if p.public_key not in dup], problems
 
-def config_text(peers, port):
-  """The device's configuration as `wg syncconf` reads it: the listening
-  port and the peers, nothing else (the private key is set from its
-  file, once). Deterministic: the same peers, the same text."""
-  out = ["[Interface]", f"ListenPort = {port}"]
+def config_text(peers, port, private=None):
+  """The device's configuration as `wg syncconf` reads it: the private
+  key, the listening port and the peers. Deterministic: the same peers,
+  the same text. The key must be in it: `wg syncconf` sets what the
+  text says and clears what it leaves out, the key included. The text
+  goes to `wg` on its stdin, never to a file or the log."""
+  out = ["[Interface]"]
+  if private:
+    out.append(f"PrivateKey = {private}")
+  out.append(f"ListenPort = {port}")
   for p in peers:
     out += ["", "[Peer]", f"# {p.name}", f"PublicKey = {p.public_key}",
             f"AllowedIPs = {', '.join(p.allowed_ips)}",
@@ -406,8 +411,15 @@ def sync_table(nodes, self_name, family, dev=DEVICE, run=default_run):
   """Make `ROUTE_TABLE`'s routes of `family` every other node's address
   into the device; the changes."""
   want = node_addresses(nodes, self_name, family) if dev else set()
-  text = run(["ip", "-j", f"-{family}", "route", "show", "table",
-              str(ROUTE_TABLE), "proto", str(ROUTE_PROTO)])
+  try:
+    text = run(["ip", "-j", f"-{family}", "route", "show", "table",
+                str(ROUTE_TABLE), "proto", str(ROUTE_PROTO)])
+  except subprocess.CalledProcessError as exc:
+    # A table no route was ever put in does not exist, and `ip` says
+    # so (exit 2) rather than listing nothing.
+    if "does not exist" not in str(exc.stderr or ""):
+      raise
+    text = "[]"
   have = {}
   for r in json.loads(text or "[]"):
     if r.get("dst"):
@@ -485,7 +497,9 @@ class Device:
   def sync_peers(self, peers):
     """Give the device exactly `peers`, keeping the sessions of those it
     had (`wg syncconf`). True when it ran."""
-    text = config_text(peers, self.port)
+    if self.private is None:
+      self.load_key()
+    text = config_text(peers, self.port, self.private)
     if text == self.applied:
       return False
     self.run(["wg", "syncconf", self.name, "/dev/stdin"], stdin=text)
