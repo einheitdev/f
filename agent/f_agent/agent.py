@@ -32,6 +32,7 @@ import ipaddress
 import logging
 import os
 import signal
+import socket
 import sys
 import threading
 import time
@@ -558,7 +559,8 @@ def build_parser():
                       "sockets (cgroup connect4/sendmsg4); kube-proxy "
                       "then has to, or api-host must be the API server")
   p.add_argument("--api-host", default=env("F_API_HOST"),
-                 help="the API server's address. With socket-level "
+                 help="the API server's address, or its name (resolved by "
+                      "the node's resolver). With socket-level "
                       "Services, how a new node first reaches it: written "
                       "as the kubernetes Service's backend until the API "
                       "names its own, and tried when the ClusterIP does "
@@ -631,16 +633,45 @@ def api_addresses(args, environ=None):
     return [svc] + ([given] if given else [])
   return [given or svc]
 
-def seed_api(args, fd, numbers, environ=None):
+def resolve_api_host(host, port, getaddrinfo=socket.getaddrinfo):
+  """`host` as an address: itself when it is one, else the first
+  address the node's resolver gives a name (a managed cluster's API
+  endpoint, as EKS's, whose addresses are its own to change). None when
+  it resolves to nothing."""
+  try:
+    ipaddress.ip_address(host)
+    return host
+  except ValueError:
+    pass
+  try:
+    infos = getaddrinfo(host, int(port), type=socket.SOCK_STREAM)
+  except OSError as exc:
+    LOG.warning("api: cannot resolve %s: %s", host, exc)
+    return None
+  # IPv4 first: the kubernetes Service's ClusterIP is a cluster's
+  # primary family's, and the seed is its backend.
+  addrs = sorted({i[4][0] for i in infos},
+                 key=lambda a: (ipaddress.ip_address(a).version, a))
+  return addrs[0] if addrs else None
+
+def seed_api(args, fd, numbers, environ=None, resolve=resolve_api_host):
   """Write the `kubernetes` frontend's first backend (services.seed_api)
   when the agent will reach the API through its ClusterIP and api-host
-  says where the API server is. Logged, never fatal: the ClusterIP may
-  already work (kube-proxy, fd's tables from before a restart)."""
+  says where the API server is -- an address, or a name the node's
+  resolver knows. Logged, never fatal: the ClusterIP may already work
+  (kube-proxy, fd's tables from before a restart)."""
   addrs = api_addresses(args, environ)
   if not args.socket_lb or len(addrs) < 2:
     return
+  host, port = addrs[1]
+  address = resolve(host, port)
+  if address is None:
+    return
+  if address != host:
+    LOG.info("api: %s is %s", host, address)
   try:
-    LOG.info("api: %s", svcs.seed_api(fd, numbers, addrs[0], addrs[1]))
+    LOG.info("api: %s", svcs.seed_api(fd, numbers, addrs[0],
+                                      (address, port)))
   except (RuntimeError, fdctl.FdUnreachable) as exc:
     LOG.warning("api: cannot seed the kubernetes Service: %s", exc)
 

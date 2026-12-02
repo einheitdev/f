@@ -191,6 +191,7 @@ data:
   # kube-proxy (see the header):
   #   api-host: "172.18.0.2"
   #   api-port: "6443"
+  # (or a name the node's resolver knows: EKS's endpoint host)
   # ClusterIPs for the node's own sockets (on unless "0"):
   #   socket-lb: "0"
   # NodePorts on each node's uplink:
@@ -284,7 +285,11 @@ spec:
       serviceAccountName: f-agent
       priorityClassName: system-node-critical
       hostNetwork: true
-      dnsPolicy: ClusterFirstWithHostNet
+      # The node's resolver, not the cluster's DNS: a name in `api-host`
+      # (EKS's endpoint) must resolve on a new node, before fd
+      # translates the DNS Service's ClusterIP. Nothing here looks up a
+      # cluster name.
+      dnsPolicy: Default
       # Every node, the control plane and not-ready ones included: a
       # node is not-ready precisely until this pod has run.
       tolerations:
