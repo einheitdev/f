@@ -32,7 +32,9 @@ and checks, printing a transcript:
 tcpdump runs on this machine inside a kind node's network namespace
 (`nsenter -n`, as root): it changes nothing there. Nothing else touches
 the machine's own network. `--delete` removes the cluster and the
-internet container.
+internet container. `--node-storage DIR` keeps each node's containerd
+in DIR/<role> (as kind_cni.py does), not in docker's storage: two nodes
+each unpacking the compiler image fill a nearly full /var.
 """
 
 import argparse
@@ -351,7 +353,12 @@ def scenario(run, results, docker, internet_ip):
 
 def deploy(run, args, work):
   """The cluster, the internet, and f in tunnel mode."""
-  (work / "kind.yaml").write_text(svc.KIND_CONFIG)
+  if args.node_storage:
+    for role in ("control-plane", "worker"):
+      (pathlib.Path(args.node_storage) / role).mkdir(parents=True,
+                                                     exist_ok=True)
+  (work / "kind.yaml").write_text(
+    masq.storage(svc.KIND_CONFIG, args.node_storage))
   run.sh(args.kind, "create", "cluster", "--name", args.name,
          "--config", work / "kind.yaml", "--kubeconfig",
          work / "kubeconfig")
@@ -392,6 +399,9 @@ def main():
   ap.add_argument("--delete", action="store_true",
                   help="delete the cluster and the internet at the end")
   ap.add_argument("--docker", default="docker")
+  ap.add_argument("--node-storage", default="",
+                  help="keep each node's containerd (its images) under "
+                       "this directory rather than in docker's storage")
   args = ap.parse_args()
   work = pathlib.Path(args.work)
   run = base.Run(args.kind, args.kubectl, work / "kubeconfig", args.name)
