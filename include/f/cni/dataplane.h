@@ -23,14 +23,16 @@
 /// host stack routes -- traffic from the node, from other nodes and
 /// through kube-proxy -- does.
 ///
-/// **IPv6**, on a dual-stack node, is the same arrangement: the pod's
-/// address as a /128 (no duplicate-address detection: IPAM made it
-/// unique), the gateway `fe80::1` as a link route, the default via it,
-/// and a permanent neighbour entry for it. The node's /128 route to the
-/// pod comes with a permanent neighbour entry for the pod's address
-/// too, so neither side ever sends neighbour discovery across the veth:
-/// nothing the pod's policy might isolate stands between the node and
-/// its pod.
+/// **IPv6**, on a dual-stack or IPv6-only node, is the same
+/// arrangement: the pod's address as a /128 (no duplicate-address
+/// detection: IPAM made it unique), the gateway `fe80::1` as a link
+/// route, the default via it, and a permanent neighbour entry for it.
+/// The node's /128 route to the pod comes with a permanent neighbour
+/// entry for the pod's address too, so neither side ever sends
+/// neighbour discovery across the veth: nothing the pod's policy might
+/// isolate stands between the node and its pod. An IPv6-only node's
+/// pod has the IPv6 half alone: no IPv4 address, gateway, route or
+/// neighbour entry, and no /32 on the node.
 
 #ifndef INCLUDE_F_CNI_DATAPLANE_H_
 #define INCLUDE_F_CNI_DATAPLANE_H_
@@ -58,11 +60,14 @@ struct VethSpec {
 
 /// The pod side's configuration.
 struct PodAddressing {
-  Ipv4 address = 0;
+  /// The pod's IPv4 address; none on an IPv6-only node, which then
+  /// gets no IPv4 gateway, route or neighbour entry either.
+  std::optional<Ipv4> address;
   Ipv4 gateway = 0;
   /// The node side's MAC: the gateway's permanent neighbour entry.
   MacText host_mac;
-  /// The pod's IPv6 address, on a dual-stack node, and its gateway.
+  /// The pod's IPv6 address, on a dual-stack or IPv6-only node, and its
+  /// gateway.
   std::optional<Ipv6> address6;
   Ipv6 gateway6{};
 };

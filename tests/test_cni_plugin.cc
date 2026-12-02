@@ -51,14 +51,17 @@ class FakeDataplane : public Dataplane {
   auto ConfigurePod(const std::string& n, const std::string& i,
                     const PodAddressing& a)
       -> std::expected<MacText, std::string> override {
-    calls.push_back("pod " + FormatIpv4(a.address) + " via " +
-                    FormatIpv4(a.gateway) + " lladdr " + a.host_mac);
+    if (a.address) {
+      calls.push_back("pod " + FormatIpv4(*a.address) + " via " +
+                      FormatIpv4(a.gateway) + " lladdr " + a.host_mac);
+    }
     if (a.address6) {
       calls.push_back("pod6 " + FormatIpv6(*a.address6) + " via " +
                       FormatIpv6(a.gateway6));
     }
     if (fail_at == "pod") return std::unexpected("pod failed");
-    PodView view{true, a.address, a.gateway, {}, std::nullopt};
+    PodView view{true, a.address.value_or(0),
+                 a.address ? a.gateway : 0, {}, std::nullopt};
     if (a.address6) {
       view.addresses6.push_back(*a.address6);
       view.default_gateway6 = a.gateway6;
@@ -488,6 +491,152 @@ TEST_F(DualStackTest, GcFreesBothFamiliesAndDetachesOnce) {
                          "detach " + HostVethName("gone", "eth0")});
   EXPECT_FALSE(fs::exists(root_ / "ipam" / "f" / "fd00:10:244:1::2"));
   EXPECT_TRUE(fs::exists(root_ / "ipam" / "f" / "fd00:10:244:1::1"));
+}
+
+// ---------------------------------------------------------------------
+// IPv6-only: one range set, of IPv6, and no IPv4 at all
+// ---------------------------------------------------------------------
+
+class Ipv6OnlyTest : public PluginTest {
+ protected:
+  auto Conf6Only(std::string version = "1.0.0",
+                 std::string subnet6 = "fd00:10:244:1::/64") -> json {
+    auto conf = Conf(version);
+    conf["ipam"]["ranges"] =
+        json::array({json::array({json{{"subnet", subnet6}}})});
+    return conf;
+  }
+};
+
+TEST_F(Ipv6OnlyTest, AddGivesIpv6AloneAndTouchesNoIpv4) {
+  auto out = Run("ADD", Conf6Only());
+  ASSERT_EQ(out.exit_code, 0) << out.stdout_text;
+  const auto r = json::parse(out.stdout_text);
+  ASSERT_EQ(r["ips"].size(), 1u);
+  EXPECT_EQ(r["ips"][0]["address"], "fd00:10:244:1::1/128");
+  EXPECT_EQ(r["ips"][0]["gateway"], "fe80::1");
+  ASSERT_EQ(r["routes"].size(), 1u);
+  EXPECT_EQ(r["routes"][0]["dst"], "::/0");
+  const auto host = HostVethName("c1", "eth0");
+  // The veth, the pod's IPv6, the node's /128: no IPv4 address, gateway
+  // or /32 anywhere.
+  EXPECT_EQ(dp_.calls,
+            (std::vector<std::string>{
+                "veth " + host + " eth0",
+                "pod6 fd00:10:244:1::1 via fe80::1",
+                "route6 fd00:10:244:1::1 dev " + host +
+                    " lladdr 02:00:00:00:00:02"}));
+  const auto addrs = fd_.endpoints[host]["addrs"];
+  EXPECT_EQ(addrs, json::array({"fd00:10:244:1::1"}));
+  std::ifstream rec(root_ / "records" / (host + ".json"));
+  const auto record = json::parse(rec);
+  EXPECT_FALSE(record.contains("address"));
+  EXPECT_EQ(record["address6"], "fd00:10:244:1::1");
+  EXPECT_EQ(record["pod"], "web-0");
+  EXPECT_EQ(record["hostInterface"], host);
+  // Nothing of IPv4's in the store either.
+  EXPECT_FALSE(fs::exists(root_ / "ipam" / "f" / "last_reserved_ip.0"));
+  EXPECT_TRUE(fs::exists(root_ / "ipam" / "f" / "fd00:10:244:1::1"));
+}
+
+TEST_F(Ipv6OnlyTest, OldVersionsLabelTheAddressSix) {
+  auto out = Run("ADD", Conf6Only("0.4.0"));
+  ASSERT_EQ(out.exit_code, 0);
+  const auto r = json::parse(out.stdout_text);
+  ASSERT_EQ(r["ips"].size(), 1u);
+  EXPECT_EQ(r["ips"][0]["version"], "6");
+}
+
+TEST_F(Ipv6OnlyTest, AFailedAddLeavesNothingBehind) {
+  for (const char* where : {"veth", "route6"}) {
+    dp_ = FakeDataplane();
+    dp_.fail_at = where;
+    auto out = Run("ADD", Conf6Only());
+    EXPECT_EQ(out.exit_code, 1) << where;
+    EXPECT_TRUE(dp_.links.empty()) << where;
+    EXPECT_FALSE(fs::exists(root_ / "ipam" / "f" / "fd00:10:244:1::1"))
+        << where;
+  }
+  fd_.refuse = true;
+  dp_ = FakeDataplane();
+  EXPECT_EQ(json::parse(Run("ADD", Conf6Only()).stdout_text)["code"], 101);
+  EXPECT_FALSE(fs::exists(root_ / "ipam" / "f" / "fd00:10:244:1::1"));
+}
+
+TEST_F(Ipv6OnlyTest, AnExhaustedRangeIsRefused) {
+  const auto conf = Conf6Only("1.0.0", "fd00:10:244:1::/126");
+  for (const char* id : {"a", "b", "c"}) {
+    ASSERT_EQ(Run("ADD", conf, id).exit_code, 0) << id;
+  }
+  EXPECT_EQ(json::parse(Run("ADD", conf, "d").stdout_text)["code"], 100);
+}
+
+TEST_F(Ipv6OnlyTest, DelFreesItAndAnIpv4AddressFromBefore) {
+  ASSERT_EQ(Run("ADD", Conf6Only()).exit_code, 0);
+  ASSERT_EQ(Run("DEL", Conf6Only()).exit_code, 0);
+  EXPECT_FALSE(fs::exists(root_ / "ipam" / "f" / "fd00:10:244:1::1"));
+  // A pod added while the node was dual-stack, deleted after it lost
+  // its IPv4 range: both its addresses are freed.
+  auto dual = Conf6Only();
+  dual["ipam"]["ranges"].push_back(
+      json::array({json{{"subnet", "10.244.1.0/24"}}}));
+  ASSERT_EQ(Run("ADD", dual, "c2").exit_code, 0);
+  ASSERT_TRUE(fs::exists(root_ / "ipam" / "f" / "10.244.1.1"));
+  ASSERT_EQ(Run("DEL", Conf6Only(), "c2").exit_code, 0);
+  EXPECT_FALSE(fs::exists(root_ / "ipam" / "f" / "10.244.1.1"));
+  EXPECT_FALSE(fs::exists(root_ / "ipam" / "f" / "fd00:10:244:1::2"));
+}
+
+TEST_F(Ipv6OnlyTest, CheckReadsTheIpv6SideAlone) {
+  auto add = Run("ADD", Conf6Only());
+  ASSERT_EQ(add.exit_code, 0);
+  auto conf = Conf6Only();
+  conf["prevResult"] = json::parse(add.stdout_text);
+  auto ok = Run("CHECK", conf);
+  EXPECT_EQ(ok.exit_code, 0) << ok.stdout_text;
+  // The pod lost its IPv6 default route.
+  dp_.pods["/run/netns/pod/eth0"].default_gateway6.reset();
+  EXPECT_EQ(json::parse(Run("CHECK", conf).stdout_text)["code"], 102);
+  // A prevResult with no address at all.
+  auto empty = Conf6Only();
+  empty["prevResult"] = json{{"ips", json::array()}};
+  EXPECT_EQ(json::parse(Run("CHECK", empty).stdout_text)["code"], 7);
+  // An IPv4 configuration still wants an IPv4 address in prevResult.
+  auto v4 = Conf();
+  v4["prevResult"] = json::parse(add.stdout_text);
+  const auto e = json::parse(Run("CHECK", v4).stdout_text);
+  EXPECT_EQ(e["code"], 7);
+  EXPECT_EQ(e["msg"], "prevResult has no IPv4 address");
+}
+
+TEST_F(Ipv6OnlyTest, GcFreesWhatTheRuntimeNoLongerHas) {
+  ASSERT_EQ(Run("ADD", Conf6Only("1.1.0"), "keep").exit_code, 0);
+  ASSERT_EQ(Run("ADD", Conf6Only("1.1.0"), "gone").exit_code, 0);
+  auto conf = Conf6Only("1.1.0");
+  conf["cni.dev/valid-attachments"] =
+      json::array({json{{"containerID", "keep"}, {"ifname", "eth0"}}});
+  fd_.ops.clear();
+  ASSERT_EQ(Run("GC", conf).exit_code, 0);
+  EXPECT_EQ(fd_.ops, std::vector<std::string>{
+                         "detach " + HostVethName("gone", "eth0")});
+  EXPECT_FALSE(fs::exists(root_ / "ipam" / "f" / "fd00:10:244:1::2"));
+  EXPECT_TRUE(fs::exists(root_ / "ipam" / "f" / "fd00:10:244:1::1"));
+}
+
+TEST_F(DualStackTest, TheRecordAndAttachAreAsBefore) {
+  ASSERT_EQ(Run("ADD", Conf6()).exit_code, 0);
+  const auto host = HostVethName("c1", "eth0");
+  EXPECT_EQ(fd_.endpoints[host]["addrs"],
+            json::array({"10.244.1.1", "fd00:10:244:1::1"}));
+  std::ifstream rec(root_ / "records" / (host + ".json"));
+  auto record = json::parse(rec);
+  record.erase("netns");
+  record.erase("hostInterface");
+  EXPECT_EQ(record.dump(),
+            R"({"address":"10.244.1.1","address6":"fd00:10:244:1::1",)"
+            R"("containerID":"c1","ifname":"eth0",)"
+            R"("mac":"02:00:00:00:00:02","namespace":"default",)"
+            R"("pod":"web-0","podUID":""})");
 }
 
 TEST_F(PluginTest, ErrorsAreInTheConfigurationsVersion) {
