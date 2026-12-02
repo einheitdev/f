@@ -177,6 +177,58 @@ def kind_config(node_storage=None, dual_stack=False, ipv6_only=False):
   return out
 
 
+def search_domains(resolv_conf):
+  """The search domains of a resolv.conf's text, in order."""
+  out = []
+  for line in resolv_conf.splitlines():
+    words = line.split()
+    if words and words[0] in ("search", "domain"):
+      out += [w.rstrip(".") for w in words[1:] if w.rstrip(".")]
+  return list(dict.fromkeys(out))
+
+
+def corefile_answering(corefile, domains):
+  """`corefile` with CoreDNS answering NXDOMAIN itself for names under
+  `domains` instead of forwarding them.
+
+  A kind node's resolv.conf is docker's: the host's search domains and
+  an IPv4 resolver. On an IPv6-only cluster CoreDNS cannot reach that
+  resolver, so a pod's search-list query under a host search domain
+  (`x.svc.cluster.local.<domain>`) is SERVFAIL rather than NXDOMAIN,
+  and a resolver stops there instead of trying the name as it is: a
+  Service's name does not resolve. The test environment's, not f's."""
+  if not domains:
+    return corefile
+  zones = " ".join(domains)
+  block = (f"    template ANY ANY {zones} {{\n"
+           f"       rcode NXDOMAIN\n"
+           f"    }}\n")
+  anchor = "    forward . "
+  if anchor not in corefile or block in corefile:
+    return corefile
+  return corefile.replace(anchor, block + anchor, 1)
+
+
+def answer_search_domains(run, args):
+  """On an IPv6-only kind cluster, have CoreDNS answer the host's search
+  domains itself (`corefile_answering`) and restart it."""
+  resolv = run.sh("docker", "exec", f"{args.name}-control-plane", "cat",
+                  "/etc/resolv.conf", quiet=True)
+  domains = search_domains(resolv)
+  cm = run.kj("-n", "kube-system", "get", "configmap", "coredns")
+  corefile = cm["data"]["Corefile"]
+  patched = corefile_answering(corefile, domains)
+  if patched == corefile:
+    return
+  print(f"CoreDNS answers NXDOMAIN under {', '.join(domains)}: the "
+        f"node's IPv4 resolver is out of an IPv6-only cluster's reach")
+  cm["data"]["Corefile"] = patched
+  run.k("replace", "-f", "-", stdin=json.dumps(cm))
+  run.k("-n", "kube-system", "rollout", "restart", "deployment/coredns")
+  run.k("-n", "kube-system", "rollout", "status", "deployment/coredns",
+        "--timeout=180s")
+
+
 def suite_of(name, suites=SUITES):
   """The suite a spec belongs to, or None when it is out of scope."""
   for suite, pattern in suites.items():
@@ -518,6 +570,8 @@ def main():
     if not args.reuse:
       deploy(run, args, work)
     wait_ready(run)
+    if getattr(args, "ipv6_only", False) and not args.kubeconfig:
+      answer_search_domains(run, args)
     version = server_version(run)
     e2e, ginkgo = fetch_tests(upstream_version(version),
                               args.cache or work / "cache")
