@@ -63,6 +63,7 @@ class Options:
   platform: str = ""
   push: bool = False
   release_tag: str = ""
+  single_repo: tuple = ()
 class Runner:
   """Runs commands, echoing each one first.
 
@@ -211,12 +212,27 @@ def git_identity(path, runner):
   except StepFailed:
     return ""
   return f"{sha}-dirty" if dirty else sha
+def image_refs(opts, target):
+  """Every name one target is tagged with, the primary one first.
+
+  Under `--image` the compiler is a repository of its own,
+  `<image>-compiler`. Each `--single-repo` repository holds both images
+  instead, the compiler as `<tag>-compiler`, for a registry where a
+  second repository is not free (Docker Hub's organisations).
+  """
+  compiler = target != "runtime"
+  name = f"{opts.image}-compiler" if compiler else opts.image
+  refs = [f"{name}:{opts.tag}"]
+  suffix = "-compiler" if compiler else ""
+  refs += [f"{repo}:{opts.tag}{suffix}" for repo in opts.single_repo]
+  return refs
 def image_build_args(opts, runner, target):
   """The `docker buildx build` command for one target."""
-  name = opts.image if target == "runtime" else f"{opts.image}-compiler"
-  argv = ["docker", "buildx", "build", "--target", target,
-          "-t", f"{name}:{opts.tag}",
-          "--build-arg", f"F_GIT_SHA={git_identity(REPO, runner)}"]
+  refs = image_refs(opts, target)
+  argv = ["docker", "buildx", "build", "--target", target]
+  for ref in refs:
+    argv += ["-t", ref]
+  argv += ["--build-arg", f"F_GIT_SHA={git_identity(REPO, runner)}"]
   for ctx, path, arg in (("cli-src", opts.cli_dir, "F_CLI_GIT_SHA"),
                          ("ui-src", opts.ui_dir, "F_UI_GIT_SHA")):
     if path:
@@ -228,7 +244,7 @@ def image_build_args(opts, runner, target):
   # only pushed; a single-platform one is loaded so it can be run.
   argv.append("--push" if opts.push else "--load")
   argv.append(REPO)
-  return argv, f"{name}:{opts.tag}"
+  return argv, refs[0]
 def step_image(runner, opts):
   """Both images, and each one's binaries run inside it."""
   built = {}
@@ -344,6 +360,9 @@ def build_parser():
   parser.add_argument("--platform", default="",
                       help="e.g. linux/amd64,linux/arm64 (needs --push)")
   parser.add_argument("--push", action="store_true")
+  parser.add_argument("--single-repo", action="append", default=[],
+                      help="Also tag both images into this one "
+                      "repository, the compiler as <tag>-compiler")
   parser.add_argument("--release-tag", default="",
                       help="For tag-check: the tag being released")
   return parser
@@ -358,7 +377,8 @@ def main(argv=None, runner=None):
     cli_dir=args.cli_dir, ui_dir=args.ui_dir, jobs=args.jobs,
     ctest_exclude=args.ctest_exclude, python=args.python,
     image=args.image, tag=args.tag, platform=args.platform,
-    push=args.push, release_tag=args.release_tag)
+    push=args.push, release_tag=args.release_tag,
+    single_repo=tuple(args.single_repo))
   if "," in opts.platform and not opts.push:
     print("ci/build.py: a multi-platform image can only be pushed; "
           "pass --push or one platform", file=sys.stderr)

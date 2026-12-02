@@ -9,7 +9,16 @@
 
 They are separate because the compiler is several hundred MB of toolchain that has no business inside the one container that runs privileged. The compiler writes a bundle into `/var/lib/f/compiled`; `fd` loads `current` from there.
 
-**This is a preview.** The images build, their binaries run, and the health probe answers. `fd` has not yet been run in a container against a live kernel: that needs root, BPF and a real interface, and it has not been done. Read [what does not work yet](#what-does-not-work-yet) before relying on any of it.
+Every release publishes both, for amd64 and arm64, in two registries. Pulling needs no login.
+
+| | ghcr.io | Docker Hub |
+|---|---|---|
+| `f` | `ghcr.io/einheitdev/f:<version>` | `kruskowski/f:<version>` |
+| `f-compiler` | `ghcr.io/einheitdev/f-compiler:<version>` | `kruskowski/f:<version>-compiler` |
+
+Docker Hub holds both images in one repository, the compiler under a `-compiler` tag, because a second repository there needs a paid organisation. The images are the same in both registries.
+
+**As a Kubernetes CNI** both images run on every node: `fd` in the privileged container, `f-agent` in the compiler image ([kubernetes.md](kubernetes.md)). **As a standalone firewall in a container** it is a preview: read [what does not work yet](#what-does-not-work-yet) before relying on it.
 
 ## Building
 
