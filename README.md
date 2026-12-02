@@ -1,8 +1,84 @@
 # f
 
-An eBPF/XDP firewall built around a small declarative language. Policy is written in FWL, compiled to verifier-accepted BPF, and loaded into the kernel without dropping a packet or an established connection. A daemon owns the datapath, a Junos-style CLI owns the configuration, and a web dashboard reads both.
+**A firewall you program, not configure.** f is an eBPF/XDP firewall and a Kubernetes CNI. You write policy in FWL, a small language that reads like what you mean. f compiles it to BPF, with every language construct verified against three independent oracles, and swaps it into the kernel without dropping a packet or a connection.
 
-On a 200 EUR SoC board it forwards 10 GbE at line rate in both directions at once and keeps the management plane responsive while doing it — 19.4 Gb/s bidirectional, more than a $899 appliance running pfSense on the same test. Measured against RFC 2544, not estimated. See [Performance](#performance).
+On a 200 EUR board it forwards 10 GbE in both directions at once: 98% of line rate with full-size frames, and with the realistic IMIX traffic mix in the range of pfSense appliances that cost three to eight times as much. Put a 10,000-entry blocklist in front of it and it is twice as fast as any appliance Netgate publishes that figure for. In Kubernetes it replaces the CNI and kube-proxy and passes the upstream NetworkPolicy, Services and DualStack conformance suites.
+
+![f against pfSense appliances: bidirectional L3 forwarding at IMIX, and through a 10,000-entry blocklist](docs/img/throughput-vs-appliances.png)
+
+## Policy in a few lines
+
+Each of these is a complete, working policy, compiled to a BPF program that runs on the network card's receive path, before the kernel has allocated anything for the packet.
+
+**Ban anyone who knocks on the telnet port, everywhere, for an hour.** The firewall learns the address itself, in the kernel, at line rate. No log parser, no fail2ban, no daemon polling a file.
+
+```fwl
+table intruders {
+  kind = ipv4
+  max = 1000000
+  ttl = 3600
+}
+
+@xdp(eth0)
+remember pkt.src_ip in intruders if pkt.proto == tcp and pkt.dst_port == 23
+drop if pkt.src_ip in intruders
+default allow
+```
+
+**Ban a SYN flood's sources, not just its packets.** A source that opens more than 100 connections in a second goes into the table and stays out for an hour.
+
+```fwl
+table banned {
+  kind = ipv4
+  max = 1000000
+  ttl = 3600
+}
+
+@xdp(eth0)
+remember pkt.src_ip in banned if pkt.proto == tcp and pkt.tcp.syn
+    and not pkt.tcp.ack limited by rate_limit(100, per=src_ip)
+drop if pkt.src_ip in banned
+default allow
+```
+
+**A threat feed is one lookup, however long it is.** The feed is data in a map, not rules in a chain: the program is the same size whether the file holds a thousand prefixes or fifty thousand, and it forwards at line rate either way ([measured](#through-a-10000-entry-blocklist)).
+
+```fwl
+table blocklist {
+  kind = cidr4
+  max = 1000000
+  source = "/var/lib/f/feeds/blocklist.txt"
+}
+
+@xdp(eth0)
+drop if pkt.src_ip in blocklist
+default allow
+```
+
+**The web is open to everyone, SSH only to three countries.**
+
+```fwl
+@xdp(eth0)
+allow if pkt.proto == tcp and pkt.dst_port in [80, 443]
+allow if pkt.proto == tcp and pkt.dst_port == 22
+    and pkt.src_ip in geoip(DE, AT, CH)
+drop if pkt.proto == tcp and pkt.dst_port == 22
+default allow
+```
+
+More in [`fwl/examples/`](fwl/examples), a NAT gateway [below](#fwl--firewall-language), and a learning path in the [FWL guide](docs/fwl/README.md).
+
+## Kubernetes
+
+f is also a CNI that replaces Cilium, or Calico plus kube-proxy: pod networking, NetworkPolicy, ClusterIP, NodePort, LoadBalancer and externalIPs, session affinity and masquerade, in IPv4 and IPv6, all compiled from FWL to BPF. Against the upstream Kubernetes e2e suites, on kind with no kube-proxy and on GKE beside the kube-proxy GKE insists on, which f bypasses:
+
+| suite | kind (v1.37) | GKE (v1.36) |
+|---|---|---|
+| NetworkPolicy | 46 / 0 | 45 / 0 |
+| Services | 47 / 0 | 47 / 0 |
+| DualStack | 22 / 0 | not run |
+
+Passed / failed; the skip lists and how to run them are in [docs/conformance.md](docs/conformance.md). Install with [`deploy/k8s/f-cni.yaml`](deploy/k8s/f-cni.yaml): [docs/kubernetes.md](docs/kubernetes.md), and [docs/gke.md](docs/gke.md) on GKE. Every node serves Prometheus metrics, and with drop events on, `f-agent drops` names both pods and the policy behind each dropped packet ([docs/observability.md](docs/observability.md)).
 
 ## How It Works
 
@@ -63,6 +139,8 @@ Netgate publishes a second figure for the same traffic through 10,000 ACLs. Meas
 | Netgate 6100, 10k ACLs | $899 | 9.93 Gb/s | 2.73 Gb/s |
 | Netgate 8200 MAX, 10k ACLs | $1,749 | 18.55 Gb/s | 5.10 Gb/s |
 | **`f`, 10k prefixes** | ~200 EUR | **19.60 Gb/s** | **10.70 Gb/s** |
+
+![The same blocklist written as rules and as one table lookup](docs/img/rules-vs-table.png)
 
 The blocklist costs 1.2% against the same test with no policy at all, and the program stays 227 instructions whether it holds 1,000 prefixes or 50,000 — the size is in a map, not in the code.
 
