@@ -59,7 +59,7 @@ f replaces the CNI and kube-proxy: pod networking, NetworkPolicy, Services of ev
 
 - **Debian 13:** `sudo apt install ./f-firewall_<version>-1_amd64.deb` from the [latest release](https://github.com/einheitdev/f/releases/latest), then [docs/install.md](docs/install.md).
 - **Kubernetes:** `kubectl apply -f deploy/k8s/f-cni.yaml`, see [docs/kubernetes.md](docs/kubernetes.md).
-- **Containers:** `docker pull kruskowski/f` (the compiler is the `<version>-compiler` tag), or `ghcr.io/einheitdev/f` and `ghcr.io/einheitdev/f-compiler`; amd64 and arm64, see [docs/container.md](docs/container.md).
+- **Containers:** `docker pull kruskowski/f:0.8.1` and `kruskowski/f:0.8.1-compiler`, or `ghcr.io/einheitdev/f` and `ghcr.io/einheitdev/f-compiler`; amd64 and arm64, see [docs/container.md](docs/container.md).
 - **From source:** [docs/building.md](docs/building.md).
 
 ## Documentation
