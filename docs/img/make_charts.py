@@ -6,7 +6,9 @@ this file. Every number here is quoted from the measurement it came from:
 f.planning/rig-evidence/RFC2544_10G_2026-08-23.md and
 ACL_SCALING_2026-08-23.md for f, Netgate's published pfSense Plus
 datasheets for the appliances. The CNI charts read the newest
-docs/perf-data/cni-gke-*.json, tests/perf/cni_bench.py's output.
+comparison, docs/perf-data/cni-gke-<date>.json, and the newest rerun of
+f alone, docs/perf-data/cni-gke-f-<version>-<date>.json, beside it
+(tests/perf/cni_bench.py's output, both).
 """
 
 import json
@@ -164,16 +166,48 @@ def rules_vs_table():
 def cni_data():
   """The newest GKE CNI comparison, as written by tests/perf/cni_bench.py.
 
+  A rerun of f alone (cni-gke-f-<version>-<date>.json, on a cluster made
+  the same way) goes first, and the comparison's f is labelled with the
+  version it measured.
+
   Returns:
-    [(label, color, results)] in CNI_ORDER, or [] when there is none.
+    [(label, color, results)], or [] when there is no comparison.
   """
-  files = sorted(CNI_DATA.glob("cni-gke-*.json"))
+  files = sorted(CNI_DATA.glob("cni-gke-2*.json"))
   if not files:
     return []
   clusters = json.loads(files[-1].read_text())["clusters"]
   by_cni = {c["cluster"]["cni"]: c for c in clusters}
-  return [(label, color, by_cni[cni]) for cni, label, color in CNI_ORDER
-          if cni in by_cni]
+  out = [(label, color, by_cni[cni]) for cni, label, color in CNI_ORDER
+         if cni in by_cni]
+  reruns = sorted(CNI_DATA.glob("cni-gke-f-*.json"),
+                  key=lambda f: f.stem.rsplit("-", 3)[-3:])
+  if reruns and out and out[0][0] == "f":
+    version = reruns[-1].stem.split("-")[3]
+    rerun = json.loads(reruns[-1].read_text())["clusters"][0]
+    old = version_of(out[0][2])
+    out[0] = (f"f {old}", NEUTRAL, out[0][2])
+    out.insert(0, (f"f {version}", BLUE, rerun))
+  return out
+
+
+def cni_control():
+  """The rerun's same-VM control: the earlier release on the rerun's own
+  cluster (its second entry), or None."""
+  reruns = sorted(CNI_DATA.glob("cni-gke-f-*.json"),
+                  key=lambda f: f.stem.rsplit("-", 3)[-3:])
+  if not reruns:
+    return None
+  clusters = json.loads(reruns[-1].read_text())["clusters"]
+  return clusters[1] if len(clusters) > 1 else None
+
+
+def version_of(result):
+  """The f release a comparison measured, from its agent image's tag."""
+  for image in result["cluster"].get("agent_images", []):
+    if "einheitdev/f:" in image:
+      return image.rsplit(":", 1)[1]
+  return "earlier"
 
 
 def median(result, path, test, metric):
@@ -215,7 +249,7 @@ def grouped_bars(ax, groups, series, fmt, xlabel, title):
     vs = [v if isinstance(v, (int, float)) else 0 for v in values]
     ax.barh(ys, vs, height=height, color=color, edgecolor=SURFACE,
             linewidth=2, label=label)
-    weight = "bold" if label == "f" else "normal"
+    weight = "bold" if label.startswith("f") and i == 0 else "normal"
     for y, v in zip(ys, values):
       if isinstance(v, str):
         ax.text(top * 0.01, y, v, va="center", fontsize=9, color=TEXT,
@@ -244,12 +278,13 @@ def legend_on_top(fig, ax):
 CNI_PATHS = [("same_node", "same node"), ("cross_node", "across nodes"),
              ("service", "ClusterIP,\nacross nodes"),
              ("policy_20", "across nodes,\n21 policies"),
-             ("policy_100", "across nodes,\n101 policies")]
+             ("policy_100", "across nodes,\n101 policies"),
+             ("policy_1000", "across nodes,\n1,001 policies")]
 
 
 def cni_latency(data):
   """TCP_RR p50 latency and TCP_CRR rate per path, every CNI."""
-  fig, (left, right) = plt.subplots(1, 2, figsize=(11, 6.0), dpi=160)
+  fig, (left, right) = plt.subplots(1, 2, figsize=(11, 8.0), dpi=160)
   groups = [g for _, g in CNI_PATHS]
   rr = [(label, color, [median(r, p, "tcp_rr", "p50_latency")
                         for p, _ in CNI_PATHS]) for label, color, r in data]
@@ -263,11 +298,17 @@ def cni_latency(data):
                "TCP connect/request/close rate")
   right.set_yticklabels([])
   legend_on_top(fig, left)
-  fig.text(0.01, 0.01,
-           "GKE 1.36, 3 x n2-standard-8 (gVNIC), europe-west1-b. netperf, "
-           "1-byte messages, one flow.",
-           color=TEXT_2, fontsize=9)
-  fig.tight_layout(rect=(0, 0.04, 1, 0.94), w_pad=2)
+  note = ("GKE 1.36, 3 x n2-standard-8 (gVNIC), europe-west1-b. netperf, "
+          "1-byte messages, one flow.")
+  control = cni_control()
+  if control is not None and len(data) > 1:
+    rr = median(control, "cross_node", "tcp_rr", "p50_latency")
+    crr = median(control, "cross_node", "tcp_crr", "transaction_rate")
+    note += (f"\n{data[0][0]} on a cluster of its own, made the same way: "
+             f"across nodes, {data[1][0]} on that cluster's VMs ran at "
+             f"{rr:.0f} µs and {crr:,.0f} connections/s.")
+  fig.text(0.01, 0.01, note, color=TEXT_2, fontsize=9)
+  fig.tight_layout(rect=(0, 0.06, 1, 0.94), w_pad=2)
   fig.savefig(OUT / "cni-latency.png")
   plt.close(fig)
 
