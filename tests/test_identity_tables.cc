@@ -179,6 +179,25 @@ TEST(ParseTableRow, AnAddressValueIsAHostOrderU32PrintedDotted) {
   EXPECT_EQ(f::TableValueName(spec), "ipv4");
 }
 
+TEST(ParseTableRow, AnIpv6KeyCarriesAnIpv4AddressValue) {
+  auto spec = Spec(TableKeyShape::kPrefix, true, true);
+  spec.addr_value = true;
+  auto a = f::ParseTableRow("fd00:10:244:1::/64=172.18.0.3", spec);
+  auto b = f::ParseTableRow("fd00:10:244:1::/64 172.18.0.3", spec);
+  ASSERT_TRUE(a.has_value()) << a.error();
+  ASSERT_TRUE(b.has_value()) << b.error();
+  EXPECT_EQ(a->value, 0xAC120003u);
+  EXPECT_EQ(a->key.size(), 20u);
+  EXPECT_EQ(a->key, b->key);
+  EXPECT_EQ(f::FormatTableRow(spec, *a), "fd00:10:244:1::/64=172.18.0.3");
+  EXPECT_FALSE(
+      f::ParseTableRow("fd00:10:244:1::/64=fc00::3", spec).has_value());
+  EXPECT_FALSE(
+      f::ParseTableRow("fd00:10:244:1::/64=0.0.0.0", spec).has_value());
+  EXPECT_FALSE(f::ParseTableRow("10.244.1.0/24=172.18.0.3", spec)
+                   .has_value());
+}
+
 TEST(ParseTableRow, AnAddressValueRefusesZeroAndAnIdentity) {
   auto spec = Spec(TableKeyShape::kPrefix, false, true);
   spec.addr_value = true;
@@ -305,9 +324,22 @@ TEST_F(ManifestTest, AnAddressValueIsRead) {
   EXPECT_TRUE((*specs)[0].addr_value);
 }
 
-TEST_F(ManifestTest, AnAddressValueOnAnIpv6TableIsRefused) {
-  Write(R"({"tables": {"nodes": {"id": 0, "map": "fwl_tbl_0",
+// The IPv6 node map of a zone's `tunnel6`: IPv6 keys, IPv4 values.
+TEST_F(ManifestTest, AnAddressValueOnAnIpv6TableIsRead) {
+  Write(R"({"tables": {"nodes6": {"id": 0, "map": "fwl_tbl_0",
     "kind": "cidr6", "value": "ipv4", "max": 8, "source": "/n"}}})");
+  auto specs = f::ParseTableSpecs(dir_.string());
+  ASSERT_TRUE(specs.has_value()) << specs.error().message;
+  EXPECT_TRUE((*specs)[0].v6);
+  EXPECT_TRUE((*specs)[0].valued);
+  EXPECT_TRUE((*specs)[0].addr_value);
+}
+
+TEST_F(ManifestTest, AnIpv6AddressValueIsRefused) {
+  // Only an IPv4 endpoint fits the u32 a value is; an IPv6 underlay is
+  // designed, not built.
+  Write(R"({"tables": {"nodes6": {"id": 0, "map": "fwl_tbl_0",
+    "kind": "cidr6", "value": "ipv6", "max": 8, "source": "/n"}}})");
   EXPECT_FALSE(f::ParseTableSpecs(dir_.string()).has_value());
 }
 

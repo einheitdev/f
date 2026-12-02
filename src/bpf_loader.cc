@@ -509,13 +509,8 @@ auto ParseTableSpecs(std::string_view bundle_dir)
                         "knows value = ident and value = ipv4",
                         name, row["value"].dump()));
       }
-      if (addr && spec.v6) {
-        return MakeError(BpfError::kLoadFailed,
-            std::format("manifest table '{}' is kind = {} with value = "
-                        "ipv4; an address value is carried by an IPv4 "
-                        "table",
-                        name, kind));
-      }
+      // An address value is an IPv4 tunnel endpoint on either key
+      // family: `tunnel` keys it by IPv4, `tunnel6` by IPv6.
       spec.addr_value = addr;
       if (spec.shape != TableKeyShape::kPrefix &&
           spec.shape != TableKeyShape::kAddress) {
