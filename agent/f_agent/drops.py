@@ -17,6 +17,12 @@ hook, rule and endpoint (opcode 29). This module is the agent's half:
   * `cli` -- `f-agent drops`, which reads the running agent's `/drops`
     on the node (`kubectl exec ds/f -c agent -- f-agent drops`).
 
+**Which rule.** fd names the rule (zone, hook, index, line, text) from
+the running bundle, and says whether the record's policy id -- the
+compilation it was written by, `drop_abi.policy_id` -- is that bundle's
+(`policy_match`). The rule's check is `explain.meaning`'s, so a drop and
+`f-agent explain` describe a rule in the same words.
+
 **Which check.** The translated policy drops in three places
 (translate.py, `_SITES`): the sender's veth checks the sender's egress
 policy (`pkt.endpoint in iso_eg ...`) and then the destination's
@@ -46,6 +52,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from f_agent import explain as explaining
 from f_agent import fdctl
 from f_agent import labels
 from f_agent import metrics
@@ -164,6 +171,8 @@ def explain(event, directory):
   if subject.get("kind") == "pod" and direction:
     policies = directory.selecting(subject["namespace"], subject["name"],
                                    direction.capitalize())
+  index = event.get("rule_index")
+  kind, sentence = explaining.meaning(event.get("rule", "") or "")
   return {
     "time": event.get("time_ns", 0) / 1e9,
     "direction": direction or "other",
@@ -177,10 +186,28 @@ def explain(event, directory):
     "policies": policies,
     "zone": event.get("zone", ""),
     "hook": event.get("hook", ""),
-    "rule_index": event.get("rule_index"),
+    "rule_index": index,
     "line": event.get("line", 0),
     "endpoint": event.get("endpoint", ""),
+    # The rule id: which rule of the pods' zone dropped it. Bounded by
+    # the policy text, which is the same for any number of
+    # NetworkPolicies: a handful of values.
+    "rule_id": rule_id(event.get("hook", ""), index),
+    "rule": event.get("rule", ""),
+    "check": sentence if kind in ("egress", "ingress",
+                                  "ingress_at_sender") else "",
+    # Which compilation the rule index is of (drop_abi.policy_id), and
+    # whether it is the one running: `differs` and the rule is not
+    # named, because the running policy's rule of that index is another.
+    "policy_id": event.get("policy_id", 0),
+    "policy_match": event.get("policy_match", "unknown"),
   }
+
+def rule_id(hook, index):
+  """`<hook>/<index>`, or `<hook>/default` for the block's default."""
+  if index is None:
+    return f"{hook}/?"
+  return f"{hook}/{'default' if index == -1 else index}"
 
 def _end(who):
   if who["kind"] == "pod":
@@ -195,10 +222,15 @@ def format_event(ev):
     ev["time"], datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
   port = (f":{ev['dst_port']}" if ev.get("dst_port") else "")
   by = ",".join(ev["policies"]) or "-"
+  line = f", line {ev['line']}" if ev.get("line") else ""
+  other = (f" [policy 0x{ev.get('policy_id', 0):08x}, not the running "
+           "one: rule not named]"
+           if ev.get("policy_match") == "differs" else "")
   return (f"{when}  {ev['direction']:<7} {_end(ev['src'])} -> "
           f"{_end(ev['dst'])}{port}/{ev['proto']}  "
           f"policy {ev['namespace'] or '-'}/{by}  "
-          f"({ev['zone']} {ev['hook']} rule {ev['rule_index']})")
+          f"({ev['zone']} {ev['hook']} rule {ev['rule_index']}{line})"
+          f"{other}")
 
 class DropWatcher:
   """Follows fd's drop events, explains and counts them."""
@@ -242,7 +274,7 @@ class DropWatcher:
         ev["seq"] = self._seq
         self._recent.append(ev)
         self._counts[(ev["namespace"], ",".join(ev["policies"]),
-                      ev["direction"])] += 1
+                      ev["direction"], ev["rule_id"])] += 1
     return len(explained)
 
   def recent(self, since=0, limit=500):
@@ -263,8 +295,8 @@ class DropWatcher:
       tally = dict(self._tally)
       enabled = self.enabled
     out = [metrics.Sample("f_policy_drops_total", n, namespace=ns,
-                          policy=pol, direction=d)
-           for (ns, pol, d), n in sorted(counts.items())]
+                          policy=pol, direction=d, rule=r)
+           for (ns, pol, d, r), n in sorted(counts.items())]
     if enabled:
       for result in ("recorded", "suppressed", "lost"):
         out.append(metrics.Sample("f_drop_events_total",

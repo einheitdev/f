@@ -345,6 +345,10 @@ class Term:
   proto: str | None = None
   port: int | None = None
   end_port: int | None = None
+  # Where it came from: (policy key, "ingress[i]" / "egress[i]"), the
+  # NetworkPolicy and the rule of it. Not part of what the term means,
+  # so two policies allowing the same thing are still equal terms.
+  origin: tuple = dataclasses.field(default=(), compare=False)
 
 @dataclasses.dataclass
 class Plan:
@@ -463,10 +467,12 @@ def terms_for(policy, universe, warnings, ipv6=False):
       port_list = [None] if not ports else [
         p for p in (_port(x or {}, warnings, where) for x in ports)
         if p is not None]
+      origin = (policy.key, f"{field}[{i}]")
       for peer in peer_list:
         for port in port_list:
-          out.extend((direction, t) for t in _expand(
-            direction, subject, peer, port, universe, warnings, where))
+          out.extend((direction, dataclasses.replace(t, origin=origin))
+                     for t in _expand(direction, subject, peer, port,
+                                      universe, warnings, where))
   return out
 
 def _expand(direction, subject, peer, port, universe, warnings, where):
