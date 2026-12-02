@@ -1867,7 +1867,7 @@ allow
 - If A's address is not in the packet (an IPv6 packet asked for `pkt.src_ip`) the pair is false, as every comparison on that field is.
 - If B's is not, only an entry for `*` can admit it: "any peer" includes a peer of the other family.
 - The protocol is the packet's (0 for a frame that is not IP). The port is the destination port where the program parsed a transport header (`l4_ok`: TCP or UDP, not truncated); where it did not, the port is unknown, and only an entry for every port covers it -- never a block that happens to hold port 0.
-- The program asks the trie twice at most: `(A, *)`, then `(A, B)` when B was read. The key is built in a one-slot per-CPU array (`fwl_pair_key`, private, never pinned) rather than on the stack, which a dual-stack pod hook does not have to spare.
+- The program asks the trie twice at most: `(A, *)`, then `(A, B)` when B was read. The key is built in a one-slot per-CPU array (`fwl_pair_key`, private, never pinned) rather than on the stack, which a dual-stack pod hook does not have to spare. So is every IPv6 table's (`fwl_v6_key`, the same arrangement): with each `ipcache6` and `cidrcache6` read's 20-byte key in the frame, a dual-stack pod hook with an IPv6 ipBlock outgrew the verifier's 512 bytes.
 
 A policy table is read only this way: `x in t`, `ident(x, t)` and `pkt.endpoint in t` against one are compile errors, as are a `value` and a `ttl` on one.
 
