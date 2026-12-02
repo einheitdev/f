@@ -407,7 +407,7 @@ IV-A3's `redirect to pods` -- delivering pod -> pod in the datapath, past the no
 
 ## Operating
 
-**Metrics.** Every node's agent serves Prometheus metrics at `:9890/metrics` -- `fd`'s datapath counters (Services, NAT, conntrack, the source check, reloads) and its own (passes, compiles, table writes, the cluster it sees) -- and the pods carry the `prometheus.io` scrape annotations. With `drop-events: "on"`, `kubectl -n kube-system exec <f pod> -c agent -- f-agent drops` lists the recent NetworkPolicy drops on that node with the pods on both ends and the policies that refused them. [observability.md](observability.md) lists every metric, how to scrape them, and how to read drops.
+**Metrics.** Every node's agent serves Prometheus metrics at `:9890/metrics` -- `fd`'s datapath counters (Services, NAT, conntrack, the source check, reloads) and its own (passes, compiles, table writes, the cluster it sees) -- and the pods carry the `prometheus.io` scrape annotations. With `drop-events: "on"`, `kubectl -n kube-system exec <f pod> -c agent -- f-agent drops` lists the recent NetworkPolicy drops on that node with the pods on both ends and the policies that refused them. [observability.md](observability.md) lists every metric, how to scrape them, and how to read drops. `f-agent explain --from pod NS/A --to svc NS/B:PORT/tcp` says what would happen to a packet before it is sent: every hook on both nodes, the rule that decided at each, the NetworkPolicies and the policy-table entries behind it ([explain.md](explain.md)).
 
 ```
 $ kubectl -n kube-system logs ds/f -c agent           # compiles, table writes, relabels

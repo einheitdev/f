@@ -184,6 +184,12 @@ class PktStep:
   # flow through both -- a pod's packet out, its reply back. None is the
   # case's hook.
   hook: str | None = None
+  # The addresses `fd` recorded for the endpoint this step's packet
+  # meets the program on, which a @tc_ingress source check holds the
+  # frame's source to: with `endpoint_ident`, a step can be another
+  # pod's veth on the same node, sharing its maps. None: as the step
+  # before left them (the case's `endpoint_addrs` at first).
+  endpoint_addrs: tuple | None = None
 
 
 _BUILDER_RE = re.compile(
@@ -1427,7 +1433,7 @@ _NAT_MAPPING_KEYS = frozenset({
 })
 _SEQUENCE_STEP_KEYS = frozenset({
   "name", "builder", "truncate_to", "expected", "table_add", "table_del",
-  "endpoint_ident", "advance", "hook",
+  "endpoint_ident", "advance", "hook", "endpoint_addrs",
 })
 _CONNTRACK_ENTRY_KEYS = frozenset({
   "src_ip", "dst_ip", "src_port", "dst_port", "proto",
@@ -1821,6 +1827,8 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
       ),
       advance=_parse_advance(raw.get("advance"), f"sequence[{i}].advance"),
       hook=_parse_step_hook(doc, raw.get("hook"), f"sequence[{i}].hook"),
+      endpoint_addrs=_parse_step_addrs(doc, raw.get("endpoint_addrs"),
+                                       f"sequence[{i}].endpoint_addrs"),
     ))
   if doc.get("tunnel") is not None or doc.get("carried_ident") is not None:
     # The tunnel oracle sends one packet through real devices; a
@@ -1972,6 +1980,30 @@ _TRANSLATES_RE = re.compile(
 def _translates(doc: dict) -> bool:
   """Whether a case's policy has a zone that translates sources."""
   return bool(_TRANSLATES_RE.search(str(doc.get("source_fw", ""))))
+
+
+def _parse_step_addrs(doc: dict, raw, where: str) -> tuple | None:
+  """A step's `endpoint_addrs`: one address per family, or None."""
+  if raw is None:
+    return None
+  if doc.get("endpoints") is not None or doc.get("sender") is not None:
+    raise ValueError(f"{where}: a case with `endpoints:` or `sender` "
+                     "names its sender once")
+  if _parse_hook(doc) not in ("tc_ingress", "tc_egress"):
+    raise ValueError(f"{where} describes an endpoint: a tc case's")
+  if not isinstance(raw, list):
+    raise ValueError(f"{where} must be a list of addresses")
+  addrs: list = []
+  for text in raw:
+    try:
+      a = ipaddress.ip_address(str(text))
+    except ValueError as exc:
+      raise ValueError(f"{where}: {text!r} is not an address") from exc
+    if any(b.version == a.version for b in addrs):
+      raise ValueError(f"{where}: one address per family, as fd records "
+                       "them")
+    addrs.append(a)
+  return tuple(addrs)
 
 
 def _parse_source(doc: dict, endpoints: tuple) -> tuple[tuple, str | None]:

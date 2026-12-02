@@ -1,6 +1,6 @@
 # Observing f on Kubernetes
 
-What f is doing on each node, and why a pod's packet was dropped, with standard tools: Prometheus metrics from every node, and the recent policy drops with the pods on both ends named. [kubernetes.md](kubernetes.md) is the CNI itself; this page is how to watch it.
+What f is doing on each node, and why a pod's packet was dropped, with standard tools: Prometheus metrics from every node, and the recent policy drops with the pods on both ends named. [kubernetes.md](kubernetes.md) is the CNI itself; this page is how to watch it. To ask what would happen to a packet before sending it -- which hooks, which rules, which NetworkPolicies -- see [explain.md](explain.md).
 
 ## Where the numbers come from
 
@@ -152,7 +152,7 @@ Present with `drop-events` on (below).
 
 | metric | type | labels | meaning |
 |---|---|---|---|
-| `f_policy_drops_total` | counter | `namespace`, `policy`, `direction` | NetworkPolicy drops this agent read and attributed: `namespace` is the refused pod's -- the source for `direction="egress"` (its egress policy refused), the destination for `"ingress"`; `policy` the NetworkPolicies isolating it in that direction, sorted and comma-separated. Recorded drops only: at the rate's limit, more are dropped than recorded |
+| `f_policy_drops_total` | counter | `namespace`, `policy`, `direction`, `rule` | NetworkPolicy drops this agent read and attributed: `namespace` is the refused pod's -- the source for `direction="egress"` (its egress policy refused), the destination for `"ingress"`; `policy` the NetworkPolicies isolating it in that direction, sorted and comma-separated; `rule` the rule of the pods' zone that dropped it, `<hook>/<index>` (`tc_ingress/1` the sender's egress check, `tc_ingress/2` the destination's ingress check at the sender, and `/3` its IPv6 twin on a dual-stack cluster, `tc_egress/2` the receiver's own ingress check, `/3` on a dual-stack cluster). Recorded drops only: at the rate's limit, more are dropped than recorded |
 | `f_drop_events_total` | counter | `result` (`recorded`, `suppressed`, `lost`) | the datapath's tally since the running policy was loaded: written to the ring, dropped past the rate without a record, and lost to a full ring. The three add up to every NetworkPolicy drop on the node; the tally restarts when a policy change is compiled |
 
 ### Alerts worth having
@@ -189,23 +189,25 @@ A counter says that something was refused; a drop event says which packet, betwe
 ```
 $ kubectl -n kube-system get pods -l app.kubernetes.io/name=f -o wide   # which f pod is on which node
 $ kubectl -n kube-system exec f-7xk2p -c agent -- f-agent drops
-2026-12-01T10:04:31Z  ingress demo/other-6d4f9 -> demo/server-0:80/tcp  policy demo/allow-frontend  (pods tc_ingress rule 2)
-2026-12-01T10:04:32Z  egress  demo/other-6d4f9 -> 10.96.0.10:53/udp  policy demo/dns-only  (pods tc_ingress rule 1)
+2026-12-01T10:04:31Z  ingress demo/other-6d4f9 -> demo/server-0:80/tcp  policy demo/allow-frontend  (pods tc_ingress rule 2, line 105)
+2026-12-01T10:04:32Z  egress  demo/other-6d4f9 -> 10.96.0.10:53/udp  policy demo/dns-only  (pods tc_ingress rule 1, line 102)
 $ kubectl -n kube-system exec f-7xk2p -c agent -- f-agent drops -f          # follow
 $ kubectl -n kube-system exec f-7xk2p -c agent -- f-agent drops --json --namespace demo
 ```
 
-Each line is one dropped packet: the time; the direction of the check that refused it; the source and destination (a pod as `namespace/name`, a node as `node/<name>`, anything else as its address) with the destination port and protocol; the pod the refusing policy protects and the NetworkPolicies that isolate it in that direction; and the zone, program and rule of the compiled policy that dropped it.
+Each line is one dropped packet: the time; the direction of the check that refused it; the source and destination (a pod as `namespace/name`, a node as `node/<name>`, anything else as its address) with the destination port and protocol; the pod the refusing policy protects and the NetworkPolicies that isolate it in that direction; and the zone, program, rule and line of the compiled policy that dropped it. A drop recorded by a policy other than the one running now (a reload between the drop and its read) ends `[policy 0x..., not the running one: rule not named]` instead of naming the running policy's rule of the same index. To see the whole path of such a packet -- every hook, the rule that decided at each, the entry that would have admitted it -- ask [`f-agent explain`](explain.md) with the same ends.
 
 - **egress**: the source pod's egress policy does not allow the destination. The policies named select the source.
 - **ingress**: the destination pod's ingress policy does not allow the source. The policies named select the destination. It is checked at the sender's veth for a sender on the same node (`tc_ingress`, before the flow is admitted) and at the receiver's veth for everything else (`tc_egress`): traffic from another node, from the node itself, from outside.
 
 NetworkPolicy has no deny rule, so no one policy "dropped" the packet: the pod is isolated by every policy that selects it, and none of them allows the packet. To let it through, add the peer to one of the policies named (or a new one selecting the same pod). A connection to a Service is judged on the backend it was translated to, so the destination is the backend pod, never the ClusterIP.
 
-`--json` gives every field: both ends with their kind and address, the refused pod, the policies, the protocol and ports, and `zone`, `hook`, `rule_index`, `line` (the line of the compiled policy in `/var/lib/f/agent/policy/<version>.fw`) and the pod's veth.
+`--json` gives every field: both ends with their kind and address, the refused pod, the policies, the protocol and ports, and `zone`, `hook`, `rule_index`, `rule_id` (`<hook>/<index>`, the metric's `rule`), `rule` (its text), `line` (the line of the compiled policy in `/var/lib/f/agent/policy/<version>.fw`), `check` (what the rule is for, in the words `f-agent explain` uses), `policy_id` and `policy_match` (below) and the pod's veth.
+
+**Cardinality.** `rule` adds few series: the agent's policy text is the same for any number of NetworkPolicies, and only three or four of its rules drop (the egress check, the ingress check at the sender and its IPv6 twin on a dual-stack cluster, the receiver's ingress check), each tied to one `direction`. The series grow with the namespaces and the distinct sets of policies isolating a refused pod, as before; never with pods, addresses or ports.
 
 **What is recorded.** Every packet a NetworkPolicy check drops, up to the rate; past it, packets are still dropped and counted (`f_drop_events_total{result="suppressed"}`) but not recorded. Not recorded, because they are not policy drops and have tallies of their own: the source check's drops of forged sources (`f_endpoint_spoofed_total`), connections to a Service with no ready backend (`f_service_packets_total{event="no_backend"}`, answered with an ICMP unreachable), and masquerade refusals (`f_nat_events_total{event="refused"}`).
 
-**How it works.** The datapath writes one 72-byte record per recorded drop into a ring buffer (`fwl_drop_events`); `fd` drains it every turn of its control loop, names each record from the running bundle (the zone, the rule's text and line, the veth and its identity) and keeps the last 2048, which `fd`'s control socket hands out (opcode 29). The agent polls that every second, names both ends from its own view of the cluster (pod and node addresses, both families) and the policies from the NetworkPolicies it translates, keeps the last 2000 and serves them at `/drops` on the metrics port -- which is what `f-agent drops` reads. An address the agent cannot place (outside the cluster, or a pod already gone) is shown as the address.
+**How it works.** The datapath writes one 72-byte record per recorded drop into a ring buffer (`fwl_drop_events`): the zone, the hook and the rule's index, the packet as the rules saw it, and the policy id -- the first 32 bits of the SHA-256 of the policy text the program was compiled from, a constant of the one shared helper every drop returns through (two instructions per object; the stack is unchanged). `fd` drains it every turn of its control loop, names each record from the running bundle (the zone, the rule's text and line, the veth and its identity) when the record's policy id is that bundle's (`policy_match: match`; `differs`: the rule is left unnamed; `unknown`: a record or bundle from before policy ids) and keeps the last 2048, which `fd`'s control socket hands out (opcode 29). The agent polls that every second, names both ends from its own view of the cluster (pod and node addresses, both families) and the policies from the NetworkPolicies it translates, keeps the last 2000 and serves them at `/drops` on the metrics port -- which is what `f-agent drops` reads. An address the agent cannot place (outside the cluster, or a pod already gone) is shown as the address.
 
 **Limits.** Records are per node: a drop is on the node whose veth made it. The rate is per node, not per pod, so one noisy pod can use the budget of a quiet one. `fd` and the agent keep events in memory only: a restart of either starts empty. A drop from a pod's veth whose policy is not a NetworkPolicy check (none today) is shown with direction `other`.

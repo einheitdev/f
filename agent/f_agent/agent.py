@@ -861,10 +861,14 @@ def start_metrics(args, fd, stats, make=metrics.Exporter, drops=None):
   return exporter
 
 def main(argv=None):
-  """Entry point. `f-agent drops ...` is drops.cli."""
+  """Entry point. `f-agent drops ...` is drops.cli, `f-agent explain
+  ...` explain.cli."""
   argv = sys.argv[1:] if argv is None else argv
   if argv[:1] == ["drops"]:
     return drop_events.cli(argv[1:])
+  if argv[:1] == ["explain"]:
+    from f_agent import explain  # noqa: PLC0415 - imports the compiler
+    return explain.cli(argv[1:])
   args = build_parser().parse_args(argv)
   logging.basicConfig(
     level=logging.DEBUG if args.verbose else logging.INFO,

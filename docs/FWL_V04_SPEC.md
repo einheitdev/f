@@ -2018,7 +2018,7 @@ An endpoint attached **without** addresses, in a zone that checks, can send no I
 
 The tally is `fwl_ep_guard` (per-CPU, shared, POLICY lifetime): slots `src4`, `src6`, `arp`, `l2`, shown by `endpoint list` (`einheit-f show endpoints`) as `spoofed`. The address maps now exist whenever a zone checks sources or a program delivers; the manifest's `endpoints.addr_maps` gains `guard` and its `stats` is `null` when nothing delivers. A reload or an adoption writes an endpoint's addresses into the new bundle's maps **before** its programs are replaced (an attach still writes them after), because the new ingress program checks against them from its first packet.
 
-The oracles: `endpoint_addrs: [...]` in a `.pkt` is what `fd` recorded for the endpoint the program runs for (the BPF oracle files it under loopback's ifindex for `BPF_PROG_TEST_RUN`); in an `endpoints:` case, `sender: <ifname>` names the listed endpoint the program runs for instead, and the endpoint oracle then attaches the program to that endpoint's own veth and sends from its pod. Neither: no address recorded. `expected.spoof_stats` is the complete set of `fwl_ep_guard` slots that moved. The interpreter models the check from this section (`interpreter.check_endpoint_source`), never from the C. `fwl/tests/corpus/32_endpoint_source` holds 29 cases that agree across all three oracles on BPF, and `fwl/tests/unit/test_endpoint_source.py` plants the defects and requires red: the check removed from the interpreter, or from the object (every drop case on BPF); no address recorded (every pass case); a check that asks whether the source is **any** endpoint's rather than this veth's (only the endpoint oracle, on a real veth, can see it); the link-local, ARP-probe and VLAN rules each broken. `BPF_PROG_TEST_RUN` refuses a short IPv4 skb, so the short-header drop is the verifier's bounds check, untested by a case.
+The oracles: `endpoint_addrs: [...]` in a `.pkt` is what `fd` recorded for the endpoint the program runs for (the BPF oracle files it under loopback's ifindex for `BPF_PROG_TEST_RUN`); in an `endpoints:` case, `sender: <ifname>` names the listed endpoint the program runs for instead, and the endpoint oracle then attaches the program to that endpoint's own veth and sends from its pod. Neither: no address recorded. A `sequence:` step may carry its own `endpoint_addrs: [...]` (with `endpoint_ident`, another pod's veth on the same node, sharing its maps): it holds from that step on, in the interpreter and in the address maps of whichever object checks sources (a step on the other hook, which checks none, leaves the write to the next step that does); `32_endpoint_source/seq_each_step_holds_its_own_pod_to_its_address` is the check. Not in a case with `endpoints:` or `sender`, which name the sender once. `expected.spoof_stats` is the complete set of `fwl_ep_guard` slots that moved. The interpreter models the check from this section (`interpreter.check_endpoint_source`), never from the C. `fwl/tests/corpus/32_endpoint_source` holds 29 cases that agree across all three oracles on BPF, and `fwl/tests/unit/test_endpoint_source.py` plants the defects and requires red: the check removed from the interpreter, or from the object (every drop case on BPF); no address recorded (every pass case); a check that asks whether the source is **any** endpoint's rather than this veth's (only the endpoint oracle, on a real veth, can see it); the link-local, ARP-probe and VLAN rules each broken. `BPF_PROG_TEST_RUN` refuses a short IPv4 skb, so the short-header drop is the verifier's bounds check, untested by a case.
 
 ### What the oracles prove, and what they do not
 
@@ -2814,14 +2814,14 @@ A packet dropped by a `drop` rule of the zone's `@tc_ingress` or `@tc_egress` bl
 
 The record is the packet as the rules saw it -- after a Services translation, so a refused connection to a ClusterIP names the backend the rules judged -- read from the frame by the helper the drop returns through, not from the block's own parse: an IPv6 packet at an IPv4 policy's default is recorded with its IPv6 addresses.
 
-### The record (v1)
+### The record (v2)
 
 `fwl/fwl/drop_abi.py` states the layout once, for the C the emitter writes and for every consumer (`include/f/drop_events.h` in `fd`). 72 bytes, little-endian:
 
 | offset | field | |
 |---|---|---|
 | 0 | `magic` u32 | `0x46445250` ("FDRP"); a consumer refuses any other |
-| 4 | `version` u16 | 1 |
+| 4 | `version` u16 | 2 (a consumer reads 1 as well: 2 with the policy id 0) |
 | 6 | `event_size` u16 | 72 |
 | 8 | `timestamp_ns` u64 | `bpf_ktime_get_ns()` (CLOCK_MONOTONIC) |
 | 16 | `zone_id` u32 | the zone's id (§ 6.8, `manifest.json` `zone_ids`) |
@@ -2832,8 +2832,11 @@ The record is the packet as the rules saw it -- after a Services translation, so
 | 30 | `proto` u8 | the IP protocol (the IPv6 next header) |
 | 32 | `src_port`, `dst_port` u16 | host order; 0 unless TCP or UDP (and an IPv4 packet's first fragment) |
 | 36 | `src`, `dst` 16 bytes each | network order, an IPv4 address in the first four |
+| 68 | `policy_id` u32 | the first 32 bits of the SHA-256 of the policy text the object was compiled from (the manifest's `policy_source.sha256`); version 1 padded these bytes |
 
-The rule index is the one the manifest's rule table and `fd`'s `rules` give: `(zone_id, hook, rule_index)` names a rule of a running bundle.
+The rule index is the one the manifest's rule table and `fd`'s `rules` give: `(policy_id, zone_id, hook, rule_index)` names a rule of one compilation. The policy id is what makes the index safe to resolve after the fact: `fd` names a record from the running bundle only when the ids agree (`policy_match`: `match`, `differs`, or `unknown` when either side has none), so a reload between a drop and its read cannot pin the drop on another policy's rule of the same index. It is a constant stamped into the one shared helper: a recording object is two instructions longer and its stack is unchanged (the 101-policy benchmark's pods' objects: 2,389 to 2,391 and 2,420 to 2,422 instructions, verifier stack depth the same); an object that records nothing is byte-identical.
+
+**The rule that decided, for every verdict.** The interpreter reports the rule that decided every packet, not only the dropped ones (`EvalResult.rule`, `decided_by`: a rule, the default, or a stage before the rules), and what the rules read on the way (`evaluate_full(..., trace=[])`: each identity, each table membership, each policy-table pair with the entry that admitted it). The BPF object names a rule only when it drops with drop events on, so `fwl/tests/unit/test_verdict_provenance.py` turns every single-packet tc case of the corpus into one where the deciding rule drops -- that rule rewritten to `drop`, the default to `default drop`, the zone recording -- and requires the object's record to name the rule the interpreter named. The rules before it did not match and still do not; it did and still does. An interpreter naming the next rule, an object recording the next rule, and a flip of a neighbouring rule all go red. This is what `f-agent explain` ([explain.md](explain.md)) rests on when it names the rule that admitted a packet.
 
 ### The rate, and the tally
 

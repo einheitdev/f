@@ -85,9 +85,10 @@ auto DecodeDropRecord(std::span<const uint8_t> raw)
     return std::unexpected(std::format("drop event magic {:#010x}",
                                        ReadU32(p)));
   }
-  if (ReadU16(p + 4) != kDropEventVersion) {
+  const uint16_t version = ReadU16(p + 4);
+  if (version < kDropEventVersionOldest || version > kDropEventVersion) {
     return std::unexpected(
-        std::format("drop event ABI version {}", ReadU16(p + 4)));
+        std::format("drop event ABI version {}", version));
   }
   if (ReadU16(p + 6) != kDropEventSize) {
     return std::unexpected(std::format("drop event declares {} bytes",
@@ -105,7 +106,32 @@ auto DecodeDropRecord(std::span<const uint8_t> raw)
   r.dst_port = ReadU16(p + 34);
   std::memcpy(r.src, p + 36, 16);
   std::memcpy(r.dst, p + 52, 16);
+  // Version 1 padded these four bytes with zeros.
+  r.policy_id = version >= 2 ? ReadU32(p + 68) : 0;
   return r;
+}
+
+auto PolicyIdOf(std::string_view sha256_hex) -> uint32_t {
+  // 32 bits: the digest's first eight hex digits.
+  constexpr size_t kDigits = 8;
+  if (sha256_hex.size() < kDigits) {
+    return 0;
+  }
+  uint32_t out = 0;
+  for (char c : sha256_hex.substr(0, kDigits)) {
+    uint32_t nibble = 0;
+    if (c >= '0' && c <= '9') {
+      nibble = static_cast<uint32_t>(c - '0');
+    } else if (c >= 'a' && c <= 'f') {
+      nibble = static_cast<uint32_t>(c - 'a' + 10);
+    } else if (c >= 'A' && c <= 'F') {
+      nibble = static_cast<uint32_t>(c - 'A' + 10);
+    } else {
+      return 0;
+    }
+    out = (out << 4) | nibble;
+  }
+  return out;
 }
 
 auto NameDropRecord(const DropRecord& rec, const ZoneBundleHandles& bundle,
@@ -123,7 +149,18 @@ auto NameDropRecord(const DropRecord& rec, const ZoneBundleHandles& bundle,
   const bool is_default = rec.rule_index == kDropRuleDefault;
   ev.rule_index = is_default ? int64_t{-1}
                              : static_cast<int64_t>(rec.rule_index);
+  ev.policy_id = rec.policy_id;
+  const uint32_t running = bundle.policy_source.known
+                               ? PolicyIdOf(bundle.policy_source.sha256)
+                               : 0;
+  if (rec.policy_id != 0 && running != 0) {
+    ev.policy_match = rec.policy_id == running ? "match" : "differs";
+  }
+  // A record of another compilation names a rule of ITS rule table:
+  // naming it from the running bundle's would name the wrong rule.
+  const bool other = ev.policy_match == "differs";
   for (const auto& p : bundle.endpoint_programs) {
+    if (other) break;
     if (p.zone != ev.zone || TcHookName(p.hook) != ev.hook) continue;
     if (is_default) {
       ev.rule = "default drop";
@@ -162,6 +199,8 @@ auto DropEventToJson(const DropEvent& ev) -> nlohmann::json {
       {"rule_index", ev.rule_index},
       {"rule", ev.rule},
       {"line", ev.line},
+      {"policy_id", ev.policy_id},
+      {"policy_match", ev.policy_match},
       {"ifindex", ev.ifindex},
       {"endpoint", ev.endpoint},
       {"ident", ev.ident},

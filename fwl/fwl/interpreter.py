@@ -9,6 +9,7 @@ Spec reference: docs/FWL_V02_SPEC.md (with FWL_V01_SPEC.md as the
 v0.1 baseline). Methodology: docs/F_DEVELOPMENT_METHODOLOGY.md:307-311.
 """
 from __future__ import annotations
+import contextvars
 import ipaddress
 from dataclasses import dataclass, field
 from enum import Enum
@@ -91,6 +92,19 @@ class EvalResult:
   drop_packet: dict[str, Any] | None = None
   drop_events: list["DropEvent"] = field(default_factory=list)
   drop_stats: dict[str, int] = field(default_factory=dict)
+  # Verdict provenance: what decided this packet's verdict. `rule` is
+  # the index of the terminal rule that matched, in its block,
+  # `drop_abi.RULE_DEFAULT` for the block's explicit `default`, or None
+  # when no rule did. `decided_by` names the stage: `rule`, `default`,
+  # `fallthrough` (no rule matched and the block has no `default`),
+  # `prelude` (the frame left before the rules: not IP where the block
+  # reads only IP), `function` (a Tier 2 body), `source_check`,
+  # `services` (the Services translation refused or answered it),
+  # `masquerade` (a reply translated back, or the masquerade refused
+  # it) or `tunnel`. For a drop by a rule or the default, `rule` is
+  # `drop_rule`: the index a drop event records.
+  rule: int | None = None
+  decided_by: str = ""
 
 
 @dataclass(frozen=True)
@@ -654,6 +668,13 @@ def evaluate(
   ).action
 
 
+# `evaluate_full`'s `trace`, for the evaluation in progress: a context
+# variable rather than one more argument through every layer between
+# the entry point and the reads.
+_TRACE: contextvars.ContextVar = contextvars.ContextVar(
+  "fwl_interpreter_trace", default=None)
+
+
 def evaluate_full(
   program: ast.Program,
   packet: dict[str, Any],
@@ -670,8 +691,17 @@ def evaluate_full(
   carried_ident: int | None = None,
   tunnel_key: dict | None = None,
   drops: DropLimiter | None = None,
+  trace: list | None = None,
 ) -> EvalResult:
   """Run `program` against `packet` and return full results.
+
+  Verdict provenance: `trace`, a list, receives what the rules read on
+  the way to the verdict, in order -- each rule evaluated (`rule`,
+  `matched`), each identity read (`ident`), each membership asked of a
+  table (`member`) and each policy-table pair (`pair`, with the entry
+  that admitted it or None), each tagged with the rule it was read
+  for. Recording changes nothing the evaluation does; `EvalResult.rule`
+  and `decided_by` say what decided, with or without it.
 
   Drop events: a block of a zone with `drop_events` records a packet its
   rules or its default dropped, if `drops` (the node's budget, carried
@@ -698,10 +728,14 @@ def evaluate_full(
   local endpoints `fd` recorded addresses for. Every other block is
   `_evaluate_policy` unchanged.
   """
-  result = _evaluate_full(
-    program, packet, state, geoip_data, conntrack, nat, table_data,
-    flow_data, endpoint_ident, endpoint_addrs, services, endpoints,
-    carried_ident, tunnel_key)
+  token = _TRACE.set(trace)
+  try:
+    result = _evaluate_full(
+      program, packet, state, geoip_data, conntrack, nat, table_data,
+      flow_data, endpoint_ident, endpoint_addrs, services, endpoints,
+      carried_ident, tunnel_key)
+  finally:
+    _TRACE.reset(token)
   rate = drop_events_rate(program)
   if rate and result.drop_rule is not None:
     drops = drops if drops is not None else DropLimiter(rate)
@@ -753,7 +787,8 @@ def _evaluate_ingress(program, packet, args, decl, masq, svc, nat, ct,
   if _source_checked(program):
     slot = check_endpoint_source(packet, args[7])
     if slot is not None:
-      return EvalResult(action=XdpAction.DROP, guard_drop=slot)
+      return EvalResult(action=XdpAction.DROP, guard_drop=slot,
+                        decided_by="source_check")
   head = _nat_work_init(packet)
   rewrite: dict[str, Any] = {}
   work = packet
@@ -767,7 +802,8 @@ def _evaluate_ingress(program, packet, args, decl, masq, svc, nat, ct,
     rewrite.update(shown)
     if back.action is not None:
       return EvalResult(action=back.action, masq_stats=back.stats,
-                        output_packet={**head, **rewrite})
+                        output_packet={**head, **rewrite},
+                        decided_by="masquerade")
   svc_stats: dict[str, int] = {}
   remote = remote6 = False
   if decl is not None:
@@ -790,7 +826,8 @@ def _evaluate_ingress(program, packet, args, decl, masq, svc, nat, ct,
     if out.action is not None:
       return EvalResult(
         action=out.action, service_stats=out.stats,
-        output_packet=({**head, **rewrite} if rewrite else None))
+        output_packet=({**head, **rewrite} if rewrite else None),
+        decided_by="services")
     svc_stats = out.stats
     remote = (masq is not None and masq.snat_remote
               and "dst_ip" in out.rewrite
@@ -844,6 +881,8 @@ def _evaluate_egress(program, packet, args, decl, masq, svc, nat, ct,
     if out.action is not None:
       result.action = out.action
       result.output_packet = None
+      result.decided_by = "masquerade"
+      result.rule = None
       return result
     _, shown = frag_result(work, view, later, out.packet, out.rewrite)
     rewrite.update(shown)
@@ -908,7 +947,8 @@ def _evaluate_policy(
   if _source_checked(program):
     slot = check_endpoint_source(packet, endpoint_addrs)
     if slot is not None:
-      return EvalResult(action=XdpAction.DROP, guard_drop=slot)
+      return EvalResult(action=XdpAction.DROP, guard_drop=slot,
+                        decided_by="source_check")
   state = resolve_bucket_state(program, state)
   geoip_data = geoip_data or {}
   # The frame as it is, before the v0.1 gate reshapes it: what a drop
@@ -919,7 +959,7 @@ def _evaluate_policy(
     # The compiled program returns here, before the rules and before
     # the default. Nothing else runs: no counter, no log event, no
     # conntrack entry.
-    return EvalResult(action=XdpAction.PASS)
+    return EvalResult(action=XdpAction.PASS, decided_by="prelude")
   note = None
   if program.hook.is_tc and frags is not None:
     packet, note = frag_rules_view(packet, frags)
@@ -945,6 +985,7 @@ def _evaluate_policy(
   )
   ctx.carried_ident = carried_ident
   ctx.ct = ct
+  ctx.trace = _TRACE.get()
   # Seed the NAT working packet with the input header fields, then apply
   # ingress de-NAT (return traffic) before any rule evaluates — the BPF
   # program rewrites the destination of a reply before the rule body
@@ -975,12 +1016,16 @@ def _evaluate_policy(
     return EvalResult(
       action=action, redirect_zone=ctx.redirect_zone,
       output_packet=ctx.work if ctx.nat_fired else None,
+      decided_by="function",
     )
   _capture_flow(program, packet, ctx)
   for idx, rule in enumerate(program.rules):
-    if rule.condition is not None and not _eval(
-      rule.condition, packet, ctx, counters
-    ):
+    ctx.trace_rule = idx
+    matched = rule.condition is None or _eval(
+      rule.condition, packet, ctx, counters)
+    if ctx.trace is not None:
+      ctx.trace.append({"kind": "rule", "rule": idx, "matched": matched})
+    if not matched:
       continue
     if rule.modifier is not None:
       if not _rate_limit_allows(
@@ -1006,6 +1051,8 @@ def _evaluate_policy(
         output_packet=ctx.work if ctx.nat_fired else None,
         drop_rule=idx if dropped else None,
         drop_packet=frame if dropped else None,
+        rule=idx,
+        decided_by="rule",
       )
     if rule.action in ast.NAT_ACTIONS and _nat_can_parse(packet):
       # Non-terminal rewrite: translate the working packet and fall
@@ -1055,6 +1102,8 @@ def _evaluate_policy(
     output_packet=ctx.work if ctx.nat_fired else None,
     drop_rule=drop_abi.RULE_DEFAULT if dropped else None,
     drop_packet=frame if dropped else None,
+    rule=drop_abi.RULE_DEFAULT if program.default is not None else None,
+    decided_by="default" if program.default is not None else "fallthrough",
   )
 
 
@@ -1942,6 +1991,11 @@ class _Ctx:
     # Memoising keeps repeated lookups cheap when a rule fires per
     # packet across a corpus run.
     self._resolved: dict[int, list] = {}
+    # Verdict provenance (`evaluate_full`'s `trace`): the list the
+    # table reads of this evaluation are appended to, and the rule
+    # being evaluated; None records nothing.
+    self.trace: list | None = None
+    self.trace_rule: int | None = None
 
 
 _COUNT_OPS = {
@@ -2647,8 +2701,10 @@ def _read_ident(
   """The identity one read gives: `pkt.endpoint`'s, or `ident(...)`'s
   -- None when the packet carries no such address."""
   if isinstance(cmp.lookup, ast.EndpointRef):
-    return (ast.IDENT_MISS if ctx.endpoint_ident is None
-            else ctx.endpoint_ident)
+    ident = (ast.IDENT_MISS if ctx.endpoint_ident is None
+             else ctx.endpoint_ident)
+    _note_ident(ctx, cmp, None, ident)
+    return ident
   actual = _packet_value(cmp.field.name, packet)
   if actual is None:
     return None
@@ -2657,8 +2713,26 @@ def _read_ident(
   else:
     addr = _ipv6_to_int(actual)
   if cmp.carried and ctx.carried_ident is not None:
+    _note_ident(ctx, cmp, actual, ctx.carried_ident, carried=True)
     return ctx.carried_ident
-  return _table_ident(addr, cmp.lookup, ctx)
+  ident = _table_ident(addr, cmp.lookup, ctx)
+  _note_ident(ctx, cmp, actual, ident)
+  return ident
+
+
+def _note_ident(ctx: "_Ctx", cmp: ast.Comparison, address, ident: int,
+                carried: bool = False) -> None:
+  """Record one identity read in the trace, when there is one."""
+  if ctx.trace is None:
+    return
+  if isinstance(cmp.lookup, ast.EndpointRef):
+    read, table = "pkt.endpoint", None
+  else:
+    read, table = cmp.field.name, cmp.lookup.resolved
+  ctx.trace.append({
+    "kind": "ident", "rule": ctx.trace_rule, "read": read,
+    "table": table, "address": None if address is None else str(address),
+    "ident": ident, "carried": carried})
 
 
 # The IP protocol numbers of the decoded packet's `proto` names.
@@ -2690,6 +2764,12 @@ def _eval_pair_in(
   found = table_entries.lookup(
     node.table.kind, _resolve_table(node.table, ctx),
     (local, peer, proto, port))
+  if ctx.trace is not None:
+    ctx.trace.append({
+      "kind": "pair", "rule": ctx.trace_rule, "table": node.table.resolved,
+      "local": local, "peer": peer, "proto": proto, "port": port,
+      "entry": (None if found is None
+                else table_entries.policy_key_text(found.key))})
   return found is not None
 
 
@@ -2709,6 +2789,7 @@ def _eval_ident_compare(
   if isinstance(cmp.lookup, ast.EndpointRef):
     ident = (ast.IDENT_MISS if ctx.endpoint_ident is None
              else ctx.endpoint_ident)
+    _note_ident(ctx, cmp, None, ident)
   else:
     actual = _packet_value(cmp.field.name, packet)
     if actual is None:
@@ -2719,15 +2800,22 @@ def _eval_ident_compare(
       addr = _ipv6_to_int(actual)
     if cmp.carried and ctx.carried_ident is not None:
       ident = ctx.carried_ident
+      _note_ident(ctx, cmp, actual, ident, carried=True)
     else:
       ident = _table_ident(addr, cmp.lookup, ctx)
+      _note_ident(ctx, cmp, actual, ident)
   operand = cmp.operand
   if cmp.op == "==":
     return ident == operand.value  # type: ignore[union-attr]
   if cmp.op == "!=":
     return ident != operand.value  # type: ignore[union-attr]
   if isinstance(operand, ast.TableRef):
-    return _table_match(ident, operand, ctx)
+    hit = _table_match(ident, operand, ctx)
+    if ctx.trace is not None:
+      ctx.trace.append({"kind": "member", "rule": ctx.trace_rule,
+                        "table": operand.resolved, "value": ident,
+                        "hit": hit})
+    return hit
   return any(item.value == ident for item in operand.items)  # type: ignore
 
 
@@ -4430,7 +4518,8 @@ def _evaluate_tunnel(program, packet, args, decl, table_data, endpoints,
   if program.hook.kind == ast.HOOK_TC_INGRESS:
     out = decapsulate(packet, decl, table_data, key)
     if out.action is not None:
-      return EvalResult(action=out.action, tunnel_stats={out.stat: 1})
+      return EvalResult(action=out.action, tunnel_stats={out.stat: 1},
+                        decided_by="tunnel")
     # The stamp is on the packet before the rules read it, and stays
     # there whatever they decide.
     args = args[:8] + (out.ident,)
@@ -4445,6 +4534,8 @@ def _evaluate_tunnel(program, packet, args, decl, table_data, endpoints,
   result.tunnel_stats = {out.stat: 1}
   if out.action is not None:
     result.action = out.action
+    result.decided_by = "tunnel"
+    result.rule = None
     return result
   result.encap = {"remote": out.remote, "ident": out.ident}
   return result

@@ -1,0 +1,1219 @@
+"""What happens to this packet, and why: `f-agent explain`.
+
+docs/explain.md is the long form. Given a described packet -- from a
+pod, a node or an address, to a pod, a Service or an address -- this
+module runs fwl's interpreter over every hook the packet would meet, on
+every node it would cross, against each node's compiled policy and
+table contents, and prints the decision path: each hook, the rule that
+decided there (its index, line and text), the translations (a Service
+to its backend, the masquerade, the way back), the final verdict, and
+for every NetworkPolicy check why it went the way it did -- which
+policies isolate the pod it protects, and which policy-table entry, from
+which NetworkPolicy rule, admitted the packet, or that none did. Nothing
+is sent.
+
+**Why the answer is the datapath's.** The interpreter is one of fwl's
+three oracles: every corpus case runs through the specification, the
+interpreter and the BPF object (BPF_PROG_TEST_RUN), and passes only
+when all three agree, including on which rule decided
+(fwl/tests/unit/test_verdict_provenance.py). agent/tests/test_explain.py
+holds this module to the BPF objects compiled from the agent's own
+policy for every case of the NetworkPolicy truth tables.
+
+**What is exact and what is modelled** (`NodeView.exact`):
+
+  * this node, from inside the agent's container: the policy text the
+    running bundle was compiled from, and the tables as fd holds them
+    (their source files, which fd writes before its maps), read at the
+    time of the question; the pods' identities as fd attached them;
+  * every other node: what this agent would write there from the same
+    cluster snapshot (translate.py for that node) -- the same function
+    that node's agent runs, over the same objects, but not that node's
+    files. With `routing: native` each node numbers identities itself,
+    so a modelled node's numbers are the model's own; with a tunnel
+    they are cluster-wide and taken from this node's numbering;
+  * conntrack, the Services flow maps and the NAT mappings start empty:
+    the packet is the first of its flow. A live connection's later
+    packets are admitted as established wherever its first was, which
+    this does not see; a ClientIP-affine client may be held to another
+    backend than the one shown.
+"""
+
+import argparse
+import dataclasses
+import ipaddress
+import json
+import os
+import sys
+
+from f_agent import identity as ids
+from f_agent import translate
+
+# The protocols a packet can be described with.
+PROTOS = ("tcp", "udp")
+# The source port a described packet has, unless told.
+DEFAULT_SPORT = 40000
+# How many pods a description of an identity names before "and N more".
+NAMED = 3
+
+class ExplainError(ValueError):
+  """A question this module cannot answer, with the reason."""
+
+def load_fwl():
+  """fwl's modules this needs, imported here so that importing this
+  module does not import the compiler."""
+  from fwl import analyzer, ast, drop_abi, interpreter  # noqa: PLC0415
+  from fwl import parser, pkt, rulemeta  # noqa: PLC0415
+  from fwl import endpoint_addrs  # noqa: PLC0415
+  return type("Fwl", (), {
+    "analyzer": analyzer, "ast": ast, "drop_abi": drop_abi,
+    "interpreter": interpreter, "parser": parser, "pkt": pkt,
+    "rulemeta": rulemeta, "endpoint_addrs": endpoint_addrs})
+
+# ---------------------------------------------------------------------------
+# What each rule of the agent's policy is for
+# ---------------------------------------------------------------------------
+
+def meaning(text):
+  """(kind, sentence) for a rule of the agent's policy, by its text.
+
+  The kinds are translate.py's check sites (`egress`,
+  `ingress_at_sender`, `ingress`) and `conntrack`, `host`, `admit`;
+  anything else (a policy the agent did not write) is `rule`.
+  """
+  t = " ".join(text.split())
+  if t.startswith("allow if conntrack(pkt).state"):
+    return ("conntrack", "a packet of a flow already admitted (conntrack)")
+  if t.startswith("drop if pkt.endpoint in iso_eg"):
+    return ("egress", "the sender's egress NetworkPolicy")
+  if t.startswith("drop if ident(") and " in iso_in " in f"{t} ":
+    return ("ingress_at_sender",
+            "the destination's ingress NetworkPolicy, checked at the "
+            "sender before the flow is admitted")
+  if t.startswith("drop if pkt.endpoint in iso_in"):
+    return ("ingress", "the receiver's ingress NetworkPolicy")
+  if t.startswith("allow if ident(pkt.src_ip") and t.endswith(
+      f"== {ids.HOST}"):
+    return ("host", "from this node itself, always allowed (kubelet "
+            "probes)")
+  if t in ("allow", "default allow") or t.startswith("redirect to"):
+    return ("admit", "no check above refused it")
+  return ("rule", t)
+
+# ---------------------------------------------------------------------------
+# Where a table entry came from
+# ---------------------------------------------------------------------------
+
+class Provenance:
+  """The Kubernetes objects behind one node's identities and entries.
+
+  `idents` maps a pod identity to its IdentityKey, `cidrs` an ipBlock
+  prefix to its identity, both as the node's tables hold them.
+  """
+
+  def __init__(self, cluster, idents, cidrs=None, ipv6=False, pods=None):
+    self.cluster = cluster
+    self.idents = dict(idents)
+    self.cidrs = dict(cidrs or {})
+    # identity -> the pod keys that have it, for naming.
+    self.pods = {i: sorted(v) for i, v in (pods or {}).items()}
+    self._members = {}
+    universe = set(self.idents.values())
+    self.terms = {"pol_in": [], "pol_eg": []}
+    warnings = []
+    for policy in sorted(cluster.policies.values(), key=lambda p: p.key):
+      for direction, term in translate.terms_for(policy, universe,
+                                                 warnings, ipv6):
+        table = "pol_in" if direction == "Ingress" else "pol_eg"
+        self.terms[table].append(term)
+
+  def members(self, sel):
+    """The identities a PodSel or BlockSel holds on this node."""
+    name = sel.name()
+    if name not in self._members:
+      if isinstance(sel, translate.BlockSel):
+        got = {i for p, i in self.cidrs.items() if sel.contains(p)}
+      else:
+        got = {i for i, k in self.idents.items() if sel.matches(k)}
+      self._members[name] = got
+    return self._members[name]
+
+  def describe(self, ident):
+    """An identity in words."""
+    reserved = {ids.WORLD: "world (an address no table covers)",
+                ids.HOST: "this node (host)",
+                ids.REMOTE_NODE: "another node (remote-node)",
+                ids.INIT: "init (a pod not yet labelled by the agent)"}
+    if ident in reserved:
+      return f"{reserved[ident]} [{ident}]"
+    if ident in self.pods:
+      names = self.pods[ident]
+      more = f" and {len(names) - NAMED} more" if len(names) > NAMED else ""
+      return f"{', '.join(names[:NAMED])}{more} [{ident}]"
+    for prefix, i in self.cidrs.items():
+      if i == ident:
+        return f"ipBlock prefix {prefix} [{ident}]"
+    return f"identity {ident}"
+
+  def isolating(self, ident, direction):
+    """The NetworkPolicies isolating pods of `ident` in `direction`
+    ("Ingress" or "Egress"), by key."""
+    if ident == ids.INIT:
+      return ["(every pod is isolated until the agent has labelled it)"]
+    key = self.idents.get(ident)
+    if key is None:
+      return []
+    out = []
+    for policy in sorted(self.cluster.policies.values(),
+                         key=lambda p: p.key):
+      if direction not in translate.policy_types(policy.spec):
+        continue
+      subject = translate.PodSel.make(
+        policy.namespace, policy.spec.get("podSelector") or {})
+      if subject.matches(key):
+        out.append(policy.key)
+    return out
+
+  def admitting(self, table, entry):
+    """The NetworkPolicy rules (`ns/name ingress[i]`) whose terms make
+    policy-table entry `entry` of `table`."""
+    try:
+      local_t, peer_t, tail = entry.split("/", 2)
+      local = int(local_t)
+    except ValueError:
+      return []
+    out = set()
+    for t in self.terms.get(table, ()):
+      if local not in self.members(t.local):
+        continue
+      if t.peer == "any":
+        if peer_t != "*":
+          continue
+      elif peer_t == "*" or int(peer_t) not in self.members(t.peer):
+        continue
+      if tail in translate._port_texts(t):
+        out.add(f"{t.origin[0]} {t.origin[1]}" if t.origin else "?")
+    return sorted(out)
+
+# ---------------------------------------------------------------------------
+# One node: its policy, its tables
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass
+class NodeView:
+  """One node's compiled policy and table contents.
+
+  `exact`: read from the node itself (the running bundle's text and
+  fd's table files); else modelled (translate.py for the node, from the
+  same cluster snapshot). `source` says which, in words.
+  """
+  name: str
+  config: object
+  text: str
+  # table name -> entries, as the interpreter takes them.
+  tables: dict
+  # pod key -> identity, as the endpoint map holds it.
+  pod_idents: dict
+  exact: bool = False
+  source: str = ""
+
+  @classmethod
+  def from_plan(cls, name, plan, config):
+    """The model of node `name`: what its agent would write."""
+    return cls(name=name, config=config, text=plan.text,
+               tables=table_data(plan.tables, plan.roles),
+               pod_idents=dict(plan.pod_idents), exact=False,
+               source="modelled: what f-agent would write for this node "
+               "from the same cluster snapshot")
+
+def table_data(tables, roles):
+  """Tables as the interpreter takes them: an identity set's entries
+  as numbers, every other entry as its text."""
+  out = {}
+  for name, entries in tables.items():
+    if roles.get(name) in ("iso", "selector"):
+      out[name] = sorted(int(e) for e in entries)
+    else:
+      out[name] = sorted(entries)
+  return out
+
+def model_views(cluster, config, allocator_for=None, only=None):
+  """{node: NodeView} modelled for every node of `cluster` (or those in
+  `only`). `allocator_for(node)` numbers a node's identities; a fresh
+  allocator per node when None (native routing), which a tunnel cannot
+  have: with one, one allocator numbers every node."""
+  shared = ids.Allocator()
+  out = {}
+  for name in sorted(cluster.nodes):
+    if only is not None and name not in only:
+      continue
+    cfg = dataclasses.replace(config, node_name=name)
+    if allocator_for is not None:
+      alloc = allocator_for(name)
+    else:
+      alloc = shared if config.tunnel else ids.Allocator()
+    plan = translate.translate(cluster, alloc, cfg)
+    out[name] = NodeView.from_plan(name, plan, cfg)
+  return out
+
+# ---------------------------------------------------------------------------
+# The ends of a packet
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass
+class End:
+  """One end of a described packet.
+
+  `kind` is pod, svc, node or ip; `name` the pod or Service key, the
+  node's name, or the address; `address` what the packet carries;
+  `node` the node a pod runs on, or the node itself.
+  """
+  kind: str
+  name: str
+  address: str
+  node: str | None = None
+  port: int | None = None
+  proto: str | None = None
+
+  def label(self):
+    """How the end is written in output."""
+    if self.kind == "ip":
+      return self.address
+    return f"{self.kind} {self.name}"
+
+def _split_port(text):
+  """`<thing>[:<port>[/<proto>]]` -> (thing, port or None, proto or
+  None). An IPv6 address with a port is bracketed: `[fd00::1]:443`."""
+  proto = None
+  if "/" in text.rsplit(":", 1)[-1] and ":" in text:
+    head, proto = text.rsplit("/", 1)
+    text = head
+  if text.startswith("["):
+    addr, _, rest = text[1:].partition("]")
+    port = rest[1:] if rest.startswith(":") else None
+    return addr, port, proto
+  if text.count(":") == 1:
+    thing, port = text.split(":")
+    return thing, port, proto
+  return text, None, proto
+
+def _family_of(address):
+  return ipaddress.ip_address(address).version
+
+def resolve(cluster, words, family=None, want_port=False):
+  """An End from `--from` / `--to` words: `pod NS/NAME[:PORT/PROTO]`,
+  `svc NS/NAME:PORT/PROTO` (a Service port by number or name),
+  `node NAME[:PORT/PROTO]`, or `ADDRESS[:PORT/PROTO]` (a pod's or a
+  node's address is that pod or node)."""
+  words = list(words)
+  if not words:
+    raise ExplainError("say which pod, Service, node or address")
+  kind = words[0] if words[0] in ("pod", "svc", "service", "node",
+                                  "ip") else None
+  rest = " ".join(words[1:] if kind else words)
+  kind = "svc" if kind == "service" else kind
+  thing, port_t, proto = _split_port(rest)
+  port = None
+  if port_t:
+    if port_t.isdigit():
+      port = int(port_t)
+    elif kind != "svc":
+      raise ExplainError(f"port {port_t!r} is not a number")
+  proto = (proto or "").lower() or None
+  if proto is not None and proto not in PROTOS:
+    raise ExplainError(f"protocol {proto!r}: explain knows tcp and udp")
+  if kind is None:
+    try:
+      ipaddress.ip_address(thing)
+      kind = "ip"
+    except ValueError:
+      kind = "pod" if "/" in thing else "node"
+  if kind == "pod":
+    pod = cluster.pods.get(thing)
+    if pod is None:
+      raise ExplainError(f"no pod {thing}")
+    if pod.host_network:
+      return End("node", pod.node, _node_address(cluster, pod.node,
+                                                 family), pod.node, port,
+                 proto)
+    addr = pod.ip6 if (family == 6 or not pod.ip) else pod.ip
+    if not addr:
+      raise ExplainError(f"pod {thing} has no address yet")
+    return End("pod", thing, addr, pod.node, port, proto)
+  if kind == "node":
+    if thing not in cluster.nodes:
+      raise ExplainError(f"no node {thing}")
+    return End("node", thing, _node_address(cluster, thing, family),
+               thing, port, proto)
+  if kind == "svc":
+    return _resolve_service(cluster, thing, port_t, proto, family)
+  # A bare address: a pod's or a node's is that pod or node.
+  for pod in cluster.pods.values():
+    if pod.host_network:
+      continue
+    if thing in (pod.ip, pod.ip6) and pod.ip + pod.ip6:
+      return End("pod", pod.key, thing, pod.node, port, proto)
+  for node in cluster.nodes.values():
+    if thing in tuple(node.internal_ips) + tuple(node.internal_ips6):
+      return End("node", node.name, thing, node.name, port, proto)
+  for svc in cluster.services.values():
+    if thing in tuple(svc.cluster_ips) + tuple(svc.cluster_ips6):
+      return End("svc", svc.key, thing, None, port, proto)
+  return End("ip", thing, thing, None, port, proto)
+
+def _node_address(cluster, name, family):
+  node = cluster.nodes[name]
+  six = tuple(node.internal_ips6)
+  four = tuple(node.internal_ips)
+  pick = (six or four) if family == 6 else (four or six)
+  if not pick:
+    raise ExplainError(f"node {name} has no address")
+  return pick[0]
+
+def _resolve_service(cluster, key, port_t, proto, family):
+  svc = cluster.services.get(key)
+  if svc is None:
+    raise ExplainError(f"no Service {key}")
+  if not port_t:
+    raise ExplainError(f"svc {key}: say which port, svc NS/NAME:PORT/PROTO")
+  ports = [p for p in svc.ports
+           if (str(p.port) == port_t or p.name == port_t)
+           and (proto is None or p.protocol.lower() == proto)]
+  if not ports:
+    raise ExplainError(f"Service {key} has no port {port_t}"
+                       + (f"/{proto}" if proto else ""))
+  sp = ports[0]
+  vips = tuple(svc.cluster_ips6) if family == 6 else tuple(svc.cluster_ips)
+  vips = vips or tuple(svc.cluster_ips) or tuple(svc.cluster_ips6)
+  if not vips:
+    raise ExplainError(f"Service {key} has no ClusterIP (headless?): "
+                       "ask for one of its pods")
+  return End("svc", key, vips[0], None, sp.port, sp.protocol.lower())
+
+# ---------------------------------------------------------------------------
+# The walk
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass
+class Hop:
+  """One hook a packet met: what it was, what was decided and why."""
+  node: str
+  exact: bool
+  zone: str
+  hook: str
+  endpoint: str
+  packet: dict
+  verdict: str
+  decided_by: str
+  rule: dict | None = None
+  translated: list = dataclasses.field(default_factory=list)
+  why: list = dataclasses.field(default_factory=list)
+  checks: list = dataclasses.field(default_factory=list)
+  # With drop events on: the record this hook writes for the drop, as
+  # `f-agent drops` would show it.
+  record: dict | None = None
+  # The pod whose veth this is, or None.
+  pod: str | None = None
+  # The packet as the hook met it and as it left (decoded fields).
+  inp: dict | None = None
+  out: dict | None = None
+  note: str = ""
+
+  def to_json(self):
+    """The hop as `--json` gives it."""
+    d = dataclasses.asdict(self)
+    d.pop("out")
+    d.pop("inp")
+    return d
+
+@dataclasses.dataclass
+class Leg:
+  """One direction of a connection: its hops and how it ended."""
+  name: str
+  hops: list
+  outcome: str
+  detail: str
+  final: dict | None = None
+
+  @property
+  def delivered(self):
+    """Whether the packet arrived (a pod, a node's stack, the wire)."""
+    return self.outcome in ("delivered", "leaves")
+
+@dataclasses.dataclass
+class Report:
+  """The answer: the packet, both directions, and what it rests on."""
+  src: End
+  dst: End
+  proto: str
+  port: int
+  legs: list
+  verdict: str
+  caveats: list
+  nodes: dict
+
+  def to_json(self):
+    """The report as `--json` gives it."""
+    return {
+      "from": dataclasses.asdict(self.src),
+      "to": dataclasses.asdict(self.dst),
+      "proto": self.proto, "port": self.port, "verdict": self.verdict,
+      "legs": [{"name": g.name, "outcome": g.outcome, "detail": g.detail,
+                "final": g.final,
+                "hops": [h.to_json() for h in g.hops]} for g in self.legs],
+      "nodes": self.nodes,
+      "caveats": self.caveats,
+    }
+
+_ADDR_KEYS = ("src_ip", "dst_ip", "src_ip6", "dst_ip6", "src_port",
+              "dst_port")
+
+class _NodeState:
+  """A node's compiled blocks and the state its hooks share."""
+
+  def __init__(self, view, cluster, fwl):
+    self.view = view
+    self.fwl = fwl
+    program = fwl.analyzer.analyze(fwl.parser.parse(view.text))
+    self.blocks = {}
+    self.rules = {}
+    for zp in program.programs:
+      if not zp.hook.is_tc:
+        continue
+      self.blocks[(zp.zone_name, zp.hook.kind)] = fwl.ast.Program(
+        programs=[zp], zones=program.zones, helpers=program.helpers,
+        tables=program.tables, table_aliases=program.table_aliases,
+        endpoints=program.endpoints,
+        source_sha256=program.source_sha256)
+      metas = {}
+      for i, r in enumerate(zp.rules):
+        e = fwl.rulemeta.rule_entry(i, r)
+        metas[i] = {"index": i, "line": e["line"], "text": e["text"]}
+      if zp.default is not None:
+        metas[fwl.drop_abi.RULE_DEFAULT] = {
+          "index": "default", "line": zp.default.span.line,
+          "text": f"default {zp.default.action.value}"}
+      self.rules[(zp.zone_name, zp.hook.kind)] = metas
+    self.policy_id = fwl.drop_abi.policy_id(program.source_sha256)
+    self.ct = fwl.interpreter.ConntrackTable()
+    self.svc = fwl.interpreter.ServiceState()
+    node = cluster.nodes.get(view.name)
+    addr = node.internal_ips[0] if node and node.internal_ips else None
+    addr6 = node.internal_ips6[0] if node and node.internal_ips6 else None
+    self.nat = fwl.interpreter.NatState(
+      masq_ip=(int(ipaddress.IPv4Address(addr)) if addr else None),
+      masq_ip6=(ipaddress.IPv6Address(addr6) if addr6 else None))
+    eps = []
+    zone = view.config.zone
+    for key, ident in sorted(view.pod_idents.items()):
+      pod = cluster.pods.get(key)
+      if pod is None or pod.node != view.name:
+        continue
+      addrs = tuple(ipaddress.ip_address(a) for a in (pod.ip, pod.ip6) if a)
+      eps.append(fwl.endpoint_addrs.Endpoint(
+        f"veth-{key}", addrs, "02:00:00:00:00:02", "02:00:00:00:00:01",
+        ident, zone))
+    if addr or addr6:
+      eps.append(fwl.endpoint_addrs.Endpoint(
+        "uplink", tuple(ipaddress.ip_address(a) for a in (addr, addr6) if a),
+        "02:00:00:00:00:03", "02:00:00:00:00:04", ids.HOST,
+        translate.UPLINK_ZONE))
+    self.endpoints = tuple(eps)
+    self.prov = _provenance(view, cluster)
+
+def _provenance(view, cluster):
+  """The node's Provenance, from its own tables."""
+  by_addr = {}
+  for name in ("ipcache", "ipcache6"):
+    for e in view.tables.get(name, ()):
+      k, _, v = str(e).replace(" ", "=").partition("=")
+      try:
+        by_addr[ipaddress.ip_network(k, strict=False)
+                .network_address.compressed] = int(v)
+      except ValueError:
+        continue
+  idents, pods = {}, {}
+  for pod in cluster.pods.values():
+    for a in (pod.ip, pod.ip6):
+      ident = by_addr.get(ipaddress.ip_address(a).compressed) if a else None
+      if ident is not None:
+        idents[ident] = cluster.identity_key(pod)
+        pods.setdefault(ident, set()).add(pod.key)
+  for key, ident in view.pod_idents.items():
+    pod = cluster.pods.get(key)
+    if pod is not None:
+      idents.setdefault(ident, cluster.identity_key(pod))
+      pods.setdefault(ident, set()).add(key)
+  cidrs = {}
+  for name in ("cidrcache", "cidrcache6"):
+    for e in view.tables.get(name, ()):
+      k, _, v = str(e).replace(" ", "=").partition("=")
+      try:
+        cidrs[str(ipaddress.ip_network(k, strict=False))] = int(v)
+      except ValueError:
+        continue
+  ipv6 = "ipcache6" in view.tables
+  return Provenance(cluster, idents, cidrs, ipv6, pods)
+
+class Explainer:
+  """Walks a described packet through every node's hooks."""
+
+  def __init__(self, cluster, views, fwl=None, local=None):
+    self.cluster = cluster
+    self.fwl = fwl or load_fwl()
+    self.views = views
+    self.local = local
+    self.state = {n: _NodeState(v, cluster, self.fwl)
+                  for n, v in views.items()}
+    any_view = next(iter(views.values()))
+    self.config = any_view.config
+
+  # -- placement -------------------------------------------------------
+
+  def _place(self, address):
+    """("pod", key, node) | ("node", name, name) | ("ip", address,
+    None) for an address a packet is addressed to."""
+    a = ipaddress.ip_address(address).compressed
+    for pod in self.cluster.pods.values():
+      if pod.host_network:
+        continue
+      for x in (pod.ip, pod.ip6):
+        if x and ipaddress.ip_address(x).compressed == a:
+          return ("pod", pod.key, pod.node)
+    for node in self.cluster.nodes.values():
+      for x in tuple(node.internal_ips) + tuple(node.internal_ips6):
+        if ipaddress.ip_address(x).compressed == a:
+          return ("node", node.name, node.name)
+    return ("ip", address, None)
+
+  # -- one hook ----------------------------------------------------------
+
+  def _hop(self, node, zone, hook, packet, endpoint=None, carried=None,
+           tunnel_key=None):
+    """Run one hook; the Hop, or None when the node has no such block."""
+    st = self.state.get(node)
+    if st is None:
+      raise ExplainError(f"no policy for node {node}: it is not in the "
+                         "cluster this agent sees")
+    block = st.blocks.get((zone, hook))
+    if block is None:
+      return None
+    ident = addrs = None
+    label = zone
+    if endpoint is not None:
+      pod = self.cluster.pods[endpoint]
+      ident = st.view.pod_idents.get(endpoint)
+      addrs = tuple(a for a in (pod.ip, pod.ip6) if a)
+      label = f"veth of {endpoint}"
+    trace = []
+    res = self.fwl.interpreter.evaluate_full(
+      block, packet, conntrack=st.ct, nat=st.nat,
+      table_data=st.view.tables, endpoint_ident=ident,
+      endpoint_addrs=addrs, services=st.svc, endpoints=st.endpoints,
+      carried_ident=carried, tunnel_key=tunnel_key, trace=trace)
+    verdict = {"XDP_PASS": "allow", "XDP_DROP": "drop",
+               "XDP_REDIRECT": "redirect"}[res.action.value]
+    out = dict(packet)
+    for k in _ADDR_KEYS:
+      if res.output_packet and k in res.output_packet:
+        out[k] = res.output_packet[k]
+    hop = Hop(node=node, exact=st.view.exact, zone=zone, hook=hook,
+              endpoint=label, packet=_summary(packet), verdict=verdict,
+              decided_by=res.decided_by,
+              translated=_translations(packet, out, self),
+              pod=endpoint, inp=dict(packet), out=out)
+    if res.drop_events:
+      hop.record = dataclasses.asdict(res.drop_events[0])
+    metas = st.rules[(zone, hook)]
+    if res.rule is not None and res.rule in metas:
+      m = dict(metas[res.rule])
+      m["meaning"] = meaning(m["text"])[1]
+      m["policy_id"] = f"0x{st.policy_id:08x}"
+      hop.rule = m
+    hop.checks, hop.why = self._reasons(st, metas, trace)
+    if res.decided_by not in ("rule", "default"):
+      hop.why.insert(0, _STAGES.get(res.decided_by, res.decided_by)
+                     + _stage_detail(res))
+    if res.encap:
+      hop.note = (f"encapsulated to node "
+                  f"{ipaddress.IPv4Address(res.encap['remote'])} carrying "
+                  f"identity {res.encap['ident']}")
+      hop.out["_encap"] = res.encap
+    if res.carried_ident is not None:
+      hop.out["_carried"] = res.carried_ident
+    return hop
+
+  def _reasons(self, st, metas, trace):
+    """(checks, why) from a hook's trace: each rule evaluated, and in
+    words why each NetworkPolicy check went as it did."""
+    checks, why = [], []
+    by_rule = {}
+    order = []
+    for t in trace:
+      if t["kind"] == "rule":
+        order.append((t["rule"], t["matched"]))
+      else:
+        by_rule.setdefault(t["rule"], []).append(t)
+    prov = st.prov
+    for idx, matched in order:
+      m = metas.get(idx, {"text": "?", "line": 0})
+      kind, sentence = meaning(m["text"])
+      checks.append({"rule": idx, "line": m["line"], "text": m["text"],
+                     "matched": matched})
+      events = by_rule.get(idx, [])
+      if kind in ("egress", "ingress", "ingress_at_sender"):
+        text, data = _policy_reason(kind, sentence, events, prov, matched)
+        checks[-1]["policy"] = data
+        why.append(text)
+    return checks, [w for w in why if w]
+
+  # -- routes ------------------------------------------------------------
+
+  def _cross(self, a, b, packet, hops):
+    """From node `a` to node `b`: the tunnel's hooks, or the uplinks'.
+    The packet as `b` receives it, its carried identity, and the drop
+    when one hook dropped it."""
+    if self.config.tunnel:
+      h = self._hop(a, translate.TUNNEL_ZONE, "tc_egress", packet)
+      if h is not None:
+        hops.append(h)
+        if h.verdict == "drop":
+          return h.out, None, h
+        encap = h.out.pop("_encap", None)
+        # The receiving device's key: the identity carried, from the
+        # sending node's address (the outer source).
+        key = None
+        if encap is not None:
+          key = {"remote": int(ipaddress.IPv4Address(
+            self.cluster.nodes[a].internal_ips[0])), "ident": encap["ident"]}
+        g = self._hop(b, translate.TUNNEL_ZONE, "tc_ingress", h.out,
+                      tunnel_key=key)
+        if g is not None:
+          hops.append(g)
+          if g.verdict == "drop":
+            return g.out, None, g
+          return g.out, g.out.pop("_carried", None), None
+      return packet, None, None
+    h = self._hop(a, translate.UPLINK_ZONE, "tc_egress", packet)
+    if h is not None:
+      hops.append(h)
+      if h.verdict == "drop":
+        return h.out, None, h
+      packet = h.out
+    g = self._hop(b, translate.UPLINK_ZONE, "tc_ingress", packet)
+    if g is not None:
+      hops.append(g)
+      if g.verdict == "drop":
+        return g.out, None, g
+      packet = g.out
+    return packet, None, None
+
+  def _route(self, at, packet, hops, from_wire=False, depth=0):
+    """Carry `packet` from node `at` -- past its sender's own hook, or
+    arrived there from the wire -- to where it is addressed. The Leg's
+    (outcome, detail, final packet)."""
+    if from_wire:
+      g = self._hop(at, translate.UPLINK_ZONE, "tc_ingress", packet)
+      if g is not None:
+        hops.append(g)
+        if g.verdict == "drop":
+          return "dropped", _where(g), g.out
+        packet = g.out
+    kind, name, node = self._place(_dst(packet))
+    carried = None
+    if kind == "ip":
+      h = self._hop(at, translate.UPLINK_ZONE, "tc_egress", packet)
+      if h is not None:
+        hops.append(h)
+        if h.verdict == "drop":
+          return "dropped", _where(h), h.out
+        packet = h.out
+      return ("leaves", f"leaves node {at} for {_dst(packet)} as "
+              f"{_summary(packet)}", packet)
+    if node != at:
+      if depth:
+        return ("leaves", f"sent on to node {node} (not followed)", packet)
+      packet, carried, dropped = self._cross(at, node, packet, hops)
+      if dropped is not None:
+        return "dropped", _where(dropped), packet
+      if self._place(_dst(packet))[0:2] != (kind, name):
+        # The receiving node's uplink translated it (a NodePort).
+        return self._route(node, packet, hops, depth=depth + 1)
+    if kind == "node":
+      return ("delivered", f"delivered to node {name}'s own stack", packet)
+    h = self._hop(node, self.config.zone, "tc_egress", packet,
+                  endpoint=name, carried=carried)
+    if h is None:
+      return ("delivered", f"delivered to pod {name}", packet)
+    hops.append(h)
+    if h.verdict == "drop":
+      return "dropped", _where(h), h.out
+    return ("delivered", f"delivered to pod {name} as {_summary(h.out)}",
+            h.out)
+
+  def _leg(self, name, src, packet, arrival=None):
+    """One direction from `src` (an End), the packet as it sends it."""
+    hops = []
+    if src.kind == "pod":
+      h = self._hop(src.node, self.config.zone, "tc_ingress", packet,
+                    endpoint=src.name)
+      if h is None:
+        raise ExplainError(f"the policy has no @tc_ingress("
+                           f"{self.config.zone})")
+      hops.append(h)
+      if h.verdict == "drop":
+        return Leg(name, hops, "dropped", _where(h), h.out)
+      outcome, detail, final = self._route(src.node, h.out, hops)
+    elif src.kind == "node":
+      outcome, detail, final = self._route(src.node, packet, hops)
+    else:
+      if arrival is None:
+        raise ExplainError(f"{src.address} is outside the cluster and "
+                           f"{_dst(packet)} is not a pod or node of it: "
+                           "there is no node to arrive at")
+      outcome, detail, final = self._route(arrival, packet, hops,
+                                           from_wire=True)
+    return Leg(name, hops, outcome, detail, final)
+
+  # -- the question ------------------------------------------------------
+
+  def explain(self, src, dst, proto=None, port=None, sport=DEFAULT_SPORT,
+              reply=True):
+    """The Report for a packet from End `src` to End `dst`."""
+    proto = (proto or dst.proto or "tcp").lower()
+    port = port if port is not None else dst.port
+    if port is None:
+      raise ExplainError("say which port: --to ...:PORT/PROTO")
+    if src.kind == "svc":
+      raise ExplainError("a Service does not send; explain from one of "
+                         "its pods")
+    if src.kind == "node" and dst.kind == "svc":
+      raise ExplainError(
+        "from a node to a Service: the node's own sockets are translated "
+        "by fd's cgroup programs as they connect, which explain does not "
+        "model; ask for the backend pod")
+    if _family_of(src.address) != _family_of(dst.address):
+      raise ExplainError(f"{src.address} and {dst.address} are of "
+                         "different address families")
+    for st in self.state.values():
+      st.ct = self.fwl.interpreter.ConntrackTable()
+      st.svc = self.fwl.interpreter.ServiceState()
+    first = _packet(self.fwl, proto, src.address, dst.address, sport, port,
+                    syn=True, ack=False)
+    arrival = None
+    if src.kind == "ip":
+      arrival = self._place(dst.address)[2]
+    legs = [self._leg("forward", src, first, arrival)]
+    fwd = legs[0]
+    if reply and fwd.delivered and fwd.final is not None:
+      legs.append(self._reply(src, fwd))
+    verdict = ("allowed" if all(g.delivered for g in legs) else
+               "dropped" if not fwd.delivered else "reply dropped")
+    if len(legs) > 1 and legs[1].delivered:
+      expect = dst.address
+      got = _src(legs[1].final)
+      if ipaddress.ip_address(got) != ipaddress.ip_address(expect) and (
+          src.kind == "pod"):
+        verdict = "reply misaddressed"
+        legs[1].detail += (f"; the sender expects it from {expect}, so "
+                           "its socket would not take it")
+    return Report(src=src, dst=dst, proto=proto, port=port, legs=legs,
+                  verdict=verdict, caveats=self.caveats(),
+                  nodes={n: {"exact": v.exact, "source": v.source,
+                             "policy_id": f"0x{self.state[n].policy_id:08x}"}
+                         for n, v in self.views.items()})
+
+  def _reply(self, src, fwd):
+    """The answer to the forward leg's packet, back to `src`."""
+    got = fwd.final
+    back = _packet(self.fwl, got["proto"], _dst(got), _src(got),
+                   got["dst_port"], got["src_port"], syn=True, ack=True)
+    kind, name, node = self._place(_dst(got))
+    if kind == "pod":
+      who = End("pod", name, _dst(got), node)
+      return self._leg("reply", who, back)
+    if kind == "node":
+      return self._leg("reply", End("node", name, _dst(got), node), back)
+    # The far end is outside: the reply arrives where the forward left.
+    left = fwd.hops[-1].node if fwd.hops else src.node
+    return self._leg("reply", End("ip", _dst(got), _dst(got)), back,
+                     arrival=left)
+
+  def caveats(self):
+    """What the answer rests on, and where it can differ."""
+    out = [
+      "The interpreter agrees with the BPF objects by construction: every "
+      "fwl corpus case passes the specification, the interpreter and the "
+      "BPF object, including which rule decided, and the agent's tests "
+      "hold explain to the BPF objects for every NetworkPolicy truth-table "
+      "case.",
+      "Conntrack, the Services flow maps and NAT start empty: this is the "
+      "first packet of a new flow. A connection already open is admitted "
+      "as established wherever its first packet was; a ClientIP-affine "
+      "client may be held to another backend than the one shown.",
+    ]
+    exact = sorted(n for n, v in self.views.items() if v.exact)
+    modelled = sorted(n for n, v in self.views.items() if not v.exact)
+    if exact:
+      out.append(f"Exact for {', '.join(exact)}: the running policy and "
+                 "the tables as fd holds them, read now; a table write "
+                 "after this read is not in it.")
+    if modelled:
+      numbering = ("identities are cluster-wide" if self.config.tunnel
+                   else "identities are numbered by the model, not by "
+                   "that node")
+      out.append(f"Modelled for {', '.join(modelled)}: what f-agent would "
+                 "write there from the same cluster snapshot, not that "
+                 f"node's own files; {numbering}.")
+    return out
+
+_STAGES = {
+  "source_check": "the source check refused it: the pod sent from an "
+                  "address it was not given",
+  "services": "the Services translation decided it",
+  "masquerade": "the masquerade decided it",
+  "tunnel": "the tunnel decided it",
+  "prelude": "not IP: passed before the rules",
+  "fallthrough": "no rule matched; the block has no default",
+  "function": "the zone's policy function decided it",
+}
+
+def _stage_detail(res):
+  stats = {**res.service_stats, **res.masq_stats, **res.tunnel_stats}
+  if res.guard_drop:
+    stats[res.guard_drop] = 1
+  return f" ({', '.join(sorted(stats))})" if stats else ""
+
+def _policy_reason(kind, sentence, events, prov, matched):
+  """Why one NetworkPolicy check went as it did: (words, data).
+
+  `data`: the check (`kind`), the identity it protects (`subject`),
+  whether that is isolated and by which NetworkPolicies, and the
+  policy-table entry that admitted the packet with the NetworkPolicy
+  rules it came from -- or the key no entry covers.
+  """
+  data = {"check": kind, "subject": None, "isolated": False,
+          "isolated_by": [], "entry": None, "admitted_by": [],
+          "missing": None}
+  member = next((e for e in events if e["kind"] == "member"), None)
+  if member is None:
+    return (f"{sentence}: not asked (the packet has no address it reads)",
+            data)
+  direction = "Egress" if kind == "egress" else "Ingress"
+  data["subject"] = member["value"]
+  subject = prov.describe(member["value"])
+  if not member["hit"] and member["value"] < ids.FIRST_POD:
+    return (f"{sentence}: {subject} is not a pod, and no NetworkPolicy "
+            "isolates it", data)
+  if not member["hit"]:
+    return (f"{sentence}: {subject} is not isolated for "
+            f"{direction.lower()} (no NetworkPolicy selects it)", data)
+  pols = prov.isolating(member["value"], direction) or ["?"]
+  data["isolated"] = True
+  data["isolated_by"] = pols
+  pairs = [e for e in events if e["kind"] == "pair"]
+  hit = next((e for e in pairs if e["entry"]), None)
+  head = (f"{sentence}: {subject} is isolated for {direction.lower()} by "
+          f"{', '.join(pols)}")
+  if hit is not None:
+    origin = prov.admitting(hit["table"], hit["entry"])
+    data["entry"] = f"{hit['table']} {hit['entry']}"
+    data["admitted_by"] = origin
+    origin = origin or [
+      "no NetworkPolicy of this snapshot (an entry not yet removed)"]
+    return (f"{head}; admitted by {hit['table']} entry {hit['entry']} "
+            f"from {', '.join(origin)}", data)
+  peers = []
+  for e in pairs:
+    if e["peer"] is None:
+      continue
+    d = prov.describe(e["peer"])
+    if d not in peers:
+      peers.append(d)
+  port = pairs[0]["port"] if pairs else None
+  proto = {6: "tcp", 17: "udp"}.get(pairs[0]["proto"], str(
+    pairs[0]["proto"])) if pairs else "?"
+  what = f"{proto}/{port}" if port is not None else proto
+  table = pairs[0]["table"] if pairs else "the policy table"
+  verdict = "dropped" if matched else "?"
+  if pairs:
+    data["missing"] = {"table": table, "local": pairs[0]["local"],
+                       "peers": sorted({e["peer"] for e in pairs
+                                        if e["peer"] is not None}),
+                       "proto": pairs[0]["proto"], "port": port}
+  return (f"{head}; no {table} entry admits {', '.join(peers) or 'it'} "
+          f"on {what}: {verdict}", data)
+
+def _packet(fwl, proto, src, dst, sport, dport, syn, ack):
+  """A decoded packet, as fwl's builders make it."""
+  six = _family_of(src) == 6
+  fields = {"proto": proto + ("6" if six else ""), "src_ip": src,
+            "dst_ip": dst, "src_port": sport, "dst_port": dport}
+  if proto == "tcp":
+    fields.update(syn=syn, ack=ack)
+  return fwl.pkt.build_packet(fields).fields
+
+def _src(p):
+  return str(p.get("src_ip6") or p.get("src_ip"))
+
+def _dst(p):
+  return str(p.get("dst_ip6") or p.get("dst_ip"))
+
+def _addr_port(addr, port):
+  a = str(addr)
+  return f"[{a}]:{port}" if ":" in a else f"{a}:{port}"
+
+def _summary(p):
+  """`a:p -> b:q/proto`."""
+  proto = str(p.get("proto", "")).rstrip("6") or "?"
+  return (f"{_addr_port(_src(p), p.get('src_port'))} -> "
+          f"{_addr_port(_dst(p), p.get('dst_port'))}/{proto}")
+
+def _translations(before, after, ex):
+  """What a hook rewrote, with a backend named."""
+  out = []
+  for end, ak, pk in (("dst", "dst", "dst_port"), ("src", "src", "src_port")):
+    a0 = _dst(before) if ak == "dst" else _src(before)
+    a1 = _dst(after) if ak == "dst" else _src(after)
+    p0, p1 = before.get(pk), after.get(pk)
+    if (a0, p0) == (a1, p1):
+      continue
+    kind, name, _ = ex._place(a1)
+    who = f" ({kind} {name})" if kind != "ip" else ""
+    out.append(f"{end} {_addr_port(a0, p0)} -> {_addr_port(a1, p1)}{who}")
+  return out
+
+def _where(hop):
+  r = hop.rule
+  rule = (f", rule {r['index']} (line {r['line']}: {r['text']})" if r
+          else f" ({hop.decided_by})")
+  return f"dropped at {hop.node} {hop.zone} {hop.hook}{rule}"
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+
+def format_report(rep):
+  """The report as text, one hook to a block."""
+  lines = [f"{rep.src.label()} ({rep.src.address}) -> {rep.dst.label()} "
+           f"({_addr_port(rep.dst.address, rep.port)}/{rep.proto})",
+           f"verdict: {rep.verdict.upper()}", ""]
+  for leg in rep.legs:
+    lines.append(f"{leg.name}: {leg.outcome.upper()} -- {leg.detail}")
+    for i, h in enumerate(leg.hops, 1):
+      mark = "exact" if h.exact else "modelled"
+      lines.append(f"  {i}. {h.node} {h.zone} {h.hook} ({h.endpoint}) "
+                   f"[{mark}]")
+      lines.append(f"       {h.packet}")
+      for t in h.translated:
+        lines.append(f"       translated: {t}")
+      if h.rule:
+        r = h.rule
+        lines.append(f"       {h.verdict}: rule {r['index']}, line "
+                     f"{r['line']}: {r['text']}")
+        lines.append(f"         = {r['meaning']}")
+      else:
+        lines.append(f"       {h.verdict} ({h.decided_by})")
+      for w in h.why:
+        lines.append(f"       - {w}")
+      if h.note:
+        lines.append(f"       ({h.note})")
+    lines.append("")
+  lines.append("nodes:")
+  for n, d in sorted(rep.nodes.items()):
+    lines.append(f"  {n}: {'exact' if d['exact'] else 'modelled'}, "
+                 f"policy {d['policy_id']} -- {d['source']}")
+  lines.append("")
+  lines.append("what this rests on:")
+  for c in rep.caveats:
+    lines.append(f"  * {c}")
+  return "\n".join(lines)
+
+# ---------------------------------------------------------------------------
+# The command, inside the agent's container
+# ---------------------------------------------------------------------------
+
+def read_local_view(config, compiled_dir, state_dir, record_dir=None,
+                    fd=None):
+  """This node, exact: the running bundle's policy text and fd's table
+  files, as they are now; the pods' identities as fd attached them
+  (`fd`, an fdctl client), else as the ipcache has their addresses."""
+  current = os.path.join(compiled_dir, "current")
+  with open(os.path.join(current, "manifest.json"), encoding="utf-8") as fh:
+    manifest = json.load(fh)
+  source = (manifest.get("policy_source") or {}).get("path")
+  version = os.path.basename(os.path.realpath(current))
+  if not source or not os.path.exists(source):
+    source = os.path.join(state_dir, "policy", f"{version}.fw")
+  with open(source, encoding="utf-8") as fh:
+    text = fh.read()
+  roles = {}
+  try:
+    with open(os.path.join(state_dir, "loaded.json"),
+              encoding="utf-8") as fh:
+      roles = dict(json.load(fh).get("roles") or {})
+  except (OSError, ValueError):
+    pass
+  raw = {}
+  for name, t in (manifest.get("tables") or {}).items():
+    entries = []
+    try:
+      with open(t["source"], encoding="utf-8") as fh:
+        for line in fh:
+          line = line.split("#", 1)[0].strip()
+          if line:
+            entries.append(" ".join(line.split()))
+    except (OSError, KeyError):
+      pass
+    raw[name] = entries
+  tables = table_data(raw, roles)
+  idents = _attached_idents(fd, record_dir)
+  return NodeView(name=config.node_name, config=config, text=text,
+                  tables=tables, pod_idents=idents, exact=True,
+                  source=f"exact: bundle {version}, tables read from fd's "
+                  "files now")
+
+def _attached_idents(fd, record_dir):
+  """pod key -> identity, as fd attached each local pod's veth."""
+  if fd is None or not record_dir:
+    return {}
+  from f_agent import reconcile  # noqa: PLC0415
+  try:
+    rows = fd.endpoint_list().get("endpoints") or []
+  except Exception:  # noqa: BLE001 - fd absent: the ipcache stands in
+    return {}
+  records = reconcile.read_records(record_dir)
+  by_if = {r.get("hostInterface"): f"{r.get('namespace')}/{r.get('pod')}"
+           for r in records.values() if r.get("pod")}
+  out = {}
+  for row in rows:
+    key = by_if.get(row.get("endpoint"))
+    if key and row.get("ident"):
+      out[key] = int(row["ident"])
+  return out
+
+def _fill_idents(view, cluster):
+  """Local pods fd did not name get their identity from the ipcache."""
+  by_addr = {}
+  for e in (list(view.tables.get("ipcache", ()))
+            + list(view.tables.get("ipcache6", ()))):
+    k, _, v = str(e).replace(" ", "=").partition("=")
+    try:
+      by_addr[ipaddress.ip_network(k, strict=False)
+              .network_address.compressed] = int(v)
+    except ValueError:
+      continue
+  for pod in cluster.pods.values():
+    if pod.node != view.name or pod.key in view.pod_idents:
+      continue
+    for a in (pod.ip, pod.ip6):
+      if a and ipaddress.ip_address(a).compressed in by_addr:
+        view.pod_idents[pod.key] = by_addr[ipaddress.ip_address(a)
+                                           .compressed]
+        break
+
+def config_from_args(args):
+  """translate.Config from the agent's own options (agent.main's)."""
+  return translate.Config(
+    node_name=args.node_name, table_dir=args.table_dir, zone=args.zone,
+    deliver=args.deliver, nodeports=args.nodeports,
+    masquerade=args.masquerade,
+    masquerade6=(None if args.masquerade6 == ""
+                 else args.masquerade6 == "1"),
+    routing=args.routing, sockets=args.socket_lb, ipv6=args.ipv6,
+    drop_events=args.drop_events, services_max=args.services_max,
+    ipv6_api=":" in os.environ.get("KUBERNETES_SERVICE_HOST", ""),
+    cluster_cidrs=tuple(c.strip() for c in args.cluster_cidrs.split(",")
+                        if c.strip()))
+
+def list_cluster(client):
+  """The cluster, listed once (no watch)."""
+  from f_agent import agent  # noqa: PLC0415
+  from f_agent import kube  # noqa: PLC0415
+  store = agent.Store()
+  for kind, path, _f, _a in agent.RESOURCES:
+    items, _ = kube.Informer(client, path, kind, store.apply).list_all()
+    store.apply(("sync", kind, items))
+  return store.snapshot()
+
+def gather(args, out_err=sys.stderr):
+  """(cluster, views) for the command, from the API and this node."""
+  from f_agent import agent  # noqa: PLC0415
+  from f_agent import fdctl  # noqa: PLC0415
+  from f_agent import kube  # noqa: PLC0415
+  aargs = agent.build_parser().parse_args([])
+  config = config_from_args(aargs)
+  addrs = agent.api_addresses(aargs)
+  client = kube.Client.in_cluster(*addrs[0], fallbacks=addrs[1:])
+  cluster = list_cluster(client)
+  local = None
+  if config.node_name and not args.model_only:
+    try:
+      local = read_local_view(config, aargs.compiled_dir, aargs.state_dir,
+                              aargs.record_dir,
+                              fdctl.FdClient(aargs.fd_socket))
+      _fill_idents(local, cluster)
+    except (OSError, ValueError) as exc:
+      print(f"f-agent explain: this node's running policy cannot be read "
+            f"({exc}); every node is modelled", file=out_err)
+  # With a tunnel the numbering is cluster-wide: this node's own copy of
+  # it numbers the model of every other node (read only, never saved).
+  shared = (ids.Allocator(os.path.join(aargs.state_dir, "identities.json"))
+            if config.tunnel else None)
+  views = model_views(cluster, config,
+                      None if shared is None else (lambda _node: shared))
+  if local is not None:
+    views[local.name] = local
+  return cluster, views
+
+def build_parser():
+  """`f-agent explain`'s command line."""
+  ap = argparse.ArgumentParser(
+    prog="f-agent explain",
+    description="What happens to a packet, and why, without sending it: "
+    "fwl's interpreter over every hook it would meet, against this "
+    "node's running policy and tables (and a model of the other nodes'). "
+    "Run it in the agent's container: kubectl -n kube-system exec ds/f "
+    "-c agent -- f-agent explain ...")
+  ap.add_argument("--from", dest="src", nargs="+", required=True,
+                  metavar="WHO",
+                  help="pod NS/NAME | node NAME | ADDRESS")
+  ap.add_argument("--to", dest="dst", nargs="+", required=True,
+                  metavar="WHAT",
+                  help="pod NS/NAME:PORT/PROTO | svc NS/NAME:PORT/PROTO | "
+                  "node NAME:PORT/PROTO | ADDRESS:PORT/PROTO")
+  ap.add_argument("--sport", type=int, default=DEFAULT_SPORT,
+                  help=f"the source port (default {DEFAULT_SPORT})")
+  ap.add_argument("--family", type=int, choices=(4, 6), default=None,
+                  help="a pod's or node's address of this family")
+  ap.add_argument("--no-reply", action="store_true",
+                  help="the forward direction only")
+  ap.add_argument("--json", action="store_true", help="JSON output")
+  ap.add_argument("--model-only", action="store_true",
+                  help="model this node too, rather than read it")
+  return ap
+
+def cli(argv=None, out=sys.stdout, err=sys.stderr, gather_fn=gather,
+        fwl=None):
+  """`f-agent explain`."""
+  args = build_parser().parse_args(argv)
+  try:
+    cluster, views = gather_fn(args)
+    if not views:
+      raise ExplainError("the cluster has no nodes")
+    family = args.family
+    src = resolve(cluster, args.src, family)
+    if family is None and src.kind == "ip":
+      family = _family_of(src.address)
+    dst = resolve(cluster, args.dst, family or (
+      _family_of(src.address) if src.kind != "svc" else None))
+    report = Explainer(cluster, views, fwl).explain(
+      src, dst, sport=args.sport, reply=not args.no_reply)
+  except ExplainError as exc:
+    print(f"f-agent explain: {exc}", file=err)
+    return 2
+  if args.json:
+    print(json.dumps(report.to_json(), indent=2, sort_keys=True), file=out)
+  else:
+    print(format_report(report), file=out)
+  return 0 if report.verdict == "allowed" else 1
