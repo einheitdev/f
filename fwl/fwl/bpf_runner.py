@@ -410,6 +410,9 @@ def run_sequence(
   counter_slots: int = 0,
   has_log: bool = False,
   step_map_ops: list | None = None,
+  others: list[str] | None = None,
+  step_objects: list[int] | None = None,
+  shared: frozenset[str] = frozenset(),
 ) -> list[RunResult]:
   """Compile + load `c_source` once and run each packet in order.
 
@@ -425,17 +428,27 @@ def run_sequence(
   running box, and it is applied to the same loaded object, so a
   program that baked the table in at load cannot pass a case that
   changes it.
+
+  `others` are more objects of the same zone -- its other hook's -- and
+  `step_objects[i]` the one packet `i` runs through: 0 is `c_source`'s,
+  1 the first of `others`. Each later object is loaded onto the first
+  one's maps whose names are in `shared`, as `fd` loads a zone's two
+  objects onto one pinned map of each such name, so state one program
+  writes is what the other reads.
   """
   if not _can_load_bpf():
     raise BpfUnavailable(
       "kernel BPF load unavailable: not root and "
       "unprivileged_bpf_disabled is set"
     )
-  with compile_c(c_source) as result, pinned_to_one_cpu():
-    args = (result.obj_path, packets, map_init or {}, counter_slots,
-            has_log, step_map_ops)
+  sources = [c_source, *(others or ())]
+  with contextlib.ExitStack() as stack, pinned_to_one_cpu():
+    paths = [stack.enter_context(compile_c(src)).obj_path
+             for src in sources]
+    args = (paths, packets, map_init or {}, counter_slots, has_log,
+            step_map_ops, None, step_objects, shared)
     # As `run_full`: a FIB lookup reads the namespace the run is in.
-    if asks_the_fib(c_source):
+    if any(asks_the_fib(src) for src in sources):
       return in_private_netns(_load_and_run_seq, args, [])
     return _load_and_run_seq(*args)
 
@@ -519,6 +532,8 @@ def _bind_libbpf_signatures(libbpf) -> None:
   ]
   libbpf.bpf_map__fd.restype = ctypes.c_int
   libbpf.bpf_map__fd.argtypes = [ctypes.c_void_p]
+  libbpf.bpf_map__reuse_fd.restype = ctypes.c_int
+  libbpf.bpf_map__reuse_fd.argtypes = [ctypes.c_void_p, ctypes.c_int]
   libbpf.bpf_map_update_elem.restype = ctypes.c_int
   libbpf.bpf_map_update_elem.argtypes = [
     ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64
@@ -563,14 +578,38 @@ def _load_and_run(
   return results[0]
 
 
+def _open_onto(libbpf, path: Path, first, shared: frozenset[str]):
+  """Open the object at `path` and load it, its maps named in `shared`
+  reusing the ones `first` (a loaded object, or None) holds."""
+  obj = libbpf.bpf_object__open_file(str(path).encode("utf-8"), None)
+  if not obj:
+    raise OSError(ctypes.get_errno(), "bpf_object__open_file failed")
+  if first is not None:
+    for name in sorted(shared):
+      mine = libbpf.bpf_object__find_map_by_name(obj, name.encode())
+      theirs = libbpf.bpf_object__find_map_by_name(first, name.encode())
+      if mine and theirs and libbpf.bpf_map__reuse_fd(
+          mine, libbpf.bpf_map__fd(theirs)) != 0:
+        libbpf.bpf_object__close(obj)
+        raise OSError(ctypes.get_errno(),
+                      f"bpf_map__reuse_fd failed on {name}")
+  if libbpf.bpf_object__load(obj) != 0:
+    err = ctypes.get_errno()
+    libbpf.bpf_object__close(obj)
+    raise OSError(err, "bpf_object__load failed")
+  return obj
+
+
 def _load_and_run_seq(
-  obj_path: Path,
+  obj_path: Path | list[Path],
   packets: list[bytes],
   map_init: dict[str, dict[bytes, bytes]],
   counter_slots: int = 0,
   has_log: bool = False,
   step_map_ops: list | None = None,
   mark: int | None = None,
+  step_objects: list[int] | None = None,
+  shared: frozenset[str] = frozenset(),
 ) -> list[RunResult]:
   """Load `obj_path` once and BPF_PROG_RUN each packet in order.
 
@@ -579,32 +618,38 @@ def _load_and_run_seq(
   packet creates an entry, a later packet matches it — is exercised
   end to end. Counter deltas and log events are read after each run,
   so each step's RunResult reports only that step's side effects.
+
+  `obj_path` may be a list: the objects of one zone, the later ones
+  loaded onto the first one's `shared` maps, and packet `i` run through
+  object `step_objects[i]` (0 when not given).
   """
   libbpf = _open_libbpf()
-  obj = libbpf.bpf_object__open_file(
-    str(obj_path).encode("utf-8"), None
-  )
-  if not obj:
-    raise OSError(
-      ctypes.get_errno(), "bpf_object__open_file failed"
-    )
+  paths = obj_path if isinstance(obj_path, list) else [obj_path]
+  objs: list = []
   rb = None
   drop_rb = None
   try:
-    if libbpf.bpf_object__load(obj) != 0:
-      raise OSError(
-        ctypes.get_errno(), "bpf_object__load failed"
-      )
+    for path in paths:
+      objs.append(_open_onto(libbpf, path, objs[0] if objs else None,
+                             shared))
+    obj = objs[0]
 
     for map_name, entries in map_init.items():
       _populate_map(libbpf, obj, map_name, entries)
+    # A later object's own maps -- those it does not share -- are
+    # seeded as the first one's are, where it has them.
+    for other in objs[1:]:
+      for map_name, entries in map_init.items():
+        if map_name not in shared and libbpf.bpf_object__find_map_by_name(
+            other, map_name.encode("utf-8")):
+          _populate_map(libbpf, other, map_name, entries)
 
     # v0.4 § 6.6: a split object has no `fwl_prog` — it holds N
     # `fwl_stage_i` programs chained through the `fwl_stages` prog_array.
     # Populate that array with the stage fds and enter at stage 0, so
     # BPF_PROG_TEST_RUN drives the whole tail-call pipeline exactly as
     # the daemon would after wiring the prog_array at load.
-    prog_fd, prog_type = _resolve_entry_prog(libbpf, obj)
+    entries_of = [_resolve_entry_prog(libbpf, o) for o in objs]
 
     results: list[RunResult] = []
     # `fwl_counters` is cumulative across the whole loaded object, so a
@@ -613,7 +658,9 @@ def _load_and_run_seq(
     # 0 — matching the interpreter only on the first step, and only
     # ever compared once a sequence step's `counter_changes` was
     # actually checked (it was accepted and ignored until then).
-    prev_totals: dict[int, int] = {}
+    # Each object's own counters; every other tally below is a SHARED
+    # map, one for all the objects.
+    prev_counts: list[dict[int, int]] = [{} for _ in objs]
     prev_guard = read_percpu_slots(libbpf, obj, b"fwl_ep_guard")
     prev_svc = read_percpu_slots(libbpf, obj, b"fwl_svc_stats")
     prev_masq = read_percpu_slots(libbpf, obj, b"fwl_masq_stats")
@@ -622,6 +669,10 @@ def _load_and_run_seq(
     drop_events: list[DropEvent] = []
     drop_errors: list[str] = []
     for i, packet in enumerate(packets):
+      at = step_objects[i] if step_objects else 0
+      obj = objs[at]
+      prog_fd, prog_type = entries_of[at]
+      prev_totals = prev_counts[at]
       if step_map_ops and i < len(step_map_ops) and step_map_ops[i]:
         updates, deletes = step_map_ops[i][:2]
         ages = step_map_ops[i][2] if len(step_map_ops[i]) > 2 else {}
@@ -671,7 +722,7 @@ def _load_and_run_seq(
           delta = totals.get(slot, 0) - prev_totals.get(slot, 0)
           if delta:
             counter_deltas[slot] = delta
-        prev_totals = totals
+        prev_counts[at] = totals
       guard = read_percpu_slots(libbpf, obj, b"fwl_ep_guard")
       guard_deltas = {k: v - prev_guard.get(k, 0) for k, v in guard.items()
                       if v - prev_guard.get(k, 0)}
@@ -682,7 +733,8 @@ def _load_and_run_seq(
       prev_svc = svc
       flows = {}
       for name in (b"fwl_svc_fwd", b"fwl_svc_rev", b"fwl_svc6_fwd",
-                   b"fwl_svc6_rev", b"fwl_svc_aff", b"fwl_svc6_aff"):
+                   b"fwl_svc6_rev", b"fwl_svc_aff", b"fwl_svc6_aff",
+                   b"fwl_svc_life", b"fwl_svc6_life"):
         dump = dump_map(libbpf, obj, name)
         if dump is not None:
           flows[name.decode()] = dump
@@ -722,7 +774,8 @@ def _load_and_run_seq(
       libbpf.ring_buffer__free(rb)
     if drop_rb:
       libbpf.ring_buffer__free(drop_rb)
-    libbpf.bpf_object__close(obj)
+    for o in reversed(objs):
+      libbpf.bpf_object__close(o)
 
 
 # The entry program of a single-program object, by kind: `fwl_prog` for

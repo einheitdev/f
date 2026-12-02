@@ -200,8 +200,9 @@ class TestTheLanguage:
 
   def test_no_affinity_table_emits_what_it_always_did(self):
     text = "\n".join(emitter.emit_bundle(_program(_PLAIN)).values())
-    for word in ("fwl_svc_aff", "fwl_svc_choose", "bpf_ktime_get_ns",
-                 "__u32 front"):
+    # The clock is read (each reverse entry's lifetime), but no
+    # affinity state is.
+    for word in ("fwl_svc_aff", "fwl_svc_choose", "__u32 front"):
       assert word not in text, word
     assert "fwl_svc_select(&f, number, affinity, &be)" in text
 

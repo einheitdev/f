@@ -357,7 +357,7 @@ class TestTheModel:
   def test_a_reply_is_reversed_only_by_its_own_entry(self):
     state = interpreter.ServiceState(rev={
       (_ip("10.244.0.20"), _ip("10.244.0.10"), 8080, 40000, 6):
-        (_ip("10.96.0.10"), 80, False)})
+        service_lb.Rev(_ip("10.96.0.10"), 80, False)})
     reply = {"src_ip": "10.244.0.20", "dst_ip": "10.244.0.10",
              "src_port": 8080, "dst_port": 40000, "proto": "tcp"}
     assert interpreter.reverse_service(reply, state) == {
@@ -393,7 +393,7 @@ class TestTheLoader:
     fwd, rev = case.service_seed
     assert fwd == {}
     assert rev == {(_ip("10.0.0.2"), _ip("10.0.0.1"), 80, 9, 17):
-                   (_ip("10.96.0.1"), 53, False)}
+                   service_lb.Rev(_ip("10.96.0.1"), 53, False)}
 
   @pytest.mark.parametrize("block,match", [
     ('    fwd:\n      - {flow: "nope", backend: "1.2.3.4:5", number: 1}\n',
@@ -544,9 +544,8 @@ class TestTheCorpusIsNotVacuous:
      "__u32 sport = bpf_ntohs(f->sport);"),
     # A remembered backend used without asking whether it is live.
     ("pass_flow_whose_backend_left_is_reselected",
-     "      fwl_svc_alive(number, fw->ip, fw->port)) {\n"
-     "    be.ip = fw->ip;",
-     "      1) {\n    be.ip = fw->ip;"),
+     "      fwl_svc_alive(number, fw->ip, fw->port) &&\n",
+     "      1 &&\n"),
     # A remembered backend never used.
     ("pass_flow_keeps_the_backend_it_was_given",
      "  if (fw && fw->number == number &&", "  if (0 &&"),
@@ -661,7 +660,8 @@ class TestIcmpErrorsAreNotVacuous:
     def unflagged(packet, state):
       return real(packet, interpreter.ServiceState(
         fwd=state.fwd,
-        rev={f: (v[0], v[1], False) for f, v in state.rev.items()}))
+        rev={f: v._replace(hairpin=False)
+             for f, v in state.rev.items()}))
     monkeypatch.setattr(interpreter, "_reverse_service_error", unflagged)
     path = _DIR / "pass_an_error_about_a_hairpin_is_untouched.pkt"
     statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
@@ -707,11 +707,9 @@ class TestIcmpErrorsAreNotVacuous:
     # A hairpin's reply tuple read as a reply's.
     ("pass_an_error_about_a_hairpin_is_untouched",
      "  if (!rv || (rv->flags & FWL_SVC_REV_HAIRPIN)) return XDP_PASS;\n"
-     "  __be32 addr = rv->addr;\n  __be16 port = rv->port;\n"
-     "  __be32 be_ip",
+     "  // An error is about a flow",
      "  if (!rv) return XDP_PASS;\n"
-     "  __be32 addr = rv->addr;\n  __be16 port = rv->port;\n"
-     "  __be32 be_ip"),
+     "  // An error is about a flow"),
     # Fewer than the 8 embedded transport bytes accepted.
     ("pass_a_truncated_error_is_untouched",
      "  if (bpf_skb_load_bytes(ctx, FWL_SVC_IN_IP, &in, sizeof(in)))",

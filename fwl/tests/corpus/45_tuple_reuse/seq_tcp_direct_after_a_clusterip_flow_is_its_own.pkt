@@ -1,0 +1,111 @@
+name: "a direct connection on the 4-tuple a closed ClusterIP connection used is not given the frontend"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+
+  @tc_ingress(pods)
+  allow
+
+  @tc_egress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+table_data:
+  services: ["10.96.0.10:80/tcp=7", "10.96.0.10:53/udp=8"]
+  svc_backends: ["7/10.244.0.20:8080", "8/10.244.0.20:5353"]
+
+sequence:
+  - name: "the client opens a connection to the ClusterIP from port 40000"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40000, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "10.244.0.20"
+        dst_port: 8080
+      service_stats: {translated: 1, selected: 1}
+  - name: "the backend answers; the client sees the ClusterIP"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.0.20", dst_ip="10.244.0.10", src_port=8080, dst_port=40000, syn=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "10.96.0.10"
+        src_port: 80
+      service_stats: {reversed: 1}
+  - name: "the client closes"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40000, dst_port=80, fin=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "10.244.0.20"
+      service_stats: {translated: 1}
+  - name: "so does the backend"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.0.20", dst_ip="10.244.0.10", src_port=8080, dst_port=40000, fin=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "10.96.0.10"
+      service_stats: {reversed: 1}
+      service_flows:
+        fwd:
+          - {flow: "10.244.0.10:40000 > 10.96.0.10:80 tcp", backend: "10.244.0.20:8080", number: 7}
+        rev:
+          - {flow: "10.244.0.20:8080 > 10.244.0.10:40000 tcp", frontend: "10.96.0.10:80", state: [replied, fin_out, fin_in]}
+  - name: "the client connects to the backend's own address from port 40000: left alone, and the ClusterIP flow's reverse is gone"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=8080, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "10.244.0.20"
+        dst_port: 8080
+      service_stats: {}
+      service_flows:
+        fwd:
+          - {flow: "10.244.0.10:40000 > 10.96.0.10:80 tcp", backend: "10.244.0.20:8080", number: 7}
+        rev: []
+  - name: "the backend's answer reaches the client from the backend, which is who it connected to"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.0.20", dst_ip="10.244.0.10", src_port=8080, dst_port=40000, syn=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "10.244.0.20"
+        src_port: 8080
+      service_stats: {}
+  - name: "through the ClusterIP from the same port again: translated, and its reverse recorded anew"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40000, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "10.244.0.20"
+        dst_port: 8080
+      service_stats: {translated: 1}
+      service_flows:
+        fwd:
+          - {flow: "10.244.0.10:40000 > 10.96.0.10:80 tcp", backend: "10.244.0.20:8080", number: 7}
+        rev:
+          - {flow: "10.244.0.20:8080 > 10.244.0.10:40000 tcp", frontend: "10.96.0.10:80", state: []}
+  - name: "and its answer is given the ClusterIP"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.0.20", dst_ip="10.244.0.10", src_port=8080, dst_port=40000, syn=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "10.96.0.10"
+        src_port: 80
+      service_stats: {reversed: 1}

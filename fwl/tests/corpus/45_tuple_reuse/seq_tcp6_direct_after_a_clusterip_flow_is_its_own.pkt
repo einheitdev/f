@@ -1,0 +1,98 @@
+name: "IPv6: a direct connection on the 4-tuple a ClusterIP connection used is not given the frontend"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table services6 {
+    kind = service6
+    max = 64
+    backends = svc_backends6
+    source = "/var/lib/f/tables/services6.txt"
+    writable = true
+  }
+  table svc_backends6 {
+    kind = backend6
+    max = 256
+    source = "/var/lib/f/tables/svc_backends6.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services services6 = services6 }
+
+  @tc_ingress(pods)
+  allow
+
+  @tc_egress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:244::10"]
+table_data:
+  services6: ["[fd00:96::10]:80/tcp=7", "[fd00:96::10]:53/udp=8"]
+  svc_backends6: ["7/[fd00:244::20]:8080", "8/[fd00:244::20]:5353"]
+
+sequence:
+  - name: "a connection to the IPv6 ClusterIP from port 40000"
+    builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:96::10", src_port=40000, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip6: "fd00:244::20"
+        dst_port: 8080
+      service_stats: {translated: 1, selected: 1}
+  - name: "answered from the ClusterIP"
+    hook: tc_egress
+    builder: tcp6(src_ip="fd00:244::20", dst_ip="fd00:244::10", src_port=8080, dst_port=40000, syn=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip6: "fd00:96::10"
+        src_port: 80
+      service_stats: {reversed: 1}
+  - name: "a direct SYN to the backend from port 40000 takes the tuple"
+    builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:244::20", src_port=40000, dst_port=8080, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip6: "fd00:244::20"
+        dst_port: 8080
+      service_stats: {}
+      service_flows:
+        fwd:
+          - {flow: "[fd00:244::10]:40000 > [fd00:96::10]:80 tcp", backend: "[fd00:244::20]:8080", number: 7}
+        rev: []
+  - name: "its SYN-ACK reaches the client from the backend"
+    hook: tc_egress
+    builder: tcp6(src_ip="fd00:244::20", dst_ip="fd00:244::10", src_port=8080, dst_port=40000, syn=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip6: "fd00:244::20"
+        src_port: 8080
+      service_stats: {}
+  - name: "the ClusterIP again from the same port is translated and recorded anew"
+    builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:96::10", src_port=40000, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip6: "fd00:244::20"
+      service_stats: {translated: 1}
+  - name: "and answered from the ClusterIP"
+    hook: tc_egress
+    builder: tcp6(src_ip="fd00:244::20", dst_ip="fd00:244::10", src_port=8080, dst_port=40000, syn=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip6: "fd00:96::10"
+        src_port: 80
+      service_stats: {reversed: 1}

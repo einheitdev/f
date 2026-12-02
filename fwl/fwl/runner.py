@@ -175,9 +175,11 @@ def _service_state(case: pkt.PktCase) -> interpreter.ServiceState:
 # The affinity maps, by family: an IPv4 client's entries go to the
 # first, an IPv6 client's to the second.
 _AFF_MAPS = (emitter.SVC_AFF_MAP, emitter.SVC6_AFF_MAP)
-# The maps a step's `advance` ages: the affinity entries, and the drop
-# events' one window, whose start is a timestamp too.
-_AGED_MAPS = _AFF_MAPS + ("fwl_drop_rl",)
+# The maps a step's `advance` ages: the affinity entries, the reverse
+# entries (whose lifetime runs from their flow's last packet), and the
+# drop events' one window, whose start is a timestamp too.
+_AGED_MAPS = _AFF_MAPS + (emitter.SVC_LIFE_MAP, emitter.SVC6_LIFE_MAP,
+                          "fwl_drop_rl")
 
 
 def _interp_flows(state: interpreter.ServiceState) -> tuple:
@@ -226,10 +228,16 @@ def _service_flow_init(c_source: str, case: pkt.PktCase) -> dict:
   """The case's `state.services` as seeds of the two flow maps."""
   fwd, rev = case.service_seed
   out: dict[str, dict[bytes, bytes]] = {}
+  # Reverse and affinity entries are each stamped their age before now:
+  # the program compares that stamp with its own clock, which is this
+  # one (bpf_ktime_get_ns is CLOCK_MONOTONIC).
+  now = time.monotonic_ns()
   # Each family's flows go to its own pair of maps.
-  for v6, fwd_map, rev_map in (
-      (False, emitter.SVC_FWD_MAP, emitter.SVC_REV_MAP),
-      (True, emitter.SVC6_FWD_MAP, emitter.SVC6_REV_MAP)):
+  for v6, fwd_map, rev_map, life_map in (
+      (False, emitter.SVC_FWD_MAP, emitter.SVC_REV_MAP,
+       emitter.SVC_LIFE_MAP),
+      (True, emitter.SVC6_FWD_MAP, emitter.SVC6_REV_MAP,
+       emitter.SVC6_LIFE_MAP)):
     if f"{fwd_map} SEC" not in c_source:
       continue
     f = {k: v for k, v in fwd.items() if service_lb.is_v6_flow(k) == v6}
@@ -240,10 +248,11 @@ def _service_flow_init(c_source: str, case: pkt.PktCase) -> dict:
     if r:
       out[rev_map] = {service_lb.flow_key_bytes(k):
                       service_lb.rev_value_bytes(v) for k, v in r.items()}
-  # Affinity entries, each stamped its age before now: the program
-  # compares that stamp with its own clock, which is this one
-  # (bpf_ktime_get_ns is CLOCK_MONOTONIC).
-  now = time.monotonic_ns()
+      life = {service_lb.flow_key_bytes(k):
+              service_lb.life_value_bytes(v, now) for k, v in r.items()
+              if v.state is not None}
+      if life:
+        out[life_map] = life
   for v6, name in zip((False, True), _AFF_MAPS):
     if f"{name} SEC" not in c_source:
       continue
@@ -258,13 +267,17 @@ def _service_flow_init(c_source: str, case: pkt.PktCase) -> dict:
 
 def _service_bpf_flows(dumps: dict) -> tuple[dict, dict, dict]:
   """The BPF oracle's flow-map dumps in the interpreter's tuple form."""
+  now = time.monotonic_ns()
   fwd = {service_lb.flow_from_bytes(k): service_lb.fwd_from_bytes(v)
          for m in (emitter.SVC_FWD_MAP, emitter.SVC6_FWD_MAP)
          for k, v in dumps.get(m, {}).items()}
-  rev = {service_lb.flow_from_bytes(k): service_lb.rev_from_bytes(v)
-         for m in (emitter.SVC_REV_MAP, emitter.SVC6_REV_MAP)
-         for k, v in dumps.get(m, {}).items()}
-  now = time.monotonic_ns()
+  rev = {}
+  for m, lm in ((emitter.SVC_REV_MAP, emitter.SVC_LIFE_MAP),
+                (emitter.SVC6_REV_MAP, emitter.SVC6_LIFE_MAP)):
+    life = dumps.get(lm, {})
+    for k, v in dumps.get(m, {}).items():
+      rev[service_lb.flow_from_bytes(k)] = service_lb.rev_from_bytes(
+        v, life.get(k), now)
   aff = dict(service_lb.aff_from_bytes(k, v, now)
              for m in _AFF_MAPS for k, v in dumps.get(m, {}).items())
   return fwd, rev, service_lb.affinity_view(aff)
@@ -274,8 +287,10 @@ def _check_services(expected: dict, stats: dict | None,
                     flows: tuple | None, oracle: str) -> str | None:
   """Compare `service_stats` and `service_flows`, each a complete set.
 
-  `flows` is (fwd, rev, affinity view). The affinity entries are
-  compared, as a complete set, only when the expectation names `aff`.
+  `flows` is (fwd, rev, affinity view). The reverse entries are
+  compared by frontend and hairpin, and by state where the expectation
+  names one; the affinity entries, as a complete set, only when the
+  expectation names `aff`.
   """
   want = expected.get("service_stats")
   if want is not None and stats is not None and dict(stats) != dict(want):
@@ -283,11 +298,15 @@ def _check_services(expected: dict, stats: dict | None,
             f"({oracle})")
   if "service_flows" in expected and flows is not None:
     wfwd, wrev = service_lb.parse_flows(expected["service_flows"],
-                                        "service_flows")
-    if (wfwd, wrev) != (flows[0], flows[1]):
+                                        "service_flows", seed=False)
+    if ((wfwd, service_lb.rev_view(wrev))
+        != (flows[0], service_lb.rev_view(flows[1]))):
       return (f"service_flows: expected "
               f"{service_lb.describe_flows(wfwd, wrev)}, got "
               f"{service_lb.describe_flows(flows[0], flows[1])} ({oracle})")
+    state = service_lb.rev_state_diff(wrev, flows[1])
+    if state:
+      return f"service_flows: {state} ({oracle})"
     raw = expected["service_flows"].get("aff")
     if raw is not None:
       want_aff = service_lb.affinity_view(service_lb.parse_affinity(
@@ -1145,7 +1164,15 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
   # entirely. Both oracles ignored it the same way, which is why no
   # differential run could notice: the case simply measured a
   # different program than it named.
+  full = program
   program = _zone_program(program, case.ingress_zone, case.hook)
+  # A step that names the zone's other hook meets that block's program,
+  # with every piece of state carried over.
+  programs = {case.hook: program}
+  for step in case.sequence:
+    if step.hook is not None and step.hook not in programs:
+      programs[step.hook] = _zone_program(full, case.ingress_zone,
+                                          step.hook)
   ct = interpreter.ConntrackTable(case.conntrack_seed)
   # NAT state is carried across the sequence for the same reason the
   # conntrack table is: the BPF oracle loads the program once, so its
@@ -1173,6 +1200,7 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
   for i, step in enumerate(case.sequence):
     want = _EXPECTED_TO_XDP[step.expected.get("bpf_action", "allow")]
     service_lb.age_affinity(svc_state.aff, step.advance)
+    service_lb.age_rev(svc_state.rev, step.advance)
     drops.advance(step.advance)
     _apply_table_ops(program, tables, step)
     if step.endpoint_ident == "detach":
@@ -1180,7 +1208,7 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
     elif step.endpoint_ident is not None:
       endpoint_ident = step.endpoint_ident
     res = interpreter.evaluate_full(
-      program, step.packet.fields, rl_state,
+      programs[step.hook or case.hook], step.packet.fields, rl_state,
       geoip_data=(case.geoip_data or None), conntrack=ct, nat=nat,
       # `tables`, never `tables or None`: an empty dict is the one
       # `remember` writes into, and None would hand every step a
@@ -1272,8 +1300,16 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
     )
   # See _seq_interpreter_oracle: without this the emitted object is
   # the first zone's, whatever the case declared.
+  full = program
   program = _zone_program(program, case.ingress_zone, case.hook)
   c_source = emitter.emit(program)
+  # The zone's other hook, when a step names it: its own object, loaded
+  # onto this one's bundle-wide maps.
+  hooks = [case.hook] + sorted({s.hook for s in case.sequence
+                                if s.hook is not None})
+  others = [emitter.emit(_zone_program(full, case.ingress_zone, h))
+            for h in hooks[1:]]
+  step_objects = [hooks.index(s.hook or case.hook) for s in case.sequence]
   map_init = _build_map_init(program, case.state)
   for name, entries in _build_geoip_map_init(
     program, case.geoip_data or {}
@@ -1341,7 +1377,8 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
   try:
     results = bpf_runner.run_sequence(
       c_source, packets, map_init, len(counter_slots), has_log,
-      step_map_ops=step_ops,
+      step_map_ops=step_ops, others=others, step_objects=step_objects,
+      shared=_shared_maps(c_source, others),
     )
   except bpf_runner.BpfUnavailable as exc:
     try:
@@ -1452,6 +1489,19 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
           "bpf", "fail", f"step {i} ({step.name}): {log_diff}"
         )
   return OracleResult("bpf", "pass", "")
+
+
+def _shared_maps(c_source: str, others: list[str]) -> frozenset[str]:
+  """The bundle-wide maps every one of a zone's objects declares: the
+  names `fd` would pin once and load each object onto."""
+  if not others:
+    return frozenset()
+  names = [set(re.findall(r"\}\s*(\w+)\s+SEC\(\"\.maps\"\)", src))
+           for src in (c_source, *others)]
+  return frozenset(
+    n for n in set.intersection(*names)
+    if (kind := emitter._map_kind(n)) is not None
+    and kind.scope == emitter.MapScope.SHARED)
 
 
 def _run_sequence_case(case: pkt.PktCase) -> CaseResult:

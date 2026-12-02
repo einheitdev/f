@@ -3067,9 +3067,11 @@ class ServiceState:
 
   Keys are flows `(src, dst, sport, dport, proto)` of host-order ints.
   `fwd` maps a client's flow to a frontend to `(backend ip, backend
-  port, service number)`; `rev` maps the reply's flow to `(frontend
-  ip, frontend port, hairpin)`. `aff` is `fwl_svc_aff` and
-  `fwl_svc6_aff`: (service number, client) -> `service_lb.Affine`,
+  port, service number)`; `rev` maps the reply's flow to a
+  `service_lb.Rev`: the frontend ip and port, hairpin, and the flow's
+  state and age, which say whether the entry still lives. `aff` is
+  `fwl_svc_aff` and `fwl_svc6_aff`: (service number, client) ->
+  `service_lb.Affine`,
   each entry's age in seconds since its client was last seen.
   `frags` is `fwl_frag`, which both translations read through: (family,
   source, destination, identification, protocol) -> a first fragment's
@@ -3405,6 +3407,80 @@ def _svc6_reject(packet: dict[str, Any]) -> ServiceOutcome:
                         stats={"no_backend": 1})
 
 
+def _svc_tcp_flags(packet: dict[str, Any]) -> int:
+  """The TCP flags byte a translation reads (`fwl_svc_tcp_flags`): 0
+  for UDP and for a later fragment, which has no transport header. A
+  first fragment's are read behind its fragment header."""
+  if packet.get("proto") != "tcp" or packet.get("_frag_offset", 0):
+    return 0
+  fields = {**(packet.get("_frag_fields") or {}), **packet}
+  return sum(bit for name, bit in (("fin", 0x01), ("syn", 0x02),
+                                   ("rst", 0x04), ("ack", 0x10))
+             if fields.get(name))
+
+
+def _svc_syn(flags: int) -> bool:
+  """A SYN without ACK: a connection opened."""
+  return flags & 0x12 == 0x02
+
+
+def _svc_direct(state: ServiceState, flow: tuple, flags: int) -> None:
+  """`fwl_svc_direct`: a packet to no frontend that opens a flow -- a
+  TCP SYN, or a UDP datagram -- on a tuple whose reply a Service flow
+  recorded takes that tuple: the Service flow's reverse entry goes."""
+  src, dst, sport, dport, proto = flow
+  if proto == service_lb.PROTOS["tcp"] and not _svc_syn(flags):
+    return
+  key = (dst, src, dport, sport, proto)
+  ent = state.rev.get(key)
+  if ent is not None and not ent.hairpin:
+    del state.rev[key]
+
+
+def _svc_over(state: ServiceState, flow: tuple, be_ip, be_port: int,
+              flags: int) -> bool:
+  """`fwl_svc_over`: a SYN on a tuple whose last connection to that
+  backend is over -- closed, or past its lifetime -- is a new flow,
+  chosen for afresh."""
+  src, dst, sport, _, proto = flow
+  if proto != service_lb.PROTOS["tcp"] or not _svc_syn(flags):
+    return False
+  ent = state.rev.get((be_ip, dst if be_ip == src else src, be_port,
+                       sport, proto))
+  # An entry with no lifetime is from before lifetimes: not over.
+  return (ent is not None and ent.state is not None
+          and (service_lb.rev_closed(proto, ent.state)
+               or not service_lb.rev_live(proto, ent)))
+
+
+def _svc_record(state: ServiceState, key: tuple, front, front_port: int,
+                hairpin: bool, flags: int) -> None:
+  """The reply's tuple recorded: a live entry of this flow refreshed,
+  and a SYN, no entry, an ended one or another frontend's written
+  anew."""
+  proto = key[4]
+  shows = service_lb.rev_shows(proto, flags, False)
+  have = state.rev.get(key)
+  if (have is not None and (have.addr, have.port, have.hairpin)
+      == (front, front_port, hairpin) and not _svc_syn(flags)
+      and service_lb.rev_live(proto, have)):
+    state.rev[key] = service_lb.rev_touch(have, shows)
+  else:
+    state.rev[key] = service_lb.Rev(front, front_port, hairpin, shows,
+                                    0.0)
+
+
+def _svc_hairpin_reply(state: ServiceState, flow: tuple, flags: int):
+  """The live hairpin entry `flow` is the reply of, refreshed; None
+  when there is none."""
+  hr = state.rev.get(flow)
+  if hr is None or not hr.hairpin or not service_lb.rev_live(flow[4], hr):
+    return None
+  state.rev[flow] = service_lb.rev_touch(
+    hr, service_lb.rev_shows(flow[4], flags, True))
+  return hr
+
+
 def translate_service6(packet: dict[str, Any], decl, table_data,
                        slots: int, state: ServiceState,
                        endpoints: tuple = ()) -> ServiceOutcome:
@@ -3424,9 +3500,10 @@ def translate_service6(packet: dict[str, Any], decl, table_data,
   if flow is None or decl.services6 is None:
     return ServiceOutcome(packet=packet)
   src, dst, sport, dport, proto = flow
-  hr = state.rev.get(flow)
-  if hr is not None and hr[2]:
-    vip, vport, _ = hr
+  flags = _svc_tcp_flags(packet)
+  hr = _svc_hairpin_reply(state, flow, flags)
+  if hr is not None:
+    vip, vport = hr.addr, hr.port
     rewrite = {"src_ip6": str(vip), "src_port": vport,
                "dst_ip6": str(src)}
     return ServiceOutcome(packet={**packet, **rewrite},
@@ -3436,6 +3513,7 @@ def translate_service6(packet: dict[str, Any], decl, table_data,
     "service6", _svc_entries(table_data, decl.services6),
     (int(dst), dport, proto))
   if front is None:
+    _svc_direct(state, flow, flags)
     return ServiceOutcome(packet=packet)
   number = _svc_origin(table_data, decl.origins6, front,
                        front.value & service_lb.NUMBER_MAX, src)
@@ -3449,7 +3527,8 @@ def translate_service6(packet: dict[str, Any], decl, table_data,
   stats: dict[str, int] = {}
   have = state.fwd.get(flow)
   if (have is not None and have[2] == number
-      and service_lb.Backend6(int(have[0]), have[1]) in backends):
+      and service_lb.Backend6(int(have[0]), have[1]) in backends
+      and not _svc_over(state, flow, have[0], have[1], flags)):
     be = service_lb.Backend6(int(have[0]), have[1])
     if affinity and decl.affinity6 is not None and decl.affinity6.name:
       service_lb.affine_touch(state.aff, number, src, be.ip, be.port)
@@ -3466,8 +3545,8 @@ def translate_service6(packet: dict[str, Any], decl, table_data,
     stats["selected"] = 1
   be_ip = ipaddress.IPv6Address(be.ip)
   hairpin = be_ip == src
-  state.rev[(be_ip, dst if hairpin else src, be.port, sport, proto)] = (
-    dst, dport, hairpin)
+  _svc_record(state, (be_ip, dst if hairpin else src, be.port, sport,
+                      proto), dst, dport, hairpin, flags)
   rewrite = {"dst_ip6": str(be_ip), "dst_port": be.port}
   stats["translated"] = 1
   if hairpin:
@@ -3502,9 +3581,10 @@ def translate_service(packet: dict[str, Any], decl, table_data,
   if flow is None:
     return ServiceOutcome(packet=packet)
   src, dst, sport, dport, proto = flow
-  hr = state.rev.get(flow)
-  if hr is not None and hr[2]:
-    vip, vport, _ = hr
+  flags = _svc_tcp_flags(packet)
+  hr = _svc_hairpin_reply(state, flow, flags)
+  if hr is not None:
+    vip, vport = hr.addr, hr.port
     rewrite = {"src_ip": _int_to_ipv4(vip), "src_port": vport,
                "dst_ip": _int_to_ipv4(src)}
     return ServiceOutcome(packet={**packet, **rewrite},
@@ -3513,6 +3593,7 @@ def translate_service(packet: dict[str, Any], decl, table_data,
   front = table_entries.lookup(
     "service", _svc_entries(table_data, decl.services), (dst, dport, proto))
   if front is None:
+    _svc_direct(state, flow, flags)
     return ServiceOutcome(packet=packet)
   number = _svc_origin(table_data, decl.origins, front,
                        front.value & service_lb.NUMBER_MAX, src)
@@ -3526,7 +3607,8 @@ def translate_service(packet: dict[str, Any], decl, table_data,
   stats: dict[str, int] = {}
   have = state.fwd.get(flow)
   if (have is not None and have[2] == number
-      and service_lb.Backend(have[0], have[1]) in backends):
+      and service_lb.Backend(have[0], have[1]) in backends
+      and not _svc_over(state, flow, have[0], have[1], flags)):
     be = service_lb.Backend(have[0], have[1])
     if affinity and decl.affinity is not None and decl.affinity.name:
       service_lb.affine_touch(state.aff, number, src, be.ip, be.port)
@@ -3542,8 +3624,8 @@ def translate_service(packet: dict[str, Any], decl, table_data,
     state.fwd[flow] = (be.ip, be.port, number)
     stats["selected"] = 1
   hairpin = be.ip == src
-  state.rev[(be.ip, dst if hairpin else src, be.port, sport, proto)] = (
-    dst, dport, hairpin)
+  _svc_record(state, (be.ip, dst if hairpin else src, be.port, sport,
+                      proto), dst, dport, hairpin, flags)
   rewrite = {"dst_ip": _int_to_ipv4(be.ip), "dst_port": be.port}
   stats["translated"] = 1
   if hairpin:
@@ -3585,7 +3667,9 @@ def _reverse_service_error(packet: dict[str, Any],
   hit = state.rev.get((_ipv4_to_int(packet["_inner_dst_ip"]), in_src,
                        int(packet.get("_inner_dst_port") or 0),
                        int(packet.get("_inner_src_port") or 0), proto))
-  if hit is None or hit[2]:
+  # An error refreshes nothing, and one about an ended flow is left
+  # alone.
+  if hit is None or hit[2] or not service_lb.rev_live(proto, hit):
     return None
   vip = _int_to_ipv4(hit[0])
   return {"src_ip": vip, "inner_dst_ip": vip, "inner_dst_port": hit[1]}
@@ -3606,14 +3690,31 @@ def reverse_service(packet: dict[str, Any],
     flow = _svc6_flow(packet)
     if flow is None:
       return None
-    hit = state.rev.get(flow)
-    if hit is None or hit[2]:
+    hit = _reverse_hit(packet, flow, state)
+    if hit is None:
       return None
     return {"src_ip6": str(hit[0]), "src_port": hit[1]}
-  hit = state.rev.get(flow)
-  if hit is None or hit[2]:
+  hit = _reverse_hit(packet, flow, state)
+  if hit is None:
     return None
   return {"src_ip": _int_to_ipv4(hit[0]), "src_port": hit[1]}
+
+
+def _reverse_hit(packet: dict[str, Any], flow: tuple, state: ServiceState):
+  """The live reverse entry a reply is translated by, refreshed by the
+  reply; None for no entry or a hairpin's. An entry whose flow has
+  ended is removed and translates nothing: its tuple may be another
+  flow's now."""
+  hit = state.rev.get(flow)
+  if hit is None or hit.hairpin:
+    return None
+  proto = flow[4]
+  if not service_lb.rev_live(proto, hit):
+    del state.rev[flow]
+    return None
+  state.rev[flow] = service_lb.rev_touch(
+    hit, service_lb.rev_shows(proto, _svc_tcp_flags(packet), True))
+  return hit
 
 
 # --- Masquerade / SNAT to a remote backend model ----------------------

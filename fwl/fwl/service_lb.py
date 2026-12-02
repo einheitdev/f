@@ -48,7 +48,7 @@ from __future__ import annotations
 import ipaddress
 import struct
 from dataclasses import dataclass
-from typing import Iterable, Sequence
+from typing import Iterable, NamedTuple, Sequence
 
 _M32 = 0xFFFFFFFF
 
@@ -199,10 +199,12 @@ def lb6_value_bytes(table: Sequence[Backend6], slots: int,
 # --- The flow maps, as the oracles seed and read them ----------------
 #
 # `fwl_svc_fwd`: a client's flow to a frontend -> (backend address,
-# backend port, service number). `fwl_svc_rev`: the reply's flow ->
-# (frontend address, frontend port, hairpin). A flow is `(src, dst,
-# sport, dport, proto)` of host-order ints; in a `.pkt` it is written
-# `"<src>:<sport> > <dst>:<dport> <tcp|udp>"`.
+# backend port, service number). `fwl_svc_rev`: the reply's flow -> a
+# `Rev`: the frontend address and port, hairpin, and how long the entry
+# lives -- its flow's state and the seconds since its last packet,
+# which the program keeps in `fwl_svc_life` under the same tuple. A
+# flow is `(src, dst, sport, dport, proto)` of host-order ints; in a
+# `.pkt` it is written `"<src>:<sport> > <dst>:<dport> <tcp|udp>"`.
 #
 # An IPv6 flow (`fwl_svc6_fwd`, `fwl_svc6_rev`) is the same tuple with
 # its addresses `ipaddress.IPv6Address` -- so the two families can share
@@ -212,10 +214,91 @@ def lb6_value_bytes(table: Sequence[Backend6], slots: int,
 
 _FLOW_KEY = struct.Struct(">IIHHB3x")
 _FWD_VAL = struct.Struct(">IHH")
-_REV_VAL = struct.Struct(">IHBB")
 _FLOW6_KEY = struct.Struct(">16s16sHHB3x")
 _FWD6_VAL = struct.Struct(">16sHH")
+_REV_VAL = struct.Struct(">IHBB")
 _REV6_VAL = struct.Struct(">16sHBB")
+# `struct fwl_svc_life`, both families': `{__u64 seen; __u8 state; __u8
+# pad[7]}`, `seen` in host order.
+_LIFE_VAL = struct.Struct("=QB7x")
+
+# A reverse entry's lifetime (FWL_V04_SPEC.md § Services, "Flow
+# lifetimes"): what its flow's packets showed, and the seconds it lives
+# after the last of them. MUST equal the emitter's FWL_SVC_ST_* and
+# FWL_SVC_LIFE_*.
+REV_STATES = {"replied": 0x01, "fin_out": 0x02, "fin_in": 0x04,
+              "rst": 0x08}
+_FINS = REV_STATES["fin_out"] | REV_STATES["fin_in"]
+LIFE_TCP_NEW = 60
+LIFE_TCP = 86400
+LIFE_TCP_CLOSED = 10
+LIFE_UDP_NEW = 30
+LIFE_UDP = 120
+
+
+class Rev(NamedTuple):
+  """One `fwl_svc_rev` entry: the frontend a reply is given back.
+
+  `addr` is an int, or an `ipaddress.IPv6Address`. `state` is the
+  `REV_STATES` bits its flow's packets showed and `age` the seconds
+  since the last of them, its `fwl_svc_life` entry; both None when it
+  has none -- an entry written before lifetimes existed, which lives
+  until its flow's next packet gives it one.
+  """
+  addr: object
+  port: int
+  hairpin: bool
+  state: int | None = None
+  age: float | None = None
+
+
+def rev_closed(proto: int, state: int) -> bool:
+  """A TCP flow that has closed: a FIN each way, or a RST."""
+  return proto == PROTOS["tcp"] and bool(
+    state & REV_STATES["rst"] or state & _FINS == _FINS)
+
+
+def rev_lifetime(proto: int, state: int) -> int:
+  """Seconds an entry lives after its flow's last packet."""
+  replied = state & REV_STATES["replied"]
+  if proto == PROTOS["tcp"]:
+    if rev_closed(proto, state):
+      return LIFE_TCP_CLOSED
+    return LIFE_TCP if replied else LIFE_TCP_NEW
+  return LIFE_UDP if replied else LIFE_UDP_NEW
+
+
+def rev_live(proto: int, ent: Rev) -> bool:
+  """Whether an entry still translates: not past its lifetime, or with
+  none."""
+  return ent.state is None or ent.age <= rev_lifetime(proto, ent.state)
+
+
+def rev_touch(ent: Rev, shows: int) -> Rev:
+  """A packet of the entry's flow: its lifetime refreshed and given what
+  the packet shows, or begun when it has none."""
+  return ent._replace(state=(ent.state or 0) | shows, age=0.0)
+
+
+def rev_shows(proto: int, flags: int, reply: bool) -> int:
+  """The state bits one packet shows: from the backend (`reply`)
+  that the flow is answered, and a FIN or a RST from either side.
+  `flags` is the TCP flags byte (0 for UDP)."""
+  st = REV_STATES["replied"] if reply else 0
+  if proto == PROTOS["tcp"]:
+    if flags & 0x04:
+      st |= REV_STATES["rst"]
+    if flags & 0x01:
+      st |= REV_STATES["fin_in" if reply else "fin_out"]
+  return st
+
+
+def age_rev(rev: dict, seconds: float) -> None:
+  """`seconds` pass for every flow: each entry grows that much
+  older."""
+  for k, ent in rev.items():
+    if ent.age is not None:
+      rev[k] = ent._replace(age=ent.age + seconds)
 
 
 def _addr_text(a) -> str:
@@ -309,29 +392,90 @@ def fwd_from_bytes(raw: bytes) -> tuple:
   return (ip, port, struct.unpack("=I", raw[8:12])[0])
 
 
-def rev_value_bytes(value: tuple) -> bytes:
-  """`struct fwl_svc_rev_val` (or `fwl_svc6_rev_val`) for (address,
-  port, hairpin)."""
-  addr, port, hairpin = value
+def rev_value_bytes(value: Rev) -> bytes:
+  """`struct fwl_svc_rev_val` (or `fwl_svc6_rev_val`) for a `Rev`."""
+  addr, port, hairpin = value[:3]
   if isinstance(addr, ipaddress.IPv6Address):
     return _REV6_VAL.pack(addr.packed, port, 1 if hairpin else 0, 0)
   return _REV_VAL.pack(addr, port, 1 if hairpin else 0, 0)
 
 
-def rev_from_bytes(raw: bytes) -> tuple:
-  """`struct fwl_svc_rev_val` (8 bytes) or `fwl_svc6_rev_val` (20) ->
-  (address, port, hairpin)."""
+def life_value_bytes(value: Rev, now_ns: int) -> bytes | None:
+  """`struct fwl_svc_life` for a `Rev`, `seen` the monotonic time
+  `value.age` seconds before `now_ns`; None when it has none."""
+  if value.state is None:
+    return None
+  seen = max(0, now_ns - int((value.age or 0) * _NS))
+  return _LIFE_VAL.pack(seen, value.state)
+
+
+def rev_from_bytes(raw: bytes, life: bytes | None = None,
+                   now_ns: int = 0) -> Rev:
+  """`struct fwl_svc_rev_val` (8 bytes) or `fwl_svc6_rev_val` (20), and
+  its `struct fwl_svc_life` if it has one -> a `Rev`, its age from
+  `now_ns`."""
   if len(raw) >= _REV6_VAL.size:
     addr, port, flags, _ = _REV6_VAL.unpack(raw[:_REV6_VAL.size])
-    return (ipaddress.IPv6Address(addr), port, bool(flags & 1))
-  addr, port, flags, _ = _REV_VAL.unpack(raw[:8])
-  return (addr, port, bool(flags & 1))
+    addr = ipaddress.IPv6Address(addr)
+  else:
+    addr, port, flags, _ = _REV_VAL.unpack(raw[:_REV_VAL.size])
+  if life is None:
+    return Rev(addr, port, bool(flags & 1))
+  seen, state = _LIFE_VAL.unpack(life[:_LIFE_VAL.size])
+  return Rev(addr, port, bool(flags & 1), state,
+             max(0, now_ns - seen) / _NS)
 
 
-def parse_flows(raw: dict, where: str) -> tuple[dict, dict]:
+def rev_view(rev: dict) -> dict:
+  """What an assertion compares of every entry: (address, port,
+  hairpin). The state is compared where a case names it
+  (`rev_state_diff`), and the age never (the oracles' clocks differ by
+  how long a run takes)."""
+  return {k: (v.addr, v.port, v.hairpin) for k, v in rev.items()}
+
+
+def rev_state_diff(want: dict, got: dict) -> str | None:
+  """Where an expected entry's named `state` differs from the
+  entry's."""
+  for k, w in want.items():
+    if w.state is None or k not in got:
+      continue
+    if got[k].state is None or got[k].state != w.state:
+      got_text = ("no lifetime" if got[k].state is None
+                  else state_text(got[k].state))
+      return (f"rev {flow_text(k)} state: expected "
+              f"{state_text(w.state)}, got {got_text}")
+  return None
+
+
+def state_text(state: int) -> str:
+  """`REV_STATES` bits, as a `.pkt` names them."""
+  return "[" + ", ".join(n for n, b in REV_STATES.items()
+                         if state & b) + "]"
+
+
+def _parse_state(raw, where: str) -> int:
+  """A `.pkt` state, a list of `REV_STATES` names -> its bits."""
+  if not isinstance(raw, list) or set(raw) - set(REV_STATES):
+    raise ValueError(f"{where}: state is a list of "
+                     f"{', '.join(REV_STATES)}")
+  bits = 0
+  for name in raw:
+    bits |= REV_STATES[name]
+  return bits
+
+
+def parse_flows(raw: dict, where: str,
+                seed: bool = True) -> tuple[dict, dict]:
   """A `.pkt` `{fwd: [...], rev: [...]}` block -> (fwd, rev) dicts.
 
-  The block may also hold `aff`, the affinity entries, which
+  A rev entry is `{flow, frontend}`, optionally `hairpin` and `state`
+  (a list of `REV_STATES` names); a seed (`seed`) may also give `age`,
+  the seconds since the flow's last packet. A seed that names neither
+  has no lifetime (an entry from before lifetimes); one that names
+  either has one, its state empty or its age 0 when not named. An
+  expectation's state is None unless named, which compares any. The
+  block may also hold `aff`, the affinity entries, which
   `parse_affinity` reads.
   """
   if not isinstance(raw, dict) or set(raw) - {"fwd", "rev", "aff"}:
@@ -343,13 +487,23 @@ def parse_flows(raw: dict, where: str) -> tuple[dict, dict]:
       raise ValueError(f"{where}.fwd[{i}]: needs flow, backend, number")
     ip, port = parse_endpoint(e["backend"])
     fwd[parse_flow(e["flow"])] = (ip, port, int(e["number"]))
+  allowed = {"flow", "frontend", "hairpin", "state"} | (
+    {"age"} if seed else set())
   for i, e in enumerate(raw.get("rev") or ()):
-    if (not isinstance(e, dict)
-        or set(e) - {"flow", "frontend", "hairpin"}
+    if (not isinstance(e, dict) or set(e) - allowed
         or not {"flow", "frontend"} <= set(e)):
-      raise ValueError(f"{where}.rev[{i}]: needs flow and frontend")
+      raise ValueError(
+        f"{where}.rev[{i}]: needs flow and frontend, optionally "
+        f"hairpin, state{' and age' if seed else ''}")
     addr, port = parse_endpoint(e["frontend"])
-    rev[parse_flow(e["flow"])] = (addr, port, bool(e.get("hairpin")))
+    state = (_parse_state(e["state"], f"{where}.rev[{i}]")
+             if "state" in e else None)
+    age = None
+    if seed and ("state" in e or "age" in e):
+      state = state or 0
+      age = float(e.get("age", 0))
+    rev[parse_flow(e["flow"])] = Rev(addr, port, bool(e.get("hairpin")),
+                                     state, age)
   return fwd, rev
 
 
@@ -359,7 +513,8 @@ def describe_flows(fwd: dict, rev: dict) -> str:
   for k, (ip, port, n) in sorted(fwd.items(), key=lambda i: str(i)):
     lines.append(f"fwd {flow_text(k)} -> "
                  f"{_addr_text(ip)}:{port} #{n}")
-  for k, (a, port, hp) in sorted(rev.items(), key=lambda i: str(i)):
+  for k, v in sorted(rev.items(), key=lambda i: str(i)):
+    a, port, hp = v[:3]
     lines.append(f"rev {flow_text(k)} -> "
                  f"{_addr_text(a)}:{port}"
                  f"{' hairpin' if hp else ''}")

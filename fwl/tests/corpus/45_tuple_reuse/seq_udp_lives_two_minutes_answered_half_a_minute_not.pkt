@@ -1,0 +1,73 @@
+name: "a UDP flow translates for 120 seconds after its last packet once answered, 30 before"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+
+  @tc_ingress(pods)
+  allow
+
+  @tc_egress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+table_data:
+  services: ["10.96.0.10:80/tcp=7", "10.96.0.10:53/udp=8"]
+  svc_backends: ["7/10.244.0.20:8080", "8/10.244.0.20:5353"]
+
+sequence:
+  - name: "a query to the ClusterIP from port 53000"
+    builder: udp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=53000, dst_port=53)
+    expected:
+      bpf_action: allow
+  - name: "answered after 25 seconds: still the ClusterIP"
+    hook: tc_egress
+    advance: 25
+    builder: udp(src_ip="10.244.0.20", dst_ip="10.244.0.10", src_port=5353, dst_port=53000)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "10.96.0.10"
+  - name: "answered, 100 seconds of silence: still the ClusterIP"
+    hook: tc_egress
+    advance: 100
+    builder: udp(src_ip="10.244.0.20", dst_ip="10.244.0.10", src_port=5353, dst_port=53000)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "10.96.0.10"
+  - name: "140 seconds of silence: over"
+    hook: tc_egress
+    advance: 140
+    builder: udp(src_ip="10.244.0.20", dst_ip="10.244.0.10", src_port=5353, dst_port=53000)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "10.244.0.20"
+      service_stats: {}
+  - name: "a query from port 53001, never answered"
+    builder: udp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=53001, dst_port=53)
+    expected:
+      bpf_action: allow
+  - name: "40 seconds on, its late answer is left alone"
+    hook: tc_egress
+    advance: 40
+    builder: udp(src_ip="10.244.0.20", dst_ip="10.244.0.10", src_port=5353, dst_port=53001)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "10.244.0.20"
+      service_stats: {}
