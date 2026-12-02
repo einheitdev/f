@@ -85,6 +85,8 @@ Executables:
 
 **IPv6-only clusters**: `translate.ipv6_only` / `dual_stack` in `agent/f_agent/translate.py` (the two-family policy, IPv4 tables empty; pods keyed by `model.Pod.address`); f-cni's IPv6-only range set in `src/cni/spec.cc` `ParseRanges` and the optional IPv4 in `src/cni/plugin.cc` ADD; the IPv6 `kubernetes` seed in `agent/f_agent/services.py` `seed_api`. Checks: `agent/tests/test_ipv6only.py`, `tests/test_cni_spec.cc`, `tests/test_cni_plugin.cc`, check 8 of `tests/system/test_cni.py`, `tests/e2e/kind_conformance.py --ipv6-only`.
 
+**Amazon EKS** (`docs/eks.md`): a node without a podCIDR gets one from `pod-cidr-pool`, claimed in the ConfigMap `kube-system/f-pod-cidrs` by compare-and-swap and patched onto the node (`agent/f_agent/podcidr.py:74`, `ensure` at `:88`, asked each pass at `agent/f_agent/agent.py:172`); `api-host` may be a name, resolved by the node's resolver (`agent/f_agent/agent.py:636`, the seed at `:657`; the DaemonSet's `dnsPolicy: Default`); install-cni puts the runtime image's `loopback` plugin (`Dockerfile`, stage `cni-plugins`) in place where the node has none. Checks: `agent/tests/test_podcidr.py`, `agent/tests/test_socklb.py`.
+
 **Component pattern**: Stateful subsystems (IfaceMgr, ConntrackMgr, NatMgr, RouteMgr, EgressMgr) inherit `Component` with uniform `GetState()`/`SetState()` JSON interface. Each reports what it read from the kernel, never what the model implies.
 
 **Shared types**: `include/f/types.h` holds the structs the daemon reads the emitter's maps through. A layout change there is a compiler/daemon disagreement; `tests/test_types.cc` pins the offsets.

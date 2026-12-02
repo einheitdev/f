@@ -68,6 +68,20 @@ RUN set -e; \
     DESTDIR=/out cmake --install /build --component f
 
 # ---------------------------------------------------------------------
+# The reference `loopback` CNI plugin, which the container runtime runs
+# for every pod's `lo`. Nodes normally have it from their distribution
+# or their first CNI; a node whose only CNI was f's has none -- an EKS
+# node without the VPC CNI, whose /opt/cni/bin that CNI fills -- and no
+# pod starts there. The runtime image carries it for install-cni to put
+# in place where it is missing (deploy/k8s/f-cni.yaml), and nothing
+# else of the package.
+FROM ${BASE} AS cni-plugins
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends containernetworking-plugins \
+ && rm -rf /var/lib/apt/lists/* \
+ && CNI_COMMAND=VERSION /usr/lib/cni/loopback </dev/null
+
+# ---------------------------------------------------------------------
 FROM ${BASE} AS compiler
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
@@ -94,6 +108,7 @@ COPY --from=builder /out/usr/bin/fd /out/usr/bin/fctl \
      /out/usr/bin/f-confd /out/usr/bin/f-sysconf \
      /out/usr/bin/einheit-f /out/usr/bin/einheit-f-ui \
      /out/usr/bin/f-cni /usr/bin/
+COPY --from=cni-plugins /usr/lib/cni/loopback /usr/lib/f/cni/loopback
 COPY --from=builder /out/usr/share/f /usr/share/f
 COPY --from=builder /out/usr/share/einheit-ui /usr/share/einheit-ui
 RUN mkdir -p /etc/f /var/lib/f/compiled /run/f \

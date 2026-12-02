@@ -32,6 +32,7 @@ import ipaddress
 import logging
 import os
 import signal
+import socket
 import sys
 import threading
 import time
@@ -44,6 +45,7 @@ from f_agent import kube
 from f_agent import metrics
 from f_agent import model
 from f_agent import node
+from f_agent import podcidr
 from f_agent import proxyhealth
 from f_agent import reconcile
 from f_agent import services as svcs
@@ -113,7 +115,7 @@ class Agent:
 
   def __init__(self, args, fd, store, reconciler, allocator,
                numbers=None, ipv6_forwarding=node.ensure_ipv6_forwarding,
-               health=None, taints=None):
+               health=None, taints=None, pod_cidrs=None):
     self.args = args
     self.fd = fd
     self.store = store
@@ -149,6 +151,9 @@ class Agent:
     # kube-proxy's /healthz, answered in its place (proxyhealth.py);
     # None while off.
     self.proxy_health = None
+    # Gives the node a podCIDR from `pod-cidr-pool` when it has none
+    # (podcidr.py; EKS); None: the controller manager allocates them.
+    self.pod_cidrs = pod_cidrs
 
   def once(self, cluster):
     """One reconciliation pass over `cluster`."""
@@ -161,6 +166,10 @@ class Agent:
               if r.get("namespace") and r.get("address6")}
     t0 = time.monotonic()
     me = cluster.nodes.get(self.args.node_name)
+    # The patched podCIDR comes back through the informer, and the pass
+    # after it writes the CNI configuration.
+    if self.pod_cidrs is not None and me is not None and not me.pod_cidr:
+      self.pod_cidrs.update(me.pod_cidr)
     if self.proxy_health is not None and me is not None:
       self.proxy_health.node_taints(me.taints)
     if self._tunnel and me is not None:
@@ -550,7 +559,8 @@ def build_parser():
                       "sockets (cgroup connect4/sendmsg4); kube-proxy "
                       "then has to, or api-host must be the API server")
   p.add_argument("--api-host", default=env("F_API_HOST"),
-                 help="the API server's address. With socket-level "
+                 help="the API server's address, or its name (resolved by "
+                      "the node's resolver). With socket-level "
                       "Services, how a new node first reaches it: written "
                       "as the kubernetes Service's backend until the API "
                       "names its own, and tried when the ClusterIP does "
@@ -584,6 +594,15 @@ def build_parser():
                  help="answer kube-proxy's /healthz on this port (10256) "
                  "in a cluster without kube-proxy, for a cloud load "
                  "balancer that asks it (GKE; docs/gke.md); 0: off")
+  p.add_argument("--pod-cidr-pool", default=env("F_POD_CIDR_POOL", ""),
+                 help="give a node without a podCIDR one from this IPv4 "
+                 "range (a cluster whose controller manager allocates "
+                 "none, as EKS's; docs/eks.md)")
+  p.add_argument("--pod-cidr-size", type=int,
+                 default=int(env("F_POD_CIDR_SIZE", "") or
+                             podcidr.DEFAULT_SIZE),
+                 help="the prefix length of each node's block of "
+                 "--pod-cidr-pool")
   p.add_argument("--tick", type=float, default=0.2)
   p.add_argument("--debounce", type=float, default=0.05)
   p.add_argument("--resync", type=float, default=5.0,
@@ -614,16 +633,45 @@ def api_addresses(args, environ=None):
     return [svc] + ([given] if given else [])
   return [given or svc]
 
-def seed_api(args, fd, numbers, environ=None):
+def resolve_api_host(host, port, getaddrinfo=socket.getaddrinfo):
+  """`host` as an address: itself when it is one, else the first
+  address the node's resolver gives a name (a managed cluster's API
+  endpoint, as EKS's, whose addresses are its own to change). None when
+  it resolves to nothing."""
+  try:
+    ipaddress.ip_address(host)
+    return host
+  except ValueError:
+    pass
+  try:
+    infos = getaddrinfo(host, int(port), type=socket.SOCK_STREAM)
+  except OSError as exc:
+    LOG.warning("api: cannot resolve %s: %s", host, exc)
+    return None
+  # IPv4 first: the kubernetes Service's ClusterIP is a cluster's
+  # primary family's, and the seed is its backend.
+  addrs = sorted({i[4][0] for i in infos},
+                 key=lambda a: (ipaddress.ip_address(a).version, a))
+  return addrs[0] if addrs else None
+
+def seed_api(args, fd, numbers, environ=None, resolve=resolve_api_host):
   """Write the `kubernetes` frontend's first backend (services.seed_api)
   when the agent will reach the API through its ClusterIP and api-host
-  says where the API server is. Logged, never fatal: the ClusterIP may
-  already work (kube-proxy, fd's tables from before a restart)."""
+  says where the API server is -- an address, or a name the node's
+  resolver knows. Logged, never fatal: the ClusterIP may already work
+  (kube-proxy, fd's tables from before a restart)."""
   addrs = api_addresses(args, environ)
   if not args.socket_lb or len(addrs) < 2:
     return
+  host, port = addrs[1]
+  address = resolve(host, port)
+  if address is None:
+    return
+  if address != host:
+    LOG.info("api: %s is %s", host, address)
   try:
-    LOG.info("api: %s", svcs.seed_api(fd, numbers, addrs[0], addrs[1]))
+    LOG.info("api: %s", svcs.seed_api(fd, numbers, addrs[0],
+                                      (address, port)))
   except (RuntimeError, fdctl.FdUnreachable) as exc:
     LOG.warning("api: cannot seed the kubernetes Service: %s", exc)
 
@@ -714,6 +762,12 @@ def main(argv=None):
     ipv6_api=":" in os.environ.get("KUBERNETES_SERVICE_HOST", ""),
     cluster_cidrs=tuple(c.strip() for c in args.cluster_cidrs.split(",")
                         if c.strip()))
+  if args.pod_cidr_pool:
+    try:
+      podcidr.parse_pool(args.pod_cidr_pool, args.pod_cidr_size)
+    except ValueError as exc:
+      LOG.error("pod-cidr-pool: %s", exc)
+      return 2
   if config.tunnel and args.identities != "cluster":
     LOG.error("--routing tunnel carries identities between nodes, which "
               "needs --identities cluster")
@@ -773,7 +827,15 @@ def main(argv=None):
   agent = Agent(args, fd, store, rec, allocator, numbers,
                 taints=(taint.Remover(client, args.node_name,
                                       args.ready_taint)
-                        if args.ready_taint else None))
+                        if args.ready_taint else None),
+                pod_cidrs=(podcidr.Allocator(client, namespace,
+                                             args.node_name,
+                                             args.pod_cidr_pool,
+                                             args.pod_cidr_size)
+                           if args.pod_cidr_pool else None))
+  if args.pod_cidr_pool:
+    LOG.info("podcidr: nodes without a podCIDR get a /%d of %s",
+             args.pod_cidr_size, args.pod_cidr_pool)
   rec.stats.info = {"node": config.node_name, "routing": config.routing,
                     "identities": args.identities}
   if config.drop_events:

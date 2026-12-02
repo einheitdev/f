@@ -209,3 +209,38 @@ def test_no_address_answering_raises_the_last_error():
                        timeout=2, fallbacks=[("127.0.0.1", _closed_port())])
   with pytest.raises(OSError):
     client.get("/version")
+
+def test_api_host_may_be_a_name_the_node_resolves(tmp_path):
+  fd = TableFd()
+  numbers = svcs.Numbers(str(tmp_path / "s.json"))
+  asked = []
+
+  def resolve(host, port):
+    asked.append((host, port))
+    return "192.168.84.2"
+  agent.seed_api(_args(api_host="api.example", api_port="443"), fd,
+                 numbers, ENV, resolve=resolve)
+  assert asked == [("api.example", "443")]
+  n = numbers.get("10.96.0.1:443/tcp")
+  assert fd.tables["svc_backends"] == [f"{n}/192.168.84.2:443"]
+
+def test_a_name_that_resolves_to_nothing_seeds_nothing(tmp_path):
+  fd = TableFd()
+  agent.seed_api(_args(api_host="api.example"), fd, svcs.Numbers(), ENV,
+                 resolve=lambda h, p: None)
+  assert fd.batches == []
+
+def test_resolve_api_host():
+  assert agent.resolve_api_host("172.18.0.2", 6443) == "172.18.0.2"
+
+  def gai(host, port, type=0):
+    del type
+    assert (host, port) == ("api.example", 443)
+    return [(10, 1, 6, "", ("2001:db8::1", 443, 0, 0)),
+            (2, 1, 6, "", ("192.0.2.9", 443)),
+            (2, 1, 6, "", ("192.0.2.7", 443))]
+  assert agent.resolve_api_host("api.example", "443", gai) == "192.0.2.7"
+
+  def fail(*_a, **_k):
+    raise OSError("no such name")
+  assert agent.resolve_api_host("api.example", 443, fail) is None
