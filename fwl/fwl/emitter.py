@@ -1450,6 +1450,30 @@ static __always_inline void fwl_tc_linearize(struct __sk_buff *ctx) {{
   if ((void *)(long)ctx->data + want > (void *)(long)ctx->data_end)
     bpf_skb_pull_data(ctx, want);
 }}
+
+// The context fields a rule reads, each loaded straight off `ctx` by
+// one instruction. A plain `ctx->ifindex` read once per rule term lets
+// clang keep `&ctx->ifindex` in a register (or spill it) and load
+// through that later -- a modified ctx pointer, which the verifier
+// refuses ("dereference of modified ctx ptr"). It did, for a
+// NetworkPolicy of 35 peers on one pod. The asm names `ctx` itself and
+// the field's offset, so no derived pointer ever exists, however many
+// reads a policy has. Volatile: the mark is written later in a pass.
+static __always_inline __u32 fwl_ctx_ifindex(struct __sk_buff *ctx) {{
+  __u32 v;
+  asm volatile("%0 = *(u32 *)(%1 + %2)" : "=r"(v)
+               : "r"(ctx), "i"(__builtin_offsetof(struct __sk_buff,
+                                                  ifindex)));
+  return v;
+}}
+
+static __always_inline __u32 fwl_ctx_mark(struct __sk_buff *ctx) {{
+  __u32 v;
+  asm volatile("%0 = *(u32 *)(%1 + %2)" : "=r"(v)
+               : "r"(ctx), "i"(__builtin_offsetof(struct __sk_buff,
+                                                  mark)));
+  return v;
+}}
 """
 
 # The endpoint map and its read (IV-A4), emitted into a tc object whose
@@ -1470,7 +1494,7 @@ struct {{
 }} {name} SEC(".maps");
 
 static __always_inline __u32 fwl_endpoint_ident(struct __sk_buff *ctx) {{
-  __u32 key = ctx->ifindex;
+  __u32 key = fwl_ctx_ifindex(ctx);
   __u32 *id = bpf_map_lookup_elem(&{name}, &key);
   return id ? *id : {miss}u;
 }}
@@ -5633,7 +5657,7 @@ static __always_inline __u32 fwl_tun_mark(__u32 id) {{
 // on this node and stamped; 0 otherwise.
 static __always_inline int fwl_tun_carried(struct __sk_buff *ctx,
                                            __u32 *id) {{
-  __u32 m = ctx->mark;
+  __u32 m = fwl_ctx_mark(ctx);
   if ((m & FWL_TUN_MARK_MASK) != FWL_TUN_MARK_MAGIC) return 0;
   *id = (m >> 16) | ((m & 0xFFu) << 16);
   return 1;
