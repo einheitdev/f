@@ -13,7 +13,15 @@ suites:
   * with `--dual-stack`, DualStack: `[sig-network] [Feature:IPv6DualStack]
     ...`, the dual-stack specs (ClusterIPs of both families, pod and
     node to Service over IPv6); and the IPv6 specs of the other two are
-    no longer skipped (`SKIPS_DUAL`).
+    no longer skipped (`SKIPS_DUAL`);
+  * with `--ipv6-only`, the first two on an IPv6-only cluster (kind's
+    `ipFamily: ipv6`): every pod, node and Service has IPv6 alone, the
+    IPv6 specs run and the dual-stack ones are skipped (`SKIPS_IPV6`).
+
+`--routing tunnel` runs f with VXLAN between the nodes instead of
+native routes; on a dual-stack cluster pods' IPv6 crosses the tunnel
+too. An IPv6-only cluster is natively routed: the tunnel's underlay is
+IPv4.
 
 What f declares unsupported is skipped by an explicit list, `SKIPS`, each
 entry with its reason; everything else in scope runs, documented limits
@@ -118,25 +126,46 @@ SKIPS_DUAL = tuple(
   for pattern, reason in SKIPS[1:])
 
 
-def selection(dual_stack=False):
-  """(suites, skips) for a single-stack or a dual-stack cluster."""
+# On an IPv6-only cluster: the IPv6 specs run (the single-stack list's
+# first entry goes), and the dual-stack ones are skipped -- there is one
+# family. The optional-feature entry already skips
+# [Feature:IPv6DualStack]; this one names the reason first.
+SKIPS_IPV6 = ((r"[Dd]ual[- ]?[Ss]tack|\[Feature:IPv6DualStack\]",
+               "dual stack: an IPv6-only cluster has one family"),
+              ) + SKIPS[1:]
+
+
+def selection(dual_stack=False, ipv6_only=False):
+  """(suites, skips) for a single-stack IPv4, a dual-stack or an
+  IPv6-only cluster."""
+  if ipv6_only:
+    return SUITES, SKIPS_IPV6
   return (SUITES_DUAL, SKIPS_DUAL) if dual_stack else (SUITES, SKIPS)
 
 
-def kind_config(node_storage=None, dual_stack=False):
+def kind_config(node_storage=None, dual_stack=False, ipv6_only=False):
   """The kind cluster's config; with `node_storage`, each node's
   containerd keeps its images in a directory of its own under it, not
   in docker's storage (the suites pull a few GB of images). With
   `dual_stack`, a pod and a service subnet of each family (IPv4
   first, so the pods' primary address, which the suites probe, is
-  IPv4)."""
+  IPv4); with `ipv6_only`, IPv6 subnets alone (`ipFamily: ipv6`)."""
   out = KIND_CONFIG
+  subnets4 = "  podSubnet: 10.244.0.0/16\n  serviceSubnet: 10.96.0.0/16\n"
+  if dual_stack and ipv6_only:
+    raise ValueError("a cluster is dual-stack or IPv6-only, not both")
   if dual_stack:
     out = out.replace(
-      "  podSubnet: 10.244.0.0/16\n  serviceSubnet: 10.96.0.0/16\n",
+      subnets4,
       "  ipFamily: dual\n"
       "  podSubnet: 10.244.0.0/16,fd00:10:244::/56\n"
       "  serviceSubnet: 10.96.0.0/16,fd00:10:96::/112\n")
+  if ipv6_only:
+    out = out.replace(
+      subnets4,
+      "  ipFamily: ipv6\n"
+      "  podSubnet: fd00:10:244::/56\n"
+      "  serviceSubnet: fd00:10:96::/112\n")
   if not node_storage:
     return out
   for role in ("control-plane", "worker"):
@@ -146,6 +175,58 @@ def kind_config(node_storage=None, dual_stack=False):
       f"      - hostPath: {pathlib.Path(node_storage) / role}\n"
       f"        containerPath: /var/lib/containerd\n")
   return out
+
+
+def search_domains(resolv_conf):
+  """The search domains of a resolv.conf's text, in order."""
+  out = []
+  for line in resolv_conf.splitlines():
+    words = line.split()
+    if words and words[0] in ("search", "domain"):
+      out += [w.rstrip(".") for w in words[1:] if w.rstrip(".")]
+  return list(dict.fromkeys(out))
+
+
+def corefile_answering(corefile, domains):
+  """`corefile` with CoreDNS answering NXDOMAIN itself for names under
+  `domains` instead of forwarding them.
+
+  A kind node's resolv.conf is docker's: the host's search domains and
+  an IPv4 resolver. On an IPv6-only cluster CoreDNS cannot reach that
+  resolver, so a pod's search-list query under a host search domain
+  (`x.svc.cluster.local.<domain>`) is SERVFAIL rather than NXDOMAIN,
+  and a resolver stops there instead of trying the name as it is: a
+  Service's name does not resolve. The test environment's, not f's."""
+  if not domains:
+    return corefile
+  zones = " ".join(domains)
+  block = (f"    template ANY ANY {zones} {{\n"
+           f"       rcode NXDOMAIN\n"
+           f"    }}\n")
+  anchor = "    forward . "
+  if anchor not in corefile or block in corefile:
+    return corefile
+  return corefile.replace(anchor, block + anchor, 1)
+
+
+def answer_search_domains(run, args):
+  """On an IPv6-only kind cluster, have CoreDNS answer the host's search
+  domains itself (`corefile_answering`) and restart it."""
+  resolv = run.sh("docker", "exec", f"{args.name}-control-plane", "cat",
+                  "/etc/resolv.conf", quiet=True)
+  domains = search_domains(resolv)
+  cm = run.kj("-n", "kube-system", "get", "configmap", "coredns")
+  corefile = cm["data"]["Corefile"]
+  patched = corefile_answering(corefile, domains)
+  if patched == corefile:
+    return
+  print(f"CoreDNS answers NXDOMAIN under {', '.join(domains)}: the "
+        f"node's IPv4 resolver is out of an IPv6-only cluster's reach")
+  cm["data"]["Corefile"] = patched
+  run.k("replace", "-f", "-", stdin=json.dumps(cm))
+  run.k("-n", "kube-system", "rollout", "restart", "deployment/coredns")
+  run.k("-n", "kube-system", "rollout", "status", "deployment/coredns",
+        "--timeout=180s")
 
 
 def suite_of(name, suites=SUITES):
@@ -333,8 +414,8 @@ def deploy(run, args, work):
     for role in ("control-plane", "worker"):
       (pathlib.Path(args.node_storage) / role).mkdir(parents=True,
                                                      exist_ok=True)
-  (work / "kind.yaml").write_text(kind_config(args.node_storage,
-                                              args.dual_stack))
+  (work / "kind.yaml").write_text(kind_config(
+    args.node_storage, args.dual_stack, getattr(args, "ipv6_only", False)))
   run.sh(args.kind, "create", "cluster", "--name", args.name, "--config",
          work / "kind.yaml", "--kubeconfig", work / "kubeconfig")
   # A local build (f:dev) is known to containerd as docker.io/library/...
@@ -383,7 +464,8 @@ def wait_ready(run):
 
 def e2e_argv(e2e, ginkgo, args, work, report_dir, nodes, kubeconfig=None):
   """The ginkgo command line that runs the suites on `nodes` nodes."""
-  suites, skips = selection(getattr(args, "dual_stack", False))
+  suites, skips = selection(getattr(args, "dual_stack", False),
+                            getattr(args, "ipv6_only", False))
   focus = args.focus or ginkgo_focus(suites)
   kubeconfig = kubeconfig or work / "kubeconfig"
   return [ginkgo, f"--procs={args.procs}", f"--timeout={args.timeout}",
@@ -411,6 +493,16 @@ def run_e2e(run, argv, log):
         sys.stdout.write(line)
         sys.stdout.flush()
     return p.wait()
+
+
+def check_args(args):
+  """Why the options cannot run together, or None."""
+  if args.dual_stack and args.ipv6_only:
+    return "--dual-stack and --ipv6-only: a cluster is one or the other"
+  if args.ipv6_only and args.routing == "tunnel":
+    return ("--ipv6-only needs --routing native: the tunnel's underlay is "
+            "IPv4, and an IPv6-only cluster's nodes have no IPv4 address")
+  return None
 
 
 def main():
@@ -446,6 +538,11 @@ def main():
                   help="a dual-stack cluster (ipFamily: dual): every pod "
                   "has an IPv6 address too, and the dual-stack and IPv6 "
                   "specs run as well (SUITES_DUAL, SKIPS_DUAL)")
+  ap.add_argument("--ipv6-only", action="store_true",
+                  help="an IPv6-only cluster (ipFamily: ipv6): pods, nodes "
+                  "and Services have IPv6 alone; the IPv6 specs run and "
+                  "the dual-stack ones are skipped (SKIPS_IPV6). Natively "
+                  "routed: the tunnel's underlay is IPv4")
   ap.add_argument("--reuse", action="store_true",
                   help="the cluster exists and f is deployed on it")
   ap.add_argument("--kubeconfig", default="",
@@ -455,6 +552,9 @@ def main():
   ap.add_argument("--delete", action="store_true",
                   help="delete the cluster at the end")
   args = ap.parse_args()
+  problem = check_args(args)
+  if problem:
+    ap.error(problem)
   work = pathlib.Path(args.work)
   work.mkdir(parents=True, exist_ok=True)
   if args.kubeconfig:
@@ -470,6 +570,8 @@ def main():
     if not args.reuse:
       deploy(run, args, work)
     wait_ready(run)
+    if getattr(args, "ipv6_only", False) and not args.kubeconfig:
+      answer_search_domains(run, args)
     version = server_version(run)
     e2e, ginkgo = fetch_tests(upstream_version(version),
                               args.cache or work / "cache")
@@ -485,7 +587,7 @@ def main():
       raise RuntimeError(f"no JUnit report (ginkgo exited {rc}); see "
                          f"{work / 'e2e.log'}")
     cases = [c for j in junits for c in parse_junit(j.read_text())]
-    suites, skips = selection(args.dual_stack)
+    suites, skips = selection(args.dual_stack, args.ipv6_only)
     summary = summarize(cases, skips, suites)
     print(f"\nKubernetes {version}, e2e.test exited {rc}")
     report(summary)

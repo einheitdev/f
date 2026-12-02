@@ -24,7 +24,12 @@ namespaces of their own.
      is gone; STATUS passes; VERSION answers;
   6. `fd` stopped and started (a clean stop detaches every endpoint):
      the agent's next sync re-attaches them, and policy still holds;
-  7. deleting the NetworkPolicy is one compile, and other -> be connects.
+  7. deleting the NetworkPolicy is one compile, and other -> be connects;
+  8. an IPv6-only node's ADD (one range set, of IPv6): the pod has its
+     /128, the fe80::1 gateway's permanent neighbour and the default via
+     it and no IPv4 at all; the node a /128 route and a permanent
+     neighbour; `fd` an endpoint with the IPv6 address alone; the record
+     no `address`; CHECK passes; DEL removes the veth and frees it.
 
 Needs root, and fwl with clang. Attaches to nothing outside the
 namespaces it creates.
@@ -58,6 +63,7 @@ FWL = None
 NODE = "fcni-node"
 UPLINK = "fcni-up"
 PODCIDR = "10.244.7.0/24"
+PODCIDR6 = "fd00:10:244:7::/64"
 NODE_IP = "192.0.2.1"
 RECORD = pathlib.Path("/run/f/endpoints.json")
 PINS = pathlib.Path("/run/f/table-pins.json")
@@ -186,8 +192,11 @@ class World:
     self.cluster.nodes["n1"] = model.Node("n1", (NODE_IP,), PODCIDR)
     self.cluster.namespaces["web"] = model.Namespace(
       "web", {"kubernetes.io/metadata.name": "web"})
+    # No socket-level Services: fd would attach its cgroup programs to
+    # the root cgroup of the machine running the test.
     self.config = translate.Config(node_name="n1",
-                                   table_dir=str(work / "tables"))
+                                   table_dir=str(work / "tables"),
+                                   sockets=False)
     self.paths = reconcile.Paths(state_dir=str(work / "agent"),
                                  compiled_dir=str(work / "bundles"),
                                  record_dir=str(work / "cni"))
@@ -216,12 +225,58 @@ BE_FROM_FE = model.Policy("web", "be-from-fe", {
   "ingress": [{"from": [{"podSelector": {"matchLabels": {"app": "fe"}}}],
                "ports": [{"protocol": "TCP", "port": 80}]}]})
 
+def check_ipv6_only(cni, world, work, results):
+  """Check 8: f-cni with one range set, of IPv6."""
+  conf6 = dict(cni.conf, ipam=dict(cni.conf["ipam"],
+                                   ranges=[[{"subnet": PODCIDR6}]]))
+  code, res = cni.run("ADD", "v6", conf6)
+  ips = [i["address"] for i in res.get("ips", [])]
+  addr6 = ips[0].split("/")[0] if code == 0 and ips else ""
+  host = res.get("interfaces", [{}])[0].get("name", "")
+  pod4 = sh("ip", "-4", "-n", "fcni-v6", "addr", "show", "dev",
+            "eth0").stdout.strip()
+  pod6 = sh("ip", "-6", "-n", "fcni-v6", "addr", "show", "dev",
+            "eth0").stdout
+  neigh = sh("ip", "-6", "-n", "fcni-v6", "neigh", "show", "fe80::1").stdout
+  route = sh("ip", "-6", "-n", "fcni-v6", "route", "show",
+             "default").stdout
+  node_route = sh("ip", "-6", "-n", NODE, "route", "show", f"{addr6}/128",
+                  check=False).stdout if addr6 else ""
+  node_neigh = sh("ip", "-6", "-n", NODE, "neigh", "show", addr6,
+                  check=False).stdout if addr6 else ""
+  listed = {r["endpoint"]: r for r in
+            world.fd.endpoint_list().get("endpoints", [])}
+  attached = listed.get(host, {}).get("addrs")
+  try:
+    record = json.loads((work / "cni" / f"{host}.json").read_text())
+  except (OSError, ValueError):
+    record = {}
+  chk, chk_out = cni.run("CHECK", "v6", dict(conf6, prevResult=res))
+  del_code, _ = cni.run("DEL", "v6", conf6)
+  gone = not world.link_exists(host)
+  freed = not (work / "ipam" / "f-test" / addr6).exists()
+  detached = host not in {r["endpoint"] for r in
+                          world.fd.endpoint_list()["endpoints"]}
+  results["8. IPv6-only: ADD, CHECK and DEL with no IPv4"] = (
+    code == 0 and len(ips) == 1 and ips[0].endswith("/128")
+    and addr6.startswith("fd00:10:244:7:") and not pod4
+    and f"{addr6}/128" in pod6 and "PERMANENT" in neigh
+    and "via fe80::1" in route and f"dev {host}" in node_route
+    and "PERMANENT" in node_neigh and attached == [addr6]
+    and "address" not in record and record.get("address6") == addr6
+    and chk == 0 and del_code == 0 and gone and freed and detached,
+    f"add={code} ips={ips} pod4={pod4!r} neigh={neigh.strip()!r} "
+    f"default={route.strip()!r} node_route={node_route.strip()!r} "
+    f"node_neigh={node_neigh.strip()!r} fd_addrs={attached} "
+    f"record={sorted(record)} check={chk} {chk_out.get('msg', '')} "
+    f"del={del_code} veth_gone={gone} freed={freed} detached={detached}")
+
 def run(results):
   """Every check, into `results` as {name: (ok, detail)}."""
   work = pathlib.Path(tempfile.mkdtemp(prefix="fcni-"))
   fd = Fd(work)
   servers = []
-  pods = ("fe", "be", "other", "fe2")
+  pods = ("fe", "be", "other", "fe2", "v6")
   try:
     build_node()
     for p in pods:
@@ -371,6 +426,10 @@ def run(results):
       s7["compiled"] and fd.reloads() == reloads + 1 and other80,
       f"compiled={s7['compiled']} reloads +{fd.reloads() - reloads} "
       f"other->be:80={other80}")
+
+    # 8. An IPv6-only node's ADD, CHECK and DEL, against the real fd. Last:
+    # the World's sync reads every record's IPv4 address.
+    check_ipv6_only(cni, world, work, results)
   except Exception:  # noqa: BLE001 - report what ran, then the cause
     traceback.print_exc()
     log = work / "fd.log"
@@ -414,7 +473,7 @@ def main():
       PINS.unlink()
     if RECORD.exists():
       RECORD.unlink()
-  ok = len(results) == 8
+  ok = len(results) == 9
   for name, (passed, detail) in results.items():
     print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
     ok &= passed

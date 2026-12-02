@@ -1,7 +1,7 @@
-name: "an address value is carried by a table keyed by IPv4"
+name: "an address value is carried by a table keyed by an address"
 source_fw: |
   table nodes {
-    kind = cidr6
+    kind = ident
     value = ipv4
     max = 8
     source = "n.txt"
@@ -15,4 +15,4 @@ test_packet:
 
 expected:
   compiles: false
-  compile_error_pattern: "keyed by IPv4"
+  compile_error_pattern: "keyed by an address"

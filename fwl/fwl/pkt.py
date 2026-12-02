@@ -1944,7 +1944,7 @@ def _check_masq_expectations(expected: dict, where: str) -> None:
 # the addresses the program asks about, and the plain test run reads
 # every map, the Services maps included.
 _TRANSLATES_RE = re.compile(
-  r"\b(masquerade6?\s*=|snat_remote\s*=\s*on|tunnel\s*=)")
+  r"\b(masquerade6?\s*=|snat_remote\s*=\s*on|tunnel6?\s*=)")
 
 
 def _translates(doc: dict) -> bool:
@@ -2136,7 +2136,7 @@ def _parse_tunnel(doc: dict) -> tuple[dict | None, int | None]:
   raw = doc.get("tunnel")
   if raw is not None:
     if hook != "tc_ingress" or not re.search(
-        r"\btunnel\s*=", str(doc.get("source_fw", ""))):
+        r"\btunnel6?\s*=", str(doc.get("source_fw", ""))):
       raise ValueError("tunnel: is the key a tunnel device decapsulated "
                        "the packet with: a `hook: tc_ingress` case of a "
                        "tunnel zone's")

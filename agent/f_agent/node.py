@@ -23,10 +23,12 @@ Either way the routes carry their own protocol number, so the agent can
 tell its routes from the node's own and remove only those whose node is
 gone, and a change of mode replaces them in place.
 
-**IPv6** (a dual-stack cluster, natively routed): the conflist gives
-f-cni the node's IPv6 podCIDR as a second range set, and every other
-node's IPv6 podCIDR is routed via that node's IPv6 InternalIP, with the
-same protocol number. The node must forward IPv6
+**IPv6** (a dual-stack cluster): the conflist gives f-cni the node's
+IPv6 podCIDR as a second range set, and every other node's IPv6 podCIDR
+is routed via that node's IPv6 InternalIP (native) or into the same
+VXLAN device from the node's IPv6 InternalIP (tunnel: the underlay is
+still IPv4), with the same protocol number. On an IPv6-only cluster the
+IPv6 range set is the only one. The node must forward IPv6
 (`net.ipv6.conf.all.forwarding`, which kubeadm already requires of a
 dual-stack node); the agent raises it if it is not, and says so.
 """
@@ -53,8 +55,9 @@ VXLAN_OVERHEAD = 50
 def conflist(pod_cidr, mtu=1500, zone="pods", socket="/run/f/control.sock",
              record_dir="/run/f/cni", init_identity=3, pod_cidr6=None):
   """The CNI network configuration list for this node. `pod_cidr6`, on
-  a dual-stack node: its IPv6 podCIDR, a second range set."""
-  ranges = [[{"subnet": pod_cidr}]]
+  a dual-stack node: its IPv6 podCIDR, a second range set; on an
+  IPv6-only node (`pod_cidr` empty) the only one."""
+  ranges = [[{"subnet": pod_cidr}]] if pod_cidr else []
   if pod_cidr6:
     ranges.append([{"subnet": pod_cidr6}])
   return {
@@ -103,8 +106,10 @@ def remove_conflist(conf_dir):
 def desired_routes(nodes, self_name, tunnel=None, family=4):
   """{podCIDR: route} for every other node with both, where a route is
   {"via": address} (native) or {"dev": device, "src": address} into the
-  tunnel (`tunnel` = {"dev", "src"}). `family` 6: the IPv6 podCIDRs, via
-  the nodes' IPv6 InternalIPs (native only: the tunnel is IPv4's)."""
+  tunnel (`tunnel` = {"dev", "src"}, `src` this node's address of
+  `family`). `family` 6: the IPv6 podCIDRs, via the nodes' IPv6
+  InternalIPs, or into the tunnel -- whose underlay is IPv4, so a node
+  with no IPv4 InternalIP cannot be reached through it."""
   out = {}
   for node in nodes.values():
     cidr, addrs = ((node.pod_cidr6, node.internal_ips6) if family == 6
@@ -112,9 +117,10 @@ def desired_routes(nodes, self_name, tunnel=None, family=4):
     if node.name == self_name or not cidr or not addrs:
       continue
     dst = str(ipaddress.ip_network(cidr, strict=False))
-    if tunnel and family == 4:
-      out[dst] = {"dev": tunnel["dev"], "src": tunnel["src"]}
-    elif not tunnel:
+    if tunnel:
+      if node.internal_ips:
+        out[dst] = {"dev": tunnel["dev"], "src": tunnel["src"]}
+    else:
       out[dst] = {"via": str(ipaddress.ip_address(addrs[0]))}
   return out
 
@@ -239,13 +245,26 @@ def uplink_of(addresses, run=default_run):
 def uplink_and_address_of(addresses, run=default_run):
   """(interface, address): the interface that holds one of `addresses`
   (the node's InternalIPs) and which one, or (None, None). The address
-  is the uplink zone's: what masquerade and SNAT translate to."""
-  text = run(["ip", "-j", "-4", "addr", "show"])
-  want = set(addresses)
-  for link in json.loads(text or "[]"):
-    for a in link.get("addr_info") or []:
-      if a.get("local") in want:
-        return link.get("ifname"), a.get("local")
+  is the uplink zone's: what masquerade and SNAT translate to. An IPv4
+  InternalIP is looked for first; a node with none (IPv6-only) is found
+  by its IPv6 one, with no IPv4 address: (interface, None)."""
+  want = {str(ipaddress.ip_address(a)) for a in addresses}
+  v4 = {a for a in want if ipaddress.ip_address(a).version == 4}
+  if v4:
+    for link in json.loads(run(["ip", "-j", "-4", "addr", "show"]) or "[]"):
+      for a in link.get("addr_info") or []:
+        if a.get("local") in v4:
+          return link.get("ifname"), a.get("local")
+  v6 = want - v4
+  if v6:
+    for link in json.loads(run(["ip", "-j", "-6", "addr", "show"]) or "[]"):
+      for a in link.get("addr_info") or []:
+        try:
+          local = str(ipaddress.ip_address(a.get("local", "")))
+        except ValueError:
+          continue
+        if local in v6:
+          return link.get("ifname"), None
   return None, None
 
 def mac_of(ifname, sys_net="/sys/class/net"):

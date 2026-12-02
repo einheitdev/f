@@ -1,8 +1,8 @@
 # f as the cluster's CNI: pod networking and NetworkPolicy on every node.
 #
 # RELEASE_GAP_MAP.md IV-A2. docs/kubernetes.md is the long form: what
-# works, what each container needs and why, and what is not done yet
-# (IPv4 only). f translates Services itself -- at each pod's veth, and
+# works, what each container needs and why, and what is not done yet.
+# f translates Services itself -- at each pod's veth, and
 # for the node's own sockets (its processes, hostNetwork pods) at
 # connect time -- so kube-proxy is not needed; see "Without kube-proxy".
 #
@@ -68,14 +68,18 @@
 # kube-system/f-identities, which the agents write.
 #
 # Dual stack: on a cluster whose nodes have an IPv6 podCIDR as well
-# (Node.spec.podCIDRs) and `routing: native`, every pod gets an IPv6
-# address too, and NetworkPolicy, Services, NodePorts and masquerade
-# hold on IPv6 as on IPv4. IPv6 masquerade follows `masquerade` unless
-# `masquerade6` says otherwise: `masquerade6: "0"` for a network that
-# routes the nodes' IPv6 pod CIDRs to them, so pods' IPv6 leaves with
-# their own addresses. `routing: tunnel` carries IPv4 only, so pods get
-# IPv4 only there. The nodes must forward IPv6
+# (Node.spec.podCIDRs), every pod gets an IPv6 address too, and
+# NetworkPolicy, Services, NodePorts and masquerade hold on IPv6 as on
+# IPv4. IPv6 masquerade follows `masquerade` unless `masquerade6` says
+# otherwise: `masquerade6: "0"` for a network that routes the nodes'
+# IPv6 pod CIDRs to them, so pods' IPv6 leaves with their own
+# addresses. `routing: tunnel` carries pods' IPv6 inside the same IPv4
+# tunnel between the nodes. The nodes must forward IPv6
 # (net.ipv6.conf.all.forwarding=1). `ipv6: "0"` gives pods IPv4 only.
+#
+# IPv6-only clusters (no IPv4 podCIDR on any node) need nothing set,
+# but `routing: native`: the tunnel's underlay is IPv4. `api-host`, if
+# given, must then be the API server's IPv6 address.
 #
 # Metrics: every node's f-agent serves Prometheus metrics -- fd's
 # counters and its own -- at :9890/metrics on the node's addresses, and

@@ -154,7 +154,8 @@ class Agent:
     """One reconciliation pass over `cluster`."""
     records = reconcile.read_records(self.args.record_dir)
     extra = {f"{r.get('namespace')}/{r.get('pod')}": r["address"]
-             for r in records.values() if r.get("namespace")}
+             for r in records.values()
+             if r.get("namespace") and r.get("address")}
     extra6 = {f"{r.get('namespace')}/{r.get('pod')}": r["address6"]
               for r in records.values()
               if r.get("namespace") and r.get("address6")}
@@ -223,7 +224,8 @@ class Agent:
         self.route_failed(4, exc)
       if translate.dual_stack(cluster, self.rec.config):
         try:
-          node.sync_routes(cluster.nodes, self.args.node_name, family=6)
+          node.sync_routes(cluster.nodes, self.args.node_name, family=6,
+                           tunnel=self.tunnel_route(me, 6))
           self.route_failed(6, None)
         except Exception as exc:  # noqa: BLE001 - logged, retried next pass
           self.route_failed(6, exc)
@@ -234,20 +236,21 @@ class Agent:
     if not self.removing and uninstall.uninstalling(self.args.run_dir):
       LOG.warning("cni: f is being removed; the configuration stays gone")
       self.removing = True
-    if (self.rec.ready and me and me.pod_cidr and self.args.cni_conf_dir
-        and not self.removing):
+    if (self.rec.ready and me and (me.pod_cidr or me.pod_cidr6)
+        and self.args.cni_conf_dir and not self.removing):
       # IPv6 for this node's pods once the policy that polices it runs:
       # `plan` was translated for a dual-stack cluster, so the bundle
-      # `fd` holds now has the IPv6 tables and checks.
+      # `fd` holds now has the IPv6 tables and checks. An IPv6-only
+      # node has the IPv6 range alone.
       cidr6 = (me.pod_cidr6
                if translate.dual_stack(cluster, self.rec.config) else None)
-      doc = node.conflist(me.pod_cidr, mtu=self.pod_mtu(me),
+      doc = node.conflist(me.pod_cidr or None, mtu=self.pod_mtu(me),
                           zone=self.args.zone, socket=self.args.fd_socket,
                           pod_cidr6=cidr6)
       if node.write_conflist(self.args.cni_conf_dir, doc):
         LOG.info("cni: wrote %s for podCIDR %s", os.path.join(
           self.args.cni_conf_dir, node.CONFLIST),
-          f"{me.pod_cidr} and {cidr6}" if cidr6 else me.pod_cidr)
+          " and ".join(c for c in (me.pod_cidr, cidr6) if c))
       # The node's network is f's from here: pods may come.
       if self.taints is not None:
         self.taints.update(me.taints)
@@ -259,14 +262,15 @@ class Agent:
     config = self.rec.config
     if not has6:
       state = "none"
-    elif self._tunnel:
-      state = "tunnel"
+    elif translate.ipv6_only(cluster):
+      state = "tunnel6only" if self._tunnel else "only"
     elif not config.ipv6:
       state = "off"
     else:
       state = "dual"
     forwarding = None
-    if state == "dual" and me is not None and me.pod_cidr6:
+    if (state in ("dual", "only", "tunnel6only") and me is not None
+        and me.pod_cidr6):
       forwarding = self.ipv6_forwarding()
       if forwarding == "raised":
         LOG.warning("ipv6: raised net.ipv6.conf.all.forwarding to 1: the "
@@ -285,20 +289,24 @@ class Agent:
                 "pods' IPv6 does not leave the node until it is set "
                 "(sysctl -w net.ipv6.conf.all.forwarding=1; kubeadm "
                 "requires it of a dual-stack node)")
-    if state == "tunnel":
-      LOG.warning("ipv6: the cluster is dual-stack, but routing: tunnel "
-                  "carries IPv4 only. Pods get IPv4 addresses only, an "
-                  "IPv6 ipBlock matches nothing, and the kubelet reports "
-                  "each pod with one IP. Use routing: native for IPv6 "
-                  "(docs/kubernetes.md)")
+    if state == "tunnel6only":
+      LOG.error("ipv6: the cluster is IPv6-only, and routing: tunnel needs "
+                "each node's IPv4 address (the tunnel's underlay is IPv4): "
+                "pods reach no pod on another node. Use routing: native "
+                "(docs/kubernetes.md)")
+    elif state == "only":
+      LOG.info("ipv6: IPv6-only; pods get an IPv6 address only (podCIDR "
+               "%s), policed, load-balanced and masqueraded",
+               me.pod_cidr6 if me is not None else "unknown")
     elif state == "off":
       LOG.warning("ipv6: the cluster is dual-stack, but IPv6 is turned "
                   "off (ipv6: \"0\"): pods get IPv4 addresses only")
     elif state == "dual":
       LOG.info("ipv6: dual-stack; pods get an IPv6 address too (podCIDR "
                "%s), policed, load-balanced and masqueraded as IPv4 "
-               "is (masquerade6 follows masquerade unless set)",
-               me.pod_cidr6 if me is not None else "unknown")
+               "is (masquerade6 follows masquerade unless set)%s",
+               me.pod_cidr6 if me is not None else "unknown",
+               "; through the tunnel over IPv4" if self._tunnel else "")
 
   def route_failed(self, family, exc):
     """Log a failure to route the other nodes' podCIDRs once per
@@ -343,7 +351,7 @@ class Agent:
   def uplink_mtu(self, me):
     """The MTU of the interface holding `me`'s InternalIP, or None."""
     try:
-      ifname, _addr = node.uplink_and_address_of(me.internal_ips)
+      ifname, _addr = node.uplink_and_address_of(_addresses(me))
     except Exception as exc:  # noqa: BLE001 - 1500 stands, retried
       LOG.warning("mtu: cannot find the uplink: %s", exc)
       return None
@@ -352,13 +360,18 @@ class Agent:
       LOG.info("mtu: pods get %d, the MTU of %s (the uplink)", mtu, ifname)
     return mtu
 
-  def tunnel_route(self, me):
-    """The route into the tunnel, {"dev", "src"}, or None (native)."""
+  def tunnel_route(self, me, family=4):
+    """The route into the tunnel for `family`, {"dev", "src"} with this
+    node's InternalIP of that family as the source, or None (native)."""
     if not self._tunnel:
       return None
-    if not self.rec.tunnel_dev or me is None or not me.internal_ips:
+    if not self.rec.tunnel_dev or me is None:
       raise RuntimeError("the tunnel device is not up yet")
-    return {"dev": self.rec.tunnel_dev, "src": me.internal_ips[0]}
+    srcs = me.internal_ips if family == 4 else me.internal_ips6
+    if not srcs:
+      raise RuntimeError(f"this node has no IPv{family} InternalIP to send "
+                         "into the tunnel from")
+    return {"dev": self.rec.tunnel_dev, "src": srcs[0]}
 
   def ensure_tunnel(self, me):
     """The node's VXLAN device, made once, sized to the uplink."""
@@ -388,18 +401,19 @@ class Agent:
     """The interface holding this node's InternalIP, its address and its
     MAC: the uplink zone's endpoint (NodePorts, masquerade)."""
     try:
-      ifname, addr = node.uplink_and_address_of(me.internal_ips)
+      ifname, addr = node.uplink_and_address_of(_addresses(me))
     except Exception as exc:  # noqa: BLE001 - logged, retried next pass
       LOG.warning("uplink: cannot find it: %s", exc)
       return
     if ifname is None:
       LOG.warning("uplink: no interface holds %s", ", ".join(
-        me.internal_ips))
+        _addresses(me)))
       return
     self.rec.uplink = ifname
     self.rec.uplink_addr = addr
     self.rec.uplink_mac = node.mac_of(ifname)
-    LOG.info("uplink: %s, address %s", ifname, addr)
+    LOG.info("uplink: %s, address %s", ifname,
+             addr or ", ".join(me.internal_ips6))
     ports = node.ephemeral_ports()
     if ports and ports[1] >= node.MASQ_PORT_FIRST:
       LOG.warning("uplink: this node's ephemeral ports (%d-%d) reach into "
@@ -440,6 +454,10 @@ class Agent:
         self.stats.inc("syncs", result="failed")
         LOG.exception("sync failed; retrying")
         self.stop.wait(2.0)
+
+def _addresses(me):
+  """Node `me`'s InternalIPs, IPv4 first."""
+  return tuple(me.internal_ips) + tuple(me.internal_ips6)
 
 def _wait_for_fd(fd, args, stop=None):
   """Until fd answers: True, or False when stopped first."""
@@ -693,6 +711,7 @@ def main(argv=None):
     routing=args.routing,
     sockets=args.socket_lb, ipv6=args.ipv6,
     drop_events=args.drop_events,
+    ipv6_api=":" in os.environ.get("KUBERNETES_SERVICE_HOST", ""),
     cluster_cidrs=tuple(c.strip() for c in args.cluster_cidrs.split(",")
                         if c.strip()))
   if config.tunnel and args.identities != "cluster":

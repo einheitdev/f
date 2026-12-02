@@ -213,7 +213,8 @@ def _table_value(name: str, kind: str, attrs: dict) -> str | None:
       message=(
         f"table '{name}' is kind = {kind} and declares value = ipv4; "
         f"an address value (a tunnel endpoint) is carried by a table "
-        f"keyed by IPv4 (kind = cidr4 | ipv4)"
+        f"keyed by an address (kind = "
+        f"{' | '.join(sorted(ast.TABLE_ADDR_VALUE_KINDS))})"
       ),
       span=_span(tok),
     ))
@@ -552,6 +553,7 @@ class _ToAst(Transformer):
     masquerade = None
     masquerade6 = None
     tunnel = None
+    tunnel6 = None
     sockets = None
     drop_events = (0, None)
     seen: set[str] = set()
@@ -578,6 +580,9 @@ class _ToAst(Transformer):
       if key == "tunnel":
         tunnel = ast.TableRef(name=value, span=span)
         continue
+      if key == "tunnel6":
+        tunnel6 = ast.TableRef(name=value, span=span)
+        continue
       if key == "sockets":
         # Socket-level Services: which sockets this zone's frontends are
         # translated for at connect / sendmsg time. `host` is the node's
@@ -603,7 +608,7 @@ class _ToAst(Transformer):
             f"endpoints '{name}': unknown attribute '{key}' (the "
             f"attributes are drop_events, services, services6, "
             f"masquerade, masquerade6, snat_remote, sockets, "
-            f"source_check and tunnel)"
+            f"source_check, tunnel and tunnel6)"
           ),
           span=span,
         ))
@@ -620,11 +625,13 @@ class _ToAst(Transformer):
     # source is checked against the node the packet came from, never
     # against an address recorded for the device. `source_check = on`
     # on one asks for a check that would drop every packet.
-    if tunnel is not None and switches["source_check"]:
+    named_tunnel = tunnel or tunnel6
+    if named_tunnel is not None and switches["source_check"]:
+      which = "tunnel" if tunnel is not None else "tunnel6"
       raise FwlException(FwlError(
         category="semantic",
         message=(
-          f"endpoints '{name}' has tunnel = {tunnel.name} and "
+          f"endpoints '{name}' has {which} = {named_tunnel.name} and "
           f"source_check = on; a tunnel's sources are remote pods, "
           f"checked against the node each came from, not against an "
           f"address of the device"
@@ -633,10 +640,10 @@ class _ToAst(Transformer):
       ))
     source_check = switches["source_check"]
     if source_check is None:
-      source_check = tunnel is None
+      source_check = named_tunnel is None
     return ast.EndpointsDecl(
       name=name, span=_span(kw_tok), source_check=source_check,
-      tunnel=tunnel,
+      tunnel=tunnel, tunnel6=tunnel6,
       services=services,
       backends=(ast.TableRef(name="", span=services.span)
                 if services is not None else None),

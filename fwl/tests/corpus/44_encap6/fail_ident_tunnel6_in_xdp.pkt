@@ -1,0 +1,23 @@
+name: "an XDP block has no stamp to read, for IPv6 either"
+source_fw: |
+  table ipcache6 {
+    kind = cidr6
+    value = ident
+    max = 8
+    source = "ipcache6.txt"
+  }
+  table s {
+    kind = ident
+    max = 8
+    source = "s.txt"
+  }
+  zone wan = [eth0]
+  @xdp(wan)
+  allow if ident(pkt.src_ip6, ipcache6, tunnel) in s
+
+test_packet:
+  builder: tcp6(src_ip="fd00::1", dst_port=80)
+
+expected:
+  compiles: false
+  compile_error_pattern: "XDP program has no skb"

@@ -210,10 +210,12 @@ struct NetConf {
   std::string ipam_type;
   /// ipam.dataDir; the allocations live in `<data_dir>/<name>`.
   std::string data_dir = "/var/lib/cni/networks";
-  Range range;
-  /// The IPv6 range, on a dual-stack node: `ipam.ranges` holds a second
-  /// range set, of one IPv6 range. Every pod then gets an address from
-  /// each.
+  /// The IPv4 range; absent on an IPv6-only node, whose `ipam.ranges`
+  /// holds one IPv6 range set and nothing else.
+  std::optional<Range> range;
+  /// The IPv6 range, on a dual-stack node (`ipam.ranges` holds a second
+  /// range set, of one IPv6 range) or an IPv6-only one. Every pod then
+  /// gets an address from each range there is.
   std::optional<Range6> range6;
   /// The pod side's default IPv6 gateway (`gateway6`), fe80::1 unless
   /// configured; a link-local address that exists nowhere.
@@ -244,9 +246,11 @@ struct AddResult {
   std::string pod_ifname;
   MacText pod_mac;
   std::string sandbox;
-  Ipv4 address = 0;
+  /// The pod's IPv4 address; none on an IPv6-only node.
+  std::optional<Ipv4> address;
   Ipv4 gateway = 0;
-  /// The pod's IPv6 address and gateway, on a dual-stack node.
+  /// The pod's IPv6 address and gateway, on a dual-stack or IPv6-only
+  /// node.
   std::optional<Ipv6> address6;
   Ipv6 gateway6{};
 };

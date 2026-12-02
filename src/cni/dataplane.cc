@@ -431,42 +431,45 @@ class LinuxDataplane : public Dataplane {
     if (int rc = SetUp(nl, idx); rc != 0) {
       return std::unexpected(std::format("set {} up: {}", ifname, Errno(rc)));
     }
-    {
-      NlMsg msg(RTM_NEWADDR, NLM_F_CREATE | NLM_F_REPLACE);
-      ifaddrmsg ifa{};
-      ifa.ifa_family = AF_INET;
-      ifa.ifa_prefixlen = 32;
-      ifa.ifa_scope = RT_SCOPE_UNIVERSE;
-      ifa.ifa_index = static_cast<uint32_t>(idx);
-      msg.Put(ifa);
-      msg.AttrVal<uint32_t>(IFA_LOCAL, htonl(a.address));
-      msg.AttrVal<uint32_t>(IFA_ADDRESS, htonl(a.address));
-      if (int rc = nl.Ack(msg); rc != 0) {
-        return std::unexpected(std::format("add {}/32 to {}: {}",
-                                           FormatIpv4(a.address), ifname,
-                                           Errno(rc)));
+    // An IPv6-only pod has no IPv4 address, gateway or neighbour.
+    if (a.address) {
+      {
+        NlMsg msg(RTM_NEWADDR, NLM_F_CREATE | NLM_F_REPLACE);
+        ifaddrmsg ifa{};
+        ifa.ifa_family = AF_INET;
+        ifa.ifa_prefixlen = 32;
+        ifa.ifa_scope = RT_SCOPE_UNIVERSE;
+        ifa.ifa_index = static_cast<uint32_t>(idx);
+        msg.Put(ifa);
+        msg.AttrVal<uint32_t>(IFA_LOCAL, htonl(*a.address));
+        msg.AttrVal<uint32_t>(IFA_ADDRESS, htonl(*a.address));
+        if (int rc = nl.Ack(msg); rc != 0) {
+          return std::unexpected(std::format("add {}/32 to {}: {}",
+                                             FormatIpv4(*a.address), ifname,
+                                             Errno(rc)));
+        }
       }
-    }
-    if (int rc = AddRoute(nl, a.gateway, 32, 0, idx, RT_SCOPE_LINK, true);
-        rc != 0) {
-      return std::unexpected(std::format("route {} dev {}: {}",
-                                         FormatIpv4(a.gateway), ifname,
-                                         Errno(rc)));
-    }
-    if (int rc = AddRoute(nl, 0, 0, a.gateway, idx, RT_SCOPE_UNIVERSE, true);
-        rc != 0) {
-      return std::unexpected(std::format("default via {} dev {}: {}",
-                                         FormatIpv4(a.gateway), ifname,
-                                         Errno(rc)));
-    }
-    {
-      const uint32_t gw = htonl(a.gateway);
-      if (int rc = AddPermanentNeigh(nl, AF_INET, &gw, sizeof(gw), idx,
-                                     *host_mac);
+      if (int rc = AddRoute(nl, a.gateway, 32, 0, idx, RT_SCOPE_LINK, true);
           rc != 0) {
-        return std::unexpected(std::format("neighbour {} on {}: {}",
+        return std::unexpected(std::format("route {} dev {}: {}",
                                            FormatIpv4(a.gateway), ifname,
                                            Errno(rc)));
+      }
+      if (int rc = AddRoute(nl, 0, 0, a.gateway, idx, RT_SCOPE_UNIVERSE, true);
+          rc != 0) {
+        return std::unexpected(std::format("default via {} dev {}: {}",
+                                           FormatIpv4(a.gateway), ifname,
+                                           Errno(rc)));
+      }
+      {
+        const uint32_t gw = htonl(a.gateway);
+        if (int rc = AddPermanentNeigh(nl, AF_INET, &gw, sizeof(gw), idx,
+                                       *host_mac);
+            rc != 0) {
+          return std::unexpected(std::format("neighbour {} on {}: {}",
+                                             FormatIpv4(a.gateway), ifname,
+                                             Errno(rc)));
+        }
       }
     }
     if (a.address6) {

@@ -28,8 +28,12 @@ auto Fail(ErrorCode code, std::string msg, std::string details = "")
       CniError{code, std::move(msg), std::move(details)});
 }
 
+/// The IPv4 store. An IPv6-only node still has one, over an empty
+/// range, so DEL and GC free an IPv4 address an earlier configuration
+/// gave out; nothing is ever allocated from it.
 auto StoreFor(const NetConf& conf) -> HostLocalStore {
-  return HostLocalStore(fs::path(conf.data_dir) / conf.name, conf.range);
+  return HostLocalStore(fs::path(conf.data_dir) / conf.name,
+                        conf.range.value_or(Range{}));
 }
 
 /// The IPv6 store, beside the IPv4 one in the same directory. A node
@@ -117,11 +121,12 @@ auto RecordJson(const Env& env, const AddResult& r) -> json {
            {"ifname", env.ifname},
            {"netns", env.netns},
            {"hostInterface", r.host_ifname},
-           {"address", FormatIpv4(r.address)},
            {"mac", r.pod_mac},
            {"namespace", arg("K8S_POD_NAMESPACE")},
            {"pod", arg("K8S_POD_NAME")},
            {"podUID", arg("K8S_POD_UID")}};
+  // An IPv6-only pod's record has `address6` alone.
+  if (r.address) out["address"] = FormatIpv4(*r.address);
   if (r.address6) out["address6"] = FormatIpv6(*r.address6);
   return out;
 }
@@ -199,15 +204,19 @@ auto Plugin::Add(const Env& env, const NetConf& conf)
                 std::format("network namespace {} does not exist",
                             env.netns));
   }
-  auto store = StoreFor(conf);
-  auto addr = store.Allocate(env.container_id, env.ifname);
-  if (!addr) return std::unexpected(addr.error());
   const auto host = HostVethName(env.container_id, env.ifname);
-
   // Undo, newest first. Each step that succeeds pushes its inverse.
   std::vector<std::function<void()>> undo;
-  undo.push_back([&] { (void)store.Release(env.container_id, env.ifname); });
-  // A dual-stack node: an IPv6 address too, from the second range set.
+  auto store = StoreFor(conf);
+  std::optional<Ipv4> addr;
+  if (conf.range) {
+    auto a4 = store.Allocate(env.container_id, env.ifname);
+    if (!a4) return std::unexpected(a4.error());
+    addr = *a4;
+    undo.push_back([&] { (void)store.Release(env.container_id, env.ifname); });
+  }
+  // A dual-stack or IPv6-only node: an IPv6 address, from the IPv6
+  // range set.
   auto store6 = StoreFor6(conf);
   std::optional<Ipv6> addr6;
   if (conf.range6) {
@@ -242,10 +251,12 @@ auto Plugin::Add(const Env& env, const NetConf& conf)
 
   auto pod_mac = dp_.ConfigurePod(
       env.netns, env.ifname,
-      {*addr, conf.gateway, *host_mac, addr6, conf.gateway6});
+      {addr, conf.gateway, *host_mac, addr6, conf.gateway6});
   if (!pod_mac) return unwind(ErrorCode::kNetlink, pod_mac.error());
-  if (auto r = dp_.AddHostRoute(host, *addr); !r) {
-    return unwind(ErrorCode::kNetlink, r.error());
+  if (addr) {
+    if (auto r = dp_.AddHostRoute(host, *addr); !r) {
+      return unwind(ErrorCode::kNetlink, r.error());
+    }
   }
   if (addr6) {
     if (auto r = dp_.AddHostRoute6(host, *addr6, *pod_mac); !r) {
@@ -253,9 +264,10 @@ auto Plugin::Add(const Env& env, const NetConf& conf)
     }
   }
 
-  // Both addresses in one attach: the source check admits each, and
+  // Every address in one attach: the source check admits each, and
   // delivery finds the pod by either.
-  json addrs = json::array({FormatIpv4(*addr)});
+  json addrs = json::array();
+  if (addr) addrs.push_back(FormatIpv4(*addr));
   if (addr6) addrs.push_back(FormatIpv6(*addr6));
   const json attach{{"ifname", host},
                     {"ident", conf.init_identity},
@@ -278,7 +290,7 @@ auto Plugin::Add(const Env& env, const NetConf& conf)
   }
 
   AddResult result{host,      *host_mac, env.ifname,   *pod_mac,
-                   env.netns, *addr,     conf.gateway, addr6,
+                   env.netns, addr,      conf.gateway, addr6,
                    conf.gateway6};
   // The agent relabels from this record. A record that cannot be
   // written leaves the pod on `init` until the agent finds it through
@@ -321,13 +333,14 @@ auto Plugin::Check(const Env& env, const NetConf& conf)
     return Fail(ErrorCode::kInvalidConfig, "CHECK needs a prevResult");
   }
   const auto want = PrevAddress(conf.prev_result);
-  if (!want) {
+  const auto want6 = PrevAddress6(conf.prev_result);
+  // An IPv6-only node's prevResult has no IPv4 address to read back.
+  if (!want && (conf.range || !want6)) {
     return Fail(ErrorCode::kInvalidConfig,
                 "prevResult has no IPv4 address");
   }
   const auto host = HostVethName(env.container_id, env.ifname);
-  auto store = StoreFor(conf);
-  if (store.Find(env.container_id, env.ifname) != want) {
+  if (want && StoreFor(conf).Find(env.container_id, env.ifname) != want) {
     return Fail(ErrorCode::kCheckFailed,
                 std::format("{} is not allocated to this container",
                             FormatIpv4(*want)));
@@ -338,19 +351,24 @@ auto Plugin::Check(const Env& env, const NetConf& conf)
   }
   auto view = dp_.InspectPod(env.netns, env.ifname);
   if (!view) return Fail(ErrorCode::kCheckFailed, view.error());
-  if (!view->up || view->address != *want) {
+  if (!view->up) {
     return Fail(ErrorCode::kCheckFailed,
-                std::format("{} in the pod is {} with {}, not up with {}",
-                            env.ifname, view->up ? "up" : "down",
-                            FormatIpv4(view->address), FormatIpv4(*want)));
+                std::format("{} in the pod is down", env.ifname));
   }
-  if (view->default_gateway != conf.gateway) {
-    return Fail(ErrorCode::kCheckFailed,
-                std::format("the pod's default route is via {}, not {}",
-                            FormatIpv4(view->default_gateway),
-                            FormatIpv4(conf.gateway)));
+  if (want) {
+    if (view->address != *want) {
+      return Fail(ErrorCode::kCheckFailed,
+                  std::format("{} in the pod is up with {}, not {}",
+                              env.ifname, FormatIpv4(view->address),
+                              FormatIpv4(*want)));
+    }
+    if (view->default_gateway != conf.gateway) {
+      return Fail(ErrorCode::kCheckFailed,
+                  std::format("the pod's default route is via {}, not {}",
+                              FormatIpv4(view->default_gateway),
+                              FormatIpv4(conf.gateway)));
+    }
   }
-  const auto want6 = PrevAddress6(conf.prev_result);
   if (want6) {
     if (StoreFor6(conf).Find(env.container_id, env.ifname) != want6) {
       return Fail(ErrorCode::kCheckFailed,
@@ -390,8 +408,8 @@ auto Plugin::Check(const Env& env, const NetConf& conf)
         return a.is_string() && a.get<std::string>() == text;
       });
     };
-    const bool has_addr =
-        holds(FormatIpv4(*want)) && (!want6 || holds(FormatIpv6(*want6)));
+    const bool has_addr = (!want || holds(FormatIpv4(*want))) &&
+                          (!want6 || holds(FormatIpv6(*want6)));
     if (!row.value("present", false) || !has_addr) {
       return Fail(ErrorCode::kCheckFailed,
                   std::format("fd has {} but not as this pod's endpoint",

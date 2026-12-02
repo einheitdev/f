@@ -277,3 +277,64 @@ def test_the_uplink_carries_the_nodes_ipv6_address(env):  # noqa: F811
                            "addrs": ["172.18.0.2"]}]}
   # Attached with IPv4 alone (before the cluster had IPv6): again.
   assert rec.endpoint_moves(p, {}, listed, lambda n: True)[0]
+
+# --- Another node's NodePort, through the tunnel ----------------------------
+
+def _backends_of(tables, ftable, btable, key):
+  """The backends of frontend `key` in `ftable`."""
+  n = next(int(f.split("=")[1].split("+")[0]) for f in tables[ftable]
+           if f.startswith(key))
+  return {b.split("/", 1)[1] for b in tables[btable]
+          if b.startswith(f"{n}/")}
+
+@pytest.mark.parametrize("policy", ["Local", "Cluster"])
+def test_with_a_tunnel_another_nodes_nodeport_is_a_frontend_here(policy):
+  # A pod's packet to n2's NodePort is translated at the pod's own veth:
+  # left to n2's uplink, the reply of n2's backend would be routed into
+  # the tunnel, past the uplink that gives it the NodePort back. It
+  # reaches what n2's uplink would give the pod: every backend
+  # (`Cluster`) or n2's own (`Local`), never through origins.
+  tables, _ = svcs.plan_tables(cluster(svc=_nodeport(policy)),
+                               svcs.Numbers(), "n1", nodeports=True,
+                               ipv6=True, remote_nodeports=True)
+  four = {"10.244.2.21:8080"} if policy == "Local" else {
+    "10.244.1.20:8080", "10.244.2.21:8080"}
+  six = {"[fd00:10:244:2::15]:8080"} if policy == "Local" else {
+    "[fd00:10:244:1::14]:8080", "[fd00:10:244:2::15]:8080"}
+  assert _backends_of(tables, "services", "svc_backends",
+                      "172.18.0.3:30080/tcp") == four
+  assert _backends_of(tables, "services6", "svc_backends6",
+                      "[fc00::3]:30080/tcp") == six
+  peers = [f for t in ("services", "services6") for f in tables[t]
+           if f.startswith(("172.18.0.3:", "[fc00::3]:"))]
+  assert len(peers) == 2
+  assert not any("+origins" in f for f in peers)
+  # This node's own NodePort is what it was.
+  mine = [f for f in tables["services"] if f.startswith("172.18.0.2:")]
+  assert len(mine) == 1
+  assert mine[0].endswith("+origins") == (policy == "Local")
+
+def test_without_a_tunnel_only_this_nodes_nodeports_are_frontends():
+  tables, _ = svcs.plan_tables(cluster(svc=_nodeport("Cluster")),
+                               svcs.Numbers(), "n1", nodeports=True,
+                               ipv6=True)
+  assert not any(f.startswith(("172.18.0.3:", "[fc00::3]:"))
+                 for t in ("services", "services6") for f in tables[t])
+
+def test_another_nodes_nodeport_needs_nodeports_on():
+  tables, _ = svcs.plan_tables(cluster(svc=_nodeport("Cluster")),
+                               svcs.Numbers(), "n1", ipv6=True,
+                               remote_nodeports=True)
+  assert not any(f.startswith(("172.18.0.3:", "[fc00::3]:"))
+                 for t in ("services", "services6") for f in tables[t])
+
+@pytest.mark.parametrize("routing,peers", [("tunnel", True),
+                                           ("native", False)])
+def test_the_routing_decides_whether_peers_nodeports_are_here(routing,
+                                                              peers):
+  p = plan(cluster(svc=_nodeport("Cluster")), nodeports=True,
+           routing=routing)
+  assert any(f.startswith("172.18.0.3:30080/") for f in
+             p.tables["services"]) == peers
+  assert any(f.startswith("[fc00::3]:30080/") for f in
+             p.tables["services6"]) == peers

@@ -19,6 +19,7 @@ python3 tests/e2e/kind_conformance.py \
 - `--focus REGEX` narrows the run (the skip list still applies), for re-running one failure.
 - `--node-storage DIR` keeps each node's containerd, and so the few GB of images the suites pull, in `DIR/<role>` instead of docker's storage. It is written as root; remove it with `sudo rm -rf` afterwards. Without it a nearly full `/var` fails a run with `ImagePullBackOff` ("no space left on device"), which then reads as every spec failing.
 - `--kubeconfig PATH` runs the suites against a cluster that already has f -- a managed one, such as GKE ([gke.md](gke.md)) -- in the caller's environment, so the kubeconfig's credential plugin (`gke-gcloud-auth-plugin`) works; `--kind` is not needed, nothing is deployed or deleted, and the test binaries are the upstream release the server's version is built from (`v1.36.4` for `v1.36.4-gke.2377000`). Results [below](#google-kubernetes-engine).
+- `--ipv6-only` creates the cluster with `ipFamily: ipv6` (pod subnet `fd00:10:244::/56`, service subnet `fd00:10:96::/112`): nodes, pods and Services have IPv6 alone. NetworkPolicy and Services run with their IPv6 specs, and the dual-stack specs are skipped (`SKIPS_IPV6`). It needs `--routing native` (the tunnel's underlay is IPv4) and refuses `--dual-stack`. Once f is up it has CoreDNS answer NXDOMAIN itself for names under the kind node's search domains (`answer_search_domains`): a node's resolv.conf is docker's, with the workstation's search domains and an IPv4 resolver an IPv6-only pod cannot reach, so a pod's search-list query under such a domain (`x.svc.cluster.local.<domain>`) was SERVFAIL, the resolver stopped there, and a Service's name did not resolve. `--routing tunnel --dual-stack` runs the three suites with pods' IPv6 inside the IPv4 tunnel.
 - kind needs more than the default 128 inotify instances (`sysctl fs.inotify.max_user_instances=1024`), or kubelet fails with `inotify_init: too many open files` and kubeadm times out.
 
 ## What runs
@@ -39,6 +40,27 @@ Skipped, by `SKIPS` in `tests/e2e/kind_conformance.py` (the first match names th
 Everything else in scope runs, including the specs for limits f documents, so those count as failures rather than disappearing. LoadBalancer Services and externalIPs are f's since branch `loadbalancer` (docs/kubernetes.md § Services), and the Services specs about them, which need no cloud -- a LoadBalancer's ClusterIP with TCP and UDP on one port, an external IP reached from a pod, the health-check node port with only terminating endpoints -- run.
 
 ## Results
+
+Run 2026-12-02, branch `ipv6-tunnel` (pods' IPv6 inside the IPv4 VXLAN tunnel on a dual-stack cluster; IPv6-only clusters with `routing: native`), Kubernetes v1.37.0, no kube-proxy, `docker.io/library/f:ipv6-dev` and `f-compiler:ipv6-dev`: the released `ghcr.io/einheitdev/f:0.8.1` with this branch's `fd`, `fctl` and `f-cni` built on the host (Debian 13, as the image), and the released `f-compiler:0.8.1` with this branch's `fwl` and `f_agent` packages.
+
+`--dual-stack --routing tunnel`:
+
+| suite | passed | failed | skipped by the list | skipped at run time |
+|---|---|---|---|---|
+| NetworkPolicy | 46 | 0 | 5 (SCTP) | 0 |
+| Services | 47 | 0 | 3 (1 SCTP, 2 `[Disruptive]`) | 1 |
+| DualStack | 22 | 0 | 1 (SCTP) | 0 |
+
+The same as natively routed. The first run, before the fix below, gave Services 38 passed and 9 failed, and DualStack 19 passed and 3 failed: every one a pod reaching **another node's NodePort**, over IPv4 and IPv6 alike ("should be able to create a functioning NodePort service", the NodePort session-affinity specs, the terminating-endpoint fallbacks, and the Secondary IP Family pod-Service and hostNetwork checks). The pod's packet left its node's uplink as it was and was translated by the other node's uplink, but the backend's reply was routed into the tunnel, past the uplink that alone gives it the NodePort back, and the pod never saw an answer (the backend's untranslated SYN-ACK reached it and was reset). The released 0.8.1 does the same over IPv4 with `routing: tunnel`; the earlier runs were all natively routed, where the reply leaves by the uplink. Fixed on the branch: with the tunnel, each agent writes every other node's NodePorts into its own `services` and `services6`, reaching what that node's uplink would give a pod (every backend with `Cluster`, that node's own with `Local`), so the flow is translated at the pod's veth like a ClusterIP's (`remote_nodeports`, `agent/f_agent/services.py`; docs/kubernetes.md § Routing). The table above is with the fix.
+
+`--ipv6-only` (`routing: native`):
+
+| suite | passed | failed | skipped by the list | skipped at run time |
+|---|---|---|---|---|
+| NetworkPolicy | 46 | 0 | 5 (SCTP) | 0 |
+| Services | 47 | 0 | 3 (1 SCTP, 2 `[Disruptive]`) | 1 |
+
+The first run gave Services 44 passed and 3 failed ("change the type from ClusterIP to ExternalName", "from NodePort to ExternalName", "should create endpoints for unready pods"), none of them f's: each resolves a Service's name from a pod, and the query under the workstation's search domain, which kind copies into its nodes, was SERVFAIL because CoreDNS forwards it to docker's IPv4 resolver, out of an IPv6-only pod's reach (`dial udp 172.20.0.1:53: connect: network is unreachable`). The fully qualified name resolved, and through the ClusterIP. The harness now has CoreDNS answer those names itself (above); the table is with that.
 
 Run 2026-12-01, branch `fragments` (IP fragments translated through Services and masquerade, both families: docs/FWL_V04_SPEC.md § IP fragments), Kubernetes v1.37.0, no kube-proxy, `routing: native`, `--dual-stack`, the released `ghcr.io/einheitdev/f:0.8.0` and `docker.io/library/f-compiler:frag` (the released 0.8.0 compiler image with this branch's `fwl` package; the branch changes nothing else):
 

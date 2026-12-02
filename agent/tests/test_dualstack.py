@@ -330,12 +330,6 @@ def test_both_hooks_of_a_dual_stack_policy_track_ipv6():
   for zp in pods:
     assert interpreter._tracks_v6(zp), zp.hook.kind
 
-def test_the_tunnel_carries_no_ipv6():
-  p = plan(small(), routing="tunnel")
-  assert "ip6" not in p.text
-  assert not translate.dual_stack(small(), translate.Config(
-    routing="tunnel"))
-
 def test_a_record_before_the_api_reads_init_by_ipv6_too():
   c = small()
   p = translate.translate(
@@ -389,9 +383,12 @@ def test_ipv6_routes_follow_the_other_nodes():
                      "-fd00:10:244:9::/64"]
   assert ["ip", "-6", "route", "replace", "fd00:10:244:2::/64", "via",
           "fc00::3", "proto", str(node.ROUTE_PROTO)] in ran
-  # The tunnel routes no IPv6.
-  assert node.desired_routes(nodes, "n1", {"dev": "f_vxlan", "src": "x"},
-                             family=6) == {}
+  # With the tunnel, into the device from this node's IPv6 address
+  # (test_tunnel6.py).
+  assert node.desired_routes(nodes, "n1",
+                             {"dev": "f_vxlan", "src": "fc00::2"},
+                             family=6) == {
+    "fd00:10:244:2::/64": {"dev": "f_vxlan", "src": "fc00::2"}}
 
 def test_ipv6_forwarding_is_raised_once(tmp_path):
   f = tmp_path / "forwarding"
@@ -428,14 +425,14 @@ def test_the_agent_raises_forwarding_on_a_dual_stack_node(caplog):
   assert raised == [1, 1]
   assert sum("dual-stack" in r.message for r in caplog.records) == 1
 
-def test_the_agent_warns_that_the_tunnel_carries_no_ipv6(caplog):
+def test_a_tunnelled_dual_stack_node_forwards_ipv6_too(caplog):
   a, raised = _agent(translate.Config(node_name="n1", routing="tunnel"))
   c = small()
-  with caplog.at_level(logging.WARNING):
+  with caplog.at_level(logging.INFO):
     a.check_ipv6(c, c.nodes["n1"])
-  assert not raised
-  assert any("routing: tunnel carries IPv4 only" in r.message
-             for r in caplog.records)
+  assert raised == [1]
+  assert any("through the tunnel" in r.message for r in caplog.records)
+  assert not any(r.levelno >= logging.WARNING for r in caplog.records)
 
 def test_an_ipv4_only_node_touches_no_ipv6_sysctl():
   a, raised = _agent(translate.Config(node_name="n1"))

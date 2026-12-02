@@ -253,8 +253,24 @@ def uses_affinity(cluster):
              and any(p.protocol in ("TCP", "UDP") for p in svc.ports)
              for svc in cluster.services.values())
 
+def _peer_nodeports(cluster, node_name, svc, port, family):
+  """[(frontend, local node)]: every other node's NodePort of `port`,
+  each reaching what that node's own uplink would give a pod -- every
+  backend with `Cluster`, that node's backends with `Local`."""
+  out = []
+  for peer in sorted(cluster.nodes.values(), key=lambda n: n.name):
+    if peer.name == node_name:
+      continue
+    local = peer.name if svc.local_only else None
+    if family == 4:
+      out += [(f"{ip}:{port.node_port}", local) for ip in peer.internal_ips]
+    else:
+      out += [(f"[{ip}]:{port.node_port}", local)
+              for ip in peer.internal_ips6]
+  return out
+
 def plan_tables(cluster, numbers, node_name="", nodeports=False,
-                ipv6=False):
+                ipv6=False, remote_nodeports=False):
   """The Services tables: {table name: entries}, and warnings.
 
   `services` / `svc_backends` always; `services6` / `svc_backends6` too
@@ -263,6 +279,13 @@ def plan_tables(cluster, numbers, node_name="", nodeports=False,
   LoadBalancer address or external IP is classified by source
   (`uses_origins`); and `svc_affinity` when some Service has ClientIP
   affinity (`uses_affinity`).
+
+  `remote_nodeports` (`routing: tunnel`) adds every other node's
+  NodePorts as frontends here, so a pod's packet to one is translated
+  at its own veth, as a ClusterIP is, and its reply is translated back
+  there. Left to the other node's uplink, the reply of a backend on that
+  node would be routed into the tunnel, past the uplink that alone
+  could give it the NodePort back.
   """
   tables = {"services": set(), "svc_backends": set()}
   if ipv6:
@@ -320,6 +343,8 @@ def plan_tables(cluster, numbers, node_name="", nodeports=False,
           # `Cluster`: every backend, from anywhere.
           addrs += [(f"{ip}:{port.node_port}", None)
                     for ip in me.internal_ips]
+      if node_port and remote_nodeports:
+        addrs += _peer_nodeports(cluster, node_name, svc, port, 4)
       if nodeports and me is not None:
         for family in (4, 6):
           for ip, ranges in external_frontends(svc, family):
@@ -335,6 +360,8 @@ def plan_tables(cluster, numbers, node_name="", nodeports=False,
           # (above).
           addrs6 += [(f"[{ip}]:{port.node_port}", None)
                      for ip in me.internal_ips6]
+        if node_port and remote_nodeports:
+          addrs6 += _peer_nodeports(cluster, node_name, svc, port, 6)
         fams.append((6, "services6", "svc_backends6", addrs6))
       affinity = "+affinity" if svc.affinity else ""
 
@@ -398,6 +425,13 @@ def plan(cluster, numbers, node_name="", nodeports=False):
   tables, warnings = plan_tables(cluster, numbers, node_name, nodeports)
   return tables["services"], tables["svc_backends"], warnings
 
+def _spell(addr, family):
+  """An address as a frontend or backend spells it: an IPv6 one
+  canonical and in brackets."""
+  if family == 6:
+    return f"[{ipaddress.IPv6Address(str(addr).strip('[]'))}]"
+  return str(addr)
+
 def seed_api(fd, numbers, frontend, backend):
   """Give the `kubernetes` frontend a backend before the API is read.
 
@@ -412,22 +446,34 @@ def seed_api(fd, numbers, frontend, backend):
   from the API replaces it with the `kubernetes` EndpointSlice: from
   then on the agent follows the API server wherever it moves.
 
+  An IPv6 ClusterIP (an IPv6-only cluster, or a dual-stack one whose
+  first service family is IPv6) is written into `services6`, spelled as
+  the frontends of `plan_tables` are, and an IPv6 `api-host` into
+  `svc_backends6`; a backend of the other family than the ClusterIP
+  cannot be one of its backends and is refused.
+
   Returns what was done, for the log, or raises RuntimeError when fd
   refuses.
   """
-  key = f"{frontend[0]}:{int(frontend[1])}/tcp"
-  have = fd.table_list("services")
+  family = ipaddress.ip_address(str(frontend[0]).strip("[]")).version
+  if ipaddress.ip_address(str(backend[0]).strip("[]")).version != family:
+    raise RuntimeError(f"api-host {backend[0]} is not of the family of the "
+                       f"kubernetes ClusterIP {frontend[0]}")
+  key = f"{_spell(frontend[0], family)}:{int(frontend[1])}/tcp"
+  ftable, btable = (("services", "svc_backends") if family == 4
+                    else ("services6", "svc_backends6"))
+  have = fd.table_list(ftable)
   if "error" in have:
-    raise RuntimeError(f"cannot read fd's services table: {have['error']}")
+    raise RuntimeError(f"cannot read fd's {ftable} table: {have['error']}")
   for entry in have.get("entries", ()):
     if str(entry).split("=", 1)[0] == key:
       return f"{key} is already in fd's tables"
   n = numbers.get(key)
   numbers.save()
-  target = f"{backend[0]}:{int(backend[1])}"
+  target = f"{_spell(backend[0], family)}:{int(backend[1])}"
   reply = fd.table_batch([
-    {"op": "add", "table": "svc_backends", "entries": [f"{n}/{target}"]},
-    {"op": "add", "table": "services", "entries": [f"{key}={n}"]},
+    {"op": "add", "table": btable, "entries": [f"{n}/{target}"]},
+    {"op": "add", "table": ftable, "entries": [f"{key}={n}"]},
   ])
   if "error" in reply:
     raise RuntimeError(f"fd refused the API's frontend: {reply['error']}")
