@@ -103,6 +103,8 @@ On a VPC-native cluster each node's `podCIDR` is an alias IP range of its VM: th
 
 `routing: tunnel` (VXLAN between the nodes' addresses, [kubernetes.md § Routing between nodes](kubernetes.md#routing-between-nodes)) should work as well -- the firewall rule GKE makes for its nodes (`gke-<cluster>-<id>-vms`) admits UDP between them -- at 50 bytes of MTU (pods at 1410), for the identity it carries between nodes. It has not been run on GKE; native routing with `routes: "0"` is what was verified.
 
+`encryption: wireguard` ([kubernetes.md § Encryption between nodes](kubernetes.md#encryption-between-nodes)) routes every other node's podCIDR into the node's WireGuard device whatever `routes` says, so the VPC then carries only UDP 51871 between the nodes' addresses (which the same firewall rule admits), and pods get 1400 bytes (1460 less 60). Not run on GKE either.
+
 ## kube-proxy
 
 GKE Standard runs kube-proxy as a static pod (`/etc/kubernetes/manifests/kube-proxy.manifest` on each node), outside the Kubernetes API: there is no flag to leave it out short of Dataplane V2, and a node that is recreated -- an upgrade, a repair, the autoscaler -- gets it back. So with f on GKE kube-proxy stays, as kind's "with kube-proxy still installed" runs have it ([kubernetes.md § Verified](kubernetes.md#verified)).

@@ -143,6 +143,7 @@ Every name starts with `f_`. A counter ends in `_total` and starts at zero when 
 | `f_agent_service_table_size` | gauge | `table` | each Services table's size (`max`) in the policy the agent planned: it grows with the cluster ([kubernetes.md](kubernetes.md#services), "How many") |
 | `f_agent_service_table_wanted` | gauge | `table` | the entries each Services table would hold with every Service in it |
 | `f_agent_services_unprogrammed` | gauge | | Services left out of this node's tables because a table at `services-max` cannot hold them; each also has a Warning Event `NotTranslated` |
+| `f_agent_wireguard_peers` | gauge | | with `encryption: wireguard`, the other nodes this node's device has as peers; fewer than the other nodes means one has not published its key yet (the agent's log names it), and its pods are unreachable from this node's ([kubernetes.md](kubernetes.md#encryption-between-nodes)) |
 | `f_agent_last_sync_seconds` | gauge | | how long the last pass took, translation and table writes |
 | `f_agent_scrape_errors_total` | counter | `what` | scrapes that could not read part of `fd`'s state (`status`, `endpoints`, `tables`, `counters`) |
 
