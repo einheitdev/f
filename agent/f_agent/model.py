@@ -64,8 +64,9 @@ class Pod:
   phase: str = ""
   # (name, protocol, number) of every named container port.
   ports: tuple = ()
-  # The pod's IPv6 address, on a dual-stack cluster; "" otherwise. A
-  # pod is keyed by its IPv4 address (`ip`); this is its second.
+  # The pod's IPv6 address, on a dual-stack or IPv6-only cluster; ""
+  # otherwise. A pod is keyed by its IPv4 address (`ip`) where it has
+  # one, and by this one on an IPv6-only cluster (`address`).
   ip6: str = ""
 
   @property
@@ -73,13 +74,20 @@ class Pod:
     """namespace/name."""
     return f"{self.namespace}/{self.name}"
 
+  @property
+  def address(self):
+    """The address the pod is keyed by: its IPv4 one, else its IPv6."""
+    return self.ip or self.ip6
+
   def has_network(self):
-    """Whether this pod has an address of its own in the pod network."""
-    if self.host_network or not self.ip or self.phase in ("Succeeded",
-                                                          "Failed"):
+    """Whether this pod has an address of its own in the pod network:
+    an IPv4 one, or on an IPv6-only cluster an IPv6 one."""
+    if self.host_network or self.phase in ("Succeeded", "Failed"):
       return False
     try:
-      return ipaddress.ip_address(self.ip).version == 4
+      if self.ip:
+        return ipaddress.ip_address(self.ip).version == 4
+      return bool(self.ip6) and ipaddress.ip_address(self.ip6).version == 6
     except ValueError:
       return False
 
@@ -139,7 +147,7 @@ class Node:
 
   `internal_ips` and `pod_cidr` are IPv4; on a dual-stack cluster the
   node also has `internal_ips6` and `pod_cidr6` (Node.spec.podCIDRs
-  holds one range per family).
+  holds one range per family), and on an IPv6-only one only those.
   """
   name: str
   internal_ips: tuple = ()

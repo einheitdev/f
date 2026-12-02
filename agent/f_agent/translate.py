@@ -73,9 +73,9 @@ ipBlock matches a pod's address too (the upstream e2e suite selects
 pods by `/32` ipBlocks), and one address cannot carry both identities in
 one table.
 
-**IPv6** (a dual-stack cluster: some node has an IPv6 podCIDR, and the
-routing is native). Every pod has an IPv6 address beside its IPv4 one,
-under the same identity. The address caches have an IPv6 twin each,
+**IPv6** (a dual-stack cluster: some node has an IPv6 podCIDR). Every
+pod has an IPv6 address beside its IPv4 one, under the same identity.
+The address caches have an IPv6 twin each,
 `ipcache6` and `cidrcache6`, and every check that reads an address is
 written once per family: a rule allows a connection of either family
 whose addresses its peers name, an ipBlock only its own family's. The
@@ -91,7 +91,18 @@ following `masquerade` unless set) gives a pod's IPv6 packet to outside
 the cluster the node's IPv6 address on the uplink, which leaves alone
 everything in `cluster6` (every node's IPv6 podCIDR and address, and the
 IPv6 `cluster-cidrs`); an IPv6 NodePort's backend on another node is
-reached from the node's IPv6 address, as an IPv4 one's is.
+reached from the node's IPv6 address, as an IPv4 one's is. With a
+tunnel, pods' IPv6 crosses it too, inside the same IPv4 underlay: the
+tunnel zone also names `tunnel6 = nodes6`, the IPv6 node map (each
+node's IPv6 podCIDR and addresses -> its IPv4 address), and the
+receiver reads an IPv6 sender as the identity it carried
+(`ident(pkt.src_ip6, ipcache6, tunnel)`).
+
+**IPv6-only** (no node has an IPv4 podCIDR). The policy is the
+two-family one, unchanged, and its IPv4 tables stay empty: no pod has an
+IPv4 address, so every IPv4 check reads world and nothing IPv4 is sent.
+A pod is keyed by its IPv6 address. The tunnel's underlay is IPv4, so
+an IPv6-only cluster is natively routed.
 """
 
 import dataclasses
@@ -161,14 +172,19 @@ class Config:
   # needs no kube-proxy for its own traffic either.
   sockets: bool = True
   # IPv6 for pods where the cluster has an IPv6 pod network (some node
-  # has an IPv6 podCIDR). The tunnel carries no IPv6, so `routing:
-  # tunnel` never has it, whatever this says.
+  # has an IPv6 podCIDR), natively routed or through the tunnel. An
+  # IPv6-only cluster has IPv6 whatever this says: it has nothing else.
   ipv6: bool = True
   # Drop events (docs/observability.md): the pods' zone records each
   # packet its policy drops, at most this many a second across the
   # node, for `f-agent drops` and f_policy_drops_total. 0, the default,
   # records nothing and leaves the policy text as it was.
   drop_events: int = 0
+  # The API's ClusterIP is IPv6 (KUBERNETES_SERVICE_HOST). Before any
+  # node is known -- the init container's bootstrap, the first pass --
+  # the policy is then the two-family one, so that `services6` exists
+  # for the kubernetes frontend the agent reaches the API through.
+  ipv6_api: bool = False
 
   @property
   def tunnel(self):
@@ -180,13 +196,25 @@ class Config:
     """Whether pods' IPv6 is masqueraded (on a dual-stack cluster)."""
     return self.masquerade if self.masquerade6 is None else self.masquerade6
 
+def ipv6_only(cluster):
+  """Whether the cluster is IPv6-only: some node has an IPv6 podCIDR and
+  none has an IPv4 one (kind's `ipFamily: ipv6`)."""
+  nodes = cluster.nodes.values()
+  return (any(n.pod_cidr6 for n in nodes)
+          and not any(n.pod_cidr for n in nodes))
+
 def dual_stack(cluster, config):
-  """Whether pods get IPv6 too: some node has an IPv6 podCIDR, IPv6 is
-  not turned off, and the routing is native (the tunnel carries IPv4
-  only)."""
-  if config is None or not config.ipv6 or config.tunnel:
+  """Whether pods get IPv6: some node has an IPv6 podCIDR and IPv6 is
+  not turned off -- or the cluster is IPv6-only, where it cannot be.
+  The policy is then the two-family one: on an IPv6-only cluster its
+  IPv4 tables stay empty (no pod has an IPv4 address to put in them)."""
+  if config is None:
     return False
-  return any(n.pod_cidr6 for n in cluster.nodes.values())
+  if not cluster.nodes:
+    return config.ipv6_api
+  if ipv6_only(cluster):
+    return True
+  return config.ipv6 and any(n.pod_cidr6 for n in cluster.nodes.values())
 
 def has_uplink(config, dual=None):
   """Whether the node's uplink is an endpoints zone of the policy. IPv6
@@ -350,7 +378,7 @@ def _peer(peer, namespace, warnings, where, ipv6=False):
     if net.version == 6 and not ipv6:
       warnings.append(f"{where}: ipBlock {cidr} is IPv6, and the cluster's "
                       "pods have no IPv6 (no node has an IPv6 podCIDR, or "
-                      "routing is tunnel); it matches nothing")
+                      "ipv6 is \"0\"); it matches nothing")
       return None
     excepts = []
     for e in block.get("except") or []:
@@ -489,10 +517,12 @@ _SITES = {
 }
 
 def _v6(read):
-  """The IPv6 spelling of one address read of `_SITES`."""
+  """The IPv6 spelling of one address read of `_SITES`; a carried read
+  (`ident(pkt.src_ip, ipcache, tunnel)`) becomes the tunnel's IPv6 one."""
   return (read.replace("pkt.src_ip,", "pkt.src_ip6,")
           .replace("pkt.dst_ip,", "pkt.dst_ip6,")
           .replace(", ipcache)", ", ipcache6)")
+          .replace(", ipcache, tunnel)", ", ipcache6, tunnel)")
           .replace(", cidrcache)", ", cidrcache6)"))
 
 def _term_cond(term, site, family=4):
@@ -609,6 +639,11 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
   if config.tunnel:
     out.append(_table("nodes", "cidr4", NODES_MAX, config.table_dir,
                       valued="ipv4"))
+    if dual:
+      # The IPv6 node map: IPv6 inside, the nodes' IPv4 addresses
+      # outside, as for IPv4.
+      out.append(_table("nodes6", "cidr6", NODES_MAX, config.table_dir,
+                        valued="ipv4"))
   out.append(_table("iso_in", "ident", SELECTOR_MAX, config.table_dir))
   out.append(_table("iso_eg", "ident", SELECTOR_MAX, config.table_dir))
   for name in sorted(selectors):
@@ -639,7 +674,8 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
       "# for the node holding the destination, carrying the sender's",
       "# identity; what arrives is checked against the node it came from,",
       "# stamped with the identity it carried, and delivered.",
-      f"endpoints {TUNNEL_ZONE} {{ tunnel = nodes }}",
+      f"endpoints {TUNNEL_ZONE} {{ tunnel = nodes"
+      + (" tunnel6 = nodes6" if dual else "") + " }",
       "",
     ]
   if has_uplink(config, dual):
@@ -718,25 +754,32 @@ def render(config, ingress_terms, egress_terms, selectors, use_cidrcache,
 # The whole translation
 # ---------------------------------------------------------------------------
 
-def _pick_pods(cluster, extra):
+def _pick_pods(cluster, extra, extra6=None):
   """Pods with an address, one per address.
 
   `extra` are local pods f-cni has attached that the API has not given
-  an address yet (pod key -> address), from the CNI records. A pod is
-  keyed by its IPv4 address; its IPv6 one rides along (`ip6`).
+  an address yet (pod key -> address), from the CNI records; `extra6`
+  the same for IPv6-only pods, whose records hold only an IPv6 address.
+  A pod is keyed by its IPv4 address; its IPv6 one rides along (`ip6`).
+  On an IPv6-only cluster a pod has no IPv4 address and is keyed by its
+  IPv6 one.
   """
+  extra6 = extra6 or {}
   by_ip = {}
   for pod in sorted(cluster.pods.values(), key=lambda p: p.key):
-    ip = pod.ip
-    if not pod.has_network() and pod.key in extra and not pod.host_network:
-      ip = extra[pod.key]
+    found = pod
+    if not pod.has_network() and not pod.host_network and (
+        pod.key in extra or pod.key in extra6):
+      found = dataclasses.replace(pod, ip=extra.get(pod.key, ""),
+                                  ip6=pod.ip6 or extra6.get(pod.key, ""))
     elif not pod.has_network():
       continue
-    have = by_ip.get(ip)
+    addr = found.address
+    have = by_ip.get(addr)
     # Two pods on one address: a terminated one not yet deleted and its
     # successor. The running one owns the address.
     if have is None or (have.phase != "Running" and pod.phase == "Running"):
-      by_ip[ip] = dataclasses.replace(pod, ip=ip)
+      by_ip[addr] = found
   return by_ip
 
 def cluster_ranges(cluster, extra=()):
@@ -789,6 +832,24 @@ def node_map(cluster):
     out.add(f"{addr}/32={addr}")
   return out
 
+def node_map6(cluster):
+  """The `nodes6` table, on a dual-stack cluster with a tunnel: every
+  node's IPv6 podCIDR and IPv6 addresses, each mapped to the node's IPv4
+  address -- the tunnel's outer destination, as in `nodes`. The underlay
+  is IPv4: a node with no IPv4 address is not in it."""
+  out = set()
+  for node in cluster.nodes.values():
+    if not node.internal_ips:
+      continue
+    addr = str(ipaddress.IPv4Address(node.internal_ips[0]))
+    if node.pod_cidr6:
+      net = ipaddress.ip_network(node.pod_cidr6, strict=False)
+      if net.version == 6:
+        out.add(f"{net}={addr}")
+    for a6 in node.internal_ips6:
+      out.add(f"{ipaddress.IPv6Address(a6)}/128={addr}")
+  return out
+
 def _pod_ips6(by_ip, extra6):
   """{IPv6 address: pod key}: the IPv6 address of every pod with an IPv4
   one, and f-cni's records for those the API has not addressed yet
@@ -811,7 +872,8 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
   """
   warnings = []
   dual = dual_stack(cluster, config)
-  by_ip = _pick_pods(cluster, extra_pod_ips or {})
+  by_ip = _pick_pods(cluster, extra_pod_ips or {},
+                     extra_pod_ips6 if dual else None)
   # A cluster-wide allocator numbers every new label set in one write.
   prepare = getattr(allocator, "prepare", None)
   if prepare is not None:
@@ -861,9 +923,10 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
   tables = {}
   roles = {}
   ipcache = set()
-  for ip, pod in by_ip.items():
-    ipcache.add(f"{ip}/32={pod_idents[pod.key]}")
-  pod_ips = set(by_ip)
+  for pod in by_ip.values():
+    if pod.ip:
+      ipcache.add(f"{pod.ip}/32={pod_idents[pod.key]}")
+  pod_ips = {p.ip for p in by_ip.values() if p.ip}
   for node in cluster.nodes.values():
     ident = ids.HOST if node.name == config.node_name else ids.REMOTE_NODE
     for addr in node.internal_ips:
@@ -908,6 +971,9 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
   if config.tunnel:
     tables["nodes"] = node_map(cluster)
     roles["nodes"] = "nodes"
+    if dual:
+      tables["nodes6"] = node_map6(cluster)
+      roles["nodes6"] = "nodes"
   svc_tables, svc_warnings = svcs.plan_tables(
     cluster, numbers if numbers is not None else svcs.Numbers(),
     config.node_name, config.nodeports, ipv6=dual)

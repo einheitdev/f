@@ -398,6 +398,13 @@ def plan(cluster, numbers, node_name="", nodeports=False):
   tables, warnings = plan_tables(cluster, numbers, node_name, nodeports)
   return tables["services"], tables["svc_backends"], warnings
 
+def _spell(addr, family):
+  """An address as a frontend or backend spells it: an IPv6 one
+  canonical and in brackets."""
+  if family == 6:
+    return f"[{ipaddress.IPv6Address(str(addr).strip('[]'))}]"
+  return str(addr)
+
 def seed_api(fd, numbers, frontend, backend):
   """Give the `kubernetes` frontend a backend before the API is read.
 
@@ -412,22 +419,34 @@ def seed_api(fd, numbers, frontend, backend):
   from the API replaces it with the `kubernetes` EndpointSlice: from
   then on the agent follows the API server wherever it moves.
 
+  An IPv6 ClusterIP (an IPv6-only cluster, or a dual-stack one whose
+  first service family is IPv6) is written into `services6`, spelled as
+  the frontends of `plan_tables` are, and an IPv6 `api-host` into
+  `svc_backends6`; a backend of the other family than the ClusterIP
+  cannot be one of its backends and is refused.
+
   Returns what was done, for the log, or raises RuntimeError when fd
   refuses.
   """
-  key = f"{frontend[0]}:{int(frontend[1])}/tcp"
-  have = fd.table_list("services")
+  family = ipaddress.ip_address(str(frontend[0]).strip("[]")).version
+  if ipaddress.ip_address(str(backend[0]).strip("[]")).version != family:
+    raise RuntimeError(f"api-host {backend[0]} is not of the family of the "
+                       f"kubernetes ClusterIP {frontend[0]}")
+  key = f"{_spell(frontend[0], family)}:{int(frontend[1])}/tcp"
+  ftable, btable = (("services", "svc_backends") if family == 4
+                    else ("services6", "svc_backends6"))
+  have = fd.table_list(ftable)
   if "error" in have:
-    raise RuntimeError(f"cannot read fd's services table: {have['error']}")
+    raise RuntimeError(f"cannot read fd's {ftable} table: {have['error']}")
   for entry in have.get("entries", ()):
     if str(entry).split("=", 1)[0] == key:
       return f"{key} is already in fd's tables"
   n = numbers.get(key)
   numbers.save()
-  target = f"{backend[0]}:{int(backend[1])}"
+  target = f"{_spell(backend[0], family)}:{int(backend[1])}"
   reply = fd.table_batch([
-    {"op": "add", "table": "svc_backends", "entries": [f"{n}/{target}"]},
-    {"op": "add", "table": "services", "entries": [f"{key}={n}"]},
+    {"op": "add", "table": btable, "entries": [f"{n}/{target}"]},
+    {"op": "add", "table": ftable, "entries": [f"{key}={n}"]},
   ])
   if "error" in reply:
     raise RuntimeError(f"fd refused the API's frontend: {reply['error']}")

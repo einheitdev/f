@@ -446,10 +446,10 @@ class Reconciler:
       row = rows.get(self.uplink)
       want = {"ifname": self.uplink, "ident": ids.HOST,
               "zone": translate.UPLINK_ZONE}
-      if self.uplink_addr and self.uplink_mac:
-        want.update(addrs=[self.uplink_addr] + (
-          [self.uplink_addr6] if self.uplink_addr6 else []),
-                    mac=self.uplink_mac)
+      # IPv4 first, as fd records them; an IPv6-only node has no IPv4.
+      addrs = [a for a in (self.uplink_addr, self.uplink_addr6) if a]
+      if addrs and self.uplink_mac:
+        want.update(addrs=addrs, mac=self.uplink_mac)
       if (row is None or not row.get("present", True)
           or row.get("zone") != translate.UPLINK_ZONE
           or list(row.get("addrs") or []) != list(want.get("addrs", []))):
@@ -471,9 +471,9 @@ class Reconciler:
       want = plan.pod_idents.get(key, ids.INIT)
       row = rows.get(host)
       if row is None or not row.get("present", True):
-        # Both of a dual-stack pod's addresses, as f-cni attached it.
-        addrs = [rec["address"]] + ([rec["address6"]]
-                                    if rec.get("address6") else [])
+        # Both of a dual-stack pod's addresses, as f-cni attached it;
+        # an IPv6-only pod's one.
+        addrs = [a for a in (rec.get("address"), rec.get("address6")) if a]
         attaches.append({"ifname": host, "ident": want,
                          "zone": self.config.zone,
                          "addrs": addrs, "mac": rec["mac"]})
@@ -534,7 +534,9 @@ def read_records(record_dir):
         rec = json.load(fh)
     except (OSError, ValueError):
       continue
-    if rec.get("hostInterface") and rec.get("address"):
+    # An IPv6-only pod's record has `address6` and no `address`.
+    if rec.get("hostInterface") and (rec.get("address")
+                                     or rec.get("address6")):
       out[rec["hostInterface"]] = rec
   return out
 
