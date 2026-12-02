@@ -618,6 +618,7 @@ class Agent:
                "IPv%d endpoint)", self.wg.name, mtu, ifname, under,
                wireguard.overhead(endpoint),
                6 if ":" in endpoint else 4)
+      self.check_rp_filter()
     elif not self.wg.exists(self.wg.name):
       # Deleted under the agent: made again, peers and all.
       try:
@@ -632,6 +633,21 @@ class Agent:
          wireguard.ENDPOINT_ANNOTATION: me.wg_endpoint},
         wireguard.annotations(self.wg.public, wireguard.format_endpoint(
           endpoint, self.wg.port)))
+
+  def check_rp_filter(self, read=wireguard.effective_rp_filter):
+    """Say, once, when the device filters sources by route: a NodePort
+    flow another node sends on through it is then dropped here."""
+    try:
+      value = read(device=self.wg.name)
+    except OSError:
+      return
+    if value:
+      LOG.error("wireguard: %s has rp_filter %d: a NodePort or "
+                "LoadBalancer flow another node sends on to a pod here is "
+                "dropped. The DaemonSet's init container turns it off "
+                "(f-agent --prepare-wireguard); a device made since has "
+                "the node's default again: restart this pod",
+                self.wg.name, value)
 
   def sync_wireguard(self, cluster, me):
     """The device's peers: every other node that publishes a key; and
@@ -768,6 +784,11 @@ def build_parser():
   p.add_argument("--wireguard-key", default=wireguard.DEFAULT_KEY_FILE,
                  help="this node's WireGuard private key, made there if "
                       "missing (delete it and restart to rotate)")
+  p.add_argument("--prepare-wireguard", action="store_true",
+                 help="with --encryption wireguard: make the WireGuard "
+                      "device and turn reverse-path filtering off on it "
+                      "alone, then exit (the DaemonSet's privileged init "
+                      "container; nothing without encryption)")
   p.add_argument("--identities", choices=("cluster", "node"),
                  default=env("F_IDENTITIES", "") or "cluster",
                  help="number pod identities in the cluster's ConfigMap "
@@ -1016,6 +1037,25 @@ def start_metrics(args, fd, stats, make=metrics.Exporter, drops=None):
     return None
   return exporter
 
+def prepare_wireguard(config, prepare=wireguard.prepare):
+  """`--prepare-wireguard`: the device, and reverse-path filtering off
+  on it alone (wireguard.rp_filter_writes). 0, or 1 when it could not."""
+  if not config.wireguard:
+    LOG.info("wireguard: encryption is off; nothing to prepare")
+    return 0
+  try:
+    writes = prepare()
+  except Exception as exc:  # noqa: BLE001 - OSError, CalledProcessError
+    LOG.error("wireguard: cannot prepare %s: %s", wireguard.DEVICE,
+              node.describe_error(exc))
+    return 1
+  for name, value in writes:
+    LOG.info("wireguard: net.ipv4.conf.%s.rp_filter = %d", name, value)
+  if not writes:
+    LOG.info("wireguard: %s filters no source by route already",
+             wireguard.DEVICE)
+  return 0
+
 def main(argv=None):
   """Entry point. `f-agent drops ...` is drops.cli."""
   argv = sys.argv[1:] if argv is None else argv
@@ -1083,6 +1123,8 @@ def main(argv=None):
   if config.drop_events:
     LOG.info("drop events: on, at most %d a second (f-agent drops)",
              config.drop_events)
+  if args.prepare_wireguard:
+    return prepare_wireguard(config)
   if args.pre_stop:
     namespace = args.namespace or _sa_namespace()
     client = kube.Client.in_cluster(*addrs[0], fallbacks=addrs[1:])

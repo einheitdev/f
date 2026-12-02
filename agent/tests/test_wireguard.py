@@ -791,3 +791,69 @@ def test_a_table_that_does_not_exist_yet_is_empty():
                                         "permitted")
   with pytest.raises(subprocess.CalledProcessError):
     wireguard.sync_table(_cluster(2).nodes, "n1", 4, run=broken)
+
+# --- Reverse-path filtering ---------------------------------------------------
+
+def test_rp_filter_goes_off_on_the_device_alone():
+  # kind's nodes: all 1, eth0 2, lo 0, default 1, the device 1.
+  values = {"all": 1, "default": 1, "eth0": 2, "lo": 0, "f_wg": 1,
+            "veth1": 0}
+  writes = wireguard.rp_filter_writes(values)
+  # Every other interface keeps what it had in effect, raised first;
+  # `all` goes last.
+  assert writes == [("lo", 1), ("veth1", 1), ("f_wg", 0), ("all", 0)]
+  after = dict(values, **dict(writes))
+  for name in values:
+    want = 0 if name == "f_wg" else max(values["all"], values[name])
+    if name not in ("all", "default"):
+      assert max(after["all"], after[name]) == want, name
+  # A node that filters nothing: only the device, if at all.
+  assert wireguard.rp_filter_writes({"all": 0, "f_wg": 1}) == [("f_wg", 0)]
+  assert wireguard.rp_filter_writes({"all": 0, "f_wg": 0}) == []
+  # Loose everywhere: kept loose.
+  assert wireguard.rp_filter_writes({"all": 2, "default": 0, "eth0": 0,
+                                     "f_wg": 0}) == [
+    ("default", 2), ("eth0", 2), ("all", 0)]
+
+def test_prepare_makes_the_device_and_writes_the_files(tmp_path):
+  for name, v in (("all", 1), ("default", 1), ("eth0", 2), ("lo", 0)):
+    (tmp_path / name).mkdir()
+    (tmp_path / name / "rp_filter").write_text(f"{v}\n")
+  ran = []
+
+  def run(argv, stdin=None):
+    ran.append(argv)
+    # The device appears with the node's default.
+    (tmp_path / "f_wg").mkdir()
+    (tmp_path / "f_wg" / "rp_filter").write_text("1\n")
+    return ""
+  writes = wireguard.prepare(str(tmp_path), run=run, exists=lambda n: False)
+  assert ran == [["ip", "link", "add", "f_wg", "type", "wireguard"]]
+  assert writes == [("lo", 1), ("f_wg", 0), ("all", 0)]
+  assert wireguard.read_rp_filter(str(tmp_path)) == {
+    "all": 0, "default": 1, "eth0": 2, "lo": 1, "f_wg": 0}
+  assert wireguard.effective_rp_filter(str(tmp_path)) == 0
+  assert wireguard.effective_rp_filter(str(tmp_path), "nope") is None
+  # Again: nothing to do.
+  assert wireguard.prepare(str(tmp_path), run=run,
+                           exists=lambda n: True) == []
+
+def test_prepare_wireguard_does_nothing_without_encryption():
+  called = []
+  assert agent.prepare_wireguard(translate.Config(),
+                                 lambda: called.append(1)) == 0
+  assert called == []
+  assert agent.prepare_wireguard(_wg(), lambda: [("f_wg", 0)]) == 0
+
+  def fails():
+    raise subprocess.CalledProcessError(2, ["ip"], stderr="no module")
+  assert agent.prepare_wireguard(_wg(), fails) == 1
+
+def test_a_filtering_device_is_said(tmp_path, monkeypatch, caplog):
+  a, _dev, _pub = _agent(tmp_path, monkeypatch)
+  a.check_rp_filter(lambda device: 1)
+  assert "rp_filter 1" in caplog.text
+  caplog.clear()
+  a.check_rp_filter(lambda device: 0)
+  a.check_rp_filter(lambda device: None)
+  assert caplog.text == ""

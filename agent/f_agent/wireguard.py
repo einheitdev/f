@@ -437,6 +437,76 @@ def sync_table(nodes, self_name, family, dev=DEVICE, run=default_run):
   return changes
 
 # ---------------------------------------------------------------------------
+# Reverse-path filtering
+# ---------------------------------------------------------------------------
+
+# Where the kernel keeps each interface's IPv4 settings.
+SYSCTL_CONF = "/proc/sys/net/ipv4/conf"
+
+def rp_filter_writes(values, device=DEVICE):
+  """The writes, in order, that turn reverse-path filtering off on
+  `device` alone: [(interface, value)], from `values` = {interface:
+  rp_filter} of every interface, `all` and `default` included.
+
+  The kernel filters by max(all, the interface's own), so `device` can
+  have none only with `all` at 0. Every other interface's own value (and
+  `default`, which new ones take) is first raised to what `all` was, so
+  that its effective filtering does not change; `all` goes to 0 last.
+  WireGuard's own check -- a decrypted packet's source must be in its
+  peer's allowed IPs -- is a stricter source check than the filter on
+  its device, which has no IPv4 address of its own: for such a device
+  the kernel treats loose (2) as strict, and a NodePort flow another
+  node sends on through the device, whose reply goes back by the
+  uplink, is dropped."""
+  floor = values.get("all", 0)
+  out = []
+  if floor:
+    for name, value in sorted(values.items()):
+      if name not in ("all", device) and value < floor:
+        out.append((name, floor))
+  if values.get(device, 0) != 0:
+    out.append((device, 0))
+  if floor:
+    out.append(("all", 0))
+  return out
+
+def read_rp_filter(conf_dir=SYSCTL_CONF):
+  """{interface: rp_filter} of every interface under `conf_dir`."""
+  out = {}
+  for name in sorted(os.listdir(conf_dir)):
+    try:
+      with open(os.path.join(conf_dir, name, "rp_filter"),
+                encoding="ascii") as fh:
+        out[name] = int(fh.read().strip())
+    except (OSError, ValueError):
+      continue
+  return out
+
+def effective_rp_filter(conf_dir=SYSCTL_CONF, device=DEVICE):
+  """The reverse-path filtering the kernel applies on `device`, or None
+  when it cannot be read (no device)."""
+  values = read_rp_filter(conf_dir)
+  if device not in values:
+    return None
+  return max(values.get("all", 0), values[device])
+
+def prepare(conf_dir=SYSCTL_CONF, device=DEVICE, run=default_run,
+            exists=None):
+  """What the privileged init container does before the agent runs: the
+  device made if missing (and with it the module loaded, where the node
+  allows), and reverse-path filtering off on it alone
+  (`rp_filter_writes`). The writes made."""
+  exists = exists or link_exists
+  if not exists(device):
+    run(["ip", "link", "add", device, "type", "wireguard"])
+  writes = rp_filter_writes(read_rp_filter(conf_dir), device)
+  for name, value in writes:
+    with open(os.path.join(conf_dir, name, "rp_filter"), "w",
+              encoding="ascii") as fh:
+      fh.write(f"{value}\n")
+  return writes
+
+# ---------------------------------------------------------------------------
 # The device
 # ---------------------------------------------------------------------------
 
