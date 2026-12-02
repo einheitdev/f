@@ -141,6 +141,17 @@ def render_condition(node: ast.Condition) -> str:
       lhs = (f"ident({lhs}, {node.lookup.name}, tunnel)" if node.carried
              else f"ident({lhs}, {node.lookup.name})")
     return f"{lhs} {node.op} {render_operand(node.operand)}"
+  if isinstance(node, ast.PairIn):
+    reads = []
+    for read in node.reads:
+      if isinstance(read.lookup, ast.TableRef):
+        reads.append(
+          f"ident({read.field.name}, {read.lookup.name}, tunnel)"
+          if read.carried
+          else f"ident({read.field.name}, {read.lookup.name})")
+      else:
+        reads.append(read.field.name)
+    return f"({reads[0]}, {reads[1]}) in {node.table.name}"
   if isinstance(node, ast.BoolField):
     return node.field.name
   if isinstance(node, ast.NotOp):

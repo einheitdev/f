@@ -839,6 +839,17 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     ),
   ),
   _MapKind(
+    r"fwl_pair_key", MapScope.PRIVATE,
+    "the key a policy table's pair lookup is built in (FWL_V04_SPEC.md "
+    "§ Policy over identities at scale): per-CPU, per packet, never "
+    "pinned",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "never pinned, so nothing of it reaches bpffs to be adopted; "
+      "its contents do not outlive one lookup"
+    ),
+  ),
+  _MapKind(
     r"fwl_stages", MapScope.PRIVATE,
     "this object's own stage prog_array; never pinned, for the same "
     "reason as fwl_scratch",
@@ -7308,6 +7319,10 @@ def _walk(node) -> list:
   elif isinstance(node, (ast.AndOp, ast.OrOp)):
     for child in node.operands:
       out.extend(_walk(child))
+  elif isinstance(node, ast.PairIn):
+    # Its reads are identity reads like any `ident(...)` comparison's
+    # left side: what the prelude parses and the tables it reads.
+    out.extend(node.reads)
   return out
 
 
@@ -7369,6 +7384,8 @@ def _referenced_fields(program: ast.Program) -> set[str]:
           fields.add(n.field.name)
         if isinstance(n.operand, ast.FieldRef):
           fields.add(n.operand.name)
+      elif isinstance(n, ast.PairIn):
+        fields.update(_PAIR_FIELDS)
       elif isinstance(n, ast.BoolField):
         fields.add(n.field.name)
     if rule.modifier is not None:
@@ -7501,11 +7518,18 @@ def _collect_tier2_field_refs(stmts, fields: set[str]) -> bool:
 
 
 def _walk_with_compares(node):
-  """Walk a condition/scalar_expr yielding every Comparison and BoolField."""
+  """Walk a condition/scalar_expr yielding every Comparison and BoolField.
+
+  A pair is yielded itself and then its two reads.
+  """
   if node is None:
     return
   if isinstance(node, ast.Comparison):
     yield node
+    return
+  if isinstance(node, ast.PairIn):
+    yield node
+    yield from node.reads
     return
   if isinstance(node, ast.BoolField):
     yield node
@@ -7528,10 +7552,17 @@ def _add_field_refs_from_node(node, fields: set[str]) -> None:
       fields.add(node.field.name)
     if isinstance(node.operand, ast.FieldRef):
       fields.add(node.operand.name)
+  elif isinstance(node, ast.PairIn):
+    fields.update(_PAIR_FIELDS)
   elif isinstance(node, ast.BoolField):
     fields.add(node.field.name)
   elif isinstance(node, ast.FieldRef):
     fields.add(node.name)
+
+
+# What a pair reads from the packet besides its two identities: the
+# protocol and the destination port its table's entries are keyed by.
+_PAIR_FIELDS = frozenset({ast.FIELD_PROTO, ast.FIELD_DST_PORT})
 
 
 # (field constant, C variable name, struct tcphdr bitfield name) for
@@ -8398,6 +8429,8 @@ def _emit_condition(
   """
   if isinstance(node, ast.Comparison):
     return _emit_comparison(node)
+  if isinstance(node, ast.PairIn):
+    return _emit_pair_in(node)
   if isinstance(node, ast.CountCompare):
     return _emit_count_compare(node, counter_slots or {})
   if isinstance(node, ast.ConntrackStateCompare):
@@ -8542,6 +8575,22 @@ def _emit_ident_compare(cmp: ast.Comparison) -> str:
   statement expression, so `in [a, b, c]` costs one map lookup rather
   than three.
   """
+  gate, read = _ident_read(cmp)
+  operand = cmp.operand
+  if cmp.op in ("==", "!="):
+    test = f"_fwl_id {cmp.op} {operand.value}u"  # type: ignore[union-attr]
+  elif isinstance(operand, ast.TableRef):
+    test = f"fwl_tbl_{operand.table_id}_id(_fwl_id)"
+  else:
+    test = " || ".join(
+      f"_fwl_id == {item.value}u" for item in operand.items  # type: ignore
+    )
+  return f"({gate} && ({{ __u32 _fwl_id = {read}; ({test}); }}))"
+
+
+def _ident_read(cmp: ast.Comparison) -> tuple[str, str]:
+  """(gate, read): the C of one identity read, `ident(...)` or
+  `pkt.endpoint` -- the parse flag it needs, and the u32 expression."""
   table = cmp.lookup
   if isinstance(table, ast.EndpointRef):
     # IV-A4: `pkt.endpoint`. No parse flag gates it -- every packet on
@@ -8566,16 +8615,37 @@ def _emit_ident_compare(cmp: ast.Comparison) -> str:
       # The same for an IPv6 sender (`tunnel6`).
       read = (f"({{ __u32 _fwl_c; fwl_tun_carried(ctx, &_fwl_c) ? _fwl_c "
               f": {read}; }})")
-  operand = cmp.operand
-  if cmp.op in ("==", "!="):
-    test = f"_fwl_id {cmp.op} {operand.value}u"  # type: ignore[union-attr]
-  elif isinstance(operand, ast.TableRef):
-    test = f"fwl_tbl_{operand.table_id}_id(_fwl_id)"
-  else:
-    test = " || ".join(
-      f"_fwl_id == {item.value}u" for item in operand.items  # type: ignore
-    )
-  return f"({gate} && ({{ __u32 _fwl_id = {read}; ({test}); }}))"
+  return gate, read
+
+
+# A pair's lookup key past the identities (FWL_V04_SPEC.md § Policy
+# over identities at scale): the trie is asked with the longest prefix
+# the packet can answer -- local and peer only for a frame that is not
+# IP, then the protocol, then the destination port where the program
+# read one -- so an entry for a port block never covers a packet whose
+# port it does not know.
+_PAIR_PLEN = (
+  f"(l4_ok ? {ast.POLICY_PLEN_PORT}u : (v4_ok || v6_ok) ? "
+  f"{ast.POLICY_PLEN_PROTO}u : {ast.POLICY_PLEN_ANY_PROTO}u)")
+_PAIR_PORT = "(l4_ok ? dst_port : 0)"
+_PAIR_PROTO = "proto"
+
+
+def _emit_pair_in(node: ast.PairIn) -> str:
+  """`(<local>, <peer>) in <policy table>`: one or two trie lookups.
+
+  False when the local read's address is not in the packet. The peer
+  read's absence is not: the entry for `*` is still asked.
+  """
+  gate_l, read_l = _ident_read(node.local)
+  gate_p, read_p = _ident_read(node.peer)
+  tid = node.table.table_id
+  return (
+    f"({gate_l} && ({{ __u32 _fwl_pl = {read_l}; __u32 _fwl_pp = "
+    f"{ast.POLICY_ANY_PEER:#x}u; if ({gate_p}) _fwl_pp = {read_p}; "
+    f"fwl_tbl_{tid}_pair(_fwl_pl, _fwl_pp, {_PAIR_PLEN}, {_PAIR_PROTO}, "
+    f"{_PAIR_PORT}); }}))"
+  )
 
 
 def _emit_proto_compare(cmp: ast.Comparison) -> str:
@@ -9444,7 +9514,13 @@ def _collect_table_refs(units: list[ast.ZoneProgram]) -> list[ast.TableRef]:
 
 
 def _comparison_table_refs(n) -> list[ast.TableRef]:
-  """The tables one condition node reads: `ident`'s, then `in`'s."""
+  """The tables one condition node reads: `ident`'s, then `in`'s.
+
+  A pair's own table; its reads' tables come with the reads, which
+  every walk yields after it.
+  """
+  if isinstance(n, ast.PairIn):
+    return [n.table]
   if not isinstance(n, ast.Comparison):
     return []
   out = []
@@ -9623,6 +9699,9 @@ def _emit_table_maps_and_helpers(
         _emit_exact_table(learned, ref, decl, pinned_shared)
       )
       continue
+    if decl.kind == ast.TABLE_POLICY_KIND and not any(
+        POLICY_KEY_MAP in b for b in blocks):
+      blocks.insert(0, _POLICY_KEY_DECL)
     blocks.append(_emit_fed_table(
       names.table(ref.table_id), ref.table_id, decl, pinned_shared,
     ))
@@ -9669,6 +9748,8 @@ def _emit_fed_table(trie: str, tid: int, decl, pinned_shared: bool) -> str:
   moment an agent most needs it, while `max` already bounds the cost.
   The tries keep BPF_F_NO_PREALLOC, which an LPM trie requires.
   """
+  if decl.kind == ast.TABLE_POLICY_KIND:
+    return _emit_policy_table(trie, tid, decl, pinned_shared)
   value_type = "__u32" if decl.value else "__u8"
   kind = decl.kind
   lpm = kind in ("cidr4", "cidr6")
@@ -9737,6 +9818,80 @@ def _emit_fed_table(trie: str, tid: int, decl, pinned_shared: bool) -> str:
     )
   head = (key_struct + "\n") if key_struct else ""
   return head + _maybe_pin(map_decl, pinned_shared) + "\n" + helpers
+
+
+# A policy table's lookup: the any-peer entry, then -- unless the peer
+# read had no address to read, which the caller passes as `*` itself --
+# the peer's own. The key is built in a one-slot per-CPU array, not on
+# the stack: a pod hook of eight pairs with its key on the stack (or in
+# a subprogram's frame) outgrew the 512 bytes a dual-stack, tunnelled
+# hook with NodePorts leaves -- that object used 456 of them before
+# there were pairs at all.
+POLICY_KEY_MAP = "fwl_pair_key"
+_POLICY_KEY_DECL = f"""\
+struct fwl_pol_key {{
+  __u32 prefixlen;
+  __u32 local;
+  __u32 peer;
+  __u8  proto;
+  __u8  port[2];
+  __u8  pad;
+}};
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __type(key, __u32);
+  __type(value, struct fwl_pol_key);
+  __uint(max_entries, 1);
+}} {POLICY_KEY_MAP} SEC(".maps");
+"""
+_POLICY_PAIR_TEMPLATE = """\
+static __always_inline int fwl_tbl_{tid}_pair(
+    __u32 local, __u32 peer, __u32 plen, __u32 proto, __u32 port) {{
+  __u32 slot = 0;
+  struct fwl_pol_key *key = bpf_map_lookup_elem(&{scratch}, &slot);
+  if (!key) return 0;
+  key->prefixlen = plen;
+  key->local = local;
+  key->peer = {any}u;
+  key->proto = proto;
+  key->port[0] = port >> 8;
+  key->port[1] = port & 0xff;
+  key->pad = 0;
+  if (bpf_map_lookup_elem(&{trie}, key)) return 1;
+  if (peer == {any}u) return 0;
+  key->peer = peer;
+  return bpf_map_lookup_elem(&{trie}, key) != 0;
+}}
+"""
+
+
+def _emit_policy_table(trie: str, tid: int, decl,
+                       pinned_shared: bool) -> str:
+  """The trie and lookup of a policy table (FWL_V04_SPEC.md § Policy
+  over identities at scale).
+
+  Key `struct fwl_pol_key` (`_POLICY_KEY_DECL`, declared once per
+  object): identities host order, as an `ident` table's, the port
+  network order so that a prefix of it is a block of ports.
+  `fwl_tbl_<id>_pair` asks for the any-peer entry first, then -- when
+  the peer read had an address to read -- the peer's own: two lookups
+  however many entries the table holds, which is what keeps a policy of
+  a thousand NetworkPolicies the size of a policy of one.
+  """
+  map_decl = (
+    "struct {\n"
+    "  __uint(type, BPF_MAP_TYPE_LPM_TRIE);\n"
+    "  __type(key, struct fwl_pol_key);\n"
+    "  __type(value, __u8);\n"
+    f"  __uint(max_entries, {decl.max_entries});\n"
+    "  __uint(map_flags, BPF_F_NO_PREALLOC);\n"
+    f"}} {trie} SEC(\".maps\");\n"
+  )
+  helper = _POLICY_PAIR_TEMPLATE.format(
+    trie=trie, tid=tid, any=f"{ast.POLICY_ANY_PEER:#x}",
+    scratch=POLICY_KEY_MAP)
+  return _maybe_pin(map_decl, pinned_shared) + "\n" + helper
 
 
 def _collect_redirect_zones(
@@ -11610,7 +11765,7 @@ def _infer_assign_type(
   if isinstance(rhs, ast.FieldRef):
     return _FIELD_LOCAL_TYPE[rhs.name]
   if isinstance(rhs, (ast.BoolField, ast.Comparison, ast.AndOp, ast.OrOp,
-                      ast.NotOp, ast.RateLimitCall)):
+                      ast.NotOp, ast.RateLimitCall, ast.PairIn)):
     return ast.LocalType.BOOL
   raise AssertionError(f"unexpected scalar expr {type(rhs).__name__}")
 
@@ -11794,6 +11949,8 @@ def _emit_scalar(expr, ctx: _Tier2EmitCtx) -> str:
     return _emit_field_read_scalar(expr.name)
   if isinstance(expr, ast.BoolField):
     return _emit_field_read_scalar(expr.field.name)
+  if isinstance(expr, ast.PairIn):
+    return _emit_pair_in(expr)
   if isinstance(expr, ast.Comparison):
     return _emit_tier2_comparison(expr, ctx)
   if isinstance(expr, ast.ConntrackStateCompare):

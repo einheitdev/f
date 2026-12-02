@@ -404,6 +404,14 @@ _SAMPLE_CONDITIONS = {
   "ZoneCompare": _zone_src("pkt.zone == e"),
   "CountCompare": (
     "zone e = [v0]\n\n@xdp(e)\ncount seen\ndrop if count(seen) > 5\n"),
+  # A pair renders as written: both reads and the table's own name.
+  "PairIn": (
+    'table ipcache {\n  kind = cidr4\n  value = ident\n  max = 10\n'
+    '  source = "i.txt"\n}\n'
+    'table pol {\n  kind = policy\n  max = 10\n  source = "p.txt"\n}\n'
+    "endpoints pods\n\n@tc_egress(pods)\n"
+    "allow if (pkt.endpoint, ident(pkt.src_ip, ipcache)) in pol\n"
+    "default drop\n"),
 }
 
 _SAMPLE_OPERANDS = {

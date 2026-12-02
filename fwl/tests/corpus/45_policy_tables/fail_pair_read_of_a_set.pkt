@@ -1,0 +1,28 @@
+name: "a pair whose read names a table with no identities is refused"
+# ident() reads a value table.
+source_fw: |
+  table blocks {
+    kind = cidr4
+    max = 1024
+    source = "/var/lib/f/tables/blocks.txt"
+    writable = true
+  }
+
+  table pol {
+    kind = policy
+    max = 1024
+    source = "/var/lib/f/tables/pol.txt"
+    writable = true
+  }
+
+  endpoints pods
+
+  @tc_egress(pods)
+  allow if (pkt.endpoint, ident(pkt.src_ip, blocks)) in pol
+  default drop
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+
+expected:
+  compiles: false

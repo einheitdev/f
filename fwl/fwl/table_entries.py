@@ -21,6 +21,11 @@ the way `fd`'s verbs take it:
   - `affinity` (a frontend's affinity timeout): `<service number>`,
     valued with ClientIP session affinity's timeout in seconds,
     1..86400 as Kubernetes allows: `7=10800`;
+  - `policy` (NetworkPolicy admission): `<local>/<peer>/<proto>` or
+    `<local>/<peer>/<proto>/<ports>`, a set. `local` and `peer` are
+    identities, `peer` may be `*` (any peer); `proto` is `any`, `tcp`,
+    `udp` or a number 1..255; `ports` (tcp and udp only) one port or an
+    aligned block `<lo>-<hi>`: `5/300/tcp/80`, `5/*/udp/8080-8087`;
 
 and, for a table that carries values, `<key>=<value>` or `<key> <value>`
 -- the second is a line of the table's file.
@@ -58,6 +63,11 @@ _SVC_VALUE_RE = re.compile(
 _ORIGIN_RE = re.compile(r"^(\d+)/([0-9A-Fa-f:.]+(?:/\d+)?)$")
 
 _INT_RE = re.compile(r"^(0x[0-9a-fA-F]+|\d+)$")
+# `5/300/tcp/80`, `5/*/udp/8080-8087`, `5/300/any`, `5/300/47`.
+_POLICY_RE = re.compile(
+  r"^([^/\s]+)/([^/\s]+)/([A-Za-z]+|\d+)(?:/(\d+)(?:-(\d+))?)?$")
+_POLICY_PROTOS = {"tcp": 6, "udp": 17}
+_POLICY_PROTO_NAMES = {6: "tcp", 17: "udp"}
 
 @dataclass(frozen=True)
 class Entry:
@@ -199,10 +209,118 @@ def parse_affinity_seconds(text: str) -> int:
     raise EntryError("a timeout of 0 seconds would expire every client")
   return n
 
+def parse_policy_key(text: str) -> tuple:
+  """`<local>/<peer>/<proto>[/<ports>]` -> (local, peer, proto, port,
+  bits), canonical.
+
+  `proto` is None for `any`; `port` is the first port of the block and
+  `bits` its prefix length, 0..16, with port None and bits 0 for every
+  port. `peer` is ast.POLICY_ANY_PEER for `*`. The block `0-65535` is
+  every port, so the same key as none.
+  """
+  m = _POLICY_RE.match(str(text).strip())
+  if not m:
+    raise EntryError(
+      f"'{text}' is not a policy entry, written <local>/<peer>/<proto> "
+      f"or <local>/<peer>/<proto>/<ports>")
+  local_t, peer_t, proto_t, lo_t, hi_t = m.groups()
+  if local_t == "*":
+    raise EntryError(
+      f"'{text}': the local identity is the endpoint whose policy this "
+      f"is, and cannot be `*`")
+  local = _parse_int(local_t, ast.IDENT_MAX, "an identity")
+  peer = (ast.POLICY_ANY_PEER if peer_t == "*"
+          else _parse_int(peer_t, ast.IDENT_MAX, "an identity"))
+  if proto_t == "any":
+    if lo_t is not None:
+      raise EntryError(
+        f"'{text}': `any` protocol has no ports; name tcp or udp")
+    return (local, peer, None, None, 0)
+  if proto_t.isdigit():
+    proto = int(proto_t)
+    if not 1 <= proto <= 255:
+      raise EntryError(f"'{text}': protocol {proto} is outside 1..255")
+  elif proto_t in _POLICY_PROTOS:
+    proto = _POLICY_PROTOS[proto_t]
+  else:
+    raise EntryError(
+      f"'{text}': protocol '{proto_t}' is not any, tcp, udp or a number")
+  if lo_t is None:
+    return (local, peer, proto, None, 0)
+  if proto not in _POLICY_PROTO_NAMES:
+    raise EntryError(
+      f"'{text}': only tcp and udp have ports; protocol {proto} does not")
+  lo = _parse_int(lo_t, 0xFFFF, "a port")
+  hi = lo if hi_t is None else _parse_int(hi_t, 0xFFFF, "a port")
+  if hi < lo:
+    raise EntryError(f"'{text}': the block {lo}-{hi} runs backwards")
+  size = hi - lo + 1
+  if size & (size - 1) or lo % size:
+    raise EntryError(
+      f"'{text}': {lo}-{hi} is not one aligned block of ports (a power "
+      f"of two of them, starting at a multiple of it); write it as "
+      f"several entries")
+  if hi_t is None and lo == 0:
+    raise EntryError(f"'{text}': port 0 is not a port a flow can use")
+  bits = 16 - (size.bit_length() - 1)
+  if lo == hi == 0:
+    raise EntryError(f"'{text}': port 0 is not a port a flow can use")
+  if bits == 0:
+    return (local, peer, proto, None, 0)
+  return (local, peer, proto, lo, bits)
+
+def policy_key_text(key: tuple) -> str:
+  """The canonical spelling of a policy key."""
+  local, peer, proto, port, bits = key
+  peer_t = "*" if peer == ast.POLICY_ANY_PEER else str(peer)
+  if proto is None:
+    return f"{local}/{peer_t}/any"
+  out = f"{local}/{peer_t}/{_POLICY_PROTO_NAMES.get(proto, proto)}"
+  if port is None:
+    return out
+  if bits == 16:
+    return f"{out}/{port}"
+  return f"{out}/{port}-{port + (1 << (16 - bits)) - 1}"
+
+def policy_prefixlen(key: tuple) -> int:
+  """The trie prefix length of a policy key."""
+  _, _, proto, port, bits = key
+  if proto is None:
+    return ast.POLICY_PLEN_ANY_PROTO
+  return ast.POLICY_PLEN_PROTO + (bits if port is not None else 0)
+
+def policy_covers(key: tuple, local: int, peer: int, proto: int,
+                  port: int | None) -> bool:
+  """Whether the entry `key` admits (local, peer, proto, port).
+
+  `proto` is the packet's IP protocol, 0 for a frame that is not IP;
+  `port` its destination port, or None when the packet has none this
+  program reads. An unknown port is covered only by an entry for every
+  port, never by a block that happens to include 0.
+  """
+  k_local, k_peer, k_proto, k_port, bits = key
+  if k_local != local or k_peer != peer:
+    return False
+  if k_proto is None:
+    return True
+  if k_proto != proto:
+    return False
+  if k_port is None:
+    return True
+  if port is None:
+    return False
+  return (port >> (16 - bits)) == (k_port >> (16 - bits))
+
 def check_shape(text) -> None:
   """Refuse what no kind of table could hold. Used where the kind is
   not known yet (the `.pkt` loader, before the policy is compiled)."""
   k, v = split(str(text))
+  m = _POLICY_RE.match(k)
+  if m and (m.group(2) == "*" or _INT_RE.match(m.group(2))):
+    if v is not None:
+      raise EntryError(f"'{text}' has a value and a policy table is a set")
+    parse_policy_key(k)
+    return
   if _SVC_RE.match(k):
     parse_service_key(k)
     if v is not None:
@@ -270,6 +388,10 @@ def parse(kind: str, valued, text) -> Entry | None:
         f"'{text}' has no timeout, written <service number>=<seconds>")
     return Entry(_parse_number(k, "a service number"),
                  parse_affinity_seconds(v))
+  if kind == ast.TABLE_POLICY_KIND:
+    if v is not None:
+      raise EntryError(f"'{text}' has a value and a policy table is a set")
+    return Entry(parse_policy_key(k), None)
   if valued == "ipv4":
     if v is None:
       raise EntryError(
@@ -327,6 +449,8 @@ def parse_key(kind: str, text) -> Key | None:
     return parse_origin_key(str(text), kind == "origin6")
   if kind == "affinity":
     return _parse_number(str(text).strip(), "a service number")
+  if kind == ast.TABLE_POLICY_KIND:
+    return parse_policy_key(str(text))
   e = parse(kind, False, text)
   return None if e is None else e.key
 
@@ -349,6 +473,8 @@ def key_text(kind: str, key: Key) -> str:
   if kind in ("origin", "origin6"):
     n, net = key
     return f"{n}/{net}"
+  if kind == ast.TABLE_POLICY_KIND:
+    return policy_key_text(key)
   if kind in ("ident", "port", "affinity"):
     return str(key)
   if kind in ("ipv4", "ipv6"):
@@ -383,7 +509,10 @@ def key_bytes(kind: str, key: Key) -> bytes:
   whose first 32 bits are the number: `{__u32 prefixlen (32 + the
   prefix's, host order); __u32 number (host order); address (network
   order)}`, `struct fwl_svc_origin_key` (`fwl_svc6_origin_key`). An
-  affinity entry's key is its service number, a host-order u32.
+  affinity entry's key is its service number, a host-order u32. A
+  policy entry is a trie key `{__u32 prefixlen (host order); __u32
+  local; __u32 peer (host order); __u8 proto; __be16 port; __u8 pad}`,
+  the bits past the prefix zero (`struct fwl_tbl_<id>_key`).
   """
   if kind == "service":
     ip, port, proto = key
@@ -403,6 +532,10 @@ def key_bytes(kind: str, key: Key) -> bytes:
     width = 4 if kind == "origin" else 16
     return (struct.pack("=II", 32 + net.prefixlen, n)
             + int(net.network_address).to_bytes(width, "big"))
+  if kind == ast.TABLE_POLICY_KIND:
+    local, peer, proto, port, _ = key
+    return (struct.pack("=III", policy_prefixlen(key), local, peer)
+            + struct.pack(">BHB", proto or 0, port or 0, 0))
   if kind in ("ident", "affinity"):
     return struct.pack("=I", key)
   if kind == "port":
@@ -434,6 +567,16 @@ def lookup(kind: str, entries, value) -> Entry | None:
     for e in entries:
       if e.key == value:
         return e
+    return None
+  if kind == ast.TABLE_POLICY_KIND:
+    # `value` is (local, peer, proto, port): any entry covering it, the
+    # peer's own or `*`'s. A peer of None (the read had no address of
+    # its family) is covered only by `*`.
+    local, peer, proto, port = value
+    for e in entries:
+      for p in (peer, ast.POLICY_ANY_PEER):
+        if p is not None and policy_covers(e.key, local, p, proto, port):
+          return e
     return None
   if kind in ("origin", "origin6"):
     # `value` is (number, address): the longest prefix of that number.

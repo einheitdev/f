@@ -457,9 +457,43 @@ class ZoneCompare:
   span: Span
 
 
+@dataclass(frozen=True)
+class PairIn:
+  """`(<local read>, <peer read>) in <policy table>`.
+
+  True when the table holds an entry covering the identity `local`
+  reads, the identity `peer` reads (or the any-peer `*`), the packet's
+  IP protocol and its destination port (FWL_V04_SPEC.md § Policy over
+  identities at scale). `local` and `peer` are identity reads --
+  `pkt.endpoint` or `ident(<address>, <table>[, tunnel])` -- carried as
+  Comparisons with `op` READ_OP and no operand, so every walk that
+  already handles an identity read (which fields a program parses,
+  where `pkt.endpoint` may appear, which reads a tunnel carries) sees
+  these through `reads`.
+
+  If `local`'s address is not in the packet (an IPv6 packet asked for
+  `pkt.src_ip`), the pair is false, as any comparison on that field
+  is. If `peer`'s is not, only an entry for `*` can admit it.
+  """
+  local: Comparison
+  peer: Comparison
+  table: "TableRef"
+  span: Span
+
+  @property
+  def reads(self) -> tuple[Comparison, Comparison]:
+    """The two identity reads, local first."""
+    return (self.local, self.peer)
+
+
+# The `op` of an identity read inside a PairIn: not a comparison of its
+# own, and no walk that evaluates one may treat it as one.
+READ_OP = "read"
+
+
 Condition = Union[
   Comparison, BoolField, NotOp, AndOp, OrOp,
-  "CountCompare", ConntrackStateCompare, ZoneCompare,
+  "CountCompare", ConntrackStateCompare, ZoneCompare, PairIn,
 ]
 
 
@@ -934,6 +968,7 @@ class ZoneDecl:
 TABLE_KINDS: tuple[str, ...] = (
   "cidr4", "cidr6", "ipv4", "ipv6", "ident", "port", "service",
   "backend", "service6", "backend6", "origin", "origin6", "affinity",
+  "policy",
 )
 
 # kind -> what its entries and its LHS must be: an address family, or
@@ -952,6 +987,7 @@ TABLE_KIND_FAMILY: dict[str, str] = {
   "origin": "origin",
   "origin6": "origin6",
   "affinity": "affinity",
+  "policy": "policy",
 }
 
 # Services: a frontend table (`kind = service`, `<vip>:<port>/<proto>`
@@ -991,6 +1027,25 @@ TABLE_ORIGIN_KINDS: dict[str, str] = {
 # families (docs/FWL_V04_SPEC.md § Services, "Affinity timeouts").
 TABLE_AFFINITY_KINDS: dict[str, str] = {
   "service": "affinity", "service6": "affinity"}
+
+# A policy table (FWL_V04_SPEC.md § Policy over identities at scale):
+# NetworkPolicy admission held as data. An entry is (local identity,
+# peer identity, protocol, destination port block), written
+# `<local>/<peer>/<proto>[/<ports>]`; it is read only by `(<local
+# read>, <peer read>) in <table>`, which is true when an entry covers
+# the two identities, the packet's protocol and its destination port.
+# An LPM trie, so a port block is one entry and one lookup. A set: the
+# trie's value is a presence byte.
+TABLE_POLICY_KIND = "policy"
+# The peer that stands for every peer, `*` in an entry: an entry for it
+# admits whatever the peer is, including a packet whose peer read has
+# no address of its family to read.
+POLICY_ANY_PEER: int = 0xFFFFFFFF
+# The trie's prefix lengths, in bits of the key after `prefixlen`:
+# local and peer (64), then the protocol (8), then the port (16).
+POLICY_PLEN_ANY_PROTO: int = 64
+POLICY_PLEN_PROTO: int = 72
+POLICY_PLEN_PORT: int = 88
 
 # The kinds keyed by an address: the only ones `ident(...)` can read and
 # the only ones that may carry a `value`.

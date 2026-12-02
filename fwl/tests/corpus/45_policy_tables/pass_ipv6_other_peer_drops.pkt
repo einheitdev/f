@@ -1,0 +1,35 @@
+name: "an IPv6 peer not in the entry is dropped"
+# fd00::11 is 1235.
+source_fw: |
+  table ipcache6 {
+    kind = cidr6
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/ipcache6.txt"
+    writable = true
+  }
+
+  table pol {
+    kind = policy
+    max = 1024
+    source = "/var/lib/f/tables/pol.txt"
+    writable = true
+  }
+
+  endpoints pods
+
+  @tc_egress(pods)
+  allow if (pkt.endpoint, ident(pkt.src_ip6, ipcache6)) in pol
+  default drop
+
+table_data:
+  ipcache6: ["fd00::10/128=1234", "fd00::11/128=1235"]
+  pol: ["2000/1234/tcp/80"]
+hook: tc_egress
+endpoint_ident: 2000
+test_packet:
+  builder: tcp6(src_ip="fd00::11", dst_ip="fd00::20", dst_port=80)
+
+expected:
+  compiles: true
+  bpf_action: drop

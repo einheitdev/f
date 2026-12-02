@@ -1,0 +1,21 @@
+name: "a policy table with a value is refused"
+# A policy table is a set.
+source_fw: |
+  table pol {
+    kind = policy
+    value = ident
+    max = 16
+    source = "/var/lib/f/tables/pol.txt"
+  }
+
+  endpoints pods
+
+  @tc_egress(pods)
+  allow if (pkt.endpoint, pkt.endpoint) in pol
+  default drop
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+
+expected:
+  compiles: false

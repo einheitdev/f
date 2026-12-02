@@ -1,0 +1,37 @@
+name: "the destination's identity is local and the endpoint the peer"
+# The order the agent writes the receiver's ingress policy in at the
+# sender's hook.
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/ipcache.txt"
+    writable = true
+  }
+
+  table pol {
+    kind = policy
+    max = 1024
+    source = "/var/lib/f/tables/pol.txt"
+    writable = true
+  }
+
+  endpoints pods { source_check = off }
+
+  @tc_ingress(pods)
+  drop if pkt.dst_ip6 == fd00::dead
+  allow if (ident(pkt.dst_ip, ipcache), pkt.endpoint) in pol
+  default drop
+
+table_data:
+  ipcache: ["10.244.0.10/32=1234", "10.244.0.11/32=1235", "10.244.0.20/32=2000"]
+  pol: ["2000/1234/tcp/80"]
+hook: tc_ingress
+endpoint_ident: 1234
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+
+expected:
+  compiles: true
+  bpf_action: allow

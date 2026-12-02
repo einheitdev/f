@@ -1,0 +1,27 @@
+name: "pkt.endpoint inside a pair in an @xdp block is refused"
+# The endpoint is a tc hook's; the pair's reads are checked like any.
+source_fw: |
+  table ipcache {
+    kind = cidr4
+    value = ident
+    max = 1024
+    source = "/var/lib/f/tables/ipcache.txt"
+    writable = true
+  }
+
+  table pol {
+    kind = policy
+    max = 1024
+    source = "/var/lib/f/tables/pol.txt"
+    writable = true
+  }
+
+  @xdp(eth0)
+  allow if (pkt.endpoint, ident(pkt.src_ip, ipcache)) in pol
+  default drop
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", dst_port=80)
+
+expected:
+  compiles: false

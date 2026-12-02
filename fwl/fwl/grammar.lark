@@ -233,6 +233,13 @@ comparison    : lvalue comp_op rvalue          -> value_compare
               | ident_call "in" set_or_range              -> ident_in
               | ENDPOINT_FIELD comp_op rvalue             -> endpoint_compare
               | ENDPOINT_FIELD "in" set_or_range          -> endpoint_in
+              | "(" pair_read "," pair_read ")" "in" table_ref -> pair_in
+
+// `(<local>, <peer>) in <policy table>` (FWL_V04_SPEC.md § Policy over
+// identities at scale): two identity reads, judged together with the
+// packet's protocol and destination port by one table.
+pair_read     : ENDPOINT_FIELD                 -> pair_endpoint
+              | ident_call                     -> pair_ident
 
 // `ident(<address field>, <table>)` -- the identity a value table
 // holds for the packet's address, read by longest prefix (TABLES.md,
