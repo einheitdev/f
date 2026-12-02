@@ -26,6 +26,12 @@ default allow
 **Ban a SYN flood's sources, not just its packets.** More than 100 new connections a second and a source is out for an hour.
 
 ```fwl
+table banned {
+  kind = ipv4
+  max = 1000000
+  ttl = 3600
+}
+
 @xdp(eth0)
 remember pkt.src_ip in banned if pkt.proto == tcp and pkt.tcp.syn
     and not pkt.tcp.ack limited by rate_limit(100, per=src_ip)
@@ -36,12 +42,18 @@ default allow
 **A threat feed is one lookup, however long.** 50,000 prefixes cost the same as 1,000.
 
 ```fwl
+table blocklist {
+  kind = cidr4
+  max = 1000000
+  source = "/var/lib/f/feeds/blocklist.txt"
+}
+
 @xdp(eth0)
 drop if pkt.src_ip in blocklist
 default allow
 ```
 
-(`banned` and `blocklist` are declared like `intruders`; full files in [`fwl/examples/`](fwl/examples), and a learning path in the [FWL guide](docs/fwl/README.md).)
+More in [`fwl/examples/`](fwl/examples), and a learning path in the [FWL guide](docs/fwl/README.md).
 
 ## Kubernetes
 
