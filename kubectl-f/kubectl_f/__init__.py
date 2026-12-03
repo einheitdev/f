@@ -4,8 +4,11 @@
 `kubectl f status` says, node by node, whether f is healthy there;
 `kubectl f connectivity test` deploys a small test set and says what
 works; `kubectl f explain` asks a node's agent what would happen to a
-packet. Everything goes through `kubectl` (kube.py), so whatever the
-kubeconfig needs to authenticate works unchanged.
+packet, and `kubectl f simulate` which policy would decide it, with
+FirewallPolicies proposed; `kubectl f policy test` checks
+FirewallPolicies, offline, as every node's agent will. Everything goes
+through `kubectl` (kube.py), so whatever the kubeconfig needs to
+authenticate works unchanged.
 """
 
 import importlib.resources

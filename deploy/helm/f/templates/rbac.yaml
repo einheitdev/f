@@ -24,6 +24,11 @@ rules:
   - apiGroups: [f.einheit.dev]
     resources: [fqdnpolicies]
     verbs: [get, list, watch]
+  # FirewallPolicies (f_agent/firewall.py), the CRD in
+  # crd-firewallpolicy.yaml.
+  - apiGroups: [f.einheit.dev]
+    resources: [firewallpolicies]
+    verbs: [get, list, watch]
   - apiGroups: [apps]
     resources: [daemonsets]
     verbs: [get]

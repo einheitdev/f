@@ -1,0 +1,76 @@
+# FirewallPolicy: policy written in FWL, with its own tests
+# (f_agent/firewall.py; docs/kubernetes.md, "FirewallPolicy: policy
+# written in FWL"). Cluster-scoped: its program is compiled into each
+# selected node's one policy, whose verifier budget and compiles every
+# pod on the node shares, and it can police the node's own uplink. It
+# only takes traffic away: NetworkPolicy and FQDNPolicy still decide what
+# it lets through. A policy that fails its own tests is not put in force.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: firewallpolicies.f.einheit.dev
+spec:
+  group: f.einheit.dev
+  scope: Cluster
+  names:
+    kind: FirewallPolicy
+    plural: firewallpolicies
+    singular: firewallpolicy
+    shortNames: [fwpol]
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required: [policy]
+              properties:
+                policy:
+                  description: >-
+                    The FWL program: `endpoints pods` (the selected
+                    pods) and/or `endpoints uplink` (the node's uplink),
+                    the tables it declares, and Tier 1 rules in their
+                    @tc_ingress / @tc_egress blocks.
+                  type: string
+                  minLength: 1
+                podSelector:
+                  description: >-
+                    The pods its `pods` blocks apply to ({} is every pod
+                    of the selected namespaces). Required with `pods`
+                    blocks.
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                namespaceSelector:
+                  description: >-
+                    The namespaces whose pods podSelector selects from;
+                    absent is every namespace.
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                nodeSelector:
+                  description: >-
+                    The nodes the policy is put on; absent is every node.
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                tables:
+                  description: >-
+                    The entries of the program's fed tables, by table
+                    name. A change is table writes, not a compile.
+                  type: object
+                  additionalProperties:
+                    type: array
+                    items:
+                      type: string
+                tests:
+                  description: >-
+                    The policy's own .pkt cases, without source_fw: the
+                    program is their source. All must pass before the
+                    policy is put in force.
+                  type: array
+                  items:
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true

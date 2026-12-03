@@ -30,6 +30,7 @@ class FakeKube:
     self.applied = []
     self.deleted = []
     self.execs = []
+    self.stdins = []
     self.on_exec = on_exec
     self._server = server
     self._version = version
@@ -78,8 +79,9 @@ class FakeKube:
   def exec(self, namespace, pod, argv, container=None, timeout=60,
            stdin=None):
     """Like Kubectl.exec."""
-    del timeout, stdin
+    del timeout
     self.execs.append((namespace, pod, list(argv), container))
+    self.stdins.append(stdin)
     if self.on_exec is None:
       return kube.Result(1, "", "no exec in this fake")
     return self.on_exec(namespace, pod, list(argv), container)
