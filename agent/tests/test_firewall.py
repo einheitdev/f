@@ -901,3 +901,36 @@ def test_a_check_that_breaks_is_a_refusal_not_a_failed_pass(caplog):
     res = firewall.Registry(checker=checker).resolve(cluster(fp()))
   st = res.status["ssh-guard"]
   assert st.state == "refused" and "the check failed: boom" in st.reason
+
+# --- docs/kubernetes.md, walked ---------------------------------------------
+
+def _doc_section():
+  path = (pathlib.Path(__file__).resolve().parents[2] / "docs"
+          / "kubernetes.md")
+  text = path.read_text()
+  start = text.index("## FirewallPolicy: policy written in FWL")
+  return text[start:text.index("\n## ", start + 1)]
+
+def test_the_documented_policies_pass_their_own_tests():
+  yaml = pytest.importorskip("yaml")
+  section = _doc_section()
+  blocks = [b.split("```", 1)[0] for b in section.split("```yaml\n")[1:]]
+  names = []
+  for b in blocks:
+    obj = yaml.safe_load(b)
+    c = firewall.check(firewall.FirewallPolicy.from_api(obj))
+    assert c.ok, firewall.format_check(c)
+    names.append(c.name)
+    if c.name == "ssh-guard":
+      # The program is the tests' SSH_GUARD, so what the page says of
+      # it is what this file checks.
+      assert obj["spec"]["policy"] == SSH_GUARD
+      line = next(x for x in section.split("\n")
+                  if x.startswith("drop if pkt.endpoint in fwp_ssh"))
+      assert line in c.embedded.lines("pods", "tc_egress")
+      assert ("PASS  FirewallPolicy ssh-guard\n"
+              "  pass  the fourth SYN in a second bans the source\n"
+              "  pass  the blocklist\n"
+              "  @tc_egress(pods): 4 rules in the node's policy") in section
+      assert firewall.format_check(c) in section
+  assert names == ["ssh-guard", "node-ssh"]

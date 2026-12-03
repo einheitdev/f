@@ -527,6 +527,173 @@ allow if conntrack(pkt).state in [established, related]
 - **NodeLocal DNSCache** and other node-local resolvers: their addresses must be in `dns-upstream`, and their answers reach the pod from them.
 - **Not modelled by IV-A6's oracle**, whose reference is NetworkPolicy's. The construct is held to fwl's three oracles (`fwl/tests/corpus/47_dns_observe`), the agent's text through all three of them (`agent/tests/test_fqdn.py`), the real datapath with a real DNS server (`tests/system/test_fqdn_observe.py`), and a kind cluster (`tests/e2e/kind_fqdn.py`).
 
+## FirewallPolicy: policy written in FWL
+
+NetworkPolicy says which pods may talk to which, and nothing else: no ban that a source earns by what it does, no rate per source, no check that a flow keeps behaving like its first packet, no blocklist kept as data. Those are what FWL was written for, so f adds a resource whose body is FWL: `FirewallPolicy` (`f.einheit.dev/v1alpha1`, cluster-scoped, its CustomResourceDefinition in `deploy/k8s/f-cni.yaml`). It carries its own `.pkt` tests, and each node's agent runs them before it puts the policy in force: **a policy that fails its own tests never reaches the datapath.**
+
+### A worked example: a learned ban on a namespace's SSH pods
+
+```yaml
+apiVersion: f.einheit.dev/v1alpha1
+kind: FirewallPolicy
+metadata:
+  name: ssh-guard
+spec:
+  # The pods it applies to: app=sshd in the namespace shop.
+  namespaceSelector:
+    matchLabels: {kubernetes.io/metadata.name: shop}
+  podSelector:
+    matchLabels: {app: sshd}
+  # The entries of the program's fed tables. Changing them is table
+  # writes on every node, never a compile.
+  tables:
+    blocklist: ["198.51.100.0/24"]
+  policy: |
+    table banned {
+      kind = ipv4
+      max = 65536
+      ttl = 3600
+    }
+    table blocklist {
+      kind = cidr4
+      max = 1024
+      source = "/etc/f/blocklist.txt"
+    }
+    endpoints pods
+
+    # What is delivered to the selected pods.
+    @tc_egress(pods)
+    allow if conntrack(pkt).state in [established, related]
+    drop if pkt.src_ip in blocklist
+    drop if pkt.src_ip in banned
+    remember pkt.src_ip in banned if pkt.proto == tcp and pkt.dst_port == 22
+      and pkt.tcp.syn and not pkt.tcp.ack limited by rate_limit(3, per=src_ip)
+    count ssh_syns if pkt.proto == tcp and pkt.dst_port == 22
+    allow
+  tests:
+    - name: the fourth SYN in a second bans the source
+      hook: tc_egress
+      sequence:
+        - {name: syn 0, builder: 'tcp(src_ip="203.0.113.7", dst_ip="10.244.1.10", src_port=40000, dst_port=22, syn=true)', expected: {bpf_action: allow}}
+        - {name: syn 1, builder: 'tcp(src_ip="203.0.113.7", dst_ip="10.244.1.10", src_port=40001, dst_port=22, syn=true)', expected: {bpf_action: allow}}
+        - {name: syn 2, builder: 'tcp(src_ip="203.0.113.7", dst_ip="10.244.1.10", src_port=40002, dst_port=22, syn=true)', expected: {bpf_action: allow}}
+        - {name: syn 3, builder: 'tcp(src_ip="203.0.113.7", dst_ip="10.244.1.10", src_port=40003, dst_port=22, syn=true)', expected: {bpf_action: allow}}
+        - {name: "banned now, on every port", builder: 'tcp(src_ip="203.0.113.7", dst_ip="10.244.1.10", src_port=41000, dst_port=443, syn=true)', expected: {bpf_action: drop}}
+        - {name: another source is not, builder: 'tcp(src_ip="203.0.113.8", dst_ip="10.244.1.10", src_port=41001, dst_port=22, syn=true)', expected: {bpf_action: allow}}
+    - name: the blocklist
+      hook: tc_egress
+      test_packet: {builder: 'tcp(src_ip="198.51.100.9", dst_ip="10.244.1.10", src_port=40000, dst_port=80, syn=true)'}
+      expected: {bpf_action: drop}
+```
+
+Read it as a whole FWL program, because it is one: `fwl check` compiles it and `fwl test` runs the cases. Replies to the pod's own connections pass first (the `allow` exempts them from everything below). A source in the blocklist is refused. A source that opens a fourth SSH connection within a second -- `limited by` fires once the bucket already holds three -- is remembered in `banned` for an hour, and from its next packet on is refused on every port of every pod the policy selects, on every node, without any process in userspace seeing it. The tests say exactly that, and are run before the policy is in force. `kubectl f policy test ssh-guard.yaml` runs them in CI:
+
+```
+$ kubectl f policy test ssh-guard.yaml
+PASS  FirewallPolicy ssh-guard
+  pass  the fourth SYN in a second bans the source
+  pass  the blocklist
+  @tc_egress(pods): 4 rules in the node's policy
+```
+
+The same on the node's uplink -- the host firewall f was built as -- is a program that names `endpoints uplink`:
+
+```yaml
+apiVersion: f.einheit.dev/v1alpha1
+kind: FirewallPolicy
+metadata:
+  name: node-ssh
+spec:
+  nodeSelector:
+    matchLabels: {node-role.kubernetes.io/worker: ""}
+  policy: |
+    endpoints uplink
+
+    # What arrives at the node from the wire.
+    @tc_ingress(uplink)
+    drop if pkt.proto == tcp and pkt.dst_port == 22
+      and not pkt.src_ip in 10.0.0.0/8
+  tests:
+    - name: ssh from the internet
+      hook: tc_ingress
+      test_packet: {builder: 'tcp(src_ip="203.0.113.7", dst_ip="10.0.0.2", dst_port=22, syn=true)'}
+      expected: {bpf_action: drop}
+    - name: ssh from the site
+      hook: tc_ingress
+      test_packet: {builder: 'tcp(src_ip="10.1.2.3", dst_ip="10.0.0.2", dst_port=22, syn=true)'}
+      expected: {bpf_action: allow}
+```
+
+### The program
+
+- **Zones.** It names `endpoints pods` (the pods the selectors select), `endpoints uplink` (the node's uplink) or both, with no attributes: the zones' translations and source check are the agent's. `@tc_ingress(pods)` is what a selected pod **sends**, `@tc_egress(pods)` what is **delivered to** it; `@tc_ingress(uplink)` is what arrives at the node from the wire, `@tc_egress(uplink)` what leaves it.
+- **Rules.** Tier 1 only: `allow`, `drop`, `log`, `count`, `remember`, `default allow|drop`, conditions over the packet (`pkt.*`, `flow.ttl`, `conntrack(pkt).state`, sets and the policy's own tables) and `limited by rate_limit(...)`. Refused, with the reason, before anything else: `geoip()` (the agent's bundle has no GeoIP database), `ident()` and `pkt.endpoint` (identities are the agent's numbering; select with the selectors), `pkt.zone`, `observe`, `redirect`, NAT, `def` (Tier 2 and helpers), `chain`, listed zones and table aliases.
+- **Tables.** Learned (`ttl`: `ipv4` or `ipv6`, written by the policy's own `remember`) or fed (`source`: `cidr4`, `cidr6`, `ipv4`, `ipv6` or `port`, no `value`), whose entries are `spec.tables`. A fed table's `source` is ignored on a node: the agent writes the entries itself. Every name the policy declares -- its tables and counters -- is prefixed with the policy's own (`fwp_<name>_<4 hex>_...`), so two policies never share state.
+- **Selection.** `podSelector` (required with `pods` blocks; `{}` is every pod) within the namespaces `namespaceSelector` selects (absent: every namespace); `nodeSelector` (absent: every node) says which nodes put the policy in their text at all. Each policy has a selector table holding the identities of the pods it selects -- and the node's own, for its uplink blocks -- so a pod coming, going or relabelled is a table write.
+- **Tests** are `.pkt` cases ([PKT_V02_SPEC.md](PKT_V02_SPEC.md), FWL_V04_SPEC.md for the tc keys) without `source_fw`: the program is their source. A case's `table_data` defaults to `spec.tables`. They run with the zones' source check off -- the tests judge the policy's rules; the source check is the node's and runs before them -- so a `@tc_ingress(pods)` case needs no `endpoint_addrs`.
+
+### How it composes: the precedence
+
+**A FirewallPolicy only ever takes traffic away.** Its `drop` drops. Its `allow`, and falling off the end of its block, mean "this policy has no objection": the packet goes on to the next FirewallPolicy and then to NetworkPolicy and FQDNPolicy, which decide exactly as they would without it. So a FirewallPolicy can never open what a NetworkPolicy closes, and a pod no NetworkPolicy isolates is open except for what its FirewallPolicies drop. In each hook of the node's policy, in this order:
+
+1. what runs before every rule: the pod's source check (`@tc_ingress(pods)`), the Services translation of a frontend to its backend (`@tc_ingress(pods)`; NodePorts at `@tc_ingress(uplink)`), the reverse of a masqueraded flow (`@tc_ingress(uplink)`), decapsulation;
+2. **every FirewallPolicy with a block for this hook that selects the endpoint, in order of name**; the first `drop` is the verdict;
+3. in `@tc_egress(pods)`, FQDNPolicy's DNS observe (a response a FirewallPolicy dropped teaches nothing);
+4. `allow if conntrack(pkt).state in [established, related]`;
+5. NetworkPolicy and FQDNPolicy: the sender's egress policy and the destination's ingress policy at the sender's `@tc_ingress`, the receiver's ingress policy at its `@tc_egress` ([Where each direction is enforced](#where-each-direction-is-enforced-and-why-twice));
+6. the admission; on the way out of `@tc_ingress(pods)` nothing more, out of `@tc_egress(uplink)` the masquerade.
+
+So a FirewallPolicy sees **every packet**, those of established flows too -- that is how a ban cuts a connection already open -- and one that wants to judge new flows only says so (`allow if conntrack(pkt).state in [established, related]` at the top, as above). It sees a Service's backend, never its ClusterIP; at the uplink, a NodePort's backend and a masqueraded flow's reply already given back its pod's address; leaving the uplink, a pod's packet before the masquerade gives it the node's. In the uplink's hooks `pkt.endpoint` is the node, so the selectors play no part there; the `nodeSelector` does.
+
+The rewrite that makes this one program: each rule of a block becomes a rule of the node's hook guarded by the policy's selector, and each `allow if A` becomes `not (A)` in every rule after it. A rule of the example is, in the node's text:
+
+```
+# FirewallPolicy ssh-guard rule 2 (line 17): drop if pkt.src_ip in banned
+drop if pkt.endpoint in fwp_ssh_guard_2fcb and not (conntrack(pkt).state in [ established , related ]) and (pkt.src_ip in fwp_ssh_guard_2fcb_banned)
+```
+
+The comment is what `f-agent explain` and `f-agent simulate` read back to name the policy and its rule. Because `A` is read again by each later rule, an `allow`'s condition must read the same there: an `allow` may not read `rate_limit(...)` or a counter, nor a table a later `remember` of its block writes, and `allow ... limited by` -- which allows the excess ([07-rate-limiting.md](fwl/07-rate-limiting.md)) -- is refused; write `drop if ... limited by`.
+
+**Why cluster-scoped.** A FirewallPolicy is code compiled into each selected node's one policy: its rules share the hook's verifier budget, its maps the node's memory, and its compile every pod on the node. A program that the node cannot load stops every other policy change on that node until it is fixed (below). And its uplink blocks police the node itself. Writing one is a cluster administrator's act, like installing a CRD; a namespace's owner asks for one, as for a node pool. Its `namespaceSelector` is how one policy covers one namespace, several, or all.
+
+### Checked before it is in force
+
+Each node's agent checks every FirewallPolicy before writing it into the node's text (`agent/f_agent/firewall.py`, `check`):
+
+1. the spec's shape and selectors;
+2. the program, through fwl's parser and analyzer -- the same compile any `.fw` gets;
+3. what a node can embed (the refusals above);
+4. **its own tests**, through fwl's specification and interpreter oracles (`fwl test` without the BPF oracle: no clang, no kernel, and the same answer on every node).
+
+A policy that fails is not put in force, and **the version that last passed stays in force** -- across restarts of the agent too (`/var/lib/f/agent/firewall.json`). A new policy that fails has nothing in force. Each version is checked once per agent, not every pass. `kubectl f policy test FILE...` runs the same check offline, with the BPF oracle too where the kernel allows it -- in this process where kubectl-f is installed beside f-agent (the `.deb`, the compiler image), else in the compiler image of its release with docker or podman (`--image`, `--engine`), with no network and no cluster. Exit 0 when every policy passes, 1 when one is refused. There is no admission webhook: `kubectl f policy test` in CI is the gate before `kubectl apply`, and the agents are the gate after it. `f-agent firewall test FILE...` is the same command inside the agent's container.
+
+**When it compiles.** A FirewallPolicy's program is code, so creating one, changing its `policy` or deleting it is a compile and a load on every node it selects, as the node's configuration is. Everything else is table writes: a pod selected or no longer, a namespace relabelled, `spec.tables` changed. A cluster with no FirewallPolicy has exactly the text it had before they existed. What a policy learned is kept across those compiles: a learned table keeps its name, and `fd` adopts its pinned map across a reload and its own restart (FWL_V04_SPEC.md § Tables, "Persistence"), so a ban survives any other policy's change. Changing a learned table's `kind` or `max`, or renaming the policy, starts it empty.
+
+**The stack.** A policy in all four hooks of the widest dual-stack shape (both ipBlock families, NodePorts, origins, affinity, drop events, FQDNPolicy, either routing and encryption) leaves the pods' `@tc_ingress` at the verifier's 512 bytes and their `@tc_egress` at 448, unchanged; the uplink's `@tc_ingress` goes from 384 to 432 (`agent/tests/test_firewall.py`).
+
+### When a FirewallPolicy is refused
+
+- One ERROR line per version and node: `firewall: FirewallPolicy <name> is refused on node <n>: <reason>; the version that last passed (digest <d>) stays in force` (or `nothing of it is in force`).
+- A Warning Event `FirewallPolicyRefused` on the FirewallPolicy, in the namespace `default` as for any cluster-scoped object: `kubectl -n default get events --field-selector involvedObject.kind=FirewallPolicy`. One from each node that checks it.
+- `f_agent_firewall_policies{state=...}`: `enforced`, `previous` (refused; the version that last passed is in force), `refused` (nothing of it in force), `skipped` (left out of this node's policy). Alert on anything but `enforced`.
+- `/status` and `kubectl f status`: the node is not healthy while one is refused, and says which, why and what is in force instead.
+
+A policy with `uplink` blocks needs the node's uplink zone, which the node has whenever `masquerade`, `nodeports` or WireGuard is on -- masquerade is on by default. On a node with all three off the policy is left out whole (`skipped`, with the reason) rather than enforced in part. A text the compiler or the verifier refuses whole -- a program that passed its checks and still does not load -- is [a policy that cannot be enforced](#when-a-policy-cannot-be-enforced): the node keeps what it runs, `f_agent_policy_stale` is 1, and every NetworkPolicy, FQDNPolicy and FirewallPolicy changed since gets its `...NotEnforced` Event, until the text changes.
+
+### Seeing what a policy does
+
+`f-agent explain` names a FirewallPolicy's rule where one decided ([explain.md](explain.md)); `f-agent simulate` and `kubectl f simulate` answer the same question with FirewallPolicies proposed in local files or left out, and say which policy decided ([simulate.md](simulate.md)). `count` rules are in `f_policy_counter_packets_total` under their prefixed names, and fd's `table list` (`f_table_entries`) counts what a learned table holds.
+
+### Limits
+
+- **No GeoIP.** The agent's bundle carries no GeoIP database, so `geoip()` is refused.
+- **No identities.** A policy selects pods with its selectors and cannot read the agent's identity tables; "from the pods of namespace X" is a NetworkPolicy's to say.
+- **Tier 1 only**, and an `allow` whose condition reads the same at every later rule (above).
+- **Rate limits are per CPU**, as everywhere in FWL ([07-rate-limiting.md](fwl/07-rate-limiting.md)): a flood spread over the node's CPUs gets `N` per CPU before a `limited by` fires.
+- **The agent runs the tests on the interpreter**, which agrees with the BPF objects on the fwl corpus and on the agent's own text with a policy embedded (`agent/tests/test_firewall.py`, as root); `kubectl f policy test` adds the BPF oracle where it can load programs.
+- **No status on the object.** Whether a policy is in force is per node, in Events, metrics and `/status`; the FirewallPolicy's own `status` is not written.
+- **One Event per node** for a refused version: a policy every node refuses is reported by every node.
+
 ## IV-A6: the translation oracle
 
 The three oracles of fwl prove that a compiled policy, given its tables, does what its text says. They cannot prove that the agent wrote the right text and the right contents for a cluster's NetworkPolicies. `agent/f_agent/oracle.py` is that proof's other half:
@@ -576,7 +743,7 @@ IV-A3's `redirect to pods` -- delivering pod -> pod in the datapath, past the no
 
 ## Operating
 
-**Metrics.** Every node's agent serves Prometheus metrics at `:9890/metrics` -- `fd`'s datapath counters (Services, NAT, conntrack, the source check, reloads) and its own (passes, compiles, table writes, the cluster it sees) -- and the pods carry the `prometheus.io` scrape annotations. With `drop-events: "on"`, `kubectl -n kube-system exec <f pod> -c agent -- f-agent drops` lists the recent NetworkPolicy drops on that node with the pods on both ends and the policies that refused them. [observability.md](observability.md) lists every metric, how to scrape them, and how to read drops. `f-agent explain --from pod NS/A --to svc NS/B:PORT/tcp` says what would happen to a packet before it is sent: every hook on both nodes, the rule that decided at each, the NetworkPolicies and the policy-table entries behind it ([explain.md](explain.md)).
+**Metrics.** Every node's agent serves Prometheus metrics at `:9890/metrics` -- `fd`'s datapath counters (Services, NAT, conntrack, the source check, reloads) and its own (passes, compiles, table writes, the cluster it sees) -- and the pods carry the `prometheus.io` scrape annotations. With `drop-events: "on"`, `kubectl -n kube-system exec <f pod> -c agent -- f-agent drops` lists the recent NetworkPolicy drops on that node with the pods on both ends and the policies that refused them. [observability.md](observability.md) lists every metric, how to scrape them, and how to read drops. `f-agent explain --from pod NS/A --to svc NS/B:PORT/tcp` says what would happen to a packet before it is sent: every hook on both nodes, the rule that decided at each, the NetworkPolicies and the policy-table entries behind it ([explain.md](explain.md)). `kubectl f simulate ... --policy FILE` asks the same with FirewallPolicies proposed, and names the policy that decides ([simulate.md](simulate.md)); `kubectl f policy test FILE` checks FirewallPolicies as the agents will ([FirewallPolicy](#firewallpolicy-policy-written-in-fwl)).
 
 ```
 $ kubectl -n kube-system logs ds/f -c agent           # compiles, table writes, relabels
@@ -616,6 +783,7 @@ Against "replace Cilium in a basic cluster":
 - **The tunnel on a network that checks sources** (EKS, [eks.md](eks.md)): a pod's packets to other nodes' own addresses, and a NodePort backend's replies to the node that sent it the packet, leave natively with the pod's address, because only the uplink translates those replies back; through the tunnel instead, the tunnel zone would have to. Until then EKS needs the nodes' source/destination check off ([eks.md](eks.md#why-the-sourcedestination-check-goes)). And with kube-proxy installed, its rule dropping conntrack-`INVALID` packets drops a pod's replies to a pod on another node, whose first packet the tunnel delivered past netfilter: set `nf_conntrack_tcp_be_liberal=1` before kube-proxy starts, or run without it ([eks.md § kube-proxy](eks.md#kube-proxy)).
 - **IP fragments, the rest**: a later fragment that overtakes its datagram's first is passed on untranslated, and under a policy that admits by port is dropped, so the datagram is lost until the sender retries; an IPv6 fragment header behind another extension header is not read.
 - **IPv6, the rest**: the tunnel on an IPv6-only cluster (above); an IPv6-only policy without its empty IPv4 half (`services6` needs `services` in the language); SCTP.
+- **FirewallPolicy, the rest** ([FirewallPolicy](#firewallpolicy-policy-written-in-fwl)): GeoIP (a database in the agent's bundle); an admission webhook running the same check at `kubectl apply` (today the gate is `kubectl f policy test` in CI, and each agent after); the object's own `status`; Tier 2 programs; a FirewallPolicy reading the agent's identities, so a rule can say "from the pods of namespace X"; an XDP block on the uplink, before the stack allocates the packet (the uplink's tc hooks run after); exempting a policy's own state from a rename.
 - **Per-endpoint source exceptions**: the source check is per zone (`source_check = off`), not per pod; a pod that routes for others needs its own zone.
 - **Scale**: NetworkPolicy is two lookups in a policy table per new flow, however many policies (docs/FWL_V04_SPEC.md § Policy over identities at scale): the benchmark's shape compiles to the same 2,140 / 2,170 instructions (the pods' `@tc_ingress` / `@tc_egress`) at 20, 101 and 1,000 policies on one pod, where 0.8.1 grew 500 a selector and stopped loading at about 35. The entries are a product of the identities a policy's subject and peers select and its port blocks, so a policy over whole namespaces of many label sets is many entries (a table holds 262,144; past it `fd` refuses and the node says so). Separately, and before this change too: on a dual-stack cluster, once a policy names an ipBlock of each family, the pods' `@tc_ingress` program needs more than the verifier's 512 bytes of stack (472 + 48 on 0.8.1, 504 + 48 now; mostly register spills), so that node keeps its previous policy and reports it stale. tcx attach costs 50-70 ms per pod.
 - **Observability** ([observability.md](observability.md) is what there is: metrics on every node, and NetworkPolicy drops with pods named): allowed-flow records, Hubble-grade export, exact per-namespace drop counts past the drop-event rate, a per-pod spoof tally (`fwl_ep_guard` is per node), drops in `einheit-f`.
