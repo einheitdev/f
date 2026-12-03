@@ -797,6 +797,53 @@ def test_simulate_a_refused_change_keeps_what_is_in_force(tmp_path, capsys):
   assert doc["firewall"]["ssh-guard"]["state"] == "previous"
   assert doc["decided"][0]["by"] == "FirewallPolicy"
 
+def test_the_record_is_read_and_left_alone(tmp_path):
+  path = tmp_path / "fw.json"
+  assert firewall.recorded(str(path)) == {}
+  firewall.Registry(str(path)).resolve(cluster(fp()))
+  before = path.read_text()
+  good = firewall.recorded(str(path))
+  assert good["ssh-guard"][0] == firewall.digest(fp().spec)
+  firewall.resolve_for_model(cluster(fp(tables={"blocklist": []})), good)
+  assert path.read_text() == before
+
+def test_a_model_keeps_the_version_its_agent_keeps():
+  # The cluster's current version fails its tests; the agents keep the
+  # one that passed before, and a model with their record must too.
+  bad = cluster(fp(tables={"blocklist": []}))
+  assert firewall.resolve_for_model(bad).in_force() == []
+  good = {"ssh-guard": (firewall.digest(fp().spec), fp().spec)}
+  res = firewall.resolve_for_model(bad, good)
+  assert res.status["ssh-guard"].state == "previous"
+  assert [e.digest for e in res.in_force()] == [firewall.digest(fp().spec)]
+  # Without the record, a model forgets it again.
+  assert firewall.resolve_for_model(bad).in_force() == []
+
+def test_simulate_the_cluster_as_it_is_with_a_refused_version(capsys):
+  # As found on kind: ssh-guard changed into a version that fails its
+  # own tests. Every agent keeps the version that passed in force, so
+  # simulate, with no proposal, must answer with that one.
+  c = cluster(fp(tables={"blocklist": []}))
+  good = {"ssh-guard": (firewall.digest(fp().spec), fp().spec)}
+
+  def gather(args):
+    fw = firewall.resolve_for_model(c, good).in_force()
+    return c, explain.model_views(c, translate.Config(),
+                                  firewall_policies=fw)
+  argv = ["--from", "198.51.100.1", "--to", "pod", "shop/sshd:22/tcp",
+          "--no-reply", "--json"]
+  assert explain.simulate_cli(argv, gather_fn=gather,
+                              record_fn=lambda: good) == 1
+  doc = json.loads(capsys.readouterr().out)
+  assert doc["firewall"]["ssh-guard"]["state"] == "previous"
+  assert doc["decided"][0]["by"] == "FirewallPolicy"
+  assert doc["decided"][0]["policy"] == "ssh-guard"
+  # The vacuity check: with no record, nothing of it is in force.
+  assert explain.simulate_cli(argv, gather_fn=_gather(c),
+                              record_fn=dict) == 0
+  doc = json.loads(capsys.readouterr().out)
+  assert doc["firewall"]["ssh-guard"]["state"] == "refused"
+
 def test_simulate_without_a_policy(capsys):
   c = cluster(fp())
   argv = ["--from", "198.51.100.1", "--to", "pod", "shop/sshd:22/tcp"]

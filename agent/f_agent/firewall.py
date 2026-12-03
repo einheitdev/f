@@ -791,14 +791,23 @@ class Registry:
       self._save()
     return Resolution(embedded, status)
 
+def recorded(path):
+  """The last version of each policy that passed, as an agent recorded
+  them at `path` ({name: (digest, spec)}; {} without a record). Only
+  read: the record stays the agent's."""
+  return Registry(path).good
+
 # The checks of explain's model views, shared by every node it models.
 _MODEL = Registry()
 
-def resolve_for_model(cluster):
-  """The policies in force as a node's agent would have them, with no
-  memory of earlier versions: for a model of a node (explain), which
-  has no history. The checks themselves are kept, by version."""
-  _MODEL.good = {}
+def resolve_for_model(cluster, good=None):
+  """The policies in force as a node's agent would have them: `good`
+  is the last version of each that passed (`recorded`), which an agent
+  keeps in force while the current one fails; None, no history -- a
+  policy whose current version fails has nothing in force. For a model
+  of a node (explain, simulate). The checks themselves are kept, by
+  version."""
+  _MODEL.good = dict(good or {})
   return _MODEL.resolve(cluster)
 
 # ---------------------------------------------------------------------------
