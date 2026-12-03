@@ -398,6 +398,8 @@ A named port resolves against the pod the traffic is delivered to: the subject f
 | a NetworkPolicy created, deleted, or its selectors, peers or ports edited | no: `pol_in` / `pol_eg` and `iso_in` / `iso_eg` entries |
 | a pod whose named port (used by a policy) has a number no other pod had | no: a new identity and its entries |
 | the first ipBlock of an address family, or the last one going | yes, one: that family's cidrcache joins or leaves the policy |
+| an FQDNPolicy created, edited or deleted; a name, a pod or a DNS backend coming or going | no: `fqdn_names`, `dns_servers` and `pol_eg` / `iso_eg` entries |
+| the first FQDNPolicy, or the last one going | yes, one: the DNS-observed tables and their two rules join or leave the policy ([Egress to DNS names](#egress-to-dns-names-fqdnpolicy)) |
 
 A compile is logged by the agent (`policy: compiling <version> (<reason>)`) and by `fd` (`reload: ok version=`), once per node. The e2e counts the latter.
 
@@ -420,6 +422,82 @@ A refused text that adds no table -- a Services table resized, the node's config
 - **SCTP.** fwl has no SCTP match. A port with protocol SCTP allows nothing, and the agent logs a warning naming the policy.
 - **IPv6 where the pods have none.** On a cluster with no IPv6 podCIDR, or with `ipv6: "0"`, pods get IPv4 only and an IPv6 ipBlock matches nothing, with a warning. On a dual-stack or IPv6-only cluster an IPv6 ipBlock is enforced like an IPv4 one ([IPv6](#ipv6-dual-stack-and-ipv6-only)); on an IPv6-only cluster an IPv4 ipBlock matches nothing, because nothing has an IPv4 address.
 - **Traffic from the node to its own pods** is always allowed, as most CNIs do and as kubelet probes need. The oracle and its truth tables encode this.
+
+## Egress to DNS names: FQDNPolicy
+
+NetworkPolicy has no field for a name, so f adds a namespaced resource of its own, `FQDNPolicy` (`f.einheit.dev/v1alpha1`, its CustomResourceDefinition in `deploy/k8s/f-cni.yaml`):
+
+```yaml
+apiVersion: f.einheit.dev/v1alpha1
+kind: FQDNPolicy
+metadata:
+  name: checkout-out
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels: {app: checkout}
+  egress:
+    - names: ["api.stripe.com", "*.paypal.com"]
+      ports:
+        - {protocol: TCP, port: 443}
+```
+
+`names` are DNS names, wildcards (`*.paypal.com`: every name under `paypal.com`, at any depth, and **not** `paypal.com` itself -- list it too if it is meant) or `*`. `ports` are a NetworkPolicy's: none is every port of every protocol; TCP and UDP, with `endPort`; a named port allows nothing (there is no pod behind a name to resolve it against).
+
+### How it combines with NetworkPolicy
+
+An FQDNPolicy is read as **an egress NetworkPolicy whose peers are names**:
+
+- A pod it selects is **isolated for egress**, exactly as NetworkPolicy defines isolation: a pod is isolated for egress when some policy of Egress type selects it. A pod no egress policy of either kind selects stays open.
+- What an isolated pod may send is the **union** of everything every NetworkPolicy and every FQDNPolicy selecting it allows. An FQDNPolicy never takes away an allowance a NetworkPolicy makes, and a NetworkPolicy's `to:` never narrows an FQDNPolicy's names.
+- A pod an FQDNPolicy selects may always ask the cluster's DNS: UDP and TCP port 53 to the backends of `dns-service` (`kube-system/kube-dns`). Without it a policy of names would be a policy of nothing.
+- Ingress is untouched: an FQDNPolicy has no ingress rules and isolates nothing for ingress.
+
+So "checkout may reach Stripe and nothing else" is one FQDNPolicy; "checkout may reach Stripe and the `payments` pods" is that FQDNPolicy and a NetworkPolicy with an egress rule to the `payments` pods, and checkout reaches both.
+
+### What a name allows
+
+**The addresses DNS told that pod, for as long as the answer says.** Each node's datapath watches the DNS responses delivered to its pods (fwl's `observe dns_responses`, [FWL_V04_SPEC.md § DNS-observed tables](FWL_V04_SPEC.md#dns-observed-tables--observe-dns_responses-into-table)): a response from a trusted server -- the DNS Service's ClusterIPs and backends, and `dns-upstream` -- to a query the pod sent (conntrack established) teaches its A and AAAA answers, for that pod alone, under the name the pod asked for. The pod's next connection to one of those addresses is admitted if some FQDNPolicy selecting it lists a name that covers the one asked. Each answer lasts its own TTL, held between `fqdn-ttl-min` (60 s) and `fqdn-ttl-max` (a day); a connection opened in time keeps going after it, and asking again renews it. There is no DNS proxy: nothing in userspace is on the DNS path, so an agent restart or upgrade cannot interrupt resolution, and what was learned is in a pinned map that survives an agent restart and an `fd` restart (`MapLifetime.LEARNED`).
+
+It is exact for CDNs and round-robin names, because it records what this client was told rather than what the node resolved on a timer; and a process that connects to a hardcoded address never resolved anything, so it has nothing to point at.
+
+**What the agent writes.** No rule names a pod or a name. Every pattern is a name class (a number from `0xF0000000`, per node) in the table `fqdn_names`; a pod allowed a pattern gets an entry in `pol_eg` -- (its identity, the class, the protocol, the port block) -- for every class whose names the pattern covers, since the datapath classes a name by its most specific pattern and two policies may name overlapping ones (`agent/f_agent/fqdn.py`, `covers`). The trusted servers are `dns_servers` and, on a dual-stack cluster, `dns_servers6`. The text gains, while at least one FQDNPolicy exists, the `observe` at the top of the pods' `@tc_egress` and one pair per family in their egress check:
+
+```
+@tc_ingress(pods)
+allow if conntrack(pkt).state in [established, related]
+drop if pkt.endpoint in iso_eg and not (
+    (pkt.endpoint, ident(pkt.dst_ip, ipcache)) in pol_eg
+    or (pkt.endpoint, ident(pkt.dst_ip6, ipcache6)) in pol_eg
+    or (pkt.endpoint, ident(pkt.dst_ip, fqdn_resolved)) in pol_eg
+    or (pkt.endpoint, ident(pkt.dst_ip6, fqdn_resolved)) in pol_eg
+  )
+...
+
+@tc_egress(pods)
+observe dns_responses into fqdn_resolved if conntrack(pkt).state == established and (pkt.src_ip in dns_servers or pkt.src_ip6 in dns_servers6)
+allow if conntrack(pkt).state in [established, related]
+...
+```
+
+**When it compiles.** The first FQDNPolicy, and the last one going, are a compile each: the tables and the two rules join or leave the text. Every other change -- an FQDNPolicy created, edited or deleted, a pod selected or not, the DNS Service's backends moving -- is table writes. A cluster with no FQDNPolicy has exactly the text it had before they existed.
+
+**The stack.** On the widest dual-stack shape (both ipBlock families, NodePorts, origins, affinity, drop events, either routing, either encryption) the pods' `@tc_ingress` stays at the verifier's 512 bytes, unchanged -- the two reads build their keys in a per-CPU slot -- and the `@tc_egress` that observes grows from 400 to 448 (`agent/tests/test_stack_budget.py`).
+
+**Settings** (the `f-cni-config` ConfigMap): `dns-service` (`namespace/name`, default `kube-system/kube-dns`); `dns-upstream` (comma-separated addresses or prefixes of further resolvers whose answers are believed -- the nodes' own, for pods with `dnsPolicy: Default`, which then also need a NetworkPolicy allowing port 53 to them); `fqdn-ttl-min` and `fqdn-ttl-max` (seconds). The CRD is optional: an agent on a cluster without it sees no FQDNPolicy and says so once.
+
+**Reporting.** An FQDNPolicy is a policy of the same pass as the NetworkPolicies: when the node cannot put the pass in force it is counted in `f_agent_policy_stale_policies` and gets a Warning Event `FQDNPolicyNotEnforced` ([When a policy cannot be enforced](#when-a-policy-cannot-be-enforced)). A name that is not a name, a rule with no names, a named port, and a DNS Service with no backends are warnings in the agent's log. `f-agent explain` names FQDNPolicies as isolating and admitting, describes a class by its pattern, and says that what DNS told the pods is not in its model: a destination only a name allows reads as refused there.
+
+### Limits
+
+- **DNS over TCP, DoT and DoH are not seen.** Only UDP responses from port 53 are learned. A client that resolves over TCP (an answer too large for UDP), or over TLS or HTTPS to anything, is refused the addresses it was told. So is one that asks a resolver neither `dns-service` nor `dns-upstream`.
+- **At most eight answers** of a response are read; addresses past the eighth are not learned. A fragmented response, an IPv6 response behind an extension header, a compressed question name and a response with more than one question teach nothing.
+- **CNAME chains**: every A and AAAA record of an answer is learned under the name the pod asked, whichever name of the chain owns it. The names inside the chain are not matched against the policy on their own, so a policy names what the application asks for.
+- **Wildcards**: `*.example.com` matches every name under `example.com` at any depth (`a.b.example.com` too; Cilium's `*` is one label) and not `example.com` itself; `*` matches every name. Matching ignores case.
+- **A response that arrives before the policy** (or before its name is in a policy) teaches nothing, and the first FQDNPolicy is a compile: a pod that resolved a name just before is refused until it asks again -- a client that caches answers longer than their TTL needs `fqdn-ttl-min` to cover it.
+- **One class per address per pod**: an address answered for two listed names takes the class of the later answer. A pod allowed one of them and not the other loses the address if it then asks for the other; asking again for the allowed one gives it back. A name no FQDNPolicy lists teaches nothing and takes nothing away.
+- **NodeLocal DNSCache** and other node-local resolvers: their addresses must be in `dns-upstream`, and their answers reach the pod from them.
+- **Not modelled by IV-A6's oracle**, whose reference is NetworkPolicy's. The construct is held to fwl's three oracles (`fwl/tests/corpus/47_dns_observe`), the agent's text through all three of them (`agent/tests/test_fqdn.py`), the real datapath with a real DNS server (`tests/system/test_fqdn_observe.py`), and a kind cluster (`tests/e2e/kind_fqdn.py`).
 
 ## IV-A6: the translation oracle
 
@@ -464,6 +542,8 @@ IV-A3's `redirect to pods` -- delivering pod -> pod in the datapath, past the no
 - **IPv6 Services in a real cluster, no kube-proxy:** `tests/e2e/kind_dualstack.py --no-kube-proxy`, kind with `ipFamily: dual` and `kubeProxyMode: none`, two nodes, NodePorts on. kind_cni.py's IPv4 checks 1-8 and D1-D5 above on the same cluster; every `fd` with its eight socket programs on the root cgroup; a dual-stack Service's IPv6 ClusterIP reached from a pod, from each kind node (`curl`) and from a hostNetwork pod, every replica answering and seeing the client's own IPv6 address (the pod's, the node's InternalIP), with CoreDNS answering its AAAA, and its IPv4 ClusterIP alike; IPv6 NodePorts with `externalTrafficPolicy: Local` and `Cluster` answered from the other node by the addressed node's backend, which saw the client; a `Cluster` NodePort whose only backend is on one node answered over IPv4 by both nodes and over IPv6 by the backend's node only, as documented; IPv6 affinity; an IPv6 ClusterIP with no endpoint refused (in 1.1 s, after the SYN's retransmission); egress policy through the IPv6 Service refused for a pod allowed only DNS and allowed once it admits the server pods; IPv6 hairpin; and the uninstall. 25/25 on 2026-11-30. The upstream suites on a dual-stack cluster with no kube-proxy (`kind_conformance.py --dual-stack`, the dual-stack specs included): NetworkPolicy 46 passed, 0 failed; Services 42 passed, 3 failed (the single-stack result); DualStack 15 passed, 7 failed, all seven the IPv6 NodePort to another node's endpoint ([conformance.md](conformance.md)). The IPv4-only cluster, against the same images: `kind_services.py` 8/8.
 - **LoadBalancer addresses, as root:** `tests/system/test_services.py`, its frontend tables naming origin tables, and the other node standing in for the outside: a `Local` LoadBalancer address reached from the outside by the local set's backend, which sees the outside's address, while a pod reaches the other backends; a ranged address dropping the outside and a pod (counted `filtered`) until the outside's /32 is written at runtime, and still the pod after; an external IP from the outside and from a pod; the first two over IPv6 -- with the checks above, 27/27 under tcx and clsact.
 - **LoadBalancers in a real cluster, no kube-proxy:** `tests/e2e/kind_loadbalancer.py`, kind with `ipFamily: dual` and `kubeProxyMode: none`, two nodes, NodePorts on, each LoadBalancer's status written with `kubectl patch --subresource=status` and an "outside" container on kind's network routing the addresses to a node. Every node held the addresses and the external IP as frontends of both families, the `Local` and ranged ones `+origins`, after one compile per node; a `Cluster` address from the outside, via the node without the server SNATed to that node's address and via the server's node keeping the client, both families; a `Local` one kept the client via the server's node and was unanswered via the other; the health-check node port answered 200 with `localEndpoints: 1` on the server's node and 503 with 0 on the other, over IPv4 and IPv6; source ranges admitted the outside and not a pod, and once moved elsewhere dropped the outside, with no compile; an external IP from the outside and from a pod; the `Local` address reached in the cluster by a pod (seen as itself) and by the node without the server; an `ipMode: Proxy` address no frontend anywhere; a changed address answering, the old one gone, with no compile; and every Service deleted: no address left, the origin tables compiled out, the health-check port closed on both nodes. 10/10 on 2026-12-01. The upstream suites with the LoadBalancer and externalIP specs no longer skipped: Services 45 passed, 2 failed (the affinity timeout), on a single-stack and on a dual-stack cluster ([conformance.md](conformance.md)).
+- **Egress to DNS names, as root:** `tests/system/test_fqdn_observe.py` -- the real `fd` in a node namespace, two pods on veths, and beyond the uplink a DNS server (a small responder answering from a fixed zone) and web servers, under the policy the agent writes for an FQDNPolicy: refused before any answer; asked, learned and admitted with nothing in userspace on the DNS path; an address not told refused; a name of another class admitting nothing; the other pod, which asked nothing, refused; forged answers from an untrusted source and to a port the pod never asked from teaching nothing; refused past the answer's TTL (3 s) and admitted on asking again; an answer learned before an `fd` SIGKILL still admitting after the restart; `table list` showing the learned table. 9/9.
+- **Egress to DNS names in a real cluster:** `tests/e2e/kind_fqdn.py`, kind with `ipFamily: dual`, two nodes, CoreDNS serving a test zone (`hosts`, TTL 10 s and 300 s) that names two web servers running as containers on kind's network: the CRD served and the first FQDNPolicy in force at one compile per node and none after; the pods it selects refused a web server before asking, in both families, while a pod it does not select reaches it; the selected pods still answered by the cluster's DNS; after asking, a frontend pod reaching the server over IPv4 and IPv6 and the frontend on the other node only once it had asked itself; the policy's port only; a name it does not list (the same address as a wildcard's) admitting nothing and the wildcard's admitting; refused past the TTL and admitted on asking again; an answer learned before every agent restarted, and before every `fd` restarted, still admitting, with no compile; a changed FQDNPolicy in force with no compile; deleted, the pods open again. 10/10 on 2026-12-03.
 - **Google Kubernetes Engine:** a GKE Standard cluster (1.36, Container-Optimized OS, kernel 6.12), f as its only CNI with kube-proxy as GKE installs it, NodePorts on, `routes: "0"` ([gke.md](gke.md)): the node-pool taint held pods off each node, new ones included, until its agent removed it; pods at MTU 1460; pod to pod across nodes through the VPC's alias ranges; ClusterIP and DNS; NetworkPolicy on a node and across; `Cluster` and `Local` LoadBalancers through Google Cloud's Network Load Balancer; masquerade with GKE's own rule removed; metrics; and the uninstall. The upstream suites (`kind_conformance.py --kubeconfig`): NetworkPolicy 45 passed, 0 failed, and Services 47 passed, 0 failed on three nodes; on two nodes (one Services spec needs three), with kube-proxy installed and with it removed from every node, 45 and 46 passed, 0 failed ([conformance.md](conformance.md#google-kubernetes-engine)). 2026-12-01.
 
 ## Operating

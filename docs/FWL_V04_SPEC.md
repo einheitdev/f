@@ -1643,7 +1643,7 @@ A table is a named set of prefixes whose contents come from outside the rule tex
 
 ```fwl
 table badhosts {
-  kind = cidr4                           # cidr4 | cidr6 | ipv4 | ipv6 | port | ident | service | backend | origin
+  kind = cidr4                           # cidr4 | cidr6 | ipv4 | ipv6 | port | ident | service | backend | origin | policy | fqdn | dns
   max = 100000                           # capacity, fixed when the map is created
   source = "/var/lib/f/tables/badhosts.txt"
   writable = true                        # optional; default false
@@ -1667,6 +1667,8 @@ default allow
 | `service`, `backend` | a Service frontend; a backend of a service number | hash | never: read by the zone that names them (§ Services) | `10.96.0.10:53/udp=7`; `7/10.244.1.20:5353` |
 | `origin`, `origin6` | a service number and a source prefix | LPM trie | never: read by the zone through its frontend table's `origins` (§ Services, "Origins") | `7/203.0.113.0/24=7` |
 | `policy` | a local identity, a peer identity or `*`, a protocol and a block of destination ports | LPM trie | `(<identity read>, <identity read>) in t` (§ Policy over identities at scale) | `5/300/tcp/80`, `5/*/udp/8080-8087`, `5/300/any` |
+| `fqdn` | a DNS name, `*.` and a name, or `*` | LPM trie (the name backwards) | never: read by the `observe` of a `dns` table that names it (§ DNS-observed tables) | `www.example.com=7`, `*.example.com=8` |
+| `dns` | the endpoint and an address of either family | LRU hash | `ident(<address>, t)` in a tc block; learned by `observe dns_responses into t` alone (§ DNS-observed tables) | none: nothing writes one |
 
 `value = ident` is valid on the four address kinds and makes every entry map its key to a u32 identity; such a table is read with `ident()` (below) and still answers `in` (any covering entry). `value = ipv4` is valid on the four address kinds and maps each key to an IPv4 address -- a tunnel endpoint, the node map an endpoints zone's `tunnel` (IPv4 keys) or `tunnel6` (IPv6 keys) reads (§ Encapsulation) -- written `10.244.1.0/24=172.18.0.3`, held as the same host-order u32 an identity is, 0.0.0.0 refused as identity 0 is; `ident()` refuses it, because what it holds is not an identity. `value` is refused on `port` and `ident`, beside `ttl`, and with any other type: an identity keyed by an identity is not a question any rule asks, and a value type nobody implemented must not parse.
 
@@ -1879,6 +1881,113 @@ A policy table is read only this way: `x in t`, `ident(x, t)` and `pkt.endpoint 
 
 **Context fields.** A long chain of identity reads used to make clang keep `&ctx->ifindex` in a register and load through it later, which the verifier refuses ("dereference of modified ctx ptr"). Every read of `ctx->ifindex` and `ctx->mark` a rule makes is now one instruction straight off `ctx` (`fwl_ctx_ifindex`, `fwl_ctx_mark` in the tc preamble), however many there are; `test_policy_tables.py` holds a shape that the plain read made the verifier refuse to loading, and requires the plain read to be refused again.
 
+## DNS-observed tables — `observe dns_responses into <table>`
+
+CONVERSATIONAL_RULES.md's `observe X into <table>`, for its first use: egress only to the addresses a client was actually told. A response delivered to an endpoint teaches the program which addresses it named, under the class of the name the endpoint asked for, for as long as the answer's own TTL says; a rule then admits the endpoint's packet to an address by that class. There is no DNS proxy and nothing in userspace on the DNS path.
+
+### Construct
+
+```fwl
+table names {
+  kind = fqdn
+  max = 4096
+  source = "/var/lib/f/tables/names.txt"
+  writable = true
+}
+
+table resolved {
+  kind = dns
+  names = names
+  max = 65536
+  ttl = 86400
+  ttl_min = 60
+}
+
+table dns_servers {
+  kind = cidr4
+  max = 256
+  source = "/var/lib/f/tables/dns_servers.txt"
+  writable = true
+}
+
+endpoints pods
+
+@tc_egress(pods)
+observe dns_responses into resolved
+  if conntrack(pkt).state == established and pkt.src_ip in dns_servers
+allow
+
+@tc_ingress(pods)
+allow if conntrack(pkt).state in [established, related]
+allow if pkt.proto == udp and pkt.dst_port == 53 and pkt.dst_ip in dns_servers
+allow if pkt.proto == tcp and ident(pkt.dst_ip, resolved) in [7, 8]
+drop
+```
+
+| `kind` | Key | Value | Written by | Read by |
+|---|---|---|---|---|
+| `fqdn` | a name, `*.` and a name, or `*` | its name class, a u32 identity, never 0 | a file, like any fed table (`source`, optionally `writable`) | the `observe` of a `dns` table that names it |
+| `dns` | (the endpoint, an address of either family) | the class of the name the endpoint asked for, until the answer expires | `observe dns_responses into <it>` alone | `ident(<address field>, <it>)` in a tc block |
+
+**`fqdn` entries** are `<pattern>=<class>`: `www.example.com=7` is that name; `*.example.com=8` every name under `example.com`, at any depth, and not `example.com` itself; `*=9` every name. A name is labels of 1 to 63 letters, digits, `-` or `_`, at most 253 characters; case and a trailing dot fold away. A name is classed by its **most specific** entry: itself, then the longest wildcard over it, then `*`. The map is an LPM trie keyed `{__u32 prefixlen; __u8 name[256]}` with the name written backwards (`www.example.com` is `moc.elpmaxe.www` and a NUL; `*.example.com` is `moc.elpmaxe.`; `*` is the empty prefix), so the wildcard is a prefix of every name under it, the NUL keeps `example.com` from being one of `example.company`, the dot keeps `badexample.com` out of `*.example.com`, and one lookup returns the most specific entry. `fd` (`src/tables.cc`, `ParseFqdnKey`) and `fwl/fwl/table_entries.py` (`fqdn_key_bytes`) write the same bytes; `tests/test_tables.cc` (`FqdnKind`) and `fwl/tests/unit/test_dns_observe.py` pin them. `value` and `ttl` are refused on an `fqdn` table: its value is the class.
+
+**A `dns` table** takes `names` (the `fqdn` table, required), `ttl` (the most seconds an answer is believed, required), `ttl_min` (the least, default 1, at most `ttl`) and `max`; `source`, `writable` and `value` are refused. Its map is an LRU hash (`fwl_dnl_<digest of the name>`, `MapLifetime.LEARNED`): keyed `{__u32 ifindex; __u32 family; __u8 addr[16]}` (an IPv4 address in the first four bytes), valued `{__u64 expires; __u32 class; __u32 pad}` with `expires` in `bpf_ktime_get_ns` time. Like a remembered table it has no file, is adopted across a reload or an `fd` restart by its name through the manifest, takes no runtime writes, and `table list` counts what the map holds. A `dns` table no rule observes into is refused (every read of it would be a miss); one observed into and read by no rule is a warning.
+
+**`observe dns_responses into <t> if <condition>`** is a non-terminal action, like `count` and `remember`: it learns and falls through, so the rules below it decide the response. It is allowed only in the `@tc_egress` block of an `endpoints` zone -- what that hook sees is traffic **toward** the endpoint, so a response is learned for the endpoint it is delivered to; `@tc_ingress` sees what the endpoint sends, and an XDP block has no endpoint -- and only with a condition, because one without would believe a response from anyone. The condition is the policy's statement of trust: in the shape f-agent writes, a response from the cluster's DNS servers to a flow the endpoint opened (`conntrack(pkt).state == established`).
+
+**`ident(<address field>, <t>)`** reads a `dns` table in either tc hook: the class this endpoint learned the address under while the answer lasts, or 0 (a miss, as for every identity read). Any address field of either family reads it; the gate is the field's parse flag, as for every identity read. A `dns` table in an XDP block, in a shared helper, through `tunnel`, or as `pkt.dst_ip in <t>` is refused; so is an `fqdn` table read by any rule.
+
+### Semantics
+
+The observe parses the frame with `bpf_skb_load_bytes`, nothing of it on the stack, and **learns nothing** unless every step below holds; a later step failing keeps what earlier answers taught.
+
+1. The frame is untagged IPv4 (version 4, IHL at least 5, neither more-fragments nor an offset) or IPv6 whose next header is UDP; UDP, from port 53.
+2. The DNS header: QR set, opcode QUERY, RCODE NOERROR, exactly one question, at least one answer.
+3. The question's name: uncompressed labels of 1 to 63 bytes ending in the root within 255 bytes and within the frame, no label holding a dot or a NUL, not the root itself. Letters A-Z fold to lowercase. Its class is the `names` trie's most specific entry for it; a name no entry covers teaches nothing.
+4. The answers: the first `DNS_ANSWERS_MAX` (8) records, in order. Each owner name is skipped -- labels to the root or a compression pointer, at most 32 labels -- and the record's type, class, TTL and data length read; an A record of class IN with 4 bytes of data, or an AAAA of class IN with 16, is learned for this endpoint under the question's class, for its own TTL held between `ttl_min` and `ttl`. Any other record is skipped by its length. A record that cannot be read whole ends the parse.
+
+A second answer for an address the endpoint holds **replaces** the first (class and expiry: BPF_ANY), so a fresh answer renews an address and the latest answer for an address shared by two names decides its class. An entry past its expiry reads as a miss and stays until LRU reclaims it.
+
+The class and the policy table compose: `(pkt.endpoint, ident(pkt.dst_ip, resolved)) in pol_eg` admits an endpoint to an address by (its identity, the class, the protocol, the port) -- which names each endpoint may reach is table contents, not rule text, and changing it is a table write. A pod allowed a wildcard must be admitted for every class whose names the wildcard covers, because the trie gives a name its most specific entry; f-agent writes those entries (`agent/f_agent/fqdn.py`, `covers`).
+
+### Why this form
+
+The design's sketch was `observe dns_responses into resolved` beside `allow if pkt.dst_ip in resolved[allowed_names] for this src`. The first half is the grammar as it stands: a non-terminal action like `remember`, with `into` because the table is filled rather than tested (`in` after a name would read as membership). The second is refined three ways, each because the sketch's form would need machinery the language does not have and the refinement needs none:
+
+- **"for this src" is the key, not a clause.** What a client was told is keyed by the endpoint the answer was delivered to -- its interface, which is the same at both hooks of its veth -- rather than by its address. An answer is often asked over one family and used over the other (an AAAA answer from an IPv4 resolver to a pod's IPv6 connection), which an address key cannot follow, and an endpoint key needs no clause because a tc program always knows its endpoint.
+- **"[allowed_names]" is a class, not a parameter.** A table indexed by a set of names would make the name a key of every read. Instead the names are classed once, when the answer arrives (the `fqdn` trie), and a read returns the class, which is an identity like any other: `== 7`, `in [7, 8]`, `in <selector>` and `(<local>, <read>) in <policy table>` all work unchanged, and three oracles needed no new comparison.
+- **Names are compared backwards in a trie.** Exact names and wildcards in one bounded lookup, with no hash a name could be crafted to collide with.
+
+### What it costs, and the bounds
+
+A name is copied once into the per-CPU scratch, walked once (lowercase, dots for lengths) and once more written backwards: two loops of at most 255 iterations, not unrolled, whose carried values live in the scratch and are read back fresh after each, so every path out of a loop reaches the rest of the program in one state. The answers are one loop of 8 with one of 32 inside. A read is one hash lookup with its key in the same scratch. On the widest dual-stack pod policy f-agent writes, the observing `@tc_egress` uses 448 of the verifier's 512 bytes of stack (400 without), and the reading `@tc_ingress` stays at 512 -- unchanged (`agent/tests/test_stack_budget.py`).
+
+### What it does not see
+
+- **DNS over TCP, DNS over TLS or HTTPS, and any resolver the condition does not trust.** Only UDP responses from port 53 are parsed. A client that resolves over TCP (a response too large for UDP) or over DoT / DoH learns nothing here and is refused the addresses it was told.
+- **Answers past the eighth**, and records past one that cannot be read whole; **a fragmented response**; **a VLAN-tagged frame**; **an IPv6 response behind an extension header**.
+- **A question name that is compressed**, or holds a label with a dot or a NUL; **more than one question**.
+- **CNAME chains** are followed by not following them: every A / AAAA record in the answer section is learned under the class of the name **asked**, whichever name of the chain owns it. The names in the chain are not classed on their own.
+- **A response that arrived before the name was in the table** taught nothing; the next one does.
+- **What a reload or a policy edit does to learned entries:** they are kept (adopted by the table's name), and a `ttl` or `ttl_min` changed by the edit applies to answers learned after it.
+
+### What the oracles prove
+
+The interpreter's half is `fwl/fwl/dns_model.py`, written from this section over the frame the program reads (the builder hands it as `_frame`), with its own clock: a `.pkt` sequence step's `advance` moves it as the BPF oracle moves the map's expiry times back (`bpf_runner.age_map`). `fwl/tests/corpus/47_dns_observe`: 39 sequences, every one on BPF as root with all three oracles agreeing -- an answer admitting its address and no other; expiry at the answer's TTL, held to the floor and the ceiling; renewal; an established connection outliving its answer; names not in the table, of another class, under a wildcard, the wildcard's own name, a longer label, the exact name over a wildcard, the longest wildcard, `*`, case folded, a name added at runtime, a later answer reclassing an address; every answer learned and none past the eighth; AAAA over IPv4 and A over IPv6; a CNAME chain; full owner names; a record of another class and one of the wrong length; and nothing learned from another server, another port, a query, an error, another opcode, two questions, a compressed question, a dotted label, a cut question, while a cut answer keeps the ones before it -- and 14 refusals. `fwl/tests/unit/test_dns_observe.py` plants defects, each red in the oracle it is in: in the interpreter, learning nothing, never expiring, believing every TTL, no wildcards, matching by suffix, trusting another port, reading every answer, keeping case, keying by address alone, reading a dotted label; in the program, never observing, ignoring the port, reading any message, no floor, no ceiling, never expiring, reading every answer, keeping case, reading a dotted label, ending the name in a dot, no AAAA, skipping owner names wrong; and in `fd`'s layout, a seed written forwards and a wildcard without its dot.
+
+### PKT format additions
+
+The `udp` and `udp6` builders take a payload: `payload_hex="..."`, any bytes, or a DNS message from `dns_name` (the question, default `www.example.com`), `dns_answers` (records separated by `;`, each `[<owner>] <A|AAAA|CNAME> <data> <ttl>`, the owner a compression pointer to the question when not given), `dns_rcode`, `dns_qr` (false for a query), `dns_opcode`, `dns_qdcount`, `dns_ancount` and `dns_compress` (false to write every owner name in full):
+
+```yaml
+- name: "the answer, delivered to the pod"
+  hook: tc_egress
+  builder: udp(src_ip="10.96.0.10", dst_ip="10.244.0.10", src_port=53, dst_port=40000, dns_name="www.example.com", dns_answers="A 192.0.2.10 300; AAAA 2001:db8::10 300")
+  expected: { bpf_action: allow }
+```
+
+A sequence seeds and writes the tables of every block it runs, so a step may write a `names` entry only the zone's `@tc_egress` reads.
+
 ## Endpoints — tc programs attached at runtime (IV-A4)
 
 A Kubernetes node's policy is about pods, and a pod is a veth that exists for as long as the pod does. The zone model of § 6 fixes a zone's interfaces when the policy is compiled, and XDP on a pod's host-side veth sees only what the pod sends and nothing of what is delivered to it. So a pod cannot be a `zone`, and its policy cannot be `@xdp` (RELEASE_GAP_MAP.md Part IV). An **endpoints zone** is the shape that fits: it names no interfaces, its blocks compile to one tc program per hook, and `fd` puts those same programs on each pod's veth when it is told to, with no compile and no reload.
@@ -1939,7 +2048,7 @@ allow
 
 **The miss rule is ident()'s.** An interface `fd` has no entry for reads identity 0, world: a value, so `pkt.endpoint == 0` is true for it and `in sel` is true exactly when `sel` holds 0. `fd` never writes 0 (an attach with identity 0 is refused), so 0 always means "fd knows nothing about this interface". The read is not gated on any parse flag: every packet on the interface belongs to its endpoint, IP or not.
 
-**What a tc block cannot do.** `redirect to <listed zone>` is refused — the devmap XDP redirects through does not exist at this hook — and so is a redirect to an endpoints zone from an XDP block. `redirect to <endpoints zone>` from `@tc_ingress` is the one redirect a tc block may make: delivery to a local endpoint by lookup (IV-A3, § Forwarding to endpoints below). NAT as a rule action (`masquerade`, `snat`, `dnat`) is refused: an endpoints zone translates addresses by its attributes, at a fixed place in its hooks — `services` (§ Services) and `masquerade` / `snat_remote` (§ Masquerade) — never at a place in the rule order. `pkt.endpoint` is refused in an `@xdp` block, which has no endpoint, and inside a shared helper, which may be called from one — the rule `pkt.zone` already follows. A redirect or a NAT action reached through a helper is refused as if written in the block. Everything else is available: every match, tables and `ident()`, counters, `log`, `rate_limit`, `remember`, `flow.ttl`, geoip, and conntrack, which is the bundle's one shared map — so a flow a pod's egress rule admitted is `established` when its reply is delivered to the other pod, as the example above relies on.
+**What a tc block cannot do.** `redirect to <listed zone>` is refused — the devmap XDP redirects through does not exist at this hook — and so is a redirect to an endpoints zone from an XDP block. `redirect to <endpoints zone>` from `@tc_ingress` is the one redirect a tc block may make: delivery to a local endpoint by lookup (IV-A3, § Forwarding to endpoints below). NAT as a rule action (`masquerade`, `snat`, `dnat`) is refused: an endpoints zone translates addresses by its attributes, at a fixed place in its hooks — `services` (§ Services) and `masquerade` / `snat_remote` (§ Masquerade) — never at a place in the rule order. `pkt.endpoint` is refused in an `@xdp` block, which has no endpoint, and inside a shared helper, which may be called from one — the rule `pkt.zone` already follows. A redirect or a NAT action reached through a helper is refused as if written in the block. Everything else is available: every match, tables and `ident()`, counters, `log`, `rate_limit`, `remember`, `observe dns_responses` (in `@tc_egress`, § DNS-observed tables), `flow.ttl`, geoip, and conntrack, which is the bundle's one shared map — so a flow a pod's egress rule admitted is `established` when its reply is delivered to the other pod, as the example above relies on.
 
 ### Semantics
 
