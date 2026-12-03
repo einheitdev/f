@@ -54,6 +54,12 @@ RESERVED = {WORLD: "world", HOST: "host", REMOTE_NODE: "remote-node",
 
 FIRST_POD = 256
 FIRST_CIDR = 0x01000000
+# A name class of an FQDNPolicy (fqdn.py): what a DNS-observed table
+# learns an answer under, and the peer a policy table entry admits.
+# Per node, like an ipBlock's: learned and read on the node alone. Far
+# above any pod's (24 bits) or ipBlock's, and below the any-peer
+# 0xFFFFFFFF.
+FIRST_FQDN = 0xF0000000
 # The last pod identity: a VXLAN network identifier is 24 bits.
 LAST_POD = 0xFFFFFF
 # How long a label set no pod has keeps its number.
@@ -65,7 +71,8 @@ class Allocator:
   def __init__(self, path=None):
     self.path = path
     self._ids = {}
-    self._next = {"pod": FIRST_POD, "cidr": FIRST_CIDR}
+    self._next = {"pod": FIRST_POD, "cidr": FIRST_CIDR,
+                  "fqdn": FIRST_FQDN}
     if path and os.path.exists(path):
       self._load()
 
@@ -86,10 +93,11 @@ class Allocator:
   def _key(space, key):
     if space == "pod":
       return "pod:" + json.dumps(key.to_json(), sort_keys=True)
-    return f"cidr:{key}"
+    return f"{space}:{key}"
 
   def get(self, space, key):
-    """The identity of `key` in `space` ("pod" or "cidr"), made if new."""
+    """The identity of `key` in `space` ("pod", "cidr" or "fqdn"), made
+    if new."""
     k = self._key(space, key)
     if k not in self._ids:
       self._ids[k] = self._next[space]

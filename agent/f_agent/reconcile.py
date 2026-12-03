@@ -119,6 +119,12 @@ def _norm(role, entry):
     return f"{int(number)}/{_norm_addr(addr)}:{int(port)}", None
   if role == "policy":
     return _norm_policy(entry), None
+  if role == "names":
+    # `<name>=<class>`, or the file's `<name> <class>`; as fd prints it,
+    # lowercase with no trailing dot.
+    text = entry.strip()
+    key, value = text.split("=", 1) if "=" in text else text.split(None, 1)
+    return key.strip().lower().rstrip("."), int(value.strip(), 0)
   return str(int(entry.strip(), 0)), None
 
 # Protocol numbers a policy entry spells by name, as fd prints them.
@@ -198,7 +204,7 @@ def _entry(role, key, value):
 
 # The roles whose entries carry a value.
 _VALUED = ("ipcache", "cidrcache", "service", "nodes", "origin",
-           "affinity")
+           "affinity", "names")
 
 # The order tables are written in a batch of additions; removals go in
 # the reverse order. What a NetworkPolicy admits (the policy tables)
@@ -213,6 +219,7 @@ _VALUED = ("ipcache", "cidrcache", "service", "nodes", "origin",
 # way to it. The node map goes in before them: a pod on a new node is
 # reachable through the tunnel before anything names it.
 _ROLE_ORDER = {"nodes": -2, "cluster": -1, "selector": 0, "policy": 0,
+               "names": 0,
                "iso": 1,
                "backend": 2, "origin": 3, "affinity": 3, "service": 4,
                "cidrcache": 5,

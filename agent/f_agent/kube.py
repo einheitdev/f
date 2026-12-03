@@ -185,7 +185,7 @@ class Informer(threading.Thread):
 
   def __init__(self, client, path, kind, sink, page_size=500,
                watch_timeout=300, backoff=(0.5, 30.0), stop=None,
-               field_selector=None):
+               field_selector=None, optional=False):
     super().__init__(name=f"informer-{kind}", daemon=True)
     self.client = client
     self.path = path
@@ -196,6 +196,11 @@ class Informer(threading.Thread):
     self.backoff = backoff
     self.stop_event = stop or threading.Event()
     self.field_selector = field_selector
+    # A collection whose CRD may not be installed: a 404 is an empty
+    # list (said once), and the list is tried again at the longest
+    # backoff until the CRD appears.
+    self.optional = optional
+    self.missing = False
     self.resource_version = None
     self.lists = 0
     self.synced = threading.Event()
@@ -229,6 +234,7 @@ class Informer(threading.Thread):
           self.lists += 1
           self.sink(("sync", self.kind, items))
           self.resource_version = rv
+          self.missing = False
           self.synced.set()
           LOG.info("%s: listed %d, resourceVersion %s", self.kind,
                    len(items), rv)
@@ -239,10 +245,27 @@ class Informer(threading.Thread):
         self.resource_version = None
       except (OSError, ApiError, http.client.HTTPException,
               ValueError) as exc:
+        if (self.optional and isinstance(exc, ApiError)
+            and exc.status == 404):
+          self._missing()
+          self.resource_version = None
+          if self.stop_event.wait(self.backoff[1]):
+            return
+          continue
         LOG.warning("%s: %s; retrying in %.1fs", self.kind, exc, delay)
         if self.stop_event.wait(delay):
           return
         delay = min(delay * 2, self.backoff[1])
+
+  def _missing(self):
+    """An optional collection the server does not serve: none of it."""
+    if self.missing:
+      return
+    LOG.info("%s: not served (no CustomResourceDefinition); none until "
+             "it is", self.kind)
+    self.missing = True
+    self.sink(("sync", self.kind, []))
+    self.synced.set()
 
   def _watch(self):
     params = self._params(watch="1", resourceVersion=self.resource_version,

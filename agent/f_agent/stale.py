@@ -19,6 +19,9 @@ so this module does, for as long as it lasts:
     pass;
   * an ERROR line naming the reason and the policies, once per state.
 
+FQDNPolicies (fqdn.py) are policies of the same pass and are counted
+and named alike, with `FQDNPolicyNotEnforced` on each.
+
 Back in force: the gauges return to 0, a Normal Event
 `NetworkPolicyEnforced` goes on the Node, and the log says so.
 
@@ -40,6 +43,9 @@ IN_FORCE = "policy: in force:"
 # How many NetworkPolicies one state names in Events and in the log; the
 # gauge counts them all.
 MAX_NAMED = 50
+
+# How an FQDNPolicy's key is told from a NetworkPolicy's in one state.
+FQDN = "fqdn:"
 
 # What a stale reason means, for the Event and the log line.
 REASONS = {
@@ -82,6 +88,8 @@ class PolicyHealth:
     Returns the NetworkPolicies not in force, sorted.
     """
     current = {k: spec_digest(p) for k, p in cluster.policies.items()}
+    current.update({FQDN + k: spec_digest(p) for k, p in
+                    (getattr(cluster, "fqdn_policies", None) or {}).items()})
     if in_force:
       self._in_force(current)
       return []
@@ -143,14 +151,18 @@ class PolicyHealth:
       if mark in self.evented:
         continue
       self.evented.add(mark)
-      namespace, name = key.split("/", 1)
       gone = key not in current
+      kind, api = "NetworkPolicy", "networking.k8s.io/v1"
+      if key.startswith(FQDN):
+        kind, api = "FQDNPolicy", "f.einheit.dev/v1alpha1"
+        key = key[len(FQDN):]
+      namespace, name = key.split("/", 1)
       self._event(
         namespace,
-        {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
-         "namespace": namespace, "name": name},
-        "Warning", "NetworkPolicyNotEnforced",
-        f"f-agent on node {self.node_name}: {why}; this NetworkPolicy "
+        {"apiVersion": api, "kind": kind, "namespace": namespace,
+         "name": name},
+        "Warning", f"{kind}NotEnforced",
+        f"f-agent on node {self.node_name}: {why}; this {kind} "
         + ("was deleted and is still enforced there" if gone
            else "is not in force there as written")
         + ". See f-agent's log and f_agent_policy_stale.")

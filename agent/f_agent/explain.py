@@ -46,6 +46,7 @@ import json
 import os
 import sys
 
+from f_agent import fqdn
 from f_agent import identity as ids
 from f_agent import translate
 
@@ -111,10 +112,13 @@ class Provenance:
   prefix to its identity, both as the node's tables hold them.
   """
 
-  def __init__(self, cluster, idents, cidrs=None, ipv6=False, pods=None):
+  def __init__(self, cluster, idents, cidrs=None, ipv6=False, pods=None,
+               classes=None):
     self.cluster = cluster
     self.idents = dict(idents)
     self.cidrs = dict(cidrs or {})
+    # An FQDNPolicy's name class -> its pattern (the node's fqdn_names).
+    self.classes = dict(classes or {})
     # identity -> the pod keys that have it, for naming.
     self.pods = {i: sorted(v) for i, v in (pods or {}).items()}
     self._members = {}
@@ -126,7 +130,11 @@ class Provenance:
                                                  warnings, ipv6):
         table = "pol_in" if direction == "Ingress" else "pol_eg"
         self.terms[table].append(term)
-
+    self.fqdn_terms = []
+    for policy in sorted((getattr(cluster, "fqdn_policies", None) or {})
+                         .values(), key=lambda p: p.key):
+      self.fqdn_terms += fqdn.terms_for(policy, translate.PodSel.make,
+                                        warnings)
   def members(self, sel):
     """The identities a PodSel or BlockSel holds on this node."""
     name = sel.name()
@@ -153,6 +161,8 @@ class Provenance:
     for prefix, i in self.cidrs.items():
       if i == ident:
         return f"ipBlock prefix {prefix} [{ident}]"
+    if ident in self.classes:
+      return f"an address DNS named {self.classes[ident]} [{ident}]"
     return f"identity {ident}"
 
   def isolating(self, ident, direction):
@@ -172,6 +182,14 @@ class Provenance:
         policy.namespace, policy.spec.get("podSelector") or {})
       if subject.matches(key):
         out.append(policy.key)
+    if direction == "Egress":
+      for policy in sorted((getattr(self.cluster, "fqdn_policies", None)
+                            or {}).values(), key=lambda p: p.key):
+        spec = policy.spec if isinstance(policy.spec, dict) else {}
+        subject = translate.PodSel.make(
+          policy.namespace, spec.get("podSelector") or {})
+        if subject.matches(key):
+          out.append(f"FQDNPolicy {policy.key}")
     return out
 
   def admitting(self, table, entry):
@@ -193,6 +211,24 @@ class Provenance:
         continue
       if tail in translate._port_texts(t):
         out.add(f"{t.origin[0]} {t.origin[1]}" if t.origin else "?")
+    if table == "pol_eg" and tail in (f"udp/{fqdn.DNS_PORT}",
+                                      f"tcp/{fqdn.DNS_PORT}"):
+      # Every pod an FQDNPolicy isolates may ask the DNS Service.
+      key = self.idents.get(local)
+      for policy in sorted((getattr(self.cluster, "fqdn_policies", None)
+                            or {}).values(), key=lambda p: p.key):
+        spec = policy.spec if isinstance(policy.spec, dict) else {}
+        subject = translate.PodSel.make(
+          policy.namespace, spec.get("podSelector") or {})
+        if key is not None and subject.matches(key):
+          out.add(f"FQDNPolicy {policy.key} (DNS)")
+    if table == "pol_eg" and peer_t != "*":
+      pattern = self.classes.get(int(peer_t))
+      for t in self.fqdn_terms:
+        if (pattern is not None and local in self.members(t.local)
+            and fqdn.covers(t.pattern, pattern)
+            and tail in translate._port_texts(t)):
+          out.add(f"FQDNPolicy {t.origin[0]} {t.origin[1]} ({t.pattern})")
     return sorted(out)
 
 # ---------------------------------------------------------------------------
@@ -553,7 +589,14 @@ def _provenance(view, cluster):
       except ValueError:
         continue
   ipv6 = "ipcache6" in view.tables
-  return Provenance(cluster, idents, cidrs, ipv6, pods)
+  classes = {}
+  for e in view.tables.get("fqdn_names", ()):
+    k, _, v = str(e).replace(" ", "=").partition("=")
+    try:
+      classes[int(v, 0)] = k
+    except ValueError:
+      continue
+  return Provenance(cluster, idents, cidrs, ipv6, pods, classes)
 
 class Explainer:
   """Walks a described packet through every node's hooks."""
@@ -852,6 +895,12 @@ class Explainer:
       "as established wherever its first packet was; a ClientIP-affine "
       "client may be held to another backend than the one shown.",
     ]
+    if getattr(self.cluster, "fqdn_policies", None):
+      out.append(
+        "What DNS has told the pods is not modelled: an address an "
+        "FQDNPolicy allows is admitted only while a pod holds an answer "
+        "for it, and here no pod holds one. Such a destination reads as "
+        "refused unless some NetworkPolicy allows it by address.")
     exact = sorted(n for n, v in self.views.items() if v.exact)
     modelled = sorted(n for n, v in self.views.items() if not v.exact)
     if exact:
@@ -1132,7 +1181,13 @@ def list_cluster(client):
   from f_agent import kube  # noqa: PLC0415
   store = agent.Store()
   for kind, path, _f, _a in agent.RESOURCES:
-    items, _ = kube.Informer(client, path, kind, store.apply).list_all()
+    try:
+      items, _ = kube.Informer(client, path, kind, store.apply).list_all()
+    except kube.ApiError as exc:
+      # A CRD that is not installed: none of it.
+      if kind not in agent.OPTIONAL or exc.status != 404:
+        raise
+      items = []
     store.apply(("sync", kind, items))
   return store.snapshot()
 
