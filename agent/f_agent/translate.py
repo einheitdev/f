@@ -160,7 +160,7 @@ ENCRYPTION_MODES = ("none", "wireguard")
 # holds every pod in the cluster, at 30 a node 65,536 ran out at about
 # 2,100 nodes (docs/performance.md, "Cluster size"). The identity sets
 # (`ident`) are hashes, allocated whole: SELECTOR_MAX holds more label
-# sets than the cluster's numbering can (about 25,000 in its ConfigMap).
+# sets than the cluster's numbering can (about 30,000 in its ConfigMap).
 IPCACHE_MAX = 1 << 19
 CIDRCACHE_MAX = 16384
 SELECTOR_MAX = 1 << 15
