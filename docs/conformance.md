@@ -42,6 +42,19 @@ Everything else in scope runs, including the specs for limits f documents, so th
 
 ## Results
 
+Run 2026-12-03, branch `integrate-082`: master at `501be5f` (0.8.2, IPv6 table keys in `fwl_v6_key`) with `explain` (drop records v2 carrying `policy_id`) and `wireguard` (`encryption: wireguard`) merged, Kubernetes v1.37.0, no kube-proxy, `docker.io/library/f:int082` and `f-compiler:int082`: the released `ghcr.io/einheitdev/f:0.8.1` with the branch's `fd`, `fctl` and `f-cni` built on the host with the release preset and Debian 13's `loopback` plugin, and the released `f-compiler:0.8.1` with the branch's `fwl` and `f_agent` packages and the host's `wg`.
+
+| cluster | NetworkPolicy | Services | DualStack |
+|---|---|---|---|
+| `--dual-stack`, `routing: native` | 46 passed, 0 failed | 47 passed, 0 failed | 22 passed, 0 failed |
+| `--dual-stack --routing tunnel` | 46 passed, 0 failed | 47 passed, 0 failed | 22 passed, 0 failed |
+| `--ipv6-only`, `routing: native` | 46 passed, 0 failed | 47 passed, 0 failed | - |
+| `--dual-stack --routing tunnel --encryption wireguard` | 46 passed, 0 failed | 47 passed, 0 failed | 22 passed, 0 failed |
+
+Skipped as in the runs below (SCTP, `[Disruptive]`, three schedulable nodes). With `--encryption wireguard` every node had `f_wg` at MTU 1440, rules 2490-2492 into table 249 and `rp_filter` 0 on `f_wg` alone; the tunnel gives way to WireGuard, so no `f_vxlan`. The kind scripts that wait for `policy: in force:`: `kind_cni.py` 9/9, `kind_dualstack.py` 16/16 (D4, the IPv6 ipBlock, among them), `kind_encap.py` 9/9, `kind_masq.py` 9/9 and with `--dual-stack` 17/17, `kind_observe.py` 7/7, `kind_services.py` 9/9; `tests/system/test_wireguard.py` 11/11 under tcx and under clsact.
+
+The stack: the agent's policy for a dual-stack node with ipBlocks of both families, in the 32 shapes of native and tunnel routing, NodePorts, drop events, origins and affinity, in the clear and with `encryption: wireguard`, loads in all 32 (every object, each in a netns with a bpffs of its own). Neither branch adds to any program's frame: the pods' `@tc_ingress` is 456 bytes (464 rounded) with `fwl_frag_note`'s 48 beneath it, exactly the verifier's 512, as on master; `@tc_egress` 344 + 48, the uplink's 376 and 328. `agent/tests/test_stack_budget.py` now holds the widest shapes to 512, measured from the objects without privilege. Two-node kind clusters need `fs.inotify.max_user_instances` above this machine's 128 (systemd in the node: "Failed to create control group inotify object: Too many open files"); it was 512 for the run and 128 again after.
+
 Run 2026-12-02, the 0.8.2 release check: branch `rel082` (master at `f7b71e9`, with NetworkPolicy as policy tables, incremental Service planning and the 4-tuple reuse fix, plus the two fixes below), Kubernetes v1.37.0, no kube-proxy, `docker.io/library/f:rel082` and `f-compiler:rel082`: the released `ghcr.io/einheitdev/f:0.8.1` with the branch's `fd`, `fctl` and `f-cni` built on the host with the release preset and Debian 13's `loopback` plugin at `/usr/lib/f/cni/loopback`, and the released `f-compiler:0.8.1` with the branch's `fwl` and `f_agent` packages.
 
 | cluster | NetworkPolicy | Services | DualStack |
