@@ -610,10 +610,12 @@ spec:
   policy: |
     endpoints uplink
 
-    # What arrives at the node from the wire.
+    # What arrives at the node from the wire: SSH from the site's
+    # addresses of either family, and from nowhere else.
     @tc_ingress(uplink)
+    allow if pkt.src_ip in 10.0.0.0/8
+    allow if pkt.src_ip6 in fd00::/8
     drop if pkt.proto == tcp and pkt.dst_port == 22
-      and not pkt.src_ip in 10.0.0.0/8
   tests:
     - name: ssh from the internet
       hook: tc_ingress
@@ -623,7 +625,17 @@ spec:
       hook: tc_ingress
       test_packet: {builder: 'tcp(src_ip="10.1.2.3", dst_ip="10.0.0.2", dst_port=22, syn=true)'}
       expected: {bpf_action: allow}
+    - name: ssh over IPv6 from the internet
+      hook: tc_ingress
+      test_packet: {builder: 'tcp6(src_ip="2001:db8::7", dst_ip="fd00::2", dst_port=22, syn=true)'}
+      expected: {bpf_action: drop}
+    - name: ssh over IPv6 from the site
+      hook: tc_ingress
+      test_packet: {builder: 'tcp6(src_ip="fd00:1::3", dst_ip="fd00::2", dst_port=22, syn=true)'}
+      expected: {bpf_action: allow}
 ```
+
+Each family needs saying. FWL makes a comparison on an address the packet does not carry false, and its `not` true: `drop if pkt.proto == tcp and pkt.dst_port == 22 and not pkt.src_ip in 10.0.0.0/8` alone, in a program that reads no IPv6 field, leaves SSH over IPv6 open from anywhere (such a program does not parse IPv6), and beside a rule that reads `pkt.src_ip6` it drops SSH over IPv6 from everywhere, the site included. `allow if` at the top -- which exempts from this policy's later rules, nothing more ([the precedence](#how-it-composes-the-precedence)) -- names each family's site once.
 
 ### The program
 
