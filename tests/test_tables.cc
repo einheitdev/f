@@ -788,6 +788,93 @@ TEST_F(TableBpfTest, AReplaceOfAFullTableFitsInTheMap) {
   EXPECT_FALSE(Covers("10.0.0.2"));
 }
 
+auto FqdnSpec() -> TableSpec {
+  TableSpec s;
+  s.name = "names";
+  s.shape = f::TableKeyShape::kFqdn;
+  s.valued = true;
+  s.max_entries = 64;
+  s.writable = true;
+  return s;
+}
+
+// The trie key fwl writes for a name (table_entries.fqdn_key_bytes):
+// the prefix length, then `data` and zeros to 256 bytes.
+auto FqdnBytes(uint32_t plen, std::string_view data) -> TableKey {
+  TableKey key(260, 0);
+  std::memcpy(key.data(), &plen, 4);
+  std::memcpy(key.data() + 4, data.data(), data.size());
+  return key;
+}
+
+TEST(FqdnKind, KeyLayoutMatchesFwl) {
+  // fwl/tests/unit/test_dns_observe.py pins the same bytes.
+  const auto s = FqdnSpec();
+  EXPECT_EQ(f::ParseTableKey("www.example.com", s).value(),
+            FqdnBytes(128, std::string_view("moc.elpmaxe.www\0", 16)));
+  EXPECT_EQ(f::ParseTableKey("*.example.com", s).value(),
+            FqdnBytes(96, "moc.elpmaxe."));
+  EXPECT_EQ(f::ParseTableKey("*", s).value(), FqdnBytes(0, ""));
+  EXPECT_EQ(f::ParseTableKey("A.B", s).value(),
+            FqdnBytes(32, std::string_view("b.a\0", 4)));
+  EXPECT_EQ(f::TableKindName(s), "fqdn");
+  EXPECT_EQ(f::TableKeySize(s), 260u);
+}
+
+TEST(FqdnKind, CanonicalFormsRoundTrip) {
+  const auto s = FqdnSpec();
+  for (const char* text :
+       {"www.example.com=7", "*.example.com=8", "*=9",
+        "_sip._tcp.example.com=3", "a-b.c=4294967295"}) {
+    auto row = f::ParseTableRow(text, s);
+    ASSERT_TRUE(row.has_value()) << text << ": " << row.error();
+    EXPECT_EQ(f::FormatTableRow(s, *row), text);
+    EXPECT_EQ(f::CanonicalTableKey(s, row->key), row->key) << text;
+  }
+  // One name, one spelling: case and a trailing dot fold away.
+  EXPECT_EQ(f::ParseTableKey("WWW.Example.COM.", s).value(),
+            f::ParseTableKey("www.example.com", s).value());
+  // Bytes past the prefix are not the node's.
+  auto stray = FqdnBytes(96, "moc.elpmaxe.xyz");
+  EXPECT_EQ(f::CanonicalTableKey(s, stray), FqdnBytes(96, "moc.elpmaxe."));
+  EXPECT_EQ(f::FormatTableKey(s, stray), "*.example.com");
+}
+
+TEST(FqdnKind, RefusesWhatIsNoName) {
+  const auto s = FqdnSpec();
+  for (const char* bad :
+       {"www.example.com", "www.example.com=0", "www..example.com=1",
+        "ww*w.example.com=1", "*.*.example.com=1", "a b.com=1", ".=1",
+        "x.y=z"}) {
+    EXPECT_FALSE(f::ParseTableRow(bad, s).has_value()) << bad;
+  }
+  // A label of 64, a name of 254.
+  std::string long_label = "a." + std::string(64, 'b') + ".com=1";
+  EXPECT_FALSE(f::ParseTableRow(long_label, s).has_value());
+  std::string long_name;
+  for (int i = 0; i < 29; ++i) long_name += "abcdefgh.";
+  long_name.pop_back();
+  EXPECT_FALSE(f::ParseTableRow(long_name + "=1", s).has_value());
+}
+
+TEST(DnsKind, IsLearnedAndNamesItsKey) {
+  TableSpec s;
+  s.name = "resolved";
+  s.shape = f::TableKeyShape::kDns;
+  s.learned = true;
+  s.valued = true;
+  EXPECT_EQ(f::TableKindName(s), "dns");
+  EXPECT_EQ(f::TableKeySize(s), 24u);
+  EXPECT_FALSE(f::ParseTableKey("192.0.2.1", s).has_value());
+  TableKey key(24, 0);
+  key[0] = 7;
+  key[4] = 4;
+  key[8] = 192;
+  key[10] = 2;
+  key[11] = 10;
+  EXPECT_EQ(f::FormatTableKey(s, key), "7/192.0.2.10");
+}
+
 auto PolicySpec() -> TableSpec {
   TableSpec s;
   s.name = "netpol";

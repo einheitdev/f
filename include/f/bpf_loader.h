@@ -117,6 +117,16 @@ enum class TableKeyShape : uint8_t {
   /// protocol and any port, 72 + p a port block of p prefix bits. One
   /// kind for both families: the key holds identities, not addresses.
   kPolicy,
+  /// `fqdn`: DNS names and wildcards, each valued with a name class
+  /// (a u32 identity, never 0), an LPM trie keyed {__u32 prefixlen;
+  /// __u8 name[256]} with the name written backwards: `www.example.com`
+  /// is `moc.elpmaxe.www` and a NUL, `*.example.com` is `moc.elpmaxe.`,
+  /// `*` is nothing (docs/FWL_V04_SPEC.md § DNS-observed tables).
+  kFqdn,
+  /// `dns`: learned by `observe dns_responses`, never fed: an LRU hash
+  /// keyed {__u32 ifindex; __u32 family; __u8 addr[16]} valued {__u64
+  /// expires (ktime ns); __u32 name class; __u32 pad}.
+  kDns,
 };
 
 /// The kernel key bytes of one table entry. Order is the map's own.

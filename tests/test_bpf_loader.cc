@@ -272,6 +272,55 @@ TEST_F(TableSpecTest, ParsesATableTheRulesWrite) {
   EXPECT_TRUE(s.source.empty());
 }
 
+TEST_F(TableSpecTest, ParsesADnsObservedTableAndItsNames) {
+  // `kind = dns` is learned by `observe dns_responses` and valued with
+  // a name class; its `names` table is a fed `kind = fqdn` one.
+  WriteManifest(R"({
+  "tables": {
+    "names": {
+      "id": 0, "map": "fwl_tbl_0", "kind": "fqdn", "value": "ident",
+      "max": 64, "source": "/var/lib/f/tables/names.txt", "ttl": null,
+      "writable": true, "lifetime": "external", "referenced": true
+    },
+    "resolved": {
+      "id": 1, "map": "fwl_dnl_dc676b4", "kind": "dns", "value": "ident",
+      "max": 1024, "source": null, "ttl": 300, "writable": false,
+      "lifetime": "learned", "referenced": true, "names": "names",
+      "ttl_min": 5
+    }
+  }
+})");
+  auto specs = ParseTableSpecs(scratch_.string());
+  ASSERT_TRUE(specs.has_value()) << specs.error().message;
+  ASSERT_EQ(specs->size(), 2u);
+  for (const auto& s : *specs) {
+    if (s.name == "names") {
+      EXPECT_EQ(s.shape, TableKeyShape::kFqdn);
+      EXPECT_TRUE(s.valued);
+      EXPECT_FALSE(s.learned);
+      EXPECT_TRUE(s.writable);
+    } else {
+      EXPECT_EQ(s.shape, TableKeyShape::kDns);
+      EXPECT_TRUE(s.learned);
+      EXPECT_EQ(s.ttl_s, 300u);
+      EXPECT_EQ(s.map_name, "fwl_dnl_dc676b4");
+    }
+  }
+}
+
+TEST_F(TableSpecTest, RefusesAFedDnsTable) {
+  WriteManifest(R"({
+  "tables": {
+    "resolved": {
+      "id": 1, "map": "fwl_tbl_1", "kind": "dns", "value": "ident",
+      "max": 1024, "source": "/x", "lifetime": "external",
+      "referenced": true
+    }
+  }
+})");
+  EXPECT_FALSE(ParseTableSpecs(scratch_.string()).has_value());
+}
+
 TEST_F(TableSpecTest, ParsesAnOriginTableOfEitherFamily) {
   // A frontend table's origins: an LPM trie keyed by a service number
   // and a prefix, valued with the number its sources reach.

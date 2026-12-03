@@ -1257,7 +1257,8 @@ auto EngineInit(Engine& e,
       // what the policy itself remembered, keyed by a field a rule
       // named -- calling that flow-keyed in the log is a small lie in
       // the one place an operator looks to find out what survived.
-      const bool learned = name.starts_with("fwl_lrn_");
+      const bool learned =
+          name.starts_with("fwl_lrn_") || name.starts_with("fwl_dnl_");
       spdlog::info("Cold-boot: adopted pinned '{}' ({}, definition "
                    "matches this bundle).", name,
                    learned ? "what the policy remembered"
