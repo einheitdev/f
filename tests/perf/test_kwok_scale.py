@@ -267,3 +267,40 @@ def test_identity_reads():
   assert capped["rest_per_s"] == 0.1 and capped["churn_per_s"] == 0.1
   e = ks.api_estimate({}, {}, {}, 2**20, ks.identity_reads(step))
   assert e["identity_churn_mibps"] == pytest.approx(2000)
+
+def test_identity_reads_when_watched():
+  """Watched, the map is never read on a timer: what an agent is sent
+  is in the watch figures."""
+  step = {"identity_cm_bytes": 1000, "rest": {"passes_per_s": 0.2},
+          "churn": {"passes_per_s": 2.0}}
+  got = ks.identity_reads(step, refresh=10.0, watch=True)
+  assert got["rest_per_s"] == 0 and got["churn_per_s"] == 0
+
+def test_configmap_gets_counts_single_object_gets_only():
+  text = "\n".join([
+      'apiserver_request_total{code="200",resource="configmaps",'
+      'scope="resource",verb="GET"} 7',
+      'apiserver_request_total{code="404",resource="configmaps",'
+      'scope="resource",verb="GET"} 1',
+      'apiserver_request_total{code="200",resource="configmaps",'
+      'scope="namespace",verb="LIST"} 50',
+      'apiserver_request_total{code="200",resource="pods",'
+      'scope="resource",verb="GET"} 99',
+      'apiserver_response_sizes_sum{resource="configmaps",'
+      'scope="resource",verb="GET"} 4096',
+      'apiserver_response_sizes_sum{resource="configmaps",'
+      'scope="cluster",verb="WATCH"} 1e9',
+  ])
+  assert ks.configmap_gets(ks.parse_metrics(text)) == (8, 4096)
+
+def test_watch_mibps_of_one_watch():
+  w = {"watch": {"identities": {"events": 2, "bytes": 2**20,
+                                "seconds": 10.0}}}
+  assert ks.watch_mibps(w, "identities", 100) == pytest.approx(10.0)
+  assert ks.watch_mibps(w, "pods", 100) is None
+  assert ks.watch_mibps({}, "identities", 100) is None
+
+def test_with_query_adds_to_a_query_the_path_has():
+  assert ks.with_query("/api/v1/pods", {"limit": 1}) == "/api/v1/pods?limit=1"
+  assert ks.with_query("/x?fieldSelector=a%3Db", {"limit": 1}) == (
+      "/x?fieldSelector=a%3Db&limit=1")

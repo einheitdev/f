@@ -123,7 +123,8 @@ Every name starts with `f_`. A counter ends in `_total` and starts at zero when 
 | metric | type | labels | meaning |
 |---|---|---|---|
 | `f_agent_info` | gauge | `node`, `routing`, `identities` | always 1; how the agent is configured |
-| `f_agent_syncs_total` | counter | `result` (`ok`, `failed`) | reconciliation passes; a pass runs on every API event and at least every 5 s |
+| `f_agent_syncs_total` | counter | `result` (`ok`, `failed`) | reconciliation passes; a pass runs on every API event and at least every 5 s, where with nothing changed it is a check (`f_agent_checks_total`) |
+| `f_agent_checks_total` | counter | | passes at rest: nothing the agent watches changed, so instead of translating the cluster it checked fd's endpoints, the node's devices, routes and CNI configuration; a full pass still runs every 5 minutes (`--full-resync`) |
 | `f_agent_last_sync_success_timestamp_seconds` | gauge | | Unix time of the last pass that brought `fd` to the cluster |
 | `f_agent_last_sync_age_seconds` | gauge | | seconds since that pass, at this scrape; absent before the first |
 | `f_agent_compiles_total` | counter | `result` (`ok`, `compile_failed`, `load_failed`) | policy compiles: only when the node's configuration, the cluster's address families or its Services' features change, never for pod churn or a NetworkPolicy |
@@ -145,7 +146,7 @@ Every name starts with `f_`. A counter ends in `_total` and starts at zero when 
 | `f_agent_service_table_wanted` | gauge | `table` | the entries each Services table would hold with every Service in it |
 | `f_agent_services_unprogrammed` | gauge | | Services left out of this node's tables because a table at `services-max` cannot hold them; each also has a Warning Event `NotTranslated` |
 | `f_agent_wireguard_peers` | gauge | | with `encryption: wireguard`, the other nodes this node's device has as peers; fewer than the other nodes means one has not published its key yet (the agent's log names it), and its pods are unreachable from this node's ([kubernetes.md](kubernetes.md#encryption-between-nodes)) |
-| `f_agent_last_sync_seconds` | gauge | | how long the last pass took, translation and table writes |
+| `f_agent_last_sync_seconds` | gauge | | how long the last pass took: translation and table writes, or a check at rest |
 | `f_agent_scrape_errors_total` | counter | `what` | scrapes that could not read part of `fd`'s state (`status`, `endpoints`, `tables`, `counters`) |
 
 ### Drop events

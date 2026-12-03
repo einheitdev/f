@@ -91,6 +91,10 @@ WATCHED = (
     ("nodes", "/api/v1/nodes"),
     ("services", "/api/v1/services"),
     ("endpointslices", "/apis/discovery.k8s.io/v1/endpointslices"),
+    # The identity numbering, one object by name (f-agent since it is
+    # watched rather than read every 10 s).
+    ("identities", "/api/v1/namespaces/kube-system/configmaps?"
+     "fieldSelector=metadata.name%3Df-identities"),
 )
 KIND_CONFIG = """kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
@@ -142,7 +146,7 @@ AGENT_GAUGES = (
     "f_agent_policy_stale", "f_agent_policy_stale_policies",
     "f_agent_syncs_total", "f_agent_compiles_total",
     "f_agent_table_entries_written_total", "f_agent_table_batches_total",
-    "f_agent_selectors",
+    "f_agent_selectors", "f_agent_checks_total",
 )
 SYNC_LINE = re.compile(
     r"sync: (COMPILED|no compile), (\d+) table entries written, (\d+) "
@@ -467,16 +471,42 @@ def api_estimate(lists, watch_rest, watch_churn, agents, identities=None):
       "events_churn_per_s": rate(watch_churn, "events") * agents,
   }
 
-def identity_reads(step, refresh=None):
+def identity_reads(step, refresh=None, watch=False):
   """How often one agent reads kube-system/f-identities whole: every
-  pass (`refresh` None, f-agent before --identity-refresh), or at most
-  every `refresh` seconds."""
+  pass (`refresh` None, f-agent before --identity-refresh), at most
+  every `refresh` seconds, or never once it is watched (`watch`; what
+  it is sent then is in the watch figures, as `identities`)."""
   def per_s(window):
+    if watch:
+      return 0.0
     passes = window["passes_per_s"]
     return passes if refresh is None else min(passes, 1.0 / refresh)
   return {"bytes": step["identity_cm_bytes"],
           "rest_per_s": per_s(step["rest"]),
           "churn_per_s": per_s(step["churn"])}
+
+def configmap_gets(samples):
+  """(requests, bytes) of the GETs of a single ConfigMap the API server
+  has answered, from its /metrics: every client's, the agents' reads of
+  kube-system/f-identities among them."""
+  count = size = 0.0
+  for name, labels, value in samples:
+    if (labels.get("resource") != "configmaps" or labels.get("verb") != "GET"
+        or labels.get("scope", "resource") != "resource"):
+      continue
+    if name == "apiserver_request_total":
+      count += value
+    elif name == "apiserver_response_sizes_sum":
+      size += value
+  return count, size
+
+def watch_mibps(window, kind, agents):
+  """MiB/s the API server writes to `agents` agents on one watch, from
+  one window's count of it; None when it was not watched."""
+  w = (window.get("watch") or {}).get(kind)
+  if not w or not w["seconds"]:
+    return None
+  return w["bytes"] / w["seconds"] * agents / 2**20
 
 # --- Pure parts: the report ---------------------------------------------
 
@@ -529,6 +559,8 @@ def report(doc):
                  lambda s: _fmt(s["churn"]["agent_cores"])))
   out.append(row("passes a second at rest",
                  lambda s: _fmt(s["rest"]["passes_per_s"])))
+  out.append(row("of which checks, translating nothing",
+                 lambda s: _fmt(s["rest"]["checks_per_s"])))
   out.append(row("passes a second, churning",
                  lambda s: _fmt(s["churn"]["passes_per_s"])))
   out.append(row("the last pass, sampled at rest, ms",
@@ -582,6 +614,19 @@ def report(doc):
                  lambda s: _fmt(s["api"]["identity_rest_mibps"], "{:.1f}")))
   out.append(row("its reads, MiB/s, pods churning",
                  lambda s: _fmt(s["api"]["identity_churn_mibps"], "{:.1f}")))
+  out.append(row("its watch, MiB/s, at rest", lambda s: _fmt(watch_mibps(
+      s["rest"], "identities", s["api"]["agents"]), "{:.2f}")))
+  out.append(row("its watch, MiB/s, pods churning", lambda s: _fmt(
+      watch_mibps(s["churn"], "identities", s["api"]["agents"]), "{:.2f}")))
+  out += ["", "**API server, measured** (its /metrics: every client, two "
+          "agents among them)", "", head, rule]
+  out.append(row("ConfigMap GETs a second, at rest",
+                 lambda s: _fmt(s["rest"]["cm_gets_per_s"])))
+  out.append(row("ConfigMap GETs a second, pods churning",
+                 lambda s: _fmt(s["churn"]["cm_gets_per_s"])))
+  out.append(row("ConfigMap GET KiB/s, pods churning",
+                 lambda s: _fmt(s["churn"]["cm_get_bytes_per_s"] / 1024,
+                                "{:.1f}")))
   return "\n".join(out)
 
 # --- The API ------------------------------------------------------------
@@ -670,7 +715,7 @@ class Api:
       q = {"limit": page}
       if token:
         q["continue"] = token
-      raw = self.call("GET", f"{path}?{urllib.parse.urlencode(q)}", raw=True)
+      raw = self.call("GET", with_query(path, q), raw=True)
       size += len(raw)
       doc = json.loads(raw)
       items += len(doc.get("items") or [])
@@ -678,6 +723,10 @@ class Api:
       if not token:
         return {"items": items, "bytes": size,
                 "seconds": time.monotonic() - t0}
+
+def with_query(path, query):
+  """`path` with `query` ({name: value}) added to any it has."""
+  return path + ("&" if "?" in path else "?") + urllib.parse.urlencode(query)
 
 def collection_path(obj):
   """The collection an object is created in."""
@@ -710,13 +759,12 @@ class WatchCounter(threading.Thread):
   def run(self):
     while not self.stop.is_set():
       try:
-        rv = self.api.call("GET", f"{self.path}?limit=1")["metadata"][
-            "resourceVersion"]
-        q = urllib.parse.urlencode({"watch": "1", "resourceVersion": rv,
-                                    "allowWatchBookmarks": "true",
-                                    "timeoutSeconds": "300"})
+        rv = self.api.call("GET", with_query(self.path, {"limit": 1}))[
+            "metadata"]["resourceVersion"]
+        q = {"watch": "1", "resourceVersion": rv,
+             "allowWatchBookmarks": "true", "timeoutSeconds": "300"}
         c = self.api.conn(timeout=330)
-        c.request("GET", f"{self.path}?{q}",
+        c.request("GET", with_query(self.path, q),
                   headers={"Accept": "application/json"})
         r = c.getresponse()
         while not self.stop.is_set():
@@ -1055,6 +1103,11 @@ class Bench:
                            "window_s": args.window},
                 "steps": [], "errors": []}
 
+  def api_metrics(self):
+    """The API server's /metrics, parsed."""
+    return parse_metrics(self.api.call("GET", "/metrics", raw=True).decode(
+        errors="replace"))
+
   def save(self):
     """Write the results so far."""
     pathlib.Path(self.args.out).write_text(json.dumps(self.doc, indent=1))
@@ -1064,6 +1117,7 @@ class Bench:
     runs alongside (churn) and its result is returned too."""
     pid = self.host.agent_pid()
     t0 = time.time()
+    a0 = configmap_gets(self.api_metrics())
     m0 = metric_values(self.host.metrics())
     p0 = self.host.proc(pid)
     s0 = self.host.summary()
@@ -1093,7 +1147,10 @@ class Bench:
     p1 = self.host.proc(pid)
     s1 = self.host.summary()
     m1 = metric_values(self.host.metrics())
+    a1 = configmap_gets(self.api_metrics())
     dt = time.time() - t0
+    checks = (m1.get("f_agent_checks_total", 0)
+              - m0.get("f_agent_checks_total", 0))
     syncs = sum(v for k, v in m1.items() if k.startswith("f_agent_syncs"))
     syncs -= sum(v for k, v in m0.items() if k.startswith("f_agent_syncs"))
     failed = sum(v for k, v in m1.items() if k.startswith("f_agent_syncs")
@@ -1113,7 +1170,10 @@ class Bench:
         "agent_container_cores": cpu_ct.get("agent"),
         "fd_container_cores": cpu_ct.get("fd"),
         "passes_per_s": syncs / dt,
+        "checks_per_s": checks / dt,
         "failed_per_s": failed / dt,
+        "cm_gets_per_s": (a1[0] - a0[0]) / dt,
+        "cm_get_bytes_per_s": (a1[1] - a0[1]) / dt,
         "sync_ms": summarize([ms for ms, *_ in lines]),
         "sync_lines": len(lines),
         "last_sync_ms": summarize(None if v is None else v * 1000
@@ -1314,7 +1374,8 @@ class Bench:
         raw=True))
     res["api"] = api_estimate(
         res["lists"], res["rest"]["watch"], res["churn"]["watch"],
-        nodes + 2, identity_reads(res, self.args.identity_refresh))
+        nodes + 2, identity_reads(res, self.args.identity_refresh,
+                                  self.args.identity_watch))
     log(f"  done: {json.dumps({k: res[k] for k in ('tables', 'errors')})}")
     return res
 
@@ -1359,6 +1420,9 @@ def main(argv=None):
                  help="the agent's --identity-refresh, for the estimate "
                  "of its reads of kube-system/f-identities (default: "
                  "it reads it every pass)")
+  p.add_argument("--identity-watch", action="store_true",
+                 help="the agent watches kube-system/f-identities and "
+                 "never reads it on a timer (f-agent since agent-idle)")
   args = p.parse_args(argv)
   if args.cmd == "report":
     doc = json.loads(pathlib.Path(args.file).read_text())
