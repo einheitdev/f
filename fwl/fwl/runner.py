@@ -20,6 +20,7 @@ from typing import Any
 
 from . import (
   analyzer, ast, bpf_runner, drop_abi, emitter, endpoint_oracle,
+  handoff_oracle,
   interpreter, log_abi,
   tunnel_oracle,
   netns_oracle,
@@ -351,6 +352,27 @@ def _masq_zone(program: ast.Program) -> ast.EndpointsDecl | None:
 def _tunnel_zone(program: ast.Program) -> ast.EndpointsDecl | None:
   """The zone of a one-block program, when it is a tunnel's."""
   return analyzer.tunnel_zone(program, program.programs[0])
+
+
+def _handoff_zone(program: ast.Program) -> ast.EndpointsDecl | None:
+  """The zone of a one-block program, when it is a handoff zone's."""
+  return analyzer.handoff_zone(program, program.programs[0])
+
+
+def _check_handoff(expected: dict, handed, stats: dict | None,
+                   oracle: str) -> str | None:
+  """Compare `handed_to` (one interface, or `none`) and `handoff_stats`
+  (the complete set of slots moved) against the .pkt."""
+  want = expected.get("handed_to")
+  got = handed or "none"
+  if want is not None and str(want) != got:
+    return f"handed_to: expected {want}, got {got} ({oracle})"
+  want_stats = expected.get("handoff_stats")
+  if want_stats is not None and stats is not None and (
+      dict(stats) != dict(want_stats)):
+    return (f"handoff_stats: expected {dict(want_stats)}, got "
+            f"{dict(stats)} ({oracle})")
+  return None
 
 
 def _carried_of(mark: int | None) -> int | None:
@@ -702,6 +724,11 @@ def _interpreter_oracle(
      else case.carried_ident), "interpreter")
   if tun_diff:
     return OracleResult("interpreter", "fail", tun_diff)
+  if _handoff_zone(program) is not None:
+    hand_diff = _check_handoff(case.expected, result.handed_to,
+                               result.handoff_stats, "interpreter")
+    if hand_diff:
+      return OracleResult("interpreter", "fail", hand_diff)
   svc_diff = _check_services(
     case.expected, result.service_stats, _interp_flows(svc_state),
     "interpreter")
@@ -912,6 +939,10 @@ def _bpf_oracle(
   # address maps.
   masq = _masq_zone(program)
   tun = _tunnel_zone(program)
+  if _handoff_zone(program) is not None:
+    map_init.pop(emitter.ENDPOINT_MAP, None)
+    return _handoff_bpf_oracle(case, expected, c_source, map_init,
+                               endpoints)
   if masq is not None or (tun is not None
                           and case.hook == ast.HOOK_TC_EGRESS):
     map_init.update(_endpoint_addr_map_init(c_source, endpoints))
@@ -1108,6 +1139,57 @@ def _bpf_oracle(
                              "bpf")
     if drop_diff:
       return OracleResult("bpf", "fail", drop_diff)
+  return OracleResult("bpf", "pass", "")
+
+
+def _handoff_bpf_oracle(case: pkt.PktCase, expected: interpreter.XdpAction,
+                        c_source: str, map_init: dict,
+                        endpoints: tuple) -> OracleResult:
+  """A handoff zone's program on an L3 device (`handoff_oracle`): the
+  case's packet without its Ethernet header, as WireGuard delivers it."""
+  if case.packet.raw[12:14] == b"\x81\x00":
+    return OracleResult("bpf", "error", "a handoff case's packet is the "
+                        "IP datagram of its frame: no VLAN tag")
+  try:
+    result = handoff_oracle.run(c_source, case.packet.raw[14:], map_init,
+                                endpoints)
+  except bpf_runner.BpfUnavailable as exc:
+    try:
+      bpf_runner.check_compiles(c_source)
+    except subprocess.CalledProcessError as cexc:
+      return OracleResult(
+        "bpf", "fail", "clang failed to compile emitter output:\n"
+        + cexc.stderr.decode("utf-8", "replace"))
+    return OracleResult("bpf", "skip", f"handoff oracle unavailable "
+                        f"({exc}); clang compile passed")
+  except subprocess.CalledProcessError as exc:
+    return OracleResult("bpf", "fail", "clang failed:\n"
+                        + exc.stderr.decode("utf-8", "replace"))
+  except netns_oracle.NetnsError as exc:
+    return OracleResult("bpf", "fail", str(exc))
+  if result.other_host:
+    return OracleResult(
+      "bpf", "fail", f"handed to {', '.join(result.other_host)} addressed "
+      f"to another host: that stack drops the frame (bpf)")
+  if len(result.handed) > 1:
+    return OracleResult("bpf", "fail", f"handed to {result.handed} (bpf)")
+  diff = _check_handoff(case.expected,
+                        result.handed[0] if result.handed else None,
+                        result.handoff_stats, "bpf")
+  if diff:
+    return OracleResult("bpf", "fail", diff)
+  if result.action != expected:
+    return OracleResult(
+      "bpf", "fail", f"expected {expected.value}, got {result.action.value}")
+  want_op = case.expected.get("output_packet")
+  if want_op is not None:
+    got = _decode_output_packet(result.output_packet)
+    op_diff = _check_output_packet(want_op, got, "bpf")
+    if op_diff:
+      return OracleResult("bpf", "fail", op_diff)
+    csum_diff = _checksum_diag(result.output_packet)
+    if csum_diff:
+      return OracleResult("bpf", "fail", csum_diff)
   return OracleResult("bpf", "pass", "")
 
 

@@ -1,0 +1,73 @@
+name: "a mapping whose ports are the packet's swapped is not its mapping"
+source_fw: |
+  table cluster {
+    kind = cidr4
+    max = 256
+    source = "/var/lib/f/tables/cluster.txt"
+    writable = true
+  }
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table services6 {
+    kind = service6
+    max = 64
+    backends = svc_backends6
+    source = "/var/lib/f/tables/services6.txt"
+    writable = true
+  }
+  table svc_backends6 {
+    kind = backend6
+    max = 256
+    source = "/var/lib/f/tables/svc_backends6.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services services6 = services6 }
+  endpoints uplink { services = services services6 = services6 source_check = off masquerade = cluster snat_remote = on }
+
+  # f-agent's node with `encryption: wireguard` and NodePorts: replies
+  # of the flows the uplink sent on to other nodes come back through
+  # the WireGuard device, which hands them to the uplink.
+  endpoints wg { handoff = uplink }
+
+  @tc_ingress(uplink)
+  allow
+
+hook: tc_ingress
+ingress_zone: wg
+endpoints:
+  - ifname: vpod
+    addrs: ["10.244.0.10", "fd00:10:244::10"]
+    mac: "02:00:00:00:01:02"
+    host_mac: "02:00:00:00:01:01"
+    ident: 256
+    zone: pods
+  - ifname: eth0
+    addrs: ["172.18.0.3", "fc00:f853:ccd:e793::3"]
+    mac: "02:42:ac:12:00:03"
+    host_mac: "02:42:ac:12:00:fe"
+    ident: 1
+    zone: uplink
+state:
+  nat:
+    mappings:
+      - {proto: tcp, src_ip: "10.244.1.20", dst_ip: "172.18.0.3", src_port: 61703, dst_port: 8080, new_ip: "203.0.113.5", new_port: 51000, nat_type: dnat}
+
+test_packet:
+  builder: tcp(src_ip="10.244.1.20", dst_ip="172.18.0.3", src_port=8080, dst_port=61703, ack=true)
+
+expected:
+  bpf_action: allow
+  handed_to: none
+  handoff_stats: {}

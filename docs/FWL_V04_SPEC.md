@@ -2903,6 +2903,81 @@ The interpreter models both steps from this section (`interpreter.decapsulate`, 
 
 What the oracles cannot prove: that the stamp survives from the device to the pod's veth across `fd`'s real attachment, routing between real nodes, MTU and GSO, or the agent's node map. `tests/system/test_encap.py` runs the real `fd` on two nodes joined only by a router: 10/10 under tcx and clsact.
 
+## Handoff -- replies that arrive on an L3 device
+
+With `snat_remote` (§ Masquerade) a node's uplink sends a NodePort flow on to a backend on another node from its own address, at a port of the masquerade's, and translates the reply back when it arrives. With WireGuard between the nodes (`docs/kubernetes.md` § Encryption between nodes) the backend's node should send that reply back through its WireGuard device rather than in the clear -- but then it arrives on the first node's WireGuard device, addressed to the node itself, and never meets the uplink's `@tc_ingress`, which alone holds the translation back. The stack would deliver it locally, to no socket. A handoff zone puts it where it belongs.
+
+### Construct
+
+```fwl
+table cluster {
+  kind = cidr4
+  max = 4096
+  source = "/var/lib/f/tables/cluster.txt"
+  writable = true
+}
+
+table services {
+  kind = service
+  max = 4096
+  backends = svc_backends
+  source = "/var/lib/f/tables/services.txt"
+  writable = true
+}
+
+table svc_backends {
+  kind = backend
+  max = 65536
+  source = "/var/lib/f/tables/svc_backends.txt"
+  writable = true
+}
+
+endpoints uplink { services = services source_check = off masquerade = cluster snat_remote = on }
+endpoints wg { handoff = uplink }
+
+@tc_ingress(uplink)
+allow
+```
+
+- `handoff = <endpoints zone>` names the zone the replies are handed to: another endpoints zone that translates addresses (`masquerade`, `masquerade6` or `snat_remote`) and is not a handoff zone itself.
+- The zone's endpoint is an **L3 device** -- `fd` attaches it like any other (`endpoint attach f_wg 2 zone wg`, no address) -- whose packets have no Ethernet header: at its tc ingress the skb's data starts at the IP header. No rule of this language reads a packet there at the right offsets, so a handoff zone's program is **fixed**: the policy writes no block for it (a `@tc_ingress` or `@tc_egress` block for the zone is a compile error) and the analyzer gives it one implied `@tc_ingress`. It has no `@tc_egress`.
+- A handoff zone does nothing else: `services`, `services6`, `masquerade`, `masquerade6`, `snat_remote`, `tunnel`, `tunnel6`, `sockets` and `drop_events` are refused on it, and so is `source_check = on` (the default is off: the device records no address, and what arrives through it comes from other nodes).
+
+### Semantics
+
+At the device's tc ingress, a packet is **handed** when all of these hold:
+
+1. it is a bare IP packet: `skb->protocol` IPv4 with a version-4 header of no options, or IPv6 with a version-6 header, whose total length (IPv6: payload length plus 40) is the skb's length;
+2. its destination is an address `fd` recorded for an endpoint of the named zone (`fwl_ep_addr4` / `fwl_ep_addr6`, filed under that zone's id): the uplink's own address;
+3. the named zone's reverse translation holds a mapping that gives it its destination back (`fwl_nat` / `fwl_nat6`, `nat_type` DNAT), looked up as that reverse looks it up: TCP and UDP by their own 5-tuple, a later fragment with its first fragment's ports (`fwl_frag4` / `fwl_frag6`, § IP fragments); an echo reply (ICMP 0, ICMPv6 129) on ports 0; an IPv4 ICMP error (types 3, 4, 5, 11, 12), not itself a fragment, by the reversed tuple of the datagram it carries, which must be from the error's destination and be TCP, UDP or an echo request, with a whole header of no options and not a later fragment. IPv6 only when the named zone translates IPv6, and no ICMPv6 error: the uplink translates none about a flow it sent on.
+
+A handed packet is given an Ethernet header -- the named zone's endpoint's own MAC (`host_mac` of its address map entry, which `fd` read from the interface) as the destination, so that interface's stack takes the frame as its own, `mac` as the source, the packet's EtherType -- by `bpf_skb_change_head`, and is redirected into that interface's **ingress** (`bpf_redirect` with `BPF_F_INGRESS`). There the named zone's `@tc_ingress` program runs on it as on any frame from the wire: the reverse translation gives the reply its client back and sends it out by the FIB (§ Masquerade, `snat_remote`), where the `@tc_egress` program gives it its frontend. Nothing is translated or judged on the device itself. When the header cannot be added, the packet goes on to the stack, counted `failed`.
+
+Everything else goes on to the stack where it arrived, untouched (`TC_ACT_OK`): the device's ordinary traffic, and a packet to the uplink's address at a masquerade port with no mapping -- a pod's own connection to a port of that range on this node. Only a mapping makes a packet the uplink's: handed without one, the packet would reach the stack on the uplink, whose reverse-path filter judges a source it routes through the device.
+
+### Decisions, and why
+
+- **Hand off, do not translate here.** The translation back is the uplink's, verified there by every oracle; a second copy of it on another object would be a second thing to keep right. Redirecting into the uplink's ingress runs exactly that code on exactly the frame it would have seen from the wire.
+- **Check the mapping here.** Handing every packet for the uplink's address to the uplink would be simpler and wrong: what has no mapping reaches the uplink's stack, which drops it under a strict reverse-path filter.
+- **A fixed program.** The alternative, the rules of the language compiled at an L3 offset, would double every parse for one device that needs none of them.
+- **Routing cannot do it.** The reply is addressed to the node itself; the kernel delivers it locally before any routing rule could send it to the uplink's hook.
+
+### Not done in this version
+
+An ICMPv6 error about a flow the uplink sent on (the uplink translates none, § Masquerade); a packet larger than 64 KiB after GRO (BIG TCP: its header's length is 0, so it is not a bare packet by rule 1 and stays); rules on the device.
+
+### Stats and the `.pkt` additions
+
+`fwl_handoff_stats` (per-CPU, shared, POLICY lifetime): `handed`, `failed`. A `.pkt` case of a handoff zone (`hook: tc_ingress`, `ingress_zone` the handoff zone) is run on the IP datagram of its frame, without the Ethernet header; it takes `endpoints:` as the address maps the program reads and `state.nat.mappings` as the reply mappings, and may assert `expected.handed_to` (the interface the packet was handed to, or `none`) and `expected.handoff_stats` (the complete set of slots moved). A handed packet's `bpf_action` is `redirect` and its `output_packet` the frame the interface received, Ethernet header included; one left to the stack is `allow`.
+
+### What the oracles prove, and what they do not
+
+The interpreter models the program from this section (`interpreter.evaluate_handoff`), never from the C. `BPF_PROG_TEST_RUN` cannot run it: it reads every input as an Ethernet frame, and would not show where a redirect went. So a handoff case runs on a **real L3 device** (`fwl/fwl/handoff_oracle.py`): a node namespace with a TUN device (ARPHRD_NONE, as WireGuard's is) and one veth per `endpoints:` entry, each with a packet socket on its node side. The program is attached to the TUN device's ingress (tcx), the case's datagram is written into the device, and the oracle reports which interface received a frame -- and whether as its own (`PACKET_HOST`) or another host's, which fails the case -- the frame itself, the stats, and, for a packet no interface received, whether the namespace's IP input counter moved (left to the stack) or not (dropped).
+
+`fwl/tests/corpus/48_handoff`: 35 cases -- 10 handed (a TCP reply, an established one, UDP, an ICMP error about the flow, an echo reply, a first fragment, IPv4 on an IPv4-only policy, IPv6 TCP, UDP and echo reply), 16 left to the stack (no mapping, the ports swapped, another source, another protocol, a mapping that restores the source, a pod's address, an address no endpoint holds, an error with no mapping, about another address's datagram, read by its own key, an echo request, IP options, IPv6 with no mapping, an ICMPv6 error, an IPv6 pod's address, IPv6 on an IPv4-only policy) and 9 refusals -- every one on the real device as root with all three oracles agreeing. `fwl/tests/unit/test_handoff.py` holds each refusal to its message (the runner reads no `compile_error_pattern`), and plants defects that must go red in their oracle: an interpreter that hands nothing, hands to any endpoint, takes any mapping, or reads an error by its own key; an object that hands nothing, drops what it should leave, redirects to the interface's egress, addresses the frame to another host, gives it the wrong EtherType, hands to any zone's endpoint (both families), takes any mapping, reads the ports the wrong way round (both families) or an error's datagram the wrong way round, takes an error about another address's datagram, takes any ICMP with a mapping, or hands no IPv6; and, off the corpus, the length check and the oracle's reading of a drop.
+
+They cannot prove that the uplink then translates the handed reply, that WireGuard delivers it, or the agent's routes on the backend's node. `tests/system/test_wireguard.py` runs both nodes' real `fd` and real WireGuard devices: a NodePort from outside via node A to node B's pod, in both families, answered with nothing but WireGuard on node B's uplink once node A says it hands off, and in the clear before.
+
 ## Drop events -- why a pod's packet was dropped
 
 A counter says how many packets a policy dropped; it cannot say whose. An endpoints zone declared with `drop_events` has its tc programs record each packet a rule or the zone's default drops, with the rule, the program and the packet, into one ring buffer for the bundle, so a consumer -- `fd`, and through it f-agent on a Kubernetes node -- can say which pod's packet to which pod was refused, by what. The log action (§ 6.8) is not this: it is a rule of its own, evaluated beside the drop, and its record names neither the hook nor an IPv6 address.

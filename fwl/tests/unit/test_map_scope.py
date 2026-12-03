@@ -15,6 +15,8 @@ Every simulated defect here is injected as the DEFECT, not as the
 error: the tests make the emitter produce the bad artifact and assert
 the compile stops, rather than asserting that a checker was called.
 """
+import dataclasses
+
 import pytest
 
 from fwl import analyzer, emitter, parser
@@ -78,6 +80,13 @@ def _inject(monkeypatch, decl):
 
 
 # --------------------------------------------------------------------
+def _zone(program, name):
+  """`program` with only zone `name`'s block, as a case's object is
+  emitted."""
+  zp = next(z for z in program.programs if z.zone_name == name)
+  return dataclasses.replace(program, programs=[zp])
+
+
 class TestOmission:
   """Layer 1: a map nobody classified must not reach the kernel."""
 
@@ -315,6 +324,14 @@ class TestOmission:
         "@tc_ingress(pods)\n"
         "allow\n"
       )),
+      # The handoff tally exists only in a handoff zone's object.
+      emitter.emit(_zone(_analyze(
+        'table c {\n  kind = cidr4\n  max = 8\n  source = "c.txt"\n}\n'
+        "endpoints uplink { source_check = off masquerade = c }\n"
+        "endpoints wg { handoff = uplink }\n"
+        "@tc_ingress(uplink)\n"
+        "allow\n"
+      ), "wg")),
       # The socket maps exist only in the socket object of a bundle
       # whose Services zone has `sockets = host`.
       emitter.emit_socket_object(_analyze(
