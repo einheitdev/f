@@ -2,6 +2,8 @@
 
 f is run against the upstream Kubernetes sig-network e2e suites for NetworkPolicy and Services, as a kind cluster's only CNI and with no kube-proxy. The harness is `tests/e2e/kind_conformance.py`; its own unit tests are `tests/e2e/test_kind_conformance.py`.
 
+The suites, their skip list and the report live in `kubectl-f/kubectl_f/conformance.py`, which the harness imports: `kubectl f connectivity test --conformance` runs the same against any cluster the kubeconfig reaches, with the same list, so a user gets the evidence below for their own cluster.
+
 ## Running it
 
 ```

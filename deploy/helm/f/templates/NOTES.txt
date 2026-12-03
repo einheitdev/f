@@ -1,0 +1,8 @@
+f {{ .Chart.AppVersion }} is rolling out on every node of the cluster.
+
+  kubectl -n {{ .Release.Namespace }} rollout status ds/f
+  kubectl f status                  # per node: ready, policy in force, peers
+  kubectl f connectivity test       # pods, Services, DNS, NodePorts, policy
+
+kubectl f is pip-installable from the repository (kubectl-f/), and ships
+in the f-compiler image. docs/kubernetes.md is the long form.

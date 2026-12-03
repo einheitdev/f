@@ -428,6 +428,12 @@ class AgentStats:
       self._last_ok = self._mono()
       self._last_ok_wall = self._clock()
 
+  def last_sync_age(self):
+    """Seconds since the last successful pass, or None before one."""
+    with self._lock:
+      last = self._last_ok
+    return None if last is None else max(0.0, self._mono() - last)
+
   def counter(self, key, **labels):
     """A counter's value (0 when never incremented)."""
     with self._lock:

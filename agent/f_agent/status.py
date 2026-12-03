@@ -1,0 +1,205 @@
+"""What one node's f-agent knows about the node, as one JSON document.
+
+`kubectl f status` asks every node this, so that "is f healthy here?"
+has an answer that is not a reading of logs. The facts are the ones the
+agent already keeps for its metrics, its Events and its log -- whether
+fd answers, when a pass last brought fd to the cluster, whether the
+NetworkPolicies are in force and which are not, the Services left out
+of the tables, the WireGuard peers -- gathered in one place:
+
+  * `GET /status` beside `/metrics` on the agent's metrics port;
+  * `f-agent status` in the agent's container, which asks that
+    endpoint at the address the container's own environment binds
+    (`metrics-address`, `metrics-port`), prints the document and exits
+    0 when the node has no problem, 1 when it has, 2 when the agent
+    does not answer.
+
+`problems` is the judgement: a list of sentences, empty when the node is
+healthy. It is computed by the agent, which knows what each fact means,
+so every client says the same thing about a node.
+"""
+
+import argparse
+import json
+import os
+import sys
+import threading
+import urllib.error
+import urllib.request
+
+from f_agent import fdctl
+
+# A pass runs at least every --resync seconds (5); a node whose last
+# successful pass is older than this is not keeping up with the cluster.
+SYNC_STALE_SECONDS = 60.0
+
+# The document's own version, for clients reading older or newer agents.
+SCHEMA = 1
+
+def agent_version():
+  """The release this agent is: the compiler's VERSION, which it ships
+  with in one image."""
+  try:
+    from fwl import __version__  # noqa: PLC0415 - optional at import
+  except Exception:  # noqa: BLE001 - an agent without fwl still reports
+    return "unknown"
+  return __version__
+
+class NodeState:
+  """What the loop last learned, set by Agent.once and read at every
+  GET /status. Thread-safe: the server reads while the loop writes."""
+
+  def __init__(self, node_name, routing="native", encryption="none",
+               version=None):
+    self._lock = threading.Lock()
+    self._facts = {
+      "node": node_name,
+      "version": version or agent_version(),
+      "routing": routing,
+      "encryption": encryption,
+      "cni": {"configured": False, "reason": "no pass yet"},
+      "policy": {"in_force": None, "network_policies": 0,
+                 "stale_reason": None, "not_in_force": []},
+      "services": {"total": 0, "unprogrammed": []},
+      "wireguard": None,
+    }
+
+  def set(self, key, value):
+    """Replace one top-level fact."""
+    with self._lock:
+      self._facts[key] = value
+
+  def facts(self):
+    """A copy of every fact."""
+    with self._lock:
+      return json.loads(json.dumps(self._facts))
+
+def fd_facts(fd, timeout=3.0):
+  """{"up", "version"} from fd's status, asked now."""
+  try:
+    st = fd.call("status", timeout=timeout)
+  except (fdctl.FdUnreachable, fdctl.FdProtocolError) as exc:
+    return {"up": False, "error": str(exc)}
+  if not isinstance(st, dict) or st.get("error"):
+    return {"up": False, "error": str((st or {}).get("error", "no reply"))}
+  return {"up": True, "version": st.get("fd_version", ""),
+          "uptime_s": st.get("uptime_s")}
+
+def problems(doc):
+  """Sentences saying what is wrong on the node; [] when nothing is."""
+  out = []
+  fd = doc.get("fd") or {}
+  if not fd.get("up"):
+    out.append("fd does not answer on its control socket"
+               + (f" ({fd['error']})" if fd.get("error") else ""))
+  sync = doc.get("sync") or {}
+  age = sync.get("last_ok_age_s")
+  if age is None:
+    out.append("no pass has brought fd to the cluster yet")
+  elif age > SYNC_STALE_SECONDS:
+    out.append(f"the last successful pass was {age:.0f} s ago")
+  cni = doc.get("cni") or {}
+  if not cni.get("configured"):
+    out.append("the node's CNI configuration is not written"
+               + (f": {cni['reason']}" if cni.get("reason") else ""))
+  policy = doc.get("policy") or {}
+  if policy.get("in_force") is False:
+    names = policy.get("not_in_force") or []
+    out.append(
+      "NetworkPolicies are not in force as written ("
+      + (policy.get("stale_reason") or "unknown") + ")"
+      + (f": {', '.join(names[:10])}" if names else "")
+      + (f" and {len(names) - 10} more" if len(names) > 10 else ""))
+  unprogrammed = (doc.get("services") or {}).get("unprogrammed") or []
+  if unprogrammed:
+    out.append(f"{len(unprogrammed)} Services are not translated (the "
+               f"tables are full): {', '.join(unprogrammed[:10])}")
+  wg = doc.get("wireguard")
+  if wg:
+    missing = sorted(set(wg.get("expected") or ())
+                     - set(wg.get("peers") or ()))
+    if not wg.get("up"):
+      out.append("the WireGuard device is not up")
+    if missing:
+      out.append("no WireGuard peer for " + ", ".join(missing))
+  return out
+
+def document(state, stats, fd):
+  """The /status document: the loop's facts, the passes' timing from
+  `stats` (metrics.AgentStats), and fd asked now."""
+  doc = {"schema": SCHEMA}
+  doc.update(state.facts())
+  doc["fd"] = fd_facts(fd)
+  age = stats.last_sync_age() if stats is not None else None
+  doc["sync"] = {
+    "last_ok_age_s": None if age is None else round(age, 1),
+    "ok": stats.counter("syncs", result="ok") if stats else 0,
+    "failed": stats.counter("syncs", result="failed") if stats else 0,
+  }
+  doc["problems"] = problems(doc)
+  doc["healthy"] = not doc["problems"]
+  return doc
+
+def route(state, stats, fd):
+  """The Exporter route for GET /status."""
+  def answer(_path):
+    body = json.dumps(document(state, stats, fd), indent=2, sort_keys=True)
+    return 200, body + "\n", "application/json"
+  return answer
+
+def status_url(environ=None):
+  """Where this container's agent serves /status, from the settings the
+  DaemonSet gives the container; None when metrics are off."""
+  from f_agent import agent  # noqa: PLC0415 - agent imports this module
+  env = os.environ if environ is None else environ
+  port = int(env.get("F_METRICS_PORT") or 9890)
+  if not port:
+    return None
+  host = agent.metrics_host(env.get("F_METRICS_ADDRESS", ""),
+                            env.get("F_HOST_IP", ""))
+  host = host or "127.0.0.1"
+  if ":" in host:
+    host = f"[{host}]"
+  return f"http://{host}:{port}/status"
+
+def format_text(doc):
+  """The document for a person."""
+  lines = [f"node {doc.get('node')}: "
+           + ("healthy" if doc.get("healthy") else "PROBLEMS"),
+           f"  agent {doc.get('version')}, fd "
+           + ((doc.get("fd") or {}).get("version") or "down"),
+           f"  routing {doc.get('routing')}, encryption "
+           f"{doc.get('encryption')}"]
+  for p in doc.get("problems") or ():
+    lines.append(f"  - {p}")
+  return "\n".join(lines)
+
+def cli(argv=None, out=sys.stdout, err=sys.stderr, opener=None,
+        environ=None):
+  """`f-agent status`: 0 healthy, 1 problems, 2 no answer."""
+  p = argparse.ArgumentParser(
+    prog="f-agent status",
+    description="This node's f-agent: what it knows about the node.")
+  p.add_argument("--json", action="store_true",
+                 help="the document as JSON (default: text)")
+  p.add_argument("--url", default="",
+                 help="ask this URL (default: the container's metrics "
+                 "address and port)")
+  args = p.parse_args(argv)
+  url = args.url or status_url(environ)
+  if not url:
+    print("f-agent status: metrics are off (metrics-port \"0\"), and "
+          "/status is served beside them", file=err)
+    return 2
+  opener = opener or urllib.request.urlopen
+  try:
+    with opener(url, timeout=10) as r:
+      doc = json.loads(r.read().decode())
+  except (OSError, urllib.error.URLError, ValueError) as exc:
+    print(f"f-agent status: {url}: {exc}", file=err)
+    return 2
+  if args.json:
+    print(json.dumps(doc, indent=2, sort_keys=True), file=out)
+  else:
+    print(format_text(doc), file=out)
+  return 0 if doc.get("healthy") else 1

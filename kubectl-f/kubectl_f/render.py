@@ -1,0 +1,172 @@
+"""deploy/k8s/f-cni.yaml with a cluster's settings, and the same as Helm
+values.
+
+One description of an install, `Settings`, gives both: `render` changes
+the manifest's objects the way the chart's templates change them for
+`helm_values(settings)`. deploy/tests/test_helm_chart.py renders both
+for every platform's settings and requires the same objects, so the
+CLI's install and `helm install` with the values it prints cannot say
+different things.
+"""
+
+import copy
+import dataclasses
+
+import yaml
+
+from kubectl_f import manifest_text
+
+# The f-cni-config keys, the chart's list too
+# (deploy/helm/f/templates/_helpers.tpl).
+CONFIG_KEYS = (
+  "api-host", "api-port", "socket-lb", "nodeports", "masquerade",
+  "cluster-cidrs", "masquerade6", "routing", "encryption",
+  "wireguard-port", "routes", "mtu", "ipv6", "pod-cidr-pool",
+  "pod-cidr-size", "proxy-healthz", "metrics-port", "metrics-address",
+  "drop-events", "services-max")
+
+REPOSITORY = "ghcr.io/einheitdev/f"
+COMPILER_REPOSITORY = "ghcr.io/einheitdev/f-compiler"
+CNI_BIN_DIR = "/opt/cni/bin"
+CNI_CONF_DIR = "/etc/cni/net.d"
+NAMESPACE = "kube-system"
+DAEMONSET = "f"
+CONFIGMAP = "f-cni-config"
+
+@dataclasses.dataclass
+class Settings:
+  """What an install sets beyond the manifest's defaults. Empty images
+  keep the manifest's (the release's own)."""
+  config: dict = dataclasses.field(default_factory=dict)
+  image: str = ""
+  compiler_image: str = ""
+  cni_bin_dir: str = CNI_BIN_DIR
+  cni_conf_dir: str = CNI_CONF_DIR
+  # None: the agent's default taint; "": remove none.
+  ready_taint: str = None
+
+  def check(self):
+    """Raise ValueError for a key that is not an f-cni-config key."""
+    unknown = sorted(set(self.config) - set(CONFIG_KEYS))
+    if unknown:
+      raise ValueError(f"not f-cni-config keys: {', '.join(unknown)} "
+                       f"(the keys: {', '.join(CONFIG_KEYS)})")
+
+def load(text=None):
+  """The manifest's objects, in order."""
+  return [d for d in yaml.safe_load_all(text or manifest_text()) if d]
+
+def find(objects, kind, name):
+  """The object of `kind` named `name`."""
+  for o in objects:
+    if o.get("kind") == kind and o["metadata"]["name"] == name:
+      return o
+  raise KeyError(f"{kind}/{name} is not in the manifest")
+
+def _containers(spec):
+  return spec.get("initContainers", []) + spec.get("containers", [])
+
+def _is_compiler(image):
+  return image.rsplit(":", 1)[0].endswith("f-compiler")
+
+def split_image(ref):
+  """(repository, tag) of an image reference."""
+  repo, sep, tag = ref.rpartition(":")
+  if not sep or "/" in tag:
+    return ref, ""
+  return repo, tag
+
+def render(settings, objects=None):
+  """The manifest's objects with `settings` applied; `objects` default
+  to this release's manifest."""
+  settings.check()
+  out = copy.deepcopy(objects if objects is not None else load())
+  cm = find(out, "ConfigMap", CONFIGMAP)
+  data = cm.setdefault("data", {})
+  for key, value in settings.config.items():
+    if value is not None:
+      data[key] = str(value)
+  ds = find(out, "DaemonSet", DAEMONSET)
+  pod = ds["spec"]["template"]
+  spec = pod["spec"]
+  for c in _containers(spec):
+    if settings.compiler_image and _is_compiler(c["image"]):
+      c["image"] = settings.compiler_image
+    elif settings.image and not _is_compiler(c["image"]):
+      c["image"] = settings.image
+  for v in spec["volumes"]:
+    if v["name"] == "cni-bin":
+      v["hostPath"]["path"] = settings.cni_bin_dir
+    if v["name"] == "cni-conf":
+      v["hostPath"]["path"] = settings.cni_conf_dir
+  port = settings.config.get("metrics-port")
+  agent = next(c for c in spec["containers"] if c["name"] == "agent")
+  if port is not None:
+    if str(port) == "0":
+      pod["metadata"].pop("annotations", None)
+      agent.pop("ports", None)
+    else:
+      pod["metadata"]["annotations"]["prometheus.io/port"] = str(port)
+      agent["ports"][0]["containerPort"] = int(port)
+  if settings.ready_taint is not None:
+    env = agent["env"]
+    at = next(i for i, e in enumerate(env) if e["name"] == "F_DAEMONSET")
+    env.insert(at + 1, {"name": "F_READY_TAINT",
+                        "value": settings.ready_taint})
+  return out
+
+def helm_values(settings):
+  """The chart's values for `settings`: only what differs from the
+  chart's defaults."""
+  settings.check()
+  values = {}
+  config = {k: str(v) for k, v in settings.config.items() if v is not None}
+  if config:
+    values["config"] = config
+  for key, ref in (("image", settings.image),
+                   ("compilerImage", settings.compiler_image)):
+    if ref:
+      repo, tag = split_image(ref)
+      values[key] = {"repository": repo}
+      if tag:
+        values[key]["tag"] = tag
+  if settings.cni_bin_dir != CNI_BIN_DIR:
+    values["cniBinDir"] = settings.cni_bin_dir
+  if settings.cni_conf_dir != CNI_CONF_DIR:
+    values["cniConfDir"] = settings.cni_conf_dir
+  if settings.ready_taint is not None:
+    values["readyTaint"] = settings.ready_taint
+  return values
+
+def _flatten(prefix, value, out):
+  if isinstance(value, dict):
+    for k, v in value.items():
+      _flatten(f"{prefix}.{k}" if prefix else k, v, out)
+  else:
+    out.append((prefix, value))
+
+def helm_set_args(settings):
+  """`--set-string k=v` arguments giving `helm_values(settings)`."""
+  pairs = []
+  _flatten("", helm_values(settings), pairs)
+  args = []
+  for key, value in pairs:
+    # Helm's --set reads commas and dots in a value as syntax.
+    value = str(value).replace("\\", "\\\\").replace(",", "\\,")
+    args += ["--set-string", f"{key}={value}"]
+  return args
+
+def helm_command(settings, chart="oci://ghcr.io/einheitdev/charts/f",
+                 version=None):
+  """The `helm install` command line that installs what `render`
+  renders."""
+  argv = ["helm", "upgrade", "--install", "f", chart,
+          "--namespace", NAMESPACE]
+  if version:
+    argv += ["--version", version]
+  return argv + helm_set_args(settings)
+
+def to_yaml(objects):
+  """The objects as one multi-document YAML."""
+  return yaml.safe_dump_all(objects, sort_keys=False,
+                            default_flow_style=False)

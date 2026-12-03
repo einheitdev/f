@@ -1,0 +1,122 @@
+"""status: the API's facts and each agent's /status, and the verdict."""
+
+import argparse
+import io
+import json
+
+from kubectl_f import kube
+from kubectl_f import status
+
+from fakes import FakeKube, daemonset, f_pod, node
+
+def agent_doc(node_name, **over):
+  doc = {"node": node_name, "version": "0.8.2", "healthy": True,
+         "problems": [], "policy": {"in_force": True,
+                                    "network_policies": 3},
+         "services": {"total": 12, "unprogrammed": []}, "wireguard": None}
+  doc.update(over)
+  return doc
+
+def answering(docs):
+  def on_exec(ns, pod, argv, container):
+    assert argv == ["f-agent", "status", "--json"]
+    assert container == "agent" and ns == "kube-system"
+    doc = docs[pod]
+    if isinstance(doc, kube.Result):
+      return doc
+    return kube.Result(0 if doc["healthy"] else 1, json.dumps(doc), "")
+  return on_exec
+
+def cluster(docs, pods=None, nodes=None, config=None):
+  objs = list(nodes or [node("a"), node("b")])
+  objs += pods if pods is not None else [f_pod("a"), f_pod("b")]
+  objs.append(daemonset("f", ready=2, desired=2))
+  objs.append({"apiVersion": "v1", "kind": "ConfigMap",
+               "metadata": {"name": "f-cni-config",
+                            "namespace": "kube-system"},
+               "data": {"fd.yaml": "x", **(config or {})}})
+  return FakeKube(objs, on_exec=answering(docs))
+
+def run(k, json_out=False):
+  out = io.StringIO()
+  rc = status.run(k, argparse.Namespace(namespace="kube-system",
+                                        json=json_out), out)
+  return rc, out.getvalue()
+
+def test_a_healthy_cluster():
+  k = cluster({"f-a": agent_doc("a"), "f-b": agent_doc("b")})
+  rc, text = run(k)
+  assert rc == 0, text
+  assert "f is healthy on all 2 nodes" in text
+  assert "in force (3)" in text and "0.8.2" in text
+
+def test_the_agents_problems_are_the_nodes():
+  doc = agent_doc("b", healthy=False, problems=["fd does not answer"],
+                  policy={"in_force": False, "not_in_force": ["web/x"]},
+                  services={"total": 5, "unprogrammed": ["web/s"]})
+  k = cluster({"f-a": agent_doc("a"), "f-b": doc})
+  rc, text = run(k)
+  assert rc == 1
+  assert "b:\n  - fd does not answer" in text
+  assert "STALE (1)" in text and "5, 1 NOT" in text
+  assert "PROBLEMS on 1 of 2 nodes" in text
+
+def test_a_node_without_f_and_a_waiting_pod():
+  k = cluster({"f-a": agent_doc("a")},
+              pods=[f_pod("a"), f_pod("b", ready=False,
+                                      waiting="CrashLoopBackOff")],
+              nodes=[node("a"), node("b"), node("c", ready=False)])
+  rc, text = run(k)
+  assert rc == 1
+  assert "container agent waits: CrashLoopBackOff" in text
+  assert "c:\n  - the node is not Ready\n  - no f pod runs on this node" in (
+    text)
+  # The waiting agent was not asked.
+  assert [e[1] for e in k.execs] == ["f-a"]
+
+def test_an_agent_that_cannot_answer():
+  old = kube.Result(2, "", "f-agent: error: unrecognized arguments: status")
+  k = cluster({"f-a": agent_doc("a"), "f-b": old})
+  rc, text = run(k)
+  assert rc == 1 and "older than `f-agent status`" in text
+
+def test_the_taint_and_wireguard_keys_are_checked():
+  k = cluster({"f-a": agent_doc("a", wireguard={
+                 "up": True, "peers": ["b"], "expected": ["b"]}),
+               "f-b": agent_doc("b")},
+              nodes=[node("a", annotations={
+                       "f.einheit.dev/wireguard-public-key": "K"}),
+                     node("b", taints=("f.einheit.dev/agent-not-ready",))],
+              config={"encryption": "wireguard"})
+  rc, text = run(k)
+  assert rc == 1
+  assert "the node still has the not-ready taint" in text
+  assert "the node publishes no WireGuard key" in text
+  assert "1/1" in text
+
+def test_versions_that_differ_are_a_cluster_problem():
+  k = cluster({"f-a": agent_doc("a"), "f-b": agent_doc("b")},
+              pods=[f_pod("a"), f_pod("b", image_tag="0.8.1")])
+  rc, text = run(k)
+  assert rc == 1 and "different versions of f: 0.8.1, 0.8.2" in text
+
+def test_not_installed():
+  rc, text = run(FakeKube([node("a")]))
+  assert rc == 2 and "f is not installed" in text
+
+def test_json():
+  k = cluster({"f-a": agent_doc("a"), "f-b": agent_doc("b")})
+  rc, text = run(k, json_out=True)
+  doc = json.loads(text)
+  assert rc == 0 and [n["node"] for n in doc["nodes"]] == ["a", "b"]
+  assert doc["nodes"][0]["agent"]["version"] == "0.8.2"
+
+def test_an_init_container_that_fails_is_said():
+  pod = f_pod("a")
+  pod["status"]["phase"] = "Pending"
+  pod["status"]["containerStatuses"] = []
+  pod["status"]["initContainerStatuses"] = [
+    {"name": "wireguard", "state": {"waiting": {
+      "reason": "CrashLoopBackOff", "message": "no module"}}}]
+  assert status.pod_problems(pod) == [
+    "init container wireguard: CrashLoopBackOff (no module)"]

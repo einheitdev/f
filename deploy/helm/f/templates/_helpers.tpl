@@ -1,0 +1,28 @@
+{{/*
+The f-cni-config keys the agent reads, the one list of them in the
+chart: a key of .Values.config not named here is refused, so a typo
+fails the install instead of being ignored by the agent.
+*/}}
+{{- define "f.configKeys" -}}
+api-host api-port socket-lb nodeports masquerade cluster-cidrs masquerade6 routing encryption wireguard-port routes mtu ipv6 pod-cidr-pool pod-cidr-size proxy-healthz metrics-port metrics-address drop-events services-max
+{{- end }}
+
+{{- define "f.image" -}}
+{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}
+{{- end }}
+
+{{- define "f.compilerImage" -}}
+{{ .Values.compilerImage.repository }}:{{ .Values.compilerImage.tag | default .Chart.AppVersion }}
+{{- end }}
+
+{{/* The agent's metrics port: the ConfigMap's, else 9890. */}}
+{{- define "f.metricsPort" -}}
+{{- $p := index .Values.config "metrics-port" -}}
+{{- if kindIs "invalid" $p -}}9890{{- else -}}{{ $p | toString }}{{- end -}}
+{{- end }}
+
+{{- define "f.checkNamespace" -}}
+{{- if ne .Release.Namespace "kube-system" -}}
+{{- fail "f installs into kube-system (its DaemonSet is system-node-critical, and the agents keep the cluster's identities there): helm install ... --namespace kube-system" -}}
+{{- end -}}
+{{- end }}

@@ -189,6 +189,24 @@ components:
       Needs fwl beside it, because it compiles. An appliance never
       runs it.
 
+  - id: kubectl-f
+    group: compiler
+    kind: python-package
+    source: kubectl-f/kubectl_f
+    dest: "{prefix}/bin/kubectl-f"
+    lib_dest: "{prefix}/lib/f/python"
+    launcher: deploy/kubectl_f_launcher.py
+    requirement: optional
+    required_when: an operator installs or checks f on a cluster from here
+    needed_by: operators (`kubectl f install`, `status`, `connectivity test`)
+    provided_by: this package; PyYAML from python3-yaml, and kubectl
+    verify_command: ["kubectl-f", "--version"]
+    why: >-
+      The cluster CLI: installs f on kind, GKE or EKS, says per node
+      whether f is healthy, and runs the connectivity test and the
+      upstream suites against a cluster. It talks to the cluster only
+      through kubectl; nothing on a node runs it.
+
   # -- The web UI's own files -----------------------------------------
 
   - id: ui-templates

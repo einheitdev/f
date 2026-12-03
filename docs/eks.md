@@ -24,6 +24,16 @@ f as the only CNI of an Amazon EKS cluster with managed node groups: pods' addre
 
 What you need: `eksctl` (0.232 was used), the `aws` CLI with credentials for the account, `kubectl`, and the release manifest (`deploy/k8s/f-cni.yaml` of a release, or the repository's).
 
+**In one command**, once the cluster exists ([step 1](#1-the-cluster)):
+
+```
+$ kubectl f install --platform eks
+$ kubectl f status
+$ kubectl f connectivity test
+```
+
+`kubectl f install` ([kubernetes.md § In one command](kubernetes.md#in-one-command)) does step 4 -- `routing: tunnel`, `pod-cidr-pool` (`--pod-cidr-pool` to choose another; refused when it overlaps the nodes' or the Services' addresses), `nodeports: "1"`, and `api-host` / `api-port` from the kubeconfig's endpoint -- and waits until every node runs f. It changes nothing in AWS: it refuses a cluster still running the VPC CNI or kube-proxy and prints the commands of steps 3 and 5, and it prints step 2's command with the nodes' instance IDs filled in, which you run. `status` and `connectivity test` are step 6. The steps below are what it does, and the reference.
+
 ### 1. The cluster
 
 `cluster.yaml`:

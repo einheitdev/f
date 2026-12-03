@@ -1,0 +1,438 @@
+{{- include "f.checkNamespace" . -}}
+{{- $metrics := include "f.metricsPort" . -}}
+# deploy/k8s/f-cni.yaml says what each container is for and why it
+# needs what it has.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: f
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: f
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: f
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: f
+      # f-agent's metrics (docs/observability.md), for a Prometheus that
+      # discovers pods by these annotations. With the Prometheus
+      # Operator, use the PodMonitor in docs/observability.md instead.
+      {{- if ne $metrics "0" }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ $metrics | quote }}
+        prometheus.io/path: /metrics
+      {{- end }}
+    spec:
+      serviceAccountName: f-agent
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      hostNetwork: true
+      # The node's resolver, not the cluster's DNS: a name in `api-host`
+      # (EKS's endpoint) must resolve on a new node, before fd
+      # translates the DNS Service's ClusterIP. Nothing here looks up a
+      # cluster name.
+      dnsPolicy: Default
+      # Every node, the control plane and not-ready ones included: a
+      # node is not-ready precisely until this pod has run.
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      # The agent's preStop asks the API one question; fd's waits up to
+      # 10 s for its answer.
+      terminationGracePeriodSeconds: 30
+      initContainers:
+        - name: install-cni
+          image: {{ include "f.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/bin/sh", "-ec"]
+          # Rename into place: a runtime execing the plugin mid-copy
+          # must find the old binary or the new one, not half of one.
+          # The runtime also runs `loopback` for every pod's lo; a node
+          # whose only CNI is f has none (an EKS node without the VPC
+          # CNI, docs/eks.md), so it is put in place from the image
+          # where it is missing, and never replaced.
+          args:
+            - |
+              cp /usr/bin/f-cni /host/opt/cni/bin/.f-cni.new
+              chmod 0755 /host/opt/cni/bin/.f-cni.new
+              mv -f /host/opt/cni/bin/.f-cni.new /host/opt/cni/bin/f-cni
+              lo=/usr/lib/f/cni/loopback
+              d=/host/opt/cni/bin
+              if [ -x "$lo" ] && [ ! -e "$d/loopback" ]; then
+                cp "$lo" "$d/.loopback.new"
+                chmod 0755 "$d/.loopback.new"
+                mv -f "$d/.loopback.new" "$d/loopback"
+                echo "installed loopback"
+              fi
+          securityContext:
+            runAsUser: 0
+          volumeMounts:
+            - name: cni-bin
+              mountPath: /host/opt/cni/bin
+        - name: mount-bpffs
+          image: {{ include "f.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/bin/sh", "-ec"]
+          # A node whose /sys/fs/bpf is not a bpffs (a kind node, a
+          # minimal distribution) gets one, shared with the node so
+          # the pins outlive this pod. By filesystem type: the hostPath
+          # volume is a mount point whatever is under it.
+          args:
+            - |
+              if [ "$(stat -f -c %T /sys/fs/bpf)" != bpf_fs ]; then
+                mount -t bpf bpf /sys/fs/bpf
+              fi
+              stat -f -c %T /sys/fs/bpf
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - name: bpffs
+              mountPath: /sys/fs/bpf
+              mountPropagation: Bidirectional
+        # With `encryption: wireguard` only (it exits at once without):
+        # makes the WireGuard device and turns reverse-path filtering
+        # off on it alone, keeping every other interface's in effect.
+        # WireGuard checks each packet's source against its peer's
+        # allowed IPs; the kernel's filter on the device, which has no
+        # address of its own, would drop a NodePort flow another node
+        # sends on to a pod here. Privileged: /proc/sys is read-only
+        # otherwise, and the agent's container stays unprivileged.
+        - name: wireguard
+          image: {{ include "f.compilerImage" . }}
+          imagePullPolicy: {{ .Values.compilerImage.pullPolicy }}
+          command: ["/usr/bin/f-agent", "--prepare-wireguard"]
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: F_ENCRYPTION
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: encryption
+                  optional: true
+          securityContext:
+            privileged: true
+        - name: bootstrap
+          image: {{ include "f.compilerImage" . }}
+          imagePullPolicy: {{ .Values.compilerImage.pullPolicy }}
+          command: ["/usr/bin/f-agent", "--bootstrap"]
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/f
+            - name: tmp
+              mountPath: /tmp
+      containers:
+        - name: fd
+          image: {{ include "f.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["/usr/bin/fd", "-c", "/etc/f/fd.yaml", "run"]
+          securityContext:
+            # docs/container.md: Bidirectional propagation for the bpffs
+            # needs it, fd writes net.ipv4.ip_forward, and the BPF,
+            # netlink and tc attach work needs CAP_BPF, CAP_NET_ADMIN,
+            # CAP_PERFMON and CAP_SYS_RESOURCE.
+            privileged: true
+          volumeMounts:
+            - name: config
+              mountPath: /etc/f
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/f
+            # The node's /run/f: f-cni, run by the container runtime on
+            # the node, reaches fd's control socket here.
+            - name: run
+              mountPath: /run/f
+            - name: bpffs
+              mountPath: /sys/fs/bpf
+              mountPropagation: Bidirectional
+            # The node's cgroup v2 root: fd attaches the socket programs
+            # to it (the container's own /sys/fs/cgroup is its own cgroup
+            # namespace's, which covers fd alone).
+            - name: cgroup
+              mountPath: /host/sys/fs/cgroup
+          lifecycle:
+            # fd must not stop before it knows whether this is an update
+            # (keep the datapath) or an uninstall (detach it): the
+            # agent's preStop decides and says so in /run/f. Bounded, so
+            # an agent that is not running costs ten seconds, not the
+            # grace period.
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - |
+                    i=0
+                    while [ "$i" -lt 100 ]; do
+                      if [ -e /run/f/stop-decided ]; then
+                        rm -f /run/f/stop-decided
+                        exit 0
+                      fi
+                      sleep 0.1
+                      i=$((i + 1))
+                    done
+          startupProbe:
+            exec:
+              command: ["/usr/bin/fctl", "health", "--quiet"]
+            periodSeconds: 5
+            failureThreshold: 18
+          readinessProbe:
+            exec:
+              command: ["/usr/bin/fctl", "health", "--quiet"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - /usr/bin/fctl health --quiet; test $? -ne 2
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          {{- with .Values.resources.fd }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+        - name: agent
+          image: {{ include "f.compilerImage" . }}
+          imagePullPolicy: {{ .Values.compilerImage.pullPolicy }}
+          command: ["/usr/bin/f-agent"]
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: F_DAEMONSET
+              value: f
+            {{- if not (kindIs "invalid" .Values.readyTaint) }}
+            # The node-pool taint the agent removes ("": none).
+            - name: F_READY_TAINT
+              value: {{ .Values.readyTaint | quote }}
+            {{- end }}
+            # Unset unless the ConfigMap names them (kube-proxy-free).
+            - name: F_API_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: api-host
+                  optional: true
+            - name: F_API_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: api-port
+                  optional: true
+            - name: F_NODEPORTS
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: nodeports
+                  optional: true
+            - name: F_MASQUERADE
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: masquerade
+                  optional: true
+            - name: F_MASQUERADE6
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: masquerade6
+                  optional: true
+            - name: F_CLUSTER_CIDRS
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: cluster-cidrs
+                  optional: true
+            - name: F_ROUTING
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: routing
+                  optional: true
+            - name: F_ROUTES
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: routes
+                  optional: true
+            - name: F_ENCRYPTION
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: encryption
+                  optional: true
+            - name: F_WIREGUARD_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: wireguard-port
+                  optional: true
+            - name: F_PROXY_HEALTHZ
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: proxy-healthz
+                  optional: true
+            - name: F_POD_CIDR_POOL
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: pod-cidr-pool
+                  optional: true
+            - name: F_POD_CIDR_SIZE
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: pod-cidr-size
+                  optional: true
+            - name: F_MTU
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: mtu
+                  optional: true
+            - name: F_SOCKET_LB
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: socket-lb
+                  optional: true
+            - name: F_IPV6
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: ipv6
+                  optional: true
+            - name: F_METRICS_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: metrics-port
+                  optional: true
+            - name: F_METRICS_ADDRESS
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: metrics-address
+                  optional: true
+            # What metrics-address "node" binds.
+            - name: F_HOST_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+            - name: F_DROP_EVENTS
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: drop-events
+                  optional: true
+            - name: F_SERVICES_MAX
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: services-max
+                  optional: true
+          # On the host network, so this is the node's port 9890. Named
+          # for a PodMonitor or ServiceMonitor to select.
+          {{- if ne $metrics "0" }}
+          ports:
+            - name: metrics
+              containerPort: {{ $metrics }}
+              protocol: TCP
+          {{- end }}
+          lifecycle:
+            # Only a deletion of the DaemonSet removes the CNI
+            # configuration and plugin (f_agent/uninstall.py).
+            preStop:
+              exec:
+                command: ["/usr/bin/f-agent", "--pre-stop"]
+          securityContext:
+            # Root to open fd's socket (0600 root) and write the CNI
+            # configuration; NET_ADMIN for the routes to other nodes'
+            # pods, the VXLAN device and the WireGuard device and its
+            # rules. No BPF: fd is the only writer of the maps.
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_ADMIN", "DAC_OVERRIDE"]
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/f
+            - name: run
+              mountPath: /run/f
+            - name: cni-conf
+              mountPath: /etc/cni/net.d
+            # For the preStop hook to remove the plugin on uninstall.
+            - name: cni-bin
+              mountPath: /opt/cni/bin
+            - name: tmp
+              mountPath: /tmp
+          {{- with .Values.resources.agent }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: f-cni-config
+        - name: state
+          hostPath:
+            path: /var/lib/f
+            type: DirectoryOrCreate
+        - name: run
+          hostPath:
+            path: /run/f
+            type: DirectoryOrCreate
+        - name: bpffs
+          hostPath:
+            path: /sys/fs/bpf
+            type: DirectoryOrCreate
+        - name: cgroup
+          hostPath:
+            path: /sys/fs/cgroup
+            type: Directory
+        - name: cni-bin
+          hostPath:
+            path: {{ .Values.cniBinDir }}
+            type: DirectoryOrCreate
+        - name: cni-conf
+          hostPath:
+            path: {{ .Values.cniConfDir }}
+            type: DirectoryOrCreate
+        - name: tmp
+          emptyDir: {}

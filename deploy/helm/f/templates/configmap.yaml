@@ -1,0 +1,43 @@
+{{- $known := splitList " " (include "f.configKeys" .) -}}
+{{- range $k, $v := .Values.config }}
+{{- if not (has $k $known) }}
+{{- fail (printf "config.%s: not an f-cni-config key (one of: %s)" $k (join ", " $known)) }}
+{{- end }}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: f-cni-config
+  namespace: {{ .Release.Namespace }}
+data:
+  {{- range $k, $v := .Values.config }}
+  {{- if not (kindIs "invalid" $v) }}
+  {{ $k }}: {{ $v | toString | quote }}
+  {{- end }}
+  {{- end }}
+  # No file watcher and no compile in fd: the agent compiles and hands
+  # fd the bundle (opcode 28, `fctl load`).
+  fd.yaml: |
+    socket: ipc:///run/f/control.sock
+    pin_path: /sys/fs/bpf/f
+    log_level: info
+    conntrack:
+      timeout: 300s
+      gc_interval: 30s
+    watch:
+      enabled: false
+      source: /var/lib/f/agent/unused.fw
+      compiled_dir: /var/lib/f/compiled
+    bundle:
+      on_load_failure: fallback
+      max_load_attempts: 2
+    endpoints:
+      tc: auto
+    # The node's root cgroup (hostPath /sys/fs/cgroup), whose every
+    # process -- kubelet, hostNetwork pods, the agent -- has a ClusterIP
+    # translated as it connects. A pod's socket is left to its veth.
+    sockets:
+      cgroup: /host/sys/fs/cgroup
+    # A stop (a DaemonSet update) leaves the datapath attached for the
+    # next fd to adopt, as a crash would; an uninstall still detaches.
+    on_stop: keep
