@@ -750,6 +750,17 @@ class Reconciler:
     stats["in_force"] = current
     return stats
 
+  def endpoints_settled(self, plan, records, link_exists):
+    """Whether fd's endpoints are what `sync` of `plan` left: none
+    missing (an fd restart drops every one), none with another
+    identity or zone, no record of a pod whose interface is gone. One
+    endpoint list and no write: the check of a pass at rest, which
+    leaves anything off to a full pass (agent.Agent.check)."""
+    listed = self.fd.endpoint_list()
+    self.handoff_ready = self._handoff_held(listed)
+    attaches, stale = self.endpoint_moves(plan, records, listed, link_exists)
+    return not attaches and not stale
+
   def _handoff_held(self, listed):
     """Whether fd holds the WireGuard device in the handoff zone of the
     policy it runs, by its endpoint list."""

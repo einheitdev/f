@@ -54,6 +54,9 @@ class FakeFd:
     self.calls.append(("attach", ifname, ident, addrs is not None))
     row = self.endpoints.setdefault(ifname, {"present": True})
     row["ident"] = ident
+    # As fd's endpoint list shows it: the zone named, or the one it had.
+    if zone is not None:
+      row["zone"] = zone
     if addrs is not None:
       row["addrs"] = addrs
     return {"ok": True}

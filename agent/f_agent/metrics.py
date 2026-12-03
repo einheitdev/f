@@ -165,8 +165,13 @@ CATALOGUE = {
                                     "node's tables because a table at "
                                     "services-max cannot hold them."),
   "f_agent_last_sync_seconds": (GAUGE, "How long the last pass took, "
-                                "translation and table writes, in "
-                                "seconds."),
+                                "in seconds: translation and table "
+                                "writes, or a check at rest."),
+  "f_agent_checks_total": (COUNTER, "Passes at rest that found nothing "
+                           "changed and checked fd's endpoints and the "
+                           "node instead of translating the cluster; "
+                           "each is a successful pass in "
+                           "f_agent_syncs_total too."),
   "f_agent_wireguard_peers": (GAUGE, "Other nodes this node's WireGuard "
                               "device has as peers (encryption: "
                               "wireguard); a node not yet a peer is "
@@ -471,6 +476,8 @@ class AgentStats:
                           result=r))
     out.append(Sample("f_agent_table_entries_written_total",
                       counters.get(("table_entries", ()), 0)))
+    out.append(Sample("f_agent_checks_total",
+                      counters.get(("checks", ()), 0)))
     for (key, labels), v in sorted(counters.items()):
       if key == "scrape_errors":
         out.append(Sample("f_agent_scrape_errors_total", v, **dict(labels)))

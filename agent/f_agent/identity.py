@@ -21,6 +21,14 @@ run from 256 to 2^24-1 (a VNI), are not reused until they wrap, and a
 label set no pod in the cluster has had for `GC_GRACE_S` is forgotten
 by one agent, the node whose name sorts first (`collect`).
 
+Every agent watches that one object (`observe`, fed by an informer on
+the ConfigMap by name), so it is sent the map when it changes -- when a
+label set is numbered or forgotten -- and not on a timer: at 5,000
+nodes the map is about 1.5 MB as served, and every agent reading it
+every 10 s was an estimated 718 MiB/s for the API server
+(docs/performance.md, finding 3). Each change is still the whole map to
+every agent; a label set numbered anywhere costs N times the map.
+
 Why not a hash of the labels: 2^24 numbers and a few thousand label sets
 collide (the birthday bound passes 1% at about 580), and resolving a
 collision needs an arbiter, which is an allocation. Why not a CRD per
@@ -41,6 +49,7 @@ import json
 import logging
 import os
 import tempfile
+import threading
 import time
 
 LOG = logging.getLogger("f-agent.identity")
@@ -124,6 +133,17 @@ class Allocator:
   def __len__(self):
     return len(self._ids)
 
+def _older(rv, than):
+  """Whether resourceVersion `rv` is older than `than`. Opaque to a
+  client in principle; etcd's are integers, compared as such. Anything
+  else is taken as newer: the watch is then simply believed."""
+  if than is None:
+    return False
+  try:
+    return int(rv) < int(than)
+  except (TypeError, ValueError):
+    return False
+
 class AllocationError(Exception):
   """The cluster's numbering could not be written."""
 
@@ -201,15 +221,43 @@ class ClusterAllocator:
     self.store = store
     self.local = local if local is not None else Allocator()
     self.clock = clock
+    # The numbering and its resourceVersion, replaced together under
+    # the lock: the watch (`observe`, on the informer's thread) and a
+    # pass's reads and writes (this thread) both set them.
+    self._lock = threading.Lock()
     self._data = {}
     self._rv = None
     self._live = set()
     self._unused_since = {}
     self.writes = 0
+    # True once a watch keeps the numbering current (`observe`): the
+    # agent then never reads it on a timer.
+    self.watched = False
 
   def refresh(self):
     """Re-read the cluster's numbering."""
-    self._data, self._rv = self.store.read()
+    self._set(*self.store.read())
+
+  def observe(self, data, rv):
+    """The numbering as the watch on the ConfigMap saw it: `data` at
+    `rv`, or ({}, None) when it is gone. True when what this node knows
+    changed. An event older than what a read or a write here already
+    has is ignored, so the numbering never goes back."""
+    self.watched = True
+    return self._set(dict(data or {}), rv)
+
+  def _set(self, data, rv):
+    with self._lock:
+      if rv is not None and _older(rv, self._rv):
+        return False
+      changed = data != self._data
+      self._data, self._rv = data, rv
+      return changed
+
+  def _state(self):
+    """(data, resourceVersion), consistent with each other."""
+    with self._lock:
+      return self._data, self._rv
 
   def number(self, key):
     """The cluster's number for IdentityKey `key`, or None."""
@@ -231,15 +279,16 @@ class ClusterAllocator:
     """Give every key in `keys` a number, in as few writes as conflicts
     allow. Raises AllocationError when it cannot."""
     for _ in range(attempts):
-      want = sorted({digest(k) for k in keys} - set(self._data))
+      have, rv = self._state()
+      want = sorted({digest(k) for k in keys} - set(have))
       if not want:
         return
-      data = dict(self._data)
+      data = dict(have)
       for d in want:
         n = self._next(data)
         data[d] = str(n)
         data["next"] = str(n + 1)
-      if self.store.write(data, self._rv):
+      if self.store.write(data, rv):
         self.writes += 1
         LOG.info("identities: numbered %d new label set(s)", len(want))
         self.refresh()
@@ -270,7 +319,8 @@ class ClusterAllocator:
     meets no other label set under the old number."""
     now = self.clock()
     gone = set()
-    for d in self._data:
+    have, _rv = self._state()
+    for d in have:
       if d == "next" or d in self._live:
         self._unused_since.pop(d, None)
         continue
@@ -280,8 +330,9 @@ class ClusterAllocator:
     if not gone:
       return 0
     for _ in range(attempts):
-      data = {k: v for k, v in self._data.items() if k not in gone}
-      if self.store.write(data, self._rv):
+      have, rv = self._state()
+      data = {k: v for k, v in have.items() if k not in gone}
+      if self.store.write(data, rv):
         self.writes += 1
         for d in gone:
           self._unused_since.pop(d, None)

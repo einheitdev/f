@@ -87,6 +87,9 @@ RESOURCES = (
 # The resources whose CRD may not be installed: a 404 lists as empty.
 OPTIONAL = frozenset({"fqdnpolicies", "firewallpolicies"})
 
+# The informer kind of kube-system/f-identities (identity_informer).
+IDENTITIES = "identities"
+
 class Store:
   """The cluster, kept from informer events. Thread-safe."""
 
@@ -123,6 +126,20 @@ class Store:
       self.events += 1
     self.changed.set()
 
+  @property
+  def generation(self):
+    """Counts every change the store has taken: read it before a
+    snapshot, and a pass over that snapshot has seen at least this
+    much."""
+    return self.events
+
+  def touch(self):
+    """A change to something the loop reads that is not one of the
+    store's collections (the identity numbering): a pass is due."""
+    with self.lock:
+      self.events += 1
+    self.changed.set()
+
   def snapshot(self):
     """A copy to translate from, outside the lock.
 
@@ -137,8 +154,55 @@ class Store:
       return model.Cluster(**{f.name: dict(getattr(self.cluster, f.name))
                               for f in dataclasses.fields(model.Cluster)})
 
+def identity_sink(allocator, store):
+  """An informer sink for the identity ConfigMap: each event's numbering
+  to `allocator` (identity.ClusterAllocator.observe), and a change to
+  what this node knows is a change for the loop, as any informer event
+  is."""
+  def sink(event):
+    etype, _kind, payload = event
+    if etype == "sync":
+      obj = payload[0] if payload else None
+    elif etype == "DELETED":
+      obj = None
+    else:
+      obj = payload
+    obj = obj or {}
+    rv = (obj.get("metadata") or {}).get("resourceVersion")
+    if allocator.observe(obj.get("data") or {}, rv):
+      store.touch()
+  return sink
+
+def identity_informer(client, namespace, allocator, store,
+                      name="f-identities"):
+  """An informer on the one ConfigMap that numbers the cluster's
+  identities, by name: listed once, then watched from its
+  resourceVersion, so the agent is sent the map when it changes rather
+  than reading it on a timer."""
+  return kube.Informer(client, f"/api/v1/namespaces/{namespace}/configmaps",
+                       IDENTITIES, identity_sink(allocator, store),
+                       field_selector=f"metadata.name={name}")
+
 class Agent:
-  """The loop: wait for a change, translate, reconcile."""
+  """The loop: wait for a change, translate, reconcile.
+
+  **A pass at rest is a check, not a translation.** The loop wakes on
+  every informer event, on f-cni's records changing and every
+  `--resync` seconds. A full pass (`once`) translates the whole cluster
+  and costs about half a second per 1,000 nodes at 30 pods a node. When
+  nothing it reads has changed since the last full pass that left
+  nothing pending -- the store's generation (every informer event, the
+  identity numbering's included) and f-cni's records -- its translation
+  would be the same plan, so the loop runs `check` instead: what the
+  periodic pass is there to repair, without translating. That is fd's
+  endpoints (an fd restart drops them: one endpoint list, compared with
+  the last plan; anything off and the check gives way to a full pass),
+  the node's devices, routes, WireGuard peers and CNI configuration,
+  IPv6 forwarding, the uplink, and collecting unused label sets. A full
+  pass still runs every `--full-resync` seconds (300), which plans
+  every Service again, and after any pass that failed or left work over
+  (a policy not in force, Events not yet posted).
+  """
 
   def __init__(self, args, fd, store, reconciler, allocator,
                numbers=None, ipv6_forwarding=node.ensure_ipv6_forwarding,
@@ -197,6 +261,14 @@ class Agent:
     # meets with no number is numbered by compare-and-swap, which reads
     # the map again on a conflict, so it does not wait for this.
     self.next_identities = monotonic()
+    # The inputs (store generation, f-cni's records) of the last full
+    # pass that left nothing pending, and that pass's cluster and plan:
+    # while the inputs are these, a pass is `check`. None: the next pass
+    # is full.
+    self.settled = None
+    self.last = None
+    # Whether the pass in progress left work for the next one.
+    self.pending = False
     # Warning Events on the Services left out of the tables
     # (events.Recorder); None: the log and the metric only.
     self.events = events
@@ -235,17 +307,25 @@ class Agent:
       routing=getattr(config, "routing", "native"),
       encryption=getattr(config, "encryption", "none"))
 
-  def once(self, cluster):
-    """One reconciliation pass over `cluster`."""
-    records = reconcile.read_records(self.args.record_dir)
-    extra = {f"{r.get('namespace')}/{r.get('pod')}": r["address"]
-             for r in records.values()
-             if r.get("namespace") and r.get("address")}
-    extra6 = {f"{r.get('namespace')}/{r.get('pod')}": r["address6"]
-              for r in records.values()
-              if r.get("namespace") and r.get("address6")}
-    t0 = time.monotonic()
-    me = cluster.nodes.get(self.args.node_name)
+  def step(self, inputs):
+    """One pass of the loop over `inputs` (the store's generation and
+    f-cni's records' signature, read before the store's snapshot): the
+    check while they are what the last full pass settled and no full
+    pass is due, else a full pass. "check" or "full"."""
+    if inputs == self.settled and self.monotonic() < self.next_full:
+      if self.check():
+        return "check"
+    self.settled = None
+    self.pending = False
+    self.once(self.store.snapshot())
+    if not self.pending:
+      self.settled = inputs
+    return "full"
+
+  def _before(self, cluster, me):
+    """What a pass does for the node before it plans: a podCIDR asked
+    for, kube-proxy's health told the taints, the tunnel or WireGuard
+    device made, the uplink found."""
     # The patched podCIDR comes back through the informer, and the pass
     # after it writes the CNI configuration.
     if self.pod_cidrs is not None and me is not None and not me.pod_cidr:
@@ -257,8 +337,72 @@ class Agent:
         if self._tunnel:
           self.ensure_tunnel(me)
         self.ensure_wireguard(me)
+
+  def _find_uplink(self, me):
+    if (translate.has_uplink(self.rec.config) and me is not None
+        and not self.rec.uplink):
+      self.find_uplink(me)
+
+  def _collect(self, cluster):
+    """One node forgets the label sets nobody has: the first by name."""
+    collect = getattr(self.allocator, "collect", None)
+    if (collect is not None and cluster.nodes
+        and min(cluster.nodes) == self.args.node_name):
+      try:
+        collect()
+      except Exception as exc:  # noqa: BLE001 - retried next pass
+        LOG.warning("identities: collection: %s", exc)
+
+  def _after(self, cluster):
+    """What a pass does for the node once fd holds its plan: the routes
+    and WireGuard peers to the other nodes, the CNI configuration."""
+    me = cluster.nodes.get(self.args.node_name)
+    with self.node_changes() as go:
+      if go:
+        self.sync_node_routes(cluster, me)
+    with self.node_changes():
+      self.write_cni_config(cluster, me)
+
+  def check(self):
+    """The pass at rest, over the last full pass's cluster and plan,
+    which nothing since has changed: what the periodic pass repairs,
+    without translating (the class docstring). False when fd's endpoints
+    are not what the plan attached -- fd restarted, an attach failed, a
+    pod's record went -- which a full pass then puts right."""
+    cluster, plan = self.last
+    t0 = time.monotonic()
+    me = cluster.nodes.get(self.args.node_name)
+    self._before(cluster, me)
+    self._find_uplink(me)
+    self.check_ipv6(cluster, me)
+    self._collect(cluster)
+    records = reconcile.read_records(self.args.record_dir)
+    if not self.rec.endpoints_settled(plan, records, node.link_exists):
+      LOG.info("check: fd's endpoints are not what the last plan "
+               "attached; a full pass")
+      return False
+    self._after(cluster)
+    self.stats.set("last_sync_seconds", time.monotonic() - t0)
+    self.stats.inc("checks")
+    return True
+
+  def once(self, cluster):
+    """One reconciliation pass over `cluster`."""
+    records = reconcile.read_records(self.args.record_dir)
+    extra = {f"{r.get('namespace')}/{r.get('pod')}": r["address"]
+             for r in records.values()
+             if r.get("namespace") and r.get("address")}
+    extra6 = {f"{r.get('namespace')}/{r.get('pod')}": r["address6"]
+              for r in records.values()
+              if r.get("namespace") and r.get("address6")}
+    t0 = time.monotonic()
+    me = cluster.nodes.get(self.args.node_name)
+    self._before(cluster, me)
+    # Watched, the numbering is current without reading it; until the
+    # watch has listed (or without one), it is read on a timer.
     refresh = getattr(self.allocator, "refresh", None)
-    if refresh is not None and self.monotonic() >= self.next_identities:
+    if (refresh is not None and not getattr(self.allocator, "watched", False)
+        and self.monotonic() >= self.next_identities):
       try:
         refresh()
         self.next_identities = self.monotonic() + getattr(
@@ -266,9 +410,7 @@ class Agent:
       except Exception as exc:  # noqa: BLE001 - the last map stands
         LOG.warning("identities: cannot read the cluster's numbering: %s",
                     exc)
-    if (translate.has_uplink(self.rec.config) and me is not None
-        and not self.rec.uplink):
-      self.find_uplink(me)
+    self._find_uplink(me)
     if self.monotonic() >= self.next_full:
       # The safety net under planning only what changed: every Service
       # planned again from the cluster, and the tables diffed whole.
@@ -303,14 +445,7 @@ class Agent:
       and (config.nodeports or config.masq6)
       and translate.dual_stack(cluster, config) else None)
     self.check_ipv6(cluster, me)
-    # One node forgets the label sets nobody has: the first by name.
-    collect = getattr(self.allocator, "collect", None)
-    if (collect is not None and cluster.nodes
-        and min(cluster.nodes) == self.args.node_name):
-      try:
-        collect()
-      except Exception as exc:  # noqa: BLE001 - retried next pass
-        LOG.warning("identities: collection: %s", exc)
+    self._collect(cluster)
     self.allocator.save()
     self.numbers.save()
     try:
@@ -335,6 +470,9 @@ class Agent:
     in_force = stats.get("in_force", True)
     affected = self.policy_health.observe(cluster, in_force, reason, detail)
     self.note_policy(cluster, in_force, reason, affected)
+    if not in_force:
+      # Tried again every --resync seconds, as it always was.
+      self.pending = True
     # What a cloud load balancer asks this node, now that fd holds this
     # pass's Services. Served with the LoadBalancer addresses they are
     # for: with NodePorts on.
@@ -351,12 +489,8 @@ class Agent:
                "COMPILED" if stats["compiled"] else "no compile",
                stats["entries"], stats["relabels"], self.planner.planned,
                len(cluster.services), took * 1000)
-    with self.node_changes() as go:
-      if go:
-        self.sync_node_routes(cluster, me)
-    me = cluster.nodes.get(self.args.node_name)
-    with self.node_changes():
-      self.write_cni_config(cluster, me)
+    self._after(cluster)
+    self.last = (cluster, plan)
 
   @contextlib.contextmanager
   def node_changes(self):
@@ -482,7 +616,10 @@ class Agent:
                       f"full ({why}). Raise services-max in the "
                       f"f-cni-config ConfigMap, or remove Services."))
       self.events.forget(keep)
-      self.events.warn_all(items)
+      posted = self.events.warn_all(items)
+      if posted and posted >= getattr(self.events, "burst", posted + 1):
+        # A burst's worth posted; the rest on the next pass.
+        self.pending = True
 
   def check_ipv6(self, cluster, me):
     """Say what IPv6 the pods get, once per change; on a dual-stack
@@ -808,7 +945,7 @@ class Agent:
     while not self.stop.is_set():
       self.store.changed.wait(timeout=self.args.tick)
       sig = reconcile.records_signature(self.args.record_dir)
-      now = time.monotonic()
+      now = self.monotonic()
       due = (self.store.changed.is_set() or sig != last_sig
              or now >= next_resync)
       if not due:
@@ -817,19 +954,21 @@ class Agent:
       time.sleep(self.args.debounce)
       self.store.changed.clear()
       try:
-        self.once(self.store.snapshot())
+        self.step((self.store.generation, sig))
         self.stats.sync_ok()
         if self.proxy_health is not None:
           self.proxy_health.ok()
         last_sig = sig
         next_resync = now + self.args.resync
       except fdctl.FdUnreachable as exc:
+        self.settled = None
         self.stats.inc("syncs", result="failed")
         LOG.warning("fd is not answering (%s); retrying", exc)
         # A load balancer asking now is told this node is not healthy.
         self.health.update(self.health.checks(), healthy=False)
         self.stop.wait(1.0)
       except Exception:  # noqa: BLE001 - one bad pass must not end the loop
+        self.settled = None
         self.stats.inc("syncs", result="failed")
         LOG.exception("sync failed; retrying")
         self.stop.wait(2.0)
@@ -1037,11 +1176,12 @@ def build_parser():
   p.add_argument("--debounce", type=float, default=0.05)
   p.add_argument("--identity-refresh", type=float, default=10.0,
                  help="seconds between reads of the cluster's identity "
-                      "numbering (kube-system/f-identities) when nothing "
-                      "new needs a number")
+                      "numbering (kube-system/f-identities) until its "
+                      "watch has listed it; watched, it is not read")
   p.add_argument("--full-resync", type=float, default=300.0,
-                 help="seconds between passes that plan every Service "
-                      "again, rather than the ones that changed")
+                 help="seconds between full passes when nothing changes "
+                      "(translating the cluster and planning every "
+                      "Service again)")
   p.add_argument("--services-max", type=int,
                  default=int(env("F_SERVICES_MAX", "") or
                              svcs.FRONTEND_CEILING),
@@ -1049,8 +1189,10 @@ def build_parser():
                       "frontend tables grow with the cluster up to this "
                       "(docs/kubernetes.md, Services)")
   p.add_argument("--resync", type=float, default=5.0,
-                 help="seconds between passes with nothing new, which "
-                      "re-attach what an fd restart dropped")
+                 help="seconds between passes with nothing new: a check "
+                      "of fd's endpoints (re-attaching what an fd restart "
+                      "dropped), the node's devices, routes and CNI "
+                      "configuration, which translates nothing")
   p.add_argument("--bootstrap", action="store_true",
                  help="compile the empty cluster's policy and make it "
                       "current if no policy of the agent's is, then exit: "
@@ -1333,6 +1475,8 @@ def main(argv=None):
   informers = [kube.Informer(client, path, kind, store.apply,
                              optional=kind in OPTIONAL)
                for kind, path, _f, _a in RESOURCES]
+  if isinstance(allocator, ids.ClusterAllocator):
+    informers.append(identity_informer(client, namespace, allocator, store))
   agent = Agent(args, fd, store, rec, allocator, numbers,
                 events=kevents.Recorder(client, args.node_name),
                 taints=(taint.Remover(client, args.node_name,
@@ -1377,11 +1521,14 @@ def main(argv=None):
 
   for inf in informers:
     inf.start()
-  while not kube.wait_synced(informers, 30):
+  # Not for the identity numbering: until its watch lists it (a Role
+  # without list and watch on it, say), it is read on a timer.
+  cluster_informers = [i for i in informers if i.kind != IDENTITIES]
+  while not kube.wait_synced(cluster_informers, 30):
     if agent.stop.is_set():
       return 0
     LOG.info("waiting for the first list of %s", ", ".join(
-      i.kind for i in informers if not i.synced.is_set()))
+      i.kind for i in cluster_informers if not i.synced.is_set()))
   if not _wait_for_fd(fd, args, agent.stop):
     return 0
   rec.adopt()
