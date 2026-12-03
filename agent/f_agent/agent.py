@@ -190,6 +190,13 @@ class Agent:
     self.planner = svcs.Planner()
     self.monotonic = monotonic
     self.next_full = monotonic() + getattr(args, "full_resync", 300.0)
+    # When the cluster's identity numbering is read again: at most every
+    # `identity_refresh` seconds, not every pass. It is one GET of the
+    # whole ConfigMap (about 60 bytes a label set, up to its 1 MiB), and
+    # a pass runs on every event in the cluster. A label set this node
+    # meets with no number is numbered by compare-and-swap, which reads
+    # the map again on a conflict, so it does not wait for this.
+    self.next_identities = monotonic()
     # Warning Events on the Services left out of the tables
     # (events.Recorder); None: the log and the metric only.
     self.events = events
@@ -251,9 +258,11 @@ class Agent:
           self.ensure_tunnel(me)
         self.ensure_wireguard(me)
     refresh = getattr(self.allocator, "refresh", None)
-    if refresh is not None:
+    if refresh is not None and self.monotonic() >= self.next_identities:
       try:
         refresh()
+        self.next_identities = self.monotonic() + getattr(
+          self.args, "identity_refresh", 10.0)
       except Exception as exc:  # noqa: BLE001 - the last map stands
         LOG.warning("identities: cannot read the cluster's numbering: %s",
                     exc)
@@ -1026,6 +1035,10 @@ def build_parser():
                  help="the most seconds a DNS answer allows its address")
   p.add_argument("--tick", type=float, default=0.2)
   p.add_argument("--debounce", type=float, default=0.05)
+  p.add_argument("--identity-refresh", type=float, default=10.0,
+                 help="seconds between reads of the cluster's identity "
+                      "numbering (kube-system/f-identities) when nothing "
+                      "new needs a number")
   p.add_argument("--full-resync", type=float, default=300.0,
                  help="seconds between passes that plan every Service "
                       "again, rather than the ones that changed")

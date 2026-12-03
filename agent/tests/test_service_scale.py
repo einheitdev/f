@@ -597,3 +597,43 @@ def test_a_refused_policy_and_resize_are_not_tried_every_pass(agent_pass):
   # once a pass.
   assert len(tried) == 2 and len(compiled) == 1
   assert len(rec.have["services"]) == 4096
+
+class RefreshCounting(ids.Allocator):
+  """A local allocator that counts reads of the cluster's numbering."""
+
+  def __init__(self, fail=False):
+    super().__init__()
+    self.refreshes = 0
+    self.fail = fail
+
+  def refresh(self):
+    self.refreshes += 1
+    if self.fail:
+      raise OSError("API down")
+
+def test_the_identity_numbering_is_not_read_every_pass(agent_pass):
+  """One GET of kube-system/f-identities per pass, on every event in the
+  cluster, is what N agents cost the API server most: it is read again
+  at most every --identity-refresh seconds."""
+  a, _rec, _compiled, clock, _events = agent_pass
+  a.allocator = RefreshCounting()
+  c = synthetic(10)
+  for _ in range(5):
+    a.once(snapshot(c))
+  assert a.allocator.refreshes == 1
+  clock[0] = 9.9
+  a.once(snapshot(c))
+  assert a.allocator.refreshes == 1
+  clock[0] = 10.0
+  a.once(snapshot(c))
+  a.once(snapshot(c))
+  assert a.allocator.refreshes == 2
+
+def test_a_failed_read_of_the_numbering_is_tried_again_next_pass(
+    agent_pass):
+  a, _rec, _compiled, _clock, _events = agent_pass
+  a.allocator = RefreshCounting(fail=True)
+  c = synthetic(10)
+  a.once(snapshot(c))
+  a.once(snapshot(c))
+  assert a.allocator.refreshes == 2
