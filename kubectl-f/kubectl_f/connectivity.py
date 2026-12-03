@@ -67,6 +67,33 @@ def schedulable(node):
   return any(c.get("type") == "Ready" and c.get("status") == "True"
              for c in node.get("status", {}).get("conditions", ()))
 
+# Taints the node lifecycle controller and the cloud controller take
+# away on their own once a node is up: a node that is Ready and still
+# carries one has just become Ready, and is waited for.
+SETTLING = ("node.kubernetes.io/not-ready", "node.kubernetes.io/unreachable",
+            "node.kubernetes.io/network-unavailable",
+            "node.cloudprovider.kubernetes.io/uninitialized")
+
+def settling(node):
+  """Whether `node` is Ready but still carries a taint that goes away by
+  itself (SETTLING): it is about to be schedulable."""
+  ready = any(c.get("type") == "Ready" and c.get("status") == "True"
+              for c in node.get("status", {}).get("conditions", ()))
+  return ready and any(t.get("key") in SETTLING
+                       for t in node.get("spec", {}).get("taints") or ())
+
+def unschedulable_reason(node):
+  """Why `node` takes no test pod, in a few words."""
+  spec = node.get("spec", {})
+  if spec.get("unschedulable"):
+    return "cordoned"
+  taints = [t.get("key") for t in spec.get("taints") or ()
+            if t.get("effect") in ("NoSchedule", "NoExecute")
+            and t.get("key") not in TOLERATED]
+  if taints:
+    return "tainted " + ", ".join(taints)
+  return "not Ready"
+
 def family(address):
   """4 or 6."""
   return ipaddress.ip_address(address).version
@@ -141,7 +168,7 @@ class Tester:
   def __init__(self, kube, out=sys.stdout, namespace=None, image=AGNHOST,
                f_namespace=render.NAMESPACE, sleep=time.sleep,
                clock=time.monotonic, ready_timeout=300,
-               policy_timeout=60):
+               policy_timeout=60, node_timeout=60):
     self.kube = kube
     self.out = out
     self.ns = namespace or PREFIX + secrets.token_hex(3)
@@ -151,6 +178,7 @@ class Tester:
     self.clock = clock
     self.ready_timeout = ready_timeout
     self.policy_timeout = policy_timeout
+    self.node_timeout = node_timeout
     self.checks = []
     self.pods = {}
 
@@ -200,11 +228,32 @@ class Tester:
                            f"{self.ready_timeout} s: {', '.join(missing)}")
       self.sleep(3)
 
+  def wait_nodes(self):
+    """The schedulable nodes, once none is settling (Ready, with a taint
+    that goes by itself), or after `node_timeout` seconds; with them,
+    every node's that is not, as {name: reason}.
+
+    A node is Ready a moment before the node lifecycle controller takes
+    its `not-ready` taint away: run straight after `kubectl f status`
+    on a new cluster, the test set found no node to run on, or one
+    where there are two."""
+    deadline = self.clock() + self.node_timeout
+    while True:
+      nodes = self.kube.items("nodes")
+      ok = [n for n in nodes if schedulable(n)]
+      if (ok and not any(settling(n) for n in nodes)) or (
+          self.clock() >= deadline):
+        return ok, {n["metadata"]["name"]: unschedulable_reason(n)
+                    for n in nodes if not schedulable(n)}
+      self.sleep(2)
+
   def run(self, keep=False):
     """Every check; the list of them."""
-    nodes = [n for n in self.kube.items("nodes") if schedulable(n)]
+    nodes, others = self.wait_nodes()
     if not nodes:
-      self.say(Check("test pods", False, "no schedulable, Ready node"))
+      why = "; ".join(f"{n}: {r}" for n, r in sorted(others.items()))
+      self.say(Check("test pods", False, "no schedulable, Ready node"
+                     + (f" ({why})" if why else "")))
       return self.checks
     nodes.sort(key=lambda n: n["metadata"]["name"])
     node_a = nodes[0]

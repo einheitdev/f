@@ -162,8 +162,54 @@ def test_nodeports_nobody_serves_are_skipped():
 
 def test_no_schedulable_node():
   k = FakeKube([node("a", taints=("x",))])
-  checks, _ = check_all(k)
+  clock = iter(range(0, 1000, 5))
+  checks, _ = check_all(k, clock=lambda: next(clock))
   assert checks["test pods"].ok is False
+
+def test_no_schedulable_node_says_why():
+  k = FakeKube([node("a", taints=("x",)), node("b", ready=False)])
+  clock = iter(range(0, 1000, 5))
+  checks, _ = check_all(k, clock=lambda: next(clock))
+  detail = checks["test pods"].detail
+  assert "a: tainted x" in detail and "b: not Ready" in detail
+
+def test_a_node_just_ready_is_waited_for():
+  # Ready, and the not-ready taint not yet taken away: on kind, straight
+  # after `kubectl f status` passed (the 0.10.0 release check).
+  k, _net = make()
+  b = k.get("node", "b")
+  b["spec"]["taints"] = [{"key": "node.kubernetes.io/not-ready",
+                          "effect": "NoSchedule"}]
+  k.put(b)
+  polls = []
+
+  def sleep(_s):
+    polls.append(1)
+    if len(polls) == 3:
+      b["spec"]["taints"] = []
+      k.put(b)
+  t = connectivity.Tester(k, out=io.StringIO(), namespace=NS, sleep=sleep)
+  checks = {c.name: c for c in t.run()}
+  assert len(polls) >= 3
+  assert checks["pod to pod, across nodes"].ok is True
+
+def test_settling_nodes_are_waited_for_no_longer_than_node_timeout():
+  tainted = node("a")
+  tainted["spec"]["taints"] = [{"key": "node.kubernetes.io/not-ready",
+                                "effect": "NoSchedule"}]
+  k = FakeKube([tainted])
+  clock = iter(range(0, 1000, 5))
+  checks, _ = check_all(k, clock=lambda: next(clock), node_timeout=30)
+  assert checks["test pods"].ok is False
+  assert "not-ready" in checks["test pods"].detail
+
+def test_settling():
+  n = node("a")
+  assert not connectivity.settling(n)
+  n["spec"]["taints"] = [{"key": "node.kubernetes.io/not-ready",
+                          "effect": "NoSchedule"}]
+  assert connectivity.settling(n)
+  assert not connectivity.settling(node("b", ready=False))
 
 def test_schedulable_tolerates_the_control_plane():
   cp = node("cp")
