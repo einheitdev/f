@@ -340,6 +340,24 @@ FRAG_LATER_LEN = FRAG_DATAGRAM_LEN - FRAG_FIRST_LEN
 # What an IPv6 fragment's decoded `proto` is: the parse prelude reads the
 # fixed header's next header, 44, which is no protocol a rule can name.
 FRAG6_PROTO = "ipv6-frag"
+# A UDP datagram's payload (FWL_V04_SPEC.md § DNS-observed tables):
+# `payload_hex`, any bytes, or a DNS message from its parts --
+#   dns_name     the question's name (default "www.example.com");
+#   dns_answers  records, `;`-separated, each `[<owner>] <TYPE> <data>
+#                <ttl>`: TYPE A, AAAA or CNAME, the owner the question's
+#                name (a compression pointer to it) when not given;
+#   dns_rcode    the response code (default 0, NOERROR);
+#   dns_qr       false for a query rather than a response;
+#   dns_opcode   the opcode (default 0, QUERY);
+#   dns_qdcount  / dns_ancount  the header's counts, when a case means
+#                them to disagree with what follows;
+#   dns_compress false to write every owner name in full.
+# The decoded fields carry the frame itself (`_frame`), which is what
+# the interpreter's model of the parse reads.
+_PAYLOAD_BUILDER_FIELDS = frozenset({
+  "payload_hex", "dns_name", "dns_answers", "dns_rcode", "dns_qr",
+  "dns_opcode", "dns_qdcount", "dns_ancount", "dns_compress",
+})
 _BUILDER_FIELD_TABLE: dict[str, frozenset[str]] = {
   "eth": _ETH_BUILDER_FIELDS | _VLAN_BUILDER_FIELDS,
   "tcp": (_TCP_BUILDER_FIELDS | _VLAN_BUILDER_FIELDS
@@ -347,7 +365,7 @@ _BUILDER_FIELD_TABLE: dict[str, frozenset[str]] = {
   "udp": (frozenset({"src_ip", "dst_ip", "src_port", "dst_port",
                      "udp_csum_zero"})
           | _VLAN_BUILDER_FIELDS | _IPV4_EDGE_FIELDS
-          | _FRAG_BUILDER_FIELDS),
+          | _FRAG_BUILDER_FIELDS | _PAYLOAD_BUILDER_FIELDS),
   "icmp": (frozenset({"src_ip", "dst_ip", "type", "code"})
            | _VLAN_BUILDER_FIELDS | _IPV4_EDGE_FIELDS
            | _FRAG_BUILDER_FIELDS),
@@ -363,7 +381,7 @@ _BUILDER_FIELD_TABLE: dict[str, frozenset[str]] = {
            | _FRAG_BUILDER_FIELDS),
   "udp6": (frozenset({"src_ip", "dst_ip", "src_port",
                       "dst_port", "hop_limit"}) | _VLAN_BUILDER_FIELDS
-           | _FRAG_BUILDER_FIELDS),
+           | _FRAG_BUILDER_FIELDS | _PAYLOAD_BUILDER_FIELDS),
   "icmp6": (frozenset({"src_ip", "dst_ip", "type",
                        "code", "hop_limit"}) | _VLAN_BUILDER_FIELDS
             | _FRAG_BUILDER_FIELDS),
@@ -834,8 +852,9 @@ def _build_v6_packet(fields: dict[str, Any]) -> Packet:
     proto_str = "udp"
     src_port = fields.get("src_port", 12345)
     dst_port = fields.get("dst_port", 53)
-    udp_len = FRAG_DATAGRAM_LEN if frag else 8
-    l4 = struct.pack(">HHHH", src_port, dst_port, udp_len, 0)
+    payload = _udp_payload(fields, frag)
+    udp_len = FRAG_DATAGRAM_LEN if frag else 8 + len(payload)
+    l4 = struct.pack(">HHHH", src_port, dst_port, udp_len, 0) + payload
     decoded = {
       "ether_type": _ETH_P_IPV6,
       "proto": proto_str,
@@ -1030,6 +1049,83 @@ def _build_eth_frame(fields: dict[str, Any]) -> Packet:
   return Packet(raw=eth + payload, fields=decoded)
 
 
+def _dns_name_wire(name: str) -> bytes:
+  """A name as labels on the wire, ending in the root."""
+  out = b""
+  for label in name.rstrip(".").split("."):
+    if label:
+      raw = label.encode("latin-1")
+      out += bytes([len(raw)]) + raw
+  return out + b"\x00"
+
+
+_DNS_TYPES = {"A": 1, "AAAA": 28, "CNAME": 5}
+
+
+def _dns_message(fields: dict[str, Any]) -> bytes:
+  """A DNS message from a builder's `dns_*` fields (`_PAYLOAD_BUILDER_
+  FIELDS`): a header, the one question (type A, class IN) and the
+  answers as written, each of class IN."""
+  name = str(fields.get("dns_name", "www.example.com"))
+  qname = _dns_name_wire(name)
+  compress = fields.get("dns_compress", True)
+  records = []
+  for text in str(fields.get("dns_answers", "")).split(";"):
+    parts = text.split()
+    if not parts:
+      continue
+    if len(parts) == 4:
+      owner, rtype, data, ttl = parts
+    elif len(parts) == 3:
+      owner, (rtype, data, ttl) = None, parts
+    else:
+      raise ValueError(f"dns_answers record {text.strip()!r} is not "
+                       f"'[<owner>] <TYPE> <data> <ttl>'")
+    if rtype not in _DNS_TYPES:
+      raise ValueError(f"dns_answers type {rtype!r} is not one of "
+                       f"{', '.join(_DNS_TYPES)}")
+    if rtype == "A":
+      rdata = ipaddress.IPv4Address(data).packed
+    elif rtype == "AAAA":
+      rdata = ipaddress.IPv6Address(data).packed
+    else:
+      rdata = _dns_name_wire(data)
+    if owner is None and compress:
+      owner_wire = b"\xc0\x0c"
+    else:
+      owner_wire = _dns_name_wire(owner if owner is not None else name)
+    records.append(owner_wire + struct.pack(
+      ">HHIH", _DNS_TYPES[rtype], 1, int(ttl), len(rdata)) + rdata)
+  flags = ((0x80 if fields.get("dns_qr", True) else 0)
+           | (int(fields.get("dns_opcode", 0)) & 0x0F) << 3 | 0x01)
+  rcode = int(fields.get("dns_rcode", 0)) & 0x0F
+  header = struct.pack(
+    ">HBBHHHH", 0x1234, flags, 0x80 | rcode,
+    int(fields.get("dns_qdcount", 1)),
+    int(fields.get("dns_ancount", len(records))), 0, 0)
+  return header + qname + struct.pack(">HH", 1, 1) + b"".join(records)
+
+
+def _udp_payload(fields: dict[str, Any], frag) -> bytes:
+  """The bytes after a UDP header: `payload_hex`, a DNS message, or
+  none."""
+  wants_dns = any(k.startswith("dns_") for k in fields)
+  if "payload_hex" not in fields and not wants_dns:
+    return b""
+  if frag is not None:
+    raise ValueError("a fragment carries no payload_hex or dns_* "
+                     "message; its body is the fragment builder's")
+  if "payload_hex" in fields:
+    if wants_dns:
+      raise ValueError("payload_hex OR dns_* fields, not both")
+    raw = str(fields["payload_hex"]).replace(" ", "")
+    try:
+      return bytes.fromhex(raw)
+    except ValueError as exc:
+      raise ValueError(f"payload_hex is not hex: {raw!r}") from exc
+  return _dns_message(fields)
+
+
 def build_packet(fields: dict[str, Any]) -> Packet:
   """Build a Packet from a decoded-fields dict.
 
@@ -1087,11 +1183,13 @@ def build_packet(fields: dict[str, Any]) -> Packet:
     proto_num = _IPPROTO_UDP
     src_port = fields.get("src_port", 12345)
     dst_port = fields.get("dst_port", 53)
-    udp_len = FRAG_DATAGRAM_LEN if frag else 8
+    payload = _udp_payload(fields, frag)
+    udp_len = FRAG_DATAGRAM_LEN if frag else 8 + len(payload)
     l4 = struct.pack(
       ">HHHH", src_port, dst_port, udp_len, 0
-    )
-    decoded = dict(fields)
+    ) + payload
+    decoded = {k: v for k, v in fields.items()
+               if k not in _PAYLOAD_BUILDER_FIELDS}
     decoded.setdefault("src_ip", src_ip)
     decoded.setdefault("dst_ip", dst_ip)
     # The builder writes 64 when the .pkt does not say; without
@@ -1621,6 +1719,12 @@ def _build_from_spec(builder_text: str, truncate_to: Any) -> Packet:
         raw=packet.raw[:truncate_to],
         fields=_strip_truncated_fields(packet.fields, truncate_to),
       )
+  if any(k in fields for k in _PAYLOAD_BUILDER_FIELDS):
+    # The frame as the program reads it, for the interpreter's model of
+    # a DNS response's parse (dns_model). Only where there is a payload:
+    # every other decoded dict stays as it was.
+    packet = Packet(raw=packet.raw,
+                    fields={**packet.fields, "_frame": packet.raw})
   return packet
 
 

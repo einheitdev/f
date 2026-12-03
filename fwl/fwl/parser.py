@@ -143,7 +143,7 @@ def _drop_events_rate(zone: str, value: str, span: Span) -> int:
 # default at all.
 _TABLE_ATTRS = frozenset(
   {"kind", "max", "source", "ttl", "writable", "value", "backends",
-   "slots", "origins", "affinity"}
+   "slots", "origins", "affinity", "names", "ttl_min"}
 )
 
 # A table is either fed from outside (`source`) or written by rules
@@ -232,6 +232,141 @@ def _table_value(name: str, kind: str, attrs: dict) -> str | None:
       span=_span(tok),
     ))
   return value
+
+
+def _positive_seconds(name: str, attrs: dict, key: str) -> int:
+  """An attribute that is a whole number of seconds, at least 1."""
+  tok = attrs[key]
+  if tok.type != "INTEGER":
+    raise FwlException(FwlError(
+      category="syntax",
+      message=(
+        f"table '{name}' needs an integer '{key}' in seconds, got '{tok}'"
+      ),
+      span=_span(tok),
+    ))
+  value = _parse_int(str(tok))
+  if value < 1:
+    raise FwlException(FwlError(
+      category="syntax",
+      message=(
+        f"table '{name}' declares {key} = {value}; an entry that "
+        f"expires immediately can never be read back"
+      ),
+      span=_span(tok),
+    ))
+  return value
+
+
+def _dns_table(name: str, max_entries: int, attrs: dict,
+               span: Span) -> ast.TableDecl:
+  """A `kind = dns` table: learned by `observe dns_responses`.
+
+  It has no file (the datapath writes it), so `source` and `writable`
+  are refused as on any learned table; `names` (the `kind = fqdn` table
+  that classes the names asked for) and `ttl` (the most an answer's own
+  TTL is believed) are required, `ttl_min` (the least) is optional. Its
+  value, the name class, is implied: `value` is refused.
+  """
+  for key, why in (
+      ("source", "it is learned from DNS responses, and a feed would "
+                 "overwrite what the endpoints were told"),
+      ("writable", "the datapath writes it, and a second writer through "
+                   "the control socket would hand entries a lifetime no "
+                   "answer gave them"),
+      ("value", "its value is the class its `names` table gives the "
+                "name asked for")):
+    if key in attrs:
+      raise FwlException(FwlError(
+        category="syntax",
+        message=f"table '{name}' is kind = dns and declares '{key}'; {why}",
+        span=_span(attrs[key]),
+      ))
+  for key, why in (
+      ("names", "the kind = fqdn table that gives each name asked for "
+                "its class"),
+      ("ttl", "the most seconds an answer is believed, whatever TTL it "
+              "carries")):
+    if key not in attrs:
+      raise FwlException(FwlError(
+        category="syntax",
+        message=(
+          f"table '{name}' is kind = dns and needs '{key}', {why}"
+        ),
+        span=span,
+      ))
+  names_tok = attrs["names"]
+  if names_tok.type != "IDENTIFIER":
+    raise FwlException(FwlError(
+      category="syntax",
+      message=(
+        f"table '{name}' needs 'names = <table>', a kind = fqdn table, "
+        f"got '{names_tok}'"
+      ),
+      span=_span(names_tok),
+    ))
+  ttl_s = _positive_seconds(name, attrs, "ttl")
+  ttl_min = ast.DNS_TTL_MIN_DEFAULT
+  if "ttl_min" in attrs:
+    ttl_min = _positive_seconds(name, attrs, "ttl_min")
+  if ttl_min > ttl_s:
+    raise FwlException(FwlError(
+      category="syntax",
+      message=(
+        f"table '{name}' declares ttl_min = {ttl_min} above ttl = "
+        f"{ttl_s}; an answer is held between the two"
+      ),
+      span=_span(attrs.get("ttl_min", attrs["ttl"])),
+    ))
+  return ast.TableDecl(
+    name=name, kind=ast.TABLE_DNS_KIND, max_entries=max_entries,
+    source=None, ttl_s=ttl_s, span=span, value="ident",
+    names=str(names_tok), ttl_min_s=ttl_min,
+  )
+
+
+def _fqdn_table(name: str, max_entries: int, attrs: dict,
+                span: Span) -> ast.TableDecl:
+  """A `kind = fqdn` table: names and wildcards, each with a class.
+
+  Fed like any other table (`source`, optionally `writable`); its value
+  is the name class, implied rather than written, so `value` and `ttl`
+  are refused.
+  """
+  if "ttl" in attrs:
+    raise FwlException(FwlError(
+      category="syntax",
+      message=(
+        f"table '{name}' is kind = fqdn and declares a 'ttl'; its "
+        f"entries are fed, and it is a dns table that learns"
+      ),
+      span=_span(attrs["ttl"]),
+    ))
+  if "value" in attrs:
+    raise FwlException(FwlError(
+      category="syntax",
+      message=(
+        f"table '{name}' is kind = fqdn and declares a 'value'; every "
+        f"entry's value is its name class, written <name>=<class>"
+      ),
+      span=_span(attrs["value"]),
+    ))
+  source_tok = attrs.get("source")
+  if source_tok is None or source_tok.type != "STRING" or not str(
+      source_tok):
+    raise FwlException(FwlError(
+      category="syntax",
+      message=(
+        f"table '{name}' is kind = fqdn and needs a quoted path for "
+        f"'source'"
+      ),
+      span=_span(source_tok) if source_tok is not None else span,
+    ))
+  return ast.TableDecl(
+    name=name, kind=ast.TABLE_FQDN_KIND, max_entries=max_entries,
+    source=str(source_tok), span=span,
+    writable=_table_writable(name, attrs), value="ident",
+  )
 
 
 def _table_service_attrs(
@@ -737,6 +872,9 @@ class _ToAst(Transformer):
     # edit for one verb and would break on the next one.
     remember_key = parts[7] if len(parts) > 7 else None
     remember_table = parts[8] if len(parts) > 8 else None
+    # OBSERVE carries two more again, after REMEMBER's.
+    observe_what = parts[9] if len(parts) > 9 else None
+    observe_table = parts[10] if len(parts) > 10 else None
     condition: ast.Condition | None = None
     modifier: ast.RateLimit | None = None
     for child in children[1:]:
@@ -756,6 +894,8 @@ class _ToAst(Transformer):
       nat_port=nat_port,
       remember_key=remember_key,
       remember_table=remember_table,
+      observe_what=observe_what,
+      observe_table=observe_table,
     )
 
   def remember_action(self, children):
@@ -772,6 +912,25 @@ class _ToAst(Transformer):
 
   def REMEMBER(self, tok):
     return tok
+
+  def observe_action(self, children):
+    """`observe <what> into <table>` -> an action tuple."""
+    observe_tok, what_tok, _into, table_tok = children
+    what = str(what_tok)
+    if what not in ast.OBSERVE_WHAT:
+      raise FwlException(FwlError(
+        category="syntax",
+        message=(
+          f"`observe {what}`: what a rule can observe is "
+          f"{', '.join(ast.OBSERVE_WHAT)}"
+        ),
+        span=_span(what_tok),
+      ))
+    # A TableRef, as a remember target is, so the resolution pass binds
+    # it and the emitter allocates its map by the route a read takes.
+    target = ast.TableRef(name=str(table_tok), span=_span(table_tok))
+    return (ast.Action.OBSERVE, _span(observe_tok), None, None, None,
+            None, None, None, None, what, target)
 
   def modifier(self, children) -> ast.RateLimit:
     threshold_tok, field_tok = children[0], children[1]
@@ -903,6 +1062,20 @@ class _ToAst(Transformer):
         ),
         span=_span(max_tok),
       ))
+    for key in ("names", "ttl_min"):
+      if key in attrs and kind != ast.TABLE_DNS_KIND:
+        raise FwlException(FwlError(
+          category="syntax",
+          message=(
+            f"table '{name}' is kind = {kind} and declares '{key}', "
+            f"which only a DNS-observed table (kind = dns) takes"
+          ),
+          span=_span(attrs[key]),
+        ))
+    if kind == ast.TABLE_DNS_KIND:
+      return _dns_table(name, max_entries, attrs, span)
+    if kind == ast.TABLE_FQDN_KIND:
+      return _fqdn_table(name, max_entries, attrs, span)
     # Feed or learned, not both and not neither.
     if "source" in attrs and "ttl" in attrs:
       raise FwlException(FwlError(

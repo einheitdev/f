@@ -38,6 +38,12 @@ class Action(Enum):
   # itself can read back on a later packet; conntrack and NAT
   # inserts are emitted machinery, not something a rule asked for.
   REMEMBER = "remember"
+  # CONVERSATIONAL_RULES.md: `observe dns_responses into <table>`.
+  # Non-terminal like REMEMBER: it parses the packet as a DNS response
+  # and learns, for the endpoint it is delivered to, each answer's
+  # address under the class of the name that was asked for
+  # (FWL_V04_SPEC.md § DNS-observed tables). Falls through.
+  OBSERVE = "observe"
   # v0.4 Phase 6.3: `redirect to <zone>` — a terminal action that sends
   # the packet out the destination zone's interface(s) via
   # bpf_redirect_map(). The target zone is carried on Rule.redirect_zone
@@ -352,6 +358,14 @@ class TableRef:
   # the reference alone instead of a second lookup that could disagree.
   kind: str = ""
   value: str | None = None
+  # On the target of `observe dns_responses into <t>`: the `kind = fqdn`
+  # table its declaration names (`names = ...`), resolved like any
+  # reference, so the observing object declares its trie and every
+  # oracle seeds it. None everywhere else.
+  names: "TableRef | None" = None
+  # On a `kind = dns` reference: (ttl_min, ttl), the seconds an answer's
+  # own TTL is held between, stamped with the rest.
+  ttl: "tuple[int, int] | None" = None
 
 
 Operand = Union[
@@ -574,6 +588,11 @@ class Rule:
   # table it is written into.
   remember_key: object | None = None
   remember_table: str | None = None
+  # Set only for OBSERVE actions: what is observed (OBSERVE_DNS) and
+  # the `kind = dns` table it is learned into, a TableRef like a
+  # remember target.
+  observe_what: str | None = None
+  observe_table: object | None = None
 
 
 @dataclass(frozen=True)
@@ -968,7 +987,7 @@ class ZoneDecl:
 TABLE_KINDS: tuple[str, ...] = (
   "cidr4", "cidr6", "ipv4", "ipv6", "ident", "port", "service",
   "backend", "service6", "backend6", "origin", "origin6", "affinity",
-  "policy",
+  "policy", "fqdn", "dns",
 )
 
 # kind -> what its entries and its LHS must be: an address family, or
@@ -988,6 +1007,8 @@ TABLE_KIND_FAMILY: dict[str, str] = {
   "origin6": "origin6",
   "affinity": "affinity",
   "policy": "policy",
+  "fqdn": "fqdn",
+  "dns": "dns",
 }
 
 # Services: a frontend table (`kind = service`, `<vip>:<port>/<proto>`
@@ -1046,6 +1067,40 @@ POLICY_ANY_PEER: int = 0xFFFFFFFF
 POLICY_PLEN_ANY_PROTO: int = 64
 POLICY_PLEN_PROTO: int = 72
 POLICY_PLEN_PORT: int = 88
+
+# DNS-observed tables (FWL_V04_SPEC.md § DNS-observed tables).
+#
+# `fqdn`: names and wildcards, each valued with a name class (a u32
+# identity, never 0): `www.example.com=7`, `*.example.com=8`, `*=9`. A
+# fed table, read only through the `names` of a `dns` table. An LPM
+# trie keyed by the name written backwards, so a wildcard is a prefix
+# of every name under it and one lookup finds the most specific entry.
+TABLE_FQDN_KIND = "fqdn"
+# `dns`: learned by `observe dns_responses into <table>`, never fed:
+# (the endpoint, an answer's address) -> the class of the name the
+# endpoint asked for, until the answer's own TTL, held between the
+# table's `ttl_min` and `ttl`, runs out. Read with `ident(<address>,
+# <table>)` in a tc block, which is the class for this endpoint, or 0.
+TABLE_DNS_KIND = "dns"
+# What `observe` may observe. A set expected to grow (CONVERSATIONAL_
+# RULES.md); a word nobody implemented must not parse.
+OBSERVE_DNS = "dns_responses"
+OBSERVE_WHAT: tuple[str, ...] = (OBSERVE_DNS,)
+# The bounds of the parse, the same in the program and the interpreter.
+# A name is at most 255 bytes on the wire (RFC 1035 § 2.3.4), so the
+# whole of any name fits: the trie's key holds 256 bytes. At most
+# DNS_ANSWERS_MAX answer records are read; the rest are not learned.
+# An answer's owner name is skipped over at most DNS_OWNER_LABELS_MAX
+# labels before a compression pointer or the root.
+DNS_NAME_WIRE_MAX = 255
+DNS_KEY_NAME_BYTES = 256
+DNS_ANSWERS_MAX = 8
+DNS_OWNER_LABELS_MAX = 32
+DNS_PORT = 53
+# A `dns` table's `ttl_min` when it does not say: one second, so an
+# answer with TTL 0 -- "do not cache" -- still lets the connection that
+# asked for it open.
+DNS_TTL_MIN_DEFAULT = 1
 
 # The kinds keyed by an address: the only ones `ident(...)` can read and
 # the only ones that may carry a `value`.
@@ -1137,6 +1192,10 @@ class TableDecl:
   origins: str | None = None
   # A frontend table's affinity table (`affinity = <table>`), or None.
   affinity: str | None = None
+  # A `dns` table's name table (`names = <fqdn table>`) and the floor
+  # an answer's TTL is held to (`ttl_min`); `ttl_s` is the ceiling.
+  names: str | None = None
+  ttl_min_s: int | None = None
 
 
 @dataclass(frozen=True)

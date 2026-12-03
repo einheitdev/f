@@ -26,6 +26,9 @@ the way `fd`'s verbs take it:
     identities, `peer` may be `*` (any peer); `proto` is `any`, `tcp`,
     `udp` or a number 1..255; `ports` (tcp and udp only) one port or an
     aligned block `<lo>-<hi>`: `5/300/tcp/80`, `5/*/udp/8080-8087`;
+  - `fqdn` (DNS names): a name, `*.` and a name (every name under it,
+    at any depth, not the name itself) or `*` (every name), valued
+    with a name class: `www.example.com=7`, `*.example.com=8`;
 
 and, for a table that carries values, `<key>=<value>` or `<key> <value>`
 -- the second is a line of the table's file.
@@ -67,6 +70,12 @@ _INT_RE = re.compile(r"^(0x[0-9a-fA-F]+|\d+)$")
 _POLICY_RE = re.compile(
   r"^([^/\s]+)/([^/\s]+)/([A-Za-z]+|\d+)(?:/(\d+)(?:-(\d+))?)?$")
 _POLICY_PROTOS = {"tcp": 6, "udp": 17}
+# One label of a name an `fqdn` entry spells: letters, digits, `-` and
+# `_` (service labels), 1..63 of them.
+_LABEL_RE = re.compile(r"^[a-z0-9_-]{1,63}$")
+# The longest name in text: 255 bytes on the wire less the first length
+# byte and the root (RFC 1035 § 2.3.4).
+_NAME_TEXT_MAX = ast.DNS_NAME_WIRE_MAX - 2
 _POLICY_PROTO_NAMES = {6: "tcp", 17: "udp"}
 
 @dataclass(frozen=True)
@@ -311,6 +320,66 @@ def policy_covers(key: tuple, local: int, peer: int, proto: int,
     return False
   return (port >> (16 - bits)) == (k_port >> (16 - bits))
 
+def parse_fqdn_key(text: str) -> str:
+  """A name pattern, canonical: lowercase, no trailing dot.
+
+  `www.example.com` is that name; `*.example.com` every name under
+  example.com, at any depth, and not example.com itself; `*` every
+  name.
+  """
+  t = str(text).strip().lower().rstrip(".")
+  if t == "*":
+    return t
+  name = t[2:] if t.startswith("*.") else t
+  labels = name.split(".")
+  if (not name or len(name) > _NAME_TEXT_MAX
+      or not all(_LABEL_RE.match(lb) for lb in labels)):
+    raise EntryError(
+      f"'{text}' is not a DNS name, `*.` and a name, or `*`: labels of "
+      f"1..63 letters, digits, '-' or '_', at most {_NAME_TEXT_MAX} "
+      f"characters")
+  return t
+
+def fqdn_key_bytes(pattern: str) -> tuple[int, bytes]:
+  """(prefix length in bits, the name bytes) of a pattern's trie key.
+
+  The name is written backwards, byte by byte, so every name under a
+  wildcard starts with the wildcard's suffix: `www.example.com` is
+  `moc.elpmaxe.www` and a NUL (the name ends there), `*.example.com` is
+  `moc.elpmaxe.` (a prefix only of names with a label before it), and
+  `*` is nothing at all.
+  """
+  if pattern == "*":
+    return 0, b""
+  if pattern.startswith("*."):
+    data = ("." + pattern[2:])[::-1].encode()
+    return 8 * len(data), data
+  data = pattern[::-1].encode() + b"\x00"
+  return 8 * len(data), data
+
+def fqdn_match(entries, name: str) -> "Entry | None":
+  """The entry a name is classed by: the most specific that covers it.
+
+  Written from the patterns' meaning rather than from the trie: a name
+  is covered by itself, by `*.` and any proper suffix of it, and by
+  `*`; the most specific is the exact name, then the longest suffix.
+  The trie's longest prefix is the same entry (`fqdn_key_bytes`).
+  """
+  best, best_len = None, -1
+  for e in entries:
+    p = e.key
+    if p == name:
+      score = len(p) + 1
+    elif p == "*":
+      score = 0
+    elif p.startswith("*.") and name.endswith(p[1:]):
+      score = len(p) - 1
+    else:
+      continue
+    if score > best_len:
+      best, best_len = e, score
+  return best
+
 def check_shape(text) -> None:
   """Refuse what no kind of table could hold. Used where the kind is
   not known yet (the `.pkt` loader, before the policy is compiled)."""
@@ -346,6 +415,11 @@ def check_shape(text) -> None:
     _parse_int(v, ast.IDENT_MAX, "an identity")
   if _INT_RE.match(k):
     _parse_int(k, ast.IDENT_MAX, "an integer key")
+    return
+  # A name: only ever with its class, which tells it from a typo.
+  if v is not None and (k == "*" or (re.search(r"[a-z_*-]", k.lower())
+                                     and ":" not in k)):
+    parse_fqdn_key(k)
     return
   try:
     ipaddress.ip_network(k, strict=False)
@@ -392,6 +466,20 @@ def parse(kind: str, valued, text) -> Entry | None:
     if v is not None:
       raise EntryError(f"'{text}' has a value and a policy table is a set")
     return Entry(parse_policy_key(k), None)
+  if kind == ast.TABLE_DNS_KIND:
+    raise EntryError(
+      f"'{text}': a dns table is learned from DNS responses by its "
+      f"`observe`, and holds nothing anyone writes")
+  if kind == ast.TABLE_FQDN_KIND:
+    if v is None:
+      raise EntryError(
+        f"'{text}' has no name class, written <name>=<class>")
+    value = _parse_int(v, ast.IDENT_MAX, "a name class")
+    if value == ast.IDENT_MISS:
+      raise EntryError(
+        f"'{text}' maps to class {ast.IDENT_MISS}, which is what a miss "
+        f"reads; delete the entry instead")
+    return Entry(parse_fqdn_key(k), value)
   if valued == "ipv4":
     if v is None:
       raise EntryError(
@@ -451,6 +539,8 @@ def parse_key(kind: str, text) -> Key | None:
     return _parse_number(str(text).strip(), "a service number")
   if kind == ast.TABLE_POLICY_KIND:
     return parse_policy_key(str(text))
+  if kind == ast.TABLE_FQDN_KIND:
+    return parse_fqdn_key(str(text))
   e = parse(kind, False, text)
   return None if e is None else e.key
 
@@ -475,7 +565,7 @@ def key_text(kind: str, key: Key) -> str:
     return f"{n}/{net}"
   if kind == ast.TABLE_POLICY_KIND:
     return policy_key_text(key)
-  if kind in ("ident", "port", "affinity"):
+  if kind in ("ident", "port", "affinity", ast.TABLE_FQDN_KIND):
     return str(key)
   if kind in ("ipv4", "ipv6"):
     return str(key.network_address)
@@ -536,6 +626,10 @@ def key_bytes(kind: str, key: Key) -> bytes:
     local, peer, proto, port, _ = key
     return (struct.pack("=III", policy_prefixlen(key), local, peer)
             + struct.pack(">BHB", proto or 0, port or 0, 0))
+  if kind == ast.TABLE_FQDN_KIND:
+    plen, data = fqdn_key_bytes(key)
+    return struct.pack("=I", plen) + data.ljust(ast.DNS_KEY_NAME_BYTES,
+                                                b"\x00")
   if kind in ("ident", "affinity"):
     return struct.pack("=I", key)
   if kind == "port":
@@ -568,6 +662,9 @@ def lookup(kind: str, entries, value) -> Entry | None:
       if e.key == value:
         return e
     return None
+  if kind == ast.TABLE_FQDN_KIND:
+    # `value` is a name, dotted and lowercase.
+    return fqdn_match(entries, value)
   if kind == ast.TABLE_POLICY_KIND:
     # `value` is (local, peer, proto, port): any entry covering it, the
     # peer's own or `*`'s. A peer of None (the read had no address of

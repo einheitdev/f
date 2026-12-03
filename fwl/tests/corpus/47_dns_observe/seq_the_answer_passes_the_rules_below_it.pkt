@@ -1,0 +1,57 @@
+name: "observe falls through: the rules below decide the response"
+source_fw: |
+  table names {
+    kind = fqdn
+    max = 64
+    source = "/var/lib/f/tables/names.txt"
+    writable = true
+  }
+  table resolved {
+    kind = dns
+    names = names
+    max = 1024
+    ttl = 300
+    ttl_min = 5
+  }
+  table dns_servers {
+    kind = cidr4
+    max = 16
+    source = "/var/lib/f/tables/dns_servers.txt"
+    writable = true
+  }
+  table dns_servers6 {
+    kind = cidr6
+    max = 16
+    source = "/var/lib/f/tables/dns_servers6.txt"
+    writable = true
+  }
+
+  endpoints pods
+
+  @tc_egress(pods)
+  observe dns_responses into resolved if pkt.src_ip in dns_servers or pkt.src_ip6 in dns_servers6
+  drop if pkt.proto == udp and pkt.src_port == 53
+  allow
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  allow if ident(pkt.dst_ip, resolved) in [7]
+  allow if ident(pkt.dst_ip6, resolved) in [7]
+  allow if pkt.proto == udp and pkt.dst_port == 53
+  drop
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:244::10"]
+table_data:
+  names: ["www.example.com=7"]
+  dns_servers: ["10.96.0.10"]
+  dns_servers6: ["fd00:96::a"]
+
+sequence:
+  - name: "the response, which a later rule drops"
+    hook: tc_egress
+    builder: udp(src_ip="10.96.0.10", dst_ip="10.244.0.10", src_port=53, dst_port=40000, dns_name="www.example.com", dns_answers="A 192.0.2.10 300")
+    expected: { bpf_action: drop }
+  - name: "and yet it was learned"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="192.0.2.10", src_port=50045, dst_port=443, syn=true)
+    expected: { bpf_action: allow }

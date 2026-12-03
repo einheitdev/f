@@ -163,6 +163,7 @@ action        : terminal_action | nonterminal_action | redirect_action | nat_act
 
 terminal_action    : ALLOW | DROP
 nonterminal_action : log_action | COUNT IDENTIFIER | remember_action
+                   | observe_action
 
 // CONVERSATIONAL_RULES.md: `remember <operand> in <table>` — the
 // one construct by which a rule writes state a later packet can
@@ -173,6 +174,14 @@ nonterminal_action : log_action | COUNT IDENTIFIER | remember_action
 // would be a constant and is rejected by the grammar rather than by
 // the analyzer, because there is no reading of it that is useful.
 remember_action    : REMEMBER value_field "in" IDENTIFIER
+// CONVERSATIONAL_RULES.md: `observe dns_responses into <table>` --
+// populate a table from traffic instead of from an operator. What is
+// observed is a name the parser checks against the ones implemented
+// (`dns_responses`), so the word is not reserved; `into` rather than
+// `in` because the table is not tested, it is filled, and `in` after
+// a name would read as a membership test (FWL_V04_SPEC.md §
+// DNS-observed tables).
+observe_action     : OBSERVE IDENTIFIER INTO IDENTIFIER
 // v0.4 § 6.3: `redirect to <zone>` — terminal, but kept off
 // terminal_action so `default redirect to <zone>` stays a syntax error
 // (default admits only allow/drop).
@@ -385,6 +394,8 @@ DROP.10          : /drop(?![a-z0-9_])/
 LOG.10           : /log(?![a-z0-9_])/
 COUNT.10         : /count(?![a-z0-9_])/
 REMEMBER.10      : /remember(?![a-z0-9_])/
+OBSERVE.10       : /observe(?![a-z0-9_])/
+INTO.10          : /into(?![a-z0-9_])/
 GEOIP.10         : /geoip(?![a-z0-9_])/
 DEF.10           : /def(?![a-z0-9_])/
 // v0.4 § 6.1-6.3 keywords. Reserved words (negative-lookahead so

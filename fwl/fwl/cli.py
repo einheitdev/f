@@ -364,7 +364,7 @@ def _manifest_tables(program: ast.Program) -> dict:
     # that was about to carry traffic.
     learned = decl.ttl_s is not None
     names = emitter.MapNames()
-    map_name = (names.learned_table(decl.name) if learned
+    map_name = (names.learned_map(decl) if learned
                 else names.table(ids[decl.name]))
     tables[decl.name] = {
       "id": ids[decl.name],
@@ -392,6 +392,13 @@ def _manifest_tables(program: ast.Program) -> dict:
       # for a pin that was never created.
       "referenced": decl.name in referenced,
     }
+    if decl.kind == ast.TABLE_DNS_KIND:
+      # A DNS-observed table: the names table it classes by and the
+      # floor its TTLs are held to, `ttl` being the ceiling.
+      tables[decl.name].update({
+        "names": decl.names,
+        "ttl_min": decl.ttl_min_s,
+      })
     if decl.kind in ast.TABLE_FRONTEND_KINDS:
       # Services: the backend table this frontend table's numbers index,
       # the size of each selection table, and the map `fd` derives the

@@ -233,6 +233,18 @@ class TestOmission:
         "allow if (pkt.endpoint, pkt.endpoint) in pol\n"
         "default drop\n"
       )),
+      # A DNS-observed table's learned map and the parse's scratch
+      # exist only in a tc object that observes into one or reads it.
+      emitter.emit(_analyze(
+        'table n {\n  kind = fqdn\n  max = 8\n  source = "n.txt"\n}\n'
+        'table r {\n  kind = dns\n  names = n\n  max = 8\n'
+        '  ttl = 60\n}\n'
+        "endpoints pods\n"
+        "@tc_egress(pods)\n"
+        "observe dns_responses into r if pkt.src_ip in [10.0.0.1/32]\n"
+        "allow if ident(pkt.src_ip, r) == 1\n"
+        "default drop\n"
+      )),
       # The endpoint address maps and the delivery tally exist only in
       # a tc object that delivers to an endpoint (IV-A3).
       emitter.emit(_analyze(
