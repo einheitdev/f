@@ -29,6 +29,7 @@ which a list re-derives everything. It uses the standard library only.
 """
 
 import argparse
+import contextlib
 import dataclasses
 import ipaddress
 import logging
@@ -230,18 +231,11 @@ class Agent:
       self.pod_cidrs.update(me.pod_cidr)
     if self.proxy_health is not None and me is not None:
       self.proxy_health.node_taints(me.taints)
-    # Sticky: once the pre-stop hook has decided f is being removed and
-    # taken the configuration, the routes and the devices away, this
-    # loop must not put any of them back in the moments before its own
-    # SIGTERM. Asked before anything below makes them.
-    if not self.removing and uninstall.uninstalling(self.args.run_dir):
-      LOG.warning("f is being removed: the CNI configuration, routes and "
-                  "devices stay gone")
-      self.removing = True
-    if self._tunnel and me is not None and not self.removing:
-      self.ensure_tunnel(me)
-    if me is not None and not self.removing:
-      self.ensure_wireguard(me)
+    with self.node_changes() as go:
+      if go and me is not None:
+        if self._tunnel:
+          self.ensure_tunnel(me)
+        self.ensure_wireguard(me)
     refresh = getattr(self.allocator, "refresh", None)
     if refresh is not None:
       try:
@@ -329,9 +323,34 @@ class Agent:
                "COMPILED" if stats["compiled"] else "no compile",
                stats["entries"], stats["relabels"], self.planner.planned,
                len(cluster.services), took * 1000)
-    if self._wireguard and not self.removing:
+    with self.node_changes() as go:
+      if go:
+        self.sync_node_routes(cluster, me)
+    me = cluster.nodes.get(self.args.node_name)
+    with self.node_changes():
+      self.write_cni_config(cluster, me)
+
+  @contextlib.contextmanager
+  def node_changes(self):
+    """Around each change the pass makes to the node: yields whether to
+    make it. Sticky: once the pre-stop hook has decided f is being
+    removed and taken the configuration, the routes and the devices
+    away, this loop must not put any of them back in the moments before
+    its own SIGTERM. The hook holds the same lock while it writes its
+    marker and removes them, so a pass that began before it cannot
+    finish after it with a stale answer."""
+    with uninstall.node_lock(self.args.run_dir):
+      if not self.removing and uninstall.uninstalling(self.args.run_dir):
+        LOG.warning("f is being removed: the CNI configuration, routes "
+                    "and devices stay gone")
+        self.removing = True
+      yield not self.removing
+
+  def sync_node_routes(self, cluster, me):
+    """WireGuard's peers and the routes to the other nodes' pods."""
+    if self._wireguard:
       self.sync_wireguard(cluster, me)
-    if (self.args.routes or self._wireguard) and not self.removing:
+    if self.args.routes or self._wireguard:
       try:
         node.sync_routes(cluster.nodes, self.args.node_name,
                          tunnel=self.tunnel_route(me),
@@ -347,7 +366,10 @@ class Agent:
           self.route_failed(6, None)
         except Exception as exc:  # noqa: BLE001 - logged, retried next pass
           self.route_failed(6, exc)
-    me = cluster.nodes.get(self.args.node_name)
+
+  def write_cni_config(self, cluster, me):
+    """The node's CNI configuration, once the node's network is f's
+    (under `node_changes`, which says whether f is being removed)."""
     # With WireGuard, not before its device is up: the pods' MTU is the
     # device's, and a pod made at the uplink's would send what the device
     # cannot carry.

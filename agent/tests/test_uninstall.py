@@ -1,6 +1,7 @@
 """Removing f as the CNI: the pre-stop hook's decision and its cleanup."""
 
 import json
+import threading
 
 import pytest
 
@@ -203,3 +204,86 @@ def test_the_agent_does_not_put_routes_or_devices_back(
     assert ("routes", 4) in made and ("routes", 6) in made
     assert ("wireguard",) in made
     assert (("tunnel",) in made) is (mode.get("routing") == "tunnel")
+
+def test_a_hook_in_the_middle_of_a_pass_wins(tmp_path, monkeypatch):
+  # The race kind found: the pass began before the hook wrote its
+  # marker and would have written the routes and the configuration back
+  # after the hook took them away. Here the hook fires while the pass is
+  # translating, between its first node change and the routes.
+  conf, _bins, run = _node(tmp_path)
+  node.remove_conflist(str(conf))
+  args = agent.build_parser().parse_args(
+    ["--node-name", "n1", "--cni-conf-dir", str(conf), "--run-dir",
+     str(run), "--record-dir", str(tmp_path / "records")])
+  made = []
+
+  class Rec:
+    ready = True
+    config = translate.Config(node_name="n1", masquerade=False)
+    tunnel_dev = None
+    uplink = "eth0"
+    uplink_addr6 = None
+
+    def sync(self, plan, records, exists):
+      del plan, records, exists
+      return {"compiled": False, "entries": 0, "relabels": 0}
+
+  class Alloc:
+    def save(self):
+      pass
+
+  def translate_and_hook(*a, **k):
+    del a, k
+    uninstall.pre_stop(FakeClient(404), "kube-system", "f", str(conf),
+                       str(tmp_path / "bin"), str(run), node_name="n1",
+                       sync_routes=lambda *a, **k: made.append("removed"),
+                       remove_tunnel=lambda: None)
+    return object()
+
+  monkeypatch.setattr(translate, "translate", translate_and_hook)
+  monkeypatch.setattr(node, "sync_routes",
+                      lambda *a, **k: made.append("routed"))
+  monkeypatch.setattr(agent.Agent, "ensure_wireguard",
+                      lambda self, me: None)
+  monkeypatch.setattr(agent.Agent, "tunnel_route",
+                      lambda self, me, family=4: None)
+  a = agent.Agent(args, None, agent.Store(), Rec(), Alloc())
+  cluster = model.Cluster()
+  cluster.nodes["n1"] = model.Node("n1", ("172.18.0.2",), "10.244.1.0/24")
+  cluster.nodes["n2"] = model.Node("n2", ("172.18.0.3",), "10.244.2.0/24")
+  a.once(cluster)
+  assert a.removing
+  assert "routed" not in made and "removed" in made
+  assert not (conf / node.CONFLIST).exists()
+
+def test_the_hook_waits_for_a_node_change_in_progress(tmp_path):
+  conf, bins, run = _node(tmp_path)
+  done = threading.Event()
+
+  def hook():
+    uninstall.pre_stop(FakeClient(404), "kube-system", "f", str(conf),
+                       str(bins), str(run), routes=False)
+    done.set()
+
+  with uninstall.node_lock(str(run)):
+    t = threading.Thread(target=hook)
+    t.start()
+    assert not done.wait(0.3)
+    assert not (run / uninstall.UNINSTALL_MARKER).exists()
+    assert (conf / node.CONFLIST).exists()
+  assert done.wait(5)
+  t.join()
+  assert (run / uninstall.UNINSTALL_MARKER).exists()
+  assert not (conf / node.CONFLIST).exists()
+
+def test_no_run_directory_is_no_lock(tmp_path):
+  with uninstall.node_lock(str(tmp_path / "absent")):
+    with uninstall.node_lock(str(tmp_path / "absent")):
+      pass
+
+def test_a_lock_that_cannot_be_made_is_no_lock(tmp_path, monkeypatch):
+  def refuse(*a, **k):
+    raise PermissionError(13, "Permission denied")
+  monkeypatch.setattr("builtins.open", refuse)
+  with uninstall.node_lock(str(tmp_path)):
+    pass
