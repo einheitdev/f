@@ -373,6 +373,19 @@ auto BundleGuardCommit(const GuardConfig& cfg,
   return {};
 }
 
+auto BundleGuardCommitReload(const GuardConfig& cfg,
+                             const std::string& version, bool armed)
+    -> std::expected<bool, std::string> {
+  if (!armed || cfg.bundle_dir.empty() || version.empty() ||
+      version == kCurrentLink) {
+    return false;
+  }
+  if (auto c = BundleGuardCommit(cfg, version); !c) {
+    return std::unexpected(c.error());
+  }
+  return true;
+}
+
 auto BundleGuardNoteFailure(const GuardConfig& cfg,
                             const std::string& version,
                             const std::string& why) -> void {
