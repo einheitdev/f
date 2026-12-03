@@ -71,6 +71,11 @@ uplink zone (attached whatever else it does) drops a packet from the
 wire whose source and destination are both pods (`podnets`, every
 node's podCIDR), which only a packet that bypassed WireGuard can be.
 Other nodes' NodePorts are translated at the pod, as with a tunnel.
+With NodePorts, the device is an endpoints zone too, `wg { handoff =
+uplink }`: the reply of a NodePort flow this node sent on to another
+node's pod comes back through the device, addressed to this node at a
+masquerade port, and the zone's fixed program hands it to the uplink,
+whose reverse translation gives it its client back.
 
 **Identities.** Reserved: 0 world (an address nothing covers), 1 host
 (this node's addresses), 2 remote-node (other nodes' addresses), 3 init
@@ -137,6 +142,10 @@ from f_agent import services as svcs
 UPLINK_ZONE = "uplink"
 # The endpoints zone of the node's tunnel device, in `routing: tunnel`.
 TUNNEL_ZONE = "overlay"
+# The endpoints zone of the node's WireGuard device, with encryption and
+# NodePorts: it hands the replies of flows sent on to other nodes to the
+# uplink (`handoff`).
+WIREGUARD_ZONE = "wg"
 ROUTING_MODES = ("native", "tunnel")
 # How pods' traffic between nodes is protected: not at all, or by each
 # node's WireGuard device (wireguard.py).
@@ -281,6 +290,13 @@ def has_uplink(config, dual=None):
     return False
   masq6 = config.masq6 and (dual is None or dual)
   return config.nodeports or config.masquerade or masq6 or config.wireguard
+
+def has_handoff(config):
+  """Whether the node's WireGuard device is an endpoints zone of the
+  policy: with encryption, the replies of the NodePort flows the uplink
+  sends on to other nodes come back through it, and are handed to the
+  uplink."""
+  return bool(config is not None and config.wireguard and config.nodeports)
 
 @dataclasses.dataclass(frozen=True)
 class PodSel:
@@ -833,11 +849,18 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
       lines += ["# And a pod's IPv6 packet from the node's IPv6 address."]
     if config.nodeports:
       attrs += ["snat_remote = on"]
-    out += lines + [
-      f"endpoints {UPLINK_ZONE} {{ {' '.join(attrs)} }}",
-      "",
-      f"@tc_ingress({UPLINK_ZONE})",
-    ]
+    out += lines + [f"endpoints {UPLINK_ZONE} {{ {' '.join(attrs)} }}", ""]
+    if has_handoff(config):
+      out += [
+        "# The node's WireGuard device. The reply of a NodePort flow sent",
+        "# on to another node's pod comes back through it, addressed to",
+        "# this node at a masquerade port: handed to the uplink, whose",
+        "# reverse translation gives it its client back. Everything else",
+        "# goes on to the stack.",
+        f"endpoints {WIREGUARD_ZONE} {{ handoff = {UPLINK_ZONE} }}",
+        "",
+      ]
+    out += [f"@tc_ingress({UPLINK_ZONE})"]
     if config.wireguard:
       # The rules read a NodePort's packet after it is given its backend,
       # and a masqueraded flow's reply after it is given its pod back.

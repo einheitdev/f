@@ -33,11 +33,17 @@ and destination are both pods (translate.py, `podnets`).
     (`rules`): TCP and UDP to ports below the masquerade's, and ICMP.
     Which also brings back through the device the replies to the other
     node's connections to this node's pods.
+  * The reply of a NodePort flow another node sent on to a pod here,
+    addressed to that node at a port of the masquerade's (61440-65535):
+    once that node says it hands such replies from its device to its
+    uplink (`HANDOFF_ANNOTATION`, published when fd holds the device in
+    the policy's handoff zone), its addresses are routed into the device
+    in a second table (`HANDOFF_TABLE`), which the pods' sources look up
+    for every port and protocol after the first. A node that does not
+    say so (an older agent) is left the main table for these ports: it
+    could translate such a reply only on its uplink.
   * Not: the node's own traffic to other nodes' addresses (kubelet to
-    the API server), and the reply of a NodePort flow another node sent
-    on to a pod here. That one is addressed to the other node at a port
-    of the masquerade's (61440-65535), and only that node's uplink can
-    translate it back; the rules leave it to the main table.
+    the API server).
 
 **MTU.** The device's MTU is the uplink's less WireGuard's overhead:
 60 bytes with an IPv4 endpoint (IPv4 20, UDP 8, WireGuard 32), 80 with
@@ -74,6 +80,9 @@ DEFAULT_PORT = 51871
 KEEPALIVE = 25
 KEY_ANNOTATION = model.WG_KEY_ANNOTATION
 ENDPOINT_ANNOTATION = model.WG_ENDPOINT_ANNOTATION
+HANDOFF_ANNOTATION = model.WG_HANDOFF_ANNOTATION
+# The handoff annotation's value; anything else is no.
+HANDOFF_ON = "on"
 DEFAULT_KEY_FILE = "/var/lib/f/wireguard/private.key"
 # The outer IP header, UDP, and WireGuard's own 16-byte header and
 # 16-byte authentication tag.
@@ -84,13 +93,18 @@ OVERHEAD6 = 40 + 8 + 32
 # it up: before the main table (32766). The routes carry node.py's
 # protocol number, as the agent's other routes do.
 ROUTE_TABLE = 249
-RULE_PREFS = (2490, 2491, 2492)
+# The table holding the addresses of the other nodes that hand replies
+# from their devices to their uplinks: every port and protocol to them
+# goes through the device. Looked up after ROUTE_TABLE's rules.
+HANDOFF_TABLE = 248
+RULE_PREFS = (2490, 2491, 2492, 2493)
 ROUTE_PROTO = 249
 # The masquerade's ports (FWL_V04_SPEC.md § Masquerade): the replies of
 # NodePort flows sent on from another node are addressed to it at one,
-# and are left to the main table. A rule's range cannot end at 65535
-# (the kernel refuses it), so the rules name what goes through the
-# device, below them, rather than what does not.
+# and go through the device only to a node that hands off
+# (`HANDOFF_TABLE`). A rule's range cannot end at 65535 (the kernel
+# refuses it), so the rules name what goes through the device to every
+# node, below them, and leave the rest to the handoff rule.
 MASQ_PORT_FIRST = 61440
 
 # ---------------------------------------------------------------------------
@@ -323,19 +337,29 @@ def config_text(peers, port, private=None):
             f"PersistentKeepalive = {KEEPALIVE}"]
   return "\n".join(out) + "\n"
 
-def annotations(public, endpoint):
-  """The annotations this node publishes."""
-  return {KEY_ANNOTATION: public, ENDPOINT_ANNOTATION: endpoint}
+def annotations(public, endpoint, handoff=False):
+  """The annotations this node publishes: the handoff's only while fd
+  holds the device in the policy's handoff zone."""
+  out = {KEY_ANNOTATION: public, ENDPOINT_ANNOTATION: endpoint}
+  if handoff:
+    out[HANDOFF_ANNOTATION] = HANDOFF_ON
+  return out
+
+def hands_off(node):
+  """Whether node `node` says it hands the replies that reach its
+  device to its uplink."""
+  return getattr(node, "wg_handoff", "") == HANDOFF_ON
 
 # ---------------------------------------------------------------------------
 # The node's routing for other nodes' addresses
 # ---------------------------------------------------------------------------
 
-def node_addresses(nodes, self_name, family):
-  """Every other node's own addresses of `family`, as host prefixes."""
+def node_addresses(nodes, self_name, family, handoff=False):
+  """Every other node's own addresses of `family`, as host prefixes; with
+  `handoff`, only those of the nodes that hand off (`hands_off`)."""
   out = set()
   for node in nodes.values():
-    if node.name == self_name:
+    if node.name == self_name or (handoff and not hands_off(node)):
       continue
     for addr in (node.internal_ips if family == 4 else node.internal_ips6):
       try:
@@ -349,8 +373,9 @@ def node_addresses(nodes, self_name, family):
 def rules(pod_cidr, family):
   """The rules that send this node's pods' packets for another node's
   address through `ROUTE_TABLE`, as `ip rule add` arguments by
-  preference: TCP and UDP below the masquerade's ports, and ICMP. Empty
-  without a pod range of the family."""
+  preference: TCP and UDP below the masquerade's ports, and ICMP; and
+  then everything else through `HANDOFF_TABLE`, which holds only the
+  nodes that hand off. Empty without a pod range of the family."""
   if not pod_cidr:
     return {}
   src = str(ipaddress.ip_network(pod_cidr, strict=False))
@@ -363,6 +388,7 @@ def rules(pod_cidr, family):
     RULE_PREFS[1]: ["from", src, "ipproto", "udp", "dport", ports,
                     "lookup", table],
     RULE_PREFS[2]: ["from", src, "ipproto", icmp, "lookup", table],
+    RULE_PREFS[3]: ["from", src, "lookup", str(HANDOFF_TABLE)],
   }
 
 def _rule_key(argv):
@@ -407,13 +433,16 @@ def sync_rules(pod_cidr, family, run=default_run):
       changes.append(f"+rule {pref} {' '.join(argv)}")
   return changes
 
-def sync_table(nodes, self_name, family, dev=DEVICE, run=default_run):
-  """Make `ROUTE_TABLE`'s routes of `family` every other node's address
-  into the device; the changes."""
-  want = node_addresses(nodes, self_name, family) if dev else set()
+def sync_table(nodes, self_name, family, dev=DEVICE, run=default_run,
+               table=ROUTE_TABLE):
+  """Make `table`'s routes of `family` other nodes' addresses into the
+  device -- every other node's in `ROUTE_TABLE`, those of the nodes
+  that hand off in `HANDOFF_TABLE`; the changes."""
+  want = node_addresses(nodes, self_name, family,
+                        handoff=table == HANDOFF_TABLE) if dev else set()
   try:
     text = run(["ip", "-j", f"-{family}", "route", "show", "table",
-                str(ROUTE_TABLE), "proto", str(ROUTE_PROTO)])
+                str(table), "proto", str(ROUTE_PROTO)])
   except subprocess.CalledProcessError as exc:
     # A table no route was ever put in does not exist, and `ip` says
     # so (exit 2) rather than listing nothing.
@@ -428,12 +457,12 @@ def sync_table(nodes, self_name, family, dev=DEVICE, run=default_run):
   for dst in sorted(want):
     if have.get(dst) != dev:
       run(["ip", f"-{family}", "route", "replace", dst, "dev", dev, "table",
-           str(ROUTE_TABLE), "proto", str(ROUTE_PROTO)])
-      changes.append(f"+{dst} table {ROUTE_TABLE}")
+           str(table), "proto", str(ROUTE_PROTO)])
+      changes.append(f"+{dst} table {table}")
   for dst in sorted(set(have) - want):
-    run(["ip", f"-{family}", "route", "del", dst, "table", str(ROUTE_TABLE),
+    run(["ip", f"-{family}", "route", "del", dst, "table", str(table),
          "proto", str(ROUTE_PROTO)])
-    changes.append(f"-{dst} table {ROUTE_TABLE}")
+    changes.append(f"-{dst} table {table}")
   return changes
 
 # ---------------------------------------------------------------------------
@@ -617,7 +646,8 @@ class Publisher:
     want = want or {}
     # An absent annotation and an empty one are the same: none.
     patch = {k: want.get(k) or None
-             for k in (KEY_ANNOTATION, ENDPOINT_ANNOTATION)
+             for k in (KEY_ANNOTATION, ENDPOINT_ANNOTATION,
+                       HANDOFF_ANNOTATION)
              if (have.get(k) or None) != (want.get(k) or None)}
     if not patch:
       return False

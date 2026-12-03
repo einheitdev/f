@@ -37,7 +37,19 @@ ipcache, which WireGuard's allowed IPs vouch for.
   8. pa reaches node B's own address (a server in node B's namespace)
      through the device, and the server sees pa's address;
   9. ping and ping6 across the nodes, both ways;
- 10. 300 KB from api to frontend (the pods' MTU is the uplink's less 60).
+ 10. 300 KB from api to frontend (the pods' MTU is the uplink's less 60);
+ 11. a NodePort from outside (X, behind R) via node A to db on node B,
+     while node A does not yet say it hands off (`f.einheit.dev/
+     wireguard-handoff`, as an older agent would not): answered, and the
+     answer crosses node B's uplink in the clear -- what this test sees
+     when the reply is not encrypted;
+ 12. the same once node A says it does (node B routes node A's address
+     into its device for every port, table 248): answered, db sees node
+     A, and node B's uplink carried WireGuard alone, no plaintext;
+ 13. the same over IPv6;
+ 14. pa reaches a server on node B's own address at a port of the
+     masquerade's (62000) through the device: no mapping, so node B's
+     device leaves it to the stack rather than handing it to the uplink.
 
 Needs root and the wireguard module ALREADY loaded: the test never loads
 it (making a wireguard link would), and exits 77 (skipped) without it.
@@ -53,6 +65,7 @@ mount namespace of its own with a private /run/f.
 """
 
 import argparse
+import dataclasses
 import json
 import os
 import pathlib
@@ -82,6 +95,13 @@ FWL = None
 NODE_A = "ffwa"
 NODE_B = "ffwb"
 ROUTER = "ffwr"
+# The outside: a client behind R, on a subnet of its own.
+OUTSIDE = "ffwx"
+X_IP = "203.0.113.9"
+X_IP6 = "2001:db8:c::9"
+NODEPORT = 30080
+# A port of the masquerade's range, served on node B's own address.
+HIGH_PORT = 62000
 NAMES = {NODE_A: "a", NODE_B: "b"}
 A_IP = "192.0.2.1"
 B_IP = "198.51.100.2"
@@ -115,16 +135,18 @@ NODE_C_CIDR = "10.244.2.0/24"
 NODE_C_POD = "10.244.2.7"
 OPS = {"batch": 24, "attach": 25, "list": 27}
 
-# tcp/8080: "<name> <peer> MARKER"; tcp/8082: 300 KB then close;
-# udp/9999: every datagram's source, one per line, on stdout.
+# tcp/8080 (or the 5th argument): "<name> <peer> MARKER"; tcp/8082:
+# 300 KB then close; udp/9999: every datagram's source, one per line, on
+# stdout.
 SERVER = r"""
 import socket, sys, threading
 name, addr, marker = sys.argv[1], sys.argv[2], sys.argv[3]
+port = int(sys.argv[4]) if len(sys.argv) > 4 else 8080
 family = socket.AF_INET6 if ":" in addr else socket.AF_INET
 def web():
   s = socket.socket(family)
   s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-  s.bind((addr, 8080))
+  s.bind((addr, port))
   s.listen(128)
   while True:
     c, peer = s.accept()
@@ -362,6 +384,19 @@ def cluster():
   for name, (_ns, n, _dev, ip, ip6, labels) in PODS.items():
     c.pods[f"x/{name}"] = model.Pod("x", name, labels=labels, ip=ip, ip6=ip6,
                                     node=n, phase="Running")
+  # A NodePort Service whose one backend, db, is on node B
+  # (externalTrafficPolicy: Cluster): what arrives at node A is sent on.
+  c.services["x/web"] = model.Service(
+    "x", "web", ("10.96.0.50",),
+    (model.ServicePort("http", 80, "TCP", 8080, node_port=NODEPORT),),
+    type="NodePort", cluster_ips6=("fd00:10:96::50",))
+  pd = PODS["pd"]
+  c.slices["x/web-4"] = model.EndpointSlice(
+    "x", "web-4", "web", (("http", 8080, "TCP"),),
+    (model.Endpoint(pd[3], node=NODE_B),))
+  c.slices["x/web-6"] = model.EndpointSlice(
+    "x", "web-6", "web", (("http", 8080, "TCP"),),
+    (model.Endpoint(pd[4], node=NODE_B),), family=6)
   c.policies["x/api"] = model.Policy("x", "api", {
     "podSelector": {"matchLabels": {"app": "api"}},
     "ingress": [{"from": [{"podSelector": {"matchLabels":
@@ -374,9 +409,23 @@ def build_network():
   """Two nodes on two subnets of R, both families, and the pods."""
   servers = []
   pod_ns = [p[0] for p in PODS.values()]
-  for ns in [NODE_A, NODE_B, ROUTER] + pod_ns:
+  for ns in [NODE_A, NODE_B, ROUTER, OUTSIDE] + pod_ns:
     sh("ip", "netns", "add", ns)
     sh("ip", "-n", ns, "link", "set", "lo", "up")
+  # X, the outside, on a subnet of its own behind R.
+  sh("ip", "link", "add", "up0", "netns", OUTSIDE, "type", "veth", "peer",
+     "name", "rx", "netns", ROUTER)
+  sh("ip", "-n", ROUTER, "addr", "add", "203.0.113.254/24", "dev", "rx")
+  sh("ip", "-n", ROUTER, "-6", "addr", "add", "2001:db8:c::fe/64", "dev",
+     "rx", "nodad")
+  sh("ip", "-n", ROUTER, "link", "set", "rx", "up")
+  sh("ip", "-n", OUTSIDE, "addr", "add", f"{X_IP}/24", "dev", "up0")
+  sh("ip", "-n", OUTSIDE, "-6", "addr", "add", f"{X_IP6}/64", "dev", "up0",
+     "nodad")
+  sh("ip", "-n", OUTSIDE, "link", "set", "up0", "up")
+  sh("ip", "-n", OUTSIDE, "route", "add", "default", "via", "203.0.113.254")
+  sh("ip", "-n", OUTSIDE, "-6", "route", "add", "default", "via",
+     "2001:db8:c::fe")
   for ns, rside, rip, rip6 in ((NODE_A, "ra", "192.0.2.254",
                                 "2001:db8:a::fe"),
                                (NODE_B, "rb", "198.51.100.254",
@@ -434,10 +483,15 @@ def build_network():
       servers.append(subprocess.Popen(
           ["ip", "netns", "exec", ns, sys.executable, "-c", SERVER, name, a,
            MARKER], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL))
-  # A server on node B's own address, for check 8.
+  # A server on node B's own address, for check 8, and one at a port of
+  # the masquerade's, for check 14.
   servers.append(subprocess.Popen(
       ["ip", "netns", "exec", NODE_B, sys.executable, "-c", SERVER, "nodeb",
        B_IP, MARKER], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+  servers.append(subprocess.Popen(
+      ["ip", "netns", "exec", NODE_B, sys.executable, "-c", SERVER,
+       "nodeb-high", B_IP, MARKER, str(HIGH_PORT)],
+      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
   time.sleep(0.5)
   return servers
 
@@ -493,7 +547,7 @@ def setup_node(work, n, mode, c):
   sh("mount", "-t", "bpf", "bpf", work / "bpffs")
   (work / "bundles").mkdir()
   config = translate.Config(node_name=n, encryption="wireguard",
-                            masquerade=False, sockets=False,
+                            masquerade=False, sockets=False, nodeports=True,
                             table_dir=str(work / "tables"))
   # Each node numbers its own identities: nothing carries them.
   plan = translate.translate(c, ids.Allocator(), config)
@@ -523,17 +577,22 @@ def attach(fd, n, plan):
                         "zone": translate.UPLINK_ZONE,
                         "addrs": [ADDR[n], ADDR6[n]], "mac": mac(n, "up0")})
   ok &= r.get("ok") is True
+  # The device, in the zone that hands its NodePort replies to the uplink.
+  r = fd.ask("attach", {"ifname": "f_wg", "ident": ids.REMOTE_NODE,
+                        "zone": translate.WIREGUARD_ZONE})
+  ok &= r.get("ok") is True
   ops = [{"op": "add", "table": t, "entries": sorted(e)}
          for t, e in plan.tables.items() if e]
   r = fd.ask("batch", {"ops": ops})
   return ok and r.get("ok") is True
 
 
-def sniff(seconds):
-  """Start capturing on R; call the result to get what it saw."""
+def sniff(seconds, devs=("ra", "rb")):
+  """Start capturing on R (its side of both nodes' links, or `devs`);
+  call the result to get what it saw."""
   proc = subprocess.Popen(
       ["ip", "netns", "exec", ROUTER, sys.executable, "-c", SNIFF,
-       str(seconds), MARKER, "ra", "rb"], stdout=subprocess.PIPE, text=True)
+       str(seconds), MARKER, *devs], stdout=subprocess.PIPE, text=True)
   time.sleep(0.3)
 
   def done():
@@ -558,6 +617,20 @@ def only_wireguard(frames):
           f"{len(wg)} WireGuard frames, {len(pods)} with a pod address, "
           f"{len(plain)} with the plaintext, {len(other)} other between "
           f"the nodes; e.g. {wg[:1]}")
+
+
+def say_handoff(devices, c, n):
+  """Node `n` says it hands off, as its agent would once fd holds its
+  device in the handoff zone; the other node routes it into its device
+  for every port (table 248), as its agent would on its next pass."""
+  c.nodes[n] = dataclasses.replace(c.nodes[n],
+                                   wg_handoff=wireguard.HANDOFF_ON)
+  for other, dev in devices.items():
+    if other == n:
+      continue
+    for family in (4, 6):
+      wireguard.sync_table(c.nodes, other, family, dev.name,
+                           ns_runner(other), table=wireguard.HANDOFF_TABLE)
 
 
 def received(server, seconds=1.5):
@@ -686,13 +759,56 @@ def run(mode):
     # 10. Bulk, B's api to A's frontend.
     n = in_ns(pb, BULK, pa_ip)
     results["10. 300 KB across WireGuard"] = (n == "300000", f"bytes={n}")
+
+    # 11. A NodePort via node A to db on node B, node A not yet saying
+    # it hands off: the reply leaves node B in the clear, as before.
+    seen = sniff(4, ("rb",))
+    got = fetch(OUTSIDE, A_IP, NODEPORT)
+    frames = seen()
+    plain = [f for f in frames if f["marker"]]
+    results["11. without node A's handoff, the NodePort reply crosses "
+            "node B's uplink in the clear"] = (
+        got == ("pd", A_IP) and bool(plain),
+        f"answer={got}; {len(plain)} frames with the plaintext on rb")
+
+    # 12. Node A says it hands off: node B sends the reply through its
+    # device, node A hands it to its uplink.
+    say_handoff(devices, c, NODE_A)
+    shown = sh("ip", "-n", NODE_B, "route", "show", "table",
+               wireguard.HANDOFF_TABLE, quiet=True).stdout.strip()
+    seen = sniff(4, ("rb",))
+    got = fetch(OUTSIDE, A_IP, NODEPORT)
+    ok, detail = only_wireguard(seen())
+    results["12. with it, the NodePort reply crosses node B's uplink as "
+            "WireGuard alone, and is answered"] = (
+        got == ("pd", A_IP) and ok,
+        f"answer={got}; table 248 on B: {shown!r}; {detail}")
+
+    # 13. The same over IPv6.
+    seen = sniff(4, ("rb",))
+    got6 = fetch(OUTSIDE, A_IP6, NODEPORT)
+    ok6, detail6 = only_wireguard(seen())
+    results["13. an IPv6 NodePort reply crosses node B's uplink as "
+            "WireGuard alone, and is answered"] = (
+        got6 == ("pd", A_IP6) and ok6, f"answer={got6}; {detail6}")
+
+    # 14. A pod to a port of the masquerade's range on node B's own
+    # address, now through the device: no mapping, not handed.
+    say_handoff(devices, c, NODE_B)
+    seen = sniff(4)
+    got = fetch(pa, B_IP, HIGH_PORT)
+    ok, detail = only_wireguard(seen())
+    results["14. pa reaches node B's own address at a masquerade port "
+            "through WireGuard, delivered on node B"] = (
+        got == ("nodeb-high", pa_ip) and ok, f"answer={got}; {detail}")
   finally:
     for fd in fds.values():
       fd.stop()
     for s in servers:
       s.terminate()
       s.wait()
-    for ns in [NODE_A, NODE_B, ROUTER] + [p[0] for p in PODS.values()]:
+    for ns in [NODE_A, NODE_B, ROUTER, OUTSIDE] + [
+        p[0] for p in PODS.values()]:
       sh("ip", "netns", "del", ns, check=False, quiet=True)
     for fd in fds.values():
       sh("umount", fd.work / "bpffs", check=False, quiet=True)
@@ -709,8 +825,8 @@ def main(modes):
     for name, (passed, detail) in results.items():
       print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
       ok &= passed
-    # Eleven checks, 0 to 10. Fewer means one never ran.
-    ok &= len(results) == 11
+    # Fifteen checks, 0 to 14. Fewer means one never ran.
+    ok &= len(results) == 15
   return 0 if ok else 1
 
 
