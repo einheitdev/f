@@ -8,8 +8,8 @@ type: application
 # Both are VERSION; ci/build.py chart packages with --version and
 # --app-version from it, and deploy/tests/test_helm_chart.py holds this
 # file to it too.
-version: 0.8.2
-appVersion: "0.8.2"
+version: 0.9.0
+appVersion: "0.9.0"
 home: https://github.com/einheitdev/f
 sources:
   - https://github.com/einheitdev/f

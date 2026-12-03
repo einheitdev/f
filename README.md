@@ -57,17 +57,17 @@ More in [`fwl/examples/`](fwl/examples), and a learning path in the [FWL guide](
 
 ## Kubernetes
 
-f replaces the CNI and kube-proxy: pod networking, NetworkPolicy, Services of every type, masquerade, IPv4 and IPv6. Upstream conformance, passed / failed:
+f replaces the CNI and kube-proxy: pod networking, NetworkPolicy, Services of every type, masquerade, IPv4 and IPv6, WireGuard between nodes, and egress to DNS names learned in the datapath with no proxy (`FQDNPolicy`). Upstream conformance, passed / failed:
 
-| suite | kind | GKE |
-|---|---|---|
-| NetworkPolicy | 46 / 0 | 45 / 0 |
-| Services | 47 / 0 | 47 / 0 |
-| DualStack | 22 / 0 | not run |
+| suite | kind | GKE | EKS |
+|---|---|---|---|
+| NetworkPolicy | 46 / 0 | 45 / 0 | 46 / 0 |
+| Services | 47 / 0 | 47 / 0 | 47 / 1 |
+| DualStack | 22 / 0 | not run | not run |
 
 On three identical GKE clusters f 0.8.1 had lower pod-to-pod latency and a higher connection rate than Dataplane V2 and Calico, and did not enforce 101 NetworkPolicies on one pod. Measured again before 0.8.2, f enforces 101 and 1,001 of them at no measurable cost, and makes a new Service answer in 0.3 s with 4,000 others: [measured, with what it does worse](docs/performance.md#kubernetes-cni).
 
-[Kubernetes guide](docs/kubernetes.md) · [GKE](docs/gke.md) · [conformance](docs/conformance.md) · [metrics](docs/observability.md)
+[Kubernetes guide](docs/kubernetes.md) · [GKE](docs/gke.md) · [EKS](docs/eks.md) · [conformance](docs/conformance.md) · [metrics](docs/observability.md)
 
 ## Install
 
@@ -82,7 +82,7 @@ On three identical GKE clusters f 0.8.1 had lower pod-to-pod latency and a highe
   ```
 
   or `helm install f oci://ghcr.io/einheitdev/charts/f --namespace kube-system`, or `kubectl apply -f deploy/k8s/f-cni.yaml`. See [docs/kubernetes.md](docs/kubernetes.md).
-- **Containers:** `docker pull kruskowski/f:0.8.2` and `kruskowski/f:0.8.2-compiler`, or `ghcr.io/einheitdev/f` and `ghcr.io/einheitdev/f-compiler`; amd64 and arm64, see [docs/container.md](docs/container.md).
+- **Containers:** `docker pull kruskowski/f:0.9.0` and `kruskowski/f:0.9.0-compiler`, or `ghcr.io/einheitdev/f` and `ghcr.io/einheitdev/f-compiler`; amd64 and arm64, see [docs/container.md](docs/container.md).
 - **From source:** [docs/building.md](docs/building.md).
 
 ## Documentation

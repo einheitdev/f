@@ -44,6 +44,21 @@ Everything else in scope runs, including the specs for limits f documents, so th
 
 ## Results
 
+Run 2026-12-03, the 0.9.0 release check: master at `7cc5760` with branch `rel090`'s fixes, Kubernetes v1.37.0, no kube-proxy, with **images built as the release workflow builds them** (`ci/build.py image`, amd64), `f:090rc4` and `f-compiler:090rc4`, rather than overlays on an earlier release.
+
+| cluster | NetworkPolicy | Services | DualStack |
+|---|---|---|---|
+| `--dual-stack` | 46/0 | 47/0 | 22/0 |
+| `--dual-stack --routing tunnel` | 46/0 | 47/0 | 22/0 |
+| `--ipv6-only` | 46/0 | 47/0 | – |
+| `--dual-stack --routing tunnel --encryption wireguard` | 46/0 | 47/0 | 22/0 |
+
+The kind scripts all passed on the same images: `kind_cni`, `kind_dualstack`, `kind_observe`, `kind_services`, `kind_encap`, `kind_masq` (and `--dual-stack`), `kind_fqdn` 10/10, and `kind_ops` (`kubectl f install`, `status`, `connectivity test`) single-stack, dual-stack and with WireGuard, plus `helm install` with default values single-stack, dual-stack and beside kube-proxy. An upgrade from 0.8.2 (its manifest and images, then this release's), with a NetworkPolicy in force and two TCP streams across nodes, one through a ClusterIP and one to a pod's address: both streams carried on through the rollout, the longest gap 2 s; the policy stayed enforced throughout and a new Service answered after it. A `rollout restart` of f keeps both kinds of stream the same way.
+
+Testing with release-built images found two bugs the overlay runs had not, both fixed before the release: every recreation of an f pod (upgrade, restart, drain) booted the node's fd on empty tables for about a second, which cut connections through a ClusterIP (fd now moves its last-known-good with each armed reload, and the bootstrap restages only a bundle fd failed to start); and after `kubectl delete`, the agent's loop could put back the routes, the tunnel and WireGuard devices and the CNI configuration the pre-stop hook had removed (they now take turns under a lock).
+
+### Earlier: 0.8.2 with explain and wireguard
+
 Run 2026-12-03, branch `integrate-082`: master at `501be5f` (0.8.2, IPv6 table keys in `fwl_v6_key`) with `explain` (drop records v2 carrying `policy_id`) and `wireguard` (`encryption: wireguard`) merged, Kubernetes v1.37.0, no kube-proxy, `docker.io/library/f:int082` and `f-compiler:int082`: the released `ghcr.io/einheitdev/f:0.8.1` with the branch's `fd`, `fctl` and `f-cni` built on the host with the release preset and Debian 13's `loopback` plugin, and the released `f-compiler:0.8.1` with the branch's `fwl` and `f_agent` packages and the host's `wg`.
 
 | cluster | NetworkPolicy | Services | DualStack |
