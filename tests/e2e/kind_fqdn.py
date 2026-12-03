@@ -64,6 +64,16 @@ POLICY = {
                 "ports": [{"protocol": "TCP", "port": 80}]}]}}
 SERVE = ("python3 -m http.server 80 --bind :: >/dev/null 2>&1 & "
          "python3 -m http.server 8080 --bind :: >/dev/null 2>&1 & wait")
+# The same two ports from agnhost, which the nodes' test pods use anyway:
+# no image of f's needs to be in docker's own storage for the servers.
+SERVE_AGNHOST = ("/agnhost netexec --http-port=80 --udp-port=-1 & "
+                 "/agnhost netexec --http-port=8080 --udp-port=-1 & wait")
+
+
+def serve_command(image):
+  """What serves HTTP on 80 and 8080 in `image`: agnhost's netexec in an
+  agnhost image, else Python's http.server (the compiler image's)."""
+  return SERVE_AGNHOST if "agnhost" in image else SERVE
 
 
 def web_servers(run, docker, image):
@@ -73,7 +83,7 @@ def web_servers(run, docker, image):
     subprocess.run([docker, "rm", "-f", name], capture_output=True,
                    check=False)
     run.sh(docker, "run", "-d", "--name", name, "--network", "kind",
-           "--entrypoint", "sh", image, "-c", SERVE)
+           "--entrypoint", "sh", image, "-c", serve_command(image))
   for name in WEB:
     info = json.loads(run.sh(docker, "inspect", name, quiet=True))[0]
     net = info["NetworkSettings"]["Networks"]["kind"]
@@ -258,6 +268,10 @@ def main():
   ap.add_argument("--delete", action="store_true",
                   help="delete the cluster and the web servers at the end")
   ap.add_argument("--docker", default="docker")
+  ap.add_argument("--web-image", default="",
+                  help="the web servers' image, run by docker on kind's "
+                  "network (default the compiler image; an agnhost image "
+                  "serves with netexec)")
   args = ap.parse_args()
   work = pathlib.Path(args.work)
   run = base.Run(args.kind, args.kubectl, work / "kubeconfig", args.name)
@@ -291,7 +305,8 @@ def main():
     run.k("apply", "-f", "-", stdin=json.dumps(base.workloads(nodes)))
     base.wait("the demo pods", lambda: len(base.pods(run, "demo")) >= 6,
               timeout=300)
-    web = web_servers(run, args.docker, args.compiler_image.split("/")[-1])
+    web = web_servers(run, args.docker, args.web_image
+                      or args.compiler_image.split("/")[-1])
     corefile(run, web)
     scenario(run, results, web)
   except Exception as exc:  # noqa: BLE001 - report what ran, then why
