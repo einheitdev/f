@@ -53,6 +53,7 @@ from f_agent import proxyhealth
 from f_agent import reconcile
 from f_agent import services as svcs
 from f_agent import stale
+from f_agent import status as node_status
 from f_agent import taint
 from f_agent import translate
 from f_agent import uninstall
@@ -131,7 +132,7 @@ class Agent:
                numbers=None, ipv6_forwarding=node.ensure_ipv6_forwarding,
                health=None, taints=None, pod_cidrs=None, events=None,
                monotonic=time.monotonic, policy_health=None, wg=None,
-               wg_publisher=None):
+               wg_publisher=None, state=None):
     self.args = args
     self.fd = fd
     self.store = store
@@ -198,6 +199,12 @@ class Agent:
     # WireGuard device and annotations without encryption, the VXLAN
     # device with it.
     self.wg_cleared = False
+    # What GET /status reports (status.py): set as each pass learns it.
+    config = getattr(reconciler, "config", None)
+    self.state = state if state is not None else node_status.NodeState(
+      getattr(args, "node_name", ""),
+      routing=getattr(config, "routing", "native"),
+      encryption=getattr(config, "encryption", "none"))
 
   def once(self, cluster):
     """One reconciliation pass over `cluster`."""
@@ -283,11 +290,14 @@ class Agent:
     try:
       stats = self.rec.sync(plan, records, node.link_exists)
     except reconcile.TableWriteError as exc:
-      self.policy_health.observe(cluster, False, "tables_refused", str(exc))
+      affected = self.policy_health.observe(cluster, False,
+                                            "tables_refused", str(exc))
+      self.note_policy(cluster, False, "tables_refused", affected)
       raise
     reason, detail = stats.get("stale_reason") or (None, "")
-    self.policy_health.observe(cluster, stats.get("in_force", True), reason,
-                               detail)
+    in_force = stats.get("in_force", True)
+    affected = self.policy_health.observe(cluster, in_force, reason, detail)
+    self.note_policy(cluster, in_force, reason, affected)
     # What a cloud load balancer asks this node, now that fd holds this
     # pass's Services. Served with the LoadBalancer addresses they are
     # for: with NodePorts on.
@@ -334,6 +344,8 @@ class Agent:
     # cannot carry.
     wg_ready = not self._wireguard or (self.wg is not None
                                        and self.wg.mtu is not None)
+    self.state.set("cni", cni_state(self.rec.ready, me, self.removing,
+                                    wg_ready, self.args.cni_conf_dir))
     if (self.rec.ready and me and (me.pod_cidr or me.pod_cidr6)
         and self.args.cni_conf_dir and not self.removing and wg_ready):
       # IPv6 for this node's pods once the policy that polices it runs:
@@ -353,6 +365,15 @@ class Agent:
       if self.taints is not None:
         self.taints.update(me.taints)
 
+  def note_policy(self, cluster, in_force, reason, affected):
+    """The pass's NetworkPolicy outcome, for /status."""
+    self.state.set("policy", {
+      "in_force": bool(in_force),
+      "network_policies": len(cluster.policies),
+      "stale_reason": None if in_force else stale.REASONS.get(
+        reason, reason or "unknown"),
+      "not_in_force": [] if in_force else list(affected or ())})
+
   def _sizes(self):
     """The Services tables' sizes in the policy fd runs."""
     sizes = getattr(self.rec, "sizes", None)
@@ -363,6 +384,8 @@ class Agent:
     the set changes, in f_agent_services_unprogrammed, and as a Warning
     Event on each (events.Recorder)."""
     dropped = tuple(getattr(plan, "dropped", ()))
+    self.state.set("services", {"total": len(cluster.services),
+                                "unprogrammed": list(dropped)})
     sizes = getattr(plan, "sizes", {})
     wanted = getattr(plan, "wanted", {})
     self.stats.set("services_unprogrammed", len(dropped))
@@ -653,12 +676,19 @@ class Agent:
     """The device's peers: every other node that publishes a key; and
     the table and rules that send this node's pods' packets for the
     other nodes' own addresses into it. Logged, retried next pass."""
+    others = sorted(n for n in cluster.nodes if n != self.args.node_name)
     if self.wg is None or self.wg.mtu is None or me is None:
+      self.state.set("wireguard", {"up": False, "peers": [],
+                                   "expected": others, "problems": []})
       return
     peers, problems = wireguard.desired_peers(
       cluster.nodes, self.args.node_name, self.wg.public)
     self.wg.say(problems)
     self.stats.set("wireguard_peers", len(peers))
+    self.state.set("wireguard", {"up": True,
+                                 "peers": [p.name for p in peers],
+                                 "expected": others, "problems": problems,
+                                 "port": self.wg.port})
     try:
       self.wg.sync_peers(peers)
     except Exception as exc:  # noqa: BLE001 - logged, retried next pass
@@ -736,6 +766,24 @@ class Agent:
         self.stats.inc("syncs", result="failed")
         LOG.exception("sync failed; retrying")
         self.stop.wait(2.0)
+
+def cni_state(ready, me, removing, wg_ready, conf_dir):
+  """Whether this pass leaves the node's CNI configuration written, and
+  if not, why: the /status `cni` fact."""
+  reason = None
+  if removing:
+    reason = "f is being removed"
+  elif not conf_dir:
+    reason = "no CNI configuration directory (--cni-conf-dir)"
+  elif not ready:
+    reason = "fd does not run the cluster's policy yet"
+  elif me is None:
+    reason = "the node is not in the API's list yet"
+  elif not (me.pod_cidr or me.pod_cidr6):
+    reason = "the node has no podCIDR"
+  elif not wg_ready:
+    reason = "the WireGuard device is not up"
+  return {"configured": reason is None, "reason": reason}
 
 def _addresses(me):
   """Node `me`'s InternalIPs, IPv4 first."""
@@ -1011,10 +1059,12 @@ def metrics_host(address, host_ip):
     raise ValueError("metrics-address %r is not an IP address"
                      % address) from None
 
-def start_metrics(args, fd, stats, make=metrics.Exporter, drops=None):
+def start_metrics(args, fd, stats, make=metrics.Exporter, drops=None,
+                  state=None):
   """The metrics endpoint on `--metrics-port`, or None when it is 0 or
   the port or address cannot be had (logged: the agent's work does not
-  depend on it). `drops`, a DropWatcher, adds its series and `/drops`."""
+  depend on it). `drops`, a DropWatcher, adds its series and `/drops`;
+  `state`, the loop's status.NodeState, `/status`."""
   if not args.metrics_port:
     LOG.info("metrics: off (--metrics-port 0)")
     return None
@@ -1027,7 +1077,10 @@ def start_metrics(args, fd, stats, make=metrics.Exporter, drops=None):
   exporter = make(fd, stats,
                   extra=[drops.samples] if drops is not None else [],
                   routes={"/drops": drops.route if drops is not None
-                          else _drops_off})
+                          else _drops_off,
+                          "/status": node_status.route(
+                            state or node_status.NodeState(args.node_name),
+                            stats, fd)})
   try:
     exporter.start(args.metrics_port, host)
   except OSError as exc:
@@ -1062,6 +1115,8 @@ def main(argv=None):
   argv = sys.argv[1:] if argv is None else argv
   if argv[:1] == ["drops"]:
     return drop_events.cli(argv[1:])
+  if argv[:1] == ["status"]:
+    return node_status.cli(argv[1:])
   if argv[:1] == ["explain"]:
     from f_agent import explain  # noqa: PLC0415 - imports the compiler
     return explain.cli(argv[1:])
@@ -1191,7 +1246,8 @@ def main(argv=None):
   if config.drop_events:
     agent.drops = drop_events.DropWatcher(fd)
     agent.drops.start()
-  exporter = start_metrics(args, fd, rec.stats, drops=agent.drops)
+  exporter = start_metrics(args, fd, rec.stats, drops=agent.drops,
+                           state=agent.state)
   proxy_endpoint = None
   if args.proxy_healthz_port:
     agent.proxy_health = proxyhealth.State(config.node_name)
