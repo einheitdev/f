@@ -1,0 +1,146 @@
+"""kubectl f: the command line.
+
+Installed as `kubectl-f` on PATH, kubectl runs it for `kubectl f ...`.
+kubectl passes a plugin none of its own flags, so the ones that pick a
+cluster (`--kubeconfig`, `--context`) are this command's too.
+"""
+
+import argparse
+import sys
+
+from kubectl_f import __version__
+from kubectl_f import connectivity
+from kubectl_f import explain
+from kubectl_f import install
+from kubectl_f import kube as kube_mod
+from kubectl_f import platforms
+from kubectl_f import render
+from kubectl_f import status
+
+def cluster_options(ap, default=None):
+  """--kubeconfig, --context, --kubectl and --namespace; `default`
+  argparse.SUPPRESS leaves the top level's values alone."""
+  def d(value):
+    return value if default is None else default
+  ap.add_argument("--kubeconfig", default=d(None),
+                  help="the kubeconfig (default: kubectl's)")
+  ap.add_argument("--context", default=d(None),
+                  help="the kubeconfig context")
+  ap.add_argument("--kubectl", default=d("kubectl"),
+                  help="the kubectl binary (default: kubectl on PATH)")
+  ap.add_argument("-n", "--namespace", default=d(render.NAMESPACE),
+                  help="where f runs (default kube-system)")
+
+def build_parser():
+  """The command line."""
+  ap = argparse.ArgumentParser(
+    prog="kubectl f",
+    description="f as the cluster's CNI: install it, see whether it is "
+    "healthy, and test it.")
+  ap.add_argument("--version", action="version",
+                  version=f"kubectl-f {__version__}")
+  cluster_options(ap)
+  # The same after the subcommand: `kubectl f status --context x`.
+  common = argparse.ArgumentParser(add_help=False)
+  cluster_options(common, argparse.SUPPRESS)
+  sub = ap.add_subparsers(dest="command", required=True)
+
+  i = sub.add_parser(
+    "install", parents=[common],
+    help="install f, then wait until it is the network",
+    description="Install f as the cluster's CNI: decide the settings "
+    "from the platform and the cluster (docs/gke.md and docs/eks.md as "
+    "code), apply deploy/k8s/f-cni.yaml with them, and wait until every "
+    "node runs it. Creates and changes no cloud resource: what only the "
+    "cloud can do is printed.")
+  i.add_argument("--platform", required=True, choices=platforms.PLATFORMS)
+  i.add_argument("--encryption", choices=("wireguard",), default=None,
+                 help="pods' traffic between nodes through WireGuard")
+  i.add_argument("--set", action="append", metavar="KEY=VALUE",
+                 help="an f-cni-config setting (repeatable), e.g. "
+                 "--set drop-events=on")
+  i.add_argument("--image", default="",
+                 help=f"fd's image (default {render.REPOSITORY}:"
+                 f"{__version__})")
+  i.add_argument("--compiler-image", default="",
+                 help=f"f-agent's image (default "
+                 f"{render.COMPILER_REPOSITORY}:{__version__})")
+  i.add_argument("--pod-cidr-pool", default=None,
+                 help=f"EKS: the range nodes' pod CIDRs come from "
+                 f"(default {platforms.EKS_POOL})")
+  i.add_argument("--dry-run", action="store_true",
+                 help="print the objects, the equivalent helm command "
+                 "and the cloud's steps; change nothing")
+  i.add_argument("--force", action="store_true",
+                 help="install despite the checks' errors")
+  i.add_argument("--no-wait", action="store_true",
+                 help="apply and return")
+  i.add_argument("--timeout", type=int, default=600,
+                 help="seconds to wait for f on every node (default 600)")
+
+  s = sub.add_parser(
+    "status", parents=[common],
+    help="per node: what f knows, and whether anything is wrong",
+    description="Every node: whether it is Ready, its f pod, the agent's "
+    "version, NetworkPolicies in force or stale, Services left out, "
+    "WireGuard peers. Exit 0 when nothing is wrong, 1 when something "
+    "is, 2 when f is not installed.")
+  s.add_argument("--json", action="store_true", help="JSON output")
+
+  c = sub.add_parser("connectivity", help="test the cluster's network")
+  csub = c.add_subparsers(dest="action", required=True)
+  t = csub.add_parser(
+    "test", parents=[common],
+    help="pods, Services, DNS, NodePorts, NetworkPolicy, IPv6 and "
+    "encryption, in a temporary namespace",
+    description=connectivity.__doc__.split("\n\n")[0])
+  t.add_argument("--image", default=connectivity.AGNHOST,
+                 help="the test pods' image (agnhost)")
+  t.add_argument("--keep", action="store_true",
+                 help="leave the test namespace in place")
+  t.add_argument("--conformance", action="store_true",
+                 help="then run the upstream NetworkPolicy and Services "
+                 "suites against the cluster (an hour or more)")
+  t.add_argument("--conformance-work", default="",
+                 help="where the suites' binaries and reports go")
+  t.add_argument("--procs", type=int, default=6,
+                 help="ginkgo's parallel processes (--conformance)")
+  t.add_argument("--focus", default="",
+                 help="only specs matching this (--conformance)")
+
+  e = sub.add_parser(
+    "explain", parents=[common], help="f-agent explain, on the source's node",
+    description="What would happen to a packet, and why: f-agent "
+    "explain run on the node the packet leaves. Every argument after "
+    "`explain` is f-agent explain's (--from, --to, --json, ...).",
+    add_help=False)
+  e.add_argument("--node", default=None,
+                 help="ask the agent on this node instead")
+  return ap
+
+def main(argv=None, out=sys.stdout, err=sys.stderr, kube=None):
+  """Entry point; an exit code."""
+  argv = sys.argv[1:] if argv is None else list(argv)
+  ap = build_parser()
+  args, rest = ap.parse_known_args(argv)
+  if rest and args.command != "explain":
+    ap.error("unrecognized arguments: " + " ".join(rest))
+  kube = kube or kube_mod.Kubectl(args.kubectl, args.kubeconfig,
+                                  args.context)
+  try:
+    if args.command == "install":
+      return install.run(kube, args, out)
+    if args.command == "status":
+      return status.run(kube, args, out)
+    if args.command == "connectivity":
+      return connectivity.run(kube, args, out)
+    return explain.run(kube, rest, out, err, namespace=args.namespace,
+                       node=args.node)
+  except kube_mod.KubectlError as exc:
+    print(f"kubectl f: {exc}", file=err)
+    return 2
+  except KeyboardInterrupt:
+    return 130
+
+if __name__ == "__main__":
+  sys.exit(main())

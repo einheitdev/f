@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kubectl-f"
+# The repository's VERSION, through the link at kubectl_f/VERSION, so
+# the CLI, the images and the chart carry one number.
+dynamic = ["version"]
+description = "kubectl f: install f as a cluster's CNI, see whether it is healthy, and test it"
+requires-python = ">=3.11"
+# kubectl itself does the talking to the cluster: whatever credential
+# plugin the user's kubeconfig names (gke-gcloud-auth-plugin, aws eks
+# get-token) works unchanged. PyYAML reads the manifest it installs.
+dependencies = ["pyyaml>=6.0"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "flake8>=7.0"]
+
+[project.scripts]
+kubectl-f = "kubectl_f.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["kubectl_f*"]
+
+# The manifest it installs is deploy/k8s/f-cni.yaml, through the link
+# kubectl_f/f-cni.yaml: the version of f a CLI installs is its own.
+[tool.setuptools.package-data]
+kubectl_f = ["VERSION", "f-cni.yaml"]
+
+[tool.setuptools.dynamic]
+version = {file = "kubectl_f/VERSION"}
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

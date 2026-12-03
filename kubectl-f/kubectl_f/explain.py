@@ -1,0 +1,82 @@
+"""`kubectl f explain`: `f-agent explain` on the node the packet leaves.
+
+f-agent explain reads its own node exactly (the running bundle, fd's
+tables) and models the others (docs/explain.md), so the answer is most
+exact asked on the source's node. This finds that node -- the source
+pod's, the node named, or the one holding the source address -- and
+runs the agent's explain there with the arguments as given.
+"""
+
+import ipaddress
+
+from kubectl_f import render
+
+def source_words(argv):
+  """The words after --from, up to the next option."""
+  words = []
+  for i, a in enumerate(argv):
+    if a == "--from" or a.startswith("--from="):
+      if "=" in a:
+        words.append(a.split("=", 1)[1])
+      for w in argv[i + 1:]:
+        if w.startswith("--"):
+          break
+        words.append(w)
+      break
+  return words
+
+def source_node(kube, words):
+  """The node a packet from `words` (explain's --from) leaves, or None
+  when the source names none (an address outside the cluster)."""
+  if not words:
+    return None
+  kind = words[0] if words[0] in ("pod", "node", "ip") else None
+  thing = " ".join(words[1:] if kind else words).strip()
+  if kind is None:
+    try:
+      ipaddress.ip_address(thing)
+      kind = "ip"
+    except ValueError:
+      kind = "pod" if "/" in thing else "node"
+  if kind == "node":
+    return thing
+  if kind == "pod":
+    ns, _, name = thing.partition("/")
+    pod = kube.get("pod", name, ns)
+    return (pod or {}).get("spec", {}).get("nodeName")
+  for p in kube.items("pods", "*"):
+    st = p.get("status", {})
+    ips = {x.get("ip") for x in st.get("podIPs") or ()} | {st.get("podIP")}
+    if thing in ips and not p["spec"].get("hostNetwork"):
+      return p["spec"].get("nodeName")
+  for n in kube.items("nodes"):
+    if any(a.get("address") == thing
+           for a in n.get("status", {}).get("addresses", ())):
+      return n["metadata"]["name"]
+  return None
+
+def f_pod(kube, node, namespace=render.NAMESPACE):
+  """The f pod on `node` (any f pod when `node` is None), or None."""
+  pods = kube.items("pods", namespace, "app.kubernetes.io/name=f")
+  for p in pods:
+    if node is None or p["spec"].get("nodeName") == node:
+      return p["metadata"]["name"], p["spec"].get("nodeName")
+  return None
+
+def run(kube, argv, out, err, namespace=render.NAMESPACE, node=None):
+  """Run f-agent explain where it is most exact; its exit status."""
+  node = node or source_node(kube, source_words(argv))
+  found = f_pod(kube, node, namespace)
+  if found is None:
+    print(f"kubectl f explain: no f pod on node {node}" if node
+          else "kubectl f explain: f is not installed", file=err)
+    return 2
+  pod, where = found
+  print(f"# f-agent explain on node {where} ({namespace}/{pod})",
+        file=out, flush=True)
+  r = kube.exec(namespace, pod, ["f-agent", "explain", *argv],
+                container="agent", timeout=300)
+  out.write(r.out)
+  if r.err:
+    err.write(r.err)
+  return r.code
