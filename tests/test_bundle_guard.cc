@@ -92,6 +92,51 @@ TEST_F(BundleGuardTest, ASuccessfulStartLeavesNoAttemptBehind) {
   }
 }
 
+// A bundle loaded at runtime (f-agent's opcode 28) that arms the
+// datapath becomes the last-known-good, as one booted with does. It
+// stayed the boot bundle, and f-agent's bootstrap took the difference
+// for "fd never armed current": every restart of an f pod staged the
+// empty cluster's policy and emptied the node's tables (found by the
+// 0.9.0 release check, a ClusterIP connection broken by a restart).
+TEST_F(BundleGuardTest, AnArmedReloadBecomesTheLastKnownGood) {
+  Stage("boot");
+  SetCurrent("boot");
+  BundleGuardBegin(cfg_);
+  ASSERT_TRUE(BundleGuardCommit(cfg_, "boot").has_value());
+  Stage("agent-2");
+  SetCurrent("agent-2");
+  auto r = BundleGuardCommitReload(cfg_, "agent-2", /*armed=*/true);
+  ASSERT_TRUE(r.has_value()) << r.error();
+  EXPECT_TRUE(*r);
+  EXPECT_EQ(LastKnownGood(root_.string()), "agent-2");
+  EXPECT_EQ(LastKnownGood(root_.string()), CurrentVersion(root_.string()));
+}
+
+// Attached is not armed: a reload that leaves nothing filtering has not
+// been observed to work, and the fallback stays what it was.
+TEST_F(BundleGuardTest, AReloadThatIsNotArmedLeavesTheLastKnownGood) {
+  Stage("boot");
+  SetCurrent("boot");
+  ASSERT_TRUE(BundleGuardCommit(cfg_, "boot").has_value());
+  Stage("v2");
+  SetCurrent("v2");
+  auto r = BundleGuardCommitReload(cfg_, "v2", /*armed=*/false);
+  ASSERT_TRUE(r.has_value());
+  EXPECT_FALSE(*r);
+  EXPECT_EQ(LastKnownGood(root_.string()), "boot");
+}
+
+TEST_F(BundleGuardTest, AReloadWithoutAGuardDirectoryCommitsNothing) {
+  GuardConfig none;
+  auto r = BundleGuardCommitReload(none, "v2", /*armed=*/true);
+  ASSERT_TRUE(r.has_value());
+  EXPECT_FALSE(*r);
+  r = BundleGuardCommitReload(cfg_, "", /*armed=*/true);
+  ASSERT_TRUE(r.has_value());
+  EXPECT_FALSE(*r);
+  EXPECT_EQ(LastKnownGood(root_.string()), "");
+}
+
 TEST_F(BundleGuardTest, TheAttemptIsRecordedBeforeTheLoadNotAfterIt) {
   // This is the whole mechanism. `Begin` returns kProceed and the
   // record already says an attempt is outstanding — because the caller

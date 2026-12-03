@@ -225,6 +225,21 @@ _ROLE_ORDER = {"nodes": -2, "cluster": -1, "selector": 0, "policy": 0,
                "cidrcache": 5,
                "ipcache": 6}
 
+# fd's bundle guard: the version it is starting, written before the
+# load and removed once the datapath is armed (src/bundle_guard.cc
+# kAttemptFile, the same name since the guard was written).
+ATTEMPT_RECORD = ".load-attempt.json"
+
+def failed_start(compiled_dir, version):
+  """Whether fd's attempt record names `version`: fd began to start it
+  and never armed it (failed, was killed, or is quarantining it)."""
+  try:
+    with open(os.path.join(compiled_dir, ATTEMPT_RECORD),
+              encoding="utf-8") as fh:
+      return json.load(fh).get("version") == version
+  except (OSError, ValueError, AttributeError):
+    return False
+
 class Reconciler:
   """The agent's model of `fd`, and the writes that move it to a Plan."""
 
@@ -357,25 +372,37 @@ class Reconciler:
     policy of an empty cluster -- every pod isolated as `init`, no rule
     -- and stages it; `fd` boots from it and the agent takes over. A
     `current` this agent already wrote is left alone: a restart of the
-    pod must not throw the running policy away -- unless `fd` never
-    armed it (it is not `last-known-good`): fd's bundle guard counts a
-    version's failed starts and quarantines it by name, so a bundle that
-    failed for a reason outside it (no bpffs yet) would otherwise never
-    be tried again. A fresh name is a fresh count. True when it staged
-    one.
+    pod must not throw the running policy away, nor its tables -- the
+    empty policy's are empty, and a node booted on them masquerades
+    pods' traffic to other nodes' pods until the agent's first pass,
+    which breaks their connections. Unless fd failed to start it: fd's
+    bundle guard counts a version's failed starts and quarantines it by
+    name, so a bundle that failed for a reason outside it (no bpffs
+    yet) would otherwise never be tried again. A fresh name is a fresh
+    count.
+
+    "Failed to start" is fd's own attempt record naming `current`
+    (`failed_start`). It used to be "`current` is not last-known-good",
+    which fd up to 0.8.2 never moved past the bundle it booted with: so
+    every bundle the agent loaded later read as never armed, and every
+    new f pod, an upgrade's among them, booted on empty tables. True
+    when it staged one.
     """
     self.adopt()
     current = os.path.join(self.paths.compiled_dir, "current")
     lkg = os.path.join(self.paths.compiled_dir, "last-known-good")
     armed = (os.path.lexists(lkg)
              and os.path.realpath(lkg) == os.path.realpath(current))
-    if self.loaded is not None and armed:
-      LOG.info("bootstrap: %s is current and fd has armed it; nothing "
-               "to do", self.loaded["version"])
+    if self.loaded is not None and (
+        armed or not failed_start(self.paths.compiled_dir,
+                                  self.loaded["version"])):
+      LOG.info("bootstrap: %s is current and fd has not failed to start "
+               "it; nothing to do", self.loaded["version"])
       return False
     if self.loaded is not None:
-      LOG.info("bootstrap: %s is current but fd never armed it; staging "
-               "the empty policy under a new name", self.loaded["version"])
+      LOG.info("bootstrap: %s is current but fd failed to start it; "
+               "staging the empty policy under a new name",
+               self.loaded["version"])
     for n in plan.tables:
       write_table_file(os.path.join(self.config.table_dir, f"{n}.txt"),
                        plan.roles[n], _desired(plan, n))

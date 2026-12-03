@@ -476,6 +476,22 @@ auto InstallBundle(Engine& e, const std::string& version)
                      std::format("{}; {}", c.error(), undo));
   }
 
+  // The bundle is attached: if the datapath is armed on it, it is the
+  // last-known-good, as at a cold boot. f-agent's bootstrap keeps a
+  // `current` only when it is (reconcile.py `bootstrap`).
+  // By its directory, the name `current` and the bootstrap compare.
+  auto lkg = BundleGuardCommitReload(e.guard, version,
+                                     DatapathArmed(e).armed);
+  if (!lkg) {
+    spdlog::warn("bundle guard: '{}' is attached but the last-known-good "
+                 "marker could not be written ({})",
+                 version, lkg.error());
+  } else if (*lkg) {
+    e.guard_status.last_known_good = version;
+    spdlog::info("bundle guard: '{}' is attached and is now the "
+                 "last-known-good.", version);
+  }
+
   // Bound the set here, because here is where it grows. Every reload
   // writes a new timestamped bundle and nothing ever removed the old
   // ones — the rig accumulated ~500. Pruning after the symlink move

@@ -24,7 +24,10 @@ namespaces of their own.
   5. CHECK passes on an ADD's result, and fails once the pod's address
      is gone; STATUS passes; VERSION answers;
   6. `fd` stopped and started (a clean stop detaches every endpoint):
-     the agent's next sync re-attaches them, and policy still holds;
+     the agent's next sync re-attaches them, and policy still holds.
+     Before the stop, the bundle the agent loaded at runtime is fd's
+     `last-known-good`, and a bootstrap (the next pod's init container)
+     stages nothing: it keeps the running policy and its tables;
   7. deleting the NetworkPolicy is table writes, no compile, and other ->
      be connects;
   8. an IPv6-only node's ADD (one range set, of IPv6): the pod has its
@@ -227,6 +230,10 @@ BE_FROM_FE = model.Policy("web", "be-from-fe", {
   "ingress": [{"from": [{"podSelector": {"matchLabels": {"app": "fe"}}}],
                "ports": [{"protocol": "TCP", "port": 80}]}]})
 
+NO_POD_IPBLOCK = model.Policy("web", "no-pod", {
+  "podSelector": {"matchLabels": {"app": "nobody"}},
+  "egress": [{"to": [{"ipBlock": {"cidr": "198.51.100.0/24"}}]}]})
+
 def check_ipv6_only(cni, world, work, results):
   """Check 8: f-cni with one range set, of IPv6."""
   conf6 = dict(cni.conf, ipam=dict(cni.conf["ipam"],
@@ -407,8 +414,20 @@ def run(results):
     cni.run("ADD", "fe")
     world.sync()
 
-    # 6. fd stopped and started: the agent re-attaches.
+    # 6. fd stopped and started: the agent re-attaches. The bundle the
+    # agent loaded at runtime is the last-known-good, so the bootstrap of
+    # a new pod leaves it (and its tables) alone. A policy with the
+    # cluster's first ipBlock, selecting no pod, changes the policy text:
+    # a compile, loaded into the running fd.
+    world.cluster.policies["web/no-pod"] = NO_POD_IPBLOCK
+    _plan, s6 = world.sync()
+    bundles = work / "bundles"
+    current = os.path.realpath(bundles / "current")
+    lkg = os.path.realpath(bundles / "last-known-good")
     fd.stop()
+    kept = not reconcile.Reconciler(
+      world.fd, world.config, world.paths,
+      fwl=str(work / "fwl")).bootstrap(empty)
     restarted = fd.start()
     before = len(world.fd.endpoint_list().get("endpoints", []))
     world.sync()
@@ -416,9 +435,13 @@ def run(results):
     fe80 = connects("fcni-fe", addrs["be"], 80)
     other80 = connects("fcni-other", addrs["be"], 80)
     results["6. after an fd restart the agent re-attaches"] = (
-      restarted and before == 0 and after == 3 and fe80 and not other80,
+      restarted and before == 0 and after == 3 and fe80 and not other80
+      and s6["compiled"] and lkg == current and kept,
       f"restarted={restarted} endpoints before={before} after={after} "
-      f"fe->be:80={fe80} other->be:80={other80}")
+      f"fe->be:80={fe80} other->be:80={other80} "
+      f"compiled at runtime={s6['compiled']} "
+      f"last-known-good={os.path.basename(lkg)} "
+      f"current={os.path.basename(current)} bootstrap kept it={kept}")
 
     # 7. The policy deleted: table writes, traffic restored.
     reloads = fd.reloads()

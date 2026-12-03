@@ -29,6 +29,8 @@ decision for `fd`'s own preStop, which waits for it so that `fd` does
 not stop before it knows which stop it is.
 """
 
+import contextlib
+import fcntl
 import json
 import logging
 import os
@@ -44,6 +46,34 @@ LOG = logging.getLogger("f-agent.uninstall")
 UNINSTALL_MARKER = "uninstalling"
 DECISION = "stop-decided"
 PLUGIN = "f-cni"
+# Held by the hook while it writes the marker and takes things away, and
+# by the agent's loop around each change it makes to the node. A check of
+# the marker alone was not enough: a pass that read it before the hook
+# wrote it went on to write the configuration and the routes back after
+# the hook had removed them (the 0.9.0 release check, on kind).
+LOCK = ".node.lock"
+
+@contextlib.contextmanager
+def node_lock(run_dir):
+  """Exclusive between the hook and the loop's node changes. A run
+  directory that does not exist has no hook to race (it writes there),
+  and one the lock cannot be made in leaves the marker alone to decide,
+  as before the lock: then nothing is locked."""
+  try:
+    fh = open(os.path.join(run_dir, LOCK), "a", encoding="utf-8")
+  except FileNotFoundError:
+    yield
+    return
+  except OSError as exc:
+    LOG.debug("node lock in %s: %s; not locking", run_dir, exc)
+    yield
+    return
+  with fh:
+    fcntl.flock(fh, fcntl.LOCK_EX)
+    try:
+      yield
+    finally:
+      fcntl.flock(fh, fcntl.LOCK_UN)
 
 def decide(status, document=None):
   """(uninstall?, why) from the answer to GET <the DaemonSet>.
@@ -106,41 +136,49 @@ def pre_stop(client, namespace, name, conf_dir, bin_dir, run_dir,
   status, doc = ask(client, namespace, name)
   uninstall, why = decide(status, doc)
   if uninstall:
-    LOG.warning("pre-stop: f is being removed (%s): taking away its CNI "
-                "configuration, plugin and routes, and telling fd to "
-                "detach", why)
-    with open(os.path.join(run_dir, UNINSTALL_MARKER), "w",
-              encoding="utf-8") as fh:
-      fh.write(why + "\n")
-    for path in remove_cni_files(conf_dir, bin_dir):
-      LOG.info("pre-stop: removed %s", path)
-    if routes:
-      try:
-        sync_routes({}, node_name)
-      except Exception as exc:  # noqa: BLE001 - best effort on the way out
-        LOG.warning("pre-stop: routes: %s", exc)
-      # A dual-stack node's IPv6 routes too; nothing on a node with none.
-      try:
-        sync_routes({}, node_name, family=6)
-      except Exception as exc:  # noqa: BLE001 - best effort on the way out
-        LOG.warning("pre-stop: IPv6 routes: %s", exc)
-      # The VXLAN device of `routing: tunnel`, if this node made one.
-      try:
-        remove_tunnel()
-      except Exception as exc:  # noqa: BLE001 - best effort on the way out
-        LOG.warning("pre-stop: tunnel device: %s", exc)
-    # The WireGuard device of `encryption: wireguard`, and the rules
-    # into its table. The key stays on the node, for a reinstall.
-    if remove_wireguard is not None:
-      try:
-        remove_wireguard()
-      except Exception as exc:  # noqa: BLE001 - best effort on the way out
-        LOG.warning("pre-stop: WireGuard device: %s", exc)
+    with node_lock(run_dir):
+      _take_away(why, conf_dir, bin_dir, run_dir, node_name, routes,
+                 sync_routes, remove_tunnel, remove_wireguard)
   else:
     LOG.info("pre-stop: %s; the CNI configuration stays", why)
   with open(os.path.join(run_dir, DECISION), "w", encoding="utf-8") as fh:
     fh.write(("uninstall" if uninstall else "keep") + "\n")
   return uninstall
+
+def _take_away(why, conf_dir, bin_dir, run_dir, node_name, routes,
+               sync_routes, remove_tunnel, remove_wireguard):
+  """The uninstall itself: the marker first, then what f put on the
+  node. Under `node_lock`."""
+  LOG.warning("pre-stop: f is being removed (%s): taking away its CNI "
+              "configuration, plugin and routes, and telling fd to "
+              "detach", why)
+  with open(os.path.join(run_dir, UNINSTALL_MARKER), "w",
+            encoding="utf-8") as fh:
+    fh.write(why + "\n")
+  for path in remove_cni_files(conf_dir, bin_dir):
+    LOG.info("pre-stop: removed %s", path)
+  if routes:
+    try:
+      sync_routes({}, node_name)
+    except Exception as exc:  # noqa: BLE001 - best effort on the way out
+      LOG.warning("pre-stop: routes: %s", exc)
+    # A dual-stack node's IPv6 routes too; nothing on a node with none.
+    try:
+      sync_routes({}, node_name, family=6)
+    except Exception as exc:  # noqa: BLE001 - best effort on the way out
+      LOG.warning("pre-stop: IPv6 routes: %s", exc)
+    # The VXLAN device of `routing: tunnel`, if this node made one.
+    try:
+      remove_tunnel()
+    except Exception as exc:  # noqa: BLE001 - best effort on the way out
+      LOG.warning("pre-stop: tunnel device: %s", exc)
+  # The WireGuard device of `encryption: wireguard`, and the rules
+  # into its table. The key stays on the node, for a reinstall.
+  if remove_wireguard is not None:
+    try:
+      remove_wireguard()
+    except Exception as exc:  # noqa: BLE001 - best effort on the way out
+      LOG.warning("pre-stop: WireGuard device: %s", exc)
 
 def clear_stale(run_dir):
   """Remove a decision a previous stop left behind.

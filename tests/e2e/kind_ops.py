@@ -8,7 +8,9 @@ loads the images, then:
 
   1. installs f with `kubectl f install --platform kind` (or, with
      `--helm HELM`, `helm install` of deploy/helm/f with default values
-     but the images), which waits until f is every node's network;
+     but the images and, without kube-proxy, the API seed `api-host` /
+     `api-port`, as `kubectl f install` sets them on kind), which waits
+     until f is every node's network;
   2. `kubectl f status` must exit 0;
   3. `kubectl f connectivity test` must exit 0 (every check PASS or
      SKIP).
@@ -51,15 +53,35 @@ def kubectl_f(run, args, *argv, timeout=1800):
   proc = subprocess.run(cmd, env=env, timeout=timeout, check=False)
   return proc.returncode
 
+def api_seed(slices):
+  """`--set-string` arguments for the chart's API seed (`api-host`,
+  `api-port`) from the `kubernetes` Service's EndpointSlices, or none
+  when they name no address. A cluster without kube-proxy needs it
+  (deploy/k8s/f-cni.yaml's header; `kubectl f install` sets it on kind):
+  a new node's agent has nothing else to reach the API by."""
+  for s in slices:
+    port = next((p.get("port") for p in s.get("ports") or ()
+                 if p.get("name") in ("https", None)), 443)
+    for e in s.get("endpoints") or ():
+      for addr in e.get("addresses") or ():
+        return ["--set-string", f"config.api-host={addr}",
+                "--set-string", f"config.api-port={port}"]
+  return []
+
 def helm_install(run, args):
-  """deploy/helm/f with default values but the images."""
+  """deploy/helm/f with default values but the images, and without
+  kube-proxy the API seed, which no default can know."""
   img, tag = args.image.rsplit(":", 1)
   cimg, ctag = args.compiler_image.rsplit(":", 1)
+  seed = []
+  if not args.kube_proxy:
+    seed = api_seed(run.kj("-n", "default", "get", "endpointslices", "-l",
+                           "kubernetes.io/service-name=kubernetes")["items"])
   run.sh(args.helm, "install", "f", REPO / "deploy" / "helm" / "f",
          "--namespace", "kube-system", "--kubeconfig", run.kubeconfig,
          "--set", f"image.repository={img}", "--set", f"image.tag={tag}",
          "--set", f"compilerImage.repository={cimg}",
-         "--set", f"compilerImage.tag={ctag}")
+         "--set", f"compilerImage.tag={ctag}", *seed)
 
 def wait_status(run, args, timeout=600):
   """Poll `kubectl f status` until it exits 0; its last status."""

@@ -167,6 +167,23 @@ auto BundleGuardCommit(const GuardConfig& cfg,
                        const std::string& version)
     -> std::expected<void, std::string>;
 
+/// After a reload at runtime: `version` is now attached; make it the
+/// last-known-good when the datapath is armed on it (`armed`, as
+/// `DatapathArmed` says), exactly as a cold boot that arms commits.
+///
+/// Without this, `last-known-good` named the bundle fd booted with and
+/// never the ones loaded after it. f-agent's bootstrap reads "current
+/// is not last-known-good" as "fd never armed current" and stages the
+/// empty cluster's policy, so every restart of an f pod (an upgrade, a
+/// drain) put its node on empty tables until the agent's first pass.
+///
+/// Returns true when it committed, false when there was nothing to do
+/// (not armed, no bundle directory, no version), an error when the
+/// marker could not be written.
+auto BundleGuardCommitReload(const GuardConfig& cfg,
+                             const std::string& version, bool armed)
+    -> std::expected<bool, std::string>;
+
 /// Record why an attempt failed, for the operator who reads the record
 /// later. Does not change the count — `BundleGuardBegin` already did
 /// that, on purpose, because this call may never happen.

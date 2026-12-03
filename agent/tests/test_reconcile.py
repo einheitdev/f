@@ -336,17 +336,71 @@ def test_table_files_read_both_forms(tmp_path):
     "5/300/tcp/80": None, "5/*/tcp": None, "16/7/udp/8080-8087": None,
     "5/300/udp/53": None, "5/*/any": None}
 
+def _attempt(paths, version):
+  """fd's bundle guard began to start `version` and never armed it."""
+  with open(os.path.join(paths.compiled_dir, reconcile.ATTEMPT_RECORD),
+            "w", encoding="utf-8") as fh:
+    json.dump({"version": version, "attempts": 1, "first_s": 1,
+               "last_s": 1, "last_error": ""}, fh)
+
 def test_bootstrap_keeps_an_armed_policy_and_restages_one_never_armed(env):
   fd, rec, config, paths, compiled, _tmp = env
   empty = translate.translate(model.Cluster(), ids.Allocator(), config)
   assert rec.bootstrap(empty)
   first = os.readlink(os.path.join(paths.compiled_dir, "current"))
-  # fd never armed it (no last-known-good): a fresh name, so fd's guard
-  # does not hold a failure outside the bundle against it forever.
+  # Not started yet: kept, fd starts it.
+  assert not rec.bootstrap(empty)
+  # fd failed to start it (its attempt record names it): a fresh name,
+  # so fd's guard does not hold a failure outside the bundle against it
+  # forever.
+  _attempt(paths, first)
   rec.now = lambda: datetime.datetime(2030, 1, 1)
   assert rec.bootstrap(empty)
   second = os.readlink(os.path.join(paths.compiled_dir, "current"))
   assert second != first
   os.symlink(second, os.path.join(paths.compiled_dir, "last-known-good"))
   assert not rec.bootstrap(empty)
+  # Armed is armed, even with a record of an attempt left behind.
+  _attempt(paths, second)
+  assert not rec.bootstrap(empty)
   assert len(compiled) == 2
+
+def test_bootstrap_keeps_a_policy_loaded_at_runtime(env):
+  # The upgrade from 0.8.2 (the 0.9.0 release check): fd moved
+  # last-known-good only at a cold boot, so it names the bootstrap's
+  # bundle while `current` is the one the agent loaded later. That one
+  # ran; staging the empty policy over it booted the node on empty
+  # tables and broke pods' connections across nodes.
+  fd, rec, config, paths, compiled, _tmp = env
+  empty = translate.translate(model.Cluster(), ids.Allocator(), config)
+  assert rec.bootstrap(empty)
+  boot = os.readlink(os.path.join(paths.compiled_dir, "current"))
+  os.symlink(boot, os.path.join(paths.compiled_dir, "last-known-good"))
+  # The first ipBlock changes the policy's text: a compile, loaded.
+  c = cluster(n=1, policy=False)
+  c.policies["web/out"] = model.Policy("web", "out", {
+    "podSelector": {}, "egress": [{"to": [
+      {"ipBlock": {"cidr": "198.51.100.0/24"}}]}]})
+  rec.now = lambda: datetime.datetime(2030, 1, 1)
+  plan = translate.translate(c, ids.Allocator(), config)
+  assert rec.sync(plan, {}, lambda _n: True)["compiled"]
+  loaded = os.readlink(os.path.join(paths.compiled_dir, "current"))
+  assert loaded != boot
+  tables = {n: open(os.path.join(config.table_dir, f"{n}.txt"),
+                    encoding="utf-8").read() for n in plan.tables}
+  fresh = reconcile.Reconciler(fd, config, paths, compiler=rec.compiler)
+  assert not fresh.bootstrap(empty)
+  assert os.readlink(os.path.join(paths.compiled_dir, "current")) == loaded
+  assert {n: open(os.path.join(config.table_dir, f"{n}.txt"),
+                  encoding="utf-8").read() for n in plan.tables} == tables
+
+def test_failed_start_reads_only_a_record_naming_the_version(tmp_path):
+  d = str(tmp_path)
+  assert not reconcile.failed_start(d, "v1")
+  (tmp_path / reconcile.ATTEMPT_RECORD).write_text('{"version": "v1"}')
+  assert reconcile.failed_start(d, "v1")
+  assert not reconcile.failed_start(d, "v2")
+  (tmp_path / reconcile.ATTEMPT_RECORD).write_text("not json")
+  assert not reconcile.failed_start(d, "v1")
+  (tmp_path / reconcile.ATTEMPT_RECORD).write_text("[1]")
+  assert not reconcile.failed_start(d, "v1")
