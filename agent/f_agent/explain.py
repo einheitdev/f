@@ -642,6 +642,13 @@ class Explainer:
 
   # -- one hook ----------------------------------------------------------
 
+  # The identity fd holds each of the node's own devices under
+  # (reconcile.py, endpoint_moves): what `pkt.endpoint` reads in their
+  # hooks -- a FirewallPolicy's uplink block is guarded by it.
+  ZONE_IDENTS = {translate.UPLINK_ZONE: ids.HOST,
+                 translate.TUNNEL_ZONE: ids.REMOTE_NODE,
+                 translate.WIREGUARD_ZONE: ids.REMOTE_NODE}
+
   def _hop(self, node, zone, hook, packet, endpoint=None, carried=None,
            tunnel_key=None):
     """Run one hook; the Hop, or None when the node has no such block."""
@@ -652,7 +659,8 @@ class Explainer:
     block = st.blocks.get((zone, hook))
     if block is None:
       return None
-    ident = addrs = None
+    ident = self.ZONE_IDENTS.get(zone)
+    addrs = None
     label = zone
     if endpoint is not None:
       pod = self.cluster.pods[endpoint]
@@ -1222,6 +1230,17 @@ def list_cluster(client):
     store.apply(("sync", kind, items))
   return store.snapshot()
 
+def firewall_record(state_dir):
+  """The last version of each FirewallPolicy that passed on this node,
+  as its agent recorded them (`firewall.json` in its state directory);
+  {} when there is no record."""
+  return firewall.recorded(os.path.join(state_dir, "firewall.json"))
+
+def default_firewall_record():
+  """`firewall_record` of the agent's default state directory."""
+  from f_agent import agent  # noqa: PLC0415
+  return firewall_record(agent.build_parser().parse_args([]).state_dir)
+
 def gather(args, out_err=sys.stderr):
   """(cluster, views) for the command, from the API and this node."""
   from f_agent import agent  # noqa: PLC0415
@@ -1246,8 +1265,14 @@ def gather(args, out_err=sys.stderr):
   # it numbers the model of every other node (read only, never saved).
   shared = (ids.Allocator(os.path.join(aargs.state_dir, "identities.json"))
             if config.tunnel else None)
+  # The other nodes' agents keep the last version of a FirewallPolicy
+  # that passed while its current one fails, as this node's does: its
+  # record stands for theirs.
+  fw = firewall.resolve_for_model(
+    cluster, firewall_record(aargs.state_dir)).in_force()
   views = model_views(cluster, config,
-                      None if shared is None else (lambda _node: shared))
+                      None if shared is None else (lambda _node: shared),
+                      firewall_policies=fw)
   if local is not None:
     views[local.name] = local
   return cluster, views
@@ -1427,8 +1452,10 @@ def simulate_parser():
   return ap
 
 def simulate_cli(argv=None, out=None, err=None, gather_fn=gather,
-                 fwl=None, stdin=None):
-  """`f-agent simulate`: 0 allowed, 1 not, 2 cannot answer."""
+                 fwl=None, stdin=None, record_fn=default_firewall_record):
+  """`f-agent simulate`: 0 allowed, 1 not, 2 cannot answer.
+  `record_fn()`: the last version of each FirewallPolicy that passed,
+  as this node's agent recorded them (`firewall_record`)."""
   out, err = out or sys.stdout, err or sys.stderr
   stdin = stdin or sys.stdin
   args = simulate_parser().parse_args(argv)
@@ -1452,8 +1479,11 @@ def simulate_cli(argv=None, out=None, err=None, gather_fn=gather,
     cluster, views = gather_fn(args)
     if not views:
       raise ExplainError("the cluster has no nodes")
-    # What the agents have in force now: a proposal refused leaves that.
+    # What the agents have in force now -- the last version of each
+    # policy that passed, which may not be the cluster's current one:
+    # a proposal refused leaves that.
     reg = firewall.Registry()
+    reg.good = dict(record_fn())
     reg.resolve(cluster)
     touched = None
     if changed:
