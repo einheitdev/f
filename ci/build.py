@@ -14,7 +14,11 @@ rather than by pushing and waiting.
                          deploy/manifest.yaml
   ci/build.py image      build the runtime and compiler OCI images and
                          run each one's binaries
-  ci/build.py all        all three
+  ci/build.py chart      lint the Helm chart, hold it to the manifest
+                         (deploy/tests/test_helm_chart.py, with a pinned
+                         helm) and package it into dist/
+  ci/build.py chart-push push dist/'s chart to --chart-repo (a release)
+  ci/build.py all        test, package, deb-smoke and image
 
 The frameworks come from the pins in cmake/frameworks.cmake. For a pin
 not yet pushed, point the fetch at a local clone with --cli-repo and
@@ -27,11 +31,14 @@ import argparse
 import dataclasses
 import hashlib
 import os
+import platform as host_platform
 import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -44,6 +51,18 @@ DEFAULT_CTEST_EXCLUDE = "^Pty|^StorageReportTest\\.NoSuppression"
 # The clean machine deb-smoke installs onto: the distribution the .deb
 # is built for, with nothing of ours on it.
 DEB_SMOKE_IMAGE = "debian:trixie-slim"
+# The helm that tests, packages and pushes the chart: one version,
+# fetched from get.helm.sh and checked against these digests (the
+# .sha256sum files published beside the archives). CI's Debian has no
+# helm package, and a pinned binary renders the same on a workstation
+# as in CI, which is the point of deploy/tests/test_helm_chart.py.
+HELM_VERSION = "v3.22.1"
+HELM_SHA256 = {
+  "amd64": "896cf63684a42a723d61c980369d6e588330927deb13676ca0d85006dd6da0ea",
+  "arm64": "4c29e286b279d170fa048ddfc3e4e83dcd069ca9c52102766ba672d7149e694d",
+}
+HELM_URL = "https://get.helm.sh/helm-{version}-linux-{arch}.tar.gz"
+CHART = REPO / "deploy" / "helm" / "f"
 class StepFailed(Exception):
   """A command a step depends on did not succeed."""
 @dataclasses.dataclass
@@ -64,6 +83,8 @@ class Options:
   push: bool = False
   release_tag: str = ""
   single_repo: tuple = ()
+  helm: str = ""
+  chart_repo: str = ""
 class Runner:
   """Runs commands, echoing each one first.
 
@@ -71,7 +92,7 @@ class Runner:
   passes a Runner subclass that records argv instead of running it.
   """
 
-  def run(self, argv, cwd=None, env=None, capture=False):
+  def run(self, argv, cwd=None, env=None, capture=False, stdin=None):
     """Run one command; raise StepFailed if it fails.
 
     Args:
@@ -79,6 +100,7 @@ class Runner:
       cwd: Working directory.
       env: Extra environment variables, merged over os.environ.
       capture: Return stdout instead of streaming it.
+      stdin: Text for its standard input (never echoed: a secret).
 
     Returns:
       The command's stdout when `capture`, else "".
@@ -86,7 +108,7 @@ class Runner:
     print(f"+ {shlex.join(str(a) for a in argv)}", flush=True)
     full_env = dict(os.environ, **(env or {}))
     proc = subprocess.run([str(a) for a in argv], cwd=cwd, env=full_env,
-                          text=True, check=False,
+                          text=True, check=False, input=stdin,
                           stdout=subprocess.PIPE if capture else None)
     if proc.returncode != 0:
       raise StepFailed(
@@ -128,11 +150,13 @@ def step_test(runner, opts):
              cwd=REPO / "deploy", env={"F_BUILD_DIR": str(build_dir)})
   runner.run([opts.python, "-m", "pytest", "-q", "-p",
               "no:cacheprovider", "ci/tests"], cwd=REPO)
-  runner.run([opts.python, "-m", "flake8", "deploy", "ci", "agent"],
-             cwd=REPO)
+  runner.run([opts.python, "-m", "flake8", "deploy", "ci", "agent",
+              "kubectl-f"], cwd=REPO)
   # The CNI agent's tests import fwl from the tree beside them.
   runner.run([opts.python, "-m", "pytest", "-q", "-p",
               "no:cacheprovider", "tests"], cwd=REPO / "agent")
+  runner.run([opts.python, "-m", "pytest", "-q", "-p",
+              "no:cacheprovider", "tests"], cwd=REPO / "kubectl-f")
   runner.run([opts.python, "-m", "pytest", "-q", "-p",
               "no:cacheprovider"], cwd=REPO / "fwl")
   runner.run([opts.python, "-m", "flake8", "fwl"], cwd=REPO / "fwl")
@@ -261,6 +285,7 @@ def step_image(runner, opts):
   # The CNI plugin speaks only CNI: VERSION is its --help.
   runner.run([*run, "-e", "CNI_COMMAND=VERSION", runtime, "f-cni"])
   runner.run([*run, "--entrypoint", "f-agent", compiler, "--help"])
+  runner.run([*run, "--entrypoint", "kubectl-f", compiler, "--version"])
   runner.run([*run, runtime, "einheit-f", "show", "version"])
   # With no fd behind it the probe must say "unreachable", not pass.
   try:
@@ -326,9 +351,92 @@ def step_tag_check(runner, opts):
       f"tag {opts.release_tag!r} does not match VERSION {version!r}; "
       f"tag v{version}, or change VERSION first")
   print(f"tag {opts.release_tag} matches VERSION {version}")
+def helm_arch(machine=None):
+  """get.helm.sh's name for this machine's architecture."""
+  machine = (machine or host_platform.machine()).lower()
+  arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64",
+          "arm64": "arm64"}.get(machine)
+  if arch is None:
+    raise StepFailed(f"no pinned helm for {machine}; pass --helm")
+  return arch
+def fetch_helm(dest_dir, arch, opener=urllib.request.urlopen):
+  """The pinned helm in `dest_dir`, downloaded and checked once.
+
+  Raises StepFailed when the archive's digest is not the pinned one:
+  a binary that is not the one reviewed is not run.
+  """
+  dest = Path(dest_dir) / f"helm-{HELM_VERSION}-{arch}"
+  binary = dest / "helm"
+  if binary.exists():
+    return binary
+  dest.mkdir(parents=True, exist_ok=True)
+  url = HELM_URL.format(version=HELM_VERSION, arch=arch)
+  print(f"+ fetch {url}", flush=True)
+  with opener(url) as r:
+    data = r.read()
+  digest = hashlib.sha256(data).hexdigest()
+  if digest != HELM_SHA256[arch]:
+    raise StepFailed(f"{url}: sha256 {digest}, pinned "
+                     f"{HELM_SHA256[arch]}")
+  archive = dest / "helm.tar.gz"
+  archive.write_bytes(data)
+  with tarfile.open(archive) as tar:
+    member = tar.getmember(f"linux-{arch}/helm")
+    src = tar.extractfile(member)
+    tmp = dest / ".helm.new"
+    tmp.write_bytes(src.read())
+  tmp.chmod(0o755)
+  tmp.rename(binary)
+  archive.unlink()
+  return binary
+def helm_path(opts):
+  """--helm, or the pinned one under the build root."""
+  if opts.helm:
+    return Path(opts.helm)
+  return fetch_helm(opts.build_root / "build-tools", helm_arch())
+def chart_file(opts):
+  """The packaged chart in dist/."""
+  version = (REPO / "VERSION").read_text(encoding="utf-8").strip()
+  return opts.dist / f"f-{version}.tgz"
+def step_chart(runner, opts):
+  """Lint the chart, hold it to the manifest and to kubectl f, package
+  it as dist/f-<VERSION>.tgz."""
+  helm = helm_path(opts)
+  version = (REPO / "VERSION").read_text(encoding="utf-8").strip()
+  runner.run([helm, "version", "--short"])
+  runner.run([helm, "lint", CHART, "--namespace", "kube-system",
+              "--strict"])
+  runner.run([opts.python, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+              "tests/test_helm_chart.py"], cwd=REPO / "deploy",
+             env={"HELM": str(helm), "F_REQUIRE_HELM": "1"})
+  opts.dist.mkdir(parents=True, exist_ok=True)
+  runner.run([helm, "package", CHART, "--version", version,
+              "--app-version", version, "--destination", opts.dist])
+  return chart_file(opts)
+def step_chart_push(runner, opts):
+  """Push dist/'s chart to --chart-repo (oci://...).
+
+  Logs in first when F_REGISTRY_USER and F_REGISTRY_TOKEN are set (the
+  token on helm's standard input, never on a command line).
+  """
+  if not opts.chart_repo.startswith("oci://"):
+    raise StepFailed(f"--chart-repo {opts.chart_repo!r}: an oci:// "
+                     f"repository, e.g. oci://ghcr.io/einheitdev/charts")
+  chart = chart_file(opts)
+  if not chart.exists():
+    raise StepFailed(f"no {chart.name} in {opts.dist}; run chart first")
+  helm = helm_path(opts)
+  user = os.environ.get("F_REGISTRY_USER", "")
+  token = os.environ.get("F_REGISTRY_TOKEN", "")
+  if user and token:
+    host = opts.chart_repo[len("oci://"):].split("/", 1)[0]
+    runner.run([helm, "registry", "login", host, "--username", user,
+                "--password-stdin"], stdin=token)
+  runner.run([helm, "push", chart, opts.chart_repo])
 STEPS = {"test": step_test, "package": step_package,
          "deb-smoke": step_deb_smoke, "image": step_image,
-         "tag-check": step_tag_check}
+         "tag-check": step_tag_check, "chart": step_chart,
+         "chart-push": step_chart_push}
 # What `all` runs. tag-check is only meaningful with --release-tag.
 ALL_STEPS = ("test", "package", "deb-smoke", "image")
 def build_parser():
@@ -365,6 +473,11 @@ def build_parser():
                       "repository, the compiler as <tag>-compiler")
   parser.add_argument("--release-tag", default="",
                       help="For tag-check: the tag being released")
+  parser.add_argument("--helm", default="",
+                      help="helm to use (default: the pinned "
+                      f"{HELM_VERSION}, fetched into the build root)")
+  parser.add_argument("--chart-repo", default="",
+                      help="For chart-push: oci://<registry>/<path>")
   return parser
 def main(argv=None, runner=None):
   """Run the requested steps in order. Returns an exit code."""
@@ -378,7 +491,8 @@ def main(argv=None, runner=None):
     ctest_exclude=args.ctest_exclude, python=args.python,
     image=args.image, tag=args.tag, platform=args.platform,
     push=args.push, release_tag=args.release_tag,
-    single_repo=tuple(args.single_repo))
+    single_repo=tuple(args.single_repo), helm=args.helm,
+    chart_repo=args.chart_repo)
   if "," in opts.platform and not opts.push:
     print("ci/build.py: a multi-platform image can only be pushed; "
           "pass --push or one platform", file=sys.stderr)

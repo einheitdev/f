@@ -8,6 +8,11 @@
 #
 #   kubectl apply -f deploy/k8s/f-cni.yaml
 #
+# or `kubectl f install --platform kind|gke|eks` (kubectl-f/), which
+# applies this file with a platform's settings, or the chart
+# deploy/helm/f, which renders the same objects
+# (deploy/tests/test_helm_chart.py).
+#
 # For a cluster created with no CNI (kind: `disableDefaultCNI: true`;
 # kubeadm: no CNI applied) whose controller manager allocates node pod
 # CIDRs (`--allocate-node-cidrs`, the kind and kubeadm default with a
@@ -389,7 +394,7 @@ spec:
         # sends on to a pod here. Privileged: /proc/sys is read-only
         # otherwise, and the agent's container stays unprivileged.
         - name: wireguard
-          image: ghcr.io/einheitdev/f-compiler:0.8.1
+          image: ghcr.io/einheitdev/f-compiler:0.8.2
           imagePullPolicy: IfNotPresent
           command: ["/usr/bin/f-agent", "--prepare-wireguard"]
           env:

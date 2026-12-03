@@ -1,9 +1,11 @@
 name: release
 
-# A tag vX.Y.Z publishes the .deb, the tarball, the fwl wheel and their
-# SHA256SUMS to a GitHub release, and pushes multi-arch images to
-# ghcr.io and to Docker Hub (kruskowski/f). The tag must match VERSION;
-# ci/build.py tag-check refuses the release otherwise.
+# A tag vX.Y.Z publishes the .deb, the tarball, the fwl wheel, the Helm
+# chart and their SHA256SUMS to a GitHub release, pushes the chart to
+# oci://ghcr.io/<owner>/charts/f (version = VERSION), and pushes
+# multi-arch images to ghcr.io and to Docker Hub (kruskowski/f). The tag
+# must match VERSION; ci/build.py tag-check refuses the release
+# otherwise.
 #
 # The same ci/build.py as the ci workflow, so a release is built
 # exactly the way every commit before it was tested.
@@ -42,7 +44,7 @@ jobs:
         run: python3 ci/build.py tag-check --release-tag "$GITHUB_REF_NAME"
 
       - name: Test, then package
-        run: python3 ci/build.py test package --python /opt/fwl-venv/bin/python
+        run: python3 ci/build.py test chart package --python /opt/fwl-venv/bin/python
 
       - name: Publish the release
         uses: softprops/action-gh-release@v2
@@ -54,6 +56,16 @@ jobs:
           body_path: docs/RELEASE_${{ github.ref_name }}.md
           draft: false
           prerelease: false
+
+      # The chart `ci/build.py chart` packaged and tested above, with the
+      # same pinned helm. The token goes to helm on its standard input.
+      - name: Push the Helm chart
+        env:
+          F_REGISTRY_USER: ${{ github.actor }}
+          F_REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 ci/build.py chart-push \
+            --chart-repo "oci://ghcr.io/${GITHUB_REPOSITORY_OWNER}/charts"
 
   images:
     runs-on: ubuntu-24.04

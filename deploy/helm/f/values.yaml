@@ -1,0 +1,103 @@
+# f as the cluster's CNI. With these defaults the chart renders exactly
+# the objects of deploy/k8s/f-cni.yaml (deploy/tests/test_helm_chart.py
+# holds the two to each other), so that file's header and
+# docs/kubernetes.md are the long form of everything below.
+#
+#   helm install f oci://ghcr.io/einheitdev/charts/f --namespace kube-system
+#
+# The chart installs into kube-system only: f's DaemonSet is
+# system-node-critical, and its agent keeps the cluster's identity
+# numbering in that namespace.
+
+image:
+  # fd, f-cni and the init containers that need no compiler.
+  repository: ghcr.io/einheitdev/f
+  # Empty: the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+compilerImage:
+  # f-agent and the compiler it runs.
+  repository: ghcr.io/einheitdev/f-compiler
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# The f-cni-config ConfigMap's settings, by their key there; each one
+# left null is not set and the agent's default holds. Strings, as a
+# ConfigMap holds them (use --set-string). The manifest's ConfigMap
+# documents every one; in short:
+config:
+  # The API server for a new node in a cluster without kube-proxy: an
+  # address or a name the node's resolver knows, and its port.
+  api-host: null
+  api-port: null
+  # ClusterIPs for the node's own sockets (on unless "0").
+  socket-lb: null
+  # NodePorts and LoadBalancer addresses on each node's uplink ("1").
+  nodeports: null
+  # Masquerade pods' traffic out of the cluster (on unless "0"), and
+  # ranges beyond the nodes' podCIDRs that are inside the cluster.
+  masquerade: null
+  cluster-cidrs: null
+  # IPv6 masquerade on a dual-stack cluster ("0" or "1"; follows
+  # masquerade unless set).
+  masquerade6: null
+  # native (the nodes share an L2) or tunnel (VXLAN between them).
+  routing: null
+  # wireguard: pods' traffic between nodes through WireGuard; and its
+  # UDP port (51871).
+  encryption: null
+  wireguard-port: null
+  # "0": add no route per node, where the network routes the pod CIDRs
+  # (GKE).
+  routes: null
+  # The pods' MTU (default: the uplink's, less the tunnel's or
+  # WireGuard's overhead).
+  mtu: null
+  # IPv6 for pods on a dual-stack cluster (on unless "0").
+  ipv6: null
+  # A node without a podCIDR gets one of this range (EKS), of this
+  # prefix length (24).
+  pod-cidr-pool: null
+  pod-cidr-size: null
+  # Answer kube-proxy's /healthz on this port without kube-proxy
+  # (GKE's load balancer asks 10256).
+  proxy-healthz: null
+  # f-agent's /metrics and /status port (9890; "0": off) and the
+  # address it binds ("node", "127.0.0.1" or an address).
+  metrics-port: null
+  metrics-address: null
+  # Record NetworkPolicy drops for `f-agent drops` ("on" or a rate).
+  drop-events: null
+  # The most Service frontends of one family a node translates.
+  services-max: null
+
+# Where the node's container runtime finds CNI plugins. GKE:
+# /home/kubernetes/bin (Container-Optimized OS mounts /opt read-only).
+cniBinDir: /opt/cni/bin
+cniConfDir: /etc/cni/net.d
+
+# The node-pool taint that keeps pods off a new node until f is its
+# network; the agent removes it (docs/gke.md, "Why the taint"). null:
+# the agent's default, f.einheit.dev/agent-not-ready. "": never remove
+# one.
+readyTaint: null
+
+# Every node, the control plane and not-ready ones included: a node is
+# not-ready precisely until f has run on it.
+tolerations:
+  - operator: Exists
+
+nodeSelector: {}
+
+priorityClassName: system-node-critical
+
+resources:
+  fd:
+    requests:
+      cpu: 100m
+      memory: 64Mi
+  agent:
+    requests:
+      cpu: 100m
+      memory: 128Mi

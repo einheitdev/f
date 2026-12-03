@@ -19,10 +19,12 @@ class FakeRunner(build.Runner):
     self.fail = fail or {}
     self.output = output
 
-  def run(self, argv, cwd=None, env=None, capture=False):
+  def run(self, argv, cwd=None, env=None, capture=False, stdin=None):
     """Record, then succeed or raise as configured."""
     text = " ".join(str(a) for a in argv)
     self.calls.append(text)
+    self.stdin = stdin
+    self.env = env
     for needle, code in self.fail.items():
       if needle in text:
         raise build.StepFailed(f"exit {code}: {text}")
@@ -122,3 +124,97 @@ def test_a_failed_step_stops_the_run_and_says_which(capsys):
   assert build.main(["test", "package"], runner=runner) == 1
   assert "test: FAILED" in capsys.readouterr().err
   assert not any("--preset release" in c for c in runner.calls)
+def test_ci_runs_kubectl_fs_tests_and_lints_it(tmp_path):
+  """kubectl-f is shipped code: tested and linted with the rest."""
+  runner = FakeRunner()
+  build.step_test(runner, opts(tmp_path))
+  assert any(c.endswith("flake8 deploy ci agent kubectl-f")
+             for c in runner.calls)
+  assert sum(1 for c in runner.calls if c.endswith("pytest -q -p "
+                                                   "no:cacheprovider tests")
+             ) >= 3
+def test_the_chart_is_tested_with_helm_required(tmp_path):
+  """The chart's test may not skip in CI for want of helm."""
+  runner = FakeRunner()
+  helm = tmp_path / "helm"
+  chart = build.step_chart(runner, opts(tmp_path, helm=str(helm)))
+  text = "\n".join(runner.calls)
+  assert f"{helm} lint" in text and "--strict" in text
+  assert "tests/test_helm_chart.py" in text
+  version = (build.REPO / "VERSION").read_text().strip()
+  assert (f"package {build.CHART} --version {version} --app-version "
+          f"{version}") in text
+  assert chart.name == f"f-{version}.tgz"
+def test_the_pytest_run_requires_helm(tmp_path):
+  """F_REQUIRE_HELM=1 and HELM reach the chart's tests."""
+  seen = []
+
+  class Env(FakeRunner):
+    def run(self, argv, cwd=None, env=None, capture=False, stdin=None):
+      seen.append(env)
+      return super().run(argv, cwd, env, capture, stdin)
+  build.step_chart(Env(), opts(tmp_path, helm="/x/helm"))
+  env = next(e for e in seen if e)
+  assert env == {"HELM": "/x/helm", "F_REQUIRE_HELM": "1"}
+def test_chart_push_logs_in_with_the_token_on_stdin(tmp_path, monkeypatch):
+  """The token is never on a command line, so never echoed."""
+  o = opts(tmp_path, helm="/x/helm",
+           chart_repo="oci://ghcr.io/einheitdev/charts")
+  with pytest.raises(build.StepFailed, match="run chart first"):
+    build.step_chart_push(FakeRunner(), o)
+  o.dist.mkdir()
+  build.chart_file(o).write_bytes(b"x")
+  monkeypatch.setenv("F_REGISTRY_USER", "bot")
+  monkeypatch.setenv("F_REGISTRY_TOKEN", "s3cret")
+  runner = FakeRunner()
+  logins = []
+
+  class Rec(FakeRunner):
+    def run(self, argv, cwd=None, env=None, capture=False, stdin=None):
+      logins.append(stdin)
+      return runner.run(argv, cwd, env, capture, stdin)
+  build.step_chart_push(Rec(), o)
+  assert runner.calls[0] == ("/x/helm registry login ghcr.io --username "
+                             "bot --password-stdin")
+  assert logins[0] == "s3cret"
+  assert not any("s3cret" in c for c in runner.calls)
+  assert runner.calls[1].endswith(
+    f"push {build.chart_file(o)} oci://ghcr.io/einheitdev/charts")
+def test_chart_push_needs_an_oci_repository(tmp_path):
+  """A chart pushed nowhere is refused, not a silent success."""
+  with pytest.raises(build.StepFailed, match="oci://"):
+    build.step_chart_push(FakeRunner(), opts(tmp_path, chart_repo="ghcr.io/x"))
+def test_the_pinned_helm_is_checked(tmp_path):
+  """A download whose digest is not the pinned one is not run."""
+  import io
+  import tarfile as tf
+  buf = io.BytesIO()
+  with tf.open(fileobj=buf, mode="w:gz") as tar:
+    data = b"#!/bin/sh\n"
+    info = tf.TarInfo("linux-amd64/helm")
+    info.size = len(data)
+    tar.addfile(info, io.BytesIO(data))
+  blob = buf.getvalue()
+
+  class Reply(io.BytesIO):
+    def __enter__(self):
+      return self
+
+    def __exit__(self, *exc):
+      return False
+  with pytest.raises(build.StepFailed, match="sha256"):
+    build.fetch_helm(tmp_path, "amd64", opener=lambda url: Reply(blob))
+  digest = build.hashlib.sha256(blob).hexdigest()
+  old = build.HELM_SHA256["amd64"]
+  build.HELM_SHA256["amd64"] = digest
+  try:
+    helm = build.fetch_helm(tmp_path, "amd64", opener=lambda url: Reply(blob))
+  finally:
+    build.HELM_SHA256["amd64"] = old
+  assert helm.read_bytes() == data and helm.stat().st_mode & 0o111
+def test_helm_arch():
+  """get.helm.sh names architectures as Go does."""
+  assert build.helm_arch("x86_64") == "amd64"
+  assert build.helm_arch("aarch64") == "arm64"
+  with pytest.raises(build.StepFailed):
+    build.helm_arch("riscv64")

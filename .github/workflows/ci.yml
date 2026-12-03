@@ -37,8 +37,11 @@ jobs:
           python3 -m venv /opt/fwl-venv
           /opt/fwl-venv/bin/pip install -e "fwl[dev]"
 
+      # chart: the Helm chart linted, held to deploy/k8s/f-cni.yaml and
+      # to kubectl f with a pinned helm (ci/build.py HELM_VERSION), and
+      # packaged into dist/ beside the .deb.
       - name: Test, then package
-        run: python3 ci/build.py test package --python /opt/fwl-venv/bin/python
+        run: python3 ci/build.py test chart package --python /opt/fwl-venv/bin/python
 
       - uses: actions/upload-artifact@v4
         with:
