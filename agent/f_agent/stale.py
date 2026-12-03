@@ -20,7 +20,9 @@ so this module does, for as long as it lasts:
   * an ERROR line naming the reason and the policies, once per state.
 
 FQDNPolicies (fqdn.py) are policies of the same pass and are counted
-and named alike, with `FQDNPolicyNotEnforced` on each.
+and named alike, with `FQDNPolicyNotEnforced` on each; so are
+FirewallPolicies (firewall.py), cluster-scoped, with
+`FirewallPolicyNotEnforced` (their Events in the namespace `default`).
 
 Back in force: the gauges return to 0, a Normal Event
 `NetworkPolicyEnforced` goes on the Node, and the log says so.
@@ -46,6 +48,8 @@ MAX_NAMED = 50
 
 # How an FQDNPolicy's key is told from a NetworkPolicy's in one state.
 FQDN = "fqdn:"
+# And a FirewallPolicy's, which has no namespace.
+FIREWALL = "fw:"
 
 # What a stale reason means, for the Event and the log line.
 REASONS = {
@@ -90,6 +94,9 @@ class PolicyHealth:
     current = {k: spec_digest(p) for k, p in cluster.policies.items()}
     current.update({FQDN + k: spec_digest(p) for k, p in
                     (getattr(cluster, "fqdn_policies", None) or {}).items()})
+    current.update({FIREWALL + k: spec_digest(p) for k, p in
+                    (getattr(cluster, "firewall_policies", None)
+                     or {}).items()})
     if in_force:
       self._in_force(current)
       return []
@@ -156,11 +163,16 @@ class PolicyHealth:
       if key.startswith(FQDN):
         kind, api = "FQDNPolicy", "f.einheit.dev/v1alpha1"
         key = key[len(FQDN):]
-      namespace, name = key.split("/", 1)
+      if key.startswith(FIREWALL):
+        kind, api = "FirewallPolicy", "f.einheit.dev/v1alpha1"
+        namespace, name = "default", key[len(FIREWALL):]
+        involved = {"apiVersion": api, "kind": kind, "name": name}
+      else:
+        namespace, name = key.split("/", 1)
+        involved = {"apiVersion": api, "kind": kind,
+                    "namespace": namespace, "name": name}
       self._event(
-        namespace,
-        {"apiVersion": api, "kind": kind, "namespace": namespace,
-         "name": name},
+        namespace, involved,
         "Warning", f"{kind}NotEnforced",
         f"f-agent on node {self.node_name}: {why}; this {kind} "
         + ("was deleted and is still enforced there" if gone

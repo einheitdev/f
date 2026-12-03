@@ -127,6 +127,7 @@ import hashlib
 import ipaddress
 import json
 
+from f_agent import firewall as fwpol
 from f_agent import fqdn
 from f_agent import identity as ids
 from f_agent import labels
@@ -412,6 +413,10 @@ class Plan:
   # and how many entries each Services table wanted.
   dropped: tuple = ()
   wanted: dict = dataclasses.field(default_factory=dict)
+  # FirewallPolicies (firewall.py) in this node's text: name -> digest;
+  # and those in force that it leaves out, name -> why.
+  firewall: dict = dataclasses.field(default_factory=dict)
+  firewall_skipped: dict = dataclasses.field(default_factory=dict)
 
   @property
   def text_hash(self):
@@ -667,7 +672,8 @@ def _table(name, kind, max_entries, table_dir, valued=False, extra=""):
           f"  source = \"{table_dir}/{name}.txt\"\n  writable = true\n}}\n")
 
 def render(config, dual=False, origins=False, affinity=False, blocks=(),
-           blocks_in=None, blocks_eg=None, sizes=None, fqdn_on=False):
+           blocks_in=None, blocks_eg=None, sizes=None, fqdn_on=False,
+           firewall=()):
   """The policy text. Deterministic: the same inputs, the same bytes.
 
   No NetworkPolicy appears in it: what they allow is the contents of
@@ -693,7 +699,10 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
   it does not name has its floor. `fqdn_on`: some FQDNPolicy exists
   (fqdn.py), so the pods' @tc_egress observes DNS answers and their
   egress check reads what was learned; without it the text is what it
-  was before FQDNPolicies existed.
+  was before FQDNPolicies existed. `firewall`: the FirewallPolicies in
+  force on this node (firewall.Embedded, in order of name), whose rules
+  open each hook they have a block for, before everything else the hook
+  checks; without any the text is what it was before they existed.
   """
   sizes = sizes or {}
 
@@ -782,6 +791,8 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
     if dual:
       out.append(_table("dns_servers6", "cidr6", DNS_SERVERS_MAX,
                         config.table_dir))
+  for fw in firewall:
+    out += fw.declarations(config.table_dir, SELECTOR_MAX)
   out.append(_table("iso_in", "ident", SELECTOR_MAX, config.table_dir))
   out.append(_table("iso_eg", "ident", SELECTOR_MAX, config.table_dir))
   out.append(_table("pol_in", "policy", POLICY_MAX, config.table_dir))
@@ -838,6 +849,7 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
       "",
       f"@tc_ingress({UPLINK_ZONE})",
     ]
+    out += _firewall_lines(firewall, fwpol.HOST_ZONE, "tc_ingress")
     if config.wireguard:
       # The rules read a NodePort's packet after it is given its backend,
       # and a masqueraded flow's reply after it is given its pod back.
@@ -854,6 +866,9 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
       "allow",
       "",
       f"@tc_egress({UPLINK_ZONE})",
+    ]
+    out += _firewall_lines(firewall, fwpol.HOST_ZONE, "tc_egress")
+    out += [
       "allow",
       "",
     ]
@@ -871,6 +886,9 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
     "# ingress policy, before conntrack admits the flow. Both read the",
     "# backend of a Service, never its ClusterIP.",
     f"@tc_ingress({config.zone})",
+  ]
+  out += _firewall_lines(firewall, fwpol.POD_ZONE, "tc_ingress")
+  out += [
     "allow if conntrack(pkt).state in [established, related]",
   ]
   # An FQDNPolicy's names: the class of what the pod was told about the
@@ -896,6 +914,7 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
     "# is always allowed (kubelet probes).",
     f"@tc_egress({config.zone})",
   ]
+  out += _firewall_lines(firewall, fwpol.POD_ZONE, "tc_egress")
   if fqdn_on:
     trusted = "pkt.src_ip in dns_servers" + (
       " or pkt.src_ip6 in dns_servers6" if dual else "")
@@ -917,6 +936,18 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
                       families, blocks_in)
   out += ["allow", ""]
   return "\n".join(out)
+
+def _firewall_lines(firewall, zone, hook):
+  """The FirewallPolicies' rules for one hook, in order of name: they
+  only take traffic away, so what follows them decides the rest
+  (firewall.py, "How it composes")."""
+  out = []
+  for fw in firewall:
+    lines = fw.lines(zone, hook)
+    if lines:
+      out += [f"# FirewallPolicy {fw.name}: @{hook}({zone}), before the "
+              "checks below"] + lines
+  return out
 
 # ---------------------------------------------------------------------------
 # The whole translation
@@ -1099,10 +1130,35 @@ def _fqdn_tables(cluster, config, dual, terms, subjects, classes, members,
   out |= fqdn.dns_entries(sorted(isolated), sorted(dns_ids))
   return out
 
+def _node_firewall(cluster, config, dual, firewall):
+  """(policies for this node's text, {name: why} of those left out).
+
+  A policy is put on the nodes its nodeSelector selects. One with
+  `uplink` blocks needs the node's uplink zone, which the node has with
+  masquerade, NodePorts or WireGuard (has_uplink); without it the
+  policy is left out whole rather than enforced in part."""
+  me = cluster.nodes.get(config.node_name)
+  node_labels = getattr(me, "labels", None) or {}
+  keep, skipped = [], {}
+  for fw in firewall:
+    if not fw.selects_node(node_labels):
+      continue
+    if fwpol.HOST_ZONE in fw.zones() and not has_uplink(config, dual):
+      skipped[fw.name] = (
+        "it has uplink blocks, and this node's policy has no uplink zone "
+        "(masquerade, nodeports and encryption are all off)")
+      continue
+    keep.append(fw)
+  return keep, skipped
+
 def translate(cluster, allocator, config, extra_pod_ips=None,
               numbers=None, extra_pod_ips6=None, planner=None, sizes=None,
-              resize=True):
+              resize=True, firewall=None):
   """Translate a cluster snapshot into a Plan, allocating identities.
+
+  `firewall` is the FirewallPolicies in force (firewall.Embedded, as
+  the agent's firewall.Registry resolved them); None checks the
+  cluster's as a node with no history would (firewall.py).
 
   `numbers` numbers the Service frontends (services.Numbers); a fresh,
   unsaved one when None. `extra_pod_ips6` are the IPv6 addresses of
@@ -1265,6 +1321,27 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
   if 6 in blocks:
     tables["cidrcache6"] = {f"{p}={i}" for p, i in cidrs6.items()}
     roles["cidrcache6"] = "cidrcache"
+  if firewall is None:
+    firewall = (fwpol.resolve_for_model(cluster).in_force()
+                if getattr(cluster, "firewall_policies", None) else [])
+  fw_here, fw_skipped = _node_firewall(cluster, config, dual, firewall)
+  for fw in fw_here:
+    # The policy's selector: the identities of the pods it selects, and
+    # the node's own where it has uplink blocks (the uplink is attached
+    # as the host).
+    sel = PodSel.make(None, fw.pod_selector or {}, fw.ns_selector or {})
+    members = set()
+    if fw.pod_selector is not None:
+      members = {str(i) for k, i in universe.items() if sel.matches(k)}
+    if fwpol.HOST_ZONE in fw.zones():
+      members.add(str(ids.HOST))
+    tables[fw.prefix] = members
+    roles[fw.prefix] = "selector"
+    for t in fw.tables:
+      if not t.learned:
+        name = fw.table_name(t.name)
+        tables[name] = set(t.entries)
+        roles[name] = t.role
   for direction, name in (("Ingress", "iso_in"), ("Egress", "iso_eg")):
     members = {str(ids.INIT)}
     for key, ident in universe.items():
@@ -1305,10 +1382,12 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
                 affinity="svc_affinity" in svc_tables, blocks=blocks,
                 blocks_in=families_of(ingress_terms),
                 blocks_eg=families_of(egress_terms), sizes=planner.sizes,
-                fqdn_on=fqdn_on)
+                fqdn_on=fqdn_on, firewall=fw_here)
   return Plan(text=text, tables=tables, roles=roles,
               selectors={n: s.describe() for n, s in selectors.items()},
               pod_idents=pod_idents, warnings=warnings,
               identities={i: k.to_json() for k, i in universe.items()},
               sizes=dict(planner.sizes), dropped=planner.dropped,
-              wanted=dict(planner.wanted))
+              wanted=dict(planner.wanted),
+              firewall={fw.name: fw.digest for fw in fw_here},
+              firewall_skipped=fw_skipped)

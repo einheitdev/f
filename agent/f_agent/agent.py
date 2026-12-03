@@ -43,6 +43,7 @@ import time
 from f_agent import drops as drop_events
 from f_agent import events as kevents
 from f_agent import fdctl
+from f_agent import firewall
 from f_agent import fqdn
 from f_agent import healthcheck
 from f_agent import identity as ids
@@ -78,10 +79,13 @@ RESOURCES = (
    model.EndpointSlice, "slices"),
   # f's own (fqdn.py). Optional: a cluster without the CRD has none.
   ("fqdnpolicies", fqdn.API_PATH, fqdn.FQDNPolicy, "fqdn_policies"),
+  # FirewallPolicy (firewall.py), cluster-scoped. Optional too.
+  ("firewallpolicies", firewall.API_PATH, firewall.FirewallPolicy,
+   "firewall_policies"),
 )
 
 # The resources whose CRD may not be installed: a 404 lists as empty.
-OPTIONAL = frozenset({"fqdnpolicies"})
+OPTIONAL = frozenset({"fqdnpolicies", "firewallpolicies"})
 
 class Store:
   """The cluster, kept from informer events. Thread-safe."""
@@ -140,7 +144,8 @@ class Agent:
                numbers=None, ipv6_forwarding=node.ensure_ipv6_forwarding,
                health=None, taints=None, pod_cidrs=None, events=None,
                monotonic=time.monotonic, policy_health=None, wg=None,
-               wg_publisher=None, state=None):
+               wg_publisher=None, state=None, firewall_registry=None,
+               firewall_health=None):
     self.args = args
     self.fd = fd
     self.store = store
@@ -207,6 +212,15 @@ class Agent:
     # WireGuard device and annotations without encryption, the VXLAN
     # device with it.
     self.wg_cleared = False
+    # FirewallPolicies (firewall.py): which version of each is in force
+    # -- the last that passed its own tests, kept across restarts in the
+    # state directory -- and saying so when one is refused.
+    state_dir = getattr(args, "state_dir", None)
+    self.firewall = firewall_registry if firewall_registry is not None else (
+      firewall.Registry(os.path.join(state_dir, "firewall.json")
+                        if state_dir else None))
+    self.firewall_health = firewall_health if firewall_health is not None \
+      else firewall.Health(self.stats, getattr(args, "node_name", ""))
     # What GET /status reports (status.py): set as each pass learns it.
     config = getattr(reconciler, "config", None)
     self.state = state if state is not None else node_status.NodeState(
@@ -252,10 +266,11 @@ class Agent:
       self.planner.reset()
       self.next_full = self.monotonic() + getattr(self.args, "full_resync",
                                                   300.0)
+    fw = self.firewall.resolve(cluster)
     plan = translate.translate(cluster, self.allocator, self.rec.config,
                                extra, numbers=self.numbers,
                                extra_pod_ips6=extra6, planner=self.planner,
-                               sizes=self._sizes())
+                               sizes=self._sizes(), firewall=fw.in_force())
     failed = getattr(self.rec, "resize_failed", None)
     if failed is not None and failed(plan):
       # fwl or fd refused the policy that resizes a Services table (the
@@ -265,8 +280,12 @@ class Agent:
                                  extra, numbers=self.numbers,
                                  extra_pod_ips6=extra6,
                                  planner=self.planner,
-                                 sizes=self._sizes(), resize=False)
+                                 sizes=self._sizes(), resize=False,
+                                 firewall=fw.in_force())
     self.report_dropped(cluster, plan)
+    skipped = getattr(plan, "firewall_skipped", None) or {}
+    self.firewall_health.observe(fw, skipped)
+    self.state.set("firewall", firewall.facts(fw, skipped))
     # IPv6 NodePorts and masquerade: the node's IPv6 InternalIP is the
     # uplink's too, and the source both translate an IPv6 packet to.
     config = self.rec.config
@@ -1168,6 +1187,11 @@ def main(argv=None):
   if argv[:1] == ["explain"]:
     from f_agent import explain  # noqa: PLC0415 - imports the compiler
     return explain.cli(argv[1:])
+  if argv[:1] == ["simulate"]:
+    from f_agent import explain  # noqa: PLC0415 - imports the compiler
+    return explain.simulate_cli(argv[1:])
+  if argv[:1] == ["firewall"]:
+    return firewall.cli(argv[1:])
   args = build_parser().parse_args(argv)
   logging.basicConfig(
     level=logging.DEBUG if args.verbose else logging.INFO,
@@ -1292,6 +1316,8 @@ def main(argv=None):
                                              args.pod_cidr_size)
                            if args.pod_cidr_pool else None),
                 policy_health=stale.PolicyHealth(
+                  rec.stats, args.node_name, post=stale.poster(client)),
+                firewall_health=firewall.Health(
                   rec.stats, args.node_name, post=stale.poster(client)),
                 wg=wireguard.Device(args.wireguard_key, args.wireguard_port),
                 wg_publisher=wireguard.Publisher(client, args.node_name))

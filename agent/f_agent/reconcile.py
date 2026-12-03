@@ -94,7 +94,7 @@ def _norm(role, entry):
     text = entry.strip()
     key, value = text.split("=", 1) if "=" in text else text.split(None, 1)
     return _norm_frontend(key.strip()), value.strip()
-  if role == "cluster":
+  if role in ("cluster", "fw_addr"):
     return str(ipaddress.ip_network(entry.strip(), strict=False)), None
   if role == "nodes":
     text = entry.strip()
@@ -219,7 +219,7 @@ _VALUED = ("ipcache", "cidrcache", "service", "nodes", "origin",
 # way to it. The node map goes in before them: a pod on a new node is
 # reachable through the tunnel before anything names it.
 _ROLE_ORDER = {"nodes": -2, "cluster": -1, "selector": 0, "policy": 0,
-               "names": 0,
+               "names": 0, "fw_addr": 0, "fw_port": 0,
                "iso": 1,
                "backend": 2, "origin": 3, "affinity": 3, "service": 4,
                "cidrcache": 5,
@@ -693,8 +693,8 @@ class Reconciler:
              "in_force": False, "stale_reason": None}
     if self.loaded is None or plan.text_hash != self.loaded["text_hash"]:
       reason = ("first policy" if self.loaded is None
-                else "the node's configuration or the cluster's Service "
-                "features changed")
+                else "the node's configuration, the cluster's Service "
+                "features or its FirewallPolicies changed")
       stats["compiled"] = self.change_policy(plan, reason)
       if self.loaded is None:
         stats["stale_reason"] = (self.failure or ("compile_failed", ""))

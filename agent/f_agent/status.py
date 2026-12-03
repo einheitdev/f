@@ -4,8 +4,9 @@
 has an answer that is not a reading of logs. The facts are the ones the
 agent already keeps for its metrics, its Events and its log -- whether
 fd answers, when a pass last brought fd to the cluster, whether the
-NetworkPolicies are in force and which are not, the Services left out
-of the tables, the WireGuard peers -- gathered in one place:
+NetworkPolicies are in force and which are not, the FirewallPolicies
+refused, the Services left out of the tables, the WireGuard peers --
+gathered in one place:
 
   * `GET /status` beside `/metrics` on the agent's metrics port;
   * `f-agent status` in the agent's container, which asks that
@@ -61,6 +62,7 @@ class NodeState:
       "policy": {"in_force": None, "network_policies": 0,
                  "stale_reason": None, "not_in_force": []},
       "services": {"total": 0, "unprogrammed": []},
+      "firewall": {"policies": 0, "enforced": [], "refused": []},
       "wireguard": None,
     }
 
@@ -110,6 +112,13 @@ def problems(doc):
       + (policy.get("stale_reason") or "unknown") + ")"
       + (f": {', '.join(names[:10])}" if names else "")
       + (f" and {len(names) - 10} more" if len(names) > 10 else ""))
+  refused = (doc.get("firewall") or {}).get("refused") or []
+  if refused:
+    out.append(
+      f"{len(refused)} FirewallPolicies are not in force as written: "
+      + "; ".join(f"{r.get('name')} ({r.get('reason')}; in force: "
+                  f"{r.get('in_force')})" for r in refused[:5])
+      + (f" and {len(refused) - 5} more" if len(refused) > 5 else ""))
   unprogrammed = (doc.get("services") or {}).get("unprogrammed") or []
   if unprogrammed:
     out.append(f"{len(unprogrammed)} Services are not translated (the "

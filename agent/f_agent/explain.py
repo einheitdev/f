@@ -47,6 +47,7 @@ import os
 import sys
 
 from f_agent import fqdn
+from f_agent import firewall
 from f_agent import identity as ids
 from f_agent import translate
 
@@ -273,11 +274,14 @@ def table_data(tables, roles):
       out[name] = sorted(entries)
   return out
 
-def model_views(cluster, config, allocator_for=None, only=None):
+def model_views(cluster, config, allocator_for=None, only=None,
+                firewall_policies=None):
   """{node: NodeView} modelled for every node of `cluster` (or those in
   `only`). `allocator_for(node)` numbers a node's identities; a fresh
   allocator per node when None (native routing), which a tunnel cannot
-  have: with one, one allocator numbers every node."""
+  have: with one, one allocator numbers every node.
+  `firewall_policies`: the FirewallPolicies in force (firewall.Embedded);
+  None checks the cluster's as an agent with no history would."""
   shared = ids.Allocator()
   out = {}
   for name in sorted(cluster.nodes):
@@ -288,7 +292,8 @@ def model_views(cluster, config, allocator_for=None, only=None):
       alloc = allocator_for(name)
     else:
       alloc = shared if config.tunnel else ids.Allocator()
-    plan = translate.translate(cluster, alloc, cfg)
+    plan = translate.translate(cluster, alloc, cfg,
+                               firewall=firewall_policies)
     out[name] = NodeView.from_plan(name, plan, cfg)
   return out
 
@@ -513,6 +518,7 @@ class _NodeState:
     program = fwl.analyzer.analyze(fwl.parser.parse(view.text))
     self.blocks = {}
     self.rules = {}
+    lines = view.text.split("\n")
     for zp in program.programs:
       if not zp.hook.is_tc:
         continue
@@ -525,6 +531,11 @@ class _NodeState:
       for i, r in enumerate(zp.rules):
         e = fwl.rulemeta.rule_entry(i, r)
         metas[i] = {"index": i, "line": e["line"], "text": e["text"]}
+        # A FirewallPolicy's rule: the comment above it names the policy
+        # and the rule as written there.
+        fw = firewall.origin(lines, e["line"])
+        if fw is not None:
+          metas[i]["firewall"] = fw
       if zp.default is not None:
         metas[fwl.drop_abi.RULE_DEFAULT] = {
           "index": "default", "line": zp.default.span.line,
@@ -670,7 +681,8 @@ class Explainer:
     metas = st.rules[(zone, hook)]
     if res.rule is not None and res.rule in metas:
       m = dict(metas[res.rule])
-      m["meaning"] = meaning(m["text"])[1]
+      m["meaning"] = (_firewall_meaning(m["firewall"]) if "firewall" in m
+                      else meaning(m["text"])[1])
       m["policy_id"] = f"0x{st.policy_id:08x}"
       hop.rule = m
     hop.checks, hop.why = self._reasons(st, metas, trace)
@@ -703,6 +715,11 @@ class Explainer:
       kind, sentence = meaning(m["text"])
       checks.append({"rule": idx, "line": m["line"], "text": m["text"],
                      "matched": matched})
+      if "firewall" in m:
+        checks[-1]["firewall"] = m["firewall"]
+        if matched:
+          why.append(_firewall_meaning(m["firewall"]) + ": matched")
+        continue
       events = by_rule.get(idx, [])
       if kind in ("egress", "ingress", "ingress_at_sender"):
         text, data = _policy_reason(kind, sentence, events, prov, matched)
@@ -895,6 +912,12 @@ class Explainer:
       "as established wherever its first packet was; a ClientIP-affine "
       "client may be held to another backend than the one shown.",
     ]
+    if getattr(self.cluster, "firewall_policies", None):
+      out.append(
+        "A FirewallPolicy's state starts empty: what its rules remembered "
+        "(a learned ban), its rate limits' buckets and its counters are "
+        "not read from the node. A source banned there now reads as not "
+        "banned here.")
     if getattr(self.cluster, "fqdn_policies", None):
       out.append(
         "What DNS has told the pods is not modelled: an address an "
@@ -915,6 +938,13 @@ class Explainer:
                  "write there from the same cluster snapshot, not that "
                  f"node's own files; {numbering}.")
     return out
+
+def _firewall_meaning(fw):
+  """The words for a FirewallPolicy's rule in the node's policy."""
+  which = ("its default" if fw["index"] == "default"
+           else f"its rule {fw['index']}")
+  return (f"FirewallPolicy {fw['policy']}, {which} (line {fw['line']} of "
+          f"its program: {fw['text']})")
 
 _STAGES = {
   "source_check": "the source check refused it: the pod sent from an "
@@ -1112,7 +1142,8 @@ def read_local_view(config, compiled_dir, state_dir, record_dir=None,
           line = line.split("#", 1)[0].strip()
           if line:
             entries.append(" ".join(line.split()))
-    except (OSError, KeyError):
+    except (OSError, KeyError, TypeError):
+      # A learned table has no file: what its rules wrote is the map's.
       pass
     raw[name] = entries
   tables = table_data(raw, roles)
@@ -1270,5 +1301,201 @@ def cli(argv=None, out=sys.stdout, err=sys.stderr, gather_fn=gather,
   if args.json:
     print(json.dumps(report.to_json(), indent=2, sort_keys=True), file=out)
   else:
+    print(format_report(report), file=out)
+  return 0 if report.verdict == "allowed" else 1
+
+# ---------------------------------------------------------------------------
+# f-agent simulate: the same walk, with the policies proposed
+# ---------------------------------------------------------------------------
+
+def _dropping_hop(leg):
+  return next((h for h in reversed(leg.hops) if h.verdict == "drop"),
+              leg.hops[-1] if leg.hops else None)
+
+def decided(report):
+  """Which policy decided: for each leg that did not get through, the
+  FirewallPolicy rule or the NetworkPolicy check that stopped it (or
+  the stage before the rules); for a connection that got through, the
+  NetworkPolicy rules that admitted it."""
+  out = []
+  for leg in report.legs:
+    if leg.delivered:
+      continue
+    entry = {"leg": leg.name, "outcome": leg.outcome}
+    hop = _dropping_hop(leg)
+    if hop is None:
+      entry.update(by="route", detail=leg.detail)
+      out.append(entry)
+      continue
+    entry.update(node=hop.node, hook=f"{hop.zone} {hop.hook}")
+    fw = (hop.rule or {}).get("firewall")
+    pol = next((c["policy"] for c in hop.checks
+                if c.get("matched") and c.get("policy")), None)
+    if fw is not None:
+      entry.update(by="FirewallPolicy", policy=fw["policy"],
+                   rule=fw["index"], line=fw["line"], text=fw["text"])
+    elif pol is not None:
+      entry.update(by="NetworkPolicy", check=pol["check"],
+                   isolated_by=pol["isolated_by"], missing=pol["missing"])
+    else:
+      entry.update(by=hop.decided_by,
+                   detail=(hop.rule or {}).get("meaning")
+                   or (hop.why[0] if hop.why else leg.detail))
+    out.append(entry)
+  if not out:
+    admitted = []
+    for leg in report.legs:
+      for h in leg.hops:
+        for c in h.checks:
+          for a in (c.get("policy") or {}).get("admitted_by") or ():
+            if a not in admitted:
+              admitted.append(a)
+    out.append({"leg": "both", "outcome": "allowed", "by": "admitted",
+                "admitted_by": admitted})
+  return out
+
+def format_decided(entries):
+  """`decided` for a person, one line each."""
+  lines = []
+  for e in entries:
+    where = f" at {e['node']} {e['hook']}" if e.get("node") else ""
+    if e["by"] == "FirewallPolicy":
+      which = ("its default" if e["rule"] == "default"
+               else f"its rule {e['rule']}")
+      lines.append(f"{e['leg']}: decided by FirewallPolicy {e['policy']}, "
+                   f"{which} (line {e['line']}: {e['text']}){where}")
+    elif e["by"] == "NetworkPolicy":
+      by = ", ".join(e["isolated_by"]) or "?"
+      lines.append(f"{e['leg']}: decided by NetworkPolicy ({e['check']} "
+                   f"check{where}): isolated by {by}, and none of their "
+                   "rules admits it")
+    elif e["by"] == "admitted":
+      by = ", ".join(e["admitted_by"]) or ("no NetworkPolicy isolates "
+                                           "either end")
+      lines.append(f"allowed: no FirewallPolicy dropped it; admitted by "
+                   f"{by}")
+    else:
+      lines.append(f"{e['leg']}: decided by {e['by']}{where}: "
+                   f"{e.get('detail')}")
+  return "\n".join(lines)
+
+def _firewall_states(res, names=None):
+  """{name: what the agent would do with it} for `names` (all when
+  None)."""
+  out = {}
+  for name, st in sorted(res.status.items()):
+    if names is not None and name not in names:
+      continue
+    out[name] = {"state": st.state, "reason": st.reason,
+                 "tests": list(st.tests)}
+  return out
+
+def format_states(states):
+  """The FirewallPolicies' states for a person."""
+  lines = []
+  for name, st in states.items():
+    if st["state"] == "enforced":
+      passed, total = st["tests"]
+      lines.append(f"FirewallPolicy {name}: in force ({passed} of {total} "
+                   "of its tests pass)")
+    elif st["state"] == "previous":
+      lines.append(f"FirewallPolicy {name}: REFUSED, the version in force "
+                   f"stays: {st['reason']}")
+    else:
+      lines.append(f"FirewallPolicy {name}: REFUSED, not in force: "
+                   f"{st['reason']}")
+  return "\n".join(lines)
+
+def simulate_parser():
+  """`f-agent simulate`'s command line: explain's, and the proposal."""
+  ap = build_parser()
+  ap.prog = "f-agent simulate"
+  ap.description = (
+    "What would happen to a packet, and which policy would decide, with "
+    "the cluster's policies as they are or with FirewallPolicies "
+    "proposed (--policy) or removed (--without): fwl's interpreter over "
+    "every hook, no packet sent. A proposed policy is checked first, as "
+    "the agent checks it; one that fails is reported, and the answer is "
+    "what the nodes would then enforce.")
+  ap.add_argument("--policy", action="append", default=[],
+                  metavar="FILE",
+                  help="a YAML or JSON file of FirewallPolicies to add or "
+                  "replace (repeatable; - is standard input)")
+  ap.add_argument("--without", action="append", default=[],
+                  metavar="NAME",
+                  help="a FirewallPolicy to leave out (repeatable)")
+  return ap
+
+def simulate_cli(argv=None, out=None, err=None, gather_fn=gather,
+                 fwl=None, stdin=None):
+  """`f-agent simulate`: 0 allowed, 1 not, 2 cannot answer."""
+  out, err = out or sys.stdout, err or sys.stderr
+  stdin = stdin or sys.stdin
+  args = simulate_parser().parse_args(argv)
+  proposals = []
+  for f in args.policy:
+    try:
+      text = stdin.read() if f == "-" else open(f, encoding="utf-8").read()
+      proposals += firewall.load_documents(text)
+    except (OSError, ValueError) as exc:
+      print(f"f-agent simulate: {f}: {exc}", file=err)
+      return 2
+  if args.policy and not proposals:
+    print("f-agent simulate: no FirewallPolicy in "
+          + ", ".join(args.policy), file=err)
+    return 2
+  changed = bool(proposals or args.without)
+  if changed:
+    # The nodes' running policies are not the proposal's: model them all.
+    args.model_only = True
+  try:
+    cluster, views = gather_fn(args)
+    if not views:
+      raise ExplainError("the cluster has no nodes")
+    # What the agents have in force now: a proposal refused leaves that.
+    reg = firewall.Registry()
+    reg.resolve(cluster)
+    touched = None
+    if changed:
+      cluster = dataclasses.replace(
+        cluster, firewall_policies=dict(cluster.firewall_policies))
+      touched = set()
+      for obj in proposals:
+        p = firewall.FirewallPolicy.from_api(obj)
+        cluster.firewall_policies[p.name] = p
+        touched.add(p.name)
+      for name in args.without:
+        if cluster.firewall_policies.pop(name, None) is None:
+          raise ExplainError(f"no FirewallPolicy {name} to leave out")
+    res = reg.resolve(cluster)
+    if changed:
+      config = next(iter(views.values())).config
+      views = model_views(cluster, config,
+                          firewall_policies=res.in_force())
+    family = args.family
+    src = resolve(cluster, args.src, family)
+    if family is None and src.kind == "ip":
+      family = _family_of(src.address)
+    dst = resolve(cluster, args.dst, family or (
+      _family_of(src.address) if src.kind != "svc" else None))
+    report = Explainer(cluster, views, fwl).explain(
+      src, dst, sport=args.sport, reply=not args.no_reply)
+  except ExplainError as exc:
+    print(f"f-agent simulate: {exc}", file=err)
+    return 2
+  states = _firewall_states(res, touched)
+  why = decided(report)
+  if args.json:
+    print(json.dumps({"report": report.to_json(), "decided": why,
+                      "firewall": states, "proposed": sorted(touched or ()),
+                      "without": list(args.without)},
+                     indent=2, sort_keys=True), file=out)
+  else:
+    if states:
+      print(format_states(states), file=out)
+    for name in args.without:
+      print(f"FirewallPolicy {name}: left out", file=out)
+    print(format_decided(why), file=out)
+    print("", file=out)
     print(format_report(report), file=out)
   return 0 if report.verdict == "allowed" else 1

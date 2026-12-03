@@ -167,6 +167,9 @@ class Node:
   # listens on. Nothing that compares nodes looks at them either.
   wg_key: str = dataclasses.field(default="", compare=False)
   wg_endpoint: str = dataclasses.field(default="", compare=False)
+  # The node's labels: what a FirewallPolicy's nodeSelector reads
+  # (firewall.py). The translation reads them every pass.
+  labels: dict = dataclasses.field(default_factory=dict, compare=False)
 
   @classmethod
   def from_api(cls, obj):
@@ -195,7 +198,8 @@ class Node:
     return cls(name=meta.get("name", ""), internal_ips=addrs, pod_cidr=cidr,
                internal_ips6=addrs6, pod_cidr6=cidr6, taints=taints,
                wg_key=notes.get(WG_KEY_ANNOTATION, "") or "",
-               wg_endpoint=notes.get(WG_ENDPOINT_ANNOTATION, "") or "")
+               wg_endpoint=notes.get(WG_ENDPOINT_ANNOTATION, "") or "",
+               labels=dict(meta.get("labels") or {}))
 
 @dataclasses.dataclass
 class Policy:
@@ -443,6 +447,9 @@ class Cluster:
   slices: dict = dataclasses.field(default_factory=dict)
   # f.einheit.dev FQDNPolicies (fqdn.py), by namespace/name.
   fqdn_policies: dict = dataclasses.field(default_factory=dict)
+  # f.einheit.dev FirewallPolicies (firewall.py), by name: they are
+  # cluster-scoped.
+  firewall_policies: dict = dataclasses.field(default_factory=dict)
 
   def identity_key(self, pod):
     """The IdentityKey of `pod`."""
