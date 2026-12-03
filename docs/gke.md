@@ -20,6 +20,16 @@ f as the only CNI of a GKE Standard cluster: pods' addresses and routes, Network
 
 What you need: `gcloud` with the `gke-gcloud-auth-plugin`, `kubectl`, a project with the Kubernetes Engine API enabled, and the release manifest (`deploy/k8s/f-cni.yaml` of a release, or the repository's).
 
+**In one command**, once the cluster exists ([step 1](#1-the-cluster)):
+
+```
+$ kubectl f install --platform gke
+$ kubectl f status
+$ kubectl f connectivity test
+```
+
+`kubectl f install` ([kubernetes.md § In one command](kubernetes.md#in-one-command)) does step 2 -- the plugin directory, `routes: "0"`, `nodeports: "1"`, `cluster-cidrs` -- and waits until every node runs f and has lost the taint. It refuses a cluster running Dataplane V2 or Calico, and for a node pool whose nodes lack the taint it prints the `gcloud container node-pools update ... --node-taints` command; it changes nothing in Google Cloud. `status` and `connectivity test` are step 3. The steps below are what it does, and the reference.
+
 ### 1. The cluster
 
 ```
