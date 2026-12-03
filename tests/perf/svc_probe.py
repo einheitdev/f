@@ -17,6 +17,11 @@ library only; it talks to the API server with the pod's ServiceAccount.
     `--backend`) from a source port, closes, then connects to `--backend`
     directly from the same port; and, as a control, directly twice from
     other ports. Any CNI should complete all four.
+  policy: `--reps` times, creates a NetworkPolicy isolating the pods
+    labelled `probe=a` for ingress, admitting a label no pod has, and
+    times until `--backend` (probe-a's address) stops answering on
+    `--port`; then deletes it and times until it answers again
+    (kwok_scale.py).
 
 Prints one JSON object on stdout.
 """
@@ -38,12 +43,12 @@ SA = "/var/run/secrets/kubernetes.io/serviceaccount"
 class Api:
   """A minimal client for the Services of one namespace."""
 
-  def __init__(self, namespace):
+  def __init__(self, namespace, group="api/v1"):
     host = os.environ["KUBERNETES_SERVICE_HOST"]
     port = os.environ["KUBERNETES_SERVICE_PORT"]
     if ":" in host:
       host = f"[{host}]"
-    self.base = f"https://{host}:{port}/api/v1/namespaces/{namespace}"
+    self.base = f"https://{host}:{port}/{group}/namespaces/{namespace}"
     with open(f"{SA}/token", encoding="utf-8") as f:
       self.token = f.read().strip()
     self.ctx = ssl.create_default_context(cafile=f"{SA}/ca.crt")
@@ -268,10 +273,74 @@ def probe(api, args):
     time.sleep(1)
   return {"reps": reps, "timeout_s": args.timeout}
 
+def isolating_policy(name, selector):
+  """Returns a NetworkPolicy isolating `selector` for ingress.
+
+  Args:
+    name: Policy name.
+    selector: The pods it selects, a dict of labels.
+
+  Returns:
+    The NetworkPolicy, as a dict: it admits only a label no pod has.
+  """
+  return {
+      "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+      "metadata": {"name": name, "labels": {"cni-bench": "scale"}},
+      "spec": {"podSelector": {"matchLabels": selector},
+               "policyTypes": ["Ingress"],
+               "ingress": [{"from": [{"podSelector": {
+                   "matchLabels": {"cni-bench-nobody": "x"}}}]}]},
+  }
+
+def wait_gone(ip, port, deadline, clock=time.monotonic, probe=hello):
+  """Polls until a connection fails.
+
+  Args:
+    ip: Address.
+    port: Port.
+    deadline: Clock value to give up at.
+    clock: The clock.
+    probe: hello, or a stand-in.
+
+  Returns:
+    The clock value at the first failure, or None at deadline.
+  """
+  while clock() < deadline:
+    if probe(ip, port) is None:
+      return clock()
+    time.sleep(0.02)
+  return None
+
+def policy(api, args):
+  """Times a NetworkPolicy into force and out of it, `reps` times.
+
+  Args:
+    api: An Api on the networking.k8s.io group.
+    args: Parsed arguments (backend, port, reps, tag, timeout).
+
+  Returns:
+    The result, a dict with one entry per repetition.
+  """
+  reps = []
+  for k in range(args.reps):
+    name = f"probe-{args.tag}-{k}"
+    t0 = time.monotonic()
+    api.call("POST", "/networkpolicies",
+             isolating_policy(name, {"probe": "a"}))
+    t1 = wait_gone(args.backend, args.port, t0 + args.timeout)
+    t2 = time.monotonic()
+    api.call("DELETE", f"/networkpolicies/{name}")
+    t3 = wait_for(args.backend, args.port, None, t2 + args.timeout)
+    reps.append({"apply_s": None if t1 is None else t1 - t0,
+                 "remove_s": None if t3 is None else t3 - t2})
+    time.sleep(1)
+  return {"reps": reps, "timeout_s": args.timeout}
+
 def main(argv=None):
   """Parses arguments, runs one mode, prints JSON."""
   p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-  p.add_argument("mode", choices=["batch", "probe", "collide"])
+  p.add_argument("mode",
+                 choices=["batch", "probe", "collide", "policy"])
   p.add_argument("--namespace", default="cni-bench")
   p.add_argument("--prefix", default="scale")
   p.add_argument("--start", type=int, default=0)
@@ -290,6 +359,8 @@ def main(argv=None):
   args = p.parse_args(argv)
   if args.mode == "collide":
     out = collide(args)
+  elif args.mode == "policy":
+    out = policy(Api(args.namespace, "apis/networking.k8s.io/v1"), args)
   else:
     api = Api(args.namespace)
     out = batch(api, args) if args.mode == "batch" else probe(api, args)
