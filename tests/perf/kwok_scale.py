@@ -1361,7 +1361,12 @@ def main(argv=None):
                  "it reads it every pass)")
   args = p.parse_args(argv)
   if args.cmd == "report":
-    print(report(json.loads(pathlib.Path(args.file).read_text())))
+    doc = json.loads(pathlib.Path(args.file).read_text())
+    # A file of several runs ({"runs": {label: run}}), or one run.
+    for label, run in (doc.get("runs") or {"": doc}).items():
+      if label:
+        print(f"\n## {label}: {run.get('label', '')}\n")
+      print(report(run))
     return 0
   env = Env(args)
   if args.cmd == "up":

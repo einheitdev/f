@@ -292,8 +292,13 @@ def isolating_policy(name, selector):
                    "matchLabels": {"cni-bench-nobody": "x"}}}]}]},
   }
 
-def wait_gone(ip, port, deadline, clock=time.monotonic, probe=hello):
-  """Polls until a connection fails.
+def wait_gone(ip, port, deadline, clock=time.monotonic, probe=hello,
+              runs=3, timeout=0.25):
+  """Polls until connections time out `runs` times in a row.
+
+  A NetworkPolicy drops: a refused connect times out. One that fails
+  at once (a reset, a refusal) is something else, and one timeout on
+  its own can be a loaded node: neither counts.
 
   Args:
     ip: Address.
@@ -301,13 +306,24 @@ def wait_gone(ip, port, deadline, clock=time.monotonic, probe=hello):
     deadline: Clock value to give up at.
     clock: The clock.
     probe: hello, or a stand-in.
+    runs: Timeouts in a row that count as refused.
+    timeout: hello's timeout; a failure sooner than most of it is not
+      a timeout.
 
   Returns:
-    The clock value at the first failure, or None at deadline.
+    The clock value at the first of those timeouts, or None at deadline.
   """
+  first, seen = None, 0
   while clock() < deadline:
-    if probe(ip, port) is None:
-      return clock()
+    t = clock()
+    got = probe(ip, port)
+    if got is None and clock() - t >= 0.8 * timeout:
+      first = t if seen == 0 else first
+      seen += 1
+      if seen >= runs:
+        return first
+    else:
+      seen = 0
     time.sleep(0.02)
   return None
 

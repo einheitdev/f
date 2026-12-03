@@ -209,16 +209,36 @@ def test_svc_probe_isolating_policy():
   peer = p["spec"]["ingress"][0]["from"][0]["podSelector"]["matchLabels"]
   assert peer == {"cni-bench-nobody": "x"}
 
+class Clock:
+  """A clock a stand-in probe moves."""
+
+  def __init__(self):
+    self.t = 0.0
+
+  def __call__(self):
+    return self.t
+
 def test_svc_probe_wait_gone():
-  """wait_gone returns at the first failed connection, None at the
-  deadline."""
-  clock = iter(range(100)).__next__
-  answers = iter(["a", "a", None]).__next__
-  assert sp.wait_gone("ip", 1, 50, clock=clock,
-                      probe=lambda *_: answers()) == 3
-  clock = iter(range(100)).__next__
-  assert sp.wait_gone("ip", 1, 5, clock=clock,
-                      probe=lambda *_: "a") is None
+  """wait_gone returns when connections time out three times in a row,
+  at the first of them; a lone timeout or a fast failure is not a
+  refusal; None at the deadline."""
+  clock = Clock()
+  # (answer, seconds the attempt took)
+  script = iter([("a", 0.01), (None, 0.25), ("a", 0.01), (None, 0.001),
+                 (None, 0.25), (None, 0.25), (None, 0.25)])
+
+  def probe(*_):
+    answer, took = next(script)
+    clock.t += took
+    return answer
+  assert sp.wait_gone("ip", 1, 50, clock=clock, probe=probe) == (
+      pytest.approx(0.271))
+  clock = Clock()
+
+  def fast(*_):
+    clock.t += 0.01
+    return None
+  assert sp.wait_gone("ip", 1, 0.5, clock=clock, probe=fast) is None
 
 def test_svc_probe_policy(monkeypatch):
   """policy: create, wait to refuse, delete, wait to answer, per rep."""
