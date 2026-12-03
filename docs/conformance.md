@@ -44,6 +44,29 @@ Everything else in scope runs, including the specs for limits f documents, so th
 
 ## Results
 
+Run 2026-12-03, the master check after 0.9.0: master at `5c2cd3b` (FirewallPolicy and `f-agent simulate`; the WireGuard NodePort reply's handoff), Kubernetes v1.37.0, no kube-proxy, images built as the release workflow builds them (`ci/build.py image`): `f:kc` at `5c2cd3b` for the WireGuard cluster, `f:kc3` at `3eb346b` (with the two fixes below) for the native one.
+
+| cluster | NetworkPolicy | Services | DualStack |
+|---|---|---|---|
+| `--dual-stack --routing tunnel --encryption wireguard`, upgraded from 0.9.0 | 46/0 | 47/0 | 22/0 |
+| `--dual-stack`, `routing: native`, with two FirewallPolicies in force | 46/0 | 47/0 | 22/0 |
+
+Skipped as in the runs below (SCTP, `[Disruptive]`, three schedulable nodes). The native cluster ran the suites with the documented `ssh-guard` and `node-ssh` in force (the suites' pods are not selected; `node-ssh`'s uplink block runs on every packet reaching the worker).
+
+**The WireGuard NodePort reply.** The cluster was made with 0.9.0's manifest and images (`ghcr.io/einheitdev/f:0.9.0`), a backend pod on the worker behind a dual-stack NodePort (`externalTrafficPolicy: Cluster`), and a client in a container on kind's network that is no node, holding a stream (a line every 0.1 s) through the control-plane node's NodePort in each family and opening a new connection every 0.5 s in each; the worker's eth0 was captured in its own network namespace throughout. On 0.9.0 the replies' payload crossed that eth0 in the clear, as documented. Then master's manifest with `f:kc` was applied: the roll took 14 s, the longest gap in either stream was 0.1 s (the stream's own period), no connection dropped and all 244 new connections were answered; the replies were in the clear until the roll ended and encrypted from then on, the established connections included. Both nodes then published `f.einheit.dev/wireguard-handoff: on`. A capture of 45 s after that held 3362 WireGuard datagrams and not one reply byte in the clear, in either family; nothing of the flows (port 8080 or 30080, a pod address) appeared on eth0 at all, the only other IPv4 being the API server's (6443, node to node, which is not encrypted). A `rollout restart` of f under the same streams lost nothing either, with four reply segments in the clear while an agent restarted, as [kubernetes.md](kubernetes.md#encryption-between-nodes) says it does while a node does not hold the handoff.
+
+**FirewallPolicy.** On the native cluster, the documented `ssh-guard` (with a NetworkPolicy admitting only `role=client` pods to the SSH pod): a client's fifth SSH connection within a second was refused and so, from then on, was every port of that pod to it, while its neighbour pod stayed open to the same client, another client went on reaching the SSH pod, and a pod without the label stayed refused by the NetworkPolicy. A `spec.tables` change put a client in the blocklist with a table write and no compile. A version that fails its own test (`rate_limit(10, ...)`) was refused on both nodes with the ERROR line and a `FirewallPolicyRefused` Event from each, `f_agent_firewall_policies{state="previous"} 1`, the refusal in `/status` and `kubectl f status` (exit 1); the node's running text kept `rate_limit ( 3 , ...)`, including after the agent's pod was deleted and came back, and a ban learned before the change held across it. The documented `node-ssh` on the labelled worker dropped SSH from outside in both families, let a pod's through, and left the control-plane node alone. `kubectl f policy test` (with `--image` of these images) passed both and refused the failing version; `kubectl f simulate` answered with and without proposals, `--without`, and a refused proposal.
+
+The rate limit is per CPU ([kubernetes.md § Limits](kubernetes.md#limits-1)): on this 20-CPU host a client's SYNs landed on different CPUs' buckets now and then, so a ban took up to seven connections rather than five. That is documented, and is why the policy's own `.pkt` tests, not a count of connections, are the check of its logic.
+
+This check found three faults, fixed on branch `kindcheck`:
+
+- `kubectl f simulate` (and `explain`'s model of the other nodes) answered with no history: with `ssh-guard` changed to a version that fails its tests, every node kept the previous one in force, and simulate, with no proposal, said `REFUSED, not in force` and named NetworkPolicy for a drop the policy's blocklist made. The model now starts from the record of the node it runs on (`firewall.json`, read only) (`9c8e9a6`).
+- explain ran the uplink's hooks with no endpoint, while fd holds the uplink as the host, which is what a FirewallPolicy's uplink block is guarded by: simulate said SSH from outside to the worker was allowed while `node-ssh` dropped it (`3eb346b`).
+- The documented `node-ssh` read `pkt.src_ip` alone, so on a dual-stack node it left SSH over IPv6 open; adding an IPv6 rule of the same form drops each family's SSH from everywhere instead (a comparison on the absent address is false, its `not` true). The example now names each family's site with `allow if` and has IPv6 tests (`cd4aced`).
+
+### Earlier: the 0.9.0 release check
+
 Run 2026-12-03, the 0.9.0 release check: master at `7cc5760` with branch `rel090`'s fixes, Kubernetes v1.37.0, no kube-proxy, with **images built as the release workflow builds them** (`ci/build.py image`, amd64), `f:090rc4` and `f-compiler:090rc4`, rather than overlays on an earlier release.
 
 | cluster | NetworkPolicy | Services | DualStack |
