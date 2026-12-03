@@ -145,3 +145,61 @@ def test_a_stale_decision_is_cleared_at_start(tmp_path):
   uninstall.clear_stale(str(tmp_path))
   assert not (tmp_path / uninstall.DECISION).exists()
   uninstall.clear_stale(str(tmp_path))
+
+@pytest.mark.parametrize("marked", [True, False])
+@pytest.mark.parametrize("mode", [{"routing": "tunnel"},
+                                  {"encryption": "wireguard"}])
+def test_the_agent_does_not_put_routes_or_devices_back(
+    tmp_path, monkeypatch, marked, mode):
+  # The pre-stop hook removed the routes to the other nodes' pods and
+  # the tunnel or WireGuard device; a pass of the loop before SIGTERM
+  # must not make them again (kind_dualstack.py D7 found routes left).
+  conf, _bins, run = _node(tmp_path)
+  if marked:
+    (run / uninstall.UNINSTALL_MARKER).write_text("test\n")
+  args = agent.build_parser().parse_args(
+    ["--node-name", "n1", "--cni-conf-dir", str(conf), "--run-dir",
+     str(run), "--record-dir", str(tmp_path / "records")])
+  assert args.routes
+  made = []
+
+  class Rec:
+    ready = True
+    config = translate.Config(node_name="n1", masquerade=False, **mode)
+    tunnel_dev = None
+    uplink = "eth0"
+    uplink_addr6 = None
+
+    def sync(self, plan, records, exists):
+      del plan, records, exists
+      return {"compiled": False, "entries": 0, "relabels": 0}
+
+  class Alloc:
+    def save(self):
+      pass
+
+  monkeypatch.setattr(translate, "translate", lambda *a, **k: object())
+  monkeypatch.setattr(translate, "dual_stack", lambda *a: True)
+  monkeypatch.setattr(node, "sync_routes", lambda *a, **k: made.append(
+    ("routes", k.get("family", 4))))
+  monkeypatch.setattr(agent.Agent, "ensure_tunnel",
+                      lambda self, me: made.append(("tunnel",)))
+  monkeypatch.setattr(agent.Agent, "ensure_wireguard",
+                      lambda self, me: made.append(("wireguard",)))
+  monkeypatch.setattr(agent.Agent, "sync_wireguard",
+                      lambda self, c, me: made.append(("peers",)))
+  monkeypatch.setattr(agent.Agent, "tunnel_route",
+                      lambda self, me, family=4: None)
+  a = agent.Agent(args, None, agent.Store(), Rec(), Alloc())
+  cluster = model.Cluster()
+  cluster.nodes["n1"] = model.Node("n1", ("172.18.0.2",), "10.244.1.0/24")
+  cluster.nodes["n2"] = model.Node("n2", ("172.18.0.3",), "10.244.2.0/24")
+  a.once(cluster)
+  a.once(cluster)
+  assert a.removing is marked
+  if marked:
+    assert made == []
+  else:
+    assert ("routes", 4) in made and ("routes", 6) in made
+    assert ("wireguard",) in made
+    assert (("tunnel",) in made) is (mode.get("routing") == "tunnel")

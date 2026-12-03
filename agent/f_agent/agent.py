@@ -230,9 +230,17 @@ class Agent:
       self.pod_cidrs.update(me.pod_cidr)
     if self.proxy_health is not None and me is not None:
       self.proxy_health.node_taints(me.taints)
-    if self._tunnel and me is not None:
+    # Sticky: once the pre-stop hook has decided f is being removed and
+    # taken the configuration, the routes and the devices away, this
+    # loop must not put any of them back in the moments before its own
+    # SIGTERM. Asked before anything below makes them.
+    if not self.removing and uninstall.uninstalling(self.args.run_dir):
+      LOG.warning("f is being removed: the CNI configuration, routes and "
+                  "devices stay gone")
+      self.removing = True
+    if self._tunnel and me is not None and not self.removing:
       self.ensure_tunnel(me)
-    if me is not None:
+    if me is not None and not self.removing:
       self.ensure_wireguard(me)
     refresh = getattr(self.allocator, "refresh", None)
     if refresh is not None:
@@ -321,9 +329,9 @@ class Agent:
                "COMPILED" if stats["compiled"] else "no compile",
                stats["entries"], stats["relabels"], self.planner.planned,
                len(cluster.services), took * 1000)
-    if self._wireguard:
+    if self._wireguard and not self.removing:
       self.sync_wireguard(cluster, me)
-    if self.args.routes or self._wireguard:
+    if (self.args.routes or self._wireguard) and not self.removing:
       try:
         node.sync_routes(cluster.nodes, self.args.node_name,
                          tunnel=self.tunnel_route(me),
@@ -340,12 +348,6 @@ class Agent:
         except Exception as exc:  # noqa: BLE001 - logged, retried next pass
           self.route_failed(6, exc)
     me = cluster.nodes.get(self.args.node_name)
-    # Sticky: once the pre-stop hook has decided f is being removed and
-    # taken the configuration away, this loop must not put it back in
-    # the moments before its own SIGTERM.
-    if not self.removing and uninstall.uninstalling(self.args.run_dir):
-      LOG.warning("cni: f is being removed; the configuration stays gone")
-      self.removing = True
     # With WireGuard, not before its device is up: the pods' MTU is the
     # device's, and a pod made at the uplink's would send what the device
     # cannot carry.
