@@ -15,6 +15,7 @@ so they share one identity; a change in any of them is a relabel.
 """
 
 import dataclasses
+import functools
 import ipaddress
 
 # The annotations a node's agent publishes its WireGuard key and
@@ -60,6 +61,16 @@ class IdentityKey:
             "nsLabels": list(map(list, self.ns_labels)),
             "ports": list(map(list, self.ports))}
 
+@functools.lru_cache(maxsize=1 << 18)
+def ip_version(addr):
+  """4 or 6 for an address, None for anything else. Remembered: every
+  pass asks it of every pod in the cluster, and an address parses the
+  same every time."""
+  try:
+    return ipaddress.ip_address(addr).version
+  except ValueError:
+    return None
+
 @dataclasses.dataclass
 class Pod:
   """A pod, as policy sees it."""
@@ -93,12 +104,9 @@ class Pod:
     an IPv4 one, or on an IPv6-only cluster an IPv6 one."""
     if self.host_network or self.phase in ("Succeeded", "Failed"):
       return False
-    try:
-      if self.ip:
-        return ipaddress.ip_address(self.ip).version == 4
-      return bool(self.ip6) and ipaddress.ip_address(self.ip6).version == 6
-    except ValueError:
-      return False
+    if self.ip:
+      return ip_version(self.ip) == 4
+    return bool(self.ip6) and ip_version(self.ip6) == 6
 
   @classmethod
   def from_api(cls, obj):

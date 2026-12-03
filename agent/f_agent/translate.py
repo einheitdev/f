@@ -128,6 +128,7 @@ an IPv6-only cluster is natively routed.
 """
 
 import dataclasses
+import functools
 import hashlib
 import ipaddress
 import json
@@ -332,9 +333,9 @@ class PodSel:
     if self.namespace is not None and key.namespace != self.namespace:
       return False
     if self.ns_selector is not None and not labels.matches(
-        json.loads(self.ns_selector), key.ns_label_map()):
+        _selector(self.ns_selector), key.ns_label_map()):
       return False
-    if not labels.matches(json.loads(self.pod_selector), key.label_map()):
+    if not labels.matches(_selector(self.pod_selector), key.label_map()):
       return False
     if self.named_port is not None:
       name, proto, number = self.named_port
@@ -354,6 +355,30 @@ class PodSel:
   def name(self):
     """The table's name: s_ and a digest of the definition."""
     return _digest("pods", dataclasses.astuple(self))
+
+@functools.lru_cache(maxsize=4096)
+def _selector(text):
+  """A canonical selector's JSON, parsed. Remembered: a pass matches
+  each selector against many identities. Read only, never changed."""
+  return json.loads(text)
+
+def by_namespace(universe):
+  """{namespace: [(IdentityKey, identity)]} of `universe`."""
+  out = {}
+  for key, ident in universe.items():
+    out.setdefault(key.namespace, []).append((key, ident))
+  return out
+
+def candidates(sel, universe, index):
+  """The (IdentityKey, identity) pairs `sel` could match: one
+  namespace's (`index`, by_namespace) for a selector bound to one --
+  every policy's subject and every podSelector peer -- and the whole
+  `universe` otherwise. Matching every selector against every identity
+  in the cluster is selectors x identities a pass; a namespace's
+  selectors against its own identities is what can match."""
+  if isinstance(sel, PodSel) and sel.namespace is not None:
+    return index.get(sel.namespace, ())
+  return universe.items()
 
 @dataclasses.dataclass(frozen=True)
 class BlockSel:
@@ -1196,18 +1221,21 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
   by_ip = _pick_pods(cluster, extra_pod_ips or {},
                      extra_pod_ips6 if dual else None)
   # A cluster-wide allocator numbers every new label set in one write.
+  # Each pod's key once: building one is most of what a pod costs here.
+  pod_keys = {ip: cluster.identity_key(p) for ip, p in by_ip.items()}
   prepare = getattr(allocator, "prepare", None)
   if prepare is not None:
-    prepare([cluster.identity_key(p) for p in by_ip.values()])
+    prepare(list(pod_keys.values()))
   pod_idents = {}
   key_of = {}
   live = set()
   for ip, pod in by_ip.items():
-    key = cluster.identity_key(pod)
+    key = pod_keys[ip]
     pod_idents[pod.key] = allocator.get("pod", key)
     key_of[pod_idents[pod.key]] = key
     live.add(("pod", key))
   universe = {key_of[i]: i for i in key_of}
+  index = by_namespace(universe)
 
   ingress_terms, egress_terms = [], []
   subjects = {"Ingress": [], "Egress": []}
@@ -1367,9 +1395,11 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
         roles[name] = t.role
   for direction, name in (("Ingress", "iso_in"), ("Egress", "iso_eg")):
     members = {str(ids.INIT)}
-    for key, ident in universe.items():
-      if any(s.matches(key) for s in subjects[direction]):
-        members.add(str(ident))
+    # Each distinct subject once: a namespace's policies often share one.
+    for s in dict.fromkeys(subjects[direction]):
+      for key, ident in candidates(s, universe, index):
+        if s.matches(key):
+          members.add(str(ident))
     tables[name] = members
     roles[name] = "iso"
   cache = {}
@@ -1381,7 +1411,7 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
         cache[name] = sorted(i for p, i in cidr_ids.items()
                              if sel.contains(p))
       else:
-        cache[name] = sorted(i for k, i in universe.items()
+        cache[name] = sorted(i for k, i in candidates(sel, universe, index)
                              if sel.matches(k))
     return cache[name]
   for name, terms in (("pol_in", ingress_terms), ("pol_eg", egress_terms)):

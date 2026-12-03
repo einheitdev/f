@@ -195,14 +195,22 @@ def test_the_oracle_catches_a_selector_without_its_namespace():
   case = next(c for c in CASES if c["name"] == "two peers are OR")
   cluster = oracle.cluster_from_doc(case_doc(case))
   real = translate.PodSel.matches
+  real_candidates = translate.candidates
 
   def loose(self, key):
     return real(dataclasses.replace(self, namespace=None), key)
+
+  # The namespace is held in two places: the match, and the index that
+  # offers a namespaced selector only its own namespace's identities.
+  def everything(_sel, universe, _index):
+    return universe.items()
   translate.PodSel.matches = loose
+  translate.candidates = everything
   try:
     bad = oracle.check(cluster, FWL, ends_of(cluster), [("TCP", 80)])
   finally:
     translate.PodSel.matches = real
+    translate.candidates = real_candidates
   assert bad
 
 def test_a_pod_cannot_claim_another_pods_address():
