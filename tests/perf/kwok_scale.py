@@ -96,6 +96,7 @@ KIND_CONFIG = """kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 networking:
   disableDefaultCNI: true
+  kubeProxyMode: "none"
   podSubnet: {pod_subnet}
   serviceSubnet: {service_subnet}
 kubeadmConfigPatches:
@@ -767,16 +768,20 @@ class Env:
     """The docker container of the kind node with `role`."""
     return f"{CLUSTER}-{role}"
 
-def manifest(image, compiler_image):
+def manifest(image, compiler_image, api_host="172.18.0.2"):
   """deploy/k8s/f-cni.yaml for this cluster: the built images, WireGuard
-  on, and the DaemonSet kept off the fake nodes."""
+  on, and the API server's address for a node's first moments (there is
+  no kube-proxy: f translates every ClusterIP, so a Service probe
+  measures f and nothing else)."""
   text = (REPO / "deploy" / "k8s" / "f-cni.yaml").read_text()
   text = re.sub(r"ghcr\.io/einheitdev/f:\S+", image, text)
   text = re.sub(r"ghcr\.io/einheitdev/f-compiler:\S+", compiler_image, text)
   head = "  name: f-cni-config\n  namespace: kube-system\ndata:\n"
   if head not in text:
     raise RuntimeError("f-cni.yaml: the ConfigMap's data moved")
-  text = text.replace(head, head + "  encryption: wireguard\n", 1)
+  text = text.replace(head, head + (
+      f'  encryption: wireguard\n  api-host: "{api_host}"\n'
+      '  api-port: "6443"\n'), 1)
   return text
 
 AVOID_FAKE = {"spec": {"template": {"spec": {"affinity": {"nodeAffinity": {
@@ -863,12 +868,14 @@ def up(env):
     # Nothing an agent or WireGuard sends to a fake node leaves the node.
     env.sh("docker", "exec", env.node(role), "ip", "route", "replace",
            "blackhole", FAKE_NODE_NET)
+  api = env.sh("docker", "inspect", "-f",
+               "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+               env.node("control-plane")).strip()
   env.k("apply", "-f", "-", stdin=manifest(
       "docker.io/library/" + env.image,
-      "docker.io/library/" + env.compiler_image))
-  for ds in ("f", "kube-proxy"):
-    env.k("-n", "kube-system", "patch", "daemonset", ds, "--type",
-          "strategic", "-p", json.dumps(AVOID_FAKE))
+      "docker.io/library/" + env.compiler_image, api))
+  env.k("-n", "kube-system", "patch", "daemonset", "f", "--type",
+        "strategic", "-p", json.dumps(AVOID_FAKE))
   env.k("-n", "kube-system", "rollout", "status", "ds/f", "--timeout",
         "600s")
   worker = env.node("worker")
@@ -1089,6 +1096,10 @@ class Bench:
     dt = time.time() - t0
     syncs = sum(v for k, v in m1.items() if k.startswith("f_agent_syncs"))
     syncs -= sum(v for k, v in m0.items() if k.startswith("f_agent_syncs"))
+    failed = sum(v for k, v in m1.items() if k.startswith("f_agent_syncs")
+                 and "result=failed" in k)
+    failed -= sum(v for k, v in m0.items() if k.startswith("f_agent_syncs")
+                  and "result=failed" in k)
     lines = parse_sync_lines(self.host.logs(t0))
     ws = {c: (v[0] or 0) / 2**20 for c, v in s1.items()}
     cpu_ct = {c: ((s1[c][1] or 0) - (s0.get(c, (0, 0))[1] or 0)) / 1e9 / dt
@@ -1102,6 +1113,7 @@ class Bench:
         "agent_container_cores": cpu_ct.get("agent"),
         "fd_container_cores": cpu_ct.get("fd"),
         "passes_per_s": syncs / dt,
+        "failed_per_s": failed / dt,
         "sync_ms": summarize([ms for ms, *_ in lines]),
         "sync_lines": len(lines),
         "last_sync_ms": summarize(None if v is None else v * 1000
@@ -1166,7 +1178,7 @@ class Bench:
         "GET", f"/api/v1/namespaces/{PROBE_NS}/pods/{name}")["status"][
             "podIP"]
 
-  def join(self, k, reps):
+  def join(self, k, reps, timeout=180):
     """Time for a joining node to be the worker's WireGuard peer and
     route, `reps` times; and for its leaving to remove them."""
     out = {"join": [], "leave": []}
@@ -1176,12 +1188,12 @@ class Bench:
       addr = node_address(i)
       t0 = time.time()
       self.api.call("POST", "/api/v1/nodes", node, ok=(409,))
-      t1 = self._wait_log(t0, f"wireguard: +{addr}/32 table")
+      t1 = self._wait_log(t0, f"wireguard: +{addr}/32 table", timeout)
       out["join"].append(None if t1 is None else t1 - t0)
       t2 = time.time()
       self.api.call("DELETE", f"/api/v1/nodes/{node['metadata']['name']}",
                     ok=(404,))
-      t3 = self._wait_log(t2, f"wireguard: -{addr}/32 table")
+      t3 = self._wait_log(t2, f"wireguard: -{addr}/32 table", timeout)
       out["leave"].append(None if t3 is None else t3 - t2)
     return out
 
@@ -1239,11 +1251,16 @@ class Bench:
     log("  rest window")
     res["rest"] = self.window(self.args.window)
     res["control_plane_mib"] = self.host.control_plane_rss()
+    # An agent whose passes fail takes no change at all: one short try
+    # of each probe says so, rather than every repetition timing out.
+    res["broken"] = res["rest"]["failed_per_s"] > 0
+    reps = "1" if res["broken"] else str(self.args.reps)
+    wait = "30" if res["broken"] else "120"
     probes = {}
     log("  probes")
     try:
-      r = self.exec_probe("probe", "--reps", str(self.args.reps), "--tag",
-                          f"s{nodes}", "--timeout", "120")
+      r = self.exec_probe("probe", "--reps", reps, "--tag", f"s{nodes}",
+                          "--timeout", wait)
       probes["service_create"] = summarize(
           x.get("create_to_connect_s") for x in r["reps"])
       probes["service_change"] = summarize(
@@ -1252,16 +1269,16 @@ class Bench:
     except Exception as exc:  # noqa: BLE001 - recorded, the step goes on
       res["errors"].append(f"service probe: {exc}")
     try:
-      r = self.exec_probe("policy", "--reps", str(self.args.reps), "--tag",
-                          f"s{nodes}", "--backend", self.probe_ip("probe-a"),
-                          "--port", str(PROBE_PORT), "--timeout", "120")
+      r = self.exec_probe("policy", "--reps", reps, "--tag", f"s{nodes}",
+                          "--backend", self.probe_ip("probe-a"),
+                          "--port", str(PROBE_PORT), "--timeout", wait)
       probes["policy_apply"] = summarize(x["apply_s"] for x in r["reps"])
       probes["policy_remove"] = summarize(x["remove_s"] for x in r["reps"])
       probes["policy_raw"] = r
     except Exception as exc:  # noqa: BLE001
       res["errors"].append(f"policy probe: {exc}")
     try:
-      j = self.join(len(self.doc["steps"]), self.args.reps)
+      j = self.join(len(self.doc["steps"]), int(reps), float(wait))
       probes["join"] = summarize(j["join"])
       probes["leave"] = summarize(j["leave"])
       probes["join_raw"] = j

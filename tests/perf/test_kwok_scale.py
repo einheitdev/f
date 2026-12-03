@@ -172,8 +172,9 @@ def test_api_estimate():
 
 def test_manifest_turns_wireguard_on():
   """The manifest gets the images and `encryption: wireguard`."""
-  text = ks.manifest("img:1", "comp:1")
+  text = ks.manifest("img:1", "comp:1", "172.20.0.2")
   assert "encryption: wireguard\n" in text
+  assert 'api-host: "172.20.0.2"\n  api-port: "6443"\n' in text
   assert "image: img:1" in text and "image: comp:1" in text
   assert "ghcr.io/einheitdev" not in text
 
