@@ -57,7 +57,7 @@ More in [`fwl/examples/`](fwl/examples), and a learning path in the [FWL guide](
 
 ## Kubernetes
 
-f replaces the CNI and kube-proxy: pod networking, NetworkPolicy, Services of every type, masquerade, IPv4 and IPv6, WireGuard between nodes, and egress to DNS names learned in the datapath with no proxy (`FQDNPolicy`). Upstream conformance, passed / failed:
+f replaces the CNI and kube-proxy: pod networking, NetworkPolicy, Services of every type, masquerade, IPv4 and IPv6, WireGuard between nodes, egress to DNS names learned in the datapath with no proxy (`FQDNPolicy`), and cluster policy written in FWL that must pass its own tests before it is enforced (`FirewallPolicy`). Upstream conformance on kind with 0.10.0's images, and on GKE and EKS with 0.8.x, passed / failed:
 
 | suite | kind | GKE | EKS |
 |---|---|---|---|
@@ -86,7 +86,7 @@ Against upstream Cilium 1.20.5 on GKE (f 0.9.0, two clusters measured at the sam
   ```
 
   or `helm install f oci://ghcr.io/einheitdev/charts/f --namespace kube-system`, or `kubectl apply -f deploy/k8s/f-cni.yaml`. See [docs/kubernetes.md](docs/kubernetes.md).
-- **Containers:** `docker pull kruskowski/f:0.9.0` and `kruskowski/f:0.9.0-compiler`, or `ghcr.io/einheitdev/f` and `ghcr.io/einheitdev/f-compiler`; amd64 and arm64, see [docs/container.md](docs/container.md).
+- **Containers:** `docker pull kruskowski/f:0.10.0` and `kruskowski/f:0.10.0-compiler`, or `ghcr.io/einheitdev/f` and `ghcr.io/einheitdev/f-compiler`; amd64 and arm64, see [docs/container.md](docs/container.md).
 - **From source:** [docs/building.md](docs/building.md).
 
 ## Documentation
