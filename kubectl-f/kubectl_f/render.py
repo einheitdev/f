@@ -23,7 +23,8 @@ CONFIG_KEYS = (
   "cluster-cidrs", "masquerade6", "routing", "encryption",
   "wireguard-port", "routes", "mtu", "ipv6", "pod-cidr-pool",
   "pod-cidr-size", "proxy-healthz", "metrics-port", "metrics-address",
-  "drop-events", "services-max")
+  "drop-events", "services-max", "dns-service", "dns-upstream",
+  "fqdn-ttl-min", "fqdn-ttl-max")
 
 REPOSITORY = "ghcr.io/einheitdev/f"
 COMPILER_REPOSITORY = "ghcr.io/einheitdev/f-compiler"

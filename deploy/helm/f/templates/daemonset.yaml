@@ -366,6 +366,30 @@ spec:
                   name: f-cni-config
                   key: services-max
                   optional: true
+            - name: F_DNS_SERVICE
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: dns-service
+                  optional: true
+            - name: F_DNS_UPSTREAM
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: dns-upstream
+                  optional: true
+            - name: F_FQDN_TTL_MIN
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: fqdn-ttl-min
+                  optional: true
+            - name: F_FQDN_TTL_MAX
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: fqdn-ttl-max
+                  optional: true
           # On the host network, so this is the node's port 9890. Named
           # for a PodMonitor or ServiceMonitor to select.
           {{- if ne $metrics "0" }}
