@@ -246,3 +246,31 @@ def test_a_pass_matches_each_namespace_against_its_own(monkeypatch):
   # Four times the namespaces, about four times the matches (the one
   # namespaceSelector peer meets every identity), not sixteen.
   assert per[80] <= 5 * per[20], per
+
+# -- the tables' bounds against a cluster's size ------------------------------
+
+def declared_max(text, table):
+  """The `max` the policy text gives `table`."""
+  block = text[text.index(f"table {table} {{"):]
+  return int(block[:block.index("}")].split("max = ")[1].split()[0])
+
+def test_the_tables_hold_a_5000_node_cluster():
+  """docs/performance.md, "Cluster size": at 30 pods a node, 4,096
+  entries of `cluster` (two a node) ran out at 2,047 nodes and refused
+  every table write after, and the ipcache's 65,536 at about 2,100. The
+  bounds hold 5,000 nodes of 30 pods and a label set per 10 of them."""
+  c = model.Cluster()
+  nodes, pods_per_node = 5000, 30
+  for i in range(nodes):
+    c.nodes[f"n{i}"] = model.Node(
+      f"n{i}", (f"100.64.{i // 250}.{i % 250 + 1}",),
+      f"10.{128 + i // 256}.{i % 256}.0/24")
+  p = translate.translate(c, ids.Allocator(), translate.Config(
+    node_name="n0", encryption="wireguard"))
+  for table in ("cluster", "podnets"):
+    assert len(p.tables[table]) <= declared_max(p.text, table)
+  assert nodes * (pods_per_node + 1) <= declared_max(p.text, "ipcache")
+  assert nodes * pods_per_node // 10 <= declared_max(p.text, "iso_in")
+  # A policy per namespace of 30 label sets admitting its own: 30 x 30
+  # entries a namespace, 500 namespaces.
+  assert 500 * 30 * 30 <= declared_max(p.text, "pol_in")

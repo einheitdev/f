@@ -153,14 +153,21 @@ ROUTING_MODES = ("native", "tunnel")
 # node's WireGuard device (wireguard.py).
 ENCRYPTION_MODES = ("none", "wireguard")
 
-# How big each table's map is, fixed when the policy is compiled.
-IPCACHE_MAX = 65536
+# How big each table's map is, fixed when the policy is compiled. The
+# address tables (`cidr4`, `cidr6`) and the policy tables are tries that
+# allocate as they fill (BPF_F_NO_PREALLOC), so their bounds cost nothing
+# unused and are set for a cluster of thousands of nodes: the ipcache
+# holds every pod in the cluster, at 30 a node 65,536 ran out at about
+# 2,100 nodes (docs/performance.md, "Cluster size"). The identity sets
+# (`ident`) are hashes, allocated whole: SELECTOR_MAX holds more label
+# sets than the cluster's numbering can (about 25,000 in its ConfigMap).
+IPCACHE_MAX = 1 << 19
 CIDRCACHE_MAX = 16384
-SELECTOR_MAX = 8192
+SELECTOR_MAX = 1 << 15
 # The policy tables: one entry per (local identity, peer identity,
 # protocol, port block) the NetworkPolicies admit, per direction. A
 # trie that allocates as it fills, so the bound costs nothing unused.
-POLICY_MAX = 262144
+POLICY_MAX = 1 << 20
 # Service frontends (a ClusterIP and port each) and their backends: the
 # least they are sized to. The agent grows them with the cluster
 # (services.table_sizes), up to `services-max` frontends of a family.
@@ -170,10 +177,11 @@ SVC_BACKENDS_MAX = svcs.BACKEND_FLOOR
 # one's source ranges and, with `Local`, every node's pod CIDR.
 SVC_ORIGINS_MAX = svcs.BACKEND_FLOOR
 # The cluster's own ranges, never masqueraded: every node's podCIDR and
-# address, and what the operator adds.
-CLUSTER_MAX = 4096
+# address, and what the operator adds. Two a node: 4,096 ran out at
+# 2,047 nodes.
+CLUSTER_MAX = 1 << 16
 # The node map: two entries per node (its podCIDR, its address).
-NODES_MAX = 8192
+NODES_MAX = 1 << 16
 # FQDNPolicy (fqdn.py): the names and wildcards the policies name; what
 # the pods were told, per pod and answer address; the servers whose
 # answers are believed.
