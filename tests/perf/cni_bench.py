@@ -99,6 +99,9 @@ AGENTS = {
     "f": r"^f-[a-z0-9]{5}$",
     "dataplane-v2": r"^anetd-",
     "calico": r"^calico-",
+    # Upstream Cilium: the agent, cilium-envoy and the GKE node-init, one
+    # of each per node; not the operator, a Deployment on one node.
+    "cilium": r"^cilium-(?!operator)",
     "kube-proxy": r"^kube-proxy-",
 }
 
@@ -305,11 +308,11 @@ def detect_cni(pod_names):
     pod_names: Names of the pods in kube-system.
 
   Returns:
-    "f", "dataplane-v2", "calico" or "unknown"; and whether kube-proxy
-    runs.
+    "f", "dataplane-v2", "calico", "cilium" or "unknown"; and whether
+    kube-proxy runs.
   """
   cni = "unknown"
-  for group in ("f", "dataplane-v2", "calico"):
+  for group in ("f", "dataplane-v2", "calico", "cilium"):
     if any(re.search(AGENTS[group], n) for n in pod_names):
       cni = group
       break
@@ -1122,9 +1125,9 @@ def merge(results, notes=None):
 
   Returns:
     {"clusters": [...], "notes": ...}: f first, then Dataplane V2, then
-    Calico, then anything else.
+    Calico, then upstream Cilium, then anything else.
   """
-  order = ["f", "dataplane-v2", "calico"]
+  order = ["f", "dataplane-v2", "calico", "cilium"]
 
   def rank(r):
     cni = r["cluster"]["cni"]

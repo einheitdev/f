@@ -134,6 +134,8 @@ def test_detect_cni():
   assert cb.detect_cni(["anetd-q2w3e"]) == ("dataplane-v2", False)
   assert cb.detect_cni(["calico-node-abcde", "kube-proxy-y"]) == (
       "calico", True)
+  assert cb.detect_cni(["cilium-operator-6d9f-x", "cilium-envoy-ab1cd",
+                        "cilium-q2w3e", "kube-proxy-z"]) == ("cilium", True)
   assert cb.detect_cni(["coredns-1"]) == ("unknown", False)
 
 def test_command():
