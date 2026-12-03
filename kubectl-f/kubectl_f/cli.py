@@ -14,6 +14,7 @@ from kubectl_f import explain
 from kubectl_f import install
 from kubectl_f import kube as kube_mod
 from kubectl_f import platforms
+from kubectl_f import policy
 from kubectl_f import render
 from kubectl_f import status
 
@@ -116,6 +117,41 @@ def build_parser():
     add_help=False)
   e.add_argument("--node", default=None,
                  help="ask the agent on this node instead")
+
+  m = sub.add_parser(
+    "simulate", parents=[common],
+    help="f-agent simulate: which policy would decide, with proposed "
+    "FirewallPolicies",
+    description="What would happen to a packet, and which policy would "
+    "decide, with the cluster's policies or with FirewallPolicies "
+    "proposed in local files: f-agent simulate run on the node the "
+    "packet leaves. Every argument after `simulate` is f-agent "
+    "simulate's (--from, --to, --policy FILE, --without NAME, --json, "
+    "...); the --policy files are sent to it.",
+    add_help=False)
+  m.add_argument("--node", default=None,
+                 help="ask the agent on this node instead")
+
+  pol = sub.add_parser("policy", help="FirewallPolicies")
+  psub = pol.add_subparsers(dest="action", required=True)
+  pt = psub.add_parser(
+    "test", parents=[common],
+    help="check FirewallPolicies as each node's agent will, offline",
+    description=policy.__doc__.split("\n\n")[1].replace("\n", " "))
+  pt.add_argument("files", nargs="+", metavar="FILE",
+                  help="YAML or JSON with FirewallPolicy objects; - is "
+                  "standard input")
+  pt.add_argument("--no-bpf", action="store_true",
+                  help="the specification and interpreter oracles only, "
+                  "as the agent runs them")
+  pt.add_argument("--json", action="store_true", help="JSON output")
+  pt.add_argument("--image", default="",
+                  help="run the check in this compiler image (default: "
+                  "in this process where f-agent is installed, else "
+                  f"{policy.default_image()})")
+  pt.add_argument("--engine", choices=policy.ENGINES, default=None,
+                  help="the container engine for --image (default: the "
+                  "first on PATH)")
   return ap
 
 def main(argv=None, out=sys.stdout, err=sys.stderr, kube=None):
@@ -123,8 +159,10 @@ def main(argv=None, out=sys.stdout, err=sys.stderr, kube=None):
   argv = sys.argv[1:] if argv is None else list(argv)
   ap = build_parser()
   args, rest = ap.parse_known_args(argv)
-  if rest and args.command != "explain":
+  if rest and args.command not in ("explain", "simulate"):
     ap.error("unrecognized arguments: " + " ".join(rest))
+  if args.command == "policy":
+    return policy.run(args, out, err)
   kube = kube or kube_mod.Kubectl(args.kubectl, args.kubeconfig,
                                   args.context)
   try:
@@ -135,7 +173,7 @@ def main(argv=None, out=sys.stdout, err=sys.stderr, kube=None):
     if args.command == "connectivity":
       return connectivity.run(kube, args, out)
     return explain.run(kube, rest, out, err, namespace=args.namespace,
-                       node=args.node)
+                       node=args.node, command=args.command)
   except kube_mod.KubectlError as exc:
     print(f"kubectl f: {exc}", file=err)
     return 2

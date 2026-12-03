@@ -144,6 +144,12 @@ CATALOGUE = {
                                     "f_agent_policy_stale is 1: created or "
                                     "changed since the last pass in force, "
                                     "or deleted and still enforced."),
+  "f_agent_firewall_policies": (GAUGE, "FirewallPolicies, by state on "
+                                "this node: enforced (as written), "
+                                "previous (refused; the version that last "
+                                "passed its checks is in force), refused "
+                                "(nothing of it in force), skipped (left "
+                                "out of this node's policy)."),
   "f_agent_services": (GAUGE, "Services in the cluster."),
   "f_agent_service_frontends": (GAUGE, "Service frontends (an address and "
                                 "port each) in fd's tables, by family."),

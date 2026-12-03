@@ -1,10 +1,16 @@
-"""`kubectl f explain`: `f-agent explain` on the node the packet leaves.
+"""`kubectl f explain` and `kubectl f simulate`: the agent's command on
+the node the packet leaves.
 
 f-agent explain reads its own node exactly (the running bundle, fd's
 tables) and models the others (docs/explain.md), so the answer is most
 exact asked on the source's node. This finds that node -- the source
 pod's, the node named, or the one holding the source address -- and
 runs the agent's explain there with the arguments as given.
+
+`kubectl f simulate` is the same with `f-agent simulate`
+(docs/simulate.md): what would happen, and which policy would decide,
+with FirewallPolicies proposed in local files (`--policy FILE`), which
+go to the agent on its standard input.
 """
 
 import ipaddress
@@ -63,19 +69,53 @@ def f_pod(kube, node, namespace=render.NAMESPACE):
       return p["metadata"]["name"], p["spec"].get("nodeName")
   return None
 
-def run(kube, argv, out, err, namespace=render.NAMESPACE, node=None):
-  """Run f-agent explain where it is most exact; its exit status."""
+def policy_files(argv):
+  """(argv with every `--policy FILE` made one `--policy -`, the files'
+  text joined as one YAML stream); (argv, None) when it names none."""
+  rest, files = [], []
+  i = 0
+  while i < len(argv):
+    a = argv[i]
+    if a == "--policy" and i + 1 < len(argv):
+      files.append(argv[i + 1])
+      i += 2
+      continue
+    if a.startswith("--policy="):
+      files.append(a.split("=", 1)[1])
+      i += 1
+      continue
+    rest.append(a)
+    i += 1
+  if not files:
+    return argv, None
+  texts = []
+  for f in files:
+    with open(f, encoding="utf-8") as fh:
+      texts.append(fh.read())
+  return rest + ["--policy", "-"], "\n---\n".join(texts)
+
+def run(kube, argv, out, err, namespace=render.NAMESPACE, node=None,
+        command="explain"):
+  """Run f-agent explain (or simulate) where it is most exact; its exit
+  status."""
+  stdin = None
+  if command == "simulate":
+    try:
+      argv, stdin = policy_files(argv)
+    except OSError as exc:
+      print(f"kubectl f simulate: {exc}", file=err)
+      return 2
   node = node or source_node(kube, source_words(argv))
   found = f_pod(kube, node, namespace)
   if found is None:
-    print(f"kubectl f explain: no f pod on node {node}" if node
-          else "kubectl f explain: f is not installed", file=err)
+    print(f"kubectl f {command}: no f pod on node {node}" if node
+          else f"kubectl f {command}: f is not installed", file=err)
     return 2
   pod, where = found
-  print(f"# f-agent explain on node {where} ({namespace}/{pod})",
+  print(f"# f-agent {command} on node {where} ({namespace}/{pod})",
         file=out, flush=True)
-  r = kube.exec(namespace, pod, ["f-agent", "explain", *argv],
-                container="agent", timeout=300)
+  r = kube.exec(namespace, pod, ["f-agent", command, *argv],
+                container="agent", timeout=300, stdin=stdin)
   out.write(r.out)
   if r.err:
     err.write(r.err)

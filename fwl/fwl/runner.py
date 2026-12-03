@@ -1591,45 +1591,37 @@ def _shared_maps(c_source: str, others: list[str]) -> frozenset[str]:
     and kind.scope == emitter.MapScope.SHARED)
 
 
-def _run_sequence_case(case: pkt.PktCase) -> CaseResult:
+def _run_sequence_case(case: pkt.PktCase, bpf: bool = True) -> CaseResult:
   """Run all oracles against a multi-packet `sequence:` case."""
   spec = _seq_spec_oracle(case)
   if spec.status != "pass":
     return CaseResult(case=case, oracles=[spec])
-  return CaseResult(case=case, oracles=[
-    spec,
-    _seq_interpreter_oracle(case),
-    _seq_bpf_oracle(case),
-  ])
+  oracles = [spec, _seq_interpreter_oracle(case)]
+  if bpf:
+    oracles.append(_seq_bpf_oracle(case))
+  return CaseResult(case=case, oracles=oracles)
 
 
-def run_case(case: pkt.PktCase) -> CaseResult:
-  """Run all oracles against one .pkt case."""
+def run_case(case: pkt.PktCase, bpf: bool = True) -> CaseResult:
+  """Run all oracles against one .pkt case.
+
+  `bpf` False leaves the BPF oracle out: the specification and the
+  interpreter only, with no clang and no kernel (f-agent checking a
+  FirewallPolicy's own cases on a node).
+  """
   if case.sequence is not None:
-    return _run_sequence_case(case)
+    return _run_sequence_case(case, bpf)
   spec = _spec_oracle(case)
   if spec.status != "pass":
     return CaseResult(case=case, oracles=[spec])
 
-  if case.expected.get("compiles", True) is False:
-    return CaseResult(
-      case=case,
-      oracles=[
-        spec,
-        _interpreter_oracle(case, interpreter.XdpAction.PASS),
-        _bpf_oracle(case, interpreter.XdpAction.PASS),
-      ],
-    )
-
-  expected = _expected_action(case)
-  return CaseResult(
-    case=case,
-    oracles=[
-      spec,
-      _interpreter_oracle(case, expected),
-      _bpf_oracle(case, expected),
-    ],
-  )
+  expected = (interpreter.XdpAction.PASS
+              if case.expected.get("compiles", True) is False
+              else _expected_action(case))
+  oracles = [spec, _interpreter_oracle(case, expected)]
+  if bpf:
+    oracles.append(_bpf_oracle(case, expected))
+  return CaseResult(case=case, oracles=oracles)
 
 
 def _build_map_init(
