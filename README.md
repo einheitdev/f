@@ -67,6 +67,10 @@ f replaces the CNI and kube-proxy: pod networking, NetworkPolicy, Services of ev
 
 On three identical GKE clusters f 0.8.1 had lower pod-to-pod latency and a higher connection rate than Dataplane V2 and Calico, and did not enforce 101 NetworkPolicies on one pod. Measured again before 0.8.2, f enforces 101 and 1,001 of them at no measurable cost, and makes a new Service answer in 0.3 s with 4,000 others: [measured, with what it does worse](docs/performance.md#kubernetes-cni).
 
+Against upstream Cilium 1.20.5 on GKE (f 0.9.0, two clusters measured at the same time), f had a lower p99 latency across nodes, a third of the memory and faster Service programming on every cluster. Its higher connection rate was mostly Cilium's Hubble, on by default; with Hubble off the two clusters disagreed by more than the CNIs did, so which datapath is faster is not settled: [the comparison](docs/performance.md#f-090-against-upstream-cilium). One agent kept up with 8,000 simulated nodes (240,000 pods): [cluster size](docs/performance.md#cluster-size-one-agent-against-8000-nodes-kwok).
+
+![TCP_RR p50 latency and TCP_CRR rate per path, f 0.9.0 against Cilium 1.20.5](docs/img/cni-vs-cilium.png)
+
 [Kubernetes guide](docs/kubernetes.md) · [GKE](docs/gke.md) · [EKS](docs/eks.md) · [conformance](docs/conformance.md) · [metrics](docs/observability.md)
 
 ## Install
