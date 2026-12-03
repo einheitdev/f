@@ -4,6 +4,8 @@ Produces ast.Program; raises FwlException on syntax errors with
 source spans.
 """
 from __future__ import annotations
+import dataclasses
+import hashlib
 import importlib.resources
 import ipaddress
 
@@ -1574,7 +1576,7 @@ def parse(source: str) -> ast.Program:
       FwlError(category="syntax", message=str(exc), span=span)
     ) from exc
   try:
-    return _ToAst().transform(tree)
+    program = _ToAst().transform(tree)
   except VisitError as exc:
     inner = exc.orig_exc
     if isinstance(inner, FwlException):
@@ -1582,3 +1584,5 @@ def parse(source: str) -> ast.Program:
     raise FwlException(
       FwlError(category="semantic", message=str(inner), span=None)
     ) from exc
+  return dataclasses.replace(program, source_sha256=hashlib.sha256(
+    source.encode("utf-8")).hexdigest())

@@ -61,6 +61,17 @@ tunnel carried (`ident(pkt.src_ip, ipcache, tunnel)`) rather than as
 whatever its ipcache says of the address, which is why pod identities
 are numbered cluster-wide (identity.py).
 
+**Encryption** (`encryption: wireguard`, wireguard.py). Pods' traffic
+between nodes goes through each node's WireGuard device instead of
+either of the above, and nothing about it is in this text: WireGuard's
+own check that a decrypted packet's source is in its peer's allowed IPs
+is what lets the receiver read the sender by address, from its
+ipcache, exactly as natively. What the text adds is the other half: the
+uplink zone (attached whatever else it does) drops a packet from the
+wire whose source and destination are both pods (`podnets`, every
+node's podCIDR), which only a packet that bypassed WireGuard can be.
+Other nodes' NodePorts are translated at the pod, as with a tunnel.
+
 **Identities.** Reserved: 0 world (an address nothing covers), 1 host
 (this node's addresses), 2 remote-node (other nodes' addresses), 3 init
 (a pod f-cni attached that the agent has not labelled). Pods get one
@@ -126,6 +137,9 @@ UPLINK_ZONE = "uplink"
 # The endpoints zone of the node's tunnel device, in `routing: tunnel`.
 TUNNEL_ZONE = "overlay"
 ROUTING_MODES = ("native", "tunnel")
+# How pods' traffic between nodes is protected: not at all, or by each
+# node's WireGuard device (wireguard.py).
+ENCRYPTION_MODES = ("none", "wireguard")
 
 # How big each table's map is, fixed when the policy is compiled.
 IPCACHE_MAX = 65536
@@ -201,11 +215,21 @@ class Config:
   # frontend tables grow with the cluster up to this, and a Service
   # beyond it is left out, loudly (services.Planner).
   services_max: int = svcs.FRONTEND_CEILING
+  # "wireguard": pods reach other nodes' pods through the node's
+  # WireGuard device, whatever `routing` says; "none" (the default):
+  # as `routing` says, in the clear.
+  encryption: str = "none"
+
+  @property
+  def wireguard(self):
+    """Whether pods reach other nodes' pods through WireGuard."""
+    return self.encryption == "wireguard"
 
   @property
   def tunnel(self):
-    """Whether pods reach other nodes' pods through the tunnel."""
-    return self.routing == "tunnel"
+    """Whether pods reach other nodes' pods through the VXLAN tunnel:
+    `routing: tunnel`, unless WireGuard carries them instead."""
+    return self.routing == "tunnel" and not self.wireguard
 
   @property
   def masq6(self):
@@ -239,7 +263,7 @@ def has_uplink(config, dual=None):
   if config is None:
     return False
   masq6 = config.masq6 and (dual is None or dual)
-  return config.nodeports or config.masquerade or masq6
+  return config.nodeports or config.masquerade or masq6 or config.wireguard
 
 @dataclasses.dataclass(frozen=True)
 class PodSel:
@@ -345,6 +369,10 @@ class Term:
   proto: str | None = None
   port: int | None = None
   end_port: int | None = None
+  # Where it came from: (policy key, "ingress[i]" / "egress[i]"), the
+  # NetworkPolicy and the rule of it. Not part of what the term means,
+  # so two policies allowing the same thing are still equal terms.
+  origin: tuple = dataclasses.field(default=(), compare=False)
 
 @dataclasses.dataclass
 class Plan:
@@ -463,10 +491,12 @@ def terms_for(policy, universe, warnings, ipv6=False):
       port_list = [None] if not ports else [
         p for p in (_port(x or {}, warnings, where) for x in ports)
         if p is not None]
+      origin = (policy.key, f"{field}[{i}]")
       for peer in peer_list:
         for port in port_list:
-          out.extend((direction, t) for t in _expand(
-            direction, subject, peer, port, universe, warnings, where))
+          out.extend((direction, dataclasses.replace(t, origin=origin))
+                     for t in _expand(direction, subject, peer, port,
+                                      universe, warnings, where))
   return out
 
 def _expand(direction, subject, peer, port, universe, warnings, where):
@@ -706,6 +736,11 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
     out.append(_table("cluster", "cidr4", CLUSTER_MAX, config.table_dir))
   if dual and config.masq6:
     out.append(_table("cluster6", "cidr6", CLUSTER_MAX, config.table_dir))
+  if config.wireguard:
+    out.append(_table("podnets", "cidr4", CLUSTER_MAX, config.table_dir))
+    if dual:
+      out.append(_table("podnets6", "cidr6", CLUSTER_MAX,
+                        config.table_dir))
   if config.tunnel:
     out.append(_table("nodes", "cidr4", NODES_MAX, config.table_dir,
                       valued="ipv4"))
@@ -769,6 +804,20 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
       f"endpoints {UPLINK_ZONE} {{ {' '.join(attrs)} }}",
       "",
       f"@tc_ingress({UPLINK_ZONE})",
+    ]
+    if config.wireguard:
+      # The rules read a NodePort's packet after it is given its backend,
+      # and a masqueraded flow's reply after it is given its pod back.
+      out += [
+        "# WireGuard carries every pod's packet to another node's pod,",
+        "# and its peers' allowed IPs vouch for their sources. A pod's",
+        "# address from the wire never went through it: refused.",
+        "drop if pkt.src_ip in podnets and pkt.dst_ip in podnets",
+      ]
+      if dual:
+        out.append("drop if pkt.src_ip6 in podnets6 and "
+                   "pkt.dst_ip6 in podnets6")
+    out += [
       "allow",
       "",
       f"@tc_egress({UPLINK_ZONE})",
@@ -882,6 +931,20 @@ def cluster_ranges6(cluster, extra=()):
   for cidr in extra:
     net = ipaddress.ip_network(cidr.strip(), strict=False)
     if net.version == 6:
+      out.add(str(net))
+  return out
+
+def pod_ranges(cluster, family):
+  """The `podnets` table (`podnets6` for `family` 6): every node's
+  podCIDR of the family, this node's included -- the sources the uplink
+  refuses, with encryption, on a packet for a pod."""
+  out = set()
+  for node in cluster.nodes.values():
+    cidr = node.pod_cidr6 if family == 6 else node.pod_cidr
+    if not cidr:
+      continue
+    net = ipaddress.ip_network(cidr, strict=False)
+    if net.version == family:
       out.add(str(net))
   return out
 
@@ -1043,6 +1106,12 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
   if dual and config.masq6:
     tables["cluster6"] = cluster_ranges6(cluster, config.cluster_cidrs)
     roles["cluster6"] = "cluster"
+  if config.wireguard:
+    tables["podnets"] = pod_ranges(cluster, 4)
+    roles["podnets"] = "cluster"
+    if dual:
+      tables["podnets6"] = pod_ranges(cluster, 6)
+      roles["podnets6"] = "cluster"
   if config.tunnel:
     tables["nodes"] = node_map(cluster)
     roles["nodes"] = "nodes"
@@ -1050,10 +1119,14 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
       tables["nodes6"] = node_map6(cluster)
       roles["nodes6"] = "nodes"
   planner = planner if planner is not None else svcs.Planner()
+  # Another node's NodePort from a pod is translated at the pod when
+  # pods' packets to other nodes do not cross the network as they are:
+  # the backend's reply comes back through the tunnel or WireGuard, past
+  # the other node's uplink that alone would give it the NodePort back.
   svc_tables, svc_warnings = planner.plan(
     cluster, numbers if numbers is not None else svcs.Numbers(),
     config.node_name, config.nodeports, ipv6=dual,
-    remote_nodeports=config.tunnel, sizes=sizes,
+    remote_nodeports=config.tunnel or config.wireguard, sizes=sizes,
     ceiling=config.services_max, resize=resize)
   warnings += svc_warnings
   for name, entries in svc_tables.items():

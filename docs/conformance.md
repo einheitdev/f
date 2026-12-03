@@ -20,6 +20,7 @@ python3 tests/e2e/kind_conformance.py \
 - `--node-storage DIR` keeps each node's containerd, and so the few GB of images the suites pull, in `DIR/<role>` instead of docker's storage. It is written as root; remove it with `sudo rm -rf` afterwards. Without it a nearly full `/var` fails a run with `ImagePullBackOff` ("no space left on device"), which then reads as every spec failing.
 - `--kubeconfig PATH` runs the suites against a cluster that already has f -- a managed one, such as GKE ([gke.md](gke.md)) or EKS ([eks.md](eks.md), whose kubeconfig runs `aws eks get-token`) -- in the caller's environment, so the kubeconfig's credential plugin (`gke-gcloud-auth-plugin`) works; `--kind` is not needed, nothing is deployed or deleted, and the test binaries are the upstream release the server's version is built from (`v1.36.4` for `v1.36.4-gke.2377000`). Results [below](#google-kubernetes-engine).
 - `--ipv6-only` creates the cluster with `ipFamily: ipv6` (pod subnet `fd00:10:244::/56`, service subnet `fd00:10:96::/112`): nodes, pods and Services have IPv6 alone. NetworkPolicy and Services run with their IPv6 specs, and the dual-stack specs are skipped (`SKIPS_IPV6`). It needs `--routing native` (the tunnel's underlay is IPv4) and refuses `--dual-stack`. Once f is up it has CoreDNS answer NXDOMAIN itself for names under the kind node's search domains (`answer_search_domains`): a node's resolv.conf is docker's, with the workstation's search domains and an IPv4 resolver an IPv6-only pod cannot reach, so a pod's search-list query under such a domain (`x.svc.cluster.local.<domain>`) was SERVFAIL, the resolver stopped there, and a Service's name did not resolve. `--routing tunnel --dual-stack` runs the three suites with pods' IPv6 inside the IPv4 tunnel.
+- `--encryption wireguard` sets `encryption: wireguard` ([kubernetes.md § Encryption between nodes](kubernetes.md#encryption-between-nodes)): pods' traffic between the nodes through WireGuard instead of native routes or the tunnel. kind's nodes are containers sharing the host's kernel, so the host needs the wireguard module loaded (`modprobe wireguard`) before the run.
 - kind needs more than the default 128 inotify instances (`sysctl fs.inotify.max_user_instances=1024`), or kubelet fails with `inotify_init: too many open files` and kubeadm times out.
 
 ## What runs
@@ -41,6 +42,19 @@ Everything else in scope runs, including the specs for limits f documents, so th
 
 ## Results
 
+Run 2026-12-03, branch `integrate-082`: master at `501be5f` (0.8.2, IPv6 table keys in `fwl_v6_key`) with `explain` (drop records v2 carrying `policy_id`) and `wireguard` (`encryption: wireguard`) merged, Kubernetes v1.37.0, no kube-proxy, `docker.io/library/f:int082` and `f-compiler:int082`: the released `ghcr.io/einheitdev/f:0.8.1` with the branch's `fd`, `fctl` and `f-cni` built on the host with the release preset and Debian 13's `loopback` plugin, and the released `f-compiler:0.8.1` with the branch's `fwl` and `f_agent` packages and the host's `wg`.
+
+| cluster | NetworkPolicy | Services | DualStack |
+|---|---|---|---|
+| `--dual-stack`, `routing: native` | 46 passed, 0 failed | 47 passed, 0 failed | 22 passed, 0 failed |
+| `--dual-stack --routing tunnel` | 46 passed, 0 failed | 47 passed, 0 failed | 22 passed, 0 failed |
+| `--ipv6-only`, `routing: native` | 46 passed, 0 failed | 47 passed, 0 failed | - |
+| `--dual-stack --routing tunnel --encryption wireguard` | 46 passed, 0 failed | 47 passed, 0 failed | 22 passed, 0 failed |
+
+Skipped as in the runs below (SCTP, `[Disruptive]`, three schedulable nodes). With `--encryption wireguard` every node had `f_wg` at MTU 1440, rules 2490-2492 into table 249 and `rp_filter` 0 on `f_wg` alone; the tunnel gives way to WireGuard, so no `f_vxlan`. The kind scripts that wait for `policy: in force:`: `kind_cni.py` 9/9, `kind_dualstack.py` 16/16 (D4, the IPv6 ipBlock, among them), `kind_encap.py` 9/9, `kind_masq.py` 9/9 and with `--dual-stack` 17/17, `kind_observe.py` 7/7, `kind_services.py` 9/9; `tests/system/test_wireguard.py` 11/11 under tcx and under clsact.
+
+The stack: the agent's policy for a dual-stack node with ipBlocks of both families, in the 32 shapes of native and tunnel routing, NodePorts, drop events, origins and affinity, in the clear and with `encryption: wireguard`, loads in all 32 (every object, each in a netns with a bpffs of its own). Neither branch adds to any program's frame: the pods' `@tc_ingress` is 456 bytes (464 rounded) with `fwl_frag_note`'s 48 beneath it, exactly the verifier's 512, as on master; `@tc_egress` 344 + 48, the uplink's 376 and 328. `agent/tests/test_stack_budget.py` now holds the widest shapes to 512, measured from the objects without privilege. Two-node kind clusters need `fs.inotify.max_user_instances` above this machine's 128 (systemd in the node: "Failed to create control group inotify object: Too many open files"); it was 512 for the run and 128 again after.
+
 Run 2026-12-02, the 0.8.2 release check: branch `rel082` (master at `f7b71e9`, with NetworkPolicy as policy tables, incremental Service planning and the 4-tuple reuse fix, plus the two fixes below), Kubernetes v1.37.0, no kube-proxy, `docker.io/library/f:rel082` and `f-compiler:rel082`: the released `ghcr.io/einheitdev/f:0.8.1` with the branch's `fd`, `fctl` and `f-cni` built on the host with the release preset and Debian 13's `loopback` plugin at `/usr/lib/f/cni/loopback`, and the released `f-compiler:0.8.1` with the branch's `fwl` and `f_agent` packages.
 
 | cluster | NetworkPolicy | Services | DualStack |
@@ -57,6 +71,16 @@ The kind scripts that wait for the agent's `policy: in force:` line rather than 
 - **Every scrape of the agent's `/metrics` answered 500** (`kind_observe.py` check 1), from the first pass on: four gauges the Services planning added (`f_agent_last_sync_seconds`, `f_agent_service_table_size`, `f_agent_service_table_wanted`, `f_agent_services_unprogrammed`) were set and documented but missing from the agent's catalogue, which refuses an unknown name. Fixed, and `agent/tests/test_metrics.py` now holds every gauge the agent sets to the catalogue.
 
 With the fixes: `kind_cni.py` 9/9, `kind_dualstack.py` 16/16, `kind_encap.py` 9/9 (given `--node-storage`, which it alone lacked: its nodes could not unpack the compiler image on a nearly full `/var`), `kind_masq.py` 9/9 and with `--dual-stack` 17/17, `kind_observe.py` 7/7, `kind_services.py` 9/9. `kind_cni.py`, `kind_masq.py` (IPv4) and `kind_services.py` ran against the images before the fixes, which change nothing an IPv4-only cluster runs.
+
+Run 2026-12-02, branch `wireguard` (`encryption: wireguard`, [kubernetes.md § Encryption between nodes](kubernetes.md#encryption-between-nodes)), Kubernetes v1.37.0, no kube-proxy, `--dual-stack --encryption wireguard`: the released `ghcr.io/einheitdev/f:0.8.1` with the branch's `fd`, `fctl` and `f-cni` built on the host, and the released `f-compiler:0.8.1` with the branch's `fwl` and `f_agent` packages and `wg` (wireguard-tools 1.0.20210914, which links only libc) from the host. Every node made `f_wg` at MTU 1440 under eth0's 1500 and had the other as its one peer.
+
+| suite | passed | failed | skipped by the list | skipped at run time |
+|---|---|---|---|---|
+| NetworkPolicy | 46 | 0 | 5 (SCTP) | 0 |
+| Services | 47 | 0 | 3 (1 SCTP, 2 `[Disruptive]`) | 1 |
+| DualStack | 22 | 0 | 1 (SCTP) | 0 |
+
+The same as natively routed and through the tunnel. What the suites did not catch: none of them reaches a NodePort from **outside** the cluster, and that, sent on to a backend on another node, failed on this cluster -- kind's nodes filter sources by route (`net.ipv4.conf.all.rp_filter = 1`), and the forwarded SYN, arriving through `f_wg` from the first node's address at a masquerade port, has its reply route by the uplink. Found by hand afterwards, fixed (the DaemonSet's `wireguard` init container turns the filter off on `f_wg` alone), and checked by hand on the same cluster: from the host, a NodePort on the control-plane node answered by the worker's pod. The suites were not rerun with the fix (the machine's `/var` ran short); it touches no path they reach.
 
 Run 2026-12-02, branch `ipv6-tunnel` (pods' IPv6 inside the IPv4 VXLAN tunnel on a dual-stack cluster; IPv6-only clusters with `routing: native`), Kubernetes v1.37.0, no kube-proxy, `docker.io/library/f:ipv6-dev` and `f-compiler:ipv6-dev`: the released `ghcr.io/einheitdev/f:0.8.1` with this branch's `fd`, `fctl` and `f-cni` built on the host (Debian 13, as the image), and the released `f-compiler:0.8.1` with this branch's `fwl` and `f_agent` packages.
 

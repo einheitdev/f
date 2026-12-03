@@ -22,6 +22,8 @@
 #
 #   install-cni   copies the static f-cni into /opt/cni/bin
 #   mount-bpffs   mounts the bpffs at /sys/fs/bpf if nothing has
+#   wireguard     with `encryption: wireguard`: the WireGuard device, and
+#                 reverse-path filtering off on it alone (privileged)
 #   bootstrap     compiles the empty cluster's policy if no policy of the
 #                 agent's is current, so fd has a bundle to boot
 #   fd            the datapath: privileged, the node's bpffs shared
@@ -68,6 +70,17 @@
 # sender's identity, and gives pods an MTU 50 bytes below the uplink's.
 # Pod identities are numbered cluster-wide, in the ConfigMap
 # kube-system/f-identities, which the agents write.
+#
+# Encryption between nodes: `encryption: wireguard` sends pods' traffic
+# between nodes through a kernel WireGuard device on each node, f_wg
+# (UDP 51871 between the nodes' addresses, `wireguard-port` to change),
+# whatever `routing` says. Each agent makes its node's key once
+# (/var/lib/f/wireguard/private.key on the node; delete it and restart
+# the pod to rotate), publishes the public key on its Node object, and
+# makes every other node a peer. Pods' MTU is the uplink's less 60 (80
+# with IPv6 node addresses). The nodes need the wireguard module
+# (Linux 5.6 and later have it). docs/kubernetes.md, "Encryption
+# between nodes", says what is and is not encrypted.
 #
 # Dual stack: on a cluster whose nodes have an IPv6 podCIDR as well
 # (Node.spec.podCIDRs), every pod gets an IPv6 address too, and
@@ -131,7 +144,9 @@ rules:
     verbs: [get]
   # The node's not-ready taint (f_agent/taint.py): a node pool that
   # gives new nodes `f.einheit.dev/agent-not-ready` (docs/gke.md) has
-  # it removed by the agent once the node's network is f's.
+  # it removed by the agent once the node's network is f's. And with
+  # `encryption: wireguard`, the node's WireGuard key and endpoint as
+  # annotations on its own Node (f_agent/wireguard.py).
   - apiGroups: [""]
     resources: [nodes]
     verbs: [patch]
@@ -213,10 +228,15 @@ data:
   #   masquerade6: "0"
   # How pods reach other nodes' pods: native (one L2) or tunnel (VXLAN):
   #   routing: tunnel
+  # Encrypt pods' traffic between nodes with WireGuard (replaces both;
+  # off unless set), and its UDP port (default 51871):
+  #   encryption: wireguard
+  #   wireguard-port: "51871"
   # Natively, whether the agent routes each node's podCIDR via that node
   # (on unless "0"; "0" where the network routes them, as GKE's does):
   #   routes: "0"
-  # The pods' MTU (default the uplink's, or with a tunnel its less 50):
+  # The pods' MTU (default the uplink's, or with a tunnel its less 50,
+  # with WireGuard its less 60, or 80 over IPv6):
   #   mtu: "1450"
   # IPv6 for pods on a dual-stack cluster (on unless "0"):
   #   ipv6: "0"
@@ -360,6 +380,31 @@ spec:
             - name: bpffs
               mountPath: /sys/fs/bpf
               mountPropagation: Bidirectional
+        # With `encryption: wireguard` only (it exits at once without):
+        # makes the WireGuard device and turns reverse-path filtering
+        # off on it alone, keeping every other interface's in effect.
+        # WireGuard checks each packet's source against its peer's
+        # allowed IPs; the kernel's filter on the device, which has no
+        # address of its own, would drop a NodePort flow another node
+        # sends on to a pod here. Privileged: /proc/sys is read-only
+        # otherwise, and the agent's container stays unprivileged.
+        - name: wireguard
+          image: ghcr.io/einheitdev/f-compiler:0.8.1
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/bin/f-agent", "--prepare-wireguard"]
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: F_ENCRYPTION
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: encryption
+                  optional: true
+          securityContext:
+            privileged: true
         - name: bootstrap
           image: ghcr.io/einheitdev/f-compiler:0.8.2
           imagePullPolicy: IfNotPresent
@@ -516,6 +561,18 @@ spec:
                   name: f-cni-config
                   key: routes
                   optional: true
+            - name: F_ENCRYPTION
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: encryption
+                  optional: true
+            - name: F_WIREGUARD_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: wireguard-port
+                  optional: true
             - name: F_PROXY_HEALTHZ
               valueFrom:
                 configMapKeyRef:
@@ -596,8 +653,8 @@ spec:
           securityContext:
             # Root to open fd's socket (0600 root) and write the CNI
             # configuration; NET_ADMIN for the routes to other nodes'
-            # pods and the VXLAN device. No BPF: fd is the only writer
-            # of the maps.
+            # pods, the VXLAN device and the WireGuard device and its
+            # rules. No BPF: fd is the only writer of the maps.
             runAsUser: 0
             allowPrivilegeEscalation: false
             capabilities:

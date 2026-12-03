@@ -17,6 +17,11 @@ so they share one identity; a change in any of them is a relabel.
 import dataclasses
 import ipaddress
 
+# The annotations a node's agent publishes its WireGuard key and
+# endpoint in (wireguard.py names them from here).
+WG_KEY_ANNOTATION = "f.einheit.dev/wireguard-public-key"
+WG_ENDPOINT_ANNOTATION = "f.einheit.dev/wireguard-endpoint"
+
 def labels_key(labels):
   """A hashable, ordered form of a label map."""
   return tuple(sorted((labels or {}).items()))
@@ -157,6 +162,11 @@ class Node:
   # The keys of the node's taints: only the agent's own not-ready taint
   # is read (taint.py), and nothing that compares nodes looks at them.
   taints: tuple = dataclasses.field(default=(), compare=False)
+  # What the node's agent publishes with `encryption: wireguard`
+  # (wireguard.py): its device's public key and the address and port it
+  # listens on. Nothing that compares nodes looks at them either.
+  wg_key: str = dataclasses.field(default="", compare=False)
+  wg_endpoint: str = dataclasses.field(default="", compare=False)
 
   @classmethod
   def from_api(cls, obj):
@@ -181,8 +191,11 @@ class Node:
         cidr6 = c
         break
     taints = tuple(t.get("key", "") for t in spec.get("taints", []) or [])
+    notes = meta.get("annotations") or {}
     return cls(name=meta.get("name", ""), internal_ips=addrs, pod_cidr=cidr,
-               internal_ips6=addrs6, pod_cidr6=cidr6, taints=taints)
+               internal_ips6=addrs6, pod_cidr6=cidr6, taints=taints,
+               wg_key=notes.get(WG_KEY_ANNOTATION, "") or "",
+               wg_endpoint=notes.get(WG_ENDPOINT_ANNOTATION, "") or "")
 
 @dataclasses.dataclass
 class Policy:

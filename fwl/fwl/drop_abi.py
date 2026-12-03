@@ -15,15 +15,25 @@ events': the C the emitter stamps into a drop-recording object, and the
 `include/f/drop_events.h`) unpacks. `test_drop_events.py` compiles the
 C and asserts the two agree field for field.
 
-A record names its rule as (zone id, hook, rule index): the zone id is
-`log_abi.zone_id` of the zone's name, so the manifest's `zone_ids`
-resolves it; the hook says which of the zone's two programs dropped
-it, which the log ABI cannot (both hooks of a zone share its id); and
-the rule index is the rule's position in that block, `RULE_DEFAULT`
-for the block's `default drop`.
+A record names its rule as (policy id, zone id, hook, rule index):
+the policy id is the first 32 bits of the SHA-256 of the policy text
+the object was compiled from -- the manifest's `policy_source.sha256` -- so a
+record says which compilation its rule index belongs to, and a reader
+holding another one (a reload between the drop and the read, or a
+policy text kept from an older version) can tell rather than name the
+wrong rule; the zone id is `log_abi.zone_id` of the zone's name, so the
+manifest's `zone_ids` resolves it; the hook says which of the zone's
+two programs dropped it, which the log ABI cannot (both hooks of a zone
+share its id); and the rule index is the rule's position in that block,
+`RULE_DEFAULT` for the block's `default drop`.
+
+Version 2 gave the four bytes version 1 padded with their meaning; the
+size is unchanged, and a version 1 record (which wrote zeros there)
+decodes with policy id 0, "unknown".
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import struct
 
@@ -31,7 +41,9 @@ from fwl import log_abi
 
 # "FDRP".
 MAGIC = 0x46445250
-VERSION = 1
+VERSION = 2
+# The versions `decode` reads: 1 is 2 with the policy id zeroed.
+VERSIONS = (1, 2)
 # The rule index of a block's `default drop`.
 RULE_DEFAULT = 0xFFFFFFFF
 # Which program of the zone dropped the packet.
@@ -52,7 +64,7 @@ STATS = ("recorded", "suppressed", "lost")
 
 # Field order and widths match `C_DECL`; "<" pins little-endian and no
 # implicit padding, so every pad byte is written out.
-FORMAT = "<IHHQIIIBBBxHH16s16s4x"
+FORMAT = "<IHHQIIIBBBxHH16s16sI"
 _STRUCT = struct.Struct(FORMAT)
 SIZE = _STRUCT.size
 
@@ -77,20 +89,31 @@ def address(family: int, raw: bytes) -> str:
   return ""
 
 
+def policy_id(sha256_hex: str) -> int:
+  """The policy id of a text whose SHA-256 is `sha256_hex`: its first
+  32 bits; 0 (unknown) for none."""
+  return int(sha256_hex[:8], 16) if sha256_hex else 0
+
+
+def policy_id_of(text: str) -> int:
+  """The policy id of policy text `text`, as the compiler stamps it."""
+  return policy_id(hashlib.sha256(text.encode("utf-8")).hexdigest())
+
+
 def decode(raw: bytes) -> dict:
   """Unpack one record, or raise `DropAbiError`; the header first."""
   if len(raw) < SIZE:
     raise DropAbiError(
       f"drop event is {len(raw)} bytes, ABI v{VERSION} needs {SIZE}")
   (magic, version, size, ts, zid, rule, ifindex, hook, family, proto,
-   sport, dport, src, dst) = _STRUCT.unpack(raw[:SIZE])
+   sport, dport, src, dst, pid) = _STRUCT.unpack(raw[:SIZE])
   if magic != MAGIC:
     raise DropAbiError(
       f"drop event magic 0x{magic:08x}, expected 0x{MAGIC:08x}")
-  if version != VERSION:
+  if version not in VERSIONS:
     raise DropAbiError(
       f"drop event ABI version {version}, this consumer reads "
-      f"v{VERSION}")
+      f"v{VERSIONS[0]}-v{VERSION}")
   if size != SIZE:
     raise DropAbiError(
       f"drop event declares {size} bytes, ABI v{VERSION} is {SIZE}")
@@ -99,6 +122,7 @@ def decode(raw: bytes) -> dict:
     "ifindex": ifindex, "hook": hook, "family": family, "proto": proto,
     "src_port": sport, "dst_port": dport,
     "src": address(family, src), "dst": address(family, dst),
+    "policy_id": pid if version >= 2 else 0,
   }
 
 
@@ -134,7 +158,10 @@ struct fwl_drop_event {{
   // Network order; an IPv4 address in the first four bytes.
   __u8 src[16];
   __u8 dst[16];
-  __u8 pad1[4];
+  // The first 32 bits of the SHA-256 of the policy text this object
+  // was compiled from (manifest policy_source.sha256): which
+  // compilation rule_index is a rule of. 0: not known.
+  __u32 policy_id;
 }};
 
 // The rate's window: when it opened, and how many it has recorded.
@@ -188,6 +215,7 @@ static __always_inline __u32 fwl_drop_submit(struct __sk_buff *ctx,
   // zone {zone}
   ev->zone_id = 0x{zone_id:08X}u;
   ev->rule_index = rule;
+  ev->policy_id = 0x{policy_id:08X}u;
   ev->ifindex = ctx->ifindex;
   ev->hook = {hook};
   void *data = (void *)(long)ctx->data;
@@ -257,7 +285,9 @@ def c_decl(rate: int) -> str:
                                 ring=RING_BYTES)
 
 
-def helper(zone_name: str, hook: int) -> str:
-  """The helper of the object of `zone_name`'s `hook` block."""
+def helper(zone_name: str, hook: int, policy: int = 0) -> str:
+  """The helper of the object of `zone_name`'s `hook` block, stamping
+  `policy` (`policy_id`) into its records."""
   return HELPER_TEMPLATE.format(zone_id=log_abi.zone_id(zone_name),
-                                zone=zone_name, hook=hook)
+                                zone=zone_name, hook=hook,
+                                policy_id=policy)

@@ -73,6 +73,7 @@ def _zone_program(program: ast.Program, ingress_zone: str | None,
         programs=[zp], zones=program.zones, helpers=program.helpers,
         tables=program.tables, table_aliases=program.table_aliases,
         endpoints=program.endpoints,
+        source_sha256=program.source_sha256,
       )
   raise ValueError(
     f"ingress_zone {ingress_zone!r} matches no @{hook} block"
@@ -516,6 +517,46 @@ def _delivered_by_mac(action, raw: bytes, endpoints) -> list[str]:
   return [e.ifname for e in endpoints if e.mac == dst]
 
 
+def _source_step_ops(step_sources: list[str], program: ast.Program,
+                     case: pkt.PktCase) -> list:
+  """Each step's `endpoint_addrs`, as writes to the address maps:
+  the new addresses under the test run's ifindex, the old ones gone.
+
+  `step_sources` is the C of the object each step runs. Only an object
+  with a source check has the maps; a step on one without them (the
+  other hook, which checks no source) leaves the change to the next
+  step that has them -- the interpreter's addresses are the same
+  throughout, and only a source check reads them."""
+  ops = []
+  have = tuple(case.endpoint_addrs)
+  pending = None
+  ident = case.endpoint_ident or 1
+  for step, src in zip(case.sequence, step_sources):
+    if step.endpoint_ident not in (None, "detach"):
+      ident = step.endpoint_ident
+    if step.endpoint_addrs is not None:
+      pending = step.endpoint_addrs
+    if pending is None or f"{emitter.EP_ADDR_MAP4} SEC" not in src:
+      ops.append(({}, {}))
+      continue
+    me = ep_addrs.Endpoint(
+      ifname="fwltest", addrs=pending,
+      mac="0a:fe:00:00:00:02", host_mac="0a:fe:00:00:00:01", ident=ident,
+      zone=program.hook.interface)
+    up = ep_addrs.map_entries((me,),
+                              lambda _: bpf_runner.TC_TEST_ADDR_IFINDEX,
+                              emitter.EP_ADDR_MAP4, emitter.EP_ADDR_MAP6)
+    gone: dict[str, list[bytes]] = {}
+    for a in have:
+      if a not in pending:
+        name = emitter.EP_ADDR_MAP4 if a.version == 4 else \
+          emitter.EP_ADDR_MAP6
+        gone.setdefault(name, []).append(a.packed)
+    ops.append((up, gone))
+    have, pending = tuple(pending), None
+  return ops
+
+
 def _endpoint_step_ops(c_source: str, steps) -> list:
   """Each step's endpoint relabel or detach, as map writes."""
   ops = []
@@ -584,6 +625,40 @@ def _spec_oracle(case: pkt.PktCase) -> OracleResult:
   return OracleResult("spec", "pass", "")
 
 
+def _interpret(case: pkt.PktCase, program: ast.Program, trace=None):
+  """(EvalResult, Services state, NAT state, NAT zone) of the
+  interpreter over a single-packet case's `program` (one block)."""
+  svc_state = _service_state(case)
+  masq = _masq_zone(program)
+  nat_state = _build_nat_state(case)
+  if masq is not None and nat_state is None:
+    nat_state = interpreter.NatState()
+  result = interpreter.evaluate_full(
+    program, case.packet.fields, _private_rl_state(case, program),
+    geoip_data=(case.geoip_data or None),
+    conntrack=interpreter.ConntrackTable(case.conntrack_seed),
+    nat=nat_state,
+    table_data=(case.table_data or None),
+    endpoint_ident=case.endpoint_ident,
+    endpoint_addrs=case.endpoint_addrs,
+    services=svc_state,
+    endpoints=_case_endpoints(program, case),
+    carried_ident=case.carried_ident,
+    tunnel_key=case.tunnel_key,
+    trace=trace,
+  )
+  return result, svc_state, nat_state, masq
+
+
+def interpret_case(case: pkt.PktCase, trace=None):
+  """(the case's block, the interpreter's EvalResult) for a
+  single-packet case, as the interpreter oracle evaluates it: what
+  decided the verdict is `EvalResult.rule` / `decided_by`."""
+  program = analyzer.analyze(parser.parse(case.source_fw))
+  program = _zone_program(program, case.ingress_zone, case.hook)
+  return program, _interpret(case, program, trace)[0]
+
+
 def _interpreter_oracle(
   case: pkt.PktCase, expected: interpreter.XdpAction
 ) -> OracleResult:
@@ -607,24 +682,7 @@ def _interpreter_oracle(
     )
 
   program = _zone_program(program, case.ingress_zone, case.hook)
-  svc_state = _service_state(case)
-  masq = _masq_zone(program)
-  nat_state = _build_nat_state(case)
-  if masq is not None and nat_state is None:
-    nat_state = interpreter.NatState()
-  result = interpreter.evaluate_full(
-    program, case.packet.fields, _private_rl_state(case, program),
-    geoip_data=(case.geoip_data or None),
-    conntrack=interpreter.ConntrackTable(case.conntrack_seed),
-    nat=nat_state,
-    table_data=(case.table_data or None),
-    endpoint_ident=case.endpoint_ident,
-    endpoint_addrs=case.endpoint_addrs,
-    services=svc_state,
-    endpoints=_case_endpoints(program, case),
-    carried_ident=case.carried_ident,
-    tunnel_key=case.tunnel_key,
-  )
+  result, svc_state, nat_state, masq = _interpret(case, program)
   action, output_packet = result.action, result.output_packet
   tun_diff = _check_tunnel(
     case.expected, result.tunnel_stats, result.encap,
@@ -1192,6 +1250,7 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
   # The endpoint's identity, carried across steps and changed by a
   # step's `endpoint_ident` the way `fd` changes it on a running box.
   endpoint_ident = case.endpoint_ident
+  endpoint_addrs = case.endpoint_addrs
   endpoints = _case_endpoints(program, case)
   svc_state = _service_state(case)
   # The node's drop-event budget, carried across the steps as the BPF
@@ -1207,6 +1266,8 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
       endpoint_ident = None
     elif step.endpoint_ident is not None:
       endpoint_ident = step.endpoint_ident
+    if step.endpoint_addrs is not None:
+      endpoint_addrs = step.endpoint_addrs
     res = interpreter.evaluate_full(
       programs[step.hook or case.hook], step.packet.fields, rl_state,
       geoip_data=(case.geoip_data or None), conntrack=ct, nat=nat,
@@ -1214,7 +1275,7 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
       # `remember` writes into, and None would hand every step a
       # fresh one, forgetting what the steps before it learned.
       table_data=tables, endpoint_ident=endpoint_ident,
-      endpoint_addrs=case.endpoint_addrs, services=svc_state,
+      endpoint_addrs=endpoint_addrs, services=svc_state,
       endpoints=endpoints, drops=drops,
     )
     drop_diff = _check_drops(step.expected, res.drop_events,
@@ -1348,10 +1409,14 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
   step_ops = [_build_table_map_ops(program, step) for step in case.sequence]
   # A step's endpoint relabel rides with its table writes: both are
   # `fd` changing a map between two packets on the same loaded object.
-  for (t_up, t_del), (e_up, e_del) in zip(
-      step_ops, _endpoint_step_ops(c_source, case.sequence)):
+  for (t_up, t_del), (e_up, e_del), (a_up, a_del) in zip(
+      step_ops, _endpoint_step_ops(c_source, case.sequence),
+      _source_step_ops([([c_source] + others)[k] for k in step_objects],
+                       program, case)):
     t_up.update(e_up)
     t_del.update(e_del)
+    t_up.update(a_up)
+    t_del.update(a_del)
   # Services: `fd` rederives a selection map whenever its backend table
   # changes, so a step that writes tables rewrites the selection map
   # from the tables as the step leaves them.
@@ -2094,6 +2159,15 @@ def _bpf_drops(result, program) -> tuple[list, dict]:
   }
   events = [dataclasses.replace(e, zone=by_id.get(e.zone, e.zone))
             for e in result.drop_events]
+  # Every record names the compilation its rule index belongs to: the
+  # policy id of the text this object was compiled from. A record that
+  # names another is shown under it, so the comparison fails saying so.
+  want = drop_abi.policy_id(program.source_sha256)
+  for i, pid in enumerate(getattr(result, "drop_policy_ids", ())):
+    if i < len(events) and pid != want:
+      events[i] = dataclasses.replace(
+        events[i], zone=f"{events[i].zone} (policy id 0x{pid:08X}, "
+        f"compiled as 0x{want:08X})")
   stats = {drop_abi.STATS[k]: v for k, v in result.drop_deltas.items()
            if k < len(drop_abi.STATS)}
   return events, stats
