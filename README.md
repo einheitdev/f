@@ -72,7 +72,16 @@ On three identical GKE clusters f 0.8.1 had lower pod-to-pod latency and a highe
 ## Install
 
 - **Debian 13:** `sudo apt install ./f-firewall_<version>-1_amd64.deb` from the [latest release](https://github.com/einheitdev/f/releases/latest), then [docs/install.md](docs/install.md).
-- **Kubernetes:** `kubectl apply -f deploy/k8s/f-cni.yaml`, see [docs/kubernetes.md](docs/kubernetes.md).
+- **Kubernetes:** on a cluster with no CNI (kind, GKE Standard or EKS),
+
+  ```
+  pip install "git+https://github.com/einheitdev/f#subdirectory=kubectl-f"
+  kubectl f install --platform kind      # or gke, eks; --encryption wireguard
+  kubectl f status
+  kubectl f connectivity test
+  ```
+
+  or `helm install f oci://ghcr.io/einheitdev/charts/f --namespace kube-system`, or `kubectl apply -f deploy/k8s/f-cni.yaml`. See [docs/kubernetes.md](docs/kubernetes.md).
 - **Containers:** `docker pull kruskowski/f:0.8.2` and `kruskowski/f:0.8.2-compiler`, or `ghcr.io/einheitdev/f` and `ghcr.io/einheitdev/f-compiler`; amd64 and arm64, see [docs/container.md](docs/container.md).
 - **From source:** [docs/building.md](docs/building.md).
 

@@ -598,6 +598,22 @@ install(DIRECTORY agent/f_agent/
   PATTERN "__pycache__" EXCLUDE
   PATTERN "*.pyc" EXCLUDE
 )
+# kubectl f, the cluster CLI (kubectl-f/), beside the agent in the
+# compiler image. Its VERSION and f-cni.yaml are links into the
+# repository and would dangle on a box, so the files they point at are
+# installed in their place.
+install(PROGRAMS deploy/kubectl_f_launcher.py
+  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME kubectl-f COMPONENT f)
+install(DIRECTORY kubectl-f/kubectl_f/
+  DESTINATION lib/f/python/kubectl_f
+  COMPONENT f
+  PATTERN "__pycache__" EXCLUDE
+  PATTERN "*.pyc" EXCLUDE
+  PATTERN "VERSION" EXCLUDE
+  PATTERN "f-cni.yaml" EXCLUDE
+)
+install(FILES VERSION deploy/k8s/f-cni.yaml
+  DESTINATION lib/f/python/kubectl_f COMPONENT f)
 
 install(FILES
   deploy/fd.yaml

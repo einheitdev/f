@@ -179,6 +179,19 @@ increase(f_endpoint_spoofed_total[5m]) > 0
 sum by (namespace) (rate(f_policy_drops_total[5m])) > 1
 ```
 
+## Status
+
+Beside `/metrics`, every node's agent serves `/status`: one JSON document of what it knows about the node -- its version, whether `fd` answers, how long ago a pass last brought `fd` to the cluster, whether the CNI configuration is written (and if not, why), whether the NetworkPolicies are in force (and which are not), the Services the tables could not hold, and with WireGuard the peers it has and the nodes it expects -- with `problems`, the agent's own list of what is wrong, and `healthy`. `f-agent status` in the agent's container asks it at the container's own `metrics-address` and `metrics-port` and exits 0 when the node is healthy, 1 when it is not, 2 when the agent does not answer (`--json` for the document):
+
+```
+$ kubectl -n kube-system exec ds/f -c agent -- f-agent status
+node kind-worker: healthy
+  agent 0.8.2, fd 0.8.2
+  routing native, encryption none
+```
+
+`kubectl f status` asks every node this and adds what the API says (the node's Ready condition and taint, the f pod's containers and restarts, the images): [kubernetes.md § In one command](kubernetes.md#in-one-command).
+
 ## Seeing drops: why was this dropped
 
 A counter says that something was refused; a drop event says which packet, between which pods, and by what. Drop events are off by default and cost nothing then: the policy `fd` runs is byte for byte the one it runs without them.

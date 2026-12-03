@@ -22,6 +22,34 @@ The agent runs in the compiler image (`f-compiler`), not in `fd`'s, because it c
 
 Requirements: Linux 6.6 or later on the nodes (tcx; clsact is the fallback) with cgroup v2 (the socket programs; every current distribution and kind), a cluster created with no CNI, a controller manager that allocates node pod CIDRs (`--allocate-node-cidrs`, the default for kind and for kubeadm with a pod subnet) or, where none does, `pod-cidr-pool` in `f-cni-config` ([eks.md § Pod ranges](eks.md#pod-ranges)), and nodes either on one L2 (the default, `routing: native`) or able to reach each other's addresses on UDP 8472 (`routing: tunnel`; see [Routing between nodes](#routing-between-nodes)), or on UDP 51871 with the wireguard module loaded (`encryption: wireguard`; see [Encryption between nodes](#encryption-between-nodes)). kube-proxy is optional: see [Without kube-proxy](#without-kube-proxy).
 
+### In one command
+
+```
+$ pip install "git+https://github.com/einheitdev/f#subdirectory=kubectl-f"
+$ kubectl f install --platform kind          # or gke, eks
+$ kubectl f status
+$ kubectl f connectivity test
+```
+
+`kubectl f install` reads the cluster, decides the settings for the platform, applies `deploy/k8s/f-cni.yaml` with them and waits until every node runs f, its taint is gone and CoreDNS answers. It refuses a cluster that still runs another CNI, and on a kind cluster without kube-proxy it seeds the agents with the API server's address. It creates and changes nothing in the cloud: the steps only the cloud can take (a node-pool taint, the EKS source/destination check, removing an add-on) are printed with the cluster's own names filled in. `--encryption wireguard` turns on [encryption between nodes](#encryption-between-nodes), `--set KEY=VALUE` sets any `f-cni-config` key, `--image` and `--compiler-image` install other images (for kind, `kind load docker-image` them first), and `--dry-run` prints the objects, the cloud's steps and the equivalent `helm` command, and changes nothing.
+
+`kubectl f status` says, node by node, whether the node is Ready, its f pod, the agent's version, whether the NetworkPolicies are in force (and which are not), Services the tables could not hold, and WireGuard peers, and exits non-zero when anything is wrong. It asks each agent's `/status` ([observability.md](observability.md#status)) through `f-agent status` in its container.
+
+`kubectl f connectivity test` deploys a test set into a namespace of its own and removes it afterwards: pod to pod on one node and across, a ClusterIP, the Service's DNS name, a NodePort, a NetworkPolicy that denies one client and admits another, IPv6 on a dual-stack cluster, and with WireGuard the bytes counted on the peer. One PASS, FAIL or SKIP line each. `--conformance` then runs the upstream NetworkPolicy and Services suites against the cluster, as [conformance.md](conformance.md) publishes them. `kubectl f explain ...` runs [`f-agent explain`](explain.md) on the source's node.
+
+`kubectl f` needs Python 3.11 and PyYAML, and `kubectl`, through which it does everything (so a kubeconfig's credential plugin works unchanged). The compiler image carries it as `kubectl-f`.
+
+**With Helm.** The chart renders the same objects as the manifest (`deploy/tests/test_helm_chart.py` holds the two to each other) and takes every `f-cni-config` key under `config:` ([values.yaml](../deploy/helm/f/values.yaml)):
+
+```
+$ helm install f oci://ghcr.io/einheitdev/charts/f --namespace kube-system \
+    --set-string config.routing=tunnel
+```
+
+`kubectl f install --platform gke --dry-run` prints the `helm` command line for a platform. The chart installs into `kube-system` only.
+
+### By hand
+
 ```
 $ ci/build.py image --cli-dir ../cli --ui-dir ../ui      # f:<tag>, f-compiler:<tag>
 $ kind create cluster --config kind.yaml                 # networking.disableDefaultCNI: true
@@ -31,11 +59,11 @@ $ sed -E 's#ghcr.io/einheitdev/f:[^ ]+#f:<tag>#; s#ghcr.io/einheitdev/f-compiler
 $ kubectl get nodes                                      # Ready within a minute
 ```
 
-**On Google Kubernetes Engine** (Standard), follow [gke.md](gke.md): a node-pool taint, the plugin in `/home/kubernetes/bin`, and `routes: "0"`, with kube-proxy left as GKE installs it.
+**On Google Kubernetes Engine** (Standard), [gke.md](gke.md): a node-pool taint, the plugin in `/home/kubernetes/bin`, and `routes: "0"`, with kube-proxy left as GKE installs it.
 
-**On Amazon EKS**, follow [eks.md](eks.md): no VPC CNI, a node-group taint, the nodes' source/destination check off, `routing: tunnel` and `pod-cidr-pool`, and the kube-proxy add-on removed.
+**On Amazon EKS**, [eks.md](eks.md): no VPC CNI, a node-group taint, the nodes' source/destination check off, `routing: tunnel` and `pod-cidr-pool`, and the kube-proxy add-on removed.
 
-`tests/e2e/kind_cni.py` does all of that, then the checks below. On a machine where kind's nodes fail with `inotify_init: too many open files`, raise `fs.inotify.max_user_instances` (kind's known issue; 128 is not enough when root already holds many).
+`tests/e2e/kind_ops.py` makes a kind cluster and runs `kubectl f install`, `status` and `connectivity test` on it (or `helm install`, with `--helm`); `tests/e2e/kind_cni.py` does the steps by hand, then the checks below. On a machine where kind's nodes fail with `inotify_init: too many open files`, raise `fs.inotify.max_user_instances` (kind's known issue; 128 is not enough when root already holds many).
 
 ## A pod's network
 
