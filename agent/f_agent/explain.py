@@ -642,6 +642,13 @@ class Explainer:
 
   # -- one hook ----------------------------------------------------------
 
+  # The identity fd holds each of the node's own devices under
+  # (reconcile.py, endpoint_moves): what `pkt.endpoint` reads in their
+  # hooks -- a FirewallPolicy's uplink block is guarded by it.
+  ZONE_IDENTS = {translate.UPLINK_ZONE: ids.HOST,
+                 translate.TUNNEL_ZONE: ids.REMOTE_NODE,
+                 translate.WIREGUARD_ZONE: ids.REMOTE_NODE}
+
   def _hop(self, node, zone, hook, packet, endpoint=None, carried=None,
            tunnel_key=None):
     """Run one hook; the Hop, or None when the node has no such block."""
@@ -652,7 +659,8 @@ class Explainer:
     block = st.blocks.get((zone, hook))
     if block is None:
       return None
-    ident = addrs = None
+    ident = self.ZONE_IDENTS.get(zone)
+    addrs = None
     label = zone
     if endpoint is not None:
       pod = self.cluster.pods[endpoint]

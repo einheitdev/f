@@ -769,6 +769,37 @@ def test_explain_names_the_firewall_policy_that_dropped(tmp_path):
   assert why[0]["by"] == "FirewallPolicy" and why[0]["rule"] == 1
   assert "learned ban" in " ".join(ex.caveats())
 
+def test_explain_runs_an_uplink_block_as_the_host():
+  # As found on kind: node-ssh dropped SSH from outside at the node, and
+  # simulate said it was allowed -- explain ran the uplink's hooks with
+  # no endpoint, and the policy's guard reads pkt.endpoint, which fd
+  # gives the uplink as the host.
+  host = firewall.FirewallPolicy("node-ssh", {
+    "nodeSelector": {"matchLabels": {"role": "db"}},
+    "policy": textwrap.dedent("""\
+      endpoints uplink
+      @tc_ingress(uplink)
+      allow if pkt.src_ip in 10.0.0.0/8
+      drop if pkt.proto == tcp and pkt.dst_port == 22
+      """)})
+  c = cluster(host)
+  ex = explain.Explainer(c, explain.model_views(c, translate.Config()))
+
+  def ask(src, dst):
+    return ex.explain(explain.resolve(c, [src]),
+                      explain.resolve(c, [dst]), reply=False)
+  rep = ask("203.0.113.7", "172.18.0.3:22/tcp")
+  assert rep.verdict == "dropped"
+  why = explain.decided(rep)
+  assert why[0]["by"] == "FirewallPolicy"
+  assert why[0]["policy"] == "node-ssh"
+  assert why[0]["hook"] == "uplink tc_ingress"
+  # The site, another port, and the node the policy does not select.
+  for src, dst in (("10.1.2.3", "172.18.0.3:22/tcp"),
+                   ("203.0.113.7", "172.18.0.3:80/tcp"),
+                   ("203.0.113.7", "172.18.0.2:22/tcp")):
+    assert ask(src, dst).verdict == "allowed", (src, dst)
+
 def test_simulate_a_proposed_policy(tmp_path, capsys):
   yaml = pytest.importorskip("yaml")
   c = cluster()
