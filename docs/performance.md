@@ -68,7 +68,7 @@ Harness and full results, including how two earlier conclusions here turned out 
 
 ## Kubernetes CNI
 
-f as the CNI of a Google Kubernetes Engine cluster, against the two datapaths GKE itself offers, on three otherwise identical clusters, measured on 2026-12-02. Every run's raw result is in [`perf-data/cni-gke-2026-12-02.json`](perf-data/cni-gke-2026-12-02.json); the harness is [`tests/perf/cni_bench.py`](../tests/perf/cni_bench.py), which runs against any cluster's kubeconfig (`--kubeconfig`, `--label`, `--out`), and `cni_bench.py report <file>` prints the tables below from a results file. The tables are f 0.8.1's. f was measured again before 0.8.2, on master and on one cluster made the same way: [Rerun before 0.8.2](#rerun-before-082), raw results in [`perf-data/cni-gke-f-0.8.2-2026-12-02.json`](perf-data/cni-gke-f-0.8.2-2026-12-02.json). The charts show both.
+f as the CNI of a Google Kubernetes Engine cluster, against the two datapaths GKE itself offers, on three otherwise identical clusters, measured on 2026-12-02. Every run's raw result is in [`perf-data/cni-gke-2026-12-02.json`](perf-data/cni-gke-2026-12-02.json); the harness is [`tests/perf/cni_bench.py`](../tests/perf/cni_bench.py), which runs against any cluster's kubeconfig (`--kubeconfig`, `--label`, `--out`), and `cni_bench.py report <file>` prints the tables below from a results file. The tables are f 0.8.1's. f was measured again before 0.8.2, on master and on one cluster made the same way: [Rerun before 0.8.2](#rerun-before-082), raw results in [`perf-data/cni-gke-f-0.8.2-2026-12-02.json`](perf-data/cni-gke-f-0.8.2-2026-12-02.json). The charts show both. How each node's agent scales with the cluster's size -- to 8,000 nodes, simulated with kwok on one machine -- is [Cluster size](#cluster-size-one-agent-against-8000-nodes-kwok).
 
 ### The clusters
 
@@ -263,6 +263,87 @@ TCP_RR, TCP_CRR and one TCP stream, median (min-max) of five runs:
 - **The checks**: every policy count enforced as written (unlabelled refused, client admitted; 21 in 6.5 s and 101 in 18.1 s from the start of `kubectl apply`, 0.8.1's 6.4 and Dataplane V2's 16.2 in the comparison); the 4-tuple collision connects (0.8.1 on the same VMs: times out); Service programming as in finding 3.
 - **Not measured**: f-agent's metrics during the policy phases (`checks.policy_*.agent_metrics` in the file holds errors): every scrape of `/metrics` answered 500 on master, four gauges missing from the agent's catalogue, found by `tests/e2e/kind_observe.py` and fixed after these images were built ([conformance.md](conformance.md#results)). The datapath does not depend on them.
 
+### Cluster size: one agent against 8,000 nodes (kwok)
+
+Every node's f-agent watches the whole cluster -- every pod, node, Service, EndpointSlice and policy -- although only its own node's pods are local, so its cost grows with the cluster even where the node does not. This measures that on one workstation, on 2026-12-03: a kind cluster of two real nodes running f (`encryption: wireguard`, no kube-proxy), and [kwok](https://kwok.sigs.k8s.io/) registering fake nodes and pods in the same API server. The fake ones run nothing, but the agents see them exactly as real ones. The harness is [`tests/perf/kwok_scale.py`](../tests/perf/kwok_scale.py) (`up`, `run --steps`, `down`, `report <file>`), the raw results [`perf-data/kwok-scale-2026-12-03.json`](perf-data/kwok-scale-2026-12-03.json), and `kwok_scale.py report` prints the tables below from it.
+
+**The workload**, per fake node: 30 pods; every 10 pods one label set (a Deployment: `app` and `pod-template-hash`) with its own Service; every 30 label sets one namespace, with one NetworkPolicy admitting the namespace's own pods on tcp/8080. Every fake node publishes a WireGuard key and endpoint, so each real node's device has a peer and a route for it. So at 5,000 nodes: 150,000 pods, 15,000 identities, 15,000 Services with 150,000 endpoints, 500 policies making 450,000 `pol_in` entries, 5,000 WireGuard peers. The fake nodes' addresses are blackholed inside the kind nodes, so nothing the agents or WireGuard send to them leaves a node.
+
+**At each step**, on the worker's agent: its RSS and CPU (this machine's `/proc`) over 60 s at rest and over 60 s while 20 pods a second are replaced across the fake nodes; the duration of its passes; and, from a client pod on the worker, how long a change takes to be in force there -- a new Service until its ClusterIP answers, its selector changed until the new backend answers, a NetworkPolicy isolating a backend until connections to it time out three times running and its deletion until they answer, timed from the API call in the pod; and a node joining, from its creation until the worker's agent logs its WireGuard route (the kubelet's log timestamps, same clock). Five of each. Two runs: master (`cb5fe8d`) and the branch with the fixes [below](#what-it-found), each on a fresh cluster grown 100, 500, 1,000, 2,000, 3,000 and (the branch) 5,000 fake nodes; then the branch alone in one step to 8,000, where this machine's memory stopped it (46 of 62 GiB in use; the API server alone 11 GiB).
+
+**master**, median (min-max) of five; at 3,000 nothing at all ([below](#what-it-found)):
+
+| fake nodes | 100 | 500 | 1,000 | 2,000 | 3,000 |
+|---|---|---|---|---|---|
+| a pass at rest, ms | 59 | 301 | 669 | 1,453 | 2,284, and it fails |
+| a new Service, created to first connection, s | 0.29 | 0.57 | 0.84 | 2.46 (1.92-2.72) | never |
+| its selector changed, to the new backend, s | 0.19 | 0.42 | 0.80 | 1.70 | never |
+| a NetworkPolicy, created to refusing, s | 0.40 | 0.65 | 1.03 | 1.83 (1.73-2.81) | never |
+| a node joins, to its WireGuard route, s | 0.19 | 0.48 | 0.94 | 1.80 | never |
+| a new Service while pods churn, s | 0.29 | 0.83 | 1.12 | 2.99 | never |
+| agent RSS, MiB | 45 | 110 | 181 | 340 | 462 |
+| agent CPU at rest / pods churning, cores | 0.02 / 0.56 | 0.07 / 0.81 | 0.13 / 0.88 | 0.28 / 0.91 | 0.52 / 0.55 |
+
+**The branch**, median (min-max) of five:
+
+| fake nodes | 100 | 500 | 1,000 | 2,000 | 3,000 | 5,000 | 8,000 |
+|---|---|---|---|---|---|---|---|
+| a pass at rest, ms | 26 | 173 | 395 | 829 | 1,416 | 2,516 | 4,135 |
+| a pass that wrote, pods churning, ms | 63 | 244 | 502 | 1,153 | 1,863 | 3,823 | 5,898 |
+| passes a second, pods churning | 8.2 | 3.2 | 1.6 | 0.77 | 0.50 | 0.23 | 0.15 |
+| a new Service, created to first connection, s | 0.29 | 0.30 | 0.57 | 1.10 | 2.73 | 5.73 (4.10-6.27) | 10.35 (7.38-10.62) |
+| its selector changed, to the new backend, s | 0.13 | 0.27 | 0.52 | 1.05 | 1.67 | 2.89 | 4.98 |
+| a NetworkPolicy, created to refusing, s | 0.37 | 0.52 | 0.75 | 1.25 | 1.80 | 2.88 (2.59-3.03) | 9.25 (8.56-9.83) |
+| the NetworkPolicy deleted, to answering, s | 0.29 | 0.28 | 0.56 | 1.10 | 1.63 | 2.99 | 8.66 (1.09-9.75) |
+| a node joins, to its WireGuard route, s | 0.15 | 0.30 | 0.60 | 1.18 | 1.84 | 3.47 | 10.54 |
+| a node leaves, its route gone, s | 0.15 | 0.33 | 0.62 | 1.74 | 3.08 | 6.00 | 10.25 |
+| a new Service while pods churn, s | 0.29 | 0.53 | 0.83 | 1.65 | 3.54 | 7.13 | 11.96 |
+| agent RSS at rest, MiB | 47 | 117 | 198 | 370 | 531 | 826 | 1,353 |
+| agent CPU at rest, cores | 0.01 | 0.04 | 0.09 | 0.18 | 0.45 | 0.67 | 0.90 |
+| agent CPU, pods churning, cores | 0.47 | 0.75 | 0.77 | 0.88 | 0.88 | 0.79 | 0.88 |
+| fd's working set, MiB | 96 | 122 | 159 | 267 | 398 | 685 | 892 |
+
+**The worker's tables**, entries / size, on the branch (master's are the same up to 2,000, in the sizes the next section names):
+
+| fake nodes | 1,000 | 2,000 | 3,000 | 5,000 | 8,000 |
+|---|---|---|---|---|---|
+| ipcache | 30,963 / 524,288 | 61,936 / 524,288 | 92,853 / 524,288 | 154,745 / 524,288 | 247,388 / 524,288 |
+| cluster | 2,004 / 65,536 | 4,004 / 65,536 | 6,004 / 65,536 | 10,004 / 65,536 | 16,004 / 65,536 |
+| podnets | 1,002 / 65,536 | 2,002 / 65,536 | 3,002 / 65,536 | 5,002 / 65,536 | 8,002 / 65,536 |
+| iso_in | 3,001 / 32,768 | 6,001 / 32,768 | 9,001 / 32,768 | 15,000 / 32,768 | 24,000 / 32,768 |
+| pol_in | 90,000 / 1,048,576 | 180,000 / 1,048,576 | 270,000 / 1,048,576 | 449,941 / 1,048,576 | 719,941 / 1,048,576 |
+| services | 3,004 / 4,096 | 6,004 / 8,192 | 9,004 / 16,384 | 15,004 / 32,768 | 24,005 / 32,768 |
+| svc_backends | 29,964 / 65,536 | 59,942 / 131,072 | 89,877 / 131,072 | 149,783 / 262,144 | 239,541 / 524,288 |
+| WireGuard peers | 1,001 | 2,001 | 3,001 | 5,001 | 8,001 |
+
+**What N agents cost the API server, estimated.** Fake nodes run no agent, so this is one agent's traffic -- the harness lists and watches what the agent does, and reads what it reads -- times the number of nodes, not a measurement of an API server serving N agents:
+
+| fake nodes | 1,000 | 2,000 | 5,000 | 8,000 |
+|---|---|---|---|---|
+| one agent's full list (its start, or a re-list after `410 Gone`), MiB | 118 | 236 | 591 | 945 |
+| every agent re-listing at once, GiB | 116 | 462 | 2,885 | 7,387 |
+| watch events written to all agents a second, 20 pods a second churning | 139,000 | 307,000 | 736,000 | 1,022,000 |
+| watch MiB/s written to all agents, pods churning | 443 | 1,006 | 2,397 | 3,281 |
+| `kube-system/f-identities` as read, KiB | 293 | 586 | 1,470 | 1,209 (no `managedFields` in that run's copy) |
+| its reads by all agents, MiB/s: master (every pass, churning) | 304 | 569 | - | - |
+| its reads by all agents, MiB/s: the branch (at most every 10 s) | 29 | 115 | 718 | 945 |
+
+Pods are 86% of a list (507 of 591 MiB at 5,000); each pod replaced is about four pod events and three EndpointSlice events to every agent. At rest the watches carry almost nothing but the nodes' status updates (kwok refreshes each node's every 10-20 minutes; a kubelet does it at least every 5).
+
+#### What it found
+
+**1. On master, a cluster past 2,047 nodes stops every node's agent.** The `cluster` table -- every node's podCIDR and address, the ranges masquerade leaves alone -- held 4,096 entries, two a node. At 3,000 fake nodes fd refused the agent's table batch (`table 'cluster' holds 4004 of its 4096 entries, so 1908 of these 2000 new entries would not fit ... Refused whole and nothing was written`), and since one batch carries every table's changes, from then on the worker took no change at all: no new Service answered, no NetworkPolicy came into force and no joining node became a WireGuard peer within 30 s (each tried once), every pass failing (`f_agent_syncs_total{result="failed"}`, `f_agent_policy_stale` 1). With kube-proxy running, as in kind by default and on GKE, a new Service still answered in 3.4 s -- kube-proxy's, not f's -- which is why these runs have no kube-proxy. Next in line on master at this density: the ipcache (65,536; every pod's address) at about 2,100 nodes, `iso_in` (8,192 identities) at 2,700, `pol_in` (262,144) at 2,900. **Fixed on the branch** (`64c51f5`): the address tables and the policy tables are tries that allocate as they fill (`BPF_F_NO_PREALLOC`), so their bounds now cost nothing until used -- ipcache 524,288, `cluster`, `podnets` and `nodes` 65,536, the policy tables 1,048,576; the isolation sets are preallocated hashes, now 32,768 identities. fd's working set was the same at equal size on both (263 against 267 MiB at 2,000 nodes).
+
+**2. A pass matched every selector against every identity in the cluster** -- each policy's subject and peers, and each subject again for the isolation sets: selectors times identities, quadratic in the cluster for the ordinary one-policy-per-namespace shape (7.5 million matches a pass at 5,000 nodes). Each pass also hashed every pod's label set twice (sha256 of its JSON) and parsed every pod's address. **Fixed on the branch** (`204d5ba`): a namespaced selector is offered its own namespace's identities only, distinct subjects are matched once, and the digests and parses are remembered. The translation of one pass, offline, on this cluster's shape: 0.46, 1.06 and 3.19 s at 1,000, 2,000 and 5,000 nodes before; 0.19, 0.38 and 1.17 s after. In the cluster, a pass at rest at 2,000 nodes went from 1.45 to 0.83 s, a new Service from 2.46 to 1.10 s, a joining node from 1.80 to 1.18 s.
+
+**3. Every pass read the whole identity ConfigMap.** With cluster-wide identities (the default), each pass began with a GET of `kube-system/f-identities`, and a pass runs on every event anywhere in the cluster. While pods churned at 2,000 nodes that is 586 KiB at half a pass a second, from every agent: an estimated 569 MiB/s for the API server. **Fixed on the branch** (`0d045de`): read at most every `--identity-refresh` seconds (10); a label set a node meets with no number is still numbered by compare-and-swap, which re-reads on a conflict. That bounds it -- 115 MiB/s at 2,000 nodes -- but does not make it small: at 5,000 nodes the map is 1.47 MB as served and every agent reading it every 10 s is an estimated 718 MiB/s. Not fixed: watching that one object, or an object per identity as Cilium does, would cost only its changes.
+
+**4. Every pass is still the whole cluster** -- linear now, and the agent is one Python process. On the branch a pass costs about half a second per 1,000 nodes at this density (0.83 s at 2,000, 2.5 s at 5,000, 4.1 s at 8,000), and every change waits for the pass in flight and then its own, so a change is in force in one to two passes: a selector change, a NetworkPolicy or a joining node in 1.0-1.3 s at 2,000 nodes, about 3 s at 5,000, 5-10 s at 8,000. With 20 pods a second churning, the agent ran its passes back to back at 0.8-0.9 of a core from 2,000 nodes on -- it does not fall behind, it batches more per pass -- and a new Service took 1.65 s at 2,000, 7.1 s at 5,000 and 12 s at 8,000. A new Service is slower than a selector change because it is two changes, the Service and then the EndpointSlice the control plane makes for it, whose controller was itself slower on this machine as the cluster grew. At rest the agent still ran a full pass every 5 s (`--resync`, which re-attaches what an fd restart dropped): 0.18 of a core at 2,000 nodes, 0.67 at 5,000. Memory grows linearly, about 165 MiB of agent and 120 MiB of fd per 1,000 nodes: 826 and 685 MiB at 5,000, 1,353 and 892 at 8,000.
+
+**Where it scales and where it does not.** Linear: the agent's memory, fd's tables and memory, a pass, and so the time any one change takes. Bounded: the agent's CPU, at one core, which is where the time to a change starts growing with the cluster rather than staying flat. Quadratic for the cluster as a whole: what the API server sends, since every one of N agents receives every change in the cluster, and the identity map's reads. The first limit, on master, was a fixed table size at 2,047 nodes; on the branch no table, probe or agent failed up to 8,000 nodes, where this machine's memory was the limit. Next, beyond what was measured: the identity ConfigMap, at about 52 bytes a label set as served (1.24 MB at 24,000), reaches etcd's default 1.5 MiB request limit at about 30,000 label sets, 10,000 nodes at this density, after which a new label set gets no number and its pods stay isolated as `init`.
+
+**Not measured, or not like a real cluster.** One agent's numbers on one machine whose CPUs also ran the API server, etcd, kwok and the harness: at 5,000 nodes and above the probes themselves were slowed (a connect missing its 0.25 s), which is why a policy counts as in force only after three timeouts in a row; the first 5,000-node policy figures were taken again that way, on the 8,000-node cluster shrunk back to the 5,000-node workload. The API server's cost is an estimate. The `rest` windows at 3,000 nodes and up still had the control plane finishing the step's EndpointSlices and kwok's node updates in them. Fake pods have no veths: the worker's own pods were the probe's three. The cluster had no kube-proxy; f translated every Service.
+
 ### Caveats
 
 - **One day, one zone, one cluster each**, on different VMs at different times (f and Dataplane V2 measured side by side, Calico after them). The ranges are the five repetitions'; they say nothing about how a cloud varies between days. For f and Calico the TCP latencies and rates moved by 10-15% at most, UDP by 20-30%; Dataplane V2's cross-node TCP_RR and TCP_CRR by 20-40%. f's leads in latency and connection rate across nodes hold repetition by repetition: its slowest run beat the others' fastest.
@@ -284,3 +365,6 @@ TCP_RR, TCP_CRR and one TCP stream, median (min-max) of five runs:
 6. The per-packet cost of policy (21 policies: 8% fewer connections, p99 +12%), which Dataplane V2 and Calico do not show: gone on master ([Rerun before 0.8.2](#rerun-before-082)).
 7. Run tests/perf's unit tests in `ci/build.py`, which does not collect them yet.
 8. Master across nodes against 0.8.1 on the same VMs: 6 µs at p50 and 3-8% of TCP_CRR, not yet told apart from the hour between the runs. Interleave the two in one run to settle it.
+9. Cluster size: every agent's pass is the whole cluster, about half a second per 1,000 nodes at 30 pods a node, so a change takes one to two passes ([Cluster size](#cluster-size-one-agent-against-8000-nodes-kwok), finding 4). Plan only what an event changed for pods and policies, as Services already are, and do the 5-second idle pass's endpoint check without translating.
+10. The identity ConfigMap: watch it rather than read it every 10 s (718 MiB/s for the API server at 5,000 nodes, estimated), and move past one object before about 30,000 label sets (finding 3).
+11. Every agent receives every pod event in the cluster: 2.4 GiB/s from the API server at 5,000 nodes and 20 pods a second, estimated. Measure it with real agents, and consider what a node needs of remote pods (their addresses and identities) against what it is sent (whole objects).

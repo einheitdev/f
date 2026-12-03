@@ -178,3 +178,99 @@ def test_the_oracle_sees_wrong_entries(monkeypatch, defect):
   bad = oracle.check(c, fwl, ends, [("TCP", 5201)])
   want = "bench/cli" if defect == "no entries" else "bench/other"
   assert bad and all(b.startswith(want) for b in bad), bad
+
+# -- many namespaces: what a pass matches ------------------------------------
+
+def namespaced(namespaces, apps=6):
+  """A cluster of `namespaces` namespaces, `apps` label sets each, one
+  policy per namespace admitting the namespace's own pods on tcp/8080,
+  and one admitting a labelled namespace's pods from anywhere -- the
+  shape docs/performance.md's kwok runs grow."""
+  c = model.Cluster()
+  c.nodes["a"] = model.Node("a", ("10.0.0.2",), "10.244.0.0/16")
+  for n in range(namespaces):
+    ns = f"ns{n}"
+    c.namespaces[ns] = model.Namespace(
+      ns, {"kubernetes.io/metadata.name": ns, "team": str(n % 3)})
+    for a in range(apps):
+      c.pods[f"{ns}/p{a}"] = model.Pod(
+        ns, f"p{a}", labels={"app": f"a{a}"},
+        ip=f"10.244.{n}.{a + 10}", node="a", phase="Running")
+    c.policies[f"{ns}/same"] = model.Policy(ns, "same", {
+      "podSelector": {}, "policyTypes": ["Ingress"],
+      "ingress": [{"from": [{"podSelector": {}}],
+                   "ports": [{"protocol": "TCP", "port": 8080}]}]})
+  c.policies["ns0/team"] = model.Policy("ns0", "team", {
+    "podSelector": {"matchLabels": {"app": "a0"}},
+    "policyTypes": ["Ingress"],
+    "ingress": [{"from": [{"namespaceSelector": {
+      "matchLabels": {"team": "1"}}}]}]})
+  return c
+
+def test_the_namespace_index_changes_no_entry(monkeypatch):
+  """Offering a namespaced selector only its namespace's identities is
+  what matching every identity gave: every table the same."""
+  c = namespaced(12)
+  got = plan(c, node="a")
+  monkeypatch.setattr(translate, "candidates",
+                      lambda _sel, universe, _index: universe.items())
+  want = plan(c, node="a")
+  assert got.tables == want.tables
+  assert got.text == want.text
+  # ns1's identities reach ns0/a0 through the namespaceSelector; ns2's
+  # (team 2) do not.
+  a0 = got.pod_idents["ns0/p0"]
+  assert any(e.startswith(f"{a0}/{got.pod_idents['ns1/p3']}/")
+             for e in got.tables["pol_in"])
+  assert not any(e.startswith(f"{a0}/{got.pod_idents['ns2/p3']}/")
+                 for e in got.tables["pol_in"])
+
+def test_a_pass_matches_each_namespace_against_its_own(monkeypatch):
+  """Selectors x identities a pass was quadratic in the cluster: 500
+  namespaces' policies against 15,000 label sets, 7.5 million matches,
+  in kwok's run at 5,000 nodes. A namespaced selector meets its own
+  namespace's identities, so the matches grow with the cluster, not
+  with its square."""
+  calls = [0]
+  real = translate.PodSel.matches
+
+  def counting(self, key):
+    calls[0] += 1
+    return real(self, key)
+  monkeypatch.setattr(translate.PodSel, "matches", counting)
+  per = {}
+  for n in (20, 80):
+    calls[0] = 0
+    plan(namespaced(n), node="a")
+    per[n] = calls[0]
+  # Four times the namespaces, about four times the matches (the one
+  # namespaceSelector peer meets every identity), not sixteen.
+  assert per[80] <= 5 * per[20], per
+
+# -- the tables' bounds against a cluster's size ------------------------------
+
+def declared_max(text, table):
+  """The `max` the policy text gives `table`."""
+  block = text[text.index(f"table {table} {{"):]
+  return int(block[:block.index("}")].split("max = ")[1].split()[0])
+
+def test_the_tables_hold_a_5000_node_cluster():
+  """docs/performance.md, "Cluster size": at 30 pods a node, 4,096
+  entries of `cluster` (two a node) ran out at 2,047 nodes and refused
+  every table write after, and the ipcache's 65,536 at about 2,100. The
+  bounds hold 5,000 nodes of 30 pods and a label set per 10 of them."""
+  c = model.Cluster()
+  nodes, pods_per_node = 5000, 30
+  for i in range(nodes):
+    c.nodes[f"n{i}"] = model.Node(
+      f"n{i}", (f"100.64.{i // 250}.{i % 250 + 1}",),
+      f"10.{128 + i // 256}.{i % 256}.0/24")
+  p = translate.translate(c, ids.Allocator(), translate.Config(
+    node_name="n0", encryption="wireguard"))
+  for table in ("cluster", "podnets"):
+    assert len(p.tables[table]) <= declared_max(p.text, table)
+  assert nodes * (pods_per_node + 1) <= declared_max(p.text, "ipcache")
+  assert nodes * pods_per_node // 10 <= declared_max(p.text, "iso_in")
+  # A policy per namespace of 30 label sets admitting its own: 30 x 30
+  # entries a namespace, 500 namespaces.
+  assert 500 * 30 * 30 <= declared_max(p.text, "pol_in")

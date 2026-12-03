@@ -1,0 +1,6386 @@
+{
+ "date": "2026-12-03",
+ "machine": "one workstation: 20 CPUs, 62 GiB; kind v0.33.0, kindest/node v1.37.0, kwok v0.7.0; one control-plane and one worker node running f, kwok's fake nodes in the same API server",
+ "harness": "tests/perf/kwok_scale.py",
+ "runs": {
+  "master": {
+   "date": "2026-12-03",
+   "config": {
+    "pods_per_node": 30,
+    "replicas": 10,
+    "deployments_per_namespace": 30,
+    "encryption": "wireguard",
+    "churn_rate": 20.0,
+    "window_s": 60.0
+   },
+   "steps": [
+    {
+     "nodes": 100,
+     "counts": {
+      "fake_nodes": 100,
+      "pods": 3000,
+      "identities": 300,
+      "services": 300,
+      "namespaces": 10,
+      "policies": 10,
+      "pol_in_entries": 9000
+     },
+     "errors": [],
+     "create_s": 4.161098364973441,
+     "settle_s": 20.102576238801703,
+     "lists": {
+      "pods": {
+       "items": 3012,
+       "bytes": 10742604,
+       "seconds": 0.16411726083606482
+      },
+      "namespaces": {
+       "items": 16,
+       "bytes": 8279,
+       "seconds": 0.0010589449666440487
+      },
+      "networkpolicies": {
+       "items": 10,
+       "bytes": 5413,
+       "seconds": 0.001358197070658207
+      },
+      "nodes": {
+       "items": 102,
+       "bytes": 440727,
+       "seconds": 0.006712222006171942
+      },
+      "services": {
+       "items": 302,
+       "bytes": 256281,
+       "seconds": 0.005533750867471099
+      },
+      "endpointslices": {
+       "items": 302,
+       "bytes": 1052669,
+       "seconds": 0.014321727911010385
+      }
+     },
+     "rest": {
+      "seconds": 60.054734230041504,
+      "agent_cores": 0.015652387976596502,
+      "agent_rss_mib": 45.17578125,
+      "agent_hwm_mib": 45.17578125,
+      "agent_ws_mib": 33.4609375,
+      "fd_ws_mib": 91.84765625,
+      "agent_container_cores": 0.014515241990096765,
+      "fd_container_cores": 0.006391402858094619,
+      "passes_per_s": 0.1998177188501681,
+      "failed_per_s": 0.0,
+      "sync_ms": {
+       "median": null,
+       "min": null,
+       "max": null,
+       "n": 0
+      },
+      "sync_lines": 0,
+      "last_sync_ms": {
+       "median": 58.828657027333975,
+       "min": 52.91747604496777,
+       "max": 77.72350497543812,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 2,
+        "bytes": 9200,
+        "seconds": 60.054734230041504
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 128,
+        "seconds": 60.054734230041504
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 154,
+        "seconds": 60.054734230041504
+       },
+       "nodes": {
+        "events": 1,
+        "bytes": 369,
+        "seconds": 60.054734230041504
+       },
+       "services": {
+        "events": 1,
+        "bytes": 143,
+        "seconds": 60.054734230041504
+       },
+       "endpointslices": {
+        "events": 1,
+        "bytes": 174,
+        "seconds": 60.054734230041504
+       }
+      },
+      "side": null
+     },
+     "control_plane_mib": {
+      "kube-apiserver": 576.95703125,
+      "etcd": 111.01953125,
+      "kube-controller-manager": 183.3125
+     },
+     "broken": false,
+     "churn": {
+      "seconds": 60.11675953865051,
+      "agent_cores": 0.5600767615951213,
+      "agent_rss_mib": 46.59375,
+      "agent_hwm_mib": 46.59375,
+      "agent_ws_mib": 34.83203125,
+      "fd_ws_mib": 91.81640625,
+      "agent_container_cores": 0.5065811802517463,
+      "fd_container_cores": 0.03160809089815181,
+      "passes_per_s": 6.1713239843121475,
+      "failed_per_s": 0.0,
+      "sync_ms": {
+       "median": 102,
+       "min": 66,
+       "max": 186,
+       "n": 271
+      },
+      "sync_lines": 271,
+      "last_sync_ms": {
+       "median": 92.4181598238647,
+       "min": 61.94964703172445,
+       "max": 155.56261409074068,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 4801,
+        "bytes": 15909508,
+        "seconds": 60.11675953865051
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 129,
+        "seconds": 60.11675953865051
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 155,
+        "seconds": 60.11675953865051
+       },
+       "nodes": {
+        "events": 3,
+        "bytes": 14111,
+        "seconds": 60.11675953865051
+       },
+       "services": {
+        "events": 10,
+        "bytes": 9000,
+        "seconds": 60.11675953865051
+       },
+       "endpointslices": {
+        "events": 3609,
+        "bytes": 12240600,
+        "seconds": 60.11675953865051
+       }
+      },
+      "side": {
+       "probe": {
+        "reps": [
+         {
+          "ip": "10.96.249.177",
+          "create_to_connect_s": 0.29025380895473063,
+          "backend_change_s": 0.3228286560624838
+         },
+         {
+          "ip": "10.96.152.157",
+          "create_to_connect_s": 0.2839629298541695,
+          "backend_change_s": 0.15381901408545673
+         },
+         {
+          "ip": "10.96.116.54",
+          "create_to_connect_s": 0.28881900501437485,
+          "backend_change_s": 0.13028661394491792
+         }
+        ],
+        "timeout_s": 120.0
+       },
+       "churn": {
+        "replaced": 1200,
+        "errors": 0,
+        "rate": 19.99957774229288
+       }
+      }
+     },
+     "probes": {
+      "service_create": {
+       "median": 0.28830457711592317,
+       "min": 0.2824228829704225,
+       "max": 0.304243478924036,
+       "n": 5
+      },
+      "service_change": {
+       "median": 0.18692075787112117,
+       "min": 0.1617779538501054,
+       "max": 0.18832491990178823,
+       "n": 5
+      },
+      "service_raw": {
+       "reps": [
+        {
+         "ip": "10.96.135.149",
+         "create_to_connect_s": 0.2839925780426711,
+         "backend_change_s": 0.17309767520055175
+        },
+        {
+         "ip": "10.96.60.177",
+         "create_to_connect_s": 0.29754017014056444,
+         "backend_change_s": 0.18832491990178823
+        },
+        {
+         "ip": "10.96.42.110",
+         "create_to_connect_s": 0.28830457711592317,
+         "backend_change_s": 0.1617779538501054
+        },
+        {
+         "ip": "10.96.60.199",
+         "create_to_connect_s": 0.2824228829704225,
+         "backend_change_s": 0.18692075787112117
+        },
+        {
+         "ip": "10.96.87.101",
+         "create_to_connect_s": 0.304243478924036,
+         "backend_change_s": 0.1876780530437827
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "policy_apply": {
+       "median": 0.40183509420603514,
+       "min": 0.3840743941254914,
+       "max": 0.42066319403238595,
+       "n": 5
+      },
+      "policy_remove": {
+       "median": 0.2860354660078883,
+       "min": 0.2779205439146608,
+       "max": 0.2949972730129957,
+       "n": 5
+      },
+      "policy_raw": {
+       "reps": [
+        {
+         "apply_s": 0.4011903570499271,
+         "remove_s": 0.2949972730129957
+        },
+        {
+         "apply_s": 0.42066319403238595,
+         "remove_s": 0.2916719000786543
+        },
+        {
+         "apply_s": 0.3840743941254914,
+         "remove_s": 0.27816640003584325
+        },
+        {
+         "apply_s": 0.4150801389478147,
+         "remove_s": 0.2779205439146608
+        },
+        {
+         "apply_s": 0.40183509420603514,
+         "remove_s": 0.2860354660078883
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "join": {
+       "median": 0.18967700004577637,
+       "min": 0.17593002319335938,
+       "max": 0.21119999885559082,
+       "n": 5
+      },
+      "leave": {
+       "median": 0.19855141639709473,
+       "min": 0.18476295471191406,
+       "max": 0.21675896644592285,
+       "n": 5
+      },
+      "join_raw": {
+       "join": [
+        0.18967700004577637,
+        0.17593002319335938,
+        0.18721342086791992,
+        0.2031230926513672,
+        0.21119999885559082
+       ],
+       "leave": [
+        0.18744325637817383,
+        0.18476295471191406,
+        0.21675896644592285,
+        0.19855141639709473,
+        0.20528888702392578
+       ]
+      },
+      "churn_service_create": {
+       "median": 0.28881900501437485,
+       "min": 0.2839629298541695,
+       "max": 0.29025380895473063,
+       "n": 3
+      }
+     },
+     "tables": {
+      "cluster": [
+       204,
+       4096
+      ],
+      "ipcache": [
+       3108,
+       65536
+      ],
+      "iso_eg": [
+       1,
+       8192
+      ],
+      "iso_in": [
+       301,
+       8192
+      ],
+      "podnets": [
+       102,
+       4096
+      ],
+      "pol_eg": [
+       0,
+       262144
+      ],
+      "pol_in": [
+       9000,
+       262144
+      ],
+      "services": [
+       304,
+       4096
+      ],
+      "svc_backends": [
+       3006,
+       65536
+      ]
+     },
+     "metrics": {
+      "f_agent_syncs_total{result=ok}": 462.0,
+      "f_agent_syncs_total{result=failed}": 0.0,
+      "f_agent_compiles_total{result=ok}": 1.0,
+      "f_agent_compiles_total{result=compile_failed}": 0.0,
+      "f_agent_compiles_total{result=load_failed}": 0.0,
+      "f_agent_table_entries_written_total": 16684.0,
+      "f_agent_table_batches_total{result=ok}": 423.0,
+      "f_agent_table_batches_total{result=failed}": 0.0,
+      "f_agent_identities": 305.0,
+      "f_agent_pods{scope=cluster}": 3006.0,
+      "f_agent_pods{scope=node}": 3.0,
+      "f_agent_network_policies": 10.0,
+      "f_agent_selectors": 10.0,
+      "f_agent_policy_stale": 0.0,
+      "f_agent_policy_stale_policies": 0.0,
+      "f_agent_services": 302.0,
+      "f_agent_service_frontends{family=ipv4}": 304.0,
+      "f_agent_service_backends{family=ipv4}": 3006.0,
+      "f_agent_services_unprogrammed": 0.0,
+      "f_agent_last_sync_seconds": 0.10803549690172076,
+      "f_agent_wireguard_peers": 101.0
+     },
+     "f_pod": "f-7z6cg",
+     "agent_restarts": 0,
+     "identity_cm_bytes": 30711,
+     "api": {
+      "identity_rest_mibps": 0.5969366076354659,
+      "identity_churn_mibps": 18.43624892233415,
+      "agents": 102,
+      "list_mib_per_agent": 11.92662525177002,
+      "relist_all_gib": 1.1880036871880293,
+      "watch_rest_mibps": 0.016469808392317133,
+      "watch_churn_mibps": 45.587475687142664,
+      "events_rest_per_s": 11.889154271585003,
+      "events_churn_per_s": 14294.682657462654
+     }
+    },
+    {
+     "nodes": 500,
+     "counts": {
+      "fake_nodes": 500,
+      "pods": 15000,
+      "identities": 1500,
+      "services": 1500,
+      "namespaces": 50,
+      "policies": 50,
+      "pol_in_entries": 45000
+     },
+     "errors": [],
+     "create_s": 15.48817406105809,
+     "settle_s": 20.286214913940057,
+     "lists": {
+      "pods": {
+       "items": 15012,
+       "bytes": 53239052,
+       "seconds": 0.7083910838700831
+      },
+      "namespaces": {
+       "items": 56,
+       "bytes": 27240,
+       "seconds": 0.0017276429571211338
+      },
+      "networkpolicies": {
+       "items": 50,
+       "bytes": 26694,
+       "seconds": 0.001066381111741066
+      },
+      "nodes": {
+       "items": 502,
+       "bytes": 2152601,
+       "seconds": 0.0227638129144907
+      },
+      "services": {
+       "items": 1502,
+       "bytes": 1275771,
+       "seconds": 0.017149046063423157
+      },
+      "endpointslices": {
+       "items": 1502,
+       "bytes": 5270742,
+       "seconds": 0.06003744900226593
+      }
+     },
+     "rest": {
+      "seconds": 60.224705934524536,
+      "agent_cores": 0.0669160594056094,
+      "agent_rss_mib": 109.85546875,
+      "agent_hwm_mib": 109.85546875,
+      "agent_ws_mib": 100.02734375,
+      "fd_ws_mib": 114.42578125,
+      "agent_container_cores": 0.05615017869371515,
+      "fd_container_cores": 0.006736952778833078,
+      "passes_per_s": 0.21585825614712706,
+      "failed_per_s": 0.0,
+      "sync_ms": {
+       "median": null,
+       "min": null,
+       "max": null,
+       "n": 0
+      },
+      "sync_lines": 0,
+      "last_sync_ms": {
+       "median": 300.84275803528726,
+       "min": 284.50997406616807,
+       "max": 331.38098497875035,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 1,
+        "bytes": 140,
+        "seconds": 60.224705934524536
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 129,
+        "seconds": 60.224705934524536
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 155,
+        "seconds": 60.224705934524536
+       },
+       "nodes": {
+        "events": 3,
+        "bytes": 13130,
+        "seconds": 60.224705934524536
+       },
+       "services": {
+        "events": 1,
+        "bytes": 144,
+        "seconds": 60.224705934524536
+       },
+       "endpointslices": {
+        "events": 1,
+        "bytes": 175,
+        "seconds": 60.224705934524536
+       }
+      },
+      "side": null
+     },
+     "control_plane_mib": {
+      "kube-apiserver": 1298.140625,
+      "etcd": 214.9921875,
+      "kube-controller-manager": 364.41015625
+     },
+     "broken": false,
+     "churn": {
+      "seconds": 60.216054916381836,
+      "agent_cores": 0.8120757839068714,
+      "agent_rss_mib": 111.18359375,
+      "agent_hwm_mib": 111.42578125,
+      "agent_ws_mib": 100.58203125,
+      "fd_ws_mib": 114.43359375,
+      "agent_container_cores": 0.684493364057743,
+      "fd_container_cores": 0.03715125481246687,
+      "passes_per_s": 2.109072076813347,
+      "failed_per_s": 0.0,
+      "sync_ms": {
+       "median": 396.5,
+       "min": 326,
+       "max": 500,
+       "n": 100
+      },
+      "sync_lines": 100,
+      "last_sync_ms": {
+       "median": 371.1104257963598,
+       "min": 324.33463307097554,
+       "max": 417.4696858972311,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 4801,
+        "bytes": 15918176,
+        "seconds": 60.216054916381836
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 129,
+        "seconds": 60.216054916381836
+       },
+       "networkpolicies": {
+        "events": 2,
+        "bytes": 310,
+        "seconds": 60.216054916381836
+       },
+       "nodes": {
+        "events": 1,
+        "bytes": 370,
+        "seconds": 60.216054916381836
+       },
+       "services": {
+        "events": 10,
+        "bytes": 8994,
+        "seconds": 60.216054916381836
+       },
+       "endpointslices": {
+        "events": 3598,
+        "bytes": 12240081,
+        "seconds": 60.216054916381836
+       }
+      },
+      "side": {
+       "probe": {
+        "reps": [
+         {
+          "ip": "10.96.188.57",
+          "create_to_connect_s": 0.8261365280486643,
+          "backend_change_s": 0.7166791530326009
+         },
+         {
+          "ip": "10.96.59.120",
+          "create_to_connect_s": 1.1098804040811956,
+          "backend_change_s": 0.7194055072031915
+         },
+         {
+          "ip": "10.96.172.226",
+          "create_to_connect_s": 0.8266307681333274,
+          "backend_change_s": 0.46232821606099606
+         }
+        ],
+        "timeout_s": 120.0
+       },
+       "churn": {
+        "replaced": 1200,
+        "errors": 0,
+        "rate": 19.99964101736934
+       }
+      }
+     },
+     "probes": {
+      "service_create": {
+       "median": 0.5706362309865654,
+       "min": 0.552925551077351,
+       "max": 0.5725805731490254,
+       "n": 5
+      },
+      "service_change": {
+       "median": 0.41614958504214883,
+       "min": 0.39347421284765005,
+       "max": 0.46967366011813283,
+       "n": 5
+      },
+      "service_raw": {
+       "reps": [
+        {
+         "ip": "10.96.176.161",
+         "create_to_connect_s": 0.5543045769445598,
+         "backend_change_s": 0.39347421284765005
+        },
+        {
+         "ip": "10.96.43.246",
+         "create_to_connect_s": 0.5725805731490254,
+         "backend_change_s": 0.4143379838205874
+        },
+        {
+         "ip": "10.96.145.84",
+         "create_to_connect_s": 0.5717821640428156,
+         "backend_change_s": 0.46967366011813283
+        },
+        {
+         "ip": "10.96.76.152",
+         "create_to_connect_s": 0.5706362309865654,
+         "backend_change_s": 0.41614958504214883
+        },
+        {
+         "ip": "10.96.189.22",
+         "create_to_connect_s": 0.552925551077351,
+         "backend_change_s": 0.4240778579842299
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "policy_apply": {
+       "median": 0.6544045591726899,
+       "min": 0.6436411959584802,
+       "max": 0.675610673846677,
+       "n": 5
+      },
+      "policy_remove": {
+       "median": 0.5496758639346808,
+       "min": 0.5480366260744631,
+       "max": 0.563570296857506,
+       "n": 5
+      },
+      "policy_raw": {
+       "reps": [
+        {
+         "apply_s": 0.6436411959584802,
+         "remove_s": 0.5496758639346808
+        },
+        {
+         "apply_s": 0.6455422770231962,
+         "remove_s": 0.5495531379710883
+        },
+        {
+         "apply_s": 0.6544045591726899,
+         "remove_s": 0.5480366260744631
+        },
+        {
+         "apply_s": 0.675610673846677,
+         "remove_s": 0.5586118749342859
+        },
+        {
+         "apply_s": 0.6635609241202474,
+         "remove_s": 0.563570296857506
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "join": {
+       "median": 0.4775102138519287,
+       "min": 0.4521484375,
+       "max": 0.5079290866851807,
+       "n": 5
+      },
+      "leave": {
+       "median": 0.7220451831817627,
+       "min": 0.6958479881286621,
+       "max": 0.8454537391662598,
+       "n": 5
+      },
+      "join_raw": {
+       "join": [
+        0.4521484375,
+        0.4908721446990967,
+        0.5079290866851807,
+        0.46813416481018066,
+        0.4775102138519287
+       ],
+       "leave": [
+        0.8454537391662598,
+        0.7220451831817627,
+        0.8053843975067139,
+        0.696359395980835,
+        0.6958479881286621
+       ]
+      },
+      "churn_service_create": {
+       "median": 0.8266307681333274,
+       "min": 0.8261365280486643,
+       "max": 1.1098804040811956,
+       "n": 3
+      }
+     },
+     "tables": {
+      "cluster": [
+       1004,
+       4096
+      ],
+      "ipcache": [
+       15483,
+       65536
+      ],
+      "iso_eg": [
+       1,
+       8192
+      ],
+      "iso_in": [
+       1501,
+       8192
+      ],
+      "podnets": [
+       502,
+       4096
+      ],
+      "pol_eg": [
+       0,
+       262144
+      ],
+      "pol_in": [
+       45000,
+       262144
+      ],
+      "services": [
+       1504,
+       4096
+      ],
+      "svc_backends": [
+       14983,
+       65536
+      ]
+     },
+     "metrics": {
+      "f_agent_syncs_total{result=ok}": 677.0,
+      "f_agent_syncs_total{result=failed}": 0.0,
+      "f_agent_compiles_total{result=ok}": 1.0,
+      "f_agent_compiles_total{result=compile_failed}": 0.0,
+      "f_agent_compiles_total{result=load_failed}": 0.0,
+      "f_agent_table_entries_written_total": 81098.0,
+      "f_agent_table_batches_total{result=ok}": 628.0,
+      "f_agent_table_batches_total{result=failed}": 0.0,
+      "f_agent_identities": 1505.0,
+      "f_agent_pods{scope=cluster}": 14981.0,
+      "f_agent_pods{scope=node}": 3.0,
+      "f_agent_network_policies": 50.0,
+      "f_agent_selectors": 50.0,
+      "f_agent_policy_stale": 0.0,
+      "f_agent_policy_stale_policies": 0.0,
+      "f_agent_services": 1502.0,
+      "f_agent_service_frontends{family=ipv4}": 1504.0,
+      "f_agent_service_backends{family=ipv4}": 14983.0,
+      "f_agent_services_unprogrammed": 0.0,
+      "f_agent_last_sync_seconds": 0.3393082139082253,
+      "f_agent_wireguard_peers": 501.0
+     },
+     "f_pod": "f-7z6cg",
+     "agent_restarts": 0,
+     "identity_cm_bytes": 150274,
+     "api": {
+      "identity_rest_mibps": 15.529458579344933,
+      "identity_churn_mibps": 151.7326603222528,
+      "agents": 502,
+      "list_mib_per_agent": 59.12027359008789,
+      "relist_all_gib": 28.982790373265743,
+      "watch_rest_mibps": 0.1102806969378255,
+      "watch_churn_mibps": 223.94864645236677,
+      "events_rest_per_s": 66.68359666822016,
+      "events_churn_per_s": 70136.21210928982
+     }
+    },
+    {
+     "nodes": 1000,
+     "counts": {
+      "fake_nodes": 1000,
+      "pods": 30000,
+      "identities": 3000,
+      "services": 3000,
+      "namespaces": 100,
+      "policies": 100,
+      "pol_in_entries": 90000
+     },
+     "errors": [],
+     "create_s": 20.800710899056867,
+     "settle_s": 20.339288844028488,
+     "lists": {
+      "pods": {
+       "items": 30012,
+       "bytes": 106369289,
+       "seconds": 1.465071784099564
+      },
+      "namespaces": {
+       "items": 106,
+       "bytes": 50941,
+       "seconds": 0.0021379271056503057
+      },
+      "networkpolicies": {
+       "items": 100,
+       "bytes": 53345,
+       "seconds": 0.001959774876013398
+      },
+      "nodes": {
+       "items": 1002,
+       "bytes": 4292251,
+       "seconds": 0.04507427499629557
+      },
+      "services": {
+       "items": 3002,
+       "bytes": 2553310,
+       "seconds": 0.03516089590266347
+      },
+      "endpointslices": {
+       "items": 3002,
+       "bytes": 10547810,
+       "seconds": 0.1002436128910631
+      }
+     },
+     "rest": {
+      "seconds": 60.05221509933472,
+      "agent_cores": 0.13221827016482465,
+      "agent_rss_mib": 181.46484375,
+      "agent_hwm_mib": 190.65234375,
+      "agent_ws_mib": 182.14453125,
+      "fd_ws_mib": 155.65234375,
+      "agent_container_cores": 0.13094309655343778,
+      "fd_container_cores": 0.004892625517876275,
+      "passes_per_s": 0.1831739259210417,
+      "failed_per_s": 0.0,
+      "sync_ms": {
+       "median": null,
+       "min": null,
+       "max": null,
+       "n": 0
+      },
+      "sync_lines": 0,
+      "last_sync_ms": {
+       "median": 669.0326009411365,
+       "min": 633.453378919512,
+       "max": 734.5881802029908,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 1,
+        "bytes": 141,
+        "seconds": 60.05221509933472
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 130,
+        "seconds": 60.05221509933472
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 156,
+        "seconds": 60.05221509933472
+       },
+       "nodes": {
+        "events": 1,
+        "bytes": 371,
+        "seconds": 60.05221509933472
+       },
+       "services": {
+        "events": 1,
+        "bytes": 145,
+        "seconds": 60.05221509933472
+       },
+       "endpointslices": {
+        "events": 1,
+        "bytes": 176,
+        "seconds": 60.05221509933472
+       }
+      },
+      "side": null
+     },
+     "control_plane_mib": {
+      "kube-apiserver": 2290.0234375,
+      "etcd": 359.96875,
+      "kube-controller-manager": 620.8671875
+     },
+     "broken": false,
+     "churn": {
+      "seconds": 60.421156883239746,
+      "agent_cores": 0.8829688597835965,
+      "agent_rss_mib": 192.671875,
+      "agent_hwm_mib": 194.96484375,
+      "agent_ws_mib": 181.98828125,
+      "fd_ws_mib": 156.91796875,
+      "agent_container_cores": 0.6994116494932973,
+      "fd_container_cores": 0.0362061256825558,
+      "passes_per_s": 1.059231621858485,
+      "failed_per_s": 0.0,
+      "sync_ms": {
+       "median": 851,
+       "min": 750,
+       "max": 1015,
+       "n": 51
+      },
+      "sync_lines": 51,
+      "last_sync_ms": {
+       "median": 804.5209269039333,
+       "min": 715.0208409875631,
+       "max": 1014.8149388842285,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 4801,
+        "bytes": 15925558,
+        "seconds": 60.421156883239746
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 130,
+        "seconds": 60.421156883239746
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 156,
+        "seconds": 60.421156883239746
+       },
+       "nodes": {
+        "events": 3,
+        "bytes": 13133,
+        "seconds": 60.421156883239746
+       },
+       "services": {
+        "events": 10,
+        "bytes": 9013,
+        "seconds": 60.421156883239746
+       },
+       "endpointslices": {
+        "events": 3610,
+        "bytes": 12294734,
+        "seconds": 60.421156883239746
+       }
+      },
+      "side": {
+       "probe": {
+        "reps": [
+         {
+          "ip": "10.96.224.147",
+          "create_to_connect_s": 1.6382755818776786,
+          "backend_change_s": 1.5605345671065152
+         },
+         {
+          "ip": "10.96.47.52",
+          "create_to_connect_s": 1.1212229828815907,
+          "backend_change_s": 1.8397858880925924
+         },
+         {
+          "ip": "10.96.107.102",
+          "create_to_connect_s": 1.1097673459444195,
+          "backend_change_s": 1.709718937985599
+         }
+        ],
+        "timeout_s": 120.0
+       },
+       "churn": {
+        "replaced": 1200,
+        "errors": 0,
+        "rate": 19.99961056053562
+       }
+      }
+     },
+     "probes": {
+      "service_create": {
+       "median": 0.839436368085444,
+       "min": 0.8257166938856244,
+       "max": 0.845593054080382,
+       "n": 5
+      },
+      "service_change": {
+       "median": 0.8025927469134331,
+       "min": 0.7783254540991038,
+       "max": 0.8444423507899046,
+       "n": 5
+      },
+      "service_raw": {
+       "reps": [
+        {
+         "ip": "10.96.156.46",
+         "create_to_connect_s": 0.8257166938856244,
+         "backend_change_s": 0.7783254540991038
+        },
+        {
+         "ip": "10.96.117.160",
+         "create_to_connect_s": 0.8393790349364281,
+         "backend_change_s": 0.8012411647941917
+        },
+        {
+         "ip": "10.96.162.174",
+         "create_to_connect_s": 0.839436368085444,
+         "backend_change_s": 0.8025927469134331
+        },
+        {
+         "ip": "10.96.246.30",
+         "create_to_connect_s": 0.8432577040512115,
+         "backend_change_s": 0.8444423507899046
+        },
+        {
+         "ip": "10.96.60.109",
+         "create_to_connect_s": 0.845593054080382,
+         "backend_change_s": 0.8026901229750365
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "policy_apply": {
+       "median": 1.0320213090162724,
+       "min": 1.0102604278363287,
+       "max": 1.0531843099743128,
+       "n": 5
+      },
+      "policy_remove": {
+       "median": 0.826826399192214,
+       "min": 0.8213488969486207,
+       "max": 0.8314218539744616,
+       "n": 5
+      },
+      "policy_raw": {
+       "reps": [
+        {
+         "apply_s": 1.0102604278363287,
+         "remove_s": 0.8253576110582799
+        },
+        {
+         "apply_s": 1.0320213090162724,
+         "remove_s": 0.8274900699034333
+        },
+        {
+         "apply_s": 1.0531843099743128,
+         "remove_s": 0.8213488969486207
+        },
+        {
+         "apply_s": 1.0404358191881329,
+         "remove_s": 0.826826399192214
+        },
+        {
+         "apply_s": 1.0136492820456624,
+         "remove_s": 0.8314218539744616
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "join": {
+       "median": 0.9403295516967773,
+       "min": 0.8699932098388672,
+       "max": 1.0109593868255615,
+       "n": 5
+      },
+      "leave": {
+       "median": 1.4076018333435059,
+       "min": 0.8274600505828857,
+       "max": 1.534458875656128,
+       "n": 5
+      },
+      "join_raw": {
+       "join": [
+        1.0109593868255615,
+        0.8990726470947266,
+        0.8699932098388672,
+        0.9798705577850342,
+        0.9403295516967773
+       ],
+       "leave": [
+        0.8274600505828857,
+        1.534458875656128,
+        1.4076018333435059,
+        1.5097475051879883,
+        0.9301457405090332
+       ]
+      },
+      "churn_service_create": {
+       "median": 1.1212229828815907,
+       "min": 1.1097673459444195,
+       "max": 1.6382755818776786,
+       "n": 3
+      }
+     },
+     "tables": {
+      "cluster": [
+       2004,
+       4096
+      ],
+      "ipcache": [
+       30957,
+       65536
+      ],
+      "iso_eg": [
+       1,
+       8192
+      ],
+      "iso_in": [
+       3001,
+       8192
+      ],
+      "podnets": [
+       1002,
+       4096
+      ],
+      "pol_eg": [
+       0,
+       262144
+      ],
+      "pol_in": [
+       90000,
+       262144
+      ],
+      "services": [
+       3004,
+       4096
+      ],
+      "svc_backends": [
+       29960,
+       65536
+      ]
+     },
+     "metrics": {
+      "f_agent_syncs_total{result=ok}": 815.0,
+      "f_agent_syncs_total{result=failed}": 0.0,
+      "f_agent_compiles_total{result=ok}": 1.0,
+      "f_agent_compiles_total{result=compile_failed}": 0.0,
+      "f_agent_compiles_total{result=load_failed}": 0.0,
+      "f_agent_table_entries_written_total": 161257.0,
+      "f_agent_table_batches_total{result=ok}": 758.0,
+      "f_agent_table_batches_total{result=failed}": 0.0,
+      "f_agent_identities": 3005.0,
+      "f_agent_pods{scope=cluster}": 29954.0,
+      "f_agent_pods{scope=node}": 3.0,
+      "f_agent_network_policies": 100.0,
+      "f_agent_selectors": 100.0,
+      "f_agent_policy_stale": 0.0,
+      "f_agent_policy_stale_policies": 0.0,
+      "f_agent_services": 3002.0,
+      "f_agent_service_frontends{family=ipv4}": 3004.0,
+      "f_agent_service_backends{family=ipv4}": 29959.0,
+      "f_agent_services_unprogrammed": 0.0,
+      "f_agent_last_sync_seconds": 0.8254591349978,
+      "f_agent_wireguard_peers": 1001.0
+     },
+     "f_pod": "f-7z6cg",
+     "agent_restarts": 0,
+     "identity_cm_bytes": 300275,
+     "api": {
+      "identity_rest_mibps": 52.559428889420204,
+      "identity_churn_mibps": 303.9330452004086,
+      "agents": 1002,
+      "list_mib_per_agent": 118.12872505187988,
+      "relist_all_gib": 115.5908032245934,
+      "watch_rest_mibps": 0.017806102263004733,
+      "watch_churn_mibps": 446.66852833208446,
+      "events_rest_per_s": 100.11287660339116,
+      "events_churn_per_s": 139733.37214173676
+     }
+    },
+    {
+     "nodes": 2000,
+     "counts": {
+      "fake_nodes": 2000,
+      "pods": 60000,
+      "identities": 6000,
+      "services": 6000,
+      "namespaces": 200,
+      "policies": 200,
+      "pol_in_entries": 180000
+     },
+     "errors": [],
+     "create_s": 51.1477980571799,
+     "settle_s": 20.31209099199623,
+     "lists": {
+      "pods": {
+       "items": 60012,
+       "bytes": 212682912,
+       "seconds": 3.27710539707914
+      },
+      "namespaces": {
+       "items": 206,
+       "bytes": 98641,
+       "seconds": 0.003074134001508355
+      },
+      "networkpolicies": {
+       "items": 200,
+       "bytes": 106745,
+       "seconds": 0.0035413659643381834
+      },
+      "nodes": {
+       "items": 2002,
+       "bytes": 8573983,
+       "seconds": 0.12851163907907903
+      },
+      "services": {
+       "items": 6002,
+       "bytes": 5111592,
+       "seconds": 0.10192068689502776
+      },
+      "endpointslices": {
+       "items": 6002,
+       "bytes": 21135372,
+       "seconds": 0.24263228010386229
+      }
+     },
+     "rest": {
+      "seconds": 60.28551387786865,
+      "agent_cores": 0.28265496806614326,
+      "agent_rss_mib": 339.71484375,
+      "agent_hwm_mib": 347.63671875,
+      "agent_ws_mib": 325.9140625,
+      "fd_ws_mib": 262.671875,
+      "agent_container_cores": 0.31685741351891306,
+      "fd_container_cores": 0.0062959071854131925,
+      "passes_per_s": 0.19905279441277693,
+      "failed_per_s": 0.0,
+      "sync_ms": {
+       "median": null,
+       "min": null,
+       "max": null,
+       "n": 0
+      },
+      "sync_lines": 0,
+      "last_sync_ms": {
+       "median": 1453.2468661200255,
+       "min": 1414.5725360140204,
+       "max": 1494.1428678575903,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 1,
+        "bytes": 141,
+        "seconds": 60.28551387786865
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 130,
+        "seconds": 60.28551387786865
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 156,
+        "seconds": 60.28551387786865
+       },
+       "nodes": {
+        "events": 1,
+        "bytes": 371,
+        "seconds": 60.28551387786865
+       },
+       "services": {
+        "events": 1,
+        "bytes": 145,
+        "seconds": 60.28551387786865
+       },
+       "endpointslices": {
+        "events": 1,
+        "bytes": 176,
+        "seconds": 60.28551387786865
+       }
+      },
+      "side": null
+     },
+     "control_plane_mib": {
+      "kube-apiserver": 3464.734375,
+      "etcd": 552.41015625,
+      "kube-controller-manager": 1075.234375
+     },
+     "broken": false,
+     "churn": {
+      "seconds": 60.41701936721802,
+      "agent_cores": 0.9062016063259666,
+      "agent_rss_mib": 332.4921875,
+      "agent_hwm_mib": 350.1796875,
+      "agent_ws_mib": 328.515625,
+      "fd_ws_mib": 263.453125,
+      "agent_container_cores": 0.7748805136421894,
+      "fd_container_cores": 0.05544191082384802,
+      "passes_per_s": 0.4965488253840913,
+      "failed_per_s": 0.0,
+      "sync_ms": {
+       "median": 1843.5,
+       "min": 1625,
+       "max": 2165,
+       "n": 30
+      },
+      "sync_lines": 30,
+      "last_sync_ms": {
+       "median": 1844.1070530097932,
+       "min": 1718.435957096517,
+       "max": 1914.2013487871736,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 4784,
+        "bytes": 15872237,
+        "seconds": 60.41701936721802
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 130,
+        "seconds": 60.41701936721802
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 156,
+        "seconds": 60.41701936721802
+       },
+       "nodes": {
+        "events": 803,
+        "bytes": 3487444,
+        "seconds": 60.41701936721802
+       },
+       "services": {
+        "events": 10,
+        "bytes": 9013,
+        "seconds": 60.41701936721802
+       },
+       "endpointslices": {
+        "events": 3609,
+        "bytes": 12313609,
+        "seconds": 60.41701936721802
+       }
+      },
+      "side": {
+       "probe": {
+        "reps": [
+         {
+          "ip": "10.96.165.20",
+          "create_to_connect_s": 2.4594178630504757,
+          "backend_change_s": 3.7354734300170094
+         },
+         {
+          "ip": "10.96.243.73",
+          "create_to_connect_s": 2.9933578041382134,
+          "backend_change_s": 1.8425466890912503
+         },
+         {
+          "ip": "10.96.139.253",
+          "create_to_connect_s": 3.2656791731715202,
+          "backend_change_s": 1.8552121699322015
+         }
+        ],
+        "timeout_s": 120.0
+       },
+       "churn": {
+        "replaced": 1200,
+        "errors": 0,
+        "rate": 19.99963014154783
+       }
+      }
+     },
+     "probes": {
+      "service_create": {
+       "median": 2.4550666441209614,
+       "min": 1.91552431602031,
+       "max": 2.7213407340459526,
+       "n": 5
+      },
+      "service_change": {
+       "median": 1.696241508005187,
+       "min": 1.6378403739072382,
+       "max": 1.7340667599346489,
+       "n": 5
+      },
+      "service_raw": {
+       "reps": [
+        {
+         "ip": "10.96.228.120",
+         "create_to_connect_s": 1.91552431602031,
+         "backend_change_s": 1.6378403739072382
+        },
+        {
+         "ip": "10.96.241.33",
+         "create_to_connect_s": 2.455931654199958,
+         "backend_change_s": 1.7340667599346489
+        },
+        {
+         "ip": "10.96.168.50",
+         "create_to_connect_s": 2.4550666441209614,
+         "backend_change_s": 1.6783994638826698
+        },
+        {
+         "ip": "10.96.83.46",
+         "create_to_connect_s": 2.7213407340459526,
+         "backend_change_s": 1.7009056902024895
+        },
+        {
+         "ip": "10.96.70.198",
+         "create_to_connect_s": 2.451300332089886,
+         "backend_change_s": 1.696241508005187
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "policy_apply": {
+       "median": 1.8251607159618288,
+       "min": 1.730354127008468,
+       "max": 2.807701609097421,
+       "n": 5
+      },
+      "policy_remove": {
+       "median": 1.6367734770756215,
+       "min": 0.019472033949568868,
+       "max": 1.911258024862036,
+       "n": 5
+      },
+      "policy_raw": {
+       "reps": [
+        {
+         "apply_s": 2.807701609097421,
+         "remove_s": 1.6367734770756215
+        },
+        {
+         "apply_s": 1.7920694961212575,
+         "remove_s": 1.640546350972727
+        },
+        {
+         "apply_s": 1.8251607159618288,
+         "remove_s": 1.911258024862036
+        },
+        {
+         "apply_s": 1.730354127008468,
+         "remove_s": 0.5619993791915476
+        },
+        {
+         "apply_s": 1.8851729349698871,
+         "remove_s": 0.019472033949568868
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "join": {
+       "median": 1.7981860637664795,
+       "min": 1.7372894287109375,
+       "max": 2.4416937828063965,
+       "n": 5
+      },
+      "leave": {
+       "median": 3.03863263130188,
+       "min": 1.8162219524383545,
+       "max": 3.2015039920806885,
+       "n": 5
+      },
+      "join_raw": {
+       "join": [
+        2.4416937828063965,
+        1.7372894287109375,
+        1.778113842010498,
+        1.7981860637664795,
+        1.8723387718200684
+       ],
+       "leave": [
+        1.8162219524383545,
+        3.022336959838867,
+        3.2015039920806885,
+        3.03863263130188,
+        3.1192739009857178
+       ]
+      },
+      "churn_service_create": {
+       "median": 2.9933578041382134,
+       "min": 2.4594178630504757,
+       "max": 3.2656791731715202,
+       "n": 3
+      }
+     },
+     "tables": {
+      "cluster": [
+       4004,
+       4096
+      ],
+      "ipcache": [
+       61906,
+       65536
+      ],
+      "iso_eg": [
+       1,
+       8192
+      ],
+      "iso_in": [
+       6001,
+       8192
+      ],
+      "podnets": [
+       2002,
+       4096
+      ],
+      "pol_eg": [
+       0,
+       262144
+      ],
+      "pol_in": [
+       180000,
+       262144
+      ],
+      "services": [
+       6004,
+       8192
+      ],
+      "svc_backends": [
+       59914,
+       131072
+      ]
+     },
+     "metrics": {
+      "f_agent_syncs_total{result=ok}": 924.0,
+      "f_agent_syncs_total{result=failed}": 0.0,
+      "f_agent_compiles_total{result=ok}": 3.0,
+      "f_agent_compiles_total{result=compile_failed}": 0.0,
+      "f_agent_compiles_total{result=load_failed}": 0.0,
+      "f_agent_table_entries_written_total": 319678.0,
+      "f_agent_table_batches_total{result=ok}": 862.0,
+      "f_agent_table_batches_total{result=failed}": 0.0,
+      "f_agent_identities": 6005.0,
+      "f_agent_pods{scope=cluster}": 59904.0,
+      "f_agent_pods{scope=node}": 3.0,
+      "f_agent_network_policies": 200.0,
+      "f_agent_selectors": 200.0,
+      "f_agent_policy_stale": 0.0,
+      "f_agent_policy_stale_policies": 0.0,
+      "f_agent_services": 6002.0,
+      "f_agent_service_frontends{family=ipv4}": 6004.0,
+      "f_agent_service_backends{family=ipv4}": 59914.0,
+      "f_agent_services_unprogrammed": 0.0,
+      "f_agent_last_sync_seconds": 1.7299734489060938,
+      "f_agent_wireguard_peers": 2001.0
+     },
+     "f_pod": "f-7z6cg",
+     "agent_restarts": 0,
+     "identity_cm_bytes": 600275,
+     "api": {
+      "identity_rest_mibps": 228.13015476664694,
+      "identity_churn_mibps": 569.0839996406419,
+      "agents": 2002,
+      "list_mib_per_agent": 236.2339448928833,
+      "relist_all_gib": 461.8558180425316,
+      "watch_rest_mibps": 0.03543898535169686,
+      "watch_churn_mibps": 1001.2108043308264,
+      "events_rest_per_s": 199.25184720718974,
+      "events_churn_per_s": 305119.58704805665
+     }
+    },
+    {
+     "nodes": 3000,
+     "counts": {
+      "fake_nodes": 3000,
+      "pods": 90000,
+      "identities": 9000,
+      "services": 9000,
+      "namespaces": 300,
+      "policies": 300,
+      "pol_in_entries": 270000
+     },
+     "errors": [],
+     "create_s": 64.00764075713232,
+     "settle_s": 20.016028048936278,
+     "lists": {
+      "pods": {
+       "items": 90012,
+       "bytes": 319009454,
+       "seconds": 5.158498774049804
+      },
+      "namespaces": {
+       "items": 306,
+       "bytes": 146341,
+       "seconds": 0.0037846581544727087
+      },
+      "networkpolicies": {
+       "items": 300,
+       "bytes": 160145,
+       "seconds": 0.004783933982253075
+      },
+      "nodes": {
+       "items": 3002,
+       "bytes": 12856967,
+       "seconds": 0.15426444611512125
+      },
+      "services": {
+       "items": 9002,
+       "bytes": 7669767,
+       "seconds": 0.1478828890249133
+      },
+      "endpointslices": {
+       "items": 9002,
+       "bytes": 31722680,
+       "seconds": 0.3887829799205065
+      }
+     },
+     "rest": {
+      "seconds": 60.527596950531006,
+      "agent_cores": 0.5181107722751725,
+      "agent_rss_mib": 462.26171875,
+      "agent_hwm_mib": 468.40625,
+      "agent_ws_mib": 457.60546875,
+      "fd_ws_mib": 265.9140625,
+      "agent_container_cores": 0.49475915960244116,
+      "fd_container_cores": 0.009401860121179113,
+      "passes_per_s": 0.21477806248651923,
+      "failed_per_s": 0.21477806248651923,
+      "sync_ms": {
+       "median": null,
+       "min": null,
+       "max": null,
+       "n": 0
+      },
+      "sync_lines": 0,
+      "last_sync_ms": {
+       "median": 2283.93019689247,
+       "min": 2283.93019689247,
+       "max": 2283.93019689247,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 1,
+        "bytes": 141,
+        "seconds": 60.527596950531006
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 130,
+        "seconds": 60.527596950531006
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 156,
+        "seconds": 60.527596950531006
+       },
+       "nodes": {
+        "events": 1001,
+        "bytes": 4341743,
+        "seconds": 60.527596950531006
+       },
+       "services": {
+        "events": 1,
+        "bytes": 145,
+        "seconds": 60.527596950531006
+       },
+       "endpointslices": {
+        "events": 1,
+        "bytes": 176,
+        "seconds": 60.527596950531006
+       }
+      },
+      "side": null
+     },
+     "control_plane_mib": {
+      "kube-apiserver": 5324.546875,
+      "etcd": 831.41015625,
+      "kube-controller-manager": 1610.21875
+     },
+     "broken": true,
+     "churn": {
+      "seconds": 252.26921319961548,
+      "agent_cores": 0.5543284423269972,
+      "agent_rss_mib": 477.25,
+      "agent_hwm_mib": 477.25,
+      "agent_ws_mib": 468.1875,
+      "fd_ws_mib": 265.94921875,
+      "agent_container_cores": 0.5532698391125467,
+      "fd_container_cores": 0.009595455463226099,
+      "passes_per_s": 0.20216497825140772,
+      "failed_per_s": 0.20216497825140772,
+      "sync_ms": {
+       "median": null,
+       "min": null,
+       "max": null,
+       "n": 0
+      },
+      "sync_lines": 0,
+      "last_sync_ms": {
+       "median": 2283.93019689247,
+       "min": 2283.93019689247,
+       "max": 2283.93019689247,
+       "n": 49
+      },
+      "watch": {
+       "pods": {
+        "events": 4804,
+        "bytes": 15931293,
+        "seconds": 252.26921319961548
+       },
+       "namespaces": {
+        "events": 5,
+        "bytes": 650,
+        "seconds": 252.26921319961548
+       },
+       "networkpolicies": {
+        "events": 5,
+        "bytes": 780,
+        "seconds": 252.26921319961548
+       },
+       "nodes": {
+        "events": 1130,
+        "bytes": 4888323,
+        "seconds": 252.26921319961548
+       },
+       "services": {
+        "events": 8,
+        "bytes": 4524,
+        "seconds": 252.26921319961548
+       },
+       "endpointslices": {
+        "events": 3608,
+        "bytes": 12316323,
+        "seconds": 252.26921319961548
+       }
+      },
+      "side": {
+       "churn": {
+        "replaced": 1200,
+        "errors": 0,
+        "rate": 19.98251424391272
+       },
+       "probe": {
+        "reps": [
+         {
+          "ip": "10.96.208.153",
+          "create_to_connect_s": null
+         },
+         {
+          "ip": "10.96.109.124",
+          "create_to_connect_s": null
+         }
+        ],
+        "timeout_s": 120.0
+       }
+      }
+     },
+     "probes": {
+      "service_create": {
+       "median": null,
+       "min": null,
+       "max": null,
+       "n": 0
+      },
+      "service_change": {
+       "median": null,
+       "min": null,
+       "max": null,
+       "n": 0
+      },
+      "service_raw": {
+       "reps": [
+        {
+         "ip": "10.96.33.92",
+         "create_to_connect_s": null
+        }
+       ],
+       "timeout_s": 30.0
+      },
+      "policy_apply": {
+       "median": null,
+       "min": null,
+       "max": null,
+       "n": 0
+      },
+      "policy_remove": {
+       "median": 0.008999085053801537,
+       "min": 0.008999085053801537,
+       "max": 0.008999085053801537,
+       "n": 1
+      },
+      "policy_raw": {
+       "reps": [
+        {
+         "apply_s": null,
+         "remove_s": 0.008999085053801537
+        }
+       ],
+       "timeout_s": 30.0
+      },
+      "join": {
+       "median": null,
+       "min": null,
+       "max": null,
+       "n": 0
+      },
+      "leave": {
+       "median": null,
+       "min": null,
+       "max": null,
+       "n": 0
+      },
+      "join_raw": {
+       "join": [
+        null
+       ],
+       "leave": [
+        null
+       ]
+      },
+      "churn_service_create": {
+       "median": null,
+       "min": null,
+       "max": null,
+       "n": 0
+      }
+     },
+     "tables": {
+      "cluster": [
+       4004,
+       4096
+      ],
+      "ipcache": [
+       61907,
+       65536
+      ],
+      "iso_eg": [
+       1,
+       8192
+      ],
+      "iso_in": [
+       6001,
+       8192
+      ],
+      "podnets": [
+       2002,
+       4096
+      ],
+      "pol_eg": [
+       0,
+       262144
+      ],
+      "pol_in": [
+       180000,
+       262144
+      ],
+      "services": [
+       6004,
+       8192
+      ],
+      "svc_backends": [
+       59915,
+       131072
+      ]
+     },
+     "metrics": {
+      "f_agent_syncs_total{result=ok}": 925.0,
+      "f_agent_syncs_total{result=failed}": 107.0,
+      "f_agent_compiles_total{result=ok}": 3.0,
+      "f_agent_compiles_total{result=compile_failed}": 0.0,
+      "f_agent_compiles_total{result=load_failed}": 0.0,
+      "f_agent_table_entries_written_total": 319680.0,
+      "f_agent_table_batches_total{result=ok}": 863.0,
+      "f_agent_table_batches_total{result=failed}": 107.0,
+      "f_agent_identities": 9005.0,
+      "f_agent_pods{scope=cluster}": 89865.0,
+      "f_agent_pods{scope=node}": 3.0,
+      "f_agent_network_policies": 300.0,
+      "f_agent_selectors": 300.0,
+      "f_agent_policy_stale": 1.0,
+      "f_agent_policy_stale_policies": 100.0,
+      "f_agent_services": 9003.0,
+      "f_agent_service_frontends{family=ipv4}": 9005.0,
+      "f_agent_service_backends{family=ipv4}": 89879.0,
+      "f_agent_services_unprogrammed": 0.0,
+      "f_agent_last_sync_seconds": 2.28393019689247,
+      "f_agent_wireguard_peers": 2001.0
+     },
+     "f_pod": "f-7z6cg",
+     "agent_restarts": 0,
+     "identity_cm_bytes": 900275,
+     "api": {
+      "identity_rest_mibps": 553.5742561870226,
+      "identity_churn_mibps": 521.0649829267968,
+      "agents": 3002,
+      "list_mib_per_agent": 354.3523349761963,
+      "relist_all_gib": 1038.8337007798254,
+      "watch_rest_mibps": 205.39802798066748,
+      "watch_churn_mibps": 376.11775291333583,
+      "events_rest_per_s": 49894.79431123369,
+      "events_churn_per_s": 113763.86216930472
+     }
+    }
+   ],
+   "errors": [],
+   "label": "master cb5fe8d, no kube-proxy"
+  },
+  "fixed": {
+   "date": "2026-12-03",
+   "config": {
+    "pods_per_node": 30,
+    "replicas": 10,
+    "deployments_per_namespace": 30,
+    "encryption": "wireguard",
+    "churn_rate": 20.0,
+    "window_s": 60.0
+   },
+   "steps": [
+    {
+     "nodes": 100,
+     "counts": {
+      "fake_nodes": 100,
+      "pods": 3000,
+      "identities": 300,
+      "services": 300,
+      "namespaces": 10,
+      "policies": 10,
+      "pol_in_entries": 9000
+     },
+     "errors": [],
+     "create_s": 4.2665910420473665,
+     "settle_s": 20.06224446790293,
+     "lists": {
+      "pods": {
+       "items": 3012,
+       "bytes": 10742605,
+       "seconds": 0.15628634812310338
+      },
+      "namespaces": {
+       "items": 16,
+       "bytes": 8279,
+       "seconds": 0.0012338908854871988
+      },
+      "networkpolicies": {
+       "items": 10,
+       "bytes": 5413,
+       "seconds": 0.0008858090732246637
+      },
+      "nodes": {
+       "items": 102,
+       "bytes": 440744,
+       "seconds": 0.007625657832249999
+      },
+      "services": {
+       "items": 302,
+       "bytes": 256345,
+       "seconds": 0.006025603972375393
+      },
+      "endpointslices": {
+       "items": 302,
+       "bytes": 1052662,
+       "seconds": 0.00920438184402883
+      }
+     },
+     "rest": {
+      "seconds": 60.056581258773804,
+      "agent_cores": 0.008658501518083533,
+      "agent_rss_mib": 47.42578125,
+      "agent_hwm_mib": 47.42578125,
+      "agent_ws_mib": 35.66796875,
+      "fd_ws_mib": 95.50390625,
+      "agent_container_cores": 0.009329219017410307,
+      "fd_container_cores": 0.004781524255645968,
+      "passes_per_s": 0.19981157349423537,
+      "failed_per_s": 0.0,
+      "sync_ms": {
+       "median": null,
+       "min": null,
+       "max": null,
+       "n": 0
+      },
+      "sync_lines": 0,
+      "last_sync_ms": {
+       "median": 25.573536986485124,
+       "min": 19.996496848762035,
+       "max": 40.17747286707163,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 1,
+        "bytes": 139,
+        "seconds": 60.056581258773804
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 128,
+        "seconds": 60.056581258773804
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 154,
+        "seconds": 60.056581258773804
+       },
+       "nodes": {
+        "events": 1,
+        "bytes": 369,
+        "seconds": 60.056581258773804
+       },
+       "services": {
+        "events": 1,
+        "bytes": 143,
+        "seconds": 60.056581258773804
+       },
+       "endpointslices": {
+        "events": 1,
+        "bytes": 174,
+        "seconds": 60.056581258773804
+       }
+      },
+      "side": null
+     },
+     "control_plane_mib": {
+      "kube-apiserver": 549.046875,
+      "etcd": 107.28125,
+      "kube-controller-manager": 179.33984375
+     },
+     "broken": false,
+     "churn": {
+      "seconds": 60.044618368148804,
+      "agent_cores": 0.4706500060793253,
+      "agent_rss_mib": 47.9296875,
+      "agent_hwm_mib": 47.9296875,
+      "agent_ws_mib": 36.42578125,
+      "fd_ws_mib": 95.421875,
+      "agent_container_cores": 0.4434365763930641,
+      "fd_container_cores": 0.04190452147722716,
+      "passes_per_s": 8.177252405695283,
+      "failed_per_s": 0.0,
+      "sync_ms": {
+       "median": 63.0,
+       "min": 31,
+       "max": 170,
+       "n": 328
+      },
+      "sync_lines": 328,
+      "last_sync_ms": {
+       "median": 58.78800805658102,
+       "min": 25.486221071332693,
+       "max": 170.17186991870403,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 4801,
+        "bytes": 15909527,
+        "seconds": 60.044618368148804
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 129,
+        "seconds": 60.044618368148804
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 155,
+        "seconds": 60.044618368148804
+       },
+       "nodes": {
+        "events": 1,
+        "bytes": 370,
+        "seconds": 60.044618368148804
+       },
+       "services": {
+        "events": 10,
+        "bytes": 8988,
+        "seconds": 60.044618368148804
+       },
+       "endpointslices": {
+        "events": 3610,
+        "bytes": 12244181,
+        "seconds": 60.044618368148804
+       }
+      },
+      "side": {
+       "probe": {
+        "reps": [
+         {
+          "ip": "10.96.246.237",
+          "create_to_connect_s": 0.2867726548574865,
+          "backend_change_s": 0.11049292096868157
+         },
+         {
+          "ip": "10.96.235.165",
+          "create_to_connect_s": 0.2893743100576103,
+          "backend_change_s": 0.1778440149500966
+         },
+         {
+          "ip": "10.96.1.75",
+          "create_to_connect_s": 0.2880829309578985,
+          "backend_change_s": 0.1790942749939859
+         }
+        ],
+        "timeout_s": 120.0
+       },
+       "churn": {
+        "replaced": 1200,
+        "errors": 0,
+        "rate": 19.999791533841286
+       }
+      }
+     },
+     "probes": {
+      "service_create": {
+       "median": 0.2861768789589405,
+       "min": 0.2813313219230622,
+       "max": 0.3015647989232093,
+       "n": 5
+      },
+      "service_change": {
+       "median": 0.12777565396390855,
+       "min": 0.1232946771197021,
+       "max": 0.1673176030162722,
+       "n": 5
+      },
+      "service_raw": {
+       "reps": [
+        {
+         "ip": "10.96.186.219",
+         "create_to_connect_s": 0.2848531259223819,
+         "backend_change_s": 0.1673176030162722
+        },
+        {
+         "ip": "10.96.139.123",
+         "create_to_connect_s": 0.2861768789589405,
+         "backend_change_s": 0.1232946771197021
+        },
+        {
+         "ip": "10.96.143.60",
+         "create_to_connect_s": 0.3015647989232093,
+         "backend_change_s": 0.12777565396390855
+        },
+        {
+         "ip": "10.96.110.209",
+         "create_to_connect_s": 0.2813313219230622,
+         "backend_change_s": 0.1398844060022384
+        },
+        {
+         "ip": "10.96.244.59",
+         "create_to_connect_s": 0.2952500937972218,
+         "backend_change_s": 0.12705252692103386
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "policy_apply": {
+       "median": 0.37194693903438747,
+       "min": 0.3628549191635102,
+       "max": 0.39521891297772527,
+       "n": 5
+      },
+      "policy_remove": {
+       "median": 0.29285451699979603,
+       "min": 0.28627615002915263,
+       "max": 0.3022673011291772,
+       "n": 5
+      },
+      "policy_raw": {
+       "reps": [
+        {
+         "apply_s": 0.38070844300091267,
+         "remove_s": 0.29285451699979603
+        },
+        {
+         "apply_s": 0.37194693903438747,
+         "remove_s": 0.28850143891759217
+        },
+        {
+         "apply_s": 0.3628549191635102,
+         "remove_s": 0.3022673011291772
+        },
+        {
+         "apply_s": 0.39521891297772527,
+         "remove_s": 0.29812139202840626
+        },
+        {
+         "apply_s": 0.36669911281205714,
+         "remove_s": 0.28627615002915263
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "join": {
+       "median": 0.15217852592468262,
+       "min": 0.12405037879943848,
+       "max": 0.1583878993988037,
+       "n": 5
+      },
+      "leave": {
+       "median": 0.15103840827941895,
+       "min": 0.1241755485534668,
+       "max": 0.18526172637939453,
+       "n": 5
+      },
+      "join_raw": {
+       "join": [
+        0.15500950813293457,
+        0.1583878993988037,
+        0.12405037879943848,
+        0.14575767517089844,
+        0.15217852592468262
+       ],
+       "leave": [
+        0.18526172637939453,
+        0.1384434700012207,
+        0.16638755798339844,
+        0.15103840827941895,
+        0.1241755485534668
+       ]
+      },
+      "churn_service_create": {
+       "median": 0.2880829309578985,
+       "min": 0.2867726548574865,
+       "max": 0.2893743100576103,
+       "n": 3
+      }
+     },
+     "tables": {
+      "cluster": [
+       204,
+       65536
+      ],
+      "ipcache": [
+       3105,
+       524288
+      ],
+      "iso_eg": [
+       1,
+       32768
+      ],
+      "iso_in": [
+       301,
+       32768
+      ],
+      "podnets": [
+       102,
+       65536
+      ],
+      "pol_eg": [
+       0,
+       1048576
+      ],
+      "pol_in": [
+       9000,
+       1048576
+      ],
+      "services": [
+       304,
+       4096
+      ],
+      "svc_backends": [
+       3006,
+       65536
+      ]
+     },
+     "metrics": {
+      "f_agent_syncs_total{result=ok}": 602.0,
+      "f_agent_syncs_total{result=failed}": 0.0,
+      "f_agent_compiles_total{result=ok}": 1.0,
+      "f_agent_compiles_total{result=compile_failed}": 0.0,
+      "f_agent_compiles_total{result=load_failed}": 0.0,
+      "f_agent_table_entries_written_total": 16753.0,
+      "f_agent_table_batches_total{result=ok}": 493.0,
+      "f_agent_table_batches_total{result=failed}": 0.0,
+      "f_agent_identities": 305.0,
+      "f_agent_pods{scope=cluster}": 3003.0,
+      "f_agent_pods{scope=node}": 6.0,
+      "f_agent_network_policies": 10.0,
+      "f_agent_selectors": 10.0,
+      "f_agent_policy_stale": 0.0,
+      "f_agent_policy_stale_policies": 0.0,
+      "f_agent_services": 302.0,
+      "f_agent_service_frontends{family=ipv4}": 304.0,
+      "f_agent_service_backends{family=ipv4}": 3006.0,
+      "f_agent_services_unprogrammed": 0.0,
+      "f_agent_last_sync_seconds": 0.022740528918802738,
+      "f_agent_wireguard_peers": 101.0
+     },
+     "f_pod": "f-ccmb2",
+     "agent_restarts": 0,
+     "identity_cm_bytes": 30711,
+     "api": {
+      "identity_rest_mibps": 0.2987405776977539,
+      "identity_churn_mibps": 0.2987405776977539,
+      "agents": 102,
+      "list_mib_per_agent": 11.92669677734375,
+      "relist_all_gib": 1.188010811805725,
+      "watch_rest_mibps": 0.0017930288322391583,
+      "watch_churn_mibps": 45.62579890535456,
+      "events_rest_per_s": 10.190390248206004,
+      "events_churn_per_s": 14310.158401402976
+     }
+    },
+    {
+     "nodes": 500,
+     "counts": {
+      "fake_nodes": 500,
+      "pods": 15000,
+      "identities": 1500,
+      "services": 1500,
+      "namespaces": 50,
+      "policies": 50,
+      "pol_in_entries": 45000
+     },
+     "errors": [],
+     "create_s": 15.572055840166286,
+     "settle_s": 20.097666159039363,
+     "lists": {
+      "pods": {
+       "items": 15012,
+       "bytes": 53239017,
+       "seconds": 0.7340611449908465
+      },
+      "namespaces": {
+       "items": 56,
+       "bytes": 27240,
+       "seconds": 0.0015691369771957397
+      },
+      "networkpolicies": {
+       "items": 50,
+       "bytes": 26694,
+       "seconds": 0.0015743598341941833
+      },
+      "nodes": {
+       "items": 502,
+       "bytes": 2152615,
+       "seconds": 0.023225093027576804
+      },
+      "services": {
+       "items": 1502,
+       "bytes": 1275901,
+       "seconds": 0.017865126952528954
+      },
+      "endpointslices": {
+       "items": 1502,
+       "bytes": 5270723,
+       "seconds": 0.04637789889238775
+      }
+     },
+     "rest": {
+      "seconds": 60.03692841529846,
+      "agent_cores": 0.039142575445301746,
+      "agent_rss_mib": 117.171875,
+      "agent_hwm_mib": 117.171875,
+      "agent_ws_mib": 101.1875,
+      "fd_ws_mib": 121.859375,
+      "agent_container_cores": 0.04296898705668361,
+      "fd_container_cores": 0.004587359934453616,
+      "passes_per_s": 0.18322056591417837,
+      "failed_per_s": 0.0,
+      "sync_ms": {
+       "median": null,
+       "min": null,
+       "max": null,
+       "n": 0
+      },
+      "sync_lines": 0,
+      "last_sync_ms": {
+       "median": 173.25655999593437,
+       "min": 141.47776109166443,
+       "max": 284.1692450456321,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 1,
+        "bytes": 140,
+        "seconds": 60.03692841529846
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 129,
+        "seconds": 60.03692841529846
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 155,
+        "seconds": 60.03692841529846
+       },
+       "nodes": {
+        "events": 1,
+        "bytes": 370,
+        "seconds": 60.03692841529846
+       },
+       "services": {
+        "events": 1,
+        "bytes": 144,
+        "seconds": 60.03692841529846
+       },
+       "endpointslices": {
+        "events": 1,
+        "bytes": 175,
+        "seconds": 60.03692841529846
+       }
+      },
+      "side": null
+     },
+     "control_plane_mib": {
+      "kube-apiserver": 1287.11328125,
+      "etcd": 186.16015625,
+      "kube-controller-manager": 363.2890625
+     },
+     "broken": false,
+     "churn": {
+      "seconds": 60.09234380722046,
+      "agent_cores": 0.7493467078677896,
+      "agent_rss_mib": 114.41015625,
+      "agent_hwm_mib": 118.5703125,
+      "agent_ws_mib": 109.04296875,
+      "fd_ws_mib": 121.86328125,
+      "agent_container_cores": 0.5981471968427549,
+      "fd_container_cores": 0.05863134597150885,
+      "passes_per_s": 3.1451594001113086,
+      "failed_per_s": 0.0,
+      "sync_ms": {
+       "median": 244.5,
+       "min": 184,
+       "max": 384,
+       "n": 140
+      },
+      "sync_lines": 140,
+      "last_sync_ms": {
+       "median": 242.61499615386128,
+       "min": 188.09952191077173,
+       "max": 325.81060798838735,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 4801,
+        "bytes": 15918122,
+        "seconds": 60.09234380722046
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 129,
+        "seconds": 60.09234380722046
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 155,
+        "seconds": 60.09234380722046
+       },
+       "nodes": {
+        "events": 3,
+        "bytes": 14111,
+        "seconds": 60.09234380722046
+       },
+       "services": {
+        "events": 10,
+        "bytes": 8982,
+        "seconds": 60.09234380722046
+       },
+       "endpointslices": {
+        "events": 3597,
+        "bytes": 12236923,
+        "seconds": 60.09234380722046
+       }
+      },
+      "side": {
+       "probe": {
+        "reps": [
+         {
+          "ip": "10.96.105.95",
+          "create_to_connect_s": 0.2809943361207843,
+          "backend_change_s": 0.2732270529959351
+         },
+         {
+          "ip": "10.96.131.3",
+          "create_to_connect_s": 0.5605583360884339,
+          "backend_change_s": 0.4983076809439808
+         },
+         {
+          "ip": "10.96.67.110",
+          "create_to_connect_s": 0.5286935111507773,
+          "backend_change_s": 0.3153977559413761
+         }
+        ],
+        "timeout_s": 120.0
+       },
+       "churn": {
+        "replaced": 1200,
+        "errors": 0,
+        "rate": 19.999803258566896
+       }
+      }
+     },
+     "probes": {
+      "service_create": {
+       "median": 0.2969840581063181,
+       "min": 0.2832402160856873,
+       "max": 0.5581066750455648,
+       "n": 5
+      },
+      "service_change": {
+       "median": 0.2667374659795314,
+       "min": 0.23109084414318204,
+       "max": 0.33913558907806873,
+       "n": 5
+      },
+      "service_raw": {
+       "reps": [
+        {
+         "ip": "10.96.81.81",
+         "create_to_connect_s": 0.5581066750455648,
+         "backend_change_s": 0.2385594379156828
+        },
+        {
+         "ip": "10.96.25.6",
+         "create_to_connect_s": 0.2969840581063181,
+         "backend_change_s": 0.29748545796610415
+        },
+        {
+         "ip": "10.96.1.38",
+         "create_to_connect_s": 0.2832402160856873,
+         "backend_change_s": 0.23109084414318204
+        },
+        {
+         "ip": "10.96.206.152",
+         "create_to_connect_s": 0.28347950405441225,
+         "backend_change_s": 0.33913558907806873
+        },
+        {
+         "ip": "10.96.169.46",
+         "create_to_connect_s": 0.301624660147354,
+         "backend_change_s": 0.2667374659795314
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "policy_apply": {
+       "median": 0.5243443541694432,
+       "min": 0.5023192178923637,
+       "max": 0.5438417319674045,
+       "n": 5
+      },
+      "policy_remove": {
+       "median": 0.2815316009800881,
+       "min": 0.27703577815555036,
+       "max": 0.2893403638154268,
+       "n": 5
+      },
+      "policy_raw": {
+       "reps": [
+        {
+         "apply_s": 0.5438417319674045,
+         "remove_s": 0.27703577815555036
+        },
+        {
+         "apply_s": 0.5433902200311422,
+         "remove_s": 0.2815316009800881
+        },
+        {
+         "apply_s": 0.5243443541694432,
+         "remove_s": 0.2893403638154268
+        },
+        {
+         "apply_s": 0.5236217600759119,
+         "remove_s": 0.27855896414257586
+        },
+        {
+         "apply_s": 0.5023192178923637,
+         "remove_s": 0.2823140020482242
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "join": {
+       "median": 0.30103588104248047,
+       "min": 0.28827810287475586,
+       "max": 0.3184998035430908,
+       "n": 5
+      },
+      "leave": {
+       "median": 0.3315129280090332,
+       "min": 0.322019100189209,
+       "max": 0.5105290412902832,
+       "n": 5
+      },
+      "join_raw": {
+       "join": [
+        0.29623889923095703,
+        0.3065204620361328,
+        0.28827810287475586,
+        0.3184998035430908,
+        0.30103588104248047
+       ],
+       "leave": [
+        0.33725738525390625,
+        0.32364821434020996,
+        0.3315129280090332,
+        0.5105290412902832,
+        0.322019100189209
+       ]
+      },
+      "churn_service_create": {
+       "median": 0.5286935111507773,
+       "min": 0.2809943361207843,
+       "max": 0.5605583360884339,
+       "n": 3
+      }
+     },
+     "tables": {
+      "cluster": [
+       1004,
+       65536
+      ],
+      "ipcache": [
+       15493,
+       524288
+      ],
+      "iso_eg": [
+       1,
+       32768
+      ],
+      "iso_in": [
+       1501,
+       32768
+      ],
+      "podnets": [
+       502,
+       65536
+      ],
+      "pol_eg": [
+       0,
+       1048576
+      ],
+      "pol_in": [
+       45000,
+       1048576
+      ],
+      "services": [
+       1504,
+       4096
+      ],
+      "svc_backends": [
+       14995,
+       65536
+      ]
+     },
+     "metrics": {
+      "f_agent_syncs_total{result=ok}": 894.0,
+      "f_agent_syncs_total{result=failed}": 0.0,
+      "f_agent_compiles_total{result=ok}": 1.0,
+      "f_agent_compiles_total{result=compile_failed}": 0.0,
+      "f_agent_compiles_total{result=load_failed}": 0.0,
+      "f_agent_table_entries_written_total": 81118.0,
+      "f_agent_table_batches_total{result=ok}": 766.0,
+      "f_agent_table_batches_total{result=failed}": 0.0,
+      "f_agent_identities": 1505.0,
+      "f_agent_pods{scope=cluster}": 14991.0,
+      "f_agent_pods{scope=node}": 6.0,
+      "f_agent_network_policies": 50.0,
+      "f_agent_selectors": 50.0,
+      "f_agent_policy_stale": 0.0,
+      "f_agent_policy_stale_policies": 0.0,
+      "f_agent_services": 1502.0,
+      "f_agent_service_frontends{family=ipv4}": 1504.0,
+      "f_agent_service_backends{family=ipv4}": 14995.0,
+      "f_agent_services_unprogrammed": 0.0,
+      "f_agent_last_sync_seconds": 0.27704509091563523,
+      "f_agent_wireguard_peers": 501.0
+     },
+     "f_pod": "f-ccmb2",
+     "agent_restarts": 0,
+     "identity_cm_bytes": 150274,
+     "api": {
+      "identity_rest_mibps": 7.194285202026368,
+      "identity_churn_mibps": 7.194285202026368,
+      "agents": 502,
+      "list_mib_per_agent": 59.12035942077637,
+      "relist_all_gib": 28.982832450419664,
+      "watch_rest_mibps": 0.00887524812099849,
+      "watch_churn_mibps": 224.49223793104895,
+      "events_rest_per_s": 50.16912223031865,
+      "events_churn_per_s": 70280.60036314547
+     }
+    },
+    {
+     "nodes": 1000,
+     "counts": {
+      "fake_nodes": 1000,
+      "pods": 30000,
+      "identities": 3000,
+      "services": 3000,
+      "namespaces": 100,
+      "policies": 100,
+      "pol_in_entries": 90000
+     },
+     "errors": [],
+     "create_s": 20.90817899699323,
+     "settle_s": 20.01649135304615,
+     "lists": {
+      "pods": {
+       "items": 30012,
+       "bytes": 106369029,
+       "seconds": 1.4597918090876192
+      },
+      "namespaces": {
+       "items": 106,
+       "bytes": 50941,
+       "seconds": 0.0033803570549935102
+      },
+      "networkpolicies": {
+       "items": 100,
+       "bytes": 53345,
+       "seconds": 0.0022730850614607334
+      },
+      "nodes": {
+       "items": 1002,
+       "bytes": 4292271,
+       "seconds": 0.051699864910915494
+      },
+      "services": {
+       "items": 3002,
+       "bytes": 2553462,
+       "seconds": 0.07149300491437316
+      },
+      "endpointslices": {
+       "items": 3002,
+       "bytes": 10547793,
+       "seconds": 0.12315779691562057
+      }
+     },
+     "rest": {
+      "seconds": 60.05552864074707,
+      "agent_cores": 0.08875119611192048,
+      "agent_rss_mib": 197.828125,
+      "agent_hwm_mib": 206.61328125,
+      "agent_ws_mib": 182.203125,
+      "fd_ws_mib": 159.42578125,
+      "agent_container_cores": 0.08149945743178648,
+      "fd_container_cores": 0.005925299602783971,
+      "passes_per_s": 0.19981507567411738,
+      "failed_per_s": 0.0,
+      "sync_ms": {
+       "median": null,
+       "min": null,
+       "max": null,
+       "n": 0
+      },
+      "sync_lines": 0,
+      "last_sync_ms": {
+       "median": 395.1492521446198,
+       "min": 357.06226085312665,
+       "max": 457.54793216474354,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 1,
+        "bytes": 141,
+        "seconds": 60.05552864074707
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 130,
+        "seconds": 60.05552864074707
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 156,
+        "seconds": 60.05552864074707
+       },
+       "nodes": {
+        "events": 1,
+        "bytes": 371,
+        "seconds": 60.05552864074707
+       },
+       "services": {
+        "events": 1,
+        "bytes": 145,
+        "seconds": 60.05552864074707
+       },
+       "endpointslices": {
+        "events": 1,
+        "bytes": 176,
+        "seconds": 60.05552864074707
+       }
+      },
+      "side": null
+     },
+     "control_plane_mib": {
+      "kube-apiserver": 2191.5,
+      "etcd": 360.3359375,
+      "kube-controller-manager": 610.08203125
+     },
+     "broken": false,
+     "churn": {
+      "seconds": 60.57635307312012,
+      "agent_cores": 0.7668008660727963,
+      "agent_rss_mib": 202.47265625,
+      "agent_hwm_mib": 208.8125,
+      "agent_ws_mib": 195.02734375,
+      "fd_ws_mib": 160.76953125,
+      "agent_container_cores": 0.7770894517730231,
+      "fd_container_cores": 0.07475719105330995,
+      "passes_per_s": 1.5682687250143303,
+      "failed_per_s": 0.0,
+      "sync_ms": {
+       "median": 502.0,
+       "min": 416,
+       "max": 1017,
+       "n": 84
+      },
+      "sync_lines": 84,
+      "last_sync_ms": {
+       "median": 535.9448399394751,
+       "min": 415.7662750221789,
+       "max": 1016.6333902161568,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 4799,
+        "bytes": 15918208,
+        "seconds": 60.57635307312012
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 130,
+        "seconds": 60.57635307312012
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 156,
+        "seconds": 60.57635307312012
+       },
+       "nodes": {
+        "events": 1,
+        "bytes": 371,
+        "seconds": 60.57635307312012
+       },
+       "services": {
+        "events": 10,
+        "bytes": 8983,
+        "seconds": 60.57635307312012
+       },
+       "endpointslices": {
+        "events": 3565,
+        "bytes": 12139664,
+        "seconds": 60.57635307312012
+       }
+      },
+      "side": {
+       "probe": {
+        "reps": [
+         {
+          "ip": "10.96.36.90",
+          "create_to_connect_s": 0.8280580758582801,
+          "backend_change_s": 0.7251871880143881
+         },
+         {
+          "ip": "10.96.63.94",
+          "create_to_connect_s": 0.8274146560579538,
+          "backend_change_s": 1.0690620841924101
+         },
+         {
+          "ip": "10.96.3.81",
+          "create_to_connect_s": 0.5551292910240591,
+          "backend_change_s": 0.5803361430298537
+         }
+        ],
+        "timeout_s": 120.0
+       },
+       "churn": {
+        "replaced": 1200,
+        "errors": 0,
+        "rate": 19.876848992393608
+       }
+      }
+     },
+     "probes": {
+      "service_create": {
+       "median": 0.5716320450883359,
+       "min": 0.5569104999303818,
+       "max": 0.587140578078106,
+       "n": 5
+      },
+      "service_change": {
+       "median": 0.5174622191116214,
+       "min": 0.4607041368726641,
+       "max": 0.5585388820618391,
+       "n": 5
+      },
+      "service_raw": {
+       "reps": [
+        {
+         "ip": "10.96.185.207",
+         "create_to_connect_s": 0.5587483970448375,
+         "backend_change_s": 0.4607041368726641
+        },
+        {
+         "ip": "10.96.123.13",
+         "create_to_connect_s": 0.5569104999303818,
+         "backend_change_s": 0.5174622191116214
+        },
+        {
+         "ip": "10.96.56.192",
+         "create_to_connect_s": 0.5716320450883359,
+         "backend_change_s": 0.5585388820618391
+        },
+        {
+         "ip": "10.96.20.52",
+         "create_to_connect_s": 0.5763863718602806,
+         "backend_change_s": 0.4890624890103936
+        },
+        {
+         "ip": "10.96.187.40",
+         "create_to_connect_s": 0.587140578078106,
+         "backend_change_s": 0.5377135940361768
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "policy_apply": {
+       "median": 0.7480553190689534,
+       "min": 0.7082341979257762,
+       "max": 0.8757338519208133,
+       "n": 5
+      },
+      "policy_remove": {
+       "median": 0.5608217029366642,
+       "min": 0.5531478829216212,
+       "max": 0.5629102170933038,
+       "n": 5
+      },
+      "policy_raw": {
+       "reps": [
+        {
+         "apply_s": 0.7480553190689534,
+         "remove_s": 0.5629102170933038
+        },
+        {
+         "apply_s": 0.7082341979257762,
+         "remove_s": 0.5601840619929135
+        },
+        {
+         "apply_s": 0.7109709628857672,
+         "remove_s": 0.5608217029366642
+        },
+        {
+         "apply_s": 0.8252169908955693,
+         "remove_s": 0.5531478829216212
+        },
+        {
+         "apply_s": 0.8757338519208133,
+         "remove_s": 0.5617422929499298
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "join": {
+       "median": 0.5951869487762451,
+       "min": 0.5789356231689453,
+       "max": 0.6395816802978516,
+       "n": 5
+      },
+      "leave": {
+       "median": 0.6216566562652588,
+       "min": 0.5726535320281982,
+       "max": 0.9022126197814941,
+       "n": 5
+      },
+      "join_raw": {
+       "join": [
+        0.6395816802978516,
+        0.5789356231689453,
+        0.5882654190063477,
+        0.6247608661651611,
+        0.5951869487762451
+       ],
+       "leave": [
+        0.9022126197814941,
+        0.5921545028686523,
+        0.5726535320281982,
+        0.6394329071044922,
+        0.6216566562652588
+       ]
+      },
+      "churn_service_create": {
+       "median": 0.8274146560579538,
+       "min": 0.5551292910240591,
+       "max": 0.8280580758582801,
+       "n": 3
+      }
+     },
+     "tables": {
+      "cluster": [
+       2004,
+       65536
+      ],
+      "ipcache": [
+       30963,
+       524288
+      ],
+      "iso_eg": [
+       1,
+       32768
+      ],
+      "iso_in": [
+       3001,
+       32768
+      ],
+      "podnets": [
+       1002,
+       65536
+      ],
+      "pol_eg": [
+       0,
+       1048576
+      ],
+      "pol_in": [
+       90000,
+       1048576
+      ],
+      "services": [
+       3004,
+       4096
+      ],
+      "svc_backends": [
+       29964,
+       65536
+      ]
+     },
+     "metrics": {
+      "f_agent_syncs_total{result=ok}": 1073.0,
+      "f_agent_syncs_total{result=failed}": 0.0,
+      "f_agent_compiles_total{result=ok}": 1.0,
+      "f_agent_compiles_total{result=compile_failed}": 0.0,
+      "f_agent_compiles_total{result=load_failed}": 0.0,
+      "f_agent_table_entries_written_total": 161523.0,
+      "f_agent_table_batches_total{result=ok}": 953.0,
+      "f_agent_table_batches_total{result=failed}": 0.0,
+      "f_agent_identities": 3005.0,
+      "f_agent_pods{scope=cluster}": 29961.0,
+      "f_agent_pods{scope=node}": 6.0,
+      "f_agent_network_policies": 100.0,
+      "f_agent_selectors": 100.0,
+      "f_agent_policy_stale": 0.0,
+      "f_agent_policy_stale_policies": 0.0,
+      "f_agent_services": 3002.0,
+      "f_agent_service_frontends{family=ipv4}": 3004.0,
+      "f_agent_service_backends{family=ipv4}": 29964.0,
+      "f_agent_services_unprogrammed": 0.0,
+      "f_agent_last_sync_seconds": 0.8005678299814463,
+      "f_agent_wireguard_peers": 1001.0
+     },
+     "f_pod": "f-ccmb2",
+     "agent_restarts": 0,
+     "identity_cm_bytes": 300275,
+     "api": {
+      "identity_rest_mibps": 28.69372844696045,
+      "identity_churn_mibps": 28.69372844696045,
+      "agents": 1002,
+      "list_mib_per_agent": 118.12862491607666,
+      "relist_all_gib": 115.59070524014533,
+      "watch_rest_mibps": 0.017805119817948026,
+      "watch_churn_mibps": 442.7602272142264,
+      "events_rest_per_s": 100.10735291273281,
+      "events_churn_per_s": 138564.86193330458
+     }
+    },
+    {
+     "nodes": 2000,
+     "counts": {
+      "fake_nodes": 2000,
+      "pods": 60000,
+      "identities": 6000,
+      "services": 6000,
+      "namespaces": 200,
+      "policies": 200,
+      "pol_in_entries": 180000
+     },
+     "errors": [],
+     "create_s": 83.01344145694748,
+     "settle_s": 20.19574451399967,
+     "lists": {
+      "pods": {
+       "items": 60012,
+       "bytes": 212682710,
+       "seconds": 3.358342818915844
+      },
+      "namespaces": {
+       "items": 206,
+       "bytes": 98641,
+       "seconds": 0.0018296800553798676
+      },
+      "networkpolicies": {
+       "items": 200,
+       "bytes": 106745,
+       "seconds": 0.0029172799549996853
+      },
+      "nodes": {
+       "items": 2002,
+       "bytes": 8573991,
+       "seconds": 0.11207901011221111
+      },
+      "services": {
+       "items": 6002,
+       "bytes": 5111710,
+       "seconds": 0.12928750202991068
+      },
+      "endpointslices": {
+       "items": 6002,
+       "bytes": 21135368,
+       "seconds": 0.23821765603497624
+      }
+     },
+     "rest": {
+      "seconds": 60.542853116989136,
+      "agent_cores": 0.1849929334905614,
+      "agent_rss_mib": 369.76953125,
+      "agent_hwm_mib": 373.1796875,
+      "agent_ws_mib": 356.1640625,
+      "fd_ws_mib": 266.53125,
+      "agent_container_cores": 0.2292026273222668,
+      "fd_container_cores": 0.0031533366891562556,
+      "passes_per_s": 0.21472394065868736,
+      "failed_per_s": 0.0,
+      "sync_ms": {
+       "median": null,
+       "min": null,
+       "max": null,
+       "n": 0
+      },
+      "sync_lines": 0,
+      "last_sync_ms": {
+       "median": 829.2489219456911,
+       "min": 782.6633530203253,
+       "max": 897.1528201363981,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 1,
+        "bytes": 141,
+        "seconds": 60.542853116989136
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 130,
+        "seconds": 60.542853116989136
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 156,
+        "seconds": 60.542853116989136
+       },
+       "nodes": {
+        "events": 3,
+        "bytes": 13134,
+        "seconds": 60.542853116989136
+       },
+       "services": {
+        "events": 1,
+        "bytes": 145,
+        "seconds": 60.542853116989136
+       },
+       "endpointslices": {
+        "events": 1,
+        "bytes": 176,
+        "seconds": 60.542853116989136
+       }
+      },
+      "side": null
+     },
+     "control_plane_mib": {
+      "kube-apiserver": 3446.4375,
+      "etcd": 535.82421875,
+      "kube-controller-manager": 1054.5390625
+     },
+     "broken": false,
+     "churn": {
+      "seconds": 60.119237661361694,
+      "agent_cores": 0.879751674462634,
+      "agent_rss_mib": 378.3125,
+      "agent_hwm_mib": 380.16796875,
+      "agent_ws_mib": 365.08984375,
+      "fd_ws_mib": 267.78515625,
+      "agent_container_cores": 0.9239628970827812,
+      "fd_container_cores": 0.06908924932475469,
+      "passes_per_s": 0.7651460961482542,
+      "failed_per_s": 0.0,
+      "sync_ms": {
+       "median": 1153.0,
+       "min": 917,
+       "max": 1479,
+       "n": 42
+      },
+      "sync_lines": 42,
+      "last_sync_ms": {
+       "median": 1060.4629840236157,
+       "min": 969.1609481815249,
+       "max": 1233.5179389920086,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 4783,
+        "bytes": 15869930,
+        "seconds": 60.119237661361694
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 130,
+        "seconds": 60.119237661361694
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 156,
+        "seconds": 60.119237661361694
+       },
+       "nodes": {
+        "events": 801,
+        "bytes": 3473699,
+        "seconds": 60.119237661361694
+       },
+       "services": {
+        "events": 10,
+        "bytes": 8995,
+        "seconds": 60.119237661361694
+       },
+       "endpointslices": {
+        "events": 3609,
+        "bytes": 12313801,
+        "seconds": 60.119237661361694
+       }
+      },
+      "side": {
+       "probe": {
+        "reps": [
+         {
+          "ip": "10.96.63.62",
+          "create_to_connect_s": 2.7250642378348857,
+          "backend_change_s": 1.4494986459612846
+         },
+         {
+          "ip": "10.96.90.213",
+          "create_to_connect_s": 1.6438129351008683,
+          "backend_change_s": 1.3572039620485157
+         },
+         {
+          "ip": "10.96.3.205",
+          "create_to_connect_s": 1.6457848749123514,
+          "backend_change_s": 2.702816799050197
+         }
+        ],
+        "timeout_s": 120.0
+       },
+       "churn": {
+        "replaced": 1200,
+        "errors": 0,
+        "rate": 19.999543745079592
+       }
+      }
+     },
+     "probes": {
+      "service_create": {
+       "median": 1.1030954618472606,
+       "min": 1.1003142909612507,
+       "max": 1.3777122260071337,
+       "n": 5
+      },
+      "service_change": {
+       "median": 1.0497217918746173,
+       "min": 1.0216711550019681,
+       "max": 1.051473428029567,
+       "n": 5
+      },
+      "service_raw": {
+       "reps": [
+        {
+         "ip": "10.96.122.164",
+         "create_to_connect_s": 1.1003142909612507,
+         "backend_change_s": 1.0216711550019681
+        },
+        {
+         "ip": "10.96.187.155",
+         "create_to_connect_s": 1.1030954618472606,
+         "backend_change_s": 1.051473428029567
+        },
+        {
+         "ip": "10.96.55.97",
+         "create_to_connect_s": 1.3777122260071337,
+         "backend_change_s": 1.0506142710801214
+        },
+        {
+         "ip": "10.96.38.221",
+         "create_to_connect_s": 1.3776793060824275,
+         "backend_change_s": 1.0278451051563025
+        },
+        {
+         "ip": "10.96.47.139",
+         "create_to_connect_s": 1.1013608099892735,
+         "backend_change_s": 1.0497217918746173
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "policy_apply": {
+       "median": 1.245933020953089,
+       "min": 1.1519840150140226,
+       "max": 1.2633986428845674,
+       "n": 5
+      },
+      "policy_remove": {
+       "median": 1.0994188820477575,
+       "min": 1.089681226061657,
+       "max": 1.1068742980714887,
+       "n": 5
+      },
+      "policy_raw": {
+       "reps": [
+        {
+         "apply_s": 1.2633986428845674,
+         "remove_s": 1.1068742980714887
+        },
+        {
+         "apply_s": 1.245933020953089,
+         "remove_s": 1.0999662650283426
+        },
+        {
+         "apply_s": 1.231418265029788,
+         "remove_s": 1.0994188820477575
+        },
+        {
+         "apply_s": 1.2569224920589477,
+         "remove_s": 1.0907645509578288
+        },
+        {
+         "apply_s": 1.1519840150140226,
+         "remove_s": 1.089681226061657
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "join": {
+       "median": 1.1819627285003662,
+       "min": 1.0422601699829102,
+       "max": 1.2538011074066162,
+       "n": 5
+      },
+      "leave": {
+       "median": 1.738900899887085,
+       "min": 1.6342628002166748,
+       "max": 1.781010627746582,
+       "n": 5
+      },
+      "join_raw": {
+       "join": [
+        1.0422601699829102,
+        1.2538011074066162,
+        1.1819627285003662,
+        1.144937515258789,
+        1.2508985996246338
+       ],
+       "leave": [
+        1.7193400859832764,
+        1.76475191116333,
+        1.6342628002166748,
+        1.781010627746582,
+        1.738900899887085
+       ]
+      },
+      "churn_service_create": {
+       "median": 1.6457848749123514,
+       "min": 1.6438129351008683,
+       "max": 2.7250642378348857,
+       "n": 3
+      }
+     },
+     "tables": {
+      "cluster": [
+       4004,
+       65536
+      ],
+      "ipcache": [
+       61936,
+       524288
+      ],
+      "iso_eg": [
+       1,
+       32768
+      ],
+      "iso_in": [
+       6001,
+       32768
+      ],
+      "podnets": [
+       2002,
+       65536
+      ],
+      "pol_eg": [
+       0,
+       1048576
+      ],
+      "pol_in": [
+       180000,
+       1048576
+      ],
+      "services": [
+       6004,
+       8192
+      ],
+      "svc_backends": [
+       59942,
+       131072
+      ]
+     },
+     "metrics": {
+      "f_agent_syncs_total{result=ok}": 1242.0,
+      "f_agent_syncs_total{result=failed}": 0.0,
+      "f_agent_compiles_total{result=ok}": 3.0,
+      "f_agent_compiles_total{result=compile_failed}": 0.0,
+      "f_agent_compiles_total{result=load_failed}": 0.0,
+      "f_agent_table_entries_written_total": 320624.0,
+      "f_agent_table_batches_total{result=ok}": 1112.0,
+      "f_agent_table_batches_total{result=failed}": 0.0,
+      "f_agent_identities": 6005.0,
+      "f_agent_pods{scope=cluster}": 59934.0,
+      "f_agent_pods{scope=node}": 6.0,
+      "f_agent_network_policies": 200.0,
+      "f_agent_selectors": 200.0,
+      "f_agent_policy_stale": 0.0,
+      "f_agent_policy_stale_policies": 0.0,
+      "f_agent_services": 6002.0,
+      "f_agent_service_frontends{family=ipv4}": 6004.0,
+      "f_agent_service_backends{family=ipv4}": 59942.0,
+      "f_agent_services_unprogrammed": 0.0,
+      "f_agent_last_sync_seconds": 1.0266374088823795,
+      "f_agent_wireguard_peers": 2001.0
+     },
+     "f_pod": "f-ccmb2",
+     "agent_restarts": 0,
+     "identity_cm_bytes": 600275,
+     "api": {
+      "identity_rest_mibps": 114.6078634262085,
+      "identity_churn_mibps": 114.6078634262085,
+      "agents": 2002,
+      "list_mib_per_agent": 236.233868598938,
+      "relist_all_gib": 461.85566888190806,
+      "watch_rest_mibps": 0.43777737866447475,
+      "watch_churn_mibps": 1005.6657359829978,
+      "events_rest_per_s": 264.5398948915028,
+      "events_churn_per_s": 306530.9993417272
+     }
+    },
+    {
+     "nodes": 3000,
+     "counts": {
+      "fake_nodes": 3000,
+      "pods": 90000,
+      "identities": 9000,
+      "services": 9000,
+      "namespaces": 300,
+      "policies": 300,
+      "pol_in_entries": 270000
+     },
+     "errors": [],
+     "create_s": 65.94975232798606,
+     "settle_s": 20.373892415082082,
+     "lists": {
+      "pods": {
+       "items": 90012,
+       "bytes": 319009117,
+       "seconds": 5.328036030987278
+      },
+      "namespaces": {
+       "items": 306,
+       "bytes": 146341,
+       "seconds": 0.007324177073314786
+      },
+      "networkpolicies": {
+       "items": 300,
+       "bytes": 160145,
+       "seconds": 0.0045211659744381905
+      },
+      "nodes": {
+       "items": 3002,
+       "bytes": 12856974,
+       "seconds": 0.1559648101683706
+      },
+      "services": {
+       "items": 9002,
+       "bytes": 7669831,
+       "seconds": 0.15407742303796113
+      },
+      "endpointslices": {
+       "items": 9002,
+       "bytes": 31722628,
+       "seconds": 0.3939723239745945
+      }
+     },
+     "rest": {
+      "seconds": 60.51271390914917,
+      "agent_cores": 0.4541194440767791,
+      "agent_rss_mib": 531.31640625,
+      "agent_hwm_mib": 531.31640625,
+      "agent_ws_mib": 521.28125,
+      "fd_ws_mib": 398.453125,
+      "agent_container_cores": 0.4528218324687807,
+      "fd_container_cores": 0.003495083699559918,
+      "passes_per_s": 0.29745815114199503,
+      "failed_per_s": 0.0,
+      "sync_ms": {
+       "median": null,
+       "min": null,
+       "max": null,
+       "n": 0
+      },
+      "sync_lines": 0,
+      "last_sync_ms": {
+       "median": 1415.907128015533,
+       "min": 1338.3968269918114,
+       "max": 1584.9936429876834,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 1,
+        "bytes": 141,
+        "seconds": 60.51271390914917
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 130,
+        "seconds": 60.51271390914917
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 156,
+        "seconds": 60.51271390914917
+       },
+       "nodes": {
+        "events": 1002,
+        "bytes": 4348616,
+        "seconds": 60.51271390914917
+       },
+       "services": {
+        "events": 1,
+        "bytes": 145,
+        "seconds": 60.51271390914917
+       },
+       "endpointslices": {
+        "events": 1,
+        "bytes": 176,
+        "seconds": 60.51271390914917
+       }
+      },
+      "side": null
+     },
+     "control_plane_mib": {
+      "kube-apiserver": 5328.3046875,
+      "etcd": 786.04296875,
+      "kube-controller-manager": 1546.78125
+     },
+     "broken": false,
+     "churn": {
+      "seconds": 60.505993127822876,
+      "agent_cores": 0.882061383361684,
+      "agent_rss_mib": 532.890625,
+      "agent_hwm_mib": 536.4453125,
+      "agent_ws_mib": 522.9296875,
+      "fd_ws_mib": 399.17578125,
+      "agent_container_cores": 0.9228503675997618,
+      "fd_container_cores": 0.07159221386299498,
+      "passes_per_s": 0.49581865281713555,
+      "failed_per_s": 0.0,
+      "sync_ms": {
+       "median": 1863,
+       "min": 1574,
+       "max": 2255,
+       "n": 25
+      },
+      "sync_lines": 25,
+      "last_sync_ms": {
+       "median": 1856.6878819838166,
+       "min": 1707.5563129037619,
+       "max": 2124.0127838682383,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 4784,
+        "bytes": 15874057,
+        "seconds": 60.505993127822876
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 130,
+        "seconds": 60.505993127822876
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 156,
+        "seconds": 60.505993127822876
+       },
+       "nodes": {
+        "events": 1,
+        "bytes": 371,
+        "seconds": 60.505993127822876
+       },
+       "services": {
+        "events": 10,
+        "bytes": 9007,
+        "seconds": 60.505993127822876
+       },
+       "endpointslices": {
+        "events": 3610,
+        "bytes": 12326741,
+        "seconds": 60.505993127822876
+       }
+      },
+      "side": {
+       "probe": {
+        "reps": [
+         {
+          "ip": "10.96.52.45",
+          "create_to_connect_s": 3.814973578089848,
+          "backend_change_s": 2.0231947258580476
+         },
+         {
+          "ip": "10.96.10.220",
+          "create_to_connect_s": 3.006698973942548,
+          "backend_change_s": 2.219969468889758
+         },
+         {
+          "ip": "10.96.247.126",
+          "create_to_connect_s": 3.5355134799610823,
+          "backend_change_s": 3.2334960671141744
+         }
+        ],
+        "timeout_s": 120.0
+       },
+       "churn": {
+        "replaced": 1200,
+        "errors": 0,
+        "rate": 19.999613860782006
+       }
+      }
+     },
+     "probes": {
+      "service_create": {
+       "median": 2.731946528889239,
+       "min": 2.465875821886584,
+       "max": 3.301758377114311,
+       "n": 5
+      },
+      "service_change": {
+       "median": 1.6736479760147631,
+       "min": 1.5076403841376305,
+       "max": 1.7641802849248052,
+       "n": 5
+      },
+      "service_raw": {
+       "reps": [
+        {
+         "ip": "10.96.159.95",
+         "create_to_connect_s": 3.301758377114311,
+         "backend_change_s": 1.5076403841376305
+        },
+        {
+         "ip": "10.96.109.235",
+         "create_to_connect_s": 2.773576903855428,
+         "backend_change_s": 1.763839584076777
+        },
+        {
+         "ip": "10.96.107.148",
+         "create_to_connect_s": 2.492614007089287,
+         "backend_change_s": 1.6736479760147631
+        },
+        {
+         "ip": "10.96.21.201",
+         "create_to_connect_s": 2.465875821886584,
+         "backend_change_s": 1.7641802849248052
+        },
+        {
+         "ip": "10.96.158.187",
+         "create_to_connect_s": 2.731946528889239,
+         "backend_change_s": 1.56582369399257
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "policy_apply": {
+       "median": 1.8025035511236638,
+       "min": 1.7348216709215194,
+       "max": 2.6903479169122875,
+       "n": 5
+      },
+      "policy_remove": {
+       "median": 1.634181966073811,
+       "min": 1.369092863984406,
+       "max": 1.6458581830374897,
+       "n": 5
+      },
+      "policy_raw": {
+       "reps": [
+        {
+         "apply_s": 2.6903479169122875,
+         "remove_s": 1.634181966073811
+        },
+        {
+         "apply_s": 1.7348216709215194,
+         "remove_s": 1.369092863984406
+        },
+        {
+         "apply_s": 1.7861882369033992,
+         "remove_s": 1.637041494017467
+        },
+        {
+         "apply_s": 1.8126003150828183,
+         "remove_s": 1.3697714689187706
+        },
+        {
+         "apply_s": 1.8025035511236638,
+         "remove_s": 1.6458581830374897
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "join": {
+       "median": 1.8416132926940918,
+       "min": 1.761258602142334,
+       "max": 2.0480360984802246,
+       "n": 5
+      },
+      "leave": {
+       "median": 3.07915997505188,
+       "min": 2.9787116050720215,
+       "max": 3.215208053588867,
+       "n": 5
+      },
+      "join_raw": {
+       "join": [
+        1.9216017723083496,
+        1.761258602142334,
+        1.8416132926940918,
+        1.8124797344207764,
+        2.0480360984802246
+       ],
+       "leave": [
+        3.215208053588867,
+        3.0496602058410645,
+        2.9787116050720215,
+        3.07915997505188,
+        3.1619255542755127
+       ]
+      },
+      "churn_service_create": {
+       "median": 3.5355134799610823,
+       "min": 3.006698973942548,
+       "max": 3.814973578089848,
+       "n": 3
+      }
+     },
+     "tables": {
+      "cluster": [
+       6004,
+       65536
+      ],
+      "ipcache": [
+       92853,
+       524288
+      ],
+      "iso_eg": [
+       1,
+       32768
+      ],
+      "iso_in": [
+       9001,
+       32768
+      ],
+      "podnets": [
+       3002,
+       65536
+      ],
+      "pol_eg": [
+       0,
+       1048576
+      ],
+      "pol_in": [
+       270000,
+       1048576
+      ],
+      "services": [
+       9004,
+       16384
+      ],
+      "svc_backends": [
+       89877,
+       131072
+      ]
+     },
+     "metrics": {
+      "f_agent_syncs_total{result=ok}": 1367.0,
+      "f_agent_syncs_total{result=failed}": 0.0,
+      "f_agent_compiles_total{result=ok}": 4.0,
+      "f_agent_compiles_total{result=compile_failed}": 0.0,
+      "f_agent_compiles_total{result=load_failed}": 0.0,
+      "f_agent_table_entries_written_total": 480520.0,
+      "f_agent_table_batches_total{result=ok}": 1217.0,
+      "f_agent_table_batches_total{result=failed}": 0.0,
+      "f_agent_identities": 9005.0,
+      "f_agent_pods{scope=cluster}": 89851.0,
+      "f_agent_pods{scope=node}": 6.0,
+      "f_agent_network_policies": 300.0,
+      "f_agent_selectors": 300.0,
+      "f_agent_policy_stale": 0.0,
+      "f_agent_policy_stale_policies": 0.0,
+      "f_agent_services": 9002.0,
+      "f_agent_service_frontends{family=ipv4}": 9004.0,
+      "f_agent_service_backends{family=ipv4}": 89877.0,
+      "f_agent_services_unprogrammed": 0.0,
+      "f_agent_last_sync_seconds": 1.6276832548901439,
+      "f_agent_wireguard_peers": 3001.0
+     },
+     "f_pod": "f-ccmb2",
+     "agent_restarts": 0,
+     "identity_cm_bytes": 900275,
+     "api": {
+      "identity_rest_mibps": 257.74245738983154,
+      "identity_churn_mibps": 257.74245738983154,
+      "agents": 3002,
+      "list_mib_per_agent": 354.3520317077637,
+      "relist_all_gib": 1038.832811705768,
+      "watch_rest_mibps": 205.77371543242265,
+      "watch_churn_mibps": 1334.8196137458601,
+      "events_rest_per_s": 49956.67529535373,
+      "events_churn_per_s": 417112.6312509815
+     }
+    },
+    {
+     "nodes": 5000,
+     "counts": {
+      "fake_nodes": 5000,
+      "pods": 150000,
+      "identities": 15000,
+      "services": 15000,
+      "namespaces": 500,
+      "policies": 500,
+      "pol_in_entries": 450000
+     },
+     "errors": [],
+     "create_s": 183.55785938794725,
+     "settle_s": 20.74060881906189,
+     "lists": {
+      "pods": {
+       "items": 150012,
+       "bytes": 531740277,
+       "seconds": 10.658207384869456
+      },
+      "namespaces": {
+       "items": 506,
+       "bytes": 241947,
+       "seconds": 0.011048982152715325
+      },
+      "networkpolicies": {
+       "items": 500,
+       "bytes": 266945,
+       "seconds": 0.004325928865000606
+      },
+      "nodes": {
+       "items": 5002,
+       "bytes": 21424435,
+       "seconds": 0.2956871429923922
+      },
+      "services": {
+       "items": 15002,
+       "bytes": 12796228,
+       "seconds": 0.2642774300184101
+      },
+      "endpointslices": {
+       "items": 15002,
+       "bytes": 52915276,
+       "seconds": 0.7847250560298562
+      }
+     },
+     "rest": {
+      "seconds": 61.07831120491028,
+      "agent_cores": 0.6719242754161262,
+      "agent_rss_mib": 826.46484375,
+      "agent_hwm_mib": 849.46875,
+      "agent_ws_mib": 825.41015625,
+      "fd_ws_mib": 684.58203125,
+      "agent_container_cores": 0.4752356512055373,
+      "fd_container_cores": 0.003478223215558078,
+      "passes_per_s": 0.24558635797373032,
+      "failed_per_s": 0.0,
+      "sync_ms": {
+       "median": null,
+       "min": null,
+       "max": null,
+       "n": 0
+      },
+      "sync_lines": 0,
+      "last_sync_ms": {
+       "median": 2515.642958926037,
+       "min": 2047.1914389636368,
+       "max": 2955.282964045182,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 1,
+        "bytes": 141,
+        "seconds": 61.07831120491028
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 130,
+        "seconds": 61.07831120491028
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 156,
+        "seconds": 61.07831120491028
+       },
+       "nodes": {
+        "events": 401,
+        "bytes": 1737235,
+        "seconds": 61.07831120491028
+       },
+       "services": {
+        "events": 1,
+        "bytes": 145,
+        "seconds": 61.07831120491028
+       },
+       "endpointslices": {
+        "events": 1,
+        "bytes": 176,
+        "seconds": 61.07831120491028
+       }
+      },
+      "side": null
+     },
+     "control_plane_mib": {
+      "kube-apiserver": 7878.06640625,
+      "etcd": 727.9296875,
+      "kube-controller-manager": 2441.4765625
+     },
+     "broken": false,
+     "churn": {
+      "seconds": 60.69126057624817,
+      "agent_cores": 0.793359695330562,
+      "agent_rss_mib": 847.05078125,
+      "agent_hwm_mib": 863.30078125,
+      "agent_ws_mib": 846.953125,
+      "fd_ws_mib": 686.94921875,
+      "agent_container_cores": 0.6378581633077877,
+      "fd_container_cores": 0.13835300042006604,
+      "passes_per_s": 0.23067571619164837,
+      "failed_per_s": 0.0,
+      "sync_ms": {
+       "median": 3823,
+       "min": 3178,
+       "max": 4363,
+       "n": 15
+      },
+      "sync_lines": 15,
+      "last_sync_ms": {
+       "median": 3654.3313420843333,
+       "min": 3178.3206600230187,
+       "max": 4225.269133923575,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 4807,
+        "bytes": 15991045,
+        "seconds": 60.69126057624817
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 130,
+        "seconds": 60.69126057624817
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 156,
+        "seconds": 60.69126057624817
+       },
+       "nodes": {
+        "events": 502,
+        "bytes": 2178180,
+        "seconds": 60.69126057624817
+       },
+       "services": {
+        "events": 10,
+        "bytes": 9007,
+        "seconds": 60.69126057624817
+       },
+       "endpointslices": {
+        "events": 3606,
+        "bytes": 12319521,
+        "seconds": 60.69126057624817
+       }
+      },
+      "side": {
+       "probe": {
+        "reps": [
+         {
+          "ip": "10.96.7.199",
+          "create_to_connect_s": 6.309896050952375,
+          "backend_change_s": 3.9979685449507087
+         },
+         {
+          "ip": "10.96.156.155",
+          "create_to_connect_s": 7.1284127831459045,
+          "backend_change_s": 4.2791775478981435
+         },
+         {
+          "ip": "10.96.74.150",
+          "create_to_connect_s": 7.374816800002009,
+          "backend_change_s": 3.7002510039601475
+         }
+        ],
+        "timeout_s": 120.0
+       },
+       "churn": {
+        "replaced": 1200,
+        "errors": 0,
+        "rate": 19.999383780301596
+       }
+      }
+     },
+     "probes": {
+      "service_create": {
+       "median": 5.732589740073308,
+       "min": 4.100215556100011,
+       "max": 6.268829736858606,
+       "n": 5
+      },
+      "service_change": {
+       "median": 2.8891766499727964,
+       "min": 2.674861567094922,
+       "max": 3.3265326539985836,
+       "n": 5
+      },
+      "service_raw": {
+       "reps": [
+        {
+         "ip": "10.96.139.176",
+         "create_to_connect_s": 4.100215556100011,
+         "backend_change_s": 2.8891766499727964
+        },
+        {
+         "ip": "10.96.151.111",
+         "create_to_connect_s": 5.732589740073308,
+         "backend_change_s": 2.8415038140956312
+        },
+        {
+         "ip": "10.96.223.6",
+         "create_to_connect_s": 5.985804375028238,
+         "backend_change_s": 2.674861567094922
+        },
+        {
+         "ip": "10.96.180.97",
+         "create_to_connect_s": 5.712915299925953,
+         "backend_change_s": 3.0688576090615243
+        },
+        {
+         "ip": "10.96.62.6",
+         "create_to_connect_s": 6.268829736858606,
+         "backend_change_s": 3.3265326539985836
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "policy_apply": {
+       "median": 2.881831384031102,
+       "min": 2.588900221977383,
+       "max": 3.027814983157441,
+       "n": 5
+      },
+      "policy_remove": {
+       "median": 2.994048845022917,
+       "min": 2.9841627120040357,
+       "max": 3.270306706195697,
+       "n": 5
+      },
+      "policy_raw": {
+       "reps": [
+        {
+         "apply_s": 2.881831384031102,
+         "remove_s": 3.270306706195697
+        },
+        {
+         "apply_s": 2.987430482869968,
+         "remove_s": 2.994048845022917
+        },
+        {
+         "apply_s": 3.027814983157441,
+         "remove_s": 3.2554112640209496
+        },
+        {
+         "apply_s": 2.588900221977383,
+         "remove_s": 2.9932483958546072
+        },
+        {
+         "apply_s": 2.7348823179490864,
+         "remove_s": 2.9841627120040357
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "join": {
+       "median": 3.465918779373169,
+       "min": 3.36285400390625,
+       "max": 3.6448819637298584,
+       "n": 5
+      },
+      "leave": {
+       "median": 6.002544164657593,
+       "min": 3.3779828548431396,
+       "max": 6.3452231884002686,
+       "n": 5
+      },
+      "join_raw": {
+       "join": [
+        3.36285400390625,
+        3.4142744541168213,
+        3.465918779373169,
+        3.6448819637298584,
+        3.6185734272003174
+       ],
+       "leave": [
+        6.314965009689331,
+        5.7191126346588135,
+        6.3452231884002686,
+        3.3779828548431396,
+        6.002544164657593
+       ]
+      },
+      "churn_service_create": {
+       "median": 7.1284127831459045,
+       "min": 6.309896050952375,
+       "max": 7.374816800002009,
+       "n": 3
+      },
+      "policy_first_try": {
+       "policy_apply": {
+        "median": 3.2469451362267137,
+        "min": 0.378287754021585,
+        "max": 5.226158443838358,
+        "n": 5
+       },
+       "policy_remove": {
+        "median": 1.922004298074171,
+        "min": 0.17699875496327877,
+        "max": 3.00959472800605,
+        "n": 5
+       },
+       "policy_raw": {
+        "reps": [
+         {
+          "apply_s": 4.889125339919701,
+          "remove_s": 0.17699875496327877
+         },
+         {
+          "apply_s": 0.378287754021585,
+          "remove_s": 1.4099930759985
+         },
+         {
+          "apply_s": 5.226158443838358,
+          "remove_s": 3.00959472800605
+         },
+         {
+          "apply_s": 2.927162060048431,
+          "remove_s": 2.710825911955908
+         },
+         {
+          "apply_s": 3.2469451362267137,
+          "remove_s": 1.922004298074171
+         }
+        ],
+        "timeout_s": 120.0
+       }
+      },
+      "policy_note": "re-measured on the 8,000-node run's cluster shrunk to this step's workload, with svc_probe counting only three timeouts in a row as refused; policy_first_try counted any failed connect"
+     },
+     "tables": {
+      "cluster": [
+       10004,
+       65536
+      ],
+      "ipcache": [
+       154745,
+       524288
+      ],
+      "iso_eg": [
+       1,
+       32768
+      ],
+      "iso_in": [
+       15000,
+       32768
+      ],
+      "podnets": [
+       5002,
+       65536
+      ],
+      "pol_eg": [
+       0,
+       1048576
+      ],
+      "pol_in": [
+       449941,
+       1048576
+      ],
+      "services": [
+       15004,
+       32768
+      ],
+      "svc_backends": [
+       149783,
+       262144
+      ]
+     },
+     "metrics": {
+      "f_agent_syncs_total{result=ok}": 1492.0,
+      "f_agent_syncs_total{result=failed}": 0.0,
+      "f_agent_compiles_total{result=ok}": 6.0,
+      "f_agent_compiles_total{result=compile_failed}": 0.0,
+      "f_agent_compiles_total{result=load_failed}": 0.0,
+      "f_agent_table_entries_written_total": 798940.0,
+      "f_agent_table_batches_total{result=ok}": 1335.0,
+      "f_agent_table_batches_total{result=failed}": 0.0,
+      "f_agent_identities": 15004.0,
+      "f_agent_pods{scope=cluster}": 149745.0,
+      "f_agent_pods{scope=node}": 6.0,
+      "f_agent_network_policies": 500.0,
+      "f_agent_selectors": 500.0,
+      "f_agent_policy_stale": 0.0,
+      "f_agent_policy_stale_policies": 0.0,
+      "f_agent_services": 15002.0,
+      "f_agent_service_frontends{family=ipv4}": 15004.0,
+      "f_agent_service_backends{family=ipv4}": 149786.0,
+      "f_agent_services_unprogrammed": 0.0,
+      "f_agent_last_sync_seconds": 3.1783206600230187,
+      "f_agent_wireguard_peers": 5001.0
+     },
+     "f_pod": "f-ccmb2",
+     "agent_restarts": 0,
+     "identity_cm_bytes": 1505436,
+     "api": {
+      "identity_rest_mibps": 718.1349632263184,
+      "identity_churn_mibps": 718.1349632263184,
+      "agents": 5002,
+      "list_mib_per_agent": 590.6916694641113,
+      "relist_all_gib": 2885.390361972153,
+      "watch_rest_mibps": 135.7382600009708,
+      "watch_churn_mibps": 2397.118654101688,
+      "events_rest_per_s": 33249.314853956486,
+      "events_churn_per_s": 735737.7911750793
+     }
+    }
+   ],
+   "errors": [],
+   "label": "kwok-scale branch (identity refresh, namespace index, table bounds), no kube-proxy"
+  },
+  "fixed-8000": {
+   "date": "2026-12-03",
+   "config": {
+    "pods_per_node": 30,
+    "replicas": 10,
+    "deployments_per_namespace": 30,
+    "encryption": "wireguard",
+    "churn_rate": 20.0,
+    "window_s": 60.0
+   },
+   "steps": [
+    {
+     "nodes": 8000,
+     "counts": {
+      "fake_nodes": 8000,
+      "pods": 240000,
+      "identities": 24000,
+      "services": 24000,
+      "namespaces": 800,
+      "policies": 800,
+      "pol_in_entries": 720000
+     },
+     "errors": [],
+     "create_s": 960.254237000132,
+     "settle_s": 23.225627987878397,
+     "lists": {
+      "pods": {
+       "items": 240012,
+       "bytes": 850858440,
+       "seconds": 22.820949164917693
+      },
+      "namespaces": {
+       "items": 806,
+       "bytes": 383303,
+       "seconds": 0.07334380387328565
+      },
+      "networkpolicies": {
+       "items": 800,
+       "bytes": 428260,
+       "seconds": 0.009475627914071083
+      },
+      "nodes": {
+       "items": 8002,
+       "bytes": 34282206,
+       "seconds": 0.4016166259534657
+      },
+      "services": {
+       "items": 24002,
+       "bytes": 20499711,
+       "seconds": 0.40318295708857477
+      },
+      "endpointslices": {
+       "items": 24002,
+       "bytes": 84719023,
+       "seconds": 1.9034266138914973
+      }
+     },
+     "rest": {
+      "seconds": 60.790372371673584,
+      "agent_cores": 0.9044195298533647,
+      "agent_rss_mib": 1352.9765625,
+      "agent_hwm_mib": 1421.73046875,
+      "agent_ws_mib": 1377.10546875,
+      "fd_ws_mib": 891.5546875,
+      "agent_container_cores": 0.7281109371954558,
+      "fd_container_cores": 0.0031425864416816467,
+      "passes_per_s": 0.19739967912405199,
+      "failed_per_s": 0.0,
+      "sync_ms": {
+       "median": null,
+       "min": null,
+       "max": null,
+       "n": 0
+      },
+      "sync_lines": 0,
+      "last_sync_ms": {
+       "median": 4134.62527981028,
+       "min": 3831.4623278565705,
+       "max": 4997.778062010184,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 1,
+        "bytes": 142,
+        "seconds": 60.790372371673584
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 131,
+        "seconds": 60.790372371673584
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 157,
+        "seconds": 60.790372371673584
+       },
+       "nodes": {
+        "events": 1,
+        "bytes": 372,
+        "seconds": 60.790372371673584
+       },
+       "services": {
+        "events": 1,
+        "bytes": 146,
+        "seconds": 60.790372371673584
+       },
+       "endpointslices": {
+        "events": 1,
+        "bytes": 177,
+        "seconds": 60.790372371673584
+       }
+      },
+      "side": null
+     },
+     "control_plane_mib": {
+      "kube-apiserver": 11377.71484375,
+      "etcd": 1216.05859375,
+      "kube-controller-manager": 3929.09375
+     },
+     "broken": false,
+     "churn": {
+      "seconds": 66.19073677062988,
+      "agent_cores": 0.8826008419039398,
+      "agent_rss_mib": 1331.39453125,
+      "agent_hwm_mib": 1443.10546875,
+      "agent_ws_mib": 1418.73828125,
+      "fd_ws_mib": 891.55859375,
+      "agent_container_cores": 0.946895654254304,
+      "fd_container_cores": 0.08052892685680368,
+      "passes_per_s": 0.15107854192124953,
+      "failed_per_s": 0.0,
+      "sync_ms": {
+       "median": 5898.0,
+       "min": 5325,
+       "max": 7867,
+       "n": 10
+      },
+      "sync_lines": 10,
+      "last_sync_ms": {
+       "median": 5813.8515170430765,
+       "min": 4944.388754898682,
+       "max": 7866.632116958499,
+       "n": 12
+      },
+      "watch": {
+       "pods": {
+        "events": 4805,
+        "bytes": 15979711,
+        "seconds": 66.19073677062988
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 131,
+        "seconds": 66.19073677062988
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 157,
+        "seconds": 66.19073677062988
+       },
+       "nodes": {
+        "events": 33,
+        "bytes": 141416,
+        "seconds": 66.19073677062988
+       },
+       "services": {
+        "events": 10,
+        "bytes": 9005,
+        "seconds": 66.19073677062988
+       },
+       "endpointslices": {
+        "events": 3605,
+        "bytes": 12329056,
+        "seconds": 66.19073677062988
+       }
+      },
+      "side": {
+       "churn": {
+        "replaced": 1200,
+        "errors": 0,
+        "rate": 19.99952160547226
+       },
+       "probe": {
+        "reps": [
+         {
+          "ip": "10.96.213.15",
+          "create_to_connect_s": 7.376448001014069,
+          "backend_change_s": 7.314160038018599
+         },
+         {
+          "ip": "10.96.128.16",
+          "create_to_connect_s": 11.960362168960273,
+          "backend_change_s": 6.476132442941889
+         },
+         {
+          "ip": "10.96.7.27",
+          "create_to_connect_s": 13.319481724873185,
+          "backend_change_s": 5.649916417896748
+         }
+        ],
+        "timeout_s": 120.0
+       }
+      }
+     },
+     "probes": {
+      "service_create": {
+       "median": 10.346882122103125,
+       "min": 7.381280964007601,
+       "max": 10.618688947986811,
+       "n": 5
+      },
+      "service_change": {
+       "median": 4.98493759916164,
+       "min": 4.3766544729005545,
+       "max": 5.4138857431244105,
+       "n": 5
+      },
+      "service_raw": {
+       "reps": [
+        {
+         "ip": "10.96.188.16",
+         "create_to_connect_s": 7.381280964007601,
+         "backend_change_s": 4.3766544729005545
+        },
+        {
+         "ip": "10.96.62.228",
+         "create_to_connect_s": 10.618688947986811,
+         "backend_change_s": 4.503294164082035
+        },
+        {
+         "ip": "10.96.1.128",
+         "create_to_connect_s": 10.346882122103125,
+         "backend_change_s": 4.98493759916164
+        },
+        {
+         "ip": "10.96.83.83",
+         "create_to_connect_s": 10.606312266085297,
+         "backend_change_s": 5.31123557779938
+        },
+        {
+         "ip": "10.96.118.155",
+         "create_to_connect_s": 9.528219050029293,
+         "backend_change_s": 5.4138857431244105
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "policy_apply": {
+       "median": 9.25045288912952,
+       "min": 8.561843524919823,
+       "max": 9.83394374884665,
+       "n": 5
+      },
+      "policy_remove": {
+       "median": 8.662175470031798,
+       "min": 1.0940706520341337,
+       "max": 9.753788037924096,
+       "n": 5
+      },
+      "policy_raw": {
+       "reps": [
+        {
+         "apply_s": 9.83394374884665,
+         "remove_s": 9.753788037924096
+        },
+        {
+         "apply_s": 9.15530415601097,
+         "remove_s": 8.662175470031798
+        },
+        {
+         "apply_s": 9.454830021131784,
+         "remove_s": 4.6081411119084805
+        },
+        {
+         "apply_s": 9.25045288912952,
+         "remove_s": 9.480267353123054
+        },
+        {
+         "apply_s": 8.561843524919823,
+         "remove_s": 1.0940706520341337
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "join": {
+       "median": 10.539144277572632,
+       "min": 8.671461820602417,
+       "max": 11.823890209197998,
+       "n": 5
+      },
+      "leave": {
+       "median": 10.250596046447754,
+       "min": 6.118783950805664,
+       "max": 11.502176761627197,
+       "n": 5
+      },
+      "join_raw": {
+       "join": [
+        8.671461820602417,
+        10.539144277572632,
+        11.823890209197998,
+        11.728353023529053,
+        10.32308292388916
+       ],
+       "leave": [
+        10.250596046447754,
+        11.502176761627197,
+        7.029571771621704,
+        11.482236862182617,
+        6.118783950805664
+       ]
+      },
+      "churn_service_create": {
+       "median": 11.960362168960273,
+       "min": 7.376448001014069,
+       "max": 13.319481724873185,
+       "n": 3
+      },
+      "policy_first_try": {
+       "policy_apply": {
+        "median": 0.3918049151543528,
+        "min": 0.2645334748085588,
+        "max": 10.340305546997115,
+        "n": 5
+       },
+       "policy_remove": {
+        "median": 1.228860944043845,
+        "min": 0.29497009003534913,
+        "max": 1.4799340090248734,
+        "n": 5
+       },
+       "policy_raw": {
+        "reps": [
+         {
+          "apply_s": 10.340305546997115,
+          "remove_s": 1.3724787579849362
+         },
+         {
+          "apply_s": 0.3918049151543528,
+          "remove_s": 1.228860944043845
+         },
+         {
+          "apply_s": 8.027190513908863,
+          "remove_s": 0.29497009003534913
+         },
+         {
+          "apply_s": 0.2645334748085588,
+          "remove_s": 0.42597815999761224
+         },
+         {
+          "apply_s": 0.35103542101569474,
+          "remove_s": 1.4799340090248734
+         }
+        ],
+        "timeout_s": 120.0
+       }
+      },
+      "policy_note": "re-measured with svc_probe counting only three timeouts in a row as refused; policy_first_try counted any failed connect"
+     },
+     "tables": {
+      "cluster": [
+       16004,
+       65536
+      ],
+      "ipcache": [
+       247388,
+       524288
+      ],
+      "iso_eg": [
+       1,
+       32768
+      ],
+      "iso_in": [
+       24000,
+       32768
+      ],
+      "podnets": [
+       8002,
+       65536
+      ],
+      "pol_eg": [
+       0,
+       1048576
+      ],
+      "pol_in": [
+       719941,
+       1048576
+      ],
+      "services": [
+       24005,
+       32768
+      ],
+      "svc_backends": [
+       239541,
+       524288
+      ]
+     },
+     "metrics": {
+      "f_agent_syncs_total{result=ok}": 297.0,
+      "f_agent_syncs_total{result=failed}": 0.0,
+      "f_agent_compiles_total{result=ok}": 7.0,
+      "f_agent_compiles_total{result=compile_failed}": 0.0,
+      "f_agent_compiles_total{result=load_failed}": 0.0,
+      "f_agent_table_entries_written_total": 1273233.0,
+      "f_agent_table_batches_total{result=ok}": 268.0,
+      "f_agent_table_batches_total{result=failed}": 0.0,
+      "f_agent_identities": 24004.0,
+      "f_agent_pods{scope=cluster}": 239386.0,
+      "f_agent_pods{scope=node}": 3.0,
+      "f_agent_network_policies": 800.0,
+      "f_agent_selectors": 800.0,
+      "f_agent_policy_stale": 0.0,
+      "f_agent_policy_stale_policies": 0.0,
+      "f_agent_services": 24003.0,
+      "f_agent_service_frontends{family=ipv4}": 24005.0,
+      "f_agent_service_backends{family=ipv4}": 239541.0,
+      "f_agent_services_unprogrammed": 0.0,
+      "f_agent_last_sync_seconds": 5.324653459945694,
+      "f_agent_wireguard_peers": 8001.0
+     },
+     "f_pod": "f-ggj2h",
+     "agent_restarts": 0,
+     "identity_cm_bytes": 1237999,
+     "api": {
+      "identity_rest_mibps": 944.7544095993043,
+      "identity_churn_mibps": 944.7544095993043,
+      "agents": 8002,
+      "list_mib_per_agent": 945.2542715072632,
+      "relist_all_gib": 7386.645195899531,
+      "watch_rest_mibps": 0.14122655084884142,
+      "watch_churn_mibps": 3281.1668716104705,
+      "events_rest_per_s": 789.796116175332,
+      "events_churn_per_s": 1022150.7313697208
+     }
+    }
+   ],
+   "errors": [],
+   "label": "kwok-scale branch, one step from 0 to 8,000 fake nodes, no kube-proxy"
+  },
+  "master-with-kube-proxy": {
+   "date": "2026-12-03",
+   "config": {
+    "pods_per_node": 30,
+    "replicas": 10,
+    "deployments_per_namespace": 30,
+    "encryption": "wireguard",
+    "churn_rate": 20.0,
+    "window_s": 60.0
+   },
+   "steps": [
+    {
+     "nodes": 100,
+     "counts": {
+      "fake_nodes": 100,
+      "pods": 3000,
+      "identities": 300,
+      "services": 300,
+      "namespaces": 10,
+      "policies": 10,
+      "pol_in_entries": 9000
+     },
+     "errors": [],
+     "create_s": 3.215842930134386,
+     "settle_s": 20.080229063984007,
+     "lists": {
+      "pods": {
+       "items": 3014,
+       "bytes": 10758449,
+       "seconds": 0.16938261408358812
+      },
+      "namespaces": {
+       "items": 16,
+       "bytes": 8288,
+       "seconds": 0.0017088900785893202
+      },
+      "networkpolicies": {
+       "items": 10,
+       "bytes": 5422,
+       "seconds": 0.0016214349307119846
+      },
+      "nodes": {
+       "items": 102,
+       "bytes": 440498,
+       "seconds": 0.012096852995455265
+      },
+      "services": {
+       "items": 302,
+       "bytes": 256598,
+       "seconds": 0.0077602548990398645
+      },
+      "endpointslices": {
+       "items": 302,
+       "bytes": 1052967,
+       "seconds": 0.016576074063777924
+      }
+     },
+     "rest": {
+      "seconds": 60.106958866119385,
+      "agent_cores": 0.017136119002363673,
+      "agent_rss_mib": 46.2109375,
+      "agent_hwm_mib": 46.2109375,
+      "agent_ws_mib": 34.54296875,
+      "fd_ws_mib": 92.05859375,
+      "agent_container_cores": 0.017218255914513838,
+      "fd_container_cores": 0.004574711567298975,
+      "passes_per_s": 0.19964410488190687,
+      "sync_ms": {
+       "median": null,
+       "min": null,
+       "max": null,
+       "n": 0
+      },
+      "sync_lines": 0,
+      "last_sync_ms": {
+       "median": 74.67488292604685,
+       "min": 56.71750707551837,
+       "max": 95.39844817481935,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 1,
+        "bytes": 140,
+        "seconds": 60.106958866119385
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 129,
+        "seconds": 60.106958866119385
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 155,
+        "seconds": 60.106958866119385
+       },
+       "nodes": {
+        "events": 5,
+        "bytes": 26870,
+        "seconds": 60.106958866119385
+       },
+       "services": {
+        "events": 1,
+        "bytes": 144,
+        "seconds": 60.106958866119385
+       },
+       "endpointslices": {
+        "events": 1,
+        "bytes": 175,
+        "seconds": 60.106958866119385
+       }
+      },
+      "side": null
+     },
+     "control_plane_mib": {
+      "kube-apiserver": 590.33984375,
+      "etcd": 117.4375,
+      "kube-controller-manager": 172.1953125
+     },
+     "churn": {
+      "seconds": 60.05366778373718,
+      "agent_cores": 0.5470107191170751,
+      "agent_rss_mib": 45.6328125,
+      "agent_hwm_mib": 45.6328125,
+      "agent_ws_mib": 34.8125,
+      "fd_ws_mib": 92.109375,
+      "agent_container_cores": 0.44019704333793985,
+      "fd_container_cores": 0.03597410582447456,
+      "passes_per_s": 6.194459284978749,
+      "sync_ms": {
+       "median": 100,
+       "min": 64,
+       "max": 188,
+       "n": 265
+      },
+      "sync_lines": 265,
+      "last_sync_ms": {
+       "median": 82.40378997288644,
+       "min": 62.50814790837467,
+       "max": 143.1194650940597,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 4453,
+        "bytes": 14745553,
+        "seconds": 60.05366778373718
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 129,
+        "seconds": 60.05366778373718
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 155,
+        "seconds": 60.05366778373718
+       },
+       "nodes": {
+        "events": 1,
+        "bytes": 370,
+        "seconds": 60.05366778373718
+       },
+       "services": {
+        "events": 10,
+        "bytes": 8982,
+        "seconds": 60.05366778373718
+       },
+       "endpointslices": {
+        "events": 3341,
+        "bytes": 11359866,
+        "seconds": 60.05366778373718
+       }
+      },
+      "side": {
+       "probe": {
+        "reps": [
+         {
+          "ip": "10.96.36.16",
+          "create_to_connect_s": 0.28910813806578517,
+          "backend_change_s": 0.19107085512951016
+         },
+         {
+          "ip": "10.96.137.59",
+          "create_to_connect_s": 0.29541658889502287,
+          "backend_change_s": 0.20970477699302137
+         },
+         {
+          "ip": "10.96.150.11",
+          "create_to_connect_s": 0.2885872048791498,
+          "backend_change_s": 0.15316143492236733
+         }
+        ],
+        "timeout_s": 120.0
+       },
+       "churn": {
+        "replaced": 1200,
+        "errors": 0,
+        "rate": 19.999753087004457
+       }
+      }
+     },
+     "probes": {
+      "service_create": {
+       "median": 0.2868909591343254,
+       "min": 0.2836784371174872,
+       "max": 0.29582911799661815,
+       "n": 5
+      },
+      "service_change": {
+       "median": 0.18061269097961485,
+       "min": 0.138376303948462,
+       "max": 0.20073573314584792,
+       "n": 5
+      },
+      "service_raw": {
+       "reps": [
+        {
+         "ip": "10.96.90.125",
+         "create_to_connect_s": 0.2836784371174872,
+         "backend_change_s": 0.18400176614522934
+        },
+        {
+         "ip": "10.96.121.40",
+         "create_to_connect_s": 0.28994346293620765,
+         "backend_change_s": 0.18061269097961485
+        },
+        {
+         "ip": "10.96.103.230",
+         "create_to_connect_s": 0.29582911799661815,
+         "backend_change_s": 0.20073573314584792
+        },
+        {
+         "ip": "10.96.182.144",
+         "create_to_connect_s": 0.2868909591343254,
+         "backend_change_s": 0.16914366907440126
+        },
+        {
+         "ip": "10.96.1.185",
+         "create_to_connect_s": 0.2838791268877685,
+         "backend_change_s": 0.138376303948462
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "policy_apply": {
+       "median": 0.39971535513177514,
+       "min": 0.37917273701168597,
+       "max": 0.4180637609679252,
+       "n": 5
+      },
+      "policy_remove": {
+       "median": 0.2879061959683895,
+       "min": 0.2781394689809531,
+       "max": 0.2926862230524421,
+       "n": 5
+      },
+      "policy_raw": {
+       "reps": [
+        {
+         "apply_s": 0.379358486039564,
+         "remove_s": 0.2879061959683895
+        },
+        {
+         "apply_s": 0.37917273701168597,
+         "remove_s": 0.28878499404527247
+        },
+        {
+         "apply_s": 0.4180637609679252,
+         "remove_s": 0.27895954507403076
+        },
+        {
+         "apply_s": 0.39971535513177514,
+         "remove_s": 0.2781394689809531
+        },
+        {
+         "apply_s": 0.41356753511354327,
+         "remove_s": 0.2926862230524421
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "join": {
+       "median": 0.1956486701965332,
+       "min": 0.18334484100341797,
+       "max": 0.20920133590698242,
+       "n": 5
+      },
+      "leave": {
+       "median": 0.20491790771484375,
+       "min": 0.18458342552185059,
+       "max": 0.2187790870666504,
+       "n": 5
+      },
+      "join_raw": {
+       "join": [
+        0.20920133590698242,
+        0.19270586967468262,
+        0.20003056526184082,
+        0.18334484100341797,
+        0.1956486701965332
+       ],
+       "leave": [
+        0.1877303123474121,
+        0.2187790870666504,
+        0.20491790771484375,
+        0.21048188209533691,
+        0.18458342552185059
+       ]
+      },
+      "churn_service_create": {
+       "median": 0.28910813806578517,
+       "min": 0.2885872048791498,
+       "max": 0.29541658889502287,
+       "n": 3
+      }
+     },
+     "tables": {
+      "cluster": [
+       204,
+       4096
+      ],
+      "ipcache": [
+       3120,
+       65536
+      ],
+      "iso_eg": [
+       1,
+       8192
+      ],
+      "iso_in": [
+       301,
+       8192
+      ],
+      "podnets": [
+       102,
+       4096
+      ],
+      "pol_eg": [
+       0,
+       262144
+      ],
+      "pol_in": [
+       9000,
+       262144
+      ],
+      "services": [
+       304,
+       4096
+      ],
+      "svc_backends": [
+       3019,
+       65536
+      ]
+     },
+     "metrics": {
+      "f_agent_syncs_total{result=ok}": 636.0,
+      "f_agent_syncs_total{result=failed}": 0.0,
+      "f_agent_compiles_total{result=ok}": 1.0,
+      "f_agent_compiles_total{result=compile_failed}": 0.0,
+      "f_agent_compiles_total{result=load_failed}": 0.0,
+      "f_agent_table_entries_written_total": 17011.0,
+      "f_agent_table_batches_total{result=ok}": 600.0,
+      "f_agent_table_batches_total{result=failed}": 0.0,
+      "f_agent_identities": 305.0,
+      "f_agent_pods{scope=cluster}": 3018.0,
+      "f_agent_pods{scope=node}": 6.0,
+      "f_agent_network_policies": 10.0,
+      "f_agent_selectors": 10.0,
+      "f_agent_policy_stale": 0.0,
+      "f_agent_policy_stale_policies": 0.0,
+      "f_agent_services": 302.0,
+      "f_agent_service_frontends{family=ipv4}": 304.0,
+      "f_agent_service_backends{family=ipv4}": 3019.0,
+      "f_agent_services_unprogrammed": 0.0,
+      "f_agent_last_sync_seconds": 0.08308171504177153,
+      "f_agent_wireguard_peers": 101.0
+     },
+     "f_pod": "f-r8v9t",
+     "agent_restarts": 0,
+     "api": {
+      "agents": 102,
+      "list_mib_per_agent": 11.942121505737305,
+      "relist_all_gib": 1.1895472593605518,
+      "watch_rest_mibps": 0.04468781249893646,
+      "watch_churn_mibps": 42.301100510661406,
+      "events_rest_per_s": 16.969748914962082,
+      "events_churn_per_s": 13260.039384566044
+     }
+    },
+    {
+     "nodes": 500,
+     "counts": {
+      "fake_nodes": 500,
+      "pods": 15000,
+      "identities": 1500,
+      "services": 1500,
+      "namespaces": 50,
+      "policies": 50,
+      "pol_in_entries": 45000
+     },
+     "errors": [],
+     "create_s": 15.643941620830446,
+     "settle_s": 20.122476927936077,
+     "lists": {
+      "pods": {
+       "items": 15030,
+       "bytes": 53311228,
+       "seconds": 0.7332627980504185
+      },
+      "namespaces": {
+       "items": 56,
+       "bytes": 27248,
+       "seconds": 0.0016614918131381273
+      },
+      "networkpolicies": {
+       "items": 50,
+       "bytes": 26702,
+       "seconds": 0.0015160851180553436
+      },
+      "nodes": {
+       "items": 502,
+       "bytes": 2152374,
+       "seconds": 0.025026930030435324
+      },
+      "services": {
+       "items": 1502,
+       "bytes": 1276135,
+       "seconds": 0.027954538818448782
+      },
+      "endpointslices": {
+       "items": 1502,
+       "bytes": 5274280,
+       "seconds": 0.05035135708749294
+      }
+     },
+     "rest": {
+      "seconds": 60.19866728782654,
+      "agent_cores": 0.061297038061608335,
+      "agent_rss_mib": 109.234375,
+      "agent_hwm_mib": 109.234375,
+      "agent_ws_mib": 95.26953125,
+      "fd_ws_mib": 118.55859375,
+      "agent_container_cores": 0.05964838030103911,
+      "fd_container_cores": 0.004579902054671454,
+      "passes_per_s": 0.19933996117596206,
+      "sync_ms": {
+       "median": null,
+       "min": null,
+       "max": null,
+       "n": 0
+      },
+      "sync_lines": 0,
+      "last_sync_ms": {
+       "median": 294.24612293951213,
+       "min": 271.7375790234655,
+       "max": 320.87568612769246,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 1,
+        "bytes": 140,
+        "seconds": 60.19866728782654
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 129,
+        "seconds": 60.19866728782654
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 155,
+        "seconds": 60.19866728782654
+       },
+       "nodes": {
+        "events": 1,
+        "bytes": 370,
+        "seconds": 60.19866728782654
+       },
+       "services": {
+        "events": 1,
+        "bytes": 144,
+        "seconds": 60.19866728782654
+       },
+       "endpointslices": {
+        "events": 1,
+        "bytes": 175,
+        "seconds": 60.19866728782654
+       }
+      },
+      "side": null
+     },
+     "control_plane_mib": {
+      "kube-apiserver": 1311.7734375,
+      "etcd": 188.39453125,
+      "kube-controller-manager": 368.9453125
+     },
+     "churn": {
+      "seconds": 60.18965148925781,
+      "agent_cores": 0.8210713765109623,
+      "agent_rss_mib": 110.48046875,
+      "agent_hwm_mib": 111.73046875,
+      "agent_ws_mib": 96.1015625,
+      "fd_ws_mib": 118.859375,
+      "agent_container_cores": 0.6041426408074453,
+      "fd_container_cores": 0.04184465165825895,
+      "passes_per_s": 2.060154809537825,
+      "sync_ms": {
+       "median": 410,
+       "min": 340,
+       "max": 561,
+       "n": 95
+      },
+      "sync_lines": 95,
+      "last_sync_ms": {
+       "median": 410.57572001591325,
+       "min": 354.9174990039319,
+       "max": 449.5213630143553,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 4742,
+        "bytes": 15721714,
+        "seconds": 60.18965148925781
+       },
+       "namespaces": {
+        "events": 2,
+        "bytes": 258,
+        "seconds": 60.18965148925781
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 155,
+        "seconds": 60.18965148925781
+       },
+       "nodes": {
+        "events": 4,
+        "bytes": 13500,
+        "seconds": 60.18965148925781
+       },
+       "services": {
+        "events": 11,
+        "bytes": 9132,
+        "seconds": 60.18965148925781
+       },
+       "endpointslices": {
+        "events": 3565,
+        "bytes": 12135525,
+        "seconds": 60.18965148925781
+       }
+      },
+      "side": {
+       "probe": {
+        "reps": [
+         {
+          "ip": "10.96.136.229",
+          "create_to_connect_s": 0.5630456849467009,
+          "backend_change_s": 0.39751911885105073
+         },
+         {
+          "ip": "10.96.203.74",
+          "create_to_connect_s": 0.560098450165242,
+          "backend_change_s": 0.4605880109593272
+         },
+         {
+          "ip": "10.96.86.34",
+          "create_to_connect_s": 0.573318432085216,
+          "backend_change_s": 0.41562039707787335
+         }
+        ],
+        "timeout_s": 120.0
+       },
+       "churn": {
+        "replaced": 1200,
+        "errors": 0,
+        "rate": 19.999634254349875
+       }
+      }
+     },
+     "probes": {
+      "service_create": {
+       "median": 0.5691629720386118,
+       "min": 0.5575402921531349,
+       "max": 0.675923362839967,
+       "n": 5
+      },
+      "service_change": {
+       "median": 0.44002428092062473,
+       "min": 0.40375816100277007,
+       "max": 0.4690431149210781,
+       "n": 5
+      },
+      "service_raw": {
+       "reps": [
+        {
+         "ip": "10.96.238.156",
+         "create_to_connect_s": 0.675923362839967,
+         "backend_change_s": 0.4099299539811909
+        },
+        {
+         "ip": "10.96.43.26",
+         "create_to_connect_s": 0.5691629720386118,
+         "backend_change_s": 0.40375816100277007
+        },
+        {
+         "ip": "10.96.122.150",
+         "create_to_connect_s": 0.5685632668901235,
+         "backend_change_s": 0.4690431149210781
+        },
+        {
+         "ip": "10.96.39.186",
+         "create_to_connect_s": 0.5720134349539876,
+         "backend_change_s": 0.46436730306595564
+        },
+        {
+         "ip": "10.96.160.25",
+         "create_to_connect_s": 0.5575402921531349,
+         "backend_change_s": 0.44002428092062473
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "policy_apply": {
+       "median": 0.6235829300712794,
+       "min": 0.6226612469181418,
+       "max": 0.6597923578228801,
+       "n": 5
+      },
+      "policy_remove": {
+       "median": 0.549883299972862,
+       "min": 0.5480226869694889,
+       "max": 0.5640024079475552,
+       "n": 5
+      },
+      "policy_raw": {
+       "reps": [
+        {
+         "apply_s": 0.6226612469181418,
+         "remove_s": 0.5484672777820379
+        },
+        {
+         "apply_s": 0.6274336690548807,
+         "remove_s": 0.5480226869694889
+        },
+        {
+         "apply_s": 0.6235829300712794,
+         "remove_s": 0.5551270279102027
+        },
+        {
+         "apply_s": 0.6235004279296845,
+         "remove_s": 0.549883299972862
+        },
+        {
+         "apply_s": 0.6597923578228801,
+         "remove_s": 0.5640024079475552
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "join": {
+       "median": 0.450880765914917,
+       "min": 0.4410116672515869,
+       "max": 0.6068089008331299,
+       "n": 5
+      },
+      "leave": {
+       "median": 0.769869327545166,
+       "min": 0.4157838821411133,
+       "max": 0.7786104679107666,
+       "n": 5
+      },
+      "join_raw": {
+       "join": [
+        0.44339871406555176,
+        0.49810194969177246,
+        0.4410116672515869,
+        0.450880765914917,
+        0.6068089008331299
+       ],
+       "leave": [
+        0.7747981548309326,
+        0.769869327545166,
+        0.7786104679107666,
+        0.7499542236328125,
+        0.4157838821411133
+       ]
+      },
+      "churn_service_create": {
+       "median": 0.5630456849467009,
+       "min": 0.560098450165242,
+       "max": 0.573318432085216,
+       "n": 3
+      }
+     },
+     "tables": {
+      "cluster": [
+       1004,
+       4096
+      ],
+      "ipcache": [
+       15490,
+       65536
+      ],
+      "iso_eg": [
+       1,
+       8192
+      ],
+      "iso_in": [
+       1501,
+       8192
+      ],
+      "podnets": [
+       502,
+       4096
+      ],
+      "pol_eg": [
+       0,
+       262144
+      ],
+      "pol_in": [
+       45000,
+       262144
+      ],
+      "services": [
+       1504,
+       4096
+      ],
+      "svc_backends": [
+       14994,
+       65536
+      ]
+     },
+     "metrics": {
+      "f_agent_syncs_total{result=ok}": 847.0,
+      "f_agent_syncs_total{result=failed}": 0.0,
+      "f_agent_compiles_total{result=ok}": 1.0,
+      "f_agent_compiles_total{result=compile_failed}": 0.0,
+      "f_agent_compiles_total{result=load_failed}": 0.0,
+      "f_agent_table_entries_written_total": 81502.0,
+      "f_agent_table_batches_total{result=ok}": 803.0,
+      "f_agent_table_batches_total{result=failed}": 0.0,
+      "f_agent_identities": 1505.0,
+      "f_agent_pods{scope=cluster}": 14988.0,
+      "f_agent_pods{scope=node}": 6.0,
+      "f_agent_network_policies": 50.0,
+      "f_agent_selectors": 50.0,
+      "f_agent_policy_stale": 0.0,
+      "f_agent_policy_stale_policies": 0.0,
+      "f_agent_services": 1502.0,
+      "f_agent_service_frontends{family=ipv4}": 1504.0,
+      "f_agent_service_backends{family=ipv4}": 14994.0,
+      "f_agent_services_unprogrammed": 0.0,
+      "f_agent_last_sync_seconds": 0.3183782829437405,
+      "f_agent_wireguard_peers": 501.0
+     },
+     "f_pod": "f-r8v9t",
+     "agent_restarts": 0,
+     "api": {
+      "agents": 502,
+      "list_mib_per_agent": 59.192625999450684,
+      "relist_all_gib": 29.018260011449456,
+      "watch_rest_mibps": 0.008851402532895453,
+      "watch_churn_mibps": 221.75793485709158,
+      "events_rest_per_s": 50.03433025516648,
+      "events_churn_per_s": 69433.03203451615
+     }
+    },
+    {
+     "nodes": 1000,
+     "counts": {
+      "fake_nodes": 1000,
+      "pods": 30000,
+      "identities": 3000,
+      "services": 3000,
+      "namespaces": 100,
+      "policies": 100,
+      "pol_in_entries": 90000
+     },
+     "errors": [],
+     "create_s": 22.577167643932626,
+     "settle_s": 20.04726470494643,
+     "lists": {
+      "pods": {
+       "items": 30033,
+       "bytes": 106453207,
+       "seconds": 1.6518284857738763
+      },
+      "namespaces": {
+       "items": 106,
+       "bytes": 50949,
+       "seconds": 0.002406685147434473
+      },
+      "networkpolicies": {
+       "items": 100,
+       "bytes": 53353,
+       "seconds": 0.02293903799727559
+      },
+      "nodes": {
+       "items": 1002,
+       "bytes": 4292023,
+       "seconds": 0.052794873947277665
+      },
+      "services": {
+       "items": 3002,
+       "bytes": 2553788,
+       "seconds": 0.05851417500525713
+      },
+      "endpointslices": {
+       "items": 3002,
+       "bytes": 10552210,
+       "seconds": 0.12889045081101358
+      }
+     },
+     "rest": {
+      "seconds": 60.47454571723938,
+      "agent_cores": 0.12914524462105412,
+      "agent_rss_mib": 181.484375,
+      "agent_hwm_mib": 189.30078125,
+      "agent_ws_mib": 180.37890625,
+      "fd_ws_mib": 156.41015625,
+      "agent_container_cores": 0.16663529887628922,
+      "fd_container_cores": 0.002327822364441008,
+      "passes_per_s": 0.18189471073387903,
+      "sync_ms": {
+       "median": null,
+       "min": null,
+       "max": null,
+       "n": 0
+      },
+      "sync_lines": 0,
+      "last_sync_ms": {
+       "median": 663.1026349496096,
+       "min": 619.9199659749866,
+       "max": 714.7600289899856,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 1,
+        "bytes": 141,
+        "seconds": 60.47454571723938
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 130,
+        "seconds": 60.47454571723938
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 156,
+        "seconds": 60.47454571723938
+       },
+       "nodes": {
+        "events": 1,
+        "bytes": 371,
+        "seconds": 60.47454571723938
+       },
+       "services": {
+        "events": 1,
+        "bytes": 145,
+        "seconds": 60.47454571723938
+       },
+       "endpointslices": {
+        "events": 1,
+        "bytes": 176,
+        "seconds": 60.47454571723938
+       }
+      },
+      "side": null
+     },
+     "control_plane_mib": {
+      "kube-apiserver": 2186.4140625,
+      "etcd": 233.7265625,
+      "kube-controller-manager": 591.65625
+     },
+     "churn": {
+      "seconds": 60.35264277458191,
+      "agent_cores": 0.880988761313913,
+      "agent_rss_mib": 193.09375,
+      "agent_hwm_mib": 194.3828125,
+      "agent_ws_mib": 183.59765625,
+      "fd_ws_mib": 157.65234375,
+      "agent_container_cores": 0.8811149529709784,
+      "fd_container_cores": 0.050998959755517055,
+      "passes_per_s": 0.9941569621748125,
+      "sync_ms": {
+       "median": 892.5,
+       "min": 767,
+       "max": 1057,
+       "n": 52
+      },
+      "sync_lines": 52,
+      "last_sync_ms": {
+       "median": 899.0021389909089,
+       "min": 822.9113931301981,
+       "max": 1057.424016064033,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 4779,
+        "bytes": 15851979,
+        "seconds": 60.35264277458191
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 130,
+        "seconds": 60.35264277458191
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 156,
+        "seconds": 60.35264277458191
+       },
+       "nodes": {
+        "events": 41,
+        "bytes": 173475,
+        "seconds": 60.35264277458191
+       },
+       "services": {
+        "events": 10,
+        "bytes": 9019,
+        "seconds": 60.35264277458191
+       },
+       "endpointslices": {
+        "events": 3593,
+        "bytes": 12239064,
+        "seconds": 60.35264277458191
+       }
+      },
+      "side": {
+       "probe": {
+        "reps": [
+         {
+          "ip": "10.96.131.194",
+          "create_to_connect_s": 1.3730785010848194,
+          "backend_change_s": 1.468225103104487
+         },
+         {
+          "ip": "10.96.253.36",
+          "create_to_connect_s": 1.0999728860333562,
+          "backend_change_s": 1.9988926609512419
+         },
+         {
+          "ip": "10.96.240.230",
+          "create_to_connect_s": 0.8304756940342486,
+          "backend_change_s": 1.3439127369783819
+         }
+        ],
+        "timeout_s": 120.0
+       },
+       "churn": {
+        "replaced": 1200,
+        "errors": 0,
+        "rate": 19.999620274554967
+       }
+      }
+     },
+     "probes": {
+      "service_create": {
+       "median": 0.8416673180181533,
+       "min": 0.5888284088578075,
+       "max": 1.2515236700419337,
+       "n": 5
+      },
+      "service_change": {
+       "median": 0.8495109169743955,
+       "min": 0.7980651140678674,
+       "max": 1.4325339009519666,
+       "n": 5
+      },
+      "service_raw": {
+       "reps": [
+        {
+         "ip": "10.96.152.74",
+         "create_to_connect_s": 1.2515236700419337,
+         "backend_change_s": 0.7980651140678674
+        },
+        {
+         "ip": "10.96.227.120",
+         "create_to_connect_s": 1.1361925050150603,
+         "backend_change_s": 0.8195742079988122
+        },
+        {
+         "ip": "10.96.156.246",
+         "create_to_connect_s": 0.5888284088578075,
+         "backend_change_s": 1.4325339009519666
+        },
+        {
+         "ip": "10.96.26.185",
+         "create_to_connect_s": 0.8416673180181533,
+         "backend_change_s": 0.8495109169743955
+        },
+        {
+         "ip": "10.96.148.22",
+         "create_to_connect_s": 0.5961289170663804,
+         "backend_change_s": 1.2129654851742089
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "policy_apply": {
+       "median": 1.108081015991047,
+       "min": 1.0334102779161185,
+       "max": 1.1412527770735323,
+       "n": 5
+      },
+      "policy_remove": {
+       "median": 0.8482490419410169,
+       "min": 0.8213196850847453,
+       "max": 1.0977873101364821,
+       "n": 5
+      },
+      "policy_raw": {
+       "reps": [
+        {
+         "apply_s": 1.0334102779161185,
+         "remove_s": 0.8229046200867742
+        },
+        {
+         "apply_s": 1.108081015991047,
+         "remove_s": 1.0977873101364821
+        },
+        {
+         "apply_s": 1.0800138860940933,
+         "remove_s": 0.8482490419410169
+        },
+        {
+         "apply_s": 1.1234383208211511,
+         "remove_s": 0.8213196850847453
+        },
+        {
+         "apply_s": 1.1412527770735323,
+         "remove_s": 0.855530337896198
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "join": {
+       "median": 0.8495416641235352,
+       "min": 0.8344113826751709,
+       "max": 0.9104101657867432,
+       "n": 5
+      },
+      "leave": {
+       "median": 1.4364333152770996,
+       "min": 1.3804700374603271,
+       "max": 1.4805655479431152,
+       "n": 5
+      },
+      "join_raw": {
+       "join": [
+        0.8381576538085938,
+        0.8529791831970215,
+        0.8344113826751709,
+        0.9104101657867432,
+        0.8495416641235352
+       ],
+       "leave": [
+        1.3804700374603271,
+        1.3889989852905273,
+        1.4805655479431152,
+        1.4364333152770996,
+        1.4736013412475586
+       ]
+      },
+      "churn_service_create": {
+       "median": 1.0999728860333562,
+       "min": 0.8304756940342486,
+       "max": 1.3730785010848194,
+       "n": 3
+      }
+     },
+     "tables": {
+      "cluster": [
+       2004,
+       4096
+      ],
+      "ipcache": [
+       30978,
+       65536
+      ],
+      "iso_eg": [
+       1,
+       8192
+      ],
+      "iso_in": [
+       3001,
+       8192
+      ],
+      "podnets": [
+       1002,
+       4096
+      ],
+      "pol_eg": [
+       0,
+       262144
+      ],
+      "pol_in": [
+       90000,
+       262144
+      ],
+      "services": [
+       3004,
+       4096
+      ],
+      "svc_backends": [
+       29982,
+       65536
+      ]
+     },
+     "metrics": {
+      "f_agent_syncs_total{result=ok}": 983.0,
+      "f_agent_syncs_total{result=failed}": 0.0,
+      "f_agent_compiles_total{result=ok}": 1.0,
+      "f_agent_compiles_total{result=compile_failed}": 0.0,
+      "f_agent_compiles_total{result=load_failed}": 0.0,
+      "f_agent_table_entries_written_total": 161694.0,
+      "f_agent_table_batches_total{result=ok}": 935.0,
+      "f_agent_table_batches_total{result=failed}": 0.0,
+      "f_agent_identities": 3005.0,
+      "f_agent_pods{scope=cluster}": 29975.0,
+      "f_agent_pods{scope=node}": 6.0,
+      "f_agent_network_policies": 100.0,
+      "f_agent_selectors": 100.0,
+      "f_agent_policy_stale": 0.0,
+      "f_agent_policy_stale_policies": 0.0,
+      "f_agent_services": 3002.0,
+      "f_agent_service_frontends{family=ipv4}": 3004.0,
+      "f_agent_service_backends{family=ipv4}": 29981.0,
+      "f_agent_services_unprogrammed": 0.0,
+      "f_agent_last_sync_seconds": 0.8980532910209149,
+      "f_agent_wireguard_peers": 1001.0
+     },
+     "f_pod": "f-r8v9t",
+     "agent_restarts": 0,
+     "api": {
+      "agents": 1002,
+      "list_mib_per_agent": 118.21320533752441,
+      "relist_all_gib": 115.67346850410104,
+      "watch_rest_mibps": 0.01768175139633812,
+      "watch_churn_mibps": 447.6679995650266,
+      "events_rest_per_s": 99.41372735746188,
+      "events_churn_per_s": 139875.39918559068
+     }
+    },
+    {
+     "nodes": 2000,
+     "counts": {
+      "fake_nodes": 2000,
+      "pods": 60000,
+      "identities": 6000,
+      "services": 6000,
+      "namespaces": 200,
+      "policies": 200,
+      "pol_in_entries": 180000
+     },
+     "errors": [],
+     "create_s": 56.700772686861455,
+     "settle_s": 20.35546771902591,
+     "lists": {
+      "pods": {
+       "items": 60034,
+       "bytes": 212770238,
+       "seconds": 3.350915336050093
+      },
+      "namespaces": {
+       "items": 206,
+       "bytes": 98649,
+       "seconds": 0.0036403469275683165
+      },
+      "networkpolicies": {
+       "items": 200,
+       "bytes": 106753,
+       "seconds": 0.002996954834088683
+      },
+      "nodes": {
+       "items": 2002,
+       "bytes": 8573968,
+       "seconds": 0.10696141608059406
+      },
+      "services": {
+       "items": 6002,
+       "bytes": 5112052,
+       "seconds": 0.0695165628567338
+      },
+      "endpointslices": {
+       "items": 6002,
+       "bytes": 21139974,
+       "seconds": 0.22013802989386022
+      }
+     },
+     "rest": {
+      "seconds": 60.06498122215271,
+      "agent_cores": 0.3529510801242235,
+      "agent_rss_mib": 324.34375,
+      "agent_hwm_mib": 347.94921875,
+      "agent_ws_mib": 324.234375,
+      "fd_ws_mib": 263.81640625,
+      "agent_container_cores": 0.3336200660062707,
+      "fd_container_cores": 0.004593908037354592,
+      "passes_per_s": 0.21643226611391062,
+      "sync_ms": {
+       "median": null,
+       "min": null,
+       "max": null,
+       "n": 0
+      },
+      "sync_lines": 0,
+      "last_sync_ms": {
+       "median": 1540.5070721171796,
+       "min": 1489.77244598791,
+       "max": 1713.508830871433,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 1,
+        "bytes": 141,
+        "seconds": 60.06498122215271
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 130,
+        "seconds": 60.06498122215271
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 156,
+        "seconds": 60.06498122215271
+       },
+       "nodes": {
+        "events": 5,
+        "bytes": 26879,
+        "seconds": 60.06498122215271
+       },
+       "services": {
+        "events": 1,
+        "bytes": 145,
+        "seconds": 60.06498122215271
+       },
+       "endpointslices": {
+        "events": 1,
+        "bytes": 176,
+        "seconds": 60.06498122215271
+       }
+      },
+      "side": null
+     },
+     "control_plane_mib": {
+      "kube-apiserver": 3645.17578125,
+      "etcd": 636.05859375,
+      "kube-controller-manager": 1070.13671875
+     },
+     "churn": {
+      "seconds": 60.32452058792114,
+      "agent_cores": 0.9200238884469948,
+      "agent_rss_mib": 333.56640625,
+      "agent_hwm_mib": 354.2578125,
+      "agent_ws_mib": 336.015625,
+      "fd_ws_mib": 263.8203125,
+      "agent_container_cores": 0.9513905363964337,
+      "fd_container_cores": 0.04876738300327337,
+      "passes_per_s": 0.44757918897421367,
+      "sync_ms": {
+       "median": 2010,
+       "min": 1822,
+       "max": 2508,
+       "n": 23
+      },
+      "sync_lines": 23,
+      "last_sync_ms": {
+       "median": 2007.447832962498,
+       "min": 1826.1919759679586,
+       "max": 2508.4521181415766,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 4793,
+        "bytes": 15902430,
+        "seconds": 60.32452058792114
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 130,
+        "seconds": 60.32452058792114
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 156,
+        "seconds": 60.32452058792114
+       },
+       "nodes": {
+        "events": 1,
+        "bytes": 371,
+        "seconds": 60.32452058792114
+       },
+       "services": {
+        "events": 10,
+        "bytes": 9007,
+        "seconds": 60.32452058792114
+       },
+       "endpointslices": {
+        "events": 3603,
+        "bytes": 12295053,
+        "seconds": 60.32452058792114
+       }
+      },
+      "side": {
+       "probe": {
+        "reps": [
+         {
+          "ip": "10.96.91.167",
+          "create_to_connect_s": 1.3775012670084834,
+          "backend_change_s": 1.3710835939273238
+         },
+         {
+          "ip": "10.96.61.214",
+          "create_to_connect_s": 1.9221602359320968,
+          "backend_change_s": 1.259535017888993
+         },
+         {
+          "ip": "10.96.221.71",
+          "create_to_connect_s": 1.9417826659046113,
+          "backend_change_s": 1.4642928699031472
+         }
+        ],
+        "timeout_s": 120.0
+       },
+       "churn": {
+        "replaced": 1200,
+        "errors": 0,
+        "rate": 19.999574755047092
+       }
+      }
+     },
+     "probes": {
+      "service_create": {
+       "median": 1.649452589917928,
+       "min": 0.8285047700628638,
+       "max": 1.7940718678291887,
+       "n": 5
+      },
+      "service_change": {
+       "median": 1.3806623700074852,
+       "min": 1.1797321271151304,
+       "max": 2.7432775269262493,
+       "n": 5
+      },
+      "service_raw": {
+       "reps": [
+        {
+         "ip": "10.96.102.229",
+         "create_to_connect_s": 1.7940718678291887,
+         "backend_change_s": 1.756297460058704
+        },
+        {
+         "ip": "10.96.55.254",
+         "create_to_connect_s": 0.8285047700628638,
+         "backend_change_s": 1.1876009069383144
+        },
+        {
+         "ip": "10.96.49.97",
+         "create_to_connect_s": 1.6520139321219176,
+         "backend_change_s": 1.3806623700074852
+        },
+        {
+         "ip": "10.96.205.228",
+         "create_to_connect_s": 1.649452589917928,
+         "backend_change_s": 2.7432775269262493
+        },
+        {
+         "ip": "10.96.176.28",
+         "create_to_connect_s": 0.8404591709841043,
+         "backend_change_s": 1.1797321271151304
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "policy_apply": {
+       "median": 2.0053754921536893,
+       "min": 1.8180593689903617,
+       "max": 3.0074372640810907,
+       "n": 5
+      },
+      "policy_remove": {
+       "median": 1.9039460860658437,
+       "min": 1.6303605230059475,
+       "max": 1.9152305680327117,
+       "n": 5
+      },
+      "policy_raw": {
+       "reps": [
+        {
+         "apply_s": 3.0074372640810907,
+         "remove_s": 1.9152305680327117
+        },
+        {
+         "apply_s": 2.086588957114145,
+         "remove_s": 1.6303605230059475
+        },
+        {
+         "apply_s": 2.0053754921536893,
+         "remove_s": 1.9039460860658437
+        },
+        {
+         "apply_s": 1.8567093999590725,
+         "remove_s": 1.6444036609027535
+        },
+        {
+         "apply_s": 1.8180593689903617,
+         "remove_s": 1.9130324327852577
+        }
+       ],
+       "timeout_s": 120.0
+      },
+      "join": {
+       "median": 1.8629515171051025,
+       "min": 1.823441982269287,
+       "max": 3.5184366703033447,
+       "n": 5
+      },
+      "leave": {
+       "median": 3.3640668392181396,
+       "min": 3.0905370712280273,
+       "max": 3.602311611175537,
+       "n": 5
+      },
+      "join_raw": {
+       "join": [
+        1.8272497653961182,
+        1.951697587966919,
+        1.823441982269287,
+        1.8629515171051025,
+        3.5184366703033447
+       ],
+       "leave": [
+        3.327206611633301,
+        3.3640668392181396,
+        3.0905370712280273,
+        3.562680959701538,
+        3.602311611175537
+       ]
+      },
+      "churn_service_create": {
+       "median": 1.9221602359320968,
+       "min": 1.3775012670084834,
+       "max": 1.9417826659046113,
+       "n": 3
+      }
+     },
+     "tables": {
+      "cluster": [
+       4004,
+       4096
+      ],
+      "ipcache": [
+       61903,
+       65536
+      ],
+      "iso_eg": [
+       1,
+       8192
+      ],
+      "iso_in": [
+       6001,
+       8192
+      ],
+      "podnets": [
+       2002,
+       4096
+      ],
+      "pol_eg": [
+       0,
+       262144
+      ],
+      "pol_in": [
+       180000,
+       262144
+      ],
+      "services": [
+       6004,
+       8192
+      ],
+      "svc_backends": [
+       59927,
+       131072
+      ]
+     },
+     "metrics": {
+      "f_agent_syncs_total{result=ok}": 1091.0,
+      "f_agent_syncs_total{result=failed}": 0.0,
+      "f_agent_compiles_total{result=ok}": 3.0,
+      "f_agent_compiles_total{result=compile_failed}": 0.0,
+      "f_agent_compiles_total{result=load_failed}": 0.0,
+      "f_agent_table_entries_written_total": 320207.0,
+      "f_agent_table_batches_total{result=ok}": 1024.0,
+      "f_agent_table_batches_total{result=failed}": 0.0,
+      "f_agent_identities": 6005.0,
+      "f_agent_pods{scope=cluster}": 59901.0,
+      "f_agent_pods{scope=node}": 6.0,
+      "f_agent_network_policies": 200.0,
+      "f_agent_selectors": 200.0,
+      "f_agent_policy_stale": 0.0,
+      "f_agent_policy_stale_policies": 0.0,
+      "f_agent_services": 6002.0,
+      "f_agent_service_frontends{family=ipv4}": 6004.0,
+      "f_agent_service_backends{family=ipv4}": 59928.0,
+      "f_agent_services_unprogrammed": 0.0,
+      "f_agent_last_sync_seconds": 2.04240070306696,
+      "f_agent_wireguard_peers": 2001.0
+     },
+     "f_pod": "f-r8v9t",
+     "agent_restarts": 0,
+     "api": {
+      "agents": 2002,
+      "list_mib_per_agent": 236.32205390930176,
+      "relist_all_gib": 462.0280780531466,
+      "watch_rest_mibps": 0.8781658451586413,
+      "watch_churn_mibps": 892.7491442019117,
+      "events_rest_per_s": 333.30568981542234,
+      "events_churn_per_s": 279070.8958136479
+     }
+    },
+    {
+     "nodes": 3000,
+     "counts": {
+      "fake_nodes": 3000,
+      "pods": 90000,
+      "identities": 9000,
+      "services": 9000,
+      "namespaces": 300,
+      "policies": 300,
+      "pol_in_entries": 270000
+     },
+     "errors": [],
+     "broken": true,
+     "rest": {
+      "seconds": 60.381107568740845,
+      "agent_cores": 0.5364260661023089,
+      "agent_rss_mib": 464.96875,
+      "agent_hwm_mib": 471.63671875,
+      "agent_ws_mib": 466.859375,
+      "fd_ws_mib": 266.37109375,
+      "agent_container_cores": 0.5957242662210098,
+      "fd_container_cores": 0.011527777942919825,
+      "passes_per_s": 0.1987376595624485,
+      "sync_ms": {
+       "median": null,
+       "min": null,
+       "max": null,
+       "n": 0
+      },
+      "sync_lines": 0,
+      "last_sync_ms": {
+       "median": 3958.5409900173545,
+       "min": 3958.5409900173545,
+       "max": 3958.5409900173545,
+       "n": 11
+      },
+      "watch": {
+       "pods": {
+        "events": 1,
+        "bytes": 141,
+        "seconds": 60.381107568740845
+       },
+       "namespaces": {
+        "events": 1,
+        "bytes": 130,
+        "seconds": 60.381107568740845
+       },
+       "networkpolicies": {
+        "events": 1,
+        "bytes": 156,
+        "seconds": 60.381107568740845
+       },
+       "nodes": {
+        "events": 1020,
+        "bytes": 4424696,
+        "seconds": 60.381107568740845
+       },
+       "services": {
+        "events": 1,
+        "bytes": 145,
+        "seconds": 60.381107568740845
+       },
+       "endpointslices": {
+        "events": 1,
+        "bytes": 176,
+        "seconds": 60.381107568740845
+       }
+      },
+      "side": null
+     },
+     "probes": {
+      "service_create": {
+       "median": 3.413179434137419,
+       "min": 3.413179434137419,
+       "max": 3.413179434137419,
+       "n": 1
+      },
+      "service_raw": {
+       "reps": [
+        {
+         "ip": "10.96.210.104",
+         "create_to_connect_s": 3.413179434137419,
+         "backend_change_s": 1.5452608289197087
+        }
+       ],
+       "timeout_s": 60.0
+      }
+     },
+     "failures": [
+      "fd refused a table batch: op 1 (add cluster): table 'cluster' holds 4004 of its 4096 entries"
+     ],
+     "tables": {
+      "cluster": [
+       4004,
+       4096
+      ],
+      "ipcache": [
+       61903,
+       65536
+      ],
+      "iso_eg": [
+       1,
+       8192
+      ],
+      "iso_in": [
+       6001,
+       8192
+      ],
+      "podnets": [
+       2002,
+       4096
+      ],
+      "pol_eg": [
+       0,
+       262144
+      ],
+      "pol_in": [
+       180000,
+       262144
+      ],
+      "services": [
+       6004,
+       8192
+      ],
+      "svc_backends": [
+       59928,
+       131072
+      ]
+     },
+     "metrics": {
+      "f_agent_syncs_total{result=ok}": 1093.0,
+      "f_agent_syncs_total{result=failed}": 69.0,
+      "f_agent_compiles_total{result=ok}": 3.0,
+      "f_agent_compiles_total{result=compile_failed}": 0.0,
+      "f_agent_compiles_total{result=load_failed}": 0.0,
+      "f_agent_table_entries_written_total": 320208.0,
+      "f_agent_table_batches_total{result=ok}": 1025.0,
+      "f_agent_table_batches_total{result=failed}": 69.0,
+      "f_agent_identities": 9005.0,
+      "f_agent_pods{scope=cluster}": 89853.0,
+      "f_agent_pods{scope=node}": 6.0,
+      "f_agent_network_policies": 300.0,
+      "f_agent_selectors": 300.0,
+      "f_agent_policy_stale": 1.0,
+      "f_agent_policy_stale_policies": 100.0,
+      "f_agent_services": 9003.0,
+      "f_agent_service_frontends{family=ipv4}": 9005.0,
+      "f_agent_service_backends{family=ipv4}": 89887.0,
+      "f_agent_services_unprogrammed": 0.0,
+      "f_agent_last_sync_seconds": 3.9585409900173545,
+      "f_agent_wireguard_peers": 2001.0
+     },
+     "f_pod": "f-r8v9t",
+     "agent_restarts": 0
+    }
+   ],
+   "errors": [],
+   "label": "master cb5fe8d with kind's kube-proxy running: its Service probes are the quicker of f and kube-proxy, and its 3,000 step was taken by hand (broken: true); kept for the agent's own figures"
+  }
+ }
+}

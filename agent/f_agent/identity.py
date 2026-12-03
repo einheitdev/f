@@ -35,6 +35,7 @@ never travels. The per-node numbering is kept in a file under the
 agent's state directory, so a restart rewrites no table entry.
 """
 
+import functools
 import hashlib
 import json
 import logging
@@ -92,7 +93,7 @@ class Allocator:
   @staticmethod
   def _key(space, key):
     if space == "pod":
-      return "pod:" + json.dumps(key.to_json(), sort_keys=True)
+      return "pod:" + canonical(key)
     return f"{space}:{key}"
 
   def get(self, space, key):
@@ -126,11 +127,23 @@ class Allocator:
 class AllocationError(Exception):
   """The cluster's numbering could not be written."""
 
+# How many label sets' canonical forms and digests are remembered: more
+# than a ConfigMap holds (about 25,000), so a cluster's live label sets
+# are never forgotten between passes.
+KEY_CACHE = 1 << 16
+
+@functools.lru_cache(maxsize=KEY_CACHE)
+def canonical(key):
+  """An IdentityKey's canonical JSON. Remembered, as `digest` is: every
+  pass asks both of every pod in the cluster, and an IdentityKey is
+  immutable."""
+  return json.dumps(key.to_json(), sort_keys=True)
+
+@functools.lru_cache(maxsize=KEY_CACHE)
 def digest(key):
   """The ConfigMap key of an IdentityKey: a digest of its canonical form
   (a ConfigMap key is [-._a-zA-Z0-9], and a label set is not)."""
-  text = json.dumps(key.to_json(), sort_keys=True)
-  return "i" + hashlib.sha256(text.encode()).hexdigest()[:40]
+  return "i" + hashlib.sha256(canonical(key).encode()).hexdigest()[:40]
 
 class ConfigMapStore:
   """`kube-system/f-identities` through the API, compare-and-swap."""
