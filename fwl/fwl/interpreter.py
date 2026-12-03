@@ -84,6 +84,11 @@ class EvalResult:
   tunnel_stats: dict[str, int] = field(default_factory=dict)
   encap: dict[str, int] | None = None
   carried_ident: int | None = None
+  # Handoff: the `fwl_handoff_stats` slots this packet moved, by name,
+  # and the endpoint interface whose ingress a handoff zone's program
+  # handed it to (None: it went on to the stack where it arrived).
+  handoff_stats: dict[str, int] = field(default_factory=dict)
+  handed_to: str | None = None
   # Drop events: the rule a Tier 1 block's policy dropped the packet by
   # (its index, or `drop_abi.RULE_DEFAULT` for the default) and the
   # packet as the rules saw it; None when no rule or default dropped it.
@@ -757,6 +762,10 @@ def _evaluate_full(program, packet, state, geoip_data, conntrack, nat,
   args = (state, geoip_data, conntrack, nat, table_data, flow_data,
           endpoint_ident, endpoint_addrs, carried_ident)
   svc = services if services is not None else ServiceState()
+  hand = _handoff_zone(program)
+  if hand is not None:
+    return evaluate_handoff(program, packet, hand, nat, endpoints,
+                            svc.frags)
   tun = _tunnel_zone(program)
   if tun is not None:
     return _evaluate_tunnel(program, packet, args, tun, table_data or {},
@@ -4438,6 +4447,103 @@ def masquerade6_out(work: dict[str, Any], decl, nat: "NatState",
     return MasqOutcome(packet=work, action=XdpAction.DROP)
   return MasqOutcome(packet={**work, **rewrite}, rewrite=rewrite,
                      stats={"masqueraded": 1})
+
+
+# --- Handoff model ----------------------------------------------------
+#
+# A handoff zone (`endpoints wg { handoff = uplink }`, FWL_V04_SPEC.md
+# § Handoff) has one fixed program, on an L3 device: from the spec,
+# never from the emitted C. A packet is handed to the named zone's
+# endpoint when its destination is an address recorded for that
+# endpoint and the zone's reverse translation holds a mapping that
+# gives it its destination back; it then leaves this device as a frame
+# into that interface's ingress, addressed to the interface's own MAC.
+# Anything else goes on to the stack untouched.
+
+
+def _handoff_zone(program) -> "ast.EndpointsDecl | None":
+  """The endpoints declaration of a tc block whose zone hands off."""
+  hook = program.hook
+  if not hook.is_tc:
+    return None
+  return next((e for e in getattr(program, "endpoints", ())
+               if e.name == hook.interface and e.is_handoff), None)
+
+
+def _handoff_key4(packet: dict[str, Any], view: dict[str, Any],
+                  dst: int) -> tuple | None:
+  """The reply-mapping key an IPv4 packet to `dst` is looked up by:
+  TCP or UDP by its own 5-tuple, an echo reply on ports 0, an ICMP
+  error (not a fragment) by the reversed tuple of the datagram it
+  carries, which must come from `dst`. None for anything else."""
+  proto = view.get("proto")
+  src = _ipv4_to_int(view["src_ip"])
+  if proto in ("tcp", "udp"):
+    if view.get("src_port") is None or view.get("dst_port") is None:
+      return None
+    return (proto, src, dst, int(view["src_port"]), int(view["dst_port"]))
+  if proto != "icmp":
+    return None
+  kind = view.get("icmp_type")
+  if kind == 0:
+    return (proto, src, dst, 0, 0)
+  if kind not in _ICMP_ERROR_TYPES or packet.get("_frag_id") is not None:
+    return None
+  inner = packet.get("_inner_proto")
+  in_src, in_dst = packet.get("_inner_src_ip"), packet.get("_inner_dst_ip")
+  if inner not in ("tcp", "udp", "icmp") or in_src is None or (
+      in_dst is None) or _ipv4_to_int(in_src) != dst:
+    return None
+  if inner == "icmp":
+    if packet.get("_inner_icmp_type", 8) != 8:
+      return None
+    return (inner, _ipv4_to_int(in_dst), dst, 0, 0)
+  return (inner, _ipv4_to_int(in_dst), dst,
+          int(packet.get("_inner_dst_port") or 0),
+          int(packet.get("_inner_src_port") or 0))
+
+
+def evaluate_handoff(program, packet: dict[str, Any], decl, nat,
+                     endpoints, frags: dict) -> EvalResult:
+  """A handoff zone's program on one bare IP packet (§ Handoff).
+
+  `nat` holds the reply mappings (`state.nat.mappings`), `endpoints` the
+  addresses `fd` recorded, `frags` the fragments' first transport bytes
+  the parses remember. Handed: REDIRECT, with the Ethernet header the
+  frame was given and the interface it was handed to; else PASS.
+  """
+  target = next(e for e in program.endpoints if e.name == decl.handoff)
+  mappings = nat._reply if nat is not None else {}
+  passed = EvalResult(action=XdpAction.PASS, decided_by="handoff")
+  if "vlan_id" in packet or packet.get("_ihl", 5) != 5:
+    return passed
+  view, _later = frag_view(packet, frags)
+  owner = None
+  key = None
+  if packet.get("ether_type") == 0x86DD:
+    if not target.translates6 or packet.get("dst_ip6") is None:
+      return passed
+    owner = _local_endpoint6(packet["dst_ip6"], endpoints)
+    flow = _masq6_flow(view)
+    if flow is not None and (
+        flow[0] in ("tcp", "udp")
+        or (flow[0] == "icmp6" and view.get("icmp6_type") == 129)):
+      key = flow
+  elif packet.get("ether_type") in (None, 0x0800):
+    if packet.get("dst_ip") is None or packet.get("src_ip") is None:
+      return passed
+    dst = _ipv4_to_int(packet["dst_ip"])
+    owner = _local_endpoint(dst, endpoints)
+    key = _handoff_key4(packet, view, dst)
+  if owner is None or owner.zone != target.name or key is None:
+    return passed
+  hit = mappings.get(key)
+  if hit is None or hit[0] != "dnat":
+    return passed
+  return EvalResult(
+    action=XdpAction.REDIRECT, decided_by="handoff",
+    output_packet={"eth_dst": owner.host_mac, "eth_src": owner.mac},
+    handoff_stats={"handed": 1}, handed_to=owner.ifname)
 
 
 # --- Encapsulation model ----------------------------------------------

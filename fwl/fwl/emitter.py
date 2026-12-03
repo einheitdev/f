@@ -813,6 +813,18 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     ),
   ),
   _MapKind(
+    r"fwl_handoff_stats", MapScope.SHARED,
+    "Handoff: per-CPU counts of replies a handoff zone's program handed "
+    "to the ingress of the zone that translates them, and of those it "
+    "could not give an Ethernet header. A property of the node's L3 "
+    "device (WireGuard), read as one figure",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "a tally of what the running program did; a reload starts it "
+      "again, as it starts every other counter"
+    ),
+  ),
+  _MapKind(
     r"fwl_frag", MapScope.SHARED,
     "IP fragments: a datagram's first transport bytes (ports, or an "
     "ICMP type), keyed by both addresses, the identification and the "
@@ -6070,6 +6082,250 @@ def _route_through_svc_remote(text: str) -> str:
   return text.replace("return _r;", "return fwl_svc_remote_r(ctx, _r);")
 
 
+# --- Handoff: replies that arrive on an L3 device (§ Handoff) ----------
+#
+# `endpoints wg { handoff = uplink }` puts the zone's one program on an
+# L3 device -- the node's WireGuard device -- whose packets carry no
+# Ethernet header: at its tc ingress the skb's data starts at the IP
+# header. A NodePort flow this node sent on to a backend on another
+# node left with the uplink's address as its source (`snat_remote`),
+# and with encryption the backend's node sends the reply back through
+# WireGuard: it arrives here, addressed to the uplink's own address at
+# a masquerade port, past the uplink's @tc_ingress, which alone holds
+# the translation back. The stack would deliver it locally, to no
+# socket.
+#
+# So this program hands such a reply to the uplink: it gives it an
+# Ethernet header addressed to the uplink's own MAC (from the address
+# map entry `fd` wrote for the uplink's endpoint) and redirects it into
+# the uplink's ingress (`bpf_redirect` with BPF_F_INGRESS), where the
+# uplink's program runs on it as on any frame from the wire, and the
+# translation already verified there applies unchanged.
+#
+# Handed: a bare IPv4 packet (version 4, no options, its total length
+# the skb's) whose destination `fd` recorded for the endpoint of the
+# named zone, and for which `fwl_nat` holds a mapping that gives it its
+# destination back -- TCP or UDP by its 5-tuple (a later fragment's
+# ports from its first fragment, `fwl_frag4`), an echo reply on ports
+# 0, an ICMP error (not a fragment) by the reversed tuple of the
+# datagram it carries, as the uplink's own reverse reads each. With a
+# named zone that translates IPv6, the same for IPv6 off `fwl_nat6`:
+# TCP, UDP and an echo reply (129). Everything else -- the device's
+# ordinary traffic -- goes on to the stack untouched. Only a mapping
+# makes a packet the uplink's: a pod's connection to a port at or above
+# 61440 on this node arrives the same way and stays here, where the
+# uplink's reverse-path filter would otherwise judge a source it
+# routes through the device.
+HANDOFF_STATS_MAP = "fwl_handoff_stats"
+
+_HANDOFF_DECL = """\
+#ifndef TC_ACT_REDIRECT
+#define TC_ACT_REDIRECT 7
+#endif
+
+#define FWL_HANDOFF_STAT_HANDED 0
+#define FWL_HANDOFF_STAT_FAILED 1
+#define FWL_HANDOFF_STAT_SLOTS  2
+
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, FWL_HANDOFF_STAT_SLOTS);
+  __type(key, __u32);
+  __type(value, __u64);
+} fwl_handoff_stats SEC(".maps");
+"""
+
+_HANDOFF_HELPERS_TEMPLATE = """\
+static __always_inline void fwl_handoff_stat(__u32 slot) {{
+  __u64 *c = bpf_map_lookup_elem(&fwl_handoff_stats, &slot);
+  if (c) __sync_fetch_and_add(c, 1);
+}}
+
+// Give the bare IP packet at the head of the skb an Ethernet header from
+// the endpoint's address map entry -- its interface's own MAC as the
+// destination, so the stack there takes the frame as its own -- and
+// redirect it into that interface's ingress. When the header cannot be
+// added the packet is the stack's here, counted.
+static __always_inline int fwl_handoff_to(struct __sk_buff *ctx,
+                                          const struct fwl_ep_addr *ep,
+                                          __be16 proto) {{
+  __u32 ifindex = ep->ifindex;
+  struct ethhdr eth = {{}};
+  __builtin_memcpy(eth.h_dest, ep->host_mac, ETH_ALEN);
+  __builtin_memcpy(eth.h_source, ep->mac, ETH_ALEN);
+  eth.h_proto = proto;
+  if (bpf_skb_change_head(ctx, sizeof(eth), 0) ||
+      bpf_skb_store_bytes(ctx, 0, &eth, sizeof(eth), 0)) {{
+    fwl_handoff_stat(FWL_HANDOFF_STAT_FAILED);
+    return TC_ACT_OK;
+  }}
+  fwl_handoff_stat(FWL_HANDOFF_STAT_HANDED);
+  return bpf_redirect(ifindex, BPF_F_INGRESS);
+}}
+
+// The datagram an ICMP error carries, behind the error's own 8 bytes:
+// its 20-byte header and first 8 transport bytes (RFC 792).
+struct fwl_handoff_inner {{
+  struct iphdr ip;
+  __be16 sport;
+  __be16 dport;
+  __u32 rest;
+}};
+
+static __always_inline int fwl_handoff4(struct __sk_buff *ctx) {{
+  void *data = (void *)(long)ctx->data;
+  void *data_end = (void *)(long)ctx->data_end;
+  struct iphdr *ip = data;
+  if ((void *)(ip + 1) > data_end) return TC_ACT_OK;
+  if (ip->version != 4 || ip->ihl != 5) return TC_ACT_OK;
+  if (bpf_ntohs(ip->tot_len) != ctx->len) return TC_ACT_OK;
+  __be32 daddr = ip->daddr;
+  struct fwl_ep_addr *ep = bpf_map_lookup_elem(&fwl_ep_addr4, &daddr);
+  if (!ep || ep->zone != 0x{zone_id:08X}u) return TC_ACT_OK;
+  __u8 proto = ip->protocol;
+  if (proto != IPPROTO_TCP && proto != IPPROTO_UDP &&
+      proto != IPPROTO_ICMP)
+    return TC_ACT_OK;
+  struct fwl_frag_l4 h = {{}};
+  int off = fwl_frag4(ip, data_end, &h);
+  if (off < 0) return TC_ACT_OK;
+  struct fwl_nat_key k = {{
+    .src_addr = ip->saddr, .dst_addr = daddr, .proto = proto,
+  }};
+  if (proto == IPPROTO_ICMP) {{
+    if (FWL_ICMP_IS_ERROR(h.b[0])) {{
+      // An error names its flow by the datagram it carries, from this
+      // address: that datagram's reversed tuple is the mapping's key.
+      if (ip->frag_off & bpf_htons(0x3FFF)) return TC_ACT_OK;
+      struct fwl_handoff_inner in = {{}};
+      if (bpf_skb_load_bytes(ctx, 28, &in, sizeof(in))) return TC_ACT_OK;
+      if (in.ip.ihl != 5 || (in.ip.frag_off & bpf_htons(0x1FFF)))
+        return TC_ACT_OK;
+      if (in.ip.saddr != daddr) return TC_ACT_OK;
+      k.proto = in.ip.protocol;
+      if (k.proto == IPPROTO_TCP || k.proto == IPPROTO_UDP) {{
+        k.src_port = bpf_ntohs(in.dport);
+        k.dst_port = bpf_ntohs(in.sport);
+      }} else if (k.proto != IPPROTO_ICMP ||
+                 ((__u8 *)&in.sport)[0] != 8) {{
+        return TC_ACT_OK;
+      }}
+      k.src_addr = in.ip.daddr;
+      k.dst_addr = in.ip.saddr;
+    }} else if (h.b[0] != 0) {{
+      // An echo reply is the only other ICMP a mapping is for.
+      return TC_ACT_OK;
+    }}
+  }} else {{
+    __be16 ports[2];
+    __builtin_memcpy(ports, h.b, 4);
+    k.src_port = bpf_ntohs(ports[0]);
+    k.dst_port = bpf_ntohs(ports[1]);
+  }}
+  struct fwl_nat_value *v = bpf_map_lookup_elem(&fwl_nat, &k);
+  if (!v || v->nat_type != FWL_NAT_DNAT) return TC_ACT_OK;
+  return fwl_handoff_to(ctx, ep, bpf_htons(ETH_P_IP));
+}}
+"""
+
+_HANDOFF6_HELPERS_TEMPLATE = """\
+static __always_inline int fwl_handoff6(struct __sk_buff *ctx) {{
+  void *data = (void *)(long)ctx->data;
+  void *data_end = (void *)(long)ctx->data_end;
+  struct ipv6hdr *ip6 = data;
+  if ((void *)(ip6 + 1) > data_end) return TC_ACT_OK;
+  if (ip6->version != 6) return TC_ACT_OK;
+  if (bpf_ntohs(ip6->payload_len) + 40u != ctx->len) return TC_ACT_OK;
+  struct fwl_ep_key6 ek = {{}};
+  __builtin_memcpy(ek.addr, &ip6->daddr, 16);
+  struct fwl_ep_addr *ep = bpf_map_lookup_elem(&fwl_ep_addr6, &ek);
+  if (!ep || ep->zone != 0x{zone_id:08X}u) return TC_ACT_OK;
+  __u8 nh = 0;
+  struct fwl_frag_l4 h = {{}};
+  int off = fwl_frag6(ip6, data_end, &nh, &h);
+  if (off < 0) return TC_ACT_OK;
+  struct fwl_nat6_key k = {{}};
+  __builtin_memcpy(k.src_addr, &ip6->saddr, 16);
+  __builtin_memcpy(k.dst_addr, ek.addr, 16);
+  k.proto = nh;
+  if (nh == IPPROTO_TCP || nh == IPPROTO_UDP) {{
+    __be16 ports[2];
+    __builtin_memcpy(ports, h.b, 4);
+    k.src_port = bpf_ntohs(ports[0]);
+    k.dst_port = bpf_ntohs(ports[1]);
+  }} else if (nh != IPPROTO_ICMPV6 || h.b[0] != 129) {{
+    // An echo reply is the only ICMPv6 a mapping is for; the uplink
+    // translates no error about a flow it sent on.
+    return TC_ACT_OK;
+  }}
+  struct fwl_nat6_value *v = bpf_map_lookup_elem(&fwl_nat6, &k);
+  if (!v || v->nat_type != FWL_NAT_DNAT) return TC_ACT_OK;
+  return fwl_handoff_to(ctx, ep, bpf_htons(ETH_P_IPV6));
+}}
+"""
+
+_HANDOFF_PROG_TEMPLATE = """\
+SEC("tc")
+int {entry}(struct __sk_buff *ctx) {{
+  fwl_tc_linearize(ctx);
+  if (ctx->protocol == bpf_htons(ETH_P_IP)) return fwl_handoff4(ctx);
+{v6}  return TC_ACT_OK;
+}}
+
+char _license[] SEC("license") = "GPL";
+"""
+
+
+def handoff_stat_names(c_source: str) -> dict[int, str]:
+  """`fwl_handoff_stats` slot -> lower-case name, from the source."""
+  return {
+    int(m.group(2)): m.group(1).lower()
+    for m in re.finditer(r"#define FWL_HANDOFF_STAT_([A-Z_]+)\s+(\d+)",
+                         c_source)
+    if m.group(1) != "SLOTS"
+  }
+
+
+def _emit_handoff_source(zp: ast.ZoneProgram, e: ast.EndpointsDecl,
+                         target_zone: ast.EndpointsDecl,
+                         pinned_shared: bool, names: "MapNames") -> str:
+  """The fixed @tc_ingress object of handoff zone `e` (§ Handoff).
+
+  Shares with the bundle, under their bundle-global names and identical
+  declarations: the endpoint address maps, `fwl_nat` (and `fwl_nat6`
+  when `target_zone` translates IPv6) and `fwl_frag`; its own is the
+  `fwl_handoff_stats` tally.
+  """
+  v6 = target_zone.translates6
+  zone_id = log_abi.zone_id(target_zone.name)
+  maps = (
+    _maybe_pin(_EP_ADDR_DECL, pinned_shared) + "\n"
+    + _maybe_pin(_NAT_DECL, pinned_shared) + "\n"
+    + (_maybe_pin(_MASQ6_DECL, pinned_shared) + "\n" if v6 else "")
+    + _maybe_pin(_FRAG_DECL, pinned_shared) + "\n"
+    + _maybe_pin(_HANDOFF_DECL, pinned_shared)
+  )
+  helpers = (_FRAG_HELPERS
+             + _HANDOFF_HELPERS_TEMPLATE.format(zone_id=zone_id)
+             + (_HANDOFF6_HELPERS_TEMPLATE.format(zone_id=zone_id)
+                if v6 else ""))
+  prog = _HANDOFF_PROG_TEMPLATE.format(
+    entry=TC_TARGETS[ast.HOOK_TC_INGRESS].entry,
+    v6=("  if (ctx->protocol == bpf_htons(ETH_P_IPV6)) "
+        "return fwl_handoff6(ctx);\n" if v6 else ""))
+  src = f"""{_HEADER}{_TC_DECL}
+// Handoff zone '{e.name}': its endpoint is an L3 device, and replies the
+// reverse translation of zone '{target_zone.name}' holds a mapping for
+// are handed to the ingress of that zone's endpoint (FWL_V04_SPEC.md
+// § Handoff).
+
+{maps}
+{helpers}
+{prog}"""
+  _check_map_scopes(src, names)
+  return src
+
+
 _RL_FIELD_TO_C = {
   "src_ip": "src_ip",
   "dst_ip": "dst_ip",
@@ -10754,6 +11010,14 @@ def _emit_zone_source(
   # zone and for a tc block the zone and its hook: an endpoints zone has
   # two objects, and each one's counters are its own.
   names = MapNames(zp.unit_name if pinned_shared else None)
+  # § Handoff: a handoff zone's one object is fixed, whatever its block.
+  hand = next((e for e in (endpoints or ())
+               if target.is_tc and e.name == zone_name and e.is_handoff),
+              None)
+  if hand is not None:
+    hand_target = next(t for t in endpoints if t.name == hand.handoff)
+    return _emit_handoff_source(zp, hand, hand_target, pinned_shared,
+                                names)
   if split is False:
     plan = splitter.SplitPlan(
       split=False, stages=(), estimate=splitter.estimate(zp),

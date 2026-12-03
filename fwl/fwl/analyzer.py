@@ -1140,6 +1140,7 @@ def _bind_services(program: ast.Program) -> None:
   _bind_sockets(program)
   _bind_masquerade(program, decls, aliases, have)
   _bind_tunnel(program, decls, aliases, have)
+  _bind_handoff(program)
 
 
 def _bind_sockets(program: ast.Program) -> None:
@@ -1284,6 +1285,100 @@ def tunnel_zone(program, zp: ast.ZoneProgram) -> ast.EndpointsDecl | None:
     if e.name == zp.zone_name and e.is_tunnel:
       return e
   return None
+
+
+def _handoff_error(e: ast.EndpointsDecl, message: str,
+                   span=None) -> FwlException:
+  """A semantic error about endpoints zone `e`'s `handoff`."""
+  return FwlException(FwlError(
+    category="semantic",
+    message=f"endpoints '{e.name}' has handoff = {e.handoff}: {message}",
+    span=span or e.handoff_span or e.span,
+  ))
+
+
+def _bind_handoff(program: ast.Program) -> None:
+  """Check each endpoints zone's `handoff = <endpoints zone>` (§ Handoff).
+
+  A handoff zone's endpoint is an L3 device -- WireGuard -- whose
+  packets have no Ethernet header, which no rule of this language reads
+  at the right offsets. So its program is fixed and the policy writes
+  no block for it: the analyzer gives it its one, an implied
+  @tc_ingress, and the emitter writes what it does. The zone does
+  nothing else either: no Services, no masquerade, no tunnel, no
+  sockets, no drop events. The zone it names must be another endpoints
+  zone that translates addresses (`masquerade`, `masquerade6` or
+  `snat_remote`) and is not itself a handoff zone: the packets handed
+  to it are the replies its reverse translation holds a mapping for.
+  Idempotent, because a program may be analyzed twice.
+  """
+  by_name = {e.name: e for e in program.endpoints}
+  for e in program.endpoints:
+    if not e.is_handoff:
+      continue
+    for what, on in (("services", e.services is not None),
+                     ("services6", e.services6 is not None),
+                     ("masquerade", e.masquerade is not None),
+                     ("masquerade6", e.masquerade6 is not None),
+                     ("snat_remote", e.snat_remote),
+                     ("tunnel", e.tunnel is not None),
+                     ("tunnel6", e.tunnel6 is not None),
+                     ("sockets", e.sockets is not None),
+                     ("drop_events", bool(e.drop_events))):
+      if on:
+        raise _handoff_error(
+          e, f"and {what}; a handoff zone's endpoint is an L3 device and "
+          f"its program is fixed, so it does nothing else", e.span)
+    target = by_name.get(e.handoff)
+    if target is None:
+      raise _handoff_error(e, "which is not a declared endpoints zone")
+    if target.name == e.name:
+      raise _handoff_error(e, "a zone cannot hand packets to itself")
+    if target.is_handoff:
+      raise _handoff_error(
+        e, "which is a handoff zone itself; replies are handed to the "
+        "zone that translates them")
+    if not target.translates_addresses:
+      raise _handoff_error(
+        e, "which translates no addresses (no masquerade, masquerade6 "
+        "or snat_remote); only replies its reverse translation holds a "
+        "mapping for are handed to it, and it holds none")
+    written = [zp for zp in program.programs
+               if zp.zone_name == e.name and not zp.implied]
+    if written:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"@{written[0].hook.kind}({e.name}): endpoints '{e.name}' has "
+          f"handoff = {e.handoff}, whose program is fixed; its endpoint "
+          f"is an L3 device, where no rule reads a packet, so write no "
+          f"block for it"
+        ),
+        span=written[0].hook.span,
+      ))
+    if not any(zp.zone_name == e.name for zp in program.programs):
+      program.programs.append(ast.ZoneProgram(
+        hook=ast.Hook(interface=e.name, span=e.span,
+                      kind=ast.HOOK_TC_INGRESS),
+        implied=True,
+      ))
+
+
+def handoff_zone(program, zp: ast.ZoneProgram) -> ast.EndpointsDecl | None:
+  """The endpoints declaration of a tc block whose zone is a handoff
+  zone, or None. Public so the emitter, the manifest and the oracles
+  ask one question."""
+  if not zp.hook.is_tc:
+    return None
+  for e in getattr(program, "endpoints", ()):
+    if e.name == zp.zone_name and e.is_handoff:
+      return e
+  return None
+
+
+def handoff_target(program, e: ast.EndpointsDecl) -> ast.EndpointsDecl:
+  """The endpoints zone handoff zone `e` hands packets to."""
+  return next(t for t in program.endpoints if t.name == e.handoff)
 
 
 def _imply_both_hooks(program: ast.Program, e: ast.EndpointsDecl,

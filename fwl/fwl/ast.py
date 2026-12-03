@@ -913,6 +913,16 @@ class EndpointsDecl:
   # or both is a tunnel zone; each family crosses only if its map is
   # named.
   tunnel6: "TableRef | None" = None
+  # Handoff (`{ handoff = <endpoints zone> }`): the zone's endpoint is
+  # an L3 device (WireGuard), whose packets carry no Ethernet header.
+  # Its @tc_ingress program is fixed: a packet addressed to the named
+  # zone's own address, for which that zone's reverse translation holds
+  # a reply mapping, is given an Ethernet header addressed to the named
+  # zone's endpoint and redirected into that interface's ingress, where
+  # the translation runs. Everything else goes on to the stack. The
+  # name of the zone, and where it was written.
+  handoff: str | None = None
+  handoff_span: "Span | None" = None
   # Socket-level Services (`{ sockets = host }`): the zone's frontends
   # are also translated for the node's own sockets -- the node's
   # processes and hostNetwork pods -- by cgroup programs at connect and
@@ -941,6 +951,11 @@ class EndpointsDecl:
   def tunnel_maps(self) -> tuple:
     """The node maps the zone names, IPv4's first."""
     return tuple(r for r in (self.tunnel, self.tunnel6) if r is not None)
+
+  @property
+  def is_handoff(self) -> bool:
+    """True when the zone hands replies to another zone (`handoff`)."""
+    return self.handoff is not None
 
   @property
   def translates_addresses(self) -> bool:

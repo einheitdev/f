@@ -283,6 +283,12 @@ class Reconciler:
     # Encapsulation: the node's VXLAN device, once the agent made it,
     # attached to the tunnel zone.
     self.tunnel_dev = None
+    # Encryption with NodePorts: the node's WireGuard device, once the
+    # agent made it, attached to the handoff zone; and whether fd holds
+    # it there, which is what lets the agent tell the other nodes to
+    # send this node's replies through the device (wireguard.py).
+    self.wg_dev = None
+    self.handoff_ready = False
     # table name -> {entry as planned: (key, value)}: each entry's
     # canonical form, kept from the last pass so that a pass parses
     # only the entries that are new (_want).
@@ -659,6 +665,15 @@ class Reconciler:
         attaches.append({"ifname": self.tunnel_dev,
                          "ident": ids.REMOTE_NODE,
                          "zone": translate.TUNNEL_ZONE})
+    if translate.has_handoff(self.config) and self.wg_dev:
+      # The WireGuard device: what arrives through it is other nodes';
+      # it records no address, and its program checks no source.
+      row = rows.get(self.wg_dev)
+      if (row is None or not row.get("present", True)
+          or row.get("zone") != translate.WIREGUARD_ZONE):
+        attaches.append({"ifname": self.wg_dev,
+                         "ident": ids.REMOTE_NODE,
+                         "zone": translate.WIREGUARD_ZONE})
     for host, rec in sorted(records.items()):
       if not link_exists(host):
         stale.append(host)
@@ -706,10 +721,14 @@ class Reconciler:
     self.roles.update(plan.roles)
     listed = self.fd.endpoint_list()
     attaches, stale = self.endpoint_moves(plan, records, listed, link_exists)
+    self.handoff_ready = self._handoff_held(listed)
 
     def relabel():
       for a in attaches:
         r = self.fd.endpoint_attach(**a)
+        if (not r.get("error") and a["ifname"] == self.wg_dev
+            and a.get("zone") == translate.WIREGUARD_ZONE):
+          self.handoff_ready = translate.has_handoff(self.config)
         if r.get("error"):
           self.stats.inc("endpoint_updates", result="failed")
           LOG.warning("endpoint %s: fd refused: %s", a["ifname"],
@@ -730,6 +749,18 @@ class Reconciler:
     self.ready = True
     stats["in_force"] = current
     return stats
+
+  def _handoff_held(self, listed):
+    """Whether fd holds the WireGuard device in the handoff zone of the
+    policy it runs, by its endpoint list."""
+    if not (translate.has_handoff(self.config) and self.wg_dev
+            and self.loaded is not None):
+      return False
+    for row in listed.get("endpoints", []):
+      if (row.get("endpoint") == self.wg_dev and row.get("present", True)
+          and row.get("zone") == translate.WIREGUARD_ZONE):
+        return True
+    return False
 
 def read_records(record_dir):
   """f-cni's records: host interface -> record."""

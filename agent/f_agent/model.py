@@ -21,6 +21,10 @@ import ipaddress
 # endpoint in (wireguard.py names them from here).
 WG_KEY_ANNOTATION = "f.einheit.dev/wireguard-public-key"
 WG_ENDPOINT_ANNOTATION = "f.einheit.dev/wireguard-endpoint"
+# Published by a node whose WireGuard device hands the replies of the
+# NodePort flows it sent on to other nodes to its uplink: the other
+# nodes then send it those replies through their devices.
+WG_HANDOFF_ANNOTATION = "f.einheit.dev/wireguard-handoff"
 
 def labels_key(labels):
   """A hashable, ordered form of a label map."""
@@ -167,6 +171,7 @@ class Node:
   # listens on. Nothing that compares nodes looks at them either.
   wg_key: str = dataclasses.field(default="", compare=False)
   wg_endpoint: str = dataclasses.field(default="", compare=False)
+  wg_handoff: str = dataclasses.field(default="", compare=False)
   # The node's labels: what a FirewallPolicy's nodeSelector reads
   # (firewall.py). The translation reads them every pass.
   labels: dict = dataclasses.field(default_factory=dict, compare=False)
@@ -199,6 +204,7 @@ class Node:
                internal_ips6=addrs6, pod_cidr6=cidr6, taints=taints,
                wg_key=notes.get(WG_KEY_ANNOTATION, "") or "",
                wg_endpoint=notes.get(WG_ENDPOINT_ANNOTATION, "") or "",
+               wg_handoff=notes.get(WG_HANDOFF_ANNOTATION, "") or "",
                labels=dict(meta.get("labels") or {}))
 
 @dataclasses.dataclass

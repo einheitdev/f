@@ -647,9 +647,8 @@ class Agent:
           LOG.warning("wireguard: cannot remove %s: %s", self.wg.name, exc)
           return
       if self.wg_publisher is not None and not self.wg_publisher.update(
-          {wireguard.KEY_ANNOTATION: me.wg_key,
-           wireguard.ENDPOINT_ANNOTATION: me.wg_endpoint}, None) and (
-             me.wg_key or me.wg_endpoint):
+          _published(me), None) and (
+             me.wg_key or me.wg_endpoint or me.wg_handoff):
         return
       self.wg_cleared = True
       return
@@ -700,12 +699,18 @@ class Agent:
         LOG.warning("wireguard: cannot make %s: %s", self.wg.name,
                     node.describe_error(exc))
         return
+    # The device the policy's handoff zone is attached to, now that it
+    # is up (reconcile.py).
+    self.rec.wg_dev = self.wg.name
     if self.wg_publisher is not None:
+      # The handoff's annotation once fd holds the device in the handoff
+      # zone (as the last pass found it): from then on the other nodes
+      # send this node's NodePort replies through their devices.
       self.wg_publisher.update(
-        {wireguard.KEY_ANNOTATION: me.wg_key,
-         wireguard.ENDPOINT_ANNOTATION: me.wg_endpoint},
+        _published(me),
         wireguard.annotations(self.wg.public, wireguard.format_endpoint(
-          endpoint, self.wg.port)))
+          endpoint, self.wg.port),
+          handoff=getattr(self.rec, "handoff_ready", False)))
 
   def check_rp_filter(self, read=wireguard.effective_rp_filter):
     """Say, once, when the device filters sources by route: a NodePort
@@ -751,6 +756,9 @@ class Agent:
       try:
         changes = wireguard.sync_table(cluster.nodes, self.args.node_name,
                                        family, self.wg.name, self.wg.run)
+        changes += wireguard.sync_table(
+          cluster.nodes, self.args.node_name, family, self.wg.name,
+          self.wg.run, table=wireguard.HANDOFF_TABLE)
         changes += wireguard.sync_rules(cidr, family, self.wg.run)
       except Exception as exc:  # noqa: BLE001 - logged, retried next pass
         LOG.warning("wireguard: routes to other nodes (IPv%d): %s", family,
@@ -838,6 +846,13 @@ def cni_state(ready, me, removing, wg_ready, conf_dir):
 def _addresses(me):
   """Node `me`'s InternalIPs, IPv4 first."""
   return tuple(me.internal_ips) + tuple(me.internal_ips6)
+
+def _published(me):
+  """The WireGuard annotations node `me` carries, as the informer saw
+  them."""
+  return {wireguard.KEY_ANNOTATION: me.wg_key,
+          wireguard.ENDPOINT_ANNOTATION: me.wg_endpoint,
+          wireguard.HANDOFF_ANNOTATION: getattr(me, "wg_handoff", "")}
 
 def _wait_for_fd(fd, args, stop=None):
   """Until fd answers: True, or False when stopped first."""

@@ -276,8 +276,8 @@ def test_the_device_and_its_rules_are_removed(tmp_path):
   dev.remove()
   dels = [a for a in run.ran if a[3:5] == ["rule", "del"]
           or a[2:4] == ["rule", "del"]]
-  # Three rules a family, as the canned read shows for both.
-  assert len(dels) == 6
+  # Four rules a family, as the canned read shows for both.
+  assert len(dels) == 8
   assert run.ran[-1] == ["ip", "link", "del", "f_wg"]
 
 # --- Routes -------------------------------------------------------------------
@@ -334,7 +334,10 @@ def test_the_rules_send_pods_to_other_nodes_through_the_table():
            "lookup", "249"],
     2491: ["from", "10.244.1.0/24", "ipproto", "udp", "dport", "1-61439",
            "lookup", "249"],
-    2492: ["from", "10.244.1.0/24", "ipproto", "icmp", "lookup", "249"]}
+    2492: ["from", "10.244.1.0/24", "ipproto", "icmp", "lookup", "249"],
+    # Then everything else, through the table of the nodes that hand
+    # off: the masquerade's ports above all.
+    2493: ["from", "10.244.1.0/24", "lookup", "248"]}
   assert wireguard.rules("fd00:10:244:1::/64", 6)[2492][3] == "ipv6-icmp"
   assert wireguard.rules("", 4) == {}
 
@@ -347,6 +350,7 @@ SHOWN = [
    "dport_start": 1, "dport_end": 61439, "table": "249"},
   {"priority": 2492, "src": "10.244.1.0", "srclen": 24, "ipproto": "icmp",
    "table": "249"},
+  {"priority": 2493, "src": "10.244.1.0", "srclen": 24, "table": "248"},
   {"priority": 32766, "src": "all", "table": "main"},
 ]
 
@@ -360,11 +364,12 @@ def test_missing_or_different_rules_are_replaced():
   changes = wireguard.sync_rules("10.244.1.0/24", 4, run)
   assert changes == [
     "+rule 2491 from 10.244.1.0/24 ipproto udp dport 1-61439 lookup 249",
-    "+rule 2492 from 10.244.1.0/24 ipproto icmp lookup 249"]
+    "+rule 2492 from 10.244.1.0/24 ipproto icmp lookup 249",
+    "+rule 2493 from 10.244.1.0/24 lookup 248"]
   # Another podCIDR (a node recreated under the same name): replaced.
   run = Runner(rules=SHOWN)
   changes = wireguard.sync_rules("10.244.9.0/24", 4, run)
-  assert [c.split()[0] for c in changes] == ["-rule", "+rule"] * 3
+  assert [c.split()[0] for c in changes] == ["-rule", "+rule"] * 4
   assert ["ip", "-4", "rule", "del", "pref", "2490"] in run.ran
 
 def test_the_table_holds_every_other_nodes_addresses():
@@ -378,6 +383,43 @@ def test_the_table_holds_every_other_nodes_addresses():
   assert wireguard.sync_table(_cluster(2, dual=True).nodes, "n1", 6,
                               run=run) == [
     "+fc00:f853:ccd:e793::3/128 table 249"]
+
+def test_the_handoff_table_holds_the_nodes_that_hand_off():
+  c = _cluster(4, dual=True)
+  for name in ("n2", "n4"):
+    c.nodes[name] = dataclasses.replace(c.nodes[name],
+                                        wg_handoff=wireguard.HANDOFF_ON)
+  # Anything else is no: an older agent's node, a value not ours.
+  c.nodes["n3"] = dataclasses.replace(c.nodes["n3"], wg_handoff="yes")
+  run = Runner(table=[{"dst": "172.18.0.4", "dev": "f_wg"}])
+  changes = wireguard.sync_table(c.nodes, "n1", 4, run=run,
+                                 table=wireguard.HANDOFF_TABLE)
+  assert changes == ["+172.18.0.3/32 table 248", "+172.18.0.5/32 table 248",
+                     "-172.18.0.4/32 table 248"]
+  assert ["ip", "-j", "-4", "route", "show", "table", "248", "proto",
+          "249"] in run.ran
+  assert ["ip", "-4", "route", "replace", "172.18.0.3/32", "dev", "f_wg",
+          "table", "248", "proto", "249"] in run.ran
+  assert wireguard.sync_table(c.nodes, "n1", 6, run=Runner(),
+                              table=wireguard.HANDOFF_TABLE) == [
+    "+fc00:f853:ccd:e793::3/128 table 248",
+    "+fc00:f853:ccd:e793::5/128 table 248"]
+  # This node's own word is not read: it is no route of its own.
+  c.nodes["n1"] = dataclasses.replace(c.nodes["n1"],
+                                      wg_handoff=wireguard.HANDOFF_ON)
+  assert "172.18.0.2/32" not in wireguard.node_addresses(
+    c.nodes, "n1", 4, handoff=True)
+
+def test_a_nodes_handoff_is_read_from_its_annotation():
+  n = model.Node.from_api({
+    "metadata": {"name": "n2", "annotations": {
+      wireguard.HANDOFF_ANNOTATION: "on"}},
+    "status": {"addresses": [{"type": "InternalIP",
+                              "address": "172.18.0.3"}]}})
+  assert wireguard.hands_off(n)
+  # Not part of what compares nodes, as the key is not.
+  assert n == dataclasses.replace(n, wg_handoff="")
+  assert not wireguard.hands_off(dataclasses.replace(n, wg_handoff=""))
 
 # --- Publishing ---------------------------------------------------------------
 
@@ -411,6 +453,25 @@ def test_the_key_and_endpoint_are_published_when_they_differ():
   assert not pub.update({wireguard.KEY_ANNOTATION: "",
                          wireguard.ENDPOINT_ANNOTATION: ""}, None)
   assert len(c.sent) == n
+
+def test_the_handoff_annotation_comes_and_goes():
+  c = Client()
+  pub = wireguard.Publisher(c, "n1")
+  base = wireguard.annotations(_key(1), "172.18.0.2:51871")
+  assert wireguard.HANDOFF_ANNOTATION not in base
+  on = wireguard.annotations(_key(1), "172.18.0.2:51871", handoff=True)
+  assert on[wireguard.HANDOFF_ANNOTATION] == "on"
+  assert pub.update(dict(base), on)
+  assert c.sent[-1][2] == {"metadata": {"annotations": {
+    wireguard.HANDOFF_ANNOTATION: "on"}}}
+  # fd no longer holds the device there: taken away, the rest kept.
+  assert pub.update(dict(on), base)
+  assert c.sent[-1][2] == {"metadata": {"annotations": {
+    wireguard.HANDOFF_ANNOTATION: None}}}
+  assert pub.update(dict(on), None)
+  assert c.sent[-1][2]["metadata"]["annotations"] == {
+    wireguard.KEY_ANNOTATION: None, wireguard.ENDPOINT_ANNOTATION: None,
+    wireguard.HANDOFF_ANNOTATION: None}
 
 # --- The policy ---------------------------------------------------------------
 
@@ -481,6 +542,61 @@ def test_the_wireguard_policy_compiles(tmp_path, dual):
   assert "podnets" in m["tables"]
   assert ("podnets6" in m["tables"]) == dual
   assert "overlay" not in m["endpoints"]["zones"]
+  # The device is an endpoints zone of its own, with one program.
+  assert translate.WIREGUARD_ZONE in m["endpoints"]["zones"]
+  progs = [(p["zone"], p["hook"]) for p in m["endpoints"]["programs"]]
+  assert progs.count((translate.WIREGUARD_ZONE, "tc_ingress")) == 1
+  assert (translate.WIREGUARD_ZONE, "tc_egress") not in progs
+  c = (tmp_path / "b" / f"{translate.WIREGUARD_ZONE}.tc_ingress.bpf.c"
+       ).read_text()
+  assert ("fwl_handoff6(ctx)" in c) == dual
+
+def test_with_nodeports_the_device_hands_replies_to_the_uplink():
+  p = translate.translate(_cluster(), ids.Allocator(), _wg(nodeports=True))
+  assert "endpoints wg { handoff = uplink }\n" in p.text
+  assert translate.has_handoff(_wg(nodeports=True))
+  # Without NodePorts nothing is sent on, so nothing comes back; and
+  # without encryption nothing comes back through a device.
+  for config in (_wg(), translate.Config(node_name="n1", nodeports=True)):
+    assert not translate.has_handoff(config)
+    text = translate.translate(_cluster(), ids.Allocator(), config).text
+    assert "handoff" not in text
+
+def _handoff_block(plan):
+  """@tc_ingress(wg) of `plan`, for fwl's interpreter."""
+  program = truth.analyzer.analyze(truth.parser.parse(plan.text))
+  zp = next(z for z in program.programs
+            if z.zone_name == translate.WIREGUARD_ZONE)
+  return dataclasses.replace(program, programs=[zp])
+
+def test_a_nodeport_reply_through_the_device_is_handed_to_the_uplink():
+  """The agent's text, run by fwl's interpreter: the reply of a flow
+  this node sent on to node 2's pod, which came back through the device
+  addressed to this node at a masquerade port, goes to the uplink; a
+  pod's connection to the same port, with no mapping, stays."""
+  plan = translate.translate(_cluster(dual=True), ids.Allocator(),
+                             _wg(nodeports=True))
+  block = _handoff_block(plan)
+  eps = interpreter_endpoints()
+  key = ("tcp", 0x0AF40205, 0xAC120002, 8080, 61703)
+  nat = interpreter.NatState(mappings={key: ("dnat", 0xCB007105, 51000)})
+  reply = pkt.build_packet({"proto": "tcp", "src_ip": "10.244.2.5",
+                            "dst_ip": "172.18.0.2", "src_port": 8080,
+                            "dst_port": 61703, "ack": True}).fields
+  r = interpreter.evaluate_full(block, reply, nat=nat, endpoints=eps)
+  assert r.action == interpreter.XdpAction.REDIRECT
+  assert r.handed_to == "eth0"
+  other = dict(reply, src_port=40000, dst_port=62000)
+  r = interpreter.evaluate_full(block, other, nat=nat, endpoints=eps)
+  assert r.action == interpreter.XdpAction.PASS and r.handed_to is None
+
+def interpreter_endpoints():
+  """The uplink's endpoint as fd records it on node 1."""
+  from fwl import endpoint_addrs
+  return endpoint_addrs.parse([
+    {"ifname": "eth0", "addrs": ["172.18.0.2", "fc00:f853:ccd:e793::2"],
+     "mac": "02:00:00:00:00:01", "host_mac": "02:00:00:00:00:02",
+     "ident": ids.HOST, "zone": translate.UPLINK_ZONE}])
 
 # --- The uplink, run by fwl's interpreter ------------------------------------
 
@@ -625,7 +741,8 @@ def test_the_agent_makes_the_device_and_publishes_its_key(
   assert dev.made == [1440] and a.pod_mtu(me) == 1440
   have, want = pub.calls[-1]
   assert have == {wireguard.KEY_ANNOTATION: "",
-                  wireguard.ENDPOINT_ANNOTATION: ""}
+                  wireguard.ENDPOINT_ANNOTATION: "",
+                  wireguard.HANDOFF_ANNOTATION: ""}
   assert want == {wireguard.KEY_ANNOTATION: dev.public,
                   wireguard.ENDPOINT_ANNOTATION: "172.18.0.2:51871"}
   assert a.tunnel_route(me) == {"dev": "f_wg", "src": "172.18.0.2"}
@@ -664,7 +781,8 @@ def test_without_encryption_a_left_device_is_removed_once(
   a.ensure_wireguard(me)
   assert dev.removed == 1
   assert pub.calls == [({wireguard.KEY_ANNOTATION: _key(1),
-                         wireguard.ENDPOINT_ANNOTATION: "172.18.0.2:51871"},
+                         wireguard.ENDPOINT_ANNOTATION: "172.18.0.2:51871",
+                         wireguard.HANDOFF_ANNOTATION: ""},
                         None)]
   assert a.tunnel_route(me) is None
 
@@ -694,6 +812,61 @@ def test_the_uplink_is_attached_for_encryption_alone(env):  # noqa: F811
   rec2.sync(translate.translate(_cluster(), ids.Allocator(), rec2.config),
             {}, lambda n: True)
   assert "eth0" not in fd2.endpoints
+
+def test_the_device_is_attached_to_the_handoff_zone(env):  # noqa: F811
+  fd, rec, config, _paths, _compiled, _tmp = env
+  rec.config = dataclasses.replace(config, encryption="wireguard",
+                                   nodeports=True)
+  rec.uplink, rec.uplink_addr, rec.uplink_mac = ("eth0", "172.18.0.2",
+                                                 "02:00:00:00:00:01")
+  plan = translate.translate(_cluster(), ids.Allocator(), rec.config)
+  # Not before the agent has made the device.
+  rec.sync(plan, {}, lambda n: True)
+  assert "f_wg" not in fd.endpoints and not rec.handoff_ready
+  rec.wg_dev = "f_wg"
+  rec.sync(plan, {}, lambda n: True)
+  assert fd.endpoints["f_wg"]["ident"] == ids.REMOTE_NODE
+  assert "addrs" not in fd.endpoints["f_wg"]
+  assert ("attach", "f_wg", ids.REMOTE_NODE, False) in fd.calls
+  assert rec.handoff_ready
+  # fd lists it in the zone: held, nothing to attach.
+  fd.endpoints["f_wg"]["zone"] = translate.WIREGUARD_ZONE
+  n = len(fd.calls)
+  rec.sync(plan, {}, lambda n: True)
+  assert not [c for c in fd.calls[n:] if c[:2] == ("attach", "f_wg")]
+  assert rec.handoff_ready
+  # Gone from fd (the device made again): not held until attached.
+  assert not rec._handoff_held({"endpoints": []})
+  # Without NodePorts there is no zone to attach it to.
+  rec.config = dataclasses.replace(rec.config, nodeports=False)
+  plan = translate.translate(_cluster(), ids.Allocator(), rec.config)
+  rec.sync(plan, {}, lambda n: True)
+  assert not rec.handoff_ready
+
+def test_the_handoff_is_said_once_fd_holds_the_device(tmp_path,
+                                                      monkeypatch):
+  a, dev, pub = _agent(tmp_path, monkeypatch)
+  me = _cluster(1, keys=False).nodes["n1"]
+  a.ensure_wireguard(me)
+  assert a.rec.wg_dev == dev.name
+  assert wireguard.HANDOFF_ANNOTATION not in pub.calls[-1][1]
+  a.rec.handoff_ready = True
+  a.ensure_wireguard(me)
+  assert pub.calls[-1][1][wireguard.HANDOFF_ANNOTATION] == "on"
+
+def test_the_agent_syncs_the_handoff_table(tmp_path, monkeypatch):
+  a, dev, _pub = _agent(tmp_path, monkeypatch)
+  c = _cluster(3)
+  c.nodes["n3"] = dataclasses.replace(c.nodes["n3"],
+                                      wg_handoff=wireguard.HANDOFF_ON)
+  a.ensure_wireguard(c.nodes["n1"])
+  a.sync_wireguard(c, c.nodes["n1"])
+  ran = dev.run.ran
+  assert ["ip", "-4", "route", "replace", "172.18.0.4/32", "dev", "f_wg",
+          "table", "248", "proto", "249"] in ran
+  assert not [r for r in ran if "172.18.0.3/32" in r and "248" in r]
+  assert ["ip", "-4", "rule", "add", "pref", "2493", "from",
+          "10.244.1.0/24", "lookup", "248"] in ran
 
 def test_the_flags_and_the_environment(monkeypatch):
   args = agent.build_parser().parse_args(["--node-name", "n1"])

@@ -691,6 +691,7 @@ class _ToAst(Transformer):
     masquerade6 = None
     tunnel = None
     tunnel6 = None
+    handoff = None
     sockets = None
     drop_events = (0, None)
     seen: set[str] = set()
@@ -720,6 +721,11 @@ class _ToAst(Transformer):
       if key == "tunnel6":
         tunnel6 = ast.TableRef(name=value, span=span)
         continue
+      if key == "handoff":
+        # The endpoints zone this one's replies are handed to; checked
+        # against the declared zones by the analyzer.
+        handoff = (value, span)
+        continue
       if key == "sockets":
         # Socket-level Services: which sockets this zone's frontends are
         # translated for at connect / sendmsg time. `host` is the node's
@@ -745,7 +751,7 @@ class _ToAst(Transformer):
             f"endpoints '{name}': unknown attribute '{key}' (the "
             f"attributes are drop_events, services, services6, "
             f"masquerade, masquerade6, snat_remote, sockets, "
-            f"source_check, tunnel and tunnel6)"
+            f"source_check, tunnel, tunnel6 and handoff)"
           ),
           span=span,
         ))
@@ -775,12 +781,27 @@ class _ToAst(Transformer):
         ),
         span=_span(kw_tok),
       ))
+    # A handoff zone's endpoint is an L3 device whose packets come from
+    # other nodes: it records no address, and its program is fixed.
+    if handoff is not None and switches["source_check"]:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"endpoints '{name}' has handoff = {handoff[0]} and "
+          f"source_check = on; a handoff zone's endpoint is a device "
+          f"whose packets come from other nodes, and it records no "
+          f"address to check them against"
+        ),
+        span=_span(kw_tok),
+      ))
     source_check = switches["source_check"]
     if source_check is None:
-      source_check = named_tunnel is None
+      source_check = named_tunnel is None and handoff is None
     return ast.EndpointsDecl(
       name=name, span=_span(kw_tok), source_check=source_check,
       tunnel=tunnel, tunnel6=tunnel6,
+      handoff=handoff[0] if handoff else None,
+      handoff_span=handoff[1] if handoff else None,
       services=services,
       backends=(ast.TableRef(name="", span=services.span)
                 if services is not None else None),

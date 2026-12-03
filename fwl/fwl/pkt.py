@@ -1498,6 +1498,11 @@ _EXPECTED_KEYS = frozenset({
   # every one compared), and the `fwl_drop_stats` slots it moved (the
   # complete set: {} for a packet no rule dropped).
   "drop_events", "drop_stats",
+  # Handoff: the endpoint interface a handoff zone's program handed the
+  # packet to (its name, or `none`: it went on to the stack where it
+  # arrived), and the `fwl_handoff_stats` slots it moved (the complete
+  # set).
+  "handed_to", "handoff_stats",
 })
 DROP_EVENT_KEYS = frozenset({
   "zone", "hook", "rule", "family", "proto", "src", "dst", "src_port",
@@ -2227,7 +2232,7 @@ def load(path: Path) -> PktCase:
     # The netns oracle attaches XDP; a tc program in a topology would
     # be checked by the interpreter alone.
     raise ValueError("a topology case must be an xdp case")
-  for key in ("delivered_to", "endpoint_stats"):
+  for key in ("delivered_to", "endpoint_stats", "handed_to"):
     if key in doc["expected"] and not doc.get("endpoints"):
       raise ValueError(f"expected.{key} requires an endpoints block")
   if net is not None and doc.get("endpoints") is not None:
