@@ -12,6 +12,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cctype>
 #include <bit>
 #include <cerrno>
 #include <chrono>
@@ -224,6 +225,9 @@ auto FileHeader(const TableSpec& s) -> std::string {
             "ClientIP affinity timeout in seconds.\n"
       : s.shape == TableKeyShape::kPolicy
           ? "One rule per line: <local>/<peer>/<proto>[/<ports>].\n"
+      : s.shape == TableKeyShape::kFqdn
+          ? "One name per line: a name, *.<name> or *, a space, its "
+            "class.\n"
       : s.addr_value
           ? "One entry per line: the key, a space, its address.\n"
       : s.valued ? "One entry per line: the key, a space, its identity.\n"
@@ -937,6 +941,97 @@ auto ParsePolicyKey(std::string_view text)
 }
 
 /// A policy key's canonical text, or `?` for one no entry spells.
+// fqdn (docs/FWL_V04_SPEC.md § DNS-observed tables): the key is
+// {__u32 prefixlen; __u8 name[256]}, the name written backwards so a
+// wildcard is a prefix of every name under it. fwl/fwl/table_entries.py
+// (`fqdn_key_bytes`) writes the same bytes for the oracles;
+// tests/test_tables.cc and fwl/tests/unit/test_dns_observe.py pin them.
+constexpr size_t kFqdnNameBytes = 256;
+constexpr size_t kFqdnKeySize = 4 + kFqdnNameBytes;
+// The longest name in text: 255 bytes on the wire less the first
+// length byte and the root (RFC 1035 § 2.3.4).
+constexpr size_t kFqdnTextMax = 253;
+// dns: {__u32 ifindex; __u32 family; __u8 addr[16]}.
+constexpr size_t kDnsKeySize = 24;
+
+auto ParseFqdnKey(std::string_view text)
+    -> std::expected<TableKey, std::string> {
+  std::string t(Trim(text));
+  for (auto& c : t) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  while (!t.empty() && t.back() == '.') t.pop_back();
+  TableKey key(kFqdnKeySize, 0);
+  if (t == "*") return key;
+  const bool wild = t.starts_with("*.");
+  const std::string name = wild ? t.substr(2) : t;
+  bool ok = !name.empty() && name.size() <= kFqdnTextMax;
+  size_t label = 0;
+  for (size_t i = 0; ok && i <= name.size(); ++i) {
+    if (i == name.size() || name[i] == '.') {
+      ok = label >= 1 && label <= 63;
+      label = 0;
+      continue;
+    }
+    const char c = name[i];
+    ok = std::isalnum(static_cast<unsigned char>(c)) || c == '-' ||
+         c == '_';
+    ++label;
+  }
+  if (!ok) {
+    return std::unexpected(std::format(
+        "'{}' is not a DNS name, `*.` and a name, or `*`: labels of "
+        "1..63 letters, digits, '-' or '_', at most {} characters",
+        text, kFqdnTextMax));
+  }
+  std::string data = wild ? "." + name : name;
+  std::reverse(data.begin(), data.end());
+  if (!wild) data.push_back('\0');
+  const auto plen = static_cast<uint32_t>(8 * data.size());
+  std::memcpy(key.data(), &plen, sizeof(plen));
+  std::memcpy(key.data() + 4, data.data(), data.size());
+  return key;
+}
+
+auto CanonicalFqdnKey(const TableKey& key) -> TableKey {
+  if (key.size() < kFqdnKeySize) return key;
+  uint32_t plen = 0;
+  std::memcpy(&plen, key.data(), sizeof(plen));
+  TableKey out(kFqdnKeySize, 0);
+  const size_t n = std::min<size_t>(plen / 8, kFqdnNameBytes);
+  std::memcpy(out.data(), &plen, sizeof(plen));
+  std::memcpy(out.data() + 4, key.data() + 4, n);
+  return out;
+}
+
+auto FormatFqdnKey(const TableKey& key) -> std::string {
+  if (key.size() < kFqdnKeySize) return "?";
+  uint32_t plen = 0;
+  std::memcpy(&plen, key.data(), sizeof(plen));
+  const size_t n = std::min<size_t>(plen / 8, kFqdnNameBytes);
+  if (n == 0) return "*";
+  std::string data(reinterpret_cast<const char*>(key.data() + 4), n);
+  if (data.back() == '\0') {
+    data.pop_back();
+    std::reverse(data.begin(), data.end());
+    return data;
+  }
+  std::reverse(data.begin(), data.end());
+  return "*" + data;
+}
+
+auto FormatDnsKey(const TableKey& key) -> std::string {
+  if (key.size() < kDnsKeySize) return "?";
+  uint32_t ifindex = 0;
+  uint32_t family = 0;
+  std::memcpy(&ifindex, key.data(), 4);
+  std::memcpy(&family, key.data() + 4, 4);
+  char buf[INET6_ADDRSTRLEN] = {};
+  inet_ntop(family == 6 ? AF_INET6 : AF_INET, key.data() + 8, buf,
+            sizeof(buf));
+  return std::format("{}/{}", ifindex, buf);
+}
+
 auto FormatPolicyKey(const TableKey& raw) -> std::string {
   if (raw.size() < kPolicyKeySize) {
     return "?";
@@ -1100,6 +1195,10 @@ auto TableKindName(const TableSpec& spec) -> std::string {
       return "affinity";
     case TableKeyShape::kPolicy:
       return "policy";
+    case TableKeyShape::kFqdn:
+      return "fqdn";
+    case TableKeyShape::kDns:
+      return "dns";
   }
   return "?";
 }
@@ -1125,6 +1224,10 @@ auto TableKeySize(const TableSpec& spec) -> uint32_t {
       return 4;
     case TableKeyShape::kPolicy:
       return kPolicyKeySize;
+    case TableKeyShape::kFqdn:
+      return kFqdnKeySize;
+    case TableKeyShape::kDns:
+      return kDnsKeySize;
   }
   return 0;
 }
@@ -1194,6 +1297,12 @@ auto ParseTableKey(std::string_view text, const TableSpec& spec)
       return ParseOriginKey(item, spec.v6);
     case TableKeyShape::kPolicy:
       return ParsePolicyKey(item);
+    case TableKeyShape::kFqdn:
+      return ParseFqdnKey(item);
+    case TableKeyShape::kDns:
+      return std::unexpected(
+          "is a key of a dns table, which the policy's `observe` learns "
+          "and nothing writes");
     case TableKeyShape::kAffinity: {
       auto n = ParseU32(item);
       if (!n || *n == 0 || *n > kSvcNumberMask) {
@@ -1359,6 +1468,10 @@ auto FormatTableKey(const TableSpec& spec, const TableKey& key)
     }
     case TableKeyShape::kPolicy:
       return FormatPolicyKey(key);
+    case TableKeyShape::kFqdn:
+      return FormatFqdnKey(key);
+    case TableKeyShape::kDns:
+      return FormatDnsKey(key);
   }
   return "?";
 }
@@ -1389,6 +1502,10 @@ auto CanonicalTableKey(const TableSpec& spec, const TableKey& key)
     // Protocol, port and pad bits beyond the prefix are not part of the
     // node, whoever wrote them.
     return CanonicalPolicyKey(key);
+  }
+  if (spec.shape == TableKeyShape::kFqdn) {
+    // Neither are the name's bytes past it.
+    return CanonicalFqdnKey(key);
   }
   if (spec.shape != TableKeyShape::kPrefix) return key;
   GeoipTrieEntry e;

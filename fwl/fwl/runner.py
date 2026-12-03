@@ -183,6 +183,18 @@ _AGED_MAPS = _AFF_MAPS + (emitter.SVC_LIFE_MAP, emitter.SVC6_LIFE_MAP,
                           "fwl_drop_rl")
 
 
+def _dns_learned_maps(program: ast.Program) -> tuple[str, ...]:
+  """The learned maps of the DNS-observed tables a program reads or
+  writes, which a step's `advance` ages too: each entry's value starts
+  with its expiry time."""
+  decls = {d.name: d for d in getattr(program, "tables", ())}
+  names = emitter.MapNames()
+  return tuple(sorted({
+    names.learned_map(decls[ref.resolved])
+    for ref in analyzer.table_refs(program)
+    if ref.kind == ast.TABLE_DNS_KIND and ref.resolved in decls}))
+
+
 def _interp_flows(state: interpreter.ServiceState) -> tuple:
   """The interpreter's Services maps in the form `_check_services`
   compares."""
@@ -1246,7 +1258,9 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
   # The table contents, carried across steps and changed by each step's
   # table_add / table_del before its packet -- what `fd` does to a
   # running box between two packets.
-  tables = _canonical_tables(program, case.table_data or {})
+  # Every block's tables: a step may write one only the zone's other
+  # block reads.
+  tables = _canonical_tables(full, case.table_data or {})
   # The endpoint's identity, carried across steps and changed by a
   # step's `endpoint_ident` the way `fd` changes it on a running box.
   endpoint_ident = case.endpoint_ident
@@ -1261,7 +1275,8 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
     service_lb.age_affinity(svc_state.aff, step.advance)
     service_lb.age_rev(svc_state.rev, step.advance)
     drops.advance(step.advance)
-    _apply_table_ops(program, tables, step)
+    interpreter.advance_dns(tables, step.advance)
+    _apply_table_ops(full, tables, step)
     if step.endpoint_ident == "detach":
       endpoint_ident = None
     elif step.endpoint_ident is not None:
@@ -1376,10 +1391,14 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
     program, case.geoip_data or {}
   ).items():
     map_init[name] = entries
-  for name, entries in _build_table_map_init(
-    program, case.table_data or {}
-  ).items():
-    map_init[name] = entries
+  # Every hook's tables: a table only the zone's other block reads (the
+  # names a @tc_egress observe classes by) is that object's own map, and
+  # is seeded where it is, as `fd` fills every map of the bundle.
+  for h in hooks:
+    for name, entries in _build_table_map_init(
+      _zone_program(full, case.ingress_zone, h), case.table_data or {}
+    ).items():
+      map_init.setdefault(name, {}).update(entries)
   map_init.update(_build_conntrack_map_init(case.conntrack_seed))
   # Seed `fwl_nat` / `fwl_nat_cfg` here too. The single-packet path has
   # always done this; omitting it meant a sequence that declared
@@ -1406,7 +1425,9 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
     log_abi.zone_ids(emitter.emitting_zone_names(program)).items()
   }
   emitted_zone = program.hook.interface
-  step_ops = [_build_table_map_ops(program, step) for step in case.sequence]
+  step_ops = [_merged_table_map_ops(
+    [_zone_program(full, case.ingress_zone, h) for h in hooks], step)
+    for step in case.sequence]
   # A step's endpoint relabel rides with its table writes: both are
   # `fd` changing a map between two packets on the same loaded object.
   for (t_up, t_del), (e_up, e_del), (a_up, a_del) in zip(
@@ -1435,8 +1456,9 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
     prev_lb = lb
   # A step's `advance`: the program's clock cannot be moved, so every
   # affinity entry's timestamp is moved back instead, before the packet.
+  aged = _AGED_MAPS + _dns_learned_maps(program)
   step_ops = [
-    (t_up, t_del, {m: int(step.advance * 1e9) for m in _AGED_MAPS
+    (t_up, t_del, {m: int(step.advance * 1e9) for m in aged
                    if f"{m} SEC" in c_source} if step.advance else {})
     for step, (t_up, t_del) in zip(case.sequence, step_ops)]
   try:
@@ -2455,6 +2477,21 @@ def _build_table_map_ops(program: ast.Program, step) -> tuple:
       deletes.setdefault(map_name, []).append(
         table_entries.key_bytes(kind, key)
       )
+  return updates, deletes
+
+
+def _merged_table_map_ops(programs: list, step) -> tuple:
+  """`_build_table_map_ops` over every block a sequence runs: a step
+  may write a table only one of them reads."""
+  updates: dict[str, dict[bytes, bytes]] = {}
+  deletes: dict[str, list[bytes]] = {}
+  for program in programs:
+    up, dl = _build_table_map_ops(program, step)
+    for name, entries in up.items():
+      updates.setdefault(name, {}).update(entries)
+    for name, keys in dl.items():
+      have = deletes.setdefault(name, [])
+      have.extend(k for k in keys if k not in have)
   return updates, deletes
 
 

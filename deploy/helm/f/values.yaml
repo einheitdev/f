@@ -71,6 +71,15 @@ config:
   drop-events: null
   # The most Service frontends of one family a node translates.
   services-max: null
+  # FQDNPolicy: the Service whose backends answer the pods' DNS
+  # (namespace/name, default kube-system/kube-dns), further resolvers
+  # whose answers are believed (comma-separated addresses or prefixes),
+  # and the least and most seconds an answer allows its address (60
+  # and 86400).
+  dns-service: null
+  dns-upstream: null
+  fqdn-ttl-min: null
+  fqdn-ttl-max: null
 
 # Where the node's container runtime finds CNI plugins. GKE:
 # /home/kubernetes/bin (Container-Optimized OS mounts /opt read-only).

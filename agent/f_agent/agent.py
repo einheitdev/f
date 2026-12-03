@@ -42,6 +42,7 @@ import time
 from f_agent import drops as drop_events
 from f_agent import events as kevents
 from f_agent import fdctl
+from f_agent import fqdn
 from f_agent import healthcheck
 from f_agent import identity as ids
 from f_agent import kube
@@ -74,7 +75,12 @@ RESOURCES = (
   ("services", "/api/v1/services", model.Service, "services"),
   ("endpointslices", "/apis/discovery.k8s.io/v1/endpointslices",
    model.EndpointSlice, "slices"),
+  # f's own (fqdn.py). Optional: a cluster without the CRD has none.
+  ("fqdnpolicies", fqdn.API_PATH, fqdn.FQDNPolicy, "fqdn_policies"),
 )
+
+# The resources whose CRD may not be installed: a 404 lists as empty.
+OPTIONAL = frozenset({"fqdnpolicies"})
 
 class Store:
   """The cluster, kept from informer events. Thread-safe."""
@@ -87,7 +93,8 @@ class Store:
 
   @staticmethod
   def _key(kind, obj):
-    if kind in ("pods", "networkpolicies", "services", "endpointslices"):
+    if kind in ("pods", "networkpolicies", "services", "endpointslices",
+                "fqdnpolicies"):
       return f"{obj.namespace}/{obj.name}"
     return obj.name
 
@@ -942,6 +949,23 @@ def build_parser():
                              podcidr.DEFAULT_SIZE),
                  help="the prefix length of each node's block of "
                  "--pod-cidr-pool")
+  p.add_argument("--dns-service",
+                 default=env("F_DNS_SERVICE", "") or fqdn.DEFAULT_DNS_SERVICE,
+                 help="the Service (namespace/name) whose backends answer "
+                 "the pods' DNS: what an FQDNPolicy's names are learned "
+                 "from, and what its pods may always ask "
+                 "(docs/kubernetes.md, Egress to DNS names)")
+  p.add_argument("--dns-upstream", default=env("F_DNS_UPSTREAM", ""),
+                 help="comma-separated addresses or prefixes of further "
+                 "resolvers whose answers FQDNPolicies learn from (the "
+                 "nodes' own, for pods with dnsPolicy: Default)")
+  p.add_argument("--fqdn-ttl-min", type=int,
+                 default=int(env("F_FQDN_TTL_MIN", "") or 60),
+                 help="the least seconds a DNS answer allows its address "
+                 "for an FQDNPolicy, whatever its TTL")
+  p.add_argument("--fqdn-ttl-max", type=int,
+                 default=int(env("F_FQDN_TTL_MAX", "") or 86400),
+                 help="the most seconds a DNS answer allows its address")
   p.add_argument("--tick", type=float, default=0.2)
   p.add_argument("--debounce", type=float, default=0.05)
   p.add_argument("--full-resync", type=float, default=300.0,
@@ -1140,7 +1164,16 @@ def main(argv=None):
     services_max=args.services_max,
     ipv6_api=":" in os.environ.get("KUBERNETES_SERVICE_HOST", ""),
     cluster_cidrs=tuple(c.strip() for c in args.cluster_cidrs.split(",")
-                        if c.strip()))
+                        if c.strip()),
+    dns_service=args.dns_service,
+    dns_upstream=tuple(c.strip() for c in args.dns_upstream.split(",")
+                       if c.strip()),
+    fqdn_ttl_min=args.fqdn_ttl_min, fqdn_ttl_max=args.fqdn_ttl_max)
+  if not 0 < args.fqdn_ttl_min <= args.fqdn_ttl_max:
+    LOG.error("fqdn-ttl-min %d, fqdn-ttl-max %d: an answer is believed "
+              "for between the two, at least a second",
+              args.fqdn_ttl_min, args.fqdn_ttl_max)
+    return 2
   if args.services_max < 1:
     LOG.error("services-max %d: a node needs room for one Service at "
               "least", args.services_max)
@@ -1221,7 +1254,8 @@ def main(argv=None):
   if args.identities == "cluster":
     allocator = ids.ClusterAllocator(
       ids.ConfigMapStore(client, namespace), local=allocator)
-  informers = [kube.Informer(client, path, kind, store.apply)
+  informers = [kube.Informer(client, path, kind, store.apply,
+                             optional=kind in OPTIONAL)
                for kind, path, _f, _a in RESOURCES]
   agent = Agent(args, fd, store, rec, allocator, numbers,
                 events=kevents.Recorder(client, args.node_name),

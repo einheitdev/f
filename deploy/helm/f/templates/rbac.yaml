@@ -20,6 +20,10 @@ rules:
   - apiGroups: [networking.k8s.io]
     resources: [networkpolicies]
     verbs: [get, list, watch]
+  # FQDNPolicies (f_agent/fqdn.py), the CRD in crd-fqdnpolicy.yaml.
+  - apiGroups: [f.einheit.dev]
+    resources: [fqdnpolicies]
+    verbs: [get, list, watch]
   - apiGroups: [apps]
     resources: [daemonsets]
     verbs: [get]

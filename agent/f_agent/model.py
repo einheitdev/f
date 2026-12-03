@@ -441,6 +441,8 @@ class Cluster:
   nodes: dict = dataclasses.field(default_factory=dict)
   services: dict = dataclasses.field(default_factory=dict)
   slices: dict = dataclasses.field(default_factory=dict)
+  # f.einheit.dev FQDNPolicies (fqdn.py), by namespace/name.
+  fqdn_policies: dict = dataclasses.field(default_factory=dict)
 
   def identity_key(self, pod):
     """The IdentityKey of `pod`."""

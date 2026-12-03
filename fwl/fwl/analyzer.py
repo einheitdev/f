@@ -250,6 +250,17 @@ def _reject_helper_unsupported(func: ast.FunctionDef) -> None:
       ),
       span=cmp.span,
     ))
+  for cmp in _endpoint_reads_in_stmts(func.body, _is_dns_read):
+    raise FwlException(FwlError(
+      category="semantic",
+      message=(
+        f"ident(..., {cmp.lookup.name}) is not supported inside a "
+        f"helper def '{func.name}': a DNS-observed table is keyed by "
+        f"an endpoint, and a shared helper may be called from a block "
+        f"that has none. Read it in the tc block and branch there"
+      ),
+      span=cmp.span,
+    ))
   for cmp in _endpoint_reads_in_stmts(func.body):
     raise FwlException(FwlError(
       category="semantic",
@@ -733,6 +744,48 @@ def _is_carried_read(cmp: ast.Comparison) -> bool:
   return cmp.carried
 
 
+def _is_dns_read(cmp: ast.Comparison) -> bool:
+  return (isinstance(cmp.lookup, ast.TableRef)
+          and cmp.lookup.kind == ast.TABLE_DNS_KIND)
+
+
+def dns_reads(zp: ast.ZoneProgram):
+  """Every `ident(<address>, <dns table>)` read in a block, pairs' too.
+
+  Public so the emitter asks the same walk.
+  """
+  for rule in zp.rules:
+    yield from _endpoint_reads(rule.condition, _is_dns_read)
+  if zp.function is not None:
+    yield from _endpoint_reads_in_stmts(zp.function.body, _is_dns_read)
+
+
+def _check_observe_hook(zp: ast.ZoneProgram) -> None:
+  """`observe dns_responses` only where a response reaches an endpoint.
+
+  A response is learned for the endpoint it is DELIVERED to, which is
+  the endpoint an `@tc_egress` block runs for: what that hook sees is
+  traffic toward the endpoint. `@tc_ingress` sees what the endpoint
+  sends -- a DNS server's answers, learned for the server -- and an
+  XDP block has no endpoint at all.
+  """
+  for rule in zp.rules:
+    if rule.action != ast.Action.OBSERVE:
+      continue
+    if zp.hook.kind != ast.HOOK_TC_EGRESS:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"`observe {rule.observe_what}` in @{zp.hook.kind}"
+          f"({zp.zone_name}): a response is learned for the endpoint "
+          f"it is delivered to, so it is observed in the @tc_egress "
+          f"block of an `endpoints` zone, which sees traffic toward "
+          f"the endpoint"
+        ),
+        span=rule.span,
+      ))
+
+
 def _endpoint_reads(node, pred=_is_endpoint_read):
   """Yield every `pkt.endpoint` comparison under a condition node (or
   every comparison `pred` picks)."""
@@ -831,7 +884,20 @@ def _check_hook_constructs(
   XDP NAT helpers rewrite through an `xdp_md`.
   """
   endpoint_zones = endpoint_zones or {}
+  _check_observe_hook(zp)
   if not zp.hook.is_tc:
+    dns = list(dns_reads(zp))
+    if dns:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"ident(..., {dns[0].lookup.name}) in @xdp({zp.zone_name}): "
+          f"a DNS-observed table is keyed by the endpoint that was told "
+          f"the answer, and an XDP block has no endpoint. Read it in a "
+          f"@tc_ingress / @tc_egress block of an `endpoints` zone"
+        ),
+        span=dns[0].span,
+      ))
     carried = list(carried_reads(zp))
     if carried:
       raise FwlException(FwlError(
@@ -2878,6 +2944,13 @@ def table_refs(program: ast.Program):
       if (rule.action == ast.Action.REMEMBER
           and isinstance(rule.remember_table, ast.TableRef)):
         yield rule.remember_table
+      if (rule.action == ast.Action.OBSERVE
+          and isinstance(rule.observe_table, ast.TableRef)):
+        yield rule.observe_table
+        # Stamped by the resolution pass when the target was yielded,
+        # so it is resolved in the same walk.
+        if rule.observe_table.names is not None:
+          yield rule.observe_table.names
       for operand in _walk_operands(rule.condition):
         if isinstance(operand, ast.TableRef):
           yield operand
@@ -3026,6 +3099,10 @@ def _resolve_tables(program: ast.Program) -> None:
     ref.kind = decl.kind
     ref.value = decl.value
     referenced.add(decl.name)
+    if decl.kind == ast.TABLE_DNS_KIND:
+      ref.ttl = (decl.ttl_min_s, decl.ttl_s)
+      if ref.names is None:
+        ref.names = ast.TableRef(name=decl.names, span=decl.span)
 
   # `referenced` now includes tables that are only written, because a
   # remember target is a TableRef like any other. Reads are recounted
@@ -3052,6 +3129,22 @@ def _resolve_tables(program: ast.Program) -> None:
                 e.masquerade, e.masquerade6, e.tunnel, e.tunnel6):
       if ref is not None and ref.resolved:
         read.add(ref.resolved)
+  observed = _check_observe_targets(program, decls)
+  for decl in program.tables:
+    if decl.kind == ast.TABLE_DNS_KIND and decl.name not in observed:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"table '{decl.name}' is kind = dns and no rule observes into "
+          f"it; it is filled only by `observe dns_responses into "
+          f"{decl.name}`, so every read of it would be a miss"
+        ),
+        span=decl.span,
+      ))
+  # The observe reads its target's names table: it has a map, a
+  # manifest row and an oracle seed because of that.
+  for name in observed.values():
+    read.add(name)
 
   written: set[str] = set()
   for rule, decl in _remember_targets(program, decls):
@@ -3093,6 +3186,7 @@ def _resolve_tables(program: ast.Program) -> None:
         span=rule.span,
       ))
 
+  written.update(observed)
   for decl in program.tables:
     if decl.name in written and decl.name not in read:
       program.warnings.append(FwlWarning(
@@ -3112,6 +3206,60 @@ def _resolve_tables(program: ast.Program) -> None:
         ),
         span=decl.span,
       ))
+
+
+def _check_observe_targets(program, decls) -> dict[str, str]:
+  """Check every `observe` rule's target; {dns table: its names table}.
+
+  The target must be a `kind = dns` table, and the table its `names`
+  attribute gives must be a declared `kind = fqdn` table (an alias is
+  its target). The `names` reference was resolved with the rest, so an
+  unknown name has been reported before this runs.
+  """
+  out: dict[str, str] = {}
+  for zp in program.programs:
+    for rule in zp.rules:
+      if rule.action != ast.Action.OBSERVE:
+        continue
+      ref = rule.observe_table
+      decl = decls.get(ref.resolved)
+      if decl is None or decl.kind != ast.TABLE_DNS_KIND:
+        raise FwlException(FwlError(
+          category="semantic",
+          message=(
+            f"`observe {rule.observe_what} into {ref.name}` learns into "
+            f"a table of kind = {decl.kind if decl else '?'}; what a DNS "
+            f"response teaches is (endpoint, address) -> name class, "
+            f"which only a table of kind = dns holds"
+          ),
+          span=rule.span,
+        ))
+      if rule.condition is None:
+        raise FwlException(FwlError(
+          category="semantic",
+          message=(
+            f"`observe {rule.observe_what} into {ref.name}` has no "
+            f"condition, so it would believe a response from anyone. "
+            f"Say which servers are trusted, e.g. `if conntrack(pkt)"
+            f".state == established and pkt.src_ip in dns_servers`"
+          ),
+          span=rule.span,
+        ))
+      names = ref.names
+      ndecl = decls.get(names.resolved) if names is not None else None
+      if ndecl is None or ndecl.kind != ast.TABLE_FQDN_KIND:
+        raise FwlException(FwlError(
+          category="semantic",
+          message=(
+            f"table '{decl.name}' names '{decl.names}' as its names, "
+            f"which is kind = {ndecl.kind if ndecl else '?'}; the names "
+            f"a DNS-observed table classes answers by are a table of "
+            f"kind = fqdn"
+          ),
+          span=decl.span,
+        ))
+      out[decl.name] = ndecl.name
+  return out
 
 
 def _remember_targets(program, decls):
@@ -3155,6 +3303,28 @@ def _check_table_family(
         f"the endpoints zone that names it (`endpoints <zone> {{ "
         f"services = ... }}`), which translates Services before any "
         f"rule runs, and cannot be matched against {field_label}"
+      ),
+      span=ref.span or span,
+    ))
+  if ref.family == ast.TABLE_FQDN_KIND:
+    raise FwlException(FwlError(
+      category="semantic",
+      message=(
+        f"table '{ref.resolved}' is kind = fqdn: it holds names, which "
+        f"no packet field is. It classes the names a DNS-observed "
+        f"table (kind = dns, `names = {ref.name}`) learns, and is read "
+        f"by its `observe` alone"
+      ),
+      span=ref.span or span,
+    ))
+  if ref.family == ast.TABLE_DNS_KIND:
+    raise FwlException(FwlError(
+      category="semantic",
+      message=(
+        f"table '{ref.resolved}' is kind = dns: what it holds for an "
+        f"address is the class of the name this endpoint resolved it "
+        f"from, read with `ident(<address>, {ref.name})`, not "
+        f"membership against {field_label}"
       ),
       span=ref.span or span,
     ))
@@ -3244,6 +3414,20 @@ def _check_ident_read(cmp: ast.Comparison) -> str:
     ))
   if cmp.carried:
     label = f"ident({field}, {table.name}, tunnel)"
+  if table.kind == ast.TABLE_DNS_KIND:
+    # Keyed by the endpoint and an address of either family: any
+    # address field reads it. Only a tc block has an endpoint, which
+    # `_check_hook_constructs` holds it to.
+    if cmp.carried:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"{label}: a DNS-observed table is not an identity a tunnel "
+          f"carries"
+        ),
+        span=cmp.span,
+      ))
+    return label
   if table.value == "ipv4":
     raise FwlException(FwlError(
       category="semantic",

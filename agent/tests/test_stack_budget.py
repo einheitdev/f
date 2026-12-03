@@ -17,6 +17,13 @@ follows the calls, so it needs clang and llvm-objdump but no
 privilege. On 2026-12-03 the widest, every pods @tc_ingress, was at
 exactly 512: 456 (464 rounded) for the program and 48 for
 `fwl_frag_note`.
+
+With an FQDNPolicy the widest shapes also observe DNS answers in the
+pods' @tc_egress and read what was learned in their @tc_ingress
+(fwl's `observe dns_responses`, every value of its parse and every
+key in a per-CPU slot): on 2026-12-03 the @tc_ingress stayed at 512
+(the same 456 and 48), and the @tc_egress went from 400 (344 and 48)
+to 448 (392 and 48).
 """
 
 import dataclasses
@@ -127,12 +134,14 @@ def _widest():
   """The widest dual-stack shapes: (name, policy text)."""
   for routing in ("native", "tunnel"):
     for enc in ("none", "wireguard"):
-      cfg = translate.Config(node_name="n1", routing=routing,
-                             nodeports=True, drop_events=100,
-                             encryption=enc)
-      yield (f"{routing}-{enc}",
-             translate.render(cfg, dual=True, blocks=(4, 6),
-                              origins=True, affinity=True))
+      for fqdn in (False, True):
+        cfg = translate.Config(node_name="n1", routing=routing,
+                               nodeports=True, drop_events=100,
+                               encryption=enc)
+        yield (f"{routing}-{enc}" + ("-fqdn" if fqdn else ""),
+               translate.render(cfg, dual=True, blocks=(4, 6),
+                                origins=True, affinity=True,
+                                fqdn_on=fqdn))
 
 def measure(text: str, work: pathlib.Path) -> dict:
   """{object: {program: (chain, frames)}} of a policy text's bundle."""
@@ -189,10 +198,28 @@ def test_the_pods_programs_are_measured(measured):
     assert len(ingress[1]) == 2
     assert objs["pods.tc_egress"]["fwl_tc_egress"][0] > 300
 
+def test_fqdn_adds_nothing_to_the_pods_sending_hook(measured):
+  # The egress check's two reads of what was learned build their keys
+  # in the parse's per-CPU slot: the hook already at 512 does not grow.
+  for routing in ("native", "tunnel"):
+    plain = measured[f"{routing}-none"]
+    fqdn = measured[f"{routing}-none-fqdn"]
+    assert fqdn["pods.tc_ingress"] == plain["pods.tc_ingress"]
+    # The observe is in the receiving hook, which had room.
+    egress = fqdn["pods.tc_egress"]["fwl_tc_egress"]
+    assert egress[0] <= LIMIT
+    assert "observe dns_responses" in text_of(routing)
+
+def text_of(routing):
+  """The widest FQDN text of `routing`, for what it must contain."""
+  return dict(_widest())[f"{routing}-none-fqdn"]
+
 def test_encryption_adds_nothing_to_the_pods_frames(measured):
   for routing in ("native", "tunnel"):
     clear = measured[f"{routing}-none"]
     wg = measured[f"{routing}-wireguard"]
+    assert measured[f"{routing}-wireguard-fqdn"]["pods.tc_ingress"] == (
+      measured[f"{routing}-none-fqdn"]["pods.tc_ingress"])
     for obj in ("pods.tc_ingress", "pods.tc_egress"):
       assert wg[obj] == clear[obj]
 

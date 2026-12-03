@@ -1,0 +1,30 @@
+name: "a dns table read in an XDP block is refused"
+source_fw: |
+  table names {
+    kind = fqdn
+    max = 64
+    source = "/var/lib/f/tables/names.txt"
+  }
+  table resolved {
+    kind = dns
+    names = names
+    max = 1024
+    ttl = 300
+  }
+  zone wan = [eth0]
+  endpoints pods
+  @tc_egress(pods)
+  observe dns_responses into resolved if pkt.src_ip in [10.96.0.10]
+  allow
+  @tc_ingress(pods)
+  allow
+  @xdp(wan)
+  allow if ident(pkt.dst_ip, resolved) == 7
+  drop
+
+hook: tc_ingress
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="192.0.2.10", src_port=50057, dst_port=443, syn=true)
+
+expected:
+  compiles: false

@@ -136,7 +136,7 @@ Every name starts with `f_`. A counter ends in `_total` and starts at zero when 
 | `f_agent_network_policies` | gauge | | NetworkPolicies in the cluster |
 | `f_agent_selectors` | gauge | | distinct selectors (pod, namespace, ipBlock) the NetworkPolicies name; their identities are entries of the policy tables `pol_in` / `pol_eg` |
 | `f_agent_policy_stale` | gauge | | 1 while this node does not enforce the cluster's NetworkPolicies as written (fwl or `fd` refused the translated policy, or `fd` refused its tables) and keeps enforcing what it had; 0 when it does. [kubernetes.md § When a policy cannot be enforced](kubernetes.md#when-a-policy-cannot-be-enforced) |
-| `f_agent_policy_stale_policies` | gauge | | NetworkPolicies not in force as written while `f_agent_policy_stale` is 1: created or changed since the last pass in force, or deleted and still enforced |
+| `f_agent_policy_stale_policies` | gauge | | NetworkPolicies and FQDNPolicies not in force as written while `f_agent_policy_stale` is 1: created or changed since the last pass in force, or deleted and still enforced |
 | `f_agent_services` | gauge | | Services in the cluster |
 | `f_agent_service_frontends` | gauge | `family` | Service frontends (an address and a port each) in `fd`'s tables |
 | `f_agent_service_backends` | gauge | `family` | Service backends in `fd`'s tables |

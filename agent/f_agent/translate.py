@@ -127,6 +127,7 @@ import hashlib
 import ipaddress
 import json
 
+from f_agent import fqdn
 from f_agent import identity as ids
 from f_agent import labels
 from f_agent import services as svcs
@@ -162,6 +163,12 @@ SVC_ORIGINS_MAX = svcs.BACKEND_FLOOR
 CLUSTER_MAX = 4096
 # The node map: two entries per node (its podCIDR, its address).
 NODES_MAX = 8192
+# FQDNPolicy (fqdn.py): the names and wildcards the policies name; what
+# the pods were told, per pod and answer address; the servers whose
+# answers are believed.
+FQDN_NAMES_MAX = 4096
+FQDN_RESOLVED_MAX = 65536
+DNS_SERVERS_MAX = 256
 
 @dataclasses.dataclass
 class Config:
@@ -219,6 +226,16 @@ class Config:
   # WireGuard device, whatever `routing` says; "none" (the default):
   # as `routing` says, in the clear.
   encryption: str = "none"
+  # FQDNPolicy (fqdn.py): the Service whose backends answer the pods'
+  # DNS, and more resolvers whose answers are believed (addresses or
+  # prefixes: the nodes' own, for `dnsPolicy: Default` pods).
+  dns_service: str = fqdn.DEFAULT_DNS_SERVICE
+  dns_upstream: tuple = ()
+  # The least and the most seconds an answer is believed, whatever TTL
+  # it carries: a client that caches an answer past its TTL (a JVM, a
+  # stub resolver) still opens connections to it for a while.
+  fqdn_ttl_min: int = 60
+  fqdn_ttl_max: int = 86400
 
   @property
   def wireguard(self):
@@ -569,7 +586,7 @@ _SITES = {
                          "ident(pkt.src_ip6, cidrcache6)"))}),
 }
 
-def _drop_unless(guard, site, families=(4,), blocks=()):
+def _drop_unless(guard, site, families=(4,), blocks=(), extra=()):
   """`drop if <guard> and not (<a pair the policy table admits>)`.
 
   One pair per (family, peer read); the table holds every term of every
@@ -586,6 +603,7 @@ def _drop_unless(guard, site, families=(4,), blocks=()):
     local, peers = reads[f]
     pairs += [f"({local}, {peer}) in {table}" for peer in peers
               if "cidrcache" not in peer or f in blocks]
+  pairs += list(extra)
   lines = [f"drop if {guard} and not ("]
   for i, c in enumerate(pairs):
     lines.append(f"    {'or ' if i else ''}{c}")
@@ -649,7 +667,7 @@ def _table(name, kind, max_entries, table_dir, valued=False, extra=""):
           f"  source = \"{table_dir}/{name}.txt\"\n  writable = true\n}}\n")
 
 def render(config, dual=False, origins=False, affinity=False, blocks=(),
-           blocks_in=None, blocks_eg=None, sizes=None):
+           blocks_in=None, blocks_eg=None, sizes=None, fqdn_on=False):
   """The policy text. Deterministic: the same inputs, the same bytes.
 
   No NetworkPolicy appears in it: what they allow is the contents of
@@ -672,7 +690,10 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
   frontend tables name the affinity table that holds its timeouts;
   without it the text is what it was before that existed. `sizes` is
   {table: max} for the Services tables (services.table_sizes); a table
-  it does not name has its floor.
+  it does not name has its floor. `fqdn_on`: some FQDNPolicy exists
+  (fqdn.py), so the pods' @tc_egress observes DNS answers and their
+  egress check reads what was learned; without it the text is what it
+  was before FQDNPolicies existed.
   """
   sizes = sizes or {}
 
@@ -749,6 +770,18 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
       # outside, as for IPv4.
       out.append(_table("nodes6", "cidr6", NODES_MAX, config.table_dir,
                         valued="ipv4"))
+  if fqdn_on:
+    out.append(_table("fqdn_names", "fqdn", FQDN_NAMES_MAX,
+                      config.table_dir))
+    out.append(
+      "table fqdn_resolved {\n  kind = dns\n  names = fqdn_names\n"
+      f"  max = {FQDN_RESOLVED_MAX}\n  ttl = {config.fqdn_ttl_max}\n"
+      f"  ttl_min = {config.fqdn_ttl_min}\n}}\n")
+    out.append(_table("dns_servers", "cidr4", DNS_SERVERS_MAX,
+                      config.table_dir))
+    if dual:
+      out.append(_table("dns_servers6", "cidr6", DNS_SERVERS_MAX,
+                        config.table_dir))
   out.append(_table("iso_in", "ident", SELECTOR_MAX, config.table_dir))
   out.append(_table("iso_eg", "ident", SELECTOR_MAX, config.table_dir))
   out.append(_table("pol_in", "policy", POLICY_MAX, config.table_dir))
@@ -840,8 +873,13 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
     f"@tc_ingress({config.zone})",
     "allow if conntrack(pkt).state in [established, related]",
   ]
+  # An FQDNPolicy's names: the class of what the pod was told about the
+  # destination.
+  learned = [f"(pkt.endpoint, ident({a}, fqdn_resolved)) in pol_eg"
+             for f, a in ((4, "pkt.dst_ip"), (6, "pkt.dst_ip6"))
+             if f in families] if fqdn_on else []
   out += _drop_unless("pkt.endpoint in iso_eg", "egress", families,
-                      blocks_eg)
+                      blocks_eg, **({"extra": learned} if learned else {}))
   out += _drop_unless("ident(pkt.dst_ip, ipcache) in iso_in",
                       "ingress_at_sender", (4,), blocks_in)
   if dual:
@@ -857,6 +895,17 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
     "# judged the sender's egress), the outside, the node itself, which",
     "# is always allowed (kubelet probes).",
     f"@tc_egress({config.zone})",
+  ]
+  if fqdn_on:
+    trusted = "pkt.src_ip in dns_servers" + (
+      " or pkt.src_ip6 in dns_servers6" if dual else "")
+    out += [
+      "# What DNS tells a pod, from a server it asked: the addresses an",
+      "# FQDNPolicy's names allow it, for as long as the answer says.",
+      "observe dns_responses into fqdn_resolved if "
+      f"conntrack(pkt).state == established and ({trusted})",
+    ]
+  out += [
     "allow if conntrack(pkt).state in [established, related]",
     f"allow if ident(pkt.src_ip, ipcache) == {ids.HOST}",
   ]
@@ -995,6 +1044,61 @@ def _pod_ips6(by_ip, extra6):
       out.setdefault(str(ipaddress.IPv6Address(ip6)), pod.key)
   return out
 
+def _fqdn_tables(cluster, config, dual, terms, subjects, classes, members,
+                 by_ip, pod_idents, extra6, tables, roles, warnings):
+  """The FQDNPolicies' tables (fqdn.py), into `tables` / `roles`; the
+  `pol_eg` entries they add.
+
+  `fqdn_names` classes every pattern; `dns_servers` (`dns_servers6`)
+  are the servers whose answers are believed. `pol_eg` gains each
+  term's pods to every class its pattern covers, and DNS -- UDP and TCP
+  port 53 -- from every pod an FQDNPolicy isolates to every identity the
+  DNS Service's backends read as: a pod told only names must still be
+  able to ask for them.
+  """
+  tables["fqdn_names"] = fqdn.names_entries(classes)
+  roles["fqdn_names"] = "names"
+  v4, v6 = fqdn.dns_servers(cluster, config.dns_service,
+                            config.dns_upstream)
+  tables["dns_servers"] = v4
+  roles["dns_servers"] = "cluster"
+  if dual:
+    tables["dns_servers6"] = v6
+    roles["dns_servers6"] = "cluster"
+  # The identity each DNS backend's address reads as in the ipcache.
+  by_addr = {p.ip: pod_idents[p.key] for p in by_ip.values() if p.ip}
+  if dual:
+    for ip6, key in _pod_ips6(by_ip, extra6 or {}).items():
+      if key in pod_idents:
+        by_addr[ip6] = pod_idents[key]
+  for node in cluster.nodes.values():
+    ident = ids.HOST if node.name == config.node_name else ids.REMOTE_NODE
+    for addr in list(node.internal_ips) + list(node.internal_ips6):
+      by_addr.setdefault(str(ipaddress.ip_address(addr)), ident)
+  dns_ids = set()
+  backends = fqdn.dns_backend_addresses(cluster, config.dns_service)
+  for addr in sorted(backends):
+    try:
+      a = str(ipaddress.ip_address(addr))
+    except ValueError:
+      continue
+    if a in by_addr:
+      dns_ids.add(str(by_addr[a]))
+    else:
+      warnings.append(f"FQDNPolicy: DNS backend {a} of {config.dns_service} "
+                      "is neither a pod nor a node; pods an FQDNPolicy "
+                      "isolates are not allowed to ask it (allow it with "
+                      "a NetworkPolicy)")
+  if not backends:
+    warnings.append(f"FQDNPolicy: {config.dns_service} has no backends; "
+                    "pods an FQDNPolicy isolates cannot resolve names")
+  isolated = set()
+  for sel in subjects:
+    isolated.update(str(i) for i in members(sel))
+  out = fqdn.policy_entries(terms, members, classes, _port_texts)
+  out |= fqdn.dns_entries(sorted(isolated), sorted(dns_ids))
+  return out
+
 def translate(cluster, allocator, config, extra_pod_ips=None,
               numbers=None, extra_pod_ips6=None, planner=None, sizes=None,
               resize=True):
@@ -1036,8 +1140,21 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
         subjects[d].append(subject)
     for direction, term in terms_for(policy, universe, warnings, dual):
       (ingress_terms if direction == "Ingress" else egress_terms).append(term)
+  # FQDNPolicies (fqdn.py): egress policies whose peers are names. Each
+  # isolates its pods for egress as an egress NetworkPolicy does.
+  fqdn_policies = getattr(cluster, "fqdn_policies", None) or {}
+  fqdn_on = bool(fqdn_policies)
+  fqdn_terms, fqdn_subjects = [], []
+  for policy in sorted(fqdn_policies.values(), key=lambda p: p.key):
+    spec = policy.spec if isinstance(policy.spec, dict) else {}
+    subject = PodSel.make(policy.namespace, spec.get("podSelector") or {})
+    subjects["Egress"].append(subject)
+    fqdn_subjects.append(subject)
+    fqdn_terms += fqdn.terms_for(policy, PodSel.make, warnings)
 
   pod_sels, block_sels = {}, {}
+  for sel in fqdn_subjects:
+    pod_sels[sel.name()] = sel
   for t in ingress_terms + egress_terms:
     pod_sels[t.local.name()] = t.local
     if isinstance(t.peer, PodSel):
@@ -1056,6 +1173,8 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
   for p in prefixes:
     cidr_ids[p] = allocator.get("cidr", p)
     live.add(("cidr", p))
+  name_classes, keep = fqdn.classes(fqdn_terms, allocator)
+  live |= keep
   allocator.retain(live)
 
   tables = {}
@@ -1168,6 +1287,11 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
   for name, terms in (("pol_in", ingress_terms), ("pol_eg", egress_terms)):
     tables[name] = policy_entries(terms, members)
     roles[name] = "policy"
+    if name == "pol_eg" and fqdn_on:
+      tables[name] |= _fqdn_tables(
+        cluster, config, dual, fqdn_terms, fqdn_subjects, name_classes,
+        members, by_ip, pod_idents, extra_pod_ips6, tables, roles,
+        warnings)
     if len(tables[name]) > POLICY_MAX:
       warnings.append(
         f"{name}: the NetworkPolicies admit {len(tables[name])} (local, "
@@ -1180,7 +1304,8 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
   text = render(config, dual=dual, origins="svc_origins" in svc_tables,
                 affinity="svc_affinity" in svc_tables, blocks=blocks,
                 blocks_in=families_of(ingress_terms),
-                blocks_eg=families_of(egress_terms), sizes=planner.sizes)
+                blocks_eg=families_of(egress_terms), sizes=planner.sizes,
+                fqdn_on=fqdn_on)
   return Plan(text=text, tables=tables, roles=roles,
               selectors={n: s.describe() for n, s in selectors.items()},
               pod_idents=pod_idents, warnings=warnings,

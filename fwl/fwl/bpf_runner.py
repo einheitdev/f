@@ -636,14 +636,21 @@ def _load_and_run_seq(
                              shared))
     obj = objs[0]
 
+    def has(o, map_name):
+      return bool(libbpf.bpf_object__find_map_by_name(
+        o, map_name.encode("utf-8")))
+
     for map_name, entries in map_init.items():
-      _populate_map(libbpf, obj, map_name, entries)
+      # A map only a later object declares (a table only the zone's
+      # other block reads) is seeded there; one no object declares is
+      # still the error it always was.
+      if has(obj, map_name) or not any(has(o, map_name) for o in objs):
+        _populate_map(libbpf, obj, map_name, entries)
     # A later object's own maps -- those it does not share -- are
     # seeded as the first one's are, where it has them.
     for other in objs[1:]:
       for map_name, entries in map_init.items():
-        if map_name not in shared and libbpf.bpf_object__find_map_by_name(
-            other, map_name.encode("utf-8")):
+        if map_name not in shared and has(other, map_name):
           _populate_map(libbpf, other, map_name, entries)
 
     # v0.4 § 6.6: a split object has no `fwl_prog` — it holds N
@@ -681,10 +688,15 @@ def _load_and_run_seq(
         ages = step_map_ops[i][2] if len(step_map_ops[i]) > 2 else {}
         for map_name, ns in ages.items():
           age_map(libbpf, obj, map_name, ns)
+        # A write to a map this step's object lacks goes to the object
+        # that has it: `fd` writes the bundle's map, whichever program
+        # reads it.
         for map_name, entries in updates.items():
-          _populate_map(libbpf, obj, map_name, entries)
+          _populate_map(libbpf, _holder(libbpf, obj, objs, map_name),
+                        map_name, entries)
         for map_name, keys in deletes.items():
-          _delete_from_map(libbpf, obj, map_name, keys)
+          _delete_from_map(libbpf, _holder(libbpf, obj, objs, map_name),
+                           map_name, keys)
       log_events: list[LogEvent] = []
       abi_errors: list[str] = []
       rb = _setup_ring_buffer(
@@ -1044,6 +1056,18 @@ def dump_map(libbpf, obj, name: bytes) -> dict[bytes, bytes] | None:
       out[bytes(nxt)] = bytes(val)
     key = (ctypes.c_ubyte * ksz).from_buffer_copy(bytes(nxt))
   return out
+
+
+def _holder(libbpf, obj, objs, map_name: str):
+  """`obj` if it declares `map_name`, else the first of `objs` that
+  does, else `obj` (whose missing map is then the error it was)."""
+  key = map_name.encode("utf-8")
+  if libbpf.bpf_object__find_map_by_name(obj, key):
+    return obj
+  for o in objs:
+    if libbpf.bpf_object__find_map_by_name(o, key):
+      return o
+  return obj
 
 
 def age_map(libbpf, obj, name, ns: int) -> None:

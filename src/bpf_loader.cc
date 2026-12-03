@@ -432,6 +432,8 @@ auto ParseTableSpecs(std::string_view bundle_dir)
             {"origin6", {TableKeyShape::kOrigin, true}},
             {"affinity", {TableKeyShape::kAffinity, false}},
             {"policy", {TableKeyShape::kPolicy, false}},
+            {"fqdn", {TableKeyShape::kFqdn, false}},
+            {"dns", {TableKeyShape::kDns, false}},
         };
     auto known = kKinds.find(kind);
     if (known == kKinds.end()) {
@@ -449,11 +451,19 @@ auto ParseTableSpecs(std::string_view bundle_dir)
     } else {
       spec.learned = spec.shape == TableKeyShape::kAddress;
     }
-    if (spec.learned && spec.shape != TableKeyShape::kAddress) {
+    if (spec.learned && spec.shape != TableKeyShape::kAddress &&
+        spec.shape != TableKeyShape::kDns) {
       return MakeError(BpfError::kLoadFailed,
           std::format("manifest table '{}' is kind = {} and written by "
                       "rules; only an address can be remembered",
                       name, kind));
+    }
+    if (spec.shape == TableKeyShape::kDns && !spec.learned) {
+      // What DNS told the endpoints has no file; a fed one would be a
+      // compiler this daemon does not understand.
+      return MakeError(BpfError::kLoadFailed,
+          std::format("manifest table '{}' is kind = dns and not learned",
+                      name));
     }
     if (spec.shape == TableKeyShape::kService) {
       // A Service frontend: valued with its service number, and the
@@ -523,8 +533,16 @@ auto ParseTableSpecs(std::string_view bundle_dir)
       // An address value is an IPv4 tunnel endpoint on either key
       // family: `tunnel` keys it by IPv4, `tunnel6` by IPv6.
       spec.addr_value = addr;
+      const bool named = spec.shape == TableKeyShape::kFqdn ||
+                         spec.shape == TableKeyShape::kDns;
+      if (named && addr) {
+        return MakeError(BpfError::kLoadFailed,
+            std::format("manifest table '{}' is kind = {} with value "
+                        "ipv4; its value is a name class",
+                        name, kind));
+      }
       if (spec.shape != TableKeyShape::kPrefix &&
-          spec.shape != TableKeyShape::kAddress) {
+          spec.shape != TableKeyShape::kAddress && !named) {
         return MakeError(BpfError::kLoadFailed,
             std::format("manifest table '{}' is kind = {} with a value; "
                         "only an address-keyed table carries one",

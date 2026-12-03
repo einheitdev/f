@@ -1,0 +1,71 @@
+# FQDNPolicy: egress to DNS names (f_agent/fqdn.py; docs/kubernetes.md,
+# "Egress to DNS names"). Namespaced, like a NetworkPolicy, and combined
+# with them: the pods it selects are isolated for egress, and may reach
+# what any policy selecting them allows.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: fqdnpolicies.f.einheit.dev
+spec:
+  group: f.einheit.dev
+  scope: Namespaced
+  names:
+    kind: FQDNPolicy
+    plural: fqdnpolicies
+    singular: fqdnpolicy
+    shortNames: [fqdnpol]
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required: [podSelector]
+              properties:
+                podSelector:
+                  description: >-
+                    The pods of this namespace the policy applies to, as
+                    a NetworkPolicy's podSelector ({} is every pod).
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                egress:
+                  type: array
+                  items:
+                    type: object
+                    required: [names]
+                    properties:
+                      names:
+                        description: >-
+                          DNS names (www.example.com), wildcards
+                          (*.example.com: every name under example.com,
+                          at any depth, not example.com itself), or *.
+                        type: array
+                        minItems: 1
+                        items:
+                          type: string
+                          maxLength: 255
+                          pattern: '^(\*|(\*\.)?([A-Za-z0-9_-]{1,63}\.)*[A-Za-z0-9_-]{1,63}\.?)$'
+                      ports:
+                        description: >-
+                          As a NetworkPolicy's egress ports; none is every
+                          port of every protocol.
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            protocol:
+                              type: string
+                              enum: [TCP, UDP]
+                            port:
+                              type: integer
+                              minimum: 1
+                              maximum: 65535
+                            endPort:
+                              type: integer
+                              minimum: 1
+                              maximum: 65535

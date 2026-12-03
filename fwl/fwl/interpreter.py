@@ -16,6 +16,7 @@ from enum import Enum
 from typing import Any
 
 from . import ast
+from . import dns_model
 from . import drop_abi
 from . import service_lb
 from . import table_entries
@@ -1071,6 +1072,8 @@ def _evaluate_policy(
       _track_source_nat(rule.action, ctx, _before_src)
     if rule.action == ast.Action.REMEMBER:
       _remember(rule, packet, ctx)
+    if rule.action == ast.Action.OBSERVE:
+      _observe_dns(rule, packet, ctx)
     if rule.action == ast.Action.COUNT and rule.counter_name:
       counters[rule.counter_name] = (
         counters.get(rule.counter_name, 0) + 1
@@ -2610,6 +2613,78 @@ def _uses_flow(program) -> bool:
              for rule in getattr(program, "rules", ()))
 
 
+class DnsLearned:
+  """A `kind = dns` table as this oracle holds it, with its own clock.
+
+  (family, address) -> (name class, when it expires), for the one
+  endpoint a case runs as: the BPF oracle runs every step on one
+  interface, so the endpoint part of the program's key is the same for
+  all of them. The interpreter has no clock of its own; this one starts
+  at 0 and moves by a sequence step's `advance`, as the BPF oracle ages
+  the map's expiry times by the same amount. An entry is live while
+  `now` is before its expiry -- the program's `now < expires`.
+
+  Kept in the evaluation's `table_data` under the table's name, so a
+  sequence's steps, which share that dict, share what was learned.
+  """
+
+  def __init__(self):
+    self.now = 0.0
+    self.entries: dict[tuple[int, int], tuple[int, float]] = {}
+
+  def advance(self, seconds: float) -> None:
+    """Let `seconds` pass."""
+    self.now += seconds
+
+  def learn(self, family: int, addr: int, ident: int, ttl: int) -> None:
+    """Hold `addr` for this endpoint under `ident` for `ttl` seconds; a
+    second answer for it replaces the first, as BPF_ANY does."""
+    self.entries[(family, addr)] = (ident, self.now + ttl)
+
+  def read(self, family: int, addr: int) -> int:
+    """The class held for `addr`, or IDENT_MISS once it has expired."""
+    found = self.entries.get((family, addr))
+    if found is None or self.now >= found[1]:
+      return ast.IDENT_MISS
+    return found[0]
+
+
+def advance_dns(table_data: dict | None, seconds: float) -> None:
+  """Move the clock of every DNS-observed table in `table_data`."""
+  for value in (table_data or {}).values():
+    if isinstance(value, DnsLearned):
+      value.advance(seconds)
+
+
+def _observe_dns(rule, packet: dict[str, Any], ctx: "_Ctx") -> None:
+  """`observe dns_responses into <t>`: learn what the frame answers.
+
+  The frame is the one the program reads (`_frame`, from the builder);
+  `dns_model.parse` is the reference parse. Nothing is learned for a
+  name the table's `names` do not class. Each answer is held for its
+  own TTL between the table's `ttl_min` and `ttl`.
+  """
+  frame = packet.get("_frame")
+  if not frame:
+    return
+  resp = dns_model.parse(bytes(frame))
+  if resp is None:
+    return
+  ref = rule.observe_table
+  found = table_entries.lookup(
+    ast.TABLE_FQDN_KIND, _resolve_table(ref.names, ctx), resp.name)
+  if found is None:
+    return
+  learned = ctx.table_data.get(ref.resolved)
+  if not isinstance(learned, DnsLearned):
+    learned = DnsLearned()
+    ctx.table_data[ref.resolved] = learned
+  ttl_min, ttl_max = ref.ttl
+  for ans in resp.answers:
+    learned.learn(ans.family, ans.addr, found.value,
+                  dns_model.clamp_ttl(ans.ttl, ttl_min, ttl_max))
+
+
 def _remember(rule, packet: dict[str, Any], ctx: "_Ctx") -> None:
   """Insert a remembered address into the table this oracle can see.
 
@@ -2683,14 +2758,23 @@ def _table_match(value: int, node: ast.TableRef, ctx: "_Ctx") -> bool:
   return found is not None
 
 
-def _table_ident(value: int, node: ast.TableRef, ctx: "_Ctx") -> int:
+def _table_ident(value: int, node: ast.TableRef, ctx: "_Ctx",
+                 family: int = 4) -> int:
   """The identity a value table holds for an address, or IDENT_MISS.
 
   Here the longest-prefix rule DOES change the answer: a /16 mapped to
   one identity with a /32 inside it mapped to another is an ipBlock
   with an `except`, and the kernel's trie returns the /32's value for
   that host. A miss is identity 0, never "no answer".
+
+  A DNS-observed table answers with the class this endpoint learned the
+  address under (`family` says which kind of address it is), or 0.
   """
+  if node.kind == ast.TABLE_DNS_KIND:
+    learned = ctx.table_data.get(node.resolved)
+    if not isinstance(learned, DnsLearned):
+      return ast.IDENT_MISS
+    return learned.read(family, value)
   found = table_entries.lookup(node.kind, _resolve_table(node, ctx), value)
   return ast.IDENT_MISS if found is None else found.value
 
@@ -2715,7 +2799,8 @@ def _read_ident(
   if cmp.carried and ctx.carried_ident is not None:
     _note_ident(ctx, cmp, actual, ctx.carried_ident, carried=True)
     return ctx.carried_ident
-  ident = _table_ident(addr, cmp.lookup, ctx)
+  ident = _table_ident(addr, cmp.lookup, ctx,
+                       4 if cmp.field.name in ast.IP_FIELDS else 6)
   _note_ident(ctx, cmp, actual, ident)
   return ident
 
@@ -2802,7 +2887,8 @@ def _eval_ident_compare(
       ident = ctx.carried_ident
       _note_ident(ctx, cmp, actual, ident, carried=True)
     else:
-      ident = _table_ident(addr, cmp.lookup, ctx)
+      ident = _table_ident(addr, cmp.lookup, ctx,
+                           4 if cmp.field.name in ast.IP_FIELDS else 6)
       _note_ident(ctx, cmp, actual, ident)
   operand = cmp.operand
   if cmp.op == "==":

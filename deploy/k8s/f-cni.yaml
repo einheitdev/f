@@ -115,10 +115,93 @@
 # f_policy_drops_total metric; off by default, and the policy is then
 # exactly what it is without it.
 #
+# Egress to DNS names: an FQDNPolicy (f.einheit.dev/v1alpha1, defined
+# below) allows the pods it selects to reach the addresses DNS tells
+# them for the names it lists, for as long as the answer says. Each
+# node's datapath learns the answers from the responses its pods get
+# from the DNS Service's backends (`dns-service`, kube-system/kube-dns)
+# and `dns-upstream`; no DNS proxy. A pod an FQDNPolicy selects is
+# isolated for egress as an egress NetworkPolicy isolates it, and may
+# always ask the DNS Service. `fqdn-ttl-min` and `fqdn-ttl-max` hold
+# each answer's TTL between them (60 s and a day by default).
+# docs/kubernetes.md, "Egress to DNS names".
+#
 # Images: replace ghcr.io/einheitdev/f:0.8.2 and f-compiler:0.8.2 with what
 # `ci/build.py image` built (and `kind load docker-image`ed) or the
 # release workflow pushed. The agent runs in the compiler image because
 # it compiles (I-B3); fd's image carries no compiler.
+# FQDNPolicy: egress to DNS names (f_agent/fqdn.py; docs/kubernetes.md,
+# "Egress to DNS names"). Namespaced, like a NetworkPolicy, and combined
+# with them: the pods it selects are isolated for egress, and may reach
+# what any policy selecting them allows.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: fqdnpolicies.f.einheit.dev
+spec:
+  group: f.einheit.dev
+  scope: Namespaced
+  names:
+    kind: FQDNPolicy
+    plural: fqdnpolicies
+    singular: fqdnpolicy
+    shortNames: [fqdnpol]
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required: [podSelector]
+              properties:
+                podSelector:
+                  description: >-
+                    The pods of this namespace the policy applies to, as
+                    a NetworkPolicy's podSelector ({} is every pod).
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                egress:
+                  type: array
+                  items:
+                    type: object
+                    required: [names]
+                    properties:
+                      names:
+                        description: >-
+                          DNS names (www.example.com), wildcards
+                          (*.example.com: every name under example.com,
+                          at any depth, not example.com itself), or *.
+                        type: array
+                        minItems: 1
+                        items:
+                          type: string
+                          maxLength: 255
+                          pattern: '^(\*|(\*\.)?([A-Za-z0-9_-]{1,63}\.)*[A-Za-z0-9_-]{1,63}\.?)$'
+                      ports:
+                        description: >-
+                          As a NetworkPolicy's egress ports; none is every
+                          port of every protocol.
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            protocol:
+                              type: string
+                              enum: [TCP, UDP]
+                            port:
+                              type: integer
+                              minimum: 1
+                              maximum: 65535
+                            endPort:
+                              type: integer
+                              minimum: 1
+                              maximum: 65535
+---
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -142,6 +225,10 @@ rules:
   - apiGroups: [networking.k8s.io]
     resources: [networkpolicies]
     verbs: [get, list, watch]
+  # FQDNPolicies (f_agent/fqdn.py), the CRD above.
+  - apiGroups: [f.einheit.dev]
+    resources: [fqdnpolicies]
+    verbs: [get, list, watch]
   # The preStop hook asks whether its own DaemonSet is being deleted:
   # only then does it take the CNI configuration away.
   - apiGroups: [apps]
@@ -157,7 +244,8 @@ rules:
     verbs: [patch]
   # Events where the node cannot do what an object asks: a
   # Service its tables cannot hold (f_agent/events.py), and the Node and
-  # the NetworkPolicies when it cannot enforce them as written
+  # the NetworkPolicies and FQDNPolicies when it cannot enforce them as
+  # written
   # (f_agent/stale.py; docs/kubernetes.md, "When a policy cannot be
   # enforced"). Events only: no other object is written.
   - apiGroups: [""]
@@ -267,6 +355,15 @@ data:
   # 20 KB per IPv6 one of kernel memory; a Service past it is left out,
   # with a Warning Event (docs/kubernetes.md, Services):
   #   services-max: "65536"
+  # FQDNPolicy: the Service whose backends answer the pods' DNS
+  # (namespace/name), further resolvers whose answers are believed
+  # (comma-separated addresses or prefixes, e.g. the nodes' own for
+  # pods with dnsPolicy: Default), and the least and most seconds an
+  # answer allows its address, whatever its TTL:
+  #   dns-service: "kube-system/kube-dns"
+  #   dns-upstream: "172.18.0.1"
+  #   fqdn-ttl-min: "60"
+  #   fqdn-ttl-max: "86400"
   # No file watcher and no compile in fd: the agent compiles and hands
   # fd the bundle (opcode 28, `fctl load`).
   fd.yaml: |
@@ -642,6 +739,30 @@ spec:
                 configMapKeyRef:
                   name: f-cni-config
                   key: services-max
+                  optional: true
+            - name: F_DNS_SERVICE
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: dns-service
+                  optional: true
+            - name: F_DNS_UPSTREAM
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: dns-upstream
+                  optional: true
+            - name: F_FQDN_TTL_MIN
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: fqdn-ttl-min
+                  optional: true
+            - name: F_FQDN_TTL_MAX
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: fqdn-ttl-max
                   optional: true
           # On the host network, so this is the node's port 9890. Named
           # for a PodMonitor or ServiceMonitor to select.

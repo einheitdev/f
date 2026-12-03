@@ -839,6 +839,35 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     ),
   ),
   _MapKind(
+    r"fwl_dnl_([0-9a-f]{7})", MapScope.SHARED,
+    "one LRU hash per `kind = dns` table (FWL_V04_SPEC.md § DNS-observed "
+    "tables): (endpoint, answer address) -> the name class and when the "
+    "answer's TTL runs out, written by `observe dns_responses` in the "
+    "zone's @tc_egress object and read by `ident()` in both. Named for "
+    "the table's NAME, as a remembered table is, and apart from "
+    "`fwl_lrn_` because its key and value are another layout",
+    lifetime=MapLifetime.LEARNED,
+    lifetime_why=(
+      "the contents were written by the datapath from what DNS told the "
+      "endpoints; there is no file to reconcile against, and losing them "
+      "at a policy edit would cut every connection an endpoint opens to "
+      "an address it resolved before the edit. Adopted by NAME through "
+      "the manifest, like a remembered table"
+    ),
+  ),
+  _MapKind(
+    r"fwl_dns_scratch", MapScope.PRIVATE,
+    "the per-CPU slot a DNS response is parsed in, and a DNS-observed "
+    "table's key is built in (FWL_V04_SPEC.md § DNS-observed tables): "
+    "the name, its trie key, the learned key and value. Per packet, "
+    "never pinned; the pods' hooks have no stack to spare for it",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "never pinned, so nothing of it reaches bpffs to be adopted; "
+      "its contents do not outlive one packet"
+    ),
+  ),
+  _MapKind(
     r"fwl_pair_key", MapScope.PRIVATE,
     "the key a policy table's pair lookup is built in (FWL_V04_SPEC.md "
     "§ Policy over identities at scale): per-CPU, per packet, never "
@@ -1015,7 +1044,7 @@ def check_learned_name_collisions(program: "ast.Program") -> None:
   for decl in getattr(program, "tables", ()):
     if decl.ttl_s is None:
       continue
-    map_name = names.learned_table(decl.name)
+    map_name = names.learned_map(decl)
     clash = seen.get(map_name)
     if clash is not None:
       raise _codegen_error(
@@ -1046,7 +1075,7 @@ def table_map_names(program: "ast.Program") -> list[str]:
     # looking for a pin that cannot exist.
     decl = decls.get(ref.resolved)
     if decl is not None and decl.ttl_s is not None:
-      name = names.learned_table(decl.name)
+      name = names.learned_map(decl)
     else:
       name = names.table(ids[ref.resolved])
     if name not in seen:
@@ -1187,6 +1216,15 @@ class MapNames:
     zones matching `pkt.src_ip in badhosts` mean one set.
     """
     return self.qualified(f"fwl_tbl_{table_id}")
+
+  def learned_map(self, decl: "ast.TableDecl") -> str:
+    """The map of a table the datapath writes, whichever writes it:
+    `fwl_dnl_` for a DNS-observed table, `fwl_lrn_` for a remembered
+    one -- the same digest of the name, another layout."""
+    if decl.kind == ast.TABLE_DNS_KIND:
+      digest = hashlib.sha256(decl.name.encode()).hexdigest()[:7]
+      return self.qualified(f"fwl_dnl_{digest}")
+    return self.learned_table(decl.name)
 
   def learned_table(self, table_name: str) -> str:
     """The map for a table rules write (CONVERSATIONAL_RULES.md).
@@ -8609,6 +8647,18 @@ def _ident_read(cmp: ast.Comparison) -> tuple[str, str]:
     # a miss is world, exactly as ident() reads one.
     gate = "1"
     read = "fwl_endpoint_ident(ctx)"
+  elif table.kind == ast.TABLE_DNS_KIND:
+    # Keyed by the endpoint as well as the address: the helper takes the
+    # context it reads the interface from.
+    if cmp.field.name in ast.IP_FIELDS:
+      gate = "v4_ok"
+      read = (f"fwl_tbl_{table.table_id}_ident_v4(ctx, "
+              f"{_FIELD_TO_C[cmp.field.name]})")
+    else:
+      gate = "v6_ok"
+      hi_var, lo_var = _IP6_FIELD_TO_C[cmp.field.name]
+      read = (f"fwl_tbl_{table.table_id}_ident_v6(ctx, {hi_var}, "
+              f"{lo_var})")
   elif cmp.field.name in ast.IP_FIELDS:
     gate = "v4_ok"
     read = (f"fwl_tbl_{table.table_id}_ident_v4("
@@ -9084,6 +9134,8 @@ def _emit_rule(
       side_effect = _emit_count(names, slot)
     elif rule.action == ast.Action.REMEMBER:
       side_effect = _emit_remember(rule)
+    elif rule.action == ast.Action.OBSERVE:
+      side_effect = f"fwl_tbl_{rule.observe_table.table_id}_observe(ctx);"
     elif rule.action in ast.NAT_ACTIONS:
       side_effect = _emit_nat_call(
         rule.action, rule.nat_addr, rule.nat_port
@@ -9517,6 +9569,13 @@ def _collect_table_refs(units: list[ast.ZoneProgram]) -> list[ast.TableRef]:
       if (rule.action == ast.Action.REMEMBER
           and isinstance(rule.remember_table, ast.TableRef)):
         out.append(rule.remember_table)
+      # An observing object declares the learned map it writes and the
+      # names trie it classes by.
+      if (rule.action == ast.Action.OBSERVE
+          and isinstance(rule.observe_table, ast.TableRef)):
+        out.append(rule.observe_table)
+        if rule.observe_table.names is not None:
+          out.append(rule.observe_table.names)
       for n in _walk(rule.condition):
         out.extend(_comparison_table_refs(n))
     if unit.function is not None:
@@ -9702,6 +9761,19 @@ def _emit_table_maps_and_helpers(
         f"table reference '{ref.name}' reached the emitter unresolved; "
         f"the analyzer should have bound it or refused the program"
       )
+    if decl.kind == ast.TABLE_DNS_KIND:
+      if not any(_DNS_DECL in b for b in blocks):
+        blocks.insert(0, _DNS_DECL)
+      blocks.append(_emit_dns_table(names.learned_map(decl), ref, decl,
+                                    pinned_shared))
+      continue
+    if decl.kind == ast.TABLE_FQDN_KIND:
+      if not any(_DNS_DECL in b for b in blocks):
+        blocks.insert(0, _DNS_DECL)
+      blocks.append(_maybe_pin(_FQDN_MAP_TEMPLATE.format(
+        trie=names.table(ref.table_id), max=decl.max_entries),
+        pinned_shared))
+      continue
     if decl.ttl_s is not None:
       # A written table gets its own map name, so what `bpftool map
       # list` shows says which adoption rule applies to it.
@@ -9716,7 +9788,295 @@ def _emit_table_maps_and_helpers(
     blocks.append(_emit_fed_table(
       names.table(ref.table_id), ref.table_id, decl, pinned_shared,
     ))
+  # The observe, after every map it uses.
+  done: set[int] = set()
+  for unit in units:
+    for rule in unit.rules:
+      if rule.action != ast.Action.OBSERVE:
+        continue
+      ref = rule.observe_table
+      if ref.table_id in done:
+        continue
+      done.add(ref.table_id)
+      decl = decls[ref.resolved]
+      blocks.append(_DNS_OBSERVE_TEMPLATE.format(
+        tid=ref.table_id, trie=names.table(ref.names.table_id),
+        learned=names.learned_map(decl), port=ast.DNS_PORT,
+        wire_max=ast.DNS_NAME_WIRE_MAX,
+        answers_max=ast.DNS_ANSWERS_MAX,
+        owner_max=ast.DNS_OWNER_LABELS_MAX,
+        ttl_min=decl.ttl_min_s, ttl_max=decl.ttl_s,
+      ))
   return "\n".join(blocks)
+
+
+# DNS-observed tables (FWL_V04_SPEC.md § DNS-observed tables). Every
+# layout and the parse's scratch, declared once per object. The scratch
+# is a one-slot per-CPU array: a name is 256 bytes, and the pods'
+# @tc_ingress has none of its 512 to spare (agent/tests/
+# test_stack_budget.py), so nothing of the parse or of a read's key is
+# on the stack.
+DNS_SCRATCH_MAP = "fwl_dns_scratch"
+_DNS_DECL = f"""\
+#ifndef FWL_DNS_DECLARED
+#define FWL_DNS_DECLARED
+// A name class's trie key: the name written backwards, so that a
+// wildcard is a prefix of every name under it.
+struct fwl_fqdn_key {{
+  __u32 prefixlen;
+  __u8  name[{ast.DNS_KEY_NAME_BYTES}];
+}};
+
+// What an endpoint was told: (its interface, an answer's address) ->
+// the class of the name it asked for, until `expires` (ktime ns).
+struct fwl_dns_key {{
+  __u32 ifindex;
+  __u32 family;
+  __u8  addr[16];
+}};
+
+struct fwl_dns_val {{
+  __u64 expires;
+  __u32 ident;
+  __u32 pad;
+}};
+
+struct fwl_dns_scratch {{
+  struct fwl_dns_key k;
+  struct fwl_dns_val v;
+  __u32 next;
+  __u32 n;
+  __u32 off;
+  __u32 pad;
+  __u8  rec[16];
+  __u8  raw[{ast.DNS_KEY_NAME_BYTES}];
+  struct fwl_fqdn_key q;
+}};
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __type(key, __u32);
+  __type(value, struct fwl_dns_scratch);
+  __uint(max_entries, 1);
+}} {DNS_SCRATCH_MAP} SEC(".maps");
+
+// What the verifier must not follow: a value read back from the
+// scratch, which a loop's exit leaves the same on every path.
+#define FWL_DNS_FRESH(x) (*(volatile __u32 *)&(x))
+#endif
+"""
+
+_FQDN_MAP_TEMPLATE = """\
+struct {{
+  __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+  __type(key, struct fwl_fqdn_key);
+  __type(value, __u32);
+  __uint(max_entries, {max});
+  __uint(map_flags, BPF_F_NO_PREALLOC);
+}} {trie} SEC(".maps");
+"""
+
+# A DNS-observed table's map and its reads. The key is built in the
+# scratch; an entry past its `expires` reads as a miss, class 0, like
+# an address nothing covers. LRU, as a remembered table is: a flood of
+# answers costs the entries it made, never the ability to learn.
+_DNS_TABLE_TEMPLATE = """\
+struct {{
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __type(key, struct fwl_dns_key);
+  __type(value, struct fwl_dns_val);
+  __uint(max_entries, {max});
+}} {learned} SEC(".maps");
+
+static __always_inline __u32 fwl_tbl_{tid}_dns_read(
+    struct fwl_dns_scratch *s) {{
+  struct fwl_dns_val *v = bpf_map_lookup_elem(&{learned}, &s->k);
+  if (!v || bpf_ktime_get_ns() >= v->expires)
+    return {miss}u;
+  return v->ident;
+}}
+
+static __always_inline __u32 fwl_tbl_{tid}_ident_v4(
+    struct __sk_buff *ctx, __u32 ip) {{
+  __u32 slot = 0;
+  struct fwl_dns_scratch *s = bpf_map_lookup_elem(&{scratch}, &slot);
+  if (!s) return {miss}u;
+  __builtin_memset(&s->k, 0, sizeof(s->k));
+  s->k.ifindex = fwl_ctx_ifindex(ctx);
+  s->k.family = 4;
+  s->k.addr[0] = ip >> 24; s->k.addr[1] = ip >> 16;
+  s->k.addr[2] = ip >> 8;  s->k.addr[3] = ip;
+  return fwl_tbl_{tid}_dns_read(s);
+}}
+
+static __always_inline __u32 fwl_tbl_{tid}_ident_v6(
+    struct __sk_buff *ctx, __u64 hi, __u64 lo) {{
+  __u32 slot = 0;
+  struct fwl_dns_scratch *s = bpf_map_lookup_elem(&{scratch}, &slot);
+  if (!s) return {miss}u;
+  s->k.ifindex = fwl_ctx_ifindex(ctx);
+  s->k.family = 6;
+{v6_bytes}
+  return fwl_tbl_{tid}_dns_read(s);
+}}
+"""
+
+
+def _emit_dns_table(learned: str, ref, decl, pinned_shared: bool) -> str:
+  """The learned map of a `kind = dns` table and its two reads."""
+  body = _DNS_TABLE_TEMPLATE.format(
+    learned=learned, tid=ref.table_id, max=decl.max_entries,
+    miss=ast.IDENT_MISS, scratch=DNS_SCRATCH_MAP,
+    v6_bytes=_V6_KEY_BYTES.replace("key.ip[", "s->k.addr["))
+  head, sep, helpers = body.partition(" SEC(\".maps\");\n")
+  return _maybe_pin(head + sep, pinned_shared) + helpers
+
+
+# `observe dns_responses into <t>`: the parse, in the observing object
+# (FWL_V04_SPEC.md § DNS-observed tables; the reference model is
+# fwl/fwl/dns_model.py). Everything is read with bpf_skb_load_bytes,
+# which needs no linear data and no packet pointer, into the scratch.
+# The loops are bounded and not unrolled; every value a loop carries
+# between iterations is kept in the scratch, and read back through
+# FWL_DNS_FRESH after it, so that the paths out of a loop reach what
+# follows in one state and the verifier walks the rest once.
+_DNS_OBSERVE_TEMPLATE = """\
+static __always_inline void fwl_tbl_{tid}_observe(struct __sk_buff *ctx) {{
+  __u32 slot = 0;
+  struct fwl_dns_scratch *s = bpf_map_lookup_elem(&fwl_dns_scratch, &slot);
+  if (!s) return;
+  __u32 l4, dns, len, n, an, i;
+  // An untagged IPv4 datagram, whole (no fragment), or IPv6 with UDP
+  // straight after the fixed header.
+  if (bpf_skb_load_bytes(ctx, 12, s->rec, 2)) return;
+  if (s->rec[0] == 0x08 && s->rec[1] == 0x00) {{
+    if (bpf_skb_load_bytes(ctx, 14, s->rec, 10)) return;
+    if ((s->rec[0] >> 4) != 4) return;
+    l4 = (s->rec[0] & 0x0f) * 4;
+    if (l4 < 20) return;
+    if ((s->rec[6] & 0x3f) || s->rec[7]) return;
+    if (s->rec[9] != IPPROTO_UDP) return;
+    l4 += 14;
+  }} else if (s->rec[0] == 0x86 && s->rec[1] == 0xdd) {{
+    if (bpf_skb_load_bytes(ctx, 20, s->rec, 1)) return;
+    if (s->rec[0] != IPPROTO_UDP) return;
+    l4 = 54;
+  }} else {{
+    return;
+  }}
+  // From the DNS port.
+  if (bpf_skb_load_bytes(ctx, l4, s->rec, 8)) return;
+  if (s->rec[0] != 0 || s->rec[1] != {port}) return;
+  dns = l4 + 8;
+  // A response (QR) to a standard query, NOERROR, one question, an
+  // answer.
+  if (bpf_skb_load_bytes(ctx, dns, s->rec, 12)) return;
+  if ((s->rec[2] & 0xf8) != 0x80 || (s->rec[3] & 0x0f)) return;
+  if (s->rec[4] != 0 || s->rec[5] != 1) return;
+  an = ((__u32)s->rec[6] << 8) | s->rec[7];
+  if (an == 0) return;
+  // The question's name: what is left of the frame, at most a name.
+  if (ctx->len <= dns + 12) return;
+  len = ctx->len - (dns + 12);
+  if (len > {wire_max}) len = {wire_max};
+  if (len == 0) return;
+  // [1, 256] to the verifier; the same value to the program.
+  asm volatile("" : "+r"(len));
+  len = ((len - 1) & 0xff) + 1;
+  if (bpf_skb_load_bytes(ctx, dns + 12, s->raw, len)) return;
+  // Labels to text, in place: each length byte becomes a dot, letters
+  // fold to lowercase. Uncompressed, 1..63 bytes a label, no dot or NUL
+  // inside one; `n` is where the root is.
+  s->next = 0;
+  s->n = 0;
+#pragma clang loop unroll(disable)
+  for (i = 0; i < {wire_max}; i++) {{
+    if (i >= len) return;
+    __u8 c = s->raw[i];
+    if (i == FWL_DNS_FRESH(s->next)) {{
+      if (c == 0) {{
+        s->n = i;
+        break;
+      }}
+      if (c > 63) return;
+      s->next = i + 1 + c;
+      c = '.';
+    }} else {{
+      if (c == '.' || c == 0) return;
+      if (c >= 'A' && c <= 'Z') c += 32;
+    }}
+    s->raw[i] = c;
+  }}
+  n = FWL_DNS_FRESH(s->n);
+  if (n < 2) return;
+  // The trie's key: the text (raw[1..n-1]) backwards, then a NUL.
+#pragma clang loop unroll(disable)
+  for (i = 0; i < {wire_max} - 1; i++) {{
+    if (i + 1 >= n) break;
+    s->q.name[i] = s->raw[(n - 1 - i) & 0xff];
+  }}
+  n = FWL_DNS_FRESH(s->n);
+  s->q.name[(n - 1) & 0xff] = 0;
+  s->q.prefixlen = (n & 0xff) * 8;
+  __u32 *cls = bpf_map_lookup_elem(&{trie}, &s->q);
+  if (!cls) return;
+  s->v.ident = *cls;
+  s->v.pad = 0;
+  // Past the question's type and class.
+  s->off = dns + 12 + n + 1 + 4;
+  if (an > {answers_max}) an = {answers_max};
+#pragma clang loop unroll(disable)
+  for (i = 0; i < {answers_max}; i++) {{
+    if (i >= an) break;
+    // The owner name: labels to the root or a compression pointer.
+    __u32 done = 0;
+#pragma clang loop unroll(disable)
+    for (__u32 k = 0; k < {owner_max}; k++) {{
+      __u32 at = FWL_DNS_FRESH(s->off);
+      if (bpf_skb_load_bytes(ctx, at, s->rec, 1)) return;
+      __u8 b = s->rec[0];
+      if (b == 0) {{
+        s->off = at + 1;
+        done = 1;
+        break;
+      }}
+      if (b >= 0xc0) {{
+        s->off = at + 2;
+        done = 1;
+        break;
+      }}
+      if (b > 63) return;
+      s->off = at + 1 + b;
+    }}
+    if (!done) return;
+    __u32 at = FWL_DNS_FRESH(s->off);
+    if (bpf_skb_load_bytes(ctx, at, s->rec, 10)) return;
+    __u32 type = ((__u32)s->rec[0] << 8) | s->rec[1];
+    __u32 klass = ((__u32)s->rec[2] << 8) | s->rec[3];
+    __u32 ttl = ((__u32)s->rec[4] << 24) | ((__u32)s->rec[5] << 16) |
+                ((__u32)s->rec[6] << 8) | s->rec[7];
+    __u32 rdlen = ((__u32)s->rec[8] << 8) | s->rec[9];
+    at += 10;
+    if (klass == 1 && ((type == 1 && rdlen == 4) ||
+                       (type == 28 && rdlen == 16))) {{
+      __builtin_memset(s->k.addr, 0, 16);
+      if (type == 1) {{
+        if (bpf_skb_load_bytes(ctx, at, s->k.addr, 4)) return;
+        s->k.family = 4;
+      }} else {{
+        if (bpf_skb_load_bytes(ctx, at, s->k.addr, 16)) return;
+        s->k.family = 6;
+      }}
+      s->k.ifindex = fwl_ctx_ifindex(ctx);
+      if (ttl < {ttl_min}) ttl = {ttl_min};
+      if (ttl > {ttl_max}) ttl = {ttl_max};
+      s->v.expires = bpf_ktime_get_ns() + (__u64)ttl * 1000000000ULL;
+      bpf_map_update_elem(&{learned}, &s->k, &s->v, BPF_ANY);
+    }}
+    s->off = at + rdlen;
+  }}
+}}
+"""
 
 
 # The C that turns the (hi, lo) halves of an IPv6 address into the 16
