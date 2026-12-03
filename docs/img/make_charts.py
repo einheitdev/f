@@ -30,6 +30,7 @@ TEXT = "#efefef"
 TEXT_2 = "#9c9c9c"
 GRID = "#383838"
 BLUE = "#338ced"
+BLUE_DIM = "#1f5c99"
 ORANGE = "#e76624"
 NEUTRAL = "#5c5c5c"
 AQUA = "#00a888"
@@ -346,6 +347,74 @@ def cni_services(data):
   plt.close(fig)
 
 
+# f against upstream Cilium (docs/performance.md § f 0.9.0 against
+# upstream Cilium): (path, row label, which run: "" plain, "wireguard").
+CILIUM_PATHS = [("same_node", "same node", ""),
+                ("cross_node", "across nodes", ""),
+                ("service", "ClusterIP,\nacross nodes", ""),
+                ("policy_20", "across nodes,\n21 policies", ""),
+                ("policy_100", "across nodes,\n101 policies", ""),
+                ("cross_node", "across nodes,\nWireGuard", "wireguard"),
+                ("service", "ClusterIP,\nWireGuard", "wireguard")]
+# The two rounds, each two clusters measured at the same time:
+# (legend, color, {run: label in the results file}).
+CILIUM_SERIES = [
+    ("f 0.9.0, pair 1", BLUE_DIM, {"": "f", "wireguard": "f-wireguard"}),
+    ("Cilium 1.20.5, pair 1: Hubble on (its default)", ORANGE,
+     {"": "cilium", "wireguard": "cilium-wireguard"}),
+    ("f 0.9.0, pair 2", BLUE, {"": "f-round2"}),
+    ("Cilium 1.20.5, pair 2: Hubble off", AQUA, {"": "cilium-hubble-off"}),
+]
+
+
+def cilium_data():
+  """The newest f-against-Cilium file, by label.
+
+  Returns:
+    {label: results}, or {} when there is none.
+  """
+  files = sorted(CNI_DATA.glob("cni-gke-cilium-*.json"))
+  if not files:
+    return {}
+  clusters = json.loads(files[-1].read_text())["clusters"]
+  return {c["label"]: c for c in clusters}
+
+
+def cni_vs_cilium(by_label):
+  """TCP_RR p50 and TCP_CRR per path, f against upstream Cilium."""
+  fig, (left, right) = plt.subplots(1, 2, figsize=(11, 10.0), dpi=160)
+  groups = [g for _, g, _ in CILIUM_PATHS]
+  series_rr, series_crr = [], []
+  for legend, color, labels in CILIUM_SERIES:
+    rr, crr = [], []
+    for path, _, run in CILIUM_PATHS:
+      r = by_label.get(labels.get(run))
+      rr.append(median(r, path, "tcp_rr", "p50_latency") if r else None)
+      crr.append(median(r, path, "tcp_crr", "transaction_rate")
+                 if r else None)
+    series_rr.append((legend, color, rr))
+    series_crr.append((legend, color, crr))
+  grouped_bars(left, groups, series_rr, lambda v: f"{v:.0f} µs",
+               "µs, median of 5 runs (lower is better)",
+               "TCP request/response, p50 latency")
+  grouped_bars(right, groups, series_crr, lambda v: f"{v:,.0f}",
+               "connections/s, median of 5 runs (higher is better)",
+               "TCP connect/request/close rate")
+  right.set_yticklabels([])
+  handles, labels = left.get_legend_handles_labels()
+  fig.legend(handles, labels, loc="upper center", ncol=2, frameon=False,
+             labelcolor=TEXT, bbox_to_anchor=(0.5, 1.0))
+  fig.text(0.01, 0.01,
+           "GKE 1.36, 3 x n2-standard-8 (gVNIC), europe-west1-b. Each pair "
+           "of clusters measured at the same time, the pairs one after the "
+           "other.\nnetperf, 1-byte messages, one flow. Cilium: its Helm "
+           "chart per its GKE guide, native routing, kube-proxy "
+           "replacement.",
+           color=TEXT_2, fontsize=9)
+  fig.tight_layout(rect=(0, 0.05, 1, 0.93), w_pad=2)
+  fig.savefig(OUT / "cni-vs-cilium.png")
+  plt.close(fig)
+
 def main():
   """Draws every chart."""
   style()
@@ -355,6 +424,9 @@ def main():
   if data:
     cni_latency(data)
     cni_services(data)
+  cilium = cilium_data()
+  if cilium:
+    cni_vs_cilium(cilium)
 
 
 if __name__ == "__main__":
