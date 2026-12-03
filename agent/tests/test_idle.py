@@ -361,3 +361,66 @@ def test_the_watch_and_a_pass_do_not_tear_the_numbering():
     t.join()
   numbers = [v for k, v in store.data.items() if k != "next"]
   assert len(numbers) == len(set(numbers)) == 200
+
+# -- events that change nothing the agent reads --------------------------------
+
+def _node(name="n1", ip="172.18.0.2", heartbeat="t0", key="", taints=()):
+  return {"metadata": {"name": name, "resourceVersion": heartbeat,
+                       "annotations": {model.WG_KEY_ANNOTATION: key}},
+          "spec": {"podCIDR": "10.244.1.0/24",
+                   "taints": [{"key": t} for t in taints]},
+          "status": {"addresses": [{"type": "InternalIP", "address": ip}],
+                     "conditions": [{"type": "Ready",
+                                     "lastHeartbeatTime": heartbeat}]}}
+
+def test_a_status_heartbeat_is_no_change():
+  s = agent_mod.Store()
+  s.apply(("ADDED", "nodes", _node()))
+  g = s.generation
+  first = s.cluster.nodes["n1"]
+  s.changed.clear()
+  s.apply(("MODIFIED", "nodes", _node(heartbeat="t1")))
+  assert s.generation == g and not s.changed.is_set()
+  # The object is kept, so a snapshot shares it as before.
+  assert s.cluster.nodes["n1"] is first
+  assert s.events == 2
+
+@pytest.mark.parametrize("change", [
+  {"ip": "172.18.0.9"}, {"key": "k2"}, {"taints": ("t",)}])
+def test_what_the_agent_reads_is_a_change(change):
+  """Including the fields Node's own == leaves out: a WireGuard key and
+  the taints matter to the node's peers and to its CNI configuration."""
+  s = agent_mod.Store()
+  s.apply(("ADDED", "nodes", _node()))
+  g = s.generation
+  s.apply(("MODIFIED", "nodes", _node(**change)))
+  assert s.generation == g + 1 and s.changed.is_set()
+
+def test_a_relist_of_what_the_store_has_is_no_change():
+  s = agent_mod.Store()
+  s.apply(("sync", "nodes", [_node("a"), _node("b", "172.18.0.3")]))
+  g = s.generation
+  a = s.cluster.nodes["a"]
+  s.apply(("sync", "nodes", [_node("a", heartbeat="t1"),
+                             _node("b", "172.18.0.3", heartbeat="t1")]))
+  assert s.generation == g
+  s.apply(("sync", "nodes", [_node("a", heartbeat="t2")]))
+  assert s.generation == g + 1
+  assert list(s.cluster.nodes) == ["a"] and s.cluster.nodes["a"] is a
+
+def test_deleting_what_the_store_has_not_got_is_no_change():
+  s = agent_mod.Store()
+  s.apply(("DELETED", "nodes", _node("ghost")))
+  assert s.generation == 0 and not s.changed.is_set()
+  s.apply(("ADDED", "nodes", _node()))
+  s.apply(("DELETED", "nodes", _node()))
+  assert s.generation == 2
+
+def test_same_compares_every_field_and_the_type():
+  n = model.Node("n1", ("172.18.0.2",))
+  assert agent_mod.same(n, model.Node("n1", ("172.18.0.2",)))
+  # Node's == leaves the key out; `same` does not.
+  other = model.Node("n1", ("172.18.0.2",), wg_key="k")
+  assert n == other and not agent_mod.same(n, other)
+  assert not agent_mod.same(None, n)
+  assert not agent_mod.same(model.Namespace("n1"), n)

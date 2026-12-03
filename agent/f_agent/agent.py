@@ -90,14 +90,34 @@ OPTIONAL = frozenset({"fqdnpolicies", "firewallpolicies"})
 # The informer kind of kube-system/f-identities (identity_informer).
 IDENTITIES = "identities"
 
+def same(a, b):
+  """Whether model objects `a` and `b` hold the same: every field,
+  those their own == leaves out (a Node's taints, WireGuard keys and
+  labels, which the Services planner does not compare) included. A
+  model object is all the agent reads of an API object, so an event
+  whose object is the same as the one it replaces changes nothing the
+  agent does."""
+  return a is not None and type(a) is type(b) and vars(a) == vars(b)
+
 class Store:
-  """The cluster, kept from informer events. Thread-safe."""
+  """The cluster, kept from informer events. Thread-safe.
+
+  An event that changes nothing the agent reads -- a node's status
+  heartbeat, a pod's conditions, a re-list of what it had -- leaves the
+  store as it was: no new generation, no pass. In a cluster at rest
+  those are most of what the watches carry (a kubelet updates its
+  Node's status at least every 5 minutes, so 5,000 nodes are some 17
+  updates a second), and each would otherwise be a full pass.
+  """
 
   def __init__(self):
     self.lock = threading.Lock()
     self.cluster = model.Cluster()
     self.changed = threading.Event()
+    # Informer events taken, and of those the ones that changed the
+    # store (plus `touch`): the generation.
     self.events = 0
+    self.changes = 0
 
   @staticmethod
   def _key(kind, obj):
@@ -111,19 +131,32 @@ class Store:
     etype, kind, payload = event
     factory, attr = {k: (f, a) for k, _p, f, a in RESOURCES}[kind]
     with self.lock:
+      self.events += 1
       table = getattr(self.cluster, attr)
       if etype == "sync":
-        table.clear()
+        fresh = {}
         for obj in payload:
           o = factory.from_api(obj)
-          table[self._key(kind, o)] = o
+          key = self._key(kind, o)
+          old = table.get(key)
+          fresh[key] = old if same(old, o) else o
+        changed = (fresh.keys() != table.keys()
+                   or any(fresh[k] is not table[k] for k in fresh))
+        if changed:
+          table.clear()
+          table.update(fresh)
       else:
         o = factory.from_api(payload)
+        key = self._key(kind, o)
         if etype == "DELETED":
-          table.pop(self._key(kind, o), None)
+          changed = table.pop(key, None) is not None
         else:
-          table[self._key(kind, o)] = o
-      self.events += 1
+          changed = not same(table.get(key), o)
+          if changed:
+            table[key] = o
+      if not changed:
+        return
+      self.changes += 1
     self.changed.set()
 
   @property
@@ -131,13 +164,13 @@ class Store:
     """Counts every change the store has taken: read it before a
     snapshot, and a pass over that snapshot has seen at least this
     much."""
-    return self.events
+    return self.changes
 
   def touch(self):
     """A change to something the loop reads that is not one of the
     store's collections (the identity numbering): a pass is due."""
     with self.lock:
-      self.events += 1
+      self.changes += 1
     self.changed.set()
 
   def snapshot(self):
