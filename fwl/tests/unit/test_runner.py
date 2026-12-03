@@ -208,3 +208,52 @@ class TestTier2RateLimitStateRouting:
   def test_pkt_rejects_an_index_with_no_limiter(self):
     from fwl import pkt
     assert 1 not in pkt._rate_limit_rule_indices(self.SOURCE)
+
+
+class TestRunCaseWithoutBpf:
+  """`run_case(case, bpf=False)`: the specification and the interpreter
+  only (f-agent checking a FirewallPolicy's own cases on a node)."""
+
+  _SINGLE = (
+    'name: one\n'
+    'source_fw: |\n'
+    '  @xdp(eth0)\n'
+    '  drop if pkt.proto == tcp and pkt.dst_port == 25\n'
+    '  default allow\n'
+    'test_packet:\n'
+    '  builder: tcp(dst_port=25)\n'
+    'expected:\n'
+    '  bpf_action: {action}\n')
+
+  _SEQ = (
+    'name: seq\n'
+    'source_fw: |\n'
+    '  @xdp(eth0)\n'
+    '  default drop\n'
+    'sequence:\n'
+    '  - name: s\n'
+    '    builder: tcp(dst_port=80)\n'
+    '    expected: {{ bpf_action: {action} }}\n')
+
+  def _case(self, tmp_path, text):
+    from fwl import pkt
+    path = tmp_path / "c.pkt"
+    path.write_text(text)
+    return pkt.load(path)
+
+  def test_no_bpf_oracle_runs(self, tmp_path):
+    for text in (self._SINGLE, self._SEQ):
+      case = self._case(tmp_path, text.format(action="drop"))
+      result = runner.run_case(case, bpf=False)
+      assert [o.name for o in result.oracles] == ["spec", "interpreter"]
+      assert result.passed
+
+  def test_the_interpreter_still_decides(self, tmp_path):
+    for text in (self._SINGLE, self._SEQ):
+      case = self._case(tmp_path, text.format(action="allow"))
+      assert not runner.run_case(case, bpf=False).passed
+
+  def test_the_default_runs_all_three(self, tmp_path):
+    case = self._case(tmp_path, self._SINGLE.format(action="drop"))
+    names = [o.name for o in runner.run_case(case).oracles]
+    assert names == ["spec", "interpreter", "bpf"]
