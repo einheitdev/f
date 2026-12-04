@@ -949,7 +949,7 @@ class Agent:
       LOG.error("ipv6: the cluster is IPv6-only, and routing: tunnel needs "
                 "each node's IPv4 address (the tunnel's underlay is IPv4): "
                 "pods reach no pod on another node. Use routing: native "
-                "(docs/kubernetes.md)")
+                "(%s)", docs.url("kubernetes.md", "routing-between-nodes"))
     elif state == "only":
       LOG.info("ipv6: IPv6-only; pods get an IPv6 address only (podCIDR "
                "%s), policed, load-balanced and masqueraded",
@@ -984,7 +984,8 @@ class Agent:
                   "be next hops. Where the network routes the pod CIDRs "
                   "to their nodes (GKE VPC-native), set routes: \"0\" in "
                   "f-cni-config; elsewhere use routing: tunnel "
-                  "(docs/kubernetes.md)", which)
+                  "(%s)", which,
+                  docs.url("kubernetes.md", "routing-between-nodes"))
 
   @property
   def _tunnel(self):
