@@ -43,7 +43,7 @@ Quick map for readers familiar with v0.1:
 | Actions | `allow`, `drop`, `log`, `count <n>` | unchanged; available as Tier 2 statements |
 | Default rule | `default allow|drop` | unchanged (Tier 1 only) |
 
-A v0.1 program runs unchanged under the v0.2 compiler — modulo the `def`/`elif`/`else`/`icmp6`-as-identifier carve-out described above. The [Phase 1 corpus](../../f-knowlege-base/corpus/) is the regression oracle for this guarantee; any corpus case that uses one of those four words in a v0.1 identifier position (counter name, interface name) requires a one-time rename when the corpus is migrated to v0.2.
+A v0.1 program runs unchanged under the v0.2 compiler — modulo the `def`/`elif`/`else`/`icmp6`-as-identifier carve-out described above. The Phase 1 corpus, now [fwl/tests/corpus/](../fwl/tests/corpus/), is the regression oracle for this guarantee; any corpus case that uses one of those four words in a v0.1 identifier position (counter name, interface name) requires a one-time rename when the corpus is migrated to v0.2.
 
 ## Lexical Structure (delta from v0.1)
 
