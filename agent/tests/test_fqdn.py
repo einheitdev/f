@@ -356,12 +356,25 @@ class TestExplain:
     assert any("What DNS has told the pods is not modelled" in w
                for w in ex.caveats())
     # The answer rests on DNS, and the headline says so, not DROPPED.
-    assert rep.headline.startswith(
+    assert rep.headline == (
       "DEPENDS on DNS: shop/cli may send to 192.0.2.10 on tcp/443 only "
-      "while it holds a DNS answer giving that address for "
-      "www.example.com (FQDNPolicy shop/f0)")
+      "if a DNS answer it holds gives 192.0.2.10 for www.example.com "
+      "(FQDNPolicy shop/f0); explain cannot see the pod's DNS answers "
+      "and reads it as dropped")
+    assert "as here" not in rep.headline
     assert rep.depends_on_dns == [{"policy": "shop/f0", "rule": "egress[0]",
                                    "pattern": "www.example.com"}]
+
+  def test_a_cluster_address_does_not_depend_on_dns(self):
+    """A node's address is none a DNS name gave a pod: the headline is
+    the plain drop, not DEPENDS on DNS."""
+    c, ex = self._ex()
+    node = next(iter(c.nodes.values()))
+    rep = ex.explain(explain.resolve(c, ["pod", "shop/cli"]),
+                     explain.resolve(c, [f"{node.internal_ips[0]}:443/tcp"]))
+    assert rep.verdict == "dropped" and not rep.depends_on_dns
+    assert rep.headline.startswith("DROPPED by FQDNPolicy shop/f0 "
+                                   "(egress of shop/cli)"), rep.headline
 
   def test_a_port_no_fqdn_policy_allows_is_dropped(self):
     c, ex = self._ex()

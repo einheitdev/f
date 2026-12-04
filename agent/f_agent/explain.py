@@ -40,11 +40,13 @@ policy for every case of the NetworkPolicy truth tables.
 """
 
 import argparse
+import copy
 import dataclasses
 import ipaddress
 import json
 import os
 import re
+import socket
 import sys
 
 from f_agent import fqdn
@@ -316,11 +318,13 @@ class End:
   node: str | None = None
   port: int | None = None
   proto: str | None = None
+  # For a DNS name given as the destination: how it was resolved.
+  resolved: str = ""
 
   def label(self):
     """How the end is written in output."""
     if self.kind == "ip":
-      return self.address
+      return self.name or self.address
     return f"{self.kind} {self.name}"
 
 def _split_port(text):
@@ -342,16 +346,33 @@ def _split_port(text):
 def _family_of(address):
   return ipaddress.ip_address(address).version
 
-def resolve(cluster, words, family=None, want_port=False):
+def lookup(name, family=None):
+  """The first address the resolver here gives `name` (of `family`
+  when given), or None."""
+  af = {4: socket.AF_INET, 6: socket.AF_INET6}.get(family, socket.AF_UNSPEC)
+  try:
+    infos = socket.getaddrinfo(name, None, af, socket.SOCK_STREAM)
+  except (OSError, UnicodeError):
+    return None
+  for info in infos:
+    return ipaddress.ip_address(info[4][0].split("%", 1)[0]).compressed
+  return None
+
+def resolve(cluster, words, family=None, want_port=False, names=False,
+            resolver=lookup, where="here"):
   """An End from `--from` / `--to` words: `pod NS/NAME[:PORT/PROTO]`,
   `svc NS/NAME:PORT/PROTO` (a Service port by number or name),
   `node NAME[:PORT/PROTO]`, or `ADDRESS[:PORT/PROTO]` (a pod's or a
-  node's address is that pod or node)."""
+  node's address is that pod or node). With `names`, a word that is no
+  node, pod or address is a DNS name: `resolver(name, family)` gives
+  its address, as the resolver `where` (words: "by node n1's
+  resolver") answers; without, it is refused."""
   words = list(words)
   if not words:
     raise ExplainError("say which pod, Service, node or address")
   kind = words[0] if words[0] in ("pod", "svc", "service", "node",
                                   "ip") else None
+  explicit = kind is not None
   rest = " ".join(words[1:] if kind else words)
   kind = "svc" if kind == "service" else kind
   thing, port_t, proto = _split_port(rest)
@@ -382,6 +403,9 @@ def resolve(cluster, words, family=None, want_port=False):
     if not addr:
       raise ExplainError(f"pod {thing} has no address yet")
     return End("pod", thing, addr, pod.node, port, proto)
+  if kind == "node" and not explicit and thing not in cluster.nodes:
+    return _resolve_name(thing, port, proto, family, names, resolver,
+                         where)
   if kind == "node":
     if thing not in cluster.nodes:
       raise ExplainError(f"no node {thing}")
@@ -402,6 +426,22 @@ def resolve(cluster, words, family=None, want_port=False):
     if thing in tuple(svc.cluster_ips) + tuple(svc.cluster_ips6):
       return End("svc", svc.key, thing, None, port, proto)
   return End("ip", thing, thing, None, port, proto)
+
+def _resolve_name(name, port, proto, family, names, resolver, where):
+  """The End of a DNS name, resolved here; ExplainError when it may not
+  be one (`names` false: a source) or does not resolve."""
+  if not names:
+    raise ExplainError(
+      f"{name} is not a node, a pod (NS/NAME) or an address; a packet "
+      "comes from a pod, a node or an address")
+  address = resolver(name, family)
+  if not address:
+    raise ExplainError(
+      f"{name} is not a node, a pod (NS/NAME) or an address, and does "
+      f"not resolve {where}")
+  return End("ip", name, address, None, port, proto,
+             resolved=f"{name} resolved to {address} {where}; the DNS "
+             "answer a pod gets may differ")
 
 def _node_address(cluster, name, family):
   node = cluster.nodes[name]
@@ -496,6 +536,11 @@ class Hop:
   inp: dict | None = None
   out: dict | None = None
   note: str = ""
+  # The FirewallPolicies whose learned state (a table a `remember`
+  # writes, a rate limit's bucket) took part in this hook's decision:
+  # [{"policy", "state": ["ban", "rate"]}]. explain reads that state as
+  # empty, so such a hook is never exact.
+  learned: list = dataclasses.field(default_factory=list)
 
   @property
   def where(self):
@@ -569,6 +614,8 @@ class _NodeState:
     self.blocks = {}
     self.rules = {}
     lines = view.text.split("\n")
+    learned = learned_tables(fwl, program)
+    self.learned = learned
     for zp in program.programs:
       if not zp.hook.is_tc:
         continue
@@ -586,6 +633,9 @@ class _NodeState:
         fw = firewall.origin(lines, e["line"])
         if fw is not None:
           metas[i]["firewall"] = fw
+          state = learned_reads(fwl, r, learned)
+          if state:
+            metas[i]["learned"] = state
       if zp.default is not None:
         metas[fwl.drop_abi.RULE_DEFAULT] = {
           "index": "default", "line": zp.default.span.line,
@@ -617,6 +667,49 @@ class _NodeState:
         translate.UPLINK_ZONE))
     self.endpoints = tuple(eps)
     self.prov = _provenance(view, cluster)
+
+def _table_refs(node, out):
+  """Every TableRef under an AST node, into `out`."""
+  if isinstance(node, (list, tuple)):
+    for x in node:
+      _table_refs(x, out)
+    return out
+  if not dataclasses.is_dataclass(node) or isinstance(node, type):
+    return out
+  if type(node).__name__ == "TableRef":
+    out.append(node)
+  for f in dataclasses.fields(node):
+    _table_refs(getattr(node, f.name), out)
+  return out
+
+def learned_tables(fwl, program):
+  """{table: [the `remember` rules writing it]}: what the datapath
+  learns while it runs, which no file holds and explain cannot read."""
+  out = {}
+  for zp in program.programs:
+    for r in zp.rules:
+      t = getattr(r, "remember_table", None)
+      if r.action == fwl.ast.Action.REMEMBER and t is not None:
+        name = getattr(t, "resolved", "") or getattr(t, "name", t)
+        out.setdefault(name, []).append(r)
+  return out
+
+def learned_reads(fwl, rule, learned):
+  """What of the datapath's learned state decides `rule`: "ban" when
+  its condition reads a table a `remember` writes, "rate" when it is
+  `limited by rate_limit(...)`; [] for a rule that decides from the
+  packet and the tables' files alone. A rule that decides nothing
+  (`remember`, `count`, `log`) is not one: its state can only change
+  what a later rule says."""
+  if rule.action not in fwl.ast.TERMINAL_ACTIONS:
+    return []
+  out = []
+  reads = _table_refs(rule.condition, [])
+  if any((t.resolved or t.name) in learned for t in reads):
+    out.append("ban")
+  if rule.modifier is not None:
+    out.append("rate")
+  return out
 
 def _provenance(view, cluster):
   """The node's Provenance, from its own tables."""
@@ -718,6 +811,10 @@ class Explainer:
       addrs = tuple(a for a in (pod.ip, pod.ip6) if a)
       label = f"veth of {endpoint}"
     trace = []
+    # The state as this packet found it, for asking again with what the
+    # datapath may have learned (`_banned_drops`).
+    before = ((copy.deepcopy(st.ct), copy.deepcopy(st.nat),
+               copy.deepcopy(st.svc)) if st.learned else None)
     res = self.fwl.interpreter.evaluate_full(
       block, packet, conntrack=st.ct, nat=st.nat,
       table_data=st.view.tables, endpoint_ident=ident,
@@ -744,6 +841,15 @@ class Explainer:
       m["policy_id"] = f"0x{st.policy_id:08x}"
       hop.rule = m
     hop.checks, hop.why = self._reasons(st, metas, trace)
+    ban = (verdict != "drop" and before is not None and any(
+      "ban" in (metas.get(t["rule"]) or {}).get("learned", ())
+      for t in trace if t["kind"] == "rule")
+      and self._banned_drops(st, before, block, packet, ident, addrs,
+                             carried, tunnel_key))
+    hop.learned = _learned_of(metas, trace, ban)
+    if hop.learned:
+      hop.exact = False
+      hop.why.append(_learned_words(hop.learned, self._name(_src(packet))))
     if res.decided_by not in ("rule", "default"):
       hop.why.insert(0, _STAGES.get(res.decided_by, res.decided_by)
                      + _stage_detail(res))
@@ -755,6 +861,37 @@ class Explainer:
     if res.carried_ident is not None:
       hop.out["_carried"] = res.carried_ident
     return hop
+
+  def _banned_drops(self, st, before, block, packet, ident, addrs,
+                    carried, tunnel_key):
+    """Whether the hook would drop `packet` had the datapath learned
+    its addresses: each table a `remember` writes holding what that
+    `remember` would write for this packet (its source, as a rule like
+    `remember pkt.src_ip in banned` keeps it). `before` is the node's
+    (conntrack, NAT, Services) state as the packet found it, copied
+    again here: the node's own is never changed."""
+    interp = self.fwl.interpreter
+    tables = dict(st.view.tables)
+    for name, rules in st.learned.items():
+      entries = list(tables.get(name, ()))
+      for r in rules:
+        value = interp._packet_value(r.remember_key.name, packet)
+        if value is None:
+          continue
+        if r.remember_table.family == "ipv6":
+          entry = str(ipaddress.IPv6Address(interp._ipv6_to_int(value)))
+        else:
+          entry = interp._int_to_ipv4(interp._ipv4_to_int(value))
+        if entry not in entries:
+          entries.append(entry)
+      tables[name] = entries
+    res = interp.evaluate_full(
+      block, dict(packet), conntrack=copy.deepcopy(before[0]),
+      nat=copy.deepcopy(before[1]), table_data=tables,
+      endpoint_ident=ident, endpoint_addrs=addrs,
+      services=copy.deepcopy(before[2]),
+      endpoints=st.endpoints, carried_ident=carried, tunnel_key=tunnel_key)
+    return res.action.value == "XDP_DROP"
 
   def _reasons(self, st, metas, trace):
     """(checks, why) from a hook's trace: each rule evaluated, and in
@@ -1001,8 +1138,20 @@ class Explainer:
     else:
       why = ""
     both = " both ways" if len(rep.legs) > 1 else ""
-    return (f"ALLOWED{both}: {rep.src.label()} -> {rep.dst.label()}"
-            f"{_port_text(rep)}, {where}{why}")
+    unless = ""
+    hop = next((h for g in rep.legs for h in g.hops if h.learned), None)
+    if hop is not None:
+      learned = [x for g in rep.legs for h in g.hops for x in h.learned]
+      names = []
+      for x in learned:
+        if x["policy"] not in names:
+          names.append(x["policy"])
+      many = "FirewallPolicies" if len(names) > 1 else "FirewallPolicy"
+      unless = (f" unless {self._name(_src(hop.inp or {}))} is "
+                f"{_learned_verb(learned)} by {many} {', '.join(names)} "
+                "(learned state, not visible to explain)")
+    return (f"ALLOWED{both}{unless}: {rep.src.label()} -> "
+            f"{rep.dst.label()}{_port_text(rep)}, {where}{why}")
 
   def _drop_words(self, hop, rep):
     """(`by ...` or `DEPENDS on DNS: ...`, FQDNPolicy rules) for the
@@ -1018,8 +1167,8 @@ class Explainer:
                 if c.get("matched") and (c.get("policy") or {})
                 .get("isolated")), None)
     if pol is None:
-      why = (hop.why[0] if hop.why else
-             (hop.rule or {}).get("meaning") or hop.decided_by)
+      why = plain_why(hop.why[0] if hop.why else
+                      (hop.rule or {}).get("meaning") or hop.decided_by)
       return f"at {hop.node}, {hop.where}: {why}", []
     prov = self.state[hop.node].prov
     egress = pol["check"] == "egress"
@@ -1035,14 +1184,15 @@ class Explainer:
     what = f"{proto}/{port}" if port is not None else proto
     if egress:
       depends = self._fqdn_rules(prov, pol["subject"], proto, port)
-      if depends and not peers:
+      if depends and not peers and self._outside(address):
         names = sorted({d["pattern"] for d in depends})
         origins = sorted({d["policy"] for d in depends})
+        many = "FQDNPolicies" if len(origins) > 1 else "FQDNPolicy"
         return (f"DEPENDS on DNS: {subject} may send to {address} on "
-                f"{what} only while it holds a DNS answer giving that "
-                f"address for {', '.join(names)} (FQDNPolicy "
-                f"{', '.join(origins)}); with none, as here, it is "
-                "dropped", depends)
+                f"{what} only if a DNS answer it holds gives {address} "
+                f"for {' or '.join(names)} ({many} {', '.join(origins)}); "
+                "explain cannot see the pod's DNS answers and reads it "
+                "as dropped", depends)
     names = pol.get("isolated_by") or []
     many = len(names) > 1
     its = "their" if many else "its"
@@ -1054,6 +1204,17 @@ class Explainer:
       tail = f"{peer} on {what} is in none of {its} {field} rules"
     return (f"by {_policy_words(names)} ({direction} of {subject}): "
             f"{tail}", [])
+
+  def _outside(self, address):
+    """Whether `address` is outside the cluster: no pod's, node's or
+    Service's. Only such an address can be one a DNS name gave."""
+    if self._place(address)[0] != "ip":
+      return False
+    a = ipaddress.ip_address(address)
+    return not any(
+      ipaddress.ip_address(x) == a
+      for svc in self.cluster.services.values()
+      for x in tuple(svc.cluster_ips) + tuple(svc.cluster_ips6))
 
   def _fqdn_rules(self, prov, subject, proto, port):
     """The FQDNPolicy rules that let identity `subject` send `proto`
@@ -1112,8 +1273,9 @@ class Explainer:
       out.append(
         "What DNS has told the pods is not modelled: an address an "
         "FQDNPolicy allows is admitted only while a pod holds an answer "
-        "for it, and here no pod holds one. Such a destination reads as "
-        "refused unless some NetworkPolicy allows it by address.")
+        "for it, and explain cannot see the answers pods hold. Such a "
+        "destination reads as refused unless some NetworkPolicy allows "
+        "it by address.")
     exact = sorted(n for n, v in self.views.items() if v.exact)
     modelled = sorted(n for n, v in self.views.items() if not v.exact)
     if exact:
@@ -1128,6 +1290,44 @@ class Explainer:
                  "write there from the same cluster snapshot, not that "
                  f"node's own files; {numbering}.")
     return out
+
+def _learned_of(metas, trace, ban):
+  """The FirewallPolicies whose learned state could change a hook's
+  verdict, in the order met: [{"policy", "state"}]. A rule reading a
+  learned table counts when `ban` (the hook drops the packet once its
+  addresses are learned); a rate-limited rule when its condition
+  matched, so that only its bucket decides."""
+  out = {}
+  for t in trace:
+    if t["kind"] != "rule":
+      continue
+    m = metas.get(t["rule"]) or {}
+    if "learned" not in m or "firewall" not in m:
+      continue
+    states = [x for x in m["learned"]
+              if (x == "ban" and ban) or (x == "rate" and t["matched"])]
+    if not states:
+      continue
+    got = out.setdefault(m["firewall"]["policy"], [])
+    for x in states:
+      if x not in got:
+        got.append(x)
+  return [{"policy": p, "state": sorted(x)} for p, x in out.items()]
+
+def _learned_verb(learned):
+  """`banned`, `rate-limited` or `banned or rate-limited`."""
+  states = {s for x in learned for s in x["state"]}
+  return " or ".join(w for k, w in (("ban", "banned"),
+                                    ("rate", "rate-limited"))
+                     if k in states)
+
+def _learned_words(learned, who):
+  """A hook's why-line for its learned state."""
+  names = ", ".join(x["policy"] for x in learned)
+  many = "FirewallPolicies" if len(learned) > 1 else "FirewallPolicy"
+  return (f"unless {who} is {_learned_verb(learned)} by {many} {names}: "
+          "what the datapath has learned (bans, rate limits' counts) is "
+          "not visible to explain, which reads it as empty")
 
 def _firewall_meaning(fw):
   """The words for a FirewallPolicy's rule in the node's policy."""
@@ -1256,6 +1456,17 @@ def _plain(desc):
   """A Provenance description without its identity number."""
   return re.sub(r" \[\d+\]$", "", desc)
 
+_IDENT_NUMBER = re.compile(r" \[\d+\]")
+_ADMITTED_BY_ENTRY = re.compile(r"admitted by pol_(?:in|eg) entry \S+ from ")
+_NO_ENTRY = re.compile(r"no (?:pol_in|pol_eg|the policy table) entry admits ")
+
+def plain_why(text):
+  """A why-line in a reader's words: without identity numbers and the
+  policy tables' names and entries, which `-v` keeps."""
+  text = _IDENT_NUMBER.sub("", text)
+  text = _ADMITTED_BY_ENTRY.sub("admitted by ", text)
+  return _NO_ENTRY.sub("no NetworkPolicy rule admits ", text)
+
 def _policy_words(names):
   """`NetworkPolicy a/b`, `NetworkPolicies a/b, c/d and FQDNPolicy
   e/f` for Provenance.isolating's list."""
@@ -1282,6 +1493,12 @@ def _where(hop):
 # Output
 # ---------------------------------------------------------------------------
 
+def _mark(hop):
+  """`exact`, `modelled`, or why neither: learned state."""
+  if hop.learned:
+    return "not exact: learned state"
+  return "exact" if hop.exact else "modelled"
+
 def _leg_line(leg):
   """A leg's outcome in one line, without the rule's text."""
   hop = _dropping_hop(leg) if not leg.delivered else None
@@ -1296,16 +1513,18 @@ def format_report(rep, verbose=False):
   lines = [rep.headline or f"verdict: {rep.verdict.upper()}",
            f"{rep.src.label()} ({rep.src.address}) -> {rep.dst.label()} "
            f"({_addr_port(rep.dst.address, rep.port)}/{rep.proto})", ""]
+  if rep.dst.resolved:
+    lines.insert(2, f"({rep.dst.resolved})")
   if not verbose:
     for leg in rep.legs:
       lines.append(_leg_line(leg))
       for i, h in enumerate(leg.hops, 1):
-        mark = "exact" if h.exact else "modelled"
-        lines.append(f"  {i}. {h.node}, {h.where} [{mark}]: {h.verdict}")
+        lines.append(f"  {i}. {h.node}, {h.where} [{_mark(h)}]: "
+                     f"{h.verdict}")
         for t in h.translated:
           lines.append(f"       translated: {t}")
         for w in h.why:
-          lines.append(f"       - {w}")
+          lines.append(f"       - {plain_why(w)}")
       lines.append("")
     lines.append("-v: each hook's packet and rule, and what this answer "
                  "rests on")
@@ -1314,9 +1533,8 @@ def format_report(rep, verbose=False):
   for leg in rep.legs:
     lines.append(f"{leg.name}: {leg.outcome.upper()} -- {leg.detail}")
     for i, h in enumerate(leg.hops, 1):
-      mark = "exact" if h.exact else "modelled"
       lines.append(f"  {i}. {h.node} {h.zone} {h.hook} ({h.where}) "
-                   f"[{mark}]")
+                   f"[{_mark(h)}]")
       lines.append(f"       {h.packet}")
       for t in h.translated:
         lines.append(f"       translated: {t}")
@@ -1521,7 +1739,8 @@ def build_parser():
   ap.add_argument("--to", dest="dst", nargs="+", required=True,
                   metavar="WHAT",
                   help="pod NS/NAME:PORT/PROTO | svc NS/NAME:PORT/PROTO | "
-                  "node NAME:PORT/PROTO | ADDRESS:PORT/PROTO")
+                  "node NAME:PORT/PROTO | ADDRESS:PORT/PROTO | "
+                  "HOSTNAME:PORT/PROTO (resolved on the node)")
   ap.add_argument("--sport", type=int, default=DEFAULT_SPORT,
                   help=f"the source port (default {DEFAULT_SPORT})")
   ap.add_argument("--family", type=int, choices=(4, 6), default=None,
@@ -1537,7 +1756,7 @@ def build_parser():
   return ap
 
 def cli(argv=None, out=sys.stdout, err=sys.stderr, gather_fn=gather,
-        fwl=None):
+        fwl=None, resolver=lookup):
   """`f-agent explain`."""
   args = build_parser().parse_args(argv)
   try:
@@ -1548,8 +1767,11 @@ def cli(argv=None, out=sys.stdout, err=sys.stderr, gather_fn=gather,
     src = resolve(cluster, args.src, family)
     if family is None and src.kind == "ip":
       family = _family_of(src.address)
+    local = next((n for n, v in views.items() if v.exact), None)
     dst = resolve(cluster, args.dst, family or (
-      _family_of(src.address) if src.kind != "svc" else None))
+      _family_of(src.address) if src.kind != "svc" else None),
+      names=True, resolver=resolver,
+      where=f"by node {local}'s resolver" if local else "here")
     report = Explainer(cluster, views, fwl).explain(
       src, dst, sport=args.sport, reply=not args.no_reply)
   except ExplainError as exc:
@@ -1688,7 +1910,8 @@ def simulate_parser():
   return ap
 
 def simulate_cli(argv=None, out=None, err=None, gather_fn=gather,
-                 fwl=None, stdin=None, record_fn=default_firewall_record):
+                 fwl=None, stdin=None, record_fn=default_firewall_record,
+                 resolver=lookup):
   """`f-agent simulate`: 0 allowed, 1 not, 2 cannot answer.
   `record_fn()`: the last version of each FirewallPolicy that passed,
   as this node's agent recorded them (`firewall_record`)."""
@@ -1742,8 +1965,11 @@ def simulate_cli(argv=None, out=None, err=None, gather_fn=gather,
     src = resolve(cluster, args.src, family)
     if family is None and src.kind == "ip":
       family = _family_of(src.address)
+    local = next((n for n, v in views.items() if v.exact), None)
     dst = resolve(cluster, args.dst, family or (
-      _family_of(src.address) if src.kind != "svc" else None))
+      _family_of(src.address) if src.kind != "svc" else None),
+      names=True, resolver=resolver,
+      where=f"by node {local}'s resolver" if local else "here")
     report = Explainer(cluster, views, fwl).explain(
       src, dst, sport=args.sport, reply=not args.no_reply)
   except ExplainError as exc:

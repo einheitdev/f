@@ -845,6 +845,55 @@ def test_explain_names_the_firewall_policy_that_dropped(tmp_path):
     "pkt.src_ip in blocklist), delivered to shop/sshd at n1")
   assert "learned ban" in " ".join(ex.caveats())
 
+def test_explain_says_an_allow_rests_on_learned_state():
+  """explain reads a learned ban as empty: the headline says the answer
+  holds unless the source is banned, and the hook is not exact."""
+  c = cluster(fp())
+  ex = explain.Explainer(c, explain.model_views(c, translate.Config()))
+  rep = ex.explain(explain.resolve(c, ["pod", "shop/web"]),
+                   explain.resolve(c, ["pod", "shop/sshd:22/tcp"]))
+  assert rep.verdict == "allowed"
+  assert rep.headline.startswith(
+    "ALLOWED both ways unless shop/web is banned by FirewallPolicy "
+    "ssh-guard (learned state, not visible to explain): pod shop/web -> "
+    "pod shop/sshd:22/tcp"), rep.headline
+  hop = rep.legs[0].hops[-1]
+  assert hop.learned == [{"policy": "ssh-guard", "state": ["ban"]}]
+  assert not hop.exact
+  text = explain.format_report(rep)
+  assert "delivered to shop/sshd [not exact: learned state]: allow" in text
+  assert "[exact]" not in text
+  doc = rep.to_json()
+  assert doc["legs"][0]["hops"][-1]["learned"] == hop.learned
+  # The reply is delivered to shop/web, which ssh-guard does not
+  # select: nothing it learns can refuse it there.
+  assert not any(h.learned for h in rep.legs[1].hops)
+  # Nor anything to a pod the policy does not select.
+  other = ex.explain(explain.resolve(c, ["pod", "shop/sshd"]),
+                     explain.resolve(c, ["pod", "shop/web:80/tcp"]))
+  assert "unless" not in other.headline
+  assert not any(h.learned for g in other.legs for h in g.hops)
+
+def test_explain_names_a_rate_limit_as_learned_state():
+  limit = bare("""\
+    endpoints pods
+    @tc_egress(pods)
+    drop if pkt.proto == tcp and pkt.dst_port == 22
+      limited by rate_limit(5, per=src_ip)
+    allow
+    """, podSelector={"matchLabels": {"app": "sshd"}})
+  c = cluster(limit)
+  ex = explain.Explainer(c, explain.model_views(c, translate.Config()))
+  rep = ex.explain(explain.resolve(c, ["pod", "shop/web"]),
+                   explain.resolve(c, ["pod", "shop/sshd:22/tcp"]))
+  assert rep.headline.startswith(
+    "ALLOWED both ways unless shop/web is rate-limited by FirewallPolicy "
+    "p (learned state"), rep.headline
+  # Port 80 matches no rate-limited rule: the bucket decides nothing.
+  rep = ex.explain(explain.resolve(c, ["pod", "shop/web"]),
+                   explain.resolve(c, ["pod", "shop/sshd:80/tcp"]))
+  assert "unless" not in rep.headline
+
 NO_TELNET = textwrap.dedent("""\
   endpoints pods
   @tc_egress(pods)

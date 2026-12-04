@@ -24,6 +24,7 @@ import io
 import ipaddress
 import json
 import pathlib
+import re
 
 import pytest
 
@@ -230,8 +231,13 @@ def test_a_named_drop_is_named_by_its_policy():
   assert "forward: DROPPED at n2, sent by y/a" in text
   # The rule's text and the footer are -v's.
   assert "line " not in text and "what this rests on" not in text
+  # So are the identity numbers and the policy tables (since 0.13).
+  assert not re.search(r"\[\d+\]", text), text
+  assert "pol_in" not in text and "pol_eg" not in text
+  assert "no NetworkPolicy rule admits y/a on tcp/80" in text
   text = explain.format_report(rep, verbose=True)
   assert text.splitlines()[0] == rep.headline
+  assert re.search(r"y/a \[\d+\]", text) and "no pol_in entry" in text
   assert "dropped at n2 pods tc_ingress, rule" in text
   assert "n2 pods tc_ingress (sent by y/a)" in text
   assert "what this rests on:" in text
@@ -486,6 +492,54 @@ def _cluster():
 def test_resolve(words, want):
   e = explain.resolve(_cluster(), words)
   assert (e.kind, e.name, e.address, e.node, e.port, e.proto) == want
+
+def test_plain_why():
+  assert explain.plain_why(
+    "the receiver's ingress NetworkPolicy: x/a [262] is isolated for "
+    "ingress by x/p; admitted by pol_in entry 262/263/tcp/80 from x/p "
+    "ingress[0]") == (
+    "the receiver's ingress NetworkPolicy: x/a is isolated for ingress by "
+    "x/p; admitted by x/p ingress[0]")
+
+def test_a_dns_name_is_resolved_and_said_so():
+  seen = []
+
+  def resolver(name, family):
+    seen.append((name, family))
+    return "93.184.215.14"
+  e = explain.resolve(_cluster(), ["example.org:80/tcp"], 4, names=True,
+                      resolver=resolver, where="by node n1's resolver")
+  assert seen == [("example.org", 4)]
+  assert (e.kind, e.name, e.address, e.port) == (
+    "ip", "example.org", "93.184.215.14", 80)
+  assert e.label() == "example.org"
+  assert e.resolved == ("example.org resolved to 93.184.215.14 by node "
+                        "n1's resolver; the DNS answer a pod gets may differ")
+
+def test_a_dns_name_that_does_not_resolve_or_sends_is_refused():
+  c = _cluster()
+  with pytest.raises(explain.ExplainError,
+                     match="not a node, a pod .* does not resolve here"):
+    explain.resolve(c, ["example.invalid:80/tcp"], names=True,
+                    resolver=lambda n, f: None)
+  with pytest.raises(explain.ExplainError, match="a packet comes from"):
+    explain.resolve(c, ["example.org"])
+  # A node's name is the node, dots or not.
+  assert explain.resolve(c, ["n1"], names=True,
+                         resolver=lambda n, f: "1.2.3.4").kind == "node"
+
+def test_the_cli_says_how_it_resolved_a_name():
+  c = _cluster()
+  views = explain.model_views(c, translate.Config())
+  out = io.StringIO()
+  rc = explain.cli(["--from", "pod", "x/a", "--to", "example.org:443/tcp"],
+                   out=out, gather_fn=lambda _a: (c, views),
+                   resolver=lambda n, f: "203.0.113.9")
+  text = out.getvalue()
+  assert rc == 0, text
+  assert "pod x/a -> example.org:443/tcp" in text.splitlines()[0]
+  assert ("(example.org resolved to 203.0.113.9 here; the DNS answer a "
+          "pod gets may differ)") in text
 
 def test_resolve_a_service_port_by_name_and_number():
   c = _cluster()
