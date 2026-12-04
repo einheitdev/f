@@ -3083,6 +3083,34 @@ The interpreter models this section (`interpreter.dsr_in`, `dsr_send`, `_svc_dir
 
 They cannot prove that the backend's node delivers the packet, that the reply reaches the client from there, or the agent's tables. `tests/system/test_dsr.py` runs two nodes' real `fd` and a client on one L2: a NodePort answered by node B straight to the client, the client's address seen by the pod, 1 MB with none of it sent by node A, UDP, and the `snat_remote` way once node B is out of the set -- 8/8 under tcx and clsact.
 
+## XDP NodePort -- designed, not built
+
+Today a NodePort, LoadBalancer or externalIP packet is translated at the uplink's tc hooks: the driver has built an skb, GRO has run, and the packet is one of everything the node's stack receives. Translating a flow whose backend is on another node in XDP instead -- before the skb exists, and sent on from there -- is what Cilium calls NodePort acceleration. f is an XDP-first datapath (the rig forwards with a FIB lookup per packet at 3.87 Mpps at 64 bytes, docs/performance.md), so the part to design is not XDP; it is keeping the one translation the three oracles verify the only translation there is.
+
+### Construct
+
+```
+endpoints uplink { services = services source_check = off snat_remote = on dsr = dsr_peers accelerate = xdp }
+```
+
+`accelerate = xdp` (needs `snat_remote`) gives the zone a third object, `uplink.xdp.bpf.o`, which `fd` attaches to the uplink's XDP hook in driver mode when it attaches the endpoint, and not at all where the driver refuses (generic XDP runs after the skb is built, and would only add work): the tc objects then do everything, exactly as without the attribute. f-agent sets it from `nodeport-acceleration: xdp` in `f-cni-config`.
+
+### Semantics
+
+The XDP object takes a packet only where the whole of what the tc objects would do to it is known to be the same; everything else is `XDP_PASS`, and the tc objects run on it unchanged.
+
+1. **Taken:** an untagged IPv4 TCP or UDP packet with no options, not a fragment, that is (a) a packet to a frontend whose backend -- remembered (`fwl_svc_fwd`) or chosen by the same selection, affinity and origins as the tc translation, on the same maps -- is not local, or (b) the reply of a `snat_remote` flow (`fwl_nat` DNAT mapping to an address that is not local). (a) is translated as `fwl_svc_xlate` translates it, given the zone's address (snat) or the option (DSR) as `fwl_svc_remote` would, the zone's `@tc_ingress` rules evaluated on it in between (the same rule body, compiled for the XDP target, which is the emitter's native one), conntrack created as the rules create it, and sent with `bpf_fib_lookup` and `bpf_redirect` (`XDP_TX` when the route leaves by the same interface). (b) is translated back by the masquerade reverse and given its frontend by the Services reverse, and sent the same way.
+2. **Passed:** everything else -- a local backend, a packet to no frontend, ICMP and its errors, fragments, IPv6 (until the same is done over `services6`), a SYN the option would make too big, a packet whose FIB lookup does not succeed (no neighbour: the tc path's `bpf_redirect_neigh` has no XDP equivalent), and every packet while the zone's `@tc_egress` block could drop a forwarded packet. An XDP redirect does not pass the egress interface's tc hook, so the `@tc_egress` rules would be skipped; the analyzer therefore enables the fast path only when that block is `allow` alone (the agent's own, and any FirewallPolicy with no uplink egress block), and the object passes everything otherwise.
+3. **Checksums** are the XDP NAT's incremental updates (RFC 1624): a frame from a NIC carries full checksums, so the tc path's `CHECKSUM_PARTIAL` care does not apply; the DSR option is inserted with `bpf_xdp_adjust_head` and a move of the 34 bytes of Ethernet and IPv4 header.
+
+### What the oracles prove
+
+The property is equivalence: for every packet and state, **the XDP object followed (on `XDP_PASS`) by the tc ingress object leaves the packet, the verdict, the maps and the stats exactly as the tc object alone does**, the send standing for the tc path's redirect. The corpus is the existing one: every case of `33_services`, `34_masquerade`, `40_origins`, `41_affinity`, `45_tuple_reuse` and `50_dsr` on the uplink runs a second time through the XDP object then the tc object on the BPF oracle (both under `BPF_PROG_TEST_RUN`, on shared maps, as a sequence's two hooks already are) and must agree with the interpreter's tc model; planted defects (a skipped rule, a selection on other maps, a checksum, an egress block that drops ignored) must go red. The attach -- driver mode, refusal, the incumbent rule, reload -- is `fd`'s, tested against a fake kernel and in namespaces (veth has driver-mode XDP).
+
+### Why it is not in this version
+
+It is a new object kind with its own attach path in `fd`, the rule body compiled a second time for the uplink, and an equivalence oracle over six corpus groups: larger than direct server return, which removes the first node from the reply path altogether and needed none of that. DSR shipped first; this is the next step for the `snat` mode and for the forward leg of DSR. What it saves was not measured: the tc NodePort program's own cost is in docs/performance.md, the skb and the stack around it are what XDP would save, and that needs the build to be measured honestly.
+
 ## Drop events -- why a pod's packet was dropped
 
 A counter says how many packets a policy dropped; it cannot say whose. An endpoints zone declared with `drop_events` has its tc programs record each packet a rule or the zone's default drops, with the rule, the program and the packet, into one ring buffer for the bundle, so a consumer -- `fd`, and through it f-agent on a Kubernetes node -- can say which pod's packet to which pod was refused, by what. The log action (§ 6.8) is not this: it is a rule of its own, evaluated beside the drop, and its record names neither the hook nor an IPv6 address.

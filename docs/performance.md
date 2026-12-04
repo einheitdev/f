@@ -206,6 +206,24 @@ Seconds, median (min-max) of five; the batches once each:
 
 Calico's 9-10 s at every count is kube-proxy's: GKE runs it with `--iptables-min-sync-period=10s`, so a change waits for the next sync. f was the quickest up to 1,000 Services and the slowest of the two eBPF datapaths at 4,000 ([3. below](#what-f-does-worse)). The batch rows are dominated by the control plane -- creating the Services through the API server, and the EndpointSlice controller filling them -- rather than by the CNI, and should not be read as a comparison of the three.
 
+### Direct server return for NodePorts
+
+`nodeport-mode: dsr` ([kubernetes.md](kubernetes.md#direct-server-return-for-nodeports)) against the default `snat`, for a NodePort whose backend is on the other node. Measured in network namespaces on the development workstation (Linux 6.12, 20 CPUs), not on the rig and not across a real network: two nodes and a client on one bridge, each node running the real `fd` with the agent's policy, the client downloading 1 MB 50 times through node A's NodePort from the backend on node B (`tests/perf/nodeport_dsr_cost.py`). Program runs and their time are the kernel's own statistics (`BPF_ENABLE_STATS`, held only for the run); bytes are counted on the bridge by the IP header's length. veth hands the programs GSO-sized packets, so a run is about 25 KB here, not one MTU: compare the two modes, not the runs with a NIC's.
+
+| per 50 MB answered, tcx | node A: bytes sent | node A: tc program runs (ingress / egress) | node A: BPF time | node B: tc program runs | node B: BPF time |
+|---|---|---|---|---|---|
+| `snat` | 50.3 MB | 1,951 / 1,949 | 4.0 ms | 1,950 / 1,948 | 2.3 ms |
+| `dsr` | **59 KB** | 897 / 890 | 1.2 ms | 2,040 / 2,033 | 1.6 ms |
+
+With clsact the same shape: node A sent 50.8 MB under `snat` and 57 KB under `dsr`, its programs ran 2,073 / 2,071 times against 869 / 861.
+
+- **Node A leaves the reply path.** Under `dsr` it sends only the client's own packets on (the ACKs of a download), 0.1% of what it sends under `snat`, and runs its uplink programs for the forward direction alone. Under `snat` every byte of the answer crosses the network twice and node A forwards it; under `dsr` node B sends it straight to the client. The functional proof is `tests/system/test_dsr.py` (8/8 under tcx and clsact: node A's switch port carries no frame from the frontend) and `tests/e2e/kind_dsr.py` on kind (the backend sees a client that is no node through a `Cluster` NodePort on the other node, TCP and UDP).
+- **What a packet costs at the uplink.** The ingress program that translates a NodePort packet and sends it on by the FIB ran 0.8-1.8 us per (GSO) run here, in either mode and between runs; the option costs nothing measurable beside the FIB lookup and redirect, and it is added to a SYN and to UDP datagrams only. On node B, reading the option and recording the reverse entry is part of the 0.56-0.59 us its ingress program takes per run with `dsr`. These are workstation numbers with frequency scaling and other load; the ratios are what to take from them.
+- **Latency** of a whole fetch (connect, request, answer, close) over the bridge was the same in both modes within noise, 27-29 us median over 200 fetches; a namespace bridge has no wire to save. On a real network the saving is the second crossing of the reply, and node A's CPU.
+- **The masquerade ceiling goes for these flows.** Under `snat` a node holds a mapping and a masquerade port per flow it sends on: 4,096 concurrent flows per backend address and port (`rig-evidence/FLOW_RATE_2026-08-23.md`). Under `dsr` it holds none.
+
+**XDP NodePort acceleration was not built** (docs/FWL_V04_SPEC.md § XDP NodePort, designed, not built), so there is no XDP-against-tc figure for a NodePort. The tc ingress program's own cost is the row above; what XDP would save is the skb and the stack before tc, which only the build can measure honestly. For scale, f's XDP forwarding on the rig, a FIB lookup per packet, runs at 3.87 Mpps at 64 bytes ([above](#performance)).
+
 ### What f does worse
 
 Four things this benchmark found in 0.8.1, as measured then. The first three are fixed on master and were measured again on GKE ([Rerun before 0.8.2](#rerun-before-082)); the fourth was not looked at again.
