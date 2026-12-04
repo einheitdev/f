@@ -3,6 +3,7 @@
 No compiler and no docker here: every step is driven through a runner
 that records the commands and answers them as told.
 """
+import re
 import sys
 from pathlib import Path
 
@@ -103,14 +104,23 @@ def test_the_health_probe_must_fail_without_fd(tmp_path):
     build.step_image(FakeRunner(), opts(tmp_path))
   with pytest.raises(build.StepFailed):
     build.step_image(FakeRunner(fail={"fctl health": 1}), opts(tmp_path))
-def test_a_tag_that_disagrees_with_version_is_refused(tmp_path):
+def test_a_tag_that_disagrees_with_version_is_refused(
+    tmp_path, monkeypatch):
   """Artifacts named one version must not contain another."""
-  version = (build.REPO / "VERSION").read_text().strip()
-  build.step_tag_check(FakeRunner(),
-                       opts(tmp_path, release_tag=f"v{version}"))
+  monkeypatch.setattr(build, "read_version", lambda: "0.12.0")
+  build.step_tag_check(FakeRunner(), opts(tmp_path, release_tag="v0.12.0"))
   with pytest.raises(build.StepFailed, match="does not match"):
     build.step_tag_check(FakeRunner(),
                          opts(tmp_path, release_tag="v999.0.0"))
+def test_a_development_version_is_never_released(tmp_path, monkeypatch):
+  """Master's X.Y.Z-dev must not be published, even under its own tag."""
+  monkeypatch.setattr(build, "read_version", lambda: "0.12.0-dev")
+  for tag in ("v0.12.0-dev", "v0.12.0"):
+    with pytest.raises(build.StepFailed, match="development version"):
+      build.step_tag_check(FakeRunner(), opts(tmp_path, release_tag=tag))
+def test_the_repository_version_is_semver():
+  """Helm takes the chart's version only as SemVer; CMake the numbers."""
+  assert re.fullmatch(r"\d+\.\d+\.\d+(-dev)?", build.read_version())
 def test_checksums_are_in_sha256sum_form(tmp_path):
   """`sha256sum -c SHA256SUMS` is how a user checks a download."""
   (tmp_path / "a.deb").write_bytes(b"x")

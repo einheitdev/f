@@ -142,10 +142,12 @@
 # f_agent_firewall_policies, `kubectl f status`). `kubectl f policy test`
 # runs the same check offline. docs/kubernetes.md, "FirewallPolicy".
 #
-# Images: replace ghcr.io/einheitdev/f:0.11.0 and f-compiler:0.11.0 with what
-# `ci/build.py image` built (and `kind load docker-image`ed) or the
-# release workflow pushed. The agent runs in the compiler image because
-# it compiles; fd's image carries no compiler.
+# Images: ghcr.io/einheitdev/f and f-compiler, tagged VERSION. Between
+# releases VERSION is X.Y.Z-dev, which no registry has: replace them
+# with what `ci/build.py image` built (and `kind load docker-image`ed),
+# or use a release's manifest, whose tags the release workflow pushed.
+# The agent runs in the compiler image because it compiles; fd's image
+# carries no compiler.
 # FQDNPolicy: egress to DNS names (f_agent/fqdn.py; docs/kubernetes.md,
 # "Egress to DNS names"). Namespaced, like a NetworkPolicy, and combined
 # with them: the pods it selects are isolated for egress, and may reach
@@ -550,7 +552,7 @@ spec:
       terminationGracePeriodSeconds: 30
       initContainers:
         - name: install-cni
-          image: ghcr.io/einheitdev/f:0.11.0
+          image: ghcr.io/einheitdev/f:0.12.0-dev
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "-ec"]
           # Rename into place: a runtime execing the plugin mid-copy
@@ -578,7 +580,7 @@ spec:
             - name: cni-bin
               mountPath: /host/opt/cni/bin
         - name: mount-bpffs
-          image: ghcr.io/einheitdev/f:0.11.0
+          image: ghcr.io/einheitdev/f:0.12.0-dev
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "-ec"]
           # A node whose /sys/fs/bpf is not a bpffs (a kind node, a
@@ -606,7 +608,7 @@ spec:
         # sends on to a pod here. Privileged: /proc/sys is read-only
         # otherwise, and the agent's container stays unprivileged.
         - name: wireguard
-          image: ghcr.io/einheitdev/f-compiler:0.11.0
+          image: ghcr.io/einheitdev/f-compiler:0.12.0-dev
           imagePullPolicy: IfNotPresent
           command: ["/usr/bin/f-agent", "--prepare-wireguard"]
           env:
@@ -623,7 +625,7 @@ spec:
           securityContext:
             privileged: true
         - name: bootstrap
-          image: ghcr.io/einheitdev/f-compiler:0.11.0
+          image: ghcr.io/einheitdev/f-compiler:0.12.0-dev
           imagePullPolicy: IfNotPresent
           command: ["/usr/bin/f-agent", "--bootstrap"]
           env:
@@ -643,7 +645,7 @@ spec:
               mountPath: /tmp
       containers:
         - name: fd
-          image: ghcr.io/einheitdev/f:0.11.0
+          image: ghcr.io/einheitdev/f:0.12.0-dev
           imagePullPolicy: IfNotPresent
           args: ["/usr/bin/fd", "-c", "/etc/f/fd.yaml", "run"]
           securityContext:
@@ -715,7 +717,7 @@ spec:
               cpu: 100m
               memory: 64Mi
         - name: agent
-          image: ghcr.io/einheitdev/f-compiler:0.11.0
+          image: ghcr.io/einheitdev/f-compiler:0.12.0-dev
           imagePullPolicy: IfNotPresent
           command: ["/usr/bin/f-agent"]
           env:
