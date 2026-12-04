@@ -1,26 +1,49 @@
 # f — documentation
 
+## Start here
+
+- **Kubernetes**, f as a cluster's CNI: [try it on kind in 5 minutes](quickstart-kind.md), then the [Kubernetes guide](kubernetes.md).
+- **Appliance or firewall**, f on a board or a Debian server: [first hour (appliance)](first-hour.md), then [install.md](install.md).
+
+Words you do not know are in the [glossary](glossary.md).
+
 Two audiences, and they want opposite things. Somebody commissioning a box wants one path with no choices on it. Somebody writing policy at two in the morning wants the exact meaning of one construct and nothing else. Mixing those in one file means the first reader drowns and the second cannot find anything, so they are separate here.
 
-## Start here
+## Kubernetes
 
 | If you are… | Read |
 |---|---|
-| putting the software on a board | [install.md](install.md) — image or bare Debian, to a box passing traffic |
+| trying f for the first time | [quickstart-kind.md](quickstart-kind.md) — a kind cluster, f installed and tested, then a NetworkPolicy, an FQDNPolicy and a FirewallPolicy |
+| installing, configuring or operating it | [kubernetes.md](kubernetes.md) — install options, every `f-cni-config` setting, upgrade, removal, limits |
+| on Google Kubernetes Engine | [gke.md](gke.md) — the install, step by step, and what was verified there |
+| on Amazon EKS | [eks.md](eks.md) — the install, step by step, and what was verified there |
+| asking what a packet would meet, and which policy decides | [explain.md](explain.md) and [simulate.md](simulate.md) |
+| watching it | [observability.md](observability.md) — metrics, drops with the pods named, flow records |
+| giving LoadBalancers their addresses | [loadbalancer.md](loadbalancer.md) |
+| asking whether it passes the upstream suites | [conformance.md](conformance.md) |
+| asking how it works inside | [kubernetes-internals.md](kubernetes-internals.md) — the design, and the evidence |
+
+## The appliance
+
+| If you are… | Read |
+|---|---|
 | putting a box on a bench for the first time | [first-hour.md](first-hour.md) — one path, box to a testnet that browses |
+| putting the software on a board | [install.md](install.md) — image or bare Debian, to a box passing traffic |
 | wondering *why* it is shaped like this | [concepts.md](concepts.md) — ports, interfaces, zones, services, and what the datapath does |
-| learning to write policy | [fwl/](fwl/README.md) — a progression from `allow`/`drop` to NAT and helpers |
 | trying to do one specific thing | [howto/](howto/) — recipes, in the words you would use to ask for them |
 | holding an error code | [reference/error-codes.md](reference/error-codes.md) |
 | looking for a command | [reference/cli.md](reference/cli.md) |
 | looking for a config key | [reference/system-yaml.md](reference/system-yaml.md) |
 | in trouble | [recovery.md](recovery.md) — the ways this has actually gone wrong, and what to do |
-| running f as a Kubernetes cluster's CNI | [kubernetes.md](kubernetes.md) — f-cni, f-agent, NetworkPolicy, and what is not done yet |
-| running f as the CNI of a Google Kubernetes Engine cluster | [gke.md](gke.md) — the install, step by step, and what was verified there |
-| asking how fast it is | [performance.md](performance.md) — RFC 2544 on the rig, against appliances, and the tuning that mattered |
+| running it in a container | [container.md](container.md) |
+
+## Both
+
+| If you are… | Read |
+|---|---|
+| learning to write policy | [fwl/](fwl/README.md) — a progression from `allow`/`drop` to NAT and helpers |
+| asking how fast it is | [performance.md](performance.md) — the firewall on a bench rig, and the CNI against GKE's own and Cilium |
 | building it, running it from a checkout, or running the tests | [building.md](building.md) |
-| running f as the CNI of an Amazon EKS cluster | [eks.md](eks.md) — the install, step by step, and what was verified there |
-| asking what a packet would meet, and which policy decides | [explain.md](explain.md) and [simulate.md](simulate.md) — fwl's interpreter over every hook, with FirewallPolicies proposed |
 
 ## The FWL language
 
@@ -31,8 +54,16 @@ The specifications are the reference, and stay the authority on meaning: [FWL_V0
 ## Other documents
 
 - [IPV6_STANCE.md](IPV6_STANCE.md) — what `off`, `ra` and `full` mean per zone, and why `full` is refused today.
-- [PKT_V01_SPEC.md](PKT_V01_SPEC.md), [PKT_V02_SPEC.md](PKT_V02_SPEC.md) — the `.pkt` test-case format the three-oracle harness runs.
+- [PKT_V01_SPEC.md](PKT_V01_SPEC.md), [PKT_V02_SPEC.md](PKT_V02_SPEC.md) — the `.pkt` test-case format the [three oracles](glossary.md#the-three-oracles) run.
+- `RELEASE_v<version>.md` — each release's notes.
+
+## Working on f
+
+Not user documentation: how the project itself is developed.
+
 - [F_DEVELOPMENT_METHODOLOGY.md](F_DEVELOPMENT_METHODOLOGY.md) — how this codebase is worked on.
+- [design/](design/README.md) — historical design notes, kept for their reasoning.
+- `CLAUDE.md` at the repository root — orientation for coding agents.
 
 ## The rule these pages are written under
 

@@ -2,11 +2,48 @@
 
 **A firewall you program, not configure.** f is an eBPF/XDP firewall and a Kubernetes CNI. You write policy in FWL, a small language that reads like what you mean; f compiles it to BPF and swaps it into the kernel without dropping a packet or a connection.
 
+- **Kubernetes:** f as your cluster's network and NetworkPolicy, kube-proxy optional. [Try it on kind in 5 minutes](docs/quickstart-kind.md).
+- **Firewall appliance:** f on a small board or a Debian server, in front of a network. [First hour (appliance)](docs/first-hour.md).
+
+## Why f on Kubernetes
+
+- **Policy as tested code.** A [FirewallPolicy](docs/kubernetes.md#firewallpolicy-policy-written-in-fwl) is an FWL program with its own `.pkt` tests. Every node runs the tests before it enforces the policy, and a version that fails never reaches the datapath. `kubectl f policy test` runs the same check in CI.
+- **"Why" before the packet exists.** `kubectl f explain` and `kubectl f simulate` say what would happen to a packet and which policy decides, including with policies you have not applied yet. They run the same interpreter that f's tests hold to the datapath. See [explain.md](docs/explain.md).
+- **Egress to DNS names, with no proxy.** An [FQDNPolicy](docs/kubernetes.md#egress-to-dns-names-fqdnpolicy) allows `api.example.com`; each node's datapath learns the addresses from the DNS answers its pods receive.
+- **Bans and rate limits learned in the datapath.** A source that crosses a rate is remembered in a kernel table and refused from then on, with nothing in userspace on the packet path.
+- **Measured lighter than Cilium.** Against upstream Cilium 1.20.5 on GKE, f used a third of the memory, had a lower p99 latency across nodes, and programmed Services faster, on every cluster. Which datapath is faster overall is not settled: the clusters differed by more than the CNIs did. [The comparison](docs/performance.md#f-090-against-upstream-cilium), with what f does worse.
+
+It replaces the CNI and kube-proxy: pod networking, NetworkPolicy, Services of every type, masquerade, IPv4 and IPv6, and WireGuard between nodes. Upstream conformance with 0.11.0, passed / failed ([conformance.md](docs/conformance.md)):
+
+| suite | kind | GKE | EKS |
+|---|---|---|---|
+| NetworkPolicy | 46 / 0 | 45 / 0 | 46 / 0 |
+| Services | 47 / 0 | 47 / 0 | 47 / 1 |
+| DualStack | 22 / 0 | not run | not run |
+
+One agent has kept up with 8,000 simulated nodes; at 5,000, a new Service answers in 0.6 s and a NetworkPolicy is in force in 0.13 s ([cluster size](docs/performance.md#cluster-size-one-agent-against-8000-nodes-kwok)).
+
+## Try it in 5 minutes
+
+On a machine with Docker, [kind](https://kind.sigs.k8s.io/), kubectl and [pipx](https://pipx.pypa.io/):
+
+```
+$ curl -fsSLO \
+    https://raw.githubusercontent.com/einheitdev/f/master/deploy/kind/kind.yaml
+$ kind create cluster --config kind.yaml        # no CNI, no kube-proxy
+$ pipx install \
+    "git+https://github.com/einheitdev/f@v0.11.0#subdirectory=kubectl-f"
+$ kubectl f install --platform kind
+$ kubectl f connectivity test
+```
+
+The [quickstart](docs/quickstart-kind.md) walks through it with the output you should see, a fix for kind's "too many open files", and then a NetworkPolicy, an FQDNPolicy and a FirewallPolicy.
+
+## The firewall
+
 ![f against pfSense appliances: bidirectional L3 forwarding at IMIX, and through a 10,000-entry blocklist](docs/img/throughput-vs-appliances.png)
 
 A 200 EUR board running f forwards 10 GbE in both directions, in the range of appliances that cost three to eight times as much, and twice as fast as them through a 10,000-entry blocklist. [Performance](docs/performance.md).
-
-## Policy in a few lines
 
 **Ban anyone who knocks on the telnet port, everywhere, for an hour.** Learned in the kernel at line rate: no log parser, no fail2ban.
 
@@ -53,42 +90,27 @@ drop if pkt.src_ip in blocklist
 default allow
 ```
 
-More in [`fwl/examples/`](fwl/examples), and a learning path in the [FWL guide](docs/fwl/README.md).
-
-## Kubernetes
-
-f replaces the CNI and kube-proxy: pod networking, NetworkPolicy, Services of every type, masquerade, IPv4 and IPv6, WireGuard between nodes, egress to DNS names learned in the datapath with no proxy (`FQDNPolicy`), and cluster policy written in FWL that must pass its own tests before it is enforced (`FirewallPolicy`). Upstream conformance with 0.11.0 on kind, GKE and EKS, passed / failed:
-
-| suite | kind | GKE | EKS |
-|---|---|---|---|
-| NetworkPolicy | 46 / 0 | 45 / 0 | 46 / 0 |
-| Services | 47 / 0 | 47 / 0 | 47 / 1 |
-| DualStack | 22 / 0 | not run | not run |
-
-On three identical GKE clusters f 0.8.1 had lower pod-to-pod latency and a higher connection rate than Dataplane V2 and Calico, and did not enforce 101 NetworkPolicies on one pod. Measured again before 0.8.2, f enforces 101 and 1,001 of them at no measurable cost, and makes a new Service answer in 0.3 s with 4,000 others: [measured, with what it does worse](docs/performance.md#kubernetes-cni).
-
-Against upstream Cilium 1.20.5 on GKE (f 0.9.0, two clusters measured at the same time), f had a lower p99 latency across nodes, a third of the memory and faster Service programming on every cluster. Its higher connection rate was mostly Cilium's Hubble, on by default; with Hubble off the two clusters disagreed by more than the CNIs did, so which datapath is faster is not settled: [the comparison](docs/performance.md#f-090-against-upstream-cilium). One agent kept up with 8,000 simulated nodes (240,000 pods), and since 0.11 translates only what changed: at 5,000 nodes a new Service answers in 0.6 s and a NetworkPolicy is in force in 0.13 s ([cluster size](docs/performance.md#cluster-size-one-agent-against-8000-nodes-kwok)).
-
-![TCP_RR p50 latency and TCP_CRR rate per path, f 0.9.0 against Cilium 1.20.5](docs/img/cni-vs-cilium.png)
-
-[Kubernetes guide](docs/kubernetes.md) · [GKE](docs/gke.md) · [EKS](docs/eks.md) · [conformance](docs/conformance.md) · [metrics](docs/observability.md)
+More in [`fwl/examples/`](fwl/examples), and a learning path in the [FWL guide](docs/fwl/README.md). The same language runs in a [FirewallPolicy](docs/kubernetes.md#firewallpolicy-policy-written-in-fwl) on Kubernetes.
 
 ## Install
 
-- **Debian 13:** `sudo apt install ./f-firewall_<version>-1_amd64.deb` from the [latest release](https://github.com/einheitdev/f/releases/latest), then [docs/install.md](docs/install.md).
-- **Kubernetes:** on a cluster with no CNI (kind, GKE Standard or EKS),
+The latest release is [0.11.0](https://github.com/einheitdev/f/releases/latest). `master` is ahead of it and is not a release: install from a release, as below.
+
+- **Kubernetes:** `kubectl f`, the kubectl plugin, pinned to the release. Use pipx (or a virtual environment): plain `pip install` fails on Debian, Ubuntu and other distributions with `externally-managed-environment`. `kubectl-f` must be on your `PATH` (`pipx ensurepath`), and `kubectl f --version` should print the release you installed, since `kubectl f install` deploys the images of its own version.
 
   ```
-  pip install "git+https://github.com/einheitdev/f#subdirectory=kubectl-f"
-  kubectl f install --platform kind      # or gke, eks; --encryption wireguard
-  kubectl f status
-  kubectl f connectivity test
+  $ pipx install \
+      "git+https://github.com/einheitdev/f@v0.11.0#subdirectory=kubectl-f"
+  $ kubectl f --version
+  kubectl-f 0.11.0
+  $ kubectl f install --platform kind      # or gke, eks
   ```
 
-  or `helm install f oci://ghcr.io/einheitdev/charts/f --namespace kube-system`, or `kubectl apply -f deploy/k8s/f-cni.yaml`. See [docs/kubernetes.md](docs/kubernetes.md).
-- **Containers:** `docker pull kruskowski/f:0.11.0` and `kruskowski/f:0.11.0-compiler`, or `ghcr.io/einheitdev/f` and `ghcr.io/einheitdev/f-compiler`; amd64 and arm64, see [docs/container.md](docs/container.md).
+  Or with Helm: `helm install f oci://ghcr.io/einheitdev/charts/f --version 0.11.0 --namespace kube-system`. The [Kubernetes guide](docs/kubernetes.md) has every option, and [gke.md](docs/gke.md) and [eks.md](docs/eks.md) the cloud steps.
+- **Debian 13:** `sudo apt install ./f-firewall_0.11.0-1_amd64.deb` from the [release](https://github.com/einheitdev/f/releases/latest), then [docs/install.md](docs/install.md).
+- **Containers:** `ghcr.io/einheitdev/f:0.11.0` and `ghcr.io/einheitdev/f-compiler:0.11.0`, for amd64 and arm64. ghcr.io/einheitdev is the canonical registry; Docker Hub's `kruskowski/f:0.11.0` and `kruskowski/f:0.11.0-compiler` mirror it. See [docs/container.md](docs/container.md).
 - **From source:** [docs/building.md](docs/building.md).
 
 ## Documentation
 
-[Docs index](docs/README.md) · [First hour](docs/first-hour.md) · [Concepts](docs/concepts.md) · [FWL guide](docs/fwl/README.md) · [FWL reference](docs/FWL_V04_SPEC.md) · [CLI reference](docs/reference/cli.md) · [Recovery](docs/recovery.md) · [Performance](docs/performance.md) · [Building and testing](docs/building.md)
+[Docs index](docs/README.md) · Kubernetes: [Quickstart on kind](docs/quickstart-kind.md) · [Kubernetes guide](docs/kubernetes.md) · [GKE](docs/gke.md) · [EKS](docs/eks.md) · [Observability](docs/observability.md) · Appliance: [First hour (appliance)](docs/first-hour.md) · [Concepts](docs/concepts.md) · [Recovery](docs/recovery.md) · Both: [FWL guide](docs/fwl/README.md) · [FWL reference](docs/FWL_V04_SPEC.md) · [Performance](docs/performance.md) · [Glossary](docs/glossary.md) · [Building and testing](docs/building.md)

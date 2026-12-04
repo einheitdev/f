@@ -9,7 +9,7 @@
 #   kubectl taint node <node> f.einheit.dev/firewall=true:NoSchedule
 #   kubectl apply -f deploy/k8s/f.yaml
 #
-# The shape (RELEASE_GAP_MAP.md, Part I, "Recommended shape"):
+# The shape:
 #
 #   compile       init container, unprivileged: fwl + clang compile the
 #                 policy from the ConfigMap into /var/lib/f/compiled
