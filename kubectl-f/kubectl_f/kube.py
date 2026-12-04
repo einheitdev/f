@@ -118,6 +118,13 @@ class Kubectl:
       args += ["-n", namespace]
     return self.run(*args, timeout=timeout + 30)
 
+  def patch(self, kind, name, patch, namespace=None):
+    """A JSON merge patch of one object."""
+    args = ["patch", kind, name, "--type", "merge", "-p", json.dumps(patch)]
+    if namespace:
+      args += ["-n", namespace]
+    return self.run(*args, timeout=60).out
+
   def exec(self, namespace, pod, argv, container=None, timeout=60,
            stdin=None):
     """Run `argv` in a pod's container; the Result, whatever it is."""

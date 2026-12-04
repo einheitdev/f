@@ -163,6 +163,13 @@ def run(kube, args, out, gather=platforms.gather, sleep=time.sleep,
       return 2
     config[key] = value
   facts = gather(kube)
+  if getattr(facts, "helm_release", "") and not (args.force
+                                                 or args.dry_run):
+    # Helm's install is refused before anything else is said: a plan
+    # that reads as an upgrade, then a refusal, says two things.
+    print("ERROR: " + platforms.helm_refusal(facts, config), file=out)
+    print("\nNothing was changed.", file=out)
+    return 1
   p = platforms.plan(args.platform, facts, encryption=args.encryption,
                      config=config, image=args.image,
                      compiler_image=args.compiler_image,

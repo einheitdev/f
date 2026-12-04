@@ -25,16 +25,22 @@ SELECTOR = "app.kubernetes.io/name=f"
 # What `f-agent flows` says on a node with flow records off.
 OFF = "flow records are off"
 
-def how_to_enable():
-  """How to turn flow records on, in a person's words."""
+def how_to_enable(version=None):
+  """How to turn flow records on, in a person's words; the Helm line
+  pinned to `version`, the release the agents run."""
   return (
     "turn them on with `kubectl f install --platform <kind|gke|eks> --set "
-    "flow-records=on` (an upgrade in place), with Helm `helm upgrade f "
-    "oci://ghcr.io/einheitdev/charts/f --namespace kube-system "
-    "--reuse-values --set-string config.flow-records=on`, or by setting "
-    "flow-records: \"on\" in the f-cni-config ConfigMap and restarting "
-    "the f DaemonSet; see "
+    "flow-records=on` (an upgrade in place), with Helm `"
+    + versions.helm_upgrade(["config.flow-records=on"], version=version)
+    + "`, or by setting flow-records: \"on\" in the f-cni-config "
+    "ConfigMap and restarting the f DaemonSet; see "
     + docs.url("observability.md", "seeing-flows-which-connections-pods-make"))
+
+def running_version(pods):
+  """The release the agents of `pods` ((pod, node, version) rows) run:
+  the newest known, or None."""
+  known = [v for _p, _n, v in pods if versions.parse(v)]
+  return max(known, key=versions.parse) if known else None
 
 def agent_args(args, limit):
   """The `f-agent flows` arguments for `args`' filters."""
@@ -47,20 +53,20 @@ def agent_args(args, limit):
     argv.append("--no-node")
   return argv
 
-def off_text(off, asked):
+def off_text(off, asked, version=None):
   """Which nodes record no flows (`off`, of `asked` nodes), and how to
-  turn flow records on."""
+  turn flow records on (the agents run `version`)."""
   if len(off) == asked:
     where = "every node"
   else:
     where = (f"node{'s' if len(off) > 1 else ''} {', '.join(off)}, so "
              f"{'their' if len(off) > 1 else 'its'} flows are missing")
-  return f"flow records are off on {where}; {how_to_enable()}"
+  return f"flow records are off on {where}; {how_to_enable(version)}"
 
-def ask(kube, namespace, pods, argv):
-  """{node: [flow, ...]} from each (pod, node) in `pods`, {node: error}
-  for those that did not answer, and the nodes whose flow records are
-  off."""
+def ask(kube, namespace, pods, argv, command="flows", off_words=OFF):
+  """{node: [row, ...]} from each (pod, node) in `pods` running `argv`
+  (`f-agent <command> --json ...`), {node: error} for those that did not
+  answer, and the nodes that say `off_words` (the records are off)."""
   out, errors, off = {}, {}, []
 
   def one(pod, node):
@@ -73,10 +79,10 @@ def ask(kube, namespace, pods, argv):
         text = r.err or r.out
         if any(w in text for w in ("unrecognized arguments",
                                    "invalid choice")):
-          errors[node] = [f"this agent has no `f-agent flows` (f older "
-                          f"than {versions.NEEDS['flows']})"]
+          errors[node] = [f"this agent has no `f-agent {command}` (f "
+                          f"older than {versions.NEEDS[command]})"]
           continue
-        if OFF in text:
+        if off_words and off_words in text:
           off.append(node)
           continue
         errors[node] = [line for line in text.strip().splitlines()
@@ -168,13 +174,13 @@ def f_pods(kube, namespace, node=None, with_version=False):
       out.append(row + (versions.pod_version(p),) if with_version else row)
   return out
 
-def fit(pods, err):
+def fit(pods, err, command="flows"):
   """The (f pod, node) of `pods` (with versions) whose agents have
-  `f-agent flows`; what the others run is said on `err`, and whether
-  this kubectl-f is their release."""
+  `f-agent <command>`; what the others run is said on `err`, and
+  whether this kubectl-f is their release."""
   keep, said = [], set()
   for pod, node, version in pods:
-    why = versions.too_old("flows", version)
+    why = versions.too_old(command, version)
     if why:
       if why not in said:
         print(why, file=err)
@@ -183,7 +189,7 @@ def fit(pods, err):
     keep.append((pod, node))
   for version in sorted({v for _p, _n, v in pods if v}):
     warning = versions.skew(version)
-    if warning and not versions.too_old("flows", version):
+    if warning and not versions.too_old(command, version):
       print(f"warning: {warning}", file=err)
   return keep
 
@@ -203,7 +209,8 @@ def run(kube, args, out, err, sleep=time.sleep):
   for node, why in sorted(errors.items()):
     print(f"kubectl f flows: node {node}: {' '.join(why)}", file=err)
   if off:
-    print("kubectl f flows: " + off_text(off, len(pods)), file=err)
+    print("kubectl f flows: " + off_text(off, len(pods),
+                                         running_version(found)), file=err)
   if not by_node:
     return 1
   rows = merged(by_node)

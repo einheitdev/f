@@ -202,15 +202,21 @@ def test_a_helm_install_is_left_to_helm():
   k = FakeKube()
   out = io.StringIO()
   facts = kind_facts(f_installed=True, helm_release="f",
-                     helm_namespace="kube-system")
+                     helm_namespace="kube-system", f_version="0.13.0")
   assert install.run(k, args(set=["flow-records=100"]), out,
                      gather=facts) == 1
   assert k.applied == []
   text = out.getvalue()
-  assert "f was installed with Helm (release f in kube-system)" in text
-  assert ("helm upgrade f oci://ghcr.io/einheitdev/charts/f --namespace "
-          "kube-system --reuse-values --set-string config.flow-records=100"
-          ) in text
+  # The refusal is the first thing said: no plan that reads as an
+  # upgrade before it.
+  assert text.startswith("ERROR: f was installed with Helm (release f in "
+                         "kube-system)")
+  assert "upgrade (the DaemonSet rolls" not in text
+  assert "Nothing was changed." in text
+  # Pinned to the release f runs: a hint must not upgrade f as well.
+  assert ("helm upgrade f oci://ghcr.io/einheitdev/charts/f --version "
+          "0.13.0 --namespace kube-system --reuse-values --set-string "
+          "config.flow-records=100") in text
   assert install.run(k, args(set=["flow-records=100"], force=True,
                              no_wait=True), io.StringIO(),
                      gather=facts) == 0

@@ -145,6 +145,17 @@ def test_an_upgrade_is_noted():
   f = facts(daemonsets={"kube-proxy", "f"}, f_installed=True)
   assert any("upgrade" in n for n in platforms.plan("kind", f).notes)
 
+def test_a_helm_install_is_refused_and_not_called_an_upgrade():
+  f = facts(daemonsets={"kube-proxy", "f"}, f_installed=True,
+            helm_release="cni", helm_namespace="kube-system",
+            f_version="0.13.0")
+  p = platforms.plan("kind", f, config={"drop-events": "on"})
+  assert not any("upgrade" in n for n in p.notes)
+  (err,) = [e for e in p.errors if "Helm" in e]
+  assert ("helm upgrade cni oci://ghcr.io/einheitdev/charts/f --version "
+          "0.13.0 --namespace kube-system --reuse-values --set-string "
+          "config.drop-events=on") in err
+
 def test_an_unknown_platform():
   with pytest.raises(ValueError):
     platforms.plan("aks", facts())
@@ -183,9 +194,12 @@ def test_gather_reads_the_cluster():
   ds["metadata"]["annotations"] = {"meta.helm.sh/release-name": "f",
                                    "meta.helm.sh/release-namespace":
                                    "kube-system"}
+  ds["spec"] = {"template": {"spec": {"containers": [
+    {"name": "agent", "image": "ghcr.io/einheitdev/f-compiler:0.13.0"}]}}}
   k.put(ds)
   f = platforms.gather(k)
   assert (f.helm_release, f.helm_namespace) == ("f", "kube-system")
+  assert f.f_version == "0.13.0"
 
 def test_api_of_server():
   assert platforms.api_of_server("https://h.example:8443") == (

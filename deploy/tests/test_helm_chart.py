@@ -221,3 +221,18 @@ def test_the_agent_is_ready_only_after_its_first_pass():
                if c["name"] == "agent")
   assert agent["readinessProbe"]["exec"]["command"] == [
     "/usr/bin/test", "-e", "/tmp/f-agent-ready"]
+
+@needs_helm
+def test_the_crds_are_kept_by_helm_and_upgraded_with_the_chart():
+  # In templates/ so `helm upgrade` changes them and an upgrade from a
+  # chart that had them there never deletes them; `keep` so `helm
+  # uninstall` leaves them and every policy (docs/kubernetes.md,
+  # "Switching CNIs"). A crds/ directory would undo the first.
+  assert not (CHART / "crds").exists()
+  _rc, out, _err = template()
+  crds = [o for o in yaml.safe_load_all(out)
+          if o and o["kind"] == "CustomResourceDefinition"]
+  assert sorted(o["metadata"]["name"] for o in crds) == [
+    "firewallpolicies.f.einheit.dev", "fqdnpolicies.f.einheit.dev"]
+  for o in crds:
+    assert o["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"

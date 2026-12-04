@@ -32,6 +32,7 @@ class FakeKube:
     self.objects = {}
     self.applied = []
     self.deleted = []
+    self.patched = []
     self.execs = []
     self.stdins = []
     self.on_exec = on_exec
@@ -77,6 +78,24 @@ class FakeKube:
     if _kind(kind) == "namespace":
       for key in [k for k in self.objects if k[1] == name]:
         del self.objects[key]
+    return ""
+
+  def patch(self, kind, name, patch, namespace=None):
+    """Like Kubectl.patch: a merge patch of the stored object."""
+    key = (_kind(kind), namespace, name)
+    self.patched.append((key, copy.deepcopy(patch)))
+    if key not in self.objects:
+      raise kube.KubectlError(["patch", kind, name], 1, "NotFound")
+
+    def merge(into, change):
+      for k, v in change.items():
+        if v is None:
+          into.pop(k, None)
+        elif isinstance(v, dict) and isinstance(into.get(k), dict):
+          merge(into[k], v)
+        else:
+          into[k] = copy.deepcopy(v)
+    merge(self.objects[key], patch)
     return ""
 
   def exec(self, namespace, pod, argv, container=None, timeout=60,

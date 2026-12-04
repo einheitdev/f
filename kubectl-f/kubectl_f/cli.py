@@ -9,8 +9,10 @@ import argparse
 import sys
 
 from kubectl_f import __version__
+from kubectl_f import bans
 from kubectl_f import connectivity
 from kubectl_f import docs
+from kubectl_f import drops
 from kubectl_f import explain
 from kubectl_f import flows
 from kubectl_f import install
@@ -105,12 +107,15 @@ def build_parser():
     description="Remove what kubectl f install applied: the DaemonSet "
     "first, waiting until every node's f pod has removed the node's CNI "
     "configuration and routes, then f-cni-config, the RBAC, the "
-    "identity numbering and the CRDs. Refuses an install made with Helm "
-    "and prints the helm uninstall command. What stays on the nodes: "
+    "identity numbering and the CRDs (it says how many policies go "
+    "with them). Refuses an install made with Helm and prints the helm "
+    "uninstall command. Without kube-proxy, Services and DNS stop at "
+    "once. What stays on the nodes: "
     f"{docs.url('kubernetes.md', 'switching-cnis')}")
   u.add_argument("--keep-crds", action="store_true",
                  help="keep the FQDNPolicy and FirewallPolicy CRDs, and "
-                 "with them every such policy")
+                 "with them every such policy, labelled as Helm release "
+                 "f's so the chart's helm install adopts them")
   u.add_argument("--dry-run", action="store_true",
                  help="print what would be deleted; change nothing")
   u.add_argument("--timeout", type=int, default=300,
@@ -171,6 +176,47 @@ def build_parser():
   fl.add_argument("--interval", type=float, default=2.0,
                   help="seconds between asks with --follow (default 2)")
 
+  dr = sub.add_parser(
+    "drops", parents=[common],
+    help="why packets were dropped, from every node's agent",
+    description=drops.__doc__.split("\n\n")[1].replace("\n", " "))
+  dr.add_argument("--node", default=None,
+                  help="only the drops this node made")
+  dr.add_argument("--in", dest="of", default="", metavar="NAMESPACE",
+                  help="only drops whose refused pod is in this namespace")
+  dr.add_argument("--limit", type=int, default=50,
+                  help="at most this many recent drops (default 50)")
+  dr.add_argument("--json", action="store_true",
+                  help="one JSON object per drop, with its node")
+  dr.add_argument("-f", "--follow", action="store_true",
+                  help="keep printing new drops")
+  dr.add_argument("--interval", type=float, default=2.0,
+                  help="seconds between asks with --follow (default 2)")
+
+  def ban_filters(ap):
+    ap.add_argument("--node", default=None, help="only on this node")
+    ap.add_argument("--policy", default=None,
+                    help="only this FirewallPolicy's learned tables")
+    ap.add_argument("--table", default=None,
+                    help="only tables of this name, as the policy names "
+                    "it (e.g. banned)")
+
+  b = sub.add_parser(
+    "bans", parents=[common],
+    help="what FirewallPolicies remembered (bans), on every node",
+    description=bans.__doc__.split("\n\n")[1].replace("\n", " "))
+  ban_filters(b)
+  b.add_argument("--json", action="store_true",
+                 help="one JSON object per entry, with its node")
+
+  ub = sub.add_parser(
+    "unban", parents=[common],
+    help="lift a FirewallPolicy's ban now, on every node",
+    description=bans.__doc__.split("\n\n")[2].replace("\n", " "))
+  ub.add_argument("targets", nargs="+", metavar="ADDRESS|NAMESPACE/POD",
+                  help="an address, or a pod (every address it has)")
+  ban_filters(ub)
+
   m = sub.add_parser(
     "simulate", parents=[common],
     help="which policy would decide a packet, with FirewallPolicies "
@@ -224,6 +270,12 @@ def main(argv=None, out=sys.stdout, err=sys.stderr, kube=None):
       return connectivity.run(kube, args, out)
     if args.command == "flows":
       return flows.run(kube, args, out, err)
+    if args.command == "drops":
+      return drops.run(kube, args, out, err)
+    if args.command == "bans":
+      return bans.run(kube, args, out, err)
+    if args.command == "unban":
+      return bans.unban(kube, args, out, err)
     return explain.run(kube, rest, out, err, namespace=args.namespace,
                        node=args.node, command=args.command)
   except kube_mod.KubectlError as exc:

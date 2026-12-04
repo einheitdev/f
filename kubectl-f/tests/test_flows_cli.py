@@ -3,6 +3,7 @@
 import io
 import json
 
+from kubectl_f import __version__
 from kubectl_f import cli
 from kubectl_f import flows
 from kubectl_f import kube
@@ -144,6 +145,9 @@ def test_flow_records_off_everywhere_is_an_error_that_says_how():
   assert "flow records are off on every node" in text
   assert "--set flow-records=on" in text
   assert "--set-string config.flow-records=on" in text
+  # The Helm line keeps f at the release its agents run.
+  assert ("helm upgrade f oci://ghcr.io/einheitdev/charts/f --version "
+          f"{__version__} --namespace kube-system --reuse-values" in text)
   assert ("https://github.com/einheitdev/f/blob/" in text
           and "observability.md#seeing-flows" in text)
   assert out.getvalue() == ""
