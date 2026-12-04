@@ -224,7 +224,10 @@ def scenario(run, results, docker, routing):
     f"kube-proxy pods {proxies}; sockets {socks}")
 
   seeded = base.agent_lines(run, "api: ")
-  api_line = base.agent_lines(run, "socket LB on, API ")
+  # The agent's start line: "... socket LB on, IPv6 off, API <api>, then
+  # <api-host>:<port>" (IPv6 since dual stack, before the API).
+  api_line = [line for line in base.agent_lines(run, "socket LB on, ")
+              if ", API " in line]
   listed = base.agent_lines(run, "adopted bundle") + base.agent_lines(
     run, "sync:")
   results["2. f-agent reaches the API through the kubernetes ClusterIP, "
@@ -300,7 +303,7 @@ def scenario(run, results, docker, routing):
     f"probe-svc Ready={ready(run, 'probe-svc')}, probe-nobody "
     f"Ready={ready(run, 'probe-nobody')}")
 
-  r0 = base.reloads(run)
+  p0 = base.in_force(run)
   pinned = {i: run.kj("get", "svc", "-n", "demo", f"pinned-{i}")["spec"][
     "clusterIP"] for i in range(len(nodes))}
 
@@ -318,19 +321,21 @@ def scenario(run, results, docker, routing):
              "ingress": [{"from": [{"podSelector": {"matchLabels": {
                "role": "frontend"}}}]}]}}
   run.k("apply", "-f", "-", stdin=json.dumps(policy))
-  base.wait("the policy compiled on every node",
-            lambda: all(base.reloads(run)[n] >= r0[n] + 1 for n in r0),
+  # A NetworkPolicy is table writes, not a compile: wait for each
+  # agent's `policy: in force:` line, as kind_cni.py does.
+  base.wait("the policy in force on every node",
+            lambda: all(base.in_force(run)[n] >= p0[n] + 1 for n in p0),
             timeout=120)
   time.sleep(2)
   isolated = reach()
-  r1 = base.reloads(run)
+  p1 = base.in_force(run)
   a = nodes[0]
   policy["spec"]["ingress"].append(
     {"from": [{"ipBlock": {"cidr": f"{node_ips[a]}/32"}}]})
   policy["metadata"]["name"] = "pinned-from-node-a"
   run.k("apply", "-f", "-", stdin=json.dumps(policy))
-  base.wait("the ipBlock compiled on every node",
-            lambda: all(base.reloads(run)[n] >= r1[n] + 1 for n in r1),
+  base.wait("the ipBlock in force on every node",
+            lambda: all(base.in_force(run)[n] >= p1[n] + 1 for n in p1),
             timeout=120)
   time.sleep(2)
   opened = reach()

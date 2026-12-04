@@ -2,7 +2,7 @@
 
 From nothing to a two-node Kubernetes cluster whose only network is f, then a NetworkPolicy, egress to a DNS name, and a ban written in FWL. About five minutes of machine time, most of it downloading images.
 
-Every command here was run as written against f 0.11.0, with kind 0.33.0 (Kubernetes 1.37) on Debian 13. Your addresses and pod names will differ from the output shown. Long output lines are shortened with `...`.
+Every command here was run as written against f 0.12.0, with kind 0.33.0 (Kubernetes 1.37) on Debian 13. Your addresses, pod names and which node a pod lands on will differ from the output shown. Long output lines are shortened with `...`, and kubectl's own `created`, `labeled` and `condition met` lines are left out.
 
 ## What you need
 
@@ -72,12 +72,12 @@ Install `kubectl f`, pinned to the release:
 
 ```sh
 pipx install \
-  "git+https://github.com/einheitdev/f@v0.11.0#subdirectory=kubectl-f"
+  "git+https://github.com/einheitdev/f@v0.12.0#subdirectory=kubectl-f"
 kubectl f --version
 ```
 
 ```text
-kubectl-f 0.11.0
+kubectl-f 0.12.0
 ```
 
 If `kubectl f` says `unknown command "f"`, `~/.local/bin` is not on your `PATH`: run `pipx ensurepath` and open a new shell. Pin the tag: `kubectl f install` installs the images of its own version, and master is not a release.
@@ -90,7 +90,10 @@ kubectl f install --platform kind
 
 ```text
 f install on kind
-  f-cni-config: api-host=172.20.0.2, api-port=6443, nodeports=1
+  f-cni-config:
+    api-host=172.20.0.2 (the API server's address, for a new node's ...
+    api-port=6443 (the API server's port, as api-host)
+    nodeports=1 (f translates NodePorts; kube-proxy is absent)
   note: no kube-proxy: f translates every Service; a new node's agent ...
 
 Applying deploy/k8s/f-cni.yaml with these settings
@@ -100,12 +103,13 @@ serviceaccount/f-agent created
 ...
 daemonset.apps/f created
   waiting: f ready on 0 of 2 nodes (2 updated); node kind-control-plane ...
+  ...
   waiting: done
 
 f is the cluster's network. Next: kubectl f status, then kubectl f ...
 ```
 
-The settings it chose: `api-host` and `api-port` tell a new node's agent where the API server is, which it needs because there is no kube-proxy to find it through. `nodeports=1` turns on NodePorts. Every setting is in [kubernetes.md § Settings](kubernetes.md#settings-f-cni-config).
+It says why it chose each setting: `api-host` and `api-port` tell a new node's agent where the API server is, which it needs because there is no kube-proxy to find it through. `nodeports=1` turns on NodePorts. Every setting is in [kubernetes.md § Settings](kubernetes.md#settings-f-cni-config).
 
 ## 3. Check it
 
@@ -114,9 +118,9 @@ kubectl f status
 ```
 
 ```text
-NODE                NODE READY  F      VERSION  POLICY        SERVICES  WIREGUARD
-kind-control-plane  yes         ready  0.11.0   in force (0)  2         -
-kind-worker         yes         ready  0.11.0   in force (0)  2         -
+NODE                NODE READY  F      VERSION  POLICY        FIREWALL  ...
+kind-control-plane  yes         ready  0.12.0   in force (0)  -         ...
+kind-worker         yes         ready  0.12.0   in force (0)  -         ...
 
 f is healthy on all 2 nodes
 ```
@@ -140,6 +144,7 @@ Test set in namespace f-connectivity-0ea7c7: nodes kind-control-plane and ...
 Removed namespace f-connectivity-0ea7c7
 
 8 passed, 0 failed, 2 skipped
+Next: apply a NetworkPolicy, then ask f what it does to a packet: kubectl ...
 ```
 
 The two skips are expected: this cluster has no IPv6 and no encryption. It takes about 20 seconds. If a check fails, `kubectl f status` and `kubectl -n kube-system logs ds/f -c agent` are the first places to look.
@@ -198,24 +203,18 @@ kubectl f explain --from pod demo/client --to svc demo/web:80/tcp
 ```
 
 ```text
-# f-agent explain on node kind-worker (kube-system/f-cl6h2)
-command terminated with exit code 1
-pod demo/client (10.244.1.6) -> svc demo/web (10.96.46.26:80/tcp)
-verdict: DROPPED
+DROPPED by NetworkPolicy demo/web-from-frontend (ingress of demo/web): ...
+pod demo/client (10.244.1.3) -> svc demo/web (10.96.237.55:80/tcp)
 
-forward: DROPPED -- dropped at kind-worker pods tc_ingress, rule 2 ...
-  1. kind-worker pods tc_ingress (veth of demo/client) [exact]
-       10.244.1.6:40000 -> 10.96.46.26:80/tcp
-       drop: rule 2, line 98: drop if ident(pkt.dst_ip, ipcache) in ...
-         = the destination's ingress NetworkPolicy, checked at the sender ...
+forward: DROPPED at kind-worker, sent by demo/client
+  1. kind-worker, sent by demo/client [exact]: drop
        - the sender's egress NetworkPolicy: demo/client [262] is not ...
        - the destination's ingress NetworkPolicy, checked at the sender ...
-         demo/web [261] is isolated for ingress by demo/web-from-frontend;
-         no pol_in entry admits demo/client [262] on tcp/80: dropped
-...
+
+-v: each hook's packet and rule, and what this answer rests on
 ```
 
-The verdict is near the top; the policy that decided, `demo/web-from-frontend`, is named below it. `command terminated with exit code 1` is kubectl reporting that `explain` exited 1, which it does when the verdict is a drop. [explain.md](explain.md) reads the rest of the output.
+The first line is the answer: `DROPPED by NetworkPolicy demo/web-from-frontend (ingress of demo/web): demo/client on tcp/80 is in none of its from: rules`. Below it is each place the packet was judged, here the client's own veth, where f checks the destination's ingress policy before the packet leaves. `explain` exits 1 when the answer is a drop. `-v` adds each hook's packet and rule; [explain.md](explain.md) reads the rest.
 
 Give the client the label, and it gets through:
 
@@ -365,18 +364,20 @@ kubectl f policy test web-guard.yaml
 ```
 
 ```text
+kubectl f policy test: checking in ghcr.io/einheitdev/f-compiler:0.12.0 ...
 PASS  FirewallPolicy web-guard
   pass  four connections in a second ban the source
   @tc_egress(pods): 2 rules in the node's policy
 ```
 
-The first run pulls the compiler image (`ghcr.io/einheitdev/f-compiler:0.11.0`, about 850 MB) with docker, and runs the check in it with no network and no cluster. A policy whose logic does not match its tests is refused. Try a limit of 5 instead of 3:
+The first run pulls the compiler image (`ghcr.io/einheitdev/f-compiler:0.12.0`, about 850 MB) with docker, and runs the check in it with no network and no cluster. A policy whose logic does not match its tests is refused. Try a limit of 5 instead of 3:
 
 ```sh
 sed 's/rate_limit(3/rate_limit(5/' web-guard.yaml | kubectl f policy test -
 ```
 
 ```text
+kubectl f policy test: checking in ghcr.io/einheitdev/f-compiler:0.12.0 ...
 FAIL  FirewallPolicy web-guard
   FAIL  four connections in a second ban the source -- interpreter: step 4 ...
   refused: FirewallPolicy web-guard: 1 of 1 of its tests fail; the first, ...
@@ -422,7 +423,7 @@ FirewallPolicies are cluster-scoped, so deleting the namespace does not remove o
 
 - [kubernetes.md](kubernetes.md): installing on other platforms, every setting, operating, upgrading, removing, and what is not done yet.
 - [explain.md](explain.md) and [simulate.md](simulate.md): asking f what would happen to a packet, including with policies you have not applied yet.
-- [observability.md](observability.md): metrics, drops with the pods named, and *since 0.12* flow records (`kubectl f flows`), which 0.11.0 does not have.
+- [observability.md](observability.md): metrics, drops with the pods named, and flow records (`kubectl f flows`, *since 0.12*).
 - [The FWL guide](fwl/README.md): the language FirewallPolicy is written in.
 - [gke.md](gke.md) and [eks.md](eks.md): f on Google Kubernetes Engine and Amazon EKS.
 - [glossary.md](glossary.md): the words these pages use.

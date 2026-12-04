@@ -18,7 +18,7 @@ f as the only CNI of a GKE Standard cluster: pods' addresses and routes, Network
 
 ## Installing
 
-What you need: `gcloud` with the `gke-gcloud-auth-plugin`, `kubectl`, a project with the Kubernetes Engine API enabled, and either `kubectl f` (`pipx install "git+https://github.com/einheitdev/f@v0.11.0#subdirectory=kubectl-f"`, as [kubernetes.md § In one command](kubernetes.md#in-one-command) says, which carries the manifest of its release) or the release manifest (`deploy/k8s/f-cni.yaml` of a release, or the repository's) for the steps by hand.
+What you need: `gcloud` with the `gke-gcloud-auth-plugin`, `kubectl`, a project with the Kubernetes Engine API enabled, and either `kubectl f` (`pipx install "git+https://github.com/einheitdev/f@v0.12.0#subdirectory=kubectl-f"`, as [kubernetes.md § In one command](kubernetes.md#in-one-command) says, which carries the manifest of its release) or the release manifest (`deploy/k8s/f-cni.yaml` of a release, or the repository's) for the steps by hand.
 
 **In one command**, once the cluster exists ([step 1](#1-the-cluster)):
 

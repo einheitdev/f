@@ -6,7 +6,7 @@ This page is the user guide: install, settings, operating, limits. New to f? Sta
 
 **Status.** Verified on kind (two nodes, with and without kube-proxy, natively routed and through a tunnel, IPv4, dual stack and IPv6-only), on Google Kubernetes Engine Standard ([gke.md](gke.md)) and on Amazon EKS ([eks.md](eks.md)). The upstream conformance suites pass; see [Verified](#verified). Read [Not done yet](#not-done-yet) before you put it anywhere that matters.
 
-This page describes 0.11.0, the latest release. A few things are on master and not released yet; they are marked *since 0.12*.
+This page describes 0.12.0, the latest release. What is new in 0.12 is marked *since 0.12*.
 
 ## What runs where
 
@@ -35,9 +35,9 @@ What the cluster needs:
 
 ```
 $ pipx install \
-    "git+https://github.com/einheitdev/f@v0.11.0#subdirectory=kubectl-f"
+    "git+https://github.com/einheitdev/f@v0.12.0#subdirectory=kubectl-f"
 $ kubectl f --version
-kubectl-f 0.11.0
+kubectl-f 0.12.0
 ```
 
 pipx puts `kubectl-f` in `~/.local/bin`. That directory must be on your `PATH`, or `kubectl` cannot find the plugin (`pipx ensurepath` adds it). `kubectl f --version` should name the release you want: `kubectl f install` installs the images of its own version. Pin the tag. An unpinned install takes master, which is not a release: its plugin may expect features the released images do not have.
@@ -47,7 +47,7 @@ Without pipx, a virtual environment works the same way:
 ```
 $ python3 -m venv ~/.venvs/kubectl-f
 $ ~/.venvs/kubectl-f/bin/pip install \
-    "git+https://github.com/einheitdev/f@v0.11.0#subdirectory=kubectl-f"
+    "git+https://github.com/einheitdev/f@v0.12.0#subdirectory=kubectl-f"
 $ ln -s ~/.venvs/kubectl-f/bin/kubectl-f ~/.local/bin/
 ```
 
@@ -81,7 +81,7 @@ $ kubectl f connectivity test
 The chart renders the same objects as the manifest (a test holds the two to each other) and takes every `f-cni-config` key under `config:` ([values.yaml](../deploy/helm/f/values.yaml)):
 
 ```
-$ helm install f oci://ghcr.io/einheitdev/charts/f --version 0.11.0 \
+$ helm install f oci://ghcr.io/einheitdev/charts/f --version 0.12.0 \
     --namespace kube-system --set-string config.routing=tunnel
 ```
 
@@ -93,7 +93,7 @@ The chart installs into `kube-system` only. `kubectl f install --platform gke --
 
 ```
 $ kubectl apply -f \
-    https://raw.githubusercontent.com/einheitdev/f/v0.11.0/deploy/k8s/f-cni.yaml
+    https://raw.githubusercontent.com/einheitdev/f/v0.12.0/deploy/k8s/f-cni.yaml
 ```
 
 Edit `f-cni-config` in it first if your platform needs settings: `kubectl f install --platform <p> --dry-run` prints what it would set.
@@ -140,14 +140,14 @@ The ConfigMap `kube-system/f-cni-config` holds f's settings, one key each. Every
 
 The key `fd.yaml` is `fd`'s own configuration. Leave it as the release ships it.
 
-**Changing a setting.** The agents read `f-cni-config` only when they start. On 0.11.0, change the ConfigMap, then restart them:
+**Changing a setting.** The agents read `f-cni-config` only when they start. Run `kubectl f install` again with `--set KEY=VALUE`, or `helm upgrade` with the new values: *since 0.12* both restart the agents themselves when the settings change (with 0.11.0's `kubectl f` or chart, follow with the `rollout restart` below). If you edit the ConfigMap by hand, restart them yourself:
 
 ```
 $ kubectl -n kube-system edit configmap f-cni-config
 $ kubectl -n kube-system rollout restart ds/f
 ```
 
-Or run `kubectl f install` again with `--set KEY=VALUE`, then the same `rollout restart`. *Since 0.12*, `kubectl f install` and `helm upgrade` restart the agents themselves when the settings change. Pods keep their network through a restart ([Operating](#operating)). Settings that change the pods' MTU (`routing`, `encryption`, `mtu`) reach a pod only when it is recreated.
+Pods keep their network through a restart ([Operating](#operating)). Settings that change the pods' MTU (`routing`, `encryption`, `mtu`) reach a pod only when it is recreated.
 
 ## Pods' network
 
@@ -579,7 +579,7 @@ After the removal:
 
 ## Verified
 
-Upstream conformance with 0.11.0, passed / failed ([conformance.md](conformance.md) has every run, the skip list and the failures):
+Upstream conformance, passed / failed: kind with 0.12.0, GKE and EKS with 0.11.0 ([conformance.md](conformance.md) has every run, the skip list and the failures):
 
 | suite | kind | GKE | EKS |
 |---|---|---|---|
