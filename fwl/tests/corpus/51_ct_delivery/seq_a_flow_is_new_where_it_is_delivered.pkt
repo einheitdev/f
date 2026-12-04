@@ -1,0 +1,71 @@
+name: "a flow a pod's @tc_ingress opened is new to the @tc_egress it is delivered to"
+# Conntrack is one table per node, so a connection from a pod on the
+# same node already has an entry when it reaches its destination's
+# @tc_egress: the sender's @tc_ingress admitted it. It is undelivered
+# until a @tc_egress admits it, and reads `new` there -- as a SYN from
+# another node, which no hook of this one has seen, does. Replies are
+# established at once, and so is the flow once its first packet was
+# admitted where it was delivered.
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state == established
+  allow
+
+  @tc_egress(pods)
+  allow if conntrack(pkt).state == established
+  drop if pkt.proto == tcp and pkt.dst_port == 22
+  drop if conntrack(pkt).state == invalid
+  allow
+
+hook: tc_ingress
+endpoint_ident: 1000
+endpoint_addrs: ["10.244.0.10"]
+
+sequence:
+  - name: "the client's SYN to 22 leaves its pod"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: "its destination judges it as new"
+    hook: tc_egress
+    endpoint_ident: 2000
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=22, syn=true)
+    expected: { bpf_action: drop }
+  - name: "the retransmitted SYN: established at the sender"
+    hook: tc_ingress
+    endpoint_ident: 1000
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: "and still new where it is delivered"
+    hook: tc_egress
+    endpoint_ident: 2000
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=22, syn=true)
+    expected: { bpf_action: drop }
+  - name: "a reply to the client is established: the reverse of an undelivered flow"
+    hook: tc_egress
+    endpoint_ident: 1000
+    builder: tcp(src_ip="10.244.0.20", dst_ip="10.244.0.10", src_port=22, dst_port=40000, syn=true, ack=true)
+    expected: { bpf_action: allow }
+  - name: "a SYN to 80 leaves the client"
+    hook: tc_ingress
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40001, dst_port=80, syn=true)
+    expected: { bpf_action: allow }
+  - name: "a segment of it before the SYN is delivered is invalid"
+    hook: tc_egress
+    endpoint_ident: 2000
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40001, dst_port=80, ack=true)
+    expected: { bpf_action: drop }
+  - name: "the SYN is delivered: new, and admitted"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40001, dst_port=80, syn=true)
+    expected: { bpf_action: allow }
+  - name: "its next segment is established where it is delivered"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40001, dst_port=80, ack=true)
+    expected: { bpf_action: allow }
+  - name: "and at the sender"
+    hook: tc_ingress
+    endpoint_ident: 1000
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40001, dst_port=80, ack=true)
+    expected: { bpf_action: allow }

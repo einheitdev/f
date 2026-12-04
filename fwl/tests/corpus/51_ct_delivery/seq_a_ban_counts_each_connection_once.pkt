@@ -1,0 +1,92 @@
+name: "a ban counts each connection once, from a pod on the node as from elsewhere"
+# The policy at the destination's @tc_egress begins with an allow of
+# established flows, and bans a source that opens a third connection
+# while its bucket holds two. A client on the same node passes its own
+# @tc_ingress first, which opens the flow; the destination still sees
+# each connection as new exactly once -- and the client is banned on
+# its fourth connection, as one on another node is. Both hooks share
+# the node's maps, as the BPF objects do.
+source_fw: |
+  table banned {
+    kind = ipv4
+    max = 1024
+    ttl = 3600
+  }
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  allow
+
+  @tc_egress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  drop if pkt.src_ip in banned
+  remember pkt.src_ip in banned if pkt.proto == tcp and pkt.dst_port == 22
+    and pkt.tcp.syn and not pkt.tcp.ack limited by rate_limit(2, per=src_ip)
+  allow
+
+hook: tc_ingress
+endpoint_ident: 1000
+endpoint_addrs: ["10.244.0.10"]
+
+sequence:
+  - name: "the client sends SYN 0"
+    hook: tc_ingress
+    endpoint_ident: 1000
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: "SYN 0 is delivered"
+    hook: tc_egress
+    endpoint_ident: 2000
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: "an established segment of it is not a connection"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=22, syn=true, ack=true)
+    expected: { bpf_action: allow }
+  - name: "the client sends SYN 1"
+    hook: tc_ingress
+    endpoint_ident: 1000
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40001, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: "SYN 1 is delivered"
+    hook: tc_egress
+    endpoint_ident: 2000
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40001, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: "the client sends SYN 2"
+    hook: tc_ingress
+    endpoint_ident: 1000
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40002, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: "SYN 2 is delivered"
+    hook: tc_egress
+    endpoint_ident: 2000
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40002, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: "the client sends SYN 3"
+    hook: tc_ingress
+    endpoint_ident: 1000
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40003, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: "SYN 3 is delivered"
+    hook: tc_egress
+    endpoint_ident: 2000
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40003, dst_port=22, syn=true)
+    expected: { bpf_action: drop }
+  - name: "SYN 0 from a client on another node"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.1.10", dst_ip="10.244.0.20", src_port=40000, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: "SYN 1 from a client on another node"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.1.10", dst_ip="10.244.0.20", src_port=40001, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: "SYN 2 from a client on another node"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.1.10", dst_ip="10.244.0.20", src_port=40002, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: "SYN 3 from a client on another node"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.1.10", dst_ip="10.244.0.20", src_port=40003, dst_port=22, syn=true)
+    expected: { bpf_action: drop }

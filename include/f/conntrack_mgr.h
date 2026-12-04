@@ -25,6 +25,12 @@ inline constexpr uint8_t kConnFinBoth =
 /// entries are reaped only once they are also idle, so real traffic
 /// keeps a wrongly-reset flow alive.
 inline constexpr uint8_t kConnReset = 0x04;
+/// Set on an entry a `@tc_ingress` program opened, until a `@tc_egress`
+/// program admits a packet of the flow: the flow is not yet delivered,
+/// and a `@tc_egress` program reads its first packet as new
+/// (FWL_V04_SPEC.md § Connection tracking, "Delivery"). The GC ignores
+/// it; a listing leaves it out of the state it names.
+inline constexpr uint8_t kConnUndelivered = 0x08;
 
 struct ConntrackMgr : Component {
   int map_fd = -1;

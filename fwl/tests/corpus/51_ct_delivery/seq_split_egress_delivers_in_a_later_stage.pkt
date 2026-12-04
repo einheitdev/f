@@ -1,0 +1,47 @@
+name: "a split @tc_egress delivers a flow in a later stage"
+# The undelivered entry is read in the parse stage and admitted in the
+# last: what the first stage read crosses the tail calls in the
+# scratch, so the admission delivers the flow rather than inserting.
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state == established
+  allow
+
+  @tc_egress(pods)
+  allow if conntrack(pkt).state == established
+  chain second
+  drop if pkt.proto == tcp and pkt.dst_port == 22
+  chain third
+  drop if conntrack(pkt).state == invalid
+  allow
+
+hook: tc_ingress
+endpoint_ident: 1000
+endpoint_addrs: ["10.244.0.10"]
+
+sequence:
+  - name: "the SYN to 22 leaves the client"
+    hook: tc_ingress
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: "its destination judges it as new"
+    hook: tc_egress
+    endpoint_ident: 2000
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=22, syn=true)
+    expected: { bpf_action: drop }
+  - name: "the SYN to 80 leaves the client"
+    hook: tc_ingress
+    endpoint_ident: 1000
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40001, dst_port=80, syn=true)
+    expected: { bpf_action: allow }
+  - name: "the SYN is delivered"
+    hook: tc_egress
+    endpoint_ident: 2000
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40001, dst_port=80, syn=true)
+    expected: { bpf_action: allow }
+  - name: "its next segment is established there"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40001, dst_port=80, ack=true)
+    expected: { bpf_action: allow }

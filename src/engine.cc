@@ -652,7 +652,7 @@ auto HandleRequest(Engine& e, const std::string& req_str)
                 {"dst", Ipv4Str(next.dst_addr)},
                 {"src_port", next.src_port},
                 {"dst_port", next.dst_port},
-                {"state", CtStateName(val.state)},
+                {"state", CtStateName(val.state & ~kConnUndelivered)},
                 {"packets", val.packets},
                 {"last_seen_ns", val.last_seen_ns},
             });

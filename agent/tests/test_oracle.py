@@ -148,30 +148,50 @@ def test_the_oracle_catches_a_reply_not_translated_back():
     interpreter.reverse_service = real
   assert bad and all("reply was dropped" in b for b in bad), bad
 
-def test_the_oracle_catches_a_missing_sender_side_check():
-  """Vacuity: drop the sender-side ingress check and the oracle sees it.
-
-  Without it, the conntrack entry the sender's hook creates for the
-  very first packet makes that packet `established` at a receiver on
-  the same node, whatever the receiver's policy: every same-node pod
-  reaches y/b, and only the pods of the other node are refused.
-  """
-  case = next(c for c in CASES if "destination refuses" in c["name"])
-  cluster = oracle.cluster_from_doc(case_doc(case))
+def _without_sender_side_check(monkeypatch):
   real = translate._drop_unless
 
   def without(guard, site, families=(4,), blocks=()):
     if site == "ingress_at_sender":
       return []
     return real(guard, site, families, blocks)
-  translate._drop_unless = without
-  try:
-    bad = oracle.check(cluster, FWL, ends_of(cluster), [("TCP", 80)])
-  finally:
-    translate._drop_unless = real
+  monkeypatch.setattr(translate, "_drop_unless", without)
+
+def _conntrack_blind_to_delivery(monkeypatch):
+  """Every hook reads the node's conntrack alike, as through 0.11."""
+  real = interpreter.ConntrackTable.state_for
+  monkeypatch.setattr(
+    interpreter.ConntrackTable, "state_for",
+    lambda self, packet, v6=False, hook=None: real(self, packet, v6))
+
+def test_the_oracle_catches_a_missing_sender_side_check(monkeypatch):
+  """Vacuity: drop the sender-side ingress check from a datapath whose
+  @tc_egress reads a flow the sender's hook opened as established (as
+  through 0.11), and the oracle sees it.
+
+  The conntrack entry the sender's hook creates for the very first
+  packet then makes that packet `established` at a receiver on the same
+  node, whatever the receiver's policy: every same-node pod reaches
+  y/b, and only the pods of the other node are refused.
+  """
+  case = next(c for c in CASES if "destination refuses" in c["name"])
+  cluster = oracle.cluster_from_doc(case_doc(case))
+  _without_sender_side_check(monkeypatch)
+  _conntrack_blind_to_delivery(monkeypatch)
+  bad = oracle.check(cluster, FWL, ends_of(cluster), [("TCP", 80)])
   same_node = {"x/a", "x/c", "z/a", "z/c"}
   assert {b.split(" ")[0] for b in bad} == same_node, bad
   assert all("-> y/b" in b and "datapath True" in b for b in bad), bad
+
+def test_the_receiver_judges_a_same_node_sender_on_its_own(monkeypatch):
+  """Without the sender-side check, the receiver's @tc_egress refuses
+  the same-node pods by itself: the flow their hook opened is new to it
+  until it admits it (FWL_V04_SPEC.md, Conntrack, "Delivery"). The
+  sender-side check is a second line, no longer the only one."""
+  case = next(c for c in CASES if "destination refuses" in c["name"])
+  cluster = oracle.cluster_from_doc(case_doc(case))
+  _without_sender_side_check(monkeypatch)
+  assert oracle.check(cluster, FWL, ends_of(cluster), [("TCP", 80)]) == []
 
 def test_the_oracle_catches_an_except_ignored():
   """Vacuity: a block selector that ignores its excepts goes red."""

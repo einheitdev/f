@@ -247,7 +247,8 @@ class TestTheCorpusIsNotVacuous:
   def test_an_object_that_creates_no_v6_entry_goes_red(self, monkeypatch):
     real = emitter._emit_ct_create
     monkeypatch.setattr(emitter, "_emit_ct_create",
-                        lambda indent="    ", ct6=False: real(indent))
+                        lambda indent="    ", ct6=False, hook=None:
+                        real(indent, hook=hook))
     statuses = _statuses(fwl_runner.run_case(
       pkt.load(_DIR / "seq_tcp6_reply_is_established.pkt")))
     assert statuses["interpreter"] == "pass", statuses

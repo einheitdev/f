@@ -28,7 +28,7 @@ compilation it was written by, `drop_abi.policy_id` -- is that bundle's
 policy (`pkt.endpoint in iso_eg ...`) and then the destination's
 ingress policy (`ident(pkt.dst_ip, ipcache) in iso_in ...`), and the
 receiver's veth checks the receiver's ingress policy (`pkt.endpoint in
-iso_in ...`) for traffic nothing on its node admitted. The rule fd names
+iso_in ...`) for every flow new to it. The rule fd names
 says which: `iso_eg` is an egress check, whose subject is the source;
 `iso_in` an ingress check, whose subject is the destination.
 

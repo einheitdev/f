@@ -28,15 +28,17 @@ compile. So:
 pod's veth has two hooks: `@tc_ingress`, what the pod sends, and
 `@tc_egress`, what is delivered to it. NetworkPolicy allows a
 connection when the sender's egress policy and the receiver's ingress
-policy both allow it, and then allows its replies. Conntrack is one
-table per node and a hit in either direction reads `established`, so a
-flow the sender's hook admitted reads `established` at the receiver's
-hook on the same node. The receiver's ingress policy is therefore ALSO
-checked in the sender's hook, before the flow is admitted -- with the
-destination's identity read from the ipcache, and the sender's from
-`pkt.endpoint` -- and checked again at the receiver's own hook for
-traffic that comes from anywhere else (another node, the node itself,
-outside the cluster), where nothing on this node admitted it first.
+policy both allow it, and then allows its replies. The receiver's
+ingress policy is checked in the sender's hook, before the flow is
+admitted -- with the destination's identity read from the ipcache, and
+the sender's from `pkt.endpoint` -- and again at the receiver's own
+hook, for every flow new to it. Conntrack is one table per node, but a
+flow a @tc_ingress opened is new to the @tc_egress it is delivered to
+until that hook admits it (FWL_V04_SPEC.md, Conntrack, "Delivery"), so
+the receiver judges a sender on its own node as one on another node,
+the node itself or outside the cluster; FirewallPolicy rules there too.
+Through 0.11 such a flow read `established` there from its first
+packet, and the sender-side check was the only one for same-node pods.
 
 **Services** are f's own (docs/kubernetes.md, "Services"). The endpoints
 zone names the `services` table, so a pod's packet to a Service frontend
@@ -1016,10 +1018,10 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
   out += [
     admit,
     "",
-    "# What is delivered to a pod: its ingress policy, for traffic no",
-    "# pod's hook on this node admitted -- other nodes (whose own hooks",
-    "# judged the sender's egress), the outside, the node itself, which",
-    "# is always allowed (kubelet probes).",
+    "# What is delivered to a pod: its ingress policy, for every flow",
+    "# new to it -- from a pod on this node (whose hook opened the flow",
+    "# but has not delivered it), other nodes, the outside, and the node",
+    "# itself, which is always allowed (kubelet probes).",
     f"@tc_egress({config.zone})",
   ]
   out += _firewall_lines(firewall, fwpol.POD_ZONE, "tc_egress")
