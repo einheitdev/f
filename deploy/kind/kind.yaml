@@ -1,0 +1,15 @@
+# A kind cluster for f: no CNI and no kube-proxy, so f is both.
+# docs/quickstart-kind.md walks through it.
+#
+#   kind create cluster --config deploy/kind/kind.yaml
+#
+# To keep kind's kube-proxy, delete the kubeProxyMode line. f still
+# translates every Service itself; kube-proxy then does nothing.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+networking:
+  disableDefaultCNI: true
+  kubeProxyMode: "none"
+nodes:
+  - role: control-plane
+  - role: worker
