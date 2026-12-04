@@ -1503,8 +1503,52 @@ def _bind_masquerade(program: ast.Program, decls: dict, aliases: dict,
                             ("masquerade6", e.masquerade6, "cidr6")):
       if ref is not None:
         _check_cluster_set(e, attr, ref, kind, decls, aliases)
+    if e.dsr is not None:
+      _check_dsr(e, decls, aliases)
     if e.translates_addresses:
       _imply_both_hooks(program, e, have)
+
+
+def _check_dsr(e: ast.EndpointsDecl, decls: dict, aliases: dict) -> None:
+  """`dsr = <table>` is about the flows `snat_remote` sends on, so it
+  needs it; and it names a `cidr4` set with no value that no rule
+  writes: the backends' addresses (the nodes that read the option)
+  reached directly rather than from the zone's address."""
+  if not e.snat_remote:
+    raise FwlException(FwlError(
+      category="semantic",
+      message=(
+        f"endpoints '{e.name}' has dsr = {e.dsr.name} and no "
+        f"snat_remote = on: direct server return is how a Service flow "
+        f"sent on to another node's backend is answered, which only a "
+        f"zone that sends such flows on (`snat_remote = on`) has"
+      ),
+      span=e.dsr.span,
+    ))
+  target = aliases.get(e.dsr.name, e.dsr.name)
+  decl = decls.get(target)
+  if decl is None:
+    raise FwlException(FwlError(
+      category="semantic",
+      message=(
+        f"endpoints '{e.name}' names dsr = {e.dsr.name}, which is not "
+        f"a declared table"
+      ),
+      span=e.dsr.span,
+    ))
+  if decl.kind != "cidr4" or decl.value or decl.ttl_s is not None:
+    what = (f"kind = {decl.kind}" if decl.kind != "cidr4"
+            else "a table with values" if decl.value
+            else "a table rules write")
+    raise FwlException(FwlError(
+      category="semantic",
+      message=(
+        f"endpoints '{e.name}' names dsr = {e.dsr.name}, {what}; the "
+        f"backends answered directly are a cidr4 set (kind = cidr4, "
+        f"no value): IPv6 flows keep snat_remote"
+      ),
+      span=e.dsr.span,
+    ))
 
 
 def _check_cluster_set(e: ast.EndpointsDecl, attr: str, ref: ast.TableRef,
@@ -3164,6 +3208,10 @@ def table_refs(program: ast.Program):
       yield e.masquerade
     if e.masquerade6 is not None:
       yield e.masquerade6
+    # Direct server return: the zone reads the backends it reaches
+    # directly itself.
+    if e.dsr is not None:
+      yield e.dsr
     # Encapsulation: the zone reads the node maps itself.
     yield from e.tunnel_maps
 
@@ -3303,7 +3351,8 @@ def _resolve_tables(program: ast.Program) -> None:
   for e in program.endpoints:
     for ref in (e.services, e.backends, e.services6, e.backends6,
                 e.origins, e.origins6, e.affinity, e.affinity6,
-                e.masquerade, e.masquerade6, e.tunnel, e.tunnel6):
+                e.masquerade, e.masquerade6, e.dsr, e.tunnel,
+                e.tunnel6):
       if ref is not None and ref.resolved:
         read.add(ref.resolved)
   observed = _check_observe_targets(program, decls)

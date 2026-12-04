@@ -104,7 +104,7 @@ class TestTheLanguage:
                    "@tc_ingress(pods)\nallow\n")
 
   def test_the_unknown_attribute_message_names_it(self):
-    with pytest.raises(FwlException, match="drop_events, services"):
+    with pytest.raises(FwlException, match="drop_events, dsr, services"):
       parser.parse("endpoints pods { drops = on }\n"
                    "@tc_ingress(pods)\nallow\n")
 

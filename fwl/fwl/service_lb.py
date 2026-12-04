@@ -250,6 +250,14 @@ class Rev(NamedTuple):
   hairpin: bool
   state: int | None = None
   age: float | None = None
+  # Written by direct server return from an option another node's
+  # uplink sent (FWL_SVC_REV_DSR), not by this node's own translation.
+  dsr: bool = False
+
+
+# `fwl_svc_rev_val.flags`: the entry was written from a direct server
+# return option. MUST equal the emitter's FWL_SVC_REV_DSR.
+REV_DSR = 2
 
 
 def rev_closed(proto: int, state: int) -> bool:
@@ -395,9 +403,10 @@ def fwd_from_bytes(raw: bytes) -> tuple:
 def rev_value_bytes(value: Rev) -> bytes:
   """`struct fwl_svc_rev_val` (or `fwl_svc6_rev_val`) for a `Rev`."""
   addr, port, hairpin = value[:3]
+  flags = (1 if hairpin else 0) | (REV_DSR if value.dsr else 0)
   if isinstance(addr, ipaddress.IPv6Address):
-    return _REV6_VAL.pack(addr.packed, port, 1 if hairpin else 0, 0)
-  return _REV_VAL.pack(addr, port, 1 if hairpin else 0, 0)
+    return _REV6_VAL.pack(addr.packed, port, flags, 0)
+  return _REV_VAL.pack(addr, port, flags, 0)
 
 
 def life_value_bytes(value: Rev, now_ns: int) -> bytes | None:
@@ -420,10 +429,10 @@ def rev_from_bytes(raw: bytes, life: bytes | None = None,
   else:
     addr, port, flags, _ = _REV_VAL.unpack(raw[:_REV_VAL.size])
   if life is None:
-    return Rev(addr, port, bool(flags & 1))
+    return Rev(addr, port, bool(flags & 1), dsr=bool(flags & REV_DSR))
   seen, state = _LIFE_VAL.unpack(life[:_LIFE_VAL.size])
   return Rev(addr, port, bool(flags & 1), state,
-             max(0, now_ns - seen) / _NS)
+             max(0, now_ns - seen) / _NS, bool(flags & REV_DSR))
 
 
 def rev_view(rev: dict) -> dict:
@@ -431,7 +440,7 @@ def rev_view(rev: dict) -> dict:
   hairpin). The state is compared where a case names it
   (`rev_state_diff`), and the age never (the oracles' clocks differ by
   how long a run takes)."""
-  return {k: (v.addr, v.port, v.hairpin) for k, v in rev.items()}
+  return {k: (v.addr, v.port, v.hairpin, v.dsr) for k, v in rev.items()}
 
 
 def rev_state_diff(want: dict, got: dict) -> str | None:
@@ -487,7 +496,7 @@ def parse_flows(raw: dict, where: str,
       raise ValueError(f"{where}.fwd[{i}]: needs flow, backend, number")
     ip, port = parse_endpoint(e["backend"])
     fwd[parse_flow(e["flow"])] = (ip, port, int(e["number"]))
-  allowed = {"flow", "frontend", "hairpin", "state"} | (
+  allowed = {"flow", "frontend", "hairpin", "dsr", "state"} | (
     {"age"} if seed else set())
   for i, e in enumerate(raw.get("rev") or ()):
     if (not isinstance(e, dict) or set(e) - allowed
@@ -503,7 +512,7 @@ def parse_flows(raw: dict, where: str,
       state = state or 0
       age = float(e.get("age", 0))
     rev[parse_flow(e["flow"])] = Rev(addr, port, bool(e.get("hairpin")),
-                                     state, age)
+                                     state, age, bool(e.get("dsr")))
   return fwd, rev
 
 
@@ -515,9 +524,10 @@ def describe_flows(fwd: dict, rev: dict) -> str:
                  f"{_addr_text(ip)}:{port} #{n}")
   for k, v in sorted(rev.items(), key=lambda i: str(i)):
     a, port, hp = v[:3]
+    dsr = isinstance(v, Rev) and v.dsr
     lines.append(f"rev {flow_text(k)} -> "
                  f"{_addr_text(a)}:{port}"
-                 f"{' hairpin' if hp else ''}")
+                 f"{' hairpin' if hp else ''}{' dsr' if dsr else ''}")
   return "; ".join(lines) or "(empty)"
 
 

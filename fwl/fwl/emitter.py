@@ -857,6 +857,20 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     ),
   ),
   _MapKind(
+    r"fwl_dsr_stats", MapScope.SHARED,
+    "Direct server return: per-CPU counts of Service flows' packets "
+    "sent on to another node's backend with the client's address, of "
+    "those given the option that names the frontend, of datagrams that "
+    "went the snat_remote way instead, of SYNs dropped that could not "
+    "carry the option, and of options read from the wire, accepted or "
+    "refused. A property of the node's uplink, read as one figure",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "a tally of what the running programs did; the reverse entries "
+      "an option writes are in fwl_svc_rev, which is FLOW and is kept"
+    ),
+  ),
+  _MapKind(
     r"fwl_handoff_stats", MapScope.SHARED,
     "Handoff: per-CPU counts of replies a handoff zone's program handed "
     "to the ingress of the zone that translates them, and of those it "
@@ -2797,7 +2811,7 @@ _SVC_XLATE_TEMPLATE = """\
 // direct flow.
 static __always_inline void fwl_svc_direct(const struct fwl_svc_flow *f,
                                            __u8 tcp) {{
-  if (f->proto == IPPROTO_TCP && !fwl_svc_syn(tcp)) return;
+{dsr_direct}  if (f->proto == IPPROTO_TCP && !fwl_svc_syn(tcp)) return;
   struct fwl_svc_flow rk = {{}};
   rk.saddr = f->daddr;
   rk.daddr = f->saddr;
@@ -3077,6 +3091,17 @@ static __always_inline int fwl_svc_out_r(struct __sk_buff *ctx, int r) {{
 SVC_XLATE_CALL = (
   "  {\n"
   "    int _svc = fwl_svc_xlate(ctx);\n"
+  "    if (_svc != FWL_CONTINUE) return _svc;\n"
+  "  }\n"
+)
+
+# The same in a zone with `dsr`: a packet whose option was read is the
+# frontend's flow already given its backend, and goes on to the rules.
+DSR_XLATE_CALL = (
+  "  {\n"
+  "    int _svc = fwl_dsr_in(ctx);\n"
+  "    if (_svc == FWL_CONTINUE) _svc = fwl_svc_xlate(ctx);\n"
+  "    else if (_svc == FWL_DSR_TAKEN) _svc = FWL_CONTINUE;\n"
   "    if (_svc != FWL_CONTINUE) return _svc;\n"
   "  }\n"
 )
@@ -3667,9 +3692,13 @@ def _emit_services(
   """(map declarations, helpers) for a tc object of a Services zone."""
   fmt = _svc_format(e, decls)
   decl = _maybe_pin(_SVC_DECL_TEMPLATE.format(**fmt), pinned)
+  if e.dsr is not None and hook == ast.HOOK_TC_INGRESS:
+    decl += _maybe_pin(_DSR_DECL, pinned)
   helpers = _SVC_HELPERS_TEMPLATE.format(**fmt)
   if hook == ast.HOOK_TC_INGRESS:
     helpers += _SVC_XLATE_TEMPLATE.format(**fmt)
+    if e.dsr is not None:
+      helpers += _DSR_IN_TEMPLATE.format(**fmt)
   else:
     helpers += _SVC_OUT_TEMPLATE.format(**fmt)
   return decl, helpers
@@ -3694,7 +3723,9 @@ def _svc_format(e: ast.EndpointsDecl,
     "life_map": SVC_LIFE_MAP,
     "stats_map": SVC_STATS_MAP,
     "remote_reset": SVC_CB_RESET if e.snat_remote else "",
-    "remote_mark": SVC_REMOTE_MARK if e.snat_remote else "",
+    "remote_mark": (SVC_REMOTE_MARK + (SVC_DSR_MARK if e.dsr else "")
+                    if e.snat_remote else ""),
+    "dsr_direct": SVC_DSR_DIRECT if e.dsr is not None else "",
     # A pod is refused with ICMP, handed back into it. The uplink (a
     # NodePort, `snat_remote`) still drops: there is no peer to hand a
     # frame to, and sending one out would meet the uplink's egress.
@@ -5140,7 +5171,7 @@ static __always_inline int fwl_svc_remote(struct __sk_buff *ctx) {{
   struct fwl_masq_pkt p = {{}};
   __u8 proto = fwl_masq_parse(ctx, &p);
   if (proto != IPPROTO_TCP && proto != IPPROTO_UDP) return {not_v4};
-  __be32 me = fwl_masq_addr();
+{dsr_send}  __be32 me = fwl_masq_addr();
   if (!me) {{
     fwl_masq_stat(FWL_MASQ_STAT_NO_ADDRESS);
     return XDP_PASS;
@@ -5172,6 +5203,310 @@ SVC_REMOTE_MARK = (
   "  if (!bpf_map_lookup_elem(&fwl_ep_addr4, &be.ip))\n"
   "    ctx->cb[0] = FWL_SVC_CB_REMOTE;\n"
 )
+
+# --- Direct server return (`dsr = <cidr4 set>`, FWL_V04_SPEC.md § Direct
+# server return) --------------------------------------------------------
+#
+# A Service flow the uplink sends on to another node's backend leaves
+# with the client's own address rather than the node's (snat_remote),
+# when the backend's address is in the zone's `dsr` set: its node is
+# one that reads the option below. The flow's first packet -- a TCP SYN,
+# and every UDP datagram, since nothing of a datagram flow says which
+# is first -- carries the frontend it was addressed to in an IPv4
+# option of 8 bytes after the fixed header: type FWL_DSR_OPT_TYPE (RFC
+# 4727's experimental number 30, copied into fragments), length 8, the
+# frontend's port and address in network order. The backend's node
+# reads it at its own uplink, before anything else: a packet whose
+# frontend is one of that node's own frontends and whose destination
+# is one of that frontend's backends on that node records the reverse
+# entry that gives the reply its frontend (`fwl_svc_rev`, flagged
+# FWL_SVC_REV_DSR), and loses the option. The reply then leaves the
+# backend's node from the frontend, straight to the client.
+#
+# Why an option, and not encapsulation: the frontend is all the
+# backend's node needs, and a SYN or a datagram that fits the path with
+# 8 more bytes carries it with no tunnel to make, no MTU taken from
+# every flow, and no new device. Where it does not fit, a datagram goes
+# the snat_remote way (its reply comes back through this node, as
+# before), and a SYN is dropped and counted: TCP's own SYNs are small,
+# and only one carrying data (Fast Open) can be too big.
+#
+# A fragment of a datagram goes the snat_remote way too, first and
+# later alike: the fragments of one datagram must all take one way,
+# and a later fragment has no ports for the other node to read.
+_DSR_DECL = """\
+// Direct server return: the option a flow's first packet carries to
+// the backend's node, and what reading and writing it counted.
+#define FWL_DSR_OPT_TYPE 0x9E
+#define FWL_DSR_OPT_LEN  8
+#define FWL_SVC_REV_DSR  2
+#define FWL_DSR_TAKEN    (-2)
+
+#define FWL_DSR_STAT_SENT     0
+#define FWL_DSR_STAT_OPTION   1
+#define FWL_DSR_STAT_SNAT     2
+#define FWL_DSR_STAT_DROPPED  3
+#define FWL_DSR_STAT_ACCEPTED 4
+#define FWL_DSR_STAT_REFUSED  5
+#define FWL_DSR_STAT_SLOTS    6
+
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, FWL_DSR_STAT_SLOTS);
+  __type(key, __u32);
+  __type(value, __u64);
+} fwl_dsr_stats SEC(".maps");
+
+static __always_inline void fwl_dsr_stat(__u32 slot) {
+  __u64 *c = bpf_map_lookup_elem(&fwl_dsr_stats, &slot);
+  if (c) __sync_fetch_and_add(c, 1);
+}
+"""
+
+# Inside the Services translation of a zone with `dsr`: the frontend a
+# flow sent on to another node was addressed to, for its option.
+SVC_DSR_MARK = (
+  "  ctx->cb[1] = f.daddr;\n"
+  "  ctx->cb[2] = f.dport;\n"
+)
+
+# Inside `fwl_svc_direct` of a zone with `dsr`: a packet of a flow
+# another node sent here directly that opens nothing (a TCP segment
+# after its SYN) is a packet of that flow, and refreshes its reverse
+# entry with what it shows -- the client's FIN or RST -- as the
+# frontend's node's translation would have.
+SVC_DSR_DIRECT = (
+  "  if (f->proto == IPPROTO_TCP && !fwl_svc_syn(tcp)) {\n"
+  "    struct fwl_svc_flow dk = {};\n"
+  "    dk.saddr = f->daddr;\n"
+  "    dk.daddr = f->saddr;\n"
+  "    dk.sport = f->dport;\n"
+  "    dk.dport = f->sport;\n"
+  "    dk.proto = f->proto;\n"
+  f"    struct fwl_svc_rev_val *dv = bpf_map_lookup_elem(&{SVC_REV_MAP}, "
+  "&dk);\n"
+  "    if (dv && (dv->flags & FWL_SVC_REV_DSR)) {\n"
+  "      __u64 dnow = bpf_ktime_get_ns();\n"
+  f"      struct fwl_svc_life *dl = bpf_map_lookup_elem(&{SVC_LIFE_MAP}, "
+  "&dk);\n"
+  "      if (fwl_svc_lives(f->proto, dl, dnow))\n"
+  f"        fwl_svc_touch(&{SVC_LIFE_MAP}, &dk, dl,\n"
+  "                      fwl_svc_shows(f->proto, tcp, 0), dnow);\n"
+  "    }\n"
+  "  }\n"
+)
+
+# @tc_ingress of a zone with `dsr`, before the Services translation: an
+# option from the wire.
+_DSR_IN_TEMPLATE = """\
+// Remove the option this zone reads, leaving the packet as it was sent:
+// a 20-byte header, its length and checksum fixed. The skb's checksum
+// state follows (the removal and BPF_F_RECOMPUTE_CSUM), for the stack
+// that delivers it. 0, or -1.
+static __always_inline int fwl_dsr_pop(struct __sk_buff *ctx) {{
+  struct iphdr ip;
+  if (bpf_skb_load_bytes(ctx, FWL_SVC_IP_OFF, &ip, sizeof(ip))) return -1;
+  if (bpf_skb_adjust_room(ctx, -FWL_DSR_OPT_LEN, BPF_ADJ_ROOM_NET, 0))
+    return -1;
+  ip.ihl = 5;
+  ip.tot_len = bpf_htons(bpf_ntohs(ip.tot_len) - FWL_DSR_OPT_LEN);
+  ip.check = 0;
+  ip.check = fwl_svc_csum(&ip, sizeof(ip));
+  return bpf_skb_store_bytes(ctx, FWL_SVC_IP_OFF, &ip, sizeof(ip),
+                             BPF_F_RECOMPUTE_CSUM) ? -1 : 0;
+}}
+
+// A packet another node sent on to a backend here, its frontend in the
+// option after a 20-byte header. Accepted only when the frontend is one
+// of this node's own (the same Service's address and port), its origins
+// admit the client as they would here, and the destination is a backend
+// of that frontend on this node: so a forged option can make a backend
+// answer only as its own Service. The reply's reverse entry is written
+// (a SYN begins it again; a live one of this frontend is refreshed),
+// the option removed, and the packet goes on to the rules as the
+// frontend's flow translated: FWL_DSR_TAKEN. Anything else that carries
+// the option is dropped and counted; a packet without it is
+// FWL_CONTINUE.
+static __always_inline int fwl_dsr_in(struct __sk_buff *ctx) {{
+  void *data = (void *)(long)ctx->data;
+  void *data_end = (void *)(long)ctx->data_end;
+  struct ethhdr *eth = data;
+  if ((void *)(eth + 1) > data_end) return FWL_CONTINUE;
+  if (eth->h_proto != bpf_htons(ETH_P_IP)) return FWL_CONTINUE;
+  struct iphdr *ip = (void *)(eth + 1);
+  if ((void *)(ip + 1) > data_end) return FWL_CONTINUE;
+  if (ip->ihl != 5 + FWL_DSR_OPT_LEN / 4) return FWL_CONTINUE;
+  __u8 *opt = (void *)(ip + 1);
+  if ((void *)(opt + FWL_DSR_OPT_LEN) > data_end) return FWL_CONTINUE;
+  if (opt[0] != FWL_DSR_OPT_TYPE || opt[1] != FWL_DSR_OPT_LEN)
+    return FWL_CONTINUE;
+  __be16 vport;
+  __be32 vip;
+  __builtin_memcpy(&vport, opt + 2, sizeof(vport));
+  __builtin_memcpy(&vip, opt + 4, sizeof(vip));
+  __u8 proto = ip->protocol;
+  __be16 *ports = (void *)(opt + FWL_DSR_OPT_LEN);
+  // Only a whole TCP or UDP packet is ever given the option.
+  if ((proto != IPPROTO_TCP && proto != IPPROTO_UDP) ||
+      (ip->frag_off & bpf_htons(0x3FFF)) ||
+      (void *)(ports + 2) > data_end) {{
+    fwl_dsr_stat(FWL_DSR_STAT_REFUSED);
+    return XDP_DROP;
+  }}
+  struct fwl_svc_flow f = {{}};
+  f.saddr = ip->saddr;
+  f.daddr = ip->daddr;
+  f.sport = ports[0];
+  f.dport = ports[1];
+  f.proto = proto;
+  __u8 tcp = fwl_svc_tcp_flags(ctx, proto,
+                               FWL_SVC_IP_OFF + 20 + FWL_DSR_OPT_LEN);
+  struct fwl_svc_key k = {{
+    .vip = vip, .port = vport, .proto = proto, .pad = 0 }};
+  __u32 *sv = bpf_map_lookup_elem(&{svc_map}, &k);
+  if (!sv) {{
+    fwl_dsr_stat(FWL_DSR_STAT_REFUSED);
+    return XDP_DROP;
+  }}
+  __u32 number = *sv & FWL_SVC_NUMBER_MASK;
+{origin_check}
+  if (!fwl_svc_alive(number, f.daddr, f.dport) ||
+      !bpf_map_lookup_elem(&fwl_ep_addr4, &f.daddr)) {{
+    fwl_dsr_stat(FWL_DSR_STAT_REFUSED);
+    return XDP_DROP;
+  }}
+  __u64 now = bpf_ktime_get_ns();
+  struct fwl_svc_flow rk = {{}};
+  rk.saddr = f.daddr;
+  rk.daddr = f.saddr;
+  rk.sport = f.dport;
+  rk.dport = f.sport;
+  rk.proto = proto;
+  struct fwl_svc_rev_val want = {{
+    .addr = vip, .port = vport, .flags = FWL_SVC_REV_DSR, .pad = 0 }};
+  __u8 shows = fwl_svc_shows(proto, tcp, 0);
+  struct fwl_svc_rev_val *have = bpf_map_lookup_elem(&{rev_map}, &rk);
+  struct fwl_svc_life *hl =
+      have ? bpf_map_lookup_elem(&{life_map}, &rk) : 0;
+  if (have && have->addr == want.addr && have->port == want.port &&
+      have->flags == want.flags && !fwl_svc_syn(tcp) &&
+      fwl_svc_lives(proto, hl, now)) {{
+    fwl_svc_touch(&{life_map}, &rk, hl, shows, now);
+  }} else {{
+    struct fwl_svc_life nl = {{ .seen = now, .state = shows }};
+    bpf_map_update_elem(&{rev_map}, &rk, &want, BPF_ANY);
+    bpf_map_update_elem(&{life_map}, &rk, &nl, BPF_ANY);
+  }}
+  if (fwl_dsr_pop(ctx)) {{
+    fwl_svc_stat(FWL_SVC_STAT_ERROR);
+    return XDP_DROP;
+  }}
+  fwl_dsr_stat(FWL_DSR_STAT_ACCEPTED);
+  return FWL_DSR_TAKEN;
+}}
+"""
+
+# @tc_ingress of a zone with `dsr`, inside `fwl_svc_remote`: the send.
+_DSR_SEND_TEMPLATE = """\
+// Whether a packet 8 bytes longer still fits the route to its
+// destination: -1 when the FIB says it would need fragmenting, 0
+// otherwise (it fits, or the FIB has no answer, which the send asks
+// again and leaves to the stack).
+static __always_inline int fwl_dsr_fits(struct __sk_buff *ctx) {{
+  void *data = (void *)(long)ctx->data;
+  void *data_end = (void *)(long)ctx->data_end;
+  struct iphdr *ip = data + FWL_MASQ_IP_OFF;
+  if ((void *)(ip + 1) > data_end) return -1;
+  struct bpf_fib_lookup fib = {{}};
+  fib.family = AF_INET;
+  fib.tos = ip->tos;
+  fib.l4_protocol = ip->protocol;
+  fib.tot_len = bpf_ntohs(ip->tot_len) + FWL_DSR_OPT_LEN;
+  fib.ipv4_src = ip->saddr;
+  fib.ipv4_dst = ip->daddr;
+  fib.ifindex = ctx->ifindex;
+  return bpf_fib_lookup(ctx, &fib, sizeof(fib), 0) ==
+         BPF_FIB_LKUP_RET_FRAG_NEEDED ? -1 : 0;
+}}
+
+// Insert the option naming frontend `vip:vport` after the fixed IPv4
+// header, and fix the header's length and checksum. The transport
+// checksum covers none of it. 0, or -1 with the packet as it was.
+static __always_inline int fwl_dsr_push(struct __sk_buff *ctx, __be32 vip,
+                                        __be16 vport) {{
+  struct iphdr ip;
+  if (bpf_skb_load_bytes(ctx, FWL_MASQ_IP_OFF, &ip, sizeof(ip))) return -1;
+  if (bpf_skb_adjust_room(ctx, FWL_DSR_OPT_LEN, BPF_ADJ_ROOM_NET, 0))
+    return -1;
+  __u8 hdr[20 + FWL_DSR_OPT_LEN];
+  ip.ihl = 5 + FWL_DSR_OPT_LEN / 4;
+  ip.tot_len = bpf_htons(bpf_ntohs(ip.tot_len) + FWL_DSR_OPT_LEN);
+  ip.check = 0;
+  __builtin_memcpy(hdr, &ip, sizeof(ip));
+  hdr[20] = FWL_DSR_OPT_TYPE;
+  hdr[21] = FWL_DSR_OPT_LEN;
+  __builtin_memcpy(hdr + 22, &vport, sizeof(vport));
+  __builtin_memcpy(hdr + 24, &vip, sizeof(vip));
+  __u16 c = fwl_svc_csum(hdr, sizeof(hdr));
+  __builtin_memcpy(hdr + 10, &c, sizeof(c));
+  return bpf_skb_store_bytes(ctx, FWL_MASQ_IP_OFF, hdr, sizeof(hdr),
+                             BPF_F_RECOMPUTE_CSUM) ? -1 : 0;
+}}
+
+// A Service flow's packet the rules passed, for a backend on another
+// node: when that backend is in the zone's `dsr` set, sent on with the
+// client's address, its first packet carrying the frontend. FWL_CONTINUE
+// for the snat_remote way; a verdict otherwise.
+static __always_inline int fwl_dsr_send(struct __sk_buff *ctx,
+                                        const struct fwl_masq_pkt *p) {{
+  if (!fwl_tbl_{table_id}_v4(bpf_ntohl(p->daddr))) return FWL_CONTINUE;
+  __be32 vip = ctx->cb[1];
+  __be16 vport = (__be16)ctx->cb[2];
+  int opt;
+  if (p->proto == IPPROTO_UDP) {{
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    struct iphdr *ip = data + FWL_MASQ_IP_OFF;
+    if ((void *)(ip + 1) > data_end) return XDP_DROP;
+    if (ip->frag_off & bpf_htons(0x3FFF)) {{
+      fwl_dsr_stat(FWL_DSR_STAT_SNAT);
+      return FWL_CONTINUE;
+    }}
+    opt = 1;
+  }} else {{
+    opt = fwl_svc_syn(fwl_svc_tcp_flags(ctx, p->proto, p->l4));
+  }}
+  if (opt) {{
+    if (fwl_dsr_fits(ctx) || fwl_dsr_push(ctx, vip, vport)) {{
+      if (p->proto == IPPROTO_UDP) {{
+        fwl_dsr_stat(FWL_DSR_STAT_SNAT);
+        return FWL_CONTINUE;
+      }}
+      fwl_dsr_stat(FWL_DSR_STAT_DROPPED);
+      return XDP_DROP;
+    }}
+    fwl_dsr_stat(FWL_DSR_STAT_OPTION);
+  }}
+  fwl_dsr_stat(FWL_DSR_STAT_SENT);
+  return fwl_masq_fib(ctx, FWL_MASQ_STAT_FORWARDED);
+}}
+"""
+
+DSR_SEND_CALL = (
+  "  {\n"
+  "    int _dsr = fwl_dsr_send(ctx, &p);\n"
+  "    if (_dsr != FWL_CONTINUE) return _dsr;\n"
+  "  }\n"
+)
+
+
+def dsr_stat_names(c_source: str) -> dict[int, str]:
+  """Slot -> name for `fwl_dsr_stats`, read off the emitted #defines."""
+  return {
+    int(n): name.lower() for name, n in re.findall(
+      r"#define FWL_DSR_STAT_(\w+)\s+(\d+)", c_source)
+    if name != "SLOTS"
+  }
 
 
 # --- IPv6 source NAT: masquerade6 and snat_remote over services6 --------
@@ -5758,9 +6093,12 @@ def _emit_masquerade(
     if e.snat_remote:
       if e.services6 is not None:
         helpers += _SVC6_REMOTE_TEMPLATE
+      if e.dsr is not None:
+        helpers += _DSR_SEND_TEMPLATE.format(table_id=e.dsr.table_id)
       helpers += _SVC_REMOTE_TEMPLATE.format(
         not_v4=("fwl_svc6_remote(ctx)" if e.services6 is not None
-                else "XDP_PASS"))
+                else "XDP_PASS"),
+        dsr_send=DSR_SEND_CALL if e.dsr is not None else "")
   else:
     if e.masquerade is not None:
       helpers += _MASQ_OUT_TEMPLATE.format(
@@ -11441,7 +11779,8 @@ def _emit_zone_source(
         _NAT6_CFG_DECL_TEMPLATE.format(name=nat6_cfg_name), pinned_shared)
     # The zone's objects both carry the tables it names, as both carry
     # its Services tables: the egress one reads them.
-    for mref in (masq_zone.masquerade, masq_zone.masquerade6):
+    for mref in (masq_zone.masquerade, masq_zone.masquerade6,
+                 masq_zone.dsr):
       if (mref is not None
           and all(r.table_id != mref.table_id
                   for r in _collect_table_refs(units))):
@@ -11580,7 +11919,8 @@ def _emit_zone_source(
       svc_zone, tables or {}, zp.hook.kind, pinned_shared)
     route_helpers += svc_helpers
     if zp.hook.kind == ast.HOOK_TC_INGRESS:
-      tc_pull += SVC_XLATE_CALL
+      tc_pull += (DSR_XLATE_CALL if svc_zone.dsr is not None
+                  else SVC_XLATE_CALL)
     # IPv6 Services: their own maps and translation, after IPv4's (whose
     # helpers they use), only when the zone names `services6`.
     if svc6:

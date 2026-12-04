@@ -919,6 +919,17 @@ class EndpointsDecl:
   # back through this node (NodePort, `externalTrafficPolicy:
   # Cluster`). Its reply is translated back and sent on the same way.
   snat_remote: bool = False
+  # Direct server return (`{ dsr = <table> }`, needs `snat_remote`): a
+  # Service flow this zone translates to a backend on another node
+  # whose address that `cidr4` set covers keeps the client's address,
+  # and its first packet (a TCP SYN; every UDP datagram) carries the
+  # frontend to the backend's node in an IPv4 option, so that node
+  # answers the client itself, from the frontend. The zone also reads
+  # such an option from the wire: a packet to a local backend of the
+  # frontend it names records the reverse entry that gives the reply
+  # its frontend, and loses the option. A backend outside the set, a
+  # fragment of a UDP datagram and IPv6 keep `snat_remote`.
+  dsr: "TableRef | None" = None
   # Encapsulation (`{ tunnel = <table> }`): the zone's endpoint is a
   # collect_md tunnel device (VXLAN). Its @tc_egress program gives every
   # packet the stack sends into the device a tunnel key -- the node that

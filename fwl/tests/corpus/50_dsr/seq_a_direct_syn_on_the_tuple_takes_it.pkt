@@ -1,0 +1,69 @@
+name: "a SYN to the backend's own address without the option, on a tuple a direct server return flow recorded, takes the tuple: its replies are its own"
+source_fw: |
+  table cluster {
+    kind = cidr4
+    max = 256
+    source = "/var/lib/f/tables/cluster.txt"
+    writable = true
+  }
+  table dsr_peers {
+    kind = cidr4
+    max = 256
+    source = "/var/lib/f/tables/dsr_peers.txt"
+    writable = true
+  }
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+  endpoints uplink { services = services source_check = off masquerade = cluster snat_remote = on dsr = dsr_peers }
+
+  @tc_ingress(uplink)
+  allow
+
+  @tc_egress(uplink)
+  allow
+
+hook: tc_ingress
+ingress_zone: uplink
+endpoint_addrs: ["10.244.1.20"]
+table_data:
+  cluster: ["10.244.0.0/16", "10.96.0.0/12", "172.18.0.2/32", "172.18.0.3/32", "172.18.0.4/32"]
+  services: ["172.18.0.3:30080/tcp=7", "172.18.0.4:30080/tcp=7", "172.18.0.3:30053/udp=8", "198.51.100.7:80/tcp=7", "172.18.0.3:30090/tcp=9"]
+  svc_backends: ["7/10.244.1.20:8080", "7/10.244.2.30:8080", "8/10.244.1.20:5353", "9/10.244.1.21:9090"]
+  dsr_peers: ["10.244.0.0/24", "172.18.0.3/32"]
+
+sequence:
+  - name: "a flow sent directly"
+    builder: tcp(src_ip="203.0.113.5", dst_ip="10.244.1.20", src_port=51000, dst_port=8080, syn=true, dsr="172.18.0.3:30080")
+    expected:
+      bpf_action: allow
+      dsr_stats: {accepted: 1}
+  - name: "the same client and port, straight to the pod"
+    builder: tcp(src_ip="203.0.113.5", dst_ip="10.244.1.20", src_port=51000, dst_port=8080, syn=true)
+    expected:
+      bpf_action: allow
+      dsr_stats: {}
+      service_flows:
+        fwd: []
+        rev: []
+  - name: "its reply leaves from the pod"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.1.20", dst_ip="203.0.113.5", src_port=8080, dst_port=51000, syn=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "10.244.1.20"
+        src_port: 8080
+      service_stats: {}

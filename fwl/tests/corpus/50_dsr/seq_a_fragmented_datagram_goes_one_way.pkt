@@ -1,0 +1,77 @@
+name: "both fragments of a UDP datagram for a backend in the dsr set go the snat_remote way, the later one translated by its first's ports"
+source_fw: |
+  table cluster {
+    kind = cidr4
+    max = 256
+    source = "/var/lib/f/tables/cluster.txt"
+    writable = true
+  }
+  table dsr_peers {
+    kind = cidr4
+    max = 256
+    source = "/var/lib/f/tables/dsr_peers.txt"
+    writable = true
+  }
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+  endpoints uplink { services = services source_check = off masquerade = cluster snat_remote = on dsr = dsr_peers }
+
+  @tc_ingress(uplink)
+  allow
+
+hook: tc_ingress
+ingress_zone: uplink
+endpoints:
+  - ifname: vpod
+    addr: "10.244.0.10"
+    mac: "02:00:00:00:01:02"
+    host_mac: "02:00:00:00:01:01"
+    ident: 256
+    zone: pods
+  - ifname: eth0
+    addr: "172.18.0.3"
+    mac: "02:42:ac:12:00:03"
+    host_mac: "02:42:ac:12:00:fe"
+    ident: 1
+    zone: uplink
+table_data:
+  cluster: ["10.244.0.0/16", "10.96.0.0/12", "172.18.0.2/32", "172.18.0.3/32", "172.18.0.4/32"]
+  services: ["172.18.0.3:30080/tcp=7", "172.18.0.3:30053/udp=8", "198.51.100.7:80/tcp=9", "172.18.0.3:30081/tcp=10"]
+  svc_backends: ["7/10.244.1.20:8080", "8/10.244.1.20:5353", "9/10.244.1.20:8080", "10/10.244.2.30:8080"]
+  dsr_peers: ["10.244.1.0/24", "172.18.0.4/32"]
+state:
+  nat:
+    masq_ip: "172.18.0.3"
+
+sequence:
+  - name: "the first fragment"
+    builder: udp(src_ip="203.0.113.5", dst_ip="172.18.0.3", src_port=40000, dst_port=30053, frag_id=7)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "172.18.0.3"
+        dst_ip: "10.244.1.20"
+        ihl: 5
+      dsr_stats: {snat: 1}
+  - name: "the later fragment"
+    builder: udp(src_ip="203.0.113.5", dst_ip="172.18.0.3", src_port=40000, dst_port=30053, frag_id=7, frag_offset=1480, more_fragments=false)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "172.18.0.3"
+        dst_ip: "10.244.1.20"
+        ihl: 5
+      dsr_stats: {snat: 1}
