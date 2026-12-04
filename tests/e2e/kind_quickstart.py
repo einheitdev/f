@@ -21,16 +21,17 @@ release's names (`ghcr.io/einheitdev/f:X.Y.Z`), loaded into the nodes
 right after the cluster is made, and the tags removed at the end.
 
 How output is compared: blank lines are ignored; runs of whitespace
-match any whitespace (tables pad to the node names); every number, a
-pod name's generated suffix (`-cl6h2`) and `kind-control-plane` or
-`kind-worker` match their kind, since addresses, names and nodes
-differ (a version, `0.12.0`, must match as written); a line ending in
-`...` matches any line it begins; a line that is only `...` allows any
-lines; and kubectl's own `created`, `labeled`, `configured` and
-`condition met` lines may appear anywhere, as the page says it leaves
-them out, as may `kubectl f install`'s `waiting:` progress lines, whose
-steps depend on timing. A block without expected output must exit 0.
-The first block that fails stops the run.
+match any whitespace (tables pad to the node names); every number, a pod
+name's generated suffix (`-cl6h2`) and `kind-control-plane` or
+`kind-worker` match their kind, as does which of `kubectl f connectivity
+test`'s `server-a` and `server-b` answered, since addresses, names,
+nodes and backends differ (a version, `0.12.0`, must match as written);
+a line ending in `...` matches any line it begins; a line that is only
+`...` allows any lines; and kubectl's own `created`, `labeled`,
+`configured` and `condition met` lines may appear anywhere, as the page
+says it leaves them out, as may `kubectl f install`'s `waiting:`
+progress lines, whose steps depend on timing. A block without expected
+output must exit 0. The first block that fails stops the run.
 
 `--list` only parses the page and prints each block, how it would run
 and what it must print. The transcript is <work>/transcript.md.
@@ -61,7 +62,7 @@ NOISE = re.compile(r"\s(created|labeled|configured|unchanged|"
 # A version (three dotted numbers) is matched as written; any other
 # number, a generated name suffix and a kind node's name by their kind.
 TOKENS = re.compile(r"(?<![\d.])\d+\.\d+\.\d+(?![\d.])"
-                    r"|kind-(?:control-plane|worker)"
+                    r"|kind-(?:control-plane|worker)|\bserver-[ab]\b"
                     r"|-(?=[a-z0-9]*\d)[a-z0-9]{4,}\b|\d+")
 VERSION = re.compile(r"\d+\.\d+\.\d+")
 
@@ -126,6 +127,8 @@ def token_pattern(token):
       out.append(re.escape(word))
     elif word.startswith("kind-"):
       out.append("kind-(?:control-plane|worker)")
+    elif word.startswith("server-"):
+      out.append("server-[ab]")
     elif word.startswith("-"):
       out.append("-[a-z0-9]+")
     else:

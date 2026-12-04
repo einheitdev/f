@@ -75,6 +75,9 @@ def test_numbers_suffixes_and_nodes_match_their_kind():
     "[PASS] NodePort: http://172.18.0.4:31999/hostname answered\n")[0]
   assert qs.compare("# on node kind-worker (kube-system/f-cl6h2)\n",
                     "# on node kind-control-plane (kube-system/f-9xk2p)\n")[0]
+  assert qs.compare("answered by server-a\n", "answered by server-b\n")[0]
+  assert not qs.compare("answered by server-a\n",
+                        "answered by server-c\n")[0]
   assert qs.compare("Removed namespace f-connectivity-0ea7c7\n",
                     "Removed namespace f-connectivity-a1b2c3\n")[0]
 
