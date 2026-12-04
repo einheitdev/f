@@ -9,7 +9,7 @@
 
 They are separate because the compiler is several hundred MB of toolchain that has no business inside the one container that runs privileged. The compiler writes a bundle into `/var/lib/f/compiled`; `fd` loads `current` from there.
 
-Every release publishes both, for amd64 and arm64, in two registries. Pulling needs no login.
+Every release publishes both, for amd64 and arm64, in two registries. Pulling needs no login. **ghcr.io/einheitdev is the canonical registry**: it is the project's own, and the manifest, the Helm chart and `kubectl f install` use it. Docker Hub's `kruskowski/f` is a mirror of the same images, under a personal namespace.
 
 | | ghcr.io | Docker Hub |
 |---|---|---|
@@ -62,7 +62,7 @@ Until 2026-11-29 bundles lived under `/usr/share/f/compiled`, inside the image's
 `fd` needs a **privileged** container today, for three separate reasons:
 
 1. **Capabilities.** Loading and attaching XDP programs, pinning maps and reading the kernel's tables need `CAP_BPF`, `CAP_NET_ADMIN`, `CAP_PERFMON` and `CAP_SYS_RESOURCE` — the same four `fd.service` grants (`deploy/systemd/fd.service`).
-2. **`/proc/sys`.** `fd` sets `net.ipv4.ip_forward` when it arms and lowers it on the way out, and a container's `/proc/sys` is read-only unless the container is privileged. On a shared node that is also the problem in RELEASE_GAP_MAP I-A5: it is a host-wide switch.
+2. **`/proc/sys`.** `fd` sets `net.ipv4.ip_forward` when it arms and lowers it on the way out, and a container's `/proc/sys` is read-only unless the container is privileged. On a shared node that is also a problem in itself: it is a host-wide switch.
 3. **Mount propagation.** Kubernetes allows `Bidirectional` only for privileged containers, and the bpffs needs it.
 
 Memlock: `fd.service` sets `LimitMEMLOCK=infinity`, and a container runtime cannot always. On kernels from 5.11 BPF memory is charged to the cgroup instead, and the documented floor is 6.6, so this does not bite on a supported kernel.
@@ -118,8 +118,8 @@ $ kubectl -n f-system port-forward ds/f 8443:8443      # the dashboard
 
 ## What does not work yet
 
-- **`fd` cannot run load-only.** `reload firewall`, `commit` and the file watcher all compile by spawning `fwl`, and the `fd` image has no `fwl` (RELEASE_GAP_MAP I-B3). Until `fd` gains a load-only reload, the interim is the one the example uses: compile in the `compiler` image into `/var/lib/f/compiled`, point `current` at it, and **restart `fd`** to load it. Pinned conntrack and NAT survive the restart. Set `watch.enabled: false` in `fd.yaml`; `reload firewall` in the CLI will fail with a spawn error.
-- **`apply system` does not work.** `f-confd` writes systemd-networkd units and calls `networkctl`, `systemctl`, `hostnamectl` and `timedatectl` (RELEASE_GAP_MAP I-B4). None of those exist in a container. The interface model has to come from the host.
+- **`fd` cannot run load-only.** `reload firewall`, `commit` and the file watcher all compile by spawning `fwl`, and the `fd` image has no `fwl`. Until `fd` gains a load-only reload, the interim is the one the example uses: compile in the `compiler` image into `/var/lib/f/compiled`, point `current` at it, and **restart `fd`** to load it. Pinned conntrack and NAT survive the restart. Set `watch.enabled: false` in `fd.yaml`; `reload firewall` in the CLI will fail with a spawn error.
+- **`apply system` does not work.** `f-confd` writes systemd-networkd units and calls `networkctl`, `systemctl`, `hostnamectl` and `timedatectl`. None of those exist in a container. The interface model has to come from the host.
 - **`show log`, `show services` and `show install`** run `journalctl`, `systemctl` and `f-install` (I-C4). In a container they report that the tool is missing.
 - **The dashboard has no login** (I-A1). It is bound to loopback for that reason, and should stay there.
 - **Forwarding is host-wide.** `fd` owns `net.ipv4.ip_forward` (I-A5). Run it on a dedicated node, not beside other workloads.

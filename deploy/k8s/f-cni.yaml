@@ -1,7 +1,8 @@
 # f as the cluster's CNI: pod networking and NetworkPolicy on every node.
 #
-# RELEASE_GAP_MAP.md IV-A2. docs/kubernetes.md is the long form: what
-# works, what each container needs and why, and what is not done yet.
+# docs/kubernetes.md is the long form: what works, every setting, and
+# what is not done yet; docs/kubernetes-internals.md says what each
+# container needs and why.
 # f translates Services itself -- at each pod's veth, and
 # for the node's own sockets (its processes, hostNetwork pods) at
 # connect time -- so kube-proxy is not needed; see "Without kube-proxy".
@@ -144,7 +145,7 @@
 # Images: replace ghcr.io/einheitdev/f:0.11.0 and f-compiler:0.11.0 with what
 # `ci/build.py image` built (and `kind load docker-image`ed) or the
 # release workflow pushed. The agent runs in the compiler image because
-# it compiles (I-B3); fd's image carries no compiler.
+# it compiles; fd's image carries no compiler.
 # FQDNPolicy: egress to DNS names (f_agent/fqdn.py; docs/kubernetes.md,
 # "Egress to DNS names"). Namespaced, like a NetworkPolicy, and combined
 # with them: the pods it selects are isolated for egress, and may reach

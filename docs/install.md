@@ -307,7 +307,7 @@ addressing: external
  eth0      │ (host's name) │ (external) │ wan  │ yes
 ```
 
-What is still unproven on a cloud: `fd` attaching to the cloud's NIC (native XDP is often unavailable there; see `RELEASE_GAP_MAP.md` I-C1), and the cloud prerequisites, such as source/destination checks and metadata traffic under `default drop` (I-C6).
+What is still unproven on a cloud: `fd` attaching to the cloud's NIC (native XDP is often unavailable there), and the cloud prerequisites, such as source/destination checks and metadata traffic under `default drop`.
 
 ---
 
