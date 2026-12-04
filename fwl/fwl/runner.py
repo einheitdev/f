@@ -683,7 +683,7 @@ def _interpret(case: pkt.PktCase, program: ast.Program, trace=None):
   result = interpreter.evaluate_full(
     program, case.packet.fields, _private_rl_state(case, program),
     geoip_data=(case.geoip_data or None),
-    conntrack=interpreter.ConntrackTable(case.conntrack_seed),
+    conntrack=_seed_table(case),
     nat=nat_state,
     table_data=(case.table_data or None),
     endpoint_ident=case.endpoint_ident,
@@ -941,7 +941,8 @@ def _bpf_oracle(
     program, case.table_data or {}
   ).items():
     map_init[name] = entries
-  map_init.update(_build_conntrack_map_init(case.conntrack_seed))
+  map_init.update(_build_conntrack_map_init(
+    case.conntrack_seed, case.conntrack_seed_states))
   for name, entries in _build_nat_map_init(case).items():
     map_init[name] = entries
   map_init.update(_endpoint_map_init(c_source, case.endpoint_ident))
@@ -1234,7 +1235,8 @@ def _bpf_map_init(program, case, c_source):
     program, case.table_data or {}
   ).items():
     map_init[name] = entries
-  map_init.update(_build_conntrack_map_init(case.conntrack_seed))
+  map_init.update(_build_conntrack_map_init(
+    case.conntrack_seed, case.conntrack_seed_states))
   for name, entries in _build_nat_map_init(case).items():
     map_init[name] = entries
   map_init.update(_endpoint_map_init(c_source, case.endpoint_ident))
@@ -1351,7 +1353,7 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
     if step.hook is not None and step.hook not in programs:
       programs[step.hook] = _zone_program(full, case.ingress_zone,
                                           step.hook)
-  ct = interpreter.ConntrackTable(case.conntrack_seed)
+  ct = _seed_table(case)
   # NAT state is carried across the sequence for the same reason the
   # conntrack table is: the BPF oracle loads the program once, so its
   # `fwl_nat` map persists between packets. Passing no NatState here
@@ -1435,6 +1437,10 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
         f"step {i} ({step.name}): expected {want.value}, "
         f"got {action.value}",
       )
+    ct_diff = _check_conntrack(step.expected, ct.entries(), "interpreter")
+    if ct_diff:
+      return OracleResult(
+        "interpreter", "fail", f"step {i} ({step.name}): {ct_diff}")
     if endpoints or "delivered_to" in step.expected:
       diff = _check_delivery(
         step.expected,
@@ -1515,7 +1521,8 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
       _zone_program(full, case.ingress_zone, h), case.table_data or {}
     ).items():
       map_init.setdefault(name, {}).update(entries)
-  map_init.update(_build_conntrack_map_init(case.conntrack_seed))
+  map_init.update(_build_conntrack_map_init(
+    case.conntrack_seed, case.conntrack_seed_states))
   # Seed `fwl_nat` / `fwl_nat_cfg` here too. The single-packet path has
   # always done this; omitting it meant a sequence that declared
   # `state.nat` was run with those maps empty on this oracle and seeded
@@ -1608,6 +1615,10 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
         f"step {i} ({step.name}): expected {want.value}, "
         f"got {res.action.value}",
       )
+    ct_diff = _check_conntrack(step.expected, _ct_from_bytes(res.ct_maps),
+                               "bpf")
+    if ct_diff:
+      return OracleResult("bpf", "fail", f"step {i} ({step.name}): {ct_diff}")
     if endpoints or "delivered_to" in step.expected:
       diff = _check_delivery(
         step.expected,
@@ -1805,10 +1816,8 @@ def _build_map_init(
   return result
 
 
-def _build_conntrack_map_init(
-  seed: tuple,
-) -> dict[str, dict[bytes, bytes]]:
-  """Translate the conntrack seed into map key/value bytes, by map.
+def _ct_key_bytes(key: tuple) -> tuple[str, bytes]:
+  """The map a conntrack key belongs to and its key bytes.
 
   An IPv4 tuple `(proto, src_u32, dst_u32, sport, dport)` goes to
   `conntrack`, packed as the BPF program's `struct fwl_conn_key` (===
@@ -1818,31 +1827,79 @@ def _build_conntrack_map_init(
   protocol byte, and 3 pad bytes. An IPv6 tuple (its addresses
   `ipaddress.IPv6Address`) goes to `conntrack6` as `struct
   fwl_conn_key6` (=== ConnKey6): the 16 address bytes as on the wire,
-  then the same ports, protocol and padding. The value is an
-  ESTABLISHED `struct fwl_conn_value` (state = 1) for both. Empty maps
-  are left out.
+  then the same ports, protocol and padding.
   """
   import ipaddress
+  proto, src, dst, sport, dport = key
+  if isinstance(src, ipaddress.IPv6Address):
+    proto_num = pkt._CONNTRACK6_PROTO_NUM[proto]
+    return "conntrack6", (src.packed + dst.packed
+                          + struct.pack("<HHB3x", sport, dport, proto_num))
+  proto_num = pkt._CONNTRACK_PROTO_NUM[proto]
+  return "conntrack", (struct.pack(">II", src, dst)
+                       + struct.pack("<HHB3x", sport, dport, proto_num))
+
+
+def _build_conntrack_map_init(
+  seed: tuple, states: tuple = (),
+) -> dict[str, dict[bytes, bytes]]:
+  """Translate the conntrack seed into map key/value bytes, by map
+  (`_ct_key_bytes`).
+
+  The value is a `struct fwl_conn_value` whose `state` is the entry's
+  in `states` ((key, state) pairs), else `tracked` (0x01), what every
+  entry is made with. Empty maps are left out.
+  """
   import time
   out: dict[str, dict[bytes, bytes]] = {}
   now_ns = time.monotonic_ns()
-  value = struct.pack("<QQB7x", now_ns, 1, 1)
-  for proto, src, dst, sport, dport in seed:
-    if isinstance(src, ipaddress.IPv6Address):
-      proto_num = pkt._CONNTRACK6_PROTO_NUM[proto]
-      key = (src.packed + dst.packed
-             + struct.pack("<H", sport) + struct.pack("<H", dport)
-             + struct.pack("<B", proto_num) + b"\x00\x00\x00")
-      out.setdefault("conntrack6", {})[key] = value
-      continue
-    proto_num = pkt._CONNTRACK_PROTO_NUM[proto]
-    key = (
-      struct.pack(">I", src) + struct.pack(">I", dst)
-      + struct.pack("<H", sport) + struct.pack("<H", dport)
-      + struct.pack("<B", proto_num) + b"\x00\x00\x00"
-    )
-    out.setdefault("conntrack", {})[key] = value
+  given = dict(states)
+  for key in seed:
+    value = struct.pack("<QQB7x", now_ns, 1,
+                        given.get(key, pkt.CT_STATE_BITS["tracked"]))
+    name, kb = _ct_key_bytes(key)
+    out.setdefault(name, {})[kb] = value
   return out
+
+
+def _seed_table(case: pkt.PktCase) -> interpreter.ConntrackTable:
+  """The interpreter's conntrack table as `case` seeds it."""
+  return interpreter.ConntrackTable(case.conntrack_seed,
+                                    dict(case.conntrack_seed_states))
+
+
+def _ct_from_bytes(dumps: dict) -> dict[tuple, int]:
+  """`conntrack` / `conntrack6` as the BPF oracle dumped them, as
+  {interpreter key: state byte}."""
+  import ipaddress
+  names = {v: k for k, v in pkt._CONNTRACK_PROTO_NUM.items()}
+  names6 = {v: k for k, v in pkt._CONNTRACK6_PROTO_NUM.items()}
+  out: dict[tuple, int] = {}
+  for kb, vb in dumps.get("conntrack", {}).items():
+    src, dst = struct.unpack(">II", kb[:8])
+    sport, dport, proto = struct.unpack("<HHB", kb[8:13])
+    out[(names.get(proto, proto), src, dst, sport, dport)] = vb[16]
+  for kb, vb in dumps.get("conntrack6", {}).items():
+    sport, dport, proto = struct.unpack("<HHB", kb[32:37])
+    out[(names6.get(proto, proto), ipaddress.IPv6Address(kb[:16]),
+         ipaddress.IPv6Address(kb[16:32]), sport, dport)] = vb[16]
+  return out
+
+
+def _check_conntrack(expected: dict, table: dict, oracle: str) -> str:
+  """`expected.conntrack` against `table` ({key: state byte}); the
+  first entry whose state differs, or ''."""
+  if "conntrack" not in expected:
+    return ""
+  want = pkt.parse_conntrack_expectation(expected["conntrack"],
+                                         "expected.conntrack")
+  for key, state in want.items():
+    got = table.get(key)
+    if got != state:
+      return (f"conntrack {key}: expected state "
+              f"{pkt.describe_ct_state(state)}, got "
+              f"{pkt.describe_ct_state(got)} ({oracle})")
+  return ""
 
 
 _NAT_TYPE_NUM = {"snat": 1, "dnat": 2}

@@ -8832,11 +8832,12 @@ def _emit_parse_prelude(
           // them. What changes is what is left behind afterwards.
           if (proto == IPPROTO_TCP) {
             if (tcp_fin) {
-              // One bit per direction. Both set means each end has
-              // said it is done, which is what the daemon's GC reads
-              // to reap the entry in seconds instead of holding it
-              // for the full idle timeout.
-              _ct_v->state |= _ct_rev ? 0x02 : 0x01;
+              // One bit per direction (CT_FIN_FORWARD/REVERSE). Both
+              // set means each end has said it is done, which is what
+              // the daemon's GC reads to reap the entry in seconds
+              // instead of holding it for the full idle timeout. Not
+              // 0x01/0x02: 0x01 is set on every entry when it is made.
+              _ct_v->state |= _ct_rev ? 0x20 : 0x10;
             }
             if (tcp_rst) {
               // Marked, NOT deleted, and the difference is a
@@ -9002,7 +9003,7 @@ def _emit_ct6_block(delivers: bool = False) -> str:
           // Teardown marks, as for IPv4 (see the IPv4 branch).
           if (proto == IPPROTO_TCP) {
             if (tcp_fin)
-              _ct6_v->state |= _ct6_rev ? 0x02 : 0x01;
+              _ct6_v->state |= _ct6_rev ? 0x20 : 0x10;
             if (tcp_rst)
               _ct6_v->state |= 0x04;
           }
@@ -9731,12 +9732,32 @@ def _emit_vlan_compare(cmp: ast.Comparison) -> str:
   return f"(vlan_ok && ({c_field} {cmp.op} {val}))"
 
 
+# The bits of a conntrack entry's `state` byte (`struct fwl_conn_value`),
+# which `include/f/conntrack_mgr.h` names too (kConn*) and fd's GC and
+# listing read. FWL_V04_SPEC.md § Conntrack, "The state byte".
+#
+# Set on every entry when it is made, by every writer (an admission,
+# a NAT, the egress tracker), and never cleared. It says nothing but
+# that the entry exists: a fresh entry reads 0x01. Through 0.11 the
+# opening side's FIN was ALSO 0x01, so a fresh entry already read as
+# half closed, and one FIN from the other side made it read closed.
+CT_TRACKED = 0x01
+# Retired: the other side's FIN through 0.11. Nothing sets it now and
+# fd's GC ignores it, so an entry an older datapath marked lives the
+# full idle timeout rather than the closed one -- never shorter.
+CT_RETIRED_FIN_REVERSE = 0x02
+# A RST was seen, from either side (a mark, never a deletion).
+CT_RESET = 0x04
 # The `state` bit of a conntrack entry a @tc_ingress block opened and no
 # @tc_egress block has admitted a packet of yet: the flow is not yet
-# delivered (FWL_V04_SPEC.md § Connection tracking, "Delivery"). Beside
-# the teardown marks (0x01, 0x02, 0x04), which fd's GC reads; it reads
-# none of this one. `include/f/conntrack_mgr.h` names it too.
+# delivered (FWL_V04_SPEC.md § Conntrack, "Delivery"). fd's GC reads
+# none of this one.
 CT_UNDELIVERED = 0x08
+# A FIN from the side that opened the flow (a hit on the entry's own
+# key), and one from the other side (a hit on its reverse). Both set is
+# a closed connection, which fd's GC reaps after `closed_timeout_s`.
+CT_FIN_FORWARD = 0x10
+CT_FIN_REVERSE = 0x20
 
 # A @tc_egress block's forward probe: an undelivered entry is a miss
 # here, remembered in `ct_pend` for the admission that delivers it. Its
@@ -9776,9 +9797,10 @@ def _emit_ct_create(indent: str = "    ", ct6: bool = False,
   a @tc_egress block's admission of a flow it read as new because it
   is undelivered (`ct_pend`) clears the bit instead of inserting.
   """
-  state = "1"
+  # CT_TRACKED, written `1` as every other writer of an entry writes it.
+  state = f"{CT_TRACKED}"
   if hook == ast.HOOK_TC_INGRESS:
-    state = f"1 | 0x{CT_UNDELIVERED:02x}"
+    state = f"{CT_TRACKED} | 0x{CT_UNDELIVERED:02x}"
 
   def make(table, key, value):
     insert = (f"bpf_map_update_elem("

@@ -786,10 +786,12 @@ auto RenderShowConntrack(const Response& resp,
   AddColumn(t, "STATE", Align::Left, Priority::High);
   AddColumn(t, "PACKETS", Align::Right, Priority::Medium);
   for (const auto& c : j) {
+    // fd's ConnStateLabel: a connection still carrying traffic one way
+    // or both, or one that has ended (`closed`, `reset`).
     auto state = c.value("state", "");
-    auto sem = state == "established" ? Semantic::Good
-               : state == "invalid" ? Semantic::Bad
-               : Semantic::Warn;
+    auto sem = state == "established" || state == "half-closed"
+                   ? Semantic::Good
+                   : Semantic::Warn;
     auto src = std::format("{}:{}",
         c.value("src", "0.0.0.0"), c.value("src_port", 0));
     auto dst = std::format("{}:{}",
@@ -1337,9 +1339,9 @@ auto RenderShowDevice(const Response& resp, Renderer& renderer)
     AddColumn(t, "IDLE", Align::Right, Priority::High);
     for (const auto& f : flows) {
       auto state = f.value("state", "");
-      auto sem = state == "established" ? Semantic::Good
-                 : state == "invalid"   ? Semantic::Bad
-                                        : Semantic::Warn;
+      auto sem = state == "established" || state == "half-closed"
+                     ? Semantic::Good
+                     : Semantic::Warn;
       auto idle = f.value("idle", -1);
       AddRow(t, {
           Cell{f.value("direction", ""), Semantic::Info},

@@ -111,9 +111,9 @@ auto DecorateConntrack(json entries) -> json {
   if (!entries.is_array()) return json::array();
   for (auto& c : entries) {
     auto st = c.value("state", "");
-    c["state_semantic"] = st == "established" ? kGood
-                          : st == "invalid"   ? kBad
-                                              : kWarn;
+    // fd's ConnStateLabel: still carrying traffic, or ended.
+    c["state_semantic"] =
+        st == "established" || st == "half-closed" ? kGood : kWarn;
   }
   return entries;
 }

@@ -1,0 +1,25 @@
+name: "a dropped SYN makes no entry; a UDP flow is never marked"
+source_fw: |
+  @xdp(eth0)
+  allow if conntrack(pkt).state == established
+  allow if pkt.proto == udp and pkt.dst_port == 53
+  default drop
+sequence:
+  - name: "a SYN to 80 is dropped: no entry"
+    builder: tcp(src_ip="10.0.0.1", dst_ip="10.0.0.2", src_port=40007, dst_port=80, syn=true)
+    expected:
+      bpf_action: drop
+      conntrack:
+        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40007, dst_port: 80, state: absent }
+  - name: "a query opens a UDP flow"
+    builder: udp(src_ip="10.0.0.1", dst_ip="10.0.0.2", src_port=40008, dst_port=53)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: udp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40008, dst_port: 53, state: [tracked] }
+  - name: "its reply leaves it as it was"
+    builder: udp(src_ip="10.0.0.2", dst_ip="10.0.0.1", src_port=53, dst_port=40008)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: udp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40008, dst_port: 53, state: [tracked] }

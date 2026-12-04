@@ -97,6 +97,10 @@ class PktCase:
   # ordered list of PktStep run against one carried-over conntrack
   # table (interpreter) / one loaded BPF object (bpf).
   conntrack_seed: tuple = ()
+  # The `state` byte of each seeded entry that names one (`state:` on a
+  # `state.conntrack` entry), as ((key, state), ...): an entry an older
+  # datapath left in a pinned map. The others start `tracked`.
+  conntrack_seed_states: tuple = ()
   sequence: tuple = None  # type: ignore[assignment]
   # v0.4 § 6: the zone the packet arrives on, naming which @xdp block
   # evaluates it in a multi-zone unit. None selects the first/only
@@ -1560,6 +1564,11 @@ _EXPECTED_KEYS = frozenset({
   # arrived), and the `fwl_handoff_stats` slots it moved (the complete
   # set).
   "handed_to", "handoff_stats",
+  # Conntrack (a sequence step): entries of `conntrack` / `conntrack6`
+  # after the packet, each in `state.conntrack` form with its `state`
+  # byte (a list of `CT_STATE_BITS` names and integers, or `absent`).
+  # Only the entries listed are compared.
+  "conntrack",
 })
 DROP_EVENT_KEYS = frozenset({
   "zone", "hook", "rule", "family", "proto", "src", "dst", "src_port",
@@ -1601,8 +1610,18 @@ _SEQUENCE_STEP_KEYS = frozenset({
   "endpoint_ident", "advance", "hook", "endpoint_addrs", "cpu",
 })
 _CONNTRACK_ENTRY_KEYS = frozenset({
-  "src_ip", "dst_ip", "src_port", "dst_port", "proto",
+  "src_ip", "dst_ip", "src_port", "dst_port", "proto", "state",
 })
+# The bits of a conntrack entry's `state` byte by name, as a case
+# writes them (FWL_V04_SPEC.md § Conntrack, "The state byte"). 0x02 has
+# no name: it is retired, and a case that means it writes the integer.
+CT_STATE_BITS = {
+  "tracked": 0x01,
+  "reset": 0x04,
+  "undelivered": 0x08,
+  "fin_forward": 0x10,
+  "fin_reverse": 0x20,
+}
 # An IPv4 seed's proto is one of these three; an IPv6 one's (the
 # `conntrack6` map) one of the next.
 _CONNTRACK_PROTO_NUM = {
@@ -1703,59 +1722,122 @@ def _parse_nat_masq6(raw: Any):
   return _ipv6_mapping_addr(raw["masq_ip6"], "state.nat.masq_ip6")
 
 
-def _parse_conntrack_seed(raw: Any) -> tuple:
-  """Parse `state.conntrack` into normalized forward 5-tuple keys.
+def _parse_ct_state(raw: Any, where: str) -> int:
+  """A conntrack entry's `state` byte: a list of `CT_STATE_BITS` names
+  and integers, OR'd together, or one integer."""
+  items = raw if isinstance(raw, list) else [raw]
+  out = 0
+  for item in items:
+    if isinstance(item, bool):
+      raise ValueError(f"{where}: {item!r} is not a state bit")
+    if isinstance(item, int):
+      if not 0 <= item <= 0xFF:
+        raise ValueError(f"{where}: {item} does not fit the state byte")
+      out |= item
+    elif item in CT_STATE_BITS:
+      out |= CT_STATE_BITS[item]
+    else:
+      raise ValueError(
+        f"{where}: unknown state bit {item!r} (one of "
+        f"{', '.join(sorted(CT_STATE_BITS))}, or an integer)")
+  return out
+
+
+def describe_ct_state(state: int | None) -> str:
+  """`state` in the names a case writes it with; `absent` for None."""
+  if state is None:
+    return "absent"
+  names = [n for n, b in CT_STATE_BITS.items() if state & b]
+  rest = state & ~sum(CT_STATE_BITS.values())
+  if rest:
+    names.append(f"0x{rest:02x}")
+  return "[" + ", ".join(names) + "]"
+
+
+def _parse_conntrack_entries(raw: Any, where: str) -> list:
+  """Parse a list of conntrack entries into (key, state) pairs.
 
   Each entry is a mapping with src_ip/dst_ip/proto (required) and
-  optional src_port/dst_port (default 0, as for ICMP). An entry with
-  IPv6 addresses is a `conntrack6` flow (proto tcp/udp/icmp6). The
-  returned keys match the interpreter's `ConntrackTable` format:
-  `(proto_str, src, dst, src_port, dst_port)`, the addresses u32s for
-  IPv4 and `ipaddress.IPv6Address` for IPv6.
+  optional src_port/dst_port (default 0, as for ICMP) and `state`
+  (None when absent; `absent` is -1). An entry with IPv6 addresses is
+  a `conntrack6` flow (proto tcp/udp/icmp6). The keys match the
+  interpreter's `ConntrackTable` format: `(proto_str, src, dst,
+  src_port, dst_port)`, the addresses u32s for IPv4 and
+  `ipaddress.IPv6Address` for IPv6.
   """
   if raw is None:
-    return ()
+    return []
   if not isinstance(raw, list):
-    raise ValueError("state.conntrack must be a list of entries")
+    raise ValueError(f"{where} must be a list of entries")
   out: list[tuple] = []
   for i, entry in enumerate(raw):
+    at = f"{where}[{i}]"
     if not isinstance(entry, dict):
-      raise ValueError(f"state.conntrack[{i}] must be a mapping")
-    _reject_unknown_keys(
-      entry, _CONNTRACK_ENTRY_KEYS, f"state.conntrack[{i}]"
-    )
+      raise ValueError(f"{at} must be a mapping")
+    _reject_unknown_keys(entry, _CONNTRACK_ENTRY_KEYS, at)
+    state = None
+    if entry.get("state") == "absent":
+      state = -1
+    elif "state" in entry:
+      state = _parse_ct_state(entry["state"], f"{at}.state")
     proto = entry.get("proto")
     if "src_ip" not in entry or "dst_ip" not in entry:
-      raise ValueError(
-        f"state.conntrack[{i}] requires src_ip and dst_ip"
-      )
+      raise ValueError(f"{at} requires src_ip and dst_ip")
     if ":" in str(entry["src_ip"]) or ":" in str(entry["dst_ip"]):
       # An IPv6 flow, for `conntrack6`: both addresses IPv6, held as
       # `ipaddress.IPv6Address` exactly as the interpreter keys one.
       if proto not in _CONNTRACK6_PROTO_NUM:
         raise ValueError(
-          f"state.conntrack[{i}].proto must be one of tcp/udp/icmp6 "
+          f"{at}.proto must be one of tcp/udp/icmp6 "
           f"for an IPv6 flow; got {proto!r}"
         )
       try:
         src = ipaddress.IPv6Address(entry["src_ip"])
         dst = ipaddress.IPv6Address(entry["dst_ip"])
       except ValueError as exc:
-        raise ValueError(f"state.conntrack[{i}]: {exc}") from exc
-      out.append((proto, src, dst, int(entry.get("src_port", 0)),
-                  int(entry.get("dst_port", 0))))
+        raise ValueError(f"{at}: {exc}") from exc
+      out.append(((proto, src, dst, int(entry.get("src_port", 0)),
+                   int(entry.get("dst_port", 0))), state))
       continue
     if proto not in _CONNTRACK_PROTO_NUM:
       raise ValueError(
-        f"state.conntrack[{i}].proto must be one of "
+        f"{at}.proto must be one of "
         f"tcp/udp/icmp for an IPv4 flow; got {proto!r}"
       )
-    src = _ipv4_str_to_int(entry["src_ip"], f"state.conntrack[{i}].src_ip")
-    dst = _ipv4_str_to_int(entry["dst_ip"], f"state.conntrack[{i}].dst_ip")
+    src = _ipv4_str_to_int(entry["src_ip"], f"{at}.src_ip")
+    dst = _ipv4_str_to_int(entry["dst_ip"], f"{at}.dst_ip")
     sport = int(entry.get("src_port", 0))
     dport = int(entry.get("dst_port", 0))
-    out.append((proto, src, dst, sport, dport))
-  return tuple(out)
+    out.append(((proto, src, dst, sport, dport), state))
+  return out
+
+
+def _parse_conntrack_seed(raw: Any) -> tuple:
+  """Parse `state.conntrack` into normalized forward 5-tuple keys
+  (`_parse_conntrack_entries`)."""
+  return tuple(k for k, _ in
+               _parse_conntrack_entries(raw, "state.conntrack"))
+
+
+def _parse_conntrack_seed_states(raw: Any) -> tuple:
+  """The `state.conntrack` entries that name a `state`, as
+  ((key, state), ...)."""
+  pairs = _parse_conntrack_entries(raw, "state.conntrack")
+  for key, state in pairs:
+    if state == -1:
+      raise ValueError("state.conntrack: a seeded entry cannot be absent")
+  return tuple((k, s) for k, s in pairs if s is not None)
+
+
+def parse_conntrack_expectation(raw: Any, where: str) -> dict:
+  """A step's `expected.conntrack`: {key: state, or None for absent}."""
+  pairs = _parse_conntrack_entries(raw, where)
+  out = {}
+  for i, (key, state) in enumerate(pairs):
+    if state is None:
+      raise ValueError(f"{where}[{i}] requires state")
+    out[key] = None if state == -1 else state
+  return out
 
 
 def _reject_unknown_keys(
@@ -1981,6 +2063,9 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
       raw["expected"], _EXPECTED_KEYS, f"sequence[{i}].expected"
     )
     _check_counter_changes_declared(doc, raw["expected"])
+    if "conntrack" in raw["expected"]:
+      parse_conntrack_expectation(raw["expected"]["conntrack"],
+                                  f"sequence[{i}].expected.conntrack")
     packet = _build_from_spec(raw["builder"], raw.get("truncate_to"))
     steps.append(PktStep(
       name=raw.get("name", f"step {i}"),
@@ -2026,6 +2111,9 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
     geoip_data=_parse_geoip_data(doc),
     table_data=_parse_table_data(doc),
     conntrack_seed=_parse_conntrack_seed(
+      (doc.get("state") or {}).get("conntrack")
+    ),
+    conntrack_seed_states=_parse_conntrack_seed_states(
       (doc.get("state") or {}).get("conntrack")
     ),
     # `state.nat` was parsed for single-packet cases and silently
@@ -2309,6 +2397,10 @@ def load(path: Path) -> PktCase:
     doc["test_packet"], _TEST_PACKET_KEYS, "test_packet"
   )
   _reject_unknown_keys(doc["expected"], _EXPECTED_KEYS, "expected")
+  if "conntrack" in doc["expected"]:
+    raise ValueError(
+      "expected.conntrack is asserted on a sequence step: the table "
+      "after one packet is what the next one reads")
 
   packet = _build_from_spec(
     doc["test_packet"]["builder"], doc["test_packet"].get("truncate_to")
@@ -2385,6 +2477,9 @@ def load(path: Path) -> PktCase:
     geoip_data=geoip_data,
     table_data=table_data,
     conntrack_seed=conntrack_seed,
+    conntrack_seed_states=_parse_conntrack_seed_states(
+      (doc.get("state") or {}).get("conntrack")
+    ),
     ingress_zone=doc.get("ingress_zone"),
     hook=_parse_hook(doc),
     endpoint_ident=_sender_ident(doc, endpoints, sender),

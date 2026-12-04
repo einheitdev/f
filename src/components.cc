@@ -81,6 +81,13 @@ auto IfaceMgr::SetState(const nlohmann::json& j)
 // ConntrackMgr
 // ============================================================
 
+auto ConnStateLabel(uint8_t state) -> const char* {
+  if ((state & kConnReset) != 0) return "reset";
+  if ((state & kConnFinBoth) == kConnFinBoth) return "closed";
+  if ((state & kConnFinBoth) != 0) return "half-closed";
+  return "established";
+}
+
 namespace {
 
 /// How many keys `fd` holds; 0 for no map.
@@ -113,15 +120,15 @@ auto SweepConntrackMap(int fd, uint64_t now_ns, uint64_t timeout_ns,
       // traffic waiting to resume; it is over. The datapath sets one
       // `state` bit per direction on a FIN, so both bits mean each
       // end said it was done and the entry can go in seconds rather
-      // than occupy a slot for the full idle timeout.
+      // than occupy a slot for the full idle timeout. One of them is
+      // a half-closed connection, which may stay quiet for as long as
+      // an open one and keeps the idle timeout.
       //
       // Not deleted the moment the second FIN lands, on purpose: the
       // final ACK is still to come, and an entry deleted before it
       // arrives makes that ACK read INVALID -- a firewall dropping
       // the last packet of every clean close.
-      const bool closed =
-          (val.state & kConnFinBoth) == kConnFinBoth ||
-          (val.state & kConnReset) != 0;
+      const bool closed = ConnClosed(val.state);
       const uint64_t limit = closed ? closed_ns : timeout_ns;
       if (closed) closed_seen++;
       if (now_ns > val.last_seen_ns &&

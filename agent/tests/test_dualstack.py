@@ -192,7 +192,8 @@ def test_no_sender_side_ipv6_check_goes_red(monkeypatch):
   real_state = interpreter.ConntrackTable.state_for
   monkeypatch.setattr(
     interpreter.ConntrackTable, "state_for",
-    lambda self, packet, v6=False, hook=None: real_state(self, packet, v6))
+    lambda self, packet, v6=False, hook=None, mark=False:
+      real_state(self, packet, v6, mark=mark))
 
   def without(guard, site, families=(4,), blocks=()):
     # The guard kept, so the hook still parses (and tracks) IPv6, and

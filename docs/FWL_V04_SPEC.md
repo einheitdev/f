@@ -553,6 +553,18 @@ The four states:
   first family of constructs whose evaluation of one packet changes the
   state a later packet sees.
 - **Delivery (tc blocks).** The table is one per node, and an endpoints zone's two hooks both read it: a flow a pod sends to a pod on the same node passes the sender's `@tc_ingress` and then the destination's `@tc_egress`, and the first had already made its entry when the second reads it. So an entry a `@tc_ingress` block creates is **undelivered** (`state` bit `0x08`, beside the teardown marks) until a `@tc_egress` block admits a packet of the flow. A `@tc_egress` block reads the *forward* key of an undelivered entry as absent -- the reverse is probed as always, and a miss is classified as any other (`related`, `invalid`, `new`), with no refresh and no teardown mark -- and its admission of that packet (what would have created the entry) **delivers** it: the bit is cleared and nothing is inserted, so no flow record is made twice. Everywhere else an undelivered entry is `established`, as it always was: the sender's own later packets, every reply (a reverse hit), an `@xdp` block. The upshot is that the endpoint a flow is delivered to judges its first packet as it judges one from another node, which no hook of this node has seen: a `@tc_egress` block that begins `allow if conntrack(pkt).state in [established, related]` judges every new flow delivered to its endpoint once, whichever node the sender is on, and a `remember` or `rate_limit` behind it counts each connection once. The same holds for what a `@tc_ingress` of another endpoints zone (a node's uplink) admitted and a `@tc_egress` then delivers, and for a pod's flow leaving through the uplink's `@tc_egress`. An XDP program creates entries exactly as before, delivered. Through 0.11 a `@tc_egress` block read a flow a `@tc_ingress` of its node had opened as `established` from its first packet.
+- **The state byte.** Each entry's value (`struct fwl_conn_value`, `ConnValue` in `include/f/types.h`) carries a `state` byte the datapath writes and `fd` reads; a packet's classification never depends on it, except `undelivered` at a `@tc_egress` block (above). Its bits, named alike in `fwl/fwl/emitter.py` (`CT_*`), the interpreter and `include/f/conntrack_mgr.h` (`kConn*`):
+
+  | Bit | Name | Set when |
+  |-----|------|----------|
+  | `0x01` | `tracked` | the entry is made, by every writer (an admission, a NAT, the egress tracker); never cleared, and it means nothing else |
+  | `0x02` | retired | never, now: the other side's FIN through 0.11 |
+  | `0x04` | `reset` | a TCP RST of the flow, from either side, hits the entry (a mark, never a deletion: the datapath checks no sequence numbers) |
+  | `0x08` | `undelivered` | a `@tc_ingress` block made the entry, until a `@tc_egress` block delivers the flow |
+  | `0x10` | `fin_forward` | a TCP FIN from the side that opened the flow hits the entry's own key |
+  | `0x20` | `fin_reverse` | a TCP FIN from the other side hits its reverse key |
+
+  A fresh entry reads `0x01` (`0x09` from a `@tc_ingress` block). The marks are made by the probe of a program that reads `conntrack(pkt).state`, on every hit, whatever the verdict; a `@tc_egress` block's miss on an undelivered entry's forward key marks nothing. `fd`'s GC gives an entry with both FIN bits or `reset` its `closed_timeout_s` (10 s) and every other entry `timeout_s` -- a half-closed connection keeps the idle timeout, since its open half may stay quiet as long as any open connection -- and `show conntrack` names an entry `reset`, `closed`, `half-closed` or `established`, with `delivered` apart. Through 0.11 an entry was made with `0x01`, which was also the opening side's FIN, and the other side's FIN was `0x02`: every entry read half closed from its first packet, the other side's FIN alone made the GC reap the connection after 10 s idle, and a listing named such an entry `invalid`. `conntrack` and `conntrack6` outlive a reload and an upgrade in their pins, so an entry 0.11 made is read by this layout: its `0x01` is `tracked`, as it always was in effect, and its `0x02`, which nothing now sets or reads, can only give it the idle timeout where it might have had the closed one -- an entry is never reaped sooner than 0.11 would have, and none reads differently to a packet. Corpus `fwl/tests/corpus/52_ct_state`; `fwl/tests/unit/test_ct_state.py` holds the four places to one layout and plants the defects; `tests/test_conntrack.cc` the GC and the listing per state.
 - **IPv6: in a program that parses it.** A program whose block has the
   IPv6 parse path -- it names `pkt.src_ip6`, `pkt.dst_ip6`, an IPv6
   address or prefix, an ICMPv6 field or `icmp6` -- tracks IPv6 flows
@@ -667,6 +679,7 @@ exercised by the three-oracle runner:
     conntrack:
       - { src_ip: "1.2.3.4", dst_ip: "2.2.2.2", src_port: 12345, dst_port: 80, proto: tcp }
   ```
+  An entry may name its `state` byte (§ Semantics, "The state byte"): a list of the bit names `tracked`, `reset`, `undelivered`, `fin_forward`, `fin_reverse` and integers (the retired `0x02`), or one integer. Without one it is `tracked`, as the datapath makes an entry.
 - **`sequence`** — an ordered list of packets sharing one conntrack
   table, replacing the single `test_packet`/`expected` pair. The runner
   loads the BPF program **once** and runs each step against it, so an
@@ -682,6 +695,7 @@ exercised by the three-oracle runner:
       builder: tcp(src_ip="2.2.2.2", dst_ip="1.1.1.1", src_port=80, dst_port=40000, syn=true, ack=true)
       expected: { bpf_action: allow }
   ```
+  A step's `expected.conntrack` lists entries in `state.conntrack` form, each with its `state` (or `state: absent`), and both oracles compare those entries of the table after the packet, and no others: the interpreter's, and the BPF oracle's `conntrack` / `conntrack6` dumped after the run. Sequence steps only.
 - **`icmp6err(...)`** -- an ICMPv6 error carrying the datagram that
   provoked it, the IPv6 counterpart of `icmperr`: `type` (default 2,
   packet too big), `code`, `mtu`, and the embedded datagram's

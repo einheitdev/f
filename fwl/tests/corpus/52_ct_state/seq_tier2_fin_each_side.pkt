@@ -1,0 +1,28 @@
+name: "a Tier 2 block marks each side's FIN as a rule block does"
+source_fw: |
+  @xdp(eth0)
+  def gate(pkt):
+    if conntrack(pkt).state == established:
+      allow
+    if pkt.proto == tcp and pkt.tcp.syn and pkt.dst_port == 80:
+      allow
+    drop
+sequence:
+  - name: "the SYN opens the flow"
+    builder: tcp(src_ip="10.0.0.1", dst_ip="10.0.0.2", src_port=40003, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40003, dst_port: 80, state: [tracked] }
+  - name: "the server's FIN"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="10.0.0.1", src_port=80, dst_port=40003, fin=true, ack=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40003, dst_port: 80, state: [tracked, fin_reverse] }
+  - name: "the client's FIN"
+    builder: tcp(src_ip="10.0.0.1", dst_ip="10.0.0.2", src_port=40003, dst_port=80, fin=true, ack=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40003, dst_port: 80, state: [tracked, fin_forward, fin_reverse] }

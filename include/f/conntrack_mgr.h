@@ -9,12 +9,24 @@
 
 namespace f {
 
-/// One `state` bit per direction, set by the datapath when that end
-/// sends a FIN. Both set means the connection is closed.
-inline constexpr uint8_t kConnFinForward = 0x01;
-inline constexpr uint8_t kConnFinReverse = 0x02;
-inline constexpr uint8_t kConnFinBoth =
-    kConnFinForward | kConnFinReverse;
+// The bits of a conntrack entry's `state` byte (`ConnValue::state`),
+// written by the datapath and read here. The emitter names them too
+// (`CT_*` in fwl/fwl/emitter.py), as does the interpreter; the layout
+// is FWL_V04_SPEC.md § Conntrack, "The state byte".
+
+/// Set on every entry when it is made, and never cleared: the entry
+/// exists. It carries nothing else, so a fresh entry reads 0x01.
+///
+/// Through 0.11 0x01 was also the FIN of the side that opened the
+/// flow, so every entry read half closed from its first packet and the
+/// other side's FIN alone (0x02) made it read closed: a half-closed
+/// connection that went quiet was reaped after `closed_timeout_s`.
+inline constexpr uint8_t kConnTracked = 0x01;
+/// Retired: the other side's FIN through 0.11. Nothing sets it now,
+/// and nothing here reads it. An entry an older datapath marked (it
+/// outlives a reload and an upgrade in its pinned map) therefore lives
+/// the full idle timeout -- longer than it would have, never shorter.
+inline constexpr uint8_t kConnRetiredFinReverse = 0x02;
 /// Set when a RST was seen on the flow.
 ///
 /// A mark and not a deletion. This datapath does no sequence
@@ -29,8 +41,30 @@ inline constexpr uint8_t kConnReset = 0x04;
 /// program admits a packet of the flow: the flow is not yet delivered,
 /// and a `@tc_egress` program reads its first packet as new
 /// (FWL_V04_SPEC.md § Connection tracking, "Delivery"). The GC ignores
-/// it; a listing leaves it out of the state it names.
+/// it; a listing reports it apart from the state it names.
 inline constexpr uint8_t kConnUndelivered = 0x08;
+/// One bit per direction, set by the datapath when that end sends a
+/// FIN: forward is the side that opened the flow (a hit on the entry's
+/// own key), reverse the other. Both set means the connection is
+/// closed.
+inline constexpr uint8_t kConnFinForward = 0x10;
+inline constexpr uint8_t kConnFinReverse = 0x20;
+inline constexpr uint8_t kConnFinBoth =
+    kConnFinForward | kConnFinReverse;
+
+/// Whether an entry whose `state` is `state` is over: each end sent a
+/// FIN, or a RST was seen. The GC gives such an entry
+/// `closed_timeout_s` instead of `timeout_s`.
+constexpr auto ConnClosed(uint8_t state) -> bool {
+  return (state & kConnFinBoth) == kConnFinBoth ||
+         (state & kConnReset) != 0;
+}
+
+/// What a listing calls an entry whose `state` is `state`: `reset`,
+/// `closed` (a FIN each way), `half-closed` (a FIN one way) or
+/// `established`. Bits it does not name (0x02 of an older datapath,
+/// `undelivered`) do not change it.
+auto ConnStateLabel(uint8_t state) -> const char*;
 
 struct ConntrackMgr : Component {
   int map_fd = -1;

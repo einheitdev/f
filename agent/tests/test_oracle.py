@@ -162,7 +162,8 @@ def _conntrack_blind_to_delivery(monkeypatch):
   real = interpreter.ConntrackTable.state_for
   monkeypatch.setattr(
     interpreter.ConntrackTable, "state_for",
-    lambda self, packet, v6=False, hook=None: real(self, packet, v6))
+    lambda self, packet, v6=False, hook=None, mark=False:
+      real(self, packet, v6, mark=mark))
 
 def test_the_oracle_catches_a_missing_sender_side_check(monkeypatch):
   """Vacuity: drop the sender-side ingress check from a datapath whose

@@ -1,0 +1,37 @@
+name: "IPv6: a new entry reads open, and each side's FIN its own bit"
+source_fw: |
+  @xdp(eth0)
+  allow if conntrack(pkt).state == established
+  allow if pkt.src_ip6 in 2001:db8:1::/48 and pkt.proto == tcp and pkt.tcp.syn and pkt.dst_port == 80
+  default drop
+sequence:
+  - name: "the SYN opens the flow: tracked, nothing else"
+    builder: tcp6(src_ip="2001:db8:1::10", dst_ip="2001:db8:2::20", src_port=40000, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: "2001:db8:1::10", dst_ip: "2001:db8:2::20", src_port: 40000, dst_port: 80, state: [tracked] }
+  - name: "the server's FIN: half closed, from the other side"
+    builder: tcp6(src_ip="2001:db8:2::20", dst_ip="2001:db8:1::10", src_port=80, dst_port=40000, fin=true, ack=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: "2001:db8:1::10", dst_ip: "2001:db8:2::20", src_port: 40000, dst_port: 80, state: [tracked, fin_reverse] }
+  - name: "the client still sends"
+    builder: tcp6(src_ip="2001:db8:1::10", dst_ip="2001:db8:2::20", src_port=40000, dst_port=80, ack=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: "2001:db8:1::10", dst_ip: "2001:db8:2::20", src_port: 40000, dst_port: 80, state: [tracked, fin_reverse] }
+  - name: "the client's FIN closes it"
+    builder: tcp6(src_ip="2001:db8:1::10", dst_ip="2001:db8:2::20", src_port=40000, dst_port=80, fin=true, ack=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: "2001:db8:1::10", dst_ip: "2001:db8:2::20", src_port: 40000, dst_port: 80, state: [tracked, fin_forward, fin_reverse] }
+  - name: "a RST beside them"
+    builder: tcp6(src_ip="2001:db8:2::20", dst_ip="2001:db8:1::10", src_port=80, dst_port=40000, rst=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: "2001:db8:1::10", dst_ip: "2001:db8:2::20", src_port: 40000, dst_port: 80, state: [tracked, reset, fin_forward, fin_reverse] }
