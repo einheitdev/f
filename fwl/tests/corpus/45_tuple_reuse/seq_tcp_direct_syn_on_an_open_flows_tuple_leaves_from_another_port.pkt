@@ -1,4 +1,10 @@
-name: "a direct SYN on the 4-tuple of a ClusterIP flow that looks open still takes it"
+name: "a direct SYN on the 4-tuple of an open ClusterIP flow leaves from another port; an ACK opens nothing"
+# Through 0.12 the SYN took the tuple: the ClusterIP flow's reverse
+# entry went, and its connection was lost (the backend's challenge
+# ACK reached the new socket, whose reset the backend took for the
+# ClusterIP connection's). Now the SYN leaves from another source
+# port while the ClusterIP flow lives, and both connections work
+# (FWL_V04_SPEC.md § Services, "A 4-tuple two flows would share").
 source_fw: |
   table services {
     kind = service
@@ -51,22 +57,38 @@ sequence:
           - {flow: "10.244.0.10:40000 > 10.96.0.10:80 tcp", backend: "10.244.0.20:8080", number: 7}
         rev:
           - {flow: "10.244.0.20:8080 > 10.244.0.10:40000 tcp", frontend: "10.96.0.10:80", state: [replied]}
-  - name: "a SYN does: the direct connection takes the tuple"
+  - name: "a SYN does: the direct connection leaves from 61392, and the ClusterIP flow keeps the tuple"
     builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=8080, syn=true)
     expected:
       bpf_action: allow
       output_packet:
         dst_ip: "10.244.0.20"
+        src_port: 61392
+      service_stats: {moved: 1}
       service_flows:
         fwd:
           - {flow: "10.244.0.10:40000 > 10.96.0.10:80 tcp", backend: "10.244.0.20:8080", number: 7}
-        rev: []
-  - name: "its SYN-ACK reaches the client from the backend"
+        rev:
+          - {flow: "10.244.0.20:8080 > 10.244.0.10:40000 tcp", frontend: "10.96.0.10:80", state: [replied]}
+          - {flow: "10.244.0.20:8080 > 10.244.0.10:61392 tcp", frontend: "10.244.0.20:8080", direct: true, moved_from: 40000, state: []}
+        ports:
+          - {flow: "10.244.0.10:40000 > 10.244.0.20:8080 tcp", moved_to: 61392}
+  - name: "its SYN-ACK reaches the client's port from the backend"
     hook: tc_egress
-    builder: tcp(src_ip="10.244.0.20", dst_ip="10.244.0.10", src_port=8080, dst_port=40000, syn=true, ack=true)
+    builder: tcp(src_ip="10.244.0.20", dst_ip="10.244.0.10", src_port=8080, dst_port=61392, syn=true, ack=true)
     expected:
       bpf_action: allow
       output_packet:
         src_ip: "10.244.0.20"
         src_port: 8080
-      service_stats: {}
+        dst_port: 40000
+      service_stats: {reversed: 1}
+  - name: "the ClusterIP connection's segment is still given the frontend"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.0.20", dst_ip="10.244.0.10", src_port=8080, dst_port=40000, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "10.96.0.10"
+        src_port: 80
+      service_stats: {reversed: 1}

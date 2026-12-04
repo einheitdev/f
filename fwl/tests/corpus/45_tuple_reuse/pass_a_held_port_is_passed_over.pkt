@@ -1,0 +1,45 @@
+name: "a port a live flow holds is passed over for the next"
+# The ports are tried in order from the flow's hash; the first is
+# another live flow's tuple, so the second is given.
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+
+  @tc_ingress(pods)
+  allow
+
+  @tc_egress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+table_data:
+  services: ["10.96.0.10:80/tcp=7"]
+  svc_backends: ["7/10.244.0.20:8080", "9/10.244.0.20:8080"]
+state:
+  services:
+    rev:
+      - {flow: "10.244.0.20:8080 > 10.244.0.10:40000 tcp", frontend: "10.96.0.10:80", state: [replied], age: 5}
+      - {flow: "10.244.0.20:8080 > 10.244.0.10:61392 tcp", frontend: "10.96.0.10:80", state: [replied], age: 5}
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=8080, syn=true)
+
+expected:
+  bpf_action: allow
+  output_packet:
+    src_port: 61393
+  service_stats: {moved: 1}

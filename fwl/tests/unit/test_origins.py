@@ -170,8 +170,11 @@ class TestTheLanguage:
   def test_no_origins_emits_what_it_always_did(self):
     text = "\n".join(emitter.emit_bundle(_program(_PLAIN)).values())
     assert "FWL_SVC_ORIGINS" not in text and "origin_key" not in text
-    assert "#define FWL_SVC_STAT_SLOTS      6\n" in text
-    assert "FWL_SVC_STAT_FILTERED" not in text
+    # The tally has every slot in every bundle, `filtered` never counted
+    # here: fd names the slots by position, and `moved` and `clash`
+    # follow it (FWL_V04_SPEC.md § Services, "Stats").
+    assert "#define FWL_SVC_STAT_SLOTS      9\n" in text
+    assert "fwl_svc_stat(FWL_SVC_STAT_FILTERED)" not in text
 
   def test_origins_emit_the_trie_the_check_and_the_slot(self):
     files = emitter.emit_bundle(_program(_WITH))
@@ -181,11 +184,12 @@ class TestTheLanguage:
     assert "BPF_MAP_TYPE_LPM_TRIE" in ingress
     assert "if (*sv & FWL_SVC_ORIGINS)" in ingress
     assert "#define FWL_SVC_STAT_FILTERED   6" in ingress
-    assert "#define FWL_SVC_STAT_SLOTS      7" in ingress
+    assert "fwl_svc_stat(FWL_SVC_STAT_FILTERED)" in ingress
+    assert "#define FWL_SVC_STAT_SLOTS      9" in ingress
     # Every object declaring the shared tally declares the same size.
     for name, t in files.items():
       if "fwl_svc_stats SEC" in t:
-        assert "#define FWL_SVC_STAT_SLOTS      7" in t, name
+        assert "#define FWL_SVC_STAT_SLOTS      9" in t, name
 
   def test_an_origin_table_is_named_by_kind(self):
     assert ast.TABLE_ORIGIN_KINDS == {"service": "origin",

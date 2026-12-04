@@ -145,6 +145,9 @@ class PktCase:
   # (number, client) -> `service_lb.Affine` with the seconds since each
   # client was last seen; empty when absent.
   affinity_seed: dict = field(default_factory=dict)
+  # `state.services.ports`: each direct flow given another source port,
+  # flow -> that port (`fwl_svc_port`); empty when absent.
+  ports_seed: dict = field(default_factory=dict)
   # Encapsulation (FWL_V04_SPEC.md § Encapsulation). `tunnel_key` is the
   # key a tunnel zone's device decapsulated the packet with, {"remote":
   # the sending node's address as an int, "ident": the identity}, for a
@@ -2132,6 +2135,7 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
     sender=sender,
     service_seed=_parse_service_seed(doc),
     affinity_seed=_parse_affinity_seed(doc),
+    ports_seed=_parse_ports_seed(doc),
   )
 
 
@@ -2141,6 +2145,14 @@ def _parse_service_seed(doc: dict) -> tuple:
   if raw is None:
     return ({}, {})
   return service_lb.parse_flows(raw, "state.services")
+
+
+def _parse_ports_seed(doc: dict) -> dict:
+  """`state.services.ports` as {flow: port}; {} if absent."""
+  raw = (doc.get("state") or {}).get("services")
+  if not isinstance(raw, dict):
+    return {}
+  return service_lb.parse_ports(raw, "state.services")
 
 
 def _parse_affinity_seed(doc: dict) -> dict:
@@ -2251,6 +2263,8 @@ def _check_service_expectations(expected: dict, where: str) -> None:
   if "service_flows" in expected:
     service_lb.parse_flows(expected["service_flows"],
                            f"{where}.service_flows", seed=False)
+    service_lb.parse_ports(expected["service_flows"],
+                           f"{where}.service_flows")
     aff = expected["service_flows"].get("aff")
     if aff is not None:
       service_lb.parse_affinity(aff, f"{where}.service_flows.aff",
@@ -2492,6 +2506,7 @@ def load(path: Path) -> PktCase:
     sender=sender,
     service_seed=_parse_service_seed(doc),
     affinity_seed=_parse_affinity_seed(doc),
+    ports_seed=_parse_ports_seed(doc),
     tunnel_key=tunnel_key,
     carried_ident=carried,
   )

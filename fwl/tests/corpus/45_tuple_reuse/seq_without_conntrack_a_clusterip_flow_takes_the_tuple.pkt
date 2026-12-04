@@ -1,0 +1,58 @@
+name: "without conntrack, a ClusterIP connection takes the tuple of an open direct connection"
+# Only a block that reads conntrack keeps the direct flows a Service
+# flow could clash with; without one the newer flow takes the tuple
+# as through 0.12, and the direct connection's replies are given the
+# frontend. The agent's pods hooks read conntrack.
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+
+  @tc_ingress(pods)
+  allow
+
+  @tc_egress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+table_data:
+  services: ["10.96.0.10:80/tcp=7"]
+  svc_backends: ["7/10.244.0.20:8080", "9/10.244.0.20:8080"]
+
+sequence:
+  - name: "a direct connection from port 40000"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=8080, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_port: 40000
+      service_stats: {}
+  - name: "a connection through the ClusterIP from 40000 to that backend: nothing is known of the direct one"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40000, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "10.244.0.20"
+        src_port: 40000
+      service_stats: {translated: 1, selected: 1}
+  - name: "so the direct connection's reply is given the frontend"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.0.20", dst_ip="10.244.0.10", src_port=8080, dst_port=40000, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "10.96.0.10"
+      service_stats: {reversed: 1}

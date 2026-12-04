@@ -219,8 +219,12 @@ _FWD6_VAL = struct.Struct(">16sHH")
 _REV_VAL = struct.Struct(">IHBB")
 _REV6_VAL = struct.Struct(">16sHBB")
 # `struct fwl_svc_life`, both families': `{__u64 seen; __u8 state; __u8
-# pad[7]}`, `seen` in host order.
-_LIFE_VAL = struct.Struct("=QB7x")
+# pad; __be16 cport; __u8 pad2[4]}`, `seen` in host order, `cport` (the
+# client's own port, for a flow given another) in network order.
+_LIFE_VAL = struct.Struct("=QBx2s4x")
+# `struct fwl_svc_port_val`: the port a direct flow leaves with, network
+# order.
+_PORT_VAL = struct.Struct(">H2x")
 
 # A reverse entry's lifetime (FWL_V04_SPEC.md § Services, "Flow
 # lifetimes"): what its flow's packets showed, and the seconds it lives
@@ -244,6 +248,12 @@ class Rev(NamedTuple):
   since the last of them, its `fwl_svc_life` entry; both None when it
   has none -- an entry written before lifetimes existed, which lives
   until its flow's next packet gives it one.
+
+  `moved_from` is the client's own port when its flow left with another
+  (the reply tuple's), 0 otherwise; it lives in `fwl_svc_life` too, so
+  an entry that has one always has a lifetime. `direct` marks the
+  entry of a direct flow given another port (`FWL_SVC_REV_DIRECT`):
+  its `addr` and `port` are the backend's own, which its replies keep.
   """
   addr: object
   port: int
@@ -253,11 +263,50 @@ class Rev(NamedTuple):
   # Written by direct server return from an option another node's
   # uplink sent (FWL_SVC_REV_DSR), not by this node's own translation.
   dsr: bool = False
+  moved_from: int = 0
+  direct: bool = False
+
+
+class Fwd(NamedTuple):
+  """One `fwl_svc_fwd` entry: the backend a client's flow to a frontend
+  was given, its service number, and `moved_to`, the source port the
+  flow leaves with when its own would clash at the backend (0: its
+  own)."""
+  ip: object
+  port: int
+  number: int
+  moved_to: int = 0
 
 
 # `fwl_svc_rev_val.flags`: the entry was written from a direct server
 # return option. MUST equal the emitter's FWL_SVC_REV_DSR.
 REV_DSR = 2
+# `fwl_svc_rev_val.flags`: the entry of a direct flow given another
+# source port. MUST equal the emitter's FWL_SVC_REV_DIRECT.
+REV_DIRECT = 4
+
+# A 4-tuple two flows would share at the backend (FWL_V04_SPEC.md §
+# Services, "A 4-tuple two flows would share"): the newer flow leaves
+# with another source port, one of PORT_SPAN from PORT_MIN -- above
+# Linux's default ephemeral range (32768-60999), so a pod's own later
+# choice seldom lands on one -- tried in order from the flow's hash,
+# PORT_TRIES of them. MUST equal the emitter's FWL_SVC_PORT_*.
+PORT_MIN = 61000
+PORT_SPAN = 4536
+PORT_TRIES = 4
+
+
+def move_candidates(flow: tuple) -> list[int]:
+  """The source ports a flow (as the client sent it) may be given, in
+  the order they are tried: from its hash (`flow_hash`, without
+  affinity), one after another within the range."""
+  src, dst, sport, dport, proto = flow
+  if is_v6_flow(flow):
+    h = flow_hash6(int(src), int(dst), sport, dport, proto, False)
+  else:
+    h = flow_hash(src, dst, sport, dport, proto, False)
+  return [PORT_MIN + (h % PORT_SPAN + i) % PORT_SPAN
+          for i in range(PORT_TRIES)]
 
 
 def rev_closed(proto: int, state: int) -> bool:
@@ -280,6 +329,13 @@ def rev_live(proto: int, ent: Rev) -> bool:
   """Whether an entry still translates: not past its lifetime, or with
   none."""
   return ent.state is None or ent.age <= rev_lifetime(proto, ent.state)
+
+
+def rev_held(proto: int, ent: Rev) -> bool:
+  """Whether a live flow holds the entry's reply tuple: it still
+  translates and has not closed. An entry with no lifetime does."""
+  return (ent.state is None
+          or (rev_live(proto, ent) and not rev_closed(proto, ent.state)))
 
 
 def rev_touch(ent: Rev, shows: int) -> Rev:
@@ -381,29 +437,31 @@ def flow_from_bytes(raw: bytes) -> tuple:
 
 
 def fwd_value_bytes(value: tuple) -> bytes:
-  """`struct fwl_svc_fwd_val` (or `fwl_svc6_fwd_val`) for (ip, port,
-  number)."""
-  ip, port, number = value
+  """`struct fwl_svc_fwd_val` (or `fwl_svc6_fwd_val`) for a `Fwd`: the
+  port the flow leaves with in the pad, network order (0: its own)."""
+  ip, port, number, moved = Fwd(*value)
   if isinstance(ip, ipaddress.IPv6Address):
-    return _FWD6_VAL.pack(ip.packed, port, 0) + struct.pack("=I", number)
-  return _FWD_VAL.pack(ip, port, 0) + struct.pack("=I", number)
+    return (_FWD6_VAL.pack(ip.packed, port, moved)
+            + struct.pack("=I", number))
+  return _FWD_VAL.pack(ip, port, moved) + struct.pack("=I", number)
 
 
-def fwd_from_bytes(raw: bytes) -> tuple:
+def fwd_from_bytes(raw: bytes) -> Fwd:
   """`struct fwl_svc_fwd_val` (12 bytes) or `fwl_svc6_fwd_val` (24) ->
-  (ip, port, number)."""
+  a `Fwd`."""
   if len(raw) >= 24:
-    ip, port, _ = _FWD6_VAL.unpack(raw[:20])
-    return (ipaddress.IPv6Address(ip), port,
-            struct.unpack("=I", raw[20:24])[0])
-  ip, port, _ = _FWD_VAL.unpack(raw[:8])
-  return (ip, port, struct.unpack("=I", raw[8:12])[0])
+    ip, port, moved = _FWD6_VAL.unpack(raw[:20])
+    return Fwd(ipaddress.IPv6Address(ip), port,
+               struct.unpack("=I", raw[20:24])[0], moved)
+  ip, port, moved = _FWD_VAL.unpack(raw[:8])
+  return Fwd(ip, port, struct.unpack("=I", raw[8:12])[0], moved)
 
 
 def rev_value_bytes(value: Rev) -> bytes:
   """`struct fwl_svc_rev_val` (or `fwl_svc6_rev_val`) for a `Rev`."""
   addr, port, hairpin = value[:3]
-  flags = (1 if hairpin else 0) | (REV_DSR if value.dsr else 0)
+  flags = ((1 if hairpin else 0) | (REV_DSR if value.dsr else 0)
+           | (REV_DIRECT if value.direct else 0))
   if isinstance(addr, ipaddress.IPv6Address):
     return _REV6_VAL.pack(addr.packed, port, flags, 0)
   return _REV_VAL.pack(addr, port, flags, 0)
@@ -415,7 +473,8 @@ def life_value_bytes(value: Rev, now_ns: int) -> bytes | None:
   if value.state is None:
     return None
   seen = max(0, now_ns - int((value.age or 0) * _NS))
-  return _LIFE_VAL.pack(seen, value.state)
+  return _LIFE_VAL.pack(seen, value.state,
+                        struct.pack(">H", value.moved_from))
 
 
 def rev_from_bytes(raw: bytes, life: bytes | None = None,
@@ -428,19 +487,34 @@ def rev_from_bytes(raw: bytes, life: bytes | None = None,
     addr = ipaddress.IPv6Address(addr)
   else:
     addr, port, flags, _ = _REV_VAL.unpack(raw[:_REV_VAL.size])
+  direct = bool(flags & REV_DIRECT)
   if life is None:
-    return Rev(addr, port, bool(flags & 1), dsr=bool(flags & REV_DSR))
-  seen, state = _LIFE_VAL.unpack(life[:_LIFE_VAL.size])
+    return Rev(addr, port, bool(flags & 1), dsr=bool(flags & REV_DSR),
+               direct=direct)
+  seen, state, cport = _LIFE_VAL.unpack(life[:_LIFE_VAL.size])
   return Rev(addr, port, bool(flags & 1), state,
-             max(0, now_ns - seen) / _NS, bool(flags & REV_DSR))
+             max(0, now_ns - seen) / _NS, bool(flags & REV_DSR),
+             struct.unpack(">H", cport)[0], direct)
+
+
+def port_value_bytes(port: int) -> bytes:
+  """`struct fwl_svc_port_val` for the port a direct flow leaves
+  with."""
+  return _PORT_VAL.pack(port)
+
+
+def port_from_bytes(raw: bytes) -> int:
+  """`struct fwl_svc_port_val` -> the port."""
+  return _PORT_VAL.unpack(raw[:_PORT_VAL.size])[0]
 
 
 def rev_view(rev: dict) -> dict:
   """What an assertion compares of every entry: (address, port,
-  hairpin). The state is compared where a case names it
-  (`rev_state_diff`), and the age never (the oracles' clocks differ by
-  how long a run takes)."""
-  return {k: (v.addr, v.port, v.hairpin, v.dsr) for k, v in rev.items()}
+  hairpin, dsr, the client's own port, direct). The state is compared
+  where a case names it (`rev_state_diff`), and the age never (the
+  oracles' clocks differ by how long a run takes)."""
+  return {k: (v.addr, v.port, v.hairpin, v.dsr, v.moved_from, v.direct)
+          for k, v in rev.items()}
 
 
 def rev_state_diff(want: dict, got: dict) -> str | None:
@@ -474,60 +548,108 @@ def _parse_state(raw, where: str) -> int:
   return bits
 
 
+def _parse_port(raw, where: str) -> int:
+  """A `.pkt` port number, 1-65535."""
+  if isinstance(raw, bool) or not isinstance(raw, int) or not (
+      0 < raw < 65536):
+    raise ValueError(f"{where}: a port is a number from 1 to 65535")
+  return raw
+
+
 def parse_flows(raw: dict, where: str,
                 seed: bool = True) -> tuple[dict, dict]:
   """A `.pkt` `{fwd: [...], rev: [...]}` block -> (fwd, rev) dicts.
 
-  A rev entry is `{flow, frontend}`, optionally `hairpin` and `state`
-  (a list of `REV_STATES` names); a seed (`seed`) may also give `age`,
-  the seconds since the flow's last packet. A seed that names neither
-  has no lifetime (an entry from before lifetimes); one that names
-  either has one, its state empty or its age 0 when not named. An
-  expectation's state is None unless named, which compares any. The
-  block may also hold `aff`, the affinity entries, which
-  `parse_affinity` reads.
+  A fwd entry is `{flow, backend, number}`, optionally `moved_to`: the
+  source port the flow leaves with. A rev entry is `{flow, frontend}`,
+  optionally `hairpin`, `dsr`, `direct` (a direct flow's entry, its
+  frontend the backend itself), `moved_from` (the client's own port)
+  and `state` (a list of `REV_STATES` names); a seed (`seed`) may also
+  give `age`, the seconds since the flow's last packet. A seed that
+  names none of `state`, `age`, `moved_from` has no lifetime (an entry
+  from before lifetimes); one that names any has one, its state empty
+  or its age 0 when not named. An expectation's state is None unless
+  named, which compares any. The block may also hold `aff`, the
+  affinity entries, which `parse_affinity` reads, and `ports`, which
+  `parse_ports` does.
   """
-  if not isinstance(raw, dict) or set(raw) - {"fwd", "rev", "aff"}:
-    raise ValueError(f"{where}: expected a mapping of fwd, rev and aff")
+  keys = {"fwd", "rev", "aff", "ports"}
+  if not isinstance(raw, dict) or set(raw) - keys:
+    raise ValueError(f"{where}: expected a mapping of fwd, rev, ports "
+                     f"and aff")
   fwd: dict = {}
   rev: dict = {}
   for i, e in enumerate(raw.get("fwd") or ()):
-    if not isinstance(e, dict) or set(e) != {"flow", "backend", "number"}:
-      raise ValueError(f"{where}.fwd[{i}]: needs flow, backend, number")
+    if (not isinstance(e, dict)
+        or not {"flow", "backend", "number"} <= set(e)
+        or set(e) - {"flow", "backend", "number", "moved_to"}):
+      raise ValueError(f"{where}.fwd[{i}]: needs flow, backend, number, "
+                       f"optionally moved_to")
     ip, port = parse_endpoint(e["backend"])
-    fwd[parse_flow(e["flow"])] = (ip, port, int(e["number"]))
-  allowed = {"flow", "frontend", "hairpin", "dsr", "state"} | (
-    {"age"} if seed else set())
+    moved = (_parse_port(e["moved_to"], f"{where}.fwd[{i}].moved_to")
+             if "moved_to" in e else 0)
+    fwd[parse_flow(e["flow"])] = Fwd(ip, port, int(e["number"]), moved)
+  allowed = {"flow", "frontend", "hairpin", "dsr", "state", "direct",
+             "moved_from"} | ({"age"} if seed else set())
   for i, e in enumerate(raw.get("rev") or ()):
     if (not isinstance(e, dict) or set(e) - allowed
         or not {"flow", "frontend"} <= set(e)):
       raise ValueError(
         f"{where}.rev[{i}]: needs flow and frontend, optionally "
-        f"hairpin, state{' and age' if seed else ''}")
+        f"hairpin, dsr, direct, moved_from, "
+        f"state{' and age' if seed else ''}")
     addr, port = parse_endpoint(e["frontend"])
     state = (_parse_state(e["state"], f"{where}.rev[{i}]")
              if "state" in e else None)
+    moved = (_parse_port(e["moved_from"], f"{where}.rev[{i}].moved_from")
+             if "moved_from" in e else 0)
     age = None
-    if seed and ("state" in e or "age" in e):
+    if seed and ("state" in e or "age" in e or moved):
       state = state or 0
       age = float(e.get("age", 0))
     rev[parse_flow(e["flow"])] = Rev(addr, port, bool(e.get("hairpin")),
-                                     state, age, bool(e.get("dsr")))
+                                     state, age, bool(e.get("dsr")),
+                                     moved, bool(e.get("direct")))
   return fwd, rev
+
+
+def parse_ports(raw: dict, where: str) -> dict:
+  """A `.pkt` flows block's `ports: [{flow, moved_to}]` -> {flow:
+  port}: `fwl_svc_port`, each direct flow (as the client sent it) given
+  another source port."""
+  out: dict = {}
+  for i, e in enumerate((raw or {}).get("ports") or ()):
+    if not isinstance(e, dict) or set(e) != {"flow", "moved_to"}:
+      raise ValueError(f"{where}.ports[{i}]: needs flow and moved_to")
+    out[parse_flow(e["flow"])] = _parse_port(
+      e["moved_to"], f"{where}.ports[{i}].moved_to")
+  return out
+
+
+def describe_ports(ports: dict) -> str:
+  """A readable dump of `fwl_svc_port`, for a diff."""
+  return "; ".join(f"{flow_text(k)} -> :{v}" for k, v in
+                   sorted(ports.items(), key=lambda i: str(i))) or "(empty)"
 
 
 def describe_flows(fwd: dict, rev: dict) -> str:
   """A readable dump of the two maps, for a diff."""
   lines = []
-  for k, (ip, port, n) in sorted(fwd.items(), key=lambda i: str(i)):
+  for k, v in sorted(fwd.items(), key=lambda i: str(i)):
+    ip, port, n, moved = Fwd(*v)
     lines.append(f"fwd {flow_text(k)} -> "
-                 f"{_addr_text(ip)}:{port} #{n}")
+                 f"{_addr_text(ip)}:{port} #{n}"
+                 f"{f' from :{moved}' if moved else ''}")
   for k, v in sorted(rev.items(), key=lambda i: str(i)):
     a, port, hp = v[:3]
     dsr = isinstance(v, Rev) and v.dsr
+    direct = isinstance(v, Rev) and v.direct
+    moved = v.moved_from if isinstance(v, Rev) else 0
     lines.append(f"rev {flow_text(k)} -> "
                  f"{_addr_text(a)}:{port}"
-                 f"{' hairpin' if hp else ''}{' dsr' if dsr else ''}")
+                 f"{' hairpin' if hp else ''}{' dsr' if dsr else ''}"
+                 f"{' direct' if direct else ''}"
+                 f"{f' to :{moved}' if moved else ''}")
   return "; ".join(lines) or "(empty)"
 
 

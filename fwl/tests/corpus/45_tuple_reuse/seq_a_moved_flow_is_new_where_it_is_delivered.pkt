@@ -1,0 +1,73 @@
+name: "a moved flow is new where it is delivered, under the port it left with"
+# The port is given before the rules, as the backend is: the sender's
+# conntrack entry is the tuple that leaves, so the destination's
+# @tc_egress on this node reads its forward key as undelivered,
+# judges its first packet, and delivers it (51_ct_delivery).
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  allow
+
+  @tc_egress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  drop if pkt.proto == tcp and pkt.dst_port == 22
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+table_data:
+  services: ["10.96.0.10:80/tcp=7"]
+  svc_backends: ["7/10.244.0.20:8080", "9/10.244.0.20:8080"]
+
+sequence:
+  - name: "a connection through the ClusterIP from port 40000"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40000, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "10.244.0.20"
+      service_stats: {translated: 1, selected: 1}
+  - name: "answered"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.0.20", dst_ip="10.244.0.10", src_port=8080, dst_port=40000, syn=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "10.96.0.10"
+      service_stats: {reversed: 1}
+  - name: "a direct connection from 40000 leaves from 61392"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=8080, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_port: 61392
+      service_stats: {moved: 1}
+      conntrack:
+        - { proto: tcp, src_ip: 10.244.0.10, dst_ip: 10.244.0.20, src_port: 61392, dst_port: 8080, state: [tracked, undelivered] }
+        - { proto: tcp, src_ip: 10.244.0.10, dst_ip: 10.244.0.20, src_port: 40000, dst_port: 8080, state: [tracked, undelivered] }
+  - name: "the backend's @tc_egress admits it as new and delivers it"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=61392, dst_port=8080, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_port: 61392
+      service_stats: {}
+      conntrack:
+        - { proto: tcp, src_ip: 10.244.0.10, dst_ip: 10.244.0.20, src_port: 61392, dst_port: 8080, state: [tracked] }

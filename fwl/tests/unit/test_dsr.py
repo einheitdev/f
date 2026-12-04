@@ -278,8 +278,8 @@ class TestTheCorpusIsNotVacuous:
       self, monkeypatch):
     real = interpreter._svc_direct
     monkeypatch.setattr(interpreter, "_svc_direct",
-                        lambda state, flow, flags, dsr=False: real(
-                          state, flow, flags, False))
+                        lambda state, flow, flags, dsr=False, *a, **k: real(
+                          state, flow, flags, False, *a, **k))
     assert _statuses(fwl_runner.run_case(
       _load("seq_a_dsr_connection_from_syn_to_close")))[
         "interpreter"] == "fail"

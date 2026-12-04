@@ -444,7 +444,7 @@ if fd < 0:
 ncpu = os.sysconf("SC_NPROCESSORS_CONF")
 out = {}
 names = ("translated", "selected", "no_backend", "reversed", "hairpin",
-         "error", "filtered")
+         "error", "filtered", "moved", "clash")
 for slot, name in enumerate(names):
   key = ctypes.c_uint32(slot)
   buf = (ctypes.c_ubyte * (8 * ncpu))()

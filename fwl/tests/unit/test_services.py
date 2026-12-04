@@ -327,7 +327,7 @@ class TestTheEmitter:
     src = self._bundle("@tc_ingress(pods)\nallow\n")["pods.tc_ingress.bpf.c"]
     assert emitter.service_stat_names(src) == {
       0: "translated", 1: "selected", 2: "no_backend", 3: "reversed",
-      4: "hairpin", 5: "error"}
+      4: "hairpin", 5: "error", 6: "filtered", 7: "moved", 8: "clash"}
 
 
 class TestTheManifest:
@@ -400,7 +400,7 @@ class TestTheLoader:
      "not a flow"),
     ("    rev:\n      - {flow: \"1.1.1.1:1 > 2.2.2.2:2 tcp\"}\n",
      "needs flow and frontend"),
-    ("    other: []\n", "fwd, rev and aff"),
+    ("    other: []\n", "fwd, rev, ports and aff"),
   ])
   def test_refusals(self, tmp_path, block, match):
     with pytest.raises(ValueError, match=match):
@@ -682,28 +682,28 @@ class TestIcmpErrorsAreNotVacuous:
     # The embedded destination left as the backend: the client's stack
     # finds no socket for it.
     ("pass_an_error_from_a_backend_reaches_the_client_from_the_frontend",
-     "      bpf_skb_store_bytes(ctx, FWL_SVC_IN_DADDR, &addr, sizeof(addr), 0)"
-     " ||\n", ""),
+     "        bpf_skb_store_bytes(ctx, FWL_SVC_IN_DADDR, &addr, sizeof(addr),\n"
+     "                            0) ||\n", ""),
     # The embedded header's checksum left alone.
     ("pass_an_error_from_a_backend_reaches_the_client_from_the_frontend",
-     "  if (bpf_l3_csum_replace(ctx, FWL_SVC_IN_CSUM, be_ip, addr,\n"
-     "                          sizeof(addr)) ||\n", "  if ("),
+     "       (bpf_l3_csum_replace(ctx, FWL_SVC_IN_CSUM, be_ip, addr,\n"
+     "                            sizeof(addr)) ||\n", "       ("),
     # The embedded port left as the backend's.
     ("pass_port_unreachable_from_a_backend_reaches_the_client",
-     "      bpf_skb_store_bytes(ctx, FWL_SVC_IN_DPORT, &port, sizeof(port), 0)"
-     " ||\n", ""),
+     "        bpf_skb_store_bytes(ctx, FWL_SVC_IN_DPORT, &port, sizeof(port),\n"
+     "                            0) ||\n", ""),
     # The ICMP checksum left alone for the embedded port.
     ("pass_port_unreachable_from_a_backend_reaches_the_client",
-     "      bpf_l3_csum_replace(ctx, FWL_SVC_ICSUM, be_port, port,\n"
-     "                          sizeof(port)) ||\n", ""),
+     "        bpf_l3_csum_replace(ctx, FWL_SVC_ICSUM, be_port, port,\n"
+     "                            sizeof(port)) ||\n", ""),
     # The error's source left as whoever sent it.
     ("pass_an_error_from_a_router_is_given_the_frontend",
-     "      bpf_skb_store_bytes(ctx, FWL_SVC_SADDR, &addr, sizeof(addr), 0))",
-     "      0)"),
+     "        bpf_skb_store_bytes(ctx, FWL_SVC_SADDR, &addr, sizeof(addr),\n"
+     "                            0))) ||\n", "        0)) ||\n"),
     # The outer header's checksum left alone for its source.
     ("pass_an_error_from_a_router_is_given_the_frontend",
-     "      bpf_l3_csum_replace(ctx, FWL_SVC_IP_CSUM, out_src, addr,\n"
-     "                          sizeof(addr)) ||\n", ""),
+     "        bpf_l3_csum_replace(ctx, FWL_SVC_IP_CSUM, out_src, addr,\n"
+     "                            sizeof(addr)) ||\n", ""),
     # A hairpin's reply tuple read as a reply's.
     ("pass_an_error_about_a_hairpin_is_untouched",
      "  if (!rv || (rv->flags & FWL_SVC_REV_HAIRPIN)) return XDP_PASS;\n"

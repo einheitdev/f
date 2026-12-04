@@ -1,0 +1,113 @@
+name: "a moved connection that has closed is forgotten by the next SYN on its tuple, which takes the tuple once the ClusterIP connection has closed too"
+# The moved flow's entry ends with it, as a Service flow's does; an
+# opening packet on an ended entry is decided anew.
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+
+  @tc_ingress(pods)
+  allow
+
+  @tc_egress(pods)
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+table_data:
+  services: ["10.96.0.10:80/tcp=7"]
+  svc_backends: ["7/10.244.0.20:8080", "9/10.244.0.20:8080"]
+
+sequence:
+  - name: "a connection through the ClusterIP from port 40000"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40000, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "10.244.0.20"
+      service_stats: {translated: 1, selected: 1}
+  - name: "answered"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.0.20", dst_ip="10.244.0.10", src_port=8080, dst_port=40000, syn=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "10.96.0.10"
+      service_stats: {reversed: 1}
+  - name: "a direct connection from 40000 leaves from 61392"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=8080, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_port: 61392
+      service_stats: {moved: 1}
+  - name: "answered"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.0.20", dst_ip="10.244.0.10", src_port=8080, dst_port=61392, syn=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_port: 40000
+      service_stats: {reversed: 1}
+  - name: "the client closes it"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=8080, fin=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_port: 61392
+      service_stats: {}
+  - name: "so does the backend"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.0.20", dst_ip="10.244.0.10", src_port=8080, dst_port=61392, fin=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_port: 40000
+      service_stats: {reversed: 1}
+      service_flows:
+        fwd:
+          - {flow: "10.244.0.10:40000 > 10.96.0.10:80 tcp", backend: "10.244.0.20:8080", number: 7}
+        rev:
+          - {flow: "10.244.0.20:8080 > 10.244.0.10:40000 tcp", frontend: "10.96.0.10:80", state: [replied]}
+          - {flow: "10.244.0.20:8080 > 10.244.0.10:61392 tcp", frontend: "10.244.0.20:8080", direct: true, moved_from: 40000, state: [replied, fin_out, fin_in]}
+        ports:
+          - {flow: "10.244.0.10:40000 > 10.244.0.20:8080 tcp", moved_to: 61392}
+  - name: "the ClusterIP connection closes"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40000, dst_port=80, fin=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "10.244.0.20"
+        src_port: 40000
+      service_stats: {translated: 1}
+  - name: "both ways"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.0.20", dst_ip="10.244.0.10", src_port=8080, dst_port=40000, fin=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "10.96.0.10"
+      service_stats: {reversed: 1}
+  - name: "a new direct connection from 40000 leaves from its own port: both entries have ended"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=8080, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_port: 40000
+      service_stats: {}
+      service_flows:
+        fwd:
+          - {flow: "10.244.0.10:40000 > 10.96.0.10:80 tcp", backend: "10.244.0.20:8080", number: 7}
+        rev: []

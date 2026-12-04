@@ -172,7 +172,8 @@ def _service_state(case: pkt.PktCase) -> interpreter.ServiceState:
   """A private copy of the case's `state.services` for the interpreter."""
   fwd, rev = case.service_seed
   aff = {k: dataclasses.replace(v) for k, v in case.affinity_seed.items()}
-  return interpreter.ServiceState(fwd=dict(fwd), rev=dict(rev), aff=aff)
+  return interpreter.ServiceState(fwd=dict(fwd), rev=dict(rev), aff=aff,
+                                  ports=dict(case.ports_seed))
 
 
 # The affinity maps, by family: an IPv4 client's entries go to the
@@ -201,7 +202,8 @@ def _dns_learned_maps(program: ast.Program) -> tuple[str, ...]:
 def _interp_flows(state: interpreter.ServiceState) -> tuple:
   """The interpreter's Services maps in the form `_check_services`
   compares."""
-  return (state.fwd, state.rev, service_lb.affinity_view(state.aff))
+  return (state.fwd, state.rev, service_lb.affinity_view(state.aff),
+          state.ports)
 
 
 def _service_lb_init(program: ast.Program,
@@ -249,15 +251,21 @@ def _service_flow_init(c_source: str, case: pkt.PktCase) -> dict:
   # one (bpf_ktime_get_ns is CLOCK_MONOTONIC).
   now = time.monotonic_ns()
   # Each family's flows go to its own pair of maps.
-  for v6, fwd_map, rev_map, life_map in (
+  for v6, fwd_map, rev_map, life_map, port_map in (
       (False, emitter.SVC_FWD_MAP, emitter.SVC_REV_MAP,
-       emitter.SVC_LIFE_MAP),
+       emitter.SVC_LIFE_MAP, emitter.SVC_PORT_MAP),
       (True, emitter.SVC6_FWD_MAP, emitter.SVC6_REV_MAP,
-       emitter.SVC6_LIFE_MAP)):
+       emitter.SVC6_LIFE_MAP, emitter.SVC6_PORT_MAP)):
     if f"{fwd_map} SEC" not in c_source:
       continue
     f = {k: v for k, v in fwd.items() if service_lb.is_v6_flow(k) == v6}
     r = {k: v for k, v in rev.items() if service_lb.is_v6_flow(k) == v6}
+    ports = {k: v for k, v in getattr(case, "ports_seed", {}).items()
+             if service_lb.is_v6_flow(k) == v6}
+    if ports:
+      out[port_map] = {service_lb.flow_key_bytes(k):
+                       service_lb.port_value_bytes(v)
+                       for k, v in ports.items()}
     if f:
       out[fwd_map] = {service_lb.flow_key_bytes(k):
                       service_lb.fwd_value_bytes(v) for k, v in f.items()}
@@ -281,7 +289,7 @@ def _service_flow_init(c_source: str, case: pkt.PktCase) -> dict:
   return out
 
 
-def _service_bpf_flows(dumps: dict) -> tuple[dict, dict, dict]:
+def _service_bpf_flows(dumps: dict) -> tuple[dict, dict, dict, dict]:
   """The BPF oracle's flow-map dumps in the interpreter's tuple form."""
   now = time.monotonic_ns()
   fwd = {service_lb.flow_from_bytes(k): service_lb.fwd_from_bytes(v)
@@ -296,17 +304,21 @@ def _service_bpf_flows(dumps: dict) -> tuple[dict, dict, dict]:
         v, life.get(k), now)
   aff = dict(service_lb.aff_from_bytes(k, v, now)
              for m in _AFF_MAPS for k, v in dumps.get(m, {}).items())
-  return fwd, rev, service_lb.affinity_view(aff)
+  ports = {service_lb.flow_from_bytes(k): service_lb.port_from_bytes(v)
+           for m in (emitter.SVC_PORT_MAP, emitter.SVC6_PORT_MAP)
+           for k, v in dumps.get(m, {}).items()}
+  return fwd, rev, service_lb.affinity_view(aff), ports
 
 
 def _check_services(expected: dict, stats: dict | None,
                     flows: tuple | None, oracle: str) -> str | None:
   """Compare `service_stats` and `service_flows`, each a complete set.
 
-  `flows` is (fwd, rev, affinity view). The reverse entries are
+  `flows` is (fwd, rev, affinity view, ports). The reverse entries are
   compared by frontend and hairpin, and by state where the expectation
   names one; the affinity entries, as a complete set, only when the
-  expectation names `aff`.
+  expectation names `aff`; the direct flows given another port
+  (`ports`), as a complete set, always -- none when it names none.
   """
   want = expected.get("service_stats")
   if want is not None and stats is not None and dict(stats) != dict(want):
@@ -323,6 +335,12 @@ def _check_services(expected: dict, stats: dict | None,
     state = service_lb.rev_state_diff(wrev, flows[1])
     if state:
       return f"service_flows: {state} ({oracle})"
+    wports = service_lb.parse_ports(expected["service_flows"],
+                                    "service_flows")
+    if wports != flows[3]:
+      return (f"service_flows.ports: expected "
+              f"{service_lb.describe_ports(wports)}, got "
+              f"{service_lb.describe_ports(flows[3])} ({oracle})")
     raw = expected["service_flows"].get("aff")
     if raw is not None:
       want_aff = service_lb.affinity_view(service_lb.parse_affinity(

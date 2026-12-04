@@ -1,4 +1,10 @@
-name: "IPv6: a direct UDP query from the port a ClusterIP query used is answered from the backend"
+name: "IPv6: a direct UDP query from the port a ClusterIP query used is answered from the backend, from another port"
+# Through 0.12 the direct flow took the tuple: the ClusterIP flow's
+# reverse entry went, and its connection was lost. Now the direct
+# flow leaves with another source port while the ClusterIP flow
+# lives, its replies given the client's own port back, and both
+# connections work (FWL_V04_SPEC.md § Services, "A 4-tuple two
+# flows would share").
 source_fw: |
   table services {
     kind = service
@@ -58,21 +64,54 @@ sequence:
         src_ip6: "fd00:96::10"
         src_port: 53
       service_stats: {reversed: 1}
-  - name: "a query to the backend's own address from that port takes the tuple"
+  - name: "a query to the backend's own address from the same port leaves from 65285: the ClusterIP query holds the tuple"
     builder: udp6(src_ip="fd00:244::10", dst_ip="fd00:244::20", src_port=53000, dst_port=5353)
     expected:
       bpf_action: allow
-      service_stats: {}
+      output_packet:
+        dst_ip6: "fd00:244::20"
+        dst_port: 5353
+        src_port: 65285
+      service_stats: {moved: 1}
       service_flows:
         fwd:
           - {flow: "[fd00:244::10]:53000 > [fd00:96::10]:53 udp", backend: "[fd00:244::20]:5353", number: 8}
-        rev: []
-  - name: "answered from the backend"
+        rev:
+          - {flow: "[fd00:244::20]:5353 > [fd00:244::10]:53000 udp", frontend: "[fd00:96::10]:53", state: [replied]}
+          - {flow: "[fd00:244::20]:5353 > [fd00:244::10]:65285 udp", frontend: "[fd00:244::20]:5353", direct: true, moved_from: 53000, state: []}
+        ports:
+          - {flow: "[fd00:244::10]:53000 > [fd00:244::20]:5353 udp", moved_to: 65285}
+  - name: "its answer comes from the backend, to the socket's own port"
     hook: tc_egress
-    builder: udp6(src_ip="fd00:244::20", dst_ip="fd00:244::10", src_port=5353, dst_port=53000)
+    builder: udp6(src_ip="fd00:244::20", dst_ip="fd00:244::10", src_port=5353, dst_port=65285)
     expected:
       bpf_action: allow
       output_packet:
         src_ip6: "fd00:244::20"
         src_port: 5353
+        dst_port: 53000
+      service_stats: {reversed: 1}
+  - name: "the next query to the backend keeps that port"
+    builder: udp6(src_ip="fd00:244::10", dst_ip="fd00:244::20", src_port=53000, dst_port=5353)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_port: 65285
       service_stats: {}
+  - name: "the ClusterIP again from the same port is the ClusterIP query's, on its own port"
+    builder: udp6(src_ip="fd00:244::10", dst_ip="fd00:96::10", src_port=53000, dst_port=53)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip6: "fd00:244::20"
+        src_port: 53000
+      service_stats: {translated: 1}
+  - name: "and its answer comes from the ClusterIP"
+    hook: tc_egress
+    builder: udp6(src_ip="fd00:244::20", dst_ip="fd00:244::10", src_port=5353, dst_port=53000)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip6: "fd00:96::10"
+        src_port: 53
+      service_stats: {reversed: 1}

@@ -1,0 +1,55 @@
+name: "a moved flow is recorded as it leaves"
+# A flow record is the packet as the rules saw it: a moved flow's
+# names the port it left with, as the backend's node records it too.
+# A ClusterIP flow names its frontend; a direct flow given another
+# port names none.
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services flow_records = on }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  allow
+
+  @tc_egress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+table_data:
+  services: ["10.96.0.10:80/tcp=7"]
+  svc_backends: ["7/10.244.0.20:8080", "9/10.244.0.20:8080"]
+
+sequence:
+  - name: "a connection through the ClusterIP from port 40000"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40000, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "10.244.0.20"
+      service_stats: {translated: 1, selected: 1}
+      flow_records:
+        - {zone: pods, hook: tc_ingress, rule: 1, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.0.20", src_port: 40000, dst_port: 8080, service: "10.96.0.10:80"}
+  - name: "a direct connection from 40000 leaves from 61392"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=8080, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_port: 61392
+      service_stats: {moved: 1}
+      flow_records:
+        - {zone: pods, hook: tc_ingress, rule: 1, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.0.20", src_port: 61392, dst_port: 8080, service: ""}

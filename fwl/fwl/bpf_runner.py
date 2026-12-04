@@ -825,7 +825,8 @@ def _load_and_run_seq(
       flows = {}
       for name in (b"fwl_svc_fwd", b"fwl_svc_rev", b"fwl_svc6_fwd",
                    b"fwl_svc6_rev", b"fwl_svc_aff", b"fwl_svc6_aff",
-                   b"fwl_svc_life", b"fwl_svc6_life"):
+                   b"fwl_svc_life", b"fwl_svc6_life", b"fwl_svc_port",
+                   b"fwl_svc6_port"):
         dump = dump_map(libbpf, obj, name)
         if dump is not None:
           flows[name.decode()] = dump

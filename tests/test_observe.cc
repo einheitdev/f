@@ -89,6 +89,14 @@ TEST(NameSlots, TheSeventhServicesSlotIsFiltered) {
   EXPECT_EQ(NameSlots(kSvcStatNames, v)["filtered"], 7u);
 }
 
+TEST(NameSlots, TheEighthAndNinthServicesSlotsAreMovedAndClash) {
+  const std::vector<uint64_t> v = {0, 0, 0, 0, 0, 0, 0, 8, 9};
+  const auto j = NameSlots(kSvcStatNames, v);
+  EXPECT_EQ(j["moved"], 8u);
+  EXPECT_EQ(j["clash"], 9u);
+  EXPECT_EQ(j.size(), 9u);
+}
+
 TEST(NameSlots, ASlotThisDaemonCannotNameIsLeftOut) {
   const std::vector<uint64_t> v = {1, 2, 3, 4, 5, 6, 7, 8};
   const auto j = NameSlots(kSockStatNames, v);
