@@ -5,17 +5,47 @@
    do. Errors stop it unless `--force`.
 2. Render deploy/k8s/f-cni.yaml with the settings (render.render) and
    apply it -- or, with `--dry-run`, print it and the `helm` command
-   line that installs the same objects, and stop.
+   line that installs the same objects, and stop. The DaemonSet's pod
+   template carries a hash of f-cni-config (`stamp_config`), so a
+   changed setting rolls the agents, which read it only at start.
 3. Wait until f is the cluster's network: the DaemonSet's pod ready on
    every node, every node Ready and rid of the not-ready taint, and
    CoreDNS available on f's addresses.
 """
 
+import hashlib
+import json
 import time
 
 from kubectl_f import __version__
 from kubectl_f import platforms
 from kubectl_f import render
+
+# The pod template's annotation holding f-cni-config's hash.
+CONFIG_HASH = "f.einheit.dev/config-hash"
+
+def config_hash(data):
+  """A short, order-independent hash of a ConfigMap's data."""
+  text = json.dumps(data or {}, sort_keys=True, separators=(",", ":"))
+  return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+def stamp_config(objects):
+  """Put f-cni-config's hash on the DaemonSet's pod template, in place.
+
+  The agents read f-cni-config only when they start, and applying a
+  changed ConfigMap alone changes no pod: an upgrade that turns on
+  `encryption: wireguard` would wait for nothing and leave every agent
+  on the old settings. With the hash in the template a changed setting
+  rolls the DaemonSet, and an unchanged one rolls nothing.
+  """
+  cm = render.find(objects, "ConfigMap", render.CONFIGMAP)
+  ds = render.find(objects, "DaemonSet", render.DAEMONSET)
+  md = ds["spec"]["template"].setdefault("metadata", {})
+  annotations = md.get("annotations")
+  if annotations is None:
+    annotations = md["annotations"] = {}
+  annotations[CONFIG_HASH] = config_hash(cm.get("data"))
+  return objects
 
 def say_plan(p, out):
   """Print what was decided."""
@@ -120,7 +150,7 @@ def run(kube, args, out, gather=platforms.gather, sleep=time.sleep,
     print("\nNothing was changed. Fix the errors above, or --force to "
           "install anyway.", file=out)
     return 1
-  objects = render.render(p.settings)
+  objects = stamp_config(render.render(p.settings))
   if args.dry_run:
     print("\n# The objects kubectl f would apply:", file=out)
     print(render.to_yaml(objects), file=out)

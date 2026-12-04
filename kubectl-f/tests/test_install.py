@@ -119,3 +119,41 @@ def test_the_cloud_steps_are_printed():
   p = platforms.Plan("gke", render.Settings(), cloud=["do x"])
   install.say_cloud(p, out)
   assert "1. do x" in out.getvalue()
+
+def _template_hash(objects):
+  ds = render.find(objects, "DaemonSet", render.DAEMONSET)
+  return ds["spec"]["template"]["metadata"]["annotations"][
+    install.CONFIG_HASH]
+
+def _applied_hash(**kw):
+  k = FakeKube([node("a")])
+  install.run(k, args(no_wait=True, **kw), io.StringIO(),
+              gather=kind_facts())
+  (applied,) = k.applied
+  return _template_hash(applied)
+
+def test_a_changed_setting_changes_the_pod_template():
+  # The agents read f-cni-config only at start: an upgrade that changes
+  # a setting must change the pod template, or nothing rolls (seen on
+  # EKS, turning on encryption: wireguard over an installed f).
+  plain = _applied_hash()
+  assert plain == _applied_hash()
+  assert plain != _applied_hash(encryption="wireguard")
+  assert plain != _applied_hash(set=["drop-events=on"])
+
+def test_the_hash_is_of_the_data_whatever_its_order():
+  assert (install.config_hash({"a": "1", "b": "2"})
+          == install.config_hash({"b": "2", "a": "1"}))
+  assert install.config_hash({}) == install.config_hash(None)
+  assert install.config_hash({"a": "1"}) != install.config_hash({"a": "2"})
+
+def test_the_stamp_survives_a_template_without_annotations():
+  # metrics-port: "0" removes the template's annotations.
+  objects = render.render(render.Settings(config={"metrics-port": "0"}))
+  install.stamp_config(objects)
+  assert len(_template_hash(objects)) == 16
+
+def test_a_dry_run_prints_the_hash():
+  out = io.StringIO()
+  install.run(FakeKube(), args(dry_run=True), out, gather=kind_facts())
+  assert install.CONFIG_HASH in out.getvalue()

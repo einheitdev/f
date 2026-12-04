@@ -57,7 +57,7 @@ More in [`fwl/examples/`](fwl/examples), and a learning path in the [FWL guide](
 
 ## Kubernetes
 
-f replaces the CNI and kube-proxy: pod networking, NetworkPolicy, Services of every type, masquerade, IPv4 and IPv6, WireGuard between nodes, egress to DNS names learned in the datapath with no proxy (`FQDNPolicy`), and cluster policy written in FWL that must pass its own tests before it is enforced (`FirewallPolicy`). Upstream conformance on kind and GKE with 0.11.0, and on EKS with 0.8.x, passed / failed:
+f replaces the CNI and kube-proxy: pod networking, NetworkPolicy, Services of every type, masquerade, IPv4 and IPv6, WireGuard between nodes, egress to DNS names learned in the datapath with no proxy (`FQDNPolicy`), and cluster policy written in FWL that must pass its own tests before it is enforced (`FirewallPolicy`). Upstream conformance with 0.11.0 on kind, GKE and EKS, passed / failed:
 
 | suite | kind | GKE | EKS |
 |---|---|---|---|

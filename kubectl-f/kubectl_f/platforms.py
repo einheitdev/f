@@ -193,6 +193,10 @@ def _common(p, facts, encryption):
       f"once f is installed, or they keep it, unpoliced by f")
 
 def _missing_taint(facts):
+  # Once f runs, its agents have removed the taint from every node they
+  # serve: an upgrade cannot tell an untainted node group from that.
+  if facts.f_installed:
+    return []
   return sorted(n.name for n in facts.nodes if TAINT not in n.taints)
 
 def _kind(p, facts):
@@ -302,14 +306,21 @@ def _eks(p, facts, pool):
     if m:
       ids.append(m.group(2))
       region = re.sub(r"[a-z]$", "", m.group(1))
-  p.cloud.append(
-    "turn the source/destination check off on every node's instance, and "
-    "on every node the group adds later (docs/eks.md, \"Why the "
-    "source/destination check goes\"): "
-    + (f"for i in {' '.join(ids)}; do aws ec2 modify-instance-attribute "
-       f"--region {region} --no-source-dest-check --instance-id $i; done"
-       if ids else "aws ec2 modify-instance-attribute "
-       "--no-source-dest-check --instance-id <id>"))
+  if cfg.get("encryption") == "wireguard":
+    # Every packet with a pod's address crosses between the nodes inside
+    # WireGuard, the NodePort reply included since 0.10.0's handoff:
+    # verified on EKS with the check on (docs/eks.md, "With WireGuard").
+    p.notes.append("encryption: wireguard: the nodes' source/destination "
+                   "check can stay on (docs/eks.md, \"With WireGuard\")")
+  else:
+    p.cloud.append(
+      "turn the source/destination check off on every node's instance, "
+      "and on every node the group adds later (docs/eks.md, \"Why the "
+      "source/destination check goes\"): "
+      + (f"for i in {' '.join(ids)}; do aws ec2 modify-instance-attribute "
+         f"--region {region} --no-source-dest-check --instance-id $i; done"
+         if ids else "aws ec2 modify-instance-attribute "
+         "--no-source-dest-check --instance-id <id>"))
   missing = _missing_taint(facts)
   if missing:
     p.cloud.append(
@@ -317,10 +328,6 @@ def _eks(p, facts, pool):
       f"`taints: [{{key: {TAINT}, value: \"true\", effect: NoExecute}}]` "
       f"and maxPodsPerNode: 110 in eksctl's managedNodeGroups "
       f"(docs/eks.md, step 1)")
-  if cfg.get("encryption") == "wireguard":
-    p.warnings.append("encryption: wireguard has not been run on EKS yet; "
-                      "the source/destination check must go anyway "
-                      "(docs/eks.md, \"With WireGuard\")")
 
 def plan(platform, facts, encryption=None, config=None, image="",
          compiler_image="", pod_cidr_pool=None):

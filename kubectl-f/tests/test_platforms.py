@@ -101,6 +101,22 @@ def test_eks_untainted_nodes_say_how():
   p = platforms.plan("eks", f)
   assert any("maxPodsPerNode" in c for c in p.cloud)
 
+def test_an_upgrade_does_not_ask_for_the_taint():
+  # f's agents removed it: the nodes of a tainted group look untainted.
+  for platform, n in (("eks", eks_node("e1", "i-0abc", tainted=False)),
+                      ("gke", gke_node("g1", tainted=False))):
+    p = platforms.plan(platform, facts([n], daemonsets={"f"},
+                                       f_installed=True))
+    assert not any("taint every" in c for c in p.cloud), platform
+
+def test_eks_with_wireguard_keeps_the_source_destination_check():
+  f = facts([eks_node("e1", "i-0abc")])
+  p = platforms.plan("eks", f, encryption="wireguard")
+  assert p.errors == [] and p.warnings == []
+  assert not any("source/destination" in c for c in p.cloud)
+  assert any("source/destination check can stay on" in n for n in p.notes)
+  assert any("UDP 51871" in c for c in p.cloud)
+
 def test_the_wrong_platform_is_a_warning():
   p = platforms.plan("gke", facts([node("k1")]))
   assert any("look like kind's" in w for w in p.warnings)
