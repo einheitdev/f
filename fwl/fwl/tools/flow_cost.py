@@ -167,8 +167,8 @@ def main(argv=None) -> int:
   rows = []
   for kind in KINDS:
     runs = [measure_kind(kind, args.repeat, args.flows, args.batch,
-                         10000 + r * args.flows)
-            for r in range(args.rounds)]
+                         10000)
+            for _ in range(args.rounds)]
     best = {
       "kind": kind,
       "established_ns": statistics.median(

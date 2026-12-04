@@ -215,7 +215,8 @@ def deploy(run, args, work):
     f'  api-host: "{api}"\n  api-port: "6443"\n  nodeports: "1"\n'
     f'  routing: {args.routing}\n'
     + (f'  encryption: {args.encryption}\n' if args.encryption != "none"
-       else "")))
+       else "")
+    + "".join(f'  {k}: "{v}"\n' for k, v in config_sets(args))))
   print(f"API server {api}:6443 as the seed; routing {args.routing}, "
         f"encryption {args.encryption}")
   run.k("apply", "-f", "-", stdin=manifest)
@@ -223,6 +224,17 @@ def deploy(run, args, work):
   # nodes, and the NetworkPolicy specs then cross nodes too.
   run.k("taint", "nodes", "--all",
         "node-role.kubernetes.io/control-plane-", check=False)
+
+
+def config_sets(args):
+  """`--set KEY=VALUE`s as (key, value), in order."""
+  out = []
+  for item in getattr(args, "set", None) or ():
+    key, sep, value = item.partition("=")
+    if not sep or not key:
+      raise ValueError(f"--set {item!r} is not KEY=VALUE")
+    out.append((key, value))
+  return out
 
 
 def wait_ready(run):
@@ -299,6 +311,9 @@ def main():
                   "and Services have IPv6 alone; the IPv6 specs run and "
                   "the dual-stack ones are skipped (SKIPS_IPV6). Natively "
                   "routed: the tunnel's underlay is IPv4")
+  ap.add_argument("--set", action="append", metavar="KEY=VALUE",
+                  help="an f-cni-config setting (repeatable), e.g. "
+                  "--set flow-records=on")
   ap.add_argument("--reuse", action="store_true",
                   help="the cluster exists and f is deployed on it")
   ap.add_argument("--kubeconfig", default="",

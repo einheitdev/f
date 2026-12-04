@@ -377,3 +377,19 @@ def test_corefile_without_search_domains_is_unchanged():
   assert kc.corefile_answering(COREFILE, []) == COREFILE
   assert kc.corefile_answering("no forward here", ["a.b"]) == (
     "no forward here")
+
+
+def test_config_sets():
+  class A:
+    set = ["flow-records=on", "flow-sample=4"]
+  assert kc.config_sets(A()) == [("flow-records", "on"),
+                                 ("flow-sample", "4")]
+
+  class B:
+    set = ["flow-records"]
+  try:
+    kc.config_sets(B())
+  except ValueError as exc:
+    assert "KEY=VALUE" in str(exc)
+  else:
+    raise AssertionError("accepted a bare key")
