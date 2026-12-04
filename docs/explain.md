@@ -1,67 +1,112 @@
-# What happens to this packet: `f-agent explain`
+# What happens to this packet: `kubectl f explain`
 
-`f-agent explain` answers "what would f do with this packet, and why" without sending it. It runs fwl's interpreter over every hook the packet would meet -- the sender's veth, the uplinks or the tunnel between nodes, the receiver's veth, and the reply's way back -- against each node's compiled policy and table contents, and prints the decision path: each hook, the rule that decided there (index, line, text), the translations (a Service to its backend, the masquerade, the reply translated back), the final verdict, and for every NetworkPolicy check why it went that way: which NetworkPolicies isolate the pod it protects, and which policy-table entry, made by which NetworkPolicy rule, admitted the packet -- or the key no entry covers. [observability.md](observability.md) is what happened to packets that were sent; this page is what would happen. A rule a [FirewallPolicy](kubernetes.md#firewallpolicy-policy-written-in-fwl) put in the node's policy is named by the policy and its rule as written there; to ask the same with FirewallPolicies you have not applied yet, and to have the deciding policy named in one line, use [`f-agent simulate`](simulate.md).
+`kubectl f explain` (the agent's `f-agent explain`, run on the node the packet leaves) answers "what would f do with this packet, and why" without sending it. It runs fwl's interpreter over every hook the packet would meet -- the sender's veth, the uplinks or the tunnel between nodes, the receiver's veth, and the reply's way back -- against each node's compiled policy and table contents, and prints the decision path: each hook, the rule that decided there (index, line, text), the translations (a Service to its backend, the masquerade, the reply translated back), the final verdict, and for every NetworkPolicy check why it went that way: which NetworkPolicies isolate the pod it protects, and which policy-table entry, made by which NetworkPolicy rule, admitted the packet -- or the key no entry covers. [observability.md](observability.md) is what happened to packets that were sent; this page is what would happen. A rule a [FirewallPolicy](kubernetes.md#firewallpolicy-policy-written-in-fwl) put in the node's policy is named by the policy and its rule as written there; to ask the same with FirewallPolicies you have not applied yet, and to have the deciding policy named in one line, use [`f-agent simulate`](simulate.md).
 
 ## Running it
 
-In the agent's container on the node you want answered from (the sender's, usually: that node's policy and tables are then read rather than modelled):
+From your machine, with `kubectl f` (it finds the node the packet leaves -- the source pod's, or the node holding the source address -- and asks that node's agent, so that node's policy and tables are read rather than modelled):
+
+```
+$ kubectl f explain --from pod web/web-1 --to svc db/db:5432/tcp
+$ kubectl f explain --from pod web/batch --to pod db/db-0:5432/tcp -v
+$ kubectl f explain --from pod web/web-1 --to 203.0.113.9:443/tcp --json
+$ kubectl f explain --node n2 --from 198.51.100.1 --to pod db/db-0:5432/tcp
+```
+
+Without `kubectl f`, the same command runs in the agent's container on the node you want answered from:
 
 ```
 $ kubectl -n kube-system get pods -l app.kubernetes.io/name=f -o wide    # which f pod is on which node
 $ kubectl -n kube-system exec f-7xk2p -c agent -- f-agent explain --from pod web/web-1 --to svc db/db:5432/tcp
-$ kubectl -n kube-system exec f-7xk2p -c agent -- f-agent explain --from pod web/batch --to pod db/db-0:5432/tcp --json
-$ kubectl -n kube-system exec f-7xk2p -c agent -- f-agent explain --from pod web/web-1 --to 203.0.113.9:443/tcp
 ```
 
 - `--from`: `pod NS/NAME`, `node NAME`, or an address (a pod's or a node's address is that pod or node; any other is outside the cluster).
 - `--to`: `pod NS/NAME:PORT/PROTO`, `svc NS/NAME:PORT/PROTO` (the Service port by number or name), `node NAME:PORT/PROTO`, or `ADDRESS:PORT/PROTO` (`[ADDRESS]:PORT/PROTO` for IPv6). `tcp` or `udp`.
-- `--sport` (default 40000), `--family 4|6` (which of a dual-stack pod's addresses), `--no-reply`, `--json`, `--model-only` (model this node too).
+- `-v` / `--verbose`: every hook's packet and the rule that decided there, the nodes, and what the answer rests on.
+- `--sport` (default 40000), `--family 4|6` (which of a dual-stack pod's addresses), `--no-reply`, `--json`, `--model-only` (model this node too); with `kubectl f`, `--node NAME` asks that node's agent instead.
 
-The exit code is 0 when the connection is allowed both ways, 1 when it is not, 2 when the question cannot be answered (a name that does not exist, a Service from a node).
+The exit code is 0 when the connection is allowed both ways, 1 when it is not (or depends on DNS, below), 2 when the question cannot be answered (a name that does not exist, a Service from a node, an agent older than the command).
 
 ## Reading the answer
 
+The first line is the answer; the rest is how it came about. From a kind cluster with a NetworkPolicy `demo/web-from-client` letting only `app: client` pods reach `demo/web` on port 80:
+
 ```
-$ f-agent explain --from pod web/batch --to pod db/db-0:5432/tcp
-pod web/batch (10.244.1.11) -> pod db/db-0 (10.244.2.20:5432/tcp)
+$ kubectl f explain --from pod demo/other --to pod demo/web:80/tcp
+DROPPED by NetworkPolicy demo/web-from-client (ingress of demo/web): demo/other on tcp/80 is in none of its from: rules
+pod demo/other (10.244.1.3) -> pod demo/web (10.244.1.1:80/tcp)
+
+forward: DROPPED at polish-cli-worker, sent by demo/other
+  1. polish-cli-worker, sent by demo/other [exact]: drop
+       - the sender's egress NetworkPolicy: demo/other [258] is not isolated for egress (no NetworkPolicy selects it)
+       - the destination's ingress NetworkPolicy, checked at the sender before the flow is admitted: demo/web [259] is isolated for ingress by demo/web-from-client; no pol_in entry admits demo/other [258] on tcp/80: dropped
+
+-v: each hook's packet and rule, and what this answer rests on
+```
+
+The headline is one of:
+
+- `ALLOWED both ways: <from> -> <to>, delivered to <pod>; admitted by <policy> ingress[0], ...` -- or `; no NetworkPolicy isolates either end`. `ALLOWED:` alone with `--no-reply`.
+- `DROPPED by NetworkPolicy <ns/name> (ingress of <pod>): <peer> on <proto/port> is in none of its from: rules` -- every policy that isolates the pod in that direction is named (`to:` rules for egress).
+- `DROPPED by FirewallPolicy <name>, rule <i> (line <l>: <rule>), sent by <pod> at <node>` -- the rule as written in the policy's own program.
+- `DEPENDS on DNS: <pod> may send to <address> on <proto/port> only while it holds a DNS answer giving that address for <names> (FQDNPolicy <ns/name>); with none, as here, it is dropped` -- an [FQDNPolicy](kubernetes.md#egress-to-dns-names-fqdnpolicy) allows the destination by name, and what DNS has told the pod is not something explain can see. `--json` lists those rules in `depends_on_dns`. The exit code is 1, as for a drop.
+- `DROPPED at <node>, <where>: <why>` for what decides before every rule (the source check, a Service with no backend), and `REPLY DROPPED ...` / `REPLY MISADDRESSED: ...` when the forward packet arrives and its answer does not.
+
+Then one line per hook, in the order the packet meets them: the node, where on the packet's way the hook sits -- `sent by <pod>` (the pod's veth as it sends; the hook is `tc_ingress`, named from the node's side), `delivered to <pod>` (`tc_egress`), `leaving by <node>'s uplink`, `arriving on <node>'s uplink`, `into the tunnel` / `out of the tunnel` -- whether that node was read (`exact`) or modelled, and what the hook did; under it what the hook rewrote and one line per NetworkPolicy check the packet reached. Numbers in brackets are identities: `[256]` is the identity of the pods named, `[0]` world, `[1]` this node, `[2]` another node.
+
+With `-v` each hook also gives its zone and hook name, the packet as the hook met it, and the rule that decided with its line in the compiled policy (`/var/lib/f/agent/policy/<version>.fw`) and what that rule is for; then the nodes and what the answer rests on:
+
+```
+$ kubectl f explain --from pod demo/other --to pod demo/web:80/tcp -v
+# f-agent explain on node polish-cli-worker (kube-system/f-rn5kj)
+DROPPED by NetworkPolicy demo/web-from-client (ingress of demo/web): demo/other on tcp/80 is in none of its from: rules
+pod demo/other (10.244.1.3) -> pod demo/web (10.244.1.1:80/tcp)
 verdict: DROPPED
 
-forward: DROPPED -- dropped at n1 pods tc_ingress, rule 2 (line 105: drop if ident(pkt.dst_ip, ipcache) in iso_in and not ((ident(pkt.dst_ip, ipcache), pkt.endpoint) in pol_in))
-  1. n1 pods tc_ingress (veth of web/batch) [exact]
-       10.244.1.11:40000 -> 10.244.2.20:5432/tcp
-       drop: rule 2, line 105: drop if ident(pkt.dst_ip, ipcache) in iso_in and not ((ident(pkt.dst_ip, ipcache), pkt.endpoint) in pol_in)
+forward: DROPPED -- dropped at polish-cli-worker pods tc_ingress, rule 3 (line 131: drop if ident(pkt.dst_ip, ipcache) in iso_in and not ((ident(pkt.dst_ip, ipcache), pkt.endpoint) in pol_in))
+  1. polish-cli-worker pods tc_ingress (sent by demo/other) [exact]
+       10.244.1.3:40000 -> 10.244.1.1:80/tcp
+       drop: rule 3, line 131: drop if ident(pkt.dst_ip, ipcache) in iso_in and not ((ident(pkt.dst_ip, ipcache), pkt.endpoint) in pol_in)
          = the destination's ingress NetworkPolicy, checked at the sender before the flow is admitted
-       - the sender's egress NetworkPolicy: web/batch [257] is not isolated for egress (no NetworkPolicy selects it)
-       - the destination's ingress NetworkPolicy, checked at the sender before the flow is admitted: db/db-0 [256] is isolated for ingress by db/allow-web; no pol_in entry admits web/batch [257] on tcp/5432: dropped
+       - the sender's egress NetworkPolicy: demo/other [258] is not isolated for egress (no NetworkPolicy selects it)
+       - the destination's ingress NetworkPolicy, checked at the sender before the flow is admitted: demo/web [259] is isolated for ingress by demo/web-from-client; no pol_in entry admits demo/other [258] on tcp/80: dropped
+
+nodes:
+  polish-cli-control-plane: modelled, policy 0x... -- modelled: what f-agent would write for this node from the same cluster snapshot
+  polish-cli-worker: exact, policy 0x... -- exact: bundle agent-..., tables read from fd's files now
+
+what this rests on:
+  * ...
 ```
 
-One block per hook, in the order the packet meets them: the node, the zone and hook (`pods tc_ingress` is what a pod sends, `pods tc_egress` what is delivered to it, `uplink` the node's uplink, `overlay` the tunnel device), whether that node was read (`exact`) or modelled, the packet as the hook met it, what the hook rewrote, the rule that decided with its line in the compiled policy (`/var/lib/f/agent/policy/<version>.fw`) and what that rule is for, and one line per NetworkPolicy check the packet reached. Numbers in brackets are identities: `[256]` is the identity of the pods named, `[0]` world, `[1]` this node, `[2]` another node.
+The examples below are `-v`'s blocks, shortened.
 
-NetworkPolicy has no deny rule, so a drop names no single policy: the pod is isolated by every policy that selects it, and none of their rules admits the packet. explain says which policies isolate it and what was missing -- here the pair (db/db-0, web/batch) on tcp/5432 is in no policy's rules -- and for an admitted packet, the entry that admitted it and the rule it came from:
+NetworkPolicy has no deny rule, so a drop names no single policy: the pod is isolated by every policy that selects it, and none of their rules admits the packet. explain says which policies isolate it and what was missing -- here the pair (demo/web, demo/other) on tcp/80 is in no policy's rules -- and for an admitted packet, the entry that admitted it and the rule it came from:
 
 ```
-$ f-agent explain --from pod web/web-1 --to svc db/db:5432/tcp
+$ kubectl f explain --from pod web/web-1 --to svc db/db:5432/tcp -v
+ALLOWED both ways: pod web/web-1 -> svc db/db:5432/tcp, delivered to pod db/db-0; admitted by db/allow-web ingress[0], web/egress egress[0]
 pod web/web-1 (10.244.1.10) -> svc db/db (10.96.0.20:5432/tcp)
 verdict: ALLOWED
 
 forward: DELIVERED -- delivered to pod db/db-0 as 10.244.1.10:40000 -> 10.244.2.20:5432/tcp
-  1. n1 pods tc_ingress (veth of web/web-1) [exact]
+  1. n1 pods tc_ingress (sent by web/web-1) [exact]
        10.244.1.10:40000 -> 10.96.0.20:5432/tcp
        translated: dst 10.96.0.20:5432 -> 10.244.2.20:5432 (pod db/db-0)
        allow: rule 3, line 108: allow
          = no check above refused it
        - the sender's egress NetworkPolicy: web/web-1 [258] is isolated for egress by web/egress; admitted by pol_eg entry 258/256/tcp/5432 from web/egress egress[0]
        - the destination's ingress NetworkPolicy, checked at the sender before the flow is admitted: db/db-0 [256] is isolated for ingress by db/allow-web; admitted by pol_in entry 256/258/tcp/5432 from db/allow-web ingress[0]
-  2. n1 uplink tc_egress (uplink) [exact]
+  2. n1 uplink tc_egress (leaving by n1's uplink) [exact]
        ...
-  4. n2 pods tc_egress (veth of db/db-0) [modelled]
+  4. n2 pods tc_egress (delivered to db/db-0) [modelled]
        10.244.1.10:40000 -> 10.244.2.20:5432/tcp
        allow: rule 3, line 120: allow
        - the receiver's ingress NetworkPolicy: db/db-0 [256] is isolated for ingress by db/allow-web; admitted by pol_in entry 256/258/tcp/5432 from db/allow-web ingress[0]
 
 reply: DELIVERED -- delivered to pod web/web-1 as 10.96.0.20:5432 -> 10.244.1.10:40000/tcp
   ...
-  4. n1 pods tc_egress (veth of web/web-1) [exact]
+  4. n1 pods tc_egress (delivered to web/web-1) [exact]
        10.244.2.20:5432 -> 10.244.1.10:40000/tcp
        translated: src 10.244.2.20:5432 -> 10.96.0.20:5432
        allow: rule 0, line 115: allow if conntrack(pkt).state in [established, related]
@@ -70,18 +115,18 @@ reply: DELIVERED -- delivered to pod web/web-1 as 10.96.0.20:5432 -> 10.244.1.10
 A connection to a Service is judged on the backend the sender's own hook chose, never on the ClusterIP; the reply comes back from the ClusterIP, which is what the client's socket is connected to (explain says `reply misaddressed` when it would not). Traffic to outside the cluster shows the masquerade and its way back:
 
 ```
-$ f-agent explain --from pod web/web-1 --to 203.0.113.9:443/tcp
+$ kubectl f explain --from pod web/web-1 --to 203.0.113.9:443/tcp -v
 forward: LEAVES -- leaves node n1 for 203.0.113.9 as 172.18.0.2:65491 -> 203.0.113.9:443/tcp
-  1. n1 pods tc_ingress (veth of web/web-1) [exact]
+  1. n1 pods tc_ingress (sent by web/web-1) [exact]
        - the sender's egress NetworkPolicy: web/web-1 [258] is isolated for egress by web/egress; admitted by pol_eg entry 258/16777216/tcp/443 from web/egress egress[1]
-  2. n1 uplink tc_egress (uplink) [exact]
+  2. n1 uplink tc_egress (leaving by n1's uplink) [exact]
        translated: src 10.244.1.10:40000 -> 172.18.0.2:65491 (node n1)
 reply: DELIVERED -- delivered to pod web/web-1 as 203.0.113.9:443 -> 10.244.1.10:40000/tcp
-  1. n1 uplink tc_ingress (uplink) [exact]
+  1. n1 uplink tc_ingress (arriving on n1's uplink) [exact]
        translated: dst 172.18.0.2:65491 -> 10.244.1.10:40000 (pod web/web-1)
 ```
 
-`--json` gives all of it as data: every hop with `node`, `exact`, `zone`, `hook`, `verdict`, `decided_by` (`rule`, `default`, or the stage before the rules that decided: `source_check`, `services`, `masquerade`, `tunnel`), `rule` (`index`, `line`, `text`, `meaning`, `policy_id`), `translated`, `checks` (every rule evaluated, and for each NetworkPolicy check `policy`: `subject`, `isolated_by`, `entry`, `admitted_by`, or `missing`), and `record` -- the drop event the hook would write, as `f-agent drops` would show it, when drop events are on. Then `nodes` (each node exact or modelled, and its policy id) and `caveats`.
+`--json` gives all of it as data: `headline`, `depends_on_dns`, and every hop with `node`, `exact`, `zone`, `hook`, `where`, `verdict`, `decided_by` (`rule`, `default`, or the stage before the rules that decided: `source_check`, `services`, `masquerade`, `tunnel`), `rule` (`index`, `line`, `text`, `meaning`, `policy_id`), `translated`, `checks` (every rule evaluated, and for each NetworkPolicy check `policy`: `subject`, `isolated_by`, `entry`, `admitted_by`, or `missing`), and `record` -- the drop event the hook would write, as `f-agent drops` would show it, when drop events are on. Then `nodes` (each node exact or modelled, and its policy id) and `caveats`.
 
 ## Why the answer is the datapath's
 
