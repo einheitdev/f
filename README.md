@@ -1,9 +1,9 @@
 # f
 
-**A firewall you program, not configure.** f is an eBPF/XDP firewall and a Kubernetes CNI. You write policy in FWL, a small language that reads like what you mean; f compiles it to BPF and swaps it into the kernel without dropping a packet or a connection.
+f is one eBPF datapath and one policy language, FWL, behind two doors:
 
-- **Kubernetes:** f as your cluster's network and NetworkPolicy, kube-proxy optional. [Try it on kind in 5 minutes](docs/quickstart-kind.md).
-- **Firewall appliance:** f on a small board or a Debian server, in front of a network. [First hour (appliance)](docs/first-hour.md).
+- **A Kubernetes CNI.** Your cluster's pod network, NetworkPolicy and Services, kube-proxy optional, with policy written as tested code, egress to DNS names and bans learned in the kernel. [Try it on kind in 5 minutes](docs/quickstart-kind.md), or read [why f on Kubernetes](#why-f-on-kubernetes).
+- **A firewall you program, not configure.** On a small board or a Debian server in front of a network: you write the policy in FWL, f compiles it to BPF and swaps it into the kernel without dropping a packet or a connection. [First hour (appliance)](docs/first-hour.md), or read [the firewall](#the-firewall).
 
 ## Why f on Kubernetes
 
@@ -13,7 +13,7 @@
 - **Bans and rate limits learned in the datapath.** A source that crosses a rate is remembered in a kernel table and refused from then on, with nothing in userspace on the packet path.
 - **Measured lighter than Cilium.** Against upstream Cilium 1.20.5 on GKE, f used a third of the memory, had a lower p99 latency across nodes, and programmed Services faster, on every cluster. Which datapath is faster overall is not settled: the clusters differed by more than the CNIs did. [The comparison](docs/performance.md#f-090-against-upstream-cilium), with what f does worse.
 
-It replaces the CNI and kube-proxy: pod networking, NetworkPolicy, Services of every type, masquerade, IPv4 and IPv6, and WireGuard between nodes. Upstream conformance, passed / failed: kind with 0.12.0, GKE and EKS with 0.11.0 ([conformance.md](docs/conformance.md)):
+It replaces the CNI and kube-proxy: pod networking, NetworkPolicy, Services of every type, masquerade, IPv4 and IPv6, and WireGuard between nodes. What it does not do that Cilium does: L7 (HTTP-aware) policy, Gateway API and Ingress, BGP, cluster mesh, and a flow UI like Hubble's ([what is not done yet](docs/kubernetes.md#not-done-yet)). Upstream conformance, passed / failed: kind with 0.12.0, GKE and EKS with 0.11.0 ([conformance.md](docs/conformance.md)):
 
 | suite | kind | GKE | EKS |
 |---|---|---|---|
@@ -29,7 +29,7 @@ On a machine with Docker, [kind](https://kind.sigs.k8s.io/), kubectl and [pipx](
 
 ```
 $ curl -fsSLO \
-    https://raw.githubusercontent.com/einheitdev/f/master/deploy/kind/kind.yaml
+    https://raw.githubusercontent.com/einheitdev/f/v0.12.0/deploy/kind/kind.yaml
 $ kind create cluster --config kind.yaml        # no CNI, no kube-proxy
 $ pipx install \
     "git+https://github.com/einheitdev/f@v0.12.0#subdirectory=kubectl-f"
@@ -106,7 +106,18 @@ The latest release is [0.12.0](https://github.com/einheitdev/f/releases/latest).
   $ kubectl f install --platform kind      # or gke, eks
   ```
 
-  Or with Helm: `helm install f oci://ghcr.io/einheitdev/charts/f --version 0.12.0 --namespace kube-system`. The [Kubernetes guide](docs/kubernetes.md) has every option, and [gke.md](docs/gke.md) and [eks.md](docs/eks.md) the cloud steps.
+  Or with Helm: `helm install f oci://ghcr.io/einheitdev/charts/f --version 0.12.0 --namespace kube-system`. A cluster without kube-proxy, as the kind cluster above, also needs the API server's address, which `kubectl f install` finds for you:
+
+  ```
+  $ API=$(kubectl get endpointslices -n default \
+      -l kubernetes.io/service-name=kubernetes \
+      -o jsonpath='{.items[0].endpoints[0].addresses[0]}')
+  $ helm install f oci://ghcr.io/einheitdev/charts/f --version 0.12.0 \
+      --namespace kube-system --set-string config.api-host=$API \
+      --set-string config.api-port=6443 --set-string config.nodeports=1
+  ```
+
+  The [Kubernetes guide](docs/kubernetes.md) has every option, and [gke.md](docs/gke.md) and [eks.md](docs/eks.md) the cloud steps.
 - **Debian 13:** `sudo apt install ./f-firewall_0.12.0-1_amd64.deb` from the [release](https://github.com/einheitdev/f/releases/latest), then [docs/install.md](docs/install.md).
 - **Containers:** `ghcr.io/einheitdev/f:0.12.0` and `ghcr.io/einheitdev/f-compiler:0.12.0`, for amd64 and arm64. ghcr.io/einheitdev is the canonical registry; Docker Hub's `kruskowski/f:0.12.0` and `kruskowski/f:0.12.0-compiler` mirror it. See [docs/container.md](docs/container.md).
 - **From source:** [docs/building.md](docs/building.md).

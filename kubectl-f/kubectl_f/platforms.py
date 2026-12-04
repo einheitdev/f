@@ -16,6 +16,7 @@ import ipaddress
 import re
 import urllib.parse
 
+from kubectl_f import docs
 from kubectl_f import render
 
 PLATFORMS = ("kind", "gke", "eks")
@@ -34,8 +35,8 @@ OTHER_CNIS = {
   "aws-node": "the Amazon VPC CNI runs (aws-node)",
   "anetd": "GKE Dataplane V2 (Cilium) runs: f needs a cluster created "
            "without --enable-dataplane-v2",
-  "cilium": "Cilium runs: remove it first (docs/kubernetes.md, "
-            "\"Installing f in another CNI's place\")",
+  "cilium": "Cilium runs: remove it first ("
+            + docs.url("kubernetes.md", "switching-cnis") + ")",
   "calico-node": "Calico runs: remove it first (on GKE, a cluster "
                  "created without --enable-network-policy)",
   "kube-flannel-ds": "flannel runs: remove it first",
@@ -285,14 +286,15 @@ def _gke(p, facts):
     for pool in pools:
       p.cloud.append(
         f"taint node pool {pool}'s new nodes until f runs on them "
-        f"(docs/gke.md, \"Why the taint\"): gcloud container node-pools "
+        f"({docs.url('gke.md', 'why-the-taint')}): gcloud container "
+        f"node-pools "
         f"update {pool} --cluster <cluster> --location <location> "
         f"--node-taints {TAINT}=true:NoExecute")
   p.notes.append("kube-proxy stays, as GKE manages it; f translates "
                  "Services before its rules see a packet")
   if p.settings.config.get("encryption") == "wireguard":
     p.warnings.append("encryption: wireguard has not been run on GKE yet "
-                      "(docs/gke.md)")
+                      f"({docs.url('gke.md')})")
   for n in facts.nodes:
     if not n.pod_cidrs:
       p.errors.append(f"node {n.name} has no podCIDR: f needs a "
@@ -340,14 +342,14 @@ def _eks(p, facts, pool):
       f"remove the VPC CNI: aws eks delete-addon --cluster-name {cluster} "
       f"--addon-name vpc-cni; then on every node that ran it: iptables -t "
       f"nat -F AWS-SNAT-CHAIN-0; iptables -t nat -F AWS-CONNMARK-CHAIN-0 "
-      f"(docs/eks.md, step 3)")
+      f"({docs.url('eks.md', '3-an-existing-cluster-the-vpc-cni')})")
   if "kube-proxy" in facts.daemonsets:
     p.errors.append("kube-proxy runs; with routing: tunnel it is in the "
-                    "way (docs/eks.md, \"kube-proxy\")")
+                    f"way ({docs.url('eks.md', 'kube-proxy')})")
     p.cloud.append(
       f"remove kube-proxy: aws eks delete-addon --cluster-name {cluster} "
       f"--addon-name kube-proxy, then kube-proxy --cleanup on each node "
-      f"(docs/eks.md, step 5)")
+      f"({docs.url('eks.md', '5-an-existing-cluster-kube-proxy')})")
   try:
     hits = _overlaps(cfg["pod-cidr-pool"],
                      [a for n in facts.nodes for a in n.internal_ips]
@@ -371,12 +373,13 @@ def _eks(p, facts, pool):
     # WireGuard, the NodePort reply included since 0.10.0's handoff:
     # verified on EKS with the check on (docs/eks.md, "With WireGuard").
     p.notes.append("encryption: wireguard: the nodes' source/destination "
-                   "check can stay on (docs/eks.md, \"With WireGuard\")")
+                   "check can stay on ("
+                   + docs.url("eks.md", "with-wireguard") + ")")
   else:
     p.cloud.append(
       "turn the source/destination check off on every node's instance, "
-      "and on every node the group adds later (docs/eks.md, \"Why the "
-      "source/destination check goes\"): "
+      "and on every node the group adds later ("
+      + docs.url("eks.md", "why-the-sourcedestination-check-goes") + "): "
       + (f"for i in {' '.join(ids)}; do aws ec2 modify-instance-attribute "
          f"--region {region} --no-source-dest-check --instance-id $i; done"
          if ids else "aws ec2 modify-instance-attribute "
@@ -387,7 +390,7 @@ def _eks(p, facts, pool):
       f"taint every node group's nodes until f runs on them: "
       f"`taints: [{{key: {TAINT}, value: \"true\", effect: NoExecute}}]` "
       f"and maxPodsPerNode: 110 in eksctl's managedNodeGroups "
-      f"(docs/eks.md, step 1)")
+      f"({docs.url('eks.md', '1-the-cluster')})")
 
 def plan(platform, facts, encryption=None, config=None, image="",
          compiler_image="", pod_cidr_pool=None):

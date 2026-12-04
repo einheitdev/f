@@ -42,6 +42,20 @@ _EXPECTED_TO_XDP = {
 }
 
 
+# What a test case calls each action (`expected.bpf_action`): failures
+# are said in the words the case was written in, whichever hook ran.
+_ACTION_WORDS = {
+  interpreter.XdpAction.PASS: "allow",
+  interpreter.XdpAction.DROP: "drop",
+  interpreter.XdpAction.REDIRECT: "redirect",
+}
+
+
+def _word(action) -> str:
+  """An action as a test case writes it: allow, drop or redirect."""
+  return _ACTION_WORDS.get(action, getattr(action, "value", str(action)))
+
+
 def _zone_program(program: ast.Program, ingress_zone: str | None,
                   hook: str = ast.HOOK_XDP):
   """Select the block a packet meets (v0.4 § 6, IV-A4).
@@ -807,7 +821,7 @@ def _interpreter_oracle(
   if action != expected:
     return OracleResult(
       "interpreter", "fail",
-      f"expected {expected.value}, got {action.value}",
+      f"expected {_word(expected)}, got {_word(action)}",
     )
   op_diff = _check_output_packet(
     case.expected.get("output_packet"), output_packet, "interpreter"
@@ -1082,7 +1096,7 @@ def _bpf_oracle(
   if result.action != expected:
     return OracleResult(
       "bpf", "fail",
-      f"expected {expected.value}, got {result.action.value}",
+      f"expected {_word(expected)}, got {_word(result.action)}",
     )
   if case.topology is not None:
     diff = _check_forwarding(case, result.egress, result.route_stats, "bpf")
@@ -1225,7 +1239,7 @@ def _handoff_bpf_oracle(case: pkt.PktCase, expected: interpreter.XdpAction,
     return OracleResult("bpf", "fail", diff)
   if result.action != expected:
     return OracleResult(
-      "bpf", "fail", f"expected {expected.value}, got {result.action.value}")
+      "bpf", "fail", f"expected {_word(expected)}, got {_word(result.action)}")
   want_op = case.expected.get("output_packet")
   if want_op is not None:
     got = _decode_output_packet(result.output_packet)
@@ -1400,7 +1414,9 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
   drops = interpreter.DropLimiter(interpreter.drop_events_rate(program))
   # And the flow records' sample and budget.
   flows = interpreter.flow_limiter(program)
-  for i, step in enumerate(case.sequence):
+  # Steps are numbered from 1, as a person counts them (`sequence[i]`
+  # paths stay the YAML's 0-based index).
+  for i, step in enumerate(case.sequence, 1):
     want = _EXPECTED_TO_XDP[step.expected.get("bpf_action", "allow")]
     service_lb.age_affinity(svc_state.aff, step.advance)
     service_lb.age_rev(svc_state.rev, step.advance)
@@ -1452,8 +1468,8 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
     if action != want:
       return OracleResult(
         "interpreter", "fail",
-        f"step {i} ({step.name}): expected {want.value}, "
-        f"got {action.value}",
+        f"step {i} ({step.name}): expected {_word(want)}, "
+        f"got {_word(action)}",
       )
     ct_diff = _check_conntrack(step.expected, ct.entries(), "interpreter")
     if ct_diff:
@@ -1625,13 +1641,13 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
   except subprocess.CalledProcessError as exc:
     stderr = exc.stderr.decode("utf-8", "replace")
     return OracleResult("bpf", "fail", f"clang failed:\n{stderr}")
-  for i, (step, res) in enumerate(zip(case.sequence, results)):
+  for i, (step, res) in enumerate(zip(case.sequence, results), 1):
     want = _EXPECTED_TO_XDP[step.expected.get("bpf_action", "allow")]
     if res.action != want:
       return OracleResult(
         "bpf", "fail",
-        f"step {i} ({step.name}): expected {want.value}, "
-        f"got {res.action.value}",
+        f"step {i} ({step.name}): expected {_word(want)}, "
+        f"got {_word(res.action)}",
       )
     ct_diff = _check_conntrack(step.expected, _ct_from_bytes(res.ct_maps),
                                "bpf")

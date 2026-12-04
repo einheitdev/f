@@ -7,6 +7,8 @@ from kubectl_f import kube
 
 def _kind(kind):
   kind = kind.lower()
+  if kind.endswith("ies"):
+    return kind[:-3] + "y"
   return kind[:-1] if kind.endswith("s") else kind
 
 def _matches(obj, selector):

@@ -21,9 +21,9 @@ $ kubectl -n kube-system exec f-7xk2p -c agent -- f-agent explain --from pod web
 ```
 
 - `--from`: `pod NS/NAME`, `node NAME`, or an address (a pod's or a node's address is that pod or node; any other is outside the cluster).
-- `--to`: `pod NS/NAME:PORT/PROTO`, `svc NS/NAME:PORT/PROTO` (the Service port by number or name), `node NAME:PORT/PROTO`, or `ADDRESS:PORT/PROTO` (`[ADDRESS]:PORT/PROTO` for IPv6). `tcp` or `udp`.
+- `--to`: `pod NS/NAME:PORT/PROTO`, `svc NS/NAME:PORT/PROTO` (the Service port by number or name), `node NAME:PORT/PROTO`, `ADDRESS:PORT/PROTO` (`[ADDRESS]:PORT/PROTO` for IPv6), or, *since 0.13*, `HOSTNAME:PORT/PROTO`: a DNS name that is not a node's is resolved by the resolver of the node the agent runs on, and the answer says so (`(example.org resolved to 93.184.215.14 by node kind-worker's resolver; the DNS answer a pod gets may differ)`). A name that does not resolve is refused, and so is a DNS name as `--from`. `tcp` or `udp`.
 - `-v` / `--verbose`: every hook's packet and the rule that decided there, the nodes, and what the answer rests on.
-- `--sport` (default 40000), `--family 4|6` (which of a dual-stack pod's addresses), `--no-reply`, `--json`, `--model-only` (model this node too); with `kubectl f`, `--node NAME` asks that node's agent instead.
+- `--sport` (default 40000), `--family 4|6` (which of a dual-stack pod's addresses), `--no-reply`, `--json`, `--model-only` (model this node too); with `kubectl f`, `--node NAME` asks that node's agent instead. `kubectl f explain --help` lists them all, as the cluster's agents have them.
 
 The exit code is 0 when the connection is allowed both ways, 1 when it is not (or depends on DNS, below), 2 when the question cannot be answered (a name that does not exist, a Service from a node, an agent older than the command).
 
@@ -38,21 +38,24 @@ pod demo/other (10.244.1.3) -> pod demo/web (10.244.1.1:80/tcp)
 
 forward: DROPPED at polish-cli-worker, sent by demo/other
   1. polish-cli-worker, sent by demo/other [exact]: drop
-       - the sender's egress NetworkPolicy: demo/other [258] is not isolated for egress (no NetworkPolicy selects it)
-       - the destination's ingress NetworkPolicy, checked at the sender before the flow is admitted: demo/web [259] is isolated for ingress by demo/web-from-client; no pol_in entry admits demo/other [258] on tcp/80: dropped
+       - the sender's egress NetworkPolicy: demo/other is not isolated for egress (no NetworkPolicy selects it)
+       - the destination's ingress NetworkPolicy, checked at the sender before the flow is admitted: demo/web is isolated for ingress by demo/web-from-client; no NetworkPolicy rule admits demo/other on tcp/80: dropped
 
 -v: each hook's packet and rule, and what this answer rests on
 ```
 
+Through 0.12 these lines also carried each pod's identity number (`demo/other [258]`) and the policy table's name (`no pol_in entry admits ...`); *since 0.13* those are `-v`'s.
+
 The headline is one of:
 
 - `ALLOWED both ways: <from> -> <to>, delivered to <pod>; admitted by <policy> ingress[0], ...` -- or `; no NetworkPolicy isolates either end`. `ALLOWED:` alone with `--no-reply`.
+- `ALLOWED both ways unless <source> is banned by FirewallPolicy <name> (learned state, not visible to explain): ...` (*since 0.13*) -- a FirewallPolicy that the packet meets decides with what the datapath has learned: a table its `remember` writes (a ban), or a rate limit's count (`rate-limited`). explain reads that state as empty, so the answer holds only for a source the policy has not banned or limited. Such a hook is marked `[not exact: learned state]`, never `[exact]`, and carries `learned` in `--json`. Through 0.12 the headline was a plain `ALLOWED` and only `-v`'s caveats said so. fd does not list a learned table's entries, so explain cannot say whether the source is banned now; `kubectl f flows` and the drop events show what the datapath did.
 - `DROPPED by NetworkPolicy <ns/name> (ingress of <pod>): <peer> on <proto/port> is in none of its from: rules` -- every policy that isolates the pod in that direction is named (`to:` rules for egress).
 - `DROPPED by FirewallPolicy <name>, rule <i> (line <l>: <rule>), sent by <pod> at <node>` -- the rule as written in the policy's own program.
-- `DEPENDS on DNS: <pod> may send to <address> on <proto/port> only while it holds a DNS answer giving that address for <names> (FQDNPolicy <ns/name>); with none, as here, it is dropped` -- an [FQDNPolicy](kubernetes.md#egress-to-dns-names-fqdnpolicy) allows the destination by name, and what DNS has told the pod is not something explain can see. `--json` lists those rules in `depends_on_dns`. The exit code is 1, as for a drop.
+- `DEPENDS on DNS: <pod> may send to <address> on <proto/port> only if a DNS answer it holds gives <address> for <names> (FQDNPolicy <ns/name>); explain cannot see the pod's DNS answers and reads it as dropped` -- an [FQDNPolicy](kubernetes.md#egress-to-dns-names-fqdnpolicy) allows a name on that port, and whether the pod was told this address for it is something explain cannot see. Only for an address outside the cluster: to a pod, a node or a Service an FQDNPolicy admits nothing, and the headline is the plain `DROPPED by FQDNPolicy ...`. With the destination given by name (`--to example.org:80/tcp`), only the rules allowing that name count: a name none of them allows is the plain `DROPPED`, which lists the names they do allow. `--json` lists the rules in `depends_on_dns`. The exit code is 1, as for a drop. (Through 0.12: `... only while it holds a DNS answer giving that address for <names> ...; with none, as here, it is dropped`.)
 - `DROPPED at <node>, <where>: <why>` for what decides before every rule (the source check, a Service with no backend), and `REPLY DROPPED ...` / `REPLY MISADDRESSED: ...` when the forward packet arrives and its answer does not.
 
-Then one line per hook, in the order the packet meets them: the node, where on the packet's way the hook sits -- `sent by <pod>` (the pod's veth as it sends; the hook is `tc_ingress`, named from the node's side), `delivered to <pod>` (`tc_egress`), `leaving by <node>'s uplink`, `arriving on <node>'s uplink`, `into the tunnel` / `out of the tunnel` -- whether that node was read (`exact`) or modelled, and what the hook did; under it what the hook rewrote and one line per NetworkPolicy check the packet reached. Numbers in brackets are identities: `[256]` is the identity of the pods named, `[0]` world, `[1]` this node, `[2]` another node.
+Then one line per hook, in the order the packet meets them: the node, where on the packet's way the hook sits -- `sent by <pod>` (the pod's veth as it sends; the hook is `tc_ingress`, named from the node's side), `delivered to <pod>` (`tc_egress`), `leaving by <node>'s uplink`, `arriving on <node>'s uplink`, `into the tunnel` / `out of the tunnel` -- whether that node was read (`exact`), modelled, or read but decided with learned state explain cannot see (`not exact: learned state`), and what the hook did; under it what the hook rewrote and one line per NetworkPolicy check the packet reached. With `-v`, numbers in brackets are identities: `[256]` is the identity of the pods named, `[0]` world, `[1]` this node, `[2]` another node; and a check names the policy table entry (`pol_in`, `pol_eg`) that admitted the packet or that is missing.
 
 With `-v` each hook also gives its zone and hook name, the packet as the hook met it, and the rule that decided with its line in the compiled policy (`/var/lib/f/agent/policy/<version>.fw`) and what that rule is for; then the nodes and what the answer rests on:
 
@@ -145,6 +148,7 @@ Each has planted defects that turn it red: a provenance naming the wrong rule or
 - **This node, exact.** The policy text the running bundle was compiled from, the tables as `fd` holds them (their source files, which `fd` writes before its maps) and the pods' identities as `fd` attached them, all read when you ask. A table write after that read is not in the answer.
 - **Every other node, modelled.** What this agent would write there from the same cluster snapshot: the same translation the other node's agent runs, over the same objects, but not that node's files. A node whose agent is behind, or refused a write (`f_agent_policy_stale`), can differ. With `routing: native` each node numbers identities itself, so a modelled node's numbers are the model's; with a tunnel they are cluster-wide and taken from this node's numbering. Ask from the other node's agent to have it read rather than modelled.
 - **State, not modelled.** Conntrack, the Services flow maps and NAT start empty: the packet is the first of a new flow. A live connection's later packets are admitted as established wherever its first was, which explain does not see; a ClientIP-affine client may be held to another backend than the one shown; a masquerade port shown is the one an empty table would give.
+- **Learned state, not read.** What a FirewallPolicy's rules learned on the node -- a table a `remember` writes, a rate limit's count -- is read as empty: fd does not list a learned table's entries. A hook it could change is marked `not exact: learned state`, and an `ALLOWED` headline says `unless <source> is banned` (*since 0.13*).
 - **Not modelled at all.** A node's own sockets connecting to a Service (fd's cgroup programs translate them as they connect; ask for the backend pod instead), and a NodePort whose backend is on a third node (shown as sent on, not followed).
 
 Each node's policy id (`nodes` in the output) is the first 32 bits of the SHA-256 of its policy text: the same id a drop event of that compilation carries ([observability.md § Seeing drops](observability.md#seeing-drops-why-was-this-dropped)).

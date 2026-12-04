@@ -40,6 +40,7 @@ import sys
 import threading
 import time
 
+from f_agent import docs
 from f_agent import drops as drop_events
 from f_agent import dsr
 from f_agent import flows as flow_records
@@ -66,6 +67,10 @@ from f_agent import uninstall
 from f_agent import wireguard
 
 LOG = logging.getLogger("f-agent")
+
+# The readiness probe's file (`--ready-file`), in the pod's own /tmp: it
+# exists once this container's agent has brought fd to the cluster.
+READY_FILE = "/tmp/f-agent-ready"
 
 # The pods' MTU when nothing says otherwise and the uplink is not known.
 DEFAULT_MTU = 1500
@@ -415,6 +420,8 @@ class Agent:
     # When the node's routes and WireGuard peers are synced again by a
     # pass that did not change the nodes.
     self.next_node_sync = monotonic()
+    # Whether `mark_ready` has written the readiness probe's file.
+    self._ready_written = False
     # What GET /status reports (status.py): set as each pass learns it.
     self.state = state if state is not None else node_status.NodeState(
       getattr(args, "node_name", ""),
@@ -844,6 +851,8 @@ class Agent:
     self.state.set("policy", {
       "in_force": bool(in_force),
       "network_policies": len(cluster.policies),
+      # What this pass saw of every policy: `kubectl f status --wait`.
+      "digest": node_status.cluster_digest(cluster),
       "stale_reason": None if in_force else stale.REASONS.get(
         reason, reason or "unknown"),
       "not_in_force": [] if in_force else list(affected or ())})
@@ -940,7 +949,7 @@ class Agent:
       LOG.error("ipv6: the cluster is IPv6-only, and routing: tunnel needs "
                 "each node's IPv4 address (the tunnel's underlay is IPv4): "
                 "pods reach no pod on another node. Use routing: native "
-                "(docs/kubernetes.md)")
+                "(%s)", docs.url("kubernetes.md", "routing-between-nodes"))
     elif state == "only":
       LOG.info("ipv6: IPv6-only; pods get an IPv6 address only (podCIDR "
                "%s), policed, load-balanced and masqueraded",
@@ -975,7 +984,8 @@ class Agent:
                   "be next hops. Where the network routes the pod CIDRs "
                   "to their nodes (GKE VPC-native), set routes: \"0\" in "
                   "f-cni-config; elsewhere use routing: tunnel "
-                  "(docs/kubernetes.md)", which)
+                  "(%s)", which,
+                  docs.url("kubernetes.md", "routing-between-nodes"))
 
   @property
   def _tunnel(self):
@@ -1219,6 +1229,26 @@ class Agent:
                   "net.ipv4.ip_local_port_range below %d", ports[0],
                   ports[1], node.MASQ_PORT_FIRST, node.MASQ_PORT_FIRST)
 
+  def mark_ready(self):
+    """After the first successful pass: the readiness probe's file. A
+    pod whose agent has not brought fd to the cluster is not Ready, so
+    a rolling update waits for it and `kubectl f install` waits for
+    it; once written it stays (the liveness of the loop is /status's,
+    not the probe's)."""
+    path = getattr(self.args, "ready_file", "")
+    if not path or self._ready_written:
+      return
+    if not getattr(self.rec, "ready", True):
+      # The pass ran, but fd does not run the cluster's policy yet.
+      return
+    try:
+      with open(path, "w", encoding="utf-8") as fh:
+        fh.write(f"{os.getpid()}\n")
+      self._ready_written = True
+      LOG.info("ready: the first pass brought fd to the cluster")
+    except OSError as exc:
+      LOG.warning("ready: cannot write %s: %s", path, exc)
+
   def run(self):
     """Until stopped."""
     last_sig = None
@@ -1237,6 +1267,7 @@ class Agent:
       try:
         self.step((self.store.generation, sig))
         self.stats.sync_ok()
+        self.mark_ready()
         if self.proxy_health is not None:
           self.proxy_health.ok()
         last_sig = sig
@@ -1350,6 +1381,10 @@ def build_parser():
                       "--pre-stop on uninstall)")
   p.add_argument("--run-dir", default="/run/f",
                  help="fd's run directory, shared with fd")
+  p.add_argument("--ready-file", default=READY_FILE,
+                 help="written once the first pass has brought fd to the "
+                 "cluster, removed at start: the container's readiness "
+                 "probe; \"\" for none")
   p.add_argument("--daemonset", default=env("F_DAEMONSET", "f"),
                  help="the DaemonSet this agent runs in")
   p.add_argument("--namespace", default=env("POD_NAMESPACE", ""),
@@ -1536,6 +1571,63 @@ def api_addresses(args, environ=None):
     return [svc] + ([given] if given else [])
   return [given or svc]
 
+def _why(exc):
+  """An exception in a few words: `timed out`, `[Errno 111] Connection
+  refused`."""
+  text = str(exc).strip()
+  return text or type(exc).__name__
+
+def clear_ready(path):
+  """Remove the readiness probe's file a previous run of this container
+  left: a restarted agent is not Ready until its own first pass."""
+  if not path:
+    return
+  try:
+    os.unlink(path)
+  except FileNotFoundError:
+    pass
+  except OSError as exc:
+    LOG.warning("ready: cannot remove %s: %s", path, exc)
+
+def api_problem(addrs, errors, environ=None, api_host=""):
+  """What stops the first list, in a person's words; None when nothing
+  says the API cannot be reached.
+
+  `addrs` are `api_addresses`', `errors` the informers' `last_error`s.
+  The case this is for: a cluster without kube-proxy whose f-cni-config
+  names no `api-host`, where the agent asks the `kubernetes` Service's
+  ClusterIP and nothing translates it until f runs on the node.
+  """
+  errors = [e for e in errors if e is not None]
+  if not errors:
+    return None
+  environ = os.environ if environ is None else environ
+  link = docs.url("kubernetes.md", "without-kube-proxy")
+  denied = next((e for e in errors if isinstance(e, kube.ApiError)
+                 and e.status in (401, 403)), None)
+  if denied is not None:
+    return (f"the API server refused the agent ({denied.status}): its "
+            "ServiceAccount token or its RBAC (the ClusterRole f-agent) "
+            "is not what the manifest of this release gives it")
+  unreachable = next((e for e in errors if isinstance(e, OSError)), None)
+  if unreachable is None:
+    return None
+  where = " nor at ".join(f"{h}:{p}" for h, p in addrs if h)
+  svc_host = environ.get("KUBERNETES_SERVICE_HOST", "")
+  via_service = [h for h, _p in addrs if h and h == svc_host]
+  why = _why(unreachable)
+  if via_service and not api_host:
+    return (f"cannot reach the API server at {where} (the `kubernetes` "
+            f"Service): {why}. With no kube-proxy, nothing translates "
+            "that Service before f runs on the node: set api-host and "
+            "api-port in f-cni-config to the API server's own address "
+            "and port (kubectl f install --platform kind does; with "
+            "Helm, --set-string config.api-host=ADDRESS --set-string "
+            f"config.api-port=PORT): {link}")
+  return (f"cannot reach the API server at {where} (api-host and api-port "
+          f"in f-cni-config): {why}. They must be the API server's own "
+          f"address and port, reachable from the node: {link}")
+
 def resolve_api_host(host, port, getaddrinfo=socket.getaddrinfo):
   """`host` as an address: itself when it is one, else the first
   address the node's resolver gives a name (a managed cluster's API
@@ -1717,6 +1809,8 @@ def main(argv=None):
   if not args.node_name:
     LOG.error("--node-name (or NODE_NAME) is required")
     return 2
+  if not (args.pre_stop or args.bootstrap or args.prepare_wireguard):
+    clear_ready(args.ready_file)
   config = translate.Config(
     node_name=args.node_name, table_dir=args.table_dir, zone=args.zone,
     deliver=args.deliver, nodeports=args.nodeports,
@@ -1898,11 +1992,27 @@ def main(argv=None):
   # Not for the identity numbering: until its watch lists it (a Role
   # without list and watch on it, say), it is read on a timer.
   cluster_informers = [i for i in informers if i.kind != IDENTITIES]
+  said = None
   while not kube.wait_synced(cluster_informers, 30):
     if agent.stop.is_set():
       return 0
-    LOG.info("waiting for the first list of %s", ", ".join(
-      i.kind for i in cluster_informers if not i.synced.is_set()))
+    waiting = [i for i in cluster_informers if not i.synced.is_set()]
+    problem = api_problem(addrs, [i.last_error for i in waiting],
+                          api_host=args.api_host)
+    agent.state.set("api", {"reachable": problem is None,
+                            "problem": problem})
+    if problem is not None:
+      # ERROR once per distinct problem; the informers' own WARNINGs
+      # repeat it at every retry, in fewer words.
+      if problem != said:
+        LOG.error("api: %s", problem)
+      said = problem
+    else:
+      LOG.info("waiting for the first list of %s",
+               ", ".join(i.kind for i in waiting))
+  if said is not None:
+    LOG.info("api: reached; listed every collection")
+  agent.state.set("api", {"reachable": True, "problem": None})
   if not _wait_for_fd(fd, args, agent.stop):
     return 0
   rec.adopt()

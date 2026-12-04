@@ -125,3 +125,40 @@ def test_an_agent_without_flows_and_no_version_is_said():
   assert cli.main(["flows"], out=io.StringIO(), err=err, kube=k) == 1
   assert "node a: this agent has no `f-agent flows` (f older than 0.12.0)" \
     in err.getvalue()
+
+def off_on(pods):
+  """f pods whose agents say flow records are off, the rest answering."""
+  def on_exec(ns, pod, argv, container):
+    if pod in pods:
+      return kube.Result(1, "", "f-agent flows: flow records are off on "
+                         "this node; set flow-records: \"on\"\n")
+    return kube.Result(0, json.dumps(flow(1, 1.0, "fe", "pg")) + "\n", "")
+  return on_exec
+
+def test_flow_records_off_everywhere_is_an_error_that_says_how():
+  k = FakeKube([node("a"), node("b"), f_pod("a"), f_pod("b")],
+               on_exec=off_on({"f-a", "f-b"}))
+  out, err = io.StringIO(), io.StringIO()
+  assert cli.main(["flows"], out=out, err=err, kube=k) == 1
+  text = err.getvalue()
+  assert "flow records are off on every node" in text
+  assert "--set flow-records=on" in text
+  assert "--set-string config.flow-records=on" in text
+  assert ("https://github.com/einheitdev/f/blob/" in text
+          and "observability.md#seeing-flows" in text)
+  assert out.getvalue() == ""
+
+def test_flow_records_off_on_one_node_still_shows_the_rest_and_fails():
+  k = FakeKube([node("a"), node("b"), f_pod("a"), f_pod("b")],
+               on_exec=off_on({"f-b"}))
+  out, err = io.StringIO(), io.StringIO()
+  assert cli.main(["flows"], out=out, err=err, kube=k) == 1
+  assert "node b, so its flows are missing" in err.getvalue()
+  assert "web/fe -> db/pg" in out.getvalue()
+
+def test_an_fqdnpolicy_is_named_with_its_names():
+  f = flow(1, 1.0, "fe", "pg", node="a", policies={"egress": [
+    {"kind": "FQDNPolicy", "policy": "demo/out", "rule": 0,
+     "names": ["example.com"]}]})
+  assert ("allowed: egress FQDNPolicy demo/out[0] (example.com)"
+          in flows.format_flow(f))

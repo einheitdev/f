@@ -215,3 +215,41 @@ def test_a_helm_install_is_left_to_helm():
                              no_wait=True), io.StringIO(),
                      gather=facts) == 0
   assert k.applied
+
+def test_a_dry_run_on_a_helm_install_still_prints_the_helm_command():
+  k = FakeKube()
+  out = io.StringIO()
+  facts = kind_facts(f_installed=True, helm_release="cni",
+                     helm_namespace="kube-system")
+  rc = install.run(k, args(dry_run=True, set=["flow-records=on"]), out,
+                   gather=facts)
+  text = out.getvalue()
+  assert rc == 1 and k.applied == []
+  assert ("# helm upgrade --install cni oci://ghcr.io/einheitdev/charts/f "
+          "--namespace kube-system --version 0.12.0") in text
+  assert "config.flow-records=on" in text
+  assert "would stop at the errors above" in text
+
+def test_applying_says_what_it_applies():
+  out = io.StringIO()
+  install.run(FakeKube(), args(no_wait=True), out, gather=kind_facts())
+  assert ("Applying f 0.12.0 with these settings: the DaemonSet f in "
+          "kube-system, its RBAC, the FQDNPolicy and FirewallPolicy CRDs, "
+          "and f-cni-config") in out.getvalue()
+  assert "deploy/k8s" not in out.getvalue()
+
+def test_the_development_build_hint_is_a_url(monkeypatch):
+  monkeypatch.setattr(install, "VERSION", "0.13.0-dev")
+  out = io.StringIO()
+  install.run(FakeKube(), args(), out, gather=kind_facts())
+  assert ("https://github.com/einheitdev/f/blob/master/docs/"
+          "quickstart-kind.md#2-install-f") in out.getvalue()
+
+def test_the_image_options_are_described_in_users_terms():
+  from kubectl_f import cli
+  sub = next(a for a in cli.build_parser()._actions
+             if a.dest == "command").choices["install"]
+  helps = {a.dest: a.help for a in sub._actions}
+  assert helps["image"].startswith("the image of f's datapath")
+  assert helps["compiler_image"].startswith(
+    "the image of f's node agent and policy compiler")

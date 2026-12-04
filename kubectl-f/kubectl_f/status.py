@@ -16,8 +16,11 @@ has, 2 when f is not installed at all.
 """
 
 import concurrent.futures
+import hashlib
 import json
+import time
 
+from kubectl_f import kube as kube_mod
 from kubectl_f import render
 from kubectl_f import versions
 
@@ -231,9 +234,90 @@ def verdict(report):
     return 1
   return 0
 
+def policies_digest(network, fqdn, firewall):
+  """One short hash of the policies: each kind's {key: spec}. The
+  agent's /status says the same hash of what its last pass put in force
+  (agent/f_agent/status.py, `policies_digest`): the two must hash
+  alike."""
+  doc = {"networkpolicies": network, "fqdnpolicies": fqdn,
+         "firewallpolicies": firewall}
+  text = json.dumps(doc, sort_keys=True, separators=(",", ":"),
+                    default=str)
+  return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+def _specs(kube, kind, namespaced=True):
+  try:
+    items = kube.items(kind, "*" if namespaced else None)
+  except kube_mod.KubectlError:
+    # A CRD that is not installed: none of them.
+    return {}
+  out = {}
+  for o in items:
+    md = o.get("metadata") or {}
+    key = (f"{md.get('namespace', 'default')}/{md.get('name', '')}"
+           if namespaced else md.get("name", ""))
+    spec = o.get("spec")
+    out[key] = spec if isinstance(spec, dict) else {}
+  return out
+
+def api_digest(kube):
+  """`policies_digest` of the policies the API holds now."""
+  return policies_digest(_specs(kube, "networkpolicies"),
+                         _specs(kube, "fqdnpolicies"),
+                         _specs(kube, "firewallpolicies", namespaced=False))
+
+def behind(report, digest):
+  """The nodes whose agent has not yet put `digest`'s policies in force;
+  None when an agent does not say (older than the digest)."""
+  out = []
+  for r in report["nodes"]:
+    doc = r["agent"]
+    if doc is None:
+      out.append(r["node"])
+      continue
+    have = (doc.get("policy") or {}).get("digest")
+    if have is None:
+      return None
+    if have != digest:
+      out.append(r["node"])
+  return out
+
+def wait(kube, namespace, timeout, clock=time.monotonic, sleep=time.sleep,
+         every=1.0):
+  """Poll until every node's agent has put the API's policies in
+  force (with agents older than 0.13, which do not say, until every node
+  is healthy), or `timeout`: (report, the nodes still behind, seconds
+  waited)."""
+  start = clock()
+  while True:
+    digest = api_digest(kube)
+    report = collect(kube, namespace)
+    if not report["installed"]:
+      return report, [], clock() - start
+    late = behind(report, digest)
+    if late is None:
+      # Agents older than the digest: wait for health alone.
+      if not verdict(report):
+        return report, [], clock() - start
+      late = [r["node"] for r in report["nodes"] if r["problems"]]
+    elif not late:
+      # Every agent holds the API's policies; what else is wrong (a
+      # FirewallPolicy refused) is the report's to say, not a wait's.
+      return report, [], clock() - start
+    if clock() - start >= timeout:
+      return report, late, clock() - start
+    sleep(every)
+
 def run(kube, args, out):
   """`kubectl f status`; an exit code."""
-  report = collect(kube, args.namespace)
+  if getattr(args, "wait", False):
+    report, late, took = wait(kube, args.namespace, args.timeout)
+    if late:
+      report["problems"].append(
+        "not yet in force on " + ", ".join(late) + f" after {took:.0f} s: "
+        "the latest NetworkPolicy, FQDNPolicy or FirewallPolicy change")
+  else:
+    report = collect(kube, args.namespace)
   if args.json:
     print(json.dumps(report, indent=2, sort_keys=True), file=out)
   else:

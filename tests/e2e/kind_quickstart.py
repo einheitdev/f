@@ -33,6 +33,11 @@ says it leaves them out, as may `kubectl f install`'s `waiting:`
 progress lines, whose steps depend on timing. A block without expected
 output must exit 0. The first block that fails stops the run.
 
+`--page FILE` reads the page from FILE instead: on master, whose
+kubectl-f is a -dev build, `--ref vX.Y.Z --page docs/quickstart-kind.md`
+runs this tree's page against the release it pins (its `pipx install`
+line), which is what a reader of master's page runs.
+
 `--list` only parses the page and prints each block, how it would run
 and what it must print. The transcript is <work>/transcript.md.
 """
@@ -176,6 +181,10 @@ def compare(expected, actual, name="kind"):
     return False, f"printed more than the page shows: {rest[0]!r}"
   return True, ""
 
+def page_text(src, page=""):
+  """The page: `page` (a path) when given, else the source tree's."""
+  return pathlib.Path(page).read_text() if page else (src / PAGE).read_text()
+
 def version_at(src):
   """kubectl-f's version in a source tree."""
   return (src / "kubectl-f" / "kubectl_f" / "VERSION").read_text().strip()
@@ -297,6 +306,9 @@ def main():
                   help="a local build to stand in for the release's "
                   "runtime image")
   ap.add_argument("--compiler-image", default="")
+  ap.add_argument("--page", default="",
+                  help="read the page from this file (with --ref: this "
+                  "tree's page against the release it pins)")
   ap.add_argument("--timeout", type=int, default=900,
                   help="seconds one block may take")
   ap.add_argument("--list", action="store_true",
@@ -308,7 +320,7 @@ def main():
   work = pathlib.Path(args.work)
   work.mkdir(parents=True, exist_ok=True)
   src = source(args.ref, work)
-  page = (src / PAGE).read_text()
+  page = page_text(src, args.page)
   if args.list:
     list_blocks(page, args.name)
     return 0

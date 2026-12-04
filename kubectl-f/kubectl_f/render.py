@@ -159,10 +159,10 @@ def helm_set_args(settings):
   return args
 
 def helm_command(settings, chart="oci://ghcr.io/einheitdev/charts/f",
-                 version=None):
+                 version=None, release="f"):
   """The `helm install` command line that installs what `render`
-  renders."""
-  argv = ["helm", "upgrade", "--install", "f", chart,
+  renders, as Helm release `release`."""
+  argv = ["helm", "upgrade", "--install", release, chart,
           "--namespace", NAMESPACE]
   if version:
     argv += ["--version", version]

@@ -204,6 +204,9 @@ class Informer(threading.Thread):
     self.resource_version = None
     self.lists = 0
     self.synced = threading.Event()
+    # Why the last list or watch failed, until one succeeds: what the
+    # agent says when the first list does not come (`api_problem`).
+    self.last_error = None
 
   def _params(self, **extra):
     p = dict(extra)
@@ -235,6 +238,7 @@ class Informer(threading.Thread):
           self.sink(("sync", self.kind, items))
           self.resource_version = rv
           self.missing = False
+          self.last_error = None
           self.synced.set()
           LOG.info("%s: listed %d, resourceVersion %s", self.kind,
                    len(items), rv)
@@ -252,6 +256,7 @@ class Informer(threading.Thread):
           if self.stop_event.wait(self.backoff[1]):
             return
           continue
+        self.last_error = exc
         LOG.warning("%s: %s; retrying in %.1fs", self.kind, exc, delay)
         if self.stop_event.wait(delay):
           return
