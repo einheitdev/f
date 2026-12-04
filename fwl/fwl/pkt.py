@@ -2387,15 +2387,27 @@ def _parse_endpoints(doc: dict) -> tuple:
   return ep_addrs.parse(doc["endpoints"])
 
 
-def load(path: Path) -> PktCase:
+def load(path: Path, source_fw: str | None = None) -> PktCase:
   """Load a `.pkt` YAML file from disk.
 
   Two shapes: a single `test_packet`/`expected` pair (v0.1+), or a
   v0.4 `sequence:` of ordered packets sharing one conntrack table.
   Both may carry a `state.conntrack` pre-seed block.
+
+  `source_fw` is the policy for a case that embeds none: how a user's
+  own tests run against their `rules.fw` (`fwl test --source`). A case
+  that embeds its own `source_fw:` keeps it.
   """
   text = path.read_text(encoding="utf-8")
   doc = yaml.safe_load(text)
+  if not isinstance(doc, dict):
+    raise ValueError("not a test case: a .pkt file is a YAML mapping")
+  if doc.get("source_fw") is None:
+    if source_fw is None:
+      raise ValueError(
+        "this case names no policy: embed it as `source_fw: |`, or "
+        "name the policy file (`fwl test --source rules.fw DIR`)")
+    doc["source_fw"] = source_fw
   _reject_unknown_keys(doc, _TOP_LEVEL_KEYS, "top level")
   if doc.get("state") is not None:
     _reject_unknown_keys(doc["state"], _STATE_KEYS, "state")

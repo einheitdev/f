@@ -5,11 +5,12 @@ Subcommands:
   check <file>             Parse + semantic check.
   compile <file>           Full compile to .bpf.c (and .bpf.o via clang).
   interpret <file> <pkt>   AST interpreter against a test packet.
-  test <dir>               Run a corpus directory through the
-                           verification loop.
+  test [--source F] <dir>  Run .pkt cases through the verification
+                           loop, against F where a case embeds none.
   version                  Print version.
 """
 from __future__ import annotations
+import dataclasses
 import subprocess
 import sys
 from pathlib import Path
@@ -17,13 +18,15 @@ from pathlib import Path
 import click
 
 from . import (
-  __version__, analyzer, ast, emitter, interpreter, log_abi, parser,
+  __version__, analyzer, ast, emitter, log_abi, parser,
   pkt, rulemeta, runner, splitter
 )
 from .errors import FwlException
 
 
 @click.group()
+@click.version_option(__version__, "--version", "-V",
+                      message="%(version)s")
 def main() -> None:
   """FWL — Firewall Language compiler for eBPF/XDP."""
 
@@ -870,54 +873,84 @@ def _emit_bundle_dir(program: ast.Program, bundle_dir: Path,
 @click.argument("source", type=click.Path(exists=True, path_type=Path))
 @click.argument("pkt_file", type=click.Path(exists=True, path_type=Path))
 def interpret(source: Path, pkt_file: Path) -> None:
-  """Run SOURCE against the packet in PKT_FILE via the AST interpreter."""
+  """Run SOURCE against the packet in PKT_FILE via the AST interpreter.
+
+  Prints the verdict and what decided it. The case's own `source_fw:`,
+  if it has one, is ignored: SOURCE is the policy.
+  """
   text = source.read_text(encoding="utf-8")
   try:
-    program = analyzer.analyze(parser.parse(text))
+    analyzer.analyze(parser.parse(text))
   except FwlException as exc:
     click.echo(exc.error.format(), err=True)
     sys.exit(1)
-  case = pkt.load(pkt_file)
-  action = interpreter.evaluate(
-    program, case.packet.fields, case.state
-  )
-  fired = _which_rule_fired(program, case.packet.fields, case.state)
-  click.echo(f"{action.value} ({fired})")
+  try:
+    case = pkt.load(pkt_file, source_fw=text)
+  except (ValueError, KeyError) as exc:
+    click.echo(f"error: {pkt_file}: {exc}", err=True)
+    sys.exit(1)
+  case = dataclasses.replace(case, source_fw=text)
+  if case.sequence:
+    click.echo(
+      f"error: {pkt_file} is a sequence; `fwl interpret` runs one "
+      f"packet. Run it with `fwl test --source {source} {pkt_file}`.",
+      err=True)
+    sys.exit(1)
+  try:
+    block, result = runner.interpret_case(case)
+  except ValueError as exc:
+    click.echo(f"error: {pkt_file}: {exc}", err=True)
+    sys.exit(1)
+  click.echo(f"{result.action.value} ({decided_label(block, result)})")
 
 
-def _which_rule_fired(
-  program, packet, state
-) -> str:
-  """Return a human-readable label for which rule produced the action.
-
-  Mirrors the interpreter's match logic — kept separate so the
-  interpreter doesn't carry diagnostic responsibilities into its
-  oracle role.
-  """
-  state = interpreter.resolve_bucket_state(program, state)
-  for idx, rule in enumerate(program.rules):
-    if (rule.condition is not None
-        and not interpreter._eval(rule.condition, packet)):
-      continue
-    if rule.modifier is not None:
-      if not interpreter._rate_limit_allows(
-        rule.modifier, idx, packet, state
-      ):
-        continue
-    if rule.action in interpreter._TERMINAL_ACTION_TO_XDP:
-      return f"rule {idx}: {rule.action.value}"
-  if program.default is not None:
-    return f"default: {program.default.action.value}"
-  return "no rule matched (implicit allow)"
+def decided_label(program: ast.Program, result) -> str:
+  """What decided an interpreter verdict, in the words of the source:
+  the rule (its index in its block and its line) or the default."""
+  zp = program.programs[0] if program.programs else None
+  where = f"zone {zp.zone_name}, " if zp and zp.zone_name else ""
+  if result.decided_by == "rule" and result.rule is not None:
+    rules = zp.rules if zp else program.rules
+    rule = rules[result.rule]
+    return (f"{where}rule {result.rule} at line {rule.span.line}: "
+            f"{rule.action.value}")
+  if result.decided_by == "default":
+    default = zp.default if zp else program.default
+    return (f"{where}default {default.action.value} at line "
+            f"{default.span.line}")
+  if result.decided_by == "fallthrough":
+    return f"{where}no rule matched and there is no default"
+  if result.decided_by == "prelude":
+    return f"{where}not IP: passed before the rules"
+  return f"{where}decided by {result.decided_by or 'the program'}"
 
 
 @main.command()
 @click.argument(
-  "directory", type=click.Path(exists=True, file_okay=False, path_type=Path)
+  "directory", type=click.Path(exists=True, path_type=Path)
 )
-def test(directory: Path) -> None:
-  """Run all .pkt cases under DIRECTORY through all three oracles."""
-  results = runner.run_directory(directory)
+@click.option(
+  "--source", "source", type=click.Path(exists=True, dir_okay=False,
+                                        path_type=Path),
+  default=None,
+  help="The policy every case without its own `source_fw:` runs "
+       "against, e.g. /etc/f/rules.fw.",
+)
+def test(directory: Path, source: Path | None) -> None:
+  """Run the .pkt cases under DIRECTORY (or one .pkt file) through all
+  three oracles."""
+  source_fw = None
+  if source is not None:
+    source_fw = source.read_text(encoding="utf-8")
+    try:
+      analyzer.analyze(parser.parse(source_fw))
+    except FwlException as exc:
+      click.echo(f"{source}: {exc.error.format()}", err=True)
+      sys.exit(1)
+  results = runner.run_directory(directory, source_fw=source_fw)
+  if not results:
+    click.echo(f"error: no .pkt cases under {directory}", err=True)
+    sys.exit(1)
   click.echo(runner.format_results(results))
   if not all(r.passed for r in results):
     sys.exit(1)
