@@ -72,7 +72,7 @@ $ kubectl f connectivity test
 | `--dry-run` | print the objects, the cloud's steps and the equivalent `helm` command; change nothing |
 | `--no-wait`, `--timeout` | do not wait; or wait longer than 600 s |
 
-`kubectl f status` shows, node by node, whether the node is Ready, its f pod, the agent's version, whether the NetworkPolicies are in force, Services the tables could not hold, and WireGuard peers. It exits non-zero when anything is wrong.
+`kubectl f status` shows, node by node, whether the node is Ready, its f pod, the agent's version, whether the NetworkPolicies are in force, Services the tables could not hold, and WireGuard peers. It exits non-zero when anything is wrong. `kubectl f status --wait` (*since 0.13*) first waits until every node has put in force every NetworkPolicy, FQDNPolicy and FirewallPolicy the API holds now: what a script runs between `kubectl apply` of a policy and a test of it.
 
 `kubectl f connectivity test` deploys a test set into a namespace of its own and removes it afterwards: pod to pod on one node and across, a ClusterIP, the Service's DNS name, a NodePort, a NetworkPolicy that denies one client and admits another, IPv6 on a dual-stack cluster, and with WireGuard the bytes counted on the peer. One PASS, FAIL or SKIP line each; the [quickstart](quickstart-kind.md#3-check-it) shows a full run. `--conformance` then runs the upstream NetworkPolicy and Services suites against your cluster, as [conformance.md](conformance.md) publishes them (an hour or more).
 
@@ -85,7 +85,20 @@ $ helm install f oci://ghcr.io/einheitdev/charts/f --version 0.12.0 \
     --namespace kube-system --set-string config.routing=tunnel
 ```
 
-The chart installs into `kube-system` only. `kubectl f install --platform gke --dry-run` prints the `helm` command for a platform. On a cluster without kube-proxy, set `config.api-host` and `config.api-port` to the API server's address ([Without kube-proxy](#without-kube-proxy)); `kubectl f install` does that for you on kind.
+The chart installs into `kube-system` only. `kubectl f install --platform gke --dry-run` prints the `helm` command for a platform, also on a cluster Helm already installed f on.
+
+**Without kube-proxy**, as on the [quickstart's kind cluster](quickstart-kind.md#1-make-the-cluster), set `config.api-host` and `config.api-port` to the API server's own address ([Without kube-proxy](#without-kube-proxy)). Without them f never comes up: each node's agent asks the `kubernetes` Service, which nothing translates before f runs, and its pod stays not Ready. `kubectl f install` sets them for you; with Helm, read the address from the `kubernetes` EndpointSlice:
+
+```
+$ API=$(kubectl get endpointslices -n default \
+    -l kubernetes.io/service-name=kubernetes \
+    -o jsonpath='{.items[0].endpoints[0].addresses[0]}')
+$ helm install f oci://ghcr.io/einheitdev/charts/f --version 0.12.0 \
+    --namespace kube-system --set-string config.api-host=$API \
+    --set-string config.api-port=6443 --set-string config.nodeports=1
+```
+
+`6443` is the API server's port on kind and kubeadm; `nodeports=1` is what `kubectl f install --platform kind` sets too.
 
 ### From the manifest
 
@@ -206,7 +219,7 @@ LoadBalancers need something to give out their addresses (a cloud controller, Me
 
 f needs no kube-proxy. Where kube-proxy still runs, it sees no Service traffic: f has translated it first. To run without it, create the cluster without it (kind: `kubeProxyMode: "none"`; kubeadm: `--skip-phases=addon/kube-proxy`) and tell f how a new node first reaches the API server:
 
-- `api-host` and `api-port` in `f-cni-config`: the API server's address (or a name the node's own resolver knows) and port. `kubectl f install --platform kind` sets them for you. After a node's first start it no longer needs them.
+- `api-host` and `api-port` in `f-cni-config`: the API server's address (or a name the node's own resolver knows) and port. `kubectl f install --platform kind` sets them for you; with Helm, see [With Helm](#with-helm). After a node's first start it no longer needs them. Without them, the agent says in its log and in `kubectl f status` that it cannot reach the API server at the `kubernetes` Service's address, and its pod is not Ready (*since 0.13*; 0.12 logged only `nodes: timed out` and reported the pod Ready).
 - `nodeports: "1"` for NodePorts and LoadBalancer addresses.
 - `proxy-healthz: "10256"` where a cloud load balancer asks kube-proxy's health port.
 
@@ -565,7 +578,14 @@ The DaemonSet rolls one node at a time, and pods keep their network through it (
 
 ## Switching CNIs
 
-**Removing f.** `kubectl delete -f deploy/k8s/f-cni.yaml` (the file of the release you installed), or `helm uninstall f -n kube-system`. As each node's f pod stops, it checks that the DaemonSet is really being deleted, and only then removes `/etc/cni/net.d/05-f.conflist`, `/opt/cni/bin/f-cni` and its routes, and detaches everything. An update is not a deletion, so it keeps them. If the pod cannot ask the API, it keeps everything and says so in its log; remove the two files by hand.
+**Removing f.** `kubectl f uninstall` (*since 0.13*) removes what `kubectl f install` applied: the DaemonSet first, waiting until every node's f pod has cleaned up, then the settings, the RBAC and the CRDs (`--keep-crds` keeps the CRDs, and with them your FQDNPolicies and FirewallPolicies; `--dry-run` lists what it would delete). With Helm, `helm uninstall f -n kube-system`; `kubectl f uninstall` refuses a Helm install and says so. With the manifest of the release you installed:
+
+```
+$ kubectl delete -f \
+    https://raw.githubusercontent.com/einheitdev/f/v0.12.0/deploy/k8s/f-cni.yaml
+```
+
+Deleting the CRDs, which every one of these does but `--keep-crds`, deletes every FQDNPolicy and FirewallPolicy with them. As each node's f pod stops, it checks that the DaemonSet is really being deleted, and only then removes `/etc/cni/net.d/05-f.conflist`, `/opt/cni/bin/f-cni` and its routes, and detaches everything. An update is not a deletion, so it keeps them. If the pod cannot ask the API, it keeps everything and says so in its log; remove the two files by hand.
 
 After the removal:
 
@@ -596,8 +616,9 @@ The main gaps, against "replace Cilium in a basic cluster". The full list, with 
 - **Services:** ICMPv6 errors about an IPv6 Service flow are not translated; ClientIP affinity is per frontend, not per Service port.
 - **Tunnel:** no IPv6 underlay (so no tunnel on an IPv6-only cluster) and no GENEVE.
 - **NodePorts:** no XDP acceleration; every NodePort packet is translated at the uplink's tc hooks. Direct server return (*since 0.12*) is IPv4, native routing, without encryption.
-- **Encryption:** node-to-node traffic is not encrypted; nodes must reach each other's addresses directly.
+- **Encryption:** with `encryption: wireguard`, pods' traffic between nodes is encrypted, but traffic between the nodes' own addresses is not (the kubelet to the API server, a host-network pod to another node), as with Cilium's default. The nodes must reach each other's addresses directly, on UDP 51871: there is no relay for nodes behind NAT ([Encryption between nodes](#encryption-between-nodes)).
 - **FirewallPolicy:** no GeoIP, no admission webhook (run `kubectl f policy test` in CI), no `status` on the object, Tier 1 only.
 - **Observability:** flow records are *since 0.12*; no Hubble-grade export yet; no exact per-namespace drop counts past the drop-event rate.
 - **SCTP** is neither translated nor matched.
+- **Beyond a CNI:** no L7 (HTTP-aware) policy, no Gateway API or Ingress, no BGP (LoadBalancer addresses come from a cloud's controller or [MetalLB](loadbalancer.md)), no cluster mesh, and no flow UI like Hubble's. Cilium has these.
 - **Scale:** NetworkPolicy is two table lookups per new flow however many policies there are, but a policy over many label sets is many table entries (a table holds 1,048,576). One agent has been measured against 8,000 simulated nodes ([performance.md](performance.md#cluster-size-one-agent-against-8000-nodes-kwok)).

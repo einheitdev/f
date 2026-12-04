@@ -64,6 +64,8 @@ kind create cluster --config kind.yaml
 
 The nodes stay `NotReady` until there is a CNI. That is expected.
 
+kind also makes the new cluster your current kubectl context (`kind-kind`), so every `kubectl` below talks to it. `kubectl config get-contexts` lists your contexts, and `kubectl config use-context <name>` goes back to the one you had; `kind delete cluster` at the end removes the context too.
+
 **Why no kube-proxy.** f translates every Service itself, at each pod's veth and for the node's own processes, so kube-proxy has nothing left to do. This is also how f's conformance runs on kind. To keep kube-proxy anyway, delete the `kubeProxyMode` line: `kubectl f install` works either way, and f still translates every Service before kube-proxy sees it.
 
 ## 2. Install f
@@ -110,6 +112,17 @@ f is the cluster's network. Next: kubectl f status, then kubectl f ...
 ```
 
 It says why it chose each setting: `api-host` and `api-port` tell a new node's agent where the API server is, which it needs because there is no kube-proxy to find it through. `nodeports=1` turns on NodePorts. Every setting is in [kubernetes.md § Settings](kubernetes.md#settings-f-cni-config).
+
+To install with Helm instead, give the chart the same settings: on this cluster it does not find the API server by itself ([kubernetes.md § With Helm](kubernetes.md#with-helm)).
+
+```
+API=$(kubectl get endpointslices -n default \
+  -l kubernetes.io/service-name=kubernetes \
+  -o jsonpath='{.items[0].endpoints[0].addresses[0]}')
+helm install f oci://ghcr.io/einheitdev/charts/f --version 0.12.0 \
+  --namespace kube-system --set-string config.api-host=$API \
+  --set-string config.api-port=6443 --set-string config.nodeports=1
+```
 
 ## 3. Check it
 
@@ -188,6 +201,7 @@ spec:
       ports:
         - {protocol: TCP, port: 80}
 EOF
+sleep 2
 kubectl -n demo exec client -- wget -qO- -T 3 http://web
 ```
 
@@ -196,7 +210,7 @@ wget: download timed out
 command terminated with exit code 1
 ```
 
-The client has no `role=frontend` label, so it is refused. Ask f why, without sending a packet:
+The `sleep` gives each node's agent a moment to put the policy in force: without it, a request sent in the same second can still get through. (From 0.13, `kubectl f status --wait` waits exactly until every node has it.) The client has no `role=frontend` label, so it is refused. Ask f why, without sending a packet:
 
 ```sh
 kubectl f explain --from pod demo/client --to svc demo/web:80/tcp
@@ -357,7 +371,7 @@ spec:
 EOF
 ```
 
-`remember ... limited by rate_limit(3, per=src_ip)` writes the source into the table `banned` once it has opened three connections in the current second; `drop if pkt.src_ip in banned` then refuses everything from it until the entry expires. Run the policy's tests before you apply it, as CI would:
+`limited by rate_limit(3, per=src_ip)` lets the `remember` act only once the source has already opened three connections in the current second: its first three new connections pass and are not remembered, and its fourth puts it in the table `banned`. That fourth SYN itself still reaches the web server, since `drop if pkt.src_ip in banned` was checked before it was remembered; from its next packet on, the rest of that handshake included, everything from the source is dropped until the entry expires a minute later. The tests below say exactly that: connections one to four are allowed, the fifth is dropped. Run them before you apply the policy, as CI would:
 
 ```sh
 kubectl f policy test web-guard.yaml
@@ -405,7 +419,7 @@ wget: download timed out
 6 refused
 ```
 
-The fourth connection got the client banned; its handshake did not complete, and everything after it is refused. In a minute the ban expires. The exact count can vary by one with timing. Run the loop again after a minute to see it reset.
+The fourth connection's SYN got the client banned. The SYN itself passed, but the rest of its handshake did not, so that connection times out, and everything after it is refused: the same as the tests' fifth step, seen from the client. In a minute the ban expires. The exact count can vary by one with timing (a second boundary can fall inside the loop). Run the loop again after a minute to see it reset.
 
 `ssh-guard` in [kubernetes.md](kubernetes.md#firewallpolicy-policy-written-in-fwl) is a fuller example, with a blocklist kept as data.
 
@@ -417,7 +431,7 @@ kubectl delete namespace demo
 kind delete cluster
 ```
 
-FirewallPolicies are cluster-scoped, so deleting the namespace does not remove one. If you raised the inotify limit only for this, `sudo sysctl fs.inotify.max_user_instances=128` puts it back.
+FirewallPolicies are cluster-scoped, so deleting the namespace does not remove one. Deleting the cluster removes f with it. To remove f from a cluster you keep, see [kubernetes.md § Switching CNIs](kubernetes.md#switching-cnis): `kubectl delete -f` of the release's manifest, or, from 0.13, `kubectl f uninstall`. If you raised the inotify limit only for this, `sudo sysctl fs.inotify.max_user_instances=128` puts it back.
 
 ## Next
 
