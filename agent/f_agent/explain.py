@@ -1182,13 +1182,22 @@ class Explainer:
     proto = {6: "tcp", 17: "udp"}.get(missing.get("proto"), rep.proto)
     port = missing.get("port", packet.get("dst_port"))
     what = f"{proto}/{port}" if port is not None else proto
+    # The destination asked for by a DNS name (`--to example.org:80`):
+    # only the FQDNPolicy rules allowing that name can admit it.
+    asked = _asked_name(rep, address)
+    allowed_names = []
     if egress:
       depends = self._fqdn_rules(prov, pol["subject"], proto, port)
+      allowed_names = sorted({d["pattern"] for d in depends})
+      if asked:
+        depends = [d for d in depends if fqdn.covers(d["pattern"], asked)]
+        peer = f"{asked} ({address})"
       if depends and not peers and self._outside(address):
         names = sorted({d["pattern"] for d in depends})
         origins = sorted({d["policy"] for d in depends})
         many = "FQDNPolicies" if len(origins) > 1 else "FQDNPolicy"
-        return (f"DEPENDS on DNS: {subject} may send to {address} on "
+        where = f"{asked} ({address})" if asked else address
+        return (f"DEPENDS on DNS: {subject} may send to {where} on "
                 f"{what} only if a DNS answer it holds gives {address} "
                 f"for {' or '.join(names)} ({many} {', '.join(origins)}); "
                 "explain cannot see the pod's DNS answers and reads it "
@@ -1199,6 +1208,10 @@ class Explainer:
     direction = "egress" if egress else "ingress"
     if any(n.startswith("FQDNPolicy ") for n in names):
       tail = f"{peer} on {what} is allowed by none of {its} rules"
+      if asked and allowed_names:
+        tail += (f" ({asked} is none of the names "
+                 f"{'they allow' if many else 'it allows'} on {what}: "
+                 f"{', '.join(allowed_names)})")
     else:
       field = "to:" if egress else "from:"
       tail = f"{peer} on {what} is in none of {its} {field} rules"
@@ -1479,6 +1492,20 @@ def _policy_words(names):
       parts.append(f"{one if len(items) == 1 else many} "
                    + ", ".join(items))
   return " and ".join(parts) or "a NetworkPolicy"
+
+def _asked_name(rep, address):
+  """The DNS name the question gave for `address` (`--to example.org`,
+  resolved by explain), lower-case and without a trailing dot; "" when
+  the destination was not given by name, or is not `address`."""
+  dst = rep.dst
+  if dst.kind != "ip" or not dst.name or dst.name == dst.address:
+    return ""
+  try:
+    if ipaddress.ip_address(dst.address) != ipaddress.ip_address(address):
+      return ""
+  except ValueError:
+    return ""
+  return dst.name.lower().rstrip(".")
 
 def _port_text(rep):
   return f":{rep.port}/{rep.proto}"

@@ -376,6 +376,30 @@ class TestExplain:
     assert rep.headline.startswith("DROPPED by FQDNPolicy shop/f0 "
                                    "(egress of shop/cli)"), rep.headline
 
+  def test_a_name_asked_for_and_allowed_depends_on_dns(self):
+    c, ex = self._ex()
+    dst = explain.resolve(c, ["www.example.com:443/tcp"], names=True,
+                          resolver=lambda n, f: "192.0.2.10")
+    rep = ex.explain(explain.resolve(c, ["pod", "shop/cli"]), dst)
+    assert rep.headline.startswith(
+      "DEPENDS on DNS: shop/cli may send to www.example.com (192.0.2.10) "
+      "on tcp/443 only if a DNS answer it holds gives 192.0.2.10 for "
+      "www.example.com (FQDNPolicy shop/f0)"), rep.headline
+
+  def test_a_name_no_fqdn_policy_allows_is_a_plain_drop(self):
+    """`--to example.org` where only www.example.com is allowed: no DNS
+    answer could admit it, so explain does not say it depends on one."""
+    c, ex = self._ex()
+    dst = explain.resolve(c, ["example.org:443/tcp"], names=True,
+                          resolver=lambda n, f: "192.0.2.77")
+    rep = ex.explain(explain.resolve(c, ["pod", "shop/cli"]), dst)
+    assert rep.verdict == "dropped" and not rep.depends_on_dns
+    assert rep.headline == (
+      "DROPPED by FQDNPolicy shop/f0 (egress of shop/cli): example.org "
+      "(192.0.2.77) on tcp/443 is allowed by none of its rules "
+      "(example.org is none of the names it allows on tcp/443: "
+      "www.example.com)"), rep.headline
+
   def test_a_port_no_fqdn_policy_allows_is_dropped(self):
     c, ex = self._ex()
     rep = ex.explain(explain.resolve(c, ["pod", "shop/cli"]),
