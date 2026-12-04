@@ -133,6 +133,9 @@ def build_parser():
   fl.add_argument("--service", default="",
                   help="only flows to this Service (name or "
                   "namespace/name)")
+  fl.add_argument("--no-node", action="store_true",
+                  help="leave out connections from a node itself (the "
+                  "kubelet's probes)")
   fl.add_argument("--limit", type=int, default=50,
                   help="at most this many recent flows (default 50)")
   fl.add_argument("--json", action="store_true",

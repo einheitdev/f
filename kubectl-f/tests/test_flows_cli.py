@@ -49,6 +49,12 @@ def test_every_node_is_asked_and_the_answers_are_merged_by_time():
   assert argv == ["f-agent", "flows", "--json", "-n", "50", "--namespace",
                   "db", "--pod", "fe"]
 
+def test_no_node_is_passed_on():
+  k = cluster({"f-a": [], "f-b": []})
+  cli.main(["flows", "--no-node"], out=io.StringIO(), err=io.StringIO(),
+           kube=k)
+  assert k.execs[0][2][-1] == "--no-node"
+
 def test_json_carries_the_node_and_a_service_is_named():
   svc = {"namespace": "web", "name": "api", "port": "http",
          "address": "10.96.0.20:80", "node_port": False}

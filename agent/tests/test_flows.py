@@ -341,6 +341,18 @@ def test_the_cli_prints_and_filters():
             get=lambda *a: {"enabled": True, "events": rows, "next": 2})
   assert "web/be" in out.getvalue() and "db/pg" not in out.getvalue()
 
+def test_the_cli_leaves_the_nodes_own_out():
+  d = flows.Directory(cluster(), RECORDS)
+  rule = f"allow if ident(pkt.src_ip, ipcache) == {ids.HOST}"
+  rows = _explained() + [dict(flows.explain(
+    event("172.18.0.2", "10.244.1.10", rule=rule, hook="tc_egress"), d),
+    seq=3)]
+  out = io.StringIO()
+  flows.cli(["--no-node"], out=out,
+            get=lambda *a: {"enabled": True, "events": rows, "next": 3})
+  assert out.getvalue().count("\n") == 2
+  assert "node/n1" not in out.getvalue()
+
 def test_the_cli_says_when_flows_are_off(capsys):
   assert flows.cli([], get=lambda *a: {"enabled": False}) == 1
   assert "flow-records" in capsys.readouterr().err

@@ -588,10 +588,13 @@ def fetch(url, since=0, limit=500, timeout=5.0):
   with urllib.request.urlopen(f"{url}/flows?{q}", timeout=timeout) as r:
     return json.loads(r.read().decode())
 
-def matches(ev, namespace="", pod="", service=""):
+def matches(ev, namespace="", pod="", service="", no_node=False):
   """Whether a flow touches `namespace` (either end, or its Service),
   `pod` (`name` or `ns/name`, either end) and `service` (`ns/name` or
-  `name`)."""
+  `name`); with `no_node`, whether it is not from a node itself (the
+  kubelet's probes)."""
+  if no_node and ev["src"].get("kind") == "node":
+    return False
   ends = [e for e in (ev["src"], ev["dst"]) if e.get("kind") == "pod"]
   s = ev.get("service") or {}
   if namespace and not (any(e["namespace"] == namespace for e in ends)
@@ -627,6 +630,9 @@ def cli(argv=None, out=sys.stdout, get=fetch, sleep=time.sleep):
   ap.add_argument("--service", default="",
                   help="only flows to this Service (name or "
                   "namespace/name)")
+  ap.add_argument("--no-node", action="store_true",
+                  help="leave out connections from a node itself (the "
+                  "kubelet's probes)")
   ap.add_argument("--url", default=f"http://127.0.0.1:{metrics.DEFAULT_PORT}",
                   help="the agent's metrics endpoint")
   ap.add_argument("--interval", type=float, default=1.0)
@@ -645,7 +651,8 @@ def cli(argv=None, out=sys.stdout, get=fetch, sleep=time.sleep):
 
   def keep(rows):
     return [e for e in rows
-            if matches(e, args.namespace, args.pod, args.service)]
+            if matches(e, args.namespace, args.pod, args.service,
+                       args.no_node)]
 
   events = keep(reply.get("events") or [])
   events = events[-args.limit:] if args.limit > 0 else events

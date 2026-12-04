@@ -27,6 +27,8 @@ def agent_args(args, limit):
                       ("--service", args.service)):
     if value:
       argv += [flag, value]
+  if getattr(args, "no_node", False):
+    argv.append("--no-node")
   return argv
 
 def ask(kube, namespace, pods, argv):
@@ -79,8 +81,9 @@ def _allowed(policies, check):
                                       for p in v))
   return "; ".join(parts) or check or "-"
 
-def format_flow(f):
-  """One flow as a line: the node, then what `f-agent flows` prints."""
+def format_flow(f, width=16):
+  """One flow as a line: the node (in a column `width` wide), then what
+  `f-agent flows` prints."""
   when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(f.get("time", 0)))
   port = f":{f['dst_port']}" if f.get("dst_port") else ""
   svc = ""
@@ -90,7 +93,7 @@ def format_flow(f):
              else "?")
     how = ", NodePort" if s.get("node_port") else ""
     svc = f" via svc {named} ({s['address']}{how})"
-  return (f"{f['node']:<16} {when}  {_end(f['src'])} -> "
+  return (f"{f['node']:<{width}} {when}  {_end(f['src'])} -> "
           f"{_end(f['dst'])}{port}/{f.get('proto', '')}{svc}  allowed: "
           f"{_allowed(f.get('policies'), f.get('check'))}  "
           f"(rule {f.get('rule_id', '')})")
@@ -122,10 +125,12 @@ def run(kube, args, out, err, sleep=time.sleep):
   if args.limit > 0:
     rows = rows[-args.limit:]
 
+  width = max(len(n) for _p, n in pods)
+
   def show(rows):
     for f in rows:
-      print(json.dumps(f, sort_keys=True) if args.json else format_flow(f),
-            file=out, flush=True)
+      print(json.dumps(f, sort_keys=True) if args.json
+            else format_flow(f, width), file=out, flush=True)
 
   show(rows)
   seen = {(f["node"], f.get("seq")) for f in merged(by_node)}
