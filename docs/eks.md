@@ -210,7 +210,7 @@ The cluster security group must admit UDP 51871 (`wireguard-port`) between the n
 
 The VPC's MTU of 9001 gives the device and the pods 8941. Amazon Linux's own filtering of sources by route is left as it is on every interface but `f_wg`, where the DaemonSet's `wireguard` init container turns it off ([kubernetes.md § Encryption between nodes](kubernetes.md#encryption-between-nodes)). `pod-cidr-pool` is unchanged: WireGuard routes the pod ranges, the VPC never sees them. And kube-proxy's drop of conntrack-`INVALID` packets ([below](#kube-proxy)) should not bite: a packet out of WireGuard is routed by the node's stack and seen by netfilter both ways, unlike one the tunnel hands to the pod.
 
-`kubectl f install --encryption wireguard` over an f already installed without it applies the setting and, from branch `eks-0110` on, rolls the agents; `helm upgrade` likewise after 0.11.0; with 0.11.0's `kubectl f` and chart, nothing restarts and nothing is encrypted until `kubectl -n kube-system rollout restart ds/f` ([conformance.md § Amazon EKS](conformance.md#amazon-eks)).
+`kubectl f install --encryption wireguard` over an f already installed without it applies the setting and, since 0.12.0, rolls the agents, as `helm upgrade` does; with 0.11.0's `kubectl f` and chart, nothing restarts and nothing is encrypted until `kubectl -n kube-system rollout restart ds/f` ([conformance.md § Amazon EKS](conformance.md#amazon-eks)).
 
 ### Nodes that turn it off themselves
 

@@ -76,7 +76,7 @@ f as the CNI of a Google Kubernetes Engine cluster, against the two datapaths GK
 - **Before 0.8.2**, measured again: f enforced 101 and 1,001 NetworkPolicies on one pod at no measurable cost, and made a new Service answer in 0.3 s with 4,000 others ([Rerun before 0.8.2](#rerun-before-082)).
 - **0.9.0** against upstream Cilium 1.20.5 on GKE, two clusters measured at the same time: f had a lower p99 latency across nodes, a third of the memory and faster Service programming on every cluster. Its higher connection rate was mostly Cilium's Hubble, on by default; with Hubble off the two clusters disagreed by more than the CNIs did, so which datapath is faster is not settled ([the comparison](#f-090-against-upstream-cilium)).
 - **Before 0.11**, one agent against simulated nodes: it kept up with 8,000 nodes (240,000 pods), and since 0.11 translates only what changed: at 5,000 nodes a new Service answers in 0.6 s and a NetworkPolicy is in force in 0.13 s ([Cluster size](#cluster-size-one-agent-against-8000-nodes-kwok)).
-- *Since 0.12* (on master, not released): [direct server return for NodePorts](#direct-server-return-for-nodeports) and the cost of [flow records](#flow-records-what-seeing-every-connection-costs).
+- *Since 0.12*: [direct server return for NodePorts](#direct-server-return-for-nodeports) and the cost of [flow records](#flow-records-what-seeing-every-connection-costs).
 
 ![TCP_RR p50 latency and TCP_CRR rate per path, f 0.9.0 against Cilium 1.20.5](img/cni-vs-cilium.png)
 
@@ -218,7 +218,7 @@ Calico's 9-10 s at every count is kube-proxy's: GKE runs it with `--iptables-min
 
 ### Direct server return for NodePorts
 
-*Since 0.12: on master, not in 0.11.0.*
+*Since 0.12.*
 
 `nodeport-mode: dsr` ([kubernetes.md](kubernetes.md#direct-server-return-for-nodeports)) against the default `snat`, for a NodePort whose backend is on the other node. Measured in network namespaces on the development workstation (Linux 6.12, 20 CPUs), not on the rig and not across a real network: two nodes and a client on one bridge, each node running the real `fd` with the agent's policy, the client downloading 1 MB 50 times through node A's NodePort from the backend on node B (`tests/perf/nodeport_dsr_cost.py`). Program runs and their time are the kernel's own statistics (`BPF_ENABLE_STATS`, held only for the run); bytes are counted on the bridge by the IP header's length. veth hands the programs GSO-sized packets, so a run is about 25 KB here, not one MTU: compare the two modes, not the runs with a NIC's.
 
@@ -445,7 +445,7 @@ Medians of five; "before" is the `idle` run (finding 5). A change is now in forc
 
 ### Flow records: what seeing every connection costs
 
-*Since 0.12: on master, not in 0.11.0.*
+*Since 0.12.*
 
 `flow-records` ([observability.md](observability.md#seeing-flows-which-connections-pods-make)) records each connection a pod's veth admits, from the conntrack insert that opens it. Hubble's cost was most of Cilium's connection-rate deficit [below](#hubble-and-how-much-the-clusters-differ), so the question is what f's version costs, and where.
 

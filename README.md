@@ -13,7 +13,7 @@
 - **Bans and rate limits learned in the datapath.** A source that crosses a rate is remembered in a kernel table and refused from then on, with nothing in userspace on the packet path.
 - **Measured lighter than Cilium.** Against upstream Cilium 1.20.5 on GKE, f used a third of the memory, had a lower p99 latency across nodes, and programmed Services faster, on every cluster. Which datapath is faster overall is not settled: the clusters differed by more than the CNIs did. [The comparison](docs/performance.md#f-090-against-upstream-cilium), with what f does worse.
 
-It replaces the CNI and kube-proxy: pod networking, NetworkPolicy, Services of every type, masquerade, IPv4 and IPv6, and WireGuard between nodes. Upstream conformance with 0.11.0, passed / failed ([conformance.md](docs/conformance.md)):
+It replaces the CNI and kube-proxy: pod networking, NetworkPolicy, Services of every type, masquerade, IPv4 and IPv6, and WireGuard between nodes. Upstream conformance, passed / failed: kind with 0.12.0, GKE and EKS with 0.11.0 ([conformance.md](docs/conformance.md)):
 
 | suite | kind | GKE | EKS |
 |---|---|---|---|
@@ -32,7 +32,7 @@ $ curl -fsSLO \
     https://raw.githubusercontent.com/einheitdev/f/master/deploy/kind/kind.yaml
 $ kind create cluster --config kind.yaml        # no CNI, no kube-proxy
 $ pipx install \
-    "git+https://github.com/einheitdev/f@v0.11.0#subdirectory=kubectl-f"
+    "git+https://github.com/einheitdev/f@v0.12.0#subdirectory=kubectl-f"
 $ kubectl f install --platform kind
 $ kubectl f connectivity test
 ```
@@ -94,21 +94,21 @@ More in [`fwl/examples/`](fwl/examples), and a learning path in the [FWL guide](
 
 ## Install
 
-The latest release is [0.11.0](https://github.com/einheitdev/f/releases/latest). `master` is ahead of it and is not a release: install from a release, as below.
+The latest release is [0.12.0](https://github.com/einheitdev/f/releases/latest). `master` is ahead of it and is not a release: install from a release, as below.
 
 - **Kubernetes:** `kubectl f`, the kubectl plugin, pinned to the release. Use pipx (or a virtual environment): plain `pip install` fails on Debian, Ubuntu and other distributions with `externally-managed-environment`. `kubectl-f` must be on your `PATH` (`pipx ensurepath`), and `kubectl f --version` should print the release you installed, since `kubectl f install` deploys the images of its own version.
 
   ```
   $ pipx install \
-      "git+https://github.com/einheitdev/f@v0.11.0#subdirectory=kubectl-f"
+      "git+https://github.com/einheitdev/f@v0.12.0#subdirectory=kubectl-f"
   $ kubectl f --version
-  kubectl-f 0.11.0
+  kubectl-f 0.12.0
   $ kubectl f install --platform kind      # or gke, eks
   ```
 
-  Or with Helm: `helm install f oci://ghcr.io/einheitdev/charts/f --version 0.11.0 --namespace kube-system`. The [Kubernetes guide](docs/kubernetes.md) has every option, and [gke.md](docs/gke.md) and [eks.md](docs/eks.md) the cloud steps.
-- **Debian 13:** `sudo apt install ./f-firewall_0.11.0-1_amd64.deb` from the [release](https://github.com/einheitdev/f/releases/latest), then [docs/install.md](docs/install.md).
-- **Containers:** `ghcr.io/einheitdev/f:0.11.0` and `ghcr.io/einheitdev/f-compiler:0.11.0`, for amd64 and arm64. ghcr.io/einheitdev is the canonical registry; Docker Hub's `kruskowski/f:0.11.0` and `kruskowski/f:0.11.0-compiler` mirror it. See [docs/container.md](docs/container.md).
+  Or with Helm: `helm install f oci://ghcr.io/einheitdev/charts/f --version 0.12.0 --namespace kube-system`. The [Kubernetes guide](docs/kubernetes.md) has every option, and [gke.md](docs/gke.md) and [eks.md](docs/eks.md) the cloud steps.
+- **Debian 13:** `sudo apt install ./f-firewall_0.12.0-1_amd64.deb` from the [release](https://github.com/einheitdev/f/releases/latest), then [docs/install.md](docs/install.md).
+- **Containers:** `ghcr.io/einheitdev/f:0.12.0` and `ghcr.io/einheitdev/f-compiler:0.12.0`, for amd64 and arm64. ghcr.io/einheitdev is the canonical registry; Docker Hub's `kruskowski/f:0.12.0` and `kruskowski/f:0.12.0-compiler` mirror it. See [docs/container.md](docs/container.md).
 - **From source:** [docs/building.md](docs/building.md).
 
 ## Documentation
