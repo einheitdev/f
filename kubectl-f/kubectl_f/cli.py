@@ -10,6 +10,7 @@ import sys
 
 from kubectl_f import __version__
 from kubectl_f import connectivity
+from kubectl_f import docs
 from kubectl_f import explain
 from kubectl_f import flows
 from kubectl_f import install
@@ -18,6 +19,7 @@ from kubectl_f import platforms
 from kubectl_f import policy
 from kubectl_f import render
 from kubectl_f import status
+from kubectl_f import uninstall
 
 def cluster_options(ap, default=None):
   """--kubeconfig, --context, --kubectl and --namespace; `default`
@@ -51,10 +53,11 @@ def build_parser():
     "install", parents=[common],
     help="install f, then wait until it is the network",
     description="Install f as the cluster's CNI: decide the settings "
-    "from the platform and the cluster (docs/gke.md and docs/eks.md as "
-    "code), apply deploy/k8s/f-cni.yaml with them, and wait until every "
-    "node runs it. Creates and changes no cloud resource: what only the "
-    "cloud can do is printed.")
+    "from the platform and the cluster, apply f's objects (a DaemonSet "
+    "in kube-system, its RBAC, two CRDs and the settings, f-cni-config) "
+    "with them, and wait until every node runs it. Creates and changes "
+    "no cloud resource: what only the cloud can do is printed. "
+    f"Every setting: {docs.url('kubernetes.md', 'settings-f-cni-config')}")
   i.add_argument("--platform", required=True, choices=platforms.PLATFORMS)
   i.add_argument("--encryption", choices=("wireguard",), default=None,
                  help="pods' traffic between nodes through WireGuard")
@@ -62,10 +65,11 @@ def build_parser():
                  help="an f-cni-config setting (repeatable), e.g. "
                  "--set drop-events=on")
   i.add_argument("--image", default="",
-                 help=f"fd's image (default {render.REPOSITORY}:"
-                 f"{__version__})")
+                 help="the image of f's datapath, which every node runs "
+                 f"(default {render.REPOSITORY}:{__version__})")
   i.add_argument("--compiler-image", default="",
-                 help=f"f-agent's image (default "
+                 help="the image of f's node agent and policy compiler, "
+                 "which every node runs beside the datapath (default "
                  f"{render.COMPILER_REPOSITORY}:{__version__})")
   i.add_argument("--pod-cidr-pool", default=None,
                  help=f"EKS: the range nodes' pod CIDRs come from "
@@ -88,6 +92,29 @@ def build_parser():
     "WireGuard peers. Exit 0 when nothing is wrong, 1 when something "
     "is, 2 when f is not installed.")
   s.add_argument("--json", action="store_true", help="JSON output")
+  s.add_argument("--wait", action="store_true",
+                 help="wait until every node is healthy and has put in "
+                 "force every NetworkPolicy and FQDNPolicy the API holds "
+                 "now, and decided every FirewallPolicy; then report")
+  s.add_argument("--timeout", type=int, default=120,
+                 help="seconds --wait waits (default 120)")
+
+  u = sub.add_parser(
+    "uninstall", parents=[common],
+    help="remove f from the cluster",
+    description="Remove what kubectl f install applied: the DaemonSet "
+    "first, waiting until every node's f pod has removed the node's CNI "
+    "configuration and routes, then f-cni-config, the RBAC, the "
+    "identity numbering and the CRDs. Refuses an install made with Helm "
+    "and prints the helm uninstall command. What stays on the nodes: "
+    f"{docs.url('kubernetes.md', 'switching-cnis')}")
+  u.add_argument("--keep-crds", action="store_true",
+                 help="keep the FQDNPolicy and FirewallPolicy CRDs, and "
+                 "with them every such policy")
+  u.add_argument("--dry-run", action="store_true",
+                 help="print what would be deleted; change nothing")
+  u.add_argument("--timeout", type=int, default=300,
+                 help="seconds to wait for f's pods to go (default 300)")
 
   c = sub.add_parser("connectivity", help="test the cluster's network")
   csub = c.add_subparsers(dest="action", required=True)
@@ -197,6 +224,8 @@ def main(argv=None, out=sys.stdout, err=sys.stderr, kube=None):
       return install.run(kube, args, out)
     if args.command == "status":
       return status.run(kube, args, out)
+    if args.command == "uninstall":
+      return uninstall.run(kube, args, out)
     if args.command == "connectivity":
       return connectivity.run(kube, args, out)
     if args.command == "flows":

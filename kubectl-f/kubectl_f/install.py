@@ -18,6 +18,7 @@ import json
 import time
 
 from kubectl_f import __version__
+from kubectl_f import docs
 from kubectl_f import platforms
 from kubectl_f import render
 from kubectl_f import versions
@@ -86,7 +87,8 @@ def check_images(p, version):
     f"this kubectl-f is a development build ({version}), and no "
     f"registry has images tagged {version}: pass --image and "
     f"--compiler-image (built from this tree: ci/build.py image), or "
-    f"install the kubectl-f of a release (docs/quickstart-kind.md)")
+    f"install the kubectl-f of a release: "
+    f"{docs.url('quickstart-kind.md', '2-install-f', version='')}")
 
 def say_cloud(p, out):
   """Print the steps only the cloud can take."""
@@ -167,22 +169,31 @@ def run(kube, args, out, gather=platforms.gather, sleep=time.sleep,
                      pod_cidr_pool=args.pod_cidr_pool)
   check_images(p, VERSION)
   say_plan(p, out, given=config)
-  if p.errors and not args.force:
+  stopped = bool(p.errors) and not args.force
+  if stopped and not args.dry_run:
     say_cloud(p, out)
     print("\nNothing was changed. Fix the errors above, or --force to "
           "install anyway.", file=out)
     return 1
   objects = stamp_config(render.render(p.settings))
   if args.dry_run:
+    # Printed whatever the errors say: on a cluster Helm installed f on,
+    # the Helm command is what the reader came for.
     print("\n# The objects kubectl f would apply:", file=out)
     print(render.to_yaml(objects), file=out)
     print("# The same with Helm:\n# " + " ".join(
       _quote(a) for a in render.helm_command(
-        p.settings, version=VERSION)), file=out)
+        p.settings, version=VERSION,
+        release=getattr(facts, "helm_release", "") or "f")), file=out)
     say_cloud(p, out)
+    if stopped:
+      print("\nWithout --dry-run, kubectl f install would stop at the "
+            "errors above.", file=out)
+      return 1
     return 0
-  print("\nApplying deploy/k8s/f-cni.yaml with these settings", file=out,
-        flush=True)
+  print(f"\nApplying f {VERSION} with these settings: the DaemonSet f in "
+        f"{render.NAMESPACE}, its RBAC, the FQDNPolicy and FirewallPolicy "
+        f"CRDs, and f-cni-config", file=out, flush=True)
   out.write(kube.apply(objects))
   if args.no_wait:
     say_cloud(p, out)

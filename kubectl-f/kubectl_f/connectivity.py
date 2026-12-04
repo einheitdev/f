@@ -31,6 +31,7 @@ import tempfile
 import time
 
 from kubectl_f import conformance
+from kubectl_f import docs
 from kubectl_f import render
 
 AGNHOST = "registry.k8s.io/e2e-test-images/agnhost:2.53"
@@ -462,7 +463,8 @@ def run_conformance(kube, args, out, suites=conformance.run_suites):
   return 1 if conformance.failed(summary) else 0
 
 # Where a newcomer goes from here (the docs page this command ends on).
-QUICKSTART = "docs/quickstart-kind.md"
+QUICKSTART = docs.url("quickstart-kind.md",
+                      "4-a-networkpolicy-and-why-a-packet-was-dropped")
 
 def next_steps(failed):
   """The line after the summary: what to try next."""
@@ -472,7 +474,7 @@ def next_steps(failed):
             "says why a connection is dropped")
   return ("Next: apply a NetworkPolicy, then ask f what it does to a "
           "packet: kubectl f explain --from pod NS/NAME --to pod "
-          f"NS/NAME:PORT/tcp ({QUICKSTART} walks through it)")
+          f"NS/NAME:PORT/tcp, as {QUICKSTART} walks through")
 
 def run(kube, args, out, tester=Tester):
   """`kubectl f connectivity test`; an exit code."""
