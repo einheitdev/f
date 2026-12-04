@@ -37,6 +37,14 @@ its subject is isolated in that direction -- some policy selects it --
 and none of the policies that select it allow the packet. The policies
 named are those selecting the subject for the direction; the drop is
 theirs collectively.
+
+**A FirewallPolicy's drop** is its own: the agent writes a comment
+naming the policy and its rule above every rule it embeds
+(firewall.comment), so the line fd names is read back in the running
+bundle's text (`firewall_of`), as `f-agent explain` reads it. Such a
+drop is direction `firewall`, names the policy, its rule as written
+and the learned tables the rule reads (a ban's), and its subject is the
+pod whose veth dropped it.
 """
 
 import argparse
@@ -45,6 +53,7 @@ import datetime
 import ipaddress
 import json
 import logging
+import re
 import sys
 import threading
 import time
@@ -55,6 +64,7 @@ import urllib.request
 from f_agent import docs
 from f_agent import explain as explaining
 from f_agent import fdctl
+from f_agent import firewall
 from f_agent import labels
 from f_agent import metrics
 from f_agent import translate
@@ -147,16 +157,58 @@ def direction_of(rule):
     return "ingress"
   return ""
 
-def explain(event, directory):
+_TABLE_RE = re.compile(r"^table (\S+) \{$")
+
+def learned_tables(lines, prefix):
+  """{node's table name: the policy's own} of the learned tables (a
+  `ttl`) a FirewallPolicy declares in the node's policy text, from the
+  declarations the agent writes (firewall.Embedded.declarations)."""
+  out = {}
+  for i, line in enumerate(lines):
+    m = _TABLE_RE.match(line.strip())
+    if m is None or not m.group(1).startswith(prefix + "_"):
+      continue
+    for body in lines[i + 1:i + 8]:
+      body = body.strip()
+      if body == "}":
+        break
+      if body.startswith("ttl"):
+        out[m.group(1)] = m.group(1)[len(prefix) + 1:]
+        break
+  return out
+
+def firewall_of(lines, line, rule=""):
+  """The FirewallPolicy rule at `line` (1-based) of the node's policy
+  text: {policy, index, line, text, learned} -- `learned` the policy's
+  learned tables the rule reads, by the names the policy gave them --
+  or None for a rule that is not a FirewallPolicy's."""
+  fw = firewall.origin(lines, line)
+  if fw is None:
+    return None
+  emitted = " ".join(t for t in (rule, lines[line - 1] if line <= len(lines)
+                                 else "") if t)
+  learned = learned_tables(lines, firewall.prefix_for(fw["policy"]))
+  fw["learned"] = sorted(short for name, short in learned.items()
+                         if re.search(rf"\b{re.escape(name)}\b", emitted))
+  return fw
+
+def explain(event, directory, lines=None):
   """One of fd's drop events with its ends, its check and its policies.
 
   `subject` is the pod the refusing policy protects: the source for an
   egress check, the destination for an ingress one, else the pod whose
-  veth the program ran on.
+  veth the program ran on. `lines`, the running bundle's policy text,
+  names a FirewallPolicy's drop (`firewall_of`).
   """
   src = directory.who(event.get("src", ""))
   dst = directory.who(event.get("dst", ""))
   direction = direction_of(event.get("rule", ""))
+  fw = None
+  if (lines and event.get("line")
+      and event.get("policy_match") != "differs"):
+    fw = firewall_of(lines, event["line"], event.get("rule", ""))
+  if fw is not None:
+    direction = ""
   if direction == "egress":
     subject = src
   elif direction == "ingress":
@@ -174,9 +226,12 @@ def explain(event, directory):
                                    direction.capitalize())
   index = event.get("rule_index")
   kind, sentence = explaining.meaning(event.get("rule", "") or "")
-  return {
+  if fw is not None:
+    policies = [fw["policy"]]
+    sentence = f"FirewallPolicy {fw['policy']} rule {fw['index']}"
+  ev = {
     "time": event.get("time_ns", 0) / 1e9,
-    "direction": direction or "other",
+    "direction": "firewall" if fw is not None else (direction or "other"),
     "src": src,
     "dst": dst,
     "proto": event.get("proto", ""),
@@ -196,14 +251,17 @@ def explain(event, directory):
     # NetworkPolicies: a handful of values.
     "rule_id": rule_id(event.get("hook", ""), index),
     "rule": event.get("rule", ""),
-    "check": sentence if kind in ("egress", "ingress",
-                                  "ingress_at_sender") else "",
+    "check": sentence if fw is not None or kind in (
+      "egress", "ingress", "ingress_at_sender") else "",
     # Which compilation the rule index is of (drop_abi.policy_id), and
     # whether it is the one running: `differs` and the rule is not
     # named, because the running policy's rule of that index is another.
     "policy_id": event.get("policy_id", 0),
     "policy_match": event.get("policy_match", "unknown"),
   }
+  if fw is not None:
+    ev["firewall"] = fw
+  return ev
 
 def where(zone, hook, src, dst):
   """The hook a record names, said from the packet's way: `sent by
@@ -229,19 +287,34 @@ def _end(who):
     return f"node/{who['name']}"
   return who["address"] or "?"
 
+def refused_by(ev):
+  """Who refused it: the FirewallPolicy and its rule as written (with
+  the learned tables it reads), or the NetworkPolicies isolating the
+  pod."""
+  fw = ev.get("firewall")
+  if fw:
+    text = f"FirewallPolicy {fw['policy']} rule {fw['index']}"
+    if fw.get("text"):
+      text += f" ({fw['text']}"
+      if fw.get("learned"):
+        text += "; learned table " + ", ".join(fw["learned"])
+      text += ")"
+    return text
+  by = ",".join(ev["policies"]) or "-"
+  return f"policy {ev['namespace'] or '-'}/{by}"
+
 def format_event(ev):
   """One explained event as a line of `f-agent drops`."""
   when = datetime.datetime.fromtimestamp(
     ev["time"], datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
   port = (f":{ev['dst_port']}" if ev.get("dst_port") else "")
-  by = ",".join(ev["policies"]) or "-"
   line = f", line {ev['line']}" if ev.get("line") else ""
   other = (f" [policy 0x{ev.get('policy_id', 0):08x}, not the running "
            "one: rule not named]"
            if ev.get("policy_match") == "differs" else "")
-  return (f"{when}  {ev['direction']:<7} {_end(ev['src'])} -> "
+  return (f"{when}  {ev['direction']:<8} {_end(ev['src'])} -> "
           f"{_end(ev['dst'])}{port}/{ev['proto']}  "
-          f"policy {ev['namespace'] or '-'}/{by}  "
+          f"{refused_by(ev)}  "
           f"({ev['where']}: {ev['zone']} {ev['hook']} rule "
           f"{ev['rule_index']}{line})"
           f"{other}")
@@ -250,8 +323,12 @@ class DropWatcher:
   """Follows fd's drop events, explains and counts them."""
 
   def __init__(self, fd, interval=1.0, keep=KEEP,
-               clock=time.monotonic):
+               clock=time.monotonic, source=None):
     self.fd = fd
+    # () -> (bundle version, policy text) of what fd runs, or None:
+    # how a FirewallPolicy's drop is named (`firewall_of`).
+    self.source = source
+    self._lines = (None, None)
     self.interval = interval
     self._lock = threading.Lock()
     self._directory = Directory()
@@ -284,6 +361,19 @@ class DropWatcher:
       directory = made
     return directory
 
+  def _text(self):
+    """The running bundle's policy text as lines, read again only when
+    the bundle changed; None when there is none to read."""
+    if self.source is None:
+      return None
+    try:
+      version, text = self.source()
+    except (OSError, ValueError):
+      return None
+    if self._lines[0] != version:
+      self._lines = (version, text.split("\n"))
+    return self._lines[1]
+
   def poll(self):
     """Ask fd once; the number of new events."""
     reply = self.fd.call("drops", {"since": self._since}, timeout=5.0)
@@ -291,7 +381,8 @@ class DropWatcher:
       raise fdctl.FdProtocolError(reply["error"])
     events = reply.get("events") or ()
     directory = self._current() if events else None
-    explained = [explain(e, directory) for e in events]
+    lines = self._text() if events else None
+    explained = [explain(e, directory, lines) for e in events]
     with self._lock:
       self.enabled = bool(reply.get("enabled"))
       self._tally = dict(reply.get("stats") or {})
@@ -361,6 +452,13 @@ class DropWatcher:
     if self._thread is not None:
       self._thread.join(timeout=5)
 
+def running_text(compiled_dir, state_dir):
+  """(version, policy text) of the bundle fd runs (explain's
+  running_source), for DropWatcher's `source`."""
+  version, _manifest, text = explaining.running_source(compiled_dir,
+                                                       state_dir)
+  return version, text
+
 def fetch(url, since=0, limit=500, timeout=5.0):
   """GET the running agent's `/drops`."""
   q = urllib.parse.urlencode({"since": since, "limit": limit})
@@ -371,9 +469,10 @@ def cli(argv=None, out=sys.stdout, get=fetch, sleep=time.sleep):
   """`f-agent drops`: the recent policy drops on this node."""
   ap = argparse.ArgumentParser(
     prog="f-agent drops",
-    description="Recent NetworkPolicy drops on this node, with the pods "
-    "on both ends and the policies that isolate the refused one. Reads "
-    "the running agent (drop-events must be on).")
+    description="Recent policy drops on this node, with the pods on "
+    "both ends and what refused them: the NetworkPolicies that isolate "
+    "the refused pod, or the FirewallPolicy and its rule. Reads the "
+    "running agent (drop-events must be on).")
   ap.add_argument("-f", "--follow", action="store_true",
                   help="keep printing new drops")
   ap.add_argument("-n", "--limit", type=int, default=50,

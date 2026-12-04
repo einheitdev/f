@@ -285,6 +285,16 @@ def origin(text_lines, line):
           "index": index if index == "default" else int(index),
           "line": int(m.group(3)), "text": m.group(4)}
 
+def policies_in(lines):
+  """The names of the FirewallPolicies whose rules the node's policy
+  text embeds, from the comments above them, sorted."""
+  names = set()
+  for line in lines:
+    m = _COMMENT_RE.match(line.strip())
+    if m is not None:
+      names.add(m.group(1))
+  return sorted(names)
+
 # ---------------------------------------------------------------------------
 # Checking a policy
 # ---------------------------------------------------------------------------

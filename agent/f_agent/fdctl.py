@@ -29,6 +29,7 @@ OPS = {
   "load_bundle": 28,
   "drops": 29,
   "flows": 30,
+  "table_forget": 31,
 }
 
 _MORE = 0x01
@@ -160,6 +161,11 @@ class FdClient:
   def table_list(self, name=None):
     """Every table, or one with its entries."""
     return self.call("table_list", {"table": name} if name else None)
+
+  def table_forget(self, name, entries):
+    """Delete addresses a learned table's rules remembered (opcode 31)."""
+    return self.call("table_forget", {"table": name,
+                                      "entries": list(entries)})
 
   def endpoint_attach(self, ifname, ident, zone=None, addrs=None, mac=None):
     """Attach an endpoint, or relabel one (no `addrs`: keep them)."""

@@ -10,6 +10,7 @@ import pytest
 from f_agent import agent
 from f_agent import drops
 from f_agent import fdctl
+from f_agent import firewall
 from f_agent import identity as ids
 from f_agent import metrics
 from f_agent import model
@@ -141,7 +142,7 @@ def test_a_line_names_both_ends_and_the_policy():
   d = drops.Directory(cluster(), RECORDS)
   line = drops.format_event(drops.explain(
     event(EGRESS_RULE, "10.244.1.10", "10.244.2.11"), d))
-  assert line == ("2025-12-01T10:00:00Z  egress  web/fe -> db/pg:5432/tcp"
+  assert line == ("2025-12-01T10:00:00Z  egress   web/fe -> db/pg:5432/tcp"
                   "  policy web/lock-fe  (sent by web/fe: pods tc_ingress "
                   "rule 1, line 40)")
 
@@ -335,3 +336,95 @@ def test_drops_is_served_off_when_drop_events_are():
     assert body == {"enabled": False, "events": [], "next": 0}
   finally:
     exp.close()
+
+# -- a FirewallPolicy's drop -------------------------------------------------
+
+def _firewall_node():
+  """The node text of test_firewall's ssh-guard on n1, as lines, and the
+  1-based line of each embedded rule reading `table`."""
+  from test_firewall import cluster as fw_cluster  # noqa: PLC0415
+  from test_firewall import fp, plan  # noqa: PLC0415
+  c = fw_cluster(fp())
+  lines = plan(c).text.split("\n")
+  prefix = firewall.prefix_for("ssh-guard")
+
+  def line_of(table):
+    return next(i + 1 for i, ln in enumerate(lines)
+                if ln.strip().startswith("drop if")
+                and f"{prefix}_{table}" in ln)
+  return c, lines, line_of
+
+SSHD = {"fsshd": {"hostInterface": "fsshd", "address": "10.244.1.10",
+                  "namespace": "shop", "pod": "sshd"}}
+
+def test_a_firewall_policys_drop_names_the_policy_rule_and_ban():
+  c, lines, line_of = _firewall_node()
+  at = line_of("banned")
+  d = drops.Directory(c, SSHD)
+  ev = drops.explain(event(lines[at - 1].strip(), "203.0.113.7",
+                           "10.244.1.10", hook="tc_egress", line=at,
+                           endpoint="fsshd", policy_match="match"),
+                     d, lines)
+  assert ev["direction"] == "firewall"
+  assert ev["policies"] == ["ssh-guard"]
+  assert (ev["namespace"], ev["pod"]) == ("shop", "sshd")
+  fw = ev["firewall"]
+  assert (fw["policy"], fw["index"]) == ("ssh-guard", 2)
+  assert fw["text"] == "drop if pkt.src_ip in banned"
+  assert fw["learned"] == ["banned"]
+  assert ev["check"] == "FirewallPolicy ssh-guard rule 2"
+  line = drops.format_event(ev)
+  assert ("firewall 203.0.113.7 -> shop/sshd:5432/tcp  FirewallPolicy "
+          "ssh-guard rule 2 (drop if pkt.src_ip in banned; learned table "
+          "banned)  (delivered to shop/sshd: pods tc_egress rule 1, line "
+          f"{at})") in line
+
+def test_a_fed_tables_rule_names_no_learned_table():
+  c, lines, line_of = _firewall_node()
+  at = line_of("blocklist")
+  ev = drops.explain(event("", "198.51.100.9", "10.244.1.10",
+                           hook="tc_egress", line=at, endpoint="fsshd"),
+                     drops.Directory(c, SSHD), lines)
+  assert ev["firewall"]["learned"] == []
+  assert ev["firewall"]["text"] == "drop if pkt.src_ip in blocklist"
+
+def test_another_compilations_line_is_not_read_as_a_firewall_rule():
+  c, lines, line_of = _firewall_node()
+  ev = drops.explain(event("", "203.0.113.7", "10.244.1.10",
+                           hook="tc_egress", line=line_of("banned"),
+                           endpoint="fsshd", policy_match="differs"),
+                     drops.Directory(c, SSHD), lines)
+  assert ev["direction"] == "other" and "firewall" not in ev
+
+def test_the_watcher_reads_the_running_text_once_per_bundle():
+  c, lines, line_of = _firewall_node()
+  at = line_of("banned")
+  ev = event("", "203.0.113.7", "10.244.1.10", hook="tc_egress", line=at,
+             endpoint="fsshd")
+  fd = FakeFd([{"enabled": True, "events": [ev], "next": 1, "stats": {}},
+               {"enabled": True, "events": [dict(ev, seq=2)], "next": 2,
+                "stats": {}}])
+  reads = []
+
+  def source():
+    reads.append(1)
+    return "v1", "\n".join(lines)
+  w = drops.DropWatcher(fd, source=source)
+  w.update(c, SSHD)
+  w.poll()
+  w.poll()
+  assert len(reads) == 2
+  assert [e["direction"] for e in w.recent()["events"]] == ["firewall"] * 2
+  assert ('f_policy_drops_total{direction="firewall",namespace="shop",'
+          'policy="ssh-guard",rule="tc_egress/1"} 2'
+          in metrics.render(w.samples()))
+
+def test_the_running_text_is_the_current_bundles(tmp_path):
+  compiled, state = tmp_path / "compiled", tmp_path / "state"
+  (compiled / "agent-1").mkdir(parents=True)
+  (compiled / "agent-1" / "manifest.json").write_text("{}")
+  (compiled / "current").symlink_to("agent-1")
+  (state / "policy").mkdir(parents=True)
+  (state / "policy" / "agent-1.fw").write_text("endpoints pods\n")
+  assert drops.running_text(str(compiled), str(state)) == (
+    "agent-1", "endpoints pods\n")
