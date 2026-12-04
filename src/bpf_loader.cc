@@ -1510,6 +1510,8 @@ auto CloseZoneBundle(ZoneBundleHandles& handles) -> void {
   handles.svc_stats_fd = -1;
   handles.drop_events_fd = -1;
   handles.drop_stats_fd = -1;
+  handles.flow_events_fd = -1;
+  handles.flow_stats_fd = -1;
   handles.endpoint_zone_ids.clear();
   handles.endpoint_nat_cfg.clear();
   handles.endpoint_nat6_cfg.clear();
@@ -1843,6 +1845,12 @@ auto LoadEndpointPrograms(
     }
     if (handles.drop_stats_fd < 0) {
       handles.drop_stats_fd = FindMap(obj, "fwl_drop_stats");
+    }
+    if (handles.flow_events_fd < 0) {
+      handles.flow_events_fd = FindMap(obj, "fwl_flow_events");
+    }
+    if (handles.flow_stats_fd < 0) {
+      handles.flow_stats_fd = FindMap(obj, "fwl_flow_stats");
     }
     if (p.value("delivers", json::array()).is_array() &&
         !p["delivers"].empty()) {

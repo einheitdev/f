@@ -164,6 +164,15 @@ enum class Cmd : uint8_t {
   /// at all, and its tally of records written, suppressed by the rate
   /// and lost to a full ring. What f-agent's `drops` reads.
   kGetDropEvents = 29,
+
+  /// The policy's recent flow records (f/flow_events.h): `{"since": N,
+  /// "max": M}`, both optional. The flows numbered after `since`, oldest
+  /// first, each named -- zone, hook, admitting rule, endpoint, Service
+  /// -- and the next number to ask from; whether the running bundle
+  /// records flows at all, and its tally of flows recorded, suppressed
+  /// by the rate, lost to a full ring and left out by the sample. What
+  /// f-agent's `flows` reads.
+  kGetFlowEvents = 30,
 };
 
 }  // namespace f
