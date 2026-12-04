@@ -139,7 +139,7 @@ class TestCheck:
     assert not c.ok
     assert "1 of 2 of its tests fail" in c.error
     assert "'the blocklist'" in c.error
-    assert "expected XDP_PASS, got XDP_DROP" in c.error
+    assert "expected allow, got drop" in c.error
 
   def test_the_spec_tables_feed_the_tests(self):
     # Without the entry the blocklist case fails: the tests read the

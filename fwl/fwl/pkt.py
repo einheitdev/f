@@ -2071,7 +2071,7 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
                                   f"sequence[{i}].expected.conntrack")
     packet = _build_from_spec(raw["builder"], raw.get("truncate_to"))
     steps.append(PktStep(
-      name=raw.get("name", f"step {i}"),
+      name=raw.get("name", f"step {i + 1}"),
       packet=packet,
       expected=raw["expected"],
       table_add=_parse_table_ops(
