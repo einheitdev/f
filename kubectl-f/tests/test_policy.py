@@ -77,6 +77,11 @@ def test_without_f_agent_it_runs_the_compiler_image(tmp_path):
                   "--entrypoint", "f-agent", policy.default_image(),
                   "firewall", "test", "-", "--json"]
   assert json.loads(text)["metadata"]["name"] == "no-smtp"
+  # Said once, before the engine's own output (a pull is slow).
+  said = err.getvalue().splitlines()
+  assert said[0] == (f"kubectl f policy test: checking in "
+                     f"{policy.default_image()} with podman (it pulls the "
+                     "image first if it is not here)")
 
 def test_an_image_named_is_used_even_beside_f_agent(tmp_path):
   f = tmp_path / "p.json"
@@ -89,6 +94,17 @@ def test_an_image_named_is_used_even_beside_f_agent(tmp_path):
     subprocess.CompletedProcess(argv, 0, "", ""),
     in_process=lambda: pytest.fail("not in process"))
   assert rc == 0 and ran[0][0] == "docker" and "f-compiler:dev" in ran[0]
+
+def test_a_development_builds_image_is_said_to_be_missing(tmp_path,
+                                                          monkeypatch):
+  monkeypatch.setattr(policy, "__version__", "0.13.0-dev")
+  f = tmp_path / "p.json"
+  f.write_text("{}")
+  err = io.StringIO()
+  policy.run(_args(str(f), "--engine", "docker"), io.StringIO(), err,
+             runner=lambda argv, **kw: subprocess.CompletedProcess(
+               argv, 0, "", ""), in_process=lambda: None)
+  assert "this kubectl-f is a development build" in err.getvalue()
 
 def test_no_engine_and_no_f_agent_is_said(tmp_path):
   err = io.StringIO()
@@ -124,7 +140,7 @@ def test_simulate_sends_the_proposed_files_to_the_sources_agent(tmp_path):
   assert argv == ["f-agent", "simulate", "--from", "pod", "web/fe", "--to",
                   "192.0.2.1:25/tcp", "--json", "--policy", "-"]
   assert k.stdins[0] == (a.read_text() + "\n---\n" + b.read_text())
-  assert "# f-agent simulate on node a" in out.getvalue()
+  assert out.getvalue() == "x\n"
 
 def test_simulate_without_files_and_with_a_missing_one(tmp_path):
   k = _cluster()

@@ -14,8 +14,16 @@ go to the agent on its standard input.
 """
 
 import ipaddress
+import re
 
 from kubectl_f import render
+from kubectl_f import versions
+
+# What `kubectl exec` adds to its own standard error when the command
+# exits non-zero: the exit status, which is this command's too.
+_EXEC_NOTE = re.compile(r"^command terminated with exit code \d+\s*$",
+                        re.MULTILINE)
+VERBOSE = ("-v", "--verbose")
 
 def source_words(argv):
   """The words after --from, up to the next option."""
@@ -61,13 +69,34 @@ def source_node(kube, words):
       return n["metadata"]["name"]
   return None
 
-def f_pod(kube, node, namespace=render.NAMESPACE):
-  """The f pod on `node` (any f pod when `node` is None), or None."""
+def agent_pod(kube, node, namespace=render.NAMESPACE):
+  """The f pod object on `node` (any f pod when `node` is None), or
+  None."""
   pods = kube.items("pods", namespace, "app.kubernetes.io/name=f")
   for p in pods:
     if node is None or p["spec"].get("nodeName") == node:
-      return p["metadata"]["name"], p["spec"].get("nodeName")
+      return p
   return None
+
+def f_pod(kube, node, namespace=render.NAMESPACE):
+  """(name, node) of the f pod on `node` (any when `node` is None), or
+  None."""
+  p = agent_pod(kube, node, namespace)
+  if p is None:
+    return None
+  return p["metadata"]["name"], p["spec"].get("nodeName")
+
+def without_exec_note(text):
+  """`kubectl exec`'s standard error without its `command terminated
+  with exit code N`, which said first reads as a failure of this
+  command when it is the answer: 1 is "not allowed"."""
+  return re.sub(r"\n{2,}", "\n", _EXEC_NOTE.sub("", text or "")).lstrip(
+    "\n")
+
+def older_agent(text):
+  """Whether an agent's error says it has no such command or flag."""
+  words = ("unrecognized arguments", "invalid choice")
+  return any(w in (text or "") for w in words)
 
 def policy_files(argv):
   """(argv with every `--policy FILE` made one `--policy -`, the files'
@@ -106,17 +135,37 @@ def run(kube, argv, out, err, namespace=render.NAMESPACE, node=None,
       print(f"kubectl f simulate: {exc}", file=err)
       return 2
   node = node or source_node(kube, source_words(argv))
-  found = f_pod(kube, node, namespace)
+  found = agent_pod(kube, node, namespace)
   if found is None:
     print(f"kubectl f {command}: no f pod on node {node}" if node
           else f"kubectl f {command}: f is not installed", file=err)
     return 2
-  pod, where = found
-  print(f"# f-agent {command} on node {where} ({namespace}/{pod})",
-        file=out, flush=True)
+  pod, where = found["metadata"]["name"], found["spec"].get("nodeName")
+  agent = versions.pod_version(found)
+  why = versions.too_old(command, agent)
+  if why:
+    print(why, file=err)
+    return 2
+  warning = versions.skew(agent)
+  if warning:
+    print(f"warning: {warning}", file=err, flush=True)
+  verbose = any(a in VERBOSE for a in argv)
+  if verbose and versions.at_least(agent, versions.VERBOSE_SINCE) is False:
+    # An older agent prints all of it, and has no -v.
+    argv = [a for a in argv if a not in VERBOSE]
+  if verbose:
+    print(f"# f-agent {command} on node {where} ({namespace}/{pod})",
+          file=out, flush=True)
   r = kube.exec(namespace, pod, ["f-agent", command, *argv],
                 container="agent", timeout=300, stdin=stdin)
   out.write(r.out)
-  if r.err:
-    err.write(r.err)
+  out.flush()
+  text = without_exec_note(r.err)
+  if text:
+    err.write(text)
+  if r.code not in (0, 1) and older_agent(r.err):
+    runs = agent or "an f whose image tag says no version"
+    print(f"kubectl f {command}: the agent on {where} does not know these "
+          f"arguments; it runs {runs}, and this kubectl-f is "
+          f"{versions.__version__}", file=err)
   return r.code

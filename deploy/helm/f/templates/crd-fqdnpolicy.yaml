@@ -18,6 +18,19 @@ spec:
     - name: v1alpha1
       served: true
       storage: true
+      # `kubectl get fqdnpolicies`: what each allows, and to whom.
+      additionalPrinterColumns:
+        - name: Names
+          type: string
+          description: The DNS names its egress rules allow.
+          jsonPath: .spec.egress[*].names
+        - name: Pods
+          type: string
+          description: The labels its podSelector matches ({} is every pod).
+          jsonPath: .spec.podSelector.matchLabels
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
       schema:
         openAPIV3Schema:
           type: object

@@ -286,6 +286,17 @@ def spec_digest(policy):
                                    default=str).encode()).hexdigest()[:16]
 
 
+def facts(cluster, plan):
+  """The `fqdn` fact of /status: how many FQDNPolicies the node's
+  policy holds, and what the translation said of them (a name that is
+  not one, a port that allows nothing). They are in force when the
+  NetworkPolicies are: one table holds both (the `policy` fact)."""
+  policies = getattr(cluster, "fqdn_policies", None) or {}
+  said = [w for w in getattr(plan, "warnings", None) or ()
+          if str(w).startswith("FQDNPolicy ")]
+  return {"policies": len(policies), "warnings": said[:20]}
+
+
 # What a name class looks like, for `explain` and the metrics.
 def is_class(ident):
   """Whether `ident` is a name class rather than a pod or a prefix."""

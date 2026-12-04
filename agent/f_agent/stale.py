@@ -164,7 +164,8 @@ class PolicyHealth:
     self._event(
       "default", self._node_ref(), "Warning", "NetworkPolicyStale",
       f"f-agent on {self.node_name}: {why}; the node enforces an older "
-      f"policy and {len(affected)} NetworkPolicies are not in force as "
+      f"policy and {len(affected)} NetworkPolic"
+      f"{'y is' if len(affected) == 1 else 'ies are'} not in force as "
       f"written. See f-agent's log and f_agent_policy_stale.")
     for key in affected[:MAX_NAMED]:
       mark = (key, current.get(key), reason)

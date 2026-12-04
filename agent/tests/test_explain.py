@@ -129,7 +129,34 @@ def disagreements(case, config=None):
       bad.append(f"{label}: allowed, but {rep.verdict}: "
                  f"{rep.legs[-1].detail}")
     bad += provenance_errors(label, ref, rep, os_, od, proto, port)
+    bad += headline_errors(label, rep)
   return bad
+
+def headline_errors(label, rep):
+  """Where the one-line answer says other than the report under it."""
+  head, fwd = rep.headline, rep.legs[0]
+  if rep.verdict == "allowed":
+    if not head.startswith("ALLOWED"):
+      return [f"{label}: allowed, headline {head!r}"]
+    admitted = list(dict.fromkeys(
+      a for h in fwd.hops for ch in h.checks
+      for a in (ch.get("policy") or {}).get("admitted_by") or ()))
+    if admitted and not head.endswith("; admitted by "
+                                      + ", ".join(admitted)):
+      return [f"{label}: admitted by {admitted}, headline {head!r}"]
+    return []
+  if fwd.delivered:
+    return [] if head.startswith("REPLY") else [
+      f"{label}: {rep.verdict}, headline {head!r}"]
+  if not head.startswith("DROPPED "):
+    return [f"{label}: dropped, headline {head!r}"]
+  hop = fwd.hops[-1]
+  data = next((ch["policy"] for ch in hop.checks if ch.get("matched")
+               and (ch.get("policy") or {}).get("isolated")), None)
+  if data is not None and not all(p in head for p in data["isolated_by"]):
+    return [f"{label}: isolated by {data['isolated_by']}, headline "
+            f"{head!r}"]
+  return []
 
 def provenance_errors(label, ref, rep, os_, od, proto, port):
   """Where explain's provenance differs from the reference's."""
@@ -196,7 +223,47 @@ def test_a_named_drop_is_named_by_its_policy():
   assert data["isolated_by"] == [p.key for p in cluster.policies.values()]
   assert data["missing"]["port"] == 80
   text = explain.format_report(rep)
-  assert "isolated for ingress by" in text and "dropped at n2" in text
+  assert text.splitlines()[0] == (
+    "DROPPED by NetworkPolicy x/deny-all (ingress of x/a): y/a on tcp/80 "
+    "is in none of its from: rules")
+  assert "isolated for ingress by" in text
+  assert "forward: DROPPED at n2, sent by y/a" in text
+  # The rule's text and the footer are -v's.
+  assert "line " not in text and "what this rests on" not in text
+  text = explain.format_report(rep, verbose=True)
+  assert text.splitlines()[0] == rep.headline
+  assert "dropped at n2 pods tc_ingress, rule" in text
+  assert "n2 pods tc_ingress (sent by y/a)" in text
+  assert "what this rests on:" in text
+
+def test_an_allowed_connection_says_what_admitted_it():
+  c = _cluster()
+  ex = explain.Explainer(c, explain.model_views(c, translate.Config()))
+  svc = next(iter(c.services.values()))
+  rep = ex.explain(explain.resolve(c, ["pod", "x/b"]),
+                   explain.resolve(c, ["svc", f"{svc.key}:80/tcp"]))
+  assert rep.headline.startswith(
+    f"ALLOWED both ways: pod x/b -> svc {svc.key}:80/tcp, delivered to "
+    "pod ")
+  assert rep.headline.endswith("; no NetworkPolicy isolates either end")
+  rep = ex.explain(explain.resolve(c, ["pod", "x/b"]),
+                   explain.resolve(c, ["203.0.113.9:443/tcp"]),
+                   reply=False)
+  assert rep.headline.startswith(
+    "ALLOWED: pod x/b -> 203.0.113.9:443/tcp, leaves the cluster at node")
+
+@pytest.mark.parametrize("zone,hook,node,pod,want", [
+  ("pods", "tc_ingress", "n1", "x/a", "sent by x/a"),
+  ("pods", "tc_egress", "n1", "x/a", "delivered to x/a"),
+  ("pods", "tc_egress", None, None, "delivered to a pod"),
+  ("uplink", "tc_ingress", "n1", None, "arriving on n1's uplink"),
+  ("uplink", "tc_egress", None, None, "leaving by the node's uplink"),
+  ("overlay", "tc_egress", "n2", None, "into the tunnel on n2"),
+  ("wg", "tc_ingress", "n2", None, "out of WireGuard on n2"),
+  ("lan", "xdp", "n2", None, "lan xdp"),
+])
+def test_hooks_are_said_from_the_packets_way(zone, hook, node, pod, want):
+  assert explain.hook_words(zone, hook, node, pod) == want
 
 def test_a_service_is_judged_on_its_backend_and_answers_from_its_vip():
   case = next(c for c in CASES if c["name"] == "no policy allows everything")
@@ -553,12 +620,20 @@ def test_cli_text_and_json(tmp_path):
   out = io.StringIO()
   rc = explain.cli(["--from", "pod", "x/a", "--to", "pod", "y/b:80/tcp"],
                    out=out, gather_fn=gather)
+  assert rc == 0 and out.getvalue().startswith("ALLOWED both ways: ")
+  assert "what this rests on" not in out.getvalue()
+  out = io.StringIO()
+  rc = explain.cli(["--from", "pod", "x/a", "--to", "pod", "y/b:80/tcp",
+                    "-v"], out=out, gather_fn=gather)
   assert rc == 0 and "verdict: ALLOWED" in out.getvalue()
+  assert "what this rests on" in out.getvalue()
   out = io.StringIO()
   rc = explain.cli(["--from", "x/a", "--to", "y/b:80/tcp", "--json"],
                    out=out, gather_fn=gather)
   doc = json.loads(out.getvalue())
   assert rc == 0 and doc["verdict"] == "allowed"
+  assert doc["headline"].startswith("ALLOWED") and not doc["depends_on_dns"]
+  assert doc["legs"][0]["hops"][0]["where"] == "sent by x/a"
   assert [g["name"] for g in doc["legs"]] == ["forward", "reply"]
   hop = doc["legs"][0]["hops"][0]
   assert {"node", "zone", "hook", "rule", "why", "checks"} <= set(hop)

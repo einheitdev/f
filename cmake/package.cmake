@@ -17,7 +17,8 @@ set(F_PACKAGE_MAINTAINER "Karl Ruskowski <khruskowski@gmail.com>"
 set(CPACK_PACKAGE_CONTACT "${F_PACKAGE_MAINTAINER}")
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY
   "eBPF/XDP firewall: daemon, policy compiler, CLI and dashboard")
-set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION})
+# X.Y.Z-dev as X.Y.Z~dev: dpkg orders it before the X.Y.Z release.
+string(REPLACE "-" "~" CPACK_PACKAGE_VERSION "${F_VERSION}")
 set(CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/einheitdev/f")
 set(CPACK_RESOURCE_FILE_README ${PROJECT_SOURCE_DIR}/README.md)
 set(CPACK_GENERATOR "DEB;TGZ")

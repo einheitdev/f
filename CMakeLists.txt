@@ -24,11 +24,19 @@ endif()
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" F_VERSION_FILE
   LIMIT_COUNT 1)
 string(STRIP "${F_VERSION_FILE}" F_VERSION_FILE)
+# Between releases VERSION is X.Y.Z-dev (SemVer, which Helm requires):
+# project() takes the numbers alone, `show version` and the package the
+# whole string (the .deb as X.Y.Z~dev, which dpkg orders before X.Y.Z).
+if(NOT F_VERSION_FILE MATCHES "^([0-9]+\\.[0-9]+\\.[0-9]+)(-[0-9A-Za-z.]+)?$")
+  message(FATAL_ERROR "VERSION ${F_VERSION_FILE}: not X.Y.Z or X.Y.Z-dev")
+endif()
+set(F_VERSION_NUMBER ${CMAKE_MATCH_1})
+set(F_VERSION ${F_VERSION_FILE})
 
 project(f
   LANGUAGES C CXX
   DESCRIPTION "eBPF firewall"
-  VERSION ${F_VERSION_FILE}
+  VERSION ${F_VERSION_NUMBER}
 )
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   ${CMAKE_CURRENT_SOURCE_DIR}/VERSION)
@@ -81,7 +89,7 @@ add_custom_target(f-version ALL
           -DCLI_SHA_OVERRIDE=${F_CLI_GIT_SHA}
           -DUI_SHA_OVERRIDE=${F_UI_GIT_SHA}
           -DOUT_FILE=${F_VERSION_HEADER}
-          -DPROJ_VERSION=${PROJECT_VERSION}
+          -DPROJ_VERSION=${F_VERSION}
           -DBUILD_TYPE=$<CONFIG>
           -P ${CMAKE_SOURCE_DIR}/cmake/StampVersion.cmake
   BYPRODUCTS ${F_VERSION_HEADER}

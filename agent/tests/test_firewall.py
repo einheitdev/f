@@ -9,6 +9,7 @@ import json
 import logging
 import pathlib
 import textwrap
+import types
 
 import pytest
 
@@ -780,6 +781,10 @@ def test_explain_names_the_firewall_policy_that_dropped(tmp_path):
                                         "rule 1 (line 16")
   why = explain.decided(rep)
   assert why[0]["by"] == "FirewallPolicy" and why[0]["rule"] == 1
+  assert why[0]["at"] == "delivered to shop/sshd"
+  assert rep.headline == (
+    "DROPPED by FirewallPolicy ssh-guard, rule 1 (line 16: drop if "
+    "pkt.src_ip in blocklist), delivered to shop/sshd at n1")
   assert "learned ban" in " ".join(ex.caveats())
 
 def test_explain_runs_an_uplink_block_as_the_host():
@@ -820,7 +825,9 @@ def test_simulate_a_proposed_policy(tmp_path, capsys):
   f.write_text(yaml.safe_dump(_doc(ssh_spec())))
   argv = ["--from", "198.51.100.1", "--to", "pod", "shop/sshd:22/tcp"]
   assert explain.simulate_cli(argv, gather_fn=_gather(c)) == 0
-  capsys.readouterr()
+  out = capsys.readouterr().out
+  assert ("allowed: no FirewallPolicy dropped it, and no NetworkPolicy "
+          "isolates either end") in out
   assert explain.simulate_cli(argv + ["--policy", str(f)],
                               gather_fn=_gather(c)) == 1
   out = capsys.readouterr().out
@@ -1045,3 +1052,12 @@ def test_the_documented_ban_is_one_budget_for_the_node():
   c = firewall.check(firewall.FirewallPolicy.from_api(obj))
   assert not c.ok
   assert "banned now, on every port" in firewall.format_check(c)
+
+def test_one_rule_is_one_rule():
+  ns = types.SimpleNamespace
+  c = ns(ok=True, name="p", results=[], error=None, embedded=ns(blocks=[
+    (("pods", "tc_ingress"), [ns(emitted="x")]),
+    (("pods", "tc_egress"), [ns(emitted="x"), ns(emitted="y")])]))
+  text = firewall.format_check(c)
+  assert "@tc_ingress(pods): 1 rule in the node's policy" in text
+  assert "@tc_egress(pods): 2 rules in the node's policy" in text

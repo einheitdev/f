@@ -63,6 +63,8 @@ class NodeState:
                  "stale_reason": None, "not_in_force": []},
       "services": {"total": 0, "unprogrammed": []},
       "firewall": {"policies": 0, "enforced": [], "refused": []},
+      "fqdn": {"policies": 0},
+      "config": {"unknown_keys": []},
       "wireguard": None,
     }
 
@@ -115,14 +117,23 @@ def problems(doc):
   refused = (doc.get("firewall") or {}).get("refused") or []
   if refused:
     out.append(
-      f"{len(refused)} FirewallPolicies are not in force as written: "
+      _count(len(refused), "FirewallPolicy is", "FirewallPolicies are")
+      + " not in force as written: "
       + "; ".join(f"{r.get('name')} ({r.get('reason')}; in force: "
                   f"{r.get('in_force')})" for r in refused[:5])
       + (f" and {len(refused) - 5} more" if len(refused) > 5 else ""))
+  unknown = (doc.get("config") or {}).get("unknown_keys") or []
+  if unknown:
+    out.append(
+      f"f-cni-config sets {', '.join(unknown)}, which this agent "
+      f"({doc.get('version')}) does not know: "
+      + ("it does" if len(unknown) == 1 else "they do")
+      + " nothing (a setting of a newer f, or a typo)")
   unprogrammed = (doc.get("services") or {}).get("unprogrammed") or []
   if unprogrammed:
-    out.append(f"{len(unprogrammed)} Services are not translated (the "
-               f"tables are full): {', '.join(unprogrammed[:10])}")
+    out.append(_count(len(unprogrammed), "Service is", "Services are")
+               + " not translated (the tables are full): "
+               + ", ".join(unprogrammed[:10]))
   wg = doc.get("wireguard")
   if wg:
     missing = sorted(set(wg.get("expected") or ())
@@ -171,6 +182,23 @@ def status_url(environ=None):
     host = f"[{host}]"
   return f"http://{host}:{port}/status"
 
+def _count(n, one, many):
+  return f"{n} {one if n == 1 else many}"
+
+def policy_counts(doc):
+  """`3 NetworkPolicies, 1 FirewallPolicy in force and 1 refused, 1
+  FQDNPolicy`: what the node's policy holds."""
+  policy = doc.get("policy") or {}
+  fw = doc.get("firewall") or {}
+  refused = len(fw.get("refused") or ())
+  fq = (doc.get("fqdn") or {}).get("policies", 0)
+  return (_count(policy.get("network_policies", 0), "NetworkPolicy",
+                 "NetworkPolicies")
+          + ", " + _count(len(fw.get("enforced") or ()), "FirewallPolicy",
+                          "FirewallPolicies") + " in force"
+          + (f" and {refused} refused" if refused else "")
+          + ", " + _count(fq, "FQDNPolicy", "FQDNPolicies"))
+
 def format_text(doc):
   """The document for a person."""
   lines = [f"node {doc.get('node')}: "
@@ -178,7 +206,8 @@ def format_text(doc):
            f"  agent {doc.get('version')}, fd "
            + ((doc.get("fd") or {}).get("version") or "down"),
            f"  routing {doc.get('routing')}, encryption "
-           f"{doc.get('encryption')}"]
+           f"{doc.get('encryption')}",
+           f"  {policy_counts(doc)}"]
   for p in doc.get("problems") or ():
     lines.append(f"  - {p}")
   return "\n".join(lines)

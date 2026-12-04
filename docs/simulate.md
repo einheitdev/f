@@ -19,7 +19,7 @@ $ kubectl f simulate --from pod web/web-1 --to svc db/db:5432/tcp          # the
 $ kubectl -n kube-system exec -i f-7xk2p -c agent -- f-agent simulate --from 198.51.100.1 --to pod shop/sshd:22/tcp --policy - < ssh-guard.yaml
 ```
 
-- `--from`, `--to`, `--sport`, `--family`, `--no-reply`, `--json`, `--model-only`: as [explain](explain.md#running-it).
+- `--from`, `--to`, `--sport`, `--family`, `--no-reply`, `-v`, `--json`, `--model-only`: as [explain](explain.md#running-it).
 - `--policy FILE` (repeatable): YAML or JSON with FirewallPolicy objects (a `List`'s items too); each is added, or replaces the one of its name.
 - `--without NAME` (repeatable): leave that FirewallPolicy out.
 
@@ -29,24 +29,18 @@ The exit code is 0 when the connection is allowed both ways, 1 when it is not, 2
 
 ```
 $ kubectl f simulate --from 198.51.100.1 --to pod shop/sshd:22/tcp --policy ssh-guard.yaml --no-reply
-# f-agent simulate on node n1 (kube-system/f-7xk2p)
 FirewallPolicy ssh-guard: in force (2 of 2 of its tests pass)
-forward: decided by FirewallPolicy ssh-guard, its rule 1 (line 16: drop if pkt.src_ip in blocklist) at n1 pods tc_egress
+forward: decided by FirewallPolicy ssh-guard, its rule 1 (line 16: drop if pkt.src_ip in blocklist) at n1, delivered to shop/sshd
 
+DROPPED by FirewallPolicy ssh-guard, rule 1 (line 16: drop if pkt.src_ip in blocklist), delivered to shop/sshd at n1
 198.51.100.1 (198.51.100.1) -> pod shop/sshd (10.244.1.10:22/tcp)
-verdict: DROPPED
 
-forward: DROPPED -- dropped at n1 pods tc_egress, rule 0 (line 128: drop if pkt.endpoint in fwp_ssh_guard_2fcb and not (conntrack(pkt).state in [established, related]) and pkt.src_ip in fwp_ssh_guard_2fcb_blocklist)
-  1. n1 uplink tc_ingress (uplink) [modelled]
-       198.51.100.1:40000 -> 10.244.1.10:22/tcp
-       allow: rule 0, line 103: allow
-         = no check above refused it
-  2. n1 pods tc_egress (veth of shop/sshd) [modelled]
-       198.51.100.1:40000 -> 10.244.1.10:22/tcp
-       drop: rule 0, line 128: drop if pkt.endpoint in fwp_ssh_guard_2fcb and not (conntrack(pkt).state in [established, related]) and pkt.src_ip in fwp_ssh_guard_2fcb_blocklist
-         = FirewallPolicy ssh-guard, its rule 1 (line 16 of its program: drop if pkt.src_ip in blocklist)
+forward: DROPPED at n1, delivered to shop/sshd
+  1. n1, arriving on n1's uplink [modelled]: allow
+  2. n1, delivered to shop/sshd [modelled]: drop
        - FirewallPolicy ssh-guard, its rule 1 (line 16 of its program: drop if pkt.src_ip in blocklist): matched
-...
+
+-v: each hook's packet and rule, and what this answer rests on
 ```
 
 First, one line per proposed FirewallPolicy: `in force` with how many of its own tests pass, or `REFUSED` with the reason -- and then what the nodes would enforce instead: `the version in force stays` when a version of it already passed, `not in force` when none did. The answer below is with that, not with the refused proposal, because that is what the agents would do.
@@ -57,9 +51,9 @@ Then one `decided by` line per direction that did not get through:
 - `decided by NetworkPolicy (<check> check)`: the pod is isolated by the policies named and none of their rules admits the packet. NetworkPolicy has no deny rule, so this names the isolating policies; explain's block below names the key no policy-table entry covers.
 - `decided by <stage>`: something before every rule -- the source check, the Services translation (`no_backend`), the masquerade, the tunnel.
 
-For a connection that gets through, `allowed: no FirewallPolicy dropped it; admitted by ...` names the NetworkPolicy rules that admitted it, or says no NetworkPolicy isolates either end.
+For a connection that gets through, `allowed: no FirewallPolicy dropped it; admitted by ...` names the NetworkPolicy rules that admitted it, or `allowed: no FirewallPolicy dropped it, and no NetworkPolicy isolates either end`.
 
-Then explain's report, hook by hook: a FirewallPolicy's rule in the node's text is named by the policy and the rule it came from, and every FirewallPolicy rule the packet matched on its way is listed. `--json` gives `{"report": <explain's document>, "decided": [...], "firewall": {name: {"state", "reason", "tests"}}, "proposed": [...], "without": [...]}`; each `decided` entry has `leg`, `outcome`, `by` (`FirewallPolicy`, `NetworkPolicy`, `admitted`, or the stage), `node` and `hook`, and for a FirewallPolicy `policy`, `rule`, `line`, `text`; for a NetworkPolicy `check`, `isolated_by`, `missing`.
+Then explain's report: its one-line answer, and hook by hook (with `-v`, each hook's packet and rule): a FirewallPolicy's rule in the node's text is named by the policy and the rule it came from, and every FirewallPolicy rule the packet matched on its way is listed. `--json` gives `{"report": <explain's document>, "decided": [...], "firewall": {name: {"state", "reason", "tests"}}, "proposed": [...], "without": [...]}`; each `decided` entry has `leg`, `outcome`, `by` (`FirewallPolicy`, `NetworkPolicy`, `admitted`, or the stage), `node`, `hook` and `at` (`delivered to shop/sshd`), and for a FirewallPolicy `policy`, `rule`, `line`, `text`; for a NetworkPolicy `check`, `isolated_by`, `missing`.
 
 ## What is exact, and what is modelled
 

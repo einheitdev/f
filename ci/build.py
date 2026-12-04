@@ -32,6 +32,7 @@ import dataclasses
 import hashlib
 import os
 import platform as host_platform
+import re
 import shlex
 import shutil
 import subprocess
@@ -337,6 +338,10 @@ def step_deb_smoke(runner, opts):
   runner.run(["docker", "run", "--rm", "-v", f"{opts.dist}:/dist:ro",
               DEB_SMOKE_IMAGE, "sh", "-c",
               DEB_SMOKE.replace("{deb}", debs[-1].name)])
+def read_version():
+  """The repository's VERSION."""
+  return (REPO / "VERSION").read_text(encoding="utf-8").strip()
+
 def step_tag_check(runner, opts):
   """A release tag must be `v` + VERSION, or the release is refused.
 
@@ -345,7 +350,13 @@ def step_tag_check(runner, opts):
   say one version and whose contents say another.
   """
   del runner
-  version = (REPO / "VERSION").read_text(encoding="utf-8").strip()
+  version = read_version()
+  # Between releases VERSION is X.Y.Z-dev: what master reports, never
+  # what a release publishes.
+  if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+    raise StepFailed(
+      f"VERSION {version!r} is a development version; a release sets "
+      f"VERSION to X.Y.Z first, then tags vX.Y.Z")
   if opts.release_tag != f"v{version}":
     raise StepFailed(
       f"tag {opts.release_tag!r} does not match VERSION {version!r}; "

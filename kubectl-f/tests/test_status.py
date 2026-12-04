@@ -96,7 +96,8 @@ def test_the_taint_and_wireguard_keys_are_checked():
 
 def test_versions_that_differ_are_a_cluster_problem():
   k = cluster({"f-a": agent_doc("a"), "f-b": agent_doc("b")},
-              pods=[f_pod("a"), f_pod("b", image_tag="0.8.1")])
+              pods=[f_pod("a", image_tag="0.8.2"),
+                    f_pod("b", image_tag="0.8.1")])
   rc, text = run(k)
   assert rc == 1 and "different versions of f: 0.8.1, 0.8.2" in text
 
@@ -120,3 +121,29 @@ def test_an_init_container_that_fails_is_said():
       "reason": "CrashLoopBackOff", "message": "no module"}}}]
   assert status.pod_problems(pod) == [
     "init container wireguard: CrashLoopBackOff (no module)"]
+
+def test_firewall_and_fqdn_policies_are_counted_per_node():
+  a = agent_doc("a", firewall={"policies": 2, "enforced": ["x", "y"],
+                               "refused": []},
+                fqdn={"policies": 1, "warnings": []})
+  b = agent_doc("b", firewall={"policies": 2, "enforced": ["x"],
+                               "refused": [{"name": "y"}]},
+                fqdn={"policies": 1, "warnings": []},
+                policy={"in_force": False, "not_in_force": ["web/x"]})
+  rc, text = run(cluster({"f-a": a, "f-b": b}))
+  head, row_a, row_b = text.splitlines()[:3]
+  assert "FIREWALL" in head and "FQDN" in head
+  assert "2 in force" in row_a and "1 in force" in row_a
+  assert "1 in force, 1 REFUSED" in row_b and "1 STALE" in row_b
+  # An agent older than the facts: not known, not zero.
+  assert status._fqdn(agent_doc("c")) == "?"
+  assert status._firewall(agent_doc("c")) == "-"
+
+def test_an_agent_of_another_release_is_noted():
+  docs = {"f-a": agent_doc("a"), "f-b": agent_doc("b")}
+  k = cluster(docs, pods=[f_pod("a", image_tag="0.11.0"),
+                          f_pod("b", image_tag="0.11.0")])
+  report = status.collect(k)
+  assert report["notes"] and "the agents run 0.11.0" in report["notes"][0]
+  rc, text = run(k)
+  assert rc == 0 and "\nnote: kubectl-f is " in text

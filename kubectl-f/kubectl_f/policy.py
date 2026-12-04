@@ -20,6 +20,7 @@ import sys
 
 from kubectl_f import __version__
 from kubectl_f import render
+from kubectl_f import versions
 
 ENGINES = ("docker", "podman")
 
@@ -67,6 +68,14 @@ def run(args, out, err, stdin=None, runner=subprocess.run,
     print(f"kubectl f policy test: {exc}", file=err)
     return 2
   image = args.image or default_image()
+  # Said before the engine runs: a first run pulls the image, which
+  # takes a while and prints nothing here.
+  print(f"kubectl f policy test: checking in {image} with {engine} (it "
+        f"pulls the image first if it is not here)", file=err, flush=True)
+  if not args.image and versions.is_dev(__version__):
+    print(f"kubectl f policy test: this kubectl-f is a development build, "
+          f"and no registry has {image}: build it (ci/build.py image) "
+          f"and pass --image", file=err, flush=True)
   argv = [engine, "run", "--rm", "-i", "--network", "none",
           "--entrypoint", "f-agent", image, "firewall", "test", "-",
           *flags]

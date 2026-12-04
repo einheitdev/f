@@ -242,6 +242,14 @@ def test_run_counts_and_runs_the_suites_when_asked():
                             conformance=False)
   assert connectivity.run(FakeKube(), args, out, tester=T) == 0
   assert "1 passed, 0 failed, 1 skipped" in out.getvalue()
+  last = out.getvalue().splitlines()[-1]
+  assert last.startswith("Next: apply a NetworkPolicy")
+  assert "kubectl f explain" in last and "docs/quickstart-kind.md" in last
+
+def test_a_failed_check_points_at_status_and_explain():
+  text = connectivity.next_steps(True)
+  assert text.startswith("Next: kubectl f status")
+  assert "kubectl f explain" in text
 
 def test_the_suites_run_against_the_cluster(tmp_path):
   k = FakeKube([node("a", cidrs=("10.244.0.0/24", "fd00::/64"))])

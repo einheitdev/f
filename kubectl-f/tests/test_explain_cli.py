@@ -46,7 +46,66 @@ def test_explain_runs_on_the_sources_node():
   assert (ns, p, c) == ("kube-system", "f-b", "agent")
   assert argv == ["f-agent", "explain", "--from", "pod", "web/fe", "--to",
                   "svc", "web/be:80/tcp"]
-  assert "# f-agent explain on node b" in out.getvalue()
+  # The agent's answer first, and kubectl exec's note not at all.
+  assert out.getvalue().startswith("f-b f-agent explain")
+  assert err.getvalue() == ""
+
+def test_exec_says_its_exit_status_and_this_does_not():
+  def answer(ns, p, argv, c):
+    return kube.Result(1, "DROPPED by NetworkPolicy x/y\n",
+                       "command terminated with exit code 1\n")
+  k = cluster()
+  k.on_exec = answer
+  out, err = io.StringIO(), io.StringIO()
+  rc = cli.main(["explain", "--from", "pod", "web/fe", "--to",
+                 "10.0.0.1:80/tcp"], out=out, err=err, kube=k)
+  assert rc == 1 and out.getvalue() == "DROPPED by NetworkPolicy x/y\n"
+  assert err.getvalue() == ""
+  assert explain.without_exec_note(
+    "boom\ncommand terminated with exit code 2\n") == "boom\n"
+
+def test_verbose_names_the_agent_asked():
+  k = cluster()
+  out = io.StringIO()
+  cli.main(["explain", "--from", "pod", "web/fe", "--to", "10.0.0.1:80/tcp",
+            "-v"], out=out, err=io.StringIO(), kube=k)
+  assert out.getvalue().startswith("# f-agent explain on node b")
+  assert k.execs[0][2][-1] == "-v"
+
+def old_cluster(tag):
+  return FakeKube([node("a"), f_pod("a", image_tag=tag),
+                   pod("web", "fe", "a", "10.244.1.5")],
+                  on_exec=lambda ns, p, argv, c: kube.Result(
+                    1, " ".join(argv) + "\n", ""))
+
+def test_an_older_agent_is_named_and_asked_what_it_knows():
+  k = old_cluster("0.11.0")
+  out, err = io.StringIO(), io.StringIO()
+  cli.main(["explain", "--from", "pod", "web/fe", "--to", "10.0.0.1:80/tcp",
+            "-v"], out=out, err=err, kube=k)
+  # 0.11.0 has no -v (it prints everything): not passed on.
+  assert k.execs[0][2] == ["f-agent", "explain", "--from", "pod", "web/fe",
+                           "--to", "10.0.0.1:80/tcp"]
+  assert "the agents run 0.11.0" in err.getvalue()
+
+def test_a_command_the_agents_do_not_have_is_refused_by_version():
+  k = old_cluster("0.9.0")
+  err = io.StringIO()
+  rc = cli.main(["simulate", "--from", "pod", "web/fe", "--to",
+                 "10.0.0.1:80/tcp"], out=io.StringIO(), err=err, kube=k)
+  assert rc == 2 and not k.execs
+  assert err.getvalue().startswith(
+    "kubectl f simulate needs f >= 0.10.0; your agents run 0.9.0.")
+
+def test_an_agent_that_refuses_the_arguments_is_explained():
+  k = cluster()
+  k.on_exec = lambda ns, p, argv, c: kube.Result(
+    2, "", "f-agent: error: unrecognized arguments: -v\n")
+  err = io.StringIO()
+  rc = cli.main(["explain", "--from", "pod", "web/fe", "--to",
+                 "10.0.0.1:80/tcp", "-v"], out=io.StringIO(), err=err,
+                kube=k)
+  assert rc == 2 and "does not know these arguments" in err.getvalue()
 
 def test_explain_on_a_named_node_and_without_f():
   k = cluster()

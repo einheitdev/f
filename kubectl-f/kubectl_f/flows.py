@@ -17,6 +17,7 @@ import json
 import time
 
 from kubectl_f import render
+from kubectl_f import versions
 
 SELECTOR = "app.kubernetes.io/name=f"
 
@@ -43,8 +44,15 @@ def ask(kube, namespace, pods, argv):
   with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
     for node, r in pool.map(lambda p: one(*p), pods):
       if r.code != 0:
-        errors[node] = (r.err or r.out).strip().splitlines()[-1:] or [
-          f"exit {r.code}"]
+        text = r.err or r.out
+        if any(w in text for w in ("unrecognized arguments",
+                                   "invalid choice")):
+          errors[node] = [f"this agent has no `f-agent flows` (f older "
+                          f"than {versions.NEEDS['flows']})"]
+          continue
+        errors[node] = [line for line in text.strip().splitlines()
+                        if not line.startswith("command terminated")][
+          -1:] or [f"exit {r.code}"]
         continue
       rows = []
       for line in r.out.splitlines():
@@ -81,6 +89,19 @@ def _allowed(policies, check):
                                       for p in v))
   return "; ".join(parts) or check or "-"
 
+def where(f):
+  """Where the flow was recorded, from the packet's way: `sent by
+  web/fe` (the sender's veth, `tc_ingress`) or `delivered to db/pg` (the
+  receiver's, `tc_egress`); the agent's own words when it gives them."""
+  if f.get("where"):
+    return f["where"]
+  hook = f.get("hook", "")
+  if hook == "tc_ingress" and (f.get("src") or {}).get("kind") == "pod":
+    return f"sent by {_end(f['src'])}"
+  if hook == "tc_egress" and (f.get("dst") or {}).get("kind") == "pod":
+    return f"delivered to {_end(f['dst'])}"
+  return hook or "?"
+
 def format_flow(f, width=16):
   """One flow as a line: the node (in a column `width` wide), then what
   `f-agent flows` prints."""
@@ -96,24 +117,48 @@ def format_flow(f, width=16):
   return (f"{f['node']:<{width}} {when}  {_end(f['src'])} -> "
           f"{_end(f['dst'])}{port}/{f.get('proto', '')}{svc}  allowed: "
           f"{_allowed(f.get('policies'), f.get('check'))}  "
-          f"(rule {f.get('rule_id', '')})")
+          f"({where(f)}: rule {f.get('rule_id', '')})")
 
-def f_pods(kube, namespace, node=None):
-  """[(f pod, node)] on every node, or on `node`."""
+def f_pods(kube, namespace, node=None, with_version=False):
+  """[(f pod, node)] on every node, or on `node`; with `with_version`
+  [(f pod, node, the agent's version or None)]."""
   out = []
   for p in kube.items("pods", namespace, SELECTOR):
     where = p["spec"].get("nodeName")
     if node is None or where == node:
-      out.append((p["metadata"]["name"], where))
+      row = (p["metadata"]["name"], where)
+      out.append(row + (versions.pod_version(p),) if with_version else row)
   return out
+
+def fit(pods, err):
+  """The (f pod, node) of `pods` (with versions) whose agents have
+  `f-agent flows`; what the others run is said on `err`, and whether
+  this kubectl-f is their release."""
+  keep, said = [], set()
+  for pod, node, version in pods:
+    why = versions.too_old("flows", version)
+    if why:
+      if why not in said:
+        print(why, file=err)
+        said.add(why)
+      continue
+    keep.append((pod, node))
+  for version in sorted({v for _p, _n, v in pods if v}):
+    warning = versions.skew(version)
+    if warning and not versions.too_old("flows", version):
+      print(f"warning: {warning}", file=err)
+  return keep
 
 def run(kube, args, out, err, sleep=time.sleep):
   """`kubectl f flows`; an exit status."""
   namespace = args.namespace or render.NAMESPACE
-  pods = f_pods(kube, namespace, args.node)
-  if not pods:
+  found = f_pods(kube, namespace, args.node, with_version=True)
+  if not found:
     print(f"kubectl f flows: no f pod on node {args.node}" if args.node
           else "kubectl f flows: f is not installed", file=err)
+    return 2
+  pods = fit(found, err)
+  if not pods:
     return 2
   by_node, errors = ask(kube, namespace, pods,
                         agent_args(args, max(args.limit, 1)))

@@ -224,20 +224,20 @@ A counter says that something was refused; a drop event says which packet, betwe
 ```
 $ kubectl -n kube-system get pods -l app.kubernetes.io/name=f -o wide   # which f pod is on which node
 $ kubectl -n kube-system exec f-7xk2p -c agent -- f-agent drops
-2026-12-01T10:04:31Z  ingress demo/other-6d4f9 -> demo/server-0:80/tcp  policy demo/allow-frontend  (pods tc_ingress rule 2, line 105)
-2026-12-01T10:04:32Z  egress  demo/other-6d4f9 -> 10.96.0.10:53/udp  policy demo/dns-only  (pods tc_ingress rule 1, line 102)
+2026-12-01T10:04:31Z  ingress demo/other-6d4f9 -> demo/server-0:80/tcp  policy demo/allow-frontend  (sent by demo/other-6d4f9: pods tc_ingress rule 2, line 105)
+2026-12-01T10:04:32Z  egress  demo/other-6d4f9 -> 10.96.0.10:53/udp  policy demo/dns-only  (sent by demo/other-6d4f9: pods tc_ingress rule 1, line 102)
 $ kubectl -n kube-system exec f-7xk2p -c agent -- f-agent drops -f          # follow
 $ kubectl -n kube-system exec f-7xk2p -c agent -- f-agent drops --json --namespace demo
 ```
 
-Each line is one dropped packet: the time; the direction of the check that refused it; the source and destination (a pod as `namespace/name`, a node as `node/<name>`, anything else as its address) with the destination port and protocol; the pod the refusing policy protects and the NetworkPolicies that isolate it in that direction; and the zone, program, rule and line of the compiled policy that dropped it. A drop recorded by a policy other than the one running now (a reload between the drop and its read) ends `[policy 0x..., not the running one: rule not named]` instead of naming the running policy's rule of the same index. To see the whole path of such a packet -- every hook, the rule that decided at each, the entry that would have admitted it -- ask [`f-agent explain`](explain.md) with the same ends.
+Each line is one dropped packet: the time; the direction of the check that refused it; the source and destination (a pod as `namespace/name`, a node as `node/<name>`, anything else as its address) with the destination port and protocol; the pod the refusing policy protects and the NetworkPolicies that isolate it in that direction; and where it was dropped: `sent by <pod>` (the sender's veth, the hook `tc_ingress`) or `delivered to <pod>` (the receiver's, `tc_egress`), then the zone, hook, rule and line of the compiled policy that dropped it. A drop recorded by a policy other than the one running now (a reload between the drop and its read) ends `[policy 0x..., not the running one: rule not named]` instead of naming the running policy's rule of the same index. To see the whole path of such a packet -- every hook, the rule that decided at each, the entry that would have admitted it -- ask [`f-agent explain`](explain.md) with the same ends.
 
 - **egress**: the source pod's egress policy does not allow the destination. The policies named select the source.
 - **ingress**: the destination pod's ingress policy does not allow the source. The policies named select the destination. It is checked at the sender's veth for a sender on the same node (`tc_ingress`, before the flow is admitted) and at the receiver's veth for everything else (`tc_egress`): traffic from another node, from the node itself, from outside.
 
 NetworkPolicy has no deny rule, so no one policy "dropped" the packet: the pod is isolated by every policy that selects it, and none of them allows the packet. To let it through, add the peer to one of the policies named (or a new one selecting the same pod). A connection to a Service is judged on the backend it was translated to, so the destination is the backend pod, never the ClusterIP.
 
-`--json` gives every field: both ends with their kind and address, the refused pod, the policies, the protocol and ports, and `zone`, `hook`, `rule_index`, `rule_id` (`<hook>/<index>`, the metric's `rule`), `rule` (its text), `line` (the line of the compiled policy in `/var/lib/f/agent/policy/<version>.fw`), `check` (what the rule is for, in the words `f-agent explain` uses), `policy_id` and `policy_match` (below) and the pod's veth.
+`--json` gives every field: both ends with their kind and address, the refused pod, the policies, the protocol and ports, and `zone`, `hook`, `where` (`sent by ...` / `delivered to ...`), `rule_index`, `rule_id` (`<hook>/<index>`, the metric's `rule`), `rule` (its text), `line` (the line of the compiled policy in `/var/lib/f/agent/policy/<version>.fw`), `check` (what the rule is for, in the words `f-agent explain` uses), `policy_id` and `policy_match` (below) and the pod's veth.
 
 **Cardinality.** `rule` adds few series: the agent's policy text is the same for any number of NetworkPolicies, and only three or four of its rules drop (the egress check, the ingress check at the sender and its IPv6 twin on a dual-stack cluster, the receiver's ingress check), each tied to one `direction`. The series grow with the namespaces and the distinct sets of policies isolating a refused pod, as before; never with pods, addresses or ports.
 
@@ -270,11 +270,11 @@ With the chart: `--set flowRecords.enabled=true` (and `flowRecords.rate`, `flowR
 
 ```
 $ kubectl f flows --in demo --pod frontend-0
-flows-control-plane 2026-12-04T08:41:23Z  demo/frontend-0 -> demo/server-845bf7bfb6-fgvl7:80/tcp  allowed: egress open; ingress demo/server-from-frontend[0]  (rule tc_ingress/3)
-flows-worker        2026-12-04T08:41:23Z  demo/frontend-0 -> demo/server-845bf7bfb6-fgvl7:80/tcp  allowed: ingress demo/server-from-frontend[0]  (rule tc_egress/3)
-flows-control-plane 2026-12-04T08:41:23Z  demo/frontend-0 -> demo/server-845bf7bfb6-vtmbn:80/tcp  allowed: egress open; ingress demo/server-from-frontend[0]  (rule tc_ingress/3)
-flows-control-plane 2026-12-04T08:41:27Z  demo/frontend-0 -> demo/server-845bf7bfb6-vtmbn:80/tcp via svc demo/server:80 (10.96.165.205:80)  allowed: egress open; ingress demo/server-from-frontend[0]  (rule tc_ingress/3)
-flows-control-plane 2026-12-04T08:41:30Z  demo/frontend-0 -> 192.0.2.10:80/tcp  allowed: egress open  (rule tc_ingress/3)
+flows-control-plane 2026-12-04T08:41:23Z  demo/frontend-0 -> demo/server-845bf7bfb6-fgvl7:80/tcp  allowed: egress open; ingress demo/server-from-frontend[0]  (sent by demo/frontend-0: rule tc_ingress/3)
+flows-worker        2026-12-04T08:41:23Z  demo/frontend-0 -> demo/server-845bf7bfb6-fgvl7:80/tcp  allowed: ingress demo/server-from-frontend[0]  (delivered to demo/server-845bf7bfb6-fgvl7: rule tc_egress/3)
+flows-control-plane 2026-12-04T08:41:23Z  demo/frontend-0 -> demo/server-845bf7bfb6-vtmbn:80/tcp  allowed: egress open; ingress demo/server-from-frontend[0]  (sent by demo/frontend-0: rule tc_ingress/3)
+flows-control-plane 2026-12-04T08:41:27Z  demo/frontend-0 -> demo/server-845bf7bfb6-vtmbn:80/tcp via svc demo/server:80 (10.96.165.205:80)  allowed: egress open; ingress demo/server-from-frontend[0]  (sent by demo/frontend-0: rule tc_ingress/3)
+flows-control-plane 2026-12-04T08:41:30Z  demo/frontend-0 -> 192.0.2.10:80/tcp  allowed: egress open  (sent by demo/frontend-0: rule tc_ingress/3)
 $ kubectl f flows --in demo --no-node -f      # follow; leave out the kubelet's probes
 $ kubectl f flows --service demo/server --json
 ```
@@ -285,16 +285,16 @@ On one node, from the agent: `kubectl -n kube-system exec <f pod> -c agent -- f-
 
 ```
 $ kubectl -n kube-system exec f-bhxkk -c agent -- f-agent flows --namespace demo -n 3
-2026-12-04T08:41:22Z  node/flows-worker -> demo/server-845bf7bfb6-fgvl7:80/tcp  allowed: from this node itself, always allowed (kubelet probes)  (pods tc_egress rule 1, line 107)
-2026-12-04T08:41:23Z  demo/frontend-0 -> demo/server-845bf7bfb6-fgvl7:80/tcp  allowed: ingress demo/server-from-frontend[0]  (pods tc_egress rule 3, line 111)
-2026-12-04T08:41:24Z  node/flows-worker -> demo/server-845bf7bfb6-fgvl7:80/tcp  allowed: from this node itself, always allowed (kubelet probes)  (pods tc_egress rule 1, line 107)
+2026-12-04T08:41:22Z  node/flows-worker -> demo/server-845bf7bfb6-fgvl7:80/tcp  allowed: from this node itself, always allowed (kubelet probes)  (delivered to demo/server-845bf7bfb6-fgvl7: pods tc_egress rule 1, line 107)
+2026-12-04T08:41:23Z  demo/frontend-0 -> demo/server-845bf7bfb6-fgvl7:80/tcp  allowed: ingress demo/server-from-frontend[0]  (delivered to demo/server-845bf7bfb6-fgvl7: pods tc_egress rule 3, line 111)
+2026-12-04T08:41:24Z  node/flows-worker -> demo/server-845bf7bfb6-fgvl7:80/tcp  allowed: from this node itself, always allowed (kubelet probes)  (delivered to demo/server-845bf7bfb6-fgvl7: pods tc_egress rule 1, line 107)
 ```
 
-Each line is one connection as it opened: the time; the source and the destination (a pod as `namespace/name`, a node as `node/<name>`, anything else as its address) with the destination port and protocol; for a connection to a Service, `via svc` with the Service, its port and the frontend the client addressed (the destination is then the backend the policy judged); `allowed:` the NetworkPolicies that allowed it, by direction -- `open` when no NetworkPolicy selects the pod in that direction (everything is allowed), else the policies with a rule that allows the connection, `[i]` the rule's index in the policy's `ingress` or `egress` list -- and the hook and rule of the compiled policy that admitted it. A connection admitted by the node's own rule (the node itself: the kubelet's probes, every period of every probe of every pod) says so instead of naming policies; `--no-node` leaves those out.
+Each line is one connection as it opened: the time; the source and the destination (a pod as `namespace/name`, a node as `node/<name>`, anything else as its address) with the destination port and protocol; for a connection to a Service, `via svc` with the Service, its port and the frontend the client addressed (the destination is then the backend the policy judged); `allowed:` the NetworkPolicies that allowed it, by direction -- `open` when no NetworkPolicy selects the pod in that direction (everything is allowed), else the policies with a rule that allows the connection, `[i]` the rule's index in the policy's `ingress` or `egress` list -- and where it was admitted, `sent by <pod>` or `delivered to <pod>` (below), with the hook and rule of the compiled policy that admitted it. A connection admitted by the node's own rule (the node itself: the kubelet's probes, every period of every probe of every pod) says so instead of naming policies; `--no-node` leaves those out.
 
 **Where a connection is recorded.** On the node whose pod veth admitted it: a pod's own connection where it leaves (`tc_ingress`, the sender's veth, after its egress policy and the destination's ingress policy were checked there), and a connection from another node, the node itself or the outside where it is delivered (`tc_egress`, the receiver's veth, after its ingress policy). A connection between pods on two nodes is recorded twice, once by each node -- `kubectl f flows` shows both; one between pods of one node once, by the sender. A NodePort connection is recorded at the backend's veth with the NodePort as its Service.
 
-`--json` gives every field: both ends with their kind and address, the Service (`namespace`, `name`, `port`, `address`, `node_port`), `policies` (`{"egress": null | [{"policy": "ns/name", "rule": i}], "ingress": ...}`, `"?"` when the agent could not tell), `zone`, `hook`, `rule_index`, `rule_id`, `rule` (its text), `line`, `check` (what the rule is for, in the words `f-agent explain` uses), `policy_id` and `policy_match` (as for drops), the pod's veth, and `kubectl f flows` adds `node`.
+`--json` gives every field: both ends with their kind and address, the Service (`namespace`, `name`, `port`, `address`, `node_port`), `policies` (`{"egress": null | [{"policy": "ns/name", "rule": i}], "ingress": ...}`, `"?"` when the agent could not tell), `zone`, `hook`, `where` (`sent by ...` / `delivered to ...`), `rule_index`, `rule_id`, `rule` (its text), `line`, `check` (what the rule is for, in the words `f-agent explain` uses), `policy_id` and `policy_match` (as for drops), the pod's veth, and `kubectl f flows` adds `node`.
 
 **Where the NetworkPolicies come from.** The datapath names the rule that admitted the connection: in the agent's policy, the last rule of the hook, after the checks that read the policy tables. Which NetworkPolicies those entries came from is the agent's to say, and it says it by NetworkPolicy's own semantics over its view of the cluster (the reference `oracle.Reference` the translation is tested against, not the translation itself), so a disagreement between the two -- a policy the agent has not yet put in force -- shows as `by none` rather than being hidden.
 
