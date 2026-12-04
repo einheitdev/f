@@ -52,6 +52,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from f_agent import docs
 from f_agent import explain as explaining
 from f_agent import fdctl
 from f_agent import labels
@@ -393,8 +394,10 @@ def cli(argv=None, out=sys.stdout, get=fetch, sleep=time.sleep):
     return 2
   if not reply.get("enabled"):
     print("f-agent drops: drop events are off on this node; set "
-          "drop-events: \"on\" in the f-cni-config ConfigMap "
-          "(docs/observability.md)", file=sys.stderr)
+          "drop-events: \"on\" in the f-cni-config ConfigMap ("
+          + docs.url("observability.md",
+                     "seeing-drops-why-was-this-dropped") + ")",
+          file=sys.stderr)
     return 1
   events = reply.get("events") or []
   if args.namespace:

@@ -177,6 +177,69 @@ def test_a_flow_to_the_outside_has_no_ingress_side():
   assert ev["dst"]["kind"] == "external"
   assert ev["policies"] == {"egress": None}
 
+def fqdn_cluster():
+  """cluster() with web/fe allowed example.com and *.example.org on
+  tcp/443 by FQDNPolicy web/fe-out."""
+  from f_agent import fqdn
+  c = cluster()
+  c.fqdn_policies["web/fe-out"] = fqdn.FQDNPolicy("web", "fe-out", {
+    "podSelector": {"matchLabels": {"app": "fe"}},
+    "egress": [{"names": ["example.com", "*.example.org"],
+                "ports": [{"protocol": "TCP", "port": 443}]},
+               {"names": ["api.example.net"]}]})
+  return c
+
+def test_a_flow_an_fqdnpolicy_allowed_names_it_and_its_names():
+  d = flows.Directory(fqdn_cluster(), RECORDS)
+  ev = flows.explain(event("10.244.1.10", "93.184.215.14", dst_port=443), d)
+  assert ev["policies"] == {"egress": [
+    {"kind": "FQDNPolicy", "policy": "web/fe-out", "rule": 0,
+     "names": ["*.example.org", "example.com"]},
+    {"kind": "FQDNPolicy", "policy": "web/fe-out", "rule": 1,
+     "names": ["api.example.net"]}]}
+  line = flows.format_flow(ev)
+  assert ("allowed: egress FQDNPolicy web/fe-out[0] (*.example.org, "
+          "example.com), FQDNPolicy web/fe-out[1] (api.example.net)") in line
+  assert "by none" not in line
+  attrs = {a["key"]: a["value"] for a in
+           flows.otlp_record(ev, 0)["attributes"]}
+  assert attrs["f.policies.egress"]["stringValue"].startswith(
+    "FQDNPolicy web/fe-out[0] (*.example.org, example.com)")
+
+def test_an_fqdnpolicy_rule_for_another_port_is_not_named():
+  d = flows.Directory(fqdn_cluster(), RECORDS)
+  ev = flows.explain(event("10.244.1.10", "93.184.215.14", dst_port=80), d)
+  assert ev["policies"]["egress"] == [
+    {"kind": "FQDNPolicy", "policy": "web/fe-out", "rule": 1,
+     "names": ["api.example.net"]}]
+
+def test_an_fqdnpolicy_isolates_its_pods_inside_the_cluster_too():
+  d = flows.Directory(fqdn_cluster(), RECORDS)
+  ev = flows.explain(event("10.244.1.10", "10.244.2.11"), d)
+  # fe has no egress NetworkPolicy, but the FQDNPolicy isolates it, and
+  # its names are outside the cluster: no rule of it allows db/pg.
+  assert ev["policies"]["egress"] == []
+  dns = flows.explain(event("10.244.1.10", "10.244.2.11", proto="udp",
+                            dst_port=53), d)
+  assert dns["policies"]["egress"] == [
+    {"kind": "FQDNPolicy", "policy": "web/fe-out", "rule": "dns"}]
+  assert "egress FQDNPolicy web/fe-out (DNS)" in flows.format_flow(dns)
+
+def test_a_pod_no_fqdnpolicy_selects_is_unchanged():
+  c = fqdn_cluster()
+  c.fqdn_policies["web/fe-out"].spec["podSelector"] = {
+    "matchLabels": {"app": "nobody"}}
+  ev = flows.explain(event("10.244.1.10", "93.184.215.14", dst_port=443),
+                     flows.Directory(c, RECORDS))
+  assert ev["policies"] == {"egress": None}
+
+def test_the_command_says_how_to_turn_flow_records_on(capsys):
+  assert flows.cli([], get=lambda *a: {"enabled": False, "events": []}) == 1
+  err = capsys.readouterr().err
+  assert "flow-records" in err
+  assert ("observability.md#seeing-flows-which-connections-pods-make"
+          in err)
+
 def test_the_nodes_own_traffic_is_the_host_rule():
   d = flows.Directory(cluster(), RECORDS)
   rule = f"allow if ident(pkt.src_ip, ipcache) == {ids.HOST}"

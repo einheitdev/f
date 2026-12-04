@@ -279,7 +279,11 @@ def test_the_command_filters_and_speaks_json():
 def test_the_command_says_when_drop_events_are_off(capsys):
   rc = drops.cli([], get=lambda *a: {"enabled": False, "events": []})
   assert rc == 1
-  assert "drop-events" in capsys.readouterr().err
+  err = capsys.readouterr().err
+  assert "drop-events" in err
+  # A page someone without a checkout can open.
+  assert "https://github.com/einheitdev/f/blob/" in err
+  assert "observability.md#seeing-drops-why-was-this-dropped" in err
 
 def test_the_command_says_when_the_agent_is_not_there(capsys):
   def down(*_a):

@@ -50,11 +50,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from f_agent import docs
 from f_agent import drops
 from f_agent import explain as explaining
 from f_agent import fdctl
+from f_agent import fqdn
 from f_agent import metrics
 from f_agent import oracle
+from f_agent import translate
 
 LOG = logging.getLogger("f-agent")
 
@@ -183,6 +186,51 @@ class Directory:
     ns = subject["namespace"]
     return [{"policy": f"{ns}/{name}", "rule": rule} for name, rule in got]
 
+  def fqdn_allowing(self, subject, other, proto, port):
+    """(the FQDNPolicies that select pod `subject`, the rules of theirs
+    that let it send to `other` on proto/port), the rules as
+    [{"kind": "FQDNPolicy", "policy": "ns/name", "rule": i, "names":
+    [pattern, ...]}] -- a rule's names, as written: which of them DNS
+    gave this address for is not recorded. A rule allows an address
+    outside the cluster only; every selected pod may ask DNS (port 53),
+    `"rule": "dns"`."""
+    policies = getattr(self.cluster, "fqdn_policies", None) or {}
+    if not policies or subject["kind"] != "pod":
+      return [], []
+    pod = self.cluster.pods.get(f"{subject['namespace']}/{subject['name']}")
+    if pod is None:
+      return [], []
+    key = self.cluster.identity_key(pod)
+    selecting, rules = [], {}
+    warnings = []
+    for policy in sorted(policies.values(), key=lambda p: p.key):
+      spec = policy.spec if isinstance(policy.spec, dict) else {}
+      if not translate.PodSel.make(
+          policy.namespace, spec.get("podSelector") or {}).matches(key):
+        continue
+      selecting.append(policy.key)
+      if port == fqdn.DNS_PORT and proto in ("tcp", "udp"):
+        rules[(policy.key, "dns")] = []
+      if other["kind"] != "external":
+        continue
+      for t in fqdn.terms_for(policy, translate.PodSel.make, warnings):
+        if t.proto not in (None, proto):
+          continue
+        if t.port is not None and not (
+            t.port <= port <= (t.end_port or t.port)):
+          continue
+        index = int(t.origin[1].split("[", 1)[1].rstrip("]"))
+        names = rules.setdefault((policy.key, index), [])
+        if t.pattern not in names:
+          names.append(t.pattern)
+    out = []
+    for (name, rule), names in rules.items():
+      entry = {"kind": "FQDNPolicy", "policy": name, "rule": rule}
+      if rule != "dns":
+        entry["names"] = sorted(names)
+      out.append(entry)
+    return selecting, out
+
 def explain(event, directory):
   """One of fd's flow records with its ends, its Service, the rule that
   admitted it and the NetworkPolicies that allowed it.
@@ -208,8 +256,13 @@ def explain(event, directory):
   # FirewallPolicy's) is named by its text.
   if kind == "admit":
     if hook == "tc_ingress" and src["kind"] == "pod":
-      policies["egress"] = directory.allowing(src, dst, "Egress", proto,
-                                              port, family)
+      allowed = directory.allowing(src, dst, "Egress", proto, port, family)
+      # An FQDNPolicy isolates its pods for egress as a NetworkPolicy
+      # does, and allows by name: the flow names it and its names.
+      selecting, by_name = directory.fqdn_allowing(src, dst, proto, port)
+      if selecting and allowed != "?":
+        allowed = list(allowed or []) + by_name
+      policies["egress"] = allowed
     if dst["kind"] == "pod":
       policies["ingress"] = directory.allowing(dst, src, "Ingress", proto,
                                                port, family)
@@ -251,6 +304,16 @@ def _end(who):
 def _hostport(address, port):
   return f"[{address}]:{port}" if ":" in address else f"{address}:{port}"
 
+def policy_text(p):
+  """One allowing rule in words: `ns/name[i]` for a NetworkPolicy's,
+  `FQDNPolicy ns/name[i] (example.com)` for an FQDNPolicy's."""
+  if p.get("kind") != "FQDNPolicy":
+    return f"{p['policy']}[{p['rule']}]"
+  if p["rule"] == "dns":
+    return f"FQDNPolicy {p['policy']} (DNS)"
+  return (f"FQDNPolicy {p['policy']}[{p['rule']}] "
+          f"({', '.join(p.get('names') or ())})")
+
 def _allowed_text(direction, value):
   if value is None:
     return f"{direction} open"
@@ -258,8 +321,7 @@ def _allowed_text(direction, value):
     return f"{direction} ?"
   if not value:
     return f"{direction} by none"
-  return f"{direction} " + ",".join(
-    f"{p['policy']}[{p['rule']}]" for p in value)
+  return f"{direction} " + ", ".join(policy_text(p) for p in value)
 
 def format_flow(ev):
   """One explained flow as a line of `f-agent flows`."""
@@ -350,8 +412,7 @@ def otlp_record(ev, observed_ns):
     elif v == "?":
       a.add(f"f.policies.{d}", "?")
     else:
-      a.add(f"f.policies.{d}", ",".join(
-        f"{p['policy']}[{p['rule']}]" for p in v))
+      a.add(f"f.policies.{d}", ", ".join(policy_text(p) for p in v))
   a.add("f.policy_match", ev.get("policy_match"))
   return {
     "timeUnixNano": str(int(ev["time"] * 1e9)),
@@ -647,8 +708,10 @@ def cli(argv=None, out=sys.stdout, get=fetch, sleep=time.sleep):
     return 2
   if not reply.get("enabled"):
     print("f-agent flows: flow records are off on this node; set "
-          "flow-records: \"on\" in the f-cni-config ConfigMap "
-          "(docs/observability.md)", file=sys.stderr)
+          "flow-records: \"on\" in the f-cni-config ConfigMap ("
+          + docs.url("observability.md",
+                     "seeing-flows-which-connections-pods-make") + ")",
+          file=sys.stderr)
     return 1
 
   def keep(rows):
