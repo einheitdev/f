@@ -75,6 +75,79 @@ TEST(ConntrackGcTest, SetStateUpdatesGcInterval) {
   EXPECT_EQ(mgr.gc_interval_s, 60);
 }
 
+// ============================================================
+// The state byte: what the GC and a listing make of each value
+// ============================================================
+
+TEST(ConnStateTest, TheBitsAreTheDatapaths) {
+  // fwl/fwl/emitter.py CT_* and fwl/fwl/interpreter.py say the same;
+  // fwl/tests/unit/test_ct_state.py reads this header to hold them.
+  EXPECT_EQ(kConnTracked, 0x01);
+  EXPECT_EQ(kConnRetiredFinReverse, 0x02);
+  EXPECT_EQ(kConnReset, 0x04);
+  EXPECT_EQ(kConnUndelivered, 0x08);
+  EXPECT_EQ(kConnFinForward, 0x10);
+  EXPECT_EQ(kConnFinReverse, 0x20);
+  // No two share a bit, and the tracked bit is no FIN.
+  EXPECT_EQ(kConnTracked & kConnFinBoth, 0);
+  EXPECT_EQ(kConnRetiredFinReverse & kConnFinBoth, 0);
+}
+
+TEST(ConnStateTest, ClosedIsBothFinsOrAReset) {
+  struct Case {
+    uint8_t state;
+    bool closed;
+  };
+  const Case cases[] = {
+      // Fresh, as the datapath makes an entry (and a 0 nobody makes).
+      {kConnTracked, false},
+      {0x00, false},
+      // One FIN, either side: half closed, still open.
+      {kConnTracked | kConnFinForward, false},
+      {kConnTracked | kConnFinReverse, false},
+      // Both: closed.
+      {kConnTracked | kConnFinBoth, true},
+      // A RST, alone or with anything.
+      {kConnTracked | kConnReset, true},
+      {kConnTracked | kConnReset | kConnFinReverse, true},
+      // Undelivered changes nothing.
+      {kConnTracked | kConnUndelivered, false},
+      {kConnTracked | kConnUndelivered | kConnFinReverse, false},
+      {kConnTracked | kConnUndelivered | kConnFinBoth, true},
+      // What 0.11 left in the map: 0x01 on every entry, 0x02 on the
+      // other side's FIN. Never closed, whatever it meant.
+      {0x03, false},
+      {0x0b, false},
+      {0x02, false},
+      // A 0.11 entry the new datapath then saw both FINs on.
+      {0x03 | kConnFinBoth, true},
+  };
+  for (const auto& c : cases) {
+    EXPECT_EQ(ConnClosed(c.state), c.closed)
+        << "state 0x" << std::hex << static_cast<int>(c.state);
+  }
+}
+
+TEST(ConnStateTest, TheListingNamesTheConnectionNotAPacket) {
+  // Through 0.11 the listing read the byte as a packet's
+  // classification: a fresh entry said `established` only because
+  // 0x01 happened to be its number, and 0x03 said `invalid`.
+  EXPECT_STREQ(ConnStateLabel(kConnTracked), "established");
+  EXPECT_STREQ(ConnStateLabel(kConnTracked | kConnUndelivered),
+               "established");
+  EXPECT_STREQ(ConnStateLabel(kConnTracked | kConnFinForward),
+               "half-closed");
+  EXPECT_STREQ(ConnStateLabel(kConnTracked | kConnFinReverse),
+               "half-closed");
+  EXPECT_STREQ(ConnStateLabel(kConnTracked | kConnFinBoth), "closed");
+  EXPECT_STREQ(ConnStateLabel(kConnTracked | kConnReset), "reset");
+  EXPECT_STREQ(
+      ConnStateLabel(kConnTracked | kConnReset | kConnFinBoth), "reset");
+  // An older datapath's entries.
+  EXPECT_STREQ(ConnStateLabel(0x03), "established");
+  EXPECT_STREQ(ConnStateLabel(0x07), "reset");
+  EXPECT_STREQ(ConnStateLabel(0x00), "established");
+}
 
 // ============================================================
 // Session teardown, against a real map
@@ -87,10 +160,10 @@ TEST(ConntrackGcTest, SetStateUpdatesGcInterval) {
 // most of why the table filled and why `set conntrack timeout`
 // existed as a workaround.
 //
-// The datapath sets one `state` bit per direction on a FIN and
-// deletes the entry outright on a RST. This half is what the daemon
-// does with that: a connection both ends have finished with is
-// reaped in seconds rather than minutes.
+// The datapath sets one `state` bit per direction on a FIN and marks
+// the entry on a RST. This half is what the daemon does with that: a
+// connection both ends have finished with is reaped in seconds rather
+// than minutes.
 
 class ConntrackTeardownTest : public ::testing::Test {
  protected:
@@ -140,8 +213,8 @@ TEST_F(ConntrackTeardownTest, AClosedEntryGoesLongBeforeTheIdleOne) {
   constexpr uint64_t kSec = 1'000'000'000ULL;
   // Both idle for 60 s: past the 10 s closed timeout, nowhere near
   // the 300 s idle one.
-  auto open_conn = Insert(1000, 0, 1 * kSec);
-  auto closed = Insert(1001, kConnFinBoth, 1 * kSec);
+  auto open_conn = Insert(1000, kConnTracked, 1 * kSec);
+  auto closed = Insert(1001, kConnTracked | kConnFinBoth, 1 * kSec);
 
   const uint32_t evicted = mgr.RunGc(61 * kSec);
   EXPECT_EQ(evicted, 1u);
@@ -153,9 +226,51 @@ TEST_F(ConntrackTeardownTest, OneFinIsNotAClose) {
   // Half-close is legal and the connection keeps carrying data the
   // other way. Reaping on a single FIN would cut it.
   constexpr uint64_t kSec = 1'000'000'000ULL;
-  auto half = Insert(1002, kConnFinForward, 1 * kSec);
+  auto half = Insert(1002, kConnTracked | kConnFinForward, 1 * kSec);
   mgr.RunGc(61 * kSec);
   EXPECT_TRUE(Exists(half));
+}
+
+TEST_F(ConntrackTeardownTest, AHalfClosedEntryKeepsTheIdleTimeout) {
+  // The other side's FIN alone, on an entry as the datapath makes it.
+  // Through 0.11 an entry was made with 0x01, which was also the
+  // opening side's FIN, so this one read closed and a half-closed
+  // connection quiet for 10 s was reaped.
+  constexpr uint64_t kSec = 1'000'000'000ULL;
+  auto fresh = Insert(1012, kConnTracked, 1 * kSec);
+  auto half = Insert(1013, kConnTracked | kConnFinReverse, 1 * kSec);
+  auto opener = Insert(1014, kConnTracked | kConnFinForward, 1 * kSec);
+  EXPECT_EQ(mgr.RunGc(61 * kSec), 0u);
+  EXPECT_TRUE(Exists(fresh)) << "a fresh entry was reaped as closed";
+  EXPECT_TRUE(Exists(half)) << "a half-closed flow was reaped";
+  EXPECT_TRUE(Exists(opener));
+  EXPECT_EQ(mgr.last_closed, 0u);
+  // And the idle timeout still reaps it.
+  EXPECT_EQ(mgr.RunGc(400 * kSec), 3u);
+}
+
+TEST_F(ConntrackTeardownTest, AnOlderDatapathsEntryIsNeverReapedEarly) {
+  // `conntrack` outlives a reload and an fd upgrade in its pin. An
+  // entry 0.11 made and saw the other side's FIN on reads 0x03; it is
+  // indistinguishable from one both sides closed, so it keeps the idle
+  // timeout: longer than it might have lived, never shorter.
+  constexpr uint64_t kSec = 1'000'000'000ULL;
+  auto old_half = Insert(1015, kConnTracked | kConnRetiredFinReverse,
+                         1 * kSec);
+  EXPECT_EQ(mgr.RunGc(61 * kSec), 0u);
+  EXPECT_TRUE(Exists(old_half));
+  EXPECT_EQ(mgr.RunGc(400 * kSec), 1u);
+}
+
+TEST_F(ConntrackTeardownTest, UndeliveredChangesNothing) {
+  constexpr uint64_t kSec = 1'000'000'000ULL;
+  auto open_conn =
+      Insert(1016, kConnTracked | kConnUndelivered, 1 * kSec);
+  auto closed = Insert(
+      1017, kConnTracked | kConnUndelivered | kConnFinBoth, 1 * kSec);
+  EXPECT_EQ(mgr.RunGc(61 * kSec), 1u);
+  EXPECT_TRUE(Exists(open_conn));
+  EXPECT_FALSE(Exists(closed));
 }
 
 TEST_F(ConntrackTeardownTest, AClosedEntrySurvivesItsGracePeriod) {
@@ -164,14 +279,14 @@ TEST_F(ConntrackTeardownTest, AClosedEntrySurvivesItsGracePeriod) {
   // ACK read INVALID -- a firewall dropping the last packet of every
   // clean close.
   constexpr uint64_t kSec = 1'000'000'000ULL;
-  auto closed = Insert(1003, kConnFinBoth, 1 * kSec);
+  auto closed = Insert(1003, kConnTracked | kConnFinBoth, 1 * kSec);
   EXPECT_EQ(mgr.RunGc(6 * kSec), 0u);
   EXPECT_TRUE(Exists(closed));
 }
 
 TEST_F(ConntrackTeardownTest, AResetFlowIsReapedEarlyToo) {
   constexpr uint64_t kSec = 1'000'000'000ULL;
-  auto reset = Insert(1010, kConnReset, 1 * kSec);
+  auto reset = Insert(1010, kConnTracked | kConnReset, 1 * kSec);
   EXPECT_EQ(mgr.RunGc(61 * kSec), 1u);
   EXPECT_FALSE(Exists(reset));
 }
@@ -184,7 +299,7 @@ TEST_F(ConntrackTeardownTest, ASpoofedResetCannotKillALiveFlow) {
   // reaped only once they are ALSO idle, so traffic that keeps
   // flowing keeps the entry.
   constexpr uint64_t kSec = 1'000'000'000ULL;
-  auto flow = Insert(1011, kConnReset, 100 * kSec);
+  auto flow = Insert(1011, kConnTracked | kConnReset, 100 * kSec);
   // Still busy: last seen a second ago, well inside the closed
   // grace period.
   EXPECT_EQ(mgr.RunGc(101 * kSec), 0u);
@@ -196,9 +311,9 @@ TEST_F(ConntrackTeardownTest, TheClosedCountIsReported) {
   // from one that is mostly live ones, and `show conntrack` could
   // not tell them apart.
   constexpr uint64_t kSec = 1'000'000'000ULL;
-  Insert(1004, kConnFinBoth, 100 * kSec);
-  Insert(1005, kConnFinBoth, 100 * kSec);
-  Insert(1006, 0, 100 * kSec);
+  Insert(1004, kConnTracked | kConnFinBoth, 100 * kSec);
+  Insert(1005, kConnTracked | kConnFinBoth, 100 * kSec);
+  Insert(1006, kConnTracked, 100 * kSec);
   mgr.RunGc(101 * kSec);
   EXPECT_EQ(mgr.last_closed, 2u);
   EXPECT_EQ(mgr.GetState()["closed"].get<uint32_t>(), 2u);
@@ -206,7 +321,7 @@ TEST_F(ConntrackTeardownTest, TheClosedCountIsReported) {
 
 TEST_F(ConntrackTeardownTest, TheIdleTimeoutStillAppliesToOpenFlows) {
   constexpr uint64_t kSec = 1'000'000'000ULL;
-  auto old_conn = Insert(1007, 0, 1 * kSec);
+  auto old_conn = Insert(1007, kConnTracked, 1 * kSec);
   EXPECT_EQ(mgr.RunGc(400 * kSec), 1u);
   EXPECT_FALSE(Exists(old_conn));
 }
@@ -276,9 +391,9 @@ TEST_F(Conntrack6GcTest, AnIpv6OnlyMapIsSweptWithNoIpv4Map) {
 
 TEST_F(Conntrack6GcTest, ClosedIpv6FlowsGoEarlyAndAreCounted) {
   constexpr uint64_t kSec = 1'000'000'000ULL;
-  auto closed = Insert(2002, kConnFinBoth, 1 * kSec);
-  auto reset = Insert(2003, kConnReset, 1 * kSec);
-  auto open_conn = Insert(2004, 0, 1 * kSec);
+  auto closed = Insert(2002, kConnTracked | kConnFinBoth, 1 * kSec);
+  auto reset = Insert(2003, kConnTracked | kConnReset, 1 * kSec);
+  auto open_conn = Insert(2004, kConnTracked, 1 * kSec);
   EXPECT_EQ(mgr.RunGc(61 * kSec), 2u);
   EXPECT_FALSE(Exists(closed));
   EXPECT_FALSE(Exists(reset));

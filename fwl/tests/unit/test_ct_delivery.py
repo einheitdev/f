@@ -97,7 +97,8 @@ class TestTheCorpus:
     real = interpreter.ConntrackTable.state_for
     monkeypatch.setattr(
       interpreter.ConntrackTable, "state_for",
-      lambda self, packet, v6=False, hook=None: real(self, packet, v6))
+      lambda self, packet, v6=False, hook=None, mark=False:
+        real(self, packet, v6, mark=mark))
     assert _run(path)["interpreter"] == "fail"
 
   @pytest.mark.parametrize("path", _CASES, ids=lambda p: p.stem)

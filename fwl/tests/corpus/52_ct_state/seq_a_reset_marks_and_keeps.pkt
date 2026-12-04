@@ -1,0 +1,34 @@
+name: "a RST marks the entry and keeps it; a FIN beside it is its own bit"
+# A RST is a mark, never a deletion (the datapath checks no sequence
+# numbers, so a blind RST must not end a flow): the next segment is
+# still established. fd's GC reaps a reset entry once it is idle.
+source_fw: |
+  @xdp(eth0)
+  allow if conntrack(pkt).state == established
+  allow if pkt.proto == tcp and pkt.tcp.syn and pkt.dst_port == 443
+  default drop
+sequence:
+  - name: "the SYN opens the flow"
+    builder: tcp(src_ip="10.0.0.1", dst_ip="10.0.0.2", src_port=40002, dst_port=443, syn=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40002, dst_port: 443, state: [tracked] }
+  - name: "the server's RST: reset, nothing else"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="10.0.0.1", src_port=443, dst_port=40002, rst=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40002, dst_port: 443, state: [tracked, reset] }
+  - name: "the client's next segment is still established"
+    builder: tcp(src_ip="10.0.0.1", dst_ip="10.0.0.2", src_port=40002, dst_port=443, ack=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40002, dst_port: 443, state: [tracked, reset] }
+  - name: "the client's FIN adds its own bit"
+    builder: tcp(src_ip="10.0.0.1", dst_ip="10.0.0.2", src_port=40002, dst_port=443, fin=true, ack=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40002, dst_port: 443, state: [tracked, reset, fin_forward] }

@@ -1,0 +1,59 @@
+name: "undelivered is its own bit: FINs mark beside it, and delivery clears only it"
+# A pod's @tc_ingress makes the entry undelivered (0x08). The sender's
+# FIN at its own @tc_ingress marks fin_forward beside it; the same FIN
+# at the destination's @tc_egress is a miss there (the forward key of
+# an undelivered entry) and marks nothing. Delivering the flow clears
+# 0x08 and nothing else, and a reply's FIN marks fin_reverse.
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state == established
+  allow
+
+  @tc_egress(pods)
+  allow if conntrack(pkt).state == established
+  drop if conntrack(pkt).state == invalid
+  allow
+
+hook: tc_ingress
+endpoint_ident: 1000
+endpoint_addrs: ["10.244.0.10"]
+
+sequence:
+  - name: "the SYN leaves the client: tracked and undelivered"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 10.244.0.10, dst_ip: 10.244.0.20, src_port: 40000, dst_port: 80, state: [tracked, undelivered] }
+  - name: "a FIN leaves the client: fin_forward beside undelivered"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=80, fin=true, ack=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 10.244.0.10, dst_ip: 10.244.0.20, src_port: 40000, dst_port: 80, state: [tracked, undelivered, fin_forward] }
+  - name: "the FIN where it is delivered: invalid, and no mark"
+    hook: tc_egress
+    endpoint_ident: 2000
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=80, fin=true, ack=true)
+    expected:
+      bpf_action: drop
+      conntrack:
+        - { proto: tcp, src_ip: 10.244.0.10, dst_ip: 10.244.0.20, src_port: 40000, dst_port: 80, state: [tracked, undelivered, fin_forward] }
+  - name: "the SYN is delivered: undelivered cleared, fin_forward kept"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 10.244.0.10, dst_ip: 10.244.0.20, src_port: 40000, dst_port: 80, state: [tracked, fin_forward] }
+  - name: "the server's FIN leaves its pod: closed"
+    hook: tc_ingress
+    endpoint_ident: 2000
+    endpoint_addrs: ["10.244.0.20"]
+    builder: tcp(src_ip="10.244.0.20", dst_ip="10.244.0.10", src_port=80, dst_port=40000, fin=true, ack=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 10.244.0.10, dst_ip: 10.244.0.20, src_port: 40000, dst_port: 80, state: [tracked, fin_forward, fin_reverse] }

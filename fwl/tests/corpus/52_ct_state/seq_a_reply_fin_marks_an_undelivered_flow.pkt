@@ -1,0 +1,33 @@
+name: "a reply's FIN delivered to the client marks an undelivered flow"
+# The reverse key is probed as always at a @tc_egress, undelivered or
+# not, and its hit marks the reply's direction.
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state == established
+  allow
+
+  @tc_egress(pods)
+  allow if conntrack(pkt).state == established
+  drop if conntrack(pkt).state == invalid
+  allow
+
+hook: tc_ingress
+endpoint_ident: 1000
+endpoint_addrs: ["10.244.0.10"]
+
+sequence:
+  - name: "the SYN leaves the client"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40001, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 10.244.0.10, dst_ip: 10.244.0.20, src_port: 40001, dst_port: 80, state: [tracked, undelivered] }
+  - name: "a FIN back to the client is established, and marks fin_reverse"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.0.20", dst_ip="10.244.0.10", src_port=80, dst_port=40001, fin=true, ack=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 10.244.0.10, dst_ip: 10.244.0.20, src_port: 40001, dst_port: 80, state: [tracked, undelivered, fin_reverse] }

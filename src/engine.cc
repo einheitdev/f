@@ -97,16 +97,6 @@ auto ProtoName(uint8_t proto) -> std::string {
   }
 }
 
-auto CtStateName(uint8_t state) -> std::string {
-  switch (state) {
-    case 0: return "new";
-    case 1: return "established";
-    case 2: return "related";
-    case 3: return "invalid";
-    default: return std::to_string(state);
-  }
-}
-
 auto Ipv4Str(uint32_t netorder) -> std::string {
   char buf[INET_ADDRSTRLEN] = {};
   inet_ntop(AF_INET, &netorder, buf, sizeof(buf));
@@ -652,7 +642,11 @@ auto HandleRequest(Engine& e, const std::string& req_str)
                 {"dst", Ipv4Str(next.dst_addr)},
                 {"src_port", next.src_port},
                 {"dst_port", next.dst_port},
-                {"state", CtStateName(val.state & ~kConnUndelivered)},
+                // What the entry's `state` bits say of the connection
+                // (ConnStateLabel), never a packet's classification:
+                // every entry listed is one a packet reads established.
+                {"state", ConnStateLabel(val.state)},
+                {"delivered", (val.state & kConnUndelivered) == 0},
                 {"packets", val.packets},
                 {"last_seen_ns", val.last_seen_ns},
             });

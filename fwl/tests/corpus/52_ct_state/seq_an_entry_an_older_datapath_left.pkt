@@ -1,0 +1,34 @@
+name: "an entry an older datapath left is read as it always was"
+# `conntrack` outlives a policy reload and an fd upgrade (it is adopted
+# from its pin). Through 0.11 every entry was made with 0x01 and the
+# other side's FIN set 0x02: this entry, as 0.11 left it, has seen the
+# server's FIN. It reads established, its new marks go beside the old
+# ones, and 0x02 is left as it is -- fd's GC ignores it (see
+# tests/test_conntrack.cc), so it can only make the entry live longer.
+source_fw: |
+  @xdp(eth0)
+  allow if conntrack(pkt).state == established
+  default drop
+state:
+  conntrack:
+    - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40005, dst_port: 80, state: [tracked, 0x02] }
+    - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40006, dst_port: 80, state: 0x01 }
+sequence:
+  - name: "the client's segment is established"
+    builder: tcp(src_ip="10.0.0.1", dst_ip="10.0.0.2", src_port=40005, dst_port=80, ack=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40005, dst_port: 80, state: [tracked, 0x02] }
+  - name: "the client's FIN goes beside the old mark"
+    builder: tcp(src_ip="10.0.0.1", dst_ip="10.0.0.2", src_port=40005, dst_port=80, fin=true, ack=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40005, dst_port: 80, state: [tracked, 0x02, fin_forward] }
+  - name: "an old open entry: the server's FIN half-closes it, no more"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="10.0.0.1", src_port=80, dst_port=40006, fin=true, ack=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40006, dst_port: 80, state: [tracked, fin_reverse] }

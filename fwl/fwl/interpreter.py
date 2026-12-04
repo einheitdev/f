@@ -485,13 +485,34 @@ def _icmp6_inner_key(packet: dict[str, Any]) -> tuple | None:
   )
 
 
+# The bits of a conntrack entry's `state` byte, written out here rather
+# than imported from the emitter (the oracle-independence rule,
+# F_DEVELOPMENT_METHODOLOGY.md:307-311). FWL_V04_SPEC.md § Conntrack,
+# "The state byte".
+#
+# Every entry has CT_TRACKED from the moment it is made; it carries no
+# other meaning. 0x02 is retired: an older datapath's FIN from the
+# other side, which nothing sets now.
+CT_TRACKED = 0x01
+CT_RESET = 0x04
+CT_UNDELIVERED = 0x08
+CT_FIN_FORWARD = 0x10
+CT_FIN_REVERSE = 0x20
+
+
 class ConntrackTable:
-  """Mutable set of forward 5-tuple keys, the interpreter's CT state.
+  """Conntrack entries by forward 5-tuple key, the interpreter's CT state.
 
   A connection is ESTABLISHED when the packet's forward key or its
   reverse (src/dst and sport/dport swapped) is present — matching the
   BPF lookup's forward-then-reverse probe. `create` adds the forward
   key, the side effect an allowed NEW packet produces.
+
+  Each entry carries the `state` byte the BPF map's value does: `create`
+  makes it `CT_TRACKED`, and `state_for(..., mark=True)` -- what a
+  program that reads conntrack state does on every hit -- adds a TCP
+  FIN's direction (`CT_FIN_FORWARD` on a hit on the entry's own key,
+  `CT_FIN_REVERSE` on its reverse) and a RST (`CT_RESET`).
 
   An ICMP error is RELATED when the datagram it CARRIES names a tracked
   flow, forward or reverse. Nothing is created or refreshed for it: an
@@ -505,16 +526,27 @@ class ConntrackTable:
   admission is what delivers it. `hook` is the block's kind; None (an
   XDP block, a NAT anchor) is neither tc hook.
   """
-  def __init__(self, entries=None):
-    self._fwd: set[tuple] = set(entries or ())
-    self._undelivered: set[tuple] = set()
+  def __init__(self, entries=None, states=None):
+    """`entries`: forward keys present at the start, each `CT_TRACKED`;
+    `states`: {key: state byte} for entries that start otherwise (an
+    entry an older datapath left in a pinned map, say)."""
+    self._fwd: dict[tuple, int] = {k: CT_TRACKED for k in entries or ()}
+    self._fwd.update(states or {})
 
-  def state_for(self, packet: dict[str, Any],
-                v6: bool = False, hook: str | None = None) -> ast.CtState:
+  def entries(self) -> dict[tuple, int]:
+    """Every entry's `state` byte, by forward key."""
+    return dict(self._fwd)
+
+  def state_for(self, packet: dict[str, Any], v6: bool = False,
+                hook: str | None = None, mark: bool = False) -> ast.CtState:
     """Classify `packet` against the current table, as `hook` sees it.
 
     `v6`: the program tracks IPv6 flows (`_tracks_v6`); otherwise an
     IPv6 frame is NEW whatever the table holds.
+
+    `mark`: the program reads conntrack state, so its probe is in the
+    packet path and leaves a TCP FIN's or RST's mark on the entry it
+    hits.
     """
     key = _ct_key(packet, v6)
     if key is None:
@@ -522,8 +554,14 @@ class ConntrackTable:
     proto, src, dst, sport, dport = key
     rev = (proto, dst, src, dport, sport)
     fwd = key in self._fwd and not (
-      hook == ast.HOOK_TC_EGRESS and key in self._undelivered)
-    if fwd or rev in self._fwd:
+      hook == ast.HOOK_TC_EGRESS and self._fwd[key] & CT_UNDELIVERED)
+    hit = key if fwd else rev if rev in self._fwd else None
+    if hit is not None:
+      if mark and proto == "tcp":
+        if packet.get("fin", False):
+          self._fwd[hit] |= CT_FIN_FORWARD if fwd else CT_FIN_REVERSE
+        if packet.get("rst", False):
+          self._fwd[hit] |= CT_RESET
       return ast.CtState.ESTABLISHED
     if packet.get("ether_type") == 0x86DD:
       inner = _icmp6_inner_key(packet)
@@ -554,11 +592,11 @@ class ConntrackTable:
       return False
     if key in self._fwd:
       if hook == ast.HOOK_TC_EGRESS:
-        self._undelivered.discard(key)
+        self._fwd[key] &= ~CT_UNDELIVERED
       return False
-    self._fwd.add(key)
+    self._fwd[key] = CT_TRACKED
     if hook == ast.HOOK_TC_INGRESS:
-      self._undelivered.add(key)
+      self._fwd[key] |= CT_UNDELIVERED
     return True
 
 
@@ -1204,7 +1242,7 @@ def _evaluate_policy(
   track6 = _tracks_v6(program)
   ct = conntrack if conntrack is not None else ConntrackTable()
   hook = program.hook.kind
-  ct_state = ct.state_for(packet, track6, hook)
+  ct_state = ct.state_for(packet, track6, hook, mark=uses_ct)
   # pkt.zone's constant value is the @xdp block's zone (the hook
   # argument); works for a Program (delegates to programs[0]) or a
   # ZoneProgram passed directly by the cross-zone runner (v0.4 § 6.4).

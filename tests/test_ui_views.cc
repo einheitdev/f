@@ -663,4 +663,20 @@ TEST(UnreachableBeforeAsking, AnExistingSocketOrATcpAddressIsAsked) {
   EXPECT_EQ(UnreachableBeforeAsking("tcp://127.0.0.1:5555"), "");
 }
 
+TEST(ConntrackView, AHalfClosedConnectionIsStillALiveOne) {
+  // fd names an entry by what its state bits say of the connection
+  // (f::ConnStateLabel); one side's FIN leaves the other carrying
+  // traffic, so it is drawn as the open connection it is.
+  auto v = DecorateConntrack(json::array({
+      {{"state", "established"}},
+      {{"state", "half-closed"}},
+      {{"state", "closed"}},
+      {{"state", "reset"}},
+  }));
+  EXPECT_EQ(v[0]["state_semantic"], "good");
+  EXPECT_EQ(v[1]["state_semantic"], "good");
+  EXPECT_EQ(v[2]["state_semantic"], "warn");
+  EXPECT_EQ(v[3]["state_semantic"], "warn");
+}
+
 }  // namespace einheit::adapters::fw

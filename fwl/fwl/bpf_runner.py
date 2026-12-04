@@ -87,6 +87,9 @@ class RunResult:
   # Direct server return: `fwl_dsr_stats` slots this run moved.
   dsr_deltas: dict[int, int] = field(default_factory=dict)
   nat_maps: dict[str, dict[bytes, bytes]] = field(default_factory=dict)
+  # Every entry of `conntrack` and `conntrack6` after the run (a
+  # sequence step), by map name. Empty for an object without them.
+  ct_maps: dict[str, dict[bytes, bytes]] = field(default_factory=dict)
   # Encapsulation: `fwl_tun_stats` slots this run moved, and the skb's
   # mark as the program left it (a tc run given a mark; None otherwise).
   tunnel_deltas: dict[int, int] = field(default_factory=dict)
@@ -847,6 +850,12 @@ def _load_and_run_seq(
           dump = dump_map(libbpf, obj, name)
           if dump is not None:
             nat_maps[name.decode()] = dump
+      ct_maps = {}
+      for name in (b"conntrack", b"conntrack6"):
+        dump = dump_map(
+          libbpf, _holder(libbpf, obj, objs, name.decode()), name)
+        if dump is not None:
+          ct_maps[name.decode()] = dump
       results.append(RunResult(
         action=action,
         counter_deltas=counter_deltas,
@@ -858,6 +867,7 @@ def _load_and_run_seq(
         masq_deltas=masq_deltas,
         dsr_deltas=dsr_deltas,
         nat_maps=nat_maps,
+        ct_maps=ct_maps,
         tunnel_deltas=tun_deltas,
         mark_out=mark_out,
         drop_events=list(drop_events),
