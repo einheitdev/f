@@ -24,8 +24,15 @@ spec:
       # f-agent's metrics (docs/observability.md), for a Prometheus that
       # discovers pods by these annotations. With the Prometheus
       # Operator, use the PodMonitor in docs/observability.md instead.
-      {{- if ne $metrics "0" }}
+      # f.einheit.dev/config-hash: the agents read f-cni-config only
+      # when they start, so a `helm upgrade` that changes a setting must
+      # roll them. The same hash `kubectl f install` stamps
+      # (kubectl-f/kubectl_f/install.py, config_hash): sha256 of the
+      # data as compact JSON with sorted keys, its first 16 hex digits.
       annotations:
+        {{- $cm := include (print $.Template.BasePath "/configmap.yaml") . | fromYaml }}
+        f.einheit.dev/config-hash: {{ $cm.data | default dict | toJson | sha256sum | trunc 16 | quote }}
+      {{- if ne $metrics "0" }}
         prometheus.io/scrape: "true"
         prometheus.io/port: {{ $metrics | quote }}
         prometheus.io/path: /metrics
