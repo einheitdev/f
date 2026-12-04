@@ -942,7 +942,8 @@ def format_check(c):
   elif c.embedded is not None:
     for (zone, hook), rules in c.embedded.blocks:
       n = sum(1 for r in rules if r.emitted is not None)
-      lines.append(f"  @{hook}({zone}): {n} rules in the node's policy")
+      lines.append(f"  @{hook}({zone}): {n} rule{'' if n == 1 else 's'} "
+                   "in the node's policy")
   return "\n".join(lines)
 
 def test_cli(argv=None, out=None, err=None, stdin=None, checker=check):

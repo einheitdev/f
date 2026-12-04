@@ -186,6 +186,7 @@ def explain(event, directory):
     "policies": policies,
     "zone": event.get("zone", ""),
     "hook": event.get("hook", ""),
+    "where": where(event.get("zone", ""), event.get("hook", ""), src, dst),
     "rule_index": index,
     "line": event.get("line", 0),
     "endpoint": event.get("endpoint", ""),
@@ -202,6 +203,17 @@ def explain(event, directory):
     "policy_id": event.get("policy_id", 0),
     "policy_match": event.get("policy_match", "unknown"),
   }
+
+def where(zone, hook, src, dst):
+  """The hook a record names, said from the packet's way: `sent by
+  web/fe` for a pod veth's tc_ingress, `delivered to db/pg` for its
+  tc_egress (explain.hook_words)."""
+  pod = None
+  if hook == "tc_ingress" and src.get("kind") == "pod":
+    pod = _end(src)
+  elif hook == "tc_egress" and dst.get("kind") == "pod":
+    pod = _end(dst)
+  return explaining.hook_words(zone, hook, None, pod)
 
 def rule_id(hook, index):
   """`<hook>/<index>`, or `<hook>/default` for the block's default."""
@@ -229,7 +241,8 @@ def format_event(ev):
   return (f"{when}  {ev['direction']:<7} {_end(ev['src'])} -> "
           f"{_end(ev['dst'])}{port}/{ev['proto']}  "
           f"policy {ev['namespace'] or '-'}/{by}  "
-          f"({ev['zone']} {ev['hook']} rule {ev['rule_index']}{line})"
+          f"({ev['where']}: {ev['zone']} {ev['hook']} rule "
+          f"{ev['rule_index']}{line})"
           f"{other}")
 
 class DropWatcher:

@@ -142,7 +142,8 @@ def test_a_line_names_both_ends_and_the_policy():
   line = drops.format_event(drops.explain(
     event(EGRESS_RULE, "10.244.1.10", "10.244.2.11"), d))
   assert line == ("2025-12-01T10:00:00Z  egress  web/fe -> db/pg:5432/tcp"
-                  "  policy web/lock-fe  (pods tc_ingress rule 1, line 40)")
+                  "  policy web/lock-fe  (sent by web/fe: pods tc_ingress "
+                  "rule 1, line 40)")
 
 def test_a_drop_says_which_check_and_rule_and_compilation():
   d = drops.Directory(cluster(), RECORDS)
@@ -161,7 +162,8 @@ def test_a_record_of_another_compilation_says_so():
   line = drops.format_event(drops.explain(
     event("", "10.244.1.10", "10.244.2.11", line=0, policy_id=0xABCD,
           policy_match="differs"), d))
-  assert line.endswith("(pods tc_ingress rule 1) [policy 0x0000abcd, not "
+  assert line.endswith("(sent by web/fe: pods tc_ingress rule 1) [policy "
+                       "0x0000abcd, not "
                        "the running one: rule not named]")
 
 # -- the watcher -------------------------------------------------------------

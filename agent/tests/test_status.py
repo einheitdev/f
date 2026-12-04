@@ -48,11 +48,16 @@ def test_a_healthy_node_has_no_problems():
    "no podCIDR"),
   ({"policy": {"in_force": False, "stale_reason": "fwl refused",
                "not_in_force": ["web/a"]}}, "web/a"),
-  ({"services": {"unprogrammed": ["web/s"]}}, "1 Services"),
+  ({"services": {"unprogrammed": ["web/s"]}}, "1 Service is not"),
+  ({"services": {"unprogrammed": ["web/s", "web/t"]}}, "2 Services are"),
+  ({"firewall": {"refused": [{"name": "a"}]}}, "1 FirewallPolicy is not"),
   ({"wireguard": {"up": True, "peers": ["n2"], "expected": ["n2", "n3"]}},
    "no WireGuard peer for n3"),
   ({"wireguard": {"up": False, "peers": [], "expected": []}},
    "device is not up"),
+  ({"config": {"unknown_keys": ["flow-records"]}, "version": "0.11.0"},
+   "f-cni-config sets flow-records, which this agent (0.11.0) does not "
+   "know: it does nothing"),
 ])
 def test_each_fact_that_is_wrong_is_a_problem(over, needle):
   found = status.problems(healthy_doc(**over))
@@ -185,6 +190,8 @@ def test_a_pass_records_the_policy_and_services(setup):  # noqa: F811
   assert facts["policy"] == {"in_force": True, "network_policies": 0,
                              "stale_reason": None, "not_in_force": []}
   assert facts["services"] == {"total": 0, "unprogrammed": []}
+  assert facts["fqdn"] == {"policies": 0, "warnings": []}
+  assert facts["config"] == {"unknown_keys": []}
   # No CNI directory in this harness: said, not hidden.
   assert facts["cni"]["configured"] is False
   fd.refuse_batch = True
@@ -194,3 +201,37 @@ def test_a_pass_records_the_policy_and_services(setup):  # noqa: F811
   assert policy["in_force"] is False
   assert policy["not_in_force"] == ["web/fe"]
   assert "tables" in policy["stale_reason"]
+
+def test_unknown_config_keys_are_listed(tmp_path):
+  # A mounted ConfigMap: one file per key, and the kubelet's own
+  # `..data` and timestamped directory beside them.
+  for name in ("routing", "fd.yaml", "flow-recrods", "zz-new", "..data",
+               "..2026_12_04_10_00_00.1"):
+    (tmp_path / name).write_text("x")
+  assert agent_mod.unknown_config_keys(str(tmp_path)) == [
+    "flow-recrods", "zz-new"]
+  assert agent_mod.unknown_config_keys(str(tmp_path / "none")) == []
+
+def test_each_unknown_key_is_a_warning(caplog):
+  with caplog.at_level("WARNING", logger="f-agent"):
+    agent_mod.warn_unknown_config(["flow-records"], "0.11.0")
+  assert len(caplog.records) == 1
+  assert ("'flow-records' is not a setting f-agent 0.11.0 knows"
+          in caplog.records[0].getMessage())
+
+def test_the_config_dir_is_the_containers_setting(monkeypatch):
+  assert agent_mod.build_parser().parse_args([]).config_dir == (
+    "/etc/f-cni-config")
+  monkeypatch.setenv("F_CONFIG_DIR", "/x")
+  assert agent_mod.build_parser().parse_args([]).config_dir == "/x"
+
+def test_the_text_counts_the_policies():
+  doc = healthy_doc(node="n1", version="0.12.0", healthy=True,
+                    routing="native", encryption="none",
+                    policy={"in_force": True, "network_policies": 3},
+                    firewall={"policies": 2, "enforced": ["a"],
+                              "refused": [{"name": "b"}]},
+                    fqdn={"policies": 1})
+  text = status.format_text(doc)
+  assert ("3 NetworkPolicies, 1 FirewallPolicy in force and 1 refused, "
+          "1 FQDNPolicy") in text

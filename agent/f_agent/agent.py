@@ -90,6 +90,21 @@ RESOURCES = (
 # The resources whose CRD may not be installed: a 404 lists as empty.
 OPTIONAL = frozenset({"fqdnpolicies", "firewallpolicies"})
 
+# The f-cni-config keys this agent reads: the manifest hands each to the
+# agent or an init container as an environment variable
+# (agent/tests/test_manifest.py holds the two lists to each other;
+# kubectl-f's render.CONFIG_KEYS and the chart's list are the same).
+CONFIG_KEYS = (
+  "api-host", "api-port", "socket-lb", "nodeports", "nodeport-mode",
+  "masquerade", "cluster-cidrs", "masquerade6", "routing", "encryption",
+  "wireguard-port", "routes", "mtu", "ipv6", "pod-cidr-pool",
+  "pod-cidr-size", "proxy-healthz", "metrics-port", "metrics-address",
+  "drop-events", "flow-records", "flow-sample", "flow-otlp-endpoint",
+  "services-max", "dns-service", "dns-upstream",
+  "fqdn-ttl-min", "fqdn-ttl-max")
+# What else f-cni-config holds: fd's own configuration.
+CONFIG_FILES = ("fd.yaml",)
+
 # The informer kind of kube-system/f-identities (identity_informer).
 IDENTITIES = "identities"
 
@@ -560,6 +575,7 @@ class Agent:
     skipped = getattr(plan, "firewall_skipped", None) or {}
     self.firewall_health.observe(fw, skipped)
     self.state.set("firewall", firewall.facts(fw, skipped))
+    self.state.set("fqdn", fqdn.facts(cluster, plan))
     # IPv6 NodePorts and masquerade: the node's IPv6 InternalIP is the
     # uplink's too, and the source both translate an IPv6 packet to.
     config = self.rec.config
@@ -1321,6 +1337,10 @@ def build_parser():
                       "(the default; required by --routing tunnel) or "
                       "per node")
   p.add_argument("--state-dir", default="/var/lib/f/agent")
+  p.add_argument("--config-dir",
+                 default=env("F_CONFIG_DIR", "") or "/etc/f-cni-config",
+                 help="f-cni-config, mounted: its keys are listed to warn "
+                 "of one this agent does not know")
   p.add_argument("--table-dir", default="/var/lib/f/tables")
   p.add_argument("--compiled-dir", default="/var/lib/f/compiled")
   p.add_argument("--record-dir", default="/run/f/cni")
@@ -1558,6 +1578,29 @@ def seed_api(args, fd, numbers, environ=None, resolve=resolve_api_host):
   except (RuntimeError, fdctl.FdUnreachable) as exc:
     LOG.warning("api: cannot seed the kubernetes Service: %s", exc)
 
+def unknown_config_keys(config_dir):
+  """The keys of f-cni-config, mounted at `config_dir`, that this agent
+  does not read, sorted; [] where it is not mounted.
+
+  The settings reach the agent as environment variables, one per key
+  the manifest of its own release names, so a key it does not know --
+  one a newer release added, or a typo -- would do nothing, silently.
+  """
+  try:
+    names = os.listdir(config_dir)
+  except OSError:
+    return []
+  # A mounted ConfigMap's own bookkeeping: `..data` and its timestamps.
+  return sorted(n for n in names if not n.startswith("..")
+                and n not in CONFIG_KEYS and n not in CONFIG_FILES)
+
+def warn_unknown_config(keys, version, log=LOG):
+  """One WARNING per key `unknown_config_keys` found."""
+  for key in keys:
+    log.warning("f-cni-config: %r is not a setting f-agent %s knows; it "
+                "does nothing here (a setting of a newer f, or a typo)",
+                key, version)
+
 def _sa_namespace():
   """The service account's namespace, or kube-system."""
   try:
@@ -1778,6 +1821,8 @@ def main(argv=None):
       return 1
     return 0
   uninstall.clear_stale(args.run_dir)
+  unknown = unknown_config_keys(args.config_dir)
+  warn_unknown_config(unknown, node_status.agent_version())
   store = Store()
   numbers = svcs.Numbers(os.path.join(args.state_dir, "services.json"))
   if config.sockets:
@@ -1812,6 +1857,7 @@ def main(argv=None):
                 wg=wireguard.Device(args.wireguard_key, args.wireguard_port),
                 wg_publisher=wireguard.Publisher(client, args.node_name),
                 dsr_publisher=dsr.Publisher(client, args.node_name))
+  agent.state.set("config", {"unknown_keys": unknown})
   if args.pod_cidr_pool:
     LOG.info("podcidr: nodes without a podCIDR get a /%d of %s",
              args.pod_cidr_size, args.pod_cidr_pool)

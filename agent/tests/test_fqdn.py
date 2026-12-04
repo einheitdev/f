@@ -355,6 +355,22 @@ class TestExplain:
     assert data["isolated_by"] == ["FQDNPolicy shop/f0"]
     assert any("What DNS has told the pods is not modelled" in w
                for w in ex.caveats())
+    # The answer rests on DNS, and the headline says so, not DROPPED.
+    assert rep.headline.startswith(
+      "DEPENDS on DNS: shop/cli may send to 192.0.2.10 on tcp/443 only "
+      "while it holds a DNS answer giving that address for "
+      "www.example.com (FQDNPolicy shop/f0)")
+    assert rep.depends_on_dns == [{"policy": "shop/f0", "rule": "egress[0]",
+                                   "pattern": "www.example.com"}]
+
+  def test_a_port_no_fqdn_policy_allows_is_dropped(self):
+    c, ex = self._ex()
+    rep = ex.explain(explain.resolve(c, ["pod", "shop/cli"]),
+                     explain.resolve(c, ["192.0.2.10:80/tcp"]))
+    assert rep.verdict == "dropped" and not rep.depends_on_dns
+    assert rep.headline == (
+      "DROPPED by FQDNPolicy shop/f0 (egress of shop/cli): 192.0.2.10 on "
+      "tcp/80 is allowed by none of its rules")
 
   def test_dns_is_admitted_by_the_fqdn_policy(self):
     c, ex = self._ex()

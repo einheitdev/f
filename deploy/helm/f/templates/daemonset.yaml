@@ -457,6 +457,11 @@ spec:
               mountPath: /opt/cni/bin
             - name: tmp
               mountPath: /tmp
+            # f-cni-config whole: the settings come as the env above;
+            # the agent lists the keys to warn of one it does not know.
+            - name: config
+              mountPath: /etc/f-cni-config
+              readOnly: true
           {{- with .Values.resources.agent }}
           resources:
             {{- toYaml . | nindent 12 }}

@@ -44,6 +44,7 @@ import dataclasses
 import ipaddress
 import json
 import os
+import re
 import sys
 
 from f_agent import fqdn
@@ -432,6 +433,42 @@ def _resolve_service(cluster, key, port_t, proto, family):
   return End("svc", key, vips[0], None, sp.port, sp.protocol.lower())
 
 # ---------------------------------------------------------------------------
+# Hooks in the words of the packet's way
+# ---------------------------------------------------------------------------
+
+# A device the node has besides the pods' veths: what its two hooks are
+# to a packet crossing it.
+_DEVICE_WORDS = {
+  translate.UPLINK_ZONE: ("arriving on {node}'s uplink",
+                          "leaving by {node}'s uplink"),
+  translate.TUNNEL_ZONE: ("out of the tunnel on {node}",
+                          "into the tunnel on {node}"),
+  translate.WIREGUARD_ZONE: ("out of WireGuard on {node}",
+                             "into WireGuard on {node}"),
+}
+
+def hook_words(zone, hook, node=None, pod=None):
+  """Where a hook sits, said from the packet's way: `sent by <pod>`
+  for a pod's veth's tc_ingress, `delivered to <pod>` for its
+  tc_egress, `leaving by <node>'s uplink`, ...
+
+  A veth's hooks are named from the node's side, so tc_ingress is what
+  the pod sends and reads backwards to someone who thinks from the pod;
+  output a Kubernetes user reads says this, and keeps the hook's own
+  name for -v and --json.
+  """
+  if hook not in ("tc_ingress", "tc_egress"):
+    return f"{zone} {hook}"
+  ingress = hook == "tc_ingress"
+  if pod or zone == firewall.POD_ZONE:
+    who = pod or "a pod"
+    return f"sent by {who}" if ingress else f"delivered to {who}"
+  words = _DEVICE_WORDS.get(zone)
+  if words is None:
+    return f"{zone} {hook}"
+  return words[0 if ingress else 1].format(node=node or "the node")
+
+# ---------------------------------------------------------------------------
 # The walk
 # ---------------------------------------------------------------------------
 
@@ -460,11 +497,17 @@ class Hop:
   out: dict | None = None
   note: str = ""
 
+  @property
+  def where(self):
+    """The hook in the packet's words (`hook_words`)."""
+    return hook_words(self.zone, self.hook, self.node, self.pod)
+
   def to_json(self):
     """The hop as `--json` gives it."""
     d = dataclasses.asdict(self)
     d.pop("out")
     d.pop("inp")
+    d["where"] = self.where
     return d
 
 @dataclasses.dataclass
@@ -492,6 +535,12 @@ class Report:
   verdict: str
   caveats: list
   nodes: dict
+  # The answer in one line, first in the output (`Explainer.headline`).
+  headline: str = ""
+  # The FQDNPolicy rules that would admit the dropped packet while the
+  # pod holds a DNS answer for its destination: the verdict then rests
+  # on what DNS told the pod, which explain cannot see.
+  depends_on_dns: list = dataclasses.field(default_factory=list)
 
   def to_json(self):
     """The report as `--json` gives it."""
@@ -499,6 +548,7 @@ class Report:
       "from": dataclasses.asdict(self.src),
       "to": dataclasses.asdict(self.dst),
       "proto": self.proto, "port": self.port, "verdict": self.verdict,
+      "headline": self.headline, "depends_on_dns": self.depends_on_dns,
       "legs": [{"name": g.name, "outcome": g.outcome, "detail": g.detail,
                 "final": g.final,
                 "hops": [h.to_json() for h in g.hops]} for g in self.legs],
@@ -885,11 +935,143 @@ class Explainer:
         verdict = "reply misaddressed"
         legs[1].detail += (f"; the sender expects it from {expect}, so "
                            "its socket would not take it")
-    return Report(src=src, dst=dst, proto=proto, port=port, legs=legs,
-                  verdict=verdict, caveats=self.caveats(),
-                  nodes={n: {"exact": v.exact, "source": v.source,
-                             "policy_id": f"0x{self.state[n].policy_id:08x}"}
-                         for n, v in self.views.items()})
+    rep = Report(src=src, dst=dst, proto=proto, port=port, legs=legs,
+                 verdict=verdict, caveats=self.caveats(),
+                 nodes={n: {"exact": v.exact, "source": v.source,
+                            "policy_id": f"0x{self.state[n].policy_id:08x}"}
+                        for n, v in self.views.items()})
+    rep.headline, rep.depends_on_dns = self.headline(rep)
+    return rep
+
+  # -- the answer in one line ----------------------------------------------
+
+  def _name(self, address):
+    """An address as a person names it: a pod's key, `node NAME`, or
+    the address."""
+    kind, name, _node = self._place(address)
+    return {"pod": name, "node": f"node {name}"}.get(kind, str(address))
+
+  def headline(self, rep):
+    """(the verdict in one line, the FQDNPolicy rules it depends on).
+
+    `ALLOWED: ...` with what admitted it; `DROPPED by ...` naming the
+    FirewallPolicy rule, or the NetworkPolicies that isolate the pod and
+    what none of their rules admits; `DEPENDS on DNS: ...` when an
+    FQDNPolicy would admit the packet while the pod holds a DNS answer
+    for its destination, which explain cannot see.
+    """
+    fwd = rep.legs[0]
+    if rep.verdict == "allowed":
+      return self._allowed_words(rep), []
+    if rep.verdict == "reply misaddressed":
+      return f"REPLY MISADDRESSED: {rep.legs[1].detail}", []
+    leg = fwd if not fwd.delivered else rep.legs[1]
+    prefix = "DROPPED" if leg is fwd else "REPLY DROPPED"
+    hop = _dropping_hop(leg)
+    if hop is None or hop.verdict != "drop":
+      return f"{prefix}: {leg.detail}", []
+    words, depends = self._drop_words(hop, rep)
+    if depends and leg is fwd:
+      return words, depends
+    return f"{prefix} {words}", []
+
+  def _allowed_words(self, rep):
+    fwd = rep.legs[0]
+    end = _dst(fwd.final) if fwd.final else rep.dst.address
+    if fwd.outcome == "leaves":
+      where = (f"leaves the cluster at node {fwd.hops[-1].node}"
+               if fwd.hops else "leaves the cluster")
+    else:
+      kind, name, _node = self._place(end)
+      where = ("delivered to " + {"pod": f"pod {name}",
+                                  "node": f"node {name}'s own stack"}
+               .get(kind, end))
+    admitted, isolated = [], False
+    for h in fwd.hops:
+      for c in h.checks:
+        data = c.get("policy") or {}
+        isolated = isolated or bool(data.get("isolated"))
+        for a in data.get("admitted_by") or ():
+          if a not in admitted:
+            admitted.append(a)
+    if admitted:
+      why = "; admitted by " + ", ".join(admitted)
+    elif not isolated:
+      why = "; no NetworkPolicy isolates either end"
+    else:
+      why = ""
+    both = " both ways" if len(rep.legs) > 1 else ""
+    return (f"ALLOWED{both}: {rep.src.label()} -> {rep.dst.label()}"
+            f"{_port_text(rep)}, {where}{why}")
+
+  def _drop_words(self, hop, rep):
+    """(`by ...` or `DEPENDS on DNS: ...`, FQDNPolicy rules) for the
+    hook that dropped."""
+    fw = (hop.rule or {}).get("firewall")
+    if fw is not None:
+      which = ("its default" if fw["index"] == "default"
+               else f"rule {fw['index']}")
+      return (f"by FirewallPolicy {fw['policy']}, {which} (line "
+              f"{fw['line']}: {' '.join(fw['text'].split())}), "
+              f"{hop.where} at {hop.node}", [])
+    pol = next((c["policy"] for c in hop.checks
+                if c.get("matched") and (c.get("policy") or {})
+                .get("isolated")), None)
+    if pol is None:
+      why = (hop.why[0] if hop.why else
+             (hop.rule or {}).get("meaning") or hop.decided_by)
+      return f"at {hop.node}, {hop.where}: {why}", []
+    prov = self.state[hop.node].prov
+    egress = pol["check"] == "egress"
+    subject = _plain(prov.describe(pol["subject"]))
+    missing = pol.get("missing") or {}
+    peers = [_plain(prov.describe(p)) for p in missing.get("peers") or ()
+             if p in prov.pods]
+    packet = hop.out or hop.inp or {}
+    address = _dst(packet) if egress else _src(packet)
+    peer = ", ".join(peers) or self._name(address)
+    proto = {6: "tcp", 17: "udp"}.get(missing.get("proto"), rep.proto)
+    port = missing.get("port", packet.get("dst_port"))
+    what = f"{proto}/{port}" if port is not None else proto
+    if egress:
+      depends = self._fqdn_rules(prov, pol["subject"], proto, port)
+      if depends and not peers:
+        names = sorted({d["pattern"] for d in depends})
+        origins = sorted({d["policy"] for d in depends})
+        return (f"DEPENDS on DNS: {subject} may send to {address} on "
+                f"{what} only while it holds a DNS answer giving that "
+                f"address for {', '.join(names)} (FQDNPolicy "
+                f"{', '.join(origins)}); with none, as here, it is "
+                "dropped", depends)
+    names = pol.get("isolated_by") or []
+    many = len(names) > 1
+    its = "their" if many else "its"
+    direction = "egress" if egress else "ingress"
+    if any(n.startswith("FQDNPolicy ") for n in names):
+      tail = f"{peer} on {what} is allowed by none of {its} rules"
+    else:
+      field = "to:" if egress else "from:"
+      tail = f"{peer} on {what} is in none of {its} {field} rules"
+    return (f"by {_policy_words(names)} ({direction} of {subject}): "
+            f"{tail}", [])
+
+  def _fqdn_rules(self, prov, subject, proto, port):
+    """The FQDNPolicy rules that let identity `subject` send `proto`
+    to `port` at an address DNS named for one of their patterns."""
+    out = []
+    for t in prov.fqdn_terms:
+      if subject not in prov.members(t.local):
+        continue
+      if t.proto not in (None, proto):
+        continue
+      if t.port is not None and (port is None or not (
+          t.port <= port <= (t.end_port or t.port))):
+        continue
+      rule = {"policy": t.origin[0], "rule": t.origin[1],
+              "pattern": t.pattern}
+      if rule not in out:
+        out.append(rule)
+    return out
 
   def _reply(self, src, fwd):
     """The answer to the forward leg's packet, back to `src`."""
@@ -1070,6 +1252,26 @@ def _translations(before, after, ex):
     out.append(f"{end} {_addr_port(a0, p0)} -> {_addr_port(a1, p1)}{who}")
   return out
 
+def _plain(desc):
+  """A Provenance description without its identity number."""
+  return re.sub(r" \[\d+\]$", "", desc)
+
+def _policy_words(names):
+  """`NetworkPolicy a/b`, `NetworkPolicies a/b, c/d and FQDNPolicy
+  e/f` for Provenance.isolating's list."""
+  nps = [n for n in names if not n.startswith("FQDNPolicy ")]
+  fqs = [n.split(" ", 1)[1] for n in names if n.startswith("FQDNPolicy ")]
+  parts = []
+  for one, many, items in (("NetworkPolicy", "NetworkPolicies", nps),
+                           ("FQDNPolicy", "FQDNPolicies", fqs)):
+    if items:
+      parts.append(f"{one if len(items) == 1 else many} "
+                   + ", ".join(items))
+  return " and ".join(parts) or "a NetworkPolicy"
+
+def _port_text(rep):
+  return f":{rep.port}/{rep.proto}"
+
 def _where(hop):
   r = hop.rule
   rule = (f", rule {r['index']} (line {r['line']}: {r['text']})" if r
@@ -1080,16 +1282,40 @@ def _where(hop):
 # Output
 # ---------------------------------------------------------------------------
 
-def format_report(rep):
-  """The report as text, one hook to a block."""
-  lines = [f"{rep.src.label()} ({rep.src.address}) -> {rep.dst.label()} "
-           f"({_addr_port(rep.dst.address, rep.port)}/{rep.proto})",
-           f"verdict: {rep.verdict.upper()}", ""]
+def _leg_line(leg):
+  """A leg's outcome in one line, without the rule's text."""
+  hop = _dropping_hop(leg) if not leg.delivered else None
+  if hop is not None and hop.verdict == "drop":
+    return f"{leg.name}: {leg.outcome.upper()} at {hop.node}, {hop.where}"
+  return f"{leg.name}: {leg.outcome.upper()} -- {leg.detail}"
+
+def format_report(rep, verbose=False):
+  """The report as text: the headline, then one hook to a block. With
+  `verbose` each hook's packet and rule, the nodes, and what the answer
+  rests on."""
+  lines = [rep.headline or f"verdict: {rep.verdict.upper()}",
+           f"{rep.src.label()} ({rep.src.address}) -> {rep.dst.label()} "
+           f"({_addr_port(rep.dst.address, rep.port)}/{rep.proto})", ""]
+  if not verbose:
+    for leg in rep.legs:
+      lines.append(_leg_line(leg))
+      for i, h in enumerate(leg.hops, 1):
+        mark = "exact" if h.exact else "modelled"
+        lines.append(f"  {i}. {h.node}, {h.where} [{mark}]: {h.verdict}")
+        for t in h.translated:
+          lines.append(f"       translated: {t}")
+        for w in h.why:
+          lines.append(f"       - {w}")
+      lines.append("")
+    lines.append("-v: each hook's packet and rule, and what this answer "
+                 "rests on")
+    return "\n".join(lines)
+  lines[2:2] = [f"verdict: {rep.verdict.upper()}"]
   for leg in rep.legs:
     lines.append(f"{leg.name}: {leg.outcome.upper()} -- {leg.detail}")
     for i, h in enumerate(leg.hops, 1):
       mark = "exact" if h.exact else "modelled"
-      lines.append(f"  {i}. {h.node} {h.zone} {h.hook} ({h.endpoint}) "
+      lines.append(f"  {i}. {h.node} {h.zone} {h.hook} ({h.where}) "
                    f"[{mark}]")
       lines.append(f"       {h.packet}")
       for t in h.translated:
@@ -1285,8 +1511,10 @@ def build_parser():
     description="What happens to a packet, and why, without sending it: "
     "fwl's interpreter over every hook it would meet, against this "
     "node's running policy and tables (and a model of the other nodes'). "
-    "Run it in the agent's container: kubectl -n kube-system exec ds/f "
-    "-c agent -- f-agent explain ...")
+    "From your machine: kubectl f explain --from ... --to ..., which "
+    "runs this on the source's node. Without kubectl f, in the agent's "
+    "container: kubectl -n kube-system exec <f pod> -c agent -- f-agent "
+    "explain ...")
   ap.add_argument("--from", dest="src", nargs="+", required=True,
                   metavar="WHO",
                   help="pod NS/NAME | node NAME | ADDRESS")
@@ -1301,6 +1529,9 @@ def build_parser():
   ap.add_argument("--no-reply", action="store_true",
                   help="the forward direction only")
   ap.add_argument("--json", action="store_true", help="JSON output")
+  ap.add_argument("-v", "--verbose", action="store_true",
+                  help="each hook's packet and rule, the nodes, and what "
+                  "the answer rests on")
   ap.add_argument("--model-only", action="store_true",
                   help="model this node too, rather than read it")
   return ap
@@ -1327,7 +1558,7 @@ def cli(argv=None, out=sys.stdout, err=sys.stderr, gather_fn=gather,
   if args.json:
     print(json.dumps(report.to_json(), indent=2, sort_keys=True), file=out)
   else:
-    print(format_report(report), file=out)
+    print(format_report(report, args.verbose), file=out)
   return 0 if report.verdict == "allowed" else 1
 
 # ---------------------------------------------------------------------------
@@ -1353,7 +1584,8 @@ def decided(report):
       entry.update(by="route", detail=leg.detail)
       out.append(entry)
       continue
-    entry.update(node=hop.node, hook=f"{hop.zone} {hop.hook}")
+    entry.update(node=hop.node, hook=f"{hop.zone} {hop.hook}",
+                 at=hop.where)
     fw = (hop.rule or {}).get("firewall")
     pol = next((c["policy"] for c in hop.checks
                 if c.get("matched") and c.get("policy")), None)
@@ -1384,7 +1616,8 @@ def format_decided(entries):
   """`decided` for a person, one line each."""
   lines = []
   for e in entries:
-    where = f" at {e['node']} {e['hook']}" if e.get("node") else ""
+    where = (f" at {e['node']}, {e.get('at') or e['hook']}"
+             if e.get("node") else "")
     if e["by"] == "FirewallPolicy":
       which = ("its default" if e["rule"] == "default"
                else f"its rule {e['rule']}")
@@ -1396,10 +1629,12 @@ def format_decided(entries):
                    f"check{where}): isolated by {by}, and none of their "
                    "rules admits it")
     elif e["by"] == "admitted":
-      by = ", ".join(e["admitted_by"]) or ("no NetworkPolicy isolates "
-                                           "either end")
-      lines.append(f"allowed: no FirewallPolicy dropped it; admitted by "
-                   f"{by}")
+      if e["admitted_by"]:
+        lines.append("allowed: no FirewallPolicy dropped it; admitted by "
+                     + ", ".join(e["admitted_by"]))
+      else:
+        lines.append("allowed: no FirewallPolicy dropped it, and no "
+                     "NetworkPolicy isolates either end")
     else:
       lines.append(f"{e['leg']}: decided by {e['by']}{where}: "
                    f"{e.get('detail')}")
@@ -1528,5 +1763,5 @@ def simulate_cli(argv=None, out=None, err=None, gather_fn=gather,
       print(f"FirewallPolicy {name}: left out", file=out)
     print(format_decided(why), file=out)
     print("", file=out)
-    print(format_report(report), file=out)
+    print(format_report(report, args.verbose), file=out)
   return 0 if report.verdict == "allowed" else 1

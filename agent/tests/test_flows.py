@@ -199,7 +199,8 @@ def test_a_line_says_it_all():
     event("10.244.1.10", "10.244.2.11"), d))
   assert line == (
     "2025-12-01T10:00:00Z  web/fe -> db/pg:5432/tcp  allowed: egress open; "
-    "ingress db/pg-from-fe[1]  (pods tc_ingress rule 4, line 60)")
+    "ingress db/pg-from-fe[1]  (sent by web/fe: pods tc_ingress rule 4, "
+    "line 60)")
   other = flows.format_flow(flows.explain(
     event("10.244.1.10", "10.244.2.11", policy_match="differs",
           rule_index=-1), d))

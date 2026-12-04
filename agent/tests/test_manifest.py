@@ -63,3 +63,29 @@ def test_the_agent_may_post_events():
 
 def test_a_services_max_under_one_is_refused():
   assert agent.main(["--node-name", "a", "--services-max", "0"]) == 2
+
+def daemonset():
+  for doc in yaml.safe_load_all(MANIFEST.read_text()):
+    if doc and doc.get("kind") == "DaemonSet":
+      return doc
+  raise AssertionError("no DaemonSet in %s" % MANIFEST)
+
+def test_the_agent_knows_every_key_the_manifest_hands_out():
+  spec = daemonset()["spec"]["template"]["spec"]
+  keys = set()
+  for c in spec["initContainers"] + spec["containers"]:
+    for e in c.get("env") or ():
+      ref = e.get("valueFrom", {}).get("configMapKeyRef")
+      if ref:
+        keys.add(ref["key"])
+  assert keys == set(agent.CONFIG_KEYS)
+
+def test_the_agent_sees_the_configmap_whole():
+  spec = daemonset()["spec"]["template"]["spec"]
+  volumes = {v["name"]: v for v in spec["volumes"]}
+  a = next(c for c in spec["containers"] if c["name"] == "agent")
+  mount = next(m for m in a["volumeMounts"]
+               if m["mountPath"] == agent.build_parser().parse_args(
+                 []).config_dir)
+  assert volumes[mount["name"]]["configMap"]["name"] == "f-cni-config"
+  assert mount.get("readOnly") is True

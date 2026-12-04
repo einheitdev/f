@@ -228,6 +228,7 @@ def explain(event, directory):
     "service": service,
     "zone": event.get("zone", ""),
     "hook": hook,
+    "where": drops.where(event.get("zone", ""), hook, src, dst),
     "rule_index": index,
     "rule_id": drops.rule_id(hook, index),
     "rule": event.get("rule", ""),
@@ -285,7 +286,8 @@ def format_flow(ev):
            if ev.get("policy_match") == "differs" else "")
   return (f"{when}  {_end(ev['src'])} -> {dst}{port}/{ev['proto']}{svc}  "
           f"allowed: {allowed}  "
-          f"({ev['zone']} {ev['hook']} rule {rule}{line}){other}")
+          f"({ev['where']}: {ev['zone']} {ev['hook']} rule {rule}{line})"
+          f"{other}")
 
 def _label_end(who):
   return who["kind"], who["namespace"] if who["kind"] == "pod" else ""
