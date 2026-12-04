@@ -1,0 +1,21 @@
+name: "a flow the zone's @tc_egress program admitted names that hook"
+# The receiver's side: traffic from another node, or the outside, that
+# no hook on this node admitted before.
+source_fw: |
+  endpoints pods { flow_records = on }
+
+  @tc_egress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  drop if pkt.proto == tcp and pkt.dst_port == 22
+  allow if pkt.proto == tcp and pkt.dst_port == 5432
+  default drop
+
+hook: tc_egress
+test_packet:
+  builder: tcp(src_ip="10.244.1.30", dst_ip="10.244.0.10", src_port=51000, dst_port=5432, syn=true)
+
+expected:
+  bpf_action: allow
+  flow_records:
+    - {zone: pods, hook: tc_egress, rule: 2, family: 4, proto: tcp, src: "10.244.1.30", dst: "10.244.0.10", src_port: 51000, dst_port: 5432, service: ""}
+  flow_stats: {recorded: 1}

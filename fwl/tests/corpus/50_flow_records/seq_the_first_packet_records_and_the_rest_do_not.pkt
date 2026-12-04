@@ -1,0 +1,34 @@
+name: "a flow is recorded once, by the packet that opens it"
+source_fw: |
+  endpoints pods { flow_records = on source_check = off }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  default allow
+
+  @tc_egress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  default allow
+
+hook: tc_ingress
+sequence:
+  - name: "the SYN opens the flow"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40000, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      flow_records:
+        - {zone: pods, hook: tc_ingress, rule: default, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.1.20", src_port: 40000, dst_port: 80, service: ""}
+      flow_stats: {recorded: 1}
+  - name: "the reply is the same flow"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.1.20", dst_ip="10.244.0.10", src_port=80, dst_port=40000, syn=true, ack=true)
+    expected:
+      bpf_action: allow
+      flow_records: []
+      flow_stats: {}
+  - name: "and so is the rest of it"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40000, dst_port=80, ack=true)
+    expected:
+      bpf_action: allow
+      flow_records: []
+      flow_stats: {}

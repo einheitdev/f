@@ -1,0 +1,15 @@
+name: "flow_sample = half is refused"
+source_fw: |
+  endpoints pods { flow_records = on flow_sample = half }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state == established
+  allow
+
+hook: tc_ingress
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false
+  compile_error_pattern: "flow_sample is one flow in N"

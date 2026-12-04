@@ -1,0 +1,15 @@
+name: "a sample of nothing is refused"
+source_fw: |
+  endpoints pods { flow_sample = 4 }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state == established
+  allow
+
+hook: tc_ingress
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false
+  compile_error_pattern: "no flow_records"

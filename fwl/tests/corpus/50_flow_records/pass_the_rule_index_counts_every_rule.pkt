@@ -1,0 +1,21 @@
+name: "the rule index counts every rule of the block, a count rule included"
+source_fw: |
+  endpoints pods { flow_records = on source_check = off }
+
+  @tc_ingress(pods)
+  count opened if pkt.proto == tcp
+  allow if conntrack(pkt).state in [established, related]
+  drop if pkt.proto == udp
+  allow if pkt.proto == tcp
+  default drop
+
+hook: tc_ingress
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40003, dst_port=6379, syn=true)
+
+expected:
+  bpf_action: allow
+  counter_changes: {opened: 1}
+  flow_records:
+    - {zone: pods, hook: tc_ingress, rule: 3, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.1.20", src_port: 40003, dst_port: 6379, service: ""}
+  flow_stats: {recorded: 1}

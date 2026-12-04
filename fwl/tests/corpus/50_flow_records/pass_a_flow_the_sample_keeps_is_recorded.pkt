@@ -1,0 +1,18 @@
+name: "a flow whose tuple the sample keeps is recorded"
+# This tuple hashes to 0 modulo 4.
+source_fw: |
+  endpoints pods { flow_records = on flow_sample = 4 source_check = off }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  default allow
+
+hook: tc_ingress
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40005, dst_port=80, syn=true)
+
+expected:
+  bpf_action: allow
+  flow_records:
+    - {zone: pods, hook: tc_ingress, rule: default, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.1.20", src_port: 40005, dst_port: 80, service: ""}
+  flow_stats: {recorded: 1}

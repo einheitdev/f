@@ -10,6 +10,7 @@ v0.1 baseline). Methodology: docs/F_DEVELOPMENT_METHODOLOGY.md:307-311.
 """
 from __future__ import annotations
 import contextvars
+import dataclasses
 import ipaddress
 from dataclasses import dataclass, field
 from enum import Enum
@@ -18,6 +19,7 @@ from typing import Any
 from . import ast
 from . import dns_model
 from . import drop_abi
+from . import flow_abi
 from . import service_lb
 from . import table_entries
 from . import topology as topo
@@ -98,6 +100,16 @@ class EvalResult:
   drop_packet: dict[str, Any] | None = None
   drop_events: list["DropEvent"] = field(default_factory=list)
   drop_stats: dict[str, int] = field(default_factory=dict)
+  # Flow records: the rule of a Tier 1 block that admitted a NEW flow
+  # whose conntrack entry this packet made (its index, or
+  # `flow_abi.RULE_DEFAULT` for `default allow`) and the packet as the
+  # rules saw it; None when the packet opened no flow. `evaluate_full`
+  # turns them into the record a zone with `flow_records` writes
+  # (`flow_records`) and the tally slot it moved (`flow_stats`).
+  flow_rule: int | None = None
+  flow_packet: dict[str, Any] | None = None
+  flow_records: list["FlowRecord"] = field(default_factory=list)
+  flow_stats: dict[str, int] = field(default_factory=dict)
   # Verdict provenance: what decided this packet's verdict. `rule` is
   # the index of the terminal rule that matched, in its block,
   # `drop_abi.RULE_DEFAULT` for the block's explicit `default`, or None
@@ -194,6 +206,137 @@ def build_drop_event(program, packet: dict[str, Any],
     src_port=int(packet.get("src_port", 0)) if ports else 0,
     dst_port=int(packet.get("dst_port", 0)) if ports else 0,
   )
+
+
+@dataclass(frozen=True)
+class FlowRecord:
+  """One `fwl_flow_events` record, as the oracles compare it.
+
+  `rule` is the admitting rule's index in its block, or "default";
+  `service` the frontend the flow was addressed to (`addr:port`,
+  `[addr]:port` for IPv6), "" when it was addressed to no Service.
+  """
+  zone: str
+  hook: str
+  rule: int | str
+  family: int
+  proto: str
+  src: str
+  dst: str
+  src_port: int
+  dst_port: int
+  service: str
+
+
+class FlowLimiter:
+  """The node's flow-record budget: of the flows `sample` keeps (one in
+  `sample` by the tuple's hash), `rate` records a second.
+
+  The model of `fwl_flow_rl`, as `DropLimiter` is of `fwl_drop_rl`: a
+  window opens at the first sampled flow after the last one closed, a
+  second long, and holds up to `rate` records; a flow past them is
+  suppressed. A sequence's `advance` moves the clock.
+  """
+
+  def __init__(self, rate: int, sample: int = 1):
+    self.rate = rate
+    self.sample = sample
+    self.now = 0.0
+    self.start: float | None = None
+    self.count = 0
+
+  def advance(self, seconds: float) -> None:
+    """Let `seconds` pass."""
+    self.now += seconds
+
+  def offer(self, record: "FlowRecord") -> str:
+    """The tally slot one new flow moves: `unsampled`, `recorded` (and
+    counted against the window) or `suppressed`."""
+    proto = _FLOW_PROTO_NUMBERS.get(record.proto)
+    if proto is None:
+      proto = int(record.proto) if str(record.proto).isdigit() else 0
+    if not flow_abi.sampled(self.sample, record.family, record.src,
+                            record.dst, record.src_port,
+                            record.dst_port, proto):
+      return "unsampled"
+    if self.start is None or self.now - self.start >= 1.0:
+      self.start = self.now
+      self.count = 0
+    if self.count < self.rate:
+      self.count += 1
+      return "recorded"
+    return "suppressed"
+
+
+_FLOW_PROTO_NUMBERS = {"icmp": 1, "tcp": 6, "udp": 17, "icmp6": 58}
+
+
+def _flow_decl(program):
+  """The endpoints zone of a tc block, or None."""
+  hook = program.hook
+  if hook.kind not in (ast.HOOK_TC_INGRESS, ast.HOOK_TC_EGRESS):
+    return None
+  return next((e for e in getattr(program, "endpoints", ())
+               if e.name == hook.interface), None)
+
+
+def flow_records_rate(program) -> int:
+  """The `flow_records` rate of a tc block's zone; 0 for none."""
+  decl = _flow_decl(program)
+  return decl.flow_records if decl is not None else 0
+
+
+def flow_sample(program) -> int:
+  """The `flow_sample` of a tc block's zone; 1 for none."""
+  decl = _flow_decl(program)
+  return decl.flow_sample if decl is not None else 1
+
+
+def flow_limiter(program) -> FlowLimiter:
+  """A fresh budget for the zone of `program`."""
+  return FlowLimiter(flow_records_rate(program), flow_sample(program))
+
+
+def _flow_service(program, record: "FlowRecord",
+                  services: "ServiceState | None") -> str:
+  """The frontend a recorded flow was addressed to: the Services
+  translation's reverse entry for the record's reply tuple, unless it
+  is a hairpin's, in a block whose zone translates that family."""
+  decl = _flow_decl(program)
+  if (decl is None or decl.services is None or services is None
+      or record.proto not in ("tcp", "udp")):
+    return ""
+  proto = service_lb.PROTOS.get(record.proto)
+  if record.family == 4:
+    key = (_ipv4_to_int(record.dst), _ipv4_to_int(record.src),
+           record.dst_port, record.src_port, proto)
+  elif record.family == 6 and decl.services6 is not None:
+    key = (ipaddress.IPv6Address(record.dst),
+           ipaddress.IPv6Address(record.src), record.dst_port,
+           record.src_port, proto)
+  else:
+    return ""
+  rev = services.rev.get(key)
+  if rev is None or rev.hairpin:
+    return ""
+  if record.family == 6:
+    return f"[{ipaddress.IPv6Address(rev.addr).compressed}]:{rev.port}"
+  return f"{_int_to_ipv4(rev.addr)}:{rev.port}"
+
+
+def build_flow_record(program, packet: dict[str, Any], rule: int,
+                      services: "ServiceState | None" = None
+                      ) -> FlowRecord:
+  """The record a recording block writes for the flow `packet` opened,
+  admitted by `rule`: what the frame says, as the helper reads it, and
+  the Service it was addressed to."""
+  ev = build_drop_event(program, packet, rule)
+  record = FlowRecord(
+    zone=ev.zone, hook=ev.hook, rule=ev.rule, family=ev.family,
+    proto=ev.proto, src=ev.src, dst=ev.dst, src_port=ev.src_port,
+    dst_port=ev.dst_port, service="")
+  return dataclasses.replace(
+    record, service=_flow_service(program, record, services))
 
 
 _TERMINAL_ACTION_TO_XDP = {
@@ -384,11 +527,14 @@ class ConntrackTable:
       return ast.CtState.INVALID
     return ast.CtState.NEW
 
-  def create(self, packet: dict[str, Any], v6: bool = False) -> None:
-    """Insert `packet`'s forward key (no-op for untracked frames)."""
+  def create(self, packet: dict[str, Any], v6: bool = False) -> bool:
+    """Insert `packet`'s forward key (no-op for untracked frames);
+    whether that made an entry -- the flow opened."""
     key = _ct_key(packet, v6)
-    if key is not None:
-      self._fwd.add(key)
+    if key is None or key in self._fwd:
+      return False
+    self._fwd.add(key)
+    return True
 
 
 class NatState:
@@ -705,6 +851,7 @@ def evaluate_full(
   drops: DropLimiter | None = None,
   trace: list | None = None,
   cpu: int = 0,
+  flows: FlowLimiter | None = None,
 ) -> EvalResult:
   """Run `program` against `packet` and return full results.
 
@@ -723,6 +870,12 @@ def evaluate_full(
   Drop events: a block of a zone with `drop_events` records a packet its
   rules or its default dropped, if `drops` (the node's budget, carried
   across a sequence; a fresh one when None) allows; see `DropLimiter`.
+
+  Flow records: a block of a zone with `flow_records` records the flow
+  a packet opened -- admitted by a rule or the default, and making its
+  conntrack entry -- if `flows` (the node's sample and budget, carried
+  across a sequence; a fresh one when None) keeps it; see
+  `FlowLimiter`.
 
   Encapsulation: `carried_ident` is the identity a tunnel zone's
   decapsulation stamped on the packet before it reached this program
@@ -747,6 +900,9 @@ def evaluate_full(
   """
   token = _TRACE.set(trace)
   cpu_token = _CPU.set(cpu)
+  # The flow maps, made here when none were given so a flow record can
+  # read what the translation left in them.
+  services = services if services is not None else ServiceState()
   try:
     result = _evaluate_full(
       program, packet, state, geoip_data, conntrack, nat, table_data,
@@ -764,6 +920,15 @@ def evaluate_full(
       result.drop_stats = {"recorded": 1}
     else:
       result.drop_stats = {"suppressed": 1}
+  frate = flow_records_rate(program)
+  if frate and result.flow_rule is not None:
+    flows = flows if flows is not None else flow_limiter(program)
+    record = build_flow_record(program, result.flow_packet,
+                               result.flow_rule, services)
+    slot = flows.offer(record)
+    result.flow_stats = {slot: 1}
+    if slot == "recorded":
+      result.flow_records = [record]
   return result
 
 
@@ -1058,8 +1223,9 @@ def _evaluate_policy(
     if rule.action in _TERMINAL_ACTION_TO_XDP:
       admits = rule.action == ast.Action.ALLOW or (
         rule.action == ast.Action.REDIRECT and program.hook.is_tc)
+      opened = False
       if uses_ct and admits and ct_state == ast.CtState.NEW:
-        ct.create(packet, track6)
+        opened = ct.create(packet, track6)
       if admits:
         admitted()
       dropped = rule.action == ast.Action.DROP
@@ -1074,6 +1240,8 @@ def _evaluate_policy(
         output_packet=ctx.work if ctx.nat_fired else None,
         drop_rule=idx if dropped else None,
         drop_packet=frame if dropped else None,
+        flow_rule=idx if opened else None,
+        flow_packet=frame if opened else None,
         rule=idx,
         decided_by="rule",
       )
@@ -1106,6 +1274,7 @@ def _evaluate_policy(
         pass
       else:
         log_events.append(_build_log_event(idx, packet, zone_name))
+  opened = False
   if program.default is not None:
     action = _TERMINAL_ACTION_TO_XDP[program.default.action]
     # An explicit `default allow` of a NEW packet creates state, the
@@ -1113,7 +1282,7 @@ def _evaluate_policy(
     # (no `default` clause) does not.
     if (uses_ct and program.default.action == ast.Action.ALLOW
         and ct_state == ast.CtState.NEW):
-      ct.create(packet, track6)
+      opened = ct.create(packet, track6)
     if program.default.action == ast.Action.ALLOW:
       admitted()
   else:
@@ -1127,6 +1296,8 @@ def _evaluate_policy(
     output_packet=ctx.work if ctx.nat_fired else None,
     drop_rule=drop_abi.RULE_DEFAULT if dropped else None,
     drop_packet=frame if dropped else None,
+    flow_rule=flow_abi.RULE_DEFAULT if opened else None,
+    flow_packet=frame if opened else None,
     rule=drop_abi.RULE_DEFAULT if program.default is not None else None,
     decided_by="default" if program.default is not None else "fallthrough",
   )

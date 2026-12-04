@@ -963,6 +963,18 @@ class EndpointsDecl:
   # nothing: the zone's objects are what they were without it.
   drop_events: int = 0
   drop_events_span: "Span | None" = None
+  # Flow records (`{ flow_records = on | <rate> }`, `flow_sample = N`):
+  # the zone's tc programs record each flow a rule or the default admits
+  # as it opens -- the packet whose admission makes its conntrack entry
+  # -- into the bundle's `fwl_flow_events` ring, at most this many per
+  # second across the node, of the flows a 1-in-`flow_sample` hash of
+  # the tuple keeps, and count what they recorded, suppressed, lost and
+  # left out (`fwl/flow_abi.py`). 0, the default, records nothing and
+  # emits nothing: the zone's objects are what they were without it.
+  flow_records: int = 0
+  flow_records_span: "Span | None" = None
+  flow_sample: int = 1
+  flow_sample_span: "Span | None" = None
 
   @property
   def is_tunnel(self) -> bool:

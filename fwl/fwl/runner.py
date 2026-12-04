@@ -20,6 +20,7 @@ from typing import Any
 
 from . import (
   analyzer, ast, bpf_runner, drop_abi, emitter, endpoint_oracle,
+  flow_abi,
   handoff_oracle,
   interpreter, log_abi,
   tunnel_oracle,
@@ -179,9 +180,10 @@ def _service_state(case: pkt.PktCase) -> interpreter.ServiceState:
 _AFF_MAPS = (emitter.SVC_AFF_MAP, emitter.SVC6_AFF_MAP)
 # The maps a step's `advance` ages: the affinity entries, the reverse
 # entries (whose lifetime runs from their flow's last packet), and the
-# drop events' one window, whose start is a timestamp too.
+# drop events' and flow records' windows, whose start is a timestamp
+# too.
 _AGED_MAPS = _AFF_MAPS + (emitter.SVC_LIFE_MAP, emitter.SVC6_LIFE_MAP,
-                          "fwl_drop_rl")
+                          "fwl_drop_rl", "fwl_flow_rl")
 
 
 def _dns_learned_maps(program: ast.Program) -> tuple[str, ...]:
@@ -804,6 +806,10 @@ def _interpreter_oracle(
                            result.drop_stats, "interpreter")
   if drop_diff:
     return OracleResult("interpreter", "fail", drop_diff)
+  flow_diff = _check_flows(case.expected, result.flow_records,
+                           result.flow_stats, "interpreter")
+  if flow_diff:
+    return OracleResult("interpreter", "fail", flow_diff)
   return OracleResult("interpreter", "pass", "")
 
 
@@ -1139,6 +1145,10 @@ def _bpf_oracle(
                              "bpf")
     if drop_diff:
       return OracleResult("bpf", "fail", drop_diff)
+    flow_diff = _check_flows(case.expected, *_bpf_flows(result, program),
+                             "bpf")
+    if flow_diff:
+      return OracleResult("bpf", "fail", flow_diff)
   return OracleResult("bpf", "pass", "")
 
 
@@ -1352,11 +1362,14 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
   # The node's drop-event budget, carried across the steps as the BPF
   # oracle's window is, and moved by each step's `advance`.
   drops = interpreter.DropLimiter(interpreter.drop_events_rate(program))
+  # And the flow records' sample and budget.
+  flows = interpreter.flow_limiter(program)
   for i, step in enumerate(case.sequence):
     want = _EXPECTED_TO_XDP[step.expected.get("bpf_action", "allow")]
     service_lb.age_affinity(svc_state.aff, step.advance)
     service_lb.age_rev(svc_state.rev, step.advance)
     drops.advance(step.advance)
+    flows.advance(step.advance)
     interpreter.advance_dns(tables, step.advance)
     _apply_table_ops(full, tables, step)
     if step.endpoint_ident == "detach":
@@ -1373,13 +1386,18 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
       # fresh one, forgetting what the steps before it learned.
       table_data=tables, endpoint_ident=endpoint_ident,
       endpoint_addrs=endpoint_addrs, services=svc_state,
-      endpoints=endpoints, drops=drops, cpu=step.cpu,
+      endpoints=endpoints, drops=drops, cpu=step.cpu, flows=flows,
     )
     drop_diff = _check_drops(step.expected, res.drop_events,
                              res.drop_stats, "interpreter")
     if drop_diff:
       return OracleResult(
         "interpreter", "fail", f"step {i} ({step.name}): {drop_diff}")
+    flow_diff = _check_flows(step.expected, res.flow_records,
+                             res.flow_stats, "interpreter")
+    if flow_diff:
+      return OracleResult(
+        "interpreter", "fail", f"step {i} ({step.name}): {flow_diff}")
     svc_diff = _check_services(
       step.expected, res.service_stats, _interp_flows(svc_state),
       "interpreter")
@@ -1641,6 +1659,11 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
     if drop_diff:
       return OracleResult(
         "bpf", "fail", f"step {i} ({step.name}): {drop_diff}")
+    flow_diff = _check_flows(step.expected, *_bpf_flows(res, program),
+                             "bpf")
+    if flow_diff:
+      return OracleResult(
+        "bpf", "fail", f"step {i} ({step.name}): {flow_diff}")
     expected_le = step.expected.get("log_events", [])
     if expected_le:
       bpf_log = [
@@ -2275,6 +2298,45 @@ def _bpf_drops(result, program) -> tuple[list, dict]:
   stats = {drop_abi.STATS[k]: v for k, v in result.drop_deltas.items()
            if k < len(drop_abi.STATS)}
   return events, stats
+
+
+def _check_flows(expected: dict, records, stats, oracle: str) -> str:
+  """Compare a packet's flow records and flow tally, each when asserted.
+
+  Both are complete claims, as `_check_drops`' are.
+  """
+  if "flow_records" in expected:
+    want = expected["flow_records"]
+    got = [dataclasses.asdict(e) for e in records]
+    if want != got:
+      return f"{oracle}: flow_records {got}, expected {want}"
+  if "flow_stats" in expected:
+    want_s = {k: v for k, v in expected["flow_stats"].items() if v}
+    if want_s != stats:
+      return f"{oracle}: flow_stats {stats}, expected {want_s}"
+  return ""
+
+
+def _bpf_flows(result, program) -> tuple[list, dict]:
+  """A BPF run's flow records, their zone ids resolved through this
+  compilation's own table and their policy ids held to it, and its
+  tally by slot name."""
+  by_id = {
+    f"0x{zid:08X}": name for name, zid in
+    log_abi.zone_ids(emitter.emitting_zone_names(program)).items()
+  }
+  records = [dataclasses.replace(e, zone=by_id.get(e.zone, e.zone))
+             for e in getattr(result, "flow_records", ())]
+  want = drop_abi.policy_id(program.source_sha256)
+  for i, pid in enumerate(getattr(result, "flow_policy_ids", ())):
+    if i < len(records) and pid != want:
+      records[i] = dataclasses.replace(
+        records[i], zone=f"{records[i].zone} (policy id 0x{pid:08X}, "
+        f"compiled as 0x{want:08X})")
+  stats = {flow_abi.STATS[k]: v
+           for k, v in getattr(result, "flow_deltas", {}).items()
+           if k < len(flow_abi.STATS)}
+  return records, stats
 
 
 def _check_log_events(

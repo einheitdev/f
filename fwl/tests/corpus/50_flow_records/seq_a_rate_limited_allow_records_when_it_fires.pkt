@@ -1,0 +1,26 @@
+name: "a rate-limited allow rule records the flow only when it fires"
+# `limited by` fires past its own budget; under it the rule does not
+# fire, the default drops the packet, and no flow opens.
+source_fw: |
+  endpoints pods { flow_records = on source_check = off }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  allow if pkt.proto == tcp limited by rate_limit(1, per=src_ip)
+  default drop
+
+hook: tc_ingress
+sequence:
+  - name: "under the rule's budget: dropped by the default, nothing opened"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40004, dst_port=22, syn=true)
+    expected:
+      bpf_action: drop
+      flow_records: []
+      flow_stats: {}
+  - name: "past it: admitted by rule 1, and recorded"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40004, dst_port=22, syn=true)
+    expected:
+      bpf_action: allow
+      flow_records:
+        - {zone: pods, hook: tc_ingress, rule: 1, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.1.20", src_port: 40004, dst_port: 22, service: ""}
+      flow_stats: {recorded: 1}

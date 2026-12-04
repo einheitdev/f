@@ -1,0 +1,16 @@
+name: "a zone that does not ask records no flow"
+source_fw: |
+  endpoints pods { source_check = off }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  default allow
+
+hook: tc_ingress
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40000, dst_port=80, syn=true)
+
+expected:
+  bpf_action: allow
+  flow_records: []
+  flow_stats: {}

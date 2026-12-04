@@ -1,0 +1,24 @@
+name: "the packet that opens a flow records it, with the rule that admitted it"
+# A SYN no flow has yet: the allow rule admits it and makes its
+# conntrack entry, and the record names that rule by its index in the
+# block, the program by its hook, and the packet by its addresses,
+# protocol and ports.
+source_fw: |
+  endpoints pods { flow_records = on source_check = off }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  drop if pkt.proto == tcp and pkt.dst_port == 22
+  allow if pkt.proto == tcp and pkt.dst_port == 80
+  default drop
+
+hook: tc_ingress
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40000, dst_port=80, syn=true)
+
+expected:
+  compiles: true
+  bpf_action: allow
+  flow_records:
+    - {zone: pods, hook: tc_ingress, rule: 2, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.1.20", src_port: 40000, dst_port: 80, service: ""}
+  flow_stats: {recorded: 1}

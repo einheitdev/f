@@ -1,0 +1,45 @@
+name: "past the second's budget a new flow is counted as suppressed, and the next second records again"
+source_fw: |
+  endpoints pods { flow_records = 2 source_check = off }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  default allow
+
+hook: tc_ingress
+sequence:
+  - name: "the first flow opens the window"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40000, dst_port=81, syn=true)
+    expected:
+      bpf_action: allow
+      flow_records:
+        - {zone: pods, hook: tc_ingress, rule: default, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.1.20", src_port: 40000, dst_port: 81, service: ""}
+      flow_stats: {recorded: 1}
+  - name: "the second fills it"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40000, dst_port=82, syn=true)
+    expected:
+      bpf_action: allow
+      flow_records:
+        - {zone: pods, hook: tc_ingress, rule: default, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.1.20", src_port: 40000, dst_port: 82, service: ""}
+      flow_stats: {recorded: 1}
+  - name: "the third is admitted all the same, and not recorded"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40000, dst_port=83, syn=true)
+    expected:
+      bpf_action: allow
+      flow_records: []
+      flow_stats: {suppressed: 1}
+  - name: "half a second later the window is still full"
+    advance: 0.5
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40000, dst_port=84, syn=true)
+    expected:
+      bpf_action: allow
+      flow_records: []
+      flow_stats: {suppressed: 1}
+  - name: "a second after it opened the budget is whole again"
+    advance: 0.5
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40000, dst_port=85, syn=true)
+    expected:
+      bpf_action: allow
+      flow_records:
+        - {zone: pods, hook: tc_ingress, rule: default, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.1.20", src_port: 40000, dst_port: 85, service: ""}
+      flow_stats: {recorded: 1}

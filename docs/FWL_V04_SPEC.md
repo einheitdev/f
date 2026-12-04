@@ -3058,6 +3058,72 @@ A zone without the attribute (or with `off`) emits exactly what it did before th
 
 The interpreter models the record from the packet's fields and the window as a clock moved by `advance`; the BPF oracle reads the ring and the tally after each run, and resolves the zone through the compilation's own table. `fwl/tests/unit/test_drop_events.py` plants the defects -- an object that records nothing, one naming the next rule, the wrong hook, the ports at the wrong offset, IPv6 addresses cut short, a window that never reopens, a record counted as suppressed, a model without the rate -- and requires the corpus (`fwl/tests/corpus/42_drop_events`) to go red. A ring filling up (`lost`) is not reachable from one test run.
 
+## Flow records -- which connections pods make
+
+A drop event says what a policy refused; a flow record says what it allowed. An endpoints zone declared with `flow_records` has its tc programs record each flow a rule or the zone's `default allow` admits, **once, as the flow opens**: the packet whose admission makes the flow's conntrack entry. A later packet of the flow, either way, reads `established` and never reaches the insert, so an established flow costs nothing -- not a call, not a map access. The cost is per new flow, which is the cost model of the per-flow record (`flow.<field>`): the map operation is cheap, the allocation is not, and only a new flow allocates.
+
+### Construct
+
+```
+endpoints pods { flow_records = on }                  # at most 100 records a second
+endpoints pods { flow_records = 1000 flow_sample = 8 }  # one flow in 8, at most 1000 a second
+endpoints pods { flow_records = off }                 # the default: nothing recorded
+```
+
+`on` is 100. A rate is records per second, 1 to 1000000; `flow_sample` is one flow in N, 1 (every flow, the default) to 1000000. Refused: any other value (`flow_records is on, off, or records per second ...`, `flow_sample is one flow in N ...`); `flow_sample` without `flow_records`; the attribute on a tunnel zone, whose admissions are its decapsulation's, and on a handoff zone; on a zone with a Tier 2 block, which has no rule for a record to name; on a zone none of whose blocks reads `conntrack(pkt).state`, which opens no flow; and two zones asking for two rates or two samples, because both are the node's (below).
+
+### What is recorded
+
+A flow is recorded where a block of the zone admits a packet of a NEW flow -- an `allow` rule (a rate-limited one when it fires), a `redirect to <endpoints zone>` delivery, or the block's `default allow` -- and that admission inserts the flow's forward 5-tuple into `conntrack` (`conntrack6` for IPv6, in a block that tracks IPv6). The insert is `BPF_NOEXIST`: the record rides on the insert making the entry, so it is made exactly once per flow and node. Not recorded: a packet of a tracked flow, forward or reply (`established`); an ICMP error about one (`related`); a TCP segment with no SYN for an untracked flow (`invalid`: admitted by a `default allow`, but no entry is made); a frame that is neither IPv4 nor IPv6; an IPv6 packet in a block that tracks no IPv6. A flow between two endpoints of one node is recorded once, by the block that admitted it (the sender's `@tc_ingress`): the receiver's `@tc_egress` reads it established, because conntrack is the node's one map.
+
+The record is the packet as the rules saw it, read from the frame by the helper -- after a Services translation, so a flow to a ClusterIP names the backend the rules judged. **The Service** is recorded beside it: in an object whose zone translates (`services`, `services6`), the helper looks the record's reply tuple up in the translation's reverse map (`fwl_svc_rev`, `fwl_svc6_rev`), and an entry there that is not a hairpin's gives the frontend the client addressed. One lookup per recorded flow, in a per-CPU key slot (`fwl_flow_key`), never on any other packet. A NodePort flow translated at the uplink is recorded at the backend's `@tc_egress` with the NodePort as its Service.
+
+### The sample, the rate and the tally
+
+**The sample first.** `flow_sample = N` keeps a flow whose tuple hashes to 0 modulo N (`flow_abi.sample_hash`): MurmurHash3's finaliser over 32-bit words -- the source address's bytes as the frame carries them, four at a time, each read little-endian; the destination's likewise; `src_port << 16 | dst_port` (0 unless TCP or UDP and the transport header is there); the protocol number -- from the seed `0x2F1E3D4C`. The hash is of the tuple, not of the node, so a flow sampled on one node is sampled on every node that sees it: both ends of a sampled connection between two nodes are recorded. A flow the sample leaves out is counted `unsampled` and spends nothing of the rate.
+
+**Then the rate.** One window for the node (`fwl_flow_rl`, shared by every recording program), as for drop events: it opens at the first sampled flow after the last one closed, lasts a second, and holds the rate's records; a flow past them is admitted all the same and counted `suppressed`. The ring (`fwl_flow_events`) is 256 KiB, about 2500 records; a record it has no room for is counted `lost`. `fwl_flow_stats` (per-CPU) counts `recorded`, `suppressed`, `lost` and `unsampled`, so the four add up to every flow the recording zones opened -- a new-connection rate whatever the sample and the rate.
+
+### The record (v1)
+
+`fwl/fwl/flow_abi.py` states the layout once, for the C the emitter writes and for every consumer (`include/f/flow_events.h` in `fd`). 96 bytes, little-endian:
+
+| offset | field | |
+|---|---|---|
+| 0 | `magic` u32 | `0x46464C57` ("FFLW"); a consumer refuses any other |
+| 4 | `version` u16 | 1 |
+| 6 | `event_size` u16 | 96 |
+| 8 | `timestamp_ns` u64 | `bpf_ktime_get_ns()` (CLOCK_MONOTONIC) |
+| 16 | `zone_id` u32 | the zone's id (§ 6.8, `manifest.json` `zone_ids`) |
+| 20 | `rule_index` u32 | the admitting rule's position in its block, every rule counted; `0xFFFFFFFF` for the default |
+| 24 | `ifindex` u32 | the interface the program ran on |
+| 28 | `hook` u8 | 1 `tc_ingress`, 2 `tc_egress` |
+| 29 | `family` u8 | 4 or 6 |
+| 30 | `proto` u8 | the IP protocol (the IPv6 next header) |
+| 31 | `flags` u8 | bit 0: `svc` and `svc_port` hold the frontend |
+| 32 | `src_port`, `dst_port` u16 | host order; 0 unless TCP or UDP (and an IPv4 packet's first fragment) |
+| 36 | `src`, `dst` 16 bytes each | network order, an IPv4 address in the first four |
+| 68 | `svc` 16 bytes | the frontend's address, network order |
+| 84 | `svc_port` u16 | the frontend's port, host order |
+| 88 | `policy_id` u32 | the first 32 bits of the SHA-256 of the policy text, as a drop event's |
+| 92 | pad u32 | |
+
+`(policy_id, zone_id, hook, rule_index)` names the admitting rule of one compilation, exactly as a drop event's names the dropping one, and `fd` names it from the running bundle only when the ids agree.
+
+**The cost in code.** Each admitting insert becomes `if (insert == 0 && fwl_flow_sampled(ctx)) fwl_flow_event(ctx, rule);`. `fwl_flow_event` (the window, the ring, the Service lookup) and, with a sample, `fwl_flow_sampled` (the hash) are `__noinline`, one copy per object, called side by side from the insert so that the deepest chain of frames is the deeper of the two and not their sum: on the agent's widest dual-stack pods program, at the verifier's 512 bytes with `fwl_frag_note` beside it, `fwl_flow_event` takes 16 bytes and `fwl_flow_sampled` 4, and the program's own frame is unchanged (`agent/tests/test_stack_budget.py`).
+
+### Byte identity
+
+A zone without the attribute (or with `off`) emits exactly what it did before the attribute existed: no map, no helper, every insert a plain statement. A test holds `off` and absent to the same bytes and neither to any `fwl_flow` symbol.
+
+### `.pkt` additions
+
+`expected.flow_records` is the complete list of records a packet wrote, each with every field: `zone`, `hook`, `rule` (an index, or `default`), `family`, `proto`, `src`, `dst`, `src_port`, `dst_port`, `service` (`addr:port`, `[addr]:port`, or `""`). `expected.flow_stats` is the complete set of `fwl_flow_stats` slots it moved (`{}` for a packet that opened no flow). Both are read by the plain tc run, so a case with `endpoints:`, `topology:` or `tunnel:` cannot carry them. A sequence's `advance` moves the window.
+
+### What the oracles prove, and what they do not
+
+The interpreter models the record from the conntrack table's own insert (`ConntrackTable.create` says whether it made the entry), the packet's fields, the Services state the translation left, the sample's hash (`flow_abi.sample_hash`, written apart from the C) and the window as a clock moved by `advance`; the BPF oracle reads the ring and the tally after each run. `fwl/tests/corpus/50_flow_records` (39 cases) covers a rule's and the default's admission, established and reply packets, a drop, an invalid segment, both hooks, IPv6 (and an IPv6 packet in a block that tracks none), UDP, ICMP, a rate-limited allow, a split block, a non-IP frame, Services (TCP, UDP, IPv6, and a direct flow to a backend that names none), the sample both ways and before the rate, the rate, and twelve refusals. `fwl/tests/unit/test_flow_records.py` plants the defects -- an object or a model that records nothing, one recording every admitted packet rather than every opened flow, the next rule named (both oracles), another policy id, a window that never reopens, a record counted as suppressed, a model or an object without the rate, without the sample, with another seed or the ports' word in the wrong order, without the Service, the reverse key's ports swapped, the wrong hook, the ports at the wrong offset, IPv6 addresses cut short -- and requires the corpus to go red; it also compiles the C hash for the host and holds it to the Python. A ring filling up (`lost`) is not reachable from one test run.
+
 ## Compilation
 
 The two constructs activate parse paths the same way v0.2 fields do:
