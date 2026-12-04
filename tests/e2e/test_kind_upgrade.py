@@ -30,6 +30,17 @@ def test_only_local_builds_are_loaded():
   assert up.local_names("docker.io/library/f:rc",
                         "ghcr.io/einheitdev/f-compiler:0.11.0") == ["f:rc"]
 
+def test_the_pod_targets_never_share_the_services_backend_port():
+  # A ClusterIP stream and a direct connection from one source port
+  # must never be one 4-tuple at the backend.
+  targets = up.stream_targets(["10.96.0.10", "fd00:10:96::a"],
+                              ["10.244.1.5", "fd00:10:244:1::5"])
+  assert targets == [
+    "clusterip-v4,10.96.0.10,80", "clusterip-v6,fd00:10:96::a,80",
+    f"pod-v4,10.244.1.5,{up.DIRECT_PORT}",
+    f"pod-v6,fd00:10:244:1::5,{up.DIRECT_PORT}"]
+  assert up.DIRECT_PORT != up.SERVICE_PORT
+
 def test_configure_sets_images_and_settings():
   text = up.configure(MANIFEST, "docker.io/library/f:rc",
                       "docker.io/library/f-compiler:rc", "172.18.0.2",
