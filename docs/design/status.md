@@ -2,7 +2,7 @@
 
 > **Snapshot from 2026-04-14, kept as a record rather than maintained.** Much of what it lists as working is gone: `bpf/fw.bpf.c`, `libf-api`, the `f-api` daemon, the slow path, and the cold-boot fallback whose consequences the "Known gaps" section below guessed at and understated. `f-appliance` removed all of it after measuring what the fallback did on a real box — it came up ALLOWING everything while reporting success. `docs/` is the current documentation set; this page is history.
 
-Snapshot of what exists in the repo today (2026-04-14). Companion to `doc/design.md` and `doc/fwl.md`, which describe the vision. This doc describes reality.
+Snapshot of what exists in the repo today (2026-04-14). Companion to `docs/design/v0.1-design.md` and `docs/design/fwl-sketch.md`, which describe the vision. This doc describes reality.
 
 ## What f is today
 
@@ -164,7 +164,7 @@ Should we pick one and delete the other path, or document the trade-off?
 The HTMX fragments have nowhere to land. Two paths:
 
 **Options:**
-- Build a real SPA shell (`ui/index.html`, Tailwind build, etc.) per `doc/design.md` — 2-3 days
+- Build a real SPA shell (`ui/index.html`, Tailwind build, etc.) per `docs/design/v0.1-design.md` — 2-3 days
 - Drop the UI entirely, lean on REST + a separate frontend project
 - Keep the API as-is and ship a minimal `ui/index.html` that just hosts the fragments
 
@@ -197,7 +197,7 @@ C++ tests use GoogleTest + `BPF_PROG_RUN`. FWL tests use pytest and only check g
 
 ### 11. Mesh / multi-source composition
 
-`doc/fwl.md` describes `@mesh`, `@deploy`, `@api` decorators and git-based multi-source composition. None of this exists. Is it in scope for the next phase, or deferred indefinitely?
+`docs/design/fwl-sketch.md` describes `@mesh`, `@deploy`, `@api` decorators and git-based multi-source composition. None of this exists. Is it in scope for the next phase, or deferred indefinitely?
 
 ### 12. bpffs perms / running as root
 
