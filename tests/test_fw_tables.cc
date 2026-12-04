@@ -272,6 +272,43 @@ TEST_F(TableCliTest, AnAddWithNoEntryIsRefusedWithoutAskingFd) {
   EXPECT_EQ(fd.Count(), 0);
 }
 
+TEST_F(TableCliTest, ForgetSendsItsOwnOpcode) {
+  ASSERT_NE(Spec("table forget"), nullptr);
+  EXPECT_EQ(Spec("table forget")->role, cli::RoleGate::OperatorOrAdmin);
+  EXPECT_EQ(Spec("table forget")->wire_command, "table_forget");
+  FakeFd fd(Socket(), R"({"ok":true,"op":"forget","table":"banned",)"
+                      R"("added":0,"removed":1,"unchanged":0,"max":64})");
+  auto tx = Transport();
+  auto resp = Send(*tx, "table_forget", {"banned", "203.0.113.7"});
+  EXPECT_FALSE(fw::IsRefusal(resp));
+  const auto last = fd.Last();
+  ASSERT_FALSE(last.empty());
+  EXPECT_EQ(static_cast<uint8_t>(last[0]), 31);
+  auto sent = json::parse(last.substr(1));
+  EXPECT_EQ(sent["table"], "banned");
+  EXPECT_EQ(sent["entries"], json::array({"203.0.113.7"}));
+  // Nothing to forget is refused here, as an empty add is.
+  EXPECT_TRUE(fw::IsRefusal(Send(*tx, "table_forget", {"banned"})));
+}
+
+TEST_F(TableCliTest, ALearnedTableShowsEachEntrysAge) {
+  auto out = Render("show table",
+                    {{"name", "banned"}, {"kind", "ipv4"},
+                     {"lifetime", "learned"}, {"ttl_s", 60},
+                     {"loaded", true}, {"max", 64}, {"live", 1},
+                     {"expired", 2},
+                     {"entries", json::array({"10.244.1.5"})},
+                     {"remembered",
+                      json::array({{{"entry", "10.244.1.5"},
+                                    {"age_s", 12},
+                                    {"expires_in_s", 48}}})}});
+  EXPECT_TRUE(Has(out, "written by rules, ttl 60s")) << out;
+  EXPECT_TRUE(Has(out, "1 live, 2 expired")) << out;
+  EXPECT_TRUE(Has(out, "10.244.1.5")) << out;
+  EXPECT_TRUE(Has(out, "12s ago")) << out;
+  EXPECT_TRUE(Has(out, "48s")) << out;
+}
+
 TEST_F(TableCliTest, ShowTableAsksForOneTable) {
   FakeFd fd(Socket(), R"({"name":"badhosts","entries":[]})");
   auto tx = Transport();

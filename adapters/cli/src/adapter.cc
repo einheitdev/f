@@ -2219,10 +2219,22 @@ auto RenderShowTables(const Response& resp, Renderer& renderer) -> void {
     return;
   }
   // One table: its entries are the table; the rest is said around it.
+  // A learned table's carry their age and what is left of the ttl.
+  const bool learned = j.contains("remembered");
   Table t;
   AddColumn(t, "ENTRY", Align::Left, Priority::High);
-  for (const auto& e : j.value("entries", json::array())) {
-    AddRow(t, {Cell{e.get<std::string>()}});
+  if (learned) {
+    AddColumn(t, "REMEMBERED", Align::Right, Priority::High);
+    AddColumn(t, "EXPIRES IN", Align::Right, Priority::High);
+    for (const auto& e : j.value("remembered", json::array())) {
+      AddRow(t, {Cell{e.value("entry", "")},
+                 Cell{std::format("{}s ago", e.value("age_s", 0))},
+                 Cell{std::format("{}s", e.value("expires_in_s", 0))}});
+    }
+  } else {
+    for (const auto& e : j.value("entries", json::array())) {
+      AddRow(t, {Cell{e.get<std::string>()}});
+    }
   }
   auto& out = Prose(renderer);
   out << std::format("table {} ({}, {}): {}\n", j.value("name", ""),
@@ -2234,8 +2246,15 @@ auto RenderShowTables(const Response& resp, Renderer& renderer) -> void {
     out << "  no rule in the running policy matches against it, so it "
            "has no map\n";
   } else {
-    out << std::format("  {} of {} entries", j.value("count", 0),
-                       j.value("max", 0));
+    if (learned) {
+      out << std::format("  {} live, {} expired (read as absent) of {}; "
+                         "`table forget {} <address>` lifts one now",
+                         j.value("live", 0), j.value("expired", 0),
+                         j.value("max", 0), j.value("name", ""));
+    } else {
+      out << std::format("  {} of {} entries", j.value("count", 0),
+                         j.value("max", 0));
+    }
     const auto writes = j.value("writes_since_load", 0);
     if (writes > 0) {
       out << std::format(", changed by {} runtime write(s) since the "
@@ -3746,6 +3765,7 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeTableList(),
         MakeTableAdd(),
         MakeTableDel(),
+        MakeTableForget(),
         MakeTableReplace(),
         MakeTableReload(),
         MakeEndpointAttach(),
@@ -3867,7 +3887,8 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "show_routes") {
       RenderShowRoutes(response, renderer);
     } else if (wc == "table_add" || wc == "table_del" ||
-               wc == "table_replace" || wc == "table_reload") {
+               wc == "table_replace" || wc == "table_reload" ||
+               wc == "table_forget") {
       RenderTableWrite(response, renderer);
     } else if (wc == "show_tables") {
       RenderShowTables(response, renderer);
@@ -5063,6 +5084,20 @@ class FwAdapter final : public cli::ProductAdapter {
     c.help = "Remove entries from a writable table, now, named by "
              "key (no identity). All or nothing; an entry that is not "
              "there is reported, not refused.";
+    return c;
+  }
+
+  static auto MakeTableForget() -> CommandSpec {
+    CommandSpec c = MakeTableAdd();
+    c.path = "table forget";
+    c.wire_command = "table_forget";
+    c.help = "Delete addresses a table's own rules remembered "
+             "(`remember ... in <table>`): lift a ban before its ttl "
+             "runs out. The map only -- the table has no file -- and "
+             "the next `remember` writes the address again. `show "
+             "table <name>` lists what it holds, with each entry's age.";
+    c.args[0].help = "A table the policy's rules write (it has a ttl)";
+    c.args[1].help = "The addresses to forget, e.g. 203.0.113.7";
     return c;
   }
 
