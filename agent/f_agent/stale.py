@@ -83,6 +83,10 @@ class PolicyHealth:
     # (key, digest, reason) already given an Event.
     self.evented = set()
     self.stale = False
+    # key -> (the policy object, its digest): a pass digests only the
+    # policies whose objects are new (an informer replaces an object
+    # that changed), not every policy in the cluster.
+    self._digests = {}
     stats.set("policy_stale", 0)
     stats.set("policy_stale_policies", 0)
 
@@ -91,12 +95,21 @@ class PolicyHealth:
 
     Returns the NetworkPolicies not in force, sorted.
     """
-    current = {k: spec_digest(p) for k, p in cluster.policies.items()}
-    current.update({FQDN + k: spec_digest(p) for k, p in
+    seen = {}
+
+    def digest(key, policy):
+      had = self._digests.get(key)
+      d = had[1] if had is not None and had[0] is policy else spec_digest(
+        policy)
+      seen[key] = (policy, d)
+      return d
+    current = {k: digest(k, p) for k, p in cluster.policies.items()}
+    current.update({FQDN + k: digest(FQDN + k, p) for k, p in
                     (getattr(cluster, "fqdn_policies", None) or {}).items()})
-    current.update({FIREWALL + k: spec_digest(p) for k, p in
+    current.update({FIREWALL + k: digest(FIREWALL + k, p) for k, p in
                     (getattr(cluster, "firewall_policies", None)
                      or {}).items()})
+    self._digests = seen
     if in_force:
       self._in_force(current)
       return []

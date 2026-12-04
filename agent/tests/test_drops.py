@@ -200,6 +200,34 @@ def test_the_watcher_explains_counts_and_asks_from_where_it_left():
           'policy="all,allow-be",rule="tc_ingress/1"} 1') in text
   assert 'f_drop_events_total{result="lost"} 0' in text
 
+def test_the_cluster_is_indexed_only_when_an_event_needs_it(monkeypatch):
+  made = []
+  real = drops.Directory
+
+  def counting(*args):
+    made.append(1)
+    return real(*args)
+  monkeypatch.setattr(drops, "Directory", counting)
+  fd = FakeFd([{"enabled": True, "events": [], "next": 0, "stats": {}},
+               {"enabled": True, "events": [event(
+                 EGRESS_RULE, "10.244.1.10", "10.244.2.11")], "next": 1,
+                "stats": {}},
+               {"enabled": True, "events": [event(
+                 EGRESS_RULE, "10.244.1.10", "10.244.2.11", seq=2)],
+                "next": 2, "stats": {}}])
+  w = drops.DropWatcher(fd)
+  made.clear()
+  # A pass per change: none of them walks the pods.
+  for _ in range(3):
+    w.update(cluster(), RECORDS)
+  w.poll()
+  assert made == []
+  w.poll()
+  w.poll()
+  # Once, for the last pass's cluster, however many polls read it.
+  assert made == [1]
+  assert w.recent()["events"][0]["src"]["name"] == "fe"
+
 def test_without_drop_events_there_is_no_tally():
   w = drops.DropWatcher(FakeFd([{"enabled": False, "events": [],
                                  "next": 0, "stats": {}}]))

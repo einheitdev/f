@@ -47,6 +47,7 @@ from f_agent import firewall
 from f_agent import fqdn
 from f_agent import healthcheck
 from f_agent import identity as ids
+from f_agent import incremental
 from f_agent import kube
 from f_agent import metrics
 from f_agent import model
@@ -118,6 +119,16 @@ class Store:
     # store (plus `touch`): the generation.
     self.events = 0
     self.changes = 0
+    # What changed since the last `take`: keys by Cluster attribute,
+    # and whether the identity numbering was touched; and how many
+    # takes there have been.
+    self._dirty = self._clean()
+    self._touched = False
+    self.takes = 0
+
+  @staticmethod
+  def _clean():
+    return {f.name: set() for f in dataclasses.fields(model.Cluster)}
 
   @staticmethod
   def _key(kind, obj):
@@ -140,11 +151,13 @@ class Store:
           key = self._key(kind, o)
           old = table.get(key)
           fresh[key] = old if same(old, o) else o
-        changed = (fresh.keys() != table.keys()
-                   or any(fresh[k] is not table[k] for k in fresh))
+        keys = {k for k in fresh if fresh[k] is not table.get(k)}
+        keys.update(k for k in table if k not in fresh)
+        changed = bool(keys)
         if changed:
           table.clear()
           table.update(fresh)
+          self._dirty[attr] |= keys
       else:
         o = factory.from_api(payload)
         key = self._key(kind, o)
@@ -154,6 +167,8 @@ class Store:
           changed = not same(table.get(key), o)
           if changed:
             table[key] = o
+        if changed:
+          self._dirty[attr].add(key)
       if not changed:
         return
       self.changes += 1
@@ -171,7 +186,21 @@ class Store:
     store's collections (the identity numbering): a pass is due."""
     with self.lock:
       self.changes += 1
+      self._touched = True
     self.changed.set()
+
+  def take(self):
+    """(snapshot, incremental.Changes): a snapshot and what changed
+    since the last take, together, so that a pass over the snapshot
+    knows which objects are new to it."""
+    with self.lock:
+      snap = model.Cluster(**{f.name: dict(getattr(self.cluster, f.name))
+                              for f in dataclasses.fields(model.Cluster)})
+      changes = incremental.Changes(self._dirty, self._touched, self.takes)
+      self._dirty = self._clean()
+      self._touched = False
+      self.takes += 1
+    return snap, changes
 
   def snapshot(self):
     """A copy to translate from, outside the lock.
@@ -235,6 +264,21 @@ class Agent:
   pass still runs every `--full-resync` seconds (300), which plans
   every Service again, and after any pass that failed or left work over
   (a policy not in force, Events not yet posted).
+
+  **A pass for a change translates the change** (incremental.py). The
+  store hands each pass what changed since the last one with its
+  snapshot (`Store.take`); the engine turns that into the tables'
+  deltas and the reconciler writes those, so a pod replaced, a Service,
+  a NetworkPolicy or a node costs about what it changes rather than a
+  translation of the whole cluster. A full pass -- translate.translate,
+  every table diffed -- is still what runs first, every `--full-resync`
+  seconds, after a pass that failed or left work over, and for a change
+  the engine does not take; each one is also a check of the engine,
+  whose state is compared with the full translation
+  (`f_agent_incremental_checks_total`), and `--verify-incremental N`
+  compares it on one incremental pass in N as well. Node-level work
+  (routes, WireGuard peers) runs when nodes change, and otherwise at
+  most every `--resync` seconds while the cluster changes.
   """
 
   def __init__(self, args, fd, store, reconciler, allocator,
@@ -333,8 +377,23 @@ class Agent:
                         if state_dir else None))
     self.firewall_health = firewall_health if firewall_health is not None \
       else firewall.Health(self.stats, getattr(args, "node_name", ""))
-    # What GET /status reports (status.py): set as each pass learns it.
+    # Incremental translation (incremental.py): None when off. It
+    # shares the allocator, the Service numbers and the planner with
+    # the full passes. `engine_seq`: the Store take it has taken last.
     config = getattr(reconciler, "config", None)
+    self.engine = (incremental.Engine(config, allocator, self.numbers,
+                                      self.planner)
+                   if config is not None
+                   and getattr(args, "incremental", True) else None)
+    self.engine_seq = None
+    self.verify_every = int(getattr(args, "verify_incremental", 0) or 0)
+    self.incremental_passes = 0
+    # Why the engine last gave way to a full pass, said once a change.
+    self.fallback_said = None
+    # When the node's routes and WireGuard peers are synced again by a
+    # pass that did not change the nodes.
+    self.next_node_sync = monotonic()
+    # What GET /status reports (status.py): set as each pass learns it.
     self.state = state if state is not None else node_status.NodeState(
       getattr(args, "node_name", ""),
       routing=getattr(config, "routing", "native"),
@@ -349,11 +408,16 @@ class Agent:
       if self.check():
         return "check"
     self.settled = None
-    self.pending = False
-    self.once(self.store.snapshot())
+    pending, self.pending = self.pending, False
+    take = getattr(self.store, "take", None)
+    if take is not None:
+      cluster, changes = take()
+    else:
+      cluster, changes = self.store.snapshot(), None
+    kind = self.once(cluster, changes, force_full=pending)
     if not self.pending:
       self.settled = inputs
-    return "full"
+    return kind
 
   def _before(self, cluster, me):
     """What a pass does for the node before it plans: a podCIDR asked
@@ -386,13 +450,17 @@ class Agent:
       except Exception as exc:  # noqa: BLE001 - retried next pass
         LOG.warning("identities: collection: %s", exc)
 
-  def _after(self, cluster):
+  def _after(self, cluster, routes=True):
     """What a pass does for the node once fd holds its plan: the routes
-    and WireGuard peers to the other nodes, the CNI configuration."""
+    and WireGuard peers to the other nodes (`routes`), the CNI
+    configuration."""
     me = cluster.nodes.get(self.args.node_name)
-    with self.node_changes() as go:
-      if go:
-        self.sync_node_routes(cluster, me)
+    if routes:
+      self.next_node_sync = self.monotonic() + getattr(self.args, "resync",
+                                                       5.0)
+      with self.node_changes() as go:
+        if go:
+          self.sync_node_routes(cluster, me)
     with self.node_changes():
       self.write_cni_config(cluster, me)
 
@@ -419,8 +487,10 @@ class Agent:
     self.stats.inc("checks")
     return True
 
-  def once(self, cluster):
-    """One reconciliation pass over `cluster`."""
+  def once(self, cluster, changes=None, force_full=False):
+    """One reconciliation pass over `cluster`: incremental when the
+    engine takes `changes` (incremental.Changes, what changed since the
+    last pass), else full. "incremental" or "full"."""
     records = reconcile.read_records(self.args.record_dir)
     extra = {f"{r.get('namespace')}/{r.get('pod')}": r["address"]
              for r in records.values()
@@ -444,28 +514,26 @@ class Agent:
         LOG.warning("identities: cannot read the cluster's numbering: %s",
                     exc)
     self._find_uplink(me)
-    if self.monotonic() >= self.next_full:
-      # The safety net under planning only what changed: every Service
-      # planned again from the cluster, and the tables diffed whole.
-      self.planner.reset()
-      self.next_full = self.monotonic() + getattr(self.args, "full_resync",
-                                                  300.0)
+    engine = self.engine
+    if engine is not None and (engine.allocator is not self.allocator
+                               or engine.numbers is not self.numbers
+                               or engine.planner is not self.planner):
+      # Replaced since the engine was made (tests do): built again.
+      engine.allocator, engine.numbers = self.allocator, self.numbers
+      engine.planner = self.planner
+      engine.live = False
     fw = self.firewall.resolve(cluster)
-    plan = translate.translate(cluster, self.allocator, self.rec.config,
-                               extra, numbers=self.numbers,
-                               extra_pod_ips6=extra6, planner=self.planner,
-                               sizes=self._sizes(), firewall=fw.in_force())
-    failed = getattr(self.rec, "resize_failed", None)
-    if failed is not None and failed(plan):
-      # fwl or fd refused the policy that resizes a Services table (the
-      # log says why): plan at the sizes fd has, leaving out what does
-      # not fit, rather than write what its maps cannot hold.
-      plan = translate.translate(cluster, self.allocator, self.rec.config,
-                                 extra, numbers=self.numbers,
-                                 extra_pod_ips6=extra6,
-                                 planner=self.planner,
-                                 sizes=self._sizes(), resize=False,
-                                 firewall=fw.in_force())
+    full_due = self.monotonic() >= self.next_full
+    plan = None
+    if not (full_due or force_full):
+      plan = self._incremental(cluster, changes, extra, extra6, fw)
+    kind = "incremental" if plan is not None else "full"
+    if plan is None:
+      plan = self._full(cluster, changes, extra, extra6, fw, full_due)
+    else:
+      self.incremental_passes += 1
+      self.stats.inc("incremental_passes")
+    keys = changes.keys if changes is not None else {}
     self.report_dropped(cluster, plan)
     skipped = getattr(plan, "firewall_skipped", None) or {}
     self.firewall_health.observe(fw, skipped)
@@ -509,21 +577,155 @@ class Agent:
     # What a cloud load balancer asks this node, now that fd holds this
     # pass's Services. Served with the LoadBalancer addresses they are
     # for: with NodePorts on.
-    self.health.update(
-      healthcheck.desired(cluster, self.args.node_name,
-                          svcs.slice_index(cluster))
-      if getattr(self.rec.config, "nodeports", False) else {},
-      healthy=True)
+    if kind == "full" or keys.get("services") or keys.get("slices") or (
+        keys.get("nodes")):
+      self.health.update(
+        healthcheck.desired(cluster, self.args.node_name,
+                            self.engine.slice_index()
+                            if kind == "incremental"
+                            else svcs.slice_index(cluster))
+        if getattr(self.rec.config, "nodeports", False) else {},
+        healthy=True)
     took = time.monotonic() - t0
     self.stats.set("last_sync_seconds", took)
     if stats["compiled"] or stats["entries"] or stats["relabels"]:
       LOG.info("sync: %s, %d table entries written, %d endpoints "
-               "relabelled, %d of %d Services planned, %.0f ms",
+               "relabelled, %d of %d Services planned, %.0f ms%s",
                "COMPILED" if stats["compiled"] else "no compile",
                stats["entries"], stats["relabels"], self.planner.planned,
-               len(cluster.services), took * 1000)
-    self._after(cluster)
+               len(cluster.services), took * 1000,
+               ", incremental" if kind == "incremental" else "")
+    self._after(cluster, routes=(
+      kind == "full" or bool(keys.get("nodes"))
+      or self.monotonic() >= self.next_node_sync))
     self.last = (cluster, plan)
+    return kind
+
+  def _fallback(self, code, why):
+    """A pass the engine gave way to a full one: counted, and said once
+    while the reason stays the same."""
+    self.stats.inc("full_passes", reason=code)
+    if (code, why) != self.fallback_said:
+      self.fallback_said = (code, why)
+      LOG.info("incremental: a full pass: %s", why)
+
+  def _incremental(self, cluster, changes, extra, extra6, fw):
+    """The engine's plan for `changes`, or None for a full pass."""
+    engine = self.engine
+    if engine is None:
+      self.stats.inc("full_passes", reason="off")
+      return None
+    if changes is None or not engine.live or (
+        self.engine_seq is None or changes.seq != self.engine_seq + 1):
+      engine.live = False
+      self._fallback("not_built", "the engine is built at this pass")
+      return None
+    try:
+      plan = engine.update(cluster, changes.keys, changes.touched, extra,
+                           extra6, sizes=self._sizes(),
+                           firewall=fw.in_force())
+    except incremental.NeedFull as exc:
+      self._fallback(exc.code, str(exc))
+      return None
+    except Exception:  # noqa: BLE001 - the full pass stands in
+      LOG.exception("incremental: the engine failed; a full pass")
+      self.stats.inc("full_passes", reason="error")
+      return None
+    self.engine_seq = changes.seq
+    failed = getattr(self.rec, "resize_failed", None)
+    if failed is not None and failed(plan):
+      engine.live = False
+      self._fallback("resize", "a Services table's resize was refused")
+      return None
+    self.fallback_said = None
+    if self.verify_every and (
+        self.incremental_passes % self.verify_every == 0):
+      ref = translate.translate(
+        cluster, incremental.Peek(self.allocator), self.rec.config, extra,
+        numbers=self.numbers.copy(), extra_pod_ips6=extra6,
+        planner=svcs.Planner(), sizes=self._sizes(),
+        firewall=fw.in_force())
+      if not self._compare(plan, ref, "a sampled incremental pass"):
+        engine.live = False
+        self.stats.inc("full_passes", reason="differs")
+        return None
+    return plan
+
+  def _compare(self, plan, ref, what):
+    """Whether the engine's `plan` is the full translation `ref`:
+    counted, and said loudly when not."""
+    diff = incremental.equal(plan, ref)
+    self.stats.inc("incremental_checks",
+                   result="differs" if diff else "equal")
+    if diff:
+      LOG.error("incremental: %s differs from a full translation in %s; "
+                "full passes until the engine is built again",
+                what, ", ".join(diff))
+    return not diff
+
+  def _full(self, cluster, changes, extra, extra6, fw, full_due):
+    """translate.translate's plan; the engine brought to it and compared
+    with it on the way, so that the next pass can be incremental."""
+    engine = self.engine
+    usable = engine is not None and changes is not None and not getattr(
+      cluster, "fqdn_policies", None)
+    inc_plan = None
+    if usable and engine.live and self.engine_seq is not None and (
+        changes.seq == self.engine_seq + 1):
+      # Before the planner is reset: the engine plans Services with it.
+      try:
+        inc_plan = engine.update(cluster, changes.keys, changes.touched,
+                                 extra, extra6, sizes=self._sizes(),
+                                 firewall=fw.in_force())
+      except Exception:  # noqa: BLE001 - built again below
+        inc_plan = None
+    if engine is not None:
+      engine.live = False
+    if full_due:
+      # The safety net under planning only what changed: every Service
+      # planned again from the cluster, and the tables diffed whole.
+      self.planner.reset()
+      self.next_full = self.monotonic() + getattr(self.args, "full_resync",
+                                                  300.0)
+    plan = translate.translate(cluster, self.allocator, self.rec.config,
+                               extra, numbers=self.numbers,
+                               extra_pod_ips6=extra6, planner=self.planner,
+                               sizes=self._sizes(), firewall=fw.in_force())
+    failed = getattr(self.rec, "resize_failed", None)
+    if failed is not None and failed(plan):
+      # fwl or fd refused the policy that resizes a Services table (the
+      # log says why): plan at the sizes fd has, leaving out what does
+      # not fit, rather than write what its maps cannot hold.
+      plan = translate.translate(cluster, self.allocator, self.rec.config,
+                                 extra, numbers=self.numbers,
+                                 extra_pod_ips6=extra6,
+                                 planner=self.planner,
+                                 sizes=self._sizes(), resize=False,
+                                 firewall=fw.in_force())
+      usable = False
+    if not usable or plan.dropped:
+      return plan
+    what = "the engine, kept from the last pass,"
+    if inc_plan is None:
+      what = "the engine, built from this pass's cluster,"
+      try:
+        inc_plan = engine.build(cluster, extra, extra6, sizes=self._sizes(),
+                                firewall=fw.in_force())
+      except incremental.NeedFull as exc:
+        self._fallback(exc.code, str(exc))
+        return plan
+      except Exception:  # noqa: BLE001 - full passes until it builds
+        LOG.exception("incremental: the engine cannot be built")
+        return plan
+    if self._compare(inc_plan, plan, what):
+      engine.live = True
+      self.engine_seq = changes.seq
+      # fd's tables are this plan's once it is written: the engine's
+      # next deltas are from here.
+      plan.version = inc_plan.version
+    else:
+      engine.live = False
+    return plan
 
   @contextlib.contextmanager
   def node_changes(self):
@@ -1215,6 +1417,18 @@ def build_parser():
                  help="seconds between full passes when nothing changes "
                       "(translating the cluster and planning every "
                       "Service again)")
+  p.add_argument("--no-incremental", dest="incremental",
+                 action="store_false",
+                 default=env("F_INCREMENTAL", "1") != "0",
+                 help="translate the whole cluster at every change "
+                 "rather than only what changed (incremental.py)")
+  p.add_argument("--verify-incremental", type=int,
+                 default=int(env("F_VERIFY_INCREMENTAL", "0") or 0),
+                 help="compare the incremental translation with a full "
+                 "one on one incremental pass in N (0: only at the "
+                 "periodic full passes); a difference is counted in "
+                 "f_agent_incremental_checks_total and logged, and the "
+                 "pass made full")
   p.add_argument("--services-max", type=int,
                  default=int(env("F_SERVICES_MAX", "") or
                              svcs.FRONTEND_CEILING),

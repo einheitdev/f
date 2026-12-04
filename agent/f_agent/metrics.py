@@ -172,6 +172,30 @@ CATALOGUE = {
                            "node instead of translating the cluster; "
                            "each is a successful pass in "
                            "f_agent_syncs_total too."),
+  "f_agent_incremental_passes_total": (COUNTER, "Passes that translated "
+                                       "only what changed (incremental "
+                                       "translation) and wrote the "
+                                       "tables' deltas; each is a "
+                                       "successful pass in "
+                                       "f_agent_syncs_total too."),
+  "f_agent_full_passes_total": (COUNTER, "Passes that translated the "
+                                "whole cluster rather than the change, "
+                                "by reason: not_built (the first pass, or "
+                                "the one after a full pass could not "
+                                "build the engine), fqdn, firewall, node, "
+                                "families, services_max, resize, error, "
+                                "differs, off. The periodic "
+                                "--full-resync and passes after a failure "
+                                "are not counted here."),
+  "f_agent_incremental_checks_total": (COUNTER, "Comparisons of the "
+                                       "incremental translation with a "
+                                       "full one, by result (equal, "
+                                       "differs): at every full pass, and "
+                                       "on one incremental pass in "
+                                       "--verify-incremental. A differs "
+                                       "is a bug; the agent then makes "
+                                       "full passes until the engine is "
+                                       "built again."),
   "f_agent_wireguard_peers": (GAUGE, "Other nodes this node's WireGuard "
                               "device has as peers (encryption: "
                               "wireguard); a node not yet a peer is "
@@ -478,9 +502,17 @@ class AgentStats:
                       counters.get(("table_entries", ()), 0)))
     out.append(Sample("f_agent_checks_total",
                       counters.get(("checks", ()), 0)))
+    out.append(Sample("f_agent_incremental_passes_total",
+                      counters.get(("incremental_passes", ()), 0)))
+    for r in ("equal", "differs"):
+      out.append(Sample("f_agent_incremental_checks_total",
+                        counters.get(("incremental_checks",
+                                      (("result", r),)), 0), result=r))
     for (key, labels), v in sorted(counters.items()):
       if key == "scrape_errors":
         out.append(Sample("f_agent_scrape_errors_total", v, **dict(labels)))
+      elif key == "full_passes":
+        out.append(Sample("f_agent_full_passes_total", v, **dict(labels)))
     out.append(Sample("f_agent_last_sync_success_timestamp_seconds",
                       last_wall))
     if last_ok is not None:
@@ -492,7 +524,9 @@ class AgentStats:
 
 def observe_plan(stats, cluster, plan, records):
   """The gauges one pass's translation implies."""
-  stats.set("identities", len(set(plan.pod_idents.values())))
+  # Every pod identity in the plan, by number: the distinct numbers its
+  # pods have, without reading every pod.
+  stats.set("identities", len(plan.identities))
   stats.set("pods", len(plan.pod_idents), scope="cluster")
   stats.set("pods", len(records), scope="node")
   stats.set("network_policies", len(cluster.policies))

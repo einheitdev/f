@@ -304,3 +304,14 @@ def test_with_query_adds_to_a_query_the_path_has():
   assert ks.with_query("/api/v1/pods", {"limit": 1}) == "/api/v1/pods?limit=1"
   assert ks.with_query("/x?fieldSelector=a%3Db", {"limit": 1}) == (
       "/x?fieldSelector=a%3Db&limit=1")
+
+def test_the_report_shows_the_incremental_passes_where_recorded():
+  doc = {"steps": [{"nodes": 10, "churn": {"incremental_per_s": 3.5},
+                    "metrics": {
+                      "f_agent_incremental_checks_total{result=equal}": 2.0,
+                      "f_agent_incremental_checks_total{result=differs}":
+                      0.0}},
+                   {"nodes": 20, "churn": {}, "metrics": {}}]}
+  text = ks.report(doc)
+  assert "| of which incremental | 3.50 | - |" in text
+  assert "| incremental checks, equal / differs | 2 / 0 | - |" in text

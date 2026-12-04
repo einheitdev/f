@@ -233,3 +233,24 @@ def test_a_changed_set_in_force_is_said_once(caplog):
                   "0 deleted)",
                   f"{stale.IN_FORCE} 1 NetworkPolicies (0 new or changed, "
                   "1 deleted)"]
+
+def test_a_pass_digests_only_the_policies_that_are_new(monkeypatch):
+  h, _stats, _posted = health()
+  digested = []
+  real = stale.spec_digest
+
+  def counting(p):
+    digested.append(p.name)
+    return real(p)
+  monkeypatch.setattr(stale, "spec_digest", counting)
+  c = cluster("a", "b")
+  h.observe(c, True)
+  assert sorted(digested) == ["a", "b"]
+  digested.clear()
+  h.observe(c, True)
+  assert digested == []
+  # A changed policy is a new object (an informer replaces it).
+  c.policies["web/a"] = model.Policy("web", "a", {
+    "podSelector": {}, "ingress": []})
+  assert h.observe(c, False, "tables_refused") == ["web/a"]
+  assert digested == ["a"]

@@ -114,6 +114,14 @@ class Allocator:
       self._next[space] += 1
     return self._ids[k]
 
+  def number(self, key):
+    """The pod identity of IdentityKey `key`, or None: never made."""
+    return self._ids.get(self._key("pod", key))
+
+  def peek(self, space, key):
+    """The identity of `key` in `space`, or None: never made."""
+    return self._ids.get(self._key(space, key))
+
   def retain(self, live):
     """Forget every identity whose (space, key) is not in `live`."""
     keep = {self._key(s, k) for s, k in live}
@@ -259,10 +267,23 @@ class ClusterAllocator:
     with self._lock:
       return self._data, self._rv
 
+  @property
+  def version(self):
+    """The numbering's resourceVersion: it changes whenever the
+    numbering may have (incremental.Engine reads every live label
+    set's number again then)."""
+    return self._rv
+
   def number(self, key):
     """The cluster's number for IdentityKey `key`, or None."""
     v = self._data.get(digest(key))
     return int(v) if v is not None else None
+
+  def peek(self, space, key):
+    """The identity of `key` in `space`, or None: never made."""
+    if space == "pod":
+      return self.number(key)
+    return self.local.peek(space, key)
 
   def _next(self, data):
     used = {int(v) for k, v in data.items() if k != "next"}

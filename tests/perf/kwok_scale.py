@@ -147,6 +147,9 @@ AGENT_GAUGES = (
     "f_agent_syncs_total", "f_agent_compiles_total",
     "f_agent_table_entries_written_total", "f_agent_table_batches_total",
     "f_agent_selectors", "f_agent_checks_total",
+    # Incremental translation (agent/f_agent/incremental.py).
+    "f_agent_incremental_passes_total", "f_agent_full_passes_total",
+    "f_agent_incremental_checks_total",
 )
 SYNC_LINE = re.compile(
     r"sync: (COMPILED|no compile), (\d+) table entries written, (\d+) "
@@ -563,6 +566,8 @@ def report(doc):
                  lambda s: _fmt(s["rest"]["checks_per_s"])))
   out.append(row("passes a second, churning",
                  lambda s: _fmt(s["churn"]["passes_per_s"])))
+  out.append(row("of which incremental",
+                 lambda s: _fmt(s["churn"]["incremental_per_s"])))
   out.append(row("the last pass, sampled at rest, ms",
                  lambda s: _med(s["rest"]["last_sync_ms"], "{:.0f}")))
   out.append(row("a pass that wrote, churning, ms",
@@ -596,6 +601,10 @@ def report(doc):
       int(s["metrics"]["f_agent_wireguard_peers"]))))
   out.append(row("policy stale", lambda s: str(
       int(s["metrics"]["f_agent_policy_stale"]))))
+  out.append(row("incremental checks, equal / differs", lambda s: "{} / {}"
+                 .format(*(int(s["metrics"][
+                     "f_agent_incremental_checks_total{result=%s}" % r])
+                           for r in ("equal", "differs")))))
   out += ["", "**API server, estimated for one agent per node** (from one "
           "agent's lists and watches)", "", head, rule]
   out.append(row("one agent's full list, MiB",
@@ -1151,6 +1160,8 @@ class Bench:
     dt = time.time() - t0
     checks = (m1.get("f_agent_checks_total", 0)
               - m0.get("f_agent_checks_total", 0))
+    incremental = (m1.get("f_agent_incremental_passes_total", 0)
+                   - m0.get("f_agent_incremental_passes_total", 0))
     syncs = sum(v for k, v in m1.items() if k.startswith("f_agent_syncs"))
     syncs -= sum(v for k, v in m0.items() if k.startswith("f_agent_syncs"))
     failed = sum(v for k, v in m1.items() if k.startswith("f_agent_syncs")
@@ -1171,6 +1182,7 @@ class Bench:
         "fd_container_cores": cpu_ct.get("fd"),
         "passes_per_s": syncs / dt,
         "checks_per_s": checks / dt,
+        "incremental_per_s": incremental / dt,
         "failed_per_s": failed / dt,
         "cm_gets_per_s": (a1[0] - a0[0]) / dt,
         "cm_get_bytes_per_s": (a1[1] - a0[1]) / dt,
