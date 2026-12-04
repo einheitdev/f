@@ -18,6 +18,7 @@ passes would have numbered it.
 
 import dataclasses
 import json
+import logging
 import os
 import random
 
@@ -793,9 +794,40 @@ def test_fqdn_policies_are_translated_whole(idle):  # noqa: F811
   for i in range(3):
     a.store.apply(pod_event(f"q{i}", ip=f"10.244.1.{80 + i}"))
     assert a.step(inputs(a)) == "full"
-  assert a.stats.counter("full_passes", reason="fqdn") == 1
+  # Every pass with one in the cluster says why it is full: the first
+  # when the engine gives way, the rest while it stays unbuilt.
+  assert a.stats.counter("full_passes", reason="fqdn") == 3
+  assert a.stats.counter("full_passes", reason="not_built") == 1
   assert len(idle.translated) == 4
   assert not a.engine.live
+
+def test_an_fqdn_policy_from_the_start_is_the_reason_given(
+    idle, caplog):  # noqa: F811
+  # The 0.11.0 release check on kind: an agent that started with an
+  # FQDNPolicy in the cluster counted every pass as `not_built` and
+  # logged "the engine is built at this pass", forever.
+  from f_agent import fqdn
+  a = idle.a
+  a.store.cluster.fqdn_policies["web/f"] = fqdn.FQDNPolicy("web", "f", {
+    "podSelector": {}, "egress": [{"toFQDNs": [{"matchName": "x.io"}]}]})
+  a.store.touch()
+  caplog.set_level(logging.INFO)
+  assert a.step(inputs(a)) == "full"
+  for i in range(2):
+    a.store.apply(pod_event(f"r{i}", ip=f"10.244.1.{90 + i}"))
+    assert a.step(inputs(a)) == "full"
+  assert a.stats.counter("full_passes", reason="fqdn") == 3
+  assert a.stats.counter("full_passes", reason="not_built") == 0
+  assert "the engine is built at this pass" not in caplog.text
+  assert caplog.text.count("FQDNPolicies are translated whole") == 1
+  # The last one gone, the engine is built again and takes changes.
+  del a.store.cluster.fqdn_policies["web/f"]
+  a.store.touch()
+  a.store.apply(pod_event("s", ip="10.244.1.95"))
+  assert a.step(inputs(a)) == "full"
+  assert a.engine.live
+  a.store.apply(pod_event("t", ip="10.244.1.96"))
+  assert a.step(inputs(a)) == "incremental"
 
 def test_without_the_engine_every_change_is_full(idle):  # noqa: F811
   a = idle.a

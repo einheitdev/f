@@ -615,6 +615,12 @@ class Agent:
     if engine is None:
       self.stats.inc("full_passes", reason="off")
       return None
+    if getattr(cluster, "fqdn_policies", None):
+      # _full does not build the engine while any exists: every such
+      # pass is full for them, not for an engine still to be built.
+      engine.live = False
+      self._fallback("fqdn", "FQDNPolicies are translated whole")
+      return None
     if changes is None or not engine.live or (
         self.engine_seq is None or changes.seq != self.engine_seq + 1):
       engine.live = False
