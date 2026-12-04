@@ -4,6 +4,7 @@
 #include "f/tables.h"
 
 #include <arpa/inet.h>
+#include <endian.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -17,6 +18,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <format>
 #include <optional>
@@ -1569,6 +1571,33 @@ class BpfTableMap : public TableMap {
     return out;
   }
 
+  auto ReadStamped() const
+      -> std::expected<std::vector<std::pair<TableKey, uint64_t>>,
+                       std::string> override {
+    if (value_size_ != sizeof(uint64_t)) {
+      return std::unexpected(std::format(
+          "the map's values are {} bytes, not a timestamp", value_size_));
+    }
+    std::vector<std::pair<TableKey, uint64_t>> out;
+    TableKey key(key_size_, 0);
+    TableKey next(key_size_, 0);
+    bool have = false;
+    while (bpf_map_get_next_key(fd_, have ? key.data() : nullptr,
+                                next.data()) == 0) {
+      uint64_t stamp = 0;
+      // An entry the LRU evicted between the two calls is skipped.
+      if (bpf_map_lookup_elem(fd_, next.data(), &stamp) == 0) {
+        out.emplace_back(next, stamp);
+      }
+      key = next;
+      have = true;
+    }
+    if (errno != ENOENT) {
+      return std::unexpected(std::string(std::strerror(errno)));
+    }
+    return out;
+  }
+
  private:
   int fd_;
   uint32_t key_size_;
@@ -2058,6 +2087,196 @@ auto TableBatch(TableStore& store, const std::vector<TableBatchOp>& ops)
               {"persist_us", persist_us}};
 }
 
+namespace {
+
+auto MonoNowNs(const TableStore& store) -> uint64_t {
+  if (store.mono_ns) return store.mono_ns();
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ULL +
+         static_cast<uint64_t>(ts.tv_nsec);
+}
+
+/// A learned table's live entries into `row`: `entries` (the addresses,
+/// as every other table's are listed), `remembered` (each with its age
+/// and the seconds its ttl has left) and `expired` (still in the map,
+/// read as absent by the datapath until the LRU reclaims them). The
+/// mirror is not consulted: the datapath is this table's writer.
+auto ListLearned(const TableStore& store, const LiveTable& t, json& row)
+    -> void {
+  auto rows = t.map->ReadStamped();
+  if (!rows) {
+    row["entries_error"] = rows.error();
+    return;
+  }
+  const uint64_t now = MonoNowNs(store);
+  const uint64_t ttl_ns = uint64_t{t.spec.ttl_s} * 1'000'000'000ULL;
+  // The longest-remembered first: the order a ban was put in.
+  std::sort(rows->begin(), rows->end(),
+            [](const auto& a, const auto& b) { return a.second < b.second; });
+  json entries = json::array();
+  json remembered = json::array();
+  size_t expired = 0;
+  for (const auto& [key, stamp] : *rows) {
+    const uint64_t age = now > stamp ? now - stamp : 0;
+    // The datapath's own test (`fwl_tbl_<id>_v4`): older than the ttl
+    // reads as a miss.
+    if (age > ttl_ns) {
+      expired++;
+      continue;
+    }
+    if (entries.size() >= kTableListMax) {
+      row["truncated"] = true;
+      continue;
+    }
+    const auto text = FormatLearnedKey(t.spec, key);
+    entries.push_back(text);
+    remembered.push_back({{"entry", text},
+                          {"age_s", age / 1'000'000'000ULL},
+                          {"expires_in_s",
+                           (ttl_ns - age + 999'999'999ULL) / 1'000'000'000ULL}});
+  }
+  row["entries"] = entries;
+  row["remembered"] = remembered;
+  row["live"] = remembered.size();
+  row["expired"] = expired;
+}
+
+}  // namespace
+
+auto FormatLearnedKey(const TableSpec& spec, const TableKey& key)
+    -> std::string {
+  uint8_t addr[16] = {};
+  if (!spec.v6) {
+    if (key.size() != 4) return "?";
+    uint32_t host = 0;
+    std::memcpy(&host, key.data(), 4);
+    const uint32_t net = htonl(host);
+    std::memcpy(addr, &net, 4);
+  } else {
+    if (key.size() != 16) return "?";
+    for (int half = 0; half < 2; ++half) {
+      uint64_t host = 0;
+      std::memcpy(&host, key.data() + 8 * half, 8);
+      const uint64_t net = htobe64(host);
+      std::memcpy(addr + 8 * half, &net, 8);
+    }
+  }
+  char buf[INET6_ADDRSTRLEN] = {};
+  inet_ntop(spec.v6 ? AF_INET6 : AF_INET, addr, buf, sizeof(buf));
+  return buf;
+}
+
+auto ParseLearnedKey(std::string_view text, const TableSpec& spec)
+    -> std::expected<TableKey, std::string> {
+  // One parse of an address and its family's words: the fed tables'.
+  TableSpec fed = spec;
+  fed.learned = false;
+  fed.shape = TableKeyShape::kAddress;
+  auto net = ParseTableKey(text, fed);
+  if (!net) return std::unexpected(net.error());
+  TableKey key(net->size(), 0);
+  if (!spec.v6) {
+    uint32_t be = 0;
+    std::memcpy(&be, net->data(), 4);
+    const uint32_t host = ntohl(be);
+    std::memcpy(key.data(), &host, 4);
+  } else {
+    for (int half = 0; half < 2; ++half) {
+      uint64_t be = 0;
+      std::memcpy(&be, net->data() + 8 * half, 8);
+      const uint64_t host = be64toh(be);
+      std::memcpy(key.data() + 8 * half, &host, 8);
+    }
+  }
+  return key;
+}
+
+auto TableForget(TableStore& store, const TableRequest& req) -> json {
+  const auto start = std::chrono::steady_clock::now();
+  auto name = Resolve(store, req.table);
+  if (!name) return Refuse(req.table, "forget", name.error());
+  auto& t = store.tables.at(*name);
+  if (!t.spec.learned) {
+    return Refuse(*name, "forget", std::format(
+        "table '{}' is not written by the policy's rules, so it has "
+        "nothing remembered to forget; `table del {}` removes its entries",
+        *name, *name));
+  }
+  if (t.spec.shape != TableKeyShape::kAddress) {
+    return Refuse(*name, "forget", std::format(
+        "table '{}' is kind = {}: only a table of remembered addresses "
+        "can be told to forget",
+        *name, TableKindName(t.spec)));
+  }
+  if (t.map == nullptr) {
+    return Refuse(*name, "forget", std::format(
+        "table '{}' is declared but no rule matches against it, so the "
+        "running policy has no map for it",
+        *name));
+  }
+  if (req.entries.empty()) {
+    return Refuse(*name, "forget", "no entries to forget");
+  }
+  // Every entry parsed before any is deleted: all or none, as the other
+  // verbs are, for what the request says.
+  std::vector<std::pair<std::string, TableKey>> keys;
+  for (size_t i = 0; i < req.entries.size(); ++i) {
+    auto key = ParseLearnedKey(Trim(req.entries[i]), t.spec);
+    if (!key) {
+      return Refuse(*name, "forget", std::format(
+          "entry {} ('{}'): {}. Nothing was forgotten", i + 1,
+          req.entries[i], key.error()));
+    }
+    keys.emplace_back(FormatLearnedKey(t.spec, *key), std::move(*key));
+  }
+  auto held = t.map->ReadStamped();
+  std::set<TableKey> present;
+  if (held) {
+    const uint64_t now = MonoNowNs(store);
+    const uint64_t ttl_ns = uint64_t{t.spec.ttl_s} * 1'000'000'000ULL;
+    for (const auto& [k, stamp] : *held) {
+      if (now <= stamp || now - stamp <= ttl_ns) present.insert(k);
+    }
+  }
+  std::vector<std::string> removed;
+  std::vector<std::string> absent;
+  for (const auto& [text, key] : keys) {
+    // An expired entry is deleted too, but it was not a ban any more.
+    const bool live = present.contains(key);
+    if (auto err = t.map->Erase(key); err && live) {
+      return Refuse(*name, "forget", std::format(
+          "the kernel refused to delete {} ({}); {} entr{} before it "
+          "were forgotten",
+          text, *err, removed.size(), removed.size() == 1 ? "y" : "ies"));
+    }
+    (live ? removed : absent).push_back(text);
+  }
+  const auto us = ElapsedUs(start);
+  t.last_write_s = store.now ? store.now() : WallNowS();
+  t.last_op = "forget";
+  spdlog::info(
+      "table audit: op=forget table={} result=ok removed={} not_present={} "
+      "-[{}] elapsed_us={}",
+      t.spec.name, removed.size(), absent.size(), EchoLog(removed), us);
+  json j = {{"ok", true},
+            {"op", "forget"},
+            {"table", t.spec.name},
+            {"added", 0},
+            {"updated", 0},
+            {"removed", removed.size()},
+            {"unchanged", 0},
+            {"max", t.spec.max_entries},
+            {"elapsed_us", us}};
+  if (held) j["count"] = present.size() - removed.size();
+  if (!removed.empty()) j["removed_entries"] = Echo(removed);
+  if (!absent.empty()) {
+    j["not_present"] = absent.size();
+    j["not_present_entries"] = Echo(absent);
+  }
+  return j;
+}
+
 auto TableList(const TableStore& store, std::string_view name) -> json {
   if (name.empty()) {
     json arr = json::array();
@@ -2078,6 +2297,8 @@ auto TableList(const TableStore& store, std::string_view name) -> json {
       entries.push_back(FormatTableRow(t.spec, {k, v}));
     }
     row["entries"] = entries;
+  } else if (t.spec.shape == TableKeyShape::kAddress && t.map != nullptr) {
+    ListLearned(store, t, row);
   }
   return row;
 }

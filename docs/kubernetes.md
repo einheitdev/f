@@ -529,7 +529,25 @@ A policy with `uplink` blocks needs the node's uplink zone, which the node has w
 
 ### Seeing what a policy does
 
-`f-agent explain` names a FirewallPolicy's rule where one decided ([explain.md](explain.md)); `f-agent simulate` and `kubectl f simulate` answer the same question with FirewallPolicies proposed in local files or left out, and say which policy decided ([simulate.md](simulate.md)). `count` rules are in `f_policy_counter_packets_total` under their prefixed names, and fd's `table list` (`f_table_entries`) counts what a learned table holds.
+`f-agent explain` names a FirewallPolicy's rule where one decided ([explain.md](explain.md)); `f-agent simulate` and `kubectl f simulate` answer the same question with FirewallPolicies proposed in local files or left out, and say which policy decided ([simulate.md](simulate.md)). `count` rules are in `f_policy_counter_packets_total` under their prefixed names, and fd's `table list` (`f_table_entries`) counts what a learned table holds. With `drop-events: "on"`, `kubectl f drops` names the FirewallPolicy, its rule as written and the learned table it read for every packet a policy dropped (*since 0.14*; through 0.13 such a drop read `other ... policy <ns>/-`):
+
+```
+$ kubectl f drops --in demo
+kind-worker2  2026-12-04T22:41:07Z  firewall demo/client -> demo/web:80/tcp  FirewallPolicy web-guard rule 0 (drop if pkt.src_ip in banned; learned table banned)  (delivered to demo/web: pods tc_egress rule 0, line 146)
+```
+
+### Seeing and lifting a ban
+
+What a policy's `remember` wrote is on each node, in the datapath alone. *Since 0.14* `kubectl f bans` lists it from every node, with each entry's age and the time its `ttl` has left, and `kubectl f unban` deletes an entry now, on every node:
+
+```
+$ kubectl f bans
+kind-worker2     web-guard                banned           10.244.1.5                               12s ago, 48s left of 60s
+$ kubectl f unban demo/client             # or an address: 10.244.1.5
+lifted 10.244.1.5 from web-guard's banned on node kind-worker2
+```
+
+`--policy` and `--table` (the table as the policy names it) narrow both, `--node` asks one node; `unban` takes addresses, or pods as `namespace/name` (every address the pod has). An unban lifts the ban, it does not exempt the source: the next packet the policy's `remember` matches bans it again. On a node, `f-agent bans` in the agent container is the same, and `einheit-f show table <name>` / `einheit-f table forget <name> <address>` in the `fd` container take the node's own table names (`fwp_<policy>_<hash>_<table>`, in `einheit-f show tables`). fd lists a learned table's live entries with `table list` and deletes them with `table forget` (control opcode 31); through 0.13 it listed none, and a ban could only wait out its `ttl`.
 
 ### Limits
 
@@ -547,7 +565,8 @@ A policy with `uplink` blocks needs the node's uplink zone, which the node has w
 
 - `kubectl f status`: every node's health, in one table.
 - Metrics: every node's agent serves Prometheus metrics at `:9890/metrics`, and the pods carry the `prometheus.io` scrape annotations. [observability.md](observability.md) lists every metric and the alerts worth having.
-- Why was this dropped: with `drop-events: "on"`, `kubectl -n kube-system exec <f pod> -c agent -- f-agent drops` lists the recent NetworkPolicy drops on that node, with the pods on both ends and the policies that refused them.
+- Why was this dropped: with `drop-events: "on"`, `kubectl f drops` (*since 0.14*; before, `kubectl -n kube-system exec <f pod> -c agent -- f-agent drops` on each node) lists the recent policy drops from every node, with the pods on both ends and what refused them: the NetworkPolicies, or the FirewallPolicy and its rule ([observability.md](observability.md#seeing-drops-why-was-this-dropped)).
+- What a FirewallPolicy has banned: `kubectl f bans`, and `kubectl f unban` to lift a ban now ([Seeing and lifting a ban](#seeing-and-lifting-a-ban)).
 - What would happen to a packet: `kubectl f explain --from pod NS/A --to svc NS/B:PORT/tcp` names every hook on both nodes and the rule that decided ([explain.md](explain.md)). `kubectl f simulate ... --policy FILE` asks the same with FirewallPolicies you have not applied yet ([simulate.md](simulate.md)).
 - Which connections pods make: *since 0.12*, with `flow-records: "on"`, `kubectl f flows` lists them as they open, from every node ([observability.md](observability.md#seeing-flows-which-connections-pods-make)).
 
@@ -578,24 +597,37 @@ The DaemonSet rolls one node at a time, and pods keep their network through it (
 
 ## Switching CNIs
 
-**Removing f.** `kubectl f uninstall` (*since 0.13*) removes what `kubectl f install` applied: the DaemonSet first, waiting until every node's f pod has cleaned up, then the settings, the RBAC and the CRDs (`--keep-crds` keeps the CRDs, and with them your FQDNPolicies and FirewallPolicies; `--dry-run` lists what it would delete). With Helm, `helm uninstall f -n kube-system`; `kubectl f uninstall` refuses a Helm install and says so. With the manifest of the release you installed:
+**Removing f.** `kubectl f uninstall` (*since 0.13*) removes what `kubectl f install` applied: the DaemonSet first, waiting until every node's f pod has cleaned up, then the settings, the RBAC and the CRDs (`--keep-crds` keeps the CRDs, and with them your FQDNPolicies and FirewallPolicies; `--dry-run` lists what it would delete and, *since 0.14*, how many policies deleting the CRDs takes with them, naming a few). With Helm, `helm uninstall f -n kube-system`; `kubectl f uninstall` refuses a Helm install and says so. With the manifest of the release you installed:
 
 ```
 $ kubectl delete -f \
     https://raw.githubusercontent.com/einheitdev/f/v0.13.0/deploy/k8s/f-cni.yaml
 ```
 
-Deleting the CRDs, which every one of these does but `--keep-crds`, deletes every FQDNPolicy and FirewallPolicy with them. As each node's f pod stops, it checks that the DaemonSet is really being deleted, and only then removes `/etc/cni/net.d/05-f.conflist`, `/opt/cni/bin/f-cni` and its routes, and detaches everything. An update is not a deletion, so it keeps them. If the pod cannot ask the API, it keeps everything and says so in its log; remove the two files by hand.
+Deleting the CRDs, which `kubectl f uninstall` without `--keep-crds` and `kubectl delete -f` do, deletes every FQDNPolicy and FirewallPolicy with them. `helm uninstall` does not, *since 0.14*: the chart's CRDs carry `helm.sh/resource-policy: keep`, so Helm leaves them, and every policy, in place and says so ("These resources were kept due to the resource policy"). Through 0.13 `helm uninstall` deleted them and every policy without a word; back them up first (`kubectl get firewallpolicy,fqdnpolicy -A -o yaml > policies.yaml`) when removing a 0.13 chart. To delete them after a `helm uninstall`: `kubectl delete crd firewallpolicies.f.einheit.dev fqdnpolicies.f.einheit.dev`. As each node's f pod stops, it checks that the DaemonSet is really being deleted, and only then removes `/etc/cni/net.d/05-f.conflist`, `/opt/cni/bin/f-cni` and its routes, and detaches everything. An update is not a deletion, so it keeps them. If the pod cannot ask the API, it keeps everything and says so in its log; remove the two files by hand.
 
 After the removal:
 
 - `net.ipv4.ip_forward` is lowered. The next CNI or the node's own configuration raises it; on a bare node, `sysctl -w net.ipv4.ip_forward=1`.
 - Running pods keep f's veths and addresses, now unpoliced, until they are recreated. Recreate them (`kubectl rollout restart`, or drain each node) once the next CNI is installed.
+- **Without kube-proxy, Services stop at once**, and the cluster's DNS with them (it is a Service): f was what translated them, and nothing does until the next CNI or a kube-proxy runs. A pod that resolves a name gets `bad address` from the moment f's pods go. `kubectl f uninstall` says so when it finds no kube-proxy (*since 0.14*). Install the next CNI right after, or keep kube-proxy running through the switch.
 - f's pins under `/sys/fs/bpf/f` go at the next reboot (`rm -rf /sys/fs/bpf/f` removes them now). `/var/lib/f` (identities, the policy history) is left.
 
 **Installing f in another CNI's place.** Remove the other CNI as its documentation says, including its file in `/etc/cni/net.d` (a file that sorts before `05-f.conflist` wins), then install f and recreate the pods. `fd` refuses to attach to a veth that already runs another program, so a pod still on the old CNI is left alone rather than policed twice. `kubectl f install` refuses a cluster where another CNI still runs.
 
 **Coming back to f** after removing it is a plain install.
+
+**From `kubectl f` to Helm, keeping your policies.** Helm refuses to install an object it does not own, and a CRD `kubectl f install` applied is not Helm's: through 0.13, `helm install` after `kubectl f uninstall --keep-crds` failed with `CustomResourceDefinition "firewallpolicies.f.einheit.dev" ... exists and cannot be imported into the current release: invalid ownership metadata`, and the only way through was to back up the policies, delete the CRDs and re-apply. *Since 0.14*, `kubectl f uninstall --keep-crds` labels the kept CRDs as Helm's release `f` in `kube-system` (`app.kubernetes.io/managed-by: Helm`, `meta.helm.sh/release-name: f`, `meta.helm.sh/release-namespace: kube-system`), so the chart's `helm install f ... --namespace kube-system` adopts them, and every policy stays:
+
+```
+$ kubectl f uninstall --keep-crds
+$ helm install f oci://ghcr.io/einheitdev/charts/f --version 0.14.0 \
+    --namespace kube-system ...       # the settings, as in "With Helm"
+```
+
+Under another release name, add `--take-ownership` (Helm 3.17 and later) to the `helm install`; with a `kubectl f uninstall --keep-crds` of 0.13, label the CRDs as above by hand (`kubectl label crd ... app.kubernetes.io/managed-by=Helm`, `kubectl annotate crd ... meta.helm.sh/release-name=f meta.helm.sh/release-namespace=kube-system`) or use `--take-ownership`.
+
+**Why the chart's CRDs are in `templates/`.** Helm installs a chart's `crds/` directory only when the CRD is missing and never changes or deletes it, which is what an adopting install wants; but it never upgrades it either, and moving the CRDs out of `templates/` would make `helm upgrade` from a 0.13 chart, whose release owns them there, delete both CRDs, and every policy, as objects the new chart no longer has. So they stay in `templates/`, where `helm upgrade` keeps their schema current, and carry `helm.sh/resource-policy: keep`, which Helm honours on `helm uninstall` and on any upgrade that drops them. `helm upgrade` from 0.13.0 to this chart was checked on kind with a FirewallPolicy and an FQDNPolicy in place: both CRDs and both policies stayed, the CRDs gained the annotation, and `helm uninstall` then kept them (2026-12-05, with the 0.14.0-dev images).
 
 ## Verified
 

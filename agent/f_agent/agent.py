@@ -31,6 +31,7 @@ which a list re-derives everything. It uses the standard library only.
 import argparse
 import contextlib
 import dataclasses
+import functools
 import ipaddress
 import logging
 import os
@@ -1784,13 +1785,16 @@ def prepare_wireguard(config, prepare=wireguard.prepare):
   return 0
 
 def main(argv=None):
-  """Entry point. `f-agent drops ...` is drops.cli, `f-agent explain
-  ...` explain.cli."""
+  """Entry point. `f-agent drops ...` is drops.cli, `f-agent bans ...`
+  bans.cli, `f-agent explain ...` explain.cli."""
   argv = sys.argv[1:] if argv is None else argv
   if argv[:1] == ["drops"]:
     return drop_events.cli(argv[1:])
   if argv[:1] == ["flows"]:
     return flow_records.cli(argv[1:])
+  if argv[:1] == ["bans"]:
+    from f_agent import bans  # noqa: PLC0415 - a command of its own
+    return bans.cli(argv[1:])
   if argv[:1] == ["status"]:
     return node_status.cli(argv[1:])
   if argv[:1] == ["explain"]:
@@ -1959,7 +1963,9 @@ def main(argv=None):
                     "encryption": config.encryption,
                     "identities": args.identities}
   if config.drop_events:
-    agent.drops = drop_events.DropWatcher(fd)
+    agent.drops = drop_events.DropWatcher(
+      fd, source=functools.partial(drop_events.running_text,
+                                   args.compiled_dir, args.state_dir))
     agent.drops.start()
   if config.flow_records:
     otlp = None

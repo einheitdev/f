@@ -16,12 +16,20 @@ clean up after itself.
 
 What stays on the nodes is what docs/kubernetes.md, "Removing f", says
 stays: running pods keep their veths until recreated, the BPF pins go
-at the next reboot, /var/lib/f is left.
+at the next reboot, /var/lib/f is left. On a cluster without
+kube-proxy, f was what translated Services: they stop, DNS with them,
+the moment f's pods go, and the command says so.
+
+With `--keep-crds` the CRDs are labelled as Helm's release `f` in the
+namespace (`helm_stamp`), so the chart's `helm install f` adopts them,
+and with them every policy, instead of refusing them as another
+owner's.
 """
 
 import time
 
 from kubectl_f import docs
+from kubectl_f import kube as kube_mod
 from kubectl_f import platforms
 from kubectl_f import render
 
@@ -52,6 +60,103 @@ def plan(objects=None, keep_crds=False, namespace=render.NAMESPACE):
              for o in objects if o["kind"] == "CustomResourceDefinition"]
   return ds, rest
 
+# The f policies deleting the CRDs deletes: (kind, resource, namespace
+# to list them in: "*" for every namespace, None for cluster-scoped).
+POLICY_KINDS = (("FirewallPolicy", "firewallpolicies", None),
+                ("FQDNPolicy", "fqdnpolicies", "*"))
+# How many of each kind are named.
+NAMED = 3
+
+def policies(kube):
+  """{kind: [name or namespace/name, ...]} of the FirewallPolicies and
+  FQDNPolicies the cluster holds; a CRD that is not there holds none."""
+  out = {}
+  for kind, resource, namespace in POLICY_KINDS:
+    try:
+      items = kube.items(resource, namespace)
+    except kube_mod.KubectlError:
+      items = []
+    names = []
+    for o in items:
+      md = o.get("metadata") or {}
+      ns = md.get("namespace")
+      names.append(f"{ns}/{md['name']}" if ns else md["name"])
+    out[kind] = sorted(names)
+  return out
+
+def _plural(n, kind):
+  if n == 1:
+    return f"1 {kind}"
+  return f"{n} {kind[:-1]}ies" if kind.endswith("y") else f"{n} {kind}s"
+
+def policies_text(found):
+  """What deleting the CRDs deletes, in one sentence."""
+  parts = []
+  for kind, _r, _n in POLICY_KINDS:
+    names = found.get(kind) or []
+    if not names:
+      continue
+    shown = ", ".join(names[:NAMED])
+    if len(names) > NAMED:
+      shown += f" and {len(names) - NAMED} more"
+    parts.append(f"{_plural(len(names), kind)} ({shown})")
+  if not parts:
+    return ("Deleting the CRDs deletes every FQDNPolicy and FirewallPolicy "
+            "with them; the cluster has none now.")
+  return (f"Deleting the CRDs deletes {' and '.join(parts)} with them "
+          f"(--keep-crds keeps them).")
+
+def has_kube_proxy(kube):
+  """Whether a kube-proxy DaemonSet runs, in any namespace."""
+  return any(d["metadata"]["name"] == "kube-proxy"
+             for d in kube.items("daemonsets", "*"))
+
+def network_text(proxy, dry_run=False):
+  """What happens to the pods' network once f is gone (`dry_run`: once
+  it would be)."""
+  if dry_run and not proxy:
+    return ("There is no kube-proxy, and f is what translates Services: "
+            "once f's pods go, Services, including the cluster's DNS, stop "
+            "working at once, and nothing translates them until the next "
+            "CNI or a kube-proxy does.")
+  if proxy:
+    return ("Pods that ran on it keep their old network, unpoliced, until "
+            "they are recreated: recreate them once the next CNI runs.")
+  return ("There is no kube-proxy, and f was what translated Services: "
+          "Services, including the cluster's DNS, stop working now, and "
+          "nothing translates them until the next CNI or a kube-proxy "
+          "does. Pods that ran on f keep their addresses, unpoliced, "
+          "until they are recreated: recreate them once the next CNI runs.")
+
+# What Helm reads to adopt an object into release `f`.
+def helm_stamp(namespace, release="f"):
+  """The merge patch that makes a CRD Helm's release `release` in
+  `namespace`, kept on `helm uninstall` as the chart's own are."""
+  return {"metadata": {
+    "labels": {"app.kubernetes.io/managed-by": "Helm"},
+    "annotations": {"meta.helm.sh/release-name": release,
+                    "meta.helm.sh/release-namespace": namespace,
+                    "helm.sh/resource-policy": "keep"}}}
+
+def stamp_crds(kube, objects, namespace, out):
+  """Label the kept CRDs for Helm's `f` release (`helm_stamp`), leaving
+  one another release owns alone."""
+  for o in objects:
+    if o["kind"] != "CustomResourceDefinition":
+      continue
+    name = o["metadata"]["name"]
+    live = kube.get("customresourcedefinition", name)
+    if live is None:
+      continue
+    owner, _ns = platforms.helm_owner(live)
+    if owner and owner != "f":
+      print(f"  kept CustomResourceDefinition {name} (Helm release "
+            f"{owner}'s)", file=out)
+      continue
+    kube.patch("customresourcedefinition", name, helm_stamp(namespace))
+    print(f"  kept CustomResourceDefinition {name}, labelled for Helm "
+          f"release f in {namespace}", file=out, flush=True)
+
 def _name(item):
   kind, name, ns = item
   return f"{kind} {ns}/{name}" if ns else f"{kind} {name}"
@@ -78,17 +183,25 @@ def run(kube, args, out, clock=time.monotonic, sleep=time.sleep):
           f"release:\n\n  helm uninstall {release} --namespace "
           f"{release_ns}\n\nNothing was changed.", file=out)
     return 1
-  ds, rest = plan(keep_crds=args.keep_crds, namespace=namespace)
+  objects = render.load()
+  ds, rest = plan(objects, keep_crds=args.keep_crds, namespace=namespace)
   ds = (ds[0], ds[1], namespace)
   rest = [(k, n, namespace if ns else None) for k, n, ns in rest]
+  proxy = has_kube_proxy(kube)
   if args.dry_run:
     print("kubectl f uninstall would delete, in this order:", file=out)
     for item in [ds] + rest:
       print(f"  {_name(item)}", file=out)
-    if not args.keep_crds:
-      print("Deleting the CRDs deletes every FQDNPolicy and "
-            "FirewallPolicy with them (--keep-crds keeps them).", file=out)
+    if args.keep_crds:
+      print("It keeps the FQDNPolicy and FirewallPolicy CRDs, and every "
+            "such policy, labelled for Helm release f in "
+            f"{namespace} (helm install f adopts them).", file=out)
+    else:
+      print(policies_text(policies(kube)), file=out)
+    print(network_text(proxy, dry_run=True), file=out)
     return 0
+  if not args.keep_crds:
+    print(policies_text(policies(kube)), file=out)
   if current is None:
     print(f"No DaemonSet {namespace}/{render.DAEMONSET}: f's pods are "
           f"gone already; removing what is left of it.", file=out)
@@ -109,8 +222,9 @@ def run(kube, args, out, clock=time.monotonic, sleep=time.sleep):
     kind, name, ns = item
     kube.delete(kind, name, ns, wait=True)
     print(f"  deleted {_name(item)}", file=out, flush=True)
-  print("\nf is removed. Pods that ran on it keep their old network, "
-        "unpoliced, until they are recreated: recreate them once the "
-        "next CNI runs. What else stays on the nodes: "
-        + docs.url("kubernetes.md", "switching-cnis"), file=out)
+  if args.keep_crds:
+    stamp_crds(kube, objects, namespace, out)
+  print("\nf is removed. " + network_text(proxy) + " What else stays on "
+        "the nodes: " + docs.url("kubernetes.md", "switching-cnis"),
+        file=out)
   return 0

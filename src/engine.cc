@@ -735,6 +735,13 @@ auto HandleRequest(Engine& e, const std::string& req_str)
           return TableReload(e.tables, *table_req).dump();
       }
     }
+    case Cmd::kTableForget: {
+      auto table_req = ParseTableRequest(req_str.substr(1), true);
+      if (!table_req) {
+        return json({{"error", table_req.error()}}).dump();
+      }
+      return TableForget(e.tables, *table_req).dump();
+    }
     case Cmd::kTableBatch: {
       auto ops = ParseTableBatch(req_str.substr(1));
       if (!ops) {

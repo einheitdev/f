@@ -23,6 +23,8 @@ NEEDS = {
   "explain": "0.9.0",
   "simulate": "0.10.0",
   "flows": "0.12.0",
+  "drops": "0.8.0",
+  "bans": "0.14.0",
 }
 # explain's and simulate's -v: older agents print everything, always.
 VERBOSE_SINCE = "0.12.0"
@@ -66,6 +68,25 @@ def pod_version(pod):
     if c.get("name") == "agent":
       return image_version(c.get("image"))
   return None
+
+def daemonset_version(ds):
+  """The version f's DaemonSet runs (its agent container's image tag,
+  `pod_version` of the pod template), or None."""
+  return pod_version(((ds or {}).get("spec") or {}).get("template"))
+
+# Where the released chart is.
+CHART = "oci://ghcr.io/einheitdev/charts/f"
+
+def helm_upgrade(sets, version=None, release="f",
+                 namespace=render.NAMESPACE):
+  """The `helm upgrade` line that changes `sets` (["config.k=v", ...])
+  and nothing else, `--version` pinned to the release f runs (this
+  kubectl-f's when that is not known). Without it Helm takes the newest
+  chart, and a hint to flip one setting would upgrade f too."""
+  version = version or __version__
+  return (f"helm upgrade {release} {CHART} --version {version} "
+          f"--namespace {namespace} --reuse-values "
+          + " ".join(f"--set-string {s}" for s in sets))
 
 def too_old(command, agent, needs=None):
   """Why `kubectl f <command>` cannot ask agents of version `agent`, or

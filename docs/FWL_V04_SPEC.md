@@ -1771,6 +1771,9 @@ A writable table can be changed without a recompile or a reload, through `fd`'s 
 | 22 | `table list [<name>]` | every table with occupancy and origin; one table with its entries |
 | 23 | `table reload <name>` | re-read `source` now and diff the map to it (any fed table) |
 | 24 | `table batch` | many of `add`/`del`/`replace`, one table or several, all or nothing |
+| 31 | `table forget <name> <address>...` | a **learned** table: delete what its rules remembered, from the map (it has no file); an address not there, or expired, is reported, not refused |
+
+A learned table is not writable, so 19-21 and 24 refuse it; it is listed by 22 with its name, its **live** entries (those its rules still read as present: younger than the `ttl`) as `entries`, each with `age_s` and `expires_in_s` in `remembered`, and `expired` counting those the map still holds and the datapath already reads as absent. Its key is the address as the program compares it, a host-order integer (IPv6: two host-order halves), not a fed `ipv4` table's header bytes, which fd's `FormatLearnedKey` / `ParseLearnedKey` translate. A forgotten address is written again by the next packet a `remember` matches.
 
 The payload is JSON (`{"table": ..., "entries": [...], "force": false}`); the reply is JSON with `error` set on a refusal. An entry is written as the table's kind takes it (§ Construct); for a value table it is `<key>=<identity>` or `<key> <identity>`, the second being a line of the table's file. `del` names keys only and refuses an identity.
 

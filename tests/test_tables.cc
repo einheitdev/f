@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -375,6 +376,151 @@ TEST_F(TableWriteTest, ALearnedTableIsRefused) {
   EXPECT_TRUE(fake->ops.empty());
 }
 
+/// A learned table's map, as the datapath leaves it: keys in its own
+/// layout, each with the monotonic nanoseconds of its `remember`.
+class StampedMap : public FakeMap {
+ public:
+  auto ReadStamped() const
+      -> std::expected<std::vector<std::pair<TableKey, uint64_t>>,
+                       std::string> override {
+    std::vector<std::pair<TableKey, uint64_t>> out;
+    for (const auto& k : keys) out.emplace_back(k, stamps.at(k));
+    return out;
+  }
+  void Remember(const TableKey& key, uint64_t at) {
+    keys.insert(key);
+    stamps[key] = at;
+  }
+  std::map<TableKey, uint64_t> stamps;
+};
+
+class LearnedTableTest : public ::testing::Test {
+ protected:
+  static constexpr uint64_t kSecond = 1'000'000'000ULL;
+
+  void SetUp() override {
+    store_.now = [] { return int64_t{1700000000}; };
+    store_.mono_ns = [this] { return now_; };
+    for (bool v6 : {false, true}) {
+      LiveTable t;
+      t.spec.name = v6 ? "banned6" : "banned";
+      t.spec.shape = f::TableKeyShape::kAddress;
+      t.spec.v6 = v6;
+      t.spec.learned = true;
+      t.spec.ttl_s = 60;
+      t.spec.max_entries = 100;
+      auto map = std::make_unique<StampedMap>();
+      (v6 ? map6_ : map_) = map.get();
+      t.map = std::move(map);
+      store_.tables.emplace(t.spec.name, std::move(t));
+    }
+  }
+
+  auto Spec(bool v6 = false) -> const TableSpec& {
+    return store_.tables.at(v6 ? "banned6" : "banned").spec;
+  }
+
+  auto LearnedKey(const char* text, bool v6 = false) -> TableKey {
+    auto k = f::ParseLearnedKey(text, Spec(v6));
+    EXPECT_TRUE(k.has_value()) << text;
+    return *k;
+  }
+
+  TableStore store_;
+  StampedMap* map_ = nullptr;
+  StampedMap* map6_ = nullptr;
+  uint64_t now_ = 1000 * kSecond;
+};
+
+TEST_F(LearnedTableTest, TheKeyIsTheDatapathsHostOrderInteger) {
+  // `remember pkt.src_ip` stores bpf_ntohl(saddr): 10.244.1.5 is the
+  // integer 0x0af40105 in the machine's own order, not the header's
+  // bytes a fed ipv4 table is keyed by.
+  auto k = LearnedKey("10.244.1.5");
+  uint32_t n = 0;
+  ASSERT_EQ(k.size(), 4u);
+  std::memcpy(&n, k.data(), 4);
+  EXPECT_EQ(n, 0x0af40105u);
+  EXPECT_EQ(f::FormatLearnedKey(Spec(), k), "10.244.1.5");
+  // IPv6: two host-order halves, hi then lo.
+  auto k6 = LearnedKey("2001:db8::7", true);
+  ASSERT_EQ(k6.size(), 16u);
+  uint64_t hi = 0;
+  uint64_t lo = 0;
+  std::memcpy(&hi, k6.data(), 8);
+  std::memcpy(&lo, k6.data() + 8, 8);
+  EXPECT_EQ(hi, 0x20010db800000000ULL);
+  EXPECT_EQ(lo, 7ULL);
+  EXPECT_EQ(f::FormatLearnedKey(Spec(true), k6), "2001:db8::7");
+  EXPECT_FALSE(f::ParseLearnedKey("2001:db8::7", Spec()).has_value());
+  EXPECT_FALSE(f::ParseLearnedKey("10.0.0.0/8", Spec()).has_value());
+}
+
+TEST_F(LearnedTableTest, ListingGivesTheLiveEntriesWithTheirAges) {
+  map_->Remember(LearnedKey("10.244.1.5"), now_ - 12 * kSecond);
+  map_->Remember(LearnedKey("10.244.2.9"), now_ - 50 * kSecond);
+  // Past the ttl: the datapath reads it as a miss.
+  map_->Remember(LearnedKey("10.244.3.1"), now_ - 61 * kSecond);
+  auto j = f::TableList(store_, "banned");
+  ASSERT_FALSE(j.contains("error")) << j.dump();
+  EXPECT_EQ(j["entries"], json::array({"10.244.2.9", "10.244.1.5"}));
+  EXPECT_EQ(j["live"], 2);
+  EXPECT_EQ(j["expired"], 1);
+  ASSERT_EQ(j["remembered"].size(), 2u);
+  EXPECT_EQ(j["remembered"][1]["entry"], "10.244.1.5");
+  EXPECT_EQ(j["remembered"][1]["age_s"], 12);
+  EXPECT_EQ(j["remembered"][1]["expires_in_s"], 48);
+  EXPECT_EQ(j["lifetime"], "learned");
+}
+
+TEST_F(LearnedTableTest, ForgetDeletesLiveEntriesAndSaysWhatWasNotThere) {
+  map_->Remember(LearnedKey("10.244.1.5"), now_ - 12 * kSecond);
+  map_->Remember(LearnedKey("10.244.3.1"), now_ - 61 * kSecond);
+  auto j = f::TableForget(store_, Req("banned", {"10.244.1.5", "10.244.3.1",
+                                                 "192.0.2.1"}));
+  ASSERT_FALSE(j.contains("error")) << j.dump();
+  EXPECT_EQ(j["removed"], 1);
+  EXPECT_EQ(j["removed_entries"], json::array({"10.244.1.5"}));
+  EXPECT_EQ(j["not_present"], 2);
+  EXPECT_EQ(j["count"], 0);
+  // The expired one is gone from the map too; it was no ban any more.
+  EXPECT_TRUE(map_->keys.empty());
+  auto listed = f::TableList(store_, "banned");
+  EXPECT_TRUE(listed["entries"].empty());
+}
+
+TEST_F(LearnedTableTest, ForgetIsAllOrNoneOverWhatItParses) {
+  map_->Remember(LearnedKey("10.244.1.5"), now_);
+  auto j = f::TableForget(store_, Req("banned", {"10.244.1.5", "nope"}));
+  ASSERT_TRUE(j.contains("error"));
+  EXPECT_NE(j["error"].get<std::string>().find("entry 2 ('nope')"),
+            std::string::npos) << j.dump();
+  EXPECT_EQ(map_->keys.size(), 1u);
+  auto v6 = f::TableForget(store_, Req("banned6", {"2001:db8::7"}));
+  EXPECT_EQ(v6["not_present"], 1) << v6.dump();
+}
+
+TEST_F(LearnedTableTest, ForgetRefusesAFedTable) {
+  LiveTable t;
+  t.spec.name = "corp";
+  t.spec.shape = f::TableKeyShape::kAddress;
+  t.spec.writable = true;
+  t.map = std::make_unique<FakeMap>();
+  store_.tables.emplace("corp", std::move(t));
+  auto j = f::TableForget(store_, Req("corp", {"10.0.0.1"}));
+  ASSERT_TRUE(j.contains("error"));
+  EXPECT_NE(j["error"].get<std::string>().find("table del corp"),
+            std::string::npos);
+}
+
+TEST_F(LearnedTableTest, TheControlSocketSpeaksIt) {
+  auto r = f::ParseTableRequest(
+      R"({"table":"banned","entries":["10.244.1.5"]})", true);
+  ASSERT_TRUE(r.has_value());
+  map_->Remember(LearnedKey("10.244.1.5"), now_);
+  EXPECT_EQ(f::TableForget(store_, *r)["removed"], 1);
+}
+
 TEST_F(TableWriteTest, ATableNoRuleReadsHasNothingToWrite) {
   AddTable("unused", 10, /*writable=*/true);
   Table("unused").map.reset();
@@ -708,6 +854,40 @@ TEST(TableControl, TheOpcodesDispatchToTheWritePath) {
       e, std::string(1, static_cast<char>(f::Cmd::kGetStatus))));
   EXPECT_EQ(status["tables"]["written_since_load"][0], "badhosts");
   fs::remove(e.tables.tables.at("badhosts").spec.source);
+}
+
+// --- Against a real learned map (CAP_BPF) ------------------------------
+
+TEST(LearnedBpfTest, ListsAndForgetsWhatTheDatapathRemembered) {
+  // The shape fwl's emitter gives `table banned { kind = ipv4 ttl = 60 }`:
+  // an LRU hash of host-order u32 to the u64 of bpf_ktime_get_ns.
+  const int fd = bpf_map_create(BPF_MAP_TYPE_LRU_HASH, "fwl_lrn_0", 4, 8,
+                                16, nullptr);
+  if (fd < 0) GTEST_SKIP() << "bpf_map_create failed (needs CAP_BPF)";
+  TableSpec spec;
+  spec.name = "banned";
+  spec.map_name = "fwl_lrn_0";
+  spec.shape = f::TableKeyShape::kAddress;
+  spec.learned = true;
+  spec.ttl_s = 60;
+  spec.max_entries = 16;
+  auto store = f::BuildTableStore({spec}, {}, {{"fwl_lrn_0", fd}}, 0);
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  const uint64_t now = static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ULL +
+                       static_cast<uint64_t>(ts.tv_nsec);
+  // What `remember` wrote for 10.244.1.5, 5 s ago.
+  const uint32_t key = 0x0af40105u;
+  const uint64_t at = now - 5'000'000'000ULL;
+  ASSERT_EQ(bpf_map_update_elem(fd, &key, &at, BPF_ANY), 0);
+  auto listed = f::TableList(store, "banned");
+  EXPECT_EQ(listed["entries"], json::array({"10.244.1.5"})) << listed.dump();
+  EXPECT_GE(listed["remembered"][0]["age_s"].get<int>(), 5);
+  auto j = f::TableForget(store, Req("banned", {"10.244.1.5"}));
+  EXPECT_EQ(j["removed"], 1) << j.dump();
+  uint64_t gone = 0;
+  EXPECT_NE(bpf_map_lookup_elem(fd, &key, &gone), 0);
+  ::close(fd);
 }
 
 // --- Against a real LPM trie (CAP_BPF) ---------------------------------

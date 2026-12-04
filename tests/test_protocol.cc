@@ -57,6 +57,7 @@ TEST(ProtocolTest, TheEndpointAndLoadVerbsHaveTheirOwnNumbers) {
   EXPECT_EQ(static_cast<uint8_t>(Cmd::kLoadBundle), 28);
   EXPECT_EQ(static_cast<uint8_t>(Cmd::kGetDropEvents), 29);
   EXPECT_EQ(static_cast<uint8_t>(Cmd::kGetFlowEvents), 30);
+  EXPECT_EQ(static_cast<uint8_t>(Cmd::kTableForget), 31);
 }
 
 TEST(ProtocolTest, RetiredOpcodesAreNotReused) {
@@ -76,7 +77,7 @@ TEST(ProtocolTest, RetiredOpcodesAreNotReused) {
                       Cmd::kTableBatch, Cmd::kEndpointAttach,
                       Cmd::kEndpointDetach, Cmd::kEndpointList,
                       Cmd::kLoadBundle, Cmd::kGetDropEvents,
-                      Cmd::kGetFlowEvents}) {
+                      Cmd::kGetFlowEvents, Cmd::kTableForget}) {
       EXPECT_NE(static_cast<uint8_t>(live), retired)
           << "opcode " << static_cast<int>(retired)
           << " belonged to the v0.1 single-program surface";

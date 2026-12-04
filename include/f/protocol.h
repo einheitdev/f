@@ -173,6 +173,14 @@ enum class Cmd : uint8_t {
   /// by the rate, lost to a full ring and left out by the sample. What
   /// f-agent's `flows` reads.
   kGetFlowEvents = 30,
+
+  /// Delete entries a learned table's own rules remembered (`remember
+  /// ... in <table>`): `{"table": "<name>", "entries": [...]}`, as the
+  /// other table verbs. The map only; a learned table has no file, and
+  /// the next `remember` writes an entry again. Listing them is
+  /// `kTableList` with the table's name. What `f-agent bans --delete`
+  /// sends to lift a FirewallPolicy's ban before its ttl.
+  kTableForget = 31,
 };
 
 }  // namespace f

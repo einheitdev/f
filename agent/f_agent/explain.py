@@ -1591,11 +1591,11 @@ def format_report(rep, verbose=False):
 # The command, inside the agent's container
 # ---------------------------------------------------------------------------
 
-def read_local_view(config, compiled_dir, state_dir, record_dir=None,
-                    fd=None):
-  """This node, exact: the running bundle's policy text and fd's table
-  files, as they are now; the pods' identities as fd attached them
-  (`fd`, an fdctl client), else as the ipcache has their addresses."""
+def running_source(compiled_dir, state_dir):
+  """(bundle version, manifest, policy text) of the bundle fd runs:
+  `<compiled_dir>/current`, its text where the manifest says it was
+  compiled from, else where the agent wrote it. OSError / ValueError
+  when there is none."""
   current = os.path.join(compiled_dir, "current")
   with open(os.path.join(current, "manifest.json"), encoding="utf-8") as fh:
     manifest = json.load(fh)
@@ -1604,7 +1604,14 @@ def read_local_view(config, compiled_dir, state_dir, record_dir=None,
   if not source or not os.path.exists(source):
     source = os.path.join(state_dir, "policy", f"{version}.fw")
   with open(source, encoding="utf-8") as fh:
-    text = fh.read()
+    return version, manifest, fh.read()
+
+def read_local_view(config, compiled_dir, state_dir, record_dir=None,
+                    fd=None):
+  """This node, exact: the running bundle's policy text and fd's table
+  files, as they are now; the pods' identities as fd attached them
+  (`fd`, an fdctl client), else as the ipcache has their addresses."""
+  version, manifest, text = running_source(compiled_dir, state_dir)
   roles = {}
   try:
     with open(os.path.join(state_dir, "loaded.json"),

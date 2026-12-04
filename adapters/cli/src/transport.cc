@@ -126,6 +126,8 @@ enum : uint8_t {
   kEndpointAttach = 25,
   kEndpointDetach = 26,
   kEndpointList = 27,
+  // A learned table's entries, deleted from the map (`table forget`).
+  kTableForget = 31,
 };
 }  // namespace fd_cmd
 
@@ -902,6 +904,9 @@ class FLocalTransport final
     if (req.command == "table_replace") {
       return HandleTableWrite(req, fd_cmd::kTableReplace);
     }
+    if (req.command == "table_forget") {
+      return HandleTableWrite(req, fd_cmd::kTableForget);
+    }
     if (req.command == "table_reload") {
       return HandleTableWrite(req, fd_cmd::kTableReload);
     }
@@ -1470,7 +1475,8 @@ class FLocalTransport final
     return MakeOk(req.id, reply.body);
   }
 
-  /// `table add|del|replace|reload <name> [<entry>|@<file>|--force]...`
+  /// `table add|del|forget|replace|reload <name> [<entry>|@<file>|
+  /// --force]...`
   ///
   /// The entries are carried, not interpreted: fd parses each one
   /// against the table's declared kind, because only fd knows the kind
@@ -1480,10 +1486,12 @@ class FLocalTransport final
   /// and turn the request into fd's JSON.
   auto HandleTableWrite(const proto::Request& req, uint8_t cmd)
       -> proto::Response {
-    const bool needs_entries =
-        cmd == fd_cmd::kTableAdd || cmd == fd_cmd::kTableDel;
+    const bool needs_entries = cmd == fd_cmd::kTableAdd ||
+                               cmd == fd_cmd::kTableDel ||
+                               cmd == fd_cmd::kTableForget;
     const char* verb = cmd == fd_cmd::kTableAdd       ? "add"
                        : cmd == fd_cmd::kTableDel     ? "del"
+                       : cmd == fd_cmd::kTableForget  ? "forget"
                        : cmd == fd_cmd::kTableReplace ? "replace"
                                                       : "reload";
     if (req.args.empty()) {

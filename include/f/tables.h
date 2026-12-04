@@ -46,6 +46,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -144,6 +145,15 @@ class TableMap {
   /// read as 0.
   virtual auto Read() const
       -> std::expected<std::vector<TableRow>, std::string> = 0;
+  /// Every key with the 8-byte value a learned table keeps beside it:
+  /// the CLOCK_MONOTONIC nanoseconds of the `remember` that last wrote
+  /// it (`bpf_ktime_get_ns`, fwl's emitter `_emit_exact_table`). A map
+  /// whose values are not 8 bytes says so.
+  virtual auto ReadStamped() const
+      -> std::expected<std::vector<std::pair<TableKey, uint64_t>>,
+                       std::string> {
+    return std::unexpected(std::string("the map keeps no timestamps"));
+  }
 };
 
 /// A TableMap over a loaded map's fd. The fd is borrowed: the bundle's
@@ -208,6 +218,9 @@ struct TableStore {
       persist = WriteTableFile;
   /// Wall-clock seconds. Injected so a test can pin it.
   std::function<int64_t()> now;
+  /// CLOCK_MONOTONIC nanoseconds, the datapath's clock: what a learned
+  /// entry's age is measured against. Injected so a test can pin it.
+  std::function<uint64_t()> mono_ns;
 };
 
 /// One table write request, decoded from the control payload.
@@ -328,8 +341,31 @@ auto TableBatch(TableStore& store, const std::vector<TableBatchOp>& ops)
     -> nlohmann::json;
 
 /// `table list` (every table, no entries) or `table list <name>` (one,
-/// with its entries).
+/// with its entries). A learned address table's entries are the live
+/// ones, read from the map, with `remembered` giving each one's age and
+/// the seconds left of its ttl, and `expired` counting those the
+/// datapath already reads as absent.
 auto TableList(const TableStore& store, std::string_view name)
+    -> nlohmann::json;
+
+/// A learned address table's key as text. Not the fed tables' layout:
+/// the datapath remembers the address as the host-order integer it
+/// compares (`bpf_ntohl` of the header's), an IPv6 one as two host-order
+/// u64 halves, so the bytes differ from `ParseTableKey`'s.
+auto FormatLearnedKey(const TableSpec& spec, const TableKey& key)
+    -> std::string;
+
+/// The key a learned address table holds `text` under; a message when
+/// `text` is not one address of the table's family.
+auto ParseLearnedKey(std::string_view text, const TableSpec& spec)
+    -> std::expected<TableKey, std::string>;
+
+/// `table forget`: delete entries a learned table's rules remembered
+/// (`remember ... in <table>`), from the map only -- a learned table has
+/// no file. What an operator does to lift a ban before its ttl runs
+/// out. An entry not there (or there but expired) is reported, not
+/// refused; the next `remember` writes it again, which is the point.
+auto TableForget(TableStore& store, const TableRequest& req)
     -> nlohmann::json;
 
 /// The summary `show status` carries: how many tables, how many are

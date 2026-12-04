@@ -5,6 +5,8 @@ import argparse
 import io
 
 from kubectl_f import cli
+from kubectl_f import kube
+from kubectl_f import platforms
 from kubectl_f import render
 from kubectl_f import uninstall
 
@@ -99,3 +101,78 @@ def test_the_cli_runs_it():
   assert cli.main(["uninstall", "--keep-crds"], out=out, kube=k) == 0
   assert ("customresourcedefinition", "fqdnpolicies.f.einheit.dev",
           None) not in k.deleted
+
+def fwpol(name):
+  return {"apiVersion": "f.einheit.dev/v1alpha1", "kind": "FirewallPolicy",
+          "metadata": {"name": name}, "spec": {}}
+
+def fqdnpol(namespace, name):
+  return {"apiVersion": "f.einheit.dev/v1alpha1", "kind": "FQDNPolicy",
+          "metadata": {"name": name, "namespace": namespace}, "spec": {}}
+
+def test_a_dry_run_counts_and_names_the_policies_the_crds_take():
+  k = installed()
+  for i in range(5):
+    k.put(fwpol(f"guard-{i}"))
+  k.put(fqdnpol("demo", "client-to-example-com"))
+  out = io.StringIO()
+  assert uninstall.run(k, args(dry_run=True), out) == 0
+  assert ("Deleting the CRDs deletes 5 FirewallPolicies (guard-0, guard-1, "
+          "guard-2 and 2 more) and 1 FQDNPolicy "
+          "(demo/client-to-example-com) with them (--keep-crds keeps "
+          "them).") in out.getvalue()
+
+def test_no_policies_is_said_too():
+  assert "the cluster has none now" in uninstall.policies_text(
+    {"FirewallPolicy": [], "FQDNPolicy": []})
+
+def test_a_missing_crd_holds_no_policies():
+  class NoCrd(FakeKube):
+    def items(self, kind, namespace=None, selector=None):
+      if kind == "fqdnpolicies":
+        raise kube.KubectlError(["get", kind], 1, "doesn't have a resource")
+      return super().items(kind, namespace, selector)
+  k = NoCrd([fwpol("a")])
+  assert uninstall.policies(k) == {"FirewallPolicy": ["a"],
+                                   "FQDNPolicy": []}
+
+def test_without_kube_proxy_it_says_services_and_dns_stop_now():
+  k = installed()
+  out = io.StringIO()
+  assert uninstall.run(k, args(dry_run=True), out) == 0
+  assert ("once f's pods go, Services, including the cluster's DNS, stop "
+          "working at once" in out.getvalue())
+  k.put(daemonset("kube-proxy"))
+  out = io.StringIO()
+  assert uninstall.run(k, args(dry_run=True), out) == 0
+  assert "stop working now" not in out.getvalue()
+  assert "keep their old network" in out.getvalue()
+
+def test_kept_crds_are_labelled_for_the_charts_release():
+  k = installed()
+  k.objects.pop(("pod", "kube-system", "f-a"))
+  k.put(daemonset("kube-proxy"))
+  out = io.StringIO()
+  assert uninstall.run(k, args(keep_crds=True), out) == 0
+  crd = k.get("customresourcedefinition", "firewallpolicies.f.einheit.dev")
+  # What Helm checks before it adopts an object into release f.
+  assert crd["metadata"]["labels"]["app.kubernetes.io/managed-by"] == "Helm"
+  ann = crd["metadata"]["annotations"]
+  assert ann["meta.helm.sh/release-name"] == "f"
+  assert ann["meta.helm.sh/release-namespace"] == "kube-system"
+  assert ann["helm.sh/resource-policy"] == "keep"
+  assert platforms.helm_owner(crd) == ("f", "kube-system")
+  assert "labelled for Helm release f in kube-system" in out.getvalue()
+  assert "keep their old network" in out.getvalue()
+
+def test_a_crd_another_release_owns_is_left_alone():
+  k = installed()
+  k.objects.pop(("pod", "kube-system", "f-a"))
+  key = ("customresourcedefinition", None, "fqdnpolicies.f.einheit.dev")
+  k.objects[key]["metadata"]["annotations"] = {
+    "meta.helm.sh/release-name": "cni",
+    "meta.helm.sh/release-namespace": "kube-system"}
+  out = io.StringIO()
+  assert uninstall.run(k, args(keep_crds=True), out) == 0
+  assert [p[0][2] for p in k.patched] == ["firewallpolicies.f.einheit.dev"]
+  assert "(Helm release cni's)" in out.getvalue()
