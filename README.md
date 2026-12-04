@@ -57,7 +57,7 @@ More in [`fwl/examples/`](fwl/examples), and a learning path in the [FWL guide](
 
 ## Kubernetes
 
-f replaces the CNI and kube-proxy: pod networking, NetworkPolicy, Services of every type, masquerade, IPv4 and IPv6, WireGuard between nodes, egress to DNS names learned in the datapath with no proxy (`FQDNPolicy`), and cluster policy written in FWL that must pass its own tests before it is enforced (`FirewallPolicy`). Upstream conformance on kind with 0.10.0's images, and on GKE and EKS with 0.8.x, passed / failed:
+f replaces the CNI and kube-proxy: pod networking, NetworkPolicy, Services of every type, masquerade, IPv4 and IPv6, WireGuard between nodes, egress to DNS names learned in the datapath with no proxy (`FQDNPolicy`), and cluster policy written in FWL that must pass its own tests before it is enforced (`FirewallPolicy`). Upstream conformance on kind with 0.11.0's images, and on GKE and EKS with 0.8.x, passed / failed:
 
 | suite | kind | GKE | EKS |
 |---|---|---|---|
@@ -67,7 +67,7 @@ f replaces the CNI and kube-proxy: pod networking, NetworkPolicy, Services of ev
 
 On three identical GKE clusters f 0.8.1 had lower pod-to-pod latency and a higher connection rate than Dataplane V2 and Calico, and did not enforce 101 NetworkPolicies on one pod. Measured again before 0.8.2, f enforces 101 and 1,001 of them at no measurable cost, and makes a new Service answer in 0.3 s with 4,000 others: [measured, with what it does worse](docs/performance.md#kubernetes-cni).
 
-Against upstream Cilium 1.20.5 on GKE (f 0.9.0, two clusters measured at the same time), f had a lower p99 latency across nodes, a third of the memory and faster Service programming on every cluster. Its higher connection rate was mostly Cilium's Hubble, on by default; with Hubble off the two clusters disagreed by more than the CNIs did, so which datapath is faster is not settled: [the comparison](docs/performance.md#f-090-against-upstream-cilium). One agent kept up with 8,000 simulated nodes (240,000 pods): [cluster size](docs/performance.md#cluster-size-one-agent-against-8000-nodes-kwok).
+Against upstream Cilium 1.20.5 on GKE (f 0.9.0, two clusters measured at the same time), f had a lower p99 latency across nodes, a third of the memory and faster Service programming on every cluster. Its higher connection rate was mostly Cilium's Hubble, on by default; with Hubble off the two clusters disagreed by more than the CNIs did, so which datapath is faster is not settled: [the comparison](docs/performance.md#f-090-against-upstream-cilium). One agent kept up with 8,000 simulated nodes (240,000 pods), and since 0.11 translates only what changed: at 5,000 nodes a new Service answers in 0.6 s and a NetworkPolicy is in force in 0.13 s ([cluster size](docs/performance.md#cluster-size-one-agent-against-8000-nodes-kwok)).
 
 ![TCP_RR p50 latency and TCP_CRR rate per path, f 0.9.0 against Cilium 1.20.5](docs/img/cni-vs-cilium.png)
 
@@ -86,7 +86,7 @@ Against upstream Cilium 1.20.5 on GKE (f 0.9.0, two clusters measured at the sam
   ```
 
   or `helm install f oci://ghcr.io/einheitdev/charts/f --namespace kube-system`, or `kubectl apply -f deploy/k8s/f-cni.yaml`. See [docs/kubernetes.md](docs/kubernetes.md).
-- **Containers:** `docker pull kruskowski/f:0.10.0` and `kruskowski/f:0.10.0-compiler`, or `ghcr.io/einheitdev/f` and `ghcr.io/einheitdev/f-compiler`; amd64 and arm64, see [docs/container.md](docs/container.md).
+- **Containers:** `docker pull kruskowski/f:0.11.0` and `kruskowski/f:0.11.0-compiler`, or `ghcr.io/einheitdev/f` and `ghcr.io/einheitdev/f-compiler`; amd64 and arm64, see [docs/container.md](docs/container.md).
 - **From source:** [docs/building.md](docs/building.md).
 
 ## Documentation
