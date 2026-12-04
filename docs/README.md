@@ -3,7 +3,8 @@
 ## Start here
 
 - **Kubernetes**, f as a cluster's CNI: [try it on kind in 5 minutes](quickstart-kind.md), then the [Kubernetes guide](kubernetes.md).
-- **Appliance or firewall**, f on a board or a Debian server: [first hour (appliance)](first-hour.md), then [install.md](install.md).
+- **Firewall on a server**, f filtering a Debian server's own ports: [host firewall in ten minutes](host-firewall.md), then [install.md](install.md).
+- **Appliance**, f on a board or a box that routes between zones: [first hour (appliance)](first-hour.md), then [install.md](install.md).
 
 Words you do not know are in the [glossary](glossary.md).
 
@@ -27,6 +28,7 @@ Two audiences, and they want opposite things. Somebody commissioning a box wants
 
 | If you are… | Read |
 |---|---|
+| filtering a server that keeps its own network | [host-firewall.md](host-firewall.md) — the release package to your own policy loaded, in ten minutes |
 | putting a box on a bench for the first time | [first-hour.md](first-hour.md) — one path, box to a testnet that browses |
 | putting the software on a board | [install.md](install.md) — image or bare Debian, to a box passing traffic |
 | wondering *why* it is shaped like this | [concepts.md](concepts.md) — ports, interfaces, zones, services, and what the datapath does |
@@ -47,7 +49,7 @@ Two audiences, and they want opposite things. Somebody commissioning a box wants
 
 ## The FWL language
 
-[fwl/](fwl/README.md) is the learning path: eight steps, each one a policy you can paste and run, each building on the last.
+[fwl/](fwl/README.md) is the learning path: ten steps, each one a policy you can paste and run, each building on the last, ending with testing a policy before the box runs it.
 
 The specifications are the reference, and stay the authority on meaning: [FWL_V01_SPEC.md](FWL_V01_SPEC.md), [FWL_V02_SPEC.md](FWL_V02_SPEC.md), [FWL_V04_SPEC.md](FWL_V04_SPEC.md). The learning path links into them rather than restating them; where the two disagree the spec wins and the guide is a bug.
 
@@ -63,7 +65,6 @@ Not user documentation: how the project itself is developed.
 
 - [F_DEVELOPMENT_METHODOLOGY.md](F_DEVELOPMENT_METHODOLOGY.md) — how this codebase is worked on.
 - [design/](design/README.md) — historical design notes, kept for their reasoning.
-- `CLAUDE.md` at the repository root — orientation for coding agents.
 - [releasing.md](releasing.md) — how a release is made and checked, step by step: the images, the checks on kind (`tests/e2e/release_check.py`), what to write down, the tag.
 
 ## The rule these pages are written under
@@ -83,4 +84,4 @@ Recorded here so they are not rediscovered. None of these is a documentation pro
 - **NTP, `gateway:` and `address6:` have no verb.** Zones, ports, addresses, DHCP, DNS and reservations are now all editable from the CLI, and so are the common policy changes — see [reference/cli.md](reference/cli.md). Those three keys are not, so a box that needs a default route on a static port, an advertised v6 prefix, or an NTP server still needs an editor for exactly those lines. Everything else in `system.yaml` and the weekly policy changes do not.
 - **`set rule` is a conjunction and nothing more.** It composes `allow`/`drop` guarded by a protocol, a port, a source and a destination, all `and`-ed. An `or`, a rate limit, a helper, a chain, `log`, `count` or a conntrack state needs the language. That is a boundary rather than an unfinished feature: a CLI that could express all of FWL would be FWL with worse syntax.
 - **`log` has no sampling and no message.** `log` writes a fixed record to a ring buffer. `log(msg, sampled=N)` is named in the v0.1 spec as deferred and is still deferred.
-- **The FWL v0.4 spec has no §6.5/§6.6.** Multi-def helpers and the pipeline splitter are implemented and tested (`fwl/tests/unit/test_multidef.py`, `test_pipeline.py`) but the spec sections they are numbered after do not exist in this branch.
+- **Helpers and the pipeline splitter have no specification section.** Multi-def helpers and the splitter are implemented and tested, and [step 8 of the FWL guide](fwl/08-advanced.md) describes them, but [FWL_V04_SPEC.md](FWL_V04_SPEC.md) has no section of its own for either yet.

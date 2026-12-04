@@ -130,7 +130,7 @@ You do not need to know the split plan to write policy. You do need to know it e
 
 - The specifications are the authority on every construct: [v0.1](../FWL_V01_SPEC.md) for rules, operators, `rate_limit`, counters and logging; [v0.2](../FWL_V02_SPEC.md) for IPv6 fields, `geoip()` and Tier 2; [v0.4](../FWL_V04_SPEC.md) for TCP flags, ICMP, VLAN, conntrack, zones and NAT.
 - The shipped examples under `fwl/examples/` are policies that are tested, not sketches. `storm_shield.fw` is the finished version of the gateway this guide builds.
-- **Helpers and the splitter are implemented and tested but have no specification section.** They are numbered §6.5 and §6.6 in the code and the tests (`fwl/tests/unit/test_multidef.py`, `test_pipeline.py`); those sections do not exist in the v0.4 spec in this branch. Where this page and the code disagree, the code and its tests are the authority — and the missing sections are a known gap.
+- **Helpers and the splitter are implemented and tested but have no specification section.** They are numbered §6.5 and §6.6 in the code and the tests (`fwl/tests/unit/test_multidef.py`, `test_pipeline.py`); the v0.4 spec has no such sections yet. Where this page and the code disagree, the code and its tests are the authority — and the missing sections are a known gap.
 
 ---
 
