@@ -2,7 +2,7 @@
 
 f as the only CNI of an Amazon EKS cluster with managed node groups: pods' addresses and routes, NetworkPolicy, Services, LoadBalancers through AWS's Classic and Network Load Balancers, and pods' traffic out of the cluster. This page is the install, step by step, what is different from [kubernetes.md](kubernetes.md)'s kind cluster and from [gke.md](gke.md)'s GKE, and what was verified on a real cluster.
 
-**Status:** verified on EKS 1.37 (Amazon Linux 2023, kernel 6.18) with two and three nodes in two availability zones, `routing: tunnel`, with the kube-proxy add-on removed and with it installed -- see [Verified](#verified). EKS Auto Mode and Fargate cannot run f: neither lets a cluster replace its CNI.
+**Status:** verified on EKS 1.37 (Amazon Linux 2023, kernel 6.18) with two and three nodes in two availability zones, `routing: tunnel`, with the kube-proxy add-on removed and with it installed -- see [Verified](#verified); and again with 0.11.0 as released, installed with `kubectl f install --platform eks`, with the tunnel and with WireGuard ([conformance.md § Amazon EKS](conformance.md#amazon-eks)). EKS Auto Mode and Fargate cannot run f: neither lets a cluster replace its CNI.
 
 ## What EKS gives you, and what f needs of it
 
@@ -11,7 +11,7 @@ f as the only CNI of an Amazon EKS cluster with managed node groups: pods' addre
 | the CNI | the `vpc-cni` add-on (the `aws-node` DaemonSet): every pod gets an address of the VPC, a secondary address of one of the node's ENIs | removed. f's pods get addresses from a range of their own, which the VPC knows nothing of |
 | pod ranges | the controller manager allocates none: no node has a `podCIDR` | `pod-cidr-pool: "10.244.0.0/16"`: each node's agent claims a `/24` of it and writes it into its node ([below](#pod-ranges)) |
 | between nodes | the VPC routes only its own addresses, and the nodes are in several subnets (one per availability zone) | `routing: tunnel`: VXLAN (UDP 8472) between the nodes' VPC addresses. The cluster security group EKS makes admits all traffic between nodes |
-| source/destination check | on for every instance: the VPC drops a packet from an instance whose source is not one of its own addresses | turned off on the nodes ([why](#why-the-sourcedestination-check-goes)) |
+| source/destination check | on for every instance: the VPC drops a packet from an instance whose source is not one of its own addresses | turned off on the nodes ([why](#why-the-sourcedestination-check-goes)), or left on with `encryption: wireguard` ([With WireGuard](#with-wireguard)) |
 | the network's MTU | 9001 inside the VPC | pods get 8951 (9001 less VXLAN's 50) |
 | the CNI plugins | `/opt/cni/bin` is empty on a fresh node; the VPC CNI's init container fills it, `loopback` (which the container runtime runs for every pod's `lo`) among them | f's install-cni puts `loopback` there when it is missing, from f's image ([below](#the-loopback-plugin)) |
 | a new node | Ready at once, with the VPC CNI's configuration (`/etc/cni/net.d/10-aws.conflist`) while that add-on is installed | the node-group taint `f.einheit.dev/agent-not-ready` keeps pods off it until f has written its own, as on GKE ([gke.md § Why the taint](gke.md#why-the-taint)) |
@@ -22,7 +22,7 @@ f as the only CNI of an Amazon EKS cluster with managed node groups: pods' addre
 
 ## Installing
 
-What you need: `eksctl` (0.232 was used), the `aws` CLI with credentials for the account, `kubectl`, and the release manifest (`deploy/k8s/f-cni.yaml` of a release, or the repository's).
+What you need: `eksctl` (0.232 and 0.233 were used), the `aws` CLI with credentials for the account, `kubectl`, and the release manifest (`deploy/k8s/f-cni.yaml` of a release, or the repository's).
 
 **In one command**, once the cluster exists ([step 1](#1-the-cluster)):
 
@@ -74,6 +74,13 @@ managedNodeGroups:
 $ eksctl create cluster -f cluster.yaml
 ```
 
+eksctl 0.233 refuses that: `fields nodeGroups, managedNodeGroups, ... are not supported during cluster creation in a cluster without VPC CNI`. Make the cluster from a copy of `cluster.yaml` without the `managedNodeGroups` block, then the node group from the whole file:
+
+```
+$ eksctl create cluster -f cluster-only.yaml
+$ eksctl create nodegroup -f cluster.yaml
+```
+
 - **`disableDefaultAddons`** with only `coredns` named leaves the VPC CNI and kube-proxy out: no node ever runs `aws-node` or kube-proxy, and f translates every Service ([below](#kube-proxy)). Steps 3 and 5 are for a cluster that has them.
 - **The taint**, on every node group, including ones you add later. f-agent removes it from each node once f is that node's network ([gke.md § Why the taint](gke.md#why-the-taint)).
 - **`maxPodsPerNode`**: EKS otherwise computes a node's pod limit from how many addresses its ENIs can hold (35 on a `t3.large`), which means nothing once pods' addresses are f's.
@@ -96,7 +103,7 @@ $ aws ec2 describe-instances --output text \
       --instance-id
 ```
 
-A node the group adds later (scaling, an upgrade, a replacement) comes up with the check on again: run the same for it, or let the node do it itself ([below](#nodes-that-turn-it-off-themselves)). [Why](#why-the-sourcedestination-check-goes).
+A node the group adds later (scaling, an upgrade, a replacement) comes up with the check on again: run the same for it, or let the node do it itself ([below](#nodes-that-turn-it-off-themselves)). [Why](#why-the-sourcedestination-check-goes). With `encryption: wireguard` (`kubectl f install --platform eks --encryption wireguard`) skip this step: the check can stay on ([With WireGuard](#with-wireguard)).
 
 ### 3. An existing cluster: the VPC CNI
 
@@ -191,20 +198,19 @@ Through the tunnel, a pod's packet to another node's pod travels inside a packet
 
 So the nodes' check goes, as Calico requires on AWS too. It lets an instance send what is not addressed from it; the VPC still delivers by destination. What it costs: a compromised node can send packets with forged sources inside the VPC. The security groups still apply.
 
-The alternative that keeps the check -- every pod's packet to another node through the tunnel, its replies translated back on the far side's tunnel device -- needs the tunnel zone to translate NodePort replies, which it does not today ([kubernetes.md § Not done yet](kubernetes.md#not-done-yet)).
+The alternative that keeps the check -- every pod's packet to another node through the tunnel, its replies translated back on the far side's tunnel device -- needs the tunnel zone to translate NodePort replies, which it does not today ([kubernetes.md § Not done yet](kubernetes.md#not-done-yet)). WireGuard does it: [with it](#with-wireguard) the check stays on.
 
 ### With WireGuard
 
-**Untested on EKS.** `encryption: wireguard` ([kubernetes.md § Encryption between nodes](kubernetes.md#encryption-between-nodes)) has not run on an EKS cluster, nor yet on kind; what follows is what its design says, not what was measured.
+**With `encryption: wireguard` the source/destination check can stay on.** Verified on 2026-12-04 with 0.11.0 as released ([conformance.md § Amazon EKS](conformance.md#amazon-eks)): three nodes with the check on, `kubectl f install --platform eks --encryption wireguard`, the upstream Services suite as with the tunnel and the check off (47 passed, the one failure the control plane's), and by hand a Classic and a Network Load Balancer with `externalTrafficPolicy: Cluster` answering every connection, the ones a node sent on to a backend on another node included, pods reaching other nodes' own addresses at 9890 and 62000, and a host-network pod reaching pods on other nodes.
 
-With it, most of the list above stops leaving a node with a pod's address: a pod's packet to another node's pod, a node's own traffic to a pod on another node and its reply, and a pod's packet to another node's own address (TCP and UDP below port 61440, and ICMP) and its reply all travel inside WireGuard's UDP between the two nodes' VPC addresses, which the check lets through. Two things still leave with a pod's address, and need the check off:
+With it, nothing in the list above leaves a node with a pod's address: a pod's packet to another node's pod, a node's own traffic to a pod on another node and its reply, and a pod's packet to another node's own address and its reply all travel inside WireGuard's UDP between the two nodes' VPC addresses, which the check lets through. The reply of a NodePort or LoadBalancer flow with `externalTrafficPolicy: Cluster` that a node sent on to a backend on another node goes back to the first node through WireGuard too, and is handed to that node's uplink to be translated back (the handoff of 0.10.0, `f.einheit.dev/wireguard-handoff: on` on every node: [kubernetes.md § Encryption between nodes](kubernetes.md#encryption-between-nodes)). A node that does not publish the handoff -- one still running f older than 0.10.0 during an upgrade -- still sends those replies in the clear, with a pod's address, so keep the check off until every node runs 0.10.0 or later.
 
-- the reply of a NodePort or LoadBalancer flow with `externalTrafficPolicy: Cluster` that a node sent on to a backend on another node (addressed to the first node at a masquerade port, translated back only by its uplink) -- every load balancer of AWS's that targets every node's NodePort sends such flows;
-- a pod's packet to another node's own address at a port of 61440 or above.
+The cluster security group must admit UDP 51871 (`wireguard-port`) between the nodes; the group EKS makes (`eks-cluster-sg-<cluster>-<id>`) admits all traffic between its members, which covers it. The Amazon Linux 2023 nodes (kernel 6.18) have the wireguard module.
 
-So WireGuard does not by itself let the check stay on; it would where nothing uses `Cluster` NodePorts or LoadBalancers. Keeping it on for those too needs the reverse translation on the WireGuard device ([kubernetes.md § Not done yet](kubernetes.md#not-done-yet)).
+The VPC's MTU of 9001 gives the device and the pods 8941. Amazon Linux's own filtering of sources by route is left as it is on every interface but `f_wg`, where the DaemonSet's `wireguard` init container turns it off ([kubernetes.md § Encryption between nodes](kubernetes.md#encryption-between-nodes)). `pod-cidr-pool` is unchanged: WireGuard routes the pod ranges, the VPC never sees them. And kube-proxy's drop of conntrack-`INVALID` packets ([below](#kube-proxy)) should not bite: a packet out of WireGuard is routed by the node's stack and seen by netfilter both ways, unlike one the tunnel hands to the pod.
 
-The cluster security group must admit UDP 51871 (`wireguard-port`) between the nodes; check that the group your nodes share admits it. The nodes' kernel must have the wireguard module (mainline since 5.6; the Amazon Linux 2023 nodes below ran 6.18; not checked on them). The VPC's MTU of 9001 gives the device and the pods 8941. Amazon Linux's own filtering of sources by route is left as it is on every interface but `f_wg`, where the DaemonSet's `wireguard` init container turns it off ([kubernetes.md § Encryption between nodes](kubernetes.md#encryption-between-nodes)). `pod-cidr-pool` is unchanged: WireGuard routes the pod ranges, the VPC never sees them. And kube-proxy's drop of conntrack-`INVALID` packets ([below](#kube-proxy)) should not bite: a packet out of WireGuard is routed by the node's stack and seen by netfilter both ways, unlike one the tunnel hands to the pod.
+`kubectl f install --encryption wireguard` over an f already installed without it applies the setting and, from branch `eks-0110` on, rolls the agents; with 0.11.0's `kubectl f` and with `helm upgrade`, nothing restarts and nothing is encrypted until `kubectl -n kube-system rollout restart ds/f` ([conformance.md § Amazon EKS](conformance.md#amazon-eks)).
 
 ### Nodes that turn it off themselves
 
