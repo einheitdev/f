@@ -113,7 +113,12 @@
 # 100 a second per node, or the number given), for
 # `kubectl -n kube-system exec ds/f -c agent -- f-agent drops` and the
 # f_policy_drops_total metric; off by default, and the policy is then
-# exactly what it is without it.
+# exactly what it is without it. `flow-records: "on"` records each
+# connection the pods' policy admits, as it opens (at most 100 a second
+# per node, or the number given; one in `flow-sample`), for
+# `f-agent flows` / `kubectl f flows`, the f_flows_total metric and,
+# with `flow-otlp-endpoint`, an OpenTelemetry collector; an established
+# connection costs nothing (docs/observability.md, "Seeing flows").
 #
 # Egress to DNS names: an FQDNPolicy (f.einheit.dev/v1alpha1, defined
 # below) allows the pods it selects to reach the addresses DNS tells
@@ -445,6 +450,14 @@ data:
   # Record the policy's drops for `f-agent drops` ("on", or a rate a
   # second; off by default):
   #   drop-events: "on"
+  # Record the connections pods open, allowed ones, as they open, for
+  # `f-agent flows`, `kubectl f flows` and f_flows_total ("on", or a
+  # rate a second; off by default); record one in N of them (by a hash
+  # of the tuple, so every node keeps the same ones); and send each to
+  # an OpenTelemetry collector's OTLP/HTTP receiver as a log record:
+  #   flow-records: "on"
+  #   flow-sample: "1"
+  #   flow-otlp-endpoint: "http://otel-collector.monitoring:4318"
   # The most Service frontends (a ClusterIP, NodePort or LoadBalancer
   # address and port each) of one family a node translates. The tables
   # grow with the cluster up to it, about 8 KB per IPv4 frontend and
@@ -829,6 +842,24 @@ spec:
                 configMapKeyRef:
                   name: f-cni-config
                   key: drop-events
+                  optional: true
+            - name: F_FLOW_RECORDS
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: flow-records
+                  optional: true
+            - name: F_FLOW_SAMPLE
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: flow-sample
+                  optional: true
+            - name: F_FLOW_OTLP_ENDPOINT
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: flow-otlp-endpoint
                   optional: true
             - name: F_SERVICES_MAX
               valueFrom:

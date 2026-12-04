@@ -69,6 +69,13 @@ config:
   metrics-address: null
   # Record NetworkPolicy drops for `f-agent drops` ("on" or a rate).
   drop-events: null
+  # Record the connections pods open, for `f-agent flows` / `kubectl f
+  # flows`, f_flows_total and an OTLP collector ("on" or a rate); one
+  # in N of them (flow-sample); and the collector's OTLP/HTTP base URL.
+  # flowRecords below is the same, spelt as values.
+  flow-records: null
+  flow-sample: null
+  flow-otlp-endpoint: null
   # The most Service frontends of one family a node translates.
   services-max: null
   # FQDNPolicy: the Service whose backends answer the pods' DNS
@@ -80,6 +87,19 @@ config:
   dns-upstream: null
   fqdn-ttl-min: null
   fqdn-ttl-max: null
+
+# Flow records (docs/observability.md, "Seeing flows"): which
+# connections pods make, allowed ones, as they open. `enabled` sets
+# config.flow-records to `rate` (100 a second when null); `sample`
+# records one connection in N; `otlpEndpoint` sends each to an
+# OpenTelemetry collector's OTLP/HTTP receiver as a log record, e.g.
+# http://otel-collector.monitoring:4318. A config.flow-* key set
+# directly wins.
+flowRecords:
+  enabled: false
+  rate: null
+  sample: null
+  otlpEndpoint: null
 
 # Where the node's container runtime finds CNI plugins. GKE:
 # /home/kubernetes/bin (Container-Optimized OS mounts /opt read-only).

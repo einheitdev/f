@@ -23,7 +23,8 @@ CONFIG_KEYS = (
   "cluster-cidrs", "masquerade6", "routing", "encryption",
   "wireguard-port", "routes", "mtu", "ipv6", "pod-cidr-pool",
   "pod-cidr-size", "proxy-healthz", "metrics-port", "metrics-address",
-  "drop-events", "services-max", "dns-service", "dns-upstream",
+  "drop-events", "flow-records", "flow-sample", "flow-otlp-endpoint",
+  "services-max", "dns-service", "dns-upstream",
   "fqdn-ttl-min", "fqdn-ttl-max")
 
 REPOSITORY = "ghcr.io/einheitdev/f"

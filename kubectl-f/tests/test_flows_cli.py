@@ -1,0 +1,97 @@
+"""`kubectl f flows`: every node's agent asked, merged by time."""
+
+import io
+import json
+
+from kubectl_f import cli
+from kubectl_f import flows
+from kubectl_f import kube
+
+from fakes import FakeKube, f_pod, node
+
+def flow(seq, t, src, dst, **kw):
+  f = {"seq": seq, "time": t, "proto": "tcp", "dst_port": 5432,
+       "src": {"kind": "pod", "namespace": "web", "name": src,
+               "address": "10.244.1.10"},
+       "dst": {"kind": "pod", "namespace": "db", "name": dst,
+               "address": "10.244.2.11"},
+       "service": None, "hook": "tc_ingress", "rule_id": "tc_ingress/7",
+       "policies": {"egress": None,
+                    "ingress": [{"policy": "db/pg", "rule": 1}]},
+       "check": "no check above refused it"}
+  f.update(kw)
+  return f
+
+def answers(by_pod):
+  def on_exec(ns, pod, argv, container):
+    rows = by_pod.get(pod)
+    if rows is None:
+      return kube.Result(2, "", "f-agent flows: cannot reach the agent\n")
+    return kube.Result(0, "".join(json.dumps(r) + "\n" for r in rows), "")
+  return on_exec
+
+def cluster(by_pod):
+  return FakeKube([node("a"), node("b"), f_pod("a"), f_pod("b")],
+                  on_exec=answers(by_pod))
+
+def test_every_node_is_asked_and_the_answers_are_merged_by_time():
+  k = cluster({"f-a": [flow(1, 100.0, "fe", "pg"), flow(2, 300.0, "fe", "x")],
+               "f-b": [flow(1, 200.0, "fe", "pg", hook="tc_egress")]})
+  out, err = io.StringIO(), io.StringIO()
+  assert cli.main(["flows", "--in", "db", "--pod", "fe"], out=out, err=err,
+                  kube=k) == 0
+  lines = out.getvalue().splitlines()
+  assert [ln.split()[0] for ln in lines] == ["a", "b", "a"]
+  assert "web/fe -> db/pg:5432/tcp" in lines[0]
+  assert "ingress db/pg[1]" in lines[0] and "egress open" in lines[0]
+  (_ns, pod, argv, c) = k.execs[0]
+  assert c == "agent"
+  assert argv == ["f-agent", "flows", "--json", "-n", "50", "--namespace",
+                  "db", "--pod", "fe"]
+
+def test_json_carries_the_node_and_a_service_is_named():
+  svc = {"namespace": "web", "name": "api", "port": "http",
+         "address": "10.96.0.20:80", "node_port": False}
+  k = cluster({"f-a": [flow(1, 1.0, "fe", "be", service=svc)], "f-b": []})
+  out = io.StringIO()
+  cli.main(["flows", "--json", "--node", "a"], out=out, err=io.StringIO(),
+           kube=k)
+  doc = json.loads(out.getvalue())
+  assert doc["node"] == "a" and doc["service"]["name"] == "api"
+  assert len(k.execs) == 1
+  assert "via svc web/api:http (10.96.0.20:80)" in flows.format_flow(doc)
+
+def test_a_node_that_does_not_answer_is_said_and_the_rest_shown():
+  k = cluster({"f-a": [flow(1, 1.0, "fe", "pg")]})
+  out, err = io.StringIO(), io.StringIO()
+  assert cli.main(["flows"], out=out, err=err, kube=k) == 0
+  assert "node b: f-agent flows: cannot reach the agent" in err.getvalue()
+  assert out.getvalue().count("\n") == 1
+
+def test_without_f_or_an_answer():
+  err = io.StringIO()
+  assert cli.main(["flows"], out=io.StringIO(), err=err,
+                  kube=FakeKube([node("a")])) == 2
+  assert "not installed" in err.getvalue()
+  assert cli.main(["flows"], out=io.StringIO(), err=io.StringIO(),
+                  kube=cluster({})) == 1
+
+def test_follow_prints_only_what_is_new():
+  rows = {"f-a": [flow(1, 1.0, "fe", "pg")], "f-b": []}
+  k = cluster(rows)
+  out = io.StringIO()
+  ticks = []
+
+  def sleep(_):
+    ticks.append(1)
+    if len(ticks) == 1:
+      rows["f-a"].append(flow(2, 2.0, "fe", "x"))
+      return
+    raise KeyboardInterrupt
+  args = cli.build_parser().parse_args(["flows", "-f"])
+  try:
+    flows.run(k, args, out, io.StringIO(), sleep=sleep)
+  except KeyboardInterrupt:
+    pass
+  lines = out.getvalue().splitlines()
+  assert len(lines) == 2 and "db/x" in lines[1]

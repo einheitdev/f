@@ -360,6 +360,24 @@ spec:
                   name: f-cni-config
                   key: drop-events
                   optional: true
+            - name: F_FLOW_RECORDS
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: flow-records
+                  optional: true
+            - name: F_FLOW_SAMPLE
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: flow-sample
+                  optional: true
+            - name: F_FLOW_OTLP_ENDPOINT
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: flow-otlp-endpoint
+                  optional: true
             - name: F_SERVICES_MAX
               valueFrom:
                 configMapKeyRef:

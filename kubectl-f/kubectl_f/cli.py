@@ -11,6 +11,7 @@ import sys
 from kubectl_f import __version__
 from kubectl_f import connectivity
 from kubectl_f import explain
+from kubectl_f import flows
 from kubectl_f import install
 from kubectl_f import kube as kube_mod
 from kubectl_f import platforms
@@ -118,6 +119,29 @@ def build_parser():
   e.add_argument("--node", default=None,
                  help="ask the agent on this node instead")
 
+  fl = sub.add_parser(
+    "flows", parents=[common],
+    help="which connections pods make, from every node's agent",
+    description=flows.__doc__.split("\n\n")[1].replace("\n", " "))
+  fl.add_argument("--node", default=None,
+                  help="only the flows this node recorded")
+  fl.add_argument("--in", dest="of", default="", metavar="NAMESPACE",
+                  help="only flows with a pod (or Service) in this "
+                  "namespace at either end")
+  fl.add_argument("--pod", default="",
+                  help="only flows of this pod (name or namespace/name)")
+  fl.add_argument("--service", default="",
+                  help="only flows to this Service (name or "
+                  "namespace/name)")
+  fl.add_argument("--limit", type=int, default=50,
+                  help="at most this many recent flows (default 50)")
+  fl.add_argument("--json", action="store_true",
+                  help="one JSON object per flow, with its node")
+  fl.add_argument("-f", "--follow", action="store_true",
+                  help="keep printing new flows")
+  fl.add_argument("--interval", type=float, default=2.0,
+                  help="seconds between asks with --follow (default 2)")
+
   m = sub.add_parser(
     "simulate", parents=[common],
     help="f-agent simulate: which policy would decide, with proposed "
@@ -172,6 +196,8 @@ def main(argv=None, out=sys.stdout, err=sys.stderr, kube=None):
       return status.run(kube, args, out)
     if args.command == "connectivity":
       return connectivity.run(kube, args, out)
+    if args.command == "flows":
+      return flows.run(kube, args, out, err)
     return explain.run(kube, rest, out, err, namespace=args.namespace,
                        node=args.node, command=args.command)
   except kube_mod.KubectlError as exc:
