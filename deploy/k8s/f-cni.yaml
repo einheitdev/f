@@ -942,6 +942,16 @@ spec:
             - name: metrics
               containerPort: 9890
               protocol: TCP
+          # Ready once the agent's first pass has brought fd to the
+          # cluster (f_agent/agent.py, mark_ready): a rolling update
+          # moves to the next node only then, and an agent that cannot
+          # reach the API is not reported Ready.
+          readinessProbe:
+            exec:
+              command: ["/usr/bin/test", "-e", "/tmp/f-agent-ready"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 5
           lifecycle:
             # Only a deletion of the DaemonSet removes the CNI
             # configuration and plugin (f_agent/uninstall.py).
