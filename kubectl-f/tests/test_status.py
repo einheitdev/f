@@ -43,6 +43,82 @@ def run(k, json_out=False):
                                         json=json_out), out)
   return rc, out.getvalue()
 
+NETPOL = {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+          "metadata": {"name": "a", "namespace": "web"},
+          "spec": {"podSelector": {}, "policyTypes": ["Ingress"]}}
+FQDN = {"apiVersion": "f.einheit.dev/v1alpha1", "kind": "FQDNPolicy",
+        "metadata": {"name": "f", "namespace": "web"},
+        "spec": {"egress": [{"names": ["example.com"]}]}}
+FIREWALL = {"apiVersion": "f.einheit.dev/v1alpha1",
+            "kind": "FirewallPolicy", "metadata": {"name": "guard"},
+            "spec": {"policy": "allow"}}
+
+def test_the_policies_digest_is_the_agents():
+  # The value agent/tests/test_status.py pins for the same objects.
+  assert status.policies_digest(
+    {"web/a": NETPOL["spec"]}, {"web/f": FQDN["spec"]},
+    {"guard": FIREWALL["spec"]}) == "6cbfd4b68da2cb7b"
+
+def test_the_apis_digest_is_read_from_its_policies():
+  k = FakeKube([NETPOL, FQDN, FIREWALL])
+  assert status.api_digest(k) == "6cbfd4b68da2cb7b"
+
+class Clock:
+  def __init__(self):
+    self.t = 0.0
+
+  def __call__(self):
+    return self.t
+
+  def sleep(self, s):
+    self.t += s
+
+def test_wait_ends_when_every_agent_holds_the_apis_policies():
+  docs = {"f-a": agent_doc("a", policy={"in_force": True,
+                                        "digest": "old"}),
+          "f-b": agent_doc("b", policy={"in_force": True,
+                                        "digest": "6cbfd4b68da2cb7b"})}
+  k = cluster(docs)
+  for o in (NETPOL, FQDN, FIREWALL):
+    k.put(o)
+  clock = Clock()
+
+  def later(s):
+    clock.sleep(s)
+    docs["f-a"]["policy"]["digest"] = "6cbfd4b68da2cb7b"
+  report, late, took = status.wait(k, "kube-system", 30, clock=clock,
+                                   sleep=later)
+  assert late == [] and took == 1.0
+  assert status.verdict(report) == 0
+
+def test_wait_gives_up_and_names_the_nodes_behind():
+  docs = {"f-a": agent_doc("a", policy={"in_force": True,
+                                        "digest": "old"}),
+          "f-b": agent_doc("b", policy={"in_force": True,
+                                        "digest": "old"})}
+  k = cluster(docs)
+  k.put(NETPOL)
+  clock = Clock()
+  out = io.StringIO()
+  orig = status.wait
+  rc = None
+  try:
+    status.wait = lambda kube, ns, timeout: orig(
+      kube, ns, timeout, clock=clock, sleep=clock.sleep)
+    rc = status.run(k, argparse.Namespace(namespace="kube-system",
+                                          json=False, wait=True,
+                                          timeout=5), out)
+  finally:
+    status.wait = orig
+  assert rc == 1
+  assert "not yet in force on a, b after 5 s" in out.getvalue()
+
+def test_wait_with_older_agents_waits_for_health():
+  k = cluster({"f-a": agent_doc("a"), "f-b": agent_doc("b")})
+  report, late, _took = status.wait(k, "kube-system", 5, clock=Clock(),
+                                    sleep=lambda s: None)
+  assert late == [] and status.verdict(report) == 0
+
 def test_a_healthy_cluster():
   k = cluster({"f-a": agent_doc("a"), "f-b": agent_doc("b")})
   rc, text = run(k)
