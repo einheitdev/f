@@ -66,12 +66,13 @@ WG_PORT = 51871
 # the pod's own address at. They differ on purpose: the client's kernel
 # reuses an ephemeral port for different destinations, so with one
 # port a new connection to the pod's address from the port a ClusterIP
-# stream holds is, as the backend sees it, that stream's 4-tuple. f
-# gives the tuple to the direct flow (docs/kubernetes-internals.md,
-# "A 4-tuple that changes hands"), the backend's challenge ACK draws
-# the client's RST, and the stream dies in silence. A probe every 0.5 s
-# walks the ports past the stream's in about 25 minutes, so a run met
-# it now and then, in either family.
+# stream holds is, as the backend sees it, that stream's 4-tuple. The
+# release this upgrades from (0.12 and earlier) gives the tuple to the
+# direct flow, the backend's challenge ACK draws the client's RST, and
+# the stream dies in silence (docs/kubernetes-internals.md, "A 4-tuple
+# two flows would share"; later releases give the direct flow another
+# source port). A probe every 0.5 s walks the ports past the stream's in
+# about 25 minutes, so a run met it now and then, in either family.
 SERVICE_PORT = 8080
 DIRECT_PORT = 8081
 
