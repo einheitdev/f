@@ -70,6 +70,16 @@ Harness and full results, including how two earlier conclusions here turned out 
 
 f as the CNI of a Google Kubernetes Engine cluster, against the two datapaths GKE itself offers, on three otherwise identical clusters, measured on 2026-12-02. Every run's raw result is in [`perf-data/cni-gke-2026-12-02.json`](perf-data/cni-gke-2026-12-02.json); the harness is [`tests/perf/cni_bench.py`](../tests/perf/cni_bench.py), which runs against any cluster's kubeconfig (`--kubeconfig`, `--label`, `--out`), and `cni_bench.py report <file>` prints the tables below from a results file. The tables are f 0.8.1's. f was measured again before 0.8.2, on master and on one cluster made the same way: [Rerun before 0.8.2](#rerun-before-082), raw results in [`perf-data/cni-gke-f-0.8.2-2026-12-02.json`](perf-data/cni-gke-f-0.8.2-2026-12-02.json). The charts show both. How each node's agent scales with the cluster's size -- to 8,000 nodes, simulated with kwok on one machine -- is [Cluster size](#cluster-size-one-agent-against-8000-nodes-kwok). f 0.9.0 against upstream Cilium, two clusters at a time: [below](#f-090-against-upstream-cilium).
 
+### In short, release by release
+
+- **0.8.1**, on three identical GKE clusters: lower pod-to-pod latency and a higher connection rate than Dataplane V2 and Calico, and it did not enforce 101 NetworkPolicies on one pod ([Results](#results)).
+- **Before 0.8.2**, measured again: f enforced 101 and 1,001 NetworkPolicies on one pod at no measurable cost, and made a new Service answer in 0.3 s with 4,000 others ([Rerun before 0.8.2](#rerun-before-082)).
+- **0.9.0** against upstream Cilium 1.20.5 on GKE, two clusters measured at the same time: f had a lower p99 latency across nodes, a third of the memory and faster Service programming on every cluster. Its higher connection rate was mostly Cilium's Hubble, on by default; with Hubble off the two clusters disagreed by more than the CNIs did, so which datapath is faster is not settled ([the comparison](#f-090-against-upstream-cilium)).
+- **Before 0.11**, one agent against simulated nodes: it kept up with 8,000 nodes (240,000 pods), and since 0.11 translates only what changed: at 5,000 nodes a new Service answers in 0.6 s and a NetworkPolicy is in force in 0.13 s ([Cluster size](#cluster-size-one-agent-against-8000-nodes-kwok)).
+- *Since 0.12* (on master, not released): [direct server return for NodePorts](#direct-server-return-for-nodeports) and the cost of [flow records](#flow-records-what-seeing-every-connection-costs).
+
+![TCP_RR p50 latency and TCP_CRR rate per path, f 0.9.0 against Cilium 1.20.5](img/cni-vs-cilium.png)
+
 ### The clusters
 
 | | f | Dataplane V2 | Calico + kube-proxy |
@@ -96,7 +106,7 @@ The pods are pinned with `nodeName`: on node A the client and a same-node server
 
 ### Results
 
-**On the datapath, f was the fastest of the three wherever it worked.** Across nodes, a request/response took 73 µs at the median against 93 for Dataplane V2 and 94 for Calico, and f opened 4,547 connections a second against 2,646 and 3,471 -- 1.7x Dataplane V2 and 1.3x Calico. On one node the difference is larger: 20 µs, 15,413 connections a second, 41 Gb/s in one TCP stream against 25-28, most likely because f hands a packet from one pod's veth straight to the other's (FWL_V04_SPEC.md § [Forwarding to endpoints](FWL_V04_SPEC.md#forwarding-to-endpoints--delivery-by-lookup-iv-a3)) rather than through the node's IP stack -- how the other two deliver on GKE was not examined. Through a ClusterIP f lost almost nothing against going to the pod directly. Across nodes every CNI reached the VM's 16 Gb/s egress cap with eight streams, so that row says nothing about the datapaths except their CPU: f moved the same 15.7 Gb/s with 2.0 cores of the two nodes, Dataplane V2 with 2.8, Calico with 3.3.
+**On the datapath, f was the fastest of the three wherever it worked.** Across nodes, a request/response took 73 µs at the median against 93 for Dataplane V2 and 94 for Calico, and f opened 4,547 connections a second against 2,646 and 3,471 -- 1.7x Dataplane V2 and 1.3x Calico. On one node the difference is larger: 20 µs, 15,413 connections a second, 41 Gb/s in one TCP stream against 25-28, most likely because f hands a packet from one pod's veth straight to the other's (FWL_V04_SPEC.md § [Forwarding to endpoints](FWL_V04_SPEC.md#forwarding-to-endpoints--delivery-by-lookup)) rather than through the node's IP stack -- how the other two deliver on GKE was not examined. Through a ClusterIP f lost almost nothing against going to the pod directly. Across nodes every CNI reached the VM's 16 Gb/s egress cap with eight streams, so that row says nothing about the datapaths except their CPU: f moved the same 15.7 Gb/s with 2.0 cores of the two nodes, Dataplane V2 with 2.8, Calico with 3.3.
 
 **It was not ahead everywhere.** Calico's p99 latency across nodes was as low as f's (165 µs against 169) and lower with policies in force (164 against 189); policies cost f something where they cost the others nothing measurable (with 21 of them: p50 73 to 80 µs, 8% fewer connections a second, p99 +12%); 101 policies on one pod it did not enforce at all; and with 4,000 Services it was slower than Dataplane V2 to program a change. Those and two more are [below](#what-f-does-worse); on master the policies, the 4,000 Services and the 4-tuple collision measure as fixed ([Rerun before 0.8.2](#rerun-before-082)).
 
@@ -207,6 +217,8 @@ Seconds, median (min-max) of five; the batches once each:
 Calico's 9-10 s at every count is kube-proxy's: GKE runs it with `--iptables-min-sync-period=10s`, so a change waits for the next sync. f was the quickest up to 1,000 Services and the slowest of the two eBPF datapaths at 4,000 ([3. below](#what-f-does-worse)). The batch rows are dominated by the control plane -- creating the Services through the API server, and the EndpointSlice controller filling them -- rather than by the CNI, and should not be read as a comparison of the three.
 
 ### Direct server return for NodePorts
+
+*Since 0.12: on master, not in 0.11.0.*
 
 `nodeport-mode: dsr` ([kubernetes.md](kubernetes.md#direct-server-return-for-nodeports)) against the default `snat`, for a NodePort whose backend is on the other node. Measured in network namespaces on the development workstation (Linux 6.12, 20 CPUs), not on the rig and not across a real network: two nodes and a client on one bridge, each node running the real `fd` with the agent's policy, the client downloading 1 MB 50 times through node A's NodePort from the backend on node B (`tests/perf/nodeport_dsr_cost.py`). Program runs and their time are the kernel's own statistics (`BPF_ENABLE_STATS`, held only for the run); bytes are counted on the bridge by the IP header's length. veth hands the programs GSO-sized packets, so a run is about 25 KB here, not one MTU: compare the two modes, not the runs with a NIC's.
 
@@ -432,6 +444,8 @@ Medians of five; "before" is the `idle` run (finding 5). A change is now in forc
 11. Every agent receives every pod event in the cluster: 2.4 GiB/s from the API server at 5,000 nodes and 20 pods a second, estimated. Measure it with real agents, and consider what a node needs of remote pods (their addresses and identities) against what it is sent (whole objects).
 
 ### Flow records: what seeing every connection costs
+
+*Since 0.12: on master, not in 0.11.0.*
 
 `flow-records` ([observability.md](observability.md#seeing-flows-which-connections-pods-make)) records each connection a pod's veth admits, from the conntrack insert that opens it. Hubble's cost was most of Cilium's connection-rate deficit [below](#hubble-and-how-much-the-clusters-differ), so the question is what f's version costs, and where.
 
