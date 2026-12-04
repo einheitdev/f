@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A direct connection on a 4-tuple a ClusterIP connection just used.
+"""A direct connection on a 4-tuple a ClusterIP connection uses.
 
 The real fd, in a network namespace standing in for a Kubernetes node,
 with a client pod and one backend pod on veths and a policy whose
@@ -7,6 +7,7 @@ endpoints zone translates Services, both families:
 
   @tc_ingress(pods)    # what a pod sends: translated before the rules
   allow if conntrack(pkt).state in [established, related]
+  drop if pkt.src_ip6 in fd00:dead::/32   # tracks IPv6 in conntrack6
   allow
 
   @tc_egress(pods)     # what a pod receives: replies translated back
@@ -26,13 +27,23 @@ performance.md, "Kubernetes CNI", finding 2).
   3. UDP: a connected socket's query to the backend's own address, from
      the port a query to the ClusterIP just used, is answered from the
      backend (the kernel drops any other source);
-  4-6. the same over IPv6.
+  4-6. the same over IPv6;
+  7. TCP, both open at once: a connection through the ClusterIP from a
+     port stays open while a direct one to the backend from the same
+     port opens, and both carry data afterwards -- the direct one leaves
+     with another source port (counted `moved`);
+  8. the other order: a direct connection open, then one through the
+     ClusterIP from the same port; both carry data;
+  9-10. the same over IPv6.
 
-Each check is the bug as measured on GKE: on f before the fix the
-direct connection timed out, because the backend's reply matched the
-reverse translation the ClusterIP flow left behind and reached the
-client from the ClusterIP; on Dataplane V2 and Calico it connected in
-under a millisecond.
+Checks 1-6 are the bug as measured on GKE: on f before 0.9 the direct
+connection timed out, because the backend's reply matched the reverse
+translation the ClusterIP flow left behind and reached the client from
+the ClusterIP; on Dataplane V2 and Calico it connected in under a
+millisecond. Checks 7-10 are the bug after that: through 0.12 the newer
+connection took the tuple, the backend took the newer one's SYN for the
+open connection's, and the client's reset of its challenge ACK closed
+the open one; kube-proxy gives the newer flow another source port.
 
 Run once per attach mode (`--mode tcx`, `--mode clsact`, or both).
 Needs root. Creates its own namespaces and a private mount namespace
@@ -65,6 +76,9 @@ GATEWAY = "10.244.0.1"
 GATEWAY6 = "fe80::1"
 VIP = "10.96.0.10"
 VIP6 = "fd00:96::10"
+# The frontend port of the backend's echo server (8081), which keeps a
+# connection open.
+ECHO = 81
 OPS = {"batch": 24, "attach": 25}
 
 POLICY = """table services {{
@@ -99,15 +113,21 @@ table svc_backends6 {{
 
 endpoints pods {{ services = services services6 = services6 }}
 
+# Naming an IPv6 field is what makes the hook track IPv6 flows in
+# conntrack6, as the agent's dual-stack text does: a ClusterIP flow on
+# an open direct flow's tuple is moved only where conntrack knows that
+# flow.
 @tc_ingress(pods)
 allow if conntrack(pkt).state in [established, related]
+drop if pkt.src_ip6 in fd00:dead::/32
 allow
 
 @tc_egress(pods)
 allow
 """
 
-# tcp/8080: send the server's name and close. udp/5353: answer the name.
+# tcp/8080: send the server's name and close. tcp/8081: echo each line,
+# open until the client closes. udp/5353: answer the name.
 SERVER = r"""
 import socket, sys, threading
 name = sys.argv[1]
@@ -122,6 +142,19 @@ def web(addr):
     c, _ = s.accept()
     c.sendall(f"{name}\n".encode())
     c.close()
+def echo_one(c):
+  f = c.makefile("rb")
+  for line in f:
+    c.sendall(line)
+  c.close()
+def echo(addr):
+  s = socket.socket(fam(addr))
+  s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+  s.bind((addr, 8081))
+  s.listen(128)
+  while True:
+    c, _ = s.accept()
+    threading.Thread(target=echo_one, args=(c,), daemon=True).start()
 def udp(addr):
   s = socket.socket(fam(addr), socket.SOCK_DGRAM)
   s.bind((addr, 5353))
@@ -129,7 +162,7 @@ def udp(addr):
     b, peer = s.recvfrom(512)
     s.sendto(name.encode(), peer)
 for addr in sys.argv[2:]:
-  for f in (web, udp):
+  for f in (web, echo, udp):
     threading.Thread(target=f, args=(addr,), daemon=True).start()
 threading.Event().wait()
 """
@@ -167,6 +200,44 @@ print(json.dumps(out))
 """
 
 
+# Two connections from one source port, both open at once: argv is
+# source, source port, then the first and the second destination and
+# port. Each says a line and reads it back, then both again. Prints
+# JSON: {"ok", "steps", "error"}.
+BOTH = r"""
+import json, socket, sys
+src, sport = sys.argv[1], int(sys.argv[2])
+dests = [(sys.argv[3], int(sys.argv[4])), (sys.argv[5], int(sys.argv[6]))]
+fam = socket.AF_INET6 if ":" in src else socket.AF_INET
+out = {"ok": False, "steps": [], "error": ""}
+socks = []
+def say(i, word):
+  s, f = socks[i]
+  s.sendall(word.encode() + b"\n")
+  got = f.readline().decode().strip()
+  out["steps"].append(f"{i}:{word}={got}")
+  return got == word
+try:
+  ok = True
+  for i, d in enumerate(dests):
+    s = socket.socket(fam, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.settimeout(3)
+    s.bind((src, sport))
+    s.connect(d)
+    socks.append((s, s.makefile("rb")))
+    ok &= say(i, f"open{i}")
+  ok &= say(0, "first-again")
+  ok &= say(1, "second-again")
+  out["ok"] = bool(ok)
+except OSError as e:
+  out["error"] = type(e).__name__ + " " + str(e)
+for s, _ in socks:
+  s.close()
+print(json.dumps(out))
+"""
+
+
 def sh(*args, check=True, quiet=False, **kw):
   """Runs a command; returns CompletedProcess."""
   if not quiet:
@@ -186,6 +257,20 @@ def exchange(proto, family, sport, dst, dport):
   except ValueError:
     return {"ok": False, "answer": "", "seconds": None,
             "error": r.stderr.strip()[-200:]}
+
+
+def both(family, sport, first, second):
+  """Two connections from `sport` open at once, `first` then `second`,
+  each a (destination, port); both must carry data afterwards."""
+  ns, _, addr, addr6, _ = PODS["client"]
+  src = addr6 if family == 6 else addr
+  r = sh("ip", "netns", "exec", ns, sys.executable, "-c", BOTH, src, sport,
+         *first, *second, check=False, quiet=True)
+  try:
+    out = json.loads(r.stdout)
+  except ValueError:
+    out = {"ok": False, "error": r.stderr.strip()[-200:]}
+  return out["ok"], out
 
 
 def mac(ns, dev):
@@ -345,11 +430,15 @@ def run(mode):
     attached = all(fd.attach(p).get("ok") is True for p in PODS)
     be, be6 = PODS["be"][2], PODS["be"][3]
     w = fd.batch(
-        ("add", "svc_backends", [f"1/{be}:8080", f"2/{be}:5353"]),
-        ("add", "services", [f"{VIP}:80/tcp=1", f"{VIP}:53/udp=2"]),
-        ("add", "svc_backends6", [f"11/[{be6}]:8080", f"12/[{be6}]:5353"]),
+        ("add", "svc_backends",
+         [f"1/{be}:8080", f"2/{be}:5353", f"3/{be}:8081"]),
+        ("add", "services", [f"{VIP}:80/tcp=1", f"{VIP}:53/udp=2",
+                             f"{VIP}:{ECHO}/tcp=3"]),
+        ("add", "svc_backends6",
+         [f"11/[{be6}]:8080", f"12/[{be6}]:5353", f"13/[{be6}]:8081"]),
         ("add", "services6",
-         [f"[{VIP6}]:80/tcp=11", f"[{VIP6}]:53/udp=12"]))
+         [f"[{VIP6}]:80/tcp=11", f"[{VIP6}]:53/udp=12",
+          f"[{VIP6}]:{ECHO}/tcp=13"]))
     if not (started and attached and w.get("ok") is True):
       results["0. fd up, pods attached, Services written"] = (
           False, f"started={started} attached={attached} batch={w}")
@@ -368,6 +457,16 @@ def run(mode):
       results[f"{base + 3}. IPv{family} UDP: a direct query from the "
               "port a ClusterIP query used is answered by the "
               "backend"] = (ok, detail)
+    for family, base in ((4, 6), (6, 8)):
+      vip = (VIP6 if family == 6 else VIP, str(ECHO))
+      direct = (be6 if family == 6 else be, "8081")
+      sport = 43000 + 100 * family
+      results[f"{base + 1}. IPv{family} TCP: a direct connection opens "
+              "while a ClusterIP one from its port is open; both carry "
+              "data"] = both(family, sport, vip, direct)
+      results[f"{base + 2}. IPv{family} TCP: a ClusterIP connection "
+              "opens while a direct one from its port is open; both "
+              "carry data"] = both(family, sport + 1, direct, vip)
   finally:
     fd.stop()
     if server is not None:
@@ -389,8 +488,8 @@ def main(modes):
     for name, (passed, detail) in results.items():
       print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
       ok &= passed
-    # Six checks; fewer means one never ran.
-    ok &= len(results) == 6
+    # Ten checks; fewer means one never ran.
+    ok &= len(results) == 10
   return 0 if ok else 1
 
 
