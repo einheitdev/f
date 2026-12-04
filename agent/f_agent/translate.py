@@ -232,6 +232,13 @@ class Config:
   # node, for `f-agent drops` and f_policy_drops_total. 0, the default,
   # records nothing and leaves the policy text as it was.
   drop_events: int = 0
+  # Flow records (docs/observability.md, "Seeing flows"): the pods'
+  # zone records each connection its rules admit as it opens, of the
+  # flows one in `flow_sample` by the tuple's hash, at most
+  # `flow_records` a second across the node, for `f-agent flows` and
+  # f_flows_total. 0, the default, leaves the policy text as it was.
+  flow_records: int = 0
+  flow_sample: int = 1
   # The API's ClusterIP is IPv6 (KUBERNETES_SERVICE_HOST). Before any
   # node is known -- the init container's bootstrap, the first pass --
   # the policy is then the two-family one, so that `services6` exists
@@ -817,6 +824,12 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
   # NetworkPolicy drops by.
   pod_attrs = svc_attrs + (f" drop_events = {config.drop_events}"
                            if config.drop_events else "")
+  # Flow records likewise: both of its hooks track flows, and each
+  # records the connections it admits as they open.
+  if config.flow_records:
+    pod_attrs += f" flow_records = {config.flow_records}"
+    if config.flow_sample > 1:
+      pod_attrs += f" flow_sample = {config.flow_sample}"
   if config.masquerade:
     out.append(_table("cluster", "cidr4", CLUSTER_MAX, config.table_dir))
   if dual and config.masq6:

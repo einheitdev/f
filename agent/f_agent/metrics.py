@@ -218,6 +218,28 @@ CATALOGUE = {
                           "recorded, suppressed (past the rate), lost (the "
                           "ring was full). Present only with drop-events "
                           "on."),
+  # -- flow records ----------------------------------------------------------
+  "f_flows_total": (COUNTER, "Connections this agent read from fd's flow "
+                    "records and named, by each end's kind (pod, node, "
+                    "external) and namespace (a pod's; empty otherwise), "
+                    "the Service the client addressed (namespace/name, or "
+                    "empty) and proto. Recorded flows only: with "
+                    "flow-sample N, about one in N; see "
+                    "f_flow_records_total."),
+  "f_service_flows_total": (COUNTER, "Connections to each Service among "
+                            "the recorded flows, by namespace and "
+                            "service."),
+  "f_flow_records_total": (COUNTER, "The datapath's flow-record tally "
+                           "since the running policy was loaded, by "
+                           "result: recorded, suppressed (past the rate), "
+                           "lost (the ring was full), unsampled (left out "
+                           "by flow-sample). The four add up to every "
+                           "connection the node's pod veths admitted as "
+                           "new. Present only with flow-records on."),
+  "f_flow_export_total": (COUNTER, "Flows sent to the OTLP endpoint "
+                          "(flow-otlp-endpoint), by result: ok, failed "
+                          "(the collector refused or did not answer), "
+                          "dropped (the queue was full)."),
 }
 
 _NAME = re.compile(r"^[a-zA-Z_:][a-zA-Z0-9_:]*$")
