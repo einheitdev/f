@@ -125,3 +125,7 @@ The latest release is [0.12.0](https://github.com/einheitdev/f/releases/latest).
 ## Documentation
 
 [Docs index](docs/README.md) · Kubernetes: [Quickstart on kind](docs/quickstart-kind.md) · [Kubernetes guide](docs/kubernetes.md) · [GKE](docs/gke.md) · [EKS](docs/eks.md) · [Observability](docs/observability.md) · Appliance: [First hour (appliance)](docs/first-hour.md) · [Concepts](docs/concepts.md) · [Recovery](docs/recovery.md) · Both: [FWL guide](docs/fwl/README.md) · [FWL reference](docs/FWL_V04_SPEC.md) · [Performance](docs/performance.md) · [Glossary](docs/glossary.md) · [Building and testing](docs/building.md)
+
+## License
+
+MIT, see [LICENSE](LICENSE). The BPF programs f compiles declare a GPL-compatible license to the kernel, as the kernel requires to load them; the MIT license permits that. Security problems: [SECURITY.md](SECURITY.md).

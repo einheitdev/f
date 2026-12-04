@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -9,6 +9,8 @@ name = "kubectl-f"
 dynamic = ["version"]
 description = "kubectl f: install f as a cluster's CNI, see whether it is healthy, and test it"
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
 # kubectl itself does the talking to the cluster: whatever credential
 # plugin the user's kubeconfig names (gke-gcloud-auth-plugin, aws eks
 # get-token) works unchanged. PyYAML reads the manifest it installs.
