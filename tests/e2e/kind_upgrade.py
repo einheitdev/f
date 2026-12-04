@@ -11,7 +11,8 @@ nodes pull, and then:
      only role=client pods and kind's network to it;
   2. streams, a line every 0.1 s each, plus a new connection every
      0.5 s per target: from a client pod on the control-plane node to
-     the ClusterIP and to the backend pod's address in each family, and
+     the ClusterIP and to the backend pod's address in each family (the
+     pod's address at a port of its own, DIRECT_PORT: see there), and
      from a container on kind's network that is no node to the
      control-plane node's NodePort in each family; a role=other pod
      probes the same targets, which the NetworkPolicy must refuse
@@ -61,9 +62,21 @@ CAPTURE_IMAGE = "alpine:3.20"
 RELEASED = "ghcr.io/einheitdev/{name}:{version}"
 LOCAL = "docker.io/library/"
 WG_PORT = 51871
+# The backend's port behind the Service, and the one the client reaches
+# the pod's own address at. They differ on purpose: the client's kernel
+# reuses an ephemeral port for different destinations, so with one
+# port a new connection to the pod's address from the port a ClusterIP
+# stream holds is, as the backend sees it, that stream's 4-tuple. f
+# gives the tuple to the direct flow (docs/kubernetes-internals.md,
+# "A 4-tuple that changes hands"), the backend's challenge ACK draws
+# the client's RST, and the stream dies in silence. A probe every 0.5 s
+# walks the ports past the stream's in about 25 minutes, so a run met
+# it now and then, in either family.
+SERVICE_PORT = 8080
+DIRECT_PORT = 8081
 
 SERVER = r"""
-import socket, threading, time
+import socket, sys, threading, time
 def serve(c):
   seq = 0
   try:
@@ -73,11 +86,16 @@ def serve(c):
       time.sleep(0.1)
   except OSError:
     pass
-s = socket.create_server(("::", 8080), family=socket.AF_INET6,
-                         dualstack_ipv6=True, backlog=128)
+def listen(port):
+  s = socket.create_server(("::", port), family=socket.AF_INET6,
+                           dualstack_ipv6=True, backlog=128)
+  while True:
+    c, _ = s.accept()
+    threading.Thread(target=serve, args=(c,), daemon=True).start()
+for port in sys.argv[1:]:
+  threading.Thread(target=listen, args=(int(port),), daemon=True).start()
 while True:
-  c, _ = s.accept()
-  threading.Thread(target=serve, args=(c,), daemon=True).start()
+  time.sleep(60)
 """
 
 # argv: stream|probe LABEL,HOST,PORT ...; one JSON event per line.
@@ -278,6 +296,12 @@ def family(address):
   """4 or 6."""
   return 6 if ":" in address else 4
 
+def stream_targets(cluster_ips, pod_ips):
+  """The client's targets, LABEL,HOST,PORT: each ClusterIP at the
+  Service port, each of the backend's addresses at DIRECT_PORT."""
+  return ([f"clusterip-v{family(a)},{a},80" for a in cluster_ips]
+          + [f"pod-v{family(a)},{a},{DIRECT_PORT}" for a in pod_ips])
+
 def workload(run, args):
   """The backend, the policies, the streams; the half-close server's
   address."""
@@ -288,7 +312,8 @@ def workload(run, args):
   ipblocks = [{"ipBlock": {"cidr": s}} for s in kind_subnets(run)]
   apply(
     run,
-    pod("backend", wk, py, SERVER, [], {"app": "backend"}),
+    pod("backend", wk, py, SERVER, [str(SERVICE_PORT), str(DIRECT_PORT)],
+        {"app": "backend"}),
     pod("hc-server", wk, py, HC_SERVER, [], {"app": "hc"}),
     {"apiVersion": "v1", "kind": "Service",
      "metadata": {"name": "backend", "namespace": NS},
@@ -296,7 +321,7 @@ def workload(run, args):
               "ipFamilyPolicy": "RequireDualStack",
               "ipFamilies": ["IPv4", "IPv6"],
               "selector": {"app": "backend"},
-              "ports": [{"port": 80, "targetPort": 8080}]}},
+              "ports": [{"port": 80, "targetPort": SERVICE_PORT}]}},
     {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
      "metadata": {"name": "backend-in", "namespace": NS},
      "spec": {"podSelector": {"matchLabels": {"app": "backend"}},
@@ -311,8 +336,7 @@ def workload(run, args):
         "pod/hc-server", "--timeout=300s")
   be = run.kj("-n", NS, "get", "pod", "backend")["status"]["podIPs"]
   svc = run.kj("-n", NS, "get", "svc", "backend")["spec"]
-  targets = ([f"clusterip-v{family(a)},{a},80" for a in svc["clusterIPs"]]
-             + [f"pod-v{family(p['ip'])},{p['ip']},8080" for p in be])
+  targets = stream_targets(svc["clusterIPs"], [p["ip"] for p in be])
   apply(run,
         pod("client", cp, py, CLIENT, ["stream", *targets],
             {"role": "client"}),
@@ -456,7 +480,8 @@ def new_service(run):
               "metadata": {"name": "after", "namespace": NS},
               "spec": {"ipFamilyPolicy": "RequireDualStack",
                        "selector": {"app": "backend"},
-                       "ports": [{"port": 81, "targetPort": 8080}]}})
+                       "ports": [{"port": 81,
+                                  "targetPort": SERVICE_PORT}]}})
   ips = run.kj("-n", NS, "get", "svc", "after")["spec"]["clusterIPs"]
   code = ("import socket,sys;c=socket.create_connection((sys.argv[1],81),"
           "timeout=3);print(c.recv(30))")
