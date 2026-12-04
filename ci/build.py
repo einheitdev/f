@@ -43,6 +43,8 @@ import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "ci"))
+import release_notes  # noqa: E402
 sys.path.insert(0, str(REPO / "deploy"))
 # The CTest names that need what a CI runner does not have. The PTY
 # suites drive `einheit-f` as root (`apply system` needs the admin
@@ -366,6 +368,19 @@ def step_tag_check(runner, opts):
       f"tag {opts.release_tag!r} does not match VERSION {version!r}; "
       f"tag v{version}, or change VERSION first")
   print(f"tag {opts.release_tag} matches VERSION {version}")
+  # The release page is made from the notes; a missing file or a link
+  # that 404s there (every relative one did on v0.13.0's) is refused
+  # before anything is published.
+  notes = REPO / release_notes.notes_path(opts.release_tag)
+  if not notes.exists():
+    raise StepFailed(f"no release notes: {notes.relative_to(REPO)}")
+  body = release_notes.rewrite(notes.read_text(encoding="utf-8"),
+                               opts.release_tag)
+  found = release_notes.problems(body, opts.release_tag, REPO)
+  if found:
+    raise StepFailed(f"{notes.relative_to(REPO)}: " + "; ".join(found))
+  print(f"{notes.relative_to(REPO)}: every link resolves at "
+        f"{opts.release_tag}")
 def helm_arch(machine=None):
   """get.helm.sh's name for this machine's architecture."""
   machine = (machine or host_platform.machine()).lower()

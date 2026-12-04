@@ -46,6 +46,15 @@ jobs:
       - name: Test, then package
         run: python3 ci/build.py test chart package --python /opt/fwl-venv/bin/python
 
+      # docs/RELEASE_<tag>.md links to its neighbours relatively, which
+      # GitHub resolves on the release page without `docs/`: every link
+      # on v0.13.0's page was a 404. The body is the same text with each
+      # link absolute at the tag (tag-check above refused a broken one).
+      - name: Release notes with links that work on the release page
+        run: |
+          python3 ci/release_notes.py --tag "$GITHUB_REF_NAME" \
+            -o release-notes.md
+
       - name: Publish the release
         uses: softprops/action-gh-release@v2
         with:
@@ -53,7 +62,7 @@ jobs:
           fail_on_unmatched_files: true
           # The notes a stranger reads on the release page. 0.5.0 shipped
           # with an empty one.
-          body_path: docs/RELEASE_${{ github.ref_name }}.md
+          body_path: release-notes.md
           draft: false
           prerelease: false
 
