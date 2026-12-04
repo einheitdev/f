@@ -111,8 +111,14 @@ def has_kube_proxy(kube):
   return any(d["metadata"]["name"] == "kube-proxy"
              for d in kube.items("daemonsets", "*"))
 
-def network_text(proxy):
-  """What happens to the pods' network once f is gone."""
+def network_text(proxy, dry_run=False):
+  """What happens to the pods' network once f is gone (`dry_run`: once
+  it would be)."""
+  if dry_run and not proxy:
+    return ("There is no kube-proxy, and f is what translates Services: "
+            "once f's pods go, Services, including the cluster's DNS, stop "
+            "working at once, and nothing translates them until the next "
+            "CNI or a kube-proxy does.")
   if proxy:
     return ("Pods that ran on it keep their old network, unpoliced, until "
             "they are recreated: recreate them once the next CNI runs.")
@@ -192,7 +198,7 @@ def run(kube, args, out, clock=time.monotonic, sleep=time.sleep):
             f"{namespace} (helm install f adopts them).", file=out)
     else:
       print(policies_text(policies(kube)), file=out)
-    print(network_text(proxy), file=out)
+    print(network_text(proxy, dry_run=True), file=out)
     return 0
   if not args.keep_crds:
     print(policies_text(policies(kube)), file=out)

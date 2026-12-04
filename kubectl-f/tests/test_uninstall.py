@@ -140,8 +140,8 @@ def test_without_kube_proxy_it_says_services_and_dns_stop_now():
   k = installed()
   out = io.StringIO()
   assert uninstall.run(k, args(dry_run=True), out) == 0
-  assert ("Services, including the cluster's DNS, stop working now"
-          in out.getvalue())
+  assert ("once f's pods go, Services, including the cluster's DNS, stop "
+          "working at once" in out.getvalue())
   k.put(daemonset("kube-proxy"))
   out = io.StringIO()
   assert uninstall.run(k, args(dry_run=True), out) == 0
