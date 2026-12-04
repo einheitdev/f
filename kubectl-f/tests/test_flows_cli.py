@@ -44,6 +44,8 @@ def test_every_node_is_asked_and_the_answers_are_merged_by_time():
   assert [ln.split()[0] for ln in lines] == ["a", "b", "a"]
   assert "web/fe -> db/pg:5432/tcp" in lines[0]
   assert "ingress db/pg[1]" in lines[0] and "egress open" in lines[0]
+  assert lines[0].endswith("(sent by web/fe: rule tc_ingress/7)")
+  assert "(delivered to db/pg: rule tc_ingress/7)" in lines[1]
   (_ns, pod, argv, c) = k.execs[0]
   assert c == "agent"
   assert argv == ["f-agent", "flows", "--json", "-n", "50", "--namespace",
@@ -101,3 +103,25 @@ def test_follow_prints_only_what_is_new():
     pass
   lines = out.getvalue().splitlines()
   assert len(lines) == 2 and "db/x" in lines[1]
+
+def test_agents_without_flows_are_named_by_version():
+  k = FakeKube([node("a"), node("b"), f_pod("a", image_tag="0.11.0"),
+                f_pod("b", image_tag="0.11.0")], on_exec=answers({}))
+  err = io.StringIO()
+  assert cli.main(["flows"], out=io.StringIO(), err=err, kube=k) == 2
+  assert not k.execs
+  assert err.getvalue().splitlines() == [
+    "kubectl f flows needs f >= 0.12.0; your agents run 0.11.0. Upgrade "
+    "f, or use the kubectl-f of your agents' release: pipx install "
+    "'git+https://github.com/einheitdev/f@v0.11.0#subdirectory=kubectl-f'"]
+
+def test_an_agent_without_flows_and_no_version_is_said():
+  def old(ns, pod, argv, container):
+    return kube.Result(2, "", "usage: f-agent ...\nf-agent: error: "
+                       "unrecognized arguments: flows --json\n"
+                       "command terminated with exit code 2\n")
+  k = FakeKube([node("a"), f_pod("a", image_tag="dev")], on_exec=old)
+  err = io.StringIO()
+  assert cli.main(["flows"], out=io.StringIO(), err=err, kube=k) == 1
+  assert "node a: this agent has no `f-agent flows` (f older than 0.12.0)" \
+    in err.getvalue()

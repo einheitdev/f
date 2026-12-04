@@ -461,6 +461,19 @@ def run_conformance(kube, args, out, suites=conformance.run_suites):
     return 1
   return 1 if conformance.failed(summary) else 0
 
+# Where a newcomer goes from here (the docs page this command ends on).
+QUICKSTART = "docs/quickstart-kind.md"
+
+def next_steps(failed):
+  """The line after the summary: what to try next."""
+  if failed:
+    return ("Next: kubectl f status for what each node's agent knows; "
+            "kubectl f explain --from pod NS/NAME --to pod NS/NAME:PORT/tcp "
+            "says why a connection is dropped")
+  return ("Next: apply a NetworkPolicy, then ask f what it does to a "
+          "packet: kubectl f explain --from pod NS/NAME --to pod "
+          f"NS/NAME:PORT/tcp ({QUICKSTART} walks through it)")
+
 def run(kube, args, out, tester=Tester):
   """`kubectl f connectivity test`; an exit code."""
   t = tester(kube, out=out, image=args.image, f_namespace=args.namespace)
@@ -471,6 +484,7 @@ def run(kube, args, out, tester=Tester):
   print(f"\n{passed} passed, {len(failed)} failed, {skipped} skipped",
         file=out)
   rc = 1 if failed else 0
+  print(next_steps(bool(failed)), file=out)
   if args.conformance:
     rc = max(rc, run_conformance(kube, args, out))
   return rc

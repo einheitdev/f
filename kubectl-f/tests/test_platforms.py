@@ -178,6 +178,14 @@ def test_gather_reads_the_cluster():
   assert f.service_ips == ("10.96.0.1",)
   assert f.pod_network_pods == ("app/web",)
   assert f.server == "https://1.2.3.4:6443"
+  assert f.helm_release == ""
+  ds = daemonset("f")
+  ds["metadata"]["annotations"] = {"meta.helm.sh/release-name": "f",
+                                   "meta.helm.sh/release-namespace":
+                                   "kube-system"}
+  k.put(ds)
+  f = platforms.gather(k)
+  assert (f.helm_release, f.helm_namespace) == ("f", "kube-system")
 
 def test_api_of_server():
   assert platforms.api_of_server("https://h.example:8443") == (
@@ -185,3 +193,27 @@ def test_api_of_server():
   assert platforms.api_of_server("https://h.example") == ("h.example", "443")
   assert platforms.api_of_server("https://[fc00::1]:6443") == (
     "fc00::1", "6443")
+
+def test_a_helm_managed_daemonset_is_found():
+  ds = {"metadata": {"name": "f", "namespace": "kube-system",
+                     "labels": {"app.kubernetes.io/managed-by": "Helm"},
+                     "annotations": {"meta.helm.sh/release-name": "cni",
+                                     "meta.helm.sh/release-namespace":
+                                     "kube-system"}}}
+  assert platforms.helm_owner(ds) == ("cni", "kube-system")
+  assert platforms.helm_owner({"metadata": {"name": "f"}}) == ("", "")
+  only_label = {"metadata": {"name": "f", "namespace": "kube-system",
+                             "labels": {"app.kubernetes.io/managed-by":
+                                        "Helm"}}}
+  assert platforms.helm_owner(only_label) == ("f", "kube-system")
+
+def test_reasons_are_given_for_what_the_platform_chose():
+  f = platforms.Facts(nodes=[platforms.Node("n", pod_cidrs=("10.0.0.0/24",
+                                                            ))],
+                      server="https://ABC.eks.amazonaws.com")
+  p = platforms.plan("eks", f, config={"routing": "native"})
+  assert "routing" not in p.reasons
+  assert set(p.reasons) == {"pod-cidr-pool", "nodeports", "api-host",
+                            "api-port"}
+  p = platforms.plan("gke", f)
+  assert set(p.reasons) == {"routes", "nodeports", "cluster-cidrs"}

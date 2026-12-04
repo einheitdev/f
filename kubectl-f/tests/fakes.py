@@ -2,6 +2,7 @@
 
 import copy
 
+from kubectl_f import __version__
 from kubectl_f import kube
 
 def _kind(kind):
@@ -122,8 +123,9 @@ def daemonset(name, namespace="kube-system", ready=None, desired=None):
                      "numberReady": ready or 0,
                      "updatedNumberScheduled": ready or 0}}
 
-def f_pod(node_name, ready=True, image_tag="0.8.2", waiting=None):
-  """An f pod on `node_name`."""
+def f_pod(node_name, ready=True, image_tag=__version__, waiting=None):
+  """An f pod on `node_name`, of this kubectl-f's release unless
+  `image_tag` says another."""
   statuses = [{"name": "fd", "ready": ready, "restartCount": 0,
                "state": {"running": {}}},
               {"name": "agent", "ready": ready, "restartCount": 1,

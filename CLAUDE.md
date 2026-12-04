@@ -38,7 +38,7 @@ pytest tests/              # FWL unit tests
 flake8 fwl/                # FWL lint
 ```
 
-Build dependencies: `ci/build-deps.txt` (Debian packages, one per line; the Dockerfile and CI read it). Fetched by CMake: spdlog, Crow, nlohmann_json, CLI11 (`cmake/deps.cmake`), GoogleTest only when `F_BUILD_TESTS` is on, and einheit-cli / einheit-ui at the commits pinned in `cmake/frameworks.cmake:27-28` unless `F_CLI_DIR`/`F_UI_DIR` or the `../cli`/`../ui` siblings are used. Bump a pin in the same commit as the f change that needs it. The release version is `VERSION`; CMake and fwl (`fwl/fwl/VERSION` is a link) both read it.
+Build dependencies: `ci/build-deps.txt` (Debian packages, one per line; the Dockerfile and CI read it). Fetched by CMake: spdlog, Crow, nlohmann_json, CLI11 (`cmake/deps.cmake`), GoogleTest only when `F_BUILD_TESTS` is on, and einheit-cli / einheit-ui at the commits pinned in `cmake/frameworks.cmake:27-28` unless `F_CLI_DIR`/`F_UI_DIR` or the `../cli`/`../ui` siblings are used. Bump a pin in the same commit as the f change that needs it. The release version is `VERSION`; CMake (`CMakeLists.txt:21`), fwl (`fwl/fwl/VERSION` is a link), kubectl-f (`kubectl-f/kubectl_f/VERSION`), the chart (`deploy/helm/f/Chart.yaml`) and the manifest's image tags all carry it. Between releases it is `X.Y.Z-dev` (master is never a release: `kubectl f install` from it needs `--image`/`--compiler-image`); a release commit sets `X.Y.Z`, is tagged `vX.Y.Z` (`ci/build.py tag-check` refuses a `-dev`), and the next commit sets the next `-dev`. kubectl-f compares its version with the agents' image tag (`kubectl-f/kubectl_f/versions.py`; `NEEDS` lists the release each agent subcommand came with).
 
 ## Lint
 

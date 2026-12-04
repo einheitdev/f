@@ -19,6 +19,7 @@ import concurrent.futures
 import json
 
 from kubectl_f import render
+from kubectl_f import versions
 
 SELECTOR = "app.kubernetes.io/name=f"
 
@@ -132,12 +133,13 @@ def collect(kube, namespace=render.NAMESPACE, workers=16):
   with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
     rows = list(ex.map(one, nodes))
   problems = []
-  versions = {_tag(r["images"].get("agent")) for r in rows if r["pod"]}
-  if len(versions) > 1:
+  running = {_tag(r["images"].get("agent")) for r in rows if r["pod"]}
+  if len(running) > 1:
     problems.append("the nodes run different versions of f: "
-                    + ", ".join(sorted(versions)))
+                    + ", ".join(sorted(running)))
+  notes = [w for w in (versions.skew(v) for v in sorted(running)) if w]
   return {"installed": True, "encryption": encryption, "config": config,
-          "nodes": rows, "problems": problems}
+          "nodes": rows, "problems": problems, "notes": notes}
 
 def _policy(doc):
   if doc is None:
@@ -156,6 +158,30 @@ def _services(doc):
   bad = len(s.get("unprogrammed") or ())
   return f"{s.get('total', 0)}" + (f", {bad} NOT" if bad else "")
 
+def _firewall(doc):
+  if doc is None:
+    return "?"
+  fw = doc.get("firewall") or {}
+  enforced = len(fw.get("enforced") or ())
+  refused = len(fw.get("refused") or ())
+  if not enforced and not refused:
+    return "-"
+  return f"{enforced} in force" + (f", {refused} REFUSED" if refused
+                                   else "")
+
+def _fqdn(doc):
+  if doc is None:
+    return "?"
+  fq = doc.get("fqdn")
+  if fq is None:
+    # An agent older than the fact.
+    return "?"
+  n = fq.get("policies", 0)
+  if not n:
+    return "-"
+  stale = (doc.get("policy") or {}).get("in_force") is False
+  return f"{n} STALE" if stale else f"{n} in force"
+
 def _wireguard(doc):
   wg = (doc or {}).get("wireguard")
   if not wg:
@@ -166,8 +192,8 @@ def format_report(report):
   """The report as text for a person."""
   if not report["installed"]:
     return "\n".join(report["problems"])
-  head = ("NODE", "NODE READY", "F", "VERSION", "POLICY", "SERVICES",
-          "WIREGUARD")
+  head = ("NODE", "NODE READY", "F", "VERSION", "POLICY", "FIREWALL",
+          "FQDN", "SERVICES", "WIREGUARD")
   rows = [head]
   for r in report["nodes"]:
     doc = r["agent"]
@@ -176,8 +202,8 @@ def format_report(report):
          ("ready" if r["pod_ready"] else "NOT READY")
          + (f", {r['restarts']} restarts" if r["restarts"] else ""))
     rows.append((r["node"], "yes" if r["node_ready"] else "NO", f,
-                 version or "?", _policy(doc), _services(doc),
-                 _wireguard(doc)))
+                 version or "?", _policy(doc), _firewall(doc), _fqdn(doc),
+                 _services(doc), _wireguard(doc)))
   widths = [max(len(str(row[i])) for row in rows) for i in range(len(head))]
   lines = ["  ".join(str(c).ljust(w) for c, w in zip(row, widths)).rstrip()
            for row in rows]
@@ -187,6 +213,8 @@ def format_report(report):
     lines += [f"  - {p}" for p in r["problems"]]
   for p in report["problems"]:
     lines.append(f"\n- {p}")
+  for note in report.get("notes") or ():
+    lines.append(f"\nnote: {note}")
   n = len(report["nodes"])
   if bad or report["problems"]:
     lines.append(f"\nPROBLEMS on {len(bad)} of {n} nodes"

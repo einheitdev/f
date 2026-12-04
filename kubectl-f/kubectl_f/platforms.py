@@ -71,6 +71,9 @@ class Facts:
   # before f's.
   pod_network_pods: tuple = ()
   f_installed: bool = False
+  # The Helm release that manages f's DaemonSet, or "" when none does.
+  helm_release: str = ""
+  helm_namespace: str = ""
 
 @dataclasses.dataclass
 class Plan:
@@ -81,6 +84,28 @@ class Plan:
   warnings: list = dataclasses.field(default_factory=list)
   cloud: list = dataclasses.field(default_factory=list)
   notes: list = dataclasses.field(default_factory=list)
+  # f-cni-config key -> why the install chose its value.
+  reasons: dict = dataclasses.field(default_factory=dict)
+
+def choose(p, key, value, why):
+  """Set f-cni-config `key` to `value` unless it is set already (by
+  --set, which wins), and say why."""
+  if key not in p.settings.config:
+    p.settings.config[key] = value
+    p.reasons[key] = why
+
+def helm_owner(obj):
+  """(release, namespace) of the Helm release that manages `obj`, or
+  ("", "")."""
+  md = (obj or {}).get("metadata") or {}
+  labels = md.get("labels") or {}
+  ann = md.get("annotations") or {}
+  release = ann.get("meta.helm.sh/release-name", "")
+  if release or labels.get("app.kubernetes.io/managed-by") == "Helm":
+    return (release or labels.get("app.kubernetes.io/instance") or "f",
+            ann.get("meta.helm.sh/release-namespace")
+            or md.get("namespace", render.NAMESPACE))
+  return "", ""
 
 def node_of(obj):
   """A Node from a Node object."""
@@ -103,8 +128,14 @@ def node_of(obj):
 def gather(kube):
   """Facts, read from the cluster through `kube` (kube.Kubectl)."""
   nodes = [node_of(n) for n in kube.items("nodes")]
-  daemonsets = frozenset(d["metadata"]["name"]
-                         for d in kube.items("daemonsets", "*"))
+  every = kube.items("daemonsets", "*")
+  daemonsets = frozenset(d["metadata"]["name"] for d in every)
+  release, release_ns = "", ""
+  for d in every:
+    md = d["metadata"]
+    if (md["name"] == render.DAEMONSET
+        and md.get("namespace") == render.NAMESPACE):
+      release, release_ns = helm_owner(d)
   endpoints = []
   for s in kube.items("endpointslices", "default",
                       "kubernetes.io/service-name=kubernetes"):
@@ -126,7 +157,8 @@ def gather(kube):
   return Facts(nodes=nodes, daemonsets=daemonsets, server=kube.server(),
                api_endpoints=tuple(endpoints), service_ips=ips,
                pod_network_pods=tuple(others),
-               f_installed=render.DAEMONSET in daemonsets)
+               f_installed=render.DAEMONSET in daemonsets,
+               helm_release=release, helm_namespace=release_ns)
 
 def detect(facts):
   """The platform the nodes' provider IDs say, or None."""
@@ -164,6 +196,18 @@ def _common(p, facts, encryption):
   for name, why in sorted(OTHER_CNIS.items()):
     if name in facts.daemonsets:
       p.errors.append(why)
+  if facts.helm_release:
+    sets = " ".join(f"--set-string config.{k}={v}"
+                    for k, v in sorted(p.settings.config.items()))
+    p.errors.append(
+      f"f was installed with Helm (release {facts.helm_release} in "
+      f"{facts.helm_namespace}): kubectl f install would change what Helm "
+      f"manages, and the next helm upgrade would undo it. Change it with "
+      f"Helm: helm upgrade {facts.helm_release} "
+      f"oci://ghcr.io/einheitdev/charts/f --namespace "
+      f"{facts.helm_namespace} --reuse-values "
+      + (sets or "--set-string config.KEY=VALUE")
+      + " (or --force to take it over with kubectl f)")
   if facts.f_installed:
     p.notes.append("f is installed already: this is an upgrade (the "
                    "DaemonSet rolls node by node; pods keep their network "
@@ -181,6 +225,7 @@ def _common(p, facts, encryption):
     p.notes.append("dual-stack: every pod gets an IPv6 address too")
   if encryption:
     p.settings.config["encryption"] = encryption
+    p.reasons["encryption"] = f"--encryption {encryption}"
     p.cloud.append(f"WireGuard: the nodes must reach each other on UDP "
                    f"{p.settings.config.get('wireguard-port', '51871')} "
                    f"and have the wireguard module (Linux 5.6 and later)")
@@ -200,15 +245,22 @@ def _missing_taint(facts):
   return sorted(n.name for n in facts.nodes if TAINT not in n.taints)
 
 def _kind(p, facts):
-  p.settings.config.setdefault("nodeports", "1")
-  if "kube-proxy" not in facts.daemonsets:
+  proxy = "kube-proxy" in facts.daemonsets
+  choose(p, "nodeports", "1",
+         "f translates NodePorts; " + ("kube-proxy's rules then see "
+                                       "them translated" if proxy else
+                                       "kube-proxy is absent"))
+  if not proxy:
     if not facts.api_endpoints:
       p.errors.append("no kube-proxy, and the `kubernetes` EndpointSlice "
                       "names no API server address for the agents' seed")
     else:
       host, port = facts.api_endpoints[0]
-      p.settings.config.setdefault("api-host", str(host))
-      p.settings.config.setdefault("api-port", str(port))
+      why = ("the API server, from the `kubernetes` EndpointSlice: with no "
+             "kube-proxy a new node's agent reaches it here before f "
+             "translates the `kubernetes` Service")
+      choose(p, "api-host", str(host), why)
+      choose(p, "api-port", str(port), "the API server's port, as api-host")
       p.notes.append(f"no kube-proxy: f translates every Service; a new "
                      f"node's agent first reaches the API at {host}:{port}")
   if p.settings.config.get("encryption") == "wireguard":
@@ -221,9 +273,12 @@ def _kind(p, facts):
 
 def _gke(p, facts):
   p.settings.cni_bin_dir = GKE_CNI_BIN
-  p.settings.config.setdefault("routes", "0")
-  p.settings.config.setdefault("nodeports", "1")
-  p.settings.config.setdefault("cluster-cidrs", RFC1918)
+  choose(p, "routes", "0", "GKE's VPC routes each node's pod range "
+         "(alias IPs); f adds no routes")
+  choose(p, "nodeports", "1", "f translates NodePorts before kube-proxy's "
+         "rules, which GKE keeps, see them")
+  choose(p, "cluster-cidrs", RFC1918, "pods keep their addresses toward "
+         "the rest of the VPC, as GKE's own masquerade does")
   missing = _missing_taint(facts)
   if missing:
     pools = sorted({facts_label(facts, n, "cloud.google.com/gke-nodepool")
@@ -264,13 +319,19 @@ def _overlaps(pool, addresses):
 
 def _eks(p, facts, pool):
   cfg = p.settings.config
-  cfg.setdefault("routing", "tunnel")
-  cfg.setdefault("pod-cidr-pool", pool or EKS_POOL)
-  cfg.setdefault("nodeports", "1")
+  choose(p, "routing", "tunnel", "EKS's VPC routes no pod ranges between "
+         "the nodes")
+  choose(p, "pod-cidr-pool", pool or EKS_POOL,
+         ("--pod-cidr-pool" if pool else "EKS gives nodes no podCIDR; "
+          "each node's agent claims one from this pool"))
+  choose(p, "nodeports", "1", "f translates NodePorts; kube-proxy is "
+         "removed on EKS")
   host, port = api_of_server(facts.server)
   if host and "api-host" not in cfg:
-    cfg["api-host"] = host
-    cfg["api-port"] = port
+    why = ("the API server from your kubeconfig: a new node's agent "
+           "reaches it before f translates the `kubernetes` Service")
+    choose(p, "api-host", host, why)
+    choose(p, "api-port", port, "the API server's port, as api-host")
   cluster = next((n.labels.get("alpha.eksctl.io/cluster-name")
                   for n in facts.nodes
                   if n.labels.get("alpha.eksctl.io/cluster-name")),

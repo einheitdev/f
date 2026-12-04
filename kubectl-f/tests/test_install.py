@@ -3,12 +3,19 @@
 import argparse
 import io
 
-from kubectl_f import __version__
+import pytest
+
 from kubectl_f import install
 from kubectl_f import platforms
 from kubectl_f import render
 
 from fakes import FakeKube, daemonset, node
+
+@pytest.fixture(autouse=True)
+def released(monkeypatch):
+  """A release's kubectl-f, whose images a registry has: a development
+  build's refusal is its own test's."""
+  monkeypatch.setattr(install, "VERSION", "0.12.0")
 
 def args(**kw):
   base = dict(platform="kind", encryption=None, set=None, image="",
@@ -48,7 +55,7 @@ def test_the_dry_runs_helm_command_pins_this_release():
   install.run(FakeKube(), args(dry_run=True), out, gather=kind_facts())
   # Without --version helm takes the newest chart, whatever this
   # kubectl-f rendered.
-  assert f"--version {__version__}" in out.getvalue()
+  assert "--version 0.12.0" in out.getvalue()
 
 def test_errors_stop_the_install():
   k = FakeKube()
@@ -157,3 +164,54 @@ def test_a_dry_run_prints_the_hash():
   out = io.StringIO()
   install.run(FakeKube(), args(dry_run=True), out, gather=kind_facts())
   assert install.CONFIG_HASH in out.getvalue()
+
+def test_each_chosen_setting_says_why():
+  out = io.StringIO()
+  install.run(FakeKube(), args(dry_run=True, set=["drop-events=on"]), out,
+              gather=kind_facts(api_endpoints=(("172.18.0.3", 6443),)))
+  text = out.getvalue()
+  assert ("    nodeports=1 (f translates NodePorts; kube-proxy's rules then "
+          "see them translated)") in text
+  assert "    drop-events=on (--set)" in text
+
+def test_without_kube_proxy_the_reason_says_so():
+  def facts(_kube):
+    return platforms.Facts(nodes=[platforms.node_of(node("a"))],
+                           api_endpoints=(("172.18.0.3", 6443),))
+  out = io.StringIO()
+  install.run(FakeKube(), args(dry_run=True), out, gather=facts)
+  text = out.getvalue()
+  assert "    nodeports=1 (f translates NodePorts; kube-proxy is absent)" \
+    in text
+  assert "    api-host=172.18.0.3 (the API server, from the `kubernetes` " \
+    "EndpointSlice" in text
+
+def test_a_development_build_needs_images(monkeypatch):
+  monkeypatch.setattr(install, "VERSION", "0.13.0-dev")
+  k = FakeKube()
+  out = io.StringIO()
+  assert install.run(k, args(), out, gather=kind_facts()) == 1
+  assert k.applied == []
+  assert ("this kubectl-f is a development build (0.13.0-dev), and no "
+          "registry has images tagged 0.13.0-dev") in out.getvalue()
+  out = io.StringIO()
+  assert install.run(k, args(image="f:dev", compiler_image="fc:dev",
+                             no_wait=True), out, gather=kind_facts()) == 0
+
+def test_a_helm_install_is_left_to_helm():
+  k = FakeKube()
+  out = io.StringIO()
+  facts = kind_facts(f_installed=True, helm_release="f",
+                     helm_namespace="kube-system")
+  assert install.run(k, args(set=["flow-records=100"]), out,
+                     gather=facts) == 1
+  assert k.applied == []
+  text = out.getvalue()
+  assert "f was installed with Helm (release f in kube-system)" in text
+  assert ("helm upgrade f oci://ghcr.io/einheitdev/charts/f --namespace "
+          "kube-system --reuse-values --set-string config.flow-records=100"
+          ) in text
+  assert install.run(k, args(set=["flow-records=100"], force=True,
+                             no_wait=True), io.StringIO(),
+                     gather=facts) == 0
+  assert k.applied

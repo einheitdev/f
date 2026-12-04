@@ -20,6 +20,10 @@ import time
 from kubectl_f import __version__
 from kubectl_f import platforms
 from kubectl_f import render
+from kubectl_f import versions
+
+# This kubectl-f's release: the manifest's images are tagged with it.
+VERSION = __version__
 
 # The pod template's annotation holding f-cni-config's hash.
 CONFIG_HASH = "f.einheit.dev/config-hash"
@@ -47,16 +51,20 @@ def stamp_config(objects):
   annotations[CONFIG_HASH] = config_hash(cm.get("data"))
   return objects
 
-def say_plan(p, out):
-  """Print what was decided."""
+def say_plan(p, out, given=()):
+  """Print what was decided: each f-cni-config setting with why it was
+  chosen (`p.reasons`), or `--set` for those in `given`."""
   print(f"f {'upgrade' if any('upgrade' in n for n in p.notes) else 'install'}"
         f" on {p.platform}", file=out)
   cfg = p.settings.config
   if cfg:
-    print("  f-cni-config: " + ", ".join(
-      f"{k}={v}" for k, v in sorted(cfg.items())), file=out)
+    print("  f-cni-config:", file=out)
+  for k, v in sorted(cfg.items()):
+    why = "--set" if k in given else p.reasons.get(k)
+    print(f"    {k}={v}" + (f" ({why})" if why else ""), file=out)
   if p.settings.cni_bin_dir != render.CNI_BIN_DIR:
-    print(f"  CNI plugins in {p.settings.cni_bin_dir}", file=out)
+    print(f"  CNI plugins in {p.settings.cni_bin_dir} (where the "
+          f"{p.platform} kubelet looks for them)", file=out)
   for img in (p.settings.image, p.settings.compiler_image):
     if img:
       print(f"  image {img}", file=out)
@@ -66,6 +74,19 @@ def say_plan(p, out):
     print(f"  WARNING: {w}", file=out)
   for e in p.errors:
     print(f"  ERROR: {e}", file=out)
+
+def check_images(p, version):
+  """A development kubectl-f renders images no registry has: an error
+  unless both are given."""
+  if not versions.is_dev(version):
+    return
+  if p.settings.image and p.settings.compiler_image:
+    return
+  p.errors.append(
+    f"this kubectl-f is a development build ({version}), and no "
+    f"registry has images tagged {version}: pass --image and "
+    f"--compiler-image (built from this tree: ci/build.py image), or "
+    f"install the kubectl-f of a release (docs/quickstart-kind.md)")
 
 def say_cloud(p, out):
   """Print the steps only the cloud can take."""
@@ -144,7 +165,8 @@ def run(kube, args, out, gather=platforms.gather, sleep=time.sleep,
                      config=config, image=args.image,
                      compiler_image=args.compiler_image,
                      pod_cidr_pool=args.pod_cidr_pool)
-  say_plan(p, out)
+  check_images(p, VERSION)
+  say_plan(p, out, given=config)
   if p.errors and not args.force:
     say_cloud(p, out)
     print("\nNothing was changed. Fix the errors above, or --force to "
@@ -156,7 +178,7 @@ def run(kube, args, out, gather=platforms.gather, sleep=time.sleep,
     print(render.to_yaml(objects), file=out)
     print("# The same with Helm:\n# " + " ".join(
       _quote(a) for a in render.helm_command(
-        p.settings, version=__version__)), file=out)
+        p.settings, version=VERSION)), file=out)
     say_cloud(p, out)
     return 0
   print("\nApplying deploy/k8s/f-cni.yaml with these settings", file=out,
