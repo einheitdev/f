@@ -115,6 +115,36 @@ auto CommitCurrentSymlink(const std::filesystem::path& compiled_dir)
   return {};
 }
 
+auto ReloadErrorReply(const Error<ReloadError>& error) -> std::string {
+  json reply = {{"error", error.message}};
+  if (error.code == ReloadError::kCompileFailed) {
+    reply["stage"] = "compile";
+  }
+  return reply.dump();
+}
+
+auto CompileFailureMessage(std::string_view output, int exit_code)
+    -> std::string {
+  // What the compiler said, which names the line, rather than how it
+  // exited. Trailing newlines go so the CLI does not draw an empty
+  // row; a runaway output is cut, since this travels in one reply.
+  constexpr std::size_t kMaxOutput = 4096;
+  std::string_view text = output;
+  while (!text.empty() &&
+         (text.back() == '\n' || text.back() == '\r' ||
+          text.back() == ' ')) {
+    text.remove_suffix(1);
+  }
+  if (text.empty()) {
+    return std::format("compile exit={}", exit_code);
+  }
+  if (text.size() > kMaxOutput) {
+    return std::format("{}\n... (compiler output cut at {} bytes)",
+                       text.substr(0, kMaxOutput), kMaxOutput);
+  }
+  return std::string(text);
+}
+
 auto RunCompiler(std::string_view fwl_path,
                  std::string_view source_path,
                  std::string_view output_dir)
@@ -141,7 +171,12 @@ auto RunCompiler(std::string_view fwl_path,
   }
   argv.push_back(nullptr);
 
-  // Pipe for capturing stdout (error context on failure).
+  // One pipe for stdout AND stderr. The compiler says what is wrong
+  // with a policy on stderr (`error: 42:1: ...`), and only stdout used
+  // to be read: a reload of a policy with a syntax error answered
+  // `compile exit=1` and nothing else, and the operator had to run
+  // `fwl check` by hand to learn which line. One pipe, not two, so a
+  // compiler that fills one cannot block while this reads the other.
   int stdout_pipe[2] = {-1, -1};
   if (pipe(stdout_pipe) != 0) {
     return MakeError(ReloadError::kSpawnFailed,
@@ -152,6 +187,8 @@ auto RunCompiler(std::string_view fwl_path,
   posix_spawn_file_actions_init(&actions);
   posix_spawn_file_actions_adddup2(
       &actions, stdout_pipe[1], STDOUT_FILENO);
+  posix_spawn_file_actions_adddup2(
+      &actions, stdout_pipe[1], STDERR_FILENO);
   posix_spawn_file_actions_addclose(&actions, stdout_pipe[0]);
   posix_spawn_file_actions_addclose(&actions, stdout_pipe[1]);
 
@@ -182,13 +219,10 @@ auto RunCompiler(std::string_view fwl_path,
   waitpid(pid, &status, 0);
 
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-    // Subprocess failed — envelope (if any) names the cause.
-    std::string msg = stdout_buf.empty()
-        ? std::format(
-              "compile exit={}",
-              WIFEXITED(status) ? WEXITSTATUS(status) : -1)
-        : stdout_buf;
-    return MakeError(ReloadError::kCompileFailed, std::move(msg));
+    return MakeError(
+        ReloadError::kCompileFailed,
+        CompileFailureMessage(
+            stdout_buf, WIFEXITED(status) ? WEXITSTATUS(status) : -1));
   }
 
   return stdout_buf;
@@ -405,6 +439,7 @@ auto ApplyBundle(Engine& e, std::string_view bundle_dir)
     SetForwardingFromDatapath(e, "reload");
     ReloadResult out{};
     out.version = manifest["version"].get<std::string>();
+    out.language = out.version;
     out.program_updated = true;
     // The interface count is the one that answers "is the new policy
     // in the packet path". A program count on its own read the same
@@ -459,6 +494,9 @@ auto InstallBundle(Engine& e, const std::string& version)
   if (!applied) {
     return std::unexpected(applied.error());
   }
+  // The bundle by its directory: what `current`, `show policy` and a
+  // revert name, and what tells this policy from the last one.
+  applied->version = version;
 
   if (auto c = CommitCurrentSymlink(e.watcher.compiled_dir); !c) {
     // The rename failed after the stage worked. Put the previous

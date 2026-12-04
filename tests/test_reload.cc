@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <filesystem>
+#include <format>
 #include <fstream>
 
 #include <nlohmann/json.hpp>
@@ -223,6 +224,88 @@ TEST(ReloadRunCompiler, MissingBinarySurfacesSpawnError) {
   EXPECT_TRUE(res.error().code == ReloadError::kSpawnFailed
               || res.error().code
                  == ReloadError::kCompileFailed);
+}
+
+// Newcomer pass 3, finding 6: a policy with a syntax error reloaded
+// as `compile exit=1`, because only the compiler's stdout was read and
+// it says what is wrong on stderr.
+class CompilerOutputTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    dir_ = fs::temp_directory_path() /
+           ("f_fake_fwl_" + std::to_string(::getpid()));
+    fs::remove_all(dir_);
+    fs::create_directories(dir_);
+  }
+  void TearDown() override { fs::remove_all(dir_); }
+
+  // A stand-in compiler: prints `out` on stdout, `err` on stderr and
+  // exits `code`.
+  auto FakeFwl(std::string_view out, std::string_view err, int code)
+      -> std::string {
+    const auto path = dir_ / "fwl";
+    WriteFile(path, std::format("#!/bin/sh\nprintf '{}'\n"
+                                "printf '{}' >&2\nexit {}\n",
+                                out, err, code));
+    fs::permissions(path, fs::perms::owner_all);
+    return path.string();
+  }
+
+  fs::path dir_;
+};
+
+TEST_F(CompilerOutputTest, StderrIsTheErrorMessage) {
+  const auto fwl = FakeFwl(
+      "", "error: 42:1: zone declarations must come before the first "
+          "block\\n", 1);
+  auto res = RunCompiler(fwl, "/etc/f/rules.fw", (dir_ / "out").string());
+  ASSERT_FALSE(res);
+  EXPECT_EQ(res.error().code, ReloadError::kCompileFailed);
+  EXPECT_EQ(res.error().message,
+            "error: 42:1: zone declarations must come before the first "
+            "block");
+}
+
+TEST_F(CompilerOutputTest, BothStreamsAreKept) {
+  const auto fwl = FakeFwl("wrote nothing\\n", "error: 1:1: bad\\n", 2);
+  auto res = RunCompiler(fwl, "/etc/f/rules.fw", (dir_ / "out").string());
+  ASSERT_FALSE(res);
+  EXPECT_NE(res.error().message.find("wrote nothing"), std::string::npos);
+  EXPECT_NE(res.error().message.find("error: 1:1: bad"),
+            std::string::npos);
+}
+
+TEST_F(CompilerOutputTest, SilenceStillNamesTheExitCode) {
+  auto res = RunCompiler(FakeFwl("", "", 3), "/etc/f/rules.fw",
+                         (dir_ / "out").string());
+  ASSERT_FALSE(res);
+  EXPECT_EQ(res.error().message, "compile exit=3");
+}
+
+TEST_F(CompilerOutputTest, SuccessReturnsWhatItPrinted) {
+  auto res = RunCompiler(FakeFwl("ok\\n", "warning: w\\n", 0),
+                         "/etc/f/rules.fw", (dir_ / "out").string());
+  ASSERT_TRUE(res);
+  EXPECT_NE(res->find("warning: w"), std::string::npos);
+}
+
+TEST(CompileFailureMessage, TrimsAndBounds) {
+  EXPECT_EQ(CompileFailureMessage("error: x\n\n", 1), "error: x");
+  EXPECT_EQ(CompileFailureMessage("\n \n", 1), "compile exit=1");
+  const auto cut = CompileFailureMessage(std::string(10000, 'a'), 1);
+  EXPECT_LT(cut.size(), 4200u);
+  EXPECT_NE(cut.find("cut at 4096 bytes"), std::string::npos);
+}
+
+TEST(ReloadErrorReply, ACompileFailureSaysSo) {
+  const auto compile = json::parse(ReloadErrorReply(
+      Error<ReloadError>{ReloadError::kCompileFailed, "error: 1:1: x"}));
+  EXPECT_EQ(compile["error"], "error: 1:1: x");
+  EXPECT_EQ(compile["stage"], "compile");
+  const auto apply = json::parse(ReloadErrorReply(
+      Error<ReloadError>{ReloadError::kApplyFailed, "attach failed"}));
+  EXPECT_EQ(apply["error"], "attach failed");
+  EXPECT_FALSE(apply.contains("stage"));
 }
 
 // finding/2026-08-17-reload-swallows-current-symlink-swap-failure.
