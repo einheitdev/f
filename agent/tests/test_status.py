@@ -41,20 +41,22 @@ def test_a_healthy_node_has_no_problems():
   assert status.problems(healthy_doc()) == []
 
 @pytest.mark.parametrize("over, needle", [
-  ({"fd": {"up": False, "error": "gone"}}, "fd does not answer"),
-  ({"sync": {"last_ok_age_s": None}}, "no pass"),
+  ({"fd": {"up": False, "error": "gone"}}, "does not answer (gone)"),
+  ({"sync": {"last_ok_age_s": None}}, "has not set this node up yet"),
   ({"sync": {"last_ok_age_s": 600.0}}, "600 s ago"),
+  ({"api": {"problem": "cannot reach the API server at x"}},
+   "cannot reach the API server at x"),
   ({"cni": {"configured": False, "reason": "the node has no podCIDR"}},
    "no podCIDR"),
   ({"policy": {"in_force": False, "stale_reason": "fwl refused",
                "not_in_force": ["web/a"]}}, "web/a"),
-  ({"services": {"unprogrammed": ["web/s"]}}, "1 Service is not"),
-  ({"services": {"unprogrammed": ["web/s", "web/t"]}}, "2 Services are"),
+  ({"services": {"unprogrammed": ["web/s"]}}, "1 Service does not"),
+  ({"services": {"unprogrammed": ["web/s", "web/t"]}}, "2 Services do"),
   ({"firewall": {"refused": [{"name": "a"}]}}, "1 FirewallPolicy is not"),
   ({"wireguard": {"up": True, "peers": ["n2"], "expected": ["n2", "n3"]}},
-   "no WireGuard peer for n3"),
+   "no WireGuard tunnel yet to n3"),
   ({"wireguard": {"up": False, "peers": [], "expected": []}},
-   "device is not up"),
+   "WireGuard (encryption: wireguard) is not up"),
   ({"config": {"unknown_keys": ["flow-records"]}, "version": "0.11.0"},
    "f-cni-config sets flow-records, which this agent (0.11.0) does not "
    "know: it does nothing"),
@@ -62,6 +64,13 @@ def test_a_healthy_node_has_no_problems():
 def test_each_fact_that_is_wrong_is_a_problem(over, needle):
   found = status.problems(healthy_doc(**over))
   assert len(found) == 1 and needle in found[0], found
+
+def test_an_unreachable_api_comes_first_and_says_why_no_pass():
+  found = status.problems(healthy_doc(
+    api={"reachable": False, "problem": "cannot reach the API server"},
+    sync={"last_ok_age_s": None}))
+  assert found[0] == "cannot reach the API server"
+  assert "a minute at most" not in found[1]
 
 def test_a_long_list_of_stale_policies_is_cut():
   names = [f"web/p{i}" for i in range(13)]
@@ -83,7 +92,8 @@ def test_the_document_asks_fd_now_and_reads_the_passes():
   doc = status.document(state, stats, StatusFd())
   assert doc["healthy"] and doc["sync"]["ok"] == 1, doc["problems"]
   doc = status.document(state, stats, StatusFd(up=False))
-  assert doc["problems"][0].startswith("fd does not answer")
+  assert doc["problems"][0].startswith(
+    "fd, f's datapath on this node, does not answer")
 
 def test_the_route_serves_json():
   state = status.NodeState("n1", version="1")
@@ -188,7 +198,9 @@ def test_a_pass_records_the_policy_and_services(setup):  # noqa: F811
   a.once(_cluster(policy=False))
   facts = a.state.facts()
   assert facts["policy"] == {"in_force": True, "network_policies": 0,
-                             "stale_reason": None, "not_in_force": []}
+                             "stale_reason": None, "not_in_force": [],
+                             "digest": status.cluster_digest(
+                               _cluster(policy=False))}
   assert facts["services"] == {"total": 0, "unprogrammed": []}
   assert facts["fqdn"] == {"policies": 0, "warnings": []}
   assert facts["config"] == {"unknown_keys": []}
@@ -235,3 +247,22 @@ def test_the_text_counts_the_policies():
   text = status.format_text(doc)
   assert ("3 NetworkPolicies, 1 FirewallPolicy in force and 1 refused, "
           "1 FQDNPolicy") in text
+
+def test_the_policies_digest_is_kubectl_fs():
+  # The same value kubectl-f/tests/test_status.py pins for the same
+  # objects: the two hash alike, or --wait never ends.
+  got = status.policies_digest(
+    {"web/a": {"podSelector": {}, "policyTypes": ["Ingress"]}},
+    {"web/f": {"egress": [{"names": ["example.com"]}]}},
+    {"guard": {"policy": "allow"}})
+  assert got == DIGEST
+
+DIGEST = "6cbfd4b68da2cb7b"
+
+def test_the_digest_of_a_cluster_follows_its_specs():
+  c = model.Cluster()
+  c.policies["web/a"] = model.Policy("web", "a", {"podSelector": {}})
+  before = status.cluster_digest(c)
+  c.policies["web/a"] = model.Policy("web", "a", {"podSelector": {
+    "matchLabels": {"x": "y"}}})
+  assert status.cluster_digest(c) != before

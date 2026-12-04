@@ -21,6 +21,7 @@ so every client says the same thing about a node.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -66,6 +67,8 @@ class NodeState:
       "fqdn": {"policies": 0},
       "config": {"unknown_keys": []},
       "wireguard": None,
+      # Set while the first list waits: whether the API answers.
+      "api": {"reachable": None, "problem": None},
     }
 
   def set(self, key, value):
@@ -77,6 +80,25 @@ class NodeState:
     """A copy of every fact."""
     with self._lock:
       return json.loads(json.dumps(self._facts))
+
+def policies_digest(network, fqdn, firewall):
+  """One short hash of the policies a pass put in force: each kind's
+  {key: spec}, the specs as the API gives them. `kubectl f status
+  --wait` hashes what it lists the same way (kubectl_f/status.py,
+  `policies_digest`) and waits until every node says the same."""
+  doc = {"networkpolicies": network, "fqdnpolicies": fqdn,
+         "firewallpolicies": firewall}
+  text = json.dumps(doc, sort_keys=True, separators=(",", ":"),
+                    default=str)
+  return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+def cluster_digest(cluster):
+  """`policies_digest` of a model.Cluster's policies."""
+  def specs(objs):
+    return {o.key: o.spec for o in (objs or {}).values()}
+  return policies_digest(specs(cluster.policies),
+                         specs(getattr(cluster, "fqdn_policies", None)),
+                         specs(getattr(cluster, "firewall_policies", None)))
 
 def fd_facts(fd, timeout=3.0):
   """{"up", "version"} from fd's status, asked now."""
@@ -90,22 +112,33 @@ def fd_facts(fd, timeout=3.0):
           "uptime_s": st.get("uptime_s")}
 
 def problems(doc):
-  """Sentences saying what is wrong on the node; [] when nothing is."""
+  """Sentences saying what is wrong on the node, in the words of someone
+  running the cluster rather than f's own; [] when nothing is."""
   out = []
+  api = doc.get("api") or {}
+  if api.get("problem"):
+    out.append(api["problem"])
   fd = doc.get("fd") or {}
   if not fd.get("up"):
-    out.append("fd does not answer on its control socket"
+    out.append("fd, f's datapath on this node, does not answer"
                + (f" ({fd['error']})" if fd.get("error") else ""))
   sync = doc.get("sync") or {}
   age = sync.get("last_ok_age_s")
   if age is None:
-    out.append("no pass has brought fd to the cluster yet")
+    out.append("f has not set this node up yet: the agent's first pass "
+               "over the cluster has not finished"
+               + ("" if api.get("problem") or not fd.get("up") else
+                  " (it lists the cluster, then compiles the node's "
+                  "policy: a minute at most)"))
   elif age > SYNC_STALE_SECONDS:
-    out.append(f"the last successful pass was {age:.0f} s ago")
+    out.append(f"the agent last brought this node up to date {age:.0f} s "
+               f"ago: changes to pods, Services and policies since are "
+               f"not in force here")
   cni = doc.get("cni") or {}
   if not cni.get("configured"):
-    out.append("the node's CNI configuration is not written"
-               + (f": {cni['reason']}" if cni.get("reason") else ""))
+    out.append("pods cannot start on this node yet: f has not written "
+               "its CNI configuration"
+               + (f" ({cni['reason']})" if cni.get("reason") else ""))
   policy = doc.get("policy") or {}
   if policy.get("in_force") is False:
     names = policy.get("not_in_force") or []
@@ -131,17 +164,19 @@ def problems(doc):
       + " nothing (a setting of a newer f, or a typo)")
   unprogrammed = (doc.get("services") or {}).get("unprogrammed") or []
   if unprogrammed:
-    out.append(_count(len(unprogrammed), "Service is", "Services are")
-               + " not translated (the tables are full): "
+    out.append(_count(len(unprogrammed), "Service does", "Services do")
+               + " not work on this node, for want of room in its "
+               "Service tables (raise services-max in f-cni-config): "
                + ", ".join(unprogrammed[:10]))
   wg = doc.get("wireguard")
   if wg:
     missing = sorted(set(wg.get("expected") or ())
                      - set(wg.get("peers") or ()))
     if not wg.get("up"):
-      out.append("the WireGuard device is not up")
+      out.append("WireGuard (encryption: wireguard) is not up on this "
+                 "node")
     if missing:
-      out.append("no WireGuard peer for " + ", ".join(missing))
+      out.append("no WireGuard tunnel yet to " + ", ".join(missing))
   return out
 
 def document(state, stats, fd):
