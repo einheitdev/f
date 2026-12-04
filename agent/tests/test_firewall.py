@@ -593,6 +593,64 @@ def test_the_nodes_text_bans_for_the_selected_pod_alone(tmp_path):
   _run(tmp_path, _node_case(p, "tc_egress", "pods", sshd, steps,
                             ["10.244.1.10"]))
 
+def _flow_case(p, steps):
+  """A sequence over both of the pods' hooks of one node, sharing its
+  conntrack and learned tables as the BPF maps are shared. `steps` are
+  (name, hook, ident, addrs, builder, action)."""
+  words = set()
+  for hook in ("tc_ingress", "tc_egress"):
+    words |= set(_block(p.text, hook, "pods").replace("(", " ").replace(
+      ")", " ").replace(",", " ").split())
+  tables = {n: sorted(v) for n, v in p.tables.items() if n in words}
+  seq = []
+  for name, hook, ident, addrs, builder, action in steps:
+    seq.append("\n".join([
+      f'  - name: "{name}"', f"    hook: {hook}",
+      f"    endpoint_ident: {ident}",
+      f"    endpoint_addrs: {json.dumps(list(addrs))}",
+      f"    builder: {builder}",
+      f"    expected: {{ bpf_action: {action} }}"]))
+  tdata = "\n".join(f"  {n}: {json.dumps(v)}" for n, v in tables.items())
+  return f"""name: "a connection through both hooks of one node"
+source_fw: |
+{textwrap.indent(p.text, "  ")}
+hook: tc_egress
+ingress_zone: pods
+table_data:
+{tdata}
+sequence:
+{chr(10).join(seq)}
+"""
+
+@pytest.mark.parametrize("deliver", [False, True])
+def test_a_client_on_the_same_node_is_banned_as_one_on_another(
+    tmp_path, deliver):
+  """ssh-guard, with its `allow` of established flows, bans a client on
+  the sshd pod's own node after as many connections as one elsewhere.
+
+  The same-node client's SYN is admitted by its own @tc_ingress first,
+  which opens the flow in the node's one conntrack table; the sshd
+  pod's @tc_egress must still read it as new, as it does a SYN from
+  another node, or the policy never judges that client (found on kind
+  with 0.11.0: 6 of 6 connections through, against a ban after 4)."""
+  p = plan(cluster(fp()), deliver=deliver)
+  sshd, web = p.pod_idents["shop/sshd"], p.pod_idents["shop/web"]
+  # With delivery on the admission is `redirect to pods`; a case with no
+  # `endpoints:` hands it to the stack, which is an allow here.
+  sent = "allow"
+  same, other = [], []
+  for i in range(5):
+    syn = _syn("10.244.1.11", 40000 + i)
+    want = "drop" if i == 4 else "allow"
+    same += [(f"web sends syn {i}", "tc_ingress", web, ["10.244.1.11"],
+              syn, sent),
+             (f"sshd is given syn {i}", "tc_egress", sshd, ["10.244.1.10"],
+              syn, want)]
+    other.append((f"sshd is given syn {i} from n2", "tc_egress", sshd,
+                  ["10.244.1.10"], _syn("10.244.2.10", 40000 + i), want))
+  _run(tmp_path, _flow_case(p, other))
+  _run(tmp_path, _flow_case(p, same))
+
 def test_a_firewall_allow_never_opens_what_network_policy_closes(tmp_path):
   # web is isolated for ingress by a NetworkPolicy admitting only its
   # own namespace; a FirewallPolicy that allows everything to it is
@@ -781,6 +839,64 @@ def test_explain_names_the_firewall_policy_that_dropped(tmp_path):
   why = explain.decided(rep)
   assert why[0]["by"] == "FirewallPolicy" and why[0]["rule"] == 1
   assert "learned ban" in " ".join(ex.caveats())
+
+NO_TELNET = textwrap.dedent("""\
+  endpoints pods
+  @tc_egress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  drop if pkt.proto == tcp and pkt.dst_port == 23
+  """)
+
+@pytest.mark.parametrize("src", ["shop/web", "other/sshd"])
+def test_explain_judges_a_same_node_client_as_the_datapath(src):
+  """explain walks the sender's hook and then the receiver's over the
+  node's one conntrack, as the datapath does: a FirewallPolicy that
+  begins with an allow of established flows still decides a client's
+  first packet on the destination's node (shop/web) as on another node
+  (other/sshd), at the destination's @tc_egress."""
+  no_telnet = firewall.FirewallPolicy("no-telnet", {
+    "podSelector": {"matchLabels": {"app": "sshd"}},
+    "policy": NO_TELNET})
+  c = cluster(no_telnet)
+  ex = explain.Explainer(c, explain.model_views(c, translate.Config()))
+  rep = ex.explain(explain.resolve(c, ["pod", src]),
+                   explain.resolve(c, ["pod", "shop/sshd:23/tcp"]))
+  assert rep.verdict == "dropped"
+  why = explain.decided(rep)
+  assert why[0]["by"] == "FirewallPolicy"
+  assert why[0]["policy"] == "no-telnet"
+  hop = rep.legs[0].hops[-1]
+  assert (hop.zone, hop.hook, hop.pod) == ("pods", "tc_egress", "shop/sshd")
+  ok = ex.explain(explain.resolve(c, ["pod", src]),
+                  explain.resolve(c, ["pod", "shop/sshd:22/tcp"]))
+  assert ok.verdict == "allowed"
+
+def test_an_uplink_block_reading_conntrack_opens_no_pod():
+  """A host FirewallPolicy whose @tc_ingress(uplink) reads conntrack
+  makes that hook's final allow open every flow it passes, pods' too.
+  Through 0.11 the pod's @tc_egress then read the flow's first packet as
+  established and skipped its NetworkPolicy: anyone outside reached a
+  pod no NetworkPolicy lets them reach. The flow is new where it is
+  delivered, so the pod's ingress policy still decides."""
+  host = firewall.FirewallPolicy("node-guard", {"policy": textwrap.dedent(
+    """\
+    endpoints uplink
+    @tc_ingress(uplink)
+    allow if conntrack(pkt).state in [established, related]
+    drop if pkt.proto == tcp and pkt.dst_port == 23
+    """)})
+  web_in = model.Policy("shop", "web-in", {
+    "podSelector": {"matchLabels": {"app": "web"}},
+    "policyTypes": ["Ingress"],
+    "ingress": [{"from": [{"podSelector": {}}]}]})
+  c = cluster(host, netpols=[web_in])
+  ex = explain.Explainer(c, explain.model_views(c, translate.Config()))
+  rep = ex.explain(explain.resolve(c, ["203.0.113.7"]),
+                   explain.resolve(c, ["pod", "shop/web:80/tcp"]),
+                   reply=False)
+  assert [(h.zone, h.hook, h.verdict) for h in rep.legs[0].hops] == [
+    ("uplink", "tc_ingress", "allow"), ("pods", "tc_egress", "drop")]
+  assert explain.decided(rep)[0]["by"] == "NetworkPolicy"
 
 def test_explain_runs_an_uplink_block_as_the_host():
   # As found on kind: node-ssh dropped SSH from outside at the node, and

@@ -182,11 +182,17 @@ def test_an_ipv6_peer_read_as_world_goes_red(monkeypatch):
              and "reference True, datapath False" in b for b in bad), bad
 
 def test_no_sender_side_ipv6_check_goes_red(monkeypatch):
-  """The IPv6 twin of the sender-side ingress check, removed: a pod on
-  the receiver's node reaches it because conntrack admits the flow."""
+  """The IPv6 twin of the sender-side ingress check, removed from a
+  datapath whose @tc_egress reads a flow the sender's hook opened as
+  established (as through 0.11): a pod on the receiver's node reaches
+  it because conntrack admits the flow."""
   case = next(c for c in CASES if "destination refuses" in c["name"])
   cluster = oracle.cluster_from_doc(dual_doc(case, v6_blocks=True))
   real = translate._drop_unless
+  real_state = interpreter.ConntrackTable.state_for
+  monkeypatch.setattr(
+    interpreter.ConntrackTable, "state_for",
+    lambda self, packet, v6=False, hook=None: real_state(self, packet, v6))
 
   def without(guard, site, families=(4,), blocks=()):
     # The guard kept, so the hook still parses (and tracks) IPv6, and
