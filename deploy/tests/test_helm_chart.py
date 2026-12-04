@@ -24,6 +24,7 @@ import yaml
 REPO = pathlib.Path(__file__).resolve().parents[2]
 CHART = REPO / "deploy" / "helm" / "f"
 sys.path.insert(0, str(REPO / "kubectl-f"))
+from kubectl_f import install  # noqa: E402
 from kubectl_f import platforms  # noqa: E402
 from kubectl_f import render  # noqa: E402
 
@@ -60,6 +61,9 @@ def by_identity(objects):
   return out
 
 def assert_same(rendered, expected):
+  """`rendered` holds `expected`'s objects, `expected` stamped with its
+  config hash as `kubectl f install` applies it."""
+  expected = install.stamp_config(list(expected))
   got, want = by_identity(rendered), by_identity(expected)
   assert sorted(got) == sorted(want)
   for key in want:
@@ -186,3 +190,16 @@ def test_the_agent_reads_the_flow_settings():
   assert keys["F_FLOW_RECORDS"] == "flow-records"
   assert keys["F_FLOW_SAMPLE"] == "flow-sample"
   assert keys["F_FLOW_OTLP_ENDPOINT"] == "flow-otlp-endpoint"
+
+@needs_helm
+def test_a_changed_setting_changes_the_pods_config_hash():
+  def stamp(*args):
+    _rc, out, _err = template(*args)
+    ds = by_identity(yaml.safe_load_all(out))[
+      ("DaemonSet", "kube-system", render.DAEMONSET)]
+    return ds["spec"]["template"]["metadata"]["annotations"][
+      install.CONFIG_HASH]
+  base = stamp()
+  assert stamp() == base
+  assert stamp("--set", "config.encryption=wireguard") != base
+  assert stamp("--set", "config.metrics-port=0") != base
