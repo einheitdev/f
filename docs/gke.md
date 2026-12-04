@@ -18,7 +18,7 @@ f as the only CNI of a GKE Standard cluster: pods' addresses and routes, Network
 
 ## Installing
 
-What you need: `gcloud` with the `gke-gcloud-auth-plugin`, `kubectl`, a project with the Kubernetes Engine API enabled, and the release manifest (`deploy/k8s/f-cni.yaml` of a release, or the repository's).
+What you need: `gcloud` with the `gke-gcloud-auth-plugin`, `kubectl`, a project with the Kubernetes Engine API enabled, and either `kubectl f` (`pip install "git+https://github.com/einheitdev/f@v0.11.0#subdirectory=kubectl-f"`, which carries the manifest of its release) or the release manifest (`deploy/k8s/f-cni.yaml` of a release, or the repository's) for the steps by hand.
 
 **In one command**, once the cluster exists ([step 1](#1-the-cluster)):
 
@@ -189,6 +189,7 @@ The upstream suites, with `tests/e2e/kind_conformance.py --kubeconfig` ([conform
 | two nodes, kube-proxy installed | 45 passed, 0 failed | 46 passed, 0 failed |
 | two nodes, kube-proxy removed | 45 passed, 0 failed | 46 passed, 0 failed |
 | three nodes, kube-proxy installed, the final agent | 45 passed, 0 failed | 47 passed, 0 failed |
+| three nodes, kube-proxy installed, 0.11.0 as released with `kubectl f install` (2026-12-04, [conformance.md](conformance.md#0110-as-released)) | 45 passed, 0 failed | 47 passed, 0 failed |
 
 Skipped in every run: 5 NetworkPolicy and 1 Services spec for SCTP, 2 Services specs `[Disruptive]` (the list, [conformance.md](conformance.md)), and "should be possible to connect to a service via ExternalIP when the external IP is not assigned to a node", which skips itself because GKE runs the `DenyServiceExternalIPs` admission plugin (a Service with `externalIPs` is refused at the API). On two nodes "should implement NodePort and HealthCheckNodePort correctly when ExternalTrafficPolicy changes" skips itself too (three schedulable nodes); on three it ran, failed with the agent before the fix and found a Services bug kind's two nodes never exercised -- a `Local` NodePort refused the node's own traffic, which kube-proxy short-circuits to every endpoint -- and passes with the fix.
 
