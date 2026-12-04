@@ -1287,12 +1287,21 @@ def render_policy(model, uplink_zone=None,
   beyond that is: replies to flows it started, the appliance's own
   client traffic, and the management ports.
 
-  The appliance's own outbound traffic is the awkward case and the
-  comments in the output say so. XDP sees ingress only, so a DNS query
-  this box sends is never entered into conntrack and its answer is not
-  `established`. The generated rules therefore admit answers by source
-  port, which is a narrow hole with a name — and it closes the day the
-  egress hook lands and host-originated flows get tracked.
+  The appliance's own outbound traffic: XDP sees ingress only, but a
+  bundle whose policy reads conntrack carries an egress tracker
+  (FWL_V04_SPEC.md § 6.9) that enters every
+  IPv4 flow this box's own sockets start, so the answers to its DNS,
+  NTP and HTTP are `established`. Until 0.14 the generated policy
+  still admitted DNS and NTP answers by source port, from before the
+  tracker; those holes are gone. DHCP keeps one: a client's DISCOVER
+  goes from 0.0.0.0 to the broadcast address, and the server's answer
+  matches no flow that was tracked.
+
+  IPv6 is said, not implied. A block that names no IPv6 field does not
+  parse IPv6, so every v6 frame meets `default drop`, and `fwl check`
+  warns that the conntrack rule covers IPv4 only. Each conntrack block
+  therefore drops IPv6 first, explicitly: the same behaviour, written
+  down, and a policy `fwl check` passes without a warning.
 
   A multi-zone gateway used to be unloadable, and this is where it was
   generated: with `uplink_zone` named and more than one other zone,
@@ -1340,9 +1349,11 @@ def render_policy(model, uplink_zone=None,
     "# that passes every packet while every counter, every dashboard",
     "# and every status line says the firewall is up.",
     "#",
-    "# Edit with `einheit-f`, then `commit`. The compiler checks it",
-    "# before anything is loaded, so a policy that does not compile",
-    "# never replaces the one that is running.",
+    "# Edit this file and run `einheit-f reload firewall`, or change",
+    "# it with `einheit-f set rule`, which reloads by itself. Either",
+    "# way the compiler checks it before anything is loaded, so a",
+    "# policy that does not compile never replaces the one that is",
+    "# running. `fwl check /etc/f/rules.fw` is the same check.",
     "",
   ]
   for zone, interfaces in zones.items():
@@ -1369,6 +1380,14 @@ def render_policy(model, uplink_zone=None,
                        uplink_ports if is_uplink else ports,
                        inside, uplink_zone, is_uplink)
   return "\n".join(out)
+def _stance_word(stance):
+  """A zone's `ipv6:` as system.yaml spells it (PyYAML reads `off` as
+  False)."""
+  if stance is False or stance is None:
+    return "off"
+  return str(stance)
+
+
 def _zone_block(model, zone, management_ports, inside, uplink_zone,
                 is_uplink=False):
   """One @xdp block: what this zone admits and what it does after."""
@@ -1411,22 +1430,30 @@ def _zone_block(model, zone, management_ports, inside, uplink_zone,
     ]
     return out
 
+  stance = ((model.get("zones") or {}).get(zone) or {}).get("ipv6", "off")
   out += [
-    "# Replies to flows this zone started. `related` is not optional:",
-    "# an ICMP error carries no ports so it is never `established`,",
-    "# and the frag-needed that path-MTU discovery runs on is one.",
-    "# Without it every large transfer hangs with nothing logged.",
+    f"# IPv6: none. This zone's stance is `{_stance_word(stance)}` in "
+    "system.yaml,",
+    "# and this block admits no IPv6 at all. Without this rule it",
+    "# would not parse IPv6 and every v6 frame would meet `default",
+    "# drop` anyway; written down, it is a decision rather than a",
+    "# side effect. To admit IPv6, replace it with rules that do.",
+    "drop if pkt.src_ip6 in ::/0",
+    "",
+    "# Replies to flows this zone started, and to this box's own:",
+    "# the egress tracker enters every IPv4 flow the box's sockets",
+    "# start (DNS, NTP, apt), so their answers are `established`.",
+    "# `related` is not optional: an ICMP error carries no ports so",
+    "# it is never `established`, and the frag-needed that path-MTU",
+    "# discovery runs on is one. Without it every large transfer",
+    "# hangs with nothing logged.",
     "allow if conntrack(pkt).state in [established, related]",
     "",
-    "# The appliance's own client traffic. XDP sees ingress only, so",
-    "# a query THIS BOX sent was never entered into conntrack and its",
-    "# answer is not `established`. Admitting the answers by source",
-    "# port is a real hole and a narrow one; it closes when",
-    "# host-originated flows are tracked on egress.",
+    "# This box's DHCP client. A DISCOVER goes from 0.0.0.0 to the",
+    "# broadcast address, so the server's answer matches no tracked",
+    "# flow; it is admitted by its ports.",
     "allow if pkt.proto == udp and pkt.src_port == 67 "
     "and pkt.dst_port == 68",
-    "allow if pkt.proto == udp and pkt.src_port == 53",
-    "allow if pkt.proto == udp and pkt.src_port == 123",
     "",
   ]
   if is_uplink and not management_ports:
