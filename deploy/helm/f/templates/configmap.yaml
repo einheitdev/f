@@ -10,7 +10,21 @@ metadata:
   name: f-cni-config
   namespace: {{ .Release.Namespace }}
 data:
-  {{- range $k, $v := .Values.config }}
+  {{- $config := deepCopy .Values.config }}
+  {{- with .Values.flowRecords }}
+  {{- if .enabled }}
+  {{- if kindIs "invalid" (index $config "flow-records") }}
+  {{- $_ := set $config "flow-records" (.rate | default "on") }}
+  {{- end }}
+  {{- if and .sample (kindIs "invalid" (index $config "flow-sample")) }}
+  {{- $_ := set $config "flow-sample" .sample }}
+  {{- end }}
+  {{- if and .otlpEndpoint (kindIs "invalid" (index $config "flow-otlp-endpoint")) }}
+  {{- $_ := set $config "flow-otlp-endpoint" .otlpEndpoint }}
+  {{- end }}
+  {{- end }}
+  {{- end }}
+  {{- range $k, $v := $config }}
   {{- if not (kindIs "invalid" $v) }}
   {{ $k }}: {{ $v | toString | quote }}
   {{- end }}

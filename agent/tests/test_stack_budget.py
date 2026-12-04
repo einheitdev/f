@@ -9,7 +9,8 @@ text for the widest node exposes it: the frame is the sum of every
 inlined Services, masquerade and policy path the zone has.
 
 The widest shapes are dual-stack with ipBlocks of both families,
-NodePorts, drop events, origins and affinity, natively routed or
+NodePorts, drop events, flow records (sampled, so the sample's hash is
+there too), origins and affinity, natively routed or
 through the tunnel, in the clear or with `encryption: wireguard`. This
 measures each object's frames from its instructions (the deepest
 `r10` offset of each function, as the verifier's `stack_depth` is) and
@@ -137,6 +138,7 @@ def _widest():
       for fqdn in (False, True):
         cfg = translate.Config(node_name="n1", routing=routing,
                                nodeports=True, drop_events=100,
+                               flow_records=100, flow_sample=4,
                                encryption=enc)
         yield (f"{routing}-{enc}" + ("-fqdn" if fqdn else ""),
                translate.render(cfg, dual=True, blocks=(4, 6),

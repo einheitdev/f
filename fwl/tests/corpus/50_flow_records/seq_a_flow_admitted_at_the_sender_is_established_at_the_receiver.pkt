@@ -1,0 +1,30 @@
+name: "a flow the sender's hook admitted is established when the receiver's hook on the same node sees it"
+# Conntrack is the node's one map: the pod-to-pod flow on one node is
+# recorded once, where it was admitted.
+source_fw: |
+  endpoints pods { flow_records = on source_check = off }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  default allow
+
+  @tc_egress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  default allow
+
+hook: tc_ingress
+sequence:
+  - name: "admitted at the sender's veth"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      flow_records:
+        - {zone: pods, hook: tc_ingress, rule: default, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.0.20", src_port: 40000, dst_port: 80, service: ""}
+      flow_stats: {recorded: 1}
+  - name: "delivered at the receiver's"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      flow_records: []
+      flow_stats: {}

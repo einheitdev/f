@@ -1,0 +1,16 @@
+name: "a frame that is neither IPv4 nor IPv6 leaves before the rules and opens no flow"
+source_fw: |
+  endpoints pods { flow_records = on source_check = off }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  default allow
+
+hook: tc_ingress
+test_packet:
+  builder: eth(ethertype=0x88b5)
+
+expected:
+  bpf_action: allow
+  flow_records: []
+  flow_stats: {}

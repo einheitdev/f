@@ -413,6 +413,26 @@ Medians of five; "before" is the `idle` run (finding 5). A change is now in forc
 10. The identity ConfigMap (not done with finding 6: an object per identity is a new CRD, its RBAC and a watch of its own, not a cheap change): watched since finding 5 (no GETs measured; 718 MiB/s at 5,000 nodes, estimated, before). Still to do: move past one object before about 30,000 label sets (etcd's request limit), and stop sending every agent the whole map on each change -- an object per identity, as Cilium's CiliumIdentity, would send each agent only the label set that changed.
 11. Every agent receives every pod event in the cluster: 2.4 GiB/s from the API server at 5,000 nodes and 20 pods a second, estimated. Measure it with real agents, and consider what a node needs of remote pods (their addresses and identities) against what it is sent (whole objects).
 
+### Flow records: what seeing every connection costs
+
+`flow-records` ([observability.md](observability.md#seeing-flows-which-connections-pods-make)) records each connection a pod's veth admits, from the conntrack insert that opens it. Hubble's cost was most of Cilium's connection-rate deficit [below](#hubble-and-how-much-the-clusters-differ), so the question is what f's version costs, and where.
+
+**Measured** with `fwl/fwl/tools/flow_cost.py`: the same pods `@tc_ingress` program (conntrack, a drop rule, `default allow`) in four configurations, run with `BPF_PROG_TEST_RUN` on one core of an i5-13600KF (kernel 6.12), as root in a network namespace. *Established*: one flow, opened, then 2,000,000 packets of it in one run, the kernel's mean per packet. *New flow*: 20,000 SYNs of as many flows, one run each, the kernel's own time of each, averaged; the ring drained every 1,000, outside the timing, as `fd` drains it. Median of five rounds; 2026-12-04.
+
+| configuration | established, ns/packet | over off | new flow, ns | over off | records written |
+|---|---|---|---|---|---|
+| off (no flow records) | 31 | | 176 | | 0 |
+| every new flow recorded (`flow_records = 1000000`) | 31 | +0 | 218 | +42 | 20,001 |
+| past the rate (`flow_records = 100`) | 31 | +0 | 192 | +15 | 100 |
+| sampled 1 in 8 (`flow_sample = 8`) | 31 | +0 | 180 | +4 | 2,463 |
+
+- **An established connection costs nothing**: 31 ns per packet in all four, to the nanosecond, over five rounds each. Its packets read `established` and never reach the conntrack insert the record rides on: not a call, not a map access. A long-lived or busy connection pays exactly what it pays without flow records.
+- **A new connection that is recorded costs about 42 ns more** -- the window, `bpf_ktime_get_ns`, a ring reservation, the parse into the record, the Service lookup where the zone translates -- on a new-flow path of 176 ns that is itself mostly the conntrack insert. One recorded connection in a second's 100 is 4 µs of one core.
+- **Past the rate, or left out by the sample, it is small.** A flow past the second's budget pays the window check and the tally (+15 ns); one the sample leaves out pays the hash and the tally (+4 ns, under the noise). Under connection churn -- a scan, a SYN flood, a client opening a connection per request -- the rate caps the expensive part at `flow-records` per second per node, whatever the churn.
+- **The noise.** The new-flow figures moved by about ±20 ns from round to round (`off` 157-193 ns), so the +15 and +4 are at its level; +42 stands clear of it in every round. The established figures moved by 1 ns.
+- **Code size.** On the agent's IPv4 pods programs with NodePorts, flow records add 65 instructions to `@tc_ingress` (2,063 to 2,128) and 53 to `@tc_egress` -- one guarded call per admitting insert -- and a 182-instruction `fwl_flow_event` to each object (and with a sample, a 257-instruction `fwl_flow_sampled`). The widest dual-stack program stays at the verifier's 512 bytes of stack (`agent/tests/test_stack_budget.py`): the two helpers are called side by side from the insert, with frames of 16 and 4 bytes, beside `fwl_frag_note`'s 48.
+- **Not measured**: a cluster's connection rate with flow records on against off. This is the datapath's part, without a NIC, a driver or the agent; the agent's part is a poll of `fd` a second and, with an OTLP endpoint, one HTTP request a second per node, at most the rate's records each. On kind, the NetworkPolicy, Services and DualStack conformance suites passed with flow records on (46/0, 47/0, 22/0, dual-stack native), as they do with them off.
+
 ### f 0.9.0 against upstream Cilium
 
 f 0.9.0 as released against upstream Cilium 1.20.5, the latest stable release, installed with its own Helm chart, on GKE clusters made like the comparison's above, measured on 2026-12-03. Each pair of clusters was measured at the same time: the harness ran against both at once. Raw results of every run: [`perf-data/cni-gke-cilium-2026-12-03.json`](perf-data/cni-gke-cilium-2026-12-03.json) (the labels below are the file's); harness and method as [above](#method), unchanged.

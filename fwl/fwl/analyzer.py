@@ -104,6 +104,7 @@ def analyze(program: ast.Program) -> ast.Program:
   _check_xdp_zone_bindings(program, declared, endpoint_zones)
   _imply_source_checks(program)
   _check_drop_events(program)
+  _check_flow_records(program)
   _bind_services(program)
   # TABLES.md: tables are bundle-global, so they resolve once over the
   # whole unit and before any per-zone pass — which is also what lets a
@@ -1009,6 +1010,82 @@ def _check_drop_events(program: ast.Program) -> None:
     ))
 
 
+def _check_flow_records(program: ast.Program) -> None:
+  """`flow_records` where a flow opens and its rule can be named, at one
+  rate and one sample per bundle.
+
+  A flow is recorded as it opens: the packet whose admission makes its
+  conntrack entry. A zone none of whose blocks reads conntrack opens
+  no flow, so it could record nothing; a Tier 2 body has no rule to
+  name; a tunnel zone's admissions are its decapsulation's. The rate
+  and the sample are the node's -- one window for every program, and a
+  flow sampled on one node must be sampled on the next -- so two zones
+  asking for two of either would each be told the other's.
+  """
+  rates: dict[tuple[int, int], str] = {}
+  for e in program.endpoints:
+    if e.flow_sample > 1 and not e.flow_records:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"endpoints '{e.name}' has flow_sample = {e.flow_sample} and "
+          f"no flow_records; the sample is of the flows recorded"
+        ),
+        span=e.flow_sample_span or e.span,
+      ))
+    if not e.flow_records:
+      continue
+    span = e.flow_records_span or e.span
+    if e.is_tunnel:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"endpoints '{e.name}' has {_tunnel_attr(e)} and "
+          f"flow_records; a tunnel zone admits what its decapsulation "
+          f"does, and the pods' zone records the flow"
+        ),
+        span=span,
+      ))
+    blocks = [zp for zp in program.programs if zp.zone_name == e.name]
+    for zp in blocks:
+      if zp.function is not None:
+        raise FwlException(FwlError(
+          category="semantic",
+          message=(
+            f"endpoints '{e.name}' has flow_records and a Tier 2 "
+            f"{zp.hook.kind} block; a flow record names the rule that "
+            f"admitted the flow, and a Tier 2 body has no rules"
+          ),
+          span=span,
+        ))
+    if not any(_uses_conntrack(r.condition) for zp in blocks
+               for r in zp.rules):
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"endpoints '{e.name}' has flow_records and none of its "
+          f"blocks reads conntrack(pkt).state; a flow is recorded as "
+          f"it opens, when its admission makes its conntrack entry, "
+          f"and only a block that tracks flows makes one"
+        ),
+        span=span,
+      ))
+    rates.setdefault((e.flow_records, e.flow_sample), e.name)
+  if len(rates) > 1:
+    named = ", ".join(f"'{z}' {r} 1/{n}"
+                      for (r, n), z in sorted(rates.items()))
+    raise FwlException(FwlError(
+      category="semantic",
+      message=(
+        f"zones ask for different flow_records rates or samples "
+        f"({named}); both are the node's, one budget and one sample for "
+        f"every zone, so name one"
+      ),
+      span=next(e.flow_records_span or e.span for e in program.endpoints
+                if e.flow_records),
+    ))
+
+
 def _imply_source_checks(program: ast.Program) -> None:
   """Give a source-checked endpoints zone with no @tc_ingress block one.
 
@@ -1328,7 +1405,8 @@ def _bind_handoff(program: ast.Program) -> None:
                      ("tunnel", e.tunnel is not None),
                      ("tunnel6", e.tunnel6 is not None),
                      ("sockets", e.sockets is not None),
-                     ("drop_events", bool(e.drop_events))):
+                     ("drop_events", bool(e.drop_events)),
+                     ("flow_records", bool(e.flow_records))):
       if on:
         raise _handoff_error(
           e, f"and {what}; a handoff zone's endpoint is an L3 device and "

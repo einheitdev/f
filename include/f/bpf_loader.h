@@ -436,6 +436,10 @@ struct ZoneBundleHandles {
   /// (`fwl_drop_stats`), or -1 when no endpoints zone records drops.
   int drop_events_fd = -1;
   int drop_stats_fd = -1;
+  /// Flow records: the bundle's `fwl_flow_events` ring and its tally
+  /// (`fwl_flow_stats`), or -1 when no endpoints zone records flows.
+  int flow_events_fd = -1;
+  int flow_stats_fd = -1;
   /// The manifest's `zone_ids` for the endpoints zones: the id an
   /// address entry carries, which a delivery compares against the zone
   /// its policy named.

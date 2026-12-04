@@ -20,6 +20,7 @@ import re
 from . import analyzer
 from . import ast
 from . import drop_abi
+from . import flow_abi
 from . import log_abi
 from . import splitter
 from .errors import FwlError, FwlException
@@ -592,6 +593,49 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     lifetime_why=(
       "a tally of what the running programs did. A reload starts it "
       "again, as it starts the zone counters"
+    ),
+  ),
+  _MapKind(
+    r"fwl_flow_events", MapScope.SHARED,
+    "flow records: one ring buffer for the bundle, written by every "
+    "program of a zone with `flow_records`; each record carries its "
+    "zone id and hook, so one consumer reads them all",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "an unconsumed record names the admitting rule by its index in "
+      "the compilation that wrote it; read against the next policy it "
+      "names the wrong rule"
+    ),
+  ),
+  _MapKind(
+    r"fwl_flow_rl", MapScope.SHARED,
+    "flow records: the one window of the node's rate, shared by every "
+    "recording program so the budget is the node's",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "a second's budget; the next policy starts its own"
+    ),
+  ),
+  _MapKind(
+    r"fwl_flow_stats", MapScope.SHARED,
+    "flow records: per-CPU counts of new flows recorded, suppressed by "
+    "the rate, lost to a full ring and left out by the sample. A "
+    "property of the node's datapath, read as one figure",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "a tally of what the running programs did. A reload starts it "
+      "again, as it starts the zone counters"
+    ),
+  ),
+  _MapKind(
+    r"fwl_flow_key", MapScope.PRIVATE,
+    "the key a flow record's Service lookup is built in (FWL_V04_SPEC.md "
+    "§ Flow records): per-CPU, per record, never pinned; the pods' "
+    "hooks have no stack to spare for it",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "never pinned, so nothing of it reaches bpffs to be adopted; "
+      "its contents do not outlive one lookup"
     ),
   ),
   _MapKind(
@@ -1953,6 +1997,53 @@ def _record_drops(text: str, rule: int | None) -> str:
   ret = DROP_EVENT_RETURN.format(
     rule="FWL_DROP_DEFAULT" if rule is None else rule)
   return text.replace("return XDP_DROP;", ret)
+
+
+# Flow records: the conntrack inserts every admission of a NEW flow
+# makes (`_emit_ct_create`), and what they become in a recording object:
+# the same insert, and the helper called when it made the entry.
+_CT_INSERTS = (
+  "bpf_map_update_elem(&conntrack, &_ct_ck, &_ct_cv, BPF_NOEXIST);",
+  "bpf_map_update_elem(&conntrack6, &_ct6_ck, &_ct6_cv, BPF_NOEXIST);",
+)
+FLOW_EVENT_CALL = ("if ({insert} == 0 && fwl_flow_sampled(ctx)) "
+                   "fwl_flow_event(ctx, {rule});")
+
+
+def flow_records_rate(zp: ast.ZoneProgram,
+                      endpoints: list[ast.EndpointsDecl]) -> int:
+  """The `flow_records` rate of `zp`'s zone; 0 when it records none."""
+  if zp.hook.kind not in (ast.HOOK_TC_INGRESS, ast.HOOK_TC_EGRESS):
+    return 0
+  decl = next((e for e in endpoints if e.name == zp.zone_name), None)
+  return decl.flow_records if decl is not None else 0
+
+
+def _record_flows(text: str, rule: int | None) -> str:
+  """`text` (one rule's C, or the default's) with every conntrack insert
+  of an admitted NEW flow reporting the flow it opened. `rule` None is
+  the default.
+
+  The insert is BPF_NOEXIST: it makes the entry exactly once, for the
+  packet that opens the flow, and every later packet of the flow reads
+  `established` and never reaches it -- so a record costs the opening
+  packet one call, and an established flow nothing.
+  """
+  name = "FWL_FLOW_DEFAULT" if rule is None else str(rule)
+  for insert in _CT_INSERTS:
+    text = text.replace(
+      insert, FLOW_EVENT_CALL.format(insert=insert[:-1], rule=name))
+  return text
+
+
+def _record_events(text: str, rule: int | None, drops: bool,
+                   flows: bool) -> str:
+  """`text` with drop events and flow records as the zone asks."""
+  if drops:
+    text = _record_drops(text, rule)
+  if flows:
+    text = _record_flows(text, rule)
+  return text
 
 
 def source_checked(zp: ast.ZoneProgram,
@@ -11252,6 +11343,19 @@ def _emit_zone_source(
   drop_rate = drop_events_rate(zp, endpoints or []) if target.is_tc else 0
   drop_decl = (_maybe_pin(drop_abi.c_decl(drop_rate), pinned_shared)
                if drop_rate else "")
+  # Flow records likewise, and with the zone's Services, the slot their
+  # frontend lookup's key is built in (never pinned).
+  flow_rate = flow_records_rate(zp, endpoints or []) if target.is_tc else 0
+  flow_zone = next((e for e in (endpoints or ()) if e.name == zone_name),
+                   None)
+  flow_svc = (flow_rate and flow_zone is not None
+              and flow_zone.services is not None)
+  flow_decl = ""
+  if flow_rate:
+    flow_decl = _maybe_pin(
+      flow_abi.c_decl(flow_rate, flow_zone.flow_sample), pinned_shared)
+    if flow_svc:
+      flow_decl += "\n" + flow_abi.KEY_DECL
 
   # Phase 5 NAT. Emit the maps + helpers when this program uses NAT, or
   # when forced (a bundle where some other zone does — so return traffic
@@ -11415,6 +11519,14 @@ def _emit_zone_source(
       zone_name, drop_abi.HOOK_TC_INGRESS
       if zp.hook.kind == ast.HOOK_TC_INGRESS else drop_abi.HOOK_TC_EGRESS,
       policy_id)
+  if flow_rate:
+    route_helpers += flow_abi.helper(
+      zone_name, flow_abi.HOOK_TC_INGRESS
+      if zp.hook.kind == ast.HOOK_TC_INGRESS else flow_abi.HOOK_TC_EGRESS,
+      policy_id,
+      svc4=SVC_REV_MAP if flow_svc else "",
+      svc6=(SVC6_REV_MAP if flow_svc and flow_zone.services6 is not None
+            else ""))
 
   # Tier 2 bucket helpers come after the counter array they may tick
   # the overflow slot in, and before any body that calls them.
@@ -11516,7 +11628,7 @@ def _emit_zone_source(
     f"{log_decl}{log_sample_decl}{counter_decl}{rl_maps}{geoip_block}"
     f"{table_block}{conntrack_decl}{nat_decl}{devmaps}{rl_t2_block}"
     f"{endpoint_decl}{ep_addr_decl}{ep_decl}{guard_decl}{frag_decl}"
-    f"{svc_decl}{tun_decl}{drop_decl}"
+    f"{svc_decl}{tun_decl}{drop_decl}{flow_decl}"
   )
 
   if plan.split:
@@ -11524,7 +11636,7 @@ def _emit_zone_source(
     programs = _emit_split_programs(
       names, zp, plan, counter_slots, ct_create, zone_name,
       tc_pull + prelude, nat_denat, redirect_create,
-      drop_events=bool(drop_rate),
+      drop_events=bool(drop_rate), flow_records=bool(flow_rate),
     )
     if route_out is not None:
       programs = route_out(programs)
@@ -11563,16 +11675,13 @@ char _license[] SEC("license") = "GPL";
     final_stmt = "return XDP_PASS;"
   else:
     body = "".join(
-      _emit_rule(names, r, i, counter_slots, ct_create, zone_name,
-                 redirect_create)
-      if not drop_rate else _record_drops(
+      _record_events(
         _emit_rule(names, r, i, counter_slots, ct_create, zone_name,
-                   redirect_create), i)
+                   redirect_create), i, bool(drop_rate), bool(flow_rate))
       for i, r in enumerate(zp.rules)
     )
-    final_stmt = _emit_final_stmt(zp, ct_create)
-    if drop_rate:
-      final_stmt = _record_drops(final_stmt, None)
+    final_stmt = _record_events(_emit_final_stmt(zp, ct_create), None,
+                                bool(drop_rate), bool(flow_rate))
   if route_out is not None:
     body = route_out(body)
     final_stmt = route_out(final_stmt)
@@ -11756,6 +11865,7 @@ def _emit_split_programs(
   nat_denat: str,
   redirect_create: str = "",
   drop_events: bool = False,
+  flow_records: bool = False,
 ) -> str:
   """Emit the N `fwl_stage_i` programs of a split pipeline (v0.4 § 6.6).
 
@@ -11791,19 +11901,15 @@ def _emit_split_programs(
     else:
       lo, hi = stage.rule_range
       body = "".join(
-        _emit_rule(
+        _record_events(_emit_rule(
           names, zp.rules[i], i, counter_slots, ct_create, zone_name,
           redirect_create,
-        ) if not drop_events else _record_drops(_emit_rule(
-          names, zp.rules[i], i, counter_slots, ct_create, zone_name,
-          redirect_create,
-        ), i)
+        ), i, drop_events, flow_records)
         for i in range(lo, hi)
       )
       if stage.is_last:
-        final = _emit_final_stmt(zp, ct_create)
-        if drop_events:
-          final = _record_drops(final, None)
+        final = _record_events(_emit_final_stmt(zp, ct_create), None,
+                               drop_events, flow_records)
         tail = f"  {final}\n"
       else:
         tail = (

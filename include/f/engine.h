@@ -18,6 +18,7 @@
 
 #include "f/bpf_loader.h"
 #include "f/drop_events.h"
+#include "f/flow_events.h"
 #include "f/bundle_guard.h"
 #include "f/conntrack_mgr.h"
 #include "f/egress_mgr.h"
@@ -197,6 +198,11 @@ struct Engine {
   /// the most recent events, named, for `drops`.
   DropReader drop_reader;
   DropEventLog drop_log;
+
+  /// The policy's flow records (f/flow_events.h), kept the same way for
+  /// `flows`.
+  FlowReader flow_reader;
+  FlowEventLog flow_log;
 };
 
 // PID lock. Under /run/f, never /tmp: a root daemon writing a
@@ -278,6 +284,14 @@ auto ServiceDropEvents(Engine& e) -> size_t;
 
 /// `drops` (opcode 29) for `payload`, `{"since": N, "max": M}`.
 auto DropEventsAnswer(Engine& e, std::string_view payload)
+    -> nlohmann::json;
+
+/// The flow records' upkeep of the main loop, as ServiceDropEvents is
+/// the drop events'. The count kept.
+auto ServiceFlowEvents(Engine& e) -> size_t;
+
+/// `flows` (opcode 30) for `payload`, `{"since": N, "max": M}`.
+auto FlowEventsAnswer(Engine& e, std::string_view payload)
     -> nlohmann::json;
 
 auto AcquirePidLock(const char* path, int* holder) -> int;

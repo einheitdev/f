@@ -1,0 +1,25 @@
+name: "a packet of a flow conntrack already holds records nothing and counts nothing"
+# The record rides on the conntrack insert, which only a new flow
+# makes: established traffic pays nothing, not even a tally.
+source_fw: |
+  endpoints pods { flow_records = on source_check = off }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  default allow
+
+hook: tc_ingress
+state:
+  conntrack:
+  - src_ip: 10.244.0.10
+    dst_ip: 10.244.1.20
+    src_port: 40000
+    dst_port: 80
+    proto: tcp
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40000, dst_port=80, ack=true)
+
+expected:
+  bpf_action: allow
+  flow_records: []
+  flow_stats: {}

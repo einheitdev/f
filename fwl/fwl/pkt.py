@@ -1503,6 +1503,11 @@ _EXPECTED_KEYS = frozenset({
   # every one compared), and the `fwl_drop_stats` slots it moved (the
   # complete set: {} for a packet no rule dropped).
   "drop_events", "drop_stats",
+  # Flow records: the `fwl_flow_events` records the packet wrote (the
+  # complete list, each a mapping of the fields `FLOW_RECORD_KEYS`
+  # names, every one compared), and the `fwl_flow_stats` slots it moved
+  # (the complete set: {} for a packet that opened no flow).
+  "flow_records", "flow_stats",
   # Handoff: the endpoint interface a handoff zone's program handed the
   # packet to (its name, or `none`: it went on to the stack where it
   # arrived), and the `fwl_handoff_stats` slots it moved (the complete
@@ -1513,6 +1518,8 @@ DROP_EVENT_KEYS = frozenset({
   "zone", "hook", "rule", "family", "proto", "src", "dst", "src_port",
   "dst_port",
 })
+FLOW_RECORD_KEYS = DROP_EVENT_KEYS | {"service"}
+FLOW_STAT_KEYS = frozenset({"recorded", "suppressed", "lost", "unsampled"})
 # v0.4 adds `conntrack`; Phase 5 adds `nat` (masquerade IP + pre-seeded
 # reply mappings) alongside the v0.1 `rate_limit` bucket state.
 _STATE_KEYS = frozenset({"rate_limit", "conntrack", "nat", "services"})
@@ -2036,6 +2043,31 @@ def _check_drop_expectations(doc: dict, expected: dict, where: str) -> None:
       f"{where}.drop_stats is a mapping of recorded, suppressed, lost")
 
 
+def _check_flow_expectations(doc: dict, expected: dict, where: str) -> None:
+  """`flow_records` / `flow_stats` where the BPF oracle reads them: the
+  plain tc run, as drop events are."""
+  if "flow_records" not in expected and "flow_stats" not in expected:
+    return
+  for key in ("endpoints", "topology", "tunnel"):
+    if doc.get(key) is not None:
+      raise ValueError(
+        f"{where}: flow records are read by the plain tc run, not by "
+        f"the oracle a case with `{key}` runs in")
+  records = expected.get("flow_records", [])
+  if not isinstance(records, list):
+    raise ValueError(f"{where}.flow_records is a list")
+  for j, ev in enumerate(records):
+    if not isinstance(ev, dict) or set(ev) != FLOW_RECORD_KEYS:
+      raise ValueError(
+        f"{where}.flow_records[{j}] names every field: "
+        f"{', '.join(sorted(FLOW_RECORD_KEYS))}")
+  stats = expected.get("flow_stats", {})
+  if not isinstance(stats, dict) or not set(stats) <= FLOW_STAT_KEYS:
+    raise ValueError(
+      f"{where}.flow_stats is a mapping of recorded, suppressed, lost, "
+      f"unsampled")
+
+
 def _parse_step_hook(doc: dict, raw, where: str) -> str | None:
   """A step's `hook`: the other tc hook of the case's zone; None when
   absent or the case's own."""
@@ -2268,9 +2300,12 @@ def load(path: Path) -> PktCase:
     # there would be checked by one oracle only.
     raise ValueError("a topology case cannot assert log_events")
   _check_drop_expectations(doc, doc["expected"], "expected")
+  _check_flow_expectations(doc, doc["expected"], "expected")
   for i, raw in enumerate(doc.get("sequence") or ()):
     if isinstance(raw, dict) and isinstance(raw.get("expected"), dict):
       _check_drop_expectations(doc, raw["expected"],
+                               f"sequence[{i}].expected")
+      _check_flow_expectations(doc, raw["expected"],
                                f"sequence[{i}].expected")
 
   endpoints = _parse_endpoints(doc)

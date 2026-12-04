@@ -176,6 +176,39 @@ class Reference:
         return True
     return False
 
+  def allowing(self, subject, other, ptype, proto, number):
+    """Which of `subject`'s policies allow `other` in `ptype`
+    ("Ingress" or "Egress") on proto/number: None when none selects
+    the subject for that direction (it is not isolated: everything is
+    allowed), else [(policy name, rule index)], one per policy whose
+    rule allows it, sorted. An empty list: isolated, and nothing
+    allows it. `proto` is "TCP", "UDP" or anything else (ICMP), which
+    only a rule without ports allows."""
+    if subject.pod is None or subject.pod not in self.c.pods:
+      return None
+    pod = self.c.pods[subject.pod]
+    pols = self._policies(pod, ptype)
+    if not pols:
+      return None
+    field, peers_f = (("ingress", "from") if ptype == "Ingress"
+                      else ("egress", "to"))
+    target = subject if ptype == "Ingress" else other
+    out = []
+    for pol in pols:
+      for i, rule in enumerate(pol.spec.get(field) or []):
+        rule = rule or {}
+        peers = rule.get(peers_f) or []
+        ports = rule.get("ports") or []
+        if peers and not any(self._peer_ok(p or {}, pol.namespace, other)
+                             for p in peers):
+          continue
+        if ports and not any(self._port_ok(q or {}, proto, number, target)
+                             for q in ports):
+          continue
+        out.append((pol.name, i))
+        break
+    return sorted(out)
+
   def allowed(self, src, dst, proto, number):
     """Whether `src` may open a connection to `dst` on proto/number."""
     if proto not in ("TCP", "UDP"):

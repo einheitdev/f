@@ -1,0 +1,23 @@
+name: "the reply direction of a tracked flow is the same flow, and opens nothing"
+source_fw: |
+  endpoints pods { flow_records = on source_check = off }
+
+  @tc_egress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  default allow
+
+hook: tc_egress
+state:
+  conntrack:
+  - src_ip: 10.244.0.10
+    dst_ip: 10.244.1.20
+    src_port: 40000
+    dst_port: 80
+    proto: tcp
+test_packet:
+  builder: tcp(src_ip="10.244.1.20", dst_ip="10.244.0.10", src_port=80, dst_port=40000, syn=true, ack=true)
+
+expected:
+  bpf_action: allow
+  flow_records: []
+  flow_stats: {}

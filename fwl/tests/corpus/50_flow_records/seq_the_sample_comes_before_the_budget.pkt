@@ -1,0 +1,38 @@
+name: "a flow the sample leaves out does not spend the budget"
+# A rate of 1 and a sample of 4: the flows hashing to 3, 1 and 3 are
+# left out without touching the window, so the one the sample keeps is
+# still recorded.
+source_fw: |
+  endpoints pods { flow_records = 1 flow_sample = 4 source_check = off }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  default allow
+
+hook: tc_ingress
+sequence:
+  - name: "left out"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40000, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      flow_records: []
+      flow_stats: {unsampled: 1}
+  - name: "left out"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40001, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      flow_records: []
+      flow_stats: {unsampled: 1}
+  - name: "kept, and the budget is whole"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40005, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      flow_records:
+        - {zone: pods, hook: tc_ingress, rule: default, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.1.20", src_port: 40005, dst_port: 80, service: ""}
+      flow_stats: {recorded: 1}
+  - name: "kept, and past the budget"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40010, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      flow_records: []
+      flow_stats: {suppressed: 1}

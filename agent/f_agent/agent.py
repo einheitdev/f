@@ -41,6 +41,7 @@ import threading
 import time
 
 from f_agent import drops as drop_events
+from f_agent import flows as flow_records
 from f_agent import events as kevents
 from f_agent import fdctl
 from f_agent import firewall
@@ -316,6 +317,8 @@ class Agent:
     # Drop events (drops.py): told the cluster after each pass, so it
     # can name the pods on both ends. None while they are off.
     self.drops = None
+    # Flow records (flows.py), likewise.
+    self.flows = None
     # The node's not-ready taint, removed once the CNI configuration is
     # f's (taint.py); None: never touched.
     self.taints = taints
@@ -553,6 +556,8 @@ class Agent:
       metrics.observe_plan(self.stats, cluster, plan, records)
       if self.drops is not None:
         self.drops.update(cluster, records)
+      if self.flows is not None:
+        self.flows.update(cluster, records)
     except Exception as exc:  # noqa: BLE001 - metrics never fail a pass
       LOG.debug("metrics: %s", exc)
     warnings = tuple(getattr(plan, "warnings", ()))
@@ -1376,6 +1381,20 @@ def build_parser():
                  default=env("F_DROP_EVENTS", ""),
                  help="record the policy's drops for `f-agent drops`: on "
                  "(100 a second), off (the default), or a rate a second")
+  p.add_argument("--flow-records", type=flow_records.parse_rate,
+                 default=env("F_FLOW_RECORDS", ""),
+                 help="record the connections pods open, for `f-agent "
+                 "flows`, f_flows_total and --flow-otlp-endpoint: on "
+                 "(100 a second), off (the default), or a rate a second")
+  p.add_argument("--flow-sample", type=flow_records.parse_sample,
+                 default=env("F_FLOW_SAMPLE", ""),
+                 help="with --flow-records, record one connection in N, "
+                 "by a hash of its addresses and ports (default 1: all)")
+  p.add_argument("--flow-otlp-endpoint",
+                 default=env("F_FLOW_OTLP_ENDPOINT", ""),
+                 help="send the recorded flows to this OTLP/HTTP "
+                 "collector as log records (JSON), e.g. "
+                 "http://otel-collector.monitoring:4318")
   p.add_argument("--ready-taint",
                  default=env("F_READY_TAINT", taint.DEFAULT_KEY),
                  help="remove the taint of this key from the node once its "
@@ -1550,11 +1569,12 @@ def metrics_host(address, host_ip):
                      % address) from None
 
 def start_metrics(args, fd, stats, make=metrics.Exporter, drops=None,
-                  state=None):
+                  state=None, flows=None):
   """The metrics endpoint on `--metrics-port`, or None when it is 0 or
   the port or address cannot be had (logged: the agent's work does not
   depend on it). `drops`, a DropWatcher, adds its series and `/drops`;
-  `state`, the loop's status.NodeState, `/status`."""
+  `flows`, a FlowWatcher, its series and `/flows`; `state`, the loop's
+  status.NodeState, `/status`."""
   if not args.metrics_port:
     LOG.info("metrics: off (--metrics-port 0)")
     return None
@@ -1565,9 +1585,12 @@ def start_metrics(args, fd, stats, make=metrics.Exporter, drops=None,
     LOG.error("metrics: off: %s", exc)
     return None
   exporter = make(fd, stats,
-                  extra=[drops.samples] if drops is not None else [],
+                  extra=([drops.samples] if drops is not None else [])
+                  + ([flows.samples] if flows is not None else []),
                   routes={"/drops": drops.route if drops is not None
                           else _drops_off,
+                          "/flows": flows.route if flows is not None
+                          else flow_records.flows_off,
                           "/status": node_status.route(
                             state or node_status.NodeState(args.node_name),
                             stats, fd)})
@@ -1605,6 +1628,8 @@ def main(argv=None):
   argv = sys.argv[1:] if argv is None else argv
   if argv[:1] == ["drops"]:
     return drop_events.cli(argv[1:])
+  if argv[:1] == ["flows"]:
+    return flow_records.cli(argv[1:])
   if argv[:1] == ["status"]:
     return node_status.cli(argv[1:])
   if argv[:1] == ["explain"]:
@@ -1632,6 +1657,8 @@ def main(argv=None):
     routing=args.routing, encryption=args.encryption,
     sockets=args.socket_lb, ipv6=args.ipv6,
     drop_events=args.drop_events,
+    flow_records=args.flow_records,
+    flow_sample=args.flow_sample if args.flow_records else 1,
     services_max=args.services_max,
     ipv6_api=":" in os.environ.get("KUBERNETES_SERVICE_HOST", ""),
     cluster_cidrs=tuple(c.strip() for c in args.cluster_cidrs.split(",")
@@ -1686,6 +1713,12 @@ def main(argv=None):
   if config.drop_events:
     LOG.info("drop events: on, at most %d a second (f-agent drops)",
              config.drop_events)
+  if config.flow_records:
+    LOG.info("flow records: on, one connection in %d, at most %d a "
+             "second (f-agent flows)%s", config.flow_sample,
+             config.flow_records,
+             f", sent to {args.flow_otlp_endpoint}"
+             if args.flow_otlp_endpoint else "")
   if args.prepare_wireguard:
     return prepare_wireguard(config)
   if args.pre_stop:
@@ -1755,7 +1788,16 @@ def main(argv=None):
   if config.drop_events:
     agent.drops = drop_events.DropWatcher(fd)
     agent.drops.start()
+  if config.flow_records:
+    otlp = None
+    if args.flow_otlp_endpoint:
+      otlp = flow_records.OtlpExporter(args.flow_otlp_endpoint,
+                                       node=config.node_name,
+                                       version=node_status.agent_version())
+    agent.flows = flow_records.FlowWatcher(fd, exporter=otlp)
+    agent.flows.start()
   exporter = start_metrics(args, fd, rec.stats, drops=agent.drops,
+                           flows=agent.flows,
                            state=agent.state)
   proxy_endpoint = None
   if args.proxy_healthz_port:
@@ -1795,6 +1837,8 @@ def main(argv=None):
       exporter.close()
     if agent.drops is not None:
       agent.drops.close()
+    if agent.flows is not None:
+      agent.flows.close()
   return 0
 
 if __name__ == "__main__":

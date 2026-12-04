@@ -1,0 +1,18 @@
+name: "an ICMP echo opens a flow, recorded without ports"
+source_fw: |
+  endpoints pods { flow_records = on source_check = off }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  allow if pkt.proto == icmp
+  default drop
+
+hook: tc_ingress
+test_packet:
+  builder: icmp(src_ip="10.244.0.10", dst_ip="10.244.1.20", type=8, code=0)
+
+expected:
+  bpf_action: allow
+  flow_records:
+    - {zone: pods, hook: tc_ingress, rule: 1, family: 4, proto: icmp, src: "10.244.0.10", dst: "10.244.1.20", src_port: 0, dst_port: 0, service: ""}
+  flow_stats: {recorded: 1}

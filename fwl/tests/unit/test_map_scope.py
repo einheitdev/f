@@ -225,6 +225,19 @@ class TestOmission:
         "@tc_ingress(pods)\n"
         "default drop\n"
       )),
+      # The flow records' ring, window, tally and, with Services, the
+      # frontend lookup's key slot exist only in a tc object of a zone
+      # with `flow_records`.
+      emitter.emit(_analyze(
+        'table s {\n  kind = service\n  max = 8\n  backends = b\n'
+        '  source = "s.txt"\n}\n'
+        'table b {\n  kind = backend\n  max = 8\n  source = "b.txt"\n}\n'
+        "endpoints pods { services = s flow_records = on "
+        "source_check = off }\n"
+        "@tc_ingress(pods)\n"
+        "allow if conntrack(pkt).state == established\n"
+        "default allow\n"
+      )),
       # The endpoint map exists only in a tc object that reads
       # `pkt.endpoint` (IV-A4).
       emitter.emit(_analyze(

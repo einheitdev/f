@@ -1,0 +1,20 @@
+name: "an IPv6 flow is recorded with its sixteen-byte addresses"
+# The block reads an IPv6 field, so it parses IPv6 and tracks IPv6
+# flows in conntrack6, whose insert the record rides on.
+source_fw: |
+  endpoints pods { flow_records = on source_check = off }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  drop if pkt.dst_ip6 == fd00:10:244:1::99
+  default allow
+
+hook: tc_ingress
+test_packet:
+  builder: tcp6(src_ip="fd00:10:244::10", dst_ip="fd00:10:244:1::20", src_port=40002, dst_port=8443, syn=true)
+
+expected:
+  bpf_action: allow
+  flow_records:
+    - {zone: pods, hook: tc_ingress, rule: default, family: 6, proto: tcp, src: "fd00:10:244::10", dst: "fd00:10:244:1::20", src_port: 40002, dst_port: 8443, service: ""}
+  flow_stats: {recorded: 1}

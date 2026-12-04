@@ -763,6 +763,9 @@ auto HandleRequest(Engine& e, const std::string& req_str)
       return DetachEndpoint(e.endpoints, map.get(), ep_req->ifname,
                             addrs.get()).dump();
     }
+    case Cmd::kGetFlowEvents: {
+      return FlowEventsAnswer(e, req_str.substr(1)).dump();
+    }
     case Cmd::kGetDropEvents: {
       return DropEventsAnswer(e, req_str.substr(1)).dump();
     }
@@ -997,6 +1000,57 @@ auto DropEventsAnswer(Engine& e, std::string_view payload)
   return DropEventsReply(e.drop_log, since, max,
                          e.zone_bundle.drop_events_fd >= 0, stats,
                          e.drop_reader.decode_errors);
+}
+
+namespace {
+
+/// `{"since": N, "max": M}` of `drops` and `flows`; false for a payload
+/// that is not one.
+auto ParseSince(std::string_view payload, uint64_t* since, size_t* max)
+    -> bool {
+  if (payload.empty()) return true;
+  const auto j = json::parse(payload, nullptr, false);
+  if (j.is_discarded() || !j.is_object()) return false;
+  if (j.contains("since") && j["since"].is_number_unsigned()) {
+    *since = j["since"].get<uint64_t>();
+  }
+  if (j.contains("max") && j["max"].is_number_unsigned()) {
+    *max = std::min<size_t>(j["max"].get<size_t>(), 4096);
+  }
+  return true;
+}
+
+}  // namespace
+
+auto ServiceFlowEvents(Engine& e) -> size_t {
+  if (!e.flow_reader.Bind(e.zone_bundle.flow_events_fd)) return 0;
+  e.flow_reader.Drain();
+  if (e.flow_reader.pending.empty()) return 0;
+  const auto wall = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  const auto mono = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  const size_t n = e.flow_reader.pending.size();
+  for (const auto& rec : e.flow_reader.pending) {
+    e.flow_log.Add(NameFlowRecord(rec, e.zone_bundle, e.endpoints,
+                                  wall - mono));
+  }
+  e.flow_reader.pending.clear();
+  return n;
+}
+
+auto FlowEventsAnswer(Engine& e, std::string_view payload)
+    -> nlohmann::json {
+  uint64_t since = 0;
+  size_t max = 512;
+  if (!ParseSince(payload, &since, &max)) {
+    return json{{"error", "payload is {\"since\": N, \"max\": M}"}};
+  }
+  ServiceFlowEvents(e);
+  const auto stats = ReadPerCpuSlots(e.zone_bundle.flow_stats_fd);
+  return FlowEventsReply(e.flow_log, since, max,
+                         e.zone_bundle.flow_events_fd >= 0, stats,
+                         e.flow_reader.decode_errors);
 }
 
 auto AttachEgressMgr(Engine& e, std::string_view bundle_dir) -> void {
@@ -1668,6 +1722,7 @@ auto EngineRun(Engine& e, std::stop_token stop)
       ServiceLinkEvents(e, drain,
                         static_cast<std::int64_t>(CurrentTimeS()));
       ServiceDropEvents(e);
+      ServiceFlowEvents(e);
 
       if (items[0].revents & ZMQ_POLLIN) {
         zmq::message_t request;

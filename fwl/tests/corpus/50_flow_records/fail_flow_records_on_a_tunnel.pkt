@@ -1,0 +1,22 @@
+name: "a tunnel zone records no flows: the pods' zone does"
+source_fw: |
+  table nodes {
+    kind = cidr4
+    value = ipv4
+    max = 8
+    source = "/var/lib/f/tables/nodes.txt"
+    writable = true
+  }
+  endpoints overlay { tunnel = nodes flow_records = on }
+
+  @tc_ingress(overlay)
+  allow if conntrack(pkt).state == established
+  allow
+
+hook: tc_ingress
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false
+  compile_error_pattern: "tunnel zone admits what its decapsulation"

@@ -148,3 +148,41 @@ def test_the_chart_lints():
                       "kube-system", "--strict"], capture_output=True,
                      text=True, check=False)
   assert p.returncode == 0, p.stdout + p.stderr
+
+def _configmap(out):
+  return by_identity(yaml.safe_load_all(out))[("ConfigMap", "kube-system",
+                                              "f-cni-config")]["data"]
+
+@needs_helm
+def test_flow_records_as_values():
+  _rc, out, _err = template("--set", "flowRecords.enabled=true",
+                            "--set", "flowRecords.sample=8",
+                            "--set-string",
+                            "flowRecords.otlpEndpoint=http://c:4318")
+  data = _configmap(out)
+  assert data["flow-records"] == "on"
+  assert data["flow-sample"] == "8"
+  assert data["flow-otlp-endpoint"] == "http://c:4318"
+  _rc, out, _err = template("--set", "flowRecords.enabled=true",
+                            "--set", "flowRecords.rate=500")
+  assert _configmap(out)["flow-records"] == "500"
+  # A config key set directly wins; and nothing without `enabled`.
+  _rc, out, _err = template("--set", "flowRecords.enabled=true",
+                            "--set-string", "config.flow-records=20")
+  assert _configmap(out)["flow-records"] == "20"
+  _rc, out, _err = template("--set", "flowRecords.sample=8")
+  assert "flow-sample" not in _configmap(out)
+
+@needs_helm
+def test_the_agent_reads_the_flow_settings():
+  _rc, out, _err = template()
+  ds = by_identity(yaml.safe_load_all(out))[("DaemonSet", "kube-system",
+                                            "f")]
+  agent = next(c for c in ds["spec"]["template"]["spec"]["containers"]
+               if c["name"] == "agent")
+  keys = {e["name"]: e["valueFrom"]["configMapKeyRef"]["key"]
+          for e in agent["env"]
+          if "configMapKeyRef" in e.get("valueFrom", {})}
+  assert keys["F_FLOW_RECORDS"] == "flow-records"
+  assert keys["F_FLOW_SAMPLE"] == "flow-sample"
+  assert keys["F_FLOW_OTLP_ENDPOINT"] == "flow-otlp-endpoint"

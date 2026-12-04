@@ -1,0 +1,18 @@
+name: "an IPv6 packet in a block that tracks only IPv4 opens no tracked flow"
+# Without an IPv6 read the block does not parse IPv6 and has no
+# conntrack6: the packet is admitted and nothing is inserted.
+source_fw: |
+  endpoints pods { flow_records = on source_check = off }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  default allow
+
+hook: tc_ingress
+test_packet:
+  builder: tcp6(src_ip="fd00:10:244::10", dst_ip="fd00:10:244:1::20", src_port=40002, dst_port=8443, syn=true)
+
+expected:
+  bpf_action: allow
+  flow_records: []
+  flow_stats: {}

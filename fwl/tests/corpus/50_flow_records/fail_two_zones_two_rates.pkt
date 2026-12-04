@@ -1,0 +1,21 @@
+name: "two zones asking for two rates are refused: the budget is the node's"
+source_fw: |
+  endpoints a { flow_records = 10 source_check = off }
+  endpoints b { flow_records = 20 source_check = off }
+
+  @tc_ingress(a)
+  allow if conntrack(pkt).state == established
+  allow
+
+  @tc_ingress(b)
+  allow if conntrack(pkt).state == established
+  allow
+
+hook: tc_ingress
+ingress_zone: a
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false
+  compile_error_pattern: "different flow_records rates or samples"

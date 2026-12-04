@@ -1,6 +1,6 @@
 # Observing f on Kubernetes
 
-What f is doing on each node, and why a pod's packet was dropped, with standard tools: Prometheus metrics from every node, and the recent policy drops with the pods on both ends named. [kubernetes.md](kubernetes.md) is the CNI itself; this page is how to watch it. To ask what would happen to a packet before sending it -- which hooks, which rules, which NetworkPolicies -- see [explain.md](explain.md).
+What f is doing on each node, why a pod's packet was dropped, and which connections pods make, with standard tools: Prometheus metrics from every node, the recent policy drops with the pods on both ends named, and the connections pods open -- allowed ones, as they open -- with the pods, the Service and the NetworkPolicies that allowed them, on the node and in any OpenTelemetry collector. [kubernetes.md](kubernetes.md) is the CNI itself; this page is how to watch it. To ask what would happen to a packet before sending it -- which hooks, which rules, which NetworkPolicies -- see [explain.md](explain.md).
 
 ## Where the numbers come from
 
@@ -85,7 +85,7 @@ data:
 
 A value the agent cannot use, `"node"` without `F_HOST_IP` or something that is not an IP address, is logged as an error and the node serves no metrics: it does not fall back to every address, which is what the setting is there to prevent. On the command line the setting is `--metrics-address` (env `F_METRICS_ADDRESS`), and `--host-ip` is what `"node"` binds. With the endpoint on the node's address alone, the `127.0.0.1` example above becomes `http://$HOST_IP:9890/metrics` (`kubectl -n kube-system exec ds/f -c agent -- printenv F_HOST_IP`).
 
-**Who may scrape.** The endpoint is unauthenticated and read-only, like the kubelet's and kube-proxy's metrics ports. It says how many pods, Services and policies the cluster has, and, at `/drops` once drop events are on (below), which pods were refused what; restrict the node's port 9890 to the monitoring network where that matters, and set `metrics-address` (above) to keep it off the node's other addresses.
+**Who may scrape.** The endpoint is unauthenticated and read-only, like the kubelet's and kube-proxy's metrics ports. It says how many pods, Services and policies the cluster has, at `/drops` once drop events are on (below), which pods were refused what, and at `/flows` once flow records are on, which pods connect to which; restrict the node's port 9890 to the monitoring network where that matters, and set `metrics-address` (above) to keep it off the node's other addresses.
 
 ## The metrics
 
@@ -161,6 +161,17 @@ Present with `drop-events` on (below).
 | `f_policy_drops_total` | counter | `namespace`, `policy`, `direction`, `rule` | NetworkPolicy drops this agent read and attributed: `namespace` is the refused pod's -- the source for `direction="egress"` (its egress policy refused), the destination for `"ingress"`; `policy` the NetworkPolicies isolating it in that direction, sorted and comma-separated; `rule` the rule of the pods' zone that dropped it, `<hook>/<index>` (`tc_ingress/1` the sender's egress check, `tc_ingress/2` the destination's ingress check at the sender, and `/3` its IPv6 twin on a dual-stack cluster, `tc_egress/2` the receiver's own ingress check, `/3` on a dual-stack cluster). Recorded drops only: at the rate's limit, more are dropped than recorded |
 | `f_drop_events_total` | counter | `result` (`recorded`, `suppressed`, `lost`) | the datapath's tally since the running policy was loaded: written to the ring, dropped past the rate without a record, and lost to a full ring. The three add up to every NetworkPolicy drop on the node; the tally restarts when a policy change is compiled |
 
+### Flow records
+
+Present with `flow-records` on (below).
+
+| metric | type | labels | meaning |
+|---|---|---|---|
+| `f_flows_total` | counter | `source_kind`, `source_namespace`, `destination_kind`, `destination_namespace`, `service`, `proto` | connections this agent read and named: each end's kind (`pod`, `node`, `external`) and namespace (a pod's, else empty), the Service the client addressed (`namespace/name`, empty for none) and the protocol. Recorded flows only: with `flow-sample` N about one in N, and past the rate none; `f_flow_records_total` has the whole count |
+| `f_service_flows_total` | counter | `namespace`, `service` | recorded connections to each Service |
+| `f_flow_records_total` | counter | `result` (`recorded`, `suppressed`, `lost`, `unsampled`) | the datapath's tally since the running policy was loaded: written to the ring, admitted past the rate without a record, lost to a full ring, left out by the sample. The four add up to every connection the node's pod veths admitted as new -- a new-connection rate whatever the sample and the rate; the tally restarts when a policy change is compiled |
+| `f_flow_export_total` | counter | `result` (`ok`, `failed`, `dropped`) | flows sent to the OTLP endpoint, refused or unanswered by it, and dropped from a full queue. Present only with `flow-otlp-endpoint` |
+
 ### Alerts worth having
 
 ```
@@ -182,6 +193,11 @@ increase(f_nat_events_total{event="refused"}[5m]) > 0
 increase(f_endpoint_spoofed_total[5m]) > 0
 # A namespace's pods are being refused (drop events on).
 sum by (namespace) (rate(f_policy_drops_total[5m])) > 1
+# New connections on a node, recorded or not (flow records on): a
+# scan or a connection storm shows here before anywhere else.
+sum by (instance) (rate(f_flow_records_total[1m])) > 1000
+# Flows are not reaching the collector.
+increase(f_flow_export_total{result!="ok"}[10m]) > 0
 ```
 
 ## Status
@@ -230,3 +246,61 @@ NetworkPolicy has no deny rule, so no one policy "dropped" the packet: the pod i
 **How it works.** The datapath writes one 72-byte record per recorded drop into a ring buffer (`fwl_drop_events`): the zone, the hook and the rule's index, the packet as the rules saw it, and the policy id -- the first 32 bits of the SHA-256 of the policy text the program was compiled from, a constant of the one shared helper every drop returns through (two instructions per object; the stack is unchanged). `fd` drains it every turn of its control loop, names each record from the running bundle (the zone, the rule's text and line, the veth and its identity) when the record's policy id is that bundle's (`policy_match: match`; `differs`: the rule is left unnamed; `unknown`: a record or bundle from before policy ids) and keeps the last 2048, which `fd`'s control socket hands out (opcode 29). The agent polls that every second, names both ends from its own view of the cluster (pod and node addresses, both families) and the policies from the NetworkPolicies it translates, keeps the last 2000 and serves them at `/drops` on the metrics port -- which is what `f-agent drops` reads. An address the agent cannot place (outside the cluster, or a pod already gone) is shown as the address.
 
 **Limits.** Records are per node: a drop is on the node whose veth made it. The rate is per node, not per pod, so one noisy pod can use the budget of a quiet one. `fd` and the agent keep events in memory only: a restart of either starts empty. A drop from a pod's veth whose policy is not a NetworkPolicy check (none today) is shown with direction `other`.
+
+## Seeing flows: which connections pods make
+
+Drops say what the policy refused. Flow records say what it allowed: every connection a pod's veth admits, **recorded once, as it opens**, with both ends named, the Service the client addressed, the rule that admitted it and the NetworkPolicies that allowed it -- on the node, as metrics, and in any OpenTelemetry collector. Off by default; with them off the policy `fd` runs is byte for byte the one it runs without them.
+
+**What it costs.** A connection is recorded by the packet that opens it -- the one whose admission makes the flow's conntrack entry -- so the packets of an established connection, either way, do nothing they did not do before: not a call, not a map access. A new connection pays one call and, while the second's budget lasts, a 96-byte record; measured in [performance.md](performance.md#flow-records-what-seeing-every-connection-costs): nothing per packet of an established connection, about 42 ns per recorded new one. The cost is in connection churn, and the rate and the sample bound it.
+
+**Turning them on.** In the `f-cni-config` ConfigMap, then `kubectl -n kube-system rollout restart ds/f` (the agent recompiles the policy once, with the pods' zone declared `flow_records`, `docs/FWL_V04_SPEC.md` § Flow records):
+
+```yaml
+data:
+  flow-records: "on"              # at most 100 records a second per node; or a number
+  flow-sample: "1"                # record one connection in N (default 1: every one)
+  flow-otlp-endpoint: "http://otel-collector.monitoring:4318"   # optional
+```
+
+With the chart: `--set flowRecords.enabled=true` (and `flowRecords.rate`, `flowRecords.sample`, `flowRecords.otlpEndpoint`), or the same `config.flow-*` keys; with kubectl f: `kubectl f install ... --set flow-records=on`.
+
+**The sample** keeps a connection by a hash of its addresses, ports and protocol, so it is the same connection on every node: both ends of a sampled connection between two nodes are recorded, and none of an unsampled one. A connection the sample leaves out spends nothing of the rate. **The rate** is the node's: past it a second's new connections are admitted all the same and counted (`f_flow_records_total{result="suppressed"}`).
+
+**Reading them.** Every node at once, merged by time, each line with the node that recorded it:
+
+```
+$ kubectl f flows --in demo --pod frontend-0
+flows-control-plane 2026-12-04T08:41:23Z  demo/frontend-0 -> demo/server-845bf7bfb6-fgvl7:80/tcp  allowed: egress open; ingress demo/server-from-frontend[0]  (rule tc_ingress/3)
+flows-worker        2026-12-04T08:41:23Z  demo/frontend-0 -> demo/server-845bf7bfb6-fgvl7:80/tcp  allowed: ingress demo/server-from-frontend[0]  (rule tc_egress/3)
+flows-control-plane 2026-12-04T08:41:23Z  demo/frontend-0 -> demo/server-845bf7bfb6-vtmbn:80/tcp  allowed: egress open; ingress demo/server-from-frontend[0]  (rule tc_ingress/3)
+flows-control-plane 2026-12-04T08:41:27Z  demo/frontend-0 -> demo/server-845bf7bfb6-vtmbn:80/tcp via svc demo/server:80 (10.96.165.205:80)  allowed: egress open; ingress demo/server-from-frontend[0]  (rule tc_ingress/3)
+flows-control-plane 2026-12-04T08:41:30Z  demo/frontend-0 -> 192.0.2.10:80/tcp  allowed: egress open  (rule tc_ingress/3)
+$ kubectl f flows --in demo --no-node -f      # follow; leave out the kubelet's probes
+$ kubectl f flows --service demo/server --json
+```
+
+That is `tests/e2e/kind_flows.py` on kind: a pod on the control-plane node to a server on the worker (recorded by both nodes), to a server on its own node (once), to the Service (the backend, and the Service it was addressed to), and to an address outside the cluster.
+
+On one node, from the agent: `kubectl -n kube-system exec <f pod> -c agent -- f-agent flows` (`--namespace`, `--pod`, `--service`, `--no-node`, `-n`, `-f`, `--json`):
+
+```
+$ kubectl -n kube-system exec f-bhxkk -c agent -- f-agent flows --namespace demo -n 3
+2026-12-04T08:41:22Z  node/flows-worker -> demo/server-845bf7bfb6-fgvl7:80/tcp  allowed: from this node itself, always allowed (kubelet probes)  (pods tc_egress rule 1, line 107)
+2026-12-04T08:41:23Z  demo/frontend-0 -> demo/server-845bf7bfb6-fgvl7:80/tcp  allowed: ingress demo/server-from-frontend[0]  (pods tc_egress rule 3, line 111)
+2026-12-04T08:41:24Z  node/flows-worker -> demo/server-845bf7bfb6-fgvl7:80/tcp  allowed: from this node itself, always allowed (kubelet probes)  (pods tc_egress rule 1, line 107)
+```
+
+Each line is one connection as it opened: the time; the source and the destination (a pod as `namespace/name`, a node as `node/<name>`, anything else as its address) with the destination port and protocol; for a connection to a Service, `via svc` with the Service, its port and the frontend the client addressed (the destination is then the backend the policy judged); `allowed:` the NetworkPolicies that allowed it, by direction -- `open` when no NetworkPolicy selects the pod in that direction (everything is allowed), else the policies with a rule that allows the connection, `[i]` the rule's index in the policy's `ingress` or `egress` list -- and the hook and rule of the compiled policy that admitted it. A connection admitted by the node's own rule (the node itself: the kubelet's probes, every period of every probe of every pod) says so instead of naming policies; `--no-node` leaves those out.
+
+**Where a connection is recorded.** On the node whose pod veth admitted it: a pod's own connection where it leaves (`tc_ingress`, the sender's veth, after its egress policy and the destination's ingress policy were checked there), and a connection from another node, the node itself or the outside where it is delivered (`tc_egress`, the receiver's veth, after its ingress policy). A connection between pods on two nodes is recorded twice, once by each node -- `kubectl f flows` shows both; one between pods of one node once, by the sender. A NodePort connection is recorded at the backend's veth with the NodePort as its Service.
+
+`--json` gives every field: both ends with their kind and address, the Service (`namespace`, `name`, `port`, `address`, `node_port`), `policies` (`{"egress": null | [{"policy": "ns/name", "rule": i}], "ingress": ...}`, `"?"` when the agent could not tell), `zone`, `hook`, `rule_index`, `rule_id`, `rule` (its text), `line`, `check` (what the rule is for, in the words `f-agent explain` uses), `policy_id` and `policy_match` (as for drops), the pod's veth, and `kubectl f flows` adds `node`.
+
+**Where the NetworkPolicies come from.** The datapath names the rule that admitted the connection: in the agent's policy, the last rule of the hook, after the checks that read the policy tables. Which NetworkPolicies those entries came from is the agent's to say, and it says it by NetworkPolicy's own semantics over its view of the cluster (the reference `oracle.Reference` the translation is tested against, not the translation itself), so a disagreement between the two -- a policy the agent has not yet put in force -- shows as `by none` rather than being hidden.
+
+**OpenTelemetry.** With `flow-otlp-endpoint`, every node's agent POSTs its flows to `<endpoint>/v1/logs`, OTLP/HTTP with the JSON encoding (no client library: the agent is the standard library), as log records: the body is the line above, the attributes OpenTelemetry's general ones where there is one (`source.address`, `source.port`, `destination.address`, `destination.port`, `network.transport`, `network.type`) and `f.*` where there is not (`f.source.namespace`, `f.source.pod`, `f.destination.*`, `f.service`, `f.service.address`, `f.service.port`, `f.direction`, `f.hook`, `f.rule`, `f.rule.id`, `f.check`, `f.policies.egress`, `f.policies.ingress`, `f.policy_match`), the resource `service.name: f-agent`, `service.version` and `k8s.node.name`. Any OTLP/HTTP receiver takes them -- the OpenTelemetry Collector's `otlp` receiver with `http` on 4318, Grafana Alloy, Loki's and most vendors' OTLP endpoints -- and from there they go wherever a collector sends logs. The agent runs on the host network, so the endpoint is an address the node can reach without cluster DNS: a Service's ClusterIP (the node's own sockets reach ClusterIPs through f's socket-level Services), a node port, or anything outside. Batches of at most 500 go every second; a collector that does not answer costs that batch, counted as `failed`, and at most 5000 wait.
+
+**How it works.** The datapath writes one 96-byte record per recorded connection into a ring buffer (`fwl_flow_events`), from the conntrack insert that made the connection's entry: the zone, hook and admitting rule, the packet as the rules saw it, the Service frontend read back from the Services translation's own reverse map, and the policy id. `fd` drains it every turn of its control loop, names each record from the running bundle (the zone, the rule's text and line, the veth and its identity) when the record's policy id is the running bundle's, and keeps the last 4096, which its control socket hands out (opcode 30). The agent polls that every second, names both ends and the Service from its own view of the cluster and the policies by NetworkPolicy's semantics, keeps the last 4000 for `/flows` on the metrics port -- which `f-agent flows` and `kubectl f flows` read -- and sends them on to the collector.
+
+**Limits.** Records are per node, and in memory only: a restart of `fd` or the agent starts empty; the collector is where history lives. The rate is the node's, not a pod's: a pod opening connections by the thousand can use the budget of the others, which is what the sample and `f_flow_records_total` are for. The kubelet's probes are connections too, one per probe period per probed container, and spend the budget like any other: on the kind check above, a node with two probed pods recorded about one a second of them. A connection is recorded when it opens; how long it lasted and how many bytes it carried are not recorded (the record is not updated, which is why it costs nothing after the first packet). UDP "connections" are conntrack's: a new 5-tuple opens one, so a DNS client using a new source port per query records every query. The Services translation's reverse map names a ClusterIP, external or LoadBalancer frontend, or a NodePort; a Service the agent no longer knows is shown by its frontend address.
+

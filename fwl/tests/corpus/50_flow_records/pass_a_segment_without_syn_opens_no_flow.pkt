@@ -1,0 +1,18 @@
+name: "a TCP segment with no SYN for an untracked flow is invalid, and opens nothing"
+# conntrack reads it as invalid, not new: the default admits it, but no
+# entry is made, so there is no flow to record.
+source_fw: |
+  endpoints pods { flow_records = on source_check = off }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  default allow
+
+hook: tc_ingress
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40000, dst_port=80, ack=true)
+
+expected:
+  bpf_action: allow
+  flow_records: []
+  flow_stats: {}

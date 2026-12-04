@@ -26,8 +26,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import drop_abi
+from . import flow_abi
 from . import log_abi
-from .interpreter import DropEvent, XdpAction
+from .interpreter import DropEvent, FlowRecord, XdpAction
 
 
 class BpfUnavailable(RuntimeError):
@@ -95,6 +96,11 @@ class RunResult:
   drop_deltas: dict[int, int] = field(default_factory=dict)
   # Each of those records' policy id (`drop_abi.policy_id`), in order.
   drop_policy_ids: list[int] = field(default_factory=list)
+  # Flow records: the `fwl_flow_events` records this run wrote, the
+  # `fwl_flow_stats` slots it moved, and each record's policy id.
+  flow_records: list[FlowRecord] = field(default_factory=list)
+  flow_deltas: dict[int, int] = field(default_factory=dict)
+  flow_policy_ids: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -669,6 +675,7 @@ def _load_and_run_seq(
   objs: list = []
   rb = None
   drop_rb = None
+  flow_rb = None
   try:
     for path in paths:
       objs.append(_open_onto(libbpf, path, objs[0] if objs else None,
@@ -717,6 +724,10 @@ def _load_and_run_seq(
     drop_events: list[DropEvent] = []
     drop_errors: list[str] = []
     drop_policies: list[int] = []
+    prev_flow = read_percpu_slots(libbpf, obj, b"fwl_flow_stats")
+    flow_records: list[FlowRecord] = []
+    flow_errors: list[str] = []
+    flow_policies: list[int] = []
     for i, packet in enumerate(packets):
       at = step_objects[i] if step_objects else 0
       obj = objs[at]
@@ -746,6 +757,11 @@ def _load_and_run_seq(
                                    drop_policies)
       del drop_events[:]
       del drop_policies[:]
+      if flow_rb is None:
+        flow_rb = _setup_flow_ring(libbpf, obj, flow_records, flow_errors,
+                                   flow_policies)
+      del flow_records[:]
+      del flow_policies[:]
       mark_out = None
       if step_cpus is not None:
         run_on_cpu(step_cpus[i])
@@ -772,6 +788,15 @@ def _load_and_run_seq(
       drop_deltas = {k: v - prev_drop.get(k, 0) for k, v in drop.items()
                      if v - prev_drop.get(k, 0)}
       prev_drop = drop
+      if flow_rb:
+        libbpf.ring_buffer__consume(flow_rb)
+      if flow_errors:
+        raise RuntimeError(
+          "fwl_flow_events record rejected: " + flow_errors[0])
+      flow = read_percpu_slots(libbpf, obj, b"fwl_flow_stats")
+      flow_deltas = {k: v - prev_flow.get(k, 0) for k, v in flow.items()
+                     if v - prev_flow.get(k, 0)}
+      prev_flow = flow
 
       counter_deltas: dict[int, int] = {}
       if counter_slots > 0:
@@ -826,6 +851,9 @@ def _load_and_run_seq(
         drop_events=list(drop_events),
         drop_deltas=drop_deltas,
         drop_policy_ids=list(drop_policies),
+        flow_records=list(flow_records),
+        flow_deltas=flow_deltas,
+        flow_policy_ids=list(flow_policies),
       ))
     return results
   finally:
@@ -833,6 +861,8 @@ def _load_and_run_seq(
       libbpf.ring_buffer__free(rb)
     if drop_rb:
       libbpf.ring_buffer__free(drop_rb)
+    if flow_rb:
+      libbpf.ring_buffer__free(flow_rb)
     for o in reversed(objs):
       libbpf.bpf_object__close(o)
 
@@ -1050,6 +1080,43 @@ def _setup_drop_ring(libbpf, obj, events, errors, policies=None):
     return 0
 
   _setup_drop_ring._active_cb = callback  # type: ignore[attr-defined]
+  rb = libbpf.ring_buffer__new(fd, callback, None, None)
+  return rb or None
+
+
+def _setup_flow_ring(libbpf, obj, records, errors, policies=None):
+  """A ring buffer consumer for `fwl_flow_events`, or None when the
+  object has none; as `_setup_drop_ring`, with the shared `flow_abi`
+  decoder."""
+  bpf_map = libbpf.bpf_object__find_map_by_name(obj, b"fwl_flow_events")
+  if not bpf_map:
+    return None
+  fd = libbpf.bpf_map__fd(bpf_map)
+
+  @_RING_BUFFER_SAMPLE_FN
+  def callback(ctx, data, size):
+    raw = ctypes.string_at(data, min(size, flow_abi.SIZE))
+    try:
+      ev = flow_abi.decode(raw)
+    except flow_abi.FlowAbiError as exc:
+      errors.append(str(exc))
+      return 0
+    rule = ev["rule_index"]
+    if policies is not None:
+      policies.append(ev["policy_id"])
+    records.append(FlowRecord(
+      zone=f"0x{ev['zone_id']:08X}",
+      hook=flow_abi.HOOK_NAMES.get(ev["hook"], str(ev["hook"])),
+      rule="default" if rule == flow_abi.RULE_DEFAULT else rule,
+      family=ev["family"],
+      proto=flow_abi.proto_name(ev["proto"]) if ev["family"] else "0",
+      src=ev["src"], dst=ev["dst"],
+      src_port=ev["src_port"], dst_port=ev["dst_port"],
+      service=ev["service"],
+    ))
+    return 0
+
+  _setup_flow_ring._active_cb = callback  # type: ignore[attr-defined]
   rb = libbpf.ring_buffer__new(fd, callback, None, None)
   return rb or None
 
