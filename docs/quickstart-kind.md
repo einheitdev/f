@@ -379,12 +379,13 @@ kubectl f policy test web-guard.yaml
 
 ```text
 kubectl f policy test: checking in ghcr.io/einheitdev/f-compiler:0.12.0 ...
+...
 PASS  FirewallPolicy web-guard
   pass  four connections in a second ban the source
   @tc_egress(pods): 2 rules in the node's policy
 ```
 
-The first run pulls the compiler image (`ghcr.io/einheitdev/f-compiler:0.12.0`, about 850 MB) with docker, and runs the check in it with no network and no cluster. A policy whose logic does not match its tests is refused. Try a limit of 5 instead of 3:
+The first run pulls the compiler image (`ghcr.io/einheitdev/f-compiler:0.12.0`, about 850 MB) with docker, whose progress lines come before the result, and runs the check in it with no network and no cluster. A policy whose logic does not match its tests is refused. Try a limit of 5 instead of 3:
 
 ```sh
 sed 's/rate_limit(3/rate_limit(5/' web-guard.yaml | kubectl f policy test -
