@@ -70,12 +70,15 @@ auto RecordReload(ReloadStats& stats, const ReloadOutcome& outcome,
 /// `fctl status`'s `reloads` section.
 auto ReloadStatsToJson(const ReloadStats& stats) -> nlohmann::json;
 
-/// `fwl_svc_stats` slot names, in slot order. The seventh, `filtered`,
-/// exists only in a bundle some frontend of which names origins; a
-/// map's size says which.
+/// `fwl_svc_stats` slot names, in slot order. A bundle through 0.12 has
+/// six, or seven with `filtered` where some frontend names origins; a
+/// later one always has nine: `filtered` (0 without origins), then
+/// `moved` (a flow given another source port because its 4-tuple at the
+/// backend was a live flow's) and `clash` (no port was free, and the
+/// tuple was taken). A map's size says which.
 inline constexpr const char* kSvcStatNames[] = {
-    "translated", "selected", "no_backend", "reversed",
-    "hairpin",    "error",    "filtered"};
+    "translated", "selected", "no_backend", "reversed", "hairpin",
+    "error",      "filtered", "moved",      "clash"};
 
 /// `fwl_sock_stats` slot names, in slot order.
 inline constexpr const char* kSockStatNames[] = {

@@ -89,7 +89,10 @@ CATALOGUE = {
                               "new flow), no_backend, reversed (a reply "
                               "translated back), hairpin, error, filtered "
                               "(refused by loadBalancerSourceRanges or "
-                              "externalTrafficPolicy: Local)."),
+                              "externalTrafficPolicy: Local), moved (a "
+                              "flow given another source port, its "
+                              "4-tuple at the backend a live flow's), "
+                              "clash (no port free: the tuple taken)."),
   "f_socket_lb_total": (COUNTER, "What the socket-level Services "
                         "programs did for the node's own sockets, by "
                         "event."),
