@@ -475,9 +475,14 @@ def _join(tokens, renames):
   out = []
   for i, t in enumerate(tokens):
     value = str(t)
-    scoped = i >= 2 and tokens[i - 1].type == "EQUAL" and (
-      tokens[i - 2].type == "SCOPE")
-    if t.type == "IDENTIFIER" and value in renames and not scoped:
+    # A rate_limit option is no name of the policy's: neither `scope=`'s
+    # value nor `precision=` and its value, whatever the policy calls
+    # its tables and counters.
+    option = i >= 2 and tokens[i - 1].type == "EQUAL" and (
+      tokens[i - 2].type == "SCOPE" or str(tokens[i - 2]) == "precision")
+    option = option or (value == "precision" and i + 1 < len(tokens)
+                        and tokens[i + 1].type == "EQUAL")
+    if t.type == "IDENTIFIER" and value in renames and not option:
       value = renames[value]
     out.append(value)
   return " ".join(out)

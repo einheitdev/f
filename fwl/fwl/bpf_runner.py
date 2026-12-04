@@ -415,6 +415,7 @@ def run_sequence(
   others: list[str] | None = None,
   step_objects: list[int] | None = None,
   shared: frozenset[str] = frozenset(),
+  step_cpus: list[int] | None = None,
 ) -> list[RunResult]:
   """Compile + load `c_source` once and run each packet in order.
 
@@ -437,22 +438,48 @@ def run_sequence(
   one's maps whose names are in `shared`, as `fd` loads a zone's two
   objects onto one pinned map of each such name, so state one program
   writes is what the other reads.
+
+  `step_cpus[i]`, when given, is the CPU packet `i` runs on, counted
+  within the CPUs this process may run on (0 the first of them). XDP's
+  BPF_PROG_TEST_RUN refuses BPF_F_TEST_RUN_ON_CPU, and runs on the
+  calling thread's CPU, so the thread is moved there before the run:
+  the only way a sequence can meet a per-CPU map's other copies, which
+  is what tells a budget kept per CPU from one kept for every CPU.
+  Raises BpfUnavailable when the process may not run on that many.
   """
   if not _can_load_bpf():
     raise BpfUnavailable(
       "kernel BPF load unavailable: not root and "
       "unprivileged_bpf_disabled is set"
     )
+  real_cpus = _step_cpus(step_cpus)
   sources = [c_source, *(others or ())]
   with contextlib.ExitStack() as stack, pinned_to_one_cpu():
     paths = [stack.enter_context(compile_c(src)).obj_path
              for src in sources]
     args = (paths, packets, map_init or {}, counter_slots, has_log,
-            step_map_ops, None, step_objects, shared)
+            step_map_ops, None, step_objects, shared, real_cpus)
     # As `run_full`: a FIB lookup reads the namespace the run is in.
     if any(asks_the_fib(src) for src in sources):
       return in_private_netns(_load_and_run_seq, args, [])
     return _load_and_run_seq(*args)
+
+
+def _step_cpus(step_cpus: list[int] | None) -> list[int] | None:
+  """The real CPU numbers of a sequence's `step_cpus` (see run_sequence).
+
+  None when no step names one. Each index is taken within the CPUs this
+  process may run on, in ascending order.
+  """
+  if not step_cpus or not any(step_cpus):
+    return None
+  allowed = sorted(os.sched_getaffinity(0))
+  need = max(step_cpus) + 1
+  if need > len(allowed):
+    raise BpfUnavailable(
+      f"the sequence runs on {need} CPUs and this process may run on "
+      f"{len(allowed)}")
+  return [allowed[c] for c in step_cpus]
 
 
 @contextlib.contextmanager
@@ -479,6 +506,16 @@ def pinned_to_one_cpu():
     yield
   finally:
     os.sched_setaffinity(0, before)
+
+
+def run_on_cpu(cpu: int) -> None:
+  """Move the calling thread to `cpu` alone, before a test run.
+
+  `sched_setaffinity` of the calling thread migrates it before it
+  returns, so the BPF_PROG_TEST_RUN that follows executes there. A
+  seam: the planted-defect tests replace it with one that stays put.
+  """
+  os.sched_setaffinity(0, {cpu})
 
 
 def num_possible_cpus() -> int:
@@ -612,6 +649,7 @@ def _load_and_run_seq(
   mark: int | None = None,
   step_objects: list[int] | None = None,
   shared: frozenset[str] = frozenset(),
+  step_cpus: list[int] | None = None,
 ) -> list[RunResult]:
   """Load `obj_path` once and BPF_PROG_RUN each packet in order.
 
@@ -623,7 +661,8 @@ def _load_and_run_seq(
 
   `obj_path` may be a list: the objects of one zone, the later ones
   loaded onto the first one's `shared` maps, and packet `i` run through
-  object `step_objects[i]` (0 when not given).
+  object `step_objects[i]` (0 when not given), on CPU `step_cpus[i]`
+  (a real CPU number; the caller's affinity when not given).
   """
   libbpf = _open_libbpf()
   paths = obj_path if isinstance(obj_path, list) else [obj_path]
@@ -708,6 +747,8 @@ def _load_and_run_seq(
       del drop_events[:]
       del drop_policies[:]
       mark_out = None
+      if step_cpus is not None:
+        run_on_cpu(step_cpus[i])
       if mark is not None:
         action, out_packet, mark_out = bpf_prog_test_run_mark(
           prog_fd, packet, mark)
@@ -1219,6 +1260,111 @@ def bpf_prog_test_run_mark(
   out = bytes(data_out[:attr.data_size_out])
   (mark_out,) = struct.unpack_from("<I", bytes(ctx_out), _SKB_MARK_OFFSET)
   return tc_verdict(ctypes.c_int32(attr.retval).value), out, mark_out
+
+
+def test_run_repeat(prog_fd: int, packet: bytes, repeat: int) -> int:
+  """BPF_PROG_TEST_RUN of `packet` `repeat` times on the calling CPU.
+
+  Returns the kernel's mean duration of one run, in nanoseconds. The
+  verdict is not read: a caller of this wants what the runs did to the
+  maps, or what they cost.
+  """
+  libc = ctypes.CDLL("libc.so.6", use_errno=True)
+  libc.syscall.restype = ctypes.c_long
+  data_in = (ctypes.c_ubyte * len(packet)).from_buffer_copy(packet)
+  data_out = (ctypes.c_ubyte * max(len(packet) + 256, 1500))()
+  attr = _BpfAttrTestRun(
+    prog_fd=prog_fd, retval=0, data_size_in=len(packet),
+    data_size_out=len(data_out), data_in=ctypes.addressof(data_in),
+    data_out=ctypes.addressof(data_out), repeat=repeat, duration=0,
+    ctx_size_in=0, ctx_size_out=0, ctx_in=0, ctx_out=0, flags=0, cpu=0,
+    batch_size=0,
+  )
+  rc = libc.syscall(_NR_BPF, _BPF_PROG_TEST_RUN, ctypes.byref(attr),
+                    ctypes.sizeof(attr))
+  if rc < 0:
+    err = ctypes.get_errno()
+    raise OSError(err, f"BPF_PROG_TEST_RUN failed: errno={err}")
+  return attr.duration
+
+
+@dataclass(frozen=True)
+class ParallelResult:
+  """What `run_parallel` measured.
+
+  `counter_totals` is each counter slot summed over every CPU after
+  all the runs; `ns_per_run` the kernel's mean cost of one run on each
+  CPU used, by CPU index (0 the first of them).
+  """
+  counter_totals: dict[int, int]
+  ns_per_run: dict[int, int]
+
+
+def run_parallel(
+  c_source: str,
+  packet: bytes | list[bytes],
+  n_cpus: int,
+  repeat: int,
+  map_init: dict[str, dict[bytes, bytes]] | None = None,
+  counter_slots: int = 0,
+) -> ParallelResult:
+  """Run one loaded program on `n_cpus` CPUs AT ONCE, `repeat` times each.
+
+  One thread per CPU, each moved to its CPU and released together, so
+  the CPUs really do race on the program's maps -- what a sequence,
+  one packet at a time, can never do. That is the test a shared
+  counter has to pass: N CPUs spending one budget concurrently must
+  spend exactly that budget, and a per-CPU one N of them.
+
+  `packet` is every CPU's, or a list holding each CPU's own (to race
+  on different keys rather than one). The CPUs are the first `n_cpus`
+  this process may run on. Raises
+  BpfUnavailable when there are fewer, or BPF cannot be loaded.
+  """
+  import threading
+  if not _can_load_bpf():
+    raise BpfUnavailable(
+      "kernel BPF load unavailable: not root and "
+      "unprivileged_bpf_disabled is set")
+  allowed = sorted(os.sched_getaffinity(0))
+  if n_cpus > len(allowed):
+    raise BpfUnavailable(
+      f"{n_cpus} CPUs asked for and this process may run on "
+      f"{len(allowed)}")
+  packets = packet if isinstance(packet, list) else [packet] * n_cpus
+  libbpf = _open_libbpf()
+  with compile_c(c_source) as compiled:
+    obj = _open_onto(libbpf, compiled.obj_path, None, frozenset())
+    try:
+      for map_name, entries in (map_init or {}).items():
+        _populate_map(libbpf, obj, map_name, entries)
+      prog_fd, _ = _resolve_entry_prog(libbpf, obj)
+      gate = threading.Barrier(n_cpus)
+      costs: dict[int, int] = {}
+      errors: list[BaseException] = []
+
+      def worker(index: int) -> None:
+        try:
+          os.sched_setaffinity(0, {allowed[index]})
+          gate.wait()
+          costs[index] = test_run_repeat(prog_fd, packets[index], repeat)
+        except BaseException as exc:  # pylint: disable=broad-except
+          errors.append(exc)
+          gate.abort()
+
+      threads = [threading.Thread(target=worker, args=(i,))
+                 for i in range(n_cpus)]
+      for t in threads:
+        t.start()
+      for t in threads:
+        t.join()
+      if errors:
+        raise errors[0]
+      totals = (_read_counter_totals(libbpf, obj, counter_slots)
+                if counter_slots else {})
+    finally:
+      libbpf.bpf_object__close(obj)
+  return ParallelResult(counter_totals=totals, ns_per_run=costs)
 
 
 def _bpf_prog_test_run(prog_fd: int, packet: bytes) -> XdpAction:

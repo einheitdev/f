@@ -151,9 +151,18 @@ rule          : action ("if" condition)? modifier?
 // deliberately NOT a reserved word, so no existing policy that uses it
 // as a counter/zone/interface name changes meaning. The parser rejects
 // any identifier other than `global` with a typed error.
-modifier      : "limited" "by" "rate_limit" "(" INTEGER "," "per" "=" RL_FIELD rl_scope? ")"
+//
+// § 6.7 `precision=`: both the option's name and its value are plain
+// IDENTIFIERs, checked by the parser, so neither `precision` nor
+// `exact` / `per_cpu` becomes a reserved word. The options come in
+// either order, each at most once (the parser refuses a repeat).
+modifier      : "limited" "by" "rate_limit" "(" INTEGER "," "per" "=" RL_FIELD rl_option* ")"
+
+rl_option     : rl_scope | rl_precision
 
 rl_scope      : "," "scope" "=" (ZONE | IDENTIFIER)
+
+rl_precision  : "," IDENTIFIER "=" IDENTIFIER
 
 RL_FIELD.10   : "src_ip" | "dst_ip" | "src_port" | "dst_port"
 
@@ -308,7 +317,7 @@ ipv6_cidr_list : "[" IPV6_CIDR ("," IPV6_CIDR)* "]"
 
 geoip_call    : GEOIP "(" CC_CODE ("," CC_CODE)* ")"
 
-rate_limit_call : "rate_limit" "(" INTEGER "," "per" "=" RL_FIELD ")"
+rate_limit_call : "rate_limit" "(" INTEGER "," "per" "=" RL_FIELD rl_precision? ")"
 
 scalar_expr   : condition
 

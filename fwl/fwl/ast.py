@@ -524,11 +524,26 @@ class RlScope(Enum):
   GLOBAL = "global"
 
 
+class RlPrecision(Enum):
+  """How a `rate_limit` bucket is counted across CPUs (§ 6.7 `precision=`).
+
+  EXACT — one counter per bucket key for every CPU, read and written
+    under a lock, so the budget is N per second per key on the whole
+    machine. The default.
+  PER_CPU — one counter per bucket key on each CPU, no lock and no
+    shared cache line, so the budget is N per second per key per CPU
+    that handles the traffic. What every policy got before `precision=`
+    existed; kept for flood guards at line rate.
+  """
+  EXACT = "exact"
+  PER_CPU = "per_cpu"
+
+
 # RateLimit is mutable so the analyzer can fill `global_slot` post-parse,
 # mirroring the GeoIp / RateLimitCall call_index convention.
 @dataclass
 class RateLimit:
-  """`rate_limit(<N>, per=<field>[, scope=...])` modifier.
+  """`rate_limit(<N>, per=<field>[, scope=...][, precision=...])`.
 
   FWL_V01_SPEC.md:266 for the base form, FWL_V04_SPEC.md § 6.7 for
   `scope=`.
@@ -546,6 +561,9 @@ class RateLimit:
   a GLOBAL-scoped rule; -1 for ZONE-scoped ones. Rules that are
   structurally identical share a slot, which is what makes one rule
   written into several zones one bucket.
+  `precision` says whether the count is one for every CPU (EXACT, the
+  default) or one per CPU; `precision_explicit` whether the author
+  wrote `precision=`, which only the source renderers read.
   """
   threshold: int
   per_field: str
@@ -553,6 +571,8 @@ class RateLimit:
   scope: RlScope = RlScope.ZONE
   scope_explicit: bool = False
   global_slot: int = -1
+  precision: RlPrecision = RlPrecision.EXACT
+  precision_explicit: bool = False
 
 
 @dataclass(frozen=True)
@@ -720,12 +740,15 @@ class RateLimitCall:
   FWL_V02_SPEC.md, this primary form is bool-valued: true when the
   bucket for the per-field bucket key is at or above the threshold.
   call_index is assigned by the analyzer in source-order, mirroring
-  Tier 1 rate_limit's per-rule-idx slot allocation.
+  Tier 1 rate_limit's per-rule-idx slot allocation. `precision` is the
+  modifier's (RlPrecision), and defaults the same way.
   """
   threshold: int
   per_field: str
   span: Span
   call_index: int = -1
+  precision: RlPrecision = RlPrecision.EXACT
+  precision_explicit: bool = False
 
 
 @dataclass(frozen=True)

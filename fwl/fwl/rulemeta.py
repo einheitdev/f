@@ -205,6 +205,8 @@ def render_modifier(mod: ast.RateLimit) -> str:
   scope = ""
   if mod.scope is not ast.RlScope.ZONE:
     scope = f", scope={mod.scope.value}"
+  if mod.precision is not ast.RlPrecision.EXACT:
+    scope += f", precision={mod.precision.value}"
   return (f"rate_limit({mod.threshold}, per={mod.per_field}"
           f"{scope})")
 

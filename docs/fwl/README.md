@@ -16,7 +16,7 @@ Every policy on these pages compiles. If one does not, that is a bug in the page
 | 4 | Write stateful policy — `established`, and why `related` is not optional | [04-stateful.md](04-stateful.md) |
 | 5 | Find out what your policy is doing — `count` and `log` | [05-observability.md](05-observability.md) |
 | 6 | Build a real gateway — `masquerade`, `snat`, `dnat`, port forwarding | [06-nat.md](06-nat.md) |
-| 7 | Survive a flood — `rate_limit`, `scope=`, and the per-CPU caveat | [07-rate-limiting.md](07-rate-limiting.md) |
+| 7 | Survive a flood — `rate_limit`, `scope=` and `precision=` | [07-rate-limiting.md](07-rate-limiting.md) |
 | 8 | Share logic between zones — helpers, Tier 2, and what the splitter does | [08-advanced.md](08-advanced.md) |
 | 9 | Allow egress to DNS names by what clients were told — `observe dns_responses` | [09-dns-observed.md](09-dns-observed.md) |
 

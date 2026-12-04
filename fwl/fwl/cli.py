@@ -62,6 +62,8 @@ def _format_program(p: ast.Program) -> str:
         scope = ""
         if rule.modifier.scope is not ast.RlScope.ZONE:
           scope = f", scope={rule.modifier.scope.value}"
+        if rule.modifier.precision is not ast.RlPrecision.EXACT:
+          scope += f", precision={rule.modifier.precision.value}"
         parts.append(
           f"limited by rate_limit({rule.modifier.threshold}, "
           f"per={rule.modifier.per_field}{scope})"

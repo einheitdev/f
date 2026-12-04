@@ -1,0 +1,30 @@
+name: "exact (the default): three SYNs on three CPUs spend one budget"
+# The default counts once for every CPU. The fourth SYN arrives on a
+# fourth CPU, whose own count would be 0, and is dropped all the same:
+# the bucket already holds three. Per CPU, every step here would pass.
+source_fw: |
+  @xdp(eth0)
+  drop if pkt.proto == tcp and pkt.dst_port == 22
+       limited by rate_limit(3, per=src_ip)
+  default allow
+sequence:
+  - name: syn on cpu 0 -- bucket 0
+    cpu: 0
+    builder: tcp(src_ip="203.0.113.7", dst_ip="10.0.0.2", src_port=40000, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: syn on cpu 1 -- bucket 1
+    cpu: 1
+    builder: tcp(src_ip="203.0.113.7", dst_ip="10.0.0.2", src_port=40001, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: syn on cpu 2 -- bucket 2
+    cpu: 2
+    builder: tcp(src_ip="203.0.113.7", dst_ip="10.0.0.2", src_port=40002, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: syn on cpu 3 -- bucket 3, the budget is spent
+    cpu: 3
+    builder: tcp(src_ip="203.0.113.7", dst_ip="10.0.0.2", src_port=40003, dst_port=22, syn=true)
+    expected: { bpf_action: drop }
+  - name: back on cpu 0 -- still spent
+    cpu: 0
+    builder: tcp(src_ip="203.0.113.7", dst_ip="10.0.0.2", src_port=40004, dst_port=22, syn=true)
+    expected: { bpf_action: drop }

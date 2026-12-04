@@ -956,17 +956,65 @@ class _ToAst(Transformer):
   def modifier(self, children) -> ast.RateLimit:
     threshold_tok, field_tok = children[0], children[1]
     scope = ast.RlScope.ZONE
-    explicit = False
-    if len(children) > 2:
-      scope = children[2]
-      explicit = True
+    precision = ast.RlPrecision.EXACT
+    seen: set[str] = set()
+    for option in children[2:]:
+      name = ("scope" if isinstance(option, ast.RlScope)
+              else "precision")
+      if name in seen:
+        raise FwlException(FwlError(
+          category="semantic",
+          message=f"rate_limit {name}= given twice",
+          span=_span(threshold_tok),
+        ))
+      seen.add(name)
+      if name == "scope":
+        scope = option
+      else:
+        precision = option
     return ast.RateLimit(
       threshold=_parse_int(str(threshold_tok)),
       per_field=str(field_tok),
       span=_span(threshold_tok),
       scope=scope,
-      scope_explicit=explicit,
+      scope_explicit="scope" in seen,
+      precision=precision,
+      precision_explicit="precision" in seen,
     )
+
+  def rl_option(self, children):
+    (option,) = children
+    return option
+
+  def rl_precision(self, children) -> "ast.RlPrecision":
+    """`, precision=<exact|per_cpu>` (§ 6.7).
+
+    Both tokens are IDENTIFIERs in the grammar, so that none of the
+    three words is reserved; the option's name and its two values are
+    checked here, with messages that name what is accepted.
+    """
+    name_tok, value_tok = children
+    if str(name_tok) != "precision":
+      raise FwlException(FwlError(
+        category="syntax",
+        message=(
+          f"rate_limit takes per=, scope= and precision=, "
+          f"not '{name_tok}='"
+        ),
+        span=_span(name_tok),
+      ))
+    text = str(value_tok)
+    try:
+      return ast.RlPrecision(text)
+    except ValueError:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"rate_limit precision= must be exact or per_cpu, "
+          f"not '{text}'"
+        ),
+        span=_span(value_tok),
+      )) from None
 
   def rl_scope(self, children) -> "ast.RlScope":
     """`, scope=<zone|global>` (v0.4 § 6.7).
@@ -1624,12 +1672,17 @@ class _ToAst(Transformer):
     return ast.ListLiteral(items=items, span=items[0].span)
 
   def rate_limit_call(self, children) -> ast.RateLimitCall:
-    """`rate_limit(N, per=<field>)` as a Tier 2 condition primary."""
-    threshold_tok, field_tok = children
+    """`rate_limit(N, per=<field>[, precision=...])`, a Tier 2 primary."""
+    threshold_tok, field_tok = children[0], children[1]
+    precision = ast.RlPrecision.EXACT
+    if len(children) > 2:
+      precision = children[2]
     return ast.RateLimitCall(
       threshold=_parse_int(str(threshold_tok)),
       per_field=str(field_tok),
       span=_span(threshold_tok),
+      precision=precision,
+      precision_explicit=len(children) > 2,
     )
 
   # --- Tier 2 statements ---

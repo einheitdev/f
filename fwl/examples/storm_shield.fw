@@ -41,7 +41,10 @@ drop if pkt.proto == udp
 # drop if pkt.dst_ip == 10.1.255.255
 
 # --- flood guard for whatever unicast noise remains ---
-drop limited by rate_limit(2000, per=src_ip)
+# Counted per CPU (2000/s on each receive CPU): an order of magnitude at
+# line rate, where one source flooding every queue must not make the
+# CPUs wait on one shared count. As every limit was until 0.11.
+drop limited by rate_limit(2000, per=src_ip, precision=per_cpu)
 
 # --- replies to testnet-initiated flows only; nothing else exists ---
 # `related` is not optional here. An ICMP error carries no ports, so it

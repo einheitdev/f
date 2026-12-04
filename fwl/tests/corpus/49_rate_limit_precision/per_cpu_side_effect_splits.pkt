@@ -1,0 +1,25 @@
+name: "precision=per_cpu on a counted side effect: one budget per CPU"
+# The same steps as exact_side_effect_spans_cpus: each CPU's first
+# packet goes uncounted.
+source_fw: |
+  @xdp(eth0)
+  count over if pkt.proto == tcp and pkt.dst_port == 22
+       limited by rate_limit(1, per=src_ip, precision=per_cpu)
+  default allow
+sequence:
+  - name: cpu 0 -- cpu 0 holds 0
+    cpu: 0
+    builder: tcp(src_ip="203.0.113.7", dst_ip="10.0.0.2", src_port=40000, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: cpu 1 -- cpu 1 holds 0
+    cpu: 1
+    builder: tcp(src_ip="203.0.113.7", dst_ip="10.0.0.2", src_port=40001, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: cpu 2 -- cpu 2 holds 0
+    cpu: 2
+    builder: tcp(src_ip="203.0.113.7", dst_ip="10.0.0.2", src_port=40002, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: cpu 1 -- cpu 1 holds 1, counted
+    cpu: 1
+    builder: tcp(src_ip="203.0.113.7", dst_ip="10.0.0.2", src_port=40003, dst_port=22, syn=true)
+    expected: { bpf_action: allow, counter_changes: { over: 1 } }

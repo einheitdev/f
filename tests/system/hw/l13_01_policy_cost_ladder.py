@@ -18,7 +18,8 @@ and the difference between two rungs is that construct's price.
   2  + conntrack lookup            — a hash probe per packet
   3  + masquerade                  — NAT rewrite and its table
   4  + geoip                       — an LPM trie probe
-  5  + rate_limit                  — a per-CPU map read/modify/write
+  5  + rate_limit                  — a bucket read/modify/write (exact,
+                                     the default; see 07-rate-limiting)
 
 ## What this measures, and what it does not
 
@@ -121,7 +122,7 @@ drop if pkt.src_ip in geoip(RU, CN, KP)
 allow if conntrack(pkt).state == established
 default allow
 '''),
-  ('rate_limit', 'a per-CPU bucket read/modify/write', '''
+  ('rate_limit', 'a bucket read/modify/write (precision=exact)', '''
 zone wan = [{recv}]
 
 @xdp(wan)
