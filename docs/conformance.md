@@ -44,6 +44,8 @@ Everything else in scope runs, including the specs for limits f documents, so th
 
 ## Results
 
+**Direct server return** (branch `xdp-nodeport`, run 2026-12-04): Kubernetes v1.37.0, no kube-proxy, `--dual-stack`, natively routed, images built as the release workflow builds them (`ci/build.py image`, `f:xdpnp` / `f-compiler:xdpnp` at the branch before its rebase onto `be8f5cc`). With `nodeport-mode: dsr` (both nodes annotated `f.einheit.dev/dsr: on`): NetworkPolicy 46/0, Services 47/0, DualStack 22/0. Then on the same cluster with the key removed and the DaemonSet rolled out (both annotations taken away): 46/0, 47/0, 22/0. `tests/e2e/kind_dsr.py` on the DSR cluster: 5/5 -- a container on kind's network that is no node, through a `Cluster` NodePort on the control-plane node to a backend on the worker, seen by the backend as itself over TCP and UDP, answered from the NodePort; IPv6 seen as the node (snat). Skipped as in the runs below.
+
 Run 2026-12-04, the 0.11.0 release check: master at `665582e` (incremental translation in f-agent; `rate_limit` exact by default) with the version set to 0.11.0 (branch `rel0110`), Kubernetes v1.37.0, no kube-proxy, with **images built as the release workflow builds them** (`ci/build.py image`, amd64), `f:0110rc` and `f-compiler:0110rc`.
 
 | cluster | NetworkPolicy | Services | DualStack |
