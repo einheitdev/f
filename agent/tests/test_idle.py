@@ -73,8 +73,19 @@ def test_a_pass_with_nothing_changed_translates_nothing(idle):
   assert a.stats.counter("checks") == 5
   assert a.stats.gauge("last_sync_seconds") is not None
 
-def test_any_informer_event_is_a_full_pass(idle):
+def test_any_informer_event_is_a_pass(idle):
   a = idle.a
+  a.step(inputs(a))
+  a.store.apply(("MODIFIED", "namespaces", {
+    "metadata": {"name": "web", "labels": {"team": "a"}}}))
+  # A pass, of the change alone (incremental.py): no whole translation.
+  assert a.step(inputs(a)) == "incremental"
+  assert len(idle.translated) == 1
+  assert a.step(inputs(a)) == "check"
+
+def test_any_informer_event_is_a_full_pass_without_the_engine(idle):
+  a = idle.a
+  a.engine = None
   a.step(inputs(a))
   a.store.apply(("MODIFIED", "namespaces", {
     "metadata": {"name": "web", "labels": {"team": "a"}}}))
@@ -82,7 +93,7 @@ def test_any_informer_event_is_a_full_pass(idle):
   assert len(idle.translated) == 2
   assert a.step(inputs(a)) == "check"
 
-def test_a_record_written_by_f_cni_is_a_full_pass(idle):
+def test_a_record_written_by_f_cni_is_a_pass(idle):
   a = idle.a
   a.step(inputs(a))
   with open(os.path.join(a.args.record_dir, "fp1.json"), "w",
@@ -90,7 +101,7 @@ def test_a_record_written_by_f_cni_is_a_full_pass(idle):
     json.dump({"hostInterface": "fp1", "address": "10.244.1.11",
                "mac": "02:00:00:00:00:03", "namespace": "web",
                "pod": "p1"}, fh)
-  assert a.step(inputs(a)) == "full"
+  assert a.step(inputs(a)) == "incremental"
   assert "fp1" in idle.fd.endpoints
 
 def test_a_full_pass_runs_every_full_resync_all_the_same(idle):
@@ -113,7 +124,7 @@ def test_endpoints_an_fd_restart_dropped_are_attached_again(idle):
   # do not.
   idle.fd.endpoints.clear()
   idle.fd.calls.clear()
-  assert a.step(inputs(a)) == "full"
+  assert a.step(inputs(a)) == "incremental"
   assert ("attach", "fp0", ident, True) in idle.fd.calls
   assert a.step(inputs(a)) == "check"
 
@@ -122,7 +133,7 @@ def test_an_endpoint_with_another_identity_is_put_right(idle):
   a.step(inputs(a))
   ident = idle.fd.endpoints["fp0"]["ident"]
   idle.fd.endpoints["fp0"]["ident"] = ids.INIT
-  assert a.step(inputs(a)) == "full"
+  assert a.step(inputs(a)) == "incremental"
   assert idle.fd.endpoints["fp0"]["ident"] == ident
 
 def test_the_check_rewrites_a_removed_cni_configuration(idle):

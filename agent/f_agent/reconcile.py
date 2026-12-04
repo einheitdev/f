@@ -293,6 +293,12 @@ class Reconciler:
     # canonical form, kept from the last pass so that a pass parses
     # only the entries that are new (_want).
     self._norms = {}
+    # The version (incremental.Engine) of the plan whose tables fd's
+    # hold exactly, every one: a plan whose deltas are from it is
+    # written as those deltas alone. None: diff every table.
+    self.synced = None
+    # Whether the last write_tables wrote deltas rather than diffs.
+    self.wrote_deltas = False
 
   # -- What the plan wants ---------------------------------------------------
 
@@ -344,6 +350,7 @@ class Reconciler:
     record = os.path.join(self.paths.state_dir, "loaded.json")
     self.loaded = None
     self.have = {}
+    self.synced = None
     try:
       with open(manifest, encoding="utf-8") as fh:
         doc = json.load(fh)
@@ -439,22 +446,29 @@ class Reconciler:
 
   # -- Table writes ----------------------------------------------------------
 
-  def _ops(self, targets):
+  def _ops(self, targets, delta=False):
     """Three batches (first, adds, dels) moving each table in `targets`
     there. `first` holds the removals from a table that could not take
     its additions before them: one at its size, where a Service
     replacing another would otherwise not fit (fd refuses a write past
-    a table's `max` whole)."""
+    a table's `max` whole).
+
+    `delta`: each target is ({key: value} set, {key} removed) rather
+    than the table's whole contents."""
     first, adds, dels = [], [], []
     names = sorted(targets, key=lambda n: (_ROLE_ORDER[self.roles[n]], n))
     sizes = self.sizes()
     for name in names:
       role = self.roles[name]
       have = self.have.get(name, {})
-      want = targets[name]
+      if delta:
+        want, gone = targets[name]
+        rem = sorted(k for k in gone if k in have and k not in want)
+      else:
+        want = targets[name]
+        rem = sorted(k for k in have if k not in want)
       add = sorted((k, v) for k, v in want.items()
                    if have.get(k, _ABSENT) != v)
-      rem = sorted(k for k in have if k not in want)
       if rem:
         fresh = sum(1 for k, _ in add if k not in have)
         cap = sizes.get(name)
@@ -470,7 +484,7 @@ class Reconciler:
     dels.reverse()
     return first, adds, dels
 
-  def _batch(self, ops, targets):
+  def _batch(self, ops):
     if not ops:
       return
     reply = self.fd.table_batch(ops)
@@ -481,43 +495,91 @@ class Reconciler:
     self.stats.inc("table_entries", sum(len(o["entries"]) for o in ops))
     for op in ops:
       name = op["table"]
-      self.have[name] = dict(self.have.get(name, {}))
+      # In place: a copy would cost the whole table on every write.
+      have = self.have.setdefault(name, {})
       role = self.roles[name]
       for e in op["entries"]:
         if op["op"] == "add":
           k, v = _norm(role, e)
-          self.have[name][k] = v
+          have[k] = v
         else:
           valued = role in _VALUED
           fill = "0.0.0.1" if role == "nodes" else "0"
           key = _norm(role, f"{e}={fill}" if valued else e)[0]
-          self.have[name].pop(key, None)
+          have.pop(key, None)
 
-  def write_tables(self, plan, between=None, grow_isolation=True):
+  def write_tables(self, plan, between=None, grow_isolation=True,
+                   deltas_ok=True):
     """Bring every loaded table to `plan`: adds, `between()`, dels.
 
     `grow_isolation` False: the isolation sets only lose members (the
-    running program cannot express the plan's admissions)."""
-    # A table the plan sizes otherwise than the running policy is left
-    # alone: its maps could not hold it, and only a load of the policy
-    # that resizes it writes it (change_policy). That compile failed if
-    # it is still so; the agent's next pass plans at the running size.
-    running = self.sizes()
-    targets = {n: self._want(plan, n) for n in plan.tables
-               if self.loaded and n in self.loaded["tables"]
-               and plan.sizes.get(n, running.get(n)) == running.get(n)}
-    if not grow_isolation:
-      for n in targets:
-        if plan.roles[n] == "iso":
-          have = self.have.get(n, {})
-          targets[n] = {k: v for k, v in targets[n].items() if k in have}
-    first, adds, dels = self._ops(targets)
-    self._batch(first, targets)
-    self._batch(adds, targets)
+    running program cannot express the plan's admissions).
+
+    A plan with `deltas` (incremental.Engine's: {table: (added,
+    removed)} since the plan `base`) whose base is what fd's tables
+    hold exactly (`synced`) is written as its deltas, without reading
+    any table whole; `deltas_ok` False (this pass loaded a new policy)
+    diffs every table, as does any other plan."""
+    synced, self.synced = self.synced, None
+    self.wrote_deltas = False
+    deltas = getattr(plan, "deltas", None)
+    if (deltas is not None and deltas_ok and grow_isolation
+        and synced is not None and synced == getattr(plan, "base", None)
+        and self.loaded and plan.text_hash == self.loaded["text_hash"]
+        and set(plan.tables) <= self.loaded["tables"]
+        and set(deltas) >= set(plan.tables)):
+      first, adds, dels = self._delta_ops(plan, deltas)
+      self.wrote_deltas = True
+      exact = True
+    else:
+      # A table the plan sizes otherwise than the running policy is
+      # left alone: its maps could not hold it, and only a load of the
+      # policy that resizes it writes it (change_policy). That compile
+      # failed if it is still so; the agent's next pass plans at the
+      # running size.
+      running = self.sizes()
+      targets = {n: self._want(plan, n) for n in plan.tables
+                 if self.loaded and n in self.loaded["tables"]
+                 and plan.sizes.get(n, running.get(n)) == running.get(n)}
+      exact = grow_isolation and len(targets) == len(plan.tables)
+      if not grow_isolation:
+        for n in targets:
+          if plan.roles[n] == "iso":
+            have = self.have.get(n, {})
+            targets[n] = {k: v for k, v in targets[n].items() if k in have}
+      first, adds, dels = self._ops(targets)
+    self._batch(first)
+    self._batch(adds)
     if between:
       between()
-    self._batch(dels, targets)
+    self._batch(dels)
+    if exact:
+      self.synced = getattr(plan, "version", None)
     return sum(len(o["entries"]) for o in first + adds + dels)
+
+  def _delta_ops(self, plan, deltas):
+    """_ops for the tables' deltas alone: what each added entry sets
+    that fd's table does not have, and each removed entry's key that no
+    added entry sets again."""
+    changes = {}
+    for name in plan.tables:
+      added, removed = deltas[name]
+      if not added and not removed:
+        continue
+      role = plan.roles[name]
+      norms = self._norms.setdefault(name, {})
+      dels = set()
+      for e in removed:
+        kv = norms.pop(e, None) or _norm(role, e)
+        dels.add(kv[0])
+      sets = {}
+      for e in added:
+        kv = norms.get(e)
+        if kv is None:
+          kv = norms[e] = _norm(role, e)
+        sets[kv[0]] = kv[1]
+      changes[name] = (sets, dels)
+    return self._ops(changes, delta=True)
 
   # -- Policy changes --------------------------------------------------------
 
@@ -550,9 +612,9 @@ class Reconciler:
           continue
         targets[n] = want
       first, adds, dels = self._ops(targets)
-      self._batch(first, targets)
-      self._batch(adds, targets)
-      self._batch(dels, targets)
+      self._batch(first)
+      self._batch(adds)
+      self._batch(dels)
     # B.
     for n in new - old:
       want = self._want(plan, n)
@@ -706,7 +768,10 @@ class Reconciler:
     """
     stats = {"compiled": False, "entries": 0, "relabels": 0,
              "in_force": False, "stale_reason": None}
-    if self.loaded is None or plan.text_hash != self.loaded["text_hash"]:
+    changed = self.loaded is None or plan.text_hash != self.loaded[
+      "text_hash"]
+    if changed:
+      self.synced = None
       reason = ("first policy" if self.loaded is None
                 else "the node's configuration, the cluster's Service "
                 "features or its FirewallPolicies changed")
@@ -740,7 +805,8 @@ class Reconciler:
                    " (attached)" if "addrs" in a else "")
 
     stats["entries"] = self.write_tables(plan, between=relabel,
-                                         grow_isolation=current)
+                                         grow_isolation=current,
+                                         deltas_ok=not changed)
     for host in stale:
       try:
         os.unlink(os.path.join(self.paths.record_dir, f"{host}.json"))

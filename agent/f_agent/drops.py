@@ -252,19 +252,32 @@ class DropWatcher:
     self._thread = None
 
   def update(self, cluster, records):
-    """The cluster as this pass saw it (Agent.once)."""
-    directory = Directory(cluster, records)
+    """The cluster as this pass saw it (Agent.once). Kept as it is and
+    indexed only when an event is to be explained: a pass at every
+    change must not cost a walk of every pod in the cluster."""
     with self._lock:
-      self._directory = directory
+      self._directory = (cluster, records)
+
+  def _current(self):
+    """The Directory of the last pass's cluster, made on first use."""
+    with self._lock:
+      directory = self._directory
+    if isinstance(directory, tuple):
+      made = Directory(*directory)
+      with self._lock:
+        if self._directory is directory:
+          self._directory = made
+      directory = made
+    return directory
 
   def poll(self):
     """Ask fd once; the number of new events."""
     reply = self.fd.call("drops", {"since": self._since}, timeout=5.0)
     if reply.get("error"):
       raise fdctl.FdProtocolError(reply["error"])
-    with self._lock:
-      directory = self._directory
-    explained = [explain(e, directory) for e in reply.get("events") or ()]
+    events = reply.get("events") or ()
+    directory = self._current() if events else None
+    explained = [explain(e, directory) for e in events]
     with self._lock:
       self.enabled = bool(reply.get("enabled"))
       self._tally = dict(reply.get("stats") or {})

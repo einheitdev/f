@@ -95,6 +95,7 @@ backend (`Local`'s in-cluster reading), source ranges not applied.
 
 import collections
 import dataclasses
+import functools
 import ipaddress
 import json
 import os
@@ -132,6 +133,15 @@ class Numbers:
       self._next += 1
       self._dirty = True
     return self._n[frontend]
+
+  def copy(self):
+    """The same numbering, unsaved: what a translation that must not
+    number anything for real (the agent's check of its incremental
+    one) numbers with."""
+    out = Numbers()
+    out._n = dict(self._n)
+    out._next = self._next
+    return out
 
   def retain(self, live):
     """Forget every frontend not in `live`."""
@@ -195,6 +205,13 @@ def backends_of(cluster, svc, port, node=None, family=4):
   """
   return _backends(_slices_of(cluster, svc, family), port, node, family)
 
+@functools.lru_cache(maxsize=1 << 16)
+def _network(cidr):
+  """A pod CIDR, parsed. Remembered: the planning context reads every
+  node's at each change of the nodes, and a CIDR parses the same every
+  time."""
+  return ipaddress.ip_network(cidr, strict=False)
+
 def _inside(cluster, node_name, family):
   """The cluster's own sources, as networks of `family`: every node's
   pod CIDR and this node's addresses (kube-proxy's `--cluster-cidr`
@@ -203,7 +220,7 @@ def _inside(cluster, node_name, family):
   for node in cluster.nodes.values():
     cidr = node.pod_cidr if family == 4 else getattr(node, "pod_cidr6", "")
     if cidr:
-      out.add(ipaddress.ip_network(cidr, strict=False))
+      out.add(_network(cidr))
   me = cluster.nodes.get(node_name)
   if me is not None:
     for ip in (me.internal_ips if family == 4 else me.internal_ips6):
@@ -256,28 +273,40 @@ def has_node_ports(svc):
   return svc.type in ("NodePort", "LoadBalancer") and any(
     p.node_port and p.protocol in ("TCP", "UDP") for p in svc.ports)
 
+def classified(svc):
+  """Whether `svc` has a frontend classified by source, with NodePorts
+  served: one such Service puts the origin tables in the policy."""
+  if not svc.proxied or not needs_origins(svc):
+    return False
+  if svc.lb_ips or svc.lb_ips6 or svc.external_ips or svc.external_ips6:
+    if any(p.protocol in ("TCP", "UDP") for p in svc.ports):
+      return True
+  # A `Local` NodePort: the cluster's own clients are short-circuited.
+  return bool(svc.local_only and has_node_ports(svc))
+
 def uses_origins(cluster, nodeports):
   """Whether any served frontend is classified by source: the origin
   tables are in the policy exactly then."""
   if not nodeports:
     return False
-  for svc in cluster.services.values():
-    if not svc.proxied or not needs_origins(svc):
-      continue
-    if svc.lb_ips or svc.lb_ips6 or svc.external_ips or svc.external_ips6:
-      if any(p.protocol in ("TCP", "UDP") for p in svc.ports):
-        return True
-    # A `Local` NodePort: the cluster's own clients are short-circuited.
-    if svc.local_only and has_node_ports(svc):
-      return True
-  return False
+  return any(classified(svc) for svc in cluster.services.values())
+
+def affine(svc):
+  """Whether `svc` is served with ClientIP affinity: one such Service
+  puts the affinity table in the policy."""
+  return bool(svc.proxied and svc.affinity
+              and any(p.protocol in ("TCP", "UDP") for p in svc.ports))
 
 def uses_affinity(cluster):
   """Whether any served Service has ClientIP affinity: the affinity
   table is in the policy exactly then."""
-  return any(svc.proxied and svc.affinity
-             and any(p.protocol in ("TCP", "UDP") for p in svc.ports)
-             for svc in cluster.services.values())
+  return any(affine(svc) for svc in cluster.services.values())
+
+def has_external(svc):
+  """Whether `svc` has a LoadBalancer address or an external IP: its
+  entries read the cluster's own sources (_Context.ours)."""
+  return bool(svc.lb_ips or svc.lb_ips6 or svc.external_ips
+              or svc.external_ips6)
 
 def _peer_nodeports(peers, svc, port, family):
   """[(frontend, local node)]: every other node's NodePort of `port`,
@@ -382,8 +411,10 @@ class _Context:
   peers: tuple
 
   @classmethod
-  def of(cls, cluster, node_name, nodeports, ipv6, remote_nodeports):
-    """The context of planning `cluster` on node `node_name`."""
+  def of(cls, cluster, node_name, nodeports, ipv6, remote_nodeports,
+         origins=None):
+    """The context of planning `cluster` on node `node_name`. `origins`
+    is uses_origins(cluster, nodeports), when the caller keeps it."""
     me = cluster.nodes.get(node_name)
     own = tuple(frozenset(ipaddress.ip_network(ip) for ip in (
       (me.internal_ips if f == 4 else me.internal_ips6)
@@ -394,12 +425,29 @@ class _Context:
                   if n.name != node_name)
     return cls(node_name=node_name, nodeports=bool(nodeports),
                ipv6=bool(ipv6), remote_nodeports=bool(remote_nodeports),
-               origins=uses_origins(cluster, nodeports),
+               origins=(uses_origins(cluster, nodeports)
+                        if origins is None else bool(origins)),
                me=(None if me is None else
                    (tuple(me.internal_ips), tuple(me.internal_ips6))),
                ours=(frozenset(_inside(cluster, node_name, 4)),
                      frozenset(_inside(cluster, node_name, 6))),
                own=own, peers=peers)
+
+  def moved(self, other):
+    """What of the other nodes differs from `other`: a set of "peers"
+    (the other nodes' addresses, which only Services with NodePorts
+    read) and "ours" (every node's pod CIDR, which only Services with
+    an external frontend read); None when anything else differs, which
+    every Service may read."""
+    if other is None or dataclasses.replace(
+        self, peers=other.peers, ours=other.ours) != other:
+      return None
+    out = set()
+    if self.peers != other.peers:
+      out.add("peers")
+    if self.ours != other.ours:
+      out.add("ours")
+    return out
 
 @dataclasses.dataclass
 class _Part:
@@ -557,7 +605,15 @@ class Planner:
   changed object a new one -- so a pass over a cluster of ten thousand
   Services in which one changed plans one, and the tables are kept as
   counts rather than rebuilt. A changed context plans them all, as does
-  `reset` (the agent's periodic full resync).
+  `reset` (the agent's periodic full resync) -- except that the other
+  nodes' addresses and pod CIDRs, which change as nodes join and leave,
+  are read only by the Services with NodePorts and those with external
+  frontends, and only those are planned again then.
+
+  Given `changed` (incremental.py), a pass looks at those Services
+  alone rather than comparing every one, and `delta` is what it changed
+  in the tables: {table: (added, removed)}, None when it planned from
+  nothing.
   """
 
   def __init__(self):
@@ -574,6 +630,13 @@ class Planner:
     self._live = {}
     # {frontend table: numbers beyond its frontends} (_Part.extra)
     self._extra = collections.Counter()
+    # The Services that read the other nodes (NodePorts), that read the
+    # cluster's own sources (external frontends), that have ClientIP
+    # affinity, and whose plan warned: by key.
+    self._nodeport = set()
+    self._external = set()
+    self._affine = set()
+    self._warned = set()
     # The Services planned by the last pass, for tests and the log.
     self.planned = 0
     # What the last pass left out for want of room (service keys), and
@@ -581,28 +644,59 @@ class Planner:
     self.dropped = ()
     self.wanted = {}
     self.sizes = {}
+    # What the last pass changed in the tables (see the class).
+    self.delta = None
 
-  def _apply(self, part, sign):
+  def _note(self, table, entry, added):
+    if self.delta is None:
+      return
+    adds, dels = self.delta.setdefault(table, (set(), set()))
+    if added:
+      if entry in dels:
+        dels.discard(entry)
+      else:
+        adds.add(entry)
+    elif entry in adds:
+      adds.discard(entry)
+    else:
+      dels.add(entry)
+
+  def _apply(self, key, part, sign):
     for name, entries in part.tables.items():
       count = self._count.setdefault(name, {})
       for e in entries:
         v = count.get(e, 0) + sign
         if v:
           count[e] = v
+          if v == 1 and sign > 0:
+            self._note(name, e, True)
         else:
           del count[e]
+          self._note(name, e, False)
     for name, k in part.extra.items():
       self._extra[name] += sign * k
-    for key in part.live:
-      v = self._live.get(key, 0) + sign
+    for key_ in part.live:
+      v = self._live.get(key_, 0) + sign
       if v:
-        self._live[key] = v
+        self._live[key_] = v
       else:
-        del self._live[key]
+        del self._live[key_]
+    svc = part.svc
+    for flag, keys in ((has_node_ports(svc), self._nodeport),
+                       (has_external(svc), self._external),
+                       (affine(svc), self._affine),
+                       (bool(part.warnings), self._warned)):
+      if not flag:
+        continue
+      if sign > 0:
+        keys.add(key)
+      else:
+        keys.discard(key)
 
   def plan(self, cluster, numbers, node_name="", nodeports=False,
            ipv6=False, remote_nodeports=False, sizes=None,
-           ceiling=FRONTEND_CEILING, resize=True):
+           ceiling=FRONTEND_CEILING, resize=True, changed=None,
+           index=None, ctx=None, views=False):
     """plan_tables, planning only what changed since the last pass.
 
     `sizes` is {table: size} of the running policy; the tables are
@@ -610,37 +704,62 @@ class Planner:
     at it. Sets `self.sizes`, and `self.dropped`: the Services left out
     because a table at its size could not hold them, the newest first
     to go.
+
+    `changed`: the keys of the only Services that may differ from the
+    last pass (theirs or their slices' objects), so that the rest are
+    not compared; None compares every Service. `index` is
+    slice_index(cluster) and `ctx` the _Context, when the caller keeps
+    them. `views`: the tables are live views of the counts rather than
+    copies, valid until the next pass.
     """
-    ctx = _Context.of(cluster, node_name, nodeports, ipv6,
-                      remote_nodeports)
-    fresh = ctx != self._ctx or numbers is not self._numbers
+    if ctx is None:
+      ctx = _Context.of(cluster, node_name, nodeports, ipv6,
+                        remote_nodeports)
+    moved = None if numbers is not self._numbers else ctx.moved(self._ctx)
+    fresh = moved is None and (ctx != self._ctx
+                               or numbers is not self._numbers)
     if fresh:
       self.reset()
-      self._ctx = ctx
       self._numbers = numbers
-    index = slice_index(cluster)
+    self.delta = None if fresh else {}
+    self._ctx = ctx
+    if index is None:
+      index = slice_index(cluster)
+    look = cluster.services.keys() if changed is None or fresh else changed
+    # Every Service that reads what of the other nodes moved.
+    stale = set()
+    if moved:
+      if "peers" in moved:
+        stale |= self._nodeport
+      if "ours" in moved:
+        stale |= self._external
     dirty = []
-    seen = set()
-    for svc in cluster.services.values():
-      key = svc.key
-      seen.add(key)
+    gone = []
+    for key in set(look) | stale if stale or changed is not None else look:
+      svc = cluster.services.get(key)
+      if svc is None:
+        if key in self._parts:
+          gone.append(key)
+        continue
       slices = tuple(index.get((svc.namespace, svc.name), ()))
       part = self._parts.get(key)
-      if (part is not None and (part.svc is svc or part.svc == svc)
+      if (key not in stale and part is not None
+          and (part.svc is svc or part.svc == svc)
           and part.slices == slices):
         continue
       dirty.append((key, svc, slices))
-    gone = [k for k in self._parts if k not in seen]
+    if changed is None and not fresh:
+      gone = [k for k in self._parts if k not in cluster.services]
     for key in gone:
-      self._apply(self._parts.pop(key), -1)
+      self._apply(key, self._parts.pop(key), -1)
     # In order, so that a fresh allocation numbers as it always did.
     for key, svc, slices in sorted(dirty, key=lambda d: d[0]):
       part = _plan_service(svc, slices, ctx, numbers)
       old = self._parts.get(key)
       if old is not None:
-        self._apply(old, -1)
+        self._apply(key, old, -1)
       self._parts[key] = part
-      self._apply(part, 1)
+      self._apply(key, part, 1)
     self.planned = len(dirty)
     if fresh or dirty or gone:
       numbers.retain(self._live)
@@ -650,7 +769,7 @@ class Planner:
       names += ["services6", "svc_backends6"]
     if ctx.origins:
       names += ["svc_origins"] + (["svc_origins6"] if ipv6 else [])
-    if uses_affinity(cluster):
+    if self._affine:
       names.append("svc_affinity")
     # A frontend table's selection map holds every number of its
     # family, a `Local` address's second one too: sized for both.
@@ -662,11 +781,15 @@ class Planner:
       self.sizes = {n: (sizes or {}).get(n, floor_of(n)) for n in names}
     if all(self.wanted[n] <= self.sizes[n] for n in names):
       self.dropped = ()
-      tables = {n: set(self._count.get(n, ())) for n in names}
+      if views:
+        tables = {n: self._count.setdefault(n, {}).keys() for n in names}
+      else:
+        tables = {n: set(self._count.get(n, ())) for n in names}
     else:
       tables, self.dropped = self._fit(names)
-    warnings = [w for k in sorted(k for k, p in self._parts.items()
-                                  if p.warnings)
+      # Not the counts: what a pass wrote is not what they hold.
+      self.delta = None
+    warnings = [w for k in sorted(self._warned)
                 for w in self._parts[k].warnings]
     return tables, warnings
 

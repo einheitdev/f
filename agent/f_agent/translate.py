@@ -466,6 +466,12 @@ class Plan:
   # and those in force that it leaves out, name -> why.
   firewall: dict = dataclasses.field(default_factory=dict)
   firewall_skipped: dict = dataclasses.field(default_factory=dict)
+  # incremental.Engine's: which of its plans this is, the one its
+  # `deltas` ({table: (added, removed)}) are from, and those deltas;
+  # None for a whole translation, which the reconciler diffs whole.
+  version: object = dataclasses.field(default=None, compare=False)
+  base: object = dataclasses.field(default=None, compare=False)
+  deltas: object = dataclasses.field(default=None, compare=False)
 
   @property
   def text_hash(self):
@@ -1298,12 +1304,17 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
   for pod in by_ip.values():
     if pod.ip:
       ipcache.add(f"{pod.ip}/32={pod_idents[pod.key]}")
+  # One entry an address: a pod's, else the first node's by name, else
+  # a record's. Two nodes at one address (or a node at a record's) would
+  # otherwise put two values under one key, and which fd got would
+  # depend on the order a set is read in.
   pod_ips = {p.ip for p in by_ip.values() if p.ip}
-  for node in cluster.nodes.values():
+  for node in sorted(cluster.nodes.values(), key=lambda n: n.name):
     ident = ids.HOST if node.name == config.node_name else ids.REMOTE_NODE
     for addr in node.internal_ips:
       if addr not in pod_ips:
         ipcache.add(f"{addr}/32={ident}")
+        pod_ips.add(addr)
   # Local pods f-cni attached that the API does not know yet: their
   # address reads `init`, which is isolated both ways, rather than world.
   for key, ip in sorted((extra_pod_ips or {}).items()):
@@ -1326,12 +1337,13 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
       if key not in keyed and addr not in pod_ips6:
         ipcache6.add(f"{addr}/128={ids.INIT}")
         pod_ips6[addr] = key
-    for node in cluster.nodes.values():
+    for node in sorted(cluster.nodes.values(), key=lambda n: n.name):
       ident = ids.HOST if node.name == config.node_name else ids.REMOTE_NODE
       for addr in node.internal_ips6:
         addr = str(ipaddress.IPv6Address(addr))
         if addr not in pod_ips6:
           ipcache6.add(f"{addr}/128={ident}")
+          pod_ips6[addr] = node.name
     tables["ipcache6"] = ipcache6
     roles["ipcache6"] = "ipcache"
   if config.masquerade:
