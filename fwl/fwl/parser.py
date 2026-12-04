@@ -727,6 +727,7 @@ class _ToAst(Transformer):
     services6 = None
     masquerade = None
     masquerade6 = None
+    dsr = None
     tunnel = None
     tunnel6 = None
     handoff = None
@@ -754,6 +755,9 @@ class _ToAst(Transformer):
         continue
       if key == "masquerade6":
         masquerade6 = ast.TableRef(name=value, span=span)
+        continue
+      if key == "dsr":
+        dsr = ast.TableRef(name=value, span=span)
         continue
       if key == "tunnel":
         tunnel = ast.TableRef(name=value, span=span)
@@ -795,7 +799,7 @@ class _ToAst(Transformer):
           category="syntax",
           message=(
             f"endpoints '{name}': unknown attribute '{key}' (the "
-            f"attributes are drop_events, services, services6, "
+            f"attributes are drop_events, dsr, services, services6, "
             f"masquerade, masquerade6, snat_remote, sockets, "
             f"source_check, tunnel, tunnel6, handoff, flow_records and "
             f"flow_sample)"
@@ -864,7 +868,7 @@ class _ToAst(Transformer):
       affinity6=(ast.TableRef(name="", span=services6.span)
                  if services6 is not None else None),
       masquerade=masquerade, masquerade6=masquerade6,
-      snat_remote=switches["snat_remote"],
+      snat_remote=switches["snat_remote"], dsr=dsr,
       sockets=sockets[0] if sockets else None,
       sockets_span=sockets[1] if sockets else None,
       drop_events=drop_events[0], drop_events_span=drop_events[1],

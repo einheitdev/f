@@ -1,0 +1,84 @@
+name: "the backend's reply leaves its node from the frontend another node's option named, straight to the client"
+source_fw: |
+  table cluster {
+    kind = cidr4
+    max = 256
+    source = "/var/lib/f/tables/cluster.txt"
+    writable = true
+  }
+  table dsr_peers {
+    kind = cidr4
+    max = 256
+    source = "/var/lib/f/tables/dsr_peers.txt"
+    writable = true
+  }
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+  endpoints uplink { services = services source_check = off masquerade = cluster snat_remote = on dsr = dsr_peers }
+
+  @tc_egress(uplink)
+  allow
+
+hook: tc_egress
+ingress_zone: uplink
+endpoints:
+  - ifname: vpod
+    addr: "10.244.1.20"
+    mac: "02:00:00:00:01:02"
+    host_mac: "02:00:00:00:01:01"
+    ident: 256
+    zone: pods
+  - ifname: vpod2
+    addr: "10.244.1.21"
+    mac: "02:00:00:00:02:02"
+    host_mac: "02:00:00:00:02:01"
+    ident: 257
+    zone: pods
+  - ifname: eth0
+    addr: "172.18.0.4"
+    mac: "02:42:ac:12:00:04"
+    host_mac: "02:42:ac:12:00:fe"
+    ident: 1
+    zone: uplink
+table_data:
+  cluster: ["10.244.0.0/16", "10.96.0.0/12", "172.18.0.2/32", "172.18.0.3/32", "172.18.0.4/32"]
+  services: ["172.18.0.3:30080/tcp=7", "172.18.0.4:30080/tcp=7", "172.18.0.3:30053/udp=8", "198.51.100.7:80/tcp=7", "172.18.0.3:30090/tcp=9"]
+  svc_backends: ["7/10.244.1.20:8080", "7/10.244.2.30:8080", "8/10.244.1.20:5353", "9/10.244.1.21:9090"]
+  dsr_peers: ["10.244.0.0/24", "172.18.0.3/32"]
+state:
+  nat:
+    masq_ip: "172.18.0.4"
+  services:
+    rev:
+      - {flow: "10.244.1.20:8080 > 203.0.113.5:51000 tcp", frontend: "172.18.0.3:30080", dsr: true, state: []}
+
+test_packet:
+  builder: tcp(src_ip="10.244.1.20", dst_ip="203.0.113.5", src_port=8080, dst_port=51000, syn=true, ack=true)
+
+expected:
+  bpf_action: allow
+  output_packet:
+    src_ip: "172.18.0.3"
+    src_port: 30080
+    dst_ip: "203.0.113.5"
+    dst_port: 51000
+  service_stats: {reversed: 1}
+  masq_stats: {}
+  nat_mappings: []
+  service_flows:
+    fwd: []
+    rev:
+      - {flow: "10.244.1.20:8080 > 203.0.113.5:51000 tcp", frontend: "172.18.0.3:30080", dsr: true, state: [replied]}

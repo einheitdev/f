@@ -57,7 +57,8 @@
 # `api-host` is the agent's only address). `nodeports: "1"` serves
 # NodePorts on each node's uplink: `externalTrafficPolicy: Local` to that
 # node's own backends, `Cluster` to every backend, one on another node
-# reached from the node's address.
+# reached from the node's address -- or, with `nodeport-mode: dsr`, sent
+# the client's own packet and answering the client directly.
 #
 # Pods' traffic to outside the cluster leaves each node from the node's
 # address (masquerade). `masquerade: "0"` turns that off for a network
@@ -413,6 +414,10 @@ data:
   #   socket-lb: "0"
   # NodePorts on each node's uplink:
   #   nodeports: "1"
+  # How a NodePort flow sent on to another node's backend is answered:
+  # through this node (snat, the default) or by the backend's node
+  # straight to the client (dsr; native routing without encryption):
+  #   nodeport-mode: dsr
   # Masquerade (on unless "0"), and ranges inside the cluster beyond
   # the nodes' podCIDRs and addresses:
   #   masquerade: "0"
@@ -741,6 +746,12 @@ spec:
                 configMapKeyRef:
                   name: f-cni-config
                   key: nodeports
+                  optional: true
+            - name: F_NODEPORT_MODE
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: nodeport-mode
                   optional: true
             - name: F_MASQUERADE
               valueFrom:

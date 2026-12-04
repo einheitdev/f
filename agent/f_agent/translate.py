@@ -149,6 +149,11 @@ TUNNEL_ZONE = "overlay"
 # uplink (`handoff`).
 WIREGUARD_ZONE = "wg"
 ROUTING_MODES = ("native", "tunnel")
+# How a NodePort flow sent on to a backend on another node is answered:
+# through this node, from its address (`snat`), or by the backend's node
+# straight to the client, from the frontend (`dsr`, native routing
+# only; services.py and docs/kubernetes.md § Direct server return).
+NODEPORT_MODES = ("snat", "dsr")
 # How pods' traffic between nodes is protected: not at all, or by each
 # node's WireGuard device (wireguard.py).
 ENCRYPTION_MODES = ("none", "wireguard")
@@ -203,6 +208,11 @@ class Config:
   # on another node (`externalTrafficPolicy: Cluster`) is reached with
   # the node's address as the source (`snat_remote`).
   nodeports: bool = False
+  # "dsr": such a backend on another node that reads the option (it
+  # publishes dsr.ANNOTATION) is sent the client's own packet and
+  # answers the client itself; "snat" (the default): as above. Only
+  # with native routing and no encryption (`dsr`, below).
+  nodeport_mode: str = "snat"
   # Masquerade: a pod's packet to an address outside the cluster leaves
   # the uplink with the node's address. Off for a network that routes
   # the pod CIDRs.
@@ -267,6 +277,22 @@ class Config:
   def wireguard(self):
     """Whether pods reach other nodes' pods through WireGuard."""
     return self.encryption == "wireguard"
+
+  @property
+  def dsr(self):
+    """Whether NodePort flows to other nodes' backends are answered by
+    direct server return: asked for, with NodePorts, and with pods'
+    packets crossing the network between the nodes as they are (native
+    routing, no encryption) -- the option rides the packet itself."""
+    return (self.nodeport_mode == "dsr" and self.nodeports
+            and self.routing == "native" and not self.wireguard)
+
+  @property
+  def remote_nodeports(self):
+    """Whether every other node's NodePorts are frontends here too: with
+    the tunnel or WireGuard, for pods (Planner); with direct server
+    return, also as the frontends an option may name."""
+    return self.tunnel or self.wireguard or self.dsr
 
   @property
   def tunnel(self):
@@ -834,6 +860,8 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
     out.append(_table("cluster", "cidr4", CLUSTER_MAX, config.table_dir))
   if dual and config.masq6:
     out.append(_table("cluster6", "cidr6", CLUSTER_MAX, config.table_dir))
+  if config.dsr:
+    out.append(_table("dsr_peers", "cidr4", NODES_MAX, config.table_dir))
   if config.wireguard:
     out.append(_table("podnets", "cidr4", CLUSTER_MAX, config.table_dir))
     if dual:
@@ -912,6 +940,11 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
       lines += ["# And a pod's IPv6 packet from the node's IPv6 address."]
     if config.nodeports:
       attrs += ["snat_remote = on"]
+    if config.dsr:
+      attrs += ["dsr = dsr_peers"]
+      lines += ["# Unless that node reads direct server return: then the",
+                "# client's own packet, carrying the frontend, and the",
+                "# answer comes from there."]
     out += lines + [f"endpoints {UPLINK_ZONE} {{ {' '.join(attrs)} }}", ""]
     if has_handoff(config):
       out += [
@@ -1087,6 +1120,23 @@ def cluster_ranges6(cluster, extra=()):
     net = ipaddress.ip_network(cidr.strip(), strict=False)
     if net.version == 6:
       out.add(str(net))
+  return out
+
+def dsr_ranges(cluster):
+  """The `dsr_peers` table: the podCIDR and IPv4 addresses of every
+  node that says it reads direct server return's option (dsr.py) -- the
+  backends a NodePort flow is sent to directly. This node is in it once
+  it says so, which changes nothing: its own backends are local."""
+  out = set()
+  for node in cluster.nodes.values():
+    if getattr(node, "dsr", "") != "on":
+      continue
+    if node.pod_cidr:
+      net = ipaddress.ip_network(node.pod_cidr, strict=False)
+      if net.version == 4:
+        out.add(str(net))
+    for addr in node.internal_ips:
+      out.add(f"{ipaddress.IPv4Address(addr)}/32")
   return out
 
 def pod_ranges(cluster, family):
@@ -1365,6 +1415,9 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
   if dual and config.masq6:
     tables["cluster6"] = cluster_ranges6(cluster, config.cluster_cidrs)
     roles["cluster6"] = "cluster"
+  if config.dsr:
+    tables["dsr_peers"] = dsr_ranges(cluster)
+    roles["dsr_peers"] = "cluster"
   if config.wireguard:
     tables["podnets"] = pod_ranges(cluster, 4)
     roles["podnets"] = "cluster"
@@ -1385,7 +1438,7 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
   svc_tables, svc_warnings = planner.plan(
     cluster, numbers if numbers is not None else svcs.Numbers(),
     config.node_name, config.nodeports, ipv6=dual,
-    remote_nodeports=config.tunnel or config.wireguard, sizes=sizes,
+    remote_nodeports=config.remote_nodeports, sizes=sizes,
     ceiling=config.services_max, resize=resize)
   warnings += svc_warnings
   for name, entries in svc_tables.items():

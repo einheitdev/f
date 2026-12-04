@@ -337,6 +337,18 @@ class TestOmission:
         "@tc_ingress(pods)\n"
         "allow\n"
       )),
+      # Direct server return's tally exists only in the ingress object
+      # of a zone with `dsr`.
+      emitter.emit(_zone(_analyze(
+        'table d {\n  kind = cidr4\n  max = 8\n  source = "d.txt"\n}\n'
+        'table s {\n  kind = service\n  max = 8\n  backends = b\n'
+        '  source = "s.txt"\n}\n'
+        'table b {\n  kind = backend\n  max = 8\n  source = "b.txt"\n}\n'
+        "endpoints uplink { services = s source_check = off "
+        "snat_remote = on dsr = d }\n"
+        "@tc_ingress(uplink)\n"
+        "allow\n"
+      ), "uplink")),
       # The handoff tally exists only in a handoff zone's object.
       emitter.emit(_zone(_analyze(
         'table c {\n  kind = cidr4\n  max = 8\n  source = "c.txt"\n}\n'

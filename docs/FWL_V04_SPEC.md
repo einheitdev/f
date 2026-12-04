@@ -2998,6 +2998,119 @@ The interpreter models the program from this section (`interpreter.evaluate_hand
 
 They cannot prove that the uplink then translates the handed reply, that WireGuard delivers it, or the agent's routes on the backend's node. `tests/system/test_wireguard.py` runs both nodes' real `fd` and real WireGuard devices: a NodePort from outside via node A to node B's pod, in both families, answered with nothing but WireGuard on node B's uplink once node A says it hands off, and in the clear before.
 
+## Direct server return -- a NodePort answered by the backend's node
+
+With `snat_remote` (§ Masquerade) a NodePort or LoadBalancer flow that a node's uplink sends on to a backend on another node leaves from the node's own address, so that the reply comes back through it: every byte of the answer crosses the network twice, the first node holds a mapping and a masquerade port for the flow (4,096 per backend address and port, the ceiling `rig-evidence/FLOW_RATE_2026-08-23.md` measured), and the backend sees the node, not the client. Direct server return sends the client's own packet instead, carrying the frontend it was addressed to; the backend's node gives the reply that frontend as its source and sends it straight to the client.
+
+### Construct
+
+```fwl
+table services {
+  kind = service
+  max = 4096
+  backends = svc_backends
+  source = "/var/lib/f/tables/services.txt"
+  writable = true
+}
+
+table svc_backends {
+  kind = backend
+  max = 65536
+  source = "/var/lib/f/tables/svc_backends.txt"
+  writable = true
+}
+
+table dsr_peers {                 # the backends answered directly
+  kind = cidr4
+  max = 65536
+  source = "/var/lib/f/tables/dsr_peers.txt"
+  writable = true
+}
+
+endpoints uplink { services = services source_check = off snat_remote = on dsr = dsr_peers }
+
+@tc_ingress(uplink)
+allow
+```
+
+- `dsr = <table>` names a `kind = cidr4` set (no `value`, not written by rules): the backends' addresses -- the nodes whose uplinks read the option, their pod ranges and their own addresses -- that a flow is sent to directly. f-agent writes the nodes that say they read it (`docs/kubernetes.md` § Direct server return); a backend outside the set is reached the `snat_remote` way.
+- It needs `snat_remote = on`: it is about the flows that attribute sends on, and a flow it does not take is that attribute's.
+- IPv4 only: an IPv6 flow keeps `snat_remote` (§ Not done in this version), and a `cidr6` set is refused.
+
+### Semantics
+
+**The option.** Eight bytes after the fixed IPv4 header, the header's length 7 words: type `0x9E` (RFC 4727's experimental option number 30 with the copied flag, so a router that fragments the packet copies it into every fragment), length 8, the frontend's port and its address, both in network order. The header checksum covers it; no transport checksum does.
+
+**Sending, at the zone's `@tc_ingress`.** The Services translation gives the packet its backend and, for a backend that is not local, marks it and remembers the frontend it was addressed to (§ Masquerade). Once the rules pass it, a packet whose backend address the `dsr` set covers is not given the zone's address:
+
+1. a fragment of a UDP datagram -- first or later -- goes the `snat_remote` way, counted `snat`: a datagram's fragments must all go one way, and a later fragment has no ports for the backend's node to read;
+2. a TCP SYN without ACK, and every whole UDP datagram, gains the option: TCP needs it once, since the backend's node then holds the flow; UDP has no first packet that says it is one. A packet that 8 more bytes would not let through the route's MTU (`bpf_fib_lookup` with the longer length, `BPF_FIB_LKUP_RET_FRAG_NEEDED`), or that the kernel cannot grow (`bpf_skb_adjust_room` at the network header), is not sent this way: a datagram goes the `snat_remote` way (`snat`), a SYN is dropped (`dropped`) -- only a SYN that carries data (TCP Fast Open) can be that large, and its retry without data fits;
+3. every other packet of the flow (a later TCP segment) is sent as it is;
+4. each is then sent on by the FIB as `snat_remote` sends one -- the route, the TTL one less, the next hop's MACs, `bpf_redirect` -- with the client's own source address, counted `sent` (and `option` when it gained one). With no route it is the stack's.
+
+No mapping is claimed and nothing is written to conntrack for such a flow: it never comes back. The Services translation's own reverse entry is written as for any flow, and lives out its lifetime unused, unless a datagram of the flow went the `snat_remote` way, whose reply then needs it.
+
+**Receiving, at the zone's `@tc_ingress`, before the Services translation.** An untagged IPv4 packet whose header is 7 words long and whose options are exactly this option:
+
+1. is refused -- dropped, counted `refused` -- unless it is a whole TCP or UDP packet, its frontend (the option's address and port, the packet's protocol) is one of this zone's own frontends, and its destination address and port is a backend of that frontend's number here and an address `fd` recorded for a local endpoint (`fwl_ep_addr4`). A frontend whose value carries `+origins` classifies the client first, as the translation would (§ Origins): a source it does not admit is dropped, counted `filtered` in `fwl_svc_stats`. So an option forged by anyone on the network can make a backend answer only as one of its own Service's frontends;
+2. records the reply's reverse entry, `fwl_svc_rev` keyed by the reply's 5-tuple (the backend to the client), the frontend as its value and `FWL_SVC_REV_DSR` (2) in its flags, with a lifetime as every reverse entry has one (§ Flow lifetimes): a SYN begins it again, and an entry of the same frontend that still lives is refreshed with what the packet shows; anything else is written anew;
+3. loses the option -- `bpf_skb_adjust_room` takes the 8 bytes out, the header's length, total length and checksum are fixed, and the skb's checksum state follows (`BPF_F_RECOMPUTE_CSUM`) -- and goes on to the rules as the frontend's flow already translated, not through the translation: the rules read the client and the backend, as a `Local` NodePort's do.
+
+A packet with other options, or none, is left to the translation as before.
+
+**The reply.** The zone's `@tc_egress` gives every pass the Services reverse (§ Services): the reply's 5-tuple is a recorded reply, whose entry gives it the frontend as its source, address and port. It is not masqueraded -- its source is now no local endpoint's -- and leaves for the client from this node. An ICMP error about the flow is given the frontend inside and out by the same reverse.
+
+**The client's later segments.** A TCP segment that opens nothing (not a SYN), addressed to a backend here with no option, whose reversed 5-tuple is a live entry flagged `FWL_SVC_REV_DSR`, refreshes that entry with what it shows (`fin_out`, `rst`): the frontend's node's translation would have, and without it a closed flow would live a day rather than ten seconds. A SYN or a UDP datagram without the option on such a tuple takes it, as § Flow lifetimes has a direct flow do: the client reached the backend's own address.
+
+### Decisions, and why
+
+- **An option, not encapsulation.** The backend's node needs the frontend and nothing else; the option carries it in the packet that opens the flow, adds nothing to any later TCP segment, needs no device, and takes no MTU from every flow as a tunnel header would. Encapsulation (IPIP, Geneve) is what a network that drops options needs, and is the way to carry this over the tunnel and WireGuard (below).
+- **The set, not a switch.** A node that does not read the option would hand the pod a packet whose reply leaves from the pod's own address, which the client refuses. Naming the backends a flow may be sent to directly lets the agent name only the nodes that say they read it, so a rolling upgrade, a node in another mode or one whose `fd` has not loaded the policy is reached the old way.
+- **Check the frontend and the backend on the receiving side.** Without it the option is a way for anyone who can reach a pod to have it answer from any address and port they name.
+- **The reverse entry the translation already has.** The reply, its ICMP errors, lifetimes and a tuple changing hands are the Services reverse's, verified there; the option only writes an entry, with a flag that says who wrote it.
+
+### Not done in this version
+
+IPv6 (an extension header would carry the frontend; `snat_remote` serves IPv6); the tunnel and WireGuard (the inner packet would carry the option, but the tunnel's receiver refuses a source that is not the sending node's, and WireGuard's allowed IPs drop a client's address: f-agent does not set `dsr` there); an ICMP error about the reply path sent to the frontend's node (a router between the backend's node and the client sends it to the frontend's address, where no mapping names the flow: the backend never learns a smaller path MTU towards the client); a SYN too large for the option (dropped).
+
+### Stats and the `.pkt` additions
+
+`fwl_dsr_stats` (per-CPU, shared, POLICY lifetime): `sent`, `option`, `snat`, `dropped`, `accepted`, `refused`. A `.pkt` builder takes `dsr: "<address>:<port>"`, which writes the option (and the IHL); `expected.output_packet` takes `ihl` and `dsr` (the frontend the frame's option names, or `null`); `expected.dsr_stats` is the complete set of slots moved; `state.services.rev` and `expected.service_flows.rev` take `dsr: true` for an entry the option wrote.
+
+### What the oracles prove, and what they do not
+
+The interpreter models this section (`interpreter.dsr_in`, `dsr_send`, `_svc_direct`), never the C. `fwl/tests/corpus/50_dsr`: 35 cases -- sending (a SYN, a later segment, every UDP datagram, a LoadBalancer address, a backend outside the set, a local backend, a UDP first fragment, the rules dropping it, no zone address, a SYN-ACK), receiving (accepted over TCP, UDP and a LoadBalancer address; refused for no frontend, another Service's backend, a backend on another node, the wrong protocol, a fragment, ICMP; other options and a zone without `dsr` left alone; the rules reading the packet without its option; a live entry refreshed, a SYN beginning it again), the reply and an ICMP error given the frontend, and 5 sequences (a connection from its SYN to its close, a direct SYN taking the tuple, UDP kept alive by its datagrams, a sent connection's option once, a fragmented datagram going one way) -- 31 on BPF as root with all three oracles agreeing, plus 4 refusals. `fwl/tests/unit/test_dsr.py` plants the defects and requires red in the oracle they are in: in the interpreter, no option read, nothing sent directly, any option trusted, no refresh by the client's segments; in the program, no option added, the source translated anyway, the frontend not stashed, port and address swapped, the IHL or the checksum not fixed, a first fragment given the option, every segment given it, the set not asked, no option read, the option left in, the entry unflagged, the option read with port and address swapped, any Service's backend or any node's accepted, any frontend accepted, a fragment's option read, a SYN keeping an entry's state, a live entry rewritten, no refresh by the client's segments. It also sends the option through a real FIB in a namespace: a SYN redirected with its option, the TTL one less and valid checksums; a datagram that would not fit the uplink's MTU with it sent the `snat_remote` way, one that fits carrying it; a SYN that would not fit dropped.
+
+They cannot prove that the backend's node delivers the packet, that the reply reaches the client from there, or the agent's tables. `tests/system/test_dsr.py` runs two nodes' real `fd` and a client on one L2: a NodePort answered by node B straight to the client, the client's address seen by the pod, 1 MB with none of it sent by node A, UDP, and the `snat_remote` way once node B is out of the set -- 8/8 under tcx and clsact.
+
+## XDP NodePort -- designed, not built
+
+Today a NodePort, LoadBalancer or externalIP packet is translated at the uplink's tc hooks: the driver has built an skb, GRO has run, and the packet is one of everything the node's stack receives. Translating a flow whose backend is on another node in XDP instead -- before the skb exists, and sent on from there -- is what Cilium calls NodePort acceleration. f is an XDP-first datapath (the rig forwards with a FIB lookup per packet at 3.87 Mpps at 64 bytes, docs/performance.md), so the part to design is not XDP; it is keeping the one translation the three oracles verify the only translation there is.
+
+### Construct
+
+```
+endpoints uplink { services = services source_check = off snat_remote = on dsr = dsr_peers accelerate = xdp }
+```
+
+`accelerate = xdp` (needs `snat_remote`) gives the zone a third object, `uplink.xdp.bpf.o`, which `fd` attaches to the uplink's XDP hook in driver mode when it attaches the endpoint, and not at all where the driver refuses (generic XDP runs after the skb is built, and would only add work): the tc objects then do everything, exactly as without the attribute. f-agent sets it from `nodeport-acceleration: xdp` in `f-cni-config`.
+
+### Semantics
+
+The XDP object takes a packet only where the whole of what the tc objects would do to it is known to be the same; everything else is `XDP_PASS`, and the tc objects run on it unchanged.
+
+1. **Taken:** an untagged IPv4 TCP or UDP packet with no options, not a fragment, that is (a) a packet to a frontend whose backend -- remembered (`fwl_svc_fwd`) or chosen by the same selection, affinity and origins as the tc translation, on the same maps -- is not local, or (b) the reply of a `snat_remote` flow (`fwl_nat` DNAT mapping to an address that is not local). (a) is translated as `fwl_svc_xlate` translates it, given the zone's address (snat) or the option (DSR) as `fwl_svc_remote` would, the zone's `@tc_ingress` rules evaluated on it in between (the same rule body, compiled for the XDP target, which is the emitter's native one), conntrack created as the rules create it, and sent with `bpf_fib_lookup` and `bpf_redirect` (`XDP_TX` when the route leaves by the same interface). (b) is translated back by the masquerade reverse and given its frontend by the Services reverse, and sent the same way.
+2. **Passed:** everything else -- a local backend, a packet to no frontend, ICMP and its errors, fragments, IPv6 (until the same is done over `services6`), a SYN the option would make too big, a packet whose FIB lookup does not succeed (no neighbour: the tc path's `bpf_redirect_neigh` has no XDP equivalent), and every packet while the zone's `@tc_egress` block could drop a forwarded packet. An XDP redirect does not pass the egress interface's tc hook, so the `@tc_egress` rules would be skipped; the analyzer therefore enables the fast path only when that block is `allow` alone (the agent's own, and any FirewallPolicy with no uplink egress block), and the object passes everything otherwise.
+3. **Checksums** are the XDP NAT's incremental updates (RFC 1624): a frame from a NIC carries full checksums, so the tc path's `CHECKSUM_PARTIAL` care does not apply; the DSR option is inserted with `bpf_xdp_adjust_head` and a move of the 34 bytes of Ethernet and IPv4 header.
+
+### What the oracles prove
+
+The property is equivalence: for every packet and state, **the XDP object followed (on `XDP_PASS`) by the tc ingress object leaves the packet, the verdict, the maps and the stats exactly as the tc object alone does**, the send standing for the tc path's redirect. The corpus is the existing one: every case of `33_services`, `34_masquerade`, `40_origins`, `41_affinity`, `45_tuple_reuse` and `50_dsr` on the uplink runs a second time through the XDP object then the tc object on the BPF oracle (both under `BPF_PROG_TEST_RUN`, on shared maps, as a sequence's two hooks already are) and must agree with the interpreter's tc model; planted defects (a skipped rule, a selection on other maps, a checksum, an egress block that drops ignored) must go red. The attach -- driver mode, refusal, the incumbent rule, reload -- is `fd`'s, tested against a fake kernel and in namespaces (veth has driver-mode XDP).
+
+### Why it is not in this version
+
+It is a new object kind with its own attach path in `fd`, the rule body compiled a second time for the uplink, and an equivalence oracle over six corpus groups: larger than direct server return, which removes the first node from the reply path altogether and needed none of that. DSR shipped first; this is the next step for the `snat` mode and for the forward leg of DSR. What it saves was not measured: the tc NodePort program's own cost is in docs/performance.md, the skb and the stack around it are what XDP would save, and that needs the build to be measured honestly.
+
 ## Drop events -- why a pod's packet was dropped
 
 A counter says how many packets a policy dropped; it cannot say whose. An endpoints zone declared with `drop_events` has its tc programs record each packet a rule or the zone's default drops, with the rule, the program and the packet, into one ring buffer for the bundle, so a consumer -- `fd`, and through it f-agent on a Kubernetes node -- can say which pod's packet to which pod was refused, by what. The log action (§ 6.8) is not this: it is a rule of its own, evaluated beside the drop, and its record names neither the hook nor an IPv6 address.

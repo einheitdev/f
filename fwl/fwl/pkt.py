@@ -281,7 +281,11 @@ _VLAN_BUILDER_FIELDS = frozenset({
 # alone. Both are branch-coverage instruments: nothing else in the
 # builder language can produce those frames. `ttl` (IV-A3) is the
 # header byte a delivery decrements, and below 2 refuses to.
-_IPV4_EDGE_FIELDS = frozenset({"ihl", "ttl"})
+# `dsr` ("<address>:<port>") writes the 8-byte option a node's uplink
+# gives a flow it sends on to another node's backend under direct
+# server return (FWL_V04_SPEC.md § Direct server return): IHL 7, the
+# frontend after the fixed header.
+_IPV4_EDGE_FIELDS = frozenset({"ihl", "ttl", "dsr"})
 # The raw L2 builder. Every other builder in this file produces an IPv4
 # or IPv6 frame, so the EtherType is always 0x0800 or 0x86DD and the
 # emitted program's non-IP arm — `fwl_l3p != ETH_P_IP && fwl_l3p !=
@@ -1236,13 +1240,19 @@ def build_packet(fields: dict[str, Any]) -> Packet:
     l4 = l4 + bytes(FRAG_DATAGRAM_LEN - len(l4))
 
   ihl = _validated_ihl(fields.get("ihl"))
+  dsr = fields.get("dsr")
+  if dsr is not None:
+    if "ihl" in fields:
+      raise ValueError("builder dsr writes the IHL itself; drop ihl")
+    ihl = 5 + DSR_OPT_LEN // 4
   # ihl > 5 means IP options: (ihl-5)*4 bytes between the fixed header
   # and L4. NOP (0x01) padding keeps the option area well-formed. ihl
   # < 5 is deliberately malformed — the nibble lies about a header that
   # is still 20 bytes, which is what the emitter's `ip_hlen >=
   # sizeof(struct iphdr)` guard exists to reject.
   opt_len = max(0, (ihl - 5) * 4)
-  options = b"\x01" * opt_len
+  options = (b"\x01" * opt_len if dsr is None
+             else encode_dsr_option(dsr))
   wire_len = len(l4) if frag is None else _frag_wire_len(frag)
   total_len = 20 + opt_len + wire_len
   frag_id, frag_word = 0, 0
@@ -1303,6 +1313,9 @@ def build_packet(fields: dict[str, Any]) -> Packet:
   # outer VLAN fields (mirrors the emitter leaving v4_ok/l4_ok at 0).
   decoded = vlan_decoded if is_qinq else {**decoded, **vlan_decoded}
   decoded = _apply_ihl_to_decoded(decoded, ihl, is_qinq)
+  decoded.pop("dsr", None)
+  if dsr is not None and not is_qinq:
+    decoded["_dsr"] = decode_dsr_option(options)
   if frag is not None:
     l4 = _frag_wire(l4, frag)
     if not is_qinq:
@@ -1382,6 +1395,37 @@ def _frag_decoded(decoded: dict[str, Any], frag: tuple[int, int, bool],
   if v6:
     out["proto"] = FRAG6_PROTO
   return out
+
+
+# Direct server return's IPv4 option (FWL_V04_SPEC.md § Direct server
+# return): type 0x9E (RFC 4727's experimental number 30, copied into
+# fragments), length 8, the frontend's port and address, network order.
+# MUST equal the emitter's FWL_DSR_OPT_TYPE / FWL_DSR_OPT_LEN: the
+# option is on the wire.
+DSR_OPT_TYPE = 0x9E
+DSR_OPT_LEN = 8
+
+
+def encode_dsr_option(frontend: str) -> bytes:
+  """The option naming frontend `"<address>:<port>"`."""
+  if not isinstance(frontend, str) or ":" not in frontend:
+    raise ValueError(f"builder dsr must be \"<address>:<port>\": "
+                     f"{frontend!r}")
+  addr, port = frontend.rsplit(":", 1)
+  if not port.isdigit() or not 0 <= int(port) <= 0xFFFF:
+    raise ValueError(f"builder dsr port must be 0..65535: {frontend!r}")
+  return (bytes([DSR_OPT_TYPE, DSR_OPT_LEN]) + struct.pack(">H", int(port))
+          + _ipv4_to_bytes(addr, "dsr"))
+
+
+def decode_dsr_option(options: bytes) -> str | None:
+  """`"<address>:<port>"` of a header's options that are exactly the
+  option, or None."""
+  if (len(options) != DSR_OPT_LEN or options[0] != DSR_OPT_TYPE
+      or options[1] != DSR_OPT_LEN):
+    return None
+  port = struct.unpack(">H", options[2:4])[0]
+  return f"{'.'.join(str(b) for b in options[4:8])}:{port}"
 
 
 # Builder-only keys: they shape the frame but are not FWL packet
@@ -1493,6 +1537,9 @@ _EXPECTED_KEYS = frozenset({
   # complete set), and `fwl_nat` after it (the complete contents, each
   # entry in `state.nat.mappings` form).
   "masq_stats", "nat_mappings",
+  # Direct server return: the `fwl_dsr_stats` slots the packet moved
+  # (the complete set).
+  "dsr_stats",
   # Encapsulation: the `fwl_tun_stats` slots the packet moved (the
   # complete set); the key a tunnel zone's @tc_egress gave it
   # (`{remote: <address>, ident: N}`, or `none`); and the identity a
@@ -1540,6 +1587,9 @@ _OUTPUT_PACKET_KEYS = frozenset({
   # with the refused packet it carries.
   "src_ip6", "dst_ip6", "icmp6_type", "icmp6_code",
   "inner_src_ip6", "inner_dst_ip6",
+  # Direct server return: the IPv4 header's length in words, and the
+  # frontend its option names ("<address>:<port>", or null for none).
+  "ihl", "dsr",
 })
 _NAT_STATE_KEYS = frozenset({"masq_ip", "masq_ip6", "mappings"})
 _NAT_MAPPING_KEYS = frozenset({
@@ -2131,6 +2181,9 @@ def _check_masq_expectations(expected: dict, where: str) -> None:
   stats = expected.get("masq_stats")
   if stats is not None and not isinstance(stats, dict):
     raise ValueError(f"{where}.masq_stats must be a mapping")
+  stats = expected.get("dsr_stats")
+  if stats is not None and not isinstance(stats, dict):
+    raise ValueError(f"{where}.dsr_stats must be a mapping")
 
 
 # An endpoints zone that translates sources: its case's `endpoints:` are

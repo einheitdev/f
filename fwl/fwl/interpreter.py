@@ -79,6 +79,8 @@ class EvalResult:
   # Masquerade / SNAT to a remote backend: the `fwl_masq_stats` slots
   # this packet moved, by name.
   masq_stats: dict[str, int] = field(default_factory=dict)
+  # Direct server return: the `fwl_dsr_stats` slots this packet moved.
+  dsr_stats: dict[str, int] = field(default_factory=dict)
   # Encapsulation: the `fwl_tun_stats` slots this packet moved, by name;
   # the tunnel key a tunnel zone's @tc_egress gave it ({"remote": the
   # node's address as an int, "ident": the identity carried}), or None;
@@ -993,9 +995,23 @@ def _evaluate_ingress(program, packet, args, decl, masq, svc, nat, ct,
                         output_packet={**head, **rewrite},
                         decided_by="masquerade")
   svc_stats: dict[str, int] = {}
+  dsr_stats: dict[str, int] = {}
   remote = remote6 = False
-  if decl is not None:
+  frontend = None
+  taken = None
+  if decl is not None and getattr(decl, "dsr", None) is not None:
+    taken = dsr_in(work, decl, table_data or {}, svc, endpoints, args[7])
+    if taken is not None and taken.action is not None:
+      return EvalResult(action=taken.action, service_stats=taken.svc_stats,
+                        dsr_stats=taken.stats, decided_by="dsr")
+    if taken is not None:
+      work = taken.packet
+      rewrite.update(taken.rewrite)
+      dsr_stats = taken.stats
+  if decl is not None and taken is None:
     view, later = frag_view(work, svc.frags)
+    if view.get("dst_ip") is not None and view.get("dst_port") is not None:
+      frontend = (_ipv4_to_int(view["dst_ip"]), int(view["dst_port"]))
     if decl.services6 is not None and _svc6_flow(view) is not None:
       out = translate_service6(view, decl, table_data or {},
                                _service_slots(program, decl, True), svc,
@@ -1028,9 +1044,15 @@ def _evaluate_ingress(program, packet, args, decl, masq, svc, nat, ct,
     remote = remote or remote6
   result = _evaluate_policy(program, work, *args, frags=svc.frags)
   result.service_stats = svc_stats
+  result.dsr_stats = dsr_stats
   if result.action == XdpAction.PASS and remote:
     view, later = frag_view(work, svc.frags)
-    sent = (send_to_remote6 if remote6 else send_to_remote)(view, nat, ct)
+    sent = None
+    if (not remote6 and masq.dsr is not None and frontend is not None):
+      sent, result.dsr_stats = dsr_send(view, masq, table_data, frontend)
+    if sent is None:
+      sent = (send_to_remote6 if remote6 else send_to_remote)(view, nat,
+                                                              ct)
     work, shown = frag_result(work, view, later, sent.packet, sent.rewrite)
     rewrite.update(shown)
     result.action = sent.action
@@ -2382,6 +2404,11 @@ def _nat_work_init(packet: dict[str, Any]) -> dict[str, Any]:
   for k in ("src_ip", "dst_ip", "src_port", "dst_port", "proto"):
     if packet.get(k) is not None:
       work[k] = packet[k]
+  # The IPv4 header's length and a direct server return option, as the
+  # decoder reports them.
+  if packet.get("_ihl") is not None and packet.get("src_ip") is not None:
+    work["ihl"] = packet["_ihl"]
+    work["dsr"] = packet.get("_dsr")
   # A first fragment's ports, which the decoder reads after an IPv6
   # fragment header although the rules do not.
   l4 = packet.get("_frag_l4")
@@ -3888,12 +3915,23 @@ def _svc_syn(flags: int) -> bool:
   return flags & 0x12 == 0x02
 
 
-def _svc_direct(state: ServiceState, flow: tuple, flags: int) -> None:
+def _svc_direct(state: ServiceState, flow: tuple, flags: int,
+                dsr: bool = False) -> None:
   """`fwl_svc_direct`: a packet to no frontend that opens a flow -- a
   TCP SYN, or a UDP datagram -- on a tuple whose reply a Service flow
-  recorded takes that tuple: the Service flow's reverse entry goes."""
+  recorded takes that tuple: the Service flow's reverse entry goes.
+
+  In a zone with `dsr`, a TCP segment that opens nothing, on a tuple
+  whose live reverse entry a direct server return option wrote, is a
+  packet of that flow: it refreshes the entry with what it shows."""
   src, dst, sport, dport, proto = flow
   if proto == service_lb.PROTOS["tcp"] and not _svc_syn(flags):
+    if dsr:
+      key = (dst, src, dport, sport, proto)
+      ent = state.rev.get(key)
+      if ent is not None and ent.dsr and service_lb.rev_live(proto, ent):
+        state.rev[key] = service_lb.rev_touch(
+          ent, service_lb.rev_shows(proto, flags, False))
     return
   key = (dst, src, dport, sport, proto)
   ent = state.rev.get(key)
@@ -3925,8 +3963,8 @@ def _svc_record(state: ServiceState, key: tuple, front, front_port: int,
   proto = key[4]
   shows = service_lb.rev_shows(proto, flags, False)
   have = state.rev.get(key)
-  if (have is not None and (have.addr, have.port, have.hairpin)
-      == (front, front_port, hairpin) and not _svc_syn(flags)
+  if (have is not None and (have.addr, have.port, have.hairpin, have.dsr)
+      == (front, front_port, hairpin, False) and not _svc_syn(flags)
       and service_lb.rev_live(proto, have)):
     state.rev[key] = service_lb.rev_touch(have, shows)
   else:
@@ -4057,7 +4095,7 @@ def translate_service(packet: dict[str, Any], decl, table_data,
   front = table_entries.lookup(
     "service", _svc_entries(table_data, decl.services), (dst, dport, proto))
   if front is None:
-    _svc_direct(state, flow, flags)
+    _svc_direct(state, flow, flags, getattr(decl, "dsr", None) is not None)
     return ServiceOutcome(packet=packet)
   number = _svc_origin(table_data, decl.origins, front,
                        front.value & service_lb.NUMBER_MAX, src)
@@ -4100,6 +4138,133 @@ def translate_service(packet: dict[str, Any], decl, table_data,
                           stats=stats)
   return ServiceOutcome(packet={**packet, **rewrite}, rewrite=rewrite,
                         stats=stats)
+
+
+# --- Direct server return (`dsr = <cidr4 set>`) -------------------------
+#
+# FWL_V04_SPEC.md § Direct server return, from the spec: the frontend's
+# node sends a Service flow to a backend in the set with the client's
+# own address, its first packet (a TCP SYN, every UDP datagram) carrying
+# the frontend in an IPv4 option; the backend's node reads the option at
+# its uplink, records the reply's reverse entry and removes it.
+
+
+@dataclass
+class DsrOutcome:
+  """What direct server return did to one packet.
+
+  `action` ends the program (DROP), or None to go on with `packet`.
+  `rewrite` holds the header fields changed, `stats` the `fwl_dsr_stats`
+  slots moved, `svc_stats` the `fwl_svc_stats` ones (an origin
+  refusal)."""
+  packet: dict[str, Any]
+  action: XdpAction | None = None
+  rewrite: dict[str, Any] = field(default_factory=dict)
+  stats: dict[str, int] = field(default_factory=dict)
+  svc_stats: dict[str, int] = field(default_factory=dict)
+
+
+def _dsr_frontend(text: str) -> tuple[int, int]:
+  """An option's `"<address>:<port>"` as (address, port) ints."""
+  addr, port = text.rsplit(":", 1)
+  return _ipv4_to_int(addr), int(port)
+
+
+def dsr_in(packet: dict[str, Any], decl, table_data, state: ServiceState,
+           endpoints, own_addrs=()) -> DsrOutcome | None:
+  """@tc_ingress of a zone with `dsr`, before the Services translation:
+  a packet carrying the option, or None for one without it.
+
+  Refused (DROP, `refused`): not a whole TCP or UDP packet, a frontend
+  that is not one of this node's, a destination that is not one of its
+  backends here; an origin table that does not admit the client drops
+  it as the translation would (`filtered`). Accepted: the reply's
+  reverse entry recorded as `_svc_record` records one (flagged `dsr`),
+  the option removed, and the packet goes on to the rules -- not
+  through the translation, as the frontend's flow translated. A local
+  backend is an address `fd` recorded for an endpoint: one of
+  `endpoints`, or of the endpoint the program runs for (`own_addrs`)."""
+  front_text = packet.get("_dsr")
+  if (front_text is None or packet.get("_ihl") != 7 or "vlan_id" in packet
+      or packet.get("ether_type") not in (None, 0x0800)):
+    return None
+  refused = DsrOutcome(packet=packet, action=XdpAction.DROP,
+                       stats={"refused": 1})
+  proto = service_lb.PROTOS.get(packet.get("proto"))
+  if (proto is None or packet.get("_frag_offset", 0)
+      or packet.get("_frag_more") or packet.get("src_port") is None
+      or packet.get("dst_port") is None):
+    return refused
+  src, dst = _ipv4_to_int(packet["src_ip"]), _ipv4_to_int(packet["dst_ip"])
+  sport, dport = int(packet["src_port"]), int(packet["dst_port"])
+  vip, vport = _dsr_frontend(front_text)
+  flags = _svc_tcp_flags(packet)
+  front = table_entries.lookup(
+    "service", _svc_entries(table_data, decl.services), (vip, vport, proto))
+  if front is None:
+    return refused
+  number = _svc_origin(table_data, decl.origins, front,
+                       front.value & service_lb.NUMBER_MAX, src)
+  if number is None:
+    return DsrOutcome(packet=packet, action=XdpAction.DROP,
+                      svc_stats={"filtered": 1})
+  backends = {service_lb.Backend(e.key[1], e.key[2])
+              for e in _svc_entries(table_data, decl.backends)
+              if e.key[0] == number}
+  own = {int(ipaddress.ip_address(str(a))) for a in own_addrs or ()
+         if ":" not in str(a)}
+  if (service_lb.Backend(dst, dport) not in backends
+      or (_local_endpoint(dst, endpoints) is None and dst not in own)):
+    return refused
+  key = (dst, src, dport, sport, proto)
+  shows = service_lb.rev_shows(proto, flags, False)
+  have = state.rev.get(key)
+  if (have is not None and (have.addr, have.port, have.hairpin, have.dsr)
+      == (vip, vport, False, True) and not _svc_syn(flags)
+      and service_lb.rev_live(proto, have)):
+    state.rev[key] = service_lb.rev_touch(have, shows)
+  else:
+    state.rev[key] = service_lb.Rev(vip, vport, False, shows, 0.0, True)
+  rewrite = {"ihl": 5, "dsr": None}
+  return DsrOutcome(packet={**packet, "_ihl": 5, "_dsr": None},
+                    rewrite=rewrite, stats={"accepted": 1})
+
+
+def dsr_send(work: dict[str, Any], decl, table_data,
+             frontend: tuple[int, int]) -> tuple[MasqOutcome | None, dict]:
+  """@tc_ingress of a zone with `dsr`, after the rules passed a Service
+  flow's packet for a backend on another node: (the send, the
+  `fwl_dsr_stats` slots moved), the send None for the snat_remote way.
+
+  A backend outside the zone's `dsr` set goes the snat_remote way, and
+  so does a fragment of a UDP datagram. A TCP SYN and every whole UDP
+  datagram gain the option naming `frontend`; the packet keeps the
+  client's address and is sent on by the FIB, which in the oracles'
+  world has no route (`no_route`). The oracles' FIB never says a packet
+  is too big, so neither the snat_remote way for a datagram nor the
+  drop of a SYN that would not fit is reached here: the system tests
+  and the FIB unit test hold those."""
+  be = _ipv4_to_int(work["dst_ip"])
+  peers = [ipaddress.IPv4Network(str(c), strict=False)
+           for c in (table_data or {}).get(decl.dsr.resolved, ())]
+  if not any(ipaddress.IPv4Address(be) in n for n in peers):
+    return None, {}
+  stats: dict[str, int] = {}
+  if work.get("proto") == "udp":
+    if work.get("_frag_offset", 0) or work.get("_frag_more"):
+      return None, {"snat": 1}
+    opt = True
+  else:
+    opt = _svc_syn(_svc_tcp_flags(work))
+  rewrite: dict[str, Any] = {}
+  if opt:
+    rewrite = {"ihl": 7,
+               "dsr": f"{_int_to_ipv4(frontend[0])}:{frontend[1]}"}
+    stats["option"] = 1
+  stats["sent"] = 1
+  out = _masq_send({**work, **rewrite}, "forwarded")
+  out.rewrite = rewrite
+  return out, stats
 
 
 def _reverse_service_error(packet: dict[str, Any],

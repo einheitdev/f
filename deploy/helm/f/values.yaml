@@ -35,6 +35,11 @@ config:
   socket-lb: null
   # NodePorts and LoadBalancer addresses on each node's uplink ("1").
   nodeports: null
+  # How a NodePort flow sent on to another node's backend is answered:
+  # snat (through the node it arrived at, the default) or dsr (by the
+  # backend's node straight to the client; native routing without
+  # encryption).
+  nodeport-mode: null
   # Masquerade pods' traffic out of the cluster (on unless "0"), and
   # ranges beyond the nodes' podCIDRs that are inside the cluster.
   masquerade: null

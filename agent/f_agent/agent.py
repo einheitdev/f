@@ -41,6 +41,7 @@ import threading
 import time
 
 from f_agent import drops as drop_events
+from f_agent import dsr
 from f_agent import flows as flow_records
 from f_agent import events as kevents
 from f_agent import fdctl
@@ -287,7 +288,7 @@ class Agent:
                health=None, taints=None, pod_cidrs=None, events=None,
                monotonic=time.monotonic, policy_health=None, wg=None,
                wg_publisher=None, state=None, firewall_registry=None,
-               firewall_health=None):
+               firewall_health=None, dsr_publisher=None):
     self.args = args
     self.fd = fd
     self.store = store
@@ -367,6 +368,9 @@ class Agent:
     # run left one. And what puts the node's key on its Node object.
     self.wg = wg
     self.wg_publisher = wg_publisher
+    # What says on the Node that its uplink reads direct server return
+    # (dsr.py), once fd runs such a policy.
+    self.dsr_publisher = dsr_publisher
     # Whether this run has removed what the other transport left: the
     # WireGuard device and annotations without encryption, the VXLAN
     # device with it.
@@ -464,8 +468,23 @@ class Agent:
       with self.node_changes() as go:
         if go:
           self.sync_node_routes(cluster, me)
+    with self.node_changes() as go:
+      if go:
+        self.publish_dsr(me)
     with self.node_changes():
       self.write_cni_config(cluster, me)
+
+  def publish_dsr(self, me):
+    """Say on the Node whether its uplink reads direct server return's
+    option: while in DSR mode and once fd runs a policy that reads it;
+    taken off otherwise, so the other nodes stop sending it the option
+    (dsr.py)."""
+    if self.dsr_publisher is None or me is None:
+      return
+    loaded = getattr(self.rec, "loaded", None) or {}
+    self.dsr_publisher.update(
+      getattr(me, "dsr", ""),
+      dsr.wanted(self.rec.config, loaded.get("tables")))
 
   def check(self):
     """The pass at rest, over the last full pass's cluster and plan,
@@ -1327,6 +1346,13 @@ def build_parser():
                  default=env("F_NODEPORTS", "") == "1",
                  help="serve NodePorts on this node's uplink "
                       "(docs/kubernetes.md)")
+  p.add_argument("--nodeport-mode", choices=translate.NODEPORT_MODES,
+                 default=env("F_NODEPORT_MODE", "") or "snat",
+                 help="how a NodePort flow sent on to a backend on another "
+                      "node is answered: through this node (snat, the "
+                      "default) or by the backend's node straight to the "
+                      "client (dsr; native routing without encryption, "
+                      "docs/kubernetes.md)")
   p.add_argument("--no-masquerade", dest="masquerade", action="store_false",
                  default=env("F_MASQUERADE", "1") != "0",
                  help="do not masquerade pods' traffic out of the cluster "
@@ -1651,6 +1677,7 @@ def main(argv=None):
   config = translate.Config(
     node_name=args.node_name, table_dir=args.table_dir, zone=args.zone,
     deliver=args.deliver, nodeports=args.nodeports,
+    nodeport_mode=args.nodeport_mode,
     masquerade=args.masquerade,
     masquerade6=(None if args.masquerade6 == ""
                  else args.masquerade6 == "1"),
@@ -1696,15 +1723,20 @@ def main(argv=None):
   if config.wireguard and not args.routes:
     LOG.warning("encryption: wireguard routes every other node's podCIDR "
                 "into %s; routes: \"0\" does not apply", wireguard.DEVICE)
+  if config.nodeport_mode == "dsr" and not config.dsr:
+    LOG.warning("nodeport-mode: dsr needs NodePorts (nodeports: \"1\"), "
+                "routing: native and no encryption; NodePort flows to "
+                "other nodes' backends go the snat way")
   addrs = api_addresses(args)
   LOG.info("node %s, zone %s, routing %s, encryption %s, identities per "
-           "%s, delivery %s, NodePorts %s, masquerade %s (IPv6 %s), socket "
+           "%s, delivery %s, NodePorts %s%s, masquerade %s (IPv6 %s), socket "
            "LB %s, IPv6 %s, API %s",
            config.node_name, config.zone,
            "wireguard" if config.wireguard else config.routing,
            config.encryption, args.identities,
            "on" if config.deliver else "off",
            "on" if config.nodeports else "off",
+           " (direct server return)" if config.dsr else "",
            "on" if config.masquerade else "off",
            "on" if config.masq6 else "off",
            "on" if config.sockets else "off",
@@ -1778,7 +1810,8 @@ def main(argv=None):
                 firewall_health=firewall.Health(
                   rec.stats, args.node_name, post=stale.poster(client)),
                 wg=wireguard.Device(args.wireguard_key, args.wireguard_port),
-                wg_publisher=wireguard.Publisher(client, args.node_name))
+                wg_publisher=wireguard.Publisher(client, args.node_name),
+                dsr_publisher=dsr.Publisher(client, args.node_name))
   if args.pod_cidr_pool:
     LOG.info("podcidr: nodes without a podCIDR get a /%d of %s",
              args.pod_cidr_size, args.pod_cidr_pool)

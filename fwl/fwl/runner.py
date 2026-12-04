@@ -425,6 +425,12 @@ def _check_tunnel(expected: dict, stats: dict | None, encap,
   return None
 
 
+def _dsr_named(c_source: str, deltas: dict[int, int]) -> dict:
+  """Direct server return slot deltas by their #define names."""
+  names = emitter.dsr_stat_names(c_source)
+  return {names.get(k, str(k)): v for k, v in deltas.items()}
+
+
 def _masq_named(c_source: str, deltas: dict[int, int]) -> dict:
   """Masquerade slot deltas by the names the emitted #defines give them."""
   names = emitter.masq_stat_names(c_source)
@@ -477,11 +483,16 @@ def _describe_nat(mappings: dict) -> str:
 
 
 def _check_masq(expected: dict, stats: dict | None, mappings: dict | None,
-                oracle: str) -> str | None:
-  """Compare `masq_stats` and `nat_mappings`, each a complete set."""
+                oracle: str, dsr: dict | None = None) -> str | None:
+  """Compare `masq_stats`, `dsr_stats` and `nat_mappings`, each a
+  complete set."""
   want = expected.get("masq_stats")
   if want is not None and stats is not None and dict(stats) != dict(want):
     return (f"masq_stats: expected {dict(want)}, got {dict(stats)} "
+            f"({oracle})")
+  want = expected.get("dsr_stats")
+  if want is not None and dsr is not None and dict(dsr) != dict(want):
+    return (f"dsr_stats: expected {dict(want)}, got {dict(dsr)} "
             f"({oracle})")
   if "nat_mappings" in expected and mappings is not None:
     _, seeded = pkt._parse_nat_state(
@@ -738,7 +749,8 @@ def _interpreter_oracle(
     return OracleResult("interpreter", "fail", svc_diff)
   masq_diff = _check_masq(
     case.expected, result.masq_stats,
-    nat_state._reply if masq is not None else None, "interpreter")
+    nat_state._reply if masq is not None else None, "interpreter",
+    dsr=result.dsr_stats)
   if masq_diff:
     return OracleResult("interpreter", "fail", masq_diff)
   spoof_diff = _check_spoof(
@@ -831,6 +843,9 @@ def _input_header(case: pkt.PktCase) -> dict[str, Any]:
   for key in ("ttl", "src_ip", "dst_ip", "src_port", "dst_port"):
     if key in case.packet.fields:
       out[key] = case.packet.fields[key]
+  if "_ihl" in case.packet.fields:
+    out["ihl"] = case.packet.fields["_ihl"]
+    out["dsr"] = case.packet.fields.get("_dsr")
   for key in ("src_ip6", "dst_ip6"):
     if key in case.packet.fields:
       out[key] = str(ipaddress.IPv6Address(case.packet.fields[key]))
@@ -1076,7 +1091,8 @@ def _bpf_oracle(
     masq_diff = _check_masq(
       case.expected, _masq_named(c_source, result.masq_deltas),
       _nat_from_bytes(result.nat_maps.get("fwl_nat", {}),
-                      result.nat_maps.get("fwl_nat6")), "bpf")
+                      result.nat_maps.get("fwl_nat6")), "bpf",
+      dsr=_dsr_named(c_source, result.dsr_deltas))
     if masq_diff:
       return OracleResult("bpf", "fail", masq_diff)
 
@@ -1407,7 +1423,7 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
     masq_diff = _check_masq(
       step.expected, res.masq_stats,
       nat._reply if _masq_zone(program) is not None else None,
-      "interpreter")
+      "interpreter", dsr=res.dsr_stats)
     if masq_diff:
       return OracleResult(
         "interpreter", "fail", f"step {i} ({step.name}): {masq_diff}")
@@ -1610,7 +1626,8 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
       masq_diff = _check_masq(
         step.expected, _masq_named(c_source, res.masq_deltas),
         _nat_from_bytes(res.nat_maps.get("fwl_nat", {}),
-                        res.nat_maps.get("fwl_nat6")), "bpf")
+                        res.nat_maps.get("fwl_nat6")), "bpf",
+        dsr=_dsr_named(c_source, res.dsr_deltas))
       if masq_diff:
         return OracleResult(
           "bpf", "fail", f"step {i} ({step.name}): {masq_diff}")
@@ -1957,6 +1974,9 @@ def _decode_output_packet(raw: bytes) -> dict[str, Any]:
   if off is None:
     return out
   ihl = (raw[off] & 0x0F) * 4
+  out["ihl"] = ihl // 4
+  # Direct server return: the option naming the frontend, or None.
+  out["dsr"] = pkt.decode_dsr_option(raw[off + 20:off + ihl])
   out["ttl"] = raw[off + 8]
   out["src_ip"] = ".".join(str(b) for b in raw[off + 12:off + 16])
   out["dst_ip"] = ".".join(str(b) for b in raw[off + 16:off + 20])

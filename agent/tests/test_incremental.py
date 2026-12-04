@@ -82,8 +82,12 @@ def make_node(rng, i, dual, v6only=False):
   cidr = "" if v6only else f"10.244.{i}.0/24"
   ips6 = (f"fc00::{i}",) if dual or v6only else ()
   cidr6 = f"fd00:{i}::/64" if dual or v6only else ""
-  return model.Node(name, ips, cidr, ips6, cidr6,
-                    labels={"role": rng.choice(("web", "db"))})
+  role = rng.choice(("web", "db"))
+  # Some nodes read direct server return, and a node made again may
+  # change its mind (no draw of its own: the other configurations'
+  # sequences stay what they were).
+  return model.Node(name, ips, cidr, ips6, cidr6, labels={"role": role},
+                    dsr="on" if role == "web" else "")
 
 def selector(rng):
   r = rng.random()
@@ -454,6 +458,8 @@ CONFIGS = {
                                 nodeports=True,
                                 cluster_cidrs=("10.96.0.0/16", "fd96::/64")),
   "no-ipv6": translate.Config(node_name=ME, ipv6=False, masquerade6=False),
+  "dsr": translate.Config(node_name=ME, nodeports=True,
+                          nodeport_mode="dsr"),
 }
 
 def run(config, seed, steps, tmp_path, dual=False, v6only=False,

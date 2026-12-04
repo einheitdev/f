@@ -84,6 +84,8 @@ class RunResult:
   # of `fwl_nat` and `conntrack` after it, by map name. Empty for an
   # object without them.
   masq_deltas: dict[int, int] = field(default_factory=dict)
+  # Direct server return: `fwl_dsr_stats` slots this run moved.
+  dsr_deltas: dict[int, int] = field(default_factory=dict)
   nat_maps: dict[str, dict[bytes, bytes]] = field(default_factory=dict)
   # Encapsulation: `fwl_tun_stats` slots this run moved, and the skb's
   # mark as the program left it (a tc run given a mark; None otherwise).
@@ -719,6 +721,9 @@ def _load_and_run_seq(
     prev_guard = read_percpu_slots(libbpf, obj, b"fwl_ep_guard")
     prev_svc = read_percpu_slots(libbpf, obj, b"fwl_svc_stats")
     prev_masq = read_percpu_slots(libbpf, obj, b"fwl_masq_stats")
+    # Only a zone's ingress object declares it: read where it is.
+    prev_dsr = read_percpu_slots(
+      libbpf, _holder(libbpf, obj, objs, "fwl_dsr_stats"), b"fwl_dsr_stats")
     prev_tun = read_percpu_slots(libbpf, obj, b"fwl_tun_stats")
     prev_drop = read_percpu_slots(libbpf, obj, b"fwl_drop_stats")
     drop_events: list[DropEvent] = []
@@ -825,6 +830,12 @@ def _load_and_run_seq(
       masq_deltas = {k: v - prev_masq.get(k, 0) for k, v in masq.items()
                      if v - prev_masq.get(k, 0)}
       prev_masq = masq
+      dsr = read_percpu_slots(
+        libbpf, _holder(libbpf, obj, objs, "fwl_dsr_stats"),
+        b"fwl_dsr_stats")
+      dsr_deltas = {k: v - prev_dsr.get(k, 0) for k, v in dsr.items()
+                    if v - prev_dsr.get(k, 0)}
+      prev_dsr = dsr
       tun = read_percpu_slots(libbpf, obj, b"fwl_tun_stats")
       tun_deltas = {k: v - prev_tun.get(k, 0) for k, v in tun.items()
                     if v - prev_tun.get(k, 0)}
@@ -845,6 +856,7 @@ def _load_and_run_seq(
         service_deltas=svc_deltas,
         service_flows=flows,
         masq_deltas=masq_deltas,
+        dsr_deltas=dsr_deltas,
         nat_maps=nat_maps,
         tunnel_deltas=tun_deltas,
         mark_out=mark_out,

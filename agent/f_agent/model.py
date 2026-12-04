@@ -26,6 +26,9 @@ WG_ENDPOINT_ANNOTATION = "f.einheit.dev/wireguard-endpoint"
 # NodePort flows it sent on to other nodes to its uplink: the other
 # nodes then send it those replies through their devices.
 WG_HANDOFF_ANNOTATION = "f.einheit.dev/wireguard-handoff"
+# Published by a node whose uplink reads direct server return's option
+# (dsr.py): the other nodes then send it NodePort flows directly.
+DSR_ANNOTATION = "f.einheit.dev/dsr"
 
 def labels_key(labels):
   """A hashable, ordered form of a label map."""
@@ -180,6 +183,10 @@ class Node:
   wg_key: str = dataclasses.field(default="", compare=False)
   wg_endpoint: str = dataclasses.field(default="", compare=False)
   wg_handoff: str = dataclasses.field(default="", compare=False)
+  # "on" when the node's uplink reads direct server return's option
+  # (dsr.py). Compared: it is a row of every node's `dsr_peers` table,
+  # which a change must reach.
+  dsr: str = ""
   # The node's labels: what a FirewallPolicy's nodeSelector reads
   # (firewall.py). The translation reads them every pass.
   labels: dict = dataclasses.field(default_factory=dict, compare=False)
@@ -213,6 +220,7 @@ class Node:
                wg_key=notes.get(WG_KEY_ANNOTATION, "") or "",
                wg_endpoint=notes.get(WG_ENDPOINT_ANNOTATION, "") or "",
                wg_handoff=notes.get(WG_HANDOFF_ANNOTATION, "") or "",
+               dsr=notes.get(DSR_ANNOTATION, "") or "",
                labels=dict(meta.get("labels") or {}))
 
 @dataclasses.dataclass
