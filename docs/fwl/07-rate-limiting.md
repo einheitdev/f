@@ -125,6 +125,8 @@ default allow
 
 Through 0.10 there was no `precision=`, and every `rate_limit` was counted per CPU. **A policy written before 0.11 that does not say `precision=` is now counted exactly**, which can only make it stricter: a rule that fired after `N` packets on one CPU fires after `N` packets across all of them. Where traffic for one bucket key reached a single CPU (one flow, or a NIC with one queue), nothing changes. Where it was spread, the rule fires sooner -- which is what the number in the rule always claimed. To keep the old behaviour exactly, add `precision=per_cpu`.
 
+What the difference looks like on a real cluster: the [FirewallPolicy](../kubernetes.md#firewallpolicy-policy-written-in-fwl) `ssh-guard` bans a source after its fourth SSH connection in a second. On a two-node kind cluster, each of 10 fresh clients opening 12 connections was banned after exactly four under `exact`; under `precision=per_cpu` none of 6 was banned, and all 12 connections of every burst went through, the node's CPUs each counting a few.
+
 `precision=` composes with `scope=`: `scope=global` makes the zones share one bucket, and `exact` makes the CPUs share its count; `scope=global, precision=per_cpu` shares the map between zones and still counts per CPU, which is what `scope=global` did through 0.10.
 
 ### What it costs
