@@ -152,7 +152,11 @@ def step_test(runner, opts):
   runner.run([opts.python, "-m", "pytest", "-q", "-p",
               "no:cacheprovider", "ci/tests"], cwd=REPO)
   runner.run([opts.python, "-m", "flake8", "deploy", "ci", "agent",
-              "kubectl-f"], cwd=REPO)
+              "kubectl-f", "tests/e2e"], cwd=REPO)
+  # The kind scripts' parsing and analysis; the scripts themselves need
+  # docker and kind, and run by hand (docs/releasing.md).
+  runner.run([opts.python, "-m", "pytest", "-q", "-p",
+              "no:cacheprovider", "tests/e2e"], cwd=REPO)
   # The CNI agent's tests import fwl from the tree beside them.
   runner.run([opts.python, "-m", "pytest", "-q", "-p",
               "no:cacheprovider", "tests"], cwd=REPO / "agent")

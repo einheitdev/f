@@ -138,11 +138,18 @@ def test_ci_runs_kubectl_fs_tests_and_lints_it(tmp_path):
   """kubectl-f is shipped code: tested and linted with the rest."""
   runner = FakeRunner()
   build.step_test(runner, opts(tmp_path))
-  assert any(c.endswith("flake8 deploy ci agent kubectl-f")
+  assert any(c.endswith("flake8 deploy ci agent kubectl-f tests/e2e")
              for c in runner.calls)
   assert sum(1 for c in runner.calls if c.endswith("pytest -q -p "
                                                    "no:cacheprovider tests")
              ) >= 3
+def test_ci_runs_the_kind_scripts_unit_tests(tmp_path):
+  """The kind scripts' parsing and analysis are tested in CI, though
+  the scripts need kind and run by hand."""
+  runner = FakeRunner()
+  build.step_test(runner, opts(tmp_path))
+  assert any(c.endswith("pytest -q -p no:cacheprovider tests/e2e")
+             for c in runner.calls)
 def test_the_chart_is_tested_with_helm_required(tmp_path):
   """The chart's test may not skip in CI for want of helm."""
   runner = FakeRunner()
