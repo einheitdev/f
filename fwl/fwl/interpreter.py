@@ -496,13 +496,22 @@ class ConntrackTable:
   An ICMP error is RELATED when the datagram it CARRIES names a tracked
   flow, forward or reverse. Nothing is created or refreshed for it: an
   error is evidence about a flow, not traffic belonging to one.
+
+  A flow a `@tc_ingress` block opened is *undelivered* until a
+  `@tc_egress` block admits a packet of it (FWL_V04_SPEC.md §
+  Connection tracking, "Delivery"): in a `@tc_egress` block its
+  forward key is as good as absent, so the endpoint it is delivered to
+  judges its first packet as one from another node, and that block's
+  admission is what delivers it. `hook` is the block's kind; None (an
+  XDP block, a NAT anchor) is neither tc hook.
   """
   def __init__(self, entries=None):
     self._fwd: set[tuple] = set(entries or ())
+    self._undelivered: set[tuple] = set()
 
   def state_for(self, packet: dict[str, Any],
-                v6: bool = False) -> ast.CtState:
-    """Classify `packet` against the current table.
+                v6: bool = False, hook: str | None = None) -> ast.CtState:
+    """Classify `packet` against the current table, as `hook` sees it.
 
     `v6`: the program tracks IPv6 flows (`_tracks_v6`); otherwise an
     IPv6 frame is NEW whatever the table holds.
@@ -512,7 +521,9 @@ class ConntrackTable:
       return ast.CtState.NEW
     proto, src, dst, sport, dport = key
     rev = (proto, dst, src, dport, sport)
-    if key in self._fwd or rev in self._fwd:
+    fwd = key in self._fwd and not (
+      hook == ast.HOOK_TC_EGRESS and key in self._undelivered)
+    if fwd or rev in self._fwd:
       return ast.CtState.ESTABLISHED
     if packet.get("ether_type") == 0x86DD:
       inner = _icmp6_inner_key(packet)
@@ -529,13 +540,25 @@ class ConntrackTable:
       return ast.CtState.INVALID
     return ast.CtState.NEW
 
-  def create(self, packet: dict[str, Any], v6: bool = False) -> bool:
+  def create(self, packet: dict[str, Any], v6: bool = False,
+             hook: str | None = None) -> bool:
     """Insert `packet`'s forward key (no-op for untracked frames);
-    whether that made an entry -- the flow opened."""
+    whether that made an entry -- the flow opened.
+
+    In a `@tc_ingress` block the entry is undelivered; in a
+    `@tc_egress` block an undelivered one is delivered instead, which
+    makes no entry.
+    """
     key = _ct_key(packet, v6)
-    if key is None or key in self._fwd:
+    if key is None:
+      return False
+    if key in self._fwd:
+      if hook == ast.HOOK_TC_EGRESS:
+        self._undelivered.discard(key)
       return False
     self._fwd.add(key)
+    if hook == ast.HOOK_TC_INGRESS:
+      self._undelivered.add(key)
     return True
 
 
@@ -1180,7 +1203,8 @@ def _evaluate_policy(
   uses_ct = _program_uses_conntrack(program)
   track6 = _tracks_v6(program)
   ct = conntrack if conntrack is not None else ConntrackTable()
-  ct_state = ct.state_for(packet, track6)
+  hook = program.hook.kind
+  ct_state = ct.state_for(packet, track6, hook)
   # pkt.zone's constant value is the @xdp block's zone (the hook
   # argument); works for a Program (delegates to programs[0]) or a
   # ZoneProgram passed directly by the cross-zone runner (v0.4 § 6.4).
@@ -1220,7 +1244,7 @@ def _evaluate_policy(
     admits = result is XdpAction.PASS or (
       result is XdpAction.REDIRECT and program.hook.is_tc)
     if uses_ct and admits and ct_state == ast.CtState.NEW:
-      ct.create(packet, track6)
+      ct.create(packet, track6, hook)
     if admits:
       admitted()
     return EvalResult(
@@ -1247,7 +1271,7 @@ def _evaluate_policy(
         rule.action == ast.Action.REDIRECT and program.hook.is_tc)
       opened = False
       if uses_ct and admits and ct_state == ast.CtState.NEW:
-        opened = ct.create(packet, track6)
+        opened = ct.create(packet, track6, hook)
       if admits:
         admitted()
       dropped = rule.action == ast.Action.DROP
@@ -1304,7 +1328,7 @@ def _evaluate_policy(
     # (no `default` clause) does not.
     if (uses_ct and program.default.action == ast.Action.ALLOW
         and ct_state == ast.CtState.NEW):
-      opened = ct.create(packet, track6)
+      opened = ct.create(packet, track6, hook)
     if program.default.action == ast.Action.ALLOW:
       admitted()
   else:

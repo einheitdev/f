@@ -8533,6 +8533,9 @@ def _emit_parse_prelude(
   uses_flow = _program_uses_flow(program)
   if ct6 is None:
     ct6 = _tracks_v6(program)
+  # A @tc_egress block reads a flow no @tc_egress has delivered yet as
+  # new (`_ct_delivers`).
+  delivers = uses_ct and _ct_delivers(program)
 
   decls: list[str] = ["__u8 proto = 0;"]
   # v4_ok gates every v4-field comparison so that v6-packet (or non-IP
@@ -8622,6 +8625,10 @@ def _emit_parse_prelude(
     decls.append("__u32 ct_k_src = 0, ct_k_dst = 0;")
     decls.append("__u16 ct_k_sport = 0, ct_k_dport = 0;")
     decls.append("__u8 ct_k_proto = 0;")
+  # The forward entry this @tc_egress block read as new because it is
+  # undelivered: what its admission delivers instead of inserting.
+  if delivers:
+    decls.append("__u8 ct_pend = 0;")
   # The IPv6 key, for an object that tracks IPv6: the addresses as the
   # bytes on the wire, in two u64 halves each (a split pipeline's
   # scratch holds scalars), and ct_v6 gating creation as ct_v4 does.
@@ -8810,7 +8817,7 @@ def _emit_parse_prelude(
         };
         __u8 _ct_rev = 0;
         struct fwl_conn_value *_ct_v =
-          bpf_map_lookup_elem(&conntrack, &_ct_f);
+          bpf_map_lookup_elem(&conntrack, &_ct_f);{undelivered}
         if (!_ct_v) {
           _ct_v = bpf_map_lookup_elem(&conntrack, &_ct_r);
           _ct_rev = 1;
@@ -8860,11 +8867,15 @@ def _emit_parse_prelude(
         } else if (proto == IPPROTO_TCP && !tcp_syn) {
           ct_state = 3;
         }"""
+    ct_block = ct_block.replace(
+      "{undelivered}", _CT_UNDELIVERED_PROBE.format(v="_ct_v")
+      if delivers else "")
 
   v6_branch = ""
   if v6_active:
     v6_branch = _emit_v6_branch(fields, needs_l4, needs_tcp, needs_icmp6,
-                                ct6=ct6 and uses_ct, frag_rules=frag_rules)
+                                ct6=ct6 and uses_ct, frag_rules=frag_rules,
+                                delivers=delivers)
 
   # v0.4 VLAN dispatch. Emitted in EVERY prelude (not just programs
   # that read vlan fields) so an existing IPv4/IPv6 rule still matches
@@ -8941,7 +8952,7 @@ def _emit_parse_prelude(
 """
 
 
-def _emit_ct6_block() -> str:
+def _emit_ct6_block(delivers: bool = False) -> str:
   """The IPv6 branch's conntrack probe: the IPv4 one, over `conntrack6`.
 
   Same classification (a hit either way is ESTABLISHED, a SYN-less TCP
@@ -8950,8 +8961,11 @@ def _emit_ct6_block() -> str:
   one rule. The ports are the L4 parse's, read at the fixed offset: a
   frame behind an extension header keys with ports 0 and its own next
   header, and so never matches a TCP or UDP flow.
+
+  `delivers`: a @tc_egress block, which reads an undelivered forward
+  entry as new (`_ct_delivers`).
   """
-  return """
+  block = """
         ct_v6 = 1;
         __builtin_memcpy(&ct_k6_s0, (__u8 *)&ip6->saddr, 8);
         __builtin_memcpy(&ct_k6_s1, (__u8 *)&ip6->saddr + 8, 8);
@@ -8976,7 +8990,7 @@ def _emit_ct6_block() -> str:
         __builtin_memcpy((__u8 *)_ct6_r.dst_addr + 8, &ct_k6_s1, 8);
         __u8 _ct6_rev = 0;
         struct fwl_conn_value *_ct6_v =
-          bpf_map_lookup_elem(&conntrack6, &_ct6_f);
+          bpf_map_lookup_elem(&conntrack6, &_ct6_f);{undelivered}
         if (!_ct6_v) {
           _ct6_v = bpf_map_lookup_elem(&conntrack6, &_ct6_r);
           _ct6_rev = 1;
@@ -8997,11 +9011,15 @@ def _emit_ct6_block() -> str:
         } else if (proto == IPPROTO_TCP && !tcp_syn) {
           ct_state = 3;
         }"""
+  return block.replace(
+    "{undelivered}",
+    _CT_UNDELIVERED_PROBE.format(v="_ct6_v") if delivers else "")
 
 
 def _emit_v6_branch(
   fields: set[str], needs_l4: bool, needs_tcp: bool,
   needs_icmp6: bool = False, ct6: bool = False, frag_rules: bool = False,
+  delivers: bool = False,
 ) -> str:
   """Emit the IPv6 parse branch for the dual-stack prelude (v0.2).
 
@@ -9014,7 +9032,8 @@ def _emit_v6_branch(
   touching them fall through.
 
   `ct6`: the object tracks IPv6 flows, so the branch probes `conntrack6`
-  exactly as the IPv4 branch probes `conntrack` (`_emit_ct6_block`).
+  exactly as the IPv4 branch probes `conntrack` (`_emit_ct6_block`);
+  `delivers` as there.
 
   `frag_rules` (a tc block): a fragment header straight after the fixed
   header of an untagged frame is read through. The protocol is its next
@@ -9146,7 +9165,7 @@ def _emit_v6_branch(
           proto = *(__u8 *)(ip6 + 1);"""
   l4_block = frag_head + l4_block
   if ct6:
-    l4_block += _emit_ct6_block()
+    l4_block += _emit_ct6_block(delivers)
 
   # `l3` / `l3_proto` are the VLAN-aware L3 pointer + EtherType the
   # prelude computes once (offset 14 untagged, 18 tagged); deriving
@@ -9712,7 +9731,35 @@ def _emit_vlan_compare(cmp: ast.Comparison) -> str:
   return f"(vlan_ok && ({c_field} {cmp.op} {val}))"
 
 
-def _emit_ct_create(indent: str = "    ", ct6: bool = False) -> str:
+# The `state` bit of a conntrack entry a @tc_ingress block opened and no
+# @tc_egress block has admitted a packet of yet: the flow is not yet
+# delivered (FWL_V04_SPEC.md § Connection tracking, "Delivery"). Beside
+# the teardown marks (0x01, 0x02, 0x04), which fd's GC reads; it reads
+# none of this one. `include/f/conntrack_mgr.h` names it too.
+CT_UNDELIVERED = 0x08
+
+# A @tc_egress block's forward probe: an undelivered entry is a miss
+# here, remembered in `ct_pend` for the admission that delivers it. Its
+# reverse is still probed, and the miss classified as any other is
+# (related, invalid, new); no refresh and no teardown mark, which the
+# block that opened the flow made for this very packet.
+_CT_UNDELIVERED_PROBE = """
+        if ({v} && ({v}->state & 0x08)) {{
+          ct_pend = 1;
+          {v} = 0;
+        }}"""
+
+
+def _ct_delivers(program) -> bool:
+  """Whether `program` is a @tc_egress block: what is delivered to an
+  endpoint, which reads a flow no @tc_egress block has admitted yet as
+  new and delivers it by admitting it."""
+  hook = getattr(program, "hook", None)
+  return hook is not None and hook.kind == ast.HOOK_TC_EGRESS
+
+
+def _emit_ct_create(indent: str = "    ", ct6: bool = False,
+                    hook: str | None = None) -> str:
   """Conntrack entry-creation snippet (the body before an allow return).
 
   Inserts the forward 5-tuple when the packet is an allowed NEW IPv4
@@ -9723,7 +9770,30 @@ def _emit_ct_create(indent: str = "    ", ct6: bool = False) -> str:
   `ct6`: the object tracks IPv6 too, and an allowed NEW IPv6 flow
   (`ct_v6 && ct_state == 0`) is inserted into `conntrack6` the same
   way. Without it the snippet is byte for byte what it always was.
+
+  `hook`: the block's tc hook, or None (XDP: the snippet as it always
+  was). A @tc_ingress block's entry is undelivered (`CT_UNDELIVERED`);
+  a @tc_egress block's admission of a flow it read as new because it
+  is undelivered (`ct_pend`) clears the bit instead of inserting.
   """
+  state = "1"
+  if hook == ast.HOOK_TC_INGRESS:
+    state = f"1 | 0x{CT_UNDELIVERED:02x}"
+
+  def make(table, key, value):
+    insert = (f"bpf_map_update_elem("
+              f"&{table}, &{key}, &{value}, BPF_NOEXIST);\n")
+    if hook != ast.HOOK_TC_EGRESS:
+      return f"{indent}  {insert}"
+    return (
+      f"{indent}  if (ct_pend) {{\n"
+      f"{indent}    struct fwl_conn_value *_ct_pv =\n"
+      f"{indent}      bpf_map_lookup_elem(&{table}, &{key});\n"
+      f"{indent}    if (_ct_pv) _ct_pv->state &= ~0x{CT_UNDELIVERED:02x};\n"
+      f"{indent}  }} else {{\n"
+      f"{indent}    {insert}"
+      f"{indent}  }}\n")
+
   v6 = ""
   if ct6:
     v6 = (
@@ -9740,10 +9810,9 @@ def _emit_ct_create(indent: str = "    ", ct6: bool = False) -> str:
       f"(__u8 *)_ct6_ck.dst_addr + 8, &ct_k6_d1, 8);\n"
       f"{indent}  struct fwl_conn_value _ct6_cv = {{\n"
       f"{indent}    .last_seen_ns = bpf_ktime_get_ns(),"
-      f" .packets = 1, .state = 1,\n"
+      f" .packets = 1, .state = {state},\n"
       f"{indent}  }};\n"
-      f"{indent}  bpf_map_update_elem("
-      f"&conntrack6, &_ct6_ck, &_ct6_cv, BPF_NOEXIST);\n"
+      + make("conntrack6", "_ct6_ck", "_ct6_cv") +
       f"{indent}}}\n"
       f"{indent}"
     )
@@ -9756,10 +9825,9 @@ def _emit_ct_create(indent: str = "    ", ct6: bool = False) -> str:
     f"{indent}  }};\n"
     f"{indent}  struct fwl_conn_value _ct_cv = {{\n"
     f"{indent}    .last_seen_ns = bpf_ktime_get_ns(),"
-    f" .packets = 1, .state = 1,\n"
+    f" .packets = 1, .state = {state},\n"
     f"{indent}  }};\n"
-    f"{indent}  bpf_map_update_elem("
-    f"&conntrack, &_ct_ck, &_ct_cv, BPF_NOEXIST);\n"
+    + make("conntrack", "_ct_ck", "_ct_cv") +
     f"{indent}}}\n"
     f"{indent}"
   )
@@ -11733,7 +11801,8 @@ def _emit_zone_source(
   # a struct the daemon owns byte-for-byte in include/f/types.h.
   if any(_program_uses_flow(u) for u in units):
     conntrack_decl += "\n" + _maybe_pin(_FLOW_DECL, pinned_shared)
-  ct_create = _emit_ct_create(ct6=ct6) if uses_ct else ""
+  ct_create = _emit_ct_create(
+    ct6=ct6, hook=zp.hook.kind if target.is_tc else None) if uses_ct else ""
   # IP fragments: in a tc object whose rules read a transport field, a
   # first fragment is remembered by whatever admits it, as conntrack
   # state is created, for its datagram's later fragments.
@@ -12144,6 +12213,8 @@ def _scratch_members(zp: ast.ZoneProgram) -> list[tuple[str, str]]:
       ("__u16", "ct_k_sport"), ("__u16", "ct_k_dport"),
       ("__u8", "ct_k_proto"),
     ]
+    if _ct_delivers(zp):
+      m.append(("__u8", "ct_pend"))
   if _tracks_v6(zp):
     m += [
       ("__u8", "ct_v6"),

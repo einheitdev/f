@@ -437,11 +437,11 @@ class TestTheCorpusIsNotVacuous:
     path = _DIR / "seq_delivery_opens_a_conntrack_flow.pkt"
     real = interpreter.ConntrackTable.create
 
-    def create_but_not_for_delivery(self, packet, v6=False):
+    def create_but_not_for_delivery(self, packet, v6=False, hook=None):
       # The delivered SYN is the only packet that may open the flow.
       if packet.get("syn"):
         return None
-      return real(self, packet, v6)
+      return real(self, packet, v6, hook)
 
     monkeypatch.setattr(interpreter.ConntrackTable, "create",
                         create_but_not_for_delivery)

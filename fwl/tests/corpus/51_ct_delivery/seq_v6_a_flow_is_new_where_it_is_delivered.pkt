@@ -1,0 +1,49 @@
+name: "an IPv6 flow a pod's @tc_ingress opened is new where it is delivered"
+# The same over conntrack6, in blocks that parse IPv6.
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state == established
+  drop if pkt.src_ip6 in fd00:dead::/32
+  allow
+
+  @tc_egress(pods)
+  allow if conntrack(pkt).state == established
+  drop if pkt.src_ip6 in fd00:dead::/32
+  drop if pkt.proto == tcp and pkt.dst_port == 22
+  drop if conntrack(pkt).state == invalid
+  allow
+
+hook: tc_ingress
+endpoint_ident: 1000
+endpoint_addrs: ["fd00:244::10"]
+
+sequence:
+  - name: "the SYN to 22 leaves the client"
+    hook: tc_ingress
+    builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:244::20", src_port=40000, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: "its destination judges it as new"
+    hook: tc_egress
+    endpoint_ident: 2000
+    builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:244::20", src_port=40000, dst_port=22, syn=true)
+    expected: { bpf_action: drop }
+  - name: "the SYN to 80 leaves the client"
+    hook: tc_ingress
+    endpoint_ident: 1000
+    builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:244::20", src_port=40001, dst_port=80, syn=true)
+    expected: { bpf_action: allow }
+  - name: "a segment of it before its SYN is delivered is invalid"
+    hook: tc_egress
+    endpoint_ident: 2000
+    builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:244::20", src_port=40001, dst_port=80, ack=true)
+    expected: { bpf_action: drop }
+  - name: "the SYN is delivered"
+    hook: tc_egress
+    builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:244::20", src_port=40001, dst_port=80, syn=true)
+    expected: { bpf_action: allow }
+  - name: "its next segment is established there"
+    hook: tc_egress
+    builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:244::20", src_port=40001, dst_port=80, ack=true)
+    expected: { bpf_action: allow }
