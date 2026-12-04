@@ -14,7 +14,7 @@ python3 tests/e2e/kind_conformance.py \
 ```
 
 - It creates a two-node kind cluster (`disableDefaultCNI: true`, `kubeProxyMode: none`), deploys `deploy/k8s/f-cni.yaml` with `api-host`, `nodeports: "1"` and `routing: native` (or `--routing tunnel`), and removes the control-plane taint so both nodes take workloads. `--reuse` runs against a cluster that already has f deployed.
-- `--image` and `--compiler-image` default to the released `ghcr.io/einheitdev/f:0.12.0` and `f-compiler:0.12.0`, which the nodes pull. A local build (`docker.io/library/<name>:<tag>`) is loaded with `kind load docker-image` instead.
+- `--image` and `--compiler-image` default to the released `ghcr.io/einheitdev/f:0.13.0` and `f-compiler:0.13.0`, which the nodes pull. A local build (`docker.io/library/<name>:<tag>`) is loaded with `kind load docker-image` instead.
 - It downloads `kubernetes-test-linux-amd64.tar.gz` for the API server's own version from dl.k8s.io and caches `e2e.test` and `ginkgo` in `--cache` (default `<work>/cache`; `--work` defaults to `/tmp/f-conformance`).
 - It runs ginkgo with `--procs` parallel processes (default 6), passing `--kubectl-path` (the specs exec into pods with kubectl) and `--num-nodes` (specs that need two nodes read it, not the API).
 - It prints, per suite, how many specs passed, failed, were skipped by the list and skipped themselves at run time, and names every failure. `results.json` in `--work` holds the same with each failure's message; `e2e.log` holds ginkgo's transcript.
@@ -43,6 +43,28 @@ Skipped, by `SKIPS` in `tests/e2e/kind_conformance.py` (the first match names th
 Everything else in scope runs, including the specs for limits f documents, so those count as failures rather than disappearing. LoadBalancer Services and externalIPs are f's since branch `loadbalancer` (docs/kubernetes.md § Services), and the Services specs about them, which need no cloud -- a LoadBalancer's ClusterIP with TCP and UDP on one port, an external IP reached from a pod, the health-check node port with only terminating endpoints -- run.
 
 ## Results
+
+Run 2026-12-04, the 0.13.0 release check, the first made by [releasing.md](releasing.md) and `tests/e2e/release_check.py` (`-j 2`): master at `f84cd2b` (the 4-tuple move, newcomer pass 2, the MIT license) with the version set to 0.13.0 (branch `rel0130`), Kubernetes v1.37.0, no kube-proxy, with **images built as the release workflow builds them** (`ci/build.py image`, amd64), `f:0130rc` and `f-compiler:0130rc`.
+
+| cluster | NetworkPolicy | Services | DualStack |
+|---|---|---|---|
+| `--dual-stack` | 46/0 | 47/0 | 22/0 |
+| `--dual-stack --routing tunnel` | 46/0 | 47/0 | 22/0 |
+| `--ipv6-only` | 46/0 | 47/0 | – |
+| `--dual-stack --routing tunnel --encryption wireguard` | 46/0 | 47/0 | 22/0 |
+| `--dual-stack --set nodeport-mode=dsr` | 46/0 | 47/0 | 22/0 |
+
+Skipped as below (SCTP, `[Disruptive]`, three schedulable nodes). Two clusters at a time, every spec passed on the first run: no etcd timeouts this time. On the natively routed and the WireGuard clusters every agent ran with `F_VERIFY_INCREMENTAL=1`: 4,615 incremental passes compared with a full translation (2,338 and 2,277), none differed. On the `nodeport-mode=dsr` cluster `kind_dsr.py` passed 5/5 after the suites.
+
+The kind scripts on the same images: `kind_cni` 9/9, `kind_dualstack` 16/16, `kind_encap` 9/9, `kind_flows` 7/7, `kind_fqdn` 10/10, `kind_loadbalancer` 10/10, `kind_masq` 9/9 and with `--dual-stack` 17/17, `kind_observe` 7/7, `kind_services` 9/9, `kind_socklb` 7/7 natively and 7/7 with `--routing tunnel`, `kind_firewall` 7/7, and `kind_ops`: `kubectl f install` single-stack (8 passed, 2 skipped), dual-stack (10, 1) and with WireGuard (9, 1), and `helm install` of `deploy/helm/f` single-stack (8, 2) and dual-stack (10, 1) with the documented line for a cluster without kube-proxy (`api-host`, `api-port`, `nodeports=1`; before this check the script left out `nodeports=1`, so its NodePort check was skipped rather than run), and beside kube-proxy (8, 2). `masq-ds` failed in the first run, 8 of 17 checks, each from check 5 on that needed the outside container: `kind_masq.py` named its outside container `f-masq-internet` whatever the cluster, so the `masq` job, ending first, deleted the one `masq-ds` was using. Fixed on `rel0130` (the container is `<cluster>-internet`, as in `kind_encap.py`, which shares it); `masq` and `masq-ds` run again together then passed 9/9 and 17/17, and `encap`, which uses the same container, run alone failed its check 4 once: its capture of pod addresses outside the tunnel caught two worker pods' packets to the API server at the control-plane node's own address, which leave natively by design ([kubernetes-internals.md](kubernetes-internals.md#not-done-yet-in-detail), the tunnel on a network that checks sources), and which the earlier runs had not happened to catch. The check now captures pod-to-pod packets only (`src net` and `dst net` the pod range), and `encap` passed 9/9 again.
+
+**Upgrade from 0.12.0** (`kind_upgrade.py --from 0.12.0`): 0.12.0's manifest and the released images, then this tree's manifest with the images above, under six streams (ClusterIP, the backend pod's address and a NodePort from a container on kind's network, both families). Natively routed: roll 27.9 s, longest gap in every stream 0.11 s, no stream dropped, all 1,776 new connections from the roll on answered, the other pod's 452 probes all refused, a half-closed connection sent 8 MiB after 75 s quiet across the upgrade, a new Service answered in both families. With `routing: tunnel` and `encryption: wireguard`: roll 28.5 s, longest gap 0.11 s, no drops, 1,782 new connections answered, 484 probes refused, both nodes `wireguard-handoff: on`, 30 s of the worker's wire 6,788 WireGuard datagrams of 6,837 and no stream byte in the clear. The roll took longer than 0.12.0's natively routed one (13.8 s): each node now waits for the new agent's first pass before the next node rolls (the agent's readiness probe).
+
+**The 4-tuple move on the release images.** The forced collision of [kubernetes-internals.md](kubernetes-internals.md#services) ("A 4-tuple two flows would share"), on a dual-stack native two-node cluster with the images above: a stream through the ClusterIP and then a direct connection to the backend from the same port, and the other way round, 5 times per order and family: 0 of 20 streams lost, every second connection answered.
+
+**The quickstart.** [quickstart-kind.md](quickstart-kind.md) as written (`kind_quickstart.py`), its blocks with this tree's kubectl-f and the images above tagged `ghcr.io/einheitdev/f:0.13.0` and `f-compiler:0.13.0`: once to update the page to 0.13.0's output (install's `Applying f 0.13.0 ...`, explain's why-lines without identity numbers, `policy test`'s `step 5`, and `kubectl f status --wait` in place of the `sleep`s, with the status tables it prints), then 19 of 19 blocks as written, as the release check's `quickstart` job.
+
+### Earlier: the 0.12.0 release check
 
 Run 2026-12-04, the 0.12.0 release check: master at `447f2b1` (flow records; direct server return; a flow is new where it is delivered; the conntrack state byte) with the version set to 0.12.0 (branch `rel0120`), Kubernetes v1.37.0, no kube-proxy, with **images built as the release workflow builds them** (`ci/build.py image`, amd64), `f:0120rc` and `f-compiler:0120rc`.
 

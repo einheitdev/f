@@ -6,7 +6,7 @@ The checks run on one workstation with docker and kind. They never change the ma
 
 ## 1. The release branch and its version
 
-Branch `relXYZ` from master. Set the version to `X.Y.Z` where it is carried: `VERSION`, the chart's `version` and `appVersion` (`deploy/helm/f/Chart.yaml`), the manifest's images (`deploy/k8s/f-cni.yaml`), and `tests/e2e/kind_conformance.py`'s default images (CLAUDE.md, "Build Commands", says which files read `VERSION`). `ci/build.py tag-check --release-tag vX.Y.Z` must pass on this commit: it refuses a `-dev` version.
+Branch `relXYZ` from master. Set the version to `X.Y.Z` where it is carried: `VERSION`, the chart's `version` and `appVersion` (`deploy/helm/f/Chart.yaml`), the manifests' images (`deploy/k8s/f-cni.yaml`, and `deploy/k8s/f.yaml`, [container.md](container.md)'s firewall-per-node example, which names the latest release and so moves only at a release), `tests/e2e/kind_conformance.py`'s default images, and the defaults [conformance.md](conformance.md)'s "Running it" names for them (CLAUDE.md, "Build Commands", says which files read `VERSION`). `ci/build.py tag-check --release-tag vX.Y.Z` must pass on this commit: it refuses a `-dev` version.
 
 ## 2. The images, as the release builds them
 
@@ -32,8 +32,10 @@ Put it back to 128 when done. Check the disk (`df -h /var /tmp`): every cluster 
 tests/e2e/release_check.py --kind KIND --kubectl KUBECTL --helm HELM \
   --image docker.io/library/f:XYZrc \
   --compiler-image docker.io/library/f-compiler:XYZrc \
-  --cache ~/.cache/f-conformance -j 2
+  --cache ~/.cache/f-conformance --prefix relXYZ --work WORK -j 2
 ```
+
+Run `tests/e2e`'s unit tests after committing the version: one reads the committed tree (`git archive HEAD`) and fails on a `VERSION` that differs from it. Give `--helm`, or the `ops-helm*` jobs are left out. `--prefix` names the clusters (`relXYZ-<job>`); every job keeps its kubeconfig in `WORK/<job>`, so `~/.kube/config` is never touched. The quickstart's page usually changes with the release (below), so run the `quickstart` job alone first, fix the page until it passes, then the rest.
 
 It runs every job below, two clusters at a time (`-j`). Do not run four: with four clusters at once on one workstation, etcd timed out (`etcdserver: request timed out`) and failed specs that passed alone. Each job logs to `<work>/<job>.log` and prints a `RESULT` line; `--list` prints every job's commands without running anything, and naming jobs runs only those, which is how a failed job is run again alone.
 
@@ -42,7 +44,7 @@ It runs every job below, two clusters at a time (`-j`). Do not run four: with fo
 | `conf-ds`, `conf-tun`, `conf-v6`, `conf-wg` | the upstream sig-network suites ([conformance.md](conformance.md)) on a dual-stack cluster, with `routing: tunnel`, IPv6-only, and with WireGuard; on `conf-ds` and `conf-wg` every agent also compares each incremental pass with a full translation (`F_VERIFY_INCREMENTAL=1`) and none may differ |
 | `conf-dsr` | the suites with `nodeport-mode=dsr`, then `kind_dsr.py` |
 | `cni`, `dualstack`, `encap`, `flows`, `fqdn`, `lb`, `masq`, `masq-ds`, `observe`, `services`, `socklb`, `socklb-tun` | each `tests/e2e/kind_*.py` script |
-| `ops`, `ops-ds`, `ops-wg`, and with `--helm` `ops-helm`, `ops-helm-ds`, `ops-helm-kp` | `kubectl f install`, `status` and `connectivity test`, and the Helm chart with default values |
+| `ops`, `ops-ds`, `ops-wg`, and with `--helm` `ops-helm`, `ops-helm-ds`, `ops-helm-kp` | `kubectl f install`, `status` and `connectivity test`, and the Helm chart with default values, plus on a cluster without kube-proxy the documented `api-host`, `api-port` and `nodeports=1` (README, kubernetes.md § With Helm); `ops-helm-kp` keeps kube-proxy |
 | `upgrade`, `upgrade-wg` | `kind_upgrade.py`: the rolling upgrade from the previous release, natively and with WireGuard |
 | `firewall` | `kind_firewall.py`: the FirewallPolicy regressions fixed in 0.12.0 |
 | `quickstart` | `kind_quickstart.py`: [quickstart-kind.md](quickstart-kind.md) as written |
@@ -52,7 +54,7 @@ The rest of this section is each new check on its own, as the driver runs it.
 ### The upgrade from the previous release
 
 ```sh
-tests/e2e/kind_upgrade.py --kind KIND --kubectl KUBECTL --from 0.11.0 \
+tests/e2e/kind_upgrade.py --kind KIND --kubectl KUBECTL --from A.B.C \
   --image docker.io/library/f:XYZrc \
   --compiler-image docker.io/library/f-compiler:XYZrc --delete
 tests/e2e/kind_upgrade.py ... --routing tunnel --encryption wireguard
@@ -84,8 +86,8 @@ Every `sh` block of the page in order, as written, compared with the `text` bloc
 
 - [conformance.md](conformance.md), "Results": the release check, newest first: the suites' table, the incremental comparisons, the scripts, the upgrade's numbers (roll time, longest gaps, connections, probes), the FirewallPolicy check before and after, the quickstart.
 - `docs/RELEASE_vX.Y.Z.md`: the release notes; the workflow publishes this file as the release's page, so it must exist under that name.
-- The current-release pins at `vX.Y.Z`: the README's `kind.yaml` URL and its install, Helm, package and image lines; kubernetes.md's install, Helm and manifest lines; gke.md's kubectl-f; install.md's package names; and what was marked "on master, not released" is now *since X.Y*. `grep -rn "A.B.C" README.md docs/*.md` for the previous version finds them.
+- The current-release pins at `vX.Y.Z`: the README's `kind.yaml` URL and its install, Helm, package and image lines, and which release its conformance line ran; kubernetes.md's "This page describes" and "What is new in X.Y" lines, its install, Helm and manifest lines and its conformance line; kubernetes-internals.md's "What is new" line; quickstart-kind.md's "run as written against", `pipx install`, `kubectl f --version`, Helm line, status tables and `policy test`'s image, and anything it says of the release as still to come ("from X.Y"); gke.md's kubectl-f; install.md's package names; observability.md's `f-agent status` sample; and what was marked "on master, not released" is now *since X.Y*. `grep -rn "A.B.C" README.md docs/*.md` for the previous version finds most of them, and `grep -rn "X\.Y\b" docs/*.md` what was written ahead of the release.
 
 ## 6. Tag, publish, and back to -dev
 
-Merge the release branch into master, tag the merge `vX.Y.Z` (an annotated tag, as `v0.11.0` and `v0.12.0` are) and push master and the tag: the release workflow checks the tag against `VERSION`, runs `ci/build.py test chart package`, publishes the packages with `docs/RELEASE_vX.Y.Z.md` as the release's page, pushes the chart to `oci://ghcr.io/einheitdev/charts`, and builds and pushes the images for amd64 and arm64. `docker manifest inspect ghcr.io/einheitdev/f:X.Y.Z` answers once they are out. Then the next commit on master sets the next `-dev` version in the same files as step 1, but for `kind_conformance.py`'s defaults, which keep naming the latest release.
+Merge the release branch into master, tag the merge `vX.Y.Z` (an annotated tag, as `v0.11.0` and `v0.12.0` are) and push master and the tag: the release workflow checks the tag against `VERSION`, runs `ci/build.py test chart package`, publishes the packages with `docs/RELEASE_vX.Y.Z.md` as the release's page, pushes the chart to `oci://ghcr.io/einheitdev/charts`, and builds and pushes the images for amd64 and arm64. `docker manifest inspect ghcr.io/einheitdev/f:X.Y.Z` answers once they are out. Then the next commit on master sets the next `-dev` version in the same files as step 1, but for those that keep naming the latest release: `deploy/k8s/f.yaml`, `kind_conformance.py`'s defaults and conformance.md's "Running it". After the release, master's quickstart is checked against the published release with `--ref vX.Y.Z --page docs/quickstart-kind.md` (section 4).

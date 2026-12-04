@@ -2,7 +2,7 @@
 
 From nothing to a two-node Kubernetes cluster whose only network is f, then a NetworkPolicy, egress to a DNS name, and a ban written in FWL. About five minutes of machine time, most of it downloading images.
 
-Every command here was run as written against f 0.12.0, with kind 0.33.0 (Kubernetes 1.37) on Debian 13. Your addresses, pod names and which node a pod lands on will differ from the output shown. Long output lines are shortened with `...`, and kubectl's own `created`, `labeled` and `condition met` lines are left out.
+Every command here was run as written against f 0.13.0, with kind 0.33.0 (Kubernetes 1.37) on Debian 13. Your addresses, pod names and which node a pod lands on will differ from the output shown. Long output lines are shortened with `...`, and kubectl's own `created`, `labeled` and `condition met` lines are left out.
 
 ## What you need
 
@@ -74,12 +74,12 @@ Install `kubectl f`, pinned to the release:
 
 ```sh
 pipx install \
-  "git+https://github.com/einheitdev/f@v0.12.0#subdirectory=kubectl-f"
+  "git+https://github.com/einheitdev/f@v0.13.0#subdirectory=kubectl-f"
 kubectl f --version
 ```
 
 ```text
-kubectl-f 0.12.0
+kubectl-f 0.13.0
 ```
 
 If `kubectl f` says `unknown command "f"`, `~/.local/bin` is not on your `PATH`: run `pipx ensurepath` and open a new shell. Pin the tag: `kubectl f install` installs the images of its own version, and master is not a release.
@@ -98,7 +98,7 @@ f install on kind
     nodeports=1 (f translates NodePorts; kube-proxy is absent)
   note: no kube-proxy: f translates every Service; a new node's agent ...
 
-Applying deploy/k8s/f-cni.yaml with these settings
+Applying f 0.13.0 with these settings: the DaemonSet f in kube-system, ...
 customresourcedefinition.apiextensions.k8s.io/fqdnpolicies.f.einheit.dev ...
 customresourcedefinition.apiextensions.k8s.io/firewallpolicies.f.einheit ...
 serviceaccount/f-agent created
@@ -119,7 +119,7 @@ To install with Helm instead, give the chart the same settings: on this cluster 
 API=$(kubectl get endpointslices -n default \
   -l kubernetes.io/service-name=kubernetes \
   -o jsonpath='{.items[0].endpoints[0].addresses[0]}')
-helm install f oci://ghcr.io/einheitdev/charts/f --version 0.12.0 \
+helm install f oci://ghcr.io/einheitdev/charts/f --version 0.13.0 \
   --namespace kube-system --set-string config.api-host=$API \
   --set-string config.api-port=6443 --set-string config.nodeports=1
 ```
@@ -132,8 +132,8 @@ kubectl f status
 
 ```text
 NODE                NODE READY  F      VERSION  POLICY        FIREWALL  ...
-kind-control-plane  yes         ready  0.12.0   in force (0)  -         ...
-kind-worker         yes         ready  0.12.0   in force (0)  -         ...
+kind-control-plane  yes         ready  0.13.0   in force (0)  -         ...
+kind-worker         yes         ready  0.13.0   in force (0)  -         ...
 
 f is healthy on all 2 nodes
 ```
@@ -201,7 +201,20 @@ spec:
       ports:
         - {protocol: TCP, port: 80}
 EOF
-sleep 2
+kubectl f status --wait
+```
+
+```text
+NODE                NODE READY  F      VERSION  POLICY        FIREWALL  ...
+kind-control-plane  yes         ready  0.13.0   in force (1)  -         ...
+kind-worker         yes         ready  0.13.0   in force (1)  -         ...
+
+f is healthy on all 2 nodes
+```
+
+`kubectl f status --wait` returns once every node's agent has put the cluster's policies in force, usually within a second; a request sent before that can still get through. Now try the client:
+
+```sh
 kubectl -n demo exec client -- wget -qO- -T 3 http://web
 ```
 
@@ -210,7 +223,7 @@ wget: download timed out
 command terminated with exit code 1
 ```
 
-The `sleep` gives each node's agent a moment to put the policy in force: without it, a request sent in the same second can still get through. (From 0.13, `kubectl f status --wait` waits exactly until every node has it.) The client has no `role=frontend` label, so it is refused. Ask f why, without sending a packet:
+The client has no `role=frontend` label, so it is refused. Ask f why, without sending a packet:
 
 ```sh
 kubectl f explain --from pod demo/client --to svc demo/web:80/tcp
@@ -222,7 +235,7 @@ pod demo/client (10.244.1.3) -> svc demo/web (10.96.237.55:80/tcp)
 
 forward: DROPPED at kind-worker, sent by demo/client
   1. kind-worker, sent by demo/client [exact]: drop
-       - the sender's egress NetworkPolicy: demo/client [262] is not ...
+       - the sender's egress NetworkPolicy: demo/client is not isolated ...
        - the destination's ingress NetworkPolicy, checked at the sender ...
 
 -v: each hook's packet and rule, and what this answer rests on
@@ -262,19 +275,24 @@ spec:
       ports:
         - {protocol: TCP, port: 80}
 EOF
-sleep 10
+kubectl f status --wait
 kubectl -n demo exec client -- wget -qO- -T 5 http://example.com \
   | grep -o '<title>.*</title>'
 kubectl -n demo exec client -- wget -qO- -T 5 http://example.org
 ```
 
 ```text
+NODE                NODE READY  F      VERSION  POLICY        FIREWALL  FQDN        ...
+kind-control-plane  yes         ready  0.13.0   in force (1)  -         1 in force  ...
+kind-worker         yes         ready  0.13.0   in force (1)  -         1 in force  ...
+
+f is healthy on all 2 nodes
 <title>Example Domain</title>
 wget: download timed out
 command terminated with exit code 1
 ```
 
-The first FQDNPolicy in a cluster is a compile on every node, hence the `sleep`; later changes are table writes. There is no proxy: each node's datapath reads the DNS answers its pods receive and allows the addresses they were told.
+The first FQDNPolicy in a cluster is a compile on every node, which takes a few seconds and is what `kubectl f status --wait` waits for here; later changes are table writes. There is no proxy: each node's datapath reads the DNS answers its pods receive and allows the addresses they were told.
 
 **This also cut the client off from the cluster.** An FQDNPolicy isolates the pods it selects for egress, as an egress NetworkPolicy does. Only DNS stays open. The client can no longer reach the web server:
 
@@ -378,37 +396,42 @@ kubectl f policy test web-guard.yaml
 ```
 
 ```text
-kubectl f policy test: checking in ghcr.io/einheitdev/f-compiler:0.12.0 ...
+kubectl f policy test: checking in ghcr.io/einheitdev/f-compiler:0.13.0 ...
 ...
 PASS  FirewallPolicy web-guard
   pass  four connections in a second ban the source
   @tc_egress(pods): 2 rules in the node's policy
 ```
 
-The first run pulls the compiler image (`ghcr.io/einheitdev/f-compiler:0.12.0`, about 850 MB) with docker, whose progress lines come before the result, and runs the check in it with no network and no cluster. A policy whose logic does not match its tests is refused. Try a limit of 5 instead of 3:
+The first run pulls the compiler image (`ghcr.io/einheitdev/f-compiler:0.13.0`, about 850 MB) with docker, whose progress lines come before the result, and runs the check in it with no network and no cluster. A policy whose logic does not match its tests is refused. Try a limit of 5 instead of 3:
 
 ```sh
 sed 's/rate_limit(3/rate_limit(5/' web-guard.yaml | kubectl f policy test -
 ```
 
 ```text
-kubectl f policy test: checking in ghcr.io/einheitdev/f-compiler:0.12.0 ...
+kubectl f policy test: checking in ghcr.io/einheitdev/f-compiler:0.13.0 ...
 FAIL  FirewallPolicy web-guard
-  FAIL  four connections in a second ban the source -- interpreter: step 4 ...
+  FAIL  four connections in a second ban the source -- interpreter: step 5 ...
   refused: FirewallPolicy web-guard: 1 of 1 of its tests fail; the first, ...
 ```
 
-Every node's agent runs the same check before it enforces a FirewallPolicy, so a version that fails never reaches the datapath. Apply the one that passes, give the nodes ten seconds to compile it, and open six connections in a row from the client:
+Every node's agent runs the same check before it enforces a FirewallPolicy, so a version that fails never reaches the datapath. Apply the one that passes, wait until every node has compiled it and put it in force, and open six connections in a row from the client:
 
 ```sh
 kubectl apply -f web-guard.yaml
-sleep 10
+kubectl f status --wait
 kubectl -n demo exec client -- sh -c 'for i in 1 2 3 4 5 6; do
   wget -qO /dev/null -T 2 http://web && echo "$i ok" || echo "$i refused"
 done'
 ```
 
 ```text
+NODE                NODE READY  F      VERSION  POLICY        FIREWALL    FQDN        ...
+kind-control-plane  yes         ready  0.13.0   in force (2)  1 in force  1 in force  ...
+kind-worker         yes         ready  0.13.0   in force (2)  1 in force  1 in force  ...
+
+f is healthy on all 2 nodes
 1 ok
 2 ok
 3 ok
@@ -432,7 +455,7 @@ kubectl delete namespace demo
 kind delete cluster
 ```
 
-FirewallPolicies are cluster-scoped, so deleting the namespace does not remove one. Deleting the cluster removes f with it. To remove f from a cluster you keep, see [kubernetes.md § Switching CNIs](kubernetes.md#switching-cnis): `kubectl delete -f` of the release's manifest, or, from 0.13, `kubectl f uninstall`. If you raised the inotify limit only for this, `sudo sysctl fs.inotify.max_user_instances=128` puts it back.
+FirewallPolicies are cluster-scoped, so deleting the namespace does not remove one. Deleting the cluster removes f with it. To remove f from a cluster you keep, see [kubernetes.md § Switching CNIs](kubernetes.md#switching-cnis): `kubectl f uninstall`, or `kubectl delete -f` of the release's manifest. If you raised the inotify limit only for this, `sudo sysctl fs.inotify.max_user_instances=128` puts it back.
 
 ## Next
 

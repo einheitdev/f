@@ -16,7 +16,10 @@ and checks, printing a transcript:
   3. pod -> pod across the nodes by IP, ClusterIP and DNS;
   4. tcpdump on a node's eth0 while a pod talks to a pod on the other
      node: VXLAN on UDP 8472 between the nodes' addresses, the VNI the
-     sender's identity, and no packet with a pod's address outside it;
+     sender's identity, and no packet from a pod to a pod outside it (a
+     pod's packets to another node's own address, the API server's,
+     leave natively by design: kubernetes-internals.md, "Not done yet,
+     in detail", the tunnel on a network that checks sources);
   5. Services and masquerade still work: a pod reaches the internet host
      from its node's address; a NodePort with externalTrafficPolicy
      Cluster via the node without the backend reaches it across the
@@ -55,6 +58,8 @@ REPO = base.REPO
 AGNHOST = base.AGNHOST
 NODEPORT = 30092
 SINK_PORT = 9000
+# kind's pod range.
+POD_NET = "10.244.0.0/16"
 
 
 def workloads(nodes):
@@ -140,6 +145,15 @@ def fd_batch(run, node, ops):
   out = run.k("exec", "-n", "kube-system", f_pod(run, node), "-c", "agent",
               "--", "python3", "-c", code, json.dumps(ops), quiet=True)
   return json.loads(out)
+
+
+def clear_filter(pod_net):
+  """tcpdump's filter for a pod-to-pod packet outside the tunnel. A
+  pod's packets to another node's own address (the API server's, which
+  pods such as CoreDNS reach from time to time) leave natively by
+  design, so a filter on the pod range alone failed on whichever
+  capture caught one."""
+  return f"src net {pod_net} and dst net {pod_net}"
 
 
 def tcpdump(docker, node, seconds, bpf_filter, count=40):
@@ -250,7 +264,7 @@ def scenario(run, results, docker, internet_ip):
   # 4. What the wire between the nodes carries.
   client = next(c for c in far if c.startswith("frontend"))
   vx = tcpdump(docker, node_of[client], 12, "udp port 8472", count=20)
-  plain = tcpdump(docker, node_of[client], 12, "net 10.244.0.0/16",
+  plain = tcpdump(docker, node_of[client], 12, clear_filter(POD_NET),
                   count=20)
   for _ in range(3):
     base.connects(run, client, ip_of["server"])
@@ -258,7 +272,7 @@ def scenario(run, results, docker, internet_ip):
   print(f"\ntcpdump -i eth0 udp port 8472 on {node_of[client]}:")
   for line in vx_lines[:8]:
     print("  " + line)
-  print(f"tcpdump -i eth0 net 10.244.0.0/16 on {node_of[client]}: "
+  print(f"tcpdump -i eth0 {clear_filter(POD_NET)} on {node_of[client]}: "
         f"{len(plain_lines)} packets")
   for line in plain_lines[:4]:
     print("  " + line)
@@ -277,13 +291,13 @@ def scenario(run, results, docker, internet_ip):
   ends = {node_ips[node_of[client]], node_ips[node_of["server"]]}
   between = bool(pairs) and all({s, d} == ends for s, d, _v, _i in pairs)
   results["4. on the node's eth0, the cross-node traffic is VXLAN between "
-          "the nodes, VNI = the sender's identity, and no pod address "
-          "travels outside it"] = (
+          "the nodes, VNI = the sender's identity, and no pod-to-pod "
+          "packet travels outside it"] = (
     bool(out_vni) and set(out_vni) == {int(ident_of[client])} and between
     and not plain_lines,
     f"{len(vx_lines)} VXLAN packets, VNIs from {client} {sorted(set(out_vni))} "
     f"(its identity {ident_of[client]}), {len(plain_lines)} un-encapsulated "
-    f"pod packets")
+    f"pod-to-pod packets")
 
   # 5. Services and masquerade, through the tunnel.
   f_far = next(c for c in far if c.startswith("frontend"))
@@ -364,6 +378,7 @@ def deploy(run, args, work):
          work / "kubeconfig")
   run.sh(args.kind, "load", "docker-image", "--name", args.name,
          args.image.split("/")[-1], args.compiler_image.split("/")[-1])
+  masq.INTERNET = masq.internet_name(args.name)
   run.sh(args.docker, "rm", "-f", masq.INTERNET, check=False, quiet=True)
   run.sh(args.docker, "run", "-d", "--name", masq.INTERNET, "--network",
          "kind", AGNHOST, "netexec", "--http-port=8080")
