@@ -191,7 +191,9 @@ def _one(node):
 def _canon6(addr):
   return str(ipaddress.IPv6Address(addr))
 
-# The tables the node helpers make, by name: (function, needs dual).
+# The node tables, by name: translate's helper for each, given a
+# cluster of one node. All are kept; the plan holds those its
+# configuration has.
 _NODE_TABLES = {
   "cluster": lambda one: translate.cluster_ranges(one),
   "cluster6": lambda one: translate.cluster_ranges6(one),

@@ -855,3 +855,21 @@ def test_node_routes_follow_the_nodes_not_every_change(
   a.store.apply(pod_event("y", ip="10.244.1.61"))
   a.step(inputs(a))
   assert synced == [3, 4, 4]
+
+def test_services_left_out_for_want_of_room_are_translated_whole(tmp_path):
+  from test_service_scale import add_service
+  from test_service_scale import synthetic
+  config = translate.Config(node_name="n1", services_max=8)
+  side = Incremental(config, tmp_path)
+  c = synthetic(6)
+  plan, _ = side.step(c, inc.everything(c), {}, {}, [])
+  assert side.engine.live and not plan.dropped
+  for i in range(6, 10):
+    add_service(c, i)
+  plan, _ = side.step(c, {"services": {f"web/s{i}" for i in range(6, 10)},
+                          "slices": {f"web/s{i}-x" for i in range(6, 10)}},
+                      {}, {}, [])
+  assert side.fallbacks == {"services_max": 1}
+  assert plan.dropped == ("web/s8", "web/s9")
+  # Not built while Services are left out: every pass is whole.
+  assert not side.engine.live
