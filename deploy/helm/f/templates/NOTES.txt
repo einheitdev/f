@@ -3,6 +3,24 @@ f {{ .Chart.AppVersion }} is rolling out on every node of the cluster.
   kubectl -n {{ .Release.Namespace }} rollout status ds/f
   kubectl f status                  # per node: ready, policy in force, peers
   kubectl f connectivity test       # pods, Services, DNS, NodePorts, policy
+{{- if not (index .Values.config "api-host") }}
+{{- if not (lookup "apps/v1" "DaemonSet" "kube-system" "kube-proxy") }}
 
-kubectl f is pip-installable from the repository (kubectl-f/), and ships
-in the f-compiler image. docs/kubernetes.md is the long form.
+No kube-proxy DaemonSet was found, and config.api-host is not set. Without
+kube-proxy a new node's agent cannot reach the API server through the
+`kubernetes` Service, and f never comes up (kubectl f status says so).
+Set the API server's own address and port, e.g. on kind:
+
+  helm upgrade {{ .Release.Name }} oci://ghcr.io/einheitdev/charts/f \
+    --version {{ .Chart.Version }} --namespace {{ .Release.Namespace }} \
+    --reuse-values --set-string config.api-host=<API server address> \
+    --set-string config.api-port=6443
+{{- end }}
+{{- end }}
+
+kubectl f is the kubectl plugin; install it with pipx, pinned to this
+release:
+
+  pipx install "git+https://github.com/einheitdev/f@v{{ .Chart.AppVersion }}#subdirectory=kubectl-f"
+
+Kubernetes guide: https://github.com/einheitdev/f/blob/v{{ .Chart.AppVersion }}/docs/kubernetes.md

@@ -203,3 +203,21 @@ def test_a_changed_setting_changes_the_pods_config_hash():
   assert stamp() == base
   assert stamp("--set", "config.encryption=wireguard") != base
   assert stamp("--set", "config.metrics-port=0") != base
+
+def test_the_notes_point_at_pipx_and_say_when_api_host_is_needed():
+  notes = (CHART / "templates" / "NOTES.txt").read_text()
+  # pip install fails on distributions that mark their Python as
+  # externally managed: the notes must not send a reader there.
+  assert "pipx install" in notes and "pip-installable" not in notes
+  assert 'lookup "apps/v1" "DaemonSet" "kube-system" "kube-proxy"' in notes
+  assert "config.api-host" in notes and "config.api-port" in notes
+
+def test_the_agent_is_ready_only_after_its_first_pass():
+  # The file f-agent writes after its first pass (agent.READY_FILE); the
+  # chart renders the same objects as the manifest (above).
+  docs = render.load((REPO / "deploy" / "k8s" / "f-cni.yaml").read_text())
+  ds = render.find(docs, "DaemonSet", "f")
+  agent = next(c for c in ds["spec"]["template"]["spec"]["containers"]
+               if c["name"] == "agent")
+  assert agent["readinessProbe"]["exec"]["command"] == [
+    "/usr/bin/test", "-e", "/tmp/f-agent-ready"]
