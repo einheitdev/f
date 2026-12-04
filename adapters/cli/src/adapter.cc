@@ -3621,8 +3621,10 @@ auto RenderPolicyEdit(const Response& resp, Renderer& renderer)
   if (j.contains("version") && !j["version"].is_null()) {
     // fd has answered with this field as both a number and a string
     // over the years, and a renderer that assumes one of them throws
-    // where it should be printing.
-    row("version", j["version"].is_string()
+    // where it should be printing. It is the bundle's directory now
+    // (it was the FWL format version, "0.4", on every reload), so it
+    // is labelled as what it names.
+    row("bundle", j["version"].is_string()
                        ? j["version"].get<std::string>()
                        : j["version"].dump());
   }

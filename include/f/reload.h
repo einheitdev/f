@@ -30,8 +30,16 @@ enum class ReloadError : uint8_t {
 };
 
 struct ReloadResult {
-  /// Bundle version string from manifest (e.g. "20260414T200000Z").
+  /// The bundle: its directory under the compiled dir
+  /// ("20260414T200000Z", "-1" for a second one that second), set by
+  /// InstallBundle. ApplyBundle alone, which has only a path, leaves the
+  /// manifest's format version here.
   std::string version;
+  /// The manifest's format version ("0.4"), the FWL language the
+  /// bundle was compiled from. The same on every bundle this compiler
+  /// writes, so it is never what tells two policies apart: `reload
+  /// firewall` said "policy 0.4 is live" on every reload.
+  std::string language;
   /// True once the new bundle's programs are the ones attached.
   bool program_updated = false;
 };
@@ -62,8 +70,23 @@ auto CommitCurrentSymlink(const std::filesystem::path& compiled_dir)
 auto ReloadFromSource(Engine& e)
     -> std::expected<ReloadResult, Error<ReloadError>>;
 
-/// Invoke `fwl compile --bundle` as a subprocess. Returns the
-/// stdout envelope string. Public for testability.
+/// The control socket's reply for a failed reload or load:
+/// `{"error": <message>}`, plus `"stage": "compile"` when the policy
+/// did not compile, so the CLI can say "your policy has an error" with
+/// the compiler's line rather than a generic daemon failure.
+auto ReloadErrorReply(const Error<ReloadError>& error) -> std::string;
+
+/// The error message of a compile that exited `exit_code` having
+/// printed `output`: the output, trimmed and bounded, or the exit code
+/// when it printed nothing.
+auto CompileFailureMessage(std::string_view output, int exit_code)
+    -> std::string;
+
+/// Invoke `fwl compile --bundle` as a subprocess. Returns what the
+/// compiler printed (stdout and stderr together). On a failed
+/// compile, the error's message is that output (`error: 42:1: ...`),
+/// so `reload firewall` can say which line is wrong. Public for
+/// testability.
 auto RunCompiler(std::string_view fwl_path,
                  std::string_view source_path,
                  std::string_view output_dir)

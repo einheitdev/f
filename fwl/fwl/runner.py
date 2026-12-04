@@ -2832,24 +2832,31 @@ def _walk_geoip_in_tier2(stmts):
 
 
 def discover(directory: Path) -> list[Path]:
-  """Find all .pkt files under `directory`, sorted."""
+  """Find all .pkt files under `directory`, sorted; a .pkt file
+  itself is the one case."""
+  if directory.is_file():
+    return [directory]
   return sorted(directory.rglob("*.pkt"))
 
 
-def run_directory(directory: Path) -> list[CaseResult]:
+def run_directory(directory: Path,
+                  source_fw: str | None = None) -> list[CaseResult]:
   """Run every .pkt under `directory` and return per-case results.
 
   A .pkt may declare `expected.loads: false` to assert that the
   loader rejects it (PoC for a loader bug, kept as anti-regression
   once the bug is fixed). When `loads` is omitted it defaults to
   true and a load-time exception is reported as a runner error.
+
+  `source_fw` is the policy every case without its own `source_fw:`
+  runs against (`fwl test --source`).
   """
   import yaml as _yaml
   results = []
   for path in discover(directory):
     expects_load = _peek_expects_load(path, _yaml)
     try:
-      case = pkt.load(path)
+      case = pkt.load(path, source_fw=source_fw)
     except (ValueError, KeyError) as exc:
       results.append(_load_failure_result(path, exc, expects_load))
       continue
@@ -2915,6 +2922,13 @@ def _unexpected_load_success_result(
   )
 
 
+# What the spec oracle's `pass` means, said where it is printed: it
+# checks that the case is complete, not that its expectation is right,
+# so a bare `spec pass` above two failing oracles read as a vote for a
+# wrong expectation.
+SPEC_PASS_NOTE = "case well formed; the verdict is judged by the others"
+
+
 def format_results(results: list[CaseResult]) -> str:
   """Pretty-print a list of CaseResult for terminal output."""
   lines = []
@@ -2923,7 +2937,9 @@ def format_results(results: list[CaseResult]) -> str:
     marker = "PASS" if result.passed else "FAIL"
     lines.append(f"{marker}  {result.case.path.name}  ({result.case.name})")
     for oracle in result.oracles:
-      if oracle.status == "pass":
+      if oracle.status == "pass" and oracle.name == "spec":
+        suffix = f"  [{oracle.detail or SPEC_PASS_NOTE}]"
+      elif oracle.status == "pass":
         suffix = ""
       elif oracle.status == "skip":
         suffix = f"  [skip: {oracle.detail}]"

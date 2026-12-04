@@ -77,6 +77,15 @@ Nothing else needs privilege:
 
 ## Running it with docker
 
+The examples use the release's images. The `:dev` tags under [Building](#building) are for an image built from a checkout.
+
+Checking a policy needs nothing but the compiler image:
+
+```
+$ docker run --rm -v "$PWD":/w:ro ghcr.io/einheitdev/f-compiler:0.13.0 check /w/policy.fw
+ok
+```
+
 On a test host with bpffs mounted at `/sys/fs/bpf` and a policy that names that host's interfaces:
 
 ```
@@ -84,12 +93,13 @@ $ sudo mkdir -p /srv/f/etc /srv/f/state
 $ sudo cp deploy/fd.yaml /srv/f/etc/fd.yaml        # then set watch.enabled: false
 $ sudo cp my-policy.fw   /srv/f/etc/rules.fw
 $ docker run --rm -v /srv/f/etc:/etc/f:ro -v /srv/f/state:/var/lib/f \
-    f-compiler:dev compile /etc/f/rules.fw --bundle /var/lib/f/compiled/v-1
+    ghcr.io/einheitdev/f-compiler:0.13.0 \
+    compile /etc/f/rules.fw --bundle /var/lib/f/compiled/v-1
 $ sudo ln -sfn v-1 /srv/f/state/compiled/current
 $ docker run -d --name f --privileged --network host \
     -v /srv/f/etc:/etc/f:ro -v /srv/f/state:/var/lib/f \
     --mount type=bind,src=/sys/fs/bpf,dst=/sys/fs/bpf,bind-propagation=rshared \
-    f:dev
+    ghcr.io/einheitdev/f:0.13.0
 $ docker exec f fctl health
 $ docker exec -it f einheit-f
 ```

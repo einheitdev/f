@@ -388,11 +388,12 @@ auto HandleRequest(Engine& e, const std::string& req_str)
       // installs a broken program.
       auto r = ReloadFromSource(e);
       if (!r) {
-        return json({{"error", r.error().message}}).dump();
+        return ReloadErrorReply(r.error());
       }
       return json({
           {"status", "reloaded"},
           {"version", r->version},
+          {"language", r->language},
           {"program_updated", r->program_updated},
       }).dump();
     }
@@ -415,11 +416,12 @@ auto HandleRequest(Engine& e, const std::string& req_str)
       }
       auto r = LoadCompiledBundle(e, j["version"].get<std::string>());
       if (!r) {
-        return json({{"error", r.error().message}}).dump();
+        return ReloadErrorReply(r.error());
       }
       return json({
           {"status", "loaded"},
           {"version", r->version},
+          {"language", r->language},
           {"program_updated", r->program_updated},
       }).dump();
     }
@@ -459,16 +461,16 @@ auto HandleRequest(Engine& e, const std::string& req_str)
         // Nothing was installed, so nothing is armed. An operator
         // who sees a compile error must not also be left holding a
         // timer.
-        return json({{"error", r.error().message}}).dump();
+        return ReloadErrorReply(r.error());
       }
       e.confirm.armed = true;
       e.confirm.revert_to = revert_to;
-      // The bundle DIRECTORY, read back after the swap -- not
-      // ReloadResult::version, which is the manifest's format
-      // version ("0.4") and identical on every bundle this compiler
-      // has ever produced. `revert_to` is a directory, and a pending
-      // version that could not be compared against it is worse than
-      // no version at all.
+      // The bundle DIRECTORY, read back after the swap. (Until 0.14
+      // ReloadResult::version was the manifest's format version,
+      // "0.4", identical on every bundle; it is the directory now,
+      // and this reads the same thing from `current`.) `revert_to` is
+      // a directory, and a pending version that could not be compared
+      // against it is worse than no version at all.
       e.confirm.pending = CurrentVersion(e.watcher.compiled_dir);
       e.confirm.window_s = minutes * 60;
       e.confirm.deadline_s =

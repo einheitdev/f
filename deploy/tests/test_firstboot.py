@@ -272,11 +272,29 @@ def test_the_default_policy_keeps_the_box_reachable(tmp_path):
       "allow if pkt.proto == tcp and pkt.dst_port == 443",
       "allow if pkt.proto == icmp"):
     assert rule in policy, rule
-  # DHCP, DNS and NTP answers to the box's own client traffic. XDP
-  # sees ingress only, so these are not `established`.
+  # The box's DHCP client: a DISCOVER goes to the broadcast address,
+  # so the answer matches no tracked flow and is admitted by ports.
   assert "pkt.src_port == 67 and pkt.dst_port == 68" in policy
-  assert "pkt.src_port == 53" in policy
-  assert "pkt.src_port == 123" in policy
+def test_the_default_policy_has_no_dns_or_ntp_holes(tmp_path):
+  """The egress tracker makes the box's own DNS and NTP `established`.
+
+  The source-port rules predate it, and admitted any datagram from
+  port 53 or 123, asked for or not. Walked on 2026-12-04: with them
+  removed, under `default drop`, the box still resolved names and ran
+  `apt-get update`, and `show conntrack` listed its DNS flows as
+  established.
+  """
+  root, _, _, _ = full_run(tmp_path)
+  policy = (root / "etc/f/rules.fw").read_text()
+  assert "pkt.src_port == 53" not in policy
+  assert "pkt.src_port == 123" not in policy
+  assert "egress tracker" in policy
+def test_the_default_policy_says_how_to_change_it(tmp_path):
+  """`reload firewall` and `set rule` are how a policy is changed."""
+  root, _, _, _ = full_run(tmp_path)
+  policy = (root / "etc/f/rules.fw").read_text()
+  assert "einheit-f reload firewall" in policy
+  assert "then `commit`" not in policy
 def test_the_default_box_does_not_route(tmp_path):
   """Nothing was said about which port faces the world."""
   root, _, _, _ = full_run(tmp_path)
@@ -570,6 +588,27 @@ def test_the_default_policy_is_accepted_by_the_compiler(tmp_path):
   program = _analyze((root / "etc/f/rules.fw").read_text())
   assert [z.name for z in program.zones] == ["mgmt"]
   assert len(program.programs) == 1
+def test_the_generated_policies_draw_no_warning(tmp_path):
+  """`fwl check` on what firstboot wrote prints `ok` and nothing else.
+
+  The default policy reads conntrack and named no IPv6 field, so the
+  compiler warned that its stateful rule covers IPv4 only: the first
+  thing a user checked was f's own output, and it warned.
+  """
+  for shape in (None, GATEWAY):
+    root, _, _, _ = full_run(tmp_path / str(bool(shape)), shape)
+    program = _analyze((root / "etc/f/rules.fw").read_text())
+    assert [w.format() for w in program.warnings] == []
+def test_the_default_policy_drops_ipv6_first(tmp_path):
+  """Said, not implied: the same verdict a block that does not parse
+  IPv6 gave every v6 frame, before any rule could admit one."""
+  root, _, _, _ = full_run(tmp_path)
+  policy = (root / "etc/f/rules.fw").read_text()
+  block = policy.split("@xdp(mgmt)", 1)[1]
+  rules = [line for line in block.splitlines()
+           if line and not line.startswith("#")]
+  assert rules[:2] == ["count mgmt_total", "drop if pkt.src_ip6 in ::/0"]
+  assert "stance is `off`" in policy
 def test_the_gateway_policy_is_accepted_by_the_compiler(tmp_path):
   """Two zones, NAT and a redirect, through the real front end."""
   root, _, _, _ = full_run(tmp_path, GATEWAY)

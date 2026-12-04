@@ -25,6 +25,7 @@
 #include "f/bundle_verify.h"
 #include "f/config.h"
 #include "f/engine.h"
+#include "f/libbpf_log.h"
 #include "f/paths.h"
 #include "f/route_mgr.h"
 
@@ -154,6 +155,10 @@ int main(int argc, char** argv) {
   spdlog::set_level(spdlog::level::info);
   spdlog::set_pattern(
       "[%H:%M:%S %z] [%^%L%$] %v");
+  // libbpf's lines through spdlog, with a level: on its own it wrote
+  // to stderr, including a kernel "Exclusivity flag on" on every
+  // reload that then succeeded.
+  f::InstallLibbpfLogger();
 
   CLI::App app{"fd — eBPF firewall engine"};
   app.require_subcommand(1);

@@ -348,6 +348,7 @@ add_library(libf-engine STATIC
   src/flow_events.cc
   src/engine.cc
   src/health.cc
+  src/libbpf_log.cc
   src/reload.cc
   src/components.cc
   src/egress_mgr.cc

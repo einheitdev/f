@@ -3,11 +3,11 @@
 f is one eBPF datapath and one policy language, FWL, behind two doors:
 
 - **A Kubernetes CNI.** Your cluster's pod network, NetworkPolicy and Services, kube-proxy optional, with policy written as tested code, egress to DNS names and bans learned in the kernel. [Try it on kind in 5 minutes](docs/quickstart-kind.md), or read [why f on Kubernetes](#why-f-on-kubernetes).
-- **A firewall you program, not configure.** On a small board or a Debian server in front of a network: you write the policy in FWL, f compiles it to BPF and swaps it into the kernel without dropping a packet or a connection. [First hour (appliance)](docs/first-hour.md), or read [the firewall](#the-firewall).
+- **A firewall you program, not configure.** On a small board or a Debian server in front of a network: you write the policy in FWL, f compiles it to BPF and swaps it into the kernel without dropping a packet or a connection. On a server: [host firewall in ten minutes](docs/host-firewall.md). On a two-port box that routes: [first hour (appliance)](docs/first-hour.md). Or read [the firewall](#the-firewall).
 
 ## Why f on Kubernetes
 
-- **Policy as tested code.** A [FirewallPolicy](docs/kubernetes.md#firewallpolicy-policy-written-in-fwl) is an FWL program with its own `.pkt` tests. Every node runs the tests before it enforces the policy, and a version that fails never reaches the datapath. `kubectl f policy test` runs the same check in CI.
+- **Policy as tested code.** A [FirewallPolicy](docs/kubernetes.md#firewallpolicy-policy-written-in-fwl) is an FWL program with its own `.pkt` tests. Every node runs the tests before it enforces the policy, and a version that fails never reaches the datapath. `kubectl f policy test` runs the same check in CI. A standalone firewall's policy is tested the same way: `fwl test --source rules.fw tests/` ([FWL guide, step 10](docs/fwl/10-testing.md)).
 - **"Why" before the packet exists.** `kubectl f explain` and `kubectl f simulate` say what would happen to a packet and which policy decides, including with policies you have not applied yet. They run the same interpreter that f's tests hold to the datapath. See [explain.md](docs/explain.md).
 - **Egress to DNS names, with no proxy.** An [FQDNPolicy](docs/kubernetes.md#egress-to-dns-names-fqdnpolicy) allows `api.example.com`; each node's datapath learns the addresses from the DNS answers its pods receive.
 - **Bans and rate limits learned in the datapath.** A source that crosses a rate is remembered in a kernel table and refused from then on, with nothing in userspace on the packet path.
@@ -118,13 +118,13 @@ The latest release is [0.13.0](https://github.com/einheitdev/f/releases/latest).
   ```
 
   The [Kubernetes guide](docs/kubernetes.md) has every option, and [gke.md](docs/gke.md) and [eks.md](docs/eks.md) the cloud steps.
-- **Debian 13:** `sudo apt install ./f-firewall_0.13.0-1_amd64.deb` from the [release](https://github.com/einheitdev/f/releases/latest), then [docs/install.md](docs/install.md).
+- **Debian 13:** `sudo apt install ./f-firewall_0.13.0-1_amd64.deb` from the [release](https://github.com/einheitdev/f/releases/latest), then [host firewall in ten minutes](docs/host-firewall.md) or [docs/install.md](docs/install.md).
 - **Containers:** `ghcr.io/einheitdev/f:0.13.0` and `ghcr.io/einheitdev/f-compiler:0.13.0`, for amd64 and arm64. ghcr.io/einheitdev is the canonical registry; Docker Hub's `kruskowski/f:0.13.0` and `kruskowski/f:0.13.0-compiler` mirror it. See [docs/container.md](docs/container.md).
 - **From source:** [docs/building.md](docs/building.md).
 
 ## Documentation
 
-[Docs index](docs/README.md) · Kubernetes: [Quickstart on kind](docs/quickstart-kind.md) · [Kubernetes guide](docs/kubernetes.md) · [GKE](docs/gke.md) · [EKS](docs/eks.md) · [Observability](docs/observability.md) · Appliance: [First hour (appliance)](docs/first-hour.md) · [Concepts](docs/concepts.md) · [Recovery](docs/recovery.md) · Both: [FWL guide](docs/fwl/README.md) · [FWL reference](docs/FWL_V04_SPEC.md) · [Performance](docs/performance.md) · [Glossary](docs/glossary.md) · [Building and testing](docs/building.md)
+[Docs index](docs/README.md) · Kubernetes: [Quickstart on kind](docs/quickstart-kind.md) · [Kubernetes guide](docs/kubernetes.md) · [GKE](docs/gke.md) · [EKS](docs/eks.md) · [Observability](docs/observability.md) · Firewall: [Host firewall in ten minutes](docs/host-firewall.md) · [First hour (appliance)](docs/first-hour.md) · [Concepts](docs/concepts.md) · [Recovery](docs/recovery.md) · Both: [FWL guide](docs/fwl/README.md) · [FWL reference](docs/FWL_V04_SPEC.md) · [Performance](docs/performance.md) · [Glossary](docs/glossary.md) · [Building and testing](docs/building.md)
 
 ## License
 

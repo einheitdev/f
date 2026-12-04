@@ -1256,7 +1256,8 @@ class FLocalTransport final
     /// fd's own words for why not — verbatim, so the operator sees the
     /// daemon's reason and not our paraphrase of it.
     std::string error;
-    /// Parsed reply body on success.
+    /// Parsed reply body: the answer on success, and on a refusal
+    /// whatever fd said beside `error` (`stage` for a reload).
     json body = json::object();
   };
 
@@ -1339,6 +1340,7 @@ class FLocalTransport final
       out.error = j["error"].is_string()
                       ? j["error"].get<std::string>()
                       : j["error"].dump();
+      out.body = std::move(j);
       return out;
     }
     out.ok = true;
@@ -1746,10 +1748,29 @@ class FLocalTransport final
       }
       if (auto err = RequireFd(req.id)) return *err;
       auto reply = AskFd(fd_cmd::kReloadProgConfirmed, m);
-      if (!reply.ok) return MakeErr(req.id, "fd_error", reply.error);
+      if (!reply.ok) return ReloadRefused(req.id, reply);
       return MakeOk(req.id, reply.body);
     }
-    return FdQuery(req.id, fd_cmd::kReloadProg);
+    if (auto err = RequireFd(req.id)) return *err;
+    auto reply = AskFd(fd_cmd::kReloadProg);
+    if (!reply.ok) return ReloadRefused(req.id, reply);
+    return MakeOk(req.id, reply.body);
+  }
+
+  /// A reload fd refused. A policy that does not compile is the
+  /// operator's to fix, and the compiler's message (which names the
+  /// line) is the whole answer; it used to arrive as `fd_error` /
+  /// `compile exit=1`.
+  auto ReloadRefused(const std::string& id, const FdReply& reply)
+      -> proto::Response {
+    if (reply.body.is_object() &&
+        reply.body.value("stage", "") == "compile") {
+      return MakeErr(id, "policy_error", reply.error,
+          std::format("fix {} and run `reload firewall` again; the "
+                      "running policy is unchanged",
+                      cfg_.fw_source));
+    }
+    return MakeErr(id, "fd_error", reply.error);
   }
 
   auto HandleConfirmFirewall(const proto::Request& req)

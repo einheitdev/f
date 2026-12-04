@@ -150,7 +150,7 @@ $ einheit-f show zones
 
 Either way the starting policy is `default drop`. The provisioner this replaces wrote an allow-everything default, which is a box that passes every packet while every counter, every dashboard and every status line says the firewall is up.
 
-> **One hole in the default policy is deliberate and is named in the file.** XDP sees ingress only, so a DNS query *this box* sent was never entered into conntrack and its answer is not `established`. The generated policy therefore admits answers by source port — udp 67→68, udp 53, udp 123. That is a real hole and a narrow one, and it closes when host-originated flows are tracked on egress.
+> **One hole in the default policy is deliberate and is named in the file: the box's DHCP client, udp 67→68.** A DISCOVER goes from 0.0.0.0 to the broadcast address, so the server's answer matches no tracked flow. Everything else the box itself starts (DNS, NTP, `apt`) is tracked on egress, so its answers are `established` ([FWL_V04_SPEC.md § 6.9](FWL_V04_SPEC.md#69-egress-conntrack-tracking--flows-the-box-originates)). Before 0.14 the generated policy also admitted udp 53 and udp 123 by source port, from before that tracker existed. It also drops IPv6 first, explicitly, which is what a policy naming no IPv6 field did anyway; `fwl check` on it prints `ok` and no warning.
 
 Now go to [first-hour.md](first-hour.md) §5 onwards, or start changing things with [howto/change-something-safely.md](howto/change-something-safely.md).
 
@@ -162,11 +162,23 @@ The host already has a network, configured by cloud-init, netplan, NetworkManage
 
 Nothing has to be chosen to get this. **Off the f appliance image, firstboot chooses `external` by itself**, writes that into `system.yaml`, and prints why it did.
 
-These steps were walked on 2026-11-29 in a clean `debian:trixie` container, with the `.deb` built from this tree. The container has a private bpffs and no systemd, so the last step (starting the units) is reported as degraded there. On a VM it starts them.
+These steps were walked on 2026-11-29 in a clean `debian:trixie` container, with the `.deb` built from this tree, and step 1 again on 2026-12-04 with the 0.13.0 release `.deb`. The container has a private bpffs and no systemd, so the last step (starting the units) is reported as degraded there. On a VM it starts them. [Host firewall in ten minutes](host-firewall.md) is this path at its shortest, from the download to a port opened in your own policy.
 
 ### 1. Install
 
-Build and install the package as in [steps 1 and 2 of the long path](#1-build-the-package), and mount bpffs as in [step 3](#3-mount-bpffs). Most distributions with systemd already mount bpffs.
+Download the release's package and its checksums, check it, and install it:
+
+```
+$ curl -LO https://github.com/einheitdev/f/releases/download/v0.13.0/f-firewall_0.13.0-1_amd64.deb
+$ curl -LO https://github.com/einheitdev/f/releases/download/v0.13.0/SHA256SUMS
+$ sha256sum -c --ignore-missing SHA256SUMS
+f-firewall_0.13.0-1_amd64.deb: OK
+$ sudo apt install ./f-firewall_0.13.0-1_amd64.deb
+```
+
+(`gh release download v0.13.0 --repo einheitdev/f` fetches every asset; [what each one is](#what-the-release-publishes).) [Step 2 of the long path](#2-install-it) says what apt brings in and what the package puts where. To build the package yourself instead, for another architecture or from a commit, follow [the long path's step 1](#1-build-the-package).
+
+Mount bpffs as in [step 3](#3-mount-bpffs) if it is not mounted. Most distributions with systemd already mount it.
 
 ### 2. Provision
 
@@ -313,15 +325,17 @@ What is still unproven on a cloud: `fd` attaching to the cloud's NIC (native XDP
 
 ## The long path: a box you already have
 
-Debian 13, kernel ≥ 6.6. Steps 1 to 4 were walked on a clean `debian:trixie` container on 2026-11-29, as a stranger would: nothing installed, no `../cli` or `../ui`, every package from apt. Two things differed from what you will type, both because this release's commits were not yet on GitHub: the clone came from a local mirror, and the frameworks were fetched from local clones with `-DF_CLI_GIT_REPOSITORY` / `-DF_UI_GIT_REPOSITORY`. A container cannot mount bpffs or run systemd, so step 3 and steps 5 onwards are as they were walked on the rig.
+Debian 13, kernel ≥ 6.6. Steps 1 to 4 were walked on a clean `debian:trixie` container on 2026-11-29, as a stranger would: nothing installed, no `../cli` or `../ui`, every package from apt. A container cannot mount bpffs or run systemd, so step 3 and steps 5 onwards are as they were walked on the rig.
 
 ### 1. Build the package
+
+Or skip this step: the release publishes the package, and [the host path's step 1](#1-install) downloads and checks it. Build it when you need another architecture or a commit that is not released.
 
 The build needs git first, to fetch the source, and then the packages listed one per line in `ci/build-deps.txt` (the same list CI and the container build install), plus `dpkg-dev` and `file` for the package itself:
 
 ```
 $ sudo apt install git ca-certificates
-$ git clone https://github.com/einheitdev/f && cd f
+$ git clone --branch v0.13.0 https://github.com/einheitdev/f && cd f
 $ sudo apt install $(grep -v '^#' ci/build-deps.txt) dpkg-dev file
 $ cmake --preset release
 $ cmake --build --preset release
@@ -332,7 +346,7 @@ CPack: - package: /…/f/build-release/pkg/f-firewall-0.13.0-Linux.tar.gz genera
 
 `cmake --preset release` fetches `einheit-cli` and `einheit-ui` at the commits pinned in `cmake/frameworks.cmake`, and the other libraries at the tags in `cmake/deps.cmake`, so the machine needs to reach GitHub. It fetches no test framework: the release preset builds no tests.
 
-`ci/build.py package` does the same and more: it writes the `.deb`, the tarball, an `fwl` wheel and `SHA256SUMS` to `dist/`, and checks the unpacked `.deb` against `deploy/manifest.yaml` before it calls the package good.
+`--branch v0.13.0` builds the release; without it you build master, which is the next release in progress and reports a `-dev` version. `ci/build.py package` does the same and more: it writes the `.deb`, the tarball, an `fwl` wheel and `SHA256SUMS` to `dist/`, the same files a release publishes, and checks the unpacked `.deb` against `deploy/manifest.yaml` before it calls the package good.
 
 ### 2. Install it
 
@@ -462,6 +476,20 @@ From here it is the same as [step 2 of the short path](#2-turn-it-on-with-a-cons
 
 ---
 
+## What the release publishes
+
+Each [release](https://github.com/einheitdev/f/releases) carries five files. `sha256sum -c --ignore-missing SHA256SUMS` checks whichever of them you downloaded.
+
+| file | what it is | what to do with it |
+|---|---|---|
+| `f-firewall_<version>-1_amd64.deb` | the firewall: `fd`, `einheit-f`, the compiler, the units, firstboot | `sudo apt install ./f-firewall_<version>-1_amd64.deb` on Debian 13, then [the host path](#the-host-path-a-vm-or-server-that-keeps-its-network) or [the long path's step 3](#3-mount-bpffs) |
+| `f-firewall-<version>-Linux.tar.gz` | the same files as the `.deb`, as a tree (`usr/`, `etc/`, `var/` under one top directory), without the package's dependencies or its install script | for a system without dpkg, or for staging into an image: `sudo tar -xzf f-firewall-<version>-Linux.tar.gz -C / --strip-components=1`, then the apt packages of [step 2](#2-install-it) (or your distribution's equivalents), `sudo systemctl daemon-reload`, and `f-install verify`. firstboot copies `fd.yaml` into `/etc/f` as the package's install script does. This route has not been walked; the `.deb` has. |
+| `fwl-<version>-py3-none-any.whl` | the policy compiler alone, `fwl` | `pip install` it into a virtual environment to write and test policy on a laptop or in CI ([FWL guide, before you start](fwl/README.md#before-you-start)) |
+| `f-<version>.tgz` | the Helm chart, for Kubernetes | the same chart as `oci://ghcr.io/einheitdev/charts/f`; [kubernetes.md § With Helm](kubernetes.md#with-helm) |
+| `SHA256SUMS` | the SHA-256 of each file above | `sha256sum -c --ignore-missing SHA256SUMS` |
+
+The container images are not files on the release: they are `ghcr.io/einheitdev/f:<version>` and `ghcr.io/einheitdev/f-compiler:<version>` ([container.md](container.md)).
+
 ## Building an image
 
 ```
@@ -484,7 +512,7 @@ It debootstraps a Debian rootfs, installs the packages above into it, and then h
 | `fd.service` is `inactive` and the journal is empty | bpffs is not mounted; the unit was skipped, not started |
 | `fd` exits 127 | `f-install verify` — a shared library it needs is not on the box |
 | a unit is `activating` and never `active` | `systemctl show <unit> -p NRestarts` — it is flapping, not starting |
-| `fwl` raises `FileNotFoundError` on `grammar.lark` | the compiler was installed from a wheel built outside a git checkout; reinstall from a current build |
+| `fwl` raises `FileNotFoundError` on `grammar.lark` | the compiler was installed from a wheel built outside a git checkout (a release's wheel is not one); reinstall from the release's wheel or a current build |
 | firstboot stopped | `/var/lib/f/firstboot.json` has every step and its outcome |
 | f took over a host's network you meant it to leave alone | `einheit-f show system` — the `addressing:` line. A hand-written `system.yaml` without `addressing: external` is f's. |
 | the box is provisioned and filters nothing | `einheit-f show zones` — check the `ATTACHED` column |
