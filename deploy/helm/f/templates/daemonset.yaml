@@ -259,6 +259,12 @@ spec:
                   name: f-cni-config
                   key: nodeports
                   optional: true
+            - name: F_NODEPORT_MODE
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: nodeport-mode
+                  optional: true
             - name: F_MASQUERADE
               valueFrom:
                 configMapKeyRef:

@@ -1205,6 +1205,7 @@ def config_from_args(args):
   return translate.Config(
     node_name=args.node_name, table_dir=args.table_dir, zone=args.zone,
     deliver=args.deliver, nodeports=args.nodeports,
+    nodeport_mode=getattr(args, "nodeport_mode", "snat"),
     masquerade=args.masquerade,
     masquerade6=(None if args.masquerade6 == ""
                  else args.masquerade6 == "1"),

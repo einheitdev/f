@@ -198,6 +198,7 @@ _NODE_TABLES = {
   "cluster": lambda one: translate.cluster_ranges(one),
   "cluster6": lambda one: translate.cluster_ranges6(one),
   "podnets": lambda one: translate.pod_ranges(one, 4),
+  "dsr_peers": translate.dsr_ranges,
   "podnets6": lambda one: translate.pod_ranges(one, 6),
   "nodes": translate.node_map,
   "nodes6": translate.node_map6,
@@ -298,7 +299,8 @@ class Engine:
     # The tables.
     self.tables = {name: Counted() for name in (
       "ipcache", "ipcache6", "cluster", "cluster6", "podnets",
-      "podnets6", "nodes", "nodes6", "cidrcache", "cidrcache6",
+      "podnets6", "dsr_peers", "nodes", "nodes6", "cidrcache",
+      "cidrcache6",
       "iso_in", "iso_eg", "pol_in", "pol_eg")}
     # translate's isolation sets always hold `init`.
     for name in ("iso_in", "iso_eg"):
@@ -981,11 +983,11 @@ class Engine:
         or (config.nodeports and origins_was != bool(self.classified))):
       self.ctx = svcs._Context.of(
         cluster, config.node_name, config.nodeports, dual,
-        config.tunnel or config.wireguard,
+        config.remote_nodeports,
         origins=config.nodeports and bool(self.classified))
     tables, warnings = self.planner.plan(
       cluster, self.numbers, config.node_name, config.nodeports,
-      ipv6=dual, remote_nodeports=config.tunnel or config.wireguard,
+      ipv6=dual, remote_nodeports=config.remote_nodeports,
       sizes=sizes, ceiling=config.services_max, resize=resize,
       changed=None if first else keys, index=_Index(self.index),
       ctx=self.ctx, views=True)
@@ -1009,6 +1011,8 @@ class Engine:
       put("cluster", "cluster")
     if dual and config.masq6:
       put("cluster6", "cluster")
+    if config.dsr:
+      put("dsr_peers", "cluster")
     if config.wireguard:
       put("podnets", "cluster")
       if dual:
