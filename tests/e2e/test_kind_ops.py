@@ -32,11 +32,12 @@ def _args(kube_proxy):
     helm="/h/helm", image="docker.io/library/f:rc",
     compiler_image="docker.io/library/f-compiler:rc", kube_proxy=kube_proxy)
 
-def test_without_kube_proxy_the_api_seed_is_set():
+def test_without_kube_proxy_the_documented_line():
   run = FakeRun()
   kind_ops.helm_install(run, _args(kube_proxy=False))
-  assert run.argv[-4:] == ["--set-string", "config.api-host=172.18.0.3",
-                           "--set-string", "config.api-port=6443"]
+  assert run.argv[-6:] == ["--set-string", "config.api-host=172.18.0.3",
+                           "--set-string", "config.api-port=6443",
+                           "--set-string", "config.nodeports=1"]
   assert "image.tag=rc" in run.argv and "compilerImage.tag=rc" in run.argv
 
 def test_with_kube_proxy_the_defaults_stand():

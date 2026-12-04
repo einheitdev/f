@@ -82,6 +82,10 @@ REPO = base.REPO
 AGNHOST = base.AGNHOST
 NODEPORT_CLUSTER = 30090
 NODEPORT_LOCAL = 30091
+# The internet container's name: set per cluster by main() (and by
+# kind_encap.py) with internet_name(), so two clusters checked at once
+# (release_check.py's `masq` and `masq-ds`) never share, or delete,
+# each other's.
 INTERNET = "f-masq-internet"
 MASQ_PORTS = range(61440, 65536)
 # Check 9: a host beyond a narrow link, and that link's MTU.
@@ -200,6 +204,11 @@ def url(ip, port, path):
   """An http URL for either family."""
   host = f"[{ip}]" if ":" in ip else ip
   return f"http://{host}:{port}/{path}"
+
+
+def internet_name(cluster):
+  """The internet container of the kind cluster `cluster`."""
+  return f"{cluster}-internet"
 
 
 def outside(docker, url):
@@ -535,6 +544,8 @@ def main():
   args = ap.parse_args()
   work = pathlib.Path(args.work)
   run = base.Run(args.kind, args.kubectl, work / "kubeconfig", args.name)
+  global INTERNET
+  INTERNET = internet_name(args.name)
   results = {}
   try:
     if args.node_storage:

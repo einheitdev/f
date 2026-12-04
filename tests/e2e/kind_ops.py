@@ -8,8 +8,9 @@ loads the images, then:
 
   1. installs f with `kubectl f install --platform kind` (or, with
      `--helm HELM`, `helm install` of deploy/helm/f with default values
-     but the images and, without kube-proxy, the API seed `api-host` /
-     `api-port`, as `kubectl f install` sets them on kind), which waits
+     but the images and, without kube-proxy, the documented line's
+     `api-host`, `api-port` and `nodeports=1`, as `kubectl f install`
+     sets them on kind), which waits
      until f is every node's network;
   2. `kubectl f status` must exit 0;
   3. `kubectl f connectivity test` must exit 0 (every check PASS or
@@ -70,13 +71,16 @@ def api_seed(slices):
 
 def helm_install(run, args):
   """deploy/helm/f with default values but the images, and without
-  kube-proxy the API seed, which no default can know."""
+  kube-proxy the documented line for such a cluster (README, kubernetes.md
+  § With Helm): the API seed, which no default can know, and
+  `nodeports=1`, since nothing else serves NodePorts there."""
   img, tag = args.image.rsplit(":", 1)
   cimg, ctag = args.compiler_image.rsplit(":", 1)
   seed = []
   if not args.kube_proxy:
     seed = api_seed(run.kj("-n", "default", "get", "endpointslices", "-l",
                            "kubernetes.io/service-name=kubernetes")["items"])
+    seed += ["--set-string", "config.nodeports=1"]
   run.sh(args.helm, "install", "f", REPO / "deploy" / "helm" / "f",
          "--namespace", "kube-system", "--kubeconfig", run.kubeconfig,
          "--set", f"image.repository={img}", "--set", f"image.tag={tag}",
