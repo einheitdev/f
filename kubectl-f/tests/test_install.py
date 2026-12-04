@@ -183,8 +183,8 @@ def test_without_kube_proxy_the_reason_says_so():
   text = out.getvalue()
   assert "    nodeports=1 (f translates NodePorts; kube-proxy is absent)" \
     in text
-  assert "    api-host=172.18.0.3 (the API server, from the `kubernetes` " \
-    "EndpointSlice" in text
+  assert "    api-host=172.18.0.3 (the API server's address, for a new " \
+    "node's agent" in text
 
 def test_a_development_build_needs_images(monkeypatch):
   monkeypatch.setattr(install, "VERSION", "0.13.0-dev")

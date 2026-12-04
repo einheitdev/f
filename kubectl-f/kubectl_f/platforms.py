@@ -256,9 +256,8 @@ def _kind(p, facts):
                       "names no API server address for the agents' seed")
     else:
       host, port = facts.api_endpoints[0]
-      why = ("the API server, from the `kubernetes` EndpointSlice: with no "
-             "kube-proxy a new node's agent reaches it here before f "
-             "translates the `kubernetes` Service")
+      why = ("the API server's address, for a new node's agent: without "
+             "kube-proxy nothing translates the `kubernetes` Service yet")
       choose(p, "api-host", str(host), why)
       choose(p, "api-port", str(port), "the API server's port, as api-host")
       p.notes.append(f"no kube-proxy: f translates every Service; a new "
