@@ -1,0 +1,24 @@
+name: "precision=exact written out is the default"
+# Two CPUs taking turns: one budget of two, so the third SYN drops.
+source_fw: |
+  @xdp(eth0)
+  drop if pkt.proto == tcp and pkt.dst_port == 22
+       limited by rate_limit(2, per=src_ip, precision=exact)
+  default allow
+sequence:
+  - name: cpu 0 -- bucket 0
+    cpu: 0
+    builder: tcp(src_ip="203.0.113.7", dst_ip="10.0.0.2", src_port=40000, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: cpu 1 -- bucket 1
+    cpu: 1
+    builder: tcp(src_ip="203.0.113.7", dst_ip="10.0.0.2", src_port=40001, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: cpu 0 -- bucket 2, spent
+    cpu: 0
+    builder: tcp(src_ip="203.0.113.7", dst_ip="10.0.0.2", src_port=40002, dst_port=22, syn=true)
+    expected: { bpf_action: drop }
+  - name: cpu 1 -- spent
+    cpu: 1
+    builder: tcp(src_ip="203.0.113.7", dst_ip="10.0.0.2", src_port=40003, dst_port=22, syn=true)
+    expected: { bpf_action: drop }

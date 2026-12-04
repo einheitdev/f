@@ -6,8 +6,9 @@
 
 @xdp(eth0)
 
-# Per-source flood guard
-drop limited by rate_limit(1000, per=src_ip)
+# Per-source flood guard, counted per CPU: a line-rate guard, not a
+# quota (docs/fwl/07-rate-limiting.md, precision=).
+drop limited by rate_limit(1000, per=src_ip, precision=per_cpu)
 
 # Per-port traffic counters
 count http_traffic  if pkt.proto == tcp and pkt.dst_port == 80

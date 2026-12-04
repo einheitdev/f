@@ -1,0 +1,31 @@
+name: "Tier 2 rate_limit(precision=per_cpu): a budget per CPU"
+# The steps of tier2_exact_spans_cpus, and none of them fires.
+source_fw: |
+  @xdp(eth0)
+
+  def firewall(pkt):
+    if pkt.proto == tcp and pkt.src_ip in 0.0.0.0/0:
+      if rate_limit(2, per=src_ip, precision=per_cpu):
+        drop
+    allow
+sequence:
+  - name: cpu 0 -- cpu 0 holds 0
+    cpu: 0
+    builder: tcp(src_ip="203.0.113.7", dst_ip="10.0.0.2", src_port=40000, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: cpu 1 -- cpu 1 holds 0
+    cpu: 1
+    builder: tcp(src_ip="203.0.113.7", dst_ip="10.0.0.2", src_port=40001, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: cpu 2 -- cpu 2 holds 0
+    cpu: 2
+    builder: tcp(src_ip="203.0.113.7", dst_ip="10.0.0.2", src_port=40002, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: cpu 0 -- cpu 0 holds 1
+    cpu: 0
+    builder: tcp(src_ip="203.0.113.7", dst_ip="10.0.0.2", src_port=40003, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: cpu 0 -- cpu 0 holds 2, spent
+    cpu: 0
+    builder: tcp(src_ip="203.0.113.7", dst_ip="10.0.0.2", src_port=40004, dst_port=22, syn=true)
+    expected: { bpf_action: drop }

@@ -576,9 +576,9 @@ spec:
       hook: tc_egress
       sequence:
         - {name: syn 0, builder: 'tcp(src_ip="203.0.113.7", dst_ip="10.244.1.10", src_port=40000, dst_port=22, syn=true)', expected: {bpf_action: allow}}
-        - {name: syn 1, builder: 'tcp(src_ip="203.0.113.7", dst_ip="10.244.1.10", src_port=40001, dst_port=22, syn=true)', expected: {bpf_action: allow}}
-        - {name: syn 2, builder: 'tcp(src_ip="203.0.113.7", dst_ip="10.244.1.10", src_port=40002, dst_port=22, syn=true)', expected: {bpf_action: allow}}
-        - {name: syn 3, builder: 'tcp(src_ip="203.0.113.7", dst_ip="10.244.1.10", src_port=40003, dst_port=22, syn=true)', expected: {bpf_action: allow}}
+        - {name: syn 1 on another CPU, cpu: 1, builder: 'tcp(src_ip="203.0.113.7", dst_ip="10.244.1.10", src_port=40001, dst_port=22, syn=true)', expected: {bpf_action: allow}}
+        - {name: syn 2 on another CPU, cpu: 2, builder: 'tcp(src_ip="203.0.113.7", dst_ip="10.244.1.10", src_port=40002, dst_port=22, syn=true)', expected: {bpf_action: allow}}
+        - {name: syn 3 on another CPU, cpu: 3, builder: 'tcp(src_ip="203.0.113.7", dst_ip="10.244.1.10", src_port=40003, dst_port=22, syn=true)', expected: {bpf_action: allow}}
         - {name: "banned now, on every port", builder: 'tcp(src_ip="203.0.113.7", dst_ip="10.244.1.10", src_port=41000, dst_port=443, syn=true)', expected: {bpf_action: drop}}
         - {name: another source is not, builder: 'tcp(src_ip="203.0.113.8", dst_ip="10.244.1.10", src_port=41001, dst_port=22, syn=true)', expected: {bpf_action: allow}}
     - name: the blocklist
@@ -587,7 +587,7 @@ spec:
       expected: {bpf_action: drop}
 ```
 
-Read it as a whole FWL program, because it is one: `fwl check` compiles it and `fwl test` runs the cases. Replies to the pod's own connections pass first (the `allow` exempts them from everything below). A source in the blocklist is refused. A source that opens a fourth SSH connection within a second -- `limited by` fires once the bucket already holds three -- is remembered in `banned` for an hour, and from its next packet on is refused on every port of every pod the policy selects, on every node, without any process in userspace seeing it. The tests say exactly that, and are run before the policy is in force. `kubectl f policy test ssh-guard.yaml` runs them in CI:
+Read it as a whole FWL program, because it is one: `fwl check` compiles it and `fwl test` runs the cases. Replies to the pod's own connections pass first (the `allow` exempts them from everything below). A source in the blocklist is refused. A source that opens a fourth SSH connection within a second -- `limited by` fires once the bucket already holds three, counted for the node whichever of its CPUs each connection arrives on (`precision=exact`, the default: [07-rate-limiting.md](fwl/07-rate-limiting.md#precision-one-budget-or-one-per-cpu)) -- is remembered in `banned` for an hour, and from its next packet on is refused on every port of every pod the policy selects, on every node, without any process in userspace seeing it. The tests say exactly that -- the four SYNs on four CPUs (`cpu:`), as a NIC spreads one client's connections over its receive queues -- and are run before the policy is in force. `kubectl f policy test ssh-guard.yaml` runs them in CI:
 
 ```
 $ kubectl f policy test ssh-guard.yaml
@@ -702,7 +702,7 @@ A policy with `uplink` blocks needs the node's uplink zone, which the node has w
 - **No GeoIP.** The agent's bundle carries no GeoIP database, so `geoip()` is refused.
 - **No identities.** A policy selects pods with its selectors and cannot read the agent's identity tables; "from the pods of namespace X" is a NetworkPolicy's to say.
 - **Tier 1 only**, and an `allow` whose condition reads the same at every later rule (above).
-- **Rate limits are per CPU**, as everywhere in FWL ([07-rate-limiting.md](fwl/07-rate-limiting.md)): a flood spread over the node's CPUs gets `N` per CPU before a `limited by` fires.
+- **A rate limit is exact unless it says otherwise**: `limited by rate_limit(N, ...)` fires once the node has counted `N` in the second, whichever of its CPUs the packets arrived on. `precision=per_cpu` counts on each CPU instead, `N` per CPU, which is cheaper only against one source flooding every CPU at once ([07-rate-limiting.md](fwl/07-rate-limiting.md#precision-one-budget-or-one-per-cpu)). Through 0.10 every limit was per CPU.
 - **The agent runs the tests on the interpreter**, which agrees with the BPF objects on the fwl corpus and on the agent's own text with a policy embedded (`agent/tests/test_firewall.py`, as root); `kubectl f policy test` adds the BPF oracle where it can load programs.
 - **No status on the object.** Whether a policy is in force is per node, in Events, metrics and `/status`; the FirewallPolicy's own `status` is not written.
 - **One Event per node** for a refused version, and one more from each new agent pod on it: a policy every node refuses is reported by every node, and again after each rollout of f.

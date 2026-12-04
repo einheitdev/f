@@ -39,19 +39,12 @@ the connection-tracking entry a later packet reads as `established`.
 | `pkt.proto` enum values | `tcp`, `udp`, `icmp`, `icmp6` | unchanged |
 | Operators | `==`, `!=`, `<`, `<=`, `>`, `>=`, `in` | unchanged |
 | Program shape | Tier 1 rule sequence **xor** one Tier 2 `def` | unchanged |
-| `rate_limit` | `rate_limit(N, per=<field>)` | adds optional `scope=zone\|global` (§ 6.7), default `zone` |
+| `rate_limit` | `rate_limit(N, per=<field>)` | adds optional `scope=zone\|global` (§ 6.7), default `zone`, and `precision=exact\|per_cpu` (§ 6.7, *Precision*), default `exact` |
 | Named tables | none | `table <name> { kind, max, source \| ttl, writable, value }`, matched with `in`; a `value = ident` table is read with `ident(<address>, <table>)`; a `writable` table changes at runtime through `fd` (§ Tables) |
 
 `ident` is a reserved word from the identities work onward (§ Tables); `identity`, `ident_x` and every other identifier that merely starts with it are not.
 
-No v0.4 reservation breaks v0.2 backward compatibility: the new field
-spellings (`fin`, `rst`, `psh`, `urg`, `ece`, `cwr`, `type`, `code`)
-are recognized only as field segments after `pkt.tcp.` / `pkt.icmp.` /
-`pkt.icmp6.`, not as globally reserved words. A Tier 2 local named
-`type` or a counter named `code` remains permitted. `global` is
-likewise not a reserved word — it is recognized only as the value of a
-`rate_limit` `scope=` field, so an interface, zone, or counter named
-`global` keeps working.
+No v0.4 reservation breaks v0.2 backward compatibility: the new field spellings (`fin`, `rst`, `psh`, `urg`, `ece`, `cwr`, `type`, `code`) are recognized only as field segments after `pkt.tcp.` / `pkt.icmp.` / `pkt.icmp6.`, not as globally reserved words. A Tier 2 local named `type` or a counter named `code` remains permitted. `global` is likewise not a reserved word — it is recognized only as the value of a `rate_limit` `scope=` field, so an interface, zone, or counter named `global` keeps working. Nor are `precision`, `exact` and `per_cpu` (§ 6.7, *Precision*): they are read only as a `rate_limit` option.
 
 ## TCP Flags (all 8)
 
@@ -995,17 +988,7 @@ window, the pre-increment comparison, and the "fires once the bucket
 already holds `N`" reading of v0.1 § *The rate_limit Modifier* all
 apply identically under both scopes.
 
-**`scope` does not change the per-CPU nature of the count.** v0.1 chose
-a per-CPU map for `rate_limit`, and that is still the map a global
-bucket shares: `scope=global` makes two zones read the same *map*, and
-each CPU still keeps its own counter within it. So a global budget is
-`N` per second per bucket key **per CPU** — the same multiplier
-`scope=zone` has always carried, and the same one a single-zone v0.1
-policy has. Two zones' traffic therefore shares a budget when it is
-processed on the same CPU, which for one flow (one RSS bucket) it
-normally is, and does not when the kernel spreads it. Removing that
-multiplier is a change to `rate_limit` itself, not to `scope`, and is
-not in v0.4.
+**`scope` says nothing about CPUs; `precision=` does.** A bucket is counted once for the machine by default (`precision=exact`), under both scopes, so a global budget is `N` per second per bucket key for the bundle and the machine. With `precision=per_cpu` each CPU keeps its own count within the map `scope=` chose, which is what every bucket was until *Precision* below was added: then a global budget is `N` per second per bucket key **per CPU**.
 
 **Which rules share a global bucket.** A `scope=global` bucket is one
 bucket *per rule*, and "the same rule" means structurally the same
@@ -1095,6 +1078,12 @@ scope, the author has declared intent and is not warned again.
 
 - `scope=` with any value other than `zone` or `global`:
   `error: rate_limit scope= must be zone or global, not '<value>'`
+- `precision=` with any value other than `exact` or `per_cpu`:
+  `error: rate_limit precision= must be exact or per_cpu, not '<value>'`
+- An option other than `per=`, `scope=` and `precision=`:
+  `error: rate_limit takes per=, scope= and precision=, not '<name>='`
+- `scope=` or `precision=` given twice:
+  `error: rate_limit <option>= given twice`
 
 #### Examples
 
@@ -1128,6 +1117,37 @@ allow
 drop limited by rate_limit(1000, per=src_ip, scope=zone)
 allow
 ```
+
+#### Precision — `precision=`
+
+Through v0.4 as first published, a bucket was a **per-CPU** count: `rate_limit(N)` admitted `N` per second per bucket key on each CPU that handled the traffic, so a source whose packets the NIC spread over `k` receive queues got up to `kN`. `precision=` states the choice, and changes its default.
+
+```
+<rule> limited by rate_limit(<N>, per=<field>[, scope=<zone|global>][, precision=<exact|per_cpu>])
+if rate_limit(<N>, per=<field>[, precision=<exact|per_cpu>]):
+```
+
+The options follow `per=` in either order, each at most once. Both the Tier 1 modifier and the Tier 2 call take `precision=`; only the modifier takes `scope=`.
+
+- **`precision=exact`** (default) — one count per bucket key for the machine. Every packet that reaches the limiter on any CPU is counted in it, and the rule fires once it already holds `N`: the reading of v0.1 § *The rate_limit Modifier*, with no CPU in it.
+- **`precision=per_cpu`** — one count per bucket key on each CPU. A packet is counted on the CPU that handles it, and the rule fires once *that CPU's* count already holds `N`.
+
+Everything else is shared by both: the one-second window opened by the first packet after the last one ended, the pre-increment comparison, the `__u32` count, the bucket key, the 4,096-key map and `__rate_limit_overflow` when it is full.
+
+**Changed default.** A policy that does not write `precision=` was counted per CPU before this section and is counted exactly after it. The change can only make a limiter fire sooner, never later, and it changes nothing for a bucket key whose traffic reaches one CPU. To keep the earlier behaviour, write `precision=per_cpu`.
+
+**Rule identity.** `precision` is part of a rule's structure (§ 6.7, *Which rules share a global bucket*): two `scope=global` rules that differ only in it are two rules with two slots. A written `precision=exact` and an omitted one are the same rule.
+
+**Compilation model.**
+
+- `exact` — a `BPF_MAP_TYPE_HASH` of `struct fwl_rl_shared { struct bpf_spin_lock lock; __u32 count; __u64 ts; }`. A key the map does not hold is inserted empty with `BPF_NOEXIST` and looked up again, so two CPUs meeting a new key both count in the one element. The window test and the count are made under the element's lock. The clock is read before the lock (no helper may be called under it), so the age is taken as a signed difference: a packet whose clock is older than a window another CPU just opened counts in that window.
+- `per_cpu` — a `BPF_MAP_TYPE_PERCPU_HASH` of `struct fwl_rl_state { __u64 ts; __u32 count; }`. The lookup returns the handling CPU's copy, updated in place; only a key the map does not hold is written with `bpf_map_update_elem`. The kernel zeroes the other CPUs' copies of an element a program inserts, so each starts its own count.
+
+Map naming, pinning and lifetime are those of the scope, unchanged.
+
+**Interpreter and `.pkt`.** A `sequence:` step may say `cpu: <0..3>`, the CPU its packet is handled on (default 0). The interpreter keeps an `exact` bucket as one count and a `per_cpu` bucket as one count per (key, CPU), where a CPU that has not counted a key reads its seed from `state.rate_limit` (the BPF oracle writes a seed into every CPU's copy) or 0 for a key a packet inserted. The BPF oracle moves its thread to the step's CPU -- the `cpu`-th of those it may run on -- before `BPF_PROG_TEST_RUN`, because XDP's test run refuses `BPF_F_TEST_RUN_ON_CPU` and runs on the caller's CPU; a machine with fewer CPUs skips the case. Corpus: `fwl/tests/corpus/49_rate_limit_precision`. `fwl/tests/unit/test_rate_limit_precision.py` plants the defects — expectations reading `per_cpu` as `exact`, a loader dropping `cpu`, a model counting either precision as the other, an object counting either as the other, a bucket that never climbs in either form, an oracle that stays on one CPU — each red in the oracle it was planted in, and runs one object on up to eight CPUs at once (`bpf_runner.run_parallel`): an `exact` budget is spent exactly, a `per_cpu` one once per CPU, and the `exact` form with its lock removed over-admits.
+
+**Cost.** `fwl/fwl/tools/rl_cost.py` measures both, in `docs/fwl/07-rate-limiting.md` § *What it costs*. Different keys on different CPUs do not contend for one element, so there `exact` costs a few nanoseconds more than `per_cpu`; one key counted by every CPU at once serialises them on its element, which is the case `per_cpu` is for.
 
 ### 6.8 Log-event record ABI
 

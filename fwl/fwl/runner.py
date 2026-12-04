@@ -1373,7 +1373,7 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
       # fresh one, forgetting what the steps before it learned.
       table_data=tables, endpoint_ident=endpoint_ident,
       endpoint_addrs=endpoint_addrs, services=svc_state,
-      endpoints=endpoints, drops=drops,
+      endpoints=endpoints, drops=drops, cpu=step.cpu,
     )
     drop_diff = _check_drops(step.expected, res.drop_events,
                              res.drop_stats, "interpreter")
@@ -1548,6 +1548,7 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
       c_source, packets, map_init, len(counter_slots), has_log,
       step_map_ops=step_ops, others=others, step_objects=step_objects,
       shared=_shared_maps(c_source, others),
+      step_cpus=[step.cpu for step in case.sequence],
     )
   except bpf_runner.BpfUnavailable as exc:
     try:
@@ -1718,9 +1719,11 @@ def _build_map_init(
   `scope=global` rule would land in a map the program never reads, and
   the BPF oracle would silently diverge from the interpreter.
 
-  The value is `struct fwl_rl_state { __u64 ts; __u32 count; }` packed
-  to 16 bytes by the C compiler. For per-CPU maps the kernel expects
-  the value buffer to be nr_possible_cpus * sizeof(struct).
+  A `precision=per_cpu` bucket's value is `struct fwl_rl_state { __u64
+  ts; __u32 count; }` packed to 16 bytes by the C compiler, and a
+  per-CPU map takes nr_possible_cpus of them, each CPU seeded with the
+  count. A `precision=exact` one is a `struct fwl_rl_shared`, one for
+  every CPU (`_encode_rl_value_shared`).
   """
   if not state:
     return {}
@@ -1738,19 +1741,24 @@ def _build_map_init(
       continue
     if idx in t2:
       per_field = t2[idx].per_field
+      precision = t2[idx].precision
       map_name = emitter.MapNames().rate_limit_call(idx)
     elif idx < len(program.rules):
       rule = program.rules[idx]
       if rule.modifier is None:
         continue
       per_field = rule.modifier.per_field
+      precision = rule.modifier.precision
       map_name = emitter.rl_map_name(rule.modifier, idx)
     else:
       continue
     entries: dict[bytes, bytes] = {}
     for raw_key, count in buckets.items():
       key_bytes = _encode_rl_key(per_field, raw_key)
-      value_bytes = _encode_rl_value_per_cpu(count, nr_cpus)
+      if precision is ast.RlPrecision.EXACT:
+        value_bytes = _encode_rl_value_shared(count)
+      else:
+        value_bytes = _encode_rl_value_per_cpu(count, nr_cpus)
       entries[key_bytes] = value_bytes
     if entries:
       result[map_name] = entries
@@ -2346,6 +2354,18 @@ def _encode_rl_key(per_field: str, raw_key: Any) -> bytes:
   else:
     value = int(raw_key)
   return struct.pack("<I", value & 0xFFFFFFFF)
+
+
+def _encode_rl_value_shared(count: int) -> bytes:
+  """Pack a count into a `precision=exact` bucket's value.
+
+  `struct fwl_rl_shared { struct bpf_spin_lock lock; __u32 count;
+  __u64 ts; }`, 16 bytes. The kernel skips the lock's four bytes when
+  userspace writes the value, so they are zero here; ts is now, as in
+  the per-CPU form, so the window is open.
+  """
+  import time
+  return struct.pack("<IIQ", 0, count, time.monotonic_ns())
 
 
 def _encode_rl_value_per_cpu(count: int, nr_cpus: int) -> bytes:

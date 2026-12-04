@@ -339,6 +339,10 @@ _SIGNATURE_SKIP_FIELDS = frozenset({
   # Whether the author WROTE `scope=`. `scope` itself is in the key, so
   # an explicit `scope=zone` and an omitted one are the same rule.
   "scope_explicit",
+  # Likewise for `precision=`: `precision` is in the key, so two rules
+  # counted differently are two rules, two slots and two maps -- they
+  # could not share one, the two map types differ.
+  "precision_explicit",
 })
 
 

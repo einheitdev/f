@@ -681,6 +681,12 @@ _TRACE: contextvars.ContextVar = contextvars.ContextVar(
   "fwl_interpreter_trace", default=None)
 
 
+# The CPU the packet being evaluated is handled on; see evaluate_full.
+# A context variable for the reason `_TRACE` is one: the bucket that
+# reads it sits far below every signature that could carry it.
+_CPU: contextvars.ContextVar = contextvars.ContextVar("fwl_cpu", default=0)
+
+
 def evaluate_full(
   program: ast.Program,
   packet: dict[str, Any],
@@ -698,8 +704,13 @@ def evaluate_full(
   tunnel_key: dict | None = None,
   drops: DropLimiter | None = None,
   trace: list | None = None,
+  cpu: int = 0,
 ) -> EvalResult:
   """Run `program` against `packet` and return full results.
+
+  `cpu` is the CPU the packet is handled on (a sequence step's `cpu`).
+  Only a `precision=per_cpu` rate_limit reads it: its count is kept
+  per CPU (`_rate_limit_bucket_hit`).
 
   Verdict provenance: `trace`, a list, receives what the rules read on
   the way to the verdict, in order -- each rule evaluated (`rule`,
@@ -735,12 +746,14 @@ def evaluate_full(
   `_evaluate_policy` unchanged.
   """
   token = _TRACE.set(trace)
+  cpu_token = _CPU.set(cpu)
   try:
     result = _evaluate_full(
       program, packet, state, geoip_data, conntrack, nat, table_data,
       flow_data, endpoint_ident, endpoint_addrs, services, endpoints,
       carried_ident, tunnel_key)
   finally:
+    _CPU.reset(cpu_token)
     _TRACE.reset(token)
   rate = drop_events_rate(program)
   if rate and result.drop_rule is not None:
@@ -1256,6 +1269,7 @@ def _eval_scalar(
       packet=packet,
       state=ctx.rate_limit_state,
       counters=ctx.rate_limit_counters,
+      precision=expr.precision,
     )
   raise AssertionError(f"unexpected scalar expr {type(expr).__name__}")
 
@@ -1842,6 +1856,7 @@ def _rate_limit_allows(
     packet=packet,
     state=state,
     counters=counters,
+    precision=mod.precision,
   )
 
 
@@ -1853,8 +1868,14 @@ def _rate_limit_bucket_hit(
   packet: dict[str, Any],
   state: dict[Any, dict[Any, int]],
   counters: dict[str, int] | None = None,
+  precision: ast.RlPrecision = ast.RlPrecision.EXACT,
 ) -> bool:
   """The bucket rule itself, shared by both tiers.
+
+  `precision` decides what "the bucket" is. EXACT (the default): one
+  count per key, whichever CPU the packet is handled on -- the single
+  counter below. PER_CPU: one count per key on each CPU
+  (`_per_cpu_bucket_hit`), the CPU being the evaluation's (`_CPU`).
 
   One implementation on purpose. Tier 1's `limited by` modifier and
   Tier 2's `rate_limit(...)` condition are the same mechanism with
@@ -1899,6 +1920,9 @@ def _rate_limit_bucket_hit(
   # No window expiry is modelled. The emitter forgets a bucket older
   # than one second, but BPF_PROG_TEST_RUN replays a sequence's packets
   # back to back in microseconds, so every step is inside one window.
+  if precision is ast.RlPrecision.PER_CPU:
+    return _per_cpu_bucket_hit(threshold, state_key, key, buckets, state,
+                               counters, _CPU.get())
   current = buckets.get(key, 0)
   # A full bucket map cannot take a new key. The emitted program reads
   # `cur = 0` (the lookup missed), tries the insert, gets -E2BIG, ticks
@@ -1913,6 +1937,34 @@ def _rate_limit_bucket_hit(
       )
     return current >= threshold
   buckets[key] = current + 1
+  return current >= threshold
+
+
+def _per_cpu_bucket_hit(threshold, state_key, key, buckets, state,
+                        counters, cpu: int) -> bool:
+  """The bucket rule of a `precision=per_cpu` limiter, on `cpu`.
+
+  A per-CPU hash map has one ELEMENT per key and one VALUE per CPU in
+  it. So `buckets` still says which keys exist (and so when the map is
+  full), and holds what a key's value is on a CPU that has not counted
+  it yet: a seed (the BPF oracle writes `state.rate_limit` into every
+  CPU's copy), or 0 for a key a packet inserted (the kernel zeroes the
+  other CPUs' copies of an element a program creates). What each CPU
+  has counted since lives under ("cpu", state_key), by (key, cpu).
+  """
+  lanes = state.setdefault(("cpu", state_key), {})
+  if key not in buckets:
+    if len(buckets) >= RATE_LIMIT_MAP_MAX_ENTRIES:
+      if counters is not None:
+        counters[RATE_LIMIT_OVERFLOW_COUNTER] = (
+          counters.get(RATE_LIMIT_OVERFLOW_COUNTER, 0) + 1
+        )
+      return 0 >= threshold
+    buckets[key] = 0
+    current = 0
+  else:
+    current = lanes.get((key, cpu), buckets[key])
+  lanes[(key, cpu)] = current + 1
   return current >= threshold
 
 

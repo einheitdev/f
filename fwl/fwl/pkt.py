@@ -190,6 +190,11 @@ class PktStep:
   # pod's veth on the same node, sharing its maps. None: as the step
   # before left them (the case's `endpoint_addrs` at first).
   endpoint_addrs: tuple | None = None
+  # The CPU this step's packet is handled on, counted from 0 among the
+  # CPUs the run may use. A `precision=per_cpu` rate_limit keeps one
+  # count per CPU, so this is how a sequence tells it from an exact
+  # one; nothing else in a program reads the CPU.
+  cpu: int = 0
 
 
 _BUILDER_RE = re.compile(
@@ -1536,7 +1541,7 @@ _NAT_MAPPING_KEYS = frozenset({
 })
 _SEQUENCE_STEP_KEYS = frozenset({
   "name", "builder", "truncate_to", "expected", "table_add", "table_del",
-  "endpoint_ident", "advance", "hook", "endpoint_addrs",
+  "endpoint_ident", "advance", "hook", "endpoint_addrs", "cpu",
 })
 _CONNTRACK_ENTRY_KEYS = frozenset({
   "src_ip", "dst_ip", "src_port", "dst_port", "proto",
@@ -1938,6 +1943,7 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
       hook=_parse_step_hook(doc, raw.get("hook"), f"sequence[{i}].hook"),
       endpoint_addrs=_parse_step_addrs(doc, raw.get("endpoint_addrs"),
                                        f"sequence[{i}].endpoint_addrs"),
+      cpu=_parse_step_cpu(raw.get("cpu"), f"sequence[{i}].cpu"),
     ))
   if doc.get("tunnel") is not None or doc.get("carried_ident") is not None:
     # The tunnel oracle sends one packet through real devices; a
@@ -2043,6 +2049,22 @@ def _parse_step_hook(doc: dict, raw, where: str) -> str | None:
   if doc.get("endpoints") is not None:
     raise ValueError(f"{where}: a case with `endpoints` runs one hook")
   return None if raw == hook else raw
+
+
+# A sequence names at most this many CPUs: enough to show a budget
+# split or shared, few enough that any test machine has them.
+MAX_STEP_CPUS = 4
+
+
+def _parse_step_cpu(raw, where: str) -> int:
+  """A step's `cpu`: 0 to MAX_STEP_CPUS - 1; 0 when absent."""
+  if raw is None:
+    return 0
+  if isinstance(raw, bool) or not isinstance(raw, int) or not (
+      0 <= raw < MAX_STEP_CPUS):
+    raise ValueError(
+      f"{where} must be a CPU from 0 to {MAX_STEP_CPUS - 1}")
+  return raw
 
 
 def _parse_advance(raw, where: str) -> float:

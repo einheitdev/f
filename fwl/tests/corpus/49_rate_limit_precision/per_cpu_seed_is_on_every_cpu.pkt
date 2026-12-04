@@ -1,0 +1,21 @@
+name: "precision=per_cpu: a seeded count is every CPU's"
+# `state.rate_limit` is written into each CPU's copy of the element,
+# so a seed at the threshold fires on whichever CPU comes first.
+source_fw: |
+  @xdp(eth0)
+  drop if pkt.proto == tcp and pkt.dst_port == 22
+       limited by rate_limit(2, per=src_ip, precision=per_cpu)
+  default allow
+state:
+  rate_limit:
+    0:
+      "203.0.113.7": 2
+sequence:
+  - name: cpu 1 -- seeded 2
+    cpu: 1
+    builder: tcp(src_ip="203.0.113.7", dst_ip="10.0.0.2", src_port=40000, dst_port=22, syn=true)
+    expected: { bpf_action: drop }
+  - name: cpu 3 -- seeded 2
+    cpu: 3
+    builder: tcp(src_ip="203.0.113.7", dst_ip="10.0.0.2", src_port=40001, dst_port=22, syn=true)
+    expected: { bpf_action: drop }

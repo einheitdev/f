@@ -323,6 +323,19 @@ class TestEmbedding:
       """))
     assert e.lines("pods", "tc_egress")[1].endswith("scope = global )")
 
+  def test_a_precision_is_not_a_name(self):
+    # Even where the policy has counters of the option's spellings.
+    e = checked(bare("""\
+      endpoints pods
+      @tc_egress(pods)
+      count precision
+      count per_cpu
+      drop limited by rate_limit(10, per=src_ip, precision=per_cpu)
+      """))
+    lines = e.lines("pods", "tc_egress")
+    assert lines[-1].endswith("precision = per_cpu )")
+    assert f"count {e.prefix}_precision" in lines[1]
+
   def test_the_comment_names_the_rule_and_explain_reads_it_back(self):
     e = checked(fp())
     lines = e.lines("pods", "tc_egress")
@@ -1012,3 +1025,23 @@ def test_the_documented_policies_pass_their_own_tests():
               "  @tc_egress(pods): 4 rules in the node's policy") in section
       assert firewall.format_check(c) in section
   assert names == ["ssh-guard", "node-ssh"]
+
+def test_the_documented_ban_is_one_budget_for_the_node():
+  """The page's ssh-guard counts the four SYNs on four CPUs as one
+  budget; the same policy counted per CPU fails its own test, so the
+  test is what holds the documented example to an exact count."""
+  yaml = pytest.importorskip("yaml")
+  section = _doc_section()
+  block = next(b.split("```", 1)[0]
+               for b in section.split("```yaml\n")[1:]
+               if "name: ssh-guard" in b)
+  obj = yaml.safe_load(block)
+  steps = obj["spec"]["tests"][0]["sequence"]
+  assert [s.get("cpu", 0) for s in steps[:4]] == [0, 1, 2, 3]
+  assert firewall.check(firewall.FirewallPolicy.from_api(obj)).ok
+  obj["spec"]["policy"] = obj["spec"]["policy"].replace(
+    "rate_limit(3, per=src_ip)",
+    "rate_limit(3, per=src_ip, precision=per_cpu)")
+  c = firewall.check(firewall.FirewallPolicy.from_api(obj))
+  assert not c.ok
+  assert "banned now, on every port" in firewall.format_check(c)

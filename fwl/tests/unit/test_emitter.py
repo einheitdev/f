@@ -175,12 +175,25 @@ class TestActions:
 
 
 class TestRateLimit:
-  def test_emits_per_cpu_hash_map(self):
+  def test_emits_a_shared_hash_map_by_default(self):
+    # precision=exact, the default: one value for every CPU.
     src = emit(
       "@xdp(eth0)\n"
       "drop limited by rate_limit(10, per=src_ip)\n"
     )
+    assert "BPF_MAP_TYPE_HASH);" in src
+    assert "BPF_MAP_TYPE_PERCPU_HASH" not in src
+    assert "__type(value, struct fwl_rl_shared);" in src
+    assert "fwl_rl_map_0" in src
+    assert "max_entries, 4096" in src
+
+  def test_emits_per_cpu_hash_map_for_per_cpu(self):
+    src = emit(
+      "@xdp(eth0)\n"
+      "drop limited by rate_limit(10, per=src_ip, precision=per_cpu)\n"
+    )
     assert "BPF_MAP_TYPE_PERCPU_HASH" in src
+    assert "__type(value, struct fwl_rl_state);" in src
     assert "fwl_rl_map_0" in src
     assert "max_entries, 4096" in src
 
@@ -313,7 +326,7 @@ class TestTier2RateLimit:
   def test_emits_a_bucket_map(self):
     src = emit(TIER2_RL)
     assert "fwl_rl_t2_0" in src
-    assert "BPF_MAP_TYPE_PERCPU_HASH" in src
+    assert "__type(value, struct fwl_rl_shared);" in src
 
   def test_call_site_reaches_the_helper_with_the_per_field(self):
     assert "fwl_rl_t2_hit_0((__u32)src_ip)" in emit(TIER2_RL)

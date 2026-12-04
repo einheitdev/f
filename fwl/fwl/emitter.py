@@ -1345,6 +1345,15 @@ struct fwl_rl_state {
   __u32 count;
 };
 
+// A `precision=exact` bucket (the default): one value for every CPU,
+// read and written under its lock, so the budget is the machine's and
+// not each CPU's.
+struct fwl_rl_shared {
+  struct bpf_spin_lock lock;
+  __u32 count;
+  __u64 ts;
+};
+
 // 802.1Q VLAN tag (v0.4): the 4 bytes between the Ethernet source MAC
 // and the real EtherType. `tci` packs PCP(3) | DEI(1) | VID(12);
 // `inner_proto` is the EtherType of the encapsulated L3 frame.
@@ -9526,19 +9535,14 @@ def _emit_rate_limit_side_effect(
   c_field = _RL_FIELD_TO_C[mod.per_field]
   ovf = _emit_rate_limit_overflow(names, overflow_slot)
   rl_map = names.rate_limit(mod, idx)
+  if mod.precision is ast.RlPrecision.EXACT:
+    return f"""__u32 rl_key = (__u32){c_field};
+    {_rl_exact_count(rl_map, ovf, "    ")}
+    if (cur >= {mod.threshold}) {{
+      {side_effect}
+    }}"""
   return f"""__u32 rl_key = (__u32){c_field};
-    __u64 now = bpf_ktime_get_ns();
-    struct fwl_rl_state *st =
-      bpf_map_lookup_elem(&{rl_map}, &rl_key);
-    __u32 cur = 0;
-    __u64 cur_ts = now;
-    if (st && now - st->ts < 1000000000ULL) {{
-      cur = st->count;
-      cur_ts = st->ts;
-    }}
-    struct fwl_rl_state new_st = {{ .ts = cur_ts, .count = cur + 1 }};
-    int upd_rc = bpf_map_update_elem(
-      &{rl_map}, &rl_key, &new_st, BPF_ANY);{ovf}
+    {_rl_per_cpu_count(rl_map, ovf, "    ")}
     if (cur >= {mod.threshold}) {{
       {side_effect}
     }}"""
@@ -9561,22 +9565,111 @@ def _emit_rate_limit_gate(
   c_field = _RL_FIELD_TO_C[mod.per_field]
   ovf = _emit_rate_limit_overflow(names, overflow_slot)
   rl_map = names.rate_limit(mod, idx)
-  return f"""__u32 rl_key = (__u32){c_field};
-    __u64 now = bpf_ktime_get_ns();
-    struct fwl_rl_state *st =
-      bpf_map_lookup_elem(&{rl_map}, &rl_key);
-    __u32 cur = 0;
-    __u64 cur_ts = now;
-    if (st && now - st->ts < 1000000000ULL) {{
-      cur = st->count;
-      cur_ts = st->ts;
-    }}
-    struct fwl_rl_state new_st = {{ .ts = cur_ts, .count = cur + 1 }};
-    int upd_rc = bpf_map_update_elem(
-      &{rl_map}, &rl_key, &new_st, BPF_ANY);{ovf}
+  if mod.precision is ast.RlPrecision.EXACT:
+    return f"""__u32 rl_key = (__u32){c_field};
+    {_rl_exact_count(rl_map, ovf, "    ")}
     if (cur >= {mod.threshold}) {{
       {ct_create}return {ret};
     }}"""
+  return f"""__u32 rl_key = (__u32){c_field};
+    {_rl_per_cpu_count(rl_map, ovf, "    ")}
+    if (cur >= {mod.threshold}) {{
+      {ct_create}return {ret};
+    }}"""
+
+
+# The count of a `precision=exact` bucket: `cur` is the count before
+# this packet, and the bucket holds `cur + 1` afterwards -- the same
+# arithmetic as the per-CPU form, done once for every CPU.
+#
+# An absent key is inserted empty with BPF_NOEXIST and looked up again,
+# so two CPUs meeting a new key both end up on the one element (the
+# loser's insert fails with -EEXIST, which is not an overflow). A full
+# map refuses the insert with -E2BIG, the lookup misses, and `cur`
+# stays 0: the per-CPU form's overflow behaviour exactly.
+#
+# The clock is read before the lock (no helper may be called while it
+# is held), so another CPU may have opened a window with a later clock
+# than this one read. The signed difference keeps that packet in the
+# window instead of wrapping to a huge age and opening another.
+RL_EXACT_TEMPLATE = """__u64 now = bpf_ktime_get_ns();
+{i}struct fwl_rl_shared *st =
+{i}  bpf_map_lookup_elem(&{rl_map}, &rl_key);
+{i}int upd_rc = 0;
+{i}if (!st) {{
+{i}  struct fwl_rl_shared fresh = {{}};
+{i}  upd_rc = bpf_map_update_elem(
+{i}    &{rl_map}, &rl_key, &fresh, BPF_NOEXIST);
+{i}  st = bpf_map_lookup_elem(&{rl_map}, &rl_key);
+{i}}}{ovf}
+{i}__u32 cur = 0;
+{i}if (st) {{
+{i}  bpf_spin_lock(&st->lock);
+{i}  if ((__s64)(now - st->ts) < 1000000000LL) {{
+{i}    cur = st->count;
+{i}  }} else {{
+{i}    st->ts = now;
+{i}  }}
+{i}  st->count = cur + 1;
+{i}  bpf_spin_unlock(&st->lock);
+{i}}}"""
+
+
+# The count of a `precision=per_cpu` bucket: `cur` is this CPU's count
+# before the packet, and it holds `cur + 1` afterwards. The lookup of a
+# per-CPU hash returns THIS CPU's copy, which no other CPU writes, so
+# it is updated in place: no lock and no cache line shared with another
+# CPU. Only a key the map does not hold yet is written through
+# bpf_map_update_elem, which takes the hash bucket's lock -- as every
+# packet used to, and which made a per-CPU count of one source flooding
+# from every CPU cost as much as a shared one (docs/fwl/07).
+#
+# A key another CPU inserted is zero on this one (the kernel zeroes
+# the other CPUs' copies of an element a program creates): its ts is 0,
+# the window has ended, and the count starts over -- as a key with no
+# element does.
+RL_PER_CPU_TEMPLATE = """__u64 now = bpf_ktime_get_ns();
+{i}struct fwl_rl_state *st =
+{i}  bpf_map_lookup_elem(&{rl_map}, &rl_key);
+{i}__u32 cur = 0;
+{i}int upd_rc = 0;
+{i}if (st) {{
+{i}  if (now - st->ts < 1000000000ULL) {{
+{i}    cur = st->count;
+{i}  }} else {{
+{i}    st->ts = now;
+{i}  }}
+{i}  st->count = cur + 1;
+{i}}} else {{
+{i}  struct fwl_rl_state new_st = {{ .ts = now, .count = 1 }};
+{i}  upd_rc = bpf_map_update_elem(
+{i}    &{rl_map}, &rl_key, &new_st, BPF_ANY);
+{i}}}{ovf}"""
+
+
+def _rl_per_cpu_count(rl_map: str, ovf: str, indent: str) -> str:
+  """C that counts this packet in a `precision=per_cpu` bucket.
+
+  Declares `now`, `st`, `upd_rc` and `cur` in the enclosing block; the
+  gate compares `cur` after it.
+  """
+  return RL_PER_CPU_TEMPLATE.format(i=indent, rl_map=rl_map, ovf=ovf)
+
+
+def _rl_exact_count(rl_map: str, ovf: str, indent: str) -> str:
+  """C that counts this packet in a `precision=exact` bucket.
+
+  Declares `now`, `st`, `upd_rc` and `cur` in the enclosing block, as
+  the per-CPU form does; the gate compares `cur` after it.
+  """
+  return RL_EXACT_TEMPLATE.format(i=indent, rl_map=rl_map, ovf=ovf)
+
+
+def _rl_value_type(precision: ast.RlPrecision) -> tuple[str, str]:
+  """(map type, value struct) of a bucket map counted with `precision`."""
+  if precision is ast.RlPrecision.EXACT:
+    return "BPF_MAP_TYPE_HASH", "struct fwl_rl_shared"
+  return "BPF_MAP_TYPE_PERCPU_HASH", "struct fwl_rl_state"
 
 
 # Bucket-key capacity of every rate-limit map, zone- and global-scoped
@@ -9590,7 +9683,10 @@ _RL_MAX_ENTRIES = 4096
 def _emit_rl_maps(
   program: ast.Program, names: MapNames, pinned_shared: bool = False
 ) -> str:
-  """Emit the per-CPU hash map declaration for each rate_limit bucket.
+  """Emit the hash map declaration for each rate_limit bucket.
+
+  Its type follows `precision=`: a shared hash for `exact`, a per-CPU
+  one for `per_cpu` (`_rl_value_type`).
 
   ZONE-scoped buckets get one map per rule index, unpinned and named
   for the emitting zone, so two zones can never land on one kernel
@@ -9610,11 +9706,12 @@ def _emit_rl_maps(
     if name in emitted:
       continue
     emitted.add(name)
+    map_type, value_type = _rl_value_type(rule.modifier.precision)
     decl = f"""\
 struct {{
-  __uint(type, BPF_MAP_TYPE_PERCPU_HASH);
+  __uint(type, {map_type});
   __type(key, __u32);
-  __type(value, struct fwl_rl_state);
+  __type(value, {value_type});
   __uint(max_entries, {_RL_MAX_ENTRIES});
 }} {name} SEC(".maps");
 """
@@ -9656,27 +9753,32 @@ def _emit_rl_t2_maps_and_helpers(
     idx = call.call_index
     rl_map = names.rate_limit_call(idx)
     ovf = _emit_rate_limit_overflow(names, overflow_slot)
-    blocks.append(f"""\
+    map_type, value_type = _rl_value_type(call.precision)
+    if call.precision is ast.RlPrecision.EXACT:
+      blocks.append(f"""\
 struct {{
-  __uint(type, BPF_MAP_TYPE_PERCPU_HASH);
+  __uint(type, {map_type});
   __type(key, __u32);
-  __type(value, struct fwl_rl_state);
+  __type(value, {value_type});
   __uint(max_entries, {_RL_MAX_ENTRIES});
 }} {rl_map} SEC(".maps");
 
 static __always_inline int fwl_rl_t2_hit_{idx}(__u32 rl_key) {{
-  __u64 now = bpf_ktime_get_ns();
-  struct fwl_rl_state *st =
-    bpf_map_lookup_elem(&{rl_map}, &rl_key);
-  __u32 cur = 0;
-  __u64 cur_ts = now;
-  if (st && now - st->ts < 1000000000ULL) {{
-    cur = st->count;
-    cur_ts = st->ts;
-  }}
-  struct fwl_rl_state new_st = {{ .ts = cur_ts, .count = cur + 1 }};
-  int upd_rc = bpf_map_update_elem(
-    &{rl_map}, &rl_key, &new_st, BPF_ANY);{ovf}
+  {_rl_exact_count(rl_map, ovf, "  ")}
+  return cur >= {call.threshold};
+}}
+""")
+      continue
+    blocks.append(f"""\
+struct {{
+  __uint(type, {map_type});
+  __type(key, __u32);
+  __type(value, {value_type});
+  __uint(max_entries, {_RL_MAX_ENTRIES});
+}} {rl_map} SEC(".maps");
+
+static __always_inline int fwl_rl_t2_hit_{idx}(__u32 rl_key) {{
+  {_rl_per_cpu_count(rl_map, ovf, "  ")}
   return cur >= {call.threshold};
 }}
 """)

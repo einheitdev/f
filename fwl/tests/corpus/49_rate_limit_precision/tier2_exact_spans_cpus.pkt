@@ -1,0 +1,23 @@
+name: "Tier 2 rate_limit(): exact by default, across CPUs"
+# The call form counts as the modifier does.
+source_fw: |
+  @xdp(eth0)
+
+  def firewall(pkt):
+    if pkt.proto == tcp and pkt.src_ip in 0.0.0.0/0:
+      if rate_limit(2, per=src_ip):
+        drop
+    allow
+sequence:
+  - name: cpu 0 -- bucket 0
+    cpu: 0
+    builder: tcp(src_ip="203.0.113.7", dst_ip="10.0.0.2", src_port=40000, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: cpu 1 -- bucket 1
+    cpu: 1
+    builder: tcp(src_ip="203.0.113.7", dst_ip="10.0.0.2", src_port=40001, dst_port=22, syn=true)
+    expected: { bpf_action: allow }
+  - name: cpu 2 -- spent
+    cpu: 2
+    builder: tcp(src_ip="203.0.113.7", dst_ip="10.0.0.2", src_port=40002, dst_port=22, syn=true)
+    expected: { bpf_action: drop }

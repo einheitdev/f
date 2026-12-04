@@ -113,8 +113,9 @@ What the compiler does:
 - Inserts bounds checks automatically at every layer.
 - Handles byte-order conversions transparently.
 - Generates padded structs with matching C++ userspace types.
-- `rate_limit(10, per=src_ip)` → generates a per-CPU hash map
-  + sliding window counter, wires it up.
+- `rate_limit(10, per=src_ip)` → generates a hash map of
+  fixed-window counters, one per key for the whole machine
+  (`precision=per_cpu`: a per-CPU hash map), wires it up.
 - `geoip(...)` → generates a hash map, emits a loader hook
   for the orchestrator to populate from MaxMind/IP2Location.
 - `conntrack(pkt)` → tail-calls into the pre-built conntrack
@@ -244,7 +245,7 @@ at load time.
 
 | Function | What it generates |
 |---|---|
-| `rate_limit(N, per=field)` | Per-CPU hash map + sliding window token bucket.  Key is the `per` field (e.g., src_ip). |
+| `rate_limit(N, per=field)` | Hash map of one-second windows, counted under a lock for the whole machine (`precision=per_cpu`: one per CPU, in a per-CPU hash map).  Key is the `per` field (e.g., src_ip). |
 | `conntrack(pkt)` | Tail call into pre-built conntrack BPF program.  Returns flow state (new, established, related). |
 | `geoip(codes...)` | Hash map (IP → country code).  Orchestrator populates from MaxMind DB at load/reload time. |
 | `log(msg, sampled=N)` | Ring buffer event with optional 1-in-N sampling.  Stats daemon reads via `bpf_ringbuf_poll`. |
