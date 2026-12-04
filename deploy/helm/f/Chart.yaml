@@ -14,3 +14,5 @@ home: https://github.com/einheitdev/f
 sources:
   - https://github.com/einheitdev/f
 keywords: [cni, ebpf, networkpolicy, firewall, wireguard]
+annotations:
+  artifacthub.io/license: MIT
