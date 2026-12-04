@@ -1,0 +1,111 @@
+name: "IPv6: a direct connection on a ClusterIP connection's 4-tuple leaves with another port, and both live"
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  table services6 {
+    kind = service6
+    max = 64
+    backends = svc_backends6
+    source = "/var/lib/f/tables/services6.txt"
+    writable = true
+  }
+  table svc_backends6 {
+    kind = backend6
+    max = 256
+    source = "/var/lib/f/tables/svc_backends6.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services services6 = services6 }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  drop if pkt.src_ip6 in fd00:dead::/32
+  allow
+
+  @tc_egress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  drop if pkt.src_ip6 in fd00:dead::/32
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10", "fd00:244::10"]
+table_data:
+  services6: ["[fd00:96::10]:80/tcp=7", "[fd00:96::10]:53/udp=8"]
+  svc_backends6: ["7/[fd00:244::20]:8080", "8/[fd00:244::20]:5353"]
+
+sequence:
+  - name: "a connection through the ClusterIP from port 40000"
+    builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:96::10", src_port=40000, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip6: "fd00:244::20"
+        dst_port: 8080
+        src_port: 40000
+  - name: "answered from the ClusterIP"
+    hook: tc_egress
+    builder: tcp6(src_ip="fd00:244::20", dst_ip="fd00:244::10", src_port=8080, dst_port=40000, syn=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip6: "fd00:96::10"
+        src_port: 80
+  - name: "the client's ACK"
+    builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:96::10", src_port=40000, dst_port=80, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip6: "fd00:244::20"
+        src_port: 40000
+  - name: "a connection to the backend's own address from port 40000 leaves from 61663"
+    builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:244::20", src_port=40000, dst_port=8080, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip6: "fd00:244::20"
+        dst_port: 8080
+        src_port: 61663
+  - name: "its answer reaches the client's port, from the backend"
+    hook: tc_egress
+    builder: tcp6(src_ip="fd00:244::20", dst_ip="fd00:244::10", src_port=8080, dst_port=61663, syn=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip6: "fd00:244::20"
+        src_port: 8080
+        dst_port: 40000
+  - name: "its ACK leaves from the same port"
+    builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:244::20", src_port=40000, dst_port=8080, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip6: "fd00:244::20"
+        src_port: 61663
+  - name: "the ClusterIP connection still has its replies"
+    hook: tc_egress
+    builder: tcp6(src_ip="fd00:244::20", dst_ip="fd00:244::10", src_port=8080, dst_port=40000, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip6: "fd00:96::10"
+        src_port: 80
+        dst_port: 40000
+  - name: "and still leaves from its own port"
+    builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:96::10", src_port=40000, dst_port=80, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip6: "fd00:244::20"
+        src_port: 40000

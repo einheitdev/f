@@ -12,6 +12,14 @@ reverse entry through its lifetime (`fwl_svc_life`): answered or not,
 closed by FINs or a RST, refreshed by its packets, and an entry from
 before lifetimes.
 
+While that Service flow holds the tuple -- it lives and has not closed
+-- the newer flow leaves with another source port, in either order:
+a direct flow after a Service flow (`fwl_svc_port`), a Service flow
+after a direct one the node's conntrack holds, or after another Service
+flow (the port in `fwl_svc_fwd`); its replies are given the client's
+own port back (`fwl_svc_life.cport`). Through 0.12 the newer flow took
+the tuple instead, and the open connection was lost.
+
 This file holds the lifetime model to the program's constants, the
 loader to what it refuses, the multi-object sequence to sharing what it
 must and nothing else, and plants defects -- in the interpreter and in
@@ -52,6 +60,11 @@ _ENDS = _cases("stops_translating", "lives_", "ended_flow",
                "without_a_lifetime", "unanswered")
 # A SYN on a finished flow chosen afresh.
 _AFRESH = _cases("chosen_afresh")
+# Both flows on one 4-tuple live: the newer leaves from another port.
+_LIVE4 = _cases("seq_tcp_both_live", "seq_udp_both_live")
+_LIVE6 = _cases("seq_tcp6_both_live", "seq_udp6_both_live")
+_DIRECT_FIRST = _cases("clusterip_after_direct")
+_SERVICE_FIRST = _cases("direct_after_clusterip")
 
 _SOURCE = """\
 table services {
@@ -89,6 +102,15 @@ allow
 @tc_egress(pods)
 allow
 """
+
+
+class _Undirected:
+  """A Services state whose reverse entries all read as no direct
+  flow's: the flow record's defect, planted in the interpreter."""
+
+  def __init__(self, services):
+    self.rev = {k: v._replace(direct=False)
+                for k, v in services.rev.items()}
 
 
 def _program():
@@ -161,11 +183,19 @@ class TestLifetimes:
             "  __u8 flags;\n  __u8 pad;\n};") in text
     assert ("struct fwl_svc6_rev_val {\n  __be32 addr[4];\n"
             "  __be16 port;\n  __u8 flags;\n  __u8 pad;\n};") in text
+    # The client's own port went into what was pad: the 16 bytes an
+    # older datapath pinned, its entries reading 0 (no port given).
     assert ("struct fwl_svc_life {\n  __u64 seen;\n  __u8 state;\n"
-            "  __u8 pad[7];\n};") in text
+            "  __u8 pad;\n  __be16 cport;\n  __u8 pad2[4];\n};") in text
+    assert ("struct fwl_svc_fwd_val {\n  __be32 ip;\n  __be16 port;\n"
+            "  __u16 pad;\n  __u32 number;\n};") in text
     ent = service_lb.Rev(0x0A600010, 80, True, _ST["replied"], 0.0)
     assert len(service_lb.rev_value_bytes(ent)) == 8
     assert len(service_lb.life_value_bytes(ent, 10**12)) == 16
+    old = (10**12).to_bytes(8, "little") + bytes([_ST["replied"]]) + bytes(7)
+    got = service_lb.rev_from_bytes(service_lb.rev_value_bytes(ent), old,
+                                    10**12)
+    assert got.moved_from == 0 and not got.direct
 
   def test_a_round_trip_through_the_bytes(self):
     ent = service_lb.Rev(0x0A600010, 80, False, _ST["replied"], 5.0)
@@ -178,11 +208,110 @@ class TestLifetimes:
       service_lb.rev_value_bytes(ent)) == service_lb.Rev(
         0x0A600010, 80, False)
 
+  def test_the_flow_maps_keep_the_shapes_012_pinned(self):
+    # fd adopts a pin whose type, key and value sizes, size and flags
+    # match the incoming bundle's (src/bpf_loader.cc PinVerdict): what
+    # 0.12.0 declared, read off its emitter.
+    text = "\n".join(emitter.emit_bundle(_program()).values())
+    for name, key, value in (
+        ("fwl_svc_fwd", "fwl_svc_flow", "fwl_svc_fwd_val"),
+        ("fwl_svc_rev", "fwl_svc_flow", "fwl_svc_rev_val"),
+        ("fwl_svc_life", "fwl_svc_flow", "fwl_svc_life"),
+        ("fwl_svc6_fwd", "fwl_svc6_flow", "fwl_svc6_fwd_val"),
+        ("fwl_svc6_rev", "fwl_svc6_flow", "fwl_svc6_rev_val"),
+        ("fwl_svc6_life", "fwl_svc6_flow", "fwl_svc_life")):
+      decl = ("  __uint(type, BPF_MAP_TYPE_LRU_HASH);\n"
+              f"  __type(key, struct {key});\n"
+              f"  __type(value, struct {value});\n"
+              "  __uint(max_entries, 65536);\n"
+              "  __uint(pinning, LIBBPF_PIN_BY_NAME);\n"
+              f"}} {name} SEC")
+      assert decl in text, name
+    for struct_, body in (
+        ("fwl_svc_flow", "__be32 saddr; __be32 daddr; __be16 sport; "
+         "__be16 dport; __u8 proto; __u8 pad[3];"),
+        ("fwl_svc_fwd_val", "__be32 ip; __be16 port; __u16 pad; "
+         "__u32 number;"),
+        ("fwl_svc6_fwd_val", "__be32 ip[4]; __be16 port; __u16 pad; "
+         "__u32 number;"),
+        ("fwl_svc6_rev_val", "__be32 addr[4]; __be16 port; __u8 flags; "
+         "__u8 pad;")):
+      m = re.search(r"struct " + struct_ + r" \{\n((?:  .*\n)+?)\};", text)
+      assert m and " ".join(m.group(1).split()) == body, struct_
+
+  def test_a_moved_flow_round_trips_through_the_bytes(self):
+    now = 10**12
+    ent = service_lb.Rev(0x0AF40014, 8080, False, _ST["replied"], 2.0,
+                         moved_from=40000, direct=True)
+    got = service_lb.rev_from_bytes(
+      service_lb.rev_value_bytes(ent),
+      service_lb.life_value_bytes(ent, now), now)
+    assert got == ent
+    fwd = service_lb.Fwd(0x0AF40014, 8080, 7, 61392)
+    raw = service_lb.fwd_value_bytes(fwd)
+    # The port goes into the pad, network order.
+    assert raw[6:8] == (61392).to_bytes(2, "big")
+    assert service_lb.fwd_from_bytes(raw) == fwd
+    assert service_lb.port_from_bytes(
+      service_lb.port_value_bytes(61392)) == 61392
+
   def test_the_lifetimes_persist_beside_the_reverse(self):
     names = emitter.persistent_map_names(_program())
     for name in ("fwl_svc_rev", "fwl_svc_life", "fwl_svc6_rev",
-                 "fwl_svc6_life"):
+                 "fwl_svc6_life", "fwl_svc_port", "fwl_svc6_port"):
       assert name in names
+
+
+class TestThePorts:
+  """The ports a flow may be given: the model's and the program's."""
+
+  def test_the_program_has_the_models_range(self):
+    text = emitter.emit(_hook(_program(), "tc_ingress"))
+    defines = dict(re.findall(r"#define (FWL_SVC_PORT_\w+)\s+(\w+)", text))
+    assert int(defines["FWL_SVC_PORT_MIN"]) == service_lb.PORT_MIN
+    assert int(defines["FWL_SVC_PORT_SPAN"]) == service_lb.PORT_SPAN
+    assert int(defines["FWL_SVC_PORT_TRIES"]) == service_lb.PORT_TRIES
+    assert service_lb.PORT_MIN + service_lb.PORT_SPAN - 1 == 65535
+    assert ("#define FWL_SVC_REV_DIRECT " f"{service_lb.REV_DIRECT}"
+            in text)
+
+  def test_the_candidates_are_in_range_distinct_and_from_the_hash(self):
+    seen = set()
+    for sport in range(30000, 30400):
+      flow = (0x0AF4000A, 0x0AF40014, sport, 8080, _TCP)
+      got = service_lb.move_candidates(flow)
+      assert len(set(got)) == service_lb.PORT_TRIES
+      assert all(service_lb.PORT_MIN <= p <= 65535 for p in got)
+      # One after another, wrapping within the range.
+      first = got[0] - service_lb.PORT_MIN
+      assert [p - service_lb.PORT_MIN for p in got] == [
+        (first + i) % service_lb.PORT_SPAN
+        for i in range(service_lb.PORT_TRIES)]
+      seen.add(got[0])
+    # The hash spreads them: 400 flows, few collisions.
+    assert len(seen) > 350
+
+  def test_a_closed_flow_holds_nothing_and_an_old_entry_holds(self):
+    assert service_lb.rev_held(_TCP, service_lb.Rev(1, 80, False))
+    assert service_lb.rev_held(
+      _TCP, service_lb.Rev(1, 80, False, _ST["replied"], 5.0))
+    assert not service_lb.rev_held(
+      _TCP, service_lb.Rev(1, 80, False, _ST["replied"] | _ST["rst"], 1.0))
+    assert not service_lb.rev_held(
+      _UDP, service_lb.Rev(1, 80, False, 0, 31.0))
+
+  def test_a_snat_remote_zone_moves_nothing(self):
+    source = _SOURCE.replace(
+      "endpoints pods { services = services services6 = services6 }",
+      "endpoints pods { services = services services6 = services6 "
+      "source_check = off snat_remote = on }")
+    program = analyzer.analyze(parser.parse(source))
+    text = emitter.emit(_hook(program, "tc_ingress"))
+    assert "fwl_svc_pick(f, &rk, now)" not in text
+    assert "&fwl_svc_port, f)" not in text
+    moving = emitter.emit(_hook(_program(), "tc_ingress"))
+    assert "fwl_svc_pick(f, &rk, now)" in moving
+    assert "fwl_svc6_pick(f, &rk, now)" in moving
 
 
 # --- the loader -----------------------------------------------------------
@@ -253,7 +382,9 @@ class TestTheLoader:
         "test_packet:\n  builder: tcp()\nexpected:\n  bpf_action: allow\n"))
 
   def test_an_expectation_carries_no_age(self, tmp_path):
-    with pytest.raises(ValueError, match="optionally hairpin, state"):
+    with pytest.raises(ValueError,
+                       match="optionally hairpin, dsr, direct, moved_from, "
+                       "state\\b(?! and age)"):
       self._load(tmp_path, (
         self._HEAD + "hook: tc_egress\ntest_packet:\n  builder: tcp()\n"
         "expected:\n  bpf_action: allow\n  service_flows:\n    rev:\n"
@@ -308,7 +439,8 @@ class TestTheCorpusIsNotVacuous:
                            ids=lambda p: p.stem)
   def test_an_interpreter_where_a_direct_flow_takes_nothing_goes_red(
       self, monkeypatch, path):
-    monkeypatch.setattr(interpreter, "_svc_direct", lambda *a: None)
+    monkeypatch.setattr(interpreter, "_svc_direct",
+                        lambda *a, **k: (None, {}))
     statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
     assert statuses["interpreter"] == "fail", statuses
 
@@ -367,7 +499,8 @@ class TestTheCorpusIsNotVacuous:
   def test_an_object_where_a_direct_flow_takes_nothing_goes_red(
       self, monkeypatch, path):
     self._plant(monkeypatch, "_SVC_XLATE_TEMPLATE",
-                "    fwl_svc_direct(&f, tcp);\n", "")
+                "  if (!sv) return fwl_svc_direct(ctx, &f, l4, tcp, now);\n",
+                "  if (!sv) return FWL_CONTINUE;\n")
     self._red_on_bpf(path)
 
   @_SKIP_NO_BPF
@@ -375,7 +508,8 @@ class TestTheCorpusIsNotVacuous:
   def test_an_object_where_a_direct_flow6_takes_nothing_goes_red(
       self, monkeypatch, path):
     self._plant(monkeypatch, "_SVC6_XLATE_TEMPLATE",
-                "    fwl_svc6_direct(&f, tcp);\n", "")
+                "  if (!sv) return fwl_svc6_direct(ctx, &f, l4, tcp, now);\n",
+                "  if (!sv) return FWL_CONTINUE;\n")
     self._red_on_bpf(path)
 
   @_SKIP_NO_BPF
@@ -390,9 +524,8 @@ class TestTheCorpusIsNotVacuous:
     # An ICMP error about an ended flow given the frontend.
     ("pass_an_error_about_an_ended_flow_is_left_alone",
      "_SVC_OUT_TEMPLATE",
-     "  if (!fwl_svc_lives(proto, bpf_map_lookup_elem(&{life_map}, &rk),\n",
-     "  if (0 && !fwl_svc_lives(proto, bpf_map_lookup_elem(&{life_map}, "
-     "&rk),\n"),
+     "  if (!fwl_svc_lives(proto, el, bpf_ktime_get_ns())) return XDP_PASS;\n",
+     ""),
     # No FIN seen, and no RST.
     ("seq_a_closed_flow_stops_translating_after_ten_seconds",
      "_SVC_HELPERS_TEMPLATE", "    if (tcp & FWL_SVC_TCP_FIN)\n",
@@ -423,13 +556,161 @@ class TestTheCorpusIsNotVacuous:
     # A new connection on a closed tuple keeping the closed state.
     ("seq_a_new_connection_on_a_closed_tuple_starts_afresh",
      "_SVC_XLATE_TEMPLATE",
-     "      have->flags == want.flags && !fwl_svc_syn(tcp) &&\n",
-     "      have->flags == want.flags &&\n"),
+     "  if (ours && !fwl_svc_syn(tcp) && fwl_svc_lives(proto, hl, now)) {{\n",
+     "  if (ours && fwl_svc_lives(proto, hl, now)) {{\n"),
   ])
   def test_a_broken_lifetime_fails_on_bpf(self, monkeypatch, stem, which,
                                           cut, paste):
     self._plant(monkeypatch, which, cut, paste)
     self._red_on_bpf(_case(stem))
+
+  # A 4-tuple two flows would share: the interpreter.
+  @pytest.mark.parametrize("path", _LIVE4 + _LIVE6, ids=lambda p: p.stem)
+  def test_an_interpreter_that_never_finds_a_port_goes_red(
+      self, monkeypatch, path):
+    monkeypatch.setattr(interpreter, "_svc_pick", lambda *a: None)
+    statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
+    assert statuses["interpreter"] == "fail", statuses
+
+  @pytest.mark.parametrize("path", _DIRECT_FIRST, ids=lambda p: p.stem)
+  def test_an_interpreter_that_reads_no_conntrack_goes_red(
+      self, monkeypatch, path):
+    monkeypatch.setattr(interpreter, "_svc_ct_held", lambda ct, flow: False)
+    statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
+    assert statuses["interpreter"] == "fail", statuses
+
+  def test_an_interpreter_where_a_closed_direct_flow_holds_goes_red(
+      self, monkeypatch):
+    monkeypatch.setattr(
+      interpreter, "_svc_ct_held",
+      lambda ct, flow: ct is not None and (
+        service_lb.PROTO_NAMES[flow[4]], *flow[:4]) in ct.entries())
+    path = _case("seq_a_closed_direct_flow_moves_nothing")
+    statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
+    assert statuses["interpreter"] == "fail", statuses
+
+  @pytest.mark.parametrize("path", _LIVE4 + _LIVE6, ids=lambda p: p.stem)
+  def test_an_interpreter_that_gives_no_port_back_goes_red(
+      self, monkeypatch, path):
+    real = interpreter.reverse_service
+
+    def without_port(packet, state):
+      back = real(packet, state)
+      if back:
+        back.pop("dst_port", None)
+      return back
+    monkeypatch.setattr(interpreter, "reverse_service", without_port)
+    statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
+    assert statuses["interpreter"] == "fail", statuses
+
+  def test_an_interpreter_where_a_closed_flow_holds_its_port_goes_red(
+      self, monkeypatch):
+    monkeypatch.setattr(service_lb, "rev_held",
+                        lambda proto, ent: service_lb.rev_live(proto, ent))
+    path = _case("pass_a_closed_flows_port_is_free")
+    statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
+    assert statuses["interpreter"] == "fail", statuses
+
+  def test_an_interpreter_where_a_moved_flow_forgets_its_port_goes_red(
+      self, monkeypatch):
+    real = interpreter._svc_direct
+
+    def forgetting(state, flow, *a, **k):
+      state.ports.pop(flow, None)
+      return real(state, flow, *a, **k)
+    monkeypatch.setattr(interpreter, "_svc_direct", forgetting)
+    path = _case("seq_tcp_both_live_direct_after_clusterip")
+    statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
+    assert statuses["interpreter"] == "fail", statuses
+
+  def test_an_interpreter_recording_a_direct_flows_service_goes_red(
+      self, monkeypatch):
+    real = interpreter._flow_service if hasattr(
+      interpreter, "_flow_service") else None
+    assert real is not None
+    monkeypatch.setattr(
+      interpreter, "_flow_service",
+      lambda program, record, services: real(program, record, _Undirected(
+        services)))
+    path = _case("seq_a_moved_flow_is_recorded_as_it_leaves")
+    statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
+    assert statuses["interpreter"] == "fail", statuses
+
+  # A 4-tuple two flows would share: the programs.
+  @_SKIP_NO_BPF
+  @pytest.mark.parametrize("stem,which,cut,paste", [
+    # A moved direct flow that forgets its port: its ACK leaves from the
+    # client's own.
+    ("seq_tcp_both_live_direct_after_clusterip", "_SVC_MOVE_KEPT",
+     "  if (pv) {{\n", "  if (0) {{\n"),
+    ("seq_tcp6_both_live_direct_after_clusterip", "_SVC6_MOVE_KEPT",
+     "  if (pv) {{\n", "  if (0) {{\n"),
+    # A direct flow never given a port: the tuple taken as through 0.12.
+    ("seq_udp_both_live_direct_after_clusterip", "_SVC_MOVE_NEW",
+     "    if (fwl_svc_pick(f, &rk, now)) {{\n", "    if (0) {{\n"),
+    ("seq_udp6_both_live_direct_after_clusterip", "_SVC6_MOVE_NEW",
+     "    if (fwl_svc6_pick(f, &rk, now)) {{\n", "    if (0) {{\n"),
+    # A Service flow that reads no direct flow in conntrack.
+    ("seq_tcp_both_live_clusterip_after_direct", "_SVC_MOVE_SERVICE",
+     "               : fresh && fwl_svc_ct_held(&t)) {{\n",
+     "               : 0) {{\n"),
+    ("seq_udp6_both_live_clusterip_after_direct", "_SVC6_MOVE_SERVICE",
+     "               : fresh && fwl_svc6_ct_held(f.saddr, be.ip, out, "
+     "be.port,\n", "               : 0 && fwl_svc6_ct_held(f.saddr, "
+     "be.ip, out, be.port,\n"),
+    # Another Service flow on the tuple not read as holding it.
+    ("seq_two_clusterips_one_backend_one_port", "_SVC_MOVE_SERVICE",
+     "      if (have ? !ours && fwl_svc_held(proto, hl, now)\n",
+     "      if (have ? 0\n"),
+    # A direct flow conntrack has closed read as holding the tuple.
+    ("seq_a_closed_direct_flow_moves_nothing", "_SVC_CT_HELD",
+     "  return t->proto != IPPROTO_TCP ||\n", "  return 1 ||\n"),
+    # A closed flow's port held.
+    ("pass_a_closed_flows_port_is_free", "_SVC_HELPERS_TEMPLATE",
+     "  return !l || (fwl_svc_live(proto, l->seen, l->state, now) &&\n"
+     "                !fwl_svc_closed(proto, l->state));\n",
+     "  return !l || fwl_svc_live(proto, l->seen, l->state, now);\n"),
+    # The ports tried from another hash.
+    ("pass_a_held_port_is_passed_over", "_SVC_XLATE_TEMPLATE",
+     "  __u32 h = fwl_svc_flow_hash(f, 0);\n",
+     "  __u32 h = fwl_svc_flow_hash(f, 1);\n"),
+    # No port free not counted, the tuple not taken.
+    ("pass_with_no_port_free_the_tuple_is_taken", "_SVC_MOVE_NEW",
+     "    fwl_svc_stat(FWL_SVC_STAT_CLASH);\n", ""),
+    # A reply not given the client's port back, either family.
+    ("seq_tcp_both_live_direct_after_clusterip", "_SVC_OUT_TEMPLATE",
+     "  __be16 cport = l ? l->cport : 0;\n", "  __be16 cport = 0;\n"),
+    ("seq_udp6_both_live_clusterip_after_direct", "_SVC6_OUT_TEMPLATE",
+     "  __be16 cport = l ? l->cport : 0;\n", "  __be16 cport = 0;\n"),
+    # An ICMP error's datagram not given the client's port back.
+    ("seq_an_error_about_a_moved_direct_flow", "_SVC_OUT_TEMPLATE",
+     "  __be16 cport = el ? el->cport : 0;\n", "  __be16 cport = 0;\n"),
+    ("seq_an_error_about_a_moved_clusterip_flow", "_SVC_OUT_TEMPLATE",
+     "  __be16 cport = el ? el->cport : 0;\n", "  __be16 cport = 0;\n"),
+    # A direct flow's error given the backend as a frontend.
+    ("seq_an_error_about_a_moved_direct_flow", "_SVC_OUT_TEMPLATE",
+     "  if ((!(rv->flags & FWL_SVC_REV_DIRECT) &&\n",
+     "  if ((1 &&\n"),
+    # A Service flow's port left in the translation, not given out.
+    ("seq_tcp_both_live_clusterip_after_direct", "_SVC_XLATE_TEMPLATE",
+     "      (out != f.sport &&\n", "      (0 &&\n"),
+  ])
+  def test_a_broken_move_fails_on_bpf(self, monkeypatch, stem, which, cut,
+                                      paste):
+    self._plant(monkeypatch, which, cut, paste)
+    self._red_on_bpf(_case(stem))
+
+  @_SKIP_NO_BPF
+  def test_a_record_naming_a_direct_flows_service_fails_on_bpf(
+      self, monkeypatch):
+    from fwl import flow_abi
+    text = flow_abi.SVC4_TEMPLATE
+    cut = ("      if (rv && !(rv->flags & (FWL_SVC_REV_HAIRPIN |\n"
+           "                               FWL_SVC_REV_DIRECT))) {{\n")
+    assert text.count(cut) == 1
+    monkeypatch.setattr(flow_abi, "SVC4_TEMPLATE", text.replace(
+      cut, "      if (rv && !(rv->flags & FWL_SVC_REV_HAIRPIN)) {{\n"))
+    self._red_on_bpf(_case("seq_a_moved_flow_is_recorded_as_it_leaves"))
 
   @staticmethod
   def _red_on_bpf(path):

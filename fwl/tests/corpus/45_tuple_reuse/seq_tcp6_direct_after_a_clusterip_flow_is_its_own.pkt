@@ -1,4 +1,10 @@
-name: "IPv6: a direct connection on the 4-tuple a ClusterIP connection used is not given the frontend"
+name: "IPv6: a direct connection on the 4-tuple an open ClusterIP connection uses leaves from another port and is not given the frontend"
+# Through 0.12 the direct flow took the tuple: the ClusterIP flow's
+# reverse entry went, and its connection was lost. Now the direct
+# flow leaves with another source port while the ClusterIP flow
+# lives, its replies given the client's own port back, and both
+# connections work (FWL_V04_SPEC.md § Services, "A 4-tuple two
+# flows would share").
 source_fw: |
   table services {
     kind = service
@@ -59,27 +65,33 @@ sequence:
         src_ip6: "fd00:96::10"
         src_port: 80
       service_stats: {reversed: 1}
-  - name: "a direct SYN to the backend from port 40000 takes the tuple"
+  - name: "a direct SYN to the backend from port 40000 leaves from 61663: the ClusterIP connection holds the tuple"
     builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:244::20", src_port=40000, dst_port=8080, syn=true)
     expected:
       bpf_action: allow
       output_packet:
         dst_ip6: "fd00:244::20"
         dst_port: 8080
-      service_stats: {}
+        src_port: 61663
+      service_stats: {moved: 1}
       service_flows:
         fwd:
           - {flow: "[fd00:244::10]:40000 > [fd00:96::10]:80 tcp", backend: "[fd00:244::20]:8080", number: 7}
-        rev: []
-  - name: "its SYN-ACK reaches the client from the backend"
+        rev:
+          - {flow: "[fd00:244::20]:8080 > [fd00:244::10]:40000 tcp", frontend: "[fd00:96::10]:80", state: [replied]}
+          - {flow: "[fd00:244::20]:8080 > [fd00:244::10]:61663 tcp", frontend: "[fd00:244::20]:8080", direct: true, moved_from: 40000, state: []}
+        ports:
+          - {flow: "[fd00:244::10]:40000 > [fd00:244::20]:8080 tcp", moved_to: 61663}
+  - name: "its SYN-ACK reaches the client's port from the backend"
     hook: tc_egress
-    builder: tcp6(src_ip="fd00:244::20", dst_ip="fd00:244::10", src_port=8080, dst_port=40000, syn=true, ack=true)
+    builder: tcp6(src_ip="fd00:244::20", dst_ip="fd00:244::10", src_port=8080, dst_port=61663, syn=true, ack=true)
     expected:
       bpf_action: allow
       output_packet:
         src_ip6: "fd00:244::20"
         src_port: 8080
-      service_stats: {}
+        dst_port: 40000
+      service_stats: {reversed: 1}
   - name: "the ClusterIP again from the same port is translated and recorded anew"
     builder: tcp6(src_ip="fd00:244::10", dst_ip="fd00:96::10", src_port=40000, dst_port=80, syn=true)
     expected:

@@ -272,7 +272,8 @@ SVC4_TEMPLATE = """\
       rk->dport = bpf_htons(ev->src_port);
       rk->proto = ev->proto;
       struct fwl_svc_rev_val *rv = bpf_map_lookup_elem(&{rev}, rk);
-      if (rv && !(rv->flags & FWL_SVC_REV_HAIRPIN)) {{
+      if (rv && !(rv->flags & (FWL_SVC_REV_HAIRPIN |
+                               FWL_SVC_REV_DIRECT))) {{
         ev->flags |= FWL_FLOW_SERVICE;
         __builtin_memcpy(ev->svc, &rv->addr, 4);
         ev->svc_port = bpf_ntohs(rv->port);
@@ -294,7 +295,8 @@ SVC6_TEMPLATE = """\
       rk->dport = bpf_htons(ev->src_port);
       rk->proto = ev->proto;
       struct fwl_svc6_rev_val *rv = bpf_map_lookup_elem(&{rev}, rk);
-      if (rv && !(rv->flags & FWL_SVC_REV_HAIRPIN)) {{
+      if (rv && !(rv->flags & (FWL_SVC_REV_HAIRPIN |
+                               FWL_SVC_REV_DIRECT))) {{
         ev->flags |= FWL_FLOW_SERVICE;
         __builtin_memcpy(ev->svc, rv->addr, 16);
         ev->svc_port = bpf_ntohs(rv->port);

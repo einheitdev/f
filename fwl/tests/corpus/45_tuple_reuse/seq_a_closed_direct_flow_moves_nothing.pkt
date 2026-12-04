@@ -1,0 +1,77 @@
+name: "a direct connection that has closed in conntrack does not move a ClusterIP connection on its tuple"
+# A ClusterIP flow that would share its tuple with a direct flow the
+# node's conntrack holds leaves from another port; one whose entry
+# has both FINs (or a reset) holds nothing, as fd's GC reads it
+# (52_ct_state).
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  allow
+
+  @tc_egress(pods)
+  allow if conntrack(pkt).state in [established, related]
+  allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+table_data:
+  services: ["10.96.0.10:80/tcp=7"]
+  svc_backends: ["7/10.244.0.20:8080", "9/10.244.0.20:8080"]
+
+sequence:
+  - name: "a direct connection from port 40000"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=8080, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_port: 40000
+      service_stats: {}
+  - name: "answered"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.0.20", dst_ip="10.244.0.10", src_port=8080, dst_port=40000, syn=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "10.244.0.20"
+      service_stats: {}
+  - name: "the client closes"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=8080, fin=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_port: 40000
+      service_stats: {}
+  - name: "so does the backend"
+    hook: tc_egress
+    builder: tcp(src_ip="10.244.0.20", dst_ip="10.244.0.10", src_port=8080, dst_port=40000, fin=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "10.244.0.20"
+      service_stats: {}
+      conntrack:
+        - { proto: tcp, src_ip: 10.244.0.10, dst_ip: 10.244.0.20, src_port: 40000, dst_port: 8080, state: [tracked, undelivered, fin_forward, fin_reverse] }
+  - name: "a connection through the ClusterIP from 40000 to that backend keeps its own port"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40000, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        dst_ip: "10.244.0.20"
+        src_port: 40000
+      service_stats: {translated: 1, selected: 1}

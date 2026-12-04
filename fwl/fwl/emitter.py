@@ -721,7 +721,8 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     r"fwl_svc_life", MapScope.SHARED,
     "Services: how long each fwl_svc_rev entry lives -- when its flow "
     "last sent a packet and what its packets showed (answered, a FIN "
-    "each way, a RST) -- under the same reply tuple. Written by both "
+    "each way, a RST) -- and the client's own port when its flow "
+    "leaves with another, under the same reply tuple. Written by both "
     "tc programs of every zone that translates, so one map for all",
     lifetime=MapLifetime.FLOW,
     lifetime_why=(
@@ -736,6 +737,27 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     "IPv6 Services: fwl_svc_life's IPv6 twin, beside fwl_svc6_rev",
     lifetime=MapLifetime.FLOW,
     lifetime_why="keyed by the reply's 5-tuple; as fwl_svc_life",
+  ),
+  _MapKind(
+    r"fwl_svc_port", MapScope.SHARED,
+    "Services: each direct flow (to no frontend) given another source "
+    "port because its 4-tuple at the backend was a live flow's -- the "
+    "flow as the client sent it -> that port. Written and read by the "
+    "@tc_ingress program of every zone that translates; its replies "
+    "find the client's port in fwl_svc_life",
+    lifetime=MapLifetime.FLOW,
+    lifetime_why=(
+      "keyed by the client's flow, which no policy defines. Losing it "
+      "on a reload would send a moved connection's next packets from "
+      "the client's own port, which the backend holds for the other "
+      "flow: the connection the move saved would be reset"
+    ),
+  ),
+  _MapKind(
+    r"fwl_svc6_port", MapScope.SHARED,
+    "IPv6 Services: fwl_svc_port's IPv6 twin",
+    lifetime=MapLifetime.FLOW,
+    lifetime_why="keyed by the client's flow; as fwl_svc_port",
   ),
   _MapKind(
     r"fwl_svc_aff", MapScope.SHARED,
@@ -1030,7 +1052,7 @@ def persistent_map_names(
                      SOCK_FWD_MAP, SOCK_REV_MAP, SVC6_FWD_MAP,
                      SVC6_REV_MAP, SOCK6_FWD_MAP, SOCK6_REV_MAP,
                      NAT6_MAP, SVC_AFF_MAP, SVC6_AFF_MAP, SVC_LIFE_MAP,
-                     SVC6_LIFE_MAP):
+                     SVC6_LIFE_MAP, SVC_PORT_MAP, SVC6_PORT_MAP):
       # Program-dependent, like a table: a unit that never reads
       # flow.<field> declares no such map, and naming it here would
       # send `fd` looking for a pin no object contains. Added below
@@ -1066,11 +1088,12 @@ def persistent_map_names(
       names.append(name)
     lb_names = service_lb_map_names(program)
     if lb_names:
-      names.extend((SVC_FWD_MAP, SVC_REV_MAP, SVC_LIFE_MAP))
+      names.extend((SVC_FWD_MAP, SVC_REV_MAP, SVC_LIFE_MAP, SVC_PORT_MAP))
     v6 = any(e.services6 is not None
              for e in getattr(program, "endpoints", ()))
     if v6:
-      names.extend((SVC6_FWD_MAP, SVC6_REV_MAP, SVC6_LIFE_MAP))
+      names.extend((SVC6_FWD_MAP, SVC6_REV_MAP, SVC6_LIFE_MAP,
+                    SVC6_PORT_MAP))
     for name in sorted(lb_names):
       names.append(name)
     # Affinity state exists where a frontend table names an affinity
@@ -2375,6 +2398,11 @@ SVC_REV_MAP = "fwl_svc_rev"
 # (FWL_V04_SPEC.md § Services, "Flow lifetimes").
 SVC_LIFE_MAP = "fwl_svc_life"
 SVC6_LIFE_MAP = "fwl_svc6_life"
+# A direct flow given another source port, under the flow as the client
+# sent it (FWL_V04_SPEC.md § Services, "A 4-tuple two flows would
+# share").
+SVC_PORT_MAP = "fwl_svc_port"
+SVC6_PORT_MAP = "fwl_svc6_port"
 SVC_STATS_MAP = "fwl_svc_stats"
 
 
@@ -2389,6 +2417,9 @@ _SVC_DECL_TEMPLATE = """\
 #define FWL_SVC_NUMBER_MASK 0x00FFFFFFu
 #define FWL_SVC_AFFINITY 0x80000000u
 #define FWL_SVC_REV_HAIRPIN 1
+// A direct flow's entry, written when it was given another source port:
+// its address and port are the backend's own.
+#define FWL_SVC_REV_DIRECT 4
 
 #define FWL_SVC_STAT_TRANSLATED 0
 #define FWL_SVC_STAT_SELECTED   1
@@ -2452,11 +2483,23 @@ struct fwl_svc_rev_val {{
 // `fwl_svc_rev`. A map of its own, so that the reverse entries a node
 // holds keep their layout across an upgrade: an entry with none lives,
 // as every entry did before, until its next packet gives it one.
-// `seen` comes first: the oracles age an entry there.
+// `seen` comes first: the oracles age an entry there. `cport` is the
+// client's own port when its flow leaves with another (the reply
+// tuple's), network order, and 0 for one that leaves with its own: what
+// was pad, so an entry an older datapath wrote reads 0.
 struct fwl_svc_life {{
   __u64 seen;
   __u8 state;
-  __u8 pad[7];
+  __u8 pad;
+  __be16 cport;
+  __u8 pad2[4];
+}};
+
+// A direct flow given another source port (fwl_svc_direct): the port,
+// network order, under the flow as the client sent it.
+struct fwl_svc_port_val {{
+  __be16 port;
+  __u16 pad;
 }};
 
 struct {{
@@ -2500,6 +2543,13 @@ struct {{
   __type(value, struct fwl_svc_life);
   __uint(max_entries, {flow_max});
 }} {life_map} SEC(".maps");
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __type(key, struct fwl_svc_flow);
+  __type(value, struct fwl_svc_port_val);
+  __uint(max_entries, {flow_max});
+}} {port_map} SEC(".maps");
 
 struct {{
   __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -2657,6 +2707,31 @@ static __always_inline void fwl_svc_touch(void *map, const void *key,
   struct fwl_svc_life nl = {{ .seen = now, .state = shows }};
   bpf_map_update_elem(map, key, &nl, BPF_ANY);
 }}
+
+// A 4-tuple two flows would share at the backend: the newer one leaves
+// with another source port, one of FWL_SVC_PORT_SPAN from
+// FWL_SVC_PORT_MIN -- above Linux's default ephemeral range, so that a
+// pod's own later choice seldom lands on one -- tried in order from the
+// flow's hash, FWL_SVC_PORT_TRIES of them (service_lb.move_candidates).
+#define FWL_SVC_PORT_MIN   61000
+#define FWL_SVC_PORT_SPAN  4536
+#define FWL_SVC_PORT_TRIES 4
+
+// Whether a live flow holds a reply tuple whose lifetime is `l`: the
+// entry still translates and its flow has not closed. An entry with no
+// lifetime does.
+static __always_inline int fwl_svc_held(__u8 proto,
+                                        const struct fwl_svc_life *l,
+                                        __u64 now) {{
+  return !l || (fwl_svc_live(proto, l->seen, l->state, now) &&
+                !fwl_svc_closed(proto, l->state));
+}}
+
+// The `i`th port a flow whose hash is `h` may be given, network order.
+static __always_inline __be16 fwl_svc_port_try(__u32 h, __u32 i) {{
+  return bpf_htons((__u16)(FWL_SVC_PORT_MIN +
+                           (h % FWL_SVC_PORT_SPAN + i) % FWL_SVC_PORT_SPAN));
+}}
 """ + _SVC_SELECT_TEMPLATE + """{aff_helpers}
 
 // Untagged IPv4 with no options, TCP or UDP: the one shape a frontend
@@ -2798,46 +2873,119 @@ static __always_inline int fwl_svc_reject(struct __sk_buff *ctx,
 """
 
 _SVC_XLATE_TEMPLATE = """\
-// A packet from the zone to no frontend that opens a flow -- a TCP SYN,
-// or a UDP datagram -- on a tuple whose reply a Service flow recorded:
-// the pod now reaches that address and port directly, from the port
-// that flow used, so the replies on that tuple are this flow's. The
-// Service flow's reverse entry goes: left, it would give them the
-// frontend as their source, and the pod's socket, connected to the
-// backend's own address, would never take them (kube-proxy's conntrack
-// keys the reverse by the original destination too, which a reply
-// cannot carry; this is the same decision taken when the tuple changes
-// hands). A hairpin's entry is keyed by the frontend and never meets a
-// direct flow.
-static __always_inline void fwl_svc_direct(const struct fwl_svc_flow *f,
-                                           __u8 tcp) {{
-{dsr_direct}  if (f->proto == IPPROTO_TCP && !fwl_svc_syn(tcp)) return;
+{ct_held}
+// Whether reply tuple `rk` is free for a new flow: no live flow holds
+// it, neither one a reverse entry records nor a direct one the node's
+// conntrack has.
+static __always_inline int fwl_svc_free(const struct fwl_svc_flow *rk,
+                                        __u64 now) {{
+  if (bpf_map_lookup_elem(&{rev_map}, rk) &&
+      fwl_svc_held(rk->proto, bpf_map_lookup_elem(&{life_map}, rk), now))
+    return 0;
+  struct fwl_svc_flow t = {{}};
+  t.saddr = rk->daddr;
+  t.daddr = rk->saddr;
+  t.sport = rk->dport;
+  t.dport = rk->sport;
+  t.proto = rk->proto;
+  return !fwl_svc_ct_held(&t);
+}}
+
+// The source port flow `f` (as the client sent it) leaves with when the
+// reply tuple `rk` it would have is held: the first free one of
+// FWL_SVC_PORT_TRIES from its hash, left in `rk->dport`; 0 when none
+// is free.
+static __always_inline __be16 fwl_svc_pick(const struct fwl_svc_flow *f,
+                                           struct fwl_svc_flow *rk,
+                                           __u64 now) {{
+  __u32 h = fwl_svc_flow_hash(f, 0);
+  for (__u32 i = 0; i < FWL_SVC_PORT_TRIES; i++) {{
+    rk->dport = fwl_svc_port_try(h, i);
+    if (fwl_svc_free(rk, now)) return rk->dport;
+  }}
+  return 0;
+}}
+
+// A packet of direct flow `f` that leaves with port `rk->dport`: its
+// reverse entry refreshed -- `l` is its lifetime when the entry is this
+// flow's and has one -- or, for a SYN, an ended entry or another's,
+// written anew; and the packet given that port.
+static __always_inline int fwl_svc_keep(struct __sk_buff *ctx,
+                                        const struct fwl_svc_flow *f,
+                                        __u32 l4,
+                                        const struct fwl_svc_flow *rk,
+                                        struct fwl_svc_life *l, __u8 tcp,
+                                        __u64 now) {{
+  __u8 shows = fwl_svc_shows(f->proto, tcp, 0);
+  if (l && !fwl_svc_syn(tcp) &&
+      fwl_svc_live(f->proto, l->seen, l->state, now)) {{
+    l->seen = now;
+    l->state |= shows;
+  }} else {{
+    struct fwl_svc_rev_val rv = {{
+      .addr = f->daddr, .port = f->dport, .flags = FWL_SVC_REV_DIRECT,
+      .pad = 0 }};
+    struct fwl_svc_life nl = {{
+      .seen = now, .state = shows, .cport = f->sport }};
+    bpf_map_update_elem(&{rev_map}, rk, &rv, BPF_ANY);
+    bpf_map_update_elem(&{life_map}, rk, &nl, BPF_ANY);
+  }}
+  if (fwl_svc_rewrite(ctx, f->proto, l4, FWL_SVC_SADDR, f->saddr,
+                      f->saddr, FWL_SVC_SPORT, f->sport, rk->dport)) {{
+    fwl_svc_stat(FWL_SVC_STAT_ERROR);
+    return XDP_DROP;
+  }}
+  return FWL_CONTINUE;
+}}
+
+// A packet from the zone to no frontend. One that opens a flow -- a TCP
+// SYN, or a UDP datagram -- on a tuple whose reply another flow
+// recorded: the pod now reaches that address and port directly, from
+// the port that flow used, which the backend would take for one
+// connection. While that flow holds the tuple (it lives and has not
+// closed), this one leaves with another source port, as netfilter's NAT
+// gives a clashing tuple, and keeps it for its life (`fwl_svc_port`;
+// its replies are given their port back at @tc_egress); with no port
+// free (`clash`), or once that flow no longer holds it, this flow
+// takes the tuple: the other's reverse entry goes. A zone that sends to
+// other nodes (`snat_remote`, the uplink) only takes the tuple: a
+// direct flow there may be passing through, its replies never back
+// through this node to be given a port back. A hairpin's entry is keyed
+// by the frontend and never meets a direct flow.
+static __always_inline int fwl_svc_direct(struct __sk_buff *ctx,
+                                          const struct fwl_svc_flow *f,
+                                          __u32 l4, __u8 tcp,
+                                          __u64 now) {{
+{dsr_direct}  int opens = f->proto != IPPROTO_TCP || fwl_svc_syn(tcp);
   struct fwl_svc_flow rk = {{}};
   rk.saddr = f->daddr;
   rk.daddr = f->saddr;
   rk.sport = f->dport;
   rk.dport = f->sport;
   rk.proto = f->proto;
+{move_kept}  if (!opens) return FWL_CONTINUE;
   struct fwl_svc_rev_val *rv = bpf_map_lookup_elem(&{rev_map}, &rk);
-  if (rv && !(rv->flags & FWL_SVC_REV_HAIRPIN)) {{
-    bpf_map_delete_elem(&{rev_map}, &rk);
-    bpf_map_delete_elem(&{life_map}, &rk);
-  }}
+  if (!rv || (rv->flags & FWL_SVC_REV_HAIRPIN)) return FWL_CONTINUE;
+{move_new}  bpf_map_delete_elem(&{rev_map}, &rk);
+  bpf_map_delete_elem(&{life_map}, &rk);
+  return FWL_CONTINUE;
 }}
 
 // Whether a SYN to backend `ip:port` opens a new connection on a tuple
 // whose last connection is over -- closed, or past its lifetime: such a
 // SYN is a new flow and is chosen for afresh, as a new conntrack entry
-// would be. Anything else keeps the backend the flow has.
+// would be. Anything else keeps the backend the flow has. The tuple is
+// the one the flow left with: from port `moved` when it was given one.
 static __always_inline int fwl_svc_over(const struct fwl_svc_flow *f,
-                                        __be32 ip, __be16 port, __u8 tcp,
+                                        __be32 ip, __be16 port,
+                                        __be16 moved, __u8 tcp,
                                         __u64 now) {{
   if (f->proto != IPPROTO_TCP || !fwl_svc_syn(tcp)) return 0;
   struct fwl_svc_flow rk = {{}};
   rk.saddr = ip;
   rk.daddr = ip == f->saddr ? f->daddr : f->saddr;
   rk.sport = port;
-  rk.dport = f->sport;
+  rk.dport = moved && ip != f->saddr ? moved : f->sport;
   rk.proto = f->proto;
   if (!bpf_map_lookup_elem(&{rev_map}, &rk)) return 0;
   struct fwl_svc_life *l = bpf_map_lookup_elem(&{life_map}, &rk);
@@ -2879,22 +3027,22 @@ static __always_inline int fwl_svc_xlate(struct __sk_buff *ctx) {{
   struct fwl_svc_key k = {{
     .vip = f.daddr, .port = f.dport, .proto = proto, .pad = 0 }};
   __u32 *sv = bpf_map_lookup_elem(&{svc_map}, &k);
-  if (!sv) {{
-    fwl_svc_direct(&f, tcp);
-    return FWL_CONTINUE;
-  }}
+  if (!sv) return fwl_svc_direct(ctx, &f, l4, tcp, now);
   __u32 number = *sv & FWL_SVC_NUMBER_MASK;
   int affinity = (*sv & FWL_SVC_AFFINITY) != 0;
 {aff_front}{origin_check}
-  // The backend this flow already has, if it is still a backend.
+  // The backend this flow already has, if it is still a backend, and
+  // the source port it was given (0: its own).
   struct fwl_be be = {{}};
   int fresh = 1;
+  __be16 moved = 0;
   struct fwl_svc_fwd_val *fw = bpf_map_lookup_elem(&{fwd_map}, &f);
   if (fw && fw->number == number &&
       fwl_svc_alive(number, fw->ip, fw->port) &&
-      !fwl_svc_over(&f, fw->ip, fw->port, tcp, now)) {{
+      !fwl_svc_over(&f, fw->ip, fw->port, fw->pad, tcp, now)) {{
     be.ip = fw->ip;
     be.port = fw->port;
+    moved = fw->pad;
     fresh = 0;
 {aff_touch}  }}
   if (fresh) {{
@@ -2904,23 +3052,23 @@ static __always_inline int fwl_svc_xlate(struct __sk_buff *ctx) {{
       if (!l4) return XDP_DROP;
       return {no_backend};
     }}
-    struct fwl_svc_fwd_val nv = {{
-      .ip = be.ip, .port = be.port, .pad = 0, .number = number }};
-    bpf_map_update_elem(&{fwd_map}, &f, &nv, BPF_ANY);
     fwl_svc_stat(FWL_SVC_STAT_SELECTED);
   }}
 
-  // The reply's tuple, and the frontend it is translated back to.
+  // The reply's tuple, and the frontend it is translated back to. The
+  // flow leaves from `out`: its own port, or the one it was given.
   int hairpin = be.ip == f.saddr;
+  __be16 out = hairpin || !moved ? f.sport : moved;
+  __be16 cport = out == f.sport ? 0 : f.sport;
   struct fwl_svc_flow rk = {{}};
   rk.saddr = be.ip;
   rk.daddr = hairpin ? f.daddr : f.saddr;
   rk.sport = be.port;
-  rk.dport = f.sport;
+  rk.dport = out;
   rk.proto = proto;
   // A live entry of this flow is refreshed; a SYN starts the flow's
   // state over, and anything else -- no entry, an ended one, another
-  // frontend's -- is written anew.
+  // flow's -- is written anew.
   struct fwl_svc_rev_val want = {{
     .addr = f.daddr, .port = f.dport,
     .flags = hairpin ? FWL_SVC_REV_HAIRPIN : 0, .pad = 0 }};
@@ -2928,18 +3076,29 @@ static __always_inline int fwl_svc_xlate(struct __sk_buff *ctx) {{
   struct fwl_svc_rev_val *have = bpf_map_lookup_elem(&{rev_map}, &rk);
   struct fwl_svc_life *hl =
       have ? bpf_map_lookup_elem(&{life_map}, &rk) : 0;
-  if (have && have->addr == want.addr && have->port == want.port &&
-      have->flags == want.flags && !fwl_svc_syn(tcp) &&
-      fwl_svc_lives(proto, hl, now)) {{
+  int ours = have && have->addr == want.addr &&
+             have->port == want.port && have->flags == want.flags &&
+             (hl ? hl->cport : 0) == cport;
+  if (ours && !fwl_svc_syn(tcp) && fwl_svc_lives(proto, hl, now)) {{
     fwl_svc_touch(&{life_map}, &rk, hl, shows, now);
   }} else {{
-    struct fwl_svc_life nl = {{ .seen = now, .state = shows }};
+{move_service}    struct fwl_svc_life nl = {{
+      .seen = now, .state = shows, .cport = cport }};
     bpf_map_update_elem(&{rev_map}, &rk, &want, BPF_ANY);
     bpf_map_update_elem(&{life_map}, &rk, &nl, BPF_ANY);
   }}
+  __be16 nmoved = out == f.sport ? 0 : out;
+  if (fresh || nmoved != moved) {{
+    struct fwl_svc_fwd_val nv = {{
+      .ip = be.ip, .port = be.port, .pad = nmoved, .number = number }};
+    bpf_map_update_elem(&{fwd_map}, &f, &nv, BPF_ANY);
+  }}
 
   if (fwl_svc_rewrite(ctx, proto, l4, FWL_SVC_DADDR, f.daddr, be.ip,
-                      FWL_SVC_DPORT, f.dport, be.port)) {{
+                      FWL_SVC_DPORT, f.dport, be.port) ||
+      (out != f.sport &&
+       fwl_svc_rewrite(ctx, proto, l4, FWL_SVC_SADDR, f.saddr, f.saddr,
+                       FWL_SVC_SPORT, f.sport, out))) {{
     fwl_svc_stat(FWL_SVC_STAT_ERROR);
     return XDP_DROP;
   }}
@@ -2964,6 +3123,7 @@ _SVC_OUT_TEMPLATE = """\
 #define FWL_SVC_IN_IP     (FWL_SVC_IP_OFF + 28)
 #define FWL_SVC_IN_CSUM   (FWL_SVC_IN_IP + 10)
 #define FWL_SVC_IN_DADDR  (FWL_SVC_IN_IP + 16)
+#define FWL_SVC_IN_SPORT  (FWL_SVC_IN_IP + 20)
 #define FWL_SVC_IN_DPORT  (FWL_SVC_IN_IP + 22)
 
 // The datagram an ICMP error carries, as far as it must: the 20-byte
@@ -2984,10 +3144,12 @@ struct fwl_svc_inner {{
 // socket takes it -- fragmentation needed, port unreachable -- and the
 // error itself the frontend as its source, as a reply has (whoever
 // sent it: a backend or a router between; Linux's NAT does the same).
-// Anything else goes on untouched: no whole embedded header and 8
-// transport bytes, an embedded header with options or a fragment's,
-// an error not sent to the datagram's own source, no reply tuple, or
-// a hairpin's.
+// A flow that left with another source port gets its own back in the
+// datagram; a direct one (FWL_SVC_REV_DIRECT) only that, its error
+// keeping the source it has. Anything else goes on untouched: no whole
+// embedded header and 8 transport bytes, an embedded header with
+// options or a fragment's, an error not sent to the datagram's own
+// source, no reply tuple, or a hairpin's.
 //
 // Checksums: the outer header's for its source; the embedded header's
 // for its destination, which absorbs that change exactly, so the ICMP
@@ -3028,22 +3190,31 @@ static __always_inline int fwl_svc_err(struct __sk_buff *ctx) {{
   if (!rv || (rv->flags & FWL_SVC_REV_HAIRPIN)) return XDP_PASS;
   // An error is about a flow, not of it: it refreshes nothing, and one
   // about a flow that has ended is left alone.
-  if (!fwl_svc_lives(proto, bpf_map_lookup_elem(&{life_map}, &rk),
-                     bpf_ktime_get_ns()))
-    return XDP_PASS;
+  struct fwl_svc_life *el = bpf_map_lookup_elem(&{life_map}, &rk);
+  if (!fwl_svc_lives(proto, el, bpf_ktime_get_ns())) return XDP_PASS;
+  __be16 cport = el ? el->cport : 0;
   __be32 addr = rv->addr;
   __be16 port = rv->port;
   __be32 be_ip = in.ip.daddr;
   __be16 be_port = in.dport;
-  if (bpf_l3_csum_replace(ctx, FWL_SVC_IN_CSUM, be_ip, addr,
-                          sizeof(addr)) ||
-      bpf_skb_store_bytes(ctx, FWL_SVC_IN_DADDR, &addr, sizeof(addr), 0) ||
-      bpf_l3_csum_replace(ctx, FWL_SVC_ICSUM, be_port, port,
-                          sizeof(port)) ||
-      bpf_skb_store_bytes(ctx, FWL_SVC_IN_DPORT, &port, sizeof(port), 0) ||
-      bpf_l3_csum_replace(ctx, FWL_SVC_IP_CSUM, out_src, addr,
-                          sizeof(addr)) ||
-      bpf_skb_store_bytes(ctx, FWL_SVC_SADDR, &addr, sizeof(addr), 0)) {{
+  if ((!(rv->flags & FWL_SVC_REV_DIRECT) &&
+       (bpf_l3_csum_replace(ctx, FWL_SVC_IN_CSUM, be_ip, addr,
+                            sizeof(addr)) ||
+        bpf_skb_store_bytes(ctx, FWL_SVC_IN_DADDR, &addr, sizeof(addr),
+                            0) ||
+        bpf_l3_csum_replace(ctx, FWL_SVC_ICSUM, be_port, port,
+                            sizeof(port)) ||
+        bpf_skb_store_bytes(ctx, FWL_SVC_IN_DPORT, &port, sizeof(port),
+                            0) ||
+        bpf_l3_csum_replace(ctx, FWL_SVC_IP_CSUM, out_src, addr,
+                            sizeof(addr)) ||
+        bpf_skb_store_bytes(ctx, FWL_SVC_SADDR, &addr, sizeof(addr),
+                            0))) ||
+      (cport &&
+       (bpf_l3_csum_replace(ctx, FWL_SVC_ICSUM, in.sport, cport,
+                            sizeof(cport)) ||
+        bpf_skb_store_bytes(ctx, FWL_SVC_IN_SPORT, &cport, sizeof(cport),
+                            0)))) {{
     fwl_svc_stat(FWL_SVC_STAT_ERROR);
     return XDP_DROP;
   }}
@@ -3069,13 +3240,18 @@ static __always_inline int fwl_svc_out(struct __sk_buff *ctx) {{
     bpf_map_delete_elem(&{life_map}, &f);
     return XDP_PASS;
   }}
+  // A flow that left with another port is given its own back.
+  __be16 cport = l ? l->cport : 0;
   fwl_svc_touch(&{life_map}, &f, l,
                 fwl_svc_shows(proto, fwl_svc_tcp_flags(ctx, proto, l4), 1),
                 now);
   __be32 addr = rv->addr;
   __be16 port = rv->port;
   if (fwl_svc_rewrite(ctx, proto, l4, FWL_SVC_SADDR, f.saddr, addr,
-                      FWL_SVC_SPORT, f.sport, port)) {{
+                      FWL_SVC_SPORT, f.sport, port) ||
+      (cport &&
+       fwl_svc_rewrite(ctx, proto, l4, FWL_SVC_DADDR, f.daddr, f.daddr,
+                       FWL_SVC_DPORT, f.dport, cport))) {{
     fwl_svc_stat(FWL_SVC_STAT_ERROR);
     return XDP_DROP;
   }}
@@ -3245,6 +3421,14 @@ struct {{
   __type(value, struct fwl_svc_life);
   __uint(max_entries, {flow_max});
 }} {life_map} SEC(".maps");
+
+// An IPv6 direct flow given another source port, as `fwl_svc_port`.
+struct {{
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __type(key, struct fwl_svc6_flow);
+  __type(value, struct fwl_svc_port_val);
+  __uint(max_entries, {flow_max});
+}} {port_map} SEC(".maps");
 {origin_decl}{aff_decl}"""
 
 # The IPv6 selection, shared by the per-packet translation and the
@@ -3425,34 +3609,92 @@ static __always_inline int fwl_svc6_reject(struct __sk_buff *ctx,
 """
 
 _SVC6_XLATE_TEMPLATE = """\
+{ct_held}
+// fwl_svc_free over IPv6.
+static __always_inline int fwl_svc6_free(const struct fwl_svc6_flow *rk,
+                                         __u64 now) {{
+  if (bpf_map_lookup_elem(&{rev_map}, rk) &&
+      fwl_svc_held(rk->proto, bpf_map_lookup_elem(&{life_map}, rk), now))
+    return 0;
+  return !fwl_svc6_ct_held(rk->daddr, rk->saddr, rk->dport, rk->sport,
+                           rk->proto);
+}}
+
+// fwl_svc_pick over IPv6.
+static __always_inline __be16 fwl_svc6_pick(const struct fwl_svc6_flow *f,
+                                            struct fwl_svc6_flow *rk,
+                                            __u64 now) {{
+  __u32 h = fwl_svc6_flow_hash(f, 0);
+  for (__u32 i = 0; i < FWL_SVC_PORT_TRIES; i++) {{
+    rk->dport = fwl_svc_port_try(h, i);
+    if (fwl_svc6_free(rk, now)) return rk->dport;
+  }}
+  return 0;
+}}
+
+// fwl_svc_keep over IPv6.
+static __always_inline int fwl_svc6_keep(struct __sk_buff *ctx,
+                                         const struct fwl_svc6_flow *f,
+                                         __u32 l4,
+                                         const struct fwl_svc6_flow *rk,
+                                         struct fwl_svc_life *l, __u8 tcp,
+                                         __u64 now) {{
+  __u8 shows = fwl_svc_shows(f->proto, tcp, 0);
+  if (l && !fwl_svc_syn(tcp) &&
+      fwl_svc_live(f->proto, l->seen, l->state, now)) {{
+    l->seen = now;
+    l->state |= shows;
+  }} else {{
+    struct fwl_svc6_rev_val rv = {{}};
+    fwl_svc6_cpy(rv.addr, f->daddr);
+    rv.port = f->dport;
+    rv.flags = FWL_SVC_REV_DIRECT;
+    struct fwl_svc_life nl = {{
+      .seen = now, .state = shows, .cport = f->sport }};
+    bpf_map_update_elem(&{rev_map}, rk, &rv, BPF_ANY);
+    bpf_map_update_elem(&{life_map}, rk, &nl, BPF_ANY);
+  }}
+  if (fwl_svc6_rewrite(ctx, f->proto, l4, FWL_SVC6_SADDR, f->saddr,
+                       f->saddr, FWL_SVC6_SPORT, f->sport, rk->dport)) {{
+    fwl_svc_stat(FWL_SVC_STAT_ERROR);
+    return XDP_DROP;
+  }}
+  return FWL_CONTINUE;
+}}
+
 // fwl_svc_direct over IPv6: a pod reaching an address and port directly
-// on a tuple whose reply an IPv6 Service flow recorded takes the tuple.
-static __always_inline void fwl_svc6_direct(const struct fwl_svc6_flow *f,
-                                            __u8 tcp) {{
-  if (f->proto == IPPROTO_TCP && !fwl_svc_syn(tcp)) return;
+// on a tuple whose reply another IPv6 flow recorded.
+static __always_inline int fwl_svc6_direct(struct __sk_buff *ctx,
+                                           const struct fwl_svc6_flow *f,
+                                           __u32 l4, __u8 tcp,
+                                           __u64 now) {{
+  int opens = f->proto != IPPROTO_TCP || fwl_svc_syn(tcp);
   struct fwl_svc6_flow rk = {{}};
   fwl_svc6_cpy(rk.saddr, f->daddr);
   fwl_svc6_cpy(rk.daddr, f->saddr);
   rk.sport = f->dport;
   rk.dport = f->sport;
   rk.proto = f->proto;
+{move_kept}  if (!opens) return FWL_CONTINUE;
   struct fwl_svc6_rev_val *rv = bpf_map_lookup_elem(&{rev_map}, &rk);
-  if (rv && !(rv->flags & FWL_SVC_REV_HAIRPIN)) {{
-    bpf_map_delete_elem(&{rev_map}, &rk);
-    bpf_map_delete_elem(&{life_map}, &rk);
-  }}
+  if (!rv || (rv->flags & FWL_SVC_REV_HAIRPIN)) return FWL_CONTINUE;
+{move_new}  bpf_map_delete_elem(&{rev_map}, &rk);
+  bpf_map_delete_elem(&{life_map}, &rk);
+  return FWL_CONTINUE;
 }}
 
 // fwl_svc_over over IPv6.
 static __always_inline int fwl_svc6_over(const struct fwl_svc6_flow *f,
                                          const __be32 *ip, __be16 port,
-                                         __u8 tcp, __u64 now) {{
+                                         __be16 moved, __u8 tcp,
+                                         __u64 now) {{
   if (f->proto != IPPROTO_TCP || !fwl_svc_syn(tcp)) return 0;
+  int hairpin = fwl_svc6_eq(ip, f->saddr);
   struct fwl_svc6_flow rk = {{}};
   fwl_svc6_cpy(rk.saddr, ip);
-  fwl_svc6_cpy(rk.daddr, fwl_svc6_eq(ip, f->saddr) ? f->daddr : f->saddr);
+  fwl_svc6_cpy(rk.daddr, hairpin ? f->daddr : f->saddr);
   rk.sport = port;
-  rk.dport = f->sport;
+  rk.dport = moved && !hairpin ? moved : f->sport;
   rk.proto = f->proto;
   if (!bpf_map_lookup_elem(&{rev_map}, &rk)) return 0;
   struct fwl_svc_life *l = bpf_map_lookup_elem(&{life_map}, &rk);
@@ -3497,22 +3739,21 @@ static __always_inline int fwl_svc6_xlate(struct __sk_buff *ctx) {{
   k.port = f.dport;
   k.proto = proto;
   __u32 *sv = bpf_map_lookup_elem(&{svc_map}, &k);
-  if (!sv) {{
-    fwl_svc6_direct(&f, tcp);
-    return FWL_CONTINUE;
-  }}
+  if (!sv) return fwl_svc6_direct(ctx, &f, l4, tcp, now);
   __u32 number = *sv & FWL_SVC_NUMBER_MASK;
   int affinity = (*sv & FWL_SVC_AFFINITY) != 0;
 {aff_front}{origin_check}
   // The backend this flow already has, if it is still a backend.
   struct fwl_be6 be = {{}};
   int fresh = 1;
+  __be16 moved = 0;
   struct fwl_svc6_fwd_val *fw = bpf_map_lookup_elem(&{fwd_map}, &f);
   if (fw && fw->number == number &&
       fwl_svc6_alive(number, fw->ip, fw->port) &&
-      !fwl_svc6_over(&f, fw->ip, fw->port, tcp, now)) {{
+      !fwl_svc6_over(&f, fw->ip, fw->port, fw->pad, tcp, now)) {{
     fwl_svc6_cpy(be.ip, fw->ip);
     be.port = fw->port;
+    moved = fw->pad;
     fresh = 0;
 {aff_touch}  }}
   if (fresh) {{
@@ -3523,21 +3764,19 @@ static __always_inline int fwl_svc6_xlate(struct __sk_buff *ctx) {{
       if (l4 != FWL_FRAG_V6_L4) return XDP_DROP;
       return {no_backend};
     }}
-    struct fwl_svc6_fwd_val nv = {{}};
-    fwl_svc6_cpy(nv.ip, be.ip);
-    nv.port = be.port;
-    nv.number = number;
-    bpf_map_update_elem(&{fwd_map}, &f, &nv, BPF_ANY);
     fwl_svc_stat(FWL_SVC_STAT_SELECTED);
   }}
 {remote_guard}
-  // The reply's tuple, and the frontend it is translated back to.
+  // The reply's tuple, and the frontend it is translated back to; the
+  // flow leaves from `out`, as IPv4's.
   int hairpin = fwl_svc6_eq(be.ip, f.saddr);
+  __be16 out = hairpin || !moved ? f.sport : moved;
+  __be16 cport = out == f.sport ? 0 : f.sport;
   struct fwl_svc6_flow rk = {{}};
   fwl_svc6_cpy(rk.saddr, be.ip);
   fwl_svc6_cpy(rk.daddr, hairpin ? f.daddr : f.saddr);
   rk.sport = be.port;
-  rk.dport = f.sport;
+  rk.dport = out;
   rk.proto = proto;
   // As IPv4's: a live entry refreshed, a SYN or anything else anew.
   struct fwl_svc6_rev_val want = {{}};
@@ -3548,18 +3787,32 @@ static __always_inline int fwl_svc6_xlate(struct __sk_buff *ctx) {{
   struct fwl_svc6_rev_val *have = bpf_map_lookup_elem(&{rev_map}, &rk);
   struct fwl_svc_life *hl =
       have ? bpf_map_lookup_elem(&{life_map}, &rk) : 0;
-  if (have && fwl_svc6_eq(have->addr, want.addr) &&
-      have->port == want.port && have->flags == want.flags &&
-      !fwl_svc_syn(tcp) && fwl_svc_lives(proto, hl, now)) {{
+  int ours = have && fwl_svc6_eq(have->addr, want.addr) &&
+             have->port == want.port && have->flags == want.flags &&
+             (hl ? hl->cport : 0) == cport;
+  if (ours && !fwl_svc_syn(tcp) && fwl_svc_lives(proto, hl, now)) {{
     fwl_svc_touch(&{life_map}, &rk, hl, shows, now);
   }} else {{
-    struct fwl_svc_life nl = {{ .seen = now, .state = shows }};
+{move_service}    struct fwl_svc_life nl = {{
+      .seen = now, .state = shows, .cport = cport }};
     bpf_map_update_elem(&{rev_map}, &rk, &want, BPF_ANY);
     bpf_map_update_elem(&{life_map}, &rk, &nl, BPF_ANY);
   }}
+  __be16 nmoved = out == f.sport ? 0 : out;
+  if (fresh || nmoved != moved) {{
+    struct fwl_svc6_fwd_val nv = {{}};
+    fwl_svc6_cpy(nv.ip, be.ip);
+    nv.port = be.port;
+    nv.pad = nmoved;
+    nv.number = number;
+    bpf_map_update_elem(&{fwd_map}, &f, &nv, BPF_ANY);
+  }}
 
   if (fwl_svc6_rewrite(ctx, proto, l4, FWL_SVC6_DADDR, f.daddr, be.ip,
-                       FWL_SVC6_DPORT, f.dport, be.port)) {{
+                       FWL_SVC6_DPORT, f.dport, be.port) ||
+      (out != f.sport &&
+       fwl_svc6_rewrite(ctx, proto, l4, FWL_SVC6_SADDR, f.saddr, f.saddr,
+                        FWL_SVC6_SPORT, f.sport, out))) {{
     fwl_svc_stat(FWL_SVC_STAT_ERROR);
     return XDP_DROP;
   }}
@@ -3592,6 +3845,7 @@ static __always_inline int fwl_svc6_out(struct __sk_buff *ctx) {{
     bpf_map_delete_elem(&{life_map}, &f);
     return XDP_PASS;
   }}
+  __be16 cport = l ? l->cport : 0;
   fwl_svc_touch(&{life_map}, &f, l,
                 fwl_svc_shows(proto, fwl_svc_tcp_flags(ctx, proto, l4), 1),
                 now);
@@ -3599,7 +3853,10 @@ static __always_inline int fwl_svc6_out(struct __sk_buff *ctx) {{
   fwl_svc6_cpy(addr, rv->addr);
   __be16 port = rv->port;
   if (fwl_svc6_rewrite(ctx, proto, l4, FWL_SVC6_SADDR, f.saddr, addr,
-                       FWL_SVC6_SPORT, f.sport, port)) {{
+                       FWL_SVC6_SPORT, f.sport, port) ||
+      (cport &&
+       fwl_svc6_rewrite(ctx, proto, l4, FWL_SVC6_DADDR, f.daddr, f.daddr,
+                        FWL_SVC6_DPORT, f.dport, cport))) {{
     fwl_svc_stat(FWL_SVC_STAT_ERROR);
     return XDP_DROP;
   }}
@@ -3628,8 +3885,9 @@ SVC6_XLATE_CALL = (
 
 
 def _svc6_format(e: ast.EndpointsDecl,
-                 decls: dict[str, ast.TableDecl]) -> dict:
-  """The substitutions of the IPv6 Services templates for zone `e`."""
+                 decls: dict[str, ast.TableDecl], ct: bool = False) -> dict:
+  """The substitutions of the IPv6 Services templates for zone `e`;
+  `ct`, the object keeps IPv6 conntrack (`conntrack6`)."""
   svc_decl = decls[e.services6.resolved]
   be_decl = decls[e.backends6.resolved]
   names = MapNames()
@@ -3644,6 +3902,8 @@ def _svc6_format(e: ast.EndpointsDecl,
     "fwd_map": SVC6_FWD_MAP,
     "rev_map": SVC6_REV_MAP,
     "life_map": SVC6_LIFE_MAP,
+    "port_map": SVC6_PORT_MAP,
+    **_svc_move_format(e, ct, v6=True),
     "remote_guard": SVC6_REMOTE_MARK if e.snat_remote else "",
     "no_backend": ("XDP_DROP" if e.snat_remote
                    else "fwl_svc6_reject(ctx, &f)"),
@@ -3656,11 +3916,12 @@ def _svc6_format(e: ast.EndpointsDecl,
 
 def _emit_services6(
   e: ast.EndpointsDecl, decls: dict[str, ast.TableDecl], hook: str,
-  pinned: bool,
+  pinned: bool, ct: bool = False,
 ) -> tuple[str, str]:
   """(map declarations, helpers) of the IPv6 translation, for a tc
-  object of a zone with `services6`; appended after the IPv4 ones."""
-  fmt = _svc6_format(e, decls)
+  object of a zone with `services6`; appended after the IPv4 ones.
+  `ct`: the object keeps `conntrack6`."""
+  fmt = _svc6_format(e, decls, ct)
   decl = _maybe_pin(_SVC6_DECL_TEMPLATE.format(**fmt), pinned)
   helpers = _SVC6_HELPERS_TEMPLATE.format(**fmt)
   if hook == ast.HOOK_TC_INGRESS:
@@ -3687,10 +3948,11 @@ def service_stat_names(c_source: str) -> dict[int, str]:
 
 def _emit_services(
   e: ast.EndpointsDecl, decls: dict[str, ast.TableDecl], hook: str,
-  pinned: bool,
+  pinned: bool, ct: bool = False,
 ) -> tuple[str, str]:
-  """(map declarations, helpers) for a tc object of a Services zone."""
-  fmt = _svc_format(e, decls)
+  """(map declarations, helpers) for a tc object of a Services zone.
+  `ct`: the object keeps IPv4 conntrack."""
+  fmt = _svc_format(e, decls, ct)
   decl = _maybe_pin(_SVC_DECL_TEMPLATE.format(**fmt), pinned)
   if e.dsr is not None and hook == ast.HOOK_TC_INGRESS:
     decl += _maybe_pin(_DSR_DECL, pinned)
@@ -3704,9 +3966,217 @@ def _emit_services(
   return decl, helpers
 
 
+# A 4-tuple two flows would share (FWL_V04_SPEC.md § Services): what a
+# zone that moves flows -- every Services zone but a `snat_remote` one --
+# adds to `fwl_svc_direct` and to the frontend's translation. Formatted
+# with the map names, then put into the templates as they are.
+#
+# A direct flow given another port before keeps it while its entry holds
+# the tuple, and for every packet that opens nothing; an opening packet
+# on an entry that has ended forgets it and is decided anew.
+_SVC_MOVE_KEPT = """\
+  struct fwl_svc_port_val *pv = bpf_map_lookup_elem(&{port_map}, f);
+  if (pv) {{
+    rk.dport = pv->port;
+    struct fwl_svc_rev_val *mv = bpf_map_lookup_elem(&{rev_map}, &rk);
+    struct fwl_svc_life *ml =
+        mv ? bpf_map_lookup_elem(&{life_map}, &rk) : 0;
+    int mine = mv && ml && (mv->flags & FWL_SVC_REV_DIRECT) &&
+               mv->addr == f->daddr && mv->port == f->dport &&
+               ml->cport == f->sport;
+    if (!opens || (mine && fwl_svc_held(f->proto, ml, now)))
+      return fwl_svc_keep(ctx, f, l4, &rk, mine ? ml : 0, tcp, now);
+    bpf_map_delete_elem(&{port_map}, f);
+    if (mine) {{
+      bpf_map_delete_elem(&{rev_map}, &rk);
+      bpf_map_delete_elem(&{life_map}, &rk);
+    }}
+    rk.dport = f->sport;
+  }}
+"""
+
+# A direct flow that opens on a tuple a live flow holds: another port.
+_SVC_MOVE_NEW = """\
+  if (fwl_svc_held(f->proto, bpf_map_lookup_elem(&{life_map}, &rk), now)) {{
+    if (fwl_svc_pick(f, &rk, now)) {{
+      struct fwl_svc_port_val np = {{ .port = rk.dport, .pad = 0 }};
+      bpf_map_update_elem(&{port_map}, f, &np, BPF_ANY);
+      fwl_svc_stat(FWL_SVC_STAT_MOVED);
+      return fwl_svc_keep(ctx, f, l4, &rk, 0, tcp, now);
+    }}
+    fwl_svc_stat(FWL_SVC_STAT_CLASH);
+    rk.dport = f->sport;
+  }}
+"""
+
+# A frontend's flow that opens on a tuple another live flow holds -- a
+# recorded one, or with no entry at all and a backend just chosen, a
+# direct one the node's conntrack has -- leaves with another port.
+_SVC_MOVE_SERVICE = """\
+    if (!hairpin && (proto != IPPROTO_TCP || fwl_svc_syn(tcp))) {{
+      struct fwl_svc_flow t = {{}};
+      t.saddr = f.saddr;
+      t.daddr = be.ip;
+      t.sport = out;
+      t.dport = be.port;
+      t.proto = proto;
+      if (have ? !ours && fwl_svc_held(proto, hl, now)
+               : fresh && fwl_svc_ct_held(&t)) {{
+        if (fwl_svc_pick(&f, &rk, now)) {{
+          out = rk.dport;
+          cport = f.sport;
+          fwl_svc_stat(FWL_SVC_STAT_MOVED);
+        }} else {{
+          rk.dport = out;
+          fwl_svc_stat(FWL_SVC_STAT_CLASH);
+        }}
+      }}
+    }}
+"""
+
+# Whether the node's conntrack holds a flow on `t` -- the client to the
+# backend, as it would leave -- that has not closed: a direct flow no
+# reverse entry names. Read only where the object declares the map
+# (it reads conntrack state); otherwise nothing is known of direct flows
+# and the answer is no.
+_SVC_CT_HELD = """\
+// Whether the node's conntrack holds a flow on `t` -- the client to the
+// backend, as it would leave -- that has not closed (both FINs, or a
+// reset): a direct flow no reverse entry names.
+static __always_inline int fwl_svc_ct_held(const struct fwl_svc_flow *t) {{
+  struct fwl_conn_key ck = {{
+    .src_addr = t->saddr, .dst_addr = t->daddr,
+    .src_port = bpf_ntohs(t->sport), .dst_port = bpf_ntohs(t->dport),
+    .proto = t->proto }};
+  struct fwl_conn_value *cv = bpf_map_lookup_elem(&conntrack, &ck);
+  if (!cv) return 0;
+  return t->proto != IPPROTO_TCP ||
+         !((cv->state & {reset:#04x}) ||
+           (cv->state & {fins:#04x}) == {fins:#04x});
+}}
+"""
+
+_SVC_CT_NONE = """\
+// This object keeps no conntrack: no direct flow is known.
+static __always_inline int fwl_svc_ct_held(const struct fwl_svc_flow *t) {{
+  return 0;
+}}
+"""
+
+
+# The same for IPv6, over `fwl_svc6_port` and `conntrack6`.
+_SVC6_MOVE_KEPT = """\
+  struct fwl_svc_port_val *pv = bpf_map_lookup_elem(&{port_map}, f);
+  if (pv) {{
+    rk.dport = pv->port;
+    struct fwl_svc6_rev_val *mv = bpf_map_lookup_elem(&{rev_map}, &rk);
+    struct fwl_svc_life *ml =
+        mv ? bpf_map_lookup_elem(&{life_map}, &rk) : 0;
+    int mine = mv && ml && (mv->flags & FWL_SVC_REV_DIRECT) &&
+               fwl_svc6_eq(mv->addr, f->daddr) && mv->port == f->dport &&
+               ml->cport == f->sport;
+    if (!opens || (mine && fwl_svc_held(f->proto, ml, now)))
+      return fwl_svc6_keep(ctx, f, l4, &rk, mine ? ml : 0, tcp, now);
+    bpf_map_delete_elem(&{port_map}, f);
+    if (mine) {{
+      bpf_map_delete_elem(&{rev_map}, &rk);
+      bpf_map_delete_elem(&{life_map}, &rk);
+    }}
+    rk.dport = f->sport;
+  }}
+"""
+
+_SVC6_MOVE_NEW = """\
+  if (fwl_svc_held(f->proto, bpf_map_lookup_elem(&{life_map}, &rk), now)) {{
+    if (fwl_svc6_pick(f, &rk, now)) {{
+      struct fwl_svc_port_val np = {{ .port = rk.dport, .pad = 0 }};
+      bpf_map_update_elem(&{port_map}, f, &np, BPF_ANY);
+      fwl_svc_stat(FWL_SVC_STAT_MOVED);
+      return fwl_svc6_keep(ctx, f, l4, &rk, 0, tcp, now);
+    }}
+    fwl_svc_stat(FWL_SVC_STAT_CLASH);
+    rk.dport = f->sport;
+  }}
+"""
+
+_SVC6_MOVE_SERVICE = """\
+    if (!hairpin && (proto != IPPROTO_TCP || fwl_svc_syn(tcp))) {{
+      if (have ? !ours && fwl_svc_held(proto, hl, now)
+               : fresh && fwl_svc6_ct_held(f.saddr, be.ip, out, be.port,
+                                           proto)) {{
+        if (fwl_svc6_pick(&f, &rk, now)) {{
+          out = rk.dport;
+          cport = f.sport;
+          fwl_svc_stat(FWL_SVC_STAT_MOVED);
+        }} else {{
+          rk.dport = out;
+          fwl_svc_stat(FWL_SVC_STAT_CLASH);
+        }}
+      }}
+    }}
+"""
+
+_SVC6_CT_HELD = """\
+// fwl_svc_ct_held over conntrack6: the flow from `c` port `cp` to `b`
+// port `bp`, as it would leave.
+static __always_inline int fwl_svc6_ct_held(const __be32 *c, const __be32 *b,
+                                            __be16 cp, __be16 bp,
+                                            __u8 proto) {{
+  struct fwl_conn_key6 ck = {{}};
+  __builtin_memcpy(ck.src_addr, c, 16);
+  __builtin_memcpy(ck.dst_addr, b, 16);
+  ck.src_port = bpf_ntohs(cp);
+  ck.dst_port = bpf_ntohs(bp);
+  ck.proto = proto;
+  struct fwl_conn_value *cv = bpf_map_lookup_elem(&conntrack6, &ck);
+  if (!cv) return 0;
+  return proto != IPPROTO_TCP ||
+         !((cv->state & {reset:#04x}) ||
+           (cv->state & {fins:#04x}) == {fins:#04x});
+}}
+"""
+
+_SVC6_CT_NONE = """\
+// This object keeps no IPv6 conntrack: no direct flow is known.
+static __always_inline int fwl_svc6_ct_held(const __be32 *c, const __be32 *b,
+                                            __be16 cp, __be16 bp,
+                                            __u8 proto) {{
+  return 0;
+}}
+"""
+
+
+def _svc_move_format(e: ast.EndpointsDecl, ct: bool, v6: bool) -> dict:
+  """`ct_held`, `move_kept`, `move_new` and `move_service` for zone
+  `e`'s IPv4 templates (`v6` False) or IPv6 ones: empty moves in a
+  `snat_remote` zone; the conntrack read only where `ct`, the object
+  keeping the family's conntrack."""
+  names = {
+    "port_map": SVC6_PORT_MAP if v6 else SVC_PORT_MAP,
+    "rev_map": SVC6_REV_MAP if v6 else SVC_REV_MAP,
+    "life_map": SVC6_LIFE_MAP if v6 else SVC_LIFE_MAP,
+  }
+  fins = CT_FIN_FORWARD | CT_FIN_REVERSE
+  if v6:
+    held = (_SVC6_CT_HELD.format(reset=CT_RESET, fins=fins) if ct
+            else _SVC6_CT_NONE.format())
+    kept, new, service = _SVC6_MOVE_KEPT, _SVC6_MOVE_NEW, _SVC6_MOVE_SERVICE
+  else:
+    held = (_SVC_CT_HELD.format(reset=CT_RESET, fins=fins) if ct
+            else _SVC_CT_NONE.format())
+    kept, new, service = _SVC_MOVE_KEPT, _SVC_MOVE_NEW, _SVC_MOVE_SERVICE
+  if e.snat_remote:
+    return {"ct_held": held, "move_kept": "", "move_new": "",
+            "move_service": ""}
+  return {"ct_held": held, "move_kept": kept.format(**names),
+          "move_new": new.format(**names),
+          "move_service": service.format(**names)}
+
+
 def _svc_format(e: ast.EndpointsDecl,
-                decls: dict[str, ast.TableDecl]) -> dict:
-  """The substitutions of the Services templates for zone `e`."""
+                decls: dict[str, ast.TableDecl], ct: bool = False) -> dict:
+  """The substitutions of the Services templates for zone `e`; `ct`, the
+  object keeps IPv4 conntrack, which a flow's move reads."""
   svc_decl = decls[e.services.resolved]
   be_decl = decls[e.backends.resolved]
   names = MapNames()
@@ -3721,7 +4191,9 @@ def _svc_format(e: ast.EndpointsDecl,
     "fwd_map": SVC_FWD_MAP,
     "rev_map": SVC_REV_MAP,
     "life_map": SVC_LIFE_MAP,
+    "port_map": SVC_PORT_MAP,
     "stats_map": SVC_STATS_MAP,
+    **_svc_move_format(e, ct, v6=False),
     "remote_reset": SVC_CB_RESET if e.snat_remote else "",
     "remote_mark": (SVC_REMOTE_MARK + (SVC_DSR_MARK if e.dsr else "")
                     if e.snat_remote else ""),
@@ -3755,10 +4227,17 @@ def _svc_format(e: ast.EndpointsDecl,
 # did before origins existed: both are held to that byte for byte.
 SVC_ORIGINS_FLAG = 0x40000000
 
-_SVC_STAT_SLOTS = "#define FWL_SVC_STAT_SLOTS      6\n"
-_SVC_STAT_SLOTS_ORIGINS = """\
+# `filtered` is counted only where a frontend names origins, but its
+# slot is always there: `fd` names the slots by position, and `moved`
+# and `clash` (a flow given another source port, and one that found
+# none free) follow it in every bundle.
+_SVC_STAT_SLOTS = """\
 #define FWL_SVC_STAT_FILTERED   6
-#define FWL_SVC_STAT_SLOTS      7
+#define FWL_SVC_STAT_MOVED      7
+#define FWL_SVC_STAT_CLASH      8
+#define FWL_SVC_STAT_SLOTS      9
+"""
+_SVC_STAT_SLOTS_ORIGINS = _SVC_STAT_SLOTS + """\
 #define FWL_SVC_ORIGINS 0x40000000u
 """
 
@@ -12007,7 +12486,7 @@ def _emit_zone_source(
     route_helpers += _FRAG_RULES_HELPERS
   if svc_zone is not None:
     svc_decl, svc_helpers = _emit_services(
-      svc_zone, tables or {}, zp.hook.kind, pinned_shared)
+      svc_zone, tables or {}, zp.hook.kind, pinned_shared, uses_ct)
     route_helpers += svc_helpers
     if zp.hook.kind == ast.HOOK_TC_INGRESS:
       tc_pull += (DSR_XLATE_CALL if svc_zone.dsr is not None
@@ -12016,7 +12495,7 @@ def _emit_zone_source(
     # helpers they use), only when the zone names `services6`.
     if svc6:
       decl6, helpers6 = _emit_services6(
-        svc_zone, tables or {}, zp.hook.kind, pinned_shared)
+        svc_zone, tables or {}, zp.hook.kind, pinned_shared, ct6)
       svc_decl += decl6
       route_helpers += helpers6
       if zp.hook.kind == ast.HOOK_TC_INGRESS:
