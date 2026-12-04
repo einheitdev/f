@@ -138,10 +138,9 @@ def build_parser():
                  help="only specs matching this (--conformance)")
 
   e = sub.add_parser(
-    "explain", parents=[common], help="f-agent explain, on the source's node",
-    description="What would happen to a packet, and why: f-agent "
-    "explain run on the node the packet leaves. Every argument after "
-    "`explain` is f-agent explain's (--from, --to, --json, ...).",
+    "explain", parents=[common],
+    help="what would happen to a packet, and why",
+    description=explain.DESCRIPTIONS["explain"],
     add_help=False)
   e.add_argument("--node", default=None,
                  help="ask the agent on this node instead")
@@ -174,14 +173,9 @@ def build_parser():
 
   m = sub.add_parser(
     "simulate", parents=[common],
-    help="f-agent simulate: which policy would decide, with proposed "
-    "FirewallPolicies",
-    description="What would happen to a packet, and which policy would "
-    "decide, with the cluster's policies or with FirewallPolicies "
-    "proposed in local files: f-agent simulate run on the node the "
-    "packet leaves. Every argument after `simulate` is f-agent "
-    "simulate's (--from, --to, --policy FILE, --without NAME, --json, "
-    "...); the --policy files are sent to it.",
+    help="which policy would decide a packet, with FirewallPolicies "
+    "proposed",
+    description=explain.DESCRIPTIONS["simulate"],
     add_help=False)
   m.add_argument("--node", default=None,
                  help="ask the agent on this node instead")

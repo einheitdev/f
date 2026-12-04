@@ -143,3 +143,57 @@ def test_cluster_flags_after_the_subcommand():
   args, _ = cli.build_parser().parse_known_args(["--context", "c2",
                                                  "status"])
   assert args.context == "c2" and args.namespace == "kube-system"
+
+AGENT_HELP = """\
+usage: f-agent explain [-h] --from WHO [WHO ...] --to WHAT [WHAT ...]
+                       [--sport SPORT] [--json]
+
+What happens to a packet, and why. Without kubectl f, in the agent's
+container: kubectl -n kube-system exec <f pod> -c agent -- f-agent
+explain ...
+
+options:
+  -h, --help            show this help message and exit
+  --from WHO [WHO ...]  pod NS/NAME | node NAME | ADDRESS
+  --json                JSON output
+"""
+
+def test_help_is_kubectl_fs():
+  text = explain.help_text(AGENT_HELP, "explain")
+  assert text.startswith("usage: kubectl f explain [--node NODE] [-h] "
+                         "--from WHO")
+  assert "f-agent" not in text
+  assert explain.DESCRIPTIONS["explain"][:40] in text.replace("\n", " ")
+  lines = text.splitlines()
+  at = lines.index("  -h, --help            show this help message and "
+                   "exit")
+  assert lines[at + 1].startswith("  --node NODE ")
+  assert "  --json                JSON output" in lines
+  assert all(len(ln) <= 79 for ln in lines)
+
+def test_explain_help_asks_the_agent_and_says_kubectl_f():
+  def answer(ns, p, argv, c):
+    assert argv == ["f-agent", "simulate", "--help"]
+    return kube.Result(0, AGENT_HELP.replace("explain", "simulate"), "")
+  k = cluster()
+  k.on_exec = answer
+  out, err = io.StringIO(), io.StringIO()
+  rc = cli.main(["simulate", "--help"], out=out, err=err, kube=k)
+  assert rc == 0, err.getvalue()
+  assert out.getvalue().startswith("usage: kubectl f simulate [--node NODE]")
+  assert "f-agent" not in out.getvalue()
+
+def test_help_without_f_installed():
+  out = io.StringIO()
+  rc = cli.main(["explain", "-h"], out=out, err=io.StringIO(),
+                kube=FakeKube([node("a")]))
+  assert rc == 0
+  assert out.getvalue().startswith("usage: kubectl f explain [--node NODE]")
+  assert "f is not installed" in out.getvalue()
+
+def test_a_dns_name_is_no_node():
+  """A source that names no node goes to any agent, which says what it
+  is, rather than `no f pod on node example.org`."""
+  k = cluster()
+  assert explain.source_node(k, ["example.org"]) is None
+  assert explain.source_node(k, ["node", "example.org"]) == "example.org"
