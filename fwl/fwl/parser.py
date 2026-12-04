@@ -10,6 +10,7 @@ import importlib.resources
 import ipaddress
 
 from lark import Lark, Transformer, UnexpectedInput
+from lark.lexer import PatternStr
 from lark.exceptions import VisitError
 from lark.indenter import Indenter
 
@@ -17,6 +18,7 @@ from . import ast
 from . import drop_abi
 from . import flow_abi
 from . import service_lb
+from . import syntax_errors
 from .errors import FwlError, FwlException, Span
 
 
@@ -1860,6 +1862,15 @@ class _ToAst(Transformer):
     )
 
 
+def _terminal_literal(name: str) -> str | None:
+  """The literal text of a grammar terminal, or None for a pattern."""
+  try:
+    pattern = _PARSER.get_terminal(name).pattern
+  except KeyError:
+    return None
+  return pattern.value if isinstance(pattern, PatternStr) else None
+
+
 def parse(source: str) -> ast.Program:
   """Parse FWL source into an AST.
 
@@ -1872,8 +1883,11 @@ def parse(source: str) -> ast.Program:
     tree = _PARSER.parse(source)
   except UnexpectedInput as exc:
     span = Span(line=exc.line, column=exc.column)
+    message = syntax_errors.describe(
+      exc, source, _terminal_literal,
+      syntax_errors.known_fields(_PARSER.terminals))
     raise FwlException(
-      FwlError(category="syntax", message=str(exc), span=span)
+      FwlError(category="syntax", message=message, span=span)
     ) from exc
   try:
     program = _ToAst().transform(tree)
