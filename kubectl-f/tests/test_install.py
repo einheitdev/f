@@ -3,6 +3,7 @@
 import argparse
 import io
 
+from kubectl_f import __version__
 from kubectl_f import install
 from kubectl_f import platforms
 from kubectl_f import render
@@ -41,6 +42,13 @@ def test_a_dry_run_prints_and_changes_nothing():
   assert "kind: DaemonSet" in text and "drop-events: 'on'" in text
   assert "helm upgrade --install f" in text
   assert "config.drop-events=on" in text and "image.tag=dev" in text
+
+def test_the_dry_runs_helm_command_pins_this_release():
+  out = io.StringIO()
+  install.run(FakeKube(), args(dry_run=True), out, gather=kind_facts())
+  # Without --version helm takes the newest chart, whatever this
+  # kubectl-f rendered.
+  assert f"--version {__version__}" in out.getvalue()
 
 def test_errors_stop_the_install():
   k = FakeKube()

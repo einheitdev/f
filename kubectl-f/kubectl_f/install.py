@@ -13,6 +13,7 @@
 
 import time
 
+from kubectl_f import __version__
 from kubectl_f import platforms
 from kubectl_f import render
 
@@ -124,7 +125,8 @@ def run(kube, args, out, gather=platforms.gather, sleep=time.sleep,
     print("\n# The objects kubectl f would apply:", file=out)
     print(render.to_yaml(objects), file=out)
     print("# The same with Helm:\n# " + " ".join(
-      _quote(a) for a in render.helm_command(p.settings)), file=out)
+      _quote(a) for a in render.helm_command(
+        p.settings, version=__version__)), file=out)
     say_cloud(p, out)
     return 0
   print("\nApplying deploy/k8s/f-cni.yaml with these settings", file=out,
