@@ -1,0 +1,91 @@
+# Releasing f
+
+How a release is made and checked, in order. A release is a commit that sets the version to `X.Y.Z`, checked on kind with images built exactly as the release workflow builds them, then tagged `vX.Y.Z`; the tag's workflow (`.github/workflows/release.yml`) tests, packages and publishes it. Every check below is a script in the repository, so the next release runs the same checks rather than rewriting them.
+
+The checks run on one workstation with docker and kind. They never change the machine's network: every cluster is kind's, every client a container on kind's docker network. Each script deletes its cluster with `--delete`, and prints `PASS` or `FAIL` per check and exits 0 only when every one passed.
+
+## 1. The release branch and its version
+
+Branch `relXYZ` from master. Set the version to `X.Y.Z` where it is carried: `VERSION`, the chart's `version` and `appVersion` (`deploy/helm/f/Chart.yaml`), the manifest's images (`deploy/k8s/f-cni.yaml`), and `tests/e2e/kind_conformance.py`'s default images (CLAUDE.md, "Build Commands", says which files read `VERSION`). `ci/build.py tag-check --release-tag vX.Y.Z` must pass on this commit: it refuses a `-dev` version.
+
+## 2. The images, as the release builds them
+
+```sh
+ci/build.py image --tag XYZrc
+```
+
+This builds `f:XYZrc` and `f-compiler:XYZrc` and runs each one's binaries. Every check below takes them as `--image docker.io/library/f:XYZrc --compiler-image docker.io/library/f-compiler:XYZrc`. If buildx cannot write its lock in `~/.docker`, point `DOCKER_CONFIG` at a writable directory.
+
+## 3. The machine
+
+kind needs more inotify instances than the default 128 for several clusters:
+
+```sh
+sudo sysctl fs.inotify.max_user_instances=512
+```
+
+Put it back to 128 when done. Check the disk (`df -h /var /tmp`): every cluster is a few GB, the conformance clusters more.
+
+## 4. Every check: tests/e2e/release_check.py
+
+```sh
+tests/e2e/release_check.py --kind KIND --kubectl KUBECTL --helm HELM \
+  --image docker.io/library/f:XYZrc \
+  --compiler-image docker.io/library/f-compiler:XYZrc \
+  --cache ~/.cache/f-conformance -j 2
+```
+
+It runs every job below, two clusters at a time (`-j`). Do not run four: with four clusters at once on one workstation, etcd timed out (`etcdserver: request timed out`) and failed specs that passed alone. Each job logs to `<work>/<job>.log` and prints a `RESULT` line; `--list` prints every job's commands without running anything, and naming jobs runs only those, which is how a failed job is run again alone.
+
+| job | what it checks |
+|---|---|
+| `conf-ds`, `conf-tun`, `conf-v6`, `conf-wg` | the upstream sig-network suites ([conformance.md](conformance.md)) on a dual-stack cluster, with `routing: tunnel`, IPv6-only, and with WireGuard; on `conf-ds` and `conf-wg` every agent also compares each incremental pass with a full translation (`F_VERIFY_INCREMENTAL=1`) and none may differ |
+| `conf-dsr` | the suites with `nodeport-mode=dsr`, then `kind_dsr.py` |
+| `cni`, `dualstack`, `encap`, `flows`, `fqdn`, `lb`, `masq`, `masq-ds`, `observe`, `services`, `socklb`, `socklb-tun` | each `tests/e2e/kind_*.py` script |
+| `ops`, `ops-ds`, `ops-wg`, and with `--helm` `ops-helm`, `ops-helm-ds`, `ops-helm-kp` | `kubectl f install`, `status` and `connectivity test`, and the Helm chart with default values |
+| `upgrade`, `upgrade-wg` | `kind_upgrade.py`: the rolling upgrade from the previous release, natively and with WireGuard |
+| `firewall` | `kind_firewall.py`: the FirewallPolicy regressions fixed in 0.12.0 |
+| `quickstart` | `kind_quickstart.py`: [quickstart-kind.md](quickstart-kind.md) as written |
+
+The rest of this section is each new check on its own, as the driver runs it.
+
+### The upgrade from the previous release
+
+```sh
+tests/e2e/kind_upgrade.py --kind KIND --kubectl KUBECTL --from 0.11.0 \
+  --image docker.io/library/f:XYZrc \
+  --compiler-image docker.io/library/f-compiler:XYZrc --delete
+tests/e2e/kind_upgrade.py ... --routing tunnel --encryption wireguard
+```
+
+A dual-stack cluster with the previous release's manifest (`git show vA.B.C:deploy/k8s/f-cni.yaml`) and images, streams in both families through a ClusterIP, to a pod and through a NodePort from outside the cluster, then this tree's manifest with the new images. It fails if any stream drops its connection or pauses longer than `--max-gap` (1 s; each sends a line every 0.1 s), if any new connection from the roll on is refused, if a pod the NetworkPolicy refuses gets through at any time, if a connection half-closed on the old release cannot send after going quiet on the new one (conntrack's state byte), or if a Service made afterwards does not answer in both families. With WireGuard, every node must publish `f.einheit.dev/wireguard-handoff: on` and 30 s of the worker's wire must carry WireGuard and no stream byte in the clear. `<work>/summary.json` has every stream's longest gap, when it was, and the drops.
+
+### FirewallPolicies that read conntrack
+
+```sh
+tests/e2e/kind_firewall.py --kind KIND --kubectl KUBECTL \
+  --image docker.io/library/f:XYZrc \
+  --compiler-image docker.io/library/f-compiler:XYZrc --delete
+```
+
+A host FirewallPolicy whose uplink block allows established flows first must not open a pod to clients outside the cluster that its deny-all NetworkPolicy refuses, and the documented `ssh-guard` (read from [kubernetes.md](kubernetes.md#firewallpolicy-policy-written-in-fwl)) must ban a client on the SSH pod's own node as it bans one on another node ([RELEASE_v0.12.0.md](RELEASE_v0.12.0.md), "Security fix"). `--release 0.11.0` runs the same against a released version: 0.11.0 fails checks 3 (the bypass) and 5 (the same-node client never banned), which shows the script still sees what it is for.
+
+### The quickstart as written
+
+```sh
+tests/e2e/kind_quickstart.py --kind KIND --kubectl KUBECTL \
+  --image docker.io/library/f:XYZrc \
+  --compiler-image docker.io/library/f-compiler:XYZrc --delete
+```
+
+Every `sh` block of the page in order, as written, compared with the `text` block after it. `kubectl f` is this tree's kubectl-f (the page's `pipx install` of the tag stands for it), blocks using `sudo` are skipped, and the cluster is named `--name`. The images are tagged with the release's names (`ghcr.io/einheitdev/f:X.Y.Z`) and loaded into the nodes right after the cluster is made, since a release's images are published only once it is tagged; the tags are removed at the end. A mismatch names the first expected line not printed; `<work>/transcript.md` has every block's output beside the page's. When the release changes what a command prints, the page is updated to it and the script run again until it passes as written. `--list` prints the blocks and what each must print without a cluster; `--ref vX.Y.Z` runs a tag's page and kubectl-f.
+
+## 5. Write down what ran
+
+- [conformance.md](conformance.md), "Results": the release check, newest first: the suites' table, the incremental comparisons, the scripts, the upgrade's numbers (roll time, longest gaps, connections, probes), the FirewallPolicy check before and after, the quickstart.
+- `docs/RELEASE_vX.Y.Z.md`: the release notes; the workflow publishes this file as the release's page, so it must exist under that name.
+- The current-release pins at `vX.Y.Z`: the README's install, Helm, package and image lines; kubernetes.md's install, Helm and manifest lines; gke.md's kubectl-f; install.md's package names; and what was marked "on master, not released" is now *since X.Y*. `grep -rn "A.B.C" README.md docs/*.md` for the previous version finds them.
+
+## 6. Tag, publish, and back to -dev
+
+Merge the release branch into master, tag the merge `vX.Y.Z` (an annotated tag, as `v0.11.0` and `v0.12.0` are) and push master and the tag: the release workflow checks the tag against `VERSION`, runs `ci/build.py test chart package`, publishes the packages with `docs/RELEASE_vX.Y.Z.md` as the release's page, pushes the chart to `oci://ghcr.io/einheitdev/charts`, and builds and pushes the images for amd64 and arm64. `docker manifest inspect ghcr.io/einheitdev/f:X.Y.Z` answers once they are out. Then the next commit on master sets the next `-dev` version in the same files as step 1, but for `kind_conformance.py`'s defaults, which keep naming the latest release.

@@ -64,6 +64,7 @@ Not user documentation: how the project itself is developed.
 - [F_DEVELOPMENT_METHODOLOGY.md](F_DEVELOPMENT_METHODOLOGY.md) — how this codebase is worked on.
 - [design/](design/README.md) — historical design notes, kept for their reasoning.
 - `CLAUDE.md` at the repository root — orientation for coding agents.
+- [releasing.md](releasing.md) — how a release is made and checked, step by step: the images, the checks on kind (`tests/e2e/release_check.py`), what to write down, the tag.
 
 ## The rule these pages are written under
 
