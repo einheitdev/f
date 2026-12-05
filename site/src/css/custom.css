@@ -1,0 +1,440 @@
+/* f (einheit.dev) styles for Docusaurus, after hyper-derp.dev. */
+
+/* Font family overrides */
+:root {
+  --ifm-font-family-base: "Fira Sans", system-ui, sans-serif;
+  --ifm-font-family-monospace: "Fira Code", ui-monospace, monospace;
+  --ifm-code-font-size: 95%;
+  --docusaurus-highlighted-code-line-bg: rgba(0, 0, 0, 0.1);
+}
+
+/* Dark theme (default) */
+[data-theme="dark"] {
+  --ifm-background-color: #101010;
+  --ifm-background-surface-color: #101010;
+  --ifm-color-primary: #ff7f2a;
+  --ifm-color-primary-dark: #ff6d0f;
+  --ifm-color-primary-darker: #f56200;
+  --ifm-color-primary-darkest: #c95100;
+  --ifm-color-primary-light: #ff8d42;
+  --ifm-color-primary-lighter: #ff9a55;
+  --ifm-color-primary-lightest: #ffb37f;
+  --ifm-font-color-base: #ece3d0;
+  --ifm-font-color-secondary: #828282;
+  --ifm-navbar-background-color: #1c1c1c;
+  --ifm-footer-background-color: #1c1c1c;
+  --ifm-code-background: #1c1c1c;
+  --ifm-hr-border-color: #333333;
+  --ifm-table-stripe-background: #1c1c1c;
+  --ifm-table-border-color: #333333;
+  --docusaurus-highlighted-code-line-bg: rgba(0, 0, 0, 0.3);
+
+  /* f custom vars */
+  --bg: #101010;
+  --bg-secondary: #1c1c1c;
+  --fg: #ece3d0;
+  --fg-muted: #828282;
+  --accent: #ff7f2a;
+  --border: #333333;
+  --code-bg: #1c1c1c;
+  --primary-on: #ffb37f;
+  --primary-off: #ff7f2a;
+  --secondary-on: #efdfc3;
+  --secondary-off: #d9c7a6;
+}
+
+/* Light theme */
+[data-theme="light"] {
+  --ifm-background-color: #fafafa;
+  --ifm-background-surface-color: #f2f2f2;
+  --ifm-color-primary: #c2570c;
+  --ifm-color-primary-dark: #af4e0b;
+  --ifm-color-primary-darker: #a54a0a;
+  --ifm-color-primary-darkest: #883d08;
+  --ifm-color-primary-light: #d5600d;
+  --ifm-color-primary-lighter: #de650e;
+  --ifm-color-primary-lightest: #f07d2e;
+  --ifm-font-color-base: #313131;
+  --ifm-font-color-secondary: #828282;
+  --ifm-navbar-background-color: #f2f2f2;
+  --ifm-footer-background-color: #f2f2f2;
+  --ifm-code-background: #f2f2f2;
+  --ifm-hr-border-color: #e6e6e6;
+  --ifm-table-stripe-background: #f6f8fa;
+  --ifm-table-border-color: #e6e6e6;
+
+  /* f custom vars */
+  --bg: #fafafa;
+  --bg-secondary: #f2f2f2;
+  --fg: #313131;
+  --fg-muted: #828282;
+  --accent: #c2570c;
+  --border: #e6e6e6;
+  --code-bg: #f2f2f2;
+  --primary-on: #c2570c;
+  --primary-off: #883d08;
+  --secondary-on: #1c1c1c;
+  --secondary-off: #313131;
+}
+
+/* Footer */
+.footer {
+  background-color: var(--bg-secondary) !important;
+  border-top: 1px solid var(--border);
+}
+
+.footer .footer__copyright {
+  color: var(--fg-muted);
+}
+
+.footer a {
+  color: var(--accent);
+}
+
+/* Force page background to f palette */
+html[data-theme="dark"] {
+  background-color: #101010;
+}
+
+html[data-theme="dark"] body {
+  background-color: #101010;
+}
+
+html[data-theme="dark"] .main-wrapper {
+  background-color: #101010;
+}
+
+/* Force code block background to f palette */
+[data-theme="dark"] pre,
+[data-theme="dark"] code {
+  background-color: #1c1c1c !important;
+}
+
+[data-theme="dark"] .prism-code {
+  background-color: #1c1c1c !important;
+}
+
+/* Prism syntax highlighting overrides (f palette, dark only: the light
+   theme is docusaurus.config.ts prism.theme) */
+[data-theme="dark"] .token.keyword,
+[data-theme="dark"] .token.builtin {
+  color: #3bdede;
+}
+
+[data-theme="dark"] .token.string,
+[data-theme="dark"] .token.char,
+[data-theme="dark"] .token.template-string {
+  color: #3bde8c;
+}
+
+[data-theme="dark"] .token.number {
+  color: #f91bff;
+}
+
+[data-theme="dark"] .token.operator {
+  color: #de3b3b;
+}
+
+[data-theme="dark"] .token.function,
+[data-theme="dark"] .token.class-name {
+  color: #ff7f2a;
+}
+
+[data-theme="dark"] .token.comment,
+[data-theme="dark"] .token.block-comment {
+  color: var(--fg-muted);
+}
+
+[data-theme="dark"] .token.regex,
+[data-theme="dark"] .token.important {
+  color: #f91bff;
+}
+
+[data-theme="dark"] .token.constant {
+  color: #3bdede;
+}
+
+[data-theme="dark"] .token.property {
+  color: #3bdede;
+}
+
+[data-theme="dark"] .token.punctuation {
+  color: var(--fg);
+}
+
+/* Navbar */
+.navbar {
+  border-bottom: 1px solid var(--border);
+  padding: 0.5rem 1rem;
+  height: 70px;
+  align-items: center;
+}
+
+.navbar__brand {
+  display: flex;
+  align-items: center;
+}
+
+.navbar__inner {
+  display: flex;
+  align-items: center;
+}
+
+.navbar__title {
+  display: none;
+}
+
+.navbar__logo {
+  display: flex !important;
+  align-items: center;
+}
+
+.navbar__logo img {
+  height: 40px;
+  vertical-align: middle;
+}
+
+.navbar__link {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 1rem;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--fg-muted) !important;
+  padding: 0.5rem 1rem;
+  border-radius: 4px;
+  transition: color 0.15s, background-color 0.15s;
+}
+
+.navbar__link:hover,
+.navbar__link--active {
+  color: var(--fg) !important;
+  background-color: var(--bg-secondary);
+}
+
+.navbar__link--active {
+  color: var(--accent) !important;
+}
+
+/* Install link highlight */
+.navbar__link[href="/install/"] {
+  color: var(--primary-on) !important;
+}
+
+/* GitHub link in navbar */
+.navbar__items--right .navbar__link {
+  text-transform: none;
+}
+
+/* Hero (landing page) */
+.hero {
+  flex-direction: column;
+  text-align: center;
+  padding: 1.5rem 0 1rem;
+  background-color: transparent;
+}
+
+.hero__subtitle {
+  font-size: 1.5rem;
+  color: var(--fg-muted);
+}
+
+/* Stats grid (landing page) */
+.stats-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 1rem;
+  margin: 2rem 0;
+}
+
+.stat-card {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 1.5rem;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.stat-card .number {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 1.8rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.stat-card .label {
+  font-size: 0.9rem;
+  color: var(--fg-muted);
+}
+
+/* Blog layout (3-column) */
+.blog-layout {
+  display: grid;
+  grid-template-columns: 1fr minmax(0, 720px) 1fr;
+  gap: 2rem;
+}
+
+.blog-gutter {
+  min-width: 0;
+}
+
+.blog-sidebar {
+  min-width: 0;
+}
+
+/* Author card */
+.author-card {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin-bottom: 1.5rem;
+}
+
+.author-photo {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  overflow: hidden;
+  background: var(--bg-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.author-photo img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.author-initials {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 1.2rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.author-info {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+}
+
+.author-name {
+  font-weight: 600;
+}
+
+.author-email {
+  font-size: 0.85rem;
+  color: var(--fg-muted);
+}
+
+/* Plot link (zoom cursor) */
+.plot-link {
+  cursor: zoom-in;
+  display: block;
+  margin: 1.5rem 0;
+}
+
+.plot-link img {
+  width: 100%;
+  border-radius: 4px;
+}
+
+/* Lightbox overlay */
+.lightbox {
+  display: none;
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  background: rgba(0, 0, 0, 0.9);
+  cursor: zoom-out;
+  align-items: center;
+  justify-content: center;
+  padding: 2rem;
+}
+
+.lightbox.open {
+  display: flex;
+}
+
+.lightbox img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+
+/* Benchmark table ratio highlight */
+.benchmark-table .ratio {
+  color: var(--primary-on);
+}
+
+/* Visited links */
+a:visited {
+  color: var(--accent);
+}
+
+/* Hide Docusaurus default TOC on blog posts */
+.blog-post-page aside.col--3 {
+  display: none;
+}
+
+/* Responsive: collapse grids on mobile */
+@media (max-width: 768px) {
+  .stats-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+
+  .blog-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Numeric tables (landing page, benchmark overview): wrap in
+   <div className="numeric-table">. */
+.numeric-table td:nth-child(n+2),
+.numeric-table th:nth-child(n+2) {
+  font-family: var(--ifm-font-family-monospace);
+  text-align: right;
+}
+
+/* The two ways in (landing page) */
+.doors {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 1rem;
+  margin: 2rem 0;
+}
+
+.door {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  border-top: 3px solid var(--accent);
+  border-radius: 8px;
+  padding: 1.25rem 1.5rem;
+}
+
+.door h3 {
+  margin-top: 0;
+}
+
+.door p:last-child {
+  margin-bottom: 0;
+}
+
+/* The landing page is a single column, not a docs page. */
+.landing {
+  max-width: 1100px;
+  margin: 0 auto;
+  padding: 0 1rem 3rem;
+}
+
+@media (max-width: 768px) {
+  .doors {
+    grid-template-columns: 1fr;
+  }
+}
