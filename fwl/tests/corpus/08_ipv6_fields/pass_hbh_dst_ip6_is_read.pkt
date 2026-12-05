@@ -1,0 +1,14 @@
+name: "behind a hop-by-hop header the addresses are still read"
+# The control for the two cases beside it: the packet is parsed as
+# IPv6, and the fixed header's fields match.
+source_fw: |
+  @xdp(eth0)
+  drop if pkt.dst_ip6 == ff02::16 and pkt.src_ip6 == fe80::1
+  default allow
+
+test_packet:
+  builder: icmp6(src_ip="fe80::1", dst_ip="ff02::16", type=143, hbh=true)
+
+expected:
+  compiles: true
+  bpf_action: drop

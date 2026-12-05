@@ -146,6 +146,38 @@ class TestV04Builders:
     packet = pkt.build_packet(pkt.parse_builder("icmp6()"))
     assert packet.fields["icmp6_type"] == 128
 
+  def test_icmp6_behind_a_hop_by_hop_header(self):
+    # An MLDv2 report as Linux sends it: a router alert ahead of the
+    # ICMPv6 message.
+    packet = pkt.build_packet(pkt.parse_builder(
+      'icmp6(src_ip="fe80::1", dst_ip="ff02::16", type=143, hbh=true)'))
+    raw = packet.raw
+    # The fixed header's next header is hop-by-hop options (0) and the
+    # payload length counts the 8-byte extension header.
+    assert raw[20] == 0
+    assert int.from_bytes(raw[18:20], "big") == 8 + 8
+    # The extension header: next header ICMPv6, length 0, router alert
+    # (type 5, length 2, value 0 = MLD), PadN.
+    assert raw[54:62] == bytes([58, 0, 5, 2, 0, 0, 1, 0])
+    assert raw[62] == 143
+    # The ICMPv6 checksum is the message's own, over the pseudo-header.
+    without = pkt.build_packet(pkt.parse_builder(
+      'icmp6(src_ip="fe80::1", dst_ip="ff02::16", type=143)')).raw
+    assert raw[62:] == without[54:]
+    # The prelude reads no ICMPv6 field behind it.
+    assert packet.fields["proto"] == pkt.HBH6_PROTO
+    assert "icmp6_type" not in packet.fields
+    assert packet.fields["dst_ip6"] == "ff02::16"
+
+  def test_hop_by_hop_and_a_fragment_are_refused(self):
+    with pytest.raises(ValueError):
+      pkt.build_packet(pkt.parse_builder(
+        "icmp6(hbh=true, frag_id=1, more_fragments=true)"))
+
+  def test_hop_by_hop_is_only_icmp6s(self):
+    with pytest.raises(ValueError):
+      pkt.parse_builder("udp6(hbh=true)")
+
   def test_unknown_icmp_field_rejected(self):
     with pytest.raises(ValueError):
       pkt.parse_builder("icmp(syn=true)")

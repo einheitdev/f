@@ -95,6 +95,8 @@ ICMPv6 type/code/sequence are fixed (Echo Request, type 128, code 0,
 id 0, sequence 0) in v0.2 and not exposed as builder fields. v0.3 may
 parameterise them.
 
+Since then the builder takes `type`, `code` and `hop_limit` too, and `hbh=true` puts an 8-byte hop-by-hop options header ahead of the message -- a router alert saying MLD, as an MLDv2 report carries one (RFC 3810 § 5) -- so the fixed header's next header is 0. The parse prelude chases no extension header (FWL_V04_SPEC.md § ICMP fields), so such a packet's decoded `proto` is `ipv6-hopopt` (`pkt.HBH6_PROTO`), which no protocol keyword matches, and it has no `icmp6_type` or `icmp6_code`; its addresses are read as any IPv6 packet's. Not with a fragment. `fwl/tests/corpus/08_ipv6_fields/pass_hbh_*` hold it to the three oracles.
+
 ### Decoded fields produced
 
 The builder produces the same two artifacts as in v0.1: raw bytes for
