@@ -534,5 +534,19 @@ TEST(ConntrackConfigTest, TheWatchBlockIsUntouchedByAConntrackWrite) {
   std::filesystem::remove(path);
 }
 
+TEST(ConfigTest, XdpOnVethIsOffUnlessSaid) {
+  auto none = ParseConfigString("");
+  ASSERT_TRUE(none);
+  EXPECT_FALSE(none->endpoints_xdp_on_veth);
+  auto on = ParseConfigString("endpoints:\n  xdp_on_veth: true\n");
+  ASSERT_TRUE(on);
+  EXPECT_TRUE(on->endpoints_xdp_on_veth);
+  auto bad = ParseConfigString("endpoints:\n  xdp_on_veth: maybe\n");
+  ASSERT_TRUE(bad);
+  EXPECT_FALSE(bad->endpoints_xdp_on_veth);
+  ASSERT_EQ(bad->problems.size(), 1u);
+  EXPECT_NE(bad->problems[0].find("xdp_on_veth"), std::string::npos);
+}
+
 }  // namespace
 }  // namespace f

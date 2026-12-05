@@ -80,6 +80,13 @@ inline constexpr const char* kSvcStatNames[] = {
     "translated", "selected", "no_backend", "reversed", "hairpin",
     "error",      "filtered", "moved",      "clash"};
 
+/// `fwl_xdp_stats` slot names, in slot order (XDP NodePort
+/// acceleration, `fwl/fwl/accel.py` `STAT_NAMES`): sent on by the XDP
+/// object (a frontend's flow, a reply), left to the tc objects, dropped
+/// there, and taken but then not sent (`fallback`).
+inline constexpr const char* kXdpStatNames[] = {
+    "forwarded", "replied", "passed", "dropped", "fallback"};
+
 /// `fwl_sock_stats` slot names, in slot order.
 inline constexpr const char* kSockStatNames[] = {
     "connect", "sendmsg", "selected", "no_backend", "reversed",

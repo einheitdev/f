@@ -81,6 +81,12 @@ struct DaemonConfig {
   // How tc programs go on an endpoint's interface: `auto` (tcx where
   // the kernel has it, clsact where it does not), `tcx` or `clsact`.
   std::string endpoints_tc = "auto";
+  // XDP NodePort acceleration on a veth endpoint (`xdp_on_veth`), off by
+  // default: a veth hands XDP the frames of the stack on its far side
+  // with their checksum left to the hardware (CHECKSUM_PARTIAL), which
+  // XDP cannot see, and an XDP_TX of one leaves with a checksum that is
+  // not one. A bench whose senders fill in their checksums turns it on.
+  bool endpoints_xdp_on_veth = false;
 
   // ---- Socket-level Services, from the `sockets:` block ----
   //

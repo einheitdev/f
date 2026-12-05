@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -25,6 +26,10 @@
 #include <vector>
 
 #include <bpf/bpf.h>
+#include <linux/ethtool.h>
+#include <linux/if_link.h>
+#include <linux/netdev.h>
+#include <linux/sockios.h>
 #include <bpf/libbpf.h>
 #include <spdlog/spdlog.h>
 
@@ -391,7 +396,84 @@ auto UnbindHook(TcKernel& k, int ifindex, TcHook hook) -> void {
   }
 }
 
+// XDP NodePort acceleration: driver mode, no link.
+class RealXdpKernel : public XdpKernel {
+ public:
+  auto Query(int ifindex) -> std::expected<XdpAttached, int> override {
+    LIBBPF_OPTS(bpf_xdp_query_opts, opts);
+    int err = bpf_xdp_query(ifindex, 0, &opts);
+    if (err) return std::unexpected(err);
+    XdpAttached out;
+    out.id = opts.prog_id;
+    out.driver = opts.attach_mode == XDP_ATTACHED_DRV;
+    out.features = opts.feature_flags;
+    if (out.id != 0) out.name = ProgName(out.id);
+    out.veth = DriverName(ifindex) == "veth";
+    return out;
+  }
+
+  // ETHTOOL_GDRVINFO's driver name, or "".
+  static auto DriverName(int ifindex) -> std::string {
+    std::array<char, IF_NAMESIZE> name{};
+    if (if_indextoname(static_cast<unsigned>(ifindex), name.data()) ==
+        nullptr) {
+      return {};
+    }
+    int sock = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (sock < 0) return {};
+    struct ethtool_drvinfo info = {};
+    info.cmd = ETHTOOL_GDRVINFO;
+    struct ifreq ifr = {};
+    std::memcpy(ifr.ifr_name, name.data(), IF_NAMESIZE - 1);
+    // The ioctl's argument is untyped by its definition.
+    ifr.ifr_data = reinterpret_cast<char*>(&info);
+    int rc = ::ioctl(sock, SIOCETHTOOL, &ifr);
+    ::close(sock);
+    return rc == 0 ? std::string(info.driver) : std::string{};
+  }
+
+  auto Attach(int ifindex, int prog_fd, uint32_t replace_id)
+      -> int override {
+    LIBBPF_OPTS(bpf_xdp_attach_opts, opts);
+    uint32_t flags = XDP_FLAGS_DRV_MODE;
+    int old_fd = -1;
+    if (replace_id != 0) {
+      old_fd = bpf_prog_get_fd_by_id(replace_id);
+      if (old_fd < 0) return -errno;
+      opts.old_prog_fd = old_fd;
+      flags |= XDP_FLAGS_REPLACE;
+    } else {
+      flags |= XDP_FLAGS_UPDATE_IF_NOEXIST;
+    }
+    int err = bpf_xdp_attach(ifindex, prog_fd, flags, &opts);
+    if (old_fd >= 0) ::close(old_fd);
+    return err;
+  }
+
+  auto Detach(int ifindex, uint32_t id) -> int override {
+    int fd = bpf_prog_get_fd_by_id(id);
+    if (fd < 0) return -errno;
+    LIBBPF_OPTS(bpf_xdp_attach_opts, opts);
+    opts.old_prog_fd = fd;
+    int err = bpf_xdp_detach(ifindex, XDP_FLAGS_DRV_MODE | XDP_FLAGS_REPLACE,
+                             &opts);
+    ::close(fd);
+    return err;
+  }
+};
+
+auto FindAccel(const ZoneBundleHandles& bundle, const std::string& zone)
+    -> const AccelProgram* {
+  for (const auto& a : bundle.accel_programs) {
+    if (a.zone == zone) return &a;
+  }
+  return nullptr;
+}
+
 auto UnbindEndpoint(EndpointMgr& mgr, const Endpoint& ep) -> void {
+  // The XDP object first: it sends packets the tc programs would
+  // otherwise police, so it never runs on an interface without them.
+  UnbindAccel(mgr, ep);
   auto& k = mgr.Kernel(ep.mode);
   for (TcHook hook : kHooks) UnbindHook(k, ep.ifindex, hook);
   if (ep.created_qdisc) k.Release(ep.ifindex);
@@ -541,6 +623,133 @@ auto EndpointMgr::Kernel(TcMode m) const -> TcKernel& {
   auto& slot = m == TcMode::kTcx ? tcx : clsact;
   if (!slot) slot = m == TcMode::kTcx ? MakeTcxKernel() : MakeClsactKernel();
   return *slot;
+}
+
+auto EndpointMgr::Xdp() const -> XdpKernel& {
+  if (!xdp) xdp = MakeXdpKernel();
+  return *xdp;
+}
+
+auto MakeXdpKernel() -> std::unique_ptr<XdpKernel> {
+  return std::make_unique<RealXdpKernel>();
+}
+
+auto BindAccel(EndpointMgr& mgr, const ZoneBundleHandles& bundle,
+               Endpoint& ep) -> void {
+  const AccelProgram* a = FindAccel(bundle, ep.zone);
+  if (a == nullptr) {
+    // No object for the zone (any more): ours, if we put one on, comes
+    // off. A zone that never asked never has the kernel asked.
+    UnbindAccel(mgr, ep);
+    auto why = bundle.accel_inactive.find(ep.zone);
+    ep.accel = why != bundle.accel_inactive.end()
+                   ? "inactive: " + why->second
+                   : std::string{};
+    ep.accel_id = 0;
+    return;
+  }
+  auto& k = mgr.Xdp();
+  auto st = k.Query(ep.ifindex);
+  if (!st) {
+    ep.accel = std::format("failed: query: {}", Errno(st.error()));
+    ep.accel_id = 0;
+    spdlog::warn("endpoint audit: {}: XDP acceleration {}", ep.ifname,
+                 ep.accel);
+    return;
+  }
+  if (st->veth && (!mgr.accel_on_veth ||
+                   (st->features & NETDEV_XDP_ACT_NDO_XMIT) == 0)) {
+    // A veth's XDP_TX would hand every frame to a peer that drops it:
+    // the uplink of a kind node, whose host-side peer has neither GRO
+    // nor XDP. Ours, if there, comes off; the tc programs do it all.
+    if (st->id != 0 && st->name == kAccelProgramName) {
+      Endpoint was = ep;
+      was.accel_id = st->id;
+      UnbindAccel(mgr, was);
+    }
+    ep.accel =
+        !mgr.accel_on_veth
+            ? "unsupported: a veth, whose frames may carry their sender's "
+              "partial checksum, which XDP cannot see "
+              "(endpoints.xdp_on_veth)"
+            : "unsupported: a veth whose peer takes no XDP frames (no XDP "
+              "program, nor GRO, on the peer), where XDP_TX would drop "
+              "them";
+    ep.accel_id = 0;
+    spdlog::warn("endpoint audit: {}: XDP NodePort acceleration off: {}",
+                 ep.ifname, ep.accel);
+    return;
+  }
+  if (st->id == a->prog_id) {
+    ep.accel = "driver";
+    ep.accel_id = a->prog_id;
+    return;
+  }
+  uint32_t replace = 0;
+  if (st->id != 0) {
+    if (st->name != kAccelProgramName) {
+      // Someone else's: never evicted (the rule the XDP zones follow).
+      ep.accel = std::format("foreign: {}", st->name);
+      ep.accel_id = 0;
+      spdlog::warn("endpoint audit: {}: XDP program {} (id {}) is not "
+                   "fd's; NodePort acceleration stays off here", ep.ifname,
+                   st->name, st->id);
+      return;
+    }
+    replace = st->id;
+  }
+  int err = k.Attach(ep.ifindex, a->prog_fd, replace);
+  if (err) {
+    ep.accel = err == -EOPNOTSUPP || err == -EINVAL
+                   ? std::format("unsupported: {}", Errno(err))
+                   : std::format("failed: {}", Errno(err));
+    ep.accel_id = 0;
+    spdlog::warn("endpoint audit: {}: no native XDP ({}); the tc programs "
+                 "do every NodePort's work here", ep.ifname, Errno(err));
+    return;
+  }
+  ep.accel = "driver";
+  ep.accel_id = a->prog_id;
+  spdlog::info("endpoint audit: {}: XDP NodePort acceleration on (prog id "
+               "{}, driver mode{})", ep.ifname, a->prog_id,
+               replace != 0 ? std::format(", replacing id {}", replace)
+                            : std::string{});
+}
+
+auto UnbindAccel(EndpointMgr& mgr, const Endpoint& ep) -> void {
+  if (ep.accel_id == 0) return;
+  auto st = mgr.Xdp().Query(ep.ifindex);
+  if (!st || st->id == 0 || st->name != kAccelProgramName) return;
+  int err = mgr.Xdp().Detach(ep.ifindex, st->id);
+  if (err) {
+    spdlog::warn("endpoint audit: {}: detach XDP program id {}: {}",
+                 ep.ifname, st->id, Errno(err));
+  }
+}
+
+auto AccelStatus(const EndpointMgr& mgr, const ZoneBundleHandles& bundle)
+    -> json {
+  json out = json::object();
+  auto zone_of = [&](const std::string& zone) -> json {
+    json eps = json::object();
+    for (const auto& [name, ep] : mgr.endpoints) {
+      if (ep.zone == zone) eps[name] = ep.accel;
+    }
+    return eps;
+  };
+  for (const auto& a : bundle.accel_programs) {
+    json z{{"active", true}, {"program", a.name}, {"prog_id", a.prog_id},
+           {"mode", "driver"}, {"endpoints", zone_of(a.zone)}};
+    if (a.stats_fd >= 0) {
+      z["stats"] = NameSlots(kXdpStatNames, ReadPerCpuSlots(a.stats_fd));
+    }
+    out[a.zone] = std::move(z);
+  }
+  for (const auto& [zone, why] : bundle.accel_inactive) {
+    out[zone] = json{{"active", false}, {"reason", why},
+                     {"endpoints", zone_of(zone)}};
+  }
+  return out;
 }
 
 auto EndpointMgr::Mode() -> TcMode {
@@ -949,6 +1158,11 @@ auto AttachEndpoint(EndpointMgr& mgr, const ZoneBundleHandles& bundle,
   }
   mgr.endpoints[req.ifname] = ep;
   if (!ep.addrs.empty()) WriteZoneAddresses(mgr, bundle);
+  // XDP NodePort acceleration last: once the tc programs are on and
+  // the zone's address is written, so the XDP object never runs ahead
+  // of the code it stands in front of.
+  BindAccel(mgr, bundle, mgr.endpoints[req.ifname]);
+  ep = mgr.endpoints[req.ifname];
   if (!WriteEndpointRecord(mgr)) {
     spdlog::warn("endpoints: cannot write {}; a restart will not adopt {}",
                  mgr.record_path, req.ifname);
@@ -973,6 +1187,7 @@ auto AttachEndpoint(EndpointMgr& mgr, const ZoneBundleHandles& bundle,
     // Recorded either way; delivered to only when the policy delivers.
     reply["deliverable"] = bundle.endpoint_delivers;
   }
+  if (!ep.accel.empty()) reply["xdp"] = ep.accel;
   if (SourceChecked(bundle, ep.zone)) {
     reply["source_check"] = true;
     if (ep.addrs.empty()) {
@@ -1047,6 +1262,7 @@ auto ListEndpoints(EndpointMgr& mgr, const ZoneBundleHandles& bundle)
              {"mode", TcModeName(ep.mode)},
              {"present", present}, {"hooks", hooks},
              {"addrs", AddrsJson(ep.addrs)}};
+    if (!ep.accel.empty()) row["xdp"] = ep.accel;
     if (!ep.addrs.empty()) {
       row["mac"] = MacText(ep.mac);
       row["host_mac"] = MacText(ep.host_mac);
@@ -1085,6 +1301,9 @@ auto ListEndpoints(EndpointMgr& mgr, const ZoneBundleHandles& bundle)
     nat[zone] = std::string(text);
   }
   reply["zone_addresses"] = nat;
+  if (auto accel = AccelStatus(mgr, bundle); !accel.empty()) {
+    reply["accelerate"] = std::move(accel);
+  }
   // The IPv6 ones, only where a zone translates IPv6.
   if (!bundle.endpoint_nat6_cfg.empty()) {
     json nat6 = json::object();
@@ -1173,6 +1392,7 @@ auto RebindEndpoints(EndpointMgr& mgr, const ZoneBundleHandles& bundle,
       }
     }
     if (!ok) continue;
+    BindAccel(mgr, bundle, ep);
     ++report.moved;
   }
   for (const auto& name : drop) mgr.endpoints.erase(name);
@@ -1227,6 +1447,9 @@ auto ReadEndpointRecord(EndpointMgr& mgr) -> bool {
       if (auto m = ParseMac(r.value("host_mac", std::string{}))) {
         ep.host_mac = *m;
       }
+      // Whether our XDP object went on, so a restart into a bundle with
+      // none for the zone takes it off rather than leave it sending.
+      ep.accel_id = r.value("accel_id", 0U);
       if (ep.ifname.empty() || ep.ifindex <= 0 || ep.ident == 0) continue;
       mgr.endpoints[ep.ifname] = ep;
     }
@@ -1252,6 +1475,7 @@ auto WriteEndpointRecord(const EndpointMgr& mgr) -> bool {
       row["mac"] = MacText(ep.mac);
       row["host_mac"] = MacText(ep.host_mac);
     }
+    if (ep.accel_id != 0) row["accel_id"] = ep.accel_id;
     rows.push_back(std::move(row));
   }
   const std::string tmp = mgr.record_path + ".tmp";
@@ -1338,13 +1562,17 @@ auto EndpointStatus(const EndpointMgr& mgr, const ZoneBundleHandles& bundle)
   for (const auto& z : bundle.endpoint_source_checked) checked.push_back(z);
   json unpoliced = json::array();
   for (const auto& u : UnpolicedEndpoints(mgr, bundle)) unpoliced.push_back(u);
-  return json{{"attached", mgr.endpoints.size()},
-              {"mode", mgr.mode ? std::string(TcModeName(*mgr.mode))
-                                : std::string("undecided")},
-              {"zones", zones},
-              {"programs", bundle.endpoint_programs.size()},
-              {"source_check", checked},
-              {"unpoliced", unpoliced}};
+  json out{{"attached", mgr.endpoints.size()},
+           {"mode", mgr.mode ? std::string(TcModeName(*mgr.mode))
+                             : std::string("undecided")},
+           {"zones", zones},
+           {"programs", bundle.endpoint_programs.size()},
+           {"source_check", checked},
+           {"unpoliced", unpoliced}};
+  if (auto accel = AccelStatus(mgr, bundle); !accel.empty()) {
+    out["accelerate"] = std::move(accel);
+  }
+  return out;
 }
 
 }  // namespace f

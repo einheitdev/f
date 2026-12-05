@@ -228,6 +228,13 @@ auto ParseConfigString(std::string_view yaml)
             mode, cfg.endpoints_tc));
       }
     }
+    if (auto n = ep["xdp_on_veth"]; n) {
+      try {
+        cfg.endpoints_xdp_on_veth = n.as<bool>();
+      } catch (const YAML::Exception&) {
+        problem("endpoints.xdp_on_veth: not true or false; off");
+      }
+    }
   }
 
   // Socket-level Services.
