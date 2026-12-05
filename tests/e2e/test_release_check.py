@@ -91,3 +91,20 @@ def test_incremental_counters_add_up_over_the_nodes():
   bad = METRICS.replace('"differs"} 0', '"differs"} 2')
   assert rc.incremental_differs([METRICS, bad]) == (4228, 2)
   assert rc.incremental_differs([""]) == (0, 0)
+
+def test_a_runs_settings_reach_the_suites_and_the_scripts_that_take_them():
+  args = _args(jobs=["conf-ds", "conf-dsr", "services", "lb", "masq",
+                     "cni"])
+  args.set = ["nodeport-acceleration=xdp"]
+  jobs = {j.name: j for j in rc.jobs(args)}
+  for name in ("conf-ds", "conf-dsr"):
+    runs = [s for s in jobs[name].steps
+            if s[1].endswith("kind_conformance.py")]
+    assert len(runs) == 2
+    for step in runs:
+      i = step.index("nodeport-acceleration=xdp")
+      assert step[i - 1] == "--set"
+  for name in ("services", "lb", "masq"):
+    assert "nodeport-acceleration=xdp" in jobs[name].steps[0]
+  assert "nodeport-acceleration=xdp" not in jobs["cni"].steps[0]
+  assert "--set" not in rc.jobs(_args(jobs=["services"]))[0].steps[0]

@@ -86,6 +86,17 @@ HELM_SCRIPTS = {
   "ops-helm-kp": ["--kube-proxy"],
 }
 
+# The scripts that take `--set`, which a run's `--set`s are given to.
+SETTABLE = frozenset({"kind_services.py", "kind_loadbalancer.py",
+                      "kind_masq.py"})
+
+def sets(args):
+  """A run's `--set KEY=VALUE`s, as arguments."""
+  out = []
+  for item in getattr(args, "set", None) or ():
+    out += ["--set", item]
+  return out
+
 @dataclasses.dataclass
 class Job:
   """A cluster's worth of checks: steps run in order until one fails;
@@ -118,7 +129,8 @@ def conformance_job(args, job, work):
   the suites, the counters, the DSR script."""
   extra, verify, dsr = SHAPES[job]
   name = f"{args.prefix}-{job}"
-  harness = common(args, "kind_conformance.py", name, work) + extra
+  harness = common(args, "kind_conformance.py", name, work) + extra + sets(
+      args)
   if args.cache:
     harness += ["--cache", args.cache]
   kubeconfig = str(work / "kubeconfig")
@@ -159,6 +171,8 @@ def script_job(args, job, work):
   else:
     script, extra = SCRIPTS[job]
     argv = common(args, script, name, work) + extra
+    if script in SETTABLE:
+      argv += sets(args)
   return Job(job, [argv + ["--delete"]],
              [args.kind, "delete", "cluster", "--name", name])
 
@@ -285,6 +299,11 @@ def main(argv=None):
                   help="cluster names are <prefix>-<job>")
   ap.add_argument("--work", default=str(pathlib.Path(tempfile.gettempdir())
                                         / "f-release-check"))
+  ap.add_argument("--set", action="append", metavar="KEY=VALUE",
+                  help="an f-cni-config setting for every conformance "
+                  "job and every script that takes one (kind_services, "
+                  "kind_loadbalancer, kind_masq), e.g. --set "
+                  "nodeport-acceleration=xdp")
   ap.add_argument("-j", "--parallel", type=int, default=2,
                   help="clusters at once")
   ap.add_argument("--list", action="store_true",
