@@ -1,0 +1,93 @@
+name: Deploy to GitHub Pages
+
+# https://einheit.dev: the Docusaurus site in site/, with docs/ and
+# CHANGELOG.md generated into it (ci/site_docs.py, npm's prebuild), and
+# the APT repository of every release's .deb at /repo (ci/apt_repo.py).
+# Modeled on hyper-derp.dev's workflow. site/README.md has how to
+# preview it and what going live takes.
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "site/**"
+      - "docs/**"
+      - "CHANGELOG.md"
+      - "ci/site_docs.py"
+      - "ci/apt_repo.py"
+      - ".github/workflows/pages.yml"
+  # A release made by hand. release.yml publishes with GITHUB_TOKEN,
+  # whose events start no other workflow, so its releases arrive as the
+  # workflow_run below instead.
+  release:
+    types: [published]
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      github.event.workflow_run.conclusion == 'success'
+    # Pinned: ubuntu-latest moved to 26.04, whose image no longer
+    # ships apt-ftparchive.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+
+      - name: Install
+        run: npm ci
+        working-directory: site
+
+      # prebuild runs ci/site_docs.py first. Fails on a broken link or
+      # anchor (onBrokenLinks, onBrokenAnchors: throw).
+      - name: Build site
+        run: npm run build
+        working-directory: site
+
+      - name: Install APT repo tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            apt-utils dpkg-dev
+
+      # Left out with a warning, not a failure, until the APT_GPG_KEY
+      # secret and site/static/repo/key.gpg both exist.
+      - name: Build APT repo
+        env:
+          APT_GPG_KEY: ${{ secrets.APT_GPG_KEY }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 ci/apt_repo.py --out site/build/repo
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./site/build
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-24.04
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

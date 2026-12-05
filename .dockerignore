@@ -11,3 +11,5 @@ dist/
 **/*.egg-info
 .venv/
 .cache/
+# The website (Docusaurus, with its node_modules): not part of an image.
+site/
