@@ -136,6 +136,17 @@ class Kubectl:
     return self.run(*args, "--", *argv, stdin=stdin, check=False,
                     timeout=timeout)
 
+  def logs(self, namespace, pod, container, previous=False, tail=None,
+           timeout=60):
+    """A container's log (its previous instance's with `previous`),
+    the last `tail` lines; the Result, whatever it is."""
+    args = ["logs", "-n", namespace, pod, "-c", container]
+    if previous:
+      args.append("--previous")
+    if tail is not None:
+      args.append(f"--tail={tail}")
+    return self.run(*args, check=False, timeout=timeout)
+
   def server(self):
     """The API server URL the kubeconfig's current context names."""
     doc = self.json("config", "view", "--minify")

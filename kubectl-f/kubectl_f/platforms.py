@@ -37,7 +37,7 @@ OTHER_CNIS = {
   "anetd": "GKE Dataplane V2 (Cilium) runs: f needs a cluster created "
            "without --enable-dataplane-v2",
   "cilium": "Cilium runs: remove it first ("
-            + docs.url("kubernetes.md", "switching-cnis") + ")",
+            + docs.url("kubernetes.md", "from-cilium") + ")",
   "calico-node": "Calico runs: remove it first (on GKE, a cluster "
                  "created without --enable-network-policy)",
   "kube-flannel-ds": "flannel runs: remove it first",

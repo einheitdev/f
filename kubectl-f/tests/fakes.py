@@ -36,6 +36,9 @@ class FakeKube:
     self.execs = []
     self.stdins = []
     self.on_exec = on_exec
+    # (pod, container, previous) -> the log's text.
+    self.log_texts = {}
+    self.log_asks = []
     self._server = server
     self._version = version
     for o in objects:
@@ -107,6 +110,21 @@ class FakeKube:
     if self.on_exec is None:
       return kube.Result(1, "", "no exec in this fake")
     return self.on_exec(namespace, pod, list(argv), container)
+
+  def logs(self, namespace, pod, container, previous=False, tail=None,
+           timeout=60):
+    """Like Kubectl.logs: `log_texts[(pod, container, previous)]`, or
+    kubectl's answer for a container with no such log."""
+    del timeout
+    self.log_asks.append((namespace, pod, container, previous))
+    text = self.log_texts.get((pod, container, previous))
+    if text is None:
+      return kube.Result(1, "", f"previous terminated container "
+                         f"\"{container}\" in pod \"{pod}\" not found")
+    lines = text.splitlines(keepends=True)
+    if tail is not None:
+      lines = lines[-tail:]
+    return kube.Result(0, "".join(lines), "")
 
   def server(self):
     """The kubeconfig's server URL."""
