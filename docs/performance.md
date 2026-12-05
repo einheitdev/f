@@ -68,7 +68,7 @@ Harness and full results, including how two earlier conclusions here turned out 
 
 ## Kubernetes CNI
 
-f as the CNI of a Google Kubernetes Engine cluster, against the two datapaths GKE itself offers, on three otherwise identical clusters, measured on 2026-12-02. Every run's raw result is in [`perf-data/cni-gke-2026-12-02.json`](perf-data/cni-gke-2026-12-02.json); the harness is [`tests/perf/cni_bench.py`](../tests/perf/cni_bench.py), which runs against any cluster's kubeconfig (`--kubeconfig`, `--label`, `--out`), and `cni_bench.py report <file>` prints the tables below from a results file. The tables are f 0.8.1's. f was measured again before 0.8.2, on master and on one cluster made the same way: [Rerun before 0.8.2](#rerun-before-082), raw results in [`perf-data/cni-gke-f-0.8.2-2026-12-02.json`](perf-data/cni-gke-f-0.8.2-2026-12-02.json). The charts show both. How each node's agent scales with the cluster's size -- to 8,000 nodes, simulated with kwok on one machine -- is [Cluster size](#cluster-size-one-agent-against-8000-nodes-kwok). f 0.9.0 against upstream Cilium, two clusters at a time: [below](#f-090-against-upstream-cilium).
+f as the CNI of a Google Kubernetes Engine cluster, against the two datapaths GKE itself offers, on three otherwise identical clusters, measured on 2026-12-02. Every run's raw result is in [`perf-data/cni-gke-2026-12-02.json`](perf-data/cni-gke-2026-12-02.json); the harness is [`tests/perf/cni_bench.py`](../tests/perf/cni_bench.py), which runs against any cluster's kubeconfig (`--kubeconfig`, `--label`, `--out`), and `cni_bench.py report <file>` prints the tables below from a results file. The tables are f 0.8.1's. f was measured again before 0.8.2, on master and on one cluster made the same way: [Rerun before 0.8.2](#rerun-before-082), raw results in [`perf-data/cni-gke-f-0.8.2-2026-12-02.json`](perf-data/cni-gke-f-0.8.2-2026-12-02.json). The charts show both. How each node's agent scales with the cluster's size -- to 8,000 nodes, simulated with kwok on one machine -- is [Cluster size](#cluster-size-one-agent-against-8000-nodes-kwok). f 0.9.0 against upstream Cilium, two clusters at a time: [below](#f-090-against-upstream-cilium); the same again with f 0.15.0 as released: [f 0.15.0 against upstream Cilium](#f-0150-against-upstream-cilium).
 
 ### In short, release by release
 
@@ -77,8 +77,9 @@ f as the CNI of a Google Kubernetes Engine cluster, against the two datapaths GK
 - **0.9.0** against upstream Cilium 1.20.5 on GKE, two clusters measured at the same time: f had a lower p99 latency across nodes, a third of the memory and faster Service programming on every cluster. Its higher connection rate was mostly Cilium's Hubble, on by default; with Hubble off the two clusters disagreed by more than the CNIs did, so which datapath is faster is not settled ([the comparison](#f-090-against-upstream-cilium)).
 - **Before 0.11**, one agent against simulated nodes: it kept up with 8,000 nodes (240,000 pods), and since 0.11 translates only what changed: at 5,000 nodes a new Service answers in 0.6 s and a NetworkPolicy is in force in 0.13 s ([Cluster size](#cluster-size-one-agent-against-8000-nodes-kwok)).
 - *Since 0.12*: [direct server return for NodePorts](#direct-server-return-for-nodeports) and the cost of [flow records](#flow-records-what-seeing-every-connection-costs).
+- **0.15.0** against upstream Cilium 1.20.5 again, as released and installed with `kubectl f install`, the 0.9.0 comparison repeated: f was faster on one node on every cluster, with Hubble on or off; across nodes it had the lower median latency on every cluster and a 4.7-16.9% higher connection rate than Cilium without Hubble, but a higher p99 latency in three of four runs on one pair of clusters. It programmed Services in about half the time, and its pods used 34.5-37.3% of Cilium's memory with the same history (61.6% with WireGuard). f 0.9.0 on the same VMs measured within 7% of 0.15.0 ([the comparison](#f-0150-against-upstream-cilium)).
 
-![TCP_RR p50 latency and TCP_CRR rate per path, f 0.9.0 against Cilium 1.20.5](img/cni-vs-cilium.png)
+![TCP_RR p50 latency and TCP_CRR rate per path, f 0.15.0 against Cilium 1.20.5](img/cni-vs-cilium-0.15.0.png)
 
 ### The clusters
 
@@ -677,3 +678,186 @@ Both encrypted the traffic: `cilium_wg0` and `f_wg` counted the tests' gigabytes
 - **The CPU figures include iperf3 and netperf**, as above.
 - **The WireGuard runs are one pair of clusters**, Cilium with Hubble on, and both at a ceiling that is neither CNI's.
 - **Cost:** two pairs of clusters for about 3 hours in all, 6 VMs at a time, about $9-10 of Compute Engine and GKE.
+
+### f 0.15.0 against upstream Cilium
+
+f 0.15.0 as released against upstream Cilium 1.20.5, measured on 2026-12-05 the way [0.9.0 was](#f-090-against-upstream-cilium): the same project, zone, machine type and node count, the same Cilium Helm values, two pairs of clusters, each pair measured at the same time, and the same runs, in the same order but on pair 2 ([below](#what-was-run-1)). Cilium 1.20.5 was still the latest stable release that day (1.21 was at 1.21.0-pre.5). f was installed the way a stranger installs it: `kubectl-f` from `git+https://github.com/einheitdev/f@v0.15.0#subdirectory=kubectl-f`, then `kubectl f install --platform gke`, which pulled `ghcr.io/einheitdev/f:0.15.0` and `f-compiler:0.15.0`. Raw results of every run: [`perf-data/cni-gke-cilium-2026-12-05.json`](perf-data/cni-gke-cilium-2026-12-05.json) (the labels below are the file's); harness and method as [above](#method).
+
+**The short version.** f was ahead of Cilium on one node on every cluster, with Hubble on or off: 12-23% more bandwidth in one stream, 18-19 against 21-22 µs per request, and 21-40% more connections a second than Cilium without Hubble (more than twice as many as with it). Across nodes both reached the VM's 16 Gb/s; f's median latency was lower in every comparison, by 1-11 µs (63-70 against 69-75 µs), and its connection rate was 4.7-16.9% higher than Cilium without Hubble and 14.5-52.5% higher than with it. f's p99 latency across nodes was lower on pair 1 (127-128 against 135-137 µs) and, on pair 2, higher in three runs (199-242 against 170 µs) and lower in a fourth (149 against 180): the 0.9.0 comparison's "lower p99 on every cluster" did not hold this time. f programmed Services in about half Cilium's time at every count. Memory depends on what happened to the pods before it is read; with the same history on both, f's pods used 37.3% of Cilium's on fresh installs, 34.5% after both were restarted, and 61.6% with WireGuard on both. With WireGuard on both, f had the lower latency and the higher connection rate, and a lower 64-byte UDP rate. A same-VM control of f 0.9.0 measured within 7% of 0.15.0, so the gap to the 0.9.0 numbers is the VMs, not the release.
+
+![TCP_RR p50 latency and TCP_CRR rate per path, f 0.15.0 against Cilium 1.20.5](img/cni-vs-cilium-0.15.0.png)
+
+#### The clusters
+
+As [for 0.9.0](#the-clusters-1), with three differences. GKE was 1.36.4-gke.2377003: 0.9.0's 1.36.4-gke.2377000 is no longer offered in the regular channel; the kernel (6.12.110) and containerd (2.2.7) were the same. f was installed with `kubectl f install --platform gke` rather than by hand from the manifest; it sets the same `routes: "0"`, `nodeports: "1"`, RFC 1918 `cluster-cidrs` and plugin directory. And the clusters carried the labels `purpose=f-bench,run=f-bench-0150`. All twelve VMs (four clusters of three) were Intel Cascade Lake.
+
+Cilium: `quay.io/cilium/cilium:v1.20.5`, `cilium-envoy:v1.39.6`, chart `cilium-1.20.5.tgz` from helm.cilium.io (sha256 `0c7592eb…1a21`, as the repository's index lists it), with exactly [0.9.0's values](#the-clusters-1). Its status on every cluster: `KubeProxyReplacement: True`, `Routing: Network: Native Host: Legacy`, `Masquerading: IPTables`.
+
+#### What was run
+
+| | f | Cilium | what |
+|---|---|---|---|
+| pair 1 | `f` | `cilium` | the full benchmark: every path, 21 and 101 policies, Services up to 4,000; Cilium as the guide installs it, Hubble on |
+| pair 1, then | `f-wireguard` | `cilium-wireguard` | WireGuard on both (`kubectl f install --platform gke --encryption wireguard`): across nodes and through the ClusterIP, every test, five runs |
+| pair 1, then | `f-0.9.0-control` | `cilium-hubble-off-sequential` | f 0.9.0 as released on f's VMs (after `kubectl f uninstall`, 0.9.0's manifest with gke.md's changes), and Cilium with `hubble.enabled=false` on Cilium's; same node and across nodes, three runs |
+| pair 2, new clusters | `f-round2-first` | `cilium-hubble-off-void` | Cilium installed with Hubble off. **Void on Cilium's side**: its client pod came up without iperf3 and netperf (every install attempt failed, and the harness let it go ready anyway), so every Cilium test failed. f's run is valid and kept, but had no partner |
+| pair 2, then | `f-round2b` | `cilium-hubble-on-round2` | Hubble turned on, same VMs; same node and across nodes, three runs |
+| pair 2, then | `f-round2` | `cilium-hubble-off` | Hubble off again, same VMs: pair 2's run, repeated in full at the same time on both; every path, 21 and 101 policies, five runs; no Services phase |
+| pair 2, then | `f-round2c` | `cilium-hubble-off-round2c` | both DaemonSets restarted, then same node and across nodes, three runs: the pods' memory after the same history on both |
+
+The void run is why pair 2 has Hubble on before Hubble off, the other way round from 0.9.0. The harness now checks for its tools before a pod goes ready (`SETUP` in `tests/perf/cni_bench.py`), so a failed install restarts the pod instead.
+
+#### Results
+
+Median (min-max) of five runs. Each pair's two columns are two clusters measured at the same time.
+
+**same node**
+
+| | f, pair 1 | Cilium, Hubble on, pair 1 | f, pair 2 | Cilium, Hubble off, pair 2 |
+|---|---|---|---|---|
+| TCP, 1 stream, Gb/s | 42.1 (37.1-42.8) | 36.1 (35.9-36.2) | 43.0 (33.7-43.4) | 35.0 (34.7-35.1) |
+| TCP, 8 streams, Gb/s | 168.2 (163.5-173.1) | 151.3 (150.6-155.2) | 177.4 (175.6-179.2) | 145.6 (140.8-151.6) |
+| TCP_RR p50, µs | 19 (19-19) | 21 (21-21) | 19 (18-19) | 22 (22-22) |
+| TCP_RR p99, µs | 30 (30-31) | 35 (35-36) | 30 (29-30) | 38 (36-39) |
+| TCP_CRR, conn/s | 16,159 (15,724-16,394) | 7,408 (7,354-7,507) | 16,559 (16,536-16,688) | 12,100 (11,941-12,286) |
+| UDP 64 B, kpps received | 726 (688-745) | 514 (501-530) | 725 (723-734) | 520 (507-522) |
+| UDP 64 B, loss % | 2.7 (2.6-3.1) | 1.6 (1.2-2.0) | 2.4 (2.3-3.3) | 1.9 (1.3-3.3) |
+
+**across nodes**
+
+| | f, pair 1 | Cilium, Hubble on, pair 1 | f, pair 2 | Cilium, Hubble off, pair 2 |
+|---|---|---|---|---|
+| TCP, 1 stream, Gb/s | 15.3 (15.3-15.5) | 15.4 (15.3-15.6) | 15.3 (15.2-15.3) | 15.2 (15.1-15.6) |
+| TCP, 8 streams, Gb/s | 15.7 (15.6-15.7) | 15.7 (15.7-15.7) | 15.7 (15.7-15.8) | 15.7 (15.7-15.8) |
+| TCP_RR p50, µs | 64 (63-69) | 75 (72-76) | 69 (66-79) | 74 (72-75) |
+| TCP_RR p99, µs | 128 (121-130) | 137 (136-141) | 242 (181-277) | 170 (165-188) |
+| TCP_CRR, conn/s | 5,679 (5,481-5,790) | 3,724 (3,694-3,759) | 4,863 (4,699-5,029) | 4,645 (4,488-4,683) |
+| UDP 64 B, kpps received | 887 (692-1,008) | 561 (468-774) | 924 (812-952) | 634 (556-677) |
+| UDP 64 B, loss % | 31.5 (21.9-51.4) | 46.3 (29.5-56.4) | 31.5 (29.4-32.6) | 39.2 (32.3-48.4) |
+
+**ClusterIP, backend on another node**
+
+| | f, pair 1 | Cilium, Hubble on, pair 1 | f, pair 2 | Cilium, Hubble off, pair 2 |
+|---|---|---|---|---|
+| TCP, 1 stream, Gb/s | 15.2 (15.1-15.4) | 15.3 (15.2-15.7) | 15.4 (15.3-15.4) | 15.3 (15.2-15.4) |
+| TCP, 8 streams, Gb/s | 15.7 (15.7-15.7) | 15.7 (15.7-15.8) | 15.7 (15.7-15.8) | 15.7 (15.6-15.7) |
+| TCP_RR p50, µs | 65 (63-69) | 75 (71-77) | 70 (65-73) | 74 (72-77) |
+| TCP_RR p99, µs | 123 (116-131) | 138 (136-139) | 198 (168-262) | 173 (169-194) |
+| TCP_CRR, conn/s | 5,515 (5,378-5,732) | 3,705 (3,636-3,731) | 4,772 (4,731-5,190) | 4,634 (4,499-4,760) |
+| UDP 64 B, kpps received | 960 (414-1,079) | 566 (285-735) | 818 (682-940) | 724 (632-796) |
+| UDP 64 B, loss % | 22.0 (17.2-66.7) | 46.5 (34.7-72.8) | 30.1 (25.5-45.4) | 31.0 (28.5-38.9) |
+
+**across nodes, 20 + 1 and 100 + 1 NetworkPolicies on the server**
+
+| | f, pair 1 | Cilium, Hubble on, pair 1 | f, pair 2 | Cilium, Hubble off, pair 2 |
+|---|---|---|---|---|
+| 21: TCP, 1 stream, Gb/s | 15.3 (15.3-15.5) | 15.2 (15.2-15.6) | 15.3 (15.1-15.4) | 15.1 (15.0-15.5) |
+| 21: TCP_RR p50, µs | 67 (66-69) | 73 (71-75) | 66 (62-71) | 74 (71-84) |
+| 21: TCP_RR p99, µs | 124 (119-129) | 138 (132-139) | 162 (147-196) | 186 (175-191) |
+| 21: TCP_CRR, conn/s | 5,670 (5,598-5,799) | 3,685 (3,644-3,692) | 5,160 (4,943-5,388) | 4,636 (4,496-4,749) |
+| 101: TCP, 1 stream, Gb/s | 15.4 (15.2-15.6) | 15.4 (15.2-15.5) | 15.4 (15.3-15.4) | 15.2 (15.1-15.4) |
+| 101: TCP_RR p50, µs | 63 (62-71) | 75 (73-76) | 65 (62-70) | 71 (69-73) |
+| 101: TCP_RR p99, µs | 117 (116-132) | 138 (136-142) | 158 (134-248) | 163 (137-175) |
+| 101: TCP_CRR, conn/s | 5,696 (5,617-5,736) | 3,679 (3,663-3,704) | 5,265 (4,916-5,587) | 4,958 (4,618-5,012) |
+
+Both CNIs enforced 21 and 101 policies as written on every cluster: the unlabelled pod refused, the client admitted. In force 6.4-6.8 s after the start of `kubectl apply` for 21 on f, 6.5-8.6 s on Cilium, and 16.7 s for 101 on f against 16.8-17.1 s, nearly all of it the API server's pace (`checks` in the file). Neither paid anything measurable for the policies.
+
+**CPU of the two nodes, cores (busy, of which softirq), less idle**
+
+| | f, pair 1 | Cilium, Hubble on, pair 1 | f, pair 2 | Cilium, Hubble off, pair 2 |
+|---|---|---|---|---|
+| across nodes, TCP 8 streams | 1.81 (1.13) | 2.36 (1.57) | 2.03 (1.17) | 2.35 (1.57) |
+| across nodes, TCP_CRR | 0.41 (0.29) | 2.36 (0.77) | 0.35 (0.24) | 0.50 (0.38) |
+| ClusterIP, TCP_CRR | 0.42 (0.29) | 2.29 (0.78) | 0.38 (0.28) | 0.51 (0.39) |
+| across nodes, UDP 64 B | 8.90 (4.69) | 8.21 (5.19) | 9.99 (5.33) | 9.45 (5.69) |
+
+**The CNI's own pods, per node**, working set in MiB after the datapath tests. It depends on what happened to the pods before it is read, for both CNIs, so the rows compare pods with the same history:
+
+| | f | Cilium | f's share |
+|---|---|---|---|
+| both freshly installed, pair 1 (Cilium with Hubble on) | 118 | 316 | 37.3% |
+| the same pods after 4,000 Services | 176 | 352 | 50.0% |
+| both DaemonSets restarted, pair 2 (`round2c`, Hubble off) | 39 | 113 | 34.5% |
+| both rolled to WireGuard, pair 1 | 101 | 164 | 61.6% |
+| pair 2's main run: f as installed, Cilium restarted to turn Hubble off | 120 | 122 | not a comparison |
+
+Each CNI's working set fell when its pods were restarted: f's from 118-120 to 39 (and f 0.9.0's, reinstalled on pair 1, was 41), Cilium's from 316 to 113-164. That is why the last row compares nothing. Why a restarted pod's working set is lower was not examined. GKE's kube-proxy used 18-20 MiB on both, and 113-117 after 4,000 Services, whose rules it writes. 0.9.0 measured 108 against 317 on fresh installs.
+
+**Service programming** (pair 1 only), seconds, median (min-max) of five:
+
+| | f | Cilium, Hubble on |
+|---|---|---|
+| no other Services: a new one, created to first connection | 0.31 (0.30-0.36) | 0.58 (0.33-0.58) |
+| no other Services: its selector changed, to the new backend | 0.13 (0.12-0.13) | 0.34 (0.33-0.42) |
+| 1,000 Services: a new one, created to first connection | 0.30 (0.30-0.31) | 0.58 (0.31-0.59) |
+| 1,000 Services: its selector changed, to the new backend | 0.12 (0.12-0.25) | 0.34 (0.11-0.44) |
+| 4,000 Services: a new one, created to first connection | 0.31 (0.31-0.31) | 0.60 (0.59-0.61) |
+| 4,000 Services: its selector changed, to the new backend | 0.14 (0.13-0.14) | 0.32 (0.30-0.47) |
+| batch up to 4,000 Services: start to the last one answering | 148.6 (3,000 created in 112.7) | 161.5 (3,000 created in 161.0) |
+
+The batch row is the API server's and the EndpointSlice controller's pace, not the CNI's: Cilium's cluster's API server took 161 s to accept the 3,000 Services, f's 113 s. While they were created and probed, f's pods used 0.22 of a core per node (0.35 with 0.9.0) and Cilium's 0.05. The 4-tuple collision check connected on every cluster.
+
+#### Hubble, and how much the clusters differ
+
+Cilium with Hubble on and off on both pairs' VMs, beside f on the same VMs. Pair 1's Hubble-off run was measured after its other runs, at the same time as f 0.9.0 rather than 0.15.0; pair 2's Hubble-on run at the same time as f 0.15.0. Median of five runs (the pair-1 Hubble-off, pair-2 Hubble-on and restart columns, and f beside them, of three):
+
+| | Cilium on, pair 1 | Cilium off, pair 1 | Cilium on, pair 2 | Cilium off, pair 2 | Cilium off, pair 2, restarted | f 0.15.0, pair 1 | f 0.9.0, pair 1 | f 0.15.0, pair 2 | f 0.15.0, pair 2, 2b | f 0.15.0, pair 2, restarted |
+|---|---|---|---|---|---|---|---|---|---|---|
+| same node: TCP, 1 stream, Gb/s | 36.1 | 36.9 | 35.1 | 35.0 | 35.0 | 42.1 | 41.5 | 43.0 | 40.9 | 43.1 |
+| same node: TCP_RR p50, µs | 21 | 21 | 22 | 22 | 22 | 19 | 19 | 19 | 19 | 18 |
+| same node: TCP_CRR, conn/s | 7,408 | 13,103 | 7,070 | 12,100 | 11,917 | 16,159 | 15,908 | 16,559 | 16,700 | 16,703 |
+| across nodes: TCP_RR p50, µs | 75 | 75 | 71 | 74 | 69 | 64 | 68 | 69 | 70 | 63 |
+| across nodes: TCP_RR p99, µs | 137 | 135 | 170 | 170 | 180 | 128 | 127 | 242 | 199 | 149 |
+| across nodes: TCP_CRR, conn/s | 3,724 | 4,952 | 3,565 | 4,645 | 4,604 | 5,679 | 5,605 | 4,863 | 4,083 | 5,383 |
+| across nodes: TCP_CRR, cores of the two nodes | 2.36 | 0.56 | 2.37 | 0.50 | 0.54 | 0.41 | 0.35 | 0.35 | 0.33 | 0.42 |
+
+- **Hubble cost Cilium a quarter to a half of its connection rate again, and about two cores.** On the same VMs, turning it off raised Cilium's TCP_CRR across nodes by 33% (pair 1) and 30% (pair 2), and on one node by 77% and 71%, and brought the two nodes' CPU during TCP_CRR down from 2.4 cores to 0.5-0.6. Latency and bandwidth hardly moved. As in 0.9.0, most of f's lead in connection rate over Cilium as installed is Hubble's cost.
+- **This time both pairs agree against Cilium without Hubble**, unlike 0.9.0's. On one node f was ahead on both: 42.1 and 43.0 against 36.9 and 35.0 Gb/s in one stream, 19 against 21-22 µs, and 15,908-16,703 against 11,917-13,103 connections a second (21-40% more; f 0.9.0's 15,908 on pair 1, measured at the same time as Cilium). Across nodes f's median latency was lower on both (63-69 against 69-75 µs) and its connection rate 4.7-16.9% higher (5,605 for f 0.9.0, measured at the same time, against 4,952 on pair 1; 4,863 and 5,383 against 4,645 and 4,604 on pair 2).
+- **f's p99 across nodes depended on the cluster.** On pair 1's VMs it was 127-128 µs, below Cilium's 135-137. On pair 2's it was 199-242 µs in three runs, above Cilium's 170, and through the ClusterIP 198 against 173; in a fourth, after both DaemonSets were restarted, 149 against Cilium's 180. Cilium's own p99 moved from 135-137 to 170-180 between the pairs. Whether pair 2's f VMs or f itself made the tail was not narrowed down: the CNIs were not swapped between the clusters. With the 21 and 101 policies on pair 2, f's p99 was lower again (162 against 186, 158 against 163 µs), on the same VMs a few minutes later.
+- **f 0.15.0 against f 0.9.0 on the same VMs**: within 7% on every bandwidth, latency and rate row (42.1 against 41.5 Gb/s, 19 against 19 µs and 16,159 against 15,908 connections a second on one node; 64 against 68 µs, 128 against 127 µs and 5,679 against 5,605 across nodes; 0.9.0 measured second, three runs). So the difference from [0.9.0's own numbers](#results-1) (30.8 Gb/s, 24 µs and 11,710 connections a second on one node; 81 µs, 176 µs and 4,115 across) is the VMs: these were faster for both CNIs, though f's numbers rose by more than Cilium's (one stream on one node: f 30.8 to 42.1 Gb/s, Cilium 33.3 to 36.1; connections a second across nodes: f 4,115 to 5,679, Cilium 2,959 to 3,724).
+
+#### WireGuard
+
+Pair 1, after its main runs, the same clusters with encryption on (Cilium with Hubble on, as in pair 1), median (min-max) of five:
+
+| | f | Cilium |
+|---|---|---|
+| across nodes: TCP, 1 stream, Gb/s | 1.9 (1.8-1.9) | 1.7 (1.7-1.7) |
+| across nodes: TCP, 8 streams, Gb/s | 1.8 (1.8-1.8) | 1.7 (1.7-1.7) |
+| across nodes: TCP_RR p50, µs | 187 (186-203) | 218 (206-226) |
+| across nodes: TCP_RR p99, µs | 350 (337-372) | 369 (357-381) |
+| across nodes: TCP_CRR, conn/s | 2,314 (2,259-2,323) | 1,825 (1,803-1,834) |
+| across nodes: UDP 64 B, kpps received | 118 (116-183) | 166 (110-169) |
+| across nodes: UDP 64 B, loss % | 72.3 (58.1-73.3) | 55.6 (55.2-70.6) |
+| ClusterIP: TCP, 1 stream, Gb/s | 1.9 (1.9-1.9) | 1.7 (1.7-1.7) |
+| ClusterIP: TCP_RR p50, µs | 186 (182-196) | 212 (199-224) |
+| ClusterIP: TCP_RR p99, µs | 350 (331-362) | 360 (354-379) |
+| ClusterIP: TCP_CRR, conn/s | 2,234 (2,182-2,288) | 1,825 (1,810-1,843) |
+| ClusterIP: UDP 64 B, kpps received | 119 (118-119) | 169 (108-170) |
+| across nodes, TCP 8 streams: cores of the two nodes (softirq) | 2.85 (1.40) | 2.99 (1.53) |
+| across nodes, TCP_CRR: cores of the two nodes (softirq) | 0.98 (0.65) | 2.00 (0.88) |
+
+Both encrypted the traffic: during the runs `f_wg` on f's server node had received 40 GB and `cilium_wg0` on Cilium's 36 GB. Pods' MTU was 1400 on f and 1460 on Cilium, as in 0.9.0.
+
+- **Both again hit a ceiling far below 16 Gb/s**, 1.7-1.9 Gb/s with one stream and with eight (1.5-1.6 in 0.9.0, on other VMs). f's was 0.1-0.2 Gb/s higher.
+- **f's latency was lower this time**: 187 against 218 µs at the median across nodes, 186 against 212 through the ClusterIP (14% and 12% lower), with level p99s, and 26.8% (across nodes) and 22.4% (ClusterIP) more connections a second. In 0.9.0 f's median had been 13-19% higher than Cilium's.
+- **f received fewer 64-byte UDP datagrams through WireGuard**: 118-119 against 166-169 thousand a second, 29-30% fewer, with more lost (72% against 56%). It was the same in 0.9.0 through the ClusterIP (113 against 166) and level across nodes. Where those datagrams are lost was not examined.
+
+#### Where f loses
+
+- **p99 latency across nodes on pair 2**: 199-242 µs in three runs against Cilium's 170, and 198 against 173 through the ClusterIP; a fourth run there, after restarts, had f lower (149 against 180), and so did pair 1 (128 against 137). Not narrowed down to the VMs or to f.
+- **Small UDP datagrams through WireGuard**: 29-30% fewer received, 72% lost against 56%.
+- **The share of 64-byte UDP lost on one node**: 2.4-3.2% against 1.5-1.9%, while f delivered 724-726 against 508-526 thousand a second.
+- **Its agent's CPU while Services change**: 0.22 of a core per node while 3,000 Services were created, against Cilium's 0.05. Each one was still programmed in half the time.
+- **Memory with WireGuard on**: 61.6% of Cilium's, against 34.5-37.3% without, and 50.0% after 4,000 Services.
+
+#### Caveats
+
+- **Two pairs of clusters on one evening**, 18:55-22:30 UTC, each pair at the same time; the controls each a few minutes after their pair's runs. The ranges are five (or three) repetitions'. The spread between clusters is not in them.
+- **Pair 2's order differs from 0.9.0's** because of the void run: Hubble on was measured before Hubble off on pair 2, on the same VMs and pods, and f's pair-2 numbers in the main tables are from the repeat (`f-round2`); the first run (`f-round2-first`) is in the file. Its same-node bandwidth, latency and rate rows matched the repeat within 3%; across nodes its connection rates were lower (3,844-4,272 against 4,772-5,265) and its p99s with policies higher (295-297 against 158-162 µs), on the same VMs an hour earlier.
+- **One flow at a time**, except the eight-stream throughput, as [above](#caveats).
+- **Cilium untuned beyond its GKE guide**, as in 0.9.0: BPF host routing off (`Host: Legacy`), iptables masquerade. f untuned too.
+- **GKE's kube-proxy ran on both**, writing its rules; the CNI translated the benchmark's Services first.
+- **The CPU figures include iperf3 and netperf**, as above.
+- **The f 0.9.0 control** was installed after `kubectl f uninstall` of 0.15.0, with the kube-system pods that use the pod network recreated, and measured after Cilium had been switched to Hubble off; its memory (41 MiB) is a reinstalled pod's, comparable only with other restarted pods (the memory table above).
+- **Cost:** two pairs of clusters in all (pair 1 18:48-20:28 UTC, pair 2 20:28-22:35, from the first create to the last delete: 3 h 46 min), 6 VMs at a time, about $10-11 of Compute Engine and GKE at list price.

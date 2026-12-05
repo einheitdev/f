@@ -48,10 +48,12 @@ A blocklist written as one table lookup costs the same at 1,000 prefixes as at 5
 
 On Google Kubernetes Engine, with a harness that runs against any cluster's kubeconfig (`tests/perf/cni_bench.py`), every run's raw result in `docs/perf-data/`.
 
-**f 0.9.0 against upstream Cilium 1.20.5**, two pairs of clusters, each pair measured at the same time: f had a lower p99 latency across nodes, a third of the memory and faster Service programming on every cluster. Its higher connection rate was mostly Cilium's Hubble, on by default; with Hubble off the two clusters disagreed by more than the CNIs did, so which datapath is faster is not settled. [The comparison](performance.md#f-090-against-upstream-cilium), with [where f loses](performance.md#where-f-loses).
+**f 0.15.0 against upstream Cilium 1.20.5**, as released, two pairs of clusters, each pair measured at the same time: f was faster on one node on every cluster, with Hubble on or off (12-23% more bandwidth in one stream, 21-40% more connections a second than Cilium without Hubble). Across nodes it had the lower median latency and a 4.7-16.9% higher connection rate than Cilium without Hubble; against Cilium as installed, with Hubble on, 14.5-52.5% higher. Its p99 latency across nodes was higher in three of four runs on one pair of clusters. It programmed Services in about half the time, and its pods used 34.5-37.3% of Cilium's memory with the same history (61.6% with WireGuard). [The comparison](performance.md#f-0150-against-upstream-cilium), with [where f loses](performance.md#where-f-loses-1).
 
-<Chart src={require('./img/cni-vs-cilium.png').default}
-       alt="TCP_RR p50 latency and TCP_CRR rate per path, f 0.9.0 against Cilium 1.20.5" />
+<Chart src={require('./img/cni-vs-cilium-0.15.0.png').default}
+       alt="TCP_RR p50 latency and TCP_CRR rate per path, f 0.15.0 against Cilium 1.20.5" />
+
+**f 0.9.0 against the same Cilium**, two days earlier on other VMs: a lower p99 latency across nodes, a third of the memory and faster Service programming on every cluster; with Hubble off the two clusters disagreed by more than the CNIs did ([the comparison](performance.md#f-090-against-upstream-cilium), [where f lost](performance.md#where-f-loses)).
 
 **f 0.8.1 against GKE's own datapaths**, Dataplane V2 and Calico, on three identical clusters: lower pod-to-pod latency and a higher connection rate ([Results](performance.md#results)).
 

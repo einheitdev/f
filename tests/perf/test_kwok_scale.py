@@ -176,7 +176,8 @@ def test_manifest_turns_wireguard_on():
   assert "encryption: wireguard\n" in text
   assert 'api-host: "172.20.0.2"\n  api-port: "6443"\n' in text
   assert "image: img:1" in text and "image: comp:1" in text
-  assert "ghcr.io/einheitdev" not in text
+  # The manifest's comments name the registry; no image may.
+  assert "image: ghcr.io/einheitdev" not in text
 
 def test_report_renders_a_step():
   """The report has a column per step and survives missing parts."""

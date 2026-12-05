@@ -2,6 +2,8 @@
 
 import json
 import pathlib
+import shutil
+import subprocess
 import sys
 
 import pytest
@@ -179,6 +181,29 @@ def test_manifests():
   # The policies select srv-cross only.
   policy = cb.policies(1)["items"][0]["spec"]["podSelector"]["matchLabels"]
   assert matching(policy) == ["srv-cross"]
+
+def test_setup_refuses_to_go_ready_without_its_tools(tmp_path):
+  """A pod whose install failed exits before /tmp/ready; with every tool
+  on PATH it goes on."""
+  script = cb.bench_pod("x", "n", {}, serve=False)["spec"]["containers"][
+      0]["command"][2]
+  start = script.index("command -v")
+  assert start < script.index("touch /tmp/ready")
+  check = "set -e; " + script[start:].split(";")[0] + "; echo ready"
+  bash = shutil.which("bash")
+
+  def run():
+    return subprocess.run([bash, "-c", check], env={"PATH": str(tmp_path)},
+                          capture_output=True, text=True, check=False)
+
+  r = run()
+  assert r.returncode != 0 and "ready" not in r.stdout
+  for tool in ("netperf", "netserver", "iperf3", "python3", "ip"):
+    stub = tmp_path / tool
+    stub.write_text("#!/bin/sh\n")
+    stub.chmod(0o755)
+  r = run()
+  assert r.returncode == 0 and r.stdout == "ready\n"
 
 def test_policies():
   """count non-matching policies and the client's, all on the server."""
