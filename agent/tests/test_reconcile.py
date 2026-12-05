@@ -339,11 +339,11 @@ def test_table_files_read_both_forms(tmp_path):
     "5/300/tcp/80": None, "5/*/tcp": None, "16/7/udp/8080-8087": None,
     "5/300/udp/53": None, "5/*/any": None}
 
-def _attempt(paths, version):
+def _attempt(paths, version, attempts=1):
   """fd's bundle guard began to start `version` and never armed it."""
   with open(os.path.join(paths.compiled_dir, reconcile.ATTEMPT_RECORD),
             "w", encoding="utf-8") as fh:
-    json.dump({"version": version, "attempts": 1, "first_s": 1,
+    json.dump({"version": version, "attempts": attempts, "first_s": 1,
                "last_s": 1, "last_error": ""}, fh)
 
 def test_bootstrap_keeps_an_armed_policy_and_restages_one_never_armed(env):
@@ -367,6 +367,13 @@ def test_bootstrap_keeps_an_armed_policy_and_restages_one_never_armed(env):
   _attempt(paths, second)
   assert not rec.bootstrap(empty)
   assert len(compiled) == 2
+  # Until fd's guard quarantines it: a cause outside the bundle (Cilium's
+  # socket load balancer, cleaned up since) must not hold it for good.
+  _attempt(paths, second, attempts=reconcile.GUARD_ATTEMPTS)
+  rec.now = lambda: datetime.datetime(2031, 1, 1)
+  assert rec.bootstrap(empty)
+  assert os.readlink(os.path.join(paths.compiled_dir, "current")) != second
+  assert len(compiled) == 3
 
 def test_bootstrap_keeps_a_policy_loaded_at_runtime(env):
   # The upgrade from 0.8.2 (the 0.9.0 release check): fd moved
@@ -407,3 +414,17 @@ def test_failed_start_reads_only_a_record_naming_the_version(tmp_path):
   assert not reconcile.failed_start(d, "v1")
   (tmp_path / reconcile.ATTEMPT_RECORD).write_text("[1]")
   assert not reconcile.failed_start(d, "v1")
+
+def test_start_attempts_counts_the_records_attempts(tmp_path):
+  d = str(tmp_path)
+  assert reconcile.start_attempts(d, "v1") == 0
+  (tmp_path / reconcile.ATTEMPT_RECORD).write_text(
+    '{"version": "v1", "attempts": 2}')
+  assert reconcile.start_attempts(d, "v1") == 2
+  assert reconcile.start_attempts(d, "v2") == 0
+  # A record without a count is one attempt.
+  (tmp_path / reconcile.ATTEMPT_RECORD).write_text('{"version": "v1"}')
+  assert reconcile.start_attempts(d, "v1") == 1
+  (tmp_path / reconcile.ATTEMPT_RECORD).write_text(
+    '{"version": "v1", "attempts": "x"}')
+  assert reconcile.start_attempts(d, "v1") == 0
