@@ -13,7 +13,7 @@ f is one eBPF datapath and one policy language, FWL, behind two doors:
 - **Bans and rate limits learned in the datapath.** A source that crosses a rate is remembered in a kernel table and refused from then on, with nothing in userspace on the packet path.
 - **Measured lighter than Cilium.** Against upstream Cilium 1.20.5 on GKE, f used a third of the memory, had a lower p99 latency across nodes, and programmed Services faster, on every cluster. Which datapath is faster overall is not settled: the clusters differed by more than the CNIs did. [The comparison](docs/performance.md#f-090-against-upstream-cilium), with what f does worse.
 
-It replaces the CNI and kube-proxy: pod networking, NetworkPolicy, Services of every type, masquerade, IPv4 and IPv6, and WireGuard between nodes. What it does not do that Cilium does: L7 (HTTP-aware) policy, Gateway API and Ingress, BGP, cluster mesh, and a flow UI like Hubble's ([what is not done yet](docs/kubernetes.md#not-done-yet)). Upstream conformance, passed / failed: kind with 0.14.0, GKE and EKS with 0.11.0 ([conformance.md](docs/conformance.md)):
+It replaces the CNI and kube-proxy: pod networking, NetworkPolicy, Services of every type, masquerade, IPv4 and IPv6, and WireGuard between nodes. What it does not do that Cilium does: L7 (HTTP-aware) policy, Gateway API and Ingress, BGP, cluster mesh, and a flow UI like Hubble's ([what is not done yet](docs/kubernetes.md#not-done-yet)). Upstream conformance, passed / failed: kind with 0.15.0, GKE and EKS with 0.11.0 ([conformance.md](docs/conformance.md)):
 
 | suite | kind | GKE | EKS |
 |---|---|---|---|

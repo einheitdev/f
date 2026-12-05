@@ -44,6 +44,26 @@ Everything else in scope runs, including the specs for limits f documents, so th
 
 ## Results
 
+Run 2026-12-05, the 0.15.0 release check with [releasing.md](releasing.md) and `tests/e2e/release_check.py` (`--helm`, **`-j 1`**: two conformance clusters at once left 1.6 GB free on the workstation's `/var`, and the upgrade jobs would have taken it under the run's 1.5 GB floor, so every job ran alone): master at `38f2448` (XDP NodePort acceleration, newcomer pass 4: switching from Cilium, crash causes in `kubectl f status`, `kubectl f sysdump`, settings checked everywhere, the agent-not-ready taint, log level, the chart's platform values and monitoring) with the version set to 0.15.0 (branch `rel0150`), Kubernetes v1.37.0, no kube-proxy, with **images built as the release workflow builds them** (`ci/build.py image`, amd64), `f:0150rc` and `f-compiler:0150rc`.
+
+| cluster | NetworkPolicy | Services | DualStack |
+|---|---|---|---|
+| `--dual-stack` | 46/0 | 47/0 | 22/0 |
+| `--dual-stack --routing tunnel` | 46/0 | 47/0 | 22/0 |
+| `--ipv6-only` | 46/0 | 47/0 | – |
+| `--dual-stack --routing tunnel --encryption wireguard` | 46/0 | 47/0 | 22/0 |
+| `--dual-stack --set nodeport-mode=dsr` | 46/0 | 47/0 | 22/0 |
+
+Skipped as below (SCTP, `[Disruptive]`, three schedulable nodes). Every spec passed on the first run. On the natively routed and the WireGuard clusters every agent ran with `F_VERIFY_INCREMENTAL=1`: 4,647 incremental passes compared with a full translation (2,310 and 2,337), none differed. On the `nodeport-mode=dsr` cluster `kind_dsr.py` passed 5/5 after the suites. `nodeport-acceleration` was left off: on kind the uplink is a veth, which `fd` keeps on the tc path.
+
+The kind scripts on the same images, every job passing on its first run: `kind_cni` 9/9, `kind_dualstack` 16/16, `kind_encap` 9/9, `kind_flows` 7/7, `kind_fqdn` 10/10, `kind_loadbalancer` 10/10, `kind_masq` 9/9 and with `--dual-stack` 17/17, `kind_observe` 7/7, `kind_services` 9/9, `kind_socklb` 7/7 natively and 7/7 with `--routing tunnel`, `kind_firewall` 7/7, and `kind_ops`: `kubectl f install` single-stack (8 passed, 2 skipped), dual-stack (10, 1) and with WireGuard (9, 1), and `helm install` of `deploy/helm/f` single-stack (8, 2) and dual-stack (10, 1) with the documented line for a cluster without kube-proxy, and beside kube-proxy (8, 2).
+
+**Upgrade from 0.14.0** (`kind_upgrade.py --from 0.14.0`): 0.14.0's manifest and the released images, then this tree's manifest with the images above, under six streams (ClusterIP, the backend pod's address and a NodePort from a container on kind's network, both families). Natively routed: roll 28.5 s, longest gap in every stream 0.1 s, no stream dropped, all 1,782 new connections from the roll on answered, the other pod's 452 probes all refused, a half-closed connection sent 8 MiB after 75 s quiet across the upgrade, a new Service answered in both families. With `routing: tunnel` and `encryption: wireguard`: roll 27.5 s, longest gap 0.11 s, no drops, 1,770 new connections answered, 472 probes refused, both nodes `wireguard-handoff: on`, 30 s of the worker's wire 6,800 WireGuard datagrams of 6,847 and no stream byte in the clear. The roll took as long as 0.14.0's (27.7 s and 27.9 s).
+
+**The quickstart.** [quickstart-kind.md](quickstart-kind.md) as written (`kind_quickstart.py`), its blocks with this tree's kubectl-f and the images above tagged `ghcr.io/einheitdev/f:0.15.0` and `f-compiler:0.15.0`, run alone first as releasing.md says: once to update the page to 0.15.0's output (the `settings:` line `kubectl f status` now prints under its table, in each of the four status blocks), then every block as written (20 blocks; the two using `sudo` are skipped by design).
+
+### Earlier: the 0.14.0 release check
+
 Run 2026-12-05, the 0.14.0 release check with [releasing.md](releasing.md) and `tests/e2e/release_check.py` (`-j 2`, `--helm`): master at `fdac18b` (newcomer pass 3, link-local IPv6 not a policy drop, IPv4-only pods without IPv6, drops naming `init` and FQDNPolicies) with the version set to 0.14.0 (branch `rel0140`), Kubernetes v1.37.0, no kube-proxy, with **images built as the release workflow builds them** (`ci/build.py image`, amd64), `f:0140rc` and `f-compiler:0140rc`.
 
 | cluster | NetworkPolicy | Services | DualStack |
