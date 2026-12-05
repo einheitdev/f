@@ -58,7 +58,7 @@ The specifications are the reference, and stay the authority on meaning: [FWL_V0
 
 - [IPV6_STANCE.md](IPV6_STANCE.md) — what `off`, `ra` and `full` mean per zone, and why `full` is refused today.
 - [PKT_V01_SPEC.md](PKT_V01_SPEC.md), [PKT_V02_SPEC.md](PKT_V02_SPEC.md) — the `.pkt` test-case format the [three oracles](glossary.md#the-three-oracles) run.
-- `RELEASE_v<version>.md` — each release's notes.
+- `RELEASE_v<version>.md` — each release's notes; [CHANGELOG.md](../CHANGELOG.md) has the short list across releases.
 
 ## Working on f
 
