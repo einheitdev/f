@@ -13,7 +13,8 @@ namespaces of their own.
   1. ADD for three pods: each gets an address from the podCIDR, a /32
      route on the node, its gateway's permanent neighbour entry, and an
      endpoint in `fd` under the `init` identity -- through which only
-     the node reaches it;
+     the node reaches it; IPv6 is off on both ends of an IPv4 pod's
+     veth, which has no IPv6 address at all, and on nothing else;
   2. the agent relabels them from f-cni's records: pod -> pod connects;
   3. a NetworkPolicy (be accepts tcp/80 from app=fe only) is table
      writes to the policy tables and NO compile: fe -> be:80 connects,
@@ -34,7 +35,8 @@ namespaces of their own.
      /128, the fe80::1 gateway's permanent neighbour and the default via
      it and no IPv4 at all; the node a /128 route and a permanent
      neighbour; `fd` an endpoint with the IPv6 address alone; the record
-     no `address`; CHECK passes; DEL removes the veth and frees it.
+     no `address`; IPv6 is on at both ends of the veth; CHECK passes;
+     DEL removes the veth and frees it.
 
 Needs root, and fwl with clang. Attaches to nothing outside the
 namespaces it creates.
@@ -179,6 +181,12 @@ def build_node():
     sh("ip", "netns", "exec", NODE, "sysctl", "-qw",
        f"net.ipv4.conf.{key}.rp_filter=0")
 
+def disable_ipv6(ns, ifname):
+  """`ifname`'s disable_ipv6 in `ns`, or "" when unreadable."""
+  return sh("ip", "netns", "exec", ns, "cat",
+            f"/proc/sys/net/ipv6/conf/{ifname}/disable_ipv6",
+            check=False).stdout.strip()
+
 def add_pod_ns(pod):
   sh("ip", "netns", "add", f"fcni-{pod}")
 
@@ -253,6 +261,8 @@ def check_ipv6_only(cni, world, work, results):
                   check=False).stdout if addr6 else ""
   node_neigh = sh("ip", "-6", "-n", NODE, "neigh", "show", addr6,
                   check=False).stdout if addr6 else ""
+  # A pod with IPv6 keeps it on at both ends.
+  on6 = (disable_ipv6("fcni-v6", "eth0"), disable_ipv6(NODE, host))
   listed = {r["endpoint"]: r for r in
             world.fd.endpoint_list().get("endpoints", [])}
   attached = listed.get(host, {}).get("addrs")
@@ -273,11 +283,13 @@ def check_ipv6_only(cni, world, work, results):
     and "via fe80::1" in route and f"dev {host}" in node_route
     and "PERMANENT" in node_neigh and attached == [addr6]
     and "address" not in record and record.get("address6") == addr6
-    and chk == 0 and del_code == 0 and gone and freed and detached,
+    and on6 == ("0", "0") and chk == 0 and del_code == 0 and gone
+    and freed and detached,
     f"add={code} ips={ips} pod4={pod4!r} neigh={neigh.strip()!r} "
     f"default={route.strip()!r} node_route={node_route.strip()!r} "
     f"node_neigh={node_neigh.strip()!r} fd_addrs={attached} "
-    f"record={sorted(record)} check={chk} {chk_out.get('msg', '')} "
+    f"record={sorted(record)} disable_ipv6={on6} "
+    f"check={chk} {chk_out.get('msg', '')} "
     f"del={del_code} veth_gone={gone} freed={freed} detached={detached}")
 
 def run(results):
@@ -324,6 +336,15 @@ def run(results):
     route = sh("ip", "-n", "fcni-fe", "route", "show", "default").stdout
     host_route = sh("ip", "-n", NODE, "route", "get",
                     addrs.get("be", "0.0.0.0")).stdout
+    # An IPv4 pod's veth: IPv6 off at both ends, so no link-local
+    # address; the node's other interfaces as they were.
+    fe_host = adds["fe"][1].get("interfaces", [{}])[0].get("name", "")
+    no6 = {"pod": disable_ipv6("fcni-fe", "eth0"),
+           "host": disable_ipv6(NODE, fe_host),
+           "uplink": disable_ipv6(NODE, "eth0"),
+           "all": disable_ipv6(NODE, "all")}
+    fe_addrs6 = sh("ip", "-6", "-n", "fcni-fe", "addr", "show", "dev",
+                   "eth0").stdout.strip()
     servers = [start_server(p) for p in ("fe", "be", "other")]
     # The agent's first pass: the node's own address is `host` now, and
     # the pods, unknown to the API so far, stay `init`.
@@ -339,8 +360,11 @@ def run(results):
                               addrs.values())
       and len(listed) == 3 and inits == [ids.INIT] * 3
       and "PERMANENT" in neigh and "169.254.1.1" in route
-      and "dev f" in host_route and node_reach and not pod_reach,
+      and "dev f" in host_route and node_reach and not pod_reach
+      and no6 == {"pod": "1", "host": "1", "uplink": "0", "all": "0"}
+      and not fe_addrs6,
       f"addrs={addrs} idents={inits} neigh={neigh.strip()!r} "
+      f"disable_ipv6={no6} fe_addrs6={fe_addrs6!r} "
       f"default={route.strip()!r} node->be={node_reach} "
       f"fe->be(init)={pod_reach}")
 

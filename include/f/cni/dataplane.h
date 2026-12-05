@@ -33,6 +33,14 @@
 /// isolate stands between the node and its pod. An IPv6-only node's
 /// pod has the IPv6 half alone: no IPv4 address, gateway, route or
 /// neighbour entry, and no /32 on the node.
+///
+/// **No IPv6**, on an IPv4-only node (or with `ipv6: "0"`): IPv6 is
+/// turned off on both ends of the veth (`disable_ipv6`), before the
+/// pod's end comes up and so before the pair has a carrier. Neither
+/// end gets a link-local address, so nothing crosses the veth that the
+/// pod's IPv4-only policy would drop as noise: no duplicate-address
+/// detection, multicast listener report or router solicitation. This
+/// is what Calico's plugin does.
 
 #ifndef INCLUDE_F_CNI_DATAPLANE_H_
 #define INCLUDE_F_CNI_DATAPLANE_H_
@@ -112,6 +120,13 @@ class Dataplane {
   virtual auto AddHostRoute6(const std::string& host_ifname,
                              const Ipv6& address, const MacText& pod_mac)
       -> std::expected<void, std::string> = 0;
+  /// Turn IPv6 off on `ifname`: inside `netns`, or in the node's
+  /// namespace when `netns` is empty. Nothing but that interface is
+  /// touched. False, and nothing done, when the kernel has no IPv6 at
+  /// all (`/proc/sys/net/ipv6` is missing).
+  virtual auto DisableIpv6(const std::string& netns,
+                           const std::string& ifname)
+      -> std::expected<bool, std::string> = 0;
   /// Delete a link in the node's namespace (the peer goes with it).
   /// False when there was none.
   virtual auto DeleteLink(const std::string& ifname)
@@ -124,6 +139,14 @@ class Dataplane {
 /// rtnetlink and setns(2). Needs CAP_NET_ADMIN and CAP_SYS_ADMIN (for
 /// setns), which a CNI plugin run by the container runtime has.
 auto MakeLinuxDataplane() -> std::unique_ptr<Dataplane>;
+
+/// `DisableIpv6`'s write, against `proc_sys` (`/proc/sys`, or a tree of
+/// its shape in a test) as the calling thread's namespace sees it:
+/// `1` into `net/ipv6/conf/<ifname>/disable_ipv6`. False when
+/// `net/ipv6` is missing; an error for a name that is not an
+/// interface's or a file that cannot be written.
+auto WriteDisableIpv6(const std::string& proc_sys, const std::string& ifname)
+    -> std::expected<bool, std::string>;
 
 }  // namespace f::cni
 
