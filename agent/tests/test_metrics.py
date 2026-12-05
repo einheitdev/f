@@ -3,6 +3,7 @@ from the agent, the reconciler's counts, and the HTTP server itself."""
 
 import http.client
 import json
+import os
 import pathlib
 import re
 import socket
@@ -104,7 +105,9 @@ def test_render_of_nothing_is_empty():
 
 def test_every_name_is_f_prefixed_and_every_counter_ends_in_total():
   for name, (kind, help_text) in metrics.CATALOGUE.items():
-    assert name.startswith("f_"), name
+    # But the agent's own process series, by the names every exporter
+    # gives them.
+    assert name.startswith(("f_", "process_")), name
     assert (kind == "counter") == name.endswith("_total"), name
     assert help_text.endswith("."), name
 
@@ -496,3 +499,57 @@ def test_the_port_defaults_and_follows_the_environment(monkeypatch):
   assert agent.build_parser().parse_args([]).metrics_port == 9890
   monkeypatch.setenv("F_METRICS_PORT", "9123")
   assert agent.build_parser().parse_args([]).metrics_port == 9123
+
+# -- processes ---------------------------------------------------------------
+
+STAT = ("42 (f-agent (x)) S 1 42 42 0 -1 4194560 100 0 0 0 250 150 0 0 20 "
+        "0 4 0 1000 123456789 300 18446744073709551615")
+
+def test_a_stat_line_is_read_past_its_command_name():
+  got = metrics.parse_stat(STAT, ticks=100, page=4096, btime=1.7e9)
+  assert got == {"cpu": 4.0, "rss": 300 * 4096, "vsize": 123456789.0,
+                 "start": 1.7e9 + 10}
+  assert metrics.parse_stat("nonsense", 100, 4096, 0) == {}
+
+def test_the_process_series(tmp_path):
+  files = {"/p/self/stat": STAT, "/p/stat": "cpu 1 2\nbtime 1700000000\n",
+           "/p/self/limits": "Limit Soft Hard Units\nMax open files "
+           "      1048576              1048576              files\n"}
+  got = {s.name: s.value for s in metrics.process_samples(
+    "/p", read=files.__getitem__, listdir=lambda _p: ["0", "1", "2"])}
+  assert got["process_resident_memory_bytes"] == 300 * os.sysconf(
+    "SC_PAGE_SIZE")
+  assert got["process_open_fds"] == 3
+  assert got["process_max_fds"] == 1048576
+  assert got["process_start_time_seconds"] > 1700000000
+  # And of this very process, rendered.
+  text = metrics.render(metrics.process_samples())
+  assert "process_resident_memory_bytes" in text
+  assert "process_cpu_seconds_total" in text
+
+def test_no_proc_is_no_series():
+  def missing(_path):
+    raise OSError("no /proc")
+  assert metrics.process_samples(read=missing) == []
+
+def test_fds_process_facts_are_its_own_series():
+  got = {s.name: s.value for s in metrics.fd_status_samples(
+    {"fd_version": "0.15.0", "process": {
+      "cpu_seconds": 1.5, "resident_bytes": 17 << 20, "virtual_bytes": 1,
+      "start_time_s": 1.7e9, "open_fds": 12}})}
+  assert got["f_fd_process_resident_memory_bytes"] == 17 << 20
+  assert got["f_fd_process_open_fds"] == 12
+  # An older fd says nothing of it.
+  assert not any(n.startswith("f_fd_process") for n in (
+    s.name for s in metrics.fd_status_samples({"fd_version": "0.14.0"})))
+
+def test_the_agents_info_names_its_version(tmp_path):
+  from f_agent import status
+  sha = tmp_path / "GIT_SHA"
+  sha.write_text("abc123def456\n")
+  assert status.agent_git_sha(str(sha)) == "abc123def456"
+  assert status.agent_git_sha(str(tmp_path / "none")) == ""
+  stats = metrics.AgentStats()
+  stats.info = {"node": "n1", "version": "0.15.0", "git_sha": "abc"}
+  text = metrics.render(stats.samples())
+  assert 'f_agent_info{git_sha="abc",node="n1",version="0.15.0"} 1' in text

@@ -1942,6 +1942,9 @@ auto GetFullState(const Engine& e) -> nlohmann::json {
   j["fd_git_sha"] = kGitSha;
   j["fd_build_type"] = kBuildType;
   j["uptime_s"] = CurrentTimeS() - e.start_time_s;
+  // What fd costs the node (CPU, memory, descriptors): f-agent exports
+  // it as f_fd_process_*, since fd serves no metrics of its own.
+  j["process"] = SelfProcessJson();
   // What is running, not what someone believes they set. A level
   // raised to catch a fault is worth nothing if nobody can
   // confirm it is still raised.

@@ -26,11 +26,28 @@ def test_the_package_carries_this_releases_manifest():
   assert __version__ == (REPO / "VERSION").read_text().strip()
 
 def test_nothing_set_is_the_manifest_without_the_wireguard_init():
+  # And with every f-cni-config key, "" for the default.
   want = render.load()
   spec = ds(want)["spec"]["template"]["spec"]
   spec["initContainers"] = [c for c in spec["initContainers"]
                             if c["name"] != "wireguard"]
-  assert render.render(render.Settings()) == want
+  got = render.render(render.Settings())
+  data = render.find(got, "ConfigMap", "f-cni-config")["data"]
+  assert all(data.pop(k) == "" for k in render.CONFIG_KEYS)
+  assert got == want
+def test_a_bad_value_is_refused_with_its_key():
+  with pytest.raises(ValueError, match='routing: "tunel" is not native '
+                     'or tunnel'):
+    render.render(render.Settings(config={"routing": "tunel"}))
+  with pytest.raises(ValueError, match='mtu: "1500b" is not a number'):
+    render.helm_values(render.Settings(config={"mtu": "1500b"}))
+
+def test_the_keys_are_the_agents():
+  # kubectl_f/configspec.py is the agent's file, through a link.
+  link = REPO / "kubectl-f" / "kubectl_f" / "configspec.py"
+  assert link.is_symlink() and link.resolve() == (
+    REPO / "agent" / "f_agent" / "configspec.py")
+  assert render.CONFIG_KEYS[-1] == "log-level"
 
 def test_every_image_is_this_release():
   for name, image in images(render.load()).items():

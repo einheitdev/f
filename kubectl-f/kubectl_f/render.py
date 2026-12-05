@@ -14,19 +14,13 @@ import dataclasses
 
 import yaml
 
+from kubectl_f import configspec
 from kubectl_f import manifest_text
 
 # The f-cni-config keys, the chart's list too
-# (deploy/helm/f/templates/_helpers.tpl).
-CONFIG_KEYS = (
-  "api-host", "api-port", "socket-lb", "nodeports", "nodeport-mode",
-  "nodeport-acceleration", "masquerade", "cluster-cidrs", "masquerade6",
-  "routing", "encryption",
-  "wireguard-port", "routes", "mtu", "ipv6", "pod-cidr-pool",
-  "pod-cidr-size", "proxy-healthz", "metrics-port", "metrics-address",
-  "drop-events", "flow-records", "flow-sample", "flow-otlp-endpoint",
-  "services-max", "dns-service", "dns-upstream",
-  "fqdn-ttl-min", "fqdn-ttl-max")
+# (deploy/helm/f/templates/_helpers.tpl), and what each may hold
+# (configspec.py, the agent's own table).
+CONFIG_KEYS = configspec.KEYS
 
 REPOSITORY = "ghcr.io/einheitdev/f"
 COMPILER_REPOSITORY = "ghcr.io/einheitdev/f-compiler"
@@ -49,11 +43,16 @@ class Settings:
   ready_taint: str = None
 
   def check(self):
-    """Raise ValueError for a key that is not an f-cni-config key."""
+    """Raise ValueError for a key that is not an f-cni-config key, or a
+    value the agent would refuse (configspec.py)."""
     unknown = sorted(set(self.config) - set(CONFIG_KEYS))
     if unknown:
       raise ValueError(f"not f-cni-config keys: {', '.join(unknown)} "
                        f"(the keys: {', '.join(CONFIG_KEYS)})")
+    bad = configspec.problems({k: v for k, v in self.config.items()
+                               if v is not None})
+    if bad:
+      raise ValueError("f-cni-config " + "; ".join(bad))
 
 def load(text=None):
   """The manifest's objects, in order."""
@@ -109,6 +108,12 @@ def render(settings, objects=None):
   for key, value in settings.config.items():
     if value is not None:
       data[key] = str(value)
+  # Every key, "" where it is the agent's default, as the chart renders
+  # it: a key an earlier install set and this one does not is then
+  # overwritten, not left behind by a three-way merge (Helm's, or
+  # kubectl apply's against an object another tool wrote).
+  for key in CONFIG_KEYS:
+    data.setdefault(key, "")
   ds = find(out, "DaemonSet", DAEMONSET)
   pod = ds["spec"]["template"]
   spec = pod["spec"]

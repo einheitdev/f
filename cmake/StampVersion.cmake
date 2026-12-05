@@ -20,6 +20,8 @@
 #   *_SHA_OVERRIDE               a commit to stamp instead of asking git,
 #                                for a tree with no .git in it
 #   OUT_FILE, PROJ_VERSION, BUILD_TYPE
+#   SHA_FILE                     optional: f's commit alone, in a file
+#                                of its own (f-agent's f_agent_info)
 
 # The short commit of the tree at `dir`, with `-dirty` when it has
 # uncommitted changes, or `override` when one is given, or "unknown".
@@ -106,4 +108,17 @@ else()
 endif()
 if(NOT EXISTING STREQUAL CONTENT)
   file(WRITE ${OUT_FILE} "${CONTENT}")
+endif()
+
+# f's commit alone, for what is not C++: f-agent reads it beside its
+# package (agent/f_agent/status.py, agent_git_sha). Written on change.
+if(SHA_FILE)
+  if(EXISTS ${SHA_FILE})
+    file(READ ${SHA_FILE} EXISTING_SHA)
+  else()
+    set(EXISTING_SHA "")
+  endif()
+  if(NOT EXISTING_SHA STREQUAL "${GIT_SHA}\n")
+    file(WRITE ${SHA_FILE} "${GIT_SHA}\n")
+  endif()
 endif()

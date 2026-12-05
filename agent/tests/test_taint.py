@@ -30,7 +30,7 @@ class FakeClient:
       if op["op"] == "test":
         if self.node["spec"]["taints"] != op["value"]:
           raise kube.ApiError(422, "test failed")
-      elif op["op"] == "replace":
+      elif op["op"] in ("replace", "add"):
         self.node["spec"]["taints"] = op["value"]
     return self.node
 
@@ -155,3 +155,52 @@ def test_the_agent_removes_it_only_with_the_configuration_written(
   doc = (conf / node.CONFLIST).read_text()
   assert '"mtu": 1460' in doc
   assert seen.calls == [(taint.DEFAULT_KEY,)]
+
+def test_add_puts_a_noschedule_taint_beside_the_others():
+  client = FakeClient([OTHER])
+  assert taint.add(client, "n1")
+  assert client.node["spec"]["taints"] == [
+    OTHER, {"key": taint.DEFAULT_KEY, "value": "true",
+            "effect": "NoSchedule"}]
+  # Once is enough, whatever the effect of the one there.
+  assert not taint.add(client, "n1")
+  client = FakeClient([OURS])
+  assert not taint.add(client, "n1") and not client.sent
+
+def test_hold_never_raises_and_an_empty_key_holds_nothing():
+  client = FakeClient([], refuse=kube.ApiError(403, "forbidden"))
+  r = taint.Remover(client, "n1")
+  assert not r.hold("testing") and r.failures == 1
+  client = FakeClient([])
+  assert not taint.Remover(client, "n1", key="").hold("testing")
+  assert not client.sent
+
+def test_held_then_removed_by_the_next_update():
+  client = FakeClient([])
+  r = taint.Remover(client, "n1")
+  assert r.hold("f-agent is starting")
+  assert r.update((taint.DEFAULT_KEY,))
+  assert client.node["spec"]["taints"] == []
+
+class _Holds:
+  def __init__(self):
+    self.held = []
+
+  def hold(self, why):
+    self.held.append(why)
+    return True
+
+def test_fd_down_past_the_grace_holds_the_node_once(tmp_path):
+  now = [100.0]
+  args = agent.build_parser().parse_args(
+    ["--node-name", "n1", "--state-dir", str(tmp_path)])
+  holds = _Holds()
+  a = agent.Agent(args, fd=None, store=None, reconciler=_Rec(True),
+                  allocator=_Alloc(), taints=holds,
+                  monotonic=lambda: now[0])
+  a.fd_down(since=95.0)
+  assert holds.held == []
+  now[0] = 95.0 + taint.FD_GRACE
+  a.fd_down(since=95.0)
+  a.fd_down(since=95.0)
+  assert holds.held == ["fd has not answered for 15 s"]

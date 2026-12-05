@@ -19,6 +19,7 @@ that reads docs/observability.md, without its documentation.
 import http.server
 import logging
 import math
+import os
 import re
 import socket
 import threading
@@ -47,6 +48,14 @@ CATALOGUE = {
               "datapath and table series is then absent)."),
   "f_fd_info": (GAUGE, "Always 1; the labels say which fd build runs."),
   "f_fd_uptime_seconds": (GAUGE, "Seconds since fd started."),
+  "f_fd_process_cpu_seconds_total": (COUNTER, "CPU time fd has used, user "
+                                     "and system, in seconds."),
+  "f_fd_process_resident_memory_bytes": (GAUGE, "fd's resident memory, in "
+                                         "bytes."),
+  "f_fd_process_virtual_memory_bytes": (GAUGE, "fd's virtual memory, in "
+                                        "bytes."),
+  "f_fd_process_start_time_seconds": (GAUGE, "Unix time fd started."),
+  "f_fd_process_open_fds": (GAUGE, "File descriptors fd holds open."),
   "f_reloads_total": (COUNTER, "Policy loads fd attempted since it "
                       "started, by result (ok, failed). On a Kubernetes "
                       "node each is a bundle f-agent compiled."),
@@ -103,8 +112,8 @@ CATALOGUE = {
                       "running bundle, as fd holds them."),
   "f_table_capacity": (GAUGE, "Each runtime table's size."),
   # -- f-agent -------------------------------------------------------------
-  "f_agent_info": (GAUGE, "Always 1; the labels say how this agent is "
-                   "configured."),
+  "f_agent_info": (GAUGE, "Always 1; the labels say which agent runs "
+                   "(version, git_sha) and how it is configured."),
   "f_agent_syncs_total": (COUNTER, "Reconciliation passes, by result "
                           "(ok, failed)."),
   "f_agent_last_sync_success_timestamp_seconds": (
@@ -243,6 +252,17 @@ CATALOGUE = {
                           "(flow-otlp-endpoint), by result: ok, failed "
                           "(the collector refused or did not answer), "
                           "dropped (the queue was full)."),
+  # -- the agent's own process, by the names every exporter uses --------
+  "process_cpu_seconds_total": (COUNTER, "CPU time f-agent has used, user "
+                                "and system, in seconds."),
+  "process_resident_memory_bytes": (GAUGE, "f-agent's resident memory, "
+                                    "in bytes."),
+  "process_virtual_memory_bytes": (GAUGE, "f-agent's virtual memory, in "
+                                   "bytes."),
+  "process_start_time_seconds": (GAUGE, "Unix time f-agent started."),
+  "process_open_fds": (GAUGE, "File descriptors f-agent holds open."),
+  "process_max_fds": (GAUGE, "The most file descriptors f-agent may "
+                      "open."),
 }
 
 _NAME = re.compile(r"^[a-zA-Z_:][a-zA-Z0-9_:]*$")
@@ -333,6 +353,16 @@ def fd_status_samples(st):
   out = [Sample("f_fd_info", 1, version=st.get("fd_version", ""),
                 git_sha=st.get("fd_git_sha", "")),
          Sample("f_fd_uptime_seconds", _num(st.get("uptime_s")))]
+  proc = st.get("process")
+  if isinstance(proc, dict):
+    # An fd older than 0.15 does not say.
+    for key, name in (("cpu_seconds", "cpu_seconds_total"),
+                      ("resident_bytes", "resident_memory_bytes"),
+                      ("virtual_bytes", "virtual_memory_bytes"),
+                      ("start_time_s", "start_time_seconds")):
+      out.append(Sample(f"f_fd_process_{name}", _num(proc.get(key))))
+    if _num(proc.get("open_fds")) >= 0 and "open_fds" in proc:
+      out.append(Sample("f_fd_process_open_fds", _num(proc["open_fds"])))
   r = st.get("reloads")
   if isinstance(r, dict):
     out += [
@@ -450,6 +480,58 @@ def collect_fd(fd, stats=None, timeout=5.0):
       continue
     out += convert(reply)
   return [Sample("f_fd_up", up)] + (out if up else [])
+
+# -- the agent's process -----------------------------------------------------
+
+def parse_stat(text, ticks, page, btime):
+  """{cpu, rss, vsize, start} of /proc/<pid>/stat's `text`, with `ticks`
+  clock ticks a second, `page`-byte pages and boot time `btime`; {} when
+  it is not a stat line."""
+  # The command name is in parentheses and may hold spaces or ')'.
+  _head, sep, rest = text.rpartition(")")
+  fields = rest.split()
+  if not sep or len(fields) < 22:
+    return {}
+  # fields[0] is proc(5)'s field 3: field N is fields[N - 3].
+  f = lambda n: float(fields[n - 3])  # noqa: E731 - a local shorthand
+  return {"cpu": (f(14) + f(15)) / ticks, "rss": f(24) * page,
+          "vsize": f(23), "start": btime + f(22) / ticks if btime else 0}
+
+def _read(path):
+  with open(path, encoding="utf-8") as fh:
+    return fh.read()
+
+def process_samples(proc="/proc", read=_read, listdir=os.listdir):
+  """The standard process_* series for this process; [] where /proc
+  cannot be read."""
+  try:
+    stat = parse_stat(read(f"{proc}/self/stat"), os.sysconf("SC_CLK_TCK"),
+                      os.sysconf("SC_PAGE_SIZE"),
+                      next((float(line.split()[1]) for line in
+                            read(f"{proc}/stat").splitlines()
+                            if line.startswith("btime ")), 0.0))
+  except (OSError, ValueError):
+    return []
+  if not stat:
+    return []
+  out = [Sample("process_cpu_seconds_total", stat["cpu"]),
+         Sample("process_resident_memory_bytes", stat["rss"]),
+         Sample("process_virtual_memory_bytes", stat["vsize"]),
+         Sample("process_start_time_seconds", stat["start"])]
+  try:
+    out.append(Sample("process_open_fds",
+                      len(listdir(f"{proc}/self/fd"))))
+  except OSError:
+    pass
+  try:
+    for line in read(f"{proc}/self/limits").splitlines():
+      if line.startswith("Max open files"):
+        soft = line.split()[3]
+        if soft.isdigit():
+          out.append(Sample("process_max_fds", int(soft)))
+  except OSError:
+    pass
+  return out
 
 # -- the agent ---------------------------------------------------------------
 

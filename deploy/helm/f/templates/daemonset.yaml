@@ -194,10 +194,17 @@ spec:
           image: {{ include "f.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args: ["/usr/bin/fd", "-c", "/etc/f/fd.yaml", "run"]
-          {{- with .Values.extraEnv.fd }}
+          # f-cni-config's log-level, over fd.yaml's log_level.
           env:
+            - name: F_LOG_LEVEL
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: log-level
+                  optional: true
+            {{- with .Values.extraEnv.fd }}
             {{- toYaml . | nindent 12 }}
-          {{- end }}
+            {{- end }}
           securityContext:
             # docs/container.md: Bidirectional propagation for the bpffs
             # needs it, fd writes net.ipv4.ip_forward, and the BPF,
@@ -472,6 +479,12 @@ spec:
                 configMapKeyRef:
                   name: f-cni-config
                   key: fqdn-ttl-max
+                  optional: true
+            - name: F_LOG_LEVEL
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: log-level
                   optional: true
             {{- with .Values.extraEnv.agent }}
             {{- toYaml . | nindent 12 }}

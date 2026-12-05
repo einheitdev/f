@@ -5,6 +5,7 @@ import pathlib
 import pytest
 
 from f_agent import agent
+from f_agent import configspec
 
 yaml = pytest.importorskip("yaml")
 
@@ -89,3 +90,19 @@ def test_the_agent_sees_the_configmap_whole():
                  []).config_dir)
   assert volumes[mount["name"]]["configMap"]["name"] == "f-cni-config"
   assert mount.get("readOnly") is True
+
+def test_log_level_reaches_the_agent_and_fd():
+  spec = daemonset()["spec"]["template"]["spec"]
+  for c in spec["containers"]:
+    env = {e["name"]: e for e in c.get("env") or ()}
+    ref = env["F_LOG_LEVEL"]["valueFrom"]["configMapKeyRef"]
+    assert ref == {"name": "f-cni-config", "key": "log-level",
+                   "optional": True}, c["name"]
+
+def test_every_key_is_handed_out_under_its_own_name():
+  spec = daemonset()["spec"]["template"]["spec"]
+  for c in spec["initContainers"] + spec["containers"]:
+    for e in c.get("env") or ():
+      ref = e.get("valueFrom", {}).get("configMapKeyRef")
+      if ref:
+        assert e["name"] == configspec.env_name(ref["key"]), e

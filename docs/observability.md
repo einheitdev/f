@@ -14,7 +14,7 @@ How to see what f is doing on each node, why a pod's packet was dropped, and whi
 
 ## Status
 
-`kubectl f status` says, node by node, whether f is healthy there, and what is wrong where it is not: it asks every node's agent and adds what the API says (the node's Ready condition and taint, the f pod's containers and restarts, the images). It exits 0 when every node is healthy, 1 when one is not, 2 when f is not installed; [kubernetes.md § In one command](kubernetes.md#in-one-command) shows it. *Since 0.15*, for an f container that crashed or is not ready, it reads the end of that container's log (the previous instance's, for a crash) and prints the last error line under the node, such as `fd`'s bundle guard refusal or the agent's exception ([troubleshooting-kubernetes.md](troubleshooting-kubernetes.md#an-f-pod-crashloops-or-is-not-ready)).
+`kubectl f status` says, node by node, whether f is healthy there, and what is wrong where it is not: it asks every node's agent and adds what the API says (the node's Ready condition and taint, the f pod's containers and restarts, the images). It exits 0 when every node is healthy, 1 when one is not, 2 when f is not installed; [kubernetes.md § In one command](kubernetes.md#in-one-command) shows it. *Since 0.15*, for an f container that crashed or is not ready, it reads the end of that container's log (the previous instance's, for a crash) and prints the last error line under the node, such as `fd`'s bundle guard refusal or the agent's exception ([troubleshooting-kubernetes.md](troubleshooting-kubernetes.md#an-f-pod-crashloops-or-is-not-ready)). Under the table, one line says the settings `f-cni-config` holds (*since 0.15*): `settings: routing native, encryption none, NodePorts on (snat), drop events on, flow records off`. A value there the agents refuse, or a ConfigMap changed since the f pods started (edited by hand, without a restart), is a problem of its own.
 
 On one node, `f-agent status` in the agent's container gives the same: the agent's version, whether `fd` answers, how long ago the agent last applied the cluster's state to the node, whether the node's CNI configuration is written (and if not, why), whether the NetworkPolicies are in force (and which are not), the Services the node could not hold, with WireGuard the peers it has and the nodes it expects, and with `nodeport-acceleration: xdp` whether the uplink sends NodePorts at XDP (`nodeport_acceleration`: `driver`, or why not, and the tally of packets sent, replied, passed, dropped and fallen back; [kubernetes.md](kubernetes.md#xdp-nodeport-acceleration)), then the list of problems. It exits 0 when the node is healthy, 1 when it is not, 2 when the agent does not answer; `--json` gives the document, which the agent also serves at `/status` beside `/metrics`:
 
@@ -224,9 +224,15 @@ $ helm upgrade f oci://ghcr.io/einheitdev/charts/f --version <version> \
 
 `deploy/tests/test_monitoring.py` holds both files to the agent's metric catalogue (a panel or an alert on a metric f does not serve fails it), checks the rules and every dashboard query with `promtool` and unit tests four of the alerts.
 
+## Logs
+
+Both containers log to the pod's log: `kubectl -n kube-system logs <f pod> -c agent` and `-c fd`. At `info`, the default, the agent says every setting in one line when it starts, then one `sync:` line per change, and nothing at rest.
+
+**Raising the level** (*since 0.15*): `log-level` in `f-cni-config` sets both the agent's and `fd`'s, one of `trace`, `debug`, `info`, `warn` or `error`. With kubectl f, `kubectl f install --platform <kind|gke|eks> --set log-level=debug`; with Helm, `--set-string config.log-level=debug`; by hand, in the ConfigMap, then `kubectl -n kube-system rollout restart ds/f`. It is read when the containers start, so a change rolls the DaemonSet one node at a time, and every pod keeps its connections. At `debug` the agent also logs each pass (`pass: full` or `check`) and each request to its metrics port, and `fd` its own debug lines (`fd` also takes `trace`; the agent logs `trace` as `debug`). Set it back to `info` (or remove it) when done: `debug` is several lines a second on a busy node. Unset, `fd` takes `log_level` from its `fd.yaml` (`info`), which is the release's and not to be edited. `f-agent -v` is `--log-level debug` for one run by hand.
+
 ## The metrics
 
-Every name starts with `f_`. A counter ends in `_total` and starts at zero when its process does (fd's when `fd` restarts, `f_agent_*` when the agent does), which `rate()` and `increase()` handle. A series whose source cannot be read at this scrape is absent rather than zero: `f_fd_up` is 0 and every `fd` series is missing while `fd` does not answer.
+Every name starts with `f_`, but the agent's own `process_*` series, which have the names every Prometheus exporter gives them (`fd`'s are `f_fd_process_*`). A counter ends in `_total` and starts at zero when its process does (fd's when `fd` restarts, `f_agent_*` when the agent does), which `rate()` and `increase()` handle. A series whose source cannot be read at this scrape is absent rather than zero: `f_fd_up` is 0 and every `fd` series is missing while `fd` does not answer.
 
 ### fd
 
@@ -235,6 +241,11 @@ Every name starts with `f_`. A counter ends in `_total` and starts at zero when 
 | `f_fd_up` | gauge | | 1 when `fd` answered this scrape, else 0 |
 | `f_fd_info` | gauge | `version`, `git_sha` | always 1; which `fd` build runs |
 | `f_fd_uptime_seconds` | gauge | | seconds since `fd` started |
+| `f_fd_process_cpu_seconds_total` | counter | | CPU time `fd` has used, user and system (*since 0.15*) |
+| `f_fd_process_resident_memory_bytes` | gauge | | `fd`'s resident memory (*since 0.15*) |
+| `f_fd_process_virtual_memory_bytes` | gauge | | `fd`'s virtual memory (*since 0.15*) |
+| `f_fd_process_start_time_seconds` | gauge | | Unix time `fd` started (*since 0.15*) |
+| `f_fd_process_open_fds` | gauge | | file descriptors `fd` holds open (*since 0.15*) |
 | `f_reloads_total` | counter | `result` (`ok`, `failed`) | policy loads `fd` attempted; on a node, each is a bundle the agent compiled |
 | `f_reload_compiles_total` | counter | `result` | compiles `fd` ran itself (its own source; 0 on a node, where the agent compiles) |
 | `f_reload_last_load_seconds` | gauge | | how long the last load took (verify, load, attach, move every endpoint) |
@@ -259,7 +270,7 @@ Every name starts with `f_`. A counter ends in `_total` and starts at zero when 
 
 | metric | type | labels | meaning |
 |---|---|---|---|
-| `f_agent_info` | gauge | `node`, `routing`, `identities` | always 1; how the agent is configured |
+| `f_agent_info` | gauge | `node`, `routing`, `encryption`, `identities`, `version`, `git_sha` | always 1; which agent runs (`version` and `git_sha` *since 0.15*; `git_sha` is empty for an agent run from a source tree) and how it is configured |
 | `f_agent_syncs_total` | counter | `result` (`ok`, `failed`) | reconciliation passes; a pass runs on every API event and at least every 5 s, where with nothing changed it is a check (`f_agent_checks_total`) |
 | `f_agent_checks_total` | counter | | passes at rest: nothing the agent watches changed, so instead of translating the cluster it checked fd's endpoints, the node's devices, routes and CNI configuration; a full pass still runs every 5 minutes (`--full-resync`) |
 | `f_agent_incremental_passes_total` | counter | | passes that translated only what changed and wrote the tables' deltas; with a cluster changing, most passes are these |
@@ -288,6 +299,12 @@ Every name starts with `f_`. A counter ends in `_total` and starts at zero when 
 | `f_agent_wireguard_peers` | gauge | | with `encryption: wireguard`, the other nodes this node's device has as peers; fewer than the other nodes means one has not published its key yet (the agent's log names it), and its pods are unreachable from this node's ([kubernetes.md](kubernetes.md#encryption-between-nodes)) |
 | `f_agent_last_sync_seconds` | gauge | | how long the last pass took: translation and table writes, or a check at rest |
 | `f_agent_scrape_errors_total` | counter | `what` | scrapes that could not read part of `fd`'s state (`status`, `endpoints`, `tables`, `counters`) |
+| `process_cpu_seconds_total` | counter | | CPU time the agent has used, user and system (*since 0.15*; the agent's compiles are its spikes) |
+| `process_resident_memory_bytes` | gauge | | the agent's resident memory (*since 0.15*) |
+| `process_virtual_memory_bytes` | gauge | | the agent's virtual memory (*since 0.15*) |
+| `process_start_time_seconds` | gauge | | Unix time the agent started (*since 0.15*); a change is a restart |
+| `process_open_fds` | gauge | | file descriptors the agent holds open (*since 0.15*) |
+| `process_max_fds` | gauge | | the most it may open (*since 0.15*) |
 
 ### Drop events
 

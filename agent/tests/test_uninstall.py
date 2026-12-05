@@ -287,3 +287,28 @@ def test_a_lock_that_cannot_be_made_is_no_lock(tmp_path, monkeypatch):
   monkeypatch.setattr("builtins.open", refuse)
   with uninstall.node_lock(str(tmp_path)):
     pass
+
+class _TaintedClient(FakeClient):
+  """404 for the DaemonSet; the node n1 with f's taint."""
+
+  def __init__(self):
+    super().__init__(404)
+    self.patched = []
+
+  def get(self, path, params=None):
+    if path == "/api/v1/nodes/n1":
+      return {"spec": {"taints": [{"key": "f.einheit.dev/agent-not-ready",
+                                   "effect": "NoSchedule"}]}}
+    return super().get(path, params)
+
+  def send(self, method, path, body, content_type=None):
+    self.patched.append((method, path, body[-1]["value"]))
+
+def test_an_uninstall_takes_the_taint_off_the_node(tmp_path):
+  conf, bins, run = _node(tmp_path)
+  client = _TaintedClient()
+  assert uninstall.pre_stop(client, "kube-system", "f", str(conf),
+                            str(bins), str(run), node_name="n1",
+                            routes=False,
+                            ready_taint="f.einheit.dev/agent-not-ready")
+  assert client.patched == [("PATCH", "/api/v1/nodes/n1", [])]

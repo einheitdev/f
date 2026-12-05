@@ -41,6 +41,7 @@ import sys
 import threading
 import time
 
+from f_agent import configspec
 from f_agent import docs
 from f_agent import drops as drop_events
 from f_agent import dsr
@@ -101,15 +102,8 @@ OPTIONAL = frozenset({"fqdnpolicies", "firewallpolicies"})
 # agent or an init container as an environment variable
 # (agent/tests/test_manifest.py holds the two lists to each other;
 # kubectl-f's render.CONFIG_KEYS and the chart's list are the same).
-CONFIG_KEYS = (
-  "api-host", "api-port", "socket-lb", "nodeports", "nodeport-mode",
-  "nodeport-acceleration", "masquerade", "cluster-cidrs", "masquerade6",
-  "routing", "encryption",
-  "wireguard-port", "routes", "mtu", "ipv6", "pod-cidr-pool",
-  "pod-cidr-size", "proxy-healthz", "metrics-port", "metrics-address",
-  "drop-events", "flow-records", "flow-sample", "flow-otlp-endpoint",
-  "services-max", "dns-service", "dns-upstream",
-  "fqdn-ttl-min", "fqdn-ttl-max")
+# What each may hold is configspec.SPEC's.
+CONFIG_KEYS = configspec.KEYS
 # What else f-cni-config holds: fd's own configuration.
 CONFIG_FILES = ("fd.yaml",)
 
@@ -425,6 +419,8 @@ class Agent:
     self.next_node_sync = monotonic()
     # Whether `mark_ready` has written the readiness probe's file.
     self._ready_written = False
+    # Whether this fd outage has put the taint on the node (fd_down).
+    self._fd_held = False
     # What GET /status reports (status.py): set as each pass learns it.
     self.state = state if state is not None else node_status.NodeState(
       getattr(args, "node_name", ""),
@@ -1257,10 +1253,22 @@ class Agent:
     except OSError as exc:
       LOG.warning("ready: cannot write %s: %s", path, exc)
 
+  def fd_down(self, since):
+    """fd has not answered since monotonic `since`: past taint.FD_GRACE,
+    keep new pods off the node (taint.py); the first full pass after fd
+    answers again takes it off."""
+    if self.taints is None or self._fd_held:
+      return
+    if self.monotonic() - since >= taint.FD_GRACE:
+      self._fd_held = True
+      self.taints.hold(f"fd has not answered for "
+                       f"{self.monotonic() - since:.0f} s")
+
   def run(self):
     """Until stopped."""
     last_sig = None
     next_resync = 0.0
+    fd_since = None
     while not self.stop.is_set():
       self.store.changed.wait(timeout=self.args.tick)
       sig = reconcile.records_signature(self.args.record_dir)
@@ -1273,7 +1281,10 @@ class Agent:
       time.sleep(self.args.debounce)
       self.store.changed.clear()
       try:
-        self.step((self.store.generation, sig))
+        kind = self.step((self.store.generation, sig))
+        LOG.debug("pass: %s, store generation %s", kind,
+                  self.store.generation)
+        fd_since, self._fd_held = None, False
         self.stats.sync_ok()
         self.mark_ready()
         if self.proxy_health is not None:
@@ -1284,6 +1295,8 @@ class Agent:
         self.settled = None
         self.stats.inc("syncs", result="failed")
         LOG.warning("fd is not answering (%s); retrying", exc)
+        fd_since = self.monotonic() if fd_since is None else fd_since
+        self.fd_down(fd_since)
         # A load balancer asking now is told this node is not healthy.
         self.health.update(self.health.checks(), healthy=False)
         self.stop.wait(1.0)
@@ -1334,11 +1347,12 @@ def _wait_for_fd(fd, args, stop=None):
       stop.wait(2.0)
   return False
 
-def build_parser():
-  """The command line."""
+def build_parser(environ=None):
+  """The command line; its defaults from `environ` (os.environ), as the
+  DaemonSet hands f-cni-config's keys."""
   p = argparse.ArgumentParser(
     prog="f-agent", description="f's Kubernetes node agent")
-  env = os.environ.get
+  env = (os.environ if environ is None else environ).get
   p.add_argument("--node-name", default=env("NODE_NAME", ""),
                  help="this node's name (the downward API's spec.nodeName)")
   p.add_argument("--fd-socket", default="/run/f/control.sock")
@@ -1566,8 +1580,53 @@ def build_parser():
                       "current if no policy of the agent's is, then exit: "
                       "fd needs a bundle to start (the DaemonSet's init "
                       "container)")
-  p.add_argument("-v", "--verbose", action="store_true")
+  p.add_argument("--log-level", choices=configspec.LOG_LEVELS,
+                 default=env("F_LOG_LEVEL", "") or "info",
+                 help="how much the agent logs (f-cni-config log-level, "
+                 "which sets fd's too): debug says each pass's work; "
+                 "trace is debug here")
+  p.add_argument("-v", "--verbose", action="store_true",
+                 help="--log-level debug")
   return p
+
+# configspec.LOG_LEVELS as Python's.
+PY_LEVELS = {"trace": logging.DEBUG, "debug": logging.DEBUG,
+             "info": logging.INFO, "warn": logging.WARNING,
+             "error": logging.ERROR}
+
+def log_level(args):
+  """The logging level `args` ask for: -v is debug."""
+  return logging.DEBUG if args.verbose else PY_LEVELS[args.log_level]
+
+def refuse_config(problems, log=LOG):
+  """Say each of f-cni-config's `problems` (configspec.check_env)."""
+  for p in problems:
+    log.error("f-cni-config %s. Fix it in the ConfigMap kube-system/"
+              "f-cni-config (with Helm: the value config.%s); f-agent "
+              "does not start until then: %s", p,
+              p.split(":")[0].split()[0],
+              docs.url("kubernetes.md", "settings-f-cni-config"))
+
+def without_refused(problems, environ):
+  """`environ` without the variables of the keys `problems` name: what
+  the agent's hooks (--pre-stop), never refused, run with."""
+  bad = {configspec.env_name(k) for k in configspec.KEYS
+         if any(p.startswith((k + ":", k + " ")) for p in problems)}
+  return {k: v for k, v in environ.items() if k not in bad}
+
+def hold_node(args, why, client_for=None):
+  """Put the not-ready taint on this node because `why`, before an
+  exit that leaves it without an agent; best effort."""
+  if not args.ready_taint:
+    return False
+  addrs = api_addresses(args)
+  try:
+    client = (client_for or kube.Client.in_cluster)(
+      *addrs[0], fallbacks=addrs[1:])
+  except Exception as exc:  # noqa: BLE001 - best effort on the way out
+    LOG.warning("taint: no API client: %s", exc)
+    return False
+  return taint.Remover(client, args.node_name, args.ready_taint).hold(why)
 
 def api_addresses(args, environ=None):
   """Where the agent reaches the API, in order: [(host, port), ...].
@@ -1761,7 +1820,8 @@ def start_metrics(args, fd, stats, make=metrics.Exporter, drops=None,
     LOG.error("metrics: off: %s", exc)
     return None
   exporter = make(fd, stats,
-                  extra=([drops.samples] if drops is not None else [])
+                  extra=[metrics.process_samples]
+                  + ([drops.samples] if drops is not None else [])
                   + ([flows.samples] if flows is not None else []),
                   routes={"/drops": drops.route if drops is not None
                           else _drops_off,
@@ -1819,13 +1879,23 @@ def main(argv=None):
     return explain.simulate_cli(argv[1:])
   if argv[:1] == ["firewall"]:
     return firewall.cli(argv[1:])
-  args = build_parser().parse_args(argv)
+  # Checked before anything reads them: a value the agent would take
+  # as the default, or die on with a traceback naming the variable, is
+  # named by its key here, and the agent does not start on it.
+  bad = configspec.check_env(os.environ)
+  environ = without_refused(bad, os.environ) if bad else os.environ
+  args = build_parser(environ).parse_args(argv)
   logging.basicConfig(
-    level=logging.DEBUG if args.verbose else logging.INFO,
+    level=log_level(args),
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     stream=sys.stderr)
+  refuse_config(bad)
   if not args.node_name:
     LOG.error("--node-name (or NODE_NAME) is required")
+    return 2
+  if bad and not args.pre_stop:
+    if not (args.bootstrap or args.prepare_wireguard):
+      hold_node(args, "f-cni-config holds a value f-agent refuses")
     return 2
   if not (args.pre_stop or args.bootstrap or args.prepare_wireguard):
     clear_ready(args.ready_file)
@@ -1918,6 +1988,7 @@ def main(argv=None):
     uninstall.pre_stop(client, namespace, args.daemonset,
                        args.cni_conf_dir, args.cni_bin_dir, args.run_dir,
                        node_name=args.node_name,
+                       ready_taint=args.ready_taint,
                        routes=args.routes or config.wireguard,
                        remove_wireguard=wireguard.Device().remove)
     return 0
@@ -1949,6 +2020,12 @@ def main(argv=None):
       return 0
     seed_api(args, fd, numbers)
   client = kube.Client.in_cluster(*addrs[0], fallbacks=addrs[1:])
+  guard = (taint.Remover(client, args.node_name, args.ready_taint)
+           if args.ready_taint else None)
+  if guard is not None:
+    # Until the first pass: a crash before it leaves new pods off the
+    # node (taint.py).
+    guard.hold("f-agent is starting")
   if args.identities == "cluster":
     allocator = ids.ClusterAllocator(
       ids.ConfigMapStore(client, namespace), local=allocator)
@@ -1959,9 +2036,7 @@ def main(argv=None):
     informers.append(identity_informer(client, namespace, allocator, store))
   agent = Agent(args, fd, store, rec, allocator, numbers,
                 events=kevents.Recorder(client, args.node_name),
-                taints=(taint.Remover(client, args.node_name,
-                                      args.ready_taint)
-                        if args.ready_taint else None),
+                taints=guard,
                 pod_cidrs=(podcidr.Allocator(client, namespace,
                                              args.node_name,
                                              args.pod_cidr_pool,
@@ -1984,7 +2059,9 @@ def main(argv=None):
              args.pod_cidr_size, args.pod_cidr_pool)
   rec.stats.info = {"node": config.node_name, "routing": config.routing,
                     "encryption": config.encryption,
-                    "identities": args.identities}
+                    "identities": args.identities,
+                    "version": node_status.agent_version(),
+                    "git_sha": node_status.agent_git_sha()}
   if config.drop_events:
     agent.drops = drop_events.DropWatcher(
       fd, source=functools.partial(drop_events.running_text,

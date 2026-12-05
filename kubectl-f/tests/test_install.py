@@ -79,6 +79,15 @@ def test_an_unknown_key_is_an_error():
   assert install.run(FakeKube(), args(set=["rotes=0"]), out,
                      gather=kind_facts()) == 1
 
+def test_a_bad_value_is_refused_naming_its_key():
+  for force in (False, True):
+    out = io.StringIO()
+    k = FakeKube()
+    assert install.run(k, args(set=["routing=tunel"], force=force), out,
+                       gather=kind_facts()) == 1
+    assert 'routing: "tunel" is not native or tunnel' in out.getvalue()
+    assert "Nothing was changed" in out.getvalue()
+
 def test_install_applies_and_waits_until_ready():
   k = FakeKube([node("a", ready=False)])
   clock = Clock()

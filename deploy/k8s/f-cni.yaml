@@ -529,6 +529,10 @@ data:
   #   dns-upstream: "172.18.0.1"
   #   fqdn-ttl-min: "60"
   #   fqdn-ttl-max: "86400"
+  # How much the agent and fd log: trace, debug, info (the default),
+  # warn or error (fd's log_level in fd.yaml below is the default when
+  # unset; docs/observability.md, "Logs"):
+  #   log-level: debug
   # No file watcher and no compile in fd: the agent compiles and hands
   # fd the bundle (opcode 28, `fctl load`).
   fd.yaml: |
@@ -699,6 +703,14 @@ spec:
           image: ghcr.io/einheitdev/f:0.15.0-dev
           imagePullPolicy: IfNotPresent
           args: ["/usr/bin/fd", "-c", "/etc/f/fd.yaml", "run"]
+          # f-cni-config's log-level, over fd.yaml's log_level.
+          env:
+            - name: F_LOG_LEVEL
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: log-level
+                  optional: true
           securityContext:
             # docs/container.md: Bidirectional propagation for the bpffs
             # needs it, fd writes net.ipv4.ip_forward, and the BPF,
@@ -961,6 +973,12 @@ spec:
                 configMapKeyRef:
                   name: f-cni-config
                   key: fqdn-ttl-max
+                  optional: true
+            - name: F_LOG_LEVEL
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: log-level
                   optional: true
           # On the host network, so this is the node's port 9890. Named
           # for a PodMonitor or ServiceMonitor to select.

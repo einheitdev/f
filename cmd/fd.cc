@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <format>
@@ -188,8 +189,11 @@ int main(int argc, char** argv) {
                              "<dir>/current must hold a compiled "
                              "bundle or fd refuses to start",
                              f::kBundleDir));
+  // F_LOG_LEVEL: f-cni-config's `log-level` on Kubernetes, which sets
+  // the agent's level too. Empty is unset, and the config file's holds.
   auto* opt_log = app.add_option("-l,--log-level", log_level,
                                  "Log level")
+                      ->envname("F_LOG_LEVEL")
                       ->check(CLI::IsMember({"trace", "debug",
                                              "info", "warn",
                                              "error"}));
@@ -273,6 +277,16 @@ int main(int argc, char** argv) {
   // One mapping, shared with the control command. Two copies would
   // eventually disagree about what a level name means.
   f::ApplyLogLevel(log_level);
+  // CLI11 drops an environment value its check refuses without a word;
+  // a level asked for and not in force is said.
+  if (const char* env_level = std::getenv("F_LOG_LEVEL");
+      env_level != nullptr && *env_level != '\0' &&
+      !f::IsLogLevelName(env_level)) {
+    spdlog::error(
+        "F_LOG_LEVEL (f-cni-config log-level): '{}' is not a level "
+        "(trace, debug, info, warn, error); using {}",
+        env_level, log_level);
+  }
 
   // After the level is applied, so the warning is not lost to it.
   {

@@ -102,6 +102,26 @@ auto NameSlots(std::span<const char* const> names,
 /// in slot order. Empty when `fd` < 0 or the map cannot be read.
 auto ReadPerCpuSlots(int fd) -> std::vector<uint64_t>;
 
+/// What the process itself costs, as Prometheus' process collector
+/// reports it: f-agent exports it as `f_fd_process_*`.
+struct ProcessFacts {
+  double cpu_seconds = 0;
+  uint64_t resident_bytes = 0;
+  uint64_t virtual_bytes = 0;
+  /// Unix time the process started; 0 when it is not known.
+  double start_time_s = 0;
+  int64_t open_fds = -1;
+};
+
+/// The facts of /proc/<pid>/stat's text `stat`, with `ticks` clock
+/// ticks a second, pages of `page` bytes, and the boot time `btime_s`
+/// (/proc/stat). Zeros where the text is not a stat line.
+auto ParseProcStat(std::string_view stat, long ticks, long page,
+                   double btime_s) -> ProcessFacts;
+
+/// This process's facts, read now; `status`'s `process` object.
+auto SelfProcessJson() -> nlohmann::json;
+
 }  // namespace f
 
 #endif  // INCLUDE_F_OBSERVE_H_
