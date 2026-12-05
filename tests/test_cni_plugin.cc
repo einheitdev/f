@@ -7,6 +7,7 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <list>
@@ -81,6 +82,15 @@ class FakeDataplane : public Dataplane {
                     m);
     if (fail_at == "route6") return std::unexpected("route6 failed");
     return {};
+  }
+  /// "noipv6 <netns> <ifname>", the node's namespace as "node".
+  auto DisableIpv6(const std::string& n, const std::string& i)
+      -> std::expected<bool, std::string> override {
+    calls.push_back("noipv6 " + (n.empty() ? std::string("node") : n) + " " +
+                    i);
+    if (fail_at == "noipv6") return std::unexpected("no such file");
+    if (fail_at == "noipv6-kernel") return false;
+    return true;
   }
   auto DeleteLink(const std::string& l)
       -> std::expected<bool, std::string> override {
@@ -213,11 +223,15 @@ TEST_F(PluginTest, AddPlumbsThenAttachesThenRecords) {
   EXPECT_EQ(r["ips"][0]["gateway"], "169.254.1.1");
   EXPECT_EQ(r["interfaces"][1]["mac"], "02:00:00:00:00:02");
   const auto host = HostVethName("c1", "eth0");
-  ASSERT_EQ(dp_.calls.size(), 3u);
-  EXPECT_EQ(dp_.calls[0], "veth " + host + " eth0");
-  EXPECT_EQ(dp_.calls[1],
-            "pod 10.244.1.1 via 169.254.1.1 lladdr 02:00:00:00:00:01");
-  EXPECT_EQ(dp_.calls[2], "route 10.244.1.1 dev " + host);
+  // IPv6 off on both ends before the pod's end comes up: an IPv4-only
+  // pod's veth sends no link-local IPv6.
+  EXPECT_EQ(dp_.calls,
+            (std::vector<std::string>{
+                "veth " + host + " eth0", "noipv6 /run/netns/pod eth0",
+                "noipv6 node " + host,
+                "pod 10.244.1.1 via 169.254.1.1 lladdr 02:00:00:00:00:01",
+                "route 10.244.1.1 dev " + host}));
+  EXPECT_TRUE(out.stderr_text.empty()) << out.stderr_text;
   // Attached under the provisional identity, with the pod's address
   // and MAC so the datapath can deliver to it.
   ASSERT_EQ(fd_.ops.size(), 1u);
@@ -255,6 +269,47 @@ TEST_F(PluginTest, AFailedAddLeavesNothingBehind) {
     EXPECT_FALSE(fs::exists(root_ / "ipam" / "f" / "10.244.1.1")) << where;
   }
   EXPECT_TRUE(fd_.ops.empty());
+}
+
+TEST_F(PluginTest, IPv6ThatCannotBeTurnedOffIsLoggedNotFatal) {
+  dp_.fail_at = "noipv6";
+  auto out = Run("ADD", Conf());
+  ASSERT_EQ(out.exit_code, 0) << out.stdout_text;
+  const auto host = HostVethName("c1", "eth0");
+  // Both ends tried, each failure said, and the pod plumbed and
+  // attached as ever.
+  EXPECT_NE(out.stderr_text.find(
+                "could not turn IPv6 off on /run/netns/pod eth0: no such"),
+            std::string::npos)
+      << out.stderr_text;
+  EXPECT_NE(out.stderr_text.find("could not turn IPv6 off on " + host +
+                                 ": no such"),
+            std::string::npos)
+      << out.stderr_text;
+  EXPECT_EQ(std::ranges::count_if(dp_.calls,
+                                  [](const std::string& c) {
+                                    return c.starts_with("noipv6");
+                                  }),
+            2);
+  EXPECT_TRUE(dp_.links.contains(host));
+  ASSERT_EQ(fd_.ops.size(), 1u);
+  EXPECT_EQ(fd_.ops[0], "attach " + host + " 3");
+}
+
+TEST_F(PluginTest, AKernelWithoutIpv6IsSaidOnceAndTheAddGoesOn) {
+  dp_.fail_at = "noipv6-kernel";
+  auto out = Run("ADD", Conf());
+  ASSERT_EQ(out.exit_code, 0) << out.stdout_text;
+  const auto host = HostVethName("c1", "eth0");
+  // Nothing to turn off on the pod's end means nothing on the node's.
+  EXPECT_EQ(dp_.calls,
+            (std::vector<std::string>{
+                "veth " + host + " eth0", "noipv6 /run/netns/pod eth0",
+                "pod 10.244.1.1 via 169.254.1.1 lladdr 02:00:00:00:00:01",
+                "route 10.244.1.1 dev " + host}));
+  EXPECT_EQ(out.stderr_text,
+            "f-cni: IPv6 is disabled on this node; nothing to turn off\n");
+  EXPECT_EQ(fd_.ops.size(), 1u);
 }
 
 TEST_F(PluginTest, FdDownIsTryAgainLaterAndUndoesThePlumbing) {
@@ -395,7 +450,9 @@ TEST_F(DualStackTest, AddGivesBothFamiliesAndAttachesBoth) {
   const auto host = HostVethName("c1", "eth0");
   // The IPv4 steps as on a single-stack node, then the pod's IPv6 and
   // the node's /128 with the pod's MAC as a permanent neighbour.
+  // A pod with IPv6 keeps it on both ends: nothing turned off.
   ASSERT_EQ(dp_.calls.size(), 5u);
+  for (const auto& c : dp_.calls) EXPECT_FALSE(c.starts_with("noipv6")) << c;
   EXPECT_EQ(dp_.calls[2], "pod6 fd00:10:244:1::1 via fe80::1");
   EXPECT_EQ(dp_.calls[3], "route " + std::string("10.244.1.1 dev ") + host);
   EXPECT_EQ(dp_.calls[4], "route6 fd00:10:244:1::1 dev " + host +

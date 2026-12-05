@@ -85,6 +85,10 @@ class Plugin {
       -> std::expected<void, CniError>;
   auto Status(const NetConf& conf) -> std::expected<void, CniError>;
   auto Gc(const NetConf& conf) -> std::expected<void, CniError>;
+  /// IPv6 off on both ends of a pod's veth that carries no IPv6, the
+  /// pod's end first. A failure is logged, never fatal: the pod works
+  /// either way, it only sends link-local noise.
+  auto DisableVethIpv6(const Env& env, const std::string& host) -> void;
 
   auto Log(std::string line) -> void;
 

@@ -4,11 +4,13 @@
 #include "f/cni/plugin.h"
 
 #include <algorithm>
+#include <array>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <set>
 #include <system_error>
+#include <utility>
 
 #include "f/cni/ipam.h"
 #include "f/cni/zmtp.h"
@@ -197,6 +199,29 @@ auto Plugin::Run(const Getenv& getenv, std::string_view stdin_text)
   return Outcome{VersionJson().dump() + "\n", "", 0};
 }
 
+auto Plugin::DisableVethIpv6(const Env& env, const std::string& host)
+    -> void {
+  // The kernel would give both ends a link-local address once the pair
+  // has a carrier, and each would announce it (duplicate-address
+  // detection, MLD reports, a router solicitation) into a pod whose
+  // IPv4-only policy drops them as noise. Before ConfigurePod brings
+  // the pod's end up, so the pair has never had a carrier.
+  const std::array<std::pair<std::string, std::string>, 2> ends{
+      {{env.netns, env.ifname}, {"", host}}};
+  for (const auto& [netns, ifname] : ends) {
+    const auto where =
+        netns.empty() ? ifname : std::format("{} {}", netns, ifname);
+    auto r = dp_.DisableIpv6(netns, ifname);
+    if (!r) {
+      Log(std::format("could not turn IPv6 off on {}: {}", where,
+                      r.error()));
+    } else if (!*r) {
+      Log("IPv6 is disabled on this node; nothing to turn off");
+      return;
+    }
+  }
+}
+
 auto Plugin::Add(const Env& env, const NetConf& conf)
     -> std::expected<json, CniError> {
   if (!dp_.NetnsExists(env.netns)) {
@@ -248,6 +273,7 @@ auto Plugin::Add(const Env& env, const NetConf& conf)
       dp_.CreateVeth({host, env.ifname, env.netns, conf.mtu});
   if (!host_mac) return unwind(ErrorCode::kNetlink, host_mac.error());
   undo.push_back([&] { (void)dp_.DeleteLink(host); });
+  if (!addr6) DisableVethIpv6(env, host);
 
   auto pod_mac = dp_.ConfigurePod(
       env.netns, env.ifname,

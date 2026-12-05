@@ -19,6 +19,7 @@
 #include <array>
 #include <cerrno>
 #include <cstring>
+#include <filesystem>
 #include <format>
 #include <fstream>
 #include <sstream>
@@ -528,6 +529,15 @@ class LinuxDataplane : public Dataplane {
     return {};
   }
 
+  auto DisableIpv6(const std::string& netns, const std::string& ifname)
+      -> std::expected<bool, std::string> override {
+    if (netns.empty()) return WriteDisableIpv6("/proc/sys", ifname);
+    // /proc/sys/net is the namespace of the thread that opens it.
+    NetnsGuard in(netns);
+    if (!in.ok()) return std::unexpected(in.error());
+    return WriteDisableIpv6("/proc/sys", ifname);
+  }
+
   auto DeleteLink(const std::string& ifname)
       -> std::expected<bool, std::string> override {
     Rtnl nl;
@@ -608,6 +618,35 @@ class LinuxDataplane : public Dataplane {
 
 auto MakeLinuxDataplane() -> std::unique_ptr<Dataplane> {
   return std::make_unique<LinuxDataplane>();
+}
+
+auto WriteDisableIpv6(const std::string& proc_sys, const std::string& ifname)
+    -> std::expected<bool, std::string> {
+  namespace fs = std::filesystem;
+  // A name that could leave conf/ would write some other sysctl.
+  if (ifname.empty() || ifname.size() >= IFNAMSIZ || ifname == "." ||
+      ifname == ".." || ifname.find('/') != std::string::npos) {
+    return std::unexpected(
+        std::format("\"{}\" is not an interface name", ifname));
+  }
+  const fs::path ipv6 = fs::path(proc_sys) / "net" / "ipv6";
+  std::error_code ec;
+  if (!fs::is_directory(ipv6, ec)) return false;
+  const fs::path path = ipv6 / "conf" / ifname / "disable_ipv6";
+  if (!fs::exists(path, ec)) {
+    return std::unexpected(std::format("{} does not exist", path.string()));
+  }
+  std::ofstream out(path);
+  if (!out) {
+    return std::unexpected(std::format("cannot open {}", path.string()));
+  }
+  out << "1\n";
+  out.flush();
+  out.close();
+  if (out.fail()) {
+    return std::unexpected(std::format("cannot write {}", path.string()));
+  }
+  return true;
 }
 
 }  // namespace f::cni
