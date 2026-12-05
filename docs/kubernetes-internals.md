@@ -2,7 +2,7 @@
 
 How f works as a cluster's CNI, and the evidence that it does. [kubernetes.md](kubernetes.md) is the user guide: installing, settings, operating, limits. This page is the long form behind it. Where a topic is in both, the heading is the same. Words such as fd, zone, uplink, bundle and identity are in the [glossary](glossary.md).
 
-What is new in 0.14 is marked *since 0.14*.
+What is new in 0.15 is marked *since 0.15*.
 
 ## What runs where
 
