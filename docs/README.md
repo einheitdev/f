@@ -64,6 +64,8 @@ The specifications are the reference, and stay the authority on meaning: [FWL_V0
 
 Not user documentation: how the project itself is developed.
 
+- [CONTRIBUTING.md](../CONTRIBUTING.md) — building, the tests (and which need root or kind), style, and submitting a change or a bug report.
+- [GOVERNANCE.md](../GOVERNANCE.md) — who decides, how, and how releases are made; and the [code of conduct](../CODE_OF_CONDUCT.md).
 - [F_DEVELOPMENT_METHODOLOGY.md](F_DEVELOPMENT_METHODOLOGY.md) — how this codebase is worked on.
 - [design/](design/README.md) — historical design notes, kept for their reasoning.
 - [releasing.md](releasing.md) — how a release is made and checked, step by step: the images, the checks on kind (`tests/e2e/release_check.py`), what to write down, the tag.
