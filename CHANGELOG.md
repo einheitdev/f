@@ -9,6 +9,7 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 ### Added
 
 - `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1) and `GOVERNANCE.md`, and issue and pull request templates.
+- The website, https://einheit.dev: the docs, install, benchmarks and changelog, built from this repository (`site/`), with a signed APT repository once its key is set.
 
 ## [0.15.0] - 2026-12-05
 
