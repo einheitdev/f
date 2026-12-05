@@ -124,7 +124,7 @@ The latest release is [0.14.0](https://github.com/einheitdev/f/releases/latest).
 
 ## Documentation
 
-[Docs index](docs/README.md) · Kubernetes: [Quickstart on kind](docs/quickstart-kind.md) · [Kubernetes guide](docs/kubernetes.md) · [GKE](docs/gke.md) · [EKS](docs/eks.md) · [Observability](docs/observability.md) · Firewall: [Host firewall in ten minutes](docs/host-firewall.md) · [First hour (appliance)](docs/first-hour.md) · [Concepts](docs/concepts.md) · [Recovery](docs/recovery.md) · Both: [FWL guide](docs/fwl/README.md) · [FWL reference](docs/FWL_V04_SPEC.md) · [Performance](docs/performance.md) · [Glossary](docs/glossary.md) · [Building and testing](docs/building.md)
+[Docs index](docs/README.md) · Kubernetes: [Quickstart on kind](docs/quickstart-kind.md) · [Kubernetes guide](docs/kubernetes.md) · [GKE](docs/gke.md) · [EKS](docs/eks.md) · [Observability](docs/observability.md) · Firewall: [Host firewall in ten minutes](docs/host-firewall.md) · [First hour (appliance)](docs/first-hour.md) · [Concepts](docs/concepts.md) · [Recovery](docs/recovery.md) · Both: [FWL guide](docs/fwl/README.md) · [FWL reference](docs/FWL_V04_SPEC.md) · [Performance](docs/performance.md) · [Glossary](docs/glossary.md) · [Building and testing](docs/building.md) · [Changelog](CHANGELOG.md)
 
 ## License
 

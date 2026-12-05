@@ -602,6 +602,9 @@ install(FILES VERSION DESTINATION lib/f/python/fwl COMPONENT f)
 # The license, where Debian policy looks for it.
 install(FILES LICENSE DESTINATION share/doc/f-firewall RENAME copyright
         COMPONENT f)
+# The upstream changelog beside it, under the name Debian policy gives it.
+install(FILES CHANGELOG.md DESTINATION share/doc/f-firewall
+        RENAME changelog COMPONENT f)
 # The Kubernetes node agent: a second package beside the compiler, which
 # it runs, and its own launcher (deploy/f_agent_launcher.py).
 install(PROGRAMS deploy/f_agent_launcher.py

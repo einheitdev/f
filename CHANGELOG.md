@@ -1,0 +1,369 @@
+# Changelog
+
+All notable changes to f are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+This is the short list. Each release's full notes, with what an upgrade needs, the conformance results and the known limits, are in `docs/RELEASE_vX.Y.Z.md`, linked at the end of its section.
+
+## [Unreleased]
+
+### Added
+
+- `nodeport-acceleration: xdp` in `f-cni-config` (the chart, `kubectl f install --set`): an XDP object on each node's uplink sends a NodePort flow whose backend is on another node straight back out, ahead of the tc programs; off by default, and experimental until it has run on a NIC. In FWL it is `accelerate = xdp` on an `endpoints` zone.
+- `kubectl f sysdump`: what f knows about a cluster in one `.tar.gz` (status, f's objects and logs, policies, events, nodes, Services, a summary of every pod); no Secret is read.
+- `kubectl f status` prints the last error of an f container that crashed or is not ready, reports CiliumNetworkPolicies and CiliumClusterwideNetworkPolicies (which f never enforces), warns of a Helm-owned f CRD without `helm.sh/resource-policy: keep`, and shows the settings in one line.
+- `kubectl f install` warns of Cilium policies and of CiliumNode objects left behind by Cilium.
+- f-agent says at start when another CNI's datapath is left on the node (Cilium's devices, a CNI configuration that sorts before f's), naming the cleanup step.
+- Every `f-cni-config` key is checked: the agent refuses to start on a bad value and names the key, `kubectl f install` refuses it before applying, `kubectl f status` names it in the live ConfigMap, and the chart fails on it.
+- `kubectl f explain` takes a workload at either end (`deploy/NS/NAME`, `sts`, `ds`, `rs`, `job`, and `pod/NS/NAME`).
+- The `log-level` setting, which also sets `fd`'s level (`F_LOG_LEVEL`).
+- `f_agent_info` carries `version` and `git_sha`; process metrics for the agent, and `fd`'s as `f_fd_process_*`.
+- Helm chart values for `imagePullSecrets`, image digests, `podAnnotations`, `podLabels`, `affinity`, `updateStrategy`, `serviceAccount.annotations`, `resources.init`, `extraEnv`, `extraArgs`, `extraVolumes` and `extraVolumeMounts`; `kubectl f install --image repo@sha256:...` sets the digest.
+- A Grafana dashboard and a PrometheusRule with alerts and runbooks (`deploy/monitoring/`), and the chart's `monitoring.*` values for a PodMonitor, ServiceMonitor, PrometheusRule and dashboards, all off by default.
+- `kubectl get firewallpolicies` shows VERSION and AGE, and the selectors with `-o wide`.
+- Documentation: switching from Cilium with a measured runbook and `deploy/k8s/cilium-cleanup.yaml`, Cilium's policies mapped to f's, troubleshooting on Kubernetes, the security posture of every container, rolling back, compatibility and support, dashboards and alerts.
+
+### Changed
+
+- The agent taints its node `f.einheit.dev/agent-not-ready:NoSchedule` while it starts, when its configuration is refused and when `fd` has not answered for 15 s; its first full pass removes the taint.
+- The chart and `kubectl f` write every `f-cni-config` key, `""` for the default, so a key set by a failed upgrade is overwritten by the next upgrade or a rollback instead of surviving Helm's three-way merge.
+- The chart renders the privileged `wireguard` init container only with `encryption: wireguard`.
+- `fd` and the agent use `FallbackToLogsOnError`: a crashed container's last log lines are its termination message.
+
+### Fixed
+
+- f-agent's Events were missing from `kubectl describe` (a refused FirewallPolicy showed `Events: <none>`): they now carry the object's uid.
+- A node whose last bundle `fd` had quarantined after failed starts stayed refused after a Cilium cleanup until a file was removed by hand; the agent now stages the bundle afresh.
+- `kubectl f uninstall` removes the `agent-not-ready` taint a crashlooping agent left on its node.
+- `einheit-f` through a pipe or `docker exec` without a terminal said "terminal too narrow" and clipped values; it now prints tables whole.
+- The 0.13.0 and 0.14.0 notes are corrected: Helm's `--wait` does not wait for every node of the DaemonSet, and a `helm rollback` to 0.13.0 takes the `keep` annotation off f's CRDs.
+
+## [0.14.0] - 2026-12-05
+
+### Added
+
+- A host firewall from the release `.deb` in ten minutes (`docs/host-firewall.md`); `docs/install.md`'s host path starts from the release package, and the release notes end with what each release file is.
+- `fwl` syntax errors in the language's own words, naming the block to move, or the closest real field for a misspelt one.
+- `fwl test --source rules.fw tests/` tests a policy file with `.pkt` cases that embed none; `fwl test` takes a single `.pkt` file and refuses an empty directory.
+- `fwl --version` and `-V`.
+- `einheit-f table forget <table> <address>...`, and `show table` lists a learned table's entries with their age and the time left.
+- `kubectl f drops`: every node's recent policy drops, merged by time.
+- `kubectl f bans` and `kubectl f unban ADDRESS|NS/POD`: what FirewallPolicies remembered on every node, and lifting a ban.
+- Drops name who refused them: a FirewallPolicy with its rule and table, an isolating FQDNPolicy, or `init:` for a new pod its agent has not yet labelled.
+- The chart's CRDs carry `helm.sh/resource-policy: keep`, so `helm uninstall` leaves them and every FirewallPolicy and FQDNPolicy in place.
+- `kubectl f uninstall --keep-crds` labels the kept CRDs for Helm release `f` in `kube-system` to adopt.
+- `kubectl f uninstall` says what it costs (Services stop without kube-proxy, the policies deleting the CRDs takes); every printed `helm upgrade` carries `--version`.
+
+### Changed
+
+- IPv6 neighbour discovery passes whatever isolates a pod and is no longer a policy drop; an isolated pod can send any ICMPv6 to `ff02::/16` and `fe80::/10`, which reaches only its own node.
+- On an IPv4-only cluster, or with `ipv6: "0"`, `f-cni` turns IPv6 off on the pod's veth; pods created before the upgrade keep their link-local addresses until they are recreated.
+- The reload reply's `version` is now the bundle directory and the format version is in a new `language` field; `set rule` labels its row `bundle`. Scripts that read `version` as the format version should read `language`.
+- A reload of a policy that does not compile answers `policy_error` with the compiler's own line, where it said `fd_error` / `compile exit=1`.
+- firstboot's default policy no longer admits udp 53 and udp 123 by source port and drops IPv6 explicitly; an existing box keeps its `/etc/f/rules.fw`.
+- Drop output: direction `firewall` and `init:` lines in `f-agent drops` and `kubectl f drops`, and `f_policy_drops_total`'s `policy` label is the FirewallPolicy or `init`.
+- libbpf's messages go through `fd`'s log at a level; the `Exclusivity flag on` message of every reload is a debug line.
+
+### Fixed
+
+- `fwl interpret` crashed with a `TypeError` on any rule with a condition.
+- Every relative link on the release page was a 404 (0.13.0's); the release workflow makes them absolute at the tag and refuses notes with a link to a missing file.
+
+Full notes: [docs/RELEASE_v0.14.0.md](docs/RELEASE_v0.14.0.md)
+
+## [0.13.0] - 2026-12-04
+
+### Added
+
+- `kubectl f uninstall` removes what `kubectl f install` applied (`--keep-crds`, `--dry-run`); it refuses a Helm install and prints the `helm uninstall`.
+- `kubectl f status --wait` returns once every node has put in force the policies the API holds.
+- The agent names an API server it cannot reach, and why, in its log and in `kubectl f status`.
+- Helm on a cluster without kube-proxy is documented, and the chart's notes print the `helm upgrade` that sets `config.api-host`.
+- `kubectl f explain` marks verdicts that depend on learned state, says when an answer depends on DNS, and takes `--to HOSTNAME:PORT/PROTO`.
+- Flow records name the FQDNPolicy that allowed a connection.
+- `SECURITY.md`: how to report a vulnerability privately.
+- `docs/releasing.md`, the release procedure, with every check a script in `tests/e2e`.
+
+### Changed
+
+- f is licensed under the MIT license: the repository, the `fwl` and `kubectl-f` packages, the `.deb` and the Helm chart. Releases before 0.13.0 carried no license.
+- The agent container has a readiness probe and is Ready only after its first pass, so a rollout waits for each node and stops at the first node whose agent cannot work.
+- Output scripts may read: `explain`'s lines without `-v` carry no identity numbers or table names, `kubectl f policy test` numbers a failing step from 1 and says `allow`/`drop`, and `kubectl f flows` exits 1 when a node records no flows.
+- `kubectl f status` and `f-agent status` say what a problem means for the node, and every docs pointer in a hint or log line is a URL of the running release's page.
+
+### Fixed
+
+- An open Service connection was reset when the same pod connected straight to the backend from the same source port; the newer flow now leaves with another source port (61000-65535).
+
+Full notes: [docs/RELEASE_v0.13.0.md](docs/RELEASE_v0.13.0.md)
+
+## [0.12.0] - 2026-12-04
+
+### Added
+
+- Flow records, off by default (`flow-records`, `flow-sample`, `flow-otlp-endpoint`): each connection a pod's veth admits, with both ends, the Service and the policies; `kubectl f flows`, `f-agent flows`, OTLP/HTTP export and metrics.
+- Direct server return for NodePorts, `nodeport-mode: dsr` (IPv4, native routing, no encryption); the default stays `snat`.
+- `kubectl f` compares its version with the agents' and says which release a subcommand needs.
+- `kubectl f status` counts FirewallPolicies in force and refused and FQDNPolicies per node, and reports settings the agents do not know; `kubectl get firewallpolicies` and `fqdnpolicies` show selectors, tests and age.
+- `kubectl f install` says why it chose each setting and refuses to overwrite a Helm install (`--force` overrides).
+- A quickstart on kind, a glossary, and `docs/kubernetes.md` split into the user guide and `docs/kubernetes-internals.md`.
+
+### Changed
+
+- A settings change rolls the agents: `kubectl f install --set` and `helm upgrade` restart them when `f-cni-config` changes.
+- `explain` and `simulate` answer first in a one-line headline, then one line per hook; the packets and rule texts are `-v`.
+- A FirewallPolicy pods block that begins by allowing established flows now judges new connections from pods on the same node too.
+- The agent logs a WARNING for each setting in `f-cni-config` it does not know, where 0.11.0 ignored it.
+- `einheit-f show conntrack` names entries `established`, `half-closed`, `closed` or `reset`.
+- EKS with WireGuard no longer needs the nodes' source/destination check off.
+
+### Fixed
+
+- Half-closed connections were removed after 10 s of quiet; they now keep the idle timeout.
+
+### Security
+
+- NetworkPolicy bypass: with a FirewallPolicy whose uplink block reads `conntrack(pkt).state`, clients outside the cluster reached a pod through that node's uplink whatever its ingress NetworkPolicy said, and a FirewallPolicy never judged clients on its own node. A flow is now new at the hook that delivers it. Upgrade every node.
+
+Full notes: [docs/RELEASE_v0.12.0.md](docs/RELEASE_v0.12.0.md)
+
+## [0.11.0] - 2026-12-04
+
+### Added
+
+- f-agent translates the objects that changed rather than the whole cluster, on by default; metrics `f_agent_incremental_passes_total`, `f_agent_full_passes_total` and `f_agent_incremental_checks_total`, and `--verify-incremental N` and `--no-incremental`.
+- `rate_limit(..., precision=exact|per_cpu)`.
+- `.pkt` sequence steps take `cpu: <0..3>`.
+- `fwl/fwl/tools/rl_cost.py` measures what each precision costs.
+
+### Changed
+
+- `rate_limit` budgets are exact by default, one for the machine instead of one per CPU, so a limit on traffic spread over CPUs fires sooner. Add `precision=per_cpu` to keep 0.10's behaviour; the shipped `storm_shield.fw` and `web_server_ddos.fw` now say it.
+- `precision=per_cpu` updates each CPU's copy in place instead of taking the bucket's lock on every packet.
+
+### Fixed
+
+- The documented `ssh-guard` FirewallPolicy banned only some of the time, its rate limit counted per CPU.
+- Two nodes sharing an address put two entries for it in the ipcache.
+
+Full notes: [docs/RELEASE_v0.11.0.md](docs/RELEASE_v0.11.0.md)
+
+## [0.10.0] - 2026-12-04
+
+### Added
+
+- `FirewallPolicy` (`f.einheit.dev/v1alpha1`): an FWL program for selected pods and the nodes' uplinks, with `.pkt` tests every node runs before it is enforced.
+- `kubectl f policy test FILE...` runs those tests offline, for CI.
+- `f-agent simulate` and `kubectl f simulate`: what a packet would meet with FirewallPolicies proposed or left out.
+- FWL `endpoints wg { handoff = uplink }`.
+
+### Changed
+
+- With `encryption: wireguard`, the reply of a NodePort or LoadBalancer connection sent on to another node crosses through WireGuard; 0.9.0 sent it in the clear. Nodes publish `f.einheit.dev/wireguard-handoff: on`; remove it when downgrading below 0.10.0.
+- An agent's pass costs linear time, not quadratic, and at rest the agent does nearly nothing.
+- The manifest adds the FirewallPolicy CRD, RBAC to read FirewallPolicies, and RBAC to watch the `kube-system/f-identities` ConfigMap instead of reading it on a timer.
+
+### Fixed
+
+- Past 2,047 nodes every node's agent stopped taking changes, its node table full.
+- `kubectl f connectivity test` failed on a freshly made cluster with "no schedulable, Ready node".
+- `kubectl f simulate` ignored a refused FirewallPolicy's history.
+- `f-agent explain` and `simulate` ran the uplink's hooks with no identity, so a FirewallPolicy's uplink block never applied in their answers.
+- The documented host FirewallPolicy example left SSH over IPv6 open on dual-stack nodes.
+
+Full notes: [docs/RELEASE_v0.10.0.md](docs/RELEASE_v0.10.0.md)
+
+## [0.9.0] - 2026-12-03
+
+### Added
+
+- `kubectl f`, a kubectl plugin: `install --platform kind|gke|eks`, `status`, `connectivity test` and `explain`.
+- A Helm chart, `oci://ghcr.io/einheitdev/charts/f`.
+- `/status` beside `/metrics` on each agent, and `f-agent status`.
+- `encryption: wireguard` between nodes.
+- `FQDNPolicy` (`f.einheit.dev/v1alpha1`): egress to DNS names without a proxy; in FWL, `observe dns_responses into <table>`.
+- Drop records name the deciding policy, and `f-agent explain` says what would happen to a described packet.
+
+### Changed
+
+- The manifest adds the FQDNPolicy CRD, its RBAC rule and a `wireguard` init container.
+
+### Fixed
+
+- Restarting or upgrading f cut connections through Services.
+- Uninstall left routes, devices and the CNI configuration behind.
+- `fwl compile -o <directory>` printed a Python traceback instead of an error.
+
+Full notes: [docs/RELEASE_v0.9.0.md](docs/RELEASE_v0.9.0.md)
+
+## [0.8.2] - 2026-12-02
+
+### Added
+
+- Amazon EKS: the `loopback` CNI plugin ships in the image, `pod-cidr-pool`, and `api-host` may be a name.
+- `routing: tunnel` carries IPv6 on dual-stack clusters; IPv6-only clusters with `routing: native`; a pod reaches another node's NodePort through the tunnel.
+- Stale policy is reported: `f_agent_policy_stale` and Events `NetworkPolicyStale` and `NetworkPolicyNotEnforced`.
+- `services-max`, and `f_agent_services_unprogrammed` for a Service that does not fit.
+- `metrics-address`.
+- A LoadBalancer ingress with only a hostname is captured through its NodePort.
+- A tc rule with ports reads a later fragment with its first fragment's ports.
+- Images on Docker Hub: `kruskowski/f` and `kruskowski/f:X.Y.Z-compiler`.
+
+### Changed
+
+- NetworkPolicy is written into tables instead of compiled into each pod's program, so policy changes are table writes and the program's size does not grow with the policies.
+- The agent replans only the Services that changed.
+
+### Fixed
+
+- A direct connection reusing a Service connection's 4-tuple timed out until the Service flow expired.
+- IPv6 ipBlock policies on dual-stack clusters were not enforced.
+
+Full notes: [docs/RELEASE_v0.8.2.md](docs/RELEASE_v0.8.2.md)
+
+## [0.8.1] - 2026-12-02
+
+### Added
+
+- GKE Standard as a platform: `routes: "0"`, the `f.einheit.dev/agent-not-ready` node taint, and `proxy-healthz: "10256"`.
+- IPv4 and IPv6 fragments are translated through Services and masquerade.
+- FWL examples `tripwire.fw` and `trap_ban.fw`.
+
+### Changed
+
+- Pods take the MTU of the node's main interface instead of a fixed 1500.
+- The manifest adds the `patch` permission on nodes.
+
+### Fixed
+
+- A node's own connection to an `externalTrafficPolicy: Local` NodePort was refused when that node had no backend.
+- The FWL interpreter forgot what `remember` learned when the policy started with no table data.
+
+Full notes: [docs/RELEASE_v0.8.1.md](docs/RELEASE_v0.8.1.md)
+
+## [0.8.0] - 2026-12-01
+
+### Added
+
+- Dual-stack clusters: pods get an IPv6 address, NetworkPolicy and Services work on IPv6, and IPv6 masquerade (`masquerade6`).
+- LoadBalancer Services and `externalIPs`, in both families.
+- `internalTrafficPolicy: Local`.
+- A Service with no endpoints refuses connections at once.
+- Services and EndpointSlices labelled for another proxy are left alone.
+- ICMP errors about translated traffic reach the pod, so path-MTU discovery works.
+- Prometheus metrics on every node, port 9890 (`metrics-port`).
+- `f-agent drops`, with `drop-events: "on"`.
+
+### Changed
+
+- `sessionAffinity: ClientIP` honours `timeoutSeconds`, Kubernetes' default 3 hours; in 0.7.0 a client stayed on one backend for good.
+- Every node listens on port 9890 for metrics.
+- LoadBalancer and external addresses are served only with `nodeports: "1"`.
+
+### Fixed
+
+- fd stopped accepting policy reloads on a dual-stack cluster once a policy gained address ranges of both families.
+
+Full notes: [docs/RELEASE_v0.8.0.md](docs/RELEASE_v0.8.0.md)
+
+## [0.7.0] - 2026-11-30
+
+### Added
+
+- Masquerade: pods reach the outside from the node's address, on by default (`masquerade: "0"` turns it off).
+- `routing: tunnel` carries pod traffic between nodes over VXLAN.
+- Identities are numbered once for the cluster, in the `kube-system/f-identities` ConfigMap.
+- ClusterIP Services work from the node and from hostNetwork pods, so a cluster runs without kube-proxy.
+- NodePort reaches backends on other nodes with `externalTrafficPolicy: Cluster`.
+
+### Changed
+
+- Identities are renumbered once on upgrade, as table writes.
+
+### Removed
+
+- Bundles are no longer read from `/usr/share/f/compiled`; a box whose only bundles are there refuses to start and logs the `mv` that fixes it.
+
+Full notes: [docs/RELEASE_v0.7.0.md](docs/RELEASE_v0.7.0.md)
+
+## [0.6.0] - 2026-11-30
+
+### Added
+
+- f as a Kubernetes CNI: `f-cni` and `f-agent`, installed with `deploy/k8s/f-cni.yaml`.
+- NetworkPolicy for IPv4 L3/L4.
+- Services without kube-proxy: ClusterIP, `sessionAffinity: ClientIP`, hairpin, and NodePort to the node's own backends.
+- Anti-spoofing per pod, on by default.
+- No outage on a clean `fd` restart in CNI mode (`on_stop: keep`).
+- Runtime-writable tables: `table add|del|replace|batch` on a table declared `writable = true`.
+- Identities: `value = ident` tables read with `ident(addr, table)`.
+- Exact-match tables keyed by identity, port or address.
+- Endpoints zones and `@tc_ingress` / `@tc_egress` programs, attached with `endpoint attach`.
+- `redirect to <endpoints zone>`.
+
+### Changed
+
+- `ident` is a reserved word.
+
+### Deprecated
+
+- Reading compiled bundles from `/usr/share/f/compiled`: 0.6.0 is the last release that does.
+
+Full notes: [docs/RELEASE_v0.6.0.md](docs/RELEASE_v0.6.0.md)
+
+## [0.5.0] - 2026-11-29
+
+### Added
+
+- The first release that installs as a package: a `.deb`, a tarball, the `fwl` wheel, and multi-arch runtime and compiler images.
+- The web UI needs a login, and there is no default account.
+- External addressing for hosts that own their network, and cloud-init provisioning.
+- `fctl health` for container probes.
+
+### Changed
+
+- `fd` never evicts another XDP program.
+
+This release has no notes file; this section is taken from the `v0.5.0` tag's message.
+
+## 0.3 - 2026-06-28
+
+A release of the FWL language, before f carried a version number; it was never tagged.
+
+### Added
+
+- `log(sample=N)` logs every N-th matching packet.
+- `count(name)` reads a counter in a condition.
+- Conntrack garbage collection honours `conntrack_timeout_s`, every `gc_interval_s`.
+- `.pkt` tests assert `expected.counter_changes` and `expected.log_events`.
+
+Full notes: [docs/RELEASE_v0.3.md](docs/RELEASE_v0.3.md)
+
+## 0.2 - 2026-05-01
+
+A release of the FWL language, before f carried a version number; it was never tagged.
+
+### Added
+
+- IPv6 fields (`pkt.src_ip6`, `pkt.dst_ip6`), literals, CIDR blocks and the `icmp6` protocol.
+- `geoip()`, matching addresses by country.
+- Tier 2 programmable functions: `def firewall(pkt):` with `if`/`elif`/`else`, typed locals and action statements.
+
+### Fixed
+
+- An IPv6 frame at a program without IPv6 rules could match an IPv4 comparison against a zero address in BPF.
+
+Full notes: [docs/RELEASE_v0.2.md](docs/RELEASE_v0.2.md)
+
+[unreleased]: https://github.com/einheitdev/f/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/einheitdev/f/compare/v0.13.0...v0.14.0
+[0.13.0]: https://github.com/einheitdev/f/compare/v0.12.0...v0.13.0
+[0.12.0]: https://github.com/einheitdev/f/compare/v0.11.0...v0.12.0
+[0.11.0]: https://github.com/einheitdev/f/compare/v0.10.0...v0.11.0
+[0.10.0]: https://github.com/einheitdev/f/compare/v0.9.0...v0.10.0
+[0.9.0]: https://github.com/einheitdev/f/compare/v0.8.2...v0.9.0
+[0.8.2]: https://github.com/einheitdev/f/compare/v0.8.1...v0.8.2
+[0.8.1]: https://github.com/einheitdev/f/compare/v0.8.0...v0.8.1
+[0.8.0]: https://github.com/einheitdev/f/compare/v0.7.0...v0.8.0
+[0.7.0]: https://github.com/einheitdev/f/compare/v0.6.0...v0.7.0
+[0.6.0]: https://github.com/einheitdev/f/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/einheitdev/f/releases/tag/v0.5.0

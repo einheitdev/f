@@ -44,6 +44,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "ci"))
+import changelog  # noqa: E402
 import release_notes  # noqa: E402
 sys.path.insert(0, str(REPO / "deploy"))
 # The CTest names that need what a CI runner does not have. The PTY
@@ -381,6 +382,14 @@ def step_tag_check(runner, opts):
     raise StepFailed(f"{notes.relative_to(REPO)}: " + "; ".join(found))
   print(f"{notes.relative_to(REPO)}: every link resolves at "
         f"{opts.release_tag}")
+  # CHANGELOG.md is the short list across releases: the release branch
+  # moves the Unreleased entries into a dated section for this version,
+  # with its compare link (docs/releasing.md).
+  found = changelog.check(version, REPO)
+  if found:
+    raise StepFailed(f"{changelog.PATH}: " + "; ".join(found))
+  print(f"{changelog.PATH}: [{version}] is dated and linked, and every "
+        f"link resolves")
 def helm_arch(machine=None):
   """get.helm.sh's name for this machine's architecture."""
   machine = (machine or host_platform.machine()).lower()
