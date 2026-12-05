@@ -1586,6 +1586,10 @@ _EXPECTED_KEYS = frozenset({
   # every one compared), and the `fwl_drop_stats` slots it moved (the
   # complete set: {} for a packet no rule dropped).
   "drop_events", "drop_stats",
+  # XDP NodePort acceleration: what the zone's XDP object did with the
+  # packet in the routed world of `fwl/fwl/accel_oracle.py` -- `tx`
+  # (sent it back out), `pass` (left it to the tc objects) or `drop`.
+  "xdp",
   # Flow records: the `fwl_flow_events` records the packet wrote (the
   # complete list, each a mapping of the fields `FLOW_RECORD_KEYS`
   # names, every one compared), and the `fwl_flow_stats` slots it moved
@@ -2315,6 +2319,15 @@ def _check_masq_expectations(expected: dict, where: str) -> None:
   stats = expected.get("dsr_stats")
   if stats is not None and not isinstance(stats, dict):
     raise ValueError(f"{where}.dsr_stats must be a mapping")
+  xdp = expected.get("xdp")
+  if xdp is not None and xdp not in XDP_WORDS:
+    raise ValueError(
+      f"{where}.xdp is one of {', '.join(sorted(XDP_WORDS))}, not "
+      f"{xdp!r}")
+
+
+# What an XDP NodePort object may do with a packet (`expected.xdp`).
+XDP_WORDS = frozenset({"tx", "pass", "drop"})
 
 
 # An endpoints zone that translates sources: its case's `endpoints:` are

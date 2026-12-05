@@ -349,6 +349,9 @@ class TestOmission:
         "@tc_ingress(uplink)\n"
         "allow\n"
       ), "uplink")),
+      # The XDP NodePort object's scratch words and tally exist only in
+      # a zone's XDP object (`accelerate = xdp`).
+      _accel_source(),
       # The handoff tally exists only in a handoff zone's object.
       emitter.emit(_zone(_analyze(
         'table c {\n  kind = cidr4\n  max = 8\n  source = "c.txt"\n}\n'
@@ -431,6 +434,20 @@ class TestMisclassification:
     a = files["a.bpf.c"]
     b = files["b.bpf.c"]
     assert "} fwl_rl_g0 SEC" in a and "} fwl_rl_g0 SEC" in b
+
+
+def _accel_source():
+  """An uplink zone's XDP NodePort object (fwl/fwl/accel.py)."""
+  from fwl import accel
+  program = _analyze(
+    'table s {\n  kind = service\n  max = 8\n  backends = b\n'
+    '  source = "s.txt"\n}\n'
+    'table b {\n  kind = backend\n  max = 8\n  source = "b.txt"\n}\n'
+    "endpoints uplink { services = s source_check = off "
+    "snat_remote = on accelerate = xdp }\n"
+    "@tc_ingress(uplink)\n"
+    "allow\n")
+  return accel.emit_object(program, program.endpoints[0])
 
 
 # --------------------------------------------------------------------

@@ -930,6 +930,16 @@ class EndpointsDecl:
   # its frontend, and loses the option. A backend outside the set, a
   # fragment of a UDP datagram and IPv6 keep `snat_remote`.
   dsr: "TableRef | None" = None
+  # XDP NodePort acceleration (`{ accelerate = xdp }`, needs
+  # `snat_remote`): the zone gets a third object, `<zone>.xdp.bpf.o`,
+  # which `fd` attaches to the endpoint's XDP hook in driver mode. It
+  # takes a packet only where the tc objects' whole work on it is known
+  # to end in a send back out of the same interface -- a frontend's
+  # flow for a backend on another node, a `snat_remote` flow's reply --
+  # and does that work there, with the same code; everything else is
+  # XDP_PASS and the tc objects' (FWL_V04_SPEC.md § XDP NodePort).
+  accelerate: bool = False
+  accelerate_span: "Span | None" = None
   # Encapsulation (`{ tunnel = <table> }`): the zone's endpoint is a
   # collect_md tunnel device (VXLAN). Its @tc_egress program gives every
   # packet the stack sends into the device a tunnel key -- the node that

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from . import (
+  accel, accel_oracle,
   analyzer, ast, bpf_runner, drop_abi, emitter, endpoint_oracle,
   flow_abi,
   handoff_oracle,
@@ -1522,14 +1523,30 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
   return OracleResult("interpreter", "pass", "")
 
 
-def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
-  """Load the program once and run every step's packet against it."""
-  try:
-    program = analyzer.analyze(parser.parse(case.source_fw))
-  except FwlException:
-    return OracleResult(
-      "bpf", "skip", "skipped because compile failed (see interpreter)"
-    )
+@dataclasses.dataclass
+class _SeqInputs:
+  """What a sequence's BPF run is given: the objects, the seeds, and
+  what changes between the steps (`_seq_bpf_inputs`)."""
+  program: Any
+  full: Any
+  c_source: str
+  others: list
+  hooks: list
+  step_objects: list
+  map_init: dict
+  step_ops: list
+  counter_slots: dict
+  has_log: bool
+  packets: list
+  endpoints: tuple
+  zone_by_id: dict
+  emitted_zone: str
+
+
+def _seq_bpf_inputs(program, case: pkt.PktCase) -> _SeqInputs:
+  """The BPF run of a sequence case, before it runs: shared by the BPF
+  oracle and the XDP NodePort oracle, which must seed and change the
+  maps exactly as it does."""
   # See _seq_interpreter_oracle: without this the emitted object is
   # the first zone's, whatever the case declared.
   full = program
@@ -1618,6 +1635,33 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
     (t_up, t_del, {m: int(step.advance * 1e9) for m in aged
                    if f"{m} SEC" in c_source} if step.advance else {})
     for step, (t_up, t_del) in zip(case.sequence, step_ops)]
+  return _SeqInputs(
+    program=program, full=full, c_source=c_source, others=others,
+    hooks=hooks, step_objects=step_objects, map_init=map_init,
+    step_ops=step_ops, counter_slots=counter_slots, has_log=has_log,
+    packets=packets, endpoints=endpoints, zone_by_id=zone_by_id,
+    emitted_zone=emitted_zone)
+
+
+def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
+  """Load the program once and run every step's packet against it."""
+  try:
+    program = analyzer.analyze(parser.parse(case.source_fw))
+  except FwlException:
+    return OracleResult(
+      "bpf", "skip", "skipped because compile failed (see interpreter)"
+    )
+  inp = _seq_bpf_inputs(program, case)
+  # See _seq_interpreter_oracle: `_seq_bpf_inputs` selects the block
+  # with `_zone_program(program, case.ingress_zone, case.hook)`, and
+  # `inp.program` is that block.
+  program, c_source, others = inp.program, inp.c_source, inp.others
+  step_objects, map_init, step_ops = (inp.step_objects, inp.map_init,
+                                      inp.step_ops)
+  counter_slots, has_log, packets = (inp.counter_slots, inp.has_log,
+                                     inp.packets)
+  endpoints, zone_by_id, emitted_zone = (inp.endpoints, inp.zone_by_id,
+                                         inp.emitted_zone)
   try:
     results = bpf_runner.run_sequence(
       c_source, packets, map_init, len(counter_slots), has_log,
@@ -1759,6 +1803,98 @@ def _shared_maps(c_source: str, others: list[str]) -> frozenset[str]:
     and kind.scope == emitter.MapScope.SHARED)
 
 
+def _accel_view(step) -> tuple:
+  """A chain step's maps as the oracles compare them (`accel_oracle`):
+  a reverse entry's age is left out, as an affinity entry's is -- the
+  two chains run some milliseconds apart."""
+  fwd, rev, aff, ports = _service_bpf_flows(step.flows)
+  rev = {k: v._replace(age=None) for k, v in rev.items()}
+  return ((fwd, rev, aff, ports),
+          _nat_from_bytes(step.tables.get("fwl_nat", {}),
+                          step.tables.get("fwl_nat6")),
+          _ct_from_bytes(step.tables))
+
+
+def xdp_nodeport_oracle(case: pkt.PktCase) -> OracleResult | None:
+  """XDP then tc is tc (FWL_V04_SPEC.md § XDP NodePort).
+
+  For a case on the @tc_ingress block of a zone that sends Service
+  flows on (`snat_remote`), with or without `accelerate = xdp`: the
+  zone's XDP object is built as if it asked, and the case runs through
+  `accel_oracle`'s two chains, which must agree; `expected.xdp`, where
+  a case states it, is what the XDP object must have done. None for a
+  case this oracle has nothing to say about."""
+  if case.expected.get("compiles", True) is False:
+    return None
+  try:
+    full = analyzer.analyze(parser.parse(case.source_fw))
+    zp = _zone_program(full, case.ingress_zone, case.hook)
+  except (FwlException, ValueError):
+    return None
+  if zp.programs[0].hook.kind != ast.HOOK_TC_INGRESS:
+    return None
+  zone = zp.programs[0].zone_name
+  e = next((e for e in full.endpoints
+            if e.name == zone and e.snat_remote), None)
+  if e is None:
+    return None
+  steps = case.sequence or ()
+  egress_steps = frozenset(i for i, s in enumerate(steps)
+                           if s.hook == ast.HOOK_TC_EGRESS)
+  p = accel.plan(full, e)
+  if not p.active:
+    return OracleResult("xdp", "skip", f"no XDP object: {p.reason}")
+  accel_src = accel.emit_object(full, e)
+  ingress_src = emitter.emit(zp)
+  egress_src = emitter.emit(_zone_program(full, zone,
+                                          ast.HOOK_TC_EGRESS))
+  if case.sequence is not None:
+    inp = _seq_bpf_inputs(full, case)
+    packets, map_init, step_ops = inp.packets, inp.map_init, inp.step_ops
+    wants = [s.expected.get("xdp") for s in case.sequence]
+  else:
+    map_init, _, _ = _bpf_map_init(zp, case, ingress_src)
+    packets, step_ops = [case.packet.raw], None
+    wants = [case.expected.get("xdp")]
+  try:
+    tc, xdp = accel_oracle.run(ingress_src, egress_src, accel_src,
+                               packets, map_init, step_ops, egress_steps)
+  except bpf_runner.BpfUnavailable as exc:
+    try:
+      bpf_runner.check_compiles(accel_src)
+    except subprocess.CalledProcessError as cexc:
+      return OracleResult(
+        "xdp", "fail", "clang failed on the XDP object:\n"
+        + cexc.stderr.decode("utf-8", "replace"))
+    return OracleResult("xdp", "skip",
+                        f"kernel run unavailable ({exc}); clang passed")
+  except subprocess.CalledProcessError as exc:
+    return OracleResult("xdp", "fail", "clang failed:\n"
+                        + exc.stderr.decode("utf-8", "replace"))
+  except RuntimeError as exc:
+    return OracleResult("xdp", "fail", str(exc))
+  diff = accel_oracle.compare(tc, xdp, _accel_view)
+  if diff:
+    return OracleResult("xdp", "fail", diff)
+  for i, (want, got) in enumerate(zip(wants, xdp), 1):
+    if want is not None and accel_oracle.took(got) != want:
+      return OracleResult(
+        "xdp", "fail",
+        f"step {i}: expected the XDP object to {want}, it did "
+        f"{accel_oracle.took(got)}")
+  return OracleResult("xdp", "pass", "")
+
+
+def _with_xdp(oracles: list, case: pkt.PktCase, bpf: bool) -> list:
+  """`oracles` and, where it has something to say, the XDP NodePort
+  oracle's verdict."""
+  if bpf:
+    extra = xdp_nodeport_oracle(case)
+    if extra is not None:
+      oracles.append(extra)
+  return oracles
+
+
 def _run_sequence_case(case: pkt.PktCase, bpf: bool = True) -> CaseResult:
   """Run all oracles against a multi-packet `sequence:` case."""
   spec = _seq_spec_oracle(case)
@@ -1767,7 +1903,7 @@ def _run_sequence_case(case: pkt.PktCase, bpf: bool = True) -> CaseResult:
   oracles = [spec, _seq_interpreter_oracle(case)]
   if bpf:
     oracles.append(_seq_bpf_oracle(case))
-  return CaseResult(case=case, oracles=oracles)
+  return CaseResult(case=case, oracles=_with_xdp(oracles, case, bpf))
 
 
 def run_case(case: pkt.PktCase, bpf: bool = True) -> CaseResult:
@@ -1789,7 +1925,7 @@ def run_case(case: pkt.PktCase, bpf: bool = True) -> CaseResult:
   oracles = [spec, _interpreter_oracle(case, expected)]
   if bpf:
     oracles.append(_bpf_oracle(case, expected))
-  return CaseResult(case=case, oracles=oracles)
+  return CaseResult(case=case, oracles=_with_xdp(oracles, case, bpf))
 
 
 def _build_map_init(

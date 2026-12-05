@@ -18,6 +18,7 @@ from pathlib import Path
 import click
 
 from . import (
+  accel,
   __version__, analyzer, ast, emitter, log_abi, parser,
   pkt, rulemeta, runner, splitter
 )
@@ -621,6 +622,13 @@ def _compile_zone_objects(program: ast.Program, files: dict,
         compiled[stem] = _compile_one(
           files[f"{stem}.bpf.c"], bundle_dir, f"{stem}.bpf.o",
           attempt_isa)
+      # XDP NodePort acceleration: each zone's XDP object.
+      for p in accel.plans(program):
+        stem = accel.object_stem(p.zone)
+        if f"{stem}.bpf.c" in files:
+          compiled[stem] = _compile_one(
+            files[f"{stem}.bpf.c"], bundle_dir, f"{stem}.bpf.o",
+            attempt_isa)
     except subprocess.CalledProcessError:
       # The branch-range failure, and only that one — `_compile_one`
       # swallows every other compile error. Fall through to the wider
@@ -731,6 +739,11 @@ def _emit_bundle_dir(program: ast.Program, bundle_dir: Path,
     }
 
   endpoints_meta = _manifest_endpoints(program, compiled_objects)
+  # XDP NodePort acceleration: only where a zone asks, so every other
+  # manifest is the one it was.
+  accel_meta = accel.manifest(program, compiled_objects)
+  if endpoints_meta is not None and accel_meta:
+    endpoints_meta["accelerate"] = accel_meta
   sockets_meta = _manifest_sockets(program, files, bundle_dir, isa)
 
   manifest = {
@@ -834,6 +847,15 @@ def _emit_bundle_dir(program: ast.Program, bundle_dir: Path,
       f"attached at runtime by `fd` (attach endpoint <ifname> "
       f"<identity>)"
     )
+  for a in (endpoints_meta or {}).get("accelerate", []):
+    if a["active"]:
+      click.echo(
+        f"accelerate: zone '{a['zone']}' XDP object "
+        f"{'compiled' if a['object'] else 'NOT compiled'}, attached by "
+        f"`fd` in driver mode with the zone's endpoint")
+    else:
+      click.echo(f"accelerate: zone '{a['zone']}' has no XDP object: "
+                 f"{a['reason']}")
   if min_kernel:
     click.echo(
       f"note: built for BPF ISA {isa}, which needs kernel "

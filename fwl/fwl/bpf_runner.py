@@ -892,7 +892,8 @@ def _load_and_run_seq(
 
 # The entry program of a single-program object, by kind: `fwl_prog` for
 # XDP, and one name per tc hook (IV-A4). An object holds exactly one.
-_ENTRY_PROGRAMS = (b"fwl_prog", b"fwl_tc_ingress", b"fwl_tc_egress")
+_ENTRY_PROGRAMS = (b"fwl_prog", b"fwl_tc_ingress", b"fwl_tc_egress",
+                   b"fwl_xdp_accel")
 
 # enum bpf_prog_type, from <linux/bpf.h>.
 BPF_PROG_TYPE_SCHED_CLS = 3

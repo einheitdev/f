@@ -982,6 +982,29 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     ),
   ),
   _MapKind(
+    r"fwl_xa_cb", MapScope.PRIVATE,
+    "XDP NodePort acceleration: the per-CPU words the zone's @tc_ingress "
+    "code keeps in the skb's control block, for the one packet the XDP "
+    "object is running; never pinned, its contents do not outlive the "
+    "packet",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "never pinned, and holds nothing past a single packet"
+    ),
+  ),
+  _MapKind(
+    r"fwl_xdp_stats", MapScope.SHARED,
+    "XDP NodePort acceleration: per-CPU counts of the packets the "
+    "uplink's XDP object sent on (a frontend's flow, a reply), passed "
+    "to the tc objects, dropped, and of those it took that did not end "
+    "in a send. A property of the node's uplink, read as one figure",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "a tally of what the running programs did. A reload starts it "
+      "again, as it starts the zone counters"
+    ),
+  ),
+  _MapKind(
     r"fwl_stages", MapScope.PRIVATE,
     "this object's own stage prog_array; never pinned, for the same "
     "reason as fwl_scratch",
@@ -12056,8 +12079,16 @@ def _emit_zone_source(
   iface_counts: dict[str, int] | None = None,
   endpoints: list[ast.EndpointsDecl] | None = None,
   policy_id: int = 0,
+  accel: bool = False,
 ) -> str:
   """Emit one zone's complete BPF C source.
+
+  `accel` (FWL_V04_SPEC.md § XDP NodePort) asks for the source of a
+  `@tc_ingress` block as `accel.emit_object` builds the zone's XDP
+  object from it: the same text, in XDP vocabulary (not retargeted),
+  with the zone's egress Services reverse and masquerade beside it,
+  returned with the `MapNames` it issued. A split block raises: its
+  stages are tail calls of tc programs.
 
   `policy_id` is `drop_abi.policy_id` of the unit's source text, which
   a drop-recording object stamps into every record.
@@ -12502,6 +12533,18 @@ def _emit_zone_source(
         tc_pull += SVC6_XLATE_CALL
   route_helpers += masq_helpers
   route_helpers += tun_helpers
+  if accel:
+    # What the zone's @tc_egress (`allow` alone) does to a packet the
+    # ingress code sends back out of the uplink: the Services reverse,
+    # then the masquerade. The XDP object runs it after a send, as the
+    # egress hook a tc redirect passes through would.
+    if svc_zone is not None:
+      route_helpers += _SVC_OUT_TEMPLATE.format(
+        **_svc_format(svc_zone, tables or {}, uses_ct))
+    if masq_zone is not None and masq_zone.masquerade is not None:
+      route_helpers += _MASQ_OUT_TEMPLATE.format(
+        zone_id=log_abi.zone_id(masq_zone.name),
+        table_id=masq_zone.masquerade.table_id)
   svc_egress = (svc_zone is not None
                 and zp.hook.kind == ast.HOOK_TC_EGRESS)
   # Where every pass of the body goes: the Services reverse, then the
@@ -12541,6 +12584,10 @@ def _emit_zone_source(
     f"{svc_decl}{tun_decl}{drop_decl}{flow_decl}"
   )
 
+  if plan.split and accel:
+    raise _codegen_error(
+      f"zone {zone_name!r}: its @tc_ingress block is split into a "
+      f"tail-call pipeline, and the XDP object cannot follow tc stages")
   if plan.split:
     # v0.4 § 6.6: N-program tail-call pipeline in one object.
     programs = _emit_split_programs(
@@ -12606,6 +12653,10 @@ int fwl_prog(struct xdp_md *ctx) {{
 
 char _license[] SEC("license") = "GPL";
 {counter_table}"""
+  if accel:
+    # The XDP object's builder adds to this text and checks it against
+    # the names this emission issued.
+    return src, names
   src = _retarget(src, target, zone_name)
   _check_map_scopes(src, names)
   return src
@@ -12953,6 +13004,19 @@ def emit_bundle(program: ast.Program) -> dict[str, str]:
         f"which is emitted as '{SOCK_SOURCE}'. Rename the zone."
       )
     files[SOCK_SOURCE] = sock_src
+  # XDP NodePort acceleration: a zone's XDP object, built from its
+  # @tc_ingress block, on the same pinned maps (fwl/fwl/accel.py).
+  from . import accel
+  for p in accel.plans(program):
+    if not p.active:
+      continue
+    name = f"{accel.object_stem(p.zone)}.bpf.c"
+    if name in files:
+      raise _codegen_error(
+        f"zone {p.zone!r}'s XDP object would be {name!r}, which another "
+        f"object of the bundle already is. Rename the zone.")
+    e = next(e for e in program.endpoints if e.name == p.zone)
+    files[name] = accel.emit_object(program, e, pinned=True)
   _check_bundle_pinned_maps(files)
   files["fwl_shared.h"] = _emit_shared_header(program)
   return files

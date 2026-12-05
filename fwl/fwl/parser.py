@@ -730,6 +730,7 @@ class _ToAst(Transformer):
     masquerade = None
     masquerade6 = None
     dsr = None
+    accelerate = (False, None)
     tunnel = None
     tunnel6 = None
     handoff = None
@@ -760,6 +761,19 @@ class _ToAst(Transformer):
         continue
       if key == "dsr":
         dsr = ast.TableRef(name=value, span=span)
+        continue
+      if key == "accelerate":
+        # XDP NodePort acceleration: `xdp`, or `off` (the default).
+        if value not in ("xdp", "off"):
+          raise FwlException(FwlError(
+            category="syntax",
+            message=(
+              f"endpoints '{name}': accelerate is xdp or off, not "
+              f"'{value}'"
+            ),
+            span=span,
+          ))
+        accelerate = (value == "xdp", span)
         continue
       if key == "tunnel":
         tunnel = ast.TableRef(name=value, span=span)
@@ -801,7 +815,8 @@ class _ToAst(Transformer):
           category="syntax",
           message=(
             f"endpoints '{name}': unknown attribute '{key}' (the "
-            f"attributes are drop_events, dsr, services, services6, "
+            f"attributes are accelerate, drop_events, dsr, services, "
+            f"services6, "
             f"masquerade, masquerade6, snat_remote, sockets, "
             f"source_check, tunnel, tunnel6, handoff, flow_records and "
             f"flow_sample)"
@@ -871,6 +886,7 @@ class _ToAst(Transformer):
                  if services6 is not None else None),
       masquerade=masquerade, masquerade6=masquerade6,
       snat_remote=switches["snat_remote"], dsr=dsr,
+      accelerate=accelerate[0], accelerate_span=accelerate[1],
       sockets=sockets[0] if sockets else None,
       sockets_span=sockets[1] if sockets else None,
       drop_events=drop_events[0], drop_events_span=drop_events[1],
