@@ -169,14 +169,14 @@ These steps were walked on 2026-11-29 in a clean `debian:trixie` container, with
 Download the release's package and its checksums, check it, and install it:
 
 ```
-$ curl -LO https://github.com/einheitdev/f/releases/download/v0.14.0/f-firewall_0.14.0-1_amd64.deb
-$ curl -LO https://github.com/einheitdev/f/releases/download/v0.14.0/SHA256SUMS
+$ curl -LO https://github.com/einheitdev/f/releases/download/v0.15.0/f-firewall_0.15.0-1_amd64.deb
+$ curl -LO https://github.com/einheitdev/f/releases/download/v0.15.0/SHA256SUMS
 $ sha256sum -c --ignore-missing SHA256SUMS
-f-firewall_0.14.0-1_amd64.deb: OK
-$ sudo apt install ./f-firewall_0.14.0-1_amd64.deb
+f-firewall_0.15.0-1_amd64.deb: OK
+$ sudo apt install ./f-firewall_0.15.0-1_amd64.deb
 ```
 
-(`gh release download v0.14.0 --repo einheitdev/f` fetches every asset; [what each one is](#what-the-release-publishes).) [Step 2 of the long path](#2-install-it) says what apt brings in and what the package puts where. To build the package yourself instead, for another architecture or from a commit, follow [the long path's step 1](#1-build-the-package).
+(`gh release download v0.15.0 --repo einheitdev/f` fetches every asset; [what each one is](#what-the-release-publishes).) [Step 2 of the long path](#2-install-it) says what apt brings in and what the package puts where. To build the package yourself instead, for another architecture or from a commit, follow [the long path's step 1](#1-build-the-package).
 
 Mount bpffs as in [step 3](#3-mount-bpffs) if it is not mounted. Most distributions with systemd already mount it.
 
@@ -335,23 +335,23 @@ The build needs git first, to fetch the source, and then the packages listed one
 
 ```
 $ sudo apt install git ca-certificates
-$ git clone --branch v0.14.0 https://github.com/einheitdev/f && cd f
+$ git clone --branch v0.15.0 https://github.com/einheitdev/f && cd f
 $ sudo apt install $(grep -v '^#' ci/build-deps.txt) dpkg-dev file
 $ cmake --preset release
 $ cmake --build --preset release
 $ cpack --config build-release/CPackConfig.cmake -B build-release/pkg
-CPack: - package: /…/f/build-release/pkg/f-firewall_0.14.0-1_amd64.deb generated.
-CPack: - package: /…/f/build-release/pkg/f-firewall-0.14.0-Linux.tar.gz generated.
+CPack: - package: /…/f/build-release/pkg/f-firewall_0.15.0-1_amd64.deb generated.
+CPack: - package: /…/f/build-release/pkg/f-firewall-0.15.0-Linux.tar.gz generated.
 ```
 
 `cmake --preset release` fetches `einheit-cli` and `einheit-ui` at the commits pinned in `cmake/frameworks.cmake`, and the other libraries at the tags in `cmake/deps.cmake`, so the machine needs to reach GitHub. It fetches no test framework: the release preset builds no tests.
 
-`--branch v0.14.0` builds the release; without it you build master, which is the next release in progress and reports a `-dev` version. `ci/build.py package` does the same and more: it writes the `.deb`, the tarball, an `fwl` wheel and `SHA256SUMS` to `dist/`, the same files a release publishes, and checks the unpacked `.deb` against `deploy/manifest.yaml` before it calls the package good.
+`--branch v0.15.0` builds the release; without it you build master, which is the next release in progress and reports a `-dev` version. `ci/build.py package` does the same and more: it writes the `.deb`, the tarball, an `fwl` wheel and `SHA256SUMS` to `dist/`, the same files a release publishes, and checks the unpacked `.deb` against `deploy/manifest.yaml` before it calls the package good.
 
 ### 2. Install it
 
 ```
-$ sudo apt install ./build-release/pkg/f-firewall_0.14.0-1_amd64.deb
+$ sudo apt install ./build-release/pkg/f-firewall_0.15.0-1_amd64.deb
 ```
 
 apt brings in what `f` needs and does not ship. The shared libraries were worked out from the binaries when the package was built; the rest is declared, because nothing can see it from a binary:
