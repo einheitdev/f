@@ -272,6 +272,12 @@ spec:
                   name: f-cni-config
                   key: nodeport-mode
                   optional: true
+            - name: F_NODEPORT_ACCELERATION
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: nodeport-acceleration
+                  optional: true
             - name: F_MASQUERADE
               valueFrom:
                 configMapKeyRef:

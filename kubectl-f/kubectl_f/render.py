@@ -20,7 +20,8 @@ from kubectl_f import manifest_text
 # (deploy/helm/f/templates/_helpers.tpl).
 CONFIG_KEYS = (
   "api-host", "api-port", "socket-lb", "nodeports", "nodeport-mode",
-  "masquerade", "cluster-cidrs", "masquerade6", "routing", "encryption",
+  "nodeport-acceleration", "masquerade", "cluster-cidrs", "masquerade6",
+  "routing", "encryption",
   "wireguard-port", "routes", "mtu", "ipv6", "pod-cidr-pool",
   "pod-cidr-size", "proxy-healthz", "metrics-port", "metrics-address",
   "drop-events", "flow-records", "flow-sample", "flow-otlp-endpoint",

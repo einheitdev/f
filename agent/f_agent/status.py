@@ -67,6 +67,9 @@ class NodeState:
       "fqdn": {"policies": 0},
       "config": {"unknown_keys": []},
       "wireguard": None,
+      # XDP NodePort acceleration: what the node asks for, and what fd
+      # did with it (`document`).
+      "nodeport_acceleration": {"asked": "off"},
       # Set while the first list waits: whether the API answers.
       "api": {"reachable": None, "problem": None},
     }
@@ -101,15 +104,50 @@ def cluster_digest(cluster):
                          specs(getattr(cluster, "firewall_policies", None)))
 
 def fd_facts(fd, timeout=3.0):
-  """{"up", "version"} from fd's status, asked now."""
+  """{"up", "version"} from fd's status, asked now; with "accelerate",
+  fd's XDP NodePort section, where its bundle asks for any."""
   try:
     st = fd.call("status", timeout=timeout)
   except (fdctl.FdUnreachable, fdctl.FdProtocolError) as exc:
     return {"up": False, "error": str(exc)}
   if not isinstance(st, dict) or st.get("error"):
     return {"up": False, "error": str((st or {}).get("error", "no reply"))}
-  return {"up": True, "version": st.get("fd_version", ""),
-          "uptime_s": st.get("uptime_s")}
+  out = {"up": True, "version": st.get("fd_version", ""),
+         "uptime_s": st.get("uptime_s")}
+  accel = (st.get("endpoints") or {}).get("accelerate")
+  if accel:
+    out["accelerate"] = accel
+  return out
+
+def acceleration(asked, fd):
+  """The `nodeport_acceleration` fact: what f-cni-config asks for, and
+  per endpoint of the uplink what fd did -- `driver` where the XDP
+  object is on, else why not (`unsupported: ...`: no native XDP, and
+  the tc programs do everything; `inactive: ...`: the policy gives the
+  zone no XDP object). Never a problem: every state falls back to the
+  tc programs, which is NodePort without acceleration."""
+  out = {"asked": asked}
+  zones = (fd or {}).get("accelerate") or {}
+  if not zones:
+    if asked == "xdp":
+      out["state"] = "off: fd runs no policy that asks for it"
+    return out
+  states = {}
+  for zone, z in sorted(zones.items()):
+    eps = z.get("endpoints") or {}
+    for ep, state in sorted(eps.items()):
+      states[ep] = state
+    if z.get("stats"):
+      out["stats"] = z["stats"]
+    if not z.get("active", True):
+      out["reason"] = z.get("reason", "")
+  out["endpoints"] = states
+  vals = set(states.values())
+  out["state"] = ("driver" if vals == {"driver"}
+                  else "partial" if "driver" in vals
+                  else (next(iter(vals)) if len(vals) == 1
+                        else "off" if not vals else "mixed"))
+  return out
 
 def problems(doc):
   """Sentences saying what is wrong on the node, in the words of someone
@@ -185,6 +223,8 @@ def document(state, stats, fd):
   doc = {"schema": SCHEMA}
   doc.update(state.facts())
   doc["fd"] = fd_facts(fd)
+  asked = (doc.get("nodeport_acceleration") or {}).get("asked", "off")
+  doc["nodeport_acceleration"] = acceleration(asked, doc["fd"])
   age = stats.last_sync_age() if stats is not None else None
   doc["sync"] = {
     "last_ok_age_s": None if age is None else round(age, 1),
