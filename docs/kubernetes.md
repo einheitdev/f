@@ -6,7 +6,7 @@ This page is the user guide: install, settings, operating, limits. New to f? Sta
 
 **Status.** Verified on kind (two nodes, with and without kube-proxy, natively routed and through a tunnel, IPv4, dual stack and IPv6-only), on Google Kubernetes Engine Standard ([gke.md](gke.md)) and on Amazon EKS ([eks.md](eks.md)). The upstream conformance suites pass; see [Verified](#verified). Read [Not done yet](#not-done-yet) before you put it anywhere that matters.
 
-This page describes 0.13.0, the latest release. What is new in 0.13 is marked *since 0.13*.
+This page describes 0.14.0, the latest release. What is new in 0.14 is marked *since 0.14*.
 
 ## What runs where
 
@@ -35,9 +35,9 @@ What the cluster needs:
 
 ```
 $ pipx install \
-    "git+https://github.com/einheitdev/f@v0.13.0#subdirectory=kubectl-f"
+    "git+https://github.com/einheitdev/f@v0.14.0#subdirectory=kubectl-f"
 $ kubectl f --version
-kubectl-f 0.13.0
+kubectl-f 0.14.0
 ```
 
 pipx puts `kubectl-f` in `~/.local/bin`. That directory must be on your `PATH`, or `kubectl` cannot find the plugin (`pipx ensurepath` adds it). `kubectl f --version` should name the release you want: `kubectl f install` installs the images of its own version. Pin the tag. An unpinned install takes master, which is not a release: its plugin may expect features the released images do not have.
@@ -47,7 +47,7 @@ Without pipx, a virtual environment works the same way:
 ```
 $ python3 -m venv ~/.venvs/kubectl-f
 $ ~/.venvs/kubectl-f/bin/pip install \
-    "git+https://github.com/einheitdev/f@v0.13.0#subdirectory=kubectl-f"
+    "git+https://github.com/einheitdev/f@v0.14.0#subdirectory=kubectl-f"
 $ ln -s ~/.venvs/kubectl-f/bin/kubectl-f ~/.local/bin/
 ```
 
@@ -81,7 +81,7 @@ $ kubectl f connectivity test
 The chart renders the same objects as the manifest (a test holds the two to each other) and takes every `f-cni-config` key under `config:` ([values.yaml](../deploy/helm/f/values.yaml)):
 
 ```
-$ helm install f oci://ghcr.io/einheitdev/charts/f --version 0.13.0 \
+$ helm install f oci://ghcr.io/einheitdev/charts/f --version 0.14.0 \
     --namespace kube-system --set-string config.routing=tunnel
 ```
 
@@ -93,7 +93,7 @@ The chart installs into `kube-system` only. `kubectl f install --platform gke --
 $ API=$(kubectl get endpointslices -n default \
     -l kubernetes.io/service-name=kubernetes \
     -o jsonpath='{.items[0].endpoints[0].addresses[0]}')
-$ helm install f oci://ghcr.io/einheitdev/charts/f --version 0.13.0 \
+$ helm install f oci://ghcr.io/einheitdev/charts/f --version 0.14.0 \
     --namespace kube-system --set-string config.api-host=$API \
     --set-string config.api-port=6443 --set-string config.nodeports=1
 ```
@@ -106,7 +106,7 @@ $ helm install f oci://ghcr.io/einheitdev/charts/f --version 0.13.0 \
 
 ```
 $ kubectl apply -f \
-    https://raw.githubusercontent.com/einheitdev/f/v0.13.0/deploy/k8s/f-cni.yaml
+    https://raw.githubusercontent.com/einheitdev/f/v0.14.0/deploy/k8s/f-cni.yaml
 ```
 
 Edit `f-cni-config` in it first if your platform needs settings: `kubectl f install --platform <p> --dry-run` prints what it would set.
@@ -607,7 +607,7 @@ The DaemonSet rolls one node at a time, and pods keep their network through it (
 
 ```
 $ kubectl delete -f \
-    https://raw.githubusercontent.com/einheitdev/f/v0.13.0/deploy/k8s/f-cni.yaml
+    https://raw.githubusercontent.com/einheitdev/f/v0.14.0/deploy/k8s/f-cni.yaml
 ```
 
 Deleting the CRDs, which `kubectl f uninstall` without `--keep-crds` and `kubectl delete -f` do, deletes every FQDNPolicy and FirewallPolicy with them. `helm uninstall` does not, *since 0.14*: the chart's CRDs carry `helm.sh/resource-policy: keep`, so Helm leaves them, and every policy, in place and says so ("These resources were kept due to the resource policy"). Through 0.13 `helm uninstall` deleted them and every policy without a word; back them up first (`kubectl get firewallpolicy,fqdnpolicy -A -o yaml > policies.yaml`) when removing a 0.13 chart. To delete them after a `helm uninstall`: `kubectl delete crd firewallpolicies.f.einheit.dev fqdnpolicies.f.einheit.dev`. As each node's f pod stops, it checks that the DaemonSet is really being deleted, and only then removes `/etc/cni/net.d/05-f.conflist`, `/opt/cni/bin/f-cni` and its routes, and detaches everything. An update is not a deletion, so it keeps them. If the pod cannot ask the API, it keeps everything and says so in its log; remove the two files by hand.
@@ -637,7 +637,7 @@ Under another release name, add `--take-ownership` (Helm 3.17 and later) to the 
 
 ## Verified
 
-Upstream conformance, passed / failed: kind with 0.13.0, GKE and EKS with 0.11.0 ([conformance.md](conformance.md) has every run, the skip list and the failures):
+Upstream conformance, passed / failed: kind with 0.14.0, GKE and EKS with 0.11.0 ([conformance.md](conformance.md) has every run, the skip list and the failures):
 
 | suite | kind | GKE | EKS |
 |---|---|---|---|
