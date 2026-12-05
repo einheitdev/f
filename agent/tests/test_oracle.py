@@ -151,10 +151,10 @@ def test_the_oracle_catches_a_reply_not_translated_back():
 def _without_sender_side_check(monkeypatch):
   real = translate._drop_unless
 
-  def without(guard, site, families=(4,), blocks=()):
+  def without(guard, site, families=(4,), blocks=(), **kw):
     if site == "ingress_at_sender":
       return []
-    return real(guard, site, families, blocks)
+    return real(guard, site, families, blocks, **kw)
   monkeypatch.setattr(translate, "_drop_unless", without)
 
 def _conntrack_blind_to_delivery(monkeypatch):

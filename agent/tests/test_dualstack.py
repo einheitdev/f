@@ -195,12 +195,12 @@ def test_no_sender_side_ipv6_check_goes_red(monkeypatch):
     lambda self, packet, v6=False, hook=None, mark=False:
       real_state(self, packet, v6, mark=mark))
 
-  def without(guard, site, families=(4,), blocks=()):
+  def without(guard, site, families=(4,), blocks=(), **kw):
     # The guard kept, so the hook still parses (and tracks) IPv6, and
     # the check itself reduced to one that never fires for TCP.
     if site == "ingress_at_sender" and families == (6,):
       return [f"drop if {guard} and pkt.proto == udp and pkt.proto == tcp"]
-    return real(guard, site, families, blocks)
+    return real(guard, site, families, blocks, **kw)
   monkeypatch.setattr(translate, "_drop_unless", without)
   bad = oracle.check(cluster, truth.FWL, ends6(cluster), [("TCP", 80)],
                      family=6)

@@ -681,6 +681,52 @@ _SITES = {
                          "ident(pkt.src_ip6, cidrcache6)"))}),
 }
 
+# What a pod and its node must be able to say to each other over IPv6
+# whatever the pod's NetworkPolicies are (docs/kubernetes.md, "What
+# NetworkPolicy does not refuse"): neighbour discovery (RFC 4861),
+# duplicate-address detection (RFC 4862) and multicast listener
+# reports (RFC 3810). Each is held to a link-scope destination --
+# ff02::/16 or fe80::/10, which no router forwards -- so nothing it
+# admits reaches past the pod's own node.
+#
+# To the pod, the node's neighbour solicitation and advertisement and a
+# router advertisement (134, 135, 136); never a redirect (137) or an
+# MLD query (130). From the pod, any ICMPv6 to the link: its router
+# solicitation, neighbour solicitation and advertisement are among it,
+# and the type is not read there because the pods' @tc_ingress is at
+# the verifier's 512 bytes of stack on the widest shapes and reading
+# it (fwl's ICMPv6 parse) is 16 more (agent/tests/test_stack_budget.py;
+# the scope is read first for the same reason). What else a pod can
+# send that way reaches its node alone, which as a router ignores a
+# router advertisement or a redirect from it.
+#
+# An MLDv2 report goes to ff02::16 behind a hop-by-hop header, where no
+# ICMPv6 field is readable (docs/FWL_V04_SPEC.md, "ICMPv6"), so it is
+# admitted by its group and as neither TCP nor UDP; only a multicast
+# router joins ff02::16, so nothing sent to it reaches a socket on the
+# node.
+_LINK_SCOPE = "pkt.dst_ip6 in [ff02::/16, fe80::/10]"
+_MLD_REPORT = ("(pkt.dst_ip6 == ff02::16 and "
+               "not (pkt.proto in [tcp, udp]))")
+LINK_FROM_POD = (
+  f"({_LINK_SCOPE} and pkt.proto == icmp6)",
+  _MLD_REPORT,
+)
+LINK_TO_POD = (
+  f"(pkt.proto == icmp6 and pkt.icmp6.type in [134, 135, 136] and "
+  f"{_LINK_SCOPE})",
+  _MLD_REPORT,
+)
+
+def _link(direction, families):
+  """The link-local exemptions of one direction's check ("from_pod" for
+  the sender's egress, "to_pod" for the receiver's ingress), when the
+  text reads IPv6; none when it does not, so an IPv4 text is what it
+  was."""
+  if 6 not in families:
+    return ()
+  return LINK_FROM_POD if direction == "from_pod" else LINK_TO_POD
+
 def _drop_unless(guard, site, families=(4,), blocks=(), extra=()):
   """`drop if <guard> and not (<a pair the policy table admits>)`.
 
@@ -1006,8 +1052,12 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
   learned = [f"(pkt.endpoint, ident({a}, fqdn_resolved)) in pol_eg"
              for f, a in ((4, "pkt.dst_ip"), (6, "pkt.dst_ip6"))
              if f in families] if fqdn_on else []
+  # And what a pod says to its node on the link, which no policy
+  # refuses (LINK_FROM_POD).
+  extra_eg = list(learned) + list(_link("from_pod", families))
   out += _drop_unless("pkt.endpoint in iso_eg", "egress", families,
-                      blocks_eg, **({"extra": learned} if learned else {}))
+                      blocks_eg,
+                      **({"extra": extra_eg} if extra_eg else {}))
   out += _drop_unless("ident(pkt.dst_ip, ipcache) in iso_in",
                       "ingress_at_sender", (4,), blocks_in)
   if dual:
@@ -1041,9 +1091,12 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
   if dual:
     # The node's IPv6 addresses; also what makes this hook track IPv6.
     out.append(f"allow if ident(pkt.src_ip6, ipcache6) == {ids.HOST}")
+  # Less what the node says to its pod on the link (LINK_TO_POD).
+  extra_in = _link("to_pod", families)
   out += _drop_unless("pkt.endpoint in iso_in",
                       "ingress_tunnel" if config.tunnel else "ingress",
-                      families, blocks_in)
+                      families, blocks_in,
+                      **({"extra": extra_in} if extra_in else {}))
   out += ["allow", ""]
   return "\n".join(out)
 

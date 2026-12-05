@@ -65,6 +65,7 @@ from f_agent import docs
 from f_agent import explain as explaining
 from f_agent import fdctl
 from f_agent import firewall
+from f_agent import identity as ids
 from f_agent import labels
 from f_agent import metrics
 from f_agent import translate
@@ -73,6 +74,14 @@ LOG = logging.getLogger("f-agent")
 
 # How many explained events the agent keeps for `/drops`.
 KEEP = 2000
+
+# The checks whose subject is the pod whose veth dropped the packet.
+_ENDPOINT_CHECKS = ("drop if pkt.endpoint in iso_eg",
+                    "drop if pkt.endpoint in iso_in")
+# A drop of a pod on `init` (explain): its check and its metric label.
+INIT_CHECK = ("f's isolation of a new pod, until the agent has labelled "
+              "it (init)")
+INIT_LABEL = "init"
 
 def parse_rate(text):
   """`drop-events` as a rate a second: "", "0" and "off" are 0, "on"
@@ -101,6 +110,7 @@ class Directory:
     self.by_endpoint = {}
     self.pods = {}
     self.policies = {}
+    self.fqdn = {}
     if cluster is None:
       return
     for pod in cluster.pods.values():
@@ -123,6 +133,10 @@ class Directory:
             self.by_address.setdefault(_norm(rec[key]), ("pod", ns, name))
     for policy in cluster.policies.values():
       self.policies.setdefault(policy.namespace, []).append(policy)
+    # An FQDNPolicy isolates the pods it selects for egress, as an
+    # egress NetworkPolicy does (fqdn.py).
+    for policy in (getattr(cluster, "fqdn_policies", None) or {}).values():
+      self.fqdn.setdefault(policy.namespace, []).append(policy)
 
   def who(self, address):
     """{"kind": pod|node|external, "namespace", "name", "address"}."""
@@ -133,7 +147,8 @@ class Directory:
 
   def selecting(self, namespace, name, direction):
     """The names of the policies isolating pod `namespace/name` in
-    `direction` ("Ingress" or "Egress"), sorted."""
+    `direction` ("Ingress" or "Egress"), sorted: the NetworkPolicies',
+    then for egress the FQDNPolicies', each as `FQDNPolicy <name>`."""
     pod = self.pods.get(f"{namespace}/{name}")
     if pod is None:
       return []
@@ -141,13 +156,21 @@ class Directory:
     for policy in self.policies.get(namespace, ()):
       if direction not in translate.policy_types(policy.spec):
         continue
-      try:
-        if labels.matches(policy.spec.get("podSelector") or {},
-                          pod.labels):
-          out.append(policy.name)
-      except labels.SelectorError:
-        continue
-    return sorted(out)
+      if _selects(policy.spec, pod):
+        out.append(policy.name)
+    fqdns = []
+    if direction == "Egress":
+      fqdns = [f"FQDNPolicy {p.name}" for p in self.fqdn.get(namespace, ())
+               if _selects(p.spec, pod)]
+    return sorted(out) + sorted(fqdns)
+
+def _selects(spec, pod):
+  """Whether a policy's podSelector selects `pod`; a selector the API
+  should have refused selects nothing."""
+  try:
+    return labels.matches(spec.get("podSelector") or {}, pod.labels)
+  except labels.SelectorError:
+    return False
 
 def direction_of(rule):
   """"egress", "ingress", or "" from the rule text fd named."""
@@ -215,13 +238,23 @@ def explain(event, directory, lines=None):
     subject = dst
   else:
     subject = {}
+  # The pod whose veth the program ran on.
+  ns, name = directory.by_endpoint.get(event.get("endpoint"), ("", ""))
+  by_veth = {"kind": "pod" if name else "", "namespace": ns, "name": name}
   if subject.get("kind") != "pod":
     # An address no pod has (a multicast destination, a link-local
-    # source): the pod is the one whose veth the program ran on.
-    ns, name = directory.by_endpoint.get(event.get("endpoint"), ("", ""))
-    subject = {"kind": "pod" if name else "", "namespace": ns, "name": name}
+    # source): the pod is the veth's.
+    subject = by_veth
+  # A pod f-cni attached that the agent had not labelled yet: `init`,
+  # isolated both ways by f itself, not by any policy (translate.py,
+  # "Identities"). fd's record carries the endpoint's identity as it
+  # was when the packet was dropped, which is the subject's when the
+  # check is of the endpoint (the sender's egress, the receiver's
+  # ingress) -- not at the sender's check of the destination.
+  init = (fw is None and event.get("ident") == ids.INIT
+          and (event.get("rule") or "").startswith(_ENDPOINT_CHECKS))
   policies = []
-  if subject.get("kind") == "pod" and direction:
+  if subject.get("kind") == "pod" and direction and not init:
     policies = directory.selecting(subject["namespace"], subject["name"],
                                    direction.capitalize())
   index = event.get("rule_index")
@@ -229,6 +262,8 @@ def explain(event, directory, lines=None):
   if fw is not None:
     policies = [fw["policy"]]
     sentence = f"FirewallPolicy {fw['policy']} rule {fw['index']}"
+  if init:
+    sentence = INIT_CHECK
   ev = {
     "time": event.get("time_ns", 0) / 1e9,
     "direction": "firewall" if fw is not None else (direction or "other"),
@@ -242,7 +277,8 @@ def explain(event, directory, lines=None):
     "policies": policies,
     "zone": event.get("zone", ""),
     "hook": event.get("hook", ""),
-    "where": where(event.get("zone", ""), event.get("hook", ""), src, dst),
+    "where": where(event.get("zone", ""), event.get("hook", ""), src, dst,
+                   by_veth),
     "rule_index": index,
     "line": event.get("line", 0),
     "endpoint": event.get("endpoint", ""),
@@ -251,8 +287,9 @@ def explain(event, directory, lines=None):
     # NetworkPolicies: a handful of values.
     "rule_id": rule_id(event.get("hook", ""), index),
     "rule": event.get("rule", ""),
-    "check": sentence if fw is not None or kind in (
+    "check": sentence if fw is not None or init or kind in (
       "egress", "ingress", "ingress_at_sender") else "",
+    "init": init,
     # Which compilation the rule index is of (drop_abi.policy_id), and
     # whether it is the one running: `differs` and the rule is not
     # named, because the running policy's rule of that index is another.
@@ -263,15 +300,19 @@ def explain(event, directory, lines=None):
     ev["firewall"] = fw
   return ev
 
-def where(zone, hook, src, dst):
+def where(zone, hook, src, dst, by_veth=None):
   """The hook a record names, said from the packet's way: `sent by
   web/fe` for a pod veth's tc_ingress, `delivered to db/pg` for its
-  tc_egress (explain.hook_words)."""
+  tc_egress (explain.hook_words). When that end is no pod's address (a
+  link-local source, a multicast destination), the pod is the veth's,
+  `by_veth`."""
   pod = None
-  if hook == "tc_ingress" and src.get("kind") == "pod":
-    pod = _end(src)
-  elif hook == "tc_egress" and dst.get("kind") == "pod":
-    pod = _end(dst)
+  end = src if hook == "tc_ingress" else dst
+  if hook in ("tc_ingress", "tc_egress"):
+    if end.get("kind") == "pod":
+      pod = _end(end)
+    elif by_veth and by_veth.get("kind") == "pod":
+      pod = _end(by_veth)
   return explaining.hook_words(zone, hook, None, pod)
 
 def rule_id(hook, index):
@@ -300,8 +341,17 @@ def refused_by(ev):
         text += "; learned table " + ", ".join(fw["learned"])
       text += ")"
     return text
+  if ev.get("init"):
+    pod = (f"{ev['namespace']}/{ev['pod']}" if ev.get("pod")
+           else "a new pod")
+    return f"init: {pod} not yet labelled"
   by = ",".join(ev["policies"]) or "-"
   return f"policy {ev['namespace'] or '-'}/{by}"
+
+def policy_label(ev):
+  """f_policy_drops_total's `policy`: the policies, comma-separated, or
+  `init` for a pod not yet labelled."""
+  return INIT_LABEL if ev.get("init") else ",".join(ev["policies"])
 
 def format_event(ev):
   """One explained event as a line of `f-agent drops`."""
@@ -391,7 +441,7 @@ class DropWatcher:
         self._seq += 1
         ev["seq"] = self._seq
         self._recent.append(ev)
-        self._counts[(ev["namespace"], ",".join(ev["policies"]),
+        self._counts[(ev["namespace"], policy_label(ev),
                       ev["direction"], ev["rule_id"])] += 1
     return len(explained)
 

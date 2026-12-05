@@ -3149,7 +3149,7 @@ def _note_ident(ctx: "_Ctx", cmp: ast.Comparison, address, ident: int,
 
 # The IP protocol numbers of the decoded packet's `proto` names.
 _PAIR_PROTO_NUM = {"tcp": 6, "udp": 17, "icmp": 1, "icmp6": 58,
-                   "ipv6-frag": 44}
+                   "ipv6-frag": 44, "ipv6-hopopt": 0}
 
 
 def _eval_pair_in(

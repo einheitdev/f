@@ -356,6 +356,10 @@ FRAG_LATER_LEN = FRAG_DATAGRAM_LEN - FRAG_FIRST_LEN
 # What an IPv6 fragment's decoded `proto` is: the parse prelude reads the
 # fixed header's next header, 44, which is no protocol a rule can name.
 FRAG6_PROTO = "ipv6-frag"
+# What an IPv6 packet's decoded `proto` is behind a hop-by-hop options
+# header (`icmp6(..., hbh=true)`): the fixed header's next header, 0,
+# behind which the prelude reads nothing either.
+HBH6_PROTO = "ipv6-hopopt"
 # A UDP datagram's payload (FWL_V04_SPEC.md § DNS-observed tables):
 # `payload_hex`, any bytes, or a DNS message from its parts --
 #   dns_name     the question's name (default "www.example.com");
@@ -398,8 +402,10 @@ _BUILDER_FIELD_TABLE: dict[str, frozenset[str]] = {
   "udp6": (frozenset({"src_ip", "dst_ip", "src_port",
                       "dst_port", "hop_limit"}) | _VLAN_BUILDER_FIELDS
            | _FRAG_BUILDER_FIELDS | _PAYLOAD_BUILDER_FIELDS),
+  # `hbh` puts a hop-by-hop options header ahead of the message, as an
+  # MLD message has one (HBH6_PROTO).
   "icmp6": (frozenset({"src_ip", "dst_ip", "type",
-                       "code", "hop_limit"}) | _VLAN_BUILDER_FIELDS
+                       "code", "hop_limit", "hbh"}) | _VLAN_BUILDER_FIELDS
             | _FRAG_BUILDER_FIELDS),
   # An ICMPv6 error (RFC 4443) carrying the datagram that provoked it:
   # the IPv6 counterpart of `icmperr`, for conntrack's RELATED.
@@ -495,6 +501,12 @@ _IPPROTO_UDP = 17
 _IPPROTO_ICMP = 1
 _IPPROTO_ICMPV6 = 58
 _IPPROTO_FRAGMENT = 44
+_IPPROTO_HOPOPTS = 0
+# The hop-by-hop options header `icmp6(..., hbh=true)` puts ahead of the
+# message, as an MLD message carries it (RFC 3810 § 5): next header
+# ICMPv6, length 0 (8 bytes), a router alert option saying MLD (RFC
+# 2711, value 0), then a two-byte PadN.
+_HBH_ROUTER_ALERT = bytes([_IPPROTO_ICMPV6, 0, 0x05, 0x02, 0, 0, 0x01, 0])
 _DEFAULT_V6_SRC = "2001:db8::1"
 _DEFAULT_V6_DST = "2001:db8::2"
 
@@ -902,10 +914,22 @@ def _build_v6_packet(fields: dict[str, Any]) -> Packet:
       "icmp6_code": icmp6_code,
     }
 
+  hbh = bool(fields.get("hbh", False)) and proto == "icmp6"
+  if hbh and frag is not None:
+    raise ValueError("icmp6() takes hbh or a fragment, not both")
+  if hbh:
+    # Behind the extension header the prelude reads no ICMPv6 field
+    # (FWL_V04_SPEC.md § ICMP fields), and the protocol is the fixed
+    # header's next header.
+    decoded["proto"] = HBH6_PROTO
+    decoded.pop("icmp6_type", None)
+    decoded.pop("icmp6_code", None)
   if frag is not None:
     # The whole datagram, so its checksum is the datagram's.
     l4 = l4 + bytes(FRAG_DATAGRAM_LEN - len(l4))
   payload_len = len(l4) if frag is None else 8 + _frag_wire_len(frag)
+  if hbh:
+    payload_len += len(_HBH_ROUTER_ALERT)
   hop_limit = int(fields.get("hop_limit", 64))
   if not 0 <= hop_limit <= 255:
     raise ValueError(f"hop_limit must be 0..255: {hop_limit}")
@@ -915,10 +939,13 @@ def _build_v6_packet(fields: dict[str, Any]) -> Packet:
     decoded["hop_limit"] = hop_limit
   # IPv6 fixed header: 4 bytes version+TC+flow, 2 bytes payload length,
   # 1 byte next header, 1 byte hop limit, 16 bytes src, 16 bytes dst.
+  fixed_next = next_header
+  if frag is not None:
+    fixed_next = _IPPROTO_FRAGMENT
+  elif hbh:
+    fixed_next = _IPPROTO_HOPOPTS
   ipv6_header = (
-    struct.pack(">IHBB", 0x60000000, payload_len,
-                next_header if frag is None else _IPPROTO_FRAGMENT,
-                hop_limit)
+    struct.pack(">IHBB", 0x60000000, payload_len, fixed_next, hop_limit)
     + _ipv6_to_bytes(src, "src_ip")
     + _ipv6_to_bytes(dst, "dst_ip")
   )
@@ -940,6 +967,8 @@ def _build_v6_packet(fields: dict[str, Any]) -> Packet:
           + _frag_wire(l4, frag))
     if not is_qinq:
       decoded = _frag_decoded(decoded, frag, proto_str, True)
+  if hbh:
+    l4 = _HBH_ROUTER_ALERT + l4
   raw = eth + ipv6_header + l4
   return Packet(raw=raw, fields=decoded)
 
