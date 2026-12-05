@@ -6,8 +6,11 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-05
+
 ### Added
 
+- `CHANGELOG.md`, and `ci/build.py tag-check` refuses a release without its dated section.
 - `nodeport-acceleration: xdp` in `f-cni-config` (the chart, `kubectl f install --set`): an XDP object on each node's uplink sends a NodePort flow whose backend is on another node straight back out, ahead of the tc programs; off by default, and experimental until it has run on a NIC. In FWL it is `accelerate = xdp` on an `endpoints` zone.
 - `kubectl f sysdump`: what f knows about a cluster in one `.tar.gz` (status, f's objects and logs, policies, events, nodes, Services, a summary of every pod); no Secret is read.
 - `kubectl f status` prints the last error of an f container that crashed or is not ready, reports CiliumNetworkPolicies and CiliumClusterwideNetworkPolicies (which f never enforces), warns of a Helm-owned f CRD without `helm.sh/resource-policy: keep`, and shows the settings in one line.
@@ -36,6 +39,8 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 - `kubectl f uninstall` removes the `agent-not-ready` taint a crashlooping agent left on its node.
 - `einheit-f` through a pipe or `docker exec` without a terminal said "terminal too narrow" and clipped values; it now prints tables whole.
 - The 0.13.0 and 0.14.0 notes are corrected: Helm's `--wait` does not wait for every node of the DaemonSet, and a `helm rollback` to 0.13.0 takes the `keep` annotation off f's CRDs.
+
+Full notes: [docs/RELEASE_v0.15.0.md](docs/RELEASE_v0.15.0.md)
 
 ## [0.14.0] - 2026-12-05
 
@@ -355,6 +360,8 @@ A release of the FWL language, before f carried a version number; it was never t
 Full notes: [docs/RELEASE_v0.2.md](docs/RELEASE_v0.2.md)
 
 [unreleased]: https://github.com/einheitdev/f/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/einheitdev/f/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/einheitdev/f/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/einheitdev/f/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/einheitdev/f/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/einheitdev/f/compare/v0.11.0...v0.12.0

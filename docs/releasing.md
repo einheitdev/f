@@ -37,7 +37,7 @@ tests/e2e/release_check.py --kind KIND --kubectl KUBECTL --helm HELM \
 
 Run `tests/e2e`'s unit tests after committing the version: one reads the committed tree (`git archive HEAD`) and fails on a `VERSION` that differs from it. Give `--helm`, or the `ops-helm*` jobs are left out. `--prefix` names the clusters (`relXYZ-<job>`); every job keeps its kubeconfig in `WORK/<job>`, so `~/.kube/config` is never touched. The quickstart's page usually changes with the release (below), so run the `quickstart` job alone first, fix the page until it passes, then the rest.
 
-It runs every job below, two clusters at a time (`-j`). Do not run four: with four clusters at once on one workstation, etcd timed out (`etcdserver: request timed out`) and failed specs that passed alone. Each job logs to `<work>/<job>.log` and prints a `RESULT` line; `--list` prints every job's commands without running anything, and naming jobs runs only those, which is how a failed job is run again alone.
+It runs every job below, two clusters at a time (`-j`). Do not run four: with four clusters at once on one workstation, etcd timed out (`etcdserver: request timed out`) and failed specs that passed alone. Each conformance cluster takes about 3.5 GB of disk under Docker's root: with less than about 8 GB free there, run `-j 1` (0.15.0's check took just under two hours that way). Each job logs to `<work>/<job>.log` and prints a `RESULT` line; `--list` prints every job's commands without running anything, and naming jobs runs only those, which is how a failed job is run again alone.
 
 | job | what it checks |
 |---|---|
