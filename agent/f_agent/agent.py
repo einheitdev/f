@@ -53,6 +53,7 @@ from f_agent import healthcheck
 from f_agent import identity as ids
 from f_agent import incremental
 from f_agent import kube
+from f_agent import leftovers
 from f_agent import metrics
 from f_agent import model
 from f_agent import node
@@ -1931,6 +1932,7 @@ def main(argv=None):
       return 1
     return 0
   uninstall.clear_stale(args.run_dir)
+  leftover = leftovers.check(args.cni_conf_dir)
   unknown = unknown_config_keys(args.config_dir)
   warn_unknown_config(unknown, node_status.agent_version())
   store = Store()
@@ -1968,6 +1970,7 @@ def main(argv=None):
                 wg_publisher=wireguard.Publisher(client, args.node_name),
                 dsr_publisher=dsr.Publisher(client, args.node_name))
   agent.state.set("config", {"unknown_keys": unknown})
+  agent.state.set("leftovers", leftover)
   agent.state.set("nodeport_acceleration",
                   {"asked": config.nodeport_acceleration
                    if config.accelerate else "off"})
