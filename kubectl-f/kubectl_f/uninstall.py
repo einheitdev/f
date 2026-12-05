@@ -172,6 +172,27 @@ def wait_pods_gone(kube, namespace, timeout, clock=time.monotonic,
       return left
     sleep(every)
 
+def clear_taints(kube, out, key=platforms.TAINT):
+  """Remove the agents' not-ready taint from every node that still has it.
+
+  An agent takes its own node's taint off as it stops; one that was
+  crashlooping when f was removed never got to, and the node would take
+  no pods. The node names it cleared.
+  """
+  cleared = []
+  for node in kube.items("nodes"):
+    taints = node.get("spec", {}).get("taints") or []
+    kept = [t for t in taints if t.get("key") != key]
+    if len(kept) == len(taints):
+      continue
+    name = node["metadata"]["name"]
+    kube.patch("node", name, {"spec": {"taints": kept}})
+    cleared.append(name)
+  if cleared:
+    print(f"  removed the {key} taint from {', '.join(cleared)} (its "
+          f"agent never got to)", file=out, flush=True)
+  return cleared
+
 def run(kube, args, out, clock=time.monotonic, sleep=time.sleep):
   """The uninstall; an exit code."""
   namespace = args.namespace
@@ -222,6 +243,7 @@ def run(kube, args, out, clock=time.monotonic, sleep=time.sleep):
     kind, name, ns = item
     kube.delete(kind, name, ns, wait=True)
     print(f"  deleted {_name(item)}", file=out, flush=True)
+  clear_taints(kube, out)
   if args.keep_crds:
     stamp_crds(kube, objects, namespace, out)
   print("\nf is removed. " + network_text(proxy) + " What else stays on "
