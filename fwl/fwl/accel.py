@@ -143,9 +143,11 @@ def plans(program: ast.Program) -> list[Plan]:
 # still reach the kernel's helpers. What differs, and why it is the
 # same where the object takes a packet:
 #
-#  * loads and stores are `bpf_xdp_load_bytes` / `bpf_xdp_store_bytes`;
-#    the store's flags (BPF_F_RECOMPUTE_CSUM, BPF_F_INVALIDATE_HASH) are
-#    about the skb's checksum state, which an XDP frame does not have;
+#  * loads and stores are direct packet accesses, bounded for the
+#    verifier (every offset the code uses is in the headers, every
+#    length a constant once inlined); the store's flags
+#    (BPF_F_RECOMPUTE_CSUM, BPF_F_INVALIDATE_HASH) are about the skb's
+#    checksum state, which an XDP frame does not have;
 #  * the checksum replacements are RFC 1624's incremental update of the
 #    field at `off`, which is what `bpf_l3_csum_replace` does and what
 #    `bpf_l4_csum_replace` does to a frame whose checksum is complete --
@@ -168,7 +170,10 @@ def plans(program: ast.Program) -> list[Plan]:
 #    is (translated; the stack forwards it), the second drops it;
 #  * the control block (`ctx->cb[i]`), which carries what the
 #    translation decided to the send after the rules, is a per-CPU word
-#    of `fwl_xa_cb`: the program runs to its end on one CPU.
+#    of `fwl_xa_cb`: the program runs to its end on one CPU;
+#  * `bpf_fib_lookup` asked the look's own question (the send's, by
+#    construction) is given the look's answer, kept in `fwl_xa_cb` for
+#    the packet: one FIB lookup per packet, as at tc.
 _SHIMS = """\
 // XDP NodePort acceleration (FWL_V04_SPEC.md § XDP NodePort): this
 // object is the zone's @tc_ingress code at the XDP hook. The tc helpers
@@ -177,6 +182,12 @@ _SHIMS = """\
 struct fwl_xa_words {
   __u32 cb[3];
   __u32 ifindex;
+  // The look's FIB answer, which the send asks again with the same
+  // question: given back rather than looked up twice (`fib_valid` 0
+  // when there is none for this packet).
+  __u32 fib_valid;
+  struct bpf_fib_lookup fib_in;
+  struct bpf_fib_lookup fib_out;
 };
 
 struct {
@@ -218,10 +229,33 @@ static __always_inline __u32 fwl_ctx_mark(struct xdp_md *ctx) {
   return 0;
 }
 
+// Loads and stores at an offset within the frame's first bytes, by
+// direct packet access: every offset the code uses lies in the headers
+// (Ethernet, IPv4, an ICMP error's embedded datagram), and every length
+// is a constant once inlined. FWL_XA_REACH bounds the offset for the
+// verifier.
+#define FWL_XA_REACH 256
+static __always_inline long fwl_xa_load(struct xdp_md *ctx, __u32 off,
+                                        void *to, __u32 len) {
+  void *data = (void *)(long)ctx->data;
+  void *data_end = (void *)(long)ctx->data_end;
+  if (off > FWL_XA_REACH) return -1;
+  __u8 *p = (__u8 *)data + off;
+  if ((void *)(p + len) > data_end) return -1;
+  __builtin_memcpy(to, p, len);
+  return 0;
+}
+
 static __always_inline long fwl_xa_store(struct xdp_md *ctx, __u32 off,
                                          const void *from, __u32 len,
                                          __u64 flags) {
-  return bpf_xdp_store_bytes(ctx, off, (void *)from, len);
+  void *data = (void *)(long)ctx->data;
+  void *data_end = (void *)(long)ctx->data_end;
+  if (off > FWL_XA_REACH) return -1;
+  __u8 *p = (__u8 *)data + off;
+  if ((void *)(p + len) > data_end) return -1;
+  __builtin_memcpy(p, from, len);
+  return 0;
 }
 
 static __always_inline __u32 fwl_xa_fold(__u32 s) {
@@ -234,8 +268,12 @@ static __always_inline __u32 fwl_xa_fold(__u32 s) {
 static __always_inline long fwl_xa_csum(struct xdp_md *ctx, __u32 off,
                                         __u64 from, __u64 to,
                                         __u64 flags) {
-  __u16 c;
-  if (bpf_xdp_load_bytes(ctx, off, &c, sizeof(c))) return -1;
+  void *data = (void *)(long)ctx->data;
+  void *data_end = (void *)(long)ctx->data_end;
+  if (off > FWL_XA_REACH) return -1;
+  __u16 *field = (void *)((__u8 *)data + off);
+  if ((void *)(field + 1) > data_end) return -1;
+  __u16 c = *field;
   int mangled = (flags & BPF_F_MARK_MANGLED_0) != 0;
   if (mangled && c == 0) return 0;
   __u32 s = (__u16)~c;
@@ -253,7 +291,8 @@ static __always_inline long fwl_xa_csum(struct xdp_md *ctx, __u32 off,
   }
   c = (__u16)~fwl_xa_fold(s);
   if (mangled && c == 0) c = 0xFFFF;
-  return bpf_xdp_store_bytes(ctx, off, &c, sizeof(c));
+  *field = c;
+  return 0;
 }
 
 // The 34 bytes of Ethernet and IPv4 header that move when the network
@@ -264,11 +303,11 @@ static __always_inline long fwl_xa_adjust_room(struct xdp_md *ctx,
                                                __u64 flags) {
   __u8 hdr[FWL_XA_HDR];
   if (mode != BPF_ADJ_ROOM_NET || (diff != 8 && diff != -8)) return -1;
-  if (bpf_xdp_load_bytes(ctx, 0, hdr, sizeof(hdr))) return -1;
+  if (fwl_xa_load(ctx, 0, hdr, sizeof(hdr))) return -1;
   if (bpf_xdp_adjust_head(ctx, -diff)) return -1;
   // Growing, the headers move to the new start and the 8 bytes after
   // them are the room; shrinking, they move up over the 8 bytes gone.
-  return bpf_xdp_store_bytes(ctx, 0, hdr, sizeof(hdr));
+  return fwl_xa_store(ctx, 0, hdr, sizeof(hdr), 0);
 }
 
 static __always_inline long fwl_xa_change_tail(struct xdp_md *ctx,
@@ -284,6 +323,29 @@ static __always_inline long fwl_xa_redirect(__u32 ifindex, __u64 flags) {
   return bpf_redirect(ifindex, flags);
 }
 
+// The FIB's answer for the look's own question, asked once per packet:
+// the send's lookup with the same question (family, TOS, protocol,
+// length, addresses, interface) is given the answer the look got.
+static __always_inline int fwl_xa_same_question(
+    const struct bpf_fib_lookup *a, const struct bpf_fib_lookup *b) {
+  return a->family == b->family && a->tos == b->tos &&
+         a->l4_protocol == b->l4_protocol && a->tot_len == b->tot_len &&
+         a->ipv4_src == b->ipv4_src && a->ipv4_dst == b->ipv4_dst &&
+         a->ifindex == b->ifindex;
+}
+
+static __always_inline long fwl_xa_fib_lookup(struct xdp_md *ctx,
+                                              struct bpf_fib_lookup *fib,
+                                              int len, __u32 flags) {
+  struct fwl_xa_words *w = fwl_xa_words();
+  if (w && w->fib_valid && flags == 0 &&
+      fwl_xa_same_question(fib, &w->fib_in)) {
+    __builtin_memcpy(fib, &w->fib_out, sizeof(*fib));
+    return BPF_FIB_LKUP_RET_SUCCESS;
+  }
+  return bpf_fib_lookup(ctx, fib, len, flags);
+}
+
 static __always_inline long fwl_xa_redirect_neigh(
     __u32 ifindex, struct bpf_redir_neigh *nh, int len, __u64 flags) {
   return XDP_PASS;
@@ -294,7 +356,7 @@ static __always_inline long fwl_xa_redirect_peer(__u32 ifindex,
   return XDP_DROP;
 }
 
-#define bpf_skb_load_bytes bpf_xdp_load_bytes
+#define bpf_skb_load_bytes fwl_xa_load
 #define bpf_skb_store_bytes fwl_xa_store
 #define bpf_l3_csum_replace fwl_xa_csum
 #define bpf_l4_csum_replace fwl_xa_csum
@@ -304,6 +366,7 @@ static __always_inline long fwl_xa_redirect_peer(__u32 ifindex,
 #define bpf_redirect fwl_xa_redirect
 #define bpf_redirect_neigh fwl_xa_redirect_neigh
 #define bpf_redirect_peer fwl_xa_redirect_peer
+#define bpf_fib_lookup(c, p, l, f) fwl_xa_fib_lookup(c, p, l, f)
 """
 
 _STATS_DECL = """\
@@ -350,9 +413,15 @@ static __always_inline int fwl_xa_fib_ok(struct xdp_md *ctx, __u8 tos,
   fib.ipv4_src = src;
   fib.ipv4_dst = dst;
   fib.ifindex = ctx->ingress_ifindex;
+  struct fwl_xa_words *w = fwl_xa_words();
+  if (!w) return 0;
+  w->fib_in = fib;
   long rc = bpf_fib_lookup(ctx, &fib, sizeof(fib), 0);
-  return rc == BPF_FIB_LKUP_RET_SUCCESS &&
-         fib.ifindex == ctx->ingress_ifindex;
+  if (rc != BPF_FIB_LKUP_RET_SUCCESS || fib.ifindex != ctx->ingress_ifindex)
+    return 0;
+  w->fib_out = fib;
+  w->fib_valid = 1;
+  return 1;
 }}
 
 // Which packet this object takes, read without writing anything: the
@@ -449,13 +518,14 @@ static __always_inline int fwl_xa_zone_out(struct xdp_md *ctx) {{
 
 SEC("xdp")
 int {entry}(struct xdp_md *ctx) {{
+  struct fwl_xa_words *w = fwl_xa_words();
+  if (!w) return XDP_PASS;
+  w->fib_valid = 0;
   int take = fwl_xa_peek(ctx);
   if (!take) {{
     fwl_xa_stat(FWL_XA_STAT_PASSED);
     return XDP_PASS;
   }}
-  struct fwl_xa_words *w = fwl_xa_words();
-  if (!w) return XDP_PASS;
   w->cb[0] = 0;
   w->cb[1] = 0;
   w->cb[2] = 0;

@@ -301,7 +301,7 @@ class TestPlantedDefects:
     # The room made at the frame's start, the headers left where they
     # were: the Ethernet type lands in the option's bytes.
     _plant(monkeypatch, accel, "_SHIMS",
-           "  return bpf_xdp_store_bytes(ctx, 0, hdr, sizeof(hdr));\n}",
+           "  return fwl_xa_store(ctx, 0, hdr, sizeof(hdr), 0);\n}",
            "  return 0;\n}")
     _xdp_red("pass_a_dsr_syn_gains_its_option_at_xdp")
 
