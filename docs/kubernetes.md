@@ -661,6 +661,8 @@ What each release was tested on, from its release check ([conformance.md](confor
 | f | Kubernetes | kernel | where |
 |---|---|---|---|
 | 0.15.0 | 1.37.0 | 6.12 (the kind host) | kind v0.33.0, two nodes: the release check, the upgrade from 0.14.0, the Helm install |
+| 0.15.0 | 1.37.1 | 6.18.62 (Amazon Linux 2023) | EKS, three nodes, tunnel and WireGuard |
+| 0.15.0 | 1.36.4 | 6.12.110 (Container-Optimized OS) | GKE Standard, three nodes, `kubectl f install` and the Helm chart |
 | 0.14.0 | 1.37.0 | 6.12 (the kind host) | kind v0.33.0, two nodes: the release check, the upgrade from 0.13.0, the Helm install |
 | 0.13.0 | 1.37.0 | 6.12 | kind, the release check and the upgrade from 0.12.0 |
 | 0.11.0 | 1.37.1 | 6.18.62 (Amazon Linux 2023) | EKS, three nodes, tunnel and WireGuard |
@@ -834,7 +836,7 @@ An egress rule in Cilium isolates the pod for egress, as in NetworkPolicy, unles
 
 ## Verified
 
-Upstream conformance, passed / failed: kind with 0.15.0, GKE and EKS with 0.11.0 ([conformance.md](conformance.md) has every run, the skip list and the failures):
+Upstream conformance, passed / failed: kind, GKE and EKS with 0.15.0 ([conformance.md](conformance.md) has every run, the skip list and the failures):
 
 | suite | kind | GKE | EKS |
 |---|---|---|---|
