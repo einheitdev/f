@@ -10,10 +10,13 @@
 
 #include "f/endpoints.h"
 
+#include <linux/netdev.h>
+
 #include <gtest/gtest.h>
 
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -23,6 +26,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1014,6 +1018,241 @@ TEST_F(ZoneAddressTest, AZoneThatDoesNotTranslateIsNeverWritten) {
                   .value("ok", false));
   EXPECT_TRUE(writes_.empty());
   EXPECT_TRUE(ListEndpoints(mgr_, Bundle())["zone_addresses"].empty());
+}
+
+
+// XDP NodePort acceleration: the uplink zone's XDP object, beside its
+// tc programs, in driver mode only.
+class FakeXdp final : public XdpKernel {
+ public:
+  explicit FakeXdp(Log* log) : log_(log) {}
+  auto Query(int ifindex) -> std::expected<XdpAttached, int> override {
+    ++queries;
+    auto it = on.find(ifindex);
+    return it == on.end() ? XdpAttached{} : it->second;
+  }
+  auto Attach(int ifindex, int prog_fd, uint32_t replace_id)
+      -> int override {
+    if (no_native.contains(ifindex)) return -EOPNOTSUPP;
+    auto& cur = on[ifindex];
+    if (replace_id == 0 && cur.id != 0) return -EBUSY;
+    if (replace_id != 0 && cur.id != replace_id) return -EEXIST;
+    const uint32_t id = static_cast<uint32_t>(prog_fd);
+    if (replace_id != 0) {
+      log_->push_back(
+          std::format("xdp replace {} {}->{}", ifindex, replace_id, id));
+    } else {
+      log_->push_back(std::format("xdp attach {} {}", ifindex, id));
+    }
+    cur = XdpAttached{id, kAccelProgramName, true, cur.features, cur.veth};
+    return 0;
+  }
+  auto Detach(int ifindex, uint32_t id) -> int override {
+    auto it = on.find(ifindex);
+    if (it == on.end() || it->second.id != id) return -EEXIST;
+    if (it->second.features != 0 || it->second.veth) {
+      it->second.id = 0;
+      it->second.name.clear();
+    } else {
+      on.erase(it);
+    }
+    log_->push_back(std::format("xdp detach {} {}", ifindex, id));
+    return 0;
+  }
+
+  std::map<int, XdpAttached> on;
+  std::set<int> no_native;
+  int queries = 0;
+
+ private:
+  Log* log_;
+};
+
+class AccelTest : public EndpointsTest {
+ protected:
+  void SetUp() override {
+    EndpointsTest::SetUp();
+    auto xdp = std::make_unique<FakeXdp>(&log_);
+    xdp_ = xdp.get();
+    mgr_.xdp = std::move(xdp);
+  }
+
+  /// Pods, and an uplink zone with its two tc programs and, unless
+  /// `accel_id` is 0, its XDP object.
+  static auto UplinkBundle(uint32_t accel_id = 301) -> ZoneBundleHandles {
+    auto b = Bundle();
+    b.endpoint_zones = {"pods", "uplink"};
+    b.endpoint_zone_ids["uplink"] = 0x1234u;
+    b.endpoint_programs.push_back(EndpointProgram{
+        "uplink", TcHook::kIngress, 201, 201, "fwl_tc_ingress"});
+    b.endpoint_programs.push_back(EndpointProgram{
+        "uplink", TcHook::kEgress, 202, 202, "fwl_tc_egress"});
+    if (accel_id != 0) {
+      b.accel_programs.push_back(AccelProgram{
+          "uplink", static_cast<int>(accel_id), accel_id,
+          kAccelProgramName, -1});
+    }
+    return b;
+  }
+
+  FakeXdp* xdp_ = nullptr;
+};
+
+TEST_F(AccelTest, TheXdpObjectGoesOnAfterTheTcPrograms) {
+  auto r = Attach("up0", 1, UplinkBundle(), "uplink");
+  ASSERT_EQ(r["ok"], true) << r.dump();
+  EXPECT_EQ(r["xdp"], "driver");
+  auto at = [this](const std::string& what) {
+    return std::find(log_.begin(), log_.end(), what) - log_.begin();
+  };
+  EXPECT_LT(at("attach 2 tc_ingress 201"), at("xdp attach 2 301"));
+  EXPECT_LT(at("attach 2 tc_egress 202"), at("xdp attach 2 301"));
+  EXPECT_EQ(xdp_->on[2].id, 301u);
+  EXPECT_EQ(mgr_.endpoints.at("up0").accel_id, 301u);
+}
+
+TEST_F(AccelTest, ADriverWithoutNativeXdpLeavesTheTcProgramsDoingIt) {
+  xdp_->no_native.insert(2);
+  auto r = Attach("up0", 1, UplinkBundle(), "uplink");
+  ASSERT_EQ(r["ok"], true) << r.dump();
+  EXPECT_TRUE(r["xdp"].get<std::string>().starts_with("unsupported: "))
+      << r.dump();
+  EXPECT_EQ(tc_->On(2, TcHook::kIngress), std::vector<uint32_t>{201});
+  EXPECT_FALSE(xdp_->on.contains(2));
+  EXPECT_EQ(mgr_.endpoints.at("up0").accel_id, 0u);
+}
+
+TEST_F(AccelTest, AVethIsNotAcceleratedUnlessAsked) {
+  // Whatever its peer: its frames may carry a partial checksum.
+  xdp_->on[2] = XdpAttached{
+      0, "", false, NETDEV_XDP_ACT_BASIC | NETDEV_XDP_ACT_NDO_XMIT, true};
+  auto r = Attach("up0", 1, UplinkBundle(), "uplink");
+  ASSERT_EQ(r["ok"], true) << r.dump();
+  EXPECT_TRUE(r["xdp"].get<std::string>().starts_with(
+      "unsupported: a veth, whose frames may carry"))
+      << r.dump();
+  EXPECT_EQ(xdp_->on[2].id, 0u);
+}
+
+TEST_F(AccelTest, AVethWhosePeerTakesNoXdpFramesIsNotAccelerated) {
+  // kind's node uplink: the host-side peer has neither GRO nor XDP.
+  mgr_.accel_on_veth = true;
+  xdp_->on[2] = XdpAttached{0, "", false, NETDEV_XDP_ACT_BASIC, true};
+  auto r = Attach("up0", 1, UplinkBundle(), "uplink");
+  ASSERT_EQ(r["ok"], true) << r.dump();
+  EXPECT_TRUE(r["xdp"].get<std::string>().starts_with(
+      "unsupported: a veth whose peer"))
+      << r.dump();
+  EXPECT_EQ(xdp_->on[2].id, 0u);
+  // With NAPI on the peer, the same veth takes it.
+  xdp_->on[2].features |= NETDEV_XDP_ACT_NDO_XMIT;
+  RebindEndpoints(mgr_, UplinkBundle(), &map_, &addrs_);
+  EXPECT_EQ(xdp_->on[2].id, 301u);
+  EXPECT_EQ(mgr_.endpoints.at("up0").accel, "driver");
+  // And when the peer loses it, ours comes off at the next rebind.
+  xdp_->on[2].features &= ~uint64_t{NETDEV_XDP_ACT_NDO_XMIT};
+  RebindEndpoints(mgr_, UplinkBundle(), &map_, &addrs_);
+  EXPECT_FALSE(xdp_->on.contains(2) && xdp_->on[2].id != 0);
+}
+
+TEST_F(AccelTest, SomebodyElsesXdpProgramIsLeftAlone) {
+  xdp_->on[2] = XdpAttached{999, "cil_xdp_entry", true};
+  auto r = Attach("up0", 1, UplinkBundle(), "uplink");
+  ASSERT_EQ(r["ok"], true) << r.dump();
+  EXPECT_EQ(r["xdp"], "foreign: cil_xdp_entry");
+  EXPECT_EQ(xdp_->on[2].id, 999u);
+}
+
+TEST_F(AccelTest, OurOwnLeftoverIsReplacedAtomically) {
+  xdp_->on[2] = XdpAttached{300, kAccelProgramName, true};
+  auto r = Attach("up0", 1, UplinkBundle(), "uplink");
+  ASSERT_EQ(r["xdp"], "driver") << r.dump();
+  EXPECT_NE(std::find(log_.begin(), log_.end(), "xdp replace 2 300->301"),
+            log_.end());
+}
+
+TEST_F(AccelTest, DetachTakesTheXdpObjectOffBeforeTheTcPrograms) {
+  ASSERT_EQ(Attach("up0", 1, UplinkBundle(), "uplink")["ok"], true);
+  log_.clear();
+  auto r = DetachEndpoint(mgr_, &map_, "up0", &addrs_);
+  ASSERT_EQ(r["detached"], true);
+  ASSERT_FALSE(log_.empty());
+  EXPECT_EQ(log_.front(), "xdp detach 2 301");
+  EXPECT_FALSE(xdp_->on.contains(2));
+}
+
+TEST_F(AccelTest, AZoneThatDoesNotAskNeverAsksTheKernel) {
+  ASSERT_EQ(Attach("vfe", 3, UplinkBundle(), "pods")["ok"], true);
+  ASSERT_EQ(DetachEndpoint(mgr_, &map_, "vfe", &addrs_)["detached"], true);
+  auto plain = Bundle();
+  ASSERT_EQ(Attach("vapi", 4, plain)["ok"], true);
+  EXPECT_EQ(xdp_->queries, 0);
+}
+
+TEST_F(AccelTest, AnInactiveZoneSaysWhyAndAttachesNothing) {
+  auto b = UplinkBundle(0);
+  b.accel_inactive["uplink"] = "the zone's @tc_egress block does more";
+  auto r = Attach("up0", 1, b, "uplink");
+  ASSERT_EQ(r["ok"], true) << r.dump();
+  EXPECT_EQ(r["xdp"], "inactive: the zone's @tc_egress block does more");
+  EXPECT_EQ(xdp_->queries, 0);
+  auto st = AccelStatus(mgr_, b);
+  EXPECT_EQ(st["uplink"]["active"], false);
+  EXPECT_EQ(st["uplink"]["endpoints"]["up0"], r["xdp"]);
+}
+
+TEST_F(AccelTest, RebindReplacesTheXdpObjectWithTheNewBundles) {
+  ASSERT_EQ(Attach("up0", 1, UplinkBundle(301), "uplink")["ok"], true);
+  auto report = RebindEndpoints(mgr_, UplinkBundle(311), &map_, &addrs_);
+  EXPECT_EQ(report.moved, 1u);
+  EXPECT_EQ(xdp_->on[2].id, 311u);
+  EXPECT_EQ(mgr_.endpoints.at("up0").accel, "driver");
+}
+
+TEST_F(AccelTest, RebindOntoABundleWithoutOneTakesOursOff) {
+  ASSERT_EQ(Attach("up0", 1, UplinkBundle(301), "uplink")["ok"], true);
+  auto report = RebindEndpoints(mgr_, UplinkBundle(0), &map_, &addrs_);
+  EXPECT_EQ(report.moved, 1u);
+  EXPECT_FALSE(xdp_->on.contains(2));
+  EXPECT_EQ(mgr_.endpoints.at("up0").accel, "");
+  EXPECT_EQ(mgr_.endpoints.at("up0").accel_id, 0u);
+}
+
+TEST_F(AccelTest, ARestartIntoABundleWithoutOneTakesTheRecordedOneOff) {
+  const auto dir = std::filesystem::temp_directory_path() /
+                   std::format("f-accel-{}", ::getpid());
+  std::filesystem::create_directories(dir);
+  mgr_.record_path = (dir / "endpoints.json").string();
+  ASSERT_EQ(Attach("up0", 1, UplinkBundle(301), "uplink")["ok"], true);
+  EndpointMgr next;
+  next.record_path = mgr_.record_path;
+  next.tcx = std::move(mgr_.tcx);
+  next.tcx_available = [] { return true; };
+  next.ifindex_of = mgr_.ifindex_of;
+  next.mac_of = mgr_.mac_of;
+  next.xdp = std::move(mgr_.xdp);
+  ASSERT_TRUE(ReadEndpointRecord(next));
+  EXPECT_EQ(next.endpoints.at("up0").accel_id, 301u);
+  RebindEndpoints(next, UplinkBundle(0), &map_, &addrs_);
+  EXPECT_FALSE(xdp_->on.contains(2));
+  std::filesystem::remove_all(dir);
+}
+
+TEST_F(AccelTest, TheListingAndStatusCarryTheZonesState) {
+  auto b = UplinkBundle();
+  ASSERT_EQ(Attach("up0", 1, b, "uplink")["ok"], true);
+  auto list = ListEndpoints(mgr_, b);
+  ASSERT_TRUE(list.contains("accelerate")) << list.dump();
+  EXPECT_EQ(list["accelerate"]["uplink"]["active"], true);
+  EXPECT_EQ(list["accelerate"]["uplink"]["endpoints"]["up0"], "driver");
+  bool row = false;
+  for (const auto& r : list["endpoints"]) {
+    if (r["endpoint"] == "up0") row = r["xdp"] == "driver";
+  }
+  EXPECT_TRUE(row) << list.dump();
+  EXPECT_EQ(EndpointStatus(mgr_, b)["accelerate"]["uplink"]["mode"],
+            "driver");
+  EXPECT_FALSE(EndpointStatus(mgr_, Bundle()).contains("accelerate"));
 }
 
 }  // namespace

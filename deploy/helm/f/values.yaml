@@ -40,6 +40,9 @@ config:
   # backend's node straight to the client; native routing without
   # encryption).
   nodeport-mode: null
+  # xdp: send such a flow, and its replies, on at the uplink's XDP hook
+  # in driver mode (where the driver has none, the tc programs do it).
+  nodeport-acceleration: null
   # Masquerade pods' traffic out of the cluster (on unless "0"), and
   # ranges beyond the nodes' podCIDRs that are inside the cluster.
   masquerade: null

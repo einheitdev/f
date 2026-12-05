@@ -4,7 +4,7 @@ chart: a key of .Values.config not named here is refused, so a typo
 fails the install instead of being ignored by the agent.
 */}}
 {{- define "f.configKeys" -}}
-api-host api-port socket-lb nodeports nodeport-mode masquerade cluster-cidrs masquerade6 routing encryption wireguard-port routes mtu ipv6 pod-cidr-pool pod-cidr-size proxy-healthz metrics-port metrics-address drop-events flow-records flow-sample flow-otlp-endpoint services-max dns-service dns-upstream fqdn-ttl-min fqdn-ttl-max
+api-host api-port socket-lb nodeports nodeport-mode nodeport-acceleration masquerade cluster-cidrs masquerade6 routing encryption wireguard-port routes mtu ipv6 pod-cidr-pool pod-cidr-size proxy-healthz metrics-port metrics-address drop-events flow-records flow-sample flow-otlp-endpoint services-max dns-service dns-upstream fqdn-ttl-min fqdn-ttl-max
 {{- end }}
 
 {{- define "f.image" -}}

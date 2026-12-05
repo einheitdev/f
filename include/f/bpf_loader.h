@@ -73,6 +73,11 @@ auto IsFwlXdpProgramName(std::string_view name) -> bool;
 auto EndpointProgramEntries(const nlohmann::json& manifest)
     -> nlohmann::json;
 
+/// The manifest's XDP NodePort entries (`endpoints.accelerate`), or an
+/// empty array for a bundle with none. Each is `{zone, active, reason,
+/// source, object, program, mode, stats}`.
+auto AccelEntries(const nlohmann::json& manifest) -> nlohmann::json;
+
 /// The XDP program currently attached to `ifindex`, if any.
 struct IncumbentXdp {
   uint32_t id = 0;
@@ -292,6 +297,23 @@ struct EndpointProgram {
   ZoneRules rules;
 };
 
+/// XDP NodePort acceleration (FWL_V04_SPEC.md § XDP NodePort): one
+/// loaded XDP object of an endpoints zone with `accelerate = xdp`, built
+/// from the zone's @tc_ingress block onto its pinned maps. Attached by
+/// `fd` in driver mode to the zone's endpoints, beside their tc programs
+/// (f/endpoints.h), and nowhere a driver refuses it.
+struct AccelProgram {
+  std::string zone;
+  int prog_fd = -1;
+  uint32_t prog_id = 0;
+  std::string name;
+  /// The shared tally (`fwl_xdp_stats`, `kXdpStatNames`), or -1.
+  int stats_fd = -1;
+};
+
+/// The kernel name of every XDP NodePort object's entry program.
+inline constexpr const char* kAccelProgramName = "fwl_xdp_accel";
+
 /// The cgroup hooks of socket-level Services (f/sockets.h), in the order
 /// `fd` attaches them.
 enum class SockHook : uint8_t {
@@ -462,6 +484,12 @@ struct ZoneBundleHandles {
   /// (`fwl_sock_cfg`: the namespace cookie fd writes before attaching)
   /// and its tally (`fwl_sock_stats`).
   std::vector<SockProgram> sock_programs;
+  /// XDP NodePort acceleration: the zones' loaded XDP objects, and the
+  /// zones that asked for one and have none, each with the manifest's
+  /// reason (an egress block that does more than allow, ...). Empty for
+  /// a bundle whose policy asks for none.
+  std::vector<AccelProgram> accel_programs;
+  std::map<std::string, std::string> accel_inactive;
   std::string sock_zone;
   int sock_cfg_fd = -1;
   int sock_stats_fd = -1;

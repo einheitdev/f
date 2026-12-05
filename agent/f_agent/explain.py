@@ -1684,6 +1684,7 @@ def config_from_args(args):
     node_name=args.node_name, table_dir=args.table_dir, zone=args.zone,
     deliver=args.deliver, nodeports=args.nodeports,
     nodeport_mode=getattr(args, "nodeport_mode", "snat"),
+    nodeport_acceleration=getattr(args, "nodeport_acceleration", "off"),
     masquerade=args.masquerade,
     masquerade6=(None if args.masquerade6 == ""
                  else args.masquerade6 == "1"),

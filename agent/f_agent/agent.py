@@ -102,7 +102,8 @@ OPTIONAL = frozenset({"fqdnpolicies", "firewallpolicies"})
 # kubectl-f's render.CONFIG_KEYS and the chart's list are the same).
 CONFIG_KEYS = (
   "api-host", "api-port", "socket-lb", "nodeports", "nodeport-mode",
-  "masquerade", "cluster-cidrs", "masquerade6", "routing", "encryption",
+  "nodeport-acceleration", "masquerade", "cluster-cidrs", "masquerade6",
+  "routing", "encryption",
   "wireguard-port", "routes", "mtu", "ipv6", "pod-cidr-pool",
   "pod-cidr-size", "proxy-healthz", "metrics-port", "metrics-address",
   "drop-events", "flow-records", "flow-sample", "flow-otlp-endpoint",
@@ -1409,6 +1410,13 @@ def build_parser():
                       "default) or by the backend's node straight to the "
                       "client (dsr; native routing without encryption, "
                       "docs/kubernetes.md)")
+  p.add_argument("--nodeport-acceleration",
+                 choices=translate.NODEPORT_ACCELERATIONS,
+                 default=env("F_NODEPORT_ACCELERATION", "") or "off",
+                 help="send NodePort flows for other nodes' backends, and "
+                      "their replies, on at the uplink's XDP hook (xdp; "
+                      "driver-mode XDP, else the tc programs) or not "
+                      "(off, the default; docs/kubernetes.md)")
   p.add_argument("--no-masquerade", dest="masquerade", action="store_false",
                  default=env("F_MASQUERADE", "1") != "0",
                  help="do not masquerade pods' traffic out of the cluster "
@@ -1819,6 +1827,7 @@ def main(argv=None):
     node_name=args.node_name, table_dir=args.table_dir, zone=args.zone,
     deliver=args.deliver, nodeports=args.nodeports,
     nodeport_mode=args.nodeport_mode,
+    nodeport_acceleration=args.nodeport_acceleration,
     masquerade=args.masquerade,
     masquerade6=(None if args.masquerade6 == ""
                  else args.masquerade6 == "1"),
@@ -1864,6 +1873,9 @@ def main(argv=None):
   if config.wireguard and not args.routes:
     LOG.warning("encryption: wireguard routes every other node's podCIDR "
                 "into %s; routes: \"0\" does not apply", wireguard.DEVICE)
+  if config.nodeport_acceleration == "xdp" and not config.accelerate:
+    LOG.warning("nodeport-acceleration: xdp needs NodePorts (nodeports: "
+                "\"1\"); nothing is accelerated")
   if config.nodeport_mode == "dsr" and not config.dsr:
     LOG.warning("nodeport-mode: dsr needs NodePorts (nodeports: \"1\"), "
                 "routing: native and no encryption; NodePort flows to "
@@ -1956,6 +1968,9 @@ def main(argv=None):
                 wg_publisher=wireguard.Publisher(client, args.node_name),
                 dsr_publisher=dsr.Publisher(client, args.node_name))
   agent.state.set("config", {"unknown_keys": unknown})
+  agent.state.set("nodeport_acceleration",
+                  {"asked": config.nodeport_acceleration
+                   if config.accelerate else "off"})
   if args.pod_cidr_pool:
     LOG.info("podcidr: nodes without a podCIDR get a /%d of %s",
              args.pod_cidr_size, args.pod_cidr_pool)

@@ -156,6 +156,9 @@ ROUTING_MODES = ("native", "tunnel")
 # straight to the client, from the frontend (`dsr`, native routing
 # only; services.py and docs/kubernetes.md § Direct server return).
 NODEPORT_MODES = ("snat", "dsr")
+# `nodeport-acceleration`: off, or the uplink's XDP object
+# (FWL_V04_SPEC.md § XDP NodePort).
+NODEPORT_ACCELERATIONS = ("off", "xdp")
 # How pods' traffic between nodes is protected: not at all, or by each
 # node's WireGuard device (wireguard.py).
 ENCRYPTION_MODES = ("none", "wireguard")
@@ -215,6 +218,12 @@ class Config:
   # answers the client itself; "snat" (the default): as above. Only
   # with native routing and no encryption (`dsr`, below).
   nodeport_mode: str = "snat"
+  # "xdp": the uplink zone gets `accelerate = xdp` -- a NodePort flow for
+  # another node's backend, and its replies, sent on at the uplink's XDP
+  # hook in driver mode, with the code its tc programs run (fd falls
+  # back to them where the driver has no native XDP); "off", the
+  # default: the tc programs alone.
+  nodeport_acceleration: str = "off"
   # Masquerade: a pod's packet to an address outside the cluster leaves
   # the uplink with the node's address. Off for a network that routes
   # the pod CIDRs.
@@ -288,6 +297,15 @@ class Config:
     routing, no encryption) -- the option rides the packet itself."""
     return (self.nodeport_mode == "dsr" and self.nodeports
             and self.routing == "native" and not self.wireguard)
+
+  @property
+  def accelerate(self):
+    """Whether the uplink gets the XDP NodePort object: asked for, with
+    NodePorts. Whatever the routing: a flow whose backend the FIB sends
+    by another device (the tunnel, WireGuard) is the tc programs', as
+    the object leaves every packet it cannot send back out of the
+    uplink."""
+    return self.nodeport_acceleration == "xdp" and self.nodeports
 
   @property
   def remote_nodeports(self):
@@ -993,6 +1011,10 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
       lines += ["# Unless that node reads direct server return: then the",
                 "# client's own packet, carrying the frontend, and the",
                 "# answer comes from there."]
+    if config.accelerate:
+      attrs += ["accelerate = xdp"]
+      lines += ["# Such a flow, and its replies, are sent on at the",
+                "# uplink's XDP hook where the driver has native XDP."]
     out += lines + [f"endpoints {UPLINK_ZONE} {{ {' '.join(attrs)} }}", ""]
     if has_handoff(config):
       out += [

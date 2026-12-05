@@ -1505,6 +1505,18 @@ def _bind_masquerade(program: ast.Program, decls: dict, aliases: dict,
         _check_cluster_set(e, attr, ref, kind, decls, aliases)
     if e.dsr is not None:
       _check_dsr(e, decls, aliases)
+    if e.accelerate and not e.snat_remote:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"endpoints '{e.name}' has accelerate = xdp and no "
+          f"snat_remote = on: XDP NodePort acceleration sends a Service "
+          f"flow on to another node's backend, and its replies back, "
+          f"before the stack sees them -- the work only a zone that "
+          f"sends such flows on (`snat_remote = on`) does"
+        ),
+        span=e.accelerate_span,
+      ))
     if e.translates_addresses:
       _imply_both_hooks(program, e, have)
 

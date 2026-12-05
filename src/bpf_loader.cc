@@ -139,6 +139,19 @@ auto EndpointProgramEntries(const nlohmann::json& manifest)
   return e["programs"];
 }
 
+auto AccelEntries(const nlohmann::json& manifest) -> nlohmann::json {
+  using nlohmann::json;
+  if (!manifest.contains("endpoints") ||
+      !manifest["endpoints"].is_object()) {
+    return json::array();
+  }
+  const auto& e = manifest["endpoints"];
+  if (!e.contains("accelerate") || !e["accelerate"].is_array()) {
+    return json::array();
+  }
+  return e["accelerate"];
+}
+
 auto QueryIncumbentXdp(int ifindex) -> IncumbentXdp {
   IncumbentXdp inc;
   __u32 id = 0;
@@ -1209,6 +1222,12 @@ auto BundlePinnedDeclarations(const std::string& bundle_dir,
       objects.push_back(p["object"].get<std::string>());
     }
   }
+  // ...and the XDP NodePort objects, on their zone's @tc_ingress pins.
+  for (const auto& a : AccelEntries(manifest)) {
+    if (a.value("object", json()).is_string()) {
+      objects.push_back(a["object"].get<std::string>());
+    }
+  }
   for (const auto& object : objects) {
     std::string obj_path = (dir / object).string();
     LIBBPF_OPTS(bpf_object_open_opts, open_opts);
@@ -1680,6 +1699,88 @@ using LoadFailure = std::optional<std::pair<BpfError, std::string>>;
 
 auto Failed(std::string message) -> LoadFailure {
   return std::pair{BpfError::kLoadFailed, std::move(message)};
+}
+
+/// XDP NodePort acceleration: load each zone's XDP object into
+/// `handles`, after the zone's tc objects and under the same pin root,
+/// so its maps are the zone's @tc_ingress object's own -- counters, the
+/// address slot, the Services and NAT state. Attached to nothing here:
+/// `fd` puts it on the zone's endpoints (f/endpoints.h). A zone the
+/// manifest marks inactive is recorded with its reason. An active entry
+/// with no compiled object refuses the bundle, as an endpoint program
+/// with none does: the policy says it accelerates and could not.
+auto LoadAccelPrograms(
+    const nlohmann::json& manifest, const std::filesystem::path& dir,
+    std::string_view bundle_dir, const std::string& pin_root_str,
+    std::map<std::string, std::string>& pinned_by,
+    ZoneBundleHandles& handles,
+    const std::function<std::optional<std::string>(struct bpf_object*)>&
+        sync_object) -> LoadFailure {
+  using nlohmann::json;
+  for (const auto& a : AccelEntries(manifest)) {
+    const std::string zone = a.value("zone", std::string{});
+    if (zone.empty()) {
+      return Failed(std::format("bundle {}: accelerate entry {} names no "
+                                "zone", bundle_dir, a.dump()));
+    }
+    if (!a.value("active", false)) {
+      handles.accel_inactive[zone] = a.value("reason", std::string{});
+      spdlog::info("endpoints zone '{}' asks for XDP acceleration and has "
+                   "no XDP object: {}", zone,
+                   handles.accel_inactive[zone]);
+      continue;
+    }
+    if (!a.value("object", json()).is_string()) {
+      return Failed(std::format(
+          "bundle {}: endpoints zone '{}' has no compiled XDP object -- "
+          "recompile the bundle on a host with clang", bundle_dir, zone));
+    }
+    const std::string obj_path =
+        (dir / a["object"].get<std::string>()).string();
+    LIBBPF_OPTS(bpf_object_open_opts, open_opts);
+    open_opts.pin_root_path = pin_root_str.c_str();
+    struct bpf_object* obj =
+        bpf_object__open_file(obj_path.c_str(), &open_opts);
+    if (!obj) return Failed(std::format("open {} failed", obj_path));
+    const std::string label = zone + "_xdp";
+    int err = bpf_object__load(obj);
+    if (err) {
+      std::string conflict =
+          ExplainPinConflict(obj, pin_root_str, label, pinned_by);
+      bpf_object__close(obj);
+      return Failed(
+          std::format("load {} failed: {}", obj_path,
+                      conflict.empty() ? std::strerror(-err) : conflict));
+    }
+    handles.objs.push_back(obj);
+    RecordPinnedMaps(obj, pin_root_str, label, pinned_by);
+    const std::string entry = a.value("program", std::string{
+        kAccelProgramName});
+    struct bpf_program* prog =
+        bpf_object__find_program_by_name(obj, entry.c_str());
+    if (!prog) {
+      return Failed(std::format("no {} entry in {}", entry, obj_path));
+    }
+    AccelProgram ap;
+    ap.zone = zone;
+    ap.prog_fd = bpf_program__fd(prog);
+    ap.name = bpf_program__name(prog);
+    struct bpf_prog_info pinfo = {};
+    uint32_t plen = sizeof(pinfo);
+    if (bpf_prog_get_info_by_fd(ap.prog_fd, &pinfo, &plen) == 0) {
+      ap.prog_id = pinfo.id;
+    }
+    ap.stats_fd = FindMap(
+        obj, a.value("stats", std::string{"fwl_xdp_stats"}).c_str());
+    if (auto failed = sync_object(obj)) {
+      return std::pair{BpfError::kMapUpdateFailed, *failed};
+    }
+    spdlog::info("loaded endpoints zone '{}' XDP object ({}, prog id {}); "
+                 "attached in driver mode with the zone's endpoints", zone,
+                 ap.name, ap.prog_id);
+    handles.accel_programs.push_back(std::move(ap));
+  }
+  return std::nullopt;
 }
 
 /// IV-A4: load the bundle's endpoint programs into `handles`. Loaded
@@ -2708,6 +2809,11 @@ auto LoadZoneBundle(std::string_view bundle_dir,
   if (auto failed = LoadSocketPrograms(manifest, dir, bundle_dir,
                                        pin_root_str, pinned_by, handles,
                                        sync_object)) {
+    return bail(failed->first, failed->second);
+  }
+  if (auto failed = LoadAccelPrograms(manifest, dir, bundle_dir,
+                                      pin_root_str, pinned_by, handles,
+                                      sync_object)) {
     return bail(failed->first, failed->second);
   }
 

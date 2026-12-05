@@ -1,0 +1,71 @@
+name: "a NodePort SYN whose backend is on another node is translated and sent on by the XDP object, as the tc objects would (here, with no route, to the stack)"
+source_fw: |
+  table cluster {
+    kind = cidr4
+    max = 256
+    source = "/var/lib/f/tables/cluster.txt"
+    writable = true
+  }
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+  endpoints uplink { services = services source_check = off masquerade = cluster snat_remote = on accelerate = xdp }
+
+  @tc_ingress(uplink)
+  allow
+
+hook: tc_ingress
+ingress_zone: uplink
+endpoints:
+  - ifname: vpod
+    addr: "10.244.0.10"
+    mac: "02:00:00:00:01:02"
+    host_mac: "02:00:00:00:01:01"
+    ident: 256
+    zone: pods
+  - ifname: eth0
+    addr: "172.18.0.3"
+    mac: "02:42:ac:12:00:03"
+    host_mac: "02:42:ac:12:00:fe"
+    ident: 1
+    zone: uplink
+table_data:
+  cluster: ["10.244.0.0/16", "10.96.0.0/12", "172.18.0.2/32", "172.18.0.3/32", "172.18.0.4/32"]
+  services: ["172.18.0.3:30080/tcp=7", "172.18.0.3:30053/udp=8"]
+  svc_backends: ["7/10.244.1.20:8080", "8/10.244.1.21:5353"]
+state:
+  nat:
+    masq_ip: "172.18.0.3"
+
+test_packet:
+  builder: tcp(src_ip="203.0.113.5", dst_ip="172.18.0.3", src_port=51000, dst_port=30080, syn=true)
+
+expected:
+  bpf_action: allow
+  xdp: tx
+  output_packet:
+    src_ip: "172.18.0.3"
+    dst_ip: "10.244.1.20"
+    src_port: 61703
+    dst_port: 8080
+  service_stats: {translated: 1, selected: 1}
+  masq_stats: {no_route: 1}
+  nat_mappings:
+    - {proto: tcp, src_ip: "10.244.1.20", dst_ip: "172.18.0.3", src_port: 8080, dst_port: 61703, new_ip: "203.0.113.5", new_port: 51000, nat_type: dnat}
+  service_flows:
+    fwd:
+      - {flow: "203.0.113.5:51000 > 172.18.0.3:30080 tcp", backend: "10.244.1.20:8080", number: 7}
+    rev:
+      - {flow: "10.244.1.20:8080 > 203.0.113.5:51000 tcp", frontend: "172.18.0.3:30080"}

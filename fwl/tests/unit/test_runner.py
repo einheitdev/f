@@ -128,7 +128,9 @@ class TestSequenceOraclesHonourIngressZone:
     with each other on the wrong program.
     """
     import inspect
-    for fn in (runner._seq_interpreter_oracle, runner._seq_bpf_oracle):
+    # The BPF oracle's inputs are built by `_seq_bpf_inputs`, which the
+    # XDP NodePort oracle shares.
+    for fn in (runner._seq_interpreter_oracle, runner._seq_bpf_inputs):
       src = inspect.getsource(fn)
       # IV-A4: the selector also takes the case's hook, so an endpoints
       # zone's two programs are told apart the same way zones are.

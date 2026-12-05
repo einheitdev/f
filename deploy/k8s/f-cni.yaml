@@ -460,6 +460,10 @@ data:
   # through this node (snat, the default) or by the backend's node
   # straight to the client (dsr; native routing without encryption):
   #   nodeport-mode: dsr
+  # Send such a flow, and its replies, on at the uplink's XDP hook
+  # (driver-mode XDP; elsewhere the tc programs do it, and the agent's
+  # /status says so):
+  #   nodeport-acceleration: xdp
   # Masquerade (on unless "0"), and ranges inside the cluster beyond
   # the nodes' podCIDRs and addresses:
   #   masquerade: "0"
@@ -794,6 +798,12 @@ spec:
                 configMapKeyRef:
                   name: f-cni-config
                   key: nodeport-mode
+                  optional: true
+            - name: F_NODEPORT_ACCELERATION
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: nodeport-acceleration
                   optional: true
             - name: F_MASQUERADE
               valueFrom:

@@ -139,6 +139,45 @@ auto MakeClsactKernel() -> std::unique_ptr<TcKernel>;
 /// Whether this kernel has tcx (6.6+), asked of it.
 auto TcxAvailable() -> bool;
 
+/// XDP NodePort acceleration: the XDP program on an interface, as the
+/// kernel reports it. `id` 0 is none.
+struct XdpAttached {
+  uint32_t id = 0;
+  std::string name;
+  /// Attached in driver (native) mode.
+  bool driver = false;
+  /// The device's XDP features (`NETDEV_XDP_ACT_*`, <linux/netdev.h>),
+  /// whatever is attached.
+  uint64_t features = 0;
+  /// The device is a veth. Its XDP_TX hands a frame to its peer, which
+  /// takes it only with NAPI on -- GRO or an XDP program of its own --
+  /// and drops it otherwise; the device says which in NDO_XMIT.
+  bool veth = false;
+};
+
+/// The kernel operations on an interface's XDP hook, behind an
+/// interface so the endpoint lifecycle is testable without root. The
+/// real one is MakeXdpKernel. Driver mode only: generic XDP runs after
+/// the skb exists, where it would only add work to the tc programs it
+/// is meant to spare.
+class XdpKernel {
+ public:
+  virtual ~XdpKernel() = default;
+  /// What is on the hook now. A negative errno on failure.
+  virtual auto Query(int ifindex) -> std::expected<XdpAttached, int> = 0;
+  /// Attach `prog_fd` in driver mode. `replace_id` nonzero replaces that
+  /// program in one atomic step; zero fails if anything is attached. 0
+  /// or a negative errno (EOPNOTSUPP: the driver has no native XDP).
+  virtual auto Attach(int ifindex, int prog_fd, uint32_t replace_id)
+      -> int = 0;
+  /// Detach program `id`, and only it. 0 or a negative errno.
+  virtual auto Detach(int ifindex, uint32_t id) -> int = 0;
+};
+
+/// `bpf_xdp_attach` with XDP_FLAGS_DRV_MODE, without a link: an XDP
+/// program outlives `fd`, as its tc programs do.
+auto MakeXdpKernel() -> std::unique_ptr<XdpKernel>;
+
 /// The endpoint map: ifindex -> identity. An interface for the tests;
 /// MakeBpfEndpointMap is the real one.
 class EndpointIdentityMap {
@@ -212,6 +251,18 @@ struct Endpoint {
   /// clsact only: `fd` created the qdisc on this interface and so may
   /// remove it at detach.
   bool created_qdisc = false;
+  /// XDP NodePort acceleration, for an endpoint of a zone that asks:
+  /// `driver` (the zone's XDP object is on the interface), or why not --
+  /// `unsupported: ...` (the driver refused a native attach; the tc
+  /// programs do everything), `foreign: <program>` (someone else's XDP
+  /// program is there, and is left alone), `failed: ...`. Empty for an
+  /// endpoint of a zone that does not ask. Decided at attach and rebind;
+  /// the kernel is asked again after a restart.
+  std::string accel;
+  /// The kernel id of the XDP object put on the interface, or 0;
+  /// recorded, so that a restart into a bundle without one takes ours
+  /// off. Nothing else makes `fd` ask the kernel about XDP here.
+  uint32_t accel_id = 0;
 };
 
 /// The runtime endpoint set and how to reach the kernel.
@@ -229,6 +280,19 @@ struct EndpointMgr {
   /// read (const) may be the first to need.
   mutable std::unique_ptr<TcKernel> tcx;
   mutable std::unique_ptr<TcKernel> clsact;
+  /// Injected for the tests; MakeXdpKernel otherwise, made on first use.
+  mutable std::unique_ptr<XdpKernel> xdp;
+  /// XDP NodePort acceleration on a veth endpoint (fd.yaml
+  /// `endpoints.xdp_on_veth`): off, a veth is never accelerated. A veth
+  /// hands XDP the far side's frames with the checksum left to hardware
+  /// that does not exist (CHECKSUM_PARTIAL, invisible to XDP), so a frame
+  /// XDP sends back out carries the pseudo-header's sum where its
+  /// checksum should be. On, for a bench whose senders fill theirs in,
+  /// a veth is accelerated where its peer takes XDP frames -- which it
+  /// says (NDO_XMIT) with GRO as with an XDP program, though only an XDP
+  /// program on the peer gets them delivered at once: with GRO alone
+  /// they wait in its ring for other traffic to wake it.
+  bool accel_on_veth = false;
   /// Injected for the tests; if_nametoindex otherwise. 0 means absent.
   std::function<int(const std::string&)> ifindex_of;
   /// Injected for the tests; TcxAvailable otherwise.
@@ -247,6 +311,8 @@ struct EndpointMgr {
 
   /// The kernel for `m`, made on first use.
   auto Kernel(TcMode m) const -> TcKernel&;
+  /// The XDP kernel, made on first use.
+  auto Xdp() const -> XdpKernel&;
   /// The mode new attaches use.
   auto Mode() -> TcMode;
   /// The ifindex of `name`, or 0.
@@ -298,6 +364,26 @@ struct EndpointRequest {
 /// Parse an attach or detach payload. `need_ident` for attach.
 auto ParseEndpointRequest(std::string_view payload, bool need_ident)
     -> std::expected<EndpointRequest, std::string>;
+
+/// XDP NodePort acceleration: put the bundle's XDP object for `ep`'s
+/// zone on its interface in driver mode (replacing our previous one in
+/// one step), or take ours off when the bundle has none for the zone,
+/// and record the outcome in `ep.accel`. Never refuses the endpoint: a
+/// driver without native XDP, or someone else's program on the hook,
+/// leaves the tc programs doing everything, as without acceleration.
+auto BindAccel(EndpointMgr& mgr, const ZoneBundleHandles& bundle,
+               Endpoint& ep) -> void;
+
+/// Take our XDP object off `ep`'s interface, if `ep` records one and it
+/// is ours that is there.
+auto UnbindAccel(EndpointMgr& mgr, const Endpoint& ep) -> void;
+
+/// The `accelerate` section of the endpoint listing and status: per zone
+/// that asks, whether it has an XDP object (and if not why), its
+/// endpoints' states, and the tally (`kXdpStatNames`). Empty when no
+/// zone asks.
+auto AccelStatus(const EndpointMgr& mgr, const ZoneBundleHandles& bundle)
+    -> nlohmann::json;
 
 /// Attach (or relabel) one endpoint: write its identity, then put the
 /// bundle's programs on both hooks. All or nothing: a refusal on the

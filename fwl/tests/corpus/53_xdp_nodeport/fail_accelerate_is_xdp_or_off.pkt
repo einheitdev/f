@@ -1,0 +1,36 @@
+name: "accelerate takes xdp or off"
+source_fw: |
+  table cluster {
+    kind = cidr4
+    max = 256
+    source = "/var/lib/f/tables/cluster.txt"
+    writable = true
+  }
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+
+  endpoints pods { services = services }
+  endpoints uplink { services = services source_check = off masquerade = cluster snat_remote = on accelerate = generic }
+
+  @tc_ingress(uplink)
+  allow
+
+hook: tc_ingress
+ingress_zone: uplink
+test_packet:
+  builder: tcp(src_ip="203.0.113.5", dst_ip="172.18.0.3", src_port=51000, dst_port=30080, syn=true)
+
+expected:
+  compiles: false
+  compile_error_pattern: "accelerate is xdp or off"

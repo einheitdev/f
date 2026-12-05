@@ -44,6 +44,7 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import kind_cni as base  # noqa: E402
+import kind_conformance  # noqa: E402
 
 REPO = base.REPO
 AGNHOST = base.AGNHOST
@@ -330,6 +331,9 @@ def main():
   ap.add_argument("--kubectl", required=True)
   ap.add_argument("--work", default=tempfile.gettempdir())
   ap.add_argument("--name", default="f-svc")
+  ap.add_argument("--set", action="append", metavar="KEY=VALUE",
+                  help="an f-cni-config setting (repeatable), e.g. "
+                  "--set nodeport-acceleration=xdp")
   ap.add_argument("--image", default="docker.io/library/f:svc-dev")
   ap.add_argument("--compiler-image",
                   default="docker.io/library/f-compiler:svc-dev")
@@ -376,7 +380,9 @@ def main():
     anchor = "  name: f-cni-config\n  namespace: kube-system\ndata:\n"
     assert anchor in manifest
     manifest = manifest.replace(anchor, anchor + (
-      f'  api-host: "{api}"\n  api-port: "6443"\n  nodeports: "1"\n'))
+      f'  api-host: "{api}"\n  api-port: "6443"\n  nodeports: "1"\n'
+      + "".join(f'  {k}: "{v}"\n'
+                for k, v in kind_conformance.config_sets(args))))
     print(f"API server {api}:6443, given to the agent")
     run.k("apply", "-f", "-", stdin=manifest)
     scenario(run, results, args.docker)
