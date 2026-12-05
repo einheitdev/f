@@ -136,6 +136,7 @@ The ConfigMap `kube-system/f-cni-config` holds f's settings, one key each. Every
 | `cluster-cidrs` | none | ranges beyond the nodes' pod ranges and addresses that are inside the cluster and never masqueraded (comma-separated) |
 | `nodeports` | off | `"1"`: NodePorts, LoadBalancer addresses and externalIPs on each node's uplink. `kubectl f install` sets it on every platform |
 | `nodeport-mode` | `snat` | *since 0.12.* `dsr`: [direct server return](#direct-server-return-for-nodeports) |
+| `nodeport-acceleration` | off | *since 0.15.* `xdp`: [NodePorts sent on at XDP](#xdp-nodeport-acceleration) |
 | `socket-lb` | on | `"0"`: do not translate Services for the node's own processes ([Services](#services)) |
 | `services-max` | `65536` | the most Service frontends of one family a node translates |
 | `proxy-healthz` | off | a port to answer kube-proxy's `/healthz` on without kube-proxy (GKE's load balancer asks 10256) |
@@ -228,6 +229,12 @@ Not served without kube-proxy: a NodePort on `127.0.0.1`, SCTP Services, and ICM
 ### Direct server return for NodePorts
 
 *Since 0.12.* With `nodeport-mode: dsr`, a NodePort or LoadBalancer connection with `externalTrafficPolicy: Cluster` whose backend is on another node is answered by the backend's node straight to the client, instead of back through the node the client connected to. The backend sees the client's own address. It needs `routing: native` without encryption, and a network between the nodes that does not check source addresses and passes IP options (one L2: kind, bare metal; not AWS or Google Cloud's defaults). Elsewhere f uses `snat`, the default, and says so in the agent's log. IPv4 only. Measured in [performance.md](performance.md#direct-server-return-for-nodeports); details in [kubernetes-internals.md § Direct server return](kubernetes-internals.md#direct-server-return-for-nodeports).
+
+### XDP NodePort acceleration
+
+*Since 0.15.* With `nodeport-acceleration: xdp`, a NodePort or LoadBalancer packet for a backend on another node, and the reply that comes back for it, are translated and sent back out at the uplink's XDP hook, before the node's stack builds anything for them -- the same translation, rules and state as the tc path, run earlier (Cilium calls this NodePort acceleration). It works with `nodeport-mode` `snat` and `dsr`. Everything else -- a backend on the node, a frontend with ClientIP affinity or `loadBalancerSourceRanges` / `externalTrafficPolicy: Local`, IPv6, fragments, ICMP, a route out by another device (the tunnel, WireGuard) -- goes through the tc path, as without it.
+
+It needs a NIC whose driver has native XDP. Where the driver has none, and on a veth uplink (kind: its frames carry partial checksums XDP cannot see), f uses the tc path and says why: `f-agent status --json` on the node, under `nodeport_acceleration` (`driver`, or `unsupported: ...`), with how many packets were sent at XDP. A FirewallPolicy with an uplink egress block turns it off on the nodes it applies to (`inactive: ...`), because a packet sent at XDP never meets that block. How: [kubernetes-internals.md § XDP NodePort acceleration](kubernetes-internals.md#xdp-nodeport-acceleration); measured: [performance.md](performance.md#xdp-nodeport-acceleration).
 
 ## NetworkPolicy
 

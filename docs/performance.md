@@ -234,7 +234,24 @@ With clsact the same shape: node A sent 50.8 MB under `snat` and 57 KB under `ds
 - **Latency** of a whole fetch (connect, request, answer, close) over the bridge was the same in both modes within noise, 27-29 us median over 200 fetches; a namespace bridge has no wire to save. On a real network the saving is the second crossing of the reply, and node A's CPU.
 - **The masquerade ceiling goes for these flows.** Under `snat` a node holds a mapping and a masquerade port per flow it sends on: 4,096 concurrent flows per backend address and port (`rig-evidence/FLOW_RATE_2026-08-23.md`). Under `dsr` it holds none.
 
-**XDP NodePort acceleration was not built** (docs/FWL_V04_SPEC.md § XDP NodePort, designed, not built), so there is no XDP-against-tc figure for a NodePort. The tc ingress program's own cost is the row above; what XDP would save is the skb and the stack before tc, which only the build can measure honestly. For scale, f's XDP forwarding on the rig, a FIB lookup per packet, runs at 3.87 Mpps at 64 bytes ([above](#performance)).
+### XDP NodePort acceleration
+
+*Since 0.15.* `nodeport-acceleration: xdp` ([kubernetes.md](kubernetes.md#xdp-nodeport-acceleration)) against the tc path, for a NodePort whose backend is on the other node, `nodeport-mode: snat`, so every packet of the flow crosses node A's uplink twice. **Measured in network namespaces on the development workstation (Linux 6.12, 20 CPUs), on veths -- not on a NIC, not on the rig, and not on kind** (on kind the uplink is a veth, `fd` keeps the tc path there, and nothing was measured). The topology of `tests/system/test_xdp_nodeport.py`: two nodes and a client on one bridge, the real `fd` with the agent's policy on each, iperf3 from the client through node A's NodePort to a pod on node B, 10 s a test, three rounds alternating the two bundles on node A by reload (`tests/perf/nodeport_xdp_cost.py`, 2026-12-05). Both modes ran with what a veth's XDP_TX needs: an XDP program passing everything on the bridge's port to node A, and every sender filling in its checksums (`tx off`), so the senders sent MTU-sized segments. Program runs and their time are the kernel's own statistics (`BPF_ENABLE_STATS`); CPU is the host's whole busy time from `/proc/stat` per GB moved (client, server, both nodes and the bridge share the CPUs).
+
+| node A, per packet through the NodePort | tc path: `@tc_ingress` + `@tc_egress` | XDP object |
+|---|---|---|
+| download (the backend's replies, sent back to the client) | 148 + 74 = 222 ns | 198-202 ns |
+| upload (the client's packets, sent on to the backend) | 340 + 22 = 362 ns | 323-331 ns |
+
+| end to end, three rounds | tc path | XDP object |
+|---|---|---|
+| TCP download | 7.07-7.19 Gbit/s, 1.75-1.91 CPU-s/GB | 6.67-6.74 Gbit/s, 1.94-2.01 CPU-s/GB |
+| TCP upload | 6.64-6.70 Gbit/s, 1.87-2.07 CPU-s/GB | 6.15-6.40 Gbit/s, 2.03-2.08 CPU-s/GB |
+| UDP, 64-byte payloads, unlimited | 447-451 kpps received | 391-419 kpps received (one round lost 69%) |
+
+- **The program does the same work for less.** The XDP object runs the uplink's own ingress code, its egress reverse and the look in one program, with one FIB lookup a packet (the look's answer is given back to the send), about 10% under the two tc programs' time for the same packet.
+- **On a veth the path around it costs more than it saves.** A veth hands XDP an skb, which XDP turns into an XDP buffer (a copy where the skb is not one page), and its XDP_TX frame becomes an skb again in the peer, which has to run an XDP program to take it at once: the skb XDP exists to avoid is built anyway, twice. End to end the XDP path was 5-8% slower and cost 5-10% more CPU here, and a burst of small UDP datagrams overran the peer's ring in one round. This is why `fd` keeps a veth on the tc path unless told otherwise (`endpoints.xdp_on_veth`), besides the checksums a veth leaves partial.
+- **On a NIC with native XDP** the skb, GRO, the tc hooks and the qdisc are not built or run at all for these packets, which is what the acceleration is for; f's XDP forwarding with a FIB lookup a packet runs at 3.87 Mpps at 64 bytes on the rig ([above](#performance)). That gain was **not measured** for NodePorts: there is no NIC with native XDP on the workstation and the rig was not used. It is the next measurement, with `tests/perf/nodeport_xdp_cost.py`'s method on two NICs.
 
 ### What f does worse
 
