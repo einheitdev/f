@@ -20,6 +20,7 @@ Two audiences, and they want opposite things. Somebody commissioning a box wants
 | on Amazon EKS | [eks.md](eks.md) — the install, step by step, and what was verified there |
 | asking what a packet would meet, and which policy decides | [explain.md](explain.md) and [simulate.md](simulate.md) |
 | watching it | [observability.md](observability.md) — metrics, drops with the pods named, flow records |
+| finding out what is wrong | [troubleshooting-kubernetes.md](troubleshooting-kubernetes.md) — symptom to command, `kubectl f sysdump` |
 | giving LoadBalancers their addresses | [loadbalancer.md](loadbalancer.md) |
 | asking whether it passes the upstream suites | [conformance.md](conformance.md) |
 | asking how it works inside | [kubernetes-internals.md](kubernetes-internals.md) — the design, and the evidence |

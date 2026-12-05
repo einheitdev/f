@@ -18,6 +18,7 @@ import json
 import time
 
 from kubectl_f import __version__
+from kubectl_f import cilium
 from kubectl_f import docs
 from kubectl_f import platforms
 from kubectl_f import render
@@ -175,6 +176,10 @@ def run(kube, args, out, gather=platforms.gather, sleep=time.sleep,
                      compiler_image=args.compiler_image,
                      pod_cidr_pool=args.pod_cidr_pool)
   check_images(p, VERSION)
+  # Cilium's leftovers in the API: its nodes and its policies.
+  p.warnings += cilium.install_warnings(
+    kube, getattr(facts, "daemonsets", frozenset()),
+    f_installed=getattr(facts, "f_installed", False))
   say_plan(p, out, given=config)
   stopped = bool(p.errors) and not args.force
   if stopped and not args.dry_run:

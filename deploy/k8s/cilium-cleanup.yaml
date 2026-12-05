@@ -1,0 +1,125 @@
+# Cilium's own cleanup, once on every node: what `helm uninstall cilium`
+# leaves in each node's kernel, removed before f is installed.
+# docs/kubernetes.md § From Cilium walks through it.
+#
+# Removing Cilium's DaemonSet stops its agent but leaves its datapath:
+# the cilium_host, cilium_net and cilium_vxlan devices and every pod's
+# lxc veth, its tc programs and pins, its CNI configuration, and with
+# its kube-proxy replacement the socket load balancer on the node's
+# root cgroup, which fd refuses to run beside. Cilium's agent image
+# removes all of it with `cilium-dbg post-uninstall-cleanup --all-state`
+# (what its `cleanState` init container runs); this DaemonSet runs that
+# command as an init container on every node and then idles, so
+# `kubectl rollout status` says when every node is done.
+#
+#   kubectl apply -f cilium-cleanup.yaml
+#   kubectl -n kube-system rollout status ds/cilium-cleanup
+#   kubectl -n kube-system logs -l app=cilium-cleanup -c cleanup
+#   kubectl delete -f cilium-cleanup.yaml
+#
+# Set the image to the Cilium release that ran (`helm list -n
+# kube-system` before the uninstall, or `kubectl get crd
+# ciliumnodes.cilium.io -o yaml`). Every pod still on Cilium's network
+# loses it here: recreate them once f is installed.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: cilium-cleanup
+  namespace: kube-system
+  labels:
+    app: cilium-cleanup
+spec:
+  selector:
+    matchLabels:
+      app: cilium-cleanup
+  template:
+    metadata:
+      labels:
+        app: cilium-cleanup
+    spec:
+      hostNetwork: true
+      # Every node, the not-ready and the control plane included.
+      tolerations:
+        - operator: Exists
+      priorityClassName: system-node-critical
+      initContainers:
+        - name: cleanup
+          image: quay.io/cilium/cilium:v1.20.5
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -e
+              echo "before:"
+              ls /sys/class/net | grep -E '^(cilium_|lxc)' || true
+              bpftool cgroup show /host/sys/fs/cgroup || true
+              # It can end on `unlinkat /var/run/cilium: device or
+              # resource busy` (the directory is this container's
+              # mount): the checks below are what say whether the node
+              # is clean.
+              cilium-dbg post-uninstall-cleanup --force --all-state ||
+                echo "cilium-dbg post-uninstall-cleanup: exit $?"
+              # The configuration Cilium's agent wrote, and the copy of
+              # another it moved aside.
+              rm -f /etc/cni/net.d/05-cilium.conflist \
+                /etc/cni/net.d/*.cilium_bak
+              echo "after:"
+              ls /sys/class/net | grep -E '^cilium_' && exit 1
+              if bpftool cgroup show /host/sys/fs/cgroup | grep cil_; then
+                echo "Cilium's socket load balancer is still attached"
+                exit 1
+              fi
+              # A pod's lxc veth goes with the pod: recreate the pods.
+              echo "clean"
+          securityContext:
+            privileged: true
+          volumeMounts:
+            # As Cilium's own clean-cilium-state init container: no
+            # propagation, so the cleanup's unmounts stay in here while
+            # the pins it removes are the node's.
+            - name: bpf
+              mountPath: /sys/fs/bpf
+            - name: cgroup
+              mountPath: /run/cilium/cgroupv2
+              mountPropagation: HostToContainer
+            # The same cgroup again, to check that nothing of Cilium's is
+            # attached any more (the cleanup unmounts the first).
+            - name: cgroup
+              mountPath: /host/sys/fs/cgroup
+              readOnly: true
+            - name: run
+              mountPath: /var/run/cilium
+            - name: cni-conf
+              mountPath: /etc/cni/net.d
+            - name: cni-bin
+              mountPath: /opt/cni/bin
+      containers:
+        - name: done
+          image: quay.io/cilium/cilium:v1.20.5
+          command: ["sleep", "infinity"]
+          resources:
+            requests:
+              cpu: 1m
+              memory: 8Mi
+      volumes:
+        - name: bpf
+          hostPath:
+            path: /sys/fs/bpf
+            type: DirectoryOrCreate
+        # The node's root cgroup, where Cilium's socket load balancer
+        # is attached (Cilium mounts the same at /run/cilium/cgroupv2).
+        - name: cgroup
+          hostPath:
+            path: /sys/fs/cgroup
+            type: Directory
+        - name: run
+          hostPath:
+            path: /var/run/cilium
+            type: DirectoryOrCreate
+        - name: cni-conf
+          hostPath:
+            path: /etc/cni/net.d
+            type: DirectoryOrCreate
+        - name: cni-bin
+          hostPath:
+            path: /opt/cni/bin
+            type: DirectoryOrCreate

@@ -230,15 +230,28 @@ _ROLE_ORDER = {"nodes": -2, "cluster": -1, "selector": 0, "policy": 0,
 # kAttemptFile, the same name since the guard was written).
 ATTEMPT_RECORD = ".load-attempt.json"
 
-def failed_start(compiled_dir, version):
-  """Whether fd's attempt record names `version`: fd began to start it
-  and never armed it (failed, was killed, or is quarantining it)."""
+# fd.yaml's `bundle.max_load_attempts` as f ships it (deploy/k8s/f-cni.yaml):
+# a version fd started this often without arming it, it refuses for good.
+GUARD_ATTEMPTS = 2
+
+def start_attempts(compiled_dir, version):
+  """How often fd's attempt record says fd began to start `version` and
+  never armed it (failed, was killed, or is quarantining it); 0 when
+  the record does not name it."""
   try:
     with open(os.path.join(compiled_dir, ATTEMPT_RECORD),
               encoding="utf-8") as fh:
-      return json.load(fh).get("version") == version
-  except (OSError, ValueError, AttributeError):
-    return False
+      doc = json.load(fh)
+    if doc.get("version") != version:
+      return 0
+    return max(int(doc.get("attempts") or 1), 1)
+  except (OSError, ValueError, AttributeError, TypeError):
+    return 0
+
+def failed_start(compiled_dir, version):
+  """Whether fd's attempt record names `version`: fd began to start it
+  and never armed it (failed, was killed, or is quarantining it)."""
+  return start_attempts(compiled_dir, version) > 0
 
 class Reconciler:
   """The agent's model of `fd`, and the writes that move it to a Plan."""
@@ -406,9 +419,16 @@ class Reconciler:
     lkg = os.path.join(self.paths.compiled_dir, "last-known-good")
     armed = (os.path.lexists(lkg)
              and os.path.realpath(lkg) == os.path.realpath(current))
+    attempts = (start_attempts(self.paths.compiled_dir,
+                               self.loaded["version"])
+                if self.loaded is not None else 0)
+    # An armed bundle fd failed to start once more is kept: fd tries it
+    # again. One it has quarantined is not, even if it once ran -- a
+    # cause outside it (another CNI's socket load balancer, since
+    # removed) would otherwise hold the node down for good, every new
+    # f pod included.
     if self.loaded is not None and (
-        armed or not failed_start(self.paths.compiled_dir,
-                                  self.loaded["version"])):
+        not attempts or (armed and attempts < GUARD_ATTEMPTS)):
       LOG.info("bootstrap: %s is current and fd has not failed to start "
                "it; nothing to do", self.loaded["version"])
       return False

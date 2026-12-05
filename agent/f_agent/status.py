@@ -153,6 +153,10 @@ def problems(doc):
   """Sentences saying what is wrong on the node, in the words of someone
   running the cluster rather than f's own; [] when nothing is."""
   out = []
+  # Another CNI's leftovers (leftovers.py): first, as they explain the
+  # rest.
+  if doc.get("leftovers"):
+    out.append(doc["leftovers"])
   api = doc.get("api") or {}
   if api.get("problem"):
     out.append(api["problem"])

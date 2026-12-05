@@ -21,6 +21,7 @@ from kubectl_f import platforms
 from kubectl_f import policy
 from kubectl_f import render
 from kubectl_f import status
+from kubectl_f import sysdump
 from kubectl_f import uninstall
 
 def cluster_options(ap, default=None):
@@ -226,6 +227,16 @@ def build_parser():
   m.add_argument("--node", default=None,
                  help="ask the agent on this node instead")
 
+  sd = sub.add_parser(
+    "sysdump", parents=[common],
+    help="collect what f knows (status, logs, settings, policies, "
+    "events) into a .tar.gz for a bug report",
+    description=sysdump.__doc__.split("\n\n")[1].replace("\n", " ")
+    + " No Secret is read.")
+  sd.add_argument("-o", "--output", default="",
+                  help="the file to write (default "
+                  "f-sysdump-<UTC time>.tar.gz here)")
+
   pol = sub.add_parser("policy", help="FirewallPolicies")
   psub = pol.add_subparsers(dest="action", required=True)
   pt = psub.add_parser(
@@ -276,6 +287,8 @@ def main(argv=None, out=sys.stdout, err=sys.stderr, kube=None):
       return bans.run(kube, args, out, err)
     if args.command == "unban":
       return bans.unban(kube, args, out, err)
+    if args.command == "sysdump":
+      return sysdump.run(kube, args, out)
     return explain.run(kube, rest, out, err, namespace=args.namespace,
                        node=args.node, command=args.command)
   except kube_mod.KubectlError as exc:

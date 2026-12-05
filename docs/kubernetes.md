@@ -582,7 +582,8 @@ lifted 10.244.1.5 from web-guard's banned on node kind-worker2
 
 **Seeing what f does.**
 
-- `kubectl f status`: every node's health, in one table.
+- `kubectl f status`: every node's health, in one table. *Since 0.15*, for an f container that crashed or is not ready, it also prints the last error in the container's log.
+- When something is wrong: [troubleshooting-kubernetes.md](troubleshooting-kubernetes.md) goes from the symptom to the command that finds the cause, and `kubectl f sysdump` (*since 0.15*) collects status, logs, settings, policies and events into one file for a bug report, without Secrets.
 - Metrics: every node's agent serves Prometheus metrics at `:9890/metrics`, and the pods carry the `prometheus.io` scrape annotations. [observability.md](observability.md) lists every metric and the alerts worth having.
 - Why was this dropped: with `drop-events: "on"`, `kubectl f drops` (*since 0.14*; before, `kubectl -n kube-system exec <f pod> -c agent -- f-agent drops` on each node) lists the recent policy drops from every node, with the pods on both ends and what refused them: the NetworkPolicies, or the FirewallPolicy and its rule ([observability.md](observability.md#seeing-drops-why-was-this-dropped)).
 - What a FirewallPolicy has banned: `kubectl f bans`, and `kubectl f unban` to lift a ban now ([Seeing and lifting a ban](#seeing-and-lifting-a-ban)).
@@ -675,7 +676,7 @@ After the removal:
 - **Without kube-proxy, Services stop at once**, and the cluster's DNS with them (it is a Service): f was what translated them, and nothing does until the next CNI or a kube-proxy runs. A pod that resolves a name gets `bad address` from the moment f's pods go. `kubectl f uninstall` says so when it finds no kube-proxy (*since 0.14*). Install the next CNI right after, or keep kube-proxy running through the switch.
 - f's pins under `/sys/fs/bpf/f` go at the next reboot (`rm -rf /sys/fs/bpf/f` removes them now). `/var/lib/f` (identities, the policy history) is left.
 
-**Installing f in another CNI's place.** Remove the other CNI as its documentation says, including its file in `/etc/cni/net.d` (a file that sorts before `05-f.conflist` wins), then install f and recreate the pods. `fd` refuses to attach to a veth that already runs another program, so a pod still on the old CNI is left alone rather than policed twice. `kubectl f install` refuses a cluster where another CNI still runs.
+**Installing f in another CNI's place.** Remove the other CNI as its documentation says, including what it leaves in each node's kernel and its file in `/etc/cni/net.d` (a file that sorts before `05-f.conflist` wins), then install f and recreate the pods. **Every pod loses its network from the old CNI's cleanup until it is recreated on f**, and Services and DNS stop with it when the old CNI translated them (no kube-proxy): plan it as an outage, half a minute on two kind nodes ([From Cilium](#from-cilium) has the runbook and the measurement). `fd` refuses to attach to a veth that already runs another program, so a pod still on the old CNI is left alone rather than policed twice. `kubectl f install` refuses a cluster where another CNI still runs, and the agent reports another CNI's devices and configuration files it finds on its node (*since 0.15*).
 
 **Coming back to f** after removing it is a plain install.
 
@@ -690,6 +691,131 @@ $ helm install f oci://ghcr.io/einheitdev/charts/f --version 0.14.0 \
 Under another release name, add `--take-ownership` (Helm 3.17 and later) to the `helm install`; with a `kubectl f uninstall --keep-crds` of 0.13, label the CRDs as above by hand (`kubectl label crd ... app.kubernetes.io/managed-by=Helm`, `kubectl annotate crd ... meta.helm.sh/release-name=f meta.helm.sh/release-namespace=kube-system`) or use `--take-ownership`.
 
 **Why the chart's CRDs are in `templates/`.** Helm installs a chart's `crds/` directory only when the CRD is missing and never changes or deletes it, which is what an adopting install wants; but it never upgrades it either, and moving the CRDs out of `templates/` would make `helm upgrade` from a 0.13 chart, whose release owns them there, delete both CRDs, and every policy, as objects the new chart no longer has. So they stay in `templates/`, where `helm upgrade` keeps their schema current, and carry `helm.sh/resource-policy: keep`, which Helm honours on `helm uninstall` and on any upgrade that drops them. `helm upgrade` from 0.13.0 to this chart was checked on kind with a FirewallPolicy and an FQDNPolicy in place: both CRDs and both policies stayed, the CRDs gained the annotation, and `helm uninstall` then kept them (2026-12-05, with the 0.14.0-dev images).
+
+### From Cilium
+
+`helm uninstall cilium` stops Cilium's agent and leaves its datapath in every node's kernel: the `cilium_host`, `cilium_net` and `cilium_vxlan` devices, every pod's `lxc` veth with Cilium's tc programs on it, its pins under `/sys/fs/bpf`, its `05-cilium.conflist`, and with `kubeProxyReplacement` its socket load balancer, cgroup programs such as `cil_sock4_connect` on the node's root cgroup. Pods keep working on those leftovers until something removes them. `fd` refuses to start beside the socket load balancer and crashloops with `sockets: connect4 on /host/sys/fs/cgroup already runs 'cil_sock4_conne' (id ...), which is not f's; refusing to translate the node's sockets on top of another load balancer`. Cilium's CRDs and every CiliumNetworkPolicy stay too, and [f enforces none of them](#ciliums-policies).
+
+f and Cilium cannot share a node, so the switch is cluster-wide, and **every pod is cut off from Cilium's cleanup until it is recreated on f**. With Cilium's kube-proxy replacement, Services and DNS stop for the same time. Measured on kind, this runbook's outage was **22 s**. Run steps 3 to 5 back to back, because the outage lasts until the pods are recreated.
+
+1. **Back up and translate Cilium's policies.** `kubectl get cnp,ccnp -A -o yaml > cilium-policies.yaml`. Write their NetworkPolicies ([Cilium's policies](#ciliums-policies)) and apply them now: Cilium enforces NetworkPolicy too, so they are in force before, during and after the switch. Keep the FirewallPolicies and FQDNPolicies for step 5, since their CRDs come with f.
+2. **Remove Cilium.** `helm uninstall cilium -n kube-system`. Traffic still flows, on Cilium's leftovers.
+3. **Run Cilium's own cleanup on every node.** The outage starts here.
+
+   ```
+   $ kubectl apply -f cilium-cleanup.yaml
+   $ kubectl -n kube-system rollout status ds/cilium-cleanup
+   ```
+
+   The file is [`deploy/k8s/cilium-cleanup.yaml`](../deploy/k8s/cilium-cleanup.yaml) in f's repository. Set its image to the Cilium release that ran first (it ships `quay.io/cilium/cilium:v1.20.5`). Its init container runs `cilium-dbg post-uninstall-cleanup --all-state`, which is what Cilium's own `cleanState` runs: it removes the devices, the socket load balancer, the pins and the CNI configuration. It then fails if a `cilium_` device or a `cil_` cgroup program is still there, so `rollout status` returns only once every node is clean. `kubectl -n kube-system logs -l app=cilium-cleanup -c cleanup` shows what each node had before and after. Draining and rebooting each node does the same, more slowly.
+4. **Install f** (`kubectl f install --platform ...`, or `helm install` as in [With Helm](#with-helm)), then `kubectl f status --wait`.
+5. **Recreate every pod not on the host network**, CoreDNS among them, then apply the FirewallPolicies and FQDNPolicies:
+
+   ```
+   $ kubectl get pods -A -o json | python3 -c '
+   import json, sys
+   for p in json.load(sys.stdin)["items"]:
+     if not p["spec"].get("hostNetwork"):
+       print(p["metadata"]["namespace"], p["metadata"]["name"])' |
+     while read ns pod; do
+       kubectl -n "$ns" delete pod "$pod" --wait=false
+     done
+   ```
+
+   `kubectl rollout restart` of each Deployment, DaemonSet and StatefulSet does the same, but more slowly.
+6. **Remove the rest:** `kubectl delete -f cilium-cleanup.yaml`, then Cilium's CRDs, which deletes every CiliumNetworkPolicy with them (step 1 backed them up): `kubectl delete crd -l io.cilium.k8s.crd.schema.version`.
+
+**Measured** (2026-12-05) on kind v0.33.0 with Kubernetes 1.37.0, one control-plane node and one worker, Cilium 1.20.5 from its Helm chart (`kubeProxyReplacement=true`), f 0.15.0-dev, a client pod with a CiliumNetworkPolicy, and two probes. A prober pod curled a Service five times a second, and a node curled the same Service's ClusterIP four times a second. Steps 2 to 5 took 28.6 s: the uninstall 6.4 s, the cleanup 2.6 s, `kubectl f install` 16.7 s until both nodes were Ready, `status --wait` 0.8 s, and recreating the pods 2.1 s. Neither probe succeeded from the cleanup (07:45:02.1) until the pods were recreated (07:45:24.4): 22.3 s for the pod and 21.4 s from the node. In a first run, the pods were recreated 20 s later, and the outage was 57 s. The translated NetworkPolicy stayed in force throughout: the client reached `web` but not the API server, on Cilium and on f.
+
+**If f was installed before the cleanup**, `fd` crashloops on every node. *Since 0.15*, `kubectl f status` prints its last error with the step, and the agent logs `another CNI's leftovers: Cilium's datapath is still on this node (devices cilium_host, cilium_net, cilium_vxlan; ...)`. Run step 3, then delete the f pods (`kubectl -n kube-system delete pod -l app.kubernetes.io/name=f`). `fd`'s bundle guard has quarantined the bundle it failed to start twice, and a new pod's agent stages a fresh one. On kind, both nodes were Ready 46 s after the delete. Through 0.14, a node that had run f before kept refusing after the cleanup, even with a new pod, until `/var/lib/f/compiled/.load-attempt.json` was removed on it. Then recreate the pods (step 5). Before the cleanup, pods keep working on Cilium's leftovers: four minutes in the newcomer pass, the same on kind.
+
+### Cilium's policies
+
+f enforces neither CiliumNetworkPolicy nor CiliumClusterwideNetworkPolicy, and `kubectl get cnp` still lists them as `VALID` after Cilium is gone. *Since 0.15*, `kubectl f install` warns, and `kubectl f status` reports a problem (exit 1), as long as any exist:
+
+```
+- 1 CiliumNetworkPolicy (shop/client-egress) and 1 CiliumClusterwideNetworkPolicy (deny-metadata) exist and are NOT enforced by f: translate them to NetworkPolicies, FQDNPolicies and FirewallPolicies, then delete them (...)
+```
+
+There is no automatic translation. Most policies map one to one:
+
+| Cilium | f |
+|---|---|
+| `endpointSelector` | NetworkPolicy `podSelector` |
+| `fromEndpoints` / `toEndpoints` with labels | `from` / `to` with `podSelector`; `k8s:io.kubernetes.pod.namespace: X` becomes `namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: X}}` |
+| `toPorts` with `ports` | `ports` (`protocol: ANY` is two entries, TCP and UDP) |
+| `fromCIDR`, `toCIDR`, `toCIDRSet` with `except` | `ipBlock` with `except` |
+| `toEntities: [world]` / `fromEntities: [world]` | `ipBlock: {cidr: 0.0.0.0/0}` (and `::/0`) |
+| `toEntities: [cluster]` | `namespaceSelector: {}` |
+| `toServices` | `to` the Service's pods (`podSelector`) |
+| `toFQDNs` (`matchName`, `matchPattern`) | [FQDNPolicy](#egress-to-dns-names-fqdnpolicy) `names` (`*.example.com`) |
+| `ingressDeny`, `egressDeny` | a [FirewallPolicy](#firewallpolicy-policy-written-in-fwl) with `drop` rules |
+| a CiliumClusterwideNetworkPolicy | a NetworkPolicy in each namespace, or a FirewallPolicy (cluster-scoped, `namespaceSelector`) for what it drops |
+| host policies (`nodeSelector`) | a FirewallPolicy with `endpoints uplink` and `nodeSelector` |
+| L7 rules (`toPorts.rules.http`, `dns`, `kafka`) | not supported: f has no L7 policy |
+| `fromEntities: [host]`, `remote-node` | nothing to write: [a node's traffic to its own pods is always allowed](#what-is-not-enforced) |
+
+The policies of the measurement above, for example. The CNP limits `client`'s egress to `web` and to DNS:
+
+```yaml
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata: {name: client-egress, namespace: shop}
+spec:
+  endpointSelector: {matchLabels: {app: client}}
+  egress:
+    - toEndpoints: [{matchLabels: {app: web}}]
+      toPorts: [{ports: [{port: "8080", protocol: TCP}]}]
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts: [{ports: [{port: "53", protocol: ANY}]}]
+```
+
+Translated to a NetworkPolicy:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: client-egress, namespace: shop}
+spec:
+  podSelector: {matchLabels: {app: client}}
+  policyTypes: [Egress]
+  egress:
+    - to: [{podSelector: {matchLabels: {app: web}}}]
+      ports: [{port: 8080, protocol: TCP}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+```
+
+The CCNP drops every pod's traffic to the cloud metadata address (`egressDeny` to `169.254.169.254/32`, with `enableDefaultDeny: {egress: false}`). As a FirewallPolicy:
+
+```yaml
+apiVersion: f.einheit.dev/v1alpha1
+kind: FirewallPolicy
+metadata: {name: deny-metadata}
+spec:
+  podSelector: {}
+  policy: |
+    endpoints pods
+
+    @tc_ingress(pods)
+    drop if pkt.dst_ip in 169.254.169.254/32
+  tests:
+    - name: no pod reaches the metadata address
+      hook: tc_ingress
+      test_packet:
+        builder: >-
+          tcp(src_ip="10.244.1.5", dst_ip="169.254.169.254", dst_port=80,
+          syn=true)
+      expected: {bpf_action: drop}
+```
+
+An egress rule in Cilium isolates the pod for egress, as in NetworkPolicy, unless `enableDefaultDeny` says otherwise. A `drop` in a FirewallPolicy isolates nothing ([How it composes](#how-it-composes-the-precedence)), which is what a deny-only Cilium policy means.
 
 ## Verified
 

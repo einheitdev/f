@@ -1,7 +1,7 @@
 """`kubectl f status`: node by node, what f knows, and whether anything is
 wrong.
 
-The facts come from where they already are, not from logs:
+The facts come from where they already are, logs last:
 
   * the API: each Node's Ready condition and the not-ready taint, the
     f pod on it (ready, restarts, why a container waits), its images;
@@ -9,7 +9,10 @@ The facts come from where they already are, not from logs:
     asks the agent's own `/status` (agent/f_agent/status.py) -- fd up,
     the last pass, NetworkPolicies in force or stale and which, the
     Services left out of the tables, WireGuard peers -- with the
-    agent's own list of problems.
+    agent's own list of problems;
+  * for an f pod with a container down, the error that container's log
+    ends on (why.py), and CiliumNetworkPolicies f does not enforce
+    (cilium.py).
 
 The exit status is the verdict: 0 when no node has a problem, 1 when one
 has, 2 when f is not installed at all.
@@ -20,9 +23,11 @@ import hashlib
 import json
 import time
 
+from kubectl_f import cilium
 from kubectl_f import kube as kube_mod
 from kubectl_f import render
 from kubectl_f import versions
+from kubectl_f import why
 
 SELECTOR = "app.kubernetes.io/name=f"
 
@@ -168,10 +173,17 @@ def collect(kube, namespace=render.NAMESPACE, workers=16):
       for c in pod.get("status", {}).get("containerStatuses") or ())
     if running:
       doc, error = ask_agent(kube, namespace, pod["metadata"]["name"])
-    return node_row(node, pod, doc, error, encryption)
+    row = node_row(node, pod, doc, error, encryption)
+    if pod is not None and not row["pod_ready"]:
+      # A container down: the error its log ends on (why.py).
+      why.add(row, kube, namespace, pod)
+    return row
   with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
     rows = list(ex.map(one, nodes))
   problems = []
+  cnp = cilium.policy_warning(*cilium.policies(kube))
+  if cnp:
+    problems.append(cnp)
   running = {_tag(r["images"].get("agent")) for r in rows if r["pod"]}
   if len(running) > 1:
     problems.append("the nodes run different versions of f: "
