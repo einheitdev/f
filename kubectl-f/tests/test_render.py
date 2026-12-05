@@ -25,8 +25,12 @@ def test_the_package_carries_this_releases_manifest():
                              ).read_text()
   assert __version__ == (REPO / "VERSION").read_text().strip()
 
-def test_nothing_set_is_the_manifest():
-  assert render.render(render.Settings()) == render.load()
+def test_nothing_set_is_the_manifest_without_the_wireguard_init():
+  want = render.load()
+  spec = ds(want)["spec"]["template"]["spec"]
+  spec["initContainers"] = [c for c in spec["initContainers"]
+                            if c["name"] != "wireguard"]
+  assert render.render(render.Settings()) == want
 
 def test_every_image_is_this_release():
   for name, image in images(render.load()).items():
@@ -34,7 +38,8 @@ def test_every_image_is_this_release():
 
 def test_images_go_to_their_containers():
   got = images(render.render(render.Settings(
-    image="f:dev", compiler_image="f-compiler:dev")))
+    image="f:dev", compiler_image="f-compiler:dev",
+    config={"encryption": "wireguard"})))
   assert got == {"install-cni": "f:dev", "mount-bpffs": "f:dev",
                  "wireguard": "f-compiler:dev", "bootstrap": "f-compiler:dev",
                  "fd": "f:dev", "agent": "f-compiler:dev"}
@@ -100,3 +105,21 @@ def test_split_image():
   assert render.split_image("f:dev") == ("f", "dev")
   assert render.split_image("host:5000/f") == ("host:5000/f", "")
   assert render.split_image("host:5000/f:1") == ("host:5000/f", "1")
+
+def test_an_image_by_digest_is_the_charts_digest_value():
+  ref = "registry:5000/f@sha256:abc"
+  assert render.split_image(ref) == ("registry:5000/f", "")
+  assert render.split_image("r/f:1.0@sha256:abc") == ("r/f", "1.0")
+  assert render.split_digest(ref) == ("registry:5000/f", "sha256:abc")
+  v = render.helm_values(render.Settings(image=ref))
+  assert v == {"image": {"repository": "registry:5000/f",
+                         "digest": "sha256:abc"}}
+
+def test_the_wireguard_init_container_comes_with_encryption_only():
+  def inits(settings):
+    ds = render.find(render.render(settings), "DaemonSet", "f")
+    return [c["name"] for c in ds["spec"]["template"]["spec"][
+      "initContainers"]]
+  assert "wireguard" not in inits(render.Settings())
+  assert "wireguard" in inits(render.Settings(
+    config={"encryption": "wireguard"}))

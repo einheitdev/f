@@ -1,7 +1,9 @@
 # f as the cluster's CNI. With these defaults the chart renders exactly
-# the objects of deploy/k8s/f-cni.yaml (deploy/tests/test_helm_chart.py
-# holds the two to each other), so that file's header and
-# docs/kubernetes.md are the long form of everything below.
+# the objects of deploy/k8s/f-cni.yaml but its wireguard init container,
+# which it renders only with config.encryption: wireguard
+# (deploy/tests/test_helm_chart.py holds the two to each other), so that
+# file's header and docs/kubernetes.md are the long form of everything
+# below. docs/security.md says what each container may do.
 #
 #   helm install f oci://ghcr.io/einheitdev/charts/f --namespace kube-system
 #
@@ -14,13 +16,21 @@ image:
   repository: ghcr.io/einheitdev/f
   # Empty: the chart's appVersion.
   tag: ""
+  # sha256:...: the image by digest instead of by tag (a private
+  # mirror, an admission policy that wants digests).
+  digest: ""
   pullPolicy: IfNotPresent
 
 compilerImage:
   # f-agent and the compiler it runs.
   repository: ghcr.io/einheitdev/f-compiler
   tag: ""
+  digest: ""
   pullPolicy: IfNotPresent
+
+# Secrets for pulling both images from a private registry or mirror:
+# [{name: regcred}].
+imagePullSecrets: []
 
 # The f-cni-config ConfigMap's settings, by their key there; each one
 # left null is not set and the agent's default holds. Strings, as a
@@ -127,8 +137,35 @@ tolerations:
 
 nodeSelector: {}
 
+# Node affinity beyond nodeSelector, e.g. to keep f off a node pool
+# another CNI still runs on. A node without f has no pod network.
+affinity: {}
+
 priorityClassName: system-node-critical
 
+# How the DaemonSet rolls: one node at a time by default. A large
+# cluster can roll faster with a larger maxUnavailable (a number or a
+# percentage); every node being rolled keeps its pods' network
+# (docs/kubernetes.md, "Operating"), but a node whose new f fails is
+# a node without a working agent until it is fixed.
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 1
+
+# Added to the f pods' labels and annotations (the selector label
+# app.kubernetes.io/name and the chart's own annotations stay).
+podLabels: {}
+podAnnotations: {}
+
+# The f-agent ServiceAccount's annotations.
+serviceAccount:
+  annotations: {}
+
+# Requests, and limits if you set them, per container; `init` applies
+# to each init container. docs/kubernetes.md, "Resources", says what f
+# was measured to use and why a memory limit on the agent must leave
+# room for a compile.
 resources:
   fd:
     requests:
@@ -138,3 +175,47 @@ resources:
     requests:
       cpu: 100m
       memory: 128Mi
+  init: {}
+
+# More environment variables, arguments and volumes. The agent's
+# settings belong in config: above; these are for what config does not
+# cover (a proxy's variables, an agent flag such as
+# --verify-incremental, a CA bundle to mount).
+extraEnv:
+  fd: []
+  agent: []
+extraArgs:
+  agent: []
+extraVolumes: []
+extraVolumeMounts:
+  fd: []
+  agent: []
+
+# Prometheus Operator objects and the Grafana dashboard, all off by
+# default (docs/observability.md, "Dashboards and alerts"). The three
+# monitoring.coreos.com objects need the Operator's CRDs; the install
+# fails, naming them, when the cluster has none. The rules and the
+# dashboard are the files in deploy/monitoring.
+monitoring:
+  # Added to every object below. kube-prometheus-stack picks up only
+  # monitors and rules with its release label: {release: <its release>}.
+  labels: {}
+  # How often the PodMonitor or ServiceMonitor scrapes.
+  interval: 30s
+  # A PodMonitor for the agents' metrics port; or a ServiceMonitor and
+  # the headless Service f-metrics it selects. One of the two.
+  podMonitor:
+    enabled: false
+  serviceMonitor:
+    enabled: false
+  # The PrometheusRule: recording rules and alerts, each alert with a
+  # runbook link.
+  prometheusRule:
+    enabled: false
+  # The dashboard as a ConfigMap for Grafana's sidecar, in `namespace`
+  # (empty: kube-system) with `labels`.
+  dashboards:
+    enabled: false
+    namespace: ""
+    labels:
+      grafana_dashboard: "1"

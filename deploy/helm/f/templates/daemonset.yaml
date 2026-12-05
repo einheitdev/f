@@ -13,14 +13,16 @@ spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: f
+  # values.yaml: updateStrategy.
   updateStrategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxUnavailable: 1
+    {{- toYaml .Values.updateStrategy | nindent 4 }}
   template:
     metadata:
       labels:
         app.kubernetes.io/name: f
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       # f-agent's metrics (docs/observability.md), for a Prometheus that
       # discovers pods by these annotations. With the Prometheus
       # Operator, use the PodMonitor in docs/observability.md instead.
@@ -37,8 +39,15 @@ spec:
         prometheus.io/port: {{ $metrics | quote }}
         prometheus.io/path: /metrics
       {{- end }}
+      {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
     spec:
       serviceAccountName: f-agent
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- with .Values.priorityClassName }}
       priorityClassName: {{ . }}
       {{- end }}
@@ -56,6 +65,10 @@ spec:
       {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       # The agent's preStop asks the API one question; fd's waits up to
@@ -90,6 +103,10 @@ spec:
           volumeMounts:
             - name: cni-bin
               mountPath: /host/opt/cni/bin
+          {{- with .Values.resources.init }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
         - name: mount-bpffs
           image: {{ include "f.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
@@ -110,14 +127,23 @@ spec:
             - name: bpffs
               mountPath: /sys/fs/bpf
               mountPropagation: Bidirectional
-        # With `encryption: wireguard` only (it exits at once without):
-        # makes the WireGuard device and turns reverse-path filtering
-        # off on it alone, keeping every other interface's in effect.
-        # WireGuard checks each packet's source against its peer's
-        # allowed IPs; the kernel's filter on the device, which has no
-        # address of its own, would drop a NodePort flow another node
-        # sends on to a pod here. Privileged: /proc/sys is read-only
-        # otherwise, and the agent's container stays unprivileged.
+          {{- with .Values.resources.init }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+        # With `encryption: wireguard` only: rendered only then, so a
+        # cluster without encryption runs no privileged compiler-image
+        # container (deploy/k8s/f-cni.yaml keeps it, for an edit of its
+        # ConfigMap by hand; it exits at once there without
+        # encryption). Makes the WireGuard device and turns
+        # reverse-path filtering off on it alone, keeping every other
+        # interface's in effect. WireGuard checks each packet's source
+        # against its peer's allowed IPs; the kernel's filter on the
+        # device, which has no address of its own, would drop a
+        # NodePort flow another node sends on to a pod here.
+        # Privileged: /proc/sys is read-only otherwise, and the agent's
+        # container stays unprivileged.
+        {{- if eq (index .Values.config "encryption" | default "" | toString) "wireguard" }}
         - name: wireguard
           image: {{ include "f.compilerImage" . }}
           imagePullPolicy: {{ .Values.compilerImage.pullPolicy }}
@@ -135,6 +161,11 @@ spec:
                   optional: true
           securityContext:
             privileged: true
+          {{- with .Values.resources.init }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+        {{- end }}
         - name: bootstrap
           image: {{ include "f.compilerImage" . }}
           imagePullPolicy: {{ .Values.compilerImage.pullPolicy }}
@@ -154,11 +185,19 @@ spec:
               mountPath: /var/lib/f
             - name: tmp
               mountPath: /tmp
+          {{- with .Values.resources.init }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
       containers:
         - name: fd
           image: {{ include "f.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args: ["/usr/bin/fd", "-c", "/etc/f/fd.yaml", "run"]
+          {{- with .Values.extraEnv.fd }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           securityContext:
             # docs/container.md: Bidirectional propagation for the bpffs
             # needs it, fd writes net.ipv4.ip_forward, and the BPF,
@@ -183,6 +222,9 @@ spec:
             # namespace's, which covers fd alone).
             - name: cgroup
               mountPath: /host/sys/fs/cgroup
+            {{- with .Values.extraVolumeMounts.fd }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           lifecycle:
             # fd must not stop before it knows whether this is an update
             # (keep the datapath) or an uninstall (detach it): the
@@ -231,6 +273,10 @@ spec:
           image: {{ include "f.compilerImage" . }}
           imagePullPolicy: {{ .Values.compilerImage.pullPolicy }}
           command: ["/usr/bin/f-agent"]
+          {{- with .Values.extraArgs.agent }}
+          args:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           env:
             - name: NODE_NAME
               valueFrom:
@@ -427,6 +473,9 @@ spec:
                   name: f-cni-config
                   key: fqdn-ttl-max
                   optional: true
+            {{- with .Values.extraEnv.agent }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           # On the host network, so this is the node's port 9890. Named
           # for a PodMonitor or ServiceMonitor to select.
           {{- if ne $metrics "0" }}
@@ -478,6 +527,9 @@ spec:
             - name: config
               mountPath: /etc/f-cni-config
               readOnly: true
+            {{- with .Values.extraVolumeMounts.agent }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{- with .Values.resources.agent }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -512,3 +564,6 @@ spec:
             type: DirectoryOrCreate
         - name: tmp
           emptyDir: {}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}

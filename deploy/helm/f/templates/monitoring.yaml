@@ -1,0 +1,114 @@
+{{- /*
+The Prometheus Operator's objects for f, and the Grafana dashboard, each
+off unless asked for (monitoring: in values.yaml). The rules and the
+dashboard are deploy/monitoring's files (files/monitoring links there),
+so the chart and a `kubectl apply` of that directory say the same.
+docs/observability.md, "Dashboards and alerts".
+*/ -}}
+{{- $m := .Values.monitoring -}}
+{{- $metrics := include "f.metricsPort" . -}}
+{{- $operator := or $m.podMonitor.enabled $m.serviceMonitor.enabled $m.prometheusRule.enabled -}}
+{{- if and $operator (not (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1")) }}
+{{- fail "monitoring.podMonitor, serviceMonitor and prometheusRule need the Prometheus Operator's CRDs (monitoring.coreos.com/v1), which this cluster does not have. Install the Operator first, or leave them off (docs/observability.md, \"Scraping it\"). With helm template, pass --api-versions monitoring.coreos.com/v1." }}
+{{- end }}
+{{- if and (or $m.podMonitor.enabled $m.serviceMonitor.enabled) (eq $metrics "0") }}
+{{- fail "monitoring.podMonitor and serviceMonitor scrape the agent's metrics port, and config.metrics-port is \"0\" (off)" }}
+{{- end }}
+{{- define "f.monitoringLabels" -}}
+app.kubernetes.io/name: f
+{{- with .Values.monitoring.labels }}
+{{ toYaml . }}
+{{- end }}
+{{- end }}
+{{- /* `instance` as the node's name, not its address and port. */ -}}
+{{- define "f.nodeRelabel" -}}
+relabelings:
+  - sourceLabels: [__meta_kubernetes_pod_node_name]
+    targetLabel: instance
+{{- end }}
+{{- if $m.podMonitor.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: f
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "f.monitoringLabels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: f
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ $m.interval }}
+      {{- include "f.nodeRelabel" . | nindent 6 }}
+{{- end }}
+{{- if $m.serviceMonitor.enabled }}
+---
+# What a ServiceMonitor selects: f has no Service of its own.
+apiVersion: v1
+kind: Service
+metadata:
+  name: f-metrics
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: f
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: f
+  ports:
+    - name: metrics
+      port: {{ $metrics }}
+      targetPort: metrics
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: f
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "f.monitoringLabels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: f
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ $m.interval }}
+      {{- include "f.nodeRelabel" . | nindent 6 }}
+{{- end }}
+{{- if $m.prometheusRule.enabled }}
+{{- $rules := .Files.Get "files/monitoring/f-rules.yaml" | fromYaml }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: f
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "f.monitoringLabels" . | nindent 4 }}
+spec:
+  {{- toYaml $rules.spec | nindent 2 }}
+{{- end }}
+{{- if $m.dashboards.enabled }}
+---
+# For Grafana's dashboard sidecar (kube-prometheus-stack's looks for
+# grafana_dashboard: "1" in every namespace by default).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: f-dashboard
+  namespace: {{ $m.dashboards.namespace | default .Release.Namespace }}
+  labels:
+    {{- include "f.monitoringLabels" . | nindent 4 }}
+    {{- with $m.dashboards.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+data:
+  f-dashboard.json: |-
+    {{- .Files.Get "files/monitoring/f-dashboard.json" | trimSuffix "\n" | nindent 4 }}
+{{- end }}
