@@ -6,6 +6,10 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 
 ## [Unreleased]
 
+### Added
+
+- `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1) and `GOVERNANCE.md`, and issue and pull request templates.
+
 ## [0.15.0] - 2026-12-05
 
 ### Added
