@@ -162,21 +162,21 @@ The host already has a network, configured by cloud-init, netplan, NetworkManage
 
 Nothing has to be chosen to get this. **Off the f appliance image, firstboot chooses `external` by itself**, writes that into `system.yaml`, and prints why it did.
 
-These steps were walked on 2026-11-29 in a clean `debian:trixie` container, with the `.deb` built from this tree, and step 1 again on 2026-12-04 with the 0.13.0 release `.deb`. The container has a private bpffs and no systemd, so the last step (starting the units) is reported as degraded there. On a VM it starts them. [Host firewall in ten minutes](host-firewall.md) is this path at its shortest, from the download to a port opened in your own policy.
+These steps were walked on 2026-11-29 in a clean `debian:trixie` container, with the `.deb` built from this tree, and steps 1 and 2 again on 2026-12-05 with the 0.14.0 package built from the release commit (step 1's download against the 0.13.0 release, whose assets are named the same way). The container has a private bpffs and no systemd, so the last step (starting the units) is reported as degraded there. On a VM it starts them. [Host firewall in ten minutes](host-firewall.md) is this path at its shortest, from the download to a port opened in your own policy.
 
 ### 1. Install
 
 Download the release's package and its checksums, check it, and install it:
 
 ```
-$ curl -LO https://github.com/einheitdev/f/releases/download/v0.13.0/f-firewall_0.13.0-1_amd64.deb
-$ curl -LO https://github.com/einheitdev/f/releases/download/v0.13.0/SHA256SUMS
+$ curl -LO https://github.com/einheitdev/f/releases/download/v0.14.0/f-firewall_0.14.0-1_amd64.deb
+$ curl -LO https://github.com/einheitdev/f/releases/download/v0.14.0/SHA256SUMS
 $ sha256sum -c --ignore-missing SHA256SUMS
-f-firewall_0.13.0-1_amd64.deb: OK
-$ sudo apt install ./f-firewall_0.13.0-1_amd64.deb
+f-firewall_0.14.0-1_amd64.deb: OK
+$ sudo apt install ./f-firewall_0.14.0-1_amd64.deb
 ```
 
-(`gh release download v0.13.0 --repo einheitdev/f` fetches every asset; [what each one is](#what-the-release-publishes).) [Step 2 of the long path](#2-install-it) says what apt brings in and what the package puts where. To build the package yourself instead, for another architecture or from a commit, follow [the long path's step 1](#1-build-the-package).
+(`gh release download v0.14.0 --repo einheitdev/f` fetches every asset; [what each one is](#what-the-release-publishes).) [Step 2 of the long path](#2-install-it) says what apt brings in and what the package puts where. To build the package yourself instead, for another architecture or from a commit, follow [the long path's step 1](#1-build-the-package).
 
 Mount bpffs as in [step 3](#3-mount-bpffs) if it is not mounted. Most distributions with systemd already mount it.
 
@@ -188,7 +188,7 @@ Over SSH is fine, because no port's address changes:
 $ sudo /usr/share/f/firstboot.py
 ```
 
-With no provisioning document, every port is in one zone, `mgmt`, under the name the host gave it, and the policy is `default drop` with SSH, HTTPS and ICMP admitted. *This exact invocation, with no source, was not run in the container. Every source below was, and the deploy tests cover this one.*
+With no provisioning document, every port is in one zone, `mgmt`, under the name the host gave it, and the policy is `default drop` with SSH, HTTPS and ICMP admitted. This exact invocation, with no source, is [Host firewall in ten minutes](host-firewall.md#3-let-firstboot-set-the-box-up), which shows its output.
 
 To describe the box, give it a provisioning document. This is the same format as the [short path's](#1-put-the-provisioning-file-on-the-boot-partition), and only the `system:` block differs: its ports carry zones and no addresses.
 
@@ -220,7 +220,7 @@ Over SSH (simulated with `SSH_CONNECTION` in the container, where it ran as root
 ```
 $ SSH_CONNECTION=... sudo /usr/share/f/firstboot.py --cloud-init
 === f first boot ===
-[    done] verify install: 57 items present
+[    done] verify install: 60 items present
 [    done] read provisioning: read cloud-init user-data (/var/lib/cloud/instance/user-data.txt)
 [    done] addressing: external, because this is not the f appliance image (no /usr/share/f/appliance-image), so the host's network is the host's: f will write no networkd unit and rename, address or reload nothing
 [    done] session: over SSH, but addressing is external: no port's address changes, so there is no session to cut
@@ -231,7 +231,7 @@ $ SSH_CONNECTION=... sudo /usr/share/f/firstboot.py --cloud-init
 [    done] apply system: 3 artifact(s) written
 [ skipped] network: addressing is external: f wrote no networkd unit, so networkd is not reloaded and no port is touched
 [    done] policy: generated from the zones in system.yaml
-[    done] compile: 2 program(s) in v-20261129T180008Z, current -> v-20261129T180008Z
+[    done] compile: 2 program(s) in v-20261205T022635Z, current -> v-20261205T022635Z
 [    done] plan services: fd.service, f-confd.service, einheit-f-ui.service
 [degraded] start services: 3 of 3 are not running: fd.service (--now cannot be used when systemd is not running ...
 ```
@@ -335,23 +335,23 @@ The build needs git first, to fetch the source, and then the packages listed one
 
 ```
 $ sudo apt install git ca-certificates
-$ git clone --branch v0.13.0 https://github.com/einheitdev/f && cd f
+$ git clone --branch v0.14.0 https://github.com/einheitdev/f && cd f
 $ sudo apt install $(grep -v '^#' ci/build-deps.txt) dpkg-dev file
 $ cmake --preset release
 $ cmake --build --preset release
 $ cpack --config build-release/CPackConfig.cmake -B build-release/pkg
-CPack: - package: /…/f/build-release/pkg/f-firewall_0.13.0-1_amd64.deb generated.
-CPack: - package: /…/f/build-release/pkg/f-firewall-0.13.0-Linux.tar.gz generated.
+CPack: - package: /…/f/build-release/pkg/f-firewall_0.14.0-1_amd64.deb generated.
+CPack: - package: /…/f/build-release/pkg/f-firewall-0.14.0-Linux.tar.gz generated.
 ```
 
 `cmake --preset release` fetches `einheit-cli` and `einheit-ui` at the commits pinned in `cmake/frameworks.cmake`, and the other libraries at the tags in `cmake/deps.cmake`, so the machine needs to reach GitHub. It fetches no test framework: the release preset builds no tests.
 
-`--branch v0.13.0` builds the release; without it you build master, which is the next release in progress and reports a `-dev` version. `ci/build.py package` does the same and more: it writes the `.deb`, the tarball, an `fwl` wheel and `SHA256SUMS` to `dist/`, the same files a release publishes, and checks the unpacked `.deb` against `deploy/manifest.yaml` before it calls the package good.
+`--branch v0.14.0` builds the release; without it you build master, which is the next release in progress and reports a `-dev` version. `ci/build.py package` does the same and more: it writes the `.deb`, the tarball, an `fwl` wheel and `SHA256SUMS` to `dist/`, the same files a release publishes, and checks the unpacked `.deb` against `deploy/manifest.yaml` before it calls the package good.
 
 ### 2. Install it
 
 ```
-$ sudo apt install ./build-release/pkg/f-firewall_0.13.0-1_amd64.deb
+$ sudo apt install ./build-release/pkg/f-firewall_0.14.0-1_amd64.deb
 ```
 
 apt brings in what `f` needs and does not ship. The shared libraries were worked out from the binaries when the package was built; the rest is declared, because nothing can see it from a binary:

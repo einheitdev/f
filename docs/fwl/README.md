@@ -27,7 +27,7 @@ On a box with the `f-firewall` package, `fwl` is installed. Anywhere else (a lap
 
 ```
 $ python3 -m venv fwl-venv
-$ fwl-venv/bin/pip install https://github.com/einheitdev/f/releases/download/v0.13.0/fwl-0.13.0-py3-none-any.whl
+$ fwl-venv/bin/pip install https://github.com/einheitdev/f/releases/download/v0.14.0/fwl-0.14.0-py3-none-any.whl
 ```
 
 `fwl check` and `fwl interpret` need nothing more. `fwl compile` needs clang and the libbpf headers (`clang` and `libbpf-dev` on Debian). `fwl test` runs its BPF oracle only with both and as root on Linux, and says so when it skips it.

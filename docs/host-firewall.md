@@ -2,7 +2,7 @@
 
 From a Debian 13 server with its network already configured to that server filtering its own ports with a policy you wrote, checked from another machine. f filters the ports and leaves their addresses, routes and names to whatever configured them (cloud-init, netplan, NetworkManager, ifupdown).
 
-This was walked on 2026-12-04 with the f 0.13.0 release `.deb` in a privileged `debian:trixie` container: the box's own `eth0`, a private bpffs, `fd` started by hand because the container has no systemd, and a second container as the other machine. On a VM or a server, systemd starts `fd` for you. Your addresses and bundle names will differ.
+This was walked with 0.14.0 on 2026-12-05, every step, in a privileged `debian:trixie` container: the `.deb` built from the 0.14.0 release commit by `ci/build.py package`, as the release workflow builds it, in place of the download (step 1's commands were run against the 0.13.0 release, whose assets are named the same way); the box's own `eth0`, a private bpffs, `fd` started by hand because the container has no systemd, and a second container as the other machine. On a VM or a server, systemd starts `fd` for you. Your addresses and bundle names will differ.
 
 If you want a box with two ports that routes and hands out addresses, that is [first hour (appliance)](first-hour.md). If you are deploying to a cluster, that is the [Kubernetes quickstart](quickstart-kind.md).
 
@@ -15,21 +15,21 @@ If you want a box with two ports that routes and hands out addresses, that is [f
 ## 1. Download the package and check it
 
 ```sh
-curl -LO https://github.com/einheitdev/f/releases/download/v0.13.0/f-firewall_0.13.0-1_amd64.deb
-curl -LO https://github.com/einheitdev/f/releases/download/v0.13.0/SHA256SUMS
+curl -LO https://github.com/einheitdev/f/releases/download/v0.14.0/f-firewall_0.14.0-1_amd64.deb
+curl -LO https://github.com/einheitdev/f/releases/download/v0.14.0/SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS
 ```
 
 ```text
-f-firewall_0.13.0-1_amd64.deb: OK
+f-firewall_0.14.0-1_amd64.deb: OK
 ```
 
-`gh release download v0.13.0 --repo einheitdev/f` fetches every asset at once instead. [install.md](install.md#what-the-release-publishes) says what each one is.
+`gh release download v0.14.0 --repo einheitdev/f` fetches every asset at once instead. [install.md](install.md#what-the-release-publishes) says what each one is.
 
 ## 2. Install it
 
 ```sh
-sudo apt install ./f-firewall_0.13.0-1_amd64.deb
+sudo apt install ./f-firewall_0.14.0-1_amd64.deb
 ```
 
 apt brings in what f needs (clang, libbpf-dev and the compiler's Python packages among them). The package starts nothing: `fd` will not run until the box has a policy, and firstboot writes that.
@@ -47,12 +47,14 @@ sudo /usr/share/f/firstboot.py
            The box will be given the safe default shape: every port in one zone, and a policy that drops what it is not asked for.
 [    done] addressing: external, because this is not the f appliance image (no /usr/share/f/appliance-image), so the host's network is the host's: f will write no networkd unit and rename, address or reload nothing
 [    done] session: local console; nothing to cut
-...
+[ skipped] hostname: none in the provisioning data
+[ skipped] ssh keys: none in the provisioning data
+[ skipped] fd.yaml: /etc/f/fd.yaml already exists
 [    done] system.yaml: default shape for 1 port(s): eth0
 [    done] apply system: 3 artifact(s) written
 [ skipped] network: addressing is external: f wrote no networkd unit, so networkd is not reloaded and no port is touched
 [    done] policy: generated from the zones in system.yaml
-[    done] compile: 2 program(s) in v-20261204T230449Z, current -> v-20261204T230449Z
+[    done] compile: 2 program(s) in v-20261205T022422Z, current -> v-20261205T022422Z
 [    done] plan services: fd.service, f-confd.service, einheit-f-ui.service
 ...
 ```
@@ -115,10 +117,10 @@ sudo einheit-f reload firewall
 
 ```text
 ok
-policy 0.4 is live
+policy 20261205T022501Z is live
 ```
 
-(From 0.14, `reload firewall` names the bundle it loaded, for example `policy 20261204T230553Z-1 is live`. With 0.13.0, `fwl check` on the file firstboot wrote also prints one warning that the policy says nothing about IPv6; from 0.14 the generated policy drops IPv6 explicitly and checks clean.)
+The policy's name is the bundle it was compiled into, which is when; yours will differ. (0.13.0 said `policy 0.4 is live` here, the bundle format's version, and its `fwl check` on the file firstboot wrote also printed one warning that the policy says nothing about IPv6; from 0.14 the generated policy drops IPv6 explicitly and checks clean.)
 
 The reload compiles the file, loads the new programs and swaps them in without dropping a packet or a connection. A policy that does not compile is never loaded: the old one keeps running and the compiler's error, with its line, is what `reload firewall` prints. `fd` also notices an edit to `/etc/f/rules.fw` by itself within five seconds; `reload firewall` does it now and tells you the result.
 

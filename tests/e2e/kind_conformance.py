@@ -283,9 +283,9 @@ def main():
                   help="where the upstream test binaries are kept "
                   "(default: <work>/cache)")
   ap.add_argument("--name", default="f-conformance")
-  ap.add_argument("--image", default="ghcr.io/einheitdev/f:0.13.0")
+  ap.add_argument("--image", default="ghcr.io/einheitdev/f:0.14.0")
   ap.add_argument("--compiler-image",
-                  default="ghcr.io/einheitdev/f-compiler:0.13.0")
+                  default="ghcr.io/einheitdev/f-compiler:0.14.0")
   ap.add_argument("--routing", choices=("native", "tunnel"),
                   default="native")
   ap.add_argument("--encryption", choices=("none", "wireguard"),
