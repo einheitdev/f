@@ -162,7 +162,7 @@ The host already has a network, configured by cloud-init, netplan, NetworkManage
 
 Nothing has to be chosen to get this. **Off the f appliance image, firstboot chooses `external` by itself**, writes that into `system.yaml`, and prints why it did.
 
-These steps were walked on 2026-11-29 in a clean `debian:trixie` container, with the `.deb` built from this tree, and step 1 again on 2026-12-04 with the 0.13.0 release `.deb`. The container has a private bpffs and no systemd, so the last step (starting the units) is reported as degraded there. On a VM it starts them. [Host firewall in ten minutes](host-firewall.md) is this path at its shortest, from the download to a port opened in your own policy.
+These steps were walked on 2026-11-29 in a clean `debian:trixie` container, with the `.deb` built from this tree, and steps 1 and 2 again on 2026-12-05 with the 0.14.0 package built from the release commit (step 1's download against the 0.13.0 release, whose assets are named the same way). The container has a private bpffs and no systemd, so the last step (starting the units) is reported as degraded there. On a VM it starts them. [Host firewall in ten minutes](host-firewall.md) is this path at its shortest, from the download to a port opened in your own policy.
 
 ### 1. Install
 
@@ -188,7 +188,7 @@ Over SSH is fine, because no port's address changes:
 $ sudo /usr/share/f/firstboot.py
 ```
 
-With no provisioning document, every port is in one zone, `mgmt`, under the name the host gave it, and the policy is `default drop` with SSH, HTTPS and ICMP admitted. *This exact invocation, with no source, was not run in the container. Every source below was, and the deploy tests cover this one.*
+With no provisioning document, every port is in one zone, `mgmt`, under the name the host gave it, and the policy is `default drop` with SSH, HTTPS and ICMP admitted. This exact invocation, with no source, is [Host firewall in ten minutes](host-firewall.md#3-let-firstboot-set-the-box-up), which shows its output.
 
 To describe the box, give it a provisioning document. This is the same format as the [short path's](#1-put-the-provisioning-file-on-the-boot-partition), and only the `system:` block differs: its ports carry zones and no addresses.
 
@@ -220,7 +220,7 @@ Over SSH (simulated with `SSH_CONNECTION` in the container, where it ran as root
 ```
 $ SSH_CONNECTION=... sudo /usr/share/f/firstboot.py --cloud-init
 === f first boot ===
-[    done] verify install: 57 items present
+[    done] verify install: 60 items present
 [    done] read provisioning: read cloud-init user-data (/var/lib/cloud/instance/user-data.txt)
 [    done] addressing: external, because this is not the f appliance image (no /usr/share/f/appliance-image), so the host's network is the host's: f will write no networkd unit and rename, address or reload nothing
 [    done] session: over SSH, but addressing is external: no port's address changes, so there is no session to cut
@@ -231,7 +231,7 @@ $ SSH_CONNECTION=... sudo /usr/share/f/firstboot.py --cloud-init
 [    done] apply system: 3 artifact(s) written
 [ skipped] network: addressing is external: f wrote no networkd unit, so networkd is not reloaded and no port is touched
 [    done] policy: generated from the zones in system.yaml
-[    done] compile: 2 program(s) in v-20261129T180008Z, current -> v-20261129T180008Z
+[    done] compile: 2 program(s) in v-20261205T022635Z, current -> v-20261205T022635Z
 [    done] plan services: fd.service, f-confd.service, einheit-f-ui.service
 [degraded] start services: 3 of 3 are not running: fd.service (--now cannot be used when systemd is not running ...
 ```
