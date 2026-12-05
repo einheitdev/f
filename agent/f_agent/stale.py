@@ -37,6 +37,8 @@ import hashlib
 import json
 import logging
 
+from f_agent import events
+
 LOG = logging.getLogger("f-agent.stale")
 
 # The log line that says a changed set of NetworkPolicies is in force.
@@ -173,6 +175,8 @@ class PolicyHealth:
         continue
       self.evented.add(mark)
       gone = key not in current
+      had = self._digests.get(key)
+      uid = getattr(had[0], "uid", "") if had is not None else ""
       kind, api = "NetworkPolicy", "networking.k8s.io/v1"
       if key.startswith(FQDN):
         kind, api = "FQDNPolicy", "f.einheit.dev/v1alpha1"
@@ -180,11 +184,10 @@ class PolicyHealth:
       if key.startswith(FIREWALL):
         kind, api = "FirewallPolicy", "f.einheit.dev/v1alpha1"
         namespace, name = "default", key[len(FIREWALL):]
-        involved = {"apiVersion": api, "kind": kind, "name": name}
+        involved = events.reference(api, kind, name, uid=uid)
       else:
         namespace, name = key.split("/", 1)
-        involved = {"apiVersion": api, "kind": kind,
-                    "namespace": namespace, "name": name}
+        involved = events.reference(api, kind, name, namespace, uid)
       self._event(
         namespace, involved,
         "Warning", f"{kind}NotEnforced",
@@ -194,7 +197,8 @@ class PolicyHealth:
         + ". See f-agent's log and f_agent_policy_stale.")
 
   def _node_ref(self):
-    return {"apiVersion": "v1", "kind": "Node", "name": self.node_name}
+    return events.reference("v1", "Node", self.node_name,
+                            uid=self.node_name)
 
   def _event(self, namespace, involved, kind, reason, message):
     if self.post is None:

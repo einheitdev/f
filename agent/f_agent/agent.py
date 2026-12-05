@@ -582,7 +582,9 @@ class Agent:
     keys = changes.keys if changes is not None else {}
     self.report_dropped(cluster, plan)
     skipped = getattr(plan, "firewall_skipped", None) or {}
-    self.firewall_health.observe(fw, skipped)
+    self.firewall_health.observe(fw, skipped, uids={
+      n: getattr(p, "uid", "") for n, p in
+      (getattr(cluster, "firewall_policies", None) or {}).items()})
     self.state.set("firewall", firewall.facts(fw, skipped))
     self.state.set("fqdn", fqdn.facts(cluster, plan))
     # IPv6 NodePorts and masquerade: the node's IPv6 InternalIP is the
@@ -1161,9 +1163,12 @@ class Agent:
     if value:
       LOG.error("wireguard: %s has rp_filter %d: a NodePort or "
                 "LoadBalancer flow another node sends on to a pod here is "
-                "dropped. The DaemonSet's init container turns it off "
-                "(f-agent --prepare-wireguard); a device made since has "
-                "the node's default again: restart this pod",
+                "dropped. The DaemonSet's wireguard init container turns "
+                "it off (f-agent --prepare-wireguard); a device made since "
+                "has the node's default again: restart this pod. The "
+                "chart and kubectl f install render that container only "
+                "with encryption: wireguard, so turn encryption on "
+                "through them, not by editing f-cni-config",
                 self.wg.name, value)
 
   def sync_wireguard(self, cluster, me):

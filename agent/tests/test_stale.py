@@ -72,8 +72,33 @@ def test_stale_names_what_changed_since_the_last_pass_in_force(caplog):
   assert ev["metadata"] == {"generateName": "f-agent-",
                             "namespace": "default"}
   assert ev["source"] == {"component": "f-agent", "host": "n1"}
+  # A Node's Events carry its name as uid, as the kubelet's do: `kubectl
+  # describe node` asks for that uid.
   assert ev["involvedObject"] == {"apiVersion": "v1", "kind": "Node",
-                                  "name": "n1"}
+                                  "name": "n1", "uid": "n1"}
+
+def test_a_policys_event_carries_its_uid_for_kubectl_describe():
+  # `kubectl describe` selects Events by involvedObject.uid: without it
+  # an Event is in `kubectl get events` and never under the object.
+  h, _stats, posted = health()
+  h.observe(cluster("a"), True)
+  c = cluster("a", "b")
+  c.policies["web/b"] = dataclasses.replace(c.policies["web/b"],
+                                            uid="u-b")
+  h.observe(c, False, "load_failed")
+  (ev,) = [ev for _ns, ev in posted
+           if ev["involvedObject"].get("name") == "b"]
+  assert ev["involvedObject"] == {
+    "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+    "namespace": "web", "name": "b", "uid": "u-b"}
+
+def test_the_models_keep_the_uid_without_comparing_it():
+  obj = {"metadata": {"namespace": "web", "name": "a", "uid": "u1"},
+         "spec": {"podSelector": {}}}
+  p = model.Policy.from_api(obj)
+  assert p.uid == "u1"
+  # A uid is not policy: the same spec under another object is equal.
+  assert p == dataclasses.replace(p, uid="u2")
 
 def test_a_state_is_said_once_and_a_new_one_again(caplog):
   h, _stats, posted = health()
