@@ -850,7 +850,7 @@ The main gaps, against "replace Cilium in a basic cluster". The full list, with 
 
 - **Services:** ICMPv6 errors about an IPv6 Service flow are not translated; ClientIP affinity is per frontend, not per Service port.
 - **Tunnel:** no IPv6 underlay (so no tunnel on an IPv6-only cluster) and no GENEVE.
-- **NodePorts:** no XDP acceleration; every NodePort packet is translated at the uplink's tc hooks. Direct server return (*since 0.12*) is IPv4, native routing, without encryption.
+- **NodePorts:** XDP acceleration (*since 0.15*) is experimental and off by default, unmeasured on a real NIC, and leaves IPv6, ClientIP affinity and veth uplinks (kind) to the tc hooks ([XDP NodePort acceleration](#xdp-nodeport-acceleration)). Direct server return (*since 0.12*) is IPv4, native routing, without encryption.
 - **Encryption:** with `encryption: wireguard`, pods' traffic between nodes is encrypted, but traffic between the nodes' own addresses is not (the kubelet to the API server, a host-network pod to another node), as with Cilium's default. The nodes must reach each other's addresses directly, on UDP 51871: there is no relay for nodes behind NAT ([Encryption between nodes](#encryption-between-nodes)).
 - **FirewallPolicy:** no GeoIP, no admission webhook (run `kubectl f policy test` in CI), no `status` on the object, Tier 1 only.
 - **Observability:** flow records are *since 0.12*; no Hubble-grade export yet; no exact per-namespace drop counts past the drop-event rate.
