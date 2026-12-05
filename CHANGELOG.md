@@ -10,6 +10,7 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 
 - `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1) and `GOVERNANCE.md`, and issue and pull request templates.
 - The website, https://einheit.dev: the docs, install, benchmarks and changelog, built from this repository (`site/`), with a signed APT repository once its key is set.
+- f 0.15.0 against upstream Cilium 1.20.5 on GKE, the 0.9.0 comparison repeated with the release as a stranger installs it: `docs/performance.md` § f 0.15.0 against upstream Cilium, raw results in `docs/perf-data/cni-gke-cilium-2026-12-05.json`. `tests/perf/cni_bench.py` no longer lets a pod whose tool install failed go ready.
 
 ## [0.15.0] - 2026-12-05
 

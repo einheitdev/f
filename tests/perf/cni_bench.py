@@ -68,7 +68,10 @@ NETPERF_FIELDS = ("P50_LATENCY", "P90_LATENCY", "P99_LATENCY",
 
 # What each pod installs before it reports ready. tcp_tw_reuse and the
 # wide port range keep TCP_CRR's TIME_WAITs from running the client out
-# of ports between repetitions.
+# of ports between repetitions. If every install attempt failed, the
+# last line exits the container, which then restarts and tries again,
+# rather than a pod without its tools going ready and every test of the
+# run failing (as one did on GKE on 2026-12-05).
 SETUP = (
     "set -e; "
     "echo 1 > /proc/sys/net/ipv4/tcp_tw_reuse; "
@@ -79,6 +82,7 @@ SETUP = (
     "for i in 1 2 3; do timeout 300 apt-get install -y -q "
     "--no-install-recommends netperf iperf3 python3 iproute2 >/dev/null "
     "&& break; sleep 5; done; "
+    "command -v netperf netserver iperf3 python3 ip >/dev/null; "
 )
 SERVE = (f"netserver -p {NETPERF_PORT}; "
          f"iperf3 -s -p {IPERF_PORT} -D; ")

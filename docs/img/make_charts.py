@@ -8,7 +8,9 @@ ACL_SCALING_2026-08-23.md for f, Netgate's published pfSense Plus
 datasheets for the appliances. The CNI charts read the newest
 comparison, docs/perf-data/cni-gke-<date>.json, and the newest rerun of
 f alone, docs/perf-data/cni-gke-f-<version>-<date>.json, beside it
-(tests/perf/cni_bench.py's output, both).
+(tests/perf/cni_bench.py's output, both). Each f-against-Cilium file,
+docs/perf-data/cni-gke-cilium-<date>.json, gets a chart of its own:
+cni-vs-cilium.png for f 0.9.0's, cni-vs-cilium-<f version>.png after.
 """
 
 import json
@@ -347,8 +349,9 @@ def cni_services(data):
   plt.close(fig)
 
 
-# f against upstream Cilium (docs/performance.md § f 0.9.0 against
-# upstream Cilium): (path, row label, which run: "" plain, "wireguard").
+# f against upstream Cilium (docs/performance.md § f 0.9.0 and § f 0.15.0
+# against upstream Cilium): (path, row label, which run: "" plain,
+# "wireguard").
 CILIUM_PATHS = [("same_node", "same node", ""),
                 ("cross_node", "across nodes", ""),
                 ("service", "ClusterIP,\nacross nodes", ""),
@@ -357,35 +360,59 @@ CILIUM_PATHS = [("same_node", "same node", ""),
                 ("cross_node", "across nodes,\nWireGuard", "wireguard"),
                 ("service", "ClusterIP,\nWireGuard", "wireguard")]
 # The two rounds, each two clusters measured at the same time:
-# (legend, color, {run: label in the results file}).
+# (legend, color, {run: label in the results file}). The legend's {f}
+# and {cilium} are the versions the file's images say.
 CILIUM_SERIES = [
-    ("f 0.9.0, pair 1", BLUE_DIM, {"": "f", "wireguard": "f-wireguard"}),
-    ("Cilium 1.20.5, pair 1: Hubble on (its default)", ORANGE,
+    ("f {f}, pair 1", BLUE_DIM, {"": "f", "wireguard": "f-wireguard"}),
+    ("Cilium {cilium}, pair 1: Hubble on (its default)", ORANGE,
      {"": "cilium", "wireguard": "cilium-wireguard"}),
-    ("f 0.9.0, pair 2", BLUE, {"": "f-round2"}),
-    ("Cilium 1.20.5, pair 2: Hubble off", AQUA, {"": "cilium-hubble-off"}),
+    ("f {f}, pair 2", BLUE, {"": "f-round2"}),
+    ("Cilium {cilium}, pair 2: Hubble off", AQUA,
+     {"": "cilium-hubble-off"}),
 ]
+# The first comparison's chart, which docs/performance.md links by name.
+CILIUM_FIRST = "0.9.0"
 
 
 def cilium_data():
-  """The newest f-against-Cilium file, by label.
+  """Every f-against-Cilium file, oldest first, by label.
 
   Returns:
-    {label: results}, or {} when there is none.
+    [{label: results}], one per docs/perf-data/cni-gke-cilium-*.json.
   """
   files = sorted(CNI_DATA.glob("cni-gke-cilium-*.json"))
-  if not files:
-    return {}
-  clusters = json.loads(files[-1].read_text())["clusters"]
-  return {c["label"]: c for c in clusters}
+  return [{c["label"]: c for c in json.loads(f.read_text())["clusters"]}
+          for f in files]
 
 
-def cni_vs_cilium(by_label):
-  """TCP_RR p50 and TCP_CRR per path, f against upstream Cilium."""
-  fig, (left, right) = plt.subplots(1, 2, figsize=(11, 10.0), dpi=160)
-  groups = [g for _, g, _ in CILIUM_PATHS]
+def cilium_version(result):
+  """The Cilium release a comparison measured, from its agent image."""
+  for image in result["cluster"].get("agent_images", []):
+    name = image.split("@", 1)[0]
+    if name.startswith("quay.io/cilium/cilium:"):
+      return name.rsplit(":", 1)[1].lstrip("v")
+  return "upstream"
+
+
+def cilium_chart_name(f_version):
+  """The PNG a comparison of f `f_version` against Cilium is drawn to."""
+  if f_version == CILIUM_FIRST:
+    return "cni-vs-cilium.png"
+  return f"cni-vs-cilium-{f_version}.png"
+
+
+def cilium_series(by_label):
+  """TCP_RR p50 and TCP_CRR series for one comparison.
+
+  Returns:
+    (f version, [(legend, color, [p50 per path])],
+     [(legend, color, [rate per path])]).
+  """
+  versions = {"f": version_of(by_label["f"]),
+              "cilium": cilium_version(by_label["cilium"])}
   series_rr, series_crr = [], []
   for legend, color, labels in CILIUM_SERIES:
+    legend = legend.format(**versions)
     rr, crr = [], []
     for path, _, run in CILIUM_PATHS:
       r = by_label.get(labels.get(run))
@@ -394,6 +421,14 @@ def cni_vs_cilium(by_label):
                  if r else None)
     series_rr.append((legend, color, rr))
     series_crr.append((legend, color, crr))
+  return versions["f"], series_rr, series_crr
+
+
+def cni_vs_cilium(by_label):
+  """TCP_RR p50 and TCP_CRR per path, f against upstream Cilium."""
+  fig, (left, right) = plt.subplots(1, 2, figsize=(11, 10.0), dpi=160)
+  groups = [g for _, g, _ in CILIUM_PATHS]
+  f_version, series_rr, series_crr = cilium_series(by_label)
   grouped_bars(left, groups, series_rr, lambda v: f"{v:.0f} µs",
                "µs, median of 5 runs (lower is better)",
                "TCP request/response, p50 latency")
@@ -412,7 +447,7 @@ def cni_vs_cilium(by_label):
            "replacement.",
            color=TEXT_2, fontsize=9)
   fig.tight_layout(rect=(0, 0.05, 1, 0.93), w_pad=2)
-  fig.savefig(OUT / "cni-vs-cilium.png")
+  fig.savefig(OUT / cilium_chart_name(f_version))
   plt.close(fig)
 
 def main():
@@ -424,9 +459,8 @@ def main():
   if data:
     cni_latency(data)
     cni_services(data)
-  cilium = cilium_data()
-  if cilium:
-    cni_vs_cilium(cilium)
+  for by_label in cilium_data():
+    cni_vs_cilium(by_label)
 
 
 if __name__ == "__main__":
