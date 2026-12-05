@@ -10,7 +10,7 @@ from kubectl_f import platforms
 from kubectl_f import render
 from kubectl_f import uninstall
 
-from fakes import FakeKube, daemonset, f_pod
+from fakes import FakeKube, daemonset, f_pod, node
 
 def args(**kw):
   base = dict(namespace="kube-system", keep_crds=False, dry_run=False,
@@ -176,3 +176,23 @@ def test_a_crd_another_release_owns_is_left_alone():
   assert uninstall.run(k, args(keep_crds=True), out) == 0
   assert [p[0][2] for p in k.patched] == ["firewallpolicies.f.einheit.dev"]
   assert "(Helm release cni's)" in out.getvalue()
+
+def test_a_node_whose_agent_never_untainted_it_is_untainted():
+  k = installed()
+  k.objects.pop(("pod", "kube-system", "f-a"), None)
+  k.put(node("stuck", taints=(platforms.TAINT, "other")))
+  k.put(node("fine", taints=("other",)))
+  out = io.StringIO()
+  rc = uninstall.run(k, args(), out, clock=Clock(), sleep=lambda s: None)
+  assert rc == 0, out.getvalue()
+  stuck = k.get("node", "stuck")
+  assert stuck["spec"]["taints"] == [{"key": "other",
+                                      "effect": "NoExecute"}]
+  assert [p for p in k.patched if p[0][2] == "fine"] == []
+  assert "removed the f.einheit.dev/agent-not-ready taint from stuck" in (
+    out.getvalue())
+
+def test_clear_taints_touches_nothing_when_no_node_has_it():
+  k = FakeKube([node("a"), node("b")])
+  assert uninstall.clear_taints(k, io.StringIO()) == []
+  assert k.patched == []

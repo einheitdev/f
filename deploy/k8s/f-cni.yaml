@@ -702,6 +702,9 @@ spec:
         - name: fd
           image: ghcr.io/einheitdev/f:0.15.0-dev
           imagePullPolicy: IfNotPresent
+          # A crash leaves its last log lines as the termination message,
+          # which kubectl describe and kubectl f status show.
+          terminationMessagePolicy: FallbackToLogsOnError
           args: ["/usr/bin/fd", "-c", "/etc/f/fd.yaml", "run"]
           # f-cni-config's log-level, over fd.yaml's log_level.
           env:
@@ -782,6 +785,9 @@ spec:
         - name: agent
           image: ghcr.io/einheitdev/f-compiler:0.15.0-dev
           imagePullPolicy: IfNotPresent
+          # A crash leaves its last log lines as the termination message,
+          # which kubectl describe and kubectl f status show.
+          terminationMessagePolicy: FallbackToLogsOnError
           command: ["/usr/bin/f-agent"]
           env:
             - name: NODE_NAME
