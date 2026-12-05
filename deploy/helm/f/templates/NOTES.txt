@@ -1,7 +1,7 @@
 f {{ .Chart.AppVersion }} is rolling out on every node of the cluster.
 
-  kubectl -n {{ .Release.Namespace }} rollout status ds/f
-  kubectl f status                  # per node: ready, policy in force, peers
+  kubectl -n {{ .Release.Namespace }} rollout status ds/f   # every node: --wait is not
+  kubectl f status --wait           # per node: ready, policy in force, peers
   kubectl f connectivity test       # pods, Services, DNS, NodePorts, policy
 {{- if not (index .Values.config "api-host") }}
 {{- if not (lookup "apps/v1" "DaemonSet" "kube-system" "kube-proxy") }}

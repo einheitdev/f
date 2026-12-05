@@ -89,10 +89,11 @@ add_custom_target(f-version ALL
           -DCLI_SHA_OVERRIDE=${F_CLI_GIT_SHA}
           -DUI_SHA_OVERRIDE=${F_UI_GIT_SHA}
           -DOUT_FILE=${F_VERSION_HEADER}
+          -DSHA_FILE=${CMAKE_BINARY_DIR}/generated/GIT_SHA
           -DPROJ_VERSION=${F_VERSION}
           -DBUILD_TYPE=$<CONFIG>
           -P ${CMAKE_SOURCE_DIR}/cmake/StampVersion.cmake
-  BYPRODUCTS ${F_VERSION_HEADER}
+  BYPRODUCTS ${F_VERSION_HEADER} ${CMAKE_BINARY_DIR}/generated/GIT_SHA
   COMMENT "Stamping build identity")
 include_directories(${CMAKE_BINARY_DIR}/generated)
 
@@ -611,10 +612,13 @@ install(DIRECTORY agent/f_agent/
   PATTERN "__pycache__" EXCLUDE
   PATTERN "*.pyc" EXCLUDE
 )
+# f's commit, for f_agent_info's git_sha (cmake/StampVersion.cmake).
+install(FILES ${CMAKE_BINARY_DIR}/generated/GIT_SHA
+  DESTINATION lib/f/python/f_agent COMPONENT f)
 # kubectl f, the cluster CLI (kubectl-f/), beside the agent in the
-# compiler image. Its VERSION and f-cni.yaml are links into the
-# repository and would dangle on a box, so the files they point at are
-# installed in their place.
+# compiler image. Its VERSION, f-cni.yaml and configspec.py are links
+# into the repository and would dangle on a box, so the files they point
+# at are installed in their place.
 install(PROGRAMS deploy/kubectl_f_launcher.py
   DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME kubectl-f COMPONENT f)
 install(DIRECTORY kubectl-f/kubectl_f/
@@ -624,8 +628,9 @@ install(DIRECTORY kubectl-f/kubectl_f/
   PATTERN "*.pyc" EXCLUDE
   PATTERN "VERSION" EXCLUDE
   PATTERN "f-cni.yaml" EXCLUDE
+  PATTERN "configspec.py" EXCLUDE
 )
-install(FILES VERSION deploy/k8s/f-cni.yaml
+install(FILES VERSION deploy/k8s/f-cni.yaml agent/f_agent/configspec.py
   DESTINATION lib/f/python/kubectl_f COMPONENT f)
 
 install(FILES

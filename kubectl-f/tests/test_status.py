@@ -223,3 +223,39 @@ def test_an_agent_of_another_release_is_noted():
   assert report["notes"] and "the agents run 0.11.0" in report["notes"][0]
   rc, text = run(k)
   assert rc == 0 and "\nnote: kubectl-f is " in text
+
+def test_the_settings_in_force_are_one_line_under_the_table():
+  k = cluster({"f-a": agent_doc("a"), "f-b": agent_doc("b")},
+              config={"routing": "tunnel", "nodeports": "1",
+                      "nodeport-acceleration": "xdp", "drop-events": "on",
+                      "flow-records": "500"})
+  rc, text = run(k)
+  assert rc == 0, text
+  assert ("settings: routing tunnel, encryption none, NodePorts on (snat, "
+          "XDP acceleration), drop events on, flow records on (500 a "
+          "second)") in text
+  rc, text = run(cluster({"f-a": agent_doc("a"), "f-b": agent_doc("b")}))
+  assert ("settings: routing native, encryption none, NodePorts off, "
+          "drop events off, flow records off") in text
+
+def test_a_value_the_agents_refuse_is_a_cluster_problem():
+  k = cluster({"f-a": agent_doc("a"), "f-b": agent_doc("b")},
+              config={"routing": "tunel"})
+  rc, text = run(k)
+  assert rc == 1
+  assert ('f-cni-config routing: "tunel" is not native or tunnel: the '
+          'agents refuse to start on it') in text
+
+def test_a_configmap_the_pods_were_not_made_with_is_said():
+  def with_hash(live, made_with):
+    k = cluster({"f-a": agent_doc("a"), "f-b": agent_doc("b")},
+                config=live)
+    ds = daemonset("f", ready=2, desired=2)
+    ds["spec"] = {"template": {"metadata": {"annotations": {
+      "f.einheit.dev/config-hash": status.install.config_hash(
+        {"fd.yaml": "x", **made_with})}}}}
+    k.put(ds)
+    return k
+  assert run(with_hash({"mtu": "1400"}, {"mtu": "1400"}))[0] == 0
+  rc, text = run(with_hash({"mtu": "1450"}, {"mtu": "1400"}))
+  assert rc == 1 and "its config hash differs" in text

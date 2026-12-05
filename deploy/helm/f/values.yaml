@@ -95,6 +95,9 @@ config:
   dns-upstream: null
   fqdn-ttl-min: null
   fqdn-ttl-max: null
+  # How much the agent and fd log: trace, debug, info (the default),
+  # warn or error (docs/observability.md, "Logs").
+  log-level: null
 
 # Flow records (docs/observability.md, "Seeing flows"): which
 # connections pods make, allowed ones, as they open. `enabled` sets
@@ -115,9 +118,11 @@ cniBinDir: /opt/cni/bin
 cniConfDir: /etc/cni/net.d
 
 # The node-pool taint that keeps pods off a new node until f is its
-# network; the agent removes it (docs/gke.md, "Why the taint"). null:
-# the agent's default, f.einheit.dev/agent-not-ready. "": never remove
-# one.
+# network; the agent removes it (docs/gke.md, "Why the taint"). The
+# agent also puts it back, NoSchedule, while it starts and while fd does
+# not answer, so a node whose agent is down takes no new pods
+# (docs/kubernetes.md, "Operating"). null: the agent's default,
+# f.einheit.dev/agent-not-ready. "": never touch the node's taints.
 readyTaint: null
 
 # Every node, the control plane and not-ready ones included: a node is

@@ -12,6 +12,7 @@ helm fails rather than skips -- CI must never pass this file by not
 running it.
 """
 
+import json
 import os
 import pathlib
 import shutil
@@ -24,6 +25,7 @@ import yaml
 REPO = pathlib.Path(__file__).resolve().parents[2]
 CHART = REPO / "deploy" / "helm" / "f"
 sys.path.insert(0, str(REPO / "kubectl-f"))
+from kubectl_f import configspec  # noqa: E402
 from kubectl_f import install  # noqa: E402
 from kubectl_f import platforms  # noqa: E402
 from kubectl_f import render  # noqa: E402
@@ -87,8 +89,81 @@ def test_the_values_name_every_configmap_key_and_no_other():
 
 @needs_helm
 def test_default_values_render_the_manifest():
+  # The manifest's objects as kubectl f applies them: every f-cni-config
+  # key in the data, "" for the default (render.render).
   _rc, out, _err = template()
-  assert_same(yaml.safe_load_all(out), render.load())
+  assert_same(yaml.safe_load_all(out), render.render(render.Settings()))
+
+def test_render_adds_nothing_to_the_manifest_but_the_empty_keys():
+  plain = by_identity(render.load())
+  rendered = by_identity(render.render(render.Settings()))
+  key = ("ConfigMap", "kube-system", "f-cni-config")
+  data = rendered[key]["data"]
+  assert {k: data[k] for k in render.CONFIG_KEYS} == dict.fromkeys(
+    render.CONFIG_KEYS, "")
+  rendered[key]["data"] = {k: v for k, v in data.items()
+                           if k not in render.CONFIG_KEYS}
+  assert rendered == plain
+
+@needs_helm
+def test_every_key_is_rendered_so_a_removed_one_is_overwritten():
+  # Helm's three-way merge leaves a live key alone that neither the last
+  # deployed release nor this one names: `mtu: 1500b` from a failed
+  # upgrade survived the fixed upgrade and a rollback (newcomer pass 4,
+  # #8). Named with "", it is overwritten.
+  data = _configmap(template()[1])
+  assert data["mtu"] == "" and data["routing"] == ""
+  data = _configmap(template("--set-string", "config.mtu=1400")[1])
+  assert data["mtu"] == "1400"
+
+def helpers_spec():
+  """The chart's f.configSpec, parsed."""
+  helpers = (CHART / "templates" / "_helpers.tpl").read_text()
+  block = helpers.split('define "f.configSpec" -}}\n')[1].split(
+    "\n{{- end }}")[0]
+  return json.loads(block)
+
+def test_the_chart_checks_what_the_agent_checks():
+  assert helpers_spec() == configspec.chart_spec()
+  assert tuple(helpers_spec()) == render.CONFIG_KEYS
+
+@needs_helm
+@pytest.mark.parametrize("key, value", [
+  ("routing", "tunel"), ("encryption", "wireguad"), ("mtu", "1500b"),
+  ("mtu", "100"), ("nodeports", "true"), ("api-port", "70000"),
+  ("drop-events", "sometimes"), ("log-level", "verbose"),
+  ("metrics-address", "everywhere"), ("flow-otlp-endpoint", "c:4318")])
+def test_a_bad_value_is_refused_with_its_key(key, value):
+  rc, _out, err = template("--set-string", f"config.{key}={value}",
+                           check=False)
+  assert rc != 0
+  assert f'config.{key}: "{value}" is not ' in err
+  assert configspec.problem(key, value) is not None
+
+@needs_helm
+@pytest.mark.parametrize("key, value", [
+  ("routing", "tunnel"), ("mtu", "1450"), ("nodeports", "1"),
+  ("drop-events", "on"), ("drop-events", "500"), ("log-level", "debug"),
+  ("metrics-address", "node"), ("metrics-port", "0"),
+  ("cluster-cidrs", "10.96.0.0/12\\,fd00:10:96::/112")])
+def test_a_good_value_is_taken(key, value):
+  rc, _out, err = template("--set-string", f"config.{key}={value}",
+                           check=False)
+  assert rc == 0, err
+  assert configspec.problem(key, value.replace("\\,", ",")) is None
+
+@needs_helm
+def test_a_number_given_as_one_is_checked_too():
+  rc, _out, err = template("--set", "config.mtu=100", check=False)
+  assert rc != 0 and 'config.mtu: "100"' in err
+  assert template("--set", "config.mtu=1450", check=False)[0] == 0
+
+@needs_helm
+def test_flow_record_values_are_checked():
+  rc, _out, err = template("--set", "flowRecords.enabled=true",
+                           "--set-string", "flowRecords.rate=lots",
+                           check=False)
+  assert rc != 0 and "config.flow-records" in err
 
 def plans():
   """Every platform's settings as kubectl f decides them, for a cluster
@@ -175,7 +250,7 @@ def test_flow_records_as_values():
                             "--set-string", "config.flow-records=20")
   assert _configmap(out)["flow-records"] == "20"
   _rc, out, _err = template("--set", "flowRecords.sample=8")
-  assert "flow-sample" not in _configmap(out)
+  assert _configmap(out)["flow-sample"] == ""
 
 @needs_helm
 def test_the_agent_reads_the_flow_settings():

@@ -20,6 +20,8 @@ import hashlib
 import json
 import time
 
+from kubectl_f import configspec
+from kubectl_f import install
 from kubectl_f import kube as kube_mod
 from kubectl_f import render
 from kubectl_f import versions
@@ -141,8 +143,53 @@ def collect(kube, namespace=render.NAMESPACE, workers=16):
     problems.append("the nodes run different versions of f: "
                     + ", ".join(sorted(running)))
   notes = [w for w in (versions.skew(v) for v in sorted(running)) if w]
+  problems += config_problems(ds, cm)
   return {"installed": True, "encryption": encryption, "config": config,
           "nodes": rows, "problems": problems, "notes": notes}
+
+def config_problems(ds, cm):
+  """What is wrong with f-cni-config itself: a value the agents refuse
+  (configspec.py), and data that is not what the DaemonSet's pods were
+  started with (its config hash, install.stamp_config)."""
+  data = cm.get("data") or {}
+  out = [f"f-cni-config {p}: the agents refuse to start on it"
+         for p in configspec.problems(data)]
+  want = (((ds.get("spec") or {}).get("template") or {}).get("metadata")
+          or {}).get("annotations", {}).get(install.CONFIG_HASH)
+  if want and data and want != install.config_hash(data):
+    out.append("f-cni-config is not what the DaemonSet's pods were made "
+               "with (its config hash differs): the agents run the "
+               "settings they started with. Run the upgrade again (helm "
+               "upgrade, or kubectl f install), or kubectl -n "
+               "kube-system rollout restart ds/f")
+  return out
+
+def _onoff(value, rate_word=None):
+  text = str(value or "").strip().lower()
+  if text in ("", "0", "off", "false", "no"):
+    return "off"
+  if text in ("on", "1", "true", "yes") or rate_word is None:
+    return "on"
+  return f"on ({text} {rate_word})"
+
+def settings_line(config):
+  """The settings in force, in one line, from f-cni-config's data:
+  routing, encryption, NodePorts, drop events, flow records."""
+  c = config or {}
+  parts = [f"routing {c.get('routing') or 'native'}",
+           f"encryption {c.get('encryption') or 'none'}"]
+  if c.get("nodeports") == "1":
+    mode = c.get("nodeport-mode") or "snat"
+    accel = c.get("nodeport-acceleration") or "off"
+    parts.append(f"NodePorts on ({mode}"
+                 + (", XDP acceleration" if accel == "xdp" else "") + ")")
+  else:
+    parts.append("NodePorts off")
+  parts.append("drop events " + _onoff(c.get("drop-events"), "a second"))
+  parts.append("flow records " + _onoff(c.get("flow-records"), "a second"))
+  if c.get("log-level"):
+    parts.append(f"log level {c['log-level']}")
+  return "settings: " + ", ".join(parts)
 
 def _policy(doc):
   if doc is None:
@@ -210,6 +257,7 @@ def format_report(report):
   widths = [max(len(str(row[i])) for row in rows) for i in range(len(head))]
   lines = ["  ".join(str(c).ljust(w) for c, w in zip(row, widths)).rstrip()
            for row in rows]
+  lines.append(settings_line(report.get("config")))
   bad = [r for r in report["nodes"] if r["problems"]]
   for r in bad:
     lines.append(f"\n{r['node']}:")

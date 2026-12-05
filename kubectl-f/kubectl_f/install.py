@@ -182,7 +182,12 @@ def run(kube, args, out, gather=platforms.gather, sleep=time.sleep,
     print("\nNothing was changed. Fix the errors above, or --force to "
           "install anyway.", file=out)
     return 1
-  objects = stamp_config(render.render(p.settings))
+  try:
+    objects = stamp_config(render.render(p.settings))
+  except ValueError as exc:
+    # A value the agent would refuse: not even --force applies it.
+    print(f"\nERROR: {exc}\n\nNothing was changed.", file=out)
+    return 1
   if args.dry_run:
     # Printed whatever the errors say: on a cluster Helm installed f on,
     # the Helm command is what the reader came for.

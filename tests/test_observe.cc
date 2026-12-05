@@ -23,6 +23,32 @@ namespace {
 
 namespace fs = std::filesystem;
 
+TEST(ProcessFacts, AStatLineIsReadPastItsCommandName) {
+  // The command holds a space and a ')': the fields start after the
+  // last ')'. utime 250 + stime 150 ticks, starttime 1000, vsize, rss.
+  const std::string stat =
+      "42 (f d) x) S 1 42 42 0 -1 4194560 100 0 0 0 250 150 0 0 20 0 "
+      "4 0 1000 123456789 300 18446744073709551615";
+  auto p = ParseProcStat(stat, 100, 4096, 1700000000.0);
+  EXPECT_DOUBLE_EQ(p.cpu_seconds, 4.0);
+  EXPECT_DOUBLE_EQ(p.start_time_s, 1700000010.0);
+  EXPECT_EQ(p.virtual_bytes, 123456789u);
+  EXPECT_EQ(p.resident_bytes, 300u * 4096u);
+}
+
+TEST(ProcessFacts, NotAStatLineIsZeros) {
+  auto p = ParseProcStat("nonsense", 100, 4096, 1.0);
+  EXPECT_EQ(p.cpu_seconds, 0);
+  EXPECT_EQ(p.resident_bytes, 0u);
+}
+
+TEST(ProcessFacts, ThisProcessHasSomeMemoryAndDescriptors) {
+  auto j = SelfProcessJson();
+  EXPECT_GT(j["resident_bytes"].get<uint64_t>(), 0u);
+  EXPECT_GT(j["open_fds"].get<int64_t>(), 0);
+  EXPECT_GT(j["start_time_s"].get<double>(), 0);
+}
+
 TEST(RecordReload, ASuccessCountsAndClearsTheLastError) {
   ReloadStats s;
   RecordReload(s, {.kind = ReloadKind::kLoad, .load_ms = 12.5,

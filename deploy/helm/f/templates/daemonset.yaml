@@ -159,6 +159,14 @@ spec:
           image: {{ include "f.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args: ["/usr/bin/fd", "-c", "/etc/f/fd.yaml", "run"]
+          # f-cni-config's log-level, over fd.yaml's log_level.
+          env:
+            - name: F_LOG_LEVEL
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: log-level
+                  optional: true
           securityContext:
             # docs/container.md: Bidirectional propagation for the bpffs
             # needs it, fd writes net.ipv4.ip_forward, and the BPF,
@@ -426,6 +434,12 @@ spec:
                 configMapKeyRef:
                   name: f-cni-config
                   key: fqdn-ttl-max
+                  optional: true
+            - name: F_LOG_LEVEL
+              valueFrom:
+                configMapKeyRef:
+                  name: f-cni-config
+                  key: log-level
                   optional: true
           # On the host network, so this is the node's port 9890. Named
           # for a PodMonitor or ServiceMonitor to select.

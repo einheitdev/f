@@ -24,10 +24,14 @@ data:
   {{- end }}
   {{- end }}
   {{- end }}
-  {{- range $k, $v := $config }}
-  {{- if not (kindIs "invalid" $v) }}
-  {{ $k }}: {{ $v | toString | quote }}
-  {{- end }}
+  {{- include "f.checkConfig" (dict "config" $config) }}
+  {{- /* Every key, "" for the agent's default: a key a past release
+  set and this one does not is overwritten, where left out it would
+  survive Helm's three-way merge (an upgrade after a failed one, a
+  rollback) and the agents would start on it again. */}}
+  {{- range $k := sortAlpha $known }}
+  {{- $v := index $config $k }}
+  {{ $k }}: {{ if kindIs "invalid" $v }}""{{ else }}{{ $v | toString | quote }}{{ end }}
   {{- end }}
   # No file watcher and no compile in fd: the agent compiles and hands
   # fd the bundle (opcode 28, `fctl load`).

@@ -47,6 +47,18 @@ def agent_version():
     return "unknown"
   return __version__
 
+def agent_git_sha(path=None):
+  """The f commit this agent was built from: the GIT_SHA file the build
+  installs beside the package (cmake/StampVersion.cmake); "" in a
+  source tree."""
+  path = path or os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "GIT_SHA")
+  try:
+    with open(path, encoding="utf-8") as fh:
+      return fh.read().strip()
+  except OSError:
+    return ""
+
 class NodeState:
   """What the loop last learned, set by Agent.once and read at every
   GET /status. Thread-safe: the server reads while the loop writes."""

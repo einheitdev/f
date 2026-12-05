@@ -100,6 +100,17 @@ $ helm install f oci://ghcr.io/einheitdev/charts/f --version 0.14.0 \
 
 `6443` is the API server's port on kind and kubeadm; `nodeports=1` is what `kubectl f install --platform kind` sets too.
 
+**Knowing it worked.** `helm install --wait` (and `upgrade --wait`, `rollback --wait`) does not wait for every node: Helm counts a DaemonSet ready once all but its `maxUnavailable` pods are, and f's is 1, so it rolls one node at a time and keeps the rest serving. On a two-node cluster Helm then says `deployed` with one node's f crashlooping. Argo CD and Flux judge a DaemonSet by its rollout status and wait for every pod. After `helm`, in a pipeline too, wait for f itself:
+
+```
+$ kubectl -n kube-system rollout status ds/f --timeout=10m
+$ kubectl f status --wait
+```
+
+`rollout status` returns once every node's f pod is updated and Ready, and fails at its timeout otherwise; `kubectl f status --wait` returns once every node's agent enforces the cluster's policies, and exits 1 naming what is wrong. `--atomic` (Helm 4: `--rollback-on-failure`) rolls back only what `--wait` notices.
+
+**A bad value.** *Since 0.15* the chart refuses a value the agent would refuse, naming the key, before anything rolls: `helm upgrade ... --set-string config.routing=tunel` fails with `config.routing: "tunel" is not native or tunnel` ([Settings](#settings-f-cni-config)). And it renders every key of `f-cni-config`, `""` for the default, so fixing a value means fixing the values file and upgrading again, after a failed upgrade too. Through 0.14 the chart wrote only the keys set, and a key that only a failed upgrade had set stayed in the ConfigMap through the next upgrade and through `helm rollback`, because Helm's three-way merge leaves alone a key neither release names. With a 0.14 chart, remove it by hand (`kubectl -n kube-system edit configmap f-cni-config`, then `kubectl -n kube-system rollout restart ds/f`); `kubectl f status` says when `f-cni-config` is not what the f pods were started with.
+
 ### From the manifest
 
 `deploy/k8s/f-cni.yaml` is the DaemonSet, its RBAC, the CRDs and the settings. Its header comments are the long form of each setting.
@@ -120,7 +131,7 @@ Edit `f-cni-config` in it first if your platform needs settings: `kubectl f inst
 
 ## Settings: f-cni-config
 
-The ConfigMap `kube-system/f-cni-config` holds f's settings, one key each. Every value is a string. A key that is not set takes its default.
+The ConfigMap `kube-system/f-cni-config` holds f's settings, one key each. Every value is a string. A key that is not set, or set to `""`, takes its default. *Since 0.15* every value is checked against what its key may hold, by the agent when it starts, by `kubectl f install` and `kubectl f status`, and by the Helm chart: a typo (`routing: tunel`, `mtu: 1500b`, `nodeports: "on"`) is refused with the key's name and what it may hold, and never taken as the default. An agent refused its settings does not start, and keeps new pods off its node (below); the nodes not yet rolled keep running.
 
 | key | default | what it does |
 |---|---|---|
@@ -151,6 +162,7 @@ The ConfigMap `kube-system/f-cni-config` holds f's settings, one key each. Every
 | `flow-records` | off | *since 0.12.* `on` or a rate per second: record the connections pods open, for `kubectl f flows` |
 | `flow-sample` | `1` | *since 0.12.* record one connection in N |
 | `flow-otlp-endpoint` | none | *since 0.12.* send flow records to an OpenTelemetry collector's OTLP/HTTP base URL |
+| `log-level` | `info` | *since 0.15.* `trace`, `debug`, `info`, `warn` or `error`: the agent's and `fd`'s ([observability.md § Logs](observability.md#logs)) |
 
 The key `fd.yaml` is `fd`'s own configuration. Leave it as the release ships it.
 
@@ -592,6 +604,8 @@ $ kubectl -n kube-system exec ds/f -c fd -- einheit-f show table iso_in
 
 **Restarts are not outages.** When `fd` stops cleanly (a DaemonSet update, `kubectl delete pod`), every pod's veth stays policed by the last policy, and the next `fd` adopts it. Measured with a 1 kHz stream between two pods across a restart: no packet lost. While no `fd` runs, nothing changes: a new pod waits (the kubelet retries) and policy changes wait for the new `fd`.
 
+**A node whose agent is down takes no new pods** (*since 0.15*). f-cni keeps attaching pods while `fd` runs, but only the agent gives a pod its identity, and until it does the pod is isolated: it would come up Ready and cut off. So the agent taints its node `f.einheit.dev/agent-not-ready:NoSchedule` when it starts, and removes the taint with its first pass, seconds later; a crash before that pass (a value of `f-cni-config` it refuses, say) leaves it there. It also taints the node when `fd` has not answered for 15 s, and removes it when `fd` answers again. `NoSchedule` evicts nothing: the pods already there keep running on the datapath `fd` holds. A rolling update restarts one node's agent at a time, so it holds at most that node, for as long as its agent takes to start. The taint is the chart's `readyTaint` (`kubectl f install`: the default); `readyTaint: ""` turns this off. Uninstalling removes it from each node whose agent runs to its end; after `helm uninstall` with an agent that was crashlooping, `kubectl taint nodes --all f.einheit.dev/agent-not-ready-` removes what is left.
+
 **A pod deleted without the runtime telling f** (a runtime crash, a node reset) takes its veth with it. `fd` notices the link go and frees the pod's address within a few hundred milliseconds.
 
 ## Upgrading
@@ -606,7 +620,7 @@ $ kubectl f install --platform kind
 
 With Helm: `helm upgrade f oci://ghcr.io/einheitdev/charts/f --version <new> -n kube-system --reuse-values`. With the manifest: apply the new release's `f-cni.yaml`.
 
-The DaemonSet rolls one node at a time, and pods keep their network through it (above). Read the release notes (`docs/RELEASE_v<new>.md`) first: they say what changes.
+The DaemonSet rolls one node at a time, and pods keep their network through it (above). With Helm, wait for it as [§ With Helm](#with-helm) says (`rollout status`, then `kubectl f status --wait`): `--wait` alone does not. Read the release notes (`docs/RELEASE_v<new>.md`) first: they say what changes.
 
 ## Switching CNIs
 

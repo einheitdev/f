@@ -19,6 +19,19 @@ the node; NoExecute also evicts any that were placed before the taint.
 
 Removing a taint the node does not have is nothing, so this is on by
 default and costs nothing where no taint is set (kind, kubeadm).
+
+The same key also guards a node whose agent stops enforcing: a node
+keeps running f's CNI plugin when its agent crashloops, so a pod placed
+there is given an address and comes up Ready, but no agent ever gives
+it its identity, and it is cut off. So the agent puts the taint back,
+with effect NoSchedule (`Remover.hold`), when it starts -- removed again
+by its first pass, seconds later -- and when fd has not answered for
+`FD_GRACE` seconds; and when f-cni-config holds a value it refuses. A
+crash before its first pass leaves it there. NoSchedule keeps new pods
+off the node and evicts none: the pods already there keep running on the
+datapath fd holds. A rolling update restarts one node's agent at a time
+(maxUnavailable: 1), so at most that node is held, for as long as its
+agent takes to start.
 The patch is a JSON Patch that tests the taints it read, so a taint
 another controller adds in between is not lost: a 422 is a lost race,
 retried next pass.
@@ -32,6 +45,13 @@ LOG = logging.getLogger("f-agent.taint")
 DEFAULT_KEY = "f.einheit.dev/agent-not-ready"
 
 PATCH_TYPE = "application/json-patch+json"
+
+# The effect of the taint the agent puts back itself: keeps new pods
+# off, evicts nothing (unlike a node pool's NoExecute).
+HOLD_EFFECT = "NoSchedule"
+
+# Seconds fd may go unanswered before the node is held.
+FD_GRACE = 15.0
 
 def node_path(name):
   """The API path of node `name`."""
@@ -57,6 +77,27 @@ def remove(client, node_name, key=DEFAULT_KEY):
   client.send("PATCH", path, patch, content_type=PATCH_TYPE)
   return True
 
+def add(client, node_name, key=DEFAULT_KEY, effect=HOLD_EFFECT):
+  """Give node `node_name` the taint `key` (value "true", `effect`):
+  True when added, False when the node has a taint of `key` already
+  (whatever its effect). Raises kube.ApiError when the API refuses (422:
+  the taints changed between the read and the patch)."""
+  path = node_path(node_name)
+  obj = client.get(path)
+  taints = (obj.get("spec") or {}).get("taints")
+  if any(t.get("key") == key for t in taints or ()):
+    return False
+  ours = {"key": key, "value": "true", "effect": effect}
+  if taints:
+    patch = [{"op": "test", "path": "/spec/taints", "value": taints},
+             {"op": "replace", "path": "/spec/taints",
+              "value": taints + [ours]}]
+  else:
+    # No taints: the list may be absent, which `test` cannot match.
+    patch = [{"op": "add", "path": "/spec/taints", "value": [ours]}]
+  client.send("PATCH", path, patch, content_type=PATCH_TYPE)
+  return True
+
 class Remover:
   """Removes the taint from this agent's node once, when told the node's
   network is f's; quiet when the node has no such taint."""
@@ -66,6 +107,25 @@ class Remover:
     self.node_name = node_name
     self.key = key
     self.failures = 0
+
+  def hold(self, why):
+    """Put the taint back on the node (NoSchedule) because `why`; the
+    next `update` after the node is f's again removes it. Never raises:
+    a node this cannot reach is logged. True when added now."""
+    if not self.key:
+      return False
+    try:
+      added = add(self.client, self.node_name, self.key)
+    except Exception as exc:  # noqa: BLE001 - best effort, said
+      self.failures += 1
+      LOG.warning("taint: cannot put %s on %s (%s): %s", self.key,
+                  self.node_name, why, exc)
+      return False
+    if added:
+      LOG.warning("taint: put %s:%s on %s: %s; new pods wait until f "
+                  "enforces here again", self.key, HOLD_EFFECT,
+                  self.node_name, why)
+    return added
 
   def wanted(self, taint_keys):
     """Whether the node, by the keys of its taints, still has ours."""

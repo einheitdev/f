@@ -37,6 +37,7 @@ import os
 
 from f_agent import kube
 from f_agent import node
+from f_agent import taint
 
 LOG = logging.getLogger("f-agent.uninstall")
 
@@ -131,7 +132,8 @@ def ask(client, namespace, name):
 
 def pre_stop(client, namespace, name, conf_dir, bin_dir, run_dir,
              node_name="", routes=True, sync_routes=node.sync_routes,
-             remove_tunnel=node.remove_tunnel, remove_wireguard=None):
+             remove_tunnel=node.remove_tunnel, remove_wireguard=None,
+             ready_taint=""):
   """The hook. Returns True when it uninstalled."""
   status, doc = ask(client, namespace, name)
   uninstall, why = decide(status, doc)
@@ -139,6 +141,14 @@ def pre_stop(client, namespace, name, conf_dir, bin_dir, run_dir,
     with node_lock(run_dir):
       _take_away(why, conf_dir, bin_dir, run_dir, node_name, routes,
                  sync_routes, remove_tunnel, remove_wireguard)
+    if ready_taint and node_name:
+      # The node is no longer f's to hold (taint.py): a taint an agent
+      # put back must not outlive f.
+      try:
+        if taint.remove(client, node_name, ready_taint):
+          LOG.info("pre-stop: removed the taint %s", ready_taint)
+      except Exception as exc:  # noqa: BLE001 - best effort on the way out
+        LOG.warning("pre-stop: taint %s: %s", ready_taint, exc)
   else:
     LOG.info("pre-stop: %s; the CNI configuration stays", why)
   with open(os.path.join(run_dir, DECISION), "w", encoding="utf-8") as fh:
