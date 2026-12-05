@@ -197,3 +197,88 @@ def test_a_dns_name_is_no_node():
   k = cluster()
   assert explain.source_node(k, ["example.org"]) is None
   assert explain.source_node(k, ["node", "example.org"]) == "example.org"
+
+def deployment(ns, name, labels):
+  return {"apiVersion": "apps/v1", "kind": "Deployment",
+          "metadata": {"name": name, "namespace": ns},
+          "spec": {"selector": {"matchLabels": labels}}}
+
+def labelled(ns, name, node_name, ip, labels, ready=True, phase="Running"):
+  p = pod(ns, name, node_name, ip)
+  p["metadata"]["labels"] = labels
+  p["status"]["phase"] = phase
+  p["status"]["conditions"] = [{"type": "Ready",
+                                "status": "True" if ready else "False"}]
+  return p
+
+def shop():
+  k = cluster()
+  k.put(deployment("shop", "client", {"app": "client"}))
+  k.put(labelled("shop", "client-7f9-b", "b", "10.244.1.7",
+                 {"app": "client"}))
+  k.put(labelled("shop", "client-7f9-a", "a", "10.244.0.7",
+                 {"app": "client"}, ready=False))
+  k.put(labelled("shop", "client-old", "a", "10.244.0.8",
+                 {"app": "client"}, phase="Succeeded"))
+  k.put(labelled("shop", "web-1", "a", "10.244.0.9", {"app": "web"}))
+  return k
+
+def test_a_workload_is_one_of_its_running_pods_ready_first():
+  # newcomer pass 4, #21: no generated pod name to look up first.
+  k = shop()
+  for words in (["deploy", "shop/client"], ["deploy/shop/client"],
+                ["deployment/shop/client"]):
+    argv, said = explain.resolve_workloads(
+      k, ["--from", *words, "--to", "svc", "shop/web:80/tcp"])
+    assert argv == ["--from", "pod", "shop/client-7f9-b", "--to", "svc",
+                    "shop/web:80/tcp"]
+    assert said == ["--from deployment shop/client: pod "
+                    "shop/client-7f9-b"]
+
+def test_a_workload_as_the_destination_keeps_its_port():
+  k = shop()
+  argv, _said = explain.resolve_workloads(
+    k, ["--from", "pod", "shop/web-1", "--to=deploy/shop/client:80/tcp",
+        "-v"])
+  assert argv == ["--from", "pod", "shop/web-1", "--to", "pod",
+                  "shop/client-7f9-b:80/tcp", "-v"]
+
+def test_pod_slash_and_everything_else_pass_through():
+  k = shop()
+  argv, said = explain.resolve_workloads(
+    k, ["--from", "pod/shop/web-1", "--to", "10.0.0.1:53/udp"])
+  assert argv == ["--from", "pod", "shop/web-1", "--to", "10.0.0.1:53/udp"]
+  assert said == []
+  plain = ["--from=10.0.0.2", "--to", "svc", "a/b:80/tcp", "--json"]
+  assert explain.resolve_workloads(k, plain) == (plain, [])
+
+def test_a_selector_with_expressions_is_kubectls():
+  assert explain._selector({"selector": {
+    "matchLabels": {"app": "x"},
+    "matchExpressions": [
+      {"key": "tier", "operator": "In", "values": ["a", "b"]},
+      {"key": "canary", "operator": "DoesNotExist"}]}}) == (
+        "app=x,tier in (a,b),!canary")
+
+def test_explain_from_a_deployment_runs_on_its_pods_node():
+  k = shop()
+  out, err = io.StringIO(), io.StringIO()
+  rc = cli.main(["explain", "--from", "deploy/shop/client", "--to", "svc",
+                 "shop/web:80/tcp"], out=out, err=err, kube=k)
+  assert rc == 1
+  (_ns, p, argv, _c) = k.execs[0]
+  assert p == "f-b"
+  assert argv[2:5] == ["--from", "pod", "shop/client-7f9-b"]
+  assert err.getvalue() == ("# --from deployment shop/client: pod "
+                            "shop/client-7f9-b\n")
+
+def test_a_workload_without_pods_or_missing_is_refused():
+  k = shop()
+  k.put(deployment("shop", "idle", {"app": "idle"}))
+  for name, why in (("idle", "deployment shop/idle has no running pod"),
+                    ("gone", "no deployment shop/gone")):
+    out, err = io.StringIO(), io.StringIO()
+    rc = cli.main(["explain", "--from", "deploy", f"shop/{name}", "--to",
+                   "10.0.0.1:80/tcp"], out=out, err=err, kube=k)
+    assert rc == 2 and why in err.getvalue()
+    assert not k.execs

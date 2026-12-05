@@ -5,6 +5,7 @@ oracles), and how a refusal is said.
 docs/kubernetes.md, "FirewallPolicy: policy written in FWL".
 """
 
+import dataclasses
 import json
 import logging
 import pathlib
@@ -15,6 +16,7 @@ import pytest
 
 from f_agent import explain
 from f_agent import firewall
+from f_agent import fqdn
 from f_agent import identity as ids
 from f_agent import metrics
 from f_agent import model
@@ -744,6 +746,32 @@ def test_a_stale_node_names_the_firewall_policies():
   assert fw[0]["metadata"]["namespace"] == "default"
   assert fw[0]["involvedObject"]["name"] == "ssh-guard"
   assert "namespace" not in fw[0]["involvedObject"]
+
+def test_a_refusal_event_names_the_policys_uid_for_kubectl_describe():
+  # `kubectl describe firewallpolicy` lists Events of every namespace
+  # with involvedObject.namespace="" and the policy's uid: an Event
+  # without the uid is never shown there (newcomer pass 4, #11).
+  posted = []
+  h = firewall.Health(metrics.AgentStats(), "n1",
+                      post=lambda ns, e: posted.append((ns, e)))
+  reg = firewall.Registry()
+  reg.resolve(cluster(fp()))
+  res = reg.resolve(cluster(fp(tables={"blocklist": []})))
+  h.observe(res, uids={"ssh-guard": "4f1c"})
+  (_ns, ev), = posted
+  assert ev["involvedObject"] == {"apiVersion": "f.einheit.dev/v1alpha1",
+                                  "kind": "FirewallPolicy",
+                                  "name": "ssh-guard", "uid": "4f1c"}
+
+def test_the_policy_keeps_its_uid_from_the_api():
+  p = firewall.FirewallPolicy.from_api({
+    "metadata": {"name": "x", "uid": "u1", "generation": 3},
+    "spec": {"policy": "p"}})
+  assert (p.uid, p.generation) == ("u1", 3)
+  assert p == dataclasses.replace(p, uid="other")
+  q = fqdn.FQDNPolicy.from_api({"metadata": {"namespace": "a", "name": "b",
+                                             "uid": "u2"}, "spec": {}})
+  assert q.uid == "u2"
 
 def test_the_agent_puts_the_registry_in_its_state_dir(tmp_path, caplog):
   from f_agent import agent as agent_mod

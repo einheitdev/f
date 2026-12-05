@@ -8,7 +8,7 @@ How to see what f is doing on each node, why a pod's packet was dropped, and whi
 | why was this packet dropped? | `kubectl f drops` | `drop-events: "on"` ([Seeing drops](#seeing-drops-why-was-this-dropped)) |
 | which connections do pods make, and what allowed them? | `kubectl f flows` | `flow-records: "on"` ([Seeing flows](#seeing-flows-which-connections-pods-make)) |
 | the same, kept in your log store | an OpenTelemetry collector | `flow-otlp-endpoint` ([OpenTelemetry](#seeing-flows-which-connections-pods-make)) |
-| numbers over time, and alerts | Prometheus at `:9890/metrics` on every node | nothing ([Scraping it](#scraping-it), [Alerts](#alerts-worth-having)) |
+| numbers over time, and alerts | Prometheus at `:9890/metrics` on every node | nothing ([Scraping it](#scraping-it), [Dashboards and alerts](#dashboards-and-alerts)) |
 
 ## Status
 
@@ -125,7 +125,7 @@ Every node's f-agent serves the node's metrics at `http://<node address>:9890/me
 
 **Annotations.** The DaemonSet's pods carry `prometheus.io/scrape: "true"`, `prometheus.io/port: "9890"` and `prometheus.io/path: /metrics`, which a Prometheus configured with the usual `kubernetes-pods` job discovers on its own.
 
-**Prometheus Operator.** Nothing in `deploy/k8s/f-cni.yaml` needs the Operator's CRDs, so neither of these is applied by default. A PodMonitor needs nothing else:
+**Prometheus Operator.** Nothing in `deploy/k8s/f-cni.yaml` needs the Operator's CRDs, so neither of these is applied by default. With the chart, *since 0.15*, `--set monitoring.podMonitor.enabled=true` (or `monitoring.serviceMonitor.enabled=true`, which adds the headless Service below) creates one, relabelled so that `instance` is the node's name; kube-prometheus-stack picks up only monitors carrying its release label, so add `--set monitoring.labels.release=<its release>`. By hand, a PodMonitor needs nothing else:
 
 ```yaml
 apiVersion: monitoring.coreos.com/v1
@@ -183,7 +183,7 @@ $ kubectl -n kube-system exec ds/f -c agent -- python3 -c \
     'import urllib.request; print(urllib.request.urlopen("http://127.0.0.1:9890/metrics").read().decode())'
 ```
 
-**The port.** `metrics-port` in the `f-cni-config` ConfigMap moves it (`"0"` turns it off); change the `prometheus.io/port` annotation and the agent's `metrics` containerPort with it. A port the agent cannot bind is logged as an error and the agent carries on without metrics: its work does not depend on them.
+**The port.** `metrics-port` in the `f-cni-config` ConfigMap moves it (`"0"` turns it off). With the chart (`--set-string config.metrics-port=9999`) or `kubectl f install --set metrics-port=9999`, the `prometheus.io/port` annotation, the agent's `metrics` containerPort and the chart's monitors follow on their own. Only with the manifest applied by hand do you change the annotation and the containerPort yourself, with the ConfigMap. A port the agent cannot bind is logged as an error and the agent carries on without metrics: its work does not depend on them.
 
 **The address.** The agent binds every address of the node unless `metrics-address` in the same ConfigMap names one:
 
@@ -199,6 +199,28 @@ data:
 A value the agent cannot use, `"node"` without `F_HOST_IP` or something that is not an IP address, is logged as an error and the node serves no metrics: it does not fall back to every address, which is what the setting is there to prevent. On the command line the setting is `--metrics-address` (env `F_METRICS_ADDRESS`), and `--host-ip` is what `"node"` binds. With the endpoint on the node's address alone, the `127.0.0.1` example above becomes `http://$HOST_IP:9890/metrics` (`kubectl -n kube-system exec ds/f -c agent -- printenv F_HOST_IP`).
 
 **Who may scrape.** The endpoint is unauthenticated and read-only, like the kubelet's and kube-proxy's metrics ports. It says how many pods, Services and policies the cluster has, at `/drops` once drop events are on (below), which pods were refused what, and at `/flows` once flow records are on, which pods connect to which; restrict the node's port 9890 to the monitoring network where that matters, and set `metrics-address` (above) to keep it off the node's other addresses.
+
+## Dashboards and alerts
+
+*Since 0.15* the release carries both, in [`deploy/monitoring/`](../deploy/monitoring):
+
+- **`f-dashboard.json`**, a Grafana dashboard (uid `f-cni`) over every node or the ones picked in its Node variable: health at a glance (nodes reporting, `fd` down, policy stale, FirewallPolicies not enforced, Services not translated, the longest sync age), passes, compiles and load times, drops by namespace, new connections, spoofed frames, Services table use and the translation's events, NAT use and events, conntrack, the fullest tables, endpoints and WireGuard peers. Import it in Grafana (Dashboards, New, Import) and pick the Prometheus data source.
+- **`f-rules.yaml`**, a PrometheusRule: recording rules (`namespace:f_policy_drops:rate5m`, `instance:f_flow_records:rate1m`, `instance:f_service_no_backend:rate5m`, `instance:f_nat_use:ratio`, `instance:f_table_use:ratio`, `table:f_agent_service_table_use:ratio`) and the alerts below, each with `for:`, a `severity` label (`critical`, `warning` or `info`), a summary and a `runbook_url` into [Alert runbooks](#alert-runbooks). `kubectl apply -f deploy/monitoring/f-rules.yaml` with the Operator; without it, its `spec` is a Prometheus rule file.
+
+With the chart:
+
+```
+$ helm upgrade f oci://ghcr.io/einheitdev/charts/f --version <version> \
+    -n kube-system -f values.yaml \
+    --set monitoring.serviceMonitor.enabled=true \
+    --set monitoring.prometheusRule.enabled=true \
+    --set monitoring.dashboards.enabled=true \
+    --set monitoring.labels.release=kube-prometheus-stack
+```
+
+`monitoring.dashboards.enabled` puts the dashboard in a ConfigMap labelled `grafana_dashboard: "1"`, which Grafana's dashboard sidecar (kube-prometheus-stack's default) loads; `monitoring.dashboards.namespace` and `.labels` change where and how. The PodMonitor, ServiceMonitor and PrometheusRule need the Operator's CRDs: without them the install fails and says so rather than leaving them out (`helm template` needs `--api-versions monitoring.coreos.com/v1`). All are off by default.
+
+`deploy/tests/test_monitoring.py` holds both files to the agent's metric catalogue (a panel or an alert on a metric f does not serve fails it), checks the rules and every dashboard query with `promtool` and unit tests four of the alerts.
 
 ## The metrics
 
@@ -287,29 +309,96 @@ Present with `flow-records` on ([Seeing flows](#seeing-flows-which-connections-p
 
 ### Alerts worth having
 
-```
-# A node's agent has not applied the cluster's state to the node for
-# two minutes, or fd does not answer.
-f_agent_last_sync_age_seconds > 120 or f_fd_up == 0
-# The node does not enforce the cluster's NetworkPolicies as written: a
-# compile, a load or a table write was refused, and the node keeps
-# enforcing what it had. Events on the Node and the policies say which.
-f_agent_policy_stale == 1
-# A policy change was refused: the node keeps enforcing the previous one.
-increase(f_agent_compiles_total{result!="ok"}[10m]) > 0
-# Services the node does not translate: a table is at services-max.
-f_agent_services_unprogrammed > 0
-# Connections to a Service with no ready backend.
-rate(f_service_packets_total{event="no_backend"}[5m]) > 0
-# Masquerade refused packets (the table is full, or ports collide).
-increase(f_nat_events_total{event="refused"}[5m]) > 0
-# A pod sends from an address it was not given.
-increase(f_endpoint_spoofed_total[5m]) > 0
-# A namespace's pods are being refused (drop events on).
-sum by (namespace) (rate(f_policy_drops_total[5m])) > 1
-# New connections on a node, recorded or not (flow records on): a
-# scan or a connection storm shows here before anywhere else.
-sum by (instance) (rate(f_flow_records_total[1m])) > 1000
-# Flows are not reaching the collector.
-increase(f_flow_export_total{result!="ok"}[10m]) > 0
-```
+The PrometheusRule in [`deploy/monitoring/f-rules.yaml`](../deploy/monitoring/f-rules.yaml) ([Dashboards and alerts](#dashboards-and-alerts)) has these; each links its runbook below.
+
+| alert | fires when | for | severity |
+|---|---|---|---|
+| [`FAgentNotSyncing`](#fagentnotsyncing) | `f_agent_last_sync_age_seconds > 120`: a node's agent has not applied the cluster's state | 2m | critical |
+| [`FDatapathDown`](#fdatapathdown) | `f_fd_up == 0`: `fd` does not answer | 2m | critical |
+| [`FPolicyStale`](#fpolicystale) | `f_agent_policy_stale == 1`: the node keeps enforcing older NetworkPolicies | 5m | critical |
+| [`FFirewallPolicyNotEnforced`](#ffirewallpolicynotenforced) | `f_agent_firewall_policies{state!="enforced"} > 0` | 5m | warning |
+| [`FPolicyCompileFailed`](#fpolicycompilefailed) | `increase(f_agent_compiles_total{result!="ok"}[10m]) > 0` | 1m | warning |
+| [`FIncrementalTranslationDiffers`](#fincrementaltranslationdiffers) | `increase(f_agent_incremental_checks_total{result="differs"}[30m]) > 0`: a bug | 1m | warning |
+| [`FServicesUnprogrammed`](#fservicesunprogrammed) | `f_agent_services_unprogrammed > 0` | 5m | critical |
+| [`FServiceTableFilling`](#fservicetablefilling) | a Services table would be over 90% full | 15m | warning |
+| [`FTableFilling`](#ftablefilling) | a runtime table is over 90% full | 15m | warning |
+| [`FNatTableFilling`](#fnattablefilling) | the NAT table is over 90% full | 10m | warning |
+| [`FNatRefused`](#fnatrefused) | `increase(f_nat_events_total{event="refused"}[5m]) > 0` | 5m | warning |
+| [`FServiceWithoutBackend`](#fservicewithoutbackend) | pods connect to a Service with no ready backend | 10m | info |
+| [`FEndpointSpoofing`](#fendpointspoofing) | `increase(f_endpoint_spoofed_total[5m]) > 0` | 1m | warning |
+| [`FWireGuardPeerMissing`](#fwireguardpeermissing) | a node has fewer WireGuard peers than the others | 5m | critical |
+| [`FNamespaceDrops`](#fnamespacedrops) | a namespace's pods are refused more than once a second (drop events on) | 15m | info |
+| [`FConnectionStorm`](#fconnectionstorm) | more than 1000 new connections a second on a node (flow records on) | 5m | warning |
+| [`FFlowExportFailing`](#fflowexportfailing) | `increase(f_flow_export_total{result!="ok"}[10m]) > 0` | 10m | warning |
+
+## Alert runbooks
+
+One per alert of [`deploy/monitoring/f-rules.yaml`](../deploy/monitoring/f-rules.yaml); each alert's `runbook_url` points here. `instance` is the node (its name with the chart's monitors, else its address). The first command is almost always `kubectl f status`, which names the node and what is wrong there.
+
+### FAgentNotSyncing
+
+The node's agent has not applied the cluster's state to the node for two minutes: new pods there stay on `init` isolation, NetworkPolicy, FQDNPolicy, FirewallPolicy and Service changes do not reach it. Existing pods keep the policy they had. Look: `kubectl f status`; `kubectl -n kube-system logs <f pod on the node> -c agent --tail 50` (an API it cannot reach, a refused table batch, a crash); `kubectl -n kube-system get pod -o wide -l app.kubernetes.io/name=f` for restarts. Fix the cause the log names; a pod that is stuck can be deleted, and its node keeps its datapath through the restart ([kubernetes.md § Operating](kubernetes.md#operating)).
+
+### FDatapathDown
+
+`fd` did not answer the agent's scrape. The kernel keeps running the last policy `fd` loaded, so traffic flows, but nothing changes: new pods wait in `ContainerCreating`, policy changes wait. Look: `kubectl -n kube-system logs <f pod> -c fd --previous` and `-c fd`; `kubectl describe pod` for the probe's failures. `fd` refuses to start on a node that still runs another CNI's programs and says which.
+
+### FPolicyStale
+
+The node could not put the cluster's NetworkPolicies in force as written: fwl refused the translated policy, `fd` refused to load it, or `fd` refused its tables. It keeps enforcing what it had, and isolation only shrinks meanwhile. Look: the Warning Events `NetworkPolicyStale` on the Node and `...NotEnforced` on each policy (`kubectl describe node <node>`, `kubectl describe networkpolicy -n <ns> <name>`), and the agent's ERROR line. [kubernetes.md § When a policy cannot be enforced](kubernetes.md#when-a-policy-cannot-be-enforced) says what each reason means. Reverting the policy that changed last ends it.
+
+### FFirewallPolicyNotEnforced
+
+A FirewallPolicy is not in force as written on the node: `previous` (its newest version failed its checks or its tests; the last version that passed is in force), `refused` (nothing of it is), or `skipped` (it has uplink blocks and the node has no uplink zone). Look: `kubectl describe firewallpolicy <name>` (the `FirewallPolicyRefused` Event names the node and the reason), `kubectl f status` (column FIREWALL), and `kubectl f policy test <file>` on the policy as applied. [kubernetes.md § When a FirewallPolicy is refused](kubernetes.md#when-a-firewallpolicy-is-refused).
+
+### FPolicyCompileFailed
+
+A compile or load of the node's policy failed in the last ten minutes (`result` says which). The node keeps the previous policy; if it lasts, [FPolicyStale](#fpolicystale) follows. Look: the agent's log around the failure (the compiler's or `fd`'s message). A compile happens only when the node's settings, the address families or the Services' features change, so the last such change is the likely cause.
+
+### FIncrementalTranslationDiffers
+
+The agent's incremental translation of a change disagreed with a full translation of the cluster. The agent has already corrected itself (it translates whole until the engine is rebuilt), so nothing is wrong on the node now, but it is a bug in f. Report it with the agent's ERROR line, which says what differed.
+
+### FServicesUnprogrammed
+
+A Services table on the node is at `services-max` and the newest Services are not translated there: connections to them fail. Each has a Warning Event `NotTranslated`. Fix: raise `services-max` in `f-cni-config` (with the chart, `--set-string config.services-max=<n>`) and let the agents restart, or remove Services. [kubernetes.md § Services](kubernetes.md#services).
+
+### FServiceTableFilling
+
+The Services tables would be over 90% full with every Service in them: the warning before [FServicesUnprogrammed](#fservicesunprogrammed). Raise `services-max` before the cluster grows into it.
+
+### FTableFilling
+
+One of `fd`'s runtime tables (`table` names it: the pods' identities, a policy table, a FirewallPolicy's own) is over 90% full. A full table refuses writes, and the node's policy goes stale. Look: `kubectl -n kube-system exec <f pod> -c fd -- einheit-f show tables`. A FirewallPolicy's table is sized by the policy; the agent's own grow with the cluster.
+
+### FNatTableFilling
+
+The masquerade's translation table is over 90% full on the node. When it is full, new connections out of the cluster are refused (`f_nat_events_total{event="table_full"}`). Look for a pod opening connections out of the cluster at a high rate (`kubectl f flows`, with flow records on), or connections that never close.
+
+### FNatRefused
+
+The masquerade dropped packets rather than misdeliver them: the table was full, or no port was free for a destination. Look: `f_nat_events_total` by event on the dashboard, and [FNatTableFilling](#fnattablefilling).
+
+### FServiceWithoutBackend
+
+Pods on the node connect to a Service with no ready backend; each such connection is refused with an ICMP unreachable. Usually the application's problem, not f's: `kubectl get endpointslices -A` for a Service with no ready endpoints, or a client configured for a Service that is gone.
+
+### FEndpointSpoofing
+
+A pod sent frames from an address it was not given (`src4`, `src6`), ARP for another address (`arp`), or neither IP nor ARP (`l2`), and its veth's source check dropped them. Find the pod: `kubectl -n kube-system exec <f pod> -c fd -- einheit-f show endpoints` and the per-endpoint counters. A pod running its own network stack (a VPN, a bridge) can trip it legitimately; anything else is worth a look.
+
+### FWireGuardPeerMissing
+
+With `encryption: wireguard`, the node has fewer peers than the other nodes do: some node has not published its key, or this node has not picked it up. Pods on the two cannot reach each other. Look: `kubectl f status` (column WIREGUARD), the agent's log (it names the node without a key), and `kubectl get node <node> -o jsonpath='{.metadata.annotations}'` for `f.einheit.dev/wireguard-public-key`. [kubernetes.md § Encryption between nodes](kubernetes.md#encryption-between-nodes).
+
+### FNamespaceDrops
+
+NetworkPolicy (or a FirewallPolicy) refuses more than one packet a second of a namespace's pods, for 15 minutes. Often intended; sometimes a policy that forgot DNS or a new client. Look: `kubectl f drops --in <namespace>` names both ends and the policies ([Seeing drops](#seeing-drops-why-was-this-dropped)).
+
+### FConnectionStorm
+
+Pods on the node open more than 1000 new connections a second: a scan, a retry loop, or a client without connection reuse. Look: `kubectl f flows --node <node>` with flow records on ([Seeing flows](#seeing-flows-which-connections-pods-make)).
+
+### FFlowExportFailing
+
+Flow records do not reach the OTLP collector at `flow-otlp-endpoint` (`result`: `failed` the collector refused or did not answer, `dropped` the queue was full). Check the collector is up and reachable from the node's own network (the agent runs on the host network, without cluster DNS).

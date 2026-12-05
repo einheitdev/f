@@ -26,6 +26,13 @@ from kubectl_f import versions
 
 SELECTOR = "app.kubernetes.io/name=f"
 
+# f's CRDs. Deleting one deletes every policy of its kind; the chart
+# marks them `keep` so `helm uninstall` leaves them, and a `helm
+# rollback` to 0.13's chart, which had no such annotation, takes the
+# annotation away again (newcomer pass 4, #2).
+CRDS = ("firewallpolicies.f.einheit.dev", "fqdnpolicies.f.einheit.dev")
+KEEP = "helm.sh/resource-policy"
+
 def _tag(image):
   return render.split_image(image or "")[1] or image or ""
 
@@ -105,6 +112,35 @@ def node_row(node, pod, doc, error, encryption):
       row["problems"].append("the node publishes no WireGuard key")
   return row
 
+def unkept_crds(kube, names=CRDS):
+  """A warning when an f CRD that a Helm release owns lacks
+  `helm.sh/resource-policy: keep`, so that `helm uninstall` would delete
+  it and every policy of its kind; None when every one has it, when
+  none is Helm's, or when the CRDs cannot be read."""
+  bare = []
+  for name in names:
+    try:
+      crd = kube.get("customresourcedefinition", name)
+    except kube_mod.KubectlError:
+      # Not allowed to read CRDs: nothing to say, not a problem.
+      return None
+    if crd is None:
+      continue
+    md = crd.get("metadata") or {}
+    ann = md.get("annotations") or {}
+    lab = md.get("labels") or {}
+    helm = ("meta.helm.sh/release-name" in ann
+            or lab.get("app.kubernetes.io/managed-by") == "Helm")
+    if helm and ann.get(KEEP) != "keep":
+      bare.append(name)
+  if not bare:
+    return None
+  return (f"WARNING: CRD {', '.join(bare)} belongs to a Helm release but "
+          f"lacks {KEEP}: keep (a `helm rollback` to a 0.13 chart removes "
+          f"it), so `helm uninstall` would delete it and every policy of "
+          f"its kind. Put it back: kubectl annotate crd {' '.join(bare)} "
+          f"{KEEP}=keep")
+
 def collect(kube, namespace=render.NAMESPACE, workers=16):
   """The report: {"installed", "encryption", "nodes": [row], "problems"
   (cluster-wide)}."""
@@ -141,6 +177,9 @@ def collect(kube, namespace=render.NAMESPACE, workers=16):
     problems.append("the nodes run different versions of f: "
                     + ", ".join(sorted(running)))
   notes = [w for w in (versions.skew(v) for v in sorted(running)) if w]
+  unkept = unkept_crds(kube)
+  if unkept:
+    notes.append(unkept)
   return {"installed": True, "encryption": encryption, "config": config,
           "nodes": rows, "problems": problems, "notes": notes}
 

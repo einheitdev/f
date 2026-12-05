@@ -72,6 +72,8 @@ class FQDNPolicy:
   namespace: str
   name: str
   spec: dict
+  # For an Event's involvedObject (`kubectl describe` matches by uid).
+  uid: str = dataclasses.field(default="", compare=False)
 
   @property
   def key(self):
@@ -83,7 +85,8 @@ class FQDNPolicy:
     """From the API object."""
     meta = obj.get("metadata", {})
     return cls(namespace=meta.get("namespace", "default"),
-               name=meta.get("name", ""), spec=obj.get("spec") or {})
+               name=meta.get("name", ""), spec=obj.get("spec") or {},
+               uid=meta.get("uid", "") or "")
 
 
 def parse_pattern(text):

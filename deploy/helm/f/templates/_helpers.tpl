@@ -7,12 +7,21 @@ fails the install instead of being ignored by the agent.
 api-host api-port socket-lb nodeports nodeport-mode nodeport-acceleration masquerade cluster-cidrs masquerade6 routing encryption wireguard-port routes mtu ipv6 pod-cidr-pool pod-cidr-size proxy-healthz metrics-port metrics-address drop-events flow-records flow-sample flow-otlp-endpoint services-max dns-service dns-upstream fqdn-ttl-min fqdn-ttl-max
 {{- end }}
 
+{{/* An image by digest when one is given, else by tag. */}}
+{{- define "f.imageRef" -}}
+{{- if .digest -}}
+{{ .repository }}@{{ .digest }}
+{{- else -}}
+{{ .repository }}:{{ .tag | default .appVersion }}
+{{- end -}}
+{{- end }}
+
 {{- define "f.image" -}}
-{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}
+{{ include "f.imageRef" (merge (dict "appVersion" .Chart.AppVersion) .Values.image) }}
 {{- end }}
 
 {{- define "f.compilerImage" -}}
-{{ .Values.compilerImage.repository }}:{{ .Values.compilerImage.tag | default .Chart.AppVersion }}
+{{ include "f.imageRef" (merge (dict "appVersion" .Chart.AppVersion) .Values.compilerImage) }}
 {{- end }}
 
 {{/* The agent's metrics port: the ConfigMap's, else 9890. */}}

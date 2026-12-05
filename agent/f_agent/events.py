@@ -14,6 +14,20 @@ from f_agent import kube
 
 LOG = logging.getLogger("f-agent.events")
 
+def reference(api_version, kind, name, namespace=None, uid=""):
+  """An Event's involvedObject for an object, as `kubectl describe`
+  looks it up: by kind, name, namespace ("" for a cluster-scoped
+  object, left out here) and uid. An Event without the object's uid is
+  listed by `kubectl get events` but never shown by `describe`.
+  A Node's uid is its name, as the kubelet's Events say it (describe
+  asks for both)."""
+  ref = {"apiVersion": api_version, "kind": kind, "name": name}
+  if namespace:
+    ref["namespace"] = namespace
+  if uid:
+    ref["uid"] = uid
+  return ref
+
 class Recorder:
   """Posts Warning Events through `client` (kube.Client)."""
 

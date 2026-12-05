@@ -10,4 +10,8 @@ You will get an acknowledgement within a few days. Fixes are released as a new v
 
 ## Supported versions
 
-Security fixes go into the next release. Only the latest release is supported; upgrade to it to get a fix.
+Security fixes go into the next release. Only the latest release is supported; upgrade to it to get a fix. Support is best effort: f is pre-1.0, and fixes are not backported to older minor releases ([docs/kubernetes.md § Compatibility and support](docs/kubernetes.md#compatibility-and-support)).
+
+## Security posture
+
+What f runs privileged on each node and why, its capabilities, host paths and RBAC, the network port it opens, and what is and is not signed: [docs/security.md](docs/security.md).

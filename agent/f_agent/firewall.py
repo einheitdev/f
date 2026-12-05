@@ -70,6 +70,7 @@ import re
 import sys
 import tempfile
 
+from f_agent import events
 from f_agent import labels
 
 LOG = logging.getLogger("f-agent.firewall")
@@ -129,6 +130,9 @@ class FirewallPolicy:
   name: str
   spec: dict
   generation: int = 0
+  # For an Event's involvedObject: `kubectl describe` finds a cluster-
+  # scoped object's Events by uid (and an empty namespace).
+  uid: str = dataclasses.field(default="", compare=False)
 
   @property
   def key(self):
@@ -142,7 +146,8 @@ class FirewallPolicy:
     spec = obj.get("spec")
     return cls(name=meta.get("name", ""),
                spec=spec if isinstance(spec, dict) else {},
-               generation=int(meta.get("generation") or 0))
+               generation=int(meta.get("generation") or 0),
+               uid=meta.get("uid", "") or "")
 
 def digest(spec):
   """A spec, as one comparable string: what a check is cached by."""
@@ -847,10 +852,12 @@ class Health:
     # (name, digest, reason) said.
     self.said = set()
 
-  def observe(self, resolution, skipped=None):
+  def observe(self, resolution, skipped=None, uids=None):
     """One pass. `skipped`: {name: why} of the policies in force that
-    this node's policy left out (translate.Plan.firewall_skipped)."""
+    this node's policy left out (translate.Plan.firewall_skipped);
+    `uids`: {name: the object's uid}, for the Event's reference."""
     skipped = skipped or {}
+    uids = uids or {}
     counts = {"enforced": 0, "previous": 0, "refused": 0, "skipped": 0}
     for name, st in sorted(resolution.status.items()):
       state = "skipped" if name in skipped else st.state
@@ -872,21 +879,24 @@ class Health:
       LOG.error("firewall: FirewallPolicy %s is refused on node %s: %s; "
                 "%s", name, self.node_name, why, tail)
       self._event(name, "Warning", "FirewallPolicyRefused",
-                  f"f-agent on node {self.node_name}: {why}; {tail}.")
+                  f"f-agent on node {self.node_name}: {why}; {tail}.",
+                  uid=uids.get(name, ""))
     live = {n: s.digest for n, s in resolution.status.items()}
     self.said = {m for m in self.said if live.get(m[0]) == m[1]}
     for state, n in counts.items():
       self.stats.set("firewall_policies", n, state=state)
 
-  def _event(self, name, kind, reason, message):
+  def _event(self, name, kind, reason, message, uid=""):
     if self.post is None:
       return
     stamp = self.now()
+    # A cluster-scoped object's Events live in `default`; `kubectl
+    # describe firewallpolicy` finds them by the policy's uid.
     event = {
       "apiVersion": "v1", "kind": "Event",
       "metadata": {"generateName": f"{name}.", "namespace": "default"},
-      "involvedObject": {"apiVersion": f"{GROUP}/{VERSION}", "kind": KIND,
-                         "name": name},
+      "involvedObject": events.reference(f"{GROUP}/{VERSION}", KIND, name,
+                                         uid=uid),
       "type": kind, "reason": reason, "message": message[:1024],
       "source": {"component": "f-agent", "host": self.node_name},
       "reportingComponent": "f-agent",

@@ -11,7 +11,10 @@ $ kubectl f explain --from pod web/web-1 --to svc db/db:5432/tcp
 $ kubectl f explain --from pod web/batch --to pod db/db-0:5432/tcp -v
 $ kubectl f explain --from pod web/web-1 --to 203.0.113.9:443/tcp --json
 $ kubectl f explain --node n2 --from 198.51.100.1 --to pod db/db-0:5432/tcp
+$ kubectl f explain --from deploy/web/batch --to sts/db/db:5432/tcp
 ```
+
+*Since 0.15*, with `kubectl f`, either end may name a workload instead of a pod: `deploy/NS/NAME` or `deploy NS/NAME`, and the same with `sts`, `ds`, `rs` and `job` (or their long names). `kubectl f` picks one running pod of it, a ready one first, asks about that pod, and says which on standard error (`# --from deployment web/batch: pod web/batch-7d9f6-x2k4q`). The pods of a workload share their template's labels, so the same NetworkPolicies usually apply to each (a policy that selects by a per-pod label, such as a StatefulSet's pod name, does not: name the pod then); the node, and so which hooks are read rather than modelled, is that pod's. `pod/NS/NAME` works as `pod NS/NAME`.
 
 Without `kubectl f`, the same command runs in the agent's container on the node you want answered from:
 

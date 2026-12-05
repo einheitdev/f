@@ -11,6 +11,11 @@ runs the agent's explain there with the arguments as given.
 (docs/simulate.md): what would happen, and which policy would decide,
 with FirewallPolicies proposed in local files (`--policy FILE`), which
 go to the agent on its standard input.
+
+Either end may also name a workload -- `deploy NS/NAME`,
+`deploy/NS/NAME`, and the same for statefulsets, daemonsets,
+replicasets and jobs -- which is resolved here to one running pod of it
+(`resolve_workloads`): the agent is asked about that pod.
 """
 
 import ipaddress
@@ -33,15 +38,128 @@ DESCRIPTIONS = {
   "it: the agent on the node the packet leaves runs fwl's interpreter "
   "over every hook the packet would meet, against that node's running "
   "policy and tables and a model of the other nodes'. Exit 0 when it "
-  "is allowed, 1 when not, 2 when the question cannot be answered.",
+  "is allowed, 1 when not, 2 when the question cannot be answered. "
+  "Either end may name a workload (deploy/NS/NAME, or sts, ds, rs, "
+  "job): one of its running pods stands for it.",
   "simulate": "What would happen to a packet, and which policy would "
   "decide, with the cluster's policies as they are or with "
   "FirewallPolicies proposed in local files (--policy FILE, sent to the "
   "agent) or left out (--without NAME). Asked of the agent on the node "
-  "the packet leaves; no packet is sent.",
+  "the packet leaves; no packet is sent. Either end may name a "
+  "workload (deploy/NS/NAME, or sts, ds, rs, job).",
 }
 NODE_OPTION = ("  --node NODE           ask the agent on this node (default: "
                "the node the\n                        packet leaves)")
+
+# The workload kinds --from and --to may name, as kubectl spells them,
+# by the resource kubectl gets.
+WORKLOADS = {
+  "deploy": "deployment", "deployment": "deployment",
+  "deployments": "deployment",
+  "sts": "statefulset", "statefulset": "statefulset",
+  "statefulsets": "statefulset",
+  "ds": "daemonset", "daemonset": "daemonset", "daemonsets": "daemonset",
+  "rs": "replicaset", "replicaset": "replicaset",
+  "replicasets": "replicaset",
+  "job": "job", "jobs": "job",
+}
+
+def _end(words):
+  """(kind, "NS/NAME", the rest of the word after the name) when `words`
+  (an end's words) name a workload or say `pod/NS/NAME`; else None."""
+  if not words:
+    return None
+  if len(words) >= 2 and words[0] in WORKLOADS:
+    kind, thing = WORKLOADS[words[0]], words[1]
+  else:
+    head, sep, thing = words[0].partition("/")
+    if not sep or thing.count("/") < 1:
+      return None
+    if head == "pod":
+      kind = "pod"
+    elif head in WORKLOADS:
+      kind = WORKLOADS[head]
+    else:
+      return None
+  # NS/NAME[:PORT/PROTO]: the port belongs to the end, not the name.
+  name, colon, port = thing.partition(":")
+  return kind, name, colon + port
+
+def _selector(spec):
+  """A workload's label selector as `kubectl -l` takes it."""
+  sel = spec.get("selector") or {}
+  terms = [f"{k}={v}" for k, v in sorted(
+    (sel.get("matchLabels") or {}).items())]
+  for e in sel.get("matchExpressions") or ():
+    key, op, values = e.get("key"), e.get("operator"), e.get("values") or ()
+    if op == "In":
+      terms.append(f"{key} in ({','.join(values)})")
+    elif op == "NotIn":
+      terms.append(f"{key} notin ({','.join(values)})")
+    elif op == "Exists":
+      terms.append(key)
+    elif op == "DoesNotExist":
+      terms.append(f"!{key}")
+  return ",".join(terms)
+
+def _ready(pod):
+  return any(c.get("type") == "Ready" and c.get("status") == "True"
+             for c in (pod.get("status") or {}).get("conditions") or ())
+
+def workload_pod(kube, kind, ns, name):
+  """The name of one running pod of workload `kind` `ns/name`, a ready
+  one first; LookupError when there is no such workload or no such
+  pod."""
+  obj = kube.get(kind, name, ns)
+  if obj is None:
+    raise LookupError(f"no {kind} {ns}/{name}")
+  selector = _selector(obj.get("spec") or {})
+  if not selector:
+    raise LookupError(f"{kind} {ns}/{name} selects no pods; name one "
+                      f"with pod NS/NAME")
+  pods = [p for p in kube.items("pods", ns, selector)
+          if (p.get("status") or {}).get("phase") == "Running"
+          and not p["metadata"].get("deletionTimestamp")]
+  if not pods:
+    raise LookupError(f"{kind} {ns}/{name} has no running pod")
+  pods.sort(key=lambda p: (not _ready(p), p["metadata"]["name"]))
+  return pods[0]["metadata"]["name"]
+
+def resolve_workloads(kube, argv):
+  """`argv` with each --from / --to that names a workload (or says
+  `pod/NS/NAME`) made `pod NS/POD`, and a line for each workload saying
+  which pod stands for it. LookupError when a workload has no pod."""
+  out, said = [], []
+  i = 0
+  while i < len(argv):
+    a = argv[i]
+    if a.startswith(("--from=", "--to=")):
+      flag, _, first = a.partition("=")
+      words, j = [first], i + 1
+    elif a in ("--from", "--to"):
+      flag, words, j = a, [], i + 1
+    else:
+      out.append(a)
+      i += 1
+      continue
+    while j < len(argv) and not argv[j].startswith("--"):
+      words.append(argv[j])
+      j += 1
+    end = _end(words)
+    if end is None:
+      out += argv[i:j]
+      i = j
+      continue
+    kind, thing, port = end
+    ns, _, name = thing.partition("/")
+    if kind != "pod":
+      pod = workload_pod(kube, kind, ns, name)
+      said.append(f"{flag} {kind} {thing}: pod {ns}/{pod}")
+      name = pod
+    rest = words[2:] if words[0] in WORKLOADS else words[1:]
+    out += [flag, "pod", f"{ns}/{name}{port}", *rest]
+    i = j
+  return out, said
 
 def source_words(argv):
   """The words after --from, up to the next option."""
@@ -185,6 +303,14 @@ def run(kube, argv, out, err, namespace=render.NAMESPACE, node=None,
       print(f"kubectl f simulate: {exc}", file=err)
       return 2
   wants_help = any(a in HELP for a in argv)
+  if not wants_help:
+    try:
+      argv, said = resolve_workloads(kube, argv)
+    except LookupError as exc:
+      print(f"kubectl f {command}: {exc}", file=err)
+      return 2
+    for line in said:
+      print(f"# {line}", file=err, flush=True)
   node = node or (None if wants_help
                   else source_node(kube, source_words(argv)))
   found = agent_pod(kube, node, namespace)

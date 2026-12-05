@@ -264,24 +264,29 @@ spec:
     - name: v1alpha1
       served: true
       storage: true
-      # `kubectl get firewallpolicies`: where each applies, and its
-      # tests. Whether a node put it in force: kubectl f status.
+      # `kubectl get firewallpolicies`: its version (the generation,
+      # which every change to the spec raises) and age; with -o wide,
+      # where it applies. Whether each node put it in force: kubectl f
+      # status, and the FirewallPolicyRefused Events that `kubectl
+      # describe firewallpolicy` shows.
       additionalPrinterColumns:
+        - name: Version
+          type: integer
+          description: The spec's generation; every change raises it.
+          jsonPath: .metadata.generation
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
         - name: Pods
           type: string
+          priority: 1
           description: The labels its podSelector matches.
           jsonPath: .spec.podSelector.matchLabels
         - name: Nodes
           type: string
+          priority: 1
           description: The labels its nodeSelector matches (none is every node).
           jsonPath: .spec.nodeSelector.matchLabels
-        - name: Tests
-          type: string
-          description: Its own .pkt tests, which must pass.
-          jsonPath: .spec.tests[*].name
-        - name: Age
-          type: date
-          jsonPath: .metadata.creationTimestamp
       schema:
         openAPIV3Schema:
           type: object
@@ -649,7 +654,10 @@ spec:
         # allowed IPs; the kernel's filter on the device, which has no
         # address of its own, would drop a NodePort flow another node
         # sends on to a pod here. Privileged: /proc/sys is read-only
-        # otherwise, and the agent's container stays unprivileged.
+        # otherwise, and the agent's container stays unprivileged. Here
+        # so that an edit of the ConfigMap above can turn encryption on;
+        # `kubectl f install` and the chart leave it out unless
+        # encryption is on (docs/security.md).
         - name: wireguard
           image: ghcr.io/einheitdev/f-compiler:0.15.0-dev
           imagePullPolicy: IfNotPresent
