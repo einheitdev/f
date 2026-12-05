@@ -69,6 +69,16 @@ def test_drops_from_every_node_merged_by_time():
   assert argv == ["f-agent", "drops", "--json", "-n", "50", "--namespace",
                   "demo"]
 
+def test_a_drop_of_a_pod_not_yet_labelled_says_init():
+  ev = drop(1, 100.0, direction="egress", policies=[], init=True,
+            namespace="demo", pod="client", hook="tc_ingress",
+            where="sent by demo/client")
+  assert drops.refused_by(ev) == "init: demo/client not yet labelled"
+  assert drops.refused_by({**ev, "pod": ""}) == (
+    "init: a new pod not yet labelled")
+  # An agent before 0.14 says nothing of init: its line is as it was.
+  assert drops.refused_by(drop(1, 100.0)) == "policy demo/web-only"
+
 def test_drops_off_says_how_with_the_running_release():
   k = cluster(answering({}, code=1, err="f-agent drops: drop events are "
                         "off on this node; set drop-events\n"))

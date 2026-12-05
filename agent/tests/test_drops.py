@@ -11,6 +11,7 @@ from f_agent import agent
 from f_agent import drops
 from f_agent import fdctl
 from f_agent import firewall
+from f_agent import fqdn
 from f_agent import identity as ids
 from f_agent import metrics
 from f_agent import model
@@ -137,6 +138,92 @@ def test_a_rule_of_no_check_falls_back_to_the_endpoints_pod():
   ev = drops.explain(event("default drop", "10.244.1.10", "1.1.1.1"), d)
   assert ev["direction"] == "other"
   assert (ev["namespace"], ev["pod"], ev["policies"]) == ("web", "fe", [])
+
+def test_a_link_local_source_is_said_sent_by_the_veths_pod():
+  # The pod's own link-local address is no pod's in the directory: the
+  # pod is the one whose veth dropped it, and the line says so rather
+  # than `sent by a pod`.
+  d = drops.Directory(cluster(), RECORDS)
+  ev = drops.explain(event(EGRESS_RULE, "fe80::2", "ff02::2", family=6,
+                           proto="icmp6"), d)
+  assert (ev["namespace"], ev["pod"]) == ("web", "fe")
+  assert ev["where"] == "sent by web/fe"
+  ev = drops.explain(event(INGRESS_RULE, "::", "ff02::1:ff00:a",
+                           hook="tc_egress", family=6), d)
+  assert ev["where"] == "delivered to web/fe"
+
+def test_an_fqdn_policy_isolating_the_source_is_named():
+  c = cluster()
+  c.fqdn_policies["web/to-example"] = fqdn.FQDNPolicy(
+    "web", "to-example", {"podSelector": {"matchLabels": {"app": "fe"}},
+                          "egress": [{"names": ["example.com"]}]})
+  c.fqdn_policies["web/other"] = fqdn.FQDNPolicy(
+    "web", "other", {"podSelector": {"matchLabels": {"app": "be"}},
+                     "egress": [{"names": ["example.org"]}]})
+  d = drops.Directory(c, RECORDS)
+  ev = drops.explain(event(EGRESS_RULE, "10.244.1.10", "10.244.2.11"), d)
+  assert ev["policies"] == ["lock-fe", "FQDNPolicy to-example"]
+  # An FQDNPolicy is egress only.
+  ev = drops.explain(event(INGRESS_RULE, "10.244.2.11", "10.244.1.10",
+                           hook="tc_egress"), d)
+  assert ev["policies"] == ["all", "allow-be"]
+
+def test_a_pod_only_fqdn_policy_isolates_is_not_policy_dash():
+  # Before: `policy web/-`, as if nothing isolated it.
+  c = cluster()
+  del c.policies["web/lock-fe"]
+  c.fqdn_policies["web/to-example"] = fqdn.FQDNPolicy(
+    "web", "to-example", {"podSelector": {"matchLabels": {"app": "fe"}},
+                          "egress": [{"names": ["example.com"]}]})
+  ev = drops.explain(event(EGRESS_RULE, "10.244.1.10", "192.0.2.1"),
+                     drops.Directory(c, RECORDS))
+  assert drops.refused_by(ev) == "policy web/FQDNPolicy to-example"
+
+@pytest.mark.parametrize("rule,hook", [(EGRESS_RULE, "tc_ingress"),
+                                       (INGRESS_RULE, "tc_egress")])
+def test_a_pod_not_yet_labelled_is_init_not_its_policies(rule, hook):
+  # web/fe has policies both ways, but when the packet was dropped its
+  # veth still carried `init`: f's own isolation of a new pod, which no
+  # policy is the cause of.
+  d = drops.Directory(cluster(), RECORDS)
+  ev = drops.explain(event(rule, "::", "ff02::1:ff00:a", hook=hook,
+                           ident=ids.INIT, family=6, proto="icmp6"), d)
+  assert ev["init"] is True
+  assert ev["policies"] == []
+  assert (ev["namespace"], ev["pod"]) == ("web", "fe")
+  assert ev["check"] == drops.INIT_CHECK
+  assert drops.refused_by(ev) == "init: web/fe not yet labelled"
+  assert drops.policy_label(ev) == "init"
+
+def test_init_is_read_only_where_the_endpoint_is_the_subject():
+  # At the sender's check of the destination's ingress, the record's
+  # identity is the sender's, so it says nothing of the destination.
+  d = drops.Directory(cluster(), RECORDS)
+  ev = drops.explain(event(INGRESS_AT_SENDER, "10.244.2.11", "10.244.1.10",
+                           ident=ids.INIT), d)
+  assert ev["init"] is False
+  assert ev["policies"] == ["all", "allow-be"]
+  # And a labelled pod is not init.
+  ev = drops.explain(event(EGRESS_RULE, "10.244.1.10", "10.244.2.11"), d)
+  assert ev["init"] is False
+
+def test_a_new_pod_the_agent_has_no_record_of_yet():
+  ev = drops.explain(event(EGRESS_RULE, "::", "ff02::1:ff00:a",
+                           endpoint="fnew", ident=ids.INIT, family=6),
+                     drops.Directory(cluster(), RECORDS))
+  assert drops.refused_by(ev) == "init: a new pod not yet labelled"
+  assert ev["where"] == "sent by a pod"
+
+def test_init_drops_are_counted_as_init():
+  ev = event(EGRESS_RULE, "::", "ff02::1:ff00:a", ident=ids.INIT,
+             family=6)
+  w = drops.DropWatcher(FakeFd([{"enabled": True, "events": [ev],
+                                 "next": 1, "stats": {}}]))
+  w.update(cluster(), RECORDS)
+  w.poll()
+  assert ('f_policy_drops_total{direction="egress",namespace="web",'
+          'policy="init",rule="tc_ingress/1"} 1') in metrics.render(
+            w.samples())
 
 def test_a_line_names_both_ends_and_the_policy():
   d = drops.Directory(cluster(), RECORDS)

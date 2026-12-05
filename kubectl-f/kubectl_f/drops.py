@@ -74,6 +74,11 @@ def refused_by(ev):
         text += "; learned table " + ", ".join(learned)
       text += ")"
     return text
+  if ev.get("init"):
+    # A pod not yet labelled by its node's agent (agents since 0.14).
+    pod = (f"{ev.get('namespace')}/{ev['pod']}" if ev.get("pod")
+           else "a new pod")
+    return f"init: {pod} not yet labelled"
   by = ",".join(ev.get("policies") or ()) or "-"
   return f"policy {ev.get('namespace') or '-'}/{by}"
 
