@@ -72,12 +72,21 @@ default and always pass.
 {{- end }}
 {{- end }}
 
+{{/* An image by digest when one is given, else by tag. */}}
+{{- define "f.imageRef" -}}
+{{- if .digest -}}
+{{ .repository }}@{{ .digest }}
+{{- else -}}
+{{ .repository }}:{{ .tag | default .appVersion }}
+{{- end -}}
+{{- end }}
+
 {{- define "f.image" -}}
-{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}
+{{ include "f.imageRef" (merge (dict "appVersion" .Chart.AppVersion) .Values.image) }}
 {{- end }}
 
 {{- define "f.compilerImage" -}}
-{{ .Values.compilerImage.repository }}:{{ .Values.compilerImage.tag | default .Chart.AppVersion }}
+{{ include "f.imageRef" (merge (dict "appVersion" .Chart.AppVersion) .Values.compilerImage) }}
 {{- end }}
 
 {{/* The agent's metrics port: the ConfigMap's, else 9890. */}}

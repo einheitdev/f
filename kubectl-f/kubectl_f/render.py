@@ -65,14 +65,34 @@ def find(objects, kind, name):
       return o
   raise KeyError(f"{kind}/{name} is not in the manifest")
 
+# The init container only `encryption: wireguard` needs, and the only
+# privileged one in the compiler image: the manifest has it (it exits at
+# once there without encryption, and an edit of the ConfigMap by hand
+# may turn encryption on), `render` and the chart only with encryption.
+WIREGUARD_INIT = "wireguard"
+
+def without_wireguard_init(spec, config):
+  """Drop the `wireguard` init container from a pod `spec` unless
+  `config` (f-cni-config's data) turns encryption on."""
+  if config.get("encryption") == "wireguard":
+    return
+  spec["initContainers"] = [c for c in spec.get("initContainers", [])
+                            if c["name"] != WIREGUARD_INIT]
+
 def _containers(spec):
   return spec.get("initContainers", []) + spec.get("containers", [])
 
 def _is_compiler(image):
   return image.rsplit(":", 1)[0].endswith("f-compiler")
 
+def split_digest(ref):
+  """(the reference without its digest, the digest or "")."""
+  name, sep, digest = ref.partition("@")
+  return (name, digest) if sep else (ref, "")
+
 def split_image(ref):
-  """(repository, tag) of an image reference."""
+  """(repository, tag) of an image reference; a digest is left out."""
+  ref = split_digest(ref)[0]
   repo, sep, tag = ref.rpartition(":")
   if not sep or "/" in tag:
     return ref, ""
@@ -97,6 +117,7 @@ def render(settings, objects=None):
   ds = find(out, "DaemonSet", DAEMONSET)
   pod = ds["spec"]["template"]
   spec = pod["spec"]
+  without_wireguard_init(spec, data)
   for c in _containers(spec):
     if settings.compiler_image and _is_compiler(c["image"]):
       c["image"] = settings.compiler_image
@@ -135,8 +156,12 @@ def helm_values(settings):
                    ("compilerImage", settings.compiler_image)):
     if ref:
       repo, tag = split_image(ref)
+      digest = split_digest(ref)[1]
       values[key] = {"repository": repo}
-      if tag:
+      # The chart renders repository@digest when a digest is given.
+      if digest:
+        values[key]["digest"] = digest
+      elif tag:
         values[key]["tag"] = tag
   if settings.cni_bin_dir != CNI_BIN_DIR:
     values["cniBinDir"] = settings.cni_bin_dir

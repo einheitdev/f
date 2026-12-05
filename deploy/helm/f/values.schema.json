@@ -1,0 +1,653 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "title": "f",
+  "description": "The chart's values. Fixed shapes refuse an unknown key, so a typo fails the install; f-cni-config's values are checked by templates/_helpers.tpl (f.checkConfig), from agent/f_agent/configspec.py.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "global": {
+      "type": "object"
+    },
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tag": {
+          "type": "string"
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^(sha256:[0-9a-f]+)?$"
+        },
+        "pullPolicy": {
+          "type": "string",
+          "enum": [
+            "Always",
+            "IfNotPresent",
+            "Never"
+          ]
+        }
+      }
+    },
+    "compilerImage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tag": {
+          "type": "string"
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^(sha256:[0-9a-f]+)?$"
+        },
+        "pullPolicy": {
+          "type": "string",
+          "enum": [
+            "Always",
+            "IfNotPresent",
+            "Never"
+          ]
+        }
+      }
+    },
+    "imagePullSecrets": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "name"
+        ]
+      }
+    },
+    "config": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "api-host": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config api-host: an address or a name the node's resolver knows (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "api-port": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config api-port: a port from 1 to 65535 (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "socket-lb": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config socket-lb: \"0\" or \"1\" (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "nodeports": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config nodeports: \"0\" or \"1\" (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "nodeport-mode": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config nodeport-mode: snat or dsr (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "nodeport-acceleration": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config nodeport-acceleration: off or xdp (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "masquerade": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config masquerade: \"0\" or \"1\" (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "cluster-cidrs": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config cluster-cidrs: comma-separated address ranges (10.96.0.0/12,fd00::/108) (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "masquerade6": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config masquerade6: \"0\" or \"1\" (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "routing": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config routing: native or tunnel (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "encryption": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config encryption: none or wireguard (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "wireguard-port": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config wireguard-port: a port from 1 to 65535 (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "routes": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config routes: \"0\" or \"1\" (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "mtu": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config mtu: a number from 576 to 65535 (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "ipv6": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config ipv6: \"0\" or \"1\" (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "pod-cidr-pool": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config pod-cidr-pool: an IPv4 range (10.244.0.0/16) (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "pod-cidr-size": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config pod-cidr-size: a prefix length from 1 to 30 (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "proxy-healthz": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config proxy-healthz: a port (0: off) from 0 to 65535 (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "metrics-port": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config metrics-port: a port (0: off) from 0 to 65535 (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "metrics-address": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config metrics-address: node or an address (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "drop-events": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config drop-events: on, off, or a rate a second from 1 to 1000000 (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "flow-records": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config flow-records: on, off, or a rate a second from 1 to 1000000 (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "flow-sample": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config flow-sample: a number from 1 to 1000000 (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "flow-otlp-endpoint": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config flow-otlp-endpoint: an http:// or https:// URL (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "services-max": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config services-max: a number from 1 to 1048576 (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "dns-service": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config dns-service: namespace/name of a Service (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "dns-upstream": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config dns-upstream: comma-separated addresses or prefixes (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "fqdn-ttl-min": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config fqdn-ttl-min: seconds from 1 to 2147483647 (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "fqdn-ttl-max": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config fqdn-ttl-max: seconds from 1 to 2147483647 (templates/_helpers.tpl f.checkConfig checks the value)"
+        },
+        "log-level": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "description": "f-cni-config log-level: trace, debug, info, warn or error (templates/_helpers.tpl f.checkConfig checks the value)"
+        }
+      }
+    },
+    "flowRecords": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "rate": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ]
+        },
+        "sample": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ]
+        },
+        "otlpEndpoint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "cniBinDir": {
+      "type": "string",
+      "minLength": 1
+    },
+    "cniConfDir": {
+      "type": "string",
+      "minLength": 1
+    },
+    "readyTaint": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tolerations": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "object"
+      }
+    },
+    "nodeSelector": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "affinity": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "priorityClassName": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "updateStrategy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "RollingUpdate",
+            "OnDelete"
+          ]
+        },
+        "rollingUpdate": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "maxUnavailable": {
+              "type": [
+                "integer",
+                "string"
+              ]
+            },
+            "maxSurge": {
+              "type": [
+                "integer",
+                "string"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "podLabels": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "podAnnotations": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "serviceAccount": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "annotations": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "fd": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "agent": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "init": {
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      }
+    },
+    "extraEnv": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "fd": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "required": [
+              "name"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "agent": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "required": [
+              "name"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "extraArgs": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "agent": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "extraVolumes": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "object"
+      }
+    },
+    "extraVolumeMounts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "fd": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "mountPath"
+            ]
+          }
+        },
+        "agent": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "mountPath"
+            ]
+          }
+        }
+      }
+    },
+    "monitoring": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "labels": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "interval": {
+          "type": "string"
+        },
+        "podMonitor": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
+        "serviceMonitor": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
+        "prometheusRule": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
+        "dashboards": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "namespace": {
+              "type": "string"
+            },
+            "labels": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

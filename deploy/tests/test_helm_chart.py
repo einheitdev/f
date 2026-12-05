@@ -89,13 +89,46 @@ def test_the_values_name_every_configmap_key_and_no_other():
 
 @needs_helm
 def test_default_values_render_the_manifest():
-  # The manifest's objects as kubectl f applies them: every f-cni-config
-  # key in the data, "" for the default (render.render).
+  # The manifest less the wireguard init container, which the chart
+  # renders only with encryption (below): what `kubectl f install`
+  # applies with no settings.
   _rc, out, _err = template()
   assert_same(yaml.safe_load_all(out), render.render(render.Settings()))
 
+def _init_names(objects):
+  ds = render.find(list(objects), "DaemonSet", render.DAEMONSET)
+  return [c["name"] for c in ds["spec"]["template"]["spec"][
+    "initContainers"]]
+
+def test_only_the_wireguard_init_container_is_left_out_without_encryption():
+  manifest = render.load()
+  assert _init_names(manifest) == ["install-cni", "mount-bpffs",
+                                   "wireguard", "bootstrap"]
+  plain = render.render(render.Settings())
+  assert _init_names(plain) == ["install-cni", "mount-bpffs", "bootstrap"]
+  ds = render.find(manifest, "DaemonSet", render.DAEMONSET)
+  render.without_wireguard_init(ds["spec"]["template"]["spec"], {})
+  data = render.find(plain, "ConfigMap", render.CONFIGMAP)["data"]
+  assert all(data.pop(k) == "" for k in render.CONFIG_KEYS)
+  assert manifest == plain
+  wg = render.render(render.Settings(config={"encryption": "wireguard"}))
+  assert "wireguard" in _init_names(wg)
+
+@needs_helm
+def test_the_privileged_wireguard_init_runs_only_with_encryption():
+  # newcomer pass 4, #14: no privileged compiler-image container on a
+  # cluster that does not encrypt.
+  _rc, out, _err = template()
+  assert "wireguard" not in _init_names(yaml.safe_load_all(out))
+  _rc, out, _err = template("--set-string", "config.encryption=wireguard")
+  assert _init_names(yaml.safe_load_all(out)) == [
+    "install-cni", "mount-bpffs", "wireguard", "bootstrap"]
+
 def test_render_adds_nothing_to_the_manifest_but_the_empty_keys():
-  plain = by_identity(render.load())
+  manifest = render.load()
+  ds = render.find(manifest, "DaemonSet", render.DAEMONSET)
+  render.without_wireguard_init(ds["spec"]["template"]["spec"], {})
+  plain = by_identity(manifest)
   rendered = by_identity(render.render(render.Settings()))
   key = ("ConfigMap", "kube-system", "f-cni-config")
   data = rendered[key]["data"]
@@ -206,7 +239,8 @@ def test_another_namespace_is_refused():
 @needs_helm
 def test_an_unknown_setting_is_refused():
   rc, _out, err = template("--set-string", "config.rotes=0", check=False)
-  assert rc != 0 and "config.rotes" in err
+  # values.schema.json refuses it before the templates would.
+  assert rc != 0 and "'/config'" in err and "'rotes'" in err
 
 @needs_helm
 def test_tolerations_and_resources_are_values():
@@ -311,3 +345,190 @@ def test_the_crds_are_kept_by_helm_and_upgraded_with_the_chart():
     "firewallpolicies.f.einheit.dev", "fqdnpolicies.f.einheit.dev"]
   for o in crds:
     assert o["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
+
+def _daemonset(out):
+  return by_identity(yaml.safe_load_all(out))[("DaemonSet", "kube-system",
+                                              render.DAEMONSET)]
+
+def _container(pod_spec, name):
+  return next(c for c in pod_spec["initContainers"] + pod_spec["containers"]
+              if c["name"] == name)
+
+@needs_helm
+def test_the_platform_teams_values():
+  # newcomer pass 4, #12: what a platform team sets on any DaemonSet.
+  _rc, out, _err = template(
+    "--set", "imagePullSecrets[0].name=reg",
+    "--set", "podAnnotations.team=net",
+    "--set", "podLabels.cost-centre=k8s",
+    "--set", "updateStrategy.rollingUpdate.maxUnavailable=10%",
+    "--set", "affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuring"
+    "Execution.nodeSelectorTerms[0].matchExpressions[0].key=pool",
+    "--set", "affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuring"
+    "Execution.nodeSelectorTerms[0].matchExpressions[0].operator=Exists",
+    "--set", "serviceAccount.annotations.owner=platform",
+    "--set", "extraEnv.agent[0].name=HTTPS_PROXY",
+    "--set", "extraEnv.agent[0].value=http://proxy:3128",
+    "--set", "extraEnv.fd[0].name=TZ",
+    "--set", "extraEnv.fd[0].value=UTC",
+    "--set", "extraArgs.agent[0]=--verify-incremental=10",
+    "--set", "extraVolumes[0].name=ca",
+    "--set", "extraVolumes[0].configMap.name=ca-bundle",
+    "--set", "extraVolumeMounts.agent[0].name=ca",
+    "--set", "extraVolumeMounts.agent[0].mountPath=/etc/ssl/extra",
+    "--set", "extraVolumeMounts.fd[0].name=ca",
+    "--set", "extraVolumeMounts.fd[0].mountPath=/etc/ssl/extra",
+    "--set", "resources.agent.limits.memory=1Gi",
+    "--set", "resources.init.requests.cpu=10m")
+  objects = by_identity(yaml.safe_load_all(out))
+  ds = objects[("DaemonSet", "kube-system", "f")]
+  pod = ds["spec"]["template"]
+  spec = pod["spec"]
+  assert spec["imagePullSecrets"] == [{"name": "reg"}]
+  assert pod["metadata"]["annotations"]["team"] == "net"
+  assert "f.einheit.dev/config-hash" in pod["metadata"]["annotations"]
+  assert pod["metadata"]["labels"] == {"app.kubernetes.io/name": "f",
+                                       "cost-centre": "k8s"}
+  assert ds["spec"]["updateStrategy"] == {
+    "type": "RollingUpdate", "rollingUpdate": {"maxUnavailable": "10%"}}
+  terms = spec["affinity"]["nodeAffinity"][
+    "requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
+  assert terms == [{"matchExpressions": [{"key": "pool",
+                                          "operator": "Exists"}]}]
+  sa = objects[("ServiceAccount", "kube-system", "f-agent")]
+  assert sa["metadata"]["annotations"] == {"owner": "platform"}
+  agent, fd = _container(spec, "agent"), _container(spec, "fd")
+  assert agent["env"][-1] == {"name": "HTTPS_PROXY",
+                              "value": "http://proxy:3128"}
+  assert agent["args"] == ["--verify-incremental=10"]
+  assert fd["env"][-1] == {"name": "TZ", "value": "UTC"}
+  assert spec["volumes"][-1] == {"name": "ca",
+                                 "configMap": {"name": "ca-bundle"}}
+  for c in (agent, fd):
+    assert c["volumeMounts"][-1] == {"name": "ca",
+                                     "mountPath": "/etc/ssl/extra"}
+  assert agent["resources"]["limits"] == {"memory": "1Gi"}
+  for c in spec["initContainers"]:
+    assert c["resources"] == {"requests": {"cpu": "10m"}}, c["name"]
+
+@needs_helm
+def test_images_by_digest():
+  _rc, out, _err = template("--set", "image.digest=sha256:aaa",
+                            "--set", "compilerImage.digest=sha256:bbb")
+  spec = _daemonset(out)["spec"]["template"]["spec"]
+  assert _container(spec, "fd")["image"] == "ghcr.io/einheitdev/f@sha256:aaa"
+  assert _container(spec, "agent")["image"] == (
+    "ghcr.io/einheitdev/f-compiler@sha256:bbb")
+  _rc, out, _err = template("--set", "image.tag=1.2.3")
+  spec = _daemonset(out)["spec"]["template"]["spec"]
+  assert _container(spec, "fd")["image"] == "ghcr.io/einheitdev/f:1.2.3"
+
+MONITORING = REPO / "deploy" / "monitoring"
+OPERATOR = ("--api-versions", "monitoring.coreos.com/v1")
+
+def test_the_chart_ships_deploy_monitorings_files():
+  # One copy: the chart's files/monitoring is deploy/monitoring.
+  linked = CHART / "files" / "monitoring"
+  assert linked.is_symlink()
+  assert linked.resolve() == MONITORING.resolve()
+
+@needs_helm
+def test_monitoring_is_off_by_default():
+  _rc, out, _err = template(*OPERATOR)
+  kinds = {o["kind"] for o in yaml.safe_load_all(out) if o}
+  assert not kinds & {"PodMonitor", "ServiceMonitor", "PrometheusRule"}
+  assert ("ConfigMap", "kube-system", "f-dashboard") not in by_identity(
+    yaml.safe_load_all(out))
+
+@needs_helm
+def test_monitoring_objects_as_values():
+  _rc, out, _err = template(
+    *OPERATOR, "--set", "monitoring.serviceMonitor.enabled=true",
+    "--set", "monitoring.podMonitor.enabled=true",
+    "--set", "monitoring.prometheusRule.enabled=true",
+    "--set", "monitoring.dashboards.enabled=true",
+    "--set", "monitoring.dashboards.namespace=grafana",
+    "--set", "monitoring.labels.release=kps",
+    "--set-string", "config.metrics-port=9999")
+  objs = by_identity(yaml.safe_load_all(out))
+  rule = objs[("PrometheusRule", "kube-system", "f")]
+  shipped = yaml.safe_load((MONITORING / "f-rules.yaml").read_text())
+  assert rule["spec"] == shipped["spec"]
+  assert rule["metadata"]["labels"] == {"app.kubernetes.io/name": "f",
+                                        "release": "kps"}
+  sm = objs[("ServiceMonitor", "kube-system", "f")]
+  assert sm["metadata"]["labels"]["release"] == "kps"
+  (ep,) = sm["spec"]["endpoints"]
+  assert ep["port"] == "metrics" and ep["interval"] == "30s"
+  assert ep["relabelings"] == [{
+    "sourceLabels": ["__meta_kubernetes_pod_node_name"],
+    "targetLabel": "instance"}]
+  svc = objs[("Service", "kube-system", "f-metrics")]
+  assert svc["spec"]["clusterIP"] == "None"
+  assert svc["spec"]["ports"][0]["port"] == 9999
+  pm = objs[("PodMonitor", "kube-system", "f")]
+  assert pm["spec"]["podMetricsEndpoints"][0]["port"] == "metrics"
+  cm = objs[("ConfigMap", "grafana", "f-dashboard")]
+  assert cm["metadata"]["labels"]["grafana_dashboard"] == "1"
+  assert json.loads(cm["data"]["f-dashboard.json"]) == json.loads(
+    (MONITORING / "f-dashboard.json").read_text())
+
+@needs_helm
+def test_monitoring_without_the_operator_says_so():
+  for value in ("serviceMonitor", "podMonitor", "prometheusRule"):
+    rc, _out, err = template("--set", f"monitoring.{value}.enabled=true",
+                             check=False)
+    assert rc != 0 and "monitoring.coreos.com/v1" in err, value
+  # The dashboard needs no Operator.
+  template("--set", "monitoring.dashboards.enabled=true")
+
+@needs_helm
+def test_a_monitor_of_metrics_that_are_off_is_refused():
+  rc, _out, err = template(*OPERATOR,
+                           "--set", "monitoring.podMonitor.enabled=true",
+                           "--set-string", "config.metrics-port=0",
+                           check=False)
+  assert rc != 0 and "metrics-port" in err
+
+def schema():
+  return json.loads((CHART / "values.schema.json").read_text())
+
+def test_the_schema_names_every_value_and_configmap_key():
+  values = yaml.safe_load((CHART / "values.yaml").read_text())
+  props = schema()["properties"]
+  assert set(values) <= set(props)
+  assert tuple(props["config"]["properties"]) == render.CONFIG_KEYS
+  for key in ("image", "compilerImage", "updateStrategy", "resources",
+              "extraEnv", "extraArgs", "extraVolumeMounts", "monitoring",
+              "serviceAccount", "flowRecords", "config"):
+    assert props[key]["additionalProperties"] is False, key
+    assert set(values[key]) <= set(props[key]["properties"]), key
+
+@needs_helm
+@pytest.mark.parametrize("args, where", [
+  (("--set", "imagePullSecret[0].name=reg"), "'imagePullSecret'"),
+  (("--set", "image.tg=x"), "'/image'"),
+  (("--set", "compilerImage.pullPolicy=Sometimes"), "/compilerImage"),
+  (("--set", "updateStrategy.type=Recreate"), "/updateStrategy"),
+  (("--set", "resources.agnet.requests.cpu=1"), "'/resources'"),
+  (("--set", "extraArgs.agent[0]=1"), "/extraArgs"),
+  (("--set", "monitoring.serviceMonitor.enable=true"), "serviceMonitor"),
+  (("--set", "monitoring.dashboards.enabled=yes"), "dashboards"),
+  (("--set", "podLabels.a=1"), "/podLabels"),
+  (("--set", "imagePullSecrets[0].nam=reg"), "imagePullSecrets")])
+def test_the_schema_refuses_a_typo(args, where):
+  rc, _out, err = template(*args, check=False)
+  assert rc != 0 and "schema" in err and where in err, err
+
+@needs_helm
+def test_the_schema_takes_the_documented_values():
+  rc, _out, err = template(
+    "--set", "imagePullSecrets[0].name=reg",
+    "--set-string", "image.digest=sha256:" + "a" * 64,
+    "--set", "updateStrategy.rollingUpdate.maxUnavailable=10%",
+    "--set", "updateStrategy.rollingUpdate.maxSurge=0",
+    "--set", "extraArgs.agent[0]=--verify-incremental=10",
+    "--set", "monitoring.dashboards.enabled=true",
+    "--set-string", "monitoring.labels.release=prom",
+    "--set", "config.mtu=1450", check=False)
+  assert rc == 0, err

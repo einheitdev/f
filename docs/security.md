@@ -1,0 +1,92 @@
+# f's security posture on Kubernetes
+
+What f runs on each node, with which privileges and why; what it may do through the Kubernetes API; what it exposes on the network; and what you can and cannot verify about the images. This is the page a security review asks for first. It describes the DaemonSet as `deploy/k8s/f-cni.yaml`, the Helm chart and `kubectl f install` render it (*since 0.15*; the three are held to each other by `deploy/tests/test_helm_chart.py`). How to report a vulnerability, and which versions get fixes: [SECURITY.md](../SECURITY.md).
+
+In short: f is a CNI and a datapath, so like every CNI it runs privileged on every node, on the host network, as root. What it does not need, it does not take: the agent, which talks to the API, runs with two capabilities and no privilege escalation; RBAC is read-only except for its own Node, Events and two ConfigMaps; the one network port it opens is read-only and can be bound to one address or turned off. The images are not yet signed and carry no SBOM.
+
+## The pod
+
+One DaemonSet, `kube-system/f`, one pod per node, every node: it tolerates every taint (`operator: Exists`), because a node has no pod network until f has run on it.
+
+| | value | why |
+|---|---|---|
+| `hostNetwork` | `true` | f configures the node's own network: it attaches to the uplink, adds routes and devices, and its metrics port is the node's |
+| `dnsPolicy` | `Default` | the node's resolver: `api-host` may be a name to resolve before the cluster's DNS works |
+| `priorityClassName` | `system-node-critical` | evicting it leaves the node without a working CNI |
+| `serviceAccountName` | `f-agent`, token mounted | the agent and its init containers read the API (RBAC below); `fd` does not use the token |
+
+## Each container
+
+Five containers, in two images: `ghcr.io/einheitdev/f` (`fd`, `f-cni`, no compiler) and `ghcr.io/einheitdev/f-compiler` (`f-agent`, the compiler it runs, `kubectl-f`).
+
+| container | image | runs as | privileges | why |
+|---|---|---|---|---|
+| `install-cni` (init) | f | root | none beyond root | copies `f-cni` (and `loopback`, where the node has none) into the node's CNI plugin directory; root to write there |
+| `mount-bpffs` (init) | f | root | `privileged` | mounts a BPF filesystem on the node's `/sys/fs/bpf` where there is none, shared back to the node (Bidirectional), so pinned maps outlive the pod. Mounting needs `CAP_SYS_ADMIN` and Bidirectional propagation needs a privileged container |
+| `wireguard` (init) | f-compiler | root | `privileged` | only with `encryption: wireguard` (below): makes the WireGuard device and turns reverse-path filtering off on it alone, which writes `/proc/sys/net`, read-only in an unprivileged container |
+| `bootstrap` (init) | f-compiler | root | `allowPrivilegeEscalation: false`, every capability dropped | compiles the empty starting policy into the node's state directory, so `fd` has a bundle to load at its first start |
+| `fd` | f | root | `privileged` | the datapath: loads BPF programs and maps and attaches them to every pod's veth, the uplink and the node's cgroup (`CAP_BPF`, `CAP_NET_ADMIN`, `CAP_PERFMON`, `CAP_SYS_RESOURCE`), writes `net.ipv4.ip_forward`, and needs Bidirectional propagation for the BPF filesystem ([container.md](container.md)) |
+| `agent` | f-compiler | root | `allowPrivilegeEscalation: false`; every capability dropped but `NET_ADMIN` and `DAC_OVERRIDE` | watches the API and drives `fd`. `NET_ADMIN`: routes to other nodes' pods, the VXLAN and WireGuard devices and their rules. Root and `DAC_OVERRIDE`: `fd`'s control socket is `0600` root, and the CNI configuration and plugin directories are root's. It loads no BPF itself: `fd` is the only writer of the maps |
+
+**The `wireguard` init container.** It is the only privileged container in the compiler image. *Since 0.15* the chart and `kubectl f install` render it only when `encryption: wireguard` is set, so a cluster without encryption runs no privileged compiler-image container. The manifest `deploy/k8s/f-cni.yaml` still has it, so that turning encryption on by editing its ConfigMap keeps working; there, without encryption, it exits at once having done nothing. Through 0.14 every install had it.
+
+**What runs as root.** Every container: f's work is the node's network. Two of them (`bootstrap`, `agent`) cannot gain privileges and hold at most two capabilities; three (`mount-bpffs`, `wireguard`, `fd`) are privileged.
+
+**Not set:** `readOnlyRootFilesystem` (the agent compiles into `/tmp`, an `emptyDir`, and `fd` writes its state through hostPath; neither writes its own image's filesystem, but this is not enforced), seccomp and AppArmor profiles beyond the runtime's default (privileged containers run unconfined).
+
+## Host paths
+
+| node path | mounted in | access | what for |
+|---|---|---|---|
+| `/sys/fs/bpf` | `mount-bpffs`, `fd` | read-write, Bidirectional | the BPF filesystem: f's pins under `/sys/fs/bpf/f` |
+| `/sys/fs/cgroup` | `fd` (at `/host/sys/fs/cgroup`) | read-write | the node's cgroup v2 root, where `fd` attaches the socket-level Services programs |
+| `/var/lib/f` | `bootstrap`, `fd`, `agent` | read-write | f's state: compiled bundles, table files, the WireGuard private key (`/var/lib/f/wireguard/private.key`, `0600`) |
+| `/run/f` | `fd`, `agent` | read-write | `fd`'s control socket (`0600` root), which `f-cni` on the node uses |
+| `/opt/cni/bin` (`cniBinDir`) | `install-cni`, `agent` | read-write | the `f-cni` plugin, put in place at start and removed on uninstall |
+| `/etc/cni/net.d` (`cniConfDir`) | `agent` | read-write | f's CNI configuration, `05-f.conflist` |
+
+Anyone root on a node can drive `fd` through `/run/f/control.sock`, as they could drive any CNI's agent; nothing off the node can.
+
+## Through the Kubernetes API
+
+The ServiceAccount `kube-system/f-agent` has one ClusterRole and one Role (`deploy/k8s/f-cni.yaml` says why each rule is there):
+
+| resource | verbs | scope | what for |
+|---|---|---|---|
+| pods, namespaces, nodes, services | get, list, watch | cluster | what policy and Services translation read |
+| endpointslices (`discovery.k8s.io`) | get, list, watch | cluster | Service backends |
+| networkpolicies (`networking.k8s.io`) | get, list, watch | cluster | NetworkPolicy |
+| fqdnpolicies, firewallpolicies (`f.einheit.dev`) | get, list, watch | cluster | f's own policies |
+| daemonsets (`apps`) | get | cluster | the preStop hook asks whether its own DaemonSet is being deleted (an uninstall) or not (an update) |
+| nodes | patch | cluster | the node's not-ready taint removed, and on its own Node the WireGuard key, DSR and handoff annotations and (EKS) the podCIDR from `pod-cidr-pool` |
+| events | create | cluster | Warning Events on what a node cannot enforce |
+| configmaps | create | `kube-system` | the identity numbering and pod-CIDR pool ConfigMaps, made on first use |
+| configmaps `f-identities`, `f-pod-cidrs` | get, update | `kube-system`, by name | the identity numbering and the pod-CIDR pool, by compare-and-swap |
+| configmap `f-identities` | list, watch | `kube-system`, by name | every agent follows the numbering |
+
+No Secrets, no writes to any workload, policy or Service. Two rules are broader than their use, because RBAC cannot narrow them: `patch nodes` applies to every Node, not only the agent's own, and `create configmaps` to any name in `kube-system`. A stolen agent token can therefore relabel or taint any Node, publish a WireGuard key for another node (the Node object is WireGuard's trust root: [kubernetes-internals.md § Encryption between nodes](kubernetes-internals.md#encryption-between-nodes)) and create ConfigMaps in `kube-system`. Cilium's agent holds the equivalent rights on its CiliumNode objects.
+
+`kubectl f` runs as you, with your kubeconfig, and needs what its commands do: `install` and `uninstall` create and delete the objects above (cluster-admin in practice); `status`, `drops`, `flows`, `explain` read and `exec` into the f pods.
+
+## On the network
+
+| port | where | open by default | what |
+|---|---|---|---|
+| TCP 9890 (`metrics-port`) | every node address (`metrics-address`) | yes | the agent's `/metrics`, `/status`, and with drop events or flow records on `/drops` and `/flows`: read-only, unauthenticated, like the kubelet's and kube-proxy's metrics ports. They say how many pods, Services and policies exist, which pods were refused what, and which pods connect to which. `metrics-address: "node"` keeps it off the node's other interfaces, `"127.0.0.1"` off the network, `metrics-port: "0"` turns it off ([observability.md § Who may scrape](observability.md#scraping-it)) |
+| UDP 8472 | node to node | with `routing: tunnel` | VXLAN, unencrypted and unauthenticated as any VXLAN overlay; a node accepts the identity a packet carries only when its outer source is the node its inner source belongs to. Keep it to the nodes' network |
+| UDP 51871 (`wireguard-port`) | node to node | with `encryption: wireguard` | WireGuard: encrypted and authenticated per node |
+| `proxy-healthz` | every node address | no | kube-proxy's `/healthz` answered without kube-proxy, for a cloud load balancer's health check |
+
+f opens nothing else. NodePorts and LoadBalancer addresses are the Services you create.
+
+## Supply chain
+
+What is there, and what is not yet:
+
+- **Images:** `ghcr.io/einheitdev/f` and `ghcr.io/einheitdev/f-compiler`, amd64 and arm64, and `docker.io/kruskowski/f` (`<version>` and `<version>-compiler`), built by the `release` workflow (`.github/workflows/release.yml`) with `ci/build.py image` from the tagged commit. Each carries BuildKit's SLSA provenance attestation (`https://slsa.dev/provenance/v1`, buildx's default, minimal mode), which records how it was built: `docker buildx imagetools inspect ghcr.io/einheitdev/f:<version> --format '{{ json .Provenance }}'`.
+- **Not signed:** there is no cosign (or other) signature on the images or on the chart, so nothing proves an image came from the workflow beyond the registry's own access control.
+- **No SBOM** is attached to the images.
+- **Release files:** the GitHub release carries the `.deb`, the tarball, the fwl wheel, the chart and a `SHA256SUMS` over them, which is not signed: it detects a damaged download, not a substituted one.
+- **The chart:** `oci://ghcr.io/einheitdev/charts/f`, pushed by the same workflow, unsigned.
+
+Until signatures exist, pin what you run by digest: the chart's `image.digest` and `compilerImage.digest` (*since 0.15*), or `kubectl f install --image <repo>@sha256:...`, with the digests you have reviewed. Signing the images and the chart with cosign keyless from the release workflow, and attaching an SBOM (`docker buildx build --sbom=true`), are planned and not done.

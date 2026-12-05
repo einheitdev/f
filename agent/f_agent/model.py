@@ -229,6 +229,9 @@ class Policy:
   namespace: str
   name: str
   spec: dict
+  # For an Event's involvedObject, which `kubectl describe` matches by
+  # uid; not part of what the policy says.
+  uid: str = dataclasses.field(default="", compare=False)
 
   @property
   def key(self):
@@ -240,7 +243,8 @@ class Policy:
     """From a networking.k8s.io/v1 NetworkPolicy object."""
     meta = obj.get("metadata", {})
     return cls(namespace=meta.get("namespace", "default"),
-               name=meta.get("name", ""), spec=obj.get("spec", {}) or {})
+               name=meta.get("name", ""), spec=obj.get("spec", {}) or {},
+               uid=meta.get("uid", "") or "")
 
 @dataclasses.dataclass(frozen=True)
 class ServicePort:

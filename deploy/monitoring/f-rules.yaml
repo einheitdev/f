@@ -1,0 +1,248 @@
+# f's recording rules and alerts, for the Prometheus Operator. Every
+# alert has a runbook in docs/observability.md, "Alert runbooks";
+# deploy/tests/test_monitoring.py checks the expressions with promtool
+# and that every metric they read is one f-agent serves.
+#
+#   kubectl apply -f deploy/monitoring/f-rules.yaml
+#
+# or the chart's monitoring.prometheusRule.enabled. A Prometheus without
+# the Operator takes `spec` as a rule file. kube-prometheus-stack selects
+# rules by its release label: add it under metadata.labels (the chart's
+# monitoring.labels).
+#
+# `instance` is the scrape target: the node's address, or its name with
+# the chart's PodMonitor or ServiceMonitor, which relabel it.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: f
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: f
+spec:
+  groups:
+    - name: f.records
+      rules:
+        - record: namespace:f_policy_drops:rate5m
+          expr: sum by (namespace) (rate(f_policy_drops_total[5m]))
+        - record: instance:f_flow_records:rate1m
+          expr: sum by (instance) (rate(f_flow_records_total[1m]))
+        - record: instance:f_service_no_backend:rate5m
+          expr: >-
+            sum by (instance)
+            (rate(f_service_packets_total{event="no_backend"}[5m]))
+        - record: instance:f_nat_use:ratio
+          expr: >-
+            max by (instance, family)
+            (f_nat_entries / (f_nat_capacity > 0))
+        - record: instance:f_table_use:ratio
+          expr: >-
+            max by (instance, table)
+            (f_table_entries / (f_table_capacity > 0))
+        - record: table:f_agent_service_table_use:ratio
+          expr: >-
+            max by (table)
+            (f_agent_service_table_wanted / (f_agent_service_table_size > 0))
+    - name: f.alerts
+      rules:
+        - alert: FAgentNotSyncing
+          expr: f_agent_last_sync_age_seconds > 120
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: >-
+              f-agent on {{ $labels.instance }} has not applied the
+              cluster's state for {{ $value | humanizeDuration }}.
+            description: >-
+              New pods, NetworkPolicy and Service changes do not reach
+              this node. kubectl f status says why.
+            runbook_url: https://github.com/einheitdev/f/blob/master/docs/observability.md#fagentnotsyncing
+        - alert: FDatapathDown
+          expr: f_fd_up == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: fd does not answer on {{ $labels.instance }}.
+            description: >-
+              The node keeps the last policy it loaded, but nothing on
+              it changes: new pods wait, policy changes wait.
+            runbook_url: https://github.com/einheitdev/f/blob/master/docs/observability.md#fdatapathdown
+        - alert: FPolicyStale
+          expr: f_agent_policy_stale == 1
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: >-
+              {{ $labels.instance }} does not enforce the cluster's
+              NetworkPolicies as written.
+            description: >-
+              A compile, a load or a table write was refused; the node
+              keeps enforcing what it had. Events on the Node and the
+              policies say which.
+            runbook_url: https://github.com/einheitdev/f/blob/master/docs/observability.md#fpolicystale
+        - alert: FFirewallPolicyNotEnforced
+          expr: f_agent_firewall_policies{state!="enforced"} > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: >-
+              {{ $value }} FirewallPolicies are {{ $labels.state }} on
+              {{ $labels.instance }}, not enforced as written.
+            description: >-
+              kubectl describe firewallpolicy shows the
+              FirewallPolicyRefused Event with the reason.
+            runbook_url: https://github.com/einheitdev/f/blob/master/docs/observability.md#ffirewallpolicynotenforced
+        - alert: FPolicyCompileFailed
+          expr: increase(f_agent_compiles_total{result!="ok"}[10m]) > 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: >-
+              A policy compile or load failed on {{ $labels.instance }}
+              ({{ $labels.result }}).
+            description: >-
+              The node keeps enforcing the previous policy. The agent's
+              log has the compiler's or fd's message.
+            runbook_url: https://github.com/einheitdev/f/blob/master/docs/observability.md#fpolicycompilefailed
+        - alert: FIncrementalTranslationDiffers
+          expr: >-
+            increase(f_agent_incremental_checks_total{result="differs"}[30m])
+            > 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: >-
+              f-agent's incremental translation disagreed with a full
+              one on {{ $labels.instance }}.
+            description: >-
+              A bug in f: the agent has corrected itself by translating
+              the whole cluster. Report it with the agent's log.
+            runbook_url: https://github.com/einheitdev/f/blob/master/docs/observability.md#fincrementaltranslationdiffers
+        - alert: FServicesUnprogrammed
+          expr: f_agent_services_unprogrammed > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: >-
+              {{ $value }} Services are not translated on
+              {{ $labels.instance }}: a Services table is full.
+            description: Raise services-max in f-cni-config.
+            runbook_url: https://github.com/einheitdev/f/blob/master/docs/observability.md#fservicesunprogrammed
+        - alert: FServiceTableFilling
+          expr: table:f_agent_service_table_use:ratio > 0.9
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: >-
+              The Services table {{ $labels.table }} would be
+              {{ $value | humanizePercentage }} full.
+            description: >-
+              Past 100% the newest Services are not translated. Raise
+              services-max in f-cni-config.
+            runbook_url: https://github.com/einheitdev/f/blob/master/docs/observability.md#fservicetablefilling
+        - alert: FTableFilling
+          expr: instance:f_table_use:ratio > 0.9
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: >-
+              Table {{ $labels.table }} on {{ $labels.instance }} is
+              {{ $value | humanizePercentage }} full.
+            runbook_url: https://github.com/einheitdev/f/blob/master/docs/observability.md#ftablefilling
+        - alert: FNatTableFilling
+          expr: instance:f_nat_use:ratio > 0.9
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: >-
+              The {{ $labels.family }} NAT table on
+              {{ $labels.instance }} is
+              {{ $value | humanizePercentage }} full.
+            description: >-
+              When it is full, new connections out of the cluster are
+              refused (f_nat_events_total{event="table_full"}).
+            runbook_url: https://github.com/einheitdev/f/blob/master/docs/observability.md#fnattablefilling
+        - alert: FNatRefused
+          expr: increase(f_nat_events_total{event="refused"}[5m]) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: >-
+              The masquerade refused packets on {{ $labels.instance }}.
+            runbook_url: https://github.com/einheitdev/f/blob/master/docs/observability.md#fnatrefused
+        - alert: FServiceWithoutBackend
+          expr: instance:f_service_no_backend:rate5m > 0
+          for: 10m
+          labels:
+            severity: info
+          annotations:
+            summary: >-
+              Pods on {{ $labels.instance }} connect to a Service with no
+              ready backend.
+            runbook_url: https://github.com/einheitdev/f/blob/master/docs/observability.md#fservicewithoutbackend
+        - alert: FEndpointSpoofing
+          expr: increase(f_endpoint_spoofed_total[5m]) > 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: >-
+              A pod on {{ $labels.instance }} sends from an address it
+              was not given ({{ $labels.reason }}).
+            runbook_url: https://github.com/einheitdev/f/blob/master/docs/observability.md#fendpointspoofing
+        - alert: FWireGuardPeerMissing
+          expr: >-
+            f_agent_wireguard_peers
+            < scalar(count(f_agent_wireguard_peers)) - 1
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: >-
+              {{ $labels.instance }} has {{ $value }} WireGuard peers,
+              fewer than the other nodes.
+            description: >-
+              Its pods cannot reach the pods of a node that is not its
+              peer.
+            runbook_url: https://github.com/einheitdev/f/blob/master/docs/observability.md#fwireguardpeermissing
+        - alert: FNamespaceDrops
+          expr: namespace:f_policy_drops:rate5m > 1
+          for: 15m
+          labels:
+            severity: info
+          annotations:
+            summary: >-
+              NetworkPolicy refuses {{ $value | humanize }} packets a
+              second of namespace {{ $labels.namespace }}'s pods.
+            runbook_url: https://github.com/einheitdev/f/blob/master/docs/observability.md#fnamespacedrops
+        - alert: FConnectionStorm
+          expr: instance:f_flow_records:rate1m > 1000
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: >-
+              Pods on {{ $labels.instance }} open
+              {{ $value | humanize }} connections a second.
+            runbook_url: https://github.com/einheitdev/f/blob/master/docs/observability.md#fconnectionstorm
+        - alert: FFlowExportFailing
+          expr: increase(f_flow_export_total{result!="ok"}[10m]) > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: >-
+              Flow records from {{ $labels.instance }} do not reach the
+              OTLP collector ({{ $labels.result }}).
+            runbook_url: https://github.com/einheitdev/f/blob/master/docs/observability.md#fflowexportfailing

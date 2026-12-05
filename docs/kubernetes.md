@@ -87,6 +87,10 @@ $ helm install f oci://ghcr.io/einheitdev/charts/f --version 0.14.0 \
 
 The chart installs into `kube-system` only. `kubectl f install --platform gke --dry-run` prints the `helm` command for a platform, also on a cluster Helm already installed f on.
 
+Keep the values in a file in git and install with `-f values.yaml`. Besides `config:`, the chart takes what a platform team sets on any DaemonSet (*since 0.15*): `imagePullSecrets`, `image.digest` and `compilerImage.digest` (a private mirror, images by digest), `podAnnotations`, `podLabels`, `affinity`, `nodeSelector`, `tolerations`, `priorityClassName`, `updateStrategy` (to roll more than one node at a time), `serviceAccount.annotations`, `resources` per container (`fd`, `agent`, `init`), and `extraEnv`, `extraArgs`, `extraVolumes`, `extraVolumeMounts`; and `monitoring:` for a PodMonitor or ServiceMonitor, the PrometheusRule and the Grafana dashboard ([observability.md § Dashboards and alerts](observability.md#dashboards-and-alerts)). [values.yaml](../deploy/helm/f/values.yaml) documents each.
+
+**Resources.** The defaults are requests only: 100m CPU each, 64 MiB for `fd` and 128 MiB for the agent. At rest on a small kind cluster the agent used about 22 MiB and `fd` about 17 MiB; both grow with the cluster ([performance.md § Cluster size](performance.md#cluster-size-one-agent-against-8000-nodes-kwok): with simulated nodes, the agent's RSS at rest 47 MiB at 100 nodes, 531 MiB at 3,000 and 1,353 MiB at 8,000; `fd`'s working set, which includes the BPF maps charged to it, 96, 398 and 892 MiB) and `fd`'s with the Services tables (up to 540 MiB of kernel memory at the default `services-max`; [kubernetes-internals.md § Services](kubernetes-internals.md#services), "How many"). The agent also runs the compiler when the node's policy text changes; its peak during a compile has not been measured yet. So set no memory limit on `fd`, and on the agent only a generous one you have watched it stay under: an agent killed for memory restarts, and its node keeps the policy it had meanwhile, but no change reaches the node while it is down.
+
 **Without kube-proxy**, as on the [quickstart's kind cluster](quickstart-kind.md#1-make-the-cluster), set `config.api-host` and `config.api-port` to the API server's own address ([Without kube-proxy](#without-kube-proxy)). Without them f never comes up: each node's agent asks the `kubernetes` Service, which nothing translates before f runs, and its pod stays not Ready. `kubectl f install` sets them for you; with Helm, read the address from the `kubernetes` EndpointSlice:
 
 ```
@@ -109,7 +113,7 @@ $ kubectl f status --wait
 
 `rollout status` returns once every node's f pod is updated and Ready, and fails at its timeout otherwise; `kubectl f status --wait` returns once every node's agent enforces the cluster's policies, and exits 1 naming what is wrong. `--atomic` (Helm 4: `--rollback-on-failure`) rolls back only what `--wait` notices.
 
-**A bad value.** *Since 0.15* the chart refuses a value the agent would refuse, naming the key, before anything rolls: `helm upgrade ... --set-string config.routing=tunel` fails with `config.routing: "tunel" is not native or tunnel` ([Settings](#settings-f-cni-config)). And it renders every key of `f-cni-config`, `""` for the default, so fixing a value means fixing the values file and upgrading again, after a failed upgrade too. Through 0.14 the chart wrote only the keys set, and a key that only a failed upgrade had set stayed in the ConfigMap through the next upgrade and through `helm rollback`, because Helm's three-way merge leaves alone a key neither release names. With a 0.14 chart, remove it by hand (`kubectl -n kube-system edit configmap f-cni-config`, then `kubectl -n kube-system rollout restart ds/f`); `kubectl f status` says when `f-cni-config` is not what the f pods were started with.
+**A bad value.** *Since 0.15* the chart's `values.schema.json` refuses a value it does not have (`image.tg`, `config.rotes`, `monitoring.serviceMonitor.enable`), and the chart refuses a value the agent would refuse, naming the key, before anything rolls: `helm upgrade ... --set-string config.routing=tunel` fails with `config.routing: "tunel" is not native or tunnel` ([Settings](#settings-f-cni-config)). And it renders every key of `f-cni-config`, `""` for the default, so fixing a value means fixing the values file and upgrading again, after a failed upgrade too. Through 0.14 the chart wrote only the keys set, and a key that only a failed upgrade had set stayed in the ConfigMap through the next upgrade and through `helm rollback`, because Helm's three-way merge leaves alone a key neither release names. With a 0.14 chart, remove it by hand (`kubectl -n kube-system edit configmap f-cni-config`, then `kubectl -n kube-system rollout restart ds/f`); `kubectl f status` says when `f-cni-config` is not what the f pods were started with.
 
 ### From the manifest
 
@@ -198,6 +202,7 @@ Switching is a settings change and a restart of the agents. Recreate the pods af
 - **Encrypted:** pod to pod across nodes, IPv4 and IPv6, by address, ClusterIP or NodePort; a node's own traffic to another node's pod; a pod to another node's own address; a NodePort flow sent on to a backend on another node, both ways.
 - **Not encrypted:** node to node (the kubelet to the API server, for example), as with Cilium's default; traffic leaving the cluster; pods on the same node, which never leaves the node.
 - **MTU:** the uplink's less 60 (80 with an IPv6 endpoint). Recreate pods after turning it on.
+- **Turn it on through `kubectl f install --encryption wireguard` or the chart's `config.encryption`,** not by editing `f-cni-config` alone: *since 0.15* they render the privileged `wireguard` init container that prepares the device only with encryption on ([security.md](security.md)). The manifest keeps it, so an edit of the manifest's ConfigMap works as before.
 - **Turning it on or off:** between a node that has switched and one that has not, pods on the two cannot reach each other until both have. Do it when a short interruption between nodes is acceptable.
 - **Rotating a node's key:** delete `/var/lib/f/wireguard/private.key` on the node and delete its f pod.
 - **Seeing it:** `kubectl f status` (column WIREGUARD), `f_agent_wireguard_peers`, and `kubectl -n kube-system exec <f pod> -c agent -- wg show f_wg`.
@@ -546,7 +551,8 @@ A policy that fails is not put in force, and **the version that last passed stay
 ### When a FirewallPolicy is refused
 
 - One ERROR line per version and node (and again from each new agent pod, after a restart or an upgrade, while the version stays refused): `firewall: FirewallPolicy <name> is refused on node <n>: <reason>; the version that last passed (digest <d>) stays in force` (or `nothing of it is in force`).
-- A Warning Event `FirewallPolicyRefused` on the FirewallPolicy, in the namespace `default` as for any cluster-scoped object: `kubectl -n default get events --field-selector involvedObject.kind=FirewallPolicy`. One from each node that checks it.
+- A Warning Event `FirewallPolicyRefused` on the FirewallPolicy, one from each node that checks it. *Since 0.15* `kubectl describe firewallpolicy <name>` shows them under Events (through 0.14 the Events carried no uid, which `describe` matches on, so it showed `<none>`; they are in the namespace `default`, as for any cluster-scoped object: `kubectl -n default get events --field-selector involvedObject.kind=FirewallPolicy`). The same holds for the `...NotEnforced` Events on NetworkPolicies and FQDNPolicies and `NetworkPolicyStale` on the Node.
+- `kubectl get firewallpolicy` shows each one's `VERSION` (its generation, which every change to the spec raises) and age; `-o wide` adds the pod and node selectors. Whether each node has it in force is `kubectl f status`, not the object: FirewallPolicy has no `status` yet.
 - `f_agent_firewall_policies{state=...}`: `enforced`, `previous` (refused; the version that last passed is in force), `refused` (nothing of it in force), `skipped` (left out of this node's policy). Alert on anything but `enforced`.
 - `/status` and `kubectl f status`: the node is not healthy while one is refused, and says which, why and what is in force instead.
 
@@ -592,7 +598,7 @@ lifted 10.244.1.5 from web-guard's banned on node kind-worker2
 - Metrics: every node's agent serves Prometheus metrics at `:9890/metrics`, and the pods carry the `prometheus.io` scrape annotations. [observability.md](observability.md) lists every metric and the alerts worth having.
 - Why was this dropped: with `drop-events: "on"`, `kubectl f drops` (*since 0.14*; before, `kubectl -n kube-system exec <f pod> -c agent -- f-agent drops` on each node) lists the recent policy drops from every node, with the pods on both ends and what refused them: the NetworkPolicies, or the FirewallPolicy and its rule ([observability.md](observability.md#seeing-drops-why-was-this-dropped)).
 - What a FirewallPolicy has banned: `kubectl f bans`, and `kubectl f unban` to lift a ban now ([Seeing and lifting a ban](#seeing-and-lifting-a-ban)).
-- What would happen to a packet: `kubectl f explain --from pod NS/A --to svc NS/B:PORT/tcp` names every hook on both nodes and the rule that decided ([explain.md](explain.md)). `kubectl f simulate ... --policy FILE` asks the same with FirewallPolicies you have not applied yet ([simulate.md](simulate.md)).
+- What would happen to a packet: `kubectl f explain --from pod NS/A --to svc NS/B:PORT/tcp` names every hook on both nodes and the rule that decided ([explain.md](explain.md)). *Since 0.15* either end may be a workload, `deploy/NS/NAME` (or `sts`, `ds`, `rs`, `job`): one of its running pods stands for it. `kubectl f simulate ... --policy FILE` asks the same with FirewallPolicies you have not applied yet ([simulate.md](simulate.md)).
 - Which connections pods make: *since 0.12*, with `flow-records: "on"`, `kubectl f flows` lists them as they open, from every node ([observability.md](observability.md#seeing-flows-which-connections-pods-make)).
 
 ```
@@ -618,9 +624,52 @@ $ pipx install --force \
 $ kubectl f install --platform kind
 ```
 
-With Helm: `helm upgrade f oci://ghcr.io/einheitdev/charts/f --version <new> -n kube-system --reuse-values`. With the manifest: apply the new release's `f-cni.yaml`.
+With Helm, from the values file you keep in git: `helm upgrade f oci://ghcr.io/einheitdev/charts/f --version <new> -n kube-system -f values.yaml`. Avoid `--reuse-values`: it carries the old release's values forward, including the old chart's defaults, so a default the new chart changes or a value it adds does not reach you, and mixing it with `--set` drops whatever an earlier `--set` set. With the manifest: apply the new release's `f-cni.yaml`.
 
 The DaemonSet rolls one node at a time, and pods keep their network through it (above). With Helm, wait for it as [§ With Helm](#with-helm) says (`rollout status`, then `kubectl f status --wait`): `--wait` alone does not. Read the release notes (`docs/RELEASE_v<new>.md`) first: they say what changes.
+
+Upgrade one minor release at a time (0.13 to 0.14, then 0.14 to 0.15): each release's upgrade check runs from the release before it, and only that step is tested ([Compatibility and support](#compatibility-and-support)).
+
+## Rolling back
+
+Read the newer release's notes first: each says what a rollback to the release before it loses (`docs/RELEASE_v<new>.md`, "Rolling back to ..."). Then:
+
+1. **Back up the policies.** A rollback can take the chart's protection of the CRDs away (below), and deleting a CRD deletes every policy of its kind:
+
+   ```
+   $ kubectl get firewallpolicy,fqdnpolicy -A -o yaml > policies.yaml
+   ```
+
+2. **Roll back.** With Helm, `helm rollback f <revision> -n kube-system` (`helm history f -n kube-system` lists the revisions), or `helm upgrade` with the older `--version` and your values file. With `kubectl f`, install the older release's `kubectl f` with pipx and run `kubectl f install` again with the same options. With the manifest, apply the older release's `f-cni.yaml`. The DaemonSet rolls node by node as on an upgrade.
+
+3. **Put `keep` back on the CRDs** (Helm only). The CRDs carry `helm.sh/resource-policy: keep` from the 0.14 chart on, so `helm uninstall` leaves them. A rollback to a chart that did not have it, 0.13 or older, applies that chart's CRDs and takes the annotation away, and a later `helm uninstall` deletes both CRDs and every FirewallPolicy and FQDNPolicy without a word. Put it back by hand after such a rollback:
+
+   ```
+   $ kubectl annotate crd firewallpolicies.f.einheit.dev \
+       fqdnpolicies.f.einheit.dev helm.sh/resource-policy=keep
+   ```
+
+   *Since 0.15* `kubectl f status` warns when a CRD a Helm release owns lacks the annotation, with this command.
+
+4. **Check it.** `kubectl -n kube-system rollout status ds/f`, then `kubectl f status` (with the older release's `kubectl f`, or this one's, which notes the version skew) and `kubectl f connectivity test`. Features the older release does not have are gone: a FirewallPolicy or FQDNPolicy that uses one is refused, and says so in `kubectl f status`.
+
+## Compatibility and support
+
+What each release was tested on, from its release check ([conformance.md](conformance.md)) and the platform runs ([gke.md](gke.md), [eks.md](eks.md)). Nothing else has been run; other versions are likely to work but are not claimed.
+
+| f | Kubernetes | kernel | where |
+|---|---|---|---|
+| 0.14.0 | 1.37.0 | 6.12 (the kind host) | kind v0.33.0, two nodes: the release check, the upgrade from 0.13.0, the Helm install |
+| 0.13.0 | 1.37.0 | 6.12 | kind, the release check and the upgrade from 0.12.0 |
+| 0.11.0 | 1.37.1 | 6.18.62 (Amazon Linux 2023) | EKS, three nodes, tunnel and WireGuard |
+| 0.11.0 | 1.36.4 | 6.12.110 (Container-Optimized OS) | GKE Standard, three nodes |
+
+- **Kernels:** f asks for Linux 6.6 or later with cgroup v2 ([Installing](#installing)); 6.12 and 6.18 are the kernels it has run on in these checks.
+- **Kubernetes:** 1.36 and 1.37, as above. f reads only GA APIs (core `v1`, `apps/v1`, `networking.k8s.io/v1`, `discovery.k8s.io/v1`) and its own `v1alpha1` CRDs.
+- **Upgrades:** from the release before, one minor release at a time. Skipping one (0.12 to 0.14) is not tested.
+- **Rollbacks:** to the release before, as each release's notes describe ([Rolling back](#rolling-back)).
+- **Support:** best effort, for the latest minor release only, as [SECURITY.md](../SECURITY.md) says: fixes, security fixes included, go into the next release, not into older ones. f is pre-1.0; its CRDs are `v1alpha1` and may change between minor releases, which the release notes then say.
+- **Security posture:** what runs privileged, with which capabilities, host paths and RBAC, and what is and is not signed: [security.md](security.md).
 
 ## Switching CNIs
 

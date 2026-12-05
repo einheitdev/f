@@ -259,3 +259,55 @@ def test_a_configmap_the_pods_were_not_made_with_is_said():
   assert run(with_hash({"mtu": "1400"}, {"mtu": "1400"}))[0] == 0
   rc, text = run(with_hash({"mtu": "1450"}, {"mtu": "1400"}))
   assert rc == 1 and "its config hash differs" in text
+
+def crd(name, annotations=None, labels=None):
+  return {"apiVersion": "apiextensions.k8s.io/v1",
+          "kind": "CustomResourceDefinition",
+          "metadata": {"name": name, "annotations": annotations or {},
+                       "labels": labels or {}}}
+
+HELM = {"meta.helm.sh/release-name": "f",
+        "meta.helm.sh/release-namespace": "kube-system"}
+
+def test_a_helm_crd_without_keep_is_warned_of():
+  # After `helm rollback` to the 0.13 chart (newcomer pass 4, #2).
+  k = FakeKube([crd(status.CRDS[0], HELM),
+                crd(status.CRDS[1], {**HELM, status.KEEP: "keep"})])
+  got = status.unkept_crds(k)
+  assert got.startswith("WARNING: CRD firewallpolicies.f.einheit.dev ")
+  assert "fqdnpolicies" not in got.split("Put it back")[0]
+  assert got.endswith("kubectl annotate crd firewallpolicies.f.einheit.dev "
+                      "helm.sh/resource-policy=keep")
+
+def test_both_crds_are_named_in_one_command():
+  k = FakeKube([crd(n, labels={"app.kubernetes.io/managed-by": "Helm"})
+                for n in status.CRDS])
+  got = status.unkept_crds(k)
+  assert ("kubectl annotate crd firewallpolicies.f.einheit.dev "
+          "fqdnpolicies.f.einheit.dev helm.sh/resource-policy=keep") in got
+
+def test_kept_missing_or_not_helms_crds_are_quiet():
+  assert status.unkept_crds(FakeKube()) is None
+  kept = FakeKube([crd(n, {**HELM, status.KEEP: "keep"})
+                   for n in status.CRDS])
+  assert status.unkept_crds(kept) is None
+  # kubectl f install's CRDs: not Helm's, so `helm uninstall` is moot.
+  assert status.unkept_crds(FakeKube([crd(status.CRDS[0])])) is None
+
+def test_crds_that_cannot_be_read_are_not_a_problem():
+  class Forbidden(FakeKube):
+    def get(self, kind, name, namespace=None):
+      if kind == "customresourcedefinition":
+        raise kube.KubectlError(["get", kind, name], 1, "forbidden")
+      return super().get(kind, name, namespace)
+  assert status.unkept_crds(Forbidden()) is None
+
+def test_status_notes_the_unkept_crd_and_stays_healthy():
+  docs = {"f-a": agent_doc("a"), "f-b": agent_doc("b")}
+  k = cluster(docs)
+  k.put(crd(status.CRDS[0], HELM))
+  rc, text = run(k)
+  # A warning, not a node problem: the cluster works, an uninstall
+  # would not keep the policies.
+  assert rc == 0
+  assert "\nnote: WARNING: CRD firewallpolicies.f.einheit.dev" in text
