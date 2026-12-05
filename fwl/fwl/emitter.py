@@ -9418,8 +9418,8 @@ def _emit_parse_prelude(
   # function tail and silently drops ARP, killing the management
   # plane within minutes of going live. Surfaced by the v0.2 dogfood
   # soak (planning/SOAK_INCIDENTS.md Incident #3, 2026-05-02). Treated
-  # as an intentional v0.2 semantic improvement per the v4_ok/l4_ok
-  # precedent recorded in CLAUDE.md "Operating reminders".
+  # as an intentional v0.2 semantic improvement, following the v4_ok/l4_ok
+  # precedent.
   #
   # v0.4: when the program reads vlan fields, vlan_ok joins the gate
   # so a tagged non-IP frame (or a tagged frame truncated before L3)

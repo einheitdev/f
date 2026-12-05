@@ -24,3 +24,6 @@ __pycache__/
 *.egg-info/
 .venv/
 .pytest_cache/
+
+# Local agent notes, not part of the repository.
+CLAUDE.md

@@ -6,7 +6,7 @@ The checks run on one workstation with docker and kind. They never change the ma
 
 ## 1. The release branch and its version
 
-Branch `relXYZ` from master. Set the version to `X.Y.Z` where it is carried: `VERSION`, the chart's `version` and `appVersion` (`deploy/helm/f/Chart.yaml`), the manifests' images (`deploy/k8s/f-cni.yaml`, and `deploy/k8s/f.yaml`, [container.md](container.md)'s firewall-per-node example, which names the latest release and so moves only at a release), `tests/e2e/kind_conformance.py`'s default images, and the defaults [conformance.md](conformance.md)'s "Running it" names for them (CLAUDE.md, "Build Commands", says which files read `VERSION`). `ci/build.py tag-check --release-tag vX.Y.Z` must pass on this commit: it refuses a `-dev` version.
+Branch `relXYZ` from master. Set the version to `X.Y.Z` where it is carried: `VERSION`, the chart's `version` and `appVersion` (`deploy/helm/f/Chart.yaml`), the manifests' images (`deploy/k8s/f-cni.yaml`, and `deploy/k8s/f.yaml`, [container.md](container.md)'s firewall-per-node example, which names the latest release and so moves only at a release), `tests/e2e/kind_conformance.py`'s default images, and the defaults [conformance.md](conformance.md)'s "Running it" names for them (CMake, fwl through its `fwl/fwl/VERSION` link and kubectl-f through `kubectl-f/kubectl_f/VERSION` read `VERSION`; the chart and the manifests carry it themselves). `ci/build.py tag-check --release-tag vX.Y.Z` must pass on this commit: it refuses a `-dev` version.
 
 ## 2. The images, as the release builds them
 
