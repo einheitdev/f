@@ -6,12 +6,16 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-06
+
 ### Added
 
 - `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1) and `GOVERNANCE.md`, and issue and pull request templates.
 - The website, https://einheit.dev: the docs, install, benchmarks and changelog, built from this repository (`site/`), with a signed APT repository once its key is set.
 - f 0.15.0 against upstream Cilium 1.20.5 on GKE, the 0.9.0 comparison repeated with the release as a stranger installs it: `docs/performance.md` § f 0.15.0 against upstream Cilium, raw results in `docs/perf-data/cni-gke-cilium-2026-12-05.json`. `tests/perf/cni_bench.py` no longer lets a pod whose tool install failed go ready.
 - The Helm chart's Artifact Hub metadata: a README (its package page), the category, license, links pinned to the release's tag, the two CRDs with examples, the images for the security report, and the release's changes from this file; and `deploy/helm/artifacthub-repo.yml` for the repository ([releasing.md § Artifact Hub](docs/releasing.md#artifact-hub)).
+
+Full notes: [docs/RELEASE_v0.15.1.md](docs/RELEASE_v0.15.1.md)
 
 ## [0.15.0] - 2026-12-05
 
@@ -366,8 +370,8 @@ A release of the FWL language, before f carried a version number; it was never t
 
 Full notes: [docs/RELEASE_v0.2.md](docs/RELEASE_v0.2.md)
 
-[unreleased]: https://github.com/einheitdev/f/compare/v0.14.0...HEAD
-[Unreleased]: https://github.com/einheitdev/f/compare/v0.15.0...HEAD
+[unreleased]: https://github.com/einheitdev/f/compare/v0.15.1...HEAD
+[0.15.1]: https://github.com/einheitdev/f/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/einheitdev/f/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/einheitdev/f/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/einheitdev/f/compare/v0.12.0...v0.13.0
