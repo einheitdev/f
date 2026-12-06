@@ -1,6 +1,6 @@
 # Forward a port to a machine inside
 
-Something on the office side needs to reach a service on a bench machine — a web UI on a test rig, a build agent, an instrument's control port.
+Something on the office side needs to reach a service on a bench machine: a web UI on a test rig, a build agent, an instrument's control port.
 
 ## The command
 
@@ -16,7 +16,7 @@ To restrict who may use it, add a source:
 $ einheit-f set forward wan tcp 80 10.10.0.20:8080 from 10.1.0.0/16
 ```
 
-To take it away — both halves, together:
+To take it away (both halves, together):
 
 ```
 $ einheit-f no forward wan tcp 80
@@ -75,4 +75,4 @@ redirect to lan if pkt.proto == tcp and pkt.dst_port == 80
        and pkt.src_ip in 10.1.0.0/16
 ```
 
-Both rules need the same guard. A `dnat` whose guard is narrower than its `redirect` sends untranslated frames into the bench zone. That is the reason `set forward` writes the pair as one edit and copies the guard character for character between them — and the reason `no rule` on one half of a pair warns you that the other is still there rather than reporting a clean removal.
+Both rules need the same guard. A `dnat` whose guard is narrower than its `redirect` sends untranslated frames into the bench zone. That is the reason `set forward` writes the pair as one edit and copies the guard character for character between them, and the reason `no rule` on one half of a pair warns you that the other is still there rather than reporting a clean removal.

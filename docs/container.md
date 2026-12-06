@@ -61,7 +61,7 @@ Until 2026-11-29 bundles lived under `/usr/share/f/compiled`, inside the image's
 
 `fd` needs a **privileged** container today, for three separate reasons:
 
-1. **Capabilities.** Loading and attaching XDP programs, pinning maps and reading the kernel's tables need `CAP_BPF`, `CAP_NET_ADMIN`, `CAP_PERFMON` and `CAP_SYS_RESOURCE` — the same four `fd.service` grants (`deploy/systemd/fd.service`).
+1. **Capabilities.** Loading and attaching XDP programs, pinning maps and reading the kernel's tables need `CAP_BPF`, `CAP_NET_ADMIN`, `CAP_PERFMON` and `CAP_SYS_RESOURCE`, the same four `fd.service` grants (`deploy/systemd/fd.service`).
 2. **`/proc/sys`.** `fd` sets `net.ipv4.ip_forward` when it arms and lowers it on the way out, and a container's `/proc/sys` is read-only unless the container is privileged. On a shared node that is also a problem in itself: it is a host-wide switch.
 3. **Mount propagation.** Kubernetes allows `Bidirectional` only for privileged containers, and the bpffs needs it.
 
@@ -110,7 +110,7 @@ The image's `HEALTHCHECK` is `fctl health`: exit 0 means armed, 1 means `fd` ans
 
 ## Kubernetes
 
-As the cluster's CNI -- pod networking and NetworkPolicy on every node -- f is `deploy/k8s/f-cni.yaml`, described in [kubernetes.md](kubernetes.md). That one has been run, on kind. What follows is the other shape, f as a firewall on a dedicated node.
+As the cluster's CNI (pod networking and NetworkPolicy on every node), f is `deploy/k8s/f-cni.yaml`, described in [kubernetes.md](kubernetes.md). That one has been run, on kind. What follows is the other shape, f as a firewall on a dedicated node.
 
 `deploy/k8s/f.yaml` is an example DaemonSet for a dedicated node: the compiler as an init container, `fd` privileged on the host network with the host bpffs mounted `Bidirectional`, `einheit-f-ui` beside it bound to the node's loopback, and `fctl health` as the startup, readiness and liveness probe.
 
@@ -124,7 +124,7 @@ $ kubectl -n f-system exec ds/f -c fd -- einheit-f show zones
 $ kubectl -n f-system port-forward ds/f 8443:8443      # the dashboard
 ```
 
-**None of the Kubernetes commands on this page have been run** — there was no cluster to run them against. The manifest parses, and its policy passes `fwl check`; that is all that has been checked.
+**None of the Kubernetes commands on this page have been run**: there was no cluster to run them against. The manifest parses, and its policy passes `fwl check`; that is all that has been checked.
 
 ## What does not work yet
 

@@ -2,9 +2,9 @@
 
 ## Overview
 
-This document specifies how FWL — the Firewall Language at the heart of f — gets built. It is not the language spec. It is the methodology for getting from "no FWL" to "FWL v0.1 is shipped, tested, and dogfooded."
+This document specifies how FWL (the Firewall Language at the heart of f) gets built. It is not the language spec. It is the methodology for getting from "no FWL" to "FWL v0.1 is shipped, tested, and dogfooded."
 
-The core risk: FWL is a programming language. Languages with broken or inconsistent semantics are very hard to fix later because users depend on existing behavior. Every built-in function shipped, every edge case in `pkt` field access, every interaction between language tiers — once it's released and people are using it, the bug becomes the spec.
+The core risk: FWL is a programming language. Languages with broken or inconsistent semantics are very hard to fix later because users depend on existing behavior. Every built-in function shipped, every edge case in `pkt` field access, every interaction between language tiers: once it's released and people are using it, the bug becomes the spec.
 
 The methodology has to:
 
@@ -34,11 +34,11 @@ This is the explicit, frozen scope for FWL v0.1. Anything not in this list is de
 ### Language constructs
 
 - **Tier 1 declarative rules only.** No Tier 2 functions. No Tier 3 `inline_c`.
-- **`pkt.proto`** — TCP, UDP, ICMP only.
-- **`pkt.src_ip`, `pkt.dst_ip`** — IPv4 only.
-- **`pkt.src_port`, `pkt.dst_port`** — TCP and UDP.
-- **`pkt.tcp.syn`, `pkt.tcp.ack`** — only these two flags.
-- **One built-in: `rate_limit(N, per=field)`** — nothing else.
+- **`pkt.proto`**: TCP, UDP, ICMP only.
+- **`pkt.src_ip`, `pkt.dst_ip`**: IPv4 only.
+- **`pkt.src_port`, `pkt.dst_port`**: TCP and UDP.
+- **`pkt.tcp.syn`, `pkt.tcp.ack`**: only these two flags.
+- **One built-in: `rate_limit(N, per=field)`**: nothing else.
 - **Actions:** `allow`, `drop`, `log`, `count <n>` (logs are unconditional in v0.1; no `sampled` modifier; `count <n>` is the action form, not the function-call form).
 - **Default rule:** `default <action>` as explicit final rule (where `<action>` is `allow` or `drop`; `log` and `count` are non-terminal and not valid as defaults).
 - **Comparisons:** `==`, `!=`, `>`, `<`, `>=`, `<=`, `in` (set/range membership).
@@ -69,12 +69,12 @@ For each construct, before writing any compiler code, write a spec entry. Not a 
 
 Required sections:
 
-- **Construct** — what the syntax looks like, with examples
-- **Type rules** — what types are valid in what positions
-- **Semantics** — what it means at runtime (what the BPF program does)
-- **Edge cases** — explicit decisions about degenerate inputs (truncated packets, zero values, overflow, undefined-behavior cases)
-- **Compile errors** — what kinds of programs are rejected at compile time, with exact error messages
-- **Examples** — at least three programs using the construct, with expected behavior
+- **Construct**: what the syntax looks like, with examples
+- **Type rules**: what types are valid in what positions
+- **Semantics**: what it means at runtime (what the BPF program does)
+- **Edge cases**: explicit decisions about degenerate inputs (truncated packets, zero values, overflow, undefined-behavior cases)
+- **Compile errors**: what kinds of programs are rejected at compile time, with exact error messages
+- **Examples**: at least three programs using the construct, with expected behavior
 
 ### Example spec entry
 
@@ -135,16 +135,16 @@ That level of detail is what's needed. Write one of these for every v0.1 constru
 Once you have a spec entry, a construct becomes verified through one loop:
 
 1. An agent generates a test corpus from the spec entry.
-2. A human reviews the generated tests — this is where a misunderstood spec gets caught, and where the spec itself often turns out to be the thing that is wrong.
+2. A human reviews the generated tests; this is where a misunderstood spec gets caught, and where the spec itself often turns out to be the thing that is wrong.
 3. The compiler, the AST interpreter and `BPF_PROG_RUN` each run the corpus.
 4. Any discrepancy sends you back to step 1: refine the spec, or correct the agent.
 5. No discrepancy, and the construct is verified and its corpus joins the regression suite.
 
 Three oracles independently verify each test case:
 
-1. **The spec** — does the test's expected outcome match what the spec says? (Human-checked at review time.)
-2. **The AST interpreter** — does evaluating the program against the test packet at the AST level produce the expected outcome?
-3. **The BPF compiler + BPF_PROG_RUN** — does the compiled BPF, executed in the kernel, produce the expected outcome?
+1. **The spec**: does the test's expected outcome match what the spec says? (Human-checked at review time.)
+2. **The AST interpreter**: does evaluating the program against the test packet at the AST level produce the expected outcome?
+3. **The BPF compiler + BPF_PROG_RUN**: does the compiled BPF, executed in the kernel, produce the expected outcome?
 
 All three must agree. If they disagree:
 
@@ -173,9 +173,9 @@ This methodology uses Claude via the Python API. The agent is a quality multipli
 
 ### What the agent does NOT do
 
-**The agent does not write the compiler.** Compiler design — AST shapes, semantic analysis passes, code generation strategy — is yours. An agent producing 5,000 lines of compiler code with subtle bugs is far worse than you producing 1,500 lines you fully understand.
+**The agent does not write the compiler.** Compiler design (AST shapes, semantic analysis passes, code generation strategy) is yours. An agent producing 5,000 lines of compiler code with subtle bugs is far worse than you producing 1,500 lines you fully understand.
 
-**The agent does not make design decisions.** When the spec is ambiguous, the agent flags the ambiguity. The decision about how to resolve it is yours. Don't ask the agent "what should this language do" — ask it "what cases does my spec leave undefined."
+**The agent does not make design decisions.** When the spec is ambiguous, the agent flags the ambiguity. The decision about how to resolve it is yours. Don't ask the agent "what should this language do"; ask it "what cases does my spec leave undefined."
 
 **The agent does not approve its own work.** Every test case the agent generates gets human review before it joins the regression corpus. Otherwise the corpus is full of agent hallucinations and the verification loop produces noise instead of signal.
 
@@ -239,7 +239,7 @@ These prompts are deliberately structured. The agent gets a single, well-scoped 
 
 ### A word on agent hallucinations
 
-The agent will occasionally claim a test case proves a bug when it doesn't, or claim a spec is unambiguous when it isn't. This is unavoidable. The mitigation is human review. The cost of agent hallucinations in this workflow is bounded — a hallucinated test gets dropped during review, a missed ambiguity gets caught at the next review. Neither is catastrophic. Trust the agent for breadth, not for correctness.
+The agent will occasionally claim a test case proves a bug when it doesn't, or claim a spec is unambiguous when it isn't. This is unavoidable. The mitigation is human review. The cost of agent hallucinations in this workflow is bounded: a hallucinated test gets dropped during review, a missed ambiguity gets caught at the next review. Neither is catastrophic. Trust the agent for breadth, not for correctness.
 
 ## Tooling
 
@@ -363,9 +363,9 @@ Deliverable: a corpus that reliably passes, a tutorial that walks through writin
 
 ### Weeks 11-12: Beta dogfood
 
-- Use FWL v0.1 to write the firewall for one machine you actually operate. Your home server. Your dev VM. Optris infrastructure if appropriate. Doesn't matter which — the requirement is that it's a real machine you care about.
+- Use FWL v0.1 to write the firewall for one machine you actually operate. Your home server. Your dev VM. Optris infrastructure if appropriate. Doesn't matter which; the requirement is that it's a real machine you care about.
 - Notice every place where v0.1 is painful, missing something, or confusing.
-- File issues for v0.2 — do not fix them in v0.1.
+- File issues for v0.2; do not fix them in v0.1.
 - Tag v0.1, write release notes, ship.
 
 Deliverable: FWL v0.1, used in production by at least one real user (you), with a clear backlog for v0.2.
@@ -382,14 +382,14 @@ The first user is you. The first program is real. This is the failure mode preve
 
 The v0.2 scope is determined by what dogfooding reveals, not by what was deferred from v0.1. Likely candidates:
 
-- **`geoip()` built-in** — high practical value, reasonable scope
-- **`count` action** — natural extension, useful for metrics
-- **IPv6 support** — important but doubles the testing surface
-- **Tier 2 functions** — significant scope expansion, do this only when v0.1 is solid
+- **`geoip()` built-in**: high practical value, reasonable scope
+- **`count` action**: natural extension, useful for metrics
+- **IPv6 support**: important but doubles the testing surface
+- **Tier 2 functions**: significant scope expansion, do this only when v0.1 is solid
 
 Each v0.2 item gets its own spec entry, its own test corpus, its own verification loop. Same methodology, expanded scope.
 
-By v0.5, the language should cover everything in F_PRODUCT_VISION's "What Exists" list and a substantial portion of "What Needs Building." By v1.0, FWL is a stable language that real operators write programs in and ship to production. The path from v0.1 to v1.0 is tens of constructs, hundreds of corpus tests, and continuous dogfooding — all driven by the methodology this document specifies.
+By v0.5, the language should cover everything in F_PRODUCT_VISION's "What Exists" list and a substantial portion of "What Needs Building." By v1.0, FWL is a stable language that real operators write programs in and ship to production. The path from v0.1 to v1.0 is tens of constructs, hundreds of corpus tests, and continuous dogfooding, all driven by the methodology this document specifies.
 
 ## Summary
 

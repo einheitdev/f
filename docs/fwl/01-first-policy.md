@@ -17,7 +17,7 @@ allow if pkt.proto == tcp and pkt.dst_port == 22
 default drop
 ```
 
-Read it top to bottom, the way the kernel does. A packet arrives. Rule one asks whether it is TCP to port 22; if so, `allow` — which is *terminal*, so evaluation stops and the packet goes to this box's network stack. If not, evaluation falls off the end and `default drop` gets it.
+Read it top to bottom, the way the kernel does. A packet arrives. Rule one asks whether it is TCP to port 22; if so, `allow`, which is *terminal*, so evaluation stops and the packet goes to this box's network stack. If not, evaluation falls off the end and `default drop` gets it.
 
 ## Rule shape
 

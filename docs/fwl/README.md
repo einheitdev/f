@@ -1,10 +1,10 @@
-# FWL — a guide
+# FWL: a guide
 
 FWL is a small declarative language for firewall policy. A `.fw` file declares rules; the compiler turns them into XDP/eBPF programs that run in the kernel's receive path, before the network stack.
 
 The [specification](../FWL_V04_SPEC.md) (with the earlier [v0.1](../FWL_V01_SPEC.md) and [v0.2](../FWL_V02_SPEC.md) it extends) answers "what does this construct mean" for somebody who already knows the language exists. This guide is the other thing: a path from nothing to a working office gateway, where each step is a policy you can paste and run and each one builds on the last.
 
-Every policy on these pages compiles. If one does not, that is a bug in the page — `fwl check <file>` is the same check the box runs before it will load anything.
+Every policy on these pages compiles. If one does not, that is a bug in the page; `fwl check <file>` is the same check the box runs before it will load anything.
 
 ## The path
 
@@ -13,13 +13,13 @@ Every policy on these pages compiles. If one does not, that is a bug in the page
 | 1 | Write a policy, understand rule order and the default action | [01-first-policy.md](01-first-policy.md) |
 | 2 | Match on addresses, ports, TCP flags and ICMP | [02-matching.md](02-matching.md) |
 | 3 | Split a box into zones and move traffic between them | [03-zones.md](03-zones.md) |
-| 4 | Write stateful policy — `established`, and why `related` is not optional | [04-stateful.md](04-stateful.md) |
-| 5 | Find out what your policy is doing — `count` and `log` | [05-observability.md](05-observability.md) |
-| 6 | Build a real gateway — `masquerade`, `snat`, `dnat`, port forwarding | [06-nat.md](06-nat.md) |
-| 7 | Survive a flood — `rate_limit`, `scope=` and `precision=` | [07-rate-limiting.md](07-rate-limiting.md) |
-| 8 | Share logic between zones — helpers, Tier 2, and what the splitter does | [08-advanced.md](08-advanced.md) |
-| 9 | Allow egress to DNS names by what clients were told — `observe dns_responses` | [09-dns-observed.md](09-dns-observed.md) |
-| 10 | Test a policy before the box runs it — `.pkt` cases and `fwl test --source` | [10-testing.md](10-testing.md) |
+| 4 | Write stateful policy: `established`, and why `related` is not optional | [04-stateful.md](04-stateful.md) |
+| 5 | Find out what your policy is doing: `count` and `log` | [05-observability.md](05-observability.md) |
+| 6 | Build a real gateway: `masquerade`, `snat`, `dnat`, port forwarding | [06-nat.md](06-nat.md) |
+| 7 | Survive a flood: `rate_limit`, `scope=` and `precision=` | [07-rate-limiting.md](07-rate-limiting.md) |
+| 8 | Share logic between zones: helpers, Tier 2, and what the splitter does | [08-advanced.md](08-advanced.md) |
+| 9 | Allow egress to DNS names by what clients were told: `observe dns_responses` | [09-dns-observed.md](09-dns-observed.md) |
+| 10 | Test a policy before the box runs it: `.pkt` cases and `fwl test --source` | [10-testing.md](10-testing.md) |
 
 ## Before you start
 

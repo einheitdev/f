@@ -8,8 +8,8 @@ This assumes the software is already on the box and provisioned. Getting it ther
 
 Two ports, and this page calls them what they are for the rest of their lives:
 
-- **`wan0`** — the office uplink. Nothing is bound to it. That is the point of it.
-- **`lan0`** — the test bench. This is where the services live.
+- **`wan0`**: the office uplink. Nothing is bound to it. That is the point of it.
+- **`lan0`**: the test bench. This is where the services live.
 
 ---
 
@@ -26,7 +26,7 @@ Write down the two MAC addresses and which physical socket each one is. Label th
 
 ## 2. Say what the box is
 
-Everything the box is lives in one file, `/etc/f/system.yaml`, and you can write the whole of it from the CLI. Each command edits that file in place and applies it — including starting the service unit a binding implies, and stopping one nothing binds any more. Nothing is written anywhere else, and there is no second step.
+Everything the box is lives in one file, `/etc/f/system.yaml`, and you can write the whole of it from the CLI. Each command edits that file in place and applies it, including starting the service unit a binding implies, and stopping one nothing binds any more. Nothing is written anywhere else, and there is no second step.
 
 ```
 $ einheit-f set zone wan
@@ -39,7 +39,7 @@ $ einheit-f set dhcp testnet 10.10.0.100-10.10.0.200 12h
 $ einheit-f set dns testnet 9.9.9.9 1.1.1.1
 ```
 
-`set interface zone` on a port the configuration has not seen before declares it *and pins it to the MAC the kernel reports for it*, which is why you wrote those down in step 1. A MAC pin does not survive a replaced NIC. Where that matters (a VM, or a box whose cards get swapped), change `mac:` to the port's `path:` (`udevadm info /sys/class/net/<port> | grep ID_PATH=` prints it), which belongs to the slot. firstboot already pins by path wherever udev knows one. The names above are the ones the ports have now; giving them the durable names this page uses — `wan0`, `lan0` — means editing the `interfaces:` keys, which is a rename and is covered in [reference/system-yaml.md](reference/system-yaml.md).
+`set interface zone` on a port the configuration has not seen before declares it *and pins it to the MAC the kernel reports for it*, which is why you wrote those down in step 1. A MAC pin does not survive a replaced NIC. Where that matters (a VM, or a box whose cards get swapped), change `mac:` to the port's `path:` (`udevadm info /sys/class/net/<port> | grep ID_PATH=` prints it), which belongs to the slot. firstboot already pins by path wherever udev knows one. The names above are the ones the ports have now; giving them the durable names this page uses (`wan0`, `lan0`) means editing the `interfaces:` keys, which is a rename and is covered in [reference/system-yaml.md](reference/system-yaml.md).
 
 What the commands wrote:
 
@@ -68,9 +68,9 @@ services:
       upstream: [9.9.9.9, 1.1.1.1]
 ```
 
-You can also write that file by hand — start from `deploy/system.yaml.example`, which is the same shape with every option commented — and the CLI will keep your comments and your ordering when it next edits it. The two are the same document, not two ways of configuring the box.
+You can also write that file by hand (start from `deploy/system.yaml.example`, which is the same shape with every option commented), and the CLI will keep your comments and your ordering when it next edits it. The two are the same document, not two ways of configuring the box.
 
-Read the `services` block again and notice what is not in it: no interface name, anywhere. `set dhcp` takes a zone and has no argument for a port either. Services bind to a zone, so "DHCP answers on the uplink" is not a configuration mistake you can make — at the prompt or in the file. See [concepts.md](concepts.md#zone-to-service-why-the-rogue-dhcp-leak-is-inexpressible).
+Read the `services` block again and notice what is not in it: no interface name, anywhere. `set dhcp` takes a zone and has no argument for a port either. Services bind to a zone, so "DHCP answers on the uplink" is not a configuration mistake you can make, at the prompt or in the file. See [concepts.md](concepts.md#zone-to-service-why-the-rogue-dhcp-leak-is-inexpressible).
 
 **Two keys still need the editor**: `gateway:` on a static interface, and `address6:` on a zone that advertises IPv6. There is no verb for either yet, and [reference/cli.md](reference/cli.md#gaps-in-the-command-surface) says so.
 
@@ -101,7 +101,7 @@ f-dnsmasq.service: STARTED — it was not running, and systemd now reports it ac
 
 This generated the dnsmasq config from the model, had dnsmasq validate it, and installed it. The generated files are derived artifacts: digest-stamped, never hand-edited, and an edit to one is reported as drift rather than quietly overwritten.
 
-The last line is the apply owning the service. The units this model implies are enabled and started by the apply that makes it live, and one the model no longer binds anywhere is stopped by the same apply — you do not reach for `systemctl` after a `set dhcp`. What that line reports is read back out of `systemctl show` **after** the action, never taken from the exit code: `systemctl enable --now` exits 0 for a unit that started, crashed and entered auto-restart. If the service will not run, this command is an **error** rather than a success with a note, because a configuration on disk that nothing is serving is not an applied configuration.
+The last line is the apply owning the service. The units this model implies are enabled and started by the apply that makes it live, and one the model no longer binds anywhere is stopped by the same apply; you do not reach for `systemctl` after a `set dhcp`. What that line reports is read back out of `systemctl show` **after** the action, never taken from the exit code: `systemctl enable --now` exits 0 for a unit that started, crashed and entered auto-restart. If the service will not run, this command is an **error** rather than a success with a note, because a configuration on disk that nothing is serving is not an applied configuration.
 
 **If the output ends with a `PENDING RENAME` block, stop and read it.** It means the ports named in that configuration do not exist under those names yet, so nothing you just wrote is in effect. The block gives you the three commands that apply the rename, and [recovery.md](recovery.md#a-configuration-was-applied-but-the-ports-it-names-do-not-exist-yet) explains why it happens. A reboot also works.
 
@@ -125,7 +125,7 @@ $ einheit-f show system
 
 Two rows earn their place here.
 
-**`PRESENT`** answers "is the port in the `PINNED TO` column plugged into this box right now". It matches on the hardware identity, not on the name — the name is the thing that has not happened yet when a rename is pending. Anything other than `yes` is explained underneath the table.
+**`PRESENT`** answers "is the port in the `PINNED TO` column plugged into this box right now". It matches on the hardware identity, not on the name, because the name is the thing that has not happened yet when a rename is pending. Anything other than `yes` is explained underneath the table.
 
 **`excluded`** is the containment said out loud: the uplink is named as a port DHCP will not answer on, rather than merely being left out of a list.
 
@@ -135,7 +135,7 @@ $ einheit-f show services
  dhcp+dns (dnsmasq) │ running │ testnet │ lan0     │ lan0       │ f-dnsmasq.service
 ```
 
-`BOUND TO` is what you asked for. `ANSWERS ON` is read out of the kernel's socket table — where the daemon actually is. They are two columns because the whole reason this view exists is the case where they disagree, and a column computed from the config cannot disagree with the config.
+`BOUND TO` is what you asked for. `ANSWERS ON` is read out of the kernel's socket table: where the daemon actually is. They are two columns because the whole reason this view exists is the case where they disagree, and a column computed from the config cannot disagree with the config.
 
 ## 6. Plug a board in
 
@@ -151,7 +151,7 @@ At this point the bench has addresses and can resolve names. It cannot yet reach
 
 ## 7. Give the bench a way out
 
-The policy is a second document, `/etc/f/rules.fw`. Its shape — which zone gets which block, and in what order the statements go — is the thing worth understanding, so write it once:
+The policy is a second document, `/etc/f/rules.fw`. Its shape (which zone gets which block, and in what order the statements go) is the thing worth understanding, so write it once:
 
 ```
 zone wan = [wan0]
@@ -187,7 +187,7 @@ If you want to understand what you just pasted rather than only run it, that pol
 
 ## 8. Change it without opening it again
 
-From here the policy is *evolved*, and the everyday changes have verbs. Look at it first — the numbers are what the removal verb takes, and they restart in each block:
+From here the policy is *evolved*, and the everyday changes have verbs. Look at it first: the numbers are what the removal verb takes, and they restart in each block:
 
 ```
 $ einheit-f show policy wan
@@ -200,7 +200,7 @@ this is the policy source on disk; `show zones` reports what fd
 has loaded and attached
 ```
 
-Read the `MATCHES` column. `default drop` acts on every packet that reaches it and stops there, so nothing written below it can ever match — which is why you do not choose where a new rule goes:
+Read the `MATCHES` column. `default drop` acts on every packet that reaches it and stops there, so nothing written below it can ever match, which is why you do not choose where a new rule goes:
 
 ```
 $ einheit-f set rule wan allow tcp 22
@@ -233,7 +233,7 @@ $ einheit-f no rule wan 2
 $ einheit-f no forward wan tcp 80
 ```
 
-`show policy` reads the file. `show zones` reads what `fd` has actually loaded and attached — different questions, and the reason they are different commands.
+`show policy` reads the file. `show zones` reads what `fd` has actually loaded and attached: different questions, and the reason they are different commands.
 
 ## 9. Look at what is happening
 
@@ -244,7 +244,7 @@ $ einheit-f show conntrack      # the connection table
 $ einheit-f show device 10.10.0.132
 ```
 
-`show device` is the one to remember. It joins the lease, the device journal and the connection table, and it answers "what is this thing talking to" for a device *behind* the masquerade — which is exactly the question a tool that filters conntrack by the device's address gets wrong, because behind NAT that address is not on the wire.
+`show device` is the one to remember. It joins the lease, the device journal and the connection table, and it answers "what is this thing talking to" for a device *behind* the masquerade, which is exactly the question a tool that filters conntrack by the device's address gets wrong, because behind NAT that address is not on the wire.
 
 ---
 

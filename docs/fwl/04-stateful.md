@@ -16,7 +16,7 @@ default drop
 redirect to wan
 ```
 
-`conntrack(pkt).state` is the first construct with a side effect. The connection table is a BPF map; an allowed `new` packet **creates** the entry that a later packet reads as `established`. Reading the state does not create anything, and `redirect` alone does not either — entry creation happens on an explicit `allow`.
+`conntrack(pkt).state` is the first construct with a side effect. The connection table is a BPF map; an allowed `new` packet **creates** the entry that a later packet reads as `established`. Reading the state does not create anything, and `redirect` alone does not either: entry creation happens on an explicit `allow`.
 
 The states:
 
@@ -38,7 +38,7 @@ allow if conntrack(pkt).state == established      # wrong
 allow if conntrack(pkt).state in [established, related]   # right
 ```
 
-An ICMP error carries no ports. It is an ICMP packet whose payload contains the head of the datagram that provoked it, so it can never be `established` in its own right — its tuple is not the flow's tuple. It is `related`: classified from the tuple *embedded in the datagram it carries*.
+An ICMP error carries no ports. It is an ICMP packet whose payload contains the head of the datagram that provoked it, so it can never be `established` in its own right, because its tuple is not the flow's tuple. It is `related`: classified from the tuple *embedded in the datagram it carries*.
 
 The error that matters is fragmentation-needed. Path-MTU discovery is how a host learns that a link somewhere along the route has a smaller MTU than it assumed, and the mechanism is exactly this ICMP error coming back. Drop it and:
 
@@ -66,7 +66,7 @@ allow
 redirect to wan
 ```
 
-That still does not work, and the reason is instructive. `allow` is terminal, so `redirect to wan` is dead code — everything from the bench is handed to the local stack and nothing ever leaves. The gateway needs the entry to be created *and* the packet to be forwarded, and only one action can be terminal.
+That still does not work, and the reason is instructive. `allow` is terminal, so `redirect to wan` is dead code: everything from the bench is handed to the local stack and nothing ever leaves. The gateway needs the entry to be created *and* the packet to be forwarded, and only one action can be terminal.
 
 The shape that works is in [step 6](06-nat.md), where the NAT rewrite creates the mapping and `redirect` stays the terminal action. Until then, this is the honest version of a two-zone stateful policy where the box itself is the endpoint:
 
@@ -88,7 +88,7 @@ default drop
 
 **It does not survive a policy that changes shape.** The map is pinned, so it survives a daemon restart; a bundle that declares the map differently cannot adopt it. See [recovery.md](../recovery.md#a-restart-left-pins-behind-in-bpffs).
 
-**It is not a substitute for a default action.** An `invalid` packet is not `established`, so it falls through — to whatever the last line says.
+**It is not a substitute for a default action.** An `invalid` packet is not `established`, so it falls through to whatever the last line says.
 
 **It does not know about application protocols.** There is no FTP helper, no SIP helper. `related` means ICMP errors, not a second data connection somebody negotiated in a payload.
 

@@ -1,19 +1,19 @@
-# .pkt v0.2 — Test Case Format Specification
+# .pkt v0.2: Test Case Format Specification
 
 ## What .pkt v0.2 Is
 
 A `.pkt` v0.2 file is one test case for the FWL v0.2 verification
-loop. It is a strict superset of [v0.1](PKT_V01_SPEC.md) — every v0.1
-case is a valid v0.2 case with identical semantics — plus three
+loop. It is a strict superset of [v0.1](PKT_V01_SPEC.md): every v0.1
+case is a valid v0.2 case with identical semantics, plus three
 additions for the three v0.2 constructs:
 
-1. **`tcp6(...)`, `udp6(...)`, `icmp6(...)` builders** — IPv6
+1. **`tcp6(...)`, `udp6(...)`, `icmp6(...)` builders**: IPv6
    counterparts of the v0.1 `tcp/udp/icmp` builders, producing
    Ethernet (EtherType `0x86DD`) + IPv6 fixed header + L4 frames.
 2. **`truncate_to` table extended for IPv6.** The bookkeeping table
    in v0.1 §"`truncate_to`" is augmented with the 14 + 40 = 54-byte
    L3 boundary for IPv6 frames.
-3. **`expected.load_action`** — a new sub-field that asserts the
+3. **`expected.load_action`**: a new sub-field that asserts the
    daemon's behaviour at bundle-attach time, used to test the
    `geoip.json`-missing path that's specific to v0.2.
 
@@ -67,7 +67,7 @@ frame. No extension headers in the default output (see
 Note: the `src_ip`/`dst_ip` field names are reused for symmetry with
 the IPv4 builders; the values are IPv6 strings, so the type is
 unambiguous to the loader. `src_ip6` and `dst_ip6` are not separate
-fields on the IPv6 builders — using either spelling on a `tcp6`
+fields on the IPv6 builders; using either spelling on a `tcp6`
 builder is a load error.
 
 ### `udp6(...)`
@@ -95,7 +95,7 @@ ICMPv6 type/code/sequence are fixed (Echo Request, type 128, code 0,
 id 0, sequence 0) in v0.2 and not exposed as builder fields. v0.3 may
 parameterise them.
 
-Since then the builder takes `type`, `code` and `hop_limit` too, and `hbh=true` puts an 8-byte hop-by-hop options header ahead of the message -- a router alert saying MLD, as an MLDv2 report carries one (RFC 3810 § 5) -- so the fixed header's next header is 0. The parse prelude chases no extension header (FWL_V04_SPEC.md § ICMP fields), so such a packet's decoded `proto` is `ipv6-hopopt` (`pkt.HBH6_PROTO`), which no protocol keyword matches, and it has no `icmp6_type` or `icmp6_code`; its addresses are read as any IPv6 packet's. Not with a fragment. `fwl/tests/corpus/08_ipv6_fields/pass_hbh_*` hold it to the three oracles.
+Since then the builder takes `type`, `code` and `hop_limit` too, and `hbh=true` puts an 8-byte hop-by-hop options header ahead of the message (a router alert saying MLD, as an MLDv2 report carries one, RFC 3810 § 5), so the fixed header's next header is 0. The parse prelude chases no extension header (FWL_V04_SPEC.md § ICMP fields), so such a packet's decoded `proto` is `ipv6-hopopt` (`pkt.HBH6_PROTO`), which no protocol keyword matches, and it has no `icmp6_type` or `icmp6_code`; its addresses are read as any IPv6 packet's. Not with a fragment. `fwl/tests/corpus/08_ipv6_fields/pass_hbh_*` hold it to the three oracles.
 
 ### Decoded fields produced
 
@@ -119,12 +119,12 @@ v4 and v6 addresses:
 }
 ```
 
-The IPv4 builders' decoded dict is unchanged (`src_ip` / `dst_ip` remain the v4 keys). Two builders never produce the same v4-key set — so a rule referencing `pkt.src_ip` against an IPv6-builder packet finds the field absent and falls through, matching the spec's cross-family rule.
+The IPv4 builders' decoded dict is unchanged (`src_ip` / `dst_ip` remain the v4 keys). Two builders never produce the same v4-key set, so a rule referencing `pkt.src_ip` against an IPv6-builder packet finds the field absent and falls through, matching the spec's cross-family rule.
 
-**Interpreter access to v6-builder decoded fields is gated by FWL_V02's v6-surface activation rule** (`FWL_V02_SPEC.md` §"Compilation"). The decoded dict above is the *wire-level truth* of the packet — `proto: "tcp"` correctly reflects the IPv6 fixed header's `next_header` byte, the `src_port`/`dst_port` keys correctly reflect the TCP header — but reading those fields through `pkt.<field>` from the AST interpreter must follow the same activation rule the BPF emitter uses:
+**Interpreter access to v6-builder decoded fields is gated by FWL_V02's v6-surface activation rule** (`FWL_V02_SPEC.md` §"Compilation"). The decoded dict above is the *wire-level truth* of the packet: `proto: "tcp"` correctly reflects the IPv6 fixed header's `next_header` byte, the `src_port`/`dst_port` keys correctly reflect the TCP header, but reading those fields through `pkt.<field>` from the AST interpreter must follow the same activation rule the BPF emitter uses:
 
 - For a program **touching IPv6 fields** (any of `pkt.src_ip6`, `pkt.dst_ip6`, `pkt.proto == icmp6`, or a `geoip(...)` whose LHS has type `ipv6`), the interpreter reads the v6-builder decoded dict directly and `pkt.proto == tcp` matches v6 TCP packets.
-- For a program **not touching IPv6 fields** (a v0.1-shaped program), the interpreter must treat every read of `pkt.proto`, `pkt.src_port`, `pkt.dst_port`, `pkt.tcp.syn`, `pkt.tcp.ack`, `pkt.src_ip`, `pkt.dst_ip` against a v6-builder packet as **unreadable** (the v6 parse path is inactive in the BPF emitter; the rule falls through, identical to BPF behaviour). The v6-only keys `src_ip6`/`dst_ip6` are already absent from the v0.1 surface, so the interpreter naturally falls through any rule referencing them — but the v0.1-shaped fields above need explicit gating so the AST interpreter and BPF runtime stay in agreement.
+- For a program **not touching IPv6 fields** (a v0.1-shaped program), the interpreter must treat every read of `pkt.proto`, `pkt.src_port`, `pkt.dst_port`, `pkt.tcp.syn`, `pkt.tcp.ack`, `pkt.src_ip`, `pkt.dst_ip` against a v6-builder packet as **unreadable** (the v6 parse path is inactive in the BPF emitter; the rule falls through, identical to BPF behaviour). The v6-only keys `src_ip6`/`dst_ip6` are already absent from the v0.1 surface, so the interpreter naturally falls through any rule referencing them, but the v0.1-shaped fields above need explicit gating so the AST interpreter and BPF runtime stay in agreement.
 
 This rule is what preserves the v0.1 strict-superset guarantee at the language level: an unmodified v0.1 program produces identical interpreter and BPF verdicts on every test packet, including v6 packets, exactly as in v0.1.
 
@@ -162,7 +162,7 @@ table applies:
 | `truncate_to` | Decoded fields kept |
 |---|---|
 | 0..13 | none (Ethernet incomplete) |
-| 14..33 | none (Ethernet only — L3 unreadable) |
+| 14..33 | none (Ethernet only, L3 unreadable) |
 | 34..(34 + L4 hdr - 1) | `proto`, `src_ip`, `dst_ip` only |
 | ≥ 34 + L4 hdr | all decoded fields |
 
@@ -171,7 +171,7 @@ table applies:
 | `truncate_to` | Decoded fields kept |
 |---|---|
 | 0..13 | none (Ethernet incomplete) |
-| 14..53 | none (Ethernet only — IPv6 fixed header unreadable) |
+| 14..53 | none (Ethernet only, IPv6 fixed header unreadable) |
 | 54..(54 + L4 hdr - 1) | `proto`, `src_ip6`, `dst_ip6` only |
 | ≥ 54 + L4 hdr | all decoded fields |
 
@@ -233,7 +233,7 @@ expected:
 
 > Status (2026-05-01): `truncate_to` was spec-only at the v0.1
 > snapshot per `f/docs/PKT_V01_SPEC.md`'s status table. The IPv6
-> additions inherit that status — v0.2 work in `pkt.py`/`runner.py`
+> additions inherit that status: v0.2 work in `pkt.py`/`runner.py`
 > implements both at once.
 
 ## `expected.load_action` (new in v0.2)
@@ -255,7 +255,7 @@ Values:
 
 When `load_action: refuse`, `bpf_action` and `counter_changes` and
 `log_events` must not be present (the program never runs).
-`compiles: true` is still required — the source compiles cleanly; the
+`compiles: true` is still required: the source compiles cleanly; the
 failure is at attach time, not compile time.
 
 The runner enforces:
@@ -349,33 +349,33 @@ All other top-level/sub-object keys keep their v0.1 shape.
 
 Restating the .pkt deferral list with v0.2 additions:
 
-- **Multi-packet sequences** — still one packet per case.
-- **Raw-byte packets** — still deferred. Truncation covers the
+- **Multi-packet sequences**: still one packet per case.
+- **Raw-byte packets**: still deferred. Truncation covers the
   bounds-check fall-through cases for both v4 and v6.
-- **IPv6 extension headers in builder output** — fixed-header only
+- **IPv6 extension headers in builder output**: fixed-header only
   in v0.2; v0.3 may add `tcp6_with_ext(...)` or a generic
   `extensions=[hop_by_hop, fragment]` parameter. Cases that need to
   test the spec's "ext-hdr packet has unreadable L4" rule must
   hand-craft the bytes via raw-byte support, deferred to v0.3.
-- **ICMPv6 type/code customization** — fixed Echo Request in v0.2.
-- **IPv4-mapped IPv6 addresses in v4 builders** — `src_ip` on a
+- **ICMPv6 type/code customization**: fixed Echo Request in v0.2.
+- **IPv4-mapped IPv6 addresses in v4 builders**: `src_ip` on a
   `tcp(...)` builder must be a dotted quad; an IPv6-mapped quad is
   not valid input. Use `tcp6(...)` with an IPv6-mapped address
   (`::ffff:1.2.3.4`) when testing IPv4-mapped semantics.
-- **Custom Ethernet headers, VLAN tags, double-tagging** — fixed
+- **Custom Ethernet headers, VLAN tags, double-tagging**: fixed
   MACs and EtherType.
-- **`load_action: <other>`** — only `attach` and `refuse` exist in
+- **`load_action: <other>`**: only `attach` and `refuse` exist in
   v0.2. v0.3 may add `partial_attach` for split bundles.
 
 ## Implementation Status (delta)
 
 | Area | Status (2026-05-01) |
 |---|---|
-| `tcp6`, `udp6`, `icmp6` builder constructors | spec-only — implementation lands during Construct 1 |
-| IPv6 `truncate_to` table | spec-only — co-implements with `tcp6/udp6/icmp6` |
-| `expected.load_action` `attach` (default) | spec-only — runner already attaches; the field merely makes the assertion explicit |
-| `expected.load_action` `refuse` | spec-only — implementation lands during Construct 2 (`geoip()`) |
-| `expected.load_error_pattern` | spec-only — same dependency as `load_action: refuse` |
+| `tcp6`, `udp6`, `icmp6` builder constructors | spec-only; implementation lands during Construct 1 |
+| IPv6 `truncate_to` table | spec-only; co-implements with `tcp6/udp6/icmp6` |
+| `expected.load_action` `attach` (default) | spec-only; runner already attaches; the field merely makes the assertion explicit |
+| `expected.load_action` `refuse` | spec-only; implementation lands during Construct 2 (`geoip()`) |
+| `expected.load_error_pattern` | spec-only; same dependency as `load_action: refuse` |
 
 Cases that exercise unimplemented rows above must carry a
 `pattern_tags: [v0.2-pending]` annotation so `hone regress` can
@@ -388,5 +388,5 @@ the corresponding cases lose the annotation in the same PR.
 extended `truncate_to` table for IPv6 frames, and a `load_action`
 field for asserting bundle-attach behaviour. Every v0.1 case loads
 and runs unchanged; v0.2 cases that exercise IPv6 or geoip use the
-new pieces. The verification methodology — three oracles, all must
-agree — is unchanged.
+new pieces. The verification methodology (three oracles, all must
+agree) is unchanged.

@@ -1,6 +1,6 @@
 # f 0.10.0
 
-f is an eBPF/XDP firewall and a Kubernetes CNI. It consists of a policy language (FWL) compiled to BPF, a daemon (`fd`) that loads it, a CLI (`einheit-f`), a web dashboard, and, for clusters, `f-cni`, `f-agent` and `kubectl f`. **0.10.0 brings FWL to the cluster as `FirewallPolicy` -- learned bans, rate limits per source and blocklists, each policy with its own tests that must pass before it is enforced -- encrypts the last unencrypted leg of WireGuard clusters, and keeps working past 2,047 nodes.**
+f is an eBPF/XDP firewall and a Kubernetes CNI. It consists of a policy language (FWL) compiled to BPF, a daemon (`fd`) that loads it, a CLI (`einheit-f`), a web dashboard, and, for clusters, `f-cni`, `f-agent` and `kubectl f`. **0.10.0 brings FWL to the cluster as `FirewallPolicy` (learned bans, rate limits per source and blocklists, each policy with its own tests that must pass before it is enforced), encrypts the last unencrypted leg of WireGuard clusters, and keeps working past 2,047 nodes.**
 
 ## Conformance
 
@@ -28,7 +28,7 @@ Each policy carries its own `.pkt` tests. Every node's agent runs them before th
 
 ### WireGuard: the NodePort reply is encrypted
 
-With `encryption: wireguard`, the reply of a NodePort or LoadBalancer connection that one node sends on to a backend on another node now crosses between the nodes through WireGuard too. 0.9.0 sent it in the clear. The receiving node's `f_wg` hands the reply to its uplink for the reverse translation (FWL `endpoints wg { handoff = uplink }`, [FWL_V04_SPEC.md § Handoff](FWL_V04_SPEC.md#handoff----replies-that-arrive-on-an-l3-device)). A node publishes the annotation `f.einheit.dev/wireguard-handoff: on` once it can take such replies, and other nodes encrypt them only towards nodes that do, so a rolling upgrade loses no NodePort connection. See [docs/kubernetes.md § Encryption between nodes](kubernetes.md#encryption-between-nodes).
+With `encryption: wireguard`, the reply of a NodePort or LoadBalancer connection that one node sends on to a backend on another node now crosses between the nodes through WireGuard too. 0.9.0 sent it in the clear. The receiving node's `f_wg` hands the reply to its uplink for the reverse translation (FWL `endpoints wg { handoff = uplink }`, [FWL_V04_SPEC.md § Handoff](FWL_V04_SPEC.md#handoff-replies-that-arrive-on-an-l3-device)). A node publishes the annotation `f.einheit.dev/wireguard-handoff: on` once it can take such replies, and other nodes encrypt them only towards nodes that do, so a rolling upgrade loses no NodePort connection. See [docs/kubernetes.md § Encryption between nodes](kubernetes.md#encryption-between-nodes).
 
 ### Large clusters
 
@@ -75,7 +75,7 @@ f 0.9.0 against upstream Cilium 1.20.5 on GKE, two clusters measured at the same
   - On GKE both f and Cilium topped out at 1.5-1.6 Gb/s between two nodes, with one stream and with eight; the cause (the NIC's receive hashing of one UDP flow, or a per-flow limit of the network) is not known. f's request/response latency with WireGuard was 13-19% higher than Cilium's.
   - Tested on kind; not yet on GKE's conformance suites or on EKS. It does not remove EKS's source/destination-check requirement.
   - An ICMPv6 error about a NodePort flow sent on to another node is not translated, encrypted or not.
-- **FirewallPolicy:** no GeoIP; no reading the agent's identities (select pods with the selectors); Tier 1 rules only; no `status` on the object; no admission webhook, so a refused version is reported after `kubectl apply`, not refused by it -- run `kubectl f policy test` in CI. Rate limits are per CPU.
+- **FirewallPolicy:** no GeoIP; no reading the agent's identities (select pods with the selectors); Tier 1 rules only; no `status` on the object; no admission webhook, so a refused version is reported after `kubectl apply`, not refused by it; run `kubectl f policy test` in CI. Rate limits are per CPU.
 - **FQDNPolicy:** DNS over TCP, DoT and DoH are not seen; answers past the 8th in a response are not learned; a response that arrived before the policy taught nothing; `*.example.com` matches any depth below it, not `example.com` itself.
 - **Stack headroom:** the widest dual-stack pod program uses exactly the kernel verifier's 512-byte stack; a test fails anything over it.
 - **IPv6 underlay:** the tunnel runs over IPv4 only.

@@ -1,4 +1,4 @@
-# FWL v0.4 — Language Specification
+# FWL v0.4: Language Specification
 
 ## What FWL Is
 
@@ -11,10 +11,10 @@ strict superset of [v0.2](FWL_V02_SPEC.md): every v0.2 program is a
 valid v0.4 program with identical packet semantics. v0.4 adds two
 protocol-field constructs to the v0.2 surface:
 
-1. **All eight TCP flags** — `pkt.tcp.fin`, `pkt.tcp.rst`,
+1. **All eight TCP flags**: `pkt.tcp.fin`, `pkt.tcp.rst`,
    `pkt.tcp.psh`, `pkt.tcp.urg`, `pkt.tcp.ece`, `pkt.tcp.cwr` join the
    existing `pkt.tcp.syn` and `pkt.tcp.ack`.
-2. **ICMP and ICMPv6 type/code** — `pkt.icmp.type`, `pkt.icmp.code`,
+2. **ICMP and ICMPv6 type/code**: `pkt.icmp.type`, `pkt.icmp.code`,
    `pkt.icmp6.type`, `pkt.icmp6.code`.
 
 Everything else from v0.2 is preserved. Both constructs follow the
@@ -26,7 +26,7 @@ three independent oracles (the spec, the AST interpreter, and
 v0.4 also adds two larger surfaces documented in their own sections
 below: **VLAN 802.1Q** matching (`pkt.vlan_id`, `pkt.vlan_priority`)
 and **stateful conntrack** (`conntrack(pkt).state`). Conntrack is the
-first construct with a side effect — an allowed `new` packet creates
+first construct with a side effect: an allowed `new` packet creates
 the connection-tracking entry a later packet reads as `established`.
 
 ## Surface deltas relative to v0.2
@@ -44,7 +44,7 @@ the connection-tracking entry a later packet reads as `established`.
 
 `ident` is a reserved word from the identities work onward (§ Tables); `identity`, `ident_x` and every other identifier that merely starts with it are not.
 
-No v0.4 reservation breaks v0.2 backward compatibility: the new field spellings (`fin`, `rst`, `psh`, `urg`, `ece`, `cwr`, `type`, `code`) are recognized only as field segments after `pkt.tcp.` / `pkt.icmp.` / `pkt.icmp6.`, not as globally reserved words. A Tier 2 local named `type` or a counter named `code` remains permitted. `global` is likewise not a reserved word — it is recognized only as the value of a `rate_limit` `scope=` field, so an interface, zone, or counter named `global` keeps working. Nor are `precision`, `exact` and `per_cpu` (§ 6.7, *Precision*): they are read only as a `rate_limit` option.
+No v0.4 reservation breaks v0.2 backward compatibility: the new field spellings (`fin`, `rst`, `psh`, `urg`, `ece`, `cwr`, `type`, `code`) are recognized only as field segments after `pkt.tcp.` / `pkt.icmp.` / `pkt.icmp6.`, not as globally reserved words. A Tier 2 local named `type` or a counter named `code` remains permitted. `global` is likewise not a reserved word; it is recognized only as the value of a `rate_limit` `scope=` field, so an interface, zone, or counter named `global` keeps working. Nor are `precision`, `exact` and `per_cpu` (§ 6.7, *Precision*): they are read only as a `rate_limit` option.
 
 ## TCP Flags (all 8)
 
@@ -94,13 +94,13 @@ single bits in the TCP header flags byte (offset 13).
   matches a bare SYN; `pkt.tcp.fin and pkt.tcp.psh and pkt.tcp.urg`
   matches the "XMAS" flag combination.
 - Flags are readable on both IPv4 TCP (`tcp(...)`) and IPv6 TCP
-  (`tcp6(...)`) frames — the dual-stack prelude extracts them on both
+  (`tcp6(...)`) frames; the dual-stack prelude extracts them on both
   paths into the same variables.
 
 **Edge cases.**
 
 - *Flag on a non-TCP packet.* A rule referencing `pkt.tcp.rst` does not
-  match a UDP, ICMP, or ICMPv6 packet — the L4 TCP parse never runs, so
+  match a UDP, ICMP, or ICMPv6 packet: the L4 TCP parse never runs, so
   the flag stays unread and the condition is false.
 - *Truncated TCP header.* A frame whose TCP header is cut short (less
   than the full 20-byte `struct tcphdr`) does not satisfy any flag
@@ -108,11 +108,11 @@ single bits in the TCP header flags byte (offset 13).
 - *All flags clear.* A TCP segment with a zero flags byte matches
   `not pkt.tcp.fin and not pkt.tcp.syn and ...` for every flag.
 - *Flag combinations.* `pkt.tcp.fin and pkt.tcp.syn` (an illegal but
-  observable combination) is matchable — FWL reports what the bits say,
+  observable combination) is matchable; FWL reports what the bits say,
   it does not validate TCP state.
 - *Interaction with `not`.* `not pkt.tcp.ece` is true on a non-TCP
   frame only if the surrounding condition's other terms already
-  established that the field is unreadable — by itself `not pkt.tcp.ece`
+  established that the field is unreadable; by itself `not pkt.tcp.ece`
   evaluates the unread (false) bit, so `not pkt.tcp.ece` is true. This
   matches the existing syn/ack `not` semantics.
 
@@ -156,7 +156,7 @@ pkt.icmp6.code           # ICMPv6 code byte
 ```
 
 `pkt.icmp.*` reads the ICMPv4 header; `pkt.icmp6.*` reads the ICMPv6
-header. They are distinct fields with distinct guards — the wire
+header. They are distinct fields with distinct guards: the wire
 protocols, EtherTypes, and type-number spaces differ.
 
 Operands they accept:
@@ -167,7 +167,7 @@ Operands they accept:
 | integer range | `lo..hi` | `pkt.icmp6.type in 133..137` |
 | integer list | `[ n, ... ]` | `pkt.icmp.type in [0, 3, 11]` |
 
-Operators: `==`, `!=`, `<`, `<=`, `>`, `>=`, `in` — the same surface as
+Operators: `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, the same surface as
 port fields. There is no boolean form (these are numeric u8 fields, not
 flags).
 
@@ -182,7 +182,7 @@ flags).
 - A range `lo..hi` requires `0 <= lo <= hi <= 255`.
 - `pkt.icmp.*` reads require a `pkt.proto == icmp` guard on the path.
   `pkt.icmp6.*` reads require a `pkt.proto == icmp6` guard. Crossing
-  them — `pkt.icmp.type` under an `icmp6` guard, or vice versa — is a
+  them (`pkt.icmp.type` under an `icmp6` guard, or vice versa) is a
   compile error (the guard table treats `icmp` and `icmp6` as distinct
   protocols).
 - When hoisted into a Tier 2 local (`t = pkt.icmp.type`), the local
@@ -204,7 +204,7 @@ flags).
   compiler emits an ICMPv6 branch in the IPv6 path: at the fixed offset
   after the 40-byte IPv6 header, if `next_header == IPPROTO_ICMPV6`
   (58) and the two bytes are in-bounds, `type` and `code` are read,
-  gated by an `icmp6_ok` flag. No extension-header chasing — an ICMPv6
+  gated by an `icmp6_ok` flag. No extension-header chasing: an ICMPv6
   packet behind a Hop-by-Hop or any other extension header has no
   readable `pkt.icmp6.*` (the field reads fall through), identical to
   the v0.2 rule for L4 fields behind extension headers.
@@ -228,7 +228,7 @@ flags).
 - *ICMPv6 NDP range.* `pkt.icmp6.type in 133..137` matches the
   Neighbor Discovery message types (router solicitation 133, router
   advertisement 134, neighbor solicitation 135, neighbor advertisement
-  136, redirect 137) — the canonical "allow NDP" rule.
+  136, redirect 137), the canonical "allow NDP" rule.
 - *Truncated ICMP.* A frame cut before the 2-byte type/code pair does
   not satisfy any `pkt.icmp.*` / `pkt.icmp6.*` read; the rule falls
   through (`icmp_ok` / `icmp6_ok` stays 0).
@@ -333,8 +333,8 @@ The Ethernet parse prelude dispatches on EtherType at offset 12:
    usual **offset 14**, and the VLAN fields are not readable.
 
 The compiler computes the L3 offset once (14 untagged, 18 tagged)
-and derives every downstream offset — IPv4 fixed header, IPv6 fixed
-header, TCP/UDP/ICMP — from it. The VLAN tag is **transparent to IP
+and derives every downstream offset (IPv4 fixed header, IPv6 fixed
+header, TCP/UDP/ICMP) from it. The VLAN tag is **transparent to IP
 rules**: an existing IPv4 or IPv6 program matches a VLAN-tagged frame
 exactly as it would the untagged equivalent, because the parser
 re-reads the real EtherType after the tag.
@@ -344,7 +344,7 @@ the field comparison evaluates false (the rule does not match) and
 the program falls through, identical to reading `pkt.dst_port` on an
 ICMP packet. The emitter gates VLAN field comparisons on a `vlan_ok`
 flag set to 1 only inside the tagged branch after the 4-byte tag's
-bounds check succeeds — the same pattern as `v4_ok`/`v6_ok`/`l4_ok`.
+bounds check succeeds, the same pattern as `v4_ok`/`v6_ok`/`l4_ok`.
 
 ### Edge cases
 
@@ -355,7 +355,7 @@ bounds check succeeds — the same pattern as `v4_ok`/`v6_ok`/`l4_ok`.
   `0x88A8` (or a second `0x8100` after the first tag) is a stacked
   VLAN. v0.4 parses the **outer tag only**: for an `0x8100` outer
   tag, the outer VID/PCP are exposed and L3 is parsed after the
-  single 4-byte tag — if the real frame carried a second tag, the
+  single 4-byte tag; if the real frame carried a second tag, the
   bytes the parser reads as the real EtherType are actually the
   inner tag's TPID, so an IP rule will not match (the inner tag is
   not skipped). For an `0x88A8` outer TPID, v0.4 does not recognize
@@ -406,8 +406,8 @@ default drop
 
 ### Builder additions (PKT format)
 
-All packet builders — `tcp()`, `udp()`, `icmp()`, `tcp6()`,
-`udp6()`, `icmp6()` — gain two optional parameters: `vlan_id` and
+All packet builders (`tcp()`, `udp()`, `icmp()`, `tcp6()`,
+`udp6()`, `icmp6()`) gain two optional parameters: `vlan_id` and
 `vlan_priority`. When either is set, the builder inserts a 4-byte
 802.1Q tag (TPID `0x8100`, PCP/DEI/VID) immediately after the
 Ethernet source MAC, shifting the L3 header by 4 bytes. The decoded
@@ -418,7 +418,7 @@ builder call with neither parameter produces an untagged frame
 
 A seventh builder, `icmperr()`, produces an ICMP **error**: the 8-byte
 ICMP header (whose "unused" word carries the RFC 1191 next-hop MTU for
-type 3 code 4) followed by the embedded datagram — a full 20-byte IP
+type 3 code 4) followed by the embedded datagram: a full 20-byte IP
 header plus the first 8 bytes of its transport header. Nothing else in
 the builder language can produce one: `icmp()` emits an 8-byte header
 over a zero body, which no router has ever sent and which carries no
@@ -430,18 +430,18 @@ flow identity at all.
 | `type`, `code` | `3`, `4` | fragmentation needed |
 | `mtu` | `1400` | next-hop MTU (RFC 1191) |
 | `inner_proto` | `tcp` | `tcp`, `udp` or `icmp` |
-| `inner_src_ip` | the error's `dst_ip` | embedded source — an error comes back from the peer a packet went to, so its datagram was addressed *from* the error's destination |
+| `inner_src_ip` | the error's `dst_ip` | embedded source: an error comes back from the peer a packet went to, so its datagram was addressed *from* the error's destination |
 | `inner_dst_ip` | `2.2.2.2` | embedded destination |
 | `inner_src_port`, `inner_dst_port` | `0` | embedded ports (ignored when `inner_proto` is `icmp`) |
-| `inner_len` | `1500` | the ORIGINAL datagram's total length — the router copies the header it could not forward, and that length is why the error exists |
+| `inner_len` | `1500` | the ORIGINAL datagram's total length; the router copies the header it could not forward, and that length is why the error exists |
 
 `vlan_id`, `vlan_priority` and `ihl` apply as to every other v4
 builder. The decoded-fields dict reports `proto: icmp` with
 `icmp_type` / `icmp_code` (an error IS an ICMP packet, and
 `pkt.proto == icmp` matches it), no `src_port` / `dst_port` (an error
 has none), and the embedded tuple under `_inner_proto`,
-`_inner_src_ip`, `_inner_dst_ip`, `_inner_src_port`, `_inner_dst_port`
-— underscored, like `_ihl`, because no rule can name them.
+`_inner_src_ip`, `_inner_dst_ip`, `_inner_src_port`, `_inner_dst_port`,
+underscored, like `_ihl`, because no rule can name them.
 
 `expected.output_packet` gains `inner_src_ip`, `inner_dst_ip`,
 `inner_src_port` and `inner_dst_port` so a case can assert the
@@ -454,7 +454,7 @@ All ICMP frames the builder produces now carry a **correct** checksum
 BPF oracle validates the ICMP and embedded-IP checksums of every
 asserted `output_packet` alongside the outer IP and L4 ones.
 
-## Conntrack — `conntrack(pkt).state`
+## Conntrack: `conntrack(pkt).state`
 
 ### Construct
 
@@ -510,12 +510,12 @@ The four states:
 - **5-tuple.** The lookup key is `(src addr, dst addr, src port, dst
   port, protocol)`, extracted from the variable `l3` pointer so it is
   correct on VLAN-tagged frames. Addresses are network byte order, ports
-  host byte order — byte-matching the daemon's `conntrack` map
+  host byte order, byte-matching the daemon's `conntrack` map
   (`struct ConnKey` in `include/f/types.h`). For ICMP (and any frame
   with no L4 header) the ports are 0.
 - **Lookup.** A single hash-map probe on the forward key; on a miss, a
   second probe on the reverse key (src/dst addresses and ports swapped).
-  A hit in **either** direction is `established` — this is what lets a
+  A hit in **either** direction is `established`; this is what lets a
   reply match the entry its initiating packet created.
 - **Refresh.** A hit stamps the entry's `last_seen_ns` and bumps its
   packet count. This is what makes the daemon's `timeout_s` an *idle*
@@ -529,17 +529,17 @@ The four states:
 - **Entry creation (side effect).** Two constructs insert a forward
   5-tuple into the conntrack table (via `BPF_NOEXIST`):
   1. An explicit `allow` rule (or an explicit `default allow`) that
-     permits a packet reading `new` — the packet's own 5-tuple.
+     permits a packet reading `new`: the packet's own 5-tuple.
   2. A **source-NAT** action (`masquerade`/`snat`) that actually rewrites
-     the source — the **post-NAT** 5-tuple (the rewritten source, the
+     the source: the **post-NAT** 5-tuple (the rewritten source, the
      unchanged destination, and the preserved ports). A NAT'd flow is a
      tracked connection: inserting the post-NAT tuple is what lets the
-     reply — which arrives with that tuple reversed — read `established`,
+     reply, which arrives with that tuple reversed, read `established`,
      so a stateful gateway can redirect return traffic back in. Without
      it the canonical `masquerade` + `redirect to wan` / `redirect to lan
      if established` gateway would be outbound-only.
   3. A **destination-NAT** action (`dnat`) that actually rewrites the
-     destination — likewise the post-NAT 5-tuple, so the internal
+     destination: likewise the post-NAT 5-tuple, so the internal
      server's reply reads `established` on its way back out. Same
      argument as (2), same failure without it: a port forward that
      admits the client and drops every reply.
@@ -552,7 +552,7 @@ The four states:
   **not** create an entry, and `redirect` alone creates none. This is the
   first family of constructs whose evaluation of one packet changes the
   state a later packet sees.
-- **Delivery (tc blocks).** The table is one per node, and an endpoints zone's two hooks both read it: a flow a pod sends to a pod on the same node passes the sender's `@tc_ingress` and then the destination's `@tc_egress`, and the first had already made its entry when the second reads it. So an entry a `@tc_ingress` block creates is **undelivered** (`state` bit `0x08`, beside the teardown marks) until a `@tc_egress` block admits a packet of the flow. A `@tc_egress` block reads the *forward* key of an undelivered entry as absent -- the reverse is probed as always, and a miss is classified as any other (`related`, `invalid`, `new`), with no refresh and no teardown mark -- and its admission of that packet (what would have created the entry) **delivers** it: the bit is cleared and nothing is inserted, so no flow record is made twice. Everywhere else an undelivered entry is `established`, as it always was: the sender's own later packets, every reply (a reverse hit), an `@xdp` block. The upshot is that the endpoint a flow is delivered to judges its first packet as it judges one from another node, which no hook of this node has seen: a `@tc_egress` block that begins `allow if conntrack(pkt).state in [established, related]` judges every new flow delivered to its endpoint once, whichever node the sender is on, and a `remember` or `rate_limit` behind it counts each connection once. The same holds for what a `@tc_ingress` of another endpoints zone (a node's uplink) admitted and a `@tc_egress` then delivers, and for a pod's flow leaving through the uplink's `@tc_egress`. An XDP program creates entries exactly as before, delivered. Through 0.11 a `@tc_egress` block read a flow a `@tc_ingress` of its node had opened as `established` from its first packet.
+- **Delivery (tc blocks).** The table is one per node, and an endpoints zone's two hooks both read it: a flow a pod sends to a pod on the same node passes the sender's `@tc_ingress` and then the destination's `@tc_egress`, and the first had already made its entry when the second reads it. So an entry a `@tc_ingress` block creates is **undelivered** (`state` bit `0x08`, beside the teardown marks) until a `@tc_egress` block admits a packet of the flow. A `@tc_egress` block reads the *forward* key of an undelivered entry as absent (the reverse is probed as always, and a miss is classified as any other (`related`, `invalid`, `new`), with no refresh and no teardown mark), and its admission of that packet (what would have created the entry) **delivers** it: the bit is cleared and nothing is inserted, so no flow record is made twice. Everywhere else an undelivered entry is `established`, as it always was: the sender's own later packets, every reply (a reverse hit), an `@xdp` block. The upshot is that the endpoint a flow is delivered to judges its first packet as it judges one from another node, which no hook of this node has seen: a `@tc_egress` block that begins `allow if conntrack(pkt).state in [established, related]` judges every new flow delivered to its endpoint once, whichever node the sender is on, and a `remember` or `rate_limit` behind it counts each connection once. The same holds for what a `@tc_ingress` of another endpoints zone (a node's uplink) admitted and a `@tc_egress` then delivers, and for a pod's flow leaving through the uplink's `@tc_egress`. An XDP program creates entries exactly as before, delivered. Through 0.11 a `@tc_egress` block read a flow a `@tc_ingress` of its node had opened as `established` from its first packet.
 - **The state byte.** Each entry's value (`struct fwl_conn_value`, `ConnValue` in `include/f/types.h`) carries a `state` byte the datapath writes and `fd` reads; a packet's classification never depends on it, except `undelivered` at a `@tc_egress` block (above). Its bits, named alike in `fwl/fwl/emitter.py` (`CT_*`), the interpreter and `include/f/conntrack_mgr.h` (`kConn*`):
 
   | Bit | Name | Set when |
@@ -564,10 +564,10 @@ The four states:
   | `0x10` | `fin_forward` | a TCP FIN from the side that opened the flow hits the entry's own key |
   | `0x20` | `fin_reverse` | a TCP FIN from the other side hits its reverse key |
 
-  A fresh entry reads `0x01` (`0x09` from a `@tc_ingress` block). The marks are made by the probe of a program that reads `conntrack(pkt).state`, on every hit, whatever the verdict; a `@tc_egress` block's miss on an undelivered entry's forward key marks nothing. `fd`'s GC gives an entry with both FIN bits or `reset` its `closed_timeout_s` (10 s) and every other entry `timeout_s` -- a half-closed connection keeps the idle timeout, since its open half may stay quiet as long as any open connection -- and `show conntrack` names an entry `reset`, `closed`, `half-closed` or `established`, with `delivered` apart. Through 0.11 an entry was made with `0x01`, which was also the opening side's FIN, and the other side's FIN was `0x02`: every entry read half closed from its first packet, the other side's FIN alone made the GC reap the connection after 10 s idle, and a listing named such an entry `invalid`. `conntrack` and `conntrack6` outlive a reload and an upgrade in their pins, so an entry 0.11 made is read by this layout: its `0x01` is `tracked`, as it always was in effect, and its `0x02`, which nothing now sets or reads, can only give it the idle timeout where it might have had the closed one -- an entry is never reaped sooner than 0.11 would have, and none reads differently to a packet. Corpus `fwl/tests/corpus/52_ct_state`; `fwl/tests/unit/test_ct_state.py` holds the four places to one layout and plants the defects; `tests/test_conntrack.cc` the GC and the listing per state.
+  A fresh entry reads `0x01` (`0x09` from a `@tc_ingress` block). The marks are made by the probe of a program that reads `conntrack(pkt).state`, on every hit, whatever the verdict; a `@tc_egress` block's miss on an undelivered entry's forward key marks nothing. `fd`'s GC gives an entry with both FIN bits or `reset` its `closed_timeout_s` (10 s) and every other entry `timeout_s` (a half-closed connection keeps the idle timeout, since its open half may stay quiet as long as any open connection), and `show conntrack` names an entry `reset`, `closed`, `half-closed` or `established`, with `delivered` apart. Through 0.11 an entry was made with `0x01`, which was also the opening side's FIN, and the other side's FIN was `0x02`: every entry read half closed from its first packet, the other side's FIN alone made the GC reap the connection after 10 s idle, and a listing named such an entry `invalid`. `conntrack` and `conntrack6` outlive a reload and an upgrade in their pins, so an entry 0.11 made is read by this layout: its `0x01` is `tracked`, as it always was in effect, and its `0x02`, which nothing now sets or reads, can only give it the idle timeout where it might have had the closed one: an entry is never reaped sooner than 0.11 would have, and none reads differently to a packet. Corpus `fwl/tests/corpus/52_ct_state`; `fwl/tests/unit/test_ct_state.py` holds the four places to one layout and plants the defects; `tests/test_conntrack.cc` the GC and the listing per state.
 - **IPv6: in a program that parses it.** A program whose block has the
-  IPv6 parse path -- it names `pkt.src_ip6`, `pkt.dst_ip6`, an IPv6
-  address or prefix, an ICMPv6 field or `icmp6` -- tracks IPv6 flows
+  IPv6 parse path (it names `pkt.src_ip6`, `pkt.dst_ip6`, an IPv6
+  address or prefix, an ICMPv6 field or `icmp6`) tracks IPv6 flows
   exactly as IPv4 ones, in a map of their own, `conntrack6`: the key is
   the 5-tuple with the two 16-byte addresses as on the wire (`struct
   ConnKey6` in `include/f/types.h`, 40 bytes), the value the IPv4 map's,
@@ -575,8 +575,8 @@ The four states:
   are the rules above. The ports are the L4 parse's at the fixed offset
   after the IPv6 header: a frame behind an extension header keys with
   ports 0 and its own next header, so it never matches a TCP or UDP
-  flow. `related` is an ICMPv6 error -- types 1 to 4 (destination
-  unreachable, packet too big, time exceeded, parameter problem) --
+  flow. `related` is an ICMPv6 error, types 1 to 4 (destination
+  unreachable, packet too big, time exceeded, parameter problem),
   whose embedded IPv6 header and first 8 transport bytes name a tracked
   flow; packet too big is the one IPv6 cannot do without, since routers
   never fragment. The families never share an entry. `fd` ages both
@@ -594,16 +594,16 @@ The four states:
 - *Non-IP frame, or IPv6 in a program without the IPv6 parse path.*
   Reads `new`; creates no entry.
 - *ICMP packet.* Tracked as a 5-tuple with ports 0; an untracked ICMP
-  packet is `new` (never `invalid` — `invalid` is TCP-only).
+  packet is `new` (never `invalid`: `invalid` is TCP-only).
 - *UDP.* An untracked UDP datagram is `new`; its reply matches via the
   reverse key once the query created the entry.
 - *Truncated TCP.* A frame cut before the flags byte cannot prove a SYN,
   so an untracked truncated-TCP segment reads `invalid` (the `l4_ok` /
   flag reads never happen).
 - *`established` vs `invalid`.* A non-SYN packet that matches an existing
-  entry is `established`, not `invalid` — the table lookup wins.
-- *`related`.* An ICMP **error** — types 3, 4, 5, 11 and 12, the five
-  RFC 792 messages that carry the datagram that provoked them — reads
+  entry is `established`, not `invalid`; the table lookup wins.
+- *`related`.* An ICMP **error** (types 3, 4, 5, 11 and 12, the five
+  RFC 792 messages that carry the datagram that provoked them) reads
   `related` when the 5-tuple of that embedded datagram matches a
   tracked flow in either direction. Nothing else is ever `related`: an
   ICMP **query** (echo, timestamp, …) carries nobody's packet and reads
@@ -623,7 +623,7 @@ The four states:
   with no NAT rule anywhere still classifies errors, because the flows
   it is protecting still provoke them.
 - *5-tuple specificity.* A packet to a different port (or address, or
-  protocol) than a tracked flow does not match it — it reads `new`.
+  protocol) than a tracked flow does not match it; it reads `new`.
 
 ### Compile errors
 
@@ -632,7 +632,7 @@ The four states:
 | `conntrack(pkt).state < established` | ordered comparison rejected: only `==`, `!=`, `in` |
 | `conntrack(pkt).state == tcp` | wrong RHS type (a state keyword is required) |
 | `conntrack(pkt).state == 1` | wrong RHS type (a state keyword is required) |
-| `conntrack(pkt) == established` | `conntrack(pkt)` is not an expression — access `.state` |
+| `conntrack(pkt) == established` | `conntrack(pkt)` is not an expression; access `.state` |
 | `conntrack(pkt).state == bogus` | unknown state keyword |
 
 ### Examples
@@ -668,7 +668,7 @@ def filter(pkt):
 The `.pkt` test format gains two v0.4 extensions for conntrack, both
 exercised by the three-oracle runner:
 
-- **`state.conntrack`** — a list of pre-seeded forward 5-tuple entries
+- **`state.conntrack`**: a list of pre-seeded forward 5-tuple entries
   (analogous to `state.rate_limit`). Each entry has `src_ip`, `dst_ip`,
   `proto` (required) and optional `src_port`/`dst_port` (default 0). The
   interpreter starts its conntrack table with these entries; the BPF
@@ -680,7 +680,7 @@ exercised by the three-oracle runner:
       - { src_ip: "1.2.3.4", dst_ip: "2.2.2.2", src_port: 12345, dst_port: 80, proto: tcp }
   ```
   An entry may name its `state` byte (§ Semantics, "The state byte"): a list of the bit names `tracked`, `reset`, `undelivered`, `fin_forward`, `fin_reverse` and integers (the retired `0x02`), or one integer. Without one it is `tracked`, as the datapath makes an entry.
-- **`sequence`** — an ordered list of packets sharing one conntrack
+- **`sequence`**: an ordered list of packets sharing one conntrack
   table, replacing the single `test_packet`/`expected` pair. The runner
   loads the BPF program **once** and runs each step against it, so an
   allowed `new` packet's created entry is visible to a later step. Each
@@ -696,7 +696,7 @@ exercised by the three-oracle runner:
       expected: { bpf_action: allow }
   ```
   A step's `expected.conntrack` lists entries in `state.conntrack` form, each with its `state` (or `state: absent`), and both oracles compare those entries of the table after the packet, and no others: the interpreter's, and the BPF oracle's `conntrack` / `conntrack6` dumped after the run. Sequence steps only.
-- **`icmp6err(...)`** -- an ICMPv6 error carrying the datagram that
+- **`icmp6err(...)`**: an ICMPv6 error carrying the datagram that
   provoked it, the IPv6 counterpart of `icmperr`: `type` (default 2,
   packet too big), `code`, `mtu`, and the embedded datagram's
   `inner_proto` (`tcp`, `udp` or `icmp6`), `inner_src_ip`,
@@ -709,7 +709,7 @@ The zone model abstracts policy over physical interfaces. The operator
 declares named zones (`wan`, `lan`, `dmz`) bound to interface lists,
 writes one `@xdp(<zone>)` block per zone, and forwards traffic between
 zones with `redirect to <zone>`. This is the first construct where one
-`.fw` file compiles to **multiple** BPF programs — one per zone —
+`.fw` file compiles to **multiple** BPF programs, one per zone,
 cooperating through bpffs-pinned shared maps.
 
 ### 6.1 Zone declarations
@@ -726,18 +726,18 @@ Zero or more `zone` declarations appear at the top of the file, before
 any `@xdp` block. A zone names a set of one or more interfaces; every
 interface in a zone gets the same program attached. Interface names are
 resolved to ifindexes by the daemon at load time (a missing interface is
-a load-time error, not a compile error — interfaces may appear after
+a load-time error, not a compile error; interfaces may appear after
 boot).
 
 #### Type rules
 
 A zone name is a compile-time identifier, not a runtime value. It
 appears only in `@xdp(<zone>)` declarations, `redirect to <zone>`
-actions, and `pkt.zone` comparisons — never as a packet-field operand.
+actions, and `pkt.zone` comparisons, never as a packet-field operand.
 
 #### Compile errors
 
-- **Empty zone**: `zone wan = []` — a zone needs ≥ 1 interface.
+- **Empty zone**: `zone wan = []`: a zone needs ≥ 1 interface.
 - **Duplicate zone name**: two `zone <name> = ...` with the same name.
 - **Overlapping interface**: one interface listed in two zones.
 
@@ -762,7 +762,7 @@ redirect to wan
 Each `@xdp(<zone>)` block defines the policy for traffic arriving on
 that zone's interfaces. A block is either a Tier 1 rule sequence
 (optionally with `default`) or a single Tier 2 `def`, exactly as in
-v0.2 — the two tiers stay mutually exclusive **per block**. The
+v0.2; the two tiers stay mutually exclusive **per block**. The
 single-`@xdp` file with no zone declarations is the degenerate case: one
 implicit zone whose name is the `@xdp` argument.
 
@@ -773,7 +773,7 @@ implicit zone whose name is the `@xdp` argument.
   attaches each object to every interface in its zone.
 - Shared state is held in bpffs-**pinned** maps (`LIBBPF_PIN_BY_NAME`):
   above all the `conntrack` map, so a flow established on one zone is
-  `established` for every other zone — the requirement that makes a
+  `established` for every other zone, the requirement that makes a
   stateful gateway work. Loading every zone object under a common pin
   root resolves the pinned maps to one kernel map each. `fwl compile
   --bundle <dir>` emits the per-zone sources, objects, a shared header,
@@ -784,8 +784,8 @@ implicit zone whose name is the `@xdp` argument.
   answer "what am I enforcing right now" without reading a file: the
   loader captures both in the same call that opens the objects, and
   serves them over the control socket. A zone whose policy is a Tier 2
-  function has no rule list and its entry says so — `"form":
-  "function"` — rather than reporting an empty one.
+  function has no rule list and its entry says so (`"form":
+  "function"`) rather than reporting an empty one.
 
 #### Compile errors
 
@@ -793,7 +793,7 @@ implicit zone whose name is the `@xdp` argument.
   zones).
 - More than one `@xdp` block targeting the same zone.
 
-A declared zone need not have its own `@xdp` block — it may exist only
+A declared zone need not have its own `@xdp` block; it may exist only
 as a redirect destination.
 
 ### 6.3 Redirect action
@@ -807,19 +807,19 @@ redirect to <zone>
 A terminal action (like `allow`/`drop`) that forwards the packet out one
 of the destination zone's interfaces and returns `XDP_REDIRECT`. Valid
 as a Tier 1 rule action (`redirect to wan if <cond>`) and as a Tier 2
-action statement. **Not** valid as a `default` action — `default` admits
-only `allow`/`drop` — so `default redirect to <zone>` is a syntax error.
+action statement. **Not** valid as a `default` action (`default` admits
+only `allow`/`drop`), so `default redirect to <zone>` is a syntax error.
 
 #### Semantics
 
 The emitter declares one `BPF_MAP_TYPE_DEVMAP` per destination zone
-(`fwl_devmap_<zone>`). The daemon populates it at load time with the destination zone's interfaces this host has, in the order the zone declares them, in slots `0..n-1` (a declared interface the host lacks is skipped, so a slot number never says which declared interface it holds). The devmap slot a frame is redirected to IS its physical egress port: nothing downstream picks one. Which slot that is depends on whether the frame is routed or bridged — below.
+(`fwl_devmap_<zone>`). The daemon populates it at load time with the destination zone's interfaces this host has, in the order the zone declares them, in slots `0..n-1` (a declared interface the host lacks is skipped, so a slot number never says which declared interface it holds). The devmap slot a frame is redirected to IS its physical egress port: nothing downstream picks one. Which slot that is depends on whether the frame is routed or bridged (below).
 `redirect` does not open a conntrack entry in v0.4 (NAT-driven flow
 creation is Phase 5).
 
-**A devmap is never pinned**, and every zone object that redirects to `<dest>` therefore carries its own copy of `fwl_devmap_<dest>`, which the daemon fills from that object's own `redirects_to`. This is not a choice: a devmap **cannot** be reused from a bpffs pin. The kernel sets `BPF_F_RDONLY_PROG` inside `dev_map_alloc` — so the verifier cannot let a program write through a devmap lookup — while the object declares `map_flags 0`, and libbpf's pin-reuse check compares the two (0 against 128, which can never agree). Under the old bundle-global pin the SECOND zone object to declare `fwl_devmap_<dest>` failed to load with `couldn't reuse pinned map ...: parameter mismatch`, which made a gateway with two inside zones behind one uplink unloadable — the shape `deploy/firstboot` generates for every box with more than two ports. Declaring the flag in the emitter does not work either: `DEV_CREATE_FLAG_MASK` excludes it and map creation returns `-EINVAL`. Per-object copies cost nothing, because the contents are re-derived from the manifest at every load rather than carried between them.
+**A devmap is never pinned**, and every zone object that redirects to `<dest>` therefore carries its own copy of `fwl_devmap_<dest>`, which the daemon fills from that object's own `redirects_to`. This is not a choice: a devmap **cannot** be reused from a bpffs pin. The kernel sets `BPF_F_RDONLY_PROG` inside `dev_map_alloc` (so the verifier cannot let a program write through a devmap lookup) while the object declares `map_flags 0`, and libbpf's pin-reuse check compares the two (0 against 128, which can never agree). Under the old bundle-global pin the SECOND zone object to declare `fwl_devmap_<dest>` failed to load with `couldn't reuse pinned map ...: parameter mismatch`, which made a gateway with two inside zones behind one uplink unloadable: the shape `deploy/firstboot` generates for every box with more than two ports. Declaring the flag in the emitter does not work either: `DEV_CREATE_FLAG_MASK` excludes it and map creation returns `-EINVAL`. Per-object copies cost nothing, because the contents are re-derived from the manifest at every load rather than carried between them.
 
-In the map registry (`emitter._MAP_KINDS`) this is `MapScope.PRIVATE` with no zone-qualified name — the same shape as `fwl_scratch` and `fwl_stages`, where the object boundary does the isolating — and `MapLifetime.POLICY`, which is now a statement that nothing of it reaches bpffs to be adopted rather than a rule about what may be. The two axes stay orthogonal: PRIVATE here is not "the contents belong to one zone" (they do not — every copy holds the same ifindexes) but "two zone objects must not land on one kernel map", which is the question `MapScope` actually asks.
+In the map registry (`emitter._MAP_KINDS`) this is `MapScope.PRIVATE` with no zone-qualified name (the same shape as `fwl_scratch` and `fwl_stages`, where the object boundary does the isolating) and `MapLifetime.POLICY`, which is now a statement that nothing of it reaches bpffs to be adopted rather than a rule about what may be. The two axes stay orthogonal: PRIVATE here is not "the contents belong to one zone" (they do not: every copy holds the same ifindexes) but "two zone objects must not land on one kernel map", which is the question `MapScope` actually asks.
 
 **`f` routes.** A redirect is not only an egress decision, it is a
 next-hop decision, and the two are not the same question. Through v0.4
@@ -841,7 +841,7 @@ routing table (`bpf_fib_lookup`) and re-addresses the frame to it:
 2. `bpf_fib_lookup` with the packet's post-NAT addresses and the
    ingress ifindex.
 3. On `BPF_FIB_LKUP_RET_SUCCESS`, **the egress ifindex the FIB returns
-   must be one of the zone's interfaces** — matched against the ifindex
+   must be one of the zone's interfaces**, matched against the ifindex
    in every slot the zone declares, never against slot 0 alone. A box
    with a default route resolves every destination, so without this
    check a zone hop on an unrouted segment would be stamped with the
@@ -866,13 +866,13 @@ The failure outcomes follow the kernel's own classification:
 | anything else (incl. `FWD_DISABLED`, no route) | forwarded L2-adjacent |
 | TTL ≤ 1 | `XDP_PASS`; the stack owns the ICMP time-exceeded |
 
-`NO_NEIGH` is the one the stack cannot recover from on its own, and the consequence is bigger than one lost frame. Handing the packet up is what would normally trigger the ARP — but a **source-translated** packet does not survive that trip: its source is one of this box's own addresses and `fib_validate_source` rejects it as a martian *before* anything asks for a neighbour, so **no ARP is sent at all**. The next frame meets the same empty table. A reboot empties that table, so a masquerading box comes back forwarding nothing, with every other field reading healthy, until something the box itself originates happens to go the same way. Measured under qemu on 2026-08-15, twice: seven forwarded frames across a TCP client's whole retry window all counted here, `routed` 0, nothing on the far wire, and afterwards no neighbour entry of any state for the next hop.
+`NO_NEIGH` is the one the stack cannot recover from on its own, and the consequence is bigger than one lost frame. Handing the packet up is what would normally trigger the ARP, but a **source-translated** packet does not survive that trip: its source is one of this box's own addresses and `fib_validate_source` rejects it as a martian *before* anything asks for a neighbour, so **no ARP is sent at all**. The next frame meets the same empty table. A reboot empties that table, so a masquerading box comes back forwarding nothing, with every other field reading healthy, until something the box itself originates happens to go the same way. Measured under qemu on 2026-08-15, twice: seven forwarded frames across a TCP client's whole retry window all counted here, `routed` 0, nothing on the far wire, and afterwards no neighbour entry of any state for the next hop.
 
-So the datapath records what it could not resolve. `bpf_fib_lookup` has already computed it: `fib.ipv4_dst` holds the **next hop** (the gateway for a via route, the destination itself when it is on-link) and `fib.ifindex` the egress device. The pair goes into `fwl_neigh_wanted` — a bundle-wide hash of at most 64 entries — and `fd` asks the kernel to resolve what turns up there (rtnetlink `RTM_NEWNEIGH` with `NTF_USE`, so the only frames on the wire are the ARP the kernel would have sent for the packet, under the kernel's own retransmit limits).
+So the datapath records what it could not resolve. `bpf_fib_lookup` has already computed it: `fib.ipv4_dst` holds the **next hop** (the gateway for a via route, the destination itself when it is on-link) and `fib.ifindex` the egress device. The pair goes into `fwl_neigh_wanted` (a bundle-wide hash of at most 64 entries) and `fd` asks the kernel to resolve what turns up there (rtnetlink `RTM_NEWNEIGH` with `NTF_USE`, so the only frames on the wire are the ARP the kernel would have sent for the packet, under the kernel's own retransmit limits).
 
-The record is written **only when the FIB's egress ifindex is one of the zone's interfaces** — the same test `off_zone` makes one row up. That is what bounds the addresses a firewall daemon can be made to ARP for to the ones a loaded policy routes to, and it is why the management port can never be one of them: nothing redirects to it, so no XDP program names it.
+The record is written **only when the FIB's egress ifindex is one of the zone's interfaces**, the same test `off_zone` makes one row up. That is what bounds the addresses a firewall daemon can be made to ARP for to the ones a loaded policy routes to, and it is why the management port can never be one of them: nothing redirects to it, so no XDP program names it.
 
-The first frame is still lost and still counted. `no_neigh` is not conditional on any of this — the sender's retransmit is what crosses, and a count that keeps climbing means the next hop is not answering ARP.
+The first frame is still lost and still counted. `no_neigh` is not conditional on any of this: the sender's retransmit is what crosses, and a count that keeps climbing means the next hop is not answering ARP.
 
 `net.ipv4.ip_forward` is therefore load-bearing rather than advisory:
 with it at 0 the lookup returns `FWD_DISABLED`, no next hop is
@@ -880,13 +880,13 @@ resolved, and every forward degrades to the L2-adjacent behaviour.
 
 It is owned by `fd` rather than configured, and the box **fails
 closed**: the knob is raised only while a compiled bundle is attached
-to at least one interface, and lowered whenever one is not — while
+to at least one interface, and lowered whenever one is not: while
 `fd` starts, when it refuses a bundle, when an attach leaves nothing
 in the packet path, when it stops, and when it is killed. The
 generated drop-in (`f-sysconf render sysctl`) sets it to 0 and is only
 the boot-time floor. The reason: a box that does not forward is a
 visible fault, and a box that forwards what it is not filtering is an
-invisible one — measured, on an image whose bundle had been removed,
+invisible one, measured, on an image whose bundle had been removed,
 as an inbound connection completing through a box whose daemon was in
 `auto-restart` and whose XDP programs did not exist.
 
@@ -901,21 +901,21 @@ conntrack and NAT. A tagged frame or an IPv6 frame keeps the
 L2-adjacent behaviour, because re-addressing a tagged frame without
 touching its tag addresses the right host on the wrong segment.
 
-**A bridged frame into a zone of several interfaces is flooded to all of them but the one it arrived on.** "Forwarded L2-adjacent" names the header, not the port: a bridged frame has no FIB answer, so nothing says which of the zone's interfaces its destination sits behind. For a zone of one interface there is no choice and the frame goes out that interface — including back out the one it arrived on (the hairpin below). For a zone that declares more than one, the redirect is `bpf_redirect_map(&fwl_devmap_<zone>, 0, BPF_F_BROADCAST | BPF_F_EXCLUDE_INGRESS)`: one copy to every interface in the devmap except the ingress, which is what an Ethernet bridge does with a frame whose destination it has not learned. The cases are an IPv6 or tagged frame, a destination with no route, `ip_forward` off, and a route out of some other zone (`off_zone`).
+**A bridged frame into a zone of several interfaces is flooded to all of them but the one it arrived on.** "Forwarded L2-adjacent" names the header, not the port: a bridged frame has no FIB answer, so nothing says which of the zone's interfaces its destination sits behind. For a zone of one interface there is no choice and the frame goes out that interface, including back out the one it arrived on (the hairpin below). For a zone that declares more than one, the redirect is `bpf_redirect_map(&fwl_devmap_<zone>, 0, BPF_F_BROADCAST | BPF_F_EXCLUDE_INGRESS)`: one copy to every interface in the devmap except the ingress, which is what an Ethernet bridge does with a frame whose destination it has not learned. The cases are an IPv6 or tagged frame, a destination with no route, `ip_forward` off, and a route out of some other zone (`off_zone`).
 
 The alternatives, and why not:
 
 - **One port.** Through this revision every bridged frame, and every routed one whose route left through any interface but the first, went out slot 0. The destinations behind the other interfaces never received a frame, and the box read as healthy: the daemon logged `devmap -> 'lan' (2 ifaces)` and both of the oracles that existed agreed, because neither could observe an egress (finding `2026-08-16-multi-iface-destination-zone-redirect-only-uses-first-iface`). Any fixed choice of port is that defect again for every destination not behind it.
 - **Refusing it at compile time.** Whether a frame is bridged is the kernel FIB's answer for that packet, not a property of the rule: the same `redirect to lan` routes an IPv4 frame and bridges an IPv6 one. The only thing the analyzer could refuse is every redirect into a multi-interface zone, which would remove the routed case along with the ambiguous one.
-- **Dropping it.** Fails closed and is visible in a counter, but turns a zone of two ports into one that forwards no IPv6 at all — a regression against a box that, today, at least reaches the hosts behind its first port.
+- **Dropping it.** Fails closed and is visible in a counter, but turns a zone of two ports into one that forwards no IPv6 at all, a regression against a box that, today, at least reaches the hosts behind its first port.
 
-The flood stays inside the zone the policy named — no frame reaches an interface the policy did not send it to — and puts at most one copy on each of the zone's links, so no single link carries more than it would have had the destination been behind it. `bridged` counts frames, not copies. `BPF_F_BROADCAST` needs Linux 5.13; on an older kernel `bpf_redirect_map` rejects the flag and the frame is aborted (visible on the `xdp:xdp_exception` tracepoint), never sent out the wrong port. A zone of one interface does not use the flag and is unaffected.
+The flood stays inside the zone the policy named (no frame reaches an interface the policy did not send it to) and puts at most one copy on each of the zone's links, so no single link carries more than it would have had the destination been behind it. `bridged` counts frames, not copies. `BPF_F_BROADCAST` needs Linux 5.13; on an older kernel `bpf_redirect_map` rejects the flag and the frame is aborted (visible on the `xdp:xdp_exception` tracepoint), never sent out the wrong port. A zone of one interface does not use the flag and is unaffected.
 
-A destination zone may declare at most 64 interfaces — the devmap's size. Past that the daemon's write for the 65th slot would fail and the interface would never receive a frame, so the compiler refuses the declaration instead.
+A destination zone may declare at most 64 interfaces, the devmap's size. Past that the daemon's write for the 65th slot would fail and the interface would never receive a frame, so the compiler refuses the declaration instead.
 
 #### Edge cases
 
-- **Hairpin** (`redirect to <ingress zone>`) is permitted — it forwards
+- **Hairpin** (`redirect to <ingress zone>`) is permitted; it forwards
   back out the arriving zone (an unusual but valid configuration). A
   routed hairpin leaves through the interface the FIB chose, which may
   be the arrival interface. A bridged hairpin into a zone of one
@@ -924,7 +924,7 @@ A destination zone may declare at most 64 interfaces — the devmap's size. Past
   segment.
 - **Redirect destination down**: the kernel drops the frame at
   `xdp_do_redirect`; no crash.
-- **Redirect without prior NAT** is valid — pure L2/L3 forwarding.
+- **Redirect without prior NAT** is valid: pure L2/L3 forwarding.
 - **Redirect on a segment the box has no route to** keeps working: the
   lookup fails, the frame is forwarded unchanged, and `bridged` counts
   it. A bridge does not need a routing table.
@@ -937,7 +937,7 @@ A destination zone may declare at most 64 interfaces — the devmap's size. Past
 
 #### Compile errors
 
-- `redirect to <unknown_zone>` — destination not a declared zone.
+- `redirect to <unknown_zone>`: destination not a declared zone.
 - `redirect to <zone>` in a file that declares no zones.
 - A zone that declares more than 64 interfaces (the devmap's size).
 
@@ -951,7 +951,7 @@ allow if pkt.zone == lan      # constant-true in this block
 drop
 ```
 
-`pkt.zone` is a **compile-time constant** within an `@xdp` block — the
+`pkt.zone` is a **compile-time constant** within an `@xdp` block: the
 compiler knows the block's zone, so the comparison folds to `1`/`0` in
 the emitted C and to a fixed boolean in the interpreter. Useful in
 shared helpers (future multi-def, § 6.5) that branch on ingress zone.
@@ -968,7 +968,7 @@ are a compile error.
 - `pkt.zone` with an ordered operator.
 - `pkt.zone` in a file that declares no zones.
 
-### 6.7 `rate_limit` zone scope — `scope=`
+### 6.7 `rate_limit` zone scope: `scope=`
 
 v0.1 defined `rate_limit(N, per=<field>)` for a world with one program.
 v0.4 compiles one program per zone, which raises a question v0.1 could
@@ -983,17 +983,17 @@ it.
 <rule> limited by rate_limit(<N>, per=<field>[, scope=<zone|global>])
 ```
 
-`scope` is optional and its **default is `zone`** — the behaviour every
+`scope` is optional and its **default is `zone`**, the behaviour every
 policy written before this section already had, so adding the field
 changes no deployed policy's meaning.
 
 #### Semantics
 
-- **`scope=zone`** (default) — the bucket belongs to the zone program
+- **`scope=zone`** (default): the bucket belongs to the zone program
   that holds the rule. A rule written into three zones is three
   independent budgets: each zone admits `N` per second per bucket key,
   so the bundle admits up to `3N`.
-- **`scope=global`** — one bucket for the rule across the whole
+- **`scope=global`**: one bucket for the rule across the whole
   bundle. Every zone program that holds the rule spends the same
   budget, so the bundle admits `N` per second per bucket key no matter
   which zone the traffic arrives on.
@@ -1008,7 +1008,7 @@ apply identically under both scopes.
 **Which rules share a global bucket.** A `scope=global` bucket is one
 bucket *per rule*, and "the same rule" means structurally the same
 rule: same action, same condition, same threshold, same `per=` field,
-same scope. That is what makes the common multi-zone shape work — one
+same scope. That is what makes the common multi-zone shape work: one
 rule written once per `@xdp` block is one rule, so it gets one bucket.
 Two rules that differ anywhere in that list are two rules and get two
 buckets, even when both say `scope=global`. Source position is not part
@@ -1044,7 +1044,7 @@ implicit read of pkt.<field>` applies. Dominance is a property of the
 control-flow path to the call site within one program; a scope is a
 property of the state behind the call. Adding `scope=global` neither
 satisfies nor weakens a guard, and a rule shared across zones must
-still be individually dominated **in every zone that holds it** — each
+still be individually dominated **in every zone that holds it**; each
 zone program is analysed on its own.
 
 #### Compilation model
@@ -1082,7 +1082,7 @@ scope=global for one shared bucket, or scope=zone to say per-zone is
 what you meant
 ```
 
-The warning is not a deprecation of the default — per-zone stays the
+The warning is not a deprecation of the default; per-zone stays the
 default and stays correct. It exists because per-zone is *more
 permissive* than the naive reading of a single `rate_limit(N)`, and for
 a rule used as a DoS control that gap is security-relevant. It fires
@@ -1133,7 +1133,7 @@ drop limited by rate_limit(1000, per=src_ip, scope=zone)
 allow
 ```
 
-#### Precision — `precision=`
+#### Precision: `precision=`
 
 Through v0.4 as first published, a bucket was a **per-CPU** count: `rate_limit(N)` admitted `N` per second per bucket key on each CPU that handled the traffic, so a source whose packets the NIC spread over `k` receive queues got up to `kN`. `precision=` states the choice, and changes its default.
 
@@ -1144,8 +1144,8 @@ if rate_limit(<N>, per=<field>[, precision=<exact|per_cpu>]):
 
 The options follow `per=` in either order, each at most once. Both the Tier 1 modifier and the Tier 2 call take `precision=`; only the modifier takes `scope=`.
 
-- **`precision=exact`** (default) — one count per bucket key for the machine. Every packet that reaches the limiter on any CPU is counted in it, and the rule fires once it already holds `N`: the reading of v0.1 § *The rate_limit Modifier*, with no CPU in it.
-- **`precision=per_cpu`** — one count per bucket key on each CPU. A packet is counted on the CPU that handles it, and the rule fires once *that CPU's* count already holds `N`.
+- **`precision=exact`** (default): one count per bucket key for the machine. Every packet that reaches the limiter on any CPU is counted in it, and the rule fires once it already holds `N`: the reading of v0.1 § *The rate_limit Modifier*, with no CPU in it.
+- **`precision=per_cpu`**: one count per bucket key on each CPU. A packet is counted on the CPU that handles it, and the rule fires once *that CPU's* count already holds `N`.
 
 Everything else is shared by both: the one-second window opened by the first packet after the last one ended, the pre-increment comparison, the `__u32` count, the bucket key, the 4,096-key map and `__rate_limit_overflow` when it is full.
 
@@ -1155,12 +1155,12 @@ Everything else is shared by both: the one-second window opened by the first pac
 
 **Compilation model.**
 
-- `exact` — a `BPF_MAP_TYPE_HASH` of `struct fwl_rl_shared { struct bpf_spin_lock lock; __u32 count; __u64 ts; }`. A key the map does not hold is inserted empty with `BPF_NOEXIST` and looked up again, so two CPUs meeting a new key both count in the one element. The window test and the count are made under the element's lock. The clock is read before the lock (no helper may be called under it), so the age is taken as a signed difference: a packet whose clock is older than a window another CPU just opened counts in that window.
-- `per_cpu` — a `BPF_MAP_TYPE_PERCPU_HASH` of `struct fwl_rl_state { __u64 ts; __u32 count; }`. The lookup returns the handling CPU's copy, updated in place; only a key the map does not hold is written with `bpf_map_update_elem`. The kernel zeroes the other CPUs' copies of an element a program inserts, so each starts its own count.
+- `exact`: a `BPF_MAP_TYPE_HASH` of `struct fwl_rl_shared { struct bpf_spin_lock lock; __u32 count; __u64 ts; }`. A key the map does not hold is inserted empty with `BPF_NOEXIST` and looked up again, so two CPUs meeting a new key both count in the one element. The window test and the count are made under the element's lock. The clock is read before the lock (no helper may be called under it), so the age is taken as a signed difference: a packet whose clock is older than a window another CPU just opened counts in that window.
+- `per_cpu`: a `BPF_MAP_TYPE_PERCPU_HASH` of `struct fwl_rl_state { __u64 ts; __u32 count; }`. The lookup returns the handling CPU's copy, updated in place; only a key the map does not hold is written with `bpf_map_update_elem`. The kernel zeroes the other CPUs' copies of an element a program inserts, so each starts its own count.
 
 Map naming, pinning and lifetime are those of the scope, unchanged.
 
-**Interpreter and `.pkt`.** A `sequence:` step may say `cpu: <0..3>`, the CPU its packet is handled on (default 0). The interpreter keeps an `exact` bucket as one count and a `per_cpu` bucket as one count per (key, CPU), where a CPU that has not counted a key reads its seed from `state.rate_limit` (the BPF oracle writes a seed into every CPU's copy) or 0 for a key a packet inserted. The BPF oracle moves its thread to the step's CPU -- the `cpu`-th of those it may run on -- before `BPF_PROG_TEST_RUN`, because XDP's test run refuses `BPF_F_TEST_RUN_ON_CPU` and runs on the caller's CPU; a machine with fewer CPUs skips the case. Corpus: `fwl/tests/corpus/49_rate_limit_precision`. `fwl/tests/unit/test_rate_limit_precision.py` plants the defects — expectations reading `per_cpu` as `exact`, a loader dropping `cpu`, a model counting either precision as the other, an object counting either as the other, a bucket that never climbs in either form, an oracle that stays on one CPU — each red in the oracle it was planted in, and runs one object on up to eight CPUs at once (`bpf_runner.run_parallel`): an `exact` budget is spent exactly, a `per_cpu` one once per CPU, and the `exact` form with its lock removed over-admits.
+**Interpreter and `.pkt`.** A `sequence:` step may say `cpu: <0..3>`, the CPU its packet is handled on (default 0). The interpreter keeps an `exact` bucket as one count and a `per_cpu` bucket as one count per (key, CPU), where a CPU that has not counted a key reads its seed from `state.rate_limit` (the BPF oracle writes a seed into every CPU's copy) or 0 for a key a packet inserted. The BPF oracle moves its thread to the step's CPU (the `cpu`-th of those it may run on) before `BPF_PROG_TEST_RUN`, because XDP's test run refuses `BPF_F_TEST_RUN_ON_CPU` and runs on the caller's CPU; a machine with fewer CPUs skips the case. Corpus: `fwl/tests/corpus/49_rate_limit_precision`. `fwl/tests/unit/test_rate_limit_precision.py` plants the defects (expectations reading `per_cpu` as `exact`, a loader dropping `cpu`, a model counting either precision as the other, an object counting either as the other, a bucket that never climbs in either form, an oracle that stays on one CPU), each red in the oracle it was planted in, and runs one object on up to eight CPUs at once (`bpf_runner.run_parallel`): an `exact` budget is spent exactly, a `per_cpu` one once per CPU, and the `exact` form with its lock removed over-admits.
 
 **Cost.** `fwl/fwl/tools/rl_cost.py` measures both, in `docs/fwl/07-rate-limiting.md` § *What it costs*. Different keys on different CPUs do not contend for one element, so there `exact` costs a few nanoseconds more than `per_cpu`; one key counted by every CPU at once serialises them on its element, which is the case `per_cpu` is for.
 
@@ -1168,7 +1168,7 @@ Map naming, pinning and lifetime are those of the scope, unchanged.
 
 `log` submits one record to `fwl_log_events`, a `BPF_MAP_TYPE_RINGBUF`
 that is **bundle-wide**: every zone object in a unit pins it by name
-and writes into one kernel ring. That is deliberate — the ring is fixed
+and writes into one kernel ring. That is deliberate: the ring is fixed
 size and genuinely unit-wide, and splitting it per zone would push
 multiplexing onto every consumer for no gain.
 
@@ -1214,7 +1214,7 @@ A consumer **must** validate `magic`, `version` and `event_size`
 before reading any other field, and **must** treat a mismatch as an
 error rather than skipping the record. The failure this guards against
 is not a crash: a changed layout unpacks into values that all look
-legal — a rule index that names a real rule, a port in range — so
+legal (a rule index that names a real rule, a port in range), so
 without the header a mismatch produces plausible wrong data and no
 diagnostic anywhere.
 
@@ -1226,7 +1226,7 @@ diagnostic anywhere.
 It is a hash of the name and not an ordinal assigned at emit time,
 because an ordinal is a property of a zone's *position* in the unit:
 inserting a zone renumbers every zone after it, and a table read back
-against a previous compilation then names the wrong zone — silently.
+against a previous compilation then names the wrong zone, silently.
 The name is what every other artifact already keys on
 (`fwl_counters_<zone>`, the manifest, `pkt.zone`), so the id follows
 the name.
@@ -1267,14 +1267,14 @@ bundle; `manifest.json` is the machine-readable copy.
 #### Rejected alternatives
 
 - **Bundle-global rule numbering.** Would couple every zone object to
-  whole-unit knowledge at emit time — the same coupling that made the
+  whole-unit knowledge at emit time, the same coupling that made the
   shared-counter-map defect possible.
 - **Packing the zone into the high bits of `rule_index`.** Saves four
   bytes, costs clarity, and caps the rule count.
 - **One ring buffer per zone.** The shared ring is correct; splitting
   it moves multiplexing into every consumer and buys nothing.
 
-### 6.9 Egress conntrack tracking — flows the box originates
+### 6.9 Egress conntrack tracking: flows the box originates
 
 Conntrack in v0.4 is built by the XDP programs, and XDP only ever sees
 INGRESS. A flow the appliance itself starts therefore creates no
@@ -1282,7 +1282,7 @@ conntrack entry at all: the DNS query its forwarder sends upstream, the
 NTP exchange that sets its clock, the package update it fetches. Each
 one leaves through the local stack, which no XDP program is attached
 to. Its reply arrives on the WAN port, is looked up, reads `new`, and a
-`default drop` policy — the one this whole section teaches — eats it.
+`default drop` policy (the one this whole section teaches) eats it.
 
 Measured on hardware before the fix
 (`fwl/tests/system/hw/l12_01_box_originated_flows.sh`): the box sent 5
@@ -1298,7 +1298,7 @@ the box that runs it.
 Every bundle whose policy reads `conntrack(pkt).state` anywhere also
 carries **one** extra object, `fwl_egress.bpf.c`, holding a single
 `SEC("tc")` program. `fd` attaches it at the **clsact egress** hook of
-every interface the bundle attaches XDP to — those are exactly the
+every interface the bundle attaches XDP to; those are exactly the
 ports on which a reply to a locally-originated flow would be judged.
 
 Per packet it:
@@ -1336,7 +1336,7 @@ Measured, not argued. The same hook saw 5/5 of what the local stack
 sent and **0 of 13** frames the XDP datapath forwarded out the same
 port, because `bpf_redirect_map()` leaves through `ndo_xdp_xmit`, below
 the qdisc layer entirely. It therefore covers precisely the gap and
-costs the forwarding fast path nothing — it cannot even see it.
+costs the forwarding fast path nothing; it cannot even see it.
 
 #### Rejected alternative
 
@@ -1352,13 +1352,13 @@ unconnected match would open every bound port to the WAN.
 
 `fwl_egress_stats` is a bundle-wide per-CPU array with six slots:
 `seen`, `not_local`, `untracked`, `tracked`, `refreshed`, `refused`.
-It is `MapScope.SHARED` and `MapLifetime.POLICY` — the entries the
+It is `MapScope.SHARED` and `MapLifetime.POLICY`: the entries the
 tracker creates are flow-keyed and inherited across a reload; the tally
 of how they got there is not.
 
 `refused` is the one that matters. It means an insert failed, which in
 practice means conntrack is at its cap: the query still goes out, the
-reply still arrives, and `default drop` eats it — the original symptom,
+reply still arrives, and `default drop` eats it: the original symptom,
 restored, by a mechanism working exactly as designed. `fd` logs an
 error naming the count whenever it moves, and `fctl status`'s `egress`
 section reports it alongside a **live** count of the interfaces that
@@ -1377,14 +1377,14 @@ carry the filter right now.
 **Known residual.** A locally-originated datagram large enough to be
 fragmented loses `skb->sk` on the fragments (`ip_copy_metadata` does not
 carry it), so such a flow is counted `not_local` and goes untracked. It
-is narrow — DNS keeps itself under the MTU and TCP does not fragment —
+is narrow (DNS keeps itself under the MTU and TCP does not fragment)
 and it is recorded rather than worked around because the workaround
 (tracking socketless packets) is the policy change the gate exists to
 prevent.
 
 `null` means this policy reads no conntrack and needs no tracker. The
-field being **absent** means something different — a bundle compiled
-before the tracker existed — and `fd` warns about that case, because a
+field being **absent** means something different: a bundle compiled
+before the tracker existed, and `fd` warns about that case, because a
 box running one looks healthy from every other line while dropping the
 replies to its own DNS.
 
@@ -1394,7 +1394,7 @@ A bundle that declares a tracker and cannot attach it is a **failed
 load**, on the same grounds as a bundle attached to zero interfaces:
 loading is not attaching, and a second attach point must never report
 success having attached to nothing. An attach that fails on any one of
-the interfaces is rolled back rather than left partial — every one of
+the interfaces is rolled back rather than left partial: every one of
 them demonstrably exists, since XDP just attached to it, so there is no
 benign reason for a strict subset and a strict subset is a box whose
 DNS works through one port and not another.
@@ -1432,12 +1432,12 @@ def from_dmz(pkt):
   drop
 ```
 
-## NAT — `masquerade`, `snat to <ip>`, `dnat to <ip>:<port>` (Phase 5)
+## NAT: `masquerade`, `snat to <ip>`, `dnat to <ip>:<port>` (Phase 5)
 
 NAT rewrites packets in flight: the source for outbound traffic
 (`snat`/`masquerade`), the destination for inbound port forwarding
 (`dnat`), and the matching reverse rewrite on the return path. NAT
-builds on zones — `masquerade` + `redirect to wan` is the core gateway
+builds on zones: `masquerade` + `redirect to wan` is the core gateway
 pattern.
 
 ### Construct
@@ -1453,7 +1453,7 @@ packet in place and fall through, so the *following* terminal action
 (`redirect to <zone>` or `allow`) emits the rewritten frame. They are
 valid as Tier 1 rule actions (`snat to 203.0.113.1 if pkt.proto == tcp`)
 and as Tier 2 action statements. They are **not** valid `default`
-actions — `default masquerade` is a syntax error.
+actions: `default masquerade` is a syntax error.
 
 ### Type rules
 
@@ -1463,19 +1463,19 @@ outside that range is a compile error.
 
 ### Semantics
 
-- **Source NAT (`snat`/`masquerade`).** When the action fires, the emitter rewrites the source address (to the literal, or — for `masquerade` — to the address the daemon wrote into this zone's own `fwl_nat_cfg_<zone>` map: the first IPv4 address on the zone THIS zone redirects to, resolved per masquerading zone because two masquerading zones need not name the same uplink), fixes the IPv4 header checksum and the TCP/UDP checksum, and installs a **reply mapping** in the shared `fwl_nat` map so the return packet is de-NAT'd.
+- **Source NAT (`snat`/`masquerade`).** When the action fires, the emitter rewrites the source address (to the literal, or, for `masquerade`, to the address the daemon wrote into this zone's own `fwl_nat_cfg_<zone>` map: the first IPv4 address on the zone THIS zone redirects to, resolved per masquerading zone because two masquerading zones need not name the same uplink), fixes the IPv4 header checksum and the TCP/UDP checksum, and installs a **reply mapping** in the shared `fwl_nat` map so the return packet is de-NAT'd.
 - **Port allocation.** Source NAT **prefers to preserve** the source
   port: when the mapping key that port names is free, the translated
   port equals the original. When a **different flow already holds that
-  key** — two guests picking the same ephemeral port toward the same
-  destination — the mapping is moved to a port in the NAT-owned range
+  key** (two guests picking the same ephemeral port toward the same
+  destination), the mapping is moved to a port in the NAT-owned range
   `49152`–`65535`, chosen by a hash of the flow with a bounded probe
   (8 attempts), and the source port is rewritten to match. The claim is
   a `BPF_NOEXIST` insert, so a collision is always *detected*: a
   mapping is never overwritten.
-- **Refusal is terminal.** If no mapping can be claimed — every probe
+- **Refusal is terminal.** If no mapping can be claimed (every probe
   taken, no port to move (a frame with no L4 ports), or `fwl_nat` at
-  its `max_entries` cap — the packet is **dropped**, the frame is left
+  its `max_entries` cap), the packet is **dropped**, the frame is left
   untouched, and the event is counted in `fwl_nat_stats`. This is the
   one case where a NAT action, normally non-terminal, terminates
   evaluation. A translated packet without a mapping has nowhere for its
@@ -1485,7 +1485,7 @@ outside that range is a compile error.
   port, fixes both checksums, and installs the reply mapping that
   restores the original (public) destination on return traffic. A
   `dnat` port is the operator's choice, so a `dnat` mapping is **never
-  reallocated** — a collision is refused.
+  reallocated**; a collision is refused.
 - **Return traffic (automatic de-NAT).** Before any rule evaluates,
   each NAT-carrying program probes `fwl_nat` with the packet's forward
   5-tuple; on a hit it rewrites the recorded side (destination for an
@@ -1496,13 +1496,13 @@ outside that range is a compile error.
 - **Mapping lifetime.** A mapping lives exactly as long as its flow.
   Every translated flow gets a conntrack entry carrying its **post-NAT**
   5-tuple (see § Conntrack, entry creation), and that entry is the
-  mapping's own key with both endpoints swapped — so the daemon can ask
+  mapping's own key with both endpoints swapped, so the daemon can ask
   conntrack, one lookup per mapping, whether the flow is still there.
   `fd` sweeps `fwl_nat` immediately after each conntrack sweep and frees
   every mapping whose entry is gone **and** which has itself carried no
   traffic for a grace window (default 30 s). The second condition exists
-  because the anchor can be missing without the flow being over — a
-  conntrack table at its own cap refuses the insert silently — and a
+  because the anchor can be missing without the flow being over (a
+  conntrack table at its own cap refuses the insert silently) and a
   mapping that is carrying traffic is never freed whatever conntrack
   says. Nothing evicts a live mapping to make room: at the cap, new
   allocations are refused and logged.
@@ -1517,7 +1517,7 @@ outside that range is a compile error.
   IPv4 header checksum is recomputed with `bpf_csum_diff` and the L4
   checksum is updated incrementally (RFC 1624) in native byte order.
   A wrong checksum compiles and passes the interpreter but is silently
-  dropped on the wire — the BPF oracle therefore recomputes both
+  dropped on the wire; the BPF oracle therefore recomputes both
   checksums of every asserted `expected.output_packet`.
 - **Conditions read the original packet.** A NAT rewrite affects the
   emitted frame and the reply mapping only; rule conditions evaluated
@@ -1531,14 +1531,14 @@ outside that range is a compile error.
 ### ICMP-error translation (RFC 5508 § 4.2)
 
 An ICMP error carries no ports, so its own 5-tuple identifies nothing.
-The flow it is about is named in the datagram it **carries** — the IP
+The flow it is about is named in the datagram it **carries**: the IP
 header of the packet that provoked it plus the first 8 bytes of that
 packet's transport header. For a translated flow, that embedded packet
 is the one this NAT put on the wire, so reversing its tuple yields the
 reply mapping's own key. No new state and no second table: the mapping
 that de-NATs a flow's replies de-NATs the errors about it.
 
-- **Which errors.** Types 3, 4, 5, 11 and 12 — the five RFC 792
+- **Which errors.** Types 3, 4, 5, 11 and 12, the five RFC 792
   messages that carry an embedded datagram. A query type carries
   nobody's packet and is never treated as an error, whatever its
   payload contains.
@@ -1548,17 +1548,17 @@ that de-NATs a flow's replies de-NATs the errors about it.
   header is put back the way that host sent it, address and port. An
   error left addressed to the firewall never reaches the host; an error
   delivered to the host still describing the translated connection is
-  discarded by that host's own stack — the same black hole, reached the
+  discarded by that host's own stack, the same black hole, reached the
   quiet way.
 - **Three checksums.** The embedded IP header's checksum is updated for
   its changed address; the ICMP checksum, which covers the embedded
   datagram, is updated for every word changed inside it (including that
   embedded checksum); the outer IP checksum is recomputed. Note that
   the embedded IP checksum absorbs an address change **exactly**, so an
-  address-only translation leaves the ICMP checksum unmoved — only a
+  address-only translation leaves the ICMP checksum unmoved; only a
   changed embedded PORT makes that update observable.
 - **The embedded tuple wins.** It is consulted before the error's own
-  5-tuple, which is `(error-sender, us, 0, 0, icmp)` — a key that a
+  5-tuple, which is `(error-sender, us, 0, 0, icmp)`, a key that a
   ports-0 ICMP mapping (a guest's ping to that same router) can hold.
   Reading the outer header first delivers one host's path-MTU error to
   whichever host last pinged the sender.
@@ -1589,7 +1589,7 @@ that de-NATs a flow's replies de-NATs the errors about it.
   mapping. `dnat` does not touch ICMP at all (there is no port to
   rewrite).
 - *ICMP error.* An ICMP error (types 3, 4, 5, 11, 12) is translated
-  off the datagram **embedded** in it, per RFC 5508 § 4.2 — see
+  off the datagram **embedded** in it, per RFC 5508 § 4.2; see
   § ICMP-error translation below. The embedded tuple is consulted
   **before** the error's own 5-tuple, because that tuple is
   (error-sender, us, 0, 0, icmp) and can belong to an unrelated ping.
@@ -1625,7 +1625,7 @@ redirect to lan if conntrack(pkt).state in [established, related]
 drop
 ```
 
-**`masquerade` + `redirect` swallows traffic addressed to the box itself.** Both are unconditional, so anything reaching them is source-NATed and emitted on the other port — including packets that were never going anywhere, because their destination was the appliance. The case that finds this is DHCP: a client with no lease addresses its DISCOVER to `255.255.255.255`, since it has neither an address of its own nor yours. Without a terminal `allow` ahead of the rewrite the request is masqueraded onto the uplink and arrives on the far side as `<gateway>.68 > 255.255.255.255.67`, while the appliance's own DHCP server — correctly bound, correctly contained — never sees it. `allow` is terminal, so a rule that matches it never reaches `masquerade`.
+**`masquerade` + `redirect` swallows traffic addressed to the box itself.** Both are unconditional, so anything reaching them is source-NATed and emitted on the other port, including packets that were never going anywhere, because their destination was the appliance. The case that finds this is DHCP: a client with no lease addresses its DISCOVER to `255.255.255.255`, since it has neither an address of its own nor yours. Without a terminal `allow` ahead of the rewrite the request is masqueraded onto the uplink and arrives on the far side as `<gateway>.68 > 255.255.255.255.67`, while the appliance's own DHCP server (correctly bound, correctly contained) never sees it. `allow` is terminal, so a rule that matches it never reaches `masquerade`.
 
 The same reasoning covers the segment's own broadcast and multicast (`224.0.0.0/4`, `255.255.255.255`, the directed broadcast, NetBIOS): none of it is routable, and all of it would otherwise be masqueraded onto the uplink one frame at a time. `fwl/examples/storm_shield.fw` is the worked example.
 
@@ -1640,9 +1640,9 @@ redirect to lan
 
 The `.pkt` test format gains two Phase 5 extensions, and a third for § 6.3 forwarding:
 
-- **`topology:`** — the box a `redirect` is forwarded through: its interfaces (name, MAC, optional IPv4 address), extra routes (`via` a gateway, or `blackhole`/`unreachable`/`prohibit`), resolved neighbours, the ingress interface and `forwarding`. An interface a zone declares but the topology omits is one the host lacks, and is left out of the devmap as `fd` leaves it out. With a topology, `expected.egress` names the interfaces the frame is transmitted on (a set) and `expected.route_stats` the `fwl_route_stats` slots that moved (the complete set), and `expected.output_packet` also accepts `eth_dst`, `eth_src` and `ttl`. The interpreter evaluates the topology with its own FIB model (`interpreter.forward_redirect`); the BPF oracle builds it for real in a network namespace and runs the program twice — once for the verdict and the rewritten frame, once with `BPF_F_TEST_XDP_LIVE_FRAMES` so the kernel executes the redirect and the egress is what reached the veth peers (`fwl/netns_oracle.py`, root only). Single-packet cases only, and no `log_events`. Format: `fwl/fwl/topology.py`.
+- **`topology:`**: the box a `redirect` is forwarded through: its interfaces (name, MAC, optional IPv4 address), extra routes (`via` a gateway, or `blackhole`/`unreachable`/`prohibit`), resolved neighbours, the ingress interface and `forwarding`. An interface a zone declares but the topology omits is one the host lacks, and is left out of the devmap as `fd` leaves it out. With a topology, `expected.egress` names the interfaces the frame is transmitted on (a set) and `expected.route_stats` the `fwl_route_stats` slots that moved (the complete set), and `expected.output_packet` also accepts `eth_dst`, `eth_src` and `ttl`. The interpreter evaluates the topology with its own FIB model (`interpreter.forward_redirect`); the BPF oracle builds it for real in a network namespace and runs the program twice: once for the verdict and the rewritten frame, once with `BPF_F_TEST_XDP_LIVE_FRAMES` so the kernel executes the redirect and the egress is what reached the veth peers (`fwl/netns_oracle.py`, root only). Single-packet cases only, and no `log_events`. Format: `fwl/fwl/topology.py`.
 
-- **`expected.output_packet`** — the packet header fields after the
+- **`expected.output_packet`**: the packet header fields after the
   program's NAT rewrite (`src_ip`, `dst_ip`, `src_port`, `dst_port`;
   only the listed keys are checked). Verified by both oracles; when set,
   the BPF oracle also recomputes the IPv4 + TCP/UDP checksums of the
@@ -1655,7 +1655,7 @@ The `.pkt` test format gains two Phase 5 extensions, and a third for § 6.3 forw
       dst_ip: "93.184.216.34"
       src_port: 12345
   ```
-- **`state.nat`** — the masquerade source IP and pre-seeded reply
+- **`state.nat`**: the masquerade source IP and pre-seeded reply
   mappings for return-traffic de-NAT (analogous to `state.conntrack`).
   Each mapping carries the forward 5-tuple the return packet presents,
   the address+port to restore, and `nat_type` (`snat` rewrites source,
@@ -1670,7 +1670,7 @@ The `.pkt` test format gains two Phase 5 extensions, and a third for § 6.3 forw
             new_port: 12345, nat_type: dnat }
   ```
 
-## Tables — `table`, and writes at runtime
+## Tables: `table`, and writes at runtime
 
 A table is a named set of prefixes whose contents come from outside the rule text and can change while the policy runs (`f.planning/TABLES.md`). Matching is the ordinary `in`, so the analyzer and all three oracles treat `pkt.src_ip in badhosts` exactly as they treat `pkt.src_ip in [10.0.0.0/8]`; what is new is who owns the contents and what happens to them across the box's lifecycle.
 
@@ -1705,20 +1705,20 @@ default allow
 | `fqdn` | a DNS name, `*.` and a name, or `*` | LPM trie (the name backwards) | never: read by the `observe` of a `dns` table that names it (§ DNS-observed tables) | `www.example.com=7`, `*.example.com=8` |
 | `dns` | the endpoint and an address of either family | LRU hash | `ident(<address>, t)` in a tc block; learned by `observe dns_responses into t` alone (§ DNS-observed tables) | none: nothing writes one |
 
-`value = ident` is valid on the four address kinds and makes every entry map its key to a u32 identity; such a table is read with `ident()` (below) and still answers `in` (any covering entry). `value = ipv4` is valid on the four address kinds and maps each key to an IPv4 address -- a tunnel endpoint, the node map an endpoints zone's `tunnel` (IPv4 keys) or `tunnel6` (IPv6 keys) reads (§ Encapsulation) -- written `10.244.1.0/24=172.18.0.3`, held as the same host-order u32 an identity is, 0.0.0.0 refused as identity 0 is; `ident()` refuses it, because what it holds is not an identity. `value` is refused on `port` and `ident`, beside `ttl`, and with any other type: an identity keyed by an identity is not a question any rule asks, and a value type nobody implemented must not parse.
+`value = ident` is valid on the four address kinds and makes every entry map its key to a u32 identity; such a table is read with `ident()` (below) and still answers `in` (any covering entry). `value = ipv4` is valid on the four address kinds and maps each key to an IPv4 address (a tunnel endpoint, the node map an endpoints zone's `tunnel` (IPv4 keys) or `tunnel6` (IPv6 keys) reads (§ Encapsulation)), written `10.244.1.0/24=172.18.0.3`, held as the same host-order u32 an identity is, 0.0.0.0 refused as identity 0 is; `ident()` refuses it, because what it holds is not an identity. `value` is refused on `port` and `ident`, beside `ttl`, and with any other type: an identity keyed by an identity is not a question any rule asks, and a value type nobody implemented must not parse.
 
 Exactly one of `source` (a **fed** table: its contents are a file on the box) and `ttl` (a **learned** table: rules write it with `remember`, CONVERSATIONAL_RULES.md) is given. A learned table is `ipv4` or `ipv6`: a rule has one address to remember. `writable` is valid only on a fed table and takes `true` or `false`; `writable` beside `ttl` is a compile error, because a learned table already has a writer and a second one would hand entries a lifetime no rule gave them.
 
-The manifest carries every declaration — name, id, map name, kind, `max`, `source`, `ttl`, `writable`, lifetime, whether any rule reads it — and never a prefix. The compiler does not open `source`.
+The manifest carries every declaration (name, id, map name, kind, `max`, `source`, `ttl`, `writable`, lifetime, whether any rule reads it) and never a prefix. The compiler does not open `source`.
 
 ### Semantics
 
-- A fed table's contents are **the file**. The kernel map is a cache of it. `fd` reads the file at every load and reconciles the map to it by diff — adds before deletes, never clear-and-refill — so the datapath never sees the table empty on its way from old contents to new.
+- A fed table's contents are **the file**. The kernel map is a cache of it. `fd` reads the file at every load and reconciles the map to it by diff (adds before deletes, never clear-and-refill), so the datapath never sees the table empty on its way from old contents to new.
 - A file that is missing, unreadable, empty, malformed, of the wrong family or longer than `max` **fails the load**, and the previous policy keeps running. The exception is a writable table: its file is the daemon's own, so missing or empty is a table nobody has written to yet, and loads empty.
 - An entry's host bits are cleared (`10.0.0.5/24` is `10.0.0.0/24`), because the trie holds the two as one node.
 - Capacity is refused, never evicted: a blocklist that dropped entries to make room fails open.
 
-### Reading an identity — `ident(<address>, <table>)`
+### Reading an identity: `ident(<address>, <table>)`
 
 ```fwl
 table ipcache {
@@ -1753,11 +1753,11 @@ It appears only on the left of a comparison:
 
 `<`, `<=`, `>`, `>=` are compile errors: identities are labels, and a rule that depended on how they are numbered would change meaning when the numbering did. So are a table with no `value`, a family mismatch, a right side that is not identities, and `pkt.src_ip in sel` for a selector (the message says to read the identity first).
 
-**A miss is identity 0, the reserved "world".** When no entry covers the address, `ident(f, t)` is `0` — a value, not an absent one, so no comparison is vacuously true or false: `== 1234` is false, `!= 1234` is true, `in sel` is true exactly when `sel` holds `0`, and `== 0` is the test for "an address this table does not know". A selector holding `0` therefore admits every unknown address, which is what a NetworkPolicy peer outside the cluster means. To keep the rule exact, **no entry may map to 0**: `fd` refuses it on every write and at load, and the `.pkt` loader refuses it, because an entry that reads like a miss is a delete spelled as an insert.
+**A miss is identity 0, the reserved "world".** When no entry covers the address, `ident(f, t)` is `0`: a value, not an absent one, so no comparison is vacuously true or false: `== 1234` is false, `!= 1234` is true, `in sel` is true exactly when `sel` holds `0`, and `== 0` is the test for "an address this table does not know". A selector holding `0` therefore admits every unknown address, which is what a NetworkPolicy peer outside the cluster means. To keep the rule exact, **no entry may map to 0**: `fd` refuses it on every write and at load, and the `.pkt` loader refuses it, because an entry that reads like a miss is a delete spelled as an insert.
 
-A packet that does not carry the address — an IPv6 packet asked for `pkt.src_ip` — makes the comparison false, as every comparison on that field is; that is the parse gate (`v4_ok`, `v6_ok`), not identity 0.
+A packet that does not carry the address (an IPv6 packet asked for `pkt.src_ip`) makes the comparison false, as every comparison on that field is; that is the parse gate (`v4_ok`, `v6_ok`), not identity 0.
 
-The program reads the identity once per comparison into a local, so `in [a, b, c]` is one map lookup. An ipBlock with an `except` is two entries: the block with one identity and the except — a more specific prefix — with another; the longest-prefix read gives each address the right one.
+The program reads the identity once per comparison into a local, so `in [a, b, c]` is one map lookup. An ipBlock with an `except` is two entries: the block with one identity and the except (a more specific prefix) with another; the longest-prefix read gives each address the right one.
 
 ### Writes at runtime
 
@@ -1777,11 +1777,11 @@ A learned table is not writable, so 19-21 and 24 refuse it; it is listed by 22 w
 
 The payload is JSON (`{"table": ..., "entries": [...], "force": false}`); the reply is JSON with `error` set on a refusal. An entry is written as the table's kind takes it (§ Construct); for a value table it is `<key>=<identity>` or `<key> <identity>`, the second being a line of the table's file. `del` names keys only and refuses an identity.
 
-**A changed identity is an update in place.** `add` of a key already present with a different identity changes the value where it stands — one `BPF_ANY` map update, so the datapath reads the old identity or the new and never neither — and the reply counts it in `updated`, apart from `added`. An update takes no room, so a full table can still relabel. `replace`, `reload` and the load-time sync do the same; none of them deletes and re-adds a key whose identity moved, which would leave the address reading as world in between. The kernel-refusal undo puts the old identity back.
+**A changed identity is an update in place.** `add` of a key already present with a different identity changes the value where it stands (one `BPF_ANY` map update, so the datapath reads the old identity or the new and never neither) and the reply counts it in `updated`, apart from `added`. An update takes no room, so a full table can still relabel. `replace`, `reload` and the load-time sync do the same; none of them deletes and re-adds a key whose identity moved, which would leave the address reading as world in between. The kernel-refusal undo puts the old identity back.
 
-`table batch`'s payload is `{"ops": [{"op": "add", "table": ..., "entries": [...], "force": false}, ...]}`. Every op is parsed and checked — writability, entries, capacity, the floor — against the tables as the ops before it leave them, and one refusal refuses the batch, naming the op. Then each table's file is written **once** with its final contents, and only then are the maps changed, table by table **in the order the ops first name them**: a batch that names the selector before the ipcache never lets the datapath read an identity no selector holds. A file that cannot be written restores the files already written; a kernel refusal undoes every table already changed and restores every file. The reply has one row per table and `persist_us`, the time spent on files.
+`table batch`'s payload is `{"ops": [{"op": "add", "table": ..., "entries": [...], "force": false}, ...]}`. Every op is parsed and checked (writability, entries, capacity, the floor) against the tables as the ops before it leave them, and one refusal refuses the batch, naming the op. Then each table's file is written **once** with its final contents, and only then are the maps changed, table by table **in the order the ops first name them**: a batch that names the selector before the ipcache never lets the datapath read an identity no selector holds. A file that cannot be written restores the files already written; a kernel refusal undoes every table already changed and restores every file. The reply has one row per table and `persist_us`, the time spent on files.
 
-**`fd` is the only writer.** The pins stay `root:root 0600`; no other process writes a table map. Every write — and every refusal — is a `table audit:` line in the journal naming the table, the entries, the resulting count against `max`, and the time it took.
+**`fd` is the only writer.** The pins stay `root:root 0600`; no other process writes a table map. Every write (and every refusal) is a `table audit:` line in the journal naming the table, the entries, the resulting count against `max`, and the time it took.
 
 **Written through, file first.** A write computes the new set, writes it to `source` (a temporary file in the same directory, fsynced, renamed over the original, the directory fsynced), and only then changes the map. A write the file cannot take changes nothing. A kernel refusal part-way through undoes every map change and restores the file. So the file always holds every runtime write, and the table stays disk-authoritative: there is no journal, and nothing kernel-side exists that the file does not say.
 
@@ -1789,8 +1789,8 @@ The payload is JSON (`{"table": ..., "entries": [...], "force": false}`); the re
 
 - the name is not a table the running bundle declares (the message lists the ones it does); an alias resolves to its table;
 - the table is learned, or fed and not `writable`, or declared and read by no rule;
-- any entry does not parse as the table's kind — the whole request is refused, naming the entry;
-- the result would exceed `max` — the message gives the occupancy and how many would not fit;
+- any entry does not parse as the table's kind: the whole request is refused, naming the entry;
+- the result would exceed `max`: the message gives the occupancy and how many would not fit;
 - `replace` or `reload` would empty a non-empty table, or remove more than half of a table holding at least 8 entries, without `force`: that is what a feeder whose query failed sends.
 
 `add` of an entry already present and `del` of one that is absent are not errors; the reply counts them, so a feeder can resend its state.
@@ -1817,7 +1817,7 @@ Because every runtime write is in the file, every event that rebuilds the map re
 
 ### What the oracles prove, and what they do not
 
-The three oracles prove the **lookup**: a `.pkt` seeds `table_data`, the interpreter reads it and the BPF oracle writes it into `fwl_tbl_<id>` before `BPF_PROG_TEST_RUN`. A `sequence:` step can change a table before its packet (`table_add`, `table_del`, below), and the BPF oracle writes that change into the same loaded object between two runs — the only shape that tells a lookup reading live contents from one reading a compile-time snapshot. The `seq_runtime_*` cases in `27_tables` and `29_identities` are that shape — in the second, a pod relabelled in place, an identity joining and leaving a selector, a new pod going world → member → world, an except arriving and going — and `fwl/tests/unit/test_table_sequences.py` checks each one goes red with its writes removed, and goes red on BPF alone when the runner applies writes only at load. It also moves the miss identity in both oracles and requires the miss cases to go red, and gives the interpreter a first-match instead of a longest-prefix read and requires the except case to go red. They cannot prove the write path — ordering, refusal, write-through, adoption — which is the daemon's, tested by `tests/test_tables.cc`, `tests/test_bpf_loader.cc` and, against the real datapath in a network namespace, `tests/system/test_runtime_tables.py`.
+The three oracles prove the **lookup**: a `.pkt` seeds `table_data`, the interpreter reads it and the BPF oracle writes it into `fwl_tbl_<id>` before `BPF_PROG_TEST_RUN`. A `sequence:` step can change a table before its packet (`table_add`, `table_del`, below), and the BPF oracle writes that change into the same loaded object between two runs, the only shape that tells a lookup reading live contents from one reading a compile-time snapshot. The `seq_runtime_*` cases in `27_tables` and `29_identities` are that shape (in the second, a pod relabelled in place, an identity joining and leaving a selector, a new pod going world → member → world, an except arriving and going) and `fwl/tests/unit/test_table_sequences.py` checks each one goes red with its writes removed, and goes red on BPF alone when the runner applies writes only at load. It also moves the miss identity in both oracles and requires the miss cases to go red, and gives the interpreter a first-match instead of a longest-prefix read and requires the except case to go red. They cannot prove the write path (ordering, refusal, write-through, adoption), which is the daemon's, tested by `tests/test_tables.cc`, `tests/test_bpf_loader.cc` and, against the real datapath in a network namespace, `tests/system/test_runtime_tables.py`.
 
 ### PKT format additions
 
@@ -1844,7 +1844,7 @@ sequence:
     expected: { bpf_action: drop }
 ```
 
-### Policy over identities at scale — policy tables
+### Policy over identities at scale: policy tables
 
 `DATA_SOURCES.md` Decision 3: small sets inline, large sets become maps. Until 0.8.1 a NetworkPolicy compiled to one rule term per (peer selector, protocol, port) it allowed, each a pair of selector lookups, walked first-match: the program grew by about 500 instructions per selector, every selector was a map of its own (and a program may use at most 64), and from about 35 selectors on one pod the program did not load (docs/performance.md, "101 NetworkPolicies on one pod"). A **policy table** holds the same admission as data, so the program is the same size for one NetworkPolicy and for a thousand.
 
@@ -1902,24 +1902,24 @@ allow
 
 **The key** is `struct fwl_pol_key {__u32 prefixlen; __u32 local; __u32 peer; __u8 proto; __u8 port[2]; __u8 pad}`: the identities host order, as an `ident` table's; the port network order, so that a prefix of it is a block of ports; `prefixlen` 64 for any protocol, 72 for one protocol and any port, 72 plus the block's prefix bits otherwise (88 for one port); `*` is 0xFFFFFFFF. `fd` writes it (`src/tables.cc`, `ParsePolicyKey`) and `fwl/fwl/table_entries.py` (`key_bytes`) models it for the oracles; `tests/test_tables.cc` (`PolicyKind`) and `fwl/tests/unit/test_policy_tables.py` pin the same bytes.
 
-**The read.** `(A, B) in t` takes two identity reads -- `pkt.endpoint` or `ident(<address>, <table>[, tunnel])`, each with every rule that applies to it alone -- and a table of kind `policy`. It is true when an entry covers A's identity, B's identity or `*`, the packet's IP protocol and its destination port:
+**The read.** `(A, B) in t` takes two identity reads (`pkt.endpoint` or `ident(<address>, <table>[, tunnel])`, each with every rule that applies to it alone) and a table of kind `policy`. It is true when an entry covers A's identity, B's identity or `*`, the packet's IP protocol and its destination port:
 
 - If A's address is not in the packet (an IPv6 packet asked for `pkt.src_ip`) the pair is false, as every comparison on that field is.
 - If B's is not, only an entry for `*` can admit it: "any peer" includes a peer of the other family.
-- The protocol is the packet's (0 for a frame that is not IP). The port is the destination port where the program parsed a transport header (`l4_ok`: TCP or UDP, not truncated); where it did not, the port is unknown, and only an entry for every port covers it -- never a block that happens to hold port 0.
+- The protocol is the packet's (0 for a frame that is not IP). The port is the destination port where the program parsed a transport header (`l4_ok`: TCP or UDP, not truncated); where it did not, the port is unknown, and only an entry for every port covers it, never a block that happens to hold port 0.
 - The program asks the trie twice at most: `(A, *)`, then `(A, B)` when B was read. The key is built in a one-slot per-CPU array (`fwl_pair_key`, private, never pinned) rather than on the stack, which a dual-stack pod hook does not have to spare. So is every IPv6 table's (`fwl_v6_key`, the same arrangement): with each `ipcache6` and `cidrcache6` read's 20-byte key in the frame, a dual-stack pod hook with an IPv6 ipBlock outgrew the verifier's 512 bytes.
 
 A policy table is read only this way: `x in t`, `ident(x, t)` and `pkt.endpoint in t` against one are compile errors, as are a `value` and a `ttl` on one.
 
-**Who fills it.** The agent: it expands each NetworkPolicy's selectors to the identities in them and writes one entry per (local identity, peer identity, protocol, port block) through `table batch` -- the admissions before the isolation that needs them, and out after it (`agent/f_agent/translate.py` `policy_entries`, `agent/f_agent/reconcile.py` `_ROLE_ORDER`). A pod changing identity, a selector changing membership, a NetworkPolicy created, edited or deleted: all of them are entries, none is a compile. The entries are a product -- every identity a policy selects times every identity its peers select times its port blocks -- so a policy whose subject and peer are both whole namespaces of many label sets is many entries; the table is a trie that allocates as it fills, and the agent says so, and `fd` refuses the write, past `max`.
+**Who fills it.** The agent: it expands each NetworkPolicy's selectors to the identities in them and writes one entry per (local identity, peer identity, protocol, port block) through `table batch`: the admissions before the isolation that needs them, and out after it (`agent/f_agent/translate.py` `policy_entries`, `agent/f_agent/reconcile.py` `_ROLE_ORDER`). A pod changing identity, a selector changing membership, a NetworkPolicy created, edited or deleted: all of them are entries, none is a compile. The entries are a product (every identity a policy selects times every identity its peers select times its port blocks), so a policy whose subject and peer are both whole namespaces of many label sets is many entries; the table is a trie that allocates as it fills, and the agent says so, and `fd` refuses the write, past `max`.
 
-**How this departs from the design it replaces.** The design had the compiler recognise a run of rules that commute and lower it into a map itself, emitting the tuples into the manifest for the agent to expand. The agent wrote the rules from those tuples in the first place, so it writes the lowered form directly: the language has a table that means "this pair is admitted on these ports", and no rule is rewritten behind the author's back -- what the interpreter evaluates is what the program does. Lowering a hand-written run of rules automatically remains designed, not built.
+**How this departs from the design it replaces.** The design had the compiler recognise a run of rules that commute and lower it into a map itself, emitting the tuples into the manifest for the agent to expand. The agent wrote the rules from those tuples in the first place, so it writes the lowered form directly: the language has a table that means "this pair is admitted on these ports", and no rule is rewritten behind the author's back: what the interpreter evaluates is what the program does. Lowering a hand-written run of rules automatically remains designed, not built.
 
-**The oracles.** All three read the same entries: the interpreter covers them in `table_entries.policy_covers` / `lookup`, the BPF oracle writes `key_bytes` into the trie, and `fwl/tests/corpus/45_policy_tables` (53 cases: exact ports, blocks and their edges, `*`, world, a peer or a local without an address, protocols by name and number, an unknown port, IPv6 reads, Tier 2, a split pipeline, runtime writes, and nine refusals) agrees in all three. `fwl/tests/unit/test_policy_tables.py` plants a defect in each part of the lookup -- the interpreter ignoring ports or `*`, reading a missing local as world or an unknown port as 0; the program never asking `*`, never asking the peer, stopping its key at the peer, asking the wrong port or protocol, a port in host order, a seed in another layout -- and requires the oracle it is planted in to go red. The agent's expansion is held to the NetworkPolicy reference by the agent's translation oracle (`agent/tests/test_oracle.py`, `agent/tests/test_policy_scale.py`).
+**The oracles.** All three read the same entries: the interpreter covers them in `table_entries.policy_covers` / `lookup`, the BPF oracle writes `key_bytes` into the trie, and `fwl/tests/corpus/45_policy_tables` (53 cases: exact ports, blocks and their edges, `*`, world, a peer or a local without an address, protocols by name and number, an unknown port, IPv6 reads, Tier 2, a split pipeline, runtime writes, and nine refusals) agrees in all three. `fwl/tests/unit/test_policy_tables.py` plants a defect in each part of the lookup (the interpreter ignoring ports or `*`, reading a missing local as world or an unknown port as 0; the program never asking `*`, never asking the peer, stopping its key at the peer, asking the wrong port or protocol, a port in host order, a seed in another layout) and requires the oracle it is planted in to go red. The agent's expansion is held to the NetworkPolicy reference by the agent's translation oracle (`agent/tests/test_oracle.py`, `agent/tests/test_policy_scale.py`).
 
 **Context fields.** A long chain of identity reads used to make clang keep `&ctx->ifindex` in a register and load through it later, which the verifier refuses ("dereference of modified ctx ptr"). Every read of `ctx->ifindex` and `ctx->mark` a rule makes is now one instruction straight off `ctx` (`fwl_ctx_ifindex`, `fwl_ctx_mark` in the tc preamble), however many there are; `test_policy_tables.py` holds a shape that the plain read made the verifier refuse to loading, and requires the plain read to be refused again.
 
-## DNS-observed tables — `observe dns_responses into <table>`
+## DNS-observed tables: `observe dns_responses into <table>`
 
 CONVERSATIONAL_RULES.md's `observe X into <table>`, for its first use: egress only to the addresses a client was actually told. A response delivered to an endpoint teaches the program which addresses it named, under the class of the name the endpoint asked for, for as long as the answer's own TTL says; a rule then admits the endpoint's packet to an address by that class. There is no DNS proxy and nothing in userspace on the DNS path.
 
@@ -1971,7 +1971,7 @@ drop
 
 **A `dns` table** takes `names` (the `fqdn` table, required), `ttl` (the most seconds an answer is believed, required), `ttl_min` (the least, default 1, at most `ttl`) and `max`; `source`, `writable` and `value` are refused. Its map is an LRU hash (`fwl_dnl_<digest of the name>`, `MapLifetime.LEARNED`): keyed `{__u32 ifindex; __u32 family; __u8 addr[16]}` (an IPv4 address in the first four bytes), valued `{__u64 expires; __u32 class; __u32 pad}` with `expires` in `bpf_ktime_get_ns` time. Like a remembered table it has no file, is adopted across a reload or an `fd` restart by its name through the manifest, takes no runtime writes, and `table list` counts what the map holds. A `dns` table no rule observes into is refused (every read of it would be a miss); one observed into and read by no rule is a warning.
 
-**`observe dns_responses into <t> if <condition>`** is a non-terminal action, like `count` and `remember`: it learns and falls through, so the rules below it decide the response. It is allowed only in the `@tc_egress` block of an `endpoints` zone -- what that hook sees is traffic **toward** the endpoint, so a response is learned for the endpoint it is delivered to; `@tc_ingress` sees what the endpoint sends, and an XDP block has no endpoint -- and only with a condition, because one without would believe a response from anyone. The condition is the policy's statement of trust: in the shape f-agent writes, a response from the cluster's DNS servers to a flow the endpoint opened (`conntrack(pkt).state == established`).
+**`observe dns_responses into <t> if <condition>`** is a non-terminal action, like `count` and `remember`: it learns and falls through, so the rules below it decide the response. It is allowed only in the `@tc_egress` block of an `endpoints` zone (what that hook sees is traffic **toward** the endpoint, so a response is learned for the endpoint it is delivered to; `@tc_ingress` sees what the endpoint sends, and an XDP block has no endpoint) and only with a condition, because one without would believe a response from anyone. The condition is the policy's statement of trust: in the shape f-agent writes, a response from the cluster's DNS servers to a flow the endpoint opened (`conntrack(pkt).state == established`).
 
 **`ident(<address field>, <t>)`** reads a `dns` table in either tc hook: the class this endpoint learned the address under while the answer lasts, or 0 (a miss, as for every identity read). Any address field of either family reads it; the gate is the field's parse flag, as for every identity read. A `dns` table in an XDP block, in a shared helper, through `tunnel`, or as `pkt.dst_ip in <t>` is refused; so is an `fqdn` table read by any rule.
 
@@ -1982,23 +1982,23 @@ The observe parses the frame with `bpf_skb_load_bytes`, nothing of it on the sta
 1. The frame is untagged IPv4 (version 4, IHL at least 5, neither more-fragments nor an offset) or IPv6 whose next header is UDP; UDP, from port 53.
 2. The DNS header: QR set, opcode QUERY, RCODE NOERROR, exactly one question, at least one answer.
 3. The question's name: uncompressed labels of 1 to 63 bytes ending in the root within 255 bytes and within the frame, no label holding a dot or a NUL, not the root itself. Letters A-Z fold to lowercase. Its class is the `names` trie's most specific entry for it; a name no entry covers teaches nothing.
-4. The answers: the first `DNS_ANSWERS_MAX` (8) records, in order. Each owner name is skipped -- labels to the root or a compression pointer, at most 32 labels -- and the record's type, class, TTL and data length read; an A record of class IN with 4 bytes of data, or an AAAA of class IN with 16, is learned for this endpoint under the question's class, for its own TTL held between `ttl_min` and `ttl`. Any other record is skipped by its length. A record that cannot be read whole ends the parse.
+4. The answers: the first `DNS_ANSWERS_MAX` (8) records, in order. Each owner name is skipped (labels to the root or a compression pointer, at most 32 labels) and the record's type, class, TTL and data length read; an A record of class IN with 4 bytes of data, or an AAAA of class IN with 16, is learned for this endpoint under the question's class, for its own TTL held between `ttl_min` and `ttl`. Any other record is skipped by its length. A record that cannot be read whole ends the parse.
 
 A second answer for an address the endpoint holds **replaces** the first (class and expiry: BPF_ANY), so a fresh answer renews an address and the latest answer for an address shared by two names decides its class. An entry past its expiry reads as a miss and stays until LRU reclaims it.
 
-The class and the policy table compose: `(pkt.endpoint, ident(pkt.dst_ip, resolved)) in pol_eg` admits an endpoint to an address by (its identity, the class, the protocol, the port) -- which names each endpoint may reach is table contents, not rule text, and changing it is a table write. A pod allowed a wildcard must be admitted for every class whose names the wildcard covers, because the trie gives a name its most specific entry; f-agent writes those entries (`agent/f_agent/fqdn.py`, `covers`).
+The class and the policy table compose: `(pkt.endpoint, ident(pkt.dst_ip, resolved)) in pol_eg` admits an endpoint to an address by (its identity, the class, the protocol, the port), which names each endpoint may reach is table contents, not rule text, and changing it is a table write. A pod allowed a wildcard must be admitted for every class whose names the wildcard covers, because the trie gives a name its most specific entry; f-agent writes those entries (`agent/f_agent/fqdn.py`, `covers`).
 
 ### Why this form
 
 The design's sketch was `observe dns_responses into resolved` beside `allow if pkt.dst_ip in resolved[allowed_names] for this src`. The first half is the grammar as it stands: a non-terminal action like `remember`, with `into` because the table is filled rather than tested (`in` after a name would read as membership). The second is refined three ways, each because the sketch's form would need machinery the language does not have and the refinement needs none:
 
-- **"for this src" is the key, not a clause.** What a client was told is keyed by the endpoint the answer was delivered to -- its interface, which is the same at both hooks of its veth -- rather than by its address. An answer is often asked over one family and used over the other (an AAAA answer from an IPv4 resolver to a pod's IPv6 connection), which an address key cannot follow, and an endpoint key needs no clause because a tc program always knows its endpoint.
+- **"for this src" is the key, not a clause.** What a client was told is keyed by the endpoint the answer was delivered to (its interface, which is the same at both hooks of its veth) rather than by its address. An answer is often asked over one family and used over the other (an AAAA answer from an IPv4 resolver to a pod's IPv6 connection), which an address key cannot follow, and an endpoint key needs no clause because a tc program always knows its endpoint.
 - **"[allowed_names]" is a class, not a parameter.** A table indexed by a set of names would make the name a key of every read. Instead the names are classed once, when the answer arrives (the `fqdn` trie), and a read returns the class, which is an identity like any other: `== 7`, `in [7, 8]`, `in <selector>` and `(<local>, <read>) in <policy table>` all work unchanged, and three oracles needed no new comparison.
 - **Names are compared backwards in a trie.** Exact names and wildcards in one bounded lookup, with no hash a name could be crafted to collide with.
 
 ### What it costs, and the bounds
 
-A name is copied once into the per-CPU scratch, walked once (lowercase, dots for lengths) and once more written backwards: two loops of at most 255 iterations, not unrolled, whose carried values live in the scratch and are read back fresh after each, so every path out of a loop reaches the rest of the program in one state. The answers are one loop of 8 with one of 32 inside. A read is one hash lookup with its key in the same scratch. On the widest dual-stack pod policy f-agent writes, the observing `@tc_egress` uses 448 of the verifier's 512 bytes of stack (400 without), and the reading `@tc_ingress` stays at 512 -- unchanged (`agent/tests/test_stack_budget.py`).
+A name is copied once into the per-CPU scratch, walked once (lowercase, dots for lengths) and once more written backwards: two loops of at most 255 iterations, not unrolled, whose carried values live in the scratch and are read back fresh after each, so every path out of a loop reaches the rest of the program in one state. The answers are one loop of 8 with one of 32 inside. A read is one hash lookup with its key in the same scratch. On the widest dual-stack pod policy f-agent writes, the observing `@tc_egress` uses 448 of the verifier's 512 bytes of stack (400 without), and the reading `@tc_ingress` stays at 512, unchanged (`agent/tests/test_stack_budget.py`).
 
 ### What it does not see
 
@@ -2011,7 +2011,7 @@ A name is copied once into the per-CPU scratch, walked once (lowercase, dots for
 
 ### What the oracles prove
 
-The interpreter's half is `fwl/fwl/dns_model.py`, written from this section over the frame the program reads (the builder hands it as `_frame`), with its own clock: a `.pkt` sequence step's `advance` moves it as the BPF oracle moves the map's expiry times back (`bpf_runner.age_map`). `fwl/tests/corpus/47_dns_observe`: 39 sequences, every one on BPF as root with all three oracles agreeing -- an answer admitting its address and no other; expiry at the answer's TTL, held to the floor and the ceiling; renewal; an established connection outliving its answer; names not in the table, of another class, under a wildcard, the wildcard's own name, a longer label, the exact name over a wildcard, the longest wildcard, `*`, case folded, a name added at runtime, a later answer reclassing an address; every answer learned and none past the eighth; AAAA over IPv4 and A over IPv6; a CNAME chain; full owner names; a record of another class and one of the wrong length; and nothing learned from another server, another port, a query, an error, another opcode, two questions, a compressed question, a dotted label, a cut question, while a cut answer keeps the ones before it -- and 14 refusals. `fwl/tests/unit/test_dns_observe.py` plants defects, each red in the oracle it is in: in the interpreter, learning nothing, never expiring, believing every TTL, no wildcards, matching by suffix, trusting another port, reading every answer, keeping case, keying by address alone, reading a dotted label; in the program, never observing, ignoring the port, reading any message, no floor, no ceiling, never expiring, reading every answer, keeping case, reading a dotted label, ending the name in a dot, no AAAA, skipping owner names wrong; and in `fd`'s layout, a seed written forwards and a wildcard without its dot.
+The interpreter's half is `fwl/fwl/dns_model.py`, written from this section over the frame the program reads (the builder hands it as `_frame`), with its own clock: a `.pkt` sequence step's `advance` moves it as the BPF oracle moves the map's expiry times back (`bpf_runner.age_map`). `fwl/tests/corpus/47_dns_observe`: 39 sequences, every one on BPF as root with all three oracles agreeing (an answer admitting its address and no other; expiry at the answer's TTL, held to the floor and the ceiling; renewal; an established connection outliving its answer; names not in the table, of another class, under a wildcard, the wildcard's own name, a longer label, the exact name over a wildcard, the longest wildcard, `*`, case folded, a name added at runtime, a later answer reclassing an address; every answer learned and none past the eighth; AAAA over IPv4 and A over IPv6; a CNAME chain; full owner names; a record of another class and one of the wrong length; and nothing learned from another server, another port, a query, an error, another opcode, two questions, a compressed question, a dotted label, a cut question, while a cut answer keeps the ones before it) and 14 refusals. `fwl/tests/unit/test_dns_observe.py` plants defects, each red in the oracle it is in: in the interpreter, learning nothing, never expiring, believing every TTL, no wildcards, matching by suffix, trusting another port, reading every answer, keeping case, keying by address alone, reading a dotted label; in the program, never observing, ignoring the port, reading any message, no floor, no ceiling, never expiring, reading every answer, keeping case, reading a dotted label, ending the name in a dot, no AAAA, skipping owner names wrong; and in `fd`'s layout, a seed written forwards and a wildcard without its dot.
 
 ### PKT format additions
 
@@ -2026,7 +2026,7 @@ The `udp` and `udp6` builders take a payload: `payload_hex="..."`, any bytes, or
 
 A sequence seeds and writes the tables of every block it runs, so a step may write a `names` entry only the zone's `@tc_egress` reads.
 
-## Endpoints — tc programs attached at runtime
+## Endpoints: tc programs attached at runtime
 
 A Kubernetes node's policy is about pods, and a pod is a veth that exists for as long as the pod does. The zone model of § 6 fixes a zone's interfaces when the policy is compiled, and XDP on a pod's host-side veth sees only what the pod sends and nothing of what is delivered to it. So a pod cannot be a `zone`, and its policy cannot be `@xdp`. An **endpoints zone** is the shape that fits: it names no interfaces, its blocks compile to one tc program per hook, and `fd` puts those same programs on each pod's veth when it is told to, with no compile and no reload.
 
@@ -2070,10 +2070,10 @@ default drop
 allow
 ```
 
-- `endpoints <name>` declares an endpoints zone. It shares the zone namespace — its name may not repeat a zone's, and `pkt.zone` compares against it — and has no interface list.
+- `endpoints <name>` declares an endpoints zone. It shares the zone namespace (its name may not repeat a zone's, and `pkt.zone` compares against it) and has no interface list.
 - `@tc_ingress(<zone>)` and `@tc_egress(<zone>)` are the two clsact hooks of an endpoint's interface, named for that interface: on a pod's host-side veth, **ingress is what the pod sends and egress what is delivered to it**. Each is a Tier 1 rule sequence or a Tier 2 `def`, exactly as an `@xdp` block is, and a zone has at most one of each. Either may be omitted; an endpoint is then unpoliced in that direction.
-- Conntrack is the node's one table, read by both hooks; a flow a `@tc_ingress` block opened is `new` to the `@tc_egress` block it is delivered to until that block admits it ([Conntrack](#conntrack--conntrackpktstate), "Delivery (tc blocks)").
-- `pkt.endpoint` is the identity of the endpoint the program is running for — "which pod am I". It compares as `ident(...)` does: `== N`, `!= N`, `in [N, ...]`, `in <selector>` (a table of kind `ident`); `<`, `<=`, `>`, `>=` are errors, and so is a table of any other kind on the right.
+- Conntrack is the node's one table, read by both hooks; a flow a `@tc_ingress` block opened is `new` to the `@tc_egress` block it is delivered to until that block admits it ([Conntrack](#conntrack-conntrackpktstate), "Delivery (tc blocks)").
+- `pkt.endpoint` is the identity of the endpoint the program is running for: "which pod am I". It compares as `ident(...)` does: `== N`, `!= N`, `in [N, ...]`, `in <selector>` (a table of kind `ident`); `<`, `<=`, `>`, `>=` are errors, and so is a table of any other kind on the right.
 
 ### Decisions, and why
 
@@ -2081,27 +2081,27 @@ allow
 
 **An endpoints zone exists, and is the only thing a tc block may name.** Its members are attached at runtime, so it has no interface list for a load-time attach to walk; an `@xdp` block naming one is an error that says to write `@tc_ingress` / `@tc_egress`. A tc block on a zone with an interface list is an error too: that zone's interfaces are policed by its XDP program at load, and a second, tc, program on them is a different feature (box-local policy on a static port) that no CNI step needs yet. Refusing it now leaves the meaning free rather than guessing it.
 
-**Hooks named for the interface, not for the pod.** `tc_ingress` / `tc_egress` are what the kernel calls them and what `tc` and `bpftool` show. A name like `from_pod` would describe a veth and be wrong for any other endpoint — a VM's tap, a host's own interface — while the hook name stays right for all of them.
+**Hooks named for the interface, not for the pod.** `tc_ingress` / `tc_egress` are what the kernel calls them and what `tc` and `bpftool` show. A name like `from_pod` would describe a veth and be wrong for any other endpoint (a VM's tap, a host's own interface) while the hook name stays right for all of them.
 
-**`pkt.endpoint`, not `ident(local)`.** It is a property of the hook the program is attached at, which is what `pkt.zone` already is, and so it is spelled like `pkt.zone`. It is not an `ident(<address>, <table>)` read: no packet address and no table the author declared are involved. But it is the same type — a u32 identity with 0 for "world" — and is checked, emitted and interpreted by the same code as `ident(...)` (`Comparison.lookup` holds an `EndpointRef` where `ident` holds a `TableRef`).
+**`pkt.endpoint`, not `ident(local)`.** It is a property of the hook the program is attached at, which is what `pkt.zone` already is, and so it is spelled like `pkt.zone`. It is not an `ident(<address>, <table>)` read: no packet address and no table the author declared are involved. But it is the same type (a u32 identity with 0 for "world") and is checked, emitted and interpreted by the same code as `ident(...)` (`Comparison.lookup` holds an `EndpointRef` where `ident` holds a `TableRef`).
 
 **The miss rule is ident()'s.** An interface `fd` has no entry for reads identity 0, world: a value, so `pkt.endpoint == 0` is true for it and `in sel` is true exactly when `sel` holds 0. `fd` never writes 0 (an attach with identity 0 is refused), so 0 always means "fd knows nothing about this interface". The read is not gated on any parse flag: every packet on the interface belongs to its endpoint, IP or not.
 
-**What a tc block cannot do.** `redirect to <listed zone>` is refused — the devmap XDP redirects through does not exist at this hook — and so is a redirect to an endpoints zone from an XDP block. `redirect to <endpoints zone>` from `@tc_ingress` is the one redirect a tc block may make: delivery to a local endpoint by lookup (§ Forwarding to endpoints below). NAT as a rule action (`masquerade`, `snat`, `dnat`) is refused: an endpoints zone translates addresses by its attributes, at a fixed place in its hooks — `services` (§ Services) and `masquerade` / `snat_remote` (§ Masquerade) — never at a place in the rule order. `pkt.endpoint` is refused in an `@xdp` block, which has no endpoint, and inside a shared helper, which may be called from one — the rule `pkt.zone` already follows. A redirect or a NAT action reached through a helper is refused as if written in the block. Everything else is available: every match, tables and `ident()`, counters, `log`, `rate_limit`, `remember`, `observe dns_responses` (in `@tc_egress`, § DNS-observed tables), `flow.ttl`, geoip, and conntrack, which is the bundle's one shared map — so a flow a pod's egress rule admitted is `established` when its reply is delivered to the other pod, as the example above relies on.
+**What a tc block cannot do.** `redirect to <listed zone>` is refused (the devmap XDP redirects through does not exist at this hook), and so is a redirect to an endpoints zone from an XDP block. `redirect to <endpoints zone>` from `@tc_ingress` is the one redirect a tc block may make: delivery to a local endpoint by lookup (§ Forwarding to endpoints below). NAT as a rule action (`masquerade`, `snat`, `dnat`) is refused: an endpoints zone translates addresses by its attributes, at a fixed place in its hooks (`services` (§ Services) and `masquerade` / `snat_remote` (§ Masquerade)), never at a place in the rule order. `pkt.endpoint` is refused in an `@xdp` block, which has no endpoint, and inside a shared helper, which may be called from one, the rule `pkt.zone` already follows. A redirect or a NAT action reached through a helper is refused as if written in the block. Everything else is available: every match, tables and `ident()`, counters, `log`, `rate_limit`, `remember`, `observe dns_responses` (in `@tc_egress`, § DNS-observed tables), `flow.ttl`, geoip, and conntrack, which is the bundle's one shared map, so a flow a pod's egress rule admitted is `established` when its reply is delivered to the other pod, as the example above relies on.
 
 ### Semantics
 
-A tc block evaluates exactly as an `@xdp` block does — the same parse prelude, the same non-IP early-out, the same first-match rules — with the verdicts `TC_ACT_OK` for `allow` and `TC_ACT_SHOT` for `drop` (under tcx these are `TCX_PASS` and `TCX_DROP`, the same values). A frame the prelude cannot parse as IP leaves the program with `TC_ACT_OK` before any rule, as it leaves an XDP program with `XDP_PASS`, so a pod can resolve its gateway under `default drop`.
+A tc block evaluates exactly as an `@xdp` block does (the same parse prelude, the same non-IP early-out, the same first-match rules), with the verdicts `TC_ACT_OK` for `allow` and `TC_ACT_SHOT` for `drop` (under tcx these are `TCX_PASS` and `TCX_DROP`, the same values). A frame the prelude cannot parse as IP leaves the program with `TC_ACT_OK` before any rule, as it leaves an XDP program with `XDP_PASS`, so a pod can resolve its gateway under `default drop`.
 
-An skb's headers need not all be in its linear part, and `data`..`data_end` reach only that part. Every tc program therefore first asks for the first `min(len, 160)` bytes to be linear — Ethernet, one 802.1Q tag, the largest IPv4 header, an ICMP header and the datagram an ICMP error embeds — with `bpf_skb_pull_data`, and only when they are not already, because the pull may unclone the skb, which is a copy. It runs before the prelude takes a packet pointer, so the pointers it invalidates are none.
+An skb's headers need not all be in its linear part, and `data`..`data_end` reach only that part. Every tc program therefore first asks for the first `min(len, 160)` bytes to be linear (Ethernet, one 802.1Q tag, the largest IPv4 header, an ICMP header and the datagram an ICMP error embeds) with `bpf_skb_pull_data`, and only when they are not already, because the pull may unclone the skb, which is a copy. It runs before the prelude takes a packet pointer, so the pointers it invalidates are none.
 
 ### Compilation model
 
 - Each tc block is its own object, `<zone>.<hook>.bpf.c` → `.bpf.o` (`pods.tc_ingress.bpf.o`), whose entry program is `fwl_tc_ingress` or `fwl_tc_egress` in `SEC("tc")` (`sched_cls`). A split one is `fwl_stage_N` programs in `SEC("tc")`, tail-calling through the object's own prog array, exactly as § 6.6 splits an XDP block.
-- A tc object's private maps are qualified by `<zone>_<hook>` (`fwl_counters_pods_tc_ingress`), because one zone has two objects; a unit in which two objects would qualify alike — an XDP zone called `pods_tc_ingress` beside `@tc_ingress(pods)` — is refused.
+- A tc object's private maps are qualified by `<zone>_<hook>` (`fwl_counters_pods_tc_ingress`), because one zone has two objects; a unit in which two objects would qualify alike (an XDP zone called `pods_tc_ingress` beside `@tc_ingress(pods)`) is refused.
 - The endpoint map `fwl_endpoints` (hash, `__u32` ifindex → `__u32` identity, 4096 entries) is emitted into every tc object that reads `pkt.endpoint`, pinned under one name, so both hooks of a pod read one map. `MapScope.SHARED`, `MapLifetime.POLICY`: its contents are `fd`'s record of what it attached, written into the new bundle's map before any endpoint is moved onto the new programs; an adopted pin would carry identities for interfaces `fd` no longer has, and an ifindex the kernel has since reused would read as the old pod.
-- **One body of C, two targets.** `struct xdp_md` and `struct __sk_buff` expose the packet at the same three field names — `data`, `data_end`, `ingress_ifindex` — so every line the emitter writes against a packet is the same at both hooks and is generated once. What differs is four tokens (the context type, the two verdicts, the section) and what only one hook has. The emitter writes XDP vocabulary throughout and rewrites the four tokens for a tc object in one place (`emitter.Target`, `emitter._retarget`), after which a tc object containing any XDP-only construct — `bpf_redirect_map`, `bpf_xdp_*`, `bpf_fib_lookup`, an `XDP_*` code — fails the compile, naming it, rather than reaching a verifier that would refuse it with less to go on. Threading a target through every emit function would have touched every one of them to change four words; the retarget touches none, and for XDP it is the identity. When it was introduced, the XDP C of every one of the 1275 corpus cases, single object and bundle, was compared byte for byte against the emitter before it, with no difference.
-- The manifest carries the tc objects under `endpoints`, not `programs`, which is what `fd` attaches at load — so an older `fd` loads the XDP half and ignores the rest rather than attaching a tc object as XDP:
+- **One body of C, two targets.** `struct xdp_md` and `struct __sk_buff` expose the packet at the same three field names (`data`, `data_end`, `ingress_ifindex`), so every line the emitter writes against a packet is the same at both hooks and is generated once. What differs is four tokens (the context type, the two verdicts, the section) and what only one hook has. The emitter writes XDP vocabulary throughout and rewrites the four tokens for a tc object in one place (`emitter.Target`, `emitter._retarget`), after which a tc object containing any XDP-only construct (`bpf_redirect_map`, `bpf_xdp_*`, `bpf_fib_lookup`, an `XDP_*` code) fails the compile, naming it, rather than reaching a verifier that would refuse it with less to go on. Threading a target through every emit function would have touched every one of them to change four words; the retarget touches none, and for XDP it is the identity. When it was introduced, the XDP C of every one of the 1275 corpus cases, single object and bundle, was compared byte for byte against the emitter before it, with no difference.
+- The manifest carries the tc objects under `endpoints`, not `programs`, which is what `fd` attaches at load, so an older `fd` loads the XDP half and ignores the rest rather than attaching a tc object as XDP:
 
 ```json
 "endpoints": {
@@ -2130,24 +2130,24 @@ An skb's headers need not all be in its linear part, and `data`..`data_end` reac
 
 - **Order.** The identity goes in before the programs go on, and comes out after they come off, so no packet of an attached endpoint is ever judged as world.
 - **All or nothing.** A refusal on the second hook takes the first back off and restores the map; the interface is left as it was found.
-- **A second attach is a relabel.** The same interface under the same ifindex gets its identity changed in place — one map write, the programs untouched — which is what a pod changing identity is. The same name under a different ifindex is a veth deleted and made again for another pod: the old record is dropped and this is a new attach.
-- **tcx, or clsact.** Where the kernel has tcx (Linux 6.6), programs go on with `bpf_prog_attach_opts` on `BPF_TCX_INGRESS` / `BPF_TCX_EGRESS`; where it does not, on a clsact qdisc at a fixed filter slot (handle and priority `0xf1`, apart from the egress tracker's). `fd.yaml` `endpoints: {tc: auto | tcx | clsact}` overrides the choice. Neither uses a BPF link, so — like an XDP attachment — an endpoint stays policed when `fd` dies, rather than failing open with it.
+- **A second attach is a relabel.** The same interface under the same ifindex gets its identity changed in place (one map write, the programs untouched), which is what a pod changing identity is. The same name under a different ifindex is a veth deleted and made again for another pod: the old record is dropped and this is a new attach.
+- **tcx, or clsact.** Where the kernel has tcx (Linux 6.6), programs go on with `bpf_prog_attach_opts` on `BPF_TCX_INGRESS` / `BPF_TCX_EGRESS`; where it does not, on a clsact qdisc at a fixed filter slot (handle and priority `0xf1`, apart from the egress tracker's). `fd.yaml` `endpoints: {tc: auto | tcx | clsact}` overrides the choice. Neither uses a BPF link, so, like an XDP attachment, an endpoint stays policed when `fd` dies, rather than failing open with it.
 - **Somebody else's program is refused,** by the rule the XDP path uses (`IsFwlXdpProgramName`): any program on a hook whose name does not start `fwl_` makes the attach fail, naming its id and name, and is left where it is. `fd`'s own program left by a previous process is replaced atomically (`BPF_F_REPLACE` under tcx, `BPF_TC_F_REPLACE` under clsact). Under tcx the check covers every program on the hook, and a fresh attach names the hook's revision so that a program arriving between the check and the attach fails it; under clsact it covers the one slot `fd` uses, because legacy tc keeps no list to ask (a known residual).
 - **Refusals,** each changing nothing: no endpoints zone in the running policy; several and none named; an interface that does not exist; an interface of a zone the policy attaches XDP to; identity 0, or past u32; the endpoint map full (`max`), never evicting; an interface already attached in another endpoints zone.
 - **Reload.** A policy reload moves every endpoint onto the new bundle's programs while the old ones still exist: identity into the new map, then an atomic replace on each hook. An endpoint whose zone the new policy no longer declares, or whose hook now holds a foreign program, is taken off and dropped, and the reload says so; a hook the new policy no longer has is emptied.
 - **Lifetime.** The set is API-authoritative: the agent that attaches endpoints is their source of truth and re-lists them after it restarts. `fd` keeps the set in memory and in `/run/f/endpoints.json`. After a crash the programs are still on the interfaces and the restarted `fd` adopts every recorded endpoint whose interface still has the recorded ifindex, moving it onto its bundle's programs.
 - **A clean stop** is decided by `fd.yaml` `on_stop`:
   - `detach` (the default, and the appliance's): every endpoint is taken off and the record removed, and, as when XDP comes off, the node stops forwarding (§ 6.3, fail closed).
-  - `keep` (a Kubernetes node; `deploy/k8s/f-cni.yaml` sets it): the stop leaves the kernel exactly as a SIGKILL would. Every XDP and tc program stays attached and every pod stays policed by the last policy, the record stays, and `net.ipv4.ip_forward` is left as it is. `fd` writes `/run/f/datapath-kept`, and the next start, finding it (or, after a kill, a record with endpoints in it), does not lower forwarding under programs that are still filtering; it adopts the endpoints as after a crash. Without this a DaemonSet update was an outage for every pod on the node — forwarding lowered, every endpoint detached — until the new agent re-attached them. Measured in `tests/system/test_endpoint_robust.py` with a 1 kHz UDP stream between two pods across `SIGTERM` and a new `fd`: 0 ms longest gap under `keep`, against about 260–300 ms under `detach`.
+  - `keep` (a Kubernetes node; `deploy/k8s/f-cni.yaml` sets it): the stop leaves the kernel exactly as a SIGKILL would. Every XDP and tc program stays attached and every pod stays policed by the last policy, the record stays, and `net.ipv4.ip_forward` is left as it is. `fd` writes `/run/f/datapath-kept`, and the next start, finding it (or, after a kill, a record with endpoints in it), does not lower forwarding under programs that are still filtering; it adopts the endpoints as after a crash. Without this a DaemonSet update was an outage for every pod on the node (forwarding lowered, every endpoint detached) until the new agent re-attached them. Measured in `tests/system/test_endpoint_robust.py` with a 1 kHz UDP stream between two pods across `SIGTERM` and a new `fd`: 0 ms longest gap under `keep`, against about 260–300 ms under `detach`.
   - An uninstall overrides `keep`: a stop that finds `/run/f/uninstalling` (written by f-agent's preStop hook when its DaemonSet is being deleted) detaches everything, whatever `on_stop` says, so nothing of `f` stays in the packet path once it is removed.
 - **A vanished interface.** A pod deleted without a CNI DEL takes its veth, and the kernel the programs with it; what is left is `fd`'s record and its entries in `fwl_endpoints` and the address maps, and an address the next pod may be given would still be refused as the dead endpoint's. `fd` subscribes to RTNETLINK link notifications (`RTMGRP_LINK`, `include/f/link_watch.h`) and drops an endpoint the moment its interface is deleted, matched by ifindex so a veth made again under the same name keeps its new record, with an `endpoint audit: dropped` line. A netlink overflow (`ENOBUFS`) is answered by a rescan of every endpoint against the kernel, which also runs every 30 s as a backstop.
-- **An endpoints-only bundle** — no `@xdp` block at all, a Kubernetes node's shape — loads and arms. "Armed" is "every kind of hook the bundle declares is in the packet path": a bundle with `@xdp` programs is armed when the kernel accepted one on at least one interface, exactly as before, and a bundle with endpoint programs and no `@xdp` block is armed when those programs are loaded. Its hooks are the pods' veths, each attach is all-or-nothing, so every endpoint `fd` attaches is policed from its first packet and a node with no pod yet has nothing unpoliced to forward. Counting attached endpoints instead would raise and lower `ip_forward` with the first and the last pod. `ip_forward`, systemd readiness and the bundle guard's commit all follow that one rule (`engine.h` `JudgeArming`). An endpoints-only bundle declares an egress tracker it has no XDP port to put on and needs none (every flow a pod is part of gets its conntrack entry from the `allow` in the pod's own program), so the tracker is skipped there, not a failed load. `fctl health` counts endpoints too: healthy when every XDP interface runs its program, every recorded endpoint whose interface exists runs the bundle's program on each hook it has one for (asked of the kernel; `endpoints.unpoliced` in `fctl status`), and there is something in the packet path at all.
+- **An endpoints-only bundle** (no `@xdp` block at all, a Kubernetes node's shape) loads and arms. "Armed" is "every kind of hook the bundle declares is in the packet path": a bundle with `@xdp` programs is armed when the kernel accepted one on at least one interface, exactly as before, and a bundle with endpoint programs and no `@xdp` block is armed when those programs are loaded. Its hooks are the pods' veths, each attach is all-or-nothing, so every endpoint `fd` attaches is policed from its first packet and a node with no pod yet has nothing unpoliced to forward. Counting attached endpoints instead would raise and lower `ip_forward` with the first and the last pod. `ip_forward`, systemd readiness and the bundle guard's commit all follow that one rule (`engine.h` `JudgeArming`). An endpoints-only bundle declares an egress tracker it has no XDP port to put on and needs none (every flow a pod is part of gets its conntrack entry from the `allow` in the pod's own program), so the tracker is skipped there, not a failed load. `fctl health` counts endpoints too: healthy when every XDP interface runs its program, every recorded endpoint whose interface exists runs the bundle's program on each hook it has one for (asked of the kernel; `endpoints.unpoliced` in `fctl status`), and there is something in the packet path at all.
 
-Measured on Linux 6.12 in a network namespace (`tests/system/test_endpoints.py`): an attach is 50–70 ms under tcx and about 1 ms under clsact, and a detach 50–65 ms against about 1 ms, so the cost is the tcx attach and detach themselves, about 25–35 ms per hook — two hooks per endpoint. Why tcx is that slow here was not measured. A relabel is a map write, under 1.5 ms round trip in either mode. An agent attaching a pod per event under tcx should expect tens of milliseconds per pod, not microseconds.
+Measured on Linux 6.12 in a network namespace (`tests/system/test_endpoints.py`): an attach is 50–70 ms under tcx and about 1 ms under clsact, and a detach 50–65 ms against about 1 ms, so the cost is the tcx attach and detach themselves, about 25–35 ms per hook, two hooks per endpoint. Why tcx is that slow here was not measured. A relabel is a map write, under 1.5 ms round trip in either mode. An agent attaching a pod per event under tcx should expect tens of milliseconds per pod, not microseconds.
 
 ### Source addresses: per-endpoint anti-spoofing
 
-Every check after a pod's own hook knows the pod only by its source **address**: the receiver's `@tc_egress` program and every hook on another node read the sender's identity from the ipcache (`ident(pkt.src_ip, ipcache)`), an ipBlock peer is an address range, and conntrack is keyed by addresses. A pod that sent from another pod's address would be judged as that pod everywhere but at its own veth, and could inject packets into another pod's established connection. So the `@tc_ingress` program of an endpoints zone — what a pod sends — first checks the frame's source against the addresses `fd` recorded for **this veth** (`endpoint attach ... ip <addr>`, the entries of `fwl_ep_addr4` / `fwl_ep_addr6`, whose value names the ifindex), and drops and counts it otherwise, before the parse prelude and before any rule:
+Every check after a pod's own hook knows the pod only by its source **address**: the receiver's `@tc_egress` program and every hook on another node read the sender's identity from the ipcache (`ident(pkt.src_ip, ipcache)`), an ipBlock peer is an address range, and conntrack is keyed by addresses. A pod that sent from another pod's address would be judged as that pod everywhere but at its own veth, and could inject packets into another pod's established connection. So the `@tc_ingress` program of an endpoints zone (what a pod sends) first checks the frame's source against the addresses `fd` recorded for **this veth** (`endpoint attach ... ip <addr>`, the entries of `fwl_ep_addr4` / `fwl_ep_addr6`, whose value names the ifindex), and drops and counts it otherwise, before the parse prelude and before any rule:
 
 | Frame | Passes when |
 |---|---|
@@ -2160,7 +2160,7 @@ Every check after a pod's own hook knows the pod only by its source **address**:
 
 0.0.0.0 and 169.254/16 are not exceptions for IPv4: a pod is addressed by IPAM (f-cni's host-local, in process) and runs no DHCP client, and `169.254.1.1` is the pod's gateway, a route, never a source. A frame too short to hold its source is dropped too.
 
-**On by default, for every endpoints zone; `endpoints <zone> { source_check = off }` turns it off.** The safe choice is the default because the attack needs no privilege a pod lacks — any process with `CAP_NET_RAW` in the pod, or the pod's own `ip addr add` — and the check costs one hash lookup per packet. It is a property of the zone, not of a block, and so it is spelled on the declaration: a zone whose policy writes no `@tc_ingress` block is given one by the analyzer (`ZoneProgram.implied`, `"implied": true` in the manifest) that checks and allows, so a pod cannot forge an address merely because nothing polices what it sends. The escape hatch exists for an endpoint that legitimately sends from addresses `fd` does not know — a pod that routes for others, a VM bridged behind its tap — and is visible in the policy text and the manifest (`endpoints.source_check` lists the zones that check). It is not per endpoint in this version.
+**On by default, for every endpoints zone; `endpoints <zone> { source_check = off }` turns it off.** The safe choice is the default because the attack needs no privilege a pod lacks (any process with `CAP_NET_RAW` in the pod, or the pod's own `ip addr add`), and the check costs one hash lookup per packet. It is a property of the zone, not of a block, and so it is spelled on the declaration: a zone whose policy writes no `@tc_ingress` block is given one by the analyzer (`ZoneProgram.implied`, `"implied": true` in the manifest) that checks and allows, so a pod cannot forge an address merely because nothing polices what it sends. The escape hatch exists for an endpoint that legitimately sends from addresses `fd` does not know (a pod that routes for others, a VM bridged behind its tap) and is visible in the policy text and the manifest (`endpoints.source_check` lists the zones that check). It is not per endpoint in this version.
 
 An endpoint attached **without** addresses, in a zone that checks, can send no IP at all: `fd` attaches it and says so in the reply (`warning`), because an attach with an identity alone is still how a pod is isolated before its address is known. f-cni always attaches with the pod's address and MAC.
 
@@ -2170,11 +2170,11 @@ The oracles: `endpoint_addrs: [...]` in a `.pkt` is what `fd` recorded for the e
 
 ### What the oracles prove, and what they do not
 
-A `.pkt` case names the block with `hook: tc_ingress` or `hook: tc_egress` (default `xdp`) beside `ingress_zone`, and the endpoint's identity with `endpoint_ident: N` (absent: no entry, world). A `sequence:` step may carry `endpoint_ident: N` to relabel the endpoint before its packet, or `endpoint_ident: detach` to delete its entry, applied by both oracles to the same loaded object or the same carried state. The interpreter evaluates the block with that identity as `pkt.endpoint`; the BPF oracle runs the object under `BPF_PROG_TEST_RUN` as `sched_cls` — the kernel builds the skb on the namespace's loopback device, Ethernet header included — writes the identity into `fwl_endpoints` under loopback's ifindex, 1, and reads `TC_ACT_OK` / `TC_ACT_SHOT` back as allow / drop, refusing any other code.
+A `.pkt` case names the block with `hook: tc_ingress` or `hook: tc_egress` (default `xdp`) beside `ingress_zone`, and the endpoint's identity with `endpoint_ident: N` (absent: no entry, world). A `sequence:` step may carry `endpoint_ident: N` to relabel the endpoint before its packet, or `endpoint_ident: detach` to delete its entry, applied by both oracles to the same loaded object or the same carried state. The interpreter evaluates the block with that identity as `pkt.endpoint`; the BPF oracle runs the object under `BPF_PROG_TEST_RUN` as `sched_cls` (the kernel builds the skb on the namespace's loopback device, Ethernet header included), writes the identity into `fwl_endpoints` under loopback's ifindex, 1, and reads `TC_ACT_OK` / `TC_ACT_SHOT` back as allow / drop, refusing any other code.
 
-`fwl/tests/corpus/30_tc` holds 42 cases that agree across all three oracles on BPF, and `fwl/tests/unit/test_tc_target.py` plants each defect they exist to catch and requires red: the identity removed, a sequence's relabels removed, the case run on the other hook, the miss identity moved in both oracles, the identity written under the wrong ifindex (BPF alone must go red), and a tc return code read with XDP's numbering. The oracles prove the program — that given this identity and these tables, it enforces this policy. They cannot prove the attach path — order, refusal, the incumbent rule, reload, adoption, stop — which is `fd`'s, tested by `tests/test_endpoints.cc` against a fake kernel and, against the real one in network namespaces in both modes, by `tests/system/test_endpoints.py`.
+`fwl/tests/corpus/30_tc` holds 42 cases that agree across all three oracles on BPF, and `fwl/tests/unit/test_tc_target.py` plants each defect they exist to catch and requires red: the identity removed, a sequence's relabels removed, the case run on the other hook, the miss identity moved in both oracles, the identity written under the wrong ifindex (BPF alone must go red), and a tc return code read with XDP's numbering. The oracles prove the program: that given this identity and these tables, it enforces this policy. They cannot prove the attach path (order, refusal, the incumbent rule, reload, adoption, stop), which is `fd`'s, tested by `tests/test_endpoints.cc` against a fake kernel and, against the real one in network namespaces in both modes, by `tests/system/test_endpoints.py`.
 
-## Forwarding to endpoints — delivery by lookup
+## Forwarding to endpoints: delivery by lookup
 
 Before delivery by lookup, a tc program on a pod's veth passed or dropped, and a packet from one pod to another reached it because the kernel had a /32 route per pod. Now the datapath delivers it: a `@tc_ingress` policy that admits a packet may hand it straight to the local pod that owns its destination address, and the node's routing table is not consulted. The policy still decides first. Delivery is what happens to a packet the policy admitted.
 
@@ -2217,7 +2217,7 @@ The attach carries the addresses: `endpoint attach <ifname> <identity> [<zone>] 
 
 - **Order.** Identity, then the programs, then the addresses; on detach the reverse: addresses out first. Another pod's delivery reaches this veth once its address is in the map, and a delivery into a policed zone runs this veth's egress program, so that program must already be on.
 - **Ownership.** An address belongs to one endpoint: an attach naming an address another endpoint has is refused before anything is written. Capacity is refused, never evicted.
-- **Relabel and readdress.** A second attach on the same interface and ifindex rewrites every address entry with the new identity; if it names addresses (`addrs`, even empty) they replace the set — new entries in, then dropped ones out; without `addrs` the set is kept, so a relabel is unchanged.
+- **Relabel and readdress.** A second attach on the same interface and ifindex rewrites every address entry with the new identity; if it names addresses (`addrs`, even empty) they replace the set: new entries in, then dropped ones out; without `addrs` the set is kept, so a relabel is unchanged.
 - **Reload, crash, stop.** The record in `/run/f/endpoints.json` carries the addresses and both MACs. A reload or a cold-boot adoption writes them into the new bundle's maps before the endpoint's programs are replaced (`RebindEndpoints`; the hook is never empty in between, and the new ingress program's source check reads them from its first packet); an endpoint whose addresses cannot be written is taken off and dropped, as one whose hook cannot be is. A policy that does not deliver has no address maps: the addresses are still recorded, for the reload that brings one. A clean stop takes them out with everything else.
 
 ### The datapath
@@ -2227,14 +2227,14 @@ The attach carries the addresses: `endpoint attach <ifname> <identity> [<zone>] 
 1. Untagged IPv4 or IPv6 only; anything else is the stack's (`not_ip`).
 2. Look up the destination address. No entry, or an entry of another zone: the stack's (`miss`).
 3. TTL (hop limit) of 1 or less: the stack's (`ttl`), which drops it and sends the time-exceeded a router owes.
-4. Decrement the TTL with the RFC 1141 incremental checksum update (the header's ones' complement sum is unchanged, so an skb with `CHECKSUM_COMPLETE` stays valid), or the hop limit; destination MAC := `mac`, source MAC := `host_mac` — the frame a kernel router would have put on that veth.
+4. Decrement the TTL with the RFC 1141 incremental checksum update (the header's ones' complement sum is unchanged, so an skb with `CHECKSUM_COMPLETE` stays valid), or the hop limit; destination MAC := `mac`, source MAC := `host_mac`, the frame a kernel router would have put on that veth.
 5. Hand it over, and return `TC_ACT_REDIRECT`:
    - **into a zone with no `@tc_egress` block: `bpf_redirect_peer(ifindex)`**, into the pod's own namespace. The node's stack and the veth's egress hook are both skipped; nothing polices delivery into that zone, so nothing is skipped that would have.
-   - **into a zone with a `@tc_egress` block: `bpf_redirect(ifindex, 0)`**, to the egress of the node's side of the veth. That hook runs — the destination's own policy, with `pkt.endpoint` the destination's identity — and the frame then crosses the veth into the pod. The node's IP stack (route lookup, netfilter, the forward path) is still skipped.
+   - **into a zone with a `@tc_egress` block: `bpf_redirect(ifindex, 0)`**, to the egress of the node's side of the veth. That hook runs (the destination's own policy, with `pkt.endpoint` the destination's identity) and the frame then crosses the veth into the pod. The node's IP stack (route lookup, netfilter, the forward path) is still skipped.
 
 The packet pointers are re-derived from the context at step 1, so a delivery in the last stage of a split pipeline works as one in a single program. The choice in step 5 is made at compile time from the destination zone's declaration (`EndpointsDecl.hooks`, stamped by the analyzer), and is a constant at the call site.
 
-**Why not `bpf_redirect_peer` everywhere.** Measured on Linux 6.12 in network namespaces: a frame `bpf_redirect_peer` hands to a veth's peer never meets that veth's egress hook — a `TC_ACT_SHOT` program there did not stop it — while one `bpf_redirect` hands to the veth's egress does. In this language the policy of what a pod receives *is* that egress hook, so `bpf_redirect_peer` into a policed zone would deliver what the destination's policy never saw. Planting exactly that defect (`peer` forced on) turns `tests/system/test_endpoint_forward.py` check 2 red: tcp/22, a reverse connection and a non-frontend sender all connect. Cilium solves the same problem by running the destination's policy in the sender's program before `bpf_redirect_peer`; that is a compile of the `@tc_egress` block into the `@tc_ingress` object, keyed by the destination's identity, and it is not done here.
+**Why not `bpf_redirect_peer` everywhere.** Measured on Linux 6.12 in network namespaces: a frame `bpf_redirect_peer` hands to a veth's peer never meets that veth's egress hook (a `TC_ACT_SHOT` program there did not stop it), while one `bpf_redirect` hands to the veth's egress does. In this language the policy of what a pod receives *is* that egress hook, so `bpf_redirect_peer` into a policed zone would deliver what the destination's policy never saw. Planting exactly that defect (`peer` forced on) turns `tests/system/test_endpoint_forward.py` check 2 red: tcp/22, a reverse connection and a non-frontend sender all connect. Cilium solves the same problem by running the destination's policy in the sender's program before `bpf_redirect_peer`; that is a compile of the `@tc_egress` block into the `@tc_ingress` object, keyed by the destination's identity, and it is not done here.
 
 **Kernel support.** `bpf_redirect_peer` is Linux 5.10, `bpf_redirect` from tc much older; the documented floor is 6.6 (`docs/container.md`), so neither needs a fallback. `bpf_redirect_peer` refuses a peer in the caller's own namespace, which a pod never is.
 
@@ -2247,17 +2247,17 @@ An `@xdp` program on the uplink could look the destination up the same way and `
 | nothing (the default) | frame silently dropped: `xdp_xmit` counted on the node's side, nothing received in the pod |
 | GRO turned on (`ethtool -K eth0 gro on`) | delivered |
 | an XDP program (`XDP_PASS`) attached | delivered |
-| GRO on, a `TC_ACT_SHOT` program on the node side's egress | delivered — the egress hook never ran |
+| GRO on, a `TC_ACT_SHOT` program on the node side's egress | delivered; the egress hook never ran |
 
 So the XDP path is (a) a black hole unless the CNI has turned on NAPI inside every pod's namespace, which `fd` cannot observe from the node, and (b) a bypass of the destination's `@tc_egress` policy whenever it works. Making it safe means both a per-endpoint statement that the pod side is XDP-ready and the destination's egress policy compiled into the uplink's object, the same work as Cilium-style `bpf_redirect_peer` above. The cost of not doing it is the host stack on the uplink → pod path: one FIB lookup, the forward path and netfilter hooks, per packet. On this test bed that path was not slower than delivery (below), and a real NIC is where it would show; XDP NodePort acceleration (Part IV rank C) is the place to measure and win it.
 
 ### Pod to off-node
 
-A destination that is not a local endpoint — another node's pod, the world, the node itself — is a `miss` and goes to the stack, exactly as `allow` sends it, and the kernel routes it. `bpf_redirect_neigh` (a FIB lookup and neighbour resolution from tc) would skip the stack for it too; it is not used in this version because the routing decision is the stack's either way and the measured gain on pod → pod was nil (below). It is the obvious next step for native routing on one L2.
+A destination that is not a local endpoint (another node's pod, the world, the node itself) is a `miss` and goes to the stack, exactly as `allow` sends it, and the kernel routes it. `bpf_redirect_neigh` (a FIB lookup and neighbour resolution from tc) would skip the stack for it too; it is not used in this version because the routing decision is the stack's either way and the measured gain on pod → pod was nil (below). It is the obvious next step for native routing on one L2.
 
 ### What the oracles prove, and what they do not
 
-A `.pkt` case with `hook: tc_ingress` may carry an `endpoints:` block — the endpoints `fd` has attached with addresses (`fwl/fwl/endpoint_addrs.py`) — and assert `delivered_to: <ifname> | none`, `endpoint_stats: {...}` (the complete set of `fwl_ep_stats` slots that moved), and the rewritten header in `output_packet` (`eth_dst`, `eth_src`, `ttl`, and `hop_limit` for IPv6; the IPv4 builders take `ttl=` and the IPv6 ones `hop_limit=`). A TC_ACT_REDIRECT verdict reads as `bpf_action: redirect`.
+A `.pkt` case with `hook: tc_ingress` may carry an `endpoints:` block (the endpoints `fd` has attached with addresses (`fwl/fwl/endpoint_addrs.py`)) and assert `delivered_to: <ifname> | none`, `endpoint_stats: {...}` (the complete set of `fwl_ep_stats` slots that moved), and the rewritten header in `output_packet` (`eth_dst`, `eth_src`, `ttl`, and `hop_limit` for IPv6; the IPv4 builders take `ttl=` and the IPv6 ones `hop_limit=`). A TC_ACT_REDIRECT verdict reads as `bpf_action: redirect`.
 
 - The **interpreter** models delivery from this spec (`interpreter.deliver_to_endpoint`), never from the C: owner by address and zone, the TTL rule, the rewrite, the stat.
 - The **BPF oracle** runs the object, as root, in network namespaces (`fwl/fwl/endpoint_oracle.py`): one veth per endpoint with the pod's side in a namespace of its own, a sender pod, the address maps filled with the ifindexes the kernel gave out. `BPF_PROG_TEST_RUN` yields the verdict, the rewritten frame and the stats; then the program is attached (tcx) to the sender's veth, the frame is sent from inside the sender pod, and the oracle reports which pods received exactly that frame. A delivery is therefore what the kernel did. A sequence case runs under `BPF_PROG_TEST_RUN` only, and identifies the endpoint by the rewritten destination MAC.
@@ -2281,9 +2281,9 @@ frontend → api, the same `fd` and the same hooks, `redirect to pods` with no r
 
 Delivery carried 2–4 % more in every paired run. The latency figures are within the run-to-run noise of a shared machine (earlier runs put routed p50 at 6.6–6.9 µs as well). On veths, where a GSO skb crosses the node as one object, the host stack's forward path is a small part of a packet's cost; the point of delivery is that the datapath, not the routing table, decides where a pod's packet goes, which is what the next steps (service maps, identity-aware routing) need. Small-packet rates on real NICs were not measured.
 
-## Services — a ClusterIP translated at the pod's veth
+## Services: a ClusterIP translated at the pod's veth
 
-A Kubernetes Service is a frontend — an address and a port that belong to no machine — and a set of backends that changes while connections run. f translates it in the datapath, at the veth of the pod that sends to it, so a cluster running f needs no kube-proxy for its pods. This section is the language half; `docs/kubernetes.md` § Services is how f-agent fills it.
+A Kubernetes Service is a frontend (an address and a port that belong to no machine) and a set of backends that changes while connections run. f translates it in the datapath, at the veth of the pod that sends to it, so a cluster running f needs no kube-proxy for its pods. This section is the language half; `docs/kubernetes.md` § Services is how f-agent fills it.
 
 ### Construct
 
@@ -2312,11 +2312,11 @@ allow if pkt.proto == tcp and pkt.dst_port == 8080    # the backend's port
 default drop
 ```
 
-A `service` entry is `10.96.0.10:53/udp=7`: the frontend, and the service number its backends are filed under; `=7+affinity` is ClientIP session affinity, with the timeout its number has in the frontend table's affinity table if it names one (§ Affinity timeouts). A `backend` entry is `7/10.244.1.20:5353`. Both are runtime tables like any other (§ Tables): written through `fd`'s `table` verbs and `table batch`, file-first, adopted across reloads. Neither may be read by a rule — `pkt.dst_ip in services` is a compile error — because what reads them is the zone.
+A `service` entry is `10.96.0.10:53/udp=7`: the frontend, and the service number its backends are filed under; `=7+affinity` is ClientIP session affinity, with the timeout its number has in the frontend table's affinity table if it names one (§ Affinity timeouts). A `backend` entry is `7/10.244.1.20:5353`. Both are runtime tables like any other (§ Tables): written through `fd`'s `table` verbs and `table batch`, file-first, adopted across reloads. Neither may be read by a rule (`pkt.dst_ip in services` is a compile error) because what reads them is the zone.
 
 ### Why a zone attribute, and not a verb
 
-LAYER7_SEGMENT.md sketched `balance to web by src_ip`, a rule action. A NetworkPolicy, though, is about the backend pod, never the ClusterIP: every rule of the policy must read the translated packet, and so must conntrack and delivery. A translation that is one rule among others would make "which rules see which address" depend on rule order, and would break the invariant § NAT states — conditions read the packet as it arrived. Translation is therefore a property of the hook, like conntrack's lookup: the zone's `@tc_ingress` program translates before the prelude parses the packet, and its `@tc_egress` program translates the reply back behind every pass, after its rules. Between a client's socket and its veth the frontend exists; everywhere else the flow is the backend. A zone with `services` is given both blocks (empty, `allow`) when its policy writes only one, because without the egress half a reply reaches the client from the backend's own address and its socket refuses it.
+LAYER7_SEGMENT.md sketched `balance to web by src_ip`, a rule action. A NetworkPolicy, though, is about the backend pod, never the ClusterIP: every rule of the policy must read the translated packet, and so must conntrack and delivery. A translation that is one rule among others would make "which rules see which address" depend on rule order, and would break the invariant § NAT states: conditions read the packet as it arrived. Translation is therefore a property of the hook, like conntrack's lookup: the zone's `@tc_ingress` program translates before the prelude parses the packet, and its `@tc_egress` program translates the reply back behind every pass, after its rules. Between a client's socket and its veth the frontend exists; everywhere else the flow is the backend. A zone with `services` is given both blocks (empty, `allow`) when its policy writes only one, because without the egress half a reply reaches the client from the backend's own address and its socket refuses it.
 
 A verb remains the right shape for what LAYER7_SEGMENT.md calls remembered, first-packet decisions (SNI); a ClusterIP is not one.
 
@@ -2365,7 +2365,7 @@ A frontend without the flag never reads the table, and a policy whose frontend t
 
 Refused: `origins` on a table that is not a frontend table, naming an undeclared table or one of another kind (`service` takes `origin`, `service6` takes `origin6`); `value` or `ttl` on an origin table; an origin table read by a rule.
 
-`fwl/tests/corpus/40_origins`: 29 cases -- a source in range translated, out of range dropped and counted, an empty origin table, another number's prefixes not admitting, an unmarked frontend ignoring the table, the number an origin gives used and remembered, the longest prefix deciding, a number with no backend refused, a remembered flow kept and one of the frontend's own number reselected, affinity beside origins, a `Local` address from the wire reaching this node's backend and keeping the client (IPv4 and IPv6), a ranged address sent on to a remote backend from the node's address, out of range and with no local backend dropped at the uplink, the IPv6 cases, an IPv4 origin not classifying IPv6, and 2 sequences (a range written and removed at runtime, a frontend switched from every backend to a local set) -- 22 on BPF as root with all three oracles agreeing, plus 7 refusals. `fwl/tests/unit/test_origins.py` plants 13 defects, each red in its oracle: in the interpreter, origins ignored, the frontend's own number kept, the shortest prefix taken; in the program, the check removed, a miss let through, the origin's number not used, the flag misread, the number left out of the key, the destination classified instead of the source, an IPv6 key matching nothing, the IPv6 source never copied, the IPv6 origin's number not used, and the trie seeded with the number in the wrong byte order.
+`fwl/tests/corpus/40_origins`: 29 cases (a source in range translated, out of range dropped and counted, an empty origin table, another number's prefixes not admitting, an unmarked frontend ignoring the table, the number an origin gives used and remembered, the longest prefix deciding, a number with no backend refused, a remembered flow kept and one of the frontend's own number reselected, affinity beside origins, a `Local` address from the wire reaching this node's backend and keeping the client (IPv4 and IPv6), a ranged address sent on to a remote backend from the node's address, out of range and with no local backend dropped at the uplink, the IPv6 cases, an IPv4 origin not classifying IPv6, and 2 sequences (a range written and removed at runtime, a frontend switched from every backend to a local set)), 22 on BPF as root with all three oracles agreeing, plus 7 refusals. `fwl/tests/unit/test_origins.py` plants 13 defects, each red in its oracle: in the interpreter, origins ignored, the frontend's own number kept, the shortest prefix taken; in the program, the check removed, a miss let through, the origin's number not used, the flag misread, the number left out of the key, the destination classified instead of the source, an IPv6 key matching nothing, the IPv6 source never copied, the IPv6 origin's number not used, and the trie seeded with the number in the wrong byte order.
 
 ### Affinity timeouts (`affinity = <table>`)
 
@@ -2405,7 +2405,7 @@ An affinity entry is `<number>=<seconds>`, 1 to 86400 (Kubernetes' bounds): `7=1
 
 - `fwl_svc_aff` (LRU, 65,536; `fwl_svc6_aff` for an IPv6 client) holds, per (the number the backend is chosen from, the client's address), the backend, the generation it was chosen at, and when the client was last seen: `{__u32 number; __be32 client}` (`client[4]` for IPv6) -> `{__u64 seen; __be32 ip; __be16 port; __u16 gen}` (`ip[4]` and four bytes of padding for IPv6), `seen` on `bpf_ktime_get_ns`'s clock.
 - A client seen within the timeout whose backend is still in the backend table gets that backend, and the entry is refreshed.
-- A client silent for longer is chosen again with the generation one higher. The generation stands in for the source port in the flow hash (affinity leaves the port out), so generation 0 is the stateless hash exactly -- a first choice is what it always was -- and each later one an independent draw over the same selection table: the backend **may** change after the timeout, which is all kube-proxy promises (its `recent` module draws at random), and every oracle can say which backend it is.
+- A client silent for longer is chosen again with the generation one higher. The generation stands in for the source port in the flow hash (affinity leaves the port out), so generation 0 is the stateless hash exactly (a first choice is what it always was), and each later one an independent draw over the same selection table: the backend **may** change after the timeout, which is all kube-proxy promises (its `recent` module draws at random), and every oracle can say which backend it is.
 - A remembered backend that has left the backend table is chosen again at the same generation: the backend the hash now gives, never one that is gone.
 - Every packet of a flow that already has that backend refreshes the entry (`fwl_svc_aff_touch`): a client sticks while it keeps using the Service, not merely while it keeps opening connections. kube-proxy's iptables mode refreshes only on a new connection; a long-lived connection here keeps its client, which is the stated intent of the timeout.
 - An established flow keeps the backend `fwl_svc_fwd` remembers whatever its client's entry says: a timeout chooses for new flows, it never moves a connection.
@@ -2418,13 +2418,13 @@ Refused: `affinity` on a table that is not a frontend table, naming an undeclare
 
 ### Selection: rendezvous-filled slots
 
-Each service number has a table of `slots` backends (default 1021, at most 16381), which `fd` derives from the backend table — at every load before any program attaches, and after every write to the backend table, inside the map change — into `fwl_svclb_<id>`. The program hashes the flow (MurmurHash3's finaliser over the 5-tuple; the source port left out under affinity) modulo `slots` and reads the backend in that slot. One hash and one lookup per new flow, whatever the number of backends.
+Each service number has a table of `slots` backends (default 1021, at most 16381), which `fd` derives from the backend table (at every load before any program attaches, and after every write to the backend table, inside the map change) into `fwl_svclb_<id>`. The program hashes the flow (MurmurHash3's finaliser over the 5-tuple; the source port left out under affinity) modulo `slots` and reads the backend in that slot. One hash and one lookup per new flow, whatever the number of backends.
 
-The table is filled by **rendezvous hashing**, not Maglev's permutation: slot *s* goes to the backend with the highest `score(s, backend)`, ties to the smaller (address, port). Maglev balances to within a slot but moves some slots between surviving backends when one leaves; here removing backend N changes exactly the slots N held and adding one exactly the slots it wins, so **removing backend N moves only N's flows**, exactly, and an addition moves flows only to the newcomer. The price is balance: each backend's share is binomial, ±√(slots/n) — about 5 % at 1021 slots and three backends. `fwl/fwl/service_lb.py` is the one definition; `src/services.cc` is held to it by golden vectors (`tests/test_services.cc`, `fwl/tests/unit/test_services.py`).
+The table is filled by **rendezvous hashing**, not Maglev's permutation: slot *s* goes to the backend with the highest `score(s, backend)`, ties to the smaller (address, port). Maglev balances to within a slot but moves some slots between surviving backends when one leaves; here removing backend N changes exactly the slots N held and adding one exactly the slots it wins, so **removing backend N moves only N's flows**, exactly, and an addition moves flows only to the newcomer. The price is balance: each backend's share is binomial, ±√(slots/n), about 5 % at 1021 slots and three backends. `fwl/fwl/service_lb.py` is the one definition; `src/services.cc` is held to it by golden vectors (`tests/test_services.cc`, `fwl/tests/unit/test_services.py`).
 
 ### Flow state
 
-- `fwl_svc_fwd` (LRU, 65,536): each translated flow's backend and service number, and in what was its pad the source port it leaves with when it was given another (§ A 4-tuple two flows would share, below; 0 for its own). A later packet keeps that backend for as long as it is still in the backend table — so a scale-up moves no established connection, and a flow whose backend left is reselected on its next packet (which, for TCP, the backend that is gone will not answer).
+- `fwl_svc_fwd` (LRU, 65,536): each translated flow's backend and service number, and in what was its pad the source port it leaves with when it was given another (§ A 4-tuple two flows would share, below; 0 for its own). A later packet keeps that backend for as long as it is still in the backend table, so a scale-up moves no established connection, and a flow whose backend left is reselected on its next packet (which, for TCP, the backend that is gone will not answer).
 - `fwl_svc_rev` (LRU, 65,536): the reply's 5-tuple → the frontend to give it back; flags `FWL_SVC_REV_HAIRPIN` (1), `FWL_SVC_REV_DSR` (2), `FWL_SVC_REV_DIRECT` (4, a direct flow given another source port: its address and port are the backend's own).
 - `fwl_svc_life` (LRU, 65,536): the same reply tuple → how long that reverse entry lives and the client's own port, `{__u64 seen; __u8 state; __u8 pad; __be16 cport; __u8 pad2[4]}`: when the flow last sent a packet either way (`bpf_ktime_get_ns`), what its packets showed (§ Flow lifetimes, below), and, for a flow that leaves with another source port, the port its client sent from (0 otherwise; it was pad, so an entry an older datapath wrote reads 0).
 - `fwl_svc_port` (LRU, 65,536): a direct flow given another source port, as the client sent it → that port, `{__be16 port; __u16 pad}`.
@@ -2434,29 +2434,29 @@ All are `FLOW` maps: kept across a reload and an `fd` restart, and the four flow
 
 ### Flow lifetimes
 
-A reply carries only its own 5-tuple, never the address its flow was sent to, so `fwl_svc_rev` is keyed by the reply alone -- and a pod that reaches a backend's own address from the port a Service flow to that backend used has, as the backend sees it, the same 4-tuple twice. A headless Service beside a ClusterIP does exactly that, and so does connection churn that reuses source ports quickly. Before 0.8.2 the Service flow's entry, which nothing ended, gave the direct flow's replies the frontend as their source, and the pod's socket, connected to the backend, never took them: the connection timed out, and every retry met the same entry (docs/performance.md, "Kubernetes CNI", finding 2). So an entry ends with its flow, as conntrack's does, and a tuple whose flow has ended is free for the next flow that takes it; while its flow lives, a newer flow on the same tuple leaves with another source port (§ A 4-tuple two flows would share, below):
+A reply carries only its own 5-tuple, never the address its flow was sent to, so `fwl_svc_rev` is keyed by the reply alone; and a pod that reaches a backend's own address from the port a Service flow to that backend used has, as the backend sees it, the same 4-tuple twice. A headless Service beside a ClusterIP does exactly that, and so does connection churn that reuses source ports quickly. Before 0.8.2 the Service flow's entry, which nothing ended, gave the direct flow's replies the frontend as their source, and the pod's socket, connected to the backend, never took them: the connection timed out, and every retry met the same entry (docs/performance.md, "Kubernetes CNI", finding 2). So an entry ends with its flow, as conntrack's does, and a tuple whose flow has ended is free for the next flow that takes it; while its flow lives, a newer flow on the same tuple leaves with another source port (§ A 4-tuple two flows would share, below):
 
-- **Every reverse entry has a lifetime**, kube-proxy's conntrack timeouts, from its flow's last packet in either direction: a TCP flow not answered yet 60 seconds, answered 86,400, closed -- a FIN from each side, or a RST from either -- 10; UDP not answered yet 30, answered 120. Each translated packet refreshes the entry and adds what it shows to `state`: `replied` (a packet from the backend), `fin_out` and `fin_in` (the client's and the backend's FIN), `rst` (bits 0x01, 0x02, 0x04, 0x08). A later fragment has no TCP flags and shows only `replied`.
+- **Every reverse entry has a lifetime**, kube-proxy's conntrack timeouts, from its flow's last packet in either direction: a TCP flow not answered yet 60 seconds, answered 86,400, closed (a FIN from each side, or a RST from either) 10; UDP not answered yet 30, answered 120. Each translated packet refreshes the entry and adds what it shows to `state`: `replied` (a packet from the backend), `fin_out` and `fin_in` (the client's and the backend's FIN), `rst` (bits 0x01, 0x02, 0x04, 0x08). A later fragment has no TCP flags and shows only `replied`.
 - **An entry past its lifetime translates nothing**: a reply finds it, removes it and its lifetime, and goes on untranslated; the hairpin reply and the ICMP-error reverse read it as absent (an error refreshes nothing, as it is about a flow and not of it).
-- **A SYN starts the flow over.** At the frontend, a SYN without ACK writes the entry anew with an empty state, whatever the entry held; and a SYN whose remembered backend's entry is closed or past its lifetime is a new flow and is chosen for afresh -- through the selection or the client's affinity state -- rather than kept on that backend, as a new conntrack entry would be. Any other packet keeps the remembered backend, as before, so a connection silent past its lifetime still reaches its backend; only its replies are no longer given the frontend.
-- **An entry with no lifetime** -- written by a bundle from before this section, and adopted across the upgrade -- lives as every entry did, until its flow's next packet, which gives it one. That is why the lifetime is a map of its own rather than two more fields of `fwl_svc_rev_val`: the reverse entries a node holds keep the layout they were pinned with, so an upgrade cuts no connection made through a Service.
+- **A SYN starts the flow over.** At the frontend, a SYN without ACK writes the entry anew with an empty state, whatever the entry held; and a SYN whose remembered backend's entry is closed or past its lifetime is a new flow and is chosen for afresh (through the selection or the client's affinity state) rather than kept on that backend, as a new conntrack entry would be. Any other packet keeps the remembered backend, as before, so a connection silent past its lifetime still reaches its backend; only its replies are no longer given the frontend.
+- **An entry with no lifetime** (written by a bundle from before this section, and adopted across the upgrade) lives as every entry did, until its flow's next packet, which gives it one. That is why the lifetime is a map of its own rather than two more fields of `fwl_svc_rev_val`: the reverse entries a node holds keep the layout they were pinned with, so an upgrade cuts no connection made through a Service.
 
 IPv6 is the same over `fwl_svc6_rev` and `fwl_svc6_life` (the same value). A masqueraded or `snat_remote` flow needs none of this: its mapping is anchored in conntrack, which already ends a closed flow sooner (`closed_timeout_s`) and an idle one after `conntrack.timeout_s`, and its ports (61440-65535) are never a node socket's, so no direct flow shares its tuple.
 
 ### A 4-tuple two flows would share
 
-The backend sees a flow by its 4-tuple. Two flows of one pod that would be one 4-tuple there -- a connection through a ClusterIP from port P and one to the backend's own address and port from P, in either order, or two ClusterIPs with one backend reached from P -- would be one connection to the backend: its SYN for the newer one is a SYN on an established connection, its answer a challenge ACK, which the client's newer socket answers with a reset the backend takes for the older connection's. Through 0.12 the newer flow took the tuple, and the older connection died that way in either family (a direct flow took a ClusterIP connection's tuple; a ClusterIP flow, which recorded its reply anew, a direct connection's). Nothing in the pod chooses this: Linux reuses an ephemeral port for another destination and walks the ports one destination at a time, so a pod that keeps a ClusterIP connection open while it opens new connections to a backend's own address and port -- a Prometheus scraping a pod it also reaches through a Service -- meets the open connection's port by chance. Netfilter's NAT, under kube-proxy, gives a clashing tuple another source port; so does f, at the client's `@tc_ingress`, before the rules, with the reverse at its `@tc_egress`:
+The backend sees a flow by its 4-tuple. Two flows of one pod that would be one 4-tuple there (a connection through a ClusterIP from port P and one to the backend's own address and port from P, in either order, or two ClusterIPs with one backend reached from P) would be one connection to the backend: its SYN for the newer one is a SYN on an established connection, its answer a challenge ACK, which the client's newer socket answers with a reset the backend takes for the older connection's. Through 0.12 the newer flow took the tuple, and the older connection died that way in either family (a direct flow took a ClusterIP connection's tuple; a ClusterIP flow, which recorded its reply anew, a direct connection's). Nothing in the pod chooses this: Linux reuses an ephemeral port for another destination and walks the ports one destination at a time, so a pod that keeps a ClusterIP connection open while it opens new connections to a backend's own address and port (a Prometheus scraping a pod it also reaches through a Service) meets the open connection's port by chance. Netfilter's NAT, under kube-proxy, gives a clashing tuple another source port; so does f, at the client's `@tc_ingress`, before the rules, with the reverse at its `@tc_egress`:
 
-- **Who moves: the newer flow, in either order.** A flow that *opens* -- a TCP SYN without ACK, any UDP datagram -- on a reply tuple another flow *holds* leaves with another source port; the client's address is unchanged. A flow holds its tuple while its reverse entry lives and has not closed (`fwl_svc_held`: both FINs or a RST is closed, whose entry still translates for its ten seconds; an entry with no lifetime holds). A TCP packet that opens nothing (an ACK, a FIN, a stray retransmission) moves nothing and takes nothing, so a late packet of a connection cannot cut a live one.
-- **A direct flow after a Service flow** (a packet to no frontend, whose reversed 5-tuple a live flow's entry records): given a port, written in `fwl_svc_port` under the flow as the client sent it, and its reply tuple recorded in `fwl_svc_rev` flagged `FWL_SVC_REV_DIRECT` -- the backend's own address and port as the "frontend", which its replies keep -- with a lifetime as any entry's and the client's port in `fwl_svc_life.cport`. Every later packet of the flow is given that port and refreshes the entry as a Service flow's packet does (a SYN, an ended entry or another's is written anew); an opening packet that finds the entry ended (its flow closed, or past its lifetime) forgets the port and is decided anew, so a new connection on a tuple no flow holds any more leaves from its own port.
-- **A Service flow after a direct flow**: f keeps no entry for a direct flow it did not move, so it asks the node's conntrack. When a frontend's flow is given a backend afresh and no reverse entry records its tuple, a `conntrack` (`conntrack6`) entry for that tuple as it would leave -- the client to the backend -- that has not closed (`state` with both `fin_forward` and `fin_reverse`, or `reset`: § Conntrack, "The state byte") is a direct flow's, and the Service flow is given a port. Only an object that reads conntrack state declares the map, so only there are direct flows known; elsewhere a Service flow takes an open direct flow's tuple as through 0.12. Every pods `@tc_ingress` the agent writes reads it. A conntrack entry the GC has not reaped yet after its flow went idle, or an older flow of the same pod, moves a flow that need not have moved: harmless, as the move is the same either way.
+- **Who moves: the newer flow, in either order.** A flow that *opens* (a TCP SYN without ACK, any UDP datagram) on a reply tuple another flow *holds* leaves with another source port; the client's address is unchanged. A flow holds its tuple while its reverse entry lives and has not closed (`fwl_svc_held`: both FINs or a RST is closed, whose entry still translates for its ten seconds; an entry with no lifetime holds). A TCP packet that opens nothing (an ACK, a FIN, a stray retransmission) moves nothing and takes nothing, so a late packet of a connection cannot cut a live one.
+- **A direct flow after a Service flow** (a packet to no frontend, whose reversed 5-tuple a live flow's entry records): given a port, written in `fwl_svc_port` under the flow as the client sent it, and its reply tuple recorded in `fwl_svc_rev` flagged `FWL_SVC_REV_DIRECT` (the backend's own address and port as the "frontend", which its replies keep) with a lifetime as any entry's and the client's port in `fwl_svc_life.cport`. Every later packet of the flow is given that port and refreshes the entry as a Service flow's packet does (a SYN, an ended entry or another's is written anew); an opening packet that finds the entry ended (its flow closed, or past its lifetime) forgets the port and is decided anew, so a new connection on a tuple no flow holds any more leaves from its own port.
+- **A Service flow after a direct flow**: f keeps no entry for a direct flow it did not move, so it asks the node's conntrack. When a frontend's flow is given a backend afresh and no reverse entry records its tuple, a `conntrack` (`conntrack6`) entry for that tuple as it would leave (the client to the backend) that has not closed (`state` with both `fin_forward` and `fin_reverse`, or `reset`: § Conntrack, "The state byte") is a direct flow's, and the Service flow is given a port. Only an object that reads conntrack state declares the map, so only there are direct flows known; elsewhere a Service flow takes an open direct flow's tuple as through 0.12. Every pods `@tc_ingress` the agent writes reads it. A conntrack entry the GC has not reaped yet after its flow went idle, or an older flow of the same pod, moves a flow that need not have moved: harmless, as the move is the same either way.
 - **A Service flow after another Service flow** (two frontends with one backend, reached from one port): the older one's entry holds the tuple, and the newer leaves with another port.
 - **The Service flow's port** is kept in its `fwl_svc_fwd` entry's pad (network order; 0 for its own), so its later packets leave from it and its retransmitted SYN keeps it; a SYN that finds the flow over (§ Flow lifetimes) chooses afresh and decides the port anew. Its reverse entry is written under the moved tuple with the client's port in `cport`, and is the flow's only while that port matches.
 - **The port**: the first of `FWL_SVC_PORT_TRIES` (4) ports, from `FWL_SVC_PORT_MIN + (h mod FWL_SVC_PORT_SPAN + i) mod FWL_SVC_PORT_SPAN` (61000 to 65535), `h` the flow's hash as the client sent it (`fwl_svc_flow_hash` without affinity, the same function the selection uses) and `i` 0 to 3, whose reply tuple is free: no live flow's entry records it and conntrack holds no open flow on it. The range is above Linux's default ephemeral range (32768-60999), so a pod's own later choice seldom lands on one; one it does choose meets the moved flow's entry and is moved in turn. Four tries is plenty: a port is held only by a flow between the same two endpoints and port. `service_lb.move_candidates` is the same arithmetic.
 - **No port free**: the newer flow takes the tuple as through 0.12 (a direct flow removes the entry; a Service flow writes its own), counted `clash`. Each move is counted `moved`.
 - **Replies**: at `@tc_egress`, a reply whose entry has a `cport` is given that port as its destination as well as the frontend as its source (a direct flow's frontend is its own source: only the port changes). An ICMP error about a moved flow (§ Semantics, below) gets the client's port back as the embedded datagram's source port, and the ICMP checksum for it; a direct flow's error keeps its own source and embedded destination. ICMPv6 errors are not translated in this version, moved or not.
 - **Lifetime and memory**: a move lives exactly as long as its reverse entry (§ Flow lifetimes); nothing sweeps `fwl_svc_port`, which is LRU, and an entry of it whose reverse entry has ended is inert until its flow's next opening packet forgets it. A node whose LRU evicts a moved flow's `fwl_svc_port` entry sends that connection's next packets from the client's own port, as an evicted `fwl_svc_fwd` entry reselects a backend.
-- **What sees the port**: everything after the translation sees the packet as it leaves, as it sees the backend rather than the ClusterIP -- the rules (a NetworkPolicy reads addresses and the destination port, so no verdict changes; the identity is the address's, which did not change), conntrack (the entry is the moved tuple's, so the destination's `@tc_egress` on this node reads its forward key as undelivered and delivers it: § Conntrack, "Delivery"), the flow record (the moved port, as the backend's node records it; a moved direct flow's record names no Service, its entry being `FWL_SVC_REV_DIRECT`), the masquerade at the uplink (which translates the moved tuple and gives it back before the pod's `@tc_egress` gives the port back).
+- **What sees the port**: everything after the translation sees the packet as it leaves, as it sees the backend rather than the ClusterIP: the rules (a NetworkPolicy reads addresses and the destination port, so no verdict changes; the identity is the address's, which did not change), conntrack (the entry is the moved tuple's, so the destination's `@tc_egress` on this node reads its forward key as undelivered and delivers it: § Conntrack, "Delivery"), the flow record (the moved port, as the backend's node records it; a moved direct flow's record names no Service, its entry being `FWL_SVC_REV_DIRECT`), the masquerade at the uplink (which translates the moved tuple and gives it back before the pod's `@tc_egress` gives the port back).
 - **Where it is not done**: a `snat_remote` zone (the uplink) moves nothing and keeps the takeover: a direct flow arriving there may be passing through to another node, whose replies would never come back through this node to be given their port back, and its own Service flows to remote backends leave with the node's address and a masquerade port, which no direct flow shares. So direct server return (an uplink attribute) is unchanged. The node's own sockets translated at `connect` (`sockets = host`) never clash: the kernel picks their port after the translation, knowing the backend.
 
 IPv6 is the same over `fwl_svc6_port`, `fwl_svc6_rev`, `fwl_svc6_life` and `conntrack6`. The cost: a packet to no frontend from a pod of a moving zone looks up `fwl_svc_port` (one LRU hash lookup) before anything else, where a TCP packet that opens nothing looked up nothing; a moved flow's packet also reads and refreshes its reverse entry; a frontend's new flow whose reply tuple no entry records reads conntrack once. docs/kubernetes-internals.md has the measurement.
@@ -2468,21 +2468,21 @@ At `@tc_ingress`, after the zone's source check and before anything else, for an
 1. a reply to a hairpinned flow (below) whose entry lives is translated back and handed to the pod;
 2. a packet to no frontend is left alone, but one that opens a flow on a tuple a live flow holds leaves with another source port, and one of a flow given a port before keeps it; one that opens on a tuple whose flow has ended takes it (§ A 4-tuple two flows would share);
 3. the remembered backend, if still a backend and not that of a closed or ended flow a SYN reopens, or the slot's; a frontend with no backend **refuses**, as kube-proxy's REJECT does: the packet is rebuilt in place as ICMP port unreachable from the frontend, carrying the refused packet's IP header and first 8 transport bytes, and handed back into the pod as a hairpin is, so a TCP connect fails at once with `ECONNREFUSED` and a connected UDP socket learns the same. A `snat_remote` zone (the uplink, a NodePort) still **drops** it: there is no pod to hand it to, and a frame sent back out would meet the uplink's own egress program;
-4. the reply tuple is recorded and its lifetime refreshed (a SYN begins it again) -- or, for a flow that opens on a tuple another live flow holds, recorded under another source port -- and the destination address and port rewritten, and the source port when the flow was given one (`bpf_l3/l4_csum_replace`, correct for CHECKSUM_PARTIAL);
+4. the reply tuple is recorded and its lifetime refreshed (a SYN begins it again) or, for a flow that opens on a tuple another live flow holds, recorded under another source port, and the destination address and port rewritten, and the source port when the flow was given one (`bpf_l3/l4_csum_replace`, correct for CHECKSUM_PARTIAL);
 5. a pod whose Service chose itself (hairpin) gets the frontend as its source too and is handed straight back into its namespace with `bpf_redirect_peer`: the kernel drops a packet from its own address, and the stack would route it through the pod's egress program, which never admitted it. A pod talking to itself is not policed.
 
-At `@tc_egress`, every TC_ACT_OK — rule, default, Tier 2 statement, split stage — returns through the reverse translation: a packet whose 5-tuple is a recorded reply that still lives gets the frontend as its source, and the client's own port as its destination port when its flow left with another, and refreshes the entry's lifetime.
+At `@tc_egress`, every TC_ACT_OK (rule, default, Tier 2 statement, split stage) returns through the reverse translation: a packet whose 5-tuple is a recorded reply that still lives gets the frontend as its source, and the client's own port as its destination port when its flow left with another, and refreshes the entry's lifetime.
 
 **An ICMP error about a translated flow** (types 3, 4, 5, 11 and 12: fragmentation needed and the other destination-unreachable codes, source quench, redirect, time exceeded, parameter problem) is translated back at `@tc_egress` too, as RFC 5508 § 4.2 has a NAT do and as § NAT's ICMP-error translation does at XDP. The datagram it carries is the one the client's packet became, to the backend, so that datagram reversed is the reply tuple `fwl_svc_rev` holds. On a pass, an untagged IPv4 ICMP error with no options and not a fragment, carrying a whole embedded IPv4 header with no options (not a later fragment's) and 8 transport bytes of TCP or UDP, sent to the datagram's own source, whose reversed tuple is a recorded reply's that still lives and not a hairpin's, gets:
 
-- the frontend as the embedded datagram's destination, address and port, so the client's socket -- connected to the frontend -- takes it: fragmentation needed lowers its path MTU to the ClusterIP, port unreachable is `ECONNREFUSED`;
+- the frontend as the embedded datagram's destination, address and port, so the client's socket (connected to the frontend) takes it: fragmentation needed lowers its path MTU to the ClusterIP, port unreachable is `ECONNREFUSED`;
 - the frontend as the error's own source, whoever sent it (the backend, or a router or node between), as a reply has it and as Linux's NAT gives it: the client can take one peer for the flow.
 
 and, for a flow that left with another source port, the client's own port back as the embedded datagram's source port (a direct flow's error gets only that).
 
 Three checksums: the outer header's for its source, the embedded header's for its destination (which absorbs the change exactly, so the ICMP checksum moves only for the embedded ports), and the ICMP checksum for the ports. The embedded transport checksum is not touched: it covers a payload the error does not carry. All three are a plain replacement in a field (`bpf_l3_csum_replace`): ICMP has no pseudo-header, so it does not matter what the skb's checksum state is. Counted `reversed`. Errors about a NodePort flow are the uplink's, through the same reverse, on its way out to the client (§ Masquerade has an error about a flow sent on to another node's backend translated back to the client first).
 
-Everything else — ICMP that is no error, an ICMP error that names no translated flow, a later fragment whose first fragment was not seen (§ IP fragments) — is not translated. IPv6 is translated by `services6` (§ IPv6 Services, below), never by `services`; an ICMPv6 error about an IPv6 Service flow is not translated in this version.
+Everything else (ICMP that is no error, an ICMP error that names no translated flow, a later fragment whose first fragment was not seen (§ IP fragments)) is not translated. IPv6 is translated by `services6` (§ IPv6 Services, below), never by `services`; an ICMPv6 error about an IPv6 Service flow is not translated in this version.
 
 ### IPv6 Services: `services6`
 
@@ -2525,35 +2525,35 @@ allow
 
 An IPv6 frontend is `[fd00:10:96::a]:53/udp=7` and an IPv6 backend `7/[fd00:10:244:1::14]:5353`, the address in brackets as a URL writes it. A `service6` table's numbers index its own `backend6` table: an IPv4 and an IPv6 frontend may share a number and still have their own backends. `services6` needs `services` in this version (the IPv6 translation uses the IPv4 one's helpers and counts in the same `fwl_svc_stats`), and refuses a table of the other kind either way round.
 
-The translation is the IPv4 one, step for step, on an untagged IPv6 frame whose upper-layer protocol is TCP or UDP, with no extension header or with a fragment header alone (§ IP fragments) -- after the IPv4 translation at `@tc_ingress` and beside it at `@tc_egress` (every pass returns through both reverses, `fwl_svc_out46`). What differs:
+The translation is the IPv4 one, step for step, on an untagged IPv6 frame whose upper-layer protocol is TCP or UDP, with no extension header or with a fragment header alone (§ IP fragments), after the IPv4 translation at `@tc_ingress` and beside it at `@tc_egress` (every pass returns through both reverses, `fwl_svc_out46`). What differs:
 
 - **Its own maps**, compiled in only when a zone names `services6`, as `conntrack6` is: the frontend and backend tables, the selection map `fwl_svclb_<id>` (20-byte slots, `{__be32 ip[4]; __be16 port; __u16 pad}`), and the FLOW maps `fwl_svc6_fwd`, `fwl_svc6_rev`, `fwl_svc6_life` and `fwl_svc6_port` (LRU, 65,536 each, kept across reloads; the lifetimes and a flow moved off a shared tuple are IPv4's, § Flow lifetimes and § A 4-tuple two flows would share). A policy without `services6` emits exactly what it did before this section existed; the IPv4 corpus is held to that byte for byte.
 - **The selection** is the same rendezvous fill and flow hash with each address fed to the hash chain as its four 32-bit words, most significant first, where IPv4 feeds its one (`service_lb.score6`, `flow_hash6`; `SvcScore6` / `SvcFlowHash6` in `fd`, held to the same golden vectors).
 - **Checksums**: there is no IP header checksum; an address rewrite fixes the L4 checksum by `bpf_csum_diff` over the 16 bytes and `bpf_l4_csum_replace(.., 0, diff, BPF_F_PSEUDO_HDR)`, correct for CHECKSUM_PARTIAL, which is what a pod's packet is.
 - **No backend** answers ICMPv6 destination unreachable, port unreachable (type 1, code 4) from the frontend, carrying the refused packet's IPv6 header and first 8 transport bytes, its checksum over the pseudo-header, handed back into the pod. A connected UDP socket fails at once with `ECONNREFUSED`. A TCP connect does too, after its SYN's first retransmission (about 1 s): the error arrives while the connecting socket is still locked by its own `connect()`, and the kernel's IPv6 TCP drops an error it cannot take then (`TcpExtLockDroppedIcmps`); the retransmitted SYN's error is taken.
-- **On a `snat_remote` zone** (the uplink, NodePort) a backend on this node -- an address with an `fwl_ep_addr6` entry, a pod or the node's own -- sees the client's address, and one elsewhere is marked as IPv4's is: once the rules pass the packet it is given the zone's IPv6 address as its source and sent on by the IPv6 FIB, so its reply comes back through this node (§ Masquerade, "IPv6").
+- **On a `snat_remote` zone** (the uplink, NodePort) a backend on this node (an address with an `fwl_ep_addr6` entry, a pod or the node's own) sees the client's address, and one elsewhere is marked as IPv4's is: once the rules pass the packet it is given the zone's IPv6 address as its source and sent on by the IPv6 FIB, so its reply comes back through this node (§ Masquerade, "IPv6").
 
 Stats, the `.pkt` additions and the oracles are as for IPv4: a flow in `state.services` / `expected.service_flows` with IPv6 addresses is written `"[fd00::10]:40000 > [fd00:96::10]:80 tcp"`, a backend `"[fd00::20]:8080"`, and `expected.output_packet` takes `src_ip6`, `dst_ip6`, `icmp6_type`, `icmp6_code`, `inner_src_ip6` and `inner_dst_ip6`. The BPF oracle decodes an IPv6 output frame and recomputes its TCP, UDP or ICMPv6 checksum over the pseudo-header (the `tcp6` / `udp6` builders write valid ones).
 
-`fwl/tests/corpus/38_services6`: 49 cases -- selection to each of three backends, the declared slot count, TCP and UDP, affinity, everything left untranslated (another address, port or protocol, ICMPv6, an IPv4 packet to the IPv4 address an IPv4-mapped frontend spells), a forged source dropped first, the rules reading the backend, no backend (TCP and UDP), another number's backends and IPv4 backends of the same number not used, hairpin both ways, remembered and reselected backends, the reply translated back (under Tier 2, an implied block, a dropping rule), IPv4 translated as before beside it, NodePort to a local backend (TCP, UDP, the node's own address) and with none, its reply, a pod's IPv6 not masqueraded without `masquerade6`, and 4 sequences (a removal moving only its flows, an addition moving none, scale to zero and back, a frontend written and deleted at runtime) -- 43 on BPF as root with all three oracles agreeing, plus 6 refusals. An IPv6 NodePort to a remote backend is `39_masquerade6`'s (§ Masquerade). `fwl/tests/unit/test_services6.py` holds the golden vectors and plants 21 defects, each red in the oracle it is in: in the interpreter, no translation, no IPv6 reverse, the rules handed the ClusterIP, the source port left out of the hash; in the program, the call removed, the reverse routed through IPv4's alone, the source port, affinity, a word of the address left out of the hash, the liveness check, the remembered backend never used or used for another number, no backend read as "leave it", the refusal's type, its pseudo-header, the bytes it carries, the hairpin's source and port, the L4 checksum left alone, the reverse's address, and a selection map filled by the IPv4 score.
+`fwl/tests/corpus/38_services6`: 49 cases (selection to each of three backends, the declared slot count, TCP and UDP, affinity, everything left untranslated (another address, port or protocol, ICMPv6, an IPv4 packet to the IPv4 address an IPv4-mapped frontend spells), a forged source dropped first, the rules reading the backend, no backend (TCP and UDP), another number's backends and IPv4 backends of the same number not used, hairpin both ways, remembered and reselected backends, the reply translated back (under Tier 2, an implied block, a dropping rule), IPv4 translated as before beside it, NodePort to a local backend (TCP, UDP, the node's own address) and with none, its reply, a pod's IPv6 not masqueraded without `masquerade6`, and 4 sequences (a removal moving only its flows, an addition moving none, scale to zero and back, a frontend written and deleted at runtime)), 43 on BPF as root with all three oracles agreeing, plus 6 refusals. An IPv6 NodePort to a remote backend is `39_masquerade6`'s (§ Masquerade). `fwl/tests/unit/test_services6.py` holds the golden vectors and plants 21 defects, each red in the oracle it is in: in the interpreter, no translation, no IPv6 reverse, the rules handed the ClusterIP, the source port left out of the hash; in the program, the call removed, the reverse routed through IPv4's alone, the source port, affinity, a word of the address left out of the hash, the liveness check, the remembered backend never used or used for another number, no backend read as "leave it", the refusal's type, its pseudo-header, the bytes it carries, the hairpin's source and port, the L4 checksum left alone, the reverse's address, and a selection map filled by the IPv4 score.
 
 ### NodePort
 
-An endpoints zone on the node's uplink, `endpoints uplink { services = services source_check = off }`, with the uplink attached to it (`endpoint attach eth0 1 zone uplink`), translates what arrives from the wire exactly as a pod's zone translates what a pod sends, and its egress program translates the replies back as they leave. Frontends `<node address>:<nodePort>/<proto>` with backends on this node are `externalTrafficPolicy: Local` — the backend sees the client's own address. A backend on another node needs the source translated too, so that the reply returns through this node: that is the zone's `snat_remote` (§ Masquerade), and it makes `externalTrafficPolicy: Cluster`.
+An endpoints zone on the node's uplink, `endpoints uplink { services = services source_check = off }`, with the uplink attached to it (`endpoint attach eth0 1 zone uplink`), translates what arrives from the wire exactly as a pod's zone translates what a pod sends, and its egress program translates the replies back as they leave. Frontends `<node address>:<nodePort>/<proto>` with backends on this node are `externalTrafficPolicy: Local`: the backend sees the client's own address. A backend on another node needs the source translated too, so that the reply returns through this node: that is the zone's `snat_remote` (§ Masquerade), and it makes `externalTrafficPolicy: Cluster`.
 
 ### Stats and the `.pkt` additions
 
 `fwl_svc_stats` (per-CPU): `translated`, `selected` (a new choice), `no_backend`, `reversed`, `hairpin`, `error`, `filtered` (a source an origin table refused; 0 in a bundle without origins), `moved` (a flow given another source port) and `clash` (no port free: the tuple taken). A bundle through 0.12 had six slots, seven with origins; `fd` names a map's slots by position. A `.pkt` may seed `state.services: {fwd: [{flow, backend, number}], rev: [{flow, frontend, hairpin}]}` (a flow is `"<src>:<sport> > <dst>:<dport> <tcp|udp>"`) and assert `expected.service_stats` (the complete set of slots moved) and `expected.service_flows` (the complete contents of both maps afterwards). `table_data` seeds the frontend and backend tables, and the BPF oracle writes the selection map `fd` would derive from them (`runner._service_lb_init`); a sequence step's `table_add`/`table_del` rewrites it as `fd` does.
 
-A reverse entry in `state.services.rev` may give `state` (a list of `replied`, `fin_out`, `fin_in`, `rst`) and `age` (seconds since its flow's last packet): then it is seeded with a lifetime, its state empty or its age 0 when only the other is given; with neither it has none, as an entry from before lifetimes. An expected reverse entry may give `state`, compared where given (an entry with no lifetime matches none); its age never is. A flow given another source port shows as `moved_to: <port>` on its `fwd` entry, `moved_from: <the client's port>` on its `rev` entry (and `direct: true` for a direct flow's), and a direct one in `ports: [{flow, moved_to}]`, which `service_flows` compares as a complete set always (none when it names none); a seed may give all three, and a `rev` entry with `moved_from` has a lifetime. A step's `advance` ages the lifetimes as it ages the affinity entries, below. A sequence step may name `hook:` -- the other tc hook of the case's zone -- and its packet then meets that block's program: the BPF oracle loads that object onto the first one's maps of every name both declare that is bundle-wide (`MapScope.SHARED`), as `fd` loads a zone's two objects onto one pin, and the interpreter carries every piece of state across, so a sequence follows a flow out through the client's `@tc_ingress` and its reply back through `@tc_egress`. A case with `endpoints` runs one hook.
+A reverse entry in `state.services.rev` may give `state` (a list of `replied`, `fin_out`, `fin_in`, `rst`) and `age` (seconds since its flow's last packet): then it is seeded with a lifetime, its state empty or its age 0 when only the other is given; with neither it has none, as an entry from before lifetimes. An expected reverse entry may give `state`, compared where given (an entry with no lifetime matches none); its age never is. A flow given another source port shows as `moved_to: <port>` on its `fwd` entry, `moved_from: <the client's port>` on its `rev` entry (and `direct: true` for a direct flow's), and a direct one in `ports: [{flow, moved_to}]`, which `service_flows` compares as a complete set always (none when it names none); a seed may give all three, and a `rev` entry with `moved_from` has a lifetime. A step's `advance` ages the lifetimes as it ages the affinity entries, below. A sequence step may name `hook:` (the other tc hook of the case's zone) and its packet then meets that block's program: the BPF oracle loads that object onto the first one's maps of every name both declare that is bundle-wide (`MapScope.SHARED`), as `fd` loads a zone's two objects onto one pin, and the interpreter carries every piece of state across, so a sequence follows a flow out through the client's `@tc_ingress` and its reply back through `@tc_egress`. A case with `endpoints` runs one hook.
 
-Affinity timeouts add `state.services.aff: [{number, client, backend, gen, age}]` -- `age` the seconds since the client was last seen -- and `expected.service_flows.aff: [{number, client, backend, gen}]`, the complete set when named, the age left out (the two oracles' clocks differ by how long a run takes). The oracles have no clock to move: a sequence step's `advance: <seconds>` makes every affinity entry that much older before its packet -- the interpreter adds to each entry's age, and the BPF oracle moves each entry's `seen` back in the loaded object's map (`bpf_runner.age_map`), so the program reads its own `bpf_ktime_get_ns` against a stamp that is that much older. Cases keep every age well away from a timeout, so how long a run takes never decides one.
+Affinity timeouts add `state.services.aff: [{number, client, backend, gen, age}]` (`age` the seconds since the client was last seen) and `expected.service_flows.aff: [{number, client, backend, gen}]`, the complete set when named, the age left out (the two oracles' clocks differ by how long a run takes). The oracles have no clock to move: a sequence step's `advance: <seconds>` makes every affinity entry that much older before its packet: the interpreter adds to each entry's age, and the BPF oracle moves each entry's `seen` back in the loaded object's map (`bpf_runner.age_map`), so the program reads its own `bpf_ktime_get_ns` against a stamp that is that much older. Cases keep every age well away from a timeout, so how long a run takes never decides one.
 
 ### What the oracles prove, and what they do not
 
-`fwl/tests/corpus/33_services`: 59 cases — selection to each of three backends, the declared slot count, UDP, TCP and UDP on one port, affinity, everything left untranslated, no backend, another number's backends, a forgery dropped before translation, rules reading the backend's identity and port, hairpin both ways, remembered and reselected backends, the reply translated back after an established rule, under Tier 2 and an implied block, ICMP errors given the frontend back (fragmentation needed and port unreachable from a backend, time exceeded from a router) and left alone (about an untranslated flow, cut short, about a hairpin), and 5 sequences (adding a backend moves no flow, removing one moves only its flows, scale to zero and back, a frontend written and deleted at runtime, affinity switched on) — 49 run on BPF as root, all three oracles agreeing, plus 10 refusals. `fwl/tests/unit/test_services.py` holds the stability property over random backend sets and plants 36 defects that each go red in the oracle they are in: no translation, no reverse, rules handed the untranslated packet, forgotten flows, the source port left out of the hash (both oracles); the xlate call removed, the reverse routing removed, affinity ignored, the liveness check skipped, a remembered backend never used or used for another number, no-backend read as "leave it", the hairpin's source or port wrong, the L4 checksum left alone (caught by the oracle's checksum recomputation), and a selection map filled by a modulo instead of rendezvous (BPF); for ICMP errors, no reverse and a hairpin's reversed (interpreter), and in the program no reverse, the embedded destination, its header checksum, the embedded port, the ICMP checksum for it, the error's source, the outer checksum for it, a hairpin's reversed, and fewer than 8 transport bytes.
+`fwl/tests/corpus/33_services`: 59 cases (selection to each of three backends, the declared slot count, UDP, TCP and UDP on one port, affinity, everything left untranslated, no backend, another number's backends, a forgery dropped before translation, rules reading the backend's identity and port, hairpin both ways, remembered and reselected backends, the reply translated back after an established rule, under Tier 2 and an implied block, ICMP errors given the frontend back (fragmentation needed and port unreachable from a backend, time exceeded from a router) and left alone (about an untranslated flow, cut short, about a hairpin), and 5 sequences (adding a backend moves no flow, removing one moves only its flows, scale to zero and back, a frontend written and deleted at runtime, affinity switched on)), 49 run on BPF as root, all three oracles agreeing, plus 10 refusals. `fwl/tests/unit/test_services.py` holds the stability property over random backend sets and plants 36 defects that each go red in the oracle they are in: no translation, no reverse, rules handed the untranslated packet, forgotten flows, the source port left out of the hash (both oracles); the xlate call removed, the reverse routing removed, affinity ignored, the liveness check skipped, a remembered backend never used or used for another number, no-backend read as "leave it", the hairpin's source or port wrong, the L4 checksum left alone (caught by the oracle's checksum recomputation), and a selection map filled by a modulo instead of rendezvous (BPF); for ICMP errors, no reverse and a hairpin's reversed (interpreter), and in the program no reverse, the embedded destination, its header checksum, the embedded port, the ICMP checksum for it, the error's source, the outer checksum for it, a hairpin's reversed, and fewer than 8 transport bytes.
 
-`fwl/tests/corpus/41_affinity`, affinity timeouts: 37 `.pkt` cases -- a first flow remembered at generation 0, a client within its timeout kept on a backend the hash would not give it, one past it chosen at the next generation (from 0 and from 2), a remembered backend that left replaced at the same generation, a number with no timeout and a frontend without `+affinity` both the stateless hash, another client's and another Service's entries not used, UDP, an established flow kept past its client's timeout, a NodePort, a LoadBalancer address, the timeout read for the frontend while the entry is the origin's number's, the IPv6 cases, an IPv6 and an IPv4 frontend sharing the timeout table and not their clients, and 9 sequences (sticky within the timeout and chosen again after it, a client kept fresh by a flow's packets and by new flows, a removed backend replaced, a timeout written and one removed at runtime, two Services with their own timeouts, IPv6) -- 29 on BPF as root with all three oracles agreeing, plus 8 refusals; and 6 `.sock` cases in which the kernel's socket programs and the socket model agree (the node's sockets kept until the timeout, a bound client kept and one chosen again, a UDP socket kept fresh by its datagrams, a removed backend replaced, IPv6), one of them the twin of a `.pkt` case: one client's socket and its packet, from one state, reach one backend. `fwl/tests/unit/test_affinity.py` holds the selection's properties (generation 0 is the hash, a client within its timeout survives a backend added, past it the next generation chooses and every backend is reached over generations, a backend that left is never kept), the map layout, and that a socket bound to a client's address and that client's SYN reach one backend over random backend sets and states on BPF; and it plants 31 defects, each red in the oracle it is in: in the interpreter, no state, no expiry, no new generation, no refresh, a backend that left kept, the timeout read for the origin's number; in the program, choosing statelessly, never and always expiring, the timeout in the wrong unit, the generation not moved on or not used, a dead backend kept or its generation lost, no refresh by a new flow or by a flow's packet, the number or the client left out of the key, the timeout read for the origin's number, the IPv6 expiry, generation, liveness, key and refresh, and the oracle's seed in another layout; in the socket object, choosing statelessly (both families), no refresh by a datagram, a dead backend kept; and the socket model without state.
+`fwl/tests/corpus/41_affinity`, affinity timeouts: 37 `.pkt` cases (a first flow remembered at generation 0, a client within its timeout kept on a backend the hash would not give it, one past it chosen at the next generation (from 0 and from 2), a remembered backend that left replaced at the same generation, a number with no timeout and a frontend without `+affinity` both the stateless hash, another client's and another Service's entries not used, UDP, an established flow kept past its client's timeout, a NodePort, a LoadBalancer address, the timeout read for the frontend while the entry is the origin's number's, the IPv6 cases, an IPv6 and an IPv4 frontend sharing the timeout table and not their clients, and 9 sequences (sticky within the timeout and chosen again after it, a client kept fresh by a flow's packets and by new flows, a removed backend replaced, a timeout written and one removed at runtime, two Services with their own timeouts, IPv6)), 29 on BPF as root with all three oracles agreeing, plus 8 refusals; and 6 `.sock` cases in which the kernel's socket programs and the socket model agree (the node's sockets kept until the timeout, a bound client kept and one chosen again, a UDP socket kept fresh by its datagrams, a removed backend replaced, IPv6), one of them the twin of a `.pkt` case: one client's socket and its packet, from one state, reach one backend. `fwl/tests/unit/test_affinity.py` holds the selection's properties (generation 0 is the hash, a client within its timeout survives a backend added, past it the next generation chooses and every backend is reached over generations, a backend that left is never kept), the map layout, and that a socket bound to a client's address and that client's SYN reach one backend over random backend sets and states on BPF; and it plants 31 defects, each red in the oracle it is in: in the interpreter, no state, no expiry, no new generation, no refresh, a backend that left kept, the timeout read for the origin's number; in the program, choosing statelessly, never and always expiring, the timeout in the wrong unit, the generation not moved on or not used, a dead backend kept or its generation lost, no refresh by a new flow or by a flow's packet, the number or the client left out of the key, the timeout read for the origin's number, the IPv6 expiry, generation, liveness, key and refresh, and the oracle's seed in another layout; in the socket object, choosing statelessly (both families), no refresh by a datagram, a dead backend kept; and the socket model without state.
 
 `fwl/tests/corpus/45_tuple_reuse`, a 4-tuple two flows would share and how long a reverse entry lives: 41 cases, every one on BPF as root with all three oracles agreeing. For the shared tuple, 19 cases: a direct connection or query while a ClusterIP one is open and a ClusterIP connection or query while a direct one is open, both live, TCP and UDP in both families (8); the cases that through 0.12 had the direct flow take an open ClusterIP flow's tuple, now moved (4, rewritten with a note); two ClusterIPs with one backend from one port, a retransmitted SYN keeping its port; a moved connection ending with its flow and a new one on its tuple leaving from its own port; a direct flow conntrack has closed moving nothing; without conntrack, a ClusterIP flow taking the tuple; a held port passed over, a closed flow's port free, and with all four held the tuple taken (`clash`); an ICMP error about a moved direct flow and about a moved ClusterIP flow; a moved flow new where it is delivered (51_ct_delivery); and a moved flow's records. For the lifetimes, 14 sequences that follow flows through both of the zone's programs (a ClusterIP connection and then a direct one on its 4-tuple, closed first and still open, TCP and UDP, both families, the ClusterIP taking the tuple back; a direct ACK taking nothing; a closed flow, a reset one and an IPv6 closed one translating for 10 seconds and no longer; an answered flow through an hour of silence and not a day of it; an unanswered SYN for a minute; UDP for 120 seconds answered and 30 not, and IPv6 UDP for 30 not answered; a new connection on a closed tuple beginning its state again; an entry from before lifetimes living until its next packet), and 8 single packets (a SYN on a closed or an expired flow chosen afresh, on an open flow and a non-SYN on a closed one kept; an ICMP error about an ended flow left alone, about a live one given the frontend; a direct SYN from another port and a backend's own reply leaving the entry). `fwl/tests/unit/test_tuple_reuse.py` holds the lifetimes to the program's constants and the layouts to the pins they must keep, the loader to what it refuses, the oracle's sharing to the bundle-wide maps and no others, and plants defects, each red in the oracle it is in: in the interpreter, a direct flow taking nothing, nothing ending, no FIN or RST seen, no refresh, a finished flow's backend kept, no port ever found, no conntrack read, a closed direct flow holding its tuple, no port given back, a closed flow holding its port, a moved flow forgetting its port, a moved direct flow's record naming a Service; in the runner, two objects sharing nothing; in the program, a direct flow taking nothing (both families), an ended flow's reply translated (both families) and its ICMP error, no FIN, no RST, no answer noted, no refresh, the lifetime in milliseconds, an entry without a lifetime read as ended, a SYN keeping a finished flow's backend, a SYN keeping a closed state, a moved direct flow forgetting its port and a direct flow never moved (both families), a Service flow reading no conntrack (both families), another Service flow's live entry not holding, a closed conntrack entry holding, a closed flow's port held, the ports from another hash, no `clash` counted, a reply not given its port back (both families), an ICMP error's datagram not given it (direct and Service), a direct flow's error given a frontend, a Service flow's port never written, and a moved direct flow's record naming a Service. It also holds the layouts (the life value's `cport` in what was pad, the forward value's pad) and the port range to the model's. `tests/system/test_service_tuple_reuse.py` runs the real `fd` with a client and a backend pod on veths: through a ClusterIP from a port and then straight to the backend from it, TCP (once and four times over) and UDP, both families, where 0.8.1's datapath timed out in all six; and both open at once from one port, a direct connection opening while a ClusterIP one is open and the other way round, both carrying data afterwards, both families.
 
@@ -2561,7 +2561,7 @@ They cannot prove `fd`'s derivation of the selection map (`tests/test_services.c
 
 ### The node's own sockets: `sockets = host`
 
-A pod's packet to a frontend meets the translation at its veth. The node's own processes -- the kubelet, a hostNetwork pod, the CNI's own agent -- have no veth: their packets leave through the node's stack and its uplink and never cross a pod's `@tc_ingress`. Without kube-proxy nothing translates a ClusterIP for them. `sockets = host` translates the zone's frontends for them too, at the socket:
+A pod's packet to a frontend meets the translation at its veth. The node's own processes (the kubelet, a hostNetwork pod, the CNI's own agent) have no veth: their packets leave through the node's stack and its uplink and never cross a pod's `@tc_ingress`. Without kube-proxy nothing translates a ClusterIP for them. `sockets = host` translates the zone's frontends for them too, at the socket:
 
 ```
 endpoints pods { services = services sockets = host }
@@ -2579,20 +2579,20 @@ The bundle gains one object, `fwl_sock.bpf.o`, beside the zone objects: four cgr
 
 With `services6` the object has eight programs: the IPv6 four choose through the IPv6 selection (`fwl_svc6_select`, the same text the per-packet translation has) and keep their own `fwl_sock6_fwd` / `fwl_sock6_rev`, keyed by the socket's cookie and a 16-byte address. An IPv4 address written as an IPv4-mapped IPv6 one (`::ffff:10.96.0.10`) on an IPv6 socket is not a frontend: neither the IPv4 programs (the kernel runs connect6 for it) nor the IPv6 ones (the `service6` table holds no mapped address) translate it. `fd` attaches the eight; an attach of a bundle without IPv6 Services takes fd's own programs off the IPv6 hooks.
 
-**Choosing.** The programs choose through the very functions the per-packet translation uses -- the flow hash, the selection table's slot, the liveness check (`fwl_svc_select`, `fwl_svc_alive`, emitted from one template into both objects). What differs is the flow. At `connect4` the kernel has chosen neither the socket's source address nor its port: it picks them after the hook, by routing to the destination the hook returns. So the socket path hashes the tuple as the socket knows it at the hook: its bound address (or the source a `sendmsg` names), its bound port, and for a port the kernel has not chosen yet a stand-in drawn from the socket's cookie, so that the node's connections spread over the backends as a pod's do. For a socket bound before it connects, and every UDP socket past its first send (the kernel binds it before `sendmsg4` runs), that is the 5-tuple its packets carry, and **the choice is exactly the per-packet path's for that 5-tuple**. With ClientIP affinity, which leaves the port out, every unbound socket of the node hashes the same empty source: the node is one client and keeps one backend. With an affinity timeout the programs choose through `fwl_svc_choose` over the per-packet path's own `fwl_svc_aff`, keyed by the same source (the bound address, or the empty one for the node's unbound sockets), and a socket's reuse of its remembered backend refreshes its client as a flow's packet does: a node socket bound to an address and a pod's packet from it are one client.
+**Choosing.** The programs choose through the very functions the per-packet translation uses: the flow hash, the selection table's slot, the liveness check (`fwl_svc_select`, `fwl_svc_alive`, emitted from one template into both objects). What differs is the flow. At `connect4` the kernel has chosen neither the socket's source address nor its port: it picks them after the hook, by routing to the destination the hook returns. So the socket path hashes the tuple as the socket knows it at the hook: its bound address (or the source a `sendmsg` names), its bound port, and for a port the kernel has not chosen yet a stand-in drawn from the socket's cookie, so that the node's connections spread over the backends as a pod's do. For a socket bound before it connects, and every UDP socket past its first send (the kernel binds it before `sendmsg4` runs), that is the 5-tuple its packets carry, and **the choice is exactly the per-packet path's for that 5-tuple**. With ClientIP affinity, which leaves the port out, every unbound socket of the node hashes the same empty source: the node is one client and keeps one backend. With an affinity timeout the programs choose through `fwl_svc_choose` over the per-packet path's own `fwl_svc_aff`, keyed by the same source (the bound address, or the empty one for the node's unbound sockets), and a socket's reuse of its remembered backend refreshes its client as a flow's packet does: a node socket bound to an address and a pod's packet from it are one client.
 
-**Memory.** `fwl_sock_fwd` (LRU, 65,536) keeps each socket's backend per frontend, keyed by the socket's cookie, for as long as that backend is still in the backend table -- a long-lived UDP socket stays where it was sent, as a flow does in `fwl_svc_fwd`. `fwl_sock_rev` (LRU, 65,536) maps (socket, backend) to the frontend recvmsg and getpeername give back. Both are FLOW maps, kept across reloads and restarts; nothing deletes an entry when its socket closes, so LRU is what ends it.
+**Memory.** `fwl_sock_fwd` (LRU, 65,536) keeps each socket's backend per frontend, keyed by the socket's cookie, for as long as that backend is still in the backend table; a long-lived UDP socket stays where it was sent, as a flow does in `fwl_svc_fwd`. `fwl_sock_rev` (LRU, 65,536) maps (socket, backend) to the frontend recvmsg and getpeername give back. Both are FLOW maps, kept across reloads and restarts; nothing deletes an entry when its socket closes, so LRU is what ends it.
 
 **Whose sockets.** Only sockets in the network namespace `fd` runs in. `fd` writes that namespace's cookie into the object's own `fwl_sock_cfg` before the programs go on, and the programs compare it with `bpf_get_netns_cookie`; until it is written, nothing is translated. A pod's process sits in a cgroup under the node's root too, but its socket is in the pod's namespace, so the programs leave it alone (`other_netns`) and the pod's veth translates its packets: NetworkPolicy is then judged at the sender's hook with the pod's identity, as before. Why pods stay on the per-packet path:
 
 - it is the path where the pod's identity, its source check and the destination's ingress policy are judged before the packet leaves the pod's veth (docs/kubernetes.md, "Where each direction is enforced"), with the translated backend in hand, and it is the path the three oracles prove;
-- the socket path covers sockets only -- not raw sockets, not a pod that forwards for others, not a process outside the cgroup the programs are on -- so the per-packet path has to stay for pods anyway, and one translation per pod packet is one place to reason about;
+- the socket path covers sockets only (not raw sockets, not a pod that forwards for others, not a process outside the cgroup the programs are on), so the per-packet path has to stay for pods anyway, and one translation per pod packet is one place to reason about;
 - a mesh sidecar that redirects a pod's connections inside the pod's namespace (and reads the original destination) expects to see the ClusterIP, which a socket translation would have replaced (Cilium's `bpf-lb-sock-hostns-only` exists for this);
-- what the socket path saves -- a rewrite per packet -- is small beside the rest of a pod's datapath; it is the node's sockets that had no path at all.
+- what the socket path saves (a rewrite per packet) is small beside the rest of a pod's datapath; it is the node's sockets that had no path at all.
 
 **Not translated twice.** A socket translated at connect sends its first packet to the backend. The per-packet translation at a veth looks for a frontend and finds a backend, so it leaves the flow alone; the reply is the backend's to the node's own address, which no reverse entry names. `tests/system/test_socklb.py` counts it: 37 node connections and a datagram through the socket programs, and the per-packet `translated` unchanged.
 
-**Policy.** The packets of a socket-translated flow carry the node's own address -- the kernel routes to the backend and picks the source as for any connection of the node -- so the backend's NetworkPolicy reads the node's identity: host on the backend's own node, remote-node on another (by address natively; carried in the VXLAN header through a tunnel, where a node's own address is stamped remote-node).
+**Policy.** The packets of a socket-translated flow carry the node's own address (the kernel routes to the backend and picks the source as for any connection of the node), so the backend's NetworkPolicy reads the node's identity: host on the backend's own node, remote-node on another (by address natively; carried in the VXLAN header through a tunnel, where a node's own address is stamped remote-node).
 
 **Stats.** `fwl_sock_stats` (per-CPU): `connect`, `sendmsg` (translated), `selected` (a new choice), `no_backend`, `reversed` (recvmsg and getpeername), `other_netns` (a frontend asked for from another namespace, left for its veth).
 
@@ -2602,20 +2602,20 @@ With `services6` the object has eight programs: the IPv6 four choose through the
 
 `BPF_PROG_TEST_RUN` cannot run a `sock_addr` program: the kernel has no test run for the type, and what it rewrites only exists inside the system call. `fwl/fwl/sock_oracle.py` makes the system calls. In a child process in a fresh network namespace it puts the case's backends on `lo` and serves each on TCP and UDP (answering with its own address and port), loads the object, seeds the maps `fd` would write, creates a cgroup of its own (`/sys/fs/cgroup/fwl-sock-oracle.<pid>`, removed when the run ends; never the root), attaches the four programs to it, and runs a worker process that joins that cgroup before it opens a socket and performs the case's operations: `connect`, `sendto`, then `recv`/`recvfrom`/`getpeername`, reporting the socket's cookie and bound address, the backend that answered and what the application was told. A second worker in a namespace of its own is a pod's socket. A frontend is on no interface and routed nowhere, so a call left untranslated fails rather than reaching something by accident.
 
-`fwl/fwl/socklb.py` is the reference model: the programs step for step in Python, with `service_lb` doing the selection, writing the state the programs write (each socket's backend, the reverse entries, the stats) and predicting every choice exactly from the cookie and bound address the kernel reported. Corpus `fwl/tests/corpus/36_socklb`: 18 `.sock` cases -- TCP and UDP, connected and not, bound and unbound, affinity, no frontend, another protocol, a pod's socket, no backend, another number's backends, one socket and two frontends, TCP and UDP on one port, a removal moving only its sockets, an addition moving none, frontends and backends written at runtime -- in which the kernel and the model agree on every step and on the stats and both meet the case's expectations; plus 4 refusals and a `.pkt` showing the per-packet translation unchanged with `sockets = host`.
+`fwl/fwl/socklb.py` is the reference model: the programs step for step in Python, with `service_lb` doing the selection, writing the state the programs write (each socket's backend, the reverse entries, the stats) and predicting every choice exactly from the cookie and bound address the kernel reported. Corpus `fwl/tests/corpus/36_socklb`: 18 `.sock` cases (TCP and UDP, connected and not, bound and unbound, affinity, no frontend, another protocol, a pod's socket, no backend, another number's backends, one socket and two frontends, TCP and UDP on one port, a removal moving only its sockets, an addition moving none, frontends and backends written at runtime) in which the kernel and the model agree on every step and on the stats and both meet the case's expectations; plus 4 refusals and a `.pkt` showing the per-packet translation unchanged with `sockets = host`.
 
 A `.sock` case may also seed `state: {aff: [...]}` (as a `.pkt`'s `state.services.aff`) and hold `advance: <seconds>` steps, which age the model's entries and, in the kernel run, the loaded object's `fwl_svc_aff` / `fwl_svc6_aff` (`fwl/tests/corpus/41_affinity`, § Affinity timeouts).
 
-IPv6: 11 more `.sock` cases -- a connect and a bound connect taking its tuple's backend, UDP connected and not, no backend, a pod's socket, no frontend, affinity, an IPv4 and an IPv6 frontend side by side on one node, a removal moving only its sockets, a frontend written at runtime -- run as IPv6 system calls, and `test_socklb.py` plants the same 12 defects in the IPv6 programs (plus a word of the source left out of the hash), each red in the kernel, and holds the IPv6 socket path to the IPv6 per-packet path for the same 5-tuple.
+IPv6: 11 more `.sock` cases (a connect and a bound connect taking its tuple's backend, UDP connected and not, no backend, a pod's socket, no frontend, affinity, an IPv4 and an IPv6 frontend side by side on one node, a removal moving only its sockets, a frontend written at runtime) run as IPv6 system calls, and `test_socklb.py` plants the same 12 defects in the IPv6 programs (plus a word of the source left out of the hash), each red in the kernel, and holds the IPv6 socket path to the IPv6 per-packet path for the same 5-tuple.
 
 `fwl/tests/unit/test_socklb.py` plants 12 defects, each red in the kernel: pods translated at the socket, recvmsg or getpeername not reversed, sendmsg or connect untranslated, no backend let through, a socket's backend not remembered, a dead remembered backend kept, the bound port or the bound address not hashed, the frontend hashed as the source, and the cookie stand-in removed (every unbound socket on one backend). And it holds the two paths to each other: over random backend sets, a socket bound to `src:sport` connecting to a frontend reaches the backend `@tc_ingress` gives a SYN with the same 5-tuple under BPF_PROG_TEST_RUN, before and after a backend is removed, and only the removed backend's tuples move.
 
 What it cannot prove is `fd`'s attach (`tests/test_sockets.cc` against a fake cgroup; `tests/system/test_socklb.py` for real, 14/14 under tcx and clsact) and a node's whole life with the kubelet, hostNetwork pods and DNS (`tests/e2e/kind_socklb.py`).
 
 
-## Masquerade — a node's uplink translates sources
+## Masquerade: a node's uplink translates sources
 
-A pod's address is the cluster's: nothing beyond the nodes routes it back. So what a pod sends out of the cluster must leave with its node's address, and the reply must be given the pod back on its way in. The same holds for a Service flow a node sends on to a backend on another node — a NodePort with `externalTrafficPolicy: Cluster` — whose reply would otherwise go from the backend straight to the client, which never spoke to it. Both are source NAT at the node's uplink, and both are attributes of the endpoints zone the uplink is attached to.
+A pod's address is the cluster's: nothing beyond the nodes routes it back. So what a pod sends out of the cluster must leave with its node's address, and the reply must be given the pod back on its way in. The same holds for a Service flow a node sends on to a backend on another node (a NodePort with `externalTrafficPolicy: Cluster`) whose reply would otherwise go from the backend straight to the client, which never spoke to it. Both are source NAT at the node's uplink, and both are attributes of the endpoints zone the uplink is attached to.
 
 ### Construct
 
@@ -2651,38 +2651,38 @@ allow                             # rules; a remote backend's flow sent
 allow
 ```
 
-- `masquerade = <table>` names a `kind = cidr4` set (no `value`, not written by rules): the addresses inside the cluster, which are never masqueraded — f-agent writes every node's podCIDR and InternalIP into it, and the operator's `cluster-cidrs`.
+- `masquerade = <table>` names a `kind = cidr4` set (no `value`, not written by rules): the addresses inside the cluster, which are never masqueraded: f-agent writes every node's podCIDR and InternalIP into it, and the operator's `cluster-cidrs`.
 - `masquerade6 = <table>` names a `kind = cidr6` set, the same for IPv6 (§ IPv6, below). Either attribute may be given without the other.
 - `snat_remote = on` (default `off`) needs `services`: it is about the flows the zone's own Services translation sends elsewhere.
 - Any of them gives the zone both hooks (an empty `allow` block where the policy writes none): the translation is in one and its reverse in the other.
 
-The zone's address — the source both translate to — is not in the policy. It is the IPv4 address `fd` recorded for the endpoint attached to the zone, `endpoint attach <uplink> 1 zone uplink ip <node address> mac <its MAC>`, which `fd` writes into slot 0 of each of the zone's objects' `fwl_nat_cfg_<object>` (the manifest names them under `endpoints.nat`) on the attach and before a reload's programs go on. A zone with no address translates nothing and counts `no_address`.
+The zone's address (the source both translate to) is not in the policy. It is the IPv4 address `fd` recorded for the endpoint attached to the zone, `endpoint attach <uplink> 1 zone uplink ip <node address> mac <its MAC>`, which `fd` writes into slot 0 of each of the zone's objects' `fwl_nat_cfg_<object>` (the manifest names them under `endpoints.nat`) on the attach and before a reload's programs go on. A zone with no address translates nothing and counts `no_address`.
 
 ### Semantics
 
 At the zone's **`@tc_egress`**, after the rules and after the Services reverse (so a Service reply already carries its frontend), a packet is masqueraded when all of these hold:
 
 1. it is untagged IPv4 with no options (a fragment included: § IP fragments), and TCP, UDP, or an ICMP echo request;
-2. its source is an address `fd` recorded for a local endpoint of **another** zone (`fwl_ep_addr4`) — a pod on this node, never the node itself, never a forwarded stranger;
+2. its source is an address `fd` recorded for a local endpoint of **another** zone (`fwl_ep_addr4`): a pod on this node, never the node itself, never a forwarded stranger;
 3. its destination is outside the `masquerade` table.
 
-It then gets the zone's address as its source, and TCP and UDP a port from **61440–65535**, chosen from the flow by the XDP NAT's hash and probe (8 tries; § NAT). The original port is never kept: those ports are above Linux's default ephemeral range (32768–60999), so a masqueraded flow never takes a tuple the node's own sockets use — the replies of both arrive addressed to the node. An echo request has no port; its mapping is keyed on ports 0, and a second pod pinging the same address at once is refused. A refused mapping (every probe taken, the table full) drops the packet, counted in `fwl_nat_stats`.
+It then gets the zone's address as its source, and TCP and UDP a port from **61440–65535**, chosen from the flow by the XDP NAT's hash and probe (8 tries; § NAT). The original port is never kept: those ports are above Linux's default ephemeral range (32768–60999), so a masqueraded flow never takes a tuple the node's own sockets use; the replies of both arrive addressed to the node. An echo request has no port; its mapping is keyed on ports 0, and a second pod pinging the same address at once is refused. A refused mapping (every probe taken, the table full) drops the packet, counted in `fwl_nat_stats`.
 
-NetworkPolicy is not involved here: the pod's own veth judged the packet — its egress policy on `pkt.endpoint`, the destination's ingress by address — before the stack routed it to the uplink. By the time the masquerade rewrites the source every check that reads it has run.
+NetworkPolicy is not involved here: the pod's own veth judged the packet (its egress policy on `pkt.endpoint`, the destination's ingress by address) before the stack routed it to the uplink. By the time the masquerade rewrites the source every check that reads it has run.
 
-At the zone's **`@tc_ingress`**, before the Services translation and before any rule, a packet whose 5-tuple is a recorded reply (`fwl_nat`) is given its original destination back — for ICMP, an echo reply only; an error carries somebody else's datagram, and its own ports-0 key would read as an echo's. The rules then read the reply as the pod will receive it, and the stack routes it to the pod.
+At the zone's **`@tc_ingress`**, before the Services translation and before any rule, a packet whose 5-tuple is a recorded reply (`fwl_nat`) is given its original destination back: for ICMP, an echo reply only; an error carries somebody else's datagram, and its own ports-0 key would read as an echo's. The rules then read the reply as the pod will receive it, and the stack routes it to the pod.
 
-At the same place, **an ICMP error about a masqueraded flow** (types 3, 4, 5, 11 and 12) is translated back to the pod off the datagram it carries (RFC 5508 § 4.2, as § NAT does at XDP), never off its own 5-tuple: an error sent to the zone's address carrying a datagram from the zone's address names its mapping by that datagram's reversed tuple -- for TCP and UDP with its ports, for an echo request (type 8) on ports 0, as the echo was translated. Fragmentation needed above all: without it a pod behind the node never learns a smaller path MTU, and its large TCP segments to a server behind a narrower link stall, because the router's error reaches a node that has no socket for it. The error is given:
+At the same place, **an ICMP error about a masqueraded flow** (types 3, 4, 5, 11 and 12) is translated back to the pod off the datagram it carries (RFC 5508 § 4.2, as § NAT does at XDP), never off its own 5-tuple: an error sent to the zone's address carrying a datagram from the zone's address names its mapping by that datagram's reversed tuple: for TCP and UDP with its ports, for an echo request (type 8) on ports 0, as the echo was translated. Fragmentation needed above all: without it a pod behind the node never learns a smaller path MTU, and its large TCP segments to a server behind a narrower link stall, because the router's error reaches a node that has no socket for it. The error is given:
 
 - the pod as its destination;
 - the pod's own address and, for TCP and UDP, its port as the embedded datagram's source, so the pod's socket takes it.
 
-Only an error carrying a whole embedded IPv4 header with no options (and not a later fragment's) and 8 transport bytes is read; anything less names no flow and goes on untouched, as does one with no mapping, a datagram not from the error's destination, or -- in a zone without `snat_remote` -- a mapping to an address no local endpoint holds, as IPv6 has it. With `snat_remote`, an error about a NodePort flow sent on to another node's backend is given its client back the same way and sent back out by the FIB, past the rules, as the flow's reply is; the egress hook's Services reverse then gives it its frontend (§ Services). Checksums: the outer header's for the destination, the embedded header's for the source (the change cancels in the ICMP checksum), the ICMP checksum for the port, each a plain field replacement; the embedded transport checksum is not touched. Counted in `fwl_nat_stats` as `denat` and `icmp_error`.
+Only an error carrying a whole embedded IPv4 header with no options (and not a later fragment's) and 8 transport bytes is read; anything less names no flow and goes on untouched, as does one with no mapping, a datagram not from the error's destination, or (in a zone without `snat_remote`) a mapping to an address no local endpoint holds, as IPv6 has it. With `snat_remote`, an error about a NodePort flow sent on to another node's backend is given its client back the same way and sent back out by the FIB, past the rules, as the flow's reply is; the egress hook's Services reverse then gives it its frontend (§ Services). Checksums: the outer header's for the destination, the embedded header's for the source (the change cancels in the ICMP checksum), the ICMP checksum for the port, each a plain field replacement; the embedded transport checksum is not touched. Counted in `fwl_nat_stats` as `denat` and `icmp_error`.
 
 With **`snat_remote = on`**, at the zone's `@tc_ingress`:
 
-- a packet the Services translation gives a backend with no `fwl_ep_addr4` entry — not a pod on this node, not the node's own address — is marked; once the rules pass it, it is given the zone's address as its source (port and mapping as above) and **sent on by the FIB**: `bpf_fib_lookup` on the translated packet, TTL one less (RFC 1141), the next hop's MACs and `bpf_redirect` to the egress of the route's interface, or `bpf_redirect_neigh` when the kernel has no neighbour entry yet. The stack cannot do it: it drops a packet arriving with the node's own address as its source. A packet to a local backend is not marked, and keeps the client's address;
-- the reply of such a flow, translated back, has a destination that is no local endpoint — the client — and is sent back out the same way, past the rules. Its egress hook gives it its frontend (the Services reverse) and leaves it alone (its source is the node's own endpoint);
+- a packet the Services translation gives a backend with no `fwl_ep_addr4` entry (not a pod on this node, not the node's own address) is marked; once the rules pass it, it is given the zone's address as its source (port and mapping as above) and **sent on by the FIB**: `bpf_fib_lookup` on the translated packet, TTL one less (RFC 1141), the next hop's MACs and `bpf_redirect` to the egress of the route's interface, or `bpf_redirect_neigh` when the kernel has no neighbour entry yet. The stack cannot do it: it drops a packet arriving with the node's own address as its source. A packet to a local backend is not marked, and keeps the client's address;
+- the reply of such a flow, translated back, has a destination that is no local endpoint (the client) and is sent back out the same way, past the rules. Its egress hook gives it its frontend (the Services reverse) and leaves it alone (its source is the node's own endpoint);
 - with no route (forwarding off, no entry, a TTL that would expire) the packet is the stack's, counted `no_route`.
 
 Every translated flow is tracked in conntrack under its translated 5-tuple, which is the anchor `fd`'s NAT collector asks before it frees a mapping (§ NAT, "Mapping lifetime"): the tc NAT shares the XDP NAT's `fwl_nat`, its key and value, its tally and its collector.
@@ -2742,8 +2742,8 @@ allow                             # after these rules
 - **Translated back** at `@tc_ingress`, after the IPv4 reverse and before the Services translation: a reply whose 5-tuple is a recorded mapping (`fwl_nat6`), TCP, UDP or an echo reply (129).
 - **ICMPv6 errors** (types 1-4: destination unreachable, packet too big, time exceeded, parameter problem) about a masqueraded flow are translated back too, as IPv4's are (above): an error sent to the zone's address carrying a datagram from the zone's address names its mapping by that datagram's reversed tuple, and is given the pod as its destination and the pod's own address and port inside, so the pod's socket takes it. IPv6 routers never fragment, so packet too big is how a pod behind the node learns a smaller path MTU at all. Only an error whose mapping leads back to a local endpoint is translated; the embedded datagram's own L4 checksum is not touched (no receiver reads it), the error's ICMPv6 checksum is kept right. Counted in `fwl_nat_stats` as `denat` and `icmp_error`.
 - **`snat_remote`**: an IPv6 Service flow given a backend with no `fwl_ep_addr6` entry is marked, and once the rules pass it gets the zone's IPv6 address as its source and is sent on by `bpf_fib_lookup` with `AF_INET6`: hop limit one less (no checksum covers it), the next hop's MACs, or `bpf_redirect_neigh` with no neighbour entry; with no route, the stack's, counted `no_route`. Its reply is translated back and sent back out the same way.
-- **Checksums**: no IP header checksum, but TCP's, UDP's and ICMPv6's cover the pseudo-header, so an address rewrite fixes the L4 checksum by `bpf_csum_diff` over the 16 bytes with `BPF_F_PSEUDO_HDR` -- ICMPv6's included, which ICMPv4's never needed. A UDP checksum is never left 0 (invalid over IPv6): the helpers' mangled-zero marking keeps it 0xFFFF.
-- **Maps**: `fwl_nat6` (hash, 65,536; key `{__u32 src[4], dst[4]; __u16 sport, dport; __u8 proto, pad[3]}`, 40 bytes; value `{__u64 last_seen_ns; __u32 new_addr[4]; __u16 new_port; __u8 nat_type, pad[5]}`, 32 bytes; FLOW, kept across reloads), anchored in `conntrack6` under the translated flow's 5-tuple -- declared by the uplink's objects even when their rules read no conntrack state -- and swept by `fd`'s collector on `fwl_nat`'s rule. The tallies are IPv4's: `fwl_masq_stats` and `fwl_nat_stats` count both families.
+- **Checksums**: no IP header checksum, but TCP's, UDP's and ICMPv6's cover the pseudo-header, so an address rewrite fixes the L4 checksum by `bpf_csum_diff` over the 16 bytes with `BPF_F_PSEUDO_HDR`, ICMPv6's included, which ICMPv4's never needed. A UDP checksum is never left 0 (invalid over IPv6): the helpers' mangled-zero marking keeps it 0xFFFF.
+- **Maps**: `fwl_nat6` (hash, 65,536; key `{__u32 src[4], dst[4]; __u16 sport, dport; __u8 proto, pad[3]}`, 40 bytes; value `{__u64 last_seen_ns; __u32 new_addr[4]; __u16 new_port; __u8 nat_type, pad[5]}`, 32 bytes; FLOW, kept across reloads), anchored in `conntrack6` under the translated flow's 5-tuple (declared by the uplink's objects even when their rules read no conntrack state) and swept by `fd`'s collector on `fwl_nat`'s rule. The tallies are IPv4's: `fwl_masq_stats` and `fwl_nat_stats` count both families.
 
 ### Not translated
 
@@ -2755,54 +2755,54 @@ A later fragment whose first fragment was not seen, and a fragmented ICMP error 
 
 ### What the oracles prove, and what they do not
 
-`fwl/tests/corpus/34_masquerade`: 56 cases — masquerade of TCP, UDP and an echo request, everything left alone (the cluster's ranges, the node's own traffic, a stranger's, another ICMP type, IPv6, no endpoints, no address), port probing and refusal, the rules' place on both sides, Tier 2 and an implied block, a Service reply given its frontend and not masqueraded, replies translated back, an ICMP error not read as an echo, ICMP errors translated back to the pod (fragmentation needed about a TCP flow, a UDP flow and a ping, time exceeded, port unreachable) and left alone (no mapping, cut short inside the embedded datagram, a mapping to no pod, a datagram from another address), an error about a NodePort flow sent back to its client and given its frontend on the way out, NodePort to a remote backend translated both ways (TCP, UDP, established), to a local backend and to the node's own address left with the client, a remote backend's reply sent back, and a sequence of two pods on one port — 50 run on BPF as root with all three oracles agreeing, plus 6 refusals. The oracles' world has no route, so every send is `no_route`; the BPF oracle runs such an object in a network namespace of its own, so the answer is not the test machine's routing table.
+`fwl/tests/corpus/34_masquerade`: 56 cases (masquerade of TCP, UDP and an echo request, everything left alone (the cluster's ranges, the node's own traffic, a stranger's, another ICMP type, IPv6, no endpoints, no address), port probing and refusal, the rules' place on both sides, Tier 2 and an implied block, a Service reply given its frontend and not masqueraded, replies translated back, an ICMP error not read as an echo, ICMP errors translated back to the pod (fragmentation needed about a TCP flow, a UDP flow and a ping, time exceeded, port unreachable) and left alone (no mapping, cut short inside the embedded datagram, a mapping to no pod, a datagram from another address), an error about a NodePort flow sent back to its client and given its frontend on the way out, NodePort to a remote backend translated both ways (TCP, UDP, established), to a local backend and to the node's own address left with the client, a remote backend's reply sent back, and a sequence of two pods on one port), 50 run on BPF as root with all three oracles agreeing, plus 6 refusals. The oracles' world has no route, so every send is `no_route`; the BPF oracle runs such an object in a network namespace of its own, so the answer is not the test machine's routing table.
 
-`fwl/tests/unit/test_masquerade.py` plants 35 defects, each red in the oracle it is in (no masquerade, no reverse, no send, the port kept, the cluster ignored, the node masqueraded, the zone check, the table check, the source check, every ICMP type, an ICMP error read as an echo, the reply left to the stack, a refused claim translated anyway, a flow's own port not recognised, the L4 checksum left alone, the remote mark gone, the address maps left empty; and for ICMP errors, in the interpreter no translation, one for no pod, the error's own key read, and in the program no translation, the outer destination, the embedded source, its header checksum, the embedded port, the ICMP checksum for it, an echo keyed on its identifier, a mapping to no pod, a datagram from another address, fewer than 8 transport bytes, a NodePort client's error left to the stack); runs the NAT round trip both ways through the BPF maps themselves (what the egress object left in `fwl_nat`, byte for byte, translating the reply in the ingress object; fragmentation needed about a masqueraded TCP flow, UDP flow and ping; a NodePort flow and its backend's reply), checking the conntrack anchor; and sends a translated packet through a real FIB in a namespace — a route with a known neighbour (`TC_ACT_REDIRECT`, the hop's MACs, TTL 63, valid checksums; a NodePort client's fragmentation needed the same) and one without (`bpf_redirect_neigh`).
+`fwl/tests/unit/test_masquerade.py` plants 35 defects, each red in the oracle it is in (no masquerade, no reverse, no send, the port kept, the cluster ignored, the node masqueraded, the zone check, the table check, the source check, every ICMP type, an ICMP error read as an echo, the reply left to the stack, a refused claim translated anyway, a flow's own port not recognised, the L4 checksum left alone, the remote mark gone, the address maps left empty; and for ICMP errors, in the interpreter no translation, one for no pod, the error's own key read, and in the program no translation, the outer destination, the embedded source, its header checksum, the embedded port, the ICMP checksum for it, an echo keyed on its identifier, a mapping to no pod, a datagram from another address, fewer than 8 transport bytes, a NodePort client's error left to the stack); runs the NAT round trip both ways through the BPF maps themselves (what the egress object left in `fwl_nat`, byte for byte, translating the reply in the ingress object; fragmentation needed about a masqueraded TCP flow, UDP flow and ping; a NodePort flow and its backend's reply), checking the conntrack anchor; and sends a translated packet through a real FIB in a namespace: a route with a known neighbour (`TC_ACT_REDIRECT`, the hop's MACs, TTL 63, valid checksums; a NodePort client's fragmentation needed the same) and one without (`bpf_redirect_neigh`).
 
 They cannot prove that a redirect leaves the interface, that the egress hook then gives a remote backend's reply its frontend, or `fd`'s writes. `tests/system/test_masquerade.py` runs the real `fd` on a node namespace with a second node and an "internet" behind a router, whose link to the internet is 1280 bytes, so a pod's 60000-byte upload completes only if fragmentation needed reaches the pod: 12/12 under tcx and clsact on the IPv4 policy (`--ipv4-only`), 21/21 dual-stack.
 
-IPv6: `fwl/tests/corpus/39_masquerade6`, 47 cases -- masquerade of TCP, UDP and an echo request, everything left alone (the cluster's IPv6 ranges, link-local, multicast, the node's own traffic, a stranger's, an echo reply, no IPv6 zone address), IPv4 masqueraded beside it and left alone by `masquerade6` alone, port probing and refusal, a second pod's ping refused, the rules' place on both sides, Tier 2 and an implied block, replies translated back (TCP, UDP, echo), an echo request to the node left alone, packet too big, port unreachable and an error about a ping given back to the pod, an error with no mapping or with a mapping to no pod left alone, NodePort to a remote backend translated both ways (TCP, UDP, established, no IPv6 address), its reply sent back, a local backend keeping the client, the rules dropping it, and a sequence of two pods on one port -- 44 run on BPF as root with all three oracles agreeing, plus 3 refusals. `fwl/tests/unit/test_masquerade6.py` plants 33 defects, each red in the oracle it is in (7 in the interpreter, 26 in the program: among them the ICMPv6 checksum left as ICMPv4's, a word of the destination dropped from the cluster lookup, the hash reading one word, the error's embedded address, port or checksum left alone, the remote mark gone or asking about the client, IPv4's send falling through without IPv6's); runs the round trip through the BPF maps (TCP, ping, packet too big about a masqueraded flow, a NodePort flow), checking the conntrack6 anchor; and sends through a real IPv6 FIB in a namespace (a known neighbour: hop limit 63, the hop's MACs; none: `bpf_redirect_neigh`; a hop limit of 1: the stack's).
+IPv6: `fwl/tests/corpus/39_masquerade6`, 47 cases (masquerade of TCP, UDP and an echo request, everything left alone (the cluster's IPv6 ranges, link-local, multicast, the node's own traffic, a stranger's, an echo reply, no IPv6 zone address), IPv4 masqueraded beside it and left alone by `masquerade6` alone, port probing and refusal, a second pod's ping refused, the rules' place on both sides, Tier 2 and an implied block, replies translated back (TCP, UDP, echo), an echo request to the node left alone, packet too big, port unreachable and an error about a ping given back to the pod, an error with no mapping or with a mapping to no pod left alone, NodePort to a remote backend translated both ways (TCP, UDP, established, no IPv6 address), its reply sent back, a local backend keeping the client, the rules dropping it, and a sequence of two pods on one port), 44 run on BPF as root with all three oracles agreeing, plus 3 refusals. `fwl/tests/unit/test_masquerade6.py` plants 33 defects, each red in the oracle it is in (7 in the interpreter, 26 in the program: among them the ICMPv6 checksum left as ICMPv4's, a word of the destination dropped from the cluster lookup, the hash reading one word, the error's embedded address, port or checksum left alone, the remote mark gone or asking about the client, IPv4's send falling through without IPv6's); runs the round trip through the BPF maps (TCP, ping, packet too big about a masqueraded flow, a NodePort flow), checking the conntrack6 anchor; and sends through a real IPv6 FIB in a namespace (a known neighbour: hop limit 63, the hop's MACs; none: `bpf_redirect_neigh`; a hop limit of 1: the stack's).
 
-## IP fragments -- through the address translations and the rules
+## IP fragments: through the address translations and the rules
 
-A UDP datagram larger than the path's MTU leaves its sender as fragments, and so does a ping that size; IPv6 has the sender cut it, IPv4 the sender or a router. Only the first fragment carries the transport header -- the ports, or the ICMP type -- and the translations need it to find their flow. So both of them, the Services translation and its reverse (`services`, `services6`) and the masquerade with its reverse and the send to a remote backend (`masquerade`, `masquerade6`, `snat_remote`), read a fragment through one table, `fwl_frag`. So do the rules of a tc block, which need the ports to judge a later fragment by port at all (§ "The rules", below).
+A UDP datagram larger than the path's MTU leaves its sender as fragments, and so does a ping that size; IPv6 has the sender cut it, IPv4 the sender or a router. Only the first fragment carries the transport header (the ports, or the ICMP type), and the translations need it to find their flow. So both of them, the Services translation and its reverse (`services`, `services6`) and the masquerade with its reverse and the send to a remote backend (`masquerade`, `masquerade6`, `snat_remote`), read a fragment through one table, `fwl_frag`. So do the rules of a tc block, which need the ports to judge a later fragment by port at all (§ "The rules", below).
 
 ### Semantics
 
 - **A first fragment** (IPv4: offset 0 with more fragments; IPv6: a fragment header straight after the fixed header, offset 0) is read as any packet is, its transport header after the fragment header in IPv6, and translated as any packet of its flow is: addresses, ports, checksums. Its first four transport bytes are remembered in `fwl_frag` under the datagram: the family, both addresses, the identification (16 bits in IPv4, 32 in IPv6) and the protocol. The transport checksum covers the whole datagram, and it sits in the first fragment, which is where it is updated, by the same differences as an unfragmented packet's.
-- **A later fragment** (offset not 0) carries no transport header. Its datagram's entry gives it the first fragment's ports (or ICMP type), and it is translated as its first fragment was -- the same remembered backend, the same mapping, the same reverse -- with its addresses rewritten and, in IPv4, its header checksum; it has no port and no transport checksum to change.
-- **Each read remembers under the addresses it read**, before its own rewrite: a datagram's fragments cross the same reads in the same order, so a later one finds at each what its first left there. A NodePort fragment sent on to another node's backend is read three times on the uplink's way in and out -- by the Services translation (the client's addresses), the send to the remote backend (the backend's) and the Services reverse on egress (the node's) -- and each read keys its own entry.
-- **A later fragment that arrives before its first** finds nothing and is left alone, as every fragment was before this: dropping it would drop the fragments of every flow nothing translates, and the table cannot tell those apart. Its datagram cannot be reassembled where it arrives, untranslated, and is lost; the sender's retry recovers it. Linux sends a datagram's fragments in order, so this is reordering on the way. A later fragment of another datagram -- another identification -- is not this one's.
+- **A later fragment** (offset not 0) carries no transport header. Its datagram's entry gives it the first fragment's ports (or ICMP type), and it is translated as its first fragment was (the same remembered backend, the same mapping, the same reverse), with its addresses rewritten and, in IPv4, its header checksum; it has no port and no transport checksum to change.
+- **Each read remembers under the addresses it read**, before its own rewrite: a datagram's fragments cross the same reads in the same order, so a later one finds at each what its first left there. A NodePort fragment sent on to another node's backend is read three times on the uplink's way in and out: by the Services translation (the client's addresses), the send to the remote backend (the backend's) and the Services reverse on egress (the node's), and each read keys its own entry.
+- **A later fragment that arrives before its first** finds nothing and is left alone, as every fragment was before this: dropping it would drop the fragments of every flow nothing translates, and the table cannot tell those apart. Its datagram cannot be reassembled where it arrives, untranslated, and is lost; the sender's retry recovers it. Linux sends a datagram's fragments in order, so this is reordering on the way. A later fragment of another datagram (another identification) is not this one's.
 - **A frontend with no backend** refuses an IPv4 first fragment as it refuses any packet, with ICMP port unreachable carrying its header and 8 transport bytes; a later fragment has none to carry and is dropped, as is every IPv6 fragment (the refusal would carry the fragment header and no ports, which names no socket). Counted `no_backend` each.
 - **An ICMP error that is a fragment** is not read by the masquerade (its embedded datagram is not all there), whichever fragment it is.
 - **The rules** read a fragment after the translation, as below.
 
 ### The rules
 
-The rules of an `@xdp` block read a fragment as the parse prelude always has: a later IPv4 fragment has no port, TCP flag or ICMP field, and an IPv6 fragment's protocol is next header 44, behind which nothing is read (FWL_V01_SPEC's tiny-fragment rule). A tc block's rules -- a pod's NetworkPolicy -- read one as its datagram:
+The rules of an `@xdp` block read a fragment as the parse prelude always has: a later IPv4 fragment has no port, TCP flag or ICMP field, and an IPv6 fragment's protocol is next header 44, behind which nothing is read (FWL_V01_SPEC's tiny-fragment rule). A tc block's rules (a pod's NetworkPolicy) read one as its datagram:
 
-- **An IPv6 fragment** of an untagged frame, with a fragment header straight after the fixed header, has the upper layer's protocol: `pkt.proto == udp` holds for every fragment of a UDP datagram, as it does in IPv4. A first fragment's transport header is read behind the fragment header -- ports, TCP flags, ICMPv6 type and code -- as an unfragmented packet's is.
-- **A first fragment that is admitted** -- by an `allow`, a delivery (`redirect to` an endpoints zone), the default, or a Tier 2 `allow`: whatever would create conntrack state -- is remembered for its datagram's later fragments, when it is untagged, IPv4 with no options or IPv6 as above, and its transport header is whole (TCP's 20 bytes; at least the four bytes of ports, or ICMP type and code, of UDP, ICMP and ICMPv6). What is remembered is what the rules read: the first four transport bytes and the TCP flags, under the addresses the rules read the fragment with -- behind the Services translation, the backend's.
-- **A later fragment** of a datagram whose first fragment was remembered is read with its ports, TCP flags or ICMP type and code, so it meets the rules -- and conntrack, whose flow its ports now name -- as its first fragment did. A rule that admits by port admits it; a large DNS answer to a pod isolated for ingress is established in every fragment.
+- **An IPv6 fragment** of an untagged frame, with a fragment header straight after the fixed header, has the upper layer's protocol: `pkt.proto == udp` holds for every fragment of a UDP datagram, as it does in IPv4. A first fragment's transport header is read behind the fragment header (ports, TCP flags, ICMPv6 type and code), as an unfragmented packet's is.
+- **A first fragment that is admitted** (by an `allow`, a delivery (`redirect to` an endpoints zone), the default, or a Tier 2 `allow`: whatever would create conntrack state) is remembered for its datagram's later fragments, when it is untagged, IPv4 with no options or IPv6 as above, and its transport header is whole (TCP's 20 bytes; at least the four bytes of ports, or ICMP type and code, of UDP, ICMP and ICMPv6). What is remembered is what the rules read: the first four transport bytes and the TCP flags, under the addresses the rules read the fragment with; behind the Services translation, the backend's.
+- **A later fragment** of a datagram whose first fragment was remembered is read with its ports, TCP flags or ICMP type and code, so it meets the rules (and conntrack, whose flow its ports now name) as its first fragment did. A rule that admits by port admits it; a large DNS answer to a pod isolated for ingress is established in every fragment.
 - **Anything else** is read as before: a later fragment whose first was not seen, was dropped, was cut short (a TCP first fragment too short for its flags) or arrived after a reload has no transport field, and a rule that admits by port drops it. So the tiny-fragment rule holds for every fragment the rules could not judge by its first: what it carries cannot choose the ports it is read with, which come only from a first fragment these rules admitted. A fragment can overlap no port: the ports are in the first eight bytes of the datagram, and a later fragment starts at eight or more.
 
-Judging a later fragment by its first fragment's fields is what reassembly would give the receiver: the ports, flags and ICMP fields of a datagram are its first fragment's. Remembering only what was admitted, rather than what was seen, keeps a dropped first fragment from lending its ports to fragments the rules decide on after something changed -- a table write, a rate limit's budget. These entries are the rules' own (`rules` set in the key): a translation remembers every first fragment it reads, admitted or not and cut short or not, and the rules do not read those.
+Judging a later fragment by its first fragment's fields is what reassembly would give the receiver: the ports, flags and ICMP fields of a datagram are its first fragment's. Remembering only what was admitted, rather than what was seen, keeps a dropped first fragment from lending its ports to fragments the rules decide on after something changed: a table write, a rate limit's budget. These entries are the rules' own (`rules` set in the key): a translation remembers every first fragment it reads, admitted or not and cut short or not, and the rules do not read those.
 
-`fwl_frag` is an LRU hash of 8,192 entries, key `{__be32 saddr[4], daddr[4]; __be32 id; __u8 proto, family, rules, pad}` (an IPv4 address in the first word; `rules` 1 for the rules' entries, 0 for the translations'), value `{__u8 b[4]; __u8 flags; __u8 pad[3]}`, the four bytes and, in a rules entry for TCP, byte 13 of the header. It is one map per node (SHARED), declared by every tc object of a zone with Services or a masquerade, and by every tc object whose prelude parses a transport header (its rules read a port, a TCP flag, an ICMP field or conntrack), and by no other; it is a POLICY map: an entry lives for the milliseconds between a datagram's first fragment and its last, and a reload loses at most the datagrams in flight -- which, under a rule by port, are dropped until the sender's retry. An `@xdp` object is unchanged by this section, and so is a tc object with neither translation whose rules read no transport field, but for the protocol it reads in an IPv6 fragment.
+`fwl_frag` is an LRU hash of 8,192 entries, key `{__be32 saddr[4], daddr[4]; __be32 id; __u8 proto, family, rules, pad}` (an IPv4 address in the first word; `rules` 1 for the rules' entries, 0 for the translations'), value `{__u8 b[4]; __u8 flags; __u8 pad[3]}`, the four bytes and, in a rules entry for TCP, byte 13 of the header. It is one map per node (SHARED), declared by every tc object of a zone with Services or a masquerade, and by every tc object whose prelude parses a transport header (its rules read a port, a TCP flag, an ICMP field or conntrack), and by no other; it is a POLICY map: an entry lives for the milliseconds between a datagram's first fragment and its last, and a reload loses at most the datagrams in flight, which, under a rule by port, are dropped until the sender's retry. An `@xdp` object is unchanged by this section, and so is a tc object with neither translation whose rules read no transport field, but for the protocol it reads in an IPv6 fragment.
 
 ### `.pkt` additions
 
-The `tcp`, `udp`, `icmp`, `tcp6`, `udp6` and `icmp6` builders take `frag_id` (the identification: making the frame a fragment), `frag_offset` (bytes, a multiple of 8; 0, the default, is the first fragment) and `more_fragments` (set by default on a first fragment, clear on a later one). The datagram is the transport header and zeros, 40 bytes in all (`pkt.FRAG_DATAGRAM_LEN`), with the whole datagram's length and checksum in its header; a first fragment carries the first 24, a later one 16 zeros. The decoded fields are what an `@xdp` prelude reads -- no ports in a later fragment, protocol `ipv6-frag` (next header 44) for an IPv6 one -- and, underscored for the translations and a tc block's rules, `_frag_id`, `_frag_offset`, `_frag_more`, the upper-layer `_frag_proto`, a first fragment's `_frag_l4` (source port, destination port, ICMP type) and its `_frag_fields`, every transport field the prelude reads of a whole header. The interpreter reads a tc block's fragment through `frag_rules_view`, never through the decoded fields alone. The BPF oracle reads no ports in a later fragment and reads them after an IPv6 fragment header; it checks a first fragment's transport checksum over the pseudo-header for the 40-byte datagram, and that a later fragment's payload is still zeros, so a translation that wrote a port or a checksum into a later fragment is caught.
+The `tcp`, `udp`, `icmp`, `tcp6`, `udp6` and `icmp6` builders take `frag_id` (the identification: making the frame a fragment), `frag_offset` (bytes, a multiple of 8; 0, the default, is the first fragment) and `more_fragments` (set by default on a first fragment, clear on a later one). The datagram is the transport header and zeros, 40 bytes in all (`pkt.FRAG_DATAGRAM_LEN`), with the whole datagram's length and checksum in its header; a first fragment carries the first 24, a later one 16 zeros. The decoded fields are what an `@xdp` prelude reads (no ports in a later fragment, protocol `ipv6-frag` (next header 44) for an IPv6 one) and, underscored for the translations and a tc block's rules, `_frag_id`, `_frag_offset`, `_frag_more`, the upper-layer `_frag_proto`, a first fragment's `_frag_l4` (source port, destination port, ICMP type) and its `_frag_fields`, every transport field the prelude reads of a whole header. The interpreter reads a tc block's fragment through `frag_rules_view`, never through the decoded fields alone. The BPF oracle reads no ports in a later fragment and reads them after an IPv6 fragment header; it checks a first fragment's transport checksum over the pseudo-header for the 40-byte datagram, and that a later fragment's payload is still zeros, so a translation that wrote a port or a checksum into a later fragment is caught.
 
 ### What the oracles prove, and what they do not
 
-`fwl/tests/corpus/43_fragments`: 19 sequences, every one on BPF as root with all three oracles agreeing -- for the Services translation a UDP and a TCP datagram's fragments following their first to a ClusterIP's backend, a later fragment arriving first left alone and the rest following once the first is seen, another datagram's fragment left alone, a reply's fragments given the frontend, a frontend with no backend refusing the first fragment and dropping the rest; the same over IPv6, including a backend at a node's own address (a hostNetwork pod, the shape of the upstream DualStack failure) and every IPv6 fragment dropped with no backend; for the masquerade a pod's UDP datagram and ping in fragments, and a reply's fragments reaching the pod, in both families; and a NodePort datagram for another node's backend translated and sent on in every fragment, in both families. `fwl/tests/unit/test_fragments.py` holds the builders to the wire format, the model to its table, the oracle's fragment checks to what they must notice, and plants defects, each red in the oracle it is in: in the interpreter, no fragment read, no identification in the key, a first fragment's old ports carried on; in the program, first fragments not remembered, a later fragment never resolved or rewritten as if it had ports (in both families), the identification out of the key (both families), the IPv6 fragment header read as the transport header, a first fragment's ports written into its fragment header, a later fragment refused instead of dropped, an IPv6 fragment refused, an echo's later fragment not read as an echo (both families), and a masqueraded first fragment's checksum left alone.
+`fwl/tests/corpus/43_fragments`: 19 sequences, every one on BPF as root with all three oracles agreeing: for the Services translation a UDP and a TCP datagram's fragments following their first to a ClusterIP's backend, a later fragment arriving first left alone and the rest following once the first is seen, another datagram's fragment left alone, a reply's fragments given the frontend, a frontend with no backend refusing the first fragment and dropping the rest; the same over IPv6, including a backend at a node's own address (a hostNetwork pod, the shape of the upstream DualStack failure) and every IPv6 fragment dropped with no backend; for the masquerade a pod's UDP datagram and ping in fragments, and a reply's fragments reaching the pod, in both families; and a NodePort datagram for another node's backend translated and sent on in every fragment, in both families. `fwl/tests/unit/test_fragments.py` holds the builders to the wire format, the model to its table, the oracle's fragment checks to what they must notice, and plants defects, each red in the oracle it is in: in the interpreter, no fragment read, no identification in the key, a first fragment's old ports carried on; in the program, first fragments not remembered, a later fragment never resolved or rewritten as if it had ports (in both families), the identification out of the key (both families), the IPv6 fragment header read as the transport header, a first fragment's ports written into its fragment header, a later fragment refused instead of dropped, an IPv6 fragment refused, an echo's later fragment not read as an echo (both families), and a masqueraded first fragment's checksum left alone.
 
 For the rules, 7 more sequences, every one on BPF with all three oracles agreeing (`seq_policy_*`): a rule by port admitting a UDP datagram's later fragment and dropping one whose first was never seen, one whose first it dropped, and the same identification to another destination; the same over IPv6, with `pkt.proto` read through the fragment header; a first fragment dropped while its source was banned and its later fragment still dropped once the ban was lifted, in a zone whose Services translation had remembered that first fragment; a TCP datagram's later fragment read with its first's SYN; a ClusterIP's later fragment judged by the backend's port; a ping's later fragment by its ICMP type and code; and a reply's later fragment established through conntrack. `test_fragments.py` plants defects there too, each red in its oracle: an interpreter that reads no later fragment (every case), that remembers what it did not admit, or that gives a later fragment no flags; an object that never notes a first fragment (every case), whose note writes nothing, that reads the translations' entries, that keys no identification (both families), that remembers no TCP flags or no ICMP type, that parses a later IPv6 fragment's payload as a transport header, that reads an IPv6 fragment's protocol as 44, or that reads the wrong flag.
 
 They cannot prove what the kernel does with the fragments after the program: the reassembly at the backend, or a router's own fragmentation on the way. `tests/e2e/kind_conformance.py --dual-stack` sends a 2000-byte UDP request to an IPv6 ClusterIP with hostNetwork endpoints through real veths (docs/conformance.md).
 
-## Encapsulation -- a tunnel zone carries the sender's identity
+## Encapsulation: a tunnel zone carries the sender's identity
 
 Native routing needs every node on one L2, or a network that routes the pod ranges; most cloud networks are neither. With encapsulation a pod's packet to another node's pod crosses the network inside UDP between the two nodes' own addresses, which is all the network has to carry. And because the sender's node puts the sender's identity in the header, the receiving node judges its policy on who sent the packet rather than on what its own ipcache says of the address. This section is the language half; `docs/kubernetes.md` § Routing is how f-agent drives it.
 
@@ -2846,7 +2846,7 @@ allow if ident(pkt.src_ip, ipcache, tunnel) in s_frontend and pkt.proto == tcp a
 ```
 
 - `tunnel = <table>` names the node map: a fed `cidr4` (or `ipv4`) table with `value = ipv4`, holding every node's podCIDR and every node's own address (as a `/32`), each mapped to that node's address. The same on every node: a node is in its own map.
-- The zone's endpoint is a **collect_md tunnel device** -- `ip link add f_vxlan type vxlan external dstport 8472 nolearning`, ARP off -- attached like any endpoint (`endpoint attach f_vxlan 2 zone overlay`, as remote-node, with no address). The kernel does the UDP/IP encapsulation, GSO and checksums; the programs only say where each packet goes and what it carries.
+- The zone's endpoint is a **collect_md tunnel device** (`ip link add f_vxlan type vxlan external dstport 8472 nolearning`, ARP off), attached like any endpoint (`endpoint attach f_vxlan 2 zone overlay`, as remote-node, with no address). The kernel does the UDP/IP encapsulation, GSO and checksums; the programs only say where each packet goes and what it carries.
 - A tunnel zone checks no source in the pods' sense (its decapsulation is the check; `source_check = on` is refused), translates no Service and masquerades nothing (`services`, `masquerade`, `snat_remote` beside `tunnel` are refused): what crosses it was already judged and translated at the pods' and the uplink's zones. It is given both hooks.
 - `tunnel6 = <table>` names the IPv6 node map, beside or instead of `tunnel` (§ IPv6 over the tunnel, below). A zone that names either is a tunnel zone, and every rule of this list holds for it.
 - `ident(pkt.src_ip, <table>, tunnel)` is the identity a tunnel carried for this packet, when a tunnel zone on this node decapsulated it, and `ident(pkt.src_ip, <table>)` otherwise; `ident(pkt.src_ip6, <table>, tunnel)` the same for an IPv6 sender. Only a source address (a tunnel carries the sender's identity), only in a tc block (the stamp is on an skb), never in a helper (which an `@xdp` block may call).
@@ -2859,17 +2859,17 @@ allow if ident(pkt.src_ip, ipcache, tunnel) in s_frontend and pkt.proto == tcp a
 
 **Encapsulate at the device's egress, not at the pod's veth.** A pod's packet for another node's pod is admitted at its veth (its egress policy, the destination's ingress policy, conntrack), routed by the node into `f_vxlan`, and given its key there. One place gives every packet into the tunnel its key: a pod's, the node's own (kubelet, a host process, a NodePort sent on to a remote backend by `snat_remote`, whose FIB lookup lands on the device), with the same identity rule for all of them. Redirecting from the pod's veth straight into the device would skip the node's forward path for pod traffic (Cilium does), at the price of a second place that must agree; it is an optimisation left for later.
 
-**The receiver stamps the identity on the skb mark.** Decapsulation happens on the device; the receiver's policy runs at the destination pod's veth. The mark is the one per-packet field that survives from one tc hook to another on the node -- `bpf_redirect` to the veth's egress (delivery) and the stack's forward path both keep it -- and is scrubbed when the packet crosses into the pod's namespace, so no pod can forge it in either direction. The encoding leaves bits 12-15 alone, where kube-proxy's iptables marks live.
+**The receiver stamps the identity on the skb mark.** Decapsulation happens on the device; the receiver's policy runs at the destination pod's veth. The mark is the one per-packet field that survives from one tc hook to another on the node (`bpf_redirect` to the veth's egress (delivery) and the stack's forward path both keep it) and is scrubbed when the packet crosses into the pod's namespace, so no pod can forge it in either direction. The encoding leaves bits 12-15 alone, where kube-proxy's iptables marks live.
 
 **A node vouches for its own pods and nothing else.** A decapsulated packet's inner source must be an address the node map files under the node the outer header came from. Without the check, anything that can reach a node's UDP 8472 could claim any identity for any address; with it, it can claim one only for a pod of the node it impersonates, which needs the underlay to let it spoof that node's address. That is the same trust Cilium's unencrypted VXLAN has; WireGuard or IPsec on the underlay (out of scope) is what removes it. `host` is never accepted from a tunnel: it is the receiving node's own.
 
 ### Semantics
 
-At the tunnel zone's **`@tc_egress`**, behind every pass of its rules -- the prelude's non-IP early-out included, so a frame that is not IP is refused and counted rather than reaching a device that drops it uncounted -- a packet is given its key when:
+At the tunnel zone's **`@tc_egress`**, behind every pass of its rules (the prelude's non-IP early-out included, so a frame that is not IP is refused and counted rather than reaching a device that drops it uncounted), a packet is given its key when:
 
 1. it is untagged IPv4 (`not_ip` otherwise);
 2. the node map covers its destination, by longest prefix (`no_node` otherwise): the node is the outer destination;
-3. its source is a node's own address (the node map files it under itself) -- then the identity is **remote-node** (2), which is what the receiving node calls this one, even though the uplink zone records the node's address as host -- or an address `fd` recorded for a local endpoint (`fwl_ep_addr4`), whose identity it carries (`no_source` otherwise: a stranger routed through this node, another node's pod sent onward);
+3. its source is a node's own address (the node map files it under itself), then the identity is **remote-node** (2), which is what the receiving node calls this one, even though the uplink zone records the node's address as host; or an address `fd` recorded for a local endpoint (`fwl_ep_addr4`), whose identity it carries (`no_source` otherwise: a stranger routed through this node, another node's pod sent onward);
 4. the destination's node is not the source's (`local`: a route into the tunnel for this very node is a loop);
 5. the identity fits 24 bits and is not 0 (`bad_ident`).
 
@@ -2877,7 +2877,7 @@ Then `bpf_skb_set_tunnel_key` with the node as `remote_ipv4`, the identity as `t
 
 At the tunnel zone's **`@tc_ingress`**, before its rules: the mark is cleared; `bpf_skb_get_tunnel_key` (`no_key` without one); the inner packet must be untagged IPv4 (`not_ip`); the node map's node for its source must be the key's `remote_ipv4` (`bad_source`); the identity may be neither 0 nor host (`bad_ident`). Then the identity is stamped on the mark, the frame made `PACKET_HOST` (its destination MAC is the sending node's device's, and the stack would otherwise drop it as another host's), counted `decapsulated`, and the rules run. `redirect to pods` delivers it to the pod (TTL one less, the pod's MACs, through the veth's egress hook, where the pod's policy reads the stamp); a miss is the stack's, stamp and all.
 
-The stamp: `mark = (ident & 0xFFFF) << 16 | 0x0A00 | (ident >> 16) & 0xFF`; a mark whose bits 8-11 are not `0xA` carries none. `ident(pkt.src_ip, t, tunnel)` reads it with `fwl_tun_carried`, and falls back to `ident(pkt.src_ip, t)`; it is gated on `v4_ok` as every read of `pkt.src_ip` is. A carried identity is the answer whatever it is -- the table is not consulted.
+The stamp: `mark = (ident & 0xFFFF) << 16 | 0x0A00 | (ident >> 16) & 0xFF`; a mark whose bits 8-11 are not `0xA` carries none. `ident(pkt.src_ip, t, tunnel)` reads it with `fwl_tun_carried`, and falls back to `ident(pkt.src_ip, t)`; it is gated on `v4_ok` as every read of `pkt.src_ip` is. A carried identity is the answer whatever it is; the table is not consulted.
 
 MTU: the outer IPv4, UDP and VXLAN headers and the inner Ethernet header are 50 bytes, so a device on a 1500-byte uplink has an MTU of 1450 and so do the pods (f-cni's `mtu`, which the agent sets).
 
@@ -2922,12 +2922,12 @@ endpoints overlay { tunnel = nodes tunnel6 = nodes6 }
 allow if ident(pkt.src_ip6, ipcache6, tunnel) in s_frontend
 ```
 
-A dual-stack cluster's pods send IPv6 across the same device and the same IPv4 underlay as IPv4: the inner packet is IPv6, the outer header IPv4 between the two nodes' addresses, the VNI the sender's identity. `tunnel6` names a fed `cidr6` (or `ipv6`) table with `value = ipv4`: every node's IPv6 podCIDR and every node's own IPv6 address (as a `/128`), each mapped to that node's IPv4 tunnel endpoint -- the value `tunnel`'s map gives the same node. A zone may name `tunnel6` alone; each family crosses only if its map is named, and the other is refused (`not_ip`). A zone with `tunnel` alone emits exactly what it did before `tunnel6` existed, and so does every policy that reads no `ident(pkt.src_ip6, t, tunnel)`.
+A dual-stack cluster's pods send IPv6 across the same device and the same IPv4 underlay as IPv4: the inner packet is IPv6, the outer header IPv4 between the two nodes' addresses, the VNI the sender's identity. `tunnel6` names a fed `cidr6` (or `ipv6`) table with `value = ipv4`: every node's IPv6 podCIDR and every node's own IPv6 address (as a `/128`), each mapped to that node's IPv4 tunnel endpoint, the value `tunnel`'s map gives the same node. A zone may name `tunnel6` alone; each family crosses only if its map is named, and the other is refused (`not_ip`). A zone with `tunnel` alone emits exactly what it did before `tunnel6` existed, and so does every policy that reads no `ident(pkt.src_ip6, t, tunnel)`.
 
 At **`@tc_egress`**, an untagged IPv6 frame is given its key when:
 
 1. the IPv6 node map covers its destination (`no_node` otherwise): the node is the outer destination;
-2. its source is an address `fd` recorded for a local endpoint (`fwl_ep_addr6`) with any identity but host -- the identity it carries; or, failing that, an address the IPv6 node map covers -- **remote-node** (2), a node's own address, which the uplink zone records as host or which nothing records (`no_source` for neither);
+2. its source is an address `fd` recorded for a local endpoint (`fwl_ep_addr6`) with any identity but host: the identity it carries; or, failing that, an address the IPv6 node map covers: **remote-node** (2), a node's own address, which the uplink zone records as host or which nothing records (`no_source` for neither);
 3. the destination's node is not the source's (`local`), and the identity fits 24 bits and is not 0 (`bad_ident`).
 
 Then the key is IPv4's: the node as `remote_ipv4`, the identity as `tunnel_id`, TTL 64, flags 0.
@@ -2938,13 +2938,13 @@ At **`@tc_ingress`**, the key is read as for IPv4 (an IPv4 underlay: flags 0); a
 
 MTU: the outer header is IPv4, so the overhead is IPv4's 50 bytes for an IPv6 inner packet too.
 
-**The underlay family is the node map's value family.** `value = ipv4` is an IPv4 underlay. An IPv6 underlay -- nodes with IPv6 addresses only -- is a node map with `value = ipv6` (16 bytes), keyed with `BPF_F_TUNINFO_IPV6` and `remote_ipv6`, read back the same way at `@tc_ingress`, with 70 bytes of overhead (outer IPv6 40, UDP 8, VXLAN 8, inner Ethernet 14); the collect_md device already opens both an IPv4 and an IPv6 socket. Designed, not built: `value = ipv6` does not parse, and `fd`'s table values are u32s.
+**The underlay family is the node map's value family.** `value = ipv4` is an IPv4 underlay. An IPv6 underlay (nodes with IPv6 addresses only) is a node map with `value = ipv6` (16 bytes), keyed with `BPF_F_TUNINFO_IPV6` and `remote_ipv6`, read back the same way at `@tc_ingress`, with 70 bytes of overhead (outer IPv6 40, UDP 8, VXLAN 8, inner Ethernet 14); the collect_md device already opens both an IPv4 and an IPv6 socket. Designed, not built: `value = ipv6` does not parse, and `fd`'s table values are u32s.
 
-`fwl/tests/corpus/44_encap6`: 38 cases -- 16 encapsulations (TCP, UDP, ICMPv6 echo, the node's own IPv6 address recorded as host and not recorded at all, another node's IPv6 address, the longest IPv6 prefix, IPv4 beside it, every refusal, the rules first, Tier 2, a `tunnel6`-only zone carrying IPv6 and refusing IPv4), 9 decapsulations (delivered with the stamp, UDP, remote-node, to the stack stamped, another node's source and no node's, host, IPv4 refused by a `tunnel6`-only zone and delivered beside IPv6), 3 stamp reads by `ident(pkt.src_ip6, t, tunnel)`, 10 refusals -- 28 run on BPF as root (on a real VXLAN device, `tunnel_oracle` now building IPv6 inner frames) with all three oracles agreeing. `fwl/tests/unit/test_encap6.py` plants defects and requires red in their oracle: an interpreter that reads the IPv6 node map as IPv4's, carries the uplink's host record, never stamps, trusts any node, or ignores the stamp; an object that sets no key, never decapsulates, carries a constant VNI, carries the uplink's host record, refuses the node's own unrecorded address, names the wrong node, loops, carries a stranger, refuses IPv6 with `tunnel6`, carries IPv4 without `tunnel`, believes a node about another's pods, checks the source against nothing, accepts host, stamps nothing, or leaves the frame another host's. `tests/system/test_encap.py` carries IPv6 between its two real `fd`s too (checks 10-13).
+`fwl/tests/corpus/44_encap6`: 38 cases (16 encapsulations (TCP, UDP, ICMPv6 echo, the node's own IPv6 address recorded as host and not recorded at all, another node's IPv6 address, the longest IPv6 prefix, IPv4 beside it, every refusal, the rules first, Tier 2, a `tunnel6`-only zone carrying IPv6 and refusing IPv4), 9 decapsulations (delivered with the stamp, UDP, remote-node, to the stack stamped, another node's source and no node's, host, IPv4 refused by a `tunnel6`-only zone and delivered beside IPv6), 3 stamp reads by `ident(pkt.src_ip6, t, tunnel)`, 10 refusals), 28 run on BPF as root (on a real VXLAN device, `tunnel_oracle` now building IPv6 inner frames) with all three oracles agreeing. `fwl/tests/unit/test_encap6.py` plants defects and requires red in their oracle: an interpreter that reads the IPv6 node map as IPv4's, carries the uplink's host record, never stamps, trusts any node, or ignores the stamp; an object that sets no key, never decapsulates, carries a constant VNI, carries the uplink's host record, refuses the node's own unrecorded address, names the wrong node, loops, carries a stranger, refuses IPv6 with `tunnel6`, carries IPv4 without `tunnel`, believes a node about another's pods, checks the source against nothing, accepts host, stamps nothing, or leaves the frame another host's. `tests/system/test_encap.py` carries IPv6 between its two real `fd`s too (checks 10-13).
 
 ### Encryption, later
 
-Out of scope here, and designed to slot in without changing how identities travel. The boundary is the key: the tunnel zone's programs only decide the outer destination and the VNI, and the kernel device does the encapsulation. Encryption belongs below that boundary -- IPsec transport mode or WireGuard between the nodes' underlay addresses, selected by the outer UDP 8472 flow, or a device that encrypts what the VXLAN device emits -- so the VNI, the receiver's `bad_source` check against the outer source and the stamp stay as they are, with the outer source then authenticated rather than merely routable. A design that moved encapsulation into BPF would have to carry the identity itself; this one does not.
+Out of scope here, and designed to slot in without changing how identities travel. The boundary is the key: the tunnel zone's programs only decide the outer destination and the VNI, and the kernel device does the encapsulation. Encryption belongs below that boundary (IPsec transport mode or WireGuard between the nodes' underlay addresses, selected by the outer UDP 8472 flow, or a device that encrypts what the VXLAN device emits), so the VNI, the receiver's `bad_source` check against the outer source and the stamp stay as they are, with the outer source then authenticated rather than merely routable. A design that moved encapsulation into BPF would have to carry the identity itself; this one does not.
 
 ### Not done in this version
 
@@ -2956,15 +2956,15 @@ An IPv6 underlay (designed above); GENEVE; encapsulation straight from the pod's
 
 ### What the oracles prove, and what they do not
 
-The interpreter models both steps from this section (`interpreter.decapsulate`, `interpreter.encapsulate`), never from the C. `BPF_PROG_TEST_RUN` cannot run a tunnel zone's programs meaningfully: its skb carries no tunnel key to read, and the key a program sets is never seen, because nothing encapsulates. So a tunnel zone's case runs on a **real VXLAN device** (`fwl/fwl/tunnel_oracle.py`): a node namespace with a collect_md device and an underlay to a peer namespace that owns every node address. An encapsulation case runs the program once under `BPF_PROG_TEST_RUN` for its verdict and stats, then attaches it to the device's egress, writes the case's frame onto the device with a packet socket, and reports what the peer received on UDP 8472 -- the outer destination (`IP_PKTINFO`), the VNI, and the inner frame, which must be the case's own. A decapsulation case attaches the program to the device's ingress, has the peer send the case's frame inside VXLAN from `tunnel.remote` with `tunnel.ident` as the VNI, and reports the stats, the pod that received the frame, and the mark: as an observer program on the pod's veth egress saw it, or for a frame passed to the stack as a raw socket on the node received it (`SO_RCVMARK`). A pod zone's read of the stamp runs under `BPF_PROG_TEST_RUN` with the mark in the skb context (`ctx_in`), and reads the mark back.
+The interpreter models both steps from this section (`interpreter.decapsulate`, `interpreter.encapsulate`), never from the C. `BPF_PROG_TEST_RUN` cannot run a tunnel zone's programs meaningfully: its skb carries no tunnel key to read, and the key a program sets is never seen, because nothing encapsulates. So a tunnel zone's case runs on a **real VXLAN device** (`fwl/fwl/tunnel_oracle.py`): a node namespace with a collect_md device and an underlay to a peer namespace that owns every node address. An encapsulation case runs the program once under `BPF_PROG_TEST_RUN` for its verdict and stats, then attaches it to the device's egress, writes the case's frame onto the device with a packet socket, and reports what the peer received on UDP 8472: the outer destination (`IP_PKTINFO`), the VNI, and the inner frame, which must be the case's own. A decapsulation case attaches the program to the device's ingress, has the peer send the case's frame inside VXLAN from `tunnel.remote` with `tunnel.ident` as the VNI, and reports the stats, the pod that received the frame, and the mark: as an observer program on the pod's veth egress saw it, or for a frame passed to the stack as a raw socket on the node received it (`SO_RCVMARK`). A pod zone's read of the stamp runs under `BPF_PROG_TEST_RUN` with the mark in the skb context (`ctx_in`), and reads the mark back.
 
-`fwl/tests/corpus/35_encap`: 43 cases -- 15 encapsulations (TCP, UDP, ping, the node's own traffic as remote-node, another node's address, the longest prefix, every refusal, the rules first, Tier 2, an implied block), 13 decapsulations (delivered with the stamp, remote-node, to the stack stamped, an expiring TTL, every refusal, the rules reading the carried identity over the ipcache's, an implied block), 5 stamp reads in a pod's zone, 10 refusals -- 33 run on BPF as root with all three oracles agreeing. `no_key` cannot be produced on a real device, which always builds a key; `tests/unit/test_encap.py` holds the model to it. That file plants defects and requires red in their oracle: an interpreter that carries host, never stamps, trusts any node, or ignores the stamp; an object that sets no key, never decapsulates, carries a constant VNI, carries the node as host, names the wrong node, loops, carries a stranger, believes a node about another's pods, accepts host, stamps nothing, leaves the frame another host's, or ignores the mark; and an oracle that stamps nothing.
+`fwl/tests/corpus/35_encap`: 43 cases (15 encapsulations (TCP, UDP, ping, the node's own traffic as remote-node, another node's address, the longest prefix, every refusal, the rules first, Tier 2, an implied block), 13 decapsulations (delivered with the stamp, remote-node, to the stack stamped, an expiring TTL, every refusal, the rules reading the carried identity over the ipcache's, an implied block), 5 stamp reads in a pod's zone, 10 refusals), 33 run on BPF as root with all three oracles agreeing. `no_key` cannot be produced on a real device, which always builds a key; `tests/unit/test_encap.py` holds the model to it. That file plants defects and requires red in their oracle: an interpreter that carries host, never stamps, trusts any node, or ignores the stamp; an object that sets no key, never decapsulates, carries a constant VNI, carries the node as host, names the wrong node, loops, carries a stranger, believes a node about another's pods, accepts host, stamps nothing, leaves the frame another host's, or ignores the mark; and an oracle that stamps nothing.
 
 What the oracles cannot prove: that the stamp survives from the device to the pod's veth across `fd`'s real attachment, routing between real nodes, MTU and GSO, or the agent's node map. `tests/system/test_encap.py` runs the real `fd` on two nodes joined only by a router: 10/10 under tcx and clsact.
 
-## Handoff -- replies that arrive on an L3 device
+## Handoff: replies that arrive on an L3 device
 
-With `snat_remote` (§ Masquerade) a node's uplink sends a NodePort flow on to a backend on another node from its own address, at a port of the masquerade's, and translates the reply back when it arrives. With WireGuard between the nodes (`docs/kubernetes.md` § Encryption between nodes) the backend's node should send that reply back through its WireGuard device rather than in the clear -- but then it arrives on the first node's WireGuard device, addressed to the node itself, and never meets the uplink's `@tc_ingress`, which alone holds the translation back. The stack would deliver it locally, to no socket. A handoff zone puts it where it belongs.
+With `snat_remote` (§ Masquerade) a node's uplink sends a NodePort flow on to a backend on another node from its own address, at a port of the masquerade's, and translates the reply back when it arrives. With WireGuard between the nodes (`docs/kubernetes.md` § Encryption between nodes) the backend's node should send that reply back through its WireGuard device rather than in the clear, but then it arrives on the first node's WireGuard device, addressed to the node itself, and never meets the uplink's `@tc_ingress`, which alone holds the translation back. The stack would deliver it locally, to no socket. A handoff zone puts it where it belongs.
 
 ### Construct
 
@@ -2999,7 +2999,7 @@ allow
 ```
 
 - `handoff = <endpoints zone>` names the zone the replies are handed to: another endpoints zone that translates addresses (`masquerade`, `masquerade6` or `snat_remote`) and is not a handoff zone itself.
-- The zone's endpoint is an **L3 device** -- `fd` attaches it like any other (`endpoint attach f_wg 2 zone wg`, no address) -- whose packets have no Ethernet header: at its tc ingress the skb's data starts at the IP header. No rule of this language reads a packet there at the right offsets, so a handoff zone's program is **fixed**: the policy writes no block for it (a `@tc_ingress` or `@tc_egress` block for the zone is a compile error) and the analyzer gives it one implied `@tc_ingress`. It has no `@tc_egress`.
+- The zone's endpoint is an **L3 device** (`fd` attaches it like any other (`endpoint attach f_wg 2 zone wg`, no address)) whose packets have no Ethernet header: at its tc ingress the skb's data starts at the IP header. No rule of this language reads a packet there at the right offsets, so a handoff zone's program is **fixed**: the policy writes no block for it (a `@tc_ingress` or `@tc_egress` block for the zone is a compile error) and the analyzer gives it one implied `@tc_ingress`. It has no `@tc_egress`.
 - A handoff zone does nothing else: `services`, `services6`, `masquerade`, `masquerade6`, `snat_remote`, `tunnel`, `tunnel6`, `sockets` and `drop_events` are refused on it, and so is `source_check = on` (the default is off: the device records no address, and what arrives through it comes from other nodes).
 
 ### Semantics
@@ -3010,9 +3010,9 @@ At the device's tc ingress, a packet is **handed** when all of these hold:
 2. its destination is an address `fd` recorded for an endpoint of the named zone (`fwl_ep_addr4` / `fwl_ep_addr6`, filed under that zone's id): the uplink's own address;
 3. the named zone's reverse translation holds a mapping that gives it its destination back (`fwl_nat` / `fwl_nat6`, `nat_type` DNAT), looked up as that reverse looks it up: TCP and UDP by their own 5-tuple, a later fragment with its first fragment's ports (`fwl_frag4` / `fwl_frag6`, § IP fragments); an echo reply (ICMP 0, ICMPv6 129) on ports 0; an IPv4 ICMP error (types 3, 4, 5, 11, 12), not itself a fragment, by the reversed tuple of the datagram it carries, which must be from the error's destination and be TCP, UDP or an echo request, with a whole header of no options and not a later fragment. IPv6 only when the named zone translates IPv6, and no ICMPv6 error: the uplink translates none about a flow it sent on.
 
-A handed packet is given an Ethernet header -- the named zone's endpoint's own MAC (`host_mac` of its address map entry, which `fd` read from the interface) as the destination, so that interface's stack takes the frame as its own, `mac` as the source, the packet's EtherType -- by `bpf_skb_change_head`, and is redirected into that interface's **ingress** (`bpf_redirect` with `BPF_F_INGRESS`). There the named zone's `@tc_ingress` program runs on it as on any frame from the wire: the reverse translation gives the reply its client back and sends it out by the FIB (§ Masquerade, `snat_remote`), where the `@tc_egress` program gives it its frontend. Nothing is translated or judged on the device itself. When the header cannot be added, the packet goes on to the stack, counted `failed`.
+A handed packet is given an Ethernet header (the named zone's endpoint's own MAC (`host_mac` of its address map entry, which `fd` read from the interface) as the destination, so that interface's stack takes the frame as its own, `mac` as the source, the packet's EtherType) by `bpf_skb_change_head`, and is redirected into that interface's **ingress** (`bpf_redirect` with `BPF_F_INGRESS`). There the named zone's `@tc_ingress` program runs on it as on any frame from the wire: the reverse translation gives the reply its client back and sends it out by the FIB (§ Masquerade, `snat_remote`), where the `@tc_egress` program gives it its frontend. Nothing is translated or judged on the device itself. When the header cannot be added, the packet goes on to the stack, counted `failed`.
 
-Everything else goes on to the stack where it arrived, untouched (`TC_ACT_OK`): the device's ordinary traffic, and a packet to the uplink's address at a masquerade port with no mapping -- a pod's own connection to a port of that range on this node. Only a mapping makes a packet the uplink's: handed without one, the packet would reach the stack on the uplink, whose reverse-path filter judges a source it routes through the device.
+Everything else goes on to the stack where it arrived, untouched (`TC_ACT_OK`): the device's ordinary traffic, and a packet to the uplink's address at a masquerade port with no mapping: a pod's own connection to a port of that range on this node. Only a mapping makes a packet the uplink's: handed without one, the packet would reach the stack on the uplink, whose reverse-path filter judges a source it routes through the device.
 
 ### Decisions, and why
 
@@ -3031,13 +3031,13 @@ An ICMPv6 error about a flow the uplink sent on (the uplink translates none, § 
 
 ### What the oracles prove, and what they do not
 
-The interpreter models the program from this section (`interpreter.evaluate_handoff`), never from the C. `BPF_PROG_TEST_RUN` cannot run it: it reads every input as an Ethernet frame, and would not show where a redirect went. So a handoff case runs on a **real L3 device** (`fwl/fwl/handoff_oracle.py`): a node namespace with a TUN device (ARPHRD_NONE, as WireGuard's is) and one veth per `endpoints:` entry, each with a packet socket on its node side. The program is attached to the TUN device's ingress (tcx), the case's datagram is written into the device, and the oracle reports which interface received a frame -- and whether as its own (`PACKET_HOST`) or another host's, which fails the case -- the frame itself, the stats, and, for a packet no interface received, whether the namespace's IP input counter moved (left to the stack) or not (dropped).
+The interpreter models the program from this section (`interpreter.evaluate_handoff`), never from the C. `BPF_PROG_TEST_RUN` cannot run it: it reads every input as an Ethernet frame, and would not show where a redirect went. So a handoff case runs on a **real L3 device** (`fwl/fwl/handoff_oracle.py`): a node namespace with a TUN device (ARPHRD_NONE, as WireGuard's is) and one veth per `endpoints:` entry, each with a packet socket on its node side. The program is attached to the TUN device's ingress (tcx), the case's datagram is written into the device, and the oracle reports which interface received a frame (and whether as its own (`PACKET_HOST`) or another host's, which fails the case), the frame itself, the stats, and, for a packet no interface received, whether the namespace's IP input counter moved (left to the stack) or not (dropped).
 
-`fwl/tests/corpus/48_handoff`: 35 cases -- 10 handed (a TCP reply, an established one, UDP, an ICMP error about the flow, an echo reply, a first fragment, IPv4 on an IPv4-only policy, IPv6 TCP, UDP and echo reply), 16 left to the stack (no mapping, the ports swapped, another source, another protocol, a mapping that restores the source, a pod's address, an address no endpoint holds, an error with no mapping, about another address's datagram, read by its own key, an echo request, IP options, IPv6 with no mapping, an ICMPv6 error, an IPv6 pod's address, IPv6 on an IPv4-only policy) and 9 refusals -- every one on the real device as root with all three oracles agreeing. `fwl/tests/unit/test_handoff.py` holds each refusal to its message (the runner reads no `compile_error_pattern`), and plants defects that must go red in their oracle: an interpreter that hands nothing, hands to any endpoint, takes any mapping, or reads an error by its own key; an object that hands nothing, drops what it should leave, redirects to the interface's egress, addresses the frame to another host, gives it the wrong EtherType, hands to any zone's endpoint (both families), takes any mapping, reads the ports the wrong way round (both families) or an error's datagram the wrong way round, takes an error about another address's datagram, takes any ICMP with a mapping, or hands no IPv6; and, off the corpus, the length check and the oracle's reading of a drop.
+`fwl/tests/corpus/48_handoff`: 35 cases (10 handed (a TCP reply, an established one, UDP, an ICMP error about the flow, an echo reply, a first fragment, IPv4 on an IPv4-only policy, IPv6 TCP, UDP and echo reply), 16 left to the stack (no mapping, the ports swapped, another source, another protocol, a mapping that restores the source, a pod's address, an address no endpoint holds, an error with no mapping, about another address's datagram, read by its own key, an echo request, IP options, IPv6 with no mapping, an ICMPv6 error, an IPv6 pod's address, IPv6 on an IPv4-only policy) and 9 refusals), every one on the real device as root with all three oracles agreeing. `fwl/tests/unit/test_handoff.py` holds each refusal to its message (the runner reads no `compile_error_pattern`), and plants defects that must go red in their oracle: an interpreter that hands nothing, hands to any endpoint, takes any mapping, or reads an error by its own key; an object that hands nothing, drops what it should leave, redirects to the interface's egress, addresses the frame to another host, gives it the wrong EtherType, hands to any zone's endpoint (both families), takes any mapping, reads the ports the wrong way round (both families) or an error's datagram the wrong way round, takes an error about another address's datagram, takes any ICMP with a mapping, or hands no IPv6; and, off the corpus, the length check and the oracle's reading of a drop.
 
 They cannot prove that the uplink then translates the handed reply, that WireGuard delivers it, or the agent's routes on the backend's node. `tests/system/test_wireguard.py` runs both nodes' real `fd` and real WireGuard devices: a NodePort from outside via node A to node B's pod, in both families, answered with nothing but WireGuard on node B's uplink once node A says it hands off, and in the clear before.
 
-## Direct server return -- a NodePort answered by the backend's node
+## Direct server return: a NodePort answered by the backend's node
 
 With `snat_remote` (§ Masquerade) a NodePort or LoadBalancer flow that a node's uplink sends on to a backend on another node leaves from the node's own address, so that the reply comes back through it: every byte of the answer crosses the network twice, the first node holds a mapping and a masquerade port for the flow (4,096 per backend address and port, the ceiling `rig-evidence/FLOW_RATE_2026-08-23.md` measured), and the backend sees the node, not the client. Direct server return sends the client's own packet instead, carrying the frontend it was addressed to; the backend's node gives the reply that frontend as its source and sends it straight to the client.
 
@@ -3072,7 +3072,7 @@ endpoints uplink { services = services source_check = off snat_remote = on dsr =
 allow
 ```
 
-- `dsr = <table>` names a `kind = cidr4` set (no `value`, not written by rules): the backends' addresses -- the nodes whose uplinks read the option, their pod ranges and their own addresses -- that a flow is sent to directly. f-agent writes the nodes that say they read it (`docs/kubernetes.md` § Direct server return); a backend outside the set is reached the `snat_remote` way.
+- `dsr = <table>` names a `kind = cidr4` set (no `value`, not written by rules): the backends' addresses (the nodes whose uplinks read the option, their pod ranges and their own addresses) that a flow is sent to directly. f-agent writes the nodes that say they read it (`docs/kubernetes.md` § Direct server return); a backend outside the set is reached the `snat_remote` way.
 - It needs `snat_remote = on`: it is about the flows that attribute sends on, and a flow it does not take is that attribute's.
 - IPv4 only: an IPv6 flow keeps `snat_remote` (§ Not done in this version), and a `cidr6` set is refused.
 
@@ -3082,22 +3082,22 @@ allow
 
 **Sending, at the zone's `@tc_ingress`.** The Services translation gives the packet its backend and, for a backend that is not local, marks it and remembers the frontend it was addressed to (§ Masquerade). Once the rules pass it, a packet whose backend address the `dsr` set covers is not given the zone's address:
 
-1. a fragment of a UDP datagram -- first or later -- goes the `snat_remote` way, counted `snat`: a datagram's fragments must all go one way, and a later fragment has no ports for the backend's node to read;
-2. a TCP SYN without ACK, and every whole UDP datagram, gains the option: TCP needs it once, since the backend's node then holds the flow; UDP has no first packet that says it is one. A packet that 8 more bytes would not let through the route's MTU (`bpf_fib_lookup` with the longer length, `BPF_FIB_LKUP_RET_FRAG_NEEDED`), or that the kernel cannot grow (`bpf_skb_adjust_room` at the network header), is not sent this way: a datagram goes the `snat_remote` way (`snat`), a SYN is dropped (`dropped`) -- only a SYN that carries data (TCP Fast Open) can be that large, and its retry without data fits;
+1. a fragment of a UDP datagram (first or later) goes the `snat_remote` way, counted `snat`: a datagram's fragments must all go one way, and a later fragment has no ports for the backend's node to read;
+2. a TCP SYN without ACK, and every whole UDP datagram, gains the option: TCP needs it once, since the backend's node then holds the flow; UDP has no first packet that says it is one. A packet that 8 more bytes would not let through the route's MTU (`bpf_fib_lookup` with the longer length, `BPF_FIB_LKUP_RET_FRAG_NEEDED`), or that the kernel cannot grow (`bpf_skb_adjust_room` at the network header), is not sent this way: a datagram goes the `snat_remote` way (`snat`), a SYN is dropped (`dropped`): only a SYN that carries data (TCP Fast Open) can be that large, and its retry without data fits;
 3. every other packet of the flow (a later TCP segment) is sent as it is;
-4. each is then sent on by the FIB as `snat_remote` sends one -- the route, the TTL one less, the next hop's MACs, `bpf_redirect` -- with the client's own source address, counted `sent` (and `option` when it gained one). With no route it is the stack's.
+4. each is then sent on by the FIB as `snat_remote` sends one (the route, the TTL one less, the next hop's MACs, `bpf_redirect`) with the client's own source address, counted `sent` (and `option` when it gained one). With no route it is the stack's.
 
 No mapping is claimed and nothing is written to conntrack for such a flow: it never comes back. The Services translation's own reverse entry is written as for any flow, and lives out its lifetime unused, unless a datagram of the flow went the `snat_remote` way, whose reply then needs it.
 
 **Receiving, at the zone's `@tc_ingress`, before the Services translation.** An untagged IPv4 packet whose header is 7 words long and whose options are exactly this option:
 
-1. is refused -- dropped, counted `refused` -- unless it is a whole TCP or UDP packet, its frontend (the option's address and port, the packet's protocol) is one of this zone's own frontends, and its destination address and port is a backend of that frontend's number here and an address `fd` recorded for a local endpoint (`fwl_ep_addr4`). A frontend whose value carries `+origins` classifies the client first, as the translation would (§ Origins): a source it does not admit is dropped, counted `filtered` in `fwl_svc_stats`. So an option forged by anyone on the network can make a backend answer only as one of its own Service's frontends;
+1. is refused (dropped, counted `refused`) unless it is a whole TCP or UDP packet, its frontend (the option's address and port, the packet's protocol) is one of this zone's own frontends, and its destination address and port is a backend of that frontend's number here and an address `fd` recorded for a local endpoint (`fwl_ep_addr4`). A frontend whose value carries `+origins` classifies the client first, as the translation would (§ Origins): a source it does not admit is dropped, counted `filtered` in `fwl_svc_stats`. So an option forged by anyone on the network can make a backend answer only as one of its own Service's frontends;
 2. records the reply's reverse entry, `fwl_svc_rev` keyed by the reply's 5-tuple (the backend to the client), the frontend as its value and `FWL_SVC_REV_DSR` (2) in its flags, with a lifetime as every reverse entry has one (§ Flow lifetimes): a SYN begins it again, and an entry of the same frontend that still lives is refreshed with what the packet shows; anything else is written anew;
-3. loses the option -- `bpf_skb_adjust_room` takes the 8 bytes out, the header's length, total length and checksum are fixed, and the skb's checksum state follows (`BPF_F_RECOMPUTE_CSUM`) -- and goes on to the rules as the frontend's flow already translated, not through the translation: the rules read the client and the backend, as a `Local` NodePort's do.
+3. loses the option (`bpf_skb_adjust_room` takes the 8 bytes out, the header's length, total length and checksum are fixed, and the skb's checksum state follows (`BPF_F_RECOMPUTE_CSUM`)) and goes on to the rules as the frontend's flow already translated, not through the translation: the rules read the client and the backend, as a `Local` NodePort's do.
 
 A packet with other options, or none, is left to the translation as before.
 
-**The reply.** The zone's `@tc_egress` gives every pass the Services reverse (§ Services): the reply's 5-tuple is a recorded reply, whose entry gives it the frontend as its source, address and port. It is not masqueraded -- its source is now no local endpoint's -- and leaves for the client from this node. An ICMP error about the flow is given the frontend inside and out by the same reverse.
+**The reply.** The zone's `@tc_egress` gives every pass the Services reverse (§ Services): the reply's 5-tuple is a recorded reply, whose entry gives it the frontend as its source, address and port. It is not masqueraded (its source is now no local endpoint's) and leaves for the client from this node. An ICMP error about the flow is given the frontend inside and out by the same reverse.
 
 **The client's later segments.** A TCP segment that opens nothing (not a SYN), addressed to a backend here with no option, whose reversed 5-tuple is a live entry flagged `FWL_SVC_REV_DSR`, refreshes that entry with what it shows (`fin_out`, `rst`): the frontend's node's translation would have, and without it a closed flow would live a day rather than ten seconds. A SYN or a UDP datagram without the option on such a tuple takes it, as a direct flow does in a `snat_remote` zone, which moves no flow to another port (§ Services, "A 4-tuple two flows would share"): the client reached the backend's own address.
 
@@ -3118,13 +3118,13 @@ IPv6 (an extension header would carry the frontend; `snat_remote` serves IPv6); 
 
 ### What the oracles prove, and what they do not
 
-The interpreter models this section (`interpreter.dsr_in`, `dsr_send`, `_svc_direct`), never the C. `fwl/tests/corpus/50_dsr`: 35 cases -- sending (a SYN, a later segment, every UDP datagram, a LoadBalancer address, a backend outside the set, a local backend, a UDP first fragment, the rules dropping it, no zone address, a SYN-ACK), receiving (accepted over TCP, UDP and a LoadBalancer address; refused for no frontend, another Service's backend, a backend on another node, the wrong protocol, a fragment, ICMP; other options and a zone without `dsr` left alone; the rules reading the packet without its option; a live entry refreshed, a SYN beginning it again), the reply and an ICMP error given the frontend, and 5 sequences (a connection from its SYN to its close, a direct SYN taking the tuple, UDP kept alive by its datagrams, a sent connection's option once, a fragmented datagram going one way) -- 31 on BPF as root with all three oracles agreeing, plus 4 refusals. `fwl/tests/unit/test_dsr.py` plants the defects and requires red in the oracle they are in: in the interpreter, no option read, nothing sent directly, any option trusted, no refresh by the client's segments; in the program, no option added, the source translated anyway, the frontend not stashed, port and address swapped, the IHL or the checksum not fixed, a first fragment given the option, every segment given it, the set not asked, no option read, the option left in, the entry unflagged, the option read with port and address swapped, any Service's backend or any node's accepted, any frontend accepted, a fragment's option read, a SYN keeping an entry's state, a live entry rewritten, no refresh by the client's segments. It also sends the option through a real FIB in a namespace: a SYN redirected with its option, the TTL one less and valid checksums; a datagram that would not fit the uplink's MTU with it sent the `snat_remote` way, one that fits carrying it; a SYN that would not fit dropped.
+The interpreter models this section (`interpreter.dsr_in`, `dsr_send`, `_svc_direct`), never the C. `fwl/tests/corpus/50_dsr`: 35 cases (sending (a SYN, a later segment, every UDP datagram, a LoadBalancer address, a backend outside the set, a local backend, a UDP first fragment, the rules dropping it, no zone address, a SYN-ACK), receiving (accepted over TCP, UDP and a LoadBalancer address; refused for no frontend, another Service's backend, a backend on another node, the wrong protocol, a fragment, ICMP; other options and a zone without `dsr` left alone; the rules reading the packet without its option; a live entry refreshed, a SYN beginning it again), the reply and an ICMP error given the frontend, and 5 sequences (a connection from its SYN to its close, a direct SYN taking the tuple, UDP kept alive by its datagrams, a sent connection's option once, a fragmented datagram going one way)), 31 on BPF as root with all three oracles agreeing, plus 4 refusals. `fwl/tests/unit/test_dsr.py` plants the defects and requires red in the oracle they are in: in the interpreter, no option read, nothing sent directly, any option trusted, no refresh by the client's segments; in the program, no option added, the source translated anyway, the frontend not stashed, port and address swapped, the IHL or the checksum not fixed, a first fragment given the option, every segment given it, the set not asked, no option read, the option left in, the entry unflagged, the option read with port and address swapped, any Service's backend or any node's accepted, any frontend accepted, a fragment's option read, a SYN keeping an entry's state, a live entry rewritten, no refresh by the client's segments. It also sends the option through a real FIB in a namespace: a SYN redirected with its option, the TTL one less and valid checksums; a datagram that would not fit the uplink's MTU with it sent the `snat_remote` way, one that fits carrying it; a SYN that would not fit dropped.
 
-They cannot prove that the backend's node delivers the packet, that the reply reaches the client from there, or the agent's tables. `tests/system/test_dsr.py` runs two nodes' real `fd` and a client on one L2: a NodePort answered by node B straight to the client, the client's address seen by the pod, 1 MB with none of it sent by node A, UDP, and the `snat_remote` way once node B is out of the set -- 8/8 under tcx and clsact.
+They cannot prove that the backend's node delivers the packet, that the reply reaches the client from there, or the agent's tables. `tests/system/test_dsr.py` runs two nodes' real `fd` and a client on one L2: a NodePort answered by node B straight to the client, the client's address seen by the pod, 1 MB with none of it sent by node A, UDP, and the `snat_remote` way once node B is out of the set: 8/8 under tcx and clsact.
 
-## XDP NodePort -- a NodePort sent on before the stack sees it
+## XDP NodePort: a NodePort sent on before the stack sees it
 
-Today a NodePort, LoadBalancer or externalIP packet is translated at the uplink's tc hooks: the driver has built an skb, GRO has run, and the packet is one of everything the node's stack receives. Translating a flow whose backend is on another node in XDP instead -- before the skb exists, and sent on from there -- is what Cilium calls NodePort acceleration. f is an XDP-first datapath (the rig forwards with a FIB lookup per packet at 3.87 Mpps at 64 bytes, docs/performance.md), so the part to design is not XDP; it is keeping the one translation the three oracles verify the only translation there is.
+Today a NodePort, LoadBalancer or externalIP packet is translated at the uplink's tc hooks: the driver has built an skb, GRO has run, and the packet is one of everything the node's stack receives. Translating a flow whose backend is on another node in XDP instead (before the skb exists, and sent on from there) is what Cilium calls NodePort acceleration. f is an XDP-first datapath (the rig forwards with a FIB lookup per packet at 3.87 Mpps at 64 bytes, docs/performance.md), so the part to design is not XDP; it is keeping the one translation the three oracles verify the only translation there is.
 
 ### Construct
 
@@ -3134,7 +3134,7 @@ endpoints uplink { services = services source_check = off snat_remote = on dsr =
 
 `accelerate = xdp` (needs `snat_remote`; `off` is the default) gives the zone a third object, `uplink.xdp.bpf.o`, entry `fwl_xdp_accel`, which `fd` attaches to the uplink's XDP hook in driver mode when it attaches the endpoint, and not at all where the driver refuses (generic XDP runs after the skb is built, and would only add work): the tc objects then do everything, exactly as without the attribute. f-agent sets it from `nodeport-acceleration: xdp` in `f-cni-config`. Refused: any other value (`accelerate is xdp or off`), and the attribute without `snat_remote`.
 
-The object is built only where it can be the same work: a zone whose `@tc_egress` block does more than `allow` -- an unconditional `allow` with no modifier, or no rules and an `allow` default; the agent's own, and any FirewallPolicy with no uplink egress block -- gets none, because an XDP send never passes the egress interface's tc hook and those rules would be skipped; nor does a zone whose `@tc_ingress` block is a Tier 2 body, delivers to endpoints (`redirect to`), or is split into a tail-call pipeline, or whose code reads a context field an XDP frame does not have. The manifest's `endpoints.accelerate` says, per zone that asks, whether the object was built and if not why, and `fd` reports that reason for the zone's endpoints.
+The object is built only where it can be the same work: a zone whose `@tc_egress` block does more than `allow` (an unconditional `allow` with no modifier, or no rules and an `allow` default; the agent's own, and any FirewallPolicy with no uplink egress block) gets none, because an XDP send never passes the egress interface's tc hook and those rules would be skipped; nor does a zone whose `@tc_ingress` block is a Tier 2 body, delivers to endpoints (`redirect to`), or is split into a tail-call pipeline, or whose code reads a context field an XDP frame does not have. The manifest's `endpoints.accelerate` says, per zone that asks, whether the object was built and if not why, and `fd` reports that reason for the zone's endpoints.
 
 ### The object
 
@@ -3144,17 +3144,17 @@ Its C is the zone's own `@tc_ingress` source, emitted by the same emitter from t
 - the zone's egress Services reverse and masquerade (`fwl_svc_out`, `fwl_masq_out`) beside it, run on a packet the ingress code sends back out of the uplink, as the egress hook a tc redirect passes through runs them;
 - a look in front of all of it.
 
-Its maps are the `@tc_ingress` object's own: in a bundle the same names, pinned by name, so `fd` loads both onto one kernel map of each -- counters, the zone's address slot, the Services and NAT state, conntrack.
+Its maps are the `@tc_ingress` object's own: in a bundle the same names, pinned by name, so `fd` loads both onto one kernel map of each: counters, the zone's address slot, the Services and NAT state, conntrack.
 
 ### Semantics
 
-The object takes a packet only where the whole of what the tc objects would do to it is known to end in a send back out of the uplink; everything else is `XDP_PASS`, untouched, and the tc objects run on it as they would without the object. The decision is made **before anything is written**: a look (`fwl_xa_peek`) that reads and never writes, in the order the ingress code decides --
+The object takes a packet only where the whole of what the tc objects would do to it is known to end in a send back out of the uplink; everything else is `XDP_PASS`, untouched, and the tc objects run on it as they would without the object. The decision is made **before anything is written**: a look (`fwl_xa_peek`) that reads and never writes, in the order the ingress code decides:
 
 1. **Shape.** Untagged IPv4 TCP or UDP with no options, not a fragment, its ports (and TCP's flags) in the frame, a TTL above 1.
-2. **A reply** (`fwl_nat` holds a mapping for the tuple, the masquerade reverse's first question): taken when the mapping is a `snat_remote` flow's (DNAT) to a client that is no local endpoint, and the FIB, asked as the send will ask it (the backend's address to the client's), answers with a neighbour on the interface the packet came in on. Any other mapping -- a pod's masquerade reply, above all -- is passed.
-3. **A frontend's flow**: no reverse entry under the tuple (a hairpin's reply), a frontend of the zone (`svc_map`) without ClientIP affinity or origins, a backend -- the one the flow has (`fwl_svc_fwd`, still a backend, not ended: `fwl_svc_alive`, `fwl_svc_over`) or else the one the selection picks (`fwl_svc_select`), the very functions the translation calls on the same maps -- that is not the client (a hairpin) and not a local endpoint; then the source the send will have (the zone's address under `snat`, which must be set; the client's for a backend in the `dsr` set), the length (8 more for a packet that gains the DSR option: a SYN, a UDP datagram), and the FIB's answer for them: a neighbour on the same interface.
+2. **A reply** (`fwl_nat` holds a mapping for the tuple, the masquerade reverse's first question): taken when the mapping is a `snat_remote` flow's (DNAT) to a client that is no local endpoint, and the FIB, asked as the send will ask it (the backend's address to the client's), answers with a neighbour on the interface the packet came in on. Any other mapping (a pod's masquerade reply, above all) is passed.
+3. **A frontend's flow**: no reverse entry under the tuple (a hairpin's reply), a frontend of the zone (`svc_map`) without ClientIP affinity or origins, a backend (the one the flow has (`fwl_svc_fwd`, still a backend, not ended: `fwl_svc_alive`, `fwl_svc_over`) or else the one the selection picks (`fwl_svc_select`), the very functions the translation calls on the same maps) that is not the client (a hairpin) and not a local endpoint; then the source the send will have (the zone's address under `snat`, which must be set; the client's for a backend in the `dsr` set), the length (8 more for a packet that gains the DSR option: a SYN, a UDP datagram), and the FIB's answer for them: a neighbour on the same interface.
 
-A taken packet then runs the ingress code -- the masquerade reverse, the DSR option's read, the Services translation, the zone's rules, conntrack as the rules create it, the send -- whose send returns `XDP_TX`; the egress code runs on the sent frame, and the object returns `XDP_TX`, or `XDP_DROP` where the rules, a refusal or the egress code dropped it. What the look has read could change between the look and the work, on another CPU (a table write, a flow's first packet on two CPUs at once): a taken packet whose work then does not end in a send is handed to the stack as the work left it, and counted `fallback`.
+A taken packet then runs the ingress code (the masquerade reverse, the DSR option's read, the Services translation, the zone's rules, conntrack as the rules create it, the send), whose send returns `XDP_TX`; the egress code runs on the sent frame, and the object returns `XDP_TX`, or `XDP_DROP` where the rules, a refusal or the egress code dropped it. What the look has read could change between the look and the work, on another CPU (a table write, a flow's first packet on two CPUs at once): a taken packet whose work then does not end in a send is handed to the stack as the work left it, and counted `fallback`.
 
 **The changes from the design as approved** (2026-12-04, "designed, not built"), each found while building it:
 
@@ -3167,13 +3167,13 @@ A taken packet then runs the ingress code -- the masquerade reverse, the DSR opt
 
 ### Stats and the `.pkt` additions
 
-`fwl_xdp_stats` (per-CPU, shared, POLICY lifetime): `forwarded` (a frontend's flow sent on), `replied` (a reply sent back), `passed` (left to the tc objects), `dropped`, `fallback`. A `.pkt` case (and a sequence step) takes `expected.xdp`: what the zone's XDP object did with the packet in the oracle's routed world -- `tx`, `pass` or `drop`.
+`fwl_xdp_stats` (per-CPU, shared, POLICY lifetime): `forwarded` (a frontend's flow sent on), `replied` (a reply sent back), `passed` (left to the tc objects), `dropped`, `fallback`. A `.pkt` case (and a sequence step) takes `expected.xdp`: what the zone's XDP object did with the packet in the oracle's routed world: `tx`, `pass` or `drop`.
 
 ### What the oracles prove
 
-The property is equivalence: for every packet and state, **the XDP object followed (on `XDP_PASS`) by the tc ingress object leaves the packet, the verdict, the maps and the tallies exactly as the tc ingress object alone does**, the send standing for the tc path's redirect, and the egress object run after a redirect in both. The oracles' own world has no route, where the object would take nothing, so the XDP oracle (`fwl/fwl/accel_oracle.py`) builds the world where it does take: a private network namespace whose uplink, one end of a veth pair, has a default route through a gateway with a permanent neighbour entry, and forwarding on. Each case runs there twice, on objects loaded fresh and seeded the same way: the tc chain (`@tc_ingress` on that uplink; on a redirect, `@tc_egress` on the frame) and the XDP chain (the XDP object on the `@tc_ingress` object's maps; on `XDP_PASS`, the tc chain on the frame it left). Verdict, frame, the Services flow maps, `fwl_nat`, conntrack, every tally and the rule counters must agree, step by step; and `expected.xdp`, where a case states it, must be what the object did -- which is what fails an object that takes nothing, and one that takes a packet whose work then does not end in a send (`fallback`, which no case expects: the tc objects' second pass over such a packet often agrees).
+The property is equivalence: for every packet and state, **the XDP object followed (on `XDP_PASS`) by the tc ingress object leaves the packet, the verdict, the maps and the tallies exactly as the tc ingress object alone does**, the send standing for the tc path's redirect, and the egress object run after a redirect in both. The oracles' own world has no route, where the object would take nothing, so the XDP oracle (`fwl/fwl/accel_oracle.py`) builds the world where it does take: a private network namespace whose uplink, one end of a veth pair, has a default route through a gateway with a permanent neighbour entry, and forwarding on. Each case runs there twice, on objects loaded fresh and seeded the same way: the tc chain (`@tc_ingress` on that uplink; on a redirect, `@tc_egress` on the frame) and the XDP chain (the XDP object on the `@tc_ingress` object's maps; on `XDP_PASS`, the tc chain on the frame it left). Verdict, frame, the Services flow maps, `fwl_nat`, conntrack, every tally and the rule counters must agree, step by step; and `expected.xdp`, where a case states it, must be what the object did, which is what fails an object that takes nothing, and one that takes a packet whose work then does not end in a send (`fallback`, which no case expects: the tc objects' second pass over such a packet often agrees).
 
-Every case of the corpus on the `@tc_ingress` block of a zone with `snat_remote` runs it, built as if the zone asked (`34_masquerade`, `38_services6`, `39_masquerade6`, `40_origins`, `43_fragments`, `46_encrypted_uplink`, `50_dsr`: 69 cases, 16 steps sent at XDP), and `fwl/tests/corpus/53_xdp_nodeport`: 25 cases -- sent at XDP (a SYN, a UDP datagram with and without a checksum, a reply, a DSR SYN with its option, a DSR later segment, past the rules), dropped there (the rules), left to tc (a local backend, a local pod's reply, no frontend, TTL 1, a first fragment, ICMP, no zone address, affinity, origins, an incoming DSR option, an egress block that could drop), refused (no `snat_remote`, another value), and 4 sequences (a connection SYN to FIN, every packet and reply at XDP; a backend that moves here; a remembered local backend kept when a remote one joins; a UDP flow's backend kept). `fwl/tests/unit/test_xdp_nodeport.py` plants twelve defects and requires the XDP oracle red: a look that takes everything, the rules skipped, the remembered backend ignored, a checksum half left out, a UDP checksum of 0 rewritten, the egress code skipped, an egress block that drops ignored, a look that writes, any TTL let through, the DSR option's room made without moving the headers, an object that takes nothing; and holds the tc objects byte-identical with and without the attribute.
+Every case of the corpus on the `@tc_ingress` block of a zone with `snat_remote` runs it, built as if the zone asked (`34_masquerade`, `38_services6`, `39_masquerade6`, `40_origins`, `43_fragments`, `46_encrypted_uplink`, `50_dsr`: 69 cases, 16 steps sent at XDP), and `fwl/tests/corpus/53_xdp_nodeport`: 25 cases: sent at XDP (a SYN, a UDP datagram with and without a checksum, a reply, a DSR SYN with its option, a DSR later segment, past the rules), dropped there (the rules), left to tc (a local backend, a local pod's reply, no frontend, TTL 1, a first fragment, ICMP, no zone address, affinity, origins, an incoming DSR option, an egress block that could drop), refused (no `snat_remote`, another value), and 4 sequences (a connection SYN to FIN, every packet and reply at XDP; a backend that moves here; a remembered local backend kept when a remote one joins; a UDP flow's backend kept). `fwl/tests/unit/test_xdp_nodeport.py` plants twelve defects and requires the XDP oracle red: a look that takes everything, the rules skipped, the remembered backend ignored, a checksum half left out, a UDP checksum of 0 rewritten, the egress code skipped, an egress block that drops ignored, a look that writes, any TTL let through, the DSR option's room made without moving the headers, an object that takes nothing; and holds the tc objects byte-identical with and without the attribute.
 
 They cannot prove what a driver does with the frame. `tests/system/test_xdp_nodeport.py` runs two nodes' real `fd` and a client in namespaces, under `snat` and `dsr`: node A's uplink carries the object in driver mode and node B's falls back (its peer runs no XDP program); a fetch, 1 MB and UDP are answered with node A's tally moving and nothing falling back; a reload into an uplink egress rule takes the object off and the tc objects answer; a reload back puts it on; a detach takes it off.
 
@@ -3181,9 +3181,9 @@ They cannot prove what a driver does with the frame. `tests/system/test_xdp_node
 
 IPv6 (the same over `services6`); a frontend with ClientIP affinity or origins; a send by another interface than the uplink; a veth whose senders leave their checksum to hardware. An ICMP error about a flow is the tc objects' in every case.
 
-## Drop events -- why a pod's packet was dropped
+## Drop events: why a pod's packet was dropped
 
-A counter says how many packets a policy dropped; it cannot say whose. An endpoints zone declared with `drop_events` has its tc programs record each packet a rule or the zone's default drops, with the rule, the program and the packet, into one ring buffer for the bundle, so a consumer -- `fd`, and through it f-agent on a Kubernetes node -- can say which pod's packet to which pod was refused, by what. The log action (§ 6.8) is not this: it is a rule of its own, evaluated beside the drop, and its record names neither the hook nor an IPv6 address.
+A counter says how many packets a policy dropped; it cannot say whose. An endpoints zone declared with `drop_events` has its tc programs record each packet a rule or the zone's default drops, with the rule, the program and the packet, into one ring buffer for the bundle, so a consumer (`fd`, and through it f-agent on a Kubernetes node) can say which pod's packet to which pod was refused, by what. The log action (§ 6.8) is not this: it is a rule of its own, evaluated beside the drop, and its record names neither the hook nor an IPv6 address.
 
 ### Construct
 
@@ -3199,7 +3199,7 @@ endpoints pods { drop_events = off }      # the default: nothing recorded
 
 A packet dropped by a `drop` rule of the zone's `@tc_ingress` or `@tc_egress` block (a `drop ... limited by` rule when it fires), or by the block's `default drop`. Nothing else: the source check's drops (§ Source addresses) have their tally, `fwl_ep_guard`; a Service with no backend, a masquerade refusal and a tunnel's refusals have theirs (`fwl_svc_stats`, `fwl_masq_stats`, `fwl_tun_stats`). A frame that is neither IPv4 nor IPv6 leaves the block before its rules and is never a policy drop.
 
-The record is the packet as the rules saw it -- after a Services translation, so a refused connection to a ClusterIP names the backend the rules judged -- read from the frame by the helper the drop returns through, not from the block's own parse: an IPv6 packet at an IPv4 policy's default is recorded with its IPv6 addresses.
+The record is the packet as the rules saw it (after a Services translation, so a refused connection to a ClusterIP names the backend the rules judged), read from the frame by the helper the drop returns through, not from the block's own parse: an IPv6 packet at an IPv4 policy's default is recorded with its IPv6 addresses.
 
 ### The record (v2)
 
@@ -3223,7 +3223,7 @@ The record is the packet as the rules saw it -- after a Services translation, so
 
 The rule index is the one the manifest's rule table and `fd`'s `rules` give: `(policy_id, zone_id, hook, rule_index)` names a rule of one compilation. The policy id is what makes the index safe to resolve after the fact: `fd` names a record from the running bundle only when the ids agree (`policy_match`: `match`, `differs`, or `unknown` when either side has none), so a reload between a drop and its read cannot pin the drop on another policy's rule of the same index. It is a constant stamped into the one shared helper: a recording object is two instructions longer and its stack is unchanged (the 101-policy benchmark's pods' objects: 2,389 to 2,391 and 2,420 to 2,422 instructions, verifier stack depth the same); an object that records nothing is byte-identical.
 
-**The rule that decided, for every verdict.** The interpreter reports the rule that decided every packet, not only the dropped ones (`EvalResult.rule`, `decided_by`: a rule, the default, or a stage before the rules), and what the rules read on the way (`evaluate_full(..., trace=[])`: each identity, each table membership, each policy-table pair with the entry that admitted it). The BPF object names a rule only when it drops with drop events on, so `fwl/tests/unit/test_verdict_provenance.py` turns every single-packet tc case of the corpus into one where the deciding rule drops -- that rule rewritten to `drop`, the default to `default drop`, the zone recording -- and requires the object's record to name the rule the interpreter named. The rules before it did not match and still do not; it did and still does. An interpreter naming the next rule, an object recording the next rule, and a flip of a neighbouring rule all go red. This is what `f-agent explain` ([explain.md](explain.md)) rests on when it names the rule that admitted a packet.
+**The rule that decided, for every verdict.** The interpreter reports the rule that decided every packet, not only the dropped ones (`EvalResult.rule`, `decided_by`: a rule, the default, or a stage before the rules), and what the rules read on the way (`evaluate_full(..., trace=[])`: each identity, each table membership, each policy-table pair with the entry that admitted it). The BPF object names a rule only when it drops with drop events on, so `fwl/tests/unit/test_verdict_provenance.py` turns every single-packet tc case of the corpus into one where the deciding rule drops (that rule rewritten to `drop`, the default to `default drop`, the zone recording) and requires the object's record to name the rule the interpreter named. The rules before it did not match and still do not; it did and still does. An interpreter naming the next rule, an object recording the next rule, and a flip of a neighbouring rule all go red. This is what `f-agent explain` ([explain.md](explain.md)) rests on when it names the rule that admitted a packet.
 
 ### The rate, and the tally
 
@@ -3239,11 +3239,11 @@ A zone without the attribute (or with `off`) emits exactly what it did before th
 
 ### What the oracles prove, and what they do not
 
-The interpreter models the record from the packet's fields and the window as a clock moved by `advance`; the BPF oracle reads the ring and the tally after each run, and resolves the zone through the compilation's own table. `fwl/tests/unit/test_drop_events.py` plants the defects -- an object that records nothing, one naming the next rule, the wrong hook, the ports at the wrong offset, IPv6 addresses cut short, a window that never reopens, a record counted as suppressed, a model without the rate -- and requires the corpus (`fwl/tests/corpus/42_drop_events`) to go red. A ring filling up (`lost`) is not reachable from one test run.
+The interpreter models the record from the packet's fields and the window as a clock moved by `advance`; the BPF oracle reads the ring and the tally after each run, and resolves the zone through the compilation's own table. `fwl/tests/unit/test_drop_events.py` plants the defects (an object that records nothing, one naming the next rule, the wrong hook, the ports at the wrong offset, IPv6 addresses cut short, a window that never reopens, a record counted as suppressed, a model without the rate) and requires the corpus (`fwl/tests/corpus/42_drop_events`) to go red. A ring filling up (`lost`) is not reachable from one test run.
 
-## Flow records -- which connections pods make
+## Flow records: which connections pods make
 
-A drop event says what a policy refused; a flow record says what it allowed. An endpoints zone declared with `flow_records` has its tc programs record each flow a rule or the zone's `default allow` admits, **once, as the flow opens**: the packet whose admission makes the flow's conntrack entry. A later packet of the flow, either way, reads `established` and never reaches the insert, so an established flow costs nothing -- not a call, not a map access. The cost is per new flow, which is the cost model of the per-flow record (`flow.<field>`): the map operation is cheap, the allocation is not, and only a new flow allocates.
+A drop event says what a policy refused; a flow record says what it allowed. An endpoints zone declared with `flow_records` has its tc programs record each flow a rule or the zone's `default allow` admits, **once, as the flow opens**: the packet whose admission makes the flow's conntrack entry. A later packet of the flow, either way, reads `established` and never reaches the insert, so an established flow costs nothing: not a call, not a map access. The cost is per new flow, which is the cost model of the per-flow record (`flow.<field>`): the map operation is cheap, the allocation is not, and only a new flow allocates.
 
 ### Construct
 
@@ -3257,15 +3257,15 @@ endpoints pods { flow_records = off }                 # the default: nothing rec
 
 ### What is recorded
 
-A flow is recorded where a block of the zone admits a packet of a NEW flow -- an `allow` rule (a rate-limited one when it fires), a `redirect to <endpoints zone>` delivery, or the block's `default allow` -- and that admission inserts the flow's forward 5-tuple into `conntrack` (`conntrack6` for IPv6, in a block that tracks IPv6). The insert is `BPF_NOEXIST`: the record rides on the insert making the entry, so it is made exactly once per flow and node. Not recorded: a packet of a tracked flow, forward or reply (`established`); an ICMP error about one (`related`); a TCP segment with no SYN for an untracked flow (`invalid`: admitted by a `default allow`, but no entry is made); a frame that is neither IPv4 nor IPv6; an IPv6 packet in a block that tracks no IPv6. A flow between two endpoints of one node is recorded once, by the block that admitted it (the sender's `@tc_ingress`): the receiver's `@tc_egress` reads it established, because conntrack is the node's one map.
+A flow is recorded where a block of the zone admits a packet of a NEW flow (an `allow` rule (a rate-limited one when it fires), a `redirect to <endpoints zone>` delivery, or the block's `default allow`), and that admission inserts the flow's forward 5-tuple into `conntrack` (`conntrack6` for IPv6, in a block that tracks IPv6). The insert is `BPF_NOEXIST`: the record rides on the insert making the entry, so it is made exactly once per flow and node. Not recorded: a packet of a tracked flow, forward or reply (`established`); an ICMP error about one (`related`); a TCP segment with no SYN for an untracked flow (`invalid`: admitted by a `default allow`, but no entry is made); a frame that is neither IPv4 nor IPv6; an IPv6 packet in a block that tracks no IPv6. A flow between two endpoints of one node is recorded once, by the block that admitted it (the sender's `@tc_ingress`): the receiver's `@tc_egress` reads it established, because conntrack is the node's one map.
 
-The record is the packet as the rules saw it, read from the frame by the helper -- after a Services translation, so a flow to a ClusterIP names the backend the rules judged. **The Service** is recorded beside it: in an object whose zone translates (`services`, `services6`), the helper looks the record's reply tuple up in the translation's reverse map (`fwl_svc_rev`, `fwl_svc6_rev`), and an entry there that is not a hairpin's gives the frontend the client addressed. One lookup per recorded flow, in a per-CPU key slot (`fwl_flow_key`), never on any other packet. A NodePort flow translated at the uplink is recorded at the backend's `@tc_egress` with the NodePort as its Service.
+The record is the packet as the rules saw it, read from the frame by the helper, after a Services translation, so a flow to a ClusterIP names the backend the rules judged. **The Service** is recorded beside it: in an object whose zone translates (`services`, `services6`), the helper looks the record's reply tuple up in the translation's reverse map (`fwl_svc_rev`, `fwl_svc6_rev`), and an entry there that is not a hairpin's gives the frontend the client addressed. One lookup per recorded flow, in a per-CPU key slot (`fwl_flow_key`), never on any other packet. A NodePort flow translated at the uplink is recorded at the backend's `@tc_egress` with the NodePort as its Service.
 
 ### The sample, the rate and the tally
 
-**The sample first.** `flow_sample = N` keeps a flow whose tuple hashes to 0 modulo N (`flow_abi.sample_hash`): MurmurHash3's finaliser over 32-bit words -- the source address's bytes as the frame carries them, four at a time, each read little-endian; the destination's likewise; `src_port << 16 | dst_port` (0 unless TCP or UDP and the transport header is there); the protocol number -- from the seed `0x2F1E3D4C`. The hash is of the tuple, not of the node, so a flow sampled on one node is sampled on every node that sees it: both ends of a sampled connection between two nodes are recorded. A flow the sample leaves out is counted `unsampled` and spends nothing of the rate.
+**The sample first.** `flow_sample = N` keeps a flow whose tuple hashes to 0 modulo N (`flow_abi.sample_hash`): MurmurHash3's finaliser over 32-bit words (the source address's bytes as the frame carries them, four at a time, each read little-endian; the destination's likewise; `src_port << 16 | dst_port` (0 unless TCP or UDP and the transport header is there); the protocol number) from the seed `0x2F1E3D4C`. The hash is of the tuple, not of the node, so a flow sampled on one node is sampled on every node that sees it: both ends of a sampled connection between two nodes are recorded. A flow the sample leaves out is counted `unsampled` and spends nothing of the rate.
 
-**Then the rate.** One window for the node (`fwl_flow_rl`, shared by every recording program), as for drop events: it opens at the first sampled flow after the last one closed, lasts a second, and holds the rate's records; a flow past them is admitted all the same and counted `suppressed`. The ring (`fwl_flow_events`) is 256 KiB, about 2500 records; a record it has no room for is counted `lost`. `fwl_flow_stats` (per-CPU) counts `recorded`, `suppressed`, `lost` and `unsampled`, so the four add up to every flow the recording zones opened -- a new-connection rate whatever the sample and the rate.
+**Then the rate.** One window for the node (`fwl_flow_rl`, shared by every recording program), as for drop events: it opens at the first sampled flow after the last one closed, lasts a second, and holds the rate's records; a flow past them is admitted all the same and counted `suppressed`. The ring (`fwl_flow_events`) is 256 KiB, about 2500 records; a record it has no room for is counted `lost`. `fwl_flow_stats` (per-CPU) counts `recorded`, `suppressed`, `lost` and `unsampled`, so the four add up to every flow the recording zones opened: a new-connection rate whatever the sample and the rate.
 
 ### The record (v1)
 
@@ -3305,7 +3305,7 @@ A zone without the attribute (or with `off`) emits exactly what it did before th
 
 ### What the oracles prove, and what they do not
 
-The interpreter models the record from the conntrack table's own insert (`ConntrackTable.create` says whether it made the entry), the packet's fields, the Services state the translation left, the sample's hash (`flow_abi.sample_hash`, written apart from the C) and the window as a clock moved by `advance`; the BPF oracle reads the ring and the tally after each run. `fwl/tests/corpus/50_flow_records` (39 cases) covers a rule's and the default's admission, established and reply packets, a drop, an invalid segment, both hooks, IPv6 (and an IPv6 packet in a block that tracks none), UDP, ICMP, a rate-limited allow, a split block, a non-IP frame, Services (TCP, UDP, IPv6, and a direct flow to a backend that names none), the sample both ways and before the rate, the rate, and twelve refusals. `fwl/tests/unit/test_flow_records.py` plants the defects -- an object or a model that records nothing, one recording every admitted packet rather than every opened flow, the next rule named (both oracles), another policy id, a window that never reopens, a record counted as suppressed, a model or an object without the rate, without the sample, with another seed or the ports' word in the wrong order, without the Service, the reverse key's ports swapped, the wrong hook, the ports at the wrong offset, IPv6 addresses cut short -- and requires the corpus to go red; it also compiles the C hash for the host and holds it to the Python. A ring filling up (`lost`) is not reachable from one test run.
+The interpreter models the record from the conntrack table's own insert (`ConntrackTable.create` says whether it made the entry), the packet's fields, the Services state the translation left, the sample's hash (`flow_abi.sample_hash`, written apart from the C) and the window as a clock moved by `advance`; the BPF oracle reads the ring and the tally after each run. `fwl/tests/corpus/50_flow_records` (39 cases) covers a rule's and the default's admission, established and reply packets, a drop, an invalid segment, both hooks, IPv6 (and an IPv6 packet in a block that tracks none), UDP, ICMP, a rate-limited allow, a split block, a non-IP frame, Services (TCP, UDP, IPv6, and a direct flow to a backend that names none), the sample both ways and before the rate, the rate, and twelve refusals. `fwl/tests/unit/test_flow_records.py` plants the defects (an object or a model that records nothing, one recording every admitted packet rather than every opened flow, the next rule named (both oracles), another policy id, a window that never reopens, a record counted as suppressed, a model or an object without the rate, without the sample, with another seed or the ports' word in the wrong order, without the Service, the reverse key's ports swapped, the wrong hook, the ports at the wrong offset, IPv6 addresses cut short) and requires the corpus to go red; it also compiles the C hash for the host and holds it to the Python. A ring filling up (`lost`) is not reachable from one test run.
 
 ## Compilation
 
@@ -3327,7 +3327,7 @@ The strict-superset guarantee holds: a v0.2-shaped program emits
 exactly the v0.2 code (no ICMP branch, no extra flag reads), so its
 behaviour on every packet is unchanged.
 
-## Open question — the non-IP early-out has no `is_v4_frame` companion
+## Open question: the non-IP early-out has no `is_v4_frame` companion
 
 **Status: needs a product decision, not a test.** Recorded here rather than left in a hunt transcript because it is a question about what the language should MEAN, and nothing in the harness can settle it.
 
@@ -3339,38 +3339,38 @@ if (!v4_ok && !v6_ok && !is_v6_frame) return XDP_PASS;
 
 `is_v6_frame` is set from the EtherType alone (`0x86DD`), so a frame that CLAIMS IPv6 and is too short to hold an IPv6 header still reaches the rules and the program's default action. That exclusion was added deliberately: an IPv6 frame is IP, and `default drop` has to deny it even in a program with no v6 parse path (verified on the wire, `tests/system/hw/l1_13_ipv6_activation.sh`).
 
-**There is no `is_v4_frame`.** A frame whose EtherType is `0x0800` and whose payload is shorter than 20 bytes sets neither `v4_ok` (the bounds check fails) nor `is_v6_frame`, so it takes the early-out and returns `XDP_PASS` — **through a policy whose own tail rule is `drop`.** `fwl/examples/dogfood_v02.fw` has exactly that shape.
+**There is no `is_v4_frame`.** A frame whose EtherType is `0x0800` and whose payload is shorter than 20 bytes sets neither `v4_ok` (the bounds check fails) nor `is_v6_frame`, so it takes the early-out and returns `XDP_PASS`, **through a policy whose own tail rule is `drop`.** `fwl/examples/dogfood_v02.fw` has exactly that shape.
 
-Both oracles agree the frame passes, and both are right about the program as written; the disagreement is between the program and its stated intent, which is why no differential run can ever see it. The reproducer is `f-knowlege-base/corpus/from_hunt/2026-08-15_dogfood_v02_truncated_v4/truncated_v4_ethertype_only.pkt`, declared KNOWN_RED against `finding/2026-08-15-dogfood-v02-truncated-v4-frame-bypasses-drop-default`, and it asserts the SYMMETRIC behaviour — so the day the decision below goes the other way, that declaration goes stale and the corpus reports it.
+Both oracles agree the frame passes, and both are right about the program as written; the disagreement is between the program and its stated intent, which is why no differential run can ever see it. The reproducer is `f-knowlege-base/corpus/from_hunt/2026-08-15_dogfood_v02_truncated_v4/truncated_v4_ethertype_only.pkt`, declared KNOWN_RED against `finding/2026-08-15-dogfood-v02-truncated-v4-frame-bypasses-drop-default`, and it asserts the SYMMETRIC behaviour, so the day the decision below goes the other way, that declaration goes stale and the corpus reports it.
 
 Three answers are defensible and the choice is the owner's:
 
 1. **Symmetry.** Emit an `is_v4_frame` bit the same way, making the gate `!v4_ok && !v6_ok && !is_v6_frame && !is_v4_frame`, and mirror it in `interpreter._non_ip_early_out`. A frame claiming to be IP reaches the default action whether or not it parses. This is what the reproducer asserts.
-2. **Neither.** Drop the `is_v6_frame` exclusion too, so an unparseable frame is treated as non-IP regardless of EtherType. Consistent, and it reopens the v0.2 soak's Incident #3 — IPv6 walking through `default drop` — so it needs the wire test above to be re-argued, not merely re-run.
+2. **Neither.** Drop the `is_v6_frame` exclusion too, so an unparseable frame is treated as non-IP regardless of EtherType. Consistent, and it reopens the v0.2 soak's Incident #3 (IPv6 walking through `default drop`), so it needs the wire test above to be re-argued, not merely re-run.
 3. **Status quo, stated.** Keep the asymmetry and write it into this spec as intended behaviour: a truncated v4 frame is not an IPv4 packet and the stack may have it. Then the reproducer is a MISS rather than a finding, and both it and the finding are deleted.
 
 What is not defensible is leaving it undecided in the emitter and undocumented here, which is where it has been since v0.2.
 
 ## What Is Not in v0.4
 
-- No symbolic names for ICMP types/codes (`echo_request`, `unreachable`)
-  — v0.4 matches on the numeric byte only. Named constants are a future
+- No symbolic names for ICMP types/codes (`echo_request`, `unreachable`):
+  v0.4 matches on the numeric byte only. Named constants are a future
   ergonomics item.
-- No ICMP `id`/`sequence` field matching — only `type` and `code`.
-- No extension-header chasing for ICMPv6 — a packet behind an extension header has no readable `pkt.icmp6.*` (same conservatism as v0.2 L4 fields), except, in a tc block, a lone fragment header (§ IP fragments, "The rules").
+- No ICMP `id`/`sequence` field matching; only `type` and `code`.
+- No extension-header chasing for ICMPv6: a packet behind an extension header has no readable `pkt.icmp6.*` (same conservatism as v0.2 L4 fields), except, in a tc block, a lone fragment header (§ IP fragments, "The rules").
 - No `per=` rate-limit bucket keyed on ICMP type/code.
 - QinQ inner-tag parsing (only the outer tag is exposed).
 - The DEI bit as a readable field.
 - VLAN rewriting / pushing / popping (read-only matching only).
 - `0x88A8` TPID recognition (only `0x8100` triggers VLAN parsing).
-- **IPv6 conntrack in a program that does not parse IPv6** — such a
+- **IPv6 conntrack in a program that does not parse IPv6**: such a
   program's IPv6 packets read `new` and create no entry; one that
   parses IPv6 tracks it in `conntrack6` (§ Conntrack). There is no
   IPv6 NAT, and the egress tracker of § 6.9 tracks IPv4 only.
-- **Conntrack on fragments** in an `@xdp` block — no special handling; only the first fragment carries the L4 header that the 5-tuple needs. A tc block reads a later fragment with its first fragment's ports when its rules admitted that one (§ IP fragments, "The rules").
-- **Configurable UDP/TCP conntrack timeouts in the language** — timeouts
+- **Conntrack on fragments** in an `@xdp` block: no special handling; only the first fragment carries the L4 header that the 5-tuple needs. A tc block reads a later fragment with its first fragment's ports when its rules admitted that one (§ IP fragments, "The rules").
+- **Configurable UDP/TCP conntrack timeouts in the language**: timeouts
   live in the daemon (`fd.yaml`) and its GC, not the `.fw` surface.
-- **ICMP-error translation for IPv6 / ICMPv6** — RFC 5508 covers IPv4
+- **ICMP-error translation for IPv6 / ICMPv6**: RFC 5508 covers IPv4
   only here, as all of v0.4's NAT and conntrack do.
 - **Rewriting the embedded transport checksum.** An ICMP error carries
   8 bytes of the transport header, so that header's checksum covers a
