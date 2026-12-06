@@ -1,0 +1,748 @@
+/// @file policy_builder.cc
+/// @brief Builder rows to FWL and back. See policy_builder.h.
+
+#include "adapters/fw/policy_builder.h"
+
+#include <algorithm>
+#include <cctype>
+#include <format>
+#include <utility>
+
+#include "f/policy/edit.h"
+
+namespace einheit::adapters::fw {
+namespace {
+
+using json = nlohmann::json;
+namespace policy = ::f::policy;
+
+auto SplitLines(std::string_view doc) -> std::vector<std::string> {
+  std::vector<std::string> out;
+  size_t at = 0;
+  while (at <= doc.size()) {
+    const auto nl = doc.find('\n', at);
+    if (nl == std::string_view::npos) {
+      if (at < doc.size()) out.emplace_back(doc.substr(at));
+      break;
+    }
+    out.emplace_back(doc.substr(at, nl - at));
+    at = nl + 1;
+  }
+  return out;
+}
+
+auto Join(const std::vector<std::string>& lines) -> std::string {
+  std::string out;
+  for (const auto& l : lines) {
+    out += l;
+    out.push_back('\n');
+  }
+  return out;
+}
+
+auto Trim(std::string_view s) -> std::string_view {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) {
+    s.remove_prefix(1);
+  }
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' ||
+                        s.back() == '\r')) {
+    s.remove_suffix(1);
+  }
+  return s;
+}
+
+auto IsName(std::string_view s) -> bool {
+  if (s.empty() || std::isdigit(static_cast<unsigned char>(s[0])) != 0) {
+    return false;
+  }
+  return std::all_of(s.begin(), s.end(), [](unsigned char c) {
+    return std::isalnum(c) != 0 || c == '_';
+  });
+}
+
+auto IsNumber(std::string_view s) -> bool {
+  return !s.empty() && s.size() <= 7 &&
+         std::all_of(s.begin(), s.end(), [](unsigned char c) {
+           return std::isdigit(c) != 0;
+         });
+}
+
+// An IPv4 address, optionally with a prefix length. Deliberately
+// strict: what the form holds must be what the compiler will read.
+auto IsAddress(std::string_view s) -> bool {
+  const auto slash = s.find('/');
+  const auto addr = s.substr(0, slash);
+  if (slash != std::string_view::npos) {
+    const auto len = s.substr(slash + 1);
+    if (!IsNumber(len) || std::stoi(std::string(len)) > 32) return false;
+  }
+  int parts = 0;
+  size_t at = 0;
+  while (at <= addr.size()) {
+    const auto dot = addr.find('.', at);
+    const auto part = addr.substr(
+        at, dot == std::string_view::npos ? std::string_view::npos
+                                          : dot - at);
+    if (!IsNumber(part) || part.size() > 3 ||
+        std::stoi(std::string(part)) > 255) {
+      return false;
+    }
+    ++parts;
+    if (dot == std::string_view::npos) break;
+    at = dot + 1;
+  }
+  return parts == 4;
+}
+
+// What `f::policy` writes for the part of a rule the CLI can say.
+auto CliSpec(const BuilderRule& r) -> policy::RuleSpec {
+  policy::RuleSpec spec;
+  spec.proto = r.proto;
+  spec.from = r.src;
+  spec.to = r.dst;
+  spec.port = r.ports.size() == 1 ? r.ports[0] : 0;
+  return spec;
+}
+
+// True when `set rule` could have been given this rule.
+auto CliCanSay(const BuilderRule& r) -> bool {
+  return (r.action == "allow" || r.action == "drop") &&
+         r.src_table.empty() && r.ports.size() <= 1 && r.limit == 0;
+}
+
+// The condition, in `RuleSpec::Condition`'s order: protocol, source,
+// destination, port.
+auto Condition(const BuilderRule& r) -> std::string {
+  if (r.src_table.empty() && r.ports.size() <= 1) {
+    return CliSpec(r).Condition();
+  }
+  std::vector<std::string> terms;
+  if (!r.proto.empty()) terms.push_back("pkt.proto == " + r.proto);
+  if (!r.src_table.empty()) {
+    terms.push_back("pkt.src_ip in " + r.src_table);
+  } else if (!r.src.empty()) {
+    terms.push_back(std::format(
+        "pkt.src_ip {} {}",
+        r.src.find('/') == std::string::npos ? "==" : "in", r.src));
+  }
+  if (!r.dst.empty()) {
+    terms.push_back(std::format(
+        "pkt.dst_ip {} {}",
+        r.dst.find('/') == std::string::npos ? "==" : "in", r.dst));
+  }
+  if (r.ports.size() == 1) {
+    terms.push_back(std::format("pkt.dst_port == {}", r.ports[0]));
+  } else if (r.ports.size() > 1) {
+    std::string list;
+    for (const int p : r.ports) {
+      list += (list.empty() ? "" : ", ") + std::to_string(p);
+    }
+    terms.push_back("pkt.dst_port in [" + list + "]");
+  }
+  std::string out;
+  for (const auto& t : terms) out += (out.empty() ? "" : " and ") + t;
+  return out;
+}
+
+// One `a op b` term of a condition into `r`; false when it is not one
+// the form holds, or holds already.
+auto TakeTerm(std::string_view term, BuilderRule* r) -> bool {
+  const auto sp1 = term.find(' ');
+  if (sp1 == std::string_view::npos) return false;
+  const auto sp2 = term.find(' ', sp1 + 1);
+  if (sp2 == std::string_view::npos) return false;
+  const auto field = term.substr(0, sp1);
+  const auto op = term.substr(sp1 + 1, sp2 - sp1 - 1);
+  const auto value = term.substr(sp2 + 1);
+  if (field == "pkt.proto") {
+    if (op != "==" || !r->proto.empty()) return false;
+    if (value != "tcp" && value != "udp" && value != "icmp") return false;
+    r->proto = std::string(value);
+    return true;
+  }
+  if (field == "pkt.src_ip") {
+    if (!r->src.empty() || !r->src_table.empty()) return false;
+    if (op == "==" && IsAddress(value) &&
+        value.find('/') == std::string_view::npos) {
+      r->src = std::string(value);
+      return true;
+    }
+    if (op == "in" && IsAddress(value) &&
+        value.find('/') != std::string_view::npos) {
+      r->src = std::string(value);
+      return true;
+    }
+    if (op == "in" && IsName(value)) {
+      r->src_table = std::string(value);
+      return true;
+    }
+    return false;
+  }
+  if (field == "pkt.dst_ip") {
+    if (!r->dst.empty() || !IsAddress(value)) return false;
+    const bool cidr = value.find('/') != std::string_view::npos;
+    if ((op == "==" && cidr) || (op == "in" && !cidr) ||
+        (op != "==" && op != "in")) {
+      return false;
+    }
+    r->dst = std::string(value);
+    return true;
+  }
+  if (field == "pkt.dst_port") {
+    if (!r->ports.empty()) return false;
+    if (op == "==" && IsNumber(value)) {
+      r->ports.push_back(std::stoi(std::string(value)));
+      return true;
+    }
+    if (op == "in" && value.size() > 2 && value.front() == '[' &&
+        value.back() == ']') {
+      auto list = value.substr(1, value.size() - 2);
+      while (!list.empty()) {
+        const auto comma = list.find(", ");
+        const auto item = list.substr(0, comma);
+        if (!IsNumber(item)) return false;
+        r->ports.push_back(std::stoi(std::string(item)));
+        if (comma == std::string_view::npos) break;
+        list = list.substr(comma + 2);
+      }
+      return r->ports.size() > 1;
+    }
+    return false;
+  }
+  return false;
+}
+
+// The comment lines directly above line `at` (0-based), as a range.
+auto CommentAbove(const std::vector<std::string>& lines, size_t at)
+    -> std::pair<size_t, size_t> {
+  size_t first = at;
+  while (first > 0 && Trim(lines[first - 1]).starts_with("#")) --first;
+  return {first, at};
+}
+
+auto CommentText(const std::vector<std::string>& lines, size_t first,
+                 size_t last) -> std::string {
+  std::string out;
+  for (size_t i = first; i < last; ++i) {
+    auto t = Trim(lines[i]);
+    t.remove_prefix(1);
+    if (!out.empty()) out.push_back(' ');
+    out += std::string(Trim(t));
+  }
+  return out;
+}
+
+// A comment as the lines it is written on. One line of prose is one
+// `#` line; a newline in it would start a statement.
+auto CommentLines(std::string_view comment) -> std::vector<std::string> {
+  std::string flat;
+  for (const char c : Trim(comment)) {
+    flat.push_back(c == '\n' || c == '\r' ? ' ' : c);
+  }
+  if (flat.empty()) return {};
+  return {"# " + flat};
+}
+
+struct Located {
+  policy::PolicyView view;
+  std::vector<const policy::Statement*> stmts;
+  /// True when `f::policy` counts statements of a following block as
+  /// this zone's, so its own placement cannot be used.
+  bool foreign_tail = false;
+};
+
+// The first line (1-based) after `zone`'s `@xdp` header that opens
+// another block, or 0 when the zone's block runs to the end.
+//
+// `f::policy` knows `@xdp` blocks only: a `@tc_ingress(...)` block
+// below an `@xdp` one reads to it as more statements of that zone.
+// The builder must not list, number or move those as the zone's.
+auto BlockEnd(std::string_view document, const std::string& zone) -> int {
+  const auto lines = SplitLines(document);
+  bool inside = false;
+  for (size_t i = 0; i < lines.size(); ++i) {
+    const auto t = Trim(lines[i]);
+    if (!t.starts_with("@")) continue;
+    if (inside) return static_cast<int>(i) + 1;
+    auto head = std::string(t.substr(0, t.find('#')));
+    head.erase(std::remove(head.begin(), head.end(), ' '), head.end());
+    if (head == "@xdp(" + zone + ")") inside = true;
+  }
+  return 0;
+}
+
+auto OwnStatements(const policy::PolicyView& view, std::string_view document,
+                   const std::string& zone, bool* foreign)
+    -> std::vector<const policy::Statement*> {
+  const int end = BlockEnd(document, zone);
+  std::vector<const policy::Statement*> out;
+  for (const auto* s : view.InZone(zone)) {
+    if (end != 0 && s->line >= end) {
+      if (foreign != nullptr) *foreign = true;
+      continue;
+    }
+    out.push_back(s);
+  }
+  return out;
+}
+
+auto Locate(std::string_view document, const std::string& zone)
+    -> std::expected<Located, std::string> {
+  Located out;
+  out.view = policy::ReadPolicy(document);
+  if (std::find(out.view.zones.begin(), out.view.zones.end(), zone) ==
+      out.view.zones.end()) {
+    return std::unexpected(
+        std::format("the policy has no `@xdp({})` block", zone));
+  }
+  out.stmts = OwnStatements(out.view, document, zone, &out.foreign_tail);
+  return out;
+}
+
+auto NoSuch(const std::string& zone, size_t n, int index) -> std::string {
+  return std::format("zone '{}' has {} statement(s); there is no {}", zone,
+                     n, index);
+}
+
+}  // namespace
+
+auto RuleRefusal(const BuilderRule& r) -> std::string {
+  if (r.action != "allow" && r.action != "drop" && r.action != "count") {
+    return std::format("'{}' is not an action: allow, drop or count",
+                       r.action);
+  }
+  if (r.action == "count") {
+    if (!IsName(r.counter)) {
+      return "a counter needs a name: letters, digits and _";
+    }
+    if (r.limit != 0) return "a counter is not rate limited here";
+  } else if (!r.counter.empty()) {
+    return "only `count` has a counter name";
+  }
+  if (!r.proto.empty() && r.proto != "tcp" && r.proto != "udp" &&
+      r.proto != "icmp") {
+    return std::format("'{}' is not a protocol: tcp, udp or icmp", r.proto);
+  }
+  if (!r.src.empty() && !r.src_table.empty()) {
+    return "the source is an address or a table, not both";
+  }
+  if (!r.src.empty() && !IsAddress(r.src)) {
+    return std::format("'{}' is not an IPv4 address or prefix", r.src);
+  }
+  if (!r.src_table.empty() && !IsName(r.src_table)) {
+    return std::format("'{}' is not a table name", r.src_table);
+  }
+  if (!r.dst.empty() && !IsAddress(r.dst)) {
+    return std::format("'{}' is not an IPv4 address or prefix", r.dst);
+  }
+  for (const int p : r.ports) {
+    if (p < 1 || p > 65535) {
+      return std::format("port {} is outside 1-65535", p);
+    }
+  }
+  if (!r.ports.empty() && r.proto != "tcp" && r.proto != "udp") {
+    // The CLI's words (f::policy::RuleSpec::Refusal), for the same
+    // reason: the compiler does not infer the guard.
+    return "a port needs a protocol: choose tcp or udp. FWL does not "
+           "infer the guard, and without it the rule reads whatever "
+           "bytes sit at the port offset of a packet that has no ports";
+  }
+  if (r.limit < 0 || r.limit > 1000000) {
+    return "a rate limit is 1 to 1000000 a second";
+  }
+  if (r.action != "count" && Condition(r).empty() && r.limit == 0) {
+    return "a rule with no match condition acts on every packet: that "
+           "is what the zone's default is for";
+  }
+  return {};
+}
+
+auto RenderRule(const BuilderRule& r)
+    -> std::expected<std::string, std::string> {
+  if (auto why = RuleRefusal(r); !why.empty()) {
+    return std::unexpected(why);
+  }
+  const auto cond = Condition(r);
+  std::string out = r.action;
+  if (r.action == "count") out += " " + r.counter;
+  if (!cond.empty()) out += " if " + cond;
+  if (r.limit > 0) {
+    out += std::format(" limited by rate_limit({}, per=src_ip)", r.limit);
+  }
+  return out;
+}
+
+auto ParseRule(std::string_view statement) -> std::optional<BuilderRule> {
+  BuilderRule r;
+  auto rest = statement;
+  const auto sp = rest.find(' ');
+  r.action = std::string(rest.substr(0, sp));
+  rest = sp == std::string_view::npos ? std::string_view{}
+                                      : rest.substr(sp + 1);
+  if (r.action == "count") {
+    const auto end = rest.find(' ');
+    r.counter = std::string(rest.substr(0, end));
+    rest = end == std::string_view::npos ? std::string_view{}
+                                         : rest.substr(end + 1);
+  } else if (r.action != "allow" && r.action != "drop") {
+    return std::nullopt;
+  }
+  constexpr std::string_view kLimit = "limited by rate_limit(";
+  constexpr std::string_view kPer = ", per=src_ip)";
+  std::string_view cond;
+  if (rest.starts_with("if ")) {
+    cond = rest.substr(3);
+    if (const auto at = cond.find(" limited by ");
+        at != std::string_view::npos) {
+      rest = cond.substr(at + 1);
+      cond = cond.substr(0, at);
+    } else {
+      rest = {};
+    }
+  }
+  if (!rest.empty()) {
+    if (!rest.starts_with(kLimit) || !rest.ends_with(kPer)) {
+      return std::nullopt;
+    }
+    const auto n = rest.substr(kLimit.size(),
+                               rest.size() - kLimit.size() - kPer.size());
+    if (!IsNumber(n)) return std::nullopt;
+    r.limit = std::stoi(std::string(n));
+    if (r.limit == 0) return std::nullopt;
+  }
+  while (!cond.empty()) {
+    const auto conj = cond.find(" and ");
+    if (!TakeTerm(cond.substr(0, conj), &r)) return std::nullopt;
+    if (conj == std::string_view::npos) break;
+    cond = cond.substr(conj + 5);
+  }
+  // Only what renders back to exactly this text is the form's. That
+  // refuses terms in another order, other spacing, a second term on a
+  // field, and anything `RuleRefusal` would not write.
+  const auto back = RenderRule(r);
+  if (!back || *back != statement) return std::nullopt;
+  return r;
+}
+
+auto RuleFromForm(const json& form)
+    -> std::expected<BuilderRule, std::string> {
+  auto text = [&form](const char* key) {
+    const auto it = form.find(key);
+    return it != form.end() && it->is_string()
+               ? std::string(Trim(it->get<std::string>()))
+               : std::string();
+  };
+  BuilderRule r;
+  r.action = text("action");
+  if (r.action == "count") r.counter = text("counter");
+  r.proto = text("proto");
+  if (r.proto == "any") r.proto.clear();
+  const auto kind = text("src_kind");
+  if (kind == "table") {
+    r.src_table = text("src");
+  } else if (kind != "any") {
+    r.src = text("src");
+  }
+  r.dst = text("dst");
+  auto ports = text("ports");
+  for (auto& c : ports) {
+    if (c == ',') c = ' ';
+  }
+  size_t at = 0;
+  while (at < ports.size()) {
+    while (at < ports.size() && ports[at] == ' ') ++at;
+    auto end = ports.find(' ', at);
+    if (end == std::string::npos) end = ports.size();
+    if (end > at) {
+      const auto item = ports.substr(at, end - at);
+      if (!IsNumber(item)) {
+        return std::unexpected(
+            std::format("'{}' is not a port number", item));
+      }
+      r.ports.push_back(std::stoi(item));
+    }
+    at = end;
+  }
+  if (const auto limit = text("limit"); !limit.empty()) {
+    if (!IsNumber(limit)) {
+      return std::unexpected(
+          std::format("'{}' is not a number of packets a second", limit));
+    }
+    r.limit = std::stoi(limit);
+  }
+  if (auto why = RuleRefusal(r); !why.empty()) {
+    return std::unexpected(why);
+  }
+  return r;
+}
+
+auto AddRule(std::string_view document, const std::string& zone,
+             const BuilderRule& rule, int position,
+             std::string_view comment)
+    -> std::expected<BuilderEdit, std::string> {
+  const auto statement = RenderRule(rule);
+  if (!statement) return std::unexpected(statement.error());
+  auto where = Locate(document, zone);
+  if (!where) return std::unexpected(where.error());
+  for (const auto* s : where->stmts) {
+    if (s->text == *statement) {
+      return std::unexpected(std::format(
+          "zone '{}' already has that rule, at position {}", zone,
+          s->index));
+    }
+  }
+  BuilderEdit out;
+  out.summary = std::format("add to {}: {}", zone, *statement);
+  const auto n = static_cast<int>(where->stmts.size());
+  if (position < 0 || position > n + 1) {
+    return std::unexpected(NoSuch(zone, where->stmts.size(), position));
+  }
+
+  // The CLI's own edit, when it is one the CLI makes: same statement,
+  // same place.
+  if (position == 0 && comment.empty() && CliCanSay(rule) &&
+      !where->foreign_tail) {
+    auto edited =
+        policy::AddRule(document, zone, rule.action, CliSpec(rule));
+    if (!edited) return std::unexpected(edited.error());
+    out.document = std::move(edited->document);
+    return out;
+  }
+
+  auto lines = SplitLines(document);
+  size_t at = lines.size();
+  if (position == 0) {
+    // Where `set rule` puts one: after the last guarded statement,
+    // else before the first statement that acts on every packet.
+    const policy::Statement* last_guarded = nullptr;
+    for (const auto* s : where->stmts) {
+      if (s->guarded) last_guarded = s;
+    }
+    if (last_guarded != nullptr) {
+      at = static_cast<size_t>(last_guarded->line - 1 +
+                               last_guarded->lines);
+    } else if (!where->stmts.empty()) {
+      const auto* target = where->stmts.back();
+      for (const auto* s : where->stmts) {
+        const bool acts = !s->guarded &&
+                          (s->verb == policy::Verb::kDefault ||
+                           s->text.starts_with("allow") ||
+                           s->text.starts_with("drop") ||
+                           s->text.starts_with("masquerade") ||
+                           s->text.starts_with("redirect"));
+        if (acts) {
+          target = s;
+          break;
+        }
+      }
+      at = CommentAbove(lines, static_cast<size_t>(target->line) - 1).first;
+    }
+  } else if (position <= n) {
+    const auto* before = where->stmts[static_cast<size_t>(position) - 1];
+    at = CommentAbove(lines, static_cast<size_t>(before->line) - 1).first;
+  } else {
+    const auto* last = where->stmts.back();
+    at = static_cast<size_t>(last->line - 1 + last->lines);
+  }
+  auto insert = CommentLines(comment);
+  insert.push_back(*statement);
+  // As `set rule` leaves it: a rule put at the end of the guarded
+  // rules is set off from what follows by an empty line.
+  if (position == 0 && at < lines.size() && !lines[at].empty()) {
+    insert.emplace_back();
+  }
+  lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(at),
+               insert.begin(), insert.end());
+  out.document = Join(lines);
+  return out;
+}
+
+auto ReplaceRule(std::string_view document, const std::string& zone,
+                 int index, const BuilderRule& rule,
+                 std::string_view comment)
+    -> std::expected<BuilderEdit, std::string> {
+  const auto statement = RenderRule(rule);
+  if (!statement) return std::unexpected(statement.error());
+  auto where = Locate(document, zone);
+  if (!where) return std::unexpected(where.error());
+  if (index < 1 || index > static_cast<int>(where->stmts.size())) {
+    return std::unexpected(NoSuch(zone, where->stmts.size(), index));
+  }
+  const auto* target = where->stmts[static_cast<size_t>(index) - 1];
+  // Only a statement the form could read is the form's to rewrite.
+  if (!ParseRule(target->text)) {
+    return std::unexpected(
+        "this statement is not one the builder can express; change it "
+        "in the editor");
+  }
+  for (const auto* s : where->stmts) {
+    if (s != target && s->text == *statement) {
+      return std::unexpected(std::format(
+          "zone '{}' already has that rule, at position {}", zone,
+          s->index));
+    }
+  }
+  auto lines = SplitLines(document);
+  const auto at = static_cast<size_t>(target->line) - 1;
+  const auto [first, last] = CommentAbove(lines, at);
+  auto with = CommentLines(comment);
+  with.push_back(*statement);
+  lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(first),
+              lines.begin() + static_cast<std::ptrdiff_t>(
+                                  at + static_cast<size_t>(target->lines)));
+  lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(first),
+               with.begin(), with.end());
+  (void)last;
+  return BuilderEdit{
+      .document = Join(lines),
+      .summary = std::format("change in {}: {} (was: {})", zone, *statement,
+                             target->text)};
+}
+
+auto RemoveRule(std::string_view document, const std::string& zone,
+                int index) -> std::expected<BuilderEdit, std::string> {
+  auto where = Locate(document, zone);
+  if (!where) return std::unexpected(where.error());
+  if (index < 1 || index > static_cast<int>(where->stmts.size())) {
+    return std::unexpected(NoSuch(zone, where->stmts.size(), index));
+  }
+  const auto* target = where->stmts[static_cast<size_t>(index) - 1];
+  if (target->verb == policy::Verb::kDefault) {
+    return std::unexpected(
+        "the zone's default is not a rule to remove; change it in the "
+        "editor");
+  }
+  auto lines = SplitLines(document);
+  const auto at = static_cast<size_t>(target->line) - 1;
+  const auto first = CommentAbove(lines, at).first;
+  lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(first),
+              lines.begin() + static_cast<std::ptrdiff_t>(
+                                  at + static_cast<size_t>(target->lines)));
+  return BuilderEdit{
+      .document = Join(lines),
+      .summary = std::format("remove from {}: {}", zone, target->text)};
+}
+
+auto MoveRule(std::string_view document, const std::string& zone,
+              int index, int delta)
+    -> std::expected<BuilderEdit, std::string> {
+  auto where = Locate(document, zone);
+  if (!where) return std::unexpected(where.error());
+  const auto n = static_cast<int>(where->stmts.size());
+  if (index < 1 || index > n) {
+    return std::unexpected(NoSuch(zone, where->stmts.size(), index));
+  }
+  if (delta != 1 && delta != -1) {
+    return std::unexpected("a rule moves one place at a time");
+  }
+  const int other = index + delta;
+  if (other < 1 || other > n) {
+    return std::unexpected(delta < 0 ? "it is the first statement already"
+                                     : "it is the last statement already");
+  }
+  const auto* a = where->stmts[static_cast<size_t>(std::min(index, other)) -
+                               1];
+  const auto* b = where->stmts[static_cast<size_t>(std::max(index, other)) -
+                               1];
+  if (a->verb == policy::Verb::kDefault ||
+      b->verb == policy::Verb::kDefault) {
+    return std::unexpected(
+        "the zone's default stays last: nothing after it is ever reached");
+  }
+  auto lines = SplitLines(document);
+  const auto a_at = static_cast<size_t>(a->line) - 1;
+  const auto b_at = static_cast<size_t>(b->line) - 1;
+  const auto a_first = CommentAbove(lines, a_at).first;
+  const auto a_end = a_at + static_cast<size_t>(a->lines);
+  const auto b_first = CommentAbove(lines, b_at).first;
+  const auto b_end = b_at + static_cast<size_t>(b->lines);
+  if (b_first < a_end) {
+    return std::unexpected("these two statements cannot be told apart");
+  }
+  // [a][between][b] becomes [b][between][a]: blank lines and loose
+  // comments between the two stay where they are.
+  std::vector<std::string> out(lines.begin(),
+                               lines.begin() +
+                                   static_cast<std::ptrdiff_t>(a_first));
+  out.insert(out.end(), lines.begin() + static_cast<std::ptrdiff_t>(b_first),
+             lines.begin() + static_cast<std::ptrdiff_t>(b_end));
+  out.insert(out.end(), lines.begin() + static_cast<std::ptrdiff_t>(a_end),
+             lines.begin() + static_cast<std::ptrdiff_t>(b_first));
+  out.insert(out.end(), lines.begin() + static_cast<std::ptrdiff_t>(a_first),
+             lines.begin() + static_cast<std::ptrdiff_t>(a_end));
+  out.insert(out.end(), lines.begin() + static_cast<std::ptrdiff_t>(b_end),
+             lines.end());
+  const auto* moved = where->stmts[static_cast<size_t>(index) - 1];
+  return BuilderEdit{
+      .document = Join(out),
+      .summary = std::format("move {} in {}: {}", delta < 0 ? "up" : "down",
+                             zone, moved->text)};
+}
+
+auto BuilderView(std::string_view document) -> json {
+  const auto view = policy::ReadPolicy(document);
+  const auto lines = SplitLines(document);
+  json zones = json::array();
+  for (const auto& zone : view.zones) {
+    const auto stmts = OwnStatements(view, document, zone, nullptr);
+    json rows = json::array();
+    for (size_t i = 0; i < stmts.size(); ++i) {
+      const auto* s = stmts[i];
+      const auto at = static_cast<size_t>(s->line) - 1;
+      const auto [first, last] = CommentAbove(lines, at);
+      const bool is_default = s->verb == policy::Verb::kDefault;
+      const auto rule = ParseRule(s->text);
+      json row = {
+          {"index", s->index},
+          {"line", s->line},
+          {"text", s->text},
+          {"action", s->text.substr(0, s->text.find(' '))},
+          {"is_default", is_default},
+          {"editable", rule.has_value()},
+          {"comment", CommentText(lines, first, last)},
+          {"counter", ""},
+          {"can_up", !is_default && i > 0},
+          {"can_down",
+           !is_default && i + 1 < stmts.size() &&
+               stmts[i + 1]->verb != policy::Verb::kDefault},
+          {"rule", json::object()},
+      };
+      if (s->text.starts_with("count ")) {
+        const auto name = s->text.substr(6, s->text.find(' ', 6) - 6);
+        row["counter"] = name;
+      }
+      if (rule) {
+        std::string ports;
+        for (const int p : rule->ports) {
+          ports += (ports.empty() ? "" : ", ") + std::to_string(p);
+        }
+        row["rule"] = {
+            {"action", rule->action},
+            {"counter", rule->counter},
+            {"proto", rule->proto.empty() ? "any" : rule->proto},
+            {"src_kind", !rule->src_table.empty() ? "table"
+                         : (rule->src.empty() ? "any" : "address")},
+            {"src", rule->src_table.empty() ? rule->src : rule->src_table},
+            {"dst", rule->dst},
+            {"ports", ports},
+            {"limit", rule->limit > 0 ? std::to_string(rule->limit)
+                                      : std::string()},
+        };
+      }
+      rows.push_back(std::move(row));
+    }
+    zones.push_back({{"zone", zone}, {"rows", std::move(rows)}});
+  }
+  // Blocks the builder does not edit: named, so the page can say that
+  // they exist and where to change them.
+  json other = json::array();
+  for (size_t i = 0; i < lines.size(); ++i) {
+    const auto t = Trim(lines[i]);
+    if (t.starts_with("@tc_ingress(") || t.starts_with("@tc_egress(")) {
+      other.push_back({{"line", i + 1}, {"header", std::string(t)}});
+    }
+  }
+  return {{"zones", std::move(zones)}, {"other_blocks", std::move(other)}};
+}
+
+}  // namespace einheit::adapters::fw

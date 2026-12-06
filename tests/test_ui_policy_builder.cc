@@ -1,0 +1,437 @@
+/// @file test_ui_policy_builder.cc
+/// @brief The rule builder: what a form writes is what `set rule`
+/// writes, what the builder reads it writes back unchanged, and what
+/// it cannot read it never touches.
+
+#include <string>
+#include <vector>
+
+#include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
+
+#include "adapters/fw/policy_builder.h"
+#include "f/policy/edit.h"
+
+namespace einheit::adapters::fw {
+namespace {
+
+using json = nlohmann::json;
+
+constexpr const char* kPolicy =
+    "table banned { kind = ipv4 max = 65536 ttl = 600 }\n"
+    "zone wan = [eth0]\n"
+    "zone lan = [lan0]\n"
+    "\n"
+    "@xdp(wan)\n"
+    "count wan_total\n"
+    "drop if pkt.src_ip in banned\n"
+    "allow if conntrack(pkt).state in [established, related]\n"
+    "# Reaching the box to configure it.\n"
+    "allow if pkt.proto == tcp and pkt.dst_port == 22\n"
+    "allow if pkt.proto == icmp\n"
+    "default drop\n"
+    "\n"
+    "@xdp(lan)\n"
+    "allow if pkt.proto == udp and pkt.dst_port in [53, 67, 123]\n"
+    "default drop\n";
+
+auto Rule(const std::string& action, const std::string& proto = "",
+          std::vector<int> ports = {}) -> BuilderRule {
+  BuilderRule r;
+  r.action = action;
+  r.proto = proto;
+  r.ports = std::move(ports);
+  return r;
+}
+
+TEST(BuilderRender, TheStatementsOfEachKindOfRule) {
+  EXPECT_EQ(*RenderRule(Rule("allow", "tcp", {443})),
+            "allow if pkt.proto == tcp and pkt.dst_port == 443");
+  EXPECT_EQ(*RenderRule(Rule("allow", "udp", {53, 67, 123})),
+            "allow if pkt.proto == udp and pkt.dst_port in [53, 67, 123]");
+  auto r = Rule("drop", "tcp", {22});
+  r.src = "203.0.113.0/24";
+  r.dst = "192.0.2.1";
+  r.limit = 10;
+  EXPECT_EQ(*RenderRule(r),
+            "drop if pkt.proto == tcp and pkt.src_ip in 203.0.113.0/24 and "
+            "pkt.dst_ip == 192.0.2.1 and pkt.dst_port == 22 limited by "
+            "rate_limit(10, per=src_ip)");
+  auto t = Rule("drop");
+  t.src_table = "banned";
+  EXPECT_EQ(*RenderRule(t), "drop if pkt.src_ip in banned");
+  auto c = Rule("count");
+  c.counter = "wan_total";
+  EXPECT_EQ(*RenderRule(c), "count wan_total");
+  c.proto = "icmp";
+  EXPECT_EQ(*RenderRule(c), "count wan_total if pkt.proto == icmp");
+  auto flood = Rule("drop");
+  flood.limit = 2000;
+  EXPECT_EQ(*RenderRule(flood),
+            "drop limited by rate_limit(2000, per=src_ip)");
+}
+
+TEST(BuilderRender, WhatTheCliCanSayIsWrittenAsTheCliWritesIt) {
+  // Every combination `set rule` takes: the statement is
+  // f::policy::RuleSpec's, not a second spelling of it.
+  for (const char* action : {"allow", "drop"}) {
+    for (const char* proto : {"", "tcp", "udp", "icmp"}) {
+      for (const char* from : {"", "10.0.0.5", "10.0.0.0/8"}) {
+        for (const char* to : {"", "192.0.2.1", "192.0.2.0/24"}) {
+          for (const int port : {0, 443}) {
+            f::policy::RuleSpec spec;
+            spec.proto = proto;
+            spec.from = from;
+            spec.to = to;
+            spec.port = port;
+            BuilderRule r;
+            r.action = action;
+            r.proto = proto;
+            r.src = from;
+            r.dst = to;
+            if (port != 0) r.ports = {port};
+            const auto mine = RenderRule(r);
+            if (!spec.Refusal().empty()) {
+              // What the CLI refuses the builder refuses.
+              EXPECT_FALSE(mine.has_value()) << spec.Condition();
+              continue;
+            }
+            ASSERT_TRUE(mine.has_value()) << mine.error();
+            EXPECT_EQ(*mine, std::string(action) + " if " +
+                                 spec.Condition());
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(BuilderRender, WhatCannotBeARuleIsRefusedWithAReason) {
+  EXPECT_NE(RuleRefusal(Rule("permit", "tcp", {22})).find("not an action"),
+            std::string::npos);
+  EXPECT_NE(RuleRefusal(Rule("allow", "", {22})).find("needs a protocol"),
+            std::string::npos);
+  EXPECT_NE(RuleRefusal(Rule("allow", "icmp", {22})).find("needs a protocol"),
+            std::string::npos);
+  EXPECT_NE(RuleRefusal(Rule("allow", "tcp", {70000})).find("outside"),
+            std::string::npos);
+  EXPECT_NE(RuleRefusal(Rule("allow")).find("every packet"),
+            std::string::npos);
+  auto both = Rule("drop");
+  both.src = "10.0.0.1";
+  both.src_table = "banned";
+  EXPECT_NE(RuleRefusal(both).find("not both"), std::string::npos);
+  auto bad = Rule("drop");
+  bad.src = "10.0.0.300";
+  EXPECT_NE(RuleRefusal(bad).find("not an IPv4"), std::string::npos);
+  bad.src = "10.0.0.0/33";
+  EXPECT_FALSE(RuleRefusal(bad).empty());
+  // Text that would be FWL of its own must not get in through a name.
+  auto inject = Rule("drop");
+  inject.src_table = "banned\nallow";
+  EXPECT_FALSE(RuleRefusal(inject).empty());
+  auto counter = Rule("count");
+  counter.counter = "x if pkt.proto == tcp\ndefault allow";
+  EXPECT_FALSE(RuleRefusal(counter).empty());
+  counter.counter = "";
+  EXPECT_FALSE(RuleRefusal(counter).empty());
+}
+
+TEST(BuilderParse, EveryRuleTheBuilderWritesItReadsBackTheSame) {
+  std::vector<BuilderRule> rules;
+  for (const char* action : {"allow", "drop", "count"}) {
+    for (const char* proto : {"", "tcp", "udp", "icmp"}) {
+      for (const char* src : {"", "10.0.0.5", "10.0.0.0/8", "@banned"}) {
+        for (const char* dst : {"", "192.0.2.1", "192.0.2.0/24"}) {
+          for (const auto& ports : std::vector<std::vector<int>>{
+                   {}, {443}, {80, 443}, {53, 67, 123}}) {
+            for (const int limit : {0, 50}) {
+              BuilderRule r;
+              r.action = action;
+              if (r.action == "count") r.counter = "hits";
+              r.proto = proto;
+              if (src[0] == '@') {
+                r.src_table = src + 1;
+              } else {
+                r.src = src;
+              }
+              r.dst = dst;
+              r.ports = ports;
+              r.limit = limit;
+              if (RuleRefusal(r).empty()) rules.push_back(r);
+            }
+          }
+        }
+      }
+    }
+  }
+  // Enough of them that a shape left out would be a surprise.
+  EXPECT_GT(rules.size(), 500U);
+  for (const auto& r : rules) {
+    const auto text = RenderRule(r);
+    ASSERT_TRUE(text.has_value());
+    const auto back = ParseRule(*text);
+    ASSERT_TRUE(back.has_value()) << *text;
+    EXPECT_EQ(*back, r) << *text;
+    EXPECT_EQ(*RenderRule(*back), *text);
+  }
+}
+
+TEST(BuilderParse, WhatTheFormCannotHoldIsDetectedNeverMangled) {
+  for (const char* text : {
+           "allow if conntrack(pkt).state in [established, related]",
+           "drop if pkt.src_ip6 in ::/0",
+           "allow if pkt.proto == tcp or pkt.proto == udp",
+           "allow if pkt.proto == tcp and pkt.dst_port == 22 and "
+           "pkt.tcp.syn",
+           "allow if not pkt.proto == tcp",
+           "remember pkt.src_ip in banned if pkt.proto == tcp",
+           "masquerade",
+           "redirect to lan",
+           "default drop",
+           "log if pkt.proto == icmp",
+           "allow",
+           // Right words, another order: rendering it back would
+           // rewrite the operator's line.
+           "allow if pkt.dst_port == 22 and pkt.proto == tcp",
+           "allow if pkt.proto == tcp and pkt.dst_port in [22]",
+           "allow if pkt.proto == tcp and pkt.dst_port in [22,80]",
+           "allow if pkt.proto == sctp",
+           "allow if pkt.src_port == 22 and pkt.proto == tcp",
+           "allow if pkt.proto == tcp and pkt.proto == udp",
+           "drop if pkt.src_ip == 10.0.0.0/8",
+           "drop if pkt.src_ip in 10.0.0.5",
+           "drop if pkt.proto == tcp limited by rate_limit(10, "
+           "per=dst_ip)",
+           "drop if pkt.proto == tcp limited by rate_limit(10, "
+           "per=src_ip, scope=global)",
+           "count",
+           "count a b",
+           "allow if pkt.proto == tcp and pkt.dst_port == 0x16",
+           "",
+       }) {
+    EXPECT_FALSE(ParseRule(text).has_value()) << text;
+  }
+}
+
+TEST(BuilderForm, ASubmittedFormBecomesARule) {
+  auto r = RuleFromForm(json{{"action", "allow"},
+                             {"proto", "tcp"},
+                             {"src_kind", "address"},
+                             {"src", " 10.0.0.0/8 "},
+                             {"dst", ""},
+                             {"ports", "80, 443"},
+                             {"limit", ""}});
+  ASSERT_TRUE(r.has_value()) << r.error();
+  EXPECT_EQ(*RenderRule(*r),
+            "allow if pkt.proto == tcp and pkt.src_ip in 10.0.0.0/8 and "
+            "pkt.dst_port in [80, 443]");
+  auto t = RuleFromForm(json{{"action", "drop"}, {"proto", "any"},
+                             {"src_kind", "table"}, {"src", "banned"}});
+  ASSERT_TRUE(t.has_value());
+  EXPECT_EQ(*RenderRule(*t), "drop if pkt.src_ip in banned");
+  // "any" leaves whatever is still typed in the box out of the rule.
+  auto any = RuleFromForm(json{{"action", "allow"}, {"proto", "icmp"},
+                               {"src_kind", "any"}, {"src", "10.0.0.1"}});
+  ASSERT_TRUE(any.has_value());
+  EXPECT_EQ(*RenderRule(*any), "allow if pkt.proto == icmp");
+  EXPECT_FALSE(RuleFromForm(json{{"action", "allow"}, {"proto", "tcp"},
+                                 {"ports", "22; drop"}})
+                   .has_value());
+  EXPECT_FALSE(RuleFromForm(json{{"action", "allow"}, {"proto", "tcp"},
+                                 {"ports", "22"}, {"limit", "many"}})
+                   .has_value());
+  EXPECT_FALSE(RuleFromForm(json::object()).has_value());
+}
+
+TEST(BuilderAdd, ARuleTheCliCanSayLandsWhereAndAsSetRulePutsIt) {
+  auto r = Rule("allow", "tcp", {8080});
+  f::policy::RuleSpec spec;
+  spec.proto = "tcp";
+  spec.port = 8080;
+  const auto cli = f::policy::AddRule(kPolicy, "wan", "allow", spec);
+  ASSERT_TRUE(cli.has_value());
+  const auto ui = AddRule(kPolicy, "wan", r, 0, "");
+  ASSERT_TRUE(ui.has_value()) << ui.error();
+  EXPECT_EQ(ui->document, cli->document);
+  EXPECT_EQ(ui->summary,
+            "add to wan: allow if pkt.proto == tcp and pkt.dst_port == "
+            "8080");
+  // After the last guarded rule, set off from the default.
+  EXPECT_NE(ui->document.find("allow if pkt.proto == icmp\n"
+                              "allow if pkt.proto == tcp and pkt.dst_port "
+                              "== 8080\n\ndefault drop\n"),
+            std::string::npos);
+}
+
+TEST(BuilderAdd, TheBuildersOwnPlacementIsTheClis) {
+  // A rule with a comment does not go through f::policy, and must
+  // still land on the line `set rule` would have chosen.
+  auto r = Rule("allow", "tcp", {8080});
+  f::policy::RuleSpec spec;
+  spec.proto = "tcp";
+  spec.port = 8080;
+  const auto cli = f::policy::AddRule(kPolicy, "wan", "allow", spec);
+  const auto ui = AddRule(kPolicy, "wan", r, 0, "the proxy");
+  ASSERT_TRUE(ui.has_value()) << ui.error();
+  auto expected = cli->document;
+  const std::string stmt =
+      "allow if pkt.proto == tcp and pkt.dst_port == 8080\n";
+  expected.insert(expected.find(stmt), "# the proxy\n");
+  EXPECT_EQ(ui->document, expected);
+}
+
+TEST(BuilderAdd, AtAChosenPositionItGoesAboveThatRulesComment) {
+  auto r = Rule("drop", "tcp", {23});
+  const auto ui = AddRule(kPolicy, "wan", r, 4, "");
+  ASSERT_TRUE(ui.has_value()) << ui.error();
+  EXPECT_NE(ui->document.find(
+                "allow if conntrack(pkt).state in [established, related]\n"
+                "drop if pkt.proto == tcp and pkt.dst_port == 23\n"
+                "# Reaching the box to configure it.\n"
+                "allow if pkt.proto == tcp and pkt.dst_port == 22\n"),
+            std::string::npos);
+  // The other zone is untouched.
+  EXPECT_NE(ui->document.find("@xdp(lan)\nallow if pkt.proto == udp"),
+            std::string::npos);
+}
+
+TEST(BuilderAdd, RefusesADuplicateAnUnknownZoneAndABadPosition) {
+  EXPECT_NE(AddRule(kPolicy, "wan", Rule("allow", "icmp"), 0, "")
+                .error()
+                .find("already has that rule"),
+            std::string::npos);
+  EXPECT_NE(AddRule(kPolicy, "dmz", Rule("allow", "icmp"), 0, "")
+                .error()
+                .find("no `@xdp(dmz)` block"),
+            std::string::npos);
+  EXPECT_FALSE(AddRule(kPolicy, "wan", Rule("allow", "udp", {53}), 99, "")
+                   .has_value());
+  EXPECT_FALSE(AddRule(kPolicy, "wan", Rule("allow", "", {53}), 0, "")
+                   .has_value());
+}
+
+TEST(BuilderAdd, ACommentIsOneLineAndNeverAStatement) {
+  const auto ui = AddRule(kPolicy, "lan", Rule("allow", "tcp", {22}), 0,
+                          "ssh\ndefault allow");
+  ASSERT_TRUE(ui.has_value());
+  EXPECT_NE(ui->document.find("# ssh default allow\nallow if pkt.proto == "
+                              "tcp and pkt.dst_port == 22\n"),
+            std::string::npos);
+  EXPECT_EQ(ui->document.find("\ndefault allow"), std::string::npos);
+}
+
+TEST(BuilderEdit, ReplaceRewritesOneStatementAndItsComment) {
+  // wan's fourth statement is the SSH rule, with a comment.
+  const auto ui = ReplaceRule(kPolicy, "wan", 4, Rule("allow", "tcp",
+                                                      {22, 2222}),
+                              "SSH, both ports.");
+  ASSERT_TRUE(ui.has_value()) << ui.error();
+  EXPECT_NE(ui->document.find(
+                "# SSH, both ports.\nallow if pkt.proto == tcp and "
+                "pkt.dst_port in [22, 2222]\nallow if pkt.proto == icmp\n"),
+            std::string::npos);
+  EXPECT_EQ(ui->document.find("Reaching the box"), std::string::npos);
+  EXPECT_NE(ui->summary.find("was: allow if pkt.proto == tcp and "
+                             "pkt.dst_port == 22"),
+            std::string::npos);
+  // A statement the form could not read is not the form's to rewrite.
+  const auto no = ReplaceRule(kPolicy, "wan", 3, Rule("allow", "icmp"), "");
+  ASSERT_FALSE(no.has_value());
+  EXPECT_NE(no.error().find("in the editor"), std::string::npos);
+}
+
+TEST(BuilderEdit, RemoveTakesTheRuleAndItsCommentAndNeverTheDefault) {
+  const auto ui = RemoveRule(kPolicy, "wan", 4);
+  ASSERT_TRUE(ui.has_value()) << ui.error();
+  EXPECT_EQ(ui->document.find("dst_port == 22"), std::string::npos);
+  EXPECT_EQ(ui->document.find("Reaching the box"), std::string::npos);
+  EXPECT_NE(ui->document.find("related]\nallow if pkt.proto == icmp\n"),
+            std::string::npos);
+  EXPECT_FALSE(RemoveRule(kPolicy, "wan", 6).has_value());
+  EXPECT_FALSE(RemoveRule(kPolicy, "wan", 7).has_value());
+  EXPECT_FALSE(RemoveRule(kPolicy, "wan", 0).has_value());
+}
+
+TEST(BuilderEdit, MoveSwapsNeighboursWithTheirCommentsAndBack) {
+  // The SSH rule (4) down: below icmp (5).
+  const auto down = MoveRule(kPolicy, "wan", 4, 1);
+  ASSERT_TRUE(down.has_value()) << down.error();
+  EXPECT_NE(down->document.find(
+                "related]\nallow if pkt.proto == icmp\n"
+                "# Reaching the box to configure it.\n"
+                "allow if pkt.proto == tcp and pkt.dst_port == 22\n"
+                "default drop\n"),
+            std::string::npos);
+  // And up again is the document it started as.
+  const auto back = MoveRule(down->document, "wan", 5, -1);
+  ASSERT_TRUE(back.has_value());
+  EXPECT_EQ(back->document, kPolicy);
+  // Nothing passes the default, and the ends are ends.
+  EXPECT_FALSE(MoveRule(kPolicy, "wan", 5, 1).has_value());
+  EXPECT_FALSE(MoveRule(kPolicy, "wan", 6, -1).has_value());
+  EXPECT_FALSE(MoveRule(kPolicy, "wan", 1, -1).has_value());
+  EXPECT_FALSE(MoveRule(kPolicy, "wan", 2, 2).has_value());
+}
+
+TEST(BuilderEdit, EveryEditLeavesEveryOtherLineAlone) {
+  const auto edited = *MoveRule(kPolicy, "wan", 2, 1);
+  const auto again = *MoveRule(edited.document, "wan", 3, -1);
+  EXPECT_EQ(again.document, kPolicy);
+  const auto added = *AddRule(kPolicy, "lan", Rule("allow", "icmp"), 2, "");
+  const auto removed = *RemoveRule(added.document, "lan", 2);
+  EXPECT_EQ(removed.document, kPolicy);
+}
+
+TEST(BuilderView, RowsSayWhatTheFormCanHold) {
+  const auto v = BuilderView(kPolicy);
+  ASSERT_EQ(v["zones"].size(), 2U);
+  const auto& wan = v["zones"][0];
+  EXPECT_EQ(wan["zone"], "wan");
+  ASSERT_EQ(wan["rows"].size(), 6U);
+  EXPECT_EQ(wan["rows"][0]["counter"], "wan_total");
+  EXPECT_TRUE(wan["rows"][0]["editable"].get<bool>());
+  EXPECT_TRUE(wan["rows"][1]["editable"].get<bool>());
+  EXPECT_EQ(wan["rows"][1]["rule"]["src_kind"], "table");
+  // conntrack is FWL the form does not hold.
+  EXPECT_FALSE(wan["rows"][2]["editable"].get<bool>());
+  EXPECT_EQ(wan["rows"][3]["comment"], "Reaching the box to configure it.");
+  EXPECT_EQ(wan["rows"][3]["rule"]["ports"], "22");
+  EXPECT_TRUE(wan["rows"][5]["is_default"].get<bool>());
+  EXPECT_FALSE(wan["rows"][5]["can_up"].get<bool>());
+  EXPECT_FALSE(wan["rows"][0]["can_up"].get<bool>());
+  EXPECT_TRUE(wan["rows"][0]["can_down"].get<bool>());
+  // The rule above the default cannot move below it.
+  EXPECT_FALSE(wan["rows"][4]["can_down"].get<bool>());
+  EXPECT_EQ(v["zones"][1]["rows"][0]["rule"]["ports"], "53, 67, 123");
+}
+
+TEST(BuilderView, AnEndpointsBlockBelowAZoneIsNotThatZonesRules) {
+  // f::policy knows @xdp blocks only: to it the tc block's statements
+  // are more of `lan`. The builder must not list, number or edit them
+  // as lan's.
+  const std::string doc =
+      std::string(kPolicy) +
+      "\n# What a guest sends.\n@tc_ingress(guests)\n"
+      "allow if pkt.proto == icmp\n"
+      "drop if pkt.proto == tcp and pkt.dst_port == 22\n"
+      "default drop\n";
+  const auto v = BuilderView(doc);
+  ASSERT_EQ(v["zones"].size(), 2U);
+  EXPECT_EQ(v["zones"][1]["rows"].size(), 2U);
+  ASSERT_EQ(v["other_blocks"].size(), 1U);
+  EXPECT_EQ(v["other_blocks"][0]["header"], "@tc_ingress(guests)");
+  // Adding to lan lands in lan's block, above ITS default.
+  const auto ui = AddRule(doc, "lan", Rule("allow", "tcp", {22}), 0, "");
+  ASSERT_TRUE(ui.has_value()) << ui.error();
+  EXPECT_NE(ui->document.find(
+                "pkt.dst_port in [53, 67, 123]\nallow if pkt.proto == tcp "
+                "and pkt.dst_port == 22\n\ndefault drop\n\n# What a guest"),
+            std::string::npos);
+  // And lan has no fourth statement to remove or move.
+  EXPECT_FALSE(RemoveRule(doc, "lan", 4).has_value());
+  EXPECT_FALSE(MoveRule(doc, "lan", 2, 1).has_value());
+}
+
+}  // namespace
+}  // namespace einheit::adapters::fw
