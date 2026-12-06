@@ -1,4 +1,4 @@
-"""docs/img/make_charts.py: the f-against-Cilium charts' data and names."""
+"""docs/img/make_charts.py: the charts' data, names, themes and fonts."""
 import importlib.util
 import pathlib
 
@@ -49,6 +49,62 @@ def test_series_name_the_versions_measured():
   assert rr[0][2][-1] is None
 
 def test_blog_copies_are_the_charts():
-  """A post's copy of a chart is byte for byte the chart docs/img has."""
+  """A post's copy of a chart, light and dark, is byte for byte the
+  chart docs/img has."""
   for name, post in mc.BLOG_COPIES:
-    assert (post / name).read_bytes() == (mc.OUT / name).read_bytes(), name
+    for theme in mc.THEMES:
+      copy = mc.chart_file(name, theme)
+      assert (post / copy).read_bytes() == (mc.OUT / copy).read_bytes(), copy
+
+def test_light_is_the_plain_name_dark_has_a_suffix():
+  """GitHub and the docs link <name>.png; the dark one is beside it."""
+  assert mc.chart_file("cni-latency.png", mc.LIGHT) == "cni-latency.png"
+  assert (mc.chart_file("cni-vs-cilium-0.15.0.png", mc.DARK)
+          == "cni-vs-cilium-0.15.0-dark.png")
+
+def test_every_chart_has_both_drawings():
+  """Each light chart in docs/img has a dark one, and no dark one is
+  left without its light one."""
+  pngs = {p.name for p in mc.OUT.glob("*.png")}
+  light = {n for n in pngs if not n.endswith("-dark.png")}
+  assert light
+  assert {mc.chart_file(n, mc.DARK) for n in light} == pngs - light
+
+def test_themes_fill_every_slot_and_f_is_the_red():
+  """Both themes colour every series slot; f wears the identity's red,
+  the site's --e-red in each theme."""
+  for theme in mc.THEMES:
+    assert set(theme.series) == {mc.F, mc.F_2, mc.PEER, mc.PEER_2}
+    assert len(set(theme.series.values())) == 4
+  assert mc.LIGHT.series[mc.F] == "#e0312b"
+  assert mc.DARK.series[mc.F] == "#ff5a4e"
+
+def test_slots_name_the_series_in_order():
+  """f first in both CNI charts, each series a slot both themes fill."""
+  assert [s for _, _, s in mc.CNI_ORDER][0] == mc.F
+  assert [s for _, s, _ in mc.CILIUM_SERIES] == [
+      mc.F, mc.PEER, mc.F_2, mc.PEER_2]
+
+def test_fonts_fall_back_without_the_files(tmp_path, capsys):
+  """No fonts directory: DejaVu, and a line on stderr saying why."""
+  assert mc.register_fonts(tmp_path / "none", tmp_path) == mc.FALLBACK
+  assert "DejaVu" in capsys.readouterr().err
+
+def test_fonts_fall_back_on_a_broken_file(tmp_path, capsys):
+  """A file that is not a font: DejaVu, not a crash."""
+  fonts = tmp_path / "fonts"
+  fonts.mkdir()
+  for name in mc.FONT_FILES:
+    (fonts / f"{name}.woff2").write_bytes(b"not a font")
+  work = tmp_path / "work"
+  work.mkdir()
+  assert mc.register_fonts(fonts, work) == mc.FALLBACK
+  assert "cannot unpack" in capsys.readouterr().err
+
+def test_the_site_fonts_register(tmp_path):
+  """The repository's own Plex files unpack and register."""
+  pytest.importorskip("fontTools")
+  pytest.importorskip("brotli")
+  assert mc.register_fonts(mc.FONTS, tmp_path) == (mc.SANS, mc.MONO)
+  names = {f.name for f in mc.font_manager.fontManager.ttflist}
+  assert {mc.SANS, mc.MONO} <= names
