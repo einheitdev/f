@@ -10,6 +10,7 @@ add_library(einheit_ui_adapter_fw_views STATIC
   src/console.cc
   src/policy_builder.cc
   src/policy_change.cc
+  src/policy_tables.cc
 )
 
 target_include_directories(einheit_ui_adapter_fw_views PUBLIC
