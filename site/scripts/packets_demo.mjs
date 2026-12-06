@@ -358,7 +358,7 @@ const html = `<!DOCTYPE html>
 <body>
 <div class="intro">
 <h1>Packet fields and scenes</h1>
-<p>The four voxel fields and the five FWL scenes from the einheit.dev
+<p>The four glyph fields and the five FWL scenes from the einheit.dev
 redesign, drawn by the site's own code (inlined, with the scene player's
 rules from its stylesheet), light and dark. Each field shows its mean
 frame cost under it after a second. With reduced motion on, every canvas

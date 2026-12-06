@@ -8,8 +8,9 @@
 
 import type {Colors, Renderer} from './driver';
 import {
-  drawBox, ISO, parseColor, shades, SpriteCache, type Faces, type RGB,
-} from './voxel';
+  drawGlyphBox, GlyphAtlas, lattice, SQUARE, whenFonts, type Lattice,
+} from './glyph';
+import {css, ISO, mix, parseColor, type RGB} from './voxel';
 
 /** A place in a scene, in a unit square (0, 0 top left). */
 export interface SceneNode {
@@ -334,8 +335,8 @@ const TRAY_ROWS = 2;
 
 /**
  * A renderer for `scene`, in isometric view on a dotted floor: places
- * as shaded boxes (a host a cube, a table a tray of entries), the gate
- * a tall slab, routes dashed, packets voxels. `onView` is called with
+ * as see-through boxes of glyphs (a host a cube, a table a tray of
+ * entries), the gate a tall slab, routes dashed, packets squares. `onView` is called with
  * the rule acting at the gate and the loop's tally whenever they change.
  */
 export function sceneRenderer(
@@ -353,25 +354,40 @@ export function sceneRenderer(
   let key = '\u0000';
   let ground: HTMLCanvasElement | OffscreenCanvas | null = null;
   let groundKey = '';
-  const sprites = new SpriteCache(400);
+  const atlas = new GlyphAtlas(300);
+  let fontsAsked = false;
   let palette = '';
   let ink: RGB = [17, 17, 17];
   let red: RGB = [224, 49, 43];
   let paper: RGB = [246, 246, 243];
-  const looks = new Map<string, Faces>();
+  const looks = new Map<string, string>();
+  const lattices = new Map<string, Lattice>();
+  // A glyph's size in device pixels, and the lattice's spacing.
+  let gpx = 10;
 
   const px = (x: number): number => padX + x * (W - 2 * padX);
   const py = (y: number): number => padTop + y * (H - padTop - padBottom);
 
-  // Faces for ink or red, faded towards the paper by `fade`.
-  const look = (isRed: boolean, fade: number): Faces => {
+  // Ink or red, faded towards the paper by `fade`, as CSS.
+  const look = (isRed: boolean, fade: number): string => {
     const k = `${isRed ? 'r' : 'i'}${fade.toFixed(2)}`;
     let f = looks.get(k);
     if (!f) {
-      f = shades(isRed ? red : ink, paper, fade);
+      f = css(mix(isRed ? red : ink, paper, fade));
       looks.set(k, f);
     }
     return f;
+  };
+
+  // The lattice of a box sx by sy by sz (screen units), made once.
+  const boxLattice = (sx: number, sy: number, sz: number): Lattice => {
+    const k = `${sx.toFixed(1)}|${sy.toFixed(1)}|${sz.toFixed(1)}`;
+    let l = lattices.get(k);
+    if (!l) {
+      l = lattice(sx, sy, sz, gpx * 1.3);
+      lattices.set(k, l);
+    }
+    return l;
   };
 
   const paint = (colors: Colors): void => {
@@ -384,7 +400,7 @@ export function sceneRenderer(
     red = parseColor(colors.red, red);
     paper = parseColor(colors.paper, paper);
     looks.clear();
-    sprites.clear();
+    atlas.clear();
     groundKey = '';
   };
 
@@ -392,7 +408,7 @@ export function sceneRenderer(
   const boxOf = (n: SceneNode): [number, number, number] =>
     n.kind === 'table' ? [TRAY_COLS * 0.62 * U, 0.32 * U,
                           TRAY_ROWS * 0.62 * U]
-      : [1.15 * U, 1.15 * U, 1.15 * U];
+      : [1.5 * U, 1.5 * U, 1.5 * U];
 
   // The gate: a tall thin wall, long along x.
   const gateBox = (): [number, number, number] =>
@@ -492,33 +508,33 @@ export function sceneRenderer(
     label(ctx, s, left, y, 'left');
   };
 
-  // A table: a thin slab with a tray of entries on it, some filled.
+  // A table: a thin slab of glyphs with a tray of entries on it, the
+  // filled ones squares.
   const tray = (ctx: CanvasRenderingContext2D, n: SceneNode, x: number,
                 y: number, fade: number, filled: number,
-                redEntry: boolean): void => {
+                redEntry: boolean, mono: string, t: number): void => {
     const [sx, sy, sz] = boxOf(n);
-    drawBox(ctx, ISO, x, y, sx, sy, sz, look(false, fade), dpr);
+    drawGlyphBox(ctx, atlas, ISO, boxLattice(sx, sy, sz), x, y, gpx,
+                 look(false, fade), mono, t);
     const cell = sx / TRAY_COLS;
-    const v = cell * 0.72;
-    const across = Math.round(v * 1.414);
+    const across = Math.round(cell * 0.5);
     let k = 0;
     for (let r = TRAY_ROWS - 1; r >= 0; r--) {
       for (let c = 0; c < TRAY_COLS; c++) {
         const isRed = redEntry && k === filled - 1;
         const on = k < filled;
         k += 1;
-        // Centre of the cell, on the slab's top face.
-        const ux = -sx / 2 + cell * (c + 0.5);
-        const uz = -sz / 2 + cell * (r + 0.5);
-        const uy = sy / 2 + v / 2;
-        const cx = x + ux * ISO.ex[0] + uy * ISO.ey[0] + uz * ISO.ez[0];
-        const cy = y + ux * ISO.ex[1] + uy * ISO.ey[1] + uz * ISO.ez[1];
         if (!on) {
           continue;
         }
-        const f = isRed ? 0 : fade;
-        const sp = sprites.get(`${isRed ? 'r' : 'i'}${f.toFixed(2)}`, ISO,
-                               look(isRed, f), across);
+        // Centre of the cell, on the slab's top face.
+        const ux = -sx / 2 + cell * (c + 0.5);
+        const uz = -sz / 2 + cell * (r + 0.5);
+        const uy = sy / 2 + across / 2;
+        const cx = x + ux * ISO.ex[0] + uy * ISO.ey[0] + uz * ISO.ez[0];
+        const cy = y + ux * ISO.ex[1] + uy * ISO.ey[1] + uz * ISO.ez[1];
+        const sp = atlas.get(SQUARE, look(isRed, isRed ? 0 : fade),
+                             across, mono);
         ctx.drawImage(sp.canvas, Math.round(cx - sp.ox),
                       Math.round(cy - sp.oy));
       }
@@ -534,6 +550,8 @@ export function sceneRenderer(
       padX = 1.6 * U;
       padTop = 1.3 * U;
       padBottom = 2.2 * U;
+      gpx = Math.round(Math.max(7 * dpr, Math.min(10 * dpr, 0.3 * U)));
+      lattices.clear();
       groundKey = '';
     },
 
@@ -545,6 +563,10 @@ export function sceneRenderer(
       if (k !== key) {
         key = k;
         onView(view);
+      }
+      if (!fontsAsked) {
+        fontsAsked = true;
+        whenFonts(colors.mono, () => atlas.clear());
       }
       paint(colors);
       drawGround(colors);
@@ -589,10 +611,11 @@ export function sceneRenderer(
         const fade = mark !== undefined || lit ? 0 : 0.42;
         if (n.kind === 'table') {
           const filled = (n.entries ?? 0) + (mark !== undefined ? 1 : 0);
-          tray(ctx, n, x, y, fade, filled, mark === true);
+          tray(ctx, n, x, y, fade, filled, mark === true, colors.mono, t);
         } else {
           const isRed = mark === true;
-          drawBox(ctx, ISO, x, y, sx, sy, sz, look(isRed, fade), dpr);
+          drawGlyphBox(ctx, atlas, ISO, boxLattice(sx, sy, sz), x, y, gpx,
+                       look(isRed, fade), colors.mono, t);
         }
         ctx.fillStyle = colors.ink2;
         const beside = x + b.right + 0.5 * U;
@@ -615,8 +638,8 @@ export function sceneRenderer(
       // The gate, solid while a rule acts in it.
       const [gsx, gsy, gsz] = gateBox();
       const gb = bounds(gsx, gsy, gsz);
-      drawBox(ctx, ISO, gx, gy, gsx, gsy, gsz, look(false, busy ? 0 : 0.3),
-              dpr);
+      drawGlyphBox(ctx, atlas, ISO, boxLattice(gsx, gsy, gsz), gx, gy, gpx,
+                   look(false, busy ? 0 : 0.3), colors.mono, t);
       ctx.fillStyle = colors.ink2;
       label(ctx, scene.gate.label, gx, gy + gb.bottom + 0.4 * U, 'center');
 
@@ -630,8 +653,8 @@ export function sceneRenderer(
         const x = px(p.x);
         const y = py(p.y);
         ctx.globalAlpha = p.alpha;
-        const sp = sprites.get(p.red ? 'r0' : 'i0', ISO, look(p.red, 0),
-                               across);
+        const sp = atlas.get(SQUARE, look(p.red, 0), across * 1.2,
+                             colors.mono);
         ctx.drawImage(sp.canvas, Math.round(x - sp.ox),
                       Math.round(y - sp.oy));
         // Tags only on packets well in view, so a fading one does not

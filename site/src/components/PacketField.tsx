@@ -13,15 +13,15 @@ interface PacketFieldProps {
   className?: string;
   /** Another seed draws another arrangement of the same shape. */
   seed?: number;
-  /** The CSS variable for the voxels, for an inverted section. */
+  /** The CSS variable for the glyphs, for an inverted section. */
   inkVar?: string;
   /** The CSS variable for the ground under it, for an inverted section. */
   paperVar?: string;
 }
 
 /**
- * A small world of voxels (packets and what they meet) under a slowly
- * swaying view, the site's illustration.
+ * A small world of see-through glyph clouds (packets and what they
+ * meet) under a slowly swaying view, the site's illustration.
  * Decorative: the canvas is hidden from assistive technology. It draws
  * only in the browser (an effect), pauses off screen and in a hidden
  * tab, and is a still for visitors who prefer reduced motion.

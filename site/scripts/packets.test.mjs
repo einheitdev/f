@@ -31,22 +31,27 @@ for (const shape of SHAPES) {
   test(`${shape}: deterministic, finite, mostly ink`, () => {
     const one = api.buildShape(shape, 1, undefined, 12.5);
     const two = api.buildShape(shape, 1, undefined, 12.5);
-    // Fewer, larger voxels: a few hundred, not thousands of specks.
-    assert.ok(one.n > 150, `${one.n} voxels`);
-    assert.ok(one.n < 1200, `${one.n} voxels`);
+    // A lattice of glyphs: a few thousand at most, not tens of
+    // thousands, and not a handful.
+    assert.ok(one.n > 400, `${one.n} points`);
+    assert.ok(one.n < 6000, `${one.n} points`);
     assert.deepEqual(Array.from(one.x), Array.from(two.x));
     let red = 0;
+    let packets = 0;
     for (let i = 0; i < one.n; i++) {
       assert.ok(Number.isFinite(one.x[i] + one.y[i] + one.z[i]));
       assert.ok(one.a[i] >= 0 && one.a[i] <= 1, `alpha ${one.a[i]}`);
-      assert.ok(one.sz[i] > 0 && one.flat[i] > 0 && one.flat[i] <= 1);
+      assert.ok(one.sz[i] > 0 && one.kind[i] <= api.PACKET);
+      assert.ok(one.seed[i] >= 0 && one.seed[i] < 1);
       red += one.red[i];
+      packets += one.kind[i] === api.PACKET ? 1 : 0;
     }
     assert.ok(red > 0, 'some red');
+    assert.ok(red <= packets, 'only packets are red');
     assert.ok(red / one.n < 0.05, `red share ${red / one.n}`);
   });
 
-  test(`${shape}: the fit holds every voxel, whatever the view`, () => {
+  test(`${shape}: the fit holds every point, whatever the view`, () => {
     const c = api.buildShape(shape, 1);
     const e = api.extent(c);
     assert.ok(e.w > 0 && e.h > 0);
@@ -95,6 +100,40 @@ test('colours parse and shade lightest on top in both themes', () => {
     const d = (c) => Math.abs(lum(c) - api.luminance(paper));
     assert.ok(d(far.right) < d(f.right));
   }
+});
+
+test('a lattice: a shell with edges marked, see-through inside', () => {
+  const l = api.lattice(1, 1, 1, 0.25);
+  const kinds = [0, 0, 0, 0];
+  for (let i = 0; i < l.n; i++) {
+    kinds[l.kind[i]] += 1;
+    assert.ok(Math.abs(l.x[i]) <= 0.5 + 1e-9);
+  }
+  // 5 points a side: 8 corners and 12 edges of 3 inner points.
+  assert.equal(kinds[api.EDGE], 8 + 12 * 3);
+  // Faces: 9 inner points each, the top's marked TOP.
+  assert.equal(kinds[api.TOP], 9);
+  assert.equal(kinds[api.SIDE], 5 * 9);
+  // A third of the 27 inside.
+  assert.equal(kinds[api.INSIDE], 9);
+  // A side thinner than the spacing is one layer.
+  const thin = api.lattice(1, 0.05, 1, 0.25);
+  assert.ok(Array.from(thin.y).every((y) => y === 0));
+});
+
+test('glyphs grow denser with weight and nearness', () => {
+  assert.ok(api.level(api.EDGE, 0.5) > api.level(api.SIDE, 0.5));
+  assert.ok(api.level(api.SIDE, 1) >= api.level(api.SIDE, 0));
+  assert.ok(api.level(api.INSIDE, 0) < api.level(api.EDGE, 1));
+  assert.equal(api.level(api.EDGE, 1), api.RAMP.length - 1);
+  assert.equal(api.level(api.SIDE, 0.5, true),
+               api.level(api.SIDE, 0.5) + 1);
+  // A few twinkle at a time, not many.
+  let on = 0;
+  for (let i = 0; i < 1000; i++) {
+    on += api.twinkles(i / 1000, 3.3) ? 1 : 0;
+  }
+  assert.ok(on > 0 && on < 60, `${on} of 1000`);
 });
 
 test('the projection shows top, left (-z) and right (+x) faces', () => {
