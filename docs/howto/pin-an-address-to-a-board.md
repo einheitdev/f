@@ -18,7 +18,7 @@ The hostname is optional.
 
 ## What just happened
 
-The reservation went into `system.yaml`, next to the range it comes out of, with your comments intact. It is the model that was edited, not the generated dnsmasq config — see [concepts.md](../concepts.md#generated-files-and-why-you-never-edit-them).
+The reservation went into `system.yaml`, next to the range it comes out of, with your comments intact. It is the model that was edited, not the generated dnsmasq config; see [concepts.md](../concepts.md#generated-files-and-why-you-never-edit-them).
 
 You did not have to say which zone. The address is matched against the subnets of the zones that serve DHCP; an address matching none, or more than one, is refused with the candidates named.
 

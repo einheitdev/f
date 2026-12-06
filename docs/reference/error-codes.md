@@ -8,11 +8,11 @@ error[SC024]: 14:7: zone 'testnet' serves DHCP but no interface in it
   hint: a DHCP server needs an address on the segment it serves
 ```
 
-`error` is refused — nothing was applied. `warning` is not refused: it is something legal that somebody has been surprised by.
+`error` is refused: nothing was applied. `warning` is not refused: it is something legal that somebody has been surprised by.
 
 ---
 
-## System configuration — `SC0xx`
+## System configuration: `SC0xx`
 
 Emitted by `check system` and `apply system` against `/etc/f/system.yaml`.
 
@@ -47,7 +47,7 @@ Emitted by `check system` and `apply system` against `/etc/f/system.yaml`.
 | `SC026` | DHCP range outside the zone's subnet. | |
 | `SC027` | Bad or out-of-subnet reservation. | The reserved address must be inside the serving zone's subnet. |
 | `SC028` | More than one DNS forwarder bound to one zone, or a malformed upstream. | |
-| `SC045` | *(warning)* DNS rebind protection is on and exempts no domain. | See below — this one has bitten people. |
+| `SC045` | *(warning)* DNS rebind protection is on and exempts no domain. | See below; this one has bitten people. |
 | `SC046` | *(warning)* `rebind_ok` listed while protection is off, so it exempts nothing. | Remove it, or set `stop_dns_rebind: true`. |
 
 ### IPv6
@@ -55,7 +55,7 @@ Emitted by `check system` and `apply system` against `/etc/f/system.yaml`.
 | Code | Meaning | Usual fix |
 |---|---|---|
 | `SC029` | Zone asks for router advertisements but nothing can send them. | |
-| `SC030` | Zone asks for `ipv6: full`, which this build refuses. | The datapath cannot classify an ICMPv6 error as `related`, and v6 routers never fragment — so Packet Too Big cannot get through and large transfers hang with nothing logged. Use `off` or `ra`. See [IPV6_STANCE.md](../IPV6_STANCE.md). |
+| `SC030` | Zone asks for `ipv6: full`, which this build refuses. | The datapath cannot classify an ICMPv6 error as `related`, and v6 routers never fragment, so Packet Too Big cannot get through and large transfers hang with nothing logged. Use `off` or `ra`. See [IPV6_STANCE.md](../IPV6_STANCE.md). |
 | `SC031` | Zone asks for RAs but has no prefix to advertise. | Give an interface in the zone an `address6:`. Without it dnsmasq's `enable-ra` generates a config line and sends nothing. |
 | `SC032` | IPv6 address on a port whose zone says v6 is off. | A contradiction, refused rather than silently ignored. |
 
@@ -85,7 +85,7 @@ error[SC081]: 5:3: interface 'ens5' sets address: 10.0.0.5/24, but its addressin
 | `SC041` | More than one NTP server bound to one zone. | |
 | `SC042` | NTP server in a zone that also holds a DHCP client. | |
 | `SC043` | NTP zone has no statically addressed interface. | |
-| `SC044` | *(warning)* Nothing is configured to set the clock. | Every timestamp on the box — conntrack ages, lease times, log lines — is stated in a clock that will never be set. Add an `ntp:` block. |
+| `SC044` | *(warning)* Nothing is configured to set the clock. | Every timestamp on the box (conntrack ages, lease times, log lines) is stated in a clock that will never be set. Add an `ntp:` block. |
 
 ### `SC045` in detail
 
@@ -98,7 +98,7 @@ warning[SC045]: zone 'testnet' discards upstream answers that point
         `stop_dns_rebind`
 ```
 
-This is the one whose symptom points nowhere near its cause. With `stop_dns_rebind: true`, dnsmasq discards any *upstream* answer pointing into private address space. In an office, internal names — the file server, the git server, the printer — are private-addressed by definition, so every one of them resolves to an empty answer with no error code. The only trace is a `possible DNS-rebind attack detected` line in a journal nobody has a reason to be reading.
+This is the one whose symptom points nowhere near its cause. With `stop_dns_rebind: true`, dnsmasq discards any *upstream* answer pointing into private address space. In an office, internal names (the file server, the git server, the printer) are private-addressed by definition, so every one of them resolves to an empty answer with no error code. The only trace is a `possible DNS-rebind attack detected` line in a journal nobody has a reason to be reading.
 
 The setting is off by default for that reason. If you want it, name the exceptions:
 
@@ -134,7 +134,7 @@ Emitted by `fwl check`, `fwl compile` and `einheit-f reload firewall`. They are 
 | Message | Meaning |
 |---|---|
 | `pkt.dst_port requires 'pkt.proto == tcp or udp' guard` | A port comparison needs a protocol guard in the same condition. Without it the program would read whatever bytes sit at the port offset of an ICMP packet. The same applies to `pkt.tcp.*` and `pkt.icmp.*`. |
-| `ordered comparison rejected` | `<`, `<=`, `>`, `>=` on a value that is a name rather than a number — `conntrack(pkt).state`, `pkt.zone`, an address. |
+| `ordered comparison rejected` | `<`, `<=`, `>`, `>=` on a value that is a name rather than a number: `conntrack(pkt).state`, `pkt.zone`, an address. |
 | `pkt.zone is not supported inside a helper def` | A shared helper is compiled once and called from several zones, so it has no single ingress zone. Put the zone-specific part in the caller. |
 | `'chain' is a Tier 1 stage boundary` | `chain` separates rules; a function body is not a rule list. |
 | `bool in non-bool context` | There is no truthiness. `if my_u16:` is a type error, not "non-zero". |
