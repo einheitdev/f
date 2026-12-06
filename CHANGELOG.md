@@ -11,6 +11,10 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 - Releases sign the images and the Helm chart with cosign keyless from the release workflow ([docs/security.md](docs/security.md#verifying-a-release)); Artifact Hub shows the chart as signed.
 - `brand/`: einheit's logo, icon and favicons, generated from the fonts' outlines by `brand/logo.py`, with the fonts and their licences. The Helm chart's icon is the new icon.
 
+### Changed
+
+- The website in einheit's identity: a new home page, a page for the Kubernetes CNI (`/kubernetes/`) and one for the firewall (`/firewall/`), a navbar and footer of its own, and the docs, blog, benchmarks and install page restyled; light and dark follow the visitor's system setting. The fonts (IBM Plex) are served from the site itself, not from Google Fonts.
+
 ## [0.15.1] - 2026-12-06
 
 ### Added
