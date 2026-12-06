@@ -1,0 +1,39 @@
+# Pushes deploy/helm/artifacthub-repo.yml into the chart's OCI repository
+# as the tag artifacthub.io, where Artifact Hub reads the repository's ID
+# and marks the publisher verified (docs/releasing.md, "Artifact Hub").
+# It runs when the file changes on master, or by hand.
+name: artifacthub
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - deploy/helm/artifacthub-repo.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  push:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oras-project/setup-oras@v1
+
+      - name: Log in to ghcr.io
+        run: >
+          echo "${{ secrets.GITHUB_TOKEN }}" |
+          oras login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Push the repository metadata
+        working-directory: deploy/helm
+        run: >
+          oras push ghcr.io/einheitdev/charts/f:artifacthub.io
+          --config /dev/null:application/vnd.cncf.artifacthub.config.v1+yaml
+          artifacthub-repo.yml:application/vnd.cncf.artifacthub.repository-metadata.layer.v1.yaml
+
+      - name: Show what is there
+        run: oras manifest fetch ghcr.io/einheitdev/charts/f:artifacthub.io

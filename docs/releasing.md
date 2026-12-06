@@ -109,7 +109,7 @@ Merge the release branch into master, tag the merge `vX.Y.Z` (an annotated tag, 
 
 Artifact Hub indexes the chart's OCI repository, `oci://ghcr.io/einheitdev/charts/f`, and shows each version's README, values, CRDs, links, changes and image scan from what the chart carries (`deploy/helm/f/Chart.yaml`'s `artifacthub.io/*` annotations, its README.md, and the changes `ci/build.py chart` adds). A version is shown as it was pushed, and a release's chart is never pushed again, so a fix to the metadata reaches Artifact Hub with the next release.
 
-The repository's own metadata, [deploy/helm/artifacthub-repo.yml](../deploy/helm/artifacthub-repo.yml), is pushed once by hand, after the repository is added in Artifact Hub's control panel (kind Helm charts, URL `oci://ghcr.io/einheitdev/charts/f`) and its ID, from the repository's card, is written into the file as `repositoryID`. With [oras](https://oras.land/), logged in to ghcr.io with a token that may write `einheitdev/charts/f` (`oras login ghcr.io`), from the repository's root:
+The repository's own metadata, [deploy/helm/artifacthub-repo.yml](../deploy/helm/artifacthub-repo.yml), carries the repository's ID from Artifact Hub's control panel (the repository was added there as kind Helm charts, URL `oci://ghcr.io/einheitdev/charts/f`). The `artifacthub` workflow ([.github/workflows/artifacthub.yml](../.github/workflows/artifacthub.yml)) pushes it whenever it changes on master, or when run by hand. By hand instead, with [oras](https://oras.land/) logged in to ghcr.io with a token that may write `einheitdev/charts/f` (`oras login ghcr.io`), from the repository's root:
 
 ```sh
 cd deploy/helm
