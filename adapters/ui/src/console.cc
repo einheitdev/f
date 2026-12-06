@@ -697,6 +697,27 @@ auto Console::Live() const -> json {
           {"reason", Str(status_, "reason")}};
 }
 
+auto Console::LoginInfo() const -> json {
+  std::lock_guard<std::mutex> lk(mu_);
+  size_t armed = 0, total = 0;
+  ArmedText(&armed, &total);
+  std::string state;
+  if (!Connected()) {
+    // Not FdError(): that sentence names the socket's path and owner.
+    state = "The firewall daemon is not answering.";
+  } else if (total == 0 || armed == 0) {
+    state = "NOT filtering: no port is armed.";
+  } else if (armed < total) {
+    state = std::format("NOT filtering on {} of {} ports.", total - armed,
+                        total);
+  }
+  return {{"host", cfg_.hostname},
+          {"version", Connected() ? "f " + Str(status_, "fd_version")
+                                  : std::string()},
+          {"state_text", state},
+          {"password_rule", "10 characters or more"}};
+}
+
 auto Console::Shell(std::string_view user, NavRole role) const -> json {
   const auto live = Live();
   const auto& text = live["text"];

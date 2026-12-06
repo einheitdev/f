@@ -622,28 +622,81 @@ TEST(SystemPage, Renders) {
   EXPECT_TRUE(Has(html, "<dd>karl</dd>"));
 }
 
-TEST(AuthPages, TheLoginFormCarriesItsCsrfTokenInTheConsoleLook) {
+TEST(AuthPages, TheLoginFormInTheConsolesIdentity) {
   const auto eng = ConsoleEngine();
-  const auto html = RenderWith(eng, "auth/login",
-                               json{{"product", "f firewall"},
-                                    {"error", "Wrong user name or password."},
-                                    {"next", "/traffic/drops"},
-                                    {"user", ""},
-                                    {"csrf", "abc123"}});
+  const json base = {{"product", "f firewall"},
+                     {"error", "Wrong user name or password."},
+                     {"kind", "credentials"},
+                     {"next", "/traffic/drops"},
+                     {"user", ""},
+                     {"csrf", "abc123"},
+                     {"host", "fw-edge-01"},
+                     {"version", "f 0.15.1"},
+                     {"state_text", ""}};
+  const auto html = RenderWith(eng, "auth/login", base);
   for (const char* want :
        {"name=\"csrf\" value=\"abc123\"", "name=\"password\"",
         "name=\"next\" value=\"/traffic/drops\"",
-        "Wrong user name or password.", "/assets/console/console.css",
-        "/brand/lockup-dark.svg", "method=\"post\" action=\"/login\""}) {
+        "Wrong user name or password.", "data-kind=\"credentials\"",
+        "/assets/console/console.css", "/brand/lockup-dark.svg",
+        "/brand/lockup-light.svg", "method=\"post\" action=\"/login\"",
+        "einheit f on <b>fw-edge-01</b>", "f 0.15.1", "id=\"reveal\"",
+        "Caps Lock is on", "autocomplete=\"current-password\"",
+        "prefers-color-scheme"}) {
     EXPECT_TRUE(Has(html, want)) << want;
   }
+  // Nothing is fetched from anywhere but this box.
+  EXPECT_FALSE(Has(html, "http://"));
+  EXPECT_FALSE(Has(html, "https://"));
+  // A healthy box has no state line.
+  EXPECT_FALSE(Has(html, "c-auth-state"));
+
+  auto down = base;
+  down["error"] = "";
+  down["kind"] = "";
+  down["state_text"] = "The firewall daemon is not answering.";
+  const auto warned = RenderWith(eng, "auth/login", down);
+  EXPECT_TRUE(Has(warned, "c-auth-state"));
+  EXPECT_TRUE(Has(warned, "The firewall daemon is not answering."));
+  EXPECT_FALSE(Has(warned, "c-auth-msg"));
+
+  auto expired = base;
+  expired["error"] = "Your session ended. Log in again.";
+  expired["kind"] = "expired";
+  EXPECT_TRUE(Has(RenderWith(eng, "auth/login", expired),
+                  "c-auth-msg\" role=\"alert\" data-kind=\"expired\""));
+
+  // What the gate alone supplies is enough: no host, no kind.
+  const auto bare = RenderWith(eng, "auth/login",
+                               json{{"product", "f firewall"},
+                                    {"error", ""},
+                                    {"next", "/"},
+                                    {"user", ""},
+                                    {"csrf", "t"}});
+  EXPECT_TRUE(Has(bare, "name=\"csrf\" value=\"t\""));
+}
+
+TEST(AuthPages, TheSetupPageSaysHowToMakeTheFirstAccount) {
+  const auto eng = ConsoleEngine();
   const auto setup = RenderWith(
       eng, "auth/setup",
       json{{"product", "f firewall"}, {"unreadable", false},
-           {"detail", ""},
+           {"detail", ""}, {"host", "fw-edge-01"},
+           {"password_rule", "10 characters or more"},
            {"command", "sudo einheit-f set ui user <name> role admin"}});
   EXPECT_TRUE(Has(setup, "sudo einheit-f set ui user &lt;name&gt; role "
                          "admin"));
+  EXPECT_TRUE(Has(setup, "Create the first account"));
+  EXPECT_TRUE(Has(setup, "10 characters or more"));
+  EXPECT_TRUE(Has(setup, "fw-edge-01"));
+  EXPECT_FALSE(Has(setup, "<form"));
+  const auto broken = RenderWith(
+      eng, "auth/setup",
+      json{{"product", "f firewall"}, {"unreadable", true},
+           {"detail", "line 3: not name:role:hash"},
+           {"command", "sudo einheit-f set ui user <name> role admin"}});
+  EXPECT_TRUE(Has(broken, "The account file cannot be read"));
+  EXPECT_TRUE(Has(broken, "line 3: not name:role:hash"));
 }
 
 }  // namespace

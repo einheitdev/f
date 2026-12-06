@@ -153,6 +153,12 @@ class Console {
   /// The shell's live values, as `console.js` applies them.
   auto Live() const -> nlohmann::json;
 
+  /// What a caller who has not logged in may be shown: the host name,
+  /// fd's version, and `state_text`, one line that is empty unless fd
+  /// does not answer or a port is not filtered. State only: never an
+  /// address, a path or anything of the policy.
+  auto LoginInfo() const -> nlohmann::json;
+
   /// The Overview page.
   /// @param range Time-range word.
   auto Overview(std::string_view range) const -> nlohmann::json;

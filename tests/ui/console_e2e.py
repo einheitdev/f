@@ -35,6 +35,170 @@ from websockets.sync.client import connect
 DESKTOP = (1440, 900)
 PHONE = (390, 844)
 
+# Window sizes the layout must hold at: (name, CSS width, CSS height,
+# device scale factor). A browser zoomed to 125% or 150% in a 1920
+# pixel window is a narrower viewport at a higher scale factor.
+LAYOUTS = [
+    ("1920x1080", 1920, 1080, 1),
+    ("1680x1050", 1680, 1050, 1),
+    ("1280x800", 1280, 800, 1),
+    ("1024x768", 1024, 768, 1),
+    ("1920x1080-zoom125", 1536, 864, 1.25),
+    ("1920x1080-zoom150", 1280, 720, 1.5),
+    ("390x844", 390, 844, 1),
+]
+
+# What a layout may never do, found by measuring the page. Returns a
+# list of sentences, empty when the page holds.
+LAYOUT_AUDIT = r"""
+(() => {
+  const bad = [];
+  const vw = window.innerWidth, vh = window.innerHeight;
+  const name = (el) => {
+    const label = el.getAttribute('aria-label') || el.dataset.cell ||
+                  el.id || el.className.toString().split(' ')[0];
+    return el.tagName.toLowerCase() + '[' + label + ']';
+  };
+  const shown = (el) => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 &&
+           getComputedStyle(el).visibility !== 'hidden';
+  };
+  // 1. Nothing scrolls sideways: not the document, not the page area.
+  const doc = document.documentElement;
+  if (doc.scrollWidth > vw + 1) {
+    bad.push('the document is ' + doc.scrollWidth + 'px wide in a ' + vw +
+             'px window');
+  }
+  for (const sel of ['.c-content', '.c-top', '.c-toolbar', '.c-status']) {
+    const el = document.querySelector(sel);
+    if (el && el.scrollWidth > el.clientWidth + 1) {
+      bad.push(sel + ' is ' + el.scrollWidth + 'px wide in ' +
+               el.clientWidth + 'px');
+    }
+  }
+  // 2. The shell and every card and panel are inside the window.
+  const inside = '.c-top > *, .c-top-right > *, .c-toolbar > *, ' +
+                 '.c-cell, .c-panel, .c-legacy .card, .c-rail, ' +
+                 '.c-auth-card, .c-auth-head, .c-auth-card input, ' +
+                 '.c-auth-card .c-btn';
+  for (const el of document.querySelectorAll(inside)) {
+    if (!shown(el)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.right > vw + 1 || r.left < -1) {
+      bad.push(name(el) + ' reaches from ' + Math.round(r.left) + ' to ' +
+               Math.round(r.right) + ' in a ' + vw + 'px window');
+    }
+  }
+  // 3. No panel or card clips its content: what does not fit scrolls.
+  for (const el of document.querySelectorAll(
+           '.c-panel, .c-cell, .c-legacy .card')) {
+    if (!shown(el)) continue;
+    if (el.scrollHeight > el.clientHeight + 1) {
+      bad.push(name(el) + ' clips its content: ' + el.scrollHeight +
+               'px in ' + el.clientHeight + 'px');
+    }
+  }
+  for (const el of document.querySelectorAll('.c-panel-body')) {
+    if (!shown(el)) continue;
+    const oy = getComputedStyle(el).overflowY;
+    const scrolls = oy === 'auto' || oy === 'scroll';
+    const inner = el.querySelector('.c-scroll');
+    if (el.scrollHeight > el.clientHeight + 1 && !scrolls && !inner) {
+      bad.push('a panel body clips ' + el.scrollHeight + 'px in ' +
+               el.clientHeight + 'px without scrolling');
+    }
+    // A body squeezed to a sliver shows nothing, scrollbar or not: one
+    // that scrolls must still show three rows of what it holds.
+    if (el.clientHeight < Math.min(78, el.scrollHeight - 1)) {
+      bad.push('a panel body of ' + name(el.parentElement) + ' is ' +
+               el.clientHeight + 'px high');
+    }
+  }
+  // 4. Nothing lies over a panel's title bar or a card.
+  for (const el of document.querySelectorAll('.c-panel-head, .c-cell')) {
+    if (!shown(el)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.top < 0 || r.bottom > vh || r.left < 0 || r.right > vw) continue;
+    // Scrolled out of the page area is hidden, not covered.
+    const page = (el.closest('.c-content') || document.body)
+        .getBoundingClientRect();
+    if (r.top < page.top || r.bottom > page.bottom) continue;
+    for (const fx of [0.15, 0.5, 0.85]) {
+      const top = document.elementFromPoint(r.left + r.width * fx,
+                                            r.top + r.height / 2);
+      if (top && !el.contains(top) && !top.contains(el)) {
+        bad.push(name(top) + ' "' + top.textContent.trim().slice(0, 24) +
+                 '" lies over ' + name(el));
+        break;
+      }
+    }
+  }
+  // 5. What is for screen readers only takes no room and shows nothing.
+  for (const el of document.querySelectorAll('.c-sr')) {
+    const r = el.getBoundingClientRect();
+    if (r.width > 1.5 || r.height > 1.5) {
+      bad.push('a screen-reader-only block is ' + Math.round(r.width) +
+               'x' + Math.round(r.height) + ' and visible');
+    }
+  }
+  // 5b. A column is wide enough to read its own heading.
+  for (const th of document.querySelectorAll('.c-table th')) {
+    if (!shown(th)) continue;
+    if (th.scrollWidth > th.clientWidth + 1) {
+      bad.push('the column "' + th.textContent.trim() + '" of ' +
+               name(th.closest('.c-panel') || th) +
+               ' is too narrow for its heading');
+    }
+  }
+  // 5c. The status bar says whole words.
+  for (const el of document.querySelectorAll('.c-status-item')) {
+    if (!shown(el)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.right > vw + 1) {
+      bad.push('the status bar item "' + el.textContent.trim() +
+               '" runs off the window');
+    }
+  }
+  // 6. No text paints outside the panel or card it belongs to.
+  const walker = document.createTreeWalker(
+      document.querySelector('.c-main') || document.body,
+      NodeFilter.SHOW_TEXT);
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    if (!n.textContent.trim()) continue;
+    const host = n.parentElement.closest('.c-panel, .c-cell');
+    if (!host || n.parentElement.closest('.c-sr')) continue;
+    const range = document.createRange();
+    range.selectNodeContents(n);
+    const r = range.getBoundingClientRect();
+    const h = host.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0) continue;
+    // Scrolled-away rows are clipped by their scroller, which is fine.
+    if (n.parentElement.closest('.c-scroll, .c-panel-body, .c-code')) {
+      if (r.left >= h.left - 1 && r.right <= h.right + 1) continue;
+    }
+    if (r.left < h.left - 1 || r.right > h.right + 1 ||
+        r.top < h.top - 1 || r.bottom > h.bottom + 1) {
+      const clipped = (() => {
+        for (let p = n.parentElement; p && p !== host.parentElement;
+             p = p.parentElement) {
+          const cs = getComputedStyle(p);
+          if (cs.overflowX !== 'visible' || cs.overflowY !== 'visible') {
+            return true;
+          }
+        }
+        return false;
+      })();
+      if (!clipped) {
+        bad.push('text "' + n.textContent.trim().slice(0, 30) +
+                 '" paints outside ' + name(host));
+      }
+    }
+  }
+  return bad;
+})()
+"""
+
 class Browser:
   """One headless Chromium tab, spoken to over the DevTools protocol."""
 
@@ -144,9 +308,9 @@ class Browser:
       self.wait("document.documentElement.dataset.consoleReady === 'true'",
                 f"console.js on {url}")
 
-  def size(self, width, height):
+  def size(self, width, height, scale=1):
     self.call("Emulation.setDeviceMetricsOverride", width=width,
-              height=height, deviceScaleFactor=1, mobile=width < 600)
+              height=height, deviceScaleFactor=scale, mobile=width < 600)
 
   def key(self, key, code=None, ctrl=False):
     """Press and release one key."""
@@ -161,6 +325,108 @@ class Browser:
 
   def shot(self, path):
     data = self.call("Page.captureScreenshot", format="png")["data"]
+    pathlib.Path(path).write_bytes(base64.b64decode(data))
+
+class Firefox:
+  """A headless Firefox tab, spoken to over WebDriver BiDi.
+
+  Enough of `Browser` for the layout checks: Firefox lays out tables,
+  captions and flex rows by its own reading of the rules, and a page
+  that holds in Chromium has broken in it.
+  """
+
+  def __init__(self, firefox):
+    self._profile = tempfile.mkdtemp(prefix="console-e2e-ff-")
+    self._proc = subprocess.Popen(
+        [firefox, "--headless", "--no-remote", "--profile", self._profile,
+         "--remote-debugging-port", "0", "about:blank"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    url = None
+    deadline = time.time() + 60
+    while time.time() < deadline:
+      line = self._proc.stderr.readline()
+      if "WebDriver BiDi listening on" in line:
+        url = line.rsplit(" ", 1)[1].strip()
+        break
+      if not line and self._proc.poll() is not None:
+        break
+    if not url:
+      self.close()
+      raise RuntimeError("Firefox did not open its BiDi port")
+    self._ws = connect(url + "/session", max_size=None)
+    self._ids = itertools.count(1)
+    self.errors = []
+    self.call("session.new", capabilities={})
+    tree = self.call("browsingContext.getTree")
+    self._ctx = tree["contexts"][0]["context"]
+
+  def close(self):
+    """Stop the browser this object started, and only that one."""
+    try:
+      self._ws.close()
+    except Exception:  # pylint: disable=broad-except
+      pass
+    self._proc.terminate()
+    try:
+      self._proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+      self._proc.kill()
+    shutil.rmtree(self._profile, ignore_errors=True)
+
+  def call(self, method, **params):
+    """Send one command and return its result."""
+    msg_id = next(self._ids)
+    self._ws.send(json.dumps({"id": msg_id, "method": method,
+                              "params": params}))
+    while True:
+      msg = json.loads(self._ws.recv(timeout=60))
+      if msg.get("id") == msg_id:
+        if msg.get("type") == "error":
+          raise RuntimeError(f"{method}: {msg.get('message')}")
+        return msg.get("result", {})
+
+  def pump(self, seconds):
+    time.sleep(seconds)
+
+  def js(self, expression):
+    """Evaluate JavaScript in the page and return its value."""
+    r = self.call("script.evaluate",
+                  expression=f"JSON.stringify(eval({json.dumps(expression)}))",
+                  target={"context": self._ctx}, awaitPromise=True)
+    if r.get("type") != "success":
+      raise RuntimeError(f"js failed: {expression}: {r}")
+    value = r["result"].get("value")
+    return None if value is None else json.loads(value)
+
+  def wait(self, expression, what, seconds=15):
+    end = time.time() + seconds
+    while time.time() < end:
+      if self.js(expression):
+        return
+      time.sleep(0.15)
+    raise AssertionError(f"timed out waiting for {what}")
+
+  def goto(self, url, ready=True):
+    self.call("browsingContext.navigate", context=self._ctx, url=url,
+              wait="complete")
+    if ready:
+      self.wait("document.documentElement.dataset.consoleReady === 'true'",
+                f"console.js on {url}")
+
+  def size(self, width, height, scale=1):
+    self.call("browsingContext.setViewport", context=self._ctx,
+              viewport={"width": width, "height": height},
+              devicePixelRatio=scale)
+
+  def key(self, key, code=None, ctrl=False):
+    """Dispatch a key to the page (enough for j, Enter and Escape)."""
+    del code, ctrl
+    self.js(f"document.dispatchEvent(new KeyboardEvent('keydown', "
+            f"{{key: {key!r}, bubbles: true}})) || true")
+
+  def shot(self, path):
+    data = self.call("browsingContext.captureScreenshot",
+                     context=self._ctx)["data"]
     pathlib.Path(path).write_bytes(base64.b64decode(data))
 
 class Check:
@@ -436,6 +702,116 @@ def theme_and_shots(b, c, url, shots):
          "the theme switch switches")
   b.js("localStorage.setItem('einheit:theme', 'dark')")
 
+def auth_page_checks(b, c, url, setup_url, shots, tag=""):
+  """The login and setup pages, before anybody is logged in."""
+  shots.mkdir(parents=True, exist_ok=True)
+  pages = [("login", url + "/login")]
+  if setup_url:
+    pages.append(("setup", setup_url.rstrip("/") + "/"))
+  for name, w, h, scale in LAYOUTS:
+    b.size(w, h, scale)
+    for page, address in pages:
+      b.goto(address, ready=False)
+      b.js("localStorage.setItem('einheit:theme', 'dark')")
+      b.goto(address, ready=False)
+      b.pump(0.4)
+      b.shot(shots / f"layout-{page}-{name}{tag}.png")
+      for problem in b.js(LAYOUT_AUDIT):
+        c.that(False, f"{page} at {name}{tag}: {problem}")
+      c.that(b.js("document.documentElement.scrollWidth <= "
+                  "window.innerWidth + 1"),
+             f"{page} at {name}{tag} does not scroll sideways")
+      c.that(b.js("document.querySelector('.c-logo-dark').naturalWidth > 0"),
+             f"{page} at {name}{tag} shows the lockup")
+  b.size(*DESKTOP)
+  # Light, as a system set to light gets it with no choice stored.
+  b.goto(url + "/login", ready=False)
+  b.js("localStorage.setItem('einheit:theme', 'light')")
+  b.goto(url + "/login", ready=False)
+  c.that(b.js("document.documentElement.dataset.theme") == "light",
+         "the login page follows the chosen theme")
+  b.shot(shots / f"layout-login-light{tag}.png")
+  b.js("localStorage.removeItem('einheit:theme')")
+  b.goto(url + "/login", ready=False)
+  c.that(b.js("document.documentElement.dataset.theme") == b.js(
+      "matchMedia('(prefers-color-scheme: light)').matches ? 'light' : "
+      "'dark'"), "with no choice stored the login page follows the system")
+  c.that(b.js("performance.getEntriesByType('resource').every(e => "
+              "new URL(e.name).origin === location.origin)"),
+         "the login page asks nothing of any other host")
+  # The form: a show-password toggle, and an error that says which.
+  c.has(b, 'input[name="csrf"]', "the login form carries a CSRF token")
+  b.js("document.querySelector('#password').value = 'x'; "
+       "document.querySelector('#reveal').click()")
+  c.that(b.js("document.querySelector('#password').type") == "text",
+         "Show reveals the password")
+  b.js("document.querySelector('#reveal').click()")
+  c.that(b.js("document.querySelector('#password').type") == "password",
+         "Hide hides it again")
+  b.js("document.querySelector('#user').value = 'nobody-e2e'; "
+       "document.querySelector('#password').value = 'not the password'; "
+       "document.querySelector('form').submit()")
+  b.wait("!!document.querySelector('.c-auth-msg')",
+         "the wrong-password message")
+  c.that(b.js("document.querySelector('.c-auth-msg').dataset.kind") ==
+         "credentials", "a wrong password is said to be one")
+  b.shot(shots / f"layout-login-wrong-password{tag}.png")
+  b.js("localStorage.setItem('einheit:theme', 'dark')")
+  b.errors.clear()
+
+def layout_checks(b, c, url, shots, tag=""):
+  """Every page at every window size: measured, then photographed."""
+  shots.mkdir(parents=True, exist_ok=True)
+  b.js("localStorage.setItem('einheit:theme', 'dark')")
+  for name, w, h, scale in LAYOUTS:
+    b.size(w, h, scale)
+    for path, title, _ in PAGES:
+      b.goto(url + path)
+      opened = False
+      if path == "/traffic/drops" and b.js(
+          "!!document.querySelector('#drops-rows tr[data-row]')"):
+        b.js("document.querySelector('#drops-rows tr[data-row]').click()")
+        b.wait("!document.querySelector('[data-inspector]').hidden",
+               "the inspector to open")
+        opened = True
+      # Long enough for the plots to draw and one refresh to land.
+      b.pump(2.4)
+      slug = path.strip("/").replace("/", "-") or "overview"
+      b.shot(shots / f"layout-{slug}-{name}{tag}.png")
+      for problem in b.js(LAYOUT_AUDIT):
+        c.that(False, f"{title} at {name}{tag}: {problem}")
+      c.passed += 1
+      if path == "/":
+        cells = b.js(
+            "Array.from(document.querySelectorAll('#ov-cells .c-cell'))"
+            ".map(e => { const r = e.getBoundingClientRect(); return "
+            "[r.left, r.right, r.width]; })")
+        c.that(len(cells) == 7 and all(
+            lo >= 0 and hi <= w + 1 and width >= 130
+            for lo, hi, width in cells),
+               f"Overview at {name}{tag}: all seven cards are whole and "
+               f"inside the window")
+      if opened:
+        b.js("document.querySelector('[data-inspector-close]').click()")
+      b.errors.clear()
+  b.size(*DESKTOP)
+
+def firefox_layout(c, args, url, password):
+  """The same measurements in Firefox, which lays out by its own lights."""
+  f = Firefox(args.firefox)
+  try:
+    f.size(*DESKTOP)
+    auth_page_checks(f, c, url, args.setup_url, args.shots, "-firefox")
+    f.goto(url + "/login", ready=False)
+    f.js(f"document.querySelector('#user').value = {args.user!r};"
+         f"document.querySelector('#password').value = {password!r};"
+         "document.querySelector('form').submit()")
+    f.wait("location.pathname !== '/login' && "
+           "document.readyState === 'complete'", "the Firefox login")
+    layout_checks(f, c, url, args.shots, "-firefox")
+  finally:
+    f.close()
+
 def logout(b, c, url):
   b.goto(url + "/")
   b.js("document.querySelector('form[action=\"/logout\"]').submit()")
@@ -455,6 +831,11 @@ def main():
                   help="directory the screenshots go to")
   ap.add_argument("--chromium", default=shutil.which("chromium") or
                   "/usr/bin/chromium")
+  ap.add_argument("--firefox", default=shutil.which("firefox") or "",
+                  help="a Firefox to repeat the layout checks in; empty "
+                       "skips them")
+  ap.add_argument("--setup-url", default="",
+                  help="a dashboard with no account yet, for its setup page")
   ap.add_argument("--expect-drops", action="store_true",
                   help="require drop events to be arriving")
   args = ap.parse_args()
@@ -466,6 +847,8 @@ def main():
   try:
     b.size(*DESKTOP)
     steps = [
+        ("login and setup pages",
+         lambda: auth_page_checks(b, c, url, args.setup_url, args.shots)),
         ("login", lambda: login(b, c, url, args.user, password)),
         ("shell and keyboard", lambda: shell_checks(b, c, url)),
         ("overview", lambda: overview_checks(b, c, url)),
@@ -485,12 +868,17 @@ def main():
                   "\"page\"]')"), f"{title} is marked in the rail")
       b.pump(1.0)
       c.no_errors(b, title)
+    print("layout at every window size")
+    layout_checks(b, c, url, args.shots)
     print("themes and screenshots")
     theme_and_shots(b, c, url, args.shots)
     print("logout")
     logout(b, c, url)
   finally:
     b.close()
+  if args.firefox:
+    print("layout at every window size, in Firefox")
+    firefox_layout(c, args, url, password)
   print(f"{c.passed} checks passed, {len(c.failed)} failed; screenshots in "
         f"{args.shots}")
   return 1 if c.failed else 0

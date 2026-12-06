@@ -31,7 +31,7 @@
         <div class="c-plot c-plot-strip" id="drops-plot" data-plot-url="/api/plot?which=drops" data-plot-ms="2000" data-height="70" data-pausable>
           <div class="c-plot-legend"></div>
           <div class="c-plot-area"><div class="c-plot-empty" hidden>no samples yet</div></div>
-          <table class="c-plot-table"></table>
+          <div class="c-sr"><table class="c-plot-table"></table></div>
         </div>
         <div class="c-scroll" id="drops-rows" data-poll="/traffic/drops/rows" data-poll-ms="1000" data-pausable
              data-keys data-inspect-url="/traffic/drops/inspect">

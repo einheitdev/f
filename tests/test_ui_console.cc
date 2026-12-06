@@ -202,6 +202,40 @@ TEST(Shell, AnUnconfirmedPolicyShowsItsCountdown) {
   EXPECT_EQ(cell["state"], "warn");
 }
 
+TEST(Shell, TheLoginPageIsToldStateAndNothingElse) {
+  auto c = Healthy();
+  c.Ingest(FirstTick(kT0));
+  auto ok = c.LoginInfo();
+  EXPECT_EQ(ok["host"], "fw-edge-01");
+  EXPECT_EQ(ok["version"], "f 0.15.1");
+  EXPECT_EQ(ok["state_text"], "");
+
+  auto part = Healthy();
+  auto in = FirstTick(kT0);
+  in.zones.body[1]["attached"] = json::array();
+  in.zones.body[1]["attached_count"] = 0;
+  part.Ingest(std::move(in));
+  EXPECT_EQ(part.LoginInfo()["state_text"],
+            "NOT filtering on 1 of 3 ports.");
+
+  auto down = Healthy();
+  down.Ingest(DownTick(kT0, "the control socket /run/f/control.sock is "
+                            "root's (0600) and this runs as www-data"));
+  const auto info = down.LoginInfo();
+  EXPECT_EQ(info["state_text"], "The firewall daemon is not answering.");
+  // A stranger learns that it is down, not where its socket is, whose
+  // it is, or which version to look up.
+  const auto all = info.dump();
+  EXPECT_EQ(all.find("control.sock"), std::string::npos);
+  EXPECT_EQ(all.find("www-data"), std::string::npos);
+  EXPECT_EQ(info["version"], "");
+  for (const auto& [k, v] : ok.items()) {
+    EXPECT_TRUE(k == "host" || k == "version" || k == "state_text" ||
+                k == "password_rule")
+        << k;
+  }
+}
+
 TEST(Sampler, RulesAreAskedAtStartAndAfterEveryReload) {
   auto c = Healthy();
   EXPECT_TRUE(c.WantsRules(fixture::Status()));

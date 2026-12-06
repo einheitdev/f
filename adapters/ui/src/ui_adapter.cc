@@ -404,6 +404,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     };
   }
 
+  auto LoginInfo() const -> json { return console_.LoginInfo(); }
+
   auto Mount(ui::AdapterContext ctx) -> void override {
     auto* eng = ctx.templates;
     auto& app = *ctx.app;
@@ -862,6 +864,11 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
 };
 
 }  // namespace
+
+auto FwLoginInfo(const ui::ProductUiAdapter& adapter) -> json {
+  const auto* fw = dynamic_cast<const FwUiAdapter*>(&adapter);
+  return fw != nullptr ? fw->LoginInfo() : json::object();
+}
 
 auto NewFwUiAdapter(FwUiConfig cfg)
     -> std::unique_ptr<ui::ProductUiAdapter> {

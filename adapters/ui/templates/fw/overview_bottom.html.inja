@@ -11,7 +11,7 @@
     </div>
 {% else %}
     <table class="c-table">
-      <colgroup><col style="width: 27%"><col style="width: 13%"><col style="width: 11%"><col><col style="width: 12%"><col style="width: 12%"></colgroup>
+      <colgroup><col style="width: 30%"><col style="width: 62px"><col style="width: 58px"><col><col style="width: 62px"><col style="width: 50px"></colgroup>
       <thead><tr><th>Source</th><th>Zone</th><th>To</th><th>Rule</th><th class="c-right">Drops</th><th class="c-right">Last</th></tr></thead>
       <tbody>
 {% for r in sources.rows %}
@@ -32,7 +32,7 @@
     <div class="c-empty"{% if not connected %} data-state="bad"{% endif %}><p>{{ ports_empty }}</p></div>
 {% else %}
     <table class="c-table">
-      <colgroup><col style="width: 14%"><col style="width: 15%"><col style="width: 11%"><col style="width: 19%"><col><col style="width: 21%"></colgroup>
+      <colgroup><col><col style="width: 62px"><col style="width: 48px"><col style="width: 76px"><col style="width: 78px"><col style="width: 84px"></colgroup>
       <thead><tr><th>Port</th><th>Zone</th><th>Link</th><th class="c-right">Rx pkt/s</th><th class="c-right">Rx bit/s</th><th>Attach</th></tr></thead>
       <tbody>
 {% for p in ports %}
@@ -53,7 +53,7 @@
     <div class="c-empty"{% if not connected %} data-state="bad"{% endif %}><p>{% if connected %}None seen yet.{% else %}{{ ports_empty }}{% endif %}</p></div>
 {% else %}
     <table class="c-table">
-      <colgroup><col style="width: 20%"><col style="width: 30%"><col></colgroup>
+      <colgroup><col style="width: 78px"><col style="width: 118px"><col></colgroup>
       <thead><tr><th>When</th><th>What</th><th>Detail</th></tr></thead>
       <tbody>
 {% for r in reloads %}

@@ -173,11 +173,19 @@ auto main(int argc, char** argv) -> int {
       "/assets/console/fonts/IBMPlexSans-500-normal.woff2",
       "/assets/console/fonts/IBMPlexSans-600-normal.woff2",
       "/assets/console/fonts/IBMPlexMono-400-normal.woff2",
+      "/assets/console/fonts/IBMPlexMono-500-normal.woff2",
+      "/assets/console/icons.svg",
       "/brand/lockup-dark.svg",
       "/brand/lockup-light.svg",
       "/brand/favicon-32.png",
   };
   gcfg.setup_command = "sudo einheit-f set ui user <name> role admin";
+  // The host name, the version and one line of state, for the login
+  // page: what an operator should see before logging in, and nothing
+  // a stranger should learn.
+  gcfg.page_extra = [raw = adapter.get()] {
+    return einheit::adapters::fw::FwLoginInfo(*raw);
+  };
   einheit::ui::auth::InstallAuth(crow_app, authn, &engine, gcfg);
   if (authn.State() != einheit::ui::auth::DirectoryState::Ready) {
     spdlog::warn("no usable web UI account in {}: serving only the setup "

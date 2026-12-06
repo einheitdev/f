@@ -2,7 +2,7 @@
 {% include "fw/rows_empty" %}
 {% else %}
 <table class="c-table">
-  <colgroup><col style="width: 62px"><col style="width: 24%"><col style="width: 24%"><col><col style="width: 84px"><col style="width: 84px"><col style="width: 76px"></colgroup>
+  <colgroup><col style="width: 62px"><col><col><col style="width: 112px"><col style="width: 88px"><col style="width: 84px"><col style="width: 60px"></colgroup>
   <thead><tr><th>Proto</th><th>Source</th><th>Destination</th><th>State</th><th>Delivered</th><th class="c-right">Packets</th><th class="c-right">Idle</th></tr></thead>
   <tbody>
 {% for r in rows %}

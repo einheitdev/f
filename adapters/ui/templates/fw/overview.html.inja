@@ -27,7 +27,7 @@
         <div class="c-plot" id="ov-plot" data-plot-url="/api/plot?which=throughput" data-plot-ms="2000" data-height="196">
           <div class="c-plot-legend"></div>
           <div class="c-plot-area"><div class="c-plot-empty" hidden>no samples yet</div></div>
-          <table class="c-plot-table"></table>
+          <div class="c-sr"><table class="c-plot-table"></table></div>
         </div>
       </div>
     </section>
@@ -35,7 +35,7 @@
 {% include "fw/overview_byrule" %}
     </section>
   </div>
-  <div class="c-row c-row-fill" id="ov-bottom" data-poll="/overview/part?part=bottom" data-poll-ms="2000">
+  <div class="c-row c-row-fill c-row-three" id="ov-bottom" data-poll="/overview/part?part=bottom" data-poll-ms="2000">
 {% include "fw/overview_bottom" %}
   </div>
 </div>

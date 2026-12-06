@@ -7,6 +7,8 @@
 #include <memory>
 #include <string>
 
+#include <nlohmann/json.hpp>
+
 #include "einheit/ui/adapter.h"
 
 namespace einheit::adapters::fw {
@@ -31,6 +33,13 @@ struct FwUiConfig {
 /// Create the f firewall UI adapter.
 auto NewFwUiAdapter(FwUiConfig cfg)
     -> std::unique_ptr<ui::ProductUiAdapter>;
+
+/// What the login and setup pages may show a caller who has not
+/// logged in: `host`, `version` and `state_text`, one line that is
+/// empty unless fd does not answer or a port is not filtered. No
+/// address, no policy, no path.
+/// @param adapter An adapter NewFwUiAdapter made.
+auto FwLoginInfo(const ui::ProductUiAdapter& adapter) -> nlohmann::json;
 
 }  // namespace einheit::adapters::fw
 
