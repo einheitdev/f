@@ -15,6 +15,7 @@ cni-vs-cilium.png for f 0.9.0's, cni-vs-cilium-<f version>.png after.
 
 import json
 import pathlib
+import shutil
 import statistics
 
 import matplotlib
@@ -26,24 +27,35 @@ from matplotlib import ticker  # noqa: E402
 
 OUT = pathlib.Path(__file__).resolve().parent
 
-# Surface and inks: the validated dark steps (dataviz reference palette).
-SURFACE = "#191919"
-TEXT = "#efefef"
+# The einheit scheme (site/src/css/custom.css, dark): the chart sits on
+# the site's surface step, text in its cream, hairlines in its border.
+SURFACE = "#1c1c1c"
+TEXT = "#ece3d0"
+# Secondary ink: the site's #828282 is 4.4:1 on SURFACE, short of 4.5:1
+# for the small axis text, so the dataviz reference step instead.
 TEXT_2 = "#9c9c9c"
-GRID = "#383838"
-BLUE = "#338ced"
-BLUE_DIM = "#1f5c99"
-ORANGE = "#e76624"
-NEUTRAL = "#5c5c5c"
-AQUA = "#00a888"
+GRID = "#333333"
+# Series. f is the site's orange ramp at its first step inside the dark
+# lightness band (#ff7f2a itself is too light for a mark); the others
+# are the site's cyan and magenta stepped into the band, and a violet.
+# Validated with the dataviz skill's validate_palette.js --mode dark
+# --surface "#1c1c1c" --pairs all: every pair clears the CVD and
+# normal-vision floors, so any two bars can sit side by side.
+ORANGE = "#f56200"
+CYAN = "#07a4a4"
+MAGENTA = "#b60bbb"
+VIOLET = "#9c86f9"
+# Not a series: the rest, de-emphasised beside the one highlighted bar;
+# 3.3:1 on SURFACE.
+NEUTRAL = "#6e6e6e"
 
 # The CNI comparison on GKE (docs/performance.md § Kubernetes CNI): the
 # raw results of tests/perf/cni_bench.py, one file per day measured.
 CNI_DATA = OUT.parent / "perf-data"
 # (cni as detected, label, color): f, then the eBPF peer, then iptables.
-CNI_ORDER = [("f", "f", BLUE),
-             ("dataplane-v2", "Dataplane V2 (Cilium)", ORANGE),
-             ("calico", "Calico + kube-proxy", AQUA)]
+CNI_ORDER = [("f", "f", ORANGE),
+             ("dataplane-v2", "Dataplane V2 (Cilium)", CYAN),
+             ("calico", "Calico + kube-proxy", MAGENTA)]
 
 # Bidirectional L3 forwarding at IMIX, Gb/s: (label, price, no ACLs,
 # 10,000 ACLs or prefixes). None where no figure is published.
@@ -95,9 +107,12 @@ def bar_panel(ax, title, rows):
   """
   names = [f"{n}\n{p}" for n, p, _ in rows]
   values = [v for _, _, v in rows]
-  colors = [BLUE if n == "f" else NEUTRAL for n, _, _ in rows]
+  colors = [ORANGE if n == "f" else NEUTRAL for n, _, _ in rows]
   ys = list(range(len(rows)))[::-1]
-  ax.barh(ys, values, height=0.62, color=colors, edgecolor=SURFACE,
+  # The same thickness in either panel, whatever its row count: thin
+  # bars, not blocks.
+  height = 0.4 * len(rows) / len(APPLIANCES)
+  ax.barh(ys, values, height=height, color=colors, edgecolor=SURFACE,
           linewidth=2)
   for y, v, (n, _, _) in zip(ys, values, rows):
     ax.text(v + 0.25, y, f"{v:.2f} Gb/s", va="center",
@@ -140,9 +155,9 @@ def rules_vs_table():
           ha="right", fontsize=10)
   rx, ry = zip(*RULES)
   tx, ty = zip(*TABLE)
-  ax.plot(rx, [v / 1e6 for v in ry], color=ORANGE, linewidth=2, marker="o",
+  ax.plot(rx, [v / 1e6 for v in ry], color=CYAN, linewidth=2, marker="o",
           markersize=7, markeredgecolor=SURFACE, markeredgewidth=2)
-  ax.plot(tx, [v / 1e6 for v in ty], color=BLUE, linewidth=2, marker="o",
+  ax.plot(tx, [v / 1e6 for v in ty], color=ORANGE, linewidth=2, marker="o",
           markersize=7, markeredgecolor=SURFACE, markeredgewidth=2)
   ax.text(2300, ry[-1] / 1e6, "written as rules:\nevery packet walks "
           "all of them", color=TEXT, va="center", fontsize=10)
@@ -189,8 +204,8 @@ def cni_data():
     version = reruns[-1].stem.split("-")[3]
     rerun = json.loads(reruns[-1].read_text())["clusters"][0]
     old = version_of(out[0][2])
-    out[0] = (f"f {old}", NEUTRAL, out[0][2])
-    out.insert(0, (f"f {version}", BLUE, rerun))
+    out[0] = (f"f {old}", VIOLET, out[0][2])
+    out.insert(0, (f"f {version}", ORANGE, rerun))
   return out
 
 
@@ -263,6 +278,8 @@ def grouped_bars(ax, groups, series, fmt, xlabel, title):
   ax.set_yticks(range(len(groups)), groups[::-1])
   ax.tick_params(axis="y", length=0)
   ax.set_xlim(0, top * 1.22)
+  # At most six steps: the five-digit rates ran into each other at eight.
+  ax.xaxis.set_major_locator(ticker.MaxNLocator(nbins=6))
   ax.xaxis.set_major_formatter(ticker.FuncFormatter(
       lambda v, _: f"{v:,.0f}" if v >= 10 else f"{v:g}"))
   ax.grid(axis="x", color=GRID, linewidth=0.8)
@@ -363,15 +380,20 @@ CILIUM_PATHS = [("same_node", "same node", ""),
 # (legend, color, {run: label in the results file}). The legend's {f}
 # and {cilium} are the versions the file's images say.
 CILIUM_SERIES = [
-    ("f {f}, pair 1", BLUE_DIM, {"": "f", "wireguard": "f-wireguard"}),
-    ("Cilium {cilium}, pair 1: Hubble on (its default)", ORANGE,
+    ("f {f}, pair 1", ORANGE, {"": "f", "wireguard": "f-wireguard"}),
+    ("Cilium {cilium}, pair 1: Hubble on (its default)", CYAN,
      {"": "cilium", "wireguard": "cilium-wireguard"}),
-    ("f {f}, pair 2", BLUE, {"": "f-round2"}),
-    ("Cilium {cilium}, pair 2: Hubble off", AQUA,
+    ("f {f}, pair 2", VIOLET, {"": "f-round2"}),
+    ("Cilium {cilium}, pair 2: Hubble off", MAGENTA,
      {"": "cilium-hubble-off"}),
 ]
 # The first comparison's chart, which docs/performance.md links by name.
 CILIUM_FIRST = "0.9.0"
+# Charts a blog post shows from beside itself, as Docusaurus wants: the
+# copy is rewritten from the chart on every run.
+BLOG = OUT.parents[1] / "site" / "blog"
+BLOG_COPIES = [("cni-vs-cilium-0.15.0.png",
+                BLOG / "2026-12-06-f-kubernetes-cni")]
 
 
 def cilium_data():
@@ -461,6 +483,8 @@ def main():
     cni_services(data)
   for by_label in cilium_data():
     cni_vs_cilium(by_label)
+  for name, post in BLOG_COPIES:
+    shutil.copyfile(OUT / name, post / name)
 
 
 if __name__ == "__main__":
