@@ -114,8 +114,9 @@ def build_parser():
     "once. What stays on the nodes: "
     f"{docs.url('kubernetes.md', 'switching-cnis')}")
   u.add_argument("--keep-crds", action="store_true",
-                 help="keep the FQDNPolicy and FirewallPolicy CRDs, and "
-                 "with them every such policy, labelled as Helm release "
+                 help="keep the FQDNPolicy, FirewallPolicy and "
+                 "LoadBalancerPool CRDs, and with them every such "
+                 "object, labelled as Helm release "
                  "f's so the chart's helm install adopts them")
   u.add_argument("--dry-run", action="store_true",
                  help="print what would be deleted; change nothing")

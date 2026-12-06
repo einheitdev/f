@@ -1,0 +1,139 @@
+# LoadBalancerPool: the addresses f gives to Services of type
+# LoadBalancer and announces on the nodes' layer-2 segment, so a
+# bare-metal cluster needs no MetalLB (f_agent/lb.py;
+# docs/loadbalancer.md). Cluster-scoped. Without one, f allocates and
+# announces nothing.
+# In templates/, not crds/, and kept on uninstall, for the reasons
+# crd-firewallpolicy.yaml gives.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: loadbalancerpools.f.einheit.dev
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  group: f.einheit.dev
+  scope: Cluster
+  names:
+    kind: LoadBalancerPool
+    plural: loadbalancerpools
+    singular: loadbalancerpool
+    shortNames: [lbpool]
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      # The allocator writes the counts (f_agent/lb.py).
+      subresources:
+        status: {}
+      # `kubectl get loadbalancerpools`: what it holds and how much of
+      # it is given out. Which node announces which address: kubectl f
+      # status.
+      additionalPrinterColumns:
+        - name: Addresses
+          type: string
+          jsonPath: .spec.addresses
+        - name: Default
+          type: boolean
+          description: Whether it serves Services with no loadBalancerClass.
+          jsonPath: .spec.default
+        - name: Used
+          type: integer
+          jsonPath: .status.used
+        - name: Free
+          type: integer
+          jsonPath: .status.free
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+        - name: Problem
+          type: string
+          priority: 1
+          jsonPath: .status.problem
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required: [addresses]
+              properties:
+                addresses:
+                  description: >-
+                    The addresses to give out, IPv4 and IPv6: ranges
+                    (192.168.1.240-192.168.1.250), CIDRs (every address
+                    of one) and single addresses. On the nodes' own
+                    layer-2 segment.
+                  type: array
+                  minItems: 1
+                  items:
+                    type: string
+                default:
+                  description: >-
+                    Also serve Services with no loadBalancerClass: f is
+                    then the cluster's default LoadBalancer
+                    implementation. Without it only Services of class
+                    f.einheit.dev/lb get an address. Never honoured
+                    while MetalLB is installed.
+                  type: boolean
+                  default: false
+                autoAssign:
+                  description: >-
+                    false: only a Service that asks for this pool
+                    (f.einheit.dev/lb-pool) or for one of its addresses
+                    (f.einheit.dev/lb-address, spec.loadBalancerIP)
+                    gets one.
+                  type: boolean
+                  default: true
+                serviceSelector:
+                  description: >-
+                    The Services the pool serves, by their labels;
+                    absent is every Service.
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                namespaceSelector:
+                  description: >-
+                    The namespaces whose Services the pool serves;
+                    absent is every namespace.
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                announce:
+                  description: How the addresses reach the network.
+                  type: object
+                  properties:
+                    type:
+                      description: >-
+                        l2: one node answers ARP and neighbour
+                        solicitations for each address.
+                      type: string
+                      enum: [l2]
+                      default: l2
+                    interface:
+                      description: >-
+                        The interface that answers; absent is each
+                        node's uplink (the interface holding its
+                        InternalIP). Only nodes that have it announce.
+                      type: string
+                    nodeSelector:
+                      description: >-
+                        The nodes that may announce; absent is every
+                        node.
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
+            status:
+              type: object
+              properties:
+                total:
+                  description: Addresses in the pool (at most 2^53 - 1).
+                  type: integer
+                  format: int64
+                used:
+                  type: integer
+                  format: int64
+                free:
+                  type: integer
+                  format: int64
+                problem:
+                  description: What is wrong with the pool; empty when nothing.
+                  type: string

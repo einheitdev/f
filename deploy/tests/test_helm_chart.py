@@ -418,7 +418,8 @@ def test_the_crds_are_kept_by_helm_and_upgraded_with_the_chart():
   crds = [o for o in yaml.safe_load_all(out)
           if o and o["kind"] == "CustomResourceDefinition"]
   assert sorted(o["metadata"]["name"] for o in crds) == [
-    "firewallpolicies.f.einheit.dev", "fqdnpolicies.f.einheit.dev"]
+    "firewallpolicies.f.einheit.dev", "fqdnpolicies.f.einheit.dev",
+    "loadbalancerpools.f.einheit.dev"]
   for o in crds:
     assert o["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
 
