@@ -1,0 +1,28 @@
+# ingress-nginx routing to a backend outside the cluster by name (an
+# ExternalName Service; the same holds for an external auth URL): an
+# FQDNPolicy lets the controller reach what that name resolves to, on
+# that port, and nothing else outside (docs/kubernetes.md, "Egress to
+# DNS names").
+#
+# It adds to ingress-nginx-networkpolicy.yaml, which keeps the
+# controller's egress inside the cluster: what an isolated pod may send
+# is the union of its NetworkPolicies and FQDNPolicies. On its own an
+# FQDNPolicy isolates the controller for egress and leaves it only DNS
+# and the names, so apply the NetworkPolicy with it.
+#
+# nginx resolves the name itself, through the cluster's DNS, and asks
+# again when the answer's TTL runs out. An answer it got before this
+# policy was in force teaches nothing: the first requests fail until
+# it asks again.
+apiVersion: f.einheit.dev/v1alpha1
+kind: FQDNPolicy
+metadata:
+  name: controller-upstreams
+  namespace: ingress-nginx
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/component: controller}
+  egress:
+    - names: ["upstream.example.test"]
+      ports:
+        - {protocol: TCP, port: 8080}

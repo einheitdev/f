@@ -1,0 +1,16 @@
+# Addresses for the controllers' LoadBalancer Services, from f itself
+# (docs/loadbalancer.md). `default: true` makes f the cluster's
+# LoadBalancer implementation, so that ingress-nginx's and Envoy
+# Gateway's Services, which name no loadBalancerClass, get an address
+# as they are installed. Only where nothing else gives addresses out:
+# not on a cloud, and not beside MetalLB.
+#
+# Replace the range with free addresses on the nodes' own segment.
+apiVersion: f.einheit.dev/v1alpha1
+kind: LoadBalancerPool
+metadata:
+  name: ingress
+spec:
+  default: true
+  addresses:
+    - 192.168.1.240-192.168.1.250

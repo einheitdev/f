@@ -231,7 +231,7 @@ Scaling, a rollout or a new Service is a [table write](glossary.md#table), never
 
 **How many.** The tables grow with the cluster, up to `services-max` (65,536 frontends of each family by default; about 8 KB of kernel memory per IPv4 frontend and 20 KB per IPv6 one). A Service past it is left out whole, and said: a Warning Event `NotTranslated` on the Service, the metric `f_agent_services_unprogrammed`, and `kubectl f status`. Nothing that fits is ever displaced by a Service that came later.
 
-LoadBalancers get their addresses from f itself (a `LoadBalancerPool`, announced by ARP and neighbour discovery from one node, so bare metal needs no MetalLB), from a cloud's controller, or from MetalLB: [loadbalancer.md](loadbalancer.md). How each kind of Service is translated: [kubernetes-internals.md § Services](kubernetes-internals.md#services).
+LoadBalancers get their addresses from f itself (a `LoadBalancerPool`, announced by ARP and neighbour discovery from one node, so bare metal needs no MetalLB), from a cloud's controller, or from MetalLB: [loadbalancer.md](loadbalancer.md). An Ingress controller or a Gateway is a proxy behind such a Service: [ingress.md](ingress.md). How each kind of Service is translated: [kubernetes-internals.md § Services](kubernetes-internals.md#services).
 
 ### Without kube-proxy
 
@@ -845,7 +845,7 @@ Upstream conformance, passed / failed: kind with 0.15.1, GKE and EKS with 0.15.0
 | Services | 47 / 0 | 47 / 0 | 47 / 1 |
 | DualStack | 22 / 0 | not run | not run |
 
-Beside the suites, f's own end-to-end tests on kind cover restarts under load, scaling, masquerade, the tunnel, WireGuard, dual stack, LoadBalancers and FQDNPolicy. Each is listed with its result in [kubernetes-internals.md § Verified](kubernetes-internals.md#verified).
+Beside the suites, f's own end-to-end tests on kind cover restarts under load, scaling, masquerade, the tunnel, WireGuard, dual stack, LoadBalancers, FQDNPolicy, and an Ingress controller and a Gateway on top ([ingress.md](ingress.md)). Each is listed with its result in [kubernetes-internals.md § Verified](kubernetes-internals.md#verified).
 
 ## Not done yet
 
@@ -859,5 +859,6 @@ The main gaps, against "replace Cilium in a basic cluster". The full list, with 
 - **Observability:** flow records are *since 0.12*; no Hubble-grade export yet; no exact per-namespace drop counts past the drop-event rate.
 - **LoadBalancer addresses** (on master, not released; [loadbalancer.md](loadbalancer.md)): layer 2 only, so one node carries a Service's traffic and the addresses must be on the nodes' segment; no BGP, no address shared between Services, failover in seconds.
 - **SCTP** is neither translated nor matched.
-- **Beyond a CNI:** no L7 (HTTP-aware) policy, no Gateway API or Ingress, no BGP (f gives out [LoadBalancer addresses](loadbalancer.md) itself and announces them on layer 2 only: one node carries a Service's traffic, on one segment), no cluster mesh, and no flow UI like Hubble's. Cilium has these.
+- **hostPort** is not served: a pod's `hostPort` is ignored, without an error. Expose a controller through a LoadBalancer or NodePort Service, or run it on the host network ([ingress.md](ingress.md#hostport-is-not-served)).
+- **Beyond a CNI:** no L7 (HTTP-aware) policy; no Ingress controller or Gateway API implementation of its own: f is no HTTP proxy, and works with ingress-nginx and Envoy Gateway, verified in [ingress.md](ingress.md); no BGP (f gives out [LoadBalancer addresses](loadbalancer.md) itself and announces them on layer 2 only: one node carries a Service's traffic, on one segment), no cluster mesh, and no flow UI like Hubble's. Cilium has these.
 - **Scale:** NetworkPolicy is two table lookups per new flow however many policies there are, but a policy over many label sets is many table entries (a table holds 1,048,576). One agent has been measured against 8,000 simulated nodes ([performance.md](performance.md#cluster-size-one-agent-against-8000-nodes-kwok)).
