@@ -9,6 +9,7 @@ add_library(einheit_ui_adapter_fw_views STATIC
   src/fwl_highlight.cc
   src/console.cc
   src/policy_builder.cc
+  src/policy_change.cc
 )
 
 target_include_directories(einheit_ui_adapter_fw_views PUBLIC
@@ -19,6 +20,7 @@ target_link_libraries(einheit_ui_adapter_fw_views PUBLIC
   libf-counters
   libf-rules
   libf-policy
+  libf-sha256
   nlohmann_json::nlohmann_json
 )
 

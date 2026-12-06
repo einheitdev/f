@@ -1,0 +1,750 @@
+/// @file test_ui_policy_change.cc
+/// @brief The change pipeline as a state machine: candidate, check,
+/// test, apply confirmed, confirm or revert, with fd, the compiler,
+/// the lock and the clock all stand-ins.
+///
+/// What must hold whatever a page shows: a viewer changes nothing, a
+/// candidate that does not compile or fails its tests is never
+/// applied, one user's candidate is not another's, the live file is
+/// touched only by an apply and put back by every way an apply can
+/// end without a confirm, and every step is on the record with who
+/// did it.
+
+#include <unistd.h>
+
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
+
+#include "adapters/fw/policy_change.h"
+
+namespace einheit::adapters::fw {
+namespace {
+
+using json = nlohmann::json;
+namespace fs = std::filesystem;
+
+constexpr const char* kLive =
+    "zone wan = [eth0]\n@xdp(wan)\nallow if pkt.proto == icmp\n"
+    "default drop\n";
+constexpr const char* kEdited =
+    "zone wan = [eth0]\n@xdp(wan)\nallow if pkt.proto == icmp\n"
+    "allow if pkt.proto == tcp and pkt.dst_port == 8080\ndefault drop\n";
+
+auto Read(const fs::path& p) -> std::string {
+  std::ifstream f(p);
+  std::ostringstream o;
+  o << f.rdbuf();
+  return o.str();
+}
+
+auto Write(const fs::path& p, const std::string& text) -> void {
+  fs::create_directories(p.parent_path());
+  std::ofstream(p) << text;
+}
+
+// A box in a temporary directory: a policy file, a state directory,
+// and stand-ins that record what was asked of them.
+class Box : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    root_ = fs::temp_directory_path() /
+            std::format("f-ui-change-{}-{}", ::getpid(), counter_++);
+    fs::remove_all(root_);
+    Write(Source(), kLive);
+    now_ = 1'000'000;
+  }
+  void TearDown() override { fs::remove_all(root_); }
+
+  auto Source() const -> fs::path { return root_ / "etc" / "rules.fw"; }
+  auto State() const -> fs::path { return root_ / "state"; }
+
+  auto Make() -> std::unique_ptr<PolicyChanges> {
+    ChangeDeps d;
+    d.run = [this](const std::vector<std::string>& argv) {
+      ran_.push_back(argv);
+      // The stand-in compiler: text containing BROKEN does not
+      // compile; a test file containing FAIL fails.
+      const auto text = Read(argv[1] == "check" ? argv[2] : argv[3]);
+      if (argv[1] == "check") {
+        checked_.push_back(text);
+        if (text.find("BROKEN") != std::string::npos) {
+          return ToolResult{1, "error: 3:1: unexpected `BROKEN`; expected "
+                               "a rule\n"};
+        }
+        return ToolResult{0, "ok\n"};
+      }
+      std::string out;
+      int failed = 0, total = 0;
+      for (const auto& e : fs::directory_iterator(argv[4])) {
+        ++total;
+        const bool bad =
+            Read(e.path()).find("FAIL") != std::string::npos;
+        failed += bad ? 1 : 0;
+        out += std::format("{}  {}  (case)\n      interpreter  {}{}\n",
+                           bad ? "FAIL" : "PASS",
+                           e.path().filename().string(),
+                           bad ? "fail" : "pass",
+                           bad ? "  -- expected allow, got drop" : "");
+      }
+      out += std::format("\n{}/{} cases passed\n", total - failed, total);
+      return ToolResult{failed == 0 ? 0 : 1, out};
+    };
+    d.fd = [this](uint8_t op, const std::string& payload) {
+      asked_.emplace_back(op, payload);
+      FdAnswer a;
+      a.ok = true;
+      if (op == 17) {
+        if (fd_refuses_) {
+          a.ok = false;
+          a.error = "rules.fw:3: the kernel verifier refused it";
+          return a;
+        }
+        // What is in the file is what fd compiles and loads.
+        loaded_ = Read(Source());
+        armed_ = true;
+        a.body = {{"status", "reloaded"},
+                  {"version", watcher_raced_ ? "v1" : "v2"},
+                  {"revert_to", "v1"},
+                  {"window_s", std::stoi(payload) * 60}};
+      } else if (op == 18) {
+        armed_ = false;
+        a.body = {{"ok", true}};
+      } else if (op == 28) {
+        if (bundle_gone_) {
+          a.ok = false;
+          a.error = "no such bundle";
+          return a;
+        }
+        loaded_ = kLive;
+        a.body = {{"status", "loaded"}};
+      } else if (op == 4) {
+        loaded_ = Read(Source());
+        a.body = {{"status", "reloaded"}};
+      } else if (op == 13) {
+        a.body = {{"source", {{"sha256", Sha256Hex(loaded_)}}}};
+      }
+      return a;
+    };
+    d.now_s = [this] { return now_; };
+    d.lock = [this](const std::string& holder, const std::string& session,
+                    const auto& before) {
+      if (!lock_held_by_.empty() && lock_session_ != session) {
+        return "configure is held by " + lock_held_by_;
+      }
+      lock_held_by_ = holder;
+      lock_session_ = session;
+      locked_files_ = before.size();
+      return std::string();
+    };
+    d.unlock = [this](const std::string& session) {
+      if (session == lock_session_) {
+        lock_held_by_.clear();
+        lock_session_.clear();
+      }
+    };
+    d.log = [this](const std::string& line) { journal_.push_back(line); };
+    auto p = std::make_unique<PolicyChanges>(
+        ChangeConfig{.state_dir = State().string(), .fwl = "fwl"}, d);
+    p->SetSource(Source().string());
+    return p;
+  }
+
+  // The status fd would give now.
+  auto Status() const -> json {
+    return {{"connected", true}, {"policy_unconfirmed", armed_}};
+  }
+
+  static auto Asked(const std::vector<std::pair<uint8_t, std::string>>& v,
+                    uint8_t op) -> int {
+    int n = 0;
+    for (const auto& a : v) n += a.first == op ? 1 : 0;
+    return n;
+  }
+
+  static inline int counter_ = 0;
+  fs::path root_;
+  int64_t now_ = 0;
+  std::vector<std::vector<std::string>> ran_;
+  std::vector<std::string> checked_;
+  std::vector<std::pair<uint8_t, std::string>> asked_;
+  std::vector<std::string> journal_;
+  std::string loaded_ = kLive;
+  bool armed_ = false;
+  bool fd_refuses_ = false;
+  bool watcher_raced_ = false;
+  bool bundle_gone_ = false;
+  std::string lock_held_by_;
+  std::string lock_session_;
+  size_t locked_files_ = 0;
+};
+
+const Who kAda{"ada", "admin", "192.0.2.7"};
+const Who kOle{"ole", "operator", "192.0.2.8"};
+const Who kVic{"vic", "viewer", "192.0.2.9"};
+
+TEST(Roles, OperatorsAndAdminsChangeAndNobodyElse) {
+  EXPECT_TRUE(MayChange("admin"));
+  EXPECT_TRUE(MayChange("operator"));
+  EXPECT_FALSE(MayChange("viewer"));
+  EXPECT_FALSE(MayChange(""));
+  EXPECT_FALSE(MayChange("Admin"));
+  EXPECT_FALSE(MayChange("root"));
+}
+
+TEST(DiffTest, AddsRemovalsAndTheLinesAroundThem) {
+  const auto d = DiffLines("a\nb\nc\nd\ne\nf\ng\nh\n",
+                           "a\nb\nc\nd\nX\nf\ng\nh\ni\n", 1);
+  std::string shape;
+  for (const auto& r : d) shape += r.kind + " ";
+  EXPECT_EQ(shape, "ctx del add ctx gap ctx add ");
+  EXPECT_EQ(d[1].text, "e");
+  EXPECT_EQ(d[1].a, 5);
+  EXPECT_EQ(d[2].text, "X");
+  EXPECT_EQ(d[2].b, 5);
+  EXPECT_EQ(d[6].text, "i");
+  EXPECT_TRUE(DiffLines("same\n", "same\n").empty());
+  // Everything, with no context limit.
+  EXPECT_EQ(DiffLines("a\nb\n", "a\nc\n", -1).size(), 3U);
+  // From nothing and to nothing.
+  EXPECT_EQ(DiffLines("", "a\nb\n")[1].kind, "add");
+  EXPECT_EQ(DiffLines("a\nb\n", "")[0].kind, "del");
+}
+
+TEST(Diagnostics, TheCompilersLineColumnMessageAndItsSuggestions) {
+  const auto d = ParseDiagnostics(
+      "error: 3:10: `pkt.dst_prt` is not a field (did you mean "
+      "`pkt.dst_port` or `pkt.dst_ip`?). The fields are listed in "
+      "FWL_V04_SPEC.md\n");
+  ASSERT_EQ(d.size(), 1U);
+  EXPECT_EQ(d[0]["line"], 3);
+  EXPECT_EQ(d[0]["col"], 10);
+  EXPECT_EQ(d[0]["severity"], "error");
+  EXPECT_EQ(d[0]["found"], "pkt.dst_prt");
+  EXPECT_EQ(d[0]["suggestions"],
+            json::array({"pkt.dst_port", "pkt.dst_ip"}));
+  EXPECT_NE(d[0]["message"].get<std::string>().find("is not a field"),
+            std::string::npos);
+  const auto plain = ParseDiagnostics(
+      "error: 3:1: unexpected `alow`; expected a rule\n"
+      "warning: 9:1: this rule can never match\n"
+      "Traceback (most recent call last)\n");
+  ASSERT_EQ(plain.size(), 3U);
+  EXPECT_TRUE(plain[0]["suggestions"].empty());
+  EXPECT_EQ(plain[1]["severity"], "warning");
+  EXPECT_EQ(plain[1]["line"], 9);
+  // What is not a diagnostic line is still said, on no line.
+  EXPECT_EQ(plain[2]["line"], 0);
+  EXPECT_TRUE(ParseDiagnostics("").empty());
+}
+
+TEST(TestOutput, CasesOraclesAndTheFailingCasesOwnMessage) {
+  const auto t = ParseTestOutput(
+      1,
+      "PASS  ssh.pkt  (SSH reaches the box)\n"
+      "      spec         pass  [case well formed]\n"
+      "      interpreter  pass\n"
+      "      bpf          skip  [skip: not root]\n"
+      "FAIL  telnet.pkt  (telnet does not)\n"
+      "      spec         pass  [case well formed]\n"
+      "      interpreter  fail  -- expected allow, got drop\n"
+      "      bpf          fail  -- expected allow, got drop\n"
+      "\n1/2 cases passed\n");
+  EXPECT_EQ(t["state"], "fail");
+  EXPECT_EQ(t["passed"], 1);
+  EXPECT_EQ(t["total"], 2);
+  EXPECT_EQ(t["cases"][0]["name"], "SSH reaches the box");
+  EXPECT_TRUE(t["cases"][0]["pass"].get<bool>());
+  EXPECT_EQ(t["cases"][0]["oracles"][2]["result"], "skip");
+  EXPECT_EQ(t["cases"][1]["file"], "telnet.pkt");
+  EXPECT_EQ(t["cases"][1]["detail"],
+            "interpreter: expected allow, got drop");
+  EXPECT_EQ(ParseTestOutput(0, "PASS  a.pkt  (a)\n\n1/1 cases passed\n")
+                ["state"],
+            "pass");
+  EXPECT_EQ(ParseTestOutput(1, "error: no .pkt cases under t2\n")["state"],
+            "none");
+  EXPECT_EQ(ParseTestOutput(2, "Traceback ...\n")["state"], "error");
+}
+
+TEST_F(Box, WithoutACandidateTheTextIsTheLivePolicy) {
+  auto owned = Make();
+  auto& p = *owned;
+  EXPECT_EQ(p.Text("ada"), kLive);
+  const auto c = p.Candidate("ada");
+  EXPECT_FALSE(c["exists"].get<bool>());
+  EXPECT_FALSE(c["dirty"].get<bool>());
+  EXPECT_TRUE(p.Diff("ada")["same"].get<bool>());
+  EXPECT_EQ(p.Unwritable(), "");
+  EXPECT_TRUE(p.Pending().is_null());
+}
+
+TEST_F(Box, SavingMakesACandidateAndNeverTouchesTheLiveFile) {
+  auto owned = Make();
+  auto& p = *owned;
+  ASSERT_TRUE(p.Save(kAda, kEdited, "add to wan: allow tcp 8080"));
+  EXPECT_EQ(Read(Source()), kLive);
+  EXPECT_EQ(p.Text("ada"), kEdited);
+  const auto c = p.Candidate("ada");
+  EXPECT_TRUE(c["exists"].get<bool>());
+  EXPECT_TRUE(c["dirty"].get<bool>());
+  EXPECT_FALSE(c["stale"].get<bool>());
+  EXPECT_EQ(c["edits"], json::array({"add to wan: allow tcp 8080"}));
+  const auto d = p.Diff("ada");
+  EXPECT_EQ(d["added"], 1);
+  EXPECT_EQ(d["removed"], 0);
+  // fd was asked nothing and nothing was locked.
+  EXPECT_TRUE(asked_.empty());
+  EXPECT_TRUE(lock_held_by_.empty());
+}
+
+TEST_F(Box, OneUsersCandidateIsNotAnothers) {
+  auto owned = Make();
+  auto& p = *owned;
+  ASSERT_TRUE(p.Save(kAda, kEdited, "ada's"));
+  EXPECT_EQ(p.Text("ole"), kLive);
+  EXPECT_FALSE(p.Candidate("ole")["exists"].get<bool>());
+  ASSERT_TRUE(p.Save(kOle, std::string(kLive) + "# ole\n", "ole's"));
+  EXPECT_EQ(p.Text("ada"), kEdited);
+  EXPECT_EQ(p.Candidate("ole")["edits"], json::array({"ole's"}));
+  ASSERT_TRUE(p.Discard(kOle));
+  EXPECT_EQ(p.Text("ole"), kLive);
+  EXPECT_EQ(p.Text("ada"), kEdited);
+  // A name is a directory here, whatever it is.
+  ASSERT_TRUE(p.Save(Who{"../../etc", "admin", ""}, "x\n", ""));
+  EXPECT_EQ(Read(Source()), kLive);
+  EXPECT_FALSE(fs::exists(root_ / "etc" / "policy.fw"));
+  EXPECT_EQ(p.Text("../../etc"), "x\n");
+}
+
+TEST_F(Box, AViewerChangesNothingWhateverItAsks) {
+  auto owned = Make();
+  auto& p = *owned;
+  ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
+  for (const auto& refused :
+       {p.Save(kVic, "anything\n", "").error(),
+        p.SaveTest(kVic, "a.pkt", "x").error(), p.Discard(kVic).error(),
+        p.Rebase(kVic).error(), p.Apply(kVic, 5, {}).error(),
+        p.Confirm(kVic).error(), p.Revert(kVic).error(),
+        p.Extend(kVic, 5).error()}) {
+    EXPECT_NE(refused.find("may not change anything"), std::string::npos)
+        << refused;
+  }
+  EXPECT_FALSE(p.Candidate("vic")["exists"].get<bool>());
+  EXPECT_EQ(Read(Source()), kLive);
+  EXPECT_TRUE(asked_.empty());
+  const auto r = p.Review(kVic);
+  EXPECT_FALSE(r["can_apply"].get<bool>());
+  EXPECT_FALSE(r["may_change"].get<bool>());
+  // And a role nobody defined is not an operator.
+  EXPECT_FALSE(p.Save(Who{"x", "superuser", ""}, "y\n", "").has_value());
+}
+
+TEST_F(Box, TheHappyPath) {
+  auto owned = Make();
+  auto& p = *owned;
+  ASSERT_TRUE(p.Save(kOle, kEdited, "add to wan: allow tcp 8080"));
+  const auto review = p.Review(kOle);
+  EXPECT_TRUE(review["can_apply"].get<bool>()) << review["why_not"];
+  EXPECT_TRUE(review["check"]["ok"].get<bool>());
+  EXPECT_EQ(review["test"]["state"], "none");
+  // The compiler read the candidate, never the live file.
+  ASSERT_FALSE(checked_.empty());
+  EXPECT_EQ(checked_.back(), kEdited);
+  for (const auto& argv : ran_) {
+    EXPECT_NE(argv[2], Source().string());
+  }
+
+  const auto applied = p.Apply(kOle, 5, json{{"conns", 12}});
+  ASSERT_TRUE(applied.has_value()) << applied.error();
+  EXPECT_EQ((*applied)["state"], "unconfirmed");
+  EXPECT_EQ((*applied)["window_s"], 300);
+  EXPECT_EQ((*applied)["revert_to"], "v1");
+  EXPECT_EQ((*applied)["user"], "ole");
+  EXPECT_EQ((*applied)["summary"], "add to wan: allow tcp 8080");
+  // Now, and only now, the live file is the candidate, fd was asked
+  // for a confirmed reload with the window, and the CLI's lock is
+  // held in the user's name with the way back recorded.
+  EXPECT_EQ(Read(Source()), kEdited);
+  EXPECT_EQ(Asked(asked_, 17), 1);
+  EXPECT_EQ(asked_.back().second, "5");
+  EXPECT_EQ(lock_held_by_, "ui:ole");
+  EXPECT_EQ(locked_files_, 1U);
+  EXPECT_EQ(p.Pending()["id"], (*applied)["id"]);
+  // A second change waits for the first.
+  ASSERT_TRUE(p.Save(kAda, std::string(kEdited) + "# more\n", "more"));
+  EXPECT_NE(p.Apply(kAda, 5, {}).error().find("unconfirmed"),
+            std::string::npos);
+
+  now_ += 30;
+  p.Tick(Status());
+  EXPECT_TRUE(p.Pending().is_object());
+
+  const auto confirmed = p.Confirm(kAda);
+  ASSERT_TRUE(confirmed.has_value()) << confirmed.error();
+  EXPECT_EQ((*confirmed)["state"], "confirmed");
+  EXPECT_EQ((*confirmed)["ended_by"], "ada");
+  EXPECT_EQ(Asked(asked_, 18), 1);
+  EXPECT_TRUE(p.Pending().is_null());
+  EXPECT_TRUE(lock_held_by_.empty());
+  EXPECT_EQ(Read(Source()), kEdited);
+  // It is the policy now: its author's candidate is gone.
+  EXPECT_FALSE(p.Candidate("ole")["exists"].get<bool>());
+
+  // The record says who did what, from where, newest first.
+  const auto log = p.Log(10);
+  ASSERT_EQ(log.size(), 2U);
+  EXPECT_EQ(log[0]["action"], "confirmed");
+  EXPECT_EQ(log[0]["who"], "ada");
+  EXPECT_EQ(log[1]["action"], "applied");
+  EXPECT_EQ(log[1]["who"], "ole");
+  EXPECT_EQ(log[1]["from"], "192.0.2.8");
+  ASSERT_EQ(journal_.size(), 2U);
+  EXPECT_NE(journal_[0].find("applied by 'ole' (operator) from 192.0.2.8"),
+            std::string::npos);
+  // And the change itself can be read back, with its diff.
+  const auto change = p.Change((*applied)["id"]);
+  EXPECT_EQ(change["state"], "confirmed");
+  EXPECT_EQ(change["diff"]["added"], 1);
+  EXPECT_EQ(change["baseline"]["conns"], 12);
+  EXPECT_TRUE(p.Change("nope").is_null());
+}
+
+TEST_F(Box, ACandidateThatDoesNotCompileIsNeverApplied) {
+  auto owned = Make();
+  auto& p = *owned;
+  ASSERT_TRUE(p.Save(kAda, std::string(kLive) + "BROKEN\n", "typo"));
+  const auto r = p.Review(kAda);
+  EXPECT_FALSE(r["can_apply"].get<bool>());
+  EXPECT_EQ(r["why_not"], "the candidate does not compile");
+  // The compiler's own words, with its line.
+  EXPECT_EQ(r["check"]["diagnostics"][0]["line"], 3);
+  EXPECT_NE(r["check"]["diagnostics"][0]["message"]
+                .get<std::string>()
+                .find("unexpected `BROKEN`"),
+            std::string::npos);
+  // Tests are not run against something that is not a policy.
+  EXPECT_EQ(r["test"]["state"], "skipped");
+  const auto applied = p.Apply(kAda, 5, {});
+  ASSERT_FALSE(applied.has_value());
+  EXPECT_EQ(applied.error(), "the candidate does not compile");
+  EXPECT_EQ(Read(Source()), kLive);
+  EXPECT_TRUE(asked_.empty());
+  EXPECT_TRUE(lock_held_by_.empty());
+  EXPECT_TRUE(p.Log(10).empty());
+}
+
+TEST_F(Box, ACandidateThatFailsItsTestsIsNeverApplied) {
+  Write(Source().parent_path() / "tests" / "ssh.pkt", "name: ssh\n");
+  auto owned = Make();
+  auto& p = *owned;
+  ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
+  EXPECT_EQ(p.Test("ada")["state"], "pass");
+  // A new test in the candidate that the candidate fails.
+  ASSERT_TRUE(p.SaveTest(kAda, "telnet.pkt", "name: telnet\nFAIL\n"));
+  const auto r = p.Review(kAda);
+  EXPECT_EQ(r["test"]["state"], "fail");
+  EXPECT_EQ(r["test"]["total"], 2);
+  EXPECT_FALSE(r["can_apply"].get<bool>());
+  EXPECT_EQ(p.Apply(kAda, 5, {}).error(), "the candidate fails its tests");
+  EXPECT_EQ(Read(Source()), kLive);
+  // The live tests were not touched by a candidate's.
+  EXPECT_FALSE(fs::exists(Source().parent_path() / "tests" / "telnet.pkt"));
+  // Fixed, it applies, and its tests go live with it.
+  ASSERT_TRUE(p.SaveTest(kAda, "telnet.pkt", "name: telnet\n"));
+  ASSERT_TRUE(p.Apply(kAda, 5, {}).has_value());
+  EXPECT_TRUE(fs::exists(Source().parent_path() / "tests" / "telnet.pkt"));
+  // And a revert takes the new test away again.
+  ASSERT_TRUE(p.Revert(kAda).has_value());
+  EXPECT_FALSE(fs::exists(Source().parent_path() / "tests" / "telnet.pkt"));
+  EXPECT_TRUE(fs::exists(Source().parent_path() / "tests" / "ssh.pkt"));
+  EXPECT_FALSE(p.SaveTest(kAda, "../evil.pkt", "x").has_value());
+  EXPECT_FALSE(p.SaveTest(kAda, "noext", "x").has_value());
+}
+
+TEST_F(Box, NothingToApplyAndWindowsOutOfRangeAreRefused) {
+  auto owned = Make();
+  auto& p = *owned;
+  EXPECT_NE(p.Apply(kAda, 5, {}).error().find("nothing to apply"),
+            std::string::npos);
+  ASSERT_TRUE(p.Save(kAda, kLive, ""));
+  EXPECT_NE(p.Apply(kAda, 5, {}).error().find("nothing to apply"),
+            std::string::npos);
+  ASSERT_TRUE(p.Save(kAda, kEdited, ""));
+  EXPECT_NE(p.Apply(kAda, 0, {}).error().find("1 to 1440"),
+            std::string::npos);
+  EXPECT_FALSE(p.Apply(kAda, 1441, {}).has_value());
+  EXPECT_TRUE(asked_.empty());
+  EXPECT_NE(p.Confirm(kAda).error().find("no change is waiting"),
+            std::string::npos);
+  EXPECT_FALSE(p.Revert(kAda).has_value());
+  EXPECT_FALSE(p.Extend(kAda, 5).has_value());
+}
+
+TEST_F(Box, APolicyChangedElsewhereMakesTheCandidateStale) {
+  auto owned = Make();
+  auto& p = *owned;
+  ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
+  // Somebody used the CLI.
+  Write(Source(), std::string(kLive) + "# from the CLI\n");
+  EXPECT_TRUE(p.Candidate("ada")["stale"].get<bool>());
+  const auto applied = p.Apply(kAda, 5, {});
+  ASSERT_FALSE(applied.has_value());
+  EXPECT_NE(applied.error().find("changed since this candidate"),
+            std::string::npos);
+  EXPECT_NE(Read(Source()).find("from the CLI"), std::string::npos);
+  // Rebased, the diff is against what is there now, and it applies.
+  ASSERT_TRUE(p.Rebase(kAda));
+  EXPECT_FALSE(p.Candidate("ada")["stale"].get<bool>());
+  EXPECT_EQ(p.Diff("ada")["removed"], 1);
+  EXPECT_TRUE(p.Apply(kAda, 5, {}).has_value());
+}
+
+TEST_F(Box, AHeldConfigureLockRefusesTheApply) {
+  auto owned = Make();
+  auto& p = *owned;
+  lock_held_by_ = "karl";
+  lock_session_ = "cli-session";
+  ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
+  const auto applied = p.Apply(kAda, 5, {});
+  ASSERT_FALSE(applied.has_value());
+  EXPECT_EQ(applied.error(), "configure is held by karl");
+  EXPECT_EQ(Read(Source()), kLive);
+  EXPECT_TRUE(asked_.empty());
+  EXPECT_EQ(lock_held_by_, "karl");
+}
+
+TEST_F(Box, WhatFdRefusesIsPutBack) {
+  auto owned = Make();
+  auto& p = *owned;
+  fd_refuses_ = true;
+  ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
+  const auto applied = p.Apply(kAda, 5, {});
+  ASSERT_FALSE(applied.has_value());
+  EXPECT_NE(applied.error().find("the kernel verifier refused it"),
+            std::string::npos);
+  EXPECT_NE(applied.error().find("previous policy is still running"),
+            std::string::npos);
+  EXPECT_EQ(Read(Source()), kLive);
+  EXPECT_TRUE(lock_held_by_.empty());
+  EXPECT_TRUE(p.Pending().is_null());
+  // The candidate is still there to be fixed.
+  EXPECT_EQ(p.Text("ada"), kEdited);
+}
+
+TEST_F(Box, AWindowWithNoWayBackIsTakenDownAtOnce) {
+  // fd's own file watcher loaded the candidate first: the way back fd
+  // recorded is the candidate itself.
+  auto owned = Make();
+  auto& p = *owned;
+  watcher_raced_ = true;
+  ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
+  const auto applied = p.Apply(kAda, 5, {});
+  ASSERT_FALSE(applied.has_value());
+  EXPECT_NE(applied.error().find("nothing to revert to"),
+            std::string::npos);
+  EXPECT_EQ(Read(Source()), kLive);
+  EXPECT_EQ(loaded_, kLive);
+  EXPECT_FALSE(armed_);
+  EXPECT_TRUE(p.Pending().is_null());
+  EXPECT_TRUE(lock_held_by_.empty());
+}
+
+TEST_F(Box, RevertNowPutsThePreviousPolicyBackAndKeepsTheCandidate) {
+  auto owned = Make();
+  auto& p = *owned;
+  ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
+  ASSERT_TRUE(p.Apply(kAda, 5, {}).has_value());
+  const auto reverted = p.Revert(kOle);
+  ASSERT_TRUE(reverted.has_value()) << reverted.error();
+  EXPECT_EQ((*reverted)["state"], "reverted");
+  EXPECT_EQ(Read(Source()), kLive);
+  EXPECT_EQ(loaded_, kLive);
+  EXPECT_FALSE(armed_);
+  // fd's timer was disarmed and the bundle it would have gone back to
+  // was loaded by name.
+  EXPECT_EQ(Asked(asked_, 18), 1);
+  EXPECT_EQ(Asked(asked_, 28), 1);
+  EXPECT_EQ(asked_.back().second, R"({"version":"v1"})");
+  EXPECT_TRUE(lock_held_by_.empty());
+  EXPECT_TRUE(p.Pending().is_null());
+  EXPECT_EQ(p.Text("ada"), kEdited);
+  EXPECT_TRUE(p.Candidate("ada")["dirty"].get<bool>());
+  EXPECT_EQ(p.Log(1)[0]["action"], "reverted");
+  EXPECT_EQ(p.Log(1)[0]["who"], "ole");
+}
+
+TEST_F(Box, RevertCompilesThePreviousTextWhenItsBundleIsGone) {
+  auto owned = Make();
+  auto& p = *owned;
+  ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
+  ASSERT_TRUE(p.Apply(kAda, 5, {}).has_value());
+  bundle_gone_ = true;
+  ASSERT_TRUE(p.Revert(kAda).has_value());
+  EXPECT_EQ(Asked(asked_, 4), 1);
+  EXPECT_EQ(loaded_, kLive);
+  EXPECT_EQ(Read(Source()), kLive);
+}
+
+TEST_F(Box, AWindowThatRunsOutPutsTheFileBackToo) {
+  auto owned = Make();
+  auto& p = *owned;
+  ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
+  ASSERT_TRUE(p.Apply(kAda, 1, {}).has_value());
+  // A status read just before the apply is about the box as it was.
+  p.Tick(json{{"connected", true}, {"policy_unconfirmed", false}});
+  EXPECT_TRUE(p.Pending().is_object());
+  // fd not answering says nothing either way.
+  now_ += 30;
+  p.Tick(json{{"connected", false}});
+  EXPECT_TRUE(p.Pending().is_object());
+  // The minute passes; fd reverts by itself.
+  now_ += 40;
+  armed_ = false;
+  loaded_ = kLive;
+  p.Tick(Status());
+  EXPECT_TRUE(p.Pending().is_null());
+  EXPECT_EQ(Read(Source()), kLive);
+  EXPECT_TRUE(lock_held_by_.empty());
+  const auto log = p.Log(1);
+  EXPECT_EQ(log[0]["action"], "expired");
+  EXPECT_EQ(log[0]["who"], "fd");
+  EXPECT_NE(log[0]["summary"].get<std::string>().find(
+                "not confirmed in time"),
+            std::string::npos);
+  // What was tried is still its author's to look at and fix.
+  EXPECT_EQ(p.Text("ada"), kEdited);
+  // And nothing more happens on the next tick.
+  p.Tick(Status());
+  EXPECT_EQ(p.Log(10).size(), 2U);
+}
+
+TEST_F(Box, AConfirmOnTheCliIsSeenAndRecordedAsOne) {
+  auto owned = Make();
+  auto& p = *owned;
+  ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
+  ASSERT_TRUE(p.Apply(kAda, 5, {}).has_value());
+  now_ += 10;
+  // `einheit-f confirm firewall`: disarmed, the change still loaded.
+  armed_ = false;
+  p.Tick(Status());
+  EXPECT_TRUE(p.Pending().is_null());
+  EXPECT_EQ(Read(Source()), kEdited);
+  EXPECT_EQ(p.Log(1)[0]["action"], "confirmed");
+  EXPECT_EQ(p.Log(1)[0]["who"], "einheit-f");
+  EXPECT_FALSE(p.Candidate("ada")["exists"].get<bool>());
+}
+
+TEST_F(Box, ExtendStartsTheClockAgainWithTheSameWayBack) {
+  auto owned = Make();
+  auto& p = *owned;
+  ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
+  const auto applied = *p.Apply(kAda, 1, {});
+  now_ += 50;
+  const auto extended = p.Extend(kOle, 10);
+  ASSERT_TRUE(extended.has_value()) << extended.error();
+  EXPECT_EQ((*extended)["window_s"], 600);
+  EXPECT_EQ((*extended)["deadline_s"], now_ + 600);
+  EXPECT_EQ((*extended)["revert_to"], "v1");
+  EXPECT_EQ((*extended)["id"], applied["id"]);
+  EXPECT_EQ(Asked(asked_, 17), 2);
+  EXPECT_EQ(p.Change(applied["id"])["events"].size(), 2U);
+  EXPECT_EQ(p.Log(1)[0]["action"], "extended");
+}
+
+TEST_F(Box, APendingChangeSurvivesTheDashboardRestarting) {
+  std::string id;
+  {
+    auto owned = Make();
+    auto& p = *owned;
+    ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
+    id = (*p.Apply(kAda, 5, {}))["id"];
+  }
+  // The process is gone and with it the lock's holder.
+  lock_held_by_.clear();
+  lock_session_.clear();
+  auto again_owned = Make();
+  auto& again = *again_owned;
+  EXPECT_EQ(again.Pending()["id"], id);
+  EXPECT_EQ(lock_held_by_, "ui:ada");
+  ASSERT_TRUE(again.Revert(kAda).has_value());
+  EXPECT_EQ(Read(Source()), kLive);
+}
+
+TEST_F(Box, ASecondDashboardOnTheSameStateLooksAndDoesNotTouch) {
+  auto owned = Make();
+  auto& p = *owned;
+  ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
+  ASSERT_TRUE(p.Apply(kAda, 1, {}).has_value());
+  auto second_owned = Make();
+  auto& second = *second_owned;
+  EXPECT_NE(second.Unwritable().find("another dashboard process"),
+            std::string::npos);
+  // It sees the pending change and what the first one did.
+  EXPECT_TRUE(second.Pending().is_object());
+  EXPECT_EQ(second.Log(5).size(), 1U);
+  // The window runs out. Both are told; one acts, once.
+  now_ += 70;
+  armed_ = false;
+  loaded_ = kLive;
+  second.Tick(Status());
+  EXPECT_TRUE(p.Pending().is_object());
+  p.Tick(Status());
+  second.Tick(Status());
+  EXPECT_EQ(p.Log(10).size(), 2U);
+  EXPECT_EQ(p.Log(1)[0]["action"], "expired");
+  // The first one goes away: the second takes over at its next tick,
+  // as a dashboard restarted while the old process was still exiting.
+  ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
+  auto third_owned = Make();
+  EXPECT_NE(third_owned->Unwritable().find("another dashboard process"),
+            std::string::npos);
+  owned.reset();
+  second_owned.reset();
+  third_owned->Tick(Status());
+  EXPECT_EQ(third_owned->Unwritable(), "");
+  EXPECT_TRUE(third_owned->Save(kAda, kEdited, "y").has_value());
+  owned = Make();
+  second_owned = Make();
+  auto& not_owner = *owned;
+  for (const auto& refused :
+       {not_owner.Save(kAda, "y\n", "").error(),
+        not_owner.Discard(kAda).error(), not_owner.Confirm(kAda).error(),
+        not_owner.Apply(kAda, 5, {}).error()}) {
+    EXPECT_NE(refused.find("another dashboard process"), std::string::npos);
+  }
+}
+
+TEST_F(Box, ThingsThatAreNotPolicyChangesAreOnTheRecordToo) {
+  auto owned = Make();
+  auto& p = *owned;
+  p.Record(kOle, "table forget", "banned 203.0.113.9");
+  const auto log = p.Log(5);
+  ASSERT_EQ(log.size(), 1U);
+  EXPECT_EQ(log[0]["action"], "table forget");
+  EXPECT_EQ(log[0]["who"], "ole");
+  EXPECT_EQ(log[0]["summary"], "banned 203.0.113.9");
+  EXPECT_EQ(log[0]["when_s"], now_);
+}
+
+TEST_F(Box, ABoxWhosePolicyTheDashboardMayNotWriteSaysSo) {
+  auto owned = Make();
+  auto& p = *owned;
+  p.SetSource((root_ / "nowhere" / "rules.fw").string());
+  EXPECT_NE(p.Unwritable().find("may not write"), std::string::npos);
+  PolicyChanges none(
+      ChangeConfig{.state_dir = (root_ / "other-state").string()}, {});
+  EXPECT_NE(none.Unwritable().find("has not said which file"),
+            std::string::npos);
+  EXPECT_FALSE(none.Save(kAda, "x\n", "").has_value());
+}
+
+}  // namespace
+}  // namespace einheit::adapters::fw
