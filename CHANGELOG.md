@@ -15,6 +15,10 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 - f 0.15.0 against upstream Cilium 1.20.5 on GKE, the 0.9.0 comparison repeated with the release as a stranger installs it: `docs/performance.md` § f 0.15.0 against upstream Cilium, raw results in `docs/perf-data/cni-gke-cilium-2026-12-05.json`. `tests/perf/cni_bench.py` no longer lets a pod whose tool install failed go ready.
 - The Helm chart's Artifact Hub metadata: a README (its package page), the category, license, links pinned to the release's tag, the two CRDs with examples, the images for the security report, and the release's changes from this file; and `deploy/helm/artifacthub-repo.yml` for the repository ([releasing.md § Artifact Hub](docs/releasing.md#artifact-hub)).
 
+### Changed
+
+- The benchmark charts are drawn in the einheit colours, checked for colour-blind readers.
+
 Full notes: [docs/RELEASE_v0.15.1.md](docs/RELEASE_v0.15.1.md)
 
 ## [0.15.0] - 2026-12-05
