@@ -1,0 +1,5 @@
+<div class="c-empty" data-empty="{{ state }}"{% if state == "down" %} data-state="bad"{% endif %}>
+  <svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#{% if state == "down" %}alert{% else %}info{% endif %}"/></svg>
+  <strong>{{ empty_title }}</strong>
+  <p>{{ empty_text }}</p>
+</div>

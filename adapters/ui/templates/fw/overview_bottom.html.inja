@@ -1,0 +1,66 @@
+<section class="c-panel c-f5" aria-label="Top dropped sources">
+  <div class="c-panel-head">
+    <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#traffic"/></svg><span>Top dropped sources</span>
+    <span class="c-panel-tools"><a href="/traffic/drops">open in Traffic &#8594;</a></span>
+  </div>
+  <div class="c-panel-body">
+{% if length(sources.rows) == 0 %}
+    <div class="c-empty" data-state="{{ sources.state }}">
+      <strong>{{ sources.empty_title }}</strong>
+      <p>{{ sources.empty_text }}</p>
+    </div>
+{% else %}
+    <table class="c-table">
+      <colgroup><col style="width: 27%"><col style="width: 13%"><col style="width: 11%"><col><col style="width: 12%"><col style="width: 12%"></colgroup>
+      <thead><tr><th>Source</th><th>Zone</th><th>To</th><th>Rule</th><th class="c-right">Drops</th><th class="c-right">Last</th></tr></thead>
+      <tbody>
+{% for r in sources.rows %}
+        <tr><td><a href="/traffic/drops?src={{ r.src }}">{{ r.src }}</a></td><td>{{ r.zone }}</td><td>{{ r.to }}</td><td title="{{ r.rule }}">{{ r.rule }}</td><td class="c-right">{{ r.count }}</td><td class="c-right">{{ r.last }}</td></tr>
+{% endfor %}
+      </tbody>
+    </table>
+{% endif %}
+  </div>
+</section>
+<section class="c-panel c-f4" aria-label="Ports">
+  <div class="c-panel-head">
+    <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#network"/></svg><span>Ports</span>
+    <span class="c-panel-tools">kernel interface counters</span>
+  </div>
+  <div class="c-panel-body">
+{% if length(ports) == 0 %}
+    <div class="c-empty"{% if not connected %} data-state="bad"{% endif %}><p>{{ ports_empty }}</p></div>
+{% else %}
+    <table class="c-table">
+      <colgroup><col style="width: 14%"><col style="width: 15%"><col style="width: 11%"><col style="width: 19%"><col><col style="width: 21%"></colgroup>
+      <thead><tr><th>Port</th><th>Zone</th><th>Link</th><th class="c-right">Rx pkt/s</th><th class="c-right">Rx bit/s</th><th>Attach</th></tr></thead>
+      <tbody>
+{% for p in ports %}
+        <tr><td>{{ p.name }}</td><td>{{ p.zone }}</td><td{% if p.link_state == "bad" %} class="c-bad"{% endif %}>{{ p.link }}</td><td class="c-right">{{ p.rx_pps }}</td><td class="c-right">{{ p.rx_bps }}</td><td><span class="c-pill" data-state="{{ p.mode_state }}">{{ p.mode }}</span></td></tr>
+{% endfor %}
+      </tbody>
+    </table>
+{% endif %}
+  </div>
+</section>
+<section class="c-panel c-f4" aria-label="Recent reloads">
+  <div class="c-panel-head">
+    <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#clock"/></svg><span>Recent reloads</span>
+    <span class="c-panel-tools">seen by this dashboard</span>
+  </div>
+  <div class="c-panel-body">
+{% if length(reloads) == 0 %}
+    <div class="c-empty"{% if not connected %} data-state="bad"{% endif %}><p>{% if connected %}None seen yet.{% else %}{{ ports_empty }}{% endif %}</p></div>
+{% else %}
+    <table class="c-table">
+      <colgroup><col style="width: 20%"><col style="width: 30%"><col></colgroup>
+      <thead><tr><th>When</th><th>What</th><th>Detail</th></tr></thead>
+      <tbody>
+{% for r in reloads %}
+        <tr><td>{{ r.when }}</td><td><span class="c-pill" data-state="{{ r.state }}">{{ r.result }}</span></td><td title="{{ r.detail }}">{% if r.policy != "" %}{{ r.policy }} <span class="c-sub">{{ r.detail }}</span>{% else %}{{ r.detail }}{% endif %}</td></tr>
+{% endfor %}
+      </tbody>
+    </table>
+{% endif %}
+  </div>
+</section>

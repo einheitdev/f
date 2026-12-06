@@ -79,6 +79,7 @@ if(TARGET test_ui_pages)
   target_link_libraries(test_ui_pages PRIVATE ui_render)
   target_compile_definitions(test_ui_pages PRIVATE
     FW_TEMPLATES_DIR="${PROJECT_SOURCE_DIR}/adapters/ui/templates"
+    FW_FRAMEWORK_TEMPLATES_DIR="${F_UI_SOURCE_DIR}/templates"
   )
 endif()
 

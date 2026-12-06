@@ -1,0 +1,27 @@
+{# Four different nothings, in four different words: fd not answering,
+   drop events off, on with none recorded, and a filter nothing
+   matches. #}
+{% if stale %}
+<div class="c-banner" data-state="bad">{{ stale_text }}</div>
+{% endif %}
+{% if length(rows) == 0 %}
+<div class="c-empty" data-empty="{{ state }}"{% if state == "down" %} data-state="bad"{% endif %}{% if state == "off" %} data-state="warn"{% endif %}>
+  <svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#{% if state == "down" %}alert{% else %}info{% endif %}"/></svg>
+  <strong>{{ empty_title }}</strong>
+  <p>{{ empty_text }}</p>
+{% if empty_code != "" %}
+  <p><code>{{ empty_code }}</code></p>
+{% endif %}
+</div>
+{% else %}
+<table class="c-table">
+  <colgroup><col style="width: 104px"><col style="width: 62px"><col style="width: 21%"><col style="width: 21%"><col style="width: 52px"><col></colgroup>
+  <thead><tr><th>Time ({{ tz }})</th><th>Zone</th><th>Source</th><th>Destination</th><th>Proto</th><th>Decided by</th></tr></thead>
+  <tbody>
+{% for r in rows %}
+    <tr data-row="{{ r.seq }}" data-title="{{ r.title }}"><td>{{ r.time }}</td><td>{{ r.zone }}</td><td>{{ r.src }}</td><td>{{ r.dst }}</td><td>{{ r.proto }}</td><td{% if not r.named %} class="c-warn"{% endif %} title="{{ r.decided }}">{{ r.decided }}</td></tr>
+{% endfor %}
+  </tbody>
+</table>
+{% endif %}
+<div class="c-panel-foot c-foot-sticky">{{ foot }}</div>

@@ -20,8 +20,12 @@ namespace einheit::adapters::fw {
 struct FwUiConfig {
   /// Raw ZMQ IPC endpoint for fd's control socket.
   std::string fd_socket = "ipc:///run/f/control.sock";
-  /// Live-view sampling interval in milliseconds.
+  /// Sampling interval in milliseconds: how often fd is asked and the
+  /// history gains a point.
   int sample_interval_ms = 1000;
+  /// Directory of the firewall's own logos and favicon, served at
+  /// `/brand`. Empty selects the one the build knows.
+  std::string assets_dir;
 };
 
 /// Create the f firewall UI adapter.

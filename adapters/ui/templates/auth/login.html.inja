@@ -1,0 +1,47 @@
+{# The login page in the console look. Standalone: it loads only
+   what the gate lists as public (cmd/einheit_f_ui.cc). The form must
+   carry `csrf`, the token of its own cookie (ui auth/gate.h). #}
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <meta name="referrer" content="same-origin">
+  <script>
+    try {
+      var t = localStorage.getItem("einheit:theme");
+      if (t === "light" || t === "dark") {
+        document.documentElement.dataset.theme = t;
+      }
+    } catch (e) { /* private mode: the default theme */ }
+  </script>
+  <title>{{ product }}: log in</title>
+  <link rel="icon" href="/brand/favicon-32.png">
+  <link rel="stylesheet" href="/assets/console/console.css">
+</head>
+<body class="c-auth">
+  <main class="c-auth-card">
+    <div class="c-logo">
+      <img class="c-logo-dark" src="/brand/lockup-dark.svg" alt="einheit f">
+      <img class="c-logo-light" src="/brand/lockup-light.svg" alt="einheit f">
+    </div>
+    <form method="post" action="/login" autocomplete="on">
+      <h1>Log in</h1>
+{% if error != "" %}
+      <p class="c-auth-error" role="alert">{{ error }}</p>
+{% endif %}
+      <label for="user">User</label>
+      <input id="user" name="user" type="text" value="{{ user }}"
+             autocomplete="username" autocapitalize="none"
+             spellcheck="false" required autofocus>
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password"
+             autocomplete="current-password" required>
+      <input type="hidden" name="next" value="{{ next }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="c-btn c-btn-solid" type="submit">Log in</button>
+    </form>
+  </main>
+</body>
+</html>

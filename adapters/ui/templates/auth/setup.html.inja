@@ -1,0 +1,39 @@
+{# What a box with no dashboard account serves, in the console look. #}
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <meta name="referrer" content="same-origin">
+  <script>
+    try {
+      var t = localStorage.getItem("einheit:theme");
+      if (t === "light" || t === "dark") {
+        document.documentElement.dataset.theme = t;
+      }
+    } catch (e) { /* private mode: the default theme */ }
+  </script>
+  <title>{{ product }}: no account yet</title>
+  <link rel="icon" href="/brand/favicon-32.png">
+  <link rel="stylesheet" href="/assets/console/console.css">
+</head>
+<body class="c-auth">
+  <main class="c-auth-card">
+    <div class="c-logo">
+      <img class="c-logo-dark" src="/brand/lockup-dark.svg" alt="einheit f">
+      <img class="c-logo-light" src="/brand/lockup-light.svg" alt="einheit f">
+    </div>
+{% if unreadable %}
+    <h1>The account file cannot be read</h1>
+    <p>{{ detail }}</p>
+    <p>Nothing is served until it can. Recreate the account with:</p>
+{% else %}
+    <h1>No dashboard account exists yet</h1>
+    <p>This dashboard has no default login, so it shows nothing until an operator creates an account. On the box, as root, run:</p>
+{% endif %}
+    <pre>{{ command }}</pre>
+    <p style="margin-top: 10px">You are asked for the password. Then reload this page.</p>
+  </main>
+</body>
+</html>

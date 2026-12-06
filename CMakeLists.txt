@@ -519,10 +519,12 @@ if(F_EMBED_SOURCE_PATHS)
   set(F_UI_TEMPLATES_DIR ${F_UI_SOURCE_DIR}/templates)
   set(F_UI_ASSETS_DIR ${F_UI_SOURCE_DIR}/assets)
   set(F_UI_FW_TEMPLATES_DIR ${PROJECT_SOURCE_DIR}/adapters/ui/templates)
+  set(F_UI_FW_ASSETS_DIR ${PROJECT_SOURCE_DIR}/adapters/ui/assets)
 else()
   set(F_UI_TEMPLATES_DIR ${F_UI_SHARE_DIR}/templates)
   set(F_UI_ASSETS_DIR ${F_UI_SHARE_DIR}/assets)
   set(F_UI_FW_TEMPLATES_DIR ${F_UI_SHARE_DIR}/templates)
+  set(F_UI_FW_ASSETS_DIR ${F_UI_SHARE_DIR}/brand)
 endif()
 add_subdirectory(adapters/ui)
 
@@ -680,6 +682,10 @@ install(DIRECTORY ${F_UI_SOURCE_DIR}/assets/
   COMPONENT f)
 install(DIRECTORY adapters/ui/templates/
   DESTINATION ${CMAKE_INSTALL_DATADIR}/einheit-ui/templates
+  COMPONENT f)
+# The firewall's own logos and favicon, served at /brand.
+install(DIRECTORY adapters/ui/assets/
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/einheit-ui/brand
   COMPONENT f)
 
 # The directories the units and fd expect to exist. /var/lib/f/compiled

@@ -1,0 +1,24 @@
+<div class="c-panel-head">
+  <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#minus"/></svg><span>{{ byrule.title }}</span>
+  <span class="c-panel-tools">{{ byrule.tools }}</span>
+</div>
+<div class="c-panel-body">
+{% if length(byrule.bars) == 0 %}
+  <div class="c-empty" data-state="{{ byrule.state }}">
+    <strong>{{ byrule.empty_title }}</strong>
+    <p>{{ byrule.empty_text }}</p>
+  </div>
+{% else %}
+{% for b in byrule.bars %}
+  <div class="c-bar" data-series="{{ b.series }}">
+    <span class="c-bar-label" title="{{ b.label }}">{{ b.label }}</span>
+    <div class="c-bar-track"><div class="c-bar-fill" style="width: {{ b.pct }}%"></div></div>
+    <span class="c-bar-value">{{ b.value }}</span>
+    <span class="c-bar-note">{{ b.note }}</span>
+  </div>
+{% endfor %}
+{% endif %}
+</div>
+{% if length(byrule.zones) > 0 %}
+<div class="c-panel-foot"><span>by zone</span>{% for z in byrule.zones %}<span>{{ z.zone }} {{ z.pct }}%</span>{% endfor %}</div>
+{% endif %}

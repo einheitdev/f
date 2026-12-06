@@ -7,6 +7,7 @@ add_library(einheit_ui_adapter_fw_views STATIC
   src/views.cc
   src/history.cc
   src/fwl_highlight.cc
+  src/console.cc
 )
 
 target_include_directories(einheit_ui_adapter_fw_views PUBLIC
@@ -39,4 +40,5 @@ target_link_libraries(einheit_ui_adapter_fw PUBLIC
 # The install rule for these pages is there too, beside the framework's.
 target_compile_definitions(einheit_ui_adapter_fw PRIVATE
   EINHEIT_UI_ADAPTER_FW_TEMPLATES_DIR="${F_UI_FW_TEMPLATES_DIR}"
+  EINHEIT_UI_ADAPTER_FW_ASSETS_DIR="${F_UI_FW_ASSETS_DIR}"
 )

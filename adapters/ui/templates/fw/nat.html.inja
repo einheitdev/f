@@ -1,0 +1,30 @@
+{# Traffic, NAT: what fd holds now, re-fetched every two seconds with
+   the page's filter. A selected row shows its raw reply. #}
+<div class="c-toolbar">
+  <span class="c-title">NAT</span>
+  <span class="c-chips" data-chips></span>
+  <input class="c-input" type="text" data-filter spellcheck="false" autocomplete="off"
+         aria-label="Filter" style="width: 230px"
+         title="Free text, or key=value and Enter for a chip: proto, state, src, dst, port"
+         placeholder="filter: text, or proto=, port=">
+  <span class="c-live"><span class="c-dot" data-state="live" data-live-dot></span><span data-live-word>live</span></span>
+  <span class="c-toolbar-right">
+    <button type="button" class="c-btn" data-pause aria-pressed="false"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#pause"/></svg><span data-pause-label>Pause</span></button>
+  </span>
+</div>
+<div class="c-content">
+  <div class="c-row c-row-fill">
+    <section class="c-panel c-f13" aria-label="Active translations">
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><span>Active translations</span>
+        <span class="c-panel-tools">j/k move &#183; enter inspect &#183; space pause</span>
+      </div>
+      <div class="c-panel-body c-stack">
+        <div class="c-scroll" id="rows" data-poll="/traffic/nat/rows" data-poll-ms="2000" data-pausable data-keys>
+{% include "fw/nat_rows" %}
+        </div>
+      </div>
+    </section>
+{% include "fw/inspector" %}
+  </div>
+</div>
