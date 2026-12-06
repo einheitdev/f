@@ -28,6 +28,7 @@ Exit codes:
 import argparse
 import dataclasses
 import enum
+import grp
 import json
 import os
 import shutil
@@ -242,6 +243,32 @@ def _under(root, dest):
 def _host_provided(item):
   """True for items the host supplies rather than the package."""
   return item.kind in ("external", "mount")
+def group_name(item):
+  """The group a `kind: group` item names (`dest: group:<name>`)."""
+  return item.dest.split(":", 1)[-1]
+def group_exists(name, lookup=grp.getgrnam):
+  """True when the running system has a group of that name."""
+  try:
+    lookup(name)
+  except KeyError:
+    return False
+  return True
+def _check_group(item, scope, lookup=grp.getgrnam):
+  """Classify a `kind: group` item.
+
+  A staged root has no group database of its own to ask: the group is
+  made on the box, by systemd-sysusers at boot or by the package's
+  postinst. Only a live box can say whether that happened.
+  """
+  if scope is Scope.STAGED:
+    return State.NOT_CHECKED, (
+      "made on the box (sysusers.d at boot, or the package's "
+      "postinst); only a live box can answer this")
+  if group_exists(group_name(item), lookup):
+    return State.PRESENT, ""
+  return State.MISSING, (
+    f"no group `{group_name(item)}`: `systemd-sysusers` or "
+    f"`groupadd --system {group_name(item)}` creates it")
 def _check_path(path, kind):
   """Classify one destination path.
 
@@ -324,6 +351,9 @@ def verify(manifest, root="/", run=subprocess.run):
       findings.append(Finding(
         item, State.NOT_CHECKED,
         "host-provided; only a live box can answer this"))
+      continue
+    if item.kind == "group":
+      findings.append(Finding(item, *_check_group(item, scope)))
       continue
     state, detail = _check_path(_under(root, item.dest), item.kind)
     # A launcher without the package it launches is not a compiler.
@@ -479,6 +509,9 @@ def stage(manifest, build_dir, repo_root, root, run=subprocess.run,
         f"{source_path(item, build_dir, repo_root)}"))
       continue
     try:
+      if item.kind == "group":
+        actions.append(_stage_group(item, root, run))
+        continue
       actions.append(_stage_one(
         item, build_dir, repo_root, root, with_fwl))
     except OSError as exc:
@@ -503,6 +536,26 @@ def stage(manifest, build_dir, repo_root, root, run=subprocess.run,
       path.unlink()
     actions.append(Action(item, True, f"removed {path}"))
   return actions
+def _stage_group(item, root, run, lookup=grp.getgrnam):
+  """Make a system group on a live box; leave a staged root to boot.
+
+  A unit that names a group nothing created dies at step GROUP with
+  status 216 before exec, so on the box being installed onto the group
+  has to exist before the unit is ever started. A staged root gets it
+  at first boot from the sysusers.d file staged beside the units.
+  """
+  name = group_name(item)
+  if str(root) != "/":
+    return Action(item, True,
+                  f"group {name}: left to sysusers.d at first boot")
+  if group_exists(name, lookup):
+    return Action(item, True, f"group {name} exists")
+  proc = run(["groupadd", "--system", name], capture_output=True,
+             text=True)
+  if proc.returncode != 0:
+    detail = (proc.stderr or proc.stdout or "").strip()
+    return Action(item, False, f"groupadd --system {name}: {detail}")
+  return Action(item, True, f"created group {name}")
 def _stage_one(item, build_dir, repo_root, root, with_fwl):
   """Install a single manifest item into a root."""
   dest = _under(root, item.dest)

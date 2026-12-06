@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -33,6 +34,7 @@
 #include "einheit/cli/confd/zmq_server.h"
 #include "einheit/cli/signals.h"
 #include "f/confd/system_backend.h"
+#include "f/control_socket.h"
 #include "f/health_probes.h"
 
 namespace {
@@ -56,6 +58,8 @@ auto main(int argc, char** argv) -> int {
   std::string control = "ipc:///run/f/confd.sock";
   std::string events = "ipc:///run/f/confd.pub";
   std::string fd_socket = "ipc:///run/f/fd.sock";
+  std::string control_group;
+  std::string fd_config = "/etc/f/fd.yaml";
   bool no_activate = false;
   double health_timeout_s = 60.0;
   double health_interval_s = 5.0;
@@ -70,6 +74,14 @@ auto main(int argc, char** argv) -> int {
       "<state-dir>/snapshots)");
   app.add_option("--control", control, "Control (REP) endpoint");
   app.add_option("--events", events, "Event (PUB) endpoint");
+  auto* group_opt = app.add_option(
+      "--control-group", control_group,
+      "Unix group allowed to open the control and event sockets "
+      "(\"\" for owner only). Default: control_group in --fd-config, "
+      "else f-control where the box has that group");
+  app.add_option("--fd-config", fd_config,
+                 "fd's configuration, read for its control_group so "
+                 "that one key decides who reaches both daemons");
   app.add_option("--dnsmasq-conf", opts.dnsmasq_conf,
                  "Where the generated dnsmasq config is installed");
   app.add_option("--networkd-dir", opts.networkd_dir,
@@ -149,10 +161,44 @@ auto main(int argc, char** argv) -> int {
   einheit::cli::confd::ZmqServerConfig srv_cfg;
   srv_cfg.control_endpoint = control;
   srv_cfg.event_endpoint = events;
-  einheit::cli::confd::ZmqServer server(runtime, srv_cfg);
+  // The sockets are born 0600 and then given to whoever fd.yaml says
+  // may control the firewall: what `apply system` does through this
+  // socket is no smaller than what `reload firewall` does through
+  // fd's. They used to be left at whatever the inherited umask made
+  // of 0666.
+  auto server = [&] {
+    const f::BindUmask narrow;
+    return std::make_unique<einheit::cli::confd::ZmqServer>(runtime,
+                                                            srv_cfg);
+  }();
+  const std::optional<std::string> wanted =
+      group_opt->count() > 0 ? std::optional<std::string>(control_group)
+                             : f::ReadControlGroupKey(fd_config);
+  for (const auto* endpoint :
+       {&server->ControlEndpoint(), &server->EventEndpoint()}) {
+    const auto path = f::IpcPath(*endpoint);
+    if (!path) continue;
+    auto access =
+        f::ResolveSocketAccess(wanted, f::SystemGroupLookup());
+    if (access) {
+      if (auto done = f::ApplySocketAccess(*path, &*access); !done) {
+        access = std::unexpected(done.error());
+      }
+    }
+    if (!access) {
+      // Not a reason to stop: this daemon holds the revert timer, and
+      // the socket is still at the 0600 it was born with. root can
+      // reach it; the group cannot, and this line says why.
+      spdlog::error("f-confd socket {} stays owner-only: {}", *path,
+                    access.error());
+      continue;
+    }
+    spdlog::info("f-confd socket: {} (mode {:04o}, {})", *path,
+                 access->mode, access->note);
+  }
 
   spdlog::info("f-confd listening on {} (config {}, state {})",
-               server.ControlEndpoint(), opts.config_path,
+               server->ControlEndpoint(), opts.config_path,
                state_dir);
   auto pending = runtime.PendingConfirmState();
   if (pending.armed) {

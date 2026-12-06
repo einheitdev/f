@@ -19,8 +19,12 @@ ExecStart=/usr/bin/f-confd \
 
 # It writes networkd units, the generated service configs and the
 # system configuration itself, and reloads what it wrote.
-CapabilityBoundingSet=CAP_NET_ADMIN
-AmbientCapabilities=CAP_NET_ADMIN
+#
+# CAP_CHOWN is for handing its two sockets to the control group, the
+# same one fd grants control.sock to (fd.service says why root needs
+# a capability for that).
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_CHOWN
+AmbientCapabilities=CAP_NET_ADMIN CAP_CHOWN
 
 NoNewPrivileges=true
 ProtectSystem=strict

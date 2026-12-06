@@ -63,7 +63,7 @@ Running it over SSH is fine: no port's address changes. Every port is now in one
 
 - replies to connections this box or its clients started (`conntrack(pkt).state in [established, related]`), which covers the box's own DNS, NTP and `apt`;
 - the box's DHCP client;
-- SSH (22), HTTPS (443, the dashboard, which listens on loopback only: reach it with `ssh -L 8443:127.0.0.1:443`) and ICMP.
+- SSH (22), TCP 443 and ICMP. 443 is the dashboard's port, and as shipped nothing answers on it from outside: the dashboard listens on loopback only and speaks plain HTTP there until it is given a certificate. Reach it with `ssh -L 8443:127.0.0.1:443` and browse `http://127.0.0.1:8443/`.
 
 On a VM or a server, firstboot also starts `fd`, `f-confd` and the dashboard, and the last line says so. In the container it reported `start services` as degraded, because there is no systemd, and `fd` was started by hand.
 

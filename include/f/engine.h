@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <thread>
@@ -62,15 +63,17 @@ struct Engine {
   // ZMQ control socket.
   std::string socket_addr;
 
-  /// Unix group allowed to reach the control socket. Empty means
-  /// nobody but the owner.
+  /// Unix group allowed to reach the control socket: absent is the
+  /// packaged default where the box has it, empty is nobody but the
+  /// owner, a name is that group or no start
+  /// (`ResolveSocketAccess`, f/control_socket.h).
   ///
   /// This is the ONLY thing standing between a local user and full
   /// control of the firewall. The role gate lives in the CLI, which
   /// is the caller's own process, and `fd` checks no role on any
   /// command -- so whoever can open this socket can load a policy or
   /// stop the daemon, whatever the CLI would have told them.
-  std::string control_group;
+  std::optional<std::string> control_group;
 
   /// A policy reload waiting to be confirmed.
   ///

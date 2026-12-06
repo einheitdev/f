@@ -3,15 +3,47 @@
 # refuses to start without a compiled bundle, and starting the
 # datapath on a box nobody has provisioned is how a package upgrade
 # becomes an outage. `f-firstboot` (or docs/install.md) does that.
+#
+# DPKG_ROOT is dpkg's --root, and what the package test runs this under.
 set -e
 
+# The group fd and f-confd grant their control sockets to, and the one
+# einheit-f-ui.service joins (deploy/sysusers/f.conf says what
+# membership is worth). Empty: nothing here makes anybody a member.
+GROUP=f-control
+root="${DPKG_ROOT:-}"
+
 if [ "$1" = "configure" ]; then
-  # The template, once. An operator's fd.yaml is never overwritten.
-  if [ ! -e /etc/f/fd.yaml ]; then
-    cp /usr/share/f/fd.yaml /etc/f/fd.yaml
+  # Before anything can start the dashboard: a unit that names a group
+  # that does not exist dies at step GROUP, status 216, before exec.
+  if ! getent group "$GROUP" >/dev/null 2>&1; then
+    groupadd --system "$GROUP"
   fi
-  if [ -d /run/systemd/system ]; then
+  # The template, once. An operator's fd.yaml is never overwritten.
+  if [ ! -e "$root/etc/f/fd.yaml" ]; then
+    cp "$root/usr/share/f/fd.yaml" "$root/etc/f/fd.yaml"
+  fi
+  # An upgrade does not restart fd, and must not: that is the
+  # datapath. So the fd that is running bound its socket before the
+  # group existed, owner-only, and would keep the dashboard out until
+  # the next reboot. Hand the live sockets to the group now, which is
+  # exactly what the new fd does at its next start -- and only when
+  # it would: an fd.yaml that says anything about control_group, even
+  # "", is an operator's decision and is left alone.
+  if ! grep -Eq '^control_group[[:space:]]*:' "$root/etc/f/fd.yaml"; then
+    for sock in control.sock confd.sock confd.pub; do
+      if [ -S "$root/run/f/$sock" ]; then
+        chgrp "$GROUP" "$root/run/f/$sock" &&
+          chmod 0660 "$root/run/f/$sock" || true
+      fi
+    done
+  fi
+  if [ -z "$root" ] && [ -d /run/systemd/system ]; then
     systemctl daemon-reload || true
+    # The one unit this touches, and only if it is already running: a
+    # dashboard started from the old unit does not have the group, and
+    # it is a web page, not the datapath. Nothing is started.
+    systemctl try-restart einheit-f-ui.service || true
   fi
 fi
 exit 0

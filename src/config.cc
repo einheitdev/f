@@ -134,8 +134,14 @@ auto ParseConfigString(std::string_view yaml)
   }
   if (auto n = doc["socket"]; n) text(n, "socket", cfg.socket_addr);
   if (auto n = doc["pin_path"]; n) text(n, "pin_path", cfg.pin_path);
-  if (auto n = doc["control_group"]; n) {
-    text(n, "control_group", cfg.control_group);
+  // `n.IsDefined()`, not `n`: a key written with no value is YAML
+  // null, and that is an operator saying "no group", not one who left
+  // the key out. (`as<std::string>()` would have made it the group
+  // named "null".)
+  if (auto n = doc["control_group"]; n.IsDefined()) {
+    std::string group;
+    if (!n.IsNull()) text(n, "control_group", group);
+    cfg.control_group = std::move(group);
   }
   if (auto n = doc["log_level"]; n) {
     std::string level;

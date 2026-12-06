@@ -23,12 +23,13 @@
 #   id           stable name, used in reports and by firstboot
 #   group        for grouping output only
 #   kind         binary | file | tree | python-package | dir |
-#                external | mount | absent
+#                group | external | mount | absent
 #   source       where it comes from (build dir for `binary`,
 #                repo root for everything else). `{ui_dir}` and
 #                `{cli_dir}` are the framework trees the build used,
 #                which may be a pinned fetch inside the build dir.
-#   dest         where it goes, absolute, {prefix} substituted
+#   dest         where it goes, absolute, {prefix} substituted;
+#                for a group, `group:<name>`
 #   lib_dest     python-package only: where the package tree goes;
 #                `dest` is the launcher
 #   mode         octal, for things we create
@@ -272,7 +273,39 @@ components:
     mode: "0644"
     requirement: required
     needed_by: einheit-f-ui.service
-    why: Starts the dashboard on 443.
+    why: >-
+      Starts the dashboard, on loopback, as www-data with the
+      f-control group.
+
+  # -- Accounts -------------------------------------------------------
+  # A unit that names a group nothing created exits 216 at step GROUP
+  # before exec and flaps without a word in its own log;
+  # `test_no_unit_names_an_account_nothing_creates` holds the units to
+  # this list.
+
+  - id: group-f-control
+    group: accounts
+    kind: group
+    dest: "group:f-control"
+    requirement: required
+    needed_by: einheit-f-ui.service
+    why: >-
+      The group fd and f-confd grant their control sockets to, and the
+      one the dashboard's unit joins. Without it the unit cannot start
+      at all (status 216/GROUP), and fd keeps its socket owner-only, so
+      nothing but root reaches the firewall.
+
+  - id: sysusers-f
+    group: accounts
+    kind: file
+    source: deploy/sysusers/f.conf
+    dest: /usr/lib/sysusers.d/f.conf
+    mode: "0644"
+    requirement: required
+    needed_by: einheit-f-ui.service
+    why: >-
+      Creates the f-control group at boot on a box that was built from
+      an image and never ran the package's postinst.
 
   - id: unit-f-firstboot
     group: units

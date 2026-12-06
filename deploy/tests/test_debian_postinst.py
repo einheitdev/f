@@ -1,0 +1,187 @@
+"""The .deb's postinst: the control group, and a running fd's sockets.
+
+The script is run under DPKG_ROOT against a scratch tree, with the
+commands that need root (`getent`, `groupadd`, `chgrp`) replaced by
+recorders on PATH. What they were asked to do is the assertion.
+"""
+
+import os
+import pathlib
+import socket
+import stat
+import subprocess
+
+import pytest
+
+DEPLOY = pathlib.Path(__file__).resolve().parents[1]
+POSTINST = DEPLOY / "debian" / "postinst"
+GROUP = "f-control"
+
+RECORDER = """#!/bin/sh
+echo "$(basename "$0") $*" >> "$CALLS"
+exit ${%s:-0}
+"""
+
+class Box:
+  """A scratch root, with recorders for the commands that need root."""
+
+  def __init__(self, tmp_path, has_group=False, fd_yaml=None):
+    """Build the tree.
+
+    Args:
+      tmp_path: pytest's scratch directory.
+      has_group: Whether `getent group` finds the control group.
+      fd_yaml: An operator's /etc/f/fd.yaml, or None for a first
+        install.
+    """
+    self.root = tmp_path / "root"
+    self.calls = tmp_path / "calls"
+    self.calls.write_text("")
+    self.has_group = has_group
+    self.bin = tmp_path / "bin"
+    self.bin.mkdir()
+    for name, status in (("getent", "GETENT_STATUS"),
+                         ("groupadd", "GROUPADD_STATUS"),
+                         ("chgrp", "CHGRP_STATUS")):
+      shim = self.bin / name
+      shim.write_text(RECORDER % status)
+      shim.chmod(0o755)
+    (self.root / "etc" / "f").mkdir(parents=True)
+    (self.root / "usr" / "share" / "f").mkdir(parents=True)
+    (self.root / "run" / "f").mkdir(parents=True)
+    (self.root / "usr" / "share" / "f" / "fd.yaml").write_text(
+      (DEPLOY / "fd.yaml").read_text())
+    if fd_yaml is not None:
+      (self.root / "etc" / "f" / "fd.yaml").write_text(fd_yaml)
+    self._sockets = []
+
+  def socket(self, name, mode=0o600):
+    """A bound unix socket under /run/f, as a running daemon has."""
+    path = self.root / "run" / "f" / name
+    sock = socket.socket(socket.AF_UNIX)
+    # Relative, because the scratch path is longer than sun_path.
+    cwd = os.getcwd()
+    os.chdir(path.parent)
+    try:
+      sock.bind(name)
+    finally:
+      os.chdir(cwd)
+    self._sockets.append(sock)
+    path.chmod(mode)
+    return path
+
+  def run(self, *args, **status):
+    """Run the postinst; returns the completed process."""
+    env = dict(os.environ, DPKG_ROOT=str(self.root),
+               CALLS=str(self.calls),
+               PATH=f"{self.bin}:{os.environ['PATH']}",
+               GETENT_STATUS="0" if self.has_group else "2")
+    env.update({k: str(v) for k, v in status.items()})
+    return subprocess.run(["/bin/sh", str(POSTINST), *args], env=env,
+                          capture_output=True, text=True, check=False)
+
+  def called(self, name):
+    """The recorded invocations of one command."""
+    return [line for line in self.calls.read_text().splitlines()
+            if line.split()[0] == name]
+
+def _mode(path):
+  return stat.S_IMODE(path.stat().st_mode)
+
+def test_a_first_install_creates_the_group(tmp_path):
+  box = Box(tmp_path)
+  assert box.run("configure").returncode == 0
+  assert box.called("getent") == [f"getent group {GROUP}"]
+  assert box.called("groupadd") == [f"groupadd --system {GROUP}"]
+
+def test_a_group_that_exists_is_not_created_again(tmp_path):
+  box = Box(tmp_path, has_group=True)
+  assert box.run("configure", "0.15.1-1").returncode == 0
+  assert box.called("groupadd") == []
+
+def test_a_group_that_cannot_be_created_fails_the_install(tmp_path):
+  """The dashboard's unit names the group: without it, it cannot run."""
+  box = Box(tmp_path)
+  assert box.run("configure", GROUPADD_STATUS=9).returncode != 0
+
+def test_the_group_is_the_one_the_unit_and_fd_use(tmp_path):
+  """Four places name it; they must all say the same thing."""
+  unit = (DEPLOY / "systemd" / "einheit-f-ui.service").read_text()
+  assert f"\nSupplementaryGroups={GROUP}\n" in unit
+  sysusers = (DEPLOY / "sysusers" / "f.conf").read_text()
+  assert f"\ng {GROUP} - -\n" in sysusers
+  header = (DEPLOY.parent / "include" / "f" /
+            "control_socket.h").read_text()
+  assert f'kDefaultControlGroup = "{GROUP}"' in header
+  assert f"\nGROUP={GROUP}\n" in POSTINST.read_text()
+
+def test_the_template_is_installed_once_and_never_over_a_file(tmp_path):
+  box = Box(tmp_path)
+  box.run("configure")
+  installed = box.root / "etc" / "f" / "fd.yaml"
+  assert installed.read_text() == (DEPLOY / "fd.yaml").read_text()
+  installed.write_text("log_level: debug\n")
+  box.run("configure", "0.15.1-1")
+  assert installed.read_text() == "log_level: debug\n"
+
+def test_an_upgrade_hands_the_running_sockets_to_the_group(tmp_path):
+  """The 0.15 box: fd is up, its socket is 0600 root, nobody restarts it.
+
+  The dashboard must reach fd after the upgrade without the datapath
+  being restarted, so the live sockets get what the new fd would give
+  them at its next start.
+  """
+  box = Box(tmp_path, fd_yaml="socket: ipc:///run/f/control.sock\n")
+  control = box.socket("control.sock", 0o600)
+  confd = box.socket("confd.sock", 0o755)
+  pub = box.socket("confd.pub", 0o755)
+  assert box.run("configure", "0.15.1-1").returncode == 0
+  assert box.called("chgrp") == [
+    f"chgrp {GROUP} {control}", f"chgrp {GROUP} {confd}",
+    f"chgrp {GROUP} {pub}"]
+  assert [_mode(p) for p in (control, confd, pub)] == [0o660] * 3
+
+@pytest.mark.parametrize("line", [
+  'control_group: ""', "control_group: f-admin", "control_group:",
+  "control_group : f-admin"])
+def test_an_operator_who_set_the_key_keeps_their_sockets(tmp_path, line):
+  """Even an empty value is a decision, and it is theirs."""
+  box = Box(tmp_path, fd_yaml=f"log_level: info\n{line}\n")
+  control = box.socket("control.sock", 0o600)
+  assert box.run("configure", "0.15.1-1").returncode == 0
+  assert box.called("chgrp") == []
+  assert _mode(control) == 0o600
+
+def test_a_commented_key_is_not_a_decision(tmp_path):
+  """The shipped template has the key in a comment; 0.15's did too."""
+  box = Box(tmp_path, fd_yaml="# control_group: f-admin\n")
+  control = box.socket("control.sock", 0o600)
+  box.run("configure", "0.15.1-1")
+  assert _mode(control) == 0o660
+
+def test_a_socket_that_cannot_be_handed_over_keeps_its_mode(tmp_path):
+  """0660 with the old group on it would be a grant to nobody chosen."""
+  box = Box(tmp_path, fd_yaml="log_level: info\n")
+  control = box.socket("control.sock", 0o600)
+  assert box.run("configure", "0.15.1-1", CHGRP_STATUS=1).returncode == 0
+  assert _mode(control) == 0o600
+
+def test_no_fd_running_is_not_an_error(tmp_path):
+  box = Box(tmp_path)
+  assert box.run("configure").returncode == 0
+  assert box.called("chgrp") == []
+
+def test_a_file_that_is_not_a_socket_is_left_alone(tmp_path):
+  box = Box(tmp_path, fd_yaml="log_level: info\n")
+  stray = box.root / "run" / "f" / "control.sock"
+  stray.write_text("")
+  stray.chmod(0o600)
+  box.run("configure", "0.15.1-1")
+  assert box.called("chgrp") == []
+  assert _mode(stray) == 0o600
+
+@pytest.mark.parametrize("action", ["abort-upgrade", "abort-remove"])
+def test_other_actions_do_nothing(tmp_path, action):
+  box = Box(tmp_path)
+  assert box.run(action).returncode == 0
+  assert box.calls.read_text() == ""

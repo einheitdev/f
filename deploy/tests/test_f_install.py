@@ -567,3 +567,80 @@ def test_an_old_prefix_is_stale_only_when_it_is_not_this_one():
   assert "stale-usr-local-fd" in {i.id for i in usr.absent}
   local = f_install.load_manifest(MANIFEST, prefix="/usr/local")
   assert "stale-usr-local-fd" not in {i.id for i in local.absent}
+
+# -- kind: group -----------------------------------------------------------
+
+class _Proc:
+  """What an injected `run` returns."""
+
+  def __init__(self, returncode=0, stderr=""):
+    self.returncode = returncode
+    self.stdout = ""
+    self.stderr = stderr
+
+def _no_such_group(_name):
+  raise KeyError(_name)
+
+def _group_item(manifest):
+  """The control group's manifest entry."""
+  items = [i for i in manifest.components if i.kind == "group"]
+  assert [f_install.group_name(i) for i in items] == ["f-control"]
+  return items[0]
+
+def test_the_control_group_is_in_the_set_with_its_sysusers_file(manifest):
+  """The group and the file that makes it on an image-built box."""
+  item = _group_item(manifest)
+  assert item.required
+  dests = {i.dest for i in manifest.components}
+  assert "/usr/lib/sysusers.d/f.conf" in dests
+
+def test_a_staged_root_cannot_answer_for_a_group(manifest):
+  """It is made on the box; a directory has no group database."""
+  item = _group_item(manifest)
+  state, detail = f_install._check_group(item, Scope.STAGED,
+                                         lookup=_no_such_group)
+  assert state is State.NOT_CHECKED
+  assert "sysusers.d" in detail
+
+def test_a_live_box_without_the_group_is_missing_it(manifest):
+  """And the finding says how to make it."""
+  item = _group_item(manifest)
+  state, detail = f_install._check_group(item, Scope.TARGET,
+                                         lookup=_no_such_group)
+  assert state is State.MISSING
+  assert "groupadd --system f-control" in detail
+  state, _ = f_install._check_group(item, Scope.TARGET,
+                                    lookup=lambda name: name)
+  assert state is State.PRESENT
+
+def test_staging_a_root_creates_no_group_on_the_build_host(manifest):
+  """`stage --root DIR` must not touch the machine it runs on."""
+  calls = []
+  action = f_install._stage_group(
+    _group_item(manifest), "/some/rootfs",
+    lambda *a, **k: calls.append(a) or _Proc(), lookup=_no_such_group)
+  assert action.done and "first boot" in action.detail
+  assert not calls
+
+def test_installing_onto_the_box_creates_the_group_once(manifest):
+  """Before any unit that names it can be started."""
+  calls = []
+
+  def run(argv, **_kwargs):
+    calls.append(argv)
+    return _Proc()
+  item = _group_item(manifest)
+  made = f_install._stage_group(item, "/", run, lookup=_no_such_group)
+  assert made.done
+  assert calls == [["groupadd", "--system", "f-control"]]
+  kept = f_install._stage_group(item, "/", run, lookup=lambda n: n)
+  assert kept.done and len(calls) == 1
+
+def test_a_group_that_cannot_be_created_is_reported(manifest):
+  """Not done, with groupadd's own words."""
+  action = f_install._stage_group(
+    _group_item(manifest), "/",
+    lambda *a, **k: _Proc(9, "groupadd: Permission denied.\n"),
+    lookup=_no_such_group)
+  assert not action.done
+  assert "Permission denied" in action.detail
