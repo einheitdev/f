@@ -1,6 +1,6 @@
 # 8. Helpers, Tier 2 and the splitter
 
-Everything so far was a list of rules. This step is about what to do when the list stops being the right shape — because the same logic belongs in three zones, or because a policy has grown past what one BPF program is allowed to be.
+Everything so far was a list of rules. This step is about what to do when the list stops being the right shape, because the same logic belongs in three zones, or because a policy has grown past what one BPF program is allowed to be.
 
 ## Tier 2: a policy as a function
 
@@ -39,7 +39,7 @@ Tier 1 rules cannot see Tier 2 locals, which is the other half of the "one or th
 
 ## Helpers shared between zones
 
-A top-level `def` is a helper. It compiles to a real BPF-to-BPF call — a `static __noinline` function, not an inlined copy — and several zones can call it.
+A top-level `def` is a helper. It compiles to a real BPF-to-BPF call (a `static __noinline` function, not an inlined copy), and several zones can call it.
 
 ```fwl
 zone wan = [wan0]
@@ -71,7 +71,7 @@ def from_dmz(pkt):
   redirect to wan
 ```
 
-A helper's terminal action ends the whole program, not just the helper — `kill_noise` dropping a packet means the caller's next statement never runs. That is what makes the shape above read correctly: "kill the noise, then do the zone's own thing".
+A helper's terminal action ends the whole program, not just the helper: `kill_noise` dropping a packet means the caller's next statement never runs. That is what makes the shape above read correctly: "kill the noise, then do the zone's own thing".
 
 Splitting logic into a helper must not change behaviour. That is the property the compiler is tested against directly: a program with a helper and the equivalent program with the helper's body pasted in must evaluate identically on every packet.
 
@@ -82,7 +82,7 @@ error: pkt.zone is not supported inside a helper def 'shared'
        (v0.4 § 6.5): a shared helper has no single ingress zone
 ```
 
-The reasoning is that a helper is compiled once and called from several zones, so there is no ingress zone to fold the constant against — and a field that silently meant "whichever zone the compiler happened to emit this copy for" would be worse than no field. Zone-specific behaviour goes in the caller:
+The reasoning is that a helper is compiled once and called from several zones, so there is no ingress zone to fold the constant against, and a field that silently meant "whichever zone the compiler happened to emit this copy for" would be worse than no field. Zone-specific behaviour goes in the caller:
 
 ```fwl
 zone wan = [wan0]
@@ -106,7 +106,7 @@ def b(pkt):
 
 ## The pipeline splitter
 
-The kernel's verifier has a complexity ceiling. A policy can grow past it — long address lists, many zones, deep Tier 2 nesting — and the failure mode without help is a program that compiles and then will not load, with a verifier log rather than a diagnostic.
+The kernel's verifier has a complexity ceiling. A policy can grow past it (long address lists, many zones, deep Tier 2 nesting), and the failure mode without help is a program that compiles and then will not load, with a verifier log rather than a diagnostic.
 
 The compiler estimates a program's cost and, when it is too large for one program, splits it into a chain of programs joined by tail calls, carrying the parsed fields forward in a scratch struct. This is automatic: nothing in the source changes, and the split program's behaviour is required to be identical to the unsplit one.
 
@@ -130,7 +130,7 @@ You do not need to know the split plan to write policy. You do need to know it e
 
 - The specifications are the authority on every construct: [v0.1](../FWL_V01_SPEC.md) for rules, operators, `rate_limit`, counters and logging; [v0.2](../FWL_V02_SPEC.md) for IPv6 fields, `geoip()` and Tier 2; [v0.4](../FWL_V04_SPEC.md) for TCP flags, ICMP, VLAN, conntrack, zones and NAT.
 - The shipped examples under `fwl/examples/` are policies that are tested, not sketches. `storm_shield.fw` is the finished version of the gateway this guide builds.
-- **Helpers and the splitter are implemented and tested but have no specification section.** They are numbered §6.5 and §6.6 in the code and the tests (`fwl/tests/unit/test_multidef.py`, `test_pipeline.py`); the v0.4 spec has no such sections yet. Where this page and the code disagree, the code and its tests are the authority — and the missing sections are a known gap.
+- **Helpers and the splitter are implemented and tested but have no specification section.** They are numbered §6.5 and §6.6 in the code and the tests (`fwl/tests/unit/test_multidef.py`, `test_pipeline.py`); the v0.4 spec has no such sections yet. Where this page and the code disagree, the code and its tests are the authority, and the missing sections are a known gap.
 
 ---
 

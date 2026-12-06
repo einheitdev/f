@@ -2,7 +2,7 @@
 
 Every firewall that allows "egress to `api.example.com`" has to answer one question: which addresses is that? Most resolve the name themselves, on a timer, and hope the client got the same answer. For anything served from a CDN it did not, and a client that connects to a literal address was never asked. FWL answers it the other way round: the program watches the DNS answers a client actually receives and admits that client to exactly the addresses it was told, for exactly as long as the answer said. There is no DNS proxy, and nothing in userspace sees a query.
 
-This page is about endpoints zones -- a pod's veth, in Kubernetes -- because what is learned is learned **per endpoint**. The [specification](../FWL_V04_SPEC.md#dns-observed-tables-observe-dns_responses-into-table) has every rule; this is the working shape.
+This page is about endpoints zones (a pod's veth, in Kubernetes) because what is learned is learned **per endpoint**. The [specification](../FWL_V04_SPEC.md#dns-observed-tables--observe-dns_responses-into-table) has every rule; this is the working shape.
 
 ## Three tables and two rules
 
@@ -63,7 +63,7 @@ Read it from the bottom. The pod may ask the DNS server. The answer comes back t
 
 ## What `observe` believes
 
-The condition on the `observe` is the whole of the trust: **an observe with no condition does not compile**. `pkt.src_ip in dns_servers` says whose answers count; `conntrack(pkt).state == established` says the answer must belong to a flow the pod opened -- a query -- so a stray UDP packet from port 53 with a forged answer teaches nothing. Inside that, the program itself only reads a response: UDP from port 53, a standard query's NOERROR answer with one question, the question's name uncompressed, and at most eight A or AAAA records. Anything else is let through to the rules below untouched and teaches nothing.
+The condition on the `observe` is the whole of the trust: **an observe with no condition does not compile**. `pkt.src_ip in dns_servers` says whose answers count; `conntrack(pkt).state == established` says the answer must belong to a flow the pod opened (a query), so a stray UDP packet from port 53 with a forged answer teaches nothing. Inside that, the program itself only reads a response: UDP from port 53, a standard query's NOERROR answer with one question, the question's name uncompressed, and at most eight A or AAAA records. Anything else is let through to the rules below untouched and teaches nothing.
 
 ## Names, wildcards and classes
 
@@ -103,11 +103,11 @@ allow if pkt.proto == udp and pkt.dst_port == 53
 drop
 ```
 
-A class is an identity like any other, so it also works as the peer of a [policy table](../FWL_V04_SPEC.md#policy-over-identities-at-scale-policy-tables) entry: `(pkt.endpoint, ident(pkt.dst_ip, resolved)) in pol_eg` admits "this pod, this class, this port" as data. That is how f-agent's FQDNPolicy works, and why changing which pods may reach which names is a table write, never a compile.
+A class is an identity like any other, so it also works as the peer of a [policy table](../FWL_V04_SPEC.md#policy-over-identities-at-scale--policy-tables) entry: `(pkt.endpoint, ident(pkt.dst_ip, resolved)) in pol_eg` admits "this pod, this class, this port" as data. That is how f-agent's FQDNPolicy works, and why changing which pods may reach which names is a table write, never a compile.
 
 ## The TTL, and why there is a floor
 
-An answer is believed for its own TTL, held between the table's `ttl_min` and `ttl`. The ceiling bounds how long a stale answer can admit anything. The floor exists because clients cache: a JVM keeps an answer 30 seconds, a stub resolver may keep it longer, and an answer with TTL 0 ("do not cache") would otherwise expire before the connection that asked for it was opened. A connection opened while the answer was live keeps going after it expires -- it is `established` -- and a fresh answer renews the address.
+An answer is believed for its own TTL, held between the table's `ttl_min` and `ttl`. The ceiling bounds how long a stale answer can admit anything. The floor exists because clients cache: a JVM keeps an answer 30 seconds, a stub resolver may keep it longer, and an answer with TTL 0 ("do not cache") would otherwise expire before the connection that asked for it was opened. A connection opened while the answer was live keeps going after it expires (it is `established`), and a fresh answer renews the address.
 
 ## IPv4 and IPv6
 

@@ -1,10 +1,10 @@
-# .pkt v0.1 — Test Case Format Specification
+# .pkt v0.1: Test Case Format Specification
 
 ## What .pkt Is
 
 A `.pkt` file is one test case for the FWL verification loop. It bundles a complete FWL program, an input packet, optional pre-state, and the expected outcome into a single self-contained YAML document so the test runner and the three oracles (spec, AST interpreter, BPF runtime) can execute it independently and agree.
 
-This document specifies `.pkt` v0.1. The format is a frozen surface in the same sense as [FWL v0.1](FWL_V01_SPEC.md) — it gates the verification methodology in [F_DEVELOPMENT_METHODOLOGY.md](F_DEVELOPMENT_METHODOLOGY.md), so it cannot drift or accept ambiguous content. Future versions extend the surface; v0.1 is what's described here.
+This document specifies `.pkt` v0.1. The format is a frozen surface in the same sense as [FWL v0.1](FWL_V01_SPEC.md): it gates the verification methodology in [F_DEVELOPMENT_METHODOLOGY.md](F_DEVELOPMENT_METHODOLOGY.md), so it cannot drift or accept ambiguous content. Future versions extend the surface; v0.1 is what's described here.
 
 ## Hello World
 
@@ -36,7 +36,7 @@ A `.pkt` file is a single YAML 1.2 document. The top-level mapping has these fie
 | `expected` | mapping | yes | What outcomes to assert |
 | `state` | mapping | no | Pre-existing kernel state (e.g. rate_limit buckets) |
 
-Unknown top-level keys are a validation error. Extra keys inside `test_packet`, `expected`, or `state` are also errors — the runner refuses to silently ignore typos.
+Unknown top-level keys are a validation error. Extra keys inside `test_packet`, `expected`, or `state` are also errors; the runner refuses to silently ignore typos.
 
 The file extension `.pkt` is conventional, not enforced. The corpus runner discovers cases by `*.pkt` glob.
 
@@ -53,12 +53,12 @@ Exactly one of (`builder`) is required. `truncate_to` modifies the result of `bu
 
 ### `builder`
 
-A small expression language — **not** eval'd Python — describing how to assemble the packet. The grammar is in the [Builder Mini-Language Reference](#builder-mini-language-reference) section. Three constructors exist: `tcp(...)`, `udp(...)`, `icmp(...)`. Each accepts named arguments for IP and L4 fields; missing fields take sensible defaults (see the reference) so a corpus author only writes what matters for the test.
+A small expression language (**not** eval'd Python) describing how to assemble the packet. The grammar is in the [Builder Mini-Language Reference](#builder-mini-language-reference) section. Three constructors exist: `tcp(...)`, `udp(...)`, `icmp(...)`. Each accepts named arguments for IP and L4 fields; missing fields take sensible defaults (see the reference) so a corpus author only writes what matters for the test.
 
 The output is two parallel artifacts the runner uses:
 
-1. **Raw bytes** — a complete Ethernet + IPv4 + L4 frame, used as input to `BPF_PROG_TEST_RUN`.
-2. **Decoded fields** — a dict like `{proto: "tcp", src_ip: "1.2.3.4", dst_port: 80, syn: false}`, used as input to the AST interpreter.
+1. **Raw bytes**: a complete Ethernet + IPv4 + L4 frame, used as input to `BPF_PROG_TEST_RUN`.
+2. **Decoded fields**: a dict like `{proto: "tcp", src_ip: "1.2.3.4", dst_port: 80, syn: false}`, used as input to the AST interpreter.
 
 The two are derived from the same builder call so the oracles cannot diverge on what packet they're seeing.
 
@@ -70,7 +70,7 @@ A non-negative integer N. When present, the runner cuts the raw bytes to the fir
 |---|---|
 | 0 | none |
 | 1..13 | none (incomplete Ethernet) |
-| 14..33 | none (Ethernet only — no L3 fields) |
+| 14..33 | none (Ethernet only, no L3 fields) |
 | 34..(34 + L4 hdr - 1) | `proto`, `src_ip`, `dst_ip` only |
 | ≥ 34 + L4 hdr | all fields the builder produced |
 
@@ -91,13 +91,13 @@ state:
       <bucket_key>: <count>
 ```
 
-- `<rule_index>` — zero-based position of the rule in `source_fw` whose `rate_limit` modifier this state belongs to. Rules without a `rate_limit` modifier may not appear.
-- `<bucket_key>` — runtime value of the modifier's `per=` field. For `per=src_ip` / `per=dst_ip` the key is a dotted-quad string (`"10.0.0.1"`); for `per=src_port` / `per=dst_port` the key is an integer.
-- `<count>` — non-negative integer, the bucket's current count at the start of the test (within the 1-second window).
+- `<rule_index>`: zero-based position of the rule in `source_fw` whose `rate_limit` modifier this state belongs to. Rules without a `rate_limit` modifier may not appear.
+- `<bucket_key>`: runtime value of the modifier's `per=` field. For `per=src_ip` / `per=dst_ip` the key is a dotted-quad string (`"10.0.0.1"`); for `per=src_port` / `per=dst_port` the key is an integer.
+- `<count>`: non-negative integer, the bucket's current count at the start of the test (within the 1-second window).
 
 The runner translates this into byte-packed `bpf_map_update_elem` calls into the per-CPU rate_limit hash maps before `BPF_PROG_TEST_RUN`, so the BPF oracle and the interpreter both see the same starting bucket counts. Buckets not listed are treated as count=0.
 
-State is consumed read-only by the test — successive runs of the same `.pkt` always start from the same state.
+State is consumed read-only by the test: successive runs of the same `.pkt` always start from the same state.
 
 ## The `expected` Block
 
@@ -106,7 +106,7 @@ Required. Describes what the runner asserts after the test executes.
 | Field | Type | Default | Purpose |
 |---|---|---|---|
 | `compiles` | bool | `true` | Whether the program is expected to compile |
-| `bpf_action` | string | — | Expected XDP action; required when `compiles: true` |
+| `bpf_action` | string | none | Expected XDP action; required when `compiles: true` |
 | `counter_changes` | mapping | `{}` | Per-counter expected delta after the run |
 | `log_events` | sequence | `[]` | Expected log_event records, in order |
 
@@ -141,7 +141,7 @@ expected:
 
 The interpreter tracks counter increments as it walks; the BPF oracle reads the per-CPU counters array before and after the test run and compares the deltas (summed across all CPUs).
 
-> Status (2026-05-01): **deferred to v0.3** per the pre-soak hardening audit. The interpreter and emitter both produce counters; the runner does not yet read the per-CPU counter map after `BPF_PROG_TEST_RUN`. `expected.counter_changes` is silently ignored — the runner does not fail a case for missing the assertion. v0.3 ships a `_read_counter_deltas` helper alongside the existing `_build_geoip_map_init`. Until then, a `count <n>` rule's effect is verified by inspection of the emitted C and via the existing `bpf_action` agreement check.
+> Status (2026-05-01): **deferred to v0.3** per the pre-soak hardening audit. The interpreter and emitter both produce counters; the runner does not yet read the per-CPU counter map after `BPF_PROG_TEST_RUN`. `expected.counter_changes` is silently ignored; the runner does not fail a case for missing the assertion. v0.3 ships a `_read_counter_deltas` helper alongside the existing `_build_geoip_map_init`. Until then, a `count <n>` rule's effect is verified by inspection of the emitted C and via the existing `bpf_action` agreement check.
 
 ### `log_events`
 
@@ -159,9 +159,9 @@ A sequence of expected log_event records emitted by `log` rules, in the order th
 | `syn` | bool | True if the SYN flag was set |
 | `ack` | bool | True if the ACK flag was set |
 
-`timestamp_ns` is intentionally excluded from comparison — it changes every run.
+`timestamp_ns` is intentionally excluded from comparison, because it changes every run.
 
-`rule_index` alone does not identify a rule: `fwl_log_events` is one ring buffer for a whole bundle and indices are numbered per zone, so `zone` + `rule_index` is the pair that does (v0.4 § 6.8). A field name the runner does not recognise is a failure, not a skipped assertion — a typo'd log-event field used to pass silently.
+`rule_index` alone does not identify a rule: `fwl_log_events` is one ring buffer for a whole bundle and indices are numbered per zone, so `zone` + `rule_index` is the pair that does (v0.4 § 6.8). A field name the runner does not recognise is a failure, not a skipped assertion: a typo'd log-event field used to pass silently.
 
 ```yaml
 expected:
@@ -394,10 +394,10 @@ expected:
 | Per-CPU map pre-population from state | shipped (`fwl/bpf_runner.py`) |
 | `expected.compiles` semantics | shipped |
 | `expected.bpf_action` semantics | shipped |
-| `truncate_to` | spec-only — not yet in loader |
-| `expected.counter_changes` | spec-only — runner does not read counters yet |
-| `expected.log_events` | spec-only — runner does not drain ringbuf yet |
-| Strict validation errors per the table above | partial — some are Python exceptions |
+| `truncate_to` | spec-only, not yet in loader |
+| `expected.counter_changes` | spec-only; runner does not read counters yet |
+| `expected.log_events` | spec-only; runner does not drain ringbuf yet |
+| Strict validation errors per the table above | partial; some are Python exceptions |
 
 This table is the source of truth for what works today. Anything marked spec-only-pending will fail with a load-time error or be silently ignored by the current runner; do not write corpus cases relying on it until those rows flip to "shipped."
 
@@ -405,17 +405,17 @@ This table is the source of truth for what works today. Anything marked spec-onl
 
 Restating the deferred list for clarity:
 
-- **Multi-packet sequences** — only one packet per case in v0.1. Testing rate_limit accumulation across many packets requires running multiple `.pkt` cases or stateful chaining, both deferred.
-- **Raw-byte packets** — `raw_bytes:` for fully custom (non-IPv4, IPv6, ARP, malformed) packets. Truncation covers most needs; full raw bytes deferred to v0.2.
-- **Verifier expectations** — assertions on the kernel BPF verifier's behavior beyond accept/reject (e.g., max instruction count, register pressure).
-- **IPv6 builders** — out of scope until FWL has IPv6 fields.
-- **TCP options, IP options** — fixed IHL=5, no TCP options in builder output.
-- **TCP flags beyond syn/ack** — match FWL v0.1 surface.
-- **ICMP type/code customization** — fixed echo-request in v0.1.
-- **Custom Ethernet headers** — fixed source/destination MAC addresses.
-- **Per-CPU breakdown of counter_changes** — counter_changes asserts the summed-across-all-CPUs delta only.
-- **Ordering tolerance for log_events** — the spec requires exact order.
-- **Numeric/regex matching in expected** — only exact equality for action/counter/log fields.
+- **Multi-packet sequences**: only one packet per case in v0.1. Testing rate_limit accumulation across many packets requires running multiple `.pkt` cases or stateful chaining, both deferred.
+- **Raw-byte packets**: `raw_bytes:` for fully custom (non-IPv4, IPv6, ARP, malformed) packets. Truncation covers most needs; full raw bytes deferred to v0.2.
+- **Verifier expectations**: assertions on the kernel BPF verifier's behavior beyond accept/reject (e.g., max instruction count, register pressure).
+- **IPv6 builders**: out of scope until FWL has IPv6 fields.
+- **TCP options, IP options**: fixed IHL=5, no TCP options in builder output.
+- **TCP flags beyond syn/ack**: match FWL v0.1 surface.
+- **ICMP type/code customization**: fixed echo-request in v0.1.
+- **Custom Ethernet headers**: fixed source/destination MAC addresses.
+- **Per-CPU breakdown of counter_changes**: counter_changes asserts the summed-across-all-CPUs delta only.
+- **Ordering tolerance for log_events**: the spec requires exact order.
+- **Numeric/regex matching in expected**: only exact equality for action/counter/log fields.
 
 ## Schema (Reference)
 
@@ -487,6 +487,6 @@ properties:
 
 ## Summary
 
-A `.pkt` file is one self-contained test case: the FWL program, an input packet, optional pre-state, and the expected outcome. v0.1 supports the YAML structure shipped today plus three planned additions — `truncate_to`, `counter_changes`, and `log_events` — that close the verification gaps the current runner can't yet assert. The builder mini-language stays parsed-not-eval'd so AI-generated corpus content is safe to load.
+A `.pkt` file is one self-contained test case: the FWL program, an input packet, optional pre-state, and the expected outcome. v0.1 supports the YAML structure shipped today plus three planned additions (`truncate_to`, `counter_changes`, and `log_events`) that close the verification gaps the current runner can't yet assert. The builder mini-language stays parsed-not-eval'd so AI-generated corpus content is safe to load.
 
-The bar for accepting a `.pkt` into the corpus is that all three oracles (spec, AST interpreter, BPF runtime) agree on the outcome the file declares. Anything else is a bug in the spec, the loader, the interpreter, or the emitter — and the verification methodology says to find out which.
+The bar for accepting a `.pkt` into the corpus is that all three oracles (spec, AST interpreter, BPF runtime) agree on the outcome the file declares. Anything else is a bug in the spec, the loader, the interpreter, or the emitter, and the verification methodology says to find out which.

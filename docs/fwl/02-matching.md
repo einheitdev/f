@@ -12,7 +12,7 @@ allow if pkt.dst_ip in 192.168.1.0/24
 default drop
 ```
 
-Addresses are written bare — no quotes. `in` takes a CIDR and means "inside this network". It also takes a list:
+Addresses are written bare, with no quotes. `in` takes a CIDR and means "inside this network". It also takes a list:
 
 ```fwl
 @xdp(eth0)
@@ -29,7 +29,7 @@ allow if pkt.proto == tcp and pkt.dst_port in 8000..8100
 default drop
 ```
 
-IPv6 has its own fields, `pkt.src_ip6` and `pkt.dst_ip6`, which are separate rather than overloaded — an address is 32 bits or 128 bits and a rule should say which it meant:
+IPv6 has its own fields, `pkt.src_ip6` and `pkt.dst_ip6`, which are separate rather than overloaded: an address is 32 bits or 128 bits and a rule should say which it meant:
 
 ```fwl
 @xdp(eth0)
@@ -57,19 +57,19 @@ default allow
 
 `kind` fixes what the table is keyed by: `cidr4` or `cidr6` for prefixes, as here. The exact-match kinds and tables that carry a value are under [Exact matches, identities and selectors](#exact-matches-identities-and-selectors). Everywhere else FWL infers what a value is; a table cannot, because the map is created before any entry exists and an empty table still has to have a key size.
 
-`max` is capacity. It lives in the policy rather than the config because it is a shape the map is created with, so it belongs beside the rules that depend on it. A source file with more prefixes than `max` is **refused, not truncated** — a blocklist quietly missing entries forwards exactly the traffic it was written to drop.
+`max` is capacity. It lives in the policy rather than the config because it is a shape the map is created with, so it belongs beside the rules that depend on it. A source file with more prefixes than `max` is **refused, not truncated**, because a blocklist quietly missing entries forwards exactly the traffic it was written to drop.
 
-`source` is a path **on the appliance**, and the file is one prefix per line with `#` comments. The compiler never opens it — it does not run on the box and has no business reading the box's data — so the bundle carries the declaration and `fd` reads the file when it loads the policy. Changing the list means writing the file and reloading, not recompiling.
+`source` is a path **on the appliance**, and the file is one prefix per line with `#` comments. The compiler never opens it (it does not run on the box and has no business reading the box's data), so the bundle carries the declaration and `fd` reads the file when it loads the policy. Changing the list means writing the file and reloading, not recompiling.
 
 That also means a table's contents are not the policy's to throw away. Editing a rule says nothing about whether an address is still hostile, so a reload leaves the table alone; `fd` reconciles it against the file by adding and removing individual entries, never by emptying it first. A blocklist that is empty for even a moment is an open firewall, and once something refreshes the file on a timer that moment would come round all day.
 
 If the file is missing, unreadable, empty, or holds more prefixes than `max`, **the load is refused and the previous policy keeps running.** Silently arming a datapath whose blocklist is empty is the failure this is designed against: every rule that matches against the table stops matching, and the box reports perfect health while doing it.
 
-A feed from something real — a threat feed, an IPAM, a table in a database somebody already maintains — is a separate unprivileged process that writes this file. `fd` never learns what a database is: it reads a file of prefixes, and a feeder that cannot reach its server is a feeder that retries rather than a datapath that stalls.
+A feed from something real (a threat feed, an IPAM, a table in a database somebody already maintains) is a separate unprivileged process that writes this file. `fd` never learns what a database is: it reads a file of prefixes, and a feeder that cannot reach its server is a feeder that retries rather than a datapath that stalls.
 
-Matching is the ordinary `in`, so a table goes anywhere a CIDR does — under `not`, inside an `or`, in a `def` body, in a helper shared between zones. A table is named once for the whole file and every zone that matches against it means the same set.
+Matching is the ordinary `in`, so a table goes anywhere a CIDR does: under `not`, inside an `or`, in a `def` body, in a helper shared between zones. A table is named once for the whole file and every zone that matches against it means the same set.
 
-Nothing about a table is allowed to be quietly empty. An undeclared name, a `source` that does not exist, a file that resolves to nothing, an entry of the wrong family — each is a compile error naming the table and the line, because a rule that never matches is a hole that nothing on a running box reports.
+Nothing about a table is allowed to be quietly empty. An undeclared name, a `source` that does not exist, a file that resolves to nothing, an entry of the wrong family: each is a compile error naming the table and the line, because a rule that never matches is a hole that nothing on a running box reports.
 
 An alias gives one table a second name, which is what lets a block of policy pasted from somewhere else keep the vocabulary it was written with:
 
@@ -114,18 +114,18 @@ einheit-f show table badhosts
 einheit-f show tables
 ```
 
-An entry is a prefix or a bare address, which means one host. `table replace` makes the table hold exactly the list it is given, read from the command line or, with `@`, from a file of one prefix per line; it adds the new entries before it removes the old ones, so the table is never briefly empty. `table reload badhosts` re-reads the table's file now, which is what a feeder that writes the file does instead of reloading the whole policy — that one works on any table with a `source`, writable or not.
+An entry is a prefix or a bare address, which means one host. `table replace` makes the table hold exactly the list it is given, read from the command line or, with `@`, from a file of one prefix per line; it adds the new entries before it removes the old ones, so the table is never briefly empty. `table reload badhosts` re-reads the table's file now, which is what a feeder that writes the file does instead of reloading the whole policy; that one works on any table with a `source`, writable or not.
 
-**The file is still the table.** `fd` writes every change to `source` first, then to the kernel. That is why nothing is lost when the policy reloads, when `fd` restarts, or when the box reboots: each of those rebuilds the table from the file, and the file already has every change. It is also why the file of a writable table belongs to `fd` — edit it with the verbs above, or edit it and run `table reload`, but do not do both at once. A table that is not writable is someone else's file and `fd` will not rewrite it; `table add` on it is refused and says so.
+**The file is still the table.** `fd` writes every change to `source` first, then to the kernel. That is why nothing is lost when the policy reloads, when `fd` restarts, or when the box reboots: each of those rebuilds the table from the file, and the file already has every change. It is also why the file of a writable table belongs to `fd`: edit it with the verbs above, or edit it and run `table reload`, but do not do both at once. A table that is not writable is someone else's file and `fd` will not rewrite it; `table add` on it is refused and says so.
 
 **Keep a writable table's file under `/var/lib/f`.** `fd.service` makes the rest of the filesystem read-only to the daemon, so a write to a table whose `source` is in `/etc` is refused (with the error from the filesystem) and changes nothing.
 
-**Editing the policy keeps the contents.** A table that is still declared under the same name reads the same file, so its contents survive any edit to the rules around it — including an edit that adds a table above it, or one that raises its `max`. A table you stop declaring is dropped from the kernel, and its file stays where it is: declare it again and it comes back as it was.
+**Editing the policy keeps the contents.** A table that is still declared under the same name reads the same file, so its contents survive any edit to the rules around it, including an edit that adds a table above it, or one that raises its `max`. A table you stop declaring is dropped from the kernel, and its file stays where it is: declare it again and it comes back as it was.
 
 **What is refused, and why.** Each of these changes nothing and exits non-zero:
 
 - a table the running policy does not declare (the message lists the ones it does);
-- an entry of the wrong family, or one that is not an address at all — the whole command is refused, not just the bad entry;
+- an entry of the wrong family, or one that is not an address at all, the whole command is refused, not just the bad entry;
 - more entries than `max` leaves room for. A full table never makes room by throwing entries away, because a blocklist that quietly lost entries forwards exactly what it was written to drop. Remove some, or raise `max` and reload the policy;
 - a `replace` that would empty the table, or remove more than half of it, unless you add `--force`. A feeder whose database query failed sends exactly that, and the safe reading of "the blocklist is now empty" is "the feeder is broken".
 
@@ -160,7 +160,7 @@ allow if pkt.proto == tcp and pkt.dst_port in web_ports
 default drop
 ```
 
-**A table can map each address to an identity.** `value = ident` makes every entry carry a number naming what is behind the address — in Kubernetes, the pod's security identity. That table is an *ipcache*, and `ident(<address field>, <table>)` reads it:
+**A table can map each address to an identity.** `value = ident` makes every entry carry a number naming what is behind the address: in Kubernetes, the pod's security identity. That table is an *ipcache*, and `ident(<address field>, <table>)` reads it:
 
 ```fwl
 table ipcache {
@@ -200,13 +200,13 @@ einheit-f table add ipcache 10.0.1.5=999      # relabelled: changed in place
 einheit-f table del ipcache 10.0.1.5           # by key, no identity
 ```
 
-An entry in a value table is `<key>=<identity>`; in the table's file it is `<key> <identity>`, one per line, which is also what `@<file>` reads. Adding a key that is already there with a different identity **changes it in place** — the reply counts it as `updated` — so the address is never briefly unknown between an old identity and a new one, and a full table can still relabel.
+An entry in a value table is `<key>=<identity>`; in the table's file it is `<key> <identity>`, one per line, which is also what `@<file>` reads. Adding a key that is already there with a different identity **changes it in place** (the reply counts it as `updated`), so the address is never briefly unknown between an old identity and a new one, and a full table can still relabel.
 
 **The identity is read by longest prefix.** With `10.0.0.0/16=100` and `10.0.5.0/24=200`, an address in the /24 reads 200 and every other address in the /16 reads 100. That is how a NetworkPolicy `ipBlock` with an `except` is written: the except is a more specific prefix carrying a different identity.
 
-**An address no entry covers reads identity 0, "world".** It is a value, not an absence, so nothing above it has to guess what an unknown address means: `ident(a, t) == 1234` is false, `ident(a, t) != 1234` is true, and `ident(a, t) in sel` is true exactly when `sel` holds 0. A selector that holds 0 is the "from anywhere outside the cluster" selector. For the same reason no entry may *map* to 0 — that would read exactly like a miss — and `table add ipcache 10.0.1.5=0` is refused; use `table del`. A packet that does not carry the address at all (an IPv6 packet asked for `pkt.src_ip`) does not match, as no `pkt.src_ip` comparison does.
+**An address no entry covers reads identity 0, "world".** It is a value, not an absence, so nothing above it has to guess what an unknown address means: `ident(a, t) == 1234` is false, `ident(a, t) != 1234` is true, and `ident(a, t) in sel` is true exactly when `sel` holds 0. A selector that holds 0 is the "from anywhere outside the cluster" selector. For the same reason no entry may *map* to 0 (that would read exactly like a miss), and `table add ipcache 10.0.1.5=0` is refused; use `table del`. A packet that does not carry the address at all (an IPv6 packet asked for `pkt.src_ip`) does not match, as no `pkt.src_ip` comparison does.
 
-An identity compares with `==`, `!=` and `in` — a list like `[1234, 1235]`, or a table of kind `ident`. It does not compare with `<` or `>`: identities are labels, not quantities, and a rule that depended on how they were numbered would break the day the numbering changed. A table with no `value` cannot be read with `ident()`, a selector cannot be matched against an address, and both say so at compile time.
+An identity compares with `==`, `!=` and `in`: a list like `[1234, 1235]`, or a table of kind `ident`. It does not compare with `<` or `>`: identities are labels, not quantities, and a rule that depended on how they were numbered would break the day the numbering changed. A table with no `value` cannot be read with `ident()`, a selector cannot be matched against an address, and both say so at compile time.
 
 **Many changes, one request.** An agent that writes per pod event sends `table batch` to `fd`'s control socket (opcode 24) instead of one request each: a list of `add`, `del` and `replace` operations over one table or several, applied all or nothing. Each table's file is written once, then the tables change in the order the operations first name them, so listing the selector change before the ipcache change means the datapath never sees a pod's new identity before a selector knows it.
 
@@ -235,7 +235,7 @@ drop if pkt.proto == udp
 default drop
 ```
 
-Without those parentheses the rule would read "UDP with destination port 137, or anything at all with destination port 138", which is a different rule and one that would not compile — the second half has lost its guard.
+Without those parentheses the rule would read "UDP with destination port 137, or anything at all with destination port 138", which is a different rule and one that would not compile: the second half has lost its guard.
 
 ## TCP flags
 
@@ -295,7 +295,7 @@ A tagged frame is parsed through its 802.1Q header, so every other field means w
 
 ## Truncated and malformed packets
 
-Every field read is bounds-checked. A packet too short to contain the header a rule wants to read does not match that rule, and it does not crash the program — it falls through to the next one. That is the only sane answer at line rate, and it is another reason the default action is the most important line in the file.
+Every field read is bounds-checked. A packet too short to contain the header a rule wants to read does not match that rule, and it does not crash the program; it falls through to the next one. That is the only sane answer at line rate, and it is another reason the default action is the most important line in the file.
 
 ## What a policy of this shape looks like finished
 

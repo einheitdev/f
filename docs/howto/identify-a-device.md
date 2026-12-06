@@ -16,7 +16,7 @@ Most recent arrival first, always, so the thing you just plugged in is row one a
 
 Two columns carry more than they look like they do.
 
-**`NEW`** means the box *watched this device arrive* — it was absent the last time anything looked, and it is here now. It is never set from a device that was simply already there. A flag that fired for everything on a week-old box would teach you to ignore the column that exists to catch your eye.
+**`NEW`** means the box *watched this device arrive*: it was absent the last time anything looked, and it is here now. It is never set from a device that was simply already there. A flag that fired for everything on a week-old box would teach you to ignore the column that exists to catch your eye.
 
 **`>=`** in a time column means the same thing from the other side: we did not watch it happen, and this is a bound derived from the lease rather than a measurement. `14s` with no `>=` is a measurement.
 
@@ -24,9 +24,9 @@ A `*` after a MAC means the device has a static reservation.
 
 Variants:
 
-- `show leases new` — only what turned up in the last 15 minutes.
-- `show leases all` — includes devices with no current lease; their last known address is still shown.
-- `--format json` — machine-readable. Prose goes to stderr in this mode, so `| jq` gets clean JSON and you still see the warnings.
+- `show leases new`: only what turned up in the last 15 minutes.
+- `show leases all`: includes devices with no current lease; their last known address is still shown.
+- `--format json`: machine-readable. Prose goes to stderr in this mode, so `| jq` gets clean JSON and you still see the warnings.
 
 ## Watch for the next one
 
@@ -76,7 +76,7 @@ $ einheit-f show device 10.10.0.132
 
 Takes a MAC in any spelling, an IPv4 address, or a hostname. An ambiguous name is reported as ambiguous with every match listed, never silently resolved to whichever row sorted first.
 
-**Read the `VIA` column.** Behind a masquerade the connection table is keyed on the addresses that are *on the wire* — the gateway's, not the device's — so the device's own flows do not appear under its own address at all. `VIA nat` means the row was found by joining through the NAT table and `LOCAL PORT` is the device's real port. `VIA direct` means conntrack named the device itself.
+**Read the `VIA` column.** Behind a masquerade the connection table is keyed on the addresses that are *on the wire* (the gateway's, not the device's), so the device's own flows do not appear under its own address at all. `VIA nat` means the row was found by joining through the NAT table and `LOCAL PORT` is the device's real port. `VIA direct` means conntrack named the device itself.
 
 This is worth knowing because it is also the shape of the wrong answer: a tool that filters the connection table by the device's address finds nothing on a masquerading gateway and cheerfully reports that the board is talking to nobody.
 
