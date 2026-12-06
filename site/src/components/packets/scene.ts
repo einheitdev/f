@@ -425,11 +425,11 @@ export function sceneRenderer(
     if (!g) {
       return;
     }
-    // A quiet isometric grid of dots for the floor.
+    // A faint isometric grid of dots for the floor.
     const step = U * 0.95;
     const d = Math.max(1, Math.round(1.5 * dpr));
     g.fillStyle = colors.ink;
-    g.globalAlpha = 0.2;
+    g.globalAlpha = 0.14;
     g.beginPath();
     for (let row = 0, y = step / 4; y < H; row++, y += step / 2) {
       for (let x = (row % 2) * step; x < W; x += 2 * step) {

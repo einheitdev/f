@@ -84,7 +84,7 @@ export default function PacketScene({scene}: {
         '--e-at', (tau / scene.period).toFixed(4));
     };
     const p = drive(canvas, sceneRenderer(scene, setView), {
-      stillTime: scene.still, startTime: scene.still, paperVar: '--e-surface',
+      stillTime: scene.still, startTime: scene.still, paperVar: '--e-paper',
       onFrame,
     });
     player.current = p;
@@ -143,85 +143,88 @@ export default function PacketScene({scene}: {
           <span className="e-scene__lang">
             {scene.lang === 'fwl' ? 'FWL' : 'YAML'}
           </span>
+          <div className="e-scene__timeline" ref={timelineRef}
+               aria-hidden="true">
+            <span className="e-scene__track" />
+            {ticks.map((d) => (
+              <span key={d.packet}
+                    className={clsx('e-scene__tick',
+                                    d.verdict === 'drop' && 'is-drop')}
+                    style={{left: `${(d.t / scene.period) * 100}%`}} />
+            ))}
+            <span className="e-scene__playhead" />
+          </div>
           <div className="e-scene__controls" role="group"
                aria-label={`Animation of ${scene.file}`}>
             <button type="button" className="e-scene__button"
-                    aria-label="Restart" onClick={restart}>
+                    aria-label="Restart" title="Restart" onClick={restart}>
               <Icon name="restart" />
             </button>
             <button type="button" className="e-scene__button"
                     aria-label={moving ? 'Pause' : 'Play'}
                     disabled={reduced}
                     title={reduced ? 'Motion is reduced: step instead'
-                      : undefined}
+                      : moving ? 'Pause' : 'Play'}
                     onClick={toggle}>
               <Icon name={moving ? 'pause' : 'play'} />
             </button>
             <button type="button" className="e-scene__button"
-                    aria-label="Step to the next packet" onClick={step}>
+                    aria-label="Step to the next packet"
+                    title="Step to the next packet" onClick={step}>
               <Icon name="step" />
             </button>
           </div>
         </div>
-        <div className="e-scene__timeline" ref={timelineRef}
-             aria-hidden="true">
-          <span className="e-scene__track" />
-          {ticks.map((d) => (
-            <span key={d.packet}
-                  className={clsx('e-scene__tick',
-                                  d.verdict === 'drop' && 'is-drop')}
-                  style={{left: `${(d.t / scene.period) * 100}%`}} />
-          ))}
-          <span className="e-scene__playhead" />
-        </div>
         <div className="e-scene__body">
-          <pre className="e-scene__code">
-            {scene.lines.map((line, i) => (
-              <div key={i} className={clsx(
-                'e-scene__line',
-                lit.has(i) && 'is-lit',
-                lit.has(i) && active && `is-${active.verdict}`,
-              )}>
-                <span className="e-scene__num" aria-hidden="true">
-                  {i + 1}
+          <div className="e-scene__read">
+            <pre className="e-scene__code">
+              {scene.lines.map((line, i) => (
+                <div key={i} className={clsx(
+                  'e-scene__line',
+                  lit.has(i) && 'is-lit',
+                  lit.has(i) && active && `is-${active.verdict}`,
+                )}>
+                  <span className="e-scene__num" aria-hidden="true">
+                    {i + 1}
+                  </span>
+                  <span className="e-scene__text">
+                    {tokens(line).map(([cls, text], j) => (
+                      cls ? <span key={j} className={cls}>{text}</span>
+                        : <React.Fragment key={j}>{text}</React.Fragment>
+                    ))}
+                    {line === '' && '\n'}
+                    {i === lastLit && active && (
+                      <span className={clsx('e-scene__chip',
+                                            `is-${active.verdict}`)}
+                            aria-hidden="true">
+                        {VERDICT[active.verdict]}
+                      </span>
+                    )}
+                  </span>
+                </div>
+              ))}
+            </pre>
+            <div className="e-scene__status"
+                 aria-live={moving ? 'off' : 'polite'}>
+              <span className={clsx('e-scene__verdict',
+                                    active && `is-${active.verdict}`)}>
+                {active ? VERDICT[active.verdict] : 'idle'}
+              </span>
+              <span className="e-scene__note">
+                {active?.note ?? 'waiting for the next packet'}
+              </span>
+              <span className="e-scene__tally">
+                <span>allowed <b>{view.allowed}</b></span>
+                <span className={clsx(view.dropped > 0 && 'is-drop')}>
+                  dropped <b>{view.dropped}</b>
                 </span>
-                <span className="e-scene__text">
-                  {tokens(line).map(([cls, text], j) => (
-                    cls ? <span key={j} className={cls}>{text}</span>
-                      : <React.Fragment key={j}>{text}</React.Fragment>
-                  ))}
-                  {line === '' && '\n'}
-                  {i === lastLit && active && (
-                    <span className={clsx('e-scene__chip',
-                                          `is-${active.verdict}`)}
-                          aria-hidden="true">
-                      {VERDICT[active.verdict]}
-                    </span>
-                  )}
-                </span>
-              </div>
-            ))}
-          </pre>
+              </span>
+            </div>
+          </div>
           <div className="e-scene__stage">
             <canvas ref={canvasRef} className="e-scene__canvas"
                     aria-hidden="true" />
           </div>
-        </div>
-        <div className="e-scene__status"
-             aria-live={moving ? 'off' : 'polite'}>
-          <span className={clsx('e-scene__verdict',
-                                active && `is-${active.verdict}`)}>
-            {active ? VERDICT[active.verdict] : 'idle'}
-          </span>
-          <span className="e-scene__note">
-            {active?.note ?? 'waiting for the next packet'}
-          </span>
-          <span className="e-scene__tally">
-            <span>allowed <b>{view.allowed}</b></span>
-            <span className={clsx(view.dropped > 0 && 'is-drop')}>
-              dropped <b>{view.dropped}</b>
-            </span>
-          </span>
         </div>
       </div>
       <figcaption className="e-scene__caption">

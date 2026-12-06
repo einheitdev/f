@@ -132,7 +132,6 @@ function scene(parent, s) {
               el('span', 'e-scene__lang', 'FWL'));
   const controls = el('div', 'e-scene__controls');
   controls.setAttribute('role', 'group');
-  head.append(controls);
   const timeline = el('div', 'e-scene__timeline');
   timeline.setAttribute('aria-hidden', 'true');
   timeline.append(el('span', 'e-scene__track'));
@@ -144,6 +143,7 @@ function scene(parent, s) {
     timeline.append(t);
   }
   timeline.append(el('span', 'e-scene__playhead'));
+  head.append(timeline, controls);
   const body = el('div', 'e-scene__body');
   const pre = el('pre', 'e-scene__code');
   const tokens = s.lang === 'fwl' ? api.fwlTokens : api.yamlTokens;
@@ -163,7 +163,8 @@ function scene(parent, s) {
   const canvas = el('canvas', 'e-scene__canvas');
   canvas.setAttribute('aria-hidden', 'true');
   stage.append(canvas);
-  body.append(pre, stage);
+  const read = el('div', 'e-scene__read');
+  body.append(read, stage);
   const status = el('div', 'e-scene__status');
   const verdict = el('span', 'e-scene__verdict', 'idle');
   const note = el('span', 'e-scene__note', 'waiting for the next packet');
@@ -176,7 +177,8 @@ function scene(parent, s) {
   ds.append(dropped);
   tally.append(as, ds);
   status.append(verdict, note, tally);
-  player.append(head, timeline, body, status);
+  read.append(pre, status);
+  player.append(head, body);
   const cap = el('figcaption', 'e-scene__caption', s.caption + ' ');
   cap.append(el('em', '', 'from ' + s.source));
   fig.append(player, cap);
@@ -203,7 +205,7 @@ function scene(parent, s) {
     allowed.textContent = v.allowed;
     dropped.textContent = v.dropped;
     ds.className = v.dropped > 0 ? 'is-drop' : '';
-  }), {stillTime: s.still, startTime: s.still, paperVar: '--e-surface',
+  }), {stillTime: s.still, startTime: s.still, paperVar: '--e-paper',
        onFrame: (t) => {
          const tau = ((t % s.period) + s.period) % s.period;
          timeline.style.setProperty('--e-at', (tau / s.period).toFixed(4));
