@@ -6,6 +6,10 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 
 ## [Unreleased]
 
+### Added
+
+- Releases sign the images and the Helm chart with cosign keyless from the release workflow ([docs/security.md](docs/security.md#verifying-a-release)); Artifact Hub shows the chart as signed.
+
 ## [0.15.1] - 2026-12-06
 
 ### Added

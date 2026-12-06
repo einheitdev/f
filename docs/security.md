@@ -84,9 +84,22 @@ f opens nothing else. NodePorts and LoadBalancer addresses are the Services you 
 What is there, and what is not yet:
 
 - **Images:** `ghcr.io/einheitdev/f` and `ghcr.io/einheitdev/f-compiler`, amd64 and arm64, and `docker.io/kruskowski/f` (`<version>` and `<version>-compiler`), built by the `release` workflow (`.github/workflows/release.yml`) with `ci/build.py image` from the tagged commit. Each carries BuildKit's SLSA provenance attestation (`https://slsa.dev/provenance/v1`, buildx's default, minimal mode), which records how it was built: `docker buildx imagetools inspect ghcr.io/einheitdev/f:<version> --format '{{ json .Provenance }}'`.
-- **Not signed:** there is no cosign (or other) signature on the images or on the chart, so nothing proves an image came from the workflow beyond the registry's own access control.
+- **Signed** (*from 0.16*): the `release` workflow signs each image and the chart with cosign keyless, so a signature's certificate names the workflow and the tag it ran for, and the signature is recorded in Sigstore's public transparency log. Releases before 0.16 are not signed. To check one, see [Verifying a release](#verifying-a-release).
 - **No SBOM** is attached to the images.
 - **Release files:** the GitHub release carries the `.deb`, the tarball, the fwl wheel, the chart and a `SHA256SUMS` over them, which is not signed: it detects a damaged download, not a substituted one.
-- **The chart:** `oci://ghcr.io/einheitdev/charts/f`, pushed by the same workflow, unsigned.
+- **The chart:** `oci://ghcr.io/einheitdev/charts/f`, pushed and signed by the same workflow (*from 0.16*).
 
-Until signatures exist, pin what you run by digest: the chart's `image.digest` and `compilerImage.digest` (*since 0.15*), or `kubectl f install --image <repo>@sha256:...`, with the digests you have reviewed. Signing the images and the chart with cosign keyless from the release workflow, and attaching an SBOM (`docker buildx build --sbom=true`), are planned and not done.
+Pinning by digest still helps: the chart's `image.digest` and `compilerImage.digest` (*since 0.15*), or `kubectl f install --image <repo>@sha256:...`, run exactly the images you reviewed. No SBOM is attached yet.
+
+### Verifying a release
+
+With [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 2.x, for release `X.Y.Z` (0.16.0 or later):
+
+```sh
+cosign verify ghcr.io/einheitdev/f:X.Y.Z \
+  --certificate-identity-regexp \
+    '^https://github.com/einheitdev/f/.github/workflows/release.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+The same works for `ghcr.io/einheitdev/f-compiler:X.Y.Z`, `ghcr.io/einheitdev/charts/f:X.Y.Z`, `docker.io/kruskowski/f:X.Y.Z` and `docker.io/kruskowski/f:X.Y.Z-compiler`. It succeeds only for an artifact this repository's release workflow signed when it ran for a `v` tag.

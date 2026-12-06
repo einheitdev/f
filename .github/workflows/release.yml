@@ -18,6 +18,9 @@ on:
 permissions:
   contents: write
   packages: write
+  # cosign's keyless signing: the job's OIDC token names this workflow
+  # at this tag in the signature's certificate.
+  id-token: write
 
 jobs:
   packages:
@@ -101,3 +104,34 @@ jobs:
             --image "ghcr.io/${GITHUB_REPOSITORY_OWNER}/f" \
             --single-repo docker.io/kruskowski/f \
             --tag "${GITHUB_REF_NAME#v}"
+
+  # Keyless cosign signatures for the chart and the images, recorded in
+  # Sigstore's public transparency log. Artifact Hub shows a chart
+  # version as signed when its OCI artifact has one; docs/security.md
+  # says how to check them.
+  sign:
+    runs-on: ubuntu-24.04
+    needs: images
+    steps:
+      - uses: sigstore/cosign-installer@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/login-action@v3
+        with:
+          username: kruskowski
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Sign the chart and the images
+        run: |
+          set -eu
+          v="${GITHUB_REF_NAME#v}"
+          o="ghcr.io/${GITHUB_REPOSITORY_OWNER}"
+          for ref in "$o/charts/f:$v" "$o/f:$v" "$o/f-compiler:$v" \
+              "docker.io/kruskowski/f:$v" \
+              "docker.io/kruskowski/f:$v-compiler"; do
+            # cosign resolves the tag to its digest and signs that;
+            # an image's digest is its multi-platform index.
+            cosign sign --yes "$ref"
+          done
