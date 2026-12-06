@@ -3,6 +3,7 @@
 
 #include "f/endpoints.h"
 #include "f/observe.h"
+#include "f/verdicts.h"
 
 #include <arpa/inet.h>
 #include <net/if.h>
@@ -1279,6 +1280,15 @@ auto ListEndpoints(EndpointMgr& mgr, const ZoneBundleHandles& bundle)
   if (bundle.endpoint_stats_fd >= 0) {
     reply["delivery"] = ReadDeliveryStats(bundle.endpoint_stats_fd);
   }
+  // Verdict counters: per endpoints zone that says `stats = on`, what
+  // each of its two programs returned. Absent when none does.
+  json verdicts = json::object();
+  for (const auto& p : bundle.endpoint_programs) {
+    if (p.verdicts_fd < 0) continue;
+    verdicts[p.zone][std::string(TcHookName(p.hook))] =
+        VerdictsToJson(ReadVerdictRows(p.verdicts_fd));
+  }
+  if (!verdicts.empty()) reply["verdicts"] = std::move(verdicts);
   json checked = json::array();
   for (const auto& z : bundle.endpoint_source_checked) checked.push_back(z);
   reply["source_check"] = checked;

@@ -1532,6 +1532,7 @@ auto CloseZoneBundle(ZoneBundleHandles& handles) -> void {
   handles.flow_events_fd = -1;
   handles.flow_stats_fd = -1;
   handles.endpoint_zone_ids.clear();
+  handles.zone_ids.clear();
   handles.endpoint_nat_cfg.clear();
   handles.endpoint_nat6_cfg.clear();
   // Closed and not detached: on a reload fd has already replaced them
@@ -1913,6 +1914,7 @@ auto LoadEndpointPrograms(
       ep.prog_id = pinfo.id;
     }
     ep.counters_fd = FindMap(obj, ("fwl_counters_" + label).c_str());
+    ep.verdicts_fd = FindMap(obj, ("fwl_verdicts_" + label).c_str());
     ep.counters = ReadCounterTable(
         dir / p.value("source", zone + "." + hook_name + ".bpf.c"));
     ep.rules = ParseRuleTable(p, label);
@@ -2364,6 +2366,14 @@ auto LoadZoneBundle(std::string_view bundle_dir,
   // compiled, against which a consumer weighs the digest of what is on
   // disk now.
   handles.policy_source = ParsePolicySource(manifest);
+  // Every zone's id, for naming the zone of a drop event.
+  if (manifest.contains("zone_ids") && manifest["zone_ids"].is_object()) {
+    for (const auto& [name, id] : manifest["zone_ids"].items()) {
+      if (id.is_number_unsigned()) {
+        handles.zone_ids[name] = id.get<uint32_t>();
+      }
+    }
+  }
   // The declarations, parsed once above, travel with the handles so the
   // runtime write path checks a request against the bundle that is in
   // the packet path and never re-reads a bundle directory.
@@ -2479,6 +2489,12 @@ auto LoadZoneBundle(std::string_view bundle_dir,
     // table: -1 and an empty (but READ) table, which the reader
     // reports as "declares no counters" rather than as a failure.
     zh.counters_fd = FindMap(obj, ("fwl_counters_" + zone).c_str());
+    // The zone's verdict counters, where it says `stats = on`.
+    zh.verdicts_fd = FindMap(obj, ("fwl_verdicts_" + zone).c_str());
+    if (p.contains("drop_events") &&
+        p["drop_events"].is_number_unsigned()) {
+      zh.drop_events = p["drop_events"].get<uint32_t>();
+    }
     zh.counters = ReadCounterTable(
         dir / p.value("source", zone + ".bpf.c"));
 
@@ -2495,6 +2511,16 @@ auto LoadZoneBundle(std::string_view bundle_dir,
     // The maps every object of the bundle shares, and its tables.
     if (auto failed = sync_object(obj)) {
       return bail(BpfError::kMapUpdateFailed, *failed);
+    }
+
+    // Drop events of an XDP zone: the ring and tally every recording
+    // object shares, pinned by name, held by whichever declares them
+    // first -- a zone's object here, or an endpoints zone's.
+    if (handles.drop_events_fd < 0) {
+      handles.drop_events_fd = FindMap(obj, "fwl_drop_events");
+    }
+    if (handles.drop_stats_fd < 0) {
+      handles.drop_stats_fd = FindMap(obj, "fwl_drop_stats");
     }
 
     // Capture the shared NAT reply-mapping fd; `show nat` reads the

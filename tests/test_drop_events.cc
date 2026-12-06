@@ -23,11 +23,13 @@ constexpr uint32_t kPolicyId = 0x9F86D081u;
 constexpr char kPolicySha[] =
     "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 
-/// One record laid out as drop_abi.FORMAT says: "<IHHQIIIBBBxHH16s16sI".
+/// One record laid out as drop_abi.FORMAT says: "<IHHQIIIBBBBHH16s16sI".
+/// `flags` is the byte at offset 31: the TCP flags of a version 3
+/// record, padding (whatever it holds) before.
 auto Record(uint32_t rule, uint8_t hook = 1, uint8_t family = 4,
             uint32_t magic = kDropEventMagic, uint16_t version = 2,
-            uint16_t size = 72,
-            uint32_t policy = kPolicyId) -> std::vector<uint8_t> {
+            uint16_t size = 72, uint32_t policy = kPolicyId,
+            uint8_t flags = 0) -> std::vector<uint8_t> {
   std::vector<uint8_t> b(72, 0);
   auto put = [&b](size_t off, const void* v, size_t n) {
     std::memcpy(b.data() + off, v, n);
@@ -46,6 +48,7 @@ auto Record(uint32_t rule, uint8_t hook = 1, uint8_t family = 4,
   b[28] = hook;
   b[29] = family;
   b[30] = 6;
+  b[31] = flags;
   put(32, &sport, 2);
   put(34, &dport, 2);
   put(68, &policy, 4);
@@ -89,6 +92,37 @@ TEST(DecodeDropRecord, AVersionOneRecordHasNoPolicyId) {
   EXPECT_EQ(r->rule_index, 3u);
 }
 
+TEST(DecodeDropRecord, AVersionThreeRecordCarriesTheTcpFlags) {
+  // SYN and ACK: bits 1 and 4 of the TCP header's flags byte.
+  auto r = DecodeDropRecord(
+      Record(3, 3, 4, kDropEventMagic, 3, 72, kPolicyId, 0x12));
+  ASSERT_TRUE(r.has_value()) << r.error();
+  EXPECT_TRUE(r->has_tcp_flags);
+  EXPECT_EQ(r->tcp_flags, 0x12);
+  EXPECT_EQ(r->hook, kDropHookXdp);
+  EXPECT_EQ(r->policy_id, kPolicyId);
+}
+
+TEST(DecodeDropRecord, AnOlderRecordsPadByteIsNotFlags) {
+  // Versions 1 and 2 padded offset 31: a byte there is not the flags,
+  // and the record says it carries none.
+  for (uint16_t version : {uint16_t{1}, uint16_t{2}}) {
+    auto r = DecodeDropRecord(
+        Record(3, 1, 4, kDropEventMagic, version, 72, kPolicyId, 0xFF));
+    ASSERT_TRUE(r.has_value()) << r.error();
+    EXPECT_FALSE(r->has_tcp_flags);
+    EXPECT_EQ(r->tcp_flags, 0);
+  }
+}
+
+TEST(TcpFlagNames, NamesTheBitsInHeaderOrder) {
+  EXPECT_EQ(TcpFlagNames(0), "");
+  EXPECT_EQ(TcpFlagNames(0x02), "syn");
+  EXPECT_EQ(TcpFlagNames(0x12), "syn,ack");
+  EXPECT_EQ(TcpFlagNames(0x14), "rst,ack");
+  EXPECT_EQ(TcpFlagNames(0xFF), "fin,syn,rst,psh,ack,urg,ece,cwr");
+}
+
 TEST(PolicyIdOf, IsTheFirstThirtyTwoBitsOfTheDigest) {
   EXPECT_EQ(PolicyIdOf(kPolicySha), kPolicyId);
   EXPECT_EQ(PolicyIdOf("9F86D081"), kPolicyId);
@@ -99,7 +133,7 @@ TEST(PolicyIdOf, IsTheFirstThirtyTwoBitsOfTheDigest) {
 
 TEST(DecodeDropRecord, RefusesAForeignHeader) {
   EXPECT_FALSE(DecodeDropRecord(Record(0, 1, 4, 0x46464646u)).has_value());
-  EXPECT_FALSE(DecodeDropRecord(Record(0, 1, 4, kDropEventMagic, 3))
+  EXPECT_FALSE(DecodeDropRecord(Record(0, 1, 4, kDropEventMagic, 4))
                    .has_value());
   EXPECT_FALSE(DecodeDropRecord(Record(0, 1, 4, kDropEventMagic, 0))
                    .has_value());
@@ -215,12 +249,104 @@ TEST(NameDropRecord, TheHookChoosesTheRuleTable) {
   EXPECT_TRUE(ev.rule.empty());
 }
 
+/// A firewall's bundle: an XDP zone `wan` with rules 0 and 1, beside
+/// the endpoints zone of `Fixture`.
+struct ZoneFixture : Fixture {
+  ZoneFixture() {
+    // The records below carry this id: here it is the XDP zone's.
+    bundle.endpoint_zone_ids.clear();
+    bundle.zone_ids["wan"] = 0x1234ABCDu;
+    ZoneProgramHandle wan;
+    wan.zone = "wan";
+    LoadedRule allow;
+    allow.log_rule_index = 0;
+    allow.line = 4;
+    allow.text = "allow if conntrack(pkt).state == established";
+    LoadedRule drop;
+    drop.log_rule_index = 1;
+    drop.line = 5;
+    drop.text = "drop if pkt.proto == tcp and pkt.dst_port == 22";
+    wan.rules.rules = {allow, drop};
+    wan.rules.default_action.line = 6;
+    bundle.programs.push_back(wan);
+  }
+};
+
+auto FakeIfName(uint32_t ifindex) -> std::string {
+  return ifindex == 42 ? "wan0" : "";
+}
+
+TEST(NameDropRecord, AnXdpRecordIsNamedFromItsZonesProgram) {
+  ZoneFixture f;
+  auto r = DecodeDropRecord(
+      Record(1, kDropHookXdp, 4, kDropEventMagic, 3, 72, kPolicyId, 0x02));
+  ASSERT_TRUE(r.has_value());
+  const auto ev = NameDropRecord(*r, f.bundle, f.endpoints, 0, FakeIfName);
+  EXPECT_EQ(ev.zone, "wan");
+  EXPECT_EQ(ev.hook, "xdp");
+  EXPECT_EQ(ev.rule, "drop if pkt.proto == tcp and pkt.dst_port == 22");
+  EXPECT_EQ(ev.line, 5);
+  EXPECT_EQ(ev.interface, "wan0");
+  // The ifindex is an endpoint's too (ifindex 42 in the fixture), but
+  // an XDP zone's record is not an endpoint's.
+  EXPECT_TRUE(ev.endpoint.empty());
+  EXPECT_EQ(ev.ident, 0u);
+  EXPECT_EQ(ev.tcp_flags, "syn");
+  const auto j = DropEventToJson(ev);
+  EXPECT_EQ(j["hook"], "xdp");
+  EXPECT_EQ(j["interface"], "wan0");
+  EXPECT_EQ(j["tcp_flags"], "syn");
+  EXPECT_EQ(j["line"], 5);
+}
+
+TEST(NameDropRecord, AnXdpZonesDefaultIsNamedAsSuch) {
+  ZoneFixture f;
+  auto r = DecodeDropRecord(Record(kDropRuleDefault, kDropHookXdp, 4,
+                                   kDropEventMagic, 3));
+  ASSERT_TRUE(r.has_value());
+  const auto ev = NameDropRecord(*r, f.bundle, f.endpoints, 0, FakeIfName);
+  EXPECT_EQ(ev.rule_index, -1);
+  EXPECT_EQ(ev.rule, "default drop");
+  EXPECT_EQ(ev.line, 6);
+}
+
+TEST(NameDropRecord, ATcRecordIsNotNamedFromAnXdpZonesRules) {
+  // A tc_ingress record whose zone id is an XDP zone's: no endpoints
+  // program of that zone, so no rule text -- never the XDP program's.
+  ZoneFixture f;
+  f.bundle.endpoint_programs.clear();
+  auto r = DecodeDropRecord(Record(1, kDropHookTcIngress));
+  ASSERT_TRUE(r.has_value());
+  const auto ev = NameDropRecord(*r, f.bundle, f.endpoints, 0, FakeIfName);
+  EXPECT_EQ(ev.hook, "tc_ingress");
+  EXPECT_TRUE(ev.rule.empty());
+}
+
+TEST(DropEventToJson, FlagsNotRecordedAreNullAndNoFlagsAreEmpty) {
+  Fixture f;
+  // Version 2: the record carries no flags.
+  auto old = DecodeDropRecord(Record(1));
+  ASSERT_TRUE(old.has_value());
+  auto j = DropEventToJson(
+      NameDropRecord(*old, f.bundle, f.endpoints, 0, FakeIfName));
+  EXPECT_TRUE(j["tcp_flags"].is_null());
+  EXPECT_EQ(j["endpoint"], "f0a1b2c3");
+  EXPECT_EQ(j["interface"], "wan0");
+  // Version 3, a segment with no flag set: recorded, and empty.
+  auto none = DecodeDropRecord(
+      Record(1, 1, 4, kDropEventMagic, 3, 72, kPolicyId, 0));
+  ASSERT_TRUE(none.has_value());
+  j = DropEventToJson(
+      NameDropRecord(*none, f.bundle, f.endpoints, 0, FakeIfName));
+  EXPECT_EQ(j["tcp_flags"], "");
+}
+
 TEST(NameDropRecord, WhatCannotBeNamedIsSaidPlainly) {
   ZoneBundleHandles bundle;
   EndpointMgr endpoints;
   auto r = DecodeDropRecord(Record(0, 1, 6));
   ASSERT_TRUE(r.has_value());
-  const auto ev = NameDropRecord(*r, bundle, endpoints, 0);
+  const auto ev = NameDropRecord(*r, bundle, endpoints, 0, FakeIfName);
   EXPECT_EQ(ev.zone, "0x1234abcd");
   EXPECT_TRUE(ev.endpoint.empty());
   EXPECT_EQ(ev.ident, 0u);
@@ -278,6 +404,33 @@ TEST(DropEvents, ABundleWithoutTheRingRecordsNothing) {
   EXPECT_FALSE(j["enabled"].get<bool>());
   EXPECT_TRUE(j["events"].empty());
   EXPECT_TRUE(j["stats"].empty());
+}
+
+TEST(ZonesAnswer, AZoneSaysWhetherItCountsAndRecords) {
+  // No map behind either zone here: both say `enabled: false`, never
+  // zeros, and the manifest's drop-event rate is passed on.
+  Engine e;
+  ZoneProgramHandle wan;
+  wan.zone = "wan";
+  wan.interfaces = {"wan0"};
+  wan.drop_events = 100;
+  e.zone_bundle.programs.push_back(wan);
+  ZoneProgramHandle lan;
+  lan.zone = "lan";
+  lan.redirects_to = {"wan"};
+  e.zone_bundle.programs.push_back(lan);
+  const auto j = ZonesAnswer(e);
+  ASSERT_EQ(j.size(), 2u);
+  EXPECT_EQ(j[0]["zone"], "wan");
+  EXPECT_EQ(j[0]["drop_events"], 100);
+  EXPECT_FALSE(j[0]["stats"]["enabled"].get<bool>());
+  EXPECT_FALSE(j[0]["stats"].contains("allowed"));
+  EXPECT_EQ(j[1]["drop_events"], 0);
+  // What an older client reads is still there.
+  for (const char* key : {"interfaces", "redirects_to", "masquerades",
+                          "attached", "attached_count", "xdp_mode"}) {
+    EXPECT_TRUE(j[1].contains(key)) << key;
+  }
 }
 
 TEST(DropEvents, AMalformedPayloadIsRefused) {

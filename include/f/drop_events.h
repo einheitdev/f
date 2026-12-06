@@ -1,15 +1,18 @@
 /// @file drop_events.h
 /// @brief The policy's drop events: read off the ring, named, kept.
 ///
-/// docs/FWL_V04_SPEC.md § Drop events. A bundle whose endpoints zone
-/// says `drop_events` has its tc programs write a record into
-/// `fwl_drop_events` for every packet a rule or the default dropped, up
-/// to a rate. fd is the ring's one consumer: every turn of its control
-/// loop it drains the ring, names each record -- the zone from the
-/// manifest's `zone_ids`, the rule from the loaded rule table, the
-/// endpoint from its ifindex -- and keeps the most recent in memory,
-/// numbered, for `drops` (opcode 29) to hand out. f-agent asks for them
-/// and puts pods on both ends (docs/observability.md).
+/// docs/FWL_V04_SPEC.md § Drop events. A bundle whose zone says
+/// `drop_events` -- an ordinary zone, whose program is XDP, or an
+/// endpoints zone, whose programs are tc -- has those programs write a
+/// record into `fwl_drop_events` for every packet a rule or the default
+/// dropped, up to a rate. fd is the ring's one consumer: every turn of
+/// its control loop it drains the ring, names each record -- the zone
+/// from the manifest's `zone_ids`, the rule from the loaded rule table,
+/// the interface (and for a tc record the endpoint) from its ifindex --
+/// and keeps the most recent in memory, numbered, for `drops` (opcode
+/// 29) to hand out. The dashboard and `show drops` read them on a
+/// firewall; f-agent asks for them and puts pods on both ends
+/// (docs/observability.md).
 ///
 /// The record layout is `fwl/fwl/drop_abi.py`'s; `DecodeDropRecord`
 /// refuses a record whose header does not say that layout, because a
@@ -37,9 +40,16 @@ struct ring_buffer;
 namespace f {
 
 /// `drop_abi.MAGIC` ("FDRP"), `VERSION`, `SIZE` and `RULE_DEFAULT`.
-/// Version 1 is version 2 with the policy id zeroed; both are read.
+/// Version 1 is version 2 with the policy id zeroed, and version 2 is
+/// version 3 with the TCP flags not recorded; all three are read.
 inline constexpr uint32_t kDropEventMagic = 0x46445250u;
-inline constexpr uint16_t kDropEventVersion = 2;
+inline constexpr uint16_t kDropEventVersion = 3;
+/// The first version whose records carry the TCP flags byte.
+inline constexpr uint16_t kDropEventVersionTcpFlags = 3;
+/// `drop_abi.HOOK_*`: which program of the zone dropped the packet.
+inline constexpr uint8_t kDropHookTcIngress = 1;
+inline constexpr uint8_t kDropHookTcEgress = 2;
+inline constexpr uint8_t kDropHookXdp = 3;
 inline constexpr uint16_t kDropEventVersionOldest = 1;
 inline constexpr size_t kDropEventSize = 72;
 inline constexpr uint32_t kDropRuleDefault = 0xFFFFFFFFu;
@@ -53,6 +63,10 @@ struct DropRecord {
   uint8_t hook = 0;
   uint8_t family = 0;
   uint8_t proto = 0;
+  /// The TCP header's flags byte (0 unless TCP), and whether the record
+  /// carries it at all: a version 1 or 2 record did not.
+  uint8_t tcp_flags = 0;
+  bool has_tcp_flags = false;
   uint16_t src_port = 0;
   uint16_t dst_port = 0;
   /// Network order; an IPv4 address in the first four bytes.
@@ -67,6 +81,11 @@ struct DropRecord {
 /// that is not one.
 auto PolicyIdOf(std::string_view sha256_hex) -> uint32_t;
 
+/// `drop_abi.tcp_flag_names`: a flags byte as the names of its set
+/// bits in the header's bit order (fin, syn, rst, psh, ack, urg, ece,
+/// cwr), comma-separated; empty for none.
+auto TcpFlagNames(uint8_t flags) -> std::string;
+
 /// Unpack one ring record, header first; the error names the mismatch.
 auto DecodeDropRecord(std::span<const uint8_t> raw)
     -> std::expected<DropRecord, std::string>;
@@ -79,7 +98,7 @@ struct DropEvent {
   /// the wall clock when it was read).
   int64_t time_ns = 0;
   std::string zone;
-  /// `tc_ingress` or `tc_egress`.
+  /// `xdp`, `tc_ingress` or `tc_egress`.
   std::string hook;
   /// The rule's index in its block, or -1 for the block's default.
   int64_t rule_index = 0;
@@ -93,9 +112,13 @@ struct DropEvent {
   /// has none).
   uint32_t policy_id = 0;
   std::string policy_match = "unknown";
-  /// The endpoint the program ran for: its interface and identity, or
-  /// empty and 0 when no attached endpoint has the ifindex any more.
+  /// The interface the program ran on: its index, and its name when
+  /// the index still resolves to one.
   uint32_t ifindex = 0;
+  std::string interface;
+  /// For a tc record, the endpoint the program ran for: its interface
+  /// and identity, or empty and 0 when no attached endpoint has the
+  /// ifindex any more. Empty for an XDP zone's record.
   std::string endpoint;
   uint32_t ident = 0;
   int family = 0;
@@ -104,13 +127,25 @@ struct DropEvent {
   std::string dst;
   uint16_t src_port = 0;
   uint16_t dst_port = 0;
+  /// The TCP flags by name (`TcpFlagNames`), and whether the record
+  /// carried them: an older bundle's record did not, and reads as
+  /// "not recorded" rather than as a segment with no flags.
+  std::string tcp_flags;
+  bool has_tcp_flags = false;
 };
 
+/// The name of interface `ifindex`, or empty.
+using IfNameFn = std::string (*)(uint32_t ifindex);
+
+/// `if_indextoname`, as an `IfNameFn`.
+auto KernelIfName(uint32_t ifindex) -> std::string;
+
 /// Name `rec` against the running bundle and endpoints. `wall_minus_mono`
-/// is the wall clock less CLOCK_MONOTONIC, in nanoseconds, at reading.
+/// is the wall clock less CLOCK_MONOTONIC, in nanoseconds, at reading;
+/// `ifname` resolves the record's interface.
 auto NameDropRecord(const DropRecord& rec, const ZoneBundleHandles& bundle,
-                    const EndpointMgr& endpoints, int64_t wall_minus_mono)
-    -> DropEvent;
+                    const EndpointMgr& endpoints, int64_t wall_minus_mono,
+                    IfNameFn ifname = KernelIfName) -> DropEvent;
 
 auto DropEventToJson(const DropEvent& ev) -> nlohmann::json;
 
