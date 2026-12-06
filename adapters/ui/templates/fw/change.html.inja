@@ -1,0 +1,22 @@
+{# One change: its steps, its diff and tests, and what the box has
+   measured since it was applied. While it is unconfirmed the page
+   refreshes itself and offers the three things that can be done. #}
+<div class="c-toolbar" data-post-scope>
+  <span class="c-title">Change {{ id }}</span>
+  <span class="c-pill" data-state="{% if state == "confirmed" %}good{% else if state == "unconfirmed" %}warn{% else %}bad{% endif %}" id="change-state">{{ state }}</span>
+  <span class="c-note" title="{{ summary }}">{{ summary }}</span>
+  <span class="c-toolbar-right">
+{% if unconfirmed and may_change %}
+    <button type="button" class="c-btn" data-post="/policy/extend" data-body="{&quot;minutes&quot;: 5}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#clock"/></svg>Extend 5 min</button>
+    <button type="button" class="c-btn" data-post="/policy/revert" data-confirm="Put the previous policy back now?" data-confirm-effect="fd loads the policy that was running before this change, at once, and the policy file is put back to match. The change is recorded as reverted." data-confirm-ok="Revert now" data-confirm-kind="immediate"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#undo"/></svg>Revert now</button>
+    <button type="button" class="c-btn c-btn-solid c-btn-amber" id="confirm-button" data-post="/policy/confirm"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Confirm</button>
+{% endif %}
+    <a class="c-btn" href="/policy/changes">All changes</a>
+  </span>
+</div>
+<div class="c-content">
+  <div class="c-form-error" data-error hidden></div>
+  <div id="change-live" class="c-col c-grow-col"{% if unconfirmed %} data-poll="/policy/changes/{{ id }}?part=live" data-poll-ms="2000"{% endif %}>
+{% include "fw/change_live" %}
+  </div>
+</div>

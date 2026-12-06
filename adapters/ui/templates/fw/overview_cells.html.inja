@@ -1,0 +1,7 @@
+{% for c in cells %}
+<div class="c-cell" data-state="{{ c.state }}" data-cell="{{ c.label }}" title="{{ c.detail }}">
+  <span class="c-cell-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#{{ c.icon }}"/></svg>{{ c.label }}</span>
+  <span class="c-cell-value"><span>{{ c.value }}</span>{% if c.spark != "" %}<svg class="c-spark" viewBox="0 0 70 16" data-series="{{ c.series }}" aria-hidden="true"><polyline points="{{ c.spark }}"/></svg>{% endif %}</span>
+  <span class="c-cell-note">{{ c.note }}</span>
+</div>
+{% endfor %}

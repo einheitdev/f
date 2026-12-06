@@ -7,6 +7,8 @@
 #include <memory>
 #include <string>
 
+#include <nlohmann/json.hpp>
+
 #include "einheit/ui/adapter.h"
 
 namespace einheit::adapters::fw {
@@ -20,13 +22,33 @@ namespace einheit::adapters::fw {
 struct FwUiConfig {
   /// Raw ZMQ IPC endpoint for fd's control socket.
   std::string fd_socket = "ipc:///run/f/control.sock";
-  /// Live-view sampling interval in milliseconds.
+  /// Sampling interval in milliseconds: how often fd is asked and the
+  /// history gains a point.
   int sample_interval_ms = 1000;
+  /// Directory of the firewall's own logos, scripts and the FWL
+  /// vocabulary, served at `/brand`. Empty selects the one the build
+  /// knows.
+  std::string assets_dir;
+  /// The dashboard's own state: policy candidates, the pending change,
+  /// the change log.
+  std::string state_dir = "/var/lib/f/ui";
+  /// Where `einheit-f` keeps its configure lock: the dashboard takes
+  /// the same one while a change of its own is unconfirmed.
+  std::string policy_state_dir = "/var/lib/f/policy";
+  /// The compiler, for `fwl check` and `fwl test` on a candidate.
+  std::string fwl_path = "/usr/bin/fwl";
 };
 
 /// Create the f firewall UI adapter.
 auto NewFwUiAdapter(FwUiConfig cfg)
     -> std::unique_ptr<ui::ProductUiAdapter>;
+
+/// What the login and setup pages may show a caller who has not
+/// logged in: `host`, `version` and `state_text`, one line that is
+/// empty unless fd does not answer or a port is not filtered. No
+/// address, no policy, no path.
+/// @param adapter An adapter NewFwUiAdapter made.
+auto FwLoginInfo(const ui::ProductUiAdapter& adapter) -> nlohmann::json;
 
 }  // namespace einheit::adapters::fw
 

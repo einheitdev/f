@@ -1,7 +1,14 @@
 /// @file ui_adapter.cc
-/// @brief f firewall UI adapter. Serves dashboard, interfaces, zones,
-/// policy, counters, NAT and conntrack via HTMX and pushes live
-/// updates over WebSocket.
+/// @brief f firewall UI adapter. Serves the console: Overview, Traffic
+/// (drops, connections, NAT), and the policy, counters, zones and
+/// interfaces pages inside the same shell.
+///
+/// The Overview and Traffic pages are rendered from `Console`
+/// (console.h), which the sampler feeds once per `--sample-ms` with
+/// what fd answered and what the kernel's interface counters read. The
+/// browser re-fetches their fragments; nothing is pushed to them. The
+/// older pages keep their WebSocket fragments, published only while
+/// somebody is connected.
 ///
 /// Everything on these pages comes from the daemon over the control
 /// socket. It used to open the pinned BPF maps in-process as well, and
@@ -34,6 +41,10 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -44,17 +55,26 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include <nlohmann/json.hpp>
+#include <sodium.h>
 #include <spdlog/spdlog.h>
 #include <zmq.hpp>
 
+#include "einheit/cli/confd/edit_lock.h"
+#include "einheit/ui/auth/gate.h"
 #include "einheit/ui/route.h"
+#include "einheit/ui/static_files.h"
 #include "einheit/ui/stream.h"
 
+#include "adapters/fw/console.h"
+#include "adapters/fw/policy_builder.h"
+#include "adapters/fw/policy_change.h"
+#include "adapters/fw/policy_tables.h"
 #include "adapters/fw/views.h"
 #include "f/control_socket.h"
 #include "f/protocol.h"
@@ -62,6 +82,12 @@
 
 namespace einheit::adapters::fw {
 namespace {
+
+// What "Revert now" does, as its dialog says it.
+constexpr const char* kRevertEffect =
+    "fd loads the policy that was running before this change, at once, "
+    "and the policy file is put back to match. The change is recorded "
+    "as reverted.";
 
 using json = nlohmann::json;
 
@@ -207,7 +233,8 @@ auto Reached(const std::string& fd_socket) -> void {
   }
 }
 
-auto AskDaemon(const std::string& fd_socket, f::Cmd cmd)
+auto AskDaemon(const std::string& fd_socket, f::Cmd cmd,
+               std::string_view payload = {}, int timeout_ms = 1000)
     -> DaemonReply {
   DaemonReply out;
   if (auto why = f::CheckSocketFile(fd_socket);
@@ -228,12 +255,20 @@ auto AskDaemon(const std::string& fd_socket, f::Cmd cmd)
     zmq::context_t ctx(1);
     zmq::socket_t sock(ctx, zmq::socket_type::req);
     sock.set(zmq::sockopt::linger, 0);
-    sock.set(zmq::sockopt::rcvtimeo, 1000);
+    // A second for a question; a reload compiles and loads before it
+    // answers, and its caller says how long that may take.
+    sock.set(zmq::sockopt::rcvtimeo, timeout_ms);
     sock.set(zmq::sockopt::sndtimeo, 1000);
     sock.connect(fd_socket);
+    // The opcode, then whatever the command takes (drops and flows
+    // take `{"since": N, "max": M}`).
     char b = static_cast<char>(static_cast<uint8_t>(cmd));
-    zmq::message_t req(1);
+    zmq::message_t req(1 + payload.size());
     std::memcpy(req.data(), &b, 1);
+    if (!payload.empty()) {
+      std::memcpy(static_cast<char*>(req.data()) + 1, payload.data(),
+                  payload.size());
+    }
     zmq::message_t reply;
     if (!sock.send(req, zmq::send_flags::none) ||
         !sock.recv(reply, zmq::recv_flags::none)) {
@@ -284,14 +319,244 @@ auto QueryDaemon(const std::string& fd_socket, f::Cmd cmd) -> json {
   return reply.ok ? reply.body : json();
 }
 
+auto ReadCounter(const std::string& iface, const char* stat) -> uint64_t {
+  const auto raw = ReadSysfs(iface, std::string("statistics/") + stat);
+  return raw.empty() ? 0 : std::strtoull(raw.c_str(), nullptr, 10);
+}
+
+// One port's kernel counters. `present` is whether the interface
+// exists: a port a zone names and the box does not have reads absent,
+// not zero.
+auto SampleIface(const std::string& name) -> IfaceSample {
+  IfaceSample s;
+  s.name = name;
+  std::error_code ec;
+  s.present = std::filesystem::exists("/sys/class/net/" + name, ec);
+  if (!s.present) return s;
+  s.operstate = ReadSysfs(name, "operstate");
+  const auto speed = ReadSysfs(name, "speed");
+  s.speed_mbps = speed.empty() ? 0 : std::strtol(speed.c_str(), nullptr, 10);
+  if (s.speed_mbps < 0) s.speed_mbps = 0;
+  s.rx_packets = ReadCounter(name, "rx_packets");
+  s.rx_bytes = ReadCounter(name, "rx_bytes");
+  s.tx_packets = ReadCounter(name, "tx_packets");
+  s.tx_bytes = ReadCounter(name, "tx_bytes");
+  return s;
+}
+
+// The ports the loaded policy filters: every zone's interfaces and
+// every attached endpoint.
+auto PortNames(const FdAnswer& zones, const FdAnswer& endpoints)
+    -> std::vector<std::string> {
+  std::vector<std::string> out;
+  if (zones.ok && zones.body.is_array()) {
+    for (const auto& z : zones.body) {
+      for (const auto& i : z.value("interfaces", json::array())) {
+        if (i.is_string()) out.push_back(i.get<std::string>());
+      }
+    }
+  }
+  if (endpoints.ok && endpoints.body.is_object()) {
+    for (const auto& e :
+         endpoints.body.value("endpoints", json::array())) {
+      if (e.is_object() && e.contains("endpoint") &&
+          e["endpoint"].is_string()) {
+        out.push_back(e["endpoint"].get<std::string>());
+      }
+    }
+  }
+  return out;
+}
+
+// The policy source as it is on disk now, with its digest: what the
+// status bar compares with the digest of what fd loaded, and what the
+// inspector quotes when the two agree.
+auto ReadPolicySource(const std::string& path) -> PolicySource {
+  PolicySource out;
+  std::ifstream f(path, std::ios::binary);
+  if (!f) return out;
+  std::ostringstream buf;
+  buf << f.rdbuf();
+  const auto text = buf.str();
+  unsigned char digest[crypto_hash_sha256_BYTES];
+  crypto_hash_sha256(digest,
+                     reinterpret_cast<const unsigned char*>(text.data()),
+                     text.size());
+  char hex[sizeof(digest) * 2 + 1];
+  sodium_bin2hex(hex, sizeof(hex), digest, sizeof(digest));
+  out.readable = true;
+  out.sha256 = hex;
+  std::istringstream lines(text);
+  for (std::string line; std::getline(lines, line);) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    out.lines.push_back(std::move(line));
+  }
+  return out;
+}
+
+auto Hostname() -> std::string {
+  char buf[256] = {};
+  if (gethostname(buf, sizeof(buf) - 1) != 0 || buf[0] == '\0') {
+    return "this box";
+  }
+  return buf;
+}
+
+// Every value of a repeated query parameter (`?zone=a&zone=b`).
+auto ParamList(const crow::request& req, const char* key)
+    -> std::vector<std::string> {
+  std::vector<std::string> out;
+  for (const auto* v : req.url_params.get_list(key, false)) {
+    if (v != nullptr && *v != '\0') out.emplace_back(v);
+  }
+  return out;
+}
+
+auto Param(const crow::request& req, const char* key) -> std::string {
+  const auto* v = req.url_params.get(key);
+  return v != nullptr ? std::string(v) : std::string();
+}
+
+auto MonoNs() -> uint64_t {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
+extern "C" char** environ;
+
+// Run a program and collect what it wrote, stdout and stderr together.
+// No shell: the arguments are the arguments. Killed after a minute; a
+// compiler that has not answered by then is not going to.
+auto RunTool(const std::vector<std::string>& argv) -> ToolResult {
+  ToolResult out;
+  if (argv.empty()) return out;
+  int fds[2];
+  if (pipe(fds) != 0) return out;
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_adddup2(&fa, fds[1], STDOUT_FILENO);
+  posix_spawn_file_actions_adddup2(&fa, fds[1], STDERR_FILENO);
+  posix_spawn_file_actions_addclose(&fa, fds[0]);
+  posix_spawn_file_actions_addclose(&fa, fds[1]);
+  std::vector<char*> args;
+  for (const auto& a : argv) args.push_back(const_cast<char*>(a.c_str()));
+  args.push_back(nullptr);
+  pid_t pid = 0;
+  const int rc =
+      posix_spawnp(&pid, argv[0].c_str(), &fa, nullptr, args.data(), environ);
+  posix_spawn_file_actions_destroy(&fa);
+  close(fds[1]);
+  if (rc != 0) {
+    close(fds[0]);
+    out.rc = 127;
+    out.out = std::format("{} could not be started: {}", argv[0],
+                          std::strerror(rc));
+    return out;
+  }
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  char buf[4096];
+  while (true) {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now());
+    if (left.count() <= 0) {
+      kill(pid, SIGKILL);
+      out.out += "\n(killed after 60 s)";
+      break;
+    }
+    pollfd p{fds[0], POLLIN, 0};
+    if (poll(&p, 1, static_cast<int>(left.count())) <= 0) continue;
+    const auto n = read(fds[0], buf, sizeof(buf));
+    if (n <= 0) break;
+    if (out.out.size() < 1024 * 1024) {
+      out.out.append(buf, static_cast<size_t>(n));
+    }
+  }
+  close(fds[0]);
+  int status = 0;
+  waitpid(pid, &status, 0);
+  out.rc = WIFEXITED(status) ? WEXITSTATUS(status) : 128;
+  return out;
+}
+
+// What a POST carried: a JSON object, or an empty one.
+auto BodyJson(const crow::request& req) -> json {
+  auto j = json::parse(req.body, nullptr, false);
+  return j.is_object() ? j : json::object();
+}
+
+auto Field(const json& body, const char* key) -> std::string {
+  const auto it = body.find(key);
+  if (it == body.end()) return {};
+  if (it->is_string()) return it->get<std::string>();
+  if (it->is_number_integer()) return std::to_string(it->get<int64_t>());
+  return {};
+}
+
+auto IntField(const json& body, const char* key) -> int {
+  const auto v = Field(body, key);
+  if (v.empty() || v.size() > 6 ||
+      v.find_first_not_of("0123456789") != std::string::npos) {
+    return 0;
+  }
+  return std::stoi(v);
+}
+
+// The answer every action gives: `{ok, next}` or `{ok: false, error}`.
+auto Done(const std::string& next = "") -> crow::response {
+  crow::response r{200, json{{"ok", true}, {"next", next}}.dump()};
+  r.set_header("Content-Type", "application/json; charset=utf-8");
+  return r;
+}
+
+auto Failed(const std::string& why, int code = 400) -> crow::response {
+  crow::response r{code, json{{"ok", false}, {"error", why}}.dump()};
+  r.set_header("Content-Type", "application/json; charset=utf-8");
+  return r;
+}
+
+auto JsonReply(const json& j) -> crow::response {
+  crow::response r{200, j.dump()};
+  r.set_header("Content-Type", "application/json; charset=utf-8");
+  return r;
+}
+
+// Who is asking, from the session and the connection.
+auto WhoOf(const crow::request& req) -> Who {
+  Who w;
+  if (const auto p = ui::auth::CurrentPrincipal()) {
+    w.user = p->user;
+    w.role = std::string(ui::auth::RoleName(p->role));
+  }
+  w.from = req.remote_ip_address;
+  return w;
+}
+
+auto TimeOfDay(int64_t s) -> std::string {
+  const auto t = static_cast<std::time_t>(s);
+  std::tm tm{};
+  localtime_r(&t, &tm);
+  return std::format("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
+}
+
 class FwUiAdapter final : public ui::ProductUiAdapter {
  public:
   explicit FwUiAdapter(FwUiConfig cfg)
-      : cfg_(std::move(cfg)) {}
+      : cfg_(std::move(cfg)),
+        console_(ConsoleConfig{
+            .hostname = Hostname(),
+            .sample_ms = cfg_.sample_interval_ms,
+        }),
+        changes_(ChangeConfig{.state_dir = cfg_.state_dir,
+                              .fwl = cfg_.fwl_path},
+                 MakeChangeDeps()) {}
 
   ~FwUiAdapter() override {
     sampler_stop_.store(true);
     if (sampler_.joinable()) sampler_.join();
+    ui::SetLayoutMetaProvider({});
   }
 
   auto Slug() const -> std::string override {
@@ -303,45 +568,67 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   auto TemplatesDir() const -> std::string override {
     return EINHEIT_UI_ADAPTER_FW_TEMPLATES_DIR;
   }
+  // The classic layout's flat list. The console layout draws its own
+  // navigation, with sections and live counts, from `Console::Shell`.
   auto Nav() const -> std::vector<ui::NavEntry> override {
     return {
-        {"/", "Dashboard", "dashboard", "monitor"},
-        {"/interfaces", "Interfaces", "interfaces",
-         "network"},
-        {"/policy", "Policy", "policy", "shield"},
-        {"/counters", "Counters", "counters", "list"},
-        {"/zones", "Zones", "zones", "layers"},
-        {"/nat", "NAT", "nat", "shuffle"},
-        {"/conntrack", "Conntrack", "conntrack", "activity"},
+        {"/", "Overview", "overview", "monitor"},
+        {"/traffic/drops", "Drops", "traffic.drops", "activity"},
+        {"/traffic/connections", "Connections", "traffic.connections",
+         "activity"},
+        {"/traffic/nat", "NAT", "traffic.nat", "shuffle"},
+        {"/policy/rules", "Rules", "policy.rules", "shield"},
+        {"/policy/tables", "Tables", "policy.tables", "shield"},
+        {"/policy/editor", "Editor", "policy.editor", "shield"},
+        {"/policy/changes", "Changes", "policy.changes", "shield"},
+        {"/policy", "Loaded policy", "policy.loaded", "shield"},
+        {"/counters", "Counters", "policy.counters", "list"},
+        {"/zones", "Zones", "network.zones", "layers"},
+        {"/interfaces", "Interfaces", "network.interfaces", "network"},
+        {"/system", "System", "system", "monitor"},
     };
   }
+
+  auto LoginInfo() const -> json { return console_.LoginInfo(); }
 
   auto Mount(ui::AdapterContext ctx) -> void override {
     auto* eng = ctx.templates;
     auto& app = *ctx.app;
     auto* events = ctx.events;
-    auto nav = Nav();
 
+    // Every page of this product is in the console shell, the
+    // framework's error page included, and every one of them gets the
+    // shell's navigation and status bar from here.
+    ui::SetDefaultLayout("console");
+    ui::SetLayoutMetaProvider([this] {
+      const auto who = ui::auth::CurrentPrincipal();
+      return json{{"console",
+                   ShellMeta(who ? who->user : std::string(),
+                             who ? std::string(
+                                       ui::auth::RoleName(who->role))
+                                 : std::string())}};
+    });
+    ui::MountStatic(app, "/brand",
+                    cfg_.assets_dir.empty()
+                        ? std::string(EINHEIT_UI_ADAPTER_FW_ASSETS_DIR)
+                        : cfg_.assets_dir);
+
+    // One sample before the first page can be asked for, so no page
+    // ever renders from nothing.
+    events_ = events;
+    SampleOnce(events);
     StartSampler(events);
 
-    // v0.4 live views: NAT translations, conntrack, zones.
-    events->Bind(ui::TopicBinding{
-        .topic = "fw.nat",
-        .fragment = "fw/nat_table",
-        .swap_target = "nat-table",
-        .swap_strategy = "outerHTML",
-    });
-    events->Bind(ui::TopicBinding{
-        .topic = "fw.conntrack",
-        .fragment = "fw/conntrack_table",
-        .swap_target = "conntrack-table",
-        .swap_strategy = "outerHTML",
-    });
+    // innerHTML, not outerHTML: these three fragments are the CONTENT
+    // of the element the page gives the id to. Swapped as outerHTML
+    // the first update replaced that element with a table that has no
+    // id, and every later update found nothing to swap into: the page
+    // showed the second it was loaded in plus one, for ever.
     events->Bind(ui::TopicBinding{
         .topic = "fw.zones",
         .fragment = "fw/zones_table",
         .swap_target = "zones-table",
-        .swap_strategy = "outerHTML",
+        .swap_strategy = "innerHTML",
     });
     // Counters move while the operator watches, and a policy changes
     // under him on a reload. Both fragments are republished from the
@@ -351,13 +638,13 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         .topic = "fw.counters",
         .fragment = "fw/counters_table",
         .swap_target = "counters-table",
-        .swap_strategy = "outerHTML",
+        .swap_strategy = "innerHTML",
     });
     events->Bind(ui::TopicBinding{
         .topic = "fw.policy",
         .fragment = "fw/policy_table",
         .swap_target = "policy-table",
-        .swap_strategy = "outerHTML",
+        .swap_strategy = "innerHTML",
     });
     // The rules go live with the rest of the page. A reload replaces
     // the policy in the packet path, and a rule table left showing the
@@ -370,85 +657,322 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         .swap_strategy = "outerHTML",
     });
 
-    // -- Dashboard --
+    // -- The shell's live values: rail counts, status bar --
+    CROW_ROUTE(app, "/shell/live")
+    ([this](const crow::request&) {
+      return JsonReply(LiveJson());
+    });
+
+    // -- Overview --
     CROW_ROUTE(app, "/")
-    ([eng, nav, this](const crow::request& req) {
-      auto status = ReadDaemonStatus(cfg_.fd_socket);
-      auto ifaces = GatherInterfaces();
-      // v0.4 zone/NAT/conntrack summary, read from the daemon.
-      auto zones = QueryDaemon(cfg_.fd_socket, f::Cmd::kGetZones);
-      auto nat = QueryDaemon(cfg_.fd_socket, f::Cmd::kGetNat);
-      auto ct = QueryDaemon(cfg_.fd_socket, f::Cmd::kGetConntrack);
-      // A measurement, in the row where an unconditional red badge
-      // used to sit. `maps [FAIL] unavailable` was painted by a field
-      // nothing in this adapter ever set, on a box whose counters were
-      // moving — a status indicator that has never once been a status.
-      // This one either counts what the loaded policy declares or says
-      // which zones it could not read and why.
-      auto counters =
-          AskDaemon(cfg_.fd_socket, f::Cmd::kGetFwlCounters);
-      // How many interfaces are actually being filtered, summed from
-      // the per-zone `attached_count` the daemon derives from the
-      // kernel — NOT from how many NICs the box has, and not from how
-      // many zone programs the manifest listed. Both of those read
-      // healthy on a box whose bundle attached to nothing, which is
-      // the state this card exists to make visible: a four-port
-      // gateway with zero XDP attachments used to render
-      // "interfaces: 4" under a heading that says "firewall".
-      size_t attached = 0;
-      if (zones.is_array()) {
-        for (const auto& z : zones) {
-          attached += z.value("attached_count", 0);
-        }
+    ([eng, this](const crow::request& req) {
+      return Page(*eng, req, "fw/overview", OverviewData(req), "Overview",
+                  "overview", "overview", {"box", "overview"});
+    });
+    CROW_ROUTE(app, "/overview/part")
+    ([eng, this](const crow::request& req) {
+      const auto part = Param(req, "part");
+      const char* fragment = part == "cells"    ? "fw/overview_cells"
+                             : part == "byrule" ? "fw/overview_byrule"
+                                                : "fw/overview_bottom";
+      return Fragment(*eng, req, fragment, OverviewData(req));
+    });
+    CROW_ROUTE(app, "/api/plot")
+    ([this](const crow::request& req) {
+      crow::response r{
+          200, console_.Plot(Param(req, "which"), Param(req, "range"))
+                   .dump()};
+      r.set_header("Content-Type", "application/json; charset=utf-8");
+      return r;
+    });
+
+    // -- Traffic: drops --
+    CROW_ROUTE(app, "/traffic/drops")
+    ([eng, this](const crow::request& req) {
+      return Page(*eng, req, "fw/drops", console_.Drops(DropFilterOf(req)),
+                  "Drops", "traffic.drops", "traffic",
+                  {"box", "traffic", "drops"});
+    });
+    CROW_ROUTE(app, "/traffic/drops/rows")
+    ([eng, this](const crow::request& req) {
+      return Fragment(*eng, req, "fw/drops_rows",
+                      console_.Drops(DropFilterOf(req)));
+    });
+    CROW_ROUTE(app, "/traffic/drops/inspect")
+    ([eng, this](const crow::request& req) {
+      const auto id = Param(req, "id");
+      auto data = console_.DropInspect(
+          std::strtoull(id.c_str(), nullptr, 10));
+      DropActions(req, &data);
+      // The highlighted rule is HTML this process built from escaped
+      // text; it goes in after the template has escaped the rest.
+      const auto code = data.value("code_html", "");
+      data.erase("code_html");
+      auto r = Fragment(*eng, req, "fw/drop_inspect", data);
+      if (r.code == 200 &&
+          ui::DetectFormat(req) != ui::ResponseFormat::Json) {
+        r.body = SpliceRaw(std::move(r.body), "<!--FWL_CODE-->", code);
       }
-      json data = {
-          {"daemon", status},
-          {"iface_count", ifaces.size()},
-          {"attached_count", attached},
-          {"datapath_armed", attached > 0},
-          // False when fd could not be asked: `datapath_armed` is
-          // then a default, not a finding, and "NOT armed" is a claim
-          // about a firewall nobody looked at. `daemon.reason` and
-          // `daemon.error` say why it could not be asked.
-          {"datapath_known", zones.is_array()},
-          {"datapath_semantic", attached > 0 ? "good" : "bad"},
-          {"zone_count", zones.is_array() ? zones.size() : 0},
-          {"conntrack_count", ct.is_array() ? ct.size() : 0},
-          {"nat_count", 0},
-          {"has_masq", false},
-          {"masq_source", ""},
-          {"counters", CountersSummary(counters)},
-      };
-      if (nat.is_object()) {
-        auto tr = nat.value("translations", json::array());
-        data["nat_count"] = tr.size();
-        if (nat.contains("masq_source")) {
-          data["has_masq"] = true;
-          data["masq_source"] =
-              nat["masq_source"].get<std::string>();
-        }
+      return r;
+    });
+
+    // -- Traffic: connections and NAT --
+    //
+    // Asked of fd when the page asks, not by the sampler: each is a
+    // dump of a whole map, and nobody needs it while nobody looks.
+    CROW_ROUTE(app, "/traffic/connections")
+    ([eng, this](const crow::request& req) {
+      return Page(*eng, req, "fw/connections", ConnectionsData(req),
+                  "Connections", "traffic.connections", "traffic",
+                  {"box", "traffic", "connections"});
+    });
+    CROW_ROUTE(app, "/traffic/connections/rows")
+    ([eng, this](const crow::request& req) {
+      return Fragment(*eng, req, "fw/connections_rows",
+                      ConnectionsData(req));
+    });
+    CROW_ROUTE(app, "/traffic/nat")
+    ([eng, this](const crow::request& req) {
+      return Page(*eng, req, "fw/nat", NatData(req), "NAT", "traffic.nat",
+                  "traffic", {"box", "traffic", "nat"});
+    });
+    CROW_ROUTE(app, "/traffic/nat/rows")
+    ([eng, this](const crow::request& req) {
+      return Fragment(*eng, req, "fw/nat_rows", NatData(req));
+    });
+    // Where these two lived before the console.
+    CROW_ROUTE(app, "/conntrack")
+    ([] { return Moved("/traffic/connections"); });
+    CROW_ROUTE(app, "/nat")([] { return Moved("/traffic/nat"); });
+
+    // -- Policy: the builder --
+    //
+    // Rows are the statements of the caller's candidate (or of the
+    // policy as it is, when they have none). Every edit below writes
+    // the candidate and nothing else; applying is the pipeline's.
+    CROW_ROUTE(app, "/policy/rules")
+    ([eng, this](const crow::request& req) {
+      return Page(*eng, req, "fw/rules", RulesData(req), "Rules",
+                  "policy.rules", "policy", {"box", "policy", "rules"},
+                  {"/brand/fwl.js", "/brand/policy.js", "/brand/tables.js"});
+    });
+    CROW_ROUTE(app, "/policy/rules/preview")
+        .methods(crow::HTTPMethod::Post)(
+            [](const crow::request& req) {
+              const auto rule = RuleFromForm(BodyJson(req));
+              if (!rule) return Failed(rule.error());
+              const auto fwl = RenderRule(*rule);
+              if (!fwl) return Failed(fwl.error());
+              return JsonReply({{"ok", true}, {"fwl", *fwl}});
+            });
+    CROW_ROUTE(app, "/policy/rules/edit")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              return EditRules(req);
+            });
+
+    // -- Policy: tables --
+    CROW_ROUTE(app, "/policy/tables")
+    ([eng, this](const crow::request& req) {
+      return Page(*eng, req, "fw/tables", TablesData(req), "Tables",
+                  "policy.tables", "policy", {"box", "policy", "tables"},
+                  {"/brand/fwl.js", "/brand/policy.js", "/brand/tables.js"});
+    });
+    // A declaration is policy: an edit of the candidate.
+    CROW_ROUTE(app, "/policy/tables/declare")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) { return DeclareTable(req); });
+    // Entries are data on the running policy: fd writes them at once.
+    CROW_ROUTE(app, "/policy/tables/entries")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) { return WriteEntries(req); });
+
+    // -- Policy: the editor --
+    CROW_ROUTE(app, "/policy/editor")
+    ([eng, this](const crow::request& req) {
+      return Page(*eng, req, "fw/editor", EditorData(req), "Editor",
+                  "policy.editor", "policy", {"box", "policy", "editor"},
+                  {"/assets/cm6/codemirror.js", "/brand/fwl.js",
+                   "/brand/fwl-editor.js"});
+    });
+    CROW_ROUTE(app, "/policy/vocab.json")
+    ([this](const crow::request& req) {
+      return JsonReply(Vocabulary(changes_.Text(WhoOf(req).user)));
+    });
+    // The compiler's verdict on what is in the editor now. It changes
+    // nothing, so a viewer may ask too; it is a POST because a policy
+    // does not fit in a URL.
+    CROW_ROUTE(app, "/policy/editor/check")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              auto r = changes_.CheckText(Field(BodyJson(req), "text"));
+              r["ok"] = true;
+              r["compiles"] = r.value("ran", false) &&
+                              r["diagnostics"].empty();
+              return JsonReply(r);
+            });
+    CROW_ROUTE(app, "/policy/editor/save")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto who = WhoOf(req);
+              const auto body = BodyJson(req);
+              if (body.contains("test_name")) {
+                auto saved = changes_.SaveTest(
+                    who, Field(body, "test_name"), Field(body, "text"));
+                if (!saved) return Failed(saved.error());
+              } else {
+                auto text = Field(body, "text");
+                if (!text.empty() && text.back() != '\n') text.push_back('\n');
+                auto saved =
+                    changes_.Save(who, text, "edited in the editor");
+                if (!saved) return Failed(saved.error());
+              }
+              json out = {{"ok", true}};
+              out["candidate"] = CandidateBrief(who.user);
+              out["check"] = changes_.Check(who.user);
+              out["test"] = out["check"].value("ok", false)
+                                ? changes_.Test(who.user)
+                                : json{{"state", "skipped"},
+                                       {"cases", json::array()},
+                                       {"passed", 0},
+                                       {"total", 0}};
+              return JsonReply(out);
+            });
+    CROW_ROUTE(app, "/policy/editor/test")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              json out = {{"ok", true}};
+              out["test"] = changes_.Test(WhoOf(req).user);
+              return JsonReply(out);
+            });
+
+    // -- Policy: review, apply, confirm --
+    CROW_ROUTE(app, "/policy/review")
+    ([eng, this](const crow::request& req) {
+      return Page(*eng, req, "fw/review", ReviewData(req), "Review change",
+                  "policy.changes", "policy",
+                  {"box", "policy", "changes", "review"},
+                  {"/brand/fwl.js", "/brand/policy.js"});
+    });
+    CROW_ROUTE(app, "/policy/apply")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto who = WhoOf(req);
+              int minutes = IntField(BodyJson(req), "minutes");
+              if (minutes == 0) minutes = 5;
+              const auto applied =
+                  changes_.Apply(who, minutes, console_.Baseline());
+              if (!applied) return Failed(applied.error());
+              SampleOnce(events_);
+              return Done("/policy/changes/" +
+                          applied->value("id", std::string()));
+            });
+    CROW_ROUTE(app, "/policy/confirm")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto r = changes_.Confirm(WhoOf(req));
+              if (!r) return Failed(r.error());
+              // The next page is about the box as it is now.
+              SampleOnce(events_);
+              return Done("/policy/changes/" + r->value("id", std::string()));
+            });
+    CROW_ROUTE(app, "/policy/revert")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto r = changes_.Revert(WhoOf(req));
+              if (!r) return Failed(r.error());
+              // The next page is about the box as it is now.
+              SampleOnce(events_);
+              return Done("/policy/changes/" + r->value("id", std::string()));
+            });
+    CROW_ROUTE(app, "/policy/extend")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              int minutes = IntField(BodyJson(req), "minutes");
+              if (minutes == 0) minutes = 5;
+              const auto r = changes_.Extend(WhoOf(req), minutes);
+              if (!r) return Failed(r.error());
+              return Done();
+            });
+    CROW_ROUTE(app, "/policy/discard")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto r = changes_.Discard(WhoOf(req));
+              if (!r) return Failed(r.error());
+              return Done("/policy/rules");
+            });
+    CROW_ROUTE(app, "/policy/rebase")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto r = changes_.Rebase(WhoOf(req));
+              if (!r) return Failed(r.error());
+              return Done();
+            });
+    CROW_ROUTE(app, "/policy/changes")
+    ([eng, this](const crow::request& req) {
+      return Page(*eng, req, "fw/changes", ChangesData(req), "Changes",
+                  "policy.changes", "policy",
+                  {"box", "policy", "changes"});
+    });
+    CROW_ROUTE(app, "/policy/changes/<string>")
+    ([eng, this](const crow::request& req, const std::string& id) {
+      auto data = ChangeData(req, id);
+      if (data.is_null()) {
+        return ui::RenderError(*eng, req, 404, "not_found",
+                               "There is no such change on record.");
       }
-      ui::RenderArgs args;
-      args.fragment = "fw/dashboard";
-      args.layout = "layout";
-      args.data = data;
-      args.meta = {
-          {"title", "Dashboard"},
-          {"brand", "f firewall"},
-          {"active", "dashboard"},
-          {"nav", ui::NavToJson(nav)},
-      };
-      auto r = ui::Render(*eng, req, args);
-      if (!r) {
-        return ui::RenderError(
-            *eng, req, 500, "render", r.error().message);
+      if (Param(req, "part") == "live") {
+        return Fragment(*eng, req, "fw/change_live", data);
       }
-      return std::move(*r);
+      return Page(*eng, req, "fw/change", data, "Change", "policy.changes",
+                  "policy", {"box", "policy", "changes", id},
+                  {"/brand/fwl.js", "/brand/policy.js"});
+    });
+
+    // -- An action that is immediate: lifting a ban --
+    //
+    // A table write is not a policy change: fd applies it at once and
+    // there is nothing to confirm or revert. The page says so before
+    // it asks, and it is on the record like everything else.
+    CROW_ROUTE(app, "/traffic/forget")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto who = WhoOf(req);
+              if (!MayChange(who.role)) {
+                return Failed("your role may look and may not change "
+                              "anything",
+                              403);
+              }
+              const auto body = BodyJson(req);
+              const auto table = Field(body, "table");
+              const auto addr = Field(body, "addr");
+              if (table.empty() || addr.empty()) {
+                return Failed("which table, and which address?");
+              }
+              const auto reply = AskDaemon(
+                  cfg_.fd_socket, f::Cmd::kTableForget,
+                  json{{"table", table}, {"entries", {addr}}}.dump(), 5000);
+              if (!reply.ok) return Failed(reply.error);
+              changes_.Record(who, "table forget",
+                              std::format("{} {}", table, addr));
+              return Done();
+            });
+
+    // -- System --
+    CROW_ROUTE(app, "/system")
+    ([eng, this](const crow::request& req) {
+      const auto who = ui::auth::CurrentPrincipal();
+      return Page(*eng, req, "fw/system",
+                  console_.System(
+                      who ? who->user : std::string(),
+                      who ? std::string(ui::auth::RoleName(who->role))
+                          : std::string()),
+                  "System", "system", "system", {"box", "system"});
     });
 
     // -- Interfaces --
     CROW_ROUTE(app, "/interfaces")
-    ([eng, nav, this](const crow::request& req) {
+    ([eng, this](const crow::request& req) {
       auto ifaces = GatherInterfaces();
       for (auto& iface : ifaces) {
         iface["state_semantic"] =
@@ -463,22 +987,10 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         iface["addr_str"] =
             addr_str.empty() ? "-" : addr_str;
       }
-      ui::RenderArgs args;
-      args.fragment = "fw/interfaces";
-      args.layout = "layout";
-      args.data = {{"interfaces", ifaces}};
-      args.meta = {
-          {"title", "Interfaces"},
-          {"brand", "f firewall"},
-          {"active", "interfaces"},
-          {"nav", ui::NavToJson(nav)},
-      };
-      auto r = ui::Render(*eng, req, args);
-      if (!r) {
-        return ui::RenderError(
-            *eng, req, 500, "render", r.error().message);
-      }
-      return std::move(*r);
+      return Classic(*eng, req, "fw/interfaces",
+                     {{"interfaces", ifaces}}, "Interfaces",
+                     "network.interfaces", "network",
+                     {"box", "network", "interfaces"});
     });
 
     // -- Policy: what fd has loaded, per zone --
@@ -489,7 +1001,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     // the opposite claim — that what it shows is in the packet path —
     // so it is built only from what fd itself attached and loaded.
     CROW_ROUTE(app, "/policy")
-    ([eng, nav, this](const crow::request& req) {
+    ([eng, this](const crow::request& req) {
       auto zones = AskDaemon(cfg_.fd_socket, f::Cmd::kGetZones);
       auto counters =
           AskDaemon(cfg_.fd_socket, f::Cmd::kGetFwlCounters);
@@ -502,141 +1014,1150 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       // could not be asked for them; it can now, and it is asked here
       // rather than by reading the bundle directory.
       data["rules"] = PolicyRulesView(rules);
-      ui::RenderArgs args;
-      args.fragment = "fw/policy";
-      args.layout = "layout";
-      args.data = data;
-      args.meta = {
-          {"title", "Policy"},
-          {"brand", "f firewall"},
-          {"active", "policy"},
-          {"nav", ui::NavToJson(nav)},
-      };
-      auto r = ui::Render(*eng, req, args);
-      if (!r) {
-        return ui::RenderError(
-            *eng, req, 500, "render", r.error().message);
-      }
-      return std::move(*r);
+      return Classic(*eng, req, "fw/policy", data, "Loaded policy",
+                     "policy.loaded", "policy",
+                     {"box", "policy", "loaded"});
     });
 
     // -- Counters: the policy's own `count` statements (opcode 12) --
     CROW_ROUTE(app, "/counters")
-    ([eng, nav, this](const crow::request& req) {
+    ([eng, this](const crow::request& req) {
       auto counters =
           AskDaemon(cfg_.fd_socket, f::Cmd::kGetFwlCounters);
-      ui::RenderArgs args;
-      args.fragment = "fw/counters";
-      args.layout = "layout";
-      args.data = CountersView(counters);
-      args.meta = {
-          {"title", "Counters"},
-          {"brand", "f firewall"},
-          {"active", "counters"},
-          {"nav", ui::NavToJson(nav)},
-      };
-      auto r = ui::Render(*eng, req, args);
-      if (!r) {
-        return ui::RenderError(
-            *eng, req, 500, "render", r.error().message);
-      }
-      return std::move(*r);
+      return Classic(*eng, req, "fw/counters", CountersView(counters),
+                     "Counters", "policy.counters", "policy",
+                     {"box", "policy", "counters"});
     });
 
     // -- Zones (v0.4) --
     CROW_ROUTE(app, "/zones")
-    ([eng, nav, this](const crow::request& req) {
+    ([eng, this](const crow::request& req) {
       auto zones = AskDaemon(cfg_.fd_socket, f::Cmd::kGetZones);
       json data = {
           {"zones", DecorateZones(zones.body)},
           {"zones_empty", UnavailableText(
                zones, "no zones (single-program mode)")},
       };
-      ui::RenderArgs args;
-      args.fragment = "fw/zones";
-      args.layout = "layout";
-      args.data = data;
-      args.meta = {
-          {"title", "Zones"},
-          {"brand", "f firewall"},
-          {"active", "zones"},
-          {"nav", ui::NavToJson(nav)},
-      };
-      auto r = ui::Render(*eng, req, args);
-      if (!r) {
-        return ui::RenderError(
-            *eng, req, 500, "render", r.error().message);
-      }
-      return std::move(*r);
-    });
-
-    // -- NAT translations (v0.4) --
-    CROW_ROUTE(app, "/nat")
-    ([eng, nav, this](const crow::request& req) {
-      auto nat = AskDaemon(cfg_.fd_socket, f::Cmd::kGetNat);
-      json data;
-      data["translations"] =
-          nat.body.is_object()
-              ? nat.body.value("translations", json::array())
-              : json::array();
-      data["has_masq"] =
-          nat.body.is_object() && nat.body.contains("masq_source");
-      data["masq_source"] =
-          data["has_masq"].get<bool>()
-              ? nat.body["masq_source"].get<std::string>()
-              : std::string();
-      data["translations_empty"] =
-          UnavailableText(nat, "no active translations");
-      ui::RenderArgs args;
-      args.fragment = "fw/nat";
-      args.layout = "layout";
-      args.data = data;
-      args.meta = {
-          {"title", "NAT"},
-          {"brand", "f firewall"},
-          {"active", "nat"},
-          {"nav", ui::NavToJson(nav)},
-      };
-      auto r = ui::Render(*eng, req, args);
-      if (!r) {
-        return ui::RenderError(
-            *eng, req, 500, "render", r.error().message);
-      }
-      return std::move(*r);
-    });
-
-    // -- Conntrack (v0.4) --
-    CROW_ROUTE(app, "/conntrack")
-    ([eng, nav, this](const crow::request& req) {
-      auto ct = AskDaemon(cfg_.fd_socket, f::Cmd::kGetConntrack);
-      json data = {
-          {"conntrack", DecorateConntrack(ct.body)},
-          {"conntrack_empty",
-           UnavailableText(ct, "no tracked connections")},
-      };
-      ui::RenderArgs args;
-      args.fragment = "fw/conntrack";
-      args.layout = "layout";
-      args.data = data;
-      args.meta = {
-          {"title", "Conntrack"},
-          {"brand", "f firewall"},
-          {"active", "conntrack"},
-          {"nav", ui::NavToJson(nav)},
-      };
-      auto r = ui::Render(*eng, req, args);
-      if (!r) {
-        return ui::RenderError(
-            *eng, req, 500, "render", r.error().message);
-      }
-      return std::move(*r);
+      return Classic(*eng, req, "fw/zones", data, "Zones",
+                     "network.zones", "network",
+                     {"box", "network", "zones"});
     });
   }
 
  private:
   FwUiConfig cfg_;
+  Console console_;
+  PolicyChanges changes_;
+  std::mutex sample_mu_;
+  ui::EventStream* events_ = nullptr;
   std::atomic<bool> sampler_stop_{false};
   std::jthread sampler_;
+  // When the policy source was last read, and which file that was.
+  std::string source_path_;
+  std::filesystem::file_time_type source_mtime_{};
+
+  static auto Moved(const char* to) -> crow::response {
+    crow::response r(302);
+    r.set_header("Location", to);
+    return r;
+  }
+
+  static auto Finish(const ui::render::TemplateEngine& eng,
+                     const crow::request& req,
+                     std::expected<crow::response,
+                                   ui::Error<ui::RouteError>> r)
+      -> crow::response {
+    if (!r) {
+      return ui::RenderError(eng, req, 500, "render", r.error().message);
+    }
+    return std::move(*r);
+  }
+
+  /// A console page: the fragment supplies its own toolbar and content.
+  /// @param scripts Further scripts the page needs, after console.js.
+  static auto Page(const ui::render::TemplateEngine& eng,
+                   const crow::request& req, const char* fragment,
+                   json data, const char* title, const char* active,
+                   const char* section, std::vector<std::string> crumbs,
+                   std::vector<std::string> scripts = {})
+      -> crow::response {
+    ui::RenderArgs args;
+    args.fragment = fragment;
+    args.layout = "console";
+    args.data = std::move(data);
+    args.meta = {{"title", title},
+                 {"active", active},
+                 {"section", section},
+                 {"crumbs", std::move(crumbs)},
+                 {"scripts", std::move(scripts)}};
+    return Finish(eng, req, ui::Render(eng, req, args));
+  }
+
+  /// A page written for the classic layout, inside the console shell:
+  /// the layout gives it a toolbar and restyles the classic classes.
+  /// These pages still take their live fragments over the WebSocket.
+  static auto Classic(const ui::render::TemplateEngine& eng,
+                      const crow::request& req, const char* fragment,
+                      json data, const char* title, const char* active,
+                      const char* section,
+                      std::vector<std::string> crumbs) -> crow::response {
+    ui::RenderArgs args;
+    args.fragment = fragment;
+    args.layout = "console";
+    args.data = std::move(data);
+    args.meta = {{"title", title},
+                 {"active", active},
+                 {"section", section},
+                 {"crumbs", std::move(crumbs)},
+                 {"wrap", true},
+                 {"htmx", true}};
+    return Finish(eng, req, ui::Render(eng, req, args));
+  }
+
+  /// A region of a console page, re-fetched by the browser: never the
+  /// layout, JSON when asked for it.
+  static auto Fragment(const ui::render::TemplateEngine& eng,
+                       const crow::request& req, const char* fragment,
+                       json data) -> crow::response {
+    ui::RenderArgs args;
+    args.fragment = fragment;
+    args.data = std::move(data);
+    const auto fmt = ui::DetectFormat(req) == ui::ResponseFormat::Json
+                         ? ui::ResponseFormat::Json
+                         : ui::ResponseFormat::Fragment;
+    return Finish(eng, req, ui::Render(eng, fmt, args));
+  }
+
+  static auto DropFilterOf(const crow::request& req) -> DropFilter {
+    DropFilter f;
+    f.zones = ParamList(req, "zone");
+    f.srcs = ParamList(req, "src");
+    f.dsts = ParamList(req, "dst");
+    f.ports = ParamList(req, "port");
+    f.rules = ParamList(req, "rule");
+    f.protos = ParamList(req, "proto");
+    f.q = Param(req, "q");
+    return f;
+  }
+
+  static auto RowFilterOf(const crow::request& req) -> RowFilter {
+    RowFilter f;
+    f.protos = ParamList(req, "proto");
+    f.states = ParamList(req, "state");
+    f.srcs = ParamList(req, "src");
+    f.dsts = ParamList(req, "dst");
+    f.ports = ParamList(req, "port");
+    f.q = Param(req, "q");
+    return f;
+  }
+
+  auto ConnectionsData(const crow::request& req) -> json {
+    return console_.Connections(
+        AskDaemon(cfg_.fd_socket, f::Cmd::kGetConntrack), RowFilterOf(req),
+        MonoNs());
+  }
+
+  auto NatData(const crow::request& req) -> json {
+    return console_.Nat(AskDaemon(cfg_.fd_socket, f::Cmd::kGetNat),
+                        RowFilterOf(req));
+  }
+
+  // ---- the change pipeline's outside world ------------------------------
+
+  auto MakeChangeDeps() -> ChangeDeps {
+    ChangeDeps d;
+    d.run = RunTool;
+    d.fd = [this](uint8_t op, const std::string& payload) -> FdAnswer {
+      // A reload compiles and loads before it answers.
+      return AskDaemon(cfg_.fd_socket, static_cast<f::Cmd>(op), payload,
+                       30000);
+    };
+    d.now_s = [] {
+      return static_cast<int64_t>(
+          std::chrono::duration_cast<std::chrono::seconds>(
+              std::chrono::system_clock::now().time_since_epoch())
+              .count());
+    };
+    // The CLI's own configure lock, taken in the dashboard user's
+    // name, with what the session started from recorded where
+    // `einheit-f configure force` looks for it (transport.cc,
+    // RecordSessionStart): a takeover stashes it instead of losing it.
+    d.lock = [this](const std::string& holder, const std::string& session,
+                    const auto& before) -> std::string {
+      namespace confd = einheit::cli::confd;
+      confd::EditLock want;
+      want.holder = holder;
+      want.session_id = session;
+      want.pid = static_cast<std::int64_t>(::getpid());
+      want.client = confd::SelfClientIdentity();
+      want.acquired_at = std::format(
+          "{:%FT%TZ}", std::chrono::floor<std::chrono::seconds>(
+                           std::chrono::system_clock::now()));
+      const auto got =
+          confd::AcquireEditLock(cfg_.policy_state_dir, want, false);
+      if (!got) {
+        if (got.error().code == confd::LockError::Held) {
+          return "somebody is configuring the policy with einheit-f (" +
+                 got.error().message +
+                 "); `einheit-f show configure lock` says who";
+        }
+        return "the configure lock could not be taken: " +
+               got.error().message;
+      }
+      if (before.empty()) return {};
+      const auto dir = std::filesystem::path(cfg_.policy_state_dir) /
+                       "session" / session;
+      std::error_code ec;
+      std::filesystem::create_directories(dir, ec);
+      std::string manifest;
+      int n = 0;
+      for (const auto& [path, text] : before) {
+        const auto base = std::format(
+            "{:03d}-{}", n++,
+            std::filesystem::path(path).filename().string());
+        std::ofstream(dir / base, std::ios::binary) << text;
+        manifest += base + " " + path + "\n";
+      }
+      std::ofstream(dir / "MANIFEST") << manifest;
+      return {};
+    };
+    d.unlock = [this](const std::string& session) {
+      einheit::cli::confd::ReleaseEditLock(cfg_.policy_state_dir, session);
+      std::error_code ec;
+      std::filesystem::remove_all(
+          std::filesystem::path(cfg_.policy_state_dir) / "session" / session,
+          ec);
+    };
+    d.log = [](const std::string& line) { spdlog::info("{}", line); };
+    return d;
+  }
+
+  // ---- what the shell says about a pending change ------------------------
+
+  /// One line for the bar: what is live, whose it is, and how long.
+  static auto PendingLine(const json& pending, int64_t left_s)
+      -> std::string {
+    if (left_s < 0) left_s = 0;
+    return std::format(
+        "{}'s change is live and reverts in {}:{:02} unless confirmed: {}",
+        pending.value("user", "somebody"), left_s / 60, left_s % 60,
+        pending.value("summary", ""));
+  }
+
+  auto NowS() const -> int64_t {
+    return static_cast<int64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+  }
+
+  /// How long the pending change has: fd's own countdown where fd has
+  /// just said it, the deadline recorded at the apply otherwise.
+  auto PendingLeft(const json& pending) const -> int64_t {
+    const auto fd_says = console_.RevertInS();
+    if (fd_says >= 0) return fd_says;
+    return pending.value("deadline_s", int64_t{0}) - NowS();
+  }
+
+  auto ShellMeta(const std::string& user, const std::string& role) -> json {
+    auto shell = console_.Shell(user, ParseNavRole(role));
+    const auto pending = changes_.Pending();
+    if (pending.is_object()) {
+      const auto left = PendingLeft(pending);
+      auto& p = shell["pending"];
+      p["on"] = true;
+      p["text"] = PendingLine(pending, left);
+      p["href"] = "/policy/changes/" + pending.value("id", std::string());
+      p["actions"] = json::array();
+      if (MayChange(role)) {
+        p["actions"] = json::array(
+            {{{"label", "Confirm"}, {"post", "/policy/confirm"},
+              {"body", "{}"}, {"solid", true}, {"confirm", ""}},
+             {{"label", "Revert now"}, {"post", "/policy/revert"},
+              {"body", "{}"}, {"solid", false},
+              {"confirm", "Put the previous policy back now?"},
+              {"confirm_effect", kRevertEffect},
+              {"confirm_ok", "Revert now"},
+              {"confirm_kind", "immediate"}},
+             {{"label", "Extend 5 min"}, {"post", "/policy/extend"},
+              {"body", R"({"minutes": 5})"}, {"solid", false},
+              {"confirm", ""}}});
+      }
+    }
+    // The rail's own words for the policy section.
+    for (auto& section : shell["sections"]) {
+      for (auto& item : section["items"]) {
+        if (item.value("live", "") == "n_changes") {
+          item["count"] = pending.is_object() ? "1 pending" : "";
+        }
+      }
+    }
+    return shell;
+  }
+
+  auto LiveJson() -> json {
+    auto live = console_.Live();
+    const auto pending = changes_.Pending();
+    live["text"]["n_changes"] = pending.is_object() ? "1 pending" : "";
+    if (pending.is_object()) {
+      live["text"]["pending"] = PendingLine(pending, PendingLeft(pending));
+      live["show"]["pending"] = true;
+    }
+    return live;
+  }
+
+  // ---- the policy pages' data ----------------------------------------------
+
+  /// A candidate without its text: what a toolbar says about it.
+  auto CandidateBrief(const std::string& user) -> json {
+    auto c = changes_.Candidate(user);
+    c.erase("text");
+    c.erase("tests");
+    c["edit_count"] = c["edits"].size();
+    return c;
+  }
+
+  /// What every policy page needs to know about the caller and the box.
+  auto PolicyCommon(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    const auto unwritable = changes_.Unwritable();
+    const auto source = changes_.Source();
+    return {{"may_change", MayChange(who.role) && unwritable.empty()},
+            {"role", who.role},
+            {"unwritable", unwritable},
+            {"read_only_why",
+             !unwritable.empty()
+                 ? unwritable
+                 : (MayChange(who.role)
+                        ? std::string()
+                        : std::string("Your role (") +
+                              (who.role.empty() ? "none" : who.role) +
+                              ") may look and may not change anything.")},
+            {"file", std::filesystem::path(source).filename().string()},
+            {"candidate", CandidateBrief(who.user)},
+            {"pending", changes_.Pending().is_object()}};
+  }
+
+  /// Names a candidate declares: zones, tables, counters.
+  static auto DeclaredNames(const std::string& text) -> json {
+    json zones = json::array(), tables = json::array(),
+         counters = json::array();
+    std::istringstream in(text);
+    for (std::string line; std::getline(in, line);) {
+      std::istringstream words(line);
+      std::string first, second;
+      words >> first >> second;
+      if (second.empty()) continue;
+      while (!second.empty() &&
+             (second.back() == '{' || second.back() == '=')) {
+        second.pop_back();
+      }
+      if (first == "zone") zones.push_back(second);
+      if (first == "endpoints") zones.push_back(second);
+      if (first == "table") tables.push_back(second);
+      if (first == "count") counters.push_back(second);
+    }
+    return {{"zones", zones}, {"tables", tables}, {"counters", counters}};
+  }
+
+  auto Vocabulary(const std::string& text) -> json {
+    // Written at build time from fwl itself (tools/fwl_vocab.py); the
+    // names are the candidate's own.
+    const auto dir = cfg_.assets_dir.empty()
+                         ? std::string(EINHEIT_UI_ADAPTER_FW_ASSETS_DIR)
+                         : cfg_.assets_dir;
+    json vocab = json::object();
+    for (const auto& path :
+         {std::filesystem::path(dir) / "fwl-vocab.json",
+          std::filesystem::path(EINHEIT_UI_ADAPTER_FW_VOCAB)}) {
+      std::ifstream f(path);
+      if (!f) continue;
+      auto j = json::parse(f, nullptr, false);
+      if (j.is_object()) {
+        vocab = std::move(j);
+        break;
+      }
+    }
+    vocab["names"] = DeclaredNames(text);
+    return vocab;
+  }
+
+  auto RulesData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    const auto text = changes_.Text(who.user);
+    auto data = PolicyCommon(req);
+    auto view = BuilderView(text);
+    const auto counters = console_.CounterValues();
+    const auto want_zone = Param(req, "zone");
+    std::string selected;
+    for (auto& z : view["zones"]) {
+      const auto zone = z.value("zone", "");
+      if (selected.empty() || zone == want_zone) selected = zone;
+      for (auto& row : z["rows"]) {
+        // Hits exist only where the policy counts: fd reports the
+        // policy's `count` statements and nothing per rule.
+        row["hits"] = "";
+        const auto counter = row.value("counter", "");
+        if (!counter.empty()) {
+          const auto it = counters.find(zone + "/" + counter);
+          row["hits"] = it != counters.end()
+                            ? FormatCount(static_cast<uint64_t>(
+                                  it->get<int64_t>()))
+                            : std::string("new");
+        }
+        const auto& r = row["rule"];
+        const bool editable = row.value("editable", false);
+        row["c_proto"] = editable ? r.value("proto", "any") : "";
+        row["c_src"] =
+            !editable ? ""
+            : r.value("src_kind", "any") == "any"
+                  ? "any"
+                  : (r.value("src_kind", "") == "table" ? "table " : "") +
+                        r.value("src", "");
+        row["c_port"] = !editable ? ""
+                        : r.value("ports", "").empty()
+                              ? "any"
+                              : ":" + r.value("ports", "");
+        row["c_limit"] = !editable || r.value("limit", "").empty()
+                             ? ""
+                             : r.value("limit", "") + "/s per source";
+        row["rule_json"] = r.dump();
+      }
+      z["count"] = z["rows"].size();
+      z["moved"] = 0;
+      z["move_note"] = "";
+      z["move_state"] = "";
+      // What the candidate's declaration of the zone asks to observe.
+      const auto obs = ReadZoneObserving(text, zone);
+      z["observable"] = obs.editable;
+      z["drop_events"] = obs.drop_events;
+      z["stats"] = obs.stats;
+    }
+    for (auto& z : view["zones"]) {
+      z["selected"] = z.value("zone", "") == selected;
+    }
+    // After a move: first match decides, so say at the rule what the
+    // policy's tests make of the new order. The pipeline runs them
+    // again before anything is applied.
+    const int moved = std::atoi(Param(req, "moved").c_str());
+    if (moved > 0) {
+      const auto test = changes_.Test(who.user);
+      const auto state = test.value("state", "none");
+      std::string note, note_state = "ok";
+      if (state == "fail" || state == "error") {
+        std::string failing;
+        int n = 0;
+        for (const auto& c : test.value("cases", json::array())) {
+          if (c.value("pass", true)) continue;
+          ++n;
+          if (n <= 3) {
+            failing += (failing.empty() ? "" : ", ") +
+                       c.value("name", c.value("file", std::string("?")));
+          }
+        }
+        note_state = "bad";
+        note = n > 0 ? std::format(
+                           "After moving rule {}, {} of {} test(s) fail: "
+                           "{}{}. The first rule that matches decides, and "
+                           "the new order changed what decides for them. "
+                           "It cannot be applied like this.",
+                           moved, n, test.value("total", 0), failing,
+                           n > 3 ? ", ..." : "")
+                     : std::format(
+                           "After moving rule {}, fwl test did not run "
+                           "through. It cannot be applied like this.",
+                           moved);
+      } else if (state == "pass") {
+        note = std::format(
+            "Rule {} moved. fwl test: {} of {} pass with the new order.",
+            moved, test.value("passed", 0), test.value("total", 0));
+      } else {
+        note = std::format(
+            "Rule {} moved. The policy has no tests to say whether the "
+            "new order decides anything differently.", moved);
+      }
+      for (auto& z : view["zones"]) {
+        if (!z.value("selected", false)) continue;
+        z["moved"] = moved;
+        z["move_note"] = note;
+        z["move_state"] = note_state;
+      }
+    }
+    data["zones"] = view["zones"];
+    data["other_blocks"] = view["other_blocks"];
+    data["zone"] = selected;
+    data["tables"] = DeclaredNames(text)["tables"];
+    // "Allow this" from a drop arrives as a filled-in form.
+    data["kinds_json"] = TableKinds().dump();
+    data["select"] = Param(req, "select");
+    data["prefill"] = json{{"action", Param(req, "action")},
+                           {"src_table", Param(req, "src_table")},
+                           {"proto", Param(req, "proto")},
+                           {"src", Param(req, "src")},
+                           {"ports", Param(req, "ports")},
+                           {"comment", Param(req, "comment")}}
+                          .dump();
+    data["has_prefill"] = !Param(req, "action").empty() ||
+                          !Param(req, "src_table").empty();
+    return data;
+  }
+
+  auto EditRules(const crow::request& req) -> crow::response {
+    const auto who = WhoOf(req);
+    if (!MayChange(who.role)) {
+      return Failed("your role may look and may not change anything", 403);
+    }
+    const auto body = BodyJson(req);
+    const auto op = Field(body, "op");
+    const auto zone = Field(body, "zone");
+    const auto text = changes_.Text(who.user);
+    std::expected<BuilderEdit, std::string> edit =
+        std::unexpected(std::string("what should be done to the rule?"));
+    if (op == "add" || op == "replace") {
+      const auto rule = RuleFromForm(body);
+      if (!rule) return Failed(rule.error());
+      edit = op == "add"
+                 ? AddRule(text, zone, *rule, IntField(body, "position"),
+                           Field(body, "comment"))
+                 : ReplaceRule(text, zone, IntField(body, "index"), *rule,
+                               Field(body, "comment"));
+    } else if (op == "remove") {
+      edit = RemoveRule(text, zone, IntField(body, "index"));
+    } else if (op == "up" || op == "down") {
+      edit = MoveRule(text, zone, IntField(body, "index"),
+                      op == "up" ? -1 : 1);    } else if (op == "move") {
+      const int to = IntField(body, "to");
+      edit = MoveRuleTo(text, zone, IntField(body, "index"), to);
+      // Dropped where it was picked up: nothing to save or record.
+      if (edit && edit->summary.empty()) {
+        return Done("/policy/rules?zone=" + zone);
+      }
+      if (edit) {
+        const auto saved = changes_.Save(who, edit->document, edit->summary);
+        if (!saved) return Failed(saved.error());
+        return Done(std::format("/policy/rules?zone={}&moved={}", zone, to));
+      }
+    } else if (op == "observe") {
+      // drop_events or stats into the zone's declaration: a change
+      // like any other, through the candidate and the pipeline.
+      edit = ObserveZone(text, zone, Field(body, "what"));
+    }
+    if (!edit) return Failed(edit.error());
+    const auto saved = changes_.Save(who, edit->document, edit->summary);
+    if (!saved) return Failed(saved.error());
+    return Done("/policy/rules?zone=" + zone);
+  }
+
+  /// The table kinds the compiler has, as the vocabulary generated
+  /// from fwl lists them.
+  auto TableKinds() -> json {
+    const auto vocab = Vocabulary("");
+    const auto it = vocab.find("table_kinds");
+    return it != vocab.end() && it->is_array() ? *it : json::array();
+  }
+
+  auto TableKindNames() -> std::vector<std::string> {
+    std::vector<std::string> out;
+    for (const auto& k : TableKinds()) out.push_back(k.value("name", ""));
+    return out;
+  }
+
+  /// fd's row for one table of the running policy, or null.
+  auto LoadedTable(const std::string& name, bool with_entries) -> json {
+    const auto reply = AskDaemon(
+        cfg_.fd_socket, f::Cmd::kTableList,
+        with_entries ? json{{"table", name}}.dump() : std::string(), 3000);
+    if (!reply.ok || !reply.body.is_object()) return nullptr;
+    if (with_entries) {
+      return reply.body.contains("error") ? json(nullptr) : reply.body;
+    }
+    for (const auto& t : reply.body.value("tables", json::array())) {
+      if (t.value("name", "") == name) return t;
+    }
+    return nullptr;
+  }
+
+  /// Where a line that names a table is shown: the builder for a rule
+  /// of an @xdp zone, the editor for anything else.
+  static auto RefJson(const TableRef& r, const json& view) -> json {
+    std::string href = std::format("/policy/editor?line={}", r.line);
+    std::string where = r.block.empty() ? std::string("declaration")
+                                        : r.block;
+    for (const auto& z : view.value("zones", json::array())) {
+      if (z.value("zone", "") != r.zone || !r.block.starts_with("@xdp")) {
+        continue;
+      }
+      for (const auto& row : z.value("rows", json::array())) {
+        if (row.value("line", 0) != r.line) continue;
+        href = std::format("/policy/rules?zone={}&select={}", r.zone,
+                           row.value("index", 0));
+        where = std::format("{} rule {}", r.zone, row.value("index", 0));
+      }
+    }
+    return {{"href", href}, {"where", where}, {"line", r.line},
+            {"text", r.text}, {"writes", r.writes}};
+  }
+
+  auto TablesData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    const auto text = changes_.Text(who.user);
+    auto data = PolicyCommon(req);
+    const auto view = BuilderView(text);
+    const auto declared = ReadTables(text);
+    const auto listed =
+        AskDaemon(cfg_.fd_socket, f::Cmd::kTableList, {}, 3000);
+    const bool fd_up = listed.ok && listed.body.is_object();
+    json loaded = fd_up ? listed.body.value("tables", json::array())
+                        : json::array();
+    const bool dirty =
+        data["candidate"].value("exists", false) &&
+        data["candidate"].value("dirty", false);
+    auto loaded_row = [&](const std::string& name) -> json {
+      for (const auto& t : loaded) {
+        if (t.value("name", "") == name) return t;
+      }
+      return nullptr;
+    };
+    const auto want = Param(req, "table");
+    std::string selected;
+    json rows = json::array();
+    auto add_row = [&](const std::string& name, const TableDecl* d,
+                       const json& l) {
+      const bool is_loaded = l.is_object();
+      const bool learned =
+          is_loaded ? l.value("lifetime", "") == "learned"
+                    : (d != nullptr && !d->ttl.empty());
+      const auto kind = d != nullptr ? d->kind : l.value("kind", "");
+      const auto max = d != nullptr && !d->max.empty()
+                           ? d->max
+                           : std::to_string(l.value("max", uint64_t{0}));
+      const auto source = d != nullptr ? d->source : l.value("source", "");
+      const bool writable =
+          d != nullptr ? d->writable : l.value("writable", false);
+      std::string state = "loaded", state_text = "loaded";
+      if (d == nullptr) {
+        state = "deleted";
+        state_text = "deleted in your candidate";
+      } else if (!is_loaded) {
+        state = "new";
+        state_text = fd_up ? (dirty ? "in your candidate, not applied"
+                                    : "declared, not loaded")
+                           : "fd is not answering";
+      } else if (d->kind != l.value("kind", "") ||
+                 d->max != std::to_string(l.value("max", uint64_t{0})) ||
+                 (learned &&
+                  d->ttl != std::to_string(l.value("ttl_s", uint64_t{0}))) ||
+                 (!learned && d->source != l.value("source", ""))) {
+        state = "changed";
+        state_text = "changed in your candidate";
+      }
+      int reads = 0, writes = 0;
+      for (const auto& r : TableReferences(text, name)) {
+        (r.writes ? writes : reads)++;
+      }
+      const auto feed =
+          d != nullptr && !d->alias_of.empty()
+              ? "another name for " + d->alias_of
+              : learned ? std::string("learned: written by remember rules")
+                        : writable ? "by hand and from " + source
+                                   : "fed from " + source;
+      if (selected.empty() || name == want) selected = name;
+      rows.push_back(
+          {{"name", name},
+           {"kind", kind},
+           {"max", max},
+           {"ttl", learned ? (d != nullptr ? d->ttl
+                                           : std::to_string(l.value(
+                                                 "ttl_s", uint64_t{0}))) +
+                                 " s"
+                           : std::string("\u2013")},
+           {"feed", feed},
+           {"learned", learned},
+           {"writable", writable},
+           {"entries", is_loaded && l.contains("count")
+                           ? FormatCount(l.value("count", uint64_t{0}))
+                           : std::string("\u2013")},
+           {"reads", reads},
+           {"writes", writes},
+           {"state", state},
+           {"state_text", state_text},
+           {"loaded", is_loaded},
+           {"last", is_loaded && l.value("last_write", int64_t{0}) > 0
+                        ? std::format("{} at {}", l.value("last_op", "write"),
+                                      TimeOfDay(l.value("last_write",
+                                                        int64_t{0})))
+                        : is_loaded && l.value("loaded_at", int64_t{0}) > 0
+                              ? "loaded at " + TimeOfDay(l.value(
+                                                   "loaded_at", int64_t{0}))
+                              : std::string("\u2013")}});
+    };
+    for (const auto& d : declared) add_row(d.name, &d, loaded_row(d.name));
+    for (const auto& l : loaded) {
+      const auto name = l.value("name", "");
+      const bool still = std::any_of(
+          declared.begin(), declared.end(),
+          [&](const auto& d) { return d.name == name; });
+      if (!still) add_row(name, nullptr, l);
+    }
+    for (auto& r : rows) r["selected"] = r["name"] == selected;
+    data["tables"] = rows;
+    data["fd_up"] = fd_up;
+    data["fd_error"] = fd_up ? std::string() : listed.error;
+    data["kinds_json"] = TableKinds().dump();
+    json names = json::array();
+    for (const auto& d : declared) names.push_back(d.name);
+    data["names_json"] = names.dump();
+    data["has_selected"] = !selected.empty();
+    if (selected.empty()) return data;
+
+    // ---- the selected table
+    json sel;
+    for (const auto& r : rows) {
+      if (r["name"] == selected) sel = r;
+    }
+    const TableDecl* decl = nullptr;
+    for (const auto& d : declared) {
+      if (d.name == selected) decl = &d;
+    }
+    sel["declared"] = decl != nullptr;
+    sel["editable"] = decl != nullptr && decl->alias_of.empty();
+    sel["simple"] = decl != nullptr && decl->simple;
+    sel["line"] = decl != nullptr ? decl->line : 0;
+    sel["decl_json"] =
+        decl != nullptr
+            ? json{{"name", decl->name}, {"kind", decl->kind},
+                   {"max", decl->max}, {"ttl", decl->ttl},
+                   {"source", decl->source}, {"writable", decl->writable}}
+                  .dump()
+            : std::string("{}");
+    sel["fwl"] = decl != nullptr ? RenderTable(*decl) : std::string();
+    json refs = json::array();
+    for (const auto& r : TableReferences(text, selected)) {
+      refs.push_back(RefJson(r, view));
+    }
+    sel["refs"] = refs;
+    // Entries are the running policy's, whatever the candidate says.
+    const auto q = Param(req, "q");
+    const int page = std::max(1, std::atoi(Param(req, "page").c_str()));
+    constexpr size_t kPage = 100;
+    json entries = json::array();
+    size_t matched = 0, total = 0;
+    bool truncated = false;
+    if (sel.value("loaded", false)) {
+      const auto full = LoadedTable(selected, true);
+      if (full.is_object()) {
+        truncated = full.value("truncated", false);
+        const bool learned = sel.value("learned", false);
+        const auto& list = learned ? full.value("remembered", json::array())
+                                   : full.value("entries", json::array());
+        total = list.size();
+        for (const auto& e : list) {
+          const auto entry = e.is_string() ? e.get<std::string>()
+                                           : e.value("entry", "");
+          if (!q.empty() && entry.find(q) == std::string::npos) continue;
+          ++matched;
+          if (matched <= (static_cast<size_t>(page) - 1) * kPage ||
+              entries.size() >= kPage) {
+            continue;
+          }
+          entries.push_back(
+              {{"entry", entry},
+               {"age", e.is_object()
+                           ? FormatDuration(e.value("age_s", int64_t{0}))
+                           : std::string()},
+               {"left", e.is_object()
+                            ? FormatDuration(e.value("expires_in_s",
+                                                     int64_t{0}))
+                            : std::string()}});
+        }
+      }
+    }
+    const size_t pages = std::max<size_t>(1, (matched + kPage - 1) / kPage);
+    sel["rows"] = entries;
+    sel["q"] = q;
+    sel["matched"] = matched;
+    sel["total"] = total;
+    sel["truncated"] = truncated;
+    sel["page"] = page;
+    sel["pages"] = pages;
+    sel["prev"] = page > 1 ? page - 1 : 0;
+    sel["next"] = static_cast<size_t>(page) < pages ? page + 1 : 0;
+    const bool may = data.value("may_change", false);
+    const bool entries_role = MayChange(who.role);
+    const bool is_loaded = sel.value("loaded", false);
+    sel["can_write"] = entries_role && is_loaded &&
+                       !sel.value("learned", false) &&
+                       sel.value("writable", false);
+    sel["can_forget"] =
+        entries_role && is_loaded && sel.value("learned", false);
+    sel["can_reload"] = entries_role && is_loaded &&
+                        !sel.value("learned", false);
+    sel["can_declare"] = may;
+    sel["why_no_write"] =
+        !is_loaded ? "This table is not in the running policy yet: its "
+                     "entries can be changed once the candidate that "
+                     "declares it is applied."
+        : sel.value("learned", false)
+              ? "Rules write this table (remember). An entry can be "
+                "forgotten before its ttl; none can be added by hand."
+              : !sel.value("writable", false)
+                    ? "This table is fed from its source file only. "
+                      "Declare it writable = true to change entries from "
+                      "here or the CLI; the file is then fd's to rewrite."
+                    : "";
+    data["sel"] = sel;
+    return data;
+  }
+
+  /// Declare, change or delete a table: an edit of the candidate.
+  auto DeclareTable(const crow::request& req) -> crow::response {
+    const auto who = WhoOf(req);
+    if (!MayChange(who.role)) {
+      return Failed("your role may look and may not change anything", 403);
+    }
+    const auto body = BodyJson(req);
+    const auto op = Field(body, "op");
+    const auto text = changes_.Text(who.user);
+    const auto kinds = TableKindNames();
+    const auto decl = TableFromForm(body);
+    std::expected<BuilderEdit, std::string> edit =
+        std::unexpected(std::string("what should be done to the table?"));
+    if (op == "add") {
+      edit = AddTable(text, decl, kinds);
+    } else if (op == "replace") {
+      edit = ReplaceTable(text, decl.name, decl, kinds);
+    } else if (op == "remove") {
+      edit = RemoveTable(text, decl.name);
+    }
+    if (!edit) return Failed(edit.error());
+    if (!edit->summary.empty()) {
+      const auto saved = changes_.Save(who, edit->document, edit->summary);
+      if (!saved) return Failed(saved.error());
+    }
+    return Done(op == "remove" ? std::string("/policy/tables")
+                               : "/policy/tables?table=" + decl.name);
+  }
+
+  /// Add, remove, replace, reload or forget entries: fd does it at
+  /// once, on the running policy. No candidate, no confirm window.
+  auto WriteEntries(const crow::request& req) -> crow::response {
+    const auto who = WhoOf(req);
+    if (!MayChange(who.role)) {
+      return Failed("your role may look and may not change anything", 403);
+    }
+    const auto body = BodyJson(req);
+    const auto op = Field(body, "op");
+    const auto table = Field(body, "table");
+    const auto row = LoadedTable(table, false);
+    if (!row.is_object()) {
+      return Failed(std::format(
+          "table {} is not in the running policy: there is nothing to "
+          "write to until the policy that declares it is applied",
+          table));
+    }
+    const auto kind = row.value("kind", "");
+    const bool learned = row.value("lifetime", "") == "learned";
+    f::Cmd cmd = f::Cmd::kTableAdd;
+    if (op == "add") {
+      cmd = f::Cmd::kTableAdd;
+    } else if (op == "remove") {
+      cmd = f::Cmd::kTableDel;
+    } else if (op == "replace") {
+      cmd = f::Cmd::kTableReplace;
+    } else if (op == "reload") {
+      cmd = f::Cmd::kTableReload;
+    } else if (op == "forget") {
+      cmd = f::Cmd::kTableForget;
+    } else {
+      return Failed("what should be done to the entries?");
+    }
+    if (learned != (op == "forget")) {
+      return Failed(learned ? "rules write this table: an entry can only "
+                              "be forgotten"
+                            : "forgetting is for a table rules write; "
+                              "remove the entry instead");
+    }
+    json parsed = {{"accepted", json::array()}, {"refused", json::array()}};
+    if (op != "reload") {
+      const auto pasted = Field(body, "text");
+      if (pasted.size() > 4 * 1024 * 1024) {
+        return Failed("more than 4 MiB of entries is not a list to paste");
+      }
+      parsed = ParseEntries(kind, pasted);
+      const auto n_refused = parsed["refused"].size();
+      // Replacing with part of a list would delete what the refused
+      // lines were meant to keep: all of it or none.
+      if (op == "replace" && n_refused > 0) {
+        return JsonReply(
+            {{"ok", false},
+             {"error", std::format("{} line(s) are not entries of a {} "
+                                   "table, so nothing was replaced",
+                                   n_refused, kind)},
+             {"refused", parsed["refused"]}});
+      }
+      if (parsed["accepted"].empty() && op != "replace") {
+        return JsonReply(
+            {{"ok", false},
+             {"error", n_refused > 0
+                           ? std::format("none of the {} line(s) is an "
+                                         "entry of a {} table",
+                                         n_refused, kind)
+                           : std::string("there is no entry in that")},
+             {"refused", parsed["refused"]}});
+      }
+    }
+    json payload = {{"table", table}};
+    if (op != "reload") payload["entries"] = parsed["accepted"];
+    if (op == "replace" && Field(body, "force") == "true") {
+      payload["force"] = true;
+    }
+    const auto reply = AskDaemon(cfg_.fd_socket, cmd, payload.dump(), 10000);
+    if (!reply.ok) return Failed(reply.error);
+    if (reply.body.is_object() && reply.body.contains("error")) {
+      return JsonReply({{"ok", false},
+                        {"error", "fd refused: " +
+                                      reply.body.value("error", "")},
+                        {"refused", parsed["refused"]}});
+    }
+    const auto n = parsed["accepted"].size();
+    std::string sample;
+    for (size_t i = 0; i < n && i < 3; ++i) {
+      sample += (sample.empty() ? "" : ", ") +
+                parsed["accepted"][i].get<std::string>();
+    }
+    if (n > 3) sample += ", ...";
+    changes_.Record(
+        who, "table " + op,
+        op == "reload" ? table + ": re-read from its source"
+                       : std::format("{}: {} entr{} ({})", table, n,
+                                     n == 1 ? "y" : "ies", sample));
+    return JsonReply({{"ok", true},
+                      {"op", op},
+                      {"table", table},
+                      {"accepted", n},
+                      {"refused", parsed["refused"]},
+                      {"fd", reply.body}});
+  }
+
+  auto EditorData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    auto data = PolicyCommon(req);
+    const auto cand = changes_.Candidate(who.user);
+    data["text"] = cand.value("text", "");
+    data["tests_json"] = cand.value("tests", json::array()).dump();
+    data["test_count"] = cand.value("tests", json::array()).size();
+    data["line"] = Param(req, "line");
+    return data;
+  }
+
+  /// The five steps of a change, as far as it has come.
+  static auto Steps(const json& candidate, const json& check,
+                    const json& test, const json& change) -> json {
+    auto step = [](int n, const char* title, std::string note,
+                   const char* state) {
+      return json{{"n", n}, {"title", title}, {"note", std::move(note)},
+                  {"state", state}};
+    };
+    json out = json::array();
+    const auto edits = candidate.is_object()
+                           ? candidate.value("edit_count", size_t{0})
+                           : change.value("edits", json::array()).size();
+    out.push_back(step(1, "Candidate",
+                       std::format("{} edit{}", edits, edits == 1 ? "" : "s"),
+                       "done"));
+    const bool compiles = check.value("ok", false);
+    out.push_back(step(2, "Check",
+                       compiles ? "fwl check ok"
+                                : std::format("{} problem(s)",
+                                              check.value("diagnostics",
+                                                          json::array())
+                                                  .size()),
+                       compiles ? "done" : "fail"));
+    const auto ts = test.value("state", "");
+    out.push_back(step(
+        3, "Test",
+        ts == "none"      ? "the policy has no tests"
+        : ts == "skipped" ? "not run: it does not compile"
+                          : std::format("{} of {} pass",
+                                        test.value("passed", 0),
+                                        test.value("total", 0)),
+        ts == "pass" ? "done" : (ts == "none" ? "none"
+                                 : (ts == "skipped" ? "todo" : "fail"))));
+    const auto state = change.is_object() ? change.value("state", "") : "";
+    out.push_back(step(
+        4, "Apply",
+        state.empty() ? "not yet"
+                      : "at " + TimeOfDay(change.value("applied_s",
+                                                       int64_t{0})),
+        state.empty() ? "todo" : "done"));
+    out.push_back(step(
+        5, "Confirm",
+        state == "unconfirmed"
+            ? "reverts by itself at " +
+                  TimeOfDay(change.value("deadline_s", int64_t{0}))
+        : state == "confirmed"
+            ? "by " + change.value("ended_by", std::string())
+        : state == "reverted"
+            ? "reverted by " + change.value("ended_by", std::string())
+        : state == "expired" ? "not confirmed: reverted by itself"
+                             : "not yet",
+        state == "unconfirmed" ? "wait"
+        : state == "confirmed" ? "done"
+        : state.empty()        ? "todo"
+                               : "fail"));
+    return out;
+  }
+
+  auto ReviewData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    auto data = PolicyCommon(req);
+    auto review = changes_.Review(who);
+    review["candidate"].erase("text");
+    data["steps"] = Steps(data["candidate"], review["check"],
+                          review["test"], json(nullptr));
+    data["diff"] = review["diff"];
+    data["check"] = review["check"];
+    data["test"] = review["test"];
+    data["can_apply"] = review["can_apply"];
+    data["why_not"] = review["why_not"];
+    data["stale"] = review["candidate"].value("stale", false);
+    data["dirty"] = review["candidate"].value("dirty", false);
+    data["edits"] = review["candidate"].value("edits", json::array());
+    return data;
+  }
+
+  /// A change-log entry as a table row.
+  auto LogRow(const json& e) const -> json {
+    const auto action = e.value("action", "");
+    const char* state = action == "confirmed"                       ? "good"
+                        : action == "applied" || action == "extended" ? "warn"
+                        : action == "reverted" || action == "expired" ? "warn"
+                                                                      : "info";
+    return {{"when", TimeOfDay(e.value("when_s", int64_t{0})).substr(0, 5)},
+            {"who", e.value("who", "")},
+            {"from", e.value("from", "")},
+            {"action", action},
+            {"state", state},
+            {"summary", e.value("summary", "")},
+            {"id", e.value("id", "")}};
+  }
+
+  auto ChangesData(const crow::request& req) -> json {
+    auto data = PolicyCommon(req);
+    json rows = json::array();
+    for (const auto& e : changes_.Log(200)) rows.push_back(LogRow(e));
+    data["rows"] = std::move(rows);
+    const auto pending = changes_.Pending();
+    data["pending_id"] =
+        pending.is_object() ? pending.value("id", "") : std::string();
+    return data;
+  }
+
+  auto ChangeData(const crow::request& req, const std::string& id) -> json {
+    auto change = changes_.Change(id);
+    if (change.is_null()) return nullptr;
+    auto data = PolicyCommon(req);
+    const auto state = change.value("state", "");
+    const auto applied = change.value("applied_s", int64_t{0});
+    const auto deadline = change.value("deadline_s", int64_t{0});
+    data["id"] = id;
+    data["state"] = state;
+    data["unconfirmed"] = state == "unconfirmed";
+    data["summary"] = change.value("summary", "");
+    data["steps"] = Steps(json(nullptr), change.value("check", json::object()),
+                          change.value("test", json::object()), change);
+    data["diff"] = change["diff"];
+    data["test"] = change.value("test", json::object());
+    const auto left = std::max<int64_t>(
+        0, state == "unconfirmed" ? PendingLeft(change) : deadline - NowS());
+    data["left"] = std::format("{}:{:02}", left / 60, left % 60);
+    data["impact"] = state == "unconfirmed" || state == "confirmed"
+                         ? console_.Impact(
+                               change.value("baseline", json::object()),
+                               applied)
+                         : json::array();
+    // You are reading this, so the change did not cut you off.
+    data["session"] = std::format("alive: this page was just served to {}",
+                                  req.remote_ip_address);
+    json meta = json::array();
+    auto kv = [&meta](const char* k, std::string v) {
+      meta.push_back({{"k", k}, {"v", std::move(v)}});
+    };
+    kv("id", id);
+    kv("by", std::format("{}, from {}", change.value("user", ""),
+                         change.value("from", "")));
+    kv("applied", TimeOfDay(applied));
+    kv("file", std::format("{} {} → {}", data.value("file", ""),
+                           change.value("before_sha", "").substr(0, 7),
+                           change.value("after_sha", "").substr(0, 7)));
+    kv("lines", std::format("+{} −{}", change.value("added", 0),
+                            change.value("removed", 0)));
+    kv("reverts to", "bundle " + change.value("revert_to", std::string()));
+    kv("state", state + (change.value("note", "").empty()
+                             ? ""
+                             : " (" + change.value("note", "") + ")"));
+    data["meta"] = std::move(meta);
+    json events = json::array();
+    for (const auto& e : change.value("events", json::array())) {
+      events.push_back({{"when", TimeOfDay(e.value("when_s", int64_t{0}))},
+                        {"who", e.value("who", "")},
+                        {"what", e.value("what", "")}});
+    }
+    if (change.contains("ended_s")) {
+      events.push_back(
+          {{"when", TimeOfDay(change.value("ended_s", int64_t{0}))},
+           {"who", change.value("ended_by", "")},
+           {"what", state}});
+    }
+    data["events"] = std::move(events);
+    data["edits"] = change.value("edits", json::array());
+    data["window_min"] = change.value("window_s", 300) / 60;
+    return data;
+  }
+
+  /// What can be done about a drop from where it is shown, and which
+  /// of those are immediate.
+  auto DropActions(const crow::request& req, json* data) -> void {
+    auto& d = *data;
+    d["can_act"] = false;
+    d["allow_href"] = "";
+    d["allow_editor_href"] = "";
+    d["can_forget"] = false;
+    if (!d.value("found", false)) return;
+    const auto who = WhoOf(req);
+    if (!MayChange(who.role) || !changes_.Unwritable().empty()) return;
+    d["can_act"] = true;
+    const auto zone = d.value("zone", "");
+    const auto proto = d.value("proto", "");
+    bool in_builder = false;
+    for (const auto& z : BuilderView(changes_.Text(who.user))["zones"]) {
+      in_builder = in_builder || z.value("zone", "") == zone;
+    }
+    if (in_builder && (proto == "tcp" || proto == "udp" || proto == "icmp")) {
+      // A candidate rule, filled in: it goes through check, tests and
+      // confirm like any other.
+      std::string href = std::format(
+          "/policy/rules?zone={}&action=allow&proto={}&src={}", zone, proto,
+          d.value("src", ""));
+      if (proto != "icmp" && d.value("dport", int64_t{0}) != 0) {
+        href += std::format("&ports={}", d.value("dport", int64_t{0}));
+      }
+      href += "&comment=allowed+from+a+drop";
+      d["allow_href"] = href;
+    } else {
+      d["allow_editor_href"] =
+          std::format("/policy/editor?line={}", d.value("line", 0));
+    }
+    d["can_forget"] = !d.value("forget_table", "").empty();
+  }
+
+  auto OverviewData(const crow::request& req) -> json {
+    auto data = console_.Overview(Param(req, "range"));
+    json rows = json::array();
+    for (const auto& e : changes_.Log(8)) rows.push_back(LogRow(e));
+    data["changes"] = std::move(rows);
+    return data;
+  }
 
   /// Publish one live fragment, and say so when it does not go out.
   ///
@@ -654,6 +2175,85 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     }
   }
 
+  /// Ask fd what the console keeps, read the ports' kernel counters,
+  /// and hand both to `Console`. Then publish the classic pages' live
+  /// fragments, if anybody is connected to receive them.
+  void SampleOnce(ui::EventStream* events) {
+    // One at a time: the sampler's thread, and a request that has
+    // just changed the box and will not show a page from before it.
+    std::lock_guard<std::mutex> sampling(sample_mu_);
+    SampleInput in;
+    in.now_s = std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+                   .count();
+    in.mono_s = static_cast<double>(MonoNs()) / 1e9;
+    in.status = ReadDaemonStatus(cfg_.fd_socket);
+    in.zones = AskDaemon(cfg_.fd_socket, f::Cmd::kGetZones);
+    in.counters = AskDaemon(cfg_.fd_socket, f::Cmd::kGetFwlCounters);
+    in.tables = AskDaemon(cfg_.fd_socket, f::Cmd::kTableList);
+    in.endpoints = AskDaemon(cfg_.fd_socket, f::Cmd::kEndpointList);
+    // Incrementally: only what fd numbered after the last one read.
+    in.drops = AskDaemon(
+        cfg_.fd_socket, f::Cmd::kGetDropEvents,
+        json{{"since", console_.DropCursor()}, {"max", 4096}}.dump());
+    const bool reloaded = console_.WantsRules(in.status);
+    if (reloaded) {
+      in.rules = AskDaemon(cfg_.fd_socket, f::Cmd::kGetFwlRules);
+    }
+    // The source file: read again when fd loaded something, when the
+    // file changed, and when it names another file.
+    auto path = console_.SourcePath();
+    if (in.rules && in.rules->ok && in.rules->body.is_object()) {
+      const auto& src = in.rules->body.value("source", json::object());
+      path = src.value("path", std::string());
+    }
+    if (!path.empty()) {
+      std::error_code ec;
+      const auto mtime = std::filesystem::last_write_time(path, ec);
+      if (reloaded || path != source_path_ || ec ||
+          mtime != source_mtime_) {
+        in.source = ReadPolicySource(path);
+        source_path_ = path;
+        source_mtime_ = ec ? std::filesystem::file_time_type{} : mtime;
+      }
+    }
+    if (in.zones.ok) port_names_ = PortNames(in.zones, in.endpoints);
+    for (const auto& name : port_names_) {
+      in.ifaces.push_back(SampleIface(name));
+    }
+
+    const bool watched = events != nullptr && events->SubscriberCount() > 0;
+    FdAnswer zones, counters;
+    if (watched) {
+      zones = in.zones;
+      counters = in.counters;
+    }
+    // The pipeline learns from the same status: which file the policy
+    // is, and whether a window ran out or was confirmed elsewhere.
+    if (in.status.value("connected", false)) {
+      changes_.SetSource(in.status.value("autoreload_source", std::string()));
+    }
+    changes_.Tick(in.status);
+    console_.Ingest(std::move(in));
+    if (!watched) return;
+
+    // Publish even when the daemon refuses or disappears: a live view
+    // that silently keeps showing the last good table is showing
+    // something that is no longer true.
+    Push(events, "fw.zones",
+         {{"zones", DecorateZones(zones.body)},
+          {"zones_empty",
+           UnavailableText(zones, "no zones (single-program mode)")}});
+    Push(events, "fw.counters", CountersView(counters));
+    Push(events, "fw.policy", PolicyView(zones, counters));
+    auto rules = AskDaemon(cfg_.fd_socket, f::Cmd::kGetFwlRules);
+    // Wrapped under `rules`, the same shape the /policy route gives
+    // the template. Published bare it rendered nothing and every tick
+    // logged a failed live update — which is exactly what that log
+    // line exists for.
+    Push(events, "fw.rules", json{{"rules", PolicyRulesView(rules)}});
+  }
+
   void StartSampler(ui::EventStream* events) {
     sampler_ = std::jthread(
         [this, events](std::stop_token) {
@@ -662,52 +2262,22 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
             std::chrono::milliseconds(
                 cfg_.sample_interval_ms));
         if (sampler_stop_.load()) break;
-        // v0.4 zone/NAT/conntrack come from the daemon, independent of
-        // whether the pinned rule maps are open.
-        // Publish even when the daemon refuses or disappears: a live
-        // view that silently keeps showing the last good table is
-        // showing something that is no longer true.
-        auto zones = AskDaemon(cfg_.fd_socket, f::Cmd::kGetZones);
-        Push(events, "fw.zones",
-             {{"zones", DecorateZones(zones.body)},
-              {"zones_empty",
-               UnavailableText(zones,
-                               "no zones (single-program mode)")}});
-        auto nat = AskDaemon(cfg_.fd_socket, f::Cmd::kGetNat);
-        Push(events, "fw.nat",
-             {{"translations",
-               nat.body.is_object()
-                   ? nat.body.value("translations", json::array())
-                   : json::array()},
-              {"translations_empty",
-               UnavailableText(nat, "no active translations")}});
-        auto ct = AskDaemon(cfg_.fd_socket, f::Cmd::kGetConntrack);
-        Push(events, "fw.conntrack",
-             {{"conntrack", DecorateConntrack(ct.body)},
-              {"conntrack_empty",
-               UnavailableText(ct, "no tracked connections")}});
-        // Counters and the loaded policy, from the same tick. Both
-        // fragments are published whatever fd answered — a live table
-        // that stops updating when the daemon goes away keeps showing
-        // numbers that were true a minute ago, which is the one thing
-        // a live view must never do.
-        auto counters =
-            AskDaemon(cfg_.fd_socket, f::Cmd::kGetFwlCounters);
-        Push(events, "fw.counters", CountersView(counters));
-        Push(events, "fw.policy", PolicyView(zones, counters));
-        auto rules = AskDaemon(cfg_.fd_socket, f::Cmd::kGetFwlRules);
-        // Wrapped under `rules`, the same shape the /policy route
-        // gives the template. Published bare it rendered nothing and
-        // every tick logged a failed live update — which is exactly
-        // what that log line exists for.
-        Push(events, "fw.rules", json{{"rules",
-                                       PolicyRulesView(rules)}});
+        SampleOnce(events);
       }
     });
   }
+
+  // The ports last known to be filtered: fd going away does not make
+  // the interfaces stop counting.
+  std::vector<std::string> port_names_;
 };
 
 }  // namespace
+
+auto FwLoginInfo(const ui::ProductUiAdapter& adapter) -> json {
+  const auto* fw = dynamic_cast<const FwUiAdapter*>(&adapter);
+  return fw != nullptr ? fw->LoginInfo() : json::object();
+}
 
 auto NewFwUiAdapter(FwUiConfig cfg)
     -> std::unique_ptr<ui::ProductUiAdapter> {

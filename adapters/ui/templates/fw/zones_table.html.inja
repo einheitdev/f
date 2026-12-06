@@ -8,6 +8,9 @@
       <th>mode</th>
       <th>redirects to</th>
       <th>masq</th>
+      <th title="Packets the zone's program passed or forwarded since the policy was loaded (stats = on)">allowed</th>
+      <th title="Packets the zone's program dropped since the policy was loaded (stats = on)">dropped</th>
+      <th title="Whether the zone records its drops (drop_events), and at most how many a second for the box">drop events</th>
     </tr>
   </thead>
   <tbody>
@@ -19,6 +22,9 @@
       <td><span class="badge badge-{{ z.mode_semantic }}">{{ z.xdp_mode }}</span></td>
       <td>{{ z.redirects_str }}</td>
       <td><span class="badge badge-{{ z.masq_semantic }}">{{ z.masq_str }}</span></td>
+      <td class="mono"{% if not z.counts %} title="zone {{ z.zone }} = [...] { stats = on } turns counting on"{% endif %}>{{ z.allowed_str }}</td>
+      <td class="mono">{{ z.dropped_str }}</td>
+      <td><span class="badge badge-{{ z.events_semantic }}">{{ z.events_str }}</span></td>
     </tr>
 {% endfor %}
   </tbody>

@@ -78,6 +78,10 @@ auto main(int argc, char** argv) -> int {
   int sample_ms = 1000;
   std::string templates_dir;
   std::string assets_dir;
+  std::string brand_dir;
+  std::string state_dir = "/var/lib/f/ui";
+  std::string policy_state_dir = "/var/lib/f/policy";
+  std::string fwl_path = "/usr/bin/fwl";
   std::string theme_name = "psychotropic";
 
   app.add_option("--bind", bind, "Bind address");
@@ -102,6 +106,14 @@ auto main(int argc, char** argv) -> int {
                  "Override templates root");
   app.add_option("--assets", assets_dir,
                  "Override assets directory");
+  app.add_option("--brand-assets", brand_dir,
+                 "Override the directory of logos served at /brand");
+  app.add_option("--state-dir", state_dir,
+                 "The dashboard's own state: policy candidates, the "
+                 "pending change, the change log");
+  app.add_option("--policy-state-dir", policy_state_dir,
+                 "Where einheit-f keeps its configure lock");
+  app.add_option("--fwl", fwl_path, "The FWL compiler");
   app.add_option("--theme", theme_name,
                  "Color theme name");
 
@@ -114,6 +126,10 @@ auto main(int argc, char** argv) -> int {
   einheit::adapters::fw::FwUiConfig ucfg;
   ucfg.fd_socket = fd_socket;
   ucfg.sample_interval_ms = sample_ms;
+  ucfg.assets_dir = brand_dir;
+  ucfg.state_dir = state_dir;
+  ucfg.policy_state_dir = policy_state_dir;
+  ucfg.fwl_path = fwl_path;
   auto adapter =
       einheit::adapters::fw::NewFwUiAdapter(
           std::move(ucfg));
@@ -163,8 +179,25 @@ auto main(int argc, char** argv) -> int {
   gcfg.secure_cookie = !tls_cert.empty() && !tls_key.empty();
   // What the login and setup pages load, and nothing else. Neither
   // carries any firewall state.
-  gcfg.public_paths = {"/assets/base.css", "/theme.css"};
+  gcfg.public_paths = {
+      "/assets/console/console.css",
+      "/assets/console/fonts/IBMPlexSans-400-normal.woff2",
+      "/assets/console/fonts/IBMPlexSans-500-normal.woff2",
+      "/assets/console/fonts/IBMPlexSans-600-normal.woff2",
+      "/assets/console/fonts/IBMPlexMono-400-normal.woff2",
+      "/assets/console/fonts/IBMPlexMono-500-normal.woff2",
+      "/assets/console/icons.svg",
+      "/brand/lockup-dark.svg",
+      "/brand/lockup-light.svg",
+      "/brand/favicon-32.png",
+  };
   gcfg.setup_command = "sudo einheit-f set ui user <name> role admin";
+  // The host name, the version and one line of state, for the login
+  // page: what an operator should see before logging in, and nothing
+  // a stranger should learn.
+  gcfg.page_extra = [raw = adapter.get()] {
+    return einheit::adapters::fw::FwLoginInfo(*raw);
+  };
   einheit::ui::auth::InstallAuth(crow_app, authn, &engine, gcfg);
   if (authn.State() != einheit::ui::auth::DirectoryState::Ready) {
     spdlog::warn("no usable web UI account in {}: serving only the setup "
@@ -205,6 +238,10 @@ auto main(int argc, char** argv) -> int {
       .events = &events,
   };
   adapter->Mount(ctx);
+
+  // Last, after every route: a path nothing serves passes the login
+  // check like any other, so only a logged-in caller is told 404.
+  einheit::ui::auth::InstallNotFound(crow_app, &engine);
 
   if (auto r = einheit::ui::Run(crow_app, scfg); !r) {
     std::cerr << std::format("server: {}\n",

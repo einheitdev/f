@@ -1,0 +1,8 @@
+<div class="c-steps">
+{% for s in steps %}
+  <div class="c-step" data-state="{{ s.state }}" data-step="{{ s.title }}">
+    <span class="c-step-mark"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#{% if s.state == "done" %}check{% else if s.state == "fail" %}close{% else if s.state == "wait" %}clock{% else %}dots{% endif %}"/></svg></span>
+    <span class="c-step-text"><span class="c-step-title">{{ s.n }}. {{ s.title }}</span><span class="c-step-note" title="{{ s.note }}">{{ s.note }}</span></span>
+  </div>
+{% endfor %}
+</div>

@@ -72,6 +72,28 @@ foreach(test_source ${test_sources})
   endif()
 endforeach()
 
+# The editor's FWL vocabulary is generated from fwl itself; this checks
+# the generator against the compiler's own lists.
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_FOUND)
+  add_test(NAME UiFwlVocabulary
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/ui/check_fwl_vocab.py
+            ${PROJECT_SOURCE_DIR})
+  # The browser test's own bounds: memory, time, buffers (bounded.py).
+  add_test(NAME UiE2eBounds
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/ui/test_bounded.py)
+  # The console never opens the browser's own confirm, prompt or alert.
+  add_test(NAME UiNoNativeDialogs
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/ui/check_no_native_dialogs.py
+            ${PROJECT_SOURCE_DIR}/adapters/ui/assets
+            ${PROJECT_SOURCE_DIR}/adapters/ui/templates
+            ${F_UI_SOURCE_DIR}/assets/console
+            ${F_UI_SOURCE_DIR}/templates)
+endif()
+
 # The page test renders the real .inja files, so it needs the template
 # engine and the directory the adapter ships. A view model that keeps
 # the four kinds of empty apart and a template that draws all four as
@@ -80,6 +102,7 @@ if(TARGET test_ui_pages)
   target_link_libraries(test_ui_pages PRIVATE ui_render)
   target_compile_definitions(test_ui_pages PRIVATE
     FW_TEMPLATES_DIR="${PROJECT_SOURCE_DIR}/adapters/ui/templates"
+    FW_FRAMEWORK_TEMPLATES_DIR="${F_UI_SOURCE_DIR}/templates"
   )
 endif()
 

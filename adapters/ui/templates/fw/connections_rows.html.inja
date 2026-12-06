@@ -1,0 +1,14 @@
+{% if length(rows) == 0 %}
+{% include "fw/rows_empty" %}
+{% else %}
+<table class="c-table">
+  <colgroup><col style="width: 62px"><col><col><col style="width: 112px"><col style="width: 88px"><col style="width: 84px"><col style="width: 60px"></colgroup>
+  <thead><tr><th>Proto</th><th>Source</th><th>Destination</th><th>State</th><th>Delivered</th><th class="c-right">Packets</th><th class="c-right">Idle</th></tr></thead>
+  <tbody>
+{% for r in rows %}
+    <tr data-row="{{ r.id }}" data-title="{{ r.title }}" data-raw="{{ r.raw }}"><td>{{ r.proto }}</td><td>{{ r.src }}</td><td>{{ r.dst }}</td><td><span class="c-pill" data-state="{{ r.state_class }}">{{ r.state }}</span></td><td>{{ r.delivered }}</td><td class="c-right">{{ r.packets }}</td><td class="c-right">{{ r.idle }}</td></tr>
+{% endfor %}
+  </tbody>
+</table>
+{% endif %}
+<div class="c-panel-foot c-foot-sticky">{{ foot }}</div>

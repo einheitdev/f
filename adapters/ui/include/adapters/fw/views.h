@@ -40,14 +40,6 @@ struct FdAnswer {
   nlohmann::json body;
 };
 
-/// Why `fd_socket` cannot be answering, decided without asking it, or
-/// "" when it might be. An `ipc://` path with no socket file behind it
-/// means fd is not running: a ZMQ connect to it does not fail, it waits
-/// out the receive timeout, and every page made several such calls in a
-/// row -- five seconds for the dashboard with fd down. The CLI already
-/// answers this case at once; the UI now does the same.
-auto UnreachableBeforeAsking(std::string_view fd_socket) -> std::string;
-
 /// The message a view shows instead of a table: never a claim that the
 /// thing is empty when the truth is that we could not read it.
 auto UnavailableText(const FdAnswer& answer,

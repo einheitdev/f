@@ -1,0 +1,41 @@
+{# Overview: is it working, and what is it doing. The cells, the bars
+   and the three tables are re-fetched as fragments (fw/overview_*);
+   the plot draws itself from /api/plot. Every value is one fd
+   reported or the kernel counted: see console.h for what is not
+   shown because nothing measures it. #}
+<div class="c-toolbar">
+  <span class="c-title">Overview</span>
+  <div class="c-seg" data-seg="range" data-default="1h" role="group" aria-label="Time range">
+    <button type="button" data-value="15m">15m</button>
+    <button type="button" data-value="1h">1h</button>
+    <button type="button" data-value="6h">6h</button>
+    <button type="button" data-value="24h">24h</button>
+  </div>
+  <span class="c-live"><span class="c-dot" data-state="live"></span>live</span>
+</div>
+<div class="c-content">
+  <div class="c-cells" id="ov-cells" data-poll="/overview/part?part=cells" data-poll-ms="2000">
+{% include "fw/overview_cells" %}
+  </div>
+  <div class="c-row c-row-plot">
+    <section class="c-panel c-f7" aria-label="Throughput">
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#chart"/></svg><span>Throughput</span>
+        <span class="c-panel-tools">{% if counting %}what the zones allowed and dropped{% else %}received on the filtered ports (no zone counts verdicts), and drops recorded{% endif %}</span>
+      </div>
+      <div class="c-panel-body">
+        <div class="c-plot" id="ov-plot" data-plot-url="/api/plot?which=throughput" data-plot-ms="2000" data-height="196">
+          <div class="c-plot-legend"></div>
+          <div class="c-plot-area"><div class="c-plot-empty" hidden>no samples yet</div></div>
+          <div class="c-sr"><table class="c-plot-table"></table></div>
+        </div>
+      </div>
+    </section>
+    <section class="c-panel c-f5" id="ov-byrule" data-poll="/overview/part?part=byrule" data-poll-ms="2000">
+{% include "fw/overview_byrule" %}
+    </section>
+  </div>
+  <div class="c-row c-row-fill c-row-three" id="ov-bottom" data-poll="/overview/part?part=bottom" data-poll-ms="2000">
+{% include "fw/overview_bottom" %}
+  </div>
+</div>

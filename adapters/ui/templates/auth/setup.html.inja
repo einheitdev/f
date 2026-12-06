@@ -1,0 +1,60 @@
+{# What a box with no dashboard account serves, in the console's
+   identity. There is no form here on purpose: the first account is
+   made on the box, by someone who is already root on it. #}
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <meta name="referrer" content="same-origin">
+  {# The theme chosen in the dashboard, and without one the system's. #}
+  <script>
+    (function () {
+      var t = null;
+      try { t = localStorage.getItem("einheit:theme"); } catch (e) { t = null; }
+      if (t !== "light" && t !== "dark") {
+        t = window.matchMedia &&
+            window.matchMedia("(prefers-color-scheme: light)").matches
+                ? "light" : "dark";
+      }
+      document.documentElement.dataset.theme = t;
+    })();
+  </script>
+  <title>No account yet{% if exists("host") %} · {{ host }}{% endif %}</title>
+  <link rel="icon" href="/brand/favicon-32.png">
+  <link rel="stylesheet" href="/assets/console/console.css">
+</head>
+<body class="c-auth">
+  <header class="c-auth-head">
+    <div class="c-logo">
+      <img class="c-logo-dark" src="/brand/lockup-dark.svg" alt="einheit f">
+      <img class="c-logo-light" src="/brand/lockup-light.svg" alt="einheit f">
+    </div>
+    <div class="c-auth-where">einheit f{% if exists("host") %} on <b>{{ host }}</b>{% endif %}</div>
+{% if exists("state_text") %}{% if state_text != "" %}
+    <div class="c-auth-state" role="status"><span class="c-dot" data-state="bad"></span>{{ state_text }}</div>
+{% endif %}{% endif %}
+  </header>
+  <main class="c-auth-card">
+{% if unreadable %}
+    <h1>The account file cannot be read</h1>
+    <div class="c-auth-msg" role="alert">
+      <svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#alert"/></svg>
+      <span>{{ detail }}</span>
+    </div>
+    <p style="margin-top: 12px">Nothing is served until it can. Recreate the account on the box, as root:</p>
+    <pre>{{ command }}</pre>
+{% else %}
+    <h1>Create the first account</h1>
+    <p class="c-auth-sub">This dashboard has no default login. It shows nothing until an administrator exists.</p>
+    <ol class="c-auth-steps">
+      <li>On the box, as root, run:<pre>{{ command }}</pre></li>
+      <li>Choose a password when asked: {% if exists("password_rule") %}{{ password_rule }}{% else %}10 characters or more{% endif %}. It is stored as an argon2id hash.</li>
+      <li>Reload this page and log in.</li>
+    </ol>
+{% endif %}
+  </main>
+  <footer class="c-auth-foot">{% if exists("version") %}{{ version }}{% endif %}</footer>
+</body>
+</html>

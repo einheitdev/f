@@ -16,8 +16,11 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include "adapters/fw/console.h"
+#include "adapters/fw/policy_builder.h"
 #include "adapters/fw/views.h"
 #include "einheit/ui/render/template_engine.h"
+#include "support/ui_console_fixture.h"
 
 namespace einheit::adapters::fw {
 namespace {
@@ -309,36 +312,825 @@ TEST(PolicyPage, AnUnstatedDefaultNamesTheFallThrough) {
   EXPECT_NE(html.find("falls through to ALLOW"), std::string::npos);
 }
 
-TEST(DashboardPage, TheCountersRowIsAMeasurementAndSaysWhichKind) {
-  auto row = [](const FdAnswer& a) {
-    return RenderFragment(
-        "fw/dashboard",
-        json{{"daemon", {{"connected", true}}},
-             {"iface_count", 1},
-             {"attached_count", 1},
-             {"datapath_armed", true},
-             {"datapath_semantic", "good"},
-             {"zone_count", 1},
-             {"conntrack_count", 0},
-             {"nat_count", 0},
-             {"has_masq", false},
-             {"masq_source", ""},
-             {"counters", CountersSummary(a)}});
+// -- The console pages -------------------------------------------------
+//
+// `test_ui_console.cc` proves what `Console` decides. These prove the
+// templates draw it: the real `.inja` files, the real engine, and the
+// framework's console layout around them.
+
+constexpr int64_t kT0 = 1'796'576'000;
+
+auto ConsoleEngine() -> ui::render::TemplateEngine {
+  ui::render::TemplateEngineConfig cfg;
+  cfg.search_paths = {FW_TEMPLATES_DIR, FW_FRAMEWORK_TEMPLATES_DIR};
+  return ui::render::TemplateEngine(std::move(cfg));
+}
+
+auto RenderWith(const ui::render::TemplateEngine& eng,
+                const std::string& name, const json& ctx) -> std::string {
+  auto r = eng.Render(name, ctx);
+  EXPECT_TRUE(r.has_value())
+      << name << ": "
+      << (r.has_value() ? std::string{} : r.error().message);
+  return r.value_or(std::string{});
+}
+
+auto Has(const std::string& html, const std::string& what) -> bool {
+  return html.find(what) != std::string::npos;
+}
+
+// Show `c` a healthy box and two drops.
+auto Sample(Console* c) -> void {
+  c->Ingest(fixture::FirstTick(kT0));
+  auto in = fixture::Tick(kT0 + 1);
+  in.drops = fixture::Ok(fixture::Drops(
+      json::array(
+          {fixture::Event(1, kT0 + 1, "10.9.1.2", 22,
+                          "drop if pkt.proto == tcp and pkt.dst_port == 22",
+                          14),
+           fixture::Event(2, kT0 + 1, "10.9.1.7", 9999, "default drop",
+                          15)}),
+      2, 2));
+  c->Ingest(std::move(in));
+}
+
+TEST(ConsoleLayout, TheShellRendersAroundAnyPage) {
+  const auto eng = ConsoleEngine();
+  Console c(ConsoleConfig{.hostname = "fw-edge-01"});
+  Sample(&c);
+  const json ctx = {
+      {"meta",
+       {{"title", "Overview"},
+        {"active", "overview"},
+        {"section", "overview"},
+        {"crumbs", {"box", "overview"}},
+        {"user", "karl"},
+        {"role", "viewer"},
+        {"csrf", "tok123"},
+        {"console", c.Shell("karl", NavRole::kViewer)}}},
+      {"data", json::object()}};
+  const auto html = RenderWith(eng, "console", ctx);
+  // The five sections, the node, the status bar, the logout form with
+  // its CSRF token, both logos.
+  for (const char* want :
+       {"data-nav=\"Overview\"", "data-nav=\"Traffic \u203a Drops\"",
+        "data-nav=\"Policy \u203a Rules\"", "data-nav=\"Network\"",
+        "data-nav=\"System\"", "fw-edge-01", "fd connected",
+        "armed 3/3 ports", "policy rules.fw f6bab8f in sync",
+        "f 0.15.1", "in memory", "/brand/lockup-dark.svg",
+        "/brand/lockup-light.svg", "action=\"/logout\"",
+        "name=\"csrf\" value=\"tok123\"",
+        "name=\"csrf-token\" content=\"tok123\"", "data-key=\"t\"",
+        "<!--EINHEIT_BODY-->", "data-live-url=\"/shell/live\""}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  // This page is the current one, and its section's sub-items carry
+  // their counts.
+  EXPECT_TRUE(Has(html, "data-key=\"o\" title=\"Overview (g o)\" "
+                        "aria-current=\"page\""));
+  EXPECT_TRUE(Has(html, "data-live=\"n_conns\">5<"));
+  // No pending bar on a box with nothing unconfirmed.
+  EXPECT_TRUE(Has(html, "data-live-show=\"pending\" hidden"));
+  // A page of its own brings no HTMX and no socket.
+  EXPECT_FALSE(Has(html, "htmx.min.js"));
+  EXPECT_FALSE(Has(html, "ws-connect"));
+}
+
+TEST(ConsoleLayout, AClassicPageGetsAToolbarItsSocketAndNoCrumbsNeeded) {
+  const auto eng = ConsoleEngine();
+  Console c(ConsoleConfig{});
+  c.Ingest(fixture::DownTick(kT0));
+  // What RenderError gives the layout: no section, no crumbs.
+  const json ctx = {
+      {"meta",
+       {{"title", "Zones"},
+        {"active", ""},
+        {"user", ""},
+        {"role", ""},
+        {"csrf", ""},
+        {"wrap", true},
+        {"htmx", true},
+        {"console", c.Shell("", NavRole::kViewer)}}},
+      {"data", json::object()}};
+  const auto html = RenderWith(eng, "console", ctx);
+  EXPECT_TRUE(Has(html, "<span class=\"c-title\">Zones</span>"));
+  EXPECT_TRUE(Has(html, "c-content c-legacy"));
+  EXPECT_TRUE(Has(html, "ws-connect=\"/events\""));
+  EXPECT_TRUE(Has(html, "htmx.min.js"));
+  // fd is gone: the bar says why, and nobody is offered a logout.
+  EXPECT_TRUE(Has(html, "fd not connected: fd is not running"));
+  EXPECT_FALSE(Has(html, "action=\"/logout\""));
+}
+
+TEST(ConsoleLayout, AnUnconfirmedPolicyHasItsBar) {
+  const auto eng = ConsoleEngine();
+  Console c(ConsoleConfig{});
+  auto in = fixture::FirstTick(kT0);
+  in.status["policy_unconfirmed"] = true;
+  in.status["policy_pending"] = "v2";
+  in.status["policy_revert_to"] = "v1";
+  in.status["policy_revert_in_s"] = 61;
+  c.Ingest(std::move(in));
+  const json ctx = {{"meta",
+                     {{"title", "x"}, {"active", ""}, {"user", "a"},
+                      {"role", "admin"}, {"csrf", "t"},
+                      {"console", c.Shell("a", NavRole::kAdmin)}}},
+                    {"data", json::object()}};
+  const auto html = RenderWith(eng, "console", ctx);
+  EXPECT_TRUE(Has(html, "UNCONFIRMED"));
+  EXPECT_TRUE(Has(html, "reverts to v1 in 1:01"));
+  EXPECT_FALSE(Has(html, "data-live-show=\"pending\" hidden"));
+}
+
+TEST(OverviewPage, EveryPanelRendersWhatWasMeasured) {
+  const auto eng = ConsoleEngine();
+  Console c(ConsoleConfig{.hostname = "fw-edge-01"});
+  Sample(&c);
+  // A sparkline needs two points ten seconds apart.
+  c.Ingest(fixture::Tick(kT0 + 11));
+  c.Ingest(fixture::Tick(kT0 + 12));
+  const auto html = RenderWith(eng, "fw/overview", c.Overview("1h"));
+  for (const char* want :
+       {"data-cell=\"Datapath\"", ">Armed<", "data-cell=\"Received\"",
+        "3.0k/s", "<polyline points=", "data-plot-url=\"/api/plot?which="
+        "throughput\"", "Drops by rule", "guests \u00b7 default drop :15",
+        "Top dropped sources", "href=\"/traffic/drops?src=10.9.1.2\"",
+        ">eth0<", ">native<", ">tcx<", "Recent changes", ">reloaded<",
+        "f6bab8f", "data-seg=\"range\"",
+        "data-poll=\"/overview/part?part=cells\""}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  // Each polled region renders alone, as the browser re-fetches it.
+  const auto data = c.Overview("15m");
+  EXPECT_TRUE(Has(RenderWith(eng, "fw/overview_cells", data), "c-cell"));
+  EXPECT_TRUE(Has(RenderWith(eng, "fw/overview_byrule", data), "c-bar"));
+  EXPECT_TRUE(Has(RenderWith(eng, "fw/overview_bottom", data), "c-table"));
+}
+
+TEST(OverviewPage, WithFdGoneThePanelsSayWhyInsteadOfShowingEmptyTables) {
+  const auto eng = ConsoleEngine();
+  Console c(ConsoleConfig{});
+  c.Ingest(fixture::DownTick(kT0));
+  const auto html = RenderWith(eng, "fw/overview", c.Overview("1h"));
+  EXPECT_TRUE(Has(html, ">Unknown<"));
+  EXPECT_TRUE(Has(html, "fd is not answering"));
+  EXPECT_TRUE(Has(html, "cannot read this from fd"));
+  EXPECT_FALSE(Has(html, "<tbody>"));
+}
+
+TEST(DropsPage, RowsCarryWhatTheInspectorAndTheKeysNeed) {
+  const auto eng = ConsoleEngine();
+  Console c(ConsoleConfig{.hostname = "fw-edge-01"});
+  Sample(&c);
+  const auto page = RenderWith(eng, "fw/drops", c.Drops({}));
+  for (const char* want :
+       {"data-poll=\"/traffic/drops/rows\"", "data-keys",
+        "data-inspect-url=\"/traffic/drops/inspect\"", "data-inspector",
+        "data-pause", "data-filter", "data-chips",
+        "data-plot-url=\"/api/plot?which=drops\"",
+        "<tr data-row=\"2\"", "<tr data-row=\"1\"",
+        "10.9.1.2:44334", "10.9.1.1:22",
+        "drop if pkt.proto == tcp and pkt.dst_port == 22 :14",
+        "2 shown of 2 matching, 2 held"}) {
+    EXPECT_TRUE(Has(page, want)) << want;
+  }
+  // Newest first.
+  EXPECT_LT(page.find("data-row=\"2\""), page.find("data-row=\"1\""));
+}
+
+TEST(DropsPage, TheThreeKindsOfEmptyAreThreeDifferentPages) {
+  const auto eng = ConsoleEngine();
+  Console down(ConsoleConfig{});
+  down.Ingest(fixture::DownTick(kT0));
+  Console off(ConsoleConfig{});
+  auto in = fixture::FirstTick(kT0);
+  in.drops = fixture::Ok(
+      fixture::Drops(json::array(), 0, 0, /*enabled=*/false));
+  off.Ingest(std::move(in));
+  Console none(ConsoleConfig{});
+  none.Ingest(fixture::FirstTick(kT0));
+
+  const auto a = RenderWith(eng, "fw/drops_rows", down.Drops({}));
+  const auto b = RenderWith(eng, "fw/drops_rows", off.Drops({}));
+  const auto c = RenderWith(eng, "fw/drops_rows", none.Drops({}));
+  EXPECT_TRUE(Has(a, "data-empty=\"down\""));
+  EXPECT_TRUE(Has(a, "fd is not running"));
+  EXPECT_TRUE(Has(b, "data-empty=\"off\""));
+  EXPECT_TRUE(Has(b, "Drop events are off"));
+  // How to turn them on, in the policy's own words.
+  EXPECT_TRUE(Has(b, "zone wan = [eth0] { drop_events = on }"));
+  EXPECT_TRUE(Has(b, "endpoints guests { drop_events = on }"));
+  EXPECT_TRUE(Has(b, "href=\"/policy/rules\""));
+  EXPECT_TRUE(Has(c, "data-empty=\"none\""));
+  EXPECT_TRUE(Has(c, "No drops"));
+  for (const auto* page : {&a, &b, &c}) {
+    EXPECT_FALSE(Has(*page, "<table")) << *page;
+  }
+  EXPECT_NE(a, b);
+  EXPECT_NE(b, c);
+  EXPECT_NE(a, c);
+}
+
+TEST(DropsPage, TheInspectorExplainsAndTheRuleIsHighlightedNotEscaped) {
+  const auto eng = ConsoleEngine();
+  Console c(ConsoleConfig{.hostname = "fw-edge-01"});
+  Sample(&c);
+  auto data = c.DropInspect(1);
+  const auto code = data["code_html"].get<std::string>();
+  data.erase("code_html");
+  // What the adapter adds for a caller who may not change anything.
+  data["can_act"] = false;
+  const auto bare = RenderWith(eng, "fw/drop_inspect", data);
+  ASSERT_TRUE(Has(bare, "<!--FWL_CODE-->"));
+  const auto html = SpliceRaw(bare, "<!--FWL_CODE-->", code);
+  for (const char* want :
+       {"data-tab=\"explain\"", "data-tab=\"raw\"", ">DROP<",
+        "Dropped by a rule", "<dt>packet</dt>",
+        "<span class=\"e-tok-drop\">drop</span>", "data-mark=\"drop\"",
+        "rules.fw, as loaded (f6bab8f)",
+        "$ einheit-f set rule guests allow tcp 22 from 10.9.1.2",
+        "data-add-chip=\"src=10.9.1.2\"",
+        "&quot;policy_match&quot;: &quot;match&quot;"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  // The raw tab is there and not the one shown first.
+  EXPECT_TRUE(Has(html, "data-tabpanel=\"raw\" hidden"));
+
+  auto gone_data = c.DropInspect(99);
+  gone_data["can_act"] = false;
+  const auto gone = RenderWith(eng, "fw/drop_inspect", gone_data);
+  EXPECT_TRUE(Has(gone, "no longer held"));
+  EXPECT_FALSE(Has(gone, "c-tab"));
+}
+
+TEST(DropsPage, WhatTheNetworkSentIsNeverMarkup) {
+  // A rule text and an endpoint name are the operator's, but the page
+  // must not depend on that.
+  const auto eng = ConsoleEngine();
+  Console c(ConsoleConfig{});
+  c.Ingest(fixture::FirstTick(kT0));
+  auto in = fixture::Tick(kT0 + 1);
+  auto ev = fixture::Event(1, kT0 + 1, "10.9.1.2", 22,
+                           "drop if x # <img src=x onerror=alert(1)>", 14);
+  ev["zone"] = "<script>alert(1)</script>";
+  in.drops = fixture::Ok(fixture::Drops(json::array({ev}), 1, 1));
+  c.Ingest(std::move(in));
+  auto data = c.DropInspect(1);
+  const auto code = data["code_html"].get<std::string>();
+  data.erase("code_html");
+  data["can_act"] = false;
+  const auto html =
+      SpliceRaw(RenderWith(eng, "fw/drop_inspect", data),
+                "<!--FWL_CODE-->", code) +
+      RenderWith(eng, "fw/drops_rows", c.Drops({})) +
+      RenderWith(eng, "fw/overview", c.Overview("1h"));
+  EXPECT_FALSE(Has(html, "<script>alert"));
+  EXPECT_FALSE(Has(html, "<img"));
+}
+
+TEST(TrafficPages, ConnectionsAndNatRenderRowsAndTheirKindsOfEmpty) {
+  const auto eng = ConsoleEngine();
+  Console c(ConsoleConfig{.hostname = "fw-edge-01"});
+  Sample(&c);
+  const auto ct = json::parse(R"([{"proto": "tcp", "src": "172.17.0.3",
+      "dst": "146.75.122.132", "src_port": 47670, "dst_port": 80,
+      "state": "established", "delivered": true, "packets": 402,
+      "last_seen_ns": 5000000000}])");
+  const auto page = RenderWith(
+      eng, "fw/connections",
+      c.Connections(fixture::Ok(ct), {}, 6'000'000'000ULL));
+  for (const char* want :
+       {"data-poll=\"/traffic/connections/rows\"", "data-keys",
+        "172.17.0.3:47670", "146.75.122.132:80", ">established<",
+        "1 shown of 1 matching, 1 tracked",
+        // The raw reply rides on the row, escaped into the attribute.
+        "data-raw=\"{&quot;delivered&quot;:true"}) {
+    EXPECT_TRUE(Has(page, want)) << want;
+  }
+  const auto down = RenderWith(
+      eng, "fw/connections_rows",
+      c.Connections(fixture::Down("fd is not answering"), {}, 0));
+  EXPECT_TRUE(Has(down, "data-empty=\"down\""));
+  EXPECT_FALSE(Has(down, "<table"));
+
+  const auto nat = RenderWith(
+      eng, "fw/nat",
+      c.Nat(fixture::Ok(json{{"translations", json::array()}}), {}));
+  EXPECT_TRUE(Has(nat, "This policy translates nothing"));
+  EXPECT_TRUE(Has(nat, "data-poll=\"/traffic/nat/rows\""));
+}
+
+TEST(SystemPage, Renders) {
+  const auto eng = ConsoleEngine();
+  Console c(ConsoleConfig{.hostname = "fw-edge-01"});
+  Sample(&c);
+  const auto html = RenderWith(eng, "fw/system", c.System("karl", "admin"));
+  EXPECT_TRUE(Has(html, "0.15.1 (c43eb3f6989d, Release)"));
+  EXPECT_TRUE(Has(html, "lost when the dashboard restarts"));
+  EXPECT_TRUE(Has(html, "<dd>karl</dd>"));
+}
+
+// -- The policy pages ----------------------------------------------------
+
+constexpr const char* kCandidate =
+    "table banned { kind = ipv4 max = 65536 ttl = 600 }\n"
+    "zone wan = [eth0]\n"
+    "\n"
+    "@xdp(wan)\n"
+    "count wan_total\n"
+    "drop if pkt.src_ip in banned\n"
+    "allow if conntrack(pkt).state in [established, related]\n"
+    "# Reaching the box to configure it.\n"
+    "allow if pkt.proto == tcp and pkt.dst_port == 22\n"
+    "default drop\n";
+
+// What every policy page is given about the caller and the candidate
+// (ui_adapter.cc, PolicyCommon), for a caller who may change things.
+auto PolicyCommon(bool may_change, bool dirty) -> json {
+  return {{"may_change", may_change},
+          {"role", may_change ? "admin" : "viewer"},
+          {"unwritable", ""},
+          {"read_only_why",
+           may_change ? "" : "Your role (viewer) may look and may not "
+                             "change anything."},
+          {"file", "rules.fw"},
+          {"pending", false},
+          {"candidate",
+           {{"exists", dirty}, {"dirty", dirty}, {"stale", false},
+            {"edit_count", dirty ? 2 : 0},
+            {"edits", json::array()}}}};
+}
+
+// The builder's rows as the route decorates them (RulesData).
+auto RulesPage(bool may_change, bool dirty) -> json {
+  auto data = PolicyCommon(may_change, dirty);
+  auto view = BuilderView(kCandidate);
+  for (auto& z : view["zones"]) {
+    z["selected"] = true;
+    z["count"] = z["rows"].size();
+    const auto obs = ReadZoneObserving(kCandidate, z.value("zone", ""));
+    z["moved"] = 2;
+    z["move_note"] = "Rule 2 moved. fwl test: 3 of 3 pass with the new "
+                     "order.";
+    z["move_state"] = "ok";
+    z["observable"] = obs.editable;
+    z["drop_events"] = obs.drop_events;
+    z["stats"] = obs.stats;
+    for (auto& row : z["rows"]) {
+      const auto& r = row["rule"];
+      const bool editable = row.value("editable", false);
+      row["hits"] = row.value("counter", "").empty() ? "" : "62,630";
+      row["c_proto"] = editable ? r.value("proto", "any") : "";
+      row["c_src"] = editable ? r.value("src", "any") : "";
+      row["c_port"] = editable ? ":" + r.value("ports", "") : "";
+      row["c_limit"] = "";
+      row["rule_json"] = r.dump();
+    }
+  }
+  data["zones"] = view["zones"];
+  data["other_blocks"] =
+      json::array({{{"line", 44}, {"header", "@tc_ingress(guests)"}}});
+  data["zone"] = "wan";
+  data["tables"] = json::array({"banned"});
+  data["kinds_json"] = "[]";
+  data["select"] = "";
+  data["prefill"] = "{}";
+  data["has_prefill"] = false;
+  return data;
+}
+
+TEST(RulesPage, AnAdminGetsRowsAFormAndTheWayToReview) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/rules", RulesPage(true, true));
+  for (const char* want :
+       {"id=\"rules-table\" data-keys", "id=\"rule-form\"",
+        "data-zone=\"wan\"", "name=\"action\"", "name=\"ports\"",
+        "name=\"src_kind\"", "<option value=\"banned\">banned</option>",
+        "id=\"rule-preview\"", "candidate: 2 edits, not applied",
+        "href=\"/policy/review\"", "data-post=\"/policy/discard\"",
+        // A row the form holds carries its values; one it does not is
+        // FWL to be highlighted, and says so to the form.
+        "data-editable=\"true\"", "data-editable=\"false\"",
+        "<code data-fwl>allow if conntrack(pkt).state in [established, "
+        "related]</code>",
+        "data-comment=\"Reaching the box to configure it.\"",
+        "&quot;ports&quot;:&quot;22&quot;", ">62,630<",
+        "data-default=\"true\"", "@tc_ingress(guests)",
+        "href=\"/policy/editor?line=44\"", "aria-current=\"page\">Builder"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  EXPECT_FALSE(Has(html, "data-readonly"));
+  // Every rule but the default has a grip to drag it by, the default
+  // says why it has none, and the row that moved says what the tests
+  // made of it.
+  EXPECT_TRUE(Has(html, "data-grip aria-pressed=\"false\" aria-label=\""
+                        "Move rule 1: "));
+  EXPECT_TRUE(Has(html, "aria-disabled=\"true\" title=\"The zone&#39;s "
+                        "default stays last") ||
+              Has(html, "aria-disabled=\"true\" title=\"The zone's "
+                        "default stays last"));
+  EXPECT_TRUE(Has(html, "data-moved=\"true\""));
+  EXPECT_TRUE(Has(html, "fwl test: 3 of 3 pass with the new order"));
+  EXPECT_TRUE(Has(html, "id=\"rules-live\" aria-live=\"assertive\""));
+  // What the zone does not observe yet can be turned on, as an edit of
+  // the candidate.
+  EXPECT_TRUE(Has(html, "Turn on drop events for this zone"));
+  EXPECT_TRUE(Has(html, "&quot;what&quot;: &quot;drop_events&quot;") ||
+              Has(html, "\"what\": \"drop_events\""));
+  EXPECT_TRUE(Has(html, "<b data-observing=\"stats\">not counting</b>"));
+}
+
+TEST(RulesPage, AViewerGetsTheRulesAndNoControl) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/rules", RulesPage(false, false));
+  EXPECT_TRUE(Has(html, "data-readonly"));
+  EXPECT_TRUE(Has(html, "may look and may not change anything"));
+  EXPECT_TRUE(Has(html, "id=\"rules-table\""));
+  EXPECT_TRUE(Has(html, "rules.fw as it is loaded"));
+  for (const char* gone :
+       {"id=\"rule-form\"", "data-post=", "href=\"/policy/review\"",
+        "Add rule"}) {
+    EXPECT_FALSE(Has(html, gone)) << gone;
+  }
+  EXPECT_TRUE(Has(html, "id=\"rule-readonly\""));
+  EXPECT_FALSE(Has(html, "data-grip"));
+  // He is told what the zone observes and offered no way to change it.
+  EXPECT_TRUE(Has(html, "data-observing=\"drop_events\">off<"));
+  EXPECT_FALSE(Has(html, "Turn on drop events"));
+}
+
+// The Tables page as the route assembles it (TablesData).
+auto TablesPage(bool may_change, bool learned) -> json {
+  auto data = PolicyCommon(may_change, false);
+  data["kinds_json"] = R"([{"name":"ipv4","by_rules":true}])";
+  data["names_json"] = R"(["banned","blocked"])";
+  data["fd_up"] = true;
+  data["fd_error"] = "";
+  data["has_selected"] = true;
+  auto row = [](const char* name, bool is_learned, bool selected) {
+    return json{{"name", name}, {"kind", "ipv4"}, {"max", "1024"},
+                {"ttl", is_learned ? "600 s" : "\u2013"},
+                {"feed", is_learned ? "learned: written by remember rules"
+                                    : "by hand and from /etc/f/t.txt"},
+                {"learned", is_learned}, {"writable", !is_learned},
+                {"entries", "2"}, {"reads", 1}, {"writes", is_learned ? 1 : 0},
+                {"state", "loaded"}, {"state_text", "loaded"},
+                {"loaded", true}, {"last", "loaded at 19:20"},
+                {"selected", selected}};
   };
-  FdAnswer down;
-  down.error = "fd is not answering";
-  auto unreachable = row(down);
-  auto measured = row(Ok(json{
-      {"zones", json::array({Zone("edge", "read",
-                                  json::array({Counter("hits", true,
-                                                       1)}))})}}));
-  EXPECT_NE(unreachable, measured);
-  EXPECT_NE(unreachable.find("fd is not answering"),
-            std::string::npos);
-  EXPECT_NE(measured.find("1 named"), std::string::npos);
-  // The badge it replaced was red on every box in every state. This
-  // one is not red when the reading is fine.
-  EXPECT_EQ(measured.find("badge-bad"), std::string::npos);
+  data["tables"] = json::array({row("banned", true, learned),
+                                row("blocked", false, !learned)});
+  auto sel = row(learned ? "banned" : "blocked", learned, true);
+  sel["declared"] = true;
+  sel["editable"] = true;
+  sel["simple"] = true;
+  sel["line"] = 4;
+  sel["decl_json"] = "{}";
+  sel["fwl"] = "table x {\n  kind = ipv4\n}";
+  sel["refs"] = json::array(
+      {{{"href", "/policy/rules?zone=wan&select=3"}, {"where", "wan rule 3"},
+        {"line", 16}, {"text", "drop if pkt.src_ip in x"},
+        {"writes", false}}});
+  sel["rows"] = json::array(
+      {{{"entry", "<b>10.9.0.66</b>"}, {"age", "2m"}, {"left", "8m"}}});
+  sel["q"] = "";
+  sel["matched"] = 1;
+  sel["total"] = 1;
+  sel["truncated"] = false;
+  sel["page"] = 1;
+  sel["pages"] = 1;
+  sel["prev"] = 0;
+  sel["next"] = 0;
+  sel["can_write"] = may_change && !learned;
+  sel["can_forget"] = may_change && learned;
+  sel["can_reload"] = may_change && !learned;
+  sel["can_declare"] = may_change;
+  sel["why_no_write"] = "";
+  data["sel"] = sel;
+  return data;
+}
+
+TEST(TablesPage, SaysWhichChangesArePolicyAndWhichAreImmediate) {
+  const auto eng = ConsoleEngine();
+  const auto fed = RenderWith(eng, "fw/tables", TablesPage(true, false));
+  for (const char* want :
+       {"id=\"table-new\"", "id=\"table-edit\"", "id=\"table-delete\"",
+        "is a policy change: it goes into your candidate",
+        "Policy change: candidate, review, apply, confirm.",
+        "data-entries=\"add\"", "data-entries=\"replace\"",
+        "data-entries=\"reload\"", "data-entries=\"remove\"",
+        ">immediate<", "href=\"/policy/rules?zone=wan&amp;select=3\"",
+        "wan rule 3", "name=\"q\""}) {
+    EXPECT_TRUE(Has(fed, want)) << want;
+  }
+  EXPECT_FALSE(Has(fed, "data-entries=\"forget\""));
+  // An entry is data from the network's side: never markup.
+  EXPECT_FALSE(Has(fed, "<b>10.9.0.66</b>"));
+  EXPECT_TRUE(Has(fed, "&lt;b&gt;10.9.0.66&lt;/b&gt;"));
+
+  // A table rules write: its entries can only be forgotten, and say
+  // how old they are and how long they have.
+  const auto learned = RenderWith(eng, "fw/tables", TablesPage(true, true));
+  EXPECT_TRUE(Has(learned, "data-entries=\"forget\""));
+  EXPECT_TRUE(Has(learned, "<th class=\"c-right\">Time left</th>"));
+  EXPECT_TRUE(Has(learned, ">8m<"));
+  EXPECT_FALSE(Has(learned, "data-entries=\"add\""));
+}
+
+TEST(TablesPage, AViewerReadsAndIsOfferedNothing) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/tables", TablesPage(false, false));
+  EXPECT_TRUE(Has(html, "data-table=\"blocked\""));
+  EXPECT_TRUE(Has(html, "10.9.0.66"));
+  for (const char* gone :
+       {"id=\"table-new\"", "id=\"table-edit\"", "id=\"table-delete\"",
+        "data-entries="}) {
+    EXPECT_FALSE(Has(html, gone)) << gone;
+  }
+}
+
+// A review as the route assembles it from PolicyChanges::Review.
+auto ReviewPage(bool compiles, const std::string& tests) -> json {
+  auto data = PolicyCommon(true, true);
+  data["steps"] = json::array(
+      {{{"n", 1}, {"title", "Candidate"}, {"note", "2 edits"},
+        {"state", "done"}},
+       {{"n", 2}, {"title", "Check"},
+        {"note", compiles ? "fwl check ok" : "1 problem(s)"},
+        {"state", compiles ? "done" : "fail"}}});
+  data["diff"] = {
+      {"same", false}, {"added", 1}, {"removed", 1},
+      {"rows",
+       json::array(
+           {{{"kind", "ctx"}, {"a", 8}, {"b", 8}, {"text", "@xdp(wan)"}},
+            {{"kind", "del"}, {"a", 9}, {"b", 0},
+             {"text", "allow if pkt.proto == icmp"}},
+            {{"kind", "add"}, {"a", 0}, {"b", 9},
+             {"text", "allow if a < b # <script>x</script>"}},
+            {{"kind", "gap"}, {"a", 0}, {"b", 0}, {"text", ""}}})}};
+  data["check"] = {
+      {"ok", compiles},
+      {"diagnostics",
+       compiles ? json::array()
+                : json::array({{{"line", 9}, {"col", 10},
+                                {"severity", "error"},
+                                {"message", "`pkt.dst_prt` is not a field "
+                                            "(did you mean `pkt.dst_port`?)"},
+                                {"suggestions", {"pkt.dst_port"}}}})}};
+  data["test"] = {
+      {"state", tests}, {"passed", 1}, {"total", 2}, {"raw", ""},
+      {"cases",
+       tests == "none" || tests == "skipped"
+           ? json::array()
+           : json::array(
+                 {{{"file", "ssh.pkt"}, {"name", "SSH reaches the box"},
+                   {"pass", true}, {"detail", ""}},
+                  {{"file", "telnet.pkt"}, {"name", "telnet does not"},
+                   {"pass", false},
+                   {"detail", "interpreter: expected allow, got drop"}}})}};
+  const bool ok = compiles && tests != "fail";
+  data["can_apply"] = ok;
+  data["why_not"] = ok ? "" : (compiles ? "the candidate fails its tests"
+                                        : "the candidate does not compile");
+  data["stale"] = false;
+  data["dirty"] = true;
+  data["edits"] = json::array({"add to wan: allow if pkt.proto == icmp"});
+  return data;
+}
+
+TEST(ReviewPage, ACandidateThatMayBeAppliedHasAnApplyAndAWindow) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/review", ReviewPage(true, "none"));
+  for (const char* want :
+       {"data-step=\"Check\"", "data-state=\"done\"",
+        "data-kind=\"add\"", "data-kind=\"del\"", "data-kind=\"gap\"",
+        "id=\"apply-button\" data-post=\"/policy/apply\">",
+        "<option value=\"5\" selected>5 minutes</option>",
+        "<option value=\"1\">1 minute</option>",
+        "The policy has no tests", "einheit-f reload firewall confirmed 5",
+        "add to wan: allow if pkt.proto == icmp"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  // What a candidate holds is text, never markup.
+  EXPECT_FALSE(Has(html, "<script>x"));
+  EXPECT_TRUE(Has(html, "&lt;script&gt;x"));
+}
+
+TEST(ReviewPage, ACandidateThatDoesNotCompileHasNoApplyAndSaysWhy) {
+  const auto eng = ConsoleEngine();
+  const auto html =
+      RenderWith(eng, "fw/review", ReviewPage(false, "skipped"));
+  EXPECT_TRUE(Has(html, "id=\"apply-button\" data-post=\"/policy/apply\" "
+                        "disabled>"));
+  EXPECT_TRUE(Has(html, "Not applicable: the candidate does not compile."));
+  // The compiler's own words, with where.
+  EXPECT_TRUE(Has(html, "rules.fw:9:10: `pkt.dst_prt` is not a field"));
+  EXPECT_TRUE(Has(html, "href=\"/policy/editor?line=9\""));
+  EXPECT_TRUE(Has(html, "Not run: the candidate does not compile."));
+  EXPECT_FALSE(Has(html, "<option value=\"5\" selected>"));
+
+  const auto failing =
+      RenderWith(eng, "fw/review", ReviewPage(true, "fail"));
+  EXPECT_TRUE(Has(failing, "disabled>"));
+  EXPECT_TRUE(Has(failing, "interpreter: expected allow, got drop"));
+  EXPECT_TRUE(Has(failing, "1 of 2 pass"));
+  EXPECT_TRUE(Has(failing, ">fail<"));
+}
+
+TEST(ChangePage, AnUnconfirmedChangeOffersThreeThingsAndRefreshesItself) {
+  const auto eng = ConsoleEngine();
+  auto data = ReviewPage(true, "pass");
+  data["id"] = "6b15-abc";
+  data["state"] = "unconfirmed";
+  data["unconfirmed"] = true;
+  data["summary"] = "add to wan: allow tcp 8443";
+  data["left"] = "4:12";
+  data["impact"] = json::array(
+      {{{"k", "ports armed"}, {"v", "3 of 3"}, {"state", "good"}},
+       {{"k", "fd"}, {"v", "not answering"}, {"state", "bad"}}});
+  data["session"] = "alive: this page was just served to 192.0.2.7";
+  data["meta"] = json::array({{{"k", "by"}, {"v", "ada, from 192.0.2.7"}}});
+  data["events"] = json::array(
+      {{{"when", "14:02:11"}, {"who", "ada"}, {"what", "applied"}}});
+  data["window_min"] = 5;
+  const auto html = RenderWith(eng, "fw/change", data);
+  for (const char* want :
+       {"Change 6b15-abc", "id=\"change-state\">unconfirmed<",
+        "data-post=\"/policy/confirm\"", "data-post=\"/policy/revert\"",
+        "data-post=\"/policy/extend\"",
+        "data-poll=\"/policy/changes/6b15-abc?part=live\"",
+        "<dt>ports armed</dt>", "class=\"c-bad\">not answering",
+        "alive: this page was just served to 192.0.2.7",
+        "ada, from 192.0.2.7", "applied"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  // Over: nothing left to do about it, and nothing to refresh.
+  data["state"] = "expired";
+  data["unconfirmed"] = false;
+  data["impact"] = json::array();
+  const auto over = RenderWith(eng, "fw/change", data);
+  EXPECT_FALSE(Has(over, "data-post=\"/policy/confirm\""));
+  EXPECT_FALSE(Has(over, "data-poll="));
+  EXPECT_TRUE(Has(over, "no longer in the packet path"));
+  // A viewer watches an unconfirmed change and is offered nothing.
+  data["state"] = "unconfirmed";
+  data["unconfirmed"] = true;
+  data["may_change"] = false;
+  EXPECT_FALSE(Has(RenderWith(eng, "fw/change", data), "data-post="));
+}
+
+TEST(ChangesPage, TheRecordSaysWhoFromWhereAndWhat) {
+  const auto eng = ConsoleEngine();
+  auto data = PolicyCommon(true, false);
+  data["pending_id"] = "";
+  data["rows"] = json::array(
+      {{{"when", "14:07"}, {"who", "fd"}, {"from", ""},
+        {"action", "expired"}, {"state", "warn"},
+        {"summary", "add to wan: allow tcp 8444"}, {"id", "c2"}},
+       {{"when", "14:02"}, {"who", "ada"}, {"from", "192.0.2.7"},
+        {"action", "table forget"}, {"state", "info"},
+        {"summary", "banned 203.0.113.9"}, {"id", ""}}});
+  const auto html = RenderWith(eng, "fw/changes", data);
+  for (const char* want :
+       {">ada<", ">192.0.2.7<", ">expired<", ">table forget<",
+        "banned 203.0.113.9", "href=\"/policy/changes/c2\""}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  data["rows"] = json::array();
+  EXPECT_TRUE(Has(RenderWith(eng, "fw/changes", data), "No change yet"));
+}
+
+TEST(EditorPage, TheSourceIsTextAndTheEditorIsToldWhatItMayDo) {
+  const auto eng = ConsoleEngine();
+  auto data = PolicyCommon(true, false);
+  data["text"] = "allow if a < b  # </textarea><script>x</script>\n";
+  data["tests_json"] =
+      json::array({{{"name", "ssh.pkt"}, {"text", "name: \"x\"\n"}}}).dump();
+  data["test_count"] = 1;
+  data["line"] = "12";
+  const auto html = RenderWith(eng, "fw/editor", data);
+  for (const char* want :
+       {"id=\"fwl-editor\" data-may-change=\"true\"",
+        "data-file=\"rules.fw\"", "data-line=\"12\"",
+        "id=\"diagnostics\"", "id=\"outline\"", "id=\"run-tests\"",
+        "id=\"new-test\"", "1 file<",
+        // The policy and the tests reach the script escaped.
+        "&lt;/textarea&gt;&lt;script&gt;x",
+        "data-tests=\"[{&quot;name&quot;:&quot;ssh.pkt&quot;"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  EXPECT_FALSE(Has(html, "<script>x"));
+  auto viewer = PolicyCommon(false, false);
+  viewer["text"] = "x\n";
+  viewer["tests_json"] = "[]";
+  viewer["test_count"] = 0;
+  viewer["line"] = "";
+  const auto ro = RenderWith(eng, "fw/editor", viewer);
+  EXPECT_TRUE(Has(ro, "data-may-change=\"false\""));
+  EXPECT_FALSE(Has(ro, "id=\"new-test\""));
+  EXPECT_TRUE(Has(ro, "data-readonly"));
+}
+
+TEST(DropsPage, AnInspectorOffersWhatTheCallerMayDoAndSaysWhatIsImmediate) {
+  const auto eng = ConsoleEngine();
+  Console c(ConsoleConfig{});
+  Sample(&c);
+  auto data = c.DropInspect(1);
+  data.erase("code_html");
+  data["can_act"] = true;
+  data["allow_href"] = "/policy/rules?zone=wan&action=allow&proto=tcp";
+  data["allow_editor_href"] = "";
+  data["can_forget"] = true;
+  data["forget_table"] = "banned";
+  const auto html = RenderWith(eng, "fw/drop_inspect", data);
+  for (const char* want :
+       {"data-action=\"allow\"", "data-action=\"forget\"",
+        "data-post=\"/traffic/forget\"",
+        "&quot;table&quot;: &quot;banned&quot;",
+        "at once. A table write is not a policy change",
+        "Lifting a ban is immediate.",
+        "checked, tested and applied with a confirm window"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  data["can_act"] = false;
+  EXPECT_FALSE(Has(RenderWith(eng, "fw/drop_inspect", data), "data-post="));
+}
+
+TEST(AuthPages, TheLoginFormInTheConsolesIdentity) {
+  const auto eng = ConsoleEngine();
+  const json base = {{"product", "f firewall"},
+                     {"error", "Wrong user name or password."},
+                     {"kind", "credentials"},
+                     {"next", "/traffic/drops"},
+                     {"user", ""},
+                     {"csrf", "abc123"},
+                     {"host", "fw-edge-01"},
+                     {"version", "f 0.15.1"},
+                     {"state_text", ""}};
+  const auto html = RenderWith(eng, "auth/login", base);
+  for (const char* want :
+       {"name=\"csrf\" value=\"abc123\"", "name=\"password\"",
+        "name=\"next\" value=\"/traffic/drops\"",
+        "Wrong user name or password.", "data-kind=\"credentials\"",
+        "/assets/console/console.css", "/brand/lockup-dark.svg",
+        "/brand/lockup-light.svg", "method=\"post\" action=\"/login\"",
+        "einheit f on <b>fw-edge-01</b>", "f 0.15.1", "id=\"reveal\"",
+        "Caps Lock is on", "autocomplete=\"current-password\"",
+        "prefers-color-scheme"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  // Nothing is fetched from anywhere but this box.
+  EXPECT_FALSE(Has(html, "http://"));
+  EXPECT_FALSE(Has(html, "https://"));
+  // A healthy box has no state line.
+  EXPECT_FALSE(Has(html, "c-auth-state"));
+
+  auto down = base;
+  down["error"] = "";
+  down["kind"] = "";
+  down["state_text"] = "The firewall daemon is not answering.";
+  const auto warned = RenderWith(eng, "auth/login", down);
+  EXPECT_TRUE(Has(warned, "c-auth-state"));
+  EXPECT_TRUE(Has(warned, "The firewall daemon is not answering."));
+  EXPECT_FALSE(Has(warned, "c-auth-msg"));
+
+  auto expired = base;
+  expired["error"] = "Your session ended. Log in again.";
+  expired["kind"] = "expired";
+  EXPECT_TRUE(Has(RenderWith(eng, "auth/login", expired),
+                  "c-auth-msg\" role=\"alert\" data-kind=\"expired\""));
+
+  // What the gate alone supplies is enough: no host, no kind.
+  const auto bare = RenderWith(eng, "auth/login",
+                               json{{"product", "f firewall"},
+                                    {"error", ""},
+                                    {"next", "/"},
+                                    {"user", ""},
+                                    {"csrf", "t"}});
+  EXPECT_TRUE(Has(bare, "name=\"csrf\" value=\"t\""));
+}
+
+TEST(AuthPages, TheSetupPageSaysHowToMakeTheFirstAccount) {
+  const auto eng = ConsoleEngine();
+  const auto setup = RenderWith(
+      eng, "auth/setup",
+      json{{"product", "f firewall"}, {"unreadable", false},
+           {"detail", ""}, {"host", "fw-edge-01"},
+           {"password_rule", "10 characters or more"},
+           {"command", "sudo einheit-f set ui user <name> role admin"}});
+  EXPECT_TRUE(Has(setup, "sudo einheit-f set ui user &lt;name&gt; role "
+                         "admin"));
+  EXPECT_TRUE(Has(setup, "Create the first account"));
+  EXPECT_TRUE(Has(setup, "10 characters or more"));
+  EXPECT_TRUE(Has(setup, "fw-edge-01"));
+  EXPECT_FALSE(Has(setup, "<form"));
+  const auto broken = RenderWith(
+      eng, "auth/setup",
+      json{{"product", "f firewall"}, {"unreadable", true},
+           {"detail", "line 3: not name:role:hash"},
+           {"command", "sudo einheit-f set ui user <name> role admin"}});
+  EXPECT_TRUE(Has(broken, "The account file cannot be read"));
+  EXPECT_TRUE(Has(broken, "line 3: not name:role:hash"));
 }
 
 }  // namespace

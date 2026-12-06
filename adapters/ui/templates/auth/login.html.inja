@@ -1,0 +1,102 @@
+{# The login page, in the console's identity. Standalone: it loads
+   only what the gate lists as public (cmd/einheit_f_ui.cc) and asks
+   nothing of any other host. `host`, `version` and `state_text` come
+   from the gate's page_extra and are shown to callers who have not
+   logged in: a name, a version and one line of state, nothing else.
+   The form must carry `csrf`, the token of its own cookie. #}
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <meta name="referrer" content="same-origin">
+  {# The theme chosen in the dashboard, and without one the system's. #}
+  <script>
+    (function () {
+      var t = null;
+      try { t = localStorage.getItem("einheit:theme"); } catch (e) { t = null; }
+      if (t !== "light" && t !== "dark") {
+        t = window.matchMedia &&
+            window.matchMedia("(prefers-color-scheme: light)").matches
+                ? "light" : "dark";
+      }
+      document.documentElement.dataset.theme = t;
+    })();
+  </script>
+  <title>Log in{% if exists("host") %} · {{ host }}{% endif %}</title>
+  <link rel="icon" href="/brand/favicon-32.png">
+  <link rel="stylesheet" href="/assets/console/console.css">
+</head>
+<body class="c-auth">
+  <header class="c-auth-head">
+    <div class="c-logo">
+      <img class="c-logo-dark" src="/brand/lockup-dark.svg" alt="einheit f">
+      <img class="c-logo-light" src="/brand/lockup-light.svg" alt="einheit f">
+    </div>
+    <div class="c-auth-where">einheit f{% if exists("host") %} on <b>{{ host }}</b>{% endif %}</div>
+{% if exists("state_text") %}{% if state_text != "" %}
+    <div class="c-auth-state" role="status"><span class="c-dot" data-state="bad"></span>{{ state_text }}</div>
+{% endif %}{% endif %}
+  </header>
+  <main class="c-auth-card"{% if exists("kind") %} data-kind="{{ kind }}"{% endif %}>
+    <form method="post" action="/login" autocomplete="on">
+      <h1>Log in</h1>
+      <p class="c-auth-sub">The dashboard of this firewall.</p>
+{% if error != "" %}
+      <div class="c-auth-msg" role="alert"{% if exists("kind") %} data-kind="{{ kind }}"{% endif %}>
+        <svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#{% if exists("kind") and kind == "credentials" %}alert{% else %}clock{% endif %}"/></svg>
+        <span>{{ error }}</span>
+      </div>
+{% endif %}
+      <div class="c-field">
+        <label for="user">User</label>
+        <div class="c-field-box">
+          <input id="user" name="user" type="text" value="{{ user }}"
+                 autocomplete="username" autocapitalize="none"
+                 spellcheck="false" required autofocus>
+        </div>
+      </div>
+      <div class="c-field">
+        <label for="password">Password <span class="c-field-hint" id="caps" hidden>Caps Lock is on</span></label>
+        <div class="c-field-box">
+          <input id="password" name="password" type="password" class="c-has-toggle"
+                 autocomplete="current-password" aria-describedby="caps" required>
+          <button type="button" class="c-field-toggle" id="reveal"
+                  aria-controls="password" aria-pressed="false">Show</button>
+        </div>
+      </div>
+      <input type="hidden" name="next" value="{{ next }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="c-btn c-btn-solid" type="submit">Log in</button>
+    </form>
+  </main>
+  <footer class="c-auth-foot">{% if exists("version") %}{{ version }}{% endif %}</footer>
+  <script>
+    (function () {
+      var pw = document.getElementById("password");
+      var reveal = document.getElementById("reveal");
+      var caps = document.getElementById("caps");
+      reveal.addEventListener("click", function () {
+        var show = pw.type === "password";
+        pw.type = show ? "text" : "password";
+        reveal.textContent = show ? "Hide" : "Show";
+        reveal.setAttribute("aria-pressed", show ? "true" : "false");
+        pw.focus();
+      });
+      function onKey(e) {
+        if (e.getModifierState) {
+          caps.hidden = !e.getModifierState("CapsLock");
+        }
+      }
+      pw.addEventListener("keydown", onKey);
+      pw.addEventListener("keyup", onKey);
+      pw.addEventListener("blur", function () { caps.hidden = true; });
+      // Never leave a password readable in a form that was sent.
+      document.forms[0].addEventListener("submit", function () {
+        pw.type = "password";
+      });
+    })();
+  </script>
+</body>
+</html>
