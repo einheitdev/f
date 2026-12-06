@@ -279,7 +279,10 @@ class Holder:
         # Deleted under us: created again at the next step.
         self.leases.sink(("DELETED", "leases", have))
         self._tried = None
-      if str(exc) != self._said:
+      if getattr(exc, "status", None) == 409:
+        # Somebody else wrote it first: what an election is.
+        LOG.debug("lease %s: %s", self.name, exc)
+      elif str(exc) != self._said:
         LOG.warning("lease %s: %s", self.name, exc)
         self._said = str(exc)
       return self.holding()
