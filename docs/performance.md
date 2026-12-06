@@ -2,6 +2,8 @@
 
 The firewall on a bench rig, first; then f as a Kubernetes CNI on Google Kubernetes Engine against Dataplane V2 and Calico, in [Kubernetes CNI](#kubernetes-cni).
 
+## Firewall
+
 Measured on the bench against **RFC 2544: the highest offered rate at which nothing is lost**, not the packets that survived an overload. Rig is an Orange Pi 5 Plus (RK3588: 4x A76 @ 2.4 GHz + 4x A55 @ 1.8 GHz), ConnectX 10 GbE, DACs straight into the generator. Figures are at 0.01% loss.
 
 The policy under test is a single `redirect to <zone>` with no rule set, no conntrack and no NAT, but it is real L3 forwarding, not an L2 bounce: every packet gets a FIB lookup against this box's routing table, a MAC rewrite and a TTL decrement.

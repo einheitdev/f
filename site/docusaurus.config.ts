@@ -189,6 +189,10 @@ const config: Config = {
         blog: {
           path: 'blog',
           routeBasePath: 'blog',
+          blogTitle: 'Blog',
+          blogDescription: 'Notes on einheit f, the eBPF firewall and '
+            + 'Kubernetes CNI: what it measures, how it works, what it '
+            + 'does not do.',
           blogSidebarCount: 0,
           showReadingTime: false,
           onUntruncatedBlogPosts: 'ignore',

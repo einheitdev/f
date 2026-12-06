@@ -57,7 +57,7 @@ function Hero(): React.ReactElement {
         <div className="e-trio">
           <div>
             <PacketField shape="wall" />
-            <h3>Firewall</h3>
+            <h2>Firewall</h2>
             <p>
               On a small board or a server: the policy runs in the kernel,
               and what it drops stops there.
@@ -66,7 +66,7 @@ function Hero(): React.ReactElement {
           </div>
           <div>
             <PacketField shape="layers" />
-            <h3>Policy</h3>
+            <h2>Policy</h2>
             <p>
               FWL, compiled to BPF and swapped in without dropping a
               packet, with its tests beside it.
@@ -75,7 +75,7 @@ function Hero(): React.ReactElement {
           </div>
           <div>
             <PacketField shape="cluster" />
-            <h3>Cluster</h3>
+            <h2>Cluster</h2>
             <p>
               The CNI and kube-proxy in one datapath, and policy that
               says why a packet was dropped.

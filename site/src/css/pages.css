@@ -995,7 +995,7 @@ pre.e-panel__body {
   height: 17rem;
 }
 
-.e-trio h3 {
+.e-trio h2 {
   margin: 1.5rem 0 0.5rem;
   font-size: 1.15rem;
   font-weight: 500;
@@ -1200,7 +1200,7 @@ pre.e-scene__code {
 }
 
 .e-scene__line.is-drop .e-scene__num {
-  color: var(--e-red-text);
+  color: var(--e-scene-red);
 }
 
 /* The verdict: a small word, in its colour, never a filled chip. */
@@ -1230,7 +1230,7 @@ pre.e-scene__code {
 
 .e-scene__chip.is-drop,
 .e-scene__verdict.is-drop {
-  color: var(--e-red-text);
+  color: var(--e-scene-red);
 }
 
 /* The stage: straight on the page; the floor's dots are on the canvas. */
@@ -1308,17 +1308,21 @@ pre.e-scene__code {
 /*
  * The code's colours on the paper. Dark is the ink panels' palette (the
  * paper is ink there); light is the same hues, deepened to at least
- * 4.5:1 on the paper and on a lit line.
+ * 4.5:1 on the paper and on a lit line. Line numbers are quiet but
+ * still 4.5:1 on the paper.
  */
 .e-scene {
-  --e-scene-gutter: #8a8a85;
+  --e-scene-gutter: #6f6f6b;
   --e-scene-lit: rgba(17, 17, 17, 0.06);
   --e-scene-lit-drop: rgba(224, 49, 43, 0.09);
+  /* Red text on the drop band: 5.3:1 (--e-red-text is 4.3 there). */
+  --e-scene-red: #b3261e;
 }
 
 [data-theme="dark"] .e-scene,
 .dark .e-scene {
-  --e-scene-gutter: #6e6d68;
+  --e-scene-gutter: #82817c;
+  --e-scene-red: var(--e-red-text);
   --e-scene-lit: rgba(242, 241, 236, 0.08);
   --e-scene-lit-drop: rgba(255, 90, 78, 0.14);
 }

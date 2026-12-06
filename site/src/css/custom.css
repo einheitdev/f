@@ -369,7 +369,17 @@ hr {
   color: var(--e-on-red);
   justify-content: center;
   font-weight: 600;
-  margin-top: 0.75rem;
+  margin: 1rem 0.75rem 0;
+  padding: 0.7rem 1rem;
+}
+
+/* A post's card (brand/cards.py), at the head of the post and the list. */
+img.e-card {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin-bottom: 2rem;
+  border: 1px solid var(--e-rule);
 }
 
 [class*="colorModeToggle"] button {
@@ -430,6 +440,14 @@ hr {
 /* Docs: table of contents */
 .table-of-contents {
   font-size: 0.85rem;
+}
+
+/* Code in a heading's entry: the entry's colour on the paper, no ground
+   of its own (muted on the code's ground is under 4.5:1). */
+.table-of-contents code {
+  padding: 0;
+  background: transparent;
+  color: inherit;
 }
 
 .table-of-contents__link {
@@ -571,6 +589,12 @@ hr {
   letter-spacing: 0.06em;
   text-transform: uppercase;
   color: var(--e-muted);
+}
+
+/* Code in a head: on the code's own ground, muted is under 4.5:1. */
+.markdown table th code,
+[class*="mdxPageWrapper"] article table th code {
+  color: var(--e-ink-2);
 }
 
 /* A wide table scrolls, not the page. */
@@ -786,4 +810,22 @@ button:focus-visible,
 .markdown > ul,
 .markdown > ol {
   margin-bottom: 1.35rem;
+}
+
+/* The blog's list: its title and description over the posts. */
+.e-blog-head {
+  margin-bottom: 3.5rem;
+  padding-bottom: 2rem;
+  border-bottom: 1px solid var(--e-rule);
+}
+
+.e-blog-head h1 {
+  font-weight: 500;
+  letter-spacing: -0.03em;
+}
+
+.e-blog-head p {
+  max-width: 62ch;
+  margin: 0;
+  color: var(--e-ink-2);
 }
