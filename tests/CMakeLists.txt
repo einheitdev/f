@@ -80,6 +80,18 @@ if(Python3_FOUND)
     COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/ui/check_fwl_vocab.py
             ${PROJECT_SOURCE_DIR})
+  # The browser test's own bounds: memory, time, buffers (bounded.py).
+  add_test(NAME UiE2eBounds
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/ui/test_bounded.py)
+  # The console never opens the browser's own confirm, prompt or alert.
+  add_test(NAME UiNoNativeDialogs
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/ui/check_no_native_dialogs.py
+            ${PROJECT_SOURCE_DIR}/adapters/ui/assets
+            ${PROJECT_SOURCE_DIR}/adapters/ui/templates
+            ${F_UI_SOURCE_DIR}/assets/console
+            ${F_UI_SOURCE_DIR}/templates)
 endif()
 
 # The page test renders the real .inja files, so it needs the template

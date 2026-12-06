@@ -32,6 +32,23 @@ import urllib.request
 
 from websockets.sync.client import connect
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+import bounded  # noqa: E402  pylint: disable=wrong-import-position
+
+# One frame from a browser: a full-page screenshot is a few megabytes;
+# nothing a page says is larger than this.
+MAX_FRAME = 64 * 1024 * 1024
+# How long one command to a browser may go unanswered.
+CALL_SECONDS = 90
+# Whether the browsers are held by the run's memory scope (run_capped).
+IN_SCOPE = True
+
+def _browser_preexec():
+  """A browser cannot start under the script's own address-space cap."""
+  if not IN_SCOPE:
+    bounded.lift_address_space()
+
 DESKTOP = (1440, 900)
 PHONE = (390, 844)
 
@@ -218,7 +235,8 @@ class Browser:
         [chromium, "--headless=new", "--no-sandbox", "--disable-gpu",
          "--hide-scrollbars", "--remote-debugging-port=0",
          f"--user-data-dir={self._profile}", "about:blank"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        preexec_fn=_browser_preexec)
     port_file = pathlib.Path(self._profile) / "DevToolsActivePort"
     deadline = time.time() + 20
     while not port_file.exists():
@@ -230,14 +248,18 @@ class Browser:
     with urllib.request.urlopen(f"http://127.0.0.1:{port}/json") as r:
       tabs = json.load(r)
     page = next(t for t in tabs if t["type"] == "page")
-    self._ws = connect(page["webSocketDebuggerUrl"], max_size=None)
+    self._ws = connect(page["webSocketDebuggerUrl"], max_size=MAX_FRAME)
     self._ids = itertools.count(1)
+    self._held = False
     self.errors = []
+    self.dialogs = []
     for domain in ("Page", "Runtime", "Network", "Log"):
       self.call(f"{domain}.enable")
 
   def close(self):
     """Stop the browser this object started, and only that one."""
+    NATIVE_DIALOGS.extend(self.dialogs)
+    self.dialogs = []
     try:
       self._ws.close()
     except Exception:  # pylint: disable=broad-except
@@ -254,36 +276,43 @@ class Browser:
     method = msg.get("method")
     p = msg.get("params", {})
     if method == "Page.javascriptDialogOpening":
-      # A confirm() or a "leave this page?": say yes, as the person
-      # this test stands in for would. Nobody reads the reply.
+      # The browser's own confirm, prompt, alert or "leave this page?".
+      # The console has none: every one is kept and fails the run. It
+      # is dismissed so the run can go on and report the rest.
+      bounded.keep(self.dialogs,
+                   f"{p.get('type')}: {p.get('message')!r} on "
+                   f"{p.get('url')}", what="native dialogs")
       self._ws.send(json.dumps({"id": next(self._ids),
                                 "method": "Page.handleJavaScriptDialog",
-                                "params": {"accept": True}}))
+                                "params": {"accept": False}}))
       return
     if method == "Runtime.exceptionThrown":
       d = p["exceptionDetails"]
       text = d.get("exception", {}).get("description") or d.get("text")
-      self.errors.append(f"exception: {text}")
+      bounded.keep(self.errors, f"exception: {text}")
     elif method == "Runtime.consoleAPICalled" and p["type"] == "error":
       args = " ".join(str(a.get("value", a.get("description", "")))
                       for a in p["args"])
-      self.errors.append(f"console.error: {args}")
+      bounded.keep(self.errors, f"console.error: {args}")
     elif method == "Log.entryAdded" and p["entry"]["level"] == "error":
       e = p["entry"]
-      self.errors.append(f"log: {e.get('text')} {e.get('url', '')}")
+      bounded.keep(self.errors, f"log: {e.get('text')} {e.get('url', '')}")
     elif method == "Network.responseReceived":
       r = p["response"]
       if r["status"] >= 400:
-        self.errors.append(f"HTTP {r['status']} {r['url']}")
+        bounded.keep(self.errors, f"HTTP {r['status']} {r['url']}")
     elif method == "Network.loadingFailed" and not p.get("canceled"):
-      self.errors.append(f"request failed: {p.get('errorText')}")
+      bounded.keep(self.errors, f"request failed: {p.get('errorText')}")
 
   def call(self, method, **params):
     """Send one command and return its result."""
     msg_id = next(self._ids)
     self._ws.send(json.dumps({"id": msg_id, "method": method,
                               "params": params}))
+    deadline = bounded.Deadline(CALL_SECONDS, f"the answer to {method}")
     while True:
+      # A page that keeps talking and never answers ends here.
+      deadline.check()
       msg = json.loads(self._ws.recv(timeout=30))
       if msg.get("id") == msg_id:
         if "error" in msg:
@@ -305,7 +334,9 @@ class Browser:
     r = self.call("Runtime.evaluate", expression=expression,
                   returnByValue=True, awaitPromise=True)
     if "exceptionDetails" in r:
-      raise RuntimeError(f"js failed: {expression}: {r['exceptionDetails']}")
+      raise RuntimeError(
+          f"js failed: {bounded.bounded_text(expression, 300)}: "
+          f"{bounded.bounded_text(r['exceptionDetails'])}")
     return r["result"].get("value")
 
   def wait(self, expression, what, seconds=10):
@@ -340,6 +371,17 @@ class Browser:
     self.call("Input.dispatchKeyEvent", type="keyDown", text=text, **base)
     self.call("Input.dispatchKeyEvent", type="keyUp", **base)
 
+  def mouse(self, kind, x, y):
+    """Press, move or release the left mouse button at a point."""
+    event = {"down": "mousePressed", "move": "mouseMoved",
+             "up": "mouseReleased"}[kind]
+    self.call("Input.dispatchMouseEvent", type=event, x=x, y=y,
+              button="none" if kind == "move" and not self._held else "left",
+              buttons=0 if kind == "up" or (
+                  kind == "move" and not self._held) else 1,
+              clickCount=0 if kind == "move" else 1)
+    self._held = kind == "down" or (kind == "move" and self._held)
+
   def shot(self, path):
     data = self.call("Page.captureScreenshot", format="png")["data"]
     pathlib.Path(path).write_bytes(base64.b64decode(data))
@@ -357,11 +399,14 @@ class Firefox:
     self._proc = subprocess.Popen(
         [firefox, "--headless", "--no-remote", "--profile", self._profile,
          "--remote-debugging-port", "0", "about:blank"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        preexec_fn=_browser_preexec)
     url = None
     deadline = time.time() + 60
-    while time.time() < deadline:
+    read = 0
+    while time.time() < deadline and read < 10000:
       line = self._proc.stderr.readline()
+      read += 1
       if "WebDriver BiDi listening on" in line:
         url = line.rsplit(" ", 1)[1].strip()
         break
@@ -370,15 +415,20 @@ class Firefox:
     if not url:
       self.close()
       raise RuntimeError("Firefox did not open its BiDi port")
-    self._ws = connect(url + "/session", max_size=None)
+    self._ws = connect(url + "/session", max_size=MAX_FRAME)
     self._ids = itertools.count(1)
     self.errors = []
+    self.dialogs = []
     self.call("session.new", capabilities={})
+    self.call("session.subscribe",
+              events=["browsingContext.userPromptOpened"])
     tree = self.call("browsingContext.getTree")
     self._ctx = tree["contexts"][0]["context"]
 
   def close(self):
     """Stop the browser this object started, and only that one."""
+    NATIVE_DIALOGS.extend(self.dialogs)
+    self.dialogs = []
     try:
       self._ws.close()
     except Exception:  # pylint: disable=broad-except
@@ -395,8 +445,16 @@ class Firefox:
     msg_id = next(self._ids)
     self._ws.send(json.dumps({"id": msg_id, "method": method,
                               "params": params}))
+    deadline = bounded.Deadline(CALL_SECONDS, f"the answer to {method}")
     while True:
+      deadline.check()
       msg = json.loads(self._ws.recv(timeout=60))
+      if msg.get("method") == "browsingContext.userPromptOpened":
+        p = msg.get("params", {})
+        bounded.keep(self.dialogs,
+                     f"{p.get('type')}: {p.get('message')!r}",
+                     what="native dialogs")
+        continue
       if msg.get("id") == msg_id:
         if msg.get("type") == "error":
           raise RuntimeError(f"{method}: {msg.get('message')}")
@@ -440,6 +498,18 @@ class Firefox:
     del code, ctrl
     self.js(f"document.dispatchEvent(new KeyboardEvent('keydown', "
             f"{{key: {key!r}, bubbles: true}})) || true")
+
+  def mouse(self, kind, x, y):
+    """Press, move or release the left mouse button at a point."""
+    actions = [{"type": "pointerMove", "x": int(x), "y": int(y),
+                "duration": 0}]
+    if kind == "down":
+      actions.append({"type": "pointerDown", "button": 0})
+    elif kind == "up":
+      actions.append({"type": "pointerUp", "button": 0})
+    self.call("input.performActions", context=self._ctx, actions=[
+        {"type": "pointer", "id": "mouse",
+         "parameters": {"pointerType": "mouse"}, "actions": actions}])
 
   def shot(self, path):
     data = self.call("browsingContext.captureScreenshot",
@@ -564,7 +634,7 @@ def shell_checks(b, c, url):
   c.that(b.js("document.activeElement === document.body"),
          "Esc leaves the filter")
 
-def overview_checks(b, c, url):
+def overview_checks(b, c, url, expect_stats=False):
   b.goto(url + "/")
   c.that(b.js("document.querySelectorAll('#ov-cells .c-cell').length") == 7,
          "the Overview has seven status cells")
@@ -576,7 +646,29 @@ def overview_checks(b, c, url):
   c.has(b, "#ov-plot .c-plot-table tbody tr",
         "the plot has a table of its numbers")
   c.has(b, "#ov-bottom .c-table", "the ports table rendered")
-  for word in ("Datapath", "Policy", "Received", "Dropped", "Connections",
+  # Allowed where a zone counts its verdicts, Received (the kernel's
+  # interface counters, under that name) where none does. Never both.
+  cells = b.js("Array.from(document.querySelectorAll('#ov-cells "
+               "[data-cell]')).map(e => e.dataset.cell)")
+  c.that(("Allowed" in cells) != ("Received" in cells),
+         "the traffic cell is Allowed or Received, by what is measured")
+  if expect_stats:
+    c.that("Allowed" in cells, "a zone counts, so the cell is Allowed")
+    b.wait("/[0-9]/.test(document.querySelector('#ov-cells [data-cell="
+           "\"Allowed\"]').textContent)", "an allowed rate")
+    c.that(b.js("Array.from(document.querySelectorAll('#ov-plot "
+                ".c-plot-legend')).some(e => e.textContent.includes("
+                "'allowed'))"), "the plot draws what the zones allowed")
+    heads = b.js("Array.from(document.querySelectorAll('#ov-bottom th'))"
+                 ".map(e => e.textContent)")
+    c.that("Allow/s" in heads and "Drop/s" in heads,
+           "the ports table has the zone's allowed and dropped")
+    row = b.js("Array.from(document.querySelectorAll('#ov-bottom tbody "
+               "tr')).map(r => Array.from(r.cells).map(e => e.textContent))"
+               ".filter(r => r[1] === 'lan')[0]")
+    c.that(row is not None and row[4] == "\u2013",
+           "a zone that does not count shows a dash, not a zero")
+  for word in ("Datapath", "Policy", "Dropped", "Connections",
                "Learned tables", "Pending change", "Throughput", "Ports",
                "Recent changes"):
     c.text(b, word)
@@ -595,7 +687,7 @@ def overview_checks(b, c, url):
          "the cells survive their refresh")
   c.that(before is not None, "the cells were rendered by the server")
 
-def drops_checks(b, c, url, expect_drops):
+def drops_checks(b, c, url, expect_drops, expect_stats=False):
   b.goto(url + "/traffic/drops")
   b.wait("!!document.querySelector('#drops-plot .uplot canvas')",
          "the drop-rate plot to draw")
@@ -607,6 +699,15 @@ def drops_checks(b, c, url, expect_drops):
          "drop events to arrive", seconds=20)
   first = b.js("document.querySelector('#drops-rows tr[data-row]')"
                ".dataset.row")
+  if expect_stats:
+    # A firewall zone's records: its TCP flags are a column.
+    c.that("Flags" in b.js("Array.from(document.querySelectorAll("
+                           "'#drops-rows th')).map(e => e.textContent)"),
+           "drops that carry TCP flags have a Flags column")
+    b.wait("Array.from(document.querySelectorAll('#drops-rows tbody tr'))"
+           ".some(r => r.cells[1].textContent === 'wan' && "
+           "/syn/.test(r.cells[5].textContent))",
+           "a SYN dropped in the XDP zone wan", seconds=40)
   # j selects the first row, Enter opens the inspector on it.
   b.key("j")
   c.that(b.js("document.querySelector('#drops-rows tr[aria-selected="
@@ -744,6 +845,22 @@ def auth_page_checks(b, c, url, setup_url, shots, tag=""):
              f"{page} at {name}{tag} does not scroll sideways")
       c.that(b.js("document.querySelector('.c-logo-dark').naturalWidth > 0"),
              f"{page} at {name}{tag} shows the lockup")
+      # The lockup is the page's largest thing and stays inside it.
+      box = b.js("(function () { var r = Array.from(document."
+                 "querySelectorAll('.c-auth-head .c-logo img')).map(e => "
+                 "e.getBoundingClientRect()).filter(r => r.height > 0)[0];"
+                 " var h = document.querySelector('.c-auth-card h1')."
+                 "getBoundingClientRect(); return [r.height, r.left, "
+                 "r.right, innerWidth, h.height, r.bottom, document."
+                 "querySelector('.c-auth-card').getBoundingClientRect()"
+                 ".top]; })()")
+      c.that(box[0] >= (52 if w < 600 else 72),
+             f"{page} at {name}{tag}: the lockup is {box[0]:.0f}px tall")
+      c.that(box[1] >= 0 and box[2] <= box[3],
+             f"{page} at {name}{tag}: the lockup is inside the window")
+      c.that(box[0] >= 2 * box[4] and box[5] < box[6],
+             f"{page} at {name}{tag}: the lockup dominates and the form "
+             "sits below it")
   b.size(*DESKTOP)
   # Light, as a system set to light gets it with no choice stored.
   b.goto(url + "/login", ready=False)
@@ -830,6 +947,9 @@ def firefox_layout(c, args, url, password):
     f.wait("location.pathname !== '/login' && "
            "document.readyState === 'complete'", "the Firefox login")
     layout_checks(f, c, url, args.shots, "-firefox")
+    if args.policy:
+      print("drag and drop, in Firefox")
+      drag_checks(f, c, url, args.shots, "-firefox")
   finally:
     f.close()
 
@@ -840,6 +960,50 @@ def _login_as(b, url, user, password):
        "document.querySelector('form').submit()")
   b.wait("location.pathname !== '/login' && "
          "document.readyState === 'complete'", f"the login of {user}")
+
+# Every confirm(), prompt(), alert() or "leave this page?" any browser
+# of this run opened. The console has none; one entry fails the run.
+NATIVE_DIALOGS = []
+
+OPEN_DIALOG = "document.querySelector('dialog.c-dialog[open]')"
+
+def _dialog(b, c, what, shot=None):
+  """Wait for the console's own dialog and check it is a proper one."""
+  b.wait(f"!!{OPEN_DIALOG}", f"the console's dialog: {what}")
+  facts = b.js(
+      "(function () { var d = " + OPEN_DIALOG + ";"
+      " var t = document.getElementById(d.getAttribute('aria-labelledby'));"
+      " return {modal: d.matches(':modal'), title: t ? t.textContent : '',"
+      " focus: d.contains(document.activeElement),"
+      " effect: (d.querySelector('.c-dialog-effect') || {}).textContent"
+      " || '', ok: d.querySelector('[data-dialog=\"ok\"]').textContent,"
+      " inside: (function (r) { return r.left >= 0 && r.top >= 0 &&"
+      " r.right <= innerWidth && r.bottom <= innerHeight; })("
+      "d.getBoundingClientRect())}; })()")
+  c.that(facts["modal"] and facts["title"] != "" and facts["focus"] and
+         facts["inside"],
+         f"{what}: a modal dialog with a title, the focus in it, inside "
+         f"the window ({facts})")
+  if shot:
+    b.pump(0.2)
+    b.shot(pathlib.Path(str(shot) + "-dark.png"))
+    b.js("document.documentElement.dataset.theme = 'light'")
+    b.pump(0.2)
+    b.shot(pathlib.Path(str(shot) + "-light.png"))
+    b.js("document.documentElement.dataset.theme = 'dark'")
+  return facts
+
+def _dialog_press(b, which="ok"):
+  b.js(OPEN_DIALOG + f".querySelector('[data-dialog=\"{which}\"]').click()")
+  b.wait(f"!{OPEN_DIALOG}", "the dialog to close")
+
+def _discard(b, c, shot=None):
+  """Discard the candidate through its dialog."""
+  b.js("document.querySelector('[data-post=\"/policy/discard\"]').click()")
+  facts = _dialog(b, c, "discard candidate", shot)
+  c.that("not touched" in facts["effect"],
+         "discarding says what it does and what it leaves alone")
+  _dialog_press(b)
 
 def _status(b, key):
   return b.js(f"document.querySelector('.c-status [data-live=\"{key}\"]')"
@@ -895,8 +1059,7 @@ def policy_checks(b, c, url, shots):
   c.that(b.js("document.querySelector('.c-pending').hidden"),
          "no change is pending at the start")
   if b.js("!!document.querySelector('[data-post=\"/policy/discard\"]')"):
-    b.js("window.confirm = () => true;"
-         "document.querySelector('[data-post=\"/policy/discard\"]').click()")
+    _discard(b, c, shots / "modal-discard")
     b.pump(1.5)
   in_sync = _status(b, "policy")
   c.that("in sync" in in_sync, "the policy file is what is loaded")
@@ -983,9 +1146,14 @@ def policy_checks(b, c, url, shots):
   c.that(b.js("document.querySelector('#change-state').textContent") ==
          "expired", "the change that nobody confirmed is recorded as expired")
   b.shot(shots / "phase2-change-expired.png")
-  b.pump(2.5)
+  # The dashboard puts the file back at its next sample and says "in
+  # sync" once it has read both: a few seconds, not a fixed number.
+  deadline = time.time() + 15
+  while _status(b, "policy") != confirmed and time.time() < deadline:
+    b.pump(0.5)
   c.that(_status(b, "policy") == confirmed,
-         "the previous policy is loaded again, and the file is that policy")
+         "the previous policy is loaded again, and the file is that policy"
+         f" ({_status(b, 'policy')!r} for {confirmed!r})")
   b.goto(url + "/policy")
   c.that(b.js(f"document.body.innerText.includes('{kept}') && "
               f"!document.body.innerText.includes('{dropped}')"),
@@ -1003,8 +1171,7 @@ def policy_checks(b, c, url, shots):
               ".some(r => r.textContent.includes('confirmed'))"),
          "and who confirmed the first")
   b.shot(shots / "phase2-changes.png")
-  b.js("window.confirm = () => true;"
-       "document.querySelector('[data-post=\"/policy/discard\"]').click()")
+  _discard(b, c)
   b.wait("!document.querySelector('[data-post=\"/policy/discard\"]')",
          "the candidate to be discarded")
 
@@ -1020,6 +1187,30 @@ def policy_checks(b, c, url, shots):
   c.that("as it is loaded" in b.js(
       "document.querySelector('#candidate-note').textContent"),
          "and changes nothing until it is added")
+
+  # Observing a zone is a change like any other: the button writes the
+  # zone's declaration into the candidate.
+  b.goto(url + "/policy/rules?zone=lan")
+  c.that(b.js("document.querySelector('[data-observing=\"stats\"]')"
+              ".textContent") == "not counting",
+         "lan does not count its verdicts, and says so")
+  b.js("document.querySelector('#zone-observing [data-body*=\"stats"
+       "\"]').click()")
+  b.wait("(document.querySelector('[data-observing=\"stats\"]') || "
+         "{}).textContent === 'counted'", "the declaration to be rewritten")
+  c.that(b.js("!document.querySelector('#zone-observing "
+              "[data-body*=\"stats\"]')"),
+         "what is on is not offered again")
+  b.goto(url + "/policy/review")
+  diff = b.js("document.querySelector('#review-diff').textContent")
+  c.that("zone lan = [lan0] { drop_events = on  stats = on }" in diff,
+         "the review shows the zone's declaration with what was added")
+  c.has(b, "#apply-button:not([disabled])",
+        "and the compiler takes it: it can be applied")
+  b.shot(shots / "phase2-observe-zone.png")
+  _discard(b, c)
+  b.wait("!document.querySelector('[data-post=\"/policy/discard\"]')",
+         "the candidate to be discarded")
 
   # ---- 3. the editor: a deliberate error is shown and cannot be applied
   b.goto(url + "/policy/editor")
@@ -1087,13 +1278,308 @@ def policy_checks(b, c, url, shots):
          "with what kind of value each is")
   b.shot(shots / "phase2-editor-completion.png")
   b.key("Escape")
-  # Let nothing of this stay behind. (Leaving with unsaved text asks
-  # "leave this page?", which the browser stand-in answers.)
+  # Leaving with unsaved text is asked about in the console's dialog,
+  # when a link of the page is followed.
+  b.js("document.querySelector('.c-rail a[href=\"/policy/changes\"]')"
+       ".click()")
+  facts = _dialog(b, c, "leave with unsaved text",
+                  shots / "modal-unsaved")
+  c.that(facts["ok"] == "Save and leave", "leaving offers to save first")
+  b.key("Escape")
+  b.wait(f"!{OPEN_DIALOG}", "Esc to close the dialog")
+  c.that(b.js("location.pathname") == "/policy/editor",
+         "Esc stays on the page")
+  b.js("document.querySelector('.c-rail a[href=\"/policy/changes\"]')"
+       ".click()")
+  _dialog(b, c, "leave with unsaved text, again")
+  _dialog_press(b, "extra")
+  b.wait("location.pathname === '/policy/changes'",
+         "leaving without saving")
+  modal_checks(b, c, url, shots)
+  drag_checks(b, c, url, shots)
+  drag_keyboard_and_warning(b, c, url, shots)
   b.goto(url + "/policy/review")
-  b.js("window.confirm = () => true;"
-       "document.querySelector('[data-post=\"/policy/discard\"]').click()")
+  _discard(b, c)
   b.wait("location.pathname === '/policy/rules'", "the discard")
   b.errors.clear()
+
+def _type_in_dialog(b, text):
+  b.js("(function () { var i = " + OPEN_DIALOG + ".querySelector('input');"
+       f" i.focus(); i.value = {text!r};"
+       " i.dispatchEvent(new Event('input', {bubbles: true})); })()")
+
+def modal_checks(b, c, url, shots):
+  """Everything the console asks, it asks in its own dialog."""
+  # ---- a new test case: a name, validated where it is typed
+  b.goto(url + "/policy/editor")
+  b.wait("document.querySelector('#fwl-editor').dataset.ready === 'true'",
+         "the editor")
+  b.js("document.querySelector('#new-test').focus();"
+       "document.querySelector('#new-test').click()")
+  facts = _dialog(b, c, "new test case", shots / "modal-new-test")
+  c.that(facts["title"] == "New test case" and
+         facts["ok"] == "Create test", "the dialog says what it makes")
+  c.that(b.js("document.activeElement.name") == "name" and
+         b.js(OPEN_DIALOG + ".querySelector('label span').textContent") ==
+         "File name", "the name field is labelled and has the focus")
+  _type_in_dialog(b, "not a name!")
+  b.key("Enter")
+  note = b.js(OPEN_DIALOG + ".querySelector('.c-dialog-note').textContent")
+  c.that(b.js(f"!!{OPEN_DIALOG}") and "Only letters" in note,
+         f"a name with other characters is refused in the dialog ({note!r})")
+  c.that(b.js(OPEN_DIALOG + ".querySelector('input')"
+              ".getAttribute('aria-invalid')") == "true",
+         "and the field is marked invalid")
+  b.shot(shots / "modal-new-test-invalid.png")
+  _type_in_dialog(b, "e2e-case.pkt")
+  b.key("Enter")
+  b.wait(f"!{OPEN_DIALOG}", "Enter to submit the dialog")
+  names = b.js("Array.from(document.querySelectorAll('#file-tabs "
+               "[data-file]')).map(e => e.dataset.file)")
+  c.that(names.count("e2e-case.pkt") == 1,
+         f"the test is a tab, with .pkt once ({names})")
+  b.js("document.querySelector('#new-test').focus();"
+       "document.querySelector('#new-test').click()")
+  _dialog(b, c, "a second new test case")
+  _type_in_dialog(b, "e2e-case")
+  b.key("Enter")
+  note = b.js(OPEN_DIALOG + ".querySelector('.c-dialog-note').textContent")
+  c.that("already a test called e2e-case.pkt" in note,
+         f"a name that exists is refused with a message ({note!r})")
+  b.key("Escape")
+  b.wait(f"!{OPEN_DIALOG}", "Esc to close the dialog")
+  c.that(b.js("document.activeElement.id") == "new-test",
+         "the focus goes back to the button that opened the dialog")
+  b.js("window.fwlEditor.save()")
+  b.wait("document.querySelector('#editor-state').textContent === 'saved'",
+         "the save")
+
+  # ---- remove a rule: cancel keeps it, Remove removes it
+  port = 40000 + int(time.time()) % 20000
+  _add_rule(b, c, url, "lan", port, "e2e: to be removed")
+  row = ("Array.from(document.querySelectorAll('#rules-table tr[data-row]'))"
+         f".filter(r => r.dataset.text.includes('{port}'))[0]")
+  b.js(row + ".click()")
+  b.wait("!document.querySelector('#rule-form [data-op=\"remove\"]')"
+         ".hidden", "the row's buttons")
+  b.js("document.querySelector('#rule-form [data-op=\"remove\"]').click()")
+  facts = _dialog(b, c, "remove rule", shots / "modal-remove-rule")
+  c.that(facts["ok"] == "Remove" and "candidate" in facts["effect"],
+         "removing says it is the candidate that changes")
+  _dialog_press(b, "cancel")
+  c.that(b.js(f"!!{row}"), "Cancel removes nothing")
+  b.js("document.querySelector('#rule-form [data-op=\"remove\"]').click()")
+  _dialog(b, c, "remove rule, again")
+  b.key("Enter")
+  b.wait(f"!({row})", "the rule to be removed")
+
+  # ---- revert now, from the bar
+  _add_rule(b, c, url, "lan", port + 1, "e2e: reverted by hand")
+  before = _status(b, "policy")
+  _apply(b, c, url, 5)
+  b.js("document.querySelector('.c-pending [data-post=\"/policy/revert\"]')"
+       ".click()")
+  facts = _dialog(b, c, "revert now", shots / "modal-revert-now")
+  c.that(facts["ok"] == "Revert now" and "at once" in facts["effect"],
+         "reverting says it happens at once")
+  _dialog_press(b)
+  b.wait("document.querySelector('.c-pending').hidden",
+         "the pending bar to go", seconds=30)
+  deadline = time.time() + 15
+  while _status(b, "policy") != before and time.time() < deadline:
+    b.pump(0.5)
+  c.that(_status(b, "policy") == before,
+         "the policy from before the change is loaded again")
+
+  # ---- lift a ban: immediate, and the dialog says so
+  b.goto(url + "/traffic/drops?src=10.9.0.66")
+  try:
+    b.wait("document.querySelectorAll('#drops-rows tr[data-row]').length "
+           "> 0", "a drop of the banned source", seconds=100)
+  except RuntimeError:
+    c.that(False, "the banned source was dropped and recorded")
+    return
+  b.js("Array.from(document.querySelectorAll('#drops-rows tr[data-row]'))"
+       ".filter(r => r.textContent.includes('banned'))[0].click()")
+  b.wait("!!document.querySelector('[data-inspector] "
+         "[data-action=\"forget\"]')", "the inspector's Lift the ban")
+  b.js("document.querySelector('[data-inspector] [data-action=\"forget\"]')"
+       ".click()")
+  facts = _dialog(b, c, "lift ban", shots / "modal-lift-ban")
+  c.that("10.9.0.66" in facts["title"] and "at once" in facts["effect"] and
+         "nothing to revert" in facts["effect"],
+         "lifting a ban says it is immediate and cannot be reverted")
+  c.that(b.js(OPEN_DIALOG + ".dataset.kind") == "immediate",
+         "and is drawn as an immediate action")
+  _dialog_press(b)
+  b.pump(1.5)
+  c.that(b.js("(document.querySelector('[data-inspector] [data-error]')"
+              " || {hidden: true}).hidden"),
+         "the ban was lifted: fd took the table write")
+
+RULE_TEXTS = ("Array.from(document.querySelectorAll('#rules-table "
+              "tr[data-row]')).map(r => r.dataset.text)")
+
+def _grip(b, index):
+  """The middle of rule `index`'s grip, and the row's top and bottom."""
+  return b.js(
+      "(function () { var r = document.querySelector('#rules-table "
+      f"tr[data-row=\"{index}\"]'); r.scrollIntoView({{block: 'nearest'}});"
+      " var g = r.querySelector('[data-grip]').getBoundingClientRect();"
+      " var q = r.getBoundingClientRect();"
+      " return [g.left + g.width / 2, g.top + g.height / 2, q.top,"
+      " q.bottom]; })()")
+
+def _carry(b, index, above):
+  """Pick rule `index` up by its grip and carry it over rule `above`."""
+  x, y, _, _ = _grip(b, index)
+  _, _, top, bottom = _grip(b, above)
+  b.mouse("move", x, y)
+  b.mouse("down", x, y)
+  target = top + (bottom - top) * 0.25
+  for step in range(1, 7):
+    b.mouse("move", x + 3 * step, y + (target - y) * step / 6)
+  b.pump(0.2)
+  return x + 18, target
+
+def drag_checks(b, c, url, shots, tag=""):
+  """Reordering in the builder by dragging a rule's grip."""
+  b.size(*DESKTOP)
+  b.goto(url + "/policy/rules?zone=wan")
+  if b.js("!!document.querySelector('[data-post=\"/policy/discard\"]')"):
+    _discard(b, c)
+    b.goto(url + "/policy/rules?zone=wan")
+  before = b.js(RULE_TEXTS)
+  c.that(len(before) >= 6, f"wan has rules to reorder ({len(before)}){tag}")
+  c.that(b.js("document.querySelectorAll('#rules-table [data-grip]')"
+              ".length") == len(before) - 1 and b.js(
+      "document.querySelector('#rules-table tr[data-default=\"true\"] "
+      ".c-grip').getAttribute('aria-disabled')") == "true",
+         f"every rule has a grip and the default says why it has none{tag}")
+
+  # Carried, then Esc: nothing moves and nothing is recorded.
+  x, y = _carry(b, 5, 3)
+  state = b.js("window.rulesDrag()")
+  c.that(state == {"from": 5, "to": 3},
+         f"rule 5 carried over rule 3 would land at 3 ({state}){tag}")
+  c.that(b.js("document.querySelector('#rules-table tr[data-row=\"5\"]')"
+              ".dataset.dragging") == "true" and b.js(
+      "(function () { var l = document.querySelector('.c-drop-line');"
+      " var r = document.querySelector('#rules-table tr[data-row=\"3\"]')"
+      ".getBoundingClientRect(); return !l.hidden && Math.abs("
+      "l.getBoundingClientRect().top + 1 - r.top) < 3; })()") and b.js(
+      "!!document.querySelector('.c-drag-ghost')"),
+         f"the row is dimmed, carried, and a line shows where it lands{tag}")
+  b.shot(shots / f"drag-mid{tag}.png")
+  b.key("Escape")
+  b.pump(0.2)
+  c.that(b.js("window.rulesDrag()") is None and
+         not b.js("!!document.querySelector('.c-drop-line')"),
+         f"Esc cancels the drag{tag}")
+  b.mouse("up", x, y)
+  b.pump(0.5)
+  c.that(b.js(RULE_TEXTS) == before and "moved=" not in b.js(
+      "location.search"), f"and nothing moved{tag}")
+
+  # Carried and dropped: one edit, the statement and nothing else.
+  x, y = _carry(b, 5, 3)
+  b.mouse("up", x, y)
+  b.wait("location.search.includes('moved=3')", "the move to be saved")
+  b.wait("document.documentElement.dataset.consoleReady === 'true'",
+         "the page after the move")
+  want = before[:2] + [before[4]] + before[2:4] + before[5:]
+  after = b.js(RULE_TEXTS)
+  c.that(after == want, f"rule 5 is now rule 3, the rest in order{tag}")
+  c.that(b.js("document.querySelector('#rules-table tr[data-moved]')"
+              ".dataset.row") == "3", f"the moved row is marked{tag}")
+  note = b.js("document.querySelector('#move-note').textContent")
+  c.that("fwl test:" in note and "pass with the new order" in note,
+         f"the tests ran on the new order, and the row says so "
+         f"({note.strip()!r}){tag}")
+  b.shot(shots / f"drag-dropped{tag}.png")
+  b.goto(url + "/policy/review")
+  rows = b.js("Array.from(document.querySelectorAll('#review-diff "
+              ".c-diff-row')).filter(r => ['add', 'del'].includes("
+              "r.dataset.kind)).map(r => [r.dataset.kind, "
+              "r.dataset.moved || '', r.textContent])")
+  c.that(len(rows) >= 2 and all(r[1] == "true" for r in rows),
+         f"the diff shows a move and nothing else ({rows}){tag}")
+  c.that(b.js("document.querySelector('[data-step=\"Test\"]')"
+              ".dataset.state") == "done",
+         f"the review ran the tests and they pass{tag}")
+  b.shot(shots / f"drag-review{tag}.png")
+  _discard(b, c)
+  b.wait("location.pathname === '/policy/rules'", "the discard")
+
+def drag_keyboard_and_warning(b, c, url, shots):
+  """The keyboard's way to reorder, and a move that breaks a test."""
+  b.goto(url + "/policy/rules?zone=wan")
+  before = b.js(RULE_TEXTS)
+  b.js("document.querySelector('#rules-table tr[data-row=\"2\"] "
+       "[data-grip]').focus()")
+  b.key(" ", code="Space")
+  c.that(b.js("window.rulesDrag()") == {"from": 2, "to": 2} and
+         "Picked up rule 2" in b.js(
+             "document.querySelector('#rules-live').textContent"),
+         "Space picks the rule up and says so")
+  b.key("ArrowDown")
+  b.key("ArrowDown")
+  c.that(b.js("window.rulesDrag()") == {"from": 2, "to": 4} and
+         "Position 4" in b.js(
+             "document.querySelector('#rules-live').textContent"),
+         "the arrows move it and the position is announced")
+  b.key("Escape")
+  c.that(b.js("window.rulesDrag()") is None and
+         "Cancelled" in b.js(
+             "document.querySelector('#rules-live').textContent") and
+         b.js(RULE_TEXTS) == before, "Esc cancels it")
+  b.key(" ", code="Space")
+  b.key("ArrowDown")
+  b.key(" ", code="Space")
+  b.wait("location.search.includes('moved=3')", "the keyboard's move")
+  b.wait("document.documentElement.dataset.consoleReady === 'true'",
+         "the page after the move")
+  c.that(b.js(RULE_TEXTS) == [before[0], before[2], before[1]] + before[3:],
+         "Space drops it one place down")
+  _discard(b, c)
+
+  # A rule that would shadow SSH, added below it and then carried above:
+  # the policy's own test notices, and the row says so.
+  b.goto(url + "/policy/rules?zone=wan")
+  b.js("var f = document.querySelector('#rule-form');"
+       "f.elements.action.value = 'drop';"
+       "f.elements.proto.value = 'tcp';"
+       "f.elements.ports.value = '22';"
+       "f.elements.src_kind.value = 'address';"
+       "f.elements.src.value = '192.0.2.10';"
+       "f.dispatchEvent(new Event('input', {bubbles: true}))")
+  shadow = ("drop if pkt.proto == tcp and pkt.src_ip == 192.0.2.10 and "
+            "pkt.dst_port == 22")
+  b.wait("document.querySelector('#rule-preview').textContent.includes("
+         "'192.0.2.10')", "the FWL of the shadowing rule")
+  b.js("document.querySelector('#rule-form button[type=submit]"
+       ":not([hidden])').click()")
+  b.wait(f"({RULE_TEXTS}).includes({shadow!r})", "the rule to be added")
+  texts = b.js(RULE_TEXTS)
+  ssh = texts.index("allow if pkt.proto == tcp and pkt.dst_port == 22") + 1
+  mine = texts.index(shadow) + 1
+  c.that(mine > ssh, "set rule put it below the SSH rule")
+  x, y = _carry(b, mine, ssh)
+  b.mouse("up", x, y)
+  b.wait(f"location.search.includes('moved={ssh}')", "the move")
+  b.wait("document.documentElement.dataset.consoleReady === 'true'",
+         "the page after the move")
+  note = b.js("document.querySelector('#move-note').textContent")
+  c.that(b.js("document.querySelector('#move-note').dataset.state") == "bad"
+         and "1 of 2 test(s) fail" in note and "SSH" in note,
+         f"a move that changes what decides for a test says so at the "
+         f"rule ({note.strip()!r})")
+  b.shot(shots / "drag-warning.png")
+  b.goto(url + "/policy/review")
+  c.that(b.js("document.querySelector('#apply-button').disabled"),
+         "and the pipeline will not apply it")
+  _discard(b, c)
+  b.wait("location.pathname === '/policy/rules'", "the discard")
 
 def viewer_checks(c, args, url, password):
   """A viewer sees the policy and can change nothing, page or no page."""
@@ -1165,9 +1651,21 @@ def main():
   ap.add_argument("--viewer-user", default="",
                   help="a viewer account, for what a viewer may not do")
   ap.add_argument("--viewer-password-file", default="")
+  ap.add_argument("--expect-stats", action="store_true",
+                  help="a zone of the box counts its verdicts and records "
+                       "its drops with TCP flags (stats, drop_events)")
   ap.add_argument("--expect-drops", action="store_true",
                   help="require drop events to be arriving")
+  ap.add_argument("--memory-mb", type=int,
+                  default=bounded.DEFAULT_MEMORY // 1024 ** 2,
+                  help="hard memory cap for this run and its browsers")
+  ap.add_argument("--timeout-s", type=int, default=bounded.DEFAULT_SECONDS,
+                  help="the whole run is ended after this long")
   args = ap.parse_args()
+  # Before a browser is started or a page is read: under a memory cap
+  # and a timeout, always. See bounded.py for why.
+  global IN_SCOPE  # pylint: disable=global-statement
+  IN_SCOPE = bounded.run_capped(args.memory_mb * 1024 ** 2, args.timeout_s)
   password = pathlib.Path(args.password_file).read_text().strip()
   url = args.url.rstrip("/")
 
@@ -1186,6 +1684,8 @@ def main():
       print("policy: a viewer")
       viewer_checks(c, args, url, pathlib.Path(
           args.viewer_password_file).read_text().strip())
+    c.that(not NATIVE_DIALOGS,
+           f"no native browser dialog opened: {NATIVE_DIALOGS}")
     print(f"{c.passed} checks passed, {len(c.failed)} failed; screenshots "
           f"in {args.shots}")
     return 1 if c.failed else 0
@@ -1198,8 +1698,9 @@ def main():
          lambda: auth_page_checks(b, c, url, args.setup_url, args.shots)),
         ("login", lambda: login(b, c, url, args.user, password)),
         ("shell and keyboard", lambda: shell_checks(b, c, url)),
-        ("overview", lambda: overview_checks(b, c, url)),
-        ("drops", lambda: drops_checks(b, c, url, args.expect_drops)),
+        ("overview", lambda: overview_checks(b, c, url, args.expect_stats)),
+        ("drops", lambda: drops_checks(b, c, url, args.expect_drops,
+                                       args.expect_stats)),
         ("connections and NAT", lambda: table_checks(b, c, url)),
     ]
     for name, step in steps:
@@ -1234,6 +1735,8 @@ def main():
   if args.firefox:
     print("layout at every window size, in Firefox")
     firefox_layout(c, args, url, password)
+  c.that(not NATIVE_DIALOGS,
+         f"no native browser dialog opened: {NATIVE_DIALOGS}")
   print(f"{c.passed} checks passed, {len(c.failed)} failed; screenshots in "
         f"{args.shots}")
   return 1 if c.failed else 0
