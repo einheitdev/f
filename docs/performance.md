@@ -2,6 +2,8 @@
 
 The firewall on a bench rig, first; then f as a Kubernetes CNI on Google Kubernetes Engine against Dataplane V2 and Calico, in [Kubernetes CNI](#kubernetes-cni).
 
+## Firewall
+
 Measured on the bench against **RFC 2544: the highest offered rate at which nothing is lost**, not the packets that survived an overload. Rig is an Orange Pi 5 Plus (RK3588: 4x A76 @ 2.4 GHz + 4x A55 @ 1.8 GHz), ConnectX 10 GbE, DACs straight into the generator. Figures are at 0.01% loss.
 
 The policy under test is a single `redirect to <zone>` with no rule set, no conntrack and no NAT, but it is real L3 forwarding, not an L2 bounce: every packet gets a FIB lookup against this box's routing table, a MAC rewrite and a TTL decrement.
@@ -41,7 +43,8 @@ Netgate publishes a second figure for the same traffic through 10,000 ACLs. Meas
 | Netgate 8200 MAX, 10k ACLs | $1,749 | 18.55 Gb/s | 5.10 Gb/s |
 | **`f`, 10k prefixes** | ~200 EUR | **19.60 Gb/s** | **10.70 Gb/s** |
 
-![The same blocklist written as rules and as one table lookup](img/rules-vs-table.png)
+![The same blocklist written as rules and as one table lookup](img/rules-vs-table.png#gh-light-mode-only)
+![The same blocklist written as rules and as one table lookup](img/rules-vs-table-dark.png#gh-dark-mode-only)
 
 The blocklist costs 1.2% against the same test with no policy at all, and the program stays 227 instructions whether it holds 1,000 prefixes or 50,000: the size is in a map, not in the code.
 
@@ -79,7 +82,8 @@ f as the CNI of a Google Kubernetes Engine cluster, against the two datapaths GK
 - *Since 0.12*: [direct server return for NodePorts](#direct-server-return-for-nodeports) and the cost of [flow records](#flow-records-what-seeing-every-connection-costs).
 - **0.15.0** against upstream Cilium 1.20.5 again, as released and installed with `kubectl f install`, the 0.9.0 comparison repeated: f was faster on one node on every cluster, with Hubble on or off; across nodes it had the lower median latency on every cluster and a 4.7-16.9% higher connection rate than Cilium without Hubble, but a higher p99 latency in three of four runs on one pair of clusters. It programmed Services in about half the time, and its pods used 34.5-37.3% of Cilium's memory with the same history (61.6% with WireGuard). f 0.9.0 on the same VMs measured within 7% of 0.15.0 ([the comparison](#f-0150-against-upstream-cilium)).
 
-![TCP_RR p50 latency and TCP_CRR rate per path, f 0.15.0 against Cilium 1.20.5](img/cni-vs-cilium-0.15.0.png)
+![TCP_RR p50 latency and TCP_CRR rate per path, f 0.15.0 against Cilium 1.20.5](img/cni-vs-cilium-0.15.0.png#gh-light-mode-only)
+![TCP_RR p50 latency and TCP_CRR rate per path, f 0.15.0 against Cilium 1.20.5](img/cni-vs-cilium-0.15.0-dark.png#gh-dark-mode-only)
 
 ### The clusters
 
@@ -111,7 +115,8 @@ The pods are pinned with `nodeName`: on node A the client and a same-node server
 
 **It was not ahead everywhere.** Calico's p99 latency across nodes was as low as f's (165 µs against 169) and lower with policies in force (164 against 189); policies cost f something where they cost the others nothing measurable (with 21 of them: p50 73 to 80 µs, 8% fewer connections a second, p99 +12%); 101 policies on one pod it did not enforce at all; and with 4,000 Services it was slower than Dataplane V2 to program a change. Those and two more are [below](#what-f-does-worse); on master the policies, the 4,000 Services and the 4-tuple collision measure as fixed ([Rerun before 0.8.2](#rerun-before-082)).
 
-![TCP_RR p50 latency and TCP_CRR rate, per path and CNI](img/cni-latency.png)
+![TCP_RR p50 latency and TCP_CRR rate, per path and CNI](img/cni-latency.png#gh-light-mode-only)
+![TCP_RR p50 latency and TCP_CRR rate, per path and CNI](img/cni-latency-dark.png#gh-dark-mode-only)
 
 **same node**, median (min-max) of the runs
 
@@ -200,7 +205,8 @@ The CNI pods' memory is the kubelet's working set, which includes what the kerne
 
 ### Service programming
 
-![A new Service, created to first connection, by Service count](img/cni-services.png)
+![A new Service, created to first connection, by Service count](img/cni-services.png#gh-light-mode-only)
+![A new Service, created to first connection, by Service count](img/cni-services-dark.png#gh-dark-mode-only)
 
 Seconds, median (min-max) of five; the batches once each:
 
@@ -489,7 +495,8 @@ f 0.9.0 as released against upstream Cilium 1.20.5, the latest stable release, i
 
 **The short version.** Against Cilium as its own GKE guide installs it, f opened 1.4x as many connections a second across nodes and 1.8x on one node, at a fifth of the CPU, with a lower p99 latency. It also used a third of the memory and programmed Services in half the time. It was level on median latency and bandwidth across nodes, and behind on same-node bandwidth. Most of that connection-rate lead is Hubble, Cilium's flow observability, which the chart turns on by default. With Hubble off, Cilium was within reach of f or ahead of it on one pair of clusters' VMs, and well behind on the other pair's. The clusters differed by more than the CNIs did, so these runs cannot say which of the two datapaths is faster. The things that held on every cluster: f's lower p99 latency across nodes, its lower memory and its faster Service programming. With WireGuard on, both reached the same 1.5-1.6 Gb/s. That ceiling is not either CNI's, and f's median latency was 13-19% higher there.
 
-![TCP_RR p50 latency and TCP_CRR rate per path, f 0.9.0 against Cilium 1.20.5](img/cni-vs-cilium.png)
+![TCP_RR p50 latency and TCP_CRR rate per path, f 0.9.0 against Cilium 1.20.5](img/cni-vs-cilium.png#gh-light-mode-only)
+![TCP_RR p50 latency and TCP_CRR rate per path, f 0.9.0 against Cilium 1.20.5](img/cni-vs-cilium-dark.png#gh-dark-mode-only)
 
 #### The clusters
 
@@ -685,7 +692,8 @@ f 0.15.0 as released against upstream Cilium 1.20.5, measured on 2026-12-05 the 
 
 **The short version.** f was ahead of Cilium on one node on every cluster, with Hubble on or off: 12-23% more bandwidth in one stream, 18-19 against 21-22 µs per request, and 21-40% more connections a second than Cilium without Hubble (more than twice as many as with it). Across nodes both reached the VM's 16 Gb/s; f's median latency was lower in every comparison, by 1-11 µs (63-70 against 69-75 µs), and its connection rate was 4.7-16.9% higher than Cilium without Hubble and 14.5-52.5% higher than with it. f's p99 latency across nodes was lower on pair 1 (127-128 against 135-137 µs) and, on pair 2, higher in three runs (199-242 against 170 µs) and lower in a fourth (149 against 180): the 0.9.0 comparison's "lower p99 on every cluster" did not hold this time. f programmed Services in about half Cilium's time at every count. Memory depends on what happened to the pods before it is read; with the same history on both, f's pods used 37.3% of Cilium's on fresh installs, 34.5% after both were restarted, and 61.6% with WireGuard on both. With WireGuard on both, f had the lower latency and the higher connection rate, and a lower 64-byte UDP rate. A same-VM control of f 0.9.0 measured within 7% of 0.15.0, so the gap to the 0.9.0 numbers is the VMs, not the release.
 
-![TCP_RR p50 latency and TCP_CRR rate per path, f 0.15.0 against Cilium 1.20.5](img/cni-vs-cilium-0.15.0.png)
+![TCP_RR p50 latency and TCP_CRR rate per path, f 0.15.0 against Cilium 1.20.5](img/cni-vs-cilium-0.15.0.png#gh-light-mode-only)
+![TCP_RR p50 latency and TCP_CRR rate per path, f 0.15.0 against Cilium 1.20.5](img/cni-vs-cilium-0.15.0-dark.png#gh-dark-mode-only)
 
 #### The clusters
 

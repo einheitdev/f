@@ -34,12 +34,81 @@ function blogHasPosts(): boolean {
   });
 }
 
+// The FirewallPolicy of docs/quickstart-kind.md (web-guard.yaml), shown
+// verbatim on the home page, so it stays the one the quickstart runs.
+function heroPolicy(): string {
+  const page = fs.readFileSync(
+    path.join(__dirname, '..', 'docs', 'quickstart-kind.md'), 'utf8');
+  const m = page.match(/cat > web-guard\.yaml <<'EOF'\n([\s\S]*?)\nEOF\n/);
+  if (!m) {
+    throw new Error('docs/quickstart-kind.md has no web-guard.yaml');
+  }
+  return m[1];
+}
+
+interface Post {
+  title: string;
+  permalink: string;
+  date: string;
+  excerpt: string;
+}
+
+// Markdown inline syntax taken out of a paragraph, for the home page's
+// excerpt of a post: links keep their text, code its content.
+function plain(text: string): string {
+  return text
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/[`*_]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// The newest post the production build publishes, or null: its title,
+// URL, date (from the directory, YYYY-MM-DD-slug) and first paragraph.
+function latestPost(): Post | null {
+  const blog = path.join(__dirname, 'blog');
+  const posts = fs.readdirSync(blog, {recursive: true, encoding: 'utf8'})
+    .filter((f) => /\.mdx?$/.test(f))
+    .sort()
+    .reverse();
+  for (const f of posts) {
+    const text = fs.readFileSync(path.join(blog, f), 'utf8');
+    const m = text.match(/^---\n([\s\S]*?)\n---\n([\s\S]*)$/);
+    const front = m ? m[1] : '';
+    if (process.env.NODE_ENV === 'production' &&
+        /^draft:\s*true\s*$/m.test(front)) {
+      continue;
+    }
+    const dated = f.match(/(\d{4})-(\d{2})-(\d{2})-([^/]+?)(?:\/|\.mdx?$)/);
+    if (!dated) {
+      continue;
+    }
+    const field = (k: string) => {
+      const v = front.match(new RegExp(`^${k}:\\s*(.*)$`, 'm'));
+      return v ? v[1].trim().replace(/^"(.*)"$/, '$1') : '';
+    };
+    const slug = field('slug') ||
+      `${dated[1]}/${dated[2]}/${dated[3]}/${dated[4]}`;
+    const body = (m ? m[2] : text).split(/\n\s*\n/)
+      .map((p) => p.trim())
+      .find((p) => p && !/^(import |\{\/\*|#|!\[|<)/.test(p)) || '';
+    return {
+      title: field('title'),
+      permalink: `/blog/${slug}/`,
+      date: `${dated[1]}-${dated[2]}-${dated[3]}`,
+      excerpt: plain(body),
+    };
+  }
+  return null;
+}
+
 const GITHUB = 'https://github.com/einheitdev/f';
 
 const config: Config = {
-  title: 'f',
-  tagline: 'An eBPF firewall and Kubernetes CNI, programmed in FWL',
-  favicon: 'img/favicon.png',
+  title: 'einheit f',
+  tagline: 'Network policy you can test before it runs',
+  favicon: 'img/favicon.ico',
 
   url: 'https://einheit.dev',
   baseUrl: '/',
@@ -53,6 +122,8 @@ const config: Config = {
 
   customFields: {
     release: latestRelease(),
+    heroPolicy: heroPolicy(),
+    latestPost: latestPost(),
   },
 
   // docs/ is CommonMark written for GitHub, not MDX: `<` and `{` are
@@ -70,11 +141,21 @@ const config: Config = {
     locales: ['en'],
   },
 
-  stylesheets: [
-    {
-      href: 'https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Fira+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&display=swap',
-      type: 'text/css',
-    },
+  // No stylesheet or font from another host: the fonts are
+  // static/fonts, named in src/css/custom.css, so no request leaves
+  // einheit.dev for them.
+  headTags: [
+    {tagName: 'link', attributes: {
+      rel: 'icon', type: 'image/png', sizes: '32x32',
+      href: '/img/favicon-32.png'}},
+    {tagName: 'link', attributes: {
+      rel: 'icon', type: 'image/png', sizes: '16x16',
+      href: '/img/favicon-16.png'}},
+    {tagName: 'link', attributes: {
+      rel: 'apple-touch-icon', sizes: '180x180',
+      href: '/img/apple-touch-icon.png'}},
+    {tagName: 'link', attributes: {
+      rel: 'manifest', href: '/site.webmanifest'}},
   ],
 
   plugins: [
@@ -108,12 +189,16 @@ const config: Config = {
         blog: {
           path: 'blog',
           routeBasePath: 'blog',
+          blogTitle: 'Blog',
+          blogDescription: 'Notes on einheit f, the eBPF firewall and '
+            + 'Kubernetes CNI: what it measures, how it works, what it '
+            + 'does not do.',
           blogSidebarCount: 0,
           showReadingTime: false,
           onUntruncatedBlogPosts: 'ignore',
         },
         theme: {
-          customCss: './src/css/custom.css',
+          customCss: ['./src/css/custom.css', './src/css/pages.css'],
         },
       } satisfies Preset.Options,
     ],
@@ -121,33 +206,38 @@ const config: Config = {
 
   themeConfig: {
     colorMode: {
-      defaultMode: 'dark',
-      respectPrefersColorScheme: false,
+      defaultMode: 'light',
+      respectPrefersColorScheme: true,
     },
+    // The card links show when shared (brand/cards.py); a post's own is
+    // its front matter's image.
+    image: 'img/og-default.png',
     navbar: {
       title: '',
       logo: {
         alt: 'einheit f',
-        src: 'img/logo-light.svg',
-        srcDark: 'img/logo.svg',
-        height: '40px',
+        src: 'img/logo-lockup-light.svg',
+        srcDark: 'img/logo-lockup-dark.svg',
+        width: 116,
+        height: 32,
       },
       items: [
+        {
+          type: 'dropdown',
+          label: 'Product',
+          position: 'left',
+          items: [
+            {to: '/kubernetes/', label: 'Kubernetes CNI'},
+            {to: '/firewall/', label: 'Firewall'},
+            {to: '/install/', label: 'Install'},
+            {to: '/docs/changelog/', label: 'Changelog'},
+          ],
+        },
         {
           to: '/docs/',
           label: 'Docs',
           position: 'left',
           activeBaseRegex: '^/docs/(?!changelog/)',
-        },
-        {
-          to: '/install/',
-          label: 'Install',
-          position: 'left',
-        },
-        {
-          to: '/docs/fwl/',
-          label: 'FWL',
-          position: 'left',
         },
         {
           to: '/benchmarks/',
@@ -160,75 +250,68 @@ const config: Config = {
           position: 'left' as const,
         }] : []),
         {
-          to: '/docs/changelog/',
-          label: 'Changelog',
-          position: 'left',
-        },
-        {
           href: GITHUB,
           label: 'GitHub',
           position: 'right',
+          className: 'navbar-github',
+        },
+        {
+          to: '/install/',
+          label: 'Get started',
+          position: 'right',
+          className: 'navbar-cta',
         },
       ],
     },
-    footer: {
-      copyright: `f is open-source software under the MIT license. Source on <a href="${GITHUB}">GitHub</a>.`,
-    },
+    // The footer is src/theme/Footer.
+    // Paper and ink: one red for keywords, green strings, blue keys and
+    // numbers, every colour at least 4.5:1 on its background (#edede8
+    // light, #1a1a19 dark).
     prism: {
       theme: {
         plain: {
-          color: '#313131',
-          backgroundColor: '#f2f2f2',
+          color: '#111111',
+          backgroundColor: '#edede8',
         },
         styles: [
-          {types: ['keyword', 'builtin'],
-           style: {color: '#1d8a8a'}},
-          {types: ['string', 'char', 'template-string',
-                   'attr-value'],
-           style: {color: '#2f8a5c'}},
-          {types: ['number'],
-           style: {color: '#b4207a'}},
-          {types: ['operator'],
-           style: {color: '#c0392b'}},
+          {types: ['keyword', 'builtin', 'operator', 'important'],
+           style: {color: '#b3261e'}},
+          {types: ['string', 'char', 'template-string', 'attr-value',
+                   'regex'],
+           style: {color: '#1d6a43'}},
+          {types: ['number', 'boolean', 'constant', 'property',
+                   'attr-name', 'atrule', 'tag'],
+           style: {color: '#1f4e99'}},
           {types: ['function', 'class-name'],
-           style: {color: '#b25a12'}},
-          {types: ['comment', 'block-comment',
-                   'prolog', 'doctype', 'cdata'],
-           style: {color: '#828282'}},
+           style: {color: '#111111', fontWeight: '600'}},
+          {types: ['comment', 'block-comment', 'prolog', 'doctype',
+                   'cdata'],
+           style: {color: '#5a5a57', fontStyle: 'italic'}},
           {types: ['punctuation'],
-           style: {color: '#313131'}},
-          {types: ['constant', 'property'],
-           style: {color: '#1d8a8a'}},
-          {types: ['regex', 'important'],
-           style: {color: '#b4207a'}},
+           style: {color: '#3c3c3a'}},
         ],
       },
       darkTheme: {
         plain: {
-          color: '#efdfc3',
-          backgroundColor: '#1c1c1c',
+          color: '#f2f1ec',
+          backgroundColor: '#1a1a19',
         },
         styles: [
-          {types: ['keyword', 'builtin'],
-           style: {color: '#3bdede'}},
-          {types: ['string', 'char', 'template-string',
-                   'attr-value'],
-           style: {color: '#3bde8c'}},
-          {types: ['number'],
-           style: {color: '#f91bff'}},
-          {types: ['operator'],
-           style: {color: '#de3b3b'}},
+          {types: ['keyword', 'builtin', 'operator', 'important'],
+           style: {color: '#ff6b60'}},
+          {types: ['string', 'char', 'template-string', 'attr-value',
+                   'regex'],
+           style: {color: '#8fd4ae'}},
+          {types: ['number', 'boolean', 'constant', 'property',
+                   'attr-name', 'atrule', 'tag'],
+           style: {color: '#9dbbf5'}},
           {types: ['function', 'class-name'],
-           style: {color: '#ff7f2a'}},
-          {types: ['comment', 'block-comment',
-                   'prolog', 'doctype', 'cdata'],
-           style: {color: '#828282'}},
+           style: {color: '#f2f1ec', fontWeight: '600'}},
+          {types: ['comment', 'block-comment', 'prolog', 'doctype',
+                   'cdata'],
+           style: {color: '#8f8e88', fontStyle: 'italic'}},
           {types: ['punctuation'],
-           style: {color: '#efdfc3'}},
-          {types: ['constant', 'property'],
-           style: {color: '#3bdede'}},
-          {types: ['regex', 'important'],
-           style: {color: '#f91bff'}},
+           style: {color: '#b5b4ae'}},
         ],
       },
       additionalLanguages: ['bash', 'toml', 'ini', 'yaml', 'json'],

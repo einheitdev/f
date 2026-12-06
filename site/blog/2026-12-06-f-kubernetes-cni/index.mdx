@@ -3,7 +3,12 @@ title: "einheit f: a Kubernetes CNI where policy is a program with tests"
 slug: f-kubernetes-cni
 authors: karl
 tags: [kubernetes, cni, ebpf, networkpolicy]
+description: "einheit f as a Kubernetes CNI: measured against upstream Cilium on GKE, the three things it does differently, and what it does not do."
+image: /img/blog/f-kubernetes-cni.png
 ---
+
+<img className="e-card" src="/img/blog/f-kubernetes-cni.png#gh-light-mode-only" alt="" width="1200" height="630" />
+<img className="e-card" src="/img/blog/f-kubernetes-cni-dark.png#gh-dark-mode-only" alt="" width="1200" height="630" />
 
 einheit f (f for short) is an eBPF datapath and a policy language, FWL, that compiles to BPF, and I build it. It runs as a firewall on a Linux box, and as a Kubernetes CNI: pod networking, NetworkPolicy, Services of every type with kube-proxy optional, masquerade, IPv4 and IPv6, and WireGuard between nodes. It is MIT-licensed, the numbers here are from release 0.15.0, and it is pre-1.0: its own resources are `v1alpha1`, and support is best effort for the latest release.
 
@@ -15,7 +20,8 @@ In this post I cover the CNI: what I measured it doing against Cilium, the three
 
 I ran f 0.15.0, as released and installed with `kubectl f install`, against upstream Cilium 1.20.5 on Google Kubernetes Engine on 2026-12-05. Cilium was installed with the Helm values of its own GKE guide, plus kube-proxy replacement. Two pairs of three-node clusters (`n2-standard-8`, one zone), each pair measured at the same time by the same harness: netperf request/response and connection rate, iperf3 throughput, UDP, on one node, across nodes and through a ClusterIP; 21 and 101 NetworkPolicies; Service programming up to 4,000 Services. Five repetitions each (three for the Hubble, restart and control runs). The harness runs against any kubeconfig, and every raw result is in the repository.
 
-![TCP_RR p50 latency and TCP_CRR rate per path, f 0.15.0 against Cilium 1.20.5](./cni-vs-cilium-0.15.0.png)
+![TCP_RR p50 latency and TCP_CRR rate per path, f 0.15.0 against Cilium 1.20.5](./cni-vs-cilium-0.15.0.png#gh-light-mode-only)
+![TCP_RR p50 latency and TCP_CRR rate per path, f 0.15.0 against Cilium 1.20.5](./cni-vs-cilium-0.15.0-dark.png#gh-dark-mode-only)
 
 What the runs showed:
 

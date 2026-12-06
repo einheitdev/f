@@ -1,12 +1,29 @@
 # einheit.dev
 
-The website for f, served at https://einheit.dev by GitHub Pages: a landing page, the documentation, the install page, the benchmarks, a blog and the changelog. [Docusaurus](https://docusaurus.io/) 3.9, set up as [hyper-derp.dev](https://hyper-derp.dev)'s site is.
+The website for f, served at https://einheit.dev by GitHub Pages: a home page, a page for each product (the Kubernetes CNI and the firewall), the documentation, the install page, the benchmarks, a blog and the changelog. [Docusaurus](https://docusaurus.io/) 3.9, in einheit's identity.
+
+## The look
+
+Paper and ink: one red accent, IBM Plex Sans and Plex Mono, square corners, ink rules, light and dark following the visitor's system setting (with a toggle).
+
+- [src/css/custom.css](src/css/custom.css): the palette, the fonts and Docusaurus's own pages (navbar, docs, blog, tables, code, admonitions). Its header says which colours were adjusted for contrast.
+- [src/css/pages.css](src/css/pages.css) and [src/components/Brand.tsx](src/components/Brand.tsx): the home and product pages' sections, buttons, ink code panels and figures.
+- [src/theme/Footer/](src/theme/Footer/index.tsx): the footer. The navbar is `themeConfig.navbar` in [docusaurus.config.ts](docusaurus.config.ts), with its two Prism themes.
+- Room: sections are far apart and separated by whitespace or one hairline, not boxes; headlines are Plex Sans 500 with tight tracking, in sentence case; prose stops at about 62 to 66 characters. The docs keep their density, with a little more air.
+- Packet fields ([src/components/PacketField.tsx](src/components/PacketField.tsx), drawing code in [src/components/packets/](src/components/packets/)): small worlds of glyphs under a view that sways slowly about the corner, on a 2D canvas with no library. Structures are see-through clouds of glyphs ([glyph.ts](src/components/packets/glyph.ts)): each solid is sampled on a lattice through its volume, every point of its shell and one in three inside, and each point is drawn as an IBM Plex Mono glyph from a density ramp (`· : + × * #`) picked by where it sits (edges and corners densest, the top next, other faces and the inside airy) and how near it is, faded towards the paper with depth, with a few twinkling one step denser; so a cube reads as a cube while you can see through it. A packet is one filled square, ink or red when dropped, never smaller than about 6 CSS px. Glyphs are 7.5 to 11 CSS px, rendered once per glyph, colour and size into an atlas in the site's mono font once it has loaded (`document.fonts`), and drawn with `drawImage`; the hero stays under 4 ms a frame at 1440 px and 2x. Four shapes: `hero` (sources, a gate, hosts), `wall` (the firewall, crenellated), `layers` (a policy: four plates of tiles) and `cluster` (Kubernetes: four node cubes and dashed links). They draw only while on screen and the tab is visible, are a still with reduced motion, take their colours from the CSS variables (`inkVar` and `paperVar` for an inverted section), and use a coarser lattice on small screens.
+- Scenes ([src/components/PacketScene.tsx](src/components/PacketScene.tsx), data in [src/components/packets/scenes.ts](src/components/packets/scenes.ts)): a player for a snippet of FWL. It sits open on the page, with no frame or panel: a head with the file, its language, a hairline timeline of the loop with a small tick at each decision (red for a drop) and the transport as quiet borderless icon buttons (restart, play or pause, step to the next packet's decision). The code is on the paper with subtle line numbers and the colours of [src/components/tokens.ts](src/components/tokens.ts) (deepened for the light paper in the scene block of `pages.css`); the deciding line is lit with a band, red for a drop, with the verdict as a small word at its end. The stage beside it is an isometric view straight on the page with a faint dotted floor: places as see-through boxes of glyphs (a host a cube, a table a tray with its entries as squares), the gate a tall slab, routes dashed, packets squares. Under the code, a plain status line has the verdict word in its colour, the note and the loop's tally, small and muted. A scene is data: its lines, which lines make each rule, its places and a timeline of packets with the rules that decide them. A packet with `queued` leaves early and waits in a queue in front of the gate, `GAP` behind the one ahead of it, and goes in only once that one is clear, so no two packets ever share the gate; a dropped packet falls clear of it, an answer leaves only once the request has arrived, and only the head of a queue is tagged. The lines must be copied from the file the scene names; `npm test` checks that, that every timeline agrees with its verdicts, that no two packets in view overlap, and the ticks, stepping and tally. With reduced motion every scene is a still with its deciding line lit, and stepping shows the next still. Several scenes share a row of text tabs, the chosen one over a red rule, a two-column grid under 600 px (`SceneTabs`, roving tabindex, arrow keys, Home and End).
+- `npm run demo -- <out.html>` writes one self-contained page with every field and scene, light and dark, from the same code (and the player's rules from `pages.css`, between its `scene` and `tokens` markers), for review without building the site; `<out.html>#bench` times each one.
+- The benchmark charts are drawn by [docs/img/make_charts.py](../docs/img/make_charts.py) in the same palette and fonts, twice: `<name>.png` on paper and `<name>-dark.png` on ink, with f always in the red and the comparison series in colours checked for colour-blind readers in both themes. Markdown shows them as GitHub does, `![alt](img/<name>.png#gh-light-mode-only)` followed by `![alt](img/<name>-dark.png#gh-dark-mode-only)`: GitHub picks by the reader's theme, and on the site a rule in `custom.css` hides the other one. The `Chart` component ([src/components/Chart.tsx](src/components/Chart.tsx)) takes both as `src` and `dark`.
+- The fonts are self-hosted in [static/fonts/](static/fonts/) with their licence: the site makes no request to a font service. The logo, icon and favicons in `static/img/` are generated by [brand/logo.py](../brand/README.md); change them there.
+
+The home page's FirewallPolicy is read from [docs/quickstart-kind.md](../docs/quickstart-kind.md) (`web-guard.yaml`) and its latest post from `blog/`, both by `docusaurus.config.ts`, so neither is copied. Every number on the home and product pages is quoted from `docs/performance.md`, `docs/conformance.md` or the README: change it there first.
 
 ## Where the pages come from
 
 | on the site | from |
 |---|---|
-| `/` and `/install/` | [src/pages/](src/pages/) |
+| `/`, `/kubernetes/`, `/firewall/` | [src/pages/](src/pages/) (`index.tsx`, `kubernetes.tsx`, `firewall.tsx`), React |
+| `/install/` | [src/pages/install.mdx](src/pages/install.mdx) |
 | `/docs/` | the repository's [docs/](../docs/README.md), generated, never edited here |
 | `/docs/changelog/` | [CHANGELOG.md](../CHANGELOG.md), generated |
 | `/benchmarks/` | [benchmarks/index.mdx](benchmarks/index.mdx), a summary that quotes the two pages below |
@@ -32,6 +49,7 @@ npm ci
 npm start              # http://localhost:3000, drafts shown
 npm run build          # what the workflow builds; fails on a broken link
 npm run serve          # serve build/ at http://localhost:3000
+npm test               # the packet fields and scenes
 ```
 
 `npm start` reloads on changes under `site/`, but not on changes in `docs/`: run `npm run sync` (or restart) after editing a page there.
@@ -42,7 +60,7 @@ The build fails on a broken link or anchor (`onBrokenLinks` and `onBrokenAnchors
 
 ## The blog
 
-A post with `draft: true` in its front matter shows under `npm start` and is left out of `npm run build`, so it is not published. While no post is published there is no `/blog/` and the navbar does not link it. The launch post is drafted outside this repo until it is reviewed; it goes in as `blog/<date>-<slug>/index.mdx`.
+A post with `draft: true` in its front matter shows under `npm start` and is left out of `npm run build`, so it is not published. While no post is published there is no `/blog/` and the navbar does not link it. The launch post is drafted outside this repo until it is reviewed; it goes in as `blog/<date>-<slug>/index.mdx`. Each post has a card, its title beside a field of glyph cubes seeded by its slug, made by [brand/cards.py](../brand/README.md#social-cards): its front matter names the light one as `image:` (the post's `og:image`; the site's default is `static/img/og-default.png`), and the post opens with both as `<img className="e-card" src="/img/blog/<slug>.png#gh-light-mode-only" alt="" />` and the same for `-dark.png#gh-dark-mode-only` (decorative, so an empty `alt`, which Markdown cannot write), which the blog's list shows too. The list has its own `h1` and description (`src/theme/BlogListPage/`). Run it after adding a post or changing a title.
 
 ## How it deploys
 
