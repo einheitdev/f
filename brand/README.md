@@ -29,9 +29,18 @@ The website's full palette and type are in [site/src/css/custom.css](../site/src
 | `out/apple-touch-icon.png` | 180 px, square |
 | `source/einheit-prototype.jpg` | the hand-made prototype of the wordmark |
 | `source/wordmark.svg` | its trace, the wordmark's outlines |
+| `out/cards/` | the social cards, by [cards.py](cards.py): `og-default.svg` and `blog-<slug>.svg` and `-dark.svg` per post |
 | `fonts/` | IBM Plex Serif SemiBold Italic, for the f, with its licence |
 
 `logo.py` also copies the files the website uses into `site/static/img/` (named in `SITE_FILES`). The Helm chart's icon (`deploy/helm/f/Chart.yaml`) is `out/icon-light.svg` on `master`.
+
+## Social cards
+
+[cards.py](cards.py) draws the cards a link to einheit.dev shows when it is shared (`og:image`), 1200 x 630, paper and ink: the default card (the lockup, the tagline and a field of glyph cubes) and, for each post in `site/blog/`, a card with its title and date beside a field seeded by its slug, so every post gets its own and a rebuild draws the same one. The fields are the site's motif: cubes sampled on a lattice and drawn as Plex Mono glyphs (`· : + × * #`), edges densest, faded with depth, a dotted route with its packets, one red. Text and glyphs are outlines from the site's own fonts in `site/static/fonts` (Plex Sans set with its kerning), so nothing needs them installed. It writes the SVGs to `out/cards/` and the PNGs the site serves: `site/static/img/og-default.png` (the site's `themeConfig.image`) and `site/static/img/blog/<slug>.png` and `<slug>-dark.png`. A post's front matter names its light card as `image:`, and the post shows both at its head with GitHub's `#gh-light-mode-only` and `#gh-dark-mode-only`. After adding a post or changing a title, run it and commit what it writes; the test fails when they are stale.
+
+```
+/tmp/brand-venv/bin/python brand/cards.py
+```
 
 ## Rebuilding
 

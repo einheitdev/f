@@ -205,7 +205,9 @@ const config: Config = {
       defaultMode: 'light',
       respectPrefersColorScheme: true,
     },
-    image: 'img/icon-512.png',
+    // The card links show when shared (brand/cards.py); a post's own is
+    // its front matter's image.
+    image: 'img/og-default.png',
     navbar: {
       title: '',
       logo: {

@@ -1,5 +1,7 @@
-# brand/logo.py and its test.
+# brand/logo.py, brand/cards.py and their tests.
 fonttools>=4.50
+# cards.py reads the site's WOFF2 fonts.
+brotli>=1.0
 numpy>=1.26
 pillow>=11
 pytest

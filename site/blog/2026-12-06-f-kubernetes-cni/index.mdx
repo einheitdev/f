@@ -3,7 +3,12 @@ title: "einheit f: a Kubernetes CNI where policy is a program with tests"
 slug: f-kubernetes-cni
 authors: karl
 tags: [kubernetes, cni, ebpf, networkpolicy]
+description: "einheit f as a Kubernetes CNI: measured against upstream Cilium on GKE, the three things it does differently, and what it does not do."
+image: /img/blog/f-kubernetes-cni.png
 ---
+
+![](/img/blog/f-kubernetes-cni.png#gh-light-mode-only)
+![](/img/blog/f-kubernetes-cni-dark.png#gh-dark-mode-only)
 
 einheit f (f for short) is an eBPF datapath and a policy language, FWL, that compiles to BPF, and I build it. It runs as a firewall on a Linux box, and as a Kubernetes CNI: pod networking, NetworkPolicy, Services of every type with kube-proxy optional, masquerade, IPv4 and IPv6, and WireGuard between nodes. It is MIT-licensed, the numbers here are from release 0.15.0, and it is pre-1.0: its own resources are `v1alpha1`, and support is best effort for the latest release.
 

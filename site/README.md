@@ -60,7 +60,7 @@ The build fails on a broken link or anchor (`onBrokenLinks` and `onBrokenAnchors
 
 ## The blog
 
-A post with `draft: true` in its front matter shows under `npm start` and is left out of `npm run build`, so it is not published. While no post is published there is no `/blog/` and the navbar does not link it. The launch post is drafted outside this repo until it is reviewed; it goes in as `blog/<date>-<slug>/index.mdx`.
+A post with `draft: true` in its front matter shows under `npm start` and is left out of `npm run build`, so it is not published. While no post is published there is no `/blog/` and the navbar does not link it. The launch post is drafted outside this repo until it is reviewed; it goes in as `blog/<date>-<slug>/index.mdx`. Each post has a card, its title beside a field of glyph cubes seeded by its slug, made by [brand/cards.py](../brand/README.md#social-cards): its front matter names the light one as `image:` (the post's `og:image`; the site's default is `static/img/og-default.png`), and the post opens with both, `![](/img/blog/<slug>.png#gh-light-mode-only)` and `![](/img/blog/<slug>-dark.png#gh-dark-mode-only)`, which the blog's list shows too. Run it after adding a post or changing a title.
 
 ## How it deploys
 
