@@ -8,8 +8,8 @@ type: application
 # Both are VERSION; ci/build.py chart packages with --version and
 # --app-version from it, and deploy/tests/test_helm_chart.py holds this
 # file to it too.
-version: 0.16.0-dev
-appVersion: "0.16.0-dev"
+version: 0.15.1
+appVersion: "0.15.1"
 home: https://einheit.dev
 sources:
   - https://github.com/einheitdev/f
@@ -32,24 +32,24 @@ annotations:
   artifacthub.io/links: |
     - name: Documentation
       url: https://einheit.dev/docs/
-    - name: Kubernetes guide (v0.15.0)
-      url: https://github.com/einheitdev/f/blob/v0.15.0/docs/kubernetes.md
-    - name: Quickstart on kind (v0.15.0)
-      url: https://github.com/einheitdev/f/blob/v0.15.0/docs/quickstart-kind.md
-    - name: Switching from Cilium (v0.15.0)
-      url: https://github.com/einheitdev/f/blob/v0.15.0/docs/kubernetes.md#from-cilium
-    - name: Security posture (v0.15.0)
-      url: https://github.com/einheitdev/f/blob/v0.15.0/docs/security.md
+    - name: Kubernetes guide (v0.15.1)
+      url: https://github.com/einheitdev/f/blob/v0.15.1/docs/kubernetes.md
+    - name: Quickstart on kind (v0.15.1)
+      url: https://github.com/einheitdev/f/blob/v0.15.1/docs/quickstart-kind.md
+    - name: Switching from Cilium (v0.15.1)
+      url: https://github.com/einheitdev/f/blob/v0.15.1/docs/kubernetes.md#from-cilium
+    - name: Security posture (v0.15.1)
+      url: https://github.com/einheitdev/f/blob/v0.15.1/docs/security.md
     - name: Source
       url: https://github.com/einheitdev/f
     - name: support
       url: https://github.com/einheitdev/f/issues
   artifacthub.io/images: |
     - name: f
-      image: ghcr.io/einheitdev/f:0.15.0
+      image: ghcr.io/einheitdev/f:0.15.1
       platforms: [linux/amd64, linux/arm64]
     - name: f-compiler
-      image: ghcr.io/einheitdev/f-compiler:0.15.0
+      image: ghcr.io/einheitdev/f-compiler:0.15.1
       platforms: [linux/amd64, linux/arm64]
   artifacthub.io/crds: |
     - kind: FQDNPolicy

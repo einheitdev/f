@@ -21,7 +21,7 @@ On one node, `f-agent status` in the agent's container gives the same: the agent
 ```
 $ kubectl -n kube-system exec ds/f -c agent -- f-agent status
 node kind-worker: healthy
-  agent 0.15.0, fd 0.15.0
+  agent 0.15.1, fd 0.15.1
   routing native, encryption none
   0 NetworkPolicies, 0 FirewallPolicies in force, 0 FQDNPolicies
 ```
