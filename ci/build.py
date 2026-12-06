@@ -16,7 +16,9 @@ rather than by pushing and waiting.
                          run each one's binaries
   ci/build.py chart      lint the Helm chart, hold it to the manifest
                          (deploy/tests/test_helm_chart.py, with a pinned
-                         helm) and package it into dist/
+                         helm) and package it into dist/, at a
+                         release with its CHANGELOG.md section as
+                         Artifact Hub's artifacthub.io/changes
   ci/build.py chart-push push dist/'s chart to --chart-repo (a release)
   ci/build.py all        test, package, deb-smoke and image
 
@@ -435,21 +437,83 @@ def helm_path(opts):
   return fetch_helm(opts.build_root / "build-tools", helm_arch())
 def chart_file(opts):
   """The packaged chart in dist/."""
-  version = (REPO / "VERSION").read_text(encoding="utf-8").strip()
-  return opts.dist / f"f-{version}.tgz"
+  return opts.dist / f"f-{read_version()}.tgz"
+# Keep a Changelog's headings, as Artifact Hub's kinds of change
+# (artifacthub.io/docs/topics/annotations/helm/, artifacthub.io/changes).
+CHANGE_KINDS = {"Added": "added", "Changed": "changed",
+                "Deprecated": "deprecated", "Removed": "removed",
+                "Fixed": "fixed", "Security": "security"}
+_MD_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+def artifacthub_changes(text, version):
+  """CHANGELOG.md `text`'s section for `version` as Artifact Hub's
+  changes, [{"kind": ..., "description": ...}]; [] without a section.
+
+  One change per top-level bullet, under the `### Added` (etc.) heading
+  it follows; a markdown link becomes its text, since Artifact Hub
+  shows a change as plain text.
+  """
+  found = changelog.sections(text).get(version)
+  if not found:
+    return []
+  out = []
+  kind = None
+  for line in found[1].split("\n"):
+    m = re.match(r"^### (\w+)", line)
+    if m:
+      kind = CHANGE_KINDS.get(m.group(1))
+    elif kind and line.startswith("- "):
+      out.append({"kind": kind,
+                  "description": _MD_LINK.sub(r"\1", line[2:]).strip()})
+  return out
+def chart_with_changes(chart, dest, changes):
+  """A copy of `chart` at `dest` whose Chart.yaml also carries
+  artifacthub.io/changes; returns `dest`.
+
+  The annotation is appended as text, so the file's comments stay;
+  `annotations:` must be Chart.yaml's last key and must not have it
+  already.
+  """
+  import yaml
+  shutil.rmtree(dest, ignore_errors=True)
+  shutil.copytree(chart, dest)
+  path = dest / "Chart.yaml"
+  text = path.read_text(encoding="utf-8")
+  if (not re.search(r"^annotations:\n(?:(?:  .*|#.*|)\n)*\Z", text, re.M)
+      or re.search(r"^  artifacthub\.io/changes:", text, re.M)):
+    raise StepFailed(f"{path}: annotations is not its last key, or has "
+                     f"artifacthub.io/changes already")
+  body = yaml.safe_dump(changes, sort_keys=False, allow_unicode=True,
+                        width=1000)
+  block = "".join(f"    {line}\n" for line in body.splitlines())
+  path.write_text(text + "  artifacthub.io/changes: |\n" + block,
+                  encoding="utf-8")
+  return dest
 def step_chart(runner, opts):
   """Lint the chart, hold it to the manifest and to kubectl f, package
-  it as dist/f-<VERSION>.tgz."""
+  it as dist/f-<VERSION>.tgz.
+
+  At a release (CHANGELOG.md has VERSION's section) the package is a
+  copy of the chart with that section as artifacthub.io/changes,
+  linted again; between releases it is the chart as it is.
+  """
   helm = helm_path(opts)
-  version = (REPO / "VERSION").read_text(encoding="utf-8").strip()
+  version = read_version()
   runner.run([helm, "version", "--short"])
   runner.run([helm, "lint", CHART, "--namespace", "kube-system",
               "--strict"])
   runner.run([opts.python, "-m", "pytest", "-q", "-p", "no:cacheprovider",
               "tests/test_helm_chart.py"], cwd=REPO / "deploy",
              env={"HELM": str(helm), "F_REQUIRE_HELM": "1"})
+  chart = CHART
+  changes = artifacthub_changes(
+    (REPO / changelog.PATH).read_text(encoding="utf-8"), version)
+  if changes:
+    chart = chart_with_changes(CHART, opts.build_root / "chart" / "f",
+                               changes)
+    runner.run([helm, "lint", chart, "--namespace", "kube-system",
+                "--strict"])
   opts.dist.mkdir(parents=True, exist_ok=True)
-  runner.run([helm, "package", CHART, "--version", version,
+  runner.run([helm, "package", chart, "--version", version,
               "--app-version", version, "--destination", opts.dist])
   return chart_file(opts)
 def step_chart_push(runner, opts):

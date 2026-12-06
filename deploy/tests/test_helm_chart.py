@@ -15,6 +15,7 @@ running it.
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -78,6 +79,81 @@ def test_the_chart_is_this_release():
   version = (REPO / "VERSION").read_text().strip()
   doc = chart_yaml()
   assert doc["version"] == version and doc["appVersion"] == version
+
+def published_version():
+  """The release the chart's Artifact Hub metadata names: VERSION at a
+  release, and between releases (X.Y.Z-dev, which is never published,
+  so its images and tag do not exist) the latest one in CHANGELOG.md."""
+  version = (REPO / "VERSION").read_text().strip()
+  if re.fullmatch(r"\d+\.\d+\.\d+", version):
+    return version
+  changelog = (REPO / "CHANGELOG.md").read_text()
+  return re.search(r"^## \[(\d+\.\d+\.\d+)\] - ", changelog, re.M).group(1)
+
+def annotation(name):
+  """The chart's artifacthub.io/`name` annotation, parsed."""
+  return yaml.safe_load(chart_yaml()["annotations"][f"artifacthub.io/{name}"])
+
+def test_artifacthub_images_are_the_published_release():
+  # Artifact Hub scans these images for the version's security report;
+  # an old tag would report on the wrong images.
+  values = yaml.safe_load((CHART / "values.yaml").read_text())
+  version = published_version()
+  images = {i["name"]: i["image"] for i in annotation("images")}
+  assert images == {
+    "f": f"{values['image']['repository']}:{version}",
+    "f-compiler": f"{values['compilerImage']['repository']}:{version}"}
+
+def test_a_release_names_its_own_images_and_tag():
+  # At a release the metadata names VERSION itself (published_version),
+  # which is the chart's appVersion: the images the chart runs.
+  version = (REPO / "VERSION").read_text().strip()
+  if version.endswith("-dev"):
+    pytest.skip("between releases the metadata names the last release")
+  assert published_version() == chart_yaml()["appVersion"] == version
+
+_PINNED = re.compile(r"github\.com/einheitdev/f/(?:blob|tree)/([^/\s)]+)/")
+
+def test_github_links_are_pinned_to_the_published_tag():
+  # Chart.yaml cannot template, so the tag is written out in the links
+  # and in the README; a release that forgot one would link the previous
+  # release's docs.
+  tag = f"v{published_version()}"
+  for name in ("Chart.yaml", "README.md"):
+    refs = _PINNED.findall((CHART / name).read_text())
+    assert refs and set(refs) == {tag}, name
+  urls = [link["url"] for link in annotation("links")]
+  assert any(f"/blob/{tag}/" in u for u in urls)
+  readme = (CHART / "README.md").read_text()
+  assert set(re.findall(r"--version (\S+)", readme)) == {
+    published_version()}
+
+def test_artifacthub_crds_are_the_chart_s():
+  crds = {}
+  for path in (CHART / "templates").glob("crd-*.yaml"):
+    doc = yaml.safe_load(path.read_text())
+    crds[doc["spec"]["names"]["kind"]] = (
+      doc["metadata"]["name"], [v["name"] for v in doc["spec"]["versions"]])
+  listed = {c["kind"]: (c["name"], [c["version"]])
+            for c in annotation("crds")}
+  assert listed == crds
+
+def test_artifacthub_crd_examples_are_the_documented_ones():
+  # The examples are the ones the docs show, which the quickstart's
+  # check runs as written (tests/e2e/kind_quickstart.py).
+  guide = (REPO / "docs" / "kubernetes.md").read_text()
+  fqdn = next(b for b in re.findall(r"```yaml\n(.*?)```", guide, re.S)
+              if "kind: FQDNPolicy" in b)
+  quickstart = (REPO / "docs" / "quickstart-kind.md").read_text()
+  guard = re.search(r"cat > web-guard\.yaml <<'EOF'\n(.*?)\nEOF\n",
+                    quickstart, re.S).group(1)
+  assert annotation("crdsExamples") == [yaml.safe_load(fqdn),
+                                        yaml.safe_load(guard)]
+
+def test_the_chart_has_a_readme():
+  # Artifact Hub's package page is the chart's README.md.
+  readme = (CHART / "README.md").read_text()
+  assert "oci://ghcr.io/einheitdev/charts/f" in readme
 
 def test_the_values_name_every_configmap_key_and_no_other():
   values = yaml.safe_load((CHART / "values.yaml").read_text())
