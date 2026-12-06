@@ -338,6 +338,26 @@ target_link_libraries(libf-rules PUBLIC
 )
 
 # ============================================================================
+# Control socket access
+#
+# Which group a daemon grants its socket to, and what a client says
+# when it was not let in. fd and f-confd link it to bind; the dashboard
+# links it to explain. No libbpf and no ZMQ: it is chown, chmod, stat
+# and one connect.
+# ============================================================================
+add_library(libf-control-socket STATIC
+  src/control_socket.cc
+)
+
+target_include_directories(libf-control-socket PUBLIC
+  ${PROJECT_SOURCE_DIR}/include
+)
+
+target_link_libraries(libf-control-socket PUBLIC
+  yaml-cpp::yaml-cpp
+)
+
+# ============================================================================
 # Engine library (BPF + ZMQ, no HTTP)
 # ============================================================================
 add_library(libf-engine STATIC
@@ -372,6 +392,7 @@ target_include_directories(libf-engine PUBLIC
 )
 
 target_link_libraries(libf-engine PUBLIC
+  libf-control-socket
   libf-counters
   libf-rules
   libf-sysconfig
@@ -460,6 +481,7 @@ target_include_directories(libf-confd PUBLIC
 )
 
 target_link_libraries(libf-confd PUBLIC
+  libf-control-socket
   libf-sysconfig
   libf-counters
   einheit_cli
@@ -667,6 +689,13 @@ install(FILES
   deploy/systemd/f-confd.service
   deploy/systemd/f-datapath-tune.service
   DESTINATION ${F_UNIT_DIR}
+  COMPONENT f
+)
+
+# The f-control group, for a box no postinst ran on (an image): read by
+# systemd-sysusers at boot, from <prefix>/lib/sysusers.d.
+install(FILES deploy/sysusers/f.conf
+  DESTINATION lib/sysusers.d
   COMPONENT f
 )
 

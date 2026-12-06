@@ -16,16 +16,26 @@ pin_path: /sys/fs/bpf/f
 # Log level: trace, debug, info, warn, error.
 log_level: info
 
-# File watcher — recompiles and hot-reloads on source changes.
-# Unix group allowed to reach the control socket. Leave it unset and
-# the socket is owner-only (0600); name a group and it is 0660 with
-# that group.
+# Unix group allowed to reach the control socket, besides root.
+#
+#   (key absent)        the group `f-control`, which the package
+#                       creates with no members: the socket is 0660
+#                       root:f-control. The dashboard's unit joins it,
+#                       and that is all that does. On a box with no
+#                       such group (a build tree, the container image)
+#                       the socket is owner-only.
+#   control_group: ""   owner-only (0600). Nothing but root reaches
+#                       fd; the packaged dashboard will say
+#                       "permission denied" and show nothing.
+#   control_group: x    the group x instead. fd refuses to start if it
+#                       does not exist, rather than fall back to
+#                       something other than what was asked for.
 #
 # This is the ONLY access control on the firewall. There is no role
 # check behind the socket — whoever can open it can load a policy or
-# stop the daemon — so a name here is a grant of full control, not a
-# convenience. fd refuses to start if the group does not exist,
-# rather than fall back to something wider than was asked for.
+# stop the daemon — so membership of the group is root on the
+# firewall, not a convenience. f-confd grants its own socket
+# (/run/f/confd.sock) by this same key.
 #
 # control_group: f-admin
 
@@ -37,6 +47,7 @@ conntrack:
   timeout: 300s
   gc_interval: 30s
 
+# File watcher — recompiles and hot-reloads on source changes.
 watch:
   enabled: true
   interval: 5s

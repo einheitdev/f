@@ -47,8 +47,15 @@ ExecStart=/usr/bin/fd -c /etc/f/fd.yaml run
 # there is one place that knows the path.
 ExecStopPost=-/usr/bin/fd close-forwarding
 
-CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN CAP_PERFMON CAP_SYS_RESOURCE
-AmbientCapabilities=CAP_BPF CAP_NET_ADMIN CAP_PERFMON CAP_SYS_RESOURCE
+# CAP_CHOWN is for one call: handing /run/f/control.sock to the
+# control group (f-control, or fd.yaml's control_group). root without
+# it may only give a file to a group root is itself in, so the chown
+# failed with EPERM under this unit -- a named control_group refused
+# the start, and the default one could never be applied.
+CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN CAP_PERFMON CAP_SYS_RESOURCE \
+  CAP_CHOWN
+AmbientCapabilities=CAP_BPF CAP_NET_ADMIN CAP_PERFMON CAP_SYS_RESOURCE \
+  CAP_CHOWN
 
 NoNewPrivileges=true
 ProtectSystem=strict

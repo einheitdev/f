@@ -46,14 +46,23 @@ struct DaemonConfig {
   // long as nothing read this struct.
   std::string socket_addr = "ipc:///run/f/control.sock";
   std::string pin_path = "/sys/fs/bpf/f";
-  /// Unix group allowed to reach the control socket. Empty (the
-  /// default) means owner-only, mode 0600.
+  /// Unix group allowed to reach the control socket.
   ///
-  /// Deliberately restrictive by default. Whoever can open that
-  /// socket controls the firewall outright -- there is no role check
-  /// behind it -- so widening it has to be something an operator
-  /// wrote down, not something they inherited.
-  std::string control_group;
+  /// Three states, and absent is not the same as empty
+  /// (`ResolveSocketAccess` in f/control_socket.h):
+  ///
+  ///   - no key: the packaged group `f-control` when the box has it,
+  ///     owner-only (0600) when it does not;
+  ///   - `control_group: ""`: owner-only;
+  ///   - a name: that group, and fd refuses to start without it.
+  ///
+  /// Whoever can open that socket controls the firewall outright --
+  /// there is no role check behind it. The default used to be
+  /// owner-only, full stop, which left the packaged dashboard (it
+  /// runs as www-data) unable to reach fd on every box, and saying so
+  /// nowhere. The default group has no members: the only thing the
+  /// package lets in is its own dashboard unit.
+  std::optional<std::string> control_group;
   std::string log_level = "info";
 
   // ---- Watcher settings ----

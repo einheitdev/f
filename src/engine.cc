@@ -2,6 +2,7 @@
 /// @brief BPF engine: load, attach, pin, ZMQ control loop.
 
 #include "f/config.h"
+#include "f/control_socket.h"
 #include "f/version.h"
 #include "f/watcher.h"
 #include "f/engine.h"
@@ -1482,21 +1483,10 @@ auto EngineInit(Engine& e,
         std::filesystem::remove(path);
       }
     }
-    // Narrow the umask across bind(). ZMQ creates the socket file
-    // itself, with 0666 masked by whatever umask this process
-    // inherited -- so between bind() and the chmod below there is a
-    // window where the socket is live at a mode nobody chose. With
-    // the usual 022 that window is harmless (others get r-x, and
-    // connecting needs write), but "harmless because of an ambient
-    // setting we do not control" is not a security property.
-    const mode_t old_umask = ::umask(0177);
-    try {
-      e.ctrl_socket->bind(e.socket_addr);
-    } catch (...) {
-      ::umask(old_umask);
-      throw;
-    }
-    ::umask(old_umask);
+    // Born 0600: see BindUmask. "Harmless because of an ambient
+    // umask we do not control" is not a security property.
+    const BindUmask narrow;
+    e.ctrl_socket->bind(e.socket_addr);
 
   } catch (const zmq::error_t& ex) {
     return MakeError(EngineError::kSocketError,
@@ -1512,56 +1502,33 @@ auto EngineInit(Engine& e,
   // is the caller's own process and `fd` checks no role on any
   // command. The mode was the entire control, and it was granting
   // everyone.
+  //
+  // Which group, if any, is ResolveSocketAccess's decision: the one
+  // fd.yaml names, or the packaged `f-control` when the key is absent
+  // and the box has that group.
   if (e.socket_addr.starts_with("ipc://")) {
     const std::string path = e.socket_addr.substr(6);
-    gid_t gid = static_cast<gid_t>(-1);
-    if (!e.control_group.empty()) {
-      // getgrnam_r rather than getgrnam: this runs once at start,
-      // but the static buffer version is a trap someone eventually
-      // copies into a loop.
-      std::vector<char> buf(4096);
-      struct group grp{};
-      struct group* result = nullptr;
-      const int rc = getgrnam_r(e.control_group.c_str(), &grp,
-                                buf.data(), buf.size(), &result);
-      if (rc != 0 || result == nullptr) {
-        ::unlink(path.c_str());
-        return MakeError(
-            EngineError::kSocketError,
-            std::format(
-                "control_group '{}' does not exist. Create it, or "
-                "remove the key to keep the socket owner-only. "
-                "Refusing to start rather than fall back to a wider "
-                "mode than was asked for.",
-                e.control_group));
-      }
-      gid = result->gr_gid;
-      if (chown(path.c_str(), static_cast<uid_t>(-1), gid) != 0) {
-        ::unlink(path.c_str());
-        return MakeError(
-            EngineError::kSocketError,
-            std::format("cannot give {} to group '{}': {}", path,
-                        e.control_group, std::strerror(errno)));
+    auto access =
+        ResolveSocketAccess(e.control_group, SystemGroupLookup());
+    if (access) {
+      if (auto applied = ApplySocketAccess(path, &*access); !applied) {
+        access = std::unexpected(applied.error());
       }
     }
-    // 0660 with a group, 0600 without. Never anything wider: a
-    // failure here leaves a socket more open than intended, which is
-    // the one outcome worth refusing to start over.
-    const mode_t mode = e.control_group.empty() ? 0600 : 0660;
-    if (chmod(path.c_str(), mode) != 0) {
+    if (!access) {
       // Leaving a socket whose mode we could not set is the one
       // outcome this whole block exists to prevent.
       ::unlink(path.c_str());
-      return MakeError(
-          EngineError::kSocketError,
-          std::format("cannot set mode on {}: {}", path,
-                      std::strerror(errno)));
+      return MakeError(EngineError::kSocketError, access.error());
     }
-    spdlog::info(
-        "Control socket: {} (mode {:04o}, {})", e.socket_addr, mode,
-        e.control_group.empty()
-            ? std::string("owner only")
-            : std::format("group '{}'", e.control_group));
+    spdlog::info("Control socket: {} (mode {:04o}, {})", e.socket_addr,
+                 access->mode, access->note);
+    if (access->gid) {
+      spdlog::info(
+          "Control socket: members of '{}' have full control of this "
+          "firewall; fd checks no role behind the socket",
+          access->group);
+    }
   } else {
     // A tcp:// control socket has no filesystem mode to set and no
     // authentication in front of it. Said out loud because the
