@@ -103,7 +103,7 @@
   --ifm-heading-font-family: var(--e-sans);
   --ifm-font-family-monospace: var(--e-mono);
   --ifm-font-size-base: 100%;
-  --ifm-line-height-base: 1.6;
+  --ifm-line-height-base: 1.65;
   --ifm-heading-font-weight: 600;
   --ifm-font-weight-bold: 600;
   --ifm-code-font-size: 88%;
@@ -117,7 +117,7 @@
   --ifm-global-shadow-md: none;
   --ifm-global-shadow-tl: none;
   --ifm-container-width-xl: 1320px;
-  --ifm-navbar-height: 4rem;
+  --ifm-navbar-height: 4.75rem;
   --ifm-navbar-padding-horizontal: 1.5rem;
   --ifm-navbar-shadow: none;
   --ifm-spacing-horizontal: 1.5rem;
@@ -231,7 +231,7 @@ h1, h2, h3, h4 {
 .markdown h1:first-child,
 .markdown > h1 {
   --ifm-h1-font-size: 2.6rem;
-  font-weight: 700;
+  font-weight: 600;
   letter-spacing: -0.03em;
   line-height: 1.1;
 }
@@ -239,9 +239,9 @@ h1, h2, h3, h4 {
 .markdown h2,
 [class*="mdxPageWrapper"] article h2 {
   --ifm-h2-font-size: 1.6rem;
-  margin-top: 3rem;
-  padding-top: 1.5rem;
-  border-top: var(--e-border) solid var(--e-ink);
+  margin-top: 3.5rem;
+  padding-top: 1.75rem;
+  border-top: 1px solid var(--e-rule-2);
   letter-spacing: -0.02em;
 }
 
@@ -292,7 +292,7 @@ hr {
 }
 
 .navbar__brand {
-  margin-right: 2rem;
+  margin-right: 2.75rem;
 }
 
 .navbar__logo {
@@ -310,8 +310,8 @@ hr {
 
 .navbar__link {
   font-size: 0.95rem;
-  font-weight: 500;
-  padding: 0.35rem 0.85rem;
+  font-weight: 400;
+  padding: 0.35rem 1rem;
 }
 
 .navbar__link--active {
@@ -329,7 +329,7 @@ hr {
 }
 
 .dropdown__menu {
-  border: var(--e-border) solid var(--e-ink);
+  border: 1px solid var(--e-rule-2);
   border-radius: 0;
   padding: 0.35rem;
   min-width: 14rem;
@@ -351,9 +351,9 @@ hr {
   background: var(--e-red);
   color: var(--e-on-red);
   border-radius: 2px;
-  font-weight: 600;
-  margin-left: 0.5rem;
-  padding: 0.45rem 1rem;
+  font-weight: 500;
+  margin-left: 0.75rem;
+  padding: 0.5rem 1.1rem;
   text-decoration: none;
 }
 
@@ -682,7 +682,7 @@ table tr:nth-child(n) {
 
 article header h1,
 .blog-wrapper h2[class*="title"] {
-  font-weight: 700;
+  font-weight: 600;
   letter-spacing: -0.03em;
 }
 
@@ -713,7 +713,8 @@ article header h1,
 
 .blog-list-page article {
   border-bottom: 1px solid var(--e-rule);
-  padding-bottom: 2rem;
+  padding-bottom: 3rem;
+  margin-bottom: 3rem;
 }
 
 /* Charts (benchmarks), opening in the lightbox */
@@ -774,4 +775,15 @@ button:focus-visible,
 
 .main-wrapper {
   background: var(--e-paper);
+}
+
+/* Docs: a little more air around the article, not less density. */
+.theme-doc-markdown {
+  padding-top: 0.5rem;
+}
+
+.markdown > p,
+.markdown > ul,
+.markdown > ol {
+  margin-bottom: 1.35rem;
 }
