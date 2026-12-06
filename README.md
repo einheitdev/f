@@ -41,7 +41,8 @@ The [quickstart](docs/quickstart-kind.md) walks through it with the output you s
 
 ## The firewall
 
-![f against pfSense appliances: bidirectional L3 forwarding at IMIX, and through a 10,000-entry blocklist](docs/img/throughput-vs-appliances.png)
+![f against pfSense appliances: bidirectional L3 forwarding at IMIX, and through a 10,000-entry blocklist](docs/img/throughput-vs-appliances.png#gh-light-mode-only)
+![f against pfSense appliances: bidirectional L3 forwarding at IMIX, and through a 10,000-entry blocklist](docs/img/throughput-vs-appliances-dark.png#gh-dark-mode-only)
 
 A 200 EUR board running f forwards 10 GbE in both directions, in the range of appliances that cost three to eight times as much, and twice as fast as them through a 10,000-entry blocklist. [Performance](docs/performance.md).
 

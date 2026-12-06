@@ -15,7 +15,8 @@ In this post I cover the CNI: what I measured it doing against Cilium, the three
 
 I ran f 0.15.0, as released and installed with `kubectl f install`, against upstream Cilium 1.20.5 on Google Kubernetes Engine on 2026-12-05. Cilium was installed with the Helm values of its own GKE guide, plus kube-proxy replacement. Two pairs of three-node clusters (`n2-standard-8`, one zone), each pair measured at the same time by the same harness: netperf request/response and connection rate, iperf3 throughput, UDP, on one node, across nodes and through a ClusterIP; 21 and 101 NetworkPolicies; Service programming up to 4,000 Services. Five repetitions each (three for the Hubble, restart and control runs). The harness runs against any kubeconfig, and every raw result is in the repository.
 
-![TCP_RR p50 latency and TCP_CRR rate per path, f 0.15.0 against Cilium 1.20.5](./cni-vs-cilium-0.15.0.png)
+![TCP_RR p50 latency and TCP_CRR rate per path, f 0.15.0 against Cilium 1.20.5](./cni-vs-cilium-0.15.0.png#gh-light-mode-only)
+![TCP_RR p50 latency and TCP_CRR rate per path, f 0.15.0 against Cilium 1.20.5](./cni-vs-cilium-0.15.0-dark.png#gh-dark-mode-only)
 
 What the runs showed:
 

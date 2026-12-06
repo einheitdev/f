@@ -750,6 +750,16 @@ article header h1,
   border: 1px solid var(--e-rule);
 }
 
+/*
+ * Charts in markdown come in two drawings, marked the way GitHub marks
+ * them (docs/img/make_charts.py): <name>.png#gh-light-mode-only and
+ * <name>-dark.png#gh-dark-mode-only. Show the theme's.
+ */
+[data-theme="light"] img[src$="#gh-dark-mode-only"],
+[data-theme="dark"] img[src$="#gh-light-mode-only"] {
+  display: none;
+}
+
 /* Focus: a visible ink outline, never removed. */
 a:focus-visible,
 button:focus-visible,
