@@ -1,0 +1,17 @@
+name: "an XDP zone's IPv6 drop is recorded with its sixteen-byte addresses"
+source_fw: |
+  zone wan = [wan0] { drop_events = on }
+
+  @xdp(wan)
+  drop if pkt.dst_ip6 == 2001:db8:1::20 and pkt.proto == tcp and pkt.dst_port == 22
+  default allow
+
+ingress_zone: wan
+test_packet:
+  builder: tcp6(src_ip="2001:db8:ffff::7", dst_ip="2001:db8:1::20", src_port=40002, dst_port=22, syn=true, ack=true)
+
+expected:
+  bpf_action: drop
+  drop_events:
+    - {zone: wan, hook: xdp, rule: 0, family: 6, proto: tcp, src: "2001:db8:ffff::7", dst: "2001:db8:1::20", src_port: 40002, dst_port: 22, tcp_flags: "syn,ack"}
+  drop_stats: {recorded: 1}

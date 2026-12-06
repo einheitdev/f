@@ -19,5 +19,5 @@ expected:
   bpf_action: drop
   counter_changes: {seen: 1, tcp_seen: 1}
   drop_events:
-    - {zone: pods, hook: tc_ingress, rule: 3, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.1.20", src_port: 40000, dst_port: 21}
+    - {zone: pods, hook: tc_ingress, rule: 3, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.1.20", src_port: 40000, dst_port: 21, tcp_flags: ""}
   drop_stats: {recorded: 1}

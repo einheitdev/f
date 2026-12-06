@@ -243,7 +243,8 @@ class TestTheAbi:
   def _record(self, **over):
     fields = dict(magic=drop_abi.MAGIC, version=drop_abi.VERSION,
                   size=drop_abi.SIZE, ts=5, zid=0x1234, rule=3, ifindex=9,
-                  hook=2, family=4, proto=6, sport=40000, dport=22,
+                  hook=2, family=4, proto=6, flags=0x12, sport=40000,
+                  dport=22,
                   src=bytes([10, 0, 0, 1]) + bytes(12),
                   dst=bytes([10, 0, 0, 2]) + bytes(12), pid=0xABCD1234)
     fields.update(over)
@@ -254,13 +255,32 @@ class TestTheAbi:
     assert ev == {"timestamp_ns": 5, "zone_id": 0x1234, "rule_index": 3,
                   "ifindex": 9, "hook": 2, "family": 4, "proto": 6,
                   "src_port": 40000, "dst_port": 22, "src": "10.0.0.1",
-                  "dst": "10.0.0.2", "policy_id": 0xABCD1234}
+                  "dst": "10.0.0.2", "policy_id": 0xABCD1234,
+                  "tcp_flags": 0x12}
 
   def test_a_version_1_record_has_no_policy_id(self):
     # Version 1 wrote zeros where version 2 writes the policy id; a
     # reader must not take whatever is there for one.
     ev = drop_abi.decode(self._record(version=1))
     assert ev["policy_id"] == 0 and ev["rule_index"] == 3
+
+  @pytest.mark.parametrize("version", [1, 2])
+  def test_an_older_record_has_no_tcp_flags(self, version):
+    # Versions 1 and 2 padded the byte version 3 keeps the flags in:
+    # whatever is there is not the flags, and None is not "no flag set".
+    ev = drop_abi.decode(self._record(version=version))
+    assert ev["tcp_flags"] is None and ev["dst_port"] == 22
+    assert drop_abi.decode(self._record(flags=0))["tcp_flags"] == 0
+
+  @pytest.mark.parametrize("flags,names", [
+    (0, ""), (None, ""), (0x02, "syn"), (0x12, "syn,ack"),
+    (0x14, "rst,ack"), (0xFF, "fin,syn,rst,psh,ack,urg,ece,cwr")])
+  def test_the_flags_are_named_in_header_order(self, flags, names):
+    assert drop_abi.tcp_flag_names(flags) == names
+
+  def test_the_hooks_are_the_policys_words(self):
+    assert drop_abi.HOOKS == {
+      ast.HOOK_TC_INGRESS: 1, ast.HOOK_TC_EGRESS: 2, ast.HOOK_XDP: 3}
 
   def test_the_policy_id_is_the_manifest_digest_cut_to_32_bits(self):
     text = "endpoints pods\n"
@@ -284,7 +304,7 @@ class TestTheAbi:
     assert ev["src"] == "fd00:10:244::10"
 
   @pytest.mark.parametrize("over,match", [
-    ({"magic": 1}, "magic"), ({"version": 3}, "version"),
+    ({"magic": 1}, "magic"), ({"version": 4}, "version"),
     ({"size": 40}, "declares 40 bytes")])
   def test_a_foreign_header_is_refused(self, over, match):
     with pytest.raises(drop_abi.DropAbiError, match=match):
@@ -350,7 +370,7 @@ class TestTheLoader:
     eps = ('endpoints:\n  - ifname: vfe\n    addr: "10.244.0.10"\n'
            '    mac: "02:00:00:00:01:02"\n'
            '    host_mac: "02:00:00:00:01:01"\n    ident: 1234\n')
-    with pytest.raises(ValueError, match="plain tc run"):
+    with pytest.raises(ValueError, match="read by the plain run"):
       self._load(tmp_path, self._HEAD + "  drop_stats: {}\n" + eps)
 
 

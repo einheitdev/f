@@ -143,6 +143,10 @@ class DropEvent:
   dst: str
   src_port: int
   dst_port: int
+  # The TCP flags the packet carried, by name in the header's bit order
+  # (`drop_abi.TCP_FLAGS`), comma-separated; "" for none, and for a
+  # packet that is not TCP.
+  tcp_flags: str = ""
 
 
 class DropLimiter:
@@ -175,14 +179,36 @@ class DropLimiter:
     return False
 
 
-def drop_events_rate(program) -> int:
-  """The `drop_events` rate of a tc block's zone; 0 for none."""
+def _zone_decl(program):
+  """The declaration of the block's zone: the `endpoints` one of a tc
+  block, the `zone` one of an XDP block; None for an undeclared zone."""
   hook = program.hook
-  if hook.kind not in (ast.HOOK_TC_INGRESS, ast.HOOK_TC_EGRESS):
-    return 0
-  decl = next((e for e in getattr(program, "endpoints", ())
-               if e.name == hook.interface), None)
+  decls = getattr(program, "endpoints" if hook.is_tc else "zones", ())
+  return next((d for d in decls if d.name == hook.interface), None)
+
+
+def drop_events_rate(program) -> int:
+  """The `drop_events` rate of the block's zone; 0 for none."""
+  decl = _zone_decl(program)
   return decl.drop_events if decl is not None else 0
+
+
+def counts_verdicts(program) -> bool:
+  """Whether the block's zone says `stats = on`."""
+  decl = _zone_decl(program)
+  return decl is not None and decl.stats
+
+
+# What a program returned, as `verdict_abi.VERDICTS` names it.
+_VERDICT_OF = {
+  XdpAction.PASS: "pass", XdpAction.DROP: "drop",
+  XdpAction.REDIRECT: "redirect",
+}
+
+
+def verdict_name(action) -> str:
+  """The verdict counter row `action` is counted in."""
+  return _VERDICT_OF.get(action, "other")
 
 
 def build_drop_event(program, packet: dict[str, Any],
@@ -200,6 +226,9 @@ def build_drop_event(program, packet: dict[str, Any],
     family, src, dst = 0, "", ""
   proto = str(packet.get("proto", "")) if family else "0"
   ports = proto in ("tcp", "udp")
+  flags = ""
+  if proto == "tcp":
+    flags = ",".join(n for n in drop_abi.TCP_FLAGS if packet.get(n))
   return DropEvent(
     zone=program.hook.interface,
     hook=program.hook.kind,
@@ -207,6 +236,7 @@ def build_drop_event(program, packet: dict[str, Any],
     family=family, proto=proto, src=src, dst=dst,
     src_port=int(packet.get("src_port", 0)) if ports else 0,
     dst_port=int(packet.get("dst_port", 0)) if ports else 0,
+    tcp_flags=flags,
   )
 
 
@@ -1329,7 +1359,7 @@ def _evaluate_policy(
         ),
         output_packet=ctx.work if ctx.nat_fired else None,
         drop_rule=idx if dropped else None,
-        drop_packet=frame if dropped else None,
+        drop_packet=_frame_at_drop(frame, ctx) if dropped else None,
         flow_rule=idx if opened else None,
         flow_packet=frame if opened else None,
         rule=idx,
@@ -1385,12 +1415,22 @@ def _evaluate_policy(
     log_events=log_events,
     output_packet=ctx.work if ctx.nat_fired else None,
     drop_rule=drop_abi.RULE_DEFAULT if dropped else None,
-    drop_packet=frame if dropped else None,
+    drop_packet=_frame_at_drop(frame, ctx) if dropped else None,
     flow_rule=flow_abi.RULE_DEFAULT if opened else None,
     flow_packet=frame if opened else None,
     rule=drop_abi.RULE_DEFAULT if program.default is not None else None,
     decided_by="default" if program.default is not None else "fallthrough",
   )
+
+
+def _frame_at_drop(frame: dict[str, Any], ctx: "_Ctx") -> dict[str, Any]:
+  """The frame a drop event's helper reads: as it arrived, or, where a
+  NAT step of an XDP block rewrote it on the way to the drop (a reply
+  translated back before the rules, a `dnat` rule above the drop), as
+  that step left it."""
+  if not ctx.nat_fired:
+    return frame
+  return {**frame, **ctx.work}
 
 
 def _exec_tier2(

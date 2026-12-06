@@ -480,6 +480,9 @@ def _manifest_endpoints(program: ast.Program,
       # The analyzer gave the zone this block; the policy has none.
       "implied": zp.implied,
     })
+    # Verdict counters: only where the zone asks.
+    if emitter.counts_verdicts(zp, program.endpoints):
+      progs[-1]["verdicts"] = emitter.verdict_map_name(zp)
   out = {
     "zones": [e.name for e in program.endpoints],
     "programs": progs,
@@ -719,6 +722,14 @@ def _emit_bundle_dir(program: ast.Program, bundle_dir: Path,
       # same rule the counter table follows, for the same reason.
       "rules": rulemeta.zone_rules(zp),
     })
+    # Drop events and verdict counters: only where the zone asks, so
+    # every other manifest is the one it was. `fd` tells a consumer
+    # which zones record, and reads the counters from the map named.
+    rate = emitter.drop_events_rate(zp, program.endpoints, program.zones)
+    if rate:
+      programs_meta[-1]["drop_events"] = rate
+    if emitter.counts_verdicts(zp, program.endpoints, program.zones):
+      programs_meta[-1]["verdicts"] = emitter.verdict_map_name(zp)
 
   # The TC clsact egress conntrack tracker (v0.4 § 6.9). One object for
   # the whole bundle — what it does is a property of the box, not of a

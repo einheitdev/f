@@ -1,0 +1,20 @@
+name: "an IPv6 packet at an IPv4 policy's default drop is recorded as IPv6"
+# The policy reads no IPv6 field, so its parse never looks at the
+# IPv6 header; the default drops the packet all the same, and the
+# record's helper reads the frame itself.
+source_fw: |
+  zone wan = [wan0] { drop_events = on }
+
+  @xdp(wan)
+  allow if pkt.dst_ip == 192.0.2.10
+  default drop
+
+ingress_zone: wan
+test_packet:
+  builder: udp6(src_ip="2001:db8:ffff::7", dst_ip="2001:db8:1::20", src_port=5000, dst_port=53)
+
+expected:
+  bpf_action: drop
+  drop_events:
+    - {zone: wan, hook: xdp, rule: default, family: 6, proto: udp, src: "2001:db8:ffff::7", dst: "2001:db8:1::20", src_port: 5000, dst_port: 53, tcp_flags: ""}
+  drop_stats: {recorded: 1}

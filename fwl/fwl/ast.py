@@ -984,6 +984,12 @@ class EndpointsDecl:
   # nothing: the zone's objects are what they were without it.
   drop_events: int = 0
   drop_events_span: "Span | None" = None
+  # Verdict counters (`{ stats = on }`): each of the zone's tc programs
+  # counts the packets and bytes of every verdict it returns in a
+  # per-CPU array of its own (`fwl/verdict_abi.py`). Off, the default,
+  # emits nothing.
+  stats: bool = False
+  stats_span: "Span | None" = None
   # Flow records (`{ flow_records = on | <rate> }`, `flow_sample = N`):
   # the zone's tc programs record each flow a rule or the default admits
   # as it opens -- the packet whose admission makes its conntrack entry
@@ -1045,6 +1051,18 @@ class ZoneDecl:
   name: str
   interfaces: tuple[str, ...]
   span: Span
+  # Drop events (`{ drop_events = on | <rate> }`): the zone's XDP
+  # program records each packet a rule or the default drops into the
+  # bundle's `fwl_drop_events` ring, as an endpoints zone's tc programs
+  # do, at most this many per second across the node. 0, the default,
+  # records nothing and emits nothing.
+  drop_events: int = 0
+  drop_events_span: "Span | None" = None
+  # Verdict counters (`{ stats = on }`): the zone's program counts the
+  # packets and bytes of every verdict it returns in a per-CPU array of
+  # its own (`fwl/verdict_abi.py`). Off, the default, emits nothing.
+  stats: bool = False
+  stats_span: "Span | None" = None
 
 
 # TABLES.md: the kinds a `table` declaration may name -- the shape of

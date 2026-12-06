@@ -1,0 +1,23 @@
+name: "an XDP zone's rule drop is recorded with the rule, the hook and the packet"
+# An ordinary zone asks for drop events with the word an endpoints zone
+# uses. Its XDP program records the drop: the rule by its index in the
+# block, the hook as `xdp`, and the packet's addresses, protocol, ports
+# and TCP flags as the frame carries them.
+source_fw: |
+  zone wan = [wan0] { drop_events = on }
+
+  @xdp(wan)
+  allow if pkt.proto == udp
+  drop if pkt.proto == tcp and pkt.dst_port == 22
+  default allow
+
+ingress_zone: wan
+test_packet:
+  builder: tcp(src_ip="203.0.113.7", dst_ip="192.0.2.10", src_port=40000, dst_port=22, syn=true)
+
+expected:
+  compiles: true
+  bpf_action: drop
+  drop_events:
+    - {zone: wan, hook: xdp, rule: 1, family: 4, proto: tcp, src: "203.0.113.7", dst: "192.0.2.10", src_port: 40000, dst_port: 22, tcp_flags: "syn"}
+  drop_stats: {recorded: 1}

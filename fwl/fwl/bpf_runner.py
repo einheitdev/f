@@ -28,6 +28,7 @@ from pathlib import Path
 from . import drop_abi
 from . import flow_abi
 from . import log_abi
+from . import verdict_abi
 from .interpreter import DropEvent, FlowRecord, XdpAction
 
 
@@ -106,6 +107,10 @@ class RunResult:
   flow_records: list[FlowRecord] = field(default_factory=list)
   flow_deltas: dict[int, int] = field(default_factory=dict)
   flow_policy_ids: list[int] = field(default_factory=list)
+  # Verdict counters: the `fwl_verdicts` rows this run moved, by verdict
+  # name, each {"packets": n, "bytes": n}. Empty for an object of a
+  # zone without `stats`.
+  verdict_deltas: dict[str, dict[str, int]] = field(default_factory=dict)
 
 
 @dataclass
@@ -736,6 +741,9 @@ def _load_and_run_seq(
     flow_records: list[FlowRecord] = []
     flow_errors: list[str] = []
     flow_policies: list[int] = []
+    # Each object's own verdict counters, as its `fwl_counters` are.
+    prev_verdicts: dict[int, dict] = {
+      n: read_verdicts(libbpf, o) for n, o in enumerate(objs)}
     for i, packet in enumerate(packets):
       at = step_objects[i] if step_objects else 0
       obj = objs[at]
@@ -805,6 +813,15 @@ def _load_and_run_seq(
       flow_deltas = {k: v - prev_flow.get(k, 0) for k, v in flow.items()
                      if v - prev_flow.get(k, 0)}
       prev_flow = flow
+      verdicts = read_verdicts(libbpf, obj)
+      before = prev_verdicts.get(at, {})
+      verdict_deltas = {}
+      for name, row in verdicts.items():
+        was = before.get(name, {})
+        moved = {k: v - was.get(k, 0) for k, v in row.items()}
+        if any(moved.values()):
+          verdict_deltas[name] = moved
+      prev_verdicts[at] = verdicts
 
       counter_deltas: dict[int, int] = {}
       if counter_slots > 0:
@@ -877,6 +894,7 @@ def _load_and_run_seq(
         flow_records=list(flow_records),
         flow_deltas=flow_deltas,
         flow_policy_ids=list(flow_policies),
+        verdict_deltas=verdict_deltas,
       ))
     return results
   finally:
@@ -1100,6 +1118,7 @@ def _setup_drop_ring(libbpf, obj, events, errors, policies=None):
       proto=drop_abi.proto_name(ev["proto"]) if ev["family"] else "0",
       src=ev["src"], dst=ev["dst"],
       src_port=ev["src_port"], dst_port=ev["dst_port"],
+      tcp_flags=drop_abi.tcp_flag_names(ev["tcp_flags"]),
     ))
     return 0
 
@@ -1168,6 +1187,29 @@ def read_percpu_slots(libbpf, obj, name: bytes,
       break
     totals[slot] = sum(struct.unpack_from(f"<{nr_cpus}Q", bytes(buf)))
   return totals
+
+
+def read_verdicts(libbpf, obj) -> dict[str, dict[str, int]]:
+  """An object's verdict counters (`fwl_verdicts`), by verdict name,
+  each summed across CPUs; {} if the object counts none. Totals since
+  the object was loaded."""
+  bpf_map = libbpf.bpf_object__find_map_by_name(
+    obj, verdict_abi.MAP.encode())
+  if not bpf_map:
+    return {}
+  fd = libbpf.bpf_map__fd(bpf_map)
+  try:
+    nr_cpus = num_possible_cpus()
+  except OSError:
+    nr_cpus = 1
+  rows: list[bytes] = []
+  for slot in range(len(verdict_abi.VERDICTS)):
+    key = ctypes.c_uint32(slot)
+    buf = (ctypes.c_ubyte * (verdict_abi.ROW_SIZE * nr_cpus))()
+    if libbpf.bpf_map_lookup_elem(fd, ctypes.byref(key), buf) != 0:
+      break
+    rows.append(bytes(buf))
+  return verdict_abi.decode_rows(rows)
 
 
 def dump_map(libbpf, obj, name: bytes) -> dict[bytes, bytes] | None:

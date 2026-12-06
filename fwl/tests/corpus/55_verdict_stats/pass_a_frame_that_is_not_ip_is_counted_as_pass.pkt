@@ -1,0 +1,19 @@
+name: "a frame that leaves before the rules is counted all the same"
+# The count is of what the program returned, whatever decided it. A
+# frame that is not IP leaves the block before its rules and goes to
+# the stack: a pass, though no rule allowed it.
+source_fw: |
+  zone wan = [wan0] { stats = on }
+
+  @xdp(wan)
+  allow if pkt.proto == tcp and pkt.dst_port == 443
+  default drop
+
+ingress_zone: wan
+test_packet:
+  builder: eth(ethertype=0x88b5)
+
+expected:
+  bpf_action: allow
+  verdict_stats:
+    pass: {packets: 1, bytes: 60}

@@ -12,14 +12,14 @@ sequence:
     expected:
       bpf_action: drop
       drop_events:
-        - {zone: pods, hook: tc_ingress, rule: default, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.1.20", src_port: 40000, dst_port: 81}
+        - {zone: pods, hook: tc_ingress, rule: default, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.1.20", src_port: 40000, dst_port: 81, tcp_flags: ""}
       drop_stats: {recorded: 1}
   - name: "the second fills it"
     builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40000, dst_port=82)
     expected:
       bpf_action: drop
       drop_events:
-        - {zone: pods, hook: tc_ingress, rule: default, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.1.20", src_port: 40000, dst_port: 82}
+        - {zone: pods, hook: tc_ingress, rule: default, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.1.20", src_port: 40000, dst_port: 82, tcp_flags: ""}
       drop_stats: {recorded: 1}
   - name: "the third is dropped all the same, and not recorded"
     builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.1.20", src_port=40000, dst_port=83)
@@ -33,5 +33,5 @@ sequence:
     expected:
       bpf_action: drop
       drop_events:
-        - {zone: pods, hook: tc_ingress, rule: default, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.1.20", src_port: 40000, dst_port: 84}
+        - {zone: pods, hook: tc_ingress, rule: default, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.1.20", src_port: 40000, dst_port: 84, tcp_flags: ""}
       drop_stats: {recorded: 1}

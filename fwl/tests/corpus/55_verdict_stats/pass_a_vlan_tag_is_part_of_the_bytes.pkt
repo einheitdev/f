@@ -1,0 +1,17 @@
+name: "a VLAN-tagged frame's bytes include its tag"
+# XDP sees the frame as the wire carried it: 54 bytes and the 4 of the
+# 802.1Q tag.
+source_fw: |
+  zone wan = [wan0] { stats = on }
+
+  @xdp(wan)
+  default drop
+
+ingress_zone: wan
+test_packet:
+  builder: tcp(src_ip="203.0.113.7", dst_ip="192.0.2.10", dst_port=22, vlan_id=150)
+
+expected:
+  bpf_action: drop
+  verdict_stats:
+    drop: {packets: 1, bytes: 58}

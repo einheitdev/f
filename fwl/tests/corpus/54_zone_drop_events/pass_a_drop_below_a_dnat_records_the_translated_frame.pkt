@@ -1,0 +1,21 @@
+name: "a drop below a dnat rule records the frame as the translation left it"
+# The record's helper reads the frame at the drop. A NAT rule above the
+# dropping rule has rewritten it by then, so the record names the
+# translated destination: the host the packet was on its way to.
+source_fw: |
+  zone wan = [wan0] { drop_events = on }
+
+  @xdp(wan)
+  dnat to 10.0.0.9:8080 if pkt.proto == tcp and pkt.dst_port == 80
+  drop if pkt.proto == tcp
+  default allow
+
+ingress_zone: wan
+test_packet:
+  builder: tcp(src_ip="203.0.113.7", dst_ip="198.51.100.1", src_port=40000, dst_port=80, syn=true)
+
+expected:
+  bpf_action: drop
+  drop_events:
+    - {zone: wan, hook: xdp, rule: 1, family: 4, proto: tcp, src: "203.0.113.7", dst: "10.0.0.9", src_port: 40000, dst_port: 8080, tcp_flags: "syn"}
+  drop_stats: {recorded: 1}

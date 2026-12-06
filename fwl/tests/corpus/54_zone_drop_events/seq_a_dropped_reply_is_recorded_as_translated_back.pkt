@@ -1,0 +1,28 @@
+name: "a reply dropped after it was translated back is recorded as the frame then stood"
+# The zone translates return traffic before its rules run. A rule that
+# then drops the reply drops a frame whose source is already the public
+# address the client spoke to, and that is what the record's helper
+# reads: the frame at the drop, not the frame as it arrived.
+source_fw: |
+  zone wan = [wan0] { drop_events = on }
+
+  @xdp(wan)
+  dnat to 10.0.0.9:8080 if pkt.proto == tcp and pkt.dst_port == 80
+  drop if pkt.proto == tcp and pkt.src_port == 8080
+  default allow
+
+ingress_zone: wan
+sequence:
+  - name: "inbound: translated to the inside host and allowed"
+    builder: tcp(src_ip="203.0.113.7", dst_ip="198.51.100.1", src_port=40000, dst_port=80, syn=true)
+    expected:
+      bpf_action: allow
+      drop_events: []
+      drop_stats: {}
+  - name: "the reply: its source translated back, then dropped by rule 1"
+    builder: tcp(src_ip="10.0.0.9", dst_ip="203.0.113.7", src_port=8080, dst_port=40000, syn=true, ack=true)
+    expected:
+      bpf_action: drop
+      drop_events:
+        - {zone: wan, hook: xdp, rule: 1, family: 4, proto: tcp, src: "198.51.100.1", dst: "203.0.113.7", src_port: 80, dst_port: 40000, tcp_flags: "syn,ack"}
+      drop_stats: {recorded: 1}

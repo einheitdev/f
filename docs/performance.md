@@ -61,6 +61,35 @@ Untuned, this box forwards 955,429 pps. Tuned, 3,230,294. Every one of these was
 
 `deploy/f_datapath_tune.py` applies the ones that are runtime-settable and reports the IOMMU, which is not.
 
+### What the verdict counters and drop events cost a firewall zone
+
+*Since 0.16.*
+
+A zone may count what it allowed and dropped (`stats = on`) and record what its rules drop (`drop_events = on`); both are off unless the policy asks ([the FWL guide](fwl/05-observability.md#what-a-zone-allowed-and-dropped-stats)). The question for a datapath whose figure is 98.7% of line is what either adds per packet.
+
+**Measured** with `fwl/fwl/tools/zone_cost.py`: one `@xdp` program in five configurations of two policies, run with `BPF_PROG_TEST_RUN` on one P-core of an i5-13600KF (kernel 6.12), as root in a container with its own network namespace and bpffs, attached to nothing. *gateway* is a WAN zone as a gateway writes it (established and related traffic allowed by conntrack, a blocklist table, two port rules, `default drop`); *minimal* is one port rule and `default drop`, the smallest program that still parses a packet. *Allowed*: a packet of an established flow (in *minimal*, of the allowed port), 2,000,000 times in one run, the kernel's mean per packet. *Dropped*: a SYN the default drops, 600,000 times: in one run where at most 100 are recorded, and in runs of 3,000 with the ring drained between them (outside the timing, as `fd` drains it) where every one is. Median of seven rounds, each a fresh load, with the lowest and highest round; 2026-12-06.
+
+| policy | configuration | allowed, ns/packet | over off | dropped, ns/packet | over off |
+|---|---|---|---|---|---|
+| gateway | off | 32 (29-37) | | 34 (22-49) | |
+| gateway | `stats = on` | 33 (31-35) | +1 | 39 (34-54) | +5 |
+| gateway | `drop_events = on`, past the rate | 31 (29-33) | -1 | 45 (37-75) | +11 |
+| gateway | `drop_events = 1000000`, every drop recorded | 32 (29-34) | +0 | 194 (91-231) | +160 |
+| gateway | both, past the rate | 34 (33-34) | +2 | 42 (42-44) | +8 |
+| minimal | off | 6 (6-7) | | 6 (5-7) | |
+| minimal | `stats = on` | 7 (6-7) | +1 | 7 (6-9) | +1 |
+| minimal | `drop_events = on`, past the rate | 5 (5-7) | -1 | 20 (19-20) | +14 |
+| minimal | `drop_events = 1000000`, every drop recorded | 5 (4-10) | -1 | 81 (73-166) | +75 |
+| minimal | both, past the rate | 5 (5-7) | -1 | 19 (18-21) | +13 |
+
+- **The counters cost about a nanosecond a packet, on either path.** +1 ns allowed and +1 ns dropped in *minimal*, whose rounds agree to a nanosecond; in *gateway* +1 ns allowed, and a dropped figure (+5) that is inside the spread of `off`'s own rounds (22 to 49 ns from load to load) and so says nothing finer than "a few". It is one per-CPU array lookup, which the kernel inlines, the frame's length, and two additions on a row the CPU owns.
+- **Drop events cost an allowed packet nothing.** 31 to 34 ns in every *gateway* configuration and 5 to 7 in *minimal*, differences of a nanosecond in both directions: the recording code is reached only through a drop's `return`.
+- **A dropped packet past the rate costs about 13 ns more**: the window's lookup, the clock (`bpf_ktime_get_ns`) and the tally, with no ring access. This is the path a flood takes: of 600,000 drops in one run, 100 were recorded and 599,900 suppressed. A zone dropping a million packets a second spends 13 ms of one core a second on it.
+- **A dropped packet that is recorded costs 75 to 160 ns more**: the ring reservation, the parse into the 72-byte record, the submit and its wake-up of the reader. The rate bounds it: at the default 100 records a second that is at most 16 µs of one core a second, whatever the flood.
+- **As a share of the firewall's budget.** At 10 GbE line rate and IMIX a packet arrives every 305 ns, and the compiled program on the rig above costs 411 ns per packet, spread over its cores, which is under 5% of the machine. One nanosecond is 0.3% of the first and 0.24% of the second on this machine. The rig's cores are slower: if the counters cost four times as much there (an estimate from the clock rates, not a measurement), that is about 1% of the program's own cost and about 0.05% of the machine's.
+- **Not measured: throughput.** There was no NIC and no rig for this change, only `BPF_PROG_TEST_RUN` on a development machine: the figures are the program's own cost with the test harness's, and say nothing of cache pressure beside a driver. The rig's 98.7% was measured with neither feature compiled in, which is why both are off by default and a policy that does not ask compiles to the bytes it did. Rerun RFC 2544 on the rig with `stats = on` before quoting a line-rate figure with it.
+- **Code size.** `stats = on` adds 21 instructions and 8 bytes of stack to the *gateway* program (312 to 333 instructions, 144 to 152 bytes) and 4 instructions and 4 bytes to *minimal* (57 to 61): the lookup's key is the only thing it keeps on the stack. `drop_events` adds one `fwl_drop_event` to the object (146 instructions, a frame of 16 bytes) and turns each policy drop's `return` into a call to it (*gateway*: 312 to 322 instructions). An endpoints zone's widest program is already at the verifier's 512 bytes of stack (`agent/tests/test_stack_budget.py`): `stats = on` there has not been tried.
+
 ### Before quoting any of this
 
 - **Always state the frame size.** 10 GbE is 14,880,952 pps at 64 bytes and 812,743 at 1518. The same box does 26% of line at one and 98% at the other, and a number without its frame size is not a measurement.

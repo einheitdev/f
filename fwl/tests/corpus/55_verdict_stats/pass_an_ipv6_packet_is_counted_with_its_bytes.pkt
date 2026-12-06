@@ -1,0 +1,16 @@
+name: "an IPv6 packet is counted with its frame's bytes"
+source_fw: |
+  zone wan = [wan0] { stats = on }
+
+  @xdp(wan)
+  allow if pkt.dst_ip6 == 2001:db8:1::20 and pkt.proto == tcp
+  default drop
+
+ingress_zone: wan
+test_packet:
+  builder: tcp6(src_ip="2001:db8:ffff::7", dst_ip="2001:db8:1::20", src_port=40002, dst_port=22)
+
+expected:
+  bpf_action: allow
+  verdict_stats:
+    pass: {packets: 1, bytes: 74}

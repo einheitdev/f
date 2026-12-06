@@ -116,8 +116,11 @@ def _span(token_or_tree) -> Span:
   return Span(line=line, column=column)
 
 
-def _drop_events_rate(zone: str, value: str, span: Span) -> int:
+def _drop_events_rate(zone: str, value: str, span: Span,
+                      kind: str = "endpoints") -> int:
   """`drop_events = on | off | <records per second>`, as a rate (0 off).
+
+  `kind` is the declaration's keyword, `endpoints` or `zone`.
 
   `on` is `drop_abi.DEFAULT_RATE`. A rate is a whole number from 1 to
   `drop_abi.MAX_RATE`: 0 would be `off` spelt as a number, and a rate
@@ -133,7 +136,7 @@ def _drop_events_rate(zone: str, value: str, span: Span) -> int:
   raise FwlException(FwlError(
     category="syntax",
     message=(
-      f"endpoints '{zone}': drop_events is on, off, or records per "
+      f"{kind} '{zone}': drop_events is on, off, or records per "
       f"second from 1 to {drop_abi.MAX_RATE}, not '{value}'"
     ),
     span=span,
@@ -724,7 +727,9 @@ class _ToAst(Transformer):
     """
     kw_tok, name_tok = children[0], children[1]
     name = str(name_tok)
-    switches = {"source_check": None, "snat_remote": False}
+    switches = {"source_check": None, "snat_remote": False,
+                "stats": False}
+    spans: dict[str, Span] = {}
     services = None
     services6 = None
     masquerade = None
@@ -818,8 +823,8 @@ class _ToAst(Transformer):
             f"attributes are accelerate, drop_events, dsr, services, "
             f"services6, "
             f"masquerade, masquerade6, snat_remote, sockets, "
-            f"source_check, tunnel, tunnel6, handoff, flow_records and "
-            f"flow_sample)"
+            f"source_check, stats, tunnel, tunnel6, handoff, "
+            f"flow_records and flow_sample)"
           ),
           span=span,
         ))
@@ -832,6 +837,7 @@ class _ToAst(Transformer):
           span=span,
         ))
       switches[key] = value == "on"
+      spans[key] = span
     # A tunnel zone's source check is its decapsulation's: the inner
     # source is checked against the node the packet came from, never
     # against an address recorded for the device. `source_check = on`
@@ -890,6 +896,7 @@ class _ToAst(Transformer):
       sockets=sockets[0] if sockets else None,
       sockets_span=sockets[1] if sockets else None,
       drop_events=drop_events[0], drop_events_span=drop_events[1],
+      stats=switches["stats"], stats_span=spans.get("stats"),
       flow_records=flow_records[0], flow_records_span=flow_records[1],
       flow_sample=flow_sample[0], flow_sample_span=flow_sample[1])
 
@@ -1119,12 +1126,53 @@ class _ToAst(Transformer):
     """`zone <name> = [<iface>, ...]` declaration (v0.4 § 6.1)."""
     zone_tok = children[0]
     name_tok = children[1]
+    name = str(name_tok)
+    attrs: list[tuple[str, str, Span]] = []
     iface_toks = children[2:]
+    if iface_toks and isinstance(iface_toks[-1], list):
+      attrs = iface_toks[-1]
+      iface_toks = iface_toks[:-1]
+    drop_events = (0, None)
+    stats = (False, None)
+    seen: set[str] = set()
+    for key, value, span in attrs:
+      if key in seen:
+        raise FwlException(FwlError(
+          category="syntax",
+          message=f"zone '{name}' repeats attribute '{key}'",
+          span=span,
+        ))
+      seen.add(key)
+      if key == "drop_events":
+        drop_events = (_drop_events_rate(name, value, span, "zone"), span)
+      elif key == "stats":
+        if value not in ("on", "off"):
+          raise FwlException(FwlError(
+            category="syntax",
+            message=f"zone '{name}': stats is on or off, not '{value}'",
+            span=span,
+          ))
+        stats = (value == "on", span)
+      else:
+        raise FwlException(FwlError(
+          category="syntax",
+          message=(
+            f"zone '{name}': unknown attribute '{key}' (the attributes "
+            f"are drop_events and stats)"
+          ),
+          span=span,
+        ))
     return ast.ZoneDecl(
-      name=str(name_tok),
+      name=name,
       interfaces=tuple(str(t) for t in iface_toks),
       span=_span(zone_tok),
+      drop_events=drop_events[0], drop_events_span=drop_events[1],
+      stats=stats[0], stats_span=stats[1],
     )
+
+  def zone_attrs(self, children) -> list[tuple[str, str, Span]]:
+    """The `{ <name> = <value> ... }` block of a zone declaration."""
+    return list(children)
 
   def STRING(self, tok):
     """Strip the surrounding quotes off a STRING terminal."""

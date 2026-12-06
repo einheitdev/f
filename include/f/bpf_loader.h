@@ -222,6 +222,13 @@ struct ZoneProgramHandle {
   /// when the policy declares no `count` statement (the emitter then
   /// declares no map at all).
   int counters_fd = -1;
+  /// This zone's verdict counters (`fwl_verdicts_<zone>`, f/verdicts.h),
+  /// or -1 when the zone does not say `stats = on`.
+  int verdicts_fd = -1;
+  /// The zone's `drop_events` rate from the manifest, records a second;
+  /// 0 when it records none (and for a bundle compiled before an XDP
+  /// zone could).
+  uint32_t drop_events = 0;
   /// This zone's masquerade source slot (`fwl_nat_cfg_<zone>`), or -1
   /// when the object carries no NAT machinery at all.
   ///
@@ -293,6 +300,9 @@ struct EndpointProgram {
   std::string name;
   /// This program's own `fwl_counters_<zone>_<hook>` map, or -1.
   int counters_fd = -1;
+  /// This program's verdict counters (`fwl_verdicts_<zone>_<hook>`,
+  /// f/verdicts.h), or -1 when its zone does not say `stats = on`.
+  int verdicts_fd = -1;
   CounterTable counters;
   ZoneRules rules;
 };
@@ -455,9 +465,13 @@ struct ZoneBundleHandles {
   /// zone names a frontend table.
   int svc_stats_fd = -1;
   /// Drop events: the bundle's `fwl_drop_events` ring and its tally
-  /// (`fwl_drop_stats`), or -1 when no endpoints zone records drops.
+  /// (`fwl_drop_stats`), or -1 when no zone records drops. One ring for
+  /// the XDP zones and the endpoints zones alike.
   int drop_events_fd = -1;
   int drop_stats_fd = -1;
+  /// The manifest's `zone_ids`, every zone's: the id a drop event of a
+  /// zone's program carries.
+  std::map<std::string, uint32_t> zone_ids;
   /// Flow records: the bundle's `fwl_flow_events` ring and its tally
   /// (`fwl_flow_stats`), or -1 when no endpoints zone records flows.
   int flow_events_fd = -1;

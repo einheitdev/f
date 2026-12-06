@@ -1,0 +1,20 @@
+name: "a VLAN-tagged packet's drop is recorded with its addresses"
+# XDP sees the 802.1Q tag. The zone's parse steps over one tag, and so
+# does the record's helper: the drop is of an IPv4 packet, not of a
+# frame that is "not IP".
+source_fw: |
+  zone wan = [wan0] { drop_events = on }
+
+  @xdp(wan)
+  drop if pkt.proto == tcp and pkt.dst_port == 22
+  default allow
+
+ingress_zone: wan
+test_packet:
+  builder: tcp(src_ip="203.0.113.7", dst_ip="192.0.2.10", src_port=40000, dst_port=22, syn=true, vlan_id=150)
+
+expected:
+  bpf_action: drop
+  drop_events:
+    - {zone: wan, hook: xdp, rule: 0, family: 4, proto: tcp, src: "203.0.113.7", dst: "192.0.2.10", src_port: 40000, dst_port: 22, tcp_flags: "syn"}
+  drop_stats: {recorded: 1}

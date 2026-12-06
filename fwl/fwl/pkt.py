@@ -1586,6 +1586,10 @@ _EXPECTED_KEYS = frozenset({
   # every one compared), and the `fwl_drop_stats` slots it moved (the
   # complete set: {} for a packet no rule dropped).
   "drop_events", "drop_stats",
+  # Verdict counters: the `fwl_verdicts` rows the packet moved (the
+  # complete set: {} for a zone without `stats`), each `{packets: n,
+  # bytes: n}`, by verdict (pass, drop, redirect, other).
+  "verdict_stats",
   # XDP NodePort acceleration: what the zone's XDP object did with the
   # packet in the routed world of `fwl/fwl/accel_oracle.py` -- `tx`
   # (sent it back out), `pass` (left it to the tc objects) or `drop`.
@@ -1606,11 +1610,13 @@ _EXPECTED_KEYS = frozenset({
   # Only the entries listed are compared.
   "conntrack",
 })
-DROP_EVENT_KEYS = frozenset({
+_RECORD_KEYS = frozenset({
   "zone", "hook", "rule", "family", "proto", "src", "dst", "src_port",
   "dst_port",
 })
-FLOW_RECORD_KEYS = DROP_EVENT_KEYS | {"service"}
+DROP_EVENT_KEYS = _RECORD_KEYS | {"tcp_flags"}
+FLOW_RECORD_KEYS = _RECORD_KEYS | {"service"}
+VERDICT_KEYS = frozenset({"pass", "drop", "redirect", "other"})
 FLOW_STAT_KEYS = frozenset({"recorded", "suppressed", "lost", "unsampled"})
 # v0.4 adds `conntrack`; Phase 5 adds `nat` (masquerade IP + pre-seeded
 # reply mappings) alongside the v0.1 `rate_limit` bucket state.
@@ -2198,18 +2204,38 @@ def _parse_affinity_seed(doc: dict) -> dict:
 
 
 def _check_drop_expectations(doc: dict, expected: dict, where: str) -> None:
-  """`drop_events` / `drop_stats` where the BPF oracle reads them.
+  """`drop_events` / `drop_stats` / `verdict_stats` where the BPF
+  oracle reads them.
 
-  The plain tc run reads the drop ring; the endpoint, topology and
-  tunnel oracles do not, and an assertion only the interpreter checks
-  is no assertion.
+  The plain run (of an XDP or a tc object) reads the drop ring and the
+  verdict counters, and the topology oracle the verdict counters; the
+  endpoint and tunnel oracles read neither, and an assertion only the
+  interpreter checks is no assertion.
   """
+  if "verdict_stats" in expected:
+    # The topology oracle reads them too: a redirect is only carried
+    # out, and so only counted as one, in a network.
+    for key in ("endpoints", "tunnel"):
+      if doc.get(key) is not None:
+        raise ValueError(
+          f"{where}: verdict counters are read by the plain run and "
+          f"the topology's, not by the oracle a case with `{key}` runs "
+          f"in")
+    rows = expected["verdict_stats"]
+    if not isinstance(rows, dict) or not set(rows) <= VERDICT_KEYS:
+      raise ValueError(
+        f"{where}.verdict_stats is a mapping of "
+        f"{', '.join(sorted(VERDICT_KEYS))}")
+    for name, row in rows.items():
+      if not isinstance(row, dict) or set(row) != {"packets", "bytes"}:
+        raise ValueError(
+          f"{where}.verdict_stats.{name} is {{packets: n, bytes: n}}")
   if "drop_events" not in expected and "drop_stats" not in expected:
     return
   for key in ("endpoints", "topology", "tunnel"):
     if doc.get(key) is not None:
       raise ValueError(
-        f"{where}: drop events are read by the plain tc run, not by "
+        f"{where}: drop events are read by the plain run, not by "
         f"the oracle a case with `{key}` runs in")
   events = expected.get("drop_events", [])
   if not isinstance(events, list):

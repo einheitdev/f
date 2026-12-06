@@ -1,0 +1,14 @@
+name: "stats on an endpoints zone is on or off"
+source_fw: |
+  endpoints pods { stats = xdp }
+
+  @tc_ingress(pods)
+  default allow
+
+hook: tc_ingress
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=80)
+
+expected:
+  compiles: false
+  compile_error_pattern: "endpoints 'pods': stats is on or off, not 'xdp'"

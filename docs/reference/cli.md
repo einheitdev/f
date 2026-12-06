@@ -127,7 +127,8 @@ NTP has no verb yet; see the gaps at the bottom of this page.
 | Command | |
 |---|---|
 | `show status` | Daemon status, uptime, attach state. |
-| `show zones` | Zones, their interfaces, attach state and XDP mode. |
+| `show zones` | Zones, their interfaces, attach state and XDP mode, and for a zone declared with `stats = on`, the packets and bytes it allowed (passed to the stack or redirected) and dropped since the policy was loaded. A zone that does not count shows `-`, and the two columns appear only when some zone counts. *Verdict counters since 0.16.* |
+| `show drops` | The most recent packets the policy dropped, for zones declared with `drop_events = on`: time (UTC), zone, interface, protocol, source, destination, TCP flags, and the rule that dropped each as the policy writes it, with its line. Under them, the tally since the policy was loaded: recorded, past the rate (dropped but not recorded), and lost to a full ring. A policy that records none says so and says how to turn it on, which is not the same screen as "no drops recorded". `fd` keeps the last 2048 in memory, and the last 50 are shown. *Since 0.16.* |
 | `show nat` | Active translations and the masquerade source. |
 | `show conntrack` | Connection-tracking table entries. |
 | `show counters [<name>]` | What each `count <name>` in the loaded policy has counted, per zone, read out of that zone's `fwl_counters_<zone>` map. |
