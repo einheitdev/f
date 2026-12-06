@@ -62,9 +62,24 @@ Each `@xdp` zone is a tab; its statements are rows in policy order, and the firs
 
 - What `einheit-f set rule` can say, the builder writes with the same code, in the same words and at the same place: after the last rule that carries an `if`.
 - A statement the form cannot hold (a conntrack match, `remember`, a redirect, anything with `or`) is shown as highlighted FWL, read-only. It can be moved or removed whole, and opened in the editor; the builder never rewrites what it cannot read back exactly.
-- Move up and Move down (Alt+Up, Alt+Down) reorder a rule with its comment. Nothing moves past the zone's `default`.
+- **Reordering.** Drag a rule by the grip at the start of its row (mouse, pen or touch): the row dims, a line shows where it will land, and the list scrolls when you reach its edge. Esc cancels. From the keyboard, focus the grip, press Space to pick the rule up, the arrows to move it, Space to drop it, Esc to cancel; each step is announced to a screen reader. Move up and Move down (Alt+Up, Alt+Down) still move one place. A move is one edit: the statement and the comment directly above it, and nothing else; the review shows it as a move, not as a removal and an addition. The zone's `default` has no grip and nothing moves below it: nothing after it would ever be reached.
+- **After a move the row says what the tests make of it.** The first rule that matches decides, so an order is a meaning. The policy's `.pkt` tests are run on the new order at once and the result is under the list: "3 of 3 pass", or which tests fail now. A candidate with a failing test cannot be applied.
+- **Observing a zone.** Under the list, each zone says whether it records drop events and whether it counts allowed and dropped, with a button for whichever is off. The button writes `drop_events` or `stats = on` into the zone's declaration in your candidate.
 - The **Hits** column has a number only for `count` statements: `fd` reports the policy's counters and no hit count per rule.
-- Blocks of an `endpoints` zone (`@tc_ingress`, `@tc_egress`), table declarations and zone declarations are edited in the editor. So is a port forward: `einheit-f set forward` writes its two statements as one edit, and the builder has no form for that yet.
+- Blocks of an `endpoints` zone (`@tc_ingress`, `@tc_egress`) and zone declarations are edited in the editor; tables have a page of their own (below), and the form's "in a table" list ends with *new table…*, which declares one in the same candidate and comes back to the rule with it chosen. So is a port forward: `einheit-f set forward` writes its two statements as one edit, and the builder has no form for that yet.
+
+### Tables
+
+Policy › Tables lists every table the loaded policy and your candidate declare: kind, size, where its entries come from (a file, by hand, or `remember` rules), how many it holds, and which rules read and write it, each a link to the rule. The kinds offered are the compiler's own list.
+
+Two different things can be changed here, and the page says which is which every time:
+
+- **A table's declaration is a policy change.** *New table*, *Change* and *Delete table* edit your candidate, and nothing happens on the box until it is reviewed, applied and confirmed. A new declaration is written after the last table, before the first block, where the compiler wants it. Deleting is refused while a rule still names the table, and the refusal lists the rules. A table "by hand" is declared `writable = true` with a file under `/etc/f/tables/`, which `fd` then keeps.
+- **A table's entries are immediate.** *Add entries* (one per line, pasted or filled from a file), *Remove*, *Replace all*, *Reload from source* and *Forget* are table writes `fd` does at once on the running policy, as `einheit-f table add` and its siblings do. Nothing is recompiled, there is no confirm window and nothing to revert. Each dialog says so, and each write is in the change log with who did it. A pasted list is read by the table's kind: what is not an entry is left out and listed with its line and the reason (*Replace all* refuses the whole list instead, because replacing with part of a list deletes what the rest was meant to keep).
+
+A learned table (written by `remember`) shows each entry's age and the time it has left; an entry can be forgotten before its time, and the rule writes it again if the same thing happens again. A table fed from a file that is not `writable` can be reloaded and nothing else. Entries are those of the running policy: a table that exists only in your candidate has none yet.
+
+Operators and admins may do both; a viewer reads.
 
 ### The editor
 
@@ -112,6 +127,10 @@ A filter is free text (every word must appear in the row), or `key=value` follow
 
 For anything longer, or across restarts, scrape `fd`'s metrics with Prometheus ([observability.md](observability.md)).
 
+## Dialogs
+
+The console never opens the browser's own `confirm`, `prompt` or `alert`. Whatever it asks, it asks in its own dialog: focus stays inside, Esc closes it, Enter presses its primary button, and focus returns to what opened it. A dialog for something destructive or immediate says what will happen before the button that does it (discarding a candidate, removing a rule, reverting now, lifting a ban, any table write). A field is checked where it is typed: a new test's name takes letters, digits, `-` and `_`, gets its `.pkt` once, and is refused if a test of that name exists. Leaving the editor with unsaved text is asked about when you follow a link of the page (*Save and leave*, *Leave without saving*, *Stay*); closing the tab is not, because the only way to ask then is the browser's dialog.
+
 ## Requests that change something
 
 Logging in and out, and everything under *Changing the policy*. All carry a CSRF token: a request with a session that is not a `GET` is refused with 403 unless it carries the session's token. The login form is read as `application/x-www-form-urlencoded` or `multipart/form-data`; anything else is answered 415. A path nothing serves sends an anonymous caller to the login page like any other path, so only a logged-in caller is told that a page does not exist.
@@ -125,5 +144,7 @@ Logging in and out, and everything under *Changing the policy*. All carry a CSRF
 - A candidate belongs to an account, not to a browser session: the same account in two browsers edits the same candidate.
 
 ## Testing it
+
+**The browser test runs under a memory cap and a timeout that are part of the test.** `console_e2e.py` re-executes itself in a systemd scope with `MemoryMax` (6 GiB unless `--memory-mb` says otherwise, no swap) that holds the script and the browsers it starts, and ends after `--timeout-s` (50 minutes). Every read from a browser has a deadline and a size limit (`tests/ui/bounded.py`, tested by `tests/ui/test_bounded.py`, ctest `UiE2eBounds`). This is not caution for its own sake: an earlier version with an endless recursion in a helper grew to 46 GB three times and took the machine down. A run that dies with status 137 hit the cap; find out why before running it again.
 
 `tests/ui/console_e2e.py` drives a headless Chromium against a running dashboard: it logs in, loads every page in both themes, measures the layout at seven window sizes (and again in Firefox), fails on any JavaScript error or failed request, and exercises the keyboard, the filter and the inspector. With `--policy` it also changes the policy of the box it is pointed at: it adds a rule in the builder, applies it with a one minute window and confirms it, applies a second and lets it expire, and checks that an error typed into the editor is diagnosed and cannot be applied. It needs Python's `websockets`, a Chromium and, for the second browser, a Firefox.

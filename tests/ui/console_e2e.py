@@ -363,6 +363,9 @@ class Browser:
   def key(self, key, code=None, ctrl=False):
     """Press and release one key."""
     text = key if len(key) == 1 and not ctrl else ""
+    # Enter types a carriage return: without it a form is not submitted.
+    if key == "Enter":
+      text = "\r"
     base = {"key": key, "code": code or key,
             "modifiers": 2 if ctrl else 0}
     vk = {"Enter": 13, "Escape": 27}.get(key)
@@ -553,6 +556,7 @@ PAGES = [
     ("/traffic/connections", "Connections", "#rows"),
     ("/traffic/nat", "NAT", "#rows"),
     ("/policy/rules", "Rules", "#rules-table"),
+    ("/policy/tables", "Tables", "#tables-list"),
     ("/policy/editor", "Editor", "#fwl-editor .cm-content"),
     ("/policy/review", "Review change", ".c-steps"),
     ("/policy/changes", "Changes", ".c-panel"),
@@ -665,7 +669,7 @@ def overview_checks(b, c, url, expect_stats=False):
            "the ports table has the zone's allowed and dropped")
     row = b.js("Array.from(document.querySelectorAll('#ov-bottom tbody "
                "tr')).map(r => Array.from(r.cells).map(e => e.textContent))"
-               ".filter(r => r[1] === 'lan')[0]")
+               ".filter(r => r.length === 7 && r[1] === 'lan')[0]")
     c.that(row is not None and row[4] == "\u2013",
            "a zone that does not count shows a dash, not a zero")
   for word in ("Datapath", "Policy", "Dropped", "Connections",
@@ -1295,13 +1299,15 @@ def policy_checks(b, c, url, shots):
   _dialog_press(b, "extra")
   b.wait("location.pathname === '/policy/changes'",
          "leaving without saving")
-  modal_checks(b, c, url, shots)
-  drag_checks(b, c, url, shots)
-  drag_keyboard_and_warning(b, c, url, shots)
+  # The candidate still holds the saved mistake: let none of it stay.
   b.goto(url + "/policy/review")
   _discard(b, c)
   b.wait("location.pathname === '/policy/rules'", "the discard")
   b.errors.clear()
+  modal_checks(b, c, url, shots)
+  drag_checks(b, c, url, shots)
+  drag_keyboard_and_warning(b, c, url, shots)
+  tables_checks(b, c, url, shots)
 
 def _type_in_dialog(b, text):
   b.js("(function () { var i = " + OPEN_DIALOG + ".querySelector('input');"
@@ -1334,6 +1340,8 @@ def modal_checks(b, c, url, shots):
   _type_in_dialog(b, "e2e-case.pkt")
   b.key("Enter")
   b.wait(f"!{OPEN_DIALOG}", "Enter to submit the dialog")
+  b.wait("!!document.querySelector('#file-tabs "
+         "[data-file=\"e2e-case.pkt\"]')", "the new test's tab")
   names = b.js("Array.from(document.querySelectorAll('#file-tabs "
                "[data-file]')).map(e => e.dataset.file)")
   c.that(names.count("e2e-case.pkt") == 1,
@@ -1350,9 +1358,11 @@ def modal_checks(b, c, url, shots):
   b.wait(f"!{OPEN_DIALOG}", "Esc to close the dialog")
   c.that(b.js("document.activeElement.id") == "new-test",
          "the focus goes back to the button that opened the dialog")
-  b.js("window.fwlEditor.save()")
-  b.wait("document.querySelector('#editor-state').textContent === 'saved'",
-         "the save")
+  text = b.js("window.fwlEditor.files.filter(f => f.name === "
+              "'e2e-case.pkt')[0].text")
+  c.that("ingress_zone: wan" in text and "bpf_action" in text,
+         "the new test starts as a case for the policy's first zone")
+  # Not saved: the test would stay in the candidate of every later step.
 
   # ---- remove a rule: cancel keeps it, Remove removes it
   port = 40000 + int(time.time()) % 20000
@@ -1581,6 +1591,204 @@ def drag_keyboard_and_warning(b, c, url, shots):
   _discard(b, c)
   b.wait("location.pathname === '/policy/rules'", "the discard")
 
+def _set_field(b, name, value):
+  """Set one field of the open dialog as a person typing would."""
+  b.js("(function () { var i = " + OPEN_DIALOG +
+       f".querySelector('[name=\"{name}\"]'); i.value = {value!r};"
+       " i.dispatchEvent(new Event('input', {bubbles: true}));"
+       " i.dispatchEvent(new Event('change', {bubbles: true})); })()")
+
+def _entries(b):
+  return b.js("Array.from(document.querySelectorAll('#entries-rows "
+              "tr[data-entry]')).map(r => r.dataset.entry)")
+
+def tables_checks(b, c, url, shots):
+  """A table from nothing to dropping packets, and back to nothing."""
+  name = "e2e_blocked"
+  # Whoever is talking to the uplink and being dropped there now.
+  b.goto(url + "/traffic/drops?zone=wan")
+  b.wait("document.querySelectorAll('#drops-rows tr[data-row]').length > 0",
+         "a drop on the uplink", seconds=40)
+  gen = b.js("Array.from(document.querySelectorAll('#drops-rows "
+             "tr[data-row]')).map(r => r.cells[2].textContent)"
+             ".filter(t => /^[0-9.]+:/.test(t))[0].split(':')[0]")
+
+  # ---- declare: a policy change, asked in the console's dialog
+  b.goto(url + "/policy/tables")
+  c.that(b.js("!!document.querySelector('#tables-list "
+              "tr[data-table=\"banned\"]')"),
+         "the tables the policy declares are listed")
+  b.js("document.querySelector('#table-new').focus();"
+       "document.querySelector('#table-new').click()")
+  facts = _dialog(b, c, "new table", shots / "modal-new-table")
+  c.that("policy change" in facts["effect"],
+         "declaring a table says it is a policy change")
+  kinds = b.js("Array.from(" + OPEN_DIALOG + ".querySelector("
+               "'[name=\"kind\"]').options).map(o => o.value)")
+  c.that({"ipv4", "cidr4", "ipv6", "cidr6", "port"} <= set(kinds),
+         f"the kinds are fwl's own ({kinds})")
+  _set_field(b, "name", "banned")
+  b.key("Enter")
+  note = b.js(OPEN_DIALOG + ".querySelector('.c-dialog-note').textContent")
+  c.that("already declares a table banned" in note,
+         f"a name that exists is refused in the dialog ({note!r})")
+  _set_field(b, "name", name)
+  _set_field(b, "max", "64")
+  b.js(OPEN_DIALOG + ".querySelector('[data-dialog=\"ok\"]').click()")
+  b.wait(f"location.search.includes('table={name}')", "the new table")
+  b.wait("document.documentElement.dataset.consoleReady === 'true'",
+         "the page with the new table")
+  c.that("not applied" in b.js(
+      f"document.querySelector('tr[data-table=\"{name}\"]').textContent"),
+         "it is in the candidate, and the list says it is not applied")
+  c.that(b.js("!document.querySelector('[data-entries]')"),
+         "a table that is not loaded offers no entry writes")
+  fwl = b.js("document.querySelector('#table-decl pre').textContent")
+  c.that(f"table {name} {{" in fwl and "writable = true" in fwl,
+         "the declaration is shown as the FWL it is")
+
+  # ---- a rule that reads it, from the builder
+  b.goto(url + "/policy/rules?zone=wan")
+  c.that(b.js("Array.from(document.querySelector('#rule-form').elements"
+              ".src_table.options).map(o => o.value)")[-1] == "__new__",
+         "the rule form's table list offers a new table")
+  b.goto(url + f"/policy/rules?zone=wan&src_table={name}")
+  want = f"drop if pkt.src_ip in {name}"
+  b.wait(f"document.querySelector('#rule-preview').textContent"
+         f".includes({want!r})", "the rule that reads the new table")
+  b.js("var f = document.querySelector('#rule-form');"
+       "f.elements.position.value = '2';"
+       "f.elements.comment.value = 'e2e: a pasted blocklist';"
+       "f.dispatchEvent(new Event('input', {bubbles: true}))")
+  b.js("document.querySelector('#rule-form button[type=submit]"
+       ":not([hidden])').click()")
+  b.wait(f"({RULE_TEXTS}).includes({want!r})", "the rule to be added")
+  _apply(b, c, url, 1)
+  b.js("document.querySelector('#confirm-button').click()")
+  b.wait("document.querySelector('.c-pending').hidden",
+         "the confirm", seconds=30)
+
+  # ---- entries: immediate, by paste, counted
+  b.goto(url + f"/policy/tables?table={name}")
+  c.that("loaded" == b.js(
+      f"document.querySelector('tr[data-table=\"{name}\"] .c-pill')"
+      ".textContent"), "applied, the table is loaded")
+  c.that(b.js("document.querySelector('#table-refs').textContent")
+         .count("wan rule 2") == 1, "and says which rule reads it")
+  b.js("document.querySelector('[data-entries=\"add\"]').click()")
+  facts = _dialog(b, c, "add entries", shots / "modal-add-entries")
+  c.that(b.js(OPEN_DIALOG + ".dataset.kind") == "immediate" and
+         "at once" in facts["effect"] and "no confirm window" in
+         facts["effect"], "adding entries says it is immediate")
+  _set_field(b, "text", f"# pasted\n192.0.2.99\n{gen}\nnot-an-address\n")
+  _dialog_press(b)
+  b.wait("!!document.querySelector('#entries-result-text')",
+         "what the write did")
+  said = b.js("document.querySelector('#entries-result').textContent")
+  c.that("2 entries added" in said and "1 line refused" in said and
+         "not-an-address" in said,
+         f"the paste is counted: accepted, refused and why ({said!r})")
+  c.that(set(_entries(b)) == {"192.0.2.99", gen},
+         "the entries are in the table")
+  b.shot(shots / "phase2-tables.png")
+  for problem in b.js(LAYOUT_AUDIT):
+    c.that(False, f"tables: {problem}")
+  # Search narrows the list.
+  b.goto(url + f"/policy/tables?table={name}&q=192.0.2")
+  c.that(_entries(b) == ["192.0.2.99"], "search finds an entry")
+
+  # ---- and its packets are dropped by the rule that reads the table
+  b.goto(url + f"/traffic/drops?src={gen}")
+  b.wait("Array.from(document.querySelectorAll('#drops-rows tr[data-row]'))"
+         f".some(r => r.textContent.includes('in {name}'))",
+         "a packet of the pasted address dropped by the table's rule",
+         seconds=40)
+  c.that(True, "an entry's packets are dropped on the box")
+
+  # ---- remove one entry; delete is refused while a rule reads it
+  b.goto(url + f"/policy/tables?table={name}")
+  b.js(f"document.querySelector('[data-entries=\"remove\"]"
+       f"[data-entry=\"{gen}\"]').click()")
+  facts = _dialog(b, c, "remove entry")
+  c.that(gen in facts["title"] and "at once" in facts["effect"],
+         "removing an entry says it is immediate")
+  _dialog_press(b)
+  b.wait("!!document.querySelector('#entries-result-text')", "the removal")
+  c.that(_entries(b) == ["192.0.2.99"], "the entry is gone")
+  b.js("document.querySelector('#table-delete').click()")
+  _dialog(b, c, "delete table")
+  _dialog_press(b)
+  b.wait("!document.querySelector('#table-decl [data-error]').hidden",
+         "the refusal")
+  why = b.js("document.querySelector('#table-decl [data-error]')"
+             ".textContent")
+  c.that("still used" in why and want in why,
+         f"deleting a table a rule reads is refused, with the rule "
+         f"({why!r})")
+  # That refusal is a 400 by design, not a fault of the page.
+  b.pump(0.3)
+  b.errors.clear()
+
+  # ---- a learned table: age, time left, forget
+  b.goto(url + "/policy/tables?table=banned")
+  deadline = bounded.Deadline(110, "a source to be banned")
+  while not _entries(b) and not deadline.passed():
+    b.pump(3)
+    b.goto(url + "/policy/tables?table=banned")
+  rows = b.js("Array.from(document.querySelectorAll('#entries-rows "
+              "tr[data-entry]')).map(r => Array.from(r.cells).map("
+              "e => e.textContent))")
+  c.that(len(rows) > 0 and rows[0][1] != "" and rows[0][2] != "",
+         f"a learned entry shows its age and the time it has left ({rows})")
+  if rows:
+    banned = rows[0][0]
+    b.js("document.querySelector('[data-entries=\"forget\"]').click()")
+    facts = _dialog(b, c, "forget entry", shots / "modal-forget-entry")
+    c.that(banned in facts["title"] and "writes it again" in
+           facts["effect"], "forgetting says what it does and does not")
+    _dialog_press(b)
+    b.wait("!!document.querySelector('#entries-result-text')", "the forget")
+    c.that("1 entry forgotten" in b.js(
+        "document.querySelector('#entries-result').textContent") and
+           banned not in _entries(b), "the learned entry is forgotten")
+
+  # ---- both kinds of change are on the record
+  b.goto(url + "/policy/changes")
+  log = b.js("document.querySelector('.c-table').textContent")
+  c.that("table add" in log and f"{name}: 2 entries" in log and
+         "table remove" in log and "table forget" in log and
+         f"in {name}" in log,
+         "the table writes and the change that declared the table are in "
+         "the change log, by name")
+
+  # ---- back to nothing: the rule and the table go through the pipeline
+  b.goto(url + "/policy/rules?zone=wan")
+  b.js("Array.from(document.querySelectorAll('#rules-table tr[data-row]'))"
+       f".filter(r => r.dataset.text === {want!r})[0].click()")
+  b.wait("!document.querySelector('#rule-form [data-op=\"remove\"]')"
+         ".hidden", "the row's buttons")
+  b.js("document.querySelector('#rule-form [data-op=\"remove\"]').click()")
+  _dialog(b, c, "remove the table's rule")
+  _dialog_press(b)
+  b.wait(f"!({RULE_TEXTS}).includes({want!r})", "the rule to be removed")
+  b.goto(url + f"/policy/tables?table={name}")
+  b.js("document.querySelector('#table-delete').click()")
+  _dialog(b, c, "delete table, unused now")
+  _dialog_press(b)
+  b.wait("location.search === ''", "the table to be deleted")
+  b.wait("document.documentElement.dataset.consoleReady === 'true'",
+         "the page without the table")
+  c.that("deleted in your candidate" in b.js(
+      f"document.querySelector('tr[data-table=\"{name}\"]').textContent"),
+         "deleted in the candidate, still loaded until it is applied")
+  _apply(b, c, url, 1)
+  b.js("document.querySelector('#confirm-button').click()")
+  b.wait("document.querySelector('.c-pending').hidden",
+         "the confirm", seconds=30)
+  b.goto(url + "/policy/tables")
+  c.that(b.js(f"!document.querySelector('tr[data-table=\"{name}\"]')"),
+         "applied, the table is gone from the box")
+
 def viewer_checks(c, args, url, password):
   """A viewer sees the policy and can change nothing, page or no page."""
   v = Browser(args.chromium)
@@ -1600,7 +1808,13 @@ def viewer_checks(c, args, url, password):
                        ("/policy/confirm", {}), ("/policy/revert", {}),
                        ("/policy/discard", {}),
                        ("/traffic/forget",
-                        {"table": "banned", "addr": "192.0.2.1"})):
+                        {"table": "banned", "addr": "192.0.2.1"}),
+                       ("/policy/tables/declare",
+                        {"op": "add", "name": "v", "kind": "ipv4",
+                         "max": "4", "ttl": "9"}),
+                       ("/policy/tables/entries",
+                        {"op": "forget", "table": "banned",
+                         "text": "192.0.2.1"})):
       r = v.js(f"window.Console.postJson({path!r}, {json.dumps(body)})")
       c.that(r.get("ok") is False and "may" in r.get("error", ""),
              f"the server refuses a viewer's POST to {path}")

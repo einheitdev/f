@@ -425,9 +425,13 @@
   }
 
   function addTest(name) {
+    // A policy with zones is tested per zone: the case names the zone
+    // its packet arrives on, the first block's to start with.
+    var zone = /^\s*@xdp\(([A-Za-z_][A-Za-z0-9_]*)\)/m.exec(files[0].text);
     files.push({
       name: name, saved: '', test: true,
       text: 'name: "what this packet must get"\n' +
+            (zone ? 'ingress_zone: ' + zone[1] + '\n' : '') +
             'test_packet:\n' +
             '  builder: tcp(src_ip="192.0.2.10", dst_ip="192.0.2.1", ' +
             'src_port=40000, dst_port=22, syn=true)\n' +

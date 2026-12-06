@@ -22,8 +22,8 @@
 {% if length(tables) == 0 %}
           <div class="c-empty"><strong>No table yet</strong><p>A table is a set of addresses, prefixes or ports that rules read with <code>in &lt;table&gt;</code>: a blocklist you paste, a feed from a file, or sources a <code>remember</code> rule bans for a while.</p></div>
 {% else %}
-          <table class="c-table" style="min-width: 560px">
-            <colgroup><col><col style="width: 58px"><col style="width: 76px"><col style="width: 62px"><col style="width: 84px"><col style="width: 150px"></colgroup>
+          <table class="c-table" style="min-width: 640px">
+            <colgroup><col><col style="width: 58px"><col style="width: 76px"><col style="width: 62px"><col style="width: 112px"><col style="width: 150px"></colgroup>
             <thead><tr><th>Table</th><th>Kind</th><th class="c-right">Entries</th><th class="c-right">Max</th><th title="Rules that read the table, and rules that write it with remember">Read / written</th><th>State</th></tr></thead>
             <tbody>
 {% for t in tables %}
