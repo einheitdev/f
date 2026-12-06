@@ -48,14 +48,6 @@ def test_series_name_the_versions_measured():
   # The WireGuard rows need the -wireguard runs, absent here.
   assert rr[0][2][-1] is None
 
-def test_blog_copies_are_the_charts():
-  """A post's copy of a chart, light and dark, is byte for byte the
-  chart docs/img has."""
-  for name, post in mc.BLOG_COPIES:
-    for theme in mc.THEMES:
-      copy = mc.chart_file(name, theme)
-      assert (post / copy).read_bytes() == (mc.OUT / copy).read_bytes(), copy
-
 def test_light_is_the_plain_name_dark_has_a_suffix():
   """GitHub and the docs link <name>.png; the dark one is beside it."""
   assert mc.chart_file("cni-latency.png", mc.LIGHT) == "cni-latency.png"
@@ -101,8 +93,9 @@ def test_fonts_fall_back_on_a_broken_file(tmp_path, capsys):
   assert mc.register_fonts(fonts, work) == mc.FALLBACK
   assert "cannot unpack" in capsys.readouterr().err
 
-def test_the_site_fonts_register(tmp_path):
-  """The repository's own Plex files unpack and register."""
+def test_the_fonts_register(tmp_path):
+  """The repository's own Plex files (docs/img/fonts) unpack and
+  register."""
   pytest.importorskip("fontTools")
   pytest.importorskip("brotli")
   assert mc.register_fonts(mc.FONTS, tmp_path) == (mc.SANS, mc.MONO)

@@ -14,15 +14,15 @@ f alone, docs/perf-data/cni-gke-f-<version>-<date>.json, beside it
 docs/perf-data/cni-gke-cilium-<date>.json, gets a chart of its own:
 cni-vs-cilium.png for f 0.9.0's, cni-vs-cilium-<f version>.png after.
 
-The text is IBM Plex Sans and the numbers Plex Mono, read from the
-site's own copies (site/static/fonts, WOFF2, unpacked with fontTools and
-brotli). Without them it falls back to DejaVu and says so on stderr.
+The text is IBM Plex Sans and the numbers Plex Mono, einheit.dev's
+faces, read from the copies beside this file (fonts/, WOFF2, with their
+licence, unpacked with fontTools and brotli). Without them it falls
+back to DejaVu and says so on stderr.
 """
 
 import dataclasses
 import json
 import pathlib
-import shutil
 import statistics
 import sys
 import tempfile
@@ -36,7 +36,7 @@ from matplotlib import font_manager  # noqa: E402
 from matplotlib import ticker  # noqa: E402
 
 OUT = pathlib.Path(__file__).resolve().parent
-FONTS = OUT.parents[1] / "site" / "static" / "fonts"
+FONTS = OUT / "fonts"
 # The faces the charts use, of the files in FONTS.
 FONT_FILES = ("IBMPlexSans-400-normal", "IBMPlexSans-600-normal",
               "IBMPlexMono-400-normal", "IBMPlexMono-600-normal")
@@ -78,9 +78,10 @@ class Theme:
   sans: str = SANS
   mono: str = MONO
 
-# Paper and ink (site/src/css/custom.css). The four series colours are
-# checked with the dataviz skill's validator against each theme's own
-# surface, every pair (--pairs all), so any two may sit side by side:
+# Paper and ink, einheit.dev's (einheitdev/site's
+# site/src/css/custom.css). The four series colours are checked with
+# the dataviz skill's validator against each theme's own surface, every
+# pair (--pairs all), so any two may sit side by side:
 #   validate_palette.js "#e0312b,#2a5397,#7c3253,#008666"
 #     --mode light --surface "#f6f6f3" --pairs all
 #   worst CVD pair dE 11.2 (protan), worst normal-vision pair dE 17.1
@@ -128,7 +129,7 @@ TABLE = [(1000, 3225815), (10000, 3244596), (50000, 3241561)]
 LINE_RATE = 3226454 / 0.986
 
 def register_fonts(fonts, workdir):
-  """Registers IBM Plex with matplotlib from the site's WOFF2 files.
+  """Registers IBM Plex with matplotlib from WOFF2 files (fonts/).
 
   matplotlib's FreeType does not read WOFF2, so each file is unpacked
   to TrueType in `workdir` first; it must outlive the drawing.
@@ -488,11 +489,6 @@ CILIUM_SERIES = [
 ]
 # The first comparison's chart, which docs/performance.md links by name.
 CILIUM_FIRST = "0.9.0"
-# Charts a blog post shows from beside itself, as Docusaurus wants: the
-# copies, light and dark, are rewritten from the charts on every run.
-BLOG = OUT.parents[1] / "site" / "blog"
-BLOG_COPIES = [("cni-vs-cilium-0.15.0.png",
-                BLOG / "2026-12-06-f-kubernetes-cni")]
 
 def cilium_data():
   """Every f-against-Cilium file, oldest first, by label.
@@ -575,9 +571,6 @@ def draw(theme):
     cni_services(data, theme)
   for by_label in cilium_data():
     cni_vs_cilium(by_label, theme)
-  for name, post in BLOG_COPIES:
-    shutil.copyfile(OUT / chart_file(name, theme),
-                    post / chart_file(name, theme))
 
 def main():
   """Draws every chart, light and dark."""

@@ -70,4 +70,4 @@ Without kube-proxy, Services and the cluster's DNS stop as soon as f's pods go: 
 | What runs privileged, and why | [security](https://einheit.dev/docs/security/) | [security.md](https://github.com/einheitdev/f/blob/v0.15.1/docs/security.md) |
 | Troubleshooting | [troubleshooting-kubernetes](https://einheit.dev/docs/troubleshooting-kubernetes/) | [troubleshooting-kubernetes.md](https://github.com/einheitdev/f/blob/v0.15.1/docs/troubleshooting-kubernetes.md) |
 
-einheit.dev follows `master`, which can be ahead of this release; the GitHub links are this release's own pages. Issues: https://github.com/einheitdev/f/issues.
+einheit.dev documents the latest release, which can be newer than this one; the GitHub links are this release's own pages. Issues: https://github.com/einheitdev/f/issues.
