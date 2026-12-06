@@ -279,12 +279,13 @@ def test_a_helm_crd_without_keep_is_warned_of():
   assert got.endswith("kubectl annotate crd firewallpolicies.f.einheit.dev "
                       "helm.sh/resource-policy=keep")
 
-def test_both_crds_are_named_in_one_command():
+def test_every_crd_is_named_in_one_command():
   k = FakeKube([crd(n, labels={"app.kubernetes.io/managed-by": "Helm"})
                 for n in status.CRDS])
   got = status.unkept_crds(k)
   assert ("kubectl annotate crd firewallpolicies.f.einheit.dev "
-          "fqdnpolicies.f.einheit.dev helm.sh/resource-policy=keep") in got
+          "fqdnpolicies.f.einheit.dev loadbalancerpools.f.einheit.dev "
+          "helm.sh/resource-policy=keep") in got
 
 def test_kept_missing_or_not_helms_crds_are_quiet():
   assert status.unkept_crds(FakeKube()) is None

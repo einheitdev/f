@@ -73,7 +73,7 @@ sudo deploy/f_install.py install --build-dir build
 f-install verify
 ```
 
-**There is no `fd` user.** Earlier versions of this page told you to `chown fd:fd` and to `sudo -u fd`, and all three of those commands fail with "invalid user" on every box that has ever been built. `fd.service` runs as root with a capability bounding set of `CAP_BPF CAP_NET_ADMIN CAP_PERFMON CAP_SYS_RESOURCE` and the sandbox described under [Capabilities](#capabilities) below; a separate uid would not remove any of those capabilities, because loading a BPF program and attaching XDP is the whole job.
+**There is no `fd` user.** Earlier versions of this page told you to `chown fd:fd` and to `sudo -u fd`, and all three of those commands fail with "invalid user" on every box that has ever been built. `fd.service` runs as root with a capability bounding set of `CAP_BPF CAP_NET_ADMIN CAP_PERFMON CAP_SYS_RESOURCE CAP_CHOWN` and the sandbox described under [Capabilities](#capabilities) below; a separate uid would not remove any of those capabilities, because loading a BPF program and attaching XDP is the whole job.
 
 **`fd` will not start without a compiled bundle at `/var/lib/f/compiled/current`.** Compile one:
 
@@ -95,11 +95,15 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now fd.service f-confd.service einheit-f-ui.service
 ```
 
-**Reaching the dashboard.** `einheit-f-ui` binds `127.0.0.1:443` and nothing else. It authenticates nobody and cannot serve TLS (there is no `--tls-cert` option in that binary), and what it renders is the whole firewall state: the loaded ruleset, the zone topology, the NAT table and live conntrack. Until there is something to authenticate against, it is reachable over a tunnel and not over the wire:
+**Reaching the dashboard.** As shipped, `einheit-f-ui` binds `127.0.0.1:443` and nothing else, and speaks plain HTTP there: 443 is the port it will have once it is given a certificate, and no TLS is spoken on it until then. Every page needs a login, against `/etc/f/ui-users`; there is no default account, and until `sudo einheit-f set ui user <name> role admin` has created one it serves only a page saying so. What it renders is the whole firewall state: the loaded ruleset, the zone topology, the NAT table and live conntrack. So it is reachable over a tunnel and not over the wire:
 
 ```sh
 ssh -L 8443:127.0.0.1:443 <box>     # then browse http://127.0.0.1:8443/
 ```
+
+To serve it on a management address instead, give the unit `--tls-cert` and `--tls-key` (it is HTTPS from then on) and change `--bind`; plain HTTP on anything but loopback is refused at startup unless `--insecure-http` says to.
+
+**How the dashboard reaches `fd`.** The unit runs as `www-data` with `SupplementaryGroups=f-control`, and `fd` grants `/run/f/control.sock` to that group (`0660 root:f-control`). The package creates the group, empty. That socket is full control of the firewall, not read access, so the unit is as trusted as root is on the firewall; [docs/security.md](../docs/security.md#the-control-socket) says who else may be let in and how to let nobody in. When the dashboard cannot reach `fd` it says which of three things happened, in place of each table it could not fill and in `journalctl -u einheit-f-ui` (one line per change, not one per refresh): no socket (`fd` is not running), permission denied (the process does not have the group, or `fd` started before the group existed), or no answer.
 
 It bound `0.0.0.0:443` until 2026-08-16, and firstboot's generated policy admitted 443 on the **uplink** zone, so a stock box published all of the above to the internet. Both halves are fixed; **do not widen the bind back to `0.0.0.0` to "make the dashboard work"**, because the firewall policy is no protection in the state that matters: `fd` down means no XDP program on any interface and nothing filtered at all.
 
@@ -177,6 +181,7 @@ The unit grants `fd` the smallest cap set that supports the BPF program lifecycl
 | `CAP_NET_ADMIN` | `XDP_ATTACH` to a NIC, pinning into `bpffs` |
 | `CAP_PERFMON` | Helper-call permissions on kernels that gate them |
 | `CAP_SYS_RESOURCE` | Older kernels (≤ 5.10) need this to uplift `RLIMIT_MEMLOCK`; newer kernels ignore it |
+| `CAP_CHOWN` | One call: giving `/run/f/control.sock` to the control group. root without it may only give a file to a group root is in |
 
 `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, and `RestrictAddressFamilies` are enabled; the daemon runs in a hardened sandbox. `ReadWritePaths` whitelists the three locations it must write to: `/sys/fs/bpf`, `/var/lib/f/compiled`, and `/var/log/f`.
 

@@ -42,7 +42,8 @@ FD_COMMANDS = {"endpoints.txt": ["einheit-f", "show", "endpoints"],
                "tables.txt": ["einheit-f", "show", "tables"]}
 CRD_GROUPS = ("f.einheit.dev", "cilium.io")
 POLICIES = (("networkpolicies", True), ("fqdnpolicies", True),
-            ("firewallpolicies", False), ("ciliumnetworkpolicies", True),
+            ("firewallpolicies", False), ("loadbalancerpools", False),
+            ("ciliumnetworkpolicies", True),
             ("ciliumclusterwidenetworkpolicies", False))
 LAST_APPLIED = "kubectl.kubernetes.io/last-applied-configuration"
 

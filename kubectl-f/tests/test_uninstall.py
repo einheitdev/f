@@ -60,6 +60,8 @@ def test_it_deletes_the_daemonset_waits_for_its_pods_then_the_rest():
   assert ("customresourcedefinition", "firewallpolicies.f.einheit.dev",
           None) in k.deleted
   assert ("configmap", "f-identities", "kube-system") in k.deleted
+  assert ("namespace", "f-lb", None) in k.deleted
+  assert ("role", "f-agent-lb", "f-lb") in k.deleted
   assert not [o for o in k.objects if o[0] != "pod"]
   assert "f is removed" in out.getvalue()
   assert "docs/kubernetes.md#switching-cnis" in out.getvalue()
@@ -92,7 +94,11 @@ def test_a_dry_run_lists_and_deletes_nothing():
   assert k.deleted == []
   text = out.getvalue()
   assert "DaemonSet kube-system/f" in text.splitlines()[1]
-  assert "deletes every FQDNPolicy and FirewallPolicy" in text
+  assert "deletes every FQDNPolicy, FirewallPolicy and LoadBalancerPool" in (
+    text)
+  # The Leases' namespace and its Role are the manifest's too, and are
+  # deleted where they are, not in f's namespace.
+  assert "Namespace f-lb" in text and "Role f-lb/f-agent-lb" in text
 
 def test_the_cli_runs_it():
   k = installed()
@@ -134,7 +140,8 @@ def test_a_missing_crd_holds_no_policies():
       return super().items(kind, namespace, selector)
   k = NoCrd([fwpol("a")])
   assert uninstall.policies(k) == {"FirewallPolicy": ["a"],
-                                   "FQDNPolicy": []}
+                                   "FQDNPolicy": [],
+                                   "LoadBalancerPool": []}
 
 def test_without_kube_proxy_it_says_services_and_dns_stop_now():
   k = installed()
@@ -174,7 +181,8 @@ def test_a_crd_another_release_owns_is_left_alone():
     "meta.helm.sh/release-namespace": "kube-system"}
   out = io.StringIO()
   assert uninstall.run(k, args(keep_crds=True), out) == 0
-  assert [p[0][2] for p in k.patched] == ["firewallpolicies.f.einheit.dev"]
+  assert [p[0][2] for p in k.patched] == [
+    "firewallpolicies.f.einheit.dev", "loadbalancerpools.f.einheit.dev"]
   assert "(Helm release cni's)" in out.getvalue()
 
 def test_a_node_whose_agent_never_untainted_it_is_untainted():

@@ -16,9 +16,12 @@
 #                 and point `current` at it
 #   fd            privileged, host network, host bpffs (Bidirectional):
 #                 loads `current` and filters
-#   einheit-f-ui  unprivileged, 127.0.0.1:8443 on the node; reach it
-#                 with `kubectl port-forward`. It has no login yet
-#                 (I-A1), so it is not exposed.
+#   einheit-f-ui  unprivileged, plain HTTP on 127.0.0.1:8443 on the
+#                 node; reach it with `kubectl port-forward`. Every
+#                 page needs a login and there is no default account:
+#                 this example mounts no accounts file, so until you
+#                 mount one at /etc/f/ui-users (`einheit-f set ui
+#                 user` writes it) it serves only the page saying so.
 #
 # fd cannot yet run load-only, so the compiler runs once per pod start:
 # a policy change is `kubectl edit configmap f-config` followed by
@@ -197,7 +200,8 @@ spec:
             - --assets=/usr/share/einheit-ui/assets
           securityContext:
             # Root to open fd's control socket, which is 0600 root
-            # unless fd.yaml names a control_group; nothing else.
+            # here: the image has no f-control group, and the fd.yaml
+            # above names no control_group. Nothing else.
             runAsUser: 0
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

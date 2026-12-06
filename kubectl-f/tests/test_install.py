@@ -249,8 +249,8 @@ def test_applying_says_what_it_applies():
   out = io.StringIO()
   install.run(FakeKube(), args(no_wait=True), out, gather=kind_facts())
   assert ("Applying f 0.12.0 with these settings: the DaemonSet f in "
-          "kube-system, its RBAC, the FQDNPolicy and FirewallPolicy CRDs, "
-          "and f-cni-config") in out.getvalue()
+          "kube-system, its RBAC, the FQDNPolicy, FirewallPolicy and "
+          "LoadBalancerPool CRDs, and f-cni-config") in out.getvalue()
   assert "deploy/k8s" not in out.getvalue()
 
 def test_the_development_build_hint_is_a_url(monkeypatch):

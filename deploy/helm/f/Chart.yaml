@@ -67,6 +67,13 @@ annotations:
       description: >-
         Policy written in FWL, with its own tests, which every node runs
         before the policy is enforced.
+    - kind: LoadBalancerPool
+      version: v1alpha1
+      name: loadbalancerpools.f.einheit.dev
+      displayName: LoadBalancerPool
+      description: >-
+        Addresses f gives to Services of type LoadBalancer and announces
+        on the nodes' layer-2 segment, without MetalLB.
   artifacthub.io/crdsExamples: |
     - apiVersion: f.einheit.dev/v1alpha1
       kind: FQDNPolicy

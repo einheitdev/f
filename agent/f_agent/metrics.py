@@ -176,6 +176,22 @@ CATALOGUE = {
   "f_agent_services_unprogrammed": (GAUGE, "Services left out of this "
                                     "node's tables because a table at "
                                     "services-max cannot hold them."),
+  "f_agent_lb_pool_addresses": (GAUGE, "Addresses of each "
+                                "LoadBalancerPool, by state (used, free). "
+                                "Served by the node that allocates only."),
+  "f_agent_lb_allocator": (GAUGE, "1 on the node that allocates "
+                           "LoadBalancer addresses (the holder of the "
+                           "f-lb/allocator Lease), 0 elsewhere."),
+  "f_agent_lb_services_pending": (GAUGE, "LoadBalancer Services f "
+                                  "allocates for that are without (all "
+                                  "of) their addresses; on the node that "
+                                  "allocates."),
+  "f_agent_lb_announced_addresses": (GAUGE, "LoadBalancer addresses this "
+                                     "node answers ARP and neighbour "
+                                     "solicitations for."),
+  "f_agent_lb_announcer_changes_total": (COUNTER, "Addresses this node "
+                                         "started to announce (taken) or "
+                                         "stopped announcing (released)."),
   "f_agent_last_sync_seconds": (GAUGE, "How long the last pass took, "
                                 "in seconds: translation and table "
                                 "writes, or a check at rest."),
@@ -563,6 +579,11 @@ class AgentStats:
     with self._lock:
       self._gauges[k] = value
 
+  def unset(self, key, **labels):
+    """Forget gauge `key` (labelled): the series ends."""
+    with self._lock:
+      self._gauges.pop((key, tuple(sorted(labels.items()))), None)
+
   def sync_ok(self):
     """A pass brought fd to the cluster."""
     self.inc("syncs", result="ok")
@@ -620,6 +641,9 @@ class AgentStats:
         out.append(Sample("f_agent_scrape_errors_total", v, **dict(labels)))
       elif key == "full_passes":
         out.append(Sample("f_agent_full_passes_total", v, **dict(labels)))
+      elif key == "lb_announcer_changes":
+        out.append(Sample("f_agent_lb_announcer_changes_total", v,
+                          **dict(labels)))
     out.append(Sample("f_agent_last_sync_success_timestamp_seconds",
                       last_wall))
     if last_ok is not None:

@@ -209,8 +209,8 @@ def run(kube, args, out, gather=platforms.gather, sleep=time.sleep,
       return 1
     return 0
   print(f"\nApplying f {VERSION} with these settings: the DaemonSet f in "
-        f"{render.NAMESPACE}, its RBAC, the FQDNPolicy and FirewallPolicy "
-        f"CRDs, and f-cni-config", file=out, flush=True)
+        f"{render.NAMESPACE}, its RBAC, the FQDNPolicy, FirewallPolicy and "
+        f"LoadBalancerPool CRDs, and f-cni-config", file=out, flush=True)
   out.write(kube.apply(objects))
   if args.no_wait:
     say_cloud(p, out)
