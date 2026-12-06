@@ -248,7 +248,8 @@ class Browser:
     with urllib.request.urlopen(f"http://127.0.0.1:{port}/json") as r:
       tabs = json.load(r)
     page = next(t for t in tabs if t["type"] == "page")
-    self._ws = connect(page["webSocketDebuggerUrl"], max_size=MAX_FRAME)
+    self._ws = connect(page["webSocketDebuggerUrl"], max_size=MAX_FRAME,
+                       ping_interval=None)
     self._ids = itertools.count(1)
     self._held = False
     self.errors = []
@@ -418,7 +419,8 @@ class Firefox:
     if not url:
       self.close()
       raise RuntimeError("Firefox did not open its BiDi port")
-    self._ws = connect(url + "/session", max_size=MAX_FRAME)
+    self._ws = connect(url + "/session", max_size=MAX_FRAME,
+                       ping_interval=None)
     self._ids = itertools.count(1)
     self.errors = []
     self.dialogs = []
@@ -951,9 +953,23 @@ def firefox_layout(c, args, url, password):
     f.wait("location.pathname !== '/login' && "
            "document.readyState === 'complete'", "the Firefox login")
     layout_checks(f, c, url, args.shots, "-firefox")
-    if args.policy:
-      print("drag and drop, in Firefox")
-      drag_checks(f, c, url, args.shots, "-firefox")
+  finally:
+    f.close()
+  if not args.policy:
+    return
+  # Dragging, as the policy account, in a Firefox of its own.
+  user, secret = _policy_account(args, password)
+  f = Firefox(args.firefox)
+  try:
+    f.size(*DESKTOP)
+    f.goto(url + "/login", ready=False)
+    f.js(f"document.querySelector('#user').value = {user!r};"
+         f"document.querySelector('#password').value = {secret!r};"
+         "document.querySelector('form').submit()")
+    f.wait("location.pathname !== '/login' && "
+           "document.readyState === 'complete'", "the Firefox login")
+    print(f"drag and drop, in Firefox, as {user}")
+    drag_checks(f, c, url, args.shots, "-firefox")
   finally:
     f.close()
 
@@ -1001,8 +1017,29 @@ def _dialog_press(b, which="ok"):
   b.js(OPEN_DIALOG + f".querySelector('[data-dialog=\"{which}\"]').click()")
   b.wait(f"!{OPEN_DIALOG}", "the dialog to close")
 
+class Interfered(Exception):
+  """Somebody else changed the box while the test was changing it.
+
+  A pending change is the box's, not a session's: any operator's
+  browser shows its bar and can confirm or revert it. A run that finds
+  its own change confirmed or reverted by another hand cannot go on
+  and has found no fault; it says who did what and stops.
+  """
+
+def _who_did(b, url, change):
+  """The change log's rows about one change, as text."""
+  b.goto(url + "/policy/changes")
+  return b.js("Array.from(document.querySelectorAll('.c-table tbody tr'))"
+              f".filter(r => r.innerHTML.includes({change!r}))"
+              ".map(r => Array.from(r.cells).slice(0, 4).map("
+              "e => e.textContent).join(' '))")
+
 def _discard(b, c, shot=None):
   """Discard the candidate through its dialog."""
+  if not b.js("!!document.querySelector('[data-post=\"/policy/discard\"]')"):
+    c.that(False, "there is a candidate to discard on "
+                  f"{b.js('location.pathname')}")
+    return
   b.js("document.querySelector('[data-post=\"/policy/discard\"]').click()")
   facts = _dialog(b, c, "discard candidate", shot)
   c.that("not touched" in facts["effect"],
@@ -1060,8 +1097,12 @@ def policy_checks(b, c, url, shots):
   dropped = kept + 1
   # A clean start: no candidate, nothing pending.
   b.goto(url + "/policy/rules")
-  c.that(b.js("document.querySelector('.c-pending').hidden"),
-         "no change is pending at the start")
+  if not b.js("document.querySelector('.c-pending').hidden"):
+    raise Interfered(
+        "a change is pending on the box before the test made one: "
+        "somebody else is changing the policy. Confirm or revert it, and "
+        "run this when nobody else is")
+  c.that(True, "no change is pending at the start")
   if b.js("!!document.querySelector('[data-post=\"/policy/discard\"]')"):
     _discard(b, c, shots / "modal-discard")
     b.pump(1.5)
@@ -1147,8 +1188,22 @@ def policy_checks(b, c, url, shots):
   b.wait("document.querySelector('.c-pending').hidden",
          "the window to run out and the bar to go", seconds=110)
   b.goto(url + f"/policy/changes/{expiring}")
-  c.that(b.js("document.querySelector('#change-state').textContent") ==
-         "expired", "the change that nobody confirmed is recorded as expired")
+  # The dashboard records the expiry at its next sample.
+  deadline = bounded.Deadline(10, "the expiry to be recorded")
+  state = b.js("document.querySelector('#change-state').textContent")
+  while state == "unconfirmed" and not deadline.passed():
+    b.pump(1)
+    b.goto(url + f"/policy/changes/{expiring}")
+    state = b.js("document.querySelector('#change-state').textContent")
+  if state in ("confirmed", "reverted"):
+    raise Interfered(
+        f"the change this test left unconfirmed was {state} by another "
+        f"hand while the test waited for it to expire: "
+        f"{_who_did(b, url, expiring)}. The pending bar is on every "
+        "operator's page; run this when nobody else is using the box")
+  c.that(state == "expired",
+         f"the change that nobody confirmed is recorded as expired "
+         f"({state!r})")
   b.shot(shots / "phase2-change-expired.png")
   # The dashboard puts the file back at its next sample and says "in
   # sync" once it has read both: a few seconds, not a fixed number.
@@ -1841,6 +1896,34 @@ def logout(b, c, url):
          "after logging out the pages are gone")
   b.errors.clear()
 
+def _policy_account(args, password):
+  """The account the policy steps run as, and its password."""
+  if args.policy_user:
+    return args.policy_user, pathlib.Path(
+        args.policy_password_file).read_text().strip()
+  return args.user, password
+
+def run_policy(c, args, url, password):
+  """The write path in a browser of its own, as the policy account."""
+  user, secret = _policy_account(args, password)
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, user, secret)
+    if b.js("location.pathname") == "/login" or not b.js(
+        "!!document.querySelector('.c-app')"):
+      c.that(False, f"the policy account {user} can log in")
+      return
+    print(f"policy, as {user}: builder, review, apply, confirm, expire, "
+          "editor, dialogs, drag, tables")
+    try:
+      policy_checks(b, c, url, args.shots)
+      c.no_errors(b, "policy")
+    except Interfered as e:
+      c.that(False, f"STOPPED, not a fault of the dashboard: {e}")
+  finally:
+    b.close()
+
 def main():
   ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
   ap.add_argument("--url", default="http://127.0.0.1:8444")
@@ -1870,6 +1953,12 @@ def main():
                        "its drops with TCP flags (stats, drop_events)")
   ap.add_argument("--expect-drops", action="store_true",
                   help="require drop events to be arriving")
+  ap.add_argument("--policy-user", default="",
+                  help="an operator or admin account for the steps that "
+                       "change the policy: its candidate is its own, so "
+                       "the run does not discard the work of whoever is "
+                       "logged in as --user")
+  ap.add_argument("--policy-password-file", default="")
   ap.add_argument("--memory-mb", type=int,
                   default=bounded.DEFAULT_MEMORY // 1024 ** 2,
                   help="hard memory cap for this run and its browsers")
@@ -1885,15 +1974,7 @@ def main():
 
   c = Check()
   if args.only_policy:
-    b = Browser(args.chromium)
-    try:
-      b.size(*DESKTOP)
-      _login_as(b, url, args.user, password)
-      print("policy: builder, review, apply, confirm, expire, editor")
-      policy_checks(b, c, url, args.shots)
-      c.no_errors(b, "policy")
-    finally:
-      b.close()
+    run_policy(c, args, url, password)
     if args.viewer_user:
       print("policy: a viewer")
       viewer_checks(c, args, url, pathlib.Path(
@@ -1931,9 +2012,7 @@ def main():
       b.pump(1.0)
       c.no_errors(b, title)
     if args.policy:
-      print("policy: builder, review, apply, confirm, expire, editor")
-      policy_checks(b, c, url, args.shots)
-      c.no_errors(b, "policy")
+      run_policy(c, args, url, password)
     print("layout at every window size")
     layout_checks(b, c, url, args.shots)
     print("themes and screenshots")
