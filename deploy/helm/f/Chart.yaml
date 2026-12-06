@@ -1,18 +1,127 @@
 apiVersion: v2
 name: f
 description: >-
-  f as the cluster's CNI: pod networking, NetworkPolicy, Services without
-  kube-proxy, masquerade and WireGuard between nodes, on an eBPF datapath
-  whose policy is compiled and verified.
+  einheit f as the cluster's CNI: pod networking, NetworkPolicy, Services
+  without kube-proxy, masquerade and WireGuard between nodes, on an eBPF
+  datapath whose policy is compiled and verified.
 type: application
 # Both are VERSION; ci/build.py chart packages with --version and
 # --app-version from it, and deploy/tests/test_helm_chart.py holds this
 # file to it too.
 version: 0.16.0-dev
 appVersion: "0.16.0-dev"
-home: https://github.com/einheitdev/f
+home: https://einheit.dev
 sources:
   - https://github.com/einheitdev/f
-keywords: [cni, ebpf, networkpolicy, firewall, wireguard]
+# https://einheit.dev/img/logo-icon.svg once the site is live.
+icon: https://raw.githubusercontent.com/einheitdev/f/master/site/static/img/logo-icon.svg
+keywords: [cni, ebpf, networkpolicy, firewall, wireguard, kube-proxy]
+# Artifact Hub's metadata (artifacthub.io/docs/topics/annotations/helm/).
+# The image tags and the vX.Y.Z in the links name a published release:
+# VERSION at a release; between releases (X.Y.Z-dev, never published)
+# the latest release in CHANGELOG.md. The release branch's version
+# commit moves them with VERSION (docs/releasing.md, step 1), and
+# deploy/tests/test_helm_chart.py fails until it does. The examples are
+# docs/kubernetes.md's FQDNPolicy and docs/quickstart-kind.md's
+# FirewallPolicy, which the same test holds them to. ci/build.py chart
+# adds artifacthub.io/changes (CHANGELOG.md's section for a release) to
+# the chart it packages.
 annotations:
   artifacthub.io/license: MIT
+  artifacthub.io/category: networking
+  artifacthub.io/links: |
+    - name: Documentation
+      url: https://einheit.dev/docs/
+    - name: Kubernetes guide (v0.15.0)
+      url: https://github.com/einheitdev/f/blob/v0.15.0/docs/kubernetes.md
+    - name: Quickstart on kind (v0.15.0)
+      url: https://github.com/einheitdev/f/blob/v0.15.0/docs/quickstart-kind.md
+    - name: Switching from Cilium (v0.15.0)
+      url: https://github.com/einheitdev/f/blob/v0.15.0/docs/kubernetes.md#from-cilium
+    - name: Security posture (v0.15.0)
+      url: https://github.com/einheitdev/f/blob/v0.15.0/docs/security.md
+    - name: Source
+      url: https://github.com/einheitdev/f
+    - name: support
+      url: https://github.com/einheitdev/f/issues
+  artifacthub.io/images: |
+    - name: f
+      image: ghcr.io/einheitdev/f:0.15.0
+      platforms: [linux/amd64, linux/arm64]
+    - name: f-compiler
+      image: ghcr.io/einheitdev/f-compiler:0.15.0
+      platforms: [linux/amd64, linux/arm64]
+  artifacthub.io/crds: |
+    - kind: FQDNPolicy
+      version: v1alpha1
+      name: fqdnpolicies.f.einheit.dev
+      displayName: FQDNPolicy
+      description: >-
+        Egress to DNS names, learned in the datapath from the DNS answers
+        each pod receives.
+    - kind: FirewallPolicy
+      version: v1alpha1
+      name: firewallpolicies.f.einheit.dev
+      displayName: FirewallPolicy
+      description: >-
+        Policy written in FWL, with its own tests, which every node runs
+        before the policy is enforced.
+  artifacthub.io/crdsExamples: |
+    - apiVersion: f.einheit.dev/v1alpha1
+      kind: FQDNPolicy
+      metadata:
+        name: checkout-out
+        namespace: shop
+      spec:
+        podSelector:
+          matchLabels: {app: checkout}
+        egress:
+          - names: ["api.stripe.com", "*.paypal.com"]
+            ports:
+              - {protocol: TCP, port: 443}
+    - apiVersion: f.einheit.dev/v1alpha1
+      kind: FirewallPolicy
+      metadata:
+        name: web-guard
+      spec:
+        namespaceSelector:
+          matchLabels: {kubernetes.io/metadata.name: demo}
+        podSelector:
+          matchLabels: {app: web}
+        policy: |
+          table banned {
+            kind = ipv4
+            max = 65536
+            ttl = 60
+          }
+          endpoints pods
+
+          # What is delivered to the web pods.
+          @tc_egress(pods)
+          drop if pkt.src_ip in banned
+          remember pkt.src_ip in banned if pkt.proto == tcp
+            and pkt.dst_port == 80 and pkt.tcp.syn and not pkt.tcp.ack
+            limited by rate_limit(3, per=src_ip)
+          allow
+        tests:
+          - name: four connections in a second ban the source
+            hook: tc_egress
+            sequence:
+              - name: connection 1
+                builder: tcp(src_ip="10.0.0.9", src_port=1, dst_port=80, syn=true)
+                expected: {bpf_action: allow}
+              - name: connection 2
+                builder: tcp(src_ip="10.0.0.9", src_port=2, dst_port=80, syn=true)
+                expected: {bpf_action: allow}
+              - name: connection 3
+                builder: tcp(src_ip="10.0.0.9", src_port=3, dst_port=80, syn=true)
+                expected: {bpf_action: allow}
+              - name: connection 4
+                builder: tcp(src_ip="10.0.0.9", src_port=4, dst_port=80, syn=true)
+                expected: {bpf_action: allow}
+              - name: the fifth is dropped, the source is banned
+                builder: tcp(src_ip="10.0.0.9", src_port=5, dst_port=80, syn=true)
+                expected: {bpf_action: drop}
+              - name: another source is not
+                builder: tcp(src_ip="10.0.0.8", src_port=6, dst_port=80, syn=true)
+                expected: {bpf_action: allow}

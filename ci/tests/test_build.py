@@ -173,6 +173,76 @@ def test_the_pytest_run_requires_helm(tmp_path):
   build.step_chart(Env(), opts(tmp_path, helm="/x/helm"))
   env = next(e for e in seen if e)
   assert env == {"HELM": "/x/helm", "F_REQUIRE_HELM": "1"}
+CHANGELOG = """# Changelog
+
+## [Unreleased]
+
+### Added
+
+- Not released yet.
+
+## [1.2.0] - 2026-12-01
+
+### Added
+
+- `kubectl f sysdump`: see [the guide](docs/kubernetes.md#x).
+- A second thing.
+
+### Fixed
+
+- A fix: "quoted", with a colon.
+
+Full notes: [docs/RELEASE_v1.2.0.md](docs/RELEASE_v1.2.0.md)
+
+## [1.1.0] - 2026-11-01
+
+### Removed
+
+- Older.
+"""
+def test_artifacthub_changes_are_the_release_s_section():
+  """One change per bullet of the release's section, links as text."""
+  assert build.artifacthub_changes(CHANGELOG, "1.2.0") == [
+    {"kind": "added",
+     "description": "`kubectl f sysdump`: see the guide."},
+    {"kind": "added", "description": "A second thing."},
+    {"kind": "fixed", "description": 'A fix: "quoted", with a colon.'}]
+  assert build.artifacthub_changes(CHANGELOG, "1.3.0-dev") == []
+def test_the_changes_are_added_to_a_copy_of_the_chart(tmp_path):
+  """The copy's Chart.yaml parses to the same chart plus the changes,
+  and the chart in the repository is untouched."""
+  yaml = pytest.importorskip("yaml")
+  before = (build.CHART / "Chart.yaml").read_text()
+  changes = build.artifacthub_changes(CHANGELOG, "1.2.0")
+  dest = build.chart_with_changes(build.CHART, tmp_path / "f", changes)
+  assert (build.CHART / "Chart.yaml").read_text() == before
+  got = yaml.safe_load((dest / "Chart.yaml").read_text())
+  want = yaml.safe_load(before)
+  added = got["annotations"].pop("artifacthub.io/changes")
+  assert got == want
+  assert yaml.safe_load(added) == changes
+  assert (dest / "values.yaml").exists()
+  with pytest.raises(build.StepFailed, match="already"):
+    build.chart_with_changes(dest, tmp_path / "again", changes)
+def test_a_release_packages_the_chart_with_its_changes(tmp_path,
+                                                       monkeypatch):
+  """At a release the package is the copy, linted too; between
+  releases the chart itself."""
+  monkeypatch.setattr(build, "read_version", lambda: "0.15.0")
+  runner = FakeRunner()
+  chart = build.step_chart(runner, opts(tmp_path, helm="/x/helm"))
+  copy = tmp_path / "chart" / "f"
+  assert f"/x/helm lint {copy} --namespace kube-system --strict" in (
+    runner.calls)
+  assert any(c.startswith(f"/x/helm package {copy} --version 0.15.0")
+             for c in runner.calls)
+  assert "artifacthub.io/changes" in (copy / "Chart.yaml").read_text()
+  assert chart.name == "f-0.15.0.tgz"
+  monkeypatch.setattr(build, "read_version", lambda: "0.16.0-dev")
+  runner = FakeRunner()
+  build.step_chart(runner, opts(tmp_path / "dev", helm="/x/helm"))
+  assert any(c.startswith(f"/x/helm package {build.CHART} ")
+             for c in runner.calls)
 def test_chart_push_logs_in_with_the_token_on_stdin(tmp_path, monkeypatch):
   """The token is never on a command line, so never echoed."""
   o = opts(tmp_path, helm="/x/helm",
