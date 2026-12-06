@@ -22,6 +22,7 @@ Two audiences, and they want opposite things. Somebody commissioning a box wants
 | watching it | [observability.md](observability.md): metrics, drops with the pods named, flow records |
 | finding out what is wrong | [troubleshooting-kubernetes.md](troubleshooting-kubernetes.md): symptom to command, `kubectl f sysdump` |
 | giving LoadBalancers their addresses, without MetalLB | [loadbalancer.md](loadbalancer.md) |
+| running an Ingress controller or a Gateway | [ingress.md](ingress.md): ingress-nginx and Envoy Gateway on f, the client's address, NetworkPolicy around the controller, a rate limit and a ban in front of it |
 | asking whether it passes the upstream suites | [conformance.md](conformance.md) |
 | asking how it works inside | [kubernetes-internals.md](kubernetes-internals.md): the design, and the evidence |
 

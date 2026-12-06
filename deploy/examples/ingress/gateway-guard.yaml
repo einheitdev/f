@@ -1,0 +1,347 @@
+# A FirewallPolicy in front of Envoy Gateway: f limits how fast one
+# source may open connections to the Envoy pods and bans a source that
+# hammers, in the kernel, before Envoy accepts anything.
+#
+#   kubectl f policy test gateway-guard.yaml     # its own tests
+#   kubectl apply -f gateway-guard.yaml
+#
+# Envoy Gateway's Service for a Gateway says `externalTrafficPolicy:
+# Local` by default, which this needs: the source the policy counts
+# must be the client and not a node (docs/ingress.md, "The client's
+# address"). It reads IPv4 only; see docs/ingress.md for IPv6.
+apiVersion: f.einheit.dev/v1alpha1
+kind: FirewallPolicy
+metadata:
+  name: gateway-guard
+spec:
+  # The pods it applies to: Envoy Gateway's proxies (the Envoy pods of
+  # every Gateway), not its controller.
+  namespaceSelector:
+    matchLabels: {kubernetes.io/metadata.name: envoy-gateway-system}
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: envoy
+      app.kubernetes.io/component: proxy
+  # Sources that are never limited or banned: your monitoring, an
+  # upstream proxy or CDN whose address stands for many clients.
+  # Changing the list is table writes on every node, never a compile.
+  tables:
+    trusted: ["192.0.2.0/24"]
+  policy: |
+    table banned {
+      kind = ipv4
+      max = 65536
+      ttl = 600
+    }
+    table trusted {
+      kind = cidr4
+      max = 1024
+      source = "/etc/f/trusted.txt"
+    }
+    endpoints pods
+
+    # What is delivered to the Envoy pods. The ports are the ones Envoy
+    # listens on: a listener on 80 is container port 10080, one on 443
+    # is 10443 (Envoy Gateway adds 10000 to a port under 1024).
+    @tc_egress(pods)
+    allow if pkt.src_ip in trusted
+    drop if pkt.src_ip in banned
+    # The 21st new connection of one source within a second bans it
+    # for ten minutes, on every port and with its open connections.
+    remember pkt.src_ip in banned if pkt.proto == tcp
+      and pkt.dst_port in [10080, 10443] and pkt.tcp.syn and not pkt.tcp.ack
+      limited by rate_limit(20, per=src_ip)
+    # Short of a ban: ten new connections a second per source pass,
+    # the rest are dropped and the client's TCP tries again.
+    drop if pkt.proto == tcp and pkt.dst_port in [10080, 10443]
+      and pkt.tcp.syn and not pkt.tcp.ack
+      limited by rate_limit(10, per=src_ip)
+    count gateway_new if pkt.proto == tcp and pkt.dst_port in [10080, 10443]
+      and pkt.tcp.syn and not pkt.tcp.ack
+    allow
+  tests:
+    - name: ten new connections a second pass, the next are dropped
+      hook: tc_egress
+      sequence:
+        - name: connection 1
+          cpu: 1
+          builder: >-
+            tcp(src_ip="203.0.113.7", dst_ip="10.244.1.10", src_port=40001,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 2
+          cpu: 2
+          builder: >-
+            tcp(src_ip="203.0.113.7", dst_ip="10.244.1.10", src_port=40002,
+            dst_port=10080, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 3
+          cpu: 3
+          builder: >-
+            tcp(src_ip="203.0.113.7", dst_ip="10.244.1.10", src_port=40003,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 4
+          cpu: 0
+          builder: >-
+            tcp(src_ip="203.0.113.7", dst_ip="10.244.1.10", src_port=40004,
+            dst_port=10080, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 5
+          cpu: 1
+          builder: >-
+            tcp(src_ip="203.0.113.7", dst_ip="10.244.1.10", src_port=40005,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 6
+          cpu: 2
+          builder: >-
+            tcp(src_ip="203.0.113.7", dst_ip="10.244.1.10", src_port=40006,
+            dst_port=10080, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 7
+          cpu: 3
+          builder: >-
+            tcp(src_ip="203.0.113.7", dst_ip="10.244.1.10", src_port=40007,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 8
+          cpu: 0
+          builder: >-
+            tcp(src_ip="203.0.113.7", dst_ip="10.244.1.10", src_port=40008,
+            dst_port=10080, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 9
+          cpu: 1
+          builder: >-
+            tcp(src_ip="203.0.113.7", dst_ip="10.244.1.10", src_port=40009,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 10
+          cpu: 2
+          builder: >-
+            tcp(src_ip="203.0.113.7", dst_ip="10.244.1.10", src_port=40010,
+            dst_port=10080, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 11 is over the rate
+          builder: >-
+            tcp(src_ip="203.0.113.7", dst_ip="10.244.1.10", src_port=40011,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: drop}
+        - name: and 12
+          cpu: 1
+          builder: >-
+            tcp(src_ip="203.0.113.7", dst_ip="10.244.1.10", src_port=40012,
+            dst_port=10080, syn=true)
+          expected: {bpf_action: drop}
+        - name: another source has its own budget
+          builder: >-
+            tcp(src_ip="203.0.113.8", dst_ip="10.244.1.10", src_port=40013,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+        - name: data on an open connection is not counted
+          builder: >-
+            tcp(src_ip="203.0.113.7", dst_ip="10.244.1.10", src_port=40001,
+            dst_port=10443, ack=true)
+          expected: {bpf_action: allow}
+    - name: the 21st new connection in a second bans the source
+      hook: tc_egress
+      sequence:
+        - name: connection 1
+          cpu: 1
+          builder: >-
+            tcp(src_ip="203.0.113.9", dst_ip="10.244.1.10", src_port=41001,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 2
+          cpu: 2
+          builder: >-
+            tcp(src_ip="203.0.113.9", dst_ip="10.244.1.10", src_port=41002,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 3
+          cpu: 3
+          builder: >-
+            tcp(src_ip="203.0.113.9", dst_ip="10.244.1.10", src_port=41003,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 4
+          cpu: 0
+          builder: >-
+            tcp(src_ip="203.0.113.9", dst_ip="10.244.1.10", src_port=41004,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 5
+          cpu: 1
+          builder: >-
+            tcp(src_ip="203.0.113.9", dst_ip="10.244.1.10", src_port=41005,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 6
+          cpu: 2
+          builder: >-
+            tcp(src_ip="203.0.113.9", dst_ip="10.244.1.10", src_port=41006,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 7
+          cpu: 3
+          builder: >-
+            tcp(src_ip="203.0.113.9", dst_ip="10.244.1.10", src_port=41007,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 8
+          cpu: 0
+          builder: >-
+            tcp(src_ip="203.0.113.9", dst_ip="10.244.1.10", src_port=41008,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 9
+          cpu: 1
+          builder: >-
+            tcp(src_ip="203.0.113.9", dst_ip="10.244.1.10", src_port=41009,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 10
+          cpu: 2
+          builder: >-
+            tcp(src_ip="203.0.113.9", dst_ip="10.244.1.10", src_port=41010,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 11
+          cpu: 3
+          builder: >-
+            tcp(src_ip="203.0.113.9", dst_ip="10.244.1.10", src_port=41011,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: drop}
+        - name: connection 12
+          cpu: 0
+          builder: >-
+            tcp(src_ip="203.0.113.9", dst_ip="10.244.1.10", src_port=41012,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: drop}
+        - name: connection 13
+          cpu: 1
+          builder: >-
+            tcp(src_ip="203.0.113.9", dst_ip="10.244.1.10", src_port=41013,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: drop}
+        - name: connection 14
+          cpu: 2
+          builder: >-
+            tcp(src_ip="203.0.113.9", dst_ip="10.244.1.10", src_port=41014,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: drop}
+        - name: connection 15
+          cpu: 3
+          builder: >-
+            tcp(src_ip="203.0.113.9", dst_ip="10.244.1.10", src_port=41015,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: drop}
+        - name: connection 16
+          cpu: 0
+          builder: >-
+            tcp(src_ip="203.0.113.9", dst_ip="10.244.1.10", src_port=41016,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: drop}
+        - name: connection 17
+          cpu: 1
+          builder: >-
+            tcp(src_ip="203.0.113.9", dst_ip="10.244.1.10", src_port=41017,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: drop}
+        - name: connection 18
+          cpu: 2
+          builder: >-
+            tcp(src_ip="203.0.113.9", dst_ip="10.244.1.10", src_port=41018,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: drop}
+        - name: connection 19
+          cpu: 3
+          builder: >-
+            tcp(src_ip="203.0.113.9", dst_ip="10.244.1.10", src_port=41019,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: drop}
+        - name: connection 20
+          cpu: 0
+          builder: >-
+            tcp(src_ip="203.0.113.9", dst_ip="10.244.1.10", src_port=41020,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: drop}
+        - name: connection 21 writes the ban
+          builder: >-
+            tcp(src_ip="203.0.113.9", dst_ip="10.244.1.10", src_port=41021,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: drop}
+        - name: banned, its open connections too
+          builder: >-
+            tcp(src_ip="203.0.113.9", dst_ip="10.244.1.10", src_port=41001,
+            dst_port=10443, ack=true)
+          expected: {bpf_action: drop}
+        - name: another source is not banned
+          builder: >-
+            tcp(src_ip="203.0.113.8", dst_ip="10.244.1.10", src_port=42002,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+    - name: a trusted source is never limited
+      hook: tc_egress
+      sequence:
+        - name: connection 1
+          builder: >-
+            tcp(src_ip="192.0.2.10", dst_ip="10.244.1.10", src_port=43001,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 2
+          builder: >-
+            tcp(src_ip="192.0.2.10", dst_ip="10.244.1.10", src_port=43002,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 3
+          builder: >-
+            tcp(src_ip="192.0.2.10", dst_ip="10.244.1.10", src_port=43003,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 4
+          builder: >-
+            tcp(src_ip="192.0.2.10", dst_ip="10.244.1.10", src_port=43004,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 5
+          builder: >-
+            tcp(src_ip="192.0.2.10", dst_ip="10.244.1.10", src_port=43005,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 6
+          builder: >-
+            tcp(src_ip="192.0.2.10", dst_ip="10.244.1.10", src_port=43006,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 7
+          builder: >-
+            tcp(src_ip="192.0.2.10", dst_ip="10.244.1.10", src_port=43007,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 8
+          builder: >-
+            tcp(src_ip="192.0.2.10", dst_ip="10.244.1.10", src_port=43008,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 9
+          builder: >-
+            tcp(src_ip="192.0.2.10", dst_ip="10.244.1.10", src_port=43009,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 10
+          builder: >-
+            tcp(src_ip="192.0.2.10", dst_ip="10.244.1.10", src_port=43010,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 11
+          builder: >-
+            tcp(src_ip="192.0.2.10", dst_ip="10.244.1.10", src_port=43011,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}
+        - name: connection 12
+          builder: >-
+            tcp(src_ip="192.0.2.10", dst_ip="10.244.1.10", src_port=43012,
+            dst_port=10443, syn=true)
+          expected: {bpf_action: allow}

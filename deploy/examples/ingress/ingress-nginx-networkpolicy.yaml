@@ -1,0 +1,62 @@
+# ingress-nginx's own namespace, closed: the world reaches the
+# controller on 80 and 443 and nothing else; the controller reaches
+# the backends, the cluster's DNS and the API server and nothing else.
+#
+# Two rules name the API server by address, and both are needed:
+#
+#   * egress to it: the controller watches Ingresses. A pod's
+#     connection to the `kubernetes` Service is judged on the backend
+#     it is translated to, the API server's own address and port
+#     (6443 on kubeadm and kind), not on 10.96.0.1:443.
+#   * ingress from it on 8443: the validating webhook. The API server
+#     runs on the control plane's host network, so its calls come from
+#     a node's address, which no pod or namespace selector matches.
+#     Without this rule every `kubectl apply` of an Ingress fails with
+#     "failed calling webhook ... context deadline exceeded".
+#
+# Replace 192.0.2.10/32 with your control plane nodes' addresses (one
+# ipBlock each, or their subnet), and `app`/8080 with your backends.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: ingress-nginx
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: controller
+  namespace: ingress-nginx
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/component: controller}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports:
+        - {protocol: TCP, port: 80}
+        - {protocol: TCP, port: 443}
+    - from:
+        - ipBlock: {cidr: 192.0.2.10/32}
+      ports:
+        - {protocol: TCP, port: 8443}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: app}
+      ports:
+        - {protocol: TCP, port: 8080}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        - ipBlock: {cidr: 192.0.2.10/32}
+      ports:
+        - {protocol: TCP, port: 6443}

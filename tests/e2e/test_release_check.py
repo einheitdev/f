@@ -108,3 +108,10 @@ def test_a_runs_settings_reach_the_suites_and_the_scripts_that_take_them():
     assert "nodeport-acceleration=xdp" in jobs[name].steps[0]
   assert "nodeport-acceleration=xdp" not in jobs["cni"].steps[0]
   assert "--set" not in rc.jobs(_args(jobs=["services"]))[0].steps[0]
+
+def test_the_ingress_job_runs_kind_ingress_and_deletes_its_cluster():
+  (job,) = rc.jobs(_args(jobs=["ingress"]))
+  (step,) = job.steps
+  assert step[1].endswith("tests/e2e/kind_ingress.py")
+  assert step[-1] == "--delete"
+  assert "--set" not in step

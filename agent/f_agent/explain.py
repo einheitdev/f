@@ -783,6 +783,24 @@ class Explainer:
           return ("node", node.name, node.name)
     return ("ip", address, None)
 
+  def _frontend_node(self, address):
+    """The node a packet from outside the cluster addressed to a
+    LoadBalancer address or an externalIP is taken to arrive at: the
+    node asked (`local`), else the first by name. Which node the
+    network hands such a packet to (the one announcing the address, a
+    cloud load balancer's choice) is not in the model, so the question
+    is answered for the node it was put to. None for any other
+    address."""
+    a = ipaddress.ip_address(address).compressed
+    for svc in self.cluster.services.values():
+      for x in (tuple(svc.lb_ips) + tuple(svc.lb_ips6)
+                + tuple(svc.external_ips) + tuple(svc.external_ips6)):
+        if ipaddress.ip_address(x).compressed == a:
+          if self.local in self.state:
+            return self.local
+          return min(self.state)
+    return None
+
   # -- one hook ----------------------------------------------------------
 
   # The identity fd holds each of the node's own devices under
@@ -1057,7 +1075,8 @@ class Explainer:
                     syn=True, ack=False)
     arrival = None
     if src.kind == "ip":
-      arrival = self._place(dst.address)[2]
+      arrival = (self._place(dst.address)[2]
+                 or self._frontend_node(dst.address))
     legs = [self._leg("forward", src, first, arrival)]
     fwd = legs[0]
     if reply and fwd.delivered and fwd.final is not None:
@@ -1807,7 +1826,7 @@ def cli(argv=None, out=sys.stdout, err=sys.stderr, gather_fn=gather,
       _family_of(src.address) if src.kind != "svc" else None),
       names=True, resolver=resolver,
       where=f"by node {local}'s resolver" if local else "here")
-    report = Explainer(cluster, views, fwl).explain(
+    report = Explainer(cluster, views, fwl, local=local).explain(
       src, dst, sport=args.sport, reply=not args.no_reply)
   except ExplainError as exc:
     print(f"f-agent explain: {exc}", file=err)
@@ -2005,7 +2024,7 @@ def simulate_cli(argv=None, out=None, err=None, gather_fn=gather,
       _family_of(src.address) if src.kind != "svc" else None),
       names=True, resolver=resolver,
       where=f"by node {local}'s resolver" if local else "here")
-    report = Explainer(cluster, views, fwl).explain(
+    report = Explainer(cluster, views, fwl, local=local).explain(
       src, dst, sport=args.sport, reply=not args.no_reply)
   except ExplainError as exc:
     print(f"f-agent simulate: {exc}", file=err)
