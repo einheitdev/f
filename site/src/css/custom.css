@@ -382,6 +382,11 @@ img.e-card {
   border: 1px solid var(--e-rule);
 }
 
+/* The theme toggle sits apart from "Get started", not against it. */
+.navbar__items--right [class*="colorModeToggle"] {
+  margin-left: 1.5rem;
+}
+
 [class*="colorModeToggle"] button {
   border-radius: 2px;
   color: var(--e-ink-2);
