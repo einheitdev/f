@@ -8,11 +8,17 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 
 ### Added
 
+- Drop events for ordinary firewall zones: `zone wan = [wan0] { drop_events = on }` has the zone's XDP program record each packet a rule or the default drops (the rule, the interface, addresses, ports and TCP flags) into the ring the `endpoints` zones already use, at the same rate (100 a second per box by default; what was recorded, suppressed and lost is counted). `einheit-f show drops` prints them with the rule as the policy writes it. Off by default: a policy that does not ask compiles to the bytes it did. [FWL guide](docs/fwl/05-observability.md#why-was-it-dropped-drop_events), [spec](docs/FWL_V04_SPEC.md#drop-events-why-a-pods-packet-was-dropped).
+- Verdict counters: `stats = on` on a `zone` or an `endpoints` zone has each of its programs count the packets and bytes it passed, dropped and redirected, in a per-CPU array of its own. `fd` serves them per zone (`zones`, opcode 9: `stats`, with `allowed` and `dropped` summed) and per endpoints zone and hook (`endpoints`, opcode 27: `verdicts`), and `einheit-f show zones` shows ALLOWED and DROPPED. Off by default; about a nanosecond a packet where measured ([performance.md](docs/performance.md#what-the-verdict-counters-and-drop-events-cost-a-firewall-zone)). [Spec](docs/FWL_V04_SPEC.md#verdict-counters-what-each-zone-allowed-and-dropped).
+- A drop event carries the packet's TCP flags (drop-event ABI version 3: the byte versions 1 and 2 padded; same size, and `fd` reads all three). `fd`'s `drops` answer gains `tcp_flags` (`null` for an older record), `interface`, and the hook `xdp`.
+- `fwl/fwl/tools/zone_cost.py` measures what the two cost an XDP zone per packet with `BPF_PROG_TEST_RUN`.
 - Releases sign the images and the Helm chart with cosign keyless from the release workflow ([docs/security.md](docs/security.md#verifying-a-release)); Artifact Hub shows the chart as signed.
 - einheit's logo, icon and favicons, generated from outlines: the hand-drawn wordmark and the f in IBM Plex Serif, in [einheitdev/site](https://github.com/einheitdev/site)'s `brand/`. The Helm chart's icon is the new icon.
 
 ### Changed
 
+- A policy with `drop_events` on an `endpoints` zone compiles to slightly different objects: its records are version 3 and carry the TCP flags. An `fd` from before this release refuses version 3 records (counted as `decode_errors`), so upgrade `fd` with the compiler; both ship in one package and one image.
+- `fd`'s `zones` answer (opcode 9) has two more keys per zone, `stats` and `drop_events`; a zone that does not count says `{"enabled": false}`.
 - The benchmark charts in einheit's paper-and-ink identity, IBM Plex, f in the red: each drawn light (`docs/img/<name>.png`) and dark (`<name>-dark.png`), and the README, the docs, the blog and einheit.dev show the one matching the reader's theme.
 - The website in einheit's identity: a new home page, a page for the Kubernetes CNI (`/kubernetes/`) and one for the firewall (`/firewall/`), a navbar and footer of its own, and the docs, blog, benchmarks and install page restyled; light and dark follow the visitor's system setting. The fonts (IBM Plex) are served from the site itself, not from Google Fonts.
 - einheit.dev is roomier (more space, lighter headlines, fewer boxes) and has moving illustrations of its own: slowly rotating fields of packets, and "How it reads" scenes that act out FWL from the guide with the deciding line lit, on the home, Kubernetes and firewall pages.
