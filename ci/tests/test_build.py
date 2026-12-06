@@ -159,7 +159,14 @@ def test_the_chart_is_tested_with_helm_required(tmp_path):
   assert f"{helm} lint" in text and "--strict" in text
   assert "tests/test_helm_chart.py" in text
   version = (build.REPO / "VERSION").read_text().strip()
-  assert (f"package {build.CHART} --version {version} --app-version "
+  # At a release commit CHANGELOG.md has VERSION's section, and the
+  # package is the copy carrying it as artifacthub.io/changes.
+  packaged = build.CHART
+  if build.artifacthub_changes(
+      (build.REPO / "CHANGELOG.md").read_text(encoding="utf-8"), version):
+    packaged = tmp_path / "chart" / "f"
+    assert f"{helm} lint {packaged}" in text
+  assert (f"package {packaged} --version {version} --app-version "
           f"{version}") in text
   assert chart.name == f"f-{version}.tgz"
 def test_the_pytest_run_requires_helm(tmp_path):
