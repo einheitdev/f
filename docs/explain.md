@@ -136,7 +136,7 @@ reply: DELIVERED -- delivered to pod web/web-1 as 203.0.113.9:443 -> 10.244.1.10
 
 ## Why the answer is the datapath's
 
-The interpreter is one of fwl's three oracles. Every corpus case runs through the specification, the interpreter and the compiled BPF object (`BPF_PROG_TEST_RUN`), and passes only when all three agree: on the verdict, the translations, and since this command on which rule decided: `fwl/tests/unit/test_verdict_provenance.py` turns every single-packet tc case into one where the rule the interpreter says decided is made to drop with drop events on, and requires the object's record to name that rule ([FWL_V04_SPEC.md § Drop events](FWL_V04_SPEC.md#drop-events----why-a-pods-packet-was-dropped)). An interpreter or an object that names the next rule goes red.
+The interpreter is one of fwl's three oracles. Every corpus case runs through the specification, the interpreter and the compiled BPF object (`BPF_PROG_TEST_RUN`), and passes only when all three agree: on the verdict, the translations, and since this command on which rule decided: `fwl/tests/unit/test_verdict_provenance.py` turns every single-packet tc case into one where the rule the interpreter says decided is made to drop with drop events on, and requires the object's record to name that rule ([FWL_V04_SPEC.md § Drop events](FWL_V04_SPEC.md#drop-events-why-a-pods-packet-was-dropped)). An interpreter or an object that names the next rule goes red.
 
 For the agent's own policy, `agent/tests/test_explain.py` asks explain every question of the NetworkPolicy truth tables (`agent/tests/corpus/netpol_truth.yaml`: every pair of pods, the outside, the nodes, the Services, four probes, 23 cases) and requires:
 
