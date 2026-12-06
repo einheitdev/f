@@ -127,6 +127,8 @@ enum : uint8_t {
   kEndpointDetach = 26,
   kEndpointList = 27,
   // A learned table's entries, deleted from the map (`table forget`).
+  // The policy's recent drop events and their tally: `show drops`.
+  kGetDropEvents = 29,
   kTableForget = 31,
 };
 }  // namespace fd_cmd
@@ -787,6 +789,12 @@ class FLocalTransport final
     if (req.command == "show_zones") {
       return FdQuery(req.id, fd_cmd::kGetZones);
     }
+    if (req.command == "show_drops") {
+      // The most recent drop events fd holds, and the tally beside
+      // them. fd keeps 2048; a screen wants the last few dozen.
+      return FdQuery(req.id, fd_cmd::kGetDropEvents,
+                     R"({"since": 0, "max": 2048})");
+    }
     if (req.command == "show_nat") {
       return FdQuery(req.id, fd_cmd::kGetNat);
     }
@@ -1353,10 +1361,11 @@ class FLocalTransport final
     return out;
   }
 
-  auto FdQuery(const std::string& id, uint8_t cmd)
+  auto FdQuery(const std::string& id, uint8_t cmd,
+               const std::string& payload = "")
       -> proto::Response {
     if (auto err = RequireFd(id)) return *err;
-    auto reply = AskFd(cmd);
+    auto reply = AskFd(cmd, payload);
     if (!reply.ok) {
       return MakeErr(id, "fd_error", reply.error);
     }
