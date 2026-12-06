@@ -19,7 +19,7 @@ A zone is a set of interfaces. `@xdp(<zone>)` opens a block of rules for the tra
 
 An interface belongs to exactly one zone. Declaring it in two is a compile error, not a merge.
 
-**The zone list also lives in `system.yaml`, and that is the copy that owns it.** The system configuration decides which physical port carries which name and which zone it is in; the policy references those names. Today the two are not cross-checked at build time — a typo in a `.fw` zone name is caught, but a zone name that does not exist in the box's `system.yaml` is not. That check is on the list and not yet built.
+**The zone list also lives in `system.yaml`, and that is the copy that owns it.** The system configuration decides which physical port carries which name and which zone it is in; the policy references those names. Today the two are not cross-checked at build time: a typo in a `.fw` zone name is caught, but a zone name that does not exist in the box's `system.yaml` is not. That check is on the list and not yet built.
 
 ## Crossing between zones
 
@@ -40,13 +40,13 @@ That is worth stopping on, because it is the source of most confusion about `all
 
 | Action | Where the packet goes |
 |---|---|
-| `allow` | this box's own network stack — for daemons running here |
+| `allow` | this box's own network stack, for daemons running here |
 | `drop` | nowhere |
 | `redirect to <zone>` | out of the other zone's ports |
 
 So `allow` on a gateway's inside zone does not forward anything. And `redirect` on a zone that is meant to serve DHCP sends the DHCP request out of the wrong port. Both mistakes are silent.
 
-`redirect` is valid as a rule action with a condition, and as an unconditional statement. It is **not** valid as a default action — `default redirect to wan` is a syntax error, because the default is where you say what happens to traffic you did not decide about, and "send it somewhere else" is a decision.
+`redirect` is valid as a rule action with a condition, and as an unconditional statement. It is **not** valid as a default action: `default redirect to wan` is a syntax error, because the default is where you say what happens to traffic you did not decide about, and "send it somewhere else" is a decision.
 
 Where more than one port is in the destination zone, the frame goes out of the zone's device map and the fabric's own learning picks the physical port.
 

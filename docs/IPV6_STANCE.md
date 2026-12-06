@@ -13,7 +13,7 @@ It then **routes around the v4 NAT and the entire firewall**, while
 every v4 counter on the box keeps climbing and everything appears to
 work perfectly. There is no drop, no log and no symptom. This is the
 single most complete bypass available on that network, and it needs no
-attacker — it is the default behaviour of every device shipped in the
+attacker: it is the default behaviour of every device shipped in the
 last fifteen years, waiting for somebody else's router to speak.
 
 So the stance is a statement about **inbound** traffic first. "We do
@@ -21,7 +21,7 @@ not send RAs" is the uninteresting half.
 
 ## The three stances
 
-### `off` — the default
+### `off`: the default
 
 *No v6 on this zone, in either direction.* An advertisement arriving
 here is received, counted, and refused; nothing autoconfigures; no v6
@@ -46,7 +46,7 @@ whatever you hear". The model cannot name it, so the model names the
 default instead.
 
 **`accept_ra=0` is chosen over `disable_ipv6=1`.** Both refuse the
-advertisement — measured, on 6.12, both leave the port with no global
+advertisement: measured, on 6.12, both leave the port with no global
 address. The difference is what the kernel counts:
 
 | Setting | Client autoconfigures | `Icmp6InRouterAdvertisements` |
@@ -61,9 +61,9 @@ make the box **safe and blind at the same time**. A refusal nobody can
 count is indistinguishable from a network that never spoke, and the
 whole point of taking this box to the office is to find out what that
 network is actually doing. So the stance keeps the counter and reads
-it back — see *Seeing it* below.
+it back; see *Seeing it* below.
 
-### `ra` — we are the router here
+### `ra`: we are the router here
 
 *We send the advertisements, and we still take orders from nobody
 else's.* `accept_ra` stays 0 even here: a router that autoconfigures
@@ -88,7 +88,7 @@ services:
 ```
 
 Without one it is **refused** (SC031). This is not pedantry: dnsmasq's
-`enable-ra` on its own sends nothing — advertisements go out only on an
+`enable-ra` on its own sends nothing: advertisements go out only on an
 interface that also carries a v6 `dhcp-range`. A stance that emitted
 the flag alone generated a config line, passed `dnsmasq --test`,
 started the daemon and delivered silence. That is BUGLOG #29, and it is
@@ -99,17 +99,17 @@ A v6 address on a port whose zone is `off` is refused as well (SC032).
 The two statements disagree, and the resolution must not be to quietly
 pick one.
 
-### `full` — refused
+### `full`: refused
 
 *Accept upstream RAs, forward v6, filter it like v4.* Representable, so
-that the refusal can name it (SC030). It is **not** "unimplemented" —
+that the refusal can name it (SC030). It is **not** "unimplemented":
 the datapath forwards v6 today and would forward it here.
 
 The reason is narrower and worse:
 
 > The datapath cannot classify an ICMPv6 error as `related`, so
 > `Packet Too Big` cannot reach a host in the zone. **IPv6 routers
-> never fragment** — path-MTU discovery is the only mechanism there is,
+> never fragment**: path-MTU discovery is the only mechanism there is,
 > with none of the fallback v4 arguably has. A path with a smaller MTU
 > anywhere along it therefore fails completely, with no drop counter
 > and no log, presenting as *"the network is slow"*.
@@ -118,7 +118,7 @@ The IPv4 half of this landed on `f-rig` (`9458d73`): an ICMP error is
 classified `related` from the tuple embedded in the datagram it
 carries, and translated home per RFC 5508 §4.2. ICMPv6 needs the same
 treatment before `full` can be honoured. When it lands, note the
-ordering lesson with it — **the inner tuple must be consulted before
+ordering lesson with it: **the inner tuple must be consulted before
 the outer one**, or one host's path-MTU error is handed to whichever
 host last pinged the same sender.
 
@@ -155,8 +155,8 @@ no router advertisement has arrived on an off zone. That is a quiet
 network, not proof the gate works.
 ```
 
-And when the stance is being violated on a live box — a port that is
-`ipv6 off` and holds a global address anyway — it is a fault, not a
+And when the stance is being violated on a live box (a port that is
+`ipv6 off` and holds a global address anyway), it is a fault, not a
 row in a table:
 
 ```
@@ -176,7 +176,7 @@ The office may be shouting advertisements at it right now.
 
 ## Proof
 
-`tests/system/test_ipv6_ra_gate.py` — 28 assertions against a real
+`tests/system/test_ipv6_ra_gate.py`: 28 assertions against a real
 kernel, three namespaces and a hand-built RA (`ra_inject.py`, written
 from RFC 4861 §4.2 and §4.6.2).
 
@@ -188,7 +188,7 @@ silence proves nothing:
    injected RA.
 2. **The probe can see a leak.** With the appliance bridging its two
    ports, the RA crosses to the testnet and the client there
-   autoconfigures — the bypass, actually happening.
+   autoconfigures: the bypass, actually happening.
 
 Then the gate, asserted as a pair:
 
@@ -219,7 +219,7 @@ exit non-zero.
   offered. Until then the refusal is the honest answer.
 - **The datapath is not part of the enforcement.** The stance is
   enforced in the host stack and the service plane. An FWL policy that
-  redirects a v6 frame between zones would still do so — v6 frames
+  redirects a v6 frame between zones would still do so; v6 frames
   reach the default action, so `default drop` covers it, but a
   permissive policy is not checked against the zone's stance. The
   compiler does not yet read `system.yaml` (it is on the roadmap for

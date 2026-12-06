@@ -43,7 +43,7 @@ The systemd unit shipped under `deploy/systemd/fd.service` declares `After=sys-f
     └── ...
 ```
 
-`last-known-good` is written by `fd` itself, and only after the datapath is attached — not after a successful compile and not after a successful load. It is the bundle this box has been *observed* to run, which is the only evidence worth having after a board that stopped answering. Retention never prunes it.
+`last-known-good` is written by `fd` itself, and only after the datapath is attached, not after a successful compile and not after a successful load. It is the bundle this box has been *observed* to run, which is the only evidence worth having after a board that stopped answering. Retention never prunes it.
 
 `.load-attempt.json` is the anti-lockout breadcrumb. `fd` writes it before it opens a bundle and removes it once XDP is on an interface, so a start that never returned still leaves a record that it happened. A version that has been started twice without the datapath ever coming up is quarantined and not opened again: `fd` loads `last-known-good` instead, repoints `current` at it, and says so at `critical` in the journal and in `einheit-f show status` for as long as it holds. Configure the trade in `/etc/f/fd.yaml`:
 
@@ -58,7 +58,7 @@ bundle:
   max_load_attempts: 2
 ```
 
-**Before making a bundle `current`, ask the kernel.** The order that costs a box is compile, point `current` at it, restart, find out — every step after the first is irreversible from a board that has stopped answering.
+**Before making a bundle `current`, ask the kernel.** The order that costs a box is compile, point `current` at it, restart, find out. Every step after the first is irreversible from a board that has stopped answering.
 
 ```sh
 sudo fd verify-bundle /var/lib/f/compiled/v-2026-05-01T12:00:00Z
@@ -66,7 +66,7 @@ sudo fd verify-bundle /var/lib/f/compiled/v-2026-05-01T12:00:00Z
 
 It loads every program in the bundle, requires each to leave a program behind with a non-zero translated size, and closes them again. Nothing is attached and `current` is not moved.
 
-Bootstrap — but do not do it by hand. `f-install` creates every directory the deployable set names, and `f-install verify` tells you which ones are missing:
+Bootstrap, but do not do it by hand. `f-install` creates every directory the deployable set names, and `f-install verify` tells you which ones are missing:
 
 ```sh
 sudo deploy/f_install.py install --build-dir build
@@ -84,7 +84,7 @@ sudo ln -sfT v-init /var/lib/f/compiled/current
 
 On a box provisioned by `firstboot.py` this has already happened: it compiles the starting policy and links `current` before it lets `fd` start.
 
-This page used to describe a fallback here instead — a built-in `fw.bpf.o` that `fd` searched for under `fw.bpf.o`, `build/fw.bpf.o`, `../bpf/fw.bpf.o` and `/usr/lib/f/fw.bpf.o` when no bundle was staged, with instructions to put one at the last of those. **If you followed them, delete `/usr/lib/f/fw.bpf.o`.** It is the v0.1 single-program firewall, unrelated to anything `fwl` compiles, and its config map was seeded `default_action = allow` on load — so a box that lost its `current` symlink came up attached, READY, green in `systemctl` and in `show zones`, and passing every packet. Refusing to start is the replacement, and it is the better failure: an appliance that is down is visibly down.
+This page used to describe a fallback here instead: a built-in `fw.bpf.o` that `fd` searched for under `fw.bpf.o`, `build/fw.bpf.o`, `../bpf/fw.bpf.o` and `/usr/lib/f/fw.bpf.o` when no bundle was staged, with instructions to put one at the last of those. **If you followed them, delete `/usr/lib/f/fw.bpf.o`.** It is the v0.1 single-program firewall, unrelated to anything `fwl` compiles, and its config map was seeded `default_action = allow` on load, so a box that lost its `current` symlink came up attached, READY, green in `systemctl` and in `show zones`, and passing every packet. Refusing to start is the replacement, and it is the better failure: an appliance that is down is visibly down.
 
 ### 3. Service install
 
@@ -95,13 +95,13 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now fd.service f-confd.service einheit-f-ui.service
 ```
 
-**Reaching the dashboard.** `einheit-f-ui` binds `127.0.0.1:443` and nothing else. It authenticates nobody and cannot serve TLS — there is no `--tls-cert` option in that binary — and what it renders is the whole firewall state: the loaded ruleset, the zone topology, the NAT table and live conntrack. Until there is something to authenticate against, it is reachable over a tunnel and not over the wire:
+**Reaching the dashboard.** `einheit-f-ui` binds `127.0.0.1:443` and nothing else. It authenticates nobody and cannot serve TLS (there is no `--tls-cert` option in that binary), and what it renders is the whole firewall state: the loaded ruleset, the zone topology, the NAT table and live conntrack. Until there is something to authenticate against, it is reachable over a tunnel and not over the wire:
 
 ```sh
 ssh -L 8443:127.0.0.1:443 <box>     # then browse http://127.0.0.1:8443/
 ```
 
-It bound `0.0.0.0:443` until 2026-08-16, and firstboot's generated policy admitted 443 on the **uplink** zone, so a stock box published all of the above to the internet. Both halves are fixed; **do not widen the bind back to `0.0.0.0` to "make the dashboard work"**, because the firewall policy is no protection in the state that matters — `fd` down means no XDP program on any interface and nothing filtered at all.
+It bound `0.0.0.0:443` until 2026-08-16, and firstboot's generated policy admitted 443 on the **uplink** zone, so a stock box published all of the above to the internet. Both halves are fixed; **do not widen the bind back to `0.0.0.0` to "make the dashboard work"**, because the firewall policy is no protection in the state that matters: `fd` down means no XDP program on any interface and nothing filtered at all.
 
 Status:
 
@@ -110,11 +110,11 @@ systemctl status fd.service
 sudo journalctl -u fd.service -f
 ```
 
-### 4. `f-confd` — the configuration daemon
+### 4. `f-confd`: the configuration daemon
 
 `f-confd` owns the appliance's system configuration lifecycle: candidate, commit, revision history, rollback, and the **commit-confirmed revert timer**.
 
-The timer is the reason it is a daemon. Changing an interface, an address or a zone can sever the session you are changing it from, and the protection against that is a countdown that keeps running after the session dies. A timer inside the CLI would die with the SSH connection it exists to protect — so it lives here, and survives a restart of `f-confd` itself (an expired window fires as soon as the daemon is back).
+The timer is the reason it is a daemon. Changing an interface, an address or a zone can sever the session you are changing it from, and the protection against that is a countdown that keeps running after the session dies. A timer inside the CLI would die with the SSH connection it exists to protect, so it lives here, and survives a restart of `f-confd` itself (an expired window fires as soon as the daemon is back).
 
 ```sh
 sudo systemctl enable --now f-confd.service
@@ -127,17 +127,17 @@ f# apply system confirmed 5          # applied, 5 minutes to confirm
 f# confirm system                    # keep it
 ```
 
-If nobody confirms, the previous configuration — the exact document, not a re-derivation — is put back and the derived networkd/dnsmasq artifacts are regenerated from it.
+If nobody confirms, the previous configuration (the exact document, not a re-derivation) is put back and the derived networkd/dnsmasq artifacts are regenerated from it.
 
 Without `f-confd`, `apply system` still works as a direct apply, and says so: no revision is recorded, no revert timer is armed, and nothing is reloaded. `apply system confirmed` is *refused* rather than performed, because a confirmed apply with no timer behind it is the one thing worse than no timer at all.
 
-### 5. Forwarding — the box fails CLOSED, and nothing here is a step you perform
+### 5. Forwarding: the box fails CLOSED, and nothing here is a step you perform
 
-`f` routes. A policy that sends a packet from one zone to another sends it to a next hop, and Linux will not resolve one with `net.ipv4.ip_forward` at 0 — the XDP datapath asks the same kernel, so `bpf_fib_lookup` answers `FWD_DISABLED`, the redirect falls back to forwarding the frame with the destination MAC it arrived carrying, and the far side discards it as `PACKET_OTHERHOST`. Nothing on the wire says so.
+`f` routes. A policy that sends a packet from one zone to another sends it to a next hop, and Linux will not resolve one with `net.ipv4.ip_forward` at 0: the XDP datapath asks the same kernel, so `bpf_fib_lookup` answers `FWD_DISABLED`, the redirect falls back to forwarding the frame with the destination MAC it arrived carrying, and the far side discards it as `PACKET_OTHERHOST`. Nothing on the wire says so.
 
-**It routes only while it is filtering.** `fd` owns the running value of `net.ipv4.ip_forward`: it lowers it on the way in, raises it once a compiled bundle is attached to at least one interface, and lowers it again when it stops, when an attach leaves nothing in the packet path, and — via `ExecStopPost` — when it is killed. `/etc/sysctl.d/10-f-forwarding.conf` sets it to **0** and is only the boot-time floor, for the window before `fd` has spoken and for a box on which it never starts.
+**It routes only while it is filtering.** `fd` owns the running value of `net.ipv4.ip_forward`: it lowers it on the way in, raises it once a compiled bundle is attached to at least one interface, and lowers it again when it stops, when an attach leaves nothing in the packet path, and (via `ExecStopPost`) when it is killed. `/etc/sysctl.d/10-f-forwarding.conf` sets it to **0** and is only the boot-time floor, for the window before `fd` has spoken and for a box on which it never starts.
 
-This reverses an earlier decision, and the measurement that reversed it is worth knowing before you meet it. A provisioned box with its compiled bundle removed refused to start `fd` — correctly, loudly, `activating/auto-restart`, no XDP program anywhere — and **went on routing**, because the drop-in had set forwarding once at provisioning time and `systemd-sysctl` reapplied it every boot. An unsolicited inbound TCP connection the healthy box refused with zero frames on the inside wire completed with four, and outbound traffic left un-masqueraded carrying inside addresses, because the NAT lived in the XDP program that was not there. A box that does not forward is a fault you can see; a box that forwards unfiltered is one you cannot.
+This reverses an earlier decision, and the measurement that reversed it is worth knowing before you meet it. A provisioned box with its compiled bundle removed refused to start `fd` (correctly, loudly, `activating/auto-restart`, no XDP program anywhere) and **went on routing**, because the drop-in had set forwarding once at provisioning time and `systemd-sysctl` reapplied it every boot. An unsolicited inbound TCP connection the healthy box refused with zero frames on the inside wire completed with four, and outbound traffic left un-masqueraded carrying inside addresses, because the NAT lived in the XDP program that was not there. A box that does not forward is a fault you can see; a box that forwards unfiltered is one you cannot.
 
 **So do not "fix" a box that is passing no traffic by setting the sysctl.** It will be back at 0 within seconds, and the reason is written down in two places:
 
@@ -146,18 +146,18 @@ einheit-f show status              # the `forwarding` row, and its reason
 journalctl -u fd -g forwarding     # every raise and lower, with its reason
 ```
 
-(`fctl status` answers too, and answers in raw JSON — `forwarding_desired`, `forwarding_reason`, `forwarding_corrections` under `route`. The rendered row is `einheit-f show status`.)
+(`fctl status` answers too, and answers in raw JSON: `forwarding_desired`, `forwarding_reason`, `forwarding_corrections` under `route`. The rendered row is `einheit-f show status`.)
 
 The `forwarding` row is rendered on every `einheit-f show status`, in every state, and reads one of four ways:
 
 | Row | What it means | What to do |
 |-----|---------------|------------|
-| `on (cold boot: datapath armed on N interface(s))` | Healthy. | — |
-| `OFF — this box is not routing (…)` | `fd` closed it: nothing is in the packet path. | Fix the reason it names — usually a bundle that will not load or a zone interface that does not exist. `journalctl -u fd`. |
+| `on (cold boot: datapath armed on N interface(s))` | Healthy. | Nothing. |
+| `OFF — this box is not routing (…)` | `fd` closed it: nothing is in the packet path. | Fix the reason it names, usually a bundle that will not load or a zone interface that does not exist. `journalctl -u fd`. |
 | `OFF, and fd did not do it` | The datapath IS armed and something else set the knob to 0. `fd` reports this and deliberately does not override it. | `sysctl -w net.ipv4.ip_forward=1`, then find what set it. |
 | `ON WITHOUT A DATAPATH` | Seen only in the seconds before `fd` closes it. | Nothing; it closes itself. If it persists, `fd` is not running. |
 
-`f-sysconf` still generates and installs the drop-in, and no longer writes the running kernel at all — `apply system` is what you run to change a DNS server and must not be able to take the office offline as a side effect:
+`f-sysconf` still generates and installs the drop-in, and no longer writes the running kernel at all: `apply system` is what you run to change a DNS server and must not be able to take the office offline as a side effect:
 
 ```sh
 f-sysconf render sysctl     # what it generates (the floor: 0)
@@ -173,16 +173,16 @@ The unit grants `fd` the smallest cap set that supports the BPF program lifecycl
 
 | Capability | Why |
 |---|---|
-| `CAP_BPF` | `bpf()` syscall — load programs, create/update maps |
+| `CAP_BPF` | `bpf()` syscall: load programs, create/update maps |
 | `CAP_NET_ADMIN` | `XDP_ATTACH` to a NIC, pinning into `bpffs` |
 | `CAP_PERFMON` | Helper-call permissions on kernels that gate them |
 | `CAP_SYS_RESOURCE` | Older kernels (≤ 5.10) need this to uplift `RLIMIT_MEMLOCK`; newer kernels ignore it |
 
-`NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, and `RestrictAddressFamilies` are enabled — the daemon runs in a hardened sandbox. `ReadWritePaths` whitelists the three locations it must write to: `/sys/fs/bpf`, `/var/lib/f/compiled`, and `/var/log/f`.
+`NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, and `RestrictAddressFamilies` are enabled; the daemon runs in a hardened sandbox. `ReadWritePaths` whitelists the three locations it must write to: `/sys/fs/bpf`, `/var/lib/f/compiled`, and `/var/log/f`.
 
 ## Troubleshooting cold-boot
 
-`fd` names the bundle it loaded, how many zone programs it holds, and — the number that matters — how many interfaces it actually attached to:
+`fd` names the bundle it loaded, how many zone programs it holds, and (the number that matters) how many interfaces it actually attached to:
 
 ```
 [INFO] Cold-boot: loading multi-zone bundle from /var/lib/f/compiled/current...
@@ -199,15 +199,15 @@ ls -l /var/lib/f/compiled/current/
 # with no .bpf.o beside it is what a compile without clang produces.
 ```
 
-A broken symlink, a directory with no `manifest.json`, and a manifest naming no `@xdp` programs are all the same answer: the unit does not start and says which directory it looked in. The usual cause is that nothing has compiled a bundle yet — `einheit-f reload firewall`, or `fwl compile` as above, produces one.
+A broken symlink, a directory with no `manifest.json`, and a manifest naming no `@xdp` programs are all the same answer: the unit does not start and says which directory it looked in. The usual cause is that nothing has compiled a bundle yet: `einheit-f reload firewall`, or `fwl compile` as above, produces one.
 
 If the unit instead says `bundle '<version>' has been started 2 times and the datapath never came up`, the guard has quarantined it. That is not a fault to clear by deleting the record: the bundle really did fail twice. `einheit-f show status` reports which one is quarantined and which one is running under `bundle`; fix or recompile the policy, check it with `fd verify-bundle`, and point `current` at the result. Staging a different version clears the history by itself, because the count is kept per version.
 
-If the message names a kernel — `compiled for BPF ISA v4 and needs kernel 6.6 or newer` — a zone in the policy was too large to assemble with the default instruction set and the bundle was built with a wider jump. Recompile on a box with a matching kernel, split the policy across zones, or move the bulk of it into a table.
+If the message names a kernel (`compiled for BPF ISA v4 and needs kernel 6.6 or newer`), a zone in the policy was too large to assemble with the default instruction set and the bundle was built with a wider jump. Recompile on a box with a matching kernel, split the policy across zones, or move the bulk of it into a table.
 
 ## Recovery when the box stops answering
 
-`systemctl --force --force reboot` is **not** a recovery tool here. Measured on 2026-08-23: two udev workers deadlocked in `finit_module`, every `systemctl` verb hung because it talks to PID 1, and the double-force reboot — documented as bypassing PID 1 — did not get far enough to matter. sysrq reset the board immediately.
+`systemctl --force --force reboot` is **not** a recovery tool here. Measured on 2026-08-23: two udev workers deadlocked in `finit_module`, every `systemctl` verb hung because it talks to PID 1, and the double-force reboot (documented as bypassing PID 1) did not get far enough to matter. sysrq reset the board immediately.
 
 `kernel.sysrq` is enabled on every box by the generated sysctl drop-in, at `184`: dumps, sync, remount read-only and reboot, but not process signalling and not keyboard control. So, over a shell that still works even when nothing that needs PID 1 does:
 
@@ -222,8 +222,8 @@ Read `/proc/interrupts` and `dmesg` directly and use `ps` rather than `systemctl
 
 ## Logs and metrics
 
-- `journalctl -u fd.service` — daemon log.
-- `einheit-f show counters` — a policy's `count` statements write into that zone's own `fwl_counters_<zone>` map, and this reads it, resolving each slot to the name the policy gave it from the `// fwl_counter_table:` block the compiler wrote into the zone's generated C. `sudo bpftool map dump pinned /sys/fs/bpf/f/fwl_counters_<zone>` is still the raw view; it gives slot numbers and no names. `show firewall rules` remains removed — it read a different, v0.1 map. What replaced the question it was asked for is `einheit-f show policy`, which reports the rules `fd` has LOADED (opcode 13, captured at load beside the objects) beside the `.fw` on disk, and says whether the two still agree.
+- `journalctl -u fd.service`: daemon log.
+- `einheit-f show counters`: a policy's `count` statements write into that zone's own `fwl_counters_<zone>` map, and this reads it, resolving each slot to the name the policy gave it from the `// fwl_counter_table:` block the compiler wrote into the zone's generated C. `sudo bpftool map dump pinned /sys/fs/bpf/f/fwl_counters_<zone>` is still the raw view; it gives slot numbers and no names. `show firewall rules` remains removed; it read a different, v0.1 map. What replaced the question it was asked for is `einheit-f show policy`, which reports the rules `fd` has LOADED (opcode 13, captured at load beside the objects) beside the `.fw` on disk, and says whether the two still agree.
 - `__rate_limit_overflow` is a reserved counter that ticks when a rate-limit map's bucket key space is exhausted (post-Phase-2 hardening). It is listed by `show counters` like any other. Watch this during soak; non-zero readings mean the operator should consider a larger `max_entries` or a different `per=` field.
 
 ## Soak procedure
@@ -232,7 +232,7 @@ For Phase 2 dogfood soak (`dogfood_v02.fw`, ≥ 48h on a dev VM), follow the run
 
 ## Building an image, and booting one without a board
 
-`deploy/image/build_image.py` debootstraps a Debian arm64 rootfs, installs the packages the appliance needs, and hands the question of *what f consists of* to the manifest. It must be run as root — everything it writes lives in a root-owned rootfs — and it will not write an archive for a rootfs whose binaries cannot load, which it establishes by running `ldd` inside the chroot rather than trusting the package list.
+`deploy/image/build_image.py` debootstraps a Debian arm64 rootfs, installs the packages the appliance needs, and hands the question of *what f consists of* to the manifest. It must be run as root (everything it writes lives in a root-owned rootfs), and it will not write an archive for a rootfs whose binaries cannot load, which it establishes by running `ldd` inside the chroot rather than trusting the package list.
 
 ```sh
 sudo apt-get install -y debootstrap qemu-user-static binfmt-support qemu-system-arm
@@ -243,12 +243,12 @@ sudo deploy/image/build_image.py --build-dir build-aarch64 --out /tmp/img
 
 `--mirror` exists because the default is not always reachable: debootstrap fetches with `wget`, which has no happy-eyeballs fallback, so it takes the AAAA of `deb.debian.org`'s anycast address and waits out its timeout per package if that POP is unreachable over IPv6.
 
-You do not need an aarch64 board to boot the result. `deploy/image/vm.py` turns the rootfs into a disk (adding a generic Debian kernel, which the appliance image does not carry — on the product board it comes from the vendor BSP), boots it under `qemu-system-aarch64`, and builds a bench around it: three NICs, two of them on host taps whose bridges carry **no address on the host**, each reaching a real Linux host in its own namespace. The only path from one side to the other is through the appliance, which is what makes "nothing was forwarded" a measurement rather than a hope.
+You do not need an aarch64 board to boot the result. `deploy/image/vm.py` turns the rootfs into a disk (adding a generic Debian kernel, which the appliance image does not carry; on the product board it comes from the vendor BSP), boots it under `qemu-system-aarch64`, and builds a bench around it: three NICs, two of them on host taps whose bridges carry **no address on the host**, each reaching a real Linux host in its own namespace. The only path from one side to the other is through the appliance, which is what makes "nothing was forwarded" a measurement rather than a hope.
 
 ```sh
 deploy/image/firstboot_walk.py --rootfs /tmp/img/rootfs --out /tmp/vm
 ```
 
-That walks three boots: the factory shape with no provisioning file, a gateway with traffic put through it both ways, and the same disk with its bundle removed — where `fd` must refuse and the traffic the healthy box carried must stop. Every check in the third boot is paired with a control that must still pass, because an image that failed to boot produces the same silence on the wire as an appliance refusing correctly.
+That walks three boots: the factory shape with no provisioning file, a gateway with traffic put through it both ways, and the same disk with its bundle removed, where `fd` must refuse and the traffic the healthy box carried must stop. Every check in the third boot is paired with a control that must still pass, because an image that failed to boot produces the same silence on the wire as an appliance refusing correctly.
 
 Emulation is TCG. A boot takes about a minute and a `fwl compile` about seven seconds; do not measure throughput on it.
