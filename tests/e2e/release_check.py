@@ -19,6 +19,8 @@ when every job passed.
   upgrade*   kind_upgrade.py from --from (default: the latest release
              tag before VERSION), natively and with WireGuard
   firewall   kind_firewall.py
+  lbpool     kind_lbpool.py: f's own LoadBalancer addresses, announced
+             on kind's network, with failover timed
   quickstart kind_quickstart.py: docs/quickstart-kind.md as written,
              with the images standing in for the release's
 
@@ -78,6 +80,7 @@ SCRIPTS = {
   "ops-ds": ("kind_ops.py", ["--dual-stack"]),
   "ops-wg": ("kind_ops.py", ["--encryption", "wireguard"]),
   "firewall": ("kind_firewall.py", []),
+  "lbpool": ("kind_lbpool.py", []),
 }
 
 HELM_SCRIPTS = {
