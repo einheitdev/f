@@ -114,7 +114,8 @@ TEST(Shell, FiveSectionsWithTheirLiveCounts) {
   for (const auto& i : shell["sections"][2]["items"]) {
     policy.push_back(i["label"]);
   }
-  EXPECT_EQ(policy, (std::vector<std::string>{"Rules", "Editor", "Changes",
+  EXPECT_EQ(policy, (std::vector<std::string>{"Rules", "Tables", "Editor",
+                                              "Changes",
                                               "Loaded", "Counters"}));
   EXPECT_EQ(shell["sections"][2]["href"], "/policy/rules");
   const auto& traffic = shell["sections"][1]["items"];
@@ -542,6 +543,105 @@ TEST(Drops, FiltersNarrowAndCombine) {
   EXPECT_EQ(rows({.dsts = {"10.9.1.1"}, .q = "nothing-like-this"}), 0U);
 }
 
+// The zones answer of a box whose wan counts its verdicts.
+auto CountingZones(uint64_t allowed, uint64_t dropped) -> json {
+  auto zones = fixture::Zones();
+  zones[0]["stats"] = {
+      {"enabled", true},
+      {"allowed", {{"packets", allowed}, {"bytes", allowed * 125}}},
+      {"dropped", {{"packets", dropped}, {"bytes", dropped * 60}}}};
+  zones[0]["drop_events"] = 100;
+  zones[1]["stats"] = {{"enabled", false}};
+  zones[1]["drop_events"] = 0;
+  return zones;
+}
+
+TEST(Verdicts, AllowedAndDroppedAreShownWhereAZoneCountsThem) {
+  auto c = Healthy();
+  auto in = Tick(kT0 + 2);
+  in.zones = Ok(CountingZones(1000, 10));
+  c.Ingest(std::move(in));
+  // One reading is no rate yet, and is not a zero.
+  auto o = c.Overview("1h");
+  EXPECT_TRUE(o["counting"].get<bool>());
+  EXPECT_EQ(Cell(o, "Allowed")["note"], "counting from now");
+  EXPECT_TRUE(Cell(o, "Received").empty());
+
+  in = Tick(kT0 + 3);
+  in.zones = Ok(CountingZones(3000, 510));
+  c.Ingest(std::move(in));
+  o = c.Overview("1h");
+  EXPECT_EQ(Cell(o, "Allowed")["value"], "2.0k/s");
+  EXPECT_EQ(Cell(o, "Allowed")["note"], "2.0 Mb/s");
+  EXPECT_EQ(Cell(o, "Dropped")["value"], "500/s");
+  EXPECT_EQ(Cell(o, "Dropped")["note"], "20.0% of packets");
+  const auto plot = c.Plot("traffic", "1h");
+  EXPECT_EQ(plot["measured"], "verdicts");
+  EXPECT_EQ(plot["series"][0]["label"], "allowed pkt/s");
+  // The port of the zone that counts has its rates; lan's has a dash.
+  const auto ports = o["ports"];
+  EXPECT_EQ(ports[0]["zone_allowed"], "2.0k");
+  EXPECT_EQ(ports[0]["zone_dropped"], "500");
+  EXPECT_TRUE(ports[0]["zone_counts"].get<bool>());
+  EXPECT_EQ(ports[1]["zone_allowed"], "\u2013");
+  EXPECT_FALSE(ports[1]["zone_counts"].get<bool>());
+
+  // A reload starts the counters again: no negative rate, no spike.
+  in = Tick(kT0 + 4);
+  in.zones = Ok(CountingZones(5, 0));
+  c.Ingest(std::move(in));
+  // The card keeps the mean of what was measured; nothing went below
+  // zero and nothing jumped.
+  EXPECT_EQ(Cell(c.Overview("1h"), "Allowed")["value"], "2.0k/s");
+  for (const auto& v : c.Plot("traffic", "1h")["series"][0]["values"]) {
+    if (v.is_number()) EXPECT_GE(v.get<double>(), 0.0);
+  }
+}
+
+TEST(Verdicts, WithoutThemTheOverviewSaysWhatItMeasuresInstead) {
+  auto c = Healthy();
+  c.Ingest(FirstTick(kT0));
+  c.Ingest(Tick(kT0 + 1));
+  const auto o = c.Overview("1h");
+  EXPECT_FALSE(o["counting"].get<bool>());
+  EXPECT_TRUE(Cell(o, "Allowed").empty());
+  EXPECT_NE(Cell(o, "Received")["detail"].get<std::string>().find(
+                "No zone counts its verdicts"),
+            std::string::npos);
+  EXPECT_EQ(c.Plot("traffic", "1h")["measured"], "interfaces");
+  EXPECT_EQ(o["ports"][0]["zone_allowed"], "\u2013");
+}
+
+TEST(Drops, TcpFlagsAreAColumnWhenTheRecordsCarryThem) {
+  auto c = Healthy();
+  WithDrops(&c, kT0 + 2);
+  // Records from before the flags: no column.
+  EXPECT_FALSE(c.Drops({})["has_flags"].get<bool>());
+  auto in = Tick(kT0 + 3);
+  auto ev = Event(9, kT0 + 3, "198.51.100.7", 23, "default drop", 15,
+                  "wan");
+  ev["hook"] = "xdp";
+  ev["endpoint"] = "";
+  ev["ident"] = 0;
+  ev["interface"] = "eth0";
+  ev["tcp_flags"] = "syn";
+  in.drops = Ok(Drops(json::array({ev}), 10, 4));
+  c.Ingest(std::move(in));
+  const auto d = c.Drops({});
+  EXPECT_TRUE(d["has_flags"].get<bool>());
+  EXPECT_EQ(d["rows"][0]["flags"], "syn");
+  EXPECT_EQ(d["rows"][1]["flags"], "");
+  const auto x = c.DropInspect(9);
+  bool named = false, flagged = false;
+  for (const auto& f : x["facts"]) {
+    const auto v = f.value("v", f.value("value", std::string()));
+    named = named || v.find("eth0 (zone") != std::string::npos;
+    flagged = flagged || v.find("[syn]") != std::string::npos;
+  }
+  EXPECT_TRUE(named) << x["facts"].dump();
+  EXPECT_TRUE(flagged) << x["facts"].dump();
+}
+
 TEST(Drops, TheKindsOfEmptyAreDifferentPages) {
   // fd not answering.
   auto down = Healthy();
@@ -559,7 +659,11 @@ TEST(Drops, TheKindsOfEmptyAreDifferentPages) {
   const auto o = off.Drops({});
   EXPECT_EQ(o["state"], "off");
   EXPECT_EQ(o["empty_title"], "Drop events are off");
-  EXPECT_EQ(o["empty_code"], "endpoints <zone> { drop_events = on }");
+  // How to turn them on, for the zones this box has, in FWL.
+  EXPECT_EQ(o["empty_code"],
+            "zone wan = [eth0] { drop_events = on }\n"
+            "zone lan = [lan0] { drop_events = on }\n"
+            "endpoints guests { drop_events = on }");
 
   // Recording, and nothing was dropped.
   auto none = Healthy();

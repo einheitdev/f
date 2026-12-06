@@ -11,12 +11,14 @@
 ///
 /// Three rules run through it.
 ///
-/// **Nothing is shown that was not measured.** `fd` reports no count
-/// of allowed or dropped packets per zone, so no page claims one. What
-/// exists is plotted under its own name: packets received on the
-/// filtered ports (the kernel's interface counters), policy drops that
-/// drop events recorded (endpoints zones only), tracked connections,
-/// and the counters the policy itself declares.
+/// **Nothing is shown that was not measured.** A zone counts what its
+/// program allowed and dropped only when the policy says `stats = on`,
+/// and records its drops only with `drop_events`. Where a zone counts,
+/// the Overview shows Allowed and Dropped from those counters; where
+/// none does, it shows what is measured instead under its own name:
+/// packets received on the filtered ports (the kernel's interface
+/// counters) and the drop events' tally. A zone that does not count
+/// reads "not counting", never zero.
 ///
 /// **Every kind of empty has its own words.** No drops, drop events
 /// off, and `fd` not answering are three different pages.
@@ -220,6 +222,13 @@ class Console {
     std::string detail;
     std::string policy;
   };
+  struct ZoneRate {
+    double allowed_pps = 0;
+    double dropped_pps = 0;
+    uint64_t allowed_total = 0;
+    uint64_t dropped_total = 0;
+    bool known = false;
+  };
   struct PortRate {
     double rx_pps = 0;
     double rx_bps = 0;
@@ -266,6 +275,10 @@ class Console {
   std::map<std::string, Series> series_;
   std::map<std::string, RateTracker> rates_;
   std::map<std::string, PortRate> port_rates_;
+  // Zones (and endpoint hooks, as "<zone> <hook>") that count their
+  // verdicts, and how many there are.
+  std::map<std::string, ZoneRate> zone_rates_;
+  size_t zones_counting_ = 0;
 
   // Drop events.
   uint64_t drop_cursor_ = 0;

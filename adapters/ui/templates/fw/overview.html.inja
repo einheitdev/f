@@ -21,7 +21,7 @@
     <section class="c-panel c-f7" aria-label="Throughput">
       <div class="c-panel-head">
         <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#chart"/></svg><span>Throughput</span>
-        <span class="c-panel-tools">received on the filtered ports, and drops the policy records</span>
+        <span class="c-panel-tools">{% if counting %}what the zones allowed and dropped{% else %}received on the filtered ports (no zone counts verdicts), and drops recorded{% endif %}</span>
       </div>
       <div class="c-panel-body">
         <div class="c-plot" id="ov-plot" data-plot-url="/api/plot?which=throughput" data-plot-ms="2000" data-height="196">

@@ -25,18 +25,18 @@
 <section class="c-panel c-f4" aria-label="Ports">
   <div class="c-panel-head">
     <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#network"/></svg><span>Ports</span>
-    <span class="c-panel-tools">kernel interface counters</span>
+    <span class="c-panel-tools">rx by the kernel &#183; allow and drop by the zone</span>
   </div>
   <div class="c-panel-body">
 {% if length(ports) == 0 %}
     <div class="c-empty"{% if not connected %} data-state="bad"{% endif %}><p>{{ ports_empty }}</p></div>
 {% else %}
-    <table class="c-table">
-      <colgroup><col><col style="width: 62px"><col style="width: 48px"><col style="width: 76px"><col style="width: 78px"><col style="width: 84px"></colgroup>
-      <thead><tr><th>Port</th><th>Zone</th><th>Link</th><th class="c-right">Rx pkt/s</th><th class="c-right">Rx bit/s</th><th>Attach</th></tr></thead>
+    <table class="c-table" style="min-width: 440px">
+      <colgroup><col><col style="width: 52px"><col style="width: 44px"><col style="width: 68px"><col style="width: 62px"><col style="width: 58px"><col style="width: 78px"></colgroup>
+      <thead><tr><th>Port</th><th>Zone</th><th>Link</th><th class="c-right">Rx pkt/s</th><th class="c-right" title="What the port's zone allowed, per second: its program's own count (stats = on)">Allow/s</th><th class="c-right" title="What the port's zone dropped, per second">Drop/s</th><th>Attach</th></tr></thead>
       <tbody>
 {% for p in ports %}
-        <tr><td>{{ p.name }}</td><td>{{ p.zone }}</td><td{% if p.link_state == "bad" %} class="c-bad"{% endif %}>{{ p.link }}</td><td class="c-right">{{ p.rx_pps }}</td><td class="c-right">{{ p.rx_bps }}</td><td><span class="c-pill" data-state="{{ p.mode_state }}">{{ p.mode }}</span></td></tr>
+        <tr><td>{{ p.name }}</td><td>{{ p.zone }}</td><td{% if p.link_state == "bad" %} class="c-bad"{% endif %}>{{ p.link }}</td><td class="c-right">{{ p.rx_pps }}</td><td class="c-right"{% if not p.zone_counts %} title="zone {{ p.zone }} is not counting: stats = on turns it on"{% endif %}>{{ p.zone_allowed }}</td><td class="c-right"{% if not p.zone_counts %} title="zone {{ p.zone }} is not counting"{% endif %}>{{ p.zone_dropped }}</td><td><span class="c-pill" data-state="{{ p.mode_state }}">{{ p.mode }}</span></td></tr>
 {% endfor %}
       </tbody>
     </table>

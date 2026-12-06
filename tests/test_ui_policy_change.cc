@@ -746,5 +746,23 @@ TEST_F(Box, ABoxWhosePolicyTheDashboardMayNotWriteSaysSo) {
   EXPECT_FALSE(none.Save(kAda, "x\n", "").has_value());
 }
 
+TEST(Diff, ALineThatMovedIsMarkedAsAMoveOnBothSides) {
+  json rows = json::array(
+      {{{"kind", "del"}, {"a", 3}, {"b", 0}, {"text", "allow if x"}},
+       {{"kind", "ctx"}, {"a", 4}, {"b", 3}, {"text", "allow if y"}},
+       {{"kind", "add"}, {"a", 0}, {"b", 4}, {"text", "allow if x"}},
+       {{"kind", "add"}, {"a", 0}, {"b", 5}, {"text", "allow if z"}},
+       {{"kind", "del"}, {"a", 7}, {"b", 0}, {"text", ""}},
+       {{"kind", "add"}, {"a", 0}, {"b", 8}, {"text", ""}}});
+  MarkMoves(&rows);
+  EXPECT_TRUE(rows[0]["moved"].get<bool>());
+  EXPECT_FALSE(rows[1]["moved"].get<bool>());
+  EXPECT_TRUE(rows[2]["moved"].get<bool>());
+  // New text is an addition, and an empty line is nobody's move.
+  EXPECT_FALSE(rows[3]["moved"].get<bool>());
+  EXPECT_FALSE(rows[4]["moved"].get<bool>());
+  EXPECT_FALSE(rows[5]["moved"].get<bool>());
+}
+
 }  // namespace
 }  // namespace einheit::adapters::fw

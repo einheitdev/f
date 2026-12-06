@@ -37,7 +37,7 @@
     <a class="c-btn" href="{{ allow_editor_href }}" data-action="open-rule">Open the rule in the editor</a>
 {% endif %}
 {% if can_forget %}
-    <button type="button" class="c-btn" data-action="forget" data-post="/traffic/forget" data-body="{&quot;table&quot;: &quot;{{ forget_table }}&quot;, &quot;addr&quot;: &quot;{{ src }}&quot;}" data-confirm="Lift the ban on {{ src }} now? This takes effect at once: a table write is not a policy change, and there is no confirm window and nothing to revert.">Lift the ban now</button>
+    <button type="button" class="c-btn" data-action="forget" data-post="/traffic/forget" data-body="{&quot;table&quot;: &quot;{{ forget_table }}&quot;, &quot;addr&quot;: &quot;{{ src }}&quot;}" data-confirm="Lift the ban on {{ src }}?" data-confirm-effect="{{ src }} is taken out of table {{ forget_table }} at once. A table write is not a policy change: there is no confirm window and nothing to revert, and the policy bans the address again if it does again what got it banned." data-confirm-ok="Lift the ban now" data-confirm-kind="immediate">Lift the ban now</button>
 {% endif %}
     <div class="c-form-error" data-error hidden></div>
   </div>

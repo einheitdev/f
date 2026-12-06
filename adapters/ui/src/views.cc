@@ -94,6 +94,23 @@ auto DecorateZones(json zones) -> json {
     z["mode_semantic"] = mode == "native"    ? kGood
                          : mode == "generic" ? kWarn
                                              : "dim";
+    // What the zone's program counted since the policy was loaded. A
+    // zone that does not count says so: zero would be a measurement.
+    const auto stats = z.value("stats", json::object());
+    const bool counts = stats.is_object() && stats.value("enabled", false);
+    auto packets = [&](const char* key) {
+      const auto row = stats.value(key, json::object());
+      return counts && row.is_object()
+                 ? std::to_string(row.value("packets", uint64_t{0}))
+                 : std::string("not counting");
+    };
+    z["counts"] = counts;
+    z["allowed_str"] = packets("allowed");
+    z["dropped_str"] = packets("dropped");
+    const auto rate = z.value("drop_events", uint64_t{0});
+    z["events_str"] = rate == 0 ? std::string("off")
+                                : std::to_string(rate) + "/s at most";
+    z["events_semantic"] = rate == 0 ? "dim" : kGood;
   }
   return zones;
 }

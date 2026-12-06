@@ -393,15 +393,38 @@
   }
 
   function newTest() {
-    var name = window.prompt(
-        'Name of the test (letters, digits, - and _):', 'new-case');
-    if (!name) return;
-    name = name.replace(/\.pkt$/, '') + '.pkt';
-    if (!/^[A-Za-z0-9][A-Za-z0-9_-]*\.pkt$/.test(name)) {
-      fail('A test is named with letters, digits, - and _.');
-      return;
-    }
-    if (files.some(function (f) { return f.name === name; })) return;
+    // The name as the file will have it: `.pkt` is added, once.
+    function fileName(v) { return v.trim().replace(/\.pkt$/, '') + '.pkt'; }
+    window.Console.ask({
+      title: 'New test case',
+      text: 'A test is a packet and the verdict the policy must give it. ' +
+            'It is saved with your candidate and run by fwl test.',
+      ok: 'Create test',
+      fields: [{
+        name: 'name',
+        label: 'File name',
+        value: 'new-case',
+        suffix: '.pkt',
+        hint: 'Letters, digits, - and _. The .pkt is added for you.',
+        normalise: fileName,
+        validate: function (v) {
+          var name = fileName(v);
+          if (name === '.pkt') return 'The test needs a name.';
+          if (!/^[A-Za-z0-9][A-Za-z0-9_-]*\.pkt$/.test(name)) {
+            return 'Only letters, digits, - and _, starting with a ' +
+                   'letter or a digit.';
+          }
+          if (name.length > 64) return 'At most 60 characters.';
+          if (files.some(function (f) { return f.name === name; })) {
+            return 'There is already a test called ' + name + '.';
+          }
+          return '';
+        },
+      }],
+    }).then(function (got) { if (got) addTest(got.name); });
+  }
+
+  function addTest(name) {
     files.push({
       name: name, saved: '', test: true,
       text: 'name: "what this packet must get"\n' +
@@ -514,9 +537,32 @@
     var li = e.target.closest('li[data-go]');
     if (li) goTo(li.dataset.go);
   });
-  window.addEventListener('beforeunload', function (e) {
-    if (mayChange && dirty()) { e.preventDefault(); e.returnValue = ''; }
-  });
+  // Leaving with text that is not in the candidate: asked in the
+  // console's own dialog when a link of the page is followed. (The
+  // browser's "leave this page?" is not used: no native dialogs.)
+  doc.addEventListener('click', function (e) {
+    var a = e.target.closest('a[href]');
+    if (!a || !mayChange || !dirty() || e.defaultPrevented) return;
+    if (a.target === '_blank' || a.getAttribute('href').charAt(0) === '#' ||
+        e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) {
+      return;
+    }
+    e.preventDefault();
+    window.Console.ask({
+      title: 'Leave with unsaved text?',
+      text: 'The editor has text that is not in your candidate yet.',
+      effect: 'Leaving without saving loses what was typed since the ' +
+              'last save. Saving writes it into your candidate; nothing ' +
+              'changes on the box.',
+      ok: 'Save and leave',
+      extra: 'Leave without saving',
+      cancel: 'Stay',
+    }).then(function (got) {
+      if (!got) return;
+      if (got.extra) { location.href = a.href; return; }
+      save().then(function (ok) { if (ok) location.href = a.href; });
+    });
+  }, true);
   fetch('/policy/vocab.json', { credentials: 'same-origin' })
     .then(function (r) { return r.json(); })
     .then(function (j) { vocab = j; host.dataset.vocab = 'true'; })

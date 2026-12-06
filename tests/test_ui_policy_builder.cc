@@ -433,5 +433,178 @@ TEST(BuilderView, AnEndpointsBlockBelowAZoneIsNotThatZonesRules) {
   EXPECT_FALSE(MoveRule(doc, "lan", 2, 1).has_value());
 }
 
+// Five rules, comments, a blank line, a statement over two lines.
+constexpr const char* kMovable =
+    "zone wan = [eth0]\n"
+    "@xdp(wan)\n"
+    "count wan_total\n"
+    "# Reaching the box.\n"
+    "# By SSH only.\n"
+    "allow if pkt.proto == tcp and pkt.dst_port == 22\n"
+    "\n"
+    "allow if pkt.proto == tcp and\n"
+    "    pkt.dst_port in [80, 443]\n"
+    "# Names.\n"
+    "allow if pkt.proto == udp and pkt.dst_port == 53\n"
+    "allow if pkt.proto == icmp\n"
+    "default drop\n";
+
+auto Order(const std::string& doc) -> std::vector<std::string> {
+  std::vector<std::string> out;
+  for (const auto& r : BuilderView(doc)["zones"][0]["rows"]) {
+    out.push_back(r["text"].get<std::string>());
+  }
+  return out;
+}
+
+TEST(MoveRuleTo, MovesTheStatementWithItsCommentsAndNothingElse) {
+  const auto before = Order(kMovable);
+  ASSERT_EQ(before.size(), 6U);
+  // Rule 4 (DNS, with its comment) above rule 2 (SSH, with two).
+  const auto m = MoveRuleTo(kMovable, "wan", 4, 2);
+  ASSERT_TRUE(m.has_value()) << m.error();
+  EXPECT_EQ(m->document,
+            "zone wan = [eth0]\n"
+            "@xdp(wan)\n"
+            "count wan_total\n"
+            "# Names.\n"
+            "allow if pkt.proto == udp and pkt.dst_port == 53\n"
+            // The blank line is not the rule's: it stays where it
+            // was, between the second and the third statement.
+            "\n"
+            "# Reaching the box.\n"
+            "# By SSH only.\n"
+            "allow if pkt.proto == tcp and pkt.dst_port == 22\n"
+            "allow if pkt.proto == tcp and\n"
+            "    pkt.dst_port in [80, 443]\n"
+            "allow if pkt.proto == icmp\n"
+            "default drop\n");
+  EXPECT_EQ(m->summary,
+            "move in wan: rule 4 to position 2: allow if pkt.proto == udp "
+            "and pkt.dst_port == 53");
+  const auto after = Order(m->document);
+  EXPECT_EQ(after, (std::vector<std::string>{before[0], before[3], before[1],
+                                             before[2], before[4],
+                                             before[5]}));
+  // And back again is the document it was.
+  const auto back = MoveRuleTo(m->document, "wan", 2, 4);
+  ASSERT_TRUE(back.has_value());
+  EXPECT_EQ(back->document, kMovable);
+}
+
+TEST(MoveRuleTo, AStatementOverSeveralLinesMovesWhole) {
+  // Rule 3 is written on two lines; it goes last of the movable ones,
+  // across the comment of rule 4.
+  const auto m = MoveRuleTo(kMovable, "wan", 3, 5);
+  ASSERT_TRUE(m.has_value()) << m.error();
+  EXPECT_NE(m->document.find(
+                "allow if pkt.proto == icmp\n"
+                "allow if pkt.proto == tcp and\n"
+                "    pkt.dst_port in [80, 443]\n"
+                "default drop\n"),
+            std::string::npos)
+      << m->document;
+  // The blank line stays where it was, after SSH.
+  EXPECT_NE(m->document.find("pkt.dst_port == 22\n\n# Names.\n"),
+            std::string::npos)
+      << m->document;
+  const auto before = Order(kMovable);
+  EXPECT_EQ(Order(m->document),
+            (std::vector<std::string>{before[0], before[1], before[3],
+                                      before[4], before[2], before[5]}));
+}
+
+TEST(MoveRuleTo, FirstLastAndWhereItWasPickedUp) {
+  const auto before = Order(kMovable);
+  // To the first position.
+  const auto first = MoveRuleTo(kMovable, "wan", 5, 1);
+  ASSERT_TRUE(first.has_value()) << first.error();
+  EXPECT_EQ(Order(first->document).front(), before[4]);
+  EXPECT_TRUE(first->document.starts_with(
+      "zone wan = [eth0]\n@xdp(wan)\nallow if pkt.proto == icmp\n"
+      "count wan_total\n"));
+  // To the last position a rule can have: above the default.
+  const auto last = MoveRuleTo(kMovable, "wan", 1, 5);
+  ASSERT_TRUE(last.has_value()) << last.error();
+  EXPECT_TRUE(last->document.ends_with(
+      "allow if pkt.proto == icmp\ncount wan_total\ndefault drop\n"));
+  // Dropped where it was: no edit, and nothing to record.
+  const auto same = MoveRuleTo(kMovable, "wan", 3, 3);
+  ASSERT_TRUE(same.has_value());
+  EXPECT_EQ(same->document, kMovable);
+  EXPECT_EQ(same->summary, "");
+  // The default does not move and nothing moves past it.
+  EXPECT_FALSE(MoveRuleTo(kMovable, "wan", 6, 2).has_value());
+  const auto past = MoveRuleTo(kMovable, "wan", 2, 6);
+  ASSERT_FALSE(past.has_value());
+  EXPECT_NE(past.error().find("default stays last"), std::string::npos);
+  EXPECT_FALSE(MoveRuleTo(kMovable, "wan", 2, 7).has_value());
+  EXPECT_FALSE(MoveRuleTo(kMovable, "wan", 0, 2).has_value());
+  EXPECT_FALSE(MoveRuleTo(kMovable, "lan", 1, 2).has_value());
+}
+
+TEST(ObserveZone, WritesTheAttributeIntoTheZonesDeclaration) {
+  const std::string doc =
+      "zone wan = [eth0]\nzone lan = [lan0, lan1] { stats = on }  # in\n"
+      "@xdp(wan)\ndefault drop\n";
+  auto before = ReadZoneObserving(doc, "wan");
+  EXPECT_TRUE(before.declared);
+  EXPECT_TRUE(before.editable);
+  EXPECT_FALSE(before.drop_events);
+  EXPECT_FALSE(before.stats);
+  EXPECT_TRUE(ReadZoneObserving(doc, "lan").stats);
+  EXPECT_FALSE(ReadZoneObserving(doc, "dmz").declared);
+
+  const auto a = ObserveZone(doc, "wan", "drop_events");
+  ASSERT_TRUE(a.has_value()) << a.error();
+  EXPECT_TRUE(a->document.starts_with(
+      "zone wan = [eth0] { drop_events = on }\nzone lan"));
+  EXPECT_EQ(a->summary, "observe wan: zone wan = [eth0] { drop_events = on }");
+  EXPECT_TRUE(ReadZoneObserving(a->document, "wan").drop_events);
+
+  // A second attribute joins the first; the comment stays.
+  const auto b = ObserveZone(doc, "lan", "drop_events");
+  ASSERT_TRUE(b.has_value()) << b.error();
+  EXPECT_NE(b->document.find("zone lan = [lan0, lan1] { stats = on  "
+                             "drop_events = on }  # in\n"),
+            std::string::npos);
+  // Everything else is as it was.
+  EXPECT_TRUE(b->document.ends_with("@xdp(wan)\ndefault drop\n"));
+
+  // Already on is said, not written twice; off is turned on in place.
+  EXPECT_FALSE(ObserveZone(doc, "lan", "stats").has_value());
+  const auto c = ObserveZone(
+      "zone wan = [eth0] { stats = off }\n", "wan", "stats");
+  ASSERT_TRUE(c.has_value());
+  EXPECT_EQ(c->document, "zone wan = [eth0] { stats = on }\n");
+}
+
+TEST(ObserveZone, TakesTheRateTheBoxAlreadyNamesAndRefusesWhatItCannotRead) {
+  // Every zone that records names the same rate: the compiler says so.
+  const auto a = ObserveZone(
+      "zone wan = [eth0]\nendpoints guests { drop_events = 20 }\n", "wan",
+      "drop_events");
+  ASSERT_TRUE(a.has_value()) << a.error();
+  EXPECT_TRUE(a->document.starts_with(
+      "zone wan = [eth0] { drop_events = 20 }\n"));
+  // A commented-out rate is nobody's.
+  const auto b = ObserveZone(
+      "zone wan = [eth0]\n# endpoints g { drop_events = 20 }\n", "wan",
+      "drop_events");
+  ASSERT_TRUE(b.has_value());
+  EXPECT_TRUE(b->document.starts_with(
+      "zone wan = [eth0] { drop_events = on }\n"));
+
+  EXPECT_FALSE(ObserveZone("zone wan = [eth0]\n", "lan", "stats"));
+  EXPECT_FALSE(ObserveZone("zone wan = [eth0]\n", "wan", "kind"));
+  // Spread over lines: the editor's.
+  const std::string spread = "zone wan = [eth0] {\n  stats = off\n}\n";
+  EXPECT_TRUE(ReadZoneObserving(spread, "wan").declared);
+  EXPECT_FALSE(ReadZoneObserving(spread, "wan").editable);
+  const auto refused = ObserveZone(spread, "wan", "stats");
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_NE(refused.error().find("editor"), std::string::npos);
+}
+
 }  // namespace
 }  // namespace einheit::adapters::fw

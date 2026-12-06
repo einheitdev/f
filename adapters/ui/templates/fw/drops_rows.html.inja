@@ -10,16 +10,17 @@
   <strong>{{ empty_title }}</strong>
   <p>{{ empty_text }}</p>
 {% if empty_code != "" %}
-  <p><code>{{ empty_code }}</code></p>
+  <pre class="c-pre">{{ empty_code }}</pre>
+  <p><a class="c-btn" href="/policy/rules">Turn them on in Policy, Rules</a></p>
 {% endif %}
 </div>
 {% else %}
-<table class="c-table">
-  <colgroup><col style="width: 104px"><col style="width: 62px"><col style="width: 21%"><col style="width: 21%"><col style="width: 52px"><col></colgroup>
-  <thead><tr><th>Time ({{ tz }})</th><th>Zone</th><th>Source</th><th>Destination</th><th>Proto</th><th>Decided by</th></tr></thead>
+<table class="c-table" style="min-width: {% if has_flags %}760{% else %}690{% endif %}px">
+  <colgroup><col style="width: 104px"><col style="width: 62px"><col style="width: 21%"><col style="width: 21%"><col style="width: 52px">{% if has_flags %}<col style="width: 68px">{% endif %}<col></colgroup>
+  <thead><tr><th>Time ({{ tz }})</th><th>Zone</th><th>Source</th><th>Destination</th><th>Proto</th>{% if has_flags %}<th>Flags</th>{% endif %}<th>Decided by</th></tr></thead>
   <tbody>
 {% for r in rows %}
-    <tr data-row="{{ r.seq }}" data-title="{{ r.title }}"><td>{{ r.time }}</td><td>{{ r.zone }}</td><td>{{ r.src }}</td><td>{{ r.dst }}</td><td>{{ r.proto }}</td><td{% if not r.named %} class="c-warn"{% endif %} title="{{ r.decided }}">{{ r.decided }}</td></tr>
+    <tr data-row="{{ r.seq }}" data-title="{{ r.title }}"><td>{{ r.time }}</td><td>{{ r.zone }}</td><td>{{ r.src }}</td><td>{{ r.dst }}</td><td>{{ r.proto }}</td>{% if has_flags %}<td>{{ r.flags }}</td>{% endif %}<td{% if not r.named %} class="c-warn"{% endif %} title="{{ r.decided }}">{{ r.decided }}</td></tr>
 {% endfor %}
   </tbody>
 </table>

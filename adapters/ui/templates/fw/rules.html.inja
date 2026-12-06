@@ -24,16 +24,19 @@
     <section class="c-panel c-f13" aria-label="Rules of zone {{ z.zone }}">
       <div class="c-panel-head">
         <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><span>Zone {{ z.zone }}</span>
-        <span class="c-panel-tools">in policy order: the first rule that decides, decides &#183; j/k move &#183; alt+&#8593;&#8595; reorder</span>
+        <span class="c-panel-tools">in policy order: the first rule that decides, decides &#183; drag the grip or alt+&#8593;&#8595; to reorder</span>
       </div>
       <div class="c-panel-body c-stack">
-        <div class="c-scroll" id="rules-table" data-keys>
-          <table class="c-table" style="min-width: 780px">
-            <colgroup><col style="width: 34px"><col style="width: 86px"><col style="width: 58px"><col><col style="width: 104px"><col style="width: 116px"><col><col style="width: 70px"><col style="width: 46px"></colgroup>
-            <thead><tr><th class="c-right">#</th><th>Action</th><th>Proto</th><th>Source</th><th>Dest port</th><th>Limit</th><th>Note</th><th class="c-right" title="Only what the policy counts with a count statement: fd reports no hits per rule">Hits</th><th class="c-right">Line</th></tr></thead>
+        <div class="c-scroll" id="rules-table" data-keys data-select="{{ select }}">
+          <table class="c-table" style="min-width: 806px">
+            <colgroup>{% if may_change %}<col style="width: 26px">{% endif %}<col style="width: 34px"><col style="width: 86px"><col style="width: 58px"><col><col style="width: 104px"><col style="width: 116px"><col><col style="width: 70px"><col style="width: 46px"></colgroup>
+            <thead><tr>{% if may_change %}<th><span class="c-visually-hidden">Move</span></th>{% endif %}<th class="c-right">#</th><th>Action</th><th>Proto</th><th>Source</th><th>Dest port</th><th>Limit</th><th>Note</th><th class="c-right" title="Only what the policy counts with a count statement: fd reports no hits per rule">Hits</th><th class="c-right">Line</th></tr></thead>
             <tbody>
 {% for r in z.rows %}
-              <tr data-row="{{ r.index }}" data-line="{{ r.line }}" data-editable="{{ r.editable }}" data-default="{{ r.is_default }}" data-up="{{ r.can_up }}" data-down="{{ r.can_down }}" data-text="{{ r.text }}" data-comment="{{ r.comment }}" data-rule="{{ r.rule_json }}">
+              <tr data-row="{{ r.index }}" data-line="{{ r.line }}" data-editable="{{ r.editable }}" data-default="{{ r.is_default }}" data-up="{{ r.can_up }}" data-down="{{ r.can_down }}" data-text="{{ r.text }}" data-comment="{{ r.comment }}" data-rule="{{ r.rule_json }}"{% if z.moved == r.index %} data-moved="true"{% endif %}>
+{% if may_change %}
+                <td>{% if r.is_default %}<span class="c-grip" aria-disabled="true" title="The zone's default stays last: nothing after it would ever be reached, so it does not move and nothing moves below it"><svg viewBox="0 0 10 14" aria-hidden="true"><circle cx="2" cy="2" r="1.4"/><circle cx="8" cy="2" r="1.4"/><circle cx="2" cy="7" r="1.4"/><circle cx="8" cy="7" r="1.4"/><circle cx="2" cy="12" r="1.4"/><circle cx="8" cy="12" r="1.4"/></svg></span>{% else %}<button type="button" class="c-grip" data-grip aria-pressed="false" aria-label="Move rule {{ r.index }}: {{ r.text }}" title="Drag to reorder. Or focus, Space to pick up, arrows to move, Space to drop, Esc to cancel"><svg viewBox="0 0 10 14" aria-hidden="true"><circle cx="2" cy="2" r="1.4"/><circle cx="8" cy="2" r="1.4"/><circle cx="2" cy="7" r="1.4"/><circle cx="8" cy="7" r="1.4"/><circle cx="2" cy="12" r="1.4"/><circle cx="8" cy="12" r="1.4"/></svg></button>{% endif %}</td>
+{% endif %}
                 <td class="c-right c-dim">{{ r.index }}</td>
                 <td><span class="c-pill" data-state="{% if r.action == "allow" %}good{% else if r.action == "drop" or r.is_default %}bad{% else %}info{% endif %}">{{ r.action }}</span></td>
 {% if r.editable %}
@@ -48,6 +51,24 @@
 {% endfor %}
             </tbody>
           </table>
+          <div class="c-visually-hidden" id="rules-live" aria-live="assertive"></div>
+{% if z.move_note != "" %}
+          <div class="c-panel-foot c-panel-foot-wrap" id="move-note" data-state="{{ z.move_state }}"><span{% if z.move_state == "bad" %} class="c-bad"{% endif %}>{{ z.move_note }}</span>{% if z.move_state == "bad" %}<a href="/policy/review">See the tests</a>{% endif %}</div>
+{% endif %}
+          <div class="c-panel-foot c-panel-foot-wrap" id="zone-observing" data-post-scope>
+            <span>Drop events: <b data-observing="drop_events">{% if z.drop_events %}recorded{% else %}off{% endif %}</b></span>
+{% if may_change and z.observable and not z.drop_events %}
+            <button type="button" class="c-btn c-btn-sm" data-post="/policy/rules/edit" data-body='{"op": "observe", "zone": "{{ z.zone }}", "what": "drop_events"}' title="Writes drop_events into zone {{ z.zone }}'s declaration in your candidate">Turn on drop events for this zone</button>
+{% endif %}
+            <span>Allowed and dropped: <b data-observing="stats">{% if z.stats %}counted{% else %}not counting{% endif %}</b></span>
+{% if may_change and z.observable and not z.stats %}
+            <button type="button" class="c-btn c-btn-sm" data-post="/policy/rules/edit" data-body='{"op": "observe", "zone": "{{ z.zone }}", "what": "stats"}' title="Writes stats = on into zone {{ z.zone }}'s declaration in your candidate">Count them for this zone</button>
+{% endif %}
+{% if not z.observable %}
+            <span class="c-muted">the zone's declaration is the editor's</span>
+{% endif %}
+            <span class="c-error" data-error hidden></span>
+          </div>
 {% if length(other_blocks) > 0 %}
           <div class="c-panel-foot c-foot-sticky">Not edited here:{% for b in other_blocks %} <a href="/policy/editor?line={{ b.line }}">{{ b.header }}</a>{% endfor %} (open in the editor)</div>
 {% endif %}
@@ -73,13 +94,11 @@
             <label class="c-fld" id="f-ports"><span>Destination port(s)</span>
               <input name="ports" spellcheck="false" placeholder="443, or 80, 443"></label>
             <label class="c-fld"><span>Source</span>
-              <select name="src_kind"><option value="any">any</option><option value="address">address or prefix</option>{% if length(tables) > 0 %}<option value="table">in a table</option>{% endif %}</select></label>
+              <select name="src_kind"><option value="any">any</option><option value="address">address or prefix</option><option value="table">in a table</option></select></label>
             <label class="c-fld" id="f-src" hidden><span>Source address</span>
               <input name="src" spellcheck="false" placeholder="203.0.113.0/24"></label>
-{% if length(tables) > 0 %}
             <label class="c-fld" id="f-src-table" hidden><span>Table</span>
-              <select name="src_table">{% for t in tables %}<option value="{{ t }}">{{ t }}</option>{% endfor %}</select></label>
-{% endif %}
+              <select name="src_table" data-kinds="{{ kinds_json }}">{% for t in tables %}<option value="{{ t }}">{{ t }}</option>{% endfor %}<option value="__new__">new table&#8230;</option></select></label>
             <label class="c-fld"><span>Destination address</span>
               <input name="dst" spellcheck="false" placeholder="any"></label>
             <label class="c-fld" id="f-limit"><span>Only above, per source and second</span>

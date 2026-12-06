@@ -8,7 +8,7 @@
   <span class="c-toolbar-right">
 {% if unconfirmed and may_change %}
     <button type="button" class="c-btn" data-post="/policy/extend" data-body="{&quot;minutes&quot;: 5}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#clock"/></svg>Extend 5 min</button>
-    <button type="button" class="c-btn" data-post="/policy/revert" data-confirm="Put the previous policy back now?"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#undo"/></svg>Revert now</button>
+    <button type="button" class="c-btn" data-post="/policy/revert" data-confirm="Put the previous policy back now?" data-confirm-effect="fd loads the policy that was running before this change, at once, and the policy file is put back to match. The change is recorded as reverted." data-confirm-ok="Revert now" data-confirm-kind="immediate"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#undo"/></svg>Revert now</button>
     <button type="button" class="c-btn c-btn-solid c-btn-amber" id="confirm-button" data-post="/policy/confirm"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Confirm</button>
 {% endif %}
     <a class="c-btn" href="/policy/changes">All changes</a>

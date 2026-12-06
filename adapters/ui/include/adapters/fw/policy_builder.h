@@ -109,6 +109,41 @@ auto MoveRule(std::string_view document, const std::string& zone,
               int index, int delta)
     -> std::expected<BuilderEdit, std::string>;
 
+/// Move statement `index` of `zone` to position `to` (both 1-based, `to`
+/// as the statement is numbered afterwards), with the comment directly
+/// above it. Everything else keeps its place and its text: the result
+/// is what `to - index` single moves give. `summary` is empty and the
+/// document unchanged when `to == index`: a drop where it was picked up
+/// is no edit.
+auto MoveRuleTo(std::string_view document, const std::string& zone,
+                int index, int to)
+    -> std::expected<BuilderEdit, std::string>;
+
+/// What a zone's declaration says about observing it.
+struct ZoneObserving {
+  /// The zone is declared in this document.
+  bool declared = false;
+  /// The declaration is one line the builder can rewrite.
+  bool editable = false;
+  /// `drop_events` is there and not `off`.
+  bool drop_events = false;
+  /// `stats = on`.
+  bool stats = false;
+};
+
+/// Read `zone`'s declaration (`zone <name> = [...] { ... }`).
+auto ReadZoneObserving(std::string_view document, const std::string& zone)
+    -> ZoneObserving;
+
+/// Turn on `what` ("drop_events" or "stats") in `zone`'s declaration.
+/// `drop_events` takes the rate another zone of the document already
+/// names, because the compiler wants one rate for the box, and `on`
+/// otherwise. Refused for a declaration spread over several lines:
+/// that one is the editor's.
+auto ObserveZone(std::string_view document, const std::string& zone,
+                 const std::string& what)
+    -> std::expected<BuilderEdit, std::string>;
+
 /// The document as the Rules page shows it: per `@xdp` zone its
 /// statements in order, each with its FWL, whether the form can hold
 /// it, the form's values when it can, and its comment.

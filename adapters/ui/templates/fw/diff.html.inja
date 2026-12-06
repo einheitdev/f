@@ -6,7 +6,7 @@
 {% if r.kind == "gap" %}
   <div class="c-diff-row" data-kind="gap"><span class="c-diff-no"></span><span class="c-diff-sign"></span><span class="c-diff-text">&#8943;</span></div>
 {% else %}
-  <div class="c-diff-row" data-kind="{{ r.kind }}"><span class="c-diff-no">{% if r.kind == "add" %}{{ r.b }}{% else %}{{ r.a }}{% endif %}</span><span class="c-diff-sign">{% if r.kind == "add" %}+{% else if r.kind == "del" %}&#8722;{% endif %}</span><span class="c-diff-text" data-fwl>{{ r.text }}</span></div>
+  <div class="c-diff-row" data-kind="{{ r.kind }}"{% if existsIn(r, "moved") %}{% if r.moved %} data-moved="true" title="{% if r.kind == "add" %}Moved here: the same line is taken out elsewhere in this diff{% else %}Moved from here: the same line is put in elsewhere in this diff{% endif %}"{% endif %}{% endif %}><span class="c-diff-no">{% if r.kind == "add" %}{{ r.b }}{% else %}{{ r.a }}{% endif %}</span><span class="c-diff-sign">{% if existsIn(r, "moved") and r.moved %}{% if r.kind == "add" %}&#8627;{% else %}&#8626;{% endif %}{% else if r.kind == "add" %}+{% else if r.kind == "del" %}&#8722;{% endif %}</span><span class="c-diff-text" data-fwl>{{ r.text }}</span></div>
 {% endif %}
 {% endfor %}
 </div>

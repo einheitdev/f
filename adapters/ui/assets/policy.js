@@ -76,9 +76,12 @@
     if (prefilled || !form || form.dataset.hasPrefill !== 'true') return null;
     try {
       var p = JSON.parse(form.dataset.prefill);
+      // A table just made for this rule: a drop of whatever is in it.
+      if (p.src_table && !p.action) p.action = 'drop';
       if (!p.action) return null;
       if (!p.proto) p.proto = 'any';
       p.src_kind = p.src ? 'address' : 'any';
+      if (p.src_table) { p.src_kind = 'table'; p.src = p.src_table; }
       return p;
     } catch (e) { return null; }
   }
@@ -161,6 +164,45 @@
     });
   }
 
+  // "new table..." in the rule's table list: declare one in the same
+  // candidate, and come back to the rule with it chosen.
+  function initNewTable() {
+    var select = field('src_table');
+    if (!select || !window.Tables) return;
+    // With no table declared the only choice is to make one.
+    var offer = function () {
+      if (select.value !== '__new__' ||
+          field('src_kind').value !== 'table') {
+        return;
+      }
+      var names = $$('option', select).map(function (o) { return o.value; });
+      var kinds = [];
+      try { kinds = JSON.parse(select.dataset.kinds); } catch (e) {
+        kinds = [];
+      }
+      kinds = kinds.filter(function (k) { return k.by_rules; });
+      window.Tables.create(kinds, names).then(function (done) {
+        if (!done) {
+          select.value = select.options[0].value;
+          if (select.value === '__new__') field('src_kind').value = 'any';
+          sync();
+          preview();
+          return;
+        }
+        var v = values();
+        location.href = '/policy/rules?zone=' +
+            encodeURIComponent(form.dataset.zone) +
+            '&src_table=' + encodeURIComponent(done.name) +
+            '&action=' + encodeURIComponent(v.action || 'drop') +
+            '&proto=' + encodeURIComponent(v.proto || 'any') +
+            '&ports=' + encodeURIComponent(v.ports || '') +
+            '&comment=' + encodeURIComponent(v.comment || '');
+      });
+    };
+    select.addEventListener('change', offer);
+    field('src_kind').addEventListener('change', offer);
+  }
+
   function initBuilder() {
     if (!table) return;
     doc.addEventListener('console:row', function (e) {
@@ -176,8 +218,16 @@
         b.addEventListener('click', function () {
           var op = b.dataset.op;
           if (op === 'new') { clearSelection(); setMode(null); return; }
-          if (op === 'remove' &&
-              !window.confirm('Remove this statement from the candidate?')) {
+          if (op === 'remove') {
+            window.Console.ask({
+              title: 'Remove rule ' + selected.dataset.row + '?',
+              text: selected.dataset.text,
+              effect: 'The statement is taken out of your candidate, with ' +
+                      'the comment above it. Nothing changes on the box ' +
+                      'until the candidate is reviewed and applied.',
+              kind: 'danger',
+              ok: 'Remove',
+            }).then(function (yes) { if (yes) send(op); });
             return;
           }
           send(op);
@@ -204,6 +254,214 @@
     delete table.dataset.selected;
   }
 
+  // ---- reordering by drag and drop ----------------------------------------
+
+  // A rule is carried by its grip: with the pointer (mouse, pen or
+  // touch) or from the keyboard (Space picks up, arrows move, Space
+  // drops, Esc cancels). Where it would land is a line between two
+  // rows; dropping sends one edit, `move`, and the server moves the
+  // statement with its comments and nothing else.
+  function initDrag() {
+    if (!table || !form) return;
+    var live = $('#rules-live');
+    var drag = null;
+
+    function say(text) { if (live) live.textContent = text; }
+    function rows() {
+      return $$('tr[data-row]', table).filter(function (r) {
+        return $('[data-grip]', r);
+      });
+    }
+    // The position the rule would have if dropped into slot `s`
+    // (before the row now numbered s; count + 1 is after the last).
+    function positionOf(slot) {
+      return slot > drag.from ? slot - 1 : slot;
+    }
+    function slotOf(position) {
+      return position > drag.from ? position + 1 : position;
+    }
+
+    function showLine() {
+      var list = rows();
+      var slot = slotOf(drag.to);
+      var box = table.getBoundingClientRect();
+      var y = slot <= list.length
+          ? list[slot - 1].getBoundingClientRect().top
+          : list[list.length - 1].getBoundingClientRect().bottom;
+      drag.line.style.top = (y - box.top + table.scrollTop) + 'px';
+      drag.line.hidden = drag.to === drag.from;
+      drag.line.dataset.to = drag.to;
+    }
+
+    function start(row, how) {
+      table.style.position = 'relative';
+      var line = doc.createElement('div');
+      line.className = 'c-drop-line';
+      table.appendChild(line);
+      drag = {
+        row: row, how: how, line: line, ghost: null, raf: 0, y: 0,
+        from: parseInt(row.dataset.row, 10),
+        to: parseInt(row.dataset.row, 10),
+        count: rows().length,
+        grip: $('[data-grip]', row),
+      };
+      row.dataset.dragging = 'true';
+      drag.grip.setAttribute('aria-pressed', 'true');
+      doc.body.dataset.dragging = how === 'pointer' ? 'true' : 'false';
+      showLine();
+      say('Picked up rule ' + drag.from + ' of ' + drag.count + '. ' +
+          (how === 'keys' ? 'Arrows move it, Space drops it, Escape ' +
+                            'cancels.' : ''));
+    }
+
+    function stop() {
+      if (!drag) return;
+      if (drag.raf) cancelAnimationFrame(drag.raf);
+      drag.line.remove();
+      if (drag.ghost) drag.ghost.remove();
+      delete drag.row.dataset.dragging;
+      drag.grip.setAttribute('aria-pressed', 'false');
+      delete doc.body.dataset.dragging;
+      drag = null;
+    }
+
+    function cancel() {
+      if (!drag) return;
+      var from = drag.from;
+      stop();
+      say('Cancelled. Rule ' + from + ' stays where it was.');
+    }
+
+    function drop() {
+      if (!drag) return;
+      var from = drag.from, to = drag.to, grip = drag.grip;
+      stop();
+      if (to === from) {
+        say('Rule ' + from + ' dropped where it was. Nothing changed.');
+        return;
+      }
+      say('Rule ' + from + ' dropped at position ' + to + '.');
+      var err = $('[data-error]', form);
+      window.Console.postJson('/policy/rules/edit', {
+        op: 'move', zone: form.dataset.zone, index: from, to: to,
+      }).then(function (j) {
+        if (j.ok) { location.href = j.next || location.href; return; }
+        say('The rule was not moved: ' + j.error);
+        if (err) { err.textContent = j.error; err.hidden = false; }
+        grip.focus();
+      });
+    }
+
+    function moveTo(position) {
+      drag.to = Math.max(1, Math.min(drag.count, position));
+      showLine();
+    }
+
+    // The slot under the pointer: before the first row whose middle
+    // is below it.
+    function follow() {
+      var list = rows();
+      var slot = list.length + 1;
+      for (var i = 0; i < list.length; i++) {
+        var r = list[i].getBoundingClientRect();
+        if (drag.y < r.top + r.height / 2) { slot = i + 1; break; }
+      }
+      moveTo(positionOf(slot));
+    }
+
+    // Near the panel's edges the list scrolls under the pointer.
+    function autoScroll() {
+      if (!drag || drag.how !== 'pointer') return;
+      var box = table.getBoundingClientRect();
+      var edge = 36;
+      var step = 0;
+      if (drag.y < box.top + edge) {
+        step = -Math.ceil((box.top + edge - drag.y) / 4);
+      } else if (drag.y > box.bottom - edge) {
+        step = Math.ceil((drag.y - (box.bottom - edge)) / 4);
+      }
+      if (step) {
+        var before = table.scrollTop;
+        table.scrollTop += Math.max(-16, Math.min(16, step));
+        if (table.scrollTop !== before) follow();
+      }
+      drag.raf = requestAnimationFrame(autoScroll);
+    }
+
+    table.addEventListener('pointerdown', function (e) {
+      var grip = e.target.closest('[data-grip]');
+      if (!grip || e.button !== 0 || drag) return;
+      e.preventDefault();
+      grip.focus();
+      grip.setPointerCapture(e.pointerId);
+      start(grip.closest('tr'), 'pointer');
+      drag.pointer = e.pointerId;
+      drag.y = e.clientY;
+      var ghost = doc.createElement('div');
+      ghost.className = 'c-drag-ghost';
+      ghost.textContent = drag.from + '  ' + drag.row.dataset.text;
+      doc.body.appendChild(ghost);
+      drag.ghost = ghost;
+      ghost.style.left = (e.clientX + 14) + 'px';
+      ghost.style.top = (e.clientY + 10) + 'px';
+      drag.raf = requestAnimationFrame(autoScroll);
+    });
+    table.addEventListener('pointermove', function (e) {
+      if (!drag || drag.how !== 'pointer' || e.pointerId !== drag.pointer) {
+        return;
+      }
+      drag.y = e.clientY;
+      drag.ghost.style.left = (e.clientX + 14) + 'px';
+      drag.ghost.style.top = (e.clientY + 10) + 'px';
+      follow();
+    });
+    table.addEventListener('pointerup', function (e) {
+      if (drag && drag.how === 'pointer' && e.pointerId === drag.pointer) {
+        drop();
+      }
+    });
+    table.addEventListener('pointercancel', function (e) {
+      if (drag && drag.how === 'pointer' && e.pointerId === drag.pointer) {
+        cancel();
+      }
+    });
+    // Esc cancels whichever way the rule is being carried; the keys
+    // that move it are the grip's own while it is.
+    doc.addEventListener('keydown', function (e) {
+      var grip = e.target.closest ? e.target.closest('[data-grip]') : null;
+      if (drag && e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        cancel();
+        return;
+      }
+      if (!grip || e.altKey || e.ctrlKey || e.metaKey) return;
+      if (e.key === ' ' || e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (drag) { drop(); } else { start(grip.closest('tr'), 'keys'); }
+        return;
+      }
+      if (!drag || drag.how !== 'keys') return;
+      if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        e.stopPropagation();
+        moveTo(drag.to + (e.key === 'ArrowUp' ? -1 : 1));
+        say('Position ' + drag.to + ' of ' + drag.count + '.');
+        var list = rows();
+        list[drag.to - 1].scrollIntoView({ block: 'nearest' });
+      }
+    }, true);
+    // A grip that loses the focus while carrying by keyboard lets go.
+    table.addEventListener('focusout', function (e) {
+      if (drag && drag.how === 'keys' && e.target === drag.grip) cancel();
+    });
+    // For the end-to-end test: where the rule being carried would land.
+    window.rulesDrag = function () {
+      return drag ? { from: drag.from, to: drag.to } : null;
+    };
+  }
+
   // A change that is waiting counts down between the server's answers.
   function initCountdown() {
     var el = $('[data-deadline]');
@@ -223,6 +481,14 @@
 
   function init() {
     initBuilder();
+    initNewTable();
+    initDrag();
+    // A link from elsewhere to one rule (Tables, "used by") selects it.
+    if (table && table.dataset.select) {
+      var wanted = $('tr[data-row="' +
+                     parseInt(table.dataset.select, 10) + '"]', table);
+      if (wanted) wanted.click();
+    }
     initCountdown();
     setInterval(repaint, 1000);
   }

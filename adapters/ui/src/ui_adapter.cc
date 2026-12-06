@@ -74,6 +74,7 @@
 #include "adapters/fw/console.h"
 #include "adapters/fw/policy_builder.h"
 #include "adapters/fw/policy_change.h"
+#include "adapters/fw/policy_tables.h"
 #include "adapters/fw/views.h"
 #include "f/control_socket.h"
 #include "f/protocol.h"
@@ -81,6 +82,12 @@
 
 namespace einheit::adapters::fw {
 namespace {
+
+// What "Revert now" does, as its dialog says it.
+constexpr const char* kRevertEffect =
+    "fd loads the policy that was running before this change, at once, "
+    "and the policy file is put back to match. The change is recorded "
+    "as reverted.";
 
 using json = nlohmann::json;
 
@@ -571,6 +578,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
          "activity"},
         {"/traffic/nat", "NAT", "traffic.nat", "shuffle"},
         {"/policy/rules", "Rules", "policy.rules", "shield"},
+        {"/policy/tables", "Tables", "policy.tables", "shield"},
         {"/policy/editor", "Editor", "policy.editor", "shield"},
         {"/policy/changes", "Changes", "policy.changes", "shield"},
         {"/policy", "Loaded policy", "policy.loaded", "shield"},
@@ -746,7 +754,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     ([eng, this](const crow::request& req) {
       return Page(*eng, req, "fw/rules", RulesData(req), "Rules",
                   "policy.rules", "policy", {"box", "policy", "rules"},
-                  {"/brand/fwl.js", "/brand/policy.js"});
+                  {"/brand/fwl.js", "/brand/policy.js", "/brand/tables.js"});
     });
     CROW_ROUTE(app, "/policy/rules/preview")
         .methods(crow::HTTPMethod::Post)(
@@ -762,6 +770,22 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
             [this](const crow::request& req) {
               return EditRules(req);
             });
+
+    // -- Policy: tables --
+    CROW_ROUTE(app, "/policy/tables")
+    ([eng, this](const crow::request& req) {
+      return Page(*eng, req, "fw/tables", TablesData(req), "Tables",
+                  "policy.tables", "policy", {"box", "policy", "tables"},
+                  {"/brand/fwl.js", "/brand/policy.js", "/brand/tables.js"});
+    });
+    // A declaration is policy: an edit of the candidate.
+    CROW_ROUTE(app, "/policy/tables/declare")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) { return DeclareTable(req); });
+    // Entries are data on the running policy: fd writes them at once.
+    CROW_ROUTE(app, "/policy/tables/entries")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) { return WriteEntries(req); });
 
     // -- Policy: the editor --
     CROW_ROUTE(app, "/policy/editor")
@@ -1251,7 +1275,10 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               {"body", "{}"}, {"solid", true}, {"confirm", ""}},
              {{"label", "Revert now"}, {"post", "/policy/revert"},
               {"body", "{}"}, {"solid", false},
-              {"confirm", "Put the previous policy back now?"}},
+              {"confirm", "Put the previous policy back now?"},
+              {"confirm_effect", kRevertEffect},
+              {"confirm_ok", "Revert now"},
+              {"confirm_kind", "immediate"}},
              {{"label", "Extend 5 min"}, {"post", "/policy/extend"},
               {"body", R"({"minutes": 5})"}, {"solid", false},
               {"confirm", ""}}});
@@ -1397,22 +1424,81 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         row["rule_json"] = r.dump();
       }
       z["count"] = z["rows"].size();
+      z["moved"] = 0;
+      z["move_note"] = "";
+      z["move_state"] = "";
+      // What the candidate's declaration of the zone asks to observe.
+      const auto obs = ReadZoneObserving(text, zone);
+      z["observable"] = obs.editable;
+      z["drop_events"] = obs.drop_events;
+      z["stats"] = obs.stats;
     }
     for (auto& z : view["zones"]) {
       z["selected"] = z.value("zone", "") == selected;
+    }
+    // After a move: first match decides, so say at the rule what the
+    // policy's tests make of the new order. The pipeline runs them
+    // again before anything is applied.
+    const int moved = std::atoi(Param(req, "moved").c_str());
+    if (moved > 0) {
+      const auto test = changes_.Test(who.user);
+      const auto state = test.value("state", "none");
+      std::string note, note_state = "ok";
+      if (state == "fail" || state == "error") {
+        std::string failing;
+        int n = 0;
+        for (const auto& c : test.value("cases", json::array())) {
+          if (c.value("pass", true)) continue;
+          ++n;
+          if (n <= 3) {
+            failing += (failing.empty() ? "" : ", ") +
+                       c.value("name", c.value("file", std::string("?")));
+          }
+        }
+        note_state = "bad";
+        note = n > 0 ? std::format(
+                           "After moving rule {}, {} of {} test(s) fail: "
+                           "{}{}. The first rule that matches decides, and "
+                           "the new order changed what decides for them. "
+                           "It cannot be applied like this.",
+                           moved, n, test.value("total", 0), failing,
+                           n > 3 ? ", ..." : "")
+                     : std::format(
+                           "After moving rule {}, fwl test did not run "
+                           "through. It cannot be applied like this.",
+                           moved);
+      } else if (state == "pass") {
+        note = std::format(
+            "Rule {} moved. fwl test: {} of {} pass with the new order.",
+            moved, test.value("passed", 0), test.value("total", 0));
+      } else {
+        note = std::format(
+            "Rule {} moved. The policy has no tests to say whether the "
+            "new order decides anything differently.", moved);
+      }
+      for (auto& z : view["zones"]) {
+        if (!z.value("selected", false)) continue;
+        z["moved"] = moved;
+        z["move_note"] = note;
+        z["move_state"] = note_state;
+      }
     }
     data["zones"] = view["zones"];
     data["other_blocks"] = view["other_blocks"];
     data["zone"] = selected;
     data["tables"] = DeclaredNames(text)["tables"];
     // "Allow this" from a drop arrives as a filled-in form.
+    data["kinds_json"] = TableKinds().dump();
+    data["select"] = Param(req, "select");
     data["prefill"] = json{{"action", Param(req, "action")},
+                           {"src_table", Param(req, "src_table")},
                            {"proto", Param(req, "proto")},
                            {"src", Param(req, "src")},
                            {"ports", Param(req, "ports")},
                            {"comment", Param(req, "comment")}}
                           .dump();
-    data["has_prefill"] = !Param(req, "action").empty();
+    data["has_prefill"] = !Param(req, "action").empty() ||
+                          !Param(req, "src_table").empty();
     return data;
   }
 
@@ -1439,12 +1525,418 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       edit = RemoveRule(text, zone, IntField(body, "index"));
     } else if (op == "up" || op == "down") {
       edit = MoveRule(text, zone, IntField(body, "index"),
-                      op == "up" ? -1 : 1);
+                      op == "up" ? -1 : 1);    } else if (op == "move") {
+      const int to = IntField(body, "to");
+      edit = MoveRuleTo(text, zone, IntField(body, "index"), to);
+      // Dropped where it was picked up: nothing to save or record.
+      if (edit && edit->summary.empty()) {
+        return Done("/policy/rules?zone=" + zone);
+      }
+      if (edit) {
+        const auto saved = changes_.Save(who, edit->document, edit->summary);
+        if (!saved) return Failed(saved.error());
+        return Done(std::format("/policy/rules?zone={}&moved={}", zone, to));
+      }
+    } else if (op == "observe") {
+      // drop_events or stats into the zone's declaration: a change
+      // like any other, through the candidate and the pipeline.
+      edit = ObserveZone(text, zone, Field(body, "what"));
     }
     if (!edit) return Failed(edit.error());
     const auto saved = changes_.Save(who, edit->document, edit->summary);
     if (!saved) return Failed(saved.error());
     return Done("/policy/rules?zone=" + zone);
+  }
+
+  /// The table kinds the compiler has, as the vocabulary generated
+  /// from fwl lists them.
+  auto TableKinds() -> json {
+    const auto vocab = Vocabulary("");
+    const auto it = vocab.find("table_kinds");
+    return it != vocab.end() && it->is_array() ? *it : json::array();
+  }
+
+  auto TableKindNames() -> std::vector<std::string> {
+    std::vector<std::string> out;
+    for (const auto& k : TableKinds()) out.push_back(k.value("name", ""));
+    return out;
+  }
+
+  /// fd's row for one table of the running policy, or null.
+  auto LoadedTable(const std::string& name, bool with_entries) -> json {
+    const auto reply = AskDaemon(
+        cfg_.fd_socket, f::Cmd::kTableList,
+        with_entries ? json{{"table", name}}.dump() : std::string(), 3000);
+    if (!reply.ok || !reply.body.is_object()) return nullptr;
+    if (with_entries) {
+      return reply.body.contains("error") ? json(nullptr) : reply.body;
+    }
+    for (const auto& t : reply.body.value("tables", json::array())) {
+      if (t.value("name", "") == name) return t;
+    }
+    return nullptr;
+  }
+
+  /// Where a line that names a table is shown: the builder for a rule
+  /// of an @xdp zone, the editor for anything else.
+  static auto RefJson(const TableRef& r, const json& view) -> json {
+    std::string href = std::format("/policy/editor?line={}", r.line);
+    std::string where = r.block.empty() ? std::string("declaration")
+                                        : r.block;
+    for (const auto& z : view.value("zones", json::array())) {
+      if (z.value("zone", "") != r.zone || !r.block.starts_with("@xdp")) {
+        continue;
+      }
+      for (const auto& row : z.value("rows", json::array())) {
+        if (row.value("line", 0) != r.line) continue;
+        href = std::format("/policy/rules?zone={}&select={}", r.zone,
+                           row.value("index", 0));
+        where = std::format("{} rule {}", r.zone, row.value("index", 0));
+      }
+    }
+    return {{"href", href}, {"where", where}, {"line", r.line},
+            {"text", r.text}, {"writes", r.writes}};
+  }
+
+  auto TablesData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    const auto text = changes_.Text(who.user);
+    auto data = PolicyCommon(req);
+    const auto view = BuilderView(text);
+    const auto declared = ReadTables(text);
+    const auto listed =
+        AskDaemon(cfg_.fd_socket, f::Cmd::kTableList, {}, 3000);
+    const bool fd_up = listed.ok && listed.body.is_object();
+    json loaded = fd_up ? listed.body.value("tables", json::array())
+                        : json::array();
+    const bool dirty =
+        data["candidate"].value("exists", false) &&
+        data["candidate"].value("dirty", false);
+    auto loaded_row = [&](const std::string& name) -> json {
+      for (const auto& t : loaded) {
+        if (t.value("name", "") == name) return t;
+      }
+      return nullptr;
+    };
+    const auto want = Param(req, "table");
+    std::string selected;
+    json rows = json::array();
+    auto add_row = [&](const std::string& name, const TableDecl* d,
+                       const json& l) {
+      const bool is_loaded = l.is_object();
+      const bool learned =
+          is_loaded ? l.value("lifetime", "") == "learned"
+                    : (d != nullptr && !d->ttl.empty());
+      const auto kind = d != nullptr ? d->kind : l.value("kind", "");
+      const auto max = d != nullptr && !d->max.empty()
+                           ? d->max
+                           : std::to_string(l.value("max", uint64_t{0}));
+      const auto source = d != nullptr ? d->source : l.value("source", "");
+      const bool writable =
+          d != nullptr ? d->writable : l.value("writable", false);
+      std::string state = "loaded", state_text = "loaded";
+      if (d == nullptr) {
+        state = "deleted";
+        state_text = "deleted in your candidate";
+      } else if (!is_loaded) {
+        state = "new";
+        state_text = fd_up ? (dirty ? "in your candidate, not applied"
+                                    : "declared, not loaded")
+                           : "fd is not answering";
+      } else if (d->kind != l.value("kind", "") ||
+                 d->max != std::to_string(l.value("max", uint64_t{0})) ||
+                 (learned &&
+                  d->ttl != std::to_string(l.value("ttl_s", uint64_t{0}))) ||
+                 (!learned && d->source != l.value("source", ""))) {
+        state = "changed";
+        state_text = "changed in your candidate";
+      }
+      int reads = 0, writes = 0;
+      for (const auto& r : TableReferences(text, name)) {
+        (r.writes ? writes : reads)++;
+      }
+      const auto feed =
+          d != nullptr && !d->alias_of.empty()
+              ? "another name for " + d->alias_of
+              : learned ? std::string("learned: written by remember rules")
+                        : writable ? "by hand and from " + source
+                                   : "fed from " + source;
+      if (selected.empty() || name == want) selected = name;
+      rows.push_back(
+          {{"name", name},
+           {"kind", kind},
+           {"max", max},
+           {"ttl", learned ? (d != nullptr ? d->ttl
+                                           : std::to_string(l.value(
+                                                 "ttl_s", uint64_t{0}))) +
+                                 " s"
+                           : std::string("\u2013")},
+           {"feed", feed},
+           {"learned", learned},
+           {"writable", writable},
+           {"entries", is_loaded && l.contains("count")
+                           ? FormatCount(l.value("count", uint64_t{0}))
+                           : std::string("\u2013")},
+           {"reads", reads},
+           {"writes", writes},
+           {"state", state},
+           {"state_text", state_text},
+           {"loaded", is_loaded},
+           {"last", is_loaded && l.value("last_write", int64_t{0}) > 0
+                        ? std::format("{} at {}", l.value("last_op", "write"),
+                                      TimeOfDay(l.value("last_write",
+                                                        int64_t{0})))
+                        : is_loaded && l.value("loaded_at", int64_t{0}) > 0
+                              ? "loaded at " + TimeOfDay(l.value(
+                                                   "loaded_at", int64_t{0}))
+                              : std::string("\u2013")}});
+    };
+    for (const auto& d : declared) add_row(d.name, &d, loaded_row(d.name));
+    for (const auto& l : loaded) {
+      const auto name = l.value("name", "");
+      const bool still = std::any_of(
+          declared.begin(), declared.end(),
+          [&](const auto& d) { return d.name == name; });
+      if (!still) add_row(name, nullptr, l);
+    }
+    for (auto& r : rows) r["selected"] = r["name"] == selected;
+    data["tables"] = rows;
+    data["fd_up"] = fd_up;
+    data["fd_error"] = fd_up ? std::string() : listed.error;
+    data["kinds_json"] = TableKinds().dump();
+    json names = json::array();
+    for (const auto& d : declared) names.push_back(d.name);
+    data["names_json"] = names.dump();
+    data["has_selected"] = !selected.empty();
+    if (selected.empty()) return data;
+
+    // ---- the selected table
+    json sel;
+    for (const auto& r : rows) {
+      if (r["name"] == selected) sel = r;
+    }
+    const TableDecl* decl = nullptr;
+    for (const auto& d : declared) {
+      if (d.name == selected) decl = &d;
+    }
+    sel["declared"] = decl != nullptr;
+    sel["editable"] = decl != nullptr && decl->alias_of.empty();
+    sel["simple"] = decl != nullptr && decl->simple;
+    sel["line"] = decl != nullptr ? decl->line : 0;
+    sel["decl_json"] =
+        decl != nullptr
+            ? json{{"name", decl->name}, {"kind", decl->kind},
+                   {"max", decl->max}, {"ttl", decl->ttl},
+                   {"source", decl->source}, {"writable", decl->writable}}
+                  .dump()
+            : std::string("{}");
+    sel["fwl"] = decl != nullptr ? RenderTable(*decl) : std::string();
+    json refs = json::array();
+    for (const auto& r : TableReferences(text, selected)) {
+      refs.push_back(RefJson(r, view));
+    }
+    sel["refs"] = refs;
+    // Entries are the running policy's, whatever the candidate says.
+    const auto q = Param(req, "q");
+    const int page = std::max(1, std::atoi(Param(req, "page").c_str()));
+    constexpr size_t kPage = 100;
+    json entries = json::array();
+    size_t matched = 0, total = 0;
+    bool truncated = false;
+    if (sel.value("loaded", false)) {
+      const auto full = LoadedTable(selected, true);
+      if (full.is_object()) {
+        truncated = full.value("truncated", false);
+        const bool learned = sel.value("learned", false);
+        const auto& list = learned ? full.value("remembered", json::array())
+                                   : full.value("entries", json::array());
+        total = list.size();
+        for (const auto& e : list) {
+          const auto entry = e.is_string() ? e.get<std::string>()
+                                           : e.value("entry", "");
+          if (!q.empty() && entry.find(q) == std::string::npos) continue;
+          ++matched;
+          if (matched <= (static_cast<size_t>(page) - 1) * kPage ||
+              entries.size() >= kPage) {
+            continue;
+          }
+          entries.push_back(
+              {{"entry", entry},
+               {"age", e.is_object()
+                           ? FormatDuration(e.value("age_s", int64_t{0}))
+                           : std::string()},
+               {"left", e.is_object()
+                            ? FormatDuration(e.value("expires_in_s",
+                                                     int64_t{0}))
+                            : std::string()}});
+        }
+      }
+    }
+    const size_t pages = std::max<size_t>(1, (matched + kPage - 1) / kPage);
+    sel["rows"] = entries;
+    sel["q"] = q;
+    sel["matched"] = matched;
+    sel["total"] = total;
+    sel["truncated"] = truncated;
+    sel["page"] = page;
+    sel["pages"] = pages;
+    sel["prev"] = page > 1 ? page - 1 : 0;
+    sel["next"] = static_cast<size_t>(page) < pages ? page + 1 : 0;
+    const bool may = data.value("may_change", false);
+    const bool entries_role = MayChange(who.role);
+    const bool is_loaded = sel.value("loaded", false);
+    sel["can_write"] = entries_role && is_loaded &&
+                       !sel.value("learned", false) &&
+                       sel.value("writable", false);
+    sel["can_forget"] =
+        entries_role && is_loaded && sel.value("learned", false);
+    sel["can_reload"] = entries_role && is_loaded &&
+                        !sel.value("learned", false);
+    sel["can_declare"] = may;
+    sel["why_no_write"] =
+        !is_loaded ? "This table is not in the running policy yet: its "
+                     "entries can be changed once the candidate that "
+                     "declares it is applied."
+        : sel.value("learned", false)
+              ? "Rules write this table (remember). An entry can be "
+                "forgotten before its ttl; none can be added by hand."
+              : !sel.value("writable", false)
+                    ? "This table is fed from its source file only. "
+                      "Declare it writable = true to change entries from "
+                      "here or the CLI; the file is then fd's to rewrite."
+                    : "";
+    data["sel"] = sel;
+    return data;
+  }
+
+  /// Declare, change or delete a table: an edit of the candidate.
+  auto DeclareTable(const crow::request& req) -> crow::response {
+    const auto who = WhoOf(req);
+    if (!MayChange(who.role)) {
+      return Failed("your role may look and may not change anything", 403);
+    }
+    const auto body = BodyJson(req);
+    const auto op = Field(body, "op");
+    const auto text = changes_.Text(who.user);
+    const auto kinds = TableKindNames();
+    const auto decl = TableFromForm(body);
+    std::expected<BuilderEdit, std::string> edit =
+        std::unexpected(std::string("what should be done to the table?"));
+    if (op == "add") {
+      edit = AddTable(text, decl, kinds);
+    } else if (op == "replace") {
+      edit = ReplaceTable(text, decl.name, decl, kinds);
+    } else if (op == "remove") {
+      edit = RemoveTable(text, decl.name);
+    }
+    if (!edit) return Failed(edit.error());
+    if (!edit->summary.empty()) {
+      const auto saved = changes_.Save(who, edit->document, edit->summary);
+      if (!saved) return Failed(saved.error());
+    }
+    return Done(op == "remove" ? std::string("/policy/tables")
+                               : "/policy/tables?table=" + decl.name);
+  }
+
+  /// Add, remove, replace, reload or forget entries: fd does it at
+  /// once, on the running policy. No candidate, no confirm window.
+  auto WriteEntries(const crow::request& req) -> crow::response {
+    const auto who = WhoOf(req);
+    if (!MayChange(who.role)) {
+      return Failed("your role may look and may not change anything", 403);
+    }
+    const auto body = BodyJson(req);
+    const auto op = Field(body, "op");
+    const auto table = Field(body, "table");
+    const auto row = LoadedTable(table, false);
+    if (!row.is_object()) {
+      return Failed(std::format(
+          "table {} is not in the running policy: there is nothing to "
+          "write to until the policy that declares it is applied",
+          table));
+    }
+    const auto kind = row.value("kind", "");
+    const bool learned = row.value("lifetime", "") == "learned";
+    f::Cmd cmd = f::Cmd::kTableAdd;
+    if (op == "add") {
+      cmd = f::Cmd::kTableAdd;
+    } else if (op == "remove") {
+      cmd = f::Cmd::kTableDel;
+    } else if (op == "replace") {
+      cmd = f::Cmd::kTableReplace;
+    } else if (op == "reload") {
+      cmd = f::Cmd::kTableReload;
+    } else if (op == "forget") {
+      cmd = f::Cmd::kTableForget;
+    } else {
+      return Failed("what should be done to the entries?");
+    }
+    if (learned != (op == "forget")) {
+      return Failed(learned ? "rules write this table: an entry can only "
+                              "be forgotten"
+                            : "forgetting is for a table rules write; "
+                              "remove the entry instead");
+    }
+    json parsed = {{"accepted", json::array()}, {"refused", json::array()}};
+    if (op != "reload") {
+      const auto pasted = Field(body, "text");
+      if (pasted.size() > 4 * 1024 * 1024) {
+        return Failed("more than 4 MiB of entries is not a list to paste");
+      }
+      parsed = ParseEntries(kind, pasted);
+      const auto n_refused = parsed["refused"].size();
+      // Replacing with part of a list would delete what the refused
+      // lines were meant to keep: all of it or none.
+      if (op == "replace" && n_refused > 0) {
+        return JsonReply(
+            {{"ok", false},
+             {"error", std::format("{} line(s) are not entries of a {} "
+                                   "table, so nothing was replaced",
+                                   n_refused, kind)},
+             {"refused", parsed["refused"]}});
+      }
+      if (parsed["accepted"].empty() && op != "replace") {
+        return JsonReply(
+            {{"ok", false},
+             {"error", n_refused > 0
+                           ? std::format("none of the {} line(s) is an "
+                                         "entry of a {} table",
+                                         n_refused, kind)
+                           : std::string("there is no entry in that")},
+             {"refused", parsed["refused"]}});
+      }
+    }
+    json payload = {{"table", table}};
+    if (op != "reload") payload["entries"] = parsed["accepted"];
+    if (op == "replace" && Field(body, "force") == "true") {
+      payload["force"] = true;
+    }
+    const auto reply = AskDaemon(cfg_.fd_socket, cmd, payload.dump(), 10000);
+    if (!reply.ok) return Failed(reply.error);
+    if (reply.body.is_object() && reply.body.contains("error")) {
+      return JsonReply({{"ok", false},
+                        {"error", "fd refused: " +
+                                      reply.body.value("error", "")},
+                        {"refused", parsed["refused"]}});
+    }
+    const auto n = parsed["accepted"].size();
+    std::string sample;
+    for (size_t i = 0; i < n && i < 3; ++i) {
+      sample += (sample.empty() ? "" : ", ") +
+                parsed["accepted"][i].get<std::string>();
+    }
+    if (n > 3) sample += ", ...";
+    changes_.Record(
+        who, "table " + op,
+        op == "reload" ? table + ": re-read from its source"
+                       : std::format("{}: {} entr{} ({})", table, n,
+                                     n == 1 ? "y" : "ies", sample));
+    return JsonReply({{"ok", true},
+                      {"op", op},
+                      {"table", table},
+                      {"accepted", n},
+                      {"refused", parsed["refused"]},
+                      {"fd", reply.body}});
   }
 
   auto EditorData(const crow::request& req) -> json {

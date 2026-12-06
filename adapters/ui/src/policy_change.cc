@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <format>
+#include <map>
 #include <fstream>
 #include <sstream>
 #include <utility>
@@ -216,6 +217,29 @@ auto DiffLines(std::string_view a_text, std::string_view b_text, int context)
   }
   while (!out.empty() && out.back().kind == "gap") out.pop_back();
   return out;
+}
+
+auto MarkMoves(json* rows) -> void {
+  if (rows == nullptr || !rows->is_array()) return;
+  // Removed lines by text, each to be claimed by one added line.
+  std::map<std::string, std::vector<size_t>> removed;
+  for (size_t i = 0; i < rows->size(); ++i) {
+    auto& r = (*rows)[i];
+    r["moved"] = false;
+    const auto text = r.value("text", std::string());
+    if (r.value("kind", "") == "del" &&
+        text.find_first_not_of(" \t") != std::string::npos) {
+      removed[text].push_back(i);
+    }
+  }
+  for (auto& r : *rows) {
+    if (r.value("kind", "") != "add") continue;
+    const auto it = removed.find(r.value("text", std::string()));
+    if (it == removed.end() || it->second.empty()) continue;
+    (*rows)[it->second.back()]["moved"] = true;
+    it->second.pop_back();
+    r["moved"] = true;
+  }
 }
 
 auto ParseDiagnostics(std::string_view output) -> json {
@@ -590,7 +614,13 @@ auto PolicyChanges::DiffJson(const std::string& a, const std::string& b) const
     rows.push_back(
         {{"kind", r.kind}, {"a", r.a}, {"b", r.b}, {"text", r.text}});
   }
+  MarkMoves(&rows);
+  int moved = 0;
+  for (const auto& r : rows) {
+    if (r["kind"] == "add" && r["moved"].get<bool>()) ++moved;
+  }
   return {{"rows", std::move(rows)},
+          {"moved", moved},
           {"added", added},
           {"removed", removed},
           {"same", added == 0 && removed == 0}};

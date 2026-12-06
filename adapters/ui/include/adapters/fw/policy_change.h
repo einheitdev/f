@@ -119,6 +119,12 @@ struct DiffRow {
 auto DiffLines(std::string_view a, std::string_view b, int context = 3)
     -> std::vector<DiffRow>;
 
+/// Say which rows of a diff are a line that moved: a removed line whose
+/// text is added again elsewhere, and that addition. Sets `moved` on
+/// every row (true for the pairs, false otherwise); blank lines are
+/// never a move.
+auto MarkMoves(nlohmann::json* rows) -> void;
+
 /// `fwl check`'s output as diagnostics: `{line, col, severity, message,
 /// suggestions: [...]}` per `error: L:C: ...` line. Lines that are not
 /// one are kept as a diagnostic on line 0.

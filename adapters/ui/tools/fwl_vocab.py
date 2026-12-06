@@ -135,6 +135,25 @@ def build(fwl_dir):
   builtins = [{"name": n, "signature": sig, "doc": doc}
               for n, (sig, doc) in sorted(BUILTINS.items())
               if n in grammar]
+  # Tables: the kinds from ast.py, the attributes a declaration may
+  # carry from the parser's own set (read as text: importing the parser
+  # would need its dependencies at build time).
+  parser = (fwl_dir / "parser.py").read_text()
+  attrs = re.search(r"^_TABLE_ATTRS = frozenset\(\s*\{([^}]*)\}", parser,
+                    re.M)
+  required = re.search(r"^_TABLE_REQUIRED = frozenset\(\{([^}]*)\}\)",
+                       parser, re.M)
+  if not attrs or not required:
+    raise SystemExit("fwl_vocab.py: parser.py no longer lists the table "
+                     "attributes as _TABLE_ATTRS and _TABLE_REQUIRED")
+  table_attrs = sorted(re.findall(r'"([a-z_0-9]+)"', attrs.group(1)))
+  table_required = sorted(re.findall(r'"([a-z_0-9]+)"', required.group(1)))
+  table_kinds = [{"name": k, "holds": ast.TABLE_KIND_FAMILY.get(k, k),
+                  "by_rules": k not in ast.TABLE_SERVICE_KINDS and k not in (
+                      getattr(ast, "TABLE_POLICY_KIND", ""),
+                      getattr(ast, "TABLE_FQDN_KIND", ""),
+                      getattr(ast, "TABLE_DNS_KIND", ""))}
+                 for k in ast.TABLE_KINDS]
   version_file = fwl_dir / "VERSION"
   version = version_file.read_text().strip() if version_file.exists() else ""
   return {
@@ -147,6 +166,9 @@ def build(fwl_dir):
       "states": states,
       "rate_limit_per": per,
       "builtins": builtins,
+      "table_kinds": table_kinds,
+      "table_attrs": table_attrs,
+      "table_required": table_required,
   }
 
 def main():

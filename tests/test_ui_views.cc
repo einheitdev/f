@@ -661,4 +661,28 @@ TEST(ConntrackView, AHalfClosedConnectionIsStillALiveOne) {
   EXPECT_EQ(v[3]["state_semantic"], "warn");
 }
 
+TEST(DecorateZones, AZoneThatDoesNotCountSaysSoAndNeverZero) {
+  const auto zones = DecorateZones(json::parse(R"([
+    {"zone": "wan", "interfaces": ["eth0"], "attached": ["eth0"],
+     "attached_count": 1, "xdp_mode": "native", "drop_events": 100,
+     "stats": {"enabled": true,
+               "allowed": {"packets": 1200, "bytes": 9000},
+               "dropped": {"packets": 0, "bytes": 0}}},
+    {"zone": "lan", "interfaces": ["lan0"], "attached": ["lan0"],
+     "attached_count": 1, "xdp_mode": "native", "drop_events": 0,
+     "stats": {"enabled": false}},
+    {"zone": "old", "interfaces": [], "attached": []}
+  ])"));
+  EXPECT_EQ(zones[0]["allowed_str"], "1200");
+  // Counting and none dropped is a zero that was measured.
+  EXPECT_EQ(zones[0]["dropped_str"], "0");
+  EXPECT_EQ(zones[0]["events_str"], "100/s at most");
+  EXPECT_EQ(zones[1]["allowed_str"], "not counting");
+  EXPECT_EQ(zones[1]["dropped_str"], "not counting");
+  EXPECT_EQ(zones[1]["events_str"], "off");
+  // An fd from before the counters: the same words, no zero.
+  EXPECT_EQ(zones[2]["dropped_str"], "not counting");
+  EXPECT_EQ(zones[2]["events_str"], "off");
+}
+
 }  // namespace einheit::adapters::fw

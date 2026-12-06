@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <format>
+#include <regex>
 #include <utility>
 
 #include "f/policy/edit.h"
@@ -677,6 +678,159 @@ auto MoveRule(std::string_view document, const std::string& zone,
       .document = Join(out),
       .summary = std::format("move {} in {}: {}", delta < 0 ? "up" : "down",
                              zone, moved->text)};
+}
+
+auto MoveRuleTo(std::string_view document, const std::string& zone,
+                int index, int to)
+    -> std::expected<BuilderEdit, std::string> {
+  auto where = Locate(document, zone);
+  if (!where) return std::unexpected(where.error());
+  const auto n = static_cast<int>(where->stmts.size());
+  if (index < 1 || index > n) {
+    return std::unexpected(NoSuch(zone, where->stmts.size(), index));
+  }
+  if (to < 1 || to > n) {
+    return std::unexpected(std::format(
+        "zone {} has {} statement(s): there is no position {}", zone, n,
+        to));
+  }
+  const std::string text = where->stmts[static_cast<size_t>(index) - 1]->text;
+  BuilderEdit out{.document = std::string(document), .summary = ""};
+  if (to == index) return out;
+  const int delta = to > index ? 1 : -1;
+  for (int at = index; at != to; at += delta) {
+    auto step = MoveRule(out.document, zone, at, delta);
+    if (!step) return std::unexpected(step.error());
+    out.document = std::move(step->document);
+  }
+  out.summary = std::format("move in {}: rule {} to position {}: {}", zone,
+                            index, to, text);
+  return out;
+}
+
+namespace {
+
+// A zone's declaration on one line: indent, name, port list, the
+// attribute block's inside (if any), and a trailing comment.
+struct ZoneDecl {
+  size_t line = 0;
+  bool found = false;
+  bool whole = false;
+  std::string head;
+  std::string attrs;
+  std::string tail;
+};
+
+auto FindZoneDecl(const std::vector<std::string>& lines,
+                  const std::string& zone) -> ZoneDecl {
+  static const std::regex kStart(R"(^\s*zone\s+([A-Za-z_][A-Za-z0-9_]*)\b)");
+  static const std::regex kWhole(
+      R"(^(\s*zone\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*\[[^\]#]*\]))"
+      R"(\s*(?:\{([^}#]*)\})?(\s*(?:#.*)?)$)");
+  ZoneDecl d;
+  for (size_t i = 0; i < lines.size(); ++i) {
+    std::smatch m;
+    if (!std::regex_search(lines[i], m, kStart) || m[1] != zone) continue;
+    d.found = true;
+    d.line = i;
+    if (std::regex_match(lines[i], m, kWhole)) {
+      d.whole = true;
+      d.head = m[1];
+      d.attrs = m[2];
+      d.tail = m[3];
+    }
+    break;
+  }
+  return d;
+}
+
+// The `name = value` pairs of an attribute block, in order.
+auto ZoneAttrs(const std::string& inside)
+    -> std::vector<std::pair<std::string, std::string>> {
+  static const std::regex kPair(R"(([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\S+))");
+  std::vector<std::pair<std::string, std::string>> out;
+  for (std::sregex_iterator it(inside.begin(), inside.end(), kPair), end;
+       it != end; ++it) {
+    out.emplace_back((*it)[1], (*it)[2]);
+  }
+  return out;
+}
+
+}  // namespace
+
+auto ReadZoneObserving(std::string_view document, const std::string& zone)
+    -> ZoneObserving {
+  const auto decl = FindZoneDecl(SplitLines(document), zone);
+  ZoneObserving out;
+  out.declared = decl.found;
+  out.editable = decl.whole;
+  for (const auto& [name, value] : ZoneAttrs(decl.attrs)) {
+    if (name == "drop_events") out.drop_events = value != "off";
+    if (name == "stats") out.stats = value == "on";
+  }
+  return out;
+}
+
+auto ObserveZone(std::string_view document, const std::string& zone,
+                 const std::string& what)
+    -> std::expected<BuilderEdit, std::string> {
+  if (what != "drop_events" && what != "stats") {
+    return std::unexpected(std::string(
+        "a zone can be asked for drop_events or stats, nothing else here"));
+  }
+  auto lines = SplitLines(document);
+  const auto decl = FindZoneDecl(lines, zone);
+  if (!decl.found) {
+    return std::unexpected(
+        std::format("the policy declares no zone {}", zone));
+  }
+  if (!decl.whole) {
+    return std::unexpected(std::format(
+        "zone {} is declared over several lines: change it in the editor",
+        zone));
+  }
+  // One rate for the box: take the one the document already names.
+  std::string value = "on";
+  if (what == "drop_events") {
+    static const std::regex kRate(R"(\bdrop_events\s*=\s*(\S+))");
+    for (const auto& l : lines) {
+      const auto code = l.substr(0, l.find('#'));
+      std::smatch m;
+      if (std::regex_search(code, m, kRate) && m[1] != "off" &&
+          m[1] != "on") {
+        value = m[1];
+        // A closing brace directly after the number is not part of it.
+        while (!value.empty() && !std::isdigit(static_cast<unsigned char>(
+                                     value.back()))) {
+          value.pop_back();
+        }
+        if (value.empty()) value = "on";
+        break;
+      }
+    }
+  }
+  auto attrs = ZoneAttrs(decl.attrs);
+  bool had = false;
+  for (auto& [name, v] : attrs) {
+    if (name != what) continue;
+    if (v != "off") {
+      return std::unexpected(
+          std::format("zone {} already says {} = {}", zone, what, v));
+    }
+    v = value;
+    had = true;
+  }
+  if (!had) attrs.emplace_back(what, value);
+  std::string block;
+  for (const auto& [name, v] : attrs) {
+    block += std::format("{}{} = {}", block.empty() ? "" : "  ", name, v);
+  }
+  const auto statement = std::format("{} {{ {} }}", decl.head, block);
+  lines[decl.line] = statement + decl.tail;
+  const auto start = statement.find_first_not_of(" \t");
+  return BuilderEdit{
+      Join(lines),
+      std::format("observe {}: {}", zone, statement.substr(start))};
 }
 
 auto BuilderView(std::string_view document) -> json {

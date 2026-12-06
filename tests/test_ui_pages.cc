@@ -518,7 +518,9 @@ TEST(DropsPage, TheThreeKindsOfEmptyAreThreeDifferentPages) {
   EXPECT_TRUE(Has(b, "data-empty=\"off\""));
   EXPECT_TRUE(Has(b, "Drop events are off"));
   // How to turn them on, in the policy's own words.
-  EXPECT_TRUE(Has(b, "endpoints &lt;zone&gt; { drop_events = on }"));
+  EXPECT_TRUE(Has(b, "zone wan = [eth0] { drop_events = on }"));
+  EXPECT_TRUE(Has(b, "endpoints guests { drop_events = on }"));
+  EXPECT_TRUE(Has(b, "href=\"/policy/rules\""));
   EXPECT_TRUE(Has(c, "data-empty=\"none\""));
   EXPECT_TRUE(Has(c, "No drops"));
   for (const auto* page : {&a, &b, &c}) {
@@ -666,6 +668,14 @@ auto RulesPage(bool may_change, bool dirty) -> json {
   for (auto& z : view["zones"]) {
     z["selected"] = true;
     z["count"] = z["rows"].size();
+    const auto obs = ReadZoneObserving(kCandidate, z.value("zone", ""));
+    z["moved"] = 2;
+    z["move_note"] = "Rule 2 moved. fwl test: 3 of 3 pass with the new "
+                     "order.";
+    z["move_state"] = "ok";
+    z["observable"] = obs.editable;
+    z["drop_events"] = obs.drop_events;
+    z["stats"] = obs.stats;
     for (auto& row : z["rows"]) {
       const auto& r = row["rule"];
       const bool editable = row.value("editable", false);
@@ -682,6 +692,8 @@ auto RulesPage(bool may_change, bool dirty) -> json {
       json::array({{{"line", 44}, {"header", "@tc_ingress(guests)"}}});
   data["zone"] = "wan";
   data["tables"] = json::array({"banned"});
+  data["kinds_json"] = "[]";
+  data["select"] = "";
   data["prefill"] = "{}";
   data["has_prefill"] = false;
   return data;
@@ -708,6 +720,24 @@ TEST(RulesPage, AnAdminGetsRowsAFormAndTheWayToReview) {
     EXPECT_TRUE(Has(html, want)) << want;
   }
   EXPECT_FALSE(Has(html, "data-readonly"));
+  // Every rule but the default has a grip to drag it by, the default
+  // says why it has none, and the row that moved says what the tests
+  // made of it.
+  EXPECT_TRUE(Has(html, "data-grip aria-pressed=\"false\" aria-label=\""
+                        "Move rule 1: "));
+  EXPECT_TRUE(Has(html, "aria-disabled=\"true\" title=\"The zone&#39;s "
+                        "default stays last") ||
+              Has(html, "aria-disabled=\"true\" title=\"The zone's "
+                        "default stays last"));
+  EXPECT_TRUE(Has(html, "data-moved=\"true\""));
+  EXPECT_TRUE(Has(html, "fwl test: 3 of 3 pass with the new order"));
+  EXPECT_TRUE(Has(html, "id=\"rules-live\" aria-live=\"assertive\""));
+  // What the zone does not observe yet can be turned on, as an edit of
+  // the candidate.
+  EXPECT_TRUE(Has(html, "Turn on drop events for this zone"));
+  EXPECT_TRUE(Has(html, "&quot;what&quot;: &quot;drop_events&quot;") ||
+              Has(html, "\"what\": \"drop_events\""));
+  EXPECT_TRUE(Has(html, "<b data-observing=\"stats\">not counting</b>"));
 }
 
 TEST(RulesPage, AViewerGetsTheRulesAndNoControl) {
@@ -723,6 +753,100 @@ TEST(RulesPage, AViewerGetsTheRulesAndNoControl) {
     EXPECT_FALSE(Has(html, gone)) << gone;
   }
   EXPECT_TRUE(Has(html, "id=\"rule-readonly\""));
+  EXPECT_FALSE(Has(html, "data-grip"));
+  // He is told what the zone observes and offered no way to change it.
+  EXPECT_TRUE(Has(html, "data-observing=\"drop_events\">off<"));
+  EXPECT_FALSE(Has(html, "Turn on drop events"));
+}
+
+// The Tables page as the route assembles it (TablesData).
+auto TablesPage(bool may_change, bool learned) -> json {
+  auto data = PolicyCommon(may_change, false);
+  data["kinds_json"] = R"([{"name":"ipv4","by_rules":true}])";
+  data["names_json"] = R"(["banned","blocked"])";
+  data["fd_up"] = true;
+  data["fd_error"] = "";
+  data["has_selected"] = true;
+  auto row = [](const char* name, bool is_learned, bool selected) {
+    return json{{"name", name}, {"kind", "ipv4"}, {"max", "1024"},
+                {"ttl", is_learned ? "600 s" : "\u2013"},
+                {"feed", is_learned ? "learned: written by remember rules"
+                                    : "by hand and from /etc/f/t.txt"},
+                {"learned", is_learned}, {"writable", !is_learned},
+                {"entries", "2"}, {"reads", 1}, {"writes", is_learned ? 1 : 0},
+                {"state", "loaded"}, {"state_text", "loaded"},
+                {"loaded", true}, {"last", "loaded at 19:20"},
+                {"selected", selected}};
+  };
+  data["tables"] = json::array({row("banned", true, learned),
+                                row("blocked", false, !learned)});
+  auto sel = row(learned ? "banned" : "blocked", learned, true);
+  sel["declared"] = true;
+  sel["editable"] = true;
+  sel["simple"] = true;
+  sel["line"] = 4;
+  sel["decl_json"] = "{}";
+  sel["fwl"] = "table x {\n  kind = ipv4\n}";
+  sel["refs"] = json::array(
+      {{{"href", "/policy/rules?zone=wan&select=3"}, {"where", "wan rule 3"},
+        {"line", 16}, {"text", "drop if pkt.src_ip in x"},
+        {"writes", false}}});
+  sel["rows"] = json::array(
+      {{{"entry", "<b>10.9.0.66</b>"}, {"age", "2m"}, {"left", "8m"}}});
+  sel["q"] = "";
+  sel["matched"] = 1;
+  sel["total"] = 1;
+  sel["truncated"] = false;
+  sel["page"] = 1;
+  sel["pages"] = 1;
+  sel["prev"] = 0;
+  sel["next"] = 0;
+  sel["can_write"] = may_change && !learned;
+  sel["can_forget"] = may_change && learned;
+  sel["can_reload"] = may_change && !learned;
+  sel["can_declare"] = may_change;
+  sel["why_no_write"] = "";
+  data["sel"] = sel;
+  return data;
+}
+
+TEST(TablesPage, SaysWhichChangesArePolicyAndWhichAreImmediate) {
+  const auto eng = ConsoleEngine();
+  const auto fed = RenderWith(eng, "fw/tables", TablesPage(true, false));
+  for (const char* want :
+       {"id=\"table-new\"", "id=\"table-edit\"", "id=\"table-delete\"",
+        "is a policy change: it goes into your candidate",
+        "Policy change: candidate, review, apply, confirm.",
+        "data-entries=\"add\"", "data-entries=\"replace\"",
+        "data-entries=\"reload\"", "data-entries=\"remove\"",
+        ">immediate<", "href=\"/policy/rules?zone=wan&amp;select=3\"",
+        "wan rule 3", "name=\"q\""}) {
+    EXPECT_TRUE(Has(fed, want)) << want;
+  }
+  EXPECT_FALSE(Has(fed, "data-entries=\"forget\""));
+  // An entry is data from the network's side: never markup.
+  EXPECT_FALSE(Has(fed, "<b>10.9.0.66</b>"));
+  EXPECT_TRUE(Has(fed, "&lt;b&gt;10.9.0.66&lt;/b&gt;"));
+
+  // A table rules write: its entries can only be forgotten, and say
+  // how old they are and how long they have.
+  const auto learned = RenderWith(eng, "fw/tables", TablesPage(true, true));
+  EXPECT_TRUE(Has(learned, "data-entries=\"forget\""));
+  EXPECT_TRUE(Has(learned, "<th class=\"c-right\">Time left</th>"));
+  EXPECT_TRUE(Has(learned, ">8m<"));
+  EXPECT_FALSE(Has(learned, "data-entries=\"add\""));
+}
+
+TEST(TablesPage, AViewerReadsAndIsOfferedNothing) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/tables", TablesPage(false, false));
+  EXPECT_TRUE(Has(html, "data-table=\"blocked\""));
+  EXPECT_TRUE(Has(html, "10.9.0.66"));
+  for (const char* gone :
+       {"id=\"table-new\"", "id=\"table-edit\"", "id=\"table-delete\"",
+        "data-entries="}) {
+    EXPECT_FALSE(Has(html, gone)) << gone;
+  }
 }
 
 // A review as the route assembles it from PolicyChanges::Review.
@@ -923,7 +1047,8 @@ TEST(DropsPage, AnInspectorOffersWhatTheCallerMayDoAndSaysWhatIsImmediate) {
        {"data-action=\"allow\"", "data-action=\"forget\"",
         "data-post=\"/traffic/forget\"",
         "&quot;table&quot;: &quot;banned&quot;",
-        "This takes effect at once", "Lifting a ban is immediate.",
+        "at once. A table write is not a policy change",
+        "Lifting a ban is immediate.",
         "checked, tested and applied with a confirm window"}) {
     EXPECT_TRUE(Has(html, want)) << want;
   }

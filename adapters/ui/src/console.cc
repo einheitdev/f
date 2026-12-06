@@ -191,6 +191,8 @@ auto NavTree() -> const std::vector<NavSection>& {
       {"Policy", "policy", "/policy/rules", "policy", "p", NavRole::kViewer,
        {{"Rules", "policy.rules", "/policy/rules", "n_rules",
          NavRole::kViewer},
+        {"Tables", "policy.tables", "/policy/tables", "n_tables",
+         NavRole::kViewer},
         {"Editor", "policy.editor", "/policy/editor", "n_editor",
          NavRole::kViewer},
         {"Changes", "policy.changes", "/policy/changes", "n_changes",
@@ -551,6 +553,64 @@ auto Console::Ingest(SampleInput in) -> void {
                                            Num(ct, "entries6"))
                      : kNone);
 
+  // What each zone's program returned (`stats = on`): allowed and
+  // dropped, per zone and summed. A zone that does not count adds
+  // nothing, and a box where none does has no such series at all:
+  // "not counting" is not zero.
+  zone_rates_.clear();
+  double allowed_pps = 0, allowed_bps = 0, dropped_pps = 0;
+  size_t counting = 0;
+  auto verdict = [&](const std::string& name, const json& stats,
+                     bool arrives) {
+    if (!Flag(stats, "enabled")) return;
+    ZoneRate zr;
+    const auto key = "zone:" + name;
+    zr.allowed_total =
+        static_cast<uint64_t>(Num(Sub(stats, "allowed"), "packets"));
+    zr.dropped_total =
+        static_cast<uint64_t>(Num(Sub(stats, "dropped"), "packets"));
+    zr.allowed_pps = rates_[key + ":ap"].Update(zr.allowed_total, in.mono_s);
+    const double bps =
+        rates_[key + ":ab"].Update(
+            static_cast<uint64_t>(Num(Sub(stats, "allowed"), "bytes")),
+            in.mono_s) *
+        8;
+    zr.dropped_pps = rates_[key + ":dp"].Update(zr.dropped_total, in.mono_s);
+    zr.known = std::isfinite(zr.allowed_pps) && std::isfinite(zr.dropped_pps);
+    zone_rates_[name] = zr;
+    ++counting;
+    if (!zr.known) return;
+    // What an endpoint is delivered arrived somewhere else and was
+    // counted there: only its drops are new.
+    if (arrives) {
+      allowed_pps += zr.allowed_pps;
+      allowed_bps += std::isfinite(bps) ? bps : 0;
+    }
+    dropped_pps += zr.dropped_pps;
+  };
+  if (zones_.ok && zones_.body.is_array() && Connected()) {
+    for (const auto& z : zones_.body) {
+      verdict(Str(z, "zone"), Sub(z, "stats"), true);
+    }
+  }
+  if (endpoints_.ok && Connected()) {
+    for (const auto& [zone, hooks] :
+         Sub(endpoints_.body, "verdicts").items()) {
+      if (!hooks.is_object()) continue;
+      for (const auto& [hook, stats] : hooks.items()) {
+        verdict(zone + " " + hook, stats, hook == "tc_ingress");
+      }
+    }
+  }
+  bool rates_known = counting > 0;
+  for (const auto& [_, zr] : zone_rates_) {
+    rates_known = rates_known && zr.known;
+  }
+  zones_counting_ = counting;
+  Record("allowed_pps", in.now_s, rates_known ? allowed_pps : kNone);
+  Record("allowed_bps", in.now_s, rates_known ? allowed_bps : kNone);
+  Record("verdict_drop_pps", in.now_s, rates_known ? dropped_pps : kNone);
+
   // The policy's own counters, each a rate.
   if (counters_.ok) {
     for (const auto& z : Arr(counters_.body, "zones")) {
@@ -688,6 +748,9 @@ auto Console::Live() const -> json {
       {"n_rules", rules_.ok ? std::format("{} zone{}", n_rule_zones,
                                           n_rule_zones == 1 ? "" : "s")
                             : std::string()},
+      {"n_tables", tables_.ok ? FormatCount(Arr(tables_.body, "tables")
+                                                .size())
+                              : std::string()},
       {"n_counters", counters_.ok ? FormatCount(n_counters) : std::string()},
       {"n_zones", zones_.ok ? FormatCount(n_zones) : std::string()},
       {"n_ifaces", total > 0 ? FormatCount(total) : std::string()},
@@ -790,8 +853,18 @@ auto Console::Shell(std::string_view user, NavRole role) const -> json {
 
 auto Console::Ports() const -> json {
   json out = json::array();
-  auto row = [this](const std::string& name, const std::string& zone,
-                    bool attached, const std::string& mode) {
+  // A zone's verdict rate, or a dash for one that does not count.
+  auto zone_rate = [this](const std::string& key, bool dropped) {
+    const auto it = zone_rates_.find(key);
+    if (it == zone_rates_.end()) return std::string("\u2013");
+    if (!it->second.known) return std::string("\u2026");
+    return Scaled(dropped ? it->second.dropped_pps
+                          : it->second.allowed_pps);
+  };
+  auto row = [this, &zone_rate](const std::string& name,
+                                const std::string& zone, bool attached,
+                                const std::string& mode,
+                                const std::string& rate_key) {
     const IfaceSample* s = nullptr;
     for (const auto& i : ifaces_) {
       if (i.name == name) s = &i;
@@ -818,6 +891,9 @@ auto Console::Ports() const -> json {
         {"rx_pps", known ? Scaled(pr->second.rx_pps) : "–"},
         {"rx_bps", known ? FormatBits(pr->second.rx_bps) : "–"},
         {"tx_bps", known ? FormatBits(pr->second.tx_bps) : "–"},
+        {"zone_allowed", zone_rate(rate_key, false)},
+        {"zone_dropped", zone_rate(rate_key, true)},
+        {"zone_counts", zone_rates_.count(rate_key) > 0},
         {"mode", attached ? mode : "not attached"},
         {"mode_state", !attached ? "bad"
                                  : (mode == "generic" ? "warn" : "good")},
@@ -833,7 +909,7 @@ auto Console::Ports() const -> json {
         if (!i.is_string()) continue;
         const auto name = i.get<std::string>();
         out.push_back(row(name, Str(z, "zone"), attached.count(name) > 0,
-                          Str(z, "xdp_mode")));
+                          Str(z, "xdp_mode"), Str(z, "zone")));
       }
     }
   }
@@ -844,7 +920,8 @@ auto Console::Ports() const -> json {
         on = on || Flag(h, "attached");
       }
       out.push_back(row(Str(e, "endpoint"), Str(e, "zone"),
-                        on && Flag(e, "present"), Str(e, "mode")));
+                        on && Flag(e, "present"), Str(e, "mode"),
+                        Str(e, "zone") + " tc_ingress"));
     }
   }
   return out;
@@ -925,7 +1002,31 @@ auto Console::Overview(std::string_view range_word) const -> json {
     cell("Policy", "policy", value, note,
          policy_state == "good" ? "" : policy_state.c_str(), "", "", detail);
   }
-  {
+  const bool counting = up && zones_counting_ > 0;
+  if (counting) {
+    // Measured: what the zones' programs returned.
+    const auto pps = LatestOf("allowed_pps");
+    const auto dps = LatestOf("verdict_drop_pps");
+    cell("Allowed", "traffic", FormatRate(pps),
+         std::isfinite(pps) ? FormatBits(LatestOf("allowed_bps"))
+                            : "counting from now",
+         "", Spark("allowed_pps"), "blue",
+         std::format("passed or forwarded by the {} zone program{} that "
+                     "count (stats = on)",
+                     zones_counting_, zones_counting_ == 1 ? "" : "s"));
+    const double share =
+        std::isfinite(pps) && std::isfinite(dps) && pps + dps > 0
+            ? 100.0 * dps / (pps + dps)
+            : 0;
+    cell("Dropped", "minus", FormatRate(dps),
+         std::isfinite(dps) ? std::format("{:.1f}% of packets", share)
+                            : "counting from now",
+         std::isfinite(dps) && dps > 0 ? "bad" : "",
+         Spark("verdict_drop_pps"), "red",
+         "dropped by the zone programs that count, whatever dropped "
+         "them: a rule, a default, or a refusal no rule made");
+  } else {
+    // Nothing counts verdicts: say what is measured instead, by name.
     const auto pps = LatestOf("rx_pps");
     const auto in = FormatBits(LatestOf("rx_bps")) + " in";
     cell("Received", "traffic", FormatRate(pps),
@@ -933,24 +1034,27 @@ auto Console::Overview(std::string_view range_word) const -> json {
          "blue",
          std::isfinite(pps)
              ? in + ", " + FormatBits(LatestOf("tx_bps")) +
-                   " out, on the filtered ports (kernel interface counters)"
+                   " out, on the filtered ports (kernel interface "
+                   "counters). No zone counts its verdicts: stats = on "
+                   "on a zone gives allowed and dropped."
              : "");
-  }
-  if (drops_state == "ok") {
-    const auto dps = LatestOf("drop_pps");
-    const auto n = FormatCount(drop_stats_.Total(now_s_ - range.span_s));
-    cell("Dropped", "minus", FormatRate(std::isfinite(dps) ? dps : 0),
-         std::format("{} in the last {}", n, range.word),
-         std::isfinite(dps) && dps > 0 ? "bad" : "", Spark("drop_pps"),
-         "red",
-         std::format("{} drop events recorded in the last {}; the rate is "
-                     "the policy's drop tally",
-                     n, range.word));
-  } else if (drops_state == "off") {
-    cell("Dropped", "minus", "Not measured", "no drop events", "", "", "",
-         "the loaded policy records no drop events");
-  } else {
-    cell("Dropped", "minus", "Unknown", "fd is not answering", "");
+    if (drops_state == "ok") {
+      const auto dps = LatestOf("drop_pps");
+      const auto n = FormatCount(drop_stats_.Total(now_s_ - range.span_s));
+      cell("Dropped", "minus", FormatRate(std::isfinite(dps) ? dps : 0),
+           std::format("{} in the last {}", n, range.word),
+           std::isfinite(dps) && dps > 0 ? "bad" : "", Spark("drop_pps"),
+           "red",
+           std::format("{} drop events recorded in the last {}; the rate "
+                       "is the policy's drop tally",
+                       n, range.word));
+    } else if (drops_state == "off") {
+      cell("Dropped", "minus", "Not measured", "no stats, no events", "",
+           "", "",
+           "no zone counts its verdicts and none records drop events");
+    } else {
+      cell("Dropped", "minus", "Unknown", "fd is not answering", "");
+    }
   }
   {
     const auto& ct = Sub(status_, "conntrack");
@@ -1138,6 +1242,7 @@ auto Console::Overview(std::string_view range_word) const -> json {
       // adapter fills it from the change log.
       {"changes", json::array()},
       {"drops_measured", drops_state == "ok"},
+      {"counting", counting},
   };
 }
 
@@ -1160,10 +1265,16 @@ auto Console::Plot(std::string_view which, std::string_view range_word) const
     empty = DropsState() == "off" ? "drop events are off"
                                   : "no samples yet";
   } else {
-    defs = {{"rx_pps", "received pkt/s", "rx", "blue"},
-            {"drop_pps", "dropped pkt/s", "drop", "red"}};
-    caption = "Packets received on the filtered ports and policy drops "
-              "recorded, per second";
+    if (Connected() && zones_counting_ > 0) {
+      defs = {{"allowed_pps", "allowed pkt/s", "allowed", "blue"},
+              {"verdict_drop_pps", "dropped pkt/s", "dropped", "red"}};
+      caption = "Packets the zone programs allowed and dropped, per second";
+    } else {
+      defs = {{"rx_pps", "received pkt/s", "rx", "blue"},
+              {"drop_pps", "dropped pkt/s", "drop", "red"}};
+      caption = "Packets received on the filtered ports and policy drops "
+                "recorded, per second";
+    }
     empty = "no samples yet";
   }
   json series = json::array();
@@ -1186,6 +1297,9 @@ auto Console::Plot(std::string_view which, std::string_view range_word) const
                       {"values", std::move(values)}});
   }
   return {{"range", range.word},
+          {"measured", which != "drops" && Connected() && zones_counting_ > 0
+                           ? "verdicts"
+                           : "interfaces"},
           {"step_s", step},
           {"t", std::move(t)},
           {"series", std::move(series)},
@@ -1198,6 +1312,8 @@ auto Console::Drops(const DropFilter& f) const -> json {
   constexpr size_t kMaxRows = 200;
   json rows = json::array();
   size_t matched = 0;
+  // The flags column is there when the records carry flags at all.
+  bool has_flags = false;
   for (auto it = drop_events_.rbegin(); it != drop_events_.rend(); ++it) {
     const auto& ev = *it;
     const auto zone = Str(ev, "zone");
@@ -1233,7 +1349,12 @@ auto Console::Drops(const DropFilter& f) const -> json {
     }
     ++matched;
     if (rows.size() >= kMaxRows) continue;
+    const auto flags_it = ev.find("tcp_flags");
+    const bool flagged = flags_it != ev.end() && flags_it->is_string();
+    has_flags = has_flags || flagged;
     rows.push_back({{"seq", Num(ev, "seq")},
+                    {"flags", flagged ? flags_it->get<std::string>()
+                                      : std::string()},
                     {"time", ClockMs(Num(ev, "time_ns"))},
                     {"zone", zone},
                     {"src", src_ep},
@@ -1254,13 +1375,37 @@ auto Console::Drops(const DropFilter& f) const -> json {
     } else if (up && !drops_enabled_ && drop_events_.empty()) {
       state = "off";
       title = "Drop events are off";
-      text = "The loaded policy records no drop events, so there is "
-             "nothing to list. An endpoints zone records its drops when "
-             "the policy says so; reload after adding it. Zones attached "
-             "with XDP cannot record drops in this release: their drops "
-             "show only in counters the policy declares (Policy, "
-             "Counters).";
-      code = "endpoints <zone> { drop_events = on }";
+      text = "No zone of the loaded policy records its drops, so there "
+             "is nothing to list. A zone records them when its "
+             "declaration says so; every zone that records names the "
+             "same rate, and on is 100 records a second for the box. "
+             "Policy, Rules has a button per zone that writes this into "
+             "your candidate.";
+      // The zones as they are declared, with what to add.
+      if (zones_.ok && zones_.body.is_array()) {
+        for (const auto& z : zones_.body) {
+          std::string ports;
+          for (const auto& i : Arr(z, "interfaces")) {
+            if (i.is_string()) {
+              ports += (ports.empty() ? "" : ", ") + i.get<std::string>();
+            }
+          }
+          code += std::format("{}zone {} = [{}] {{ drop_events = on }}",
+                              code.empty() ? "" : "\n", Str(z, "zone"),
+                              ports);
+        }
+      }
+      if (endpoints_.ok) {
+        for (const auto& z : Arr(endpoints_.body, "zones")) {
+          if (!z.is_string()) continue;
+          code += std::format("{}endpoints {} {{ drop_events = on }}",
+                              code.empty() ? "" : "\n",
+                              z.get<std::string>());
+        }
+      }
+      if (code.empty()) {
+        code = "zone <name> = [<ports>] { drop_events = on }";
+      }
     } else if (drop_events_.empty()) {
       state = "none";
       title = "No drops";
@@ -1298,6 +1443,7 @@ auto Console::Drops(const DropFilter& f) const -> json {
           {"stale", !up && !drop_events_.empty()},
           {"stale_text", "fd is not answering: " + FdError() +
                              ". These were recorded before."},
+          {"has_flags", has_flags},
           {"tz", ZoneAbbrev(now_s_)}};
 }
 
@@ -1411,11 +1557,18 @@ auto Console::DropInspect(uint64_t seq) const -> json {
   auto fact = [&facts](const char* k, std::string v) {
     facts.push_back({{"k", k}, {"v", std::move(v)}});
   };
-  fact("packet", std::format("{} {}{}{}", proto, src_ep, kArrow, dst_ep));
   {
-    auto in = Str(ev, "endpoint").empty()
-                  ? std::format("ifindex {}", Num(ev, "ifindex"))
-                  : Str(ev, "endpoint");
+    auto packet = std::format("{} {}{}{}", proto, src_ep, kArrow, dst_ep);
+    const auto flags = Str(ev, "tcp_flags");
+    if (!flags.empty()) packet += " [" + flags + "]";
+    fact("packet", packet);
+  }
+  {
+    auto in = !Str(ev, "endpoint").empty()    ? Str(ev, "endpoint")
+              : !Str(ev, "interface").empty() ? Str(ev, "interface")
+                                              : std::format(
+                                                    "ifindex {}",
+                                                    Num(ev, "ifindex"));
     in += std::format(" (zone {}), {}", zone, hook);
     if (Num(ev, "ident") != 0) {
       in += std::format(", identity {}", Num(ev, "ident"));

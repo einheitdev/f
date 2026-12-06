@@ -58,7 +58,7 @@
               <button type="button" class="c-btn" data-post="/policy/rebase">Rebase on the policy as it is now</button>
 {% endif %}
 {% if may_change and candidate.exists %}
-              <button type="button" class="c-btn c-btn-danger" data-post="/policy/discard" data-confirm="Throw the candidate away?">Discard candidate</button>
+              <button type="button" class="c-btn c-btn-danger" data-post="/policy/discard" data-confirm="Discard your candidate?" data-confirm-effect="Your candidate and its edits are deleted. The policy that is loaded and the policy file are not touched." data-confirm-ok="Discard" data-confirm-kind="danger">Discard candidate</button>
 {% endif %}
             </div>
             <div class="c-cli-label">The same from the CLI, after editing {{ file }}</div>

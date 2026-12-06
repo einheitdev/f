@@ -60,6 +60,19 @@ def main():
   check("@xdp" in vocab["hooks"] and "@tc_ingress" in vocab["hooks"],
         "hooks")
   check("src_ip" in vocab["rate_limit_per"], "rate limit keys")
+  # Tables: every kind and attribute fwl has, and none it has not.
+  kinds = [k["name"] for k in vocab["table_kinds"]]
+  check(kinds == list(ast.TABLE_KINDS), f"table kinds {kinds}")
+  check({"ipv4", "cidr4", "ipv6", "cidr6", "port", "ident"} <= {
+      k["name"] for k in vocab["table_kinds"] if k["by_rules"]},
+        "the kinds a rule reads are marked so")
+  check(not any(k["by_rules"] for k in vocab["table_kinds"]
+                if k["name"] in ast.TABLE_SERVICE_KINDS),
+        "a service table is not one a rule reads")
+  check({"kind", "max", "ttl", "source", "writable"} <= set(
+      vocab["table_attrs"]), f"table attributes {vocab['table_attrs']}")
+  check(vocab["table_required"] == ["kind", "max"],
+        f"required table attributes {vocab['table_required']}")
   builtins = {b["name"] for b in vocab["builtins"]}
   check(builtins >= {"rate_limit", "conntrack"}, "builtins")
   # Nothing is in two classes: a protocol is not also a keyword.
