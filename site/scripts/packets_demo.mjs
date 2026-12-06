@@ -4,12 +4,29 @@
 // Usage: node scripts/packets_demo.mjs <out.html>
 
 import fs from 'node:fs';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {bundle} from './packets_bundle.mjs';
 
 const out = process.argv[2];
 if (!out) {
   console.error('usage: node scripts/packets_demo.mjs <out.html>');
   process.exit(2);
+}
+
+// The scene player's and the code colours' rules, from the site's own
+// stylesheet, so the demo's panels are the site's.
+const PAGES = fs.readFileSync(
+  path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'css',
+            'pages.css'), 'utf8');
+
+function between(text, name) {
+  const m = text.match(new RegExp(`/\\* ${name}:begin \\*/([\\s\\S]*?)`
+                                  + `/\\* ${name}:end \\*/`));
+  if (!m) {
+    throw new Error(`pages.css has no ${name} block`);
+  }
+  return m[1];
 }
 
 const CSS = `
@@ -21,13 +38,17 @@ body { margin: 0; font: 16px/1.6 system-ui, -apple-system, "Segoe UI",
   line-height: 1.1; margin: 0 0 1rem; }
 .intro p { color: #3c3c3a; }
 .theme { --e-mono: ui-monospace, "SFMono-Regular", Menlo, monospace;
-  padding: 6rem 1.5rem; }
-.light { --e-paper: #f6f6f3; --e-ink: #111111; --e-ink-2: #3c3c3a;
-  --e-muted: #5a5a57; --e-rule: #d4d4cf; --e-red: #e0312b;
-  --e-red-text: #c9302a; --e-panel: #111111; }
-.dark { --e-paper: #111111; --e-ink: #f2f1ec; --e-ink-2: #b5b4ae;
-  --e-muted: #8f8e88; --e-rule: #2c2c2a; --e-red: #ff5a4e;
-  --e-red-text: #ff5a4e; --e-panel: #1a1a19; }
+  --e-border: 1.5px; padding: 6rem 1.5rem; }
+.light { --e-paper: #f6f6f3; --e-surface: #edede8; --e-ink: #111111;
+  --e-ink-2: #3c3c3a; --e-muted: #5a5a57; --e-rule: #d4d4cf;
+  --e-rule-2: #c4c4be; --e-red: #e0312b; --e-red-text: #c9302a;
+  --e-panel: #111111; --e-panel-bar: #1a1a19; --e-panel-rule: #2c2c2a;
+  --e-panel-text: #f2f1ec; --e-panel-muted: #8f8e88; }
+.dark { --e-paper: #111111; --e-surface: #1a1a19; --e-ink: #f2f1ec;
+  --e-ink-2: #b5b4ae; --e-muted: #8f8e88; --e-rule: #2c2c2a;
+  --e-rule-2: #3a3a37; --e-red: #ff5a4e; --e-red-text: #ff5a4e;
+  --e-panel: #1a1a19; --e-panel-bar: #111111; --e-panel-rule: #3a3a37;
+  --e-panel-text: #f2f1ec; --e-panel-muted: #8f8e88; }
 .theme { background: var(--e-paper); color: var(--e-ink); }
 .wrap { max-width: 1280px; margin: 0 auto; }
 .label { font-family: var(--e-mono); font-size: 0.75rem;
@@ -38,45 +59,34 @@ h2 { font-weight: 500; letter-spacing: -0.03em; font-size: 2rem;
 .hero { height: 560px; }
 .row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4rem;
   margin: 5rem 0 8rem; }
-.row .field { height: 300px; }
+.row .field { height: 272px; }
 .row p { font-size: 0.95rem; color: var(--e-ink-2); margin: 1rem 0 0;
   max-width: 34ch; }
 .row strong { display: block; color: var(--e-ink); font-weight: 500; }
-canvas { display: block; width: 100%; height: 100%; }
+.field canvas { display: block; width: 100%; height: 100%; }
 .field { position: relative; }
 .ms { position: absolute; right: 0; bottom: -1.5rem;
   font: 11px var(--e-mono); color: var(--e-muted); }
-.scene { display: grid; grid-template-columns: minmax(0, 5fr)
-  minmax(0, 6fr); gap: 3rem; margin: 0 0 7rem; align-items: start; }
-.code { background: var(--e-panel); color: #f2f1ec; border-radius: 2px;
-  font: 12.5px/1.65 var(--e-mono); }
-.bar { display: flex; justify-content: space-between; padding: 0.55rem 1rem;
-  border-bottom: 1px solid #2c2c2a; color: #8f8e88; font-size: 11.5px; }
-.bar b { color: #ff6b60; font-weight: 400; }
-pre { margin: 0; padding: 0.9rem 0; white-space: pre-wrap;
-  font: inherit; }
-.line { padding: 0 1rem 0 calc(1rem - 2px); border-left: 2px solid
-  transparent; min-height: 1.65em; transition: background 160ms; }
-.line.lit { background: rgba(242, 241, 236, 0.1);
-  border-left-color: #f2f1ec; }
-.line.lit.drop { border-left-color: #ff5a4e;
-  background: rgba(255, 90, 78, 0.14); }
-.status { border-top: 1px solid #2c2c2a; padding: 0.55rem 1rem;
-  color: #b5b4ae; font-size: 11.5px; min-height: 2.4em; }
-.status b { font-weight: 500; margin-right: 0.75rem; color: #f2f1ec; }
-.status b.drop { color: #ff6b60; }
-.stage { position: relative; aspect-ratio: 4 / 3; }
-.caption { grid-column: 1 / -1; max-width: 68ch; color: var(--e-ink-2);
-  font-size: 0.95rem; margin: -1rem 0 0; }
-.caption em { font-style: normal; font-family: var(--e-mono);
-  font-size: 0.8rem; color: var(--e-muted); }
-@media (max-width: 800px) { .row, .scene { grid-template-columns: 1fr; }
+.e-scenes, .stack .e-scene { margin-bottom: 6rem; }
+${between(PAGES, 'tokens')}
+${between(PAGES, 'scene')}
+@media (max-width: 800px) { .row { grid-template-columns: 1fr; }
   .hero { height: 380px; } }
 `;
 
 const DRIVER = `
-const api = {drive, fieldRenderer, sceneRenderer, SCENE_ORDER};
+const api = {drive, fieldRenderer, sceneRenderer, decisions, nextStop,
+             fwlTokens, yamlTokens, SCENE_ORDER};
 const VERDICT = {pass: 'allow', drop: 'drop', next: 'then'};
+const ICONS = {
+  play: '<path d="M4 2.5v11l9-5.5z" fill="currentColor"/>',
+  pause: '<path d="M4 3h3v10H4zM9 3h3v10H9z" fill="currentColor"/>',
+  restart: '<path d="M3.5 8a4.5 4.5 0 1 0 1.4-3.3" fill="none" '
+    + 'stroke="currentColor" stroke-width="1.6"/>'
+    + '<path d="M3 2.5v3.5h3.5z" fill="currentColor"/>',
+  step: '<path d="M3 3v10l7-5zM11 3h2v10h-2z" fill="currentColor"/>',
+};
+const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const ROW = [
   ['wall', 'Firewall', 'Packets meet the policy; the dropped stop.'],
   ['layers', 'Policy', 'FWL compiled to BPF, a stage at a time.'],
@@ -103,74 +113,203 @@ function field(parent, shape, cls) {
     }
   }, 1000);
 }
+function button(label, icon, onClick) {
+  const b = el('button', 'e-scene__button');
+  b.type = 'button';
+  b.setAttribute('aria-label', label);
+  b.innerHTML = '<svg viewBox="0 0 16 16" width="14" height="14" '
+    + 'aria-hidden="true">' + ICONS[icon] + '</svg>';
+  b.addEventListener('click', onClick);
+  return b;
+}
+// The same markup as PacketScene.tsx, built by hand.
+// Attached to its parent before it starts, so it reads the theme's colours.
 function scene(parent, s) {
-  const fig = el('figure', 'scene');
-  fig.style.margin = '0 0 7rem';
-  const code = el('div', 'code');
-  const bar = el('div', 'bar');
-  bar.append(el('span', '', s.file), el('b', '', 'FWL'));
-  const pre = el('pre');
-  const lines = s.lines.map((l) => {
-    const d = el('div', 'line', l || ' ');
+  const fig = el('figure', 'e-scene');
+  const player = el('div', 'e-scene__player');
+  const head = el('div', 'e-scene__head');
+  head.append(el('span', 'e-scene__file', s.file),
+              el('span', 'e-scene__lang', 'FWL'));
+  const controls = el('div', 'e-scene__controls');
+  controls.setAttribute('role', 'group');
+  head.append(controls);
+  const timeline = el('div', 'e-scene__timeline');
+  timeline.setAttribute('aria-hidden', 'true');
+  timeline.append(el('span', 'e-scene__track'));
+  const ticks = api.decisions(s);
+  for (const d of ticks) {
+    const t = el('span', 'e-scene__tick' + (d.verdict === 'drop'
+                                            ? ' is-drop' : ''));
+    t.style.left = (d.t / s.period * 100) + '%';
+    timeline.append(t);
+  }
+  timeline.append(el('span', 'e-scene__playhead'));
+  const body = el('div', 'e-scene__body');
+  const pre = el('pre', 'e-scene__code');
+  const tokens = s.lang === 'fwl' ? api.fwlTokens : api.yamlTokens;
+  const lines = s.lines.map((l, i) => {
+    const d = el('div', 'e-scene__line');
+    d.append(el('span', 'e-scene__num', String(i + 1)));
+    const text = el('span', 'e-scene__text');
+    for (const [cls, t] of tokens(l)) {
+      text.append(cls ? el('span', cls, t) : document.createTextNode(t));
+    }
+    if (l === '') text.append('\\n');
+    d.append(text);
     pre.append(d);
-    return d;
+    return {d, text};
   });
-  const status = el('div', 'status', ' ');
-  code.append(bar, pre, status);
-  const stage = el('div', 'stage');
-  const canvas = el('canvas');
+  const stage = el('div', 'e-scene__stage');
+  const canvas = el('canvas', 'e-scene__canvas');
   canvas.setAttribute('aria-hidden', 'true');
   stage.append(canvas);
-  const cap = el('figcaption', 'caption', s.caption + ' ');
+  body.append(pre, stage);
+  const status = el('div', 'e-scene__status');
+  const verdict = el('span', 'e-scene__verdict', 'idle');
+  const note = el('span', 'e-scene__note', 'waiting for the next packet');
+  const tally = el('span', 'e-scene__tally');
+  const allowed = el('b', '', '0');
+  const dropped = el('b', '', '0');
+  const as = el('span', '', 'allowed ');
+  as.append(allowed);
+  const ds = el('span', '', 'dropped ');
+  ds.append(dropped);
+  tally.append(as, ds);
+  status.append(verdict, note, tally);
+  player.append(head, timeline, body, status);
+  const cap = el('figcaption', 'e-scene__caption', s.caption + ' ');
   cap.append(el('em', '', 'from ' + s.source));
-  fig.append(code, stage, cap);
+  fig.append(player, cap);
   parent.append(fig);
-  api.drive(canvas, api.sceneRenderer(s, (a) => {
+  let chip = null;
+  const p = api.drive(canvas, api.sceneRenderer(s, (v) => {
+    const a = v.active;
     const on = new Set(a ? a.lines : []);
-    lines.forEach((d, i) => {
-      d.className = 'line' + (on.has(i) ? ' lit ' + a.verdict : '');
+    const last = a ? a.lines[a.lines.length - 1] : -1;
+    if (chip) chip.remove();
+    chip = null;
+    lines.forEach(({d, text}, i) => {
+      d.className = 'e-scene__line' + (on.has(i) ? ' is-lit is-' + a.verdict
+                                                 : '');
+      if (i === last) {
+        chip = el('span', 'e-scene__chip is-' + a.verdict,
+                  VERDICT[a.verdict]);
+        text.append(chip);
+      }
     });
-    status.textContent = '';
-    if (a) {
-      const v = el('b', a.verdict, VERDICT[a.verdict]);
-      status.append(v, document.createTextNode(a.note || ''));
-    } else {
-      status.textContent = ' ';
+    verdict.className = 'e-scene__verdict' + (a ? ' is-' + a.verdict : '');
+    verdict.textContent = a ? VERDICT[a.verdict] : 'idle';
+    note.textContent = a ? a.note || '' : 'waiting for the next packet';
+    allowed.textContent = v.allowed;
+    dropped.textContent = v.dropped;
+    ds.className = v.dropped > 0 ? 'is-drop' : '';
+  }), {stillTime: s.still, startTime: s.still, paperVar: '--e-surface',
+       onFrame: (t) => {
+         const tau = ((t % s.period) + s.period) % s.period;
+         timeline.style.setProperty('--e-at', (tau / s.period).toFixed(4));
+       }});
+  const playBtn = button('Pause', 'pause', () => {
+    if (p.playing()) p.pause(); else p.play();
+    sync();
+  });
+  function sync() {
+    const moving = p.playing() && !reduced;
+    playBtn.setAttribute('aria-label', moving ? 'Pause' : 'Play');
+    playBtn.querySelector('svg').innerHTML = ICONS[moving ? 'pause'
+                                                         : 'play'];
+  }
+  playBtn.disabled = reduced;
+  controls.append(
+    button('Restart', 'restart', () => {
+      if (reduced) { p.seek(ticks[0].t); return; }
+      p.seek(0); p.play(); sync();
+    }),
+    playBtn,
+    button('Step to the next packet', 'step', () => {
+      p.pause(); sync(); p.seek(api.nextStop(s, p.time()));
+    }));
+  sync();
+  return {stop: () => p.stop()};
+}
+function tabs(parent, scenes) {
+  const box = el('div', 'e-scenes');
+  const list = el('div', 'e-scenes__tabs');
+  list.setAttribute('role', 'tablist');
+  const panel = el('div');
+  panel.setAttribute('role', 'tabpanel');
+  box.append(list, panel);
+  let current = null;
+  const buttons = scenes.map((s, i) => {
+    const b = el('button', 'e-scenes__tab');
+    b.type = 'button';
+    b.setAttribute('role', 'tab');
+    b.append(el('span', 'e-scenes__title', s.title),
+             el('span', 'e-scenes__topic', s.topic));
+    b.addEventListener('click', () => show(i));
+    list.append(b);
+    return b;
+  });
+  function show(i, focus) {
+    if (current) current.stop();
+    buttons.forEach((b, j) => {
+      b.classList.toggle('is-on', i === j);
+      b.setAttribute('aria-selected', String(i === j));
+      b.tabIndex = i === j ? 0 : -1;
+    });
+    if (focus) buttons[i].focus();
+    panel.replaceChildren();
+    current = scene(panel, scenes[i]);
+  }
+  list.addEventListener('keydown', (e) => {
+    const at = buttons.indexOf(document.activeElement);
+    const n = scenes.length;
+    const to = {ArrowRight: at + 1, ArrowLeft: at - 1, Home: 0,
+                End: n - 1}[e.key];
+    if (to !== undefined) {
+      e.preventDefault();
+      show((to + n) % n, true);
     }
-  }), {stillTime: s.still, startTime: s.still});
+  });
+  parent.append(box);
+  show(0);
 }
 for (const theme of document.querySelectorAll('.theme')) {
   const wrap = theme.querySelector('.wrap');
   field(wrap, 'hero', 'hero');
   const row = el('div', 'row');
+  wrap.append(row);
   for (const [shape, title, text] of ROW) {
     const cell = el('div');
+    row.append(cell);
     field(cell, shape, '');
     const p = el('p');
     p.append(el('strong', '', title), document.createTextNode(text));
     cell.append(p);
-    row.append(cell);
   }
-  wrap.append(row);
   wrap.append(el('p', 'label', 'How it reads'));
   wrap.append(el('h2', '', 'A few lines of FWL, acted out.'));
+  tabs(wrap, api.SCENE_ORDER);
+  wrap.append(el('p', 'label', 'Every scene'));
+  const stack = el('div', 'stack');
+  wrap.append(stack);
   for (const s of api.SCENE_ORDER) {
-    scene(wrap, s);
+    scene(stack, s);
   }
 }
 
 // With #bench, time each renderer drawing off screen, flushed, and
 // print the means at the top of the page (for headless measurement).
 function bench() {
-  const colors = {ink: '#111111', red: '#e0312b', mono: 'monospace'};
+  const colors = {ink: '#111111', ink2: '#3c3c3a', paper: '#f6f6f3',
+                  red: '#e0312b', mono: 'monospace'};
   const cases = [
     ['field', 'hero', 720, 560, 2], ['field', 'hero', 720, 560, 1],
     ['field', 'hero', 1280, 560, 2], ['field', 'hero', 360, 300, 2],
-    ['field', 'wall', 360, 300, 2], ['field', 'layers', 360, 300, 2],
-    ['field', 'cluster', 360, 300, 2],
+    ['field', 'wall', 360, 272, 2], ['field', 'layers', 360, 272, 2],
+    ['field', 'cluster', 360, 272, 2],
   ];
   for (const s of api.SCENE_ORDER) {
-    cases.push(['scene', s, 640, 480, 2]);
+    cases.push(['scene', s, 660, 400, 2]);
   }
   const out = [];
   for (const [kind, what, w, h, dpr] of cases) {
@@ -217,14 +356,15 @@ const html = `<!DOCTYPE html>
 <body>
 <div class="intro">
 <h1>Packet fields and scenes</h1>
-<p>The four point-cloud shapes and the five FWL scenes from the
-einheit.dev redesign, drawn by the site's own code (inlined), light and
-dark. Each field shows its mean frame cost under it after a second.
-With reduced motion on, every canvas is a still.</p>
+<p>The four voxel fields and the five FWL scenes from the einheit.dev
+redesign, drawn by the site's own code (inlined, with the scene player's
+rules from its stylesheet), light and dark. Each field shows its mean
+frame cost under it after a second. With reduced motion on, every canvas
+is a still and stepping shows the next one.</p>
 </div>
 <section class="theme light"><div class="wrap">
 <p class="label">Light: paper and ink</p></div></section>
-<section class="theme dark"><div class="wrap">
+<section class="theme dark" data-theme="dark"><div class="wrap">
 <p class="label">Dark: ink and paper</p></div></section>
 <script>
 ${bundle()}

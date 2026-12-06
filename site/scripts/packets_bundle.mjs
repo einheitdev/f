@@ -10,19 +10,25 @@ import ts from 'typescript';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
-/** The modules, in dependency order. */
-export const MODULES = ['driver.ts', 'field.ts', 'scene.ts', 'scenes.ts'];
+/** The modules, in dependency order, from src/components/. */
+export const MODULES = [
+  'tokens.ts', 'packets/driver.ts', 'packets/voxel.ts', 'packets/field.ts',
+  'packets/scene.ts', 'packets/scenes.ts',
+];
 
 /** The names the bundle defines that callers use. */
 export const NAMES = [
-  'drive', 'rng', 'buildShape', 'fieldRenderer', 'hero', 'wall',
-  'layers', 'cluster', 'sceneState', 'sceneRenderer', 'activeKey',
-  'SCENES', 'SCENE_ORDER', 'SPEED', 'HOLD', 'FADE',
+  'fwlTokens', 'yamlTokens', 'drive', 'parseColor', 'mix', 'luminance',
+  'shades', 'projection', 'ISO', 'cubeWidth', 'edgeWidth', 'rng',
+  'buildShape', 'extent', 'viewAngle', 'SWAY', 'fieldRenderer', 'hero',
+  'wall', 'layers', 'cluster', 'sceneState', 'sceneRenderer', 'activeKey',
+  'viewKey', 'decisions', 'nextStop', 'SCENES', 'SCENE_ORDER', 'SPEED',
+  'HOLD', 'FADE',
 ];
 
 /** Returns the modules as one script, with no imports or exports. */
 export function bundle() {
-  const dir = path.join(HERE, '..', 'src', 'components', 'packets');
+  const dir = path.join(HERE, '..', 'src', 'components');
   return MODULES.map((name) => {
     const source = fs.readFileSync(path.join(dir, name), 'utf8');
     const out = ts.transpileModule(source, {

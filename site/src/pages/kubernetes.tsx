@@ -320,7 +320,8 @@ export default function Kubernetes(): React.ReactElement {
               </div>
             </div>
             <PacketField shape="cluster" className="e-cta__field"
-                         inkVar="--e-cta-text" seed={17} />
+                         inkVar="--e-cta-text" paperVar="--e-cta-bg"
+                         seed={17} />
           </div>
         </section>
       </main>

@@ -341,7 +341,8 @@ export default function Firewall(): React.ReactElement {
               </div>
             </div>
             <PacketField shape="wall" className="e-cta__field"
-                         inkVar="--e-cta-text" seed={29} />
+                         inkVar="--e-cta-text" paperVar="--e-cta-bg"
+                         seed={29} />
           </div>
         </section>
       </main>

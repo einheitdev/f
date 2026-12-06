@@ -31,17 +31,37 @@ for (const shape of SHAPES) {
   test(`${shape}: deterministic, finite, mostly ink`, () => {
     const one = api.buildShape(shape, 1, undefined, 12.5);
     const two = api.buildShape(shape, 1, undefined, 12.5);
-    assert.ok(one.n > 500, `${one.n} points`);
-    assert.ok(one.n < 5000, `${one.n} points`);
+    // Fewer, larger voxels: a few hundred, not thousands of specks.
+    assert.ok(one.n > 150, `${one.n} voxels`);
+    assert.ok(one.n < 1200, `${one.n} voxels`);
     assert.deepEqual(Array.from(one.x), Array.from(two.x));
     let red = 0;
     for (let i = 0; i < one.n; i++) {
       assert.ok(Number.isFinite(one.x[i] + one.y[i] + one.z[i]));
       assert.ok(one.a[i] >= 0 && one.a[i] <= 1, `alpha ${one.a[i]}`);
+      assert.ok(one.sz[i] > 0 && one.flat[i] > 0 && one.flat[i] <= 1);
       red += one.red[i];
     }
     assert.ok(red > 0, 'some red');
     assert.ok(red / one.n < 0.05, `red share ${red / one.n}`);
+  });
+
+  test(`${shape}: the fit holds every voxel, whatever the view`, () => {
+    const c = api.buildShape(shape, 1);
+    const e = api.extent(c);
+    assert.ok(e.w > 0 && e.h > 0);
+    c.step(30);
+    const cp = Math.cos(c.tilt);
+    const sp = Math.sin(c.tilt);
+    for (const theta of [Math.PI / 4 - api.SWAY, Math.PI / 4 + api.SWAY]) {
+      for (let i = 0; i < c.n; i++) {
+        const sx = c.x[i] * Math.cos(theta) + c.z[i] * Math.sin(theta);
+        const z1 = -c.x[i] * Math.sin(theta) + c.z[i] * Math.cos(theta);
+        const sy = -(c.y[i] * cp + z1 * sp);
+        assert.ok(Math.abs(sx - e.cx) <= e.w / 2 + 1e-6, `x ${sx}`);
+        assert.ok(Math.abs(sy - e.cy) <= e.h / 2 + 1e-6, `y ${sy}`);
+      }
+    }
   });
 
   test(`${shape}: fewer points on a smaller budget`, () => {
@@ -50,6 +70,70 @@ for (const shape of SHAPES) {
     assert.ok(small.n < full.n * 0.75, `${small.n} of ${full.n}`);
   });
 }
+
+test('the view sways about the corner, never past a side', () => {
+  for (let t = 0; t < 200; t += 0.7) {
+    const a = api.viewAngle({period: 70, spin: 0.6}, t);
+    assert.ok(a > 0.2 && a < Math.PI / 2 - 0.2, `${a}`);
+  }
+});
+
+test('colours parse and shade lightest on top in both themes', () => {
+  assert.deepEqual(api.parseColor('#f6f6f3', [0, 0, 0]), [246, 246, 243]);
+  assert.deepEqual(api.parseColor('#fff', [0, 0, 0]), [255, 255, 255]);
+  assert.deepEqual(api.parseColor('rgb(1, 2, 3)', [0, 0, 0]), [1, 2, 3]);
+  assert.deepEqual(api.parseColor('nonsense', [9, 9, 9]), [9, 9, 9]);
+  const lum = (css) => api.luminance(
+    css.match(/\d+/g).map(Number));
+  for (const [ink, paper] of [[[17, 17, 17], [246, 246, 243]],
+                              [[242, 241, 236], [17, 17, 17]]]) {
+    const f = api.shades(ink, paper);
+    assert.ok(lum(f.top) > lum(f.left), 'top over left');
+    assert.ok(lum(f.left) > lum(f.right), 'left over right');
+    // Fog takes every face towards the paper.
+    const far = api.shades(ink, paper, 0.5);
+    const d = (c) => Math.abs(lum(c) - api.luminance(paper));
+    assert.ok(d(far.right) < d(f.right));
+  }
+});
+
+test('the projection shows top, left (-z) and right (+x) faces', () => {
+  const p = api.projection(Math.PI / 4, Math.PI / 6);
+  // +x runs right and down, -z left and down, +y up.
+  assert.ok(p.ex[0] > 0 && p.ex[1] > 0);
+  assert.ok(-p.ez[0] < 0 && -p.ez[1] > 0);
+  assert.ok(p.ey[1] < 0);
+  assert.ok(Math.abs(api.cubeWidth(p) - Math.SQRT2) < 1e-9);
+});
+
+test('FWL tokens: keywords, actions, fields, numbers, comments', () => {
+  const kinds = (line) => Object.fromEntries(
+    api.fwlTokens(line).filter(([c]) => c).map(([c, t]) => [t, c]));
+  const a = kinds('drop if pkt.src_ip in corporate_blocklist # why');
+  assert.equal(a.drop, 'e-tok-drop');
+  assert.equal(a.if, 'e-tok-keyword');
+  assert.equal(a['pkt.src_ip'], 'e-tok-field');
+  assert.equal(a['# why'], 'e-tok-comment');
+  assert.equal(a.corporate_blocklist, undefined);
+  const b = kinds('remember pkt.src_ip in banned limited by '
+                  + 'rate_limit(100, per=src_ip)');
+  assert.equal(b.remember, 'e-tok-action');
+  assert.equal(b.rate_limit, 'e-tok-func');
+  assert.equal(b['100'], 'e-tok-number');
+  assert.equal(b['='], 'e-tok-op');
+  const c = kinds('@tc_egress(pods)');
+  assert.equal(c['@tc_egress'], 'e-tok-hook');
+  const d = kinds('allow if pkt.proto == tcp and pkt.dst_port == 22');
+  assert.equal(d.allow, 'e-tok-allow');
+  assert.equal(d.tcp, 'e-tok-const');
+  assert.equal(d['=='], 'e-tok-op');
+  // The tokens put the line back together.
+  for (const s of api.SCENE_ORDER) {
+    for (const line of s.lines) {
+      assert.equal(api.fwlTokens(line).map(([, t]) => t).join(''), line);
+    }
+  }
+});
 
 // The lines of a scene's last rule say its verdict.
 function decides(line, verdict) {
@@ -111,6 +195,48 @@ for (const scene of api.SCENE_ORDER) {
       free = p.at + held;
       rule = p.rules.join();
     }
+  });
+
+  test(`${scene.id}: a tick at each decision, the rule lit there`, () => {
+    const ticks = api.decisions(scene);
+    assert.equal(ticks.length, scene.packets.length);
+    let last = -Infinity;
+    for (const d of ticks) {
+      assert.ok(d.t > 0 && d.t < scene.period, `${d.t}`);
+      assert.ok(d.t >= last);
+      last = d.t;
+      const p = scene.packets[d.packet];
+      const st = api.sceneState(scene, d.t);
+      assert.equal(st.active.rule, p.rules[p.rules.length - 1]);
+      assert.equal(st.active.verdict, p.verdict);
+    }
+  });
+
+  test(`${scene.id}: stepping visits every decision, then wraps`, () => {
+    const ticks = api.decisions(scene);
+    let t = 0;
+    const seen = [];
+    for (let k = 0; k < ticks.length; k++) {
+      t = api.nextStop(scene, t);
+      seen.push(t);
+    }
+    // Bursts closer than a millisecond count as one stop.
+    assert.deepEqual(seen.map((x) => x.toFixed(6)),
+                     ticks.map((d) => d.t.toFixed(6)));
+    const next = api.nextStop(scene, t);
+    assert.ok(Math.abs(next - (scene.period + ticks[0].t)) < 1e-9);
+    // Many loops in, it still lands on a tick of that loop.
+    const far = api.nextStop(scene, 7 * scene.period + 0.01);
+    assert.ok(Math.abs(far - (7 * scene.period + ticks[0].t)) < 1e-9);
+  });
+
+  test(`${scene.id}: the tally counts each packet once a loop`, () => {
+    const end = api.sceneState(scene, scene.period - 1e-6);
+    const drops = scene.packets.filter((p) => p.verdict === 'drop').length;
+    assert.equal(end.dropped, drops);
+    assert.equal(end.allowed, scene.packets.length - drops);
+    const start = api.sceneState(scene, 0);
+    assert.equal(start.allowed + start.dropped, 0);
   });
 
   test(`${scene.id}: the still shows a deciding line`, () => {

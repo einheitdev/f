@@ -226,24 +226,57 @@ pre.e-panel__body {
   border-top: 1px solid var(--e-panel-rule);
 }
 
-.e-tok-keyword,
+/*
+ * Code colours, on the ink panels (ink in both themes). FWL: keywords
+ * violet, allow green, drop red (red is for drops), other actions and
+ * hooks bright, packet fields cyan, numbers and calls blue, strings and
+ * constants amber. Each is above 7:1 on both panels.
+ */
+/* tokens:begin */
+.e-tok-keyword {
+  color: #b9a7f0;
+}
+
+.e-tok-drop,
 .e-tok-fail {
   color: #ff6b60;
 }
 
+.e-tok-drop,
+.e-tok-allow,
+.e-tok-action,
 .e-tok-hook {
-  color: #ff6b60;
   font-weight: 600;
 }
 
-.e-tok-string,
+.e-tok-allow,
 .e-tok-pass {
   color: #8fd4ae;
 }
 
+.e-tok-action,
+.e-tok-hook {
+  color: #f2f1ec;
+}
+
+.e-tok-field {
+  color: #7fd3e0;
+}
+
 .e-tok-key,
-.e-tok-value {
+.e-tok-value,
+.e-tok-number,
+.e-tok-func {
   color: #9dbbf5;
+}
+
+.e-tok-string,
+.e-tok-const {
+  color: #e6c07b;
+}
+
+.e-tok-op {
+  color: #b5b4ae;
 }
 
 .e-tok-comment,
@@ -259,6 +292,7 @@ pre.e-panel__body {
   color: #f2f1ec;
   font-weight: 500;
 }
+/* tokens:end */
 
 /* Sections */
 .e-section {
@@ -976,40 +1010,193 @@ pre.e-panel__body {
 }
 
 /*
- * Scenes (src/components/PacketScene.tsx): FWL beside packets acting
- * it out, the deciding rule lit.
+ * Scenes (src/components/PacketScene.tsx): a player for a snippet of
+ * FWL. An ink frame holds a header (file, language, transport), a
+ * timeline of the loop with a tick at each decision, the code beside
+ * the stage, and a status line. Red marks drops only. The rules between
+ * the scene markers are also inlined by `npm run demo`.
  */
+/* scene:begin */
 .e-scene {
-  display: grid;
-  grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
-  grid-template-areas: "code stage" "caption stage";
-  grid-template-rows: auto 1fr;
-  column-gap: 4.5rem;
-  row-gap: 2rem;
   margin: 0;
 }
 
-.e-scene__code {
-  grid-area: code;
+.e-scene__player {
+  overflow: hidden;
+  background: var(--e-panel);
+  border: var(--e-border) solid var(--e-ink);
+  border-radius: 2px;
+  color: var(--e-panel-text);
+  font-family: var(--e-mono);
 }
 
-/* Lines keep their shape and scroll; a lit line spans the scroll. */
-pre.e-scene__body {
+[data-theme="dark"] .e-scene__player {
+  border-color: var(--e-panel-rule);
+}
+
+.e-scene__head {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.5rem 0.75rem 0.5rem 1.25rem;
+  background: var(--e-panel-bar);
+  font-size: 0.8rem;
+  color: var(--e-panel-text);
+}
+
+.e-scene__file {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.e-scene__lang {
+  padding: 0.1rem 0.4rem;
+  border: 1px solid var(--e-panel-rule);
+  border-radius: 2px;
+  font-size: 0.68rem;
+  letter-spacing: 0.08em;
+  color: var(--e-panel-muted);
+}
+
+.e-scene__controls {
+  display: flex;
+  gap: 0.25rem;
+  margin-left: auto;
+}
+
+.e-scene__button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  padding: 0;
+  border: 1px solid var(--e-panel-rule);
+  border-radius: 2px;
+  background: transparent;
+  color: var(--e-panel-text);
+  cursor: pointer;
+}
+
+.e-scene__button:hover:not(:disabled) {
+  border-color: var(--e-panel-muted);
+  background: rgba(242, 241, 236, 0.06);
+}
+
+.e-scene__button:focus-visible {
+  outline: 2px solid var(--e-panel-text);
+  outline-offset: 2px;
+}
+
+.e-scene__button:disabled {
+  color: var(--e-panel-muted);
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* The loop: a hairline track, a tick per decision, the playhead. */
+.e-scene__timeline {
+  --e-at: 0;
+  position: relative;
+  height: 1.1rem;
+  margin: 0 1.25rem;
+}
+
+.e-scene__track,
+.e-scene__timeline::before {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  height: 2px;
+  margin-top: -1px;
+  content: "";
+}
+
+.e-scene__track {
+  right: 0;
+  background: var(--e-panel-rule);
+}
+
+.e-scene__timeline::before {
+  z-index: 1;
+  width: calc(var(--e-at) * 100%);
+  background: var(--e-panel-muted);
+}
+
+.e-scene__tick {
+  position: absolute;
+  z-index: 2;
+  top: 50%;
+  width: 2px;
+  height: 8px;
+  margin: -4px 0 0 -1px;
+  background: var(--e-panel-text);
+}
+
+.e-scene__tick.is-drop {
+  background: #ff6b60;
+}
+
+.e-scene__playhead {
+  position: absolute;
+  z-index: 3;
+  top: 50%;
+  left: calc(var(--e-at) * 100%);
+  width: 8px;
+  height: 8px;
+  margin: -4px 0 0 -4px;
+  background: var(--e-panel-text);
+  box-shadow: 0 0 0 2px var(--e-panel);
+}
+
+.e-scene__body {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+  border-top: 1px solid var(--e-panel-rule);
+}
+
+/* The code: a gutter of line numbers, lines that wrap under their text. */
+pre.e-scene__code {
+  margin: 0;
   padding: 1rem 0;
+  overflow: visible;
+  background: transparent;
+  border-radius: 0;
+  color: var(--e-panel-text);
+  font-family: var(--e-mono);
+  font-size: 0.8rem;
+  line-height: 1.7;
+  white-space: pre-wrap;
 }
 
 .e-scene__line {
-  width: max-content;
-  min-width: 100%;
-  min-height: 1.6em;
-  padding: 0 1.25rem 0 calc(1.25rem - 2px);
-  border-left: 2px solid transparent;
+  display: grid;
+  grid-template-columns: 2.75rem minmax(0, 1fr);
+  min-height: 1.7em;
+  padding-right: 1rem;
+  border-left: 3px solid transparent;
   transition: background-color 160ms, border-color 160ms;
 }
 
+.e-scene__num {
+  padding-right: 0.9rem;
+  color: #6e6d68;
+  text-align: right;
+  user-select: none;
+}
+
+.e-scene__text {
+  overflow-wrap: anywhere;
+}
+
 .e-scene__line.is-lit {
-  background: rgba(242, 241, 236, 0.1);
-  border-left-color: #f2f1ec;
+  background: rgba(242, 241, 236, 0.09);
+  border-left-color: var(--e-panel-text);
+}
+
+.e-scene__line.is-lit .e-scene__num {
+  color: var(--e-panel-text);
 }
 
 .e-scene__line.is-drop {
@@ -1017,33 +1204,50 @@ pre.e-scene__body {
   border-left-color: #ff5a4e;
 }
 
-.e-scene__status {
-  display: flex;
-  gap: 0.85rem;
-  min-height: 2.6rem;
-  padding: 0.65rem 1.25rem;
-  border-top: 1px solid var(--e-panel-rule);
-  font-family: var(--e-mono);
-  font-size: 0.75rem;
-  color: var(--e-panel-muted);
-}
-
-.e-scene__verdict {
-  flex: none;
-  min-width: 3.5em;
-  font-weight: 500;
-  color: var(--e-panel-text);
-}
-
-.e-scene__verdict.is-drop {
+.e-scene__line.is-drop .e-scene__num {
   color: #ff6b60;
 }
 
+/* The verdict, at the end of the deciding line and in the status. */
+.e-scene__chip,
+.e-scene__verdict {
+  display: inline-block;
+  padding: 0 0.45rem;
+  border: 1px solid var(--e-panel-muted);
+  border-radius: 2px;
+  font-size: 0.7rem;
+  font-weight: 500;
+  line-height: 1.5;
+  letter-spacing: 0.04em;
+  color: var(--e-panel-text);
+  white-space: nowrap;
+}
+
+.e-scene__chip {
+  margin-left: 0.75rem;
+  vertical-align: 0.05em;
+}
+
+.e-scene__chip.is-pass,
+.e-scene__verdict.is-pass {
+  border-color: var(--e-panel-text);
+  background: var(--e-panel-text);
+  color: var(--e-panel);
+}
+
+.e-scene__chip.is-drop,
+.e-scene__verdict.is-drop {
+  border-color: #ff5a4e;
+  background: #ff5a4e;
+  color: #111111;
+}
+
+/* The stage: paper-2 ground; the floor's dots are on the canvas. */
 .e-scene__stage {
-  grid-area: stage;
   position: relative;
-  align-self: center;
-  aspect-ratio: 3 / 2;
+  min-height: 22rem;
+  background: var(--e-surface);
+  border-left: 1px solid var(--e-panel-rule);
 }
 
 .e-scene__canvas {
@@ -1054,9 +1258,49 @@ pre.e-scene__body {
   height: 100%;
 }
 
+.e-scene__status {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+  min-height: 2.9rem;
+  padding: 0.55rem 1.25rem;
+  border-top: 1px solid var(--e-panel-rule);
+  font-size: 0.78rem;
+  color: var(--e-panel-text);
+}
+
+.e-scene__verdict {
+  flex: none;
+  min-width: 4.2em;
+  text-align: center;
+}
+
+.e-scene__note {
+  flex: 1;
+  min-width: 0;
+  color: #d4d3cd;
+}
+
+.e-scene__tally {
+  display: flex;
+  flex: none;
+  gap: 1rem;
+  color: var(--e-panel-muted);
+  font-size: 0.72rem;
+}
+
+.e-scene__tally b {
+  font-weight: 500;
+  color: var(--e-panel-text);
+}
+
+.e-scene__tally .is-drop b {
+  color: #ff6b60;
+}
+
 .e-scene__caption {
-  grid-area: caption;
-  max-width: 60ch;
+  max-width: 66ch;
+  margin-top: 1.75rem;
   font-size: 0.98rem;
   line-height: 1.65;
   color: var(--e-ink-2);
@@ -1069,51 +1313,117 @@ pre.e-scene__body {
   text-underline-offset: 0.2em;
 }
 
+/* The tabs: a segmented control, the chosen one ink with a red rule. */
 .e-scenes__tabs {
   display: flex;
-  flex-wrap: wrap;
-  gap: 0.25rem 2rem;
-  margin-bottom: 3.5rem;
-  border-bottom: 1px solid var(--e-rule);
+  margin-bottom: 2rem;
+  overflow-x: auto;
+  border: 1px solid var(--e-rule-2);
+  border-radius: 2px;
 }
 
 .e-scenes__tab {
-  margin-bottom: -1px;
-  padding: 0.75rem 0;
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.1rem;
+  padding: 0.7rem 1.1rem 0.65rem;
   border: 0;
-  border-bottom: 2px solid transparent;
-  background: none;
+  border-right: 1px solid var(--e-rule-2);
+  background: transparent;
+  box-shadow: inset 0 -3px 0 transparent;
   color: var(--e-muted);
   font: inherit;
-  font-size: 0.98rem;
+  text-align: left;
   cursor: pointer;
+  transition: background-color 160ms, box-shadow 160ms;
+}
+
+.e-scenes__tab:last-child {
+  border-right: 0;
+}
+
+.e-scenes__title {
+  font-size: 0.98rem;
+  font-weight: 500;
+  line-height: 1.3;
+}
+
+.e-scenes__topic {
+  font-family: var(--e-mono);
+  font-size: 0.68rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
 }
 
 .e-scenes__tab:hover {
+  background: var(--e-surface);
   color: var(--e-ink);
+}
+
+.e-scenes__tab:focus-visible {
+  outline: 2px solid var(--e-ink);
+  outline-offset: -4px;
 }
 
 .e-scenes__tab.is-on {
-  color: var(--e-ink);
-  border-bottom-color: var(--e-red);
+  background: var(--e-ink);
+  box-shadow: inset 0 -3px 0 var(--e-red);
+  color: var(--e-paper);
+}
+
+.e-scenes__tab.is-on:focus-visible {
+  outline-color: var(--e-paper);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .e-scene__line {
+  .e-scene__line,
+  .e-scenes__tab {
     transition: none;
   }
 }
 
 @media (max-width: 996px) {
-  .e-trio,
-  .e-scene {
+  .e-scene__body {
     grid-template-columns: minmax(0, 1fr);
-    gap: 3rem;
   }
 
-  .e-scene {
-    grid-template-areas: "code" "stage" "caption";
-    grid-template-rows: auto;
+  .e-scene__stage {
+    min-height: 0;
+    aspect-ratio: 4 / 3;
+    border-top: 1px solid var(--e-panel-rule);
+    border-left: 0;
+  }
+}
+
+@media (max-width: 600px) {
+  pre.e-scene__code {
+    font-size: 0.72rem;
+  }
+
+  .e-scene__line {
+    grid-template-columns: 2.1rem minmax(0, 1fr);
+  }
+
+  .e-scene__stage {
+    aspect-ratio: 5 / 4;
+  }
+
+  .e-scene__status {
+    flex-wrap: wrap;
+  }
+
+  .e-scene__tally {
+    width: 100%;
+  }
+}
+/* scene:end */
+
+@media (max-width: 996px) {
+  .e-trio {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 3rem;
   }
 
   .e-hero__field {
@@ -1124,13 +1434,5 @@ pre.e-scene__body {
 @media (max-width: 600px) {
   .e-trio .e-field {
     height: 14rem;
-  }
-
-  pre.e-scene__body {
-    font-size: 0.7rem;
-  }
-
-  .e-scene__stage {
-    aspect-ratio: 5 / 4;
   }
 }

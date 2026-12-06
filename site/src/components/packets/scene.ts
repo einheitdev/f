@@ -7,6 +7,9 @@
 // rule deciding at the gate, so the page can light that line.
 
 import type {Colors, Renderer} from './driver';
+import {
+  drawBox, ISO, parseColor, shades, SpriteCache, type Faces, type RGB,
+} from './voxel';
 
 /** A place in a scene, in a unit square (0, 0 top left). */
 export interface SceneNode {
@@ -14,8 +17,10 @@ export interface SceneNode {
   x: number;
   y: number;
   label: string;
-  /** A table is drawn as a row of cells, a host as a block. */
+  /** A table is drawn as a tray of entries, a host as a cube. */
   kind?: 'host' | 'table';
+  /** For a table: how many of its tray's cells hold an entry already. */
+  entries?: number;
 }
 
 /** A mark a packet leaves on a place once it is decided. */
@@ -51,6 +56,8 @@ export interface Scene {
   id: string;
   /** The tab's label. */
   title: string;
+  /** One word under the tab's label: what the scene is about. */
+  topic: string;
   /** The panel's title: the file the snippet is from. */
   file: string;
   /** The file in the repository the lines are copied from. */
@@ -99,6 +106,9 @@ export interface SceneState {
   /** The place lit by the packet at the gate, if any. */
   touched: string | null;
   active: Active | null;
+  /** Packets decided so far in this loop, by verdict. */
+  allowed: number;
+  dropped: number;
 }
 
 /** Distance a packet covers in a second, in the unit square. */
@@ -126,6 +136,7 @@ export function sceneState(scene: Scene, t: number): SceneState {
   const g = scene.gate;
   const state: SceneState = {
     packets: [], marks: new Map(), touched: null, active: null,
+    allowed: 0, dropped: 0,
   };
   let latest = -Infinity;
   for (const p of scene.packets) {
@@ -174,6 +185,13 @@ export function sceneState(scene: Scene, t: number): SceneState {
       }
       state.packets.push(out);
     }
+    if (s >= held - hold) {
+      if (drop) {
+        state.dropped += 1;
+      } else {
+        state.allowed += 1;
+      }
+    }
     if (p.marks && s >= held - hold) {
       for (const m of p.marks) {
         state.marks.set(m.node, Boolean(m.red) || !!state.marks.get(m.node));
@@ -183,147 +201,366 @@ export function sceneState(scene: Scene, t: number): SceneState {
   return state;
 }
 
+
+/** A packet's decision: when its last rule is lit, and the verdict. */
+export interface Decision {
+  /** Seconds into the loop, in the middle of the deciding rule's hold. */
+  t: number;
+  verdict: 'pass' | 'drop';
+  /** Its index in Scene.packets. */
+  packet: number;
+}
+
+/** Every packet's decision in `scene`, in time order. */
+export function decisions(scene: Scene): Decision[] {
+  return scene.packets.map((p, packet) => {
+    const hold = p.hold ?? HOLD;
+    return {t: p.at + hold * (p.rules.length - 1) + hold / 2,
+            verdict: p.verdict, packet};
+  }).sort((a, b) => a.t - b.t);
+}
+
+/**
+ * The time of the first decision after `t` (seconds since the scene
+ * started, any number of loops in), wrapping into the next loop.
+ */
+export function nextStop(scene: Scene, t: number): number {
+  const all = decisions(scene);
+  const tau = ((t % scene.period) + scene.period) % scene.period;
+  const base = t - tau;
+  for (const d of all) {
+    if (d.t > tau + 1e-3) {
+      return base + d.t;
+    }
+  }
+  return base + scene.period + all[0].t;
+}
+
+/** What the page shows beside a scene: the lit rule and the tally. */
+export interface SceneView {
+  active: Active | null;
+  allowed: number;
+  dropped: number;
+}
+
 /** A stable key for an Active, to tell when it changes. */
 export function activeKey(a: Active | null): string {
   return a ? `${a.rule}|${a.verdict}|${a.note ?? ''}` : '';
 }
 
+/** A stable key for a SceneView, to tell when it changes. */
+export function viewKey(v: SceneView): string {
+  return `${activeKey(v.active)}|${v.allowed}|${v.dropped}`;
+}
+
+// The screen extent of a box under ISO, from its centre.
+function bounds(sx: number, sy: number, sz: number): {
+  left: number; right: number; top: number; bottom: number;
+} {
+  let left = 0;
+  let right = 0;
+  let top = 0;
+  let bottom = 0;
+  for (const x of [-sx / 2, sx / 2]) {
+    for (const y of [-sy / 2, sy / 2]) {
+      for (const z of [-sz / 2, sz / 2]) {
+        const u = x * ISO.ex[0] + y * ISO.ey[0] + z * ISO.ez[0];
+        const v = x * ISO.ex[1] + y * ISO.ey[1] + z * ISO.ez[1];
+        left = Math.min(left, u);
+        right = Math.max(right, u);
+        top = Math.min(top, v);
+        bottom = Math.max(bottom, v);
+      }
+    }
+  }
+  return {left, right, top, bottom};
+}
+
+// A table's tray: cells in rows and columns.
+const TRAY_COLS = 6;
+const TRAY_ROWS = 2;
+
 /**
- * A renderer for `scene`. `onActive` is called with the rule acting at
- * the gate whenever that changes (and with null when none is).
+ * A renderer for `scene`, in isometric view on a dotted floor: places
+ * as shaded boxes (a host a cube, a table a tray of entries), the gate
+ * a tall slab, routes dashed, packets voxels. `onView` is called with
+ * the rule acting at the gate and the loop's tally whenever they change.
  */
 export function sceneRenderer(
   scene: Scene,
-  onActive: (a: Active | null) => void,
+  onView: (v: SceneView) => void,
 ): Renderer {
   let W = 1;
   let H = 1;
   let dpr = 1;
-  let g = 2;
-  let pad = 10;
+  // The unit of the stage: everything is sized in it.
+  let U = 10;
+  let padX = 10;
+  let padTop = 10;
+  let padBottom = 10;
   let key = '\u0000';
+  let ground: HTMLCanvasElement | OffscreenCanvas | null = null;
+  let groundKey = '';
+  const sprites = new SpriteCache(400);
+  let palette = '';
+  let ink: RGB = [17, 17, 17];
+  let red: RGB = [224, 49, 43];
+  let paper: RGB = [246, 246, 243];
+  const looks = new Map<string, Faces>();
 
-  const px = (x: number): number => pad + x * (W - 2 * pad);
-  const py = (y: number): number => pad + y * (H - 2 * pad);
+  const px = (x: number): number => padX + x * (W - 2 * padX);
+  const py = (y: number): number => padTop + y * (H - padTop - padBottom);
 
-  const square = (ctx: CanvasRenderingContext2D, x: number, y: number,
-                  s: number): void => {
-    ctx.rect(Math.round(x - s / 2), Math.round(y - s / 2), s, s);
+  // Faces for ink or red, faded towards the paper by `fade`.
+  const look = (isRed: boolean, fade: number): Faces => {
+    const k = `${isRed ? 'r' : 'i'}${fade.toFixed(2)}`;
+    let f = looks.get(k);
+    if (!f) {
+      f = shades(isRed ? red : ink, paper, fade);
+      looks.set(k, f);
+    }
+    return f;
   };
 
-  // Dotted routes between the places and the gate.
-  const routes = (ctx: CanvasRenderingContext2D, colors: Colors): void => {
-    const seen = new Set<string>();
-    ctx.globalAlpha = 0.22;
-    ctx.fillStyle = colors.ink;
-    ctx.beginPath();
-    const s = Math.max(1, Math.round(g * 0.6));
+  const paint = (colors: Colors): void => {
+    const k = `${colors.ink}|${colors.red}|${colors.paper}`;
+    if (k === palette) {
+      return;
+    }
+    palette = k;
+    ink = parseColor(colors.ink, ink);
+    red = parseColor(colors.red, red);
+    paper = parseColor(colors.paper, paper);
+    looks.clear();
+    sprites.clear();
+    groundKey = '';
+  };
+
+  // The size of a place's box: sx (along x), sy (height), sz.
+  const boxOf = (n: SceneNode): [number, number, number] =>
+    n.kind === 'table' ? [TRAY_COLS * 0.62 * U, 0.32 * U,
+                          TRAY_ROWS * 0.62 * U]
+      : [1.15 * U, 1.15 * U, 1.15 * U];
+
+  // The gate: a tall thin wall, long along x.
+  const gateBox = (): [number, number, number] =>
+    [2.3 * U, 3.6 * U, 0.42 * U];
+
+  const routeIds = (): string[] => {
+    const seen: string[] = [];
     for (const p of scene.packets) {
       for (const id of [p.from, p.to]) {
-        if (seen.has(id)) {
+        if (!seen.includes(id)) {
+          seen.push(id);
+        }
+      }
+    }
+    return seen;
+  };
+
+  // The floor's dots and the routes, which do not move: drawn once.
+  const drawGround = (colors: Colors): void => {
+    const k = `${W}x${H}|${palette}`;
+    if (k === groundKey && ground) {
+      return;
+    }
+    groundKey = k;
+    ground = typeof OffscreenCanvas !== 'undefined'
+      ? new OffscreenCanvas(W, H)
+      : Object.assign(document.createElement('canvas'), {width: W,
+                                                         height: H});
+    const g = ground.getContext('2d') as CanvasRenderingContext2D | null;
+    if (!g) {
+      return;
+    }
+    // A quiet isometric grid of dots for the floor.
+    const step = U * 0.95;
+    const d = Math.max(1, Math.round(1.5 * dpr));
+    g.fillStyle = colors.ink;
+    g.globalAlpha = 0.2;
+    g.beginPath();
+    for (let row = 0, y = step / 4; y < H; row++, y += step / 2) {
+      for (let x = (row % 2) * step; x < W; x += 2 * step) {
+        g.rect(Math.round(x - d / 2), Math.round(y - d / 2), d, d);
+      }
+    }
+    g.fill();
+    // Routes: dashed, from each place to the gate.
+    g.globalAlpha = 0.38;
+    g.strokeStyle = colors.ink;
+    g.lineWidth = 2 * dpr;
+    g.setLineDash([5 * dpr, 5 * dpr]);
+    g.beginPath();
+    const gx = px(scene.gate.x);
+    const gy = py(scene.gate.y);
+    for (const id of routeIds()) {
+      const n = place(scene, id);
+      g.moveTo(px(n.x), py(n.y));
+      g.lineTo(gx, gy);
+    }
+    g.stroke();
+    g.setLineDash([]);
+    g.globalAlpha = 1;
+  };
+
+  // Text aligned at x, kept inside the stage on a narrow screen.
+  const label = (ctx: CanvasRenderingContext2D, s: string, x: number,
+                 y: number, align: CanvasTextAlign): void => {
+    const w = ctx.measureText(s).width;
+    const left = align === 'left' ? x : align === 'right' ? x - w
+      : x - w / 2;
+    const edge = 4 * dpr;
+    const fixed = Math.max(edge, Math.min(W - edge - w, left));
+    ctx.textAlign = 'left';
+    ctx.fillText(s, fixed, y);
+  };
+
+  // A tag over a packet: text on a chip of the ground's colour.
+  const tag = (ctx: CanvasRenderingContext2D, s: string, x: number,
+               y: number, align: CanvasTextAlign, font: number,
+               colors: Colors): void => {
+    const w = ctx.measureText(s).width;
+    const padH = 0.35 * font;
+    const edge = 4 * dpr + padH;
+    const left = Math.max(edge, Math.min(W - edge - w,
+                                         align === 'right' ? x - w : x));
+    ctx.fillStyle = colors.paper;
+    ctx.fillRect(Math.round(left - padH), Math.round(y - 0.2 * font),
+                 Math.round(w + 2 * padH), Math.round(font * 1.4));
+    ctx.fillStyle = colors.ink2;
+    label(ctx, s, left, y, 'left');
+  };
+
+  // A table: a thin slab with a tray of entries on it, some filled.
+  const tray = (ctx: CanvasRenderingContext2D, n: SceneNode, x: number,
+                y: number, fade: number, filled: number,
+                redEntry: boolean): void => {
+    const [sx, sy, sz] = boxOf(n);
+    drawBox(ctx, ISO, x, y, sx, sy, sz, look(false, fade), dpr);
+    const cell = sx / TRAY_COLS;
+    const v = cell * 0.72;
+    const across = Math.round(v * 1.414);
+    let k = 0;
+    for (let r = TRAY_ROWS - 1; r >= 0; r--) {
+      for (let c = 0; c < TRAY_COLS; c++) {
+        const isRed = redEntry && k === filled - 1;
+        const on = k < filled;
+        k += 1;
+        // Centre of the cell, on the slab's top face.
+        const ux = -sx / 2 + cell * (c + 0.5);
+        const uz = -sz / 2 + cell * (r + 0.5);
+        const uy = sy / 2 + v / 2;
+        const cx = x + ux * ISO.ex[0] + uy * ISO.ey[0] + uz * ISO.ez[0];
+        const cy = y + ux * ISO.ex[1] + uy * ISO.ey[1] + uz * ISO.ez[1];
+        if (!on) {
           continue;
         }
-        seen.add(id);
-        const n = place(scene, id);
-        const x0 = px(n.x);
-        const y0 = py(n.y);
-        const x1 = px(scene.gate.x);
-        const y1 = py(scene.gate.y);
-        const k = Math.round(Math.hypot(x1 - x0, y1 - y0) / (g * 3.2));
-        for (let i = 2; i < k - 1; i++) {
-          square(ctx, lerp(x0, x1, i / k), lerp(y0, y1, i / k), s);
-        }
+        const f = isRed ? 0 : fade;
+        const sp = sprites.get(`${isRed ? 'r' : 'i'}${f.toFixed(2)}`, ISO,
+                               look(isRed, f), across);
+        ctx.drawImage(sp.canvas, Math.round(cx - sp.ox),
+                      Math.round(cy - sp.oy));
       }
     }
-    ctx.fill();
-  };
-
-  // A block of glyphs drawn in 2.5D: columns stepped back and up.
-  const block = (ctx: CanvasRenderingContext2D, cx: number, cy: number,
-                 cols: number, rows: number, deep: number): void => {
-    const step = g * 2;
-    const w = (cols - 1) * step;
-    const h = (rows - 1) * step;
-    ctx.beginPath();
-    for (let d = deep - 1; d >= 0; d--) {
-      for (let c = 0; c < cols; c++) {
-        for (let r = 0; r < rows; r++) {
-          const front = d === 0 || c === cols - 1 || r === 0;
-          if (!front) {
-            continue;
-          }
-          square(ctx, cx - w / 2 + c * step + d * step * 0.7,
-                 cy - h / 2 + r * step - d * step * 0.5, g);
-        }
-      }
-    }
-    ctx.fill();
-  };
-
-  const text = (ctx: CanvasRenderingContext2D, s: string, x: number,
-                y: number, align: CanvasTextAlign): void => {
-    ctx.textAlign = align;
-    ctx.fillText(s, x, y);
   };
 
   return {
     resize(w: number, h: number, ratio: number): void {
       dpr = ratio;
-      W = w * ratio;
-      H = h * ratio;
-      g = Math.max(2, Math.round(Math.min(w, h) / 120 * ratio));
-      pad = Math.round(Math.min(W, H) * 0.09);
+      W = Math.round(w * ratio);
+      H = Math.round(h * ratio);
+      U = Math.min(W / 22, H / 12.5);
+      padX = 1.6 * U;
+      padTop = 1.3 * U;
+      padBottom = 2.2 * U;
+      groundKey = '';
     },
 
     draw(ctx: CanvasRenderingContext2D, t: number, colors: Colors): void {
       const st = sceneState(scene, t);
-      const k = activeKey(st.active);
+      const view: SceneView = {active: st.active, allowed: st.allowed,
+                               dropped: st.dropped};
+      const k = viewKey(view);
       if (k !== key) {
         key = k;
-        onActive(st.active);
+        onView(view);
       }
-      routes(ctx, colors);
-      const font = Math.round(11 * dpr);
+      paint(colors);
+      drawGround(colors);
+      if (ground) {
+        ctx.drawImage(ground, 0, 0);
+      }
+      const font = Math.round(12.5 * dpr);
       ctx.font = `${font}px ${colors.mono}`;
       ctx.textBaseline = 'top';
-      // The gate: a tall slab of glyphs.
       const gx = px(scene.gate.x);
       const gy = py(scene.gate.y);
-      const rows = Math.max(6, Math.round((H * 0.5) / (g * 2)));
-      ctx.globalAlpha = 0.6;
-      ctx.fillStyle = colors.ink;
-      block(ctx, gx, gy, 1, rows, 3);
-      ctx.globalAlpha = 0.75;
-      text(ctx, scene.gate.label, gx + g, gy + rows * g + g * 2,
-           'center');
-      // The places, marked or lit.
+      const busy = st.active !== null;
+      const dropping = st.active?.verdict === 'drop';
+
+      // A lookup: the gate to the table it reads, while it reads it.
       for (const n of scene.nodes) {
+        if (n.kind !== 'table') {
+          continue;
+        }
+        const lit = st.touched === n.id;
+        ctx.globalAlpha = lit ? 0.9 : 0.3;
+        ctx.strokeStyle = lit && dropping ? colors.red : colors.ink;
+        ctx.lineWidth = 2 * dpr;
+        ctx.setLineDash(lit ? [] : [2 * dpr, 4 * dpr]);
+        ctx.beginPath();
+        ctx.moveTo(gx, gy + bounds(...gateBox()).top);
+        ctx.lineTo(px(n.x), py(n.y));
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.globalAlpha = 1;
+      }
+
+      // The places, back (top of the stage) to front.
+      const order = [...scene.nodes].sort((a, b) => a.y - b.y);
+      for (const n of order) {
         const x = px(n.x);
         const y = py(n.y);
         const mark = st.marks.get(n.id);
         const lit = st.touched === n.id;
-        const red = mark === true
-          || (lit && st.active?.verdict === 'drop');
-        ctx.fillStyle = red ? colors.red : colors.ink;
-        ctx.globalAlpha = mark !== undefined || lit ? 1 : 0.45;
-        const table = n.kind === 'table';
-        const cols = table ? 8 : 3;
-        const rs = table ? 2 : 3;
-        block(ctx, x, y, cols, rs, table ? 1 : 3);
-        const half = ((cols - 1) * g * 2) / 2;
-        const below = y + rs * g + g * 2.5;
-        ctx.globalAlpha = 0.75;
-        ctx.fillStyle = colors.ink;
-        if (n.x < 0.25) {
-          text(ctx, n.label, x - half, below, 'left');
-        } else if (n.x > 0.75) {
-          text(ctx, n.label, x + half + g * 2, below, 'right');
+        const [sx, sy, sz] = boxOf(n);
+        const b = bounds(sx, sy, sz);
+        const fade = mark !== undefined || lit ? 0 : 0.42;
+        if (n.kind === 'table') {
+          const filled = (n.entries ?? 0) + (mark !== undefined ? 1 : 0);
+          tray(ctx, n, x, y, fade, filled, mark === true);
         } else {
-          text(ctx, n.label, x + g, below, 'center');
+          const isRed = mark === true;
+          drawBox(ctx, ISO, x, y, sx, sy, sz, look(isRed, fade), dpr);
+        }
+        ctx.fillStyle = colors.ink2;
+        const beside = x + b.right + 0.5 * U;
+        if (n.kind === 'table'
+            && beside + ctx.measureText(n.label).width < W - 4 * dpr) {
+          label(ctx, n.label, beside, y - font / 2, 'left');
+        } else if (n.kind === 'table') {
+          // No room beside it: under the tray's left end.
+          label(ctx, n.label, x + b.left, y + b.bottom + 0.3 * U, 'left');
+        } else if (n.x < 0.25) {
+          label(ctx, n.label, x + b.left, y + b.bottom + 0.4 * U, 'left');
+        } else if (n.x > 0.75) {
+          label(ctx, n.label, x + b.right, y + b.bottom + 0.4 * U,
+                'right');
+        } else {
+          label(ctx, n.label, x, y + b.bottom + 0.4 * U, 'center');
         }
       }
+
+      // The gate, solid while a rule acts in it.
+      const [gsx, gsy, gsz] = gateBox();
+      const gb = bounds(gsx, gsy, gsz);
+      drawBox(ctx, ISO, gx, gy, gsx, gsy, gsz, look(false, busy ? 0 : 0.3),
+              dpr);
+      ctx.fillStyle = colors.ink2;
+      label(ctx, scene.gate.label, gx, gy + gb.bottom + 0.4 * U, 'center');
+
       // The packets, with their tags.
-      const ps = g * 2.4;
+      const across = Math.max(Math.round(9.5 * dpr), Math.round(0.4 * U));
       for (const p of st.packets) {
         if (p.alpha <= 0.01) {
           continue;
@@ -331,19 +568,20 @@ export function sceneRenderer(
         const x = px(p.x);
         const y = py(p.y);
         ctx.globalAlpha = p.alpha;
-        ctx.fillStyle = p.red ? colors.red : colors.ink;
-        ctx.beginPath();
-        square(ctx, x, y, Math.round(ps));
-        ctx.fill();
-        if (p.tag) {
-          ctx.globalAlpha = p.alpha * 0.85;
-          const above = y - ps - font * 1.2;
+        const sp = sprites.get(p.red ? 'r0' : 'i0', ISO, look(p.red, 0),
+                               across);
+        ctx.drawImage(sp.canvas, Math.round(x - sp.ox),
+                      Math.round(y - sp.oy));
+        // Tags only on packets well in view, so a fading one does not
+        // cross a new one's tag.
+        if (p.tag && p.alpha > 0.6) {
+          const above = y - across - font * 1.3;
           // Near the edges the tag reads inwards; in the middle it sits
           // to the right, clear of the gate.
           const align = p.x > 0.7 ? 'right' : 'left';
-          const off = p.x < 0.3 ? -ps / 2
-            : align === 'right' ? ps / 2 : ps * 1.5;
-          text(ctx, p.tag, x + off, above, align);
+          const off = p.x < 0.3 ? -across / 2
+            : align === 'right' ? across / 2 : gb.right + 0.3 * U;
+          tag(ctx, p.tag, x + off, above, align, font, colors);
         }
       }
       ctx.globalAlpha = 1;

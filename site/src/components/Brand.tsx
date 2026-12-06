@@ -1,6 +1,7 @@
 import React from 'react';
 import Link from '@docusaurus/Link';
 import clsx from 'clsx';
+import {fwlTokens, yamlTokens} from '@site/src/components/tokens';
 
 // The building blocks of the home and product pages, in the identity:
 // section labels, buttons, the ink code and terminal panels, figures.
@@ -111,81 +112,6 @@ export function Terminal({lines}: {lines: string[]}): React.ReactElement {
       ))}
     </pre>
   );
-}
-
-const FWL_WORDS = new Set([
-  'table', 'kind', 'max', 'ttl', 'source', 'endpoints', 'drop', 'allow',
-  'default', 'remember', 'if', 'in', 'and', 'or', 'not', 'limited', 'by',
-  'redirect', 'to', 'per',
-]);
-
-type Token = [string, string];
-
-// FWL tokens: comments, hooks (@xdp), keywords, packet fields, numbers,
-// strings.
-export function fwlTokens(line: string): Token[] {
-  const out: Token[] = [];
-  const re = new RegExp([
-    '(#.*$)', '(@\\w+)', '("[^"]*")', '(pkt(?:\\.\\w+)+)', '(\\b\\d+\\b)',
-    '([A-Za-z_]\\w*)',
-  ].join('|'), 'g');
-  let last = 0;
-  for (const m of line.matchAll(re)) {
-    const i = m.index ?? 0;
-    if (i > last) {
-      out.push(['', line.slice(last, i)]);
-    }
-    let cls = '';
-    if (m[1]) {
-      cls = 'e-tok-comment';
-    } else if (m[2]) {
-      cls = 'e-tok-hook';
-    } else if (m[3]) {
-      cls = 'e-tok-string';
-    } else if (m[4] || m[5]) {
-      cls = 'e-tok-value';
-    } else if (m[6] && FWL_WORDS.has(m[6])) {
-      cls = 'e-tok-keyword';
-    }
-    out.push([cls, m[0]]);
-    last = i + m[0].length;
-  }
-  if (last < line.length) {
-    out.push(['', line.slice(last)]);
-  }
-  return out;
-}
-
-// YAML tokens: a comment, or a key and its value.
-export function yamlTokens(line: string): Token[] {
-  if (/^\s*#/.test(line)) {
-    return [['e-tok-comment', line]];
-  }
-  const m = line.match(/^(\s*(?:- )?)([\w./-]+)(:)(.*)$/);
-  if (!m) {
-    return valueTokens(line);
-  }
-  return [['', m[1]], ['e-tok-key', m[2]], ['', m[3]],
-          ...valueTokens(m[4])];
-}
-
-function valueTokens(text: string): Token[] {
-  const out: Token[] = [];
-  const re = /("[^"]*")|(\b(?:true|false|\d+)\b)|([\w.-]+(?=: ))/g;
-  let last = 0;
-  for (const m of text.matchAll(re)) {
-    const i = m.index ?? 0;
-    if (i > last) {
-      out.push(['', text.slice(last, i)]);
-    }
-    out.push([m[1] ? 'e-tok-string' : m[2] ? 'e-tok-value' : 'e-tok-key',
-              m[0]]);
-    last = i + m[0].length;
-  }
-  if (last < text.length) {
-    out.push(['', text.slice(last)]);
-  }
-  return out;
 }
 
 // A Kubernetes manifest whose `policy: |` block is FWL, highlighted as

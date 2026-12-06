@@ -386,7 +386,8 @@ function Closing(): React.ReactElement {
           </div>
         </div>
         <PacketField shape="layers" className="e-cta__field"
-                     inkVar="--e-cta-text" seed={31} />
+                     inkVar="--e-cta-text" paperVar="--e-cta-bg"
+                     seed={31} />
       </div>
     </section>
   );
