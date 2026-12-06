@@ -6,6 +6,8 @@ import pytest
 
 from f_agent import agent
 from f_agent import configspec
+from f_agent import lbpool
+from f_agent import lease
 
 yaml = pytest.importorskip("yaml")
 
@@ -61,6 +63,67 @@ def test_the_agent_may_post_events():
       assert rules and "create" in rules[0]["verbs"]
       return
   raise AssertionError("no ClusterRole")
+
+def _rules(kind, name):
+  for doc in yaml.safe_load_all(MANIFEST.read_text()):
+    if doc and doc.get("kind") == kind and doc["metadata"]["name"] == name:
+      return doc
+  raise AssertionError(f"no {kind} {name}")
+
+def test_the_agent_may_do_what_loadbalancer_pools_need_and_no_more():
+  # lb.py: read the pools, write their status and the Services' status
+  # (never a Service itself), and keep Leases in f-lb only.
+  rules = _rules("ClusterRole", "f-agent")["rules"]
+
+  def verbs(group, resource):
+    return sorted(v for r in rules if group in r["apiGroups"]
+                  and resource in r["resources"] for v in r["verbs"])
+  assert verbs("f.einheit.dev", "loadbalancerpools") == [
+    "get", "list", "watch"]
+  assert verbs("f.einheit.dev", "loadbalancerpools/status") == ["patch"]
+  assert verbs("", "services/status") == ["patch"]
+  assert verbs("", "services") == ["get", "list", "watch"]
+  assert not verbs("coordination.k8s.io", "leases")
+  role = _rules("Role", "f-agent-lb")
+  assert role["metadata"]["namespace"] == lease.NAMESPACE
+  assert role["rules"] == [{
+    "apiGroups": ["coordination.k8s.io"], "resources": ["leases"],
+    "verbs": ["get", "list", "watch", "create", "update"]}]
+  binding = _rules("RoleBinding", "f-agent-lb")
+  assert binding["metadata"]["namespace"] == lease.NAMESPACE
+  assert binding["subjects"] == [{"kind": "ServiceAccount",
+                                  "name": "f-agent",
+                                  "namespace": "kube-system"}]
+  assert _rules("Namespace", lease.NAMESPACE)
+
+def test_the_pool_crd_holds_what_the_agent_reads():
+  crd = _rules("CustomResourceDefinition",
+               "loadbalancerpools.f.einheit.dev")
+  assert crd["spec"]["scope"] == "Cluster"
+  assert lbpool.API_PATH == (
+    f"/apis/{crd['spec']['group']}/{crd['spec']['versions'][0]['name']}/"
+    f"{crd['spec']['names']['plural']}")
+  version = crd["spec"]["versions"][0]
+  assert version["subresources"] == {"status": {}}
+  schema = version["schema"]["openAPIV3Schema"]["properties"]
+  spec = schema["spec"]["properties"]
+  # Every field of the spec is one Pool.from_api reads, and the status
+  # is what pool_status writes.
+  assert sorted(spec) == ["addresses", "announce", "autoAssign", "default",
+                          "namespaceSelector", "serviceSelector"]
+  assert sorted(spec["announce"]["properties"]) == [
+    "interface", "nodeSelector", "type"]
+  assert spec["announce"]["properties"]["type"]["enum"] == ["l2"]
+  pool = lbpool.Pool.from_api({"metadata": {"name": "p"}, "spec": {
+    "addresses": ["192.0.2.1"]}})
+  assert sorted(schema["status"]["properties"]) == sorted(
+    lbpool.pool_status(pool, 0))
+  assert (spec["default"]["default"], spec["autoAssign"]["default"]) == (
+    pool.default, pool.auto_assign)
+  columns = {c["name"]: c["jsonPath"]
+             for c in version["additionalPrinterColumns"]}
+  assert columns["Used"] == ".status.used"
+  assert columns["Free"] == ".status.free"
 
 def test_a_services_max_under_one_is_refused():
   assert agent.main(["--node-name", "a", "--services-max", "0"]) == 2

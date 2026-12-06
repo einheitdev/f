@@ -54,6 +54,7 @@ from f_agent import healthcheck
 from f_agent import identity as ids
 from f_agent import incremental
 from f_agent import kube
+from f_agent import lb as lbctl
 from f_agent import leftovers
 from f_agent import metrics
 from f_agent import model
@@ -2029,9 +2030,27 @@ def main(argv=None):
   if args.identities == "cluster":
     allocator = ids.ClusterAllocator(
       ids.ConfigMapStore(client, namespace), local=allocator)
-  informers = [kube.Informer(client, path, kind, store.apply,
+  # LoadBalancerPools (lb.py): a thread of its own, which reads the
+  # Services off the same watch as the store. Its API calls time out
+  # quickly: a Lease renewed late is a Lease lost.
+  balancer = lbctl.Controller(
+    kube.Client.in_cluster(*addrs[0], fallbacks=addrs[1:], timeout=5.0),
+    store, args.node_name, rec.stats, nodeports=config.nodeports,
+    uplink=lambda: rec.uplink,
+    owner=lbctl.node_owner(client, args.node_name))
+
+  def sink_for(kind):
+    if kind != "services":
+      return store.apply
+
+    def both(event):
+      store.apply(event)
+      balancer.service_sink(event)
+    return both
+  informers = [kube.Informer(client, path, kind, sink_for(kind),
                              optional=kind in OPTIONAL)
                for kind, path, _f, _a in RESOURCES]
+  informers += balancer.informers()
   if isinstance(allocator, ids.ClusterAllocator):
     informers.append(identity_informer(client, namespace, allocator, store))
   agent = Agent(args, fd, store, rec, allocator, numbers,
@@ -2049,6 +2068,7 @@ def main(argv=None):
                 wg=wireguard.Device(args.wireguard_key, args.wireguard_port),
                 wg_publisher=wireguard.Publisher(client, args.node_name),
                 dsr_publisher=dsr.Publisher(client, args.node_name))
+  balancer.state = agent.state
   agent.state.set("config", {"unknown_keys": unknown})
   agent.state.set("leftovers", leftover)
   agent.state.set("nodeport_acceleration",
@@ -2088,6 +2108,8 @@ def main(argv=None):
   def stop(_sig, _frame):
     LOG.info("stopping")
     agent.stop.set()
+    balancer.stop_event.set()
+    balancer.wake.set()
     for i in informers:
       i.stop_event.set()
   signal.signal(signal.SIGTERM, stop)
@@ -2097,7 +2119,11 @@ def main(argv=None):
     inf.start()
   # Not for the identity numbering: until its watch lists it (a Role
   # without list and watch on it, say), it is read on a timer.
-  cluster_informers = [i for i in informers if i.kind != IDENTITIES]
+  # Nor for the LoadBalancerPools' and their Leases': the node's
+  # network does not wait for them (lb.py waits itself).
+  cluster_informers = [i for i in informers
+                       if i.kind not in (IDENTITIES, lbctl.POOLS,
+                                         lbctl.LEASES)]
   said = None
   while not kube.wait_synced(cluster_informers, 30):
     if agent.stop.is_set():
@@ -2122,9 +2148,14 @@ def main(argv=None):
   if not _wait_for_fd(fd, args, agent.stop):
     return 0
   rec.adopt()
+  balancer.start()
   try:
     agent.run()
   finally:
+    # Its Leases given up, so another node announces at once.
+    balancer.stop_event.set()
+    balancer.wake.set()
+    balancer.join(timeout=10)
     agent.health.close()
     if proxy_endpoint is not None:
       proxy_endpoint.close()
