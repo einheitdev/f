@@ -1,0 +1,94 @@
+# Envoy Gateway's namespace, closed. Two kinds of pods live in it: the
+# controller (`envoy-gateway`) and, for each Gateway, Envoy proxies.
+#
+#   * The world reaches the proxies on the ports Envoy listens on,
+#     which are not the Gateway's: a listener on 80 is container port
+#     10080, one on 443 is 10443 (10000 is added to a port under 1024);
+#     a listener on 1024 or above keeps its port. NetworkPolicy judges
+#     the pod's port. List every listener of every Gateway here.
+#   * The proxies reach the controller (xDS, 18000 to 18002) and the
+#     backends; the controller reaches the API server, and the API
+#     server reaches the controller's webhook on 9443 from a node's
+#     address (see ingress-nginx-networkpolicy.yaml for why both name
+#     an address).
+#
+# Replace 192.0.2.10/32 with your control plane nodes' addresses, and
+# `app` with your backends' namespaces.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: envoy-gateway-system
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: proxy
+  namespace: envoy-gateway-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: envoy
+      app.kubernetes.io/component: proxy
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports:
+        - {protocol: TCP, port: 10080}
+        - {protocol: TCP, port: 10443}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {control-plane: envoy-gateway}
+      ports:
+        - {protocol: TCP, port: 18000}
+        - {protocol: TCP, port: 18001}
+        - {protocol: TCP, port: 18002}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: app}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: controller
+  namespace: envoy-gateway-system
+spec:
+  podSelector:
+    matchLabels: {control-plane: envoy-gateway}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: envoy}
+      ports:
+        - {protocol: TCP, port: 18000}
+        - {protocol: TCP, port: 18001}
+        - {protocol: TCP, port: 18002}
+    - from:
+        - ipBlock: {cidr: 192.0.2.10/32}
+      ports:
+        - {protocol: TCP, port: 9443}
+  egress:
+    - to:
+        - ipBlock: {cidr: 192.0.2.10/32}
+      ports:
+        - {protocol: TCP, port: 6443}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}

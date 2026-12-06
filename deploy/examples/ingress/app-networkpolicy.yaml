@@ -1,0 +1,35 @@
+# The application's namespace behind an ingress controller: nothing
+# reaches its pods but the controller's. Here the namespace is `app`
+# and the backends listen on 8080; keep the `from` entry of the
+# controller you run.
+#
+# The namespace selectors match the proxies' pods. A controller on the
+# host network (`hostNetwork: true`) is the node to NetworkPolicy, not
+# its namespace: allow the nodes' addresses with an ipBlock instead
+# (docs/ingress.md, "The controller on the host network").
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: app
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: from-ingress
+  namespace: app
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: ingress-nginx}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: envoy-gateway-system
+      ports:
+        - {protocol: TCP, port: 8080}
