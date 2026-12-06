@@ -47,3 +47,8 @@ def test_series_name_the_versions_measured():
   assert all(v is None for v in rr[2][2])
   # The WireGuard rows need the -wireguard runs, absent here.
   assert rr[0][2][-1] is None
+
+def test_blog_copies_are_the_charts():
+  """A post's copy of a chart is byte for byte the chart docs/img has."""
+  for name, post in mc.BLOG_COPIES:
+    assert (post / name).read_bytes() == (mc.OUT / name).read_bytes(), name
