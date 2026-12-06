@@ -56,6 +56,7 @@
 #include "einheit/ui/stream.h"
 
 #include "adapters/fw/views.h"
+#include "f/control_socket.h"
 #include "f/protocol.h"
 #include "f/types.h"
 
@@ -149,46 +150,80 @@ auto StateSemantic(const std::string& s) -> std::string {
 // back with an `error` payload, and rendering that as an empty table
 // tells the operator there are no zones / no counters when the truth
 // is that nobody could ask.
-using DaemonReply = FdAnswer;
+//
+// `reason` is the machine half of `error` when fd could not be asked
+// at all: socket_missing, permission_denied, not_listening or
+// no_answer (f::ReachName). Empty when fd answered, even with an
+// error of its own.
+struct DaemonReply : FdAnswer {
+  std::string reason;
+};
 
 // Send a single-byte control command to fd and classify the answer.
 // The v0.4 zone/NAT/conntrack views read their data from the daemon's
 // control surface (same commands the CLI uses) rather than the pinned
 // maps.
-// When fd last failed to answer. A page asks fd several things in a
-// row; once one has timed out, the rest would each wait the same
-// second for the same silence. For a short while after a failure the
-// answer is given without asking again.
-std::mutex& FdDownMu() {
-  static std::mutex m;
-  return m;
-}
-std::chrono::steady_clock::time_point& FdDownSince() {
-  static std::chrono::steady_clock::time_point t{};
-  return t;
+//
+// Why fd last could not be asked, and when. A page asks fd several
+// things in a row; once one has timed out, the rest would each wait
+// the same second for the same silence. For a short while after a
+// failure the answer is given without asking again.
+//
+// It is also where the journal learns WHY. A dashboard that ran as
+// www-data against a 0600 root socket rendered "disconnected" on
+// every packaged box and logged nothing, because a ZMQ connect to a
+// socket it may not open does not fail: it waits. Each change of
+// reason is one line; a steady state is silent.
+struct FdReach {
+  std::mutex mu;
+  std::chrono::steady_clock::time_point silent_since{};
+  f::Reach silent_why = f::Reach::kReachable;
+  f::ReachChange change;
+};
+FdReach& Fd() {
+  static FdReach r;
+  return r;
 }
 constexpr auto kFdDownMemory = std::chrono::seconds(3);
+
+// Record what was found, log it when it is news, and fill the reply.
+auto Unreachable(const std::string& fd_socket, f::Reach why,
+                 DaemonReply out) -> DaemonReply {
+  out.ok = false;
+  out.reason = std::string(f::ReachName(why));
+  out.error = f::ReachText(why, fd_socket);
+  std::lock_guard<std::mutex> lk(Fd().mu);
+  if (Fd().change.Note(why)) {
+    spdlog::warn("cannot reach fd [{}]: {}", out.reason, out.error);
+  }
+  return out;
+}
+
+auto Reached(const std::string& fd_socket) -> void {
+  std::lock_guard<std::mutex> lk(Fd().mu);
+  Fd().silent_since = std::chrono::steady_clock::time_point();
+  if (Fd().change.Note(f::Reach::kReachable)) {
+    spdlog::info("fd is answering on {}", fd_socket);
+  }
+}
 
 auto AskDaemon(const std::string& fd_socket, f::Cmd cmd)
     -> DaemonReply {
   DaemonReply out;
-  if (auto why = UnreachableBeforeAsking(fd_socket); !why.empty()) {
-    out.error = std::move(why);
-    return out;
+  if (auto why = f::CheckSocketFile(fd_socket);
+      why != f::Reach::kReachable) {
+    return Unreachable(fd_socket, why, std::move(out));
   }
   {
-    std::lock_guard<std::mutex> lk(FdDownMu());
-    const auto since = FdDownSince();
-    if (since != std::chrono::steady_clock::time_point{} &&
+    std::unique_lock<std::mutex> lk(Fd().mu);
+    const auto since = Fd().silent_since;
+    if (since != std::chrono::steady_clock::time_point() &&
         std::chrono::steady_clock::now() - since < kFdDownMemory) {
-      out.error = "fd is not answering";
-      return out;
+      const auto why = Fd().silent_why;
+      lk.unlock();
+      return Unreachable(fd_socket, why, std::move(out));
     }
   }
-  auto remember_down = [] {
-    std::lock_guard<std::mutex> lk(FdDownMu());
-    FdDownSince() = std::chrono::steady_clock::now();
-  };
   try {
     zmq::context_t ctx(1);
     zmq::socket_t sock(ctx, zmq::socket_type::req);
@@ -199,16 +234,20 @@ auto AskDaemon(const std::string& fd_socket, f::Cmd cmd)
     char b = static_cast<char>(static_cast<uint8_t>(cmd));
     zmq::message_t req(1);
     std::memcpy(req.data(), &b, 1);
-    if (!sock.send(req, zmq::send_flags::none)) {
-      out.error = "fd did not accept the request";
-      return out;
-    }
     zmq::message_t reply;
-    if (!sock.recv(reply, zmq::recv_flags::none)) {
-      out.error = "fd is not answering";
-      remember_down();
-      return out;
+    if (!sock.send(req, zmq::send_flags::none) ||
+        !sock.recv(reply, zmq::recv_flags::none)) {
+      // Silence. One plain connect tells a socket fd left behind
+      // from an fd that is there and not replying.
+      const auto why = f::DiagnoseSilence(fd_socket);
+      {
+        std::lock_guard<std::mutex> lk(Fd().mu);
+        Fd().silent_since = std::chrono::steady_clock::now();
+        Fd().silent_why = why;
+      }
+      return Unreachable(fd_socket, why, std::move(out));
     }
+    Reached(fd_socket);
     out.body = json::parse(std::string(
         static_cast<char*>(reply.data()), reply.size()));
     if (out.body.is_object() && out.body.contains("error")) {
@@ -224,10 +263,15 @@ auto AskDaemon(const std::string& fd_socket, f::Cmd cmd)
   return out;
 }
 
+// `connected` and, when it is false, `reason` (machine) and `error`
+// (the sentence for a person). A template that shows "disconnected"
+// has both to show beside it.
 auto ReadDaemonStatus(const std::string& fd_socket) -> json {
   auto reply = AskDaemon(fd_socket, f::Cmd::kGetStatus);
   if (!reply.ok) {
-    return {{"connected", false}, {"error", reply.error}};
+    return {{"connected", false},
+            {"reason", reply.reason},
+            {"error", reply.error}};
   }
   json j = reply.body;
   j["connected"] = true;
@@ -362,6 +406,11 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
           {"iface_count", ifaces.size()},
           {"attached_count", attached},
           {"datapath_armed", attached > 0},
+          // False when fd could not be asked: `datapath_armed` is
+          // then a default, not a finding, and "NOT armed" is a claim
+          // about a firewall nobody looked at. `daemon.reason` and
+          // `daemon.error` say why it could not be asked.
+          {"datapath_known", zones.is_array()},
           {"datapath_semantic", attached > 0 ? "good" : "bad"},
           {"zone_count", zones.is_array() ? zones.size() : 0},
           {"conntrack_count", ct.is_array() ? ct.size() : 0},
