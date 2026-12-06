@@ -1,0 +1,5 @@
+# brand/logo.py and its test.
+fonttools>=4.50
+uharfbuzz>=0.40
+pillow>=11
+pytest

@@ -9,6 +9,7 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 ### Added
 
 - Releases sign the images and the Helm chart with cosign keyless from the release workflow ([docs/security.md](docs/security.md#verifying-a-release)); Artifact Hub shows the chart as signed.
+- `brand/`: einheit's logo, icon and favicons, generated from the fonts' outlines by `brand/logo.py`, with the fonts and their licences. The Helm chart's icon is the new icon.
 
 ## [0.15.1] - 2026-12-06
 
