@@ -23,7 +23,7 @@ export const NAMES = [
   'buildShape', 'extent', 'viewAngle', 'SWAY', 'fieldRenderer', 'hero',
   'wall', 'layers', 'cluster', 'sceneState', 'sceneRenderer', 'activeKey',
   'viewKey', 'decisions', 'nextStop', 'SCENES', 'SCENE_ORDER', 'SPEED',
-  'HOLD', 'FADE',
+  'HOLD', 'FADE', 'GAP', 'FALL',
 ];
 
 /** Returns the modules as one script, with no imports or exports. */

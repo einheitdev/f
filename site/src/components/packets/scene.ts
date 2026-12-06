@@ -40,6 +40,12 @@ export interface ScenePacket {
   verdict: 'pass' | 'drop';
   /** Seconds it waits at the gate for each rule (default HOLD). */
   hold?: number;
+  /**
+   * Seconds it waits in the queue in front of the gate: it leaves its
+   * place that much earlier and stands GAP behind the packet ahead of it
+   * on its route until the gate is free.
+   */
+  queued?: number;
   /** Text beside it on the way in, and on the way out if different. */
   tag?: string;
   tagAfter?: string;
@@ -117,6 +123,14 @@ export const SPEED = 0.3;
 export const HOLD = 0.8;
 /** Seconds a dropped packet takes to fade. */
 export const FADE = 1.1;
+/**
+ * Distance between two packets in a queue, in the unit square: a packet
+ * enters the gate only once the one before it on its route is this far
+ * past it, so no two packets ever share the gate.
+ */
+export const GAP = 0.05;
+/** How far a dropped packet falls from the gate while it fades. */
+export const FALL = 0.12;
 
 function place(scene: Scene, id: string): {x: number; y: number} {
   const node = scene.nodes.find((n) => n.id === id);
@@ -124,6 +138,17 @@ function place(scene: Scene, id: string): {x: number; y: number} {
     throw new Error(`scene ${scene.id}: no place ${id}`);
   }
   return node;
+}
+
+// The scene's packets in the order they reach the gate.
+const arrivals = new WeakMap<Scene, ScenePacket[]>();
+function byArrival(scene: Scene): ScenePacket[] {
+  let sorted = arrivals.get(scene);
+  if (!sorted) {
+    sorted = [...scene.packets].sort((a, b) => a.at - b.at);
+    arrivals.set(scene, sorted);
+  }
+  return sorted;
 }
 
 function lerp(a: number, b: number, u: number): number {
@@ -139,23 +164,49 @@ export function sceneState(scene: Scene, t: number): SceneState {
     allowed: 0, dropped: 0,
   };
   let latest = -Infinity;
-  for (const p of scene.packets) {
+  // The packet ahead on each route, as its distance from the gate (0
+  // while it is in the gate), while it is still on its way in.
+  const ahead = new Map<string, number>();
+  for (const p of byArrival(scene)) {
     const from = place(scene, p.from);
     const to = place(scene, p.to);
-    const t1 = Math.hypot(g.x - from.x, g.y - from.y) / SPEED;
+    const d1 = Math.hypot(g.x - from.x, g.y - from.y);
+    const t1 = d1 / SPEED;
     const t2 = Math.hypot(to.x - g.x, to.y - g.y) / SPEED;
     const hold = p.hold ?? HOLD;
     const held = hold * p.rules.length;
+    const queued = p.queued ?? 0;
     const s = tau - p.at;
     const drop = p.verdict === 'drop';
-    if (s >= -t1 && s < held + (drop ? FADE : t2)) {
+    const front = ahead.get(p.from);
+    if (s >= 0 && s < held) {
+      ahead.set(p.from, 0);
+    } else if (s >= -t1 - queued && s < 0) {
+      // Its distance from the gate: as fast as it can go, but never
+      // nearer than GAP behind the packet ahead, and waiting GAP short
+      // of the gate until its turn.
+      const r = Math.min(d1, Math.max(
+        SPEED * (-s - queued),
+        Math.min(GAP, SPEED * -s),
+        front === undefined ? 0 : front + GAP));
+      ahead.set(p.from, r);
+    } else if (front === undefined || s >= held) {
+      ahead.delete(p.from);
+    }
+    if (s >= -t1 - queued && s < held + (drop ? FADE : t2)) {
       const out: PacketState = {x: g.x, y: g.y, alpha: 1, red: false,
                                 tag: p.tag};
       if (s < 0) {
-        const u = 1 + s / t1;
+        const r = ahead.get(p.from) ?? 0;
+        const u = 1 - r / d1;
         out.x = lerp(from.x, g.x, u);
         out.y = lerp(from.y, g.y, u);
         out.alpha = Math.min(1, u * 6);
+        // In a queue only the packet at its head is tagged, so the
+        // tags do not pile up.
+        if (front !== undefined && r - front < 2 * GAP + 1e-9) {
+          out.tag = undefined;
+        }
       } else if (s < held) {
         const k = Math.min(p.rules.length - 1, Math.floor(s / hold));
         const last = k === p.rules.length - 1;
@@ -171,10 +222,11 @@ export function sceneState(scene: Scene, t: number): SceneState {
           };
         }
       } else if (drop) {
-        // Dropped: red, sinking a little, fading.
+        // Dropped: red, falling clear of the gate (fast at first, so
+        // the next packet in has the gate to itself), fading.
         const u = (s - held) / FADE;
         out.red = true;
-        out.y = g.y + 0.06 * u;
+        out.y = g.y + FALL * (1 - (1 - u) ** 3);
         out.alpha = 1 - u;
       } else {
         const u = (s - held) / t2;
@@ -415,15 +467,24 @@ export function sceneRenderer(
     ctx.fillText(s, fixed, y);
   };
 
-  // A tag over a packet: text on a chip of the ground's colour.
+  // A tag over a packet: text on a chip of the ground's colour. A tag
+  // that would cover one already drawn this frame is left out, so the
+  // packet furthest along keeps its tag.
   const tag = (ctx: CanvasRenderingContext2D, s: string, x: number,
                y: number, align: CanvasTextAlign, font: number,
-               colors: Colors): void => {
+               colors: Colors, drawn: number[][]): void => {
     const w = ctx.measureText(s).width;
     const padH = 0.35 * font;
     const edge = 4 * dpr + padH;
     const left = Math.max(edge, Math.min(W - edge - w,
                                          align === 'right' ? x - w : x));
+    const box = [left - padH, y - 0.2 * font, left + w + padH,
+                 y + 1.2 * font];
+    if (drawn.some((b) => box[0] < b[2] && b[0] < box[2]
+                   && box[1] < b[3] && b[1] < box[3])) {
+      return;
+    }
+    drawn.push(box);
     ctx.fillStyle = colors.paper;
     ctx.fillRect(Math.round(left - padH), Math.round(y - 0.2 * font),
                  Math.round(w + 2 * padH), Math.round(font * 1.4));
@@ -561,6 +622,7 @@ export function sceneRenderer(
 
       // The packets, with their tags.
       const across = Math.max(Math.round(9.5 * dpr), Math.round(0.4 * U));
+      const drawn: number[][] = [];
       for (const p of st.packets) {
         if (p.alpha <= 0.01) {
           continue;
@@ -581,7 +643,7 @@ export function sceneRenderer(
           const align = p.x > 0.7 ? 'right' : 'left';
           const off = p.x < 0.3 ? -across / 2
             : align === 'right' ? across / 2 : gb.right + 0.3 * U;
-          tag(ctx, p.tag, x + off, above, align, font, colors);
+          tag(ctx, p.tag, x + off, above, align, font, colors, drawn);
         }
       }
       ctx.globalAlpha = 1;

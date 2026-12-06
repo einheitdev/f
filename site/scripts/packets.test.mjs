@@ -185,7 +185,8 @@ for (const scene of api.SCENE_ORDER) {
       const t1 = Math.hypot(g.x - from.x, g.y - from.y) / api.SPEED;
       const t2 = Math.hypot(to.x - g.x, to.y - g.y) / api.SPEED;
       const held = (p.hold ?? api.HOLD) * p.rules.length;
-      assert.ok(p.at - t1 >= 0, `${p.at} leaves before the loop starts`);
+      assert.ok(p.at - (p.queued ?? 0) - t1 >= 0,
+                `${p.at} leaves before the loop starts`);
       const end = p.at + held + (p.verdict === 'drop' ? api.FADE : t2);
       assert.ok(end <= scene.period, `${p.at} ends at ${end}`);
       // A burst may share the gate when the same rule decides.
@@ -194,6 +195,33 @@ for (const scene of api.SCENE_ORDER) {
                 `${p.at} reaches the gate while it is busy until ${free}`);
       free = p.at + held;
       rule = p.rules.join();
+    }
+  });
+
+  test(`${scene.id}: no two packets in view overlap`, () => {
+    // Distances in the unit square, x scaled to the stage's 22 by 12.5
+    // units, against the gap a queue keeps.
+    const min = api.GAP * 0.9;
+    for (let t = 0; t < scene.period; t += 0.01) {
+      const ps = api.sceneState(scene, t).packets
+        .filter((p) => p.alpha > 0.3);
+      for (let i = 0; i < ps.length; i++) {
+        for (let j = i + 1; j < ps.length; j++) {
+          const d = Math.hypot((ps[i].x - ps[j].x) * 22 / 12.5,
+                               ps[i].y - ps[j].y);
+          assert.ok(d >= min, `at ${t.toFixed(2)}: ${d.toFixed(3)} apart`);
+        }
+      }
+    }
+  });
+
+  test(`${scene.id}: a queued packet is at the gate when it is decided`,
+       () => {
+    for (const p of scene.packets) {
+      const st = api.sceneState(scene, p.at + 1e-3);
+      assert.ok(st.packets.some((q) => Math.hypot(
+        q.x - scene.gate.x, q.y - scene.gate.y) < 1e-2),
+                `${p.at}: nobody at the gate`);
     }
   });
 

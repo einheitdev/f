@@ -58,6 +58,13 @@ const blocklist: Scene = {
   still: 3.5,
 };
 
+// The ban scene's burst: when each SYN reaches the gate, 0.42 s apart
+// (its 0.25 s hold, then GAP / SPEED for the one before to clear the
+// gate), and how much longer each waits in the queue than the one
+// before it, having left the flood 0.2 s after it.
+const BURST = [3.2, 3.62, 4.04, 4.46, 4.88];
+const QUEUE = 0.22;
+
 // README.md, "A firewall you program": ban a SYN flood's sources (the
 // same example as /firewall/'s syn-flood.fw).
 const ban: Scene = {
@@ -97,25 +104,28 @@ const ban: Scene = {
   packets: [
     {at: 2.0, from: 'client', to: 'host', rules: ['allow'],
      verdict: 'pass', tag: 'SYN', note: 'under the rate: allowed'},
-    ...[3.0, 3.22, 3.44, 3.66, 3.88].map((at) => ({
+    // The burst: SYNs leave the flood 0.2 s apart, faster than the gate
+    // takes them, so they queue in front of it and go in one at a time.
+    ...BURST.map((at, i) => ({
       at, from: 'flood', to: 'host', rules: ['allow'],
-      verdict: 'pass' as const, hold: 0.2, tag: 'SYN',
+      verdict: 'pass' as const, hold: 0.25, queued: QUEUE * i, tag: 'SYN',
       note: '203.0.113.9 under the rate: allowed'})),
-    {at: 4.15, from: 'flood', to: 'host', rules: ['remember', 'drop'],
-     verdict: 'drop', tag: 'SYN', touch: 'banned',
+    {at: 5.3, from: 'flood', to: 'host', rules: ['remember', 'drop'],
+     verdict: 'drop', queued: QUEUE * BURST.length, tag: 'SYN',
+     touch: 'banned',
      marks: [{node: 'flood', red: true}, {node: 'banned', red: true}],
      note: 'over the rate: 203.0.113.9 is remembered, and dropped'},
-    {at: 6.0, from: 'client', to: 'host', rules: ['allow'],
+    {at: 7.3, from: 'client', to: 'host', rules: ['allow'],
      verdict: 'pass', tag: 'SYN', note: 'a different source: allowed'},
-    ...[7.0, 7.3, 7.6].map((at) => ({
+    ...[8.3, 8.85, 9.4].map((at) => ({
       at, from: 'flood', to: 'host', rules: ['drop'],
       verdict: 'drop' as const, hold: 0.3, tag: 'SYN', touch: 'banned',
       note: '203.0.113.9 is in banned: dropped'})),
-    {at: 8.4, from: 'client', to: 'host', rules: ['allow'],
+    {at: 10.2, from: 'client', to: 'host', rules: ['allow'],
      verdict: 'pass', tag: 'SYN', note: 'not in banned: allowed'},
   ],
-  period: 11,
-  still: 5.3,
+  period: 12.8,
+  still: 6.5,
 };
 
 // docs/fwl/06-nat.md, "The gateway shape".
@@ -154,18 +164,17 @@ const gateway: Scene = {
     {at: 2.0, from: 'laptop', to: 'server', rules: ['masq', 'out'],
      verdict: 'pass', tag: 'from 10.10.0.23', tagAfter: 'from 192.0.2.1',
      note: 'the source becomes the gateway\'s 192.0.2.1, out of wan0'},
-    {at: 4.6, from: 'server', to: 'laptop', rules: ['back'],
-     verdict: 'pass', tag: 'to 192.0.2.1', tagAfter: 'to 10.10.0.23',
-     note: 'an answer to that conversation: let in'},
-    {at: 6.2, from: 'scanner', to: 'laptop', rules: ['drop'],
+    // The scanner's packet comes while the request is on its way out,
+    // and the answer once the request has reached the server.
+    {at: 4.4, from: 'scanner', to: 'laptop', rules: ['drop'],
      verdict: 'drop', tag: 'to 192.0.2.1',
      note: 'nobody here asked for it: dropped'},
-    {at: 7.8, from: 'laptop', to: 'server', rules: ['masq', 'out'],
-     verdict: 'pass', tag: 'from 10.10.0.23', tagAfter: 'from 192.0.2.1',
-     note: 'the source becomes the gateway\'s 192.0.2.1, out of wan0'},
+    {at: 7.3, from: 'server', to: 'laptop', rules: ['back'],
+     verdict: 'pass', tag: 'to 192.0.2.1', tagAfter: 'to 10.10.0.23',
+     note: 'an answer to that conversation: let in'},
   ],
-  period: 12,
-  still: 6.4,
+  period: 10,
+  still: 4.8,
 };
 
 // docs/fwl/09-dns-observed.md, "Three tables and two rules": the rules,
@@ -215,19 +224,20 @@ const dns: Scene = {
   packets: [
     {at: 2.0, from: 'pod', to: 'dns', rules: ['query'], verdict: 'pass',
      tag: 'api.example.com?', note: 'DNS to a server it trusts: allowed'},
-    {at: 4.2, from: 'dns', to: 'pod', rules: ['observe', 'deliver'],
+    // Each packet leaves once the one it answers or follows has arrived.
+    {at: 7.1, from: 'dns', to: 'pod', rules: ['observe', 'deliver'],
      verdict: 'pass', tag: 'A 203.0.113.20', touch: 'resolved',
      marks: [{node: 'resolved'}, {node: 'api'}],
      note: 'the answer is read: 203.0.113.20 is api.example.com, class 7'},
-    {at: 6.6, from: 'pod', to: 'api', rules: ['named'], verdict: 'pass',
+    {at: 11.3, from: 'pod', to: 'api', rules: ['named'], verdict: 'pass',
      tag: ':443', touch: 'resolved',
      note: 'an address the pod was told: allowed'},
-    {at: 8.2, from: 'pod', to: 'other', rules: ['drop'], verdict: 'drop',
+    {at: 12.5, from: 'pod', to: 'other', rules: ['drop'], verdict: 'drop',
      tag: ':443', touch: 'resolved',
      note: 'an address it was never told: dropped'},
   ],
-  period: 11,
-  still: 4.6,
+  period: 14.8,
+  still: 7.5,
 };
 
 // docs/fwl/10-testing.md, "A policy and two cases": rules.fw, with
