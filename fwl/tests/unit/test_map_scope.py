@@ -218,11 +218,18 @@ class TestOmission:
       # `fwl_egress_stats` row would read as dead — and a rule that
       # cries wolf about a live row is one somebody switches off.
       emitter.emit_egress_tracker(),
-      # The drop events' ring, window and tally exist only in a tc
+      # The drop events' ring, window and tally exist only in an
       # object of a zone with `drop_events`.
       emitter.emit(_analyze(
         "endpoints pods { drop_events = on source_check = off }\n"
         "@tc_ingress(pods)\n"
+        "default drop\n"
+      )),
+      # The verdict counters exist only in an object of a zone with
+      # `stats`.
+      emitter.emit(_analyze(
+        "zone wan = [wan0] { stats = on }\n"
+        "@xdp(wan)\n"
         "default drop\n"
       )),
       # The flow records' ring, window, tally and, with Services, the

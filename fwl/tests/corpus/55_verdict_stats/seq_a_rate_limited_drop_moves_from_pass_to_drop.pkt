@@ -1,0 +1,28 @@
+name: "a rate limit's packets are counted as what became of each"
+source_fw: |
+  zone wan = [wan0] { stats = on }
+
+  @xdp(wan)
+  drop if pkt.proto == udp limited by rate_limit(1, per=src_ip)
+  default allow
+
+ingress_zone: wan
+sequence:
+  - name: "under the budget: passed"
+    builder: udp(src_ip="203.0.113.7", dst_ip="192.0.2.10", src_port=5000, dst_port=53)
+    expected:
+      bpf_action: allow
+      verdict_stats:
+        pass: {packets: 1, bytes: 42}
+  - name: "past it: dropped"
+    builder: udp(src_ip="203.0.113.7", dst_ip="192.0.2.10", src_port=5001, dst_port=53)
+    expected:
+      bpf_action: drop
+      verdict_stats:
+        drop: {packets: 1, bytes: 42}
+  - name: "another protocol: passed, and only the pass row moves"
+    builder: tcp(src_ip="203.0.113.7", dst_ip="192.0.2.10", src_port=40000, dst_port=443)
+    expected:
+      bpf_action: allow
+      verdict_stats:
+        pass: {packets: 1, bytes: 54}

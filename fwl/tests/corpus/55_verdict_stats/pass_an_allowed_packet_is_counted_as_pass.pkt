@@ -1,0 +1,20 @@
+name: "a packet an XDP zone allows is counted as pass, with its bytes"
+# stats = on: the zone's program counts the verdict it returns. An
+# allowed packet is handed to the stack: one packet, the frame's 54
+# bytes (Ethernet 14, IPv4 20, TCP 20), in the pass row and no other.
+source_fw: |
+  zone wan = [wan0] { stats = on }
+
+  @xdp(wan)
+  allow if pkt.proto == tcp and pkt.dst_port == 443
+  default drop
+
+ingress_zone: wan
+test_packet:
+  builder: tcp(src_ip="203.0.113.7", dst_ip="192.0.2.10", src_port=40000, dst_port=443, syn=true)
+
+expected:
+  compiles: true
+  bpf_action: allow
+  verdict_stats:
+    pass: {packets: 1, bytes: 54}

@@ -1,0 +1,14 @@
+name: "stats = off is the zone without the attribute"
+source_fw: |
+  zone wan = [wan0] { stats = off }
+
+  @xdp(wan)
+  default drop
+
+ingress_zone: wan
+test_packet:
+  builder: tcp(src_ip="203.0.113.7", dst_ip="192.0.2.10", dst_port=22)
+
+expected:
+  bpf_action: drop
+  verdict_stats: {}

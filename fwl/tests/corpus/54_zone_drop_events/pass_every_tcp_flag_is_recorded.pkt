@@ -1,0 +1,16 @@
+name: "the record carries the TCP flags byte, every bit of it"
+source_fw: |
+  zone wan = [wan0] { drop_events = on }
+
+  @xdp(wan)
+  default drop
+
+ingress_zone: wan
+test_packet:
+  builder: tcp(src_ip="203.0.113.7", dst_ip="192.0.2.10", src_port=40000, dst_port=22, fin=true, syn=true, rst=true, psh=true, ack=true, urg=true, ece=true, cwr=true)
+
+expected:
+  bpf_action: drop
+  drop_events:
+    - {zone: wan, hook: xdp, rule: default, family: 4, proto: tcp, src: "203.0.113.7", dst: "192.0.2.10", src_port: 40000, dst_port: 22, tcp_flags: "fin,syn,rst,psh,ack,urg,ece,cwr"}
+  drop_stats: {recorded: 1}

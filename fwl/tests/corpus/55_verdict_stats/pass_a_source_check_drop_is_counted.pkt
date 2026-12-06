@@ -1,0 +1,19 @@
+name: "a packet the source check drops is counted as drop"
+# No rule dropped it and no drop event names it (its tally is the
+# source check's), but the program returned a drop and that is counted.
+source_fw: |
+  endpoints pods { stats = on }
+
+  @tc_ingress(pods)
+  default allow
+
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+test_packet:
+  builder: tcp(src_ip="10.244.0.99", dst_ip="10.244.1.20", src_port=40000, dst_port=80)
+
+expected:
+  bpf_action: drop
+  spoof_stats: {src4: 1}
+  verdict_stats:
+    drop: {packets: 1, bytes: 54}

@@ -1,0 +1,16 @@
+name: "a packet a rule drops is counted as drop"
+source_fw: |
+  zone wan = [wan0] { stats = on }
+
+  @xdp(wan)
+  drop if pkt.proto == udp
+  default allow
+
+ingress_zone: wan
+test_packet:
+  builder: udp(src_ip="203.0.113.7", dst_ip="192.0.2.10", src_port=5353, dst_port=53)
+
+expected:
+  bpf_action: drop
+  verdict_stats:
+    drop: {packets: 1, bytes: 42}

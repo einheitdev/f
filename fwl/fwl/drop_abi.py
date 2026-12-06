@@ -1,13 +1,14 @@
 """The `fwl_drop_events` record layout and helper, stated once.
 
-`docs/FWL_V04_SPEC.md` § Drop events. An endpoints zone declared with
-`drop_events = on` (or a rate) has its tc programs record every packet
-a policy rule or the zone's default drops -- not the source check's,
-not a Services or NAT refusal: those have tallies of their own -- into
-one bundle-wide ring buffer, at most a fixed number per second, with
-what was recorded, suppressed by the rate, and lost to a full ring
-counted beside it. A zone without the attribute emits exactly what it
-did before the attribute existed.
+`docs/FWL_V04_SPEC.md` § Drop events. A zone declared with
+`drop_events = on` (or a rate) -- an endpoints zone, whose programs are
+tc, or an ordinary zone, whose program is XDP -- has its programs
+record every packet a policy rule or the zone's default drops -- not
+the source check's, not a Services, NAT or routing refusal: those have
+tallies of their own -- into one bundle-wide ring buffer, at most a
+fixed number per second, with what was recorded, suppressed by the
+rate, and lost to a full ring counted beside it. A zone without the
+attribute emits exactly what it did before the attribute existed.
 
 Both halves of the ABI live here, as `log_abi.py` keeps the log
 events': the C the emitter stamps into a drop-recording object, and the
@@ -23,13 +24,20 @@ holding another one (a reload between the drop and the read, or a
 policy text kept from an older version) can tell rather than name the
 wrong rule; the zone id is `log_abi.zone_id` of the zone's name, so the
 manifest's `zone_ids` resolves it; the hook says which of the zone's
-two programs dropped it, which the log ABI cannot (both hooks of a zone
-share its id); and the rule index is the rule's position in that block,
-`RULE_DEFAULT` for the block's `default drop`.
+programs dropped it, which the log ABI cannot (both hooks of an
+endpoints zone share its id); and the rule index is the rule's position
+in that block, `RULE_DEFAULT` for the block's `default drop`.
 
 Version 2 gave the four bytes version 1 padded with their meaning; the
 size is unchanged, and a version 1 record (which wrote zeros there)
 decodes with policy id 0, "unknown".
+
+Version 3 gave the one byte versions 1 and 2 padded at offset 31 its
+meaning, the TCP header's flags byte, and the hook a third value, 3
+for an XDP program. The size is unchanged again. A version 1 or 2
+record wrote zero in that byte and never knew the packet's flags, so
+it decodes with `tcp_flags` None ("not recorded"), which a version 3
+record of a TCP packet with no flag set (0) is not.
 """
 from __future__ import annotations
 
@@ -41,15 +49,23 @@ from fwl import log_abi
 
 # "FDRP".
 MAGIC = 0x46445250
-VERSION = 2
-# The versions `decode` reads: 1 is 2 with the policy id zeroed.
-VERSIONS = (1, 2)
+VERSION = 3
+# The versions `decode` reads: 1 is 2 with the policy id zeroed, 2 is 3
+# with the TCP flags not recorded.
+VERSIONS = (1, 2, 3)
 # The rule index of a block's `default drop`.
 RULE_DEFAULT = 0xFFFFFFFF
 # Which program of the zone dropped the packet.
 HOOK_TC_INGRESS = 1
 HOOK_TC_EGRESS = 2
-HOOK_NAMES = {HOOK_TC_INGRESS: "tc_ingress", HOOK_TC_EGRESS: "tc_egress"}
+HOOK_XDP = 3
+HOOK_NAMES = {HOOK_TC_INGRESS: "tc_ingress", HOOK_TC_EGRESS: "tc_egress",
+              HOOK_XDP: "xdp"}
+# The policy's hook kind (`ast.HOOK_*`) -> the record's hook.
+HOOKS = {name: value for value, name in HOOK_NAMES.items()}
+# The TCP header's flags byte, bit by bit, lowest first: the names a
+# record's `tcp_flags` is told by, in this order.
+TCP_FLAGS = ("fin", "syn", "rst", "psh", "ack", "urg", "ece", "cwr")
 # `drop_events = on`: at most this many records per second, across the
 # node. A rate keeps a flood of refused packets from becoming a flood of
 # records: the ring, the consumer and its log are all bounded by it.
@@ -64,7 +80,7 @@ STATS = ("recorded", "suppressed", "lost")
 
 # Field order and widths match `C_DECL`; "<" pins little-endian and no
 # implicit padding, so every pad byte is written out.
-FORMAT = "<IHHQIIIBBBxHH16s16sI"
+FORMAT = "<IHHQIIIBBBBHH16s16sI"
 _STRUCT = struct.Struct(FORMAT)
 SIZE = _STRUCT.size
 
@@ -89,6 +105,14 @@ def address(family: int, raw: bytes) -> str:
   return ""
 
 
+def tcp_flag_names(flags: int | None) -> str:
+  """A flags byte as the names of its set bits, in `TCP_FLAGS` order,
+  comma-separated ("" for none set or not recorded)."""
+  if not flags:
+    return ""
+  return ",".join(n for i, n in enumerate(TCP_FLAGS) if flags >> i & 1)
+
+
 def policy_id(sha256_hex: str) -> int:
   """The policy id of a text whose SHA-256 is `sha256_hex`: its first
   32 bits; 0 (unknown) for none."""
@@ -106,7 +130,7 @@ def decode(raw: bytes) -> dict:
     raise DropAbiError(
       f"drop event is {len(raw)} bytes, ABI v{VERSION} needs {SIZE}")
   (magic, version, size, ts, zid, rule, ifindex, hook, family, proto,
-   sport, dport, src, dst, pid) = _STRUCT.unpack(raw[:SIZE])
+   flags, sport, dport, src, dst, pid) = _STRUCT.unpack(raw[:SIZE])
   if magic != MAGIC:
     raise DropAbiError(
       f"drop event magic 0x{magic:08x}, expected 0x{MAGIC:08x}")
@@ -123,6 +147,8 @@ def decode(raw: bytes) -> dict:
     "src_port": sport, "dst_port": dport,
     "src": address(family, src), "dst": address(family, dst),
     "policy_id": pid if version >= 2 else 0,
+    # Versions 1 and 2 padded the byte: the flags were not recorded.
+    "tcp_flags": flags if version >= 3 else None,
   }
 
 
@@ -147,12 +173,13 @@ struct fwl_drop_event {{
   // The rule's index in its block; FWL_DROP_DEFAULT for `default drop`.
   __u32 rule_index;
   __u32 ifindex;
-  // 1 tc_ingress, 2 tc_egress.
+  // 1 tc_ingress, 2 tc_egress, 3 xdp.
   __u8 hook;
   // 4, 6, or 0 for a frame that is neither.
   __u8 family;
   __u8 proto;
-  __u8 pad0;
+  // The TCP header's flags byte; 0 unless TCP with the byte in reach.
+  __u8 tcp_flags;
   __u16 src_port;
   __u16 dst_port;
   // Network order; an IPv4 address in the first four bytes.
@@ -202,7 +229,7 @@ static __always_inline void fwl_drop_stat(__u32 slot) {{
   if (c) __sync_fetch_and_add(c, 1);
 }}
 
-static __always_inline __u32 fwl_drop_submit(struct __sk_buff *ctx,
+static __always_inline __u32 fwl_drop_submit({ctx_type} *ctx,
                                              __u32 rule, __u64 now) {{
   struct fwl_drop_event *ev =
       bpf_ringbuf_reserve(&fwl_drop_events, sizeof(*ev), 0);
@@ -216,15 +243,15 @@ static __always_inline __u32 fwl_drop_submit(struct __sk_buff *ctx,
   ev->zone_id = 0x{zone_id:08X}u;
   ev->rule_index = rule;
   ev->policy_id = 0x{policy_id:08X}u;
-  ev->ifindex = ctx->ifindex;
+  ev->ifindex = ctx->{ifindex};
   ev->hook = {hook};
   void *data = (void *)(long)ctx->data;
   void *data_end = (void *)(long)ctx->data_end;
   struct ethhdr *eth = data;
   __u8 *l4 = 0;
   if ((void *)(eth + 1) <= data_end) {{
-    if (eth->h_proto == bpf_htons(ETH_P_IP)) {{
-      struct iphdr *ip = (void *)(eth + 1);
+{l3}    if (l3_proto == bpf_htons(ETH_P_IP)) {{
+      struct iphdr *ip = l3;
       if ((void *)(ip + 1) <= data_end) {{
         ev->family = 4;
         ev->proto = ip->protocol;
@@ -235,8 +262,8 @@ static __always_inline __u32 fwl_drop_submit(struct __sk_buff *ctx,
             ihl <= 60)
           l4 = (__u8 *)ip + ihl;
       }}
-    }} else if (eth->h_proto == bpf_htons(ETH_P_IPV6)) {{
-      struct ipv6hdr *ip6 = (void *)(eth + 1);
+    }} else if (l3_proto == bpf_htons(ETH_P_IPV6)) {{
+      struct ipv6hdr *ip6 = l3;
       if ((void *)(ip6 + 1) <= data_end) {{
         ev->family = 6;
         ev->proto = ip6->nexthdr;
@@ -251,13 +278,15 @@ static __always_inline __u32 fwl_drop_submit(struct __sk_buff *ctx,
     ev->src_port = ((__u16)l4[0] << 8) | l4[1];
     ev->dst_port = ((__u16)l4[2] << 8) | l4[3];
   }}
+  if (l4 && ev->proto == 6 && (void *)(l4 + 14) <= data_end)
+    ev->tcp_flags = l4[13];
   bpf_ringbuf_submit(ev, 0);
   return FWL_DROP_STAT_RECORDED;
 }}
 
 // Record this drop if the second's budget allows, count what happened,
 // and drop. The budget is the node's: one window for every program.
-static __noinline int fwl_drop_event(struct __sk_buff *ctx, __u32 rule) {{
+static __noinline int fwl_drop_event({ctx_type} *ctx, __u32 rule) {{
   __u32 k = 0;
   __u32 slot = FWL_DROP_STAT_SUPPRESSED;
   struct fwl_drop_window *w = bpf_map_lookup_elem(&fwl_drop_rl, &k);
@@ -285,9 +314,36 @@ def c_decl(rate: int) -> str:
                                 ring=RING_BYTES)
 
 
+# Where the helper finds the network header. A tc program is handed the
+# frame with any VLAN tag already taken off it; an XDP program sees the
+# tag, and steps over one as the zone's own parse does, so a tagged
+# packet is recorded with its addresses and not as "not IP".
+_L3_TC = """\
+    __u16 l3_proto = eth->h_proto;
+    void *l3 = (void *)(eth + 1);
+"""
+_L3_XDP = """\
+    __u16 l3_proto = eth->h_proto;
+    void *l3 = (void *)(eth + 1);
+    if (l3_proto == bpf_htons(ETH_P_8021Q)) {
+      struct fwl_vlanhdr *vh = l3;
+      if ((void *)(vh + 1) <= data_end) {
+        l3_proto = vh->inner_proto;
+        l3 = (void *)(vh + 1);
+      }
+    }
+"""
+
+
 def helper(zone_name: str, hook: int, policy: int = 0) -> str:
   """The helper of the object of `zone_name`'s `hook` block, stamping
-  `policy` (`policy_id`) into its records."""
-  return HELPER_TEMPLATE.format(zone_id=log_abi.zone_id(zone_name),
-                                zone=zone_name, hook=hook,
-                                policy_id=policy)
+  `policy` (`policy_id`) into its records. Written in the emitter's XDP
+  vocabulary for an XDP block (`HOOK_XDP`), and for a tc one as the tc
+  program it is."""
+  xdp = hook == HOOK_XDP
+  return HELPER_TEMPLATE.format(
+    zone_id=log_abi.zone_id(zone_name), zone=zone_name, hook=hook,
+    policy_id=policy,
+    ctx_type="struct xdp_md" if xdp else "struct __sk_buff",
+    ifindex="ingress_ifindex" if xdp else "ifindex",
+    l3=_L3_XDP if xdp else _L3_TC)

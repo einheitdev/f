@@ -95,6 +95,9 @@ class NetnsResult:
   route_stats: dict[str, int]
   # Interfaces the live run transmitted the frame on, in topology order.
   egress: list[str]
+  # The verdict counter rows the first run moved (`bpf_runner.
+  # read_verdicts`), by verdict; {} for an object that counts none.
+  verdict_deltas: dict[str, dict[str, int]] = field(default_factory=dict)
   # The ring buffer is not read in the namespace; `pkt` refuses a
   # topology case that asserts log events, so this stays empty.
   log_events: list = field(default_factory=list)
@@ -194,6 +197,7 @@ def run(
     counter_deltas={int(k): v for k, v in out["counter_deltas"].items()},
     route_stats=out["route_stats"],
     egress=out["egress"],
+    verdict_deltas=out.get("verdicts", {}),
   )
 
 
@@ -385,6 +389,11 @@ def _child(request: dict[str, Any]) -> dict[str, Any]:
         libbpf, obj, b"fwl_route_stats", len(names)
       ).items()
     }
+    # Read before the live run below, which runs the program again.
+    verdicts = {
+      name: row for name, row in bpf_runner.read_verdicts(
+        libbpf, obj).items() if any(row.values())
+    }
     action = {1: "XDP_DROP", 2: "XDP_PASS", 4: "XDP_REDIRECT"}.get(retval)
     if action is None:
       raise RuntimeError(f"unexpected XDP retval {retval}")
@@ -409,6 +418,7 @@ def _child(request: dict[str, Any]) -> dict[str, Any]:
       "counter_deltas": {str(k): v for k, v in counters.items()},
       "route_stats": stats,
       "egress": egress,
+      "verdicts": verdicts,
     }
   finally:
     libbpf.bpf_object__close(obj)

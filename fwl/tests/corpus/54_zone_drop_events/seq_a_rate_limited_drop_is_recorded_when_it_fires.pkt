@@ -1,0 +1,25 @@
+name: "a rate-limited drop rule of an XDP zone is recorded only for the packets it drops"
+# `limited by` drops past its own budget; under it the rule does not
+# fire, the packet falls through, and there is no drop to record.
+source_fw: |
+  zone wan = [wan0] { drop_events = on }
+
+  @xdp(wan)
+  drop if pkt.proto == udp limited by rate_limit(1, per=src_ip)
+  default allow
+
+ingress_zone: wan
+sequence:
+  - name: "under the rule's budget: allowed"
+    builder: udp(src_ip="203.0.113.7", dst_ip="192.0.2.10", src_port=5000, dst_port=53)
+    expected:
+      bpf_action: allow
+      drop_events: []
+      drop_stats: {}
+  - name: "past it: dropped by rule 0, and recorded"
+    builder: udp(src_ip="203.0.113.7", dst_ip="192.0.2.10", src_port=5001, dst_port=53)
+    expected:
+      bpf_action: drop
+      drop_events:
+        - {zone: wan, hook: xdp, rule: 0, family: 4, proto: udp, src: "203.0.113.7", dst: "192.0.2.10", src_port: 5001, dst_port: 53, tcp_flags: ""}
+      drop_stats: {recorded: 1}

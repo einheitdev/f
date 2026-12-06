@@ -34,5 +34,5 @@ expected:
   bpf_action: drop
   service_stats: {translated: 1, selected: 1}
   drop_events:
-    - {zone: pods, hook: tc_ingress, rule: 0, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.0.20", src_port: 40000, dst_port: 8080}
+    - {zone: pods, hook: tc_ingress, rule: 0, family: 4, proto: tcp, src: "10.244.0.10", dst: "10.244.0.20", src_port: 40000, dst_port: 8080, tcp_flags: "syn"}
   drop_stats: {recorded: 1}

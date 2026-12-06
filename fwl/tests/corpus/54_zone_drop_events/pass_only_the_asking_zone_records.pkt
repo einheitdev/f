@@ -1,0 +1,21 @@
+name: "of two zones, only the one that asks records"
+# The attribute is the zone's: the lan zone of this policy did not ask,
+# and its drops are not recorded though the wan zone's are.
+source_fw: |
+  zone wan = [wan0] { drop_events = on }
+  zone lan = [lan0]
+
+  @xdp(wan)
+  default drop
+
+  @xdp(lan)
+  default drop
+
+ingress_zone: lan
+test_packet:
+  builder: tcp(src_ip="10.0.0.5", dst_ip="192.0.2.10", src_port=40000, dst_port=22)
+
+expected:
+  bpf_action: drop
+  drop_events: []
+  drop_stats: {}

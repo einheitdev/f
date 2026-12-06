@@ -1,0 +1,27 @@
+name: "a redirect left to the stack is counted as pass"
+# The next hop has no neighbour entry: XDP cannot address the frame, so
+# the program hands it to the stack, which can resolve it. A pass.
+source_fw: |
+  zone wan = [wan0]
+  zone lan = [lan0] { stats = on }
+
+  @xdp(lan)
+  redirect to wan
+
+ingress_zone: lan
+topology:
+  ingress: lan0
+  interfaces:
+    wan0: {mac: "02:00:00:00:0a:01", addr: "192.0.2.1/24"}
+    lan0: {mac: "02:00:00:00:01:01", addr: "10.0.1.1/24"}
+  neighbours:
+    - {iface: lan0, ip: "10.0.1.5", mac: "02:00:00:00:01:05"}
+test_packet:
+  builder: tcp(src_ip="10.0.1.5", dst_ip="192.0.2.77", src_port=40000, dst_port=443)
+
+expected:
+  bpf_action: pass
+  redirect_zone: wan
+  route_stats: {no_neigh: 1}
+  verdict_stats:
+    pass: {packets: 1, bytes: 54}

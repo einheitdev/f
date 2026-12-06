@@ -1,0 +1,17 @@
+name: "drop_events on a zone with no @xdp block is refused"
+# It is the zone's own program that records; a zone that is only
+# redirected to runs none.
+source_fw: |
+  zone wan = [wan0] { drop_events = on }
+  zone lan = [lan0]
+
+  @xdp(lan)
+  redirect to wan
+
+ingress_zone: lan
+test_packet:
+  builder: tcp(src_ip="10.0.0.5", dst_port=80)
+
+expected:
+  compiles: false
+  compile_error_pattern: "zone 'wan' has drop_events and no @xdp block"

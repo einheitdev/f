@@ -1,0 +1,19 @@
+name: "two zones asking for two rates are refused"
+# The rate is the node's: one window for every recording program.
+source_fw: |
+  zone wan = [wan0] { drop_events = 10 }
+  zone lan = [lan0] { drop_events = 20 }
+
+  @xdp(wan)
+  default drop
+
+  @xdp(lan)
+  default drop
+
+ingress_zone: wan
+test_packet:
+  builder: tcp(src_ip="203.0.113.7", dst_port=80)
+
+expected:
+  compiles: false
+  compile_error_pattern: "zones ask for different drop_events rates"

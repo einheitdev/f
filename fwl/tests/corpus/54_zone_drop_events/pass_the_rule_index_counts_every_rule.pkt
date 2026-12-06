@@ -1,0 +1,21 @@
+name: "the rule index counts every rule of the block, whatever its action"
+# count and log rules have indexes too: the drop is rule 3.
+source_fw: |
+  zone wan = [wan0] { drop_events = on }
+
+  @xdp(wan)
+  count seen
+  log if pkt.proto == tcp and pkt.dst_port == 23
+  allow if pkt.proto == udp
+  drop if pkt.proto == tcp and pkt.dst_port == 23
+  default allow
+
+ingress_zone: wan
+test_packet:
+  builder: tcp(src_ip="203.0.113.7", dst_ip="192.0.2.10", src_port=40000, dst_port=23, syn=true)
+
+expected:
+  bpf_action: drop
+  drop_events:
+    - {zone: wan, hook: xdp, rule: 3, family: 4, proto: tcp, src: "203.0.113.7", dst: "192.0.2.10", src_port: 40000, dst_port: 23, tcp_flags: "syn"}
+  drop_stats: {recorded: 1}

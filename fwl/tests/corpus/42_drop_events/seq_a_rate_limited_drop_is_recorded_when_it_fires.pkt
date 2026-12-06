@@ -21,5 +21,5 @@ sequence:
     expected:
       bpf_action: drop
       drop_events:
-        - {zone: pods, hook: tc_ingress, rule: 0, family: 4, proto: udp, src: "10.244.0.10", dst: "10.244.1.20", src_port: 5001, dst_port: 53}
+        - {zone: pods, hook: tc_ingress, rule: 0, family: 4, proto: udp, src: "10.244.0.10", dst: "10.244.1.20", src_port: 5001, dst_port: 53, tcp_flags: ""}
       drop_stats: {recorded: 1}

@@ -1,0 +1,16 @@
+name: "a frame that is not IP leaves before the rules and is no drop"
+source_fw: |
+  zone wan = [wan0] { drop_events = on }
+
+  @xdp(wan)
+  allow if pkt.proto == tcp and pkt.dst_port == 443
+  default drop
+
+ingress_zone: wan
+test_packet:
+  builder: eth(ethertype=0x88b5)
+
+expected:
+  bpf_action: allow
+  drop_events: []
+  drop_stats: {}
