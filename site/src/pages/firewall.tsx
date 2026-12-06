@@ -7,6 +7,9 @@ import Bars from '@site/src/components/Bars';
 import {
   Button, Figure, FwlCode, Label, More, Panel, Terminal,
 } from '@site/src/components/Brand';
+import PacketField from '@site/src/components/PacketField';
+import {SceneTabs} from '@site/src/components/PacketScene';
+import {SCENES} from '@site/src/components/packets/scenes';
 
 // /firewall/: f on a Linux box. The examples are the README's; the
 // numbers are docs/performance.md's.
@@ -93,22 +96,41 @@ export default function Firewall(): React.ReactElement {
                 <Button to="/docs/fwl/" kind="secondary">FWL guide</Button>
               </div>
             </div>
-            <div className="e-hero__panel">
-              <Panel title="intruders.fw" tag="FWL">
-                <FwlCode source={TELNET} />
-              </Panel>
-              <p className="e-caption">
-                Ban anyone who knocks on the telnet port, everywhere, for
-                an hour. Learned in the kernel at line rate: no log parser,
-                no fail2ban.
-              </p>
-            </div>
+            <PacketField shape="wall" className="e-hero__field" />
           </div>
         </header>
 
         <section className="e-section">
+          <div className="e-wrap e-split">
+            <div>
+              <Label index="01">Learned in the kernel</Label>
+              <h2 className="e-h2">Ban anyone who knocks on telnet.</h2>
+              <p className="e-lead">
+                Everywhere, for an hour. Learned in the kernel at line rate:
+                no log parser, no fail2ban.
+              </p>
+              <More to="/docs/fwl/">The FWL guide</More>
+            </div>
+            <Panel title="intruders.fw" tag="FWL">
+              <FwlCode source={TELNET} />
+            </Panel>
+          </div>
+        </section>
+
+        <section className="e-section">
           <div className="e-wrap">
-            <Label index="01">FWL</Label>
+            <Label index="02">How it reads</Label>
+            <h2 className="e-h2">A few lines of FWL, acted out.</h2>
+            <SceneTabs
+              scenes={[SCENES.blocklist, SCENES.ban, SCENES.gateway,
+                       SCENES.tested]}
+              label="FWL examples" />
+          </div>
+        </section>
+
+        <section className="e-section">
+          <div className="e-wrap">
+            <Label index="03">FWL</Label>
             <h2 className="e-h2">
               The policy is a program the kernel runs.
             </h2>
@@ -136,7 +158,7 @@ export default function Firewall(): React.ReactElement {
         <section className="e-section">
           <div className="e-wrap e-split">
             <div>
-              <Label index="02">Tested before it runs</Label>
+              <Label index="04">Tested before it runs</Label>
               <h2 className="e-h2">Packets in, verdicts out, in CI.</h2>
               <p className="e-lead">
                 A policy comes with packet tests: this packet, on this hook,
@@ -157,7 +179,7 @@ export default function Firewall(): React.ReactElement {
 
         <section className="e-section">
           <div className="e-wrap">
-            <Label index="03">Measured</Label>
+            <Label index="05">Measured</Label>
             <h2 className="e-h2">10 GbE on a board that costs ~200 EUR.</h2>
             <p className="e-prose">
               An Orange Pi 5 Plus (RK3588) with a ConnectX 10 GbE card,
@@ -245,7 +267,7 @@ export default function Firewall(): React.ReactElement {
 
         <section className="e-section">
           <div className="e-wrap">
-            <Label index="04">Where it runs</Label>
+            <Label index="06">Where it runs</Label>
             <h2 className="e-h2">A server, a router, or a container.</h2>
             <div className="e-cells">
               <div className="e-cell">
@@ -288,7 +310,7 @@ export default function Firewall(): React.ReactElement {
         <section className="e-section">
           <div className="e-wrap e-split">
             <div>
-              <Label index="05">Install</Label>
+              <Label index="07">Install</Label>
               <h2 className="e-h2">Debian 13, release {release}.</h2>
               <p className="e-lead">
                 The release <code>.deb</code> for amd64. The install page
@@ -313,11 +335,13 @@ export default function Firewall(): React.ReactElement {
                 A Debian 13 server, filtering its own ports with a policy
                 you wrote, checked from another machine.
               </p>
+              <div className="e-actions">
+                <Button to="/docs/host-firewall/">Start</Button>
+                <Button to="/docs/fwl/" kind="secondary">Learn FWL</Button>
+              </div>
             </div>
-            <div className="e-actions">
-              <Button to="/docs/host-firewall/">Start</Button>
-              <Button to="/docs/fwl/" kind="secondary">Learn FWL</Button>
-            </div>
+            <PacketField shape="wall" className="e-cta__field"
+                         inkVar="--e-cta-text" seed={29} />
           </div>
         </section>
       </main>

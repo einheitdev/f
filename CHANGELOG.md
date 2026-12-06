@@ -15,6 +15,7 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 
 - The benchmark charts in einheit's paper-and-ink identity, IBM Plex, f in the red: each drawn light (`docs/img/<name>.png`) and dark (`<name>-dark.png`), and the README, the docs, the blog and einheit.dev show the one matching the reader's theme.
 - The website in einheit's identity: a new home page, a page for the Kubernetes CNI (`/kubernetes/`) and one for the firewall (`/firewall/`), a navbar and footer of its own, and the docs, blog, benchmarks and install page restyled; light and dark follow the visitor's system setting. The fonts (IBM Plex) are served from the site itself, not from Google Fonts.
+- einheit.dev is roomier (more space, lighter headlines, fewer boxes) and has moving illustrations of its own: slowly rotating fields of packets, and "How it reads" scenes that act out FWL from the guide with the deciding line lit, on the home, Kubernetes and firewall pages.
 
 ## [0.15.1] - 2026-12-06
 

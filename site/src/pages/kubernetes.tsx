@@ -6,6 +6,9 @@ import {kubectlF, helm} from '@site/src/components/snippets';
 import {
   Button, Figure, Label, More, Panel, Terminal,
 } from '@site/src/components/Brand';
+import PacketField from '@site/src/components/PacketField';
+import PacketScene from '@site/src/components/PacketScene';
+import {SCENES} from '@site/src/components/packets/scenes';
 
 // /kubernetes/: f as a cluster's CNI. Facts and numbers from the README,
 // docs/kubernetes.md, docs/performance.md and docs/conformance.md.
@@ -115,35 +118,52 @@ export default function Kubernetes(): React.ReactElement {
                 <Button to={K8S} kind="secondary">Kubernetes guide</Button>
               </div>
             </div>
-            <div className="e-hero__panel">
-              <Panel title="five minutes on kind" tag={`f ${release}`}>
-                <Terminal lines={[
-                  '$ curl -fsSLO \\',
-                  '    https://raw.githubusercontent.com/einheitdev/f/'
-                    + `v${release}/deploy/kind/kind.yaml`,
-                  '$ kind create cluster --config kind.yaml',
-                  '$ pipx install \\',
-                  '    "git+https://github.com/einheitdev/f'
-                    + `@v${release}#subdirectory=kubectl-f"`,
-                  '$ kubectl f install --platform kind',
-                  '$ kubectl f connectivity test',
-                  '...',
-                  '8 passed, 0 failed, 2 skipped',
-                ]} />
-              </Panel>
-              <p className="e-caption">
+            <PacketField shape="cluster" className="e-hero__field" />
+          </div>
+        </header>
+
+        <section className="e-section">
+          <div className="e-wrap e-split">
+            <div>
+              <Label index="01">Five minutes on kind</Label>
+              <h2 className="e-h2">A cluster whose only network is f.</h2>
+              <p className="e-lead">
                 A cluster with no CNI and no kube-proxy: f is both. The{' '}
                 <Link to="/docs/quickstart-kind/">quickstart</Link> has the
                 output you should see, then a NetworkPolicy, an FQDNPolicy
                 and a FirewallPolicy.
               </p>
+              <More to="/docs/quickstart-kind/">Quickstart on kind</More>
             </div>
+            <Panel title="five minutes on kind" tag={`f ${release}`}>
+              <Terminal lines={[
+                '$ curl -fsSLO \\',
+                '    https://raw.githubusercontent.com/einheitdev/f/'
+                  + `v${release}/deploy/kind/kind.yaml`,
+                '$ kind create cluster --config kind.yaml',
+                '$ pipx install \\',
+                '    "git+https://github.com/einheitdev/f'
+                  + `@v${release}#subdirectory=kubectl-f"`,
+                '$ kubectl f install --platform kind',
+                '$ kubectl f connectivity test',
+                '...',
+                '8 passed, 0 failed, 2 skipped',
+              ]} />
+            </Panel>
           </div>
-        </header>
+        </section>
 
         <section className="e-section">
           <div className="e-wrap">
-            <Label index="01">What it replaces</Label>
+            <Label index="02">How it reads</Label>
+            <h2 className="e-h2">Egress to a name, with no proxy.</h2>
+            <PacketScene scene={SCENES.dns} />
+          </div>
+        </section>
+
+        <section className="e-section">
+          <div className="e-wrap">
+            <Label index="03">What it replaces</Label>
             <h2 className="e-h2">The CNI and kube-proxy, in one datapath.</h2>
             <Cells cells={REPLACES} />
           </div>
@@ -151,7 +171,7 @@ export default function Kubernetes(): React.ReactElement {
 
         <section className="e-section">
           <div className="e-wrap">
-            <Label index="02">What it adds</Label>
+            <Label index="04">What it adds</Label>
             <h2 className="e-h2">
               What NetworkPolicy cannot say, and why a packet was dropped.
             </h2>
@@ -162,7 +182,7 @@ export default function Kubernetes(): React.ReactElement {
         <section className="e-section">
           <div className="e-wrap e-split">
             <div>
-              <Label index="03">Conformance</Label>
+              <Label index="05">Conformance</Label>
               <h2 className="e-h2">The upstream suites, passed and failed.</h2>
               <p className="e-lead">
                 The Kubernetes sig-network e2e suites. On kind f is the only
@@ -203,7 +223,7 @@ export default function Kubernetes(): React.ReactElement {
 
         <section className="e-section">
           <div className="e-wrap">
-            <Label index="04">Against upstream Cilium</Label>
+            <Label index="06">Against upstream Cilium</Label>
             <h2 className="e-h2">
               f 0.15.0 and Cilium 1.20.5 on GKE, with where f loses.
             </h2>
@@ -258,7 +278,7 @@ export default function Kubernetes(): React.ReactElement {
         <section className="e-section">
           <div className="e-wrap e-split">
             <div>
-              <Label index="05">Not done yet</Label>
+              <Label index="07">Not done yet</Label>
               <h2 className="e-h2">What it does not do that Cilium does.</h2>
               <p className="e-lead">
                 L7 (HTTP-aware) policy, Gateway API and Ingress, BGP,
@@ -268,7 +288,7 @@ export default function Kubernetes(): React.ReactElement {
               <More to={`${K8S}#not-done-yet`}>What is not done yet</More>
             </div>
             <div>
-              <Label index="06">Install</Label>
+              <Label index="08">Install</Label>
               <h2 className="e-h2">Release {release}.</h2>
               <ReleaseCode>{kubectlF}</ReleaseCode>
               <ReleaseCode>{helm}</ReleaseCode>
@@ -292,11 +312,15 @@ export default function Kubernetes(): React.ReactElement {
                 Then read what each setting does, and how to operate,
                 upgrade and remove it.
               </p>
+              <div className="e-actions">
+                <Button to="/docs/quickstart-kind/">
+                  Start the quickstart
+                </Button>
+                <Button to={K8S} kind="secondary">Kubernetes guide</Button>
+              </div>
             </div>
-            <div className="e-actions">
-              <Button to="/docs/quickstart-kind/">Start the quickstart</Button>
-              <Button to={K8S} kind="secondary">Kubernetes guide</Button>
-            </div>
+            <PacketField shape="cluster" className="e-cta__field"
+                         inkVar="--e-cta-text" seed={17} />
           </div>
         </section>
       </main>

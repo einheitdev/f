@@ -8,6 +8,9 @@ import {
   Arrow, Button, Figure, Label, More, Panel, PolicyCode, Terminal,
 } from '@site/src/components/Brand';
 import Bars from '@site/src/components/Bars';
+import PacketField from '@site/src/components/PacketField';
+import {SceneTabs} from '@site/src/components/PacketScene';
+import {SCENE_ORDER} from '@site/src/components/packets/scenes';
 
 const CAVEATS =
   '/benchmarks/performance/#through-a-10000-entry-blocklist';
@@ -23,49 +26,108 @@ interface Post {
 }
 
 function Hero(): React.ReactElement {
-  const {siteConfig} = useDocusaurusContext();
-  const policy = siteConfig.customFields?.heroPolicy as string;
   const release = useRelease();
   return (
     <header className="e-hero">
-      <div className="e-wrap e-hero__grid">
-        <div className="e-hero__text">
-          <Label>eBPF firewall and Kubernetes CNI</Label>
-          <h1 className="e-hero__title">
-            Network policy you can test before it runs.
-          </h1>
-          <p className="e-hero__lead">
-            einheit f compiles your policy to BPF, proves it against test
-            cases, and runs it on a Linux box or as your cluster's CNI.
-          </p>
-          <div className="e-actions">
-            <Button to="/docs/quickstart-kind/">Try it on kind</Button>
-            <Button to="/docs/" kind="secondary">Read the docs</Button>
+      <div className="e-wrap">
+        <div className="e-hero__grid">
+          <div className="e-hero__text">
+            <Label>eBPF firewall and Kubernetes CNI</Label>
+            <h1 className="e-hero__title">
+              Network policy you can test before it runs.
+            </h1>
+            <p className="e-hero__lead">
+              einheit f compiles your policy to BPF, proves it against test
+              cases, and runs it on a Linux box or as your cluster's CNI.
+            </p>
+            <div className="e-actions">
+              <Button to="/docs/quickstart-kind/">Try it on kind</Button>
+              <Button to="/docs/" kind="secondary">Read the docs</Button>
+            </div>
+            <p className="e-hero__meta">
+              <Link to="/docs/changelog/">Release {release}</Link>
+              <span>MIT licensed</span>
+              <Link to="https://github.com/einheitdev/f">
+                Source on GitHub
+              </Link>
+            </p>
           </div>
-          <p className="e-hero__meta">
-            <Link to="/docs/changelog/">Release {release}</Link>
-            <span>MIT licensed</span>
-            <Link to="https://github.com/einheitdev/f">Source on GitHub</Link>
-          </p>
+          <PacketField shape="hero" />
         </div>
-        <div className="e-hero__panel">
-          <Panel title="web-guard.yaml" tag="FirewallPolicy · FWL">
-            <PolicyCode source={policy} />
-            <Terminal lines={[
-              '$ kubectl f policy test web-guard.yaml',
-              'PASS  FirewallPolicy web-guard',
-              '  pass  four connections in a second ban the source',
-            ]} />
-          </Panel>
-          <p className="e-caption">
+        <div className="e-trio">
+          <div>
+            <PacketField shape="wall" />
+            <h3>Firewall</h3>
+            <p>
+              On a small board or a server: the policy runs in the kernel,
+              and what it drops stops there.
+            </p>
+            <More to="/firewall/">The firewall</More>
+          </div>
+          <div>
+            <PacketField shape="layers" />
+            <h3>Policy</h3>
+            <p>
+              FWL, compiled to BPF and swapped in without dropping a
+              packet, with its tests beside it.
+            </p>
+            <More to="/docs/fwl/">The FWL guide</More>
+          </div>
+          <div>
+            <PacketField shape="cluster" />
+            <h3>Cluster</h3>
+            <p>
+              The CNI and kube-proxy in one datapath, and policy that
+              says why a packet was dropped.
+            </p>
+            <More to="/kubernetes/">The Kubernetes CNI</More>
+          </div>
+        </div>
+      </div>
+    </header>
+  );
+}
+
+function HowItReads(): React.ReactElement {
+  return (
+    <section className="e-section">
+      <div className="e-wrap">
+        <Label index="01">How it reads</Label>
+        <h2 className="e-h2">A few lines of FWL, and what they do.</h2>
+        <SceneTabs scenes={SCENE_ORDER} label="FWL examples" />
+      </div>
+    </section>
+  );
+}
+
+function Tested(): React.ReactElement {
+  const {siteConfig} = useDocusaurusContext();
+  const policy = siteConfig.customFields?.heroPolicy as string;
+  return (
+    <section className="e-section">
+      <div className="e-wrap e-split">
+        <div>
+          <Label index="02">On Kubernetes</Label>
+          <h2 className="e-h2">A FirewallPolicy carries its tests.</h2>
+          <p className="e-lead">
             From the <Link to="/docs/quickstart-kind/">quickstart</Link>:
             a ban, for a minute, on any source that opens more than four
             connections a second to the web pods. The tests ship with the
             policy, and every node runs them before it enforces it.
           </p>
+          <More to="/docs/quickstart-kind/">Quickstart on kind</More>
         </div>
+        <Panel title="web-guard.yaml" tag="FirewallPolicy · FWL"
+               className="e-policy">
+          <PolicyCode source={policy} />
+          <Terminal lines={[
+            '$ kubectl f policy test web-guard.yaml',
+            'PASS  FirewallPolicy web-guard',
+            '  pass  four connections in a second ban the source',
+          ]} />
+        </Panel>
       </div>
-    </header>
+    </section>
   );
 }
 
@@ -73,7 +135,7 @@ function Products(): React.ReactElement {
   return (
     <section className="e-section">
       <div className="e-wrap">
-        <Label index="01">Firewall and Kubernetes CNI</Label>
+        <Label index="03">Firewall and Kubernetes CNI</Label>
         <h2 className="e-h2">
           One eBPF datapath and one policy language, in two places.
         </h2>
@@ -132,7 +194,7 @@ function Why(): React.ReactElement {
   return (
     <section className="e-section">
       <div className="e-wrap">
-        <Label index="02">Why f</Label>
+        <Label index="04">Why f</Label>
         <h2 className="e-h2">Policy is a program. Test it like one.</h2>
         <div className="e-grid e-grid--3">
           <div className="e-point">
@@ -195,7 +257,7 @@ function Measured(): React.ReactElement {
   return (
     <section className="e-section">
       <div className="e-wrap">
-        <Label index="03">Measured</Label>
+        <Label index="05">Measured</Label>
         <h2 className="e-h2">Numbers with their method attached.</h2>
         <div className="e-figures">
           <Figure value="98.7%" source={{
@@ -270,7 +332,7 @@ function Install(): React.ReactElement {
     <section className="e-section">
       <div className="e-wrap e-split">
         <div>
-          <Label index="04">Install</Label>
+          <Label index="06">Install</Label>
           <h2 className="e-h2">One line for each.</h2>
           <p className="e-lead">
             The latest release is {release}. The install page has every
@@ -296,7 +358,7 @@ function Blog(): React.ReactElement | null {
   return (
     <section className="e-section">
       <div className="e-wrap">
-        <Label index="05">From the blog</Label>
+        <Label index="07">From the blog</Label>
         <Link to={post.permalink} className="e-post">
           <time dateTime={post.date}>{post.date}</time>
           <h3>{post.title}</h3>
@@ -318,11 +380,13 @@ function Closing(): React.ReactElement {
             A two-node cluster whose only network is f, then a
             NetworkPolicy, egress to a DNS name, and a ban written in FWL.
           </p>
+          <div className="e-actions">
+            <Button to="/docs/quickstart-kind/">Start the quickstart</Button>
+            <Button to="/install/" kind="secondary">Install</Button>
+          </div>
         </div>
-        <div className="e-actions">
-          <Button to="/docs/quickstart-kind/">Start the quickstart</Button>
-          <Button to="/install/" kind="secondary">Install</Button>
-        </div>
+        <PacketField shape="layers" className="e-cta__field"
+                     inkVar="--e-cta-text" seed={31} />
       </div>
     </section>
   );
@@ -337,6 +401,8 @@ export default function Home(): React.ReactElement {
         + "cluster's CNI. Open source, MIT licensed."}>
       <main className="e-page">
         <Hero />
+        <HowItReads />
+        <Tested />
         <Products />
         <Why />
         <Measured />
