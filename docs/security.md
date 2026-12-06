@@ -2,7 +2,7 @@
 
 What f runs on each node, with which privileges and why; what it may do through the Kubernetes API; what it exposes on the network; and what you can and cannot verify about the images. This is the page a security review asks for first. It describes the DaemonSet as `deploy/k8s/f-cni.yaml`, the Helm chart and `kubectl f install` render it (*since 0.15*; the three are held to each other by `deploy/tests/test_helm_chart.py`). How to report a vulnerability, and which versions get fixes: [SECURITY.md](../SECURITY.md).
 
-In short: f is a CNI and a datapath, so like every CNI it runs privileged on every node, on the host network, as root. What it does not need, it does not take: the agent, which talks to the API, runs with two capabilities and no privilege escalation; RBAC is read-only except for its own Node, Events and two ConfigMaps; the one network port it opens is read-only and can be bound to one address or turned off. The images are not yet signed and carry no SBOM.
+In short: f is a CNI and a datapath, so like every CNI it runs privileged on every node, on the host network, as root. What it does not need, it does not take: the agent, which talks to the API, runs with three capabilities and no privilege escalation; RBAC is read-only except for its own Node, Events and two ConfigMaps; the one network port it opens is read-only and can be bound to one address or turned off. The images are not yet signed and carry no SBOM.
 
 ## The pod
 
@@ -26,11 +26,11 @@ Five containers, in two images: `ghcr.io/einheitdev/f` (`fd`, `f-cni`, no compil
 | `wireguard` (init) | f-compiler | root | `privileged` | only with `encryption: wireguard` (below): makes the WireGuard device and turns reverse-path filtering off on it alone, which writes `/proc/sys/net`, read-only in an unprivileged container |
 | `bootstrap` (init) | f-compiler | root | `allowPrivilegeEscalation: false`, every capability dropped | compiles the empty starting policy into the node's state directory, so `fd` has a bundle to load at its first start |
 | `fd` | f | root | `privileged` | the datapath: loads BPF programs and maps and attaches them to every pod's veth, the uplink and the node's cgroup (`CAP_BPF`, `CAP_NET_ADMIN`, `CAP_PERFMON`, `CAP_SYS_RESOURCE`), writes `net.ipv4.ip_forward`, and needs Bidirectional propagation for the BPF filesystem ([container.md](container.md)) |
-| `agent` | f-compiler | root | `allowPrivilegeEscalation: false`; every capability dropped but `NET_ADMIN` and `DAC_OVERRIDE` | watches the API and drives `fd`. `NET_ADMIN`: routes to other nodes' pods, the VXLAN and WireGuard devices and their rules. Root and `DAC_OVERRIDE`: `fd`'s control socket is `0600` root, and the CNI configuration and plugin directories are root's. It loads no BPF itself: `fd` is the only writer of the maps |
+| `agent` | f-compiler | root | `allowPrivilegeEscalation: false`; every capability dropped but `NET_ADMIN`, `NET_RAW` and `DAC_OVERRIDE` | watches the API and drives `fd`. `NET_RAW`: the packet sockets that answer ARP and neighbour solicitations for LoadBalancerPool addresses ([loadbalancer.md](loadbalancer.md)), opened only while a pool exists. `NET_ADMIN`: routes to other nodes' pods, the VXLAN and WireGuard devices and their rules. Root and `DAC_OVERRIDE`: `fd`'s control socket is `0600` root, and the CNI configuration and plugin directories are root's. It loads no BPF itself: `fd` is the only writer of the maps |
 
 **The `wireguard` init container.** It is the only privileged container in the compiler image. *Since 0.15* the chart and `kubectl f install` render it only when `encryption: wireguard` is set, so a cluster without encryption runs no privileged compiler-image container. The manifest `deploy/k8s/f-cni.yaml` still has it, so that turning encryption on by editing its ConfigMap keeps working; there, without encryption, it exits at once having done nothing. Through 0.14 every install had it.
 
-**What runs as root.** Every container: f's work is the node's network. Two of them (`bootstrap`, `agent`) cannot gain privileges and hold at most two capabilities; three (`mount-bpffs`, `wireguard`, `fd`) are privileged.
+**What runs as root.** Every container: f's work is the node's network. Two of them (`bootstrap`, `agent`) cannot gain privileges and hold at most three capabilities; three (`mount-bpffs`, `wireguard`, `fd`) are privileged.
 
 **Not set:** `readOnlyRootFilesystem` (the agent compiles into `/tmp`, an `emptyDir`, and `fd` writes its state through hostPath; neither writes its own image's filesystem, but this is not enforced), seccomp and AppArmor profiles beyond the runtime's default (privileged containers run unconfined).
 
@@ -49,7 +49,7 @@ Anyone root on a node can drive `fd` through `/run/f/control.sock`, as they coul
 
 ## Through the Kubernetes API
 
-The ServiceAccount `kube-system/f-agent` has one ClusterRole and one Role (`deploy/k8s/f-cni.yaml` says why each rule is there):
+The ServiceAccount `kube-system/f-agent` has one ClusterRole and two Roles (`deploy/k8s/f-cni.yaml` says why each rule is there):
 
 | resource | verbs | scope | what for |
 |---|---|---|---|
@@ -63,8 +63,11 @@ The ServiceAccount `kube-system/f-agent` has one ClusterRole and one Role (`depl
 | configmaps | create | `kube-system` | the identity numbering and pod-CIDR pool ConfigMaps, made on first use |
 | configmaps `f-identities`, `f-pod-cidrs` | get, update | `kube-system`, by name | the identity numbering and the pod-CIDR pool, by compare-and-swap |
 | configmap `f-identities` | list, watch | `kube-system`, by name | every agent follows the numbering |
+| loadbalancerpools (`f.einheit.dev`) | get, list, watch | cluster | f's own LoadBalancer addresses ([loadbalancer.md](loadbalancer.md)) |
+| loadbalancerpools/status, services/status | patch | cluster | the agent that allocates writes a pool's counts and a Service's addresses |
+| leases (`coordination.k8s.io`) | get, list, watch, create, update | `f-lb` | which agent allocates, and which agents are alive to announce |
 
-No Secrets, no writes to any workload, policy or Service. Two rules are broader than their use, because RBAC cannot narrow them: `patch nodes` applies to every Node, not only the agent's own, and `create configmaps` to any name in `kube-system`. A stolen agent token can therefore relabel or taint any Node, publish a WireGuard key for another node (the Node object is WireGuard's trust root: [kubernetes-internals.md § Encryption between nodes](kubernetes-internals.md#encryption-between-nodes)) and create ConfigMaps in `kube-system`. Cilium's agent holds the equivalent rights on its CiliumNode objects.
+No Secrets, no writes to any workload or policy, and of a Service only its status (a stolen agent token can therefore write any Service's `status.loadBalancer`, which every node then translates as that Service's address). The Leases are in a namespace of their own, `f-lb`, because RBAC cannot narrow them to names known in advance and the same right in `kube-system` would reach the control plane's leader-election Leases. Two rules are broader than their use, because RBAC cannot narrow them: `patch nodes` applies to every Node, not only the agent's own, and `create configmaps` to any name in `kube-system`. A stolen agent token can therefore relabel or taint any Node, publish a WireGuard key for another node (the Node object is WireGuard's trust root: [kubernetes-internals.md § Encryption between nodes](kubernetes-internals.md#encryption-between-nodes)) and create ConfigMaps in `kube-system`. Cilium's agent holds the equivalent rights on its CiliumNode objects.
 
 `kubectl f` runs as you, with your kubeconfig, and needs what its commands do: `install` and `uninstall` create and delete the objects above (cluster-admin in practice); `status`, `drops`, `flows`, `explain` read and `exec` into the f pods.
 

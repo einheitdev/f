@@ -89,6 +89,14 @@ $ kubectl f policy test my-policy.yaml
 
 The SERVICES column counts the Services each node holds; `N NOT` means the node's Service tables are full and those Services do not work there (raise `services-max`). On the node, `kubectl -n kube-system exec <f pod> -c fd -- einheit-f show endpoints` lists the pods' interfaces and `einheit-f show tables` the tables and how full they are.
 
+## A LoadBalancer Service has no address, or its address does not answer
+
+For a Service that f gives an address ([loadbalancer.md](loadbalancer.md#fs-own-addresses-loadbalancerpool)); for a cloud's or MetalLB's, look there first.
+
+- **`EXTERNAL-IP` stays `<pending>`.** `kubectl describe svc` shows f's Event: `NoAddressAvailable` (no pool takes the Service, or the pools that do are full: `kubectl get loadbalancerpools`), `AddressNotInPool` or `AddressInUse` (the address it asks for). No Event at all: the Service is not f's. It needs `loadBalancerClass: f.einheit.dev/lb`, or a pool with `default: true` and no MetalLB in the cluster.
+- **It has an address and nothing answers.** `kubectl f status` lists each address and the node that announces it. `NOBODY`: for a `Local` Service no selected node has a ready endpoint; otherwise no node is able to announce, and the nodes' own lines say why (NodePorts off, or the interface could not be opened: the agent needs `NET_RAW`, which a manifest older than the agent does not give it). Announced, and still unanswered from a machine on the segment: check that machine's neighbour table (`ip neigh show <address>` should hold the announcing node's MAC); when it holds none, the network between them filters ARP for addresses it did not assign, as most clouds do.
+- **It answers from the segment and not from beyond.** The pool's addresses must be routed to the segment by your router, like any address on it.
+
 ## After a CNI switch
 
 - **Pods still on the old network.** Pods started before f keep the old CNI's interfaces until they are recreated, and with Cilium's cleanup they lose them. `kubectl f install` lists them; recreate them (`kubectl rollout restart`, or delete each pod not on the host network).

@@ -58,6 +58,8 @@ The words f's documentation uses, in plain terms. Each entry says where to read 
 
 <a id="firewallpolicy"></a>**FirewallPolicy.** f's resource whose body is an FWL program with its own `.pkt` tests: bans, rate limits, blocklists. A version that fails its tests is never enforced. See [kubernetes.md](kubernetes.md#firewallpolicy-policy-written-in-fwl).
 
+<a id="loadbalancerpool"></a>**LoadBalancerPool.** f's resource that holds the addresses f gives to Services of type LoadBalancer and announces from one node by ARP and neighbour discovery, in place of MetalLB (on master, not released). See [loadbalancer.md](loadbalancer.md#fs-own-addresses-loadbalancerpool).
+
 <a id="f-cni-config"></a>**f-cni-config.** The ConfigMap in `kube-system` that holds f's settings. Every key is in [kubernetes.md](kubernetes.md#settings-f-cni-config).
 
 <a id="routing-native-and-tunnel"></a>**native routing, tunnel.** How a pod's packet reaches a pod on another node. **Native**: routed as it is, so the network between the nodes must carry pod addresses (one L2 network, or a cloud that routes pod ranges). **Tunnel**: wrapped in VXLAN (UDP 8472) between the nodes' own addresses, which any network carries.
