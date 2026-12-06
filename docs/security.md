@@ -41,11 +41,34 @@ Five containers, in two images: `ghcr.io/einheitdev/f` (`fd`, `f-cni`, no compil
 | `/sys/fs/bpf` | `mount-bpffs`, `fd` | read-write, Bidirectional | the BPF filesystem: f's pins under `/sys/fs/bpf/f` |
 | `/sys/fs/cgroup` | `fd` (at `/host/sys/fs/cgroup`) | read-write | the node's cgroup v2 root, where `fd` attaches the socket-level Services programs |
 | `/var/lib/f` | `bootstrap`, `fd`, `agent` | read-write | f's state: compiled bundles, table files, the WireGuard private key (`/var/lib/f/wireguard/private.key`, `0600`) |
-| `/run/f` | `fd`, `agent` | read-write | `fd`'s control socket (`0600` root), which `f-cni` on the node uses |
+| `/run/f` | `fd`, `agent` | read-write | `fd`'s control socket (`0600` root: [the control socket](#the-control-socket)), which `f-cni` on the node uses |
 | `/opt/cni/bin` (`cniBinDir`) | `install-cni`, `agent` | read-write | the `f-cni` plugin, put in place at start and removed on uninstall |
 | `/etc/cni/net.d` (`cniConfDir`) | `agent` | read-write | f's CNI configuration, `05-f.conflist` |
 
 Anyone root on a node can drive `fd` through `/run/f/control.sock`, as they could drive any CNI's agent; nothing off the node can.
+
+## The control socket
+
+`/run/f/control.sock` is the whole access control on `fd`, on a node and on an appliance alike. `fd` checks no role on any command: whoever can open the socket can load a policy, change a table or stop the daemon. The roles `einheit-f` and the dashboard show are checked in those programs, which are the caller's own process, so they order what an operator is offered and do not limit what a local user can send. Being able to open the socket is root on the firewall. `f-confd`'s sockets (`/run/f/confd.sock`, `/run/f/confd.pub`), through which `apply system` changes the box's addresses and services, are granted the same way, by the same key.
+
+Who can open it is the file's owner, group and mode, which `fd` sets when it binds, from `control_group` in `fd.yaml`:
+
+| `fd.yaml` | the socket | who reaches `fd` |
+|---|---|---|
+| no `control_group` key, and the box has a group `f-control` | `0660 root:f-control` | root, and members of `f-control` |
+| no `control_group` key, and no such group | `0600 root:root` | root |
+| `control_group: ""` | `0600 root:root` | root |
+| `control_group: <name>` | `0660 root:<name>` | root, and members of `<name>`; `fd` refuses to start if the group does not exist |
+
+**On Kubernetes** it is the second row: the images have no `f-control` group and the manifests name no `control_group`, so the socket is `0600` root, and the containers that use it (`agent`, and `f-cni` on the node) run as root.
+
+**On a packaged box** (the `.deb`, or an image built from the same set) it is the first row, *since 0.16*. The package creates `f-control` as a system group with no members (`postinst`, and `/usr/lib/sysusers.d/f.conf` for a box built from an image). The only thing it lets in is its own dashboard: `einheit-f-ui.service` runs as `www-data` with `SupplementaryGroups=f-control`, so that one process has the group and the `www-data` account does not; a web server running as `www-data` on the same box cannot open the socket. Through 0.15 the socket was `0600` root on these boxes too, and the packaged dashboard, which does not run as root, could not reach `fd` at all: it logged in and then reported the daemon disconnected.
+
+What that means for the dashboard: it holds full control of the firewall, not read access, whatever its pages offer. Its unit binds loopback, every page needs a login, and it should not be exposed without TLS.
+
+To let a person run `einheit-f` and `fctl` without `sudo`, add them to the group (`sudo usermod -aG f-control <user>`), knowing that this makes them root on the firewall: there is no smaller grant. The commands that write files under `/etc/f` (`set ui user`, the policy and system edits) still need root for the files. Do not add `www-data` to it. To let nobody in but root, set `control_group: ""` and restart `fd` and `f-confd`; the dashboard then logs `permission denied` and has nothing to show.
+
+An upgrade from 0.15 does not restart `fd`, so the package hands the running daemons' sockets to the group itself, unless `fd.yaml` already says anything about `control_group`, and restarts the dashboard if it was running.
 
 ## Through the Kubernetes API
 

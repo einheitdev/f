@@ -72,7 +72,7 @@ Memlock: `fd.service` sets `LimitMEMLOCK=infinity`, and a container runtime cann
 Nothing else needs privilege:
 
 - the compiler needs none at all, and runs with every capability dropped and a read-only root;
-- `einheit-f-ui` needs only to open `/run/f/control.sock`, which is mode `0600` root unless `fd.yaml` names a `control_group`;
+- `einheit-f-ui` needs only to open `/run/f/control.sock`. In the image that socket is mode `0600` root, so the dashboard's container runs as root with every capability dropped: the image has no `f-control` group, which is what a packaged box grants the socket to ([security.md](security.md#the-control-socket)), and `fd.yaml` may name a `control_group` of your own;
 - `einheit-f` and `fctl` are clients of the same socket (`docker exec` / `kubectl exec` into the `fd` container).
 
 ## Running it with docker
@@ -131,7 +131,7 @@ $ kubectl -n f-system port-forward ds/f 8443:8443      # the dashboard
 - **`fd` cannot run load-only.** `reload firewall`, `commit` and the file watcher all compile by spawning `fwl`, and the `fd` image has no `fwl`. Until `fd` gains a load-only reload, the interim is the one the example uses: compile in the `compiler` image into `/var/lib/f/compiled`, point `current` at it, and **restart `fd`** to load it. Pinned conntrack and NAT survive the restart. Set `watch.enabled: false` in `fd.yaml`; `reload firewall` in the CLI will fail with a spawn error.
 - **`apply system` does not work.** `f-confd` writes systemd-networkd units and calls `networkctl`, `systemctl`, `hostnamectl` and `timedatectl`. None of those exist in a container. The interface model has to come from the host.
 - **`show log`, `show services` and `show install`** run `journalctl`, `systemctl` and `f-install` (I-C4). In a container they report that the tool is missing.
-- **The dashboard has no login** (I-A1). It is bound to loopback for that reason, and should stay there.
+- **The dashboard in `deploy/k8s/f.yaml` has no accounts.** Every page needs a login (*since 0.5*), and the accounts are a file, `/etc/f/ui-users`, that `einheit-f set ui user` writes; the example mounts none into the `ui` container, so it serves only the page that says how to create one. It speaks plain HTTP and is bound to loopback, and should stay there unless it is given a certificate (`--tls-cert`, `--tls-key`).
 - **Forwarding is host-wide.** `fd` owns `net.ipv4.ip_forward` (I-A5). Run it on a dedicated node, not beside other workloads.
 - **The revert timer of `reload firewall confirmed` is in memory** (I-A6), and a pod restart inside the window makes the unconfirmed policy permanent. Do not use `confirmed` reloads in a pod.
 - **arm64** images are built by the release workflow through buildx and QEMU; only amd64 has been built and run here.
