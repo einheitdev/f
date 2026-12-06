@@ -8,8 +8,9 @@ The facts come from where they already are, logs last:
   * each node's agent: `f-agent status --json` in its container, which
     asks the agent's own `/status` (agent/f_agent/status.py) -- fd up,
     the last pass, NetworkPolicies in force or stale and which, the
-    Services left out of the tables, WireGuard peers -- with the
-    agent's own list of problems;
+    Services left out of the tables, WireGuard peers, the LoadBalancer
+    addresses it announces (lbstatus.py) -- with the agent's own list
+    of problems;
   * for an f pod with a container down, the error that container's log
     ends on (why.py), and CiliumNetworkPolicies f does not enforce
     (cilium.py).
@@ -27,6 +28,7 @@ from kubectl_f import cilium
 from kubectl_f import configspec
 from kubectl_f import install
 from kubectl_f import kube as kube_mod
+from kubectl_f import lbstatus
 from kubectl_f import render
 from kubectl_f import versions
 from kubectl_f import why
@@ -37,7 +39,8 @@ SELECTOR = "app.kubernetes.io/name=f"
 # marks them `keep` so `helm uninstall` leaves them, and a `helm
 # rollback` to 0.13's chart, which had no such annotation, takes the
 # annotation away again (newcomer pass 4, #2).
-CRDS = ("firewallpolicies.f.einheit.dev", "fqdnpolicies.f.einheit.dev")
+CRDS = ("firewallpolicies.f.einheit.dev", "fqdnpolicies.f.einheit.dev",
+        "loadbalancerpools.f.einheit.dev")
 KEEP = "helm.sh/resource-policy"
 
 def _tag(image):
@@ -195,8 +198,12 @@ def collect(kube, namespace=render.NAMESPACE, workers=16):
   unkept = unkept_crds(kube)
   if unkept:
     notes.append(unkept)
+  balancer = lbstatus.collect(kube, rows, nodes)
+  if balancer:
+    problems += balancer["problems"]
   return {"installed": True, "encryption": encryption, "config": config,
-          "nodes": rows, "problems": problems, "notes": notes}
+          "nodes": rows, "problems": problems, "notes": notes,
+          "loadbalancer": balancer}
 
 def config_problems(ds, cm):
   """What is wrong with f-cni-config itself: a value the agents refuse
@@ -309,6 +316,8 @@ def format_report(report):
   lines = ["  ".join(str(c).ljust(w) for c, w in zip(row, widths)).rstrip()
            for row in rows]
   lines.append(settings_line(report.get("config")))
+  if report.get("loadbalancer"):
+    lines += lbstatus.format_section(report["loadbalancer"])
   bad = [r for r in report["nodes"] if r["problems"]]
   for r in bad:
     lines.append(f"\n{r['node']}:")

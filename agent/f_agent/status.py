@@ -84,6 +84,8 @@ class NodeState:
       "nodeport_acceleration": {"asked": "off"},
       # Set while the first list waits: whether the API answers.
       "api": {"reachable": None, "problem": None},
+      # LoadBalancerPools (lb.py): None while the cluster has none.
+      "lb": None,
     }
 
   def set(self, key, value):
@@ -222,6 +224,15 @@ def problems(doc):
                + " not work on this node, for want of room in its "
                "Service tables (raise services-max in f-cni-config): "
                + ", ".join(unprogrammed[:10]))
+  lb = doc.get("lb")
+  if lb:
+    if not lb.get("nodeports"):
+      out.append("the cluster has LoadBalancerPools, but NodePorts are "
+                 "off (nodeports in f-cni-config): this node neither "
+                 "translates their addresses nor announces them")
+    for ifname, why in sorted((lb.get("errors") or {}).items()):
+      out.append(f"LoadBalancer addresses cannot be announced on "
+                 f"{ifname}: {why}")
   wg = doc.get("wireguard")
   if wg:
     missing = sorted(set(wg.get("expected") or ())

@@ -264,6 +264,17 @@ def test_promtool_unit_tests_the_alerts(tmp_path):
         "exp_alerts": [{"exp_labels": {"instance": "n1",
                                        "state": "refused",
                                        "severity": "warning"}}]}]},
+    # The allocator has two Services without an address.
+    {"interval": "1m",
+     "input_series": [
+       {"series": 'f_agent_lb_services_pending{instance="n1"}',
+        "values": "2x10"},
+       {"series": 'f_agent_lb_services_pending{instance="n2"}',
+        "values": "0x10"}],
+     "alert_rule_test": [
+       {"eval_time": "6m", "alertname": "FLoadBalancerPending",
+        "exp_alerts": [{"exp_labels": {"instance": "n1",
+                                       "severity": "warning"}}]}]},
     # Three nodes; n3 has one peer of two.
     {"interval": "1m",
      "input_series": [

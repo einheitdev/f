@@ -231,7 +231,7 @@ Scaling, a rollout or a new Service is a [table write](glossary.md#table), never
 
 **How many.** The tables grow with the cluster, up to `services-max` (65,536 frontends of each family by default; about 8 KB of kernel memory per IPv4 frontend and 20 KB per IPv6 one). A Service past it is left out whole, and said: a Warning Event `NotTranslated` on the Service, the metric `f_agent_services_unprogrammed`, and `kubectl f status`. Nothing that fits is ever displaced by a Service that came later.
 
-LoadBalancers need something to give out their addresses (a cloud controller, MetalLB): [loadbalancer.md](loadbalancer.md). How each kind of Service is translated: [kubernetes-internals.md § Services](kubernetes-internals.md#services).
+LoadBalancers get their addresses from f itself (a `LoadBalancerPool`, announced by ARP and neighbour discovery from one node, so bare metal needs no MetalLB), from a cloud's controller, or from MetalLB: [loadbalancer.md](loadbalancer.md). How each kind of Service is translated: [kubernetes-internals.md § Services](kubernetes-internals.md#services).
 
 ### Without kube-proxy
 
@@ -685,7 +685,7 @@ $ kubectl delete -f \
     https://raw.githubusercontent.com/einheitdev/f/v0.15.1/deploy/k8s/f-cni.yaml
 ```
 
-Deleting the CRDs, which `kubectl f uninstall` without `--keep-crds` and `kubectl delete -f` do, deletes every FQDNPolicy and FirewallPolicy with them. `helm uninstall` does not, *since 0.14*: the chart's CRDs carry `helm.sh/resource-policy: keep`, so Helm leaves them, and every policy, in place and says so ("These resources were kept due to the resource policy"). Through 0.13 `helm uninstall` deleted them and every policy without a word; back them up first (`kubectl get firewallpolicy,fqdnpolicy -A -o yaml > policies.yaml`) when removing a 0.13 chart. To delete them after a `helm uninstall`: `kubectl delete crd firewallpolicies.f.einheit.dev fqdnpolicies.f.einheit.dev`. As each node's f pod stops, it checks that the DaemonSet is really being deleted, and only then removes `/etc/cni/net.d/05-f.conflist`, `/opt/cni/bin/f-cni` and its routes, and detaches everything. An update is not a deletion, so it keeps them. If the pod cannot ask the API, it keeps everything and says so in its log; remove the two files by hand.
+Deleting the CRDs, which `kubectl f uninstall` without `--keep-crds` and `kubectl delete -f` do, deletes every FQDNPolicy, FirewallPolicy and LoadBalancerPool with them. `helm uninstall` does not, *since 0.14*: the chart's CRDs carry `helm.sh/resource-policy: keep`, so Helm leaves them, and every policy, in place and says so ("These resources were kept due to the resource policy"). Through 0.13 `helm uninstall` deleted them and every policy without a word; back them up first (`kubectl get firewallpolicy,fqdnpolicy -A -o yaml > policies.yaml`) when removing a 0.13 chart. To delete them after a `helm uninstall`: `kubectl delete crd firewallpolicies.f.einheit.dev fqdnpolicies.f.einheit.dev`. As each node's f pod stops, it checks that the DaemonSet is really being deleted, and only then removes `/etc/cni/net.d/05-f.conflist`, `/opt/cni/bin/f-cni` and its routes, and detaches everything. An update is not a deletion, so it keeps them. If the pod cannot ask the API, it keeps everything and says so in its log; remove the two files by hand.
 
 After the removal:
 
@@ -857,6 +857,7 @@ The main gaps, against "replace Cilium in a basic cluster". The full list, with 
 - **Encryption:** with `encryption: wireguard`, pods' traffic between nodes is encrypted, but traffic between the nodes' own addresses is not (the kubelet to the API server, a host-network pod to another node), as with Cilium's default. The nodes must reach each other's addresses directly, on UDP 51871: there is no relay for nodes behind NAT ([Encryption between nodes](#encryption-between-nodes)).
 - **FirewallPolicy:** no GeoIP, no admission webhook (run `kubectl f policy test` in CI), no `status` on the object, Tier 1 only.
 - **Observability:** flow records are *since 0.12*; no Hubble-grade export yet; no exact per-namespace drop counts past the drop-event rate.
+- **LoadBalancer addresses** (on master, not released; [loadbalancer.md](loadbalancer.md)): layer 2 only, so one node carries a Service's traffic and the addresses must be on the nodes' segment; no BGP, no address shared between Services, failover in seconds.
 - **SCTP** is neither translated nor matched.
-- **Beyond a CNI:** no L7 (HTTP-aware) policy, no Gateway API or Ingress, no BGP (LoadBalancer addresses come from a cloud's controller or [MetalLB](loadbalancer.md)), no cluster mesh, and no flow UI like Hubble's. Cilium has these.
+- **Beyond a CNI:** no L7 (HTTP-aware) policy, no Gateway API or Ingress, no BGP (f gives out [LoadBalancer addresses](loadbalancer.md) itself and announces them on layer 2 only: one node carries a Service's traffic, on one segment), no cluster mesh, and no flow UI like Hubble's. Cilium has these.
 - **Scale:** NetworkPolicy is two table lookups per new flow however many policies there are, but a policy over many label sets is many table entries (a table holds 1,048,576). One agent has been measured against 8,000 simulated nodes ([performance.md](performance.md#cluster-size-one-agent-against-8000-nodes-kwok)).

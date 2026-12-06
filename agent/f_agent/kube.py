@@ -64,12 +64,13 @@ class Client:
       self._ssl = ssl.create_default_context(cafile=ca_file)
 
   @classmethod
-  def in_cluster(cls, host=None, port=None, fallbacks=()):
+  def in_cluster(cls, host=None, port=None, fallbacks=(), timeout=30.0):
     """The pod's service account; host/port override the service env."""
     host = host or os.environ["KUBERNETES_SERVICE_HOST"]
     port = port or os.environ.get("KUBERNETES_SERVICE_PORT", "443")
     return cls(host, port, token_file=os.path.join(SA_DIR, "token"),
-               ca_file=os.path.join(SA_DIR, "ca.crt"), fallbacks=fallbacks)
+               ca_file=os.path.join(SA_DIR, "ca.crt"), fallbacks=fallbacks,
+               timeout=timeout)
 
   def _headers(self):
     h = {"Accept": "application/json"}

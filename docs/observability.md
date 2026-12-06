@@ -290,6 +290,11 @@ Every name starts with `f_`, but the agent's own `process_*` series, which have 
 | `f_agent_policy_stale` | gauge | | 1 while this node does not enforce the cluster's NetworkPolicies as written (fwl or `fd` refused the translated policy, or `fd` refused its tables) and keeps enforcing what it had; 0 when it does. [kubernetes.md § When a policy cannot be enforced](kubernetes.md#when-a-policy-cannot-be-enforced) |
 | `f_agent_policy_stale_policies` | gauge | | NetworkPolicies, FQDNPolicies and FirewallPolicies not in force as written while `f_agent_policy_stale` is 1: created or changed since the last pass in force, or deleted and still enforced |
 | `f_agent_firewall_policies` | gauge | `state` | FirewallPolicies by state on this node: `enforced` (as written), `previous` (refused by its checks or its own tests; the version that last passed is in force), `refused` (nothing of it in force), `skipped` (in force but left out of this node's policy: uplink blocks on a node with no uplink zone). Alert on anything but `enforced`. [kubernetes.md § FirewallPolicy](kubernetes.md#firewallpolicy-policy-written-in-fwl) |
+| `f_agent_lb_pool_addresses` | gauge | `pool`, `state` | addresses of each LoadBalancerPool, `used` and `free`; served only by the node that allocates, so `max by (pool, state)` over the nodes is the cluster's. [loadbalancer.md](loadbalancer.md#fs-own-addresses-loadbalancerpool) |
+| `f_agent_lb_allocator` | gauge | | 1 on the node that allocates LoadBalancer addresses (the holder of the Lease `f-lb/allocator`), 0 elsewhere; the sum over the nodes is 1 while a pool exists |
+| `f_agent_lb_services_pending` | gauge | | LoadBalancer Services f allocates for that are without (all of) their addresses, on the node that allocates. Alert on it |
+| `f_agent_lb_announced_addresses` | gauge | | LoadBalancer addresses this node answers ARP and neighbour solicitations for |
+| `f_agent_lb_announcer_changes_total` | counter | `change` | addresses this node started to announce (`taken`) or stopped announcing (`released`): a failover is one of each, on two nodes |
 | `f_agent_services` | gauge | | Services in the cluster |
 | `f_agent_service_frontends` | gauge | `family` | Service frontends (an address and a port each) in `fd`'s tables |
 | `f_agent_service_backends` | gauge | `family` | Service backends in `fd`'s tables |
@@ -336,6 +341,7 @@ The PrometheusRule in [`deploy/monitoring/f-rules.yaml`](../deploy/monitoring/f-
 | [`FDatapathDown`](#fdatapathdown) | `f_fd_up == 0`: `fd` does not answer | 2m | critical |
 | [`FPolicyStale`](#fpolicystale) | `f_agent_policy_stale == 1`: the node keeps enforcing older NetworkPolicies | 5m | critical |
 | [`FFirewallPolicyNotEnforced`](#ffirewallpolicynotenforced) | `f_agent_firewall_policies{state!="enforced"} > 0` | 5m | warning |
+| [`FLoadBalancerPending`](#floadbalancerpending) | `f_agent_lb_services_pending > 0`: a LoadBalancer Service f allocates for has no address | 5m | warning |
 | [`FPolicyCompileFailed`](#fpolicycompilefailed) | `increase(f_agent_compiles_total{result!="ok"}[10m]) > 0` | 1m | warning |
 | [`FIncrementalTranslationDiffers`](#fincrementaltranslationdiffers) | `increase(f_agent_incremental_checks_total{result="differs"}[30m]) > 0`: a bug | 1m | warning |
 | [`FServicesUnprogrammed`](#fservicesunprogrammed) | `f_agent_services_unprogrammed > 0` | 5m | critical |
@@ -369,6 +375,10 @@ The node could not put the cluster's NetworkPolicies in force as written: fwl re
 ### FFirewallPolicyNotEnforced
 
 A FirewallPolicy is not in force as written on the node: `previous` (its newest version failed its checks or its tests; the last version that passed is in force), `refused` (nothing of it is), or `skipped` (it has uplink blocks and the node has no uplink zone). Look: `kubectl describe firewallpolicy <name>` (the `FirewallPolicyRefused` Event names the node and the reason), `kubectl f status` (column FIREWALL), and `kubectl f policy test <file>` on the policy as applied. [kubernetes.md § When a FirewallPolicy is refused](kubernetes.md#when-a-firewallpolicy-is-refused).
+
+### FLoadBalancerPending
+
+A LoadBalancer Service that f allocates for (class `f.einheit.dev/lb`, or no class with a `default: true` pool) is without an address, or without one of its two. The series comes from the one node that allocates. Look: `kubectl describe svc` (the Event `NoAddressAvailable`, `AddressNotInPool` or `AddressInUse` says why), `kubectl get loadbalancerpools` (FREE, and `-o wide` for a pool's own problem), and `kubectl f status`. Usually a pool is full: add addresses to it. [loadbalancer.md § Which Services](loadbalancer.md#which-services).
 
 ### FPolicyCompileFailed
 

@@ -10,9 +10,10 @@ clean up after itself.
    and its routes, and tells fd to detach. It asks the API with the
    agent's own account, so the RBAC goes after the pods, not with them.
 3. Delete the rest of the manifest's objects -- f-cni-config, the RBAC,
-   the ServiceAccount, the CRDs (and with them every FQDNPolicy and
-   FirewallPolicy, unless `--keep-crds`) -- and the identity numbering
-   the agents kept (ConfigMap f-identities).
+   the ServiceAccount, the Leases' namespace f-lb, the CRDs (and with
+   them every FQDNPolicy, FirewallPolicy and LoadBalancerPool, unless
+   `--keep-crds`) -- and the identity numbering the agents kept
+   (ConfigMap f-identities).
 
 What stays on the nodes is what docs/kubernetes.md, "Removing f", says
 stays: running pods keep their veths until recreated, the BPF pins go
@@ -63,13 +64,15 @@ def plan(objects=None, keep_crds=False, namespace=render.NAMESPACE):
 # The f policies deleting the CRDs deletes: (kind, resource, namespace
 # to list them in: "*" for every namespace, None for cluster-scoped).
 POLICY_KINDS = (("FirewallPolicy", "firewallpolicies", None),
-                ("FQDNPolicy", "fqdnpolicies", "*"))
+                ("FQDNPolicy", "fqdnpolicies", "*"),
+                ("LoadBalancerPool", "loadbalancerpools", None))
 # How many of each kind are named.
 NAMED = 3
 
 def policies(kube):
-  """{kind: [name or namespace/name, ...]} of the FirewallPolicies and
-  FQDNPolicies the cluster holds; a CRD that is not there holds none."""
+  """{kind: [name or namespace/name, ...]} of the FirewallPolicies,
+  FQDNPolicies and LoadBalancerPools the cluster holds; a CRD that is
+  not there holds none."""
   out = {}
   for kind, resource, namespace in POLICY_KINDS:
     try:
@@ -101,8 +104,8 @@ def policies_text(found):
       shown += f" and {len(names) - NAMED} more"
     parts.append(f"{_plural(len(names), kind)} ({shown})")
   if not parts:
-    return ("Deleting the CRDs deletes every FQDNPolicy and FirewallPolicy "
-            "with them; the cluster has none now.")
+    return ("Deleting the CRDs deletes every FQDNPolicy, FirewallPolicy "
+            "and LoadBalancerPool with them; the cluster has none now.")
   return (f"Deleting the CRDs deletes {' and '.join(parts)} with them "
           f"(--keep-crds keeps them).")
 
@@ -207,15 +210,18 @@ def run(kube, args, out, clock=time.monotonic, sleep=time.sleep):
   objects = render.load()
   ds, rest = plan(objects, keep_crds=args.keep_crds, namespace=namespace)
   ds = (ds[0], ds[1], namespace)
-  rest = [(k, n, namespace if ns else None) for k, n, ns in rest]
+  # What the manifest puts in kube-system goes where f is; what it
+  # puts in a namespace of its own (the Leases' f-lb) stays there.
+  rest = [(k, n, (namespace if ns == render.NAMESPACE else ns) if ns
+           else None) for k, n, ns in rest]
   proxy = has_kube_proxy(kube)
   if args.dry_run:
     print("kubectl f uninstall would delete, in this order:", file=out)
     for item in [ds] + rest:
       print(f"  {_name(item)}", file=out)
     if args.keep_crds:
-      print("It keeps the FQDNPolicy and FirewallPolicy CRDs, and every "
-            "such policy, labelled for Helm release f in "
+      print("It keeps the FQDNPolicy, FirewallPolicy and LoadBalancerPool "
+            "CRDs, and every such object, labelled for Helm release f in "
             f"{namespace} (helm install f adopts them).", file=out)
     else:
       print(policies_text(policies(kube)), file=out)

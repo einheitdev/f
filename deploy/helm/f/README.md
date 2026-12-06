@@ -53,10 +53,11 @@ Every key of f's settings, the ConfigMap `f-cni-config`, is under `config:`, as 
 helm uninstall f --namespace kube-system
 ```
 
-The two CRDs, and every FQDNPolicy and FirewallPolicy, are kept (`helm.sh/resource-policy: keep`). To delete them and every policy with them:
+The CRDs, and every FQDNPolicy, FirewallPolicy and LoadBalancerPool, are kept (`helm.sh/resource-policy: keep`). To delete them and every such object with them:
 
 ```
-kubectl delete crd firewallpolicies.f.einheit.dev fqdnpolicies.f.einheit.dev
+kubectl delete crd firewallpolicies.f.einheit.dev fqdnpolicies.f.einheit.dev \
+  loadbalancerpools.f.einheit.dev
 ```
 
 Without kube-proxy, Services and the cluster's DNS stop as soon as f's pods go: install the next CNI right after. What else a removal leaves: [Switching CNIs](https://einheit.dev/docs/kubernetes/#switching-cnis) ([on GitHub](https://github.com/einheitdev/f/blob/v0.15.1/docs/kubernetes.md#switching-cnis)).

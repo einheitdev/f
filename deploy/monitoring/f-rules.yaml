@@ -96,6 +96,19 @@ spec:
               kubectl describe firewallpolicy shows the
               FirewallPolicyRefused Event with the reason.
             runbook_url: https://github.com/einheitdev/f/blob/master/docs/observability.md#ffirewallpolicynotenforced
+        - alert: FLoadBalancerPending
+          expr: f_agent_lb_services_pending > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: >-
+              {{ $value }} LoadBalancer Services have no address from
+              f's LoadBalancerPools.
+            description: >-
+              No pool takes the Service or none has a free address;
+              kubectl describe svc shows the Event with the reason.
+            runbook_url: https://github.com/einheitdev/f/blob/master/docs/observability.md#floadbalancerpending
         - alert: FPolicyCompileFailed
           expr: increase(f_agent_compiles_total{result!="ok"}[10m]) > 0
           for: 1m

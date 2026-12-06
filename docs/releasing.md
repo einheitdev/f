@@ -47,6 +47,7 @@ It runs every job below, two clusters at a time (`-j`). Do not run four: with fo
 | `ops`, `ops-ds`, `ops-wg`, and with `--helm` `ops-helm`, `ops-helm-ds`, `ops-helm-kp` | `kubectl f install`, `status` and `connectivity test`, and the Helm chart with default values, plus on a cluster without kube-proxy the documented `api-host`, `api-port` and `nodeports=1` (README, kubernetes.md § With Helm); `ops-helm-kp` keeps kube-proxy |
 | `upgrade`, `upgrade-wg` | `kind_upgrade.py`: the rolling upgrade from the previous release, natively and with WireGuard |
 | `firewall` | `kind_firewall.py`: the FirewallPolicy regressions fixed in 0.12.0 |
+| `lbpool` | `kind_lbpool.py`: a LoadBalancerPool on kind's own network with no MetalLB: addresses given and freed, reached from a container that is no node (ARP and neighbour discovery answered), `Local`, and failover when the announcer's pod is deleted and when its node is killed, timed |
 | `quickstart` | `kind_quickstart.py`: [quickstart-kind.md](quickstart-kind.md) as written |
 
 The rest of this section is each new check on its own, as the driver runs it.
