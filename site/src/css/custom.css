@@ -530,8 +530,12 @@ hr {
 /* Tables: rules, not boxes; labels in mono. */
 .markdown table,
 [class*="mdxPageWrapper"] article table {
-  display: table;
-  width: 100%;
+  /* A block that scrolls sideways when a table is wider than the
+     column, rather than running off the page. */
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  overflow-x: auto;
   border-collapse: collapse;
   font-size: 0.92rem;
   margin: 1.5rem 0;

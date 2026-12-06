@@ -861,6 +861,13 @@ pre.e-panel__body {
     padding: 0 1.25rem;
   }
 
+  /* Code keeps its lines; on a phone it gets smaller so less of it
+     sits past the panel's edge, where it scrolls. */
+  pre.e-panel__body {
+    font-size: 0.7rem;
+    padding: 0.85rem 1rem;
+  }
+
   .e-hero__lead {
     font-size: 1.1rem;
   }
