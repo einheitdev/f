@@ -96,6 +96,17 @@ def test_the_agent_may_do_what_loadbalancer_pools_need_and_no_more():
                                   "namespace": "kube-system"}]
   assert _rules("Namespace", lease.NAMESPACE)
 
+def test_the_agent_may_open_the_sockets_that_announce():
+  # l2.py's packet sockets need NET_RAW; without it no node can
+  # announce, and every pool address is unreachable.
+  ds = next(d for d in yaml.safe_load_all(MANIFEST.read_text())
+            if d and d.get("kind") == "DaemonSet")
+  (c,) = [c for c in ds["spec"]["template"]["spec"]["containers"]
+          if c["name"] == "agent"]
+  caps = c["securityContext"]["capabilities"]
+  assert caps["drop"] == ["ALL"]
+  assert sorted(caps["add"]) == ["DAC_OVERRIDE", "NET_ADMIN", "NET_RAW"]
+
 def test_the_pool_crd_holds_what_the_agent_reads():
   crd = _rules("CustomResourceDefinition",
                "loadbalancerpools.f.einheit.dev")

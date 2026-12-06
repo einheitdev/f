@@ -1201,12 +1201,14 @@ spec:
             # Root to open fd's socket (0600 root) and write the CNI
             # configuration; NET_ADMIN for the routes to other nodes'
             # pods, the VXLAN device and the WireGuard device and its
-            # rules. No BPF: fd is the only writer of the maps.
+            # rules; NET_RAW for the packet sockets that answer ARP and
+            # neighbour solicitations for LoadBalancerPool addresses
+            # (f_agent/l2.py). No BPF: fd is the only writer of the maps.
             runAsUser: 0
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
-              add: ["NET_ADMIN", "DAC_OVERRIDE"]
+              add: ["NET_ADMIN", "NET_RAW", "DAC_OVERRIDE"]
           volumeMounts:
             - name: state
               mountPath: /var/lib/f

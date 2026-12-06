@@ -408,3 +408,22 @@ def test_the_node_s_lease_is_owned_by_its_node():
   assert w.api.leases["node-n1"]["metadata"]["annotations"] == {
     lease.INTERFACES: "eth0,lo"}
   assert "ownerReferences" not in w.api.leases["allocator"]["metadata"]
+
+def test_the_thread_runs_and_gives_everything_up_when_stopped():
+  w = World(names=("n1",))
+  w.put(service("1"))
+  c = w.ctl["n1"]
+  c.start()
+  for _ in range(200):
+    if c.responder.wanted:
+      break
+    c.wake.set()
+    c.stop_event.wait(0.01)
+    w.echo()
+  assert c.responder.wanted == {"eth0": {"192.0.2.10"}}
+  c.stop_event.set()
+  c.wake.set()
+  c.join(timeout=5)
+  assert not c.is_alive() and c.responder.closed
+  assert w.api.leases["node-n1"]["spec"]["holderIdentity"] == ""
+  assert w.api.leases["allocator"]["spec"]["holderIdentity"] == ""

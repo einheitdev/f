@@ -112,7 +112,7 @@ class Controller(threading.Thread):
     self._repeats = []
     self._was_leader = False
     self._pool_gauges = set()
-    self._started = False
+    self._active = False
     # Its own informers (`informers`): nothing is decided before each
     # has listed once.
     self._informers = []
@@ -218,7 +218,7 @@ class Controller(threading.Thread):
     if not pools:
       self._idle()
       return TICK
-    self._started = True
+    self._active = True
     namespaces, node_labels, local = self._cluster()
     ifnames = self.interfaces()
     uplink = self.uplink()
@@ -249,9 +249,9 @@ class Controller(threading.Thread):
 
   def _idle(self):
     """No pool: nothing held, nothing answered."""
-    if not self._started:
+    if not self._active:
       return
-    self._started = False
+    self._active = False
     self.node_lease.release()
     self.allocator.release()
     self.responder.set({})

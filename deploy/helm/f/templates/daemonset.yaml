@@ -528,7 +528,7 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
-              add: ["NET_ADMIN", "DAC_OVERRIDE"]
+              add: ["NET_ADMIN", "NET_RAW", "DAC_OVERRIDE"]
           volumeMounts:
             - name: state
               mountPath: /var/lib/f
