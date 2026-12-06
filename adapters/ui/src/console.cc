@@ -188,8 +188,15 @@ auto NavTree() -> const std::vector<NavSection>& {
         {"Connections", "traffic.connections", "/traffic/connections",
          "n_conns", NavRole::kViewer},
         {"NAT", "traffic.nat", "/traffic/nat", "n_nat", NavRole::kViewer}}},
-      {"Policy", "policy", "/policy", "policy", "p", NavRole::kViewer,
-       {{"Rules", "policy.rules", "/policy", "n_rules", NavRole::kViewer},
+      {"Policy", "policy", "/policy/rules", "policy", "p", NavRole::kViewer,
+       {{"Rules", "policy.rules", "/policy/rules", "n_rules",
+         NavRole::kViewer},
+        {"Editor", "policy.editor", "/policy/editor", "n_editor",
+         NavRole::kViewer},
+        {"Changes", "policy.changes", "/policy/changes", "n_changes",
+         NavRole::kViewer},
+        {"Loaded", "policy.loaded", "/policy", "n_loaded",
+         NavRole::kViewer},
         {"Counters", "policy.counters", "/counters", "n_counters",
          NavRole::kViewer}}},
       {"Network", "network", "/zones", "network", "n", NavRole::kViewer,
@@ -1127,6 +1134,9 @@ auto Console::Overview(std::string_view range_word) const -> json {
       {"ports_empty", up ? "The loaded policy names no port."
                          : "cannot read this from fd: " + FdError()},
       {"reloads", std::move(reload_rows)},
+      // What was changed through the dashboard, and by whom: the
+      // adapter fills it from the change log.
+      {"changes", json::array()},
       {"drops_measured", drops_state == "ok"},
   };
 }
@@ -1465,11 +1475,13 @@ auto Console::DropInspect(uint64_t seq) const -> json {
     cmd += " from " + src;
     cli.push_back({{"label", "Allow this"}, {"cmd", cmd}});
   }
+  std::string forget_table;
   if (tables_.ok) {
     for (const auto& t : Arr(tables_.body, "tables")) {
       const auto name = Str(t, "name");
       if (Str(t, "lifetime") == "learned" && !name.empty() &&
           rule.find("in " + name) != std::string::npos) {
+        forget_table = name;
         cli.push_back({{"label", "Lift the ban"},
                        {"cmd", std::format("einheit-f table forget {} {}",
                                            name, src)}});
@@ -1493,6 +1505,13 @@ auto Console::DropInspect(uint64_t seq) const -> json {
 
   return {{"found", true},
           {"title", src_ep + kArrow + dst_ep},
+          // What an action on this drop starts from.
+          {"zone", zone},
+          {"src", src},
+          {"proto", proto},
+          {"dport", dport},
+          {"line", line},
+          {"forget_table", forget_table},
           {"headline", headline},
           {"prose", prose},
           {"facts", std::move(facts)},
@@ -1670,6 +1689,90 @@ auto Console::Nat(const FdAnswer& answer, const RowFilter& f) const -> json {
           {"foot", foot}};
 }
 
+auto Console::RevertInS() const -> int64_t {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (!Connected() || !Flag(status_, "policy_unconfirmed")) return -1;
+  return Num(status_, "policy_revert_in_s");
+}
+
+auto Console::CounterValues() const -> json {
+  std::lock_guard<std::mutex> lk(mu_);
+  json out = json::object();
+  if (!counters_.ok) return out;
+  for (const auto& z : Arr(counters_.body, "zones")) {
+    for (const auto& c : Arr(z, "counters")) {
+      if (!Flag(c, "read")) continue;
+      out[Str(z, "zone") + "/" + Str(c, "name")] = Num(c, "packets");
+    }
+  }
+  return out;
+}
+
+auto Console::TableNames() const -> std::vector<std::string> {
+  std::lock_guard<std::mutex> lk(mu_);
+  std::vector<std::string> out;
+  if (!tables_.ok) return out;
+  for (const auto& t : Arr(tables_.body, "tables")) {
+    out.push_back(Str(t, "name"));
+  }
+  return out;
+}
+
+auto Console::Baseline() const -> json {
+  const auto counters = CounterValues();
+  std::lock_guard<std::mutex> lk(mu_);
+  size_t armed = 0, total = 0;
+  ArmedText(&armed, &total);
+  const auto& ct = Sub(status_, "conntrack");
+  return {{"connected", Connected()},
+          {"conns", Num(ct, "entries") + Num(ct, "entries6")},
+          {"armed", armed},
+          {"ports", total},
+          {"counters", counters}};
+}
+
+auto Console::Impact(const json& baseline, int64_t since_s) const -> json {
+  const auto counters = CounterValues();
+  std::lock_guard<std::mutex> lk(mu_);
+  json rows = json::array();
+  auto row = [&rows](const std::string& k, std::string v,
+                     const char* state = "") {
+    rows.push_back({{"k", k}, {"v", std::move(v)}, {"state", state}});
+  };
+  if (!Connected()) {
+    row("fd", "not answering: " + FdError(), "bad");
+    return rows;
+  }
+  size_t armed = 0, total = 0;
+  ArmedText(&armed, &total);
+  row("ports armed", std::format("{} of {}", armed, total),
+      armed == total && total > 0 ? "good" : "bad");
+  const auto& ct = Sub(status_, "conntrack");
+  const auto now = Num(ct, "entries") + Num(ct, "entries6");
+  const auto then = Num(baseline, "conns");
+  row("connections tracked",
+      std::format("{} now, {} when it was applied", FormatCount(
+                      static_cast<uint64_t>(now)),
+                  FormatCount(static_cast<uint64_t>(then))),
+      then > 4 && now * 2 < then ? "warn" : "");
+  if (DropsState() == "ok") {
+    row("drops recorded since",
+        FormatCount(drop_stats_.Total(since_s)));
+  }
+  // The policy's own counters. A reload starts them again, so their
+  // value now is what they counted since the apply.
+  for (const auto& [name, v] : counters.items()) {
+    row("count " + name,
+        FormatCount(static_cast<uint64_t>(v.get<int64_t>())) +
+            " since the reload");
+  }
+  if (counters.empty()) {
+    row("rule hits", "the policy declares no counters, and fd counts "
+                     "nothing else per rule");
+  }
+  return rows;
+}
+
 auto Console::System(std::string_view user, std::string_view role) const
     -> json {
   std::lock_guard<std::mutex> lk(mu_);
@@ -1730,8 +1833,12 @@ auto Console::System(std::string_view user, std::string_view role) const
   json account = json::array();
   account.push_back(kv("user", std::string(user)));
   account.push_back(kv("role", std::string(role)));
-  account.push_back(kv("can change", "nothing: this dashboard is read-only "
-                                     "for every role"));
+  account.push_back(
+      kv("can change",
+         role == "admin" || role == "operator"
+             ? "the policy, through Policy, Rules or Editor: every change "
+               "is checked, tested and applied with a confirm window"
+             : "nothing: a viewer looks; an operator or an admin changes"));
   return {{"fd", std::move(fd)},
           {"ui", std::move(ui)},
           {"account", std::move(account)},

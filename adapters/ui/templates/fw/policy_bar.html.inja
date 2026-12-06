@@ -1,0 +1,14 @@
+{# What every policy page says about the candidate, and its way on. #}
+  <div class="c-seg" role="group" aria-label="View of the policy">
+    <a href="/policy/rules"{% if view == "rules" %} aria-current="page"{% endif %}>Builder</a>
+    <a href="/policy/editor"{% if view == "editor" %} aria-current="page"{% endif %}>Editor</a>
+  </div>
+  <span class="c-note" id="candidate-note">{% if candidate.dirty %}candidate: {{ candidate.edit_count }} edit{% if candidate.edit_count != 1 %}s{% endif %}, not applied{% else %}{{ file }} as it is loaded{% endif %}{% if candidate.stale %} &#183; the policy changed underneath{% endif %}</span>
+  <span class="c-toolbar-right">
+{% if may_change and candidate.exists %}
+    <button type="button" class="c-btn" data-post="/policy/discard" data-confirm="Throw the candidate away? The policy that is loaded is not touched.">Discard</button>
+{% endif %}
+{% if candidate.dirty %}
+    <a class="c-btn c-btn-solid" id="review-link" href="/policy/review"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review change</a>
+{% endif %}
+  </span>

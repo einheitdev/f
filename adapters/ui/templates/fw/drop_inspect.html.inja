@@ -28,6 +28,21 @@
     <button type="button" class="c-btn" data-add-chip="{{ c.chip }}"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>only {{ c.label }}</button>
 {% endfor %}
   </div>
+{% if can_act %}
+  <div class="c-form-actions" data-post-scope>
+{% if allow_href != "" %}
+    <a class="c-btn c-btn-solid" href="{{ allow_href }}" data-action="allow">Allow this&#8230;</a>
+{% endif %}
+{% if allow_editor_href != "" %}
+    <a class="c-btn" href="{{ allow_editor_href }}" data-action="open-rule">Open the rule in the editor</a>
+{% endif %}
+{% if can_forget %}
+    <button type="button" class="c-btn" data-action="forget" data-post="/traffic/forget" data-body="{&quot;table&quot;: &quot;{{ forget_table }}&quot;, &quot;addr&quot;: &quot;{{ src }}&quot;}" data-confirm="Lift the ban on {{ src }} now? This takes effect at once: a table write is not a policy change, and there is no confirm window and nothing to revert.">Lift the ban now</button>
+{% endif %}
+    <div class="c-form-error" data-error hidden></div>
+  </div>
+  <p class="c-hint">{% if allow_href != "" %}Allowing adds a rule to your candidate: it is checked, tested and applied with a confirm window. {% endif %}{% if can_forget %}Lifting a ban is immediate. {% endif %}</p>
+{% endif %}
 {% for c in cli %}
   <div class="c-cli-label">{{ c.label }}, from the CLI</div>
   <div class="c-cli">$ {{ c.cmd }}</div>

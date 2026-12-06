@@ -1,0 +1,85 @@
+{# Review change: the candidate against what is loaded, the compiler's
+   verdict, the tests, and the one button that applies it, with a
+   window after which it reverts by itself. #}
+<div class="c-toolbar">
+  <span class="c-title">Review change</span>
+  <span class="c-note">{{ file }}: +{{ diff.added }} &#8722;{{ diff.removed }}</span>
+  <span class="c-toolbar-right">
+    <a class="c-btn" href="/policy/rules">Back to the builder</a>
+    <a class="c-btn" href="/policy/editor">Back to the editor</a>
+  </span>
+</div>
+<div class="c-content" data-post-scope>
+{% include "fw/policy_readonly" %}
+{% include "fw/steps" %}
+  <div class="c-row c-row-fill">
+    <div class="c-col c-f7">
+      <section class="c-panel" aria-label="Diff">
+        <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg><span>Diff &#183; {{ file }}</span><span class="c-panel-tools">loaded &#8594; candidate &#183; +{{ diff.added }} &#8722;{{ diff.removed }}</span></div>
+        <div class="c-panel-body" id="review-diff">
+{% include "fw/diff" %}
+        </div>
+      </section>
+{% if not check.ok %}
+      <section class="c-panel" aria-label="Check">
+        <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#alert"/></svg><span>fwl check</span><span class="c-panel-tools">the compiler's own words</span></div>
+        <div class="c-panel-body">
+          <ul class="c-list" id="review-diagnostics">
+{% for d in check.diagnostics %}
+            <li><span class="c-bad">{% if d.line > 0 %}{{ file }}:{{ d.line }}:{{ d.col }}: {% endif %}{{ d.message }}</span>{% if d.line > 0 %}<a class="c-sub" href="/policy/editor?line={{ d.line }}">open</a>{% endif %}</li>
+{% endfor %}
+          </ul>
+        </div>
+      </section>
+{% endif %}
+      <section class="c-panel" aria-label="Tests">
+        <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#play"/></svg><span>Tests</span><span class="c-panel-tools">{% if test.state == "pass" or test.state == "fail" %}{{ test.passed }} of {{ test.total }} pass{% endif %}</span></div>
+        <div class="c-panel-body" id="review-tests">
+{% include "fw/tests" %}
+        </div>
+      </section>
+    </div>
+    <div class="c-col c-f5">
+      <section class="c-panel" aria-label="Apply">
+        <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg><span>Apply, confirmed</span></div>
+        <div class="c-panel-body">
+          <form class="c-form" id="apply-form">
+{% if can_apply %}
+            <p class="c-hint">The candidate becomes the policy now. If nobody confirms it within the window, the box puts the previous policy back by itself: a change that cuts you off undoes itself.</p>
+            <label class="c-fld"><span>Revert unless confirmed within</span>
+              <select name="minutes"><option value="1">1 minute</option><option value="2">2 minutes</option><option value="5" selected>5 minutes</option><option value="10">10 minutes</option><option value="30">30 minutes</option></select></label>
+{% else %}
+            <p class="c-hint" data-state="bad" id="why-not">Not applicable: {{ why_not }}.</p>
+{% endif %}
+            <div class="c-form-error" data-error hidden></div>
+            <div class="c-form-actions">
+              <button type="button" class="c-btn c-btn-solid" id="apply-button" data-post="/policy/apply"{% if not can_apply %} disabled{% endif %}><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg>Apply</button>
+{% if stale and may_change %}
+              <button type="button" class="c-btn" data-post="/policy/rebase">Rebase on the policy as it is now</button>
+{% endif %}
+{% if may_change and candidate.exists %}
+              <button type="button" class="c-btn c-btn-danger" data-post="/policy/discard" data-confirm="Throw the candidate away?">Discard candidate</button>
+{% endif %}
+            </div>
+            <div class="c-cli-label">The same from the CLI, after editing {{ file }}</div>
+            <div class="c-cli">$ einheit-f reload firewall confirmed 5<br>$ einheit-f confirm firewall</div>
+          </form>
+        </div>
+      </section>
+      <section class="c-panel" aria-label="Edits">
+        <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><span>Edits in this candidate</span></div>
+        <div class="c-panel-body">
+{% if length(edits) == 0 %}
+          <div class="c-empty"><p>None recorded.</p></div>
+{% else %}
+          <ul class="c-list">
+{% for e in edits %}
+            <li><span data-fwl-summary>{{ e }}</span></li>
+{% endfor %}
+          </ul>
+{% endif %}
+        </div>
+      </section>
+    </div>
+  </div>
+</div>

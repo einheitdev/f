@@ -72,6 +72,16 @@ foreach(test_source ${test_sources})
   endif()
 endforeach()
 
+# The editor's FWL vocabulary is generated from fwl itself; this checks
+# the generator against the compiler's own lists.
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_FOUND)
+  add_test(NAME UiFwlVocabulary
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/ui/check_fwl_vocab.py
+            ${PROJECT_SOURCE_DIR})
+endif()
+
 # The page test renders the real .inja files, so it needs the template
 # engine and the directory the adapter ships. A view model that keeps
 # the four kinds of empty apart and a template that draws all four as

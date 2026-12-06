@@ -25,9 +25,18 @@ struct FwUiConfig {
   /// Sampling interval in milliseconds: how often fd is asked and the
   /// history gains a point.
   int sample_interval_ms = 1000;
-  /// Directory of the firewall's own logos and favicon, served at
-  /// `/brand`. Empty selects the one the build knows.
+  /// Directory of the firewall's own logos, scripts and the FWL
+  /// vocabulary, served at `/brand`. Empty selects the one the build
+  /// knows.
   std::string assets_dir;
+  /// The dashboard's own state: policy candidates, the pending change,
+  /// the change log.
+  std::string state_dir = "/var/lib/f/ui";
+  /// Where `einheit-f` keeps its configure lock: the dashboard takes
+  /// the same one while a change of its own is unconfirmed.
+  std::string policy_state_dir = "/var/lib/f/policy";
+  /// The compiler, for `fwl check` and `fwl test` on a candidate.
+  std::string fwl_path = "/usr/bin/fwl";
 };
 
 /// Create the f firewall UI adapter.

@@ -17,6 +17,7 @@
 #include <nlohmann/json.hpp>
 
 #include "adapters/fw/console.h"
+#include "adapters/fw/policy_builder.h"
 #include "adapters/fw/views.h"
 #include "einheit/ui/render/template_engine.h"
 #include "support/ui_console_fixture.h"
@@ -454,7 +455,7 @@ TEST(OverviewPage, EveryPanelRendersWhatWasMeasured) {
         "3.0k/s", "<polyline points=", "data-plot-url=\"/api/plot?which="
         "throughput\"", "Drops by rule", "guests \u00b7 default drop :15",
         "Top dropped sources", "href=\"/traffic/drops?src=10.9.1.2\"",
-        ">eth0<", ">native<", ">tcx<", "Recent reloads", ">reloaded<",
+        ">eth0<", ">native<", ">tcx<", "Recent changes", ">reloaded<",
         "f6bab8f", "data-seg=\"range\"",
         "data-poll=\"/overview/part?part=cells\""}) {
     EXPECT_TRUE(Has(html, want)) << want;
@@ -535,6 +536,8 @@ TEST(DropsPage, TheInspectorExplainsAndTheRuleIsHighlightedNotEscaped) {
   auto data = c.DropInspect(1);
   const auto code = data["code_html"].get<std::string>();
   data.erase("code_html");
+  // What the adapter adds for a caller who may not change anything.
+  data["can_act"] = false;
   const auto bare = RenderWith(eng, "fw/drop_inspect", data);
   ASSERT_TRUE(Has(bare, "<!--FWL_CODE-->"));
   const auto html = SpliceRaw(bare, "<!--FWL_CODE-->", code);
@@ -551,7 +554,9 @@ TEST(DropsPage, TheInspectorExplainsAndTheRuleIsHighlightedNotEscaped) {
   // The raw tab is there and not the one shown first.
   EXPECT_TRUE(Has(html, "data-tabpanel=\"raw\" hidden"));
 
-  const auto gone = RenderWith(eng, "fw/drop_inspect", c.DropInspect(99));
+  auto gone_data = c.DropInspect(99);
+  gone_data["can_act"] = false;
+  const auto gone = RenderWith(eng, "fw/drop_inspect", gone_data);
   EXPECT_TRUE(Has(gone, "no longer held"));
   EXPECT_FALSE(Has(gone, "c-tab"));
 }
@@ -571,6 +576,7 @@ TEST(DropsPage, WhatTheNetworkSentIsNeverMarkup) {
   auto data = c.DropInspect(1);
   const auto code = data["code_html"].get<std::string>();
   data.erase("code_html");
+  data["can_act"] = false;
   const auto html =
       SpliceRaw(RenderWith(eng, "fw/drop_inspect", data),
                 "<!--FWL_CODE-->", code) +
@@ -620,6 +626,309 @@ TEST(SystemPage, Renders) {
   EXPECT_TRUE(Has(html, "0.15.1 (c43eb3f6989d, Release)"));
   EXPECT_TRUE(Has(html, "lost when the dashboard restarts"));
   EXPECT_TRUE(Has(html, "<dd>karl</dd>"));
+}
+
+// -- The policy pages ----------------------------------------------------
+
+constexpr const char* kCandidate =
+    "table banned { kind = ipv4 max = 65536 ttl = 600 }\n"
+    "zone wan = [eth0]\n"
+    "\n"
+    "@xdp(wan)\n"
+    "count wan_total\n"
+    "drop if pkt.src_ip in banned\n"
+    "allow if conntrack(pkt).state in [established, related]\n"
+    "# Reaching the box to configure it.\n"
+    "allow if pkt.proto == tcp and pkt.dst_port == 22\n"
+    "default drop\n";
+
+// What every policy page is given about the caller and the candidate
+// (ui_adapter.cc, PolicyCommon), for a caller who may change things.
+auto PolicyCommon(bool may_change, bool dirty) -> json {
+  return {{"may_change", may_change},
+          {"role", may_change ? "admin" : "viewer"},
+          {"unwritable", ""},
+          {"read_only_why",
+           may_change ? "" : "Your role (viewer) may look and may not "
+                             "change anything."},
+          {"file", "rules.fw"},
+          {"pending", false},
+          {"candidate",
+           {{"exists", dirty}, {"dirty", dirty}, {"stale", false},
+            {"edit_count", dirty ? 2 : 0},
+            {"edits", json::array()}}}};
+}
+
+// The builder's rows as the route decorates them (RulesData).
+auto RulesPage(bool may_change, bool dirty) -> json {
+  auto data = PolicyCommon(may_change, dirty);
+  auto view = BuilderView(kCandidate);
+  for (auto& z : view["zones"]) {
+    z["selected"] = true;
+    z["count"] = z["rows"].size();
+    for (auto& row : z["rows"]) {
+      const auto& r = row["rule"];
+      const bool editable = row.value("editable", false);
+      row["hits"] = row.value("counter", "").empty() ? "" : "62,630";
+      row["c_proto"] = editable ? r.value("proto", "any") : "";
+      row["c_src"] = editable ? r.value("src", "any") : "";
+      row["c_port"] = editable ? ":" + r.value("ports", "") : "";
+      row["c_limit"] = "";
+      row["rule_json"] = r.dump();
+    }
+  }
+  data["zones"] = view["zones"];
+  data["other_blocks"] =
+      json::array({{{"line", 44}, {"header", "@tc_ingress(guests)"}}});
+  data["zone"] = "wan";
+  data["tables"] = json::array({"banned"});
+  data["prefill"] = "{}";
+  data["has_prefill"] = false;
+  return data;
+}
+
+TEST(RulesPage, AnAdminGetsRowsAFormAndTheWayToReview) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/rules", RulesPage(true, true));
+  for (const char* want :
+       {"id=\"rules-table\" data-keys", "id=\"rule-form\"",
+        "data-zone=\"wan\"", "name=\"action\"", "name=\"ports\"",
+        "name=\"src_kind\"", "<option value=\"banned\">banned</option>",
+        "id=\"rule-preview\"", "candidate: 2 edits, not applied",
+        "href=\"/policy/review\"", "data-post=\"/policy/discard\"",
+        // A row the form holds carries its values; one it does not is
+        // FWL to be highlighted, and says so to the form.
+        "data-editable=\"true\"", "data-editable=\"false\"",
+        "<code data-fwl>allow if conntrack(pkt).state in [established, "
+        "related]</code>",
+        "data-comment=\"Reaching the box to configure it.\"",
+        "&quot;ports&quot;:&quot;22&quot;", ">62,630<",
+        "data-default=\"true\"", "@tc_ingress(guests)",
+        "href=\"/policy/editor?line=44\"", "aria-current=\"page\">Builder"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  EXPECT_FALSE(Has(html, "data-readonly"));
+}
+
+TEST(RulesPage, AViewerGetsTheRulesAndNoControl) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/rules", RulesPage(false, false));
+  EXPECT_TRUE(Has(html, "data-readonly"));
+  EXPECT_TRUE(Has(html, "may look and may not change anything"));
+  EXPECT_TRUE(Has(html, "id=\"rules-table\""));
+  EXPECT_TRUE(Has(html, "rules.fw as it is loaded"));
+  for (const char* gone :
+       {"id=\"rule-form\"", "data-post=", "href=\"/policy/review\"",
+        "Add rule"}) {
+    EXPECT_FALSE(Has(html, gone)) << gone;
+  }
+  EXPECT_TRUE(Has(html, "id=\"rule-readonly\""));
+}
+
+// A review as the route assembles it from PolicyChanges::Review.
+auto ReviewPage(bool compiles, const std::string& tests) -> json {
+  auto data = PolicyCommon(true, true);
+  data["steps"] = json::array(
+      {{{"n", 1}, {"title", "Candidate"}, {"note", "2 edits"},
+        {"state", "done"}},
+       {{"n", 2}, {"title", "Check"},
+        {"note", compiles ? "fwl check ok" : "1 problem(s)"},
+        {"state", compiles ? "done" : "fail"}}});
+  data["diff"] = {
+      {"same", false}, {"added", 1}, {"removed", 1},
+      {"rows",
+       json::array(
+           {{{"kind", "ctx"}, {"a", 8}, {"b", 8}, {"text", "@xdp(wan)"}},
+            {{"kind", "del"}, {"a", 9}, {"b", 0},
+             {"text", "allow if pkt.proto == icmp"}},
+            {{"kind", "add"}, {"a", 0}, {"b", 9},
+             {"text", "allow if a < b # <script>x</script>"}},
+            {{"kind", "gap"}, {"a", 0}, {"b", 0}, {"text", ""}}})}};
+  data["check"] = {
+      {"ok", compiles},
+      {"diagnostics",
+       compiles ? json::array()
+                : json::array({{{"line", 9}, {"col", 10},
+                                {"severity", "error"},
+                                {"message", "`pkt.dst_prt` is not a field "
+                                            "(did you mean `pkt.dst_port`?)"},
+                                {"suggestions", {"pkt.dst_port"}}}})}};
+  data["test"] = {
+      {"state", tests}, {"passed", 1}, {"total", 2}, {"raw", ""},
+      {"cases",
+       tests == "none" || tests == "skipped"
+           ? json::array()
+           : json::array(
+                 {{{"file", "ssh.pkt"}, {"name", "SSH reaches the box"},
+                   {"pass", true}, {"detail", ""}},
+                  {{"file", "telnet.pkt"}, {"name", "telnet does not"},
+                   {"pass", false},
+                   {"detail", "interpreter: expected allow, got drop"}}})}};
+  const bool ok = compiles && tests != "fail";
+  data["can_apply"] = ok;
+  data["why_not"] = ok ? "" : (compiles ? "the candidate fails its tests"
+                                        : "the candidate does not compile");
+  data["stale"] = false;
+  data["dirty"] = true;
+  data["edits"] = json::array({"add to wan: allow if pkt.proto == icmp"});
+  return data;
+}
+
+TEST(ReviewPage, ACandidateThatMayBeAppliedHasAnApplyAndAWindow) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/review", ReviewPage(true, "none"));
+  for (const char* want :
+       {"data-step=\"Check\"", "data-state=\"done\"",
+        "data-kind=\"add\"", "data-kind=\"del\"", "data-kind=\"gap\"",
+        "id=\"apply-button\" data-post=\"/policy/apply\">",
+        "<option value=\"5\" selected>5 minutes</option>",
+        "<option value=\"1\">1 minute</option>",
+        "The policy has no tests", "einheit-f reload firewall confirmed 5",
+        "add to wan: allow if pkt.proto == icmp"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  // What a candidate holds is text, never markup.
+  EXPECT_FALSE(Has(html, "<script>x"));
+  EXPECT_TRUE(Has(html, "&lt;script&gt;x"));
+}
+
+TEST(ReviewPage, ACandidateThatDoesNotCompileHasNoApplyAndSaysWhy) {
+  const auto eng = ConsoleEngine();
+  const auto html =
+      RenderWith(eng, "fw/review", ReviewPage(false, "skipped"));
+  EXPECT_TRUE(Has(html, "id=\"apply-button\" data-post=\"/policy/apply\" "
+                        "disabled>"));
+  EXPECT_TRUE(Has(html, "Not applicable: the candidate does not compile."));
+  // The compiler's own words, with where.
+  EXPECT_TRUE(Has(html, "rules.fw:9:10: `pkt.dst_prt` is not a field"));
+  EXPECT_TRUE(Has(html, "href=\"/policy/editor?line=9\""));
+  EXPECT_TRUE(Has(html, "Not run: the candidate does not compile."));
+  EXPECT_FALSE(Has(html, "<option value=\"5\" selected>"));
+
+  const auto failing =
+      RenderWith(eng, "fw/review", ReviewPage(true, "fail"));
+  EXPECT_TRUE(Has(failing, "disabled>"));
+  EXPECT_TRUE(Has(failing, "interpreter: expected allow, got drop"));
+  EXPECT_TRUE(Has(failing, "1 of 2 pass"));
+  EXPECT_TRUE(Has(failing, ">fail<"));
+}
+
+TEST(ChangePage, AnUnconfirmedChangeOffersThreeThingsAndRefreshesItself) {
+  const auto eng = ConsoleEngine();
+  auto data = ReviewPage(true, "pass");
+  data["id"] = "6b15-abc";
+  data["state"] = "unconfirmed";
+  data["unconfirmed"] = true;
+  data["summary"] = "add to wan: allow tcp 8443";
+  data["left"] = "4:12";
+  data["impact"] = json::array(
+      {{{"k", "ports armed"}, {"v", "3 of 3"}, {"state", "good"}},
+       {{"k", "fd"}, {"v", "not answering"}, {"state", "bad"}}});
+  data["session"] = "alive: this page was just served to 192.0.2.7";
+  data["meta"] = json::array({{{"k", "by"}, {"v", "ada, from 192.0.2.7"}}});
+  data["events"] = json::array(
+      {{{"when", "14:02:11"}, {"who", "ada"}, {"what", "applied"}}});
+  data["window_min"] = 5;
+  const auto html = RenderWith(eng, "fw/change", data);
+  for (const char* want :
+       {"Change 6b15-abc", "id=\"change-state\">unconfirmed<",
+        "data-post=\"/policy/confirm\"", "data-post=\"/policy/revert\"",
+        "data-post=\"/policy/extend\"",
+        "data-poll=\"/policy/changes/6b15-abc?part=live\"",
+        "<dt>ports armed</dt>", "class=\"c-bad\">not answering",
+        "alive: this page was just served to 192.0.2.7",
+        "ada, from 192.0.2.7", "applied"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  // Over: nothing left to do about it, and nothing to refresh.
+  data["state"] = "expired";
+  data["unconfirmed"] = false;
+  data["impact"] = json::array();
+  const auto over = RenderWith(eng, "fw/change", data);
+  EXPECT_FALSE(Has(over, "data-post=\"/policy/confirm\""));
+  EXPECT_FALSE(Has(over, "data-poll="));
+  EXPECT_TRUE(Has(over, "no longer in the packet path"));
+  // A viewer watches an unconfirmed change and is offered nothing.
+  data["state"] = "unconfirmed";
+  data["unconfirmed"] = true;
+  data["may_change"] = false;
+  EXPECT_FALSE(Has(RenderWith(eng, "fw/change", data), "data-post="));
+}
+
+TEST(ChangesPage, TheRecordSaysWhoFromWhereAndWhat) {
+  const auto eng = ConsoleEngine();
+  auto data = PolicyCommon(true, false);
+  data["pending_id"] = "";
+  data["rows"] = json::array(
+      {{{"when", "14:07"}, {"who", "fd"}, {"from", ""},
+        {"action", "expired"}, {"state", "warn"},
+        {"summary", "add to wan: allow tcp 8444"}, {"id", "c2"}},
+       {{"when", "14:02"}, {"who", "ada"}, {"from", "192.0.2.7"},
+        {"action", "table forget"}, {"state", "info"},
+        {"summary", "banned 203.0.113.9"}, {"id", ""}}});
+  const auto html = RenderWith(eng, "fw/changes", data);
+  for (const char* want :
+       {">ada<", ">192.0.2.7<", ">expired<", ">table forget<",
+        "banned 203.0.113.9", "href=\"/policy/changes/c2\""}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  data["rows"] = json::array();
+  EXPECT_TRUE(Has(RenderWith(eng, "fw/changes", data), "No change yet"));
+}
+
+TEST(EditorPage, TheSourceIsTextAndTheEditorIsToldWhatItMayDo) {
+  const auto eng = ConsoleEngine();
+  auto data = PolicyCommon(true, false);
+  data["text"] = "allow if a < b  # </textarea><script>x</script>\n";
+  data["tests_json"] =
+      json::array({{{"name", "ssh.pkt"}, {"text", "name: \"x\"\n"}}}).dump();
+  data["test_count"] = 1;
+  data["line"] = "12";
+  const auto html = RenderWith(eng, "fw/editor", data);
+  for (const char* want :
+       {"id=\"fwl-editor\" data-may-change=\"true\"",
+        "data-file=\"rules.fw\"", "data-line=\"12\"",
+        "id=\"diagnostics\"", "id=\"outline\"", "id=\"run-tests\"",
+        "id=\"new-test\"", "1 file<",
+        // The policy and the tests reach the script escaped.
+        "&lt;/textarea&gt;&lt;script&gt;x",
+        "data-tests=\"[{&quot;name&quot;:&quot;ssh.pkt&quot;"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  EXPECT_FALSE(Has(html, "<script>x"));
+  auto viewer = PolicyCommon(false, false);
+  viewer["text"] = "x\n";
+  viewer["tests_json"] = "[]";
+  viewer["test_count"] = 0;
+  viewer["line"] = "";
+  const auto ro = RenderWith(eng, "fw/editor", viewer);
+  EXPECT_TRUE(Has(ro, "data-may-change=\"false\""));
+  EXPECT_FALSE(Has(ro, "id=\"new-test\""));
+  EXPECT_TRUE(Has(ro, "data-readonly"));
+}
+
+TEST(DropsPage, AnInspectorOffersWhatTheCallerMayDoAndSaysWhatIsImmediate) {
+  const auto eng = ConsoleEngine();
+  Console c(ConsoleConfig{});
+  Sample(&c);
+  auto data = c.DropInspect(1);
+  data.erase("code_html");
+  data["can_act"] = true;
+  data["allow_href"] = "/policy/rules?zone=wan&action=allow&proto=tcp";
+  data["allow_editor_href"] = "";
+  data["can_forget"] = true;
+  data["forget_table"] = "banned";
+  const auto html = RenderWith(eng, "fw/drop_inspect", data);
+  for (const char* want :
+       {"data-action=\"allow\"", "data-action=\"forget\"",
+        "data-post=\"/traffic/forget\"",
+        "&quot;table&quot;: &quot;banned&quot;",
+        "This takes effect at once", "Lifting a ban is immediate.",
+        "checked, tested and applied with a confirm window"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  data["can_act"] = false;
+  EXPECT_FALSE(Has(RenderWith(eng, "fw/drop_inspect", data), "data-post="));
 }
 
 TEST(AuthPages, TheLoginFormInTheConsolesIdentity) {

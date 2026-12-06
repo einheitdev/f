@@ -79,6 +79,9 @@ auto main(int argc, char** argv) -> int {
   std::string templates_dir;
   std::string assets_dir;
   std::string brand_dir;
+  std::string state_dir = "/var/lib/f/ui";
+  std::string policy_state_dir = "/var/lib/f/policy";
+  std::string fwl_path = "/usr/bin/fwl";
   std::string theme_name = "psychotropic";
 
   app.add_option("--bind", bind, "Bind address");
@@ -105,6 +108,12 @@ auto main(int argc, char** argv) -> int {
                  "Override assets directory");
   app.add_option("--brand-assets", brand_dir,
                  "Override the directory of logos served at /brand");
+  app.add_option("--state-dir", state_dir,
+                 "The dashboard's own state: policy candidates, the "
+                 "pending change, the change log");
+  app.add_option("--policy-state-dir", policy_state_dir,
+                 "Where einheit-f keeps its configure lock");
+  app.add_option("--fwl", fwl_path, "The FWL compiler");
   app.add_option("--theme", theme_name,
                  "Color theme name");
 
@@ -118,6 +127,9 @@ auto main(int argc, char** argv) -> int {
   ucfg.fd_socket = fd_socket;
   ucfg.sample_interval_ms = sample_ms;
   ucfg.assets_dir = brand_dir;
+  ucfg.state_dir = state_dir;
+  ucfg.policy_state_dir = policy_state_dir;
+  ucfg.fwl_path = fwl_path;
   auto adapter =
       einheit::adapters::fw::NewFwUiAdapter(
           std::move(ucfg));

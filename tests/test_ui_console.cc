@@ -109,6 +109,14 @@ TEST(Shell, FiveSectionsWithTheirLiveCounts) {
   EXPECT_EQ(labels, (std::vector<std::string>{"Overview", "Traffic",
                                               "Policy", "Network",
                                               "System"}));
+  // Policy: the builder first, then the editor and the record.
+  std::vector<std::string> policy;
+  for (const auto& i : shell["sections"][2]["items"]) {
+    policy.push_back(i["label"]);
+  }
+  EXPECT_EQ(policy, (std::vector<std::string>{"Rules", "Editor", "Changes",
+                                              "Loaded", "Counters"}));
+  EXPECT_EQ(shell["sections"][2]["href"], "/policy/rules");
   const auto& traffic = shell["sections"][1]["items"];
   ASSERT_EQ(traffic.size(), 3U);
   EXPECT_EQ(traffic[1]["label"], "Connections");
@@ -197,6 +205,8 @@ TEST(Shell, AnUnconfirmedPolicyShowsItsCountdown) {
             std::string::npos);
   EXPECT_EQ(live["state"]["node"], "warn");
   const auto cell = Cell(c.Overview("1h"), "Pending change");
+  EXPECT_EQ(c.RevertInS(), 252);
+  EXPECT_EQ(Healthy().RevertInS(), -1);
   EXPECT_EQ(cell["value"], "Unconfirmed");
   EXPECT_EQ(cell["note"], "reverts in 4:12");
   EXPECT_EQ(cell["state"], "warn");
@@ -815,6 +825,12 @@ TEST(System, WhatIsRunningAndWhatIsRemembered) {
   EXPECT_EQ(s["fd"][0]["k"], "version");
   EXPECT_EQ(s["fd"][0]["v"], "0.15.1 (c43eb3f6989d, Release)");
   EXPECT_EQ(s["account"][0]["v"], "karl");
+  EXPECT_NE(s["account"][2]["v"].get<std::string>().find("the policy"),
+            std::string::npos);
+  EXPECT_NE(c.System("vic", "viewer")["account"][2]["v"]
+                .get<std::string>()
+                .find("nothing: a viewer looks"),
+            std::string::npos);
   EXPECT_NE(s["ui"][1]["v"].get<std::string>().find("lost when the "
                                                     "dashboard restarts"),
             std::string::npos);
@@ -825,6 +841,60 @@ TEST(System, WhatIsRunningAndWhatIsRemembered) {
   const auto down = d.System("", "");
   EXPECT_EQ(down["fd"][0]["v"], "not connected");
   EXPECT_EQ(down["fd"][2]["v"], "socket_missing");
+}
+
+TEST(Change, WhatTheBoxMeasuredBeforeAndSince) {
+  auto c = Healthy();
+  WithDrops(&c, kT0);
+  const auto base = c.Baseline();
+  EXPECT_EQ(base["conns"], 5);
+  EXPECT_EQ(base["armed"], 3);
+  EXPECT_EQ(base["counters"]["lan/lan_dropped"], 2);
+  EXPECT_EQ(c.CounterValues()["wan/wan_total"], (kT0 + 1) * 50);
+  EXPECT_EQ(c.TableNames(), std::vector<std::string>{"banned"});
+  const auto impact = c.Impact(base, kT0);
+  auto row = [&impact](const std::string& k) {
+    for (const auto& r : impact) {
+      if (r["k"] == k) return r;
+    }
+    return json::object();
+  };
+  EXPECT_EQ(row("ports armed")["v"], "3 of 3");
+  EXPECT_EQ(row("ports armed")["state"], "good");
+  EXPECT_EQ(row("connections tracked")["v"],
+            "5 now, 5 when it was applied");
+  EXPECT_EQ(row("drops recorded since")["v"], "3");
+  EXPECT_NE(row("count lan/lan_dropped")["v"].get<std::string>().find(
+                "2 since the reload"),
+            std::string::npos);
+  // fd gone after the apply is the first thing the page must say.
+  c.Ingest(DownTick(kT0 + 5));
+  const auto down = c.Impact(base, kT0);
+  ASSERT_EQ(down.size(), 1U);
+  EXPECT_EQ(down[0]["state"], "bad");
+  EXPECT_NE(down[0]["v"].get<std::string>().find("not answering"),
+            std::string::npos);
+}
+
+TEST(Change, AnActionOnADropStartsFromWhatTheDropWas) {
+  auto c = Healthy();
+  auto in = FirstTick(kT0);
+  in.source = PolicySource{};
+  c.Ingest(std::move(in));
+  auto t = Tick(kT0 + 1);
+  t.drops = Ok(Drops(
+      json::array({Event(1, kT0 + 1, "203.0.113.9", 443,
+                         "drop if pkt.src_ip in banned", 5, "wan")}),
+      1, 1));
+  c.Ingest(std::move(t));
+  const auto x = c.DropInspect(1);
+  EXPECT_EQ(x["zone"], "wan");
+  EXPECT_EQ(x["src"], "203.0.113.9");
+  EXPECT_EQ(x["proto"], "tcp");
+  EXPECT_EQ(x["dport"], 443);
+  EXPECT_EQ(x["line"], 5);
+  // The rule reads a learned table: its entry can be forgotten.
+  EXPECT_EQ(x["forget_table"], "banned");
 }
 
 TEST(History, APolicysCountersDoNotSpendTheDashboardsMemory) {

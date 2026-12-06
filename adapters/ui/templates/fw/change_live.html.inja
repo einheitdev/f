@@ -1,0 +1,50 @@
+{# What moves on a change's page: re-fetched while it is unconfirmed. #}
+{% include "fw/steps" %}
+<div class="c-row c-row-fill">
+  <div class="c-col c-f7">
+    <section class="c-panel" aria-label="Diff">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg><span>Diff &#183; {{ file }}</span><span class="c-panel-tools">+{{ diff.added }} &#8722;{{ diff.removed }}</span></div>
+      <div class="c-panel-body">
+{% include "fw/diff" %}
+      </div>
+    </section>
+    <section class="c-panel" aria-label="Tests">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#play"/></svg><span>Tests</span><span class="c-panel-tools">as they ran before the apply{% if test.state == "pass" or test.state == "fail" %} &#183; {{ test.passed }} of {{ test.total }} pass{% endif %}</span></div>
+      <div class="c-panel-body">
+{% include "fw/tests" %}
+      </div>
+    </section>
+  </div>
+  <div class="c-col c-f5">
+    <section class="c-panel" aria-label="Impact">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#chart"/></svg><span>Since it was applied</span><span class="c-panel-tools">{% if unconfirmed %}live{% endif %}</span></div>
+      <div class="c-panel-body c-pad">
+{% if length(impact) == 0 %}
+        <p class="c-hint">This change is no longer in the packet path.</p>
+{% else %}
+        <dl class="c-kvs c-kvs-wide">
+{% for i in impact %}
+          <div class="c-kv"><dt>{{ i.k }}</dt><dd{% if i.state == "bad" %} class="c-bad"{% endif %}>{{ i.v }}</dd></div>
+{% endfor %}
+          <div class="c-kv"><dt>your session</dt><dd>{{ session }}</dd></div>
+        </dl>
+{% endif %}
+      </div>
+    </section>
+    <section class="c-panel" aria-label="Change">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#clock"/></svg><span>Change</span></div>
+      <div class="c-panel-body c-pad">
+        <dl class="c-kvs c-kvs-wide">
+{% for m in meta %}
+          <div class="c-kv"><dt>{{ m.k }}</dt><dd>{{ m.v }}</dd></div>
+{% endfor %}
+        </dl>
+        <ul class="c-list" style="margin: 8px -12px 0">
+{% for e in events %}
+          <li><span>{{ e.what }}</span><span class="c-sub">{{ e.who }} &#183; {{ e.when }}</span></li>
+{% endfor %}
+        </ul>
+      </div>
+    </section>
+  </div>
+</div>

@@ -34,6 +34,7 @@ target_include_directories(einheit_ui_adapter_fw PUBLIC
 
 target_link_libraries(einheit_ui_adapter_fw PUBLIC
   einheit_ui
+  einheit_cli
   einheit_ui_adapter_fw_views
   libf-engine
   nlohmann_json::nlohmann_json
@@ -45,4 +46,25 @@ target_link_libraries(einheit_ui_adapter_fw PUBLIC
 target_compile_definitions(einheit_ui_adapter_fw PRIVATE
   EINHEIT_UI_ADAPTER_FW_TEMPLATES_DIR="${F_UI_FW_TEMPLATES_DIR}"
   EINHEIT_UI_ADAPTER_FW_ASSETS_DIR="${F_UI_FW_ASSETS_DIR}"
+  EINHEIT_UI_ADAPTER_FW_VOCAB="${F_UI_FW_VOCAB}"
 )
+
+# The words the editor completes from, read out of fwl itself at build
+# time (tools/fwl_vocab.py): its fields, enums and grammar. A field fwl
+# gained with no sentence of documentation there fails this step.
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_custom_command(
+  OUTPUT ${CMAKE_BINARY_DIR}/fwl-vocab.json
+  COMMAND ${Python3_EXECUTABLE}
+          ${CMAKE_CURRENT_SOURCE_DIR}/tools/fwl_vocab.py
+          ${PROJECT_SOURCE_DIR}/fwl/fwl
+          ${CMAKE_BINARY_DIR}/fwl-vocab.json
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/fwl_vocab.py
+          ${PROJECT_SOURCE_DIR}/fwl/fwl/ast.py
+          ${PROJECT_SOURCE_DIR}/fwl/fwl/grammar.lark
+  COMMENT "FWL vocabulary for the dashboard's editor"
+  VERBATIM
+)
+add_custom_target(fwl_vocab ALL
+  DEPENDS ${CMAKE_BINARY_DIR}/fwl-vocab.json)
+add_dependencies(einheit_ui_adapter_fw fwl_vocab)

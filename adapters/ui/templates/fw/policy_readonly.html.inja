@@ -1,0 +1,6 @@
+{% if read_only_why != "" %}
+  <div class="c-banner c-banner-box" data-readonly>{{ read_only_why }}</div>
+{% endif %}
+{% if pending %}
+  <div class="c-banner c-banner-box" data-state="warn">A change is live and unconfirmed. Confirm it or revert it before applying another; a candidate can be edited meanwhile.</div>
+{% endif %}

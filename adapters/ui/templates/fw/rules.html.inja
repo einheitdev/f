@@ -1,0 +1,125 @@
+{# Policy, Rules: the builder. The rows are the statements of the
+   caller's candidate, in policy order; the form writes FWL through
+   the same code einheit-f's `set rule` uses (policy_builder.h) into
+   the candidate, never into the policy file. Applying is the
+   pipeline's: Review change. #}
+<div class="c-toolbar">
+  <span class="c-title">Rules</span>
+  <div class="c-seg" role="group" aria-label="Zone">
+{% for z in zones %}
+    <a href="/policy/rules?zone={{ z.zone }}" data-zone="{{ z.zone }}"{% if z.selected %} aria-current="page"{% endif %}>{{ z.zone }}<span class="c-count">{{ z.count }}</span></a>
+{% endfor %}
+  </div>
+{% set view = "rules" %}
+{% include "fw/policy_bar" %}
+</div>
+<div class="c-content">
+{% include "fw/policy_readonly" %}
+{% if length(zones) == 0 %}
+  <div class="c-panel"><div class="c-empty"><strong>No zone to build rules in</strong><p>The policy has no <code>@xdp(&lt;zone&gt;)</code> block. Write one in the editor.</p></div></div>
+{% endif %}
+{% for z in zones %}
+{% if z.selected %}
+  <div class="c-row c-row-fill">
+    <section class="c-panel c-f13" aria-label="Rules of zone {{ z.zone }}">
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><span>Zone {{ z.zone }}</span>
+        <span class="c-panel-tools">in policy order: the first rule that decides, decides &#183; j/k move &#183; alt+&#8593;&#8595; reorder</span>
+      </div>
+      <div class="c-panel-body c-stack">
+        <div class="c-scroll" id="rules-table" data-keys>
+          <table class="c-table" style="min-width: 780px">
+            <colgroup><col style="width: 34px"><col style="width: 86px"><col style="width: 58px"><col><col style="width: 104px"><col style="width: 116px"><col><col style="width: 70px"><col style="width: 46px"></colgroup>
+            <thead><tr><th class="c-right">#</th><th>Action</th><th>Proto</th><th>Source</th><th>Dest port</th><th>Limit</th><th>Note</th><th class="c-right" title="Only what the policy counts with a count statement: fd reports no hits per rule">Hits</th><th class="c-right">Line</th></tr></thead>
+            <tbody>
+{% for r in z.rows %}
+              <tr data-row="{{ r.index }}" data-line="{{ r.line }}" data-editable="{{ r.editable }}" data-default="{{ r.is_default }}" data-up="{{ r.can_up }}" data-down="{{ r.can_down }}" data-text="{{ r.text }}" data-comment="{{ r.comment }}" data-rule="{{ r.rule_json }}">
+                <td class="c-right c-dim">{{ r.index }}</td>
+                <td><span class="c-pill" data-state="{% if r.action == "allow" %}good{% else if r.action == "drop" or r.is_default %}bad{% else %}info{% endif %}">{{ r.action }}</span></td>
+{% if r.editable %}
+                <td>{{ r.c_proto }}</td><td title="{{ r.c_src }}">{{ r.c_src }}</td><td title="{{ r.c_port }}">{{ r.c_port }}</td><td>{{ r.c_limit }}</td>
+{% else %}
+                <td colspan="4" title="{{ r.text }}"><code data-fwl>{{ r.text }}</code></td>
+{% endif %}
+                <td class="c-muted" title="{{ r.comment }}">{% if r.counter != "" %}{{ r.counter }}{% if r.comment != "" %} &#183; {% endif %}{% endif %}{{ r.comment }}</td>
+                <td class="c-right">{{ r.hits }}</td>
+                <td class="c-right c-dim">{{ r.line }}</td>
+              </tr>
+{% endfor %}
+            </tbody>
+          </table>
+{% if length(other_blocks) > 0 %}
+          <div class="c-panel-foot c-foot-sticky">Not edited here:{% for b in other_blocks %} <a href="/policy/editor?line={{ b.line }}">{{ b.header }}</a>{% endfor %} (open in the editor)</div>
+{% endif %}
+        </div>
+      </div>
+    </section>
+    <section class="c-panel c-f9" aria-label="Rule" data-post-scope>
+{% if may_change %}
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg><span id="rule-title">Add a rule to {{ z.zone }}</span>
+      </div>
+      <div class="c-panel-body">
+        <form class="c-form" id="rule-form" data-zone="{{ z.zone }}" data-prefill="{{ prefill }}" data-has-prefill="{{ has_prefill }}" autocomplete="off">
+          <input type="hidden" name="zone" value="{{ z.zone }}">
+          <input type="hidden" name="index" value="">
+          <div class="c-fields" id="rule-fields">
+            <label class="c-fld"><span>Action</span>
+              <select name="action"><option value="allow">allow</option><option value="drop">drop</option><option value="count">count</option></select></label>
+            <label class="c-fld" id="f-counter" hidden><span>Counter name</span>
+              <input name="counter" spellcheck="false" placeholder="wan_ssh"></label>
+            <label class="c-fld"><span>Protocol</span>
+              <select name="proto"><option value="any">any</option><option value="tcp">tcp</option><option value="udp">udp</option><option value="icmp">icmp</option></select></label>
+            <label class="c-fld" id="f-ports"><span>Destination port(s)</span>
+              <input name="ports" spellcheck="false" placeholder="443, or 80, 443"></label>
+            <label class="c-fld"><span>Source</span>
+              <select name="src_kind"><option value="any">any</option><option value="address">address or prefix</option>{% if length(tables) > 0 %}<option value="table">in a table</option>{% endif %}</select></label>
+            <label class="c-fld" id="f-src" hidden><span>Source address</span>
+              <input name="src" spellcheck="false" placeholder="203.0.113.0/24"></label>
+{% if length(tables) > 0 %}
+            <label class="c-fld" id="f-src-table" hidden><span>Table</span>
+              <select name="src_table">{% for t in tables %}<option value="{{ t }}">{{ t }}</option>{% endfor %}</select></label>
+{% endif %}
+            <label class="c-fld"><span>Destination address</span>
+              <input name="dst" spellcheck="false" placeholder="any"></label>
+            <label class="c-fld" id="f-limit"><span>Only above, per source and second</span>
+              <input name="limit" spellcheck="false" inputmode="numeric" placeholder="no limit"></label>
+            <label class="c-fld" data-when="add"><span>Where</span>
+              <select name="position"><option value="0">where set rule puts it</option>{% for r in z.rows %}<option value="{{ r.index }}">above {{ r.index }}</option>{% endfor %}</select></label>
+            <label class="c-fld c-fld-wide"><span>Comment</span>
+              <input name="comment" placeholder="why this rule exists"></label>
+          </div>
+          <div id="rule-foreign" hidden>
+            <p class="c-hint">This statement is FWL the builder's form does not hold. It can be moved or removed here, and changed in the editor.</p>
+            <pre class="c-pre"><code id="rule-foreign-code" data-fwl></code></pre>
+            <p><a class="c-btn" id="rule-foreign-link" href="/policy/editor"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg>Open in Editor</a></p>
+          </div>
+          <div class="c-form-label" data-when="add"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg>The FWL this rule writes</div>
+          <div class="c-form-label" data-when="edit" hidden><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg>The FWL this rule writes</div>
+          <pre class="c-pre" id="rule-preview" aria-live="polite"></pre>
+          <p class="c-hint" id="rule-preview-note" data-state="bad" hidden></p>
+          <div class="c-form-error" data-error hidden></div>
+          <div class="c-form-actions">
+            <button type="submit" class="c-btn c-btn-solid" data-when="add"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Add rule</button>
+            <button type="submit" class="c-btn c-btn-solid" data-when="edit" hidden><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Save rule</button>
+            <button type="button" class="c-btn" data-op="up" data-when="row" hidden title="Alt+Up">Move up</button>
+            <button type="button" class="c-btn" data-op="down" data-when="row" hidden title="Alt+Down">Move down</button>
+            <button type="button" class="c-btn c-btn-danger" data-op="remove" data-when="row" hidden>Remove</button>
+            <button type="button" class="c-btn" data-op="new" data-when="any-row" hidden>New rule</button>
+          </div>
+          <p class="c-hint">Edits go into your candidate. Nothing changes on the box until the candidate is reviewed, applied and confirmed. The same from the CLI: <span class="c-inline-code">einheit-f set rule {{ z.zone }} allow tcp 443</span></p>
+        </form>
+      </div>
+{% else %}
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg><span>Rule</span></div>
+      <div class="c-panel-body c-pad" id="rule-readonly">
+        <p class="c-hint">Select a rule to read it as FWL.</p>
+        <pre class="c-pre"><code id="rule-readonly-code" data-fwl></code></pre>
+        <p class="c-hint" id="rule-readonly-note"></p>
+      </div>
+{% endif %}
+    </section>
+  </div>
+{% endif %}
+{% endfor %}
+</div>

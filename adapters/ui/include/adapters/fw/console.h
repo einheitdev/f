@@ -186,6 +186,26 @@ class Console {
   auto Nat(const FdAnswer& answer, const RowFilter& filter) const
       -> nlohmann::json;
 
+  /// Seconds until fd reverts an unconfirmed policy, as fd last said,
+  /// or -1 when none is unconfirmed or fd could not be asked.
+  auto RevertInS() const -> int64_t;
+
+  /// What the box measures now, to compare with later: tracked
+  /// connections, the policy's counters, ports armed, drops recorded.
+  auto Baseline() const -> nlohmann::json;
+
+  /// What changed since `baseline` was taken at `since_s`: rows of
+  /// `{k, v, state}` for a change's "since apply".
+  auto Impact(const nlohmann::json& baseline, int64_t since_s) const
+      -> nlohmann::json;
+
+  /// The policy's counters as fd last read them: `"<zone>/<name>"` to
+  /// packets.
+  auto CounterValues() const -> nlohmann::json;
+
+  /// Names of the tables the loaded policy declares.
+  auto TableNames() const -> std::vector<std::string>;
+
   /// The System page.
   /// @param user Login name.
   /// @param role Its role name.
