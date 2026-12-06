@@ -384,7 +384,7 @@ export function sceneRenderer(
     const k = `${sx.toFixed(1)}|${sy.toFixed(1)}|${sz.toFixed(1)}`;
     let l = lattices.get(k);
     if (!l) {
-      l = lattice(sx, sy, sz, gpx * 1.3);
+      l = lattice(sx, sy, sz, gpx * 1.15);
       lattices.set(k, l);
     }
     return l;
@@ -408,7 +408,7 @@ export function sceneRenderer(
   const boxOf = (n: SceneNode): [number, number, number] =>
     n.kind === 'table' ? [TRAY_COLS * 0.62 * U, 0.32 * U,
                           TRAY_ROWS * 0.62 * U]
-      : [1.5 * U, 1.5 * U, 1.5 * U];
+      : [1.2 * U, 1.2 * U, 1.2 * U];
 
   // The gate: a tall thin wall, long along x.
   const gateBox = (): [number, number, number] =>
@@ -601,6 +601,7 @@ export function sceneRenderer(
 
       // The places, back (top of the stage) to front.
       const order = [...scene.nodes].sort((a, b) => a.y - b.y);
+      const labels: [string, number, number, CanvasTextAlign][] = [];
       for (const n of order) {
         const x = px(n.x);
         const y = py(n.y);
@@ -617,22 +618,35 @@ export function sceneRenderer(
           drawGlyphBox(ctx, atlas, ISO, boxLattice(sx, sy, sz), x, y, gpx,
                        look(isRed, fade), colors.mono, t);
         }
-        ctx.fillStyle = colors.ink2;
         const beside = x + b.right + 0.5 * U;
         if (n.kind === 'table'
             && beside + ctx.measureText(n.label).width < W - 4 * dpr) {
-          label(ctx, n.label, beside, y - font / 2, 'left');
+          labels.push([n.label, beside, y - font / 2, 'left']);
         } else if (n.kind === 'table') {
           // No room beside it: under the tray's left end.
-          label(ctx, n.label, x + b.left, y + b.bottom + 0.3 * U, 'left');
+          labels.push([n.label, x + b.left, y + b.bottom + 0.3 * U, 'left']);
         } else if (n.x < 0.25) {
-          label(ctx, n.label, x + b.left, y + b.bottom + 0.4 * U, 'left');
+          labels.push([n.label, x + b.left, y + b.bottom + 0.4 * U, 'left']);
         } else if (n.x > 0.75) {
-          label(ctx, n.label, x + b.right, y + b.bottom + 0.4 * U,
-                'right');
+          labels.push([n.label, x + b.right, y + b.bottom + 0.4 * U,
+                       'right']);
         } else {
-          label(ctx, n.label, x, y + b.bottom + 0.4 * U, 'center');
+          labels.push([n.label, x, y + b.bottom + 0.4 * U, 'center']);
         }
+      }
+      // The places' names over every box, each on a chip of the ground,
+      // so a box in front never covers the name of the one behind.
+      for (const [text, lx, ly, align] of labels) {
+        const w = ctx.measureText(text).width;
+        const left = align === 'left' ? lx : align === 'right' ? lx - w
+          : lx - w / 2;
+        const fixed = Math.max(4 * dpr, Math.min(W - 4 * dpr - w, left));
+        ctx.fillStyle = colors.paper;
+        ctx.fillRect(Math.round(fixed - 0.3 * font),
+                     Math.round(ly - 0.15 * font),
+                     Math.round(w + 0.6 * font), Math.round(font * 1.3));
+        ctx.fillStyle = colors.ink2;
+        label(ctx, text, lx, ly, align);
       }
 
       // The gate, solid while a rule acts in it.
