@@ -160,6 +160,16 @@ LAYOUT_AUDIT = r"""
                '" runs off the window');
     }
   }
+  // 5d. A button's words can be read: not the colour of the button.
+  for (const el of document.querySelectorAll('.c-btn, .c-pill, .c-tab')) {
+    if (!shown(el) || !el.textContent.trim()) continue;
+    const cs = getComputedStyle(el);
+    if (cs.color === cs.backgroundColor) {
+      bad.push('the words of ' + name(el) + ' "' +
+               el.textContent.trim().slice(0, 20) +
+               '" are the colour of their background');
+    }
+  }
   // 6. No text paints outside the panel or card it belongs to.
   const walker = document.createTreeWalker(
       document.querySelector('.c-main') || document.body,
@@ -243,6 +253,13 @@ class Browser:
     """Keep what a page must never do: throw, log an error, fail a fetch."""
     method = msg.get("method")
     p = msg.get("params", {})
+    if method == "Page.javascriptDialogOpening":
+      # A confirm() or a "leave this page?": say yes, as the person
+      # this test stands in for would. Nobody reads the reply.
+      self._ws.send(json.dumps({"id": next(self._ids),
+                                "method": "Page.handleJavaScriptDialog",
+                                "params": {"accept": True}}))
+      return
     if method == "Runtime.exceptionThrown":
       d = p["exceptionDetails"]
       text = d.get("exception", {}).get("description") or d.get("text")
@@ -465,7 +482,11 @@ PAGES = [
     ("/traffic/drops", "Drops", "#drops-rows"),
     ("/traffic/connections", "Connections", "#rows"),
     ("/traffic/nat", "NAT", "#rows"),
-    ("/policy", "Policy", "#policy-rules"),
+    ("/policy/rules", "Rules", "#rules-table"),
+    ("/policy/editor", "Editor", "#fwl-editor .cm-content"),
+    ("/policy/review", "Review change", ".c-steps"),
+    ("/policy/changes", "Changes", ".c-panel"),
+    ("/policy", "Loaded policy", "#policy-rules"),
     ("/counters", "Counters", "#counters-table"),
     ("/zones", "Zones", "#zones-table"),
     ("/interfaces", "Interfaces", ".c-legacy .data-table"),
@@ -557,7 +578,7 @@ def overview_checks(b, c, url):
   c.has(b, "#ov-bottom .c-table", "the ports table rendered")
   for word in ("Datapath", "Policy", "Received", "Dropped", "Connections",
                "Learned tables", "Pending change", "Throughput", "Ports",
-               "Recent reloads"):
+               "Recent changes"):
     c.text(b, word)
   # The time range is in the URL and the plot follows it.
   b.js("document.querySelector('[data-seg] button[data-value=\"15m\"]')"
@@ -812,6 +833,305 @@ def firefox_layout(c, args, url, password):
   finally:
     f.close()
 
+def _login_as(b, url, user, password):
+  b.goto(url + "/login", ready=False)
+  b.js(f"document.querySelector('#user').value = {user!r};"
+       f"document.querySelector('#password').value = {password!r};"
+       "document.querySelector('form').submit()")
+  b.wait("location.pathname !== '/login' && "
+         "document.readyState === 'complete'", f"the login of {user}")
+
+def _status(b, key):
+  return b.js(f"document.querySelector('.c-status [data-live=\"{key}\"]')"
+              ".textContent")
+
+def _add_rule(b, c, url, zone, port, comment):
+  """Add `allow tcp <port>` to a zone in the builder; the candidate only."""
+  b.goto(url + f"/policy/rules?zone={zone}")
+  before = b.js("document.querySelectorAll('#rules-table tr[data-row]')"
+                ".length")
+  b.js("var f = document.querySelector('#rule-form');"
+       "f.elements.action.value = 'allow';"
+       "f.elements.proto.value = 'tcp';"
+       f"f.elements.ports.value = '{port}';"
+       f"f.elements.comment.value = {comment!r};"
+       "f.dispatchEvent(new Event('input', {bubbles: true}))")
+  want = f"allow if pkt.proto == tcp and pkt.dst_port == {port}"
+  b.wait(f"document.querySelector('#rule-preview').textContent"
+         f".includes({want!r})", "the FWL the form writes")
+  c.that(b.js("document.querySelector('#rule-preview').textContent") ==
+         f"# {comment}\n{want}",
+         "under the form is exactly the FWL the rule writes")
+  b.js("document.querySelector('#rule-form button[type=submit]"
+       ":not([hidden])').click()")
+  b.wait("document.querySelectorAll('#rules-table tr[data-row]').length "
+         f"=== {before + 1}", "the new rule to be a row")
+  return want
+
+def _apply(b, c, url, minutes):
+  """Review the candidate and apply it; returns the change's id."""
+  b.goto(url + "/policy/review")
+  c.that(b.js("document.querySelector('[data-step=\"Check\"]')"
+              ".dataset.state") == "done", "the review shows the check passed")
+  c.that(not b.js("document.querySelector('#apply-button').disabled"),
+         "a candidate that compiles and passes can be applied")
+  b.js(f"document.querySelector('#apply-form select').value = '{minutes}'")
+  b.js("document.querySelector('#apply-button').click()")
+  b.wait("location.pathname.startsWith('/policy/changes/')",
+         "the apply to land on the change's page", seconds=45)
+  b.wait("document.documentElement.dataset.consoleReady === 'true'",
+         "the change page")
+  return b.js("location.pathname.split('/').pop()")
+
+def policy_checks(b, c, url, shots):
+  """The write path, end to end, against a box that really reloads."""
+  shots.mkdir(parents=True, exist_ok=True)
+  b.size(*DESKTOP)
+  # Ports no earlier run of this test left in the policy.
+  kept = 20000 + int(time.time()) % 20000
+  dropped = kept + 1
+  # A clean start: no candidate, nothing pending.
+  b.goto(url + "/policy/rules")
+  c.that(b.js("document.querySelector('.c-pending').hidden"),
+         "no change is pending at the start")
+  if b.js("!!document.querySelector('[data-post=\"/policy/discard\"]')"):
+    b.js("window.confirm = () => true;"
+         "document.querySelector('[data-post=\"/policy/discard\"]').click()")
+    b.pump(1.5)
+  in_sync = _status(b, "policy")
+  c.that("in sync" in in_sync, "the policy file is what is loaded")
+  c.has(b, "#rule-form", "an admin has the builder's form")
+  c.has(b, "#rules-table tr[data-editable='false'] code .e-tok-keyword",
+        "a rule the form cannot hold is shown as highlighted FWL")
+  c.that(b.js("document.querySelectorAll('.c-seg a[data-zone]').length") >= 2,
+         "each zone has its tab")
+
+  # ---- 1. add a rule, see the diff, apply, watch the bar, confirm
+  want = _add_rule(b, c, url, "lan", kept, "e2e: added and confirmed")
+  c.that("1 edit" in b.js("document.querySelector('#candidate-note')"
+                          ".textContent"), "the toolbar counts the edit")
+  c.that(_status(b, "policy") == in_sync,
+         "editing the candidate does not touch the policy on the box")
+  # Selecting the new row fills the form with it.
+  b.js("Array.from(document.querySelectorAll('#rules-table tr[data-row]'))"
+       f".find(r => r.dataset.text.includes('{kept}')).click()")
+  c.that(b.js("document.querySelector('#rule-form').elements.ports.value")
+         == str(kept), "selecting a row puts it in the form")
+  c.that(b.js("document.querySelector('#rule-title').textContent")
+         .startswith("Rule "), "the form says which rule it is editing")
+  b.pump(0.5)
+  b.shot(shots / "phase2-builder.png")
+  for problem in b.js(LAYOUT_AUDIT):
+    c.that(False, f"builder: {problem}")
+
+  b.goto(url + "/policy/review")
+  c.that(b.js("Array.from(document.querySelectorAll('#review-diff "
+              ".c-diff-row[data-kind=\"add\"]')).some(r => "
+              f"r.textContent.includes({want!r}))"),
+         "the review's diff shows the added rule")
+  b.pump(0.5)
+  b.shot(shots / "phase2-review.png")
+  for problem in b.js(LAYOUT_AUDIT):
+    c.that(False, f"review: {problem}")
+  change = _apply(b, c, url, 1)
+  c.that(not b.js("document.querySelector('.c-pending').hidden"),
+         "the pending bar is up")
+  c.that("reverts in" in b.js("document.querySelector('.c-pending')"
+                              ".textContent"),
+         "the bar says when it reverts")
+  c.that(b.js("document.querySelectorAll('.c-pending-actions button')"
+              ".length") == 3, "the bar offers Confirm, Revert now, Extend")
+  c.that(b.js("document.querySelector('#change-state').textContent") ==
+         "unconfirmed", "the change is unconfirmed")
+  first = b.js("document.querySelector('.c-pending').textContent")
+  b.pump(4.5)
+  c.that(b.js("document.querySelector('.c-pending').textContent") != first,
+         "the bar counts down")
+  c.has(b, "#change-live .c-kv", "the change page shows what happened since")
+  c.text(b, "your session")
+  b.shot(shots / "phase2-change-unconfirmed.png")
+  for problem in b.js(LAYOUT_AUDIT):
+    c.that(False, f"change: {problem}")
+  b.js("document.querySelector('#confirm-button').click()")
+  b.wait("document.querySelector('#change-state') && "
+         "document.querySelector('#change-state').textContent === "
+         "'confirmed'", "the change to be confirmed", seconds=20)
+  c.that(b.js("document.querySelector('.c-pending').hidden"),
+         "after the confirm the bar is gone, on the very next page")
+  b.pump(2.5)
+  c.that("in sync" in _status(b, "policy") and
+         _status(b, "policy") != in_sync,
+         "another policy is loaded now, and the file is that policy")
+  b.shot(shots / "phase2-change-confirmed.png")
+  b.goto(url + "/policy/rules?zone=lan")
+  c.that(b.js("Array.from(document.querySelectorAll('#rules-table "
+              f"tr[data-row]')).some(r => r.dataset.text.includes('{kept}'))"),
+         "the confirmed rule is in the policy")
+  c.that("as it is loaded" in b.js(
+      "document.querySelector('#candidate-note').textContent"),
+         "and there is no candidate left")
+  confirmed = _status(b, "policy")
+
+  # ---- 2. another change, not confirmed: it reverts by itself
+  _add_rule(b, c, url, "lan", dropped, "e2e: never confirmed")
+  expiring = _apply(b, c, url, 1)
+  c.that(expiring != change, "a second change has an id of its own")
+  b.shot(shots / "phase2-change-expiring.png")
+  b.wait("document.querySelector('.c-pending').hidden",
+         "the window to run out and the bar to go", seconds=110)
+  b.goto(url + f"/policy/changes/{expiring}")
+  c.that(b.js("document.querySelector('#change-state').textContent") ==
+         "expired", "the change that nobody confirmed is recorded as expired")
+  b.shot(shots / "phase2-change-expired.png")
+  b.pump(2.5)
+  c.that(_status(b, "policy") == confirmed,
+         "the previous policy is loaded again, and the file is that policy")
+  b.goto(url + "/policy")
+  c.that(b.js(f"document.body.innerText.includes('{kept}') && "
+              f"!document.body.innerText.includes('{dropped}')"),
+         "what fd has loaded has the confirmed rule and not the expired one")
+  b.goto(url + "/policy/rules?zone=lan")
+  c.that("not applied" in b.js("document.querySelector('#candidate-note')"
+                               ".textContent"),
+         "the candidate that expired is still its author's")
+  b.goto(url + "/policy/changes")
+  c.that(b.js("Array.from(document.querySelectorAll('.c-table tbody tr'))"
+              ".some(r => r.textContent.includes('expired') && "
+              "r.textContent.includes('fd'))"),
+         "the change log says fd reverted it")
+  c.that(b.js("Array.from(document.querySelectorAll('.c-table tbody tr'))"
+              ".some(r => r.textContent.includes('confirmed'))"),
+         "and who confirmed the first")
+  b.shot(shots / "phase2-changes.png")
+  b.js("window.confirm = () => true;"
+       "document.querySelector('[data-post=\"/policy/discard\"]').click()")
+  b.wait("!document.querySelector('[data-post=\"/policy/discard\"]')",
+         "the candidate to be discarded")
+
+  # "Allow this" from a drop arrives as a filled-in form, not a change.
+  b.goto(url + "/policy/rules?zone=lan&action=allow&proto=udp&ports=5353"
+               "&src=10.9.0.9&comment=allowed+from+a+drop")
+  b.wait("document.querySelector('#rule-preview').textContent"
+         ".includes('5353')", "the prefilled rule's FWL")
+  c.that(b.js("document.querySelector('#rule-preview').textContent") ==
+         "# allowed from a drop\nallow if pkt.proto == udp and "
+         "pkt.src_ip == 10.9.0.9 and pkt.dst_port == 5353",
+         "a drop's Allow this fills the form with the rule it means")
+  c.that("as it is loaded" in b.js(
+      "document.querySelector('#candidate-note').textContent"),
+         "and changes nothing until it is added")
+
+  # ---- 3. the editor: a deliberate error is shown and cannot be applied
+  b.goto(url + "/policy/editor")
+  b.wait("document.querySelector('#fwl-editor').dataset.ready === 'true' "
+         "&& document.querySelector('#fwl-editor').dataset.vocab === 'true'",
+         "the editor")
+  b.wait("document.querySelector('#check-state').textContent === "
+         "'compiles'", "the loaded policy to check clean")
+  c.has(b, "#fwl-editor .cm-content .e-tok-allow",
+        "the editor highlights FWL with the same classes")
+  c.that(b.js("document.querySelectorAll('#outline li').length") >= 3,
+         "the outline lists the policy's blocks")
+  good = b.js("window.fwlEditor.view.state.doc.toString()")
+  bad = good.replace(
+      "default drop",
+      "allow if pkt.proto == tcp and pkt.dst_prt == 22\ndefault drop", 1)
+  b.js(f"window.fwlEditor.setText({bad!r})")
+  b.wait("document.querySelector('#check-state').textContent === "
+         "'1 problem'", "the compiler's diagnostic")
+  c.that(b.js("document.querySelector('#diagnostics').textContent"
+              ".includes('did you mean')"),
+         "the diagnostic is the compiler's own message")
+  c.has(b, "#fwl-editor .cm-lintRange-error",
+        "the diagnostic is marked in the text, on its line")
+  b.pump(0.4)
+  b.shot(shots / "phase2-editor-error.png")
+  for problem in b.js(LAYOUT_AUDIT):
+    c.that(False, f"editor: {problem}")
+  b.js("window.fwlEditor.save()")
+  b.wait("document.querySelector('#editor-state').textContent === 'saved'",
+         "the save")
+  b.goto(url + "/policy/review")
+  c.that(b.js("document.querySelector('#apply-button').disabled"),
+         "a candidate that does not compile has no Apply")
+  c.that("does not compile" in b.js(
+      "document.querySelector('#why-not').textContent"),
+         "and the page says why")
+  c.has(b, "#review-diagnostics li", "with the compiler's message")
+  refused = b.js(
+      "window.Console.postJson('/policy/apply', {minutes: 1})")
+  c.that(refused.get("ok") is False and
+         "does not compile" in refused.get("error", ""),
+         "the server refuses to apply it whatever a page sends")
+  c.that(b.js("document.querySelector('.c-pending').hidden"),
+         "nothing was applied")
+  b.shot(shots / "phase2-review-refused.png")
+  b.errors.clear()
+
+  # Completion, typed: `pkt.dst_p` offers the field, with its type.
+  b.goto(url + "/policy/editor")
+  b.wait("document.querySelector('#fwl-editor').dataset.vocab === 'true'",
+         "the vocabulary")
+  b.js("var v = window.fwlEditor.view; v.focus();"
+       "v.dispatch({changes: {from: v.state.doc.length, insert: '\\n'},"
+       " selection: {anchor: v.state.doc.length + 1}})")
+  for ch in "pkt.dst_p":
+    b.key(ch)
+  b.wait("!!document.querySelector('.cm-tooltip-autocomplete')",
+         "the completion list")
+  c.that(b.js("document.querySelector('.cm-tooltip-autocomplete')"
+              ".textContent.includes('pkt.dst_port')"),
+         "completion offers the packet fields fwl has")
+  c.that(b.js("document.querySelector('.cm-tooltip-autocomplete')"
+              ".textContent.includes('port')"),
+         "with what kind of value each is")
+  b.shot(shots / "phase2-editor-completion.png")
+  b.key("Escape")
+  # Let nothing of this stay behind. (Leaving with unsaved text asks
+  # "leave this page?", which the browser stand-in answers.)
+  b.goto(url + "/policy/review")
+  b.js("window.confirm = () => true;"
+       "document.querySelector('[data-post=\"/policy/discard\"]').click()")
+  b.wait("location.pathname === '/policy/rules'", "the discard")
+  b.errors.clear()
+
+def viewer_checks(c, args, url, password):
+  """A viewer sees the policy and can change nothing, page or no page."""
+  v = Browser(args.chromium)
+  try:
+    v.size(*DESKTOP)
+    _login_as(v, url, args.viewer_user, password)
+    v.goto(url + "/policy/rules")
+    c.that(not v.js("!!document.querySelector('#rule-form')"),
+           "a viewer has no form in the builder")
+    c.has(v, "[data-readonly]", "and is told the page is read-only")
+    c.has(v, "#rules-table tr[data-row]", "but sees the rules")
+    for path, body in (("/policy/rules/edit",
+                        {"op": "add", "zone": "lan", "action": "allow",
+                         "proto": "tcp", "ports": "9"}),
+                       ("/policy/editor/save", {"text": "x\n"}),
+                       ("/policy/apply", {"minutes": 1}),
+                       ("/policy/confirm", {}), ("/policy/revert", {}),
+                       ("/policy/discard", {}),
+                       ("/traffic/forget",
+                        {"table": "banned", "addr": "192.0.2.1"})):
+      r = v.js(f"window.Console.postJson({path!r}, {json.dumps(body)})")
+      c.that(r.get("ok") is False and "may" in r.get("error", ""),
+             f"the server refuses a viewer's POST to {path}")
+    # And without the session's token, anybody's.
+    code = v.js("fetch('/policy/discard', {method: 'POST', "
+                "headers: {'Content-Type': 'application/json'}, "
+                "body: '{}'}).then(r => r.status)")
+    c.that(code == 403, "a POST without the CSRF token is refused")
+    v.goto(url + "/policy/editor")
+    v.wait("document.querySelector('#fwl-editor').dataset.ready === 'true'",
+           "the editor, read-only")
+    c.that(v.js("window.fwlEditor.view.state.readOnly"),
+           "a viewer's editor is read-only")
+    v.shot(args.shots / "phase2-viewer-rules.png")
+  finally:
+    v.close()
+
 def logout(b, c, url):
   b.goto(url + "/")
   b.js("document.querySelector('form[action=\"/logout\"]').submit()")
@@ -836,12 +1156,39 @@ def main():
                        "skips them")
   ap.add_argument("--setup-url", default="",
                   help="a dashboard with no account yet, for its setup page")
+  ap.add_argument("--policy", action="store_true",
+                  help="also change the policy: add rules, apply them "
+                       "confirmed, confirm one and let one expire (about "
+                       "two minutes; only against a box you may reload)")
+  ap.add_argument("--only-policy", action="store_true",
+                  help="run the policy checks and nothing else")
+  ap.add_argument("--viewer-user", default="",
+                  help="a viewer account, for what a viewer may not do")
+  ap.add_argument("--viewer-password-file", default="")
   ap.add_argument("--expect-drops", action="store_true",
                   help="require drop events to be arriving")
   args = ap.parse_args()
   password = pathlib.Path(args.password_file).read_text().strip()
   url = args.url.rstrip("/")
 
+  c = Check()
+  if args.only_policy:
+    b = Browser(args.chromium)
+    try:
+      b.size(*DESKTOP)
+      _login_as(b, url, args.user, password)
+      print("policy: builder, review, apply, confirm, expire, editor")
+      policy_checks(b, c, url, args.shots)
+      c.no_errors(b, "policy")
+    finally:
+      b.close()
+    if args.viewer_user:
+      print("policy: a viewer")
+      viewer_checks(c, args, url, pathlib.Path(
+          args.viewer_password_file).read_text().strip())
+    print(f"{c.passed} checks passed, {len(c.failed)} failed; screenshots "
+          f"in {args.shots}")
+    return 1 if c.failed else 0
   c = Check()
   b = Browser(args.chromium)
   try:
@@ -868,6 +1215,10 @@ def main():
                   "\"page\"]')"), f"{title} is marked in the rail")
       b.pump(1.0)
       c.no_errors(b, title)
+    if args.policy:
+      print("policy: builder, review, apply, confirm, expire, editor")
+      policy_checks(b, c, url, args.shots)
+      c.no_errors(b, "policy")
     print("layout at every window size")
     layout_checks(b, c, url, args.shots)
     print("themes and screenshots")
@@ -876,6 +1227,10 @@ def main():
     logout(b, c, url)
   finally:
     b.close()
+  if args.policy and args.viewer_user:
+    print("policy: a viewer")
+    viewer_checks(c, args, url, pathlib.Path(
+        args.viewer_password_file).read_text().strip())
   if args.firefox:
     print("layout at every window size, in Firefox")
     firefox_layout(c, args, url, password)

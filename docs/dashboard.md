@@ -1,6 +1,6 @@
 # The dashboard
 
-`einheit-f-ui` is the web dashboard of a firewall box. It reads everything from `fd` over the control socket and changes nothing: in this release every page is read-only for every role. This page says what each screen answers, how to move around it, and what its history can and cannot tell you.
+`einheit-f-ui` is the web dashboard of a firewall box. It reads everything from `fd` over the control socket, and it changes one thing, the policy, in one way: a candidate that is checked, tested, applied with a confirm window and reverted by the box if nobody confirms it. This page says what each screen answers, how a change is made, how to move around, and what the history can and cannot tell you.
 
 How to reach it (loopback, a login, TLS or an SSH tunnel) is in [install.md](install.md) and [host-firewall.md](host-firewall.md); accounts are made with `einheit-f set ui user <name> role <viewer|operator|admin>`.
 
@@ -9,7 +9,7 @@ How to reach it (loopback, a login, TLS or an SSH tunnel) is in [install.md](ins
 - **Top bar.** The node (its hostname, with a dot: green when `fd` answers and every port the policy names is filtered, amber when something is unconfirmed or the policy file differs from what is loaded, red when `fd` does not answer or a port is not filtered), where you are, a field that finds pages, and your account: the theme switch (dark and light) and logout.
 - **Rail.** Five sections. The numbers beside the entries are live: the drop rate, tracked connections, active translations, zones with rules, declared counters.
 - **Status bar.** Whether `fd` is connected, and if not, why, in `fd`'s or the kernel's own words; how many of the policy's ports are filtered; which policy file and digest is loaded and whether the file on disk still is that text; `fd`'s version and uptime; how often the dashboard samples and how much history it holds; the time.
-- **A bar under the top bar** while a policy is live but unconfirmed, with the time left until it reverts. Confirming is done on the CLI.
+- **A bar under the top bar** while a policy is live but unconfirmed: whose change it is, the time left until it reverts, and Confirm, Revert now and Extend for those who may change things.
 
 ## What each page answers
 
@@ -19,7 +19,10 @@ How to reach it (loopback, a login, TLS or an SSH tunnel) is in [install.md](ins
 | **Traffic › Drops** | What was dropped, and why? Every drop the policy recorded, newest first, with the rule and line that decided it. Select a row for the explanation: the verdict in words, the packet, the deciding rule shown in its place in the policy, and the CLI command for the obvious next step. |
 | **Traffic › Connections** | What is `fd` tracking now? Protocol, both ends, state, packets, how long idle. |
 | **Traffic › NAT** | What is being translated now, and to what. |
-| **Policy › Rules** | What is loaded: zones, their rules in order, the policy-wide settings. Not the file on disk. |
+| **Policy › Rules** | The builder: each zone's rules in policy order as rows, a form that adds, changes, moves and removes them, and the FWL each row is. |
+| **Policy › Editor** | The same policy as FWL source, with the compiler's diagnostics in place, completion, the tests and an outline. |
+| **Policy › Changes** | Who changed what, from where, and how it ended. One page per change: its diff, its tests, and what the box has measured since. |
+| **Policy › Loaded** | What `fd` has in the packet path: zones, their rules in order, the policy-wide settings. Not the file on disk. |
 | **Policy › Counters** | The policy's own `count` statements, by name. |
 | **Network › Zones, Interfaces** | Which ports are in which zone and how the program is attached; the box's interfaces and addresses. |
 | **System** | `fd`'s version, process and bundle state; the dashboard's sampling and history; who you are logged in as. |
@@ -35,6 +38,45 @@ Nothing is shown that nothing measured. That has consequences worth knowing befo
 
 An empty table says which kind of empty it is. "No drops", "drop events are off" (with how to turn them on) and "`fd` is not answering" (with the reason) are three different pages.
 
+## Changing the policy
+
+Every change, from one rule in the builder to a rewrite in the editor, takes the same five steps.
+
+1. **Candidate.** Your edits go into a working copy of the policy file (and of its tests), one per account, kept in the dashboard's state directory (`--state-dir`, `/var/lib/f/ui`). The policy file is not touched and nothing is locked while you edit. The toolbar says how many edits the candidate holds; Discard throws it away.
+2. **Check.** `fwl check` runs on the candidate. What is shown is the compiler's own message with its line and column.
+3. **Test.** `fwl test` runs the candidate against the policy's tests: the `.pkt` files in `tests/` beside the policy file ([fwl/10-testing.md](fwl/10-testing.md)). A policy with no tests says so; that is not a failure, and it is not a reason for confidence either.
+4. **Apply, confirmed.** *Review change* shows the diff, the check and the tests, and Apply only when the candidate compiles and no test fails; the server refuses anything else whatever a page sends. Applying takes the same lock `einheit-f configure` takes, puts the candidate in place of the policy file and asks `fd` for a confirmed reload with the window you chose (1 to 30 minutes, 5 by default).
+5. **Confirm, or it reverts.** Until somebody confirms, the bar counts down and the change's page shows what the box has measured since: ports armed, connections tracked, drops recorded, the policy's counters, and that the page you are reading was just served to you. Confirm keeps the change. Revert now, or the window running out, puts the previous bundle back in the packet path and the previous text back in the file; the candidate stays, so its author can see what it was and try again.
+
+**Who may.** Operators and admins change things; a viewer sees every page and no control, and the server refuses a viewer's request whatever it is. Every step is written to the dashboard's change log (`changes.jsonl` in the state directory) and to its journal with the account, its role and the address it came from.
+
+**The dashboard and the CLI.** They share the lock and the file. While a dashboard change is unconfirmed, `einheit-f configure` is refused and `einheit-f show configure lock` names the holder as `ui:<account>`; while somebody is in `configure`, Apply is refused and says so. `einheit-f confirm firewall` confirms a dashboard change, and the dashboard records that it was confirmed outside. A candidate started before somebody changed the policy elsewhere is not applied until it is rebased (*Review change* offers it), so one change never silently undoes another.
+
+**What is immediate.** Lifting a ban from a drop's inspector (`table forget`) is not a policy change: `fd` does it at once, there is no window and nothing to revert, and the dashboard says so before it asks. It is on the change log like everything else. "Allow this" from a drop is not immediate: it opens the builder with the rule filled in, as a candidate.
+
+**What the box needs.** The dashboard writes the policy file itself, as the user it runs as. Where that user may not write the file (or the state directory), every policy page is read-only and says why; the policy is then changed with `einheit-f`.
+
+### The builder
+
+Each `@xdp` zone is a tab; its statements are rows in policy order, and the first rule that decides a packet decides it. Selecting a row puts it in the form. The form holds an action (`allow`, `drop`, `count`), a protocol, a source (any, an address or prefix, or a table), a destination address, one or several destination ports, a rate limit per source and a comment; under it is the FWL the rule writes, as you type.
+
+- What `einheit-f set rule` can say, the builder writes with the same code, in the same words and at the same place: after the last rule that carries an `if`.
+- A statement the form cannot hold (a conntrack match, `remember`, a redirect, anything with `or`) is shown as highlighted FWL, read-only. It can be moved or removed whole, and opened in the editor; the builder never rewrites what it cannot read back exactly.
+- Move up and Move down (Alt+Up, Alt+Down) reorder a rule with its comment. Nothing moves past the zone's `default`.
+- The **Hits** column has a number only for `count` statements: `fd` reports the policy's counters and no hit count per rule.
+- Blocks of an `endpoints` zone (`@tc_ingress`, `@tc_egress`), table declarations and zone declarations are edited in the editor. So is a port forward: `einheit-f set forward` writes its two statements as one edit, and the builder has no form for that yet.
+
+### The editor
+
+The candidate's source in CodeMirror 6 (MIT; the bundle is built by einheit-ui's `tools/build-cm6.sh` and served by the dashboard, as everything is: nothing is fetched from another host).
+
+- **Highlighting** by the same tokens as the documentation and the rest of the dashboard.
+- **Completion** (as you type, or Ctrl+Space): keywords, the packet fields with their type and a line of documentation, protocols, conntrack states, the builtins, and the zones, tables and counters this policy declares. The list is generated at build time from `fwl` itself (`adapters/ui/tools/fwl_vocab.py` reads `fwl/ast.py` and `grammar.lark`), so it is the compiler's list.
+- **Diagnostics**: a moment after you stop typing, the text is checked by `fwl check` on the box and its message appears on its line and in the panel beside the source. Where the compiler says "did you mean", that is offered as a fix.
+- **Tests**: each `.pkt` file is a tab. *Run tests* saves and runs them against the candidate and lists each case with the failing oracle's message. *New test* starts one from a template.
+- **Outline**: tables, zones and blocks; click to go there.
+- Ctrl+S saves into the candidate. *Review change* is the way on.
+
 ## Keyboard
 
 | Key | Does |
@@ -46,6 +88,8 @@ An empty table says which kind of empty it is. "No drops", "drop events are off"
 | `Enter` | Open the inspector on the selected row. |
 | `Esc` | Close a menu, leave a field, close the inspector. |
 | `Space` | Pause and resume a live table. |
+| `Alt ↑`, `Alt ↓` | In the builder: move the selected rule. |
+| `Ctrl S`, `Ctrl F`, `Ctrl Space` | In the editor: save into the candidate, search, complete. |
 
 A filter is free text (every word must appear in the row), or `key=value` followed by `Enter`, which becomes a chip: `zone=`, `src=`, `dst=`, `port=`, `rule=` (a line number or text of the rule), `proto=`, and on Connections and NAT `state=`. Filters and the time range are in the address, so a filtered view can be bookmarked or sent to someone.
 
@@ -70,8 +114,16 @@ For anything longer, or across restarts, scrape `fd`'s metrics with Prometheus (
 
 ## Requests that change something
 
-Logging in and out are the only two. Both carry a CSRF token, and so will every later one: a request with a session that is not a `GET` is refused with 403 unless it carries the session's token. The login form is read as `application/x-www-form-urlencoded` or `multipart/form-data`; anything else is answered 415. A path nothing serves sends an anonymous caller to the login page like any other path, so only a logged-in caller is told that a page does not exist.
+Logging in and out, and everything under *Changing the policy*. All carry a CSRF token: a request with a session that is not a `GET` is refused with 403 unless it carries the session's token. The login form is read as `application/x-www-form-urlencoded` or `multipart/form-data`; anything else is answered 415. A path nothing serves sends an anonymous caller to the login page like any other path, so only a logged-in caller is told that a page does not exist.
+
+## Known limits
+
+- One policy file. `fd` compiles the file it watches; a policy split over several files is edited with `einheit-f`.
+- A window is at least a minute: that is `fd`'s minimum.
+- `fd` has no "revert now" of its own. The dashboard disarms `fd`'s timer, loads the bundle the timer would have gone back to and restores the file, in that order; if the dashboard died between the first and the second step, the change would stay.
+- With `fd`'s file watcher on (`watch.enabled` in `fd.yaml`), `fd` also notices the file the dashboard has just written and loads it a second time; that is harmless. If it noticed first, the window would have nothing to revert to: the dashboard detects that, puts the previous policy back and asks you to apply again.
+- A candidate belongs to an account, not to a browser session: the same account in two browsers edits the same candidate.
 
 ## Testing it
 
-`tests/ui/console_e2e.py` drives a headless Chromium against a running dashboard: it logs in, loads every page in both themes at a desktop and a phone width, fails on any JavaScript error or failed request, and exercises the keyboard, the filter and the inspector. It needs Python's `websockets` and a Chromium.
+`tests/ui/console_e2e.py` drives a headless Chromium against a running dashboard: it logs in, loads every page in both themes, measures the layout at seven window sizes (and again in Firefox), fails on any JavaScript error or failed request, and exercises the keyboard, the filter and the inspector. With `--policy` it also changes the policy of the box it is pointed at: it adds a rule in the builder, applies it with a one minute window and confirms it, applies a second and lets it expire, and checks that an error typed into the editor is diagnosed and cannot be applied. It needs Python's `websockets`, a Chromium and, for the second browser, a Firefox.
