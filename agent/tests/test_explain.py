@@ -287,6 +287,39 @@ def test_a_service_is_judged_on_its_backend_and_answers_from_its_vip():
   assert back.translated and back.translated[0].startswith("src ")
   assert explain._src(rep.legs[1].final) == vip
 
+def _lb_explainer(local=None):
+  import test_loadbalancer as lbt  # noqa: PLC0415 - its fixtures
+  c = lbt.cluster(lbt.lb_doc(ips=("192.0.2.80",), ext=["198.51.100.1"]))
+  views = explain.model_views(c, translate.Config(nodeports=True))
+  return c, explain.Explainer(c, views, local=local)
+
+@pytest.mark.parametrize("address", ["192.0.2.80", "198.51.100.1"])
+def test_from_outside_to_a_loadbalancer_address_arrives_at_the_node_asked(
+    address):
+  c, ex = _lb_explainer(local="n2")
+  rep = ex.explain(explain.resolve(c, ["203.0.113.7"]),
+                   explain.resolve(c, [f"{address}:80/tcp"]))
+  assert rep.verdict == "allowed", explain.format_report(rep)
+  first = rep.legs[0].hops[0]
+  assert (first.node, first.zone, first.hook) == (
+    "n2", translate.UPLINK_ZONE, "tc_ingress")
+  assert first.translated and first.translated[0].startswith(
+    f"dst {address}:80 -> 10.244.")
+  # The fixture has endpoints and no pods: the backend is an address.
+  assert " for 10.244." in rep.legs[0].detail
+
+def test_without_a_node_asked_a_loadbalancer_address_arrives_at_the_first():
+  c, ex = _lb_explainer()
+  rep = ex.explain(explain.resolve(c, ["203.0.113.7"]),
+                   explain.resolve(c, ["192.0.2.80:80/tcp"]))
+  assert rep.legs[0].hops[0].node == "n1"
+
+def test_from_outside_to_an_address_that_is_nobodys_is_still_refused():
+  c, ex = _lb_explainer(local="n2")
+  with pytest.raises(explain.ExplainError, match="no node to arrive at"):
+    ex.explain(explain.resolve(c, ["203.0.113.7"]),
+               explain.resolve(c, ["192.0.2.81:80/tcp"]))
+
 # ---------------------------------------------------------------------------
 # Planted defects: the comparison goes red
 # ---------------------------------------------------------------------------
