@@ -1,10 +1,10 @@
-# FWL v0.1 — Language Specification
+# FWL v0.1: Language Specification
 
 ## What FWL Is
 
 FWL is a small declarative language for writing firewall rules. A `.fw` file declares a sequence of rules. Each rule says "if this packet matches these conditions, take this action." The compiler turns the file into an XDP/eBPF program that runs at line rate in the kernel.
 
-This document specifies FWL v0.1. It is the smallest viable surface — enough language to write a useful firewall, not enough to overwhelm the implementation. Future versions extend it; v0.1 is frozen at what's described here.
+This document specifies FWL v0.1. It is the smallest viable surface: enough language to write a useful firewall, not enough to overwhelm the implementation. Future versions extend it; v0.1 is frozen at what's described here.
 
 ## Hello World
 
@@ -36,7 +36,7 @@ Comments and whitespace are stripped before parsing. The grammar below operates 
 
 ### Identifiers
 
-Identifiers match `[a-z_][a-z0-9_]*` — lowercase letters, digits (not in first position), and underscores. They appear as: built-in names (`rate_limit`, `tcp`, `udp`, `icmp`), field accessor segments (`pkt`, `proto`, `src_ip`, etc.), interface names in `@xdp(...)`, and counter names in `count <n>`. v0.1 has no user-defined identifiers in the sense of variables, function definitions, or labels.
+Identifiers match `[a-z_][a-z0-9_]*`: lowercase letters, digits (not in first position), and underscores. They appear as: built-in names (`rate_limit`, `tcp`, `udp`, `icmp`), field accessor segments (`pkt`, `proto`, `src_ip`, etc.), interface names in `@xdp(...)`, and counter names in `count <n>`. v0.1 has no user-defined identifiers in the sense of variables, function definitions, or labels.
 
 ### Literals
 
@@ -63,7 +63,7 @@ A v0.1 program has exactly one hook declaration followed by a sequence of rules.
 ...
 ```
 
-Hook declaration is required and appears exactly once at the top of the file. The interface name is a bare identifier matching a real network interface on the host (`eth0`, `eno1`, `wlp3s0`, etc.). The compiler does not validate that the interface exists — that happens at load time.
+Hook declaration is required and appears exactly once at the top of the file. The interface name is a bare identifier matching a real network interface on the host (`eth0`, `eno1`, `wlp3s0`, etc.). The compiler does not validate that the interface exists; that happens at load time.
 
 Rules execute top to bottom. The first rule whose condition matches determines the action. If no rule matches, the default action is `allow`.
 
@@ -73,9 +73,9 @@ Rules execute top to bottom. The first rule whose condition matches determines t
 <action> [if <condition>] [<modifier>]
 ```
 
-- `<action>` — `allow`, `drop`, `log`, or `count <n>`. Required.
-- `if <condition>` — Boolean expression. Optional; if absent, the rule unconditionally applies.
-- `<modifier>` — currently only `limited by rate_limit(...)`. Optional.
+- `<action>`: `allow`, `drop`, `log`, or `count <n>`. Required.
+- `if <condition>`: Boolean expression. Optional; if absent, the rule unconditionally applies.
+- `<modifier>`: currently only `limited by rate_limit(...)`. Optional.
 
 Examples:
 
@@ -88,7 +88,7 @@ log if pkt.src_ip in 192.168.0.0/16
 count web_traffic if pkt.proto == tcp and pkt.dst_port in [80, 443]
 ```
 
-A rule with `log` or `count <n>` action records the event but does not affect packet disposition; evaluation continues to the next rule. `allow` and `drop` are terminal — once a packet matches, evaluation stops and the action takes effect.
+A rule with `log` or `count <n>` action records the event but does not affect packet disposition; evaluation continues to the next rule. `allow` and `drop` are terminal: once a packet matches, evaluation stops and the action takes effect.
 
 `count <n>` increments the named counter. The counter name is a bare identifier (`[a-z_][a-z0-9_]*`) declared by first use; the compiler allocates a slot in a per-CPU counters array map. Userspace tools read the counter values; the BPF program only writes them.
 
@@ -110,7 +110,7 @@ allow if pkt.dst_port in [80, 443]
 default drop                # explicit deny-all default
 ```
 
-`default <action>` is syntactic sugar for an unconditional rule at the end of the program. The compiler rejects any rule following a `default` rule. Only `allow` and `drop` are valid as default actions — `log` and `count <n>` are non-terminal (they fall through to subsequent rules), and "fall through to subsequent rules" makes no sense as the program's final action.
+`default <action>` is syntactic sugar for an unconditional rule at the end of the program. The compiler rejects any rule following a `default` rule. Only `allow` and `drop` are valid as default actions: `log` and `count <n>` are non-terminal (they fall through to subsequent rules), and "fall through to subsequent rules" makes no sense as the program's final action.
 
 If no rule and no explicit `default` matches, the implicit default is `allow`.
 
@@ -185,13 +185,13 @@ By precedence (`and` binds tighter than `or`),
 `pkt.proto == tcp or pkt.proto == udp and pkt.dst_port == 443`
 parses as `tcp or (udp and dst_port == 443)`. The `dst_port` access
 sits inside the second branch, where the AND already establishes a
-`udp` guard — the constraint-set rule allows it. (If a reader
+`udp` guard, so the constraint-set rule allows it. (If a reader
 expected the access to apply to both branches, parens make that
 intent explicit.)
 
 ### Bounds Checks and Truncated Packets
 
-For every `pkt` field access, the compiler emits a bounds check before the read. If the packet is too short to contain the field, the rule does not match — evaluation falls through to the next rule.
+For every `pkt` field access, the compiler emits a bounds check before the read. If the packet is too short to contain the field, the rule does not match; evaluation falls through to the next rule.
 
 Example: a rule reading `pkt.dst_port` on a packet whose IP header claims TCP but is truncated before the TCP header. The bounds check fails, the rule does not match, the compiler proceeds to the next rule. If no rule matches, the default `XDP_PASS` applies.
 
@@ -280,10 +280,10 @@ v0.1 has exactly one stateful primitive: `rate_limit`. It applies to a rule via 
 <rule> limited by rate_limit(<N>, per=<field>)
 ```
 
-- `<N>` — positive integer, the rate limit threshold (events per second).
-- `<field>` — one of `src_ip`, `dst_ip`, `src_port`, `dst_port`. The dimension to bucket by.
+- `<N>`: positive integer, the rate limit threshold (events per second).
+- `<field>`: one of `src_ip`, `dst_ip`, `src_port`, `dst_port`. The dimension to bucket by.
 
-v0.4 adds an optional third field, `scope=zone|global`, which says how far a bucket reaches when one policy compiles to several per-zone programs. The default is `zone` — the behaviour described in this section. See FWL_V04_SPEC.md § 6.7.
+v0.4 adds an optional third field, `scope=zone|global`, which says how far a bucket reaches when one policy compiles to several per-zone programs. The default is `zone`, the behaviour described in this section. See FWL_V04_SPEC.md § 6.7.
 
 ### Semantics
 
@@ -326,13 +326,13 @@ drop limited by rate_limit(5000, per=src_ip)
 allow
 ```
 
-A rule may carry a `limited by` modifier without an `if` clause. The rule's action is gated by the rate limit alone — when no `if` is given, the rule applies to every packet, and the rate limit decides whether the action fires.
+A rule may carry a `limited by` modifier without an `if` clause. The rule's action is gated by the rate limit alone: when no `if` is given, the rule applies to every packet, and the rate limit decides whether the action fires.
 
 ### Rate Limit Counters
 
 Rate limit counters live in a per-CPU hash map. Entries that aren't updated for 60 seconds are eligible for eviction by an LRU policy when the map fills. The map size is fixed at compile time at 4096 entries; programs that need more buckets are an error to compile in v0.1.
 
-If the map is full and an eviction would be needed for a new entry, the new entry is dropped silently — the rule treats the new bucket as "below threshold" until an existing entry expires. This is a known v0.1 limitation; v0.2 may replace the data structure.
+If the map is full and an eviction would be needed for a new entry, the new entry is dropped silently; the rule treats the new bucket as "below threshold" until an existing entry expires. This is a known v0.1 limitation; v0.2 may replace the data structure.
 
 ## Named Counters
 
@@ -417,13 +417,13 @@ Errors are fatal. The compiler does not attempt to recover and parse the rest of
 
 There are no runtime errors in FWL. The verifier-accepted BPF program either matches a rule and returns `XDP_DROP`, matches a rule and returns `XDP_PASS`, or matches no rule and returns `XDP_PASS`. There is no panic, no exception, no abort.
 
-If the BPF verifier rejects the generated program, the compiler reports the verifier's error message verbatim. This is not expected for v0.1 — the language surface is small enough that all valid programs should verify — but a verifier rejection is treated as a compiler bug to be fixed, not a user error.
+If the BPF verifier rejects the generated program, the compiler reports the verifier's error message verbatim. This is not expected for v0.1 (the language surface is small enough that all valid programs should verify), but a verifier rejection is treated as a compiler bug to be fixed, not a user error.
 
 ## Examples
 
 ### Block traffic from blocked countries
 
-Not supported in v0.1 — `geoip()` is deferred. Use explicit CIDR blocks instead:
+Not supported in v0.1: `geoip()` is deferred. Use explicit CIDR blocks instead:
 
 ```python
 @xdp(eth0)
@@ -626,6 +626,6 @@ This grammar is the reference for the parser. Anything outside it is a syntax er
 
 ## Summary
 
-FWL v0.1 is a small, declarative language: one hook, a sequence of rules, three actions, seven `pkt` fields, one stateful primitive, IPv4 only, TCP/UDP/ICMP only. It compiles to verified BPF that runs at line rate. It expresses the firewall configurations operators actually write — port allow/deny, source/destination filtering, SYN flood and brute force protection, basic DDoS rate limiting.
+FWL v0.1 is a small, declarative language: one hook, a sequence of rules, three actions, seven `pkt` fields, one stateful primitive, IPv4 only, TCP/UDP/ICMP only. It compiles to verified BPF that runs at line rate. It expresses the firewall configurations operators actually write: port allow/deny, source/destination filtering, SYN flood and brute force protection, basic DDoS rate limiting.
 
 Programs are short. Programs are readable. Programs do exactly what they say. v0.1's job is to deliver this surface correctly; v0.2 onward extends it.

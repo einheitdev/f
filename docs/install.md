@@ -8,15 +8,15 @@ Every command on this page was run on a real target before the page shipped, and
 
 | | You are here |
 |---|---|
-| **A factory board.** Nothing configured, nothing connected, you are at a console or a serial cable. | [The short path](#the-short-path-a-factory-board) — put the image on it and turn it on. |
-| **A VM or server whose network is already configured** (cloud-init, netplan, NetworkManager), which should keep it. This is the usual cloud install. | [The host path](#the-host-path-a-vm-or-server-that-keeps-its-network) — install the `.deb`; f filters the ports and leaves their addressing alone. |
-| **A Debian box you already have, which f should take over** as a dedicated appliance. Reachable over the network, possibly with an address you care about. | [The long path](#the-long-path-a-box-you-already-have) — install by hand, then provision with `--addressing f`. |
+| **A factory board.** Nothing configured, nothing connected, you are at a console or a serial cable. | [The short path](#the-short-path-a-factory-board): put the image on it and turn it on. |
+| **A VM or server whose network is already configured** (cloud-init, netplan, NetworkManager), which should keep it. This is the usual cloud install. | [The host path](#the-host-path-a-vm-or-server-that-keeps-its-network): install the `.deb`; f filters the ports and leaves their addressing alone. |
+| **A Debian box you already have, which f should take over** as a dedicated appliance. Reachable over the network, possibly with an address you care about. | [The long path](#the-long-path-a-box-you-already-have): install by hand, then provision with `--addressing f`. |
 
 ---
 
 ## What has to be on the box
 
-Not a list to check by hand. `deploy/manifest.yaml` is the enumeration — every file, where it goes, and one sentence saying what breaks without it — and two commands read it:
+Not a list to check by hand. `deploy/manifest.yaml` is the enumeration (every file, where it goes, and one sentence saying what breaks without it), and two commands read it:
 
 ```
 $ f-install list        # what the set is
@@ -32,7 +32,7 @@ There was no such list until recently, and the cost of not having one was this: 
 | 0 | `complete` | everything in scope is present |
 | 1 | `incomplete` | a required item is missing, or is there and will not run |
 | 2 | `degraded` | only optional items are missing, or a file that must **not** be present is |
-| 3 | `indeterminate` | something in scope could not be checked — not the same as nothing being wrong |
+| 3 | `indeterminate` | something in scope could not be checked; not the same as nothing being wrong |
 
 ---
 
@@ -40,7 +40,7 @@ There was no such list until recently, and the cost of not having one was this: 
 
 ### 1. Put the provisioning file on the boot partition
 
-Optional, and skipping it is a real choice rather than a mistake. Without it the box comes up in the safe default shape described in [step 4](#4-what-you-get) — every port pinned to the bus path it was found on (or its MAC, where udev knows no path), all in one zone, each asking for a DHCP address, and a policy that drops what it was not asked for. That box filters and does not route, and the `system.yaml` it writes says so in its own comments.
+Optional, and skipping it is a real choice rather than a mistake. Without it the box comes up in the safe default shape described in [step 4](#4-what-you-get): every port pinned to the bus path it was found on (or its MAC, where udev knows no path), all in one zone, each asking for a DHCP address, and a policy that drops what it was not asked for. That box filters and does not route, and the `system.yaml` it writes says so in its own comments.
 
 With it, the box comes up as the gateway you described. Copy `/usr/share/f/f-provision.yaml.example` to the boot partition as `f-provision.yaml` and edit it:
 
@@ -121,10 +121,10 @@ This transcript is from the rig on 2026-08-15. The `addressing` line, and the re
 Three things about that transcript are load-bearing:
 
 - **`verify install` runs first.** A board missing `f-confd` has no anti-lockout timer, and finding that out during the change that locks you out is too late. A missing required item stops the run before anything is written, and names the item and the unit it breaks.
-- **`start services: 4 unit(s) enabled and running`** is a claim about what systemd reports, not about what `systemctl enable --now` returned. That command exits 0 for a service that started, crashed, and entered auto-restart — and a unit in auto-restart reports `activating`, not `failed`. On the first box this provisioner built, the dashboard had restarted sixty-seven times and every line up to that point said it had started.
+- **`start services: 4 unit(s) enabled and running`** is a claim about what systemd reports, not about what `systemctl enable --now` returned. That command exits 0 for a service that started, crashed, and entered auto-restart, and a unit in auto-restart reports `activating`, not `failed`. On the first box this provisioner built, the dashboard had restarted sixty-seven times and every line up to that point said it had started.
 - **The marker is written last.** If the run stops, `/etc/f/.provisioned` is not written, so the next boot runs it again. A half-provisioned box that skips its own repair is worse than one that retries.
 
-Exit codes: `0` provisioned, `2` provisioned with something degraded (each degraded step is repeated at the end), `1` stopped — with the step it stopped at, and the box left unprovisioned.
+Exit codes: `0` provisioned, `2` provisioned with something degraded (each degraded step is repeated at the end), `1` stopped, with the step it stopped at, and the box left unprovisioned.
 
 ### 3. Check it
 
@@ -144,7 +144,7 @@ $ einheit-f show zones
 
 ### 4. What you get
 
-**With a provisioning file**, a gateway: the uplink zone admits replies to flows the inside started, the box's own client traffic, your management ports and ICMP, and drops the rest. The inside zone delivers to the box first — DHCP by port, the gateway address, the management ports — then drops its own broadcast, then masquerades what is left out of the uplink. That ordering is the policy; it is [the storm-shield ordering](../fwl/examples/storm_shield.fw) and it exists because a testnet's DHCP DISCOVER once got masqueraded onto an office network by a policy that had the two verbs in the wrong place.
+**With a provisioning file**, a gateway: the uplink zone admits replies to flows the inside started, the box's own client traffic, your management ports and ICMP, and drops the rest. The inside zone delivers to the box first (DHCP by port, the gateway address, the management ports), then drops its own broadcast, then masquerades what is left out of the uplink. That ordering is the policy; it is [the storm-shield ordering](../fwl/examples/storm_shield.fw) and it exists because a testnet's DHCP DISCOVER once got masqueraded onto an office network by a policy that had the two verbs in the wrong place.
 
 **Without one**, a filtering box that does not route: every port in zone `mgmt`, each on DHCP, `default drop`, and SSH, HTTPS and ICMP admitted so you can reach it. `/etc/f/system.yaml` says `THIS BOX FILTERS AND DOES NOT ROUTE` in its own header, with what to change.
 
@@ -356,8 +356,8 @@ $ sudo apt install ./build-release/pkg/f-firewall_0.15.0-1_amd64.deb
 
 apt brings in what `f` needs and does not ship. The shared libraries were worked out from the binaries when the package was built; the rest is declared, because nothing can see it from a binary:
 
-- `clang`, `llvm` and `libbpf-dev` — `fwl` emits BPF C and needs clang to turn it into the `.bpf.o` that `fd` loads, and every program it emits includes `<bpf/bpf_helpers.h>`, which only `libbpf-dev` ships. Without them a compile still succeeds and writes a bundle with no objects in it. `f-install verify` names both for exactly that reason, and firstboot refuses a bundle that has a manifest and no `.bpf.o` beside it.
-- `python3-lark`, `python3-click` and `python3-yaml` — `fwl` itself is a private package under `/usr/lib/f/python`, run by `/usr/bin/fwl`; its dependencies are the distribution's. Nothing is installed with pip.
+- `clang`, `llvm` and `libbpf-dev`: `fwl` emits BPF C and needs clang to turn it into the `.bpf.o` that `fd` loads, and every program it emits includes `<bpf/bpf_helpers.h>`, which only `libbpf-dev` ships. Without them a compile still succeeds and writes a bundle with no objects in it. `f-install verify` names both for exactly that reason, and firstboot refuses a bundle that has a manifest and no `.bpf.o` beside it.
+- `python3-lark`, `python3-click` and `python3-yaml`: `fwl` itself is a private package under `/usr/lib/f/python`, run by `/usr/bin/fwl`; its dependencies are the distribution's. Nothing is installed with pip.
 
 `dnsmasq` and `chrony` are recommended, and only needed if a zone binds `dhcp`, `dns` or `ntp`; `f-install verify` reports them as optional with the condition attached. Install them now if you will want them:
 
@@ -381,7 +381,7 @@ A box that had an install from before 2026-11-29 has binaries in `/usr/local/bin
 
 ### 3. Mount bpffs
 
-`fd` pins its maps there, and its unit has `ConditionPathIsMountPoint=/sys/fs/bpf` — so a missing mount is a unit that is *skipped*, which reads as `inactive` in `systemctl` and as nothing at all in the journal.
+`fd` pins its maps there, and its unit has `ConditionPathIsMountPoint=/sys/fs/bpf`, so a missing mount is a unit that is *skipped*, which reads as `inactive` in `systemctl` and as nothing at all in the journal.
 
 ```
 $ sudo mkdir -p /sys/fs/bpf
@@ -400,7 +400,7 @@ $ sudo deploy/f_install.py install --build-dir build-release
 
 It does four things in this order, and the order is the point:
 
-1. **Pre-flight.** Every source the manifest names is checked before anything is written. If a *required* one is missing, nothing is installed at all and the message lists every one of them — you get the whole list once instead of one failure per run.
+1. **Pre-flight.** Every source the manifest names is checked before anything is written. If a *required* one is missing, nothing is installed at all and the message lists every one of them: you get the whole list once instead of one failure per run.
 2. **Install.** Each file is put in place by writing a temporary name beside it and renaming over the destination, so upgrading a box whose daemons are running works. Writing through a running binary gets `ETXTBSY` from the kernel, and the install that hit it stopped in the middle with some of the new binaries in place and some not.
 3. **Report.** Every item, one line, done or not. An item that could not be installed is named and the rest still are.
 4. **Verify.** The same check `f-install verify` runs, straight afterwards, so the install's last word is about the box rather than about itself.
@@ -441,7 +441,7 @@ BINARIES
                      refused outright.
 ```
 
-`WILL NOT RUN` is a separate state from `MISSING`, and you want it: the check runs `ldd` on each installed binary, because the question is not whether the file is there but whether it will start. `fd` once shipped linked against a `libspdlog.so.1.16` that lived in the build tree and was on no list — installed, executable, the right size, and dead at exec with status 127.
+`WILL NOT RUN` is a separate state from `MISSING`, and you want it: the check runs `ldd` on each installed binary, because the question is not whether the file is there but whether it will start. `fd` once shipped linked against a `libspdlog.so.1.16` that lived in the build tree and was on no list: installed, executable, the right size, and dead at exec with status 127.
 
 ### 6. Provision
 
@@ -468,7 +468,7 @@ $ sudo /usr/share/f/firstboot.py --addressing f
 
 That is not caution, it is a measurement. A run over SSH on a box with a static management address wrote `address: dhcp` for the port that address was on, reloaded networkd, and the session died in the middle of the run. The box came back on a different address because a DHCP server happened to exist on that segment; on a bench with no DHCP it would have needed a console.
 
-If you can reach the box another way — a second port, a serial console, a hypervisor — `--force` provisions anyway and says what it is risking. If you are provisioning a box you reach over the port being configured, put a provisioning file on it that gives that port the address it already has.
+If you can reach the box another way (a second port, a serial console, a hypervisor), `--force` provisions anyway and says what it is risking. If you are provisioning a box you reach over the port being configured, put a provisioning file on it that gives that port the address it already has.
 
 The refusal is made only in interactive mode, and only when the run would change a port's address. With `addressing: external` no address changes, so there is nothing to refuse. With `--non-interactive` there is no operator whose session is at risk: whatever ran firstboot (cloud-init, a configuration-management run, an image pipeline) owns that decision.
 
@@ -499,7 +499,7 @@ $ deploy/image/build_image.py --build-dir build-aarch64
 
 (For a container image rather than a board image, see [container.md](container.md).)
 
-It debootstraps a Debian rootfs, installs the packages above into it, and then hands the question of what `f` consists of to the same manifest. It pre-flights *before* debootstrap — half an hour of bootstrapping followed by "f-confd is missing" is the same defect this whole page exists to remove, only slower — and it verifies the staged rootfs before it writes the archive, so an image that is missing something never becomes a board that is.
+It debootstraps a Debian rootfs, installs the packages above into it, and then hands the question of what `f` consists of to the same manifest. It pre-flights *before* debootstrap (half an hour of bootstrapping followed by "f-confd is missing" is the same defect this whole page exists to remove, only slower), and it verifies the staged rootfs before it writes the archive, so an image that is missing something never becomes a board that is.
 
 **This one has not been walked.** There is no aarch64 board on this bench at the moment, so the script's logic is exercised only by the same manifest and staging code that the rest of this page uses on x86-64. Treat the debootstrap and chroot steps as unproven.
 
@@ -510,11 +510,11 @@ It debootstraps a Debian rootfs, installs the packages above into it, and then h
 | symptom | look at |
 |---|---|
 | `fd.service` is `inactive` and the journal is empty | bpffs is not mounted; the unit was skipped, not started |
-| `fd` exits 127 | `f-install verify` — a shared library it needs is not on the box |
-| a unit is `activating` and never `active` | `systemctl show <unit> -p NRestarts` — it is flapping, not starting |
+| `fd` exits 127 | `f-install verify`: a shared library it needs is not on the box |
+| a unit is `activating` and never `active` | `systemctl show <unit> -p NRestarts`: it is flapping, not starting |
 | `fwl` raises `FileNotFoundError` on `grammar.lark` | the compiler was installed from a wheel built outside a git checkout (a release's wheel is not one); reinstall from the release's wheel or a current build |
 | firstboot stopped | `/var/lib/f/firstboot.json` has every step and its outcome |
-| f took over a host's network you meant it to leave alone | `einheit-f show system` — the `addressing:` line. A hand-written `system.yaml` without `addressing: external` is f's. |
-| the box is provisioned and filters nothing | `einheit-f show zones` — check the `ATTACHED` column |
+| f took over a host's network you meant it to leave alone | `einheit-f show system`: the `addressing:` line. A hand-written `system.yaml` without `addressing: external` is f's. |
+| the box is provisioned and filters nothing | `einheit-f show zones`: check the `ATTACHED` column |
 
 [recovery.md](recovery.md) is the page for a box that was working and stopped.

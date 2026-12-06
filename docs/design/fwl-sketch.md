@@ -1,4 +1,4 @@
-> **SUPERSEDED — April 2026 design sketch, kept for its reasoning.**
+> **SUPERSEDED: April 2026 design sketch, kept for its reasoning.**
 >
 > This is the document that argued FWL into existence, and the motivation section still reads true. The surface it describes does not.
 >
@@ -6,7 +6,7 @@
 >
 > For the language as shipped, read [`docs/FWL_V04_SPEC.md`](../FWL_V04_SPEC.md). For using it, [`docs/fwl/`](../fwl/). For the compiler's internals, [`fwl/README.md`](../../fwl/README.md).
 
-# FWL — Firewall Language
+# FWL: Firewall Language
 
 A Python-syntax domain-specific language that compiles to eBPF/XDP
 programs.  Absorbs the complexity of BPF C programming while
@@ -14,7 +14,7 @@ preserving full escape-hatch access to raw C when needed.
 
 ## Motivation
 
-eBPF/XDP is a programmable kernel runtime — Turing-complete packet
+eBPF/XDP is a programmable kernel runtime: Turing-complete packet
 processing at line rate.  But writing BPF C is painful:
 
 - Manual bounds checks on every packet field access (verifier rejects
@@ -24,10 +24,10 @@ processing at line rate.  But writing BPF C is painful:
 - 512-byte stack limit, manual spills to maps
 - Verifier complexity limit on deeply nested code
 - Inline protocol header definitions (can't use libc)
-- No abstractions — every program re-implements the same parse chain
+- No abstractions: every program re-implements the same parse chain
 
 Meanwhile, `pf` (OpenBSD/FreeBSD) gives users a 20-line config file
-that just works — but can't do custom protocol parsing, per-flow
+that just works, but can't do custom protocol parsing, per-flow
 state machines, or any logic beyond match/action rules.
 
 FWL sits between these extremes: pf's accessibility as the floor,
@@ -54,7 +54,7 @@ The core analogy is GPU shaders:
 
 ## Three Tiers
 
-### Tier 1 — Declarative Rules
+### Tier 1: Declarative Rules
 
 Plain-text firewall rules.  No programming knowledge required.
 The compiler turns each rule into a BPF map entry that the
@@ -76,9 +76,9 @@ default drop
 What the compiler does:
 - Parses rules into `RuleKey`/`RuleValue` structs.
 - Emits a config blob that `fd` loads via `kApplyConfig`.
-- No BPF C generated — rules go directly into existing maps.
+- No BPF C generated: rules go directly into existing maps.
 
-### Tier 2 — Programmable Logic
+### Tier 2: Programmable Logic
 
 Python-syntax hooks with control flow, built-in functions, and
 composable pipeline stages.
@@ -121,7 +121,7 @@ What the compiler does:
 - `conntrack(pkt)` → tail-calls into the pre-built conntrack
   BPF program.
 
-### Tier 3 — Raw C Escape Hatch
+### Tier 3: Raw C Escape Hatch
 
 For when the DSL isn't enough.  Drop into C for custom protocol
 parsing, payload inspection, or anything the language doesn't
@@ -312,7 +312,7 @@ early reject), TC is the fragment shader (full processing).
 ## Compiler Implementation
 
 The compiler is written in Python.  It's a transpiler that runs
-once at config time, not per-packet — performance is irrelevant.
+once at config time, not per-packet, so performance is irrelevant.
 
 ### Parser
 
@@ -337,22 +337,22 @@ ASTNode
 
 ### Semantic passes
 
-1. **Field resolution** — walk all `FieldAccess` nodes, build
+1. **Field resolution**: walk all `FieldAccess` nodes, build
    the set of protocol layers needed.  `{pkt.dst_port}` →
    needs Ethernet, IP, TCP/UDP.
 
-2. **Protocol guard checking** — verify every `FieldAccess` is
+2. **Protocol guard checking**: verify every `FieldAccess` is
    inside an appropriate protocol guard (`if pkt.proto == tcp`
    before accessing `pkt.tcp.syn`).
 
-3. **Stack estimation** — sum local variable sizes.  If > 512
+3. **Stack estimation**: sum local variable sizes.  If > 512
    bytes, insert spills to a per-CPU array map.
 
-4. **Complexity estimation** — count branch paths.  If over the
+4. **Complexity estimation**: count branch paths.  If over the
    verifier limit (~1M instructions), split into tail-call
    stages.
 
-5. **Map allocation** — collect all maps needed (rule tables,
+5. **Map allocation**: collect all maps needed (rule tables,
    counters, rate limiters, geoip, conntrack, prog arrays).
    Assign map names and counter indices.
 
@@ -548,24 +548,24 @@ sync:
 ### Auth
 
 Git sources support:
-- **SSH key** — stored in `fd` config, used for `git clone`.
-- **HTTPS + token** — for GitHub/GitLab API access.
-- **Local path** — `file:///etc/f/rules.fw`, no auth needed.
+- **SSH key**: stored in `fd` config, used for `git clone`.
+- **HTTPS + token**: for GitHub/GitLab API access.
+- **Local path**: `file:///etc/f/rules.fw`, no auth needed.
   `fd` watches with inotify for auto-reload.
 
 ### Safety model
 
-1. **Diff before apply** — UI shows what changed (rules added/
+1. **Diff before apply**: UI shows what changed (rules added/
    removed, stages modified) before deploying.
-2. **BPF_PROG_TEST_RUN** — compile and run against test packets
+2. **BPF_PROG_TEST_RUN**: compile and run against test packets
    from the repo's `tests/` dir.  Reject if any test fails.
-3. **Atomic rollback** — every deployment records the previous
+3. **Atomic rollback**: every deployment records the previous
    state.  One-click revert via A/B table swap (rules) or
    prog array slot swap (stages).
-4. **Canary deploy** — attach new program to one interface first,
+4. **Canary deploy**: attach new program to one interface first,
    watch error counters for N seconds, then roll out to all
    interfaces.
-5. **Commit pinning** — lock a source to a specific commit SHA
+5. **Commit pinning**: lock a source to a specific commit SHA
    or tag.  Auto-sync pulls but won't deploy past the pin.
 
 ### Multi-source composition
@@ -586,7 +586,7 @@ deploy until resolved.
 ## Mesh Control Plane
 
 Every node in the fleet runs `fd`.  Nodes peer directly over
-ZMQ, sharing JSON state.  No central controller — log into any
+ZMQ, sharing JSON state.  No central controller: log into any
 node's UI, see the entire mesh, apply changes, they propagate.
 
 ### Architecture
@@ -710,7 +710,7 @@ Layer 2 │ app-a   │ │ app-b   │        ← apply last
 ```
 
 Outer layers fail safe.  If edge-a NACKs, nothing behind it
-is touched.  The damage from a bad rule is zero — it only
+is touched.  The damage from a bad rule is zero: it only
 ever hit one node's standby table.
 
 Propagation with self-test at each hop:
@@ -907,9 +907,9 @@ counters, interfaces) for that specific `fd`.
 | Terraform for firewall rules | `fctl deploy` in CI, mesh propagates |
 | PagerDuty alert → SSH → add rule | UI on any node, or `fctl block`, instant fleet-wide |
 
-## Mesh Security — Self-Describing Rules
+## Mesh Security: Self-Describing Rules
 
-The mesh's own security policy is written in FWL — the same
+The mesh's own security policy is written in FWL, the same
 language used for packet filtering.  The firewall secures
 itself.
 
@@ -1012,8 +1012,8 @@ All three layers stack.  A compromised node can't escalate:
 |---|---|
 | Root on one node | Modify local XDP only. Can't publish unsigned changes to mesh. Mesh detects state divergence, alerts, auto-isolates |
 | Stolen node mTLS cert | Join mesh as a peer, read state. Can't sign changes (no operator key). Mesh sees unknown peer, `@mesh` rules reject unsigned messages |
-| Stolen operator key | Full control (game over — same as any system). Mitigate with key rotation, HSM, short-lived certs |
-| Network position (MITM) | Nothing — mTLS on all ZMQ connections |
+| Stolen operator key | Full control (game over, same as any system). Mitigate with key rotation, HSM, short-lived certs |
+| Network position (MITM) | Nothing: mTLS on all ZMQ connections |
 
 ### State divergence detection
 
@@ -1036,8 +1036,8 @@ in FWL:
 | Posture | mesh.fw |
 |---|---|
 | Single box, no mesh | Don't configure `mesh:` in fd.yaml. Done |
-| Flat mesh, everyone can push | `@mesh def policy(msg): allow` — 1 line |
-| Signed-only propagation | Add `if not msg.signed: drop` — 2 lines |
+| Flat mesh, everyone can push | `@mesh def policy(msg): allow` (1 line) |
+| Signed-only propagation | Add `if not msg.signed: drop` (2 lines) |
 | Full layered topology with signing + roles + canary | ~20 lines (the full example above) |
 | Air-gapped, git-only deploy | Disable ZMQ mesh, each node pulls from git on a timer. No node-to-node traffic at all |
 
@@ -1124,7 +1124,7 @@ Agent monitors /api/v1/counters on the mesh
 ### FWL is the key enabler
 
 The reason this works is FWL, not the mesh or the API.  An
-agent that has to write BPF C will produce bugs — wrong bounds
+agent that has to write BPF C will produce bugs: wrong bounds
 checks, padding mismatches, byte-order errors.  An agent that
 writes FWL gets:
 
@@ -1137,7 +1137,7 @@ writes FWL gets:
 The language is simple enough that an agent can produce
 correct policy on the first try, and the compiler catches
 the rest.  Same reason humans benefit from FWL over C, but
-amplified — agents make more mechanical errors and fewer
+amplified: agents make more mechanical errors and fewer
 conceptual errors.
 
 ### Infrastructure as conversation
@@ -1162,15 +1162,15 @@ version.  Nothing is opaque.
 
 ## Future Directions
 
-- **LSP server** — syntax highlighting, autocomplete, hover
+- **LSP server**: syntax highlighting, autocomplete, hover
   docs for `pkt` fields.  The parser already has full type
   info.
-- **Live reload** — `fwl watch firewall.fw` recompiles on save
+- **Live reload**: `fwl watch firewall.fw` recompiles on save
   and signals `fd` to hot-swap via `freplace`.
-- **Testing** — `fwl test firewall.fw` runs the generated BPF
+- **Testing**: `fwl test firewall.fw` runs the generated BPF
   program against crafted packets using `BPF_PROG_RUN`, no
   root required.
-- **Visualization** — `fwl graph firewall.fw` emits a pipeline
+- **Visualization**: `fwl graph firewall.fw` emits a pipeline
   diagram (Graphviz DOT) showing stages, maps, and data flow.
-- **Import system** — `from fwl.stdlib import syn_proxy` pulls
+- **Import system**: `from fwl.stdlib import syn_proxy` pulls
   in pre-built BPF libraries as pipeline stages.
