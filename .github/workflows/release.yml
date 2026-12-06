@@ -135,3 +135,26 @@ jobs:
             # an image's digest is its multi-platform index.
             cosign sign --yes "$ref"
           done
+
+  # einheit.dev (einheitdev/site) documents the latest release: ask it
+  # to rebuild now. GITHUB_TOKEN cannot reach another repository, so
+  # this needs SITE_DISPATCH_TOKEN, a fine-grained token for
+  # einheitdev/site with Contents: read and write. Without it the site
+  # still catches up within six hours (its schedule).
+  site:
+    runs-on: ubuntu-24.04
+    needs: sign
+    steps:
+      - name: Rebuild einheit.dev
+        env:
+          GH_TOKEN: ${{ secrets.SITE_DISPATCH_TOKEN }}
+        run: |
+          set -eu
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::notice::SITE_DISPATCH_TOKEN is not set: einheit.dev" \
+              "picks up $GITHUB_REF_NAME at its next scheduled check"
+            exit 0
+          fi
+          gh api -X POST repos/einheitdev/site/dispatches \
+            -f event_type=f-release \
+            -f "client_payload[tag]=$GITHUB_REF_NAME"

@@ -9,13 +9,14 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 ### Added
 
 - Releases sign the images and the Helm chart with cosign keyless from the release workflow ([docs/security.md](docs/security.md#verifying-a-release)); Artifact Hub shows the chart as signed.
-- `brand/`: einheit's logo, icon and favicons, generated from outlines by `brand/logo.py`: the hand-drawn wordmark (traced from its prototype by `brand/trace.py`) and the f in IBM Plex Serif, with the font's licence. The Helm chart's icon is the new icon.
+- einheit's logo, icon and favicons, generated from outlines: the hand-drawn wordmark and the f in IBM Plex Serif, in [einheitdev/site](https://github.com/einheitdev/site)'s `brand/`. The Helm chart's icon is the new icon.
 
 ### Changed
 
 - The benchmark charts in einheit's paper-and-ink identity, IBM Plex, f in the red: each drawn light (`docs/img/<name>.png`) and dark (`<name>-dark.png`), and the README, the docs, the blog and einheit.dev show the one matching the reader's theme.
 - The website in einheit's identity: a new home page, a page for the Kubernetes CNI (`/kubernetes/`) and one for the firewall (`/firewall/`), a navbar and footer of its own, and the docs, blog, benchmarks and install page restyled; light and dark follow the visitor's system setting. The fonts (IBM Plex) are served from the site itself, not from Google Fonts.
 - einheit.dev is roomier (more space, lighter headlines, fewer boxes) and has moving illustrations of its own: slowly rotating fields of packets, and "How it reads" scenes that act out FWL from the guide with the deciding line lit, on the home, Kubernetes and firewall pages.
+- The website moved to its own repository, [einheitdev/site](https://github.com/einheitdev/site), with `site/`, `brand/` and the scripts that build it (`ci/site_docs.py`, `ci/apt_repo.py`), and einheit.dev now documents the latest release instead of `master`. f no longer knows about the site: `docs/img/make_charts.py` reads its fonts from `docs/img/fonts/` and no longer writes the blog's copies of a chart, and the release workflow asks the site to rebuild when its `SITE_DISPATCH_TOKEN` secret is set.
 
 ## [0.15.1] - 2026-12-06
 

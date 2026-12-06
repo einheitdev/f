@@ -25,11 +25,5 @@ __pycache__/
 .venv/
 .pytest_cache/
 
-# The website's dependencies and output (site/.gitignore has the rest).
-site/node_modules/
-site/build/
-site/.docusaurus/
-site/.generated/
-
 # Local agent notes, not part of the repository.
 CLAUDE.md

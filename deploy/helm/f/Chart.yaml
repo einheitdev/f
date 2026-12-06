@@ -13,9 +13,9 @@ appVersion: "0.16.0-dev"
 home: https://einheit.dev
 sources:
   - https://github.com/einheitdev/f
-# The icon, from brand/ (brand/README.md); the same file is served at
-# https://einheit.dev/img/logo-icon.svg once the site is live.
-icon: https://raw.githubusercontent.com/einheitdev/f/master/brand/out/icon-light.svg
+# The icon, from einheitdev/site's brand/ (its brand/README.md); the
+# same file is served at https://einheit.dev/img/logo-icon.svg.
+icon: https://raw.githubusercontent.com/einheitdev/site/main/brand/out/icon-light.svg
 keywords: [cni, ebpf, networkpolicy, firewall, wireguard, kube-proxy]
 # Artifact Hub's metadata (artifacthub.io/docs/topics/annotations/helm/).
 # The image tags and the vX.Y.Z in the links name a published release:
