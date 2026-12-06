@@ -48,6 +48,7 @@ It runs every job below, two clusters at a time (`-j`). Do not run four: with fo
 | `upgrade`, `upgrade-wg` | `kind_upgrade.py`: the rolling upgrade from the previous release, natively and with WireGuard |
 | `firewall` | `kind_firewall.py`: the FirewallPolicy regressions fixed in 0.12.0 |
 | `lbpool` | `kind_lbpool.py`: a LoadBalancerPool on kind's own network with no MetalLB: addresses given and freed, reached from a container that is no node (ARP and neighbour discovery answered), `Local`, and failover when the announcer's pod is deleted and when its node is killed, timed |
+| `ingress` | `kind_ingress.py`: ingress-nginx and Envoy Gateway installed from their releases' manifests, each behind a LoadBalancer address from f's pool and reached from a container that is no node: routing over HTTP and HTTPS, the client's address under `Local` and `Cluster`, node ports, source ranges, the admission webhook, the host network, the NetworkPolicies, FQDNPolicy and FirewallPolicies of `deploy/examples/ingress`, Gateway API TCP, TLS and UDP routes, and rolling restarts of the controller and of f under load ([ingress.md](ingress.md)) |
 | `quickstart` | `kind_quickstart.py`: [quickstart-kind.md](quickstart-kind.md) as written |
 
 The rest of this section is each new check on its own, as the driver runs it.
@@ -72,6 +73,16 @@ tests/e2e/kind_firewall.py --kind KIND --kubectl KUBECTL \
 ```
 
 A host FirewallPolicy whose uplink block allows established flows first must not open a pod to clients outside the cluster that its deny-all NetworkPolicy refuses, and the documented `ssh-guard` (read from [kubernetes.md](kubernetes.md#firewallpolicy-policy-written-in-fwl)) must ban a client on the SSH pod's own node as it bans one on another node ([RELEASE_v0.12.0.md](RELEASE_v0.12.0.md), "Security fix"). `--release 0.11.0` runs the same against a released version: 0.11.0 fails checks 3 (the bypass) and 5 (the same-node client never banned), which shows the script still sees what it is for.
+
+### Ingress controllers on f
+
+```sh
+tests/e2e/kind_ingress.py --kind KIND --kubectl KUBECTL \
+  --image docker.io/library/f:XYZrc \
+  --compiler-image docker.io/library/f-compiler:XYZrc --delete
+```
+
+ingress-nginx and Envoy Gateway at the versions the script pins (`INGRESS_NGINX`, `ENVOY_GATEWAY`), each installed from its release's manifest, which the script downloads once into `--cache` (default `<work>/manifests`) and checks against a digest. The nodes pull the controllers' images, and the load generator (fortio) is pulled by docker, so this job needs the network. It takes about ten minutes, two of them the nodes pulling ingress-nginx's image and three the two rolling restarts under load; Envoy Gateway's part is about one. It fails if a controller's Service gets no address from the pool, if a route does not reach its backend from outside the cluster, if the backend is not told the client's address under `externalTrafficPolicy: Local`, if the example NetworkPolicies break the controller or its webhook or let a bystander through, if a guard FirewallPolicy does not ban a source that opens forty connections at once (or bans one that opens eight), or if more than 1% of the requests sent during the controller's rolling restart, or more than 0.1% of those sent during f's, fail. `--kube-proxy` keeps kube-proxy, `--encryption wireguard` encrypts between the nodes, `--skip-envoy` runs ingress-nginx alone. When a controller's version is raised, raise the pin and the digest in the script and the versions in [ingress.md](ingress.md#verified) together.
 
 ### The quickstart as written
 

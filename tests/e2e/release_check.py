@@ -21,6 +21,9 @@ when every job passed.
   firewall   kind_firewall.py
   lbpool     kind_lbpool.py: f's own LoadBalancer addresses, announced
              on kind's network, with failover timed
+  ingress    kind_ingress.py: ingress-nginx and Envoy Gateway behind
+             addresses of f's own, with the NetworkPolicies and
+             FirewallPolicies of deploy/examples/ingress
   quickstart kind_quickstart.py: docs/quickstart-kind.md as written,
              with the images standing in for the release's
 
@@ -81,6 +84,7 @@ SCRIPTS = {
   "ops-wg": ("kind_ops.py", ["--encryption", "wireguard"]),
   "firewall": ("kind_firewall.py", []),
   "lbpool": ("kind_lbpool.py", []),
+  "ingress": ("kind_ingress.py", []),
 }
 
 HELM_SCRIPTS = {
