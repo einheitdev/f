@@ -1,5 +1,6 @@
-"""brand/logo.py: the outputs are valid SVG, the icon's f is centred,
-and the website's copies are the current outputs."""
+"""brand/logo.py: the outputs are valid SVG, the f's crossbar is level
+with the t's, the icon's f is centred, and the website's copies are the
+current outputs."""
 import filecmp
 import io
 import pathlib
@@ -8,7 +9,7 @@ import xml.etree.ElementTree as ET
 
 import pytest
 
-pytest.importorskip("uharfbuzz")
+pytest.importorskip("numpy")
 
 from fontTools.pens.boundsPen import BoundsPen  # noqa: E402
 from fontTools.svgLib.path import parse_path  # noqa: E402
@@ -17,13 +18,11 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import logo  # noqa: E402
 
 NS = "{http://www.w3.org/2000/svg}"
-SCRIPT = logo.HERE / "fonts" / "DancingScript-Bold.otf"
-SERIF = logo.HERE / "fonts" / "IBMPlexSerif-SemiBoldItalic.ttf"
 
 @pytest.fixture(scope="module", name="outputs")
 def fixture_outputs():
   """Every SVG the script makes, as {name: text}."""
-  return logo.svgs(SCRIPT, SERIF)
+  return logo.svgs()
 
 def path_bounds(d):
   """The (xmin, ymin, xmax, ymax) of SVG path data."""
@@ -53,6 +52,36 @@ def test_every_output_is_valid_svg(outputs):
     assert paths, name
     for p in paths:
       assert path_bounds(p.get("d")) is not None, name
+
+def contours_of(d):
+  """The contours of SVG path data."""
+  rec = logo.RecordingPen()
+  parse_path(d, rec)
+  return logo.split(rec)
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_the_crossbars_are_level(outputs, theme):
+  """In the lockup as drawn, the centre of the f's crossbar is level
+  with the centre of the t's to within half a pixel at its size."""
+  root = ET.fromstring(outputs[f"lockup-{theme}.svg"])
+  word, f = (contours_of(p.get("d")) for p in root.findall(NS + "path"))
+  px = float(root.get("width")) / float(root.get("viewBox").split()[2])
+  t_y = logo.t_bar(word)
+  f_y = logo.bar_centre(f)
+  assert abs(t_y - f_y) * px <= 0.5
+  # And measured at 4x the drawn size too, a quarter pixel.
+  assert abs(t_y - f_y) <= 1 / logo.RASTER
+
+def test_the_f_follows_the_wordmark(outputs):
+  """F_SIZE of the wordmark's height, F_GAP ems after it."""
+  word = logo.wordmark()
+  wb = logo.bounds(word)
+  size = (wb[3] - wb[1]) * logo.F_SIZE
+  f = logo.lockup_f(logo.SERIF, word)
+  origin = logo.the_f(logo.SERIF, 0, 0, size)
+  dx = logo.bounds(f)[0] - logo.bounds(origin)[0]
+  assert dx == pytest.approx(wb[2] + logo.F_GAP * size, abs=0.01)
+  assert "lockup-light.svg" in outputs
 
 def test_the_lockup_is_inside_its_view_box(outputs):
   """Nothing of the wordmark or the f is cut off."""

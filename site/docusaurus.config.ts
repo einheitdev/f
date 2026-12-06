@@ -212,7 +212,7 @@ const config: Config = {
         alt: 'einheit f',
         src: 'img/logo-lockup-light.svg',
         srcDark: 'img/logo-lockup-dark.svg',
-        width: 100,
+        width: 116,
         height: 32,
       },
       items: [

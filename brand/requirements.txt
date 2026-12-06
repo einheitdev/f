@@ -1,5 +1,7 @@
 # brand/logo.py and its test.
 fonttools>=4.50
-uharfbuzz>=0.40
+numpy>=1.26
 pillow>=11
 pytest
+# brand/trace.py only (tracing the prototype again), and its test.
+potracer>=0.0.4

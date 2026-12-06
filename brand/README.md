@@ -1,9 +1,9 @@
 # einheit brand
 
-einheit's logo, icon and favicons, generated from font outlines by [logo.py](logo.py). Every output is outlines only: nothing needs the fonts installed to display it.
+einheit's logo, icon and favicons, generated from outlines by [logo.py](logo.py). Every output is outlines only: nothing needs a font installed to display it.
 
-- **Wordmark**: "einheit" in Dancing Script Bold, with the font's own i-dots, shaped by HarfBuzz.
-- **Lockup**: the wordmark and the f, IBM Plex Serif SemiBold Italic, in signal red.
+- **Wordmark**: "einheit", drawn by hand. The prototype is [source/einheit-prototype.jpg](source/einheit-prototype.jpg) (light letters on black); [trace.py](trace.py) traces it into [source/wordmark.svg](source/wordmark.svg), which `logo.py` reads.
+- **Lockup**: the wordmark and the f, IBM Plex Serif SemiBold Italic, in signal red. The f is 150/140 of the wordmark's height, its origin 0.165 em after the wordmark's right edge (`F_SIZE`, `F_GAP`), and its baseline is set so the centre of its crossbar is level with the centre of the t's crossbar. Both are measured from the rasterised outlines (`bar_centre()`: the band of rows at least 0.8 as wide as the widest, the t's taken at its right end, past the stem), so a redrawn wordmark realigns by itself; the test checks they agree within half a pixel.
 - **Icon**: the f, centred by its outline's box, on a red square with an 8.6% corner radius.
 
 ## Colours
@@ -27,7 +27,9 @@ The website's full palette and type are in [site/src/css/custom.css](../site/src
 | `out/favicon.ico` | 16, 32 and 48 px |
 | `out/favicon-16.png`, `out/favicon-32.png`, `out/icon-192.png`, `out/icon-512.png` | PNG icons |
 | `out/apple-touch-icon.png` | 180 px, square |
-| `fonts/` | the two fonts, each with its licence |
+| `source/einheit-prototype.jpg` | the hand-made prototype of the wordmark |
+| `source/wordmark.svg` | its trace, the wordmark's outlines |
+| `fonts/` | IBM Plex Serif SemiBold Italic, for the f, with its licence |
 
 `logo.py` also copies the files the website uses into `site/static/img/` (named in `SITE_FILES`). The Helm chart's icon (`deploy/helm/f/Chart.yaml`) is `out/icon-light.svg` on `master`.
 
@@ -44,8 +46,14 @@ python3 -m venv /tmp/brand-venv
 
 Run from the repository's root. It rewrites `out/` and the website's copies; commit both. The test fails when either is stale, so a change to `logo.py` without a rebuild does not pass.
 
-To redraw the wordmark, change `wordmark()` (or point `--script` at another font: `python logo.py --help`) and rebuild. The lockup places the f from the wordmark's outline box, so a new wordmark keeps the f's size and spacing. A hand-drawn wordmark as an SVG can replace `wordmark()`'s contours with the paths read by `fontTools.svgLib.path.parse_path`.
+Tracing is a separate step, so that building does not need potrace: only when the prototype changes, run
+
+```
+/tmp/brand-venv/bin/python brand/trace.py
+```
+
+which rewrites `source/wordmark.svg` from `source/einheit-prototype.jpg` (`--threshold` and `--scale` tune it), then rebuild with `logo.py` and commit all three. A wordmark drawn as an SVG can replace `source/wordmark.svg` directly (or be named with `logo.py --wordmark`): every path in it is read, in its own units, and the f is placed and aligned from its outlines.
 
 ## Licences
 
-The logo is einheit's. The fonts are under the SIL Open Font License 1.1, which allows redistributing them with the licence: Dancing Script ([fonts/DANCING-OFL.txt](fonts/DANCING-OFL.txt)) and IBM Plex Serif ([fonts/PLEX-OFL.txt](fonts/PLEX-OFL.txt)). The outlines in `out/` are drawn from them.
+The logo and the wordmark's prototype are einheit's. IBM Plex Serif is under the SIL Open Font License 1.1, which allows redistributing it with the licence ([fonts/PLEX-OFL.txt](fonts/PLEX-OFL.txt)); the f's outlines in `out/` are drawn from it.

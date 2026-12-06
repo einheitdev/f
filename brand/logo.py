@@ -1,9 +1,11 @@
-"""Builds einheit's logo, icon and favicons from the fonts' outlines.
+"""Builds einheit's logo, icon and favicons from outlines.
 
-The wordmark is "einheit" shaped by HarfBuzz in Dancing Script Bold,
-with the font's own i-dots; the f is IBM Plex Serif SemiBold Italic.
-Both fonts are SIL OFL 1.1 and live in fonts/ beside this file. Every
-output is outlines: nothing needs the fonts to display it.
+The wordmark is "einheit" as drawn by hand: source/wordmark.svg, traced
+from the prototype by trace.py. The f is IBM Plex Serif SemiBold Italic
+(SIL OFL 1.1, in fonts/ beside this file), placed so that the centre of
+its crossbar is level with the centre of the t's, both measured from
+the rasterised outlines, so a redrawn wordmark realigns by itself.
+Every output is outlines: nothing needs the font to display it.
 
   python3 brand/logo.py
 
@@ -12,7 +14,9 @@ site/static/img/. brand/README.md has the setup.
 """
 import argparse
 import io
+import math
 import pathlib
+import re
 import shutil
 import subprocess
 
@@ -20,10 +24,13 @@ from fontTools.pens.boundsPen import BoundsPen
 from fontTools.pens.recordingPen import RecordingPen
 from fontTools.pens.svgPathPen import SVGPathPen
 from fontTools.pens.transformPen import TransformPen
+from fontTools.svgLib.path import parse_path
 from fontTools.ttLib import TTFont
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parent
+WORDMARK = HERE / "source" / "wordmark.svg"
+SERIF = HERE / "fonts" / "IBMPlexSerif-SemiBoldItalic.ttf"
 
 INK = "#111111"
 PAPER = "#f2f1ec"
@@ -36,6 +43,17 @@ ICON_SIDE = 512
 ICON_RADIUS = 44
 # How much of the icon's height the f's outline takes.
 ICON_FILL = 0.70
+
+# The f's size against the wordmark's height, and its origin's distance
+# after the wordmark's right edge, in ems of the f.
+F_SIZE = 150 / 140
+F_GAP = 0.145 + 0.02
+
+# Where the t's crossbar is measured: its right end, past the stem, as
+# fractions of the wordmark's width in from its right edge.
+T_BAR = (0.10, 0.0045)
+# Pixels per unit of the outlines when a crossbar is measured.
+RASTER = 4
 
 # (file name, pixel size, corner radius of 512) of the PNG favicons.
 # The apple-touch icon is square: iOS rounds its corners itself.
@@ -87,22 +105,6 @@ class Contour:
     self.replay(TransformPen(rec, transform))
     return Contour(rec.value)
 
-def shape(path, text):
-  """Returns (font, [(glyph name, x, y)]) for text shaped in a font."""
-  import uharfbuzz as hb  # pylint: disable=import-outside-toplevel
-  font = hb.Font(hb.Face(hb.Blob.from_file_path(str(path))))
-  buf = hb.Buffer()
-  buf.add_str(text)
-  buf.guess_segment_properties()
-  hb.shape(font, buf, {})
-  tt = TTFont(str(path))
-  order = tt.getGlyphOrder()
-  out, x = [], 0
-  for info, pos in zip(buf.glyph_infos, buf.glyph_positions):
-    out.append((order[info.codepoint], x + pos.x_offset, pos.y_offset))
-    x += pos.x_advance
-  return tt, out
-
 def contours(tt, name, dx, dy, scale):
   """Returns a glyph's contours, scaled and moved.
 
@@ -111,15 +113,7 @@ def contours(tt, name, dx, dy, scale):
   rec = RecordingPen()
   tt.getGlyphSet()[name].draw(
       TransformPen(rec, (scale, 0, 0, -scale, dx, dy)))
-  parts, cur = [], []
-  for op, args in rec.value:
-    cur.append((op, args))
-    if op in ("closePath", "endPath"):
-      parts.append(Contour(cur))
-      cur = []
-  if cur:
-    parts.append(Contour(cur))
-  return parts
+  return split(rec)
 
 def bounds(parts):
   """Returns (xmin, ymin, xmax, ymax) of contours."""
@@ -135,14 +129,24 @@ def path_d(parts):
     part.replay(pen)
   return pen.getCommands()
 
-def wordmark(script, size=100.0):
-  """Returns the contours of "einheit" in the script font."""
-  tt, glyphs = shape(script, "einheit")
-  scale = size / tt["head"].unitsPerEm
-  out = []
-  for name, x, y in glyphs:
-    out.extend(contours(tt, name, x * scale, -y * scale, scale))
-  return out
+def split(rec):
+  """Returns recorded pen commands as one Contour per closed contour."""
+  parts, cur = [], []
+  for op, args in rec.value:
+    cur.append((op, args))
+    if op in ("closePath", "endPath"):
+      parts.append(Contour(cur))
+      cur = []
+  if cur:
+    parts.append(Contour(cur))
+  return parts
+
+def wordmark(path=WORDMARK):
+  """Returns the contours of the wordmark SVG's paths, in its units."""
+  rec = RecordingPen()
+  for d in re.findall(r'\sd="([^"]+)"', pathlib.Path(path).read_text()):
+    parse_path(d, rec)
+  return split(rec)
 
 def the_f(serif, origin_x, baseline, size):
   """Returns the f's contours, its origin at (origin_x, baseline)."""
@@ -152,13 +156,15 @@ def the_f(serif, origin_x, baseline, size):
                   size / tt["head"].unitsPerEm)
 
 def svg(view, paths, width=None):
-  """Returns an SVG document of (contours, fill) in a view box."""
+  """Returns an SVG document of (contours, fill[, fill rule]) in a box."""
   x0, y0, x1, y1 = view
   vw, vh = x1 - x0, y1 - y0
   size = (f' width="{width}" height="{width * vh / vw:.1f}"'
           if width else "")
-  body = "".join(f'<path fill="{fill}" d="{path_d(parts)}"/>'
-                 for parts, fill in paths)
+  body = "".join(
+      f'<path fill="{p[1]}"'
+      + (f' fill-rule="{p[2]}"' if len(p) > 2 else "")
+      + f' d="{path_d(p[0])}"/>' for p in paths)
   return (f'<svg xmlns="http://www.w3.org/2000/svg" '
           f'viewBox="{number(x0)} {number(y0)} {number(vw)} '
           f'{number(vh)}"{size}>{body}</svg>\n')
@@ -167,21 +173,55 @@ def pad(box, by):
   """Returns box grown by `by` on every side."""
   return (box[0] - by, box[1] - by, box[2] + by, box[3] + by)
 
-def lockup_f(serif, word_box, dx=0.05, dy=0.06):
+def mask(parts, run=subprocess.run):
+  """Returns (alpha mask, box) of contours rasterised at RASTER px/unit.
+
+  The mask is a boolean array, True inside the outlines; box is the
+  (xmin, ymin) of its top left corner, in units.
+  """
+  import numpy as np  # pylint: disable=import-outside-toplevel
+  from PIL import Image  # pylint: disable=import-outside-toplevel
+  x0, y0, x1, y1 = bounds(parts)
+  w = math.ceil((x1 - x0) * RASTER)
+  h = math.ceil((y1 - y0) * RASTER)
+  doc = svg((x0, y0, x0 + w / RASTER, y0 + h / RASTER),
+            [(parts, "#000", "evenodd")])
+  png = run(["rsvg-convert", "-w", str(w), "-h", str(h)],
+            input=doc.encode(), check=True, capture_output=True).stdout
+  alpha = np.asarray(Image.open(io.BytesIO(png)).convert("RGBA"))[:, :, 3]
+  return alpha > 128, (x0, y0)
+
+def bar_centre(parts, x_from=None, x_to=None, run=subprocess.run):
+  """Returns the y of the centre of a crossbar of contours, in units.
+
+  The crossbar is the band of rows, between x_from and x_to (units;
+  default the whole width), at least 0.8 as wide as the widest row.
+  """
+  m, (x0, y0) = mask(parts, run)
+  lo = 0 if x_from is None else max(0, int((x_from - x0) * RASTER))
+  hi = m.shape[1] if x_to is None else int((x_to - x0) * RASTER)
+  widths = m[:, lo:hi].sum(axis=1)
+  rows = (widths > widths.max() * 0.8).nonzero()[0]
+  return y0 + (rows.min() + rows.max() + 1) / 2 / RASTER
+
+def t_bar(word, run=subprocess.run):
+  """Returns the y of the centre of the wordmark's t's crossbar."""
+  x0, _, x1, _ = bounds(word)
+  w = x1 - x0
+  return bar_centre(word, x1 - T_BAR[0] * w, x1 - T_BAR[1] * w, run)
+
+def lockup_f(serif, word, run=subprocess.run):
   """Returns the f's contours placed after the wordmark.
 
-  As on the approved board: the f 150 px beside a 140 px wordmark,
-  0.145 em plus dx after it, its baseline dy em below where CSS's line
-  box put it.
+  F_SIZE of the wordmark's height, its origin F_GAP ems after the
+  wordmark's right edge, and its baseline where the centre of its
+  crossbar is level with the centre of the t's.
   """
-  word_h = word_box[3] - word_box[1]
-  size = word_h * 150 / 140
-  plex = TTFont(str(serif))
-  asc = plex["hhea"].ascent / plex["head"].unitsPerEm
-  desc = -plex["hhea"].descent / plex["head"].unitsPerEm
-  above_bottom = 0.9 - ((0.9 - (asc + desc)) / 2 + asc)
-  baseline = word_box[3] - above_bottom * size + dy * size
-  return the_f(serif, word_box[2] + (0.145 + dx) * size, baseline, size)
+  wb = bounds(word)
+  size = (wb[3] - wb[1]) * F_SIZE
+  f_bar = bar_centre(the_f(serif, 0, 0, size), run=run)
+  baseline = t_bar(word, run) - f_bar
+  return the_f(serif, wb[2] + F_GAP * size, baseline, size)
 
 def icon_svg(f_parts, background, foreground, radius=ICON_RADIUS):
   """Returns the icon: the f centred by its outline's box on a square."""
@@ -197,19 +237,20 @@ def icon_svg(f_parts, background, foreground, radius=ICON_RADIUS):
           f'height="{ICON_SIDE}" rx="{radius}" fill="{background}"/>'
           f'<path fill="{foreground}" d="{path_d(moved)}"/></svg>\n')
 
-def svgs(script, serif):
+def svgs(serif=SERIF, word_path=WORDMARK, run=subprocess.run):
   """Returns {file name: SVG text} of every vector output."""
-  word = wordmark(script)
+  word = wordmark(word_path)
   wb = bounds(word)
   margin = (wb[3] - wb[1]) * 0.06
-  f_parts = lockup_f(serif, wb)
+  f_parts = lockup_f(serif, word, run)
   whole = pad(bounds(word + f_parts), margin)
   out = {}
   for theme, ink, red in (("light", INK, RED), ("dark", PAPER, RED_DARK)):
-    out[f"wordmark-{theme}.svg"] = svg(pad(wb, margin), [(word, ink)],
+    out[f"wordmark-{theme}.svg"] = svg(pad(wb, margin),
+                                       [(word, ink, "evenodd")],
                                        width=600)
     out[f"lockup-{theme}.svg"] = svg(
-        whole, [(word, ink), (f_parts, red)], width=700)
+        whole, [(word, ink, "evenodd"), (f_parts, red)], width=700)
   out["icon-light.svg"] = icon_svg(f_parts, RED, WHITE)
   out["icon-dark.svg"] = icon_svg(f_parts, RED_DARK, INK)
   out["icon-square.svg"] = icon_svg(f_parts, RED, WHITE, radius=0)
@@ -239,10 +280,10 @@ def install(out, site_img):
   for src, dst in SITE_FILES.items():
     shutil.copyfile(out / src, site_img / dst)
 
-def build(script, serif, out, site_img=None):
+def build(serif, word_path, out, site_img=None):
   """Writes every output into out, and the site's into site_img."""
   out.mkdir(parents=True, exist_ok=True)
-  for name, text in svgs(script, serif).items():
+  for name, text in svgs(serif, word_path).items():
     (out / name).write_text(text)
   favicons(out)
   if site_img:
@@ -251,10 +292,9 @@ def build(script, serif, out, site_img=None):
 def main(argv=None):
   """Parses arguments and builds."""
   ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-  ap.add_argument("--script", type=pathlib.Path,
-                  default=HERE / "fonts" / "DancingScript-Bold.otf")
-  ap.add_argument("--serif", type=pathlib.Path,
-                  default=HERE / "fonts" / "IBMPlexSerif-SemiBoldItalic.ttf")
+  ap.add_argument("--wordmark", type=pathlib.Path, default=WORDMARK,
+                  help="The wordmark's outlines, an SVG")
+  ap.add_argument("--serif", type=pathlib.Path, default=SERIF)
   ap.add_argument("--out", type=pathlib.Path, default=HERE / "out")
   ap.add_argument("--site", type=pathlib.Path,
                   default=REPO / "site" / "static" / "img",
@@ -262,7 +302,7 @@ def main(argv=None):
   ap.add_argument("--no-site", action="store_true",
                   help="Leave the website's copies alone")
   a = ap.parse_args(argv)
-  build(a.script, a.serif, a.out, None if a.no_site else a.site)
+  build(a.serif, a.wordmark, a.out, None if a.no_site else a.site)
 
 if __name__ == "__main__":
   main()
