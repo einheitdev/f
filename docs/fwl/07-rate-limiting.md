@@ -26,7 +26,7 @@ allow if pkt.proto == tcp and pkt.dst_port == 22
 default drop
 ```
 
-That two-rule shape is the idiom, and it is worth understanding why it takes two rules. The limiter does not "allow N and drop the rest" on its own — it gates *whether the rule's action fires*. So the drop rule catches the excess, and the allow rule underneath catches everything the drop rule declined to act on.
+That two-rule shape is the idiom, and it is worth understanding why it takes two rules. The limiter does not "allow N and drop the rest" on its own; it gates *whether the rule's action fires*. So the drop rule catches the excess, and the allow rule underneath catches everything the drop rule declined to act on.
 
 Written the other way round it does nothing useful:
 
@@ -63,9 +63,9 @@ def firewall(pkt):
   allow
 ```
 
-It reads the same way and answers the same question — true once the bucket already holds `N` in the current second — so the two-step idiom above is expressed here by nesting: the guarded `drop` catches the excess, and the trailing `allow` catches everything else.
+It reads the same way and answers the same question (true once the bucket already holds `N` in the current second), so the two-step idiom above is expressed here by nesting: the guarded `drop` catches the excess, and the trailing `allow` catches everything else.
 
-It takes `precision=` as the modifier does (`rate_limit(10, per=src_ip, precision=per_cpu)`), with the same default. Two differences worth knowing. There is no `scope=` on the call form, so a Tier 2 limiter is always per zone; if you need one budget across zones, that is the Tier 1 modifier. And the `per=` field must be readable on every path that reaches the call, which the compiler enforces — hence the `pkt.src_ip in 0.0.0.0/0` guard above. Without it you get:
+It takes `precision=` as the modifier does (`rate_limit(10, per=src_ip, precision=per_cpu)`), with the same default. Two differences worth knowing. There is no `scope=` on the call form, so a Tier 2 limiter is always per zone; if you need one budget across zones, that is the Tier 1 modifier. And the `per=` field must be readable on every path that reaches the call, which the compiler enforces, hence the `pkt.src_ip in 0.0.0.0/0` guard above. Without it you get:
 
 ```
 error: rate_limit(per=src_ip) call site does not dominate the
@@ -74,7 +74,7 @@ error: rate_limit(per=src_ip) call site does not dominate the
 
 That is the same dominance rule every `pkt.*` read obeys in Tier 2; the limiter is subject to it because computing a bucket key *is* a field read.
 
-> **Until 2026-08-19 this construct compiled and did nothing.** It emitted a constant false, so the guarded action never fired and a policy asking for a limit silently got none — while `fwl check` reported success. If you have a Tier 2 policy written against an older build, its limiter was not running. Nothing else about the policy changes; the limit simply starts working.
+> **Until 2026-08-19 this construct compiled and did nothing.** It emitted a constant false, so the guarded action never fired and a policy asking for a limit silently got none, while `fwl check` reported success. If you have a Tier 2 policy written against an older build, its limiter was not running. Nothing else about the policy changes; the limit simply starts working.
 
 ## `scope=`
 
@@ -100,7 +100,7 @@ drop limited by rate_limit(1000, per=src_ip, scope=global)
 default allow
 ```
 
-A `scope=global` bucket is one bucket **per rule**, and "the same rule" means structurally the same rule: same action, same condition, same threshold, same `per=`, same scope. That is what makes the shape above work — one rule written once per block is one rule, so it gets one bucket. Change one of them and you have two rules and two buckets.
+A `scope=global` bucket is one bucket **per rule**, and "the same rule" means structurally the same rule: same action, same condition, same threshold, same `per=`, same scope. That is what makes the shape above work: one rule written once per block is one rule, so it gets one bucket. Change one of them and you have two rules and two buckets.
 
 ## `precision=`: one budget, or one per CPU
 
@@ -123,7 +123,7 @@ default allow
 
 ### Until 0.10, every limiter was `per_cpu`
 
-Through 0.10 there was no `precision=`, and every `rate_limit` was counted per CPU. **A policy written before 0.11 that does not say `precision=` is now counted exactly**, which can only make it stricter: a rule that fired after `N` packets on one CPU fires after `N` packets across all of them. Where traffic for one bucket key reached a single CPU (one flow, or a NIC with one queue), nothing changes. Where it was spread, the rule fires sooner -- which is what the number in the rule always claimed. To keep the old behaviour exactly, add `precision=per_cpu`.
+Through 0.10 there was no `precision=`, and every `rate_limit` was counted per CPU. **A policy written before 0.11 that does not say `precision=` is now counted exactly**, which can only make it stricter: a rule that fired after `N` packets on one CPU fires after `N` packets across all of them. Where traffic for one bucket key reached a single CPU (one flow, or a NIC with one queue), nothing changes. Where it was spread, the rule fires sooner, which is what the number in the rule always claimed. To keep the old behaviour exactly, add `precision=per_cpu`.
 
 What the difference looks like on a real cluster: the [FirewallPolicy](../kubernetes.md#firewallpolicy-policy-written-in-fwl) `ssh-guard` bans a source after its fourth SSH connection in a second. On a two-node kind cluster, each of 10 fresh clients opening 12 connections was banned after exactly four under `exact`; under `precision=per_cpu` none of 6 was banned, and all 12 connections of every burst went through, the node's CPUs each counting a few.
 
@@ -131,7 +131,7 @@ What the difference looks like on a real cluster: the [FirewallPolicy](../kubern
 
 ### What it costs
 
-Measured with `fwl/fwl/tools/rl_cost.py` on an Intel i5-13600KF (Linux 6.12): one XDP program run with `BPF_PROG_TEST_RUN` a million times on each of 1 to 16 CPUs at once, the limit never reached. **These are not line-rate figures** -- no NIC, no driver, no DMA -- but the part of a packet's cost the limiter adds, from the kernel's own per-run timing; the runs vary by about 5 ns between rounds. Raw data: [perf-data/rl-precision-2026-12-04.json](../perf-data/rl-precision-2026-12-04.json).
+Measured with `fwl/fwl/tools/rl_cost.py` on an Intel i5-13600KF (Linux 6.12): one XDP program run with `BPF_PROG_TEST_RUN` a million times on each of 1 to 16 CPUs at once, the limit never reached. **These are not line-rate figures** (no NIC, no driver, no DMA) but the part of a packet's cost the limiter adds, from the kernel's own per-run timing; the runs vary by about 5 ns between rounds. Raw data: [perf-data/rl-precision-2026-12-04.json](../perf-data/rl-precision-2026-12-04.json).
 
 | traffic | CPUs | `per_cpu` | `exact` | `exact`, all CPUs together |
 |---|---|---|---|---|
@@ -145,11 +145,11 @@ Measured with `fwl/fwl/tools/rl_cost.py` on an Intel i5-13600KF (Linux 6.12): on
 
 Read it this way:
 
-- **When each source stays on its CPU -- which is what RSS does to almost all traffic -- `exact` costs under 10 ns a packet more than `per_cpu`.** Different sources are different map elements, so the CPUs do not wait for each other.
+- **When each source stays on its CPU (which is what RSS does to almost all traffic), `exact` costs under 10 ns a packet more than `per_cpu`.** Different sources are different map elements, so the CPUs do not wait for each other.
 - **When one source arrives on every CPU at once, `exact` serialises those CPUs on that source's entry**: the lock and its cache line pass from CPU to CPU, and together they count about 11 million packets a second for that source, however many CPUs take part. That is the case `per_cpu` exists for: a flood from one source spread over all receive queues, at line rate, where a guard set by order of magnitude needs no exact count. Other sources are unaffected.
-- **`per_cpu` costs the same whatever the traffic**, because each CPU updates its own copy in place. Through 0.10 it did not: every packet went through `bpf_map_update_elem`, which takes the hash bucket's lock, and one source on 16 CPUs cost +1,713 ns a packet -- more than `exact` does now. The per-CPU form was rewritten with `precision=`; what it counts is unchanged.
+- **`per_cpu` costs the same whatever the traffic**, because each CPU updates its own copy in place. Through 0.10 it did not: every packet went through `bpf_map_update_elem`, which takes the hash bucket's lock, and one source on 16 CPUs cost +1,713 ns a packet, more than `exact` does now. The per-CPU form was rewritten with `precision=`; what it counts is unchanged.
 
-So: leave the default where the number in the rule matters -- a ban after the fourth connection, a quota, anything in a [FirewallPolicy](../kubernetes.md#firewallpolicy-policy-written-in-fwl) -- and write `precision=per_cpu` on a flood guard that has to hold at line rate against one source on every queue.
+So: leave the default where the number in the rule matters (a ban after the fourth connection, a quota, anything in a [FirewallPolicy](../kubernetes.md#firewallpolicy-policy-written-in-fwl)) and write `precision=per_cpu` on a flood guard that has to hold at line rate against one source on every queue.
 
 ### How each oracle sees it
 
@@ -173,9 +173,9 @@ Note the reading again: this logs the *second and subsequent* attempts from a so
 
 ## Reading the counters back
 
-`einheit-f show counters` prints every counter in the loaded policy under the name that declared it — see [5. Observability](05-observability.md) for the verb and the four states it keeps apart. A limit that never fires and a limit that fires constantly are both worth knowing about, and they are different from the rule's own hit count.
+`einheit-f show counters` prints every counter in the loaded policy under the name that declared it; see [5. Observability](05-observability.md) for the verb and the four states it keeps apart. A limit that never fires and a limit that fires constantly are both worth knowing about, and they are different from the rule's own hit count.
 
-One counter in that list is not one you wrote: `__rate_limit_overflow`. It ticks when a rate-limit map's bucket key space (4,096 keys) is exhausted, and a non-zero reading means some sources are sharing a bucket with others — the limit is still being applied, but not per the `per=` field you asked for. The double underscore marks it as reserved; it is listed rather than hidden, because a limit that has quietly stopped discriminating is exactly the thing a counter view exists to show.
+One counter in that list is not one you wrote: `__rate_limit_overflow`. It ticks when a rate-limit map's bucket key space (4,096 keys) is exhausted, and a non-zero reading means some sources are sharing a bucket with others: the limit is still being applied, but not per the `per=` field you asked for. The double underscore marks it as reserved; it is listed rather than hidden, because a limit that has quietly stopped discriminating is exactly the thing a counter view exists to show.
 
 ---
 

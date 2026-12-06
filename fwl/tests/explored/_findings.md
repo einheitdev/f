@@ -32,7 +32,7 @@ The interpreter still evaluates correctly (Python int compare).
 in `__u32` (the type of `cur` in the emitted C and the type of
 `fwl_rl_state.count`), or the emitter should clamp / cast at emit
 time. A second-best fix would just bound it to `2^32 - 1`.
-**Severity:** medium — a malformed input (oversized literal) takes
+**Severity:** medium; a malformed input (oversized literal) takes
 the compiler offline; emitter output is structurally invalid C, not
 just a verifier rejection. Easy to trigger by a fuzzer.
 
@@ -54,13 +54,13 @@ verdicts.
 **Hypothesis:** Either reject non-string keys for `per=src_ip`/`dst_ip`
 in the loader, or have the interpreter normalize bucket keys the same
 way the runner does.
-**Severity:** low — requires malformed input the spec already
+**Severity:** low; requires malformed input the spec already
 disallows; the loader status table notes "partial validation."
 
 ## Finding 3: builder accepts but mishandles non-string IPv4 args
 **Case:** transient (no .pkt kept; reproduced inline below)
 **Spec ref:** docs/PKT_V01_SPEC.md:204-228 (per-constructor field
-table — `src_ip`/`dst_ip` declared "dotted quad")
+table: `src_ip`/`dst_ip` declared "dotted quad")
 **What the spec says:** IP fields in the builder mini-language take
 dotted-quad string values.
 **What the implementation does:** `_parse_value` in `pkt.py:74-87`
@@ -77,10 +77,10 @@ test_packet:
 **Hypothesis:** `_parse_value` / `build_packet` should produce a
 loader error of the form `error: src_ip: 16909060 not a dotted quad`
 before reaching `_ipv4_to_bytes`.
-**Severity:** low — operator-error class; the spec marks loader
-validation as "partial — some are Python exceptions."
+**Severity:** low; operator-error class; the spec marks loader
+validation as "partial: some are Python exceptions."
 
-## Finding 4: spec-reserved-word leakage — bare keywords cannot be used as identifiers despite spec lexical class
+## Finding 4: spec-reserved-word leakage: bare keywords cannot be used as identifiers despite spec lexical class
 **Cases:** transient (verified inline; not retained as .pkt because
 both oracles agree they fail to parse, just disagreeing with spec)
 **Spec ref:** docs/FWL_V01_SPEC.md:36-39, 543-561 (Identifiers and
@@ -102,15 +102,15 @@ reserved-word list, or relax the lexer (e.g. parse contextually so
 counter-name and interface-name positions accept keywords). The
 former is cheap; the latter would require a less terminal-driven
 lexer.
-**Severity:** low — a Linux interface or counter named `default` is
+**Severity:** low; a Linux interface or counter named `default` is
 plausible but uncommon; mostly a spec/impl wording mismatch.
 
 ## Finding 5: spec error-message wording diverges in many places (status-table-acknowledged)
 **Cases:** Confirmed for: missing `@xdp` (`error: program must declare
 a hook ...` not produced); rule-after-default (`error: 'default' must
-be the last rule in the program` not produced — generic Lark
+be the last rule in the program` not produced; generic Lark
 "Unexpected token ALLOW" instead); rate_limit `per=foo` (`error:
-rate_limit per= must be src_ip, dst_ip, ...` not produced — generic
+rate_limit per= must be src_ip, dst_ip, ...` not produced; generic
 "Unexpected token IDENTIFIER" instead); type mismatch wording
 (`cannot apply '==' to port (u16) with ipv4 literal` vs spec
 `cannot compare <field> (<type>) with <literal> (<type>)`); IPv4
@@ -121,8 +121,8 @@ loader-side table at PKT_V01_SPEC.md:241-261.
 **What the implementation does:** Many of these errors fall through
 to Lark's default `UnexpectedInput.__str__` rather than the spec's
 templated wording. Acknowledged in PKT_V01_SPEC.md:397
-("partial — some are Python exceptions").
-**Severity:** low — error wording divergence; doesn't affect oracle
+("partial: some are Python exceptions").
+**Severity:** low; error wording divergence; doesn't affect oracle
 agreement on accept/reject, but operator-facing messages will mislead
 when they hit the spec table.
 
@@ -134,21 +134,21 @@ when they hit the spec table.
   paths. Behavior is conservative-but-consistent across all three
   oracles.
 - CIDR boundaries (/0, /1, /15, /23, /31, /32) and non-canonical host
-  bits — both interpreter and emitter compute the same masked prefix
+  bits: both interpreter and emitter compute the same masked prefix
   and emit / accept the same bit pattern.
 - Port boundaries (0, 65535) and ranges (`lo..lo`, `0..65535`,
-  `lo > hi`) — analyzer + interpreter + emitter all aligned.
+  `lo > hi`): analyzer + interpreter + emitter all aligned.
 - Hex literals in port comparisons, port lists, ranges, rate_limit
-  thresholds (within u32) — consistent representation.
+  thresholds (within u32): consistent representation.
 - Rate-limit semantics at threshold boundary (`cur < N` fires,
-  `cur >= N` blocks) — interpreter and emitter use the same arithmetic.
+  `cur >= N` blocks): interpreter and emitter use the same arithmetic.
 - Log-event flag bit packing (`bit 0 = SYN`, `bit 1 = ACK`) and
   layout match the spec.
 - Counter slot allocation (one slot per unique name, dedup correct,
-  256-slot limit enforced) — consistent.
+  256-slot limit enforced): consistent.
 - Bare and no-condition rate_limit modifiers; non-terminal actions
-  with rate_limit (count/log gated) — interpreter and emitter agree.
-- ICMP packets falling through TCP/UDP-guarded port reads — all
+  with rate_limit (count/log gated): interpreter and emitter agree.
+- ICMP packets falling through TCP/UDP-guarded port reads: all
   oracles return 0 for ports and short-circuit at proto guard.
 - All 25 spec_ambiguity .pkt cases (including the
   recently-fixed OR-precedence example, `not` constraint discard,

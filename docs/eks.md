@@ -2,7 +2,7 @@
 
 f as the only CNI of an Amazon EKS cluster with managed node groups: pods' addresses and routes, NetworkPolicy, Services, LoadBalancers through AWS's Classic and Network Load Balancers, and pods' traffic out of the cluster. This page is the install, step by step, what is different from [kubernetes.md](kubernetes.md)'s kind cluster and from [gke.md](gke.md)'s GKE, and what was verified on a real cluster.
 
-**Status:** verified on EKS 1.37 (Amazon Linux 2023, kernel 6.18) with two and three nodes in two availability zones, `routing: tunnel`, with the kube-proxy add-on removed and with it installed -- see [Verified](#verified); and again with 0.11.0 and with 0.15.0 as released, installed with `kubectl f install --platform eks`, with the tunnel and with WireGuard ([conformance.md § Amazon EKS](conformance.md#amazon-eks)). EKS Auto Mode and Fargate cannot run f: neither lets a cluster replace its CNI.
+**Status:** verified on EKS 1.37 (Amazon Linux 2023, kernel 6.18) with two and three nodes in two availability zones, `routing: tunnel`, with the kube-proxy add-on removed and with it installed (see [Verified](#verified)); and again with 0.11.0 and with 0.15.0 as released, installed with `kubectl f install --platform eks`, with the tunnel and with WireGuard ([conformance.md § Amazon EKS](conformance.md#amazon-eks)). EKS Auto Mode and Fargate cannot run f: neither lets a cluster replace its CNI.
 
 ## What EKS gives you, and what f needs of it
 
@@ -32,7 +32,7 @@ $ kubectl f status
 $ kubectl f connectivity test
 ```
 
-`kubectl f install` ([kubernetes.md § In one command](kubernetes.md#in-one-command)) does step 4 -- `routing: tunnel`, `pod-cidr-pool` (`--pod-cidr-pool` to choose another; refused when it overlaps the nodes' or the Services' addresses), `nodeports: "1"`, and `api-host` / `api-port` from the kubeconfig's endpoint -- and waits until every node runs f. It changes nothing in AWS: it refuses a cluster still running the VPC CNI or kube-proxy and prints the commands of steps 3 and 5, and it prints step 2's command with the nodes' instance IDs filled in, which you run. `status` and `connectivity test` are step 6. The steps below are what it does, and the reference.
+`kubectl f install` ([kubernetes.md § In one command](kubernetes.md#in-one-command)) does step 4 (`routing: tunnel`, `pod-cidr-pool` (`--pod-cidr-pool` to choose another; refused when it overlaps the nodes' or the Services' addresses), `nodeports: "1"`, and `api-host` / `api-port` from the kubeconfig's endpoint) and waits until every node runs f. It changes nothing in AWS: it refuses a cluster still running the VPC CNI or kube-proxy and prints the commands of steps 3 and 5, and it prints step 2's command with the nodes' instance IDs filled in, which you run. `status` and `connectivity test` are step 6. The steps below are what it does, and the reference.
 
 ### 1. The cluster
 
@@ -113,18 +113,18 @@ Skip this on a cluster made as in step 1. On one that runs the VPC CNI:
 $ aws eks delete-addon --cluster-name f-demo --addon-name vpc-cni
 ```
 
-(or `kubectl -n kube-system delete ds aws-node` where it is not an add-on). On every node that ran it, flush the rules it leaves in the nat table, as Cilium's documentation says too -- from a privileged pod with the host's mount namespace and network, or over SSM:
+(or `kubectl -n kube-system delete ds aws-node` where it is not an add-on). On every node that ran it, flush the rules it leaves in the nat table, as Cilium's documentation says too, from a privileged pod with the host's mount namespace and network, or over SSM:
 
 ```
 iptables -t nat -F AWS-SNAT-CHAIN-0
 iptables -t nat -F AWS-CONNMARK-CHAIN-0
 ```
 
-`AWS-SNAT-CHAIN-0` translates the source of every packet to an address outside the VPC -- a pod address of f's included -- to the node's, so pods on one node would see each other as the node, and pods on other nodes not at all. `10-aws.conflist` may stay in `/etc/cni/net.d`: f's `05-f.conflist` sorts first. Then add the taint and `maxPodsPerNode` to the node groups (a new launch template version), or replace the node groups with ones that have them, and recreate every pod that has a VPC address once f runs.
+`AWS-SNAT-CHAIN-0` translates the source of every packet to an address outside the VPC (a pod address of f's included) to the node's, so pods on one node would see each other as the node, and pods on other nodes not at all. `10-aws.conflist` may stay in `/etc/cni/net.d`: f's `05-f.conflist` sorts first. Then add the taint and `maxPodsPerNode` to the node groups (a new launch template version), or replace the node groups with ones that have them, and recreate every pod that has a VPC address once f runs.
 
 ### 4. f
 
-The manifest of a release whose `f` image carries the `loopback` plugin -- later than 0.8.1, [below](#the-loopback-plugin) -- with the ConfigMap's `data` set (the commented keys are documented in the manifest), saved as `f-cni-eks.yaml`:
+The manifest of a release whose `f` image carries the `loopback` plugin (later than 0.8.1, [below](#the-loopback-plugin)) with the ConfigMap's `data` set (the commented keys are documented in the manifest), saved as `f-cni-eks.yaml`:
 
 ```yaml
 data:
@@ -176,35 +176,35 @@ $ kubectl -n kube-system get configmap f-pod-cidrs -o yaml
 
 Before it runs f-cni for a pod's `eth0`, containerd runs the reference `loopback` plugin for its `lo`. An EKS node gets the plugins from the VPC CNI, whose init container copies them into `/opt/cni/bin` at boot; a node that never runs the VPC CNI has none, and no pod starts on it (`failed to find plugin "loopback" in path [/opt/cni/bin]`). Worse, containerd's teardown of each failed sandbox stops at the same missing plugin before f-cni's DEL, so every retry leaks a pod address of the node's range: 40 were gone on the node where this was seen.
 
-f's image carries Debian's `loopback` (`/usr/lib/f/cni/loopback`), and the DaemonSet's `install-cni` puts it in `/opt/cni/bin` when the node has none, and leaves one that is there alone (`kubectl -n kube-system logs <f pod> -c install-cni` says `installed loopback`). The images of 0.8.1 and earlier do not have it: with those, give each node the plugin yourself, or keep containerd from needing it -- `use_internal_loopback = true` in containerd's `[plugins.'io.containerd.cri.v1.runtime'.cni]` (containerd 2), which was not tried here.
+f's image carries Debian's `loopback` (`/usr/lib/f/cni/loopback`), and the DaemonSet's `install-cni` puts it in `/opt/cni/bin` when the node has none, and leaves one that is there alone (`kubectl -n kube-system logs <f pod> -c install-cni` says `installed loopback`). The images of 0.8.1 and earlier do not have it: with those, give each node the plugin yourself, or keep containerd from needing it: `use_internal_loopback = true` in containerd's `[plugins.'io.containerd.cri.v1.runtime'.cni]` (containerd 2), which was not tried here.
 
 ## Pod ranges
 
 f-cni takes a node's pod addresses from `Node.spec.podCIDR`, which kind's, kubeadm's and GKE's controller managers fill in and EKS's does not: there, pods are given VPC addresses by the VPC CNI instead. With `pod-cidr-pool` set, the agent of a node without a podCIDR gives it one (`agent/f_agent/podcidr.py`):
 
 1. it lists the nodes and reads `kube-system/f-pod-cidrs`, a ConfigMap of claims (node name: range);
-2. it takes the first `/24` (`pod-cidr-size` to change) of the pool that overlaps no node's podCIDR and no claim of a node that still exists, and claims it by compare-and-swap on the ConfigMap's resourceVersion, dropping the claims of nodes that are gone -- so two agents never claim one range, and a deleted node's range is free again;
+2. it takes the first `/24` (`pod-cidr-size` to change) of the pool that overlaps no node's podCIDR and no claim of a node that still exists, and claims it by compare-and-swap on the ConfigMap's resourceVersion, dropping the claims of nodes that are gone, so two agents never claim one range, and a deleted node's range is free again;
 3. it writes the range into its node's `spec.podCIDR` and `spec.podCIDRs`, which the API allows once, from empty.
 
 A node that has a podCIDR is never touched, so the setting is harmless on a cluster whose controller manager allocates them, but it must not race one that does. It costs a name in the agent's Role (`f-pod-cidrs`, beside `f-identities`) and nothing else: the agent already patches nodes for the taint. A `/16` pool of `/24`s is 256 nodes.
 
 ## Routing between nodes
 
-The VPC routes its own addresses and nothing else, and EKS puts the nodes in a subnet per availability zone, so no node is a next hop for another. `routing: tunnel` carries the pods' traffic in VXLAN between the nodes' VPC addresses, UDP 8472, which the cluster security group (`eks-cluster-sg-<cluster>-<id>`, on every managed node) admits between its members. The VPC's MTU is 9001; the tunnel device and the pods get 8951. Traffic leaving the VPC -- to the internet, through a load balancer -- is limited to 1500 by AWS, and TCP's MSS takes care of it.
+The VPC routes its own addresses and nothing else, and EKS puts the nodes in a subnet per availability zone, so no node is a next hop for another. `routing: tunnel` carries the pods' traffic in VXLAN between the nodes' VPC addresses, UDP 8472, which the cluster security group (`eks-cluster-sg-<cluster>-<id>`, on every managed node) admits between its members. The VPC's MTU is 9001; the tunnel device and the pods get 8951. Traffic leaving the VPC (to the internet, through a load balancer) is limited to 1500 by AWS, and TCP's MSS takes care of it.
 
 ### Why the source/destination check goes
 
-Through the tunnel, a pod's packet to another node's pod travels inside a packet between the two nodes' own addresses. Not everything does: a pod's packet to another node's own address -- to a host-network server there (another node's metrics on 9890, a `hostNetwork` DNS), or the reply to a connection that node opened to the pod (a host-network pod's, or the node's own sockets reaching a Service whose backend is the pod) -- leaves its node with the pod's address as its source, for the VPC to deliver by its destination. And a NodePort or LoadBalancer with `externalTrafficPolicy: Cluster` sends a packet on to a backend on another node with the first node's address as its source; the backend's reply is addressed to that node and leaves its own node with the pod's address as its source, to be translated back at the first node's uplink. With the check on, the VPC drops all of these.
+Through the tunnel, a pod's packet to another node's pod travels inside a packet between the two nodes' own addresses. Not everything does: a pod's packet to another node's own address, to a host-network server there (another node's metrics on 9890, a `hostNetwork` DNS), or the reply to a connection that node opened to the pod (a host-network pod's, or the node's own sockets reaching a Service whose backend is the pod), leaves its node with the pod's address as its source, for the VPC to deliver by its destination. And a NodePort or LoadBalancer with `externalTrafficPolicy: Cluster` sends a packet on to a backend on another node with the first node's address as its source; the backend's reply is addressed to that node and leaves its own node with the pod's address as its source, to be translated back at the first node's uplink. With the check on, the VPC drops all of these.
 
 So the nodes' check goes, as Calico requires on AWS too. It lets an instance send what is not addressed from it; the VPC still delivers by destination. What it costs: a compromised node can send packets with forged sources inside the VPC. The security groups still apply.
 
-The alternative that keeps the check -- every pod's packet to another node through the tunnel, its replies translated back on the far side's tunnel device -- needs the tunnel zone to translate NodePort replies, which it does not today ([kubernetes.md § Not done yet](kubernetes.md#not-done-yet)). WireGuard does it: [with it](#with-wireguard) the check stays on.
+The alternative that keeps the check (every pod's packet to another node through the tunnel, its replies translated back on the far side's tunnel device) needs the tunnel zone to translate NodePort replies, which it does not today ([kubernetes.md § Not done yet](kubernetes.md#not-done-yet)). WireGuard does it: [with it](#with-wireguard) the check stays on.
 
 ### With WireGuard
 
 **With `encryption: wireguard` the source/destination check can stay on.** Verified on 2026-12-04 with 0.11.0 as released, and its Services suite again on 2026-12-05 with 0.15.0 ([conformance.md § Amazon EKS](conformance.md#amazon-eks)): three nodes with the check on, `kubectl f install --platform eks --encryption wireguard`, the upstream Services suite as with the tunnel and the check off (47 passed, the one failure the control plane's), and by hand a Classic and a Network Load Balancer with `externalTrafficPolicy: Cluster` answering every connection, the ones a node sent on to a backend on another node included, pods reaching other nodes' own addresses at 9890 and 62000, and a host-network pod reaching pods on other nodes.
 
-With it, nothing in the list above leaves a node with a pod's address: a pod's packet to another node's pod, a node's own traffic to a pod on another node and its reply, and a pod's packet to another node's own address and its reply all travel inside WireGuard's UDP between the two nodes' VPC addresses, which the check lets through. The reply of a NodePort or LoadBalancer flow with `externalTrafficPolicy: Cluster` that a node sent on to a backend on another node goes back to the first node through WireGuard too, and is handed to that node's uplink to be translated back (the handoff of 0.10.0, `f.einheit.dev/wireguard-handoff: on` on every node: [kubernetes.md § Encryption between nodes](kubernetes.md#encryption-between-nodes)). A node that does not publish the handoff -- one still running f older than 0.10.0 during an upgrade -- still sends those replies in the clear, with a pod's address, so keep the check off until every node runs 0.10.0 or later.
+With it, nothing in the list above leaves a node with a pod's address: a pod's packet to another node's pod, a node's own traffic to a pod on another node and its reply, and a pod's packet to another node's own address and its reply all travel inside WireGuard's UDP between the two nodes' VPC addresses, which the check lets through. The reply of a NodePort or LoadBalancer flow with `externalTrafficPolicy: Cluster` that a node sent on to a backend on another node goes back to the first node through WireGuard too, and is handed to that node's uplink to be translated back (the handoff of 0.10.0, `f.einheit.dev/wireguard-handoff: on` on every node: [kubernetes.md § Encryption between nodes](kubernetes.md#encryption-between-nodes)). A node that does not publish the handoff (one still running f older than 0.10.0 during an upgrade) still sends those replies in the clear, with a pod's address, so keep the check off until every node runs 0.10.0 or later.
 
 The cluster security group must admit UDP 51871 (`wireguard-port`) between the nodes; the group EKS makes (`eks-cluster-sg-<cluster>-<id>`) admits all traffic between its members, which covers it. The Amazon Linux 2023 nodes (kernel 6.18) have the wireguard module.
 
@@ -260,7 +260,7 @@ Delete LoadBalancer Services before deleting the cluster: the load balancers and
 
 ## Leaving the cluster
 
-A pod's packet to anything outside the cluster -- the internet, the rest of the VPC -- leaves its node with the node's address, translated at the uplink's `@tc_egress` by f (`einheit-f show nat` lists the mappings, ports 61440-65535), and then through the node's public address. That is required here, not a choice: nothing outside the cluster can route back to `10.244.0.0/16`. Leave `masquerade` on and `cluster-cidrs` empty. Nodes in private subnets would reach it through a NAT gateway, as with the VPC CNI; that was not run.
+A pod's packet to anything outside the cluster (the internet, the rest of the VPC) leaves its node with the node's address, translated at the uplink's `@tc_egress` by f (`einheit-f show nat` lists the mappings, ports 61440-65535), and then through the node's public address. That is required here, not a choice: nothing outside the cluster can route back to `10.244.0.0/16`. Leave `masquerade` on and `cluster-cidrs` empty. Nodes in private subnets would reach it through a NAT gateway, as with the VPC CNI; that was not run.
 
 ## What the control plane cannot reach
 
@@ -268,7 +268,7 @@ EKS's control plane reaches the nodes' addresses, not the pods' in f's range, wh
 
 ## Removing f
 
-`kubectl delete -f f-cni-eks.yaml` removes `05-f.conflist` and `/opt/cni/bin/f-cni` from every node ([kubernetes.md § Switching CNIs](kubernetes.md#switching-cnis)); `f_vxlan` and the routes into it go with it; a `loopback` plugin install-cni put there stays, for whatever CNI comes next. The nodes keep their podCIDRs (the API allows no change) and `kube-system/f-pod-cidrs` stays until deleted. To go back to the VPC CNI, add the `vpc-cni` add-on again, then replace the nodes -- or at least recreate every pod, which keeps f's address until it is.
+`kubectl delete -f f-cni-eks.yaml` removes `05-f.conflist` and `/opt/cni/bin/f-cni` from every node ([kubernetes.md § Switching CNIs](kubernetes.md#switching-cnis)); `f_vxlan` and the routes into it go with it; a `loopback` plugin install-cni put there stays, for whatever CNI comes next. The nodes keep their podCIDRs (the API allows no change) and `kube-system/f-pod-cidrs` stays until deleted. To go back to the VPC CNI, add the `vpc-cni` add-on again, then replace the nodes, or at least recreate every pod, which keeps f's address until it is.
 
 ## Verified
 
@@ -276,7 +276,7 @@ On 2026-12-02, one EKS cluster in `eu-central-1`: version 1.37 (`v1.37.1-eks-9ad
 
 By hand:
 
-- **Install.** Each agent claimed a `/24` (`10.244.0.0/24`, `.1.0/24`, later `.2.0/24`), made `f_vxlan` at MTU 8951 under `ens5`'s 9001, wrote `05-f.conflist` and removed the taint; CoreDNS, pending until then, started on f's addresses. The node added later was held off for 28 s from its creation, until its agent -- which reached the API through the endpoint's name, resolved and seeded before fd had any Service -- removed the taint. Its source/destination check was off when it joined.
+- **Install.** Each agent claimed a `/24` (`10.244.0.0/24`, `.1.0/24`, later `.2.0/24`), made `f_vxlan` at MTU 8951 under `ens5`'s 9001, wrote `05-f.conflist` and removed the taint; CoreDNS, pending until then, started on f's addresses. The node added later was held off for 28 s from its creation, until its agent (which reached the API through the endpoint's name, resolved and seeded before fd had any Service) removed the taint. Its source/destination check was off when it joined.
 - **What was in the way**, each found here and fixed or documented above: the VPC CNI's `AWS-SNAT-CHAIN-0`, which made pods on one node see each other as the node and pods on different nodes not at all, until flushed; kube-proxy's `INVALID` drop, which stopped every TCP connection between pods on different nodes, until `nf_conntrack_tcp_be_liberal` was set and kube-proxy restarted; the source/destination check: with it on (on all three nodes, briefly, at the end), pods still reached each other, Services, NodePorts and the internet, but no pod reached another node's metrics port, a host-network pod reached only its own node's pods, and the load balancers answered only when the backend was on the node they had chosen; the missing `loopback` plugin on the node that never ran the VPC CNI, where no pod started and 40 addresses leaked until install-cni put the plugin there.
 - **Pods and Services.** Pod to pod on a node and across nodes in different zones, by address, each seeing the client pod's address; a ClusterIP and the Service's name, answered by replicas on every node; NodePorts on every node's address from pods on every node; the nodes' own processes (a host-network pod) reaching the ClusterIP and every pod by address.
 - **NetworkPolicy.** A policy admitting only `role: allowed` pods to the web pods: every client refused, on its node and across, by address and through the ClusterIP; one client labelled, and only it admitted; the policy deleted, everyone admitted again.

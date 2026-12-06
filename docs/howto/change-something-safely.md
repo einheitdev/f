@@ -8,10 +8,10 @@ There are two, and only one of them has a timer.
 
 | Changing | Verbs | The way back |
 |---|---|---|
-| `/etc/f/system.yaml` — addresses, zones, ports, DHCP, DNS | `set address`, `set zone`, `set interface zone`, `set dhcp`, `set dns`, `set reservation` | `apply system confirmed <minutes>` — this page |
-| `/etc/f/*.fw` — the firewall policy | `set rule`, `set forward`, `edit` | `configure` … `rollback candidate`, and [recovery.md](../recovery.md) |
+| `/etc/f/system.yaml`: addresses, zones, ports, DHCP, DNS | `set address`, `set zone`, `set interface zone`, `set dhcp`, `set dns`, `set reservation` | `apply system confirmed <minutes>` (this page) |
+| `/etc/f/*.fw`: the firewall policy | `set rule`, `set forward`, `edit` | `configure` … `rollback candidate`, and [recovery.md](../recovery.md) |
 
-**The `set …` verbs apply immediately.** There is no window on them, so for a change that could sever your session, do not use one — edit `/etc/f/system.yaml` and then `apply system confirmed`, which is what the rest of this page is about.
+**The `set …` verbs apply immediately.** There is no window on them, so for a change that could sever your session, do not use one; edit `/etc/f/system.yaml` and then `apply system confirmed`, which is what the rest of this page is about.
 
 What the verbs give you instead is a *recorded revision* each, which is the way back after the fact rather than before it:
 
@@ -37,7 +37,7 @@ CONFIRM WITHIN 5m — run `confirm system`, or the previous
 configuration is restored automatically.
 ```
 
-Then check you still have the box — that your session works, that the ports came up, that DHCP still answers. If you do:
+Then check you still have the box: that your session works, that the ports came up, that DHCP still answers. If you do:
 
 ```
 $ einheit-f confirm system
@@ -53,7 +53,7 @@ audit user=confd cmd=auto_revert ok=true
 
 ## Why this works when a shell trick would not
 
-The timer lives in `f-confd`, a long-lived daemon, not in your CLI. A timer in a CLI over SSH dies with the connection it exists to protect — which is the one failure it was supposed to cover.
+The timer lives in `f-confd`, a long-lived daemon, not in your CLI. A timer in a CLI over SSH dies with the connection it exists to protect, which is the one failure it was supposed to cover.
 
 If you reconnect mid-window, `show system` leads with the countdown, so you find out the clock is running without having to know to ask:
 
@@ -80,7 +80,7 @@ Start `f-confd` first.
 
 ## What the revert does and does not cover
 
-It restores the **system configuration** and the artifacts derived from it. It is not a snapshot of the whole box: a change you made outside `system.yaml` — an `ip addr add` by hand, a hand-edited unit — is not part of the revision and does not come back.
+It restores the **system configuration** and the artifacts derived from it. It is not a snapshot of the whole box: a change you made outside `system.yaml` (an `ip addr add` by hand, a hand-edited unit) is not part of the revision and does not come back.
 
 It also does not un-rename a port. If the applied configuration renamed an interface and you rebooted inside the window, you are past the point where the timer helps.
 
@@ -93,4 +93,4 @@ $ einheit-f check system
 ok — /etc/f/system.yaml
 ```
 
-Warnings are worth reading rather than skipping. They are things that are legal and that somebody has been surprised by — for example `SC045`, which fires when DNS rebind protection would silently delete every internal name in the building.
+Warnings are worth reading rather than skipping. They are things that are legal and that somebody has been surprised by, for example `SC045`, which fires when DNS rebind protection would silently delete every internal name in the building.

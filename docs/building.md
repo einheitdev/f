@@ -2,13 +2,13 @@
 
 ## How It Works
 
-`f` runs as a userspace daemon (`fd`) that loads an XDP program onto network interfaces. Packets are filtered at the earliest point in the kernel networking stack — before socket allocation, before iptables, before the kernel builds an `sk_buff`.
+`f` runs as a userspace daemon (`fd`) that loads an XDP program onto network interfaces. Packets are filtered at the earliest point in the kernel networking stack: before socket allocation, before iptables, before the kernel builds an `sk_buff`.
 
-Policy does not live in a rule table that userspace edits. A `.fw` source file is compiled to a bundle — one BPF object per zone plus a manifest — and reloading means loading the new objects and replacing the running ones interface by interface with `XDP_FLAGS_REPLACE`. A policy change is therefore a compile step with real diagnostics, not a sequence of map writes that can half-apply.
+Policy does not live in a rule table that userspace edits. A `.fw` source file is compiled to a bundle (one BPF object per zone plus a manifest) and reloading means loading the new objects and replacing the running ones interface by interface with `XDP_FLAGS_REPLACE`. A policy change is therefore a compile step with real diagnostics, not a sequence of map writes that can half-apply.
 
 Maps are classified by whether their contents outlive the policy that created them. Flow-keyed state (conntrack, NAT) is inherited across the swap, because an established connection is a fact about the wire rather than about the policy that admitted it. Anything sized or indexed by one compilation's analysis (counters, rate-limit buckets, log sampling) is replaced with it.
 
-The path a packet takes is short and fixed: parse, de-NAT, the zone's rules, NAT, verdict. Everything else — the operator CLI, the dashboard, the file watcher that recompiles on change — talks to the daemon over its control socket and never touches a BPF map.
+The path a packet takes is short and fixed: parse, de-NAT, the zone's rules, NAT, verdict. Everything else (the operator CLI, the dashboard, the file watcher that recompiles on change) talks to the daemon over its control socket and never touches a BPF map.
 
 
 ## Building
@@ -48,7 +48,7 @@ cpack --config build-release/CPackConfig.cmake -B build-release/pkg
 
 ## Running
 
-Start the daemon. It attaches to the interfaces the bundle's zones name — there is no interface flag, because a list that disagreed with the policy was a box enforcing something nobody wrote:
+Start the daemon. It attaches to the interfaces the bundle's zones name; there is no interface flag, because a list that disagreed with the policy was a box enforcing something nobody wrote:
 
 ```bash
 sudo ./build/fd run --bundle-dir /var/lib/f/compiled
@@ -99,7 +99,7 @@ It binary-searches for the highest lossless rate per frame size and refuses to r
 
 ## Control surface
 
-There is no REST API. A table of `/api/v1/...` endpoints stood here, served by an `f-api` binary that read the pinned maps of the v0.1 single-program datapath — `rules_a`, `counters`, `config` — none of which a compiled bundle pins. On every deployed box it answered `[]` for rules, one all-zero counter row, and `{"rules_installed": 0}` with HTTP 200 for a `PUT` in which every map write failed `EBADF`. It was removed with that datapath.
+There is no REST API. A table of `/api/v1/...` endpoints stood here, served by an `f-api` binary that read the pinned maps of the v0.1 single-program datapath (`rules_a`, `counters`, `config`), none of which a compiled bundle pins. On every deployed box it answered `[]` for rules, one all-zero counter row, and `{"rules_installed": 0}` with HTTP 200 for a `PUT` in which every map write failed `EBADF`. It was removed with that datapath.
 
 The daemon speaks one protocol: ZMQ REQ/REP at `ipc:///run/f/control.sock`, a request of `[1B Cmd][payload]`, a JSON reply. `include/f/protocol.h` lists the opcodes, and records which numbers are retired so they are never reused against an older client. `einheit-f`, `einheit-f-ui` and `fctl` are the three clients.
 

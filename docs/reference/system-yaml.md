@@ -1,10 +1,10 @@
 # `system.yaml` reference
 
-`/etc/f/system.yaml` is the one place the box's zones, and whichever parts of its network f owns, are described. Everything else f writes — the networkd units, the dnsmasq config, the chrony config, the forwarding sysctl — is generated from it. `deploy/system.yaml.example` is this document as a commented file.
+`/etc/f/system.yaml` is the one place the box's zones, and whichever parts of its network f owns, are described. Everything else f writes (the networkd units, the dnsmasq config, the chrony config, the forwarding sysctl) is generated from it. `deploy/system.yaml.example` is this document as a commented file.
 
 On the f appliance f owns the whole network. On a VM or server that already had one, f owns only the zones and the firewall, and the host keeps everything else: see [`addressing`](#addressing).
 
-You can edit it directly, and you can edit it with the CLI: `set zone`, `set interface zone`, `set address`, `set dhcp`, `set dns`, `set reservation` and their `no` counterparts change the one line they are about and leave your comments, your ordering and your formatting exactly as they were. Both are the same document; there is no second copy. See [cli.md](cli.md#the-system-configuration) for which keys have a verb and which do not — `services.ntp`, `gateway:` and `address6:` are the three that still need you to open the file.
+You can edit it directly, and you can edit it with the CLI: `set zone`, `set interface zone`, `set address`, `set dhcp`, `set dns`, `set reservation` and their `no` counterparts change the one line they are about and leave your comments, your ordering and your formatting exactly as they were. Both are the same document; there is no second copy. See [cli.md](cli.md#the-system-configuration) for which keys have a verb and which do not: `services.ntp`, `gateway:` and `address6:` are the three that still need you to open the file.
 
 Validate with `einheit-f check system`; every diagnostic code is in [error-codes.md](error-codes.md).
 
@@ -28,7 +28,7 @@ Who configures a port's name, addresses, MTU, routes and IPv6 autoconfiguration.
 
 | Value | f does | f does not |
 |---|---|---|
-| `f` | generates `10-f-<iface>.link` and `.network` (name pinning, address, gateway, routes, VLANs, the IPv6 stance's sysctls) and reloads networkd when they change | — |
+| `f` | generates `10-f-<iface>.link` and `.network` (name pinning, address, gateway, routes, VLANs, the IPv6 stance's sysctls) and reloads networkd when they change | nothing |
 | `external` | puts the port in its zone, attaches the firewall to it, and binds zone services to it | write any networkd unit for it (not even the empty "unconfigured" one), change its address, MTU or routes, set its IPv6 sysctls, or run `networkctl` for it |
 
 It can be set at top level, where it is the default for every interface, and on an interface, where it overrides that default. Both levels exist because the common cloud VM needs one line for all of its ports, and a VM that also serves DHCP on a lab port needs f to own that one port while cloud-init owns the uplink.
@@ -103,7 +103,7 @@ A zone is a name. Interfaces join it; services bind to it. Zones may be declared
 |---|---|---|---|
 | `ipv6` | `off`, `ra`, `full` | `off` | The zone's stance on IPv6, in **both** directions. |
 
-`off` means an incoming router advertisement does not reach the zone: the ports set `accept_ra=0` and `autoconf=0`, v6 forwarding stays off, and dnsmasq refuses to advertise or answer DHCPv6 there. It is not merely "we send no RAs" — the inbound direction is the one that matters, because a bench device that autoconfigures from an office RA routes around the v4 firewall entirely while every counter keeps climbing.
+`off` means an incoming router advertisement does not reach the zone: the ports set `accept_ra=0` and `autoconf=0`, v6 forwarding stays off, and dnsmasq refuses to advertise or answer DHCPv6 there. It is not merely "we send no RAs"; the inbound direction is the one that matters, because a bench device that autoconfigures from an office RA routes around the v4 firewall entirely while every counter keeps climbing.
 
 `ra` means this box is the router on that segment: it advertises a prefix and still accepts nobody else's. It requires an `address6:` on an interface in the zone (`SC031`).
 
@@ -127,19 +127,19 @@ interfaces:
     zone: testnet
 ```
 
-The key is the durable name — the label on the case and the name in the policy are the same string.
+The key is the durable name: the label on the case and the name in the policy are the same string.
 
 | Key | Values | |
 |---|---|---|
 | `addressing` | `f`, `external` | Overrides the document's [`addressing`](#addressing) for this port. |
 | `path` | `"pci-0000:01:00.0"` | Firmware/bus path, udev's `ID_PATH`, as networkd's `Path=` matches it. On an f-owned port one of `path` or `mac` is required (`SC004`). |
 | `mac` | `"52:54:00:aa:bb:01"` | The permanent MAC. |
-| `address` | CIDR, `dhcp`, or omitted | Omitted means link up with no L3 address — the normal state for a port that only carries filtered traffic. |
+| `address` | CIDR, `dhcp`, or omitted | Omitted means link up with no L3 address, the normal state for a port that only carries filtered traffic. |
 | `address6` | CIDR | Only legal in a zone whose stance is `ra` (`SC032`); it is the prefix we advertise. |
 | `gateway` | address | Must be inside this interface's own subnet (`SC011`). |
 | `zone` | zone name | Exactly one. Omitted means the port is in no zone and carries no zone-bound service. |
 
-An f-owned interface is pinned to a hardware identity, never to probe order. That pinning becomes a `.link` unit, which means a newly written name is not in effect on a running box until the rename happens — `show system` reports that as a pending rename rather than as a missing port.
+An f-owned interface is pinned to a hardware identity, never to probe order. That pinning becomes a `.link` unit, which means a newly written name is not in effect on a running box until the rename happens; `show system` reports that as a pending rename rather than as a missing port.
 
 **Prefer `path` to `mac`.** A MAC belongs to the NIC, and it changes when the NIC is replaced. On a VM it also changes when an autoscaling group (ASG, MIG, VMSS) replaces the instance. A configuration pinned by MAC then names ports that do not exist, and `fd` never arms. The bus path belongs to the slot, and the replacement has the same one. firstboot pins by path wherever udev knows one and falls back to the MAC where it does not; `--match mac` makes it use the MAC. `set interface zone` on a port the document has not seen still pins it to the MAC the kernel reports, except in an `addressing: external` document, where it writes the name alone.
 
@@ -210,7 +210,7 @@ services:
 |---|---|---|
 | `zone` | required | Binds the **server** half only. |
 | `upstream` | none | Empty means this box learns the time from nowhere (`SC044`). |
-| `serve` | `true` | `false` emits `port 0` — there is no listening socket at all, rather than one that refuses queries. |
+| `serve` | `true` | `false` emits `port 0`: there is no listening socket at all, rather than one that refuses queries. |
 
 The client half has no placement, because a client is outbound and needs none. The server answers only on the addresses derived from its zone, so it cannot answer the uplink.
 
@@ -223,10 +223,10 @@ The client half has no placement, because a client is outbound and needs none. T
 | `/etc/systemd/network/10-f-<iface>.link` | `interfaces[].mac` / `.path`, for f-owned ports only |
 | `/etc/systemd/network/10-f-<iface>.network` | `interfaces[].address`, `.gateway`, the zone's `ipv6`, for f-owned ports only |
 | `/etc/f/generated/dnsmasq.conf` | `zones`, `interfaces`, `services.dhcp`, `services.dns` |
-| `/etc/chrony/f-generated.conf` | `services.ntp` — **not** under `/etc/f/`, because Debian's AppArmor profile confines chronyd to `/etc/chrony/` |
+| `/etc/chrony/f-generated.conf` | `services.ntp`, **not** under `/etc/f/`, because Debian's AppArmor profile confines chronyd to `/etc/chrony/` |
 | `/etc/sysctl.d/10-f-ipv6.conf` | the per-zone `ipv6` stance, for f-owned ports only; the `default`/`all` autoconfiguration keys only when every port is f's |
 | `/etc/systemd/journald.conf.d/10-f.conf` | fixed policy: journal cap, rate limiter disabled |
 
-Each carries a digest of its own body. An edit is reported as drift rather than silently overwritten, and `apply system` removes generated files whose interface has left the model — a leftover `.link` still competes for a MAC, and udev decides that by filename order.
+Each carries a digest of its own body. An edit is reported as drift rather than silently overwritten, and `apply system` removes generated files whose interface has left the model: a leftover `.link` still competes for a MAC, and udev decides that by filename order.
 
 An `addressing: external` port appears in none of the networkd rows. `f-sysconf -c system.yaml render networkd` prints nothing for a document whose ports are all external.

@@ -2,7 +2,7 @@
 
 Every firewall that allows "egress to `api.example.com`" has to answer one question: which addresses is that? Most resolve the name themselves, on a timer, and hope the client got the same answer. For anything served from a CDN it did not, and a client that connects to a literal address was never asked. FWL answers it the other way round: the program watches the DNS answers a client actually receives and admits that client to exactly the addresses it was told, for exactly as long as the answer said. There is no DNS proxy, and nothing in userspace sees a query.
 
-This page is about endpoints zones -- a pod's veth, in Kubernetes -- because what is learned is learned **per endpoint**. The [specification](../FWL_V04_SPEC.md#dns-observed-tables--observe-dns_responses-into-table) has every rule; this is the working shape.
+This page is about endpoints zones -- a pod's veth, in Kubernetes -- because what is learned is learned **per endpoint**. The [specification](../FWL_V04_SPEC.md#dns-observed-tables-observe-dns_responses-into-table) has every rule; this is the working shape.
 
 ## Three tables and two rules
 
@@ -103,7 +103,7 @@ allow if pkt.proto == udp and pkt.dst_port == 53
 drop
 ```
 
-A class is an identity like any other, so it also works as the peer of a [policy table](../FWL_V04_SPEC.md#policy-over-identities-at-scale--policy-tables) entry: `(pkt.endpoint, ident(pkt.dst_ip, resolved)) in pol_eg` admits "this pod, this class, this port" as data. That is how f-agent's FQDNPolicy works, and why changing which pods may reach which names is a table write, never a compile.
+A class is an identity like any other, so it also works as the peer of a [policy table](../FWL_V04_SPEC.md#policy-over-identities-at-scale-policy-tables) entry: `(pkt.endpoint, ident(pkt.dst_ip, resolved)) in pol_eg` admits "this pod, this class, this port" as data. That is how f-agent's FQDNPolicy works, and why changing which pods may reach which names is a table write, never a compile.
 
 ## The TTL, and why there is a floor
 

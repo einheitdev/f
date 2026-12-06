@@ -28,7 +28,7 @@ The words f's documentation uses, in plain terms. Each entry says where to read 
 
 <a id="zone"></a>**zone.** A named group of interfaces that policy talks about, such as `lan` or `wan` on an appliance. See [concepts.md](concepts.md#interface-to-zone-the-unit-policy-talks-about).
 
-<a id="endpoints-zone"></a>**endpoints zone.** A zone whose interfaces are not known when the policy is compiled: `fd` attaches its programs to interfaces at runtime, as they appear. Kubernetes pods are an endpoints zone (`endpoints pods`): every pod's veth gets the same two programs. See [FWL_V04_SPEC.md](FWL_V04_SPEC.md#endpoints--tc-programs-attached-at-runtime).
+<a id="endpoints-zone"></a>**endpoints zone.** A zone whose interfaces are not known when the policy is compiled: `fd` attaches its programs to interfaces at runtime, as they appear. Kubernetes pods are an endpoints zone (`endpoints pods`): every pod's veth gets the same two programs. See [FWL_V04_SPEC.md](FWL_V04_SPEC.md#endpoints-tc-programs-attached-at-runtime).
 
 <a id="uplink"></a>**uplink.** The node's own network interface: the one that holds its address and leads to the other nodes and the outside. f attaches it to an endpoints zone of its own, `uplink`, for masquerade, NodePorts and FirewallPolicies that police the node.
 
