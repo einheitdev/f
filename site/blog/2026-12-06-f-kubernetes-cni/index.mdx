@@ -1,0 +1,120 @@
+---
+title: "einheit f: a Kubernetes CNI where policy is a program with tests"
+slug: f-kubernetes-cni
+authors: karl
+tags: [kubernetes, cni, ebpf, networkpolicy]
+---
+
+einheit f (f for short) is an eBPF datapath and a policy language, FWL, that compiles to BPF, and I build it. It runs as a firewall on a Linux box, and as a Kubernetes CNI: pod networking, NetworkPolicy, Services of every type with kube-proxy optional, masquerade, IPv4 and IPv6, and WireGuard between nodes. It is MIT-licensed, the numbers here are from release 0.15.0, and it is pre-1.0: its own resources are `v1alpha1`, and support is best effort for the latest release.
+
+In this post I cover the CNI: what I measured it doing against Cilium, the three things it does differently, and what it does not do.
+
+{/* truncate */}
+
+## Measured against upstream Cilium on GKE
+
+I ran f 0.15.0, as released and installed with `kubectl f install`, against upstream Cilium 1.20.5 on Google Kubernetes Engine on 2026-12-05. Cilium was installed with the Helm values of its own GKE guide, plus kube-proxy replacement. Two pairs of three-node clusters (`n2-standard-8`, one zone), each pair measured at the same time by the same harness: netperf request/response and connection rate, iperf3 throughput, UDP, on one node, across nodes and through a ClusterIP; 21 and 101 NetworkPolicies; Service programming up to 4,000 Services. Five repetitions each (three for the Hubble, restart and control runs). The harness runs against any kubeconfig, and every raw result is in the repository.
+
+![TCP_RR p50 latency and TCP_CRR rate per path, f 0.15.0 against Cilium 1.20.5](./cni-vs-cilium-0.15.0.png)
+
+What the runs showed:
+
+- **On one node, f was ahead on every cluster**, with Cilium's Hubble on or off: 12-23% more bandwidth in one stream, 18-19 against 21-22 µs per request, and 21-40% more connections a second than Cilium without Hubble (more than twice as many as with it).
+- **Across nodes**, both reached the VM's 16 Gb/s. f's median latency was lower in every comparison, 63-70 against 69-75 µs, and its connection rate was 4.7-16.9% higher than Cilium's without Hubble (14.5-52.5% higher than with it).
+- **Service programming** took about half Cilium's time at every count up to 4,000 Services: a new Service answered in 0.30-0.31 s against 0.58-0.60 s, and a selector change reached the new backend in 0.12-0.14 s against 0.32-0.34 s.
+- **Memory**, compared between pods with the same history (a pod's working set fell for both CNIs when it was restarted): f's pods used 37.3% of Cilium's on fresh installs (118 against 316 MiB per node), 34.5% after both were restarted (39 against 113), 50.0% after 4,000 Services (176 against 352) and 61.6% with WireGuard on both (101 against 164).
+- **With WireGuard on both**, f had the lower latency, 187 against 218 µs at the median across nodes (14% lower), and 26.8% more connections a second. Both hit a ceiling far below the VM's, 1.7-1.9 Gb/s. In the 0.9.0 comparison f's median with WireGuard had been 13-19% higher than Cilium's.
+
+What no longer holds: in the 0.9.0 comparison, f's p99 latency across nodes was lower on every cluster. This time it was lower on one pair (127-128 against 135-137 µs) and higher in three of four runs on the other (199-242 against 170 µs).
+
+Most of f's connection-rate lead over Cilium as installed is Hubble, Cilium's flow observability, which its chart turns on by default. On the same VMs, turning it off raised Cilium's connection rate across nodes by 33% and 30% on the two pairs, and cut the two nodes' CPU during that test from 2.4 cores to 0.5-0.6. That is why the connection rates above are given against Cilium without Hubble. f 0.9.0, measured on the same VMs as a control, came within 7% of 0.15.0, so the difference from 0.9.0's published numbers is the VMs, not the release.
+
+Where f was worse:
+
+- **p99 latency across nodes on the second pair**: 199-242 µs in three runs against Cilium's 170, and 198 against 173 through the ClusterIP. A fourth run there, after both DaemonSets were restarted, had f lower (149 against 180), and so did the first pair (128 against 137). It was not narrowed down to the VMs or to f: the CNIs were not swapped between the clusters.
+- **Small UDP datagrams through WireGuard**: 29-30% fewer 64-byte datagrams received, 72% of them lost against 56%.
+- **The share of 64-byte UDP lost on one node**: 2.4-3.2% against 1.5-1.9%, while f delivered 724-726 against 508-526 thousand datagrams a second.
+- **The agent's CPU while Services change**: 0.22 of a core per node while 3,000 Services were created, against Cilium's 0.05. Each one was still programmed in half the time.
+- **Memory with WireGuard on**: 61.6% of Cilium's, against 34.5-37.3% without, and 50.0% after 4,000 Services.
+
+Caveats that matter: Cilium was not tuned beyond its GKE guide, which leaves BPF host routing off and masquerade in iptables, and f was not tuned either. It was two pairs of clusters on one evening, in one zone; the ranges are the repetitions', and the spread between clusters is not in them. The [full comparison](/benchmarks/performance/#f-0150-against-upstream-cilium) has every table, the runs in order (including one void Cilium run and why), and the [raw results](https://github.com/einheitdev/f/blob/master/docs/perf-data/cni-gke-cilium-2026-12-05.json).
+
+## Policy as a program with tests
+
+NetworkPolicy says which pods may talk to which. It has no way to ban a source for what it does, to rate-limit per source, or to keep a blocklist as data. FWL does, so f adds a cluster-scoped resource whose body is an FWL program: `FirewallPolicy`. It carries its own packet tests.
+
+This one bans, for a minute, any source that opens more than four connections a second to the web pods:
+
+```yaml
+spec:
+  podSelector:
+    matchLabels: {app: web}
+  policy: |
+    table banned {
+      kind = ipv4
+      max = 65536
+      ttl = 60
+    }
+    endpoints pods
+
+    @tc_egress(pods)
+    drop if pkt.src_ip in banned
+    remember pkt.src_ip in banned if pkt.proto == tcp
+      and pkt.dst_port == 80 and pkt.tcp.syn and not pkt.tcp.ack
+      limited by rate_limit(3, per=src_ip)
+    allow
+  tests:
+    - name: four connections in a second ban the source
+      hook: tc_egress
+      sequence:
+        # connections 1-4 from 10.0.0.9: allow
+        - name: the fifth is dropped, the source is banned
+          builder: tcp(src_ip="10.0.0.9", src_port=5, dst_port=80, syn=true)
+          expected: {bpf_action: drop}
+```
+
+Every node's agent runs the tests before it puts the policy in force. A version that fails never reaches the datapath, and the version that last passed stays in force. `kubectl f policy test web-guard.yaml` runs the same check offline, in CI, with no cluster; change the limit to 5 and it fails, naming the step. The ban lives in a kernel table: nothing in userspace is on the packet path, and `kubectl f bans` and `kubectl f unban` list and lift entries on every node.
+
+A FirewallPolicy only takes traffic away. Its `allow` means "no objection", and the packet goes on to NetworkPolicy, so it can never open what a NetworkPolicy closes. Limits: no GeoIP, no admission webhook (the CI check is the gate before `kubectl apply`), no `status` on the object yet.
+
+## explain and simulate
+
+`kubectl f explain --from pod web/web-1 --to svc db/db:5432/tcp` says what f would do with a packet and why, without sending it: each hook the packet meets on the sending node, between nodes and on the receiving node, the rule that decided there, the Service translation, and the reply's way back. `kubectl f simulate` asks the same with FirewallPolicies from local files that are not applied yet, or with one left out.
+
+Both answer with fwl's interpreter, run against each node's compiled policy and table contents. The interpreter is one of three oracles every test case of the language runs through: the specification, the interpreter and the compiled BPF object in the kernel (`BPF_PROG_TEST_RUN`), which must agree on the verdict, the translations and the rule that decided. That is why the answer is the datapath's and not a model of it. Where it cannot know, it says so: a destination only an FQDNPolicy admits reads `DEPENDS on DNS`, because explain cannot see the DNS answers a pod holds.
+
+## Egress to DNS names, with no proxy
+
+NetworkPolicy has no field for a name, so f adds `FQDNPolicy`: "the checkout pods may reach `api.stripe.com` on 443". Each node's datapath watches the DNS responses delivered to its pods and learns the answers for that pod alone, for as long as their TTL says (held between 60 s and a day). There is no DNS proxy: nothing in userspace is on the DNS path, so restarting or upgrading the agent does not interrupt resolution, and what was learned survives the restart. It is exact for CDNs and round-robin names, because it records what this client was told.
+
+Its limits: DNS over TCP, DoT and DoH are not seen; at most eight answers of a response are read; and a pod that resolved a name just before its first FQDNPolicy existed is refused until it asks again.
+
+## Flow records
+
+With `flow-records` on (it is off by default), f records each connection a pod's veth admits, once, as it opens: both ends, the Service the client addressed, and the NetworkPolicies that allowed it. `kubectl f flows` reads them from every node, and each node can send them to an OpenTelemetry collector. The record rides on the conntrack insert, so packets of an established connection do no extra work at all: 31 ns per packet with records on or off. A recorded new connection costs about 42 ns more, on a new-flow path of 176 ns; a per-node rate caps that cost under churn. There is no flow UI like Hubble's.
+
+## Conformance
+
+On kind with Kubernetes v1.37.0, f as the only CNI and no kube-proxy, f 0.15.0 passed the upstream sig-network suites on five cluster shapes (dual stack natively routed, through a tunnel, IPv6-only, with WireGuard, with direct server return): NetworkPolicy 46 passed / 0 failed, Services 47 / 0, DualStack 22 / 0, every spec on its first run. SCTP, `[Serial]`, `[Disruptive]` and `[Flaky]` specs are skipped, and the list is published.
+
+On GKE (1.36, three nodes, kube-proxy installed as GKE installs it), 0.15.0 as released passed NetworkPolicy 45 / 0 and Services 47 / 0, and 15 of the 17 `[sig-network] LoadBalancers` specs. The two that failed check for disruption during a rolling update, and fail the same way with GKE's own CNI and kube-proxy. On EKS (1.37, three nodes, through a tunnel), NetworkPolicy 46 / 0 and Services 47 / 1; with WireGuard instead, Services 47 / 1 again. The one failure is a spec that dials a pod through the API server's proxy, which EKS's control plane cannot reach at a pod address outside the VPC. `kubectl f connectivity test --conformance` runs the same suites against your own cluster. Details: [conformance](/benchmarks/conformance/).
+
+## What it does not do
+
+No L7 (HTTP-aware) policy, no Gateway API or Ingress, no BGP, no cluster mesh, no flow UI. Cilium has all of these. SCTP is neither translated nor matched. The images and the chart are not signed and carry no SBOM; pin by digest until they are. It has been tested on Kubernetes 1.36 and 1.37 with kernels 6.12 and 6.18; AKS has not been tried. XDP NodePort acceleration exists in 0.15.0 but is experimental and has never run on a NIC with native XDP. Switching a running cluster from Cilium costs every pod its network for about 20 s on two kind nodes; the runbook is in the docs.
+
+## Try it
+
+On a machine with Docker, kind, kubectl and pipx:
+
+```
+curl -fsSLO \
+  https://raw.githubusercontent.com/einheitdev/f/v0.15.0/deploy/kind/kind.yaml
+kind create cluster --config kind.yaml
+pipx install \
+  "git+https://github.com/einheitdev/f@v0.15.0#subdirectory=kubectl-f"
+kubectl f install --platform kind
+kubectl f connectivity test
+```
+
+The [quickstart](/docs/quickstart-kind/) walks through it, then a NetworkPolicy, an FQDNPolicy and the FirewallPolicy above. The code is at [github.com/einheitdev/f](https://github.com/einheitdev/f); issues and pull requests are welcome, and [CONTRIBUTING.md](https://github.com/einheitdev/f/blob/master/CONTRIBUTING.md) and [GOVERNANCE.md](https://github.com/einheitdev/f/blob/master/GOVERNANCE.md) say how changes are made and decided.
