@@ -604,7 +604,7 @@ spec:
       terminationGracePeriodSeconds: 30
       initContainers:
         - name: install-cni
-          image: ghcr.io/einheitdev/f:0.15.1
+          image: ghcr.io/einheitdev/f:0.16.0-dev
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "-ec"]
           # Rename into place: a runtime execing the plugin mid-copy
@@ -632,7 +632,7 @@ spec:
             - name: cni-bin
               mountPath: /host/opt/cni/bin
         - name: mount-bpffs
-          image: ghcr.io/einheitdev/f:0.15.1
+          image: ghcr.io/einheitdev/f:0.16.0-dev
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "-ec"]
           # A node whose /sys/fs/bpf is not a bpffs (a kind node, a
@@ -663,7 +663,7 @@ spec:
         # `kubectl f install` and the chart leave it out unless
         # encryption is on (docs/security.md).
         - name: wireguard
-          image: ghcr.io/einheitdev/f-compiler:0.15.1
+          image: ghcr.io/einheitdev/f-compiler:0.16.0-dev
           imagePullPolicy: IfNotPresent
           command: ["/usr/bin/f-agent", "--prepare-wireguard"]
           env:
@@ -680,7 +680,7 @@ spec:
           securityContext:
             privileged: true
         - name: bootstrap
-          image: ghcr.io/einheitdev/f-compiler:0.15.1
+          image: ghcr.io/einheitdev/f-compiler:0.16.0-dev
           imagePullPolicy: IfNotPresent
           command: ["/usr/bin/f-agent", "--bootstrap"]
           env:
@@ -700,7 +700,7 @@ spec:
               mountPath: /tmp
       containers:
         - name: fd
-          image: ghcr.io/einheitdev/f:0.15.1
+          image: ghcr.io/einheitdev/f:0.16.0-dev
           imagePullPolicy: IfNotPresent
           # A crash leaves its last log lines as the termination message,
           # which kubectl describe and kubectl f status show.
@@ -783,7 +783,7 @@ spec:
               cpu: 100m
               memory: 64Mi
         - name: agent
-          image: ghcr.io/einheitdev/f-compiler:0.15.1
+          image: ghcr.io/einheitdev/f-compiler:0.16.0-dev
           imagePullPolicy: IfNotPresent
           # A crash leaves its last log lines as the termination message,
           # which kubectl describe and kubectl f status show.
