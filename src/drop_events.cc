@@ -6,9 +6,11 @@
 #include <arpa/inet.h>
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
+#include <net/if.h>
 
 #include <cstring>
 #include <format>
+#include <iterator>
 #include <utility>
 
 namespace f {
@@ -102,6 +104,9 @@ auto DecodeDropRecord(std::span<const uint8_t> raw)
   r.hook = p[28];
   r.family = p[29];
   r.proto = p[30];
+  // Versions 1 and 2 padded this byte with zero.
+  r.has_tcp_flags = version >= kDropEventVersionTcpFlags;
+  r.tcp_flags = r.has_tcp_flags ? p[31] : uint8_t{0};
   r.src_port = ReadU16(p + 32);
   r.dst_port = ReadU16(p + 34);
   std::memcpy(r.src, p + 36, 16);
@@ -109,6 +114,24 @@ auto DecodeDropRecord(std::span<const uint8_t> raw)
   // Version 1 padded these four bytes with zeros.
   r.policy_id = version >= 2 ? ReadU32(p + 68) : 0;
   return r;
+}
+
+auto TcpFlagNames(uint8_t flags) -> std::string {
+  static constexpr const char* kNames[] = {"fin", "syn", "rst", "psh",
+                                           "ack", "urg", "ece", "cwr"};
+  std::string out;
+  for (size_t bit = 0; bit < std::size(kNames); ++bit) {
+    if ((flags >> bit & 1) == 0) continue;
+    if (!out.empty()) out += ',';
+    out += kNames[bit];
+  }
+  return out;
+}
+
+auto KernelIfName(uint32_t ifindex) -> std::string {
+  char name[IF_NAMESIZE] = {};
+  if (if_indextoname(ifindex, name) == nullptr) return {};
+  return name;
 }
 
 auto PolicyIdOf(std::string_view sha256_hex) -> uint32_t {
@@ -135,17 +158,24 @@ auto PolicyIdOf(std::string_view sha256_hex) -> uint32_t {
 }
 
 auto NameDropRecord(const DropRecord& rec, const ZoneBundleHandles& bundle,
-                    const EndpointMgr& endpoints, int64_t wall_minus_mono)
-    -> DropEvent {
+                    const EndpointMgr& endpoints, int64_t wall_minus_mono,
+                    IfNameFn ifname) -> DropEvent {
   DropEvent ev;
   ev.time_ns = static_cast<int64_t>(rec.timestamp_ns) + wall_minus_mono;
   ev.zone = std::format("{:#010x}", rec.zone_id);
+  // Every zone's id; the endpoints zones' own table for a bundle whose
+  // loader kept only that one.
   for (const auto& [name, id] : bundle.endpoint_zone_ids) {
     if (id == rec.zone_id) ev.zone = name;
   }
-  ev.hook = rec.hook == 1   ? "tc_ingress"
-            : rec.hook == 2 ? "tc_egress"
-                            : std::to_string(rec.hook);
+  for (const auto& [name, id] : bundle.zone_ids) {
+    if (id == rec.zone_id) ev.zone = name;
+  }
+  const bool xdp = rec.hook == kDropHookXdp;
+  ev.hook = rec.hook == kDropHookTcIngress  ? "tc_ingress"
+            : rec.hook == kDropHookTcEgress ? "tc_egress"
+            : xdp                           ? "xdp"
+                                            : std::to_string(rec.hook);
   const bool is_default = rec.rule_index == kDropRuleDefault;
   ev.rule_index = is_default ? int64_t{-1}
                              : static_cast<int64_t>(rec.rule_index);
@@ -159,23 +189,36 @@ auto NameDropRecord(const DropRecord& rec, const ZoneBundleHandles& bundle,
   // A record of another compilation names a rule of ITS rule table:
   // naming it from the running bundle's would name the wrong rule.
   const bool other = ev.policy_match == "differs";
-  for (const auto& p : bundle.endpoint_programs) {
-    if (other) break;
-    if (p.zone != ev.zone || TcHookName(p.hook) != ev.hook) continue;
+  auto name_rule = [&](const ZoneRules& rules) {
     if (is_default) {
       ev.rule = "default drop";
-      ev.line = p.rules.default_action.line;
-      continue;
+      ev.line = rules.default_action.line;
+      return;
     }
-    for (const auto& r : p.rules.rules) {
+    for (const auto& r : rules.rules) {
       if (r.log_rule_index == static_cast<int>(rec.rule_index)) {
         ev.rule = r.text;
         ev.line = r.line;
       }
     }
+  };
+  // An XDP record's rule is one of its zone's own program; a tc
+  // record's, one of the zone's program on that hook.
+  for (const auto& p : bundle.programs) {
+    if (other || !xdp) break;
+    if (p.zone == ev.zone) name_rule(p.rules);
+  }
+  for (const auto& p : bundle.endpoint_programs) {
+    if (other || xdp) break;
+    if (p.zone != ev.zone || TcHookName(p.hook) != ev.hook) continue;
+    name_rule(p.rules);
   }
   ev.ifindex = rec.ifindex;
+  if (ifname != nullptr && rec.ifindex != 0) {
+    ev.interface = ifname(rec.ifindex);
+  }
   for (const auto& [name, e] : endpoints.endpoints) {
+    if (xdp) break;
     if (e.ifindex == static_cast<int>(rec.ifindex)) {
       ev.endpoint = name;
       ev.ident = e.ident;
@@ -187,11 +230,13 @@ auto NameDropRecord(const DropRecord& rec, const ZoneBundleHandles& bundle,
   ev.dst = AddressText(rec.family, rec.dst);
   ev.src_port = rec.src_port;
   ev.dst_port = rec.dst_port;
+  ev.has_tcp_flags = rec.has_tcp_flags;
+  ev.tcp_flags = TcpFlagNames(rec.tcp_flags);
   return ev;
 }
 
 auto DropEventToJson(const DropEvent& ev) -> nlohmann::json {
-  return {
+  nlohmann::json out = {
       {"seq", ev.seq},
       {"time_ns", ev.time_ns},
       {"zone", ev.zone},
@@ -210,7 +255,16 @@ auto DropEventToJson(const DropEvent& ev) -> nlohmann::json {
       {"dst", ev.dst},
       {"src_port", ev.src_port},
       {"dst_port", ev.dst_port},
+      {"interface", ev.interface},
   };
+  // The flags by name ("" for none set); null where the record did not
+  // carry them (a bundle compiled before drop-event ABI v3).
+  if (ev.has_tcp_flags) {
+    out["tcp_flags"] = ev.tcp_flags;
+  } else {
+    out["tcp_flags"] = nullptr;
+  }
+  return out;
 }
 
 auto DropEventLog::Add(DropEvent ev) -> void {

@@ -997,6 +997,10 @@ def _check_drop_events(program: ast.Program) -> None:
           span=span,
         ))
     rates.setdefault(e.drop_events, e.name)
+  for z in program.zones:
+    _check_zone_attrs(program, z)
+    if z.drop_events:
+      rates.setdefault(z.drop_events, z.name)
   if len(rates) > 1:
     named = ", ".join(f"'{z}' {r}" for r, z in sorted(rates.items()))
     raise FwlException(FwlError(
@@ -1005,8 +1009,43 @@ def _check_drop_events(program: ast.Program) -> None:
         f"zones ask for different drop_events rates ({named}); the rate "
         f"is the node's, one budget for every zone, so name one"
       ),
-      span=next(e.drop_events_span or e.span for e in program.endpoints
-                if e.drop_events),
+      span=next(d.drop_events_span or d.span
+                for d in (*program.endpoints, *program.zones)
+                if d.drop_events),
+    ))
+
+
+def _check_zone_attrs(program: ast.Program, z: ast.ZoneDecl) -> None:
+  """A zone's `drop_events` and `stats` where a program can keep them.
+
+  Both are things the zone's own `@xdp` program does, so a zone that is
+  only a redirect destination has nothing to do either with; and a drop
+  event names a rule, which a Tier 2 body does not have.
+  """
+  block = next((zp for zp in program.programs
+                if not zp.hook.is_tc and zp.zone_name == z.name), None)
+  for attr, on, span in (
+      ("drop_events", bool(z.drop_events), z.drop_events_span),
+      ("stats", z.stats, z.stats_span)):
+    if on and block is None:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"zone '{z.name}' has {attr} and no @xdp block; it is the "
+          f"zone's own program that records, and a zone that is only "
+          f"redirected to runs none"
+        ),
+        span=span or z.span,
+      ))
+  if z.drop_events and block.function is not None:
+    raise FwlException(FwlError(
+      category="semantic",
+      message=(
+        f"zone '{z.name}' has drop_events and a Tier 2 @xdp block; a "
+        f"drop event names the rule that dropped the packet, and a "
+        f"Tier 2 body has no rules"
+      ),
+      span=z.drop_events_span or z.span,
     ))
 
 
@@ -1406,6 +1445,7 @@ def _bind_handoff(program: ast.Program) -> None:
                      ("tunnel6", e.tunnel6 is not None),
                      ("sockets", e.sockets is not None),
                      ("drop_events", bool(e.drop_events)),
+                     ("stats", e.stats),
                      ("flow_records", bool(e.flow_records))):
       if on:
         raise _handoff_error(

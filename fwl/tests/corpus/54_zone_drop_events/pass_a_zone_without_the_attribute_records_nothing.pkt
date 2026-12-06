@@ -1,0 +1,15 @@
+name: "an XDP zone without drop_events records nothing"
+source_fw: |
+  zone wan = [wan0]
+
+  @xdp(wan)
+  default drop
+
+ingress_zone: wan
+test_packet:
+  builder: tcp(src_ip="203.0.113.7", dst_ip="192.0.2.10", src_port=40000, dst_port=22)
+
+expected:
+  bpf_action: drop
+  drop_events: []
+  drop_stats: {}

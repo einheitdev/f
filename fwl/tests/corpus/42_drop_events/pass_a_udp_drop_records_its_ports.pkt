@@ -13,5 +13,5 @@ test_packet:
 expected:
   bpf_action: drop
   drop_events:
-    - {zone: pods, hook: tc_ingress, rule: 0, family: 4, proto: udp, src: "10.244.0.10", dst: "10.96.0.10", src_port: 33333, dst_port: 53}
+    - {zone: pods, hook: tc_ingress, rule: 0, family: 4, proto: udp, src: "10.244.0.10", dst: "10.96.0.10", src_port: 33333, dst_port: 53, tcp_flags: ""}
   drop_stats: {recorded: 1}

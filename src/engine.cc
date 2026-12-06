@@ -7,6 +7,7 @@
 #include "f/watcher.h"
 #include "f/engine.h"
 #include "f/reload.h"
+#include "f/verdicts.h"
 
 #include <arpa/inet.h>
 #include <net/if.h>
@@ -504,37 +505,7 @@ auto HandleRequest(Engine& e, const std::string& req_str)
       return json({{"ok", true}, {"confirmed", version}}).dump();
     }
     case Cmd::kGetZones: {
-      // v0.4 multi-zone bundle topology. Empty on the single-program
-      // path (no zones declared).
-      json arr = json::array();
-      for (const auto& p : e.zone_bundle.programs) {
-        json attached = json::array();
-        // Aggregate the XDP attach mode across the zone's interfaces:
-        // a single value if they agree, "mixed" otherwise.
-        std::string mode;
-        for (int idx : p.ifindexes) {
-          char nm[IF_NAMESIZE] = {};
-          if (if_indextoname(static_cast<unsigned int>(idx), nm)) {
-            attached.push_back(std::string(nm));
-          }
-          auto m = XdpMode(idx);
-          if (mode.empty()) {
-            mode = m;
-          } else if (mode != m) {
-            mode = "mixed";
-          }
-        }
-        arr.push_back({
-            {"zone", p.zone},
-            {"interfaces", p.interfaces},
-            {"redirects_to", p.redirects_to},
-            {"masquerades", p.masquerades},
-            {"attached", attached},
-            {"attached_count", p.ifindexes.size()},
-            {"xdp_mode", mode.empty() ? "none" : mode},
-        });
-      }
-      return arr.dump();
+      return ZonesAnswer(e).dump();
     }
     case Cmd::kGetNat: {
       json j;
@@ -961,6 +932,46 @@ auto ServiceLinkEvents(Engine& e, const LinkDrain& drain,
     dropped.insert(dropped.end(), d.begin(), d.end());
   }
   return dropped;
+}
+
+auto ZonesAnswer(const Engine& e) -> json {
+  // v0.4 multi-zone bundle topology. Empty on the single-program
+  // path (no zones declared).
+  json arr = json::array();
+  for (const auto& p : e.zone_bundle.programs) {
+    json attached = json::array();
+    // Aggregate the XDP attach mode across the zone's interfaces:
+    // a single value if they agree, "mixed" otherwise.
+    std::string mode;
+    for (int idx : p.ifindexes) {
+      char nm[IF_NAMESIZE] = {};
+      if (if_indextoname(static_cast<unsigned int>(idx), nm)) {
+        attached.push_back(std::string(nm));
+      }
+      auto m = XdpMode(idx);
+      if (mode.empty()) {
+        mode = m;
+      } else if (mode != m) {
+        mode = "mixed";
+      }
+    }
+    arr.push_back({
+        {"zone", p.zone},
+        {"interfaces", p.interfaces},
+        {"redirects_to", p.redirects_to},
+        {"masquerades", p.masquerades},
+        {"attached", attached},
+        {"attached_count", p.ifindexes.size()},
+        {"xdp_mode", mode.empty() ? "none" : mode},
+        // What the zone's program returned, counted (`stats = on`), or
+        // `{"enabled": false}`: an older client reads past the key.
+        {"stats", VerdictsToJson(ReadVerdictRows(p.verdicts_fd))},
+        // The zone's `drop_events` rate, records a second; 0 for a
+        // zone that records none.
+        {"drop_events", p.drop_events},
+    });
+  }
+  return arr;
 }
 
 auto ServiceDropEvents(Engine& e) -> size_t {

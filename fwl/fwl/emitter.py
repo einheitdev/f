@@ -20,6 +20,7 @@ import re
 from . import analyzer
 from . import ast
 from . import drop_abi
+from . import verdict_abi
 from . import flow_abi
 from . import log_abi
 from . import splitter
@@ -594,6 +595,19 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
       "a tally of what the running programs did. A reload starts it "
       "again, as it starts the zone counters"
     ),
+  ),
+  _MapKind(
+    r"fwl_verdicts", MapScope.PRIVATE,
+    "verdict counters: per-CPU packets and bytes of every verdict THIS "
+    "program returned (`stats = on`). One program's own tally: a zone's "
+    "figures are its own, and an endpoints zone's two hooks see "
+    "different packets",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "a tally of what the running program did. A reload starts it "
+      "again, as it starts the zone counters"
+    ),
+    private_name=r"fwl_verdicts_{zone}",
   ),
   _MapKind(
     r"fwl_flow_events", MapScope.SHARED,
@@ -1307,6 +1321,10 @@ class MapNames:
   def counters(self) -> str:
     """The per-zone counter array."""
     return self.qualified("fwl_counters")
+
+  def verdicts(self) -> str:
+    """The per-program verdict counters."""
+    return self.qualified(verdict_abi.MAP)
 
   def log_sample(self) -> str:
     """The per-zone log-sampling accumulator."""
@@ -2036,13 +2054,43 @@ _EP_GUARD_CALL = "  if (!fwl_ep_source_ok(ctx)) return TC_ACT_SHOT;\n"
 DROP_EVENT_RETURN = "return fwl_drop_event(ctx, {rule});"
 
 
+def zone_decl_of(zp: ast.ZoneProgram, endpoints, zones=()):
+  """The declaration of `zp`'s zone: the `endpoints` one of a tc block,
+  the `zone` one of an XDP block; None for the undeclared zone of a
+  bare `@xdp(<interface>)`."""
+  decls = endpoints if zp.hook.is_tc else zones
+  return next((d for d in decls or () if d.name == zp.zone_name), None)
+
+
+# The one tc verdict the common tc declarations do not name.
+_TC_REDIRECT_DECL = """\
+#ifndef TC_ACT_REDIRECT
+#define TC_ACT_REDIRECT 7
+#endif
+
+"""
+
+
 def drop_events_rate(zp: ast.ZoneProgram,
-                     endpoints: list[ast.EndpointsDecl]) -> int:
+                     endpoints: list[ast.EndpointsDecl],
+                     zones: list[ast.ZoneDecl] | tuple = ()) -> int:
   """The `drop_events` rate of `zp`'s zone; 0 when it records none."""
-  if zp.hook.kind not in (ast.HOOK_TC_INGRESS, ast.HOOK_TC_EGRESS):
-    return 0
-  decl = next((e for e in endpoints if e.name == zp.zone_name), None)
+  decl = zone_decl_of(zp, endpoints, zones)
   return decl.drop_events if decl is not None else 0
+
+
+def counts_verdicts(zp: ast.ZoneProgram,
+                    endpoints: list[ast.EndpointsDecl],
+                    zones: list[ast.ZoneDecl] | tuple = ()) -> bool:
+  """Whether `zp`'s zone says `stats = on`."""
+  decl = zone_decl_of(zp, endpoints, zones)
+  return decl is not None and decl.stats
+
+
+def verdict_map_name(zp: ast.ZoneProgram, bundle: bool = True) -> str:
+  """The name `zp`'s object declares its verdict counters under: in a
+  bundle, or alone (the BPF oracle's object)."""
+  return MapNames(zp.unit_name if bundle else None).verdicts()
 
 
 def _record_drops(text: str, rule: int | None) -> str:
@@ -2050,9 +2098,11 @@ def _record_drops(text: str, rule: int | None) -> str:
   returning through the drop-event helper. `rule` None is the default.
 
   A Tier 1 rule's C returns XDP_DROP only for its own `drop` (a
-  rate-limited one's included): a tc block carries no NAT rule, and the
-  Services, masquerade and source-check refusals are in helpers, not in
-  a rule's text.
+  rate-limited one's included) and, in an XDP block, for a NAT rule
+  whose rewrite could claim no reply mapping -- which is not a policy
+  drop, has its tally (`fwl_nat_stats`), and is kept from here by
+  `_records_drops`. The Services, masquerade, routing and source-check
+  refusals are in helpers, not in a rule's text.
   """
   ret = DROP_EVENT_RETURN.format(
     rule="FWL_DROP_DEFAULT" if rule is None else rule)
@@ -2094,6 +2144,30 @@ def _record_flows(text: str, rule: int | None) -> str:
     text = text.replace(
       insert, FLOW_EVENT_CALL.format(insert=insert[:-1], rule=name))
   return text
+
+
+def _records_drops(rule: ast.Rule) -> bool:
+  """Whether `rule`'s own XDP_DROP is a policy drop: every rule's but a
+  NAT action's, whose only drop is its refusal."""
+  return rule.action not in ast.NAT_ACTIONS
+
+
+# The entry of every program an object holds, as the emitter writes it.
+_PROGRAM_HEAD_RE = re.compile(
+  r'SEC\("xdp"\)\nint (fwl_\w+)\(struct xdp_md \*ctx\) \{')
+
+
+def _count_verdicts(programs: str) -> str:
+  """`programs` (an object's entry program, or the stages of its
+  pipeline) with every program counting the verdict it returns: its
+  body becomes an inlined function and the program runs it and counts
+  (`verdict_abi.WRAPPER_TEMPLATE`)."""
+  entries = _PROGRAM_HEAD_RE.findall(programs)
+  bodies = _PROGRAM_HEAD_RE.sub(
+    r"static __always_inline int \1_body(struct xdp_md *ctx) {",
+    programs)
+  return bodies + "\n" + "\n".join(
+    verdict_abi.wrapper(e) for e in entries)
 
 
 def _record_events(text: str, rule: int | None, drops: bool,
@@ -12068,6 +12142,7 @@ def emit(program: ast.Program, *, split: bool | None = None) -> str:
     iface_counts=zone_iface_counts(program.zones),
     endpoints=program.endpoints,
     policy_id=drop_abi.policy_id(program.source_sha256),
+    zones=program.zones,
   )
 
 
@@ -12080,8 +12155,13 @@ def _emit_zone_source(
   endpoints: list[ast.EndpointsDecl] | None = None,
   policy_id: int = 0,
   accel: bool = False,
+  zones: list[ast.ZoneDecl] | None = None,
 ) -> str:
   """Emit one zone's complete BPF C source.
+
+  `zones` are the unit's `zone` declarations, for what an XDP block's
+  zone asks of its program (`drop_events`, `stats`), as `endpoints` are
+  for a tc block's.
 
   `accel` (FWL_V04_SPEC.md § XDP NodePort) asks for the source of a
   `@tc_ingress` block as `accel.emit_object` builds the zone's XDP
@@ -12278,9 +12358,19 @@ def _emit_zone_source(
   guard_decl = _maybe_pin(_EP_GUARD_DECL, pinned_shared) if guarded else ""
   # Drop events: only in a zone that asks, so every other object is
   # what it was before they existed.
-  drop_rate = drop_events_rate(zp, endpoints or []) if target.is_tc else 0
+  drop_rate = drop_events_rate(zp, endpoints or [], zones or [])
   drop_decl = (_maybe_pin(drop_abi.c_decl(drop_rate), pinned_shared)
                if drop_rate else "")
+  # Verdict counters likewise. Not in the XDP NodePort object built
+  # from this text (`accel`), which has its own tally.
+  counted = (not accel
+             and counts_verdicts(zp, endpoints or [], zones or []))
+  verdict_decl = ""
+  if counted:
+    verdict_decl = _maybe_pin(
+      verdict_abi.c_decl(names.verdicts()), pinned_shared)
+    if target.is_tc:
+      verdict_decl = _TC_REDIRECT_DECL + verdict_decl
   # Flow records likewise, and with the zone's Services, the slot their
   # frontend lookup's key is built in (never pinned).
   flow_rate = flow_records_rate(zp, endpoints or []) if target.is_tc else 0
@@ -12456,9 +12546,9 @@ def _emit_zone_source(
     route_helpers += _EP_GUARD_HELPERS
   if drop_rate:
     route_helpers += drop_abi.helper(
-      zone_name, drop_abi.HOOK_TC_INGRESS
-      if zp.hook.kind == ast.HOOK_TC_INGRESS else drop_abi.HOOK_TC_EGRESS,
-      policy_id)
+      zone_name, drop_abi.HOOKS[zp.hook.kind], policy_id)
+  if counted:
+    route_helpers += verdict_abi.helper(names.verdicts(), target.is_tc)
   if flow_rate:
     route_helpers += flow_abi.helper(
       zone_name, flow_abi.HOOK_TC_INGRESS
@@ -12581,7 +12671,7 @@ def _emit_zone_source(
     f"{log_decl}{log_sample_decl}{counter_decl}{rl_maps}{geoip_block}"
     f"{table_block}{conntrack_decl}{nat_decl}{devmaps}{rl_t2_block}"
     f"{endpoint_decl}{ep_addr_decl}{ep_decl}{guard_decl}{frag_decl}"
-    f"{svc_decl}{tun_decl}{drop_decl}{flow_decl}"
+    f"{svc_decl}{tun_decl}{drop_decl}{flow_decl}{verdict_decl}"
   )
 
   if plan.split and accel:
@@ -12597,6 +12687,8 @@ def _emit_zone_source(
     )
     if route_out is not None:
       programs = route_out(programs)
+    if counted:
+      programs = _count_verdicts(programs)
     scratch_struct = _emit_scratch_struct(zp)
     # The scratch + prog_array are object-private transients (per-packet
     # per-CPU metadata; this zone's own stage table). They must NOT pin
@@ -12634,7 +12726,8 @@ char _license[] SEC("license") = "GPL";
     body = "".join(
       _record_events(
         _emit_rule(names, r, i, counter_slots, ct_create, zone_name,
-                   redirect_create), i, bool(drop_rate), bool(flow_rate))
+                   redirect_create), i,
+        bool(drop_rate) and _records_drops(r), bool(flow_rate))
       for i, r in enumerate(zp.rules)
     )
     final_stmt = _record_events(_emit_final_stmt(zp, ct_create), None,
@@ -12643,14 +12736,17 @@ char _license[] SEC("license") = "GPL";
     body = route_out(body)
     final_stmt = route_out(final_stmt)
 
-  src = f"""{_HEADER}{tc_decl}
-{maps_block}
-{nat_helpers}{route_helpers}
-{helper_protos}{helper_defs}SEC("xdp")
+  program_text = f"""SEC("xdp")
 int fwl_prog(struct xdp_md *ctx) {{
 {tc_pull}{prelude}{nat_denat}{body}  {final_stmt}
 }}
-
+"""
+  if counted:
+    program_text = _count_verdicts(program_text)
+  src = f"""{_HEADER}{tc_decl}
+{maps_block}
+{nat_helpers}{route_helpers}
+{helper_protos}{helper_defs}{program_text}
 char _license[] SEC("license") = "GPL";
 {counter_table}"""
   if accel:
@@ -12867,7 +12963,7 @@ def _emit_split_programs(
         _record_events(_emit_rule(
           names, zp.rules[i], i, counter_slots, ct_create, zone_name,
           redirect_create,
-        ), i, drop_events, flow_records)
+        ), i, drop_events and _records_drops(zp.rules[i]), flow_records)
         for i in range(lo, hi)
       )
       if stage.is_last:
@@ -12965,6 +13061,7 @@ def emit_bundle(program: ast.Program) -> dict[str, str]:
       iface_counts=zone_iface_counts(program.zones),
       endpoints=program.endpoints,
       policy_id=drop_abi.policy_id(program.source_sha256),
+      zones=program.zones,
     )
   # The egress tracker is part of the bundle's map graph, not an extra
   # beside it: it declares the same pinned `conntrack`. Emitting it here

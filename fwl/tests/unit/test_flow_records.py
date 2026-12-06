@@ -332,8 +332,8 @@ class TestTheAbi:
 
   def test_a_drop_record_is_not_a_flow_record(self):
     drop = struct.pack(drop_abi.FORMAT, drop_abi.MAGIC, drop_abi.VERSION,
-                       drop_abi.SIZE, 0, 0, 0, 0, 1, 4, 6, 0, 0, bytes(16),
-                       bytes(16), 0) + bytes(24)
+                       drop_abi.SIZE, 0, 0, 0, 0, 1, 4, 6, 0, 0, 0,
+                       bytes(16), bytes(16), 0) + bytes(24)
     with pytest.raises(flow_abi.FlowAbiError, match="magic"):
       flow_abi.decode(drop)
 

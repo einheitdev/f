@@ -1,0 +1,15 @@
+name: "stats on a zone with no @xdp block is refused"
+source_fw: |
+  zone wan = [wan0] { stats = on }
+  zone lan = [lan0]
+
+  @xdp(lan)
+  redirect to wan
+
+ingress_zone: lan
+test_packet:
+  builder: tcp(src_ip="10.0.0.5", dst_port=80)
+
+expected:
+  compiles: false
+  compile_error_pattern: "zone 'wan' has stats and no @xdp block"

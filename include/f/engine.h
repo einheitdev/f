@@ -280,6 +280,11 @@ auto ServiceLinkEvents(Engine& e, const LinkDrain& drain,
                        std::int64_t now_s, std::int64_t sweep_s = 30)
     -> std::vector<std::string>;
 
+/// `zones` (opcode 9): every XDP zone of the running bundle, with its
+/// interfaces, where it redirects, its verdict counters (`stats`,
+/// f/verdicts.h) and its drop-event rate. Public for the tests.
+auto ZonesAnswer(const Engine& e) -> nlohmann::json;
+
 /// The drop events' upkeep of the main loop: follow the running
 /// bundle's ring (a reload replaces it), drain it, and name and keep
 /// what it held. The count kept. Public for the tests.

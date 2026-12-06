@@ -851,6 +851,11 @@ def _interpreter_oracle(
                            result.drop_stats, "interpreter")
   if drop_diff:
     return OracleResult("interpreter", "fail", drop_diff)
+  verdict_diff = _check_verdicts(
+    case.expected, _interp_verdicts(program, action, case.packet.raw),
+    "interpreter")
+  if verdict_diff:
+    return OracleResult("interpreter", "fail", verdict_diff)
   flow_diff = _check_flows(case.expected, result.flow_records,
                            result.flow_stats, "interpreter")
   if flow_diff:
@@ -1190,6 +1195,12 @@ def _bpf_oracle(
     if log_diff:
       return OracleResult("bpf", "fail", log_diff)
 
+  if not endpoints and tun is None:
+    # The plain run's result and the topology's both carry them.
+    verdict_diff = _check_verdicts(
+      case.expected, getattr(result, "verdict_deltas", {}), "bpf")
+    if verdict_diff:
+      return OracleResult("bpf", "fail", verdict_diff)
   if not endpoints and case.topology is None and tun is None:
     drop_diff = _check_drops(case.expected, *_bpf_drops(result, program),
                              "bpf")
@@ -1472,6 +1483,13 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
         f"step {i} ({step.name}): expected {_word(want)}, "
         f"got {_word(action)}",
       )
+    verdict_diff = _check_verdicts(
+      step.expected, _interp_verdicts(
+        programs[step.hook or case.hook], action, step.packet.raw),
+      "interpreter")
+    if verdict_diff:
+      return OracleResult(
+        "interpreter", "fail", f"step {i} ({step.name}): {verdict_diff}")
     ct_diff = _check_conntrack(step.expected, ct.entries(), "interpreter")
     if ct_diff:
       return OracleResult(
@@ -1765,6 +1783,11 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
     if drop_diff:
       return OracleResult(
         "bpf", "fail", f"step {i} ({step.name}): {drop_diff}")
+    verdict_diff = _check_verdicts(
+      step.expected, getattr(res, "verdict_deltas", {}), "bpf")
+    if verdict_diff:
+      return OracleResult(
+        "bpf", "fail", f"step {i} ({step.name}): {verdict_diff}")
     flow_diff = _check_flows(step.expected, *_bpf_flows(res, program),
                              "bpf")
     if flow_diff:
@@ -2522,6 +2545,27 @@ def _check_drops(expected: dict, events, stats, oracle: str) -> str:
     if want_s != stats:
       return f"{oracle}: drop_stats {stats}, expected {want_s}"
   return ""
+
+
+def _check_verdicts(expected: dict, got: dict, oracle: str) -> str:
+  """Compare the verdict counter rows a packet moved, when asserted: a
+  complete claim, every row it moved and each one's packets and bytes."""
+  if "verdict_stats" not in expected:
+    return ""
+  want = expected["verdict_stats"]
+  if want != got:
+    return f"{oracle}: verdict_stats {got}, expected {want}"
+  return ""
+
+
+def _interp_verdicts(program, action, frame: bytes) -> dict:
+  """The rows the interpreter says one packet moved: the verdict the
+  block returned, one packet of the frame's length; {} for a zone that
+  does not count."""
+  if not interpreter.counts_verdicts(program):
+    return {}
+  return {interpreter.verdict_name(action):
+          {"packets": 1, "bytes": len(frame)}}
 
 
 def _bpf_drops(result, program) -> tuple[list, dict]:

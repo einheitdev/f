@@ -1,0 +1,19 @@
+name: "a source the table does not hold is allowed and records nothing"
+source_fw: |
+  table blocked { kind = cidr4 max = 16 source = "/etc/f/blocked.txt" }
+  zone wan = [wan0] { drop_events = on }
+
+  @xdp(wan)
+  drop if pkt.src_ip in blocked
+  default allow
+
+ingress_zone: wan
+table_data:
+  blocked: ["203.0.113.0/24"]
+test_packet:
+  builder: tcp(src_ip="198.51.100.7", dst_ip="192.0.2.10", src_port=40000, dst_port=443, syn=true)
+
+expected:
+  bpf_action: allow
+  drop_events: []
+  drop_stats: {}

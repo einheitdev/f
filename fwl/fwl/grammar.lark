@@ -64,7 +64,14 @@ xdp_block     : hook_decl body_item*
 // `zone <name> = [<iface>, ...]`. An empty bracket list is admitted by
 // the grammar so the analyzer can report a typed "empty zone" error
 // rather than a bare syntax error.
-zone_decl     : ZONE IDENTIFIER "=" "[" (IDENTIFIER ("," IDENTIFIER)*)? "]"
+//
+// An optional attribute block after the list, named like an endpoints
+// zone's and spelt with its words: `drop_events = on | off | <records
+// per second>` and `stats = on | off` (FWL_V04_SPEC.md § Drop events,
+// § Verdict counters). A zone without one parses as it always did.
+zone_decl     : ZONE IDENTIFIER "=" "[" (IDENTIFIER ("," IDENTIFIER)*)? "]" zone_attrs?
+
+zone_attrs    : "{" endpoints_attr* "}"
 
 // TABLES.md: `table <name> { kind = ... max = ... source = "..." }`.
 // The attribute list is a brace block rather than a bracket list

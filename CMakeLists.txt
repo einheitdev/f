@@ -366,6 +366,7 @@ add_library(libf-engine STATIC
   src/bundle_verify.cc
   src/config.cc
   src/drop_events.cc
+  src/verdicts.cc
   src/flow_events.cc
   src/engine.cc
   src/health.cc

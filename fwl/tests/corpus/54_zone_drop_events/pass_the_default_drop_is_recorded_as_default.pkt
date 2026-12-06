@@ -1,0 +1,17 @@
+name: "an XDP zone's default drop is recorded as the default"
+source_fw: |
+  zone wan = [wan0] { drop_events = on }
+
+  @xdp(wan)
+  allow if pkt.proto == tcp and pkt.dst_port == 443
+  default drop
+
+ingress_zone: wan
+test_packet:
+  builder: udp(src_ip="203.0.113.7", dst_ip="192.0.2.10", src_port=5353, dst_port=53)
+
+expected:
+  bpf_action: drop
+  drop_events:
+    - {zone: wan, hook: xdp, rule: default, family: 4, proto: udp, src: "203.0.113.7", dst: "192.0.2.10", src_port: 5353, dst_port: 53, tcp_flags: ""}
+  drop_stats: {recorded: 1}

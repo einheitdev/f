@@ -729,6 +729,14 @@ resolved to ifindexes by the daemon at load time (a missing interface is
 a load-time error, not a compile error; interfaces may appear after
 boot).
 
+A zone may carry an attribute block after its interface list, written as an `endpoints` zone's is and with its words:
+
+```
+zone wan = [wan0] { drop_events = on  stats = on }
+```
+
+`drop_events = on | off | <records per second>` has the zone's XDP program record what its rules drop (§ Drop events); `stats = on | off` has it count every verdict it returns (§ Verdict counters). Both are off by default, and a zone without the block, with an empty one, or with both `off` compiles to exactly the bytes it did before the block existed. The attributes are the zone's and not the `@xdp` block's because they are the zone's in an `endpoints` declaration, because a zone has one block, and because the bare `@xdp(<interface>)` form, which has no declaration, is the degenerate single-program case that asks for nothing.
+
 #### Type rules
 
 A zone name is a compile-time identifier, not a runtime value. It
@@ -740,6 +748,9 @@ actions, and `pkt.zone` comparisons, never as a packet-field operand.
 - **Empty zone**: `zone wan = []`: a zone needs ≥ 1 interface.
 - **Duplicate zone name**: two `zone <name> = ...` with the same name.
 - **Overlapping interface**: one interface listed in two zones.
+- **Unknown or repeated attribute**: `zone 'wan': unknown attribute '<key>' (the attributes are drop_events and stats)`, `zone 'wan' repeats attribute '<key>'`.
+- **A value that is not the attribute's**: `zone 'wan': drop_events is on, off, or records per second from 1 to 1000000`, `zone 'wan': stats is on or off`.
+- **An attribute on a zone with no `@xdp` block**: `zone 'wan' has drop_events and no @xdp block` (likewise `stats`): it is the zone's own program that records and counts, and a zone that is only redirected to runs none.
 
 ### 6.2 Per-zone `@xdp` blocks
 
@@ -3183,7 +3194,7 @@ IPv6 (the same over `services6`); a frontend with ClientIP affinity or origins; 
 
 ## Drop events: why a pod's packet was dropped
 
-A counter says how many packets a policy dropped; it cannot say whose. An endpoints zone declared with `drop_events` has its tc programs record each packet a rule or the zone's default drops, with the rule, the program and the packet, into one ring buffer for the bundle, so a consumer (`fd`, and through it f-agent on a Kubernetes node) can say which pod's packet to which pod was refused, by what. The log action (§ 6.8) is not this: it is a rule of its own, evaluated beside the drop, and its record names neither the hook nor an IPv6 address.
+A counter says how many packets a policy dropped; it cannot say whose. A zone declared with `drop_events` has its programs record each packet a rule or the zone's default drops, with the rule, the program and the packet, into one ring buffer for the bundle, so a consumer (`fd`, and through it `einheit-f show drops` and the dashboard on a firewall, f-agent on a Kubernetes node) can say which packet was refused, by what. The zone is an `endpoints` zone, whose programs are tc and whose drops are a pod's, or (*since 0.16*) an ordinary zone, whose program is XDP and whose drops are a firewall's. The log action (§ 6.8) is not this: it is a rule of its own, evaluated beside the drop, and its record names neither the hook nor an IPv6 address.
 
 ### Construct
 
@@ -3191,35 +3202,40 @@ A counter says how many packets a policy dropped; it cannot say whose. An endpoi
 endpoints pods { drop_events = on }       # at most 100 records a second
 endpoints pods { drop_events = 20 }       # at most 20
 endpoints pods { drop_events = off }      # the default: nothing recorded
+
+zone wan = [wan0] { drop_events = on }    # the same, of an XDP zone
 ```
 
-`on` is 100. A number is records per second, 1 to 1000000. Refused: any other value (`drop_events is on, off, or records per second ...`); the attribute on a tunnel zone, whose drops are its decapsulation's; on a zone with a Tier 2 block, which has no rule for a record to name; and two zones asking for two rates, because the rate is the node's (below).
+`on` is 100. A number is records per second, 1 to 1000000. Refused: any other value (`drop_events is on, off, or records per second ...`, naming the declaration: `endpoints 'pods': ...` or `zone 'wan': ...`); the attribute on a tunnel zone, whose drops are its decapsulation's; on a zone with a Tier 2 block, which has no rule for a record to name; on a `zone` with no `@xdp` block, which runs no program; and two zones asking for two rates, `zone` or `endpoints` alike, because the rate is the node's (below).
 
 ### What is recorded
 
-A packet dropped by a `drop` rule of the zone's `@tc_ingress` or `@tc_egress` block (a `drop ... limited by` rule when it fires), or by the block's `default drop`. Nothing else: the source check's drops (§ Source addresses) have their tally, `fwl_ep_guard`; a Service with no backend, a masquerade refusal and a tunnel's refusals have theirs (`fwl_svc_stats`, `fwl_masq_stats`, `fwl_tun_stats`). A frame that is neither IPv4 nor IPv6 leaves the block before its rules and is never a policy drop.
+A packet dropped by a `drop` rule of the zone's block (`@xdp`, or `@tc_ingress` / `@tc_egress`; a `drop ... limited by` rule when it fires), or by the block's `default drop`. Nothing else: the source check's drops (§ Source addresses) have their tally, `fwl_ep_guard`; a Service with no backend, a masquerade refusal and a tunnel's refusals have theirs (`fwl_svc_stats`, `fwl_masq_stats`, `fwl_tun_stats`); and in an XDP block, a NAT rule that could claim no reply mapping (`fwl_nat_stats`) and a `redirect` the routing refused (`fwl_route_stats`) have theirs. A frame that is neither IPv4 nor IPv6 leaves the block before its rules and is never a policy drop. A packet a rule allows, a default allows or a `redirect` sends on writes nothing and touches none of the three maps: the helper is reached only through a drop's `return`.
 
-The record is the packet as the rules saw it (after a Services translation, so a refused connection to a ClusterIP names the backend the rules judged), read from the frame by the helper the drop returns through, not from the block's own parse: an IPv6 packet at an IPv4 policy's default is recorded with its IPv6 addresses.
+The record is the packet as the frame says it at the drop, read by the helper the drop returns through, not from the block's own parse: an IPv6 packet at an IPv4 policy's default is recorded with its IPv6 addresses. In a tc block that is after a Services translation, so a refused connection to a ClusterIP names the backend the rules judged. In an XDP block it is after the address translations that ran before the drop: a reply translated back before the rules is recorded with the inside host it was for, and a packet a `dnat` rule rewrote and a later rule dropped with the translated destination. XDP sees an 802.1Q tag the tc hook does not; the XDP helper steps over one tag, as the zone's parse does, so a tagged packet is recorded with its addresses.
 
-### The record (v2)
+### The record (v3)
 
 `fwl/fwl/drop_abi.py` states the layout once, for the C the emitter writes and for every consumer (`include/f/drop_events.h` in `fd`). 72 bytes, little-endian:
 
 | offset | field | |
 |---|---|---|
 | 0 | `magic` u32 | `0x46445250` ("FDRP"); a consumer refuses any other |
-| 4 | `version` u16 | 2 (a consumer reads 1 as well: 2 with the policy id 0) |
+| 4 | `version` u16 | 3 (a consumer reads 1 and 2 as well, below) |
 | 6 | `event_size` u16 | 72 |
 | 8 | `timestamp_ns` u64 | `bpf_ktime_get_ns()` (CLOCK_MONOTONIC) |
 | 16 | `zone_id` u32 | the zone's id (§ 6.8, `manifest.json` `zone_ids`) |
 | 20 | `rule_index` u32 | the rule's position in its block, every rule counted; `0xFFFFFFFF` for the default |
-| 24 | `ifindex` u32 | the interface the program ran on (a pod's veth) |
-| 28 | `hook` u8 | 1 `tc_ingress`, 2 `tc_egress` |
+| 24 | `ifindex` u32 | the interface the program ran on (a pod's veth; for an XDP zone the interface the packet arrived on) |
+| 28 | `hook` u8 | 1 `tc_ingress`, 2 `tc_egress`, 3 `xdp` |
 | 29 | `family` u8 | 4, 6, or 0 |
 | 30 | `proto` u8 | the IP protocol (the IPv6 next header) |
+| 31 | `tcp_flags` u8 | the TCP header's flags byte (FIN 0x01, SYN 0x02, RST 0x04, PSH 0x08, ACK 0x10, URG 0x20, ECE 0x40, CWR 0x80); 0 unless TCP with the byte in the frame; versions 1 and 2 padded this byte |
 | 32 | `src_port`, `dst_port` u16 | host order; 0 unless TCP or UDP (and an IPv4 packet's first fragment) |
 | 36 | `src`, `dst` 16 bytes each | network order, an IPv4 address in the first four |
 | 68 | `policy_id` u32 | the first 32 bits of the SHA-256 of the policy text the object was compiled from (the manifest's `policy_source.sha256`); version 1 padded these bytes |
+
+**Versions.** The size and every earlier field's offset are the same in all three, so a consumer reads them by the header's `version`. Version 1 padded offsets 68-71: its policy id reads 0, "unknown". Versions 1 and 2 padded offset 31 and knew two hooks: their TCP flags read "not recorded" (`None` from `drop_abi.decode`, `null` in `fd`'s JSON), which is not the empty set of a version 3 record of a segment with no flag set. A version this consumer does not know is refused, never guessed at. Every recording object of this compiler writes version 3, the tc ones included, so a bundle recompiled by it has the flags on a pod's drops too; a bundle compiled before it keeps writing version 2 and `fd` keeps reading it.
 
 The rule index is the one the manifest's rule table and `fd`'s `rules` give: `(policy_id, zone_id, hook, rule_index)` names a rule of one compilation. The policy id is what makes the index safe to resolve after the fact: `fd` names a record from the running bundle only when the ids agree (`policy_match`: `match`, `differs`, or `unknown` when either side has none), so a reload between a drop and its read cannot pin the drop on another policy's rule of the same index. It is a constant stamped into the one shared helper: a recording object is two instructions longer and its stack is unchanged (the 101-policy benchmark's pods' objects: 2,389 to 2,391 and 2,420 to 2,422 instructions, verifier stack depth the same); an object that records nothing is byte-identical.
 
@@ -3227,19 +3243,23 @@ The rule index is the one the manifest's rule table and `fd`'s `rules` give: `(p
 
 ### The rate, and the tally
 
-One window for the node (`fwl_drop_rl`, shared by every recording program): it opens at the first drop after the last one closed, lasts a second, and holds the rate's records; a drop past them is dropped all the same and counted `suppressed`. The ring (`fwl_drop_events`) is 256 KiB, about 3200 records; a record it has no room for is counted `lost`. `fwl_drop_stats` (per-CPU) counts `recorded`, `suppressed` and `lost`, so the three add up to every policy drop of the recording zones. The window's count is read and raised without a lock, so concurrent CPUs may record a few more than the rate.
+One window for the node (`fwl_drop_rl`, shared by every recording program, XDP and tc): it opens at the first drop after the last one closed, lasts a second, and holds the rate's records; a drop past them is dropped all the same and counted `suppressed`. The ring (`fwl_drop_events`) is 256 KiB, about 3200 records; a record it has no room for is counted `lost`. `fwl_drop_stats` (per-CPU) counts `recorded`, `suppressed` and `lost`, so the three add up to every policy drop of the recording zones. The window's count is read and raised without a lock, so concurrent CPUs may record a few more than the rate.
+
+Said exactly, for a flood of dropped packets at an XDP zone: the first `rate` drops of a second are **recorded** (a 72-byte record each, the cost of a ring reservation); every other drop of that second is **suppressed**: still dropped, counted in `fwl_drop_stats`, and what it costs is the window check (one array lookup and the clock) and the tally, with no ring access; a record is **lost** only when `fd` has not drained the ring for about 3200 records, which at the default rate is half a minute of an `fd` that is not running. Nothing is sampled: which drops of a second are recorded is the first ones, so a flood from one source can use the budget of a quieter one within its second, and the next second starts even. § Verdict counters has what this costs per packet.
 
 ### Byte identity
 
-A zone without the attribute (or with `off`) emits exactly what it did before the attribute existed: no map, no helper, every drop a plain `return TC_ACT_SHOT;`. Held over the corpus by comparing every emitted object with the previous compiler's.
+A zone without the attribute (or with `off`) emits exactly what it did before the attribute existed: no map, no helper, every drop a plain `return TC_ACT_SHOT;` (`return XDP_DROP;` in an XDP block). Held over the corpus by comparing every emitted object's source with the previous compiler's. When XDP zones gained the attribute and the record its version 3, of the 1,982 corpus policies that compile (8,738 emitted sources, each as a bundle's and as the single object the BPF oracle runs), 1,963 emitted byte for byte what the compiler before it did; the 19 that changed are the `42_drop_events` policies whose endpoints zones record drops (44 sources: the helper's flags read and the version constant).
 
 ### `.pkt` additions
 
-`expected.drop_events` is the complete list of records a packet wrote, each with every field: `zone`, `hook`, `rule` (an index, or `default`), `family`, `proto`, `src`, `dst`, `src_port`, `dst_port`. `expected.drop_stats` is the complete set of `fwl_drop_stats` slots it moved (`{}` for a packet no rule dropped). Both are read by the plain tc run, so a case with `endpoints:`, `topology:` or `tunnel:` cannot carry them. A sequence's `advance` moves the window as it ages affinity entries.
+`expected.drop_events` is the complete list of records a packet wrote, each with every field: `zone`, `hook` (`xdp`, `tc_ingress`, `tc_egress`), `rule` (an index, or `default`), `family`, `proto`, `src`, `dst`, `src_port`, `dst_port`, `tcp_flags` (the set flags by name in the header's bit order, comma-separated: `"syn,ack"`; `""` for none and for a packet that is not TCP). `expected.drop_stats` is the complete set of `fwl_drop_stats` slots it moved (`{}` for a packet no rule dropped). Both are read by the plain run of the block's object, XDP or tc, so a case with `endpoints:`, `topology:` or `tunnel:` cannot carry them. A sequence's `advance` moves the window as it ages affinity entries.
 
 ### What the oracles prove, and what they do not
 
-The interpreter models the record from the packet's fields and the window as a clock moved by `advance`; the BPF oracle reads the ring and the tally after each run, and resolves the zone through the compilation's own table. `fwl/tests/unit/test_drop_events.py` plants the defects (an object that records nothing, one naming the next rule, the wrong hook, the ports at the wrong offset, IPv6 addresses cut short, a window that never reopens, a record counted as suppressed, a model without the rate) and requires the corpus (`fwl/tests/corpus/42_drop_events`) to go red. A ring filling up (`lost`) is not reachable from one test run.
+The interpreter models the record from the packet's fields (for an XDP block, as the NAT steps before the drop left them) and the window as a clock moved by `advance`; the BPF oracle reads the ring and the tally after each run, and resolves the zone through the compilation's own table. `fwl/tests/unit/test_drop_events.py` plants the defects (an object that records nothing, one naming the next rule, the wrong hook, the ports at the wrong offset, IPv6 addresses cut short, a window that never reopens, a record counted as suppressed, a model without the rate) and requires the corpus (`fwl/tests/corpus/42_drop_events`) to go red. A ring filling up (`lost`) is not reachable from one test run.
+
+For XDP zones the corpus is `fwl/tests/corpus/54_zone_drop_events` (29 cases): a rule's drop, the default's, a table rule's, a rate-limited rule's (a sequence: allowed under its budget, recorded when it fires), IPv6 (and an IPv6 packet at an IPv4 policy's default), UDP, ICMP, every TCP flag, a VLAN-tagged packet, a drop below a `dnat`, a reply dropped after it was translated back, the rule index over `count` and `log` rules, the rate and its window; that an allowed packet, a `default allow`, a table miss, a frame that is not IP, a zone without the attribute, with `off`, and the other zone of a policy record nothing; and eight refusals. `fwl/tests/unit/test_zone_drop_events.py` plants the defects there (the ones above, and: an object that records on every packet whatever the verdict, flags read from the wrong byte or not at all, a helper blind to the VLAN tag, a model that ignores the translation) and requires red.
 
 ## Flow records: which connections pods make
 
@@ -3306,6 +3326,78 @@ A zone without the attribute (or with `off`) emits exactly what it did before th
 ### What the oracles prove, and what they do not
 
 The interpreter models the record from the conntrack table's own insert (`ConntrackTable.create` says whether it made the entry), the packet's fields, the Services state the translation left, the sample's hash (`flow_abi.sample_hash`, written apart from the C) and the window as a clock moved by `advance`; the BPF oracle reads the ring and the tally after each run. `fwl/tests/corpus/50_flow_records` (39 cases) covers a rule's and the default's admission, established and reply packets, a drop, an invalid segment, both hooks, IPv6 (and an IPv6 packet in a block that tracks none), UDP, ICMP, a rate-limited allow, a split block, a non-IP frame, Services (TCP, UDP, IPv6, and a direct flow to a backend that names none), the sample both ways and before the rate, the rate, and twelve refusals. `fwl/tests/unit/test_flow_records.py` plants the defects (an object or a model that records nothing, one recording every admitted packet rather than every opened flow, the next rule named (both oracles), another policy id, a window that never reopens, a record counted as suppressed, a model or an object without the rate, without the sample, with another seed or the ports' word in the wrong order, without the Service, the reverse key's ports swapped, the wrong hook, the ports at the wrong offset, IPv6 addresses cut short) and requires the corpus to go red; it also compiles the C hash for the host and holds it to the Python. A ring filling up (`lost`) is not reachable from one test run.
+
+## Verdict counters: what each zone allowed and dropped
+
+*Since 0.16.*
+
+A `count` rule counts what its condition matches; nothing in a policy counted what the policy as a whole did with the traffic, so "how much did this zone let through, and how much did it drop" was answered with the kernel's interface counters, which count what arrived and say nothing of what became of it. A zone declared with `stats = on` has its program count the packets and bytes of every verdict it returns.
+
+### Construct
+
+```
+zone wan = [wan0] { stats = on }          # an XDP zone
+endpoints pods { stats = on }             # both of an endpoints zone's programs
+zone lan = [lan0] { stats = off }         # the default: nothing counted
+```
+
+Refused: any other value (`stats is on or off`); `stats` on a `zone` with no `@xdp` block; and on a handoff zone, whose program is fixed. A Tier 2 block counts as a rule sequence does: a verdict needs no rule to name.
+
+### What is counted
+
+Every packet the program returns a verdict for, once, by what it returned:
+
+| row | the program returned | |
+|---|---|---|
+| `pass` | `XDP_PASS`, `TC_ACT_OK` | handed on to the stack: the box's own traffic at an XDP zone, a pod's admitted packet at its veth |
+| `drop` | `XDP_DROP`, `TC_ACT_SHOT` | |
+| `redirect` | `XDP_REDIRECT`, `TC_ACT_REDIRECT` | sent on to another interface without the stack: `redirect to <zone>`, a delivery to an endpoint |
+| `other` | anything else | nothing the language returns today (`XDP_ABORTED`, `XDP_TX`); counted so the rows add up to every packet the program saw |
+
+Each row is packets and bytes. The bytes are the frame's as the hook's context gives its length: at XDP the bytes between the data pointers (the Ethernet frame as the wire carried it, a VLAN tag included, no FCS), at tc the skb's length (the same frame as the stack holds it).
+
+The count is of what the **program** returned, whatever decided it: a rule, the default, the frame leaving before the rules because it is not IP, a NAT or routing refusal, the source check, a Service with no backend. So the rows are the denominator the others are numerators of: `drop` is at least the drop events' `recorded + suppressed + lost` of that zone, and the difference is the drops no rule made. What a consumer calls "allowed" is `pass + redirect`.
+
+### The map and the code
+
+`fwl/fwl/verdict_abi.py` states the layout once. `fwl_verdicts` is a per-CPU array of four rows, each `{ __u64 packets; __u64 bytes; }` (16 bytes, little-endian), zone-private like `fwl_counters`: `fwl_verdicts_<zone>` in a bundle, `fwl_verdicts_<zone>_<hook>` for each of an endpoints zone's two programs, whose packets are different packets. Its lifetime is the policy's: a reload starts it again, as it starts the zone counters, so a consumer computing a rate must take a counter that went down as a restart and not as a negative rate.
+
+The program is not rewritten rule by rule. Its body becomes an inlined function and the program proper runs it and counts what it returned:
+
+```c
+static __always_inline int fwl_prog_body(struct xdp_md *ctx) { ... }
+
+SEC("xdp")
+int fwl_prog(struct xdp_md *ctx) {
+  int r = fwl_prog_body(ctx);
+  fwl_verdict_count(ctx, r);
+  return r;
+}
+```
+
+so every exit is counted, the ones in helpers and the prelude's included, by one lookup and two additions on a row the CPU owns: no atomic, no shared cache line. The frame's length at XDP is asked of the kernel (`bpf_xdp_get_buff_len`) and not computed from the data pointers: subtracting packet pointers needs a loader that may leak pointers, which no emitted program required before, and a compiler free to fold the subtraction into the addition would turn it into arithmetic on the packet's end, which the verifier refuses. The counting adds 4 to 8 bytes to the program's stack (the lookup's key). Each stage of a tail-call pipeline (§ 6.6) is wrapped the same way: a tail call that is taken never returns, so a stage that hands the packet on counts nothing and the stage that returns the verdict counts it once. The XDP NodePort object (§ XDP NodePort) is built from a zone's `@tc_ingress` text without the wrapper and has its own tally.
+
+The manifest names the map on the program's entry (`"verdicts": "fwl_verdicts_wan"`), and an XDP zone's `drop_events` rate beside it, only where the zone asks: every other manifest is the one it was.
+
+### Byte identity, and why it is not always on
+
+A zone without the attribute (or with `off`) emits exactly what it did before the attribute existed: no map, no helper, the program under its own name. Always-on was considered and not chosen. Measured (below), the counters cost about a nanosecond a packet on a development machine, inside the benchmark's own noise. But the datapath's headline figure, 98.7% of 10 GbE line rate at IMIX on a small ARM board ([performance.md](performance.md#firewall)), was measured without them and there was no board and no NIC to measure it again with them; always-on would also have changed the object of every existing policy, the endpoints zones' widest programs at the verifier's 512 bytes of stack among them. So the default costs nothing by construction, and turning them on is one word per zone.
+
+### What it costs
+
+Measured with `fwl/fwl/tools/zone_cost.py`: one `@xdp` program in five configurations, run with `BPF_PROG_TEST_RUN`; the figures and what they are a share of are in [performance.md](performance.md#what-the-verdict-counters-and-drop-events-cost-a-firewall-zone).
+
+### Per-rule hit counts
+
+Not this. A verdict counter says what the zone did; which **rule** did it is `count <name>` beside the rule (free to place, and already served by `show counters`), or, for drops, the drop events' rule index, which is a sample past the rate. Counting every rule automatically would be a second per-CPU array of one row per rule and the default, and an increment at each rule's terminal `return`: the emitter already rewrites exactly those returns for drop events (`_record_drops`), `rulemeta` already gives every rule its index, and `fd`'s rule table (`rules`, opcode 13) is where the counts would be joined to the rule text. What it would cost is one more lookup and add per packet on the matching rule's path (about what the verdict counters cost), and a decision this change does not make: whether a rule that is rate-limited or non-terminal (`count`, `log`, a NAT rewrite) counts matches or firings.
+
+### `.pkt` additions
+
+`expected.verdict_stats` is the complete set of rows a packet moved, each `{packets: n, bytes: n}`, by `pass`, `drop`, `redirect`, `other`; `{}` for a zone that does not count. Read by the plain run of the block's object, as drop events are, and by the topology oracle (§ 6.3), because a redirect is only carried out, and so only counted as one, in a network; a case with `endpoints:` or `tunnel:` cannot carry it.
+
+### What the oracles prove, and what they do not
+
+The interpreter says which row from the verdict it reached (after the routing's, with a topology) and the bytes from the case's frame; the BPF oracle reads the object's map before and after each run, in a topology after the run that returns the verdict and before the one that transmits. `fwl/tests/corpus/55_verdict_stats` (23 cases) covers a pass, a rule's and the default's drop, a redirect carried out in a network (and one the routing refused, counted as the drop it became, and one left to the stack, counted as a pass), a frame that leaves before the rules, IPv6, a VLAN tag's bytes, a Tier 2 block, a split block (the verdict from its last stage and from an early one), a rate limit's sequence, both hooks of an endpoints zone, a source-check drop, a zone that counts beside one recording drops, zones without the attribute, and three refusals. `fwl/tests/unit/test_verdict_stats.py` plants the defects (an object or a model that counts nothing, the next row, a packet counted twice, bytes one short or never counted, pass and drop swapped, a redirect not known as one, a pipeline counting at a stage that hands on) and requires red. Not reachable from a test run: two CPUs counting at once (the rows are per-CPU by construction), and `other`.
 
 ## Compilation
 

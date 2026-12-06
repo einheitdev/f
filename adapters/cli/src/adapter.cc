@@ -657,6 +657,15 @@ auto JoinStrings(const json& arr) -> std::string {
   return out;
 }
 
+/// One verdict counter of a zone, `allowed` or `dropped`, as a cell:
+/// its packets and, beside them, its bytes.
+auto VerdictCell(const json& stats, const char* name) -> std::string {
+  const auto row = stats.value(name, json::object());
+  const auto packets = row.value("packets", std::uint64_t{0});
+  const auto bytes = row.value("bytes", std::uint64_t{0});
+  return std::format("{} ({}B)", packets, FormatBytes(bytes));
+}
+
 auto RenderShowZones(const Response& resp,
                      Renderer& renderer) -> void {
   auto j = ParseData(resp);
@@ -669,6 +678,16 @@ auto RenderShowZones(const Response& resp,
     RenderFormatted(t, renderer);
     return;
   }
+  // The verdict counters (`stats = on` on the zone) get their columns
+  // only when some zone counts: a box whose policy asks for none sees
+  // the table it always saw, and a zone that does not count beside one
+  // that does reads `-`, never 0.
+  bool counted = false;
+  for (const auto& z : j) {
+    counted |= z.is_object() && z.contains("stats") &&
+               z["stats"].is_object() &&
+               z["stats"].value("enabled", false);
+  }
   Table t;
   AddColumn(t, "ZONE", Align::Left, Priority::High);
   AddColumn(t, "INTERFACES", Align::Left, Priority::High);
@@ -676,6 +695,10 @@ auto RenderShowZones(const Response& resp,
   AddColumn(t, "MODE", Align::Left, Priority::Medium);
   AddColumn(t, "REDIRECTS TO", Align::Left, Priority::Medium);
   AddColumn(t, "MASQ", Align::Left, Priority::Medium);
+  if (counted) {
+    AddColumn(t, "ALLOWED", Align::Right, Priority::High);
+    AddColumn(t, "DROPPED", Align::Right, Priority::High);
+  }
   for (const auto& z : j) {
     auto ifaces = JoinStrings(z.value("interfaces",
                                       json::array()));
@@ -693,7 +716,7 @@ auto RenderShowZones(const Response& resp,
     auto mode_sem = mode == "native" ? Semantic::Good
                     : mode == "generic" ? Semantic::Warn
                     : Semantic::Dim;
-    AddRow(t, {
+    std::vector<Cell> row = {
         Cell{z.value("zone", ""), Semantic::Emphasis},
         Cell{ifaces.empty() ? "-" : ifaces},
         Cell{attached.empty() ? "(none)" : attached, sem},
@@ -701,9 +724,139 @@ auto RenderShowZones(const Response& resp,
         Cell{redir.empty() ? "-" : redir, Semantic::Info},
         Cell{masq ? "yes" : "no",
              masq ? Semantic::Good : Semantic::Dim},
-    });
+    };
+    if (counted) {
+      const json stats = z.value("stats", json::object());
+      const bool on = stats.is_object() && stats.value("enabled", false);
+      row.push_back(on ? Cell{VerdictCell(stats, "allowed")}
+                       : Cell{"-", Semantic::Dim});
+      row.push_back(on ? Cell{VerdictCell(stats, "dropped")}
+                       : Cell{"-", Semantic::Dim});
+    }
+    AddRow(t, row);
   }
   RenderFormatted(t, renderer);
+}
+
+/// Where prose goes; defined below, beside the rule it follows.
+auto Prose(Renderer& renderer) -> std::ostream&;
+
+/// `HH:MM:SS` (UTC) of a wall clock in nanoseconds.
+auto FormatClockTime(std::int64_t time_ns) -> std::string {
+  std::time_t t = static_cast<std::time_t>(time_ns / 1'000'000'000);
+  std::tm tm{};
+  if (::gmtime_r(&t, &tm) == nullptr) return std::to_string(t);
+  std::array<char, 16> buf{};
+  std::strftime(buf.data(), buf.size(), "%H:%M:%S", &tm);
+  return std::string(buf.data());
+}
+
+/// An address and port as one word; an IPv6 address in brackets, and
+/// no port where the protocol has none.
+auto DropAddress(const json& ev, const char* addr, const char* port)
+    -> std::string {
+  const auto a = ev.value(addr, std::string{});
+  const auto p = ev.value(port, 0);
+  if (a.empty()) return "-";
+  const auto proto = ev.value("proto", std::string{});
+  if (proto != "tcp" && proto != "udp") return a;
+  return ev.value("family", 4) == 6 ? std::format("[{}]:{}", a, p)
+                                    : std::format("{}:{}", a, p);
+}
+
+auto RenderShowDrops(const Response& resp, Renderer& renderer) -> void {
+  auto j = ParseData(resp);
+  auto& out = Prose(renderer);
+  if (!j.is_object()) {
+    out << "fd answered with something that is not a drops report\n";
+    return;
+  }
+  const bool enabled = j.value("enabled", false);
+  const auto events = j.value("events", json::array());
+  if (!enabled && events.empty()) {
+    // Not "no drops": the policy records none, which is a different
+    // fact and has a different remedy.
+    Table t;
+    AddColumn(t, "DROPS");
+    AddRow(t, {Cell{"this policy records no drop events",
+                    Semantic::Dim}});
+    RenderFormatted(t, renderer);
+    out << "Add `drop_events = on` to a zone to record what its rules "
+           "drop:\n  zone wan = [wan0] { drop_events = on }\n";
+    return;
+  }
+  if (events.empty()) {
+    Table t;
+    AddColumn(t, "DROPS");
+    AddRow(t, {Cell{"no drops recorded", Semantic::Dim}});
+    RenderFormatted(t, renderer);
+  } else {
+    Table t;
+    AddColumn(t, "TIME", Align::Left, Priority::Medium);
+    AddColumn(t, "ZONE", Align::Left, Priority::High);
+    AddColumn(t, "IF", Align::Left, Priority::Low);
+    AddColumn(t, "PROTO", Align::Left, Priority::High);
+    AddColumn(t, "SOURCE", Align::Left, Priority::High);
+    AddColumn(t, "DESTINATION", Align::Left, Priority::High);
+    AddColumn(t, "FLAGS", Align::Left, Priority::Low);
+    AddColumn(t, "RULE", Align::Left, Priority::High);
+    // The newest last, as a log reads, and no more than a screen's.
+    constexpr std::size_t kShown = 50;
+    const std::size_t first =
+        events.size() > kShown ? events.size() - kShown : 0;
+    for (std::size_t i = first; i < events.size(); ++i) {
+      const auto& ev = events[i];
+      // A record of another compilation names no rule: say which, so
+      // an empty cell is not read as "the default".
+      std::string rule = ev.value("rule", std::string{});
+      const auto match = ev.value("policy_match", std::string{});
+      if (match == "differs") {
+        rule = std::format("rule {} of an earlier policy",
+                           ev.value("rule_index", 0));
+      } else if (rule.empty()) {
+        rule = ev.value("rule_index", 0) < 0
+                   ? std::string{"default drop"}
+                   : std::format("rule {}", ev.value("rule_index", 0));
+      } else if (ev.value("line", 0) > 0) {
+        rule = std::format("{} (line {})", rule, ev.value("line", 0));
+      }
+      // null: a bundle whose records carry no flags.
+      const std::string flags =
+          ev.contains("tcp_flags") && ev["tcp_flags"].is_string()
+              ? ev["tcp_flags"].get<std::string>()
+              : std::string{};
+      const auto ifname = ev.value("interface", std::string{});
+      AddRow(t, {
+          Cell{FormatClockTime(ev.value("time_ns", std::int64_t{0}))},
+          Cell{ev.value("zone", ""), Semantic::Emphasis},
+          Cell{ifname.empty() ? "-" : ifname},
+          Cell{ev.value("proto", ""), Semantic::Info},
+          Cell{DropAddress(ev, "src", "src_port")},
+          Cell{DropAddress(ev, "dst", "dst_port")},
+          Cell{flags.empty() ? "-" : flags},
+          Cell{rule},
+      });
+    }
+    RenderFormatted(t, renderer);
+    if (first > 0) {
+      out << std::format("the last {} of {} held (times are UTC)\n",
+                         kShown, events.size());
+    }
+  }
+  // What the events are a sample of: every policy drop of a recording
+  // zone is exactly one of these three.
+  const auto stats = j.value("stats", json::object());
+  const auto recorded = stats.value("recorded", std::uint64_t{0});
+  const auto suppressed = stats.value("suppressed", std::uint64_t{0});
+  const auto lost = stats.value("lost", std::uint64_t{0});
+  out << std::format(
+      "since the policy was loaded: {} recorded, {} past the rate "
+      "(dropped, not recorded), {} lost to a full ring\n",
+      recorded, suppressed, lost);
+  if (!enabled) {
+    out << "the running policy records no drop events; these are an "
+           "earlier policy's\n";
+  }
 }
 
 auto RenderShowNat(const Response& resp,
@@ -2126,6 +2279,20 @@ auto RenderShowEndpoints(const Response& resp, Renderer& renderer)
         "tagged\n",
         g.value("src4", uint64_t{0}), g.value("src6", uint64_t{0}),
         g.value("arp", uint64_t{0}), g.value("l2", uint64_t{0}));
+  }
+  if (j.contains("verdicts") && j["verdicts"].is_object()) {
+    // Verdict counters (`stats = on`): what each of a zone's two
+    // programs let through and dropped. Present only where a zone
+    // counts.
+    for (const auto& [zone, hooks] : j["verdicts"].items()) {
+      if (!hooks.is_object()) continue;
+      for (const auto& [hook, stats] : hooks.items()) {
+        if (!stats.is_object() || !stats.value("enabled", false)) continue;
+        Prose(renderer) << std::format(
+            "zone {} {}: allowed {}, dropped {}\n", zone, hook,
+            VerdictCell(stats, "allowed"), VerdictCell(stats, "dropped"));
+      }
+    }
   }
   if (j.contains("zone_addresses") && j["zone_addresses"].is_object()) {
     // Masquerade: the address each translating zone gives a source.
@@ -3693,7 +3860,11 @@ class FwAdapter final : public cli::ProductAdapter {
         Show("interfaces", "show_interfaces",
              "Network interfaces, addresses, counters"),
         Show("zones", "show_zones",
-             "Zones, interfaces, redirect topology (v0.4)"),
+             "Zones, interfaces, redirect topology, and what each "
+             "zone allowed and dropped"),
+        Show("drops", "show_drops",
+             "Packets the policy dropped, and the rule that dropped "
+             "each"),
         Show("nat", "show_nat",
              "Active NAT translations and masquerade source"),
         Show("conntrack", "show_conntrack",
@@ -3814,6 +3985,8 @@ class FwAdapter final : public cli::ProductAdapter {
       RenderShowInterfaces(response, renderer);
     } else if (wc == "show_zones") {
       RenderShowZones(response, renderer);
+    } else if (wc == "show_drops") {
+      RenderShowDrops(response, renderer);
     } else if (wc == "show_nat") {
       RenderShowNat(response, renderer);
     } else if (wc == "show_conntrack") {

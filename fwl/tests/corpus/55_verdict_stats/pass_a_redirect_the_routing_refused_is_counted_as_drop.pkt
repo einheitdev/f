@@ -1,0 +1,32 @@
+name: "a redirect the routing refused is counted as what it became"
+# The rule said redirect; the routing table said no (a blackhole), and
+# the program returned a drop. No rule dropped it and no drop event
+# would name it (its tally is the routing's), but the count is of what
+# the program returned.
+source_fw: |
+  zone wan = [wan0]
+  zone lan = [lan0] { stats = on drop_events = on }
+
+  @xdp(lan)
+  redirect to wan
+
+ingress_zone: lan
+topology:
+  ingress: lan0
+  interfaces:
+    wan0: {mac: "02:00:00:00:0a:01", addr: "192.0.2.1/24"}
+    lan0: {mac: "02:00:00:00:01:01", addr: "10.0.1.1/24"}
+  routes:
+    - {dst: "203.0.113.0/24", type: blackhole}
+  neighbours:
+    - {iface: wan0, ip: "192.0.2.50", mac: "02:00:00:00:0a:32"}
+    - {iface: lan0, ip: "10.0.1.5", mac: "02:00:00:00:01:05"}
+test_packet:
+  builder: tcp(src_ip="10.0.1.5", dst_ip="203.0.113.7", src_port=40000, dst_port=443)
+
+expected:
+  bpf_action: drop
+  redirect_zone: wan
+  route_stats: {no_route: 1}
+  verdict_stats:
+    drop: {packets: 1, bytes: 54}

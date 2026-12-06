@@ -335,6 +335,24 @@ TEST_F(EndpointCliTest, TheSourceCheckIsSaidOnAttachAndInTheList) {
       << list;
 }
 
+TEST_F(EndpointCliTest, ShowEndpointsSaysWhatACountingZoneLetThrough) {
+  // `stats = on` on an endpoints zone: each hook's own line, and none
+  // for a zone that does not count.
+  const json row = {{"enabled", true},
+                    {"allowed", {{"packets", 120}, {"bytes", 96000}}},
+                    {"dropped", {{"packets", 7}, {"bytes", 420}}}};
+  auto counted = Render(
+      "show endpoints",
+      {{"zones", {"pods"}},
+       {"endpoints", json::array()},
+       {"verdicts", {{"pods", {{"tc_ingress", row}}}}}});
+  EXPECT_TRUE(Has(counted, "zone pods tc_ingress: allowed 120 (96.0KB), "
+                           "dropped 7 (420B)")) << counted;
+  auto plain = Render("show endpoints",
+                      {{"zones", {"pods"}}, {"endpoints", json::array()}});
+  EXPECT_FALSE(Has(plain, "allowed")) << plain;
+}
+
 TEST_F(EndpointCliTest, ShowEndpointsSaysWhetherTheNodesSocketsAreServed) {
   auto on = Render("show endpoints",
                    {{"zones", {"pods"}},
