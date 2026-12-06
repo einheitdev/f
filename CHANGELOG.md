@@ -8,15 +8,27 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 
 ### Added
 
+- The dashboard is a new application ([docs/dashboard.md](docs/dashboard.md)): a console with a top bar, a rail of five sections with live counts, a status bar that says whether `fd` answers (and why not), how many ports are filtered and whether the policy file is still what is loaded; dark and light; keyboard navigation. Read-only, as before.
+- Dashboard, Overview: datapath, policy, received and dropped rates, connections, learned tables and a pending change at a glance; packets received and dropped over 15 minutes to 24 hours; drops by rule and by source; each port's link, rate and attach mode; the reloads seen.
+- Dashboard, Traffic › Drops: the policy's drop events live, filtered by zone, source, destination, port, rule or text, and each one explained: the deciding rule shown in its place in the policy, highlighted, with the CLI command for the next step. Connections and NAT in the same tables, with a filter and the raw reply.
+- The dashboard keeps a day of history in memory (every sample for 15 minutes, 10 second means for 6 hours, 60 second means for 24): rates from the kernel's interface counters, `fd`'s drop tally, tracked connections and the policy's own counters. Lost when the dashboard restarts, and it says so.
+- `tests/ui/console_e2e.py`: the dashboard driven in a headless Chromium, every page, both themes, two widths.
+
 - Releases sign the images and the Helm chart with cosign keyless from the release workflow ([docs/security.md](docs/security.md#verifying-a-release)); Artifact Hub shows the chart as signed.
 - einheit's logo, icon and favicons, generated from outlines: the hand-drawn wordmark and the f in IBM Plex Serif, in [einheitdev/site](https://github.com/einheitdev/site)'s `brand/`. The Helm chart's icon is the new icon.
 
 ### Changed
 
+- Dashboard: `/nat` and `/conntrack` moved to `/traffic/nat` and `/traffic/connections` (the old paths redirect), and `/` is the Overview. The policy, counters, zones and interfaces pages are unchanged in content, inside the new shell.
+- Dashboard: logging in and out need a CSRF token (the login page carries it; a script that posts to `/login` must fetch the form first), and so will every later request that changes something. A login sent as `multipart/form-data` works; any other body is answered 415 instead of "wrong password". A path that does not exist no longer answers 404 to a caller who is not logged in.
 - The benchmark charts in einheit's paper-and-ink identity, IBM Plex, f in the red: each drawn light (`docs/img/<name>.png`) and dark (`<name>-dark.png`), and the README, the docs, the blog and einheit.dev show the one matching the reader's theme.
 - The website in einheit's identity: a new home page, a page for the Kubernetes CNI (`/kubernetes/`) and one for the firewall (`/firewall/`), a navbar and footer of its own, and the docs, blog, benchmarks and install page restyled; light and dark follow the visitor's system setting. The fonts (IBM Plex) are served from the site itself, not from Google Fonts.
 - einheit.dev is roomier (more space, lighter headlines, fewer boxes) and has moving illustrations of its own: slowly rotating fields of packets, and "How it reads" scenes that act out FWL from the guide with the deciding line lit, on the home, Kubernetes and firewall pages.
 - The website moved to its own repository, [einheitdev/site](https://github.com/einheitdev/site), with `site/`, `brand/` and the scripts that build it (`ci/site_docs.py`, `ci/apt_repo.py`), and einheit.dev now documents the latest release instead of `master`. f no longer knows about the site: `docs/img/make_charts.py` reads its fonts from `docs/img/fonts/` and no longer writes the blog's copies of a chart, and the release workflow asks the site to rebuild when its `SITE_DISPATCH_TOKEN` secret is set.
+
+### Fixed
+
+- Dashboard: the zones, counters and policy tables stopped updating after their first live update (each update replaced the element the next one looked for).
 
 ## [0.15.1] - 2026-12-06
 
