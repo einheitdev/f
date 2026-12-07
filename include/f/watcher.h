@@ -67,6 +67,17 @@ auto WatcherStart(Watcher& w) -> void;
 /// Stop and join the background thread.
 auto WatcherStop(Watcher& w) -> void;
 
+/// Take the source file as it is now for the baseline, and drop a
+/// reload it may already have asked for.
+///
+/// For the one writer that is not an operator: `fd` itself, when it
+/// writes a policy a client handed it or puts the previous one back.
+/// Without this the watcher takes the daemon's own write for an edit
+/// and compiles, a few seconds later, the policy that is already
+/// loaded. Stops and restarts the thread around the write to
+/// `last_fingerprint`, which the thread reads without a lock.
+auto WatcherRebaseline(Watcher& w) -> void;
+
 /// Check the source file fingerprint once (mtime, size, inode and
 /// content hash). If changed, set
 /// `reload_requested` and update `last_fingerprint`. Returns true

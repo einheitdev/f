@@ -189,6 +189,43 @@ auto XdpMode(int ifindex) -> std::string {
   }
 }
 
+/// The directory the policy source is in: the watch source itself
+/// when it is a directory, its parent when it is a file.
+auto SourceRoot(const Engine& e) -> std::string {
+  if (e.watcher.source_path.empty()) return {};
+  std::error_code ec;
+  const std::filesystem::path p(e.watcher.source_path);
+  if (std::filesystem::is_directory(p, ec)) {
+    return p.lexically_normal().string();
+  }
+  return p.parent_path().lexically_normal().string();
+}
+
+/// The confirm window's hands on this engine (f/policy_confirm.h).
+auto ConfirmDepsFor(Engine& e) -> ConfirmDeps {
+  ConfirmDeps d;
+  d.reload = [&e]() -> std::expected<ConfirmReload, std::string> {
+    auto r = ReloadFromSource(e);
+    if (!r) return std::unexpected(ReloadErrorReply(r.error()));
+    return ConfirmReload{.version = r->version,
+                         .program_updated = r->program_updated};
+  };
+  d.revert = [&e](const std::string& version) {
+    return RevertPolicy(e, version);
+  };
+  d.current_version = [&e] {
+    return CurrentVersion(e.watcher.compiled_dir);
+  };
+  d.now_s = [] { return static_cast<std::int64_t>(CurrentTimeS()); };
+  d.source_root = SourceRoot(e);
+  d.read_file = ReadSourceFile;
+  d.write_file = WriteSourceFile;
+  d.remove_file = RemoveSourceFile;
+  d.source_changed = [&e] { WatcherRebaseline(e.watcher); };
+  d.autoreload = [&e] { return e.watcher.running.load(); };
+  return d;
+}
+
 auto HandleRequest(Engine& e, const std::string& req_str)
     -> std::string {
   if (req_str.empty()) {
@@ -428,81 +465,63 @@ auto HandleRequest(Engine& e, const std::string& req_str)
       }).dump();
     }
     case Cmd::kReloadProgConfirmed: {
-      const std::string arg = req_str.substr(1);
-      long minutes = 0;
-      try {
-        minutes = std::stol(arg);
-      } catch (...) {
-        minutes = 0;
+      auto parsed = ParseConfirmRequest(req_str.substr(1));
+      if (!parsed) return json({{"error", parsed.error()}}).dump();
+      const auto reply = ApplyConfirmed(&e.confirm, &e.confirm_last,
+                                        ConfirmDepsFor(e), *parsed);
+      if (!reply.contains("error")) {
+        spdlog::warn(
+            "policy {} is live but UNCONFIRMED{}; reverting to {} in "
+            "{} minute(s) unless confirmed",
+            e.confirm.pending,
+            e.confirm.who.empty()
+                ? std::string()
+                : std::format(" (applied by {}{})", e.confirm.who,
+                              e.confirm.from.empty()
+                                  ? std::string()
+                                  : " from " + e.confirm.from),
+            e.confirm.revert_to, parsed->minutes);
       }
-      // A window under a minute cannot be confirmed by a human and a
-      // window over a day is not a safety net, it is a forgotten
-      // timer.
-      if (minutes < 1 || minutes > 1440) {
-        return std::format(
-            R"({{"error":"window must be 1-1440 minutes, got '{}'"}})",
-            arg);
-      }
-      // The version to go back to is decided BEFORE the reload, and
-      // an already-open window keeps its original target: the way
-      // back is the last policy someone confirmed, not the most
-      // recent unconfirmed one. Reloading twice inside a window and
-      // reverting to the first of the two would revert to something
-      // nobody had ever approved.
-      const std::string revert_to =
-          e.confirm.armed ? e.confirm.revert_to
-                          : CurrentVersion(e.watcher.compiled_dir);
-      if (revert_to.empty()) {
-        return std::string(
-            R"({"error":"this box is not running a bundle from the )"
-            R"(compiled directory, so there is nothing to revert to")"
-            R"(})");
-      }
-      auto r = ReloadFromSource(e);
-      if (!r) {
-        // Nothing was installed, so nothing is armed. An operator
-        // who sees a compile error must not also be left holding a
-        // timer.
-        return ReloadErrorReply(r.error());
-      }
-      e.confirm.armed = true;
-      e.confirm.revert_to = revert_to;
-      // The bundle DIRECTORY, read back after the swap. (Until 0.14
-      // ReloadResult::version was the manifest's format version,
-      // "0.4", identical on every bundle; it is the directory now,
-      // and this reads the same thing from `current`.) `revert_to` is
-      // a directory, and a pending version that could not be compared
-      // against it is worse than no version at all.
-      e.confirm.pending = CurrentVersion(e.watcher.compiled_dir);
-      e.confirm.window_s = minutes * 60;
-      e.confirm.deadline_s =
-          static_cast<std::int64_t>(CurrentTimeS()) +
-          e.confirm.window_s;
-      spdlog::warn(
-          "policy {} is live but UNCONFIRMED; reverting to {} in "
-          "{} minute(s) unless confirmed",
-          r->version, revert_to, minutes);
-      return json({
-          {"status", "reloaded"},
-          {"version", e.confirm.pending},
-          {"program_updated", r->program_updated},
-          {"confirm_required", true},
-          {"revert_to", revert_to},
-          {"window_s", e.confirm.window_s},
-      }).dump();
+      return reply.dump();
     }
     case Cmd::kConfirmProg: {
-      if (!e.confirm.armed) {
-        return std::string(
-            R"({"error":"no policy is waiting to be confirmed"})");
+      const std::string who = ParseWho(req_str.substr(1));
+      const auto reply = ConfirmPolicy(&e.confirm, &e.confirm_last,
+                                       ConfirmDepsFor(e), who);
+      if (!reply.contains("error")) {
+        spdlog::info("policy {} confirmed{}; revert timer disarmed",
+                     reply.value("confirmed", std::string()),
+                     who.empty() ? std::string() : " by " + who);
       }
-      const std::string version = e.confirm.pending;
-      e.confirm.armed = false;
-      e.confirm.revert_to.clear();
-      e.confirm.pending.clear();
-      spdlog::info("policy {} confirmed; revert timer disarmed",
-                   version);
-      return json({{"ok", true}, {"confirmed", version}}).dump();
+      return reply.dump();
+    }
+    case Cmd::kRevertProg: {
+      const std::string who = ParseWho(req_str.substr(1));
+      const auto reply = RevertNow(&e.confirm, &e.confirm_last,
+                                   ConfirmDepsFor(e), who);
+      if (reply.contains("error")) {
+        spdlog::error("{}", reply.value("error", std::string()));
+      } else {
+        spdlog::warn("policy {} reverted to {} on request{}",
+                     reply.value("abandoned", std::string()),
+                     reply.value("reverted_to", std::string()),
+                     who.empty() ? std::string() : " of " + who);
+      }
+      return reply.dump();
+    }
+    case Cmd::kExtendConfirm: {
+      auto parsed = ParseExtendRequest(req_str.substr(1));
+      if (!parsed) return json({{"error", parsed.error()}}).dump();
+      const auto reply = ExtendConfirm(&e.confirm, ConfirmDepsFor(e),
+                                       parsed->first, parsed->second);
+      if (!reply.contains("error")) {
+        spdlog::warn("confirm window of policy {} extended to {} "
+                     "minute(s) from now{}",
+                     e.confirm.pending, parsed->first,
+                     parsed->second.empty() ? std::string()
+                                            : " by " + parsed->second);
+      }
+      return reply.dump();
     }
     case Cmd::kGetZones: {
       return ZonesAnswer(e).dump();
@@ -1763,31 +1782,15 @@ auto EngineRun(Engine& e, std::stop_token stop)
     // The revert timer. Checked here rather than on a thread of its
     // own so it cannot fire while a control command is halfway
     // through changing the very bundle it would replace.
-    if (e.confirm.armed &&
-        static_cast<std::int64_t>(CurrentTimeS()) >=
-            e.confirm.deadline_s) {
-      const std::string back_to = e.confirm.revert_to;
-      const std::string abandoned = e.confirm.pending;
-      // Disarmed first. A revert that throws or fails must not leave
-      // a timer that tries again every tick.
-      e.confirm.armed = false;
-      e.confirm.revert_to.clear();
-      e.confirm.pending.clear();
-      spdlog::warn(
-          "policy {} was never confirmed; reverting to {}",
-          abandoned, back_to);
-      if (auto rv = RevertPolicy(e, back_to); !rv) {
-        // The box keeps running the unconfirmed policy, which is the
-        // only thing left to run. Said at error level because it is
-        // the state an operator most needs to know about: the safety
-        // net did not catch.
-        spdlog::error(
-            "REVERT FAILED ({}). This box is still running the "
-            "unconfirmed policy {}. Fix the source and reload, or "
-            "restart fd to fall back to the last-known-good bundle.",
-            rv.error(), abandoned);
+    if (auto line = ConfirmTick(&e.confirm, &e.confirm_last,
+                                ConfirmDepsFor(e))) {
+      // An error when the safety net did not catch, or caught the
+      // bundle and not the files: the state an operator most needs to
+      // know about.
+      if (line->first) {
+        spdlog::error("{}", line->second);
       } else {
-        spdlog::warn("reverted to {}", back_to);
+        spdlog::warn("{}", line->second);
       }
     }
 
@@ -1935,7 +1938,9 @@ auto GetFullState(const Engine& e) -> nlohmann::json {
   // `commit`, and until now nothing said which.
   // An unconfirmed policy is the most urgent thing `show status`
   // can say, because it is the state with a clock on it.
-  j["policy_unconfirmed"] = e.confirm.armed;
+  ConfirmStatus(e.confirm, e.confirm_last,
+                static_cast<std::int64_t>(CurrentTimeS()), &j);
+  j["control_protocol"] = kControlProtocol;
   // TABLES.md: once a table can change at runtime, a policy whose text
   // matches the running bundle can still be enforcing something else.
   // This is where that is said rather than left for `show policy` to
@@ -1943,13 +1948,6 @@ auto GetFullState(const Engine& e) -> nlohmann::json {
   j["tables"] = TableStatus(e.tables);
   j["endpoints"] = EndpointStatus(e.endpoints, e.zone_bundle);
   j["sockets"] = SocketStatus(e.sockets, e.zone_bundle);
-  if (e.confirm.armed) {
-    j["policy_pending"] = e.confirm.pending;
-    j["policy_revert_to"] = e.confirm.revert_to;
-    j["policy_revert_in_s"] =
-        e.confirm.deadline_s -
-        static_cast<std::int64_t>(CurrentTimeS());
-  }
   // Every policy load since this daemon started: what a metrics
   // exporter needs to say "the agent's last compile was refused" without
   // reading the journal.

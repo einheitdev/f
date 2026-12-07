@@ -116,6 +116,15 @@ auto WatcherCheckOnce(Watcher& w) -> bool {
   return true;
 }
 
+auto WatcherRebaseline(Watcher& w) -> void {
+  if (w.source_path.empty()) return;
+  const bool running = w.running.load();
+  if (running) WatcherStop(w);
+  w.last_fingerprint = FingerprintFile(w.source_path);
+  w.reload_requested.store(false, std::memory_order_release);
+  if (running) WatcherStart(w);
+}
+
 auto WatcherConsumeReload(Watcher& w) -> bool {
   return w.reload_requested.exchange(
       false, std::memory_order_acq_rel);
