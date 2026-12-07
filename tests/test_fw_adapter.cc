@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <cstdlib>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -71,6 +72,22 @@ TEST_F(FwAdapterTest, Metadata) {
 TEST_F(FwAdapterTest, SchemaLoads) {
   const auto& schema = adapter_->GetSchema();
   EXPECT_EQ(schema.product, "f");
+}
+
+// The schema is parsed from memory. It went through one fixed file in
+// the temporary directory, so two processes starting at once could
+// read it half written, and a box with no usable TMPDIR had no schema.
+TEST_F(FwAdapterTest, SchemaNeedsNoTemporaryDirectory) {
+  const char* was = std::getenv("TMPDIR");
+  const std::string saved = was ? was : "";
+  ::setenv("TMPDIR", "/nonexistent/f-test-no-such-dir", 1);
+  auto adapter = einheit::adapters::fw::NewFwAdapter();
+  if (was) {
+    ::setenv("TMPDIR", saved.c_str(), 1);
+  } else {
+    ::unsetenv("TMPDIR");
+  }
+  EXPECT_EQ(adapter->GetSchema().product, "f");
 }
 
 TEST_F(FwAdapterTest, CommandsRegistered) {

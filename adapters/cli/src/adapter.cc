@@ -9,9 +9,7 @@
 #include <ctime>
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
 #include <format>
-#include <fstream>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -116,14 +114,10 @@ types: {}
 )YAML";
 
 auto LoadBakedSchema() -> std::shared_ptr<Schema> {
-  const auto path =
-      std::filesystem::temp_directory_path() /
-      "einheit_fw_schema.yaml";
-  {
-    std::ofstream f(path);
-    f << kSchemaYaml;
-  }
-  auto s = cli::schema::LoadSchema(path.string());
+  // Parsed from memory. It used to go through one fixed file in the
+  // temporary directory, which two einheit-f starting at once wrote
+  // and read at the same time: the loser got an empty schema.
+  auto s = cli::schema::LoadSchemaFromString(kSchemaYaml);
   if (!s) return std::make_shared<Schema>();
   return *s;
 }
