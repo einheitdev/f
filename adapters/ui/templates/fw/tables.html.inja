@@ -119,7 +119,7 @@
 {% else %}
           <div class="c-panel-foot c-panel-foot-wrap c-entry-why" id="entries-why" data-step="{{ sel.step }}">
             <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg>
-            <span id="entries-why-text">{{ sel.why_no_write }}</span>
+            <span id="entries-why-text" class="c-clamp1">{{ sel.why_no_write }}</span><button type="button" class="c-info c-info-more" popovertarget="entries-why-more" aria-expanded="false">more</button><span class="c-pop" id="entries-why-more" popover>{{ sel.why_no_write }}</span>
 {% if not allow.declare %}
 {% else if sel.step == "review" %}
             <a class="c-btn c-btn-sm c-btn-solid" id="entries-step" href="/policy/review"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review and apply</a>

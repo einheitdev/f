@@ -91,7 +91,7 @@ UI_PORT = 17544
 # How both surfaces spell "this rule has no guard". Written once here
 # so a test cannot pass by comparing one surface's blank cell with the
 # other's.
-UNGUARDED = "every packet — stops here"
+UNGUARDED = "every packet, stops here"
 
 # Two zones with different shapes, so one policy exercises several of
 # the states at once: `edge` has rules and an explicit default, `quiet`

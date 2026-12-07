@@ -78,11 +78,11 @@ TEST(ConfdReply, IsReadWhetherItsValuesAreWordsOrPhrases) {
   const auto status = ParseConfdReply(
       "confd\ncommits=3\nconfirm_pending=yes\nconfirm_commit=3\n"
       "confirm_seconds_remaining=41\nconfirm_rollback_to=2\n"
-      "confirm_check=<none — operator confirms>\n");
+      "confirm_check=<none: operator confirms>\n");
   EXPECT_EQ(status["confirm_pending"], "yes");
   EXPECT_EQ(status["confirm_seconds_remaining"], "41");
   // A value that is a phrase is kept whole.
-  EXPECT_EQ(status["confirm_check"], "<none — operator confirms>");
+  EXPECT_EQ(status["confirm_check"], "<none: operator confirms>");
   EXPECT_FALSE(status.contains("confd"));
 }
 

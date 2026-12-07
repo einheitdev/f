@@ -530,7 +530,7 @@ TEST(PolicyRulesViewTest, RulesArriveInOrderWithTheirMatches) {
   EXPECT_EQ(rows[0]["match"], "pkt.dst_port == 22");
   // An unguarded action runs on every packet that reaches it. That is
   // a word, not a blank cell.
-  EXPECT_EQ(rows[1]["match"], "every packet — stops here");
+  EXPECT_EQ(rows[1]["match"], "every packet, stops here");
   EXPECT_EQ(v["rule_count"], 2u);
 }
 

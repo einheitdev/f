@@ -51,7 +51,7 @@ auto RuleToJson(const LoadedRule& r) -> json {
 }  // namespace
 
 auto UnguardedMatchWord(bool terminal) -> std::string_view {
-  return terminal ? "every packet — stops here"
+  return terminal ? "every packet, stops here"
                   : "every packet, falls through";
 }
 

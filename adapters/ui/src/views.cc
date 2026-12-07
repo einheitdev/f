@@ -51,7 +51,7 @@ auto HasZonesArray(const json& body) -> bool {
 }
 
 constexpr const char* kSkewText =
-    "fd answered the counter query with a payload carrying no zones — "
+    "fd answered the counter query with a payload carrying no zones: "
     "this box's fd is not the one this UI expects. Check that fd and "
     "einheit-f-ui are from the same build.";
 
@@ -242,7 +242,7 @@ auto CountersSummary(const FdAnswer& answer) -> json {
       if (!names.empty()) names += ", ";
       names += b;
     }
-    text += std::format(" — {} unreadable: {}", blind.size(), names);
+    text += std::format("; {} unreadable: {}", blind.size(), names);
     out["semantic"] = kBad;
   } else {
     out["semantic"] = named > 0 ? kGood : kInfo;
@@ -266,7 +266,7 @@ auto PolicyView(const FdAnswer& zones, const FdAnswer& counters)
     out["answered"] = false;
     out["unavailable"] =
         "fd answered the zone query with something that is not a list "
-        "of zones — this box's fd is not the one this UI expects.";
+        "of zones: this box's fd is not the one this UI expects.";
     return out;
   }
   out["answered"] = true;
@@ -330,7 +330,7 @@ auto PolicyView(const FdAnswer& zones, const FdAnswer& counters)
   out["zone_count"] = decorated.size();
   out["zones"] = std::move(decorated);
   out["empty_text"] =
-      "fd has no zone programs loaded — nothing of the policy is in "
+      "fd has no zone programs loaded: nothing of the policy is in "
       "the packet path";
   return out;
 }
@@ -352,7 +352,7 @@ auto PolicyRulesView(const FdAnswer& answer) -> json {
     out["answered"] = false;
     out["unavailable"] =
         "fd answered the rule query with a payload carrying no "
-        "zones — this box's fd is not the one this UI expects. Check "
+        "zones: this box's fd is not the one this UI expects. Check "
         "that fd and einheit-f-ui are from the same build.";
     return out;
   }
@@ -378,7 +378,7 @@ auto PolicyRulesView(const FdAnswer& answer) -> json {
            : std::string(
                  "the loaded bundle records no policy source, so "
                  "nothing here can say which file it was compiled "
-                 "from — recompile the policy to record one")}};
+                 "from: recompile the policy to record one")}};
 
   std::size_t total = 0;
   json zones = json::array();
@@ -415,7 +415,7 @@ auto PolicyRulesView(const FdAnswer& answer) -> json {
               z.default_action.stated
                   ? std::format("default {}", z.default_action.action)
                   : std::format(
-                        "default {} — no `default` line; the block "
+                        "default {}: no `default` line; the block "
                         "falls through to ALLOW",
                         z.default_action.action)},
              {"semantic",
@@ -449,7 +449,7 @@ auto PolicyRulesView(const FdAnswer& answer) -> json {
   out["rule_count"] = total;
   out["zones"] = std::move(zones);
   out["empty_text"] =
-      "fd has no zone programs loaded — nothing of the policy is in "
+      "fd has no zone programs loaded: nothing of the policy is in "
       "the packet path";
   return out;
 }
@@ -472,13 +472,13 @@ auto PolicyFeatures(const FdAnswer& status) -> json {
   auto ct = status.body.value("conntrack", json::object());
   if (ct.value("enabled", false)) {
     row("connection tracking",
-        std::format("on — {} flow(s), {}s timeout",
+        std::format("on: {} flow(s), {}s timeout",
                     ct.value("entries", 0U),
                     ct.value("timeout_s", 0U)),
         kGood);
   } else {
     row("connection tracking",
-        "off — this policy asks no conntrack question", kInfo);
+        "off: this policy asks no conntrack question", kInfo);
   }
   auto eg = status.body.value("egress", json::object());
   // `interfaces` is what the daemon attached the tracker to;
@@ -500,23 +500,23 @@ auto PolicyFeatures(const FdAnswer& status) -> json {
       // has no hook to fill it, so the box's own replies answer NEW
       // and a `default drop` policy eats them.
       row("host-originated flows",
-          "NOT tracked — this bundle was compiled before the egress "
+          "NOT tracked: this bundle was compiled before the egress "
           "tracker existed. The box's own DNS/NTP replies read as NEW.",
           kBad);
     } else {
       row("host-originated flows",
-          "not tracked — this policy needs no tracker", kInfo);
+          "not tracked: this policy needs no tracker", kInfo);
     }
   } else if (have == 0) {
     row("host-originated flows",
-        "DECLARED AND NOT ATTACHED — the hook this policy needs is "
+        "DECLARED AND NOT ATTACHED: the hook this policy needs is "
         "not on any interface",
         kBad);
   } else if (have < want) {
     // The state the daemon reports two numbers for: somebody removed
     // the filter from some of the interfaces behind its back.
     row("host-originated flows",
-        std::format("tracked on only {} of {} ({}) — the hook is gone "
+        std::format("tracked on only {} of {} ({}): the hook is gone "
                     "from the rest",
                     have, want, names),
         kBad);

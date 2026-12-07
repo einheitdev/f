@@ -72,7 +72,7 @@
                 <td class="c-check">{% if r.can_policy %}<input type="checkbox" data-pick value="{{ r.name }}" aria-label="Select {{ r.name }}">{% endif %}</td>
 {% endif %}
                 <td class="c-indent" title="{{ r.name }}, {{ r.kind }}">{% if r.children > 0 %}<button type="button" class="c-twisty" data-toggle-children="{{ r.name }}" aria-expanded="false" aria-label="The {{ r.children }} VLANs on {{ r.name }}"></button>{% else %}<span class="c-twisty-none"></span>{% endif %}{{ r.name }}{% if r.children > 0 %} <span class="c-sub">+{{ r.children }}</span>{% endif %}{% if r.session %} <span class="c-word" data-state="warn" title="Your browser's session arrives on this port">your session</span>{% endif %}{% if r.changed %} <span class="c-word" data-state="info" title="Your candidate changes this port">candidate</span>{% endif %}</td>
-                <td{% if r.link_state == "bad" %} class="c-bad"{% else if r.link_state == "warn" %} class="c-warn"{% endif %}>{{ r.link }}</td>
+                <td{% if r.link_state == "bad" %} class="c-bad"{% else if r.link_state == "warn" %} class="c-warn"{% endif %}><span class="c-dot c-dot-lead" data-state="{% if r.link_state == "bad" %}bad{% else if r.link_state == "warn" %}warn{% else %}good{% endif %}"></span>{{ r.link }}</td>
                 <td class="c-right" data-sort-value="{{ r.speed }}">{{ r.speed }}</td>
                 <td title="{{ r.addrs_all }}">{{ r.addrs }}</td>
                 <td title="{% if r.drift != "" %}{{ r.drift }}{% else %}{{ r.cfg_text }}{% endif %}"{% if r.drift != "" %} class="c-warn"{% endif %}>{{ r.cfg_text }}</td>
