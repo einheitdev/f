@@ -23,6 +23,7 @@
 #include "f/lease/journal.h"
 #include "f/lease/lease.h"
 #include "f/paths.h"
+#include "f/sysconfig/features.h"
 
 namespace einheit::adapters::fw {
 
@@ -119,6 +120,10 @@ struct FLocalConfig {
   std::function<std::expected<std::string, std::string>(
       const std::string&)>
       read_password;
+  /// Where the feature switches are read from. Read on every request,
+  /// so `show features` and every refusal say what the file says now;
+  /// which commands exist was decided when the CLI started.
+  ::f::sysconfig::FeaturePaths features;
 };
 
 /// Whether a response says the command did not do what was asked.

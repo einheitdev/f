@@ -7,6 +7,7 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <CLI/CLI.hpp>
@@ -23,6 +24,7 @@
 #include "einheit/cli/shell.h"
 #include "f/lease/journal.h"
 #include "f/lease/lease.h"
+#include "f/sysconfig/features.h"
 
 namespace {
 
@@ -66,7 +68,26 @@ auto main(int argc, char** argv) -> int {
   // could act on — and the first thing anybody does with an unfamiliar
   // CLI is ask it what it can do. The tree is built here, before the
   // parse, because CLI11 answers `--help` from inside `parse()`.
-  auto adapter = einheit::adapters::fw::NewFwAdapter();
+  // The feature switches decide which commands exist, and the commands
+  // are listed in `--help`, which CLI11 prints while parsing. So the
+  // two options that say where the switches are read from are read
+  // here first, by hand.
+  f::sysconfig::FeaturePaths feature_paths;
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    for (const auto& [flag, into] :
+         {std::pair{std::string("--features"), &feature_paths.etc},
+          std::pair{std::string("--packaged-features"),
+                    &feature_paths.packaged}}) {
+      if (arg == flag && i + 1 < argc) *into = argv[i + 1];
+      if (arg.starts_with(flag + "=")) {
+        *into = arg.substr(flag.size() + 1);
+      }
+    }
+  }
+  const auto features = f::sysconfig::LoadFeatures(feature_paths);
+
+  auto adapter = einheit::adapters::fw::NewFwAdapter(features);
   einheit::cli::CommandTree tree;
   BuildTree(tree, *adapter);
   //
@@ -150,6 +171,11 @@ auto main(int argc, char** argv) -> int {
   app.add_option("--editor-pref", editor_pref_path,
                  "Per-user editor preference file (default "
                  "~/.einheit/editor.yaml)");
+  app.add_option("--features", feature_paths.etc,
+                 "This box's feature switches (`show features`)");
+  app.add_option("--packaged-features", feature_paths.packaged,
+                 "The feature switches the image or package ships, "
+                 "read when --features does not exist");
   app.add_flag("--locked", locked,
                "Restricted mode — no shell escapes");
 
@@ -186,6 +212,7 @@ auto main(int argc, char** argv) -> int {
   tcfg.fwl_path = fwl_path;
   tcfg.ui_users_path = ui_users;
   tcfg.ui_users_group = ui_users_group;
+  tcfg.features = feature_paths;
   auto tx_result = adapters::fw::NewFLocalTransport(tcfg);
   if (!tx_result) {
     std::cerr << std::format("transport: {}\n",
@@ -248,8 +275,29 @@ auto main(int argc, char** argv) -> int {
   s.tree = std::move(tree);
   s.adapter = std::move(adapter);
 
+  // A features document that cannot be read turns every optional
+  // command off. Say so once, here, rather than leaving a shell with
+  // half its commands and no reason.
+  for (const auto& e : features.errors) {
+    std::cerr << e.Format() << "\n";
+  }
+  if (!features.Ok()) {
+    std::cerr << "every optional feature is off until that is fixed "
+                 "(`show features`)\n";
+  }
+
   const auto leftovers = app.remaining();
   if (!leftovers.empty()) {
+    // A command this box does not have because its feature is off is
+    // answered with that, not with "no matching command". Only when
+    // the commands it does have do not take the line.
+    if (!cli::Parse(s.tree, leftovers, s.caller.role)) {
+      if (auto why = adapters::fw::HiddenCommandAnswer(features,
+                                                       leftovers)) {
+        std::cerr << std::format("error: {}\n", *why);
+        return 1;
+      }
+    }
     auto r = cli::shell::RunOneshot(s, leftovers);
     if (!r) {
       std::cerr << std::format("error: {}\n",

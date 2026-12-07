@@ -2,6 +2,8 @@
 /// @brief Local transport: BPF map reads + raw ZMQ to fd.
 
 #include "adapters/fw/transport.h"
+
+#include "adapters/fw/feature_gate.h"
 #include "adapters/fw/verbs.h"
 #include "adapters/fw/pipeline.h"
 #include "adapters/fw/policy_builder.h"
@@ -70,6 +72,7 @@
 #include "f/sysconfig/artifact.h"
 #include "f/sysconfig/chrony.h"
 #include "f/sysconfig/dnsmasq.h"
+#include "f/sysconfig/features.h"
 #include "f/sysconfig/ipv6.h"
 #include "f/sysconfig/edit.h"
 #include "f/sysconfig/model.h"
@@ -787,6 +790,20 @@ class FLocalTransport final
       const proto::Request& req,
       std::chrono::milliseconds /*timeout*/)
       -> std::expected<proto::Response, Error_t> override {
+    // The feature switches, before anything else. The shell does not
+    // register a command whose feature is off, so this is reached
+    // only by a caller that did not go through that list (a replay, a
+    // macro, a shell started before the switch was thrown). The
+    // answer is the same sentence either way.
+    if (auto why = RefusalFor(req.command, Features())) {
+      return MakeErr(req.id, "feature_off", *why,
+                     "`show features` lists what this box does; the "
+                     "switches are in " + cfg_.features.etc +
+                         " and are root's to change");
+    }
+    if (req.command == "show_features") {
+      return HandleShowFeatures(req);
+    }
     if (req.command == "show_status") {
       return HandleShowStatus(req);
     }
@@ -2110,6 +2127,46 @@ class FLocalTransport final
       j["fd_running"] = false;
     }
     return MakeOk(req.id, j);
+  }
+
+  /// The feature switches as the file says them now.
+  auto Features() const -> sc::FeatureSet {
+    return sc::LoadFeatures(cfg_.features);
+  }
+
+  /// The one judgement of a system.yaml on this box: the model's own
+  /// rules and the feature switches.
+  auto ValidateSystem(const sc::SystemConfig& cfg) const
+      -> sc::ValidationResult {
+    return sc::ValidateOnBox(cfg, Features());
+  }
+
+  auto HandleShowFeatures(const proto::Request& req)
+      -> proto::Response {
+    const auto features = Features();
+    auto body = FeaturesJson(features);
+    body["etc"] = cfg_.features.etc;
+    body["packaged"] = cfg_.features.packaged;
+    body["conflicts"] = json::array();
+    // How the switches sit with the document they are the gate above.
+    // A system.yaml that does not parse has its own command to say so.
+    if (auto parsed = sc::ParseSystemConfigFile(SystemConfigPath());
+        parsed) {
+      if (features.Ok()) {
+        for (const auto& d : sc::CheckFeatures(*parsed, features)) {
+          body["conflicts"].push_back(d.Format());
+        }
+      }
+      const auto owns = sc::DescribeAddressing(*parsed);
+      body["addressing"] = std::format(
+          "system.yaml says addressing: {}. That is the document's "
+          "statement of who addresses each port; the `interfaces` "
+          "feature is the gate above it. With `interfaces` off every "
+          "port must be `addressing: external`, and f-confd refuses a "
+          "document that says otherwise.",
+          owns.mode);
+    }
+    return MakeOk(req.id, body);
   }
 
   auto HandleShowStatus(const proto::Request& req)
@@ -3982,7 +4039,7 @@ class FLocalTransport final
       return MakeErr(req.id, "invalid_config",
           "the edited system configuration does not parse");
     }
-    auto validation = sc::Validate(*parsed);
+    auto validation = ValidateSystem(*parsed);
     if (validation.HasErrors()) {
       auto resp = MakeOk(req.id, {
           {"config", SystemConfigPath()},
@@ -6470,7 +6527,7 @@ class FLocalTransport final
           {"presence_detail", p.detail},
       });
     }
-    auto result = sc::Validate(cfg);
+    auto result = ValidateSystem(cfg);
     json pending = json::array();
     for (const auto& p : presence) {
       if (!p.RenamePending() &&
@@ -6664,7 +6721,19 @@ class FLocalTransport final
     if (!LoadSystem(req, &cfg, &fail)) return *fail;
 
     json services = json::array();
+    const auto features = Features();
     for (const auto& s : sc::QueryServices(cfg)) {
+      // A unit every one of whose features is off is not a service of
+      // this box: no row, and so no "not installed" for a dnsmasq
+      // nobody was ever going to run.
+      if (const auto owners = sc::UnitFeatures(s.unit);
+          !owners.empty() &&
+          std::none_of(owners.begin(), owners.end(),
+                       [&](sc::Feature f) {
+                         return features.Enabled(f);
+                       })) {
+        continue;
+      }
       json listening = json::array();
       for (const auto& l : s.observed.listeners) {
         listening.push_back(l.Format());
@@ -7105,7 +7174,7 @@ class FLocalTransport final
     sc::SystemConfig cfg;
     std::optional<proto::Response> fail;
     if (!LoadSystem(req, &cfg, &fail)) return *fail;
-    auto result = sc::Validate(cfg);
+    auto result = ValidateSystem(cfg);
     return MakeOk(req.id, {
         {"config", SystemConfigPath()},
         {"ok", !result.HasErrors()},
@@ -7258,7 +7327,7 @@ class FLocalTransport final
     sc::SystemConfig cfg;
     std::optional<proto::Response> fail;
     if (!LoadSystem(req, &cfg, &fail)) return *fail;
-    auto result = sc::Validate(cfg);
+    auto result = ValidateSystem(cfg);
     if (result.HasErrors()) {
       return MakeOk(req.id, {
           {"config", SystemConfigPath()},
@@ -7338,7 +7407,7 @@ class FLocalTransport final
     sc::SystemConfig cfg;
     std::optional<proto::Response> fail;
     if (!LoadSystem(req, &cfg, &fail)) return *fail;
-    auto result = sc::Validate(cfg);
+    auto result = ValidateSystem(cfg);
     if (result.HasErrors()) {
       return MakeOk(req.id, {
           {"config", SystemConfigPath()},
@@ -7665,7 +7734,7 @@ class FLocalTransport final
     std::optional<proto::Response> fail;
     if (!LoadSystem(req, &cfg, &fail)) return *fail;
 
-    auto result = sc::Validate(cfg);
+    auto result = ValidateSystem(cfg);
     if (result.HasErrors()) {
       return MakeOk(req.id, {
           {"config", SystemConfigPath()},
