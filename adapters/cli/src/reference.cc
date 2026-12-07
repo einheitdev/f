@@ -3,6 +3,9 @@
 
 #include "adapters/fw/reference.h"
 
+#include "adapters/fw/help_topics.h"
+#include "einheit/cli/help.h"
+
 #include <algorithm>
 #include <format>
 #include <map>
@@ -182,6 +185,22 @@ auto RenderCliReference(std::vector<CommandSpec> product,
          "revert), which the notes below describe.\n\n";
   out += std::format("{} commands, and {} of the shell's own.\n\n",
                      product.size(), framework.size());
+
+  // The same screen `help` prints, from the same groups, so the
+  // page and the shell start a reader in the same place.
+  einheit::cli::CommandTree tree;
+  for (const auto& c : product) (void)einheit::cli::Register(tree, c);
+  for (const auto& c : framework) (void)einheit::cli::Register(tree, c);
+  out += "## Where to start\n\n";
+  out += "`help` in the shell, or `einheit-f help` outside it, prints "
+         "the screen below. `help <word>` lists the commands that "
+         "start with a word (`help set`), `help <command>` shows one "
+         "with its arguments and an example, and `help all` is the "
+         "whole index.\n\n";
+  out += "```\n";
+  out += einheit::cli::help::PlainText(einheit::cli::help::Overview(
+      tree, FwHelpGroups(), einheit::cli::help::Layout{}));
+  out += "```\n\n";
 
   out += "## Commands\n";
   std::string verb;

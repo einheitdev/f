@@ -8,6 +8,36 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 
 108 commands, and 26 of the shell's own.
 
+## Where to start
+
+`help` in the shell, or `einheit-f help` outside it, prints the screen below. `help <word>` lists the commands that start with a word (`help set`), `help <command>` shows one with its arguments and an example, and `help all` is the whole index.
+
+```
+Look               show status       The daemons, what is attached, what waits
+                   show policy       The rules that are loaded, zone by zone
+                   show drops        Packets the policy dropped, and the rule
+                   show verdict      What the policy does to one packet, and why
+Change the policy  configure         Open a candidate: several edits, one commit
+                   set rule          Add a rule to a zone, or replace one
+                   set forward       Forward a port to a machine inside
+                   edit              The rules file in your editor
+Change the system  set address       An interface's address, or `dhcp`
+                   set zone          Declare a zone, or change one
+                   set dhcp          Serve DHCP on a zone
+Apply and confirm  show diff         What the candidate changes
+                   check             Compile the candidate, apply nothing
+                   test              Run the policy's tests on the candidate
+                   commit confirmed  Apply; reverts unless you `confirm`
+                   confirm           Keep the change that is waiting
+                   rollback now      Put the previous configuration back now
+                   extend            Start the confirm window again
+
+Finding more       help <word>       Commands that start with it: `help show`
+                   help <command>    Its arguments, its role and an example
+                   help all          Every command, in one index
+                   ? or Tab          What can come next here; complete the word
+```
+
 ## Commands
 
 ### apply
@@ -247,14 +277,14 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 
 | Command | Role | What it does |
 |---|---|---|
-| `?` | any | Show help for a command or topic (same as `help`) |
+| `?` | any | The same as `help`. |
 | `alias` | any | List aliases; `alias <name> <expansion...>` to define, `alias delete <name>` to remove. |
 | `daemon start` | admin | Start the daemon via systemd (local only) |
 | `daemon status` | any | Show the service's systemd status (local only) |
 | `doctor` | any | Run framework health checks (transport, schema, theme, keys) |
 | `exit` | any | Exit the shell |
 | `explain` | any | Show the wire representation + role + session requirement for a command |
-| `help` | any | Show help for a command or topic |
+| `help` | any | Where to start, the commands that start with a word, or one command with its arguments and an example |
 | `history [<count>]` | any | Show this user's command history: when, mode, and the commit each config command produced |
 | `history explore` | any | Browse history full-screen: filter to config commands, jump to a commit's diff, roll back to before it |
 | `history replay <from> [<to>]` | admin | Re-send a run of recorded commands into a fresh candidate (nothing is committed) |

@@ -1,6 +1,7 @@
 /// @file adapter.cc
 /// @brief f firewall CLI adapter — commands and rendering.
 
+#include "adapters/fw/help_topics.h"
 #include "adapters/fw/pipeline.h"
 #include "adapters/fw/adapter.h"
 
@@ -4207,9 +4208,16 @@ class FwAdapter final : public cli::ProductAdapter {
     return "ipc:///tmp/fd-events.sock";
   }
 
+  auto HelpGroups() const
+      -> std::vector<cli::help::Group> override {
+    return FwHelpGroups();
+  }
+
   auto Commands() const
       -> std::vector<CommandSpec> override {
-    return {
+    // Each command's place in `help` is said in one table
+    // (help_topics.cc), not in a hundred Make functions.
+    return AnnotateHelp({
         Show("status", "show_status",
              "Daemon status, uptime, attach state"),
         Show("interfaces", "show_interfaces",
@@ -4332,7 +4340,7 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeNoAddress(),
         MakeReload(),
         MakeConfirmFirewall(),
-    };
+    });
   }
 
   auto RenderResponse(const CommandSpec& cmd,
