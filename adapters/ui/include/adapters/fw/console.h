@@ -274,7 +274,9 @@ class Console {
   FdAnswer endpoints_;
   FdAnswer rules_;
   bool rules_asked_ = false;
-  int64_t rules_reload_s_ = -1;
+  // What fd had loaded when its rule table was last read: see
+  // LoadedStamp in console.cc.
+  std::string rules_stamp_;
   PolicySource source_;
   std::vector<IfaceSample> ifaces_;
 

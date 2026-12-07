@@ -321,11 +321,28 @@ auto Console::DropCursor() const -> uint64_t {
   return drop_cursor_;
 }
 
+/// What says that fd may have another policy in the packet path than
+/// when it was last asked for its rules.
+///
+/// Not the time of the last reload alone: fd goes back to an earlier
+/// bundle when a confirm window runs out or a change is reverted, and
+/// that is not a reload in its counters. A console that asked only
+/// after a reload went on showing the abandoned policy's rules and
+/// digest, and said "the file differs" of a file fd had put back. So
+/// the bundle in the path and how the last window ended count too.
+static auto LoadedStamp(const json& status) -> std::string {
+  const auto& last = Sub(status, "policy_last_change");
+  return std::format("{}|{}|{}|{}|{}",
+                     Num(Sub(status, "reloads"), "last_ok_s"),
+                     Str(Sub(status, "bundle"), "current"),
+                     Str(last, "id"), Str(last, "state"),
+                     Flag(status, "policy_unconfirmed"));
+}
+
 auto Console::WantsRules(const json& status) const -> bool {
   std::lock_guard<std::mutex> lk(mu_);
   if (!Flag(status, "connected")) return false;
-  return !rules_asked_ ||
-         Num(Sub(status, "reloads"), "last_ok_s") != rules_reload_s_;
+  return !rules_asked_ || LoadedStamp(status) != rules_stamp_;
 }
 
 auto Console::SourcePath() const -> std::string {
@@ -512,7 +529,7 @@ auto Console::Ingest(SampleInput in) -> void {
   if (in.rules) {
     rules_ = std::move(*in.rules);
     rules_asked_ = rules_.ok;
-    rules_reload_s_ = Num(Sub(status_, "reloads"), "last_ok_s");
+    rules_stamp_ = LoadedStamp(status_);
     if (rules_.ok && !reloads_.empty() && reloads_.front().policy.empty() &&
         reloads_.front().state == "good") {
       reloads_.front().policy =

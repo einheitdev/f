@@ -257,6 +257,26 @@ TEST(Sampler, RulesAreAskedAtStartAndAfterEveryReload) {
   auto reloaded = fixture::Status();
   reloaded["reloads"]["last_ok_s"] = 2000;
   EXPECT_TRUE(c.WantsRules(reloaded));
+  // A window that ran out: fd went back to the bundle before it and
+  // put the source back. That is no reload in fd's counters, and the
+  // rules and the digest it has loaded are another policy's all the
+  // same: without asking again the console says "the file differs" of
+  // a file that is exactly what is loaded.
+  auto expired = fixture::Status();
+  expired["policy_last_change"] = {{"id", "c-1"}, {"state", "expired"}};
+  EXPECT_TRUE(c.WantsRules(expired));
+  auto reverted = fixture::Status();
+  reverted["bundle"]["current"] = "20260101T000000Z";
+  EXPECT_TRUE(c.WantsRules(reverted));
+  auto opened = fixture::Status();
+  opened["policy_unconfirmed"] = true;
+  EXPECT_TRUE(c.WantsRules(opened));
+  // Asked once after it, and then not again while nothing changes.
+  auto in2 = Tick(kT0 + 1);
+  in2.status = expired;
+  in2.rules = FirstTick(kT0).rules;
+  c.Ingest(std::move(in2));
+  EXPECT_FALSE(c.WantsRules(expired));
   // An ask that failed is asked again.
   auto d = Healthy();
   auto in = Tick(kT0);
