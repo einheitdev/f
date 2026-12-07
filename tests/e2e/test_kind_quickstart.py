@@ -134,6 +134,13 @@ def test_a_ref_carries_what_kubectl_f_links_to(tmp_path):
   assert qs.version_at(src) == (qs.REPO / "VERSION").read_text().strip()
   assert (src / "kubectl-f" / "kubectl_f" / "f-cni.yaml").read_text()
   assert (src / qs.PAGE).read_text().startswith("# Quickstart")
+  # Every link in the package, not the ones this test knew of: with
+  # configspec.py's target left out, `--ref` ran a kubectl-f that
+  # could not be imported.
+  package = src / "kubectl-f" / "kubectl_f"
+  links = [p for p in package.iterdir() if p.is_symlink()]
+  assert links
+  assert [p.name for p in links if not p.exists()] == []
 
 def test_a_page_given_is_read_instead_of_the_trees(tmp_path):
   page = tmp_path / "page.md"
