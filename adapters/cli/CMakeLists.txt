@@ -21,6 +21,9 @@ target_link_libraries(einheit_adapter_fw PUBLIC
   # The candidate-key contract shared with f-confd: the CLI names the
   # revision, the daemon applies it.
   libf-confd
+  # Why a control socket did not answer (`f/control_socket.h`): a
+  # refused socket is told from a daemon that is down.
+  libf-control-socket
   # `set ui user`: the web UI's accounts are created here, with the
   # framework's Crow-free half of its auth (hashing + the file).
   einheit_ui_auth

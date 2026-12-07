@@ -21,6 +21,7 @@ using f::sysconfig::AddressMode;
 using f::sysconfig::ClearInterfaceAddress;
 using f::sysconfig::InterfaceSeed;
 using f::sysconfig::ParseSystemConfigString;
+using f::sysconfig::RemoveInterfaceAddress;
 using f::sysconfig::SetInterfaceAddress;
 
 constexpr const char* kDoc = R"(# the appliance
@@ -189,6 +190,110 @@ TEST(SysconfigEdit, RepointingAV6AddressReplacesIt) {
   const auto* i = parsed->FindInterface("lan0");
   ASSERT_NE(i, nullptr);
   EXPECT_EQ(i->address6, "2001:db8::9/64");
+}
+
+TEST(SysconfigEdit, AV6AddressOnANewInterfaceGoesUnderAddress6) {
+  // The port is not in the file yet. Its first line used to be
+  // `address: 2001:db8::1/64`, which is an IPv4 key holding an IPv6
+  // value.
+  InterfaceSeed seed{.mac = "52:54:00:aa:bb:09"};
+  auto out = SetInterfaceAddress(kDoc, "dmz0", "2001:db8:9::1/64", seed);
+  ASSERT_TRUE(out.has_value()) << out.error();
+  EXPECT_NE(out->find("address6: 2001:db8:9::1/64"), std::string::npos)
+      << *out;
+  auto parsed = ParseSystemConfigString(*out);
+  ASSERT_TRUE(parsed.has_value());
+  const auto* i = parsed->FindInterface("dmz0");
+  ASSERT_NE(i, nullptr);
+  EXPECT_EQ(i->address6, "2001:db8:9::1/64");
+  EXPECT_TRUE(i->address.empty());
+}
+
+// -- no address <iface> [cidr] ---------------------------------------
+
+/// kDoc with lan0 carrying both families.
+auto DualStack() -> std::string {
+  auto six = SetInterfaceAddress(kDoc, "lan0", "2001:db8::1/64");
+  EXPECT_TRUE(six.has_value());
+  return six.value_or(std::string());
+}
+
+TEST(SysconfigEdit, RemovingAV6AddressLeavesTheV4One) {
+  auto out = RemoveInterfaceAddress(DualStack(), "lan0", "2001:db8::1/64");
+  ASSERT_TRUE(out.has_value()) << out.error();
+  auto parsed = ParseSystemConfigString(*out);
+  ASSERT_TRUE(parsed.has_value());
+  const auto* i = parsed->FindInterface("lan0");
+  ASSERT_NE(i, nullptr);
+  EXPECT_EQ(i->address, "10.10.0.1/24");
+  EXPECT_TRUE(i->address6.empty());
+  EXPECT_NE(out->find("# pinned to the port"), std::string::npos);
+}
+
+TEST(SysconfigEdit, RemovingAV4AddressLeavesTheV6One) {
+  auto out = RemoveInterfaceAddress(DualStack(), "lan0", "10.10.0.1/24");
+  ASSERT_TRUE(out.has_value()) << out.error();
+  auto parsed = ParseSystemConfigString(*out);
+  ASSERT_TRUE(parsed.has_value());
+  const auto* i = parsed->FindInterface("lan0");
+  ASSERT_NE(i, nullptr);
+  EXPECT_TRUE(i->address.empty());
+  EXPECT_EQ(i->address6, "2001:db8::1/64");
+}
+
+TEST(SysconfigEdit, RemovingAnAddressThatIsNotThereIsRefused) {
+  auto out = RemoveInterfaceAddress(DualStack(), "lan0", "10.10.0.9/24");
+  ASSERT_FALSE(out.has_value());
+  // What was asked, what is there, and the command that would work.
+  EXPECT_NE(out.error().find("10.10.0.9/24 is not configured"),
+            std::string::npos) << out.error();
+  EXPECT_NE(out.error().find("10.10.0.1/24 and 2001:db8::1/64"),
+            std::string::npos) << out.error();
+  EXPECT_NE(out.error().find("no address lan0 10.10.0.1/24"),
+            std::string::npos) << out.error();
+}
+
+TEST(SysconfigEdit, RemovingAV6AddressFromAV4OnlyPortIsRefused) {
+  auto out = RemoveInterfaceAddress(kDoc, "lan0", "2001:db8::1/64");
+  ASSERT_FALSE(out.has_value());
+  EXPECT_NE(out.error().find("which has 10.10.0.1/24"), std::string::npos)
+      << out.error();
+}
+
+TEST(SysconfigEdit, WithoutACidrTwoFamiliesAreRefusedAndNamed) {
+  auto out = RemoveInterfaceAddress(DualStack(), "lan0", "");
+  ASSERT_FALSE(out.has_value());
+  EXPECT_NE(out.error().find("no address lan0 10.10.0.1/24"),
+            std::string::npos) << out.error();
+  EXPECT_NE(out.error().find("no address lan0 2001:db8::1/64"),
+            std::string::npos) << out.error();
+}
+
+TEST(SysconfigEdit, WithoutACidrTheOnlyAddressIsRemoved) {
+  auto out = RemoveInterfaceAddress(kDoc, "lan0", "");
+  ASSERT_TRUE(out.has_value()) << out.error();
+  EXPECT_EQ(AddressOf(*out, "lan0"), "none");
+  auto v6 = RemoveInterfaceAddress(DualStack(), "lan0", "10.10.0.1/24");
+  ASSERT_TRUE(v6.has_value()) << v6.error();
+  auto only6 = RemoveInterfaceAddress(*v6, "lan0", "");
+  ASSERT_TRUE(only6.has_value()) << only6.error();
+  EXPECT_EQ(only6->find("address6"), std::string::npos);
+}
+
+TEST(SysconfigEdit, ACidrIsMatchedByValueNotBySpelling) {
+  auto out = RemoveInterfaceAddress(DualStack(), "lan0",
+                                    "2001:DB8:0::1/64");
+  ASSERT_TRUE(out.has_value()) << out.error();
+  EXPECT_EQ(out->find("address6"), std::string::npos);
+}
+
+TEST(SysconfigEdit, NothingToRemoveIsRefused) {
+  auto bare = RemoveInterfaceAddress(kDoc, "lan0", "");
+  ASSERT_TRUE(bare.has_value());
+  auto again = RemoveInterfaceAddress(*bare, "lan0", "");
+  ASSERT_FALSE(again.has_value());
+  EXPECT_NE(again.error().find("nothing to remove"), std::string::npos);
+  EXPECT_FALSE(RemoveInterfaceAddress(kDoc, "nope0", "").has_value());
 }
 
 }  // namespace

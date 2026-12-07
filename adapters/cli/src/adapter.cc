@@ -5516,14 +5516,19 @@ class FwAdapter final : public cli::ProductAdapter {
     CommandSpec c;
     c.path = "no address";
     c.wire_command = "iface_del_address";
-    c.help = "Remove an address from an interface";
+    c.help = "Remove an address from an interface.\n\n"
+             "`no address lan0 2001:db8::1/64` removes exactly that "
+             "address, IPv4 or IPv6. Without an address the only one "
+             "the interface has is removed; an interface that has one "
+             "of each family is refused until you name which.";
     c.role = RoleGate::OperatorOrAdmin;
     c.args = {
         {.name = "interface", .help = "Interface name",
          .required = true},
         {.name = "address",
-         .help = "Address with prefix to remove",
-         .required = true},
+         .help = "Address with prefix to remove (IPv4 or IPv6); "
+                 "optional when the interface has only one",
+         .required = false},
     };
     return c;
   }

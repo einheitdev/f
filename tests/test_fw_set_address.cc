@@ -309,4 +309,66 @@ TEST(SetAddress, MalformedAddressIsRefused) {
             std::string::npos);
 }
 
+/// Give the box's port one address of each family, in the file. Not
+/// through `set address`: an `address6` only validates in a zone that
+/// advertises, which needs a DHCP service, which is a different test.
+/// Removing the IPv6 one leaves a document that does validate.
+auto MakeDualStack(const Box& box) -> void {
+  auto doc = ReadFileText(box.config());
+  doc += "    address: 10.99.0.1/24\n    address6: fd00:99::1/64\n";
+  WriteFileText(box.config(), doc);
+}
+
+// `no address <iface> <v6>` removes that address and no other. It used
+// to delete the IPv4 line whatever was named.
+TEST(SetAddress, RemovingTheV6AddressLeavesTheV4One) {
+  Box box;
+  Confd confd(box);
+  auto tx = MakeTransport(box);
+  MakeDualStack(box);
+  auto resp = tx->SendRequest(
+      Req("iface_del_address", {kIface, "fd00:99::1/64"}), 10s);
+  ASSERT_TRUE(resp.has_value());
+  ASSERT_EQ(resp->status, proto::ResponseStatus::Ok)
+      << (resp->error ? resp->error->message : "");
+  EXPECT_EQ(Body(*resp).value("value", ""), "fd00:99::1/64");
+  auto doc = ReadFileText(box.config());
+  EXPECT_EQ(doc.find("fd00:99::1/64"), std::string::npos) << doc;
+  EXPECT_NE(doc.find("address: 10.99.0.1/24"), std::string::npos) << doc;
+}
+
+TEST(SetAddress, RemovingWithoutNamingOneOfTwoIsRefused) {
+  Box box;
+  Confd confd(box);
+  auto tx = MakeTransport(box);
+  MakeDualStack(box);
+  const auto before = ReadFileText(box.config());
+  auto resp = tx->SendRequest(Req("iface_del_address", {kIface}), 10s);
+  ASSERT_TRUE(resp.has_value());
+  ASSERT_EQ(resp->status, proto::ResponseStatus::Error);
+  ASSERT_TRUE(resp->error.has_value());
+  EXPECT_NE(resp->error->message.find("no address lo fd00:99::1/64"),
+            std::string::npos)
+      << resp->error->message;
+  EXPECT_EQ(ReadFileText(box.config()), before);
+}
+
+TEST(SetAddress, RemovingAnAddressThatIsNotConfiguredIsRefused) {
+  Box box;
+  Confd confd(box);
+  auto tx = MakeTransport(box);
+  ASSERT_EQ(tx->SendRequest(
+                   Req("iface_set_address", {kIface, "10.99.0.1/24"}), 10s)
+                ->status,
+            proto::ResponseStatus::Ok);
+  const auto before = ReadFileText(box.config());
+  auto resp = tx->SendRequest(
+      Req("iface_del_address", {kIface, "10.99.0.7/24"}), 10s);
+  ASSERT_TRUE(resp.has_value());
+  ASSERT_EQ(resp->status, proto::ResponseStatus::Error);
+  EXPECT_NE(resp->error->message.find("is not configured"),
+            std::string::npos);
+  EXPECT_EQ(ReadFileText(box.config()), before);
+}
+
 }  // namespace

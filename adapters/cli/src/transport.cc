@@ -51,6 +51,7 @@
 #include "einheit/ui/auth/password.h"
 #include "einheit/ui/auth/user_store.h"
 #include "f/confd/system_backend.h"
+#include "f/control_socket.h"
 #include "f/counters.h"
 #include "f/lease/journal.h"
 #include "f/lease/lease.h"
@@ -1099,6 +1100,8 @@ class FLocalTransport final
   std::unique_ptr<cli::transport::Transport> confd_;
   bool confd_probed_ = false;
   bool confd_up_ = false;
+  /// What the look at f-confd's socket file found, before any request.
+  ::f::Reach confd_reach_ = ::f::Reach::kReachable;
 
   // The lease poller behind `watch show leases`.
   std::thread watch_thread_;
@@ -1184,6 +1187,12 @@ class FLocalTransport final
   auto ConfdAvailable() -> bool {
     if (confd_probed_) return confd_up_;
     confd_probed_ = true;
+    // A socket this user may not open is not a daemon that is down.
+    // ZMQ retries a refused connect in silence, so without this look
+    // the probe below times out and the operator is told to start a
+    // daemon that is running.
+    confd_reach_ = ::f::CheckSocketFile(cfg_.confd_socket);
+    if (confd_reach_ == ::f::Reach::kPermissionDenied) return false;
     cli::transport::ZmqLocalConfig tcfg;
     tcfg.control_endpoint = cfg_.confd_socket;
     auto tx = cli::transport::NewZmqLocalTransport(tcfg);
@@ -1212,7 +1221,12 @@ class FLocalTransport final
                     std::chrono::milliseconds timeout =
                         std::chrono::seconds(10))
       -> std::expected<proto::Response, std::string> {
-    if (!confd_) return std::unexpected("f-confd is not running");
+    if (!confd_) {
+      return std::unexpected(
+          confd_reach_ == ::f::Reach::kPermissionDenied
+              ? ::f::ReachText(confd_reach_, cfg_.confd_socket, "f-confd")
+              : std::string("f-confd is not running"));
+    }
     proto::Request req;
     req.id = from.id;
     req.user = from.user;
@@ -1223,6 +1237,29 @@ class FLocalTransport final
     auto resp = confd_->SendRequest(req, timeout);
     if (!resp) return std::unexpected(resp.error().message);
     return *resp;
+  }
+
+  /// The refusal for a caller f-confd's socket does not admit, or
+  /// nothing when the socket is reachable or simply absent.
+  ///
+  /// Asked before every "f-confd is not running" and before every
+  /// fallback that applies without it: both are the wrong thing to do
+  /// for a daemon that is up and has not let this user in.
+  auto ConfdDenied(const std::string& id)
+      -> std::optional<proto::Response> {
+    (void)ConfdAvailable();
+    if (confd_reach_ != ::f::Reach::kPermissionDenied) return std::nullopt;
+    return MakeErr(id, "permission_denied",
+        ::f::ReachText(confd_reach_, cfg_.confd_socket, "f-confd"),
+        PermissionHint());
+  }
+
+  /// The command that fixes a refused control socket.
+  static auto PermissionHint() -> std::string {
+    return std::format(
+        "sudo usermod -aG {} $USER, then log in again (`id` must list "
+        "{}); or run this one command with sudo",
+        ::f::kDefaultControlGroup, ::f::kDefaultControlGroup);
   }
 
   /// Whether fd's control socket exists on disk.
@@ -1249,6 +1286,18 @@ class FLocalTransport final
           std::format("fd is not running (no socket at {})",
                       cfg_.fd_socket),
           "Start fd: sudo systemctl start fd");
+    }
+    // There and not ours to open: said now, by name. Left to the
+    // request, it comes back three seconds later as "no answer ... a
+    // reload still running", which sends the operator to look at a
+    // daemon that is fine.
+    if (::f::CheckSocketFile(cfg_.fd_socket) ==
+        ::f::Reach::kPermissionDenied) {
+      fd_connected_ = false;
+      return MakeErr(id, "permission_denied",
+          ::f::ReachText(::f::Reach::kPermissionDenied, cfg_.fd_socket,
+                         "fd"),
+          PermissionHint());
     }
     // The socket is there; fd may have been restarted since our last
     // exchange failed, so rebuild the client side if we dropped it.
@@ -1314,6 +1363,14 @@ class FLocalTransport final
                               cfg_.fd_socket);
       return out;
     }
+    if (::f::CheckSocketFile(cfg_.fd_socket) ==
+        ::f::Reach::kPermissionDenied) {
+      fd_connected_ = false;
+      out.error = ::f::ReachText(::f::Reach::kPermissionDenied,
+                                 cfg_.fd_socket, "fd") +
+                  ". Fix: " + PermissionHint();
+      return out;
+    }
     if ((!fd_connected_ || !zmq_sock_) && !OpenFdSocket()) {
       // A previous exchange failed and dropped the socket; fd may
       // have been restarted since, so this is a retry, not a state.
@@ -1336,8 +1393,20 @@ class FLocalTransport final
       // the next command starts clean.
       zmq_sock_.reset();
       fd_connected_ = false;
-      out.error = std::format("fd did not answer: {}",
-                              resp.error());
+      // Why it was silent, asked of the socket itself: nothing bound
+      // to it (fd died and left the file) and a refusal are both
+      // things one connect(2) can tell from a daemon that is busy.
+      const auto why = ::f::DiagnoseSilence(cfg_.fd_socket);
+      if (why == ::f::Reach::kPermissionDenied) {
+        out.error = ::f::ReachText(why, cfg_.fd_socket, "fd") +
+                    ". Fix: " + PermissionHint();
+      } else if (why == ::f::Reach::kNotListening ||
+                 why == ::f::Reach::kSocketMissing) {
+        out.error = ::f::ReachText(why, cfg_.fd_socket, "fd") +
+                    ". Start it: sudo systemctl start fd";
+      } else {
+        out.error = std::format("fd did not answer: {}", resp.error());
+      }
       return out;
     }
     json j;
@@ -1675,6 +1744,7 @@ class FLocalTransport final
 
   auto HandleShowBoot(const proto::Request& req)
       -> proto::Response {
+    if (auto denied = ConfdDenied(req.id)) return *denied;
     if (!ConfdAvailable()) {
       return MakeErr(req.id, "no_confd",
           "f-confd is not running, and it is what records what the "
@@ -2741,6 +2811,7 @@ class FLocalTransport final
   /// facts, and only one of them was ever being reported.
   auto HandleShowCommits(const proto::Request& req)
       -> proto::Response {
+    if (auto denied = ConfdDenied(req.id)) return *denied;
     if (!ConfdAvailable()) {
       return MakeErr(req.id, "no_confd",
           "f-confd is not running, and it is what records "
@@ -2881,6 +2952,9 @@ class FLocalTransport final
       });
       return resp;
     }
+    // Before the file is written: a caller f-confd does not admit
+    // must not leave a system.yaml nothing has applied.
+    if (auto denied = ConfdDenied(req.id)) return *denied;
     auto installed =
         sc::InstallArtifact(SystemConfigPath(), document);
     if (!installed) {
@@ -4495,26 +4569,39 @@ class FLocalTransport final
           "Usage: no address <interface> [addr/prefix]");
     }
     const auto& iface = req.args[0];
-    auto edited =
-        sc::ClearInterfaceAddress(ReadFile(SystemConfigPath()),
-                                  iface);
+    const std::string cidr = req.args.size() > 1 ? req.args[1] : "";
+    const auto before = ReadFile(SystemConfigPath());
+    // Exactly the address named, of either family, or the only one
+    // there is. This used to delete the IPv4 `address:` line whatever
+    // was named, and could not reach `address6:` at all.
+    auto edited = sc::RemoveInterfaceAddress(before, iface, cidr);
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    // What was removed, for the reply and for the live link: with no
+    // cidr given it is whichever line the edit took out.
+    std::string removed = cidr;
+    if (removed.empty()) {
+      if (auto was = sc::ParseSystemConfigString(before)) {
+        if (const auto* i = was->FindInterface(iface)) {
+          removed = !i->address.empty() ? i->address : i->address6;
+        }
+      }
     }
 
     json j = {
         {"interface", iface},
         {"action", "remove address"},
-        {"value", req.args.size() > 1 ? req.args[1] : "all"},
+        {"value", removed},
         {"config", SystemConfigPath()},
         {"live", false},
     };
     if (auto fail = InstallSystemDocument(req, *edited, &j)) {
       return *fail;
     }
-    if (j.value("via", "") == "direct" && req.args.size() > 1) {
+    if (j.value("via", "") == "direct" && !removed.empty()) {
       auto [rc, out] = RunSubprocess(
-          {"ip", "addr", "del", req.args[1], "dev", iface});
+          {"ip", "addr", "del", removed, "dev", iface});
       j["live"] = rc == 0 ||
                   out.find("Cannot assign") != std::string::npos;
       if (!j["live"].get<bool>() && !out.empty()) {
@@ -5535,6 +5622,7 @@ class FLocalTransport final
       return MakeErr(req.id, "missing_args",
           "usage: apply system confirmed <minutes> [force]");
     }
+    if (auto denied = ConfdDenied(req.id)) return *denied;
     if (!ConfdAvailable()) {
       return MakeErr(req.id, "no_confd",
           "the revert timer lives in f-confd, which is not "
@@ -5614,6 +5702,7 @@ class FLocalTransport final
           "ping <address> | counter <name> increasing | "
           "script <path>");
     }
+    if (auto denied = ConfdDenied(req.id)) return *denied;
     if (!ConfdAvailable()) {
       return MakeErr(req.id, "no_confd",
           "the revert timer and the health check both live in "
@@ -5671,6 +5760,7 @@ class FLocalTransport final
   /// way back.
   auto HandleRollbackSystem(const proto::Request& req)
       -> proto::Response {
+    if (auto denied = ConfdDenied(req.id)) return *denied;
     if (!ConfdAvailable()) {
       return MakeErr(req.id, "no_confd",
           "f-confd is not running, and it is what holds the "
@@ -5714,6 +5804,7 @@ class FLocalTransport final
 
   auto HandleConfirmSystem(const proto::Request& req)
       -> proto::Response {
+    if (auto denied = ConfdDenied(req.id)) return *denied;
     if (!ConfdAvailable()) {
       return MakeErr(req.id, "no_confd",
           "f-confd is not running, so no confirm window is open");
@@ -5924,6 +6015,7 @@ class FLocalTransport final
 
     // Prefer f-confd: one writer, a recorded revision, and a box that
     // can be rolled back to a named configuration afterwards.
+    if (auto denied = ConfdDenied(req.id)) return *denied;
     if (ConfdAvailable()) {
       const auto before = ServiceStatesNow(cfg);
       auto sid = StageSystemConfig(req, force);
