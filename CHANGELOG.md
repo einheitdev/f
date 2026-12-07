@@ -64,6 +64,7 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 - The dashboard says why it cannot reach `fd`, once per change in its journal and in the status its pages are given (`daemon.reason`: `socket_missing`, `permission_denied`, `not_listening`, `no_answer`; `daemon.error` is the sentence). It used to say "fd is not answering" for all of them and log nothing.
 - `control_group:` with no value in `fd.yaml` was read as a group named `null`.
 - Docs that still said the dashboard has no login or cannot serve TLS (`docs/container.md`, `deploy/k8s/f.yaml`, `deploy/README.md`), and "HTTPS (443)" for a dashboard that speaks plain HTTP on loopback until it is given a certificate.
+- `einheit-f` wrote its schema to one fixed file in the temporary directory and read it back at every start, so two starting at the same moment could leave one of them with an empty schema. It is parsed from memory.
 
 Full notes: [docs/RELEASE_v0.16.0.md](docs/RELEASE_v0.16.0.md)
 
