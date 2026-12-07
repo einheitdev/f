@@ -57,7 +57,10 @@ REPO = pathlib.Path(__file__).resolve().parents[2]
 PAGE = "docs/quickstart-kind.md"
 # What a ref's page and kubectl-f need: kubectl_f's VERSION and
 # f-cni.yaml are links to these.
-SOURCES = (PAGE, "kubectl-f", "VERSION", "deploy/k8s/f-cni.yaml")
+# With what kubectl-f links to outside its own directory: an archive
+# without a link's target unpacks a dangling link.
+SOURCES = (PAGE, "kubectl-f", "VERSION", "deploy/k8s/f-cni.yaml",
+           "agent/f_agent/configspec.py")
 RELEASED = "ghcr.io/einheitdev/{name}:{version}"
 LOCAL = "docker.io/library/"
 # Lines the page may leave out: kubectl's own, and `kubectl f install`'s
