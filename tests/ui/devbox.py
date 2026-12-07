@@ -813,8 +813,11 @@ def status(_args):
     if not up:
       continue
     r = sh(container, """
+# Not the defunct ones: the container's first process is a sleep that
+# reaps nothing, so every daemon an earlier run stopped is still listed.
 for n in fd f-confd einheit-f-ui; do
-  printf '  %-13s %s\n' $n "$(pgrep -x $n | tr '\n' ' ')"
+  printf '  %-13s %s\n' $n "$(ps -eo pid=,stat=,comm= |
+    awk -v n=$n '$3 == n && $2 !~ /^Z/ {printf "%s ", $1}')"
 done
 printf '  %-13s %s\n' build "$(cut -c1-7 /opt/f-build 2>/dev/null)"
 printf '  %-13s %s\n' interfaces "$(ls /sys/class/net | wc -l)"
