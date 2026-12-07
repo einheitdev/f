@@ -528,4 +528,45 @@ auto ReconcileServices(const SystemConfig& cfg,
   return report;
 }
 
+auto EnforceUnitGates(const SystemConfig* cfg,
+                      const FeatureSet& features, const SystemdOps& ops)
+    -> std::vector<std::string> {
+  std::vector<std::string> lines;
+  if (!ops.observe) return lines;
+  for (const char* unit : {"f-dnsmasq.service", "f-chrony.service"}) {
+    const auto gate = GateUnit(unit, cfg, features);
+    if (gate.allowed) continue;
+    const auto before = ops.observe(unit);
+    if (!before.Installed()) continue;
+    const bool running = before.active_state == "active" ||
+                         before.active_state == "activating" ||
+                         before.active_state == "reloading";
+    const bool enabled = before.enabled_state == "enabled" ||
+                         before.enabled_state == "enabled-runtime";
+    if (!running && !enabled) continue;
+    if (!ops.act) {
+      lines.push_back(std::format(
+          "{} should be stopped and disabled ({}), and this process "
+          "cannot change unit state",
+          unit, gate.reason));
+      continue;
+    }
+    auto [rc, out] = ops.act({"disable", "--now"}, unit);
+    (void)rc;
+    const auto after = ops.observe(unit);
+    const bool still = after.active_state == "active" ||
+                       after.active_state == "activating";
+    if (still) {
+      lines.push_back(std::format(
+          "{} is STILL RUNNING after `systemctl disable --now` ({}): "
+          "{}",
+          unit, gate.reason, Trim(out)));
+      continue;
+    }
+    lines.push_back(std::format("{}: stopped and disabled: {}", unit,
+                                gate.reason));
+  }
+  return lines;
+}
+
 }  // namespace f::sysconfig
