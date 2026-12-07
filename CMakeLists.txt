@@ -358,6 +358,24 @@ target_link_libraries(libf-control-socket PUBLIC
 )
 
 # ============================================================================
+# The confirm window of a policy change (f/policy_confirm.h): who
+# opened it, what goes back, and the ways it ends. A library of its
+# own, with no libbpf and no ZMQ, so the CLI's tests can stand a fake
+# fd on the real state machine.
+# ============================================================================
+add_library(libf-policy-confirm STATIC
+  src/policy_confirm.cc
+)
+
+target_include_directories(libf-policy-confirm PUBLIC
+  ${PROJECT_SOURCE_DIR}/include
+)
+
+target_link_libraries(libf-policy-confirm PUBLIC
+  nlohmann_json::nlohmann_json
+)
+
+# ============================================================================
 # Engine library (BPF + ZMQ, no HTTP)
 # ============================================================================
 add_library(libf-engine STATIC
@@ -379,7 +397,6 @@ add_library(libf-engine STATIC
   src/nat_mgr.cc
   src/neigh_mgr.cc
   src/observe.cc
-  src/policy_confirm.cc
   src/route_mgr.cc
   src/services.cc
   src/sockets.cc
@@ -395,6 +412,7 @@ target_include_directories(libf-engine PUBLIC
 
 target_link_libraries(libf-engine PUBLIC
   libf-control-socket
+  libf-policy-confirm
   libf-counters
   libf-rules
   libf-sysconfig

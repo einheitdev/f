@@ -269,6 +269,10 @@ TEST(SetAddress, RemovingItLeavesTheInterfaceDeclared) {
                    10s)
                 ->status,
             proto::ResponseStatus::Ok);
+  // A `set` is applied with a confirm window, and one change waits at
+  // a time.
+  ASSERT_EQ(tx->SendRequest(Req("confirm"), 10s)->status,
+            proto::ResponseStatus::Ok);
   auto resp = tx->SendRequest(Req("iface_del_address", {kIface}), 10s);
   ASSERT_TRUE(resp.has_value());
   ASSERT_EQ(resp->status, proto::ResponseStatus::Ok)
@@ -360,6 +364,8 @@ TEST(SetAddress, RemovingAnAddressThatIsNotConfiguredIsRefused) {
   ASSERT_EQ(tx->SendRequest(
                    Req("iface_set_address", {kIface, "10.99.0.1/24"}), 10s)
                 ->status,
+            proto::ResponseStatus::Ok);
+  ASSERT_EQ(tx->SendRequest(Req("confirm"), 10s)->status,
             proto::ResponseStatus::Ok);
   const auto before = ReadFileText(box.config());
   auto resp = tx->SendRequest(

@@ -104,6 +104,7 @@ class ConfigVerbs : public ::testing::Test {
 
     cfg_.system_config = SystemPath().string();
     cfg_.fw_source = PolicyPath().string();
+    cfg_.policy_state_dir = (dir_ / "policy-state").string();
     cfg_.networkd_dir = (dir_ / "net").string();
     cfg_.dnsmasq_conf = (dir_ / "gen" / "dnsmasq.conf").string();
     cfg_.sysctl_dir = (dir_ / "gen").string();
@@ -154,6 +155,31 @@ class ConfigVerbs : public ::testing::Test {
             std::vector<std::string> args = {}) -> proto::Response {
     auto tx = fw::NewFLocalTransport(cfg_);
     EXPECT_TRUE(tx.has_value());
+    proto::Request req;
+    req.id = "t";
+    req.command = command;
+    req.args = std::move(args);
+    auto resp = (*tx)->SendRequest(req, std::chrono::seconds(5));
+    EXPECT_TRUE(resp.has_value());
+    return *resp;
+  }
+
+  /// The same, inside a `configure` session: the verb edits the
+  /// candidate, which for this product is the file, and nothing is
+  /// loaded. Outside a session a policy verb applies through fd with a
+  /// confirm window, and this fixture has no fd.
+  auto SendInSession(const std::string& command,
+                     std::vector<std::string> args = {})
+      -> proto::Response {
+    auto tx = fw::NewFLocalTransport(cfg_);
+    EXPECT_TRUE(tx.has_value());
+    proto::Request open;
+    open.id = "c";
+    open.command = "configure";
+    auto opened = (*tx)->SendRequest(open, std::chrono::seconds(5));
+    EXPECT_TRUE(opened.has_value());
+    EXPECT_EQ(opened->status, proto::ResponseStatus::Ok)
+        << (opened->error ? opened->error->message : "");
     proto::Request req;
     req.id = "t";
     req.command = command;
@@ -537,13 +563,16 @@ TEST_F(ConfigVerbs, ShowPolicyNumbersTheStatements) {
 }
 
 TEST_F(ConfigVerbs, SetRuleWritesThePolicyFile) {
-  auto r = Send("set_rule", {"testnet", "allow", "tcp", "443"});
-  // fd is not running, so the change is saved and not loaded — an
-  // error whose message names both halves.
-  ASSERT_EQ(r.status, proto::ResponseStatus::Error);
-  ASSERT_TRUE(r.error.has_value());
-  EXPECT_NE(r.error->message.find("saved to"), std::string::npos);
-  EXPECT_NE(r.error->message.find("UNCHANGED"), std::string::npos);
+  auto r = SendInSession("set_rule", {"testnet", "allow", "tcp", "443"});
+  // In the candidate, and said to be: saved, not running, and which
+  // command loads it.
+  ASSERT_EQ(r.status, proto::ResponseStatus::Ok)
+      << (r.error ? r.error->message : "");
+  const auto body = Body(r);
+  EXPECT_TRUE(body.value("saved", false));
+  EXPECT_FALSE(body.value("activated", true));
+  EXPECT_NE(body.value("note", "").find("commit confirmed"),
+            std::string::npos);
 
   auto view = f::policy::ReadPolicy(ReadText(PolicyPath()));
   bool found = false;
@@ -556,6 +585,28 @@ TEST_F(ConfigVerbs, SetRuleWritesThePolicyFile) {
     }
   }
   EXPECT_TRUE(found);
+}
+
+// Outside a session a policy verb is a one-edit change applied with a
+// confirm window, and the window is fd's. With no fd there is no
+// window, so there is no change: the file is not written and left for
+// a cold start to disagree with. (It used to be saved and reported as
+// "saved, but UNCHANGED".)
+TEST_F(ConfigVerbs, OutsideASessionNothingIsWrittenWithoutFd) {
+  const auto before = ReadText(PolicyPath());
+  for (const auto& [verb, args] :
+       std::vector<std::pair<std::string, std::vector<std::string>>>{
+           {"set_rule", {"testnet", "allow", "tcp", "443"}},
+           {"no_rule", {"testnet", "3"}}}) {
+    auto r = Send(verb, args);
+    ASSERT_EQ(r.status, proto::ResponseStatus::Error) << verb;
+    ASSERT_TRUE(r.error.has_value());
+    EXPECT_EQ(r.error->code, "no_daemon") << r.error->message;
+    EXPECT_NE(r.error->message.find("fd is not running"),
+              std::string::npos)
+        << r.error->message;
+    EXPECT_EQ(ReadText(PolicyPath()), before) << verb;
+  }
 }
 
 // The compiler is the authority, and it gets the last word *before*
@@ -575,7 +626,7 @@ TEST_F(ConfigVerbs, NoRuleRemovesTheStatementItWasGiven) {
   auto before = f::policy::ReadPolicy(ReadText(PolicyPath()))
                     .InZone("testnet")
                     .size();
-  Send("no_rule", {"testnet", "3"});
+  SendInSession("no_rule", {"testnet", "3"});
   auto view = f::policy::ReadPolicy(ReadText(PolicyPath()));
   EXPECT_EQ(view.InZone("testnet").size(), before - 1);
   for (const auto* s : view.InZone("testnet")) {
@@ -635,11 +686,12 @@ default drop
 };
 
 TEST_F(Forwards, WritesBothHalvesAndDerivesTheInsideZone) {
-  auto r = Send("set_forward",
-                {"wan", "tcp", "80", "10.10.0.20:8080"});
-  // fd is down, so this is the saved-not-loaded error. The file is
-  // what the assertion is about.
-  EXPECT_EQ(r.status, proto::ResponseStatus::Error);
+  auto r = SendInSession("set_forward",
+                         {"wan", "tcp", "80", "10.10.0.20:8080"});
+  // In a session, so it is in the candidate. The file is what the
+  // assertion is about.
+  EXPECT_EQ(r.status, proto::ResponseStatus::Ok)
+      << (r.error ? r.error->message : "");
 
   auto view = f::policy::ReadPolicy(ReadText(PolicyPath()));
   std::string dnat;
@@ -745,10 +797,47 @@ TEST(FwSurface, TheVerbsThatDidNothingAreGone) {
   std::set<std::string> paths;
   for (const auto& c : adapter->Commands()) paths.insert(c.path);
   for (const auto* gone :
-       {"set", "delete", "save", "load factory", "commit confirmed",
-        "confirm", "rollback previous", "rollback to",
-        "show configs"}) {
+       {"set", "delete", "save", "load factory", "rollback previous",
+        "rollback to", "show configs"}) {
     EXPECT_FALSE(paths.contains(gone)) << gone;
+  }
+}
+
+// `commit confirmed` and `confirm` were on that list: the framework's
+// spoke to a daemon this product does not have. They are back as this
+// adapter's own, with the rest of the pipeline the console has.
+TEST(FwSurface, TheChangePipelineIsRegistered) {
+  auto adapter = fw::NewFwAdapter();
+  std::map<std::string, einheit::cli::CommandSpec> by_path;
+  for (const auto& c : adapter->Commands()) by_path[c.path] = c;
+  for (const auto* want :
+       {"configure", "show diff", "show diff system", "check", "test",
+        "commit", "commit confirmed", "confirm", "rollback now",
+        "extend", "rollback candidate", "discard system"}) {
+    EXPECT_TRUE(by_path.contains(want)) << want;
+  }
+  // The wire names the framework's shell keys its session on.
+  EXPECT_EQ(by_path["commit confirmed"].wire_command, "commit_confirmed");
+  EXPECT_TRUE(by_path["commit confirmed"].requires_session);
+  // Confirming and reverting need no session: they are what a second
+  // login does after the first one was cut off.
+  EXPECT_FALSE(by_path["confirm"].requires_session);
+  EXPECT_FALSE(by_path["rollback now"].requires_session);
+  // One rule for both clients: an operator may change the box.
+  for (const auto* path :
+       {"configure", "commit", "commit confirmed", "confirm",
+        "rollback now", "extend", "set rule", "no rule", "set forward",
+        "apply system", "apply system confirmed", "rollback system"}) {
+    EXPECT_EQ(by_path[path].role,
+              einheit::cli::RoleGate::OperatorOrAdmin)
+        << path;
+  }
+  // And what the console offers no operator stays an admin's.
+  for (const auto* path :
+       {"set ui user", "no ui user", "configure force",
+        "clear configure lock"}) {
+    EXPECT_EQ(by_path[path].role, einheit::cli::RoleGate::AdminOnly)
+        << path;
   }
 }
 

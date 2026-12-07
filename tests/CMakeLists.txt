@@ -94,6 +94,12 @@ if(Python3_FOUND)
             ${F_UI_SOURCE_DIR}/templates)
 endif()
 
+# The CLI's pipeline is tested against a fake fd that runs fd's own
+# confirm-window state machine, so the two cannot drift apart.
+if(TARGET test_fw_pipeline)
+  target_link_libraries(test_fw_pipeline PRIVATE libf-policy-confirm)
+endif()
+
 # The system pipeline spells f-confd's two candidate keys itself, so
 # that the views need no daemon header; its test holds them against
 # the daemon's own.

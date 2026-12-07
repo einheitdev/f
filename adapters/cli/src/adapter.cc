@@ -1,6 +1,7 @@
 /// @file adapter.cc
 /// @brief f firewall CLI adapter — commands and rendering.
 
+#include "adapters/fw/pipeline.h"
 #include "adapters/fw/adapter.h"
 
 #include "f/version.h"
@@ -220,17 +221,23 @@ auto RenderShowStatus(const Response& resp,
             : lvl,
         raised ? Semantic::Warn : Semantic::Default);
   }
-  if (j.value("policy_unconfirmed", false)) {
-    // First, and loud. It is the only line in `show status` with a
-    // clock attached to it.
-    const auto left = j.value("policy_revert_in_s", 0);
-    row("policy",
-        std::format("{} is NOT CONFIRMED — reverting to {} in {}s "
-                    "unless `confirm firewall`",
-                    j.value("policy_pending", "the new policy"),
-                    j.value("policy_revert_to", "the previous one"),
-                    left),
+  // First, and loud: the only lines in `show status` with a clock on
+  // them. The one pending change of the box, whoever applied it and
+  // from which client, with what ends it.
+  for (const auto& p : j.value("pending_changes", json::array())) {
+    row("NOT CONFIRMED",
+        std::format("{}. `confirm` keeps it, `rollback now` reverts it",
+                    p.value("text", std::string("a change"))),
         Semantic::Warn);
+  }
+  if (j.contains("session") && j["session"].is_object()) {
+    const auto& sess = j["session"];
+    const auto n = sess.value("system_edits", 0);
+    row("this session",
+        std::format("policy candidate {}, {} staged system edit(s)",
+                    sess.value("policy_dirty", false) ? "changed"
+                                                      : "unchanged",
+                    n));
   }
   if (j.contains("autoreload")) {
     const bool on = j["autoreload"].get<bool>();
@@ -3817,6 +3824,206 @@ auto RenderPolicyEdit(const Response& resp, Renderer& renderer)
   RenderFormatted(t, renderer);
 }
 
+// -- the change pipeline ----------------------------------------------
+
+/// What a reply says about the window it opened, or the edits it
+/// staged: one line that leads, and the commands that come next. Every
+/// verb that changes something ends with this, so the operator is
+/// never left to remember which command confirms.
+auto RenderPipelineTrailer(const json& j, Renderer& renderer) -> void {
+  if (!j.is_object()) return;
+  auto& out = Prose(renderer);
+  if (j.contains("headline") && j["headline"].is_string()) {
+    out << j["headline"].get<std::string>() << "\n";
+  }
+  for (const char* key : {"tests_ignored", "warning"}) {
+    if (!j.contains(key) || !j[key].is_string()) continue;
+    for (const auto& l : Wrap("warning: " + j[key].get<std::string>(),
+                              renderer.Caps().width)) {
+      out << l << "\n";
+    }
+  }
+  if (j.contains("next") && j["next"].is_array()) {
+    for (const auto& n : j["next"]) {
+      if (!n.is_string()) continue;
+      for (const auto& l : Wrap("  " + n.get<std::string>(),
+                                renderer.Caps().width)) {
+        out << l << "\n";
+      }
+    }
+  }
+}
+
+/// `check` and `test`: the compiler's verdict file by file, the tests
+/// case by case.
+auto RenderPolicyCheck(const json& j, Renderer& renderer) -> void {
+  auto& out = Prose(renderer);
+  const bool cand = j.value("candidate", false);
+  const char* subject = cand ? "the candidate" : "the policy on disk";
+  if (j.contains("files")) {
+    Table t;
+    AddColumn(t, "FILE", Align::Left, Priority::High);
+    AddColumn(t, "LINE", Align::Right, Priority::High);
+    AddColumn(t, "RESULT", Align::Left, Priority::High);
+    for (const auto& f : j["files"]) {
+      const auto file = f.value("file", std::string("?"));
+      if (f.value("ok", false)) {
+        AddRow(t, {Cell{file}, Cell{""},
+                   Cell{"compiles", Semantic::Good}});
+        continue;
+      }
+      for (const auto& d : f.value("diagnostics", json::array())) {
+        const int line = d.value("line", 0);
+        AddRow(t, {Cell{file},
+                   Cell{line > 0 ? std::format("{}:{}", line,
+                                               d.value("col", 0))
+                                 : std::string()},
+                   Cell{d.value("message", std::string()),
+                        Semantic::Bad}});
+      }
+    }
+    RenderFormatted(t, renderer);
+    if (!j.value("ok", false)) {
+      out << std::format("{} does not compile. Nothing can be applied "
+                         "until it does.\n",
+                         subject);
+      if (j.contains("note")) {
+        out << j["note"].get<std::string>() << "\n";
+      }
+    } else {
+      out << std::format("{} compiles. `test` runs its tests.\n",
+                         subject);
+    }
+    return;
+  }
+  const auto state = j.value("state", std::string());
+  if (state == "none") {
+    out << std::format(
+        "{} compiles, and this box has no tests ({} holds no .pkt "
+        "file), so nothing was run.\n",
+        subject, j.value("tests_dir", std::string("tests/")));
+    return;
+  }
+  Table t;
+  AddColumn(t, "TEST", Align::Left, Priority::High);
+  AddColumn(t, "RESULT", Align::Left, Priority::High);
+  AddColumn(t, "DETAIL", Align::Left, Priority::Medium);
+  for (const auto& c : j.value("cases", json::array())) {
+    const bool pass = c.value("pass", false);
+    AddRow(t, {Cell{c.value("file", std::string("?"))},
+               Cell{pass ? "pass" : "FAIL",
+                    pass ? Semantic::Good : Semantic::Bad},
+               Cell{c.value("detail", std::string())}});
+  }
+  RenderFormatted(t, renderer);
+  out << std::format("{} of {} pass against {}.", j.value("passed", 0),
+                     j.value("total", 0), subject);
+  if (state == "pass") {
+    out << (cand ? " `commit confirmed` applies it.\n" : "\n");
+  } else {
+    out << std::format(
+        " A commit is refused while a test fails; `commit confirmed "
+        "{}` applies regardless.\n",
+        kIgnoreTestsFlag);
+    if (state == "error") {
+      out << j.value("raw", std::string()) << "\n";
+    }
+  }
+}
+
+/// `commit confirmed`, `confirm`, `rollback now`, `extend` and
+/// `discard system`: what happened to which change.
+auto RenderPipeline(const Response& resp, Renderer& renderer) -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  const auto what = j.value("what", std::string());
+  if (what == "check" || what == "test") {
+    RenderPolicyCheck(j, renderer);
+    return;
+  }
+  Table t;
+  AddColumn(t, "FIELD", Align::Left, Priority::High);
+  AddColumn(t, "VALUE", Align::Left, Priority::High);
+  auto row = [&](const std::string& f, const std::string& v,
+                 Semantic sem = Semantic::Default) {
+    AddRow(t, {Cell{f, Semantic::Info}, Cell{v, sem}});
+  };
+  const auto status = j.value("status", std::string("ok"));
+  const bool open = j.value("confirm_required", false);
+  row("status", status,
+      open || status == "reverted" ? Semantic::Warn : Semantic::Good);
+  if (j.contains("summary") && j["summary"].is_string()) {
+    row("change", j["summary"].get<std::string>());
+  }
+  if (j.contains("version") && j["version"].is_string()) {
+    row("bundle", j["version"].get<std::string>());
+  }
+  if (j.contains("revert_to") && j["revert_to"].is_string()) {
+    row("goes back to", j["revert_to"].get<std::string>());
+  }
+  if (j.contains("commit_id")) {
+    row("revision", j["commit_id"].is_string()
+                        ? j["commit_id"].get<std::string>()
+                        : j["commit_id"].dump());
+  }
+  if (j.contains("window_s")) {
+    row("window", FormatLeft(j.value("window_s", std::int64_t{0})),
+        Semantic::Warn);
+  }
+  if (j.contains("test") && j["test"].is_object()) {
+    const auto& tj = j["test"];
+    const auto state = tj.value("state", std::string());
+    row("tests",
+        state == "none"
+            ? std::string("none on this box")
+            : std::format("{} of {} pass", tj.value("passed", 0),
+                          tj.value("total", 0)),
+        state == "pass" || state == "none" ? Semantic::Good
+                                           : Semantic::Bad);
+  }
+  for (const auto& e : j.value("staged_edits", json::array())) {
+    if (e.is_string()) row("edit", e.get<std::string>());
+  }
+  for (const auto& c : j.value("changes", json::array())) {
+    const bool policy = c.value("kind", "") == "policy";
+    std::string who = c.value("by", std::string());
+    if (who.empty()) who = "an unnamed client";
+    std::string line = std::format(
+        "{} change by {}", policy ? "policy" : "system", who);
+    const auto summary = c.value("summary", std::string());
+    if (!summary.empty()) line += ": " + summary;
+    row(status, line, Semantic::Emphasis);
+    if (what == "extend") {
+      row("window", FormatLeft(c.value("left_s", std::int64_t{0})) +
+                        " from now",
+          Semantic::Warn);
+    }
+    if (c.contains("reverted_to") &&
+        !c.value("reverted_to", std::string()).empty()) {
+      row("back to", c.value("reverted_to", std::string()));
+    }
+    for (const auto& f : c.value("source_restored", json::array())) {
+      if (f.is_string()) row("file put back", f.get<std::string>());
+    }
+    for (const auto& f : c.value("source_errors", json::array())) {
+      if (f.is_string()) {
+        row("NOT put back", f.get<std::string>(), Semantic::Bad);
+      }
+    }
+  }
+  if (j.contains("system_edits_dropped")) {
+    row("system edits dropped",
+        std::to_string(j.value("system_edits_dropped", 0)));
+  }
+  RenderFormatted(t, renderer);
+  RenderPipelineTrailer(j, renderer);
+  if (what == "confirm") {
+    Prose(renderer) << "kept: the revert timer is disarmed\n";
+  } else if (what == "rollback now") {
+    Prose(renderer) << "the previous configuration is back\n";
+  }
+}
+
 // -- Adapter class ---------------------------------------------------
 
 class FwAdapter final : public cli::ProductAdapter {
@@ -3899,8 +4106,16 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeShowConfigureLock(),
         MakeClearConfigureLock(),
         MakeCommit(),
+        MakeCommitConfirmed(),
+        MakeCheck(),
+        MakeTest(),
+        MakeConfirm(),
+        MakeRollbackNow(),
+        MakeExtend(),
         MakeRollbackCandidate(),
         MakeShowDiff(),
+        MakeShowDiffSystem(),
+        MakeDiscardSystem(),
         MakeShowPolicySource(),
         MakeShowCommits(),
         MakeShowFiles(),
@@ -3972,6 +4187,39 @@ class FwAdapter final : public cli::ProductAdapter {
       RenderError(e.code, e.message, e.hint, renderer);
       return;
     }
+    const auto body = ParseData(response);
+    // A `set` inside `configure` applied nothing: it says what it
+    // staged and what applies it, whichever verb it was.
+    if (body.is_object() && body.value("staged", false)) {
+      Table t;
+      AddColumn(t, "FIELD", Align::Left, Priority::High);
+      AddColumn(t, "VALUE", Align::Left, Priority::High);
+      for (const char* key : {"action", "interface", "zone", "value"}) {
+        if (body.contains(key) && body[key].is_string()) {
+          AddRow(t, {Cell{key, Semantic::Info},
+                     Cell{body[key].get<std::string>()}});
+        }
+      }
+      AddRow(t, {Cell{"applied", Semantic::Info},
+                 Cell{"no, staged in this session", Semantic::Warn}});
+      RenderFormatted(t, renderer);
+      RenderPipelineTrailer(body, renderer);
+      return;
+    }
+    RenderBody(cmd, response, renderer);
+    // The window a change opened, and the commands that end it. The
+    // pipeline's own verbs print it themselves.
+    const auto& w = cmd.wire_command;
+    const bool own = w == "commit_confirmed" || w == "confirm" ||
+                     w == "rollback_now" || w == "extend_confirm" ||
+                     w == "check_policy" || w == "test_policy" ||
+                     w == "discard_system";
+    if (!own) RenderPipelineTrailer(body, renderer);
+  }
+
+  /// The command's own table or prose.
+  auto RenderBody(const CommandSpec& cmd, const Response& response,
+                  Renderer& renderer) const -> void {
     auto& wc = cmd.wire_command;
     if (wc == "show_status") {
       RenderShowStatus(response, renderer);
@@ -4082,11 +4330,24 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "show_configure_lock" ||
                wc == "clear_configure_lock") {
       RenderConfigureLock(response, renderer);
+    } else if (wc == "commit_confirmed" || wc == "confirm" ||
+               wc == "rollback_now" || wc == "extend_confirm" ||
+               wc == "check_policy" || wc == "test_policy" ||
+               wc == "discard_system") {
+      RenderPipeline(response, renderer);
     } else if (wc == "commit" ||
                wc == "rollback" || wc == "show_config" ||
-               wc == "show_diff" ||
+               wc == "show_diff" || wc == "show_diff_system" ||
                wc == "reload_firewall") {
       RenderSimpleOk(response, renderer);
+      const auto body = ParseData(response);
+      if (body.is_object() && body.contains("note") &&
+          body["note"].is_string()) {
+        for (const auto& l : Wrap(body["note"].get<std::string>(),
+                                  renderer.Caps().width)) {
+          Prose(renderer) << l << "\n";
+        }
+      }
     } else {
       // No renderer claimed this verb. A system-config edit refused
       // by validation comes back as an OK response carrying
@@ -4390,7 +4651,7 @@ class FwAdapter final : public cli::ProductAdapter {
     c.wire_command = "apply_system";
     c.help = "Generate, validate and install the daemon configs "
              "from the system configuration";
-    c.role = RoleGate::AdminOnly;
+    c.role = RoleGate::OperatorOrAdmin;
     // f-confd records the revision and this reply relays its id.
     // Saying so here is what puts the revision beside the command in
     // `history` — the CLI reads the id out of THIS reply rather than
@@ -4417,17 +4678,20 @@ class FwAdapter final : public cli::ProductAdapter {
     c.wire_command = "apply_system_confirmed";
     c.produces_commit = true;
     c.help = "Apply the system configuration and roll it back "
-             "automatically unless `confirm system` is run within "
-             "the window. Use this for any change that could cut "
-             "your own access to the box.";
-    c.role = RoleGate::AdminOnly;
+             "automatically unless `confirm` is run within the "
+             "window (5 minutes unless you name one). Inside "
+             "`configure` it applies the system edits the session "
+             "staged, all of them with this one window; outside, the "
+             "file. Use this for any change that could cut your own "
+             "access to the box.";
+    c.role = RoleGate::OperatorOrAdmin;
     // See MakeApplySystem: no CLI-side session gate, so this works
     // from a single SSH command line.
     c.args = {
         {
             .name = "minutes",
-            .help = "How long you have to confirm",
-            .required = true,
+            .help = "How long you have to confirm; 5 when left out",
+            .required = false,
         },
         {
             .name = "force",
@@ -4460,7 +4724,7 @@ class FwAdapter final : public cli::ProductAdapter {
              "which is the safe direction when a change may have cut "
              "your own access. `confirm system` still confirms early "
              "and `rollback system` still aborts now.";
-    c.role = RoleGate::AdminOnly;
+    c.role = RoleGate::OperatorOrAdmin;
     // The check is a phrase of its own, and its length belongs to the
     // check grammar rather than to this tree.
     c.variadic = true;
@@ -4492,10 +4756,10 @@ class FwAdapter final : public cli::ProductAdapter {
     c.produces_commit = true;
     c.help = "Restore a system-configuration revision f-confd "
              "recorded — the previous one, or the id from `show "
-             "commits`. This is the way back from a `set` verb, "
-             "which applies on the spot. It does not touch the "
-             "policy.";
-    c.role = RoleGate::AdminOnly;
+             "commits`. For a change that was already confirmed; "
+             "one still waiting is `rollback now`. It does not touch "
+             "the policy.";
+    c.role = RoleGate::OperatorOrAdmin;
     c.args = {{
         .name = "revision",
         .help = "Revision id from `show commits`; omit for the "
@@ -4511,7 +4775,7 @@ class FwAdapter final : public cli::ProductAdapter {
     c.wire_command = "confirm_system";
     c.help = "Keep the configuration applied by `apply system "
              "confirmed` — cancels the automatic rollback";
-    c.role = RoleGate::AdminOnly;
+    c.role = RoleGate::OperatorOrAdmin;
     return c;
   }
 
@@ -4538,6 +4802,23 @@ class FwAdapter final : public cli::ProductAdapter {
   // This product implements none of them, so it no longer advertises
   // them — see `BuildTree` in cmd/einheit_f.cc.
 
+  // WHO MAY CHANGE THE BOX. One rule for both clients: an operator or
+  // an admin changes the policy and the system configuration, and a
+  // viewer looks (`MayChange`, adapters/fw/policy_check.h, which the
+  // console's pipeline asks). The CLI used to want an admin for
+  // `configure`, `commit`, `set rule` and `apply system` while the
+  // console let an operator apply the same change, so which role was
+  // enough depended on which client was open.
+  //
+  // What stays admin-only is what the console does not offer an
+  // operator either: accounts (`set ui user`), taking another
+  // session's lock (`configure force`, `clear configure lock`), and
+  // the daemon's own settings (`set log level`, `set autoreload`,
+  // `set conntrack`, `set hostname`, `set timezone`).
+  //
+  // The role is this process's judgement of its caller (root, or the
+  // f-admin / f-operator groups). fd checks none: whoever may open the
+  // control socket (group f-control) can load a policy.
   static auto MakeConfigure() -> CommandSpec {
     CommandSpec c;
     c.path = "configure";
@@ -4546,7 +4827,7 @@ class FwAdapter final : public cli::ProductAdapter {
              "`rollback` can put them back, and hold the edits until "
              "`commit`. This is the firewall policy — the system "
              "configuration is `apply system`.";
-    c.role = RoleGate::AdminOnly;
+    c.role = RoleGate::OperatorOrAdmin;
     return c;
   }
 
@@ -4592,11 +4873,127 @@ class FwAdapter final : public cli::ProductAdapter {
     CommandSpec c;
     c.path = "commit";
     c.wire_command = "commit";
-    c.help = "Compile every .fw file and, if they all pass, make "
-             "them live. A policy that does not compile is never "
-             "loaded, and a commit fd did not apply says so rather "
-             "than closing the session.";
-    c.role = RoleGate::AdminOnly;
+    c.help = "Compile and test the candidate and make it the policy, "
+             "with NO confirm window. For a change made at the box "
+             "itself; over the network use `commit confirmed`, which "
+             "reverts by itself if the change cut you off.\n\n"
+             "A policy that does not compile is never loaded. One "
+             "that fails its tests is refused unless the word "
+             "`ignore-failing-tests` is given.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.requires_session = true;
+    c.args = {{.name = "ignore-failing-tests",
+               .help = "The literal word, to apply a candidate whose "
+                       "tests fail",
+               .required = false}};
+    return c;
+  }
+
+  static auto MakeCommitConfirmed() -> CommandSpec {
+    CommandSpec c;
+    c.path = "commit confirmed";
+    c.wire_command = "commit_confirmed";
+    c.help = "Compile, test and apply the candidate, and open a "
+             "confirm window (5 minutes unless you name one, 1 to "
+             "1440). Unless `confirm` arrives inside it the box puts "
+             "the previous policy back: the bundle in the packet path "
+             "and the text in the files.\n\n"
+             "`rollback now` reverts at once, `extend [minutes]` "
+             "starts the window again, and `show status` names the "
+             "pending change from any session, or the web console. A "
+             "session that staged only system edits has them applied "
+             "the same way.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.requires_session = true;
+    c.args = {
+        {.name = "minutes",
+         .help = "How long you have to confirm; 5 when left out",
+         .required = false},
+        {.name = "ignore-failing-tests",
+         .help = "The literal word, to apply a candidate whose tests "
+                 "fail",
+         .required = false},
+    };
+    return c;
+  }
+
+  static auto MakeCheck() -> CommandSpec {
+    CommandSpec c;
+    c.path = "check";
+    c.wire_command = "check_policy";
+    c.help = "Compile-check the policy files as they are on disk: "
+             "inside `configure`, the candidate. The compiler's own "
+             "message, with its line and column.";
+    return c;
+  }
+
+  static auto MakeTest() -> CommandSpec {
+    CommandSpec c;
+    c.path = "test";
+    c.wire_command = "test_policy";
+    c.help = "Run the box's tests (`tests/*.pkt` beside the policy) "
+             "against the policy files as they are on disk: inside "
+             "`configure`, the candidate. What the console's Test "
+             "runs, and what a commit runs before it applies.";
+    return c;
+  }
+
+  static auto MakeConfirm() -> CommandSpec {
+    CommandSpec c;
+    c.path = "confirm";
+    c.wire_command = "confirm";
+    c.help = "Keep the change that is waiting to be confirmed, "
+             "policy or system, whoever applied it and whether it was "
+             "applied here or in the web console. `show status` names "
+             "it.";
+    c.role = RoleGate::OperatorOrAdmin;
+    return c;
+  }
+
+  static auto MakeRollbackNow() -> CommandSpec {
+    CommandSpec c;
+    c.path = "rollback now";
+    c.wire_command = "rollback_now";
+    c.help = "Put the previous configuration back at once, for the "
+             "change that is waiting to be confirmed: what its window "
+             "would do when it ran out, without the wait. Not for a "
+             "change that was already confirmed: that is `rollback "
+             "system [revision]`.";
+    c.role = RoleGate::OperatorOrAdmin;
+    return c;
+  }
+
+  static auto MakeExtend() -> CommandSpec {
+    CommandSpec c;
+    c.path = "extend";
+    c.wire_command = "extend_confirm";
+    c.help = "Start the confirm window of the pending policy change "
+             "again: that many minutes from now (5 when left out). "
+             "Nothing is compiled or loaded. A system change's window "
+             "cannot be extended.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {{.name = "minutes",
+               .help = "The new window, 1 to 1440; 5 when left out",
+               .required = false}};
+    return c;
+  }
+
+  static auto MakeShowDiffSystem() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show diff system";
+    c.wire_command = "show_diff_system";
+    c.help = "The system edits this session has staged, against the "
+             "system configuration on the box";
+    return c;
+  }
+
+  static auto MakeDiscardSystem() -> CommandSpec {
+    CommandSpec c;
+    c.path = "discard system";
+    c.wire_command = "discard_system";
+    c.help = "Drop the system edits this session has staged, leaving "
+             "the policy candidate as it is";
+    c.role = RoleGate::OperatorOrAdmin;
     c.requires_session = true;
     return c;
   }
@@ -4607,7 +5004,7 @@ class FwAdapter final : public cli::ProductAdapter {
     c.wire_command = "rollback";
     c.help = "Restore the .fw files to what they were when "
              "`configure` opened, and discard the session";
-    c.role = RoleGate::AdminOnly;
+    c.role = RoleGate::OperatorOrAdmin;
     c.requires_session = true;
     return c;
   }
@@ -4666,7 +5063,7 @@ class FwAdapter final : public cli::ProductAdapter {
              "the end of the guarded rules, never after an "
              "unconditional statement where it could not match. The "
              "policy is compiled before it is written.";
-    c.role = RoleGate::AdminOnly;
+    c.role = RoleGate::OperatorOrAdmin;
     c.args = {
         {.name = "zone", .help = "Zone whose block to edit",
          .required = true},
@@ -4690,7 +5087,7 @@ class FwAdapter final : public cli::ProductAdapter {
     c.wire_command = "no_rule";
     c.help = "Remove a statement from a zone's block by the position "
              "`show policy` gives it";
-    c.role = RoleGate::AdminOnly;
+    c.role = RoleGate::OperatorOrAdmin;
     c.args = {
         {.name = "zone", .help = "Zone whose block to edit",
          .required = true},
@@ -4709,7 +5106,7 @@ class FwAdapter final : public cli::ProductAdapter {
              "redirect wider than its dnat sends untranslated frames "
              "into the inside zone. The inside zone is derived from "
              "the system configuration, not asked for.";
-    c.role = RoleGate::AdminOnly;
+    c.role = RoleGate::OperatorOrAdmin;
     c.args = {
         {.name = "zone", .help = "Zone the traffic arrives on",
          .required = true},
@@ -4731,7 +5128,7 @@ class FwAdapter final : public cli::ProductAdapter {
     c.path = "no forward";
     c.wire_command = "no_forward";
     c.help = "Remove both halves of a port forward";
-    c.role = RoleGate::AdminOnly;
+    c.role = RoleGate::OperatorOrAdmin;
     c.args = {
         {.name = "zone", .help = "Zone the traffic arrives on",
          .required = true},
@@ -4747,7 +5144,7 @@ class FwAdapter final : public cli::ProductAdapter {
     c.path = "new file";
     c.wire_command = "new_file";
     c.help = "Create a new .fw rules file";
-    c.role = RoleGate::AdminOnly;
+    c.role = RoleGate::OperatorOrAdmin;
     c.requires_session = true;
     c.args = {{
         .name = "name",
@@ -4762,7 +5159,7 @@ class FwAdapter final : public cli::ProductAdapter {
     c.path = "rename file";
     c.wire_command = "rename_file";
     c.help = "Rename a .fw rules file";
-    c.role = RoleGate::AdminOnly;
+    c.role = RoleGate::OperatorOrAdmin;
     c.requires_session = true;
     c.args = {
         {.name = "from",
@@ -4780,7 +5177,7 @@ class FwAdapter final : public cli::ProductAdapter {
     c.path = "delete file";
     c.wire_command = "delete_file";
     c.help = "Delete a .fw rules file";
-    c.role = RoleGate::AdminOnly;
+    c.role = RoleGate::OperatorOrAdmin;
     c.requires_session = true;
     c.args = {{
         .name = "name",
@@ -4796,7 +5193,7 @@ class FwAdapter final : public cli::ProductAdapter {
     c.wire_command = "edit";
     c.help = "Open a firewall rules file in the "
              "editor (default: main source file)";
-    c.role = RoleGate::AdminOnly;
+    c.role = RoleGate::OperatorOrAdmin;
     c.requires_session = true;
     c.args = {{
         .name = "file",

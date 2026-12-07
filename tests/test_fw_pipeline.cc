@@ -1,0 +1,926 @@
+/// @file test_fw_pipeline.cc
+/// @brief The CLI's change pipeline end to end, without root: the real
+/// transport, a fake fd that runs fd's own confirm-window state
+/// machine on a real ZMQ socket, a stand-in compiler, and a real
+/// f-confd runtime.
+///
+/// What must hold: nothing goes live without a window, the window
+/// names its author, one change waits at a time whichever client made
+/// it, every way a window ends leaves the files matching what is
+/// loaded, and every refusal names the command that gets past it.
+
+#include <gtest/gtest.h>
+
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+#include <zmq.hpp>
+
+#include "adapters/fw/transport.h"
+#include "einheit/cli/confd/runtime.h"
+#include "einheit/cli/confd/zmq_server.h"
+#include "einheit/cli/protocol/envelope.h"
+#include "f/confd/system_backend.h"
+#include "f/policy_confirm.h"
+#include "f/protocol.h"
+
+namespace {
+
+using std::chrono_literals::operator""s;
+using json = nlohmann::json;
+namespace fs = std::filesystem;
+namespace cli = einheit::cli;
+namespace cc = cli::confd;
+namespace proto = cli::protocol;
+namespace fw = einheit::adapters::fw;
+
+constexpr const char* kPolicy =
+    "zone lan = [lan0]\n"
+    "\n"
+    "@xdp(lan)\n"
+    "\n"
+    "allow if pkt.proto == icmp\n"
+    "default drop\n";
+
+constexpr const char* kSystem =
+    "zones:\n"
+    "  bench:\n"
+    "interfaces:\n"
+    "  lo:\n"
+    "    mac: \"52:54:00:aa:bb:07\"\n"
+    "    zone: bench\n";
+
+/// The stand-in compiler. `check` refuses a file containing BROKEN,
+/// with a line and column; `test` fails every .pkt containing FAIL.
+constexpr const char* kFwl = R"py(#!/usr/bin/env python3
+import os
+import sys
+
+verb = sys.argv[1]
+if verb == "check":
+  text = open(sys.argv[2], encoding="utf-8").read()
+  if "BROKEN" in text:
+    print("error: 5:1: unexpected `BROKEN`; expected a rule")
+    sys.exit(1)
+  print("ok")
+  sys.exit(0)
+if verb == "test":
+  tests = sys.argv[4]
+  failed = 0
+  names = sorted(n for n in os.listdir(tests) if n.endswith(".pkt"))
+  for name in names:
+    bad = "FAIL" in open(os.path.join(tests, name), encoding="utf-8").read()
+    failed += 1 if bad else 0
+    print(f"{'FAIL' if bad else 'PASS'}  {name}  (case)")
+    print("      interpreter  "
+          + ("fail  -- expected allow, got drop" if bad else "pass"))
+  print(f"\n{len(names) - failed}/{len(names)} cases passed")
+  sys.exit(1 if failed else 0)
+sys.exit(2)
+)py";
+
+auto ReadText(const fs::path& p) -> std::string {
+  std::ifstream in(p);
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  return ss.str();
+}
+
+auto WriteText(const fs::path& p, const std::string& text) -> void {
+  fs::create_directories(p.parent_path());
+  std::ofstream out(p);
+  out << text;
+}
+
+/// fd, as far as the pipeline can tell: the real state machine, the
+/// real file writes, and a "compiler" that refuses BROKEN.
+class FakeFd {
+ public:
+  FakeFd(std::string endpoint, fs::path source)
+      : endpoint_(std::move(endpoint)), source_(std::move(source)) {
+    bundles_["v1"] = ReadText(source_);
+    thread_ = std::thread([this] { Serve(); });
+    while (!bound_.load() && !failed_.load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  }
+  ~FakeFd() {
+    stop_.store(true);
+    if (thread_.joinable()) thread_.join();
+  }
+
+  /// The text of the bundle in the packet path.
+  auto Loaded() -> std::string {
+    std::lock_guard<std::mutex> lk(mu_);
+    return bundles_[current_];
+  }
+  auto Armed() -> bool {
+    std::lock_guard<std::mutex> lk(mu_);
+    return state_.armed;
+  }
+  auto State() -> f::PolicyConfirm {
+    std::lock_guard<std::mutex> lk(mu_);
+    return state_;
+  }
+  auto Compiles() -> int {
+    std::lock_guard<std::mutex> lk(mu_);
+    return compiles_;
+  }
+  auto Saw(uint8_t op) -> int {
+    std::lock_guard<std::mutex> lk(mu_);
+    int n = 0;
+    for (auto c : seen_) n += c == op ? 1 : 0;
+    return n;
+  }
+  /// Move the clock: the window's deadline is fd's.
+  auto Advance(std::int64_t seconds) -> void {
+    std::lock_guard<std::mutex> lk(mu_);
+    now_ += seconds;
+    f::ConfirmTick(&state_, &last_, Deps());
+  }
+  /// An fd from before the window named its author.
+  auto MakeOld() -> void { old_.store(true); }
+  /// Every compile from now on fails, as for a policy the kernel's
+  /// compiler rejects.
+  auto RefuseCompiles() -> void { refuse_.store(true); }
+  /// A change somebody applied from the web console.
+  auto ApplyFromConsole(const std::string& who, const std::string& text)
+      -> json {
+    std::lock_guard<std::mutex> lk(mu_);
+    f::ConfirmRequest req;
+    req.minutes = 5;
+    req.who = who;
+    req.from = "console 10.9.0.2";
+    req.summary = "add to lan: allow tcp 8443";
+    req.id = "ui-1";
+    req.before = {{source_.string(), ReadText(source_)}};
+    WriteText(source_, text);
+    return f::ApplyConfirmed(&state_, &last_, Deps(), req);
+  }
+
+ private:
+  auto Deps() -> f::ConfirmDeps {
+    f::ConfirmDeps d;
+    d.reload = [this]() -> std::expected<f::ConfirmReload, std::string> {
+      const auto text = ReadText(source_);
+      if (refuse_.load() || text.find("BROKEN") != std::string::npos) {
+        return std::unexpected(std::string(
+            R"({"error":"error: 5:1: unexpected `BROKEN`","stage":)"
+            R"("compile"})"));
+      }
+      ++compiles_;
+      current_ = "v" + std::to_string(1 + compiles_);
+      bundles_[current_] = text;
+      return f::ConfirmReload{.version = current_,
+                              .program_updated = true};
+    };
+    d.revert = [this](const std::string& v)
+        -> std::expected<void, std::string> {
+      if (!bundles_.contains(v)) return std::unexpected("no such bundle");
+      current_ = v;
+      return {};
+    };
+    d.current_version = [this] { return current_; };
+    d.now_s = [this] { return now_; };
+    d.source_root = source_.parent_path().string();
+    d.read_file = f::ReadSourceFile;
+    d.write_file = f::WriteSourceFile;
+    d.remove_file = f::RemoveSourceFile;
+    d.source_changed = [] {};
+    d.autoreload = [] { return false; };
+    return d;
+  }
+
+  auto Handle(const std::string& body) -> std::string {
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto op = static_cast<uint8_t>(body[0]);
+    seen_.push_back(op);
+    const auto payload = body.substr(1);
+    if (op == 3) {
+      json j = {{"fd_version", old_.load() ? "0.16.0" : "0.17.0"},
+                {"autoreload", false}};
+      f::ConfirmStatus(state_, last_, now_, &j);
+      if (!old_.load()) j["control_protocol"] = f::kControlProtocol;
+      return j.dump();
+    }
+    if (op == 4) {
+      auto r = Deps().reload();
+      if (!r) return r.error();
+      return json{{"status", "reloaded"}, {"version", r->version}}.dump();
+    }
+    if (op == 17) {
+      auto req = f::ParseConfirmRequest(payload);
+      if (!req) return json{{"error", req.error()}}.dump();
+      return f::ApplyConfirmed(&state_, &last_, Deps(), *req).dump();
+    }
+    if (op == 18) {
+      return f::ConfirmPolicy(&state_, &last_, Deps(),
+                              f::ParseWho(payload))
+          .dump();
+    }
+    if (op == 32 && !old_.load()) {
+      return f::RevertNow(&state_, &last_, Deps(), f::ParseWho(payload))
+          .dump();
+    }
+    if (op == 33 && !old_.load()) {
+      auto req = f::ParseExtendRequest(payload);
+      if (!req) return json{{"error", req.error()}}.dump();
+      return f::ExtendConfirm(&state_, Deps(), req->first, req->second)
+          .dump();
+    }
+    return R"({"error":"unknown command"})";
+  }
+
+  auto Serve() -> void {
+    try {
+      zmq::context_t ctx(1);
+      zmq::socket_t sock(ctx, zmq::socket_type::rep);
+      sock.set(zmq::sockopt::linger, 0);
+      sock.set(zmq::sockopt::rcvtimeo, 20);
+      sock.bind(endpoint_);
+      bound_.store(true);
+      while (!stop_.load()) {
+        zmq::message_t req;
+        if (!sock.recv(req, zmq::recv_flags::none)) continue;
+        const std::string body(static_cast<char*>(req.data()), req.size());
+        const auto reply =
+            body.empty() ? std::string(R"({"error":"empty"})")
+                         : Handle(body);
+        zmq::message_t out(reply.size());
+        std::memcpy(out.data(), reply.data(), reply.size());
+        (void)sock.send(out, zmq::send_flags::none);
+      }
+    } catch (const zmq::error_t&) {
+      failed_.store(true);
+    }
+  }
+
+  std::string endpoint_;
+  fs::path source_;
+  std::mutex mu_;
+  f::PolicyConfirm state_;
+  f::ConfirmOutcome last_;
+  std::map<std::string, std::string> bundles_;
+  std::string current_ = "v1";
+  int compiles_ = 0;
+  std::int64_t now_ = 1'000'000;
+  std::vector<uint8_t> seen_;
+  std::atomic<bool> old_{false};
+  std::atomic<bool> refuse_{false};
+  std::thread thread_;
+  std::atomic<bool> stop_{false};
+  std::atomic<bool> bound_{false};
+  std::atomic<bool> failed_{false};
+};
+
+/// A box in a temporary directory, with both daemons.
+class Pipeline : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    // Short: a unix socket path is capped near 107 bytes.
+    root_ = fs::path("/tmp") / ("f-pipe-" + std::to_string(::getpid()) +
+                                "-" + std::to_string(++counter_));
+    fs::remove_all(root_);
+    fs::create_directories(root_ / "etc");
+    WriteText(Source(), kPolicy);
+    WriteText(System(), kSystem);
+    WriteText(root_ / "fwl", kFwl);
+    ::chmod((root_ / "fwl").c_str(), 0755);
+    WriteText(root_ / "units.json",
+              "{\n  \"f-dnsmasq.service\": {\"active\": \"inactive\"}\n}\n");
+    ::setenv("FAKE_SYSTEMCTL_STATE", (root_ / "units.json").c_str(), 1);
+    fd_ = std::make_unique<FakeFd>("ipc://" + (root_ / "fd.sock").string(),
+                                   Source());
+  }
+  void TearDown() override {
+    tx_.clear();
+    fd_.reset();
+    confd_.reset();
+    fs::remove_all(root_);
+  }
+
+  auto Source() const -> fs::path { return root_ / "etc" / "rules.fw"; }
+  auto System() const -> fs::path { return root_ / "etc" / "system.yaml"; }
+  auto Tests() const -> fs::path { return root_ / "etc" / "tests"; }
+
+  auto Config() const -> fw::FLocalConfig {
+    fw::FLocalConfig cfg;
+    cfg.systemctl_path = F_FAKE_SYSTEMCTL;
+    cfg.system_config = System().string();
+    cfg.networkd_dir = (root_ / "network").string();
+    cfg.sysctl_dir = (root_ / "sysctl.d").string();
+    cfg.sysctl_proc_dir = (root_ / "proc-sys").string();
+    cfg.dnsmasq_conf = (root_ / "dnsmasq.conf").string();
+    cfg.confd_socket = "ipc://" + (root_ / "confd.sock").string();
+    cfg.fd_socket = "ipc://" + (root_ / "fd.sock").string();
+    cfg.fw_source = Source().string();
+    cfg.policy_state_dir = (root_ / "state").string();
+    cfg.editor_pref_path = (root_ / "editor.yaml").string();
+    cfg.fwl_path = (root_ / "fwl").string();
+    return cfg;
+  }
+
+  /// f-confd, for the tests that change the system configuration.
+  struct Confd {
+    explicit Confd(const Pipeline& t)
+        : backend(Options(t)), runtime(backend), server(runtime, Cfg(t)) {}
+    static auto Options(const Pipeline& t)
+        -> f::confd::SystemBackendOptions {
+      f::confd::SystemBackendOptions o;
+      o.config_path = t.System().string();
+      o.snapshot_dir = (t.root_ / "snapshots").string();
+      o.networkd_dir = (t.root_ / "network").string();
+      o.sysctl_dir = (t.root_ / "sysctl.d").string();
+      o.sysctl_proc_dir = (t.root_ / "proc-sys").string();
+      o.dnsmasq_conf = (t.root_ / "dnsmasq.conf").string();
+      o.activate = f::confd::NullActivator();
+      return o;
+    }
+    static auto Cfg(const Pipeline& t) -> cc::ZmqServerConfig {
+      cc::ZmqServerConfig cfg;
+      cfg.control_endpoint = "ipc://" + (t.root_ / "confd.sock").string();
+      cfg.event_endpoint = "ipc://" + (t.root_ / "confd.pub").string();
+      return cfg;
+    }
+    f::confd::SystemBackend backend;
+    cc::Runtime runtime;
+    cc::ZmqServer server;
+  };
+  /// f-confd with one revision already recorded, as on any box that
+  /// has been configured: `rollback now` goes back to it.
+  auto StartConfd() -> void {
+    StartNewConfd();
+    auto& tx = Login();
+    const auto r = Ask(tx, "installer", "apply_system");
+    EXPECT_TRUE(Ok(r)) << Why(r);
+  }
+  /// f-confd on a box nothing was ever applied to.
+  auto StartNewConfd() -> void {
+    confd_ = std::make_unique<Confd>(*this);
+  }
+
+  /// A login: one `einheit-f` process, with its own session state.
+  auto Login() -> cli::transport::Transport& {
+    auto tx = fw::NewFLocalTransport(Config());
+    EXPECT_TRUE(tx.has_value());
+    (*tx)->Connect();
+    tx_.push_back(std::move(*tx));
+    return *tx_.back();
+  }
+
+  static auto Ask(cli::transport::Transport& tx, const std::string& user,
+                  const std::string& command,
+                  std::vector<std::string> args = {}) -> proto::Response {
+    proto::Request r;
+    r.id = "t";
+    r.user = user;
+    r.role = "operator";
+    r.command = command;
+    r.args = std::move(args);
+    auto resp = tx.SendRequest(r, 10s);
+    EXPECT_TRUE(resp.has_value());
+    return resp.value_or(proto::Response{});
+  }
+
+  static auto Body(const proto::Response& r) -> json {
+    if (r.data.empty()) return json::object();
+    return json::parse(std::string(r.data.begin(), r.data.end()), nullptr,
+                       false);
+  }
+  static auto Why(const proto::Response& r) -> std::string {
+    return r.error ? r.error->message + " | " + r.error->hint
+                   : std::string(r.data.begin(), r.data.end());
+  }
+  static auto Ok(const proto::Response& r) -> bool {
+    return r.status == proto::ResponseStatus::Ok;
+  }
+
+  fs::path root_;
+  std::unique_ptr<FakeFd> fd_;
+  std::unique_ptr<Confd> confd_;
+  std::vector<std::unique_ptr<cli::transport::Transport>> tx_;
+  static inline int counter_ = 0;
+};
+
+constexpr const char* kRule443 =
+    "allow if pkt.proto == tcp and pkt.dst_port == 443";
+
+// -- one edit, outside a session ---------------------------------------
+
+TEST_F(Pipeline, ARuleSetOutsideASessionGoesLiveWithAWindow) {
+  auto& tx = Login();
+  const auto r = Ask(tx, "ada", "set_rule", {"lan", "allow", "tcp", "443"});
+  ASSERT_TRUE(Ok(r)) << Why(r);
+  const auto body = Body(r);
+  // Live, and not confirmed, and the reply says which command confirms.
+  EXPECT_TRUE(body.value("activated", false));
+  EXPECT_TRUE(body.value("confirm_required", false));
+  EXPECT_EQ(body.value("window_s", 0), 300);
+  EXPECT_NE(body.value("headline", "").find("NOT CONFIRMED"),
+            std::string::npos);
+  ASSERT_TRUE(body["next"].is_array());
+  EXPECT_NE(body["next"][0].get<std::string>().find("`confirm`"),
+            std::string::npos);
+  // fd wrote the file and loaded it, and knows whose change it is.
+  EXPECT_NE(ReadText(Source()).find(kRule443), std::string::npos);
+  EXPECT_NE(fd_->Loaded().find(kRule443), std::string::npos);
+  const auto state = fd_->State();
+  EXPECT_TRUE(state.armed);
+  EXPECT_EQ(state.who, "ada");
+  EXPECT_EQ(state.from, "cli");
+  EXPECT_NE(state.summary.find(kRule443), std::string::npos);
+  EXPECT_FALSE(state.restore.empty());
+  // Never the unconfirmed reload it used to be.
+  EXPECT_EQ(fd_->Saw(4), 0);
+}
+
+TEST_F(Pipeline, TheWindowRunningOutPutsTheFileBackToo) {
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "set_rule", {"lan", "allow", "tcp", "443"})));
+  fd_->Advance(301);
+  EXPECT_FALSE(fd_->Armed());
+  EXPECT_EQ(fd_->Loaded(), kPolicy);
+  // The CLI kept nothing and did nothing: fd put the text back.
+  EXPECT_EQ(ReadText(Source()), kPolicy);
+  const auto status = Body(Ask(tx, "ada", "show_status"));
+  EXPECT_TRUE(status["pending_changes"].empty());
+  EXPECT_EQ(status["policy_last_change"]["state"], "expired");
+}
+
+TEST_F(Pipeline, OneChangeWaitsAtATimeAndTheRefusalNamesIt) {
+  auto& ada = Login();
+  auto& bob = Login();
+  ASSERT_TRUE(Ok(Ask(ada, "ada", "set_rule", {"lan", "allow", "tcp", "443"})));
+  const auto before = ReadText(Source());
+  for (const auto& [verb, args] :
+       std::vector<std::pair<std::string, std::vector<std::string>>>{
+           {"set_rule", {"lan", "allow", "udp", "53"}},
+           {"no_rule", {"lan", "1"}},
+           {"configure", {}},
+           {"reload_firewall", {"confirmed", "5"}}}) {
+    const auto r = Ask(bob, "bob", verb, args);
+    ASSERT_FALSE(Ok(r)) << verb;
+    EXPECT_EQ(r.error->code, "change_pending") << verb;
+    EXPECT_NE(r.error->message.find("a policy change by ada (cli)"),
+              std::string::npos)
+        << r.error->message;
+    EXPECT_NE(r.error->message.find("`confirm`"), std::string::npos);
+    EXPECT_NE(r.error->message.find("`rollback now`"), std::string::npos);
+    EXPECT_EQ(ReadText(Source()), before) << verb;
+  }
+  EXPECT_EQ(fd_->Compiles(), 1);
+}
+
+TEST_F(Pipeline, AnotherLoginSeesItConfirmsItAndThenMayChange) {
+  auto& ada = Login();
+  auto& bob = Login();
+  ASSERT_TRUE(Ok(Ask(ada, "ada", "set_rule", {"lan", "allow", "tcp", "443"})));
+  const auto status = Body(Ask(bob, "bob", "show_status"));
+  ASSERT_EQ(status["pending_changes"].size(), 1u);
+  const auto text = status["pending_changes"][0]["text"].get<std::string>();
+  EXPECT_NE(text.find("a policy change by ada (cli)"), std::string::npos);
+  EXPECT_NE(text.find(kRule443), std::string::npos);
+  EXPECT_NE(text.find("5 min left"), std::string::npos) << text;
+
+  const auto confirmed = Ask(bob, "bob", "confirm");
+  ASSERT_TRUE(Ok(confirmed)) << Why(confirmed);
+  EXPECT_EQ(Body(confirmed)["changes"][0]["by"], "ada");
+  EXPECT_FALSE(fd_->Armed());
+  EXPECT_NE(ReadText(Source()).find(kRule443), std::string::npos);
+  // And now there is room for the next one.
+  ASSERT_TRUE(Ok(Ask(bob, "bob", "set_rule", {"lan", "allow", "udp", "53"})));
+  EXPECT_EQ(fd_->State().who, "bob");
+}
+
+TEST_F(Pipeline, RollbackNowPutsThePolicyAndTheFileBack) {
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "set_rule", {"lan", "allow", "tcp", "443"})));
+  const auto r = Ask(tx, "ada", "rollback_now");
+  ASSERT_TRUE(Ok(r)) << Why(r);
+  const auto body = Body(r);
+  EXPECT_EQ(body["status"], "reverted");
+  EXPECT_EQ(body["changes"][0]["reverted_to"], "v1");
+  EXPECT_EQ(body["changes"][0]["source_restored"].size(), 1u);
+  EXPECT_EQ(ReadText(Source()), kPolicy);
+  EXPECT_EQ(fd_->Loaded(), kPolicy);
+  EXPECT_FALSE(fd_->Armed());
+  EXPECT_EQ(fd_->Saw(32), 1);
+}
+
+TEST_F(Pipeline, ExtendMovesTheDeadlineAndLoadsNothing) {
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "set_rule", {"lan", "allow", "tcp", "443"})));
+  const auto r = Ask(tx, "ada", "extend_confirm", {"30"});
+  ASSERT_TRUE(Ok(r)) << Why(r);
+  EXPECT_EQ(Body(r)["minutes"], 30);
+  EXPECT_EQ(fd_->Compiles(), 1);
+  fd_->Advance(301);
+  EXPECT_TRUE(fd_->Armed());
+  fd_->Advance(1500);
+  EXPECT_FALSE(fd_->Armed());
+  // A window that is not a window is refused here, by name.
+  const auto bad = Ask(tx, "ada", "extend_confirm", {"0"});
+  ASSERT_FALSE(Ok(bad));
+  EXPECT_NE(bad.error->message.find("1 to 1440"), std::string::npos);
+}
+
+TEST_F(Pipeline, WithNothingWaitingEachVerbSaysSoAndWhereToLook) {
+  auto& tx = Login();
+  for (const char* verb : {"confirm", "rollback_now", "extend_confirm"}) {
+    const auto r = Ask(tx, "ada", verb);
+    ASSERT_FALSE(Ok(r)) << verb;
+    EXPECT_EQ(r.error->code, "not_pending") << verb;
+    EXPECT_NE(r.error->message.find("no change is waiting"),
+              std::string::npos);
+    EXPECT_FALSE(r.error->hint.empty()) << verb;
+  }
+  // The rollback that is NOT this one is named.
+  EXPECT_NE(Ask(tx, "ada", "rollback_now").error->hint.find(
+                "rollback system"),
+            std::string::npos);
+}
+
+TEST_F(Pipeline, APolicyFdCannotCompileLeavesTheFileAlone) {
+  // The CLI's own check passed (it checks one file, on a copy); fd's
+  // compile of the real source is what refuses.
+  fd_->RefuseCompiles();
+  auto& tx = Login();
+  const auto r = Ask(tx, "ada", "set_rule", {"lan", "allow", "tcp", "443"});
+  ASSERT_FALSE(Ok(r));
+  EXPECT_EQ(r.error->code, "policy_error");
+  EXPECT_NE(r.error->message.find("5:1"), std::string::npos);
+  EXPECT_NE(r.error->message.find("UNCHANGED"), std::string::npos);
+  // fd wrote the file to compile it, and put it back.
+  EXPECT_EQ(ReadText(Source()), kPolicy);
+  EXPECT_FALSE(fd_->Armed());
+  EXPECT_EQ(fd_->Loaded(), kPolicy);
+}
+
+TEST_F(Pipeline, AnEditThatFailsTheBoxsTestsIsRefusedBeforeFdIsAsked) {
+  WriteText(Tests() / "ssh.pkt", "case ok\n");
+  WriteText(Tests() / "web.pkt", "case FAIL\n");
+  auto& tx = Login();
+  const auto r = Ask(tx, "ada", "set_rule", {"lan", "allow", "tcp", "443"});
+  ASSERT_FALSE(Ok(r));
+  EXPECT_EQ(r.error->code, "tests_failed");
+  EXPECT_NE(r.error->message.find("1 of 2 pass"), std::string::npos)
+      << r.error->message;
+  EXPECT_NE(r.error->message.find("web.pkt"), std::string::npos);
+  EXPECT_NE(r.error->message.find("unchanged"), std::string::npos);
+  // How to do it anyway is said, with the word spelled out.
+  EXPECT_NE(r.error->hint.find("commit confirmed ignore-failing-tests"),
+            std::string::npos)
+      << r.error->hint;
+  EXPECT_EQ(ReadText(Source()), kPolicy);
+  EXPECT_EQ(fd_->Saw(17), 0);
+}
+
+TEST_F(Pipeline, AnFdFromBeforeTheWindowIsNamedAndNothingIsChanged) {
+  fd_->MakeOld();
+  auto& tx = Login();
+  const auto r = Ask(tx, "ada", "set_rule", {"lan", "allow", "tcp", "443"});
+  ASSERT_FALSE(Ok(r));
+  EXPECT_EQ(r.error->code, "fd_too_old");
+  EXPECT_NE(r.error->message.find("0.16.0"), std::string::npos);
+  EXPECT_NE(r.error->message.find("systemctl restart fd"),
+            std::string::npos);
+  EXPECT_EQ(ReadText(Source()), kPolicy);
+  EXPECT_EQ(fd_->Saw(17), 0);
+}
+
+// -- a session ---------------------------------------------------------
+
+TEST_F(Pipeline, ASessionCollectsEditsAndAppliesThemWithOneWindow) {
+  WriteText(Tests() / "ssh.pkt", "case ok\n");
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  for (const auto& args : std::vector<std::vector<std::string>>{
+           {"lan", "allow", "tcp", "443"}, {"lan", "allow", "udp", "53"}}) {
+    const auto r = Ask(tx, "ada", "set_rule", args);
+    ASSERT_TRUE(Ok(r)) << Why(r);
+    EXPECT_FALSE(Body(r).value("activated", true));
+  }
+  // In the candidate, and nothing asked of fd yet.
+  EXPECT_EQ(fd_->Saw(17) + fd_->Saw(4), 0);
+  EXPECT_EQ(fd_->Loaded(), kPolicy);
+  EXPECT_NE(Body(Ask(tx, "ada", "show_diff"))["diff"]
+                .get<std::string>()
+                .find("dst_port == 443"),
+            std::string::npos);
+
+  const auto check = Body(Ask(tx, "ada", "check_policy"));
+  EXPECT_TRUE(check.value("ok", false));
+  EXPECT_TRUE(check.value("candidate", false));
+  const auto test = Body(Ask(tx, "ada", "test_policy"));
+  EXPECT_EQ(test["state"], "pass");
+  EXPECT_EQ(test["total"], 1);
+
+  const auto r = Ask(tx, "ada", "commit_confirmed", {"7"});
+  ASSERT_TRUE(Ok(r)) << Why(r);
+  const auto body = Body(r);
+  EXPECT_EQ(body["window_s"], 420);
+  EXPECT_EQ(body["test"]["state"], "pass");
+  EXPECT_NE(body["summary"].get<std::string>().find("+1 more"),
+            std::string::npos);
+  // One compile, one window, both edits, and fd holds the way back.
+  EXPECT_EQ(fd_->Compiles(), 1);
+  const auto state = fd_->State();
+  EXPECT_TRUE(state.armed);
+  EXPECT_EQ(state.who, "ada");
+  EXPECT_EQ(state.window_s, 420);
+  ASSERT_EQ(state.restore.size(), 1u);
+  EXPECT_EQ(state.restore[0].second.value_or(""), kPolicy);
+  // The session is over: its lock is free for whoever comes next.
+  const auto again = Ask(tx, "ada", "commit_confirmed");
+  ASSERT_FALSE(Ok(again));
+  EXPECT_EQ(again.error->code, "no_session");
+
+  // Nobody confirms. Both edits go, from the files as well.
+  fd_->Advance(421);
+  EXPECT_EQ(ReadText(Source()), kPolicy);
+  EXPECT_EQ(fd_->Loaded(), kPolicy);
+}
+
+TEST_F(Pipeline, ACommitIsRefusedWhileATestFailsUnlessTheWordIsGiven) {
+  WriteText(Tests() / "web.pkt", "case FAIL\n");
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "set_rule", {"lan", "allow", "tcp", "443"})));
+  const auto test = Body(Ask(tx, "ada", "test_policy"));
+  EXPECT_EQ(test["state"], "fail");
+  EXPECT_FALSE(test.value("ok", true));
+
+  for (const char* verb : {"commit", "commit_confirmed"}) {
+    const auto r = Ask(tx, "ada", verb);
+    ASSERT_FALSE(Ok(r)) << verb;
+    EXPECT_EQ(r.error->code, "tests_failed") << verb;
+    EXPECT_NE(r.error->message.find("0 of 1 pass"), std::string::npos);
+    EXPECT_NE(r.error->message.find("Nothing was applied"),
+              std::string::npos);
+    EXPECT_NE(r.error->hint.find("ignore-failing-tests"),
+              std::string::npos);
+  }
+  EXPECT_EQ(fd_->Compiles(), 0);
+  // A word that is nearly it does not do.
+  EXPECT_FALSE(Ok(Ask(tx, "ada", "commit_confirmed", {"force"})));
+  EXPECT_EQ(fd_->Compiles(), 0);
+
+  const auto forced =
+      Ask(tx, "ada", "commit_confirmed", {"ignore-failing-tests"});
+  ASSERT_TRUE(Ok(forced)) << Why(forced);
+  EXPECT_NE(Body(forced).value("tests_ignored", "").find("FAILING"),
+            std::string::npos);
+  EXPECT_TRUE(fd_->Armed());
+}
+
+TEST_F(Pipeline, ACandidateThatDoesNotCompileIsNeverForced) {
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  // An editor's save, in place.
+  WriteText(Source(), std::string(kPolicy) + "BROKEN\n");
+  const auto check = Body(Ask(tx, "ada", "check_policy"));
+  EXPECT_FALSE(check.value("ok", true));
+  EXPECT_EQ(check["files"][0]["diagnostics"][0]["line"], 5);
+  const auto r =
+      Ask(tx, "ada", "commit_confirmed", {"ignore-failing-tests"});
+  ASSERT_FALSE(Ok(r));
+  EXPECT_EQ(r.error->code, "validation_failed");
+  EXPECT_EQ(fd_->Saw(17), 0);
+  // The session is still open, and its way back still works.
+  const auto back = Ask(tx, "ada", "rollback");
+  ASSERT_TRUE(Ok(back)) << Why(back);
+  EXPECT_EQ(ReadText(Source()), kPolicy);
+}
+
+TEST_F(Pipeline, ASessionThatChangedNothingHasNothingToCommit) {
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  const auto r = Ask(tx, "ada", "commit_confirmed");
+  ASSERT_FALSE(Ok(r));
+  EXPECT_EQ(r.error->code, "nothing_to_commit");
+  EXPECT_EQ(fd_->Saw(17), 0);
+}
+
+TEST_F(Pipeline, APlainCommitHasNoWindowAndSaysSo) {
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "set_rule", {"lan", "allow", "tcp", "443"})));
+  const auto r = Ask(tx, "ada", "commit");
+  ASSERT_TRUE(Ok(r)) << Why(r);
+  EXPECT_FALSE(fd_->Armed());
+  EXPECT_NE(Body(r).value("note", "").find("commit confirmed"),
+            std::string::npos);
+  EXPECT_NE(fd_->Loaded().find(kRule443), std::string::npos);
+}
+
+// -- the console's change, from the CLI --------------------------------
+
+TEST_F(Pipeline, AChangeMadeInTheConsoleIsNamedAndConfirmedHere) {
+  const auto edited = std::string(kPolicy) + "# from the console\n";
+  ASSERT_FALSE(fd_->ApplyFromConsole("ada", edited).contains("error"));
+  auto& tx = Login();
+  const auto status = Body(Ask(tx, "kim", "show_status"));
+  ASSERT_EQ(status["pending_changes"].size(), 1u);
+  const auto text = status["pending_changes"][0]["text"].get<std::string>();
+  EXPECT_NE(text.find("by ada (console 10.9.0.2)"), std::string::npos)
+      << text;
+  EXPECT_NE(text.find("add to lan: allow tcp 8443"), std::string::npos);
+  // Nothing of the CLI's goes over it.
+  EXPECT_FALSE(Ok(Ask(tx, "kim", "set_rule", {"lan", "allow", "udp", "53"})));
+  const auto r = Ask(tx, "kim", "confirm");
+  ASSERT_TRUE(Ok(r)) << Why(r);
+  EXPECT_FALSE(fd_->Armed());
+  EXPECT_EQ(ReadText(Source()), edited);
+}
+
+TEST_F(Pipeline, AChangeMadeInTheConsoleIsRevertedHereFilesAndAll) {
+  ASSERT_FALSE(fd_->ApplyFromConsole("ada", std::string(kPolicy) + "# x\n")
+                   .contains("error"));
+  auto& tx = Login();
+  const auto r = Ask(tx, "kim", "rollback_now");
+  ASSERT_TRUE(Ok(r)) << Why(r);
+  EXPECT_EQ(Body(r)["changes"][0]["by"], "ada");
+  EXPECT_EQ(ReadText(Source()), kPolicy);
+  EXPECT_EQ(fd_->Loaded(), kPolicy);
+}
+
+// -- the system configuration ------------------------------------------
+
+TEST_F(Pipeline, ASystemSetOutsideASessionIsAppliedWithAWindow) {
+  StartConfd();
+  auto& ada = Login();
+  auto& bob = Login();
+  const auto r = Ask(ada, "ada", "iface_set_address", {"lo", "10.99.0.1/24"});
+  ASSERT_TRUE(Ok(r)) << Why(r);
+  const auto body = Body(r);
+  EXPECT_TRUE(body.value("confirm_required", false));
+  EXPECT_EQ(body.value("window_s", 0), 300);
+  EXPECT_NE(body.value("headline", "").find("NOT CONFIRMED"),
+            std::string::npos);
+  EXPECT_TRUE(confd_->runtime.PendingConfirmState().armed);
+
+  // Named, with its author, to whoever looks.
+  const auto status = Body(Ask(bob, "bob", "show_status"));
+  ASSERT_EQ(status["pending_changes"].size(), 1u);
+  EXPECT_NE(status["pending_changes"][0]["text"].get<std::string>().find(
+                "a system change (revision 2) by ada"),
+            std::string::npos)
+      << status["pending_changes"].dump();
+
+  // One change waits at a time, of either kind.
+  const auto second =
+      Ask(bob, "bob", "iface_set_address", {"lo", "10.99.0.2/24"});
+  ASSERT_FALSE(Ok(second));
+  EXPECT_EQ(second.error->code, "change_pending");
+  const auto rule = Ask(bob, "bob", "set_rule", {"lan", "allow", "udp", "53"});
+  ASSERT_FALSE(Ok(rule));
+  EXPECT_NE(rule.error->message.find("a system change"), std::string::npos);
+  // A system window cannot be extended, and the refusal says what can
+  // be done instead.
+  const auto ext = Ask(bob, "bob", "extend_confirm");
+  ASSERT_FALSE(Ok(ext));
+  EXPECT_EQ(ext.error->code, "not_extendable");
+  EXPECT_NE(ext.error->hint.find("`rollback now`"), std::string::npos);
+
+  const auto back = Ask(bob, "bob", "rollback_now");
+  ASSERT_TRUE(Ok(back)) << Why(back);
+  EXPECT_FALSE(confd_->runtime.PendingConfirmState().armed);
+  EXPECT_EQ(ReadText(System()).find("10.99.0.1/24"), std::string::npos);
+}
+
+// f-confd's own gap, said as what it is: its timer goes back before
+// its first revision and its `rollback previous` does not.
+TEST_F(Pipeline, TheFirstRevisionOfABoxCannotBeRevertedByHand) {
+  StartNewConfd();
+  auto& tx = Login();
+  ASSERT_TRUE(
+      Ok(Ask(tx, "ada", "iface_set_address", {"lo", "10.99.0.1/24"})));
+  const auto r = Ask(tx, "ada", "rollback_now");
+  ASSERT_FALSE(Ok(r));
+  EXPECT_EQ(r.error->code, "first_revision");
+  EXPECT_NE(r.error->message.find("THE CHANGE IS STILL RUNNING"),
+            std::string::npos);
+  EXPECT_NE(r.error->message.find("first revision"), std::string::npos);
+  EXPECT_NE(r.error->hint.find("`confirm`"), std::string::npos);
+  // Nothing was pretended: the window is still open.
+  EXPECT_TRUE(confd_->runtime.PendingConfirmState().armed);
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "confirm")));
+}
+
+TEST_F(Pipeline, SystemEditsInASessionAreStagedAndGetOneWindow) {
+  StartConfd();
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  const auto first =
+      Ask(tx, "ada", "iface_set_address", {"lo", "10.99.0.1/24"});
+  ASSERT_TRUE(Ok(first)) << Why(first);
+  EXPECT_TRUE(Body(first).value("staged", false));
+  EXPECT_FALSE(Body(first).value("applied", true));
+  const auto second = Ask(tx, "ada", "hostname_set", {"box7"});
+  ASSERT_TRUE(Ok(second)) << Why(second);
+  EXPECT_EQ(Body(second)["staged_edits"].size(), 2u);
+  // Nothing on the box yet, and nothing asked of f-confd.
+  EXPECT_EQ(ReadText(System()), kSystem);
+  EXPECT_FALSE(confd_->runtime.PendingConfirmState().armed);
+
+  const auto diff = Body(Ask(tx, "ada", "show_diff_system"));
+  EXPECT_NE(diff["diff"].get<std::string>().find("10.99.0.1/24"),
+            std::string::npos);
+  EXPECT_NE(diff["diff"].get<std::string>().find("box7"),
+            std::string::npos);
+  EXPECT_EQ(diff["edits"].size(), 2u);
+
+  // Only the system configuration changed, so the commit is its apply.
+  const auto r = Ask(tx, "ada", "commit_confirmed", {"9"});
+  ASSERT_TRUE(Ok(r)) << Why(r);
+  EXPECT_TRUE(Body(r).value("confirm_required", false));
+  EXPECT_TRUE(confd_->runtime.PendingConfirmState().armed);
+  const auto doc = ReadText(System());
+  EXPECT_NE(doc.find("10.99.0.1/24"), std::string::npos);
+  EXPECT_NE(doc.find("box7"), std::string::npos);
+  // One revision for both edits (after the box's first), and the
+  // policy was not touched.
+  EXPECT_EQ(Body(Ask(tx, "ada", "show_commits"))["commits"].size(), 2u);
+  EXPECT_EQ(fd_->Saw(17), 0);
+
+  const auto back = Ask(tx, "ada", "rollback_now");
+  ASSERT_TRUE(Ok(back)) << Why(back);
+  EXPECT_EQ(ReadText(System()).find("box7"), std::string::npos);
+}
+
+TEST_F(Pipeline, StagedSystemEditsAreDroppedWithTheCandidateOrByName) {
+  StartConfd();
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "hostname_set", {"box7"})));
+  const auto dropped = Ask(tx, "ada", "discard_system");
+  ASSERT_TRUE(Ok(dropped)) << Why(dropped);
+  EXPECT_EQ(Body(dropped)["system_edits_dropped"], 1);
+  EXPECT_EQ(Body(Ask(tx, "ada", "show_diff_system"))["diff"], "");
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "hostname_set", {"box8"})));
+  const auto back = Ask(tx, "ada", "rollback");
+  ASSERT_TRUE(Ok(back)) << Why(back);
+  EXPECT_EQ(Body(back)["system_edits_dropped"], 1);
+  EXPECT_EQ(ReadText(System()), kSystem);
+}
+
+TEST_F(Pipeline, BothDocumentsInOneSessionAreAppliedOneAtATime) {
+  StartConfd();
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "set_rule", {"lan", "allow", "tcp", "443"})));
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "hostname_set", {"box7"})));
+  const auto r = Ask(tx, "ada", "commit_confirmed");
+  ASSERT_FALSE(Ok(r));
+  EXPECT_EQ(r.error->code, "two_documents");
+  EXPECT_NE(r.error->hint.find("apply system confirmed"),
+            std::string::npos);
+  // Nothing was applied, and the order it names works.
+  EXPECT_EQ(fd_->Saw(17), 0);
+  const auto sys = Ask(tx, "ada", "apply_system_confirmed");
+  ASSERT_TRUE(Ok(sys)) << Why(sys);
+  EXPECT_NE(ReadText(System()).find("box7"), std::string::npos);
+  // The policy waits its turn behind the system window.
+  EXPECT_EQ(Ask(tx, "ada", "commit_confirmed").error->code,
+            "change_pending");
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "confirm")));
+  const auto pol = Ask(tx, "ada", "commit_confirmed");
+  ASSERT_TRUE(Ok(pol)) << Why(pol);
+  EXPECT_TRUE(fd_->Armed());
+}
+
+TEST_F(Pipeline, AStagedEditIsNotAppliedOverSomebodyElsesChange) {
+  StartConfd();
+  auto& ada = Login();
+  auto& bob = Login();
+  ASSERT_TRUE(Ok(Ask(ada, "ada", "configure")));
+  ASSERT_TRUE(Ok(Ask(ada, "ada", "hostname_set", {"box7"})));
+  // Meanwhile bob changes the box and confirms it.
+  ASSERT_TRUE(
+      Ok(Ask(bob, "bob", "iface_set_address", {"lo", "10.99.0.1/24"})));
+  ASSERT_TRUE(Ok(Ask(bob, "bob", "confirm")));
+  const auto r = Ask(ada, "ada", "apply_system_confirmed");
+  ASSERT_FALSE(Ok(r));
+  EXPECT_EQ(r.error->code, "stale_candidate");
+  EXPECT_NE(r.error->hint.find("discard system"), std::string::npos);
+  // Bob's change is still there and ada's is not.
+  const auto doc = ReadText(System());
+  EXPECT_NE(doc.find("10.99.0.1/24"), std::string::npos);
+  EXPECT_EQ(doc.find("box7"), std::string::npos);
+}
+
+}  // namespace
