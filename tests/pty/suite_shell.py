@@ -162,6 +162,10 @@ def help_lists_the_commands_this_box_has(s):
     s.check("--help exits cleanly", r.returncode == 0, text)
     s.check("--help names the product", "einheit-f" in text, text)
     s.check("--help documents an option", "--format" in text, text)
+    s.check("--help names commands to start with, as laid out",
+            "Look               show status" in text, text)
+    s.check("and how to reach the rest", "einheit-f help all" in text,
+            text)
     cli = box.shell(rows=200, cols=200)
     try:
       index = plain(cli.run("help"))
@@ -171,6 +175,179 @@ def help_lists_the_commands_this_box_has(s):
               index)
     finally:
       cli.close()
+  finally:
+    box.close()
+
+
+def _answer(raw):
+  """The lines a command printed: without the line it was typed on
+  and without the prompt that came back."""
+  lines = plain(raw).replace("\r", "").split("\n")
+  return lines[1:-1]
+
+
+def help_is_one_screen_and_says_where_to_start(s):
+  # `help` was an index of every command, 138 rows on this product:
+  # six screens, in the order of the alphabet. What an operator who
+  # types it wants is where to start, on the screen they have.
+  box = Sandbox()
+  cli = box.shell(rows=25, cols=80)
+  try:
+    raw = cli.run("help")
+    shown = plain(raw).replace("\r", "").split("\n")
+    s.check("`help`, the line it was typed on and the next prompt fit "
+            "in 25 rows", len(shown) <= 25, f"{len(shown)} rows")
+    wide = [ln for ln in shown if len(ln) > 80]
+    s.check("and no line is wider than 80 columns", not wide, wide)
+    text = "\n".join(shown)
+    for title in ("Look", "Change the policy", "Change the system",
+                  "Apply and confirm", "Finding more"):
+      s.check(f"it has the group `{title}`", title in text, text)
+    for command in ("show status", "set rule", "set address",
+                    "commit confirmed", "confirm", "rollback now",
+                    "help <word>", "help <command>", "help all"):
+      s.check(f"and names `{command}`", command in text, text)
+    s.check("it is not the index", "apply system auto" not in text, text)
+    s.check("nothing is drawn in ANSI colour 8 or colour 0",
+            "\x1b[90m" not in raw and "\x1b[30m" not in raw, repr(raw))
+    # The pager must not have been asked for a screen that fits.
+    s.check("and the prompt came straight back", cli.alive())
+  finally:
+    cli.close()
+    box.close()
+
+
+def help_with_a_word_lists_what_starts_with_it(s):
+  # `help set` answered "no such command 'set'": true, and no use to
+  # somebody asking what there is to set.
+  box = Sandbox()
+  cli = box.shell(rows=60, cols=100)
+  try:
+    out = "\n".join(_answer(cli.run("help set")))
+    s.check("`help set` is not refused", "no such command" not in out
+            and "error" not in out, out)
+    s.check("it says how many there are",
+            "commands start with `set`" in out, out)
+    for command in ("set rule", "set forward", "set address", "set zone",
+                    "set dhcp", "set mtu"):
+      s.check(f"it lists `{command}`", command in out, out)
+    s.check("under the headings of `help`",
+            "Change the policy" in out and "Change the system" in out,
+            out)
+    s.check("and lists nothing that does not start with it",
+            "show status" not in out, out)
+
+    deeper = "\n".join(_answer(cli.run("help set dh")))
+    s.check("`help set dh` narrows it, by abbreviation",
+            "set dhcp" in deeper and "set dns" not in deeper, deeper)
+
+    index = _answer(cli.run("help all"))
+    s.check("`help all` is the whole index", len(index) > 100,
+            f"{len(index)} lines")
+    s.check("with the commands the overview leaves out",
+            any("apply system auto" in ln for ln in index), index[:5])
+  finally:
+    cli.close()
+    box.close()
+
+
+def help_with_a_command_shows_its_page(s):
+  box = Sandbox()
+  cli = box.shell(rows=60, cols=80)
+  try:
+    page = _answer(cli.run("help set rule"))
+    out = "\n".join(page)
+    s.check("`help set rule` starts with the usage line",
+            bool(page) and page[0].startswith(
+                "set rule <zone> allow|drop|count"), out)
+    s.check("names each argument with its help",
+            "Arguments" in out and "Zone whose block to edit" in out, out)
+    s.check("gives an example that can be typed",
+            "set rule lan allow tcp 9443" in out, out)
+    s.check("and is not clipped", "clipped" not in out, out)
+    wide = [ln for ln in page if len(ln) > 80]
+    s.check("nor wider than the terminal", not wide, wide)
+    s.check("an admin is not told about a role they hold",
+            "refused" not in out, out)
+  finally:
+    cli.close()
+    box.close()
+
+
+def help_with_a_word_nothing_starts_with_suggests(s):
+  box = Sandbox()
+  cli = box.shell(rows=40, cols=100)
+  try:
+    typo = "\n".join(_answer(cli.run("help shwo")))
+    s.check("`help shwo` says nothing starts with it",
+            "no command starts with 'shwo'" in typo, typo)
+    s.check("suggests the word that was meant",
+            "did you mean `show`?" in typo, typo)
+    s.check("and points back at `help`", "`help` alone" in typo, typo)
+
+    none = "\n".join(_answer(cli.run("help nosuch")))
+    s.check("`help nosuch` says so", "no command starts with 'nosuch'"
+            in none, none)
+    s.check("and points back at `help`", "`help` alone" in none, none)
+
+    under = "\n".join(_answer(cli.run("help set rlue")))
+    s.check("`help set rlue` knows it was under `set`",
+            "nothing under `set` starts with 'rlue'" in under, under)
+    s.check("and suggests `set rule`",
+            "did you mean `set rule`?" in under, under)
+    s.check("the shell is still there", cli.alive())
+  finally:
+    cli.close()
+    box.close()
+
+
+def help_works_without_a_shell(s):
+  # `einheit-f help` answered "`help` is an interactive shell command".
+  # It is pure output, and the one thing somebody who has not opened
+  # the shell yet would ask.
+  box = Sandbox()
+  try:
+    r = box.oneshot("help")
+    s.check("`einheit-f help` exits 0", r.returncode == 0,
+            r.stdout + r.stderr)
+    s.check("with the overview", "Finding more" in r.stdout and
+            "show status" in r.stdout, r.stdout + r.stderr)
+    s.check("and no escape sequence, off a terminal",
+            "\x1b" not in r.stdout, repr(r.stdout[:200]))
+    r = box.oneshot("help", "set")
+    s.check("`einheit-f help set` lists", r.returncode == 0 and
+            "set rule" in r.stdout, r.stdout + r.stderr)
+    r = box.oneshot("help", "nosuch")
+    s.check("`einheit-f help nosuch` fails", r.returncode != 0,
+            r.stdout + r.stderr)
+    s.check("and says where to start", "`help` alone" in r.stderr,
+            r.stdout + r.stderr)
+  finally:
+    box.close()
+
+
+def the_completion_hint_is_never_colour_eight(s):
+  # The rest of the word, shown ahead of the cursor, was drawn in ANSI
+  # colour 8, which is the background of Solarized dark: it was there
+  # and nobody could see it.
+  box = Sandbox()
+  try:
+    for term, want, why in (
+        ("xterm-256color", "38;5;244", "the fixed mid grey"),
+        ("xterm", "\x1b[0;4m", "the terminal's own foreground, "
+                               "underlined")):
+      cli = box.shell(term=term, env_extra={"COLORTERM": ""})
+      try:
+        raw = cli.send("show stat", 1.2)
+        s.check(f"on {term} the hint is drawn (`us` after `show stat`)",
+                "us" in plain(raw), repr(raw))
+        s.check(f"in {why}", want in raw, repr(raw))
+        s.check(f"and on {term} never in colour 8",
+                "\x1b[0;90m" not in raw and "\x1b[90m" not in raw and
+                "\x1b[0;1;30m" not in raw, repr(raw))
+        cli.send("\x03")
+      finally:
+        cli.close(remove_home=False)
   finally:
     box.close()
 
@@ -186,10 +363,20 @@ def question_mark_answers_instead_of_refusing(s):
     s.check("`?` on its own answers", "no matching command" not in out,
             out)
     s.check("and lists commands", "show" in out, out)
+    # One question, one answer: `?` with nothing typed is `help`.
+    s.check("`?` on an empty line is the overview `help` prints",
+            "Finding more" in out and "Apply and confirm" in out, out)
     cli.send("show ")
     mid = plain(cli.send("?", 1.2))
     s.check("`?` mid-line offers the next tokens",
             "status" in mid, mid)
+    s.check("each on one line, in the words `help` uses for it",
+            "The daemons, what is attached, what waits" in mid, mid)
+    cli.send("\x03")
+    cli.send("se")
+    verbs = plain(cli.send("?", 1.2))
+    s.check("a word more commands start with says how many there are",
+            "commands, `help set`" in verbs, verbs)
     cli.send("\x03")
   finally:
     cli.close()
@@ -481,6 +668,12 @@ def with_no_confd_the_entry_says_no_revision_rather_than_none(s):
 
 CASES = [
     help_lists_the_commands_this_box_has,
+    help_is_one_screen_and_says_where_to_start,
+    help_with_a_word_lists_what_starts_with_it,
+    help_with_a_command_shows_its_page,
+    help_with_a_word_nothing_starts_with_suggests,
+    help_works_without_a_shell,
+    the_completion_hint_is_never_colour_eight,
     question_mark_answers_instead_of_refusing,
     width_is_honoured_rather_than_squeezed,
     a_narrow_terminal_says_it_clipped,

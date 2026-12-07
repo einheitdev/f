@@ -1,5 +1,6 @@
 add_library(einheit_adapter_fw STATIC
   src/adapter.cc
+  src/help_topics.cc
   src/password_prompt.cc
   src/pipeline.cc
   src/reference.cc

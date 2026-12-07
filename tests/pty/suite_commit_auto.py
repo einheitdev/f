@@ -189,8 +189,10 @@ def the_shell_offers_the_verb_and_its_grammar(s):
   cli = box.shell(rows=200, cols=200)
   try:
     s.check("f-confd came up", box.confd is not None, box.confd_why)
-    index = box.oneshot("--help").stdout
-    s.check("`--help` lists apply system auto",
+    # `--help` carries the one-screen overview since `help` was
+    # rethought; the verb is found the way any verb is, by its word.
+    index = box.oneshot("help", "apply").stdout
+    s.check("`einheit-f help apply` lists apply system auto",
             "apply system auto" in index, index)
     detail = plain(cli.run("help apply system auto"))
     s.check("its help names a check to type",

@@ -73,8 +73,9 @@ set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
 set(CPACK_DEBIAN_PACKAGE_DEPENDS
   "python3 (>= 3.11), python3-lark (>= 1.1), python3-click (>= 8.0), \
 python3-yaml, clang, llvm, libbpf-dev, systemd")
-# Only when a zone binds dhcp, dns or ntp; `f-install verify` says so.
-set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "dnsmasq, chrony")
+# dnsmasq and chrony only when a zone binds dhcp, dns or ntp; `f-install
+# verify` says so. An editor because `edit` has nothing to run without one.
+set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "dnsmasq, chrony, nano | editor")
 set(CPACK_DEBIAN_PACKAGE_SUGGESTS "bpftool")
 set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA
   ${PROJECT_SOURCE_DIR}/deploy/debian/postinst
