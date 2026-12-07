@@ -176,6 +176,11 @@
     state.textContent = compiles ? 'compiles'
         : list.length + ' problem' + (list.length === 1 ? '' : 's');
     state.dataset.compiles = compiles ? 'true' : 'false';
+    var foot = $('#editor-problems');
+    if (foot) {
+      foot.textContent = state.textContent;
+      foot.dataset.state = compiles ? 'good' : 'bad';
+    }
     if (compiles) {
       var ok = doc.createElement('li');
       ok.textContent = 'fwl check: ok';
@@ -252,10 +257,66 @@
     return files.some(function (f) { return f.text !== f.saved; });
   }
 
+  // Whether there is text that is not in the candidate: said on the
+  // Save button, in the footer and on the file's tab.
   function markState() {
     files[current].text = view.state.doc.toString();
-    $('#editor-state').textContent = dirty() ? 'unsaved changes' : 'saved';
+    var is = dirty();
+    var state = $('#editor-state');
+    state.textContent = is ? 'modified' : 'saved';
+    state.dataset.state = is ? 'warn' : '';
+    var saveBtn = $('#ed-save');
+    if (saveBtn) {
+      saveBtn.dataset.dirty = is ? 'true' : 'false';
+      saveBtn.classList.toggle('c-btn-solid', is);
+    }
+    var revert = $('#ed-revert');
+    if (revert) revert.disabled = !is;
     tabs();
+  }
+
+  function showCursor() {
+    var head = view.state.selection.main.head;
+    var line = view.state.doc.lineAt(head);
+    $('#editor-cursor').textContent =
+        'Ln ' + line.number + ', Col ' + (head - line.from + 1);
+  }
+
+  // A command of CodeMirror's own, found by the key it is bound to:
+  // the bundle exports the keymaps, not the commands.
+  function command(map, key) {
+    for (var i = 0; i < map.length; i++) {
+      if (map[i].key === key) return map[i].run;
+    }
+    return null;
+  }
+
+  function runCommand(map, key) {
+    var run = command(map, key);
+    if (run) run(view);
+    view.focus();
+  }
+
+  // Back to what was saved last, every file: asked first, since what
+  // was typed is gone.
+  function revert() {
+    if (!dirty()) return;
+    window.Console.ask({
+      title: 'Revert to saved?',
+      text: 'The editor has text that is not in your candidate yet.',
+      effect: 'What was typed since the last save is discarded, in ' +
+              'every file. Your candidate and the box are not touched.',
+      kind: 'danger',
+      ok: 'Revert',
+    }).then(function (yes) {
+      if (!yes) return;
+      files.forEach(function (f) { f.text = f.saved; });
+      view.setState(makeState(files[current].text));
+      markState();
+      showCursor();
+      outline();
+      check();
+    });
   }
 
   function tabs() {
@@ -301,7 +362,8 @@
       link.className = 'c-btn c-btn-solid';
       link.id = 'review-link';
       link.href = '/policy/review';
-      link.textContent = 'Review change';
+      link.innerHTML = '<svg class="c-ic c-ic-13" aria-hidden="true">' +
+          '<use href="/assets/console/icons.svg#check"/></svg>Review change';
       right.appendChild(link);
     }
   }
@@ -511,6 +573,7 @@
                  CM.historyKeymap, CM.completionKeymap,
                  [CM.indentWithTab])),
         CM.EditorView.updateListener.of(function (u) {
+          if (u.selectionSet || u.docChanged) showCursor();
           if (!u.docChanged) return;
           markState();
           outline();
@@ -534,7 +597,16 @@
 
   tabs();
   outline();
+  showCursor();
   $('#editor-state').textContent = mayChange ? 'saved' : 'read-only';
+  [['#ed-save', save],
+   ['#ed-undo', function () { runCommand(CM.historyKeymap, 'Mod-z'); }],
+   ['#ed-redo', function () { runCommand(CM.historyKeymap, 'Mod-y'); }],
+   ['#ed-find', function () { runCommand(CM.searchKeymap, 'Mod-f'); }],
+   ['#ed-check', function () { check(); view.focus(); }],
+   ['#ed-revert', revert]].forEach(function (b) {
+    if ($(b[0])) $(b[0]).addEventListener('click', b[1]);
+  });
   $('#run-tests').addEventListener('click', runTests);
   if ($('#new-test')) $('#new-test').addEventListener('click', newTest);
   doc.addEventListener('click', function (e) {
