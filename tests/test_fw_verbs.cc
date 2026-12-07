@@ -217,4 +217,112 @@ TEST(Ban, AnUnbanReachesWhatARuleBanned) {
   EXPECT_FALSE(fw::PickBanTable(Tables({kFeed}), "", true).has_value());
 }
 
+// -- show drops filters, show zones rate -------------------------------
+
+auto Drop(const std::string& zone, const std::string& src,
+          std::int64_t time_s) -> json {
+  return {{"zone", zone}, {"src", src},
+          {"time_ns", time_s * 1'000'000'000}};
+}
+
+TEST(DropFilter, TheWordsAreRead) {
+  const auto f = fw::ParseDropFilter(
+      {"zone", "wan", "source", "203.0.113.0/24", "since", "10m"});
+  ASSERT_TRUE(f.has_value()) << f.error();
+  EXPECT_EQ(f->zone, "wan");
+  EXPECT_EQ(f->source, "203.0.113.0/24");
+  EXPECT_EQ(f->since_s, 600);
+  EXPECT_FALSE(f->follow);
+  EXPECT_TRUE(fw::ParseDropFilter({})->Empty());
+  EXPECT_TRUE(fw::ParseDropFilter({"--follow"})->follow);
+  EXPECT_EQ(fw::ParseDropFilter({"since", "2h"})->since_s, 7200);
+  EXPECT_EQ(fw::ParseDropFilter({"since", "45"})->since_s, 45);
+}
+
+TEST(DropFilter, WhatIsNotAFilterSaysWhatOneIs) {
+  EXPECT_TRUE(Has(fw::ParseDropFilter({"port", "22"}).error(),
+                  "`zone <name>`"));
+  EXPECT_TRUE(Has(fw::ParseDropFilter({"zone"}).error(), "needs a value"));
+  EXPECT_TRUE(Has(fw::ParseDropFilter({"source", "banana"}).error(),
+                  "not an address"));
+  EXPECT_TRUE(Has(fw::ParseDropFilter({"source", "10.0.0.0/40"}).error(),
+                  "not an address"));
+  EXPECT_TRUE(Has(fw::ParseDropFilter({"since", "soon"}).error(),
+                  "30s, 10m or 2h"));
+}
+
+TEST(DropFilter, EventsAreKeptByZoneSourceAndAge) {
+  const json reply = {
+      {"enabled", true},
+      {"events",
+       {Drop("wan", "203.0.113.7", 1000), Drop("wan", "198.51.100.1", 1500),
+        Drop("lan", "203.0.113.9", 1990), Drop("wan", "2001:db8::7", 1995),
+        Drop("wan", "203.0.113.200", 1999)}}};
+  const std::int64_t now = 2000LL * 1'000'000'000;
+  auto zone = fw::FilterDrops(reply, *fw::ParseDropFilter({"zone", "lan"}),
+                              now);
+  EXPECT_EQ(zone["events"].size(), 1u);
+  EXPECT_EQ(zone["filter"]["held"], 5);
+  EXPECT_EQ(zone["filter"]["text"], "zone lan");
+  auto net = fw::FilterDrops(
+      reply, *fw::ParseDropFilter({"source", "203.0.113.0/24"}), now);
+  EXPECT_EQ(net["events"].size(), 3u);
+  auto one = fw::FilterDrops(
+      reply, *fw::ParseDropFilter({"source", "203.0.113.7"}), now);
+  EXPECT_EQ(one["events"].size(), 1u);
+  auto v6 = fw::FilterDrops(
+      reply, *fw::ParseDropFilter({"source", "2001:db8::/32"}), now);
+  ASSERT_EQ(v6["events"].size(), 1u);
+  EXPECT_EQ(v6["events"][0]["src"], "2001:db8::7");
+  auto recent = fw::FilterDrops(
+      reply,
+      *fw::ParseDropFilter({"zone", "wan", "source", "203.0.113.0/24",
+                            "since", "1m"}),
+      now);
+  ASSERT_EQ(recent["events"].size(), 1u);
+  EXPECT_EQ(recent["events"][0]["src"], "203.0.113.200");
+  EXPECT_EQ(recent["filter"]["text"],
+            "zone wan, source 203.0.113.0/24, the last 1 min");
+  // No filter, no change.
+  EXPECT_EQ(fw::FilterDrops(reply, {}, now), reply);
+}
+
+auto Zone(const std::string& name, std::uint64_t allowed,
+          std::uint64_t dropped, bool on = true) -> json {
+  return {{"zone", name},
+          {"stats",
+           {{"enabled", on},
+            {"allowed", {{"packets", allowed}, {"bytes", allowed * 100}}},
+            {"dropped", {{"packets", dropped}, {"bytes", dropped * 60}}}}}};
+}
+
+TEST(ZoneRates, ARateIsTheDifferenceOverTheTime) {
+  const json first = json::array({Zone("wan", 1000, 10), Zone("lan", 5, 5),
+                                  Zone("dmz", 0, 0, false)});
+  const json second = json::array({Zone("wan", 1200, 30), Zone("lan", 5, 5),
+                                   Zone("dmz", 0, 0, false)});
+  const auto out = fw::ZoneRates(first, second, 2.0);
+  EXPECT_DOUBLE_EQ(out[0]["stats"]["rate"]["allowed_pps"].get<double>(),
+                   100.0);
+  EXPECT_DOUBLE_EQ(out[0]["stats"]["rate"]["dropped_pps"].get<double>(),
+                   10.0);
+  EXPECT_DOUBLE_EQ(out[0]["stats"]["rate"]["allowed_bps"].get<double>(),
+                   100.0 * 100 * 8);
+  EXPECT_DOUBLE_EQ(out[1]["stats"]["rate"]["allowed_pps"].get<double>(),
+                   0.0);
+  // A zone that does not count has no rate, not a zero.
+  EXPECT_FALSE(out[2]["stats"].contains("rate"));
+}
+
+TEST(ZoneRates, CountersThatWentBackwardsGiveNoRate) {
+  // A reload between the samples starts the counters again.
+  const auto out = fw::ZoneRates(json::array({Zone("wan", 1000, 10)}),
+                                 json::array({Zone("wan", 3, 0)}), 2.0);
+  EXPECT_FALSE(out[0]["stats"].contains("rate"));
+  // And a zone that was not there before has none either.
+  const auto fresh = fw::ZoneRates(json::array(),
+                                   json::array({Zone("new", 3, 0)}), 2.0);
+  EXPECT_FALSE(fresh[0]["stats"].contains("rate"));
+}
+
 }  // namespace

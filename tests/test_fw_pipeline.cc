@@ -158,6 +158,13 @@ class FakeFd {
     std::lock_guard<std::mutex> lk(mu_);
     tables_ = std::move(tables);
   }
+  /// One more packet the policy dropped.
+  auto Drop(const std::string& zone, const std::string& src) -> void {
+    std::lock_guard<std::mutex> lk(mu_);
+    drops_.push_back({{"zone", zone}, {"src", src}, {"proto", "tcp"},
+                      {"dst", "10.0.0.1"}, {"rule_index", -1},
+                      {"time_ns", std::int64_t{0}}});
+  }
   auto TableWrites() -> std::vector<std::pair<uint8_t, json>> {
     std::lock_guard<std::mutex> lk(mu_);
     return table_writes_;
@@ -228,6 +235,19 @@ class FakeFd {
       return j.dump();
     }
     if (op == 22) return tables_.dump();
+    if (op == 29) {
+      // The events after `since`, as fd numbers them.
+      const auto ask = json::parse(payload, nullptr, false);
+      const auto since =
+          ask.is_object() ? ask.value("since", std::uint64_t{0}) : 0;
+      json out = {{"enabled", true}, {"events", json::array()},
+                  {"next", drops_.size()},
+                  {"stats", {{"recorded", drops_.size()}}}};
+      for (std::size_t i = since; i < drops_.size(); ++i) {
+        out["events"].push_back(drops_[i]);
+      }
+      return out.dump();
+    }
     if (op == 19 || op == 20 || op == 31) {
       table_writes_.emplace_back(op, json::parse(payload));
       return R"({"ok":true,"changed":1})";
@@ -297,6 +317,7 @@ class FakeFd {
   std::atomic<bool> old_{false};
   std::atomic<bool> refuse_{false};
   json tables_ = {{"tables", json::array()}};
+  std::vector<json> drops_;
   std::vector<std::pair<uint8_t, json>> table_writes_;
   std::thread thread_;
   std::atomic<bool> stop_{false};
@@ -1246,6 +1267,65 @@ TEST_F(Pipeline, AVlanIsRemovedThroughTheSystemCandidate) {
   // Made and removed: the candidate is the box again.
   EXPECT_EQ(Body(Ask(tx, "ada", "show_diff_system"))["diff"], "no changes");
   EXPECT_EQ(ReadText(System()), kSystem);
+}
+
+// -- looking: drops filtered and followed ------------------------------
+
+TEST_F(Pipeline, ShowDropsKeepsWhatTheFilterAsksFor) {
+  fd_->Drop("wan", "203.0.113.7");
+  fd_->Drop("lan", "10.9.0.2");
+  fd_->Drop("wan", "198.51.100.4");
+  auto& tx = Login();
+  EXPECT_EQ(Body(Ask(tx, "ada", "show_drops"))["events"].size(), 3u);
+  const auto wan = Body(Ask(tx, "ada", "show_drops", {"zone", "wan"}));
+  EXPECT_EQ(wan["events"].size(), 2u);
+  EXPECT_EQ(wan["filter"]["held"], 3);
+  const auto one = Body(Ask(tx, "ada", "show_drops",
+                            {"zone", "wan", "source", "203.0.113.0/24"}));
+  ASSERT_EQ(one["events"].size(), 1u);
+  EXPECT_EQ(one["events"][0]["src"], "203.0.113.7");
+  const auto bad = Ask(tx, "ada", "show_drops", {"port", "22"});
+  ASSERT_FALSE(Ok(bad));
+  EXPECT_NE(bad.error->hint.find("since <n>s|m|h"), std::string::npos);
+  // Following is the shell's watch, and the refusal says so.
+  const auto follow = Ask(tx, "ada", "show_drops", {"--follow"});
+  ASSERT_FALSE(Ok(follow));
+  EXPECT_NE(follow.error->hint.find("watch show drops"), std::string::npos);
+}
+
+TEST_F(Pipeline, WatchingDropsDeliversWhatIsHeldThenOnlyWhatIsNew) {
+  fd_->Drop("wan", "203.0.113.7");
+  auto& tx = Login();
+  std::mutex mu;
+  std::vector<json> seen;
+  auto sub = tx.Subscribe("drops", [&](const proto::Event& ev) {
+    std::lock_guard<std::mutex> lk(mu);
+    seen.push_back(json::parse(ev.data.begin(), ev.data.end()));
+  });
+  ASSERT_TRUE(sub.has_value()) << sub.error().message;
+  auto wait_for = [&](std::size_t n) {
+    for (int i = 0; i < 80; ++i) {
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        if (seen.size() >= n) return true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return false;
+  };
+  ASSERT_TRUE(wait_for(1));
+  fd_->Drop("lan", "10.9.0.2");
+  ASSERT_TRUE(wait_for(2));
+  (void)tx.Unsubscribe("drops");
+  std::lock_guard<std::mutex> lk(mu);
+  EXPECT_TRUE(seen[0].value("first", false));
+  ASSERT_EQ(seen[0]["events"].size(), 1u);
+  EXPECT_EQ(seen[0]["events"][0]["src"], "203.0.113.7");
+  // The second batch is the new drop and not the old one again.
+  ASSERT_EQ(seen[1]["events"].size(), 1u);
+  EXPECT_EQ(seen[1]["events"][0]["src"], "10.9.0.2");
+  // A quiet second published nothing.
+  EXPECT_EQ(seen.size(), 2u);
 }
 
 }  // namespace

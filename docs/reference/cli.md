@@ -197,7 +197,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 | `show device <device>` | any | reads | Everything known about one device: its lease, its zone, and the connections it currently has open |
 | `show diff` | any | reads | What the open candidate changed in the policy files, against the snapshot `configure` took |
 | `show diff system` | any | reads | The system edits this session has staged, against the system configuration on the box |
-| `show drops` | any | reads | Packets the policy dropped, and the rule that dropped each |
+| `show drops [<filter>...]` | any | reads | Packets the policy dropped, and the rule that dropped each, for zones that record them (`set zone <z> drop-events on`). |
 | `show endpoints` | any | reads | Every endpoint attached at runtime: its identity, zone and attach mode, and whether the running policy's program is on each hook right now -- asked of the kernel. |
 | `show files` | any | reads | List firewall rule files |
 | `show install` | any | reads | What this box has of the deployable set, and what it is missing |
@@ -217,7 +217,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 | `show time` | any | reads | The clock, whether it is synchronised, and whether this board can keep time across a power cut |
 | `show ui users` | admin | reads | The web UI's accounts and their roles |
 | `show version` | any | reads | What software this box is running, both this CLI and the daemon it is talking to. |
-| `show zones` | any | reads | Zones, interfaces, redirect topology, and what each zone allowed and dropped |
+| `show zones [<rate>] [<seconds>]` | any | reads | Zones, interfaces, redirect topology, and what each zone allowed and dropped. |
 
 ### table
 

@@ -12,6 +12,7 @@
 #ifndef INCLUDE_ADAPTERS_FW_VERBS_H_
 #define INCLUDE_ADAPTERS_FW_VERBS_H_
 
+#include <cstdint>
 #include <expected>
 #include <optional>
 #include <string>
@@ -81,6 +82,41 @@ struct Refusal {
 /// declaration and the rule that reads it, as commands.
 auto PickBanTable(const nlohmann::json& tables, const std::string& wanted,
                   bool unban) -> std::expected<BanTarget, Refusal>;
+
+/// What `show drops` was asked to keep.
+struct DropFilter {
+  /// The zone the packet was dropped in; empty for any.
+  std::string zone;
+  /// The source address, or a prefix it is in; empty for any.
+  std::string source;
+  /// Only events of the last this many seconds; 0 for all held.
+  std::int64_t since_s = 0;
+  /// `follow` was asked for, which is `watch show drops`.
+  bool follow = false;
+
+  auto Empty() const -> bool {
+    return zone.empty() && source.empty() && since_s == 0;
+  }
+};
+
+/// `show drops [zone <z>] [source <address|cidr>] [since <n>s|m|h]
+/// [follow]`.
+auto ParseDropFilter(const std::vector<std::string>& words)
+    -> std::expected<DropFilter, std::string>;
+
+/// fd's drops reply with only the events `filter` keeps, and a
+/// `filter` object beside them: `{text, matched, held}`.
+/// @param now_ns Wall clock, for `since`.
+auto FilterDrops(nlohmann::json reply, const DropFilter& filter,
+                 std::int64_t now_ns) -> nlohmann::json;
+
+/// fd's zones reply (the second of two samples) with a `rate` object
+/// in the `stats` of every zone that counts: `{allowed_pps,
+/// dropped_pps, allowed_bps, dropped_bps, seconds}`, from the
+/// difference to `first`. A zone whose counters went backwards (a
+/// reload between the samples) gets no rate, not a negative one.
+auto ZoneRates(const nlohmann::json& first, nlohmann::json second,
+               double seconds) -> nlohmann::json;
 
 }  // namespace einheit::adapters::fw
 

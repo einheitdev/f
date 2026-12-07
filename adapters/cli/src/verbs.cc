@@ -282,4 +282,234 @@ auto PickBanTable(const json& tables, const std::string& wanted,
       std::format("{} <address> {}", verb, fit.front().table)});
 }
 
+auto ParseDropFilter(const std::vector<std::string>& words)
+    -> std::expected<DropFilter, std::string> {
+  DropFilter f;
+  for (std::size_t i = 0; i < words.size(); ++i) {
+    const auto& w = words[i];
+    if (w == "follow" || w == "--follow" || w == "-f") {
+      f.follow = true;
+      continue;
+    }
+    if (w != "zone" && w != "source" && w != "since") {
+      return std::unexpected(std::format(
+          "'{}' is not a filter. Drops are filtered by `zone <name>`, "
+          "`source <address or prefix>` and `since <n>s|m|h`",
+          w));
+    }
+    if (i + 1 >= words.size()) {
+      return std::unexpected(std::format("`{}` needs a value", w));
+    }
+    const auto& v = words[++i];
+    if (w == "zone") {
+      f.zone = v;
+    } else if (w == "source") {
+      // An address, or address/prefix, of either family.
+      const auto slash = v.find('/');
+      const auto addr = v.substr(0, slash);
+      const bool v6 = addr.find(':') != std::string::npos;
+      bool ok = !addr.empty() &&
+                addr.find_first_not_of(v6 ? "0123456789abcdefABCDEF:."
+                                          : "0123456789.") ==
+                    std::string::npos;
+      if (ok && slash != std::string::npos) {
+        const auto bits = Number(v.substr(slash + 1));
+        ok = bits && *bits >= 0 && *bits <= (v6 ? 128 : 32);
+      }
+      if (!ok) {
+        return std::unexpected(std::format(
+            "'{}' is not an address or a prefix (203.0.113.7, "
+            "203.0.113.0/24)",
+            v));
+      }
+      f.source = v;
+    } else {
+      std::int64_t unit = 1;
+      std::string digits = v;
+      if (!v.empty() && (v.back() == 's' || v.back() == 'm' ||
+                         v.back() == 'h')) {
+        unit = v.back() == 's' ? 1 : v.back() == 'm' ? 60 : 3600;
+        digits.pop_back();
+      }
+      const auto n = Number(digits);
+      if (!n || *n < 1) {
+        return std::unexpected(std::format(
+            "'{}' is not a time span: 30s, 10m or 2h", v));
+      }
+      f.since_s = *n * unit;
+    }
+  }
+  return f;
+}
+
+namespace {
+
+/// The bytes of an address literal, or nothing: 4 for IPv4, 16 for
+/// IPv6 without `::` shorthand beyond one run.
+auto AddressBytes(const std::string& text)
+    -> std::optional<std::vector<std::uint8_t>> {
+  std::vector<std::uint8_t> out;
+  if (text.find(':') == std::string::npos) {
+    std::size_t at = 0;
+    for (int part = 0; part < 4; ++part) {
+      const auto dot = text.find('.', at);
+      const auto n = Number(text.substr(
+          at, dot == std::string::npos ? std::string::npos : dot - at));
+      if (!n || *n < 0 || *n > 255) return std::nullopt;
+      out.push_back(static_cast<std::uint8_t>(*n));
+      if (dot == std::string::npos) {
+        return part == 3 ? std::optional(out) : std::nullopt;
+      }
+      at = dot + 1;
+    }
+    return std::nullopt;
+  }
+  std::vector<std::uint16_t> head;
+  std::vector<std::uint16_t> tail;
+  bool gap = false;
+  std::size_t at = 0;
+  if (text.starts_with("::")) {
+    gap = true;
+    at = 2;
+  }
+  while (at < text.size()) {
+    auto colon = text.find(':', at);
+    const auto group = text.substr(
+        at, colon == std::string::npos ? std::string::npos : colon - at);
+    if (group.empty() || group.size() > 4) return std::nullopt;
+    std::uint16_t v = 0;
+    const auto r = std::from_chars(group.data(),
+                                   group.data() + group.size(), v, 16);
+    if (r.ec != std::errc() || r.ptr != group.data() + group.size()) {
+      return std::nullopt;
+    }
+    (gap ? tail : head).push_back(v);
+    if (colon == std::string::npos) break;
+    at = colon + 1;
+    if (at < text.size() && text[at] == ':') {
+      if (gap) return std::nullopt;
+      gap = true;
+      ++at;
+    }
+  }
+  if (head.size() + tail.size() > 8 ||
+      (!gap && head.size() + tail.size() != 8)) {
+    return std::nullopt;
+  }
+  std::vector<std::uint16_t> groups = head;
+  groups.resize(8 - tail.size(), 0);
+  groups.insert(groups.end(), tail.begin(), tail.end());
+  for (const auto g : groups) {
+    out.push_back(static_cast<std::uint8_t>(g >> 8));
+    out.push_back(static_cast<std::uint8_t>(g & 0xff));
+  }
+  return out;
+}
+
+/// Whether `address` is `spec`, or inside it when `spec` is a prefix.
+auto AddressMatches(const std::string& address, const std::string& spec)
+    -> bool {
+  const auto slash = spec.find('/');
+  const auto want = AddressBytes(spec.substr(0, slash));
+  const auto have = AddressBytes(address);
+  if (!want || !have || want->size() != have->size()) return false;
+  int bits = static_cast<int>(want->size()) * 8;
+  if (slash != std::string::npos) {
+    bits = Number(spec.substr(slash + 1)).value_or(bits);
+  }
+  for (std::size_t i = 0; i < want->size() && bits > 0; ++i, bits -= 8) {
+    const std::uint8_t mask =
+        bits >= 8 ? 0xff : static_cast<std::uint8_t>(0xff << (8 - bits));
+    if (((*want)[i] & mask) != ((*have)[i] & mask)) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+auto FilterDrops(json reply, const DropFilter& filter, std::int64_t now_ns)
+    -> json {
+  if (!reply.is_object() || filter.Empty()) return reply;
+  const auto events = reply.value("events", json::array());
+  json kept = json::array();
+  for (const auto& ev : events) {
+    if (!filter.zone.empty() &&
+        ev.value("zone", std::string()) != filter.zone) {
+      continue;
+    }
+    if (!filter.source.empty() &&
+        !AddressMatches(ev.value("src", std::string()), filter.source)) {
+      continue;
+    }
+    if (filter.since_s > 0 &&
+        ev.value("time_ns", std::int64_t{0}) <
+            now_ns - filter.since_s * 1'000'000'000) {
+      continue;
+    }
+    kept.push_back(ev);
+  }
+  std::string text;
+  auto add = [&](const std::string& part) {
+    text += (text.empty() ? "" : ", ") + part;
+  };
+  if (!filter.zone.empty()) add("zone " + filter.zone);
+  if (!filter.source.empty()) add("source " + filter.source);
+  if (filter.since_s > 0) {
+    add(filter.since_s % 3600 == 0
+            ? std::format("the last {} h", filter.since_s / 3600)
+        : filter.since_s % 60 == 0
+            ? std::format("the last {} min", filter.since_s / 60)
+            : std::format("the last {} s", filter.since_s));
+  }
+  reply["filter"] = {{"text", text},
+                     {"matched", kept.size()},
+                     {"held", events.size()}};
+  reply["events"] = std::move(kept);
+  return reply;
+}
+
+auto ZoneRates(const json& first, json second, double seconds) -> json {
+  if (!second.is_array() || !first.is_array() || seconds <= 0) {
+    return second;
+  }
+  for (auto& z : second) {
+    if (!z.is_object() || !z.contains("stats") ||
+        !z["stats"].is_object() || !z["stats"].value("enabled", false)) {
+      continue;
+    }
+    const json* before = nullptr;
+    for (const auto& f : first) {
+      if (f.is_object() && f.value("zone", std::string()) ==
+                               z.value("zone", std::string())) {
+        before = &f;
+      }
+    }
+    if (before == nullptr || !before->contains("stats") ||
+        !(*before)["stats"].is_object()) {
+      continue;
+    }
+    json rate = {{"seconds", seconds}};
+    bool ok = true;
+    for (const char* name : {"allowed", "dropped"}) {
+      for (const char* unit : {"packets", "bytes"}) {
+        const auto now = z["stats"].value(name, json::object())
+                             .value(unit, std::uint64_t{0});
+        const auto was = (*before)["stats"]
+                             .value(name, json::object())
+                             .value(unit, std::uint64_t{0});
+        if (now < was) {
+          ok = false;
+          continue;
+        }
+        const double per_s = static_cast<double>(now - was) / seconds;
+        rate[std::format("{}_{}", name,
+                         std::string(unit) == "packets" ? "pps" : "bps")] =
+            std::string(unit) == "packets" ? per_s : per_s * 8.0;
+      }
+    }
+    if (ok) z["stats"]["rate"] = std::move(rate);
+  }
+  return second;
+}
+
 }  // namespace einheit::adapters::fw

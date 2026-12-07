@@ -667,6 +667,8 @@ auto VerdictCell(const json& stats, const char* name) -> std::string {
   return std::format("{} ({}B)", packets, FormatBytes(bytes));
 }
 
+auto Prose(Renderer& renderer) -> std::ostream&;
+
 auto RenderShowZones(const Response& resp,
                      Renderer& renderer) -> void {
   auto j = ParseData(resp);
@@ -696,9 +698,23 @@ auto RenderShowZones(const Response& resp,
   AddColumn(t, "MODE", Align::Left, Priority::Medium);
   AddColumn(t, "REDIRECTS TO", Align::Left, Priority::Medium);
   AddColumn(t, "MASQ", Align::Left, Priority::Medium);
+  // `show zones rate`: what the counters did between two readings.
+  bool rated = false;
+  double over = 0;
+  for (const auto& z : j) {
+    if (z.is_object() && z.contains("stats") && z["stats"].is_object() &&
+        z["stats"].contains("rate")) {
+      rated = true;
+      over = z["stats"]["rate"].value("seconds", 0.0);
+    }
+  }
   if (counted) {
     AddColumn(t, "ALLOWED", Align::Right, Priority::High);
     AddColumn(t, "DROPPED", Align::Right, Priority::High);
+  }
+  if (rated) {
+    AddColumn(t, "ALLOWED/S", Align::Right, Priority::High);
+    AddColumn(t, "DROPPED/S", Align::Right, Priority::High);
   }
   for (const auto& z : j) {
     auto ifaces = JoinStrings(z.value("interfaces",
@@ -734,9 +750,31 @@ auto RenderShowZones(const Response& resp,
       row.push_back(on ? Cell{VerdictCell(stats, "dropped")}
                        : Cell{"-", Semantic::Dim});
     }
+    if (rated) {
+      const json stats = z.value("stats", json::object());
+      const bool has = stats.is_object() && stats.contains("rate");
+      auto cell = [&](const char* what) {
+        if (!has) return Cell{"-", Semantic::Dim};
+        const auto& r = stats["rate"];
+        return Cell{std::format(
+            "{:.0f} pkt/s ({}bit/s)",
+            r.value(std::string(what) + "_pps", 0.0),
+            FormatBytes(static_cast<std::uint64_t>(
+                r.value(std::string(what) + "_bps", 0.0))))};
+      };
+      row.push_back(cell("allowed"));
+      row.push_back(cell("dropped"));
+    }
     AddRow(t, row);
   }
   RenderFormatted(t, renderer);
+  if (rated) {
+    Prose(renderer) << std::format(
+        "rates are the difference between two readings {:.1f} s apart; "
+        "`-` is a zone that does not count (`set zone <z> stats on`) "
+        "or whose counters restarted in between\n",
+        over);
+  }
 }
 
 /// Where prose goes; defined below, beside the rule it follows.
@@ -765,8 +803,15 @@ auto DropAddress(const json& ev, const char* addr, const char* port)
                                     : std::format("{}:{}", a, p);
 }
 
+auto RenderDropsBody(const json& j, Renderer& renderer) -> void;
+
 auto RenderShowDrops(const Response& resp, Renderer& renderer) -> void {
-  auto j = ParseData(resp);
+  RenderDropsBody(ParseData(resp), renderer);
+}
+
+/// The drops table and the tally under it: for `show drops`, and for
+/// each batch `watch show drops` is sent.
+auto RenderDropsBody(const json& j, Renderer& renderer) -> void {
   auto& out = Prose(renderer);
   if (!j.is_object()) {
     out << "fd answered with something that is not a drops report\n";
@@ -786,10 +831,20 @@ auto RenderShowDrops(const Response& resp, Renderer& renderer) -> void {
            "drop:\n  zone wan = [wan0] { drop_events = on }\n";
     return;
   }
+  // What was asked for, before what was found: an empty table under
+  // a filter is not an empty box.
+  if (j.contains("filter") && j["filter"].is_object()) {
+    const auto& f = j["filter"];
+    out << std::format("{} of the {} drops fd holds match {}\n",
+                       f.value("matched", 0), f.value("held", 0),
+                       f.value("text", std::string()));
+  }
   if (events.empty()) {
     Table t;
     AddColumn(t, "DROPS");
-    AddRow(t, {Cell{"no drops recorded", Semantic::Dim}});
+    AddRow(t, {Cell{j.contains("filter") ? "no drop matches"
+                                         : "no drops recorded",
+                    Semantic::Dim}});
     RenderFormatted(t, renderer);
   } else {
     Table t;
@@ -4089,12 +4144,8 @@ class FwAdapter final : public cli::ProductAdapter {
              "Daemon status, uptime, attach state"),
         Show("interfaces", "show_interfaces",
              "Network interfaces, addresses, counters"),
-        Show("zones", "show_zones",
-             "Zones, interfaces, redirect topology, and what each "
-             "zone allowed and dropped"),
-        Show("drops", "show_drops",
-             "Packets the policy dropped, and the rule that dropped "
-             "each"),
+        MakeShowZones(),
+        MakeShowDrops(),
         Show("nat", "show_nat",
              "Active NAT translations and masquerade source"),
         Show("conntrack", "show_conntrack",
@@ -4485,16 +4536,35 @@ class FwAdapter final : public cli::ProductAdapter {
   auto EventTopicsFor(const CommandSpec& cmd) const
       -> std::vector<std::string> override {
     if (cmd.wire_command == "show_leases") return {"leases"};
+    if (cmd.wire_command == "show_drops") return {"drops"};
     return {};
   }
 
   auto RenderEvent(const std::string& topic, const Event& event,
                    Renderer& renderer) const -> void override {
-    if (topic != "leases") return;
+    if (topic != "leases" && topic != "drops") return;
     json j;
     try {
       j = json::parse(event.data.begin(), event.data.end());
     } catch (...) {
+      return;
+    }
+    if (topic == "drops") {
+      if (j.contains("error")) {
+        Prose(renderer) << std::format(
+            "fd did not answer ({}), so there is nothing to follow "
+            "yet; this keeps asking once a second\n",
+            j.value("error", std::string("?")));
+        return;
+      }
+      if (j.value("first", false) &&
+          j.value("events", json::array()).empty() &&
+          j.value("enabled", false)) {
+        Prose(renderer) << "no drops recorded yet; new ones appear "
+                           "here as they happen (Ctrl-C ends)\n";
+        return;
+      }
+      RenderDropsBody(j, renderer);
       return;
     }
     auto& out = renderer.Out();
@@ -4987,6 +5057,45 @@ class FwAdapter final : public cli::ProductAdapter {
              "against the policy files as they are on disk: inside "
              "`configure`, the candidate. What the console's Test "
              "runs, and what a commit runs before it applies.";
+    return c;
+  }
+
+  static auto MakeShowZones() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show zones";
+    c.wire_command = "show_zones";
+    c.help = "Zones, interfaces, redirect topology, and what each "
+             "zone allowed and dropped. `show zones rate [seconds]` "
+             "reads the counters twice, that many seconds apart (2 "
+             "when left out), and adds what each zone allowed and "
+             "dropped per second; a zone counts when its declaration "
+             "says `stats = on` (`set zone <z> stats on`).";
+    c.args = {
+        {.name = "rate",
+         .help = "The word rate, to measure per-second rates",
+         .required = false},
+        {.name = "seconds",
+         .help = "How long to measure, 1 to 60; 2 when left out",
+         .required = false},
+    };
+    return c;
+  }
+
+  static auto MakeShowDrops() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show drops";
+    c.wire_command = "show_drops";
+    c.help = "Packets the policy dropped, and the rule that dropped "
+             "each, for zones that record them (`set zone <z> "
+             "drop-events on`). Filters: `zone <name>`, `source "
+             "<address or prefix>`, `since <n>s|m|h`, in any "
+             "combination, over the 2048 events fd holds. `watch show "
+             "drops` follows new drops as they happen.";
+    c.args = {{.name = "filter",
+               .help = "zone <name>, source <address|prefix>, since "
+                       "<n>s|m|h",
+               .required = false}};
+    c.variadic = true;
     return c;
   }
 

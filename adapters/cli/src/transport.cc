@@ -814,13 +814,10 @@ class FLocalTransport final
       return HandleNoReservation(req);
     }
     if (req.command == "show_zones") {
-      return FdQuery(req.id, fd_cmd::kGetZones);
+      return HandleShowZones(req);
     }
     if (req.command == "show_drops") {
-      // The most recent drop events fd holds, and the tally beside
-      // them. fd keeps 2048; a screen wants the last few dozen.
-      return FdQuery(req.id, fd_cmd::kGetDropEvents,
-                     R"({"since": 0, "max": 2048})");
+      return HandleShowDrops(req);
     }
     if (req.command == "show_nat") {
       return FdQuery(req.id, fd_cmd::kGetNat);
@@ -1110,6 +1107,81 @@ class FLocalTransport final
                    "Unknown command: " + req.command);
   }
 
+  /// `show zones [rate [seconds]]`. With `rate`, two readings of the
+  /// verdict counters that many seconds apart (2 unless said, at most
+  /// 60), and the difference as packets and bits a second.
+  auto HandleShowZones(const proto::Request& req) -> proto::Response {
+    if (req.args.empty()) return FdQuery(req.id, fd_cmd::kGetZones);
+    int seconds = 2;
+    if (req.args[0] != "rate" || req.args.size() > 2 ||
+        (req.args.size() == 2 &&
+         ((seconds = std::atoi(req.args[1].c_str())) < 1 ||
+          seconds > 60))) {
+      return MakeErr(req.id, "bad_argument",
+          std::format("unexpected '{}'", req.args.back()),
+          "show zones, or show zones rate [seconds] (1 to 60; 2 when "
+          "left out)");
+    }
+    if (auto err = RequireFd(req.id)) return *err;
+    auto first = AskFd(fd_cmd::kGetZones);
+    if (!first.ok) return MakeErr(req.id, "fd_error", first.error);
+    const auto t0 = std::chrono::steady_clock::now();
+    std::this_thread::sleep_for(std::chrono::seconds(seconds));
+    auto second = AskFd(fd_cmd::kGetZones);
+    if (!second.ok) return MakeErr(req.id, "fd_error", second.error);
+    const double took = std::chrono::duration<double>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+    auto rated = ZoneRates(first.body, second.body, took);
+    bool any = false;
+    if (rated.is_array()) {
+      for (const auto& z : rated) {
+        any = any || (z.is_object() && z.contains("stats") &&
+                      z["stats"].is_object() &&
+                      z["stats"].contains("rate"));
+      }
+    }
+    if (!any) {
+      return MakeErr(req.id, "no_stats",
+          "no zone of the running policy counts what it allows and "
+          "drops (or the policy was reloaded while this measured), so "
+          "there is no rate to show",
+          "`set zone <zone> stats on` makes a zone count; `show "
+          "interfaces` has the kernel's own per-port counters");
+    }
+    return MakeOk(req.id, rated);
+  }
+
+  /// `show drops [zone <z>] [source <address|cidr>] [since <n>s|m|h]`:
+  /// the drop events fd holds (it keeps 2048), filtered here.
+  auto HandleShowDrops(const proto::Request& req) -> proto::Response {
+    auto filter = ParseDropFilter(req.args);
+    if (!filter) {
+      return MakeErr(req.id, "bad_argument", filter.error(),
+          "show drops [zone <name>] [source <address|prefix>] [since "
+          "<n>s|m|h]");
+    }
+    if (filter->follow) {
+      // One request gets one answer; following is the shell's `watch`.
+      return MakeErr(req.id, "use_watch",
+          "`show drops` prints what fd holds and returns; it does not "
+          "stay open",
+          "to follow drops as they happen: `watch show drops` (Ctrl-C "
+          "ends it). Filters apply to `show drops` only");
+    }
+    auto resp = FdQuery(req.id, fd_cmd::kGetDropEvents,
+                        R"({"since": 0, "max": 2048})");
+    if (resp.status != proto::ResponseStatus::Ok || filter->Empty()) {
+      return resp;
+    }
+    auto body = json::parse(std::string(resp.data.begin(), resp.data.end()),
+                            nullptr, false);
+    if (!body.is_object()) return resp;
+    return MakeOk(req.id,
+                  FilterDrops(std::move(body), *filter,
+                              NowSeconds() * 1'000'000'000));
+  }
+
   /// Subscribe to an event topic.
   ///
   /// This used to return success for anything and then deliver
@@ -1118,32 +1190,38 @@ class FLocalTransport final
   auto Subscribe(const std::string& topic_prefix,
                  cli::transport::EventCallback cb)
       -> std::expected<void, Error_t> override {
-    if (topic_prefix != kLeaseTopic) {
+    if (topic_prefix != kLeaseTopic && topic_prefix != kDropTopic) {
       return std::unexpected(Error_t{
           cli::transport::TransportError::InvalidState,
           std::format(
-              "nothing on this box publishes '{}'; the only live "
-              "topic is '{}'",
-              topic_prefix, kLeaseTopic)});
+              "nothing on this box publishes '{}'; the live topics "
+              "are '{}' and '{}'",
+              topic_prefix, kLeaseTopic, kDropTopic)});
     }
     {
       std::lock_guard<std::mutex> lk(watch_mu_);
       if (watch_thread_.joinable()) {
         return std::unexpected(Error_t{
             cli::transport::TransportError::InvalidState,
-            "already watching leases"});
+            std::format("already watching {}", watch_topic_)});
       }
       watch_stop_ = false;
+      watch_topic_ = topic_prefix;
     }
-    watch_thread_ = std::thread([this, cb = std::move(cb)] {
-      PollLeases(cb);
+    const bool drops = topic_prefix == kDropTopic;
+    watch_thread_ = std::thread([this, drops, cb = std::move(cb)] {
+      if (drops) {
+        PollDrops(cb);
+      } else {
+        PollLeases(cb);
+      }
     });
     return {};
   }
 
   auto Unsubscribe(const std::string& topic_prefix)
       -> std::expected<void, Error_t> override {
-    if (topic_prefix != kLeaseTopic) {
+    if (topic_prefix != kLeaseTopic && topic_prefix != kDropTopic) {
       return std::unexpected(Error_t{
           cli::transport::TransportError::InvalidState,
           std::format("not subscribed to '{}'", topic_prefix)});
@@ -1156,6 +1234,9 @@ class FLocalTransport final
   /// The one topic this transport can actually publish. Named here so
   /// the adapter and the transport agree on the spelling.
   static constexpr const char* kLeaseTopic = "leases";
+  /// The policy's drop events as they happen: `watch show drops`.
+  static constexpr const char* kDropTopic = "drops";
+  std::string watch_topic_;
 
   FLocalConfig cfg_;
   std::unique_ptr<zmq::context_t> zmq_ctx_;
@@ -1230,6 +1311,71 @@ class FLocalTransport final
       first = false;
       if (WaitOrStop()) return;
     }
+  }
+
+  /// Ask fd for the drop events after the last one seen, once a
+  /// second, and publish the new ones. On its own socket: a REQ socket
+  /// belongs to one thread, and the shell's is the main thread's.
+  ///
+  /// The first event carries the last few fd already holds, so a watch
+  /// that starts on a quiet box still shows that it works; after that
+  /// only what is new, and a second with nothing new prints nothing.
+  auto PollDrops(const cli::transport::EventCallback& cb) -> void {
+    std::uint64_t since = 0;
+    bool first = true;
+    for (;;) {
+      json body;
+      try {
+        zmq::context_t ctx(1);
+        zmq::socket_t sock(ctx, zmq::socket_type::req);
+        sock.set(zmq::sockopt::linger, 0);
+        sock.set(zmq::sockopt::sndtimeo, 1000);
+        sock.connect(cfg_.fd_socket);
+        auto reply = SendRawToFd(
+            sock, fd_cmd::kGetDropEvents,
+            json{{"since", since}, {"max", first ? 2048 : 512}}.dump(),
+            1500);
+        body = reply ? json::parse(*reply, nullptr, false)
+                     : json{{"error", reply.error()}};
+      } catch (const zmq::error_t& e) {
+        body = json{{"error", e.what()}};
+      }
+      if (body.is_object() && !body.contains("error")) {
+        auto events = body.value("events", json::array());
+        since = body.value("next", since);
+        if (first && events.size() > 20) {
+          events.erase(events.begin(), events.end() - 20);
+        }
+        if (first || !events.empty()) {
+          body["events"] = std::move(events);
+          body["first"] = first;
+          Publish(cb, kDropTopic, body);
+        }
+        first = false;
+      } else if (first) {
+        // Said once: a watch that shows nothing when fd is down looks
+        // like a quiet network.
+        Publish(cb, kDropTopic,
+                {{"error", body.is_object()
+                               ? body.value("error", std::string("?"))
+                               : std::string("fd sent no JSON")}});
+        first = false;
+      }
+      std::unique_lock<std::mutex> lk(watch_mu_);
+      watch_cv_.wait_for(lk, std::chrono::seconds(1),
+                         [this] { return watch_stop_; });
+      if (watch_stop_) return;
+    }
+  }
+
+  auto Publish(const cli::transport::EventCallback& cb, const char* topic,
+               const json& body) -> void {
+    proto::Event ev;
+    ev.topic = topic;
+    ev.timestamp = Rfc3339(NowSeconds());
+    auto text = body.dump();
+    ev.data.assign(text.begin(), text.end());
+    cb(ev);
   }
 
   /// Sleep for the poll interval. Returns true when asked to stop, so
