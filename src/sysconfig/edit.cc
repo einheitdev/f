@@ -1166,6 +1166,63 @@ auto ClearLogRemote(std::string_view document,
   return Join(lines);
 }
 
+auto ClearVlan(std::string_view document, const std::string& iface)
+    -> std::expected<std::string, std::string> {
+  auto before = Reparse(std::string(document));
+  if (!before) return std::unexpected(before.error());
+  const Interface* found = nullptr;
+  std::string vlans;
+  for (const auto& i : before->interfaces) {
+    if (i.name == iface) found = &i;
+    if (i.vlan != 0) vlans += (vlans.empty() ? "" : ", ") + i.name;
+  }
+  if (found == nullptr) {
+    return std::unexpected(std::format(
+        "'{}' is not declared in the system configuration{}. Nothing "
+        "was changed",
+        iface,
+        vlans.empty() ? std::string(", which declares no VLAN")
+                      : " (its VLANs are " + vlans + ")"));
+  }
+  if (found->vlan == 0) {
+    return std::unexpected(std::format(
+        "'{}' is a port, not a VLAN sub-interface, and this verb "
+        "removes VLANs only. Nothing was changed. To take the port out "
+        "of use: `no interface zone {}` and `no address {}`",
+        iface, iface, iface));
+  }
+  auto lines = SplitLines(document);
+  auto ifaces = FindTopLevelKey(lines, "interfaces");
+  if (ifaces == std::string::npos) {
+    return std::unexpected(
+        "the system configuration declares no interfaces");
+  }
+  auto [begin, end] = BlockRange(lines, ifaces);
+  auto entry = FindChildKey(lines, begin, end, iface);
+  if (entry == std::string::npos) {
+    return std::unexpected(std::format(
+        "'{}' is declared in a form this verb cannot edit; change the "
+        "file and `apply system confirmed`",
+        iface));
+  }
+  auto [body_begin, body_end] = BlockRange(lines, entry);
+  (void)body_begin;
+  // The comment directly above the entry is about the entry.
+  std::size_t first = entry;
+  while (first > begin) {
+    const auto& above = lines[first - 1];
+    const auto n = Indent(above);
+    if (n >= above.size() || above[n] != '#') break;
+    --first;
+  }
+  lines.erase(lines.begin() + static_cast<long>(first),
+              lines.begin() + static_cast<long>(body_end));
+  auto text = Join(lines);
+  auto after = Reparse(text);
+  if (!after) return std::unexpected(after.error());
+  return text;
+}
+
 auto SetVlan(std::string_view document, const std::string& iface,
              const std::string& parent, int vid)
     -> std::expected<std::string, std::string> {

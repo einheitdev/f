@@ -4195,6 +4195,7 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeSetNtp(),
         MakeSetRoute(),
         MakeSetVlan(),
+        MakeNoVlan(),
         MakeSetLogRemote(),
         MakeNoLogRemote(),
         MakeNoRoute(),
@@ -4370,7 +4371,7 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "log_remote_set" ||
                wc == "log_remote_delete") {
       RenderLogRemote(response, renderer);
-    } else if (wc == "vlan_set") {
+    } else if (wc == "vlan_set" || wc == "vlan_delete") {
       RenderIfaceConfig(response, renderer);
     } else if (wc == "route_set" || wc == "route_delete") {
       RenderRouteEdit(response, renderer);
@@ -5604,6 +5605,23 @@ class FwAdapter final : public cli::ProductAdapter {
     c.role = RoleGate::OperatorOrAdmin;
     c.args = {{.name = "host",
                .help = "the collector to stop sending to",
+               .required = true}};
+    return c;
+  }
+
+  static auto MakeNoVlan() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no vlan";
+    c.wire_command = "vlan_delete";
+    c.help = "Remove an 802.1Q subinterface from the system "
+             "configuration: its entry, its address and its place in a "
+             "zone. Refused for a port that is not a VLAN. A service "
+             "bound to a zone the VLAN was the only member of is named "
+             "by the validator, and nothing is applied until it is "
+             "dealt with.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {{.name = "name",
+               .help = "The subinterface, e.g. lan0.30",
                .required = true}};
     return c;
   }

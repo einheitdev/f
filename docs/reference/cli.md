@@ -6,7 +6,7 @@
 
 The **role** is the least one that may run the command: `any` caller, an `operator`, or an `admin` (root, or the `f-operator` / `f-admin` groups). **Goes through** says how the command relates to the change pipeline (candidate, check, test, apply with a confirm window, confirm or revert), which the notes below describe.
 
-106 commands, and 26 of the shell's own.
+107 commands, and 26 of the shell's own.
 
 ## Commands
 
@@ -127,6 +127,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 | `no table <name>` | operator | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Delete a table's declaration from the policy. |
 | `no timezone` | admin | system: staged in `configure`; outside it, applied with a confirm window | Stop managing the timezone. |
 | `no ui user <name>` | admin | immediate, not through the pipeline | Remove a web UI account. |
+| `no vlan <name>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Remove an 802.1Q subinterface from the system configuration: its entry, its address and its place in a zone. |
 | `no zone <name> [<what>...]` | operator | system (the zone, its stance) or policy (`interfaces`, `drop-events`, `stats`, `policy`): each its own candidate and window | Remove a zone from the system configuration. |
 
 ### reload

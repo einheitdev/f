@@ -1225,4 +1225,27 @@ TEST_F(Pipeline, ABanIsAnEntryNowAndNoPolicyChange) {
             std::string::npos);
 }
 
+TEST_F(Pipeline, AVlanIsRemovedThroughTheSystemCandidate) {
+  StartConfd();
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  const auto made =
+      Ask(tx, "ada", "vlan_set", {"v30", "parent", "lo", "id", "30"});
+  ASSERT_TRUE(Ok(made)) << Why(made);
+  EXPECT_NE(Body(Ask(tx, "ada", "show_diff_system"))["diff"]
+                .get<std::string>()
+                .find("v30"),
+            std::string::npos);
+  const auto port = Ask(tx, "ada", "vlan_delete", {"lo"});
+  ASSERT_FALSE(Ok(port));
+  EXPECT_NE(port.error->message.find("is a port, not a VLAN"),
+            std::string::npos);
+  const auto gone = Ask(tx, "ada", "vlan_delete", {"v30"});
+  ASSERT_TRUE(Ok(gone)) << Why(gone);
+  EXPECT_TRUE(Body(gone).value("staged", false));
+  // Made and removed: the candidate is the box again.
+  EXPECT_EQ(Body(Ask(tx, "ada", "show_diff_system"))["diff"], "no changes");
+  EXPECT_EQ(ReadText(System()), kSystem);
+}
+
 }  // namespace

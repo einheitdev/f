@@ -1013,6 +1013,9 @@ class FLocalTransport final
     if (req.command == "route_set") {
       return HandleRouteSet(req);
     }
+    if (req.command == "vlan_delete") {
+      return HandleVlanDelete(req);
+    }
     if (req.command == "vlan_set") {
       return HandleVlanSet(req);
     }
@@ -5648,6 +5651,31 @@ class FLocalTransport final
         {"interface", name},
         {"parent", parent},
         {"vlan", std::stoi(id)},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    return MakeOk(req.id, j);
+  }
+
+  /// `no vlan <name>`: remove an 802.1Q subinterface.
+  auto HandleVlanDelete(const proto::Request& req) -> proto::Response {
+    if (req.args.size() != 1) {
+      return MakeErr(req.id, "missing_args", "Usage: no vlan <name>",
+                     "`show system` lists the interfaces and which are "
+                     "VLANs");
+    }
+    const auto& name = req.args[0];
+    auto edited = sc::ClearVlan(SystemDocument(), name);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error(),
+                     "`show system` lists the interfaces and which are "
+                     "VLANs");
+    }
+    json j = {
+        {"interface", name},
+        {"action", "remove vlan"},
         {"config", SystemConfigPath()},
     };
     if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
