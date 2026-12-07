@@ -8,6 +8,8 @@ You can edit it directly, and you can edit it with the CLI: `set zone`, `set int
 
 Validate with `einheit-f check system`; every diagnostic code is in [error-codes.md](error-codes.md).
 
+Which parts of this document a box may use at all is decided outside it, in `/etc/f/features.yaml` ([features.md](features.md)). On a box where a feature is off, a key that belongs to it is refused (`FT010`), not ignored: `services.dhcp` with `dhcp` off, `hostname` with `identity` off, and so on. With no features file every key here is available.
+
 ---
 
 ## `addressing`
@@ -30,6 +32,8 @@ Who configures a port's name, addresses, MTU, routes and IPv6 autoconfiguration.
 |---|---|---|
 | `f` | generates `10-f-<iface>.link` and `.network` (name pinning, address, gateway, routes, VLANs, the IPv6 stance's sysctls) and reloads networkd when they change | nothing |
 | `external` | puts the port in its zone, attaches the firewall to it, and binds zone services to it | write any networkd unit for it (not even the empty "unconfigured" one), change its address, MTU or routes, set its IPv6 sysctls, or run `networkctl` for it |
+
+`addressing` is this document's statement, and the document can be edited. The [`interfaces` feature](features.md#features-and-addressing) is the gate above it: on a box where it is off, every port must be `external`, and a document that says `f` for one, or does not say, is refused (`FT011`).
 
 It can be set at top level, where it is the default for every interface, and on an interface, where it overrides that default. Both levels exist because the common cloud VM needs one line for all of its ports, and a VM that also serves DHCP on a lab port needs f to own that one port while cloud-init owns the uplink.
 

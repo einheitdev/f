@@ -115,6 +115,39 @@ A note for anyone testing this: dnsmasq's private-address test also covers TEST-
 
 ---
 
+## Feature switches: `FT0xx`
+
+Emitted wherever `/etc/f/features.yaml` is read, and by `check system`, `apply system` and `f-confd` when `/etc/f/system.yaml` is held against it. See [features.md](features.md).
+
+```
+error[FT010]: 22:13: system.yaml serves DHCP in zone 'lan' (`services.dhcp`), but DHCP is turned off on this box (/etc/f/features.yaml)
+  hint: remove it from system.yaml, or have `dhcp: on` written to /etc/f/features.yaml by whoever owns this box's shape
+```
+
+### The features document
+
+Any of these turns every feature off until the file is fixed. The line and column are in `features.yaml`, and the message names the file.
+
+| Code | Meaning | Usual fix |
+|---|---|---|
+| `FT001` | The file is not valid YAML, is not a mapping, `features:` is not a mapping, or the file exists and cannot be read. | It is `profile:` and `features:` at top level, mode 0644. |
+| `FT002` | An unknown key at top level, or an unknown feature under `features:`. | Check the spelling against `einheit-f show features`. A feature written at top level (`dhcp: off`) belongs under `features:`. |
+| `FT003` | An unknown profile. | `appliance`, `host` or `kubernetes`. |
+| `FT004` | A feature's value is neither `on` nor `off`. | |
+
+### `system.yaml` against the switches
+
+The line and column are in `system.yaml`. Nothing was applied.
+
+| Code | Meaning | Usual fix |
+|---|---|---|
+| `FT010` | `system.yaml` configures a feature that is off: a `services.dhcp`, `services.dns` or `services.ntp` block, `hostname` or `timezone`, a VLAN, a route, a zone, `logging.remote`. | Remove it from `system.yaml` with an editor (the verb that would remove it is hidden with the feature). If the box should do it after all, the feature is turned on in `features.yaml`, by root. |
+| `FT011` | An interface is addressed by f and `interfaces` is off. | Write `addressing: external` at the top of `system.yaml`, or on that interface. A document that does not say is read as `f`. |
+
+The CLI's own refusal of a command whose feature is off has the error code `feature_off` and the same sentence.
+
+---
+
 ## FWL compiler errors
 
 Emitted by `fwl check`, `fwl compile` and `einheit-f reload firewall`. They are not numbered; they are located and named.
