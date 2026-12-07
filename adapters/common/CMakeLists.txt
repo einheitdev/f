@@ -1,0 +1,26 @@
+# What both clients know about a policy text, with no Crow, no ZMQ and
+# no libbpf behind it: the rule builder's forms and the FWL they are
+# (`policy_builder`), table and zone declarations (`policy_tables`,
+# `policy_zones`), and the diff, check and tests a change goes through
+# before it is applied (`policy_check`).
+#
+# It was the console's alone, and `einheit-f` had a second, smaller
+# vocabulary of its own. One library, linked by both adapters, so a
+# rule written at the console is the rule the CLI writes and a policy
+# one of them refuses is refused by the other.
+add_library(einheit_adapter_fw_policy STATIC
+  src/policy_builder.cc
+  src/policy_check.cc
+  src/policy_tables.cc
+  src/policy_zones.cc
+)
+
+target_include_directories(einheit_adapter_fw_policy PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+target_link_libraries(einheit_adapter_fw_policy PUBLIC
+  libf-policy
+  libf-sha256
+  nlohmann_json::nlohmann_json
+)

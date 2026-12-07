@@ -8,10 +8,7 @@ add_library(einheit_ui_adapter_fw_views STATIC
   src/history.cc
   src/fwl_highlight.cc
   src/console.cc
-  src/policy_builder.cc
   src/policy_change.cc
-  src/policy_tables.cc
-  src/policy_zones.cc
   src/system_change.cc
   src/interfaces_view.cc
 )
@@ -21,6 +18,7 @@ target_include_directories(einheit_ui_adapter_fw_views PUBLIC
 )
 
 target_link_libraries(einheit_ui_adapter_fw_views PUBLIC
+  einheit_adapter_fw_policy
   libf-counters
   libf-rules
   libf-policy

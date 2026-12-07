@@ -13,6 +13,9 @@ add_dependencies(einheit_adapter_fw f-version)
 
 target_link_libraries(einheit_adapter_fw PUBLIC
   einheit_cli
+  # The rule builder, table and zone declarations, and the diff, check
+  # and tests of a change: shared with the console.
+  einheit_adapter_fw_policy
   libf-counters
   libf-rules
   libf-sysconfig

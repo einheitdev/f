@@ -18,8 +18,17 @@
 ///      file, and asks `fd` for a confirmed reload (opcode 17) with
 ///      the window the user chose. From here it is `fd`'s timer.
 ///   5. **Confirm, or revert.** Confirm (opcode 18) keeps it. Revert
-///      now, or the window running out, puts the previous bundle back
-///      in the packet path and the previous text back in the file.
+///      now (opcode 32), or the window running out, puts the previous
+///      bundle back in the packet path and the previous text back in
+///      the file; both are `fd`'s to do, with the text it was handed
+///      at the apply. Extend (opcode 33) moves the deadline.
+///
+/// **One pending change per box.** The window is `fd`'s, and `fd` says
+/// whose it is. A change `einheit-f commit confirmed` opened is taken
+/// up here as the pending change (`foreign: true`) and confirmed,
+/// reverted or extended from the page; one opened here is named, with
+/// its author, by `einheit-f show status` and ended there the same
+/// way.
 ///
 /// **Where it meets the CLI.** `einheit-f`'s candidate is the policy
 /// file itself, edited under a durable lock (`configure` ... `commit`,
@@ -54,15 +63,10 @@
 
 #include <nlohmann/json.hpp>
 
+#include "adapters/fw/policy_check.h"
 #include "adapters/fw/views.h"
 
 namespace einheit::adapters::fw {
-
-/// What a subprocess said.
-struct ToolResult {
-  int rc = -1;
-  std::string out;
-};
 
 /// Who is asking.
 struct Who {
@@ -72,9 +76,6 @@ struct Who {
   /// The address the request came from.
   std::string from;
 };
-
-/// Whether `role` may change anything.
-auto MayChange(std::string_view role) -> bool;
 
 /// The outside world, handed in.
 struct ChangeDeps {
@@ -104,39 +105,6 @@ struct ChangeConfig {
   std::string state_dir = "/var/lib/f/ui";
   std::string fwl = "/usr/bin/fwl";
 };
-
-/// One line of a diff.
-struct DiffRow {
-  /// `ctx`, `add`, `del`, or `gap` for unchanged lines left out.
-  std::string kind;
-  int a = 0;
-  int b = 0;
-  std::string text;
-};
-
-/// A line diff of `a` against `b` with `context` unchanged lines kept
-/// around each change.
-auto DiffLines(std::string_view a, std::string_view b, int context = 3)
-    -> std::vector<DiffRow>;
-
-/// Say which rows of a diff are a line that moved: a removed line whose
-/// text is added again elsewhere, and that addition. Sets `moved` on
-/// every row (true for the pairs, false otherwise); blank lines are
-/// never a move.
-auto MarkMoves(nlohmann::json* rows) -> void;
-
-/// `fwl check`'s output as diagnostics: `{line, col, severity, message,
-/// suggestions: [...]}` per `error: L:C: ...` line. Lines that are not
-/// one are kept as a diagnostic on line 0.
-auto ParseDiagnostics(std::string_view output) -> nlohmann::json;
-
-/// `fwl test`'s output: `{state: pass|fail|none|error, passed, total,
-/// cases: [{file, name, pass, oracles: [{name, result, detail}]}],
-/// raw}`.
-auto ParseTestOutput(int rc, std::string_view output) -> nlohmann::json;
-
-/// Hex SHA-256 of `text`.
-auto Sha256Hex(std::string_view text) -> std::string;
 
 /// The pipeline. Thread-safe.
 class PolicyChanges {
@@ -258,6 +226,7 @@ class PolicyChanges {
       -> std::vector<std::pair<std::string, std::string>>;
   auto HasCandidate(const std::string& user) const -> bool;
   auto EnsureCandidate(const std::string& user) -> bool;
+  auto Tools() const -> PolicyTools;
   auto RunCheck(const std::string& text) const -> nlohmann::json;
   auto RunTest(const std::string& text,
                const std::vector<std::pair<std::string, std::string>>&

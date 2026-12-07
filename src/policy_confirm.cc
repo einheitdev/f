@@ -38,7 +38,7 @@ auto ParseMinutes(std::string_view text) -> std::optional<int> {
   int v = 0;
   const auto* end = text.data() + text.size();
   const auto r = std::from_chars(text.data(), end, v);
-  if (r.ec != std::errc{} || r.ptr != end) return std::nullopt;
+  if (r.ec != std::errc() || r.ptr != end) return std::nullopt;
   return v;
 }
 
