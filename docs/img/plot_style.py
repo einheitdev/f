@@ -92,6 +92,15 @@ NAMED = {
     "netgate": "amber", "pfsense": "amber",
     "reference": "charcoal", "baseline": "taupe",
 }
+# The ways a second run of a series can be told from the first
+# (repeat_style()), the one in use unless a chart says otherwise, and
+# the hatch of "hatch": diagonal, at 45 degrees, six lines to matplotlib's
+# hatch tile, which is 16 px at the charts' 160 dpi and 7 px where the
+# website shows them 700 px wide: a texture there, not stripes.
+REPEATS = ("companion", "hatch", "tint")
+REPEAT = "companion"
+HATCH = "//////"
+HATCH_WIDTH = 0.7
 # What series without a colour of their own take, in order: the
 # palette's next colours after the named ones, up to the neutrals.
 CYCLE = ("purple", "sage", "sand")
@@ -352,11 +361,46 @@ def failure_style(theme):
   return {"color": theme.text, "hatch": "////",
           "edgecolor": theme.surface, "linewidth": 0}
 
-def bars(ax, ys, values, height, colour, theme, **kwargs):
+def repeat_style(colour, theme, how=REPEAT):
+  """How the second run of the series drawn in `colour` is filled.
+
+  Args:
+    colour: The series' own colour in `theme`.
+    theme: The Theme.
+    how: One of REPEATS. "companion": the colour's deeper companion in
+      the palette, a second tone (companion()). "hatch": the colour
+      itself at full strength under a fine diagonal hatch in the
+      surface's colour, so no second tone. "tint": the colour at
+      theme.tint over the surface, flat (tint()).
+
+  Returns:
+    Keyword arguments for bars(), bar() and barh(): "color", and for
+    the hatch "hatch" and "edgecolor" (matplotlib draws a hatch in the
+    edge's colour; its width is apply()'s hatch.linewidth).
+
+  Raises:
+    ValueError: `how` is none of REPEATS.
+  """
+  if how == "companion":
+    return {"color": companion(colour, theme)}
+  if how == "hatch":
+    return {"color": colour, "hatch": HATCH, "edgecolor": theme.surface}
+  if how == "tint":
+    return {"color": tint(colour, theme)}
+  raise ValueError(f"repeat {how!r}: not one of {', '.join(REPEATS)}")
+
+def bars(ax, ys, values, height, colour, theme, repeat=None, **kwargs):
   """Flat horizontal bars in `colour`, with a gap in the surface's
-  colour between neighbours and no outline."""
-  return ax.barh(ys, values, height=height, color=colour,
-                 edgecolor=theme.surface, linewidth=2, **kwargs)
+  colour between neighbours and no outline.
+
+  With `repeat` (one of REPEATS) they are the second run of the series
+  whose colour `colour` is, filled as repeat_style() says.
+  """
+  look = {"color": colour, "edgecolor": theme.surface, "linewidth": 2}
+  if repeat is not None:
+    look.update(repeat_style(colour, theme, repeat))
+  look.update(kwargs)
+  return ax.barh(ys, values, height=height, **look)
 
 def footer(height):
   """The share of a figure `height` inches tall that FOOTER is: where
@@ -436,4 +480,5 @@ def apply(theme):
       "axes.spines.top": False,
       "axes.spines.right": False,
       "axes.spines.left": False,
+      "hatch.linewidth": HATCH_WIDTH,
   })
