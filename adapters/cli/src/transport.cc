@@ -7,6 +7,7 @@
 #include "adapters/fw/policy_builder.h"
 #include "adapters/fw/policy_check.h"
 #include "adapters/fw/policy_tables.h"
+#include "adapters/fw/policy_verdict.h"
 #include "adapters/fw/policy_zones.h"
 #include "adapters/fw/password_prompt.h"
 #include "f/version.h"
@@ -819,6 +820,9 @@ class FLocalTransport final
     if (req.command == "show_drops") {
       return HandleShowDrops(req);
     }
+    if (req.command == "show_verdict") {
+      return HandleShowVerdict(req);
+    }
     if (req.command == "show_nat") {
       return FdQuery(req.id, fd_cmd::kGetNat);
     }
@@ -1150,6 +1154,100 @@ class FLocalTransport final
           "interfaces` has the kernel's own per-port counters");
     }
     return MakeOk(req.id, rated);
+  }
+
+  /// The entries fd holds for every table of the running policy:
+  /// `{<name>: [<entry>, ...]}`. A table fd would not list is left
+  /// out and named in `missed`.
+  auto LiveTables(std::vector<std::string>* missed) -> json {
+    json out = json::object();
+    auto list = AskFd(fd_cmd::kTableList, "");
+    if (!list.ok) return out;
+    for (const auto& row : list.body.value("tables", json::array())) {
+      const auto name = row.value("name", std::string());
+      if (name.empty() || !row.value("loaded", true)) continue;
+      auto one = AskFd(fd_cmd::kTableList, json{{"table", name}}.dump());
+      const json* table = nullptr;
+      if (one.ok && one.body.contains("entries")) {
+        table = &one.body;
+      } else if (one.ok && one.body.contains("tables") &&
+                 one.body["tables"].is_array() &&
+                 !one.body["tables"].empty()) {
+        table = &one.body["tables"][0];
+      }
+      if (table == nullptr || !table->contains("entries")) {
+        missed->push_back(name);
+        continue;
+      }
+      json entries = json::array();
+      for (const auto& e : (*table)["entries"]) {
+        if (!e.is_string()) continue;
+        // `<prefix> <identity>` for a table with a value: the key.
+        const auto text = e.get<std::string>();
+        entries.push_back(text.substr(0, text.find(' ')));
+      }
+      out[name] = std::move(entries);
+    }
+    return out;
+  }
+
+  /// `show verdict <zone> <proto> from <a> to <b>`: what the policy
+  /// does to that packet and which statement decides, by the policy's
+  /// own interpreter on the policy file, with the tables as fd holds
+  /// them now.
+  auto HandleShowVerdict(const proto::Request& req) -> proto::Response {
+    namespace fs = std::filesystem;
+    auto query = ParseVerdictWords(req.args);
+    if (!query) {
+      return MakeErr(req.id, "bad_argument", query.error(),
+                     VerdictUsage());
+    }
+    auto file = FileForZone(query->zone);
+    if (!file) return MakeErr(req.id, "no_such_zone", file.error());
+    const auto source = ReadFile(*file);
+    std::vector<std::string> missed;
+    json tables = json::object();
+    json loaded;
+    const bool fd_up = FdSocketPresent() && FdStatus().has_value();
+    if (fd_up) {
+      tables = LiveTables(&missed);
+      loaded = LoadedPolicy(ListFwFiles(cfg_.fw_source));
+    }
+    std::error_code ec;
+    const auto dir = fs::temp_directory_path(ec) /
+                     std::format("f-verdict-{}", ::getpid());
+    fs::create_directories(dir, ec);
+    const auto pkt = (dir / "packet.pkt").string();
+    if (!WriteFile(pkt, VerdictCase(*query, tables))) {
+      return MakeErr(req.id, "write_failed",
+          std::format("could not write the packet under {}",
+                      dir.string()));
+    }
+    auto [rc, out] =
+        RunSubprocess({cfg_.fwl_path, "interpret", *file, pkt});
+    fs::remove_all(dir, ec);
+    auto verdict = ParseVerdict(out, source);
+    if (rc != 0 || !verdict.value("ok", false)) {
+      return MakeErr(req.id, "interpret_failed",
+          std::format("`{} interpret` did not give a verdict: {}",
+                      cfg_.fwl_path, out.empty() ? "(no output)" : out),
+          "`check` says whether the policy compiles; " + VerdictUsage());
+    }
+    verdict["zone"] = query->zone;
+    verdict["file"] = *file;
+    verdict["packet"] = std::format(
+        "{} {}{} -> {}{}", query->proto, query->src,
+        query->src_port ? ":" + std::to_string(query->src_port) : "",
+        query->dst,
+        query->dst_port ? ":" + std::to_string(query->dst_port) : "");
+    verdict["tables"] = fd_up ? "live" : "empty";
+    verdict["tables_missed"] = missed;
+    verdict["candidate"] = candidate_.active;
+    if (loaded.is_object()) {
+      verdict["drift"] = loaded.value("drift", std::string());
+      verdict["drift_text"] = loaded.value("drift_text", std::string());
+    }
+    return MakeOk(req.id, verdict);
   }
 
   /// `show drops [zone <z>] [source <address|cidr>] [since <n>s|m|h]`:

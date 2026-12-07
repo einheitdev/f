@@ -12,6 +12,7 @@ add_library(einheit_adapter_fw_policy STATIC
   src/policy_builder.cc
   src/policy_check.cc
   src/policy_tables.cc
+  src/policy_verdict.cc
   src/policy_zones.cc
 )
 

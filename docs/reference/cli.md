@@ -6,7 +6,7 @@
 
 The **role** is the least one that may run the command: `any` caller, an `operator`, or an `admin` (root, or the `f-operator` / `f-admin` groups). **Goes through** says how the command relates to the change pipeline (candidate, check, test, apply with a confirm window, confirm or revert), which the notes below describe.
 
-107 commands, and 26 of the shell's own.
+108 commands, and 26 of the shell's own.
 
 ## Commands
 
@@ -216,6 +216,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 | `show tables` | any | reads | Every table the running policy declares: how full it is, whether it can be changed at runtime, and whether it has been since the policy was loaded -- once it has, the policy text alone no longer says what this box enforces. |
 | `show time` | any | reads | The clock, whether it is synchronised, and whether this board can keep time across a power cut |
 | `show ui users` | admin | reads | The web UI's accounts and their roles |
+| `show verdict <zone> <protocol> <ends>...` | any | reads | What the policy does to a packet, and which statement decides: `show verdict wan tcp from 203.0.113.7 to 10.0.0.1:22`. |
 | `show version` | any | reads | What software this box is running, both this CLI and the daemon it is talking to. |
 | `show zones [<rate>] [<seconds>]` | any | reads | Zones, interfaces, redirect topology, and what each zone allowed and dropped. |
 

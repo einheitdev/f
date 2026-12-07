@@ -333,6 +333,32 @@ def e2e(_args):
           rules_text() == sh("cat /etc/f/rules.fw") and
           "denied" not in rules_text(), rules_text())
 
+  print("== looking: a packet's verdict, drops filtered, rates")
+  rc, out = cli("show verdict lan tcp from 10.9.0.2 to 10.9.0.1:22")
+  w.has("an allowed packet names the rule that allows it", out,
+        "allow (XDP_PASS)", "dst_port in [22, 80, 443, 8080]",
+        "first packet of a new connection")
+  rc, out = cli("show verdict lan tcp from 10.9.0.2 to 10.9.0.1:81")
+  w.has("a dropped one names the default", out, "drop (XDP_DROP)",
+        "default drop (line")
+  cli("table add blocked 203.0.113.0/24")
+  rc, out = cli("show verdict wan tcp from 203.0.113.7 to 192.0.2.1:22")
+  w.has("an entry that is in a table now is in the answer", out,
+        "drop (XDP_DROP)", "drop if pkt.src_ip in blocked",
+        "Tables were read from fd")
+  cli("table del blocked 203.0.113.0/24")
+  rc, out = cli("show verdict wan tcp from 203.0.113.7 to 192.0.2.1:22")
+  w.has("and out of it when it is out of the table", out,
+        "allow (XDP_PASS)")
+  sh("ip netns exec lanhost sh -c 'for p in 81 82; do timeout 1 bash -c "
+     "\"echo > /dev/tcp/10.9.0.1/$p\" 2>/dev/null; done; true'")
+  rc, out = cli("show drops zone lan since 1m")
+  w.has("drops are filtered by zone and age", out, "match zone lan",
+        "10.9.0.1:81", "default drop")
+  rc, out = cli("show drops zone wan source 10.9.0.0/24")
+  w.has("a filter that matches nothing says so", out, "0 of the",
+        "no drop matches")
+
   print("== no address removes the address it is given")
   rc, out = cli("no address lan0 10.9.0.99/24")
   w.has("an address that is not there is refused, with what is", out,

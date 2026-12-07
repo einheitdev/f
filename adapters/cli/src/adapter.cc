@@ -4108,6 +4108,76 @@ auto RenderPipeline(const Response& resp, Renderer& renderer) -> void {
   }
 }
 
+/// `show verdict`: the verdict, the statement that decided, and what
+/// the answer does and does not cover.
+auto RenderShowVerdict(const Response& resp, Renderer& renderer) -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  const auto action = j.value("action", std::string("?"));
+  Table t;
+  AddColumn(t, "FIELD", Align::Left, Priority::High);
+  AddColumn(t, "VALUE", Align::Left, Priority::High);
+  auto row = [&](const std::string& f, const std::string& v,
+                 Semantic sem = Semantic::Default) {
+    AddRow(t, {Cell{f, Semantic::Info}, Cell{v, sem}});
+  };
+  row("packet", std::format("{}, arriving in zone {}",
+                            j.value("packet", std::string()),
+                            j.value("zone", std::string())));
+  row("verdict",
+      std::format("{} ({})", action, j.value("datapath", action)),
+      action == "allow"  ? Semantic::Good
+      : action == "drop" ? Semantic::Bad
+                         : Semantic::Info);
+  const auto by = j.value("decided_by", std::string());
+  const int line = j.value("line", 0);
+  if (by == "rule" || by == "default") {
+    row("decided by",
+        std::format("{} (line {} of {})",
+                    j.value("statement", std::string()), line,
+                    j.value("file", std::string())),
+        Semantic::Emphasis);
+  } else if (by == "fallthrough") {
+    row("decided by",
+        "no rule matched and the block has no `default`: it falls "
+        "through",
+        Semantic::Warn);
+  } else {
+    row("decided by", j.value("why", std::string()));
+  }
+  RenderFormatted(t, renderer);
+  auto& out = Prose(renderer);
+  auto say = [&](const std::string& text) {
+    for (const auto& l : Wrap(text, renderer.Caps().width)) out << l << "\n";
+  };
+  // What the answer is an answer about, said every time: an
+  // explanation trusted further than it reaches is worse than none.
+  say("This is the first packet of a new connection. A packet of an "
+      "established one is decided by the policy's `conntrack` rule, "
+      "which this does not model.");
+  if (j.value("tables", std::string()) == "live") {
+    const auto missed = j.value("tables_missed", json::array());
+    say(missed.empty()
+            ? std::string("Tables were read from fd as they are now.")
+            : std::format("Tables were read from fd as they are now, "
+                          "except {} which fd would not list: a rule "
+                          "that reads one of those was judged as if it "
+                          "were empty.",
+                          JoinStrings(missed)));
+  } else {
+    say("fd did not answer, so every table was taken as empty and the "
+        "policy is the file, not what is loaded.");
+  }
+  if (j.value("candidate", false)) {
+    say("A configure session is open: this is the candidate on disk, "
+        "which is not running until it is committed.");
+  } else if (!j.value("drift", std::string()).empty() &&
+             j.value("drift", std::string()) != "match") {
+    say("The policy file is not what is loaded: " +
+        j.value("drift_text", std::string()));
+  }
+}
+
 // -- Adapter class ---------------------------------------------------
 
 class FwAdapter final : public cli::ProductAdapter {
@@ -4146,6 +4216,7 @@ class FwAdapter final : public cli::ProductAdapter {
              "Network interfaces, addresses, counters"),
         MakeShowZones(),
         MakeShowDrops(),
+        MakeShowVerdict(),
         Show("nat", "show_nat",
              "Active NAT translations and masquerade source"),
         Show("conntrack", "show_conntrack",
@@ -4315,6 +4386,8 @@ class FwAdapter final : public cli::ProductAdapter {
       RenderShowZones(response, renderer);
     } else if (wc == "show_drops") {
       RenderShowDrops(response, renderer);
+    } else if (wc == "show_verdict") {
+      RenderShowVerdict(response, renderer);
     } else if (wc == "show_nat") {
       RenderShowNat(response, renderer);
     } else if (wc == "show_conntrack") {
@@ -5095,6 +5168,33 @@ class FwAdapter final : public cli::ProductAdapter {
                .help = "zone <name>, source <address|prefix>, since "
                        "<n>s|m|h",
                .required = false}};
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeShowVerdict() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show verdict";
+    c.wire_command = "show_verdict";
+    c.help = "What the policy does to a packet, and which statement "
+             "decides: `show verdict wan tcp from 203.0.113.7 to "
+             "10.0.0.1:22`. The policy's own interpreter is run on the "
+             "policy file, with the tables as fd holds them now, so a "
+             "ban that is in a table at this moment is in the "
+             "answer.\n\n"
+             "The packet is the first of a new connection; an "
+             "established one is not modelled. Inside `configure` the "
+             "answer is about the candidate. (The shell's own `explain "
+             "<command>` is a different thing: it explains a command.)";
+    c.args = {
+        {.name = "zone", .help = "The zone the packet arrives in",
+         .required = true},
+        {.name = "protocol", .help = "tcp, udp or icmp", .required = true},
+        {.name = "ends",
+         .help = "from <address>[:<port>] to <address>[:<port>]; an "
+                 "IPv6 address with a port is [2001:db8::1]:443",
+         .required = true},
+    };
     c.variadic = true;
     return c;
   }
