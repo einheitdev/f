@@ -1925,6 +1925,9 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     std::string href = std::format("/policy/editor?line={}", r.line);
     std::string where = r.block.empty() ? std::string("declaration")
                                         : r.block;
+    // The same place in columns: whose it is, and which of its lines.
+    std::string zone = where;
+    std::string rule = std::format("line {}", r.line);
     for (const auto& z : view.value("zones", json::array())) {
       if (z.value("zone", "") != r.zone || !r.block.starts_with("@xdp")) {
         continue;
@@ -1934,10 +1937,13 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         href = std::format("/policy/rules?zone={}&select={}", r.zone,
                            row.value("index", 0));
         where = std::format("{} rule {}", r.zone, row.value("index", 0));
+        zone = r.zone;
+        rule = std::format("rule {}", row.value("index", 0));
       }
     }
-    return {{"href", href}, {"where", where}, {"line", r.line},
-            {"text", r.text}, {"writes", r.writes}};
+    return {{"href", href}, {"where", where}, {"zone", zone},
+            {"rule", rule}, {"line", r.line}, {"text", r.text},
+            {"writes", r.writes}};
   }
 
   auto TablesData(const crow::request& req) -> json {
