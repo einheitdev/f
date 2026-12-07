@@ -8,7 +8,7 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 
 ### Changed
 
-- A house style for plots, `docs/img/plot_style.py`, described in `docs/img/README.md`, and the benchmark charts redrawn in it: a fixed palette of sixteen colours with f in the brand red, competitors that each keep their colour from chart to chart (Cilium teal, Calico and kube-proxy steel blue, Netgate amber), a second run of a series in its colour's deeper companion, flat bars without outlines, and the einheit f lockup bottom right in a footer the layout keeps free.
+- A house style for plots, `docs/img/plot_style.py`, described in `docs/img/README.md`, and the benchmark charts redrawn in it: a fixed palette of sixteen colours with f in the brand red, competitors that each keep their colour from chart to chart (Cilium teal, Calico and kube-proxy steel blue, Netgate amber), a second run of a series hatched in the series' own colour, flat bars without outlines, and the einheit f lockup bottom right in a footer the layout keeps free.
 
 ## [0.16.0] - 2026-12-07
 
