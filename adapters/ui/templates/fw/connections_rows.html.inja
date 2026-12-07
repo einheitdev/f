@@ -1,8 +1,8 @@
 {% if length(rows) == 0 %}
 {% include "fw/rows_empty" %}
 {% else %}
-<table class="c-table" data-rows data-rows-keep="connections">
-  <colgroup><col style="width: 62px"><col><col><col style="width: 112px"><col style="width: 88px"><col style="width: 84px"><col style="width: 60px"></colgroup>
+<table class="c-table" style="min-width: 820px" data-rows data-rows-keep="connections">
+  <colgroup><col style="width: 82px"><col><col><col style="width: 142px"><col style="width: 114px"><col style="width: 109px"><col style="width: 80px"></colgroup>
   <thead><tr><th data-sort="text">Proto</th><th data-sort="text">Source</th><th data-sort="text">Destination</th><th data-sort="text">State</th><th data-sort="text">Delivered</th><th class="c-right" data-sort="num">Packets</th><th class="c-right">Idle</th></tr></thead>
   <tbody>
 {% for r in rows %}

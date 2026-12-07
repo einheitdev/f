@@ -1,7 +1,7 @@
 <section class="c-panel c-f9" data-inspector hidden aria-label="Inspector">
   <div class="c-panel-head">
     <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#search"/></svg><span data-inspector-title></span>
-    <span class="c-panel-tools"><button type="button" class="c-btn c-btn-icon" data-inspector-close aria-label="Close the inspector (Esc)" title="Close (Esc)"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg></button></span>
+    <span class="c-panel-actions"><button type="button" class="c-ibtn" data-tip="Close" data-keys="Esc" data-inspector-close aria-label="Close the inspector"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg></button></span>
   </div>
   <div class="c-panel-body" data-inspector-body></div>
 </section>

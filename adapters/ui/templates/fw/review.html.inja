@@ -5,8 +5,8 @@
   <span class="c-title">Review change</span>
   <span class="c-note">{{ file }}: +{{ diff.added }} &#8722;{{ diff.removed }}</span>
   <span class="c-toolbar-right">
-    <a class="c-btn" href="/policy/rules">Back to the builder</a>
-    <a class="c-btn" href="/policy/editor">Back to the editor</a>
+    <a class="c-btn" href="/policy/rules"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg>Back to the builder</a>
+    <a class="c-btn" href="/policy/editor"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg>Back to the editor</a>
   </span>
 </div>
 <div class="c-content" data-post-scope>
@@ -22,7 +22,7 @@
       </section>
 {% if not check.ok %}
       <section class="c-panel" aria-label="Check">
-        <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#alert"/></svg><span>fwl check</span><span class="c-panel-tools">the compiler's own words</span></div>
+        <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#alert"/></svg><span>fwl check</span></div>
         <div class="c-panel-body">
           <ul class="c-list" id="review-diagnostics">
 {% for d in check.diagnostics %}
@@ -45,7 +45,7 @@
         <div class="c-panel-body">
           <form class="c-form" id="apply-form">
 {% if can_apply %}
-            <p class="c-hint">The candidate becomes the policy now. If nobody confirms it within the window, the box puts the previous policy back by itself: a change that cuts you off undoes itself.</p>
+            <p class="c-hint">If nobody confirms within the window, the previous policy comes back by itself. <button type="button" class="c-info c-info-more" popovertarget="apply-about" aria-expanded="false">more</button><span class="c-pop" id="apply-about" popover>The candidate becomes the policy now. If nobody confirms it within the window, the box puts the previous policy back by itself: a change that cuts you off undoes itself.</span></p>
             <label class="c-fld"><span>Revert unless confirmed within</span>
               <select name="minutes"><option value="1">1 minute</option><option value="2">2 minutes</option><option value="5" selected>5 minutes</option><option value="10">10 minutes</option><option value="30">30 minutes</option></select></label>
 {% else %}
@@ -55,10 +55,10 @@
             <div class="c-form-actions">
               <button type="button" class="c-btn c-btn-solid" id="apply-button" data-post="/policy/apply"{% if not can_apply %} disabled{% endif %}><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg>Apply</button>
 {% if stale and may_change %}
-              <button type="button" class="c-btn" data-post="/policy/rebase">Rebase on the policy as it is now</button>
+              <button type="button" class="c-btn" data-post="/policy/rebase"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#revert"/></svg>Rebase on the policy as it is now</button>
 {% endif %}
 {% if may_change and candidate.exists %}
-              <button type="button" class="c-btn c-btn-danger" data-post="/policy/discard" data-confirm="Discard your candidate?" data-confirm-effect="Your candidate and its edits are deleted. The policy that is loaded and the policy file are not touched." data-confirm-ok="Discard" data-confirm-kind="danger">Discard candidate</button>
+              <button type="button" class="c-btn c-btn-danger" data-post="/policy/discard" data-confirm="Discard your candidate?" data-confirm-effect="Your candidate and its edits are deleted. The policy that is loaded and the policy file are not touched." data-confirm-ok="Discard" data-confirm-kind="danger"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg>Discard candidate</button>
 {% endif %}
             </div>
             <div class="c-cli-label">The same from the CLI, after editing {{ file }}</div>
