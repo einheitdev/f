@@ -25,7 +25,7 @@
           <thead><tr><th>When</th><th data-sort="text">Who</th><th data-sort="text">From</th><th data-sort="text">What</th><th>Change</th><th></th></tr></thead>
           <tbody>
 {% for r in rows %}
-            <tr data-item><td>{{ r.when }}</td><td>{{ r.who }}</td><td>{{ r.from }}</td><td><span class="c-pill" data-state="{{ r.state }}">{{ r.action }}</span></td><td title="{{ r.summary }}">{{ r.summary }}</td><td>{% if r.id != "" %}<a href="/policy/changes/{{ r.id }}">open</a>{% endif %}</td></tr>
+            <tr data-item><td>{{ r.when }}</td><td>{{ r.who }}</td><td>{{ r.from }}</td><td><span class="c-word" data-state="{{ r.state }}">{{ r.action }}</span></td><td title="{{ r.summary }}">{{ r.summary }}</td><td>{% if r.id != "" %}<a href="/policy/changes/{{ r.id }}">open</a>{% endif %}</td></tr>
 {% endfor %}
           </tbody>
         </table>

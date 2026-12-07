@@ -36,7 +36,7 @@
       <thead><tr><th data-sort="text">Port</th><th data-sort="text">Zone</th><th data-sort="text">Link</th><th class="c-right" data-sort="num" title="Received, as the kernel counts it">Rx pkt/s</th><th class="c-right" data-sort="num" title="What the port's zone allowed, per second: its program's own count (stats = on)">Allow/s</th><th class="c-right" data-sort="num" title="What the port's zone dropped, per second">Drop/s</th><th>Attach</th></tr></thead>
       <tbody>
 {% for p in ports %}
-        <tr data-item><td>{{ p.name }}</td><td title="{{ p.zone }}">{{ p.zone }}</td><td{% if p.link_state == "bad" %} class="c-bad"{% endif %}>{{ p.link }}</td><td class="c-right">{{ p.rx_pps }}</td><td class="c-right"{% if not p.zone_counts %} title="zone {{ p.zone }} is not counting: stats = on turns it on"{% endif %}>{{ p.zone_allowed }}</td><td class="c-right"{% if not p.zone_counts %} title="zone {{ p.zone }} is not counting"{% endif %}>{{ p.zone_dropped }}</td><td><span class="c-pill" data-state="{{ p.mode_state }}">{{ p.mode }}</span></td></tr>
+        <tr data-item><td>{{ p.name }}</td><td title="{{ p.zone }}">{{ p.zone }}</td><td{% if p.link_state == "bad" %} class="c-bad"{% endif %}>{{ p.link }}</td><td class="c-right">{{ p.rx_pps }}</td><td class="c-right"{% if not p.zone_counts %} title="zone {{ p.zone }} is not counting: stats = on turns it on"{% endif %}>{{ p.zone_allowed }}</td><td class="c-right"{% if not p.zone_counts %} title="zone {{ p.zone }} is not counting"{% endif %}>{{ p.zone_dropped }}</td><td><span class="c-word" data-state="{{ p.mode_state }}">{{ p.mode }}</span></td></tr>
 {% endfor %}
       </tbody>
     </table>
@@ -58,11 +58,11 @@
       <tbody>
 {# Through the dashboard: who is known. #}
 {% for c in changes %}
-        <tr><td>{{ c.when }}</td><td title="{{ c.who }} from {{ c.from }}">{{ c.who }}</td><td><span class="c-pill" data-state="{{ c.state }}">{{ c.action }}</span></td><td title="{{ c.summary }}">{% if c.id != "" %}<a href="/policy/changes/{{ c.id }}">{{ c.summary }}</a>{% else %}{{ c.summary }}{% endif %}</td></tr>
+        <tr><td>{{ c.when }}</td><td title="{{ c.who }} from {{ c.from }}">{{ c.who }}</td><td><span class="c-word" data-state="{{ c.state }}">{{ c.action }}</span></td><td title="{{ c.summary }}">{% if c.id != "" %}<a href="/policy/changes/{{ c.id }}">{{ c.summary }}</a>{% else %}{{ c.summary }}{% endif %}</td></tr>
 {% endfor %}
 {# What fd reports of itself: reloads, by whoever caused them. #}
 {% for r in reloads %}
-        <tr><td>{{ r.when }}</td><td class="c-dim">fd</td><td><span class="c-pill" data-state="{{ r.state }}">{{ r.result }}</span></td><td title="{{ r.detail }}">{% if r.policy != "" %}{{ r.policy }} <span class="c-sub">{{ r.detail }}</span>{% else %}{{ r.detail }}{% endif %}</td></tr>
+        <tr><td>{{ r.when }}</td><td class="c-dim">fd</td><td><span class="c-word" data-state="{{ r.state }}">{{ r.result }}</span></td><td title="{{ r.detail }}">{% if r.policy != "" %}{{ r.policy }} <span class="c-sub">{{ r.detail }}</span>{% else %}{{ r.detail }}{% endif %}</td></tr>
 {% endfor %}
       </tbody>
     </table>

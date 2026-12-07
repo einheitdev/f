@@ -3,7 +3,7 @@
    refreshes itself and offers the three things that can be done. #}
 <div class="c-toolbar" data-post-scope>
   <span class="c-title">Change {{ id }}</span>
-  <span class="c-pill" data-state="{% if state == "confirmed" %}good{% else if state == "unconfirmed" %}warn{% else %}bad{% endif %}" id="change-state">{{ state }}</span>
+  <span class="c-word" data-state="{% if state == "confirmed" %}good{% else if state == "unconfirmed" %}warn{% else %}bad{% endif %}" id="change-state">{{ state }}</span>
   <span class="c-note" title="{{ summary }}">{{ summary }}</span>
   <span class="c-toolbar-right">
 {% if unconfirmed and may_change %}

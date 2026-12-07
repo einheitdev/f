@@ -6,7 +6,7 @@
   <thead><tr><th data-sort="text">Proto</th><th data-sort="text">Source</th><th data-sort="text">Destination</th><th data-sort="text">State</th><th data-sort="text">Delivered</th><th class="c-right" data-sort="num">Packets</th><th class="c-right">Idle</th></tr></thead>
   <tbody>
 {% for r in rows %}
-    <tr data-row="{{ r.id }}" data-title="{{ r.title }}" data-raw="{{ r.raw }}"><td>{{ r.proto }}</td><td>{{ r.src }}</td><td>{{ r.dst }}</td><td><span class="c-pill" data-state="{{ r.state_class }}">{{ r.state }}</span></td><td>{{ r.delivered }}</td><td class="c-right">{{ r.packets }}</td><td class="c-right">{{ r.idle }}</td></tr>
+    <tr data-row="{{ r.id }}" data-title="{{ r.title }}" data-raw="{{ r.raw }}"><td>{{ r.proto }}</td><td>{{ r.src }}</td><td>{{ r.dst }}</td><td><span class="c-word" data-state="{{ r.state_class }}">{{ r.state }}</span></td><td>{{ r.delivered }}</td><td class="c-right">{{ r.packets }}</td><td class="c-right">{{ r.idle }}</td></tr>
 {% endfor %}
   </tbody>
 </table>

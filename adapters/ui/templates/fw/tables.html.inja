@@ -36,7 +36,7 @@
                 <td class="c-right">{{ t.entries }}</td>
                 <td class="c-right">{{ t.max }}</td>
                 <td>{{ t.reads }} / {{ t.writes }}</td>
-                <td><span class="c-pill" data-state="{% if t.state == "loaded" %}good{% else if t.state == "deleted" %}bad{% else %}warn{% endif %}">{{ t.state_text }}</span></td>
+                <td><span class="c-word" data-state="{% if t.state == "loaded" %}good{% else if t.state == "deleted" %}bad{% else %}warn{% endif %}">{{ t.state_text }}</span></td>
               </tr>
 {% endfor %}
             </tbody>
@@ -82,7 +82,7 @@
 {% else %}
           <ul class="c-list" id="table-refs">
 {% for r in sel.refs %}
-            <li><a href="{{ r.href }}">{{ r.where }}</a> <span class="c-pill" data-state="{% if r.writes %}warn{% else %}info{% endif %}">{% if r.writes %}writes{% else %}reads{% endif %}</span> <code data-fwl>{{ r.text }}</code></li>
+            <li><a href="{{ r.href }}">{{ r.where }}</a> <span class="c-word" data-state="{% if r.writes %}warn{% else %}info{% endif %}">{% if r.writes %}writes{% else %}reads{% endif %}</span> <code data-fwl>{{ r.text }}</code></li>
 {% endfor %}
           </ul>
 {% endif %}
@@ -102,7 +102,7 @@
             <button type="button" class="c-btn c-btn-sm" data-entries="add">Paste a list</button>
             <button type="button" class="c-btn c-btn-sm" data-entries="file"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#file"/></svg>From a file</button>
             <input type="file" id="entries-file" class="c-visually-hidden" tabindex="-1" aria-label="A file of entries, one per line">
-            <span class="c-pill" data-state="warn" title="A change to the entries is a table write on the running policy, as with einheit-f table add: nothing is recompiled, and confirm-or-revert does not cover it">immediate</span>
+            <span class="c-word" data-state="warn" title="A change to the entries is a table write on the running policy, as with einheit-f table add: nothing is recompiled, and confirm-or-revert does not cover it">immediate</span>
             <span class="c-entry-note" id="entry-one-note" data-words="{{ sel.entry_words }}">Type {{ sel.entry_words }}. Enter adds it at once. The same from the CLI: <span class="c-inline-code">einheit-f table add {{ sel.name }} {{ sel.example }}</span></span>
           </form>
 {% else %}
@@ -130,7 +130,7 @@
             <button type="button" class="c-btn c-btn-sm" data-entries="reload">Reload from source</button>
 {% endif %}
 {% if sel.can_forget %}
-            <span class="c-pill" data-state="warn" title="Forgetting an entry is a table write on the running policy: nothing is recompiled, and confirm-or-revert does not cover it">immediate</span>
+            <span class="c-word" data-state="warn" title="Forgetting an entry is a table write on the running policy: nothing is recompiled, and confirm-or-revert does not cover it">immediate</span>
 {% endif %}
           </div>
           <div class="c-panel-foot c-panel-foot-wrap" id="entries-result" hidden></div>

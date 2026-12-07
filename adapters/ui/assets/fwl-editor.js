@@ -328,7 +328,7 @@
       name.textContent = c.file + (c.detail ? ': ' + c.detail
                                             : ' (' + c.name + ')');
       var res = doc.createElement('span');
-      res.className = 'c-pill c-sub';
+      res.className = 'c-word c-sub';
       res.dataset.state = c.pass ? 'good' : 'bad';
       res.textContent = c.pass ? 'pass' : 'fail';
       li.appendChild(name);

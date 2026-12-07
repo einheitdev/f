@@ -6,7 +6,7 @@
 <div class="c-toolbar" data-post-scope>
   <span class="c-title">Network change</span>
 {% if live %}
-  <span class="c-pill" data-state="warn" id="net-state">unconfirmed</span>
+  <span class="c-word" data-state="warn" id="net-state">unconfirmed</span>
   <span class="c-note" title="{{ summary }}">{{ summary }}</span>
 {% else %}
   <span class="c-note">{{ system_file }}: +{{ diff.added }} &#8722;{{ diff.removed }}</span>

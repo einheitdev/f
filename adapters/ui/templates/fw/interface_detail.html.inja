@@ -31,7 +31,7 @@
     <div class="c-kv"><dt>MTU, state</dt><dd>{{ sel.mtu }}{% if sel.admin != "" %}, administratively {{ sel.admin }}{% endif %}</dd></div>
   </dl>
 
-  <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#policy"/></svg>Filtered in zone <span class="c-pill" data-state="info">policy</span></div>
+  <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#policy"/></svg>Filtered in zone <span class="c-word" data-state="info">policy</span></div>
 {% if not sel.can_policy %}
   <p class="c-hint" id="detail-policy-why">{{ sel.policy_why }}</p>
 {% else %}
@@ -57,7 +57,7 @@
   </form>
 {% endif %}
 
-  <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#network"/></svg>Address <span class="c-pill">{{ system_file }}</span></div>
+  <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#network"/></svg>Address <span class="c-word">{{ system_file }}</span></div>
 {% if sel.external %}
   <p class="c-hint" id="detail-external">This port's addresses are the host's, not f's (<span class="c-inline-code">addressing: external</span>): whatever configured the host's network (netplan, cloud-init, NetworkManager) still does, and f writes no address, MTU or route for it. An address set here would be refused (SC081). To hand the port to f, give it <span class="c-inline-code">addressing: f</span> in {{ system_file }}; neither the CLI nor this page has a verb for that.</p>
 {% else if not may_system %}
@@ -79,7 +79,7 @@
   </form>
 {% endif %}
 
-  <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg>Services zone <span class="c-pill">{{ system_file }}</span></div>
+  <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg>Services zone <span class="c-word">{{ system_file }}</span></div>
 {% if not may_system %}
   <p class="c-hint">{% if sel.sys_zone != "" %}{{ sel.sys_zone }}{% else %}none{% endif %}</p>
 {% else %}
@@ -108,7 +108,7 @@
 {% endif %}
 
 {% if sel.vlan == 0 and may_system %}
-  <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>New VLAN sub-interface on {{ sel.name }} <span class="c-pill">{{ system_file }}</span></div>
+  <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>New VLAN sub-interface on {{ sel.name }} <span class="c-word">{{ system_file }}</span></div>
   <form class="c-fields" id="detail-vlan" data-post-scope autocomplete="off">
     <label class="c-fld"><span>Name</span>
       <input name="name" spellcheck="false" placeholder="{{ sel.name }}v120" maxlength="15"></label>

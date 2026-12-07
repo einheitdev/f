@@ -10,7 +10,7 @@
   <thead><tr><th>Case</th><th>Says</th><th>Result</th></tr></thead>
   <tbody>
 {% for c in test.cases %}
-    <tr><td title="{{ c.file }}">{{ c.file }}</td><td title="{{ c.name }}{% if c.detail != "" %}: {{ c.detail }}{% endif %}">{% if c.detail != "" %}<span class="c-bad">{{ c.detail }}</span>{% else %}{{ c.name }}{% endif %}</td><td><span class="c-pill" data-state="{% if c.pass %}good{% else %}bad{% endif %}">{% if c.pass %}pass{% else %}fail{% endif %}</span></td></tr>
+    <tr><td title="{{ c.file }}">{{ c.file }}</td><td title="{{ c.name }}{% if c.detail != "" %}: {{ c.detail }}{% endif %}">{% if c.detail != "" %}<span class="c-bad">{{ c.detail }}</span>{% else %}{{ c.name }}{% endif %}</td><td><span class="c-word" data-state="{% if c.pass %}good{% else %}bad{% endif %}">{% if c.pass %}pass{% else %}fail{% endif %}</span></td></tr>
 {% endfor %}
   </tbody>
 </table>

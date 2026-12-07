@@ -55,7 +55,7 @@
                 <td>{% if r.is_default %}<span class="c-grip" aria-disabled="true" title="The zone's default stays last: nothing after it would ever be reached, so it does not move and nothing moves below it"><svg viewBox="0 0 10 14" aria-hidden="true"><circle cx="2" cy="2" r="1.4"/><circle cx="8" cy="2" r="1.4"/><circle cx="2" cy="7" r="1.4"/><circle cx="8" cy="7" r="1.4"/><circle cx="2" cy="12" r="1.4"/><circle cx="8" cy="12" r="1.4"/></svg></span>{% else %}<button type="button" class="c-grip" data-grip aria-pressed="false" aria-label="Move rule {{ r.index }}: {{ r.text }}" title="Drag to reorder. Or focus, Space to pick up, arrows to move, Space to drop, Esc to cancel"><svg viewBox="0 0 10 14" aria-hidden="true"><circle cx="2" cy="2" r="1.4"/><circle cx="8" cy="2" r="1.4"/><circle cx="2" cy="7" r="1.4"/><circle cx="8" cy="7" r="1.4"/><circle cx="2" cy="12" r="1.4"/><circle cx="8" cy="12" r="1.4"/></svg></button>{% endif %}</td>
 {% endif %}
                 <td class="c-right c-dim">{{ r.index }}</td>
-                <td><span class="c-pill" data-state="{% if r.action == "allow" %}good{% else if r.action == "drop" or r.is_default %}bad{% else %}info{% endif %}">{{ r.action }}</span></td>
+                <td class="c-act-bar" data-act="{{ r.action }}"><span class="c-act">{{ r.action }}</span></td>
 {% if r.editable %}
                 <td>{{ r.c_proto }}</td><td title="{{ r.c_src }}">{{ r.c_src }}</td><td title="{{ r.c_dst }}">{{ r.c_dst }}</td><td title="{{ r.c_port }}">{{ r.c_port }}</td><td>{{ r.c_limit }}</td>
 {% else %}

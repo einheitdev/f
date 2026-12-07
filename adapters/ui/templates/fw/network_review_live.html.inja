@@ -10,7 +10,7 @@
 <div class="c-banner c-banner-box" id="confd-down" data-state="warn">f-confd is not answering ({{ confd_error }}). {% if live %}The countdown shown is the one recorded at the apply; the revert is f-confd's own and happens when it runs.{% else %}Nothing can be applied without it: the countdown and the revert are its.{% endif %}</div>
 {% endif %}
 {% if has_last and not live %}
-<div class="c-banner c-banner-box" id="net-last" data-state="{{ last.state }}" data-good="{{ last.good }}">The last network change <span class="c-pill" data-state="{% if last.good %}good{% else %}warn{% endif %}">{{ last.state }}</span> at {{ last.when }}{% if last.by != "" %}, by {{ last.by }}{% endif %}: {{ last.summary }}{% if last.note != "" %} ({{ last.note }}){% endif %}.</div>
+<div class="c-banner c-banner-box" id="net-last" data-state="{{ last.state }}" data-good="{{ last.good }}">The last network change <span class="c-word" data-state="{% if last.good %}good{% else %}warn{% endif %}">{{ last.state }}</span> at {{ last.when }}{% if last.by != "" %}, by {{ last.by }}{% endif %}: {{ last.summary }}{% if last.note != "" %} ({{ last.note }}){% endif %}.</div>
 {% endif %}
 <div class="c-row c-row-fill">
   <div class="c-col c-f7">

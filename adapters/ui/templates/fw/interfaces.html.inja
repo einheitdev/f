@@ -58,7 +58,7 @@
           <button type="button" class="c-btn c-btn-sm" id="bulk-new">New zone&#8230;</button>
           <button type="button" class="c-btn c-btn-sm" id="bulk-unassign">Take out of the policy</button>
           <button type="button" class="c-btn c-btn-sm" id="bulk-clear">Clear</button>
-          <span class="c-pill" data-state="info" title="Which zone filters a port is the policy's: the change goes into your policy candidate and through review, apply and confirm">policy change</span>
+          <span class="c-word" data-state="info" title="Which zone filters a port is the policy's: the change goes into your policy candidate and through review, apply and confirm">policy change</span>
         </div>
         <div class="c-form-error" id="if-error" data-error hidden></div>
 {% endif %}
@@ -72,7 +72,7 @@
 {% if may_policy %}
                 <td class="c-check">{% if r.can_policy %}<input type="checkbox" data-pick value="{{ r.name }}" aria-label="Select {{ r.name }}">{% endif %}</td>
 {% endif %}
-                <td class="c-indent" title="{{ r.name }}, {{ r.kind }}">{% if r.children > 0 %}<button type="button" class="c-twisty" data-toggle-children="{{ r.name }}" aria-expanded="false" aria-label="The {{ r.children }} VLANs on {{ r.name }}"></button>{% else %}<span class="c-twisty-none"></span>{% endif %}{{ r.name }}{% if r.children > 0 %} <span class="c-sub">+{{ r.children }}</span>{% endif %}{% if r.session %} <span class="c-pill" data-state="warn" title="Your browser's session arrives on this port">your session</span>{% endif %}{% if r.changed %} <span class="c-pill" data-state="info" title="Your candidate changes this port">candidate</span>{% endif %}</td>
+                <td class="c-indent" title="{{ r.name }}, {{ r.kind }}">{% if r.children > 0 %}<button type="button" class="c-twisty" data-toggle-children="{{ r.name }}" aria-expanded="false" aria-label="The {{ r.children }} VLANs on {{ r.name }}"></button>{% else %}<span class="c-twisty-none"></span>{% endif %}{{ r.name }}{% if r.children > 0 %} <span class="c-sub">+{{ r.children }}</span>{% endif %}{% if r.session %} <span class="c-word" data-state="warn" title="Your browser's session arrives on this port">your session</span>{% endif %}{% if r.changed %} <span class="c-word" data-state="info" title="Your candidate changes this port">candidate</span>{% endif %}</td>
                 <td{% if r.link_state == "bad" %} class="c-bad"{% else if r.link_state == "warn" %} class="c-warn"{% endif %}>{{ r.link }}</td>
                 <td class="c-right" data-sort-value="{{ r.speed }}">{{ r.speed }}</td>
                 <td title="{{ r.addrs_all }}">{{ r.addrs }}</td>
