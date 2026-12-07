@@ -98,7 +98,7 @@ NAMED = {
 # hatch tile, which is 16 px at the charts' 160 dpi and 7 px where the
 # website shows them 700 px wide: a texture there, not stripes.
 REPEATS = ("companion", "hatch", "tint")
-REPEAT = "companion"
+REPEAT = "hatch"
 HATCH = "//////"
 HATCH_WIDTH = 0.7
 # What series without a colour of their own take, in order: the

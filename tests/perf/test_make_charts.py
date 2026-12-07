@@ -98,7 +98,7 @@ def test_the_command_line_names_a_repeat_and_charts(tmp_path):
   """--repeat is one of the style's, --out a directory, the rest chart
   names; none of them means companions, here, everything."""
   args = mc.parse_args([])
-  assert (args.repeat, args.out, args.charts) == ("companion", mc.OUT, [])
+  assert (args.repeat, args.out, args.charts) == ("hatch", mc.OUT, [])
   args = mc.parse_args(["--repeat", "hatch", "--out", str(tmp_path),
                         "cni-latency.png"])
   assert (args.repeat, args.out, args.charts) == (

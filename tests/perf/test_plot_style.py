@@ -169,14 +169,17 @@ def test_oklab_goes_there_and_back():
   assert ps.contrast("#000000", "#ffffff") == pytest.approx(21)
 
 def test_a_repeat_is_a_companion_a_hatch_or_a_tint():
-  """The three ways to draw a second run: the deeper companion (the
-  default), the colour itself under a hatch in the surface's colour,
+  """The three ways to draw a second run: the deeper companion, the
+  colour itself under a hatch in the surface's colour (the default),
   or its tint; anything else is refused."""
   assert ps.REPEATS == ("companion", "hatch", "tint")
-  assert ps.REPEAT == "companion"
+  assert ps.REPEAT == "hatch"
   for theme in ps.THEMES:
     red = theme.hues[ps.RED]
-    assert ps.repeat_style(red, theme) == {"color": theme.hues["coral"]}
+    assert ps.repeat_style(red, theme) == ps.repeat_style(
+        red, theme, "hatch")
+    assert ps.repeat_style(red, theme, "companion") == {
+        "color": theme.hues["coral"]}
     assert ps.repeat_style(red, theme, "tint") == {
         "color": ps.tint(red, theme)}
     assert ps.repeat_style(red, theme, "hatch") == {
