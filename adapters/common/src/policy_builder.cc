@@ -854,6 +854,52 @@ auto ObserveZone(std::string_view document, const std::string& zone,
       std::format("observe {}: {}", zone, statement.substr(start))};
 }
 
+auto UnobserveZone(std::string_view document, const std::string& zone,
+                   const std::string& what)
+    -> std::expected<BuilderEdit, std::string> {
+  if (what != "drop_events" && what != "stats") {
+    return std::unexpected(std::string(
+        "a zone can be asked for drop_events or stats, nothing else here"));
+  }
+  auto lines = SplitLines(document);
+  const auto decl = FindZoneDecl(lines, zone);
+  if (!decl.found) {
+    return std::unexpected(
+        std::format("the policy declares no zone {}", zone));
+  }
+  if (!decl.whole) {
+    return std::unexpected(std::format(
+        "zone {} is declared over several lines: change it in the editor",
+        zone));
+  }
+  auto attrs = ZoneAttrs(decl.attrs);
+  const auto before = attrs.size();
+  bool was_on = false;
+  std::erase_if(attrs, [&](const auto& a) {
+    if (a.first != what) return false;
+    was_on = a.second != "off";
+    return true;
+  });
+  if (attrs.size() == before || !was_on) {
+    return std::unexpected(
+        std::format("zone {} does not record {}: it is off already", zone,
+                    what));
+  }
+  std::string block;
+  for (const auto& [name, v] : attrs) {
+    block += std::format("{}{} = {}", block.empty() ? "" : "  ", name, v);
+  }
+  const auto statement =
+      block.empty() ? decl.head
+                    : std::format("{} {{ {} }}", decl.head, block);
+  lines[decl.line] = statement + decl.tail;
+  const auto start = statement.find_first_not_of(" \t");
+  return BuilderEdit{
+      Join(lines),
+      std::format("stop observing {} ({} off): {}", zone, what,
+                  statement.substr(start))};
+}
+
 auto BuilderView(std::string_view document) -> json {
   const auto view = policy::ReadPolicy(document);
   const auto lines = SplitLines(document);

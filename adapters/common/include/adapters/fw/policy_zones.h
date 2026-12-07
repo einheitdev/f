@@ -69,6 +69,22 @@ auto AddPolicyZone(std::string_view document, const std::string& zone,
                    const std::vector<std::string>& ifaces)
     -> std::expected<BuilderEdit, std::string>;
 
+/// Delete `zone`: its declaration and every block that is its own
+/// (`@xdp(zone)`, with the comment directly above it). Refused for an
+/// endpoints zone, for a declaration over several lines, and while
+/// another block still names the zone (`redirect to <zone>`), with the
+/// lines that do: deleting it under them would leave a policy that
+/// does not compile.
+auto RemovePolicyZone(std::string_view document, const std::string& zone)
+    -> std::expected<BuilderEdit, std::string>;
+
+/// The interfaces a command line names: each word an interface, or a
+/// range `eth1-eth24` (the same name before the number on both sides,
+/// the first number not above the second, at most 256 ports), in the
+/// order given and each once.
+auto ExpandInterfaces(const std::vector<std::string>& words)
+    -> std::expected<std::vector<std::string>, std::string>;
+
 /// True for a name FWL accepts for an interface in a zone's list:
 /// lowercase letters, digits and `_`, at most 15 characters.
 auto IsInterfaceName(std::string_view name) -> bool;

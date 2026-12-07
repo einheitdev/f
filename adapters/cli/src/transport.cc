@@ -3,7 +3,10 @@
 
 #include "adapters/fw/transport.h"
 #include "adapters/fw/pipeline.h"
+#include "adapters/fw/policy_builder.h"
 #include "adapters/fw/policy_check.h"
+#include "adapters/fw/policy_tables.h"
+#include "adapters/fw/policy_zones.h"
 #include "adapters/fw/password_prompt.h"
 #include "f/version.h"
 #include "f/sysconfig/backup.h"
@@ -4614,10 +4617,194 @@ class FLocalTransport final
   // revision. Until they existed, firstboot was the only thing on a
   // box that ever wrote a zone.
 
+  // -- the policy's side of a zone ---------------------------------
+  //
+  // A zone is in two documents: the system configuration says which
+  // services it carries, the policy says which ports it filters and
+  // what it records. `set zone <z>` and `set zone <z> off|ra` are the
+  // first; `interfaces`, `drop-events` and `stats` are the second, and
+  // go into the policy candidate like a rule does, by the functions
+  // the console's Zones page uses (adapters/fw/policy_zones.h).
+
+  /// The one policy file a new declaration goes into.
+  auto DeclFile() -> std::expected<std::string, std::string> {
+    const auto sources = ListFwFiles(cfg_.fw_source);
+    if (sources.empty()) {
+      return std::unexpected(
+          std::format("no .fw source found at {}", cfg_.fw_source));
+    }
+    if (sources.size() == 1) return sources.front();
+    std::string list;
+    for (const auto& p : sources) list += (list.empty() ? "" : ", ") + p;
+    return std::unexpected(std::format(
+        "the policy is several files ({}), and which of them a new "
+        "declaration belongs in is not a decision this verb may make "
+        "for you. `configure`, then `edit <file>`",
+        list));
+  }
+
+  /// The policy file that declares `zone`, or nothing.
+  auto FileDeclaringZone(const std::string& zone)
+      -> std::optional<std::string> {
+    for (const auto& path : ListFwFiles(cfg_.fw_source)) {
+      for (const auto& z : ReadPolicyZones(ReadFile(path))) {
+        if (z.name == zone) return path;
+      }
+    }
+    return std::nullopt;
+  }
+
+  /// The policy file that declares table `name`, or nothing.
+  auto FileDeclaringTable(const std::string& name)
+      -> std::optional<std::string> {
+    for (const auto& path : ListFwFiles(cfg_.fw_source)) {
+      for (const auto& t : ReadTables(ReadFile(path))) {
+        if (t.name == name) return path;
+      }
+    }
+    return std::nullopt;
+  }
+
+  /// Put an edit the shared builder made through the pipeline.
+  auto ApplyBuilderEdit(const proto::Request& req, const std::string& file,
+                        const BuilderEdit& edit, const std::string& zone,
+                        const std::string& action) -> proto::Response {
+    json j = {{"action", action}, {"statement", edit.summary}};
+    if (!zone.empty()) j["zone"] = zone;
+    if (auto fail = InstallPolicyDocument(req, file, edit.document, &j)) {
+      return *fail;
+    }
+    return MakeOk(req.id, j);
+  }
+
+  /// `set zone <z> interfaces|drop-events|stats ...` and `no zone <z>
+  /// interfaces ...|policy`.
+  auto HandlePolicyZone(const proto::Request& req, bool set)
+      -> proto::Response {
+    const auto& zone = req.args[0];
+    const auto& what = req.args[1];
+    const std::vector<std::string> rest(req.args.begin() + 2,
+                                        req.args.end());
+    const auto declared = FileDeclaringZone(zone);
+    if (what == "interfaces") {
+      auto ifaces = ExpandInterfaces(rest);
+      if (!ifaces) {
+        return MakeErr(req.id, "bad_argument",
+            ifaces.error() == "which interfaces?"
+                ? std::string("no interface was named")
+                : ifaces.error(),
+            std::format("{} zone {} interfaces eth1 eth2, or a range: "
+                        "eth1-eth24",
+                        set ? "set" : "no", zone));
+      }
+      if (!set) {
+        if (!declared) {
+          return MakeErr(req.id, "no_such_zone",
+              std::format("the policy declares no zone {}", zone),
+              "`show policy` lists the zones it has");
+        }
+        // Only ports that are in THIS zone: naming a zone and taking
+        // a port out of another one would be a surprise.
+        const auto doc = ReadFile(*declared);
+        for (const auto& i : *ifaces) {
+          const auto in = PolicyZoneOf(doc, i);
+          if (in != zone) {
+            return MakeErr(req.id, "invalid_edit",
+                std::format("{} is not in zone {}{}. Nothing was "
+                            "changed",
+                            i, zone,
+                            in.empty() ? std::string(": the policy "
+                                                     "filters it nowhere")
+                                       : ": it is in " + in),
+                in.empty() ? std::string("`show policy` lists each "
+                                         "zone's ports")
+                           : std::format("no zone {} interfaces {}", in,
+                                         i));
+          }
+        }
+        auto edit = UnassignInterfaces(doc, *ifaces);
+        if (!edit) return MakeErr(req.id, "invalid_edit", edit.error());
+        return ApplyBuilderEdit(req, *declared, *edit, zone,
+                                "take out of zone");
+      }
+      if (declared) {
+        auto edit = AssignInterfaces(ReadFile(*declared), zone, *ifaces);
+        if (!edit) return MakeErr(req.id, "invalid_edit", edit.error());
+        if (edit->summary.empty() ||
+            edit->document == ReadFile(*declared)) {
+          return MakeErr(req.id, "no_change",
+              std::format("zone {} already holds every port named. "
+                          "Nothing was changed",
+                          zone),
+              "`show policy` lists each zone's ports");
+        }
+        return ApplyBuilderEdit(req, *declared, *edit, zone,
+                                "put in zone");
+      }
+      auto file = DeclFile();
+      if (!file) return MakeErr(req.id, "invalid_edit", file.error());
+      auto edit = AddPolicyZone(ReadFile(*file), zone, *ifaces);
+      if (!edit) return MakeErr(req.id, "invalid_edit", edit.error());
+      return ApplyBuilderEdit(req, *file, *edit, zone, "new policy zone");
+    }
+    if (what == "policy" && !set) {
+      if (!rest.empty()) {
+        return MakeErr(req.id, "bad_argument",
+            std::format("unexpected '{}'", rest[0]),
+            std::format("no zone {} policy", zone));
+      }
+      if (!declared) {
+        return MakeErr(req.id, "no_such_zone",
+            std::format("the policy declares no zone {}", zone),
+            "`show policy` lists the zones it has");
+      }
+      auto edit = RemovePolicyZone(ReadFile(*declared), zone);
+      if (!edit) return MakeErr(req.id, "invalid_edit", edit.error());
+      return ApplyBuilderEdit(req, *declared, *edit, zone,
+                              "delete policy zone");
+    }
+    // drop-events and stats.
+    const std::string attr = what == "drop-events" ? "drop_events" : "stats";
+    if (!set || rest.size() != 1 || (rest[0] != "on" && rest[0] != "off")) {
+      return MakeErr(req.id, "bad_argument",
+          std::format("`{}` is turned on or off", what),
+          std::format("set zone {} {} on|off", zone, what));
+    }
+    if (!declared) {
+      return MakeErr(req.id, "no_such_zone",
+          std::format("the policy declares no zone {}", zone),
+          std::format("`show policy` lists the zones it has; `set zone "
+                      "{} interfaces <port>...` declares one",
+                      zone));
+    }
+    const auto doc = ReadFile(*declared);
+    auto edit = rest[0] == "on" ? ObserveZone(doc, zone, attr)
+                                : UnobserveZone(doc, zone, attr);
+    if (!edit) return MakeErr(req.id, "invalid_edit", edit.error());
+    return ApplyBuilderEdit(req, *declared, *edit, zone,
+                            std::format("{} {}", what, rest[0]));
+  }
+
+  /// Whether the second word of a zone verb names the policy's side.
+  static auto IsPolicyZoneWord(const std::string& word) -> bool {
+    return word == "interfaces" || word == "drop-events" ||
+           word == "stats" || word == "policy";
+  }
+
   auto HandleZoneSet(const proto::Request& req) -> proto::Response {
     if (req.args.empty()) {
       return MakeErr(req.id, "missing_args",
-          "Usage: set zone <name> [off|ra]");
+          "Usage: set zone <name> [off|ra], or set zone <name> "
+          "interfaces <port>... | drop-events on|off | stats on|off");
+    }
+    if (req.args.size() > 1 && IsPolicyZoneWord(req.args[1])) {
+      return HandlePolicyZone(req, true);
+    }
+    if (req.args.size() > 2) {
+      return MakeErr(req.id, "bad_argument",
+          std::format("unexpected '{}'", req.args[2]),
+          "set zone <name> [off|ra], or set zone <name> interfaces "
+          "<port>... | drop-events on|off | stats on|off");
     }
     const auto& zone = req.args[0];
     const std::string stance =
@@ -4656,7 +4843,22 @@ class FLocalTransport final
       -> proto::Response {
     if (req.args.empty()) {
       return MakeErr(req.id, "missing_args",
-                     "Usage: no zone <name>");
+                     "Usage: no zone <name>, or no zone <name> "
+                     "interfaces <port>... | policy");
+    }
+    if (req.args.size() > 1) {
+      if (!IsPolicyZoneWord(req.args[1]) || req.args[1] == "drop-events" ||
+          req.args[1] == "stats") {
+        return MakeErr(req.id, "bad_argument",
+            std::format("unexpected '{}'", req.args[1]),
+            std::format("no zone {0} removes it from the system "
+                        "configuration; no zone {0} interfaces <port>... "
+                        "takes ports out of the policy's zone; no zone "
+                        "{0} policy deletes the policy's zone and its "
+                        "rules; set zone {0} drop-events off",
+                        req.args[0]));
+      }
+      return HandlePolicyZone(req, false);
     }
     const auto& zone = req.args[0];
     auto edited = sc::ClearZone(SystemDocument(), zone);

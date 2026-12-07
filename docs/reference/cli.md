@@ -114,7 +114,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 | `no rule <zone> <position>` | operator | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Remove a statement from a zone's block by the position `show policy` gives it |
 | `no timezone` | admin | system: staged in `configure`; outside it, applied with a confirm window | Stop managing the timezone. |
 | `no ui user <name>` | admin | immediate, not through the pipeline | Remove a web UI account. |
-| `no zone <name>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Remove a zone. |
+| `no zone <name> [<what>...]` | operator | system (the zone, its stance) or policy (`interfaces`, `drop-events`, `stats`, `policy`): each its own candidate and window | Remove a zone from the system configuration. |
 
 ### reload
 
@@ -167,7 +167,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 | `set timezone <zone>` | admin | system: staged in `configure`; outside it, applied with a confirm window | The zone this box reports its timestamps in. |
 | `set ui user <name> <role>...` | admin | immediate, not through the pipeline | Create a web UI account, or reset its password and role. |
 | `set vlan <name> <spec>...` | operator | system: staged in `configure`; outside it, applied with a confirm window | Declare an 802.1Q subinterface on a trunk port, so the box can address a VLAN and bind DHCP or DNS to it. |
-| `set zone <name> [<ipv6>]` | operator | system: staged in `configure`; outside it, applied with a confirm window | Declare a zone in the system configuration, or change its IPv6 stance. |
+| `set zone <name> [<what>...]` | operator | system (the zone, its stance) or policy (`interfaces`, `drop-events`, `stats`, `policy`): each its own candidate and window | Declare a zone, or change one. |
 
 ### show
 

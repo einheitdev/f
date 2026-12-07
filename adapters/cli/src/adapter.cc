@@ -4308,6 +4308,10 @@ class FwAdapter final : public cli::ProductAdapter {
       RenderEdit(response, renderer);
     } else if (wc == "set_editor") {
       RenderSetEditor(response, renderer);
+    } else if ((wc == "zone_set" || wc == "zone_delete") &&
+               ParseData(response).contains("statement")) {
+      // The policy's side of a zone is a policy edit.
+      RenderPolicyEdit(response, renderer);
     } else if (wc == "iface_set_address" ||
                wc == "iface_set_mtu" ||
                wc == "iface_set_state" ||
@@ -5269,37 +5273,55 @@ class FwAdapter final : public cli::ProductAdapter {
     CommandSpec c;
     c.path = "set zone";
     c.wire_command = "zone_set";
-    c.help = "Declare a zone in the system configuration, or change "
-             "its IPv6 stance. A zone is a name that interfaces join "
-             "and services bind to; it may start out empty.";
+    c.help = "Declare a zone, or change one. A zone is in two "
+             "documents, and the second word says which.\n\n"
+             "`set zone <name>` and `set zone <name> off|ra` are the "
+             "system configuration: the name services bind to, and its "
+             "IPv6 stance.\n\n"
+             "`set zone <name> interfaces <port>...` is the policy: "
+             "the ports the zone filters, each taken out of the zone "
+             "that lists it now. A range is `eth1-eth24`. A zone the "
+             "policy does not declare yet is declared, with a block "
+             "that drops everything until it has rules.\n\n"
+             "`set zone <name> drop-events on|off` and `set zone "
+             "<name> stats on|off` are the policy too: whether the "
+             "zone records what it dropped (`show drops`) and counts "
+             "what it allowed and dropped (`show zones`).";
     c.role = RoleGate::OperatorOrAdmin;
     c.args = {
         {.name = "name",
          .help = "Zone name (e.g. dmz)",
          .required = true},
-        {.name = "ipv6",
-         .help = "IPv6 stance: off or ra. Omit to leave it alone "
-                 "(a new zone with no stance is off)",
+        {.name = "what",
+         .help = "off or ra (the IPv6 stance), or interfaces "
+                 "<port>..., drop-events on|off, stats on|off",
          .required = false},
     };
+    c.variadic = true;
     return c;
   }
-
   static auto MakeNoZone() -> CommandSpec {
     CommandSpec c;
     c.path = "no zone";
     c.wire_command = "zone_delete";
-    c.help = "Remove a zone. Refused while an interface is still in "
-             "it or a service is still bound to it.";
+    c.help = "Remove a zone from the system configuration. Refused "
+             "while an interface is still in it or a service is still "
+             "bound to it.\n\n"
+             "`no zone <name> interfaces <port>...` takes ports out of "
+             "the policy's zone instead (the policy then filters "
+             "nothing on them), and `no zone <name> policy` deletes "
+             "the policy's zone with its block of rules; both are "
+             "policy changes and go through the candidate.";
     c.role = RoleGate::OperatorOrAdmin;
-    c.args = {{
-        .name = "name",
-        .help = "Zone name",
-        .required = true,
-    }};
+    c.args = {
+        {.name = "name", .help = "Zone name", .required = true},
+        {.name = "what",
+         .help = "interfaces <port>..., or the word policy",
+         .required = false},
+    };
+    c.variadic = true;
     return c;
   }
-
   static auto MakeSetInterfaceZone() -> CommandSpec {
     CommandSpec c;
     c.path = "set interface zone";

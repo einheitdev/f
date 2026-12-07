@@ -956,4 +956,111 @@ TEST_F(Pipeline, AStagedEditIsNotAppliedOverSomebodyElsesChange) {
   EXPECT_EQ(doc.find("box7"), std::string::npos);
 }
 
+// -- the policy's side of a zone ---------------------------------------
+
+TEST_F(Pipeline, ANewPolicyZoneFromARangeGoesLiveWithAWindow) {
+  auto& tx = Login();
+  const auto r =
+      Ask(tx, "ada", "zone_set", {"dmz", "interfaces", "eth1-eth3"});
+  ASSERT_TRUE(Ok(r)) << Why(r);
+  EXPECT_TRUE(Body(r).value("confirm_required", false));
+  const auto doc = ReadText(Source());
+  EXPECT_NE(doc.find("zone dmz = [eth1, eth2, eth3]"), std::string::npos)
+      << doc;
+  // It filters from its first packet.
+  EXPECT_NE(doc.find("@xdp(dmz)\ndefault drop"), std::string::npos) << doc;
+  const auto state = fd_->State();
+  EXPECT_TRUE(state.armed);
+  EXPECT_NE(state.summary.find("new zone dmz"), std::string::npos)
+      << state.summary;
+  // The system configuration was not touched: that is `set zone dmz`.
+  EXPECT_EQ(ReadText(System()), kSystem);
+}
+
+TEST_F(Pipeline, ZoneEditsInASessionJoinTheCandidate) {
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  for (const auto& args : std::vector<std::vector<std::string>>{
+           {"lan", "interfaces", "lan1", "lan2"},
+           {"lan", "drop-events", "on"},
+           {"lan", "stats", "on"}}) {
+    const auto r = Ask(tx, "ada", "zone_set", args);
+    ASSERT_TRUE(Ok(r)) << args[1] << ": " << Why(r);
+    EXPECT_FALSE(Body(r).value("activated", true));
+  }
+  EXPECT_NE(ReadText(Source()).find(
+                "zone lan = [lan0, lan1, lan2] { drop_events = on  "
+                "stats = on }"),
+            std::string::npos)
+      << ReadText(Source());
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "zone_set", {"lan", "stats", "off"})));
+  ASSERT_TRUE(
+      Ok(Ask(tx, "ada", "zone_delete", {"lan", "interfaces", "lan2"})));
+  EXPECT_NE(ReadText(Source()).find(
+                "zone lan = [lan0, lan1] { drop_events = on }"),
+            std::string::npos)
+      << ReadText(Source());
+  EXPECT_EQ(fd_->Saw(17) + fd_->Saw(4), 0);
+  // One window for all of it.
+  const auto r = Ask(tx, "ada", "commit_confirmed");
+  ASSERT_TRUE(Ok(r)) << Why(r);
+  EXPECT_EQ(fd_->Compiles(), 1);
+  EXPECT_NE(Body(r)["summary"].get<std::string>().find("+4 more"),
+            std::string::npos)
+      << Body(r)["summary"];
+}
+
+TEST_F(Pipeline, ZoneEditsThatCannotBeAreRefusedInWords) {
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  const auto before = ReadText(Source());
+  // FWL has no empty zone.
+  const auto empty =
+      Ask(tx, "ada", "zone_delete", {"lan", "interfaces", "lan0"});
+  ASSERT_FALSE(Ok(empty));
+  EXPECT_NE(empty.error->message.find("no interface"), std::string::npos)
+      << empty.error->message;
+  // A port named under the wrong zone is not quietly taken out of
+  // another.
+  const auto wrong =
+      Ask(tx, "ada", "zone_delete", {"lan", "interfaces", "eth9"});
+  ASSERT_FALSE(Ok(wrong));
+  EXPECT_NE(wrong.error->message.find("eth9 is not in zone lan"),
+            std::string::npos);
+  const auto range =
+      Ask(tx, "ada", "zone_set", {"lan", "interfaces", "eth9-eth2"});
+  ASSERT_FALSE(Ok(range));
+  EXPECT_NE(range.error->message.find("eth2-eth9"), std::string::npos);
+  const auto twice = Ask(tx, "ada", "zone_set", {"lan", "stats", "off"});
+  ASSERT_FALSE(Ok(twice));
+  EXPECT_NE(twice.error->message.find("off already"), std::string::npos);
+  const auto same =
+      Ask(tx, "ada", "zone_set", {"lan", "interfaces", "lan0"});
+  ASSERT_FALSE(Ok(same));
+  EXPECT_EQ(same.error->code, "no_change");
+  const auto word = Ask(tx, "ada", "zone_set", {"lan", "stats", "maybe"});
+  ASSERT_FALSE(Ok(word));
+  EXPECT_NE(word.error->hint.find("set zone lan stats on|off"),
+            std::string::npos);
+  const auto none = Ask(tx, "ada", "zone_set", {"nope", "stats", "on"});
+  ASSERT_FALSE(Ok(none));
+  EXPECT_EQ(none.error->code, "no_such_zone");
+  EXPECT_EQ(ReadText(Source()), before);
+}
+
+TEST_F(Pipeline, APolicyZoneIsDeletedWithItsBlock) {
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  ASSERT_TRUE(
+      Ok(Ask(tx, "ada", "zone_set", {"dmz", "interfaces", "eth1"})));
+  ASSERT_NE(ReadText(Source()).find("@xdp(dmz)"), std::string::npos);
+  const auto r = Ask(tx, "ada", "zone_delete", {"dmz", "policy"});
+  ASSERT_TRUE(Ok(r)) << Why(r);
+  EXPECT_EQ(ReadText(Source()).find("dmz"), std::string::npos)
+      << ReadText(Source());
+  // The plain form is still the system configuration's.
+  const auto sys = Ask(tx, "ada", "zone_delete", {"dmz"});
+  ASSERT_FALSE(Ok(sys));
+}
+
 }  // namespace
