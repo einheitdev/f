@@ -1009,7 +1009,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
             [this](const crow::request& req) {
               const auto who = WhoOf(req);
               int minutes = IntField(BodyJson(req), "minutes");
-              if (minutes == 0) minutes = 5;
+              if (minutes == 0) minutes = kDefaultConfirmMinutes;
               // One change waits for its confirmation at a time: two
               // windows could not say which of them cut the session.
               if (SystemPending().is_object()) {
@@ -1046,7 +1046,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
               int minutes = IntField(BodyJson(req), "minutes");
-              if (minutes == 0) minutes = 5;
+              if (minutes == 0) minutes = kDefaultConfirmMinutes;
               const auto r = changes_.Extend(WhoOf(req), minutes);
               if (!r) return Failed(r.error());
               return Done();
@@ -1179,7 +1179,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
             [this](const crow::request& req) {
               const auto who = WhoOf(req);
               int minutes = IntField(BodyJson(req), "minutes");
-              if (minutes == 0) minutes = 5;
+              if (minutes == 0) minutes = kDefaultConfirmMinutes;
               const auto applied = system_.Apply(
                   who, minutes,
                   changes_.Pending().is_object()

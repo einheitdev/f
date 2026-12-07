@@ -94,6 +94,12 @@ if(Python3_FOUND)
             ${F_UI_SOURCE_DIR}/templates)
 endif()
 
+# The CLI's pipeline is tested against a fake fd that runs fd's own
+# confirm-window state machine, so the two cannot drift apart.
+if(TARGET test_fw_pipeline)
+  target_link_libraries(test_fw_pipeline PRIVATE libf-policy-confirm)
+endif()
+
 # The system pipeline spells f-confd's two candidate keys itself, so
 # that the views need no daemon header; its test holds them against
 # the daemon's own.
@@ -152,6 +158,10 @@ if(Python3_FOUND AND NOT CMAKE_CROSSCOMPILING
   # people learn to ignore.
   set_tests_properties(PtyShell PtyEditor PtyCommitAuto
                        PROPERTIES RUN_SERIAL TRUE)
+  # Run as a user who is not an admin they have nothing to drive, and
+  # say so (tests/pty/role.py) instead of failing case by case.
+  set_tests_properties(PtyShell PtyEditor PtyCommitAuto
+                       PROPERTIES SKIP_RETURN_CODE 77)
   # The driver lives in the framework's tree, which may be the pinned
   # fetch rather than a sibling checkout.
   set_tests_properties(PtyShell PtyEditor PtyCommitAuto

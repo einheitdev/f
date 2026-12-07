@@ -288,7 +288,9 @@ auto SetInterfaceAddress(std::string_view document,
     Lines block = {
         std::format("{}{}:", pad, iface),
         std::format("{}mac: \"{}\"", pad2, seed.mac),
-        std::format("{}address: {}", pad2, address),
+        // The key is the family's: an IPv6 address under `address:`
+        // is a line the parser reads as a malformed IPv4 one.
+        std::format("{}{}: {}", pad2, AddressKeyFor(address), address),
     };
     lines.insert(lines.begin() + static_cast<long>(end),
                  block.begin(), block.end());
@@ -339,6 +341,115 @@ auto ClearInterfaceAddress(std::string_view document,
     lines.erase(lines.begin() + static_cast<long>(addr_line));
   }
   return Verify(Join(lines), iface, "none");
+}
+
+namespace {
+
+/// Whether two CIDRs of one family name the same address and prefix,
+/// however each is spelled (`2001:DB8::1/64` is `2001:db8:0::1/64`).
+/// Text that does not parse is compared as text.
+auto SameCidr(const std::string& a, const std::string& b) -> bool {
+  if (a == b) return true;
+  if (a.find(':') != std::string::npos) {
+    auto pa = ParseCidr6(a);
+    auto pb = ParseCidr6(b);
+    return pa && pb && pa->addr == pb->addr && pa->bits == pb->bits;
+  }
+  auto pa = ParseCidr4(a);
+  auto pb = ParseCidr4(b);
+  return pa && pb && pa->addr == pb->addr && pa->bits == pb->bits;
+}
+
+}  // namespace
+
+auto RemoveInterfaceAddress(std::string_view document,
+                            const std::string& iface,
+                            const std::string& cidr)
+    -> std::expected<std::string, std::string> {
+  auto lines = SplitLines(document);
+  auto ifaces = FindTopLevelKey(lines, "interfaces");
+  if (ifaces == std::string::npos) {
+    return std::unexpected(
+        "the system configuration declares no interfaces");
+  }
+  auto [begin, end] = BlockRange(lines, ifaces);
+  auto entry = FindChildKey(lines, begin, end, iface);
+  if (entry == std::string::npos) {
+    return std::unexpected(std::format(
+        "interface '{}' is not declared in the system "
+        "configuration",
+        iface));
+  }
+  auto [body_begin, body_end] = BlockRange(lines, entry);
+  const auto v4_line =
+      FindChildKey(lines, body_begin, body_end, "address");
+  const auto v6_line =
+      FindChildKey(lines, body_begin, body_end, "address6");
+  const std::string v4 = v4_line == std::string::npos
+                             ? std::string()
+                             : ValueAfterColon(lines[v4_line]);
+  const std::string v6 = v6_line == std::string::npos
+                             ? std::string()
+                             : ValueAfterColon(lines[v6_line]);
+  // `address: none` is a line that says there is no address.
+  const bool has4 = !v4.empty() && v4 != "none";
+  const bool has6 = !v6.empty();
+  auto carried = [&]() -> std::string {
+    if (has4 && has6) return std::format("{} and {}", v4, v6);
+    if (has4) return v4;
+    if (has6) return v6;
+    return "no address";
+  };
+
+  std::size_t victim = std::string::npos;
+  if (cidr.empty()) {
+    if (has4 && has6) {
+      return std::unexpected(std::format(
+          "interface '{}' has two addresses, {} and {}, and "
+          "`no address {}` does not say which. Nothing was changed. "
+          "Name one: `no address {} {}` or `no address {} {}`",
+          iface, v4, v6, iface, iface, v4, iface, v6));
+    }
+    if (!has4 && !has6) {
+      return std::unexpected(std::format(
+          "interface '{}' has no address in the system "
+          "configuration, so there is nothing to remove. `show "
+          "system` lists what each interface carries",
+          iface));
+    }
+    victim = has4 ? v4_line : v6_line;
+  } else {
+    const bool want6 = AddressKeyFor(cidr) == "address6";
+    const bool match = want6 ? (has6 && SameCidr(v6, cidr))
+                             : (has4 && SameCidr(v4, cidr));
+    if (!match) {
+      return std::unexpected(std::format(
+          "{} is not configured on interface '{}', which has {}. "
+          "Nothing was changed.{}",
+          cidr, iface, carried(),
+          has4 || has6
+              ? std::format(" To remove what it has: `no address "
+                            "{} {}`",
+                            iface, want6 && has6 ? v6
+                                   : !want6 && has4 ? v4
+                                   : has4 ? v4 : v6)
+              : std::string()));
+    }
+    victim = want6 ? v6_line : v4_line;
+  }
+  lines.erase(lines.begin() + static_cast<long>(victim));
+  auto text = Join(lines);
+  auto parsed = ParseSystemConfigString(text);
+  if (!parsed) {
+    std::string why;
+    for (const auto& d : parsed.error().diagnostics) {
+      if (!why.empty()) why += "; ";
+      why += d.Format();
+    }
+    return std::unexpected(std::format(
+        "the edit would not parse ({}). Nothing was changed", why));
+  }
+  return text;
 }
 
 namespace {

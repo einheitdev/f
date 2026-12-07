@@ -27,7 +27,13 @@ constexpr uint8_t kOpReload = 4;
 constexpr uint8_t kOpRules = 13;
 constexpr uint8_t kOpReloadConfirmed = 17;
 constexpr uint8_t kOpConfirm = 18;
-constexpr uint8_t kOpLoadBundle = 28;
+constexpr uint8_t kOpRevert = 32;
+constexpr uint8_t kOpExtend = 33;
+
+/// Who is asking, as fd is told it.
+auto WhoJson(const Who& who) -> std::string {
+  return json{{"who", who.user}}.dump();
+}
 
 auto ReadFile(const fs::path& p) -> std::string {
   std::ifstream f(p, std::ios::binary);
@@ -99,15 +105,7 @@ auto SafeTestName(const std::string& name) -> bool {
 
 auto ListPkt(const fs::path& dir)
     -> std::vector<std::pair<std::string, std::string>> {
-  std::vector<std::pair<std::string, std::string>> out;
-  std::error_code ec;
-  if (!fs::is_directory(dir, ec)) return out;
-  for (const auto& e : fs::directory_iterator(dir, ec)) {
-    if (!e.is_regular_file() || e.path().extension() != ".pkt") continue;
-    out.emplace_back(e.path().filename().string(), ReadFile(e.path()));
-  }
-  std::sort(out.begin(), out.end());
-  return out;
+  return ListPolicyTests(dir.string());
 }
 
 auto Refuse(const Who& who) -> std::string {
@@ -134,231 +132,6 @@ auto PolicyChanges::NotOwner() const -> std::string {
   return std::format(
       "another dashboard process is using the state directory {}",
       cfg_.state_dir);
-}
-
-auto MayChange(std::string_view role) -> bool {
-  return role == "operator" || role == "admin";
-}
-
-auto Sha256Hex(std::string_view text) -> std::string {
-  return ::f::Sha256Hex(text);
-}
-
-auto DiffLines(std::string_view a_text, std::string_view b_text, int context)
-    -> std::vector<DiffRow> {
-  const auto a = SplitLines(a_text);
-  const auto b = SplitLines(b_text);
-  // Longest common subsequence, after peeling what is the same at
-  // both ends: a policy edit changes a few lines of a few hundred.
-  size_t head = 0;
-  while (head < a.size() && head < b.size() && a[head] == b[head]) ++head;
-  size_t tail = 0;
-  while (tail < a.size() - head && tail < b.size() - head &&
-         a[a.size() - 1 - tail] == b[b.size() - 1 - tail]) {
-    ++tail;
-  }
-  const size_t n = a.size() - head - tail;
-  const size_t m = b.size() - head - tail;
-  std::vector<std::vector<uint32_t>> lcs(n + 1,
-                                         std::vector<uint32_t>(m + 1, 0));
-  for (size_t i = n; i-- > 0;) {
-    for (size_t j = m; j-- > 0;) {
-      lcs[i][j] = a[head + i] == b[head + j]
-                      ? lcs[i + 1][j + 1] + 1
-                      : std::max(lcs[i + 1][j], lcs[i][j + 1]);
-    }
-  }
-  std::vector<DiffRow> all;
-  for (size_t i = 0; i < head; ++i) {
-    all.push_back({"ctx", static_cast<int>(i) + 1, static_cast<int>(i) + 1,
-                   a[i]});
-  }
-  size_t i = 0, j = 0;
-  while (i < n || j < m) {
-    if (i < n && j < m && a[head + i] == b[head + j]) {
-      all.push_back({"ctx", static_cast<int>(head + i) + 1,
-                     static_cast<int>(head + j) + 1, a[head + i]});
-      ++i;
-      ++j;
-    } else if (i < n && (j == m || lcs[i + 1][j] >= lcs[i][j + 1])) {
-      all.push_back({"del", static_cast<int>(head + i) + 1, 0, a[head + i]});
-      ++i;
-    } else {
-      all.push_back({"add", 0, static_cast<int>(head + j) + 1, b[head + j]});
-      ++j;
-    }
-  }
-  for (size_t k = 0; k < tail; ++k) {
-    all.push_back({"ctx", static_cast<int>(head + n + k) + 1,
-                   static_cast<int>(head + m + k) + 1, a[head + n + k]});
-  }
-  if (context < 0) return all;
-  // Keep `context` unchanged lines around each change.
-  std::vector<bool> keep(all.size(), false);
-  for (size_t k = 0; k < all.size(); ++k) {
-    if (all[k].kind == "ctx") continue;
-    const size_t from = k > static_cast<size_t>(context)
-                            ? k - static_cast<size_t>(context)
-                            : 0;
-    const size_t to =
-        std::min(all.size(), k + static_cast<size_t>(context) + 1);
-    for (size_t x = from; x < to; ++x) keep[x] = true;
-  }
-  std::vector<DiffRow> out;
-  bool gap = false;
-  for (size_t k = 0; k < all.size(); ++k) {
-    if (keep[k]) {
-      out.push_back(all[k]);
-      gap = false;
-    } else if (!gap && !out.empty()) {
-      out.push_back({"gap", 0, 0, ""});
-      gap = true;
-    }
-  }
-  while (!out.empty() && out.back().kind == "gap") out.pop_back();
-  return out;
-}
-
-auto MarkMoves(json* rows) -> void {
-  if (rows == nullptr || !rows->is_array()) return;
-  // Removed lines by text, each to be claimed by one added line.
-  std::map<std::string, std::vector<size_t>> removed;
-  for (size_t i = 0; i < rows->size(); ++i) {
-    auto& r = (*rows)[i];
-    r["moved"] = false;
-    const auto text = r.value("text", std::string());
-    if (r.value("kind", "") == "del" &&
-        text.find_first_not_of(" \t") != std::string::npos) {
-      removed[text].push_back(i);
-    }
-  }
-  for (auto& r : *rows) {
-    if (r.value("kind", "") != "add") continue;
-    const auto it = removed.find(r.value("text", std::string()));
-    if (it == removed.end() || it->second.empty()) continue;
-    (*rows)[it->second.back()]["moved"] = true;
-    it->second.pop_back();
-    r["moved"] = true;
-  }
-}
-
-auto ParseDiagnostics(std::string_view output) -> json {
-  json out = json::array();
-  for (const auto& raw : SplitLines(output)) {
-    const auto line = Trim(raw);
-    if (line.empty()) continue;
-    json d = {{"line", 0},
-              {"col", 0},
-              {"severity", "error"},
-              {"message", std::string(line)},
-              {"suggestions", json::array()}};
-    for (const char* sev : {"error", "warning"}) {
-      const auto prefix = std::string(sev) + ": ";
-      if (!line.starts_with(prefix)) continue;
-      d["severity"] = sev;
-      auto rest = line.substr(prefix.size());
-      d["message"] = std::string(rest);
-      // `L:C: message`
-      const auto c1 = rest.find(':');
-      const auto c2 = c1 == std::string_view::npos
-                          ? std::string_view::npos
-                          : rest.find(':', c1 + 1);
-      if (c2 == std::string_view::npos) break;
-      const auto l = rest.substr(0, c1);
-      const auto c = rest.substr(c1 + 1, c2 - c1 - 1);
-      const auto digits = [](std::string_view s) {
-        return !s.empty() && s.size() < 8 &&
-               std::all_of(s.begin(), s.end(), [](unsigned char ch) {
-                 return std::isdigit(ch) != 0;
-               });
-      };
-      if (!digits(l) || !digits(c)) break;
-      d["line"] = std::stoi(std::string(l));
-      d["col"] = std::stoi(std::string(c));
-      d["message"] = std::string(Trim(rest.substr(c2 + 1)));
-    }
-    // The compiler's own "did you mean `a` or `b`?".
-    const auto msg = d["message"].get<std::string>();
-    if (const auto at = msg.find("did you mean "); at != std::string::npos) {
-      auto rest = std::string_view(msg).substr(at);
-      rest = rest.substr(0, rest.find('?'));
-      size_t tick = 0;
-      while ((tick = rest.find('`', tick)) != std::string_view::npos) {
-        const auto end = rest.find('`', tick + 1);
-        if (end == std::string_view::npos) break;
-        d["suggestions"].push_back(
-            std::string(rest.substr(tick + 1, end - tick - 1)));
-        tick = end + 1;
-      }
-      // What the suggestion would replace: the first `quoted` thing.
-      const auto q1 = msg.find('`');
-      const auto q2 = q1 == std::string::npos ? q1 : msg.find('`', q1 + 1);
-      if (q2 != std::string::npos && q1 < at) {
-        d["found"] = msg.substr(q1 + 1, q2 - q1 - 1);
-      }
-    }
-    out.push_back(std::move(d));
-  }
-  return out;
-}
-
-auto ParseTestOutput(int rc, std::string_view output) -> json {
-  json cases = json::array();
-  int passed = 0;
-  for (const auto& raw : SplitLines(output)) {
-    std::string_view line = raw;
-    const bool pass = line.starts_with("PASS  ");
-    if (pass || line.starts_with("FAIL  ")) {
-      auto rest = Trim(line.substr(6));
-      const auto sp = rest.find("  ");
-      const auto file = rest.substr(0, sp);
-      auto name = sp == std::string_view::npos ? std::string_view{}
-                                               : Trim(rest.substr(sp));
-      if (name.size() >= 2 && name.front() == '(' && name.back() == ')') {
-        name = name.substr(1, name.size() - 2);
-      }
-      cases.push_back({{"file", std::string(file)},
-                       {"name", std::string(name)},
-                       {"pass", pass},
-                       {"detail", ""},
-                       {"oracles", json::array()}});
-      if (pass) ++passed;
-      continue;
-    }
-    if (cases.empty() || !line.starts_with("      ")) continue;
-    // `      interpreter  fail  -- expected allow, got drop`
-    auto rest = Trim(line);
-    const auto s1 = rest.find(' ');
-    if (s1 == std::string_view::npos) continue;
-    const auto oracle = rest.substr(0, s1);
-    rest = Trim(rest.substr(s1));
-    const auto s2 = rest.find(' ');
-    const auto result = rest.substr(0, s2);
-    auto detail = s2 == std::string_view::npos ? std::string_view{}
-                                               : Trim(rest.substr(s2));
-    if (detail.starts_with("-- ")) detail.remove_prefix(3);
-    auto& last = cases.back();
-    last["oracles"].push_back({{"name", std::string(oracle)},
-                               {"result", std::string(result)},
-                               {"detail", std::string(detail)}});
-    if (result == "fail" && last["detail"].get<std::string>().empty()) {
-      last["detail"] = std::format("{}: {}", oracle, detail);
-    }
-  }
-  std::string state;
-  if (cases.empty()) {
-    state = output.find("no .pkt cases") != std::string_view::npos
-                ? "none"
-                : "error";
-  } else {
-    state = rc == 0 && passed == static_cast<int>(cases.size()) ? "pass"
-                                                               : "fail";
-  }
-  return {{"state", state},
-          {"passed", passed},
-          {"total", cases.size()},
-          {"cases", std::move(cases)},
-          {"raw", std::string(output)}};
 }
 
 PolicyChanges::~PolicyChanges() {
@@ -395,7 +168,8 @@ auto PolicyChanges::Adopt() -> void {
   // still fd's to revert and still this dashboard's to finish: take
   // the lock again under the same session.
   const auto pending = LoadPending();
-  if (pending.is_object() && deps_.lock) {
+  if (pending.is_object() && !pending.value("foreign", false) &&
+      deps_.lock) {
     deps_.lock("ui:" + pending.value("user", ""), pending.value("id", ""),
                {});
   }
@@ -611,24 +385,7 @@ auto PolicyChanges::Rebase(const Who& who)
 
 auto PolicyChanges::DiffJson(const std::string& a, const std::string& b) const
     -> json {
-  json rows = json::array();
-  int added = 0, removed = 0;
-  for (const auto& r : DiffLines(a, b)) {
-    if (r.kind == "add") ++added;
-    if (r.kind == "del") ++removed;
-    rows.push_back(
-        {{"kind", r.kind}, {"a", r.a}, {"b", r.b}, {"text", r.text}});
-  }
-  MarkMoves(&rows);
-  int moved = 0;
-  for (const auto& r : rows) {
-    if (r["kind"] == "add" && r["moved"].get<bool>()) ++moved;
-  }
-  return {{"rows", std::move(rows)},
-          {"moved", moved},
-          {"added", added},
-          {"removed", removed},
-          {"same", added == 0 && removed == 0}};
+  return DiffSummary(a, b);
 }
 
 auto PolicyChanges::Diff(const std::string& user) const -> json {
@@ -640,41 +397,19 @@ auto PolicyChanges::Diff(const std::string& user) const -> json {
   return DiffJson(live, text);
 }
 
-auto PolicyChanges::RunCheck(const std::string& text) const -> json {
+auto PolicyChanges::Tools() const -> PolicyTools {
   // On a copy, under the policy's own file name: the compiler's
   // messages name the file, and the live one is never what it reads.
-  const auto name = source_.empty()
-                        ? std::string("policy.fw")
-                        : fs::path(source_).filename().string();
-  const auto dir = fs::path(cfg_.state_dir) / "scratch" /
-                   std::format("check-{}-{}", ::getpid(),
-                               std::hash<std::string>{}(text) % 1000000);
-  const auto probe = dir / name;
-  if (!WriteFile(probe, text)) {
-    return {{"ok", false},
-            {"ran", false},
-            {"diagnostics",
-             json::array({{{"line", 0}, {"col", 0}, {"severity", "error"},
-                           {"message", "the check copy could not be "
-                                       "written under " + cfg_.state_dir},
-                           {"suggestions", json::array()}}})},
-            {"raw", ""}};
-  }
-  const auto r = deps_.run({cfg_.fwl, "check", probe.string()});
-  std::error_code ec;
-  fs::remove_all(dir, ec);
-  json diags = r.rc == 0 ? json::array() : ParseDiagnostics(r.out);
-  if (r.rc != 0 && diags.empty()) {
-    diags.push_back({{"line", 0}, {"col", 0}, {"severity", "error"},
-                     {"message", std::format("`{} check` failed (exit {}) "
-                                             "and said nothing",
-                                             cfg_.fwl, r.rc)},
-                     {"suggestions", json::array()}});
-  }
-  return {{"ok", r.rc == 0},
-          {"ran", true},
-          {"diagnostics", std::move(diags)},
-          {"raw", r.out}};
+  return {.run = deps_.run,
+          .fwl = cfg_.fwl,
+          .scratch_dir = (fs::path(cfg_.state_dir) / "scratch").string(),
+          .file_name = source_.empty()
+                           ? std::string("policy.fw")
+                           : fs::path(source_).filename().string()};
+}
+
+auto PolicyChanges::RunCheck(const std::string& text) const -> json {
+  return CheckPolicyText(Tools(), text);
 }
 
 auto PolicyChanges::CheckText(const std::string& text) const -> json {
@@ -701,34 +436,7 @@ auto PolicyChanges::RunTest(
     const std::string& text,
     const std::vector<std::pair<std::string, std::string>>& tests) const
     -> json {
-  if (tests.empty()) {
-    return {{"state", "none"}, {"passed", 0}, {"total", 0},
-            {"cases", json::array()}, {"raw", ""}};
-  }
-  const auto dir = fs::path(cfg_.state_dir) / "scratch" /
-                   std::format("test-{}-{}", ::getpid(),
-                               std::hash<std::string>{}(text) % 1000000);
-  const auto name = source_.empty()
-                        ? std::string("policy.fw")
-                        : fs::path(source_).filename().string();
-  bool ok = WriteFile(dir / name, text);
-  for (const auto& [file, body] : tests) {
-    ok = ok && WriteFile(dir / "tests" / file, body);
-  }
-  json out;
-  if (!ok) {
-    out = {{"state", "error"}, {"passed", 0}, {"total", 0},
-           {"cases", json::array()},
-           {"raw", "the test copy could not be written"}};
-  } else {
-    const auto r = deps_.run({cfg_.fwl, "test", "--source",
-                              (dir / name).string(),
-                              (dir / "tests").string()});
-    out = ParseTestOutput(r.rc, r.out);
-  }
-  std::error_code ec;
-  fs::remove_all(dir, ec);
-  return out;
+  return TestPolicyText(Tools(), text, tests);
 }
 
 auto PolicyChanges::Test(const std::string& user) const -> json {
@@ -793,11 +501,9 @@ auto PolicyChanges::Review(const Who& who) const -> json {
   } else if (cand.value("stale", false)) {
     why = "the policy on the box changed since this candidate was "
           "started; rebase it and look at the diff again";
-  } else if (!out["check"].value("ok", false)) {
-    why = "the candidate does not compile";
-  } else if (out["test"].value("state", "") == "fail" ||
-             out["test"].value("state", "") == "error") {
-    why = "the candidate fails its tests";
+  } else {
+    // The one rule, shared with `einheit-f commit`.
+    why = ApplyRefusal(out["check"], out["test"]);
   }
   out["can_apply"] = why.empty();
   out["why_not"] = why;
@@ -965,30 +671,6 @@ auto PolicyChanges::Apply(const Who& who, int minutes, const json& baseline)
                                source_));
   }
 
-  const auto reply = deps_.fd(kOpReloadConfirmed, std::to_string(minutes));
-  if (!reply.ok) {
-    return give_up(std::format(
-        "fd did not load it, and the previous policy is still running: {}",
-        reply.error));
-  }
-  const auto version = reply.body.value("version", std::string());
-  const auto revert_to = reply.body.value("revert_to", std::string());
-  if (revert_to.empty() || revert_to == version) {
-    // fd's file watcher loaded the candidate by itself in the instant
-    // between the write and the request, so the way back fd recorded
-    // is the candidate. That is no safety net: take it down now.
-    deps_.fd(kOpConfirm, "");
-    json was = {{"before", before}, {"before_tests", before_tests}};
-    RestoreLive(was);
-    deps_.fd(kOpReload, "");
-    if (deps_.unlock) deps_.unlock(id);
-    return std::unexpected(
-        "fd had already loaded the change by itself (its file watcher) "
-        "before the confirm window could be opened, so there was "
-        "nothing to revert to. The previous policy was put back; apply "
-        "again.");
-  }
-
   auto edits = json::parse(ReadFile(dir / "edits.json"), nullptr, false);
   if (!edits.is_array()) edits = json::array();
   const auto diff = DiffJson(before, after);
@@ -1000,6 +682,52 @@ auto PolicyChanges::Apply(const Who& who, int minutes, const json& baseline)
   if (edits.size() > 1) {
     summary += std::format(" (+{} more)", edits.size() - 1);
   }
+
+  // fd is told whose change this is and what the files held before
+  // it, so `einheit-f show status` names it, and so the files go back
+  // with the bundle whoever reverts it: this console, the CLI or the
+  // deadline.
+  json was = json::object();
+  was[source_] = before;
+  for (const auto& [name, text] : before_tests.items()) {
+    was[(tests_dir / name).string()] = text;
+  }
+  for (const auto& [name, _] : mine) {
+    if (!before_tests.contains(name)) {
+      was[(tests_dir / name).string()] = nullptr;
+    }
+  }
+  const json ask = {{"minutes", minutes},
+                    {"who", who.user},
+                    {"from", who.from.empty() ? std::string("console")
+                                              : "console " + who.from},
+                    {"summary", summary},
+                    {"id", id},
+                    {"before", std::move(was)}};
+  const auto reply = deps_.fd(kOpReloadConfirmed, ask.dump());
+  if (!reply.ok) {
+    return give_up(std::format(
+        "fd did not load it, and the previous policy is still running: {}",
+        reply.error));
+  }
+  const auto version = reply.body.value("version", std::string());
+  const auto revert_to = reply.body.value("revert_to", std::string());
+  if (revert_to.empty() || revert_to == version) {
+    // fd's file watcher loaded the candidate by itself in the instant
+    // between the write and the request, so the way back fd recorded
+    // is the candidate. That is no safety net: take it down now.
+    deps_.fd(kOpConfirm, WhoJson(who));
+    json back = {{"before", before}, {"before_tests", before_tests}};
+    RestoreLive(back);
+    deps_.fd(kOpReload, "");
+    if (deps_.unlock) deps_.unlock(id);
+    return std::unexpected(
+        "fd had already loaded the change by itself (its file watcher) "
+        "before the confirm window could be opened, so there was "
+        "nothing to revert to. The previous policy was put back; apply "
+        "again.");
+  }
+
   json pending = {
       {"id", id},
       {"state", "unconfirmed"},
@@ -1047,16 +775,18 @@ auto PolicyChanges::Confirm(const Who& who)
   if (!pending.is_object()) {
     return std::unexpected("no change is waiting to be confirmed");
   }
-  const auto reply = deps_.fd(kOpConfirm, "");
+  const auto reply = deps_.fd(kOpConfirm, WhoJson(who));
   if (!reply.ok) {
     return std::unexpected(std::format(
         "fd did not confirm it, so its timer is still running: {}",
         reply.error));
   }
   // It is the policy now: the candidate it came from has nothing left
-  // to say.
+  // to say. (A change made outside the console came from none here.)
   std::error_code ec;
-  fs::remove_all(UserDir(pending.value("user", "")), ec);
+  if (!pending.value("foreign", false)) {
+    fs::remove_all(UserDir(pending.value("user", "")), ec);
+  }
   return Finish(std::move(pending), "confirmed", who, "");
 }
 
@@ -1069,28 +799,33 @@ auto PolicyChanges::Revert(const Who& who)
   if (!pending.is_object()) {
     return std::unexpected("no change is waiting to be reverted");
   }
-  // fd has no "revert now". The same result in three steps: disarm
-  // its timer, load the bundle it would have gone back to, and put
-  // the text back. If the bundle will not load, the text is compiled
-  // again instead.
-  deps_.fd(kOpConfirm, "");
-  const auto loaded = deps_.fd(
-      kOpLoadBundle,
-      json{{"version", pending.value("revert_to", "")}}.dump());
-  const bool restored = RestoreLive(pending);
-  if (!loaded.ok) {
-    const auto reloaded = deps_.fd(kOpReload, "");
-    if (!reloaded.ok) {
-      return std::unexpected(std::format(
-          "THE CHANGE IS STILL RUNNING. fd would not load the previous "
-          "bundle ({}) nor compile the previous text ({}). The file is "
-          "{}; run `einheit-f reload firewall`.",
-          loaded.error, reloaded.error,
-          restored ? "restored" : "NOT restored"));
-    }
+  // fd puts the previous bundle in the packet path and the previous
+  // text in the files (`Cmd::kRevertProg`). It used to have no such
+  // command, and this was three requests that had to be got right.
+  const auto reply = deps_.fd(kOpRevert, WhoJson(who));
+  if (!reply.ok) {
+    return std::unexpected(std::format(
+        "THE CHANGE IS STILL RUNNING, and its timer with it. fd did not "
+        "revert it: {}. `einheit-f rollback now` asks again; `einheit-f "
+        "show status` says what is loaded.",
+        reply.error));
   }
+  // A change fd holds no text for (applied by an older client) has
+  // its file put back from this side's record.
+  const bool fd_restored =
+      !reply.body.value("source_restored", json::array()).empty();
+  const bool fd_failed =
+      !reply.body.value("source_errors", json::array()).empty();
+  bool restored = fd_restored && !fd_failed;
+  if (!restored && pending.contains("before")) {
+    restored = RestoreLive(pending);
+  }
+  const bool nothing_to_restore =
+      !fd_restored && !fd_failed && !pending.contains("before");
   return Finish(std::move(pending), "reverted", who,
-                restored ? "" : "the policy file could not be restored");
+                restored || nothing_to_restore
+                    ? ""
+                    : "the policy file could not be restored");
 }
 
 auto PolicyChanges::Extend(const Who& who, int minutes)
@@ -1105,9 +840,10 @@ auto PolicyChanges::Extend(const Who& who, int minutes)
   if (!pending.is_object()) {
     return std::unexpected("no change is waiting");
   }
-  // A confirmed reload inside an open window keeps the window's way
-  // back and starts its clock again: the same policy, more time.
-  const auto reply = deps_.fd(kOpReloadConfirmed, std::to_string(minutes));
+  // fd moves its deadline and nothing else (`Cmd::kExtendConfirm`):
+  // the same policy, the same way back, more time, and no compile.
+  const auto reply = deps_.fd(
+      kOpExtend, json{{"minutes", minutes}, {"who", who.user}}.dump());
   if (!reply.ok) {
     return std::unexpected(std::format(
         "fd did not extend the window; the old deadline stands: {}",
@@ -1116,7 +852,7 @@ auto PolicyChanges::Extend(const Who& who, int minutes)
   const auto now = deps_.now_s ? deps_.now_s() : 0;
   pending["window_s"] = reply.body.value("window_s", minutes * 60);
   pending["deadline_s"] = now + pending["window_s"].get<int64_t>();
-  pending["version"] = reply.body.value("version", "");
+  if (!pending.contains("events")) pending["events"] = json::array();
   pending["events"].push_back(
       {{"when_s", now},
        {"who", who.user},
@@ -1138,25 +874,107 @@ auto PolicyChanges::Tick(const json& status, int64_t asked_s) -> void {
     source_ = status.value("autoreload_source", std::string());
   }
   auto pending = LoadPending();
-  if (!pending.is_object()) return;
   if (!status.is_object() || !status.value("connected", false)) return;
-  if (status.value("policy_unconfirmed", false)) return;
+  const auto now = deps_.now_s ? deps_.now_s() : 0;
+  if (status.value("policy_unconfirmed", false)) {
+    if (pending.is_object()) return;
+    // A window this console did not open: `einheit-f commit confirmed`
+    // on the box. It is the one pending change of this box all the
+    // same, so it is taken up here, with its author, and can be
+    // confirmed, reverted or extended from the page like any other.
+    const auto left = status.value("policy_revert_in_s", int64_t{0});
+    const auto window = status.value("policy_window_s", left);
+    auto id = status.value("policy_pending_id", std::string());
+    if (id.empty()) {
+      id = std::format("fd-{}", status.value("policy_pending",
+                                             std::string("pending")));
+    }
+    const auto by = status.value("policy_pending_by", std::string());
+    const auto summary = status.value("policy_pending_summary",
+                                      std::string());
+    json adopted = {
+        {"id", id},
+        {"state", "unconfirmed"},
+        {"foreign", true},
+        {"user", by.empty() ? std::string("einheit-f") : by},
+        {"from", status.value("policy_pending_from", std::string("cli"))},
+        {"applied_s", status.value("policy_applied_s", now - (window - left))},
+        {"window_s", window},
+        {"deadline_s", now + left},
+        {"version", status.value("policy_pending", std::string())},
+        {"revert_to", status.value("policy_revert_to", std::string())},
+        {"summary", summary.empty()
+                        ? std::string("a change applied outside the console")
+                        : summary},
+        {"edits", json::array()},
+        {"after", LiveText()},
+        {"after_sha", Sha256Hex(LiveText())},
+        {"added", 0},
+        {"removed", 0},
+        {"baseline", nullptr},
+        {"events",
+         json::array({{{"when_s", now},
+                       {"who", by.empty() ? std::string("einheit-f") : by},
+                       {"what", "applied outside the console, to be "
+                                "confirmed"}}})},
+    };
+    StorePending(adopted);
+    SaveChange(adopted);
+    Note(Who{adopted.value("user", ""), "", adopted.value("from", "")},
+         "applied", adopted.value("summary", ""), id);
+    return;
+  }
+  if (!pending.is_object()) return;
   // A status read a moment before the apply says "nothing pending"
   // and is about the box as it was. Only a status asked for after it
   // counts: by when it was asked, not by when it is looked at, for fd
   // may have been busy with the apply itself in between.
-  const auto now = deps_.now_s ? deps_.now_s() : 0;
   const auto asked = asked_s > 0 ? asked_s : now;
   if (asked - pending.value("applied_s", int64_t{0}) < 3) return;
-  // fd is no longer waiting. Which way did it end? What is loaded now
-  // says: fd's rule table carries the digest of the text it compiled.
+  // fd is no longer waiting, and says how its last window ended and
+  // who ended it. That is the record when it is about this change.
+  const auto last = status.value("policy_last_change", json::object());
+  const auto last_state = last.value("state", std::string());
+  if (!last_state.empty() &&
+      last.value("id", std::string()) == pending.value("id", "")) {
+    const auto by = last.value("ended_by", std::string());
+    if (last_state == "confirmed") {
+      std::error_code ec;
+      if (!pending.value("foreign", false)) {
+        fs::remove_all(UserDir(pending.value("user", "")), ec);
+      }
+      Finish(std::move(pending), "confirmed",
+             Who{by.empty() ? std::string("einheit-f") : by, "", ""},
+             "confirmed outside the dashboard");
+      return;
+    }
+    // fd reverted, and put the files back with the bundle.
+    const auto note = last.value("note", std::string());
+    const bool by_deadline = last_state == "expired";
+    Finish(std::move(pending), by_deadline ? "expired" : "reverted",
+           Who{by_deadline || by.empty() ? std::string("fd") : by, "", ""},
+           by_deadline
+               ? (note.empty()
+                      ? std::string("not confirmed in time; the previous "
+                                    "policy is back")
+                      : "not confirmed in time; fd reverted, but: " + note)
+               : (note.empty()
+                      ? std::string("reverted outside the dashboard")
+                      : "reverted outside the dashboard, but: " + note));
+    return;
+  }
+  // An fd that does not say (it restarted, or is older). Which way did
+  // it end? What is loaded now says: fd's rule table carries the
+  // digest of the text it compiled.
   const auto rules = deps_.fd(kOpRules, "");
   if (!rules.ok || !rules.body.is_object()) return;
   const auto loaded = rules.body.value("source", json::object())
                           .value("sha256", std::string());
   if (loaded == pending.value("after_sha", "")) {
     std::error_code ec;
-    fs::remove_all(UserDir(pending.value("user", "")), ec);
+    if (!pending.value("foreign", false)) {
+      fs::remove_all(UserDir(pending.value("user", "")), ec);
+    }
     Finish(std::move(pending), "confirmed", Who{"einheit-f", "", ""},
            "confirmed outside the dashboard");
     return;
@@ -1164,7 +982,8 @@ auto PolicyChanges::Tick(const json& status, int64_t asked_s) -> void {
   // Not confirmed in time: fd went back to the previous bundle, and
   // the file goes back to the previous text with it. The candidate
   // stays, so its author can see what it was and try again.
-  const bool restored = RestoreLive(pending);
+  const bool restored =
+      !pending.contains("before") || RestoreLive(pending);
   Finish(std::move(pending), "expired", Who{"fd", "", ""},
          restored ? "not confirmed in time; the previous policy is back"
                   : "not confirmed in time; fd reverted, but the policy "

@@ -2,6 +2,8 @@
 /// @brief Local transport: BPF map reads + raw ZMQ to fd.
 
 #include "adapters/fw/transport.h"
+#include "adapters/fw/pipeline.h"
+#include "adapters/fw/policy_check.h"
 #include "adapters/fw/password_prompt.h"
 #include "f/version.h"
 #include "f/sysconfig/backup.h"
@@ -32,6 +34,7 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -51,6 +54,7 @@
 #include "einheit/ui/auth/password.h"
 #include "einheit/ui/auth/user_store.h"
 #include "f/confd/system_backend.h"
+#include "f/control_socket.h"
 #include "f/counters.h"
 #include "f/lease/journal.h"
 #include "f/lease/lease.h"
@@ -130,6 +134,10 @@ enum : uint8_t {
   // The policy's recent drop events and their tally: `show drops`.
   kGetDropEvents = 29,
   kTableForget = 31,
+  // The confirm window (f/policy_confirm.h): the previous policy and
+  // its text back now, and a new deadline for the window that is open.
+  kRevertProg = 32,
+  kExtendConfirm = 33,
 };
 }  // namespace fd_cmd
 
@@ -722,6 +730,21 @@ struct CandidateConfig {
   std::string session_id;
   std::map<std::string, std::string> snapshots;
   bool active = false;
+  /// Policy files this session created: going back removes them.
+  std::set<std::string> created;
+  /// One line per edit a verb made in this session, for the summary
+  /// a confirmed commit carries.
+  std::vector<std::string> edits;
+  /// The system configuration as this session's `set` verbs have
+  /// left it, or nothing while none has run. Staged here and applied
+  /// once, so several edits get one confirm window.
+  std::optional<std::string> system;
+  /// `system.yaml` as it was when the first of them was staged: a file
+  /// that changed since is not overwritten unseen.
+  std::string system_base;
+  std::vector<std::string> system_edits;
+
+  auto Clear() -> void { *this = CandidateConfig{}; }
 };
 
 class FLocalTransport final
@@ -825,6 +848,27 @@ class FLocalTransport final
     if (req.command == "commit") {
       return HandleCommit(req);
     }
+    if (req.command == "commit_confirmed") {
+      return HandleCommitConfirmed(req);
+    }
+    if (req.command == "check_policy") {
+      return HandleCheckPolicy(req);
+    }
+    if (req.command == "test_policy") {
+      return HandleTestPolicy(req);
+    }
+    if (req.command == "confirm") {
+      return HandleConfirm(req);
+    }
+    if (req.command == "rollback_now") {
+      return HandleRollbackNow(req);
+    }
+    if (req.command == "extend_confirm") {
+      return HandleExtend(req);
+    }
+    if (req.command == "discard_system") {
+      return HandleDiscardSystem(req);
+    }
     if (req.command == "rollback") {
       return HandleRollback(req);
     }
@@ -839,6 +883,9 @@ class FLocalTransport final
     }
     if (req.command == "show_diff") {
       return HandleShowDiff(req);
+    }
+    if (req.command == "show_diff_system") {
+      return HandleShowDiffSystem(req);
     }
     if (req.command == "show_commits") {
       return HandleShowCommits(req);
@@ -1099,6 +1146,8 @@ class FLocalTransport final
   std::unique_ptr<cli::transport::Transport> confd_;
   bool confd_probed_ = false;
   bool confd_up_ = false;
+  /// What the look at f-confd's socket file found, before any request.
+  ::f::Reach confd_reach_ = ::f::Reach::kReachable;
 
   // The lease poller behind `watch show leases`.
   std::thread watch_thread_;
@@ -1184,6 +1233,12 @@ class FLocalTransport final
   auto ConfdAvailable() -> bool {
     if (confd_probed_) return confd_up_;
     confd_probed_ = true;
+    // A socket this user may not open is not a daemon that is down.
+    // ZMQ retries a refused connect in silence, so without this look
+    // the probe below times out and the operator is told to start a
+    // daemon that is running.
+    confd_reach_ = ::f::CheckSocketFile(cfg_.confd_socket);
+    if (confd_reach_ == ::f::Reach::kPermissionDenied) return false;
     cli::transport::ZmqLocalConfig tcfg;
     tcfg.control_endpoint = cfg_.confd_socket;
     auto tx = cli::transport::NewZmqLocalTransport(tcfg);
@@ -1212,7 +1267,12 @@ class FLocalTransport final
                     std::chrono::milliseconds timeout =
                         std::chrono::seconds(10))
       -> std::expected<proto::Response, std::string> {
-    if (!confd_) return std::unexpected("f-confd is not running");
+    if (!confd_) {
+      return std::unexpected(
+          confd_reach_ == ::f::Reach::kPermissionDenied
+              ? ::f::ReachText(confd_reach_, cfg_.confd_socket, "f-confd")
+              : std::string("f-confd is not running"));
+    }
     proto::Request req;
     req.id = from.id;
     req.user = from.user;
@@ -1223,6 +1283,29 @@ class FLocalTransport final
     auto resp = confd_->SendRequest(req, timeout);
     if (!resp) return std::unexpected(resp.error().message);
     return *resp;
+  }
+
+  /// The refusal for a caller f-confd's socket does not admit, or
+  /// nothing when the socket is reachable or simply absent.
+  ///
+  /// Asked before every "f-confd is not running" and before every
+  /// fallback that applies without it: both are the wrong thing to do
+  /// for a daemon that is up and has not let this user in.
+  auto ConfdDenied(const std::string& id)
+      -> std::optional<proto::Response> {
+    (void)ConfdAvailable();
+    if (confd_reach_ != ::f::Reach::kPermissionDenied) return std::nullopt;
+    return MakeErr(id, "permission_denied",
+        ::f::ReachText(confd_reach_, cfg_.confd_socket, "f-confd"),
+        PermissionHint());
+  }
+
+  /// The command that fixes a refused control socket.
+  static auto PermissionHint() -> std::string {
+    return std::format(
+        "sudo usermod -aG {} $USER, then log in again (`id` must list "
+        "{}); or run this one command with sudo",
+        ::f::kDefaultControlGroup, ::f::kDefaultControlGroup);
   }
 
   /// Whether fd's control socket exists on disk.
@@ -1249,6 +1332,18 @@ class FLocalTransport final
           std::format("fd is not running (no socket at {})",
                       cfg_.fd_socket),
           "Start fd: sudo systemctl start fd");
+    }
+    // There and not ours to open: said now, by name. Left to the
+    // request, it comes back three seconds later as "no answer ... a
+    // reload still running", which sends the operator to look at a
+    // daemon that is fine.
+    if (::f::CheckSocketFile(cfg_.fd_socket) ==
+        ::f::Reach::kPermissionDenied) {
+      fd_connected_ = false;
+      return MakeErr(id, "permission_denied",
+          ::f::ReachText(::f::Reach::kPermissionDenied, cfg_.fd_socket,
+                         "fd"),
+          PermissionHint());
     }
     // The socket is there; fd may have been restarted since our last
     // exchange failed, so rebuild the client side if we dropped it.
@@ -1314,6 +1409,14 @@ class FLocalTransport final
                               cfg_.fd_socket);
       return out;
     }
+    if (::f::CheckSocketFile(cfg_.fd_socket) ==
+        ::f::Reach::kPermissionDenied) {
+      fd_connected_ = false;
+      out.error = ::f::ReachText(::f::Reach::kPermissionDenied,
+                                 cfg_.fd_socket, "fd") +
+                  ". Fix: " + PermissionHint();
+      return out;
+    }
     if ((!fd_connected_ || !zmq_sock_) && !OpenFdSocket()) {
       // A previous exchange failed and dropped the socket; fd may
       // have been restarted since, so this is a retry, not a state.
@@ -1323,9 +1426,15 @@ class FLocalTransport final
     std::expected<std::string, std::string> resp;
     // The reload is the one command that runs a compiler. Everything
     // else is a question fd answers from memory.
+    // A confirmed reload compiles too (it used to be given three
+    // seconds, and a policy of any size timed out with the change
+    // going live behind the message); a revert loads a bundle.
     const int timeout_ms =
-        cmd == fd_cmd::kReloadProg ? kFdReloadTimeoutMs
-                                   : kFdTimeoutMs;
+        cmd == fd_cmd::kReloadProg ||
+                cmd == fd_cmd::kReloadProgConfirmed ||
+                cmd == fd_cmd::kRevertProg
+            ? kFdReloadTimeoutMs
+            : kFdTimeoutMs;
     try {
       resp = SendRawToFd(*zmq_sock_, cmd, payload, timeout_ms);
     } catch (const zmq::error_t& e) {
@@ -1336,8 +1445,20 @@ class FLocalTransport final
       // the next command starts clean.
       zmq_sock_.reset();
       fd_connected_ = false;
-      out.error = std::format("fd did not answer: {}",
-                              resp.error());
+      // Why it was silent, asked of the socket itself: nothing bound
+      // to it (fd died and left the file) and a refusal are both
+      // things one connect(2) can tell from a daemon that is busy.
+      const auto why = ::f::DiagnoseSilence(cfg_.fd_socket);
+      if (why == ::f::Reach::kPermissionDenied) {
+        out.error = ::f::ReachText(why, cfg_.fd_socket, "fd") +
+                    ". Fix: " + PermissionHint();
+      } else if (why == ::f::Reach::kNotListening ||
+                 why == ::f::Reach::kSocketMissing) {
+        out.error = ::f::ReachText(why, cfg_.fd_socket, "fd") +
+                    ". Start it: sudo systemctl start fd";
+      } else {
+        out.error = std::format("fd did not answer: {}", resp.error());
+      }
       return out;
     }
     json j;
@@ -1675,6 +1796,7 @@ class FLocalTransport final
 
   auto HandleShowBoot(const proto::Request& req)
       -> proto::Response {
+    if (auto denied = ConfdDenied(req.id)) return *denied;
     if (!ConfdAvailable()) {
       return MakeErr(req.id, "no_confd",
           "f-confd is not running, and it is what records what the "
@@ -1727,15 +1849,36 @@ class FLocalTransport final
   auto HandleShowStatus(const proto::Request& req)
       -> proto::Response {
     auto resp = FdQuery(req.id, fd_cmd::kGetStatus);
-    if (resp.status == proto::ResponseStatus::Error &&
-        resp.error &&
-        resp.error->code == "no_daemon") {
-      return MakeOk(req.id, {
-          {"daemon", "not connected"},
-          {"pin_path", cfg_.pin_path},
-      });
+    // The one pending change of this box, whoever made it and in
+    // which client: its author and the time it has left.
+    json pending = json::array();
+    json body = json::object();
+    const bool fd_down = resp.status == proto::ResponseStatus::Error &&
+                         resp.error && resp.error->code == "no_daemon";
+    if (fd_down) {
+      body = {{"daemon", "not connected"}, {"pin_path", cfg_.pin_path}};
+    } else if (resp.status != proto::ResponseStatus::Ok) {
+      return resp;
+    } else {
+      body = json::parse(std::string(resp.data.begin(), resp.data.end()),
+                         nullptr, false);
+      if (!body.is_object()) return resp;
+      if (auto p = PendingPolicy(body); p.is_object()) {
+        p["text"] = DescribePending(p);
+        pending.push_back(std::move(p));
+      }
     }
-    return resp;
+    if (auto p = SystemPending(req); p.is_object()) {
+      p["text"] = DescribePending(p);
+      pending.push_back(std::move(p));
+    }
+    body["pending_changes"] = pending;
+    if (candidate_.active) {
+      body["session"] = {
+          {"policy_dirty", PolicyDirty()},
+          {"system_edits", candidate_.system_edits.size()}};
+    }
+    return MakeOk(req.id, body);
   }
 
   auto HandleShowInterfaces(const proto::Request& req)
@@ -1764,7 +1907,17 @@ class FLocalTransport final
             "1 to 1440");
       }
       if (auto err = RequireFd(req.id)) return *err;
-      auto reply = AskFd(fd_cmd::kReloadProgConfirmed, m);
+      // No source text goes with it: this verb loads a file somebody
+      // edited by hand, and what it held before is not known here. fd
+      // is still told who, so `show status` names the window.
+      if (auto no = RefuseIfPending(req)) return *no;
+      auto reply = AskFd(
+          fd_cmd::kReloadProgConfirmed,
+          json{{"minutes", std::atoi(m.c_str())},
+               {"who", req.user},
+               {"from", "cli"},
+               {"summary", "reload firewall confirmed"}}
+              .dump());
       if (!reply.ok) return ReloadRefused(req.id, reply);
       return MakeOk(req.id, reply.body);
     }
@@ -1793,7 +1946,8 @@ class FLocalTransport final
   auto HandleConfirmFirewall(const proto::Request& req)
       -> proto::Response {
     if (auto err = RequireFd(req.id)) return *err;
-    auto reply = AskFd(fd_cmd::kConfirmProg, "");
+    auto reply = AskFd(fd_cmd::kConfirmProg,
+                       json{{"who", req.user}}.dump());
     if (!reply.ok) return MakeErr(req.id, "fd_error", reply.error);
     return MakeOk(req.id, reply.body);
   }
@@ -1858,8 +2012,13 @@ class FLocalTransport final
     if (candidate_.active) {
       return MakeErr(req.id, "already_configuring",
           "A configure session is already active",
-          "commit or rollback first");
+          "`commit confirmed` applies it; `rollback candidate` "
+          "discards it");
     }
+    // One change waits at a time. A session opened over an
+    // unconfirmed change would be editing files fd may be about to
+    // put back.
+    if (auto no = RefuseIfPending(req)) return *no;
     // The lock is DURABLE and lives beside the policy state, because
     // two SSH sessions are two `einheit-f` processes: an in-process
     // flag let both of them hold configure mode over the same
@@ -1913,9 +2072,9 @@ class FLocalTransport final
       };
     }
 
+    candidate_.Clear();
     candidate_.session_id = session;
     candidate_.active = true;
-    candidate_.snapshots.clear();
     if (!inherited.empty()) {
       // The way back is the last state a session STARTED from, not
       // whatever a dead session left half-typed. Taking the current
@@ -2144,9 +2303,7 @@ class FLocalTransport final
     auto stash = StashSnapshot(lock);
     cli::confd::ReleaseEditLock(cfg_.policy_state_dir, lock.session_id);
     if (mine) {
-      candidate_.active = false;
-      candidate_.snapshots.clear();
-      candidate_.session_id.clear();
+      candidate_.Clear();
     }
     return MakeOk(req.id, {
         {"cleared", true},
@@ -2157,95 +2314,322 @@ class FLocalTransport final
     });
   }
 
-  auto HandleCommit(const proto::Request& req)
-      -> proto::Response {
-    if (!candidate_.active) {
-      return MakeErr(req.id, "no_session",
-          "No configure session active");
+  // -- the change pipeline ---------------------------------------------
+  //
+  // candidate -> check -> test -> apply confirmed -> confirm, revert
+  // now or extend: the console's pipeline, and since 0.17 the CLI's.
+  // The window is fd's (policy) or f-confd's (system) and each says
+  // whose it is, so a change made in one client is named and ended in
+  // the other. `adapters/fw/pipeline.h` holds the wording.
+
+  /// fd's status, or nothing when fd does not answer.
+  auto FdStatus() -> std::optional<json> {
+    if (!FdSocketPresent()) return std::nullopt;
+    if (::f::CheckSocketFile(cfg_.fd_socket) !=
+        ::f::Reach::kReachable) {
+      return std::nullopt;
     }
-    // A session displaced by `configure force` must not be able to
-    // commit: it would compile whatever is on disk under the thief's
-    // nose and make the loser's abandoned edits live.
-    if (!StillHoldsLock()) return LockLostError(req.id);
-    // Validate all .fw files with fwl check.
-    //
+    auto reply = AskFd(fd_cmd::kGetStatus);
+    if (!reply.ok) return std::nullopt;
+    return reply.body;
+  }
+
+  /// The system change f-confd holds a window for, or null.
+  auto SystemPending(const proto::Request& req) -> json {
+    auto state = ConfirmState();
+    if (!state.value("pending", false)) return nullptr;
+    json commits = json::array();
+    auto resp = ConfdRequest(req, "show_commits");
+    if (resp && resp->status == proto::ResponseStatus::Ok) {
+      std::istringstream lines(
+          std::string(resp->data.begin(), resp->data.end()));
+      std::string line;
+      while (std::getline(lines, line)) {
+        if (line.empty()) continue;
+        auto kv = ParseKv(line);
+        commits.push_back({{"id", kv.value("commit_id", "")},
+                           {"by", kv.value("by", "")}});
+      }
+    }
+    return PendingSystem(state, commits);
+  }
+
+  /// The change that is live and not confirmed, policy first, or null.
+  auto PendingChange(const proto::Request& req) -> json {
+    if (auto status = FdStatus()) {
+      auto p = PendingPolicy(*status);
+      if (p.is_object()) return p;
+    }
+    return SystemPending(req);
+  }
+
+  /// The refusal for a change asked while another waits. One pending
+  /// change per box, as at the console.
+  auto RefuseIfPending(const proto::Request& req)
+      -> std::optional<proto::Response> {
+    auto pending = PendingChange(req);
+    if (!pending.is_object()) return std::nullopt;
+    return MakeErr(req.id, "change_pending", BusyText(pending),
+                   "`show status` names what is waiting and how long "
+                   "it has");
+  }
+
+  /// `fwl check` on every policy source on disk: `{ok, files: [{file,
+  /// ok, diagnostics}]}`.
+  auto CheckSources() -> json {
+    json files = json::array();
+    bool ok = true;
+    for (const auto& path : ListFwFiles(cfg_.fw_source)) {
+      auto [rc, out] = RunSubprocess({cfg_.fwl_path, "check", path});
+      json diags = rc == 0 ? json::array() : ParseDiagnostics(out);
+      if (rc != 0 && diags.empty()) {
+        diags.push_back({{"line", 0}, {"col", 0}, {"severity", "error"},
+                         {"message",
+                          std::format("`{} check` failed (exit {}) and "
+                                      "said nothing",
+                                      cfg_.fwl_path, rc)}});
+      }
+      ok = ok && rc == 0;
+      files.push_back({{"file", path},
+                       {"ok", rc == 0},
+                       {"diagnostics", std::move(diags)},
+                       {"raw", out}});
+    }
+    return {{"ok", ok && !files.empty()}, {"files", std::move(files)}};
+  }
+
+  /// Where the policy's tests are: `tests/` beside the source.
+  auto TestsDir() const -> std::string {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path src(cfg_.fw_source);
+    return ((fs::is_directory(src, ec) ? src : src.parent_path()) /
+            "tests")
+        .string();
+  }
+
+  /// `fwl test` with the policy on disk and the box's tests, as the
+  /// console runs it: `ParseTestOutput`'s shape. `state: none` on a
+  /// box with no tests.
+  auto TestSources() -> json {
+    const auto dir = TestsDir();
+    json out = {{"state", "none"}, {"passed", 0}, {"total", 0},
+                {"cases", json::array()}, {"raw", ""},
+                {"tests_dir", dir}};
+    if (ListPolicyTests(dir).empty()) return out;
+    bool any_fail = false;
+    bool any_error = false;
+    for (const auto& path : ListFwFiles(cfg_.fw_source)) {
+      auto [rc, text] = RunSubprocess(
+          {cfg_.fwl_path, "test", "--source", path, dir});
+      auto one = ParseTestOutput(rc, text);
+      const auto state = one.value("state", std::string());
+      any_fail = any_fail || state == "fail";
+      any_error = any_error || state == "error";
+      out["passed"] = out["passed"].get<int>() + one.value("passed", 0);
+      out["total"] = out["total"].get<int>() + one.value("total", 0);
+      for (auto& c : one["cases"]) out["cases"].push_back(std::move(c));
+      out["raw"] = out["raw"].get<std::string>() + text;
+    }
+    out["state"] = any_fail ? "fail" : any_error ? "error" : "pass";
+    return out;
+  }
+
+  /// The first failing case of a test run, in a sentence.
+  static auto FirstFailure(const json& test) -> std::string {
+    for (const auto& c : test.value("cases", json::array())) {
+      if (c.value("pass", true)) continue;
+      const auto detail = c.value("detail", std::string());
+      return std::format("{}{}", c.value("file", std::string("?")),
+                         detail.empty() ? "" : " (" + detail + ")");
+    }
+    const auto raw = test.value("raw", std::string());
+    return raw.substr(0, raw.find('\n'));
+  }
+
+  /// Compile-check and test what is on disk. The refusal when it may
+  /// not be applied; `gate` gets what was found either way.
+  auto GateSources(const proto::Request& req, bool ignore_tests,
+                   json* gate) -> std::optional<proto::Response> {
     // Nothing to validate is not a validated commit. `ListFwFiles`
     // returns {} for a source directory holding no .fw file and for a
-    // path that is neither a file nor a directory, and the loop below
-    // then ran zero times — so a commit whose sources had gone missing
-    // reported the same "validated" it reports for a clean check, and
-    // the only thing left standing between the operator and a broken
-    // policy was fd's own compile.
-    auto sources = ListFwFiles(cfg_.fw_source);
-    if (sources.empty()) {
+    // path that is neither a file nor a directory, so a commit whose
+    // sources had gone missing used to report the same "validated" it
+    // reports for a clean check.
+    if (ListFwFiles(cfg_.fw_source).empty()) {
       return MakeErr(req.id, "no_sources",
-          std::format("no .fw source found at {} — there is nothing "
+          std::format("no .fw source found at {}. There is nothing "
                       "to validate and nothing to commit",
                       cfg_.fw_source),
           "check the configured source path exists and holds at "
           "least one .fw file");
     }
-    for (const auto& path : sources) {
-      auto [rc, out] = RunSubprocess(
-          {cfg_.fwl_path, "check", path});
-      if (rc != 0) {
-        return MakeErr(req.id, "validation_failed",
-            out.empty()
-                ? std::format("fwl check failed: {}",
-                              path)
-                : out,
-            "Fix errors, then commit again");
+    auto check = CheckSources();
+    (*gate)["check"] = check;
+    if (!check.value("ok", false)) {
+      std::string words;
+      for (const auto& f : check["files"]) {
+        if (f.value("ok", false)) continue;
+        words += f.value("raw", std::string());
       }
+      return MakeErr(req.id, "validation_failed",
+          words.empty() ? "fwl check failed" : words,
+          "Fix errors, then commit again. Nothing was applied");
+    }
+    auto test = TestSources();
+    (*gate)["test"] = {{"state", test["state"]},
+                       {"passed", test["passed"]},
+                       {"total", test["total"]}};
+    const auto why = ApplyRefusal(check, test, ignore_tests);
+    if (!why.empty()) {
+      return MakeErr(req.id, "tests_failed",
+          std::format(
+              "{}: {} of {} pass, first failure {}. Nothing was "
+              "applied",
+              why, test.value("passed", 0), test.value("total", 0),
+              FirstFailure(test)),
+          std::format(
+              "`test` shows every case. Fix the policy or the test "
+              "in {}; to apply regardless, add the word `{}` to the "
+              "commit",
+              test.value("tests_dir", std::string()),
+              kIgnoreTestsFlag));
+    }
+    if (ignore_tests &&
+        (test.value("state", "") == "fail" ||
+         test.value("state", "") == "error")) {
+      (*gate)["tests_ignored"] = std::format(
+          "applied with FAILING tests ({} of {} pass) because `{}` "
+          "was given",
+          test.value("passed", 0), test.value("total", 0),
+          kIgnoreTestsFlag);
+    }
+    return std::nullopt;
+  }
+
+  /// Whether this session changed any policy file.
+  auto PolicyDirty() -> bool {
+    for (const auto& [path, snapshot] : candidate_.snapshots) {
+      std::error_code ec;
+      if (!std::filesystem::exists(path, ec)) return true;
+      if (ReadFile(path) != snapshot) return true;
+    }
+    return false;
+  }
+
+  /// One line saying what a session's policy edits are.
+  auto SessionSummary() -> std::string {
+    if (!candidate_.edits.empty()) {
+      std::string out = candidate_.edits.back();
+      if (candidate_.edits.size() > 1) {
+        out += std::format(" (+{} more)", candidate_.edits.size() - 1);
+      }
+      return out;
+    }
+    int added = 0;
+    int removed = 0;
+    for (const auto& [path, snapshot] : candidate_.snapshots) {
+      const auto d = DiffSummary(snapshot, ReadFile(path));
+      added += d.value("added", 0);
+      removed += d.value("removed", 0);
+    }
+    return std::format("{} line(s) added, {} removed", added, removed);
+  }
+
+  /// The reply to a failed reload of a candidate that is on disk.
+  auto ReloadFailed(const proto::Request& req, const FdReply& reload)
+      -> proto::Response {
+    // "UNCHANGED" is a claim, and for one class of failure it is a
+    // FALSE one. fd refusing a bundle leaves the running policy
+    // intact and this wording is exact; fd not ANSWERING says
+    // nothing at all about whether it applied, because the reason
+    // it cannot answer is that it is busy applying. Measured on a
+    // booted image: this line appeared, and the reload had
+    // succeeded. Telling an operator their change did not take,
+    // and pointing them at `rollback`, is how a change that worked
+    // gets undone.
+    const bool unknown = reload.error.starts_with("no answer in") ||
+                         reload.error.starts_with("fd did not answer");
+    const std::string what =
+        unknown
+            ? std::format("saved to {}, and whether fd loaded it is "
+                          "UNKNOWN: {}",
+                          cfg_.fw_source, reload.error)
+            : std::format("saved to {}, but the running policy is "
+                          "UNCHANGED: {}",
+                          cfg_.fw_source, reload.error);
+    return MakeErr(req.id,
+        unknown ? "outcome_unknown" : "not_applied", what,
+        unknown
+            ? "run `show policy` first. It reports what fd has in "
+              "the packet path beside the file on disk. Do NOT "
+              "`rollback candidate` until you have: the change may "
+              "have taken."
+            : "fix the cause and commit again, or `rollback "
+              "candidate` to restore the previous configuration");
+  }
+
+  /// What every commit refuses before it looks at the policy.
+  auto CommitPreflight(const proto::Request& req, const char* verb)
+      -> std::optional<proto::Response> {
+    if (!candidate_.active) {
+      return MakeErr(req.id, "no_session",
+          "No configure session active",
+          std::format("`configure` opens one; `{}` applies what it "
+                      "holds",
+                      verb));
+    }
+    // A session displaced by `configure force` must not be able to
+    // commit: it would compile whatever is on disk under the thief's
+    // nose and make the loser's abandoned edits live.
+    if (!StillHoldsLock()) return LockLostError(req.id);
+    return RefuseIfPending(req);
+  }
+
+  /// `commit [ignore-failing-tests]`: compile, test, and make the
+  /// candidate the policy with no window. For a change made at the
+  /// console of the box itself; over the network, `commit confirmed`.
+  auto HandleCommit(const proto::Request& req)
+      -> proto::Response {
+    auto args = ParseCommitArgs(req.args, false);
+    if (!args) return MakeErr(req.id, "bad_argument", args.error());
+    if (auto no = CommitPreflight(req, "commit")) return *no;
+    if (candidate_.system) {
+      return MakeErr(req.id, "system_staged",
+          std::format(
+              "this session holds {} staged system edit(s), and a "
+              "plain `commit` applies the policy only and closes the "
+              "session. Nothing was applied",
+              candidate_.system_edits.size()),
+          "`commit confirmed` applies them with a confirm window; "
+          "`show diff system` shows them; `discard system` drops "
+          "them");
+    }
+    json result = json::object();
+    if (auto no = GateSources(req, args->ignore_tests, &result)) {
+      return *no;
     }
     // The sources are valid. They are not yet *live*: fd has to
     // recompile and swap them in, and that is a second outcome with
-    // its own way of failing. There is exactly one mechanism that
-    // applies a change on demand — the kReloadProg command below —
-    // and a cold start loads the last compiled bundle rather than the
-    // source, so a commit fd did not apply is not applied at all.
-    // (fd does configure a file watcher at cmd/fd.cc; it is off by
-    // default and is not what `commit` relies on.)
+    // its own way of failing. A cold start loads the last compiled
+    // bundle rather than the source, so a commit fd did not apply is
+    // not applied at all.
     auto reload = AskFd(fd_cmd::kReloadProg);
-    if (!reload.ok) {
-      // Leave the session open: the snapshots are the only way back to
-      // the previous policy, and the operator needs `rollback` to
-      // still work after a commit that did not take.
-      // "UNCHANGED" is a claim, and for one class of failure it is a
-      // FALSE one. fd refusing a bundle leaves the running policy
-      // intact and this wording is exact; fd not ANSWERING says
-      // nothing at all about whether it applied, because the reason
-      // it cannot answer is that it is busy applying. Measured on a
-      // booted image: this line appeared, and the reload had
-      // succeeded. Telling an operator their change did not take,
-      // and pointing them at `rollback`, is how a change that worked
-      // gets undone.
-      const bool unknown = reload.error.starts_with("no answer in");
-      const std::string what =
-          unknown
-              ? std::format("saved to {}, and whether fd loaded it is "
-                            "UNKNOWN: {}",
-                            cfg_.fw_source, reload.error)
-              : std::format("saved to {}, but the running policy is "
-                            "UNCHANGED: {}",
-                            cfg_.fw_source, reload.error);
-      return MakeErr(req.id,
-          unknown ? "outcome_unknown" : "not_applied", what,
-          unknown
-              ? "run `show policy` first — it reports what fd has in "
-                "the packet path beside the file on disk. Do NOT "
-                "`rollback` until you have: the change may have taken."
-              : "fix the cause and run `reload firewall`, or "
-                "`rollback` to restore the previous configuration");
-    }
+    // Leave the session open on a failure: the snapshots are the only
+    // way back to the previous policy, and the operator needs
+    // `rollback candidate` to still work after a commit that did not
+    // take.
+    if (!reload.ok) return ReloadFailed(req, reload);
 
-    json result = {
-        {"status", "committed"},
-        {"applied", true},
-        // Name the mechanism, not the intent: fd completed the swap
-        // before it answered.
-        {"mechanism", "fd hot-reload"},
-        {"reload", "applied by fd"},
-    };
+    result["status"] = "committed";
+    result["applied"] = true;
+    // Name the mechanism, not the intent: fd completed the swap
+    // before it answered.
+    result["mechanism"] = "fd hot-reload";
+    result["reload"] = "applied by fd";
+    result["note"] =
+        "live with no confirm window. Over the network, use `commit "
+        "confirmed`: it reverts by itself if the change cut you off";
     // fd's own account of what it installed.
     for (const char* field :
          {"version", "rules_installed", "program_updated"}) {
@@ -2255,10 +2639,307 @@ class FLocalTransport final
     }
     ForgetSessionStart();
     ReleaseLock();
-    candidate_.active = false;
-    candidate_.snapshots.clear();
-    candidate_.session_id.clear();
+    candidate_.Clear();
     return MakeOk(req.id, result);
+  }
+
+  /// `commit confirmed [minutes] [ignore-failing-tests]`: compile,
+  /// test, apply, and open a window. fd holds the way back, with this
+  /// session's starting files, so the session ends here and the
+  /// revert works after this process is gone.
+  auto HandleCommitConfirmed(const proto::Request& req)
+      -> proto::Response {
+    auto args = ParseCommitArgs(req.args, true);
+    if (!args) return MakeErr(req.id, "bad_argument", args.error());
+    if (auto no = CommitPreflight(req, "commit confirmed")) return *no;
+    const bool policy = PolicyDirty();
+    if (policy && candidate_.system) {
+      return MakeErr(req.id, "two_documents",
+          std::format(
+              "this session changed the policy and holds {} staged "
+              "system edit(s). They are two documents with two "
+              "windows, and one change waits at a time. Nothing was "
+              "applied",
+              candidate_.system_edits.size()),
+          "first `apply system confirmed` and `confirm`, then `commit "
+          "confirmed`; or `discard system` to drop the system edits");
+    }
+    if (!policy && candidate_.system) {
+      // Only the system configuration was edited: this is its apply.
+      auto resp = ApplyStagedSystem(
+          req, std::to_string(args->minutes), false);
+      if (resp.status == proto::ResponseStatus::Ok && !IsRefusal(resp)) {
+        ForgetSessionStart();
+        ReleaseLock();
+        candidate_.Clear();
+      }
+      return resp;
+    }
+    if (!policy) {
+      return MakeErr(req.id, "nothing_to_commit",
+          "this session changed nothing: the policy files are what "
+          "they were when `configure` opened. Nothing was applied",
+          "`set rule`, `edit` and the other verbs change the "
+          "candidate; `rollback candidate` closes the session");
+    }
+    auto status = FdStatus();
+    if (!status) {
+      if (auto err = RequireFd(req.id)) return *err;
+      return MakeErr(req.id, "fd_error",
+          "fd did not answer when asked for its status, so no "
+          "confirm window can be opened. Nothing was applied",
+          "`show status` says whether fd is up");
+    }
+    if (const auto old = FdTooOld(*status); !old.empty()) {
+      return MakeErr(req.id, "fd_too_old", old);
+    }
+    json result = json::object();
+    if (auto no = GateSources(req, args->ignore_tests, &result)) {
+      return *no;
+    }
+    std::map<std::string, std::optional<std::string>> before;
+    for (const auto& [path, text] : candidate_.snapshots) {
+      if (candidate_.created.contains(path)) {
+        before[path] = std::nullopt;
+      } else {
+        before[path] = text;
+      }
+    }
+    const auto summary = SessionSummary();
+    const auto id = ChangeId(NowSeconds(), req.user, summary);
+    auto reload = AskFd(
+        fd_cmd::kReloadProgConfirmed,
+        ApplyRequest(args->minutes, req.user, summary, id, {}, before)
+            .dump());
+    if (!reload.ok) {
+      if (reload.body.is_object() &&
+          reload.body.value("stage", "") == "compile") {
+        return MakeErr(req.id, "policy_error", reload.error,
+            "the running policy is unchanged and the session is "
+            "still open: fix it and commit again");
+      }
+      return ReloadFailed(req, reload);
+    }
+    for (const auto& [key, value] : reload.body.items()) {
+      result[key] = value;
+    }
+    json pending = {{"kind", "policy"},
+                    {"by", req.user},
+                    {"from", "cli"},
+                    {"summary", summary},
+                    {"left_s", reload.body.value("window_s", 0)}};
+    result["status"] = "applied, not confirmed";
+    result["applied"] = true;
+    result["summary"] = summary;
+    result["pending"] = pending;
+    result["next"] = NextSteps(pending, false);
+    ForgetSessionStart();
+    ReleaseLock();
+    candidate_.Clear();
+    return MakeOk(req.id, result);
+  }
+
+  /// `check`: the compiler's verdict on the policy files as they are
+  /// on disk, which inside `configure` is the candidate.
+  auto HandleCheckPolicy(const proto::Request& req) -> proto::Response {
+    if (ListFwFiles(cfg_.fw_source).empty()) {
+      return MakeErr(req.id, "no_sources",
+          std::format("no .fw source found at {}", cfg_.fw_source),
+          "check the configured source path exists and holds at "
+          "least one .fw file");
+    }
+    auto check = CheckSources();
+    check["candidate"] = candidate_.active;
+    check["what"] = "check";
+    return MakeOk(req.id, check);
+  }
+
+  /// `test`: the box's tests against the policy files as they are on
+  /// disk, which inside `configure` is the candidate.
+  auto HandleTestPolicy(const proto::Request& req) -> proto::Response {
+    auto check = CheckSources();
+    if (!check.value("ok", false)) {
+      check["candidate"] = candidate_.active;
+      check["what"] = "test";
+      check["note"] = "the policy does not compile, so its tests "
+                      "were not run";
+      return MakeOk(req.id, check);
+    }
+    auto test = TestSources();
+    test["ok"] = test.value("state", "") != "fail" &&
+                 test.value("state", "") != "error";
+    test["candidate"] = candidate_.active;
+    test["what"] = "test";
+    return MakeOk(req.id, test);
+  }
+
+  /// `confirm`: keep whatever is waiting, policy or system.
+  auto HandleConfirm(const proto::Request& req) -> proto::Response {
+    json done = json::array();
+    if (auto status = FdStatus()) {
+      if (auto p = PendingPolicy(*status); p.is_object()) {
+        auto reply = AskFd(fd_cmd::kConfirmProg,
+                           json{{"who", req.user}}.dump());
+        if (!reply.ok) {
+          return MakeErr(req.id, "fd_error",
+              std::format("fd did not confirm {}, so its timer is "
+                          "still running: {}",
+                          DescribePending(p), reply.error),
+              "`show status` says what is waiting");
+        }
+        p["confirmed"] = reply.body.value("confirmed", std::string());
+        done.push_back(std::move(p));
+      }
+    }
+    if (auto p = SystemPending(req); p.is_object()) {
+      auto resp = ConfdRequest(req, "confirm");
+      if (!resp || resp->status != proto::ResponseStatus::Ok) {
+        return MakeErr(req.id, "confd_error",
+            std::format("f-confd did not confirm {}, so its timer is "
+                        "still running: {}",
+                        DescribePending(p),
+                        !resp ? resp.error()
+                        : resp->error ? resp->error->message
+                                      : std::string("refused")),
+            "`show status` says what is waiting");
+      }
+      done.push_back(std::move(p));
+    }
+    if (done.empty()) {
+      if (auto denied = ConfdDenied(req.id)) return *denied;
+      if (auto err = RequireFd(req.id)) return *err;
+      return MakeErr(req.id, "not_pending",
+          "no change is waiting to be confirmed",
+          "`show status` names a pending change when there is one; "
+          "a window that ran out has already reverted");
+    }
+    return MakeOk(req.id, {{"status", "confirmed"},
+                           {"what", "confirm"},
+                           {"changes", done}});
+  }
+
+  /// `rollback now`: put the previous configuration back at once,
+  /// for whatever is waiting.
+  auto HandleRollbackNow(const proto::Request& req) -> proto::Response {
+    json done = json::array();
+    if (auto status = FdStatus()) {
+      if (auto p = PendingPolicy(*status); p.is_object()) {
+        if (const auto old = FdTooOld(*status); !old.empty()) {
+          return MakeErr(req.id, "fd_too_old", old);
+        }
+        auto reply = AskFd(fd_cmd::kRevertProg,
+                           json{{"who", req.user}}.dump());
+        if (!reply.ok) {
+          return MakeErr(req.id, "revert_failed",
+              std::format("THE CHANGE IS STILL RUNNING. fd did not "
+                          "revert {}: {}",
+                          DescribePending(p), reply.error),
+              "`show status` and `show policy` say what is loaded; "
+              "the window's own deadline tries once more");
+        }
+        p["reverted_to"] = reply.body.value("reverted_to", std::string());
+        p["source_restored"] =
+            reply.body.value("source_restored", json::array());
+        p["source_errors"] =
+            reply.body.value("source_errors", json::array());
+        done.push_back(std::move(p));
+      }
+    }
+    if (auto p = SystemPending(req); p.is_object()) {
+      auto resp = ConfdRequest(req, "rollback_previous", {}, {},
+                               std::chrono::seconds(30));
+      if (resp && resp->status != proto::ResponseStatus::Ok &&
+          resp->error &&
+          resp->error->message.find("no previous commit") !=
+              std::string::npos) {
+        // The first revision f-confd ever recorded on this box. Its
+        // timer can go back before it (to the configuration it found
+        // at startup); its `rollback previous` cannot, and going back
+        // by hand here would be this client guessing at what the
+        // daemon would do.
+        return MakeErr(req.id, "first_revision",
+            std::format(
+                "THE CHANGE IS STILL RUNNING. {} is the first revision "
+                "f-confd recorded on this box, and f-confd has no "
+                "command that goes back before its first revision. "
+                "Its window still reverts by itself",
+                DescribePending(p)),
+            "wait for the window to run out, or `confirm` to keep the "
+            "change. From the second revision on, `rollback now` "
+            "works: `apply system` once on a new box records the "
+            "first");
+      }
+      if (!resp || resp->status != proto::ResponseStatus::Ok) {
+        return MakeErr(req.id, "rollback_failed",
+            std::format("THE CHANGE IS STILL RUNNING. f-confd did not "
+                        "revert {}: {}",
+                        DescribePending(p),
+                        !resp ? resp.error()
+                        : resp->error ? resp->error->message
+                                      : std::string("refused")),
+            "`show status` says what is waiting; its own deadline "
+            "still applies");
+      }
+      done.push_back(std::move(p));
+    }
+    if (done.empty()) {
+      if (auto denied = ConfdDenied(req.id)) return *denied;
+      if (auto err = RequireFd(req.id)) return *err;
+      return MakeErr(req.id, "not_pending",
+          "no change is waiting to be confirmed, so there is nothing "
+          "to roll back now",
+          "to go back to an earlier system revision: `rollback system "
+          "[revision]` (`show commits` lists them). Inside `configure`, "
+          "`rollback candidate` discards the edits");
+    }
+    return MakeOk(req.id, {{"status", "reverted"},
+                           {"what", "rollback now"},
+                           {"changes", done}});
+  }
+
+  /// `extend [minutes]`: start the open window again.
+  auto HandleExtend(const proto::Request& req) -> proto::Response {
+    auto minutes = ParseWindowMinutes(req.args, 0);
+    if (!minutes) {
+      return MakeErr(req.id, "bad_argument", minutes.error(),
+                     "extend [minutes]");
+    }
+    if (auto status = FdStatus()) {
+      if (auto p = PendingPolicy(*status); p.is_object()) {
+        if (const auto old = FdTooOld(*status); !old.empty()) {
+          return MakeErr(req.id, "fd_too_old", old);
+        }
+        auto reply = AskFd(
+            fd_cmd::kExtendConfirm,
+            json{{"minutes", *minutes}, {"who", req.user}}.dump());
+        if (!reply.ok) {
+          return MakeErr(req.id, "fd_error",
+              std::format("fd did not extend the window; the old "
+                          "deadline stands: {}",
+                          reply.error));
+        }
+        p["left_s"] = reply.body.value("revert_in_s", *minutes * 60);
+        return MakeOk(req.id, {{"status", "extended"},
+                               {"what", "extend"},
+                               {"minutes", *minutes},
+                               {"changes", json::array({p})}});
+      }
+    }
+    if (auto p = SystemPending(req); p.is_object()) {
+      return MakeErr(req.id, "not_extendable",
+          std::format("{} is waiting, and a system change's window "
+                      "cannot be extended: f-confd has no command for "
+                      "it. Its deadline stands",
+                      DescribePending(p)),
+          "`confirm` keeps it; `rollback now` reverts it, and it can "
+          "be applied again with a longer window: `apply system "
+          "confirmed <minutes>`");
+    }
+    if (auto err = RequireFd(req.id)) return *err;
+    return MakeErr(req.id, "not_pending",
+        "no change is waiting to be confirmed, so there is no window "
+        "to extend",
+        "`show status` names a pending change when there is one");
   }
 
   auto HandleRollback(const proto::Request& req)
@@ -2280,17 +2961,27 @@ class FLocalTransport final
     std::vector<std::string> failed;
     for (const auto& [path, content] :
          candidate_.snapshots) {
+      // A file this session made is removed, not left behind empty.
+      if (candidate_.created.contains(path)) {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        if (ec) {
+          failed.push_back(path);
+        } else {
+          restored++;
+        }
+        continue;
+      }
       if (WriteFile(path, content)) {
         restored++;
       } else {
         failed.push_back(path);
       }
     }
+    const auto dropped_system = candidate_.system_edits.size();
     ForgetSessionStart();
     ReleaseLock();
-    candidate_.active = false;
-    candidate_.snapshots.clear();
-    candidate_.session_id.clear();
+    candidate_.Clear();
     if (!failed.empty()) {
       std::string names;
       for (const auto& p : failed) {
@@ -2307,6 +2998,7 @@ class FLocalTransport final
     return MakeOk(req.id, {
         {"status", "rolled back"},
         {"files_restored", restored},
+        {"system_edits_dropped", dropped_system},
     });
   }
 
@@ -2337,8 +3029,11 @@ class FLocalTransport final
       f << "# f firewall rules\n"
         << "# See: fwl --help\n\n"
         << "default allow\n";
-      // Snapshot the new file too.
-      candidate_.snapshots[target] = "";
+      // Snapshot the new file too: going back removes it.
+      if (!candidate_.snapshots.contains(target)) {
+        candidate_.snapshots[target] = "";
+        candidate_.created.insert(target);
+      }
     }
     // Snapshot if not already tracked.
     if (candidate_.snapshots.find(target) ==
@@ -2601,7 +3296,10 @@ class FLocalTransport final
     std::ofstream f(path);
     f << "# " << name << "\n\n"
       << "default allow\n";
-    candidate_.snapshots[path] = "";
+    if (!candidate_.snapshots.contains(path)) {
+      candidate_.snapshots[path] = "";
+      candidate_.created.insert(path);
+    }
     return MakeOk(req.id, {
         {"file", name},
         {"path", path},
@@ -2639,7 +3337,10 @@ class FLocalTransport final
       candidate_.snapshots[from] = ReadFile(from);
     }
     std::filesystem::rename(from, to);
-    candidate_.snapshots[to] = "";
+    if (!candidate_.snapshots.contains(to)) {
+      candidate_.snapshots[to] = "";
+      candidate_.created.insert(to);
+    }
     return MakeOk(req.id, {
         {"from", req.args[0]},
         {"to", to_name},
@@ -2720,6 +3421,15 @@ class FLocalTransport final
 
   auto HandleShowDiff(const proto::Request& req)
       -> proto::Response {
+    if (!req.args.empty() && req.args[0] == "system") {
+      return HandleShowDiffSystem(req);
+    }
+    if (!req.args.empty()) {
+      return MakeErr(req.id, "bad_argument",
+          std::format("unexpected '{}'", req.args[0]),
+          "`show diff` is the policy candidate; `show diff system` "
+          "is the staged system edits");
+    }
     if (!candidate_.active) {
       return MakeOk(req.id, {{"diff", ""}});
     }
@@ -2741,6 +3451,7 @@ class FLocalTransport final
   /// facts, and only one of them was ever being reported.
   auto HandleShowCommits(const proto::Request& req)
       -> proto::Response {
+    if (auto denied = ConfdDenied(req.id)) return *denied;
     if (!ConfdAvailable()) {
       return MakeErr(req.id, "no_confd",
           "f-confd is not running, and it is what records "
@@ -2859,6 +3570,135 @@ class FLocalTransport final
     return report.Ok();
   }
 
+  /// The system configuration an edit starts from: what this session
+  /// has staged, or the file.
+  auto SystemDocument() -> std::string {
+    if (candidate_.active && candidate_.system) return *candidate_.system;
+    return ReadFile(SystemConfigPath());
+  }
+
+  /// Say in a reply that a system change is live and not confirmed.
+  auto AddSystemWindow(const proto::Request& req, const json& confd_body,
+                       json* out) -> void {
+    std::int64_t left = kDefaultConfirmMinutes * 60;
+    if (confd_body.contains("confirm_within_s")) {
+      const auto v = confd_body["confirm_within_s"];
+      left = v.is_string() ? std::atoll(v.get<std::string>().c_str())
+                           : v.get<std::int64_t>();
+    }
+    json pending = {{"kind", "system"},
+                    {"by", req.user},
+                    {"from", "cli"},
+                    {"summary", ""},
+                    {"commit", confd_body.value("commit_id",
+                                                std::string())},
+                    {"left_s", left}};
+    (*out)["confirm_required"] = true;
+    (*out)["window_s"] = left;
+    (*out)["pending"] = pending;
+    (*out)["headline"] = std::format(
+        "live but NOT CONFIRMED: reverts in {} unless confirmed",
+        FormatLeft(left));
+    (*out)["next"] = NextSteps(pending, false);
+  }
+
+  /// Put this session's staged system edits on the box with one
+  /// confirm window.
+  auto ApplyStagedSystem(const proto::Request& req,
+                         const std::string& minutes, bool force)
+      -> proto::Response {
+    if (!candidate_.system) {
+      return MakeErr(req.id, "nothing_staged",
+          "this session holds no staged system edit");
+    }
+    const auto live = ReadFile(SystemConfigPath());
+    if (live != candidate_.system_base) {
+      return MakeErr(req.id, "stale_candidate",
+          std::format("{} changed on the box since this session "
+                      "staged its first system edit, so applying the "
+                      "staged text would undo that change unseen. "
+                      "Nothing was applied",
+                      SystemConfigPath()),
+          "`show diff system` shows the staged edits against the box "
+          "as it is now; `discard system` drops them so they can be "
+          "made again on the new base");
+    }
+    if (auto denied = ConfdDenied(req.id)) return *denied;
+    if (auto no = RefuseIfPending(req)) return *no;
+    auto installed =
+        sc::InstallArtifact(SystemConfigPath(), *candidate_.system);
+    if (!installed) {
+      return MakeErr(req.id, "write_failed", installed.error(),
+                     "root is needed to change the system "
+                     "configuration");
+    }
+    proto::Request on_disk = req;
+    on_disk.args = {minutes};
+    if (force) on_disk.args.push_back("force");
+    auto resp = ApplySystemConfirmedOnDisk(on_disk);
+    if (resp.status != proto::ResponseStatus::Ok || IsRefusal(resp)) {
+      // Nothing was applied, so the file goes back to what the box is
+      // running and the edits stay staged.
+      (void)sc::InstallArtifact(SystemConfigPath(), live);
+      return resp;
+    }
+    json body = json::parse(
+        std::string(resp.data.begin(), resp.data.end()), nullptr, false);
+    if (body.is_object()) {
+      body["staged_edits"] = candidate_.system_edits;
+      resp = MakeOk(req.id, body);
+    }
+    candidate_.system.reset();
+    candidate_.system_base.clear();
+    candidate_.system_edits.clear();
+    return resp;
+  }
+
+  /// `show diff system`: the staged system edits against the box.
+  auto HandleShowDiffSystem(const proto::Request& req)
+      -> proto::Response {
+    if (!candidate_.active || !candidate_.system) {
+      return MakeOk(req.id, {
+          {"diff", ""},
+          {"what", "system"},
+          {"note",
+           candidate_.active
+               ? "no system edit is staged in this session. A `set` "
+                 "verb (`set address`, `set vlan`, ...) stages one"
+               : "no session is open, so nothing is staged: outside "
+                 "`configure` a `set` verb is applied at once, with a "
+                 "confirm window. `show commits` lists what was "
+                 "applied"}});
+    }
+    const auto live = ReadFile(SystemConfigPath());
+    const auto diff = DiffSummary(live, *candidate_.system);
+    return MakeOk(req.id, {
+        {"diff", diff.value("same", false) ? std::string("no changes")
+                                           : DiffText(diff)},
+        {"what", "system"},
+        {"file", SystemConfigPath()},
+        {"added", diff.value("added", 0)},
+        {"removed", diff.value("removed", 0)},
+        {"edits", candidate_.system_edits},
+        {"stale", live != candidate_.system_base}});
+  }
+
+  /// `discard system`: drop this session's staged system edits.
+  auto HandleDiscardSystem(const proto::Request& req) -> proto::Response {
+    if (!candidate_.active || !candidate_.system) {
+      return MakeErr(req.id, "nothing_staged",
+          "no system edit is staged, so there is nothing to discard",
+          "`show diff system` shows what a session holds");
+    }
+    const auto n = candidate_.system_edits.size();
+    candidate_.system.reset();
+    candidate_.system_base.clear();
+    candidate_.system_edits.clear();
+    return MakeOk(req.id, {{"status", "discarded"},
+                           {"what", "discard system"},
+                           {"system_edits_dropped", n}});
+  }
+
   /// Put `document` in place as the system configuration and make it
   /// live, through f-confd when it is running. Returns the fields to
   /// merge into the reply.
@@ -2881,6 +3721,46 @@ class FLocalTransport final
       });
       return resp;
     }
+    if (candidate_.active) {
+      // Inside `configure` nothing is applied by a `set`: the edit is
+      // staged, and several of them get one confirm window. It was
+      // validated just above, so what is staged always validates.
+      if (!candidate_.system) {
+        candidate_.system_base = ReadFile(SystemConfigPath());
+      }
+      candidate_.system = document;
+      std::string what = out->value("action", std::string("edit"));
+      for (const char* key : {"interface", "zone", "value"}) {
+        const auto it = out->find(key);
+        if (it != out->end() && it->is_string() &&
+            !it->get<std::string>().empty()) {
+          what += " " + it->get<std::string>();
+        }
+      }
+      candidate_.system_edits.push_back(what);
+      json staged = *out;
+      staged["staged"] = true;
+      staged["applied"] = false;
+      staged["live"] = false;
+      staged["staged_edits"] = candidate_.system_edits;
+      staged["headline"] = std::format(
+          "staged, not applied: {} system edit(s) in this session",
+          candidate_.system_edits.size());
+      staged["next"] = json::array(
+          {"`show diff system` shows them against the box",
+           "`commit confirmed [minutes]` applies them with one confirm "
+           "window (`apply system confirmed` does the same and keeps "
+           "the session open)",
+           "`discard system` drops them"});
+      return MakeOk(req.id, staged);
+    }
+    // Before the file is written: a caller f-confd does not admit
+    // must not leave a system.yaml nothing has applied.
+    if (auto denied = ConfdDenied(req.id)) return *denied;
+    // One change waits at a time, and this one is about to open a
+    // window of its own.
+    if (auto no = RefuseIfPending(req)) return *no;
+    const auto previous = ReadFile(SystemConfigPath());
     auto installed =
         sc::InstallArtifact(SystemConfigPath(), document);
     if (!installed) {
@@ -2893,17 +3773,31 @@ class FLocalTransport final
       // Before f-confd touches anything, so the report below can name
       // the transition rather than the state it happens to find.
       const auto before = ServiceStatesNow(*parsed);
+      // Applied confirmed. A `set` used to be committed on the spot,
+      // with `rollback system` as the way back for whoever could
+      // still reach the box to type it.
+      auto put_back = [&] {
+        (void)sc::InstallArtifact(SystemConfigPath(), previous);
+      };
       auto sid = StageSystemConfig(req, false);
-      if (!sid) return sid.error();
-      auto committed = ConfdRequest(req, "commit", {}, *sid,
-                                    std::chrono::seconds(30));
+      if (!sid) {
+        put_back();
+        return sid.error();
+      }
+      auto committed = ConfdRequest(
+          req, "commit_confirmed",
+          {std::to_string(kDefaultConfirmMinutes)}, *sid,
+          std::chrono::seconds(30));
       if (!committed) {
+        put_back();
         return MakeErr(req.id, "confd_error", committed.error());
       }
       if (committed->status != proto::ResponseStatus::Ok) {
+        put_back();
         return MakeErr(req.id, "apply_failed",
             committed->error ? committed->error->message
-                             : "f-confd refused the change");
+                             : "f-confd refused the change",
+            "the running configuration and the file are unchanged");
       }
       auto body = ParseKv(std::string(committed->data.begin(),
                                       committed->data.end()));
@@ -2911,6 +3805,7 @@ class FLocalTransport final
       (*out)["commit_id"] = body.value("commit_id", "");
       (*out)["live"] = true;
       (*out)["activated"] = true;
+      AddSystemWindow(req, body, out);
       // f-confd applied and reconciled the units; this asks systemd
       // what came of it. A commit that returned Ok while the service
       // it bound is not running is the case this exists to catch, and
@@ -3044,7 +3939,7 @@ class FLocalTransport final
     sc::InterfaceSeed seed;
     seed.mac = ReadSysfs(iface, "address");
     auto edited = sc::SetInterfaceAddress(
-        ReadFile(SystemConfigPath()), iface, addr, seed);
+        SystemDocument(), iface, addr, seed);
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
     }
@@ -3169,64 +4064,151 @@ class FLocalTransport final
                       path));
     }
 
-    // A configure session is the way back. Snapshot before the write,
-    // so `rollback` restores what was there rather than what this
-    // command left.
-    if (candidate_.active &&
-        candidate_.snapshots.find(path) ==
-            candidate_.snapshots.end()) {
-      candidate_.snapshots[path] = ReadFile(path);
+    // What the edit is, in a line: for the session's summary, and for
+    // fd to name the window by.
+    std::string summary = out->value("action", std::string("edit"));
+    if (const auto zone = out->value("zone", std::string());
+        !zone.empty()) {
+      summary += " in " + zone;
     }
-
-    auto installed = sc::InstallArtifact(path, document);
-    if (!installed) {
-      return MakeErr(req.id, "write_failed", installed.error(),
-                     "root is needed to change the policy");
+    if (const auto stmt = out->value("statement", std::string());
+        !stmt.empty()) {
+      summary += ": " + stmt;
     }
-    (*out)["file"] = path;
-    (*out)["saved"] = true;
 
     if (candidate_.active) {
-      // Inside a session the operator's own `commit` is what makes it
+      // A configure session is the way back. Snapshot before the
+      // write, so `rollback candidate` restores what was there rather
+      // than what this command left.
+      if (candidate_.snapshots.find(path) ==
+          candidate_.snapshots.end()) {
+        candidate_.snapshots[path] = ReadFile(path);
+      }
+      auto installed = sc::InstallArtifact(path, document);
+      if (!installed) {
+        return MakeErr(req.id, "write_failed", installed.error(),
+                       "root is needed to change the policy");
+      }
+      candidate_.edits.push_back(summary);
+      (*out)["file"] = path;
+      (*out)["saved"] = true;
+      // Inside a session the operator's own commit is what makes it
       // live, and reloading here would apply half a candidate.
       (*out)["activated"] = false;
       (*out)["note"] =
           "a configure session is open: this is in the candidate, not "
-          "running — `commit` to load it, `rollback` to discard it";
+          "running. `show diff`, `check` and `test` look at it; "
+          "`commit confirmed` loads it, `rollback candidate` discards "
+          "it";
       return std::nullopt;
     }
 
-    auto reload = AskFd(fd_cmd::kReloadProg);
+    // Outside a session this one edit is the whole candidate, and it
+    // goes the way every change goes: tested, applied confirmed, with
+    // a window. It used to be written and reloaded with no way back.
+    if (auto no = RefuseIfPending(req)) return *no;
+    if (auto err = RequireFd(req.id)) return *err;
+    auto status = FdStatus();
+    if (!status) {
+      return MakeErr(req.id, "fd_error",
+          "fd did not answer when asked for its status, so no "
+          "confirm window can be opened. Nothing was changed",
+          "`show status` says whether fd is up");
+    }
+    if (const auto old = FdTooOld(*status); !old.empty()) {
+      return MakeErr(req.id, "fd_too_old", old);
+    }
+    const auto tests = ListPolicyTests(TestsDir());
+    PolicyTools tools{
+        .run =
+            [](const std::vector<std::string>& argv) {
+              auto [code, text] = RunSubprocess(argv);
+              return ToolResult{code, text};
+            },
+        .fwl = cfg_.fwl_path,
+        .scratch_dir = (fs::temp_directory_path(ec) /
+                        std::format("f-policy-test-{}", ::getpid()))
+                           .string(),
+        .file_name = fs::path(path).filename().string()};
+    const auto test = TestPolicyText(tools, document, tests);
+    fs::remove_all(tools.scratch_dir, ec);
+    const json compiled = {{"ok", true}};
+    if (const auto why = ApplyRefusal(compiled, test); !why.empty()) {
+      return MakeErr(req.id, "tests_failed",
+          std::format(
+              "with this edit {}: {} of {} pass, first failure {}. "
+              "{} is unchanged and the running policy is unchanged",
+              why == "the candidate fails its tests"
+                  ? std::string("the policy fails its tests")
+                  : why,
+              test.value("passed", 0), test.value("total", 0),
+              FirstFailure(test), path),
+          std::format(
+              "the tests are in {}. To make the edit anyway: "
+              "`configure`, the same command, `test`, then `commit "
+              "confirmed {}`",
+              TestsDir(), kIgnoreTestsFlag));
+    }
+    (*out)["tests"] = {{"state", test.value("state", std::string())},
+                       {"passed", test.value("passed", 0)},
+                       {"total", test.value("total", 0)}};
+
+    const auto id = ChangeId(NowSeconds(), req.user, summary);
+    // fd writes the file itself, having kept what was there: a policy
+    // that does not load leaves no edited file behind, and a revert
+    // puts the text back with the bundle.
+    auto reload = AskFd(
+        fd_cmd::kReloadProgConfirmed,
+        ApplyRequest(kDefaultConfirmMinutes, req.user, summary, id,
+                     {{path, document}}, {})
+            .dump());
     if (!reload.ok) {
       // Same distinction as `commit`, one verb over: a refusal is a
       // fact about the running policy, a timeout is the absence of
       // one.
-      const bool unknown = reload.error.starts_with("no answer in");
-      const std::string what =
-          unknown
-              ? std::format("saved to {}, and whether fd loaded it is "
-                            "UNKNOWN: {}",
-                            path, reload.error)
-              : std::format("saved to {}, but the running policy is "
-                            "UNCHANGED: {}",
-                            path, reload.error);
+      const bool unknown = reload.error.starts_with("no answer in") ||
+                           reload.error.starts_with("fd did not answer");
+      if (unknown) {
+        return MakeErr(req.id, "outcome_unknown",
+            std::format("whether fd wrote {} and loaded it is "
+                        "UNKNOWN: {}",
+                        path, reload.error),
+            "run `show status` and `show policy`: they report what "
+            "fd has in the packet path and whether a change is "
+            "waiting to be confirmed");
+      }
       return MakeErr(req.id,
-          unknown ? "outcome_unknown" : "not_applied", what,
-          unknown
-              ? "run `show policy` — it reports what fd has in the "
-                "packet path beside the file on disk, which is the "
-                "only thing that answers this"
-              : "fix the cause and run `reload firewall`; the edit is "
-                "on disk and will be loaded at the next start");
+          reload.body.is_object() &&
+                  reload.body.value("stage", "") == "compile"
+              ? "policy_error"
+              : "not_applied",
+          std::format("{} is unchanged and the running policy is "
+                      "UNCHANGED: {}",
+                      path, reload.error),
+          "fix the cause and run the command again");
     }
+    (*out)["file"] = path;
+    (*out)["saved"] = true;
     (*out)["activated"] = true;
-    (*out)["mechanism"] = "fd hot-reload";
+    (*out)["mechanism"] = "fd hot-reload, confirmed";
     for (const char* field :
-         {"version", "rules_installed", "program_updated"}) {
+         {"version", "program_updated", "revert_to", "window_s",
+          "warning"}) {
       if (reload.body.contains(field)) {
         (*out)[field] = reload.body[field];
       }
     }
+    json pending = {{"kind", "policy"},
+                    {"by", req.user},
+                    {"from", "cli"},
+                    {"summary", summary},
+                    {"left_s", reload.body.value("window_s", 0)}};
+    (*out)["confirm_required"] = true;
+    (*out)["pending"] = pending;
+    (*out)["headline"] = std::format(
+        "live but NOT CONFIRMED: reverts in {} unless confirmed",
+        FormatLeft(pending.value("left_s", 0)));
+    (*out)["next"] = NextSteps(pending, false);
     return std::nullopt;
   }
 
@@ -3625,7 +4607,7 @@ class FLocalTransport final
     const std::string stance =
         req.args.size() > 1 ? req.args[1] : std::string();
     auto edited =
-        sc::SetZone(ReadFile(SystemConfigPath()), zone, stance);
+        sc::SetZone(SystemDocument(), zone, stance);
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
     }
@@ -3661,7 +4643,7 @@ class FLocalTransport final
                      "Usage: no zone <name>");
     }
     const auto& zone = req.args[0];
-    auto edited = sc::ClearZone(ReadFile(SystemConfigPath()), zone);
+    auto edited = sc::ClearZone(SystemDocument(), zone);
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
     }
@@ -3698,7 +4680,7 @@ class FLocalTransport final
       seed.mac = ReadSysfs(iface, "address");
     }
     auto edited = sc::SetInterfaceZone(
-        ReadFile(SystemConfigPath()), iface, zone, seed);
+        SystemDocument(), iface, zone, seed);
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
     }
@@ -3735,7 +4717,7 @@ class FLocalTransport final
     }
     const auto& iface = req.args[0];
     auto edited =
-        sc::ClearInterfaceZone(ReadFile(SystemConfigPath()), iface);
+        sc::ClearInterfaceZone(SystemDocument(), iface);
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
     }
@@ -3779,7 +4761,7 @@ class FLocalTransport final
     const std::string lease =
         req.args.size() > 2 ? req.args[2] : std::string();
     auto edited = sc::SetDhcpServer(
-        ReadFile(SystemConfigPath()), zone, range.substr(0, dash),
+        SystemDocument(), zone, range.substr(0, dash),
         range.substr(dash + 1), lease);
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
@@ -3805,7 +4787,7 @@ class FLocalTransport final
                      "Usage: no dhcp <zone>");
     }
     auto edited =
-        sc::ClearDhcpServer(ReadFile(SystemConfigPath()),
+        sc::ClearDhcpServer(SystemDocument(),
                             req.args[0]);
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
@@ -3830,7 +4812,7 @@ class FLocalTransport final
     const auto& zone = req.args[0];
     std::vector<std::string> upstreams(req.args.begin() + 1,
                                        req.args.end());
-    auto edited = sc::SetDnsForwarder(ReadFile(SystemConfigPath()),
+    auto edited = sc::SetDnsForwarder(SystemDocument(),
                                       zone, upstreams);
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
@@ -3869,7 +4851,7 @@ class FLocalTransport final
     const auto& zone = req.args[0];
     std::vector<std::string> servers(req.args.begin() + 1,
                                      req.args.end());
-    auto edited = sc::SetDhcpDnsServers(ReadFile(SystemConfigPath()),
+    auto edited = sc::SetDhcpDnsServers(SystemDocument(),
                                         zone, servers);
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
@@ -3903,7 +4885,7 @@ class FLocalTransport final
                      "Usage: set hostname <name>");
     }
     auto edited =
-        sc::SetHostname(ReadFile(SystemConfigPath()), req.args[0]);
+        sc::SetHostname(SystemDocument(), req.args[0]);
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
     }
@@ -4081,7 +5063,7 @@ class FLocalTransport final
 
   auto HandleHostnameClear(const proto::Request& req)
       -> proto::Response {
-    auto edited = sc::ClearHostname(ReadFile(SystemConfigPath()));
+    auto edited = sc::ClearHostname(SystemDocument());
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
     }
@@ -4101,7 +5083,7 @@ class FLocalTransport final
 
   auto HandleTimezoneClear(const proto::Request& req)
       -> proto::Response {
-    auto edited = sc::ClearTimezone(ReadFile(SystemConfigPath()));
+    auto edited = sc::ClearTimezone(SystemDocument());
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
     }
@@ -4138,7 +5120,7 @@ class FLocalTransport final
       }
     }
     auto edited =
-        sc::SetTimezone(ReadFile(SystemConfigPath()), tz);
+        sc::SetTimezone(SystemDocument(), tz);
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
     }
@@ -4189,7 +5171,7 @@ class FLocalTransport final
           "Usage: set log remote <host> [port <n>] "
           "[protocol udp|tcp]");
     }
-    auto edited = sc::SetLogRemote(ReadFile(SystemConfigPath()),
+    auto edited = sc::SetLogRemote(SystemDocument(),
                                    host, port, proto);
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
@@ -4213,7 +5195,7 @@ class FLocalTransport final
                      "Usage: no log remote <host>");
     }
     auto edited =
-        sc::ClearLogRemote(ReadFile(SystemConfigPath()), req.args[0]);
+        sc::ClearLogRemote(SystemDocument(), req.args[0]);
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
     }
@@ -4251,7 +5233,7 @@ class FLocalTransport final
       return MakeErr(req.id, "bad_argument",
           std::format("vlan id '{}' is not a number", id));
     }
-    auto edited = sc::SetVlan(ReadFile(SystemConfigPath()), name,
+    auto edited = sc::SetVlan(SystemDocument(), name,
                               parent, std::stoi(id));
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
@@ -4308,7 +5290,7 @@ class FLocalTransport final
           "Usage: set route <prefix> via <address> "
           "[interface <name>] [metric <n>]");
     }
-    auto edited = sc::SetRoute(ReadFile(SystemConfigPath()), dest,
+    auto edited = sc::SetRoute(SystemDocument(), dest,
                                via, iface, metric);
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
@@ -4337,7 +5319,7 @@ class FLocalTransport final
                      "Usage: no route <prefix>");
     }
     auto edited =
-        sc::ClearRoute(ReadFile(SystemConfigPath()), req.args[0]);
+        sc::ClearRoute(SystemDocument(), req.args[0]);
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
     }
@@ -4417,7 +5399,7 @@ class FLocalTransport final
     // a zone nobody pointed it at. `set ntp <zone> serve ...` is not
     // a shape this takes -- turn it on deliberately or not at all.
     const bool serve = false;
-    auto edited = sc::SetNtp(ReadFile(SystemConfigPath()), zone,
+    auto edited = sc::SetNtp(SystemDocument(), zone,
                              upstreams, serve);
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
@@ -4452,7 +5434,7 @@ class FLocalTransport final
       return MakeErr(req.id, "missing_args", "Usage: no ntp <zone>");
     }
     auto edited =
-        sc::ClearNtp(ReadFile(SystemConfigPath()), req.args[0]);
+        sc::ClearNtp(SystemDocument(), req.args[0]);
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
     }
@@ -4472,7 +5454,7 @@ class FLocalTransport final
       return MakeErr(req.id, "missing_args",
                      "Usage: no dns <zone>");
     }
-    auto edited = sc::ClearDnsForwarder(ReadFile(SystemConfigPath()),
+    auto edited = sc::ClearDnsForwarder(SystemDocument(),
                                         req.args[0]);
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
@@ -4495,26 +5477,39 @@ class FLocalTransport final
           "Usage: no address <interface> [addr/prefix]");
     }
     const auto& iface = req.args[0];
-    auto edited =
-        sc::ClearInterfaceAddress(ReadFile(SystemConfigPath()),
-                                  iface);
+    const std::string cidr = req.args.size() > 1 ? req.args[1] : "";
+    const auto before = SystemDocument();
+    // Exactly the address named, of either family, or the only one
+    // there is. This used to delete the IPv4 `address:` line whatever
+    // was named, and could not reach `address6:` at all.
+    auto edited = sc::RemoveInterfaceAddress(before, iface, cidr);
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    // What was removed, for the reply and for the live link: with no
+    // cidr given it is whichever line the edit took out.
+    std::string removed = cidr;
+    if (removed.empty()) {
+      if (auto was = sc::ParseSystemConfigString(before)) {
+        if (const auto* i = was->FindInterface(iface)) {
+          removed = !i->address.empty() ? i->address : i->address6;
+        }
+      }
     }
 
     json j = {
         {"interface", iface},
         {"action", "remove address"},
-        {"value", req.args.size() > 1 ? req.args[1] : "all"},
+        {"value", removed},
         {"config", SystemConfigPath()},
         {"live", false},
     };
     if (auto fail = InstallSystemDocument(req, *edited, &j)) {
       return *fail;
     }
-    if (j.value("via", "") == "direct" && req.args.size() > 1) {
+    if (j.value("via", "") == "direct" && !removed.empty()) {
       auto [rc, out] = RunSubprocess(
-          {"ip", "addr", "del", req.args[1], "dev", iface});
+          {"ip", "addr", "del", removed, "dev", iface});
       j["live"] = rc == 0 ||
                   out.find("Cannot assign") != std::string::npos;
       if (!j["live"].get<bool>() && !out.empty()) {
@@ -5368,7 +6363,7 @@ class FLocalTransport final
     const auto& zone = candidates.front();
 
     auto edited = sc::SetDhcpReservation(
-        ReadFile(SystemConfigPath()), zone, mac, address, hostname);
+        SystemDocument(), zone, mac, address, hostname);
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
     }
@@ -5401,7 +6396,7 @@ class FLocalTransport final
                      "Usage: no reservation <mac>");
     }
     auto edited = sc::ClearDhcpReservation(
-        ReadFile(SystemConfigPath()), req.args[0]);
+        SystemDocument(), req.args[0]);
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
     }
@@ -5519,6 +6514,43 @@ class FLocalTransport final
 
   auto HandleApplySystemConfirmed(const proto::Request& req)
       -> proto::Response {
+    // `apply system confirmed [minutes] [force]`.
+    proto::Request with_window = req;
+    bool force = false;
+    std::vector<std::string> rest;
+    for (const auto& a : req.args) {
+      if (a == "force") {
+        force = true;
+      } else {
+        rest.push_back(a);
+      }
+    }
+    if (rest.size() > 1) {
+      return MakeErr(req.id, "bad_argument",
+          std::format("unexpected '{}'", rest[1]),
+          "apply system confirmed [minutes] [force]");
+    }
+    // The window is f-confd's to judge when one is named (it takes a
+    // fraction of a minute, which its own tests use); only its absence
+    // is decided here.
+    const std::string window =
+        rest.empty() ? std::to_string(kDefaultConfirmMinutes) : rest[0];
+    if (candidate_.active && candidate_.system) {
+      return ApplyStagedSystem(req, window, force);
+    }
+    with_window.args = {window};
+    if (force) with_window.args.push_back("force");
+    if (auto denied = ConfdDenied(req.id)) return *denied;
+    if (ConfdAvailable()) {
+      if (auto no = RefuseIfPending(req)) return *no;
+    }
+    return ApplySystemConfirmedOnDisk(with_window);
+  }
+
+  /// Apply what is in the system configuration file, confirmed.
+  /// `req.args` is `<minutes> [force]`.
+  auto ApplySystemConfirmedOnDisk(const proto::Request& req)
+      -> proto::Response {
     sc::SystemConfig cfg;
     std::optional<proto::Response> fail;
     if (!LoadSystem(req, &cfg, &fail)) return *fail;
@@ -5535,6 +6567,7 @@ class FLocalTransport final
       return MakeErr(req.id, "missing_args",
           "usage: apply system confirmed <minutes> [force]");
     }
+    if (auto denied = ConfdDenied(req.id)) return *denied;
     if (!ConfdAvailable()) {
       return MakeErr(req.id, "no_confd",
           "the revert timer lives in f-confd, which is not "
@@ -5570,6 +6603,7 @@ class FLocalTransport final
     body["via"] = "f-confd";
     body["addressing"] = AddressingJson(cfg);
     body["confirm_required"] = true;
+    AddSystemWindow(req, body, &body);
     AddArtifactSweep(cfg, stale_before, &body);
     auto pending = PendingRenames(cfg);
     body["pending"] = pending;
@@ -5614,6 +6648,7 @@ class FLocalTransport final
           "ping <address> | counter <name> increasing | "
           "script <path>");
     }
+    if (auto denied = ConfdDenied(req.id)) return *denied;
     if (!ConfdAvailable()) {
       return MakeErr(req.id, "no_confd",
           "the revert timer and the health check both live in "
@@ -5653,6 +6688,7 @@ class FLocalTransport final
     body["via"] = "f-confd";
     body["addressing"] = AddressingJson(cfg);
     body["confirm_required"] = true;
+    AddSystemWindow(req, body, &body);
     AddArtifactSweep(cfg, stale_before, &body);
     auto pending = PendingRenames(cfg);
     body["pending"] = pending;
@@ -5671,6 +6707,7 @@ class FLocalTransport final
   /// way back.
   auto HandleRollbackSystem(const proto::Request& req)
       -> proto::Response {
+    if (auto denied = ConfdDenied(req.id)) return *denied;
     if (!ConfdAvailable()) {
       return MakeErr(req.id, "no_confd",
           "f-confd is not running, and it is what holds the "
@@ -5714,6 +6751,7 @@ class FLocalTransport final
 
   auto HandleConfirmSystem(const proto::Request& req)
       -> proto::Response {
+    if (auto denied = ConfdDenied(req.id)) return *denied;
     if (!ConfdAvailable()) {
       return MakeErr(req.id, "no_confd",
           "f-confd is not running, so no confirm window is open");
@@ -5905,6 +6943,16 @@ class FLocalTransport final
 
   auto HandleApplySystem(const proto::Request& req)
       -> proto::Response {
+    if (candidate_.active && candidate_.system) {
+      return MakeErr(req.id, "system_staged",
+          std::format(
+              "this session holds {} staged system edit(s), which "
+              "`apply system` does not look at: it applies the file. "
+              "Nothing was applied",
+              candidate_.system_edits.size()),
+          "`apply system confirmed [minutes]` applies the staged "
+          "edits with a confirm window; `discard system` drops them");
+    }
     sc::SystemConfig cfg;
     std::optional<proto::Response> fail;
     if (!LoadSystem(req, &cfg, &fail)) return *fail;
@@ -5924,6 +6972,7 @@ class FLocalTransport final
 
     // Prefer f-confd: one writer, a recorded revision, and a box that
     // can be rolled back to a named configuration afterwards.
+    if (auto denied = ConfdDenied(req.id)) return *denied;
     if (ConfdAvailable()) {
       const auto before = ServiceStatesNow(cfg);
       auto sid = StageSystemConfig(req, force);

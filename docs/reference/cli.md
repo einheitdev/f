@@ -1,14 +1,277 @@
 # CLI reference
 
-`einheit-f` is both a one-shot command and an interactive shell. Run it with a command as arguments to get one answer and exit; run it with no arguments to get a prompt with completion, history and a status bar.
+<!-- GENERATED from the commands `einheit-f` registers. Do not edit: change the command's help in adapters/cli/src/adapter.cc, or the hand-written notes in docs/reference/cli-notes.md, and run `F_UPDATE_CLI_REFERENCE=1 build/tests/test_fw_cli_reference`. The test `CliReference.TheCheckedInPageIsWhatTheCommandsSay` fails while this file differs. -->
 
-```
-$ einheit-f show system
-$ einheit-f
-karl@f> show system
-```
+`einheit-f` is both a one-shot command and an interactive shell. Run it with a command as arguments to get one answer and exit; run it with no arguments to get a prompt with completion, history and a status bar. `help <command>` prints a command's full help; the tables below carry its first sentence.
 
-## Global options
+The **role** is the least one that may run the command: `any` caller, an `operator`, or an `admin` (root, or the `f-operator` / `f-admin` groups). **Goes through** says how the command relates to the change pipeline (candidate, check, test, apply with a confirm window, confirm or revert), which the notes below describe.
+
+101 commands, and 26 of the shell's own.
+
+## Commands
+
+### apply
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `apply system [force]` | operator | applies with NO window | Generate, validate and install the daemon configs from the system configuration |
+| `apply system auto <minutes> <check>...` | operator | applies and opens a confirm window | Apply the system configuration and let a health check on this box confirm it. |
+| `apply system confirmed [<minutes>] [force]` | operator | applies and opens a confirm window | Apply the system configuration and roll it back automatically unless `confirm` is run within the window (5 minutes unless you name one). |
+
+### check
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `check` | any | works on the candidate | Compile-check the policy files as they are on disk: inside `configure`, the candidate. |
+| `check system` | any | works on the candidate | Validate the system configuration without applying it |
+
+### clear
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `clear configure lock [force]` | admin | immediate, not through the pipeline | Free configure mode without taking it, the verb for a session whose SSH connection dropped. |
+
+### commit
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `commit [ignore-failing-tests]` | operator | applies with NO window | Compile and test the candidate and make it the policy, with NO confirm window. |
+| `commit confirmed [<minutes>] [ignore-failing-tests]` | operator | applies and opens a confirm window | Compile, test and apply the candidate, and open a confirm window (5 minutes unless you name one, 1 to 1440). |
+
+### configure
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `configure` | operator | works on the candidate | Open a policy candidate: snapshot the .fw files so `rollback` can put them back, and hold the edits until `commit`. |
+| `configure force` | admin | works on the candidate | Take configure mode from whoever holds it. |
+
+### confirm
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `confirm` | operator | ends or extends a window | Keep the change that is waiting to be confirmed, policy or system, whoever applied it and whether it was applied here or in the web console. |
+| `confirm firewall` | operator | ends or extends a window | Keep the policy from the last `reload firewall confirmed` and disarm its revert timer. |
+| `confirm system` | operator | ends or extends a window | Keep the configuration applied by `apply system confirmed`, cancels the automatic rollback |
+
+### delete
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `delete file <name>` | operator | works on the candidate | Delete a .fw rules file |
+
+### discard
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `discard system` | operator | works on the candidate | Drop the system edits this session has staged, leaving the policy candidate as it is |
+
+### edit
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `edit [<file>]` | operator | works on the candidate | Open a firewall rules file in the editor (default: main source file) |
+
+### endpoint
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `endpoint attach <ifname> <identity> [<zone>...]` | operator | immediate, not through the pipeline | Put the running policy's tc programs on a pod's host-side interface, now, with no compile and no reload: one shared program per hook, the same for every endpoint. |
+| `endpoint detach <ifname>` | operator | immediate, not through the pipeline | Take the tc programs off an endpoint, then delete its identity. |
+
+### extend
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `extend [<minutes>]` | operator | ends or extends a window | Start the confirm window of the pending policy change again: that many minutes from now (5 when left out). |
+
+### load
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `load config <file> [force]` | admin | applies with NO window | Restore a configuration saved with `save config`. |
+
+### new
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `new file <name>` | operator | works on the candidate | Create a new .fw rules file |
+
+### no
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `no address <interface> [<address>]` | operator | system: staged in `configure`; outside it, applied with a confirm window | Remove an address from an interface. |
+| `no autoreload` | admin | immediate, not through the pipeline | Turn off source-file autoreload. |
+| `no dhcp <zone>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Stop serving DHCP on a zone. |
+| `no dns <zone>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Stop forwarding DNS for a zone |
+| `no forward <zone> <proto> <port>` | operator | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Remove both halves of a port forward |
+| `no hostname` | admin | system: staged in `configure`; outside it, applied with a confirm window | Stop managing the name. |
+| `no interface zone <interface>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Take an interface out of its zone, leaving it declared and in no zone |
+| `no log remote <host>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Stop copying the log to a collector. |
+| `no ntp <zone>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Stop learning and serving time on a zone |
+| `no reservation <mac>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Remove a static reservation |
+| `no route <prefix>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Remove a static route by its destination prefix. |
+| `no rule <zone> <position>` | operator | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Remove a statement from a zone's block by the position `show policy` gives it |
+| `no timezone` | admin | system: staged in `configure`; outside it, applied with a confirm window | Stop managing the timezone. |
+| `no ui user <name>` | admin | immediate, not through the pipeline | Remove a web UI account. |
+| `no zone <name>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Remove a zone. |
+
+### reload
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `reload firewall [<confirmed>] [<minutes>]` | operator | applies the file; `confirmed <minutes>` opens a window | Recompile the policy source and hot-swap it. |
+
+### rename
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `rename file <from> <to>` | operator | works on the candidate | Rename a .fw rules file |
+
+### rollback
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `rollback candidate` | operator | works on the candidate | Restore the .fw files to what they were when `configure` opened, and discard the session |
+| `rollback now` | operator | ends or extends a window | Put the previous configuration back at once, for the change that is waiting to be confirmed: what its window would do when it ran out, without the wait. |
+| `rollback system [<revision>]` | operator | applies with NO window | Restore a system-configuration revision f-confd recorded, the previous one, or the id from `show commits`. |
+
+### save
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `save config` | operator | immediate, not through the pipeline | Write this box's whole configuration, system, policy and daemon settings, as one document on stdout. |
+
+### set
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `set address <interface> <address>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Set an interface's address in the system configuration (accepts a CIDR or 'dhcp') and apply it |
+| `set autoreload <state> [<seconds>]` | admin | immediate, not through the pipeline | Whether the box recompiles and hot-swaps the policy when its source file changes on disk. |
+| `set conntrack <field> <seconds>` | admin | immediate, not through the pipeline | How long an idle flow stays tracked, and how often the daemon sweeps expired ones. |
+| `set dhcp <zone> <range> [<lease>]` | operator | system: staged in `configure`; outside it, applied with a confirm window | Serve DHCP on a zone. |
+| `set dhcp dns <zone> [<server>...]` | operator | system: staged in `configure`; outside it, applied with a confirm window | Resolvers the DHCP server advertises to clients. |
+| `set dns <zone> [<upstream>...]` | operator | system: staged in `configure`; outside it, applied with a confirm window | Forward DNS for a zone. |
+| `set editor [<name>]` | any | immediate, not through the pipeline | Set preferred editor (vim, nano, emacs) |
+| `set forward <zone> <proto> <port> <target> [<from>...]` | operator | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Forward a port to a machine inside. |
+| `set hostname <name>` | admin | system: staged in `configure`; outside it, applied with a confirm window | Name this box. |
+| `set interface zone <interface> <zone>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Put an interface in a zone, declaring the interface (pinned to its MAC) if the configuration does not mention it yet. |
+| `set link <interface> <state>` | operator | immediate, not through the pipeline | Bring an interface administratively up or down on the live link, now. |
+| `set log level <level>` | admin | immediate, not through the pipeline | How much the daemon logs. |
+| `set log remote <host> [<spec>...]` | operator | system: staged in `configure`; outside it, applied with a confirm window | Copy this box's log to a collector. |
+| `set mtu <interface> <mtu>` | operator | immediate, not through the pipeline | Set an interface's MTU on the live link, now. |
+| `set ntp <zone> [<upstream>...]` | operator | system: staged in `configure`; outside it, applied with a confirm window | Where this box learns the time. |
+| `set reservation <mac> <address> [<hostname>]` | operator | system: staged in `configure`; outside it, applied with a confirm window | Pin a MAC to an address in the system configuration, so the board keeps it across reboots |
+| `set route <prefix> <spec>...` | operator | system: staged in `configure`; outside it, applied with a confirm window | A static route: which next hop reaches a prefix. |
+| `set rule <zone> <action> [<match>...]` | operator | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Add an allow or drop rule to a zone's block. |
+| `set timezone <zone>` | admin | system: staged in `configure`; outside it, applied with a confirm window | The zone this box reports its timestamps in. |
+| `set ui user <name> <role>...` | admin | immediate, not through the pipeline | Create a web UI account, or reset its password and role. |
+| `set vlan <name> <spec>...` | operator | system: staged in `configure`; outside it, applied with a confirm window | Declare an 802.1Q subinterface on a trunk port, so the box can address a VLAN and bind DHCP or DNS to it. |
+| `set zone <name> [<ipv6>]` | operator | system: staged in `configure`; outside it, applied with a confirm window | Declare a zone in the system configuration, or change its IPv6 stance. |
+
+### show
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `show boot` | any | reads | What the last boot did: which revision was applied, whether every step worked, and whether the box disagreed with the configuration once it was on. |
+| `show commits` | any | reads | System-configuration revisions f-confd has recorded, who applied what, and when. |
+| `show config` | any | reads | The policy files as text. |
+| `show configure lock` | any | reads | Who holds configure mode, since when, whether their session is still running, and whether an editor is open in it |
+| `show conntrack` | any | reads | Connection-tracking table entries |
+| `show counters [<counter>]` | any | reads | What the policy's own `count <name>` statements have counted, per zone, the map the datapath writes, read back under the names the policy gave the counters |
+| `show device <device>` | any | reads | Everything known about one device: its lease, its zone, and the connections it currently has open |
+| `show diff` | any | reads | What the open candidate changed in the policy files, against the snapshot `configure` took |
+| `show diff system` | any | reads | The system edits this session has staged, against the system configuration on the box |
+| `show drops` | any | reads | Packets the policy dropped, and the rule that dropped each |
+| `show endpoints` | any | reads | Every endpoint attached at runtime: its identity, zone and attach mode, and whether the running policy's program is on each hook right now -- asked of the kernel. |
+| `show files` | any | reads | List firewall rule files |
+| `show install` | any | reads | What this box has of the deployable set, and what it is missing |
+| `show interfaces` | any | reads | Network interfaces, addresses, counters |
+| `show ipv6` | any | reads | Per-zone IPv6 stance: advertisements refused, and whether anything autoconfigured anyway |
+| `show leases [<filter>]` | any | reads | Devices that have taken a DHCP address: what they are, when they appeared, when they were last seen. |
+| `show log [<lines>]` | any | reads | Recent daemon log entries |
+| `show nat` | any | reads | Active NAT translations and masquerade source |
+| `show policy [<zone>]` | any | reads | What fd has LOADED, zone by zone in policy order, and the source on disk beside it, with a verdict on whether the file is still the policy in the packet path. |
+| `show routes` | any | reads | Where traffic goes: the static routes and the per-interface default gateways, which are routes too. |
+| `show services` | any | reads | DHCP/DNS health, and what they are bound to |
+| `show status` | any | reads | Daemon status, uptime, attach state |
+| `show storage` | any | reads | Disk, compiled bundles, and whether log events are being dropped |
+| `show system` | any | reads | Interfaces, zones and where services will answer |
+| `show table <table>` | any | reads | One table's entries, as the kernel holds them. |
+| `show tables` | any | reads | Every table the running policy declares: how full it is, whether it can be changed at runtime, and whether it has been since the policy was loaded -- once it has, the policy text alone no longer says what this box enforces. |
+| `show time` | any | reads | The clock, whether it is synchronised, and whether this board can keep time across a power cut |
+| `show ui users` | admin | reads | The web UI's accounts and their roles |
+| `show version` | any | reads | What software this box is running, both this CLI and the daemon it is talking to. |
+| `show zones` | any | reads | Zones, interfaces, redirect topology, and what each zone allowed and dropped |
+
+### table
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `table add <table> <entry>...` | operator | immediate, not through the pipeline | Add entries to a writable table, now, without a recompile or a reload: the next packet sees them. |
+| `table del <table> <entry>...` | operator | immediate, not through the pipeline | Remove entries from a writable table, now, named by key (no identity). |
+| `table forget <table> <entry>...` | operator | immediate, not through the pipeline | Delete addresses a table's own rules remembered (`remember ... |
+| `table list [<table>]` | any | reads | Every table the running policy declares: how full it is, whether it can be changed at runtime, and whether it has been since the policy was loaded -- once it has, the policy text alone no longer says what this box enforces. |
+| `table reload <table>...` | operator | immediate, not through the pipeline | Re-read a table's source file now and bring the kernel to match it, without reloading the policy. |
+| `table replace <table> [<entry>...]` | operator | immediate, not through the pipeline | Make a writable table hold exactly these entries -- the bulk refresh a feeder does. |
+
+### test
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `test` | any | works on the candidate | Run the box's tests (`tests/*.pkt` beside the policy) against the policy files as they are on disk: inside `configure`, the candidate. |
+
+## The shell's own commands
+
+| Command | Role | What it does |
+|---|---|---|
+| `?` | any | Show help for a command or topic (same as `help`) |
+| `alias` | any | List aliases; `alias <name> <expansion...>` to define, `alias delete <name>` to remove. |
+| `daemon start` | admin | Start the daemon via systemd (local only) |
+| `daemon status` | any | Show the service's systemd status (local only) |
+| `doctor` | any | Run framework health checks (transport, schema, theme, keys) |
+| `exit` | any | Exit the shell |
+| `explain` | any | Show the wire representation + role + session requirement for a command |
+| `help` | any | Show help for a command or topic |
+| `history [<count>]` | any | Show this user's command history: when, mode, and the commit each config command produced |
+| `history explore` | any | Browse history full-screen: filter to config commands, jump to a commit's diff, roll back to before it |
+| `history replay <from> [<to>]` | admin | Re-send a run of recorded commands into a fresh candidate (nothing is committed) |
+| `logs` | any | Print daemon logs; use `logs --follow` |
+| `macro delete` | any | Remove a saved macro |
+| `macro end` | any | Stop recording the current macro |
+| `macro list` | any | List saved macros |
+| `macro record` | any | Start recording a macro; `macro end` stops |
+| `macro run` | any | Replay a saved macro by name |
+| `macro show` | any | Show the commands in a saved macro |
+| `quit` | any | Exit the shell |
+| `shell` | admin | Drop to a POSIX shell (audit-logged) |
+| `show env` | any | Show terminal caps, active theme, aliases, target, session |
+| `show schema` | any | List every configurable path with type + help |
+| `statusbar` | any | Toggle the status chips line above the prompt: `statusbar on\|off` |
+| `theme list` | any | List shipped named themes |
+| `theme use` | any | Switch to a named theme for the remainder of this session |
+| `watch` | any | Re-run a show command on event |
+
+## Notes
+
+What follows is written by hand: why things are the way they are. The tables above are generated.
+
+### The change pipeline
+
+There are two documents, and a change to either goes the same way, here and in the web console: a candidate, a check, the tests, an apply with a confirm window, and then `confirm`, `rollback now`, or the window running out. [howto/change-something-safely.md](../howto/change-something-safely.md) walks it.
+
+| Document | What it is | Applied by | The window is held by |
+|---|---|---|---|
+| `/etc/f/*.fw` | The firewall policy. What the box *does to packets*. | `commit confirmed [minutes]`, or a single `set rule` / `set forward` outside a session | `fd` |
+| `/etc/f/system.yaml` | Ports, zones, addresses, DHCP, DNS, NTP, the IPv6 stance. What the box *is*. | `apply system confirmed [minutes]`, or a single `set` verb outside a session | `f-confd` |
+
+One change waits at a time, whichever document it is and whichever client made it. `show status` names it, its author and the time it has left; `confirm` keeps it, `rollback now` reverts it, `extend [minutes]` restarts a policy window. While one waits, every other change is refused and told what is waiting.
+
+Two limits are `f-confd`'s: a system window cannot be extended, and on a box nothing was ever applied to, the first revision cannot be reverted by hand (its window still reverts by itself). Both commands say so when they meet it.
+
+A commit runs the tests in `tests/*.pkt` beside the policy and refuses a candidate that fails one, unless the word `ignore-failing-tests` is given. Nothing overrides the compiler.
+
+### Global options
 
 | Option | Meaning |
 |---|---|
@@ -27,38 +290,9 @@ karl@f> show system
 | `--device-journal <path>` | Where device arrival history is recorded. |
 | `--pin-path <path>` | BPF map pin directory. |
 
-## Two documents, two lifecycles
+### The system configuration
 
-Read this before the tables, because the single most confusing thing about this CLI used to be that it looked like it had two rival configuration systems. It has two, they are not rivals, and the reason there are two is that there are two documents:
-
-| The document | What is in it | How a change is made live |
-|---|---|---|
-| `/etc/f/system.yaml` | Ports, zones, addresses, DHCP, DNS, NTP, the IPv6 stance. What the box *is*. | `apply system`, `apply system confirmed <minutes>`, `confirm system` |
-| `/etc/f/*.fw` | The firewall policy. What the box *does to packets*. | `configure` … `commit` / `rollback candidate`, or a single `set rule` / `set forward` which applies on the spot |
-
-Every `set`/`no` verb below edits one of those two documents in place (comments, ordering and formatting preserved) and then takes that document's own path to becoming live. There is no third place a setting can live.
-
-The two lifecycles are not symmetric, and it is worth knowing how. The **system configuration** has recorded revisions (`show commits`, `rollback system`) and an anti-lockout timer (`apply system confirmed`), because the changes in it are the ones that can cut your access to the box. The **policy** has a candidate you snapshot and put back (`configure` … `rollback candidate`), and no revision history: a bad policy is recovered from the console or by `fctl`, and [recovery.md](../recovery.md) is written around that.
-
-**What used to be here and is now gone.** The framework ships a generic candidate-config family (`set <path> <value>`, `delete <path>`, `save`, `load factory|merge|replace`, `rollback previous|rescue|to`, `commit confirmed`, `confirm`, `show configs`, `show commit`). This product implements none of it. `set <path> <value>` in particular parsed its arguments, answered `status: set`, and wrote nothing anywhere: `show diff` said "no changes" on the very next line. Those verbs are no longer registered, and `set`/`delete` on the wire are refused with a message naming the verb you wanted instead.
-
-## The system configuration
-
-`/etc/f/system.yaml`. Every verb here edits that file and applies it: through `f-confd` when it is running, which means the change gets a recorded revision you can return to with `rollback system`, and directly onto the generated artifacts when it is not, in which case the files are written and nothing is reloaded. The reply always says which of the two happened, and the direct case says in as many words what did not.
-
-**These verbs apply on the spot; there is no confirm window on any of them.** For a change that could sever your own session, edit the file and use `apply system confirmed <minutes>`, which is what has the timer. See [howto/change-something-safely.md](../howto/change-something-safely.md).
-
-| Command | Question it answers |
-|---|---|
-| `check system` | Does the configuration validate, without applying it? |
-| `apply system [force]` | Make it live. `force` discards a hand-edit of a generated file. |
-| `apply system confirmed <minutes> [force]` | Make it live with an automatic undo if you do not confirm. See [howto/change-something-safely.md](../howto/change-something-safely.md). |
-| `apply system auto <minutes> <check>` | The same window, confirmed by the box instead of by you. Only a **healthy** verdict keeps the change; a check that fails, hangs, crashes or cannot be run leaves the automatic undo to happen. `confirm system` and `rollback system` still work in both directions. |
-| `confirm system` | Keep a confirmed apply; cancel the undo. |
-| `show system` | What ports, zones and services are declared; whether the ports are physically here; where services will answer. |
-| `show services` | Are the backing daemons running, where are they actually bound, and does that match what was asked for? |
-| `show commits` | The revisions `f-confd` has recorded: who applied what, and when. Says so when `f-confd` is not running rather than printing an empty history. |
-| `rollback system [<revision>]` | Restore a recorded revision: the previous one, or an id from `show commits`. This is the way back from a `set` verb, which applies on the spot. It does not touch the policy. Issued while a confirm window is open, it resolves that window too: an operator who aborts by hand does not get a second, automatic revert minutes later. |
+`/etc/f/system.yaml`. Every `set` and `no` verb for it edits that file in place (comments, ordering and formatting preserved). Outside `configure` the edit is applied at once through `f-confd` with a confirm window; inside, it is staged with the session's other edits. Without `f-confd` there is no window and no revision, and the reply says so.
 
 #### The checks `apply system auto` accepts
 
@@ -82,108 +316,25 @@ Three things are worth knowing before you rely on one.
 
 A restart of `f-confd` mid-window does **not** re-run the check: the window stays armed and durable, and the box reports it as `abandoned` rather than letting you believe something is still watching. Re-running it would hand a configuration that is crashing `f-confd` a fresh chance to be confirmed on every restart.
 
-### Zones and ports
-
-| Command | |
-|---|---|
-| `set zone <name> [off\|ra]` | Declare a zone, or change its IPv6 stance. A new zone may be empty; the reply says it is, because a zone with no port attaches no program. |
-| `no zone <name>` | Remove one. Refused while an interface is still in it or a service is still bound to it, and the refusal names them. |
-| `set interface zone <iface> <zone>` | Put a port in a zone. Declares the port, pinned to its MAC, if the configuration does not mention it yet. An interface is in exactly one zone; the model has no way to say otherwise. |
-| `no interface zone <iface>` | Take it out, leaving it declared and in no zone. |
-| `set address <iface> <cidr\|dhcp>` | Set the port's address. |
-| `no address <iface> [cidr]` | Remove it. |
-| `set mtu <iface> <bytes>` | Live only: MTU is not in the model, and the command says so. |
-| `set link <iface> up\|down` | Live only. |
+#### Zones and ports
 
 A zone name is not created by being referenced: `set interface zone lan0 dmzz` is refused and lists the zones that do exist. That is the whole value of a declared zone list.
 
-### Services
-
-| Command | |
-|---|---|
-| `set dhcp <zone> <first>-<last> [lease]` | Serve DHCP on a zone. |
-| `no dhcp <zone>` | Stop. Reservations on that zone go with it. |
-| `set dns <zone> [<upstream> …]` | Forward DNS for a zone. With no upstream named it inherits the system resolver, which on a DHCP uplink is whatever the upstream handed us. |
-| `no dns <zone>` | Stop. |
-| `set reservation <mac> <ip> [name]` | Pin a board to an address. The zone is derived from which DHCP subnet the address falls in. |
-| `no reservation <mac>` | Unpin it. Removing one that is not there is an error. |
+#### Services
 
 **No service verb takes an interface, and none can.** A service binds to a zone and the ports it answers on are derived from zone membership every time the config is generated, so "DHCP answers on the uplink" is not a mistake you can make at this prompt any more than you can make it in the file.
 
 **The apply path owns the unit, in both directions.** `set dhcp` and `set dns` enable and start `f-dnsmasq.service` as part of the same apply that writes the model; `no dhcp` on the last binding stops and disables it. There is no verb that starts a service, because a service that is bound and not running is not a state this surface offers you. What the reply says about the unit is read out of `systemctl show` **after** the action, never from the exit code: `systemctl enable --now` returns 0 for a unit that started, crashed and entered auto-restart. A unit that will not come up makes the verb an **error**, naming systemd's own reason: the edit is on disk and the service is not running, and those are two facts the reply is not allowed to merge.
 
-NTP has no verb yet; see the gaps at the bottom of this page.
-
-## Devices on the segment
-
-| Command | |
-|---|---|
-| `show leases [new\|all]` | What has taken an address, when it appeared, when it was last seen. |
-| `watch show leases [window]` | Arrivals as they happen; repaints only on change. |
-| `show device <mac\|ip\|name>` | One device, including the connections it has open, joined through NAT, so it works behind a masquerade. |
-
-## The firewall
-
-| Command | |
-|---|---|
-| `show status` | Daemon status, uptime, attach state. |
-| `show zones` | Zones, their interfaces, attach state and XDP mode, and for a zone declared with `stats = on`, the packets and bytes it allowed (passed to the stack or redirected) and dropped since the policy was loaded. A zone that does not count shows `-`, and the two columns appear only when some zone counts. *Verdict counters since 0.16.* |
-| `show drops` | The most recent packets the policy dropped, for zones declared with `drop_events = on`: time (UTC), zone, interface, protocol, source, destination, TCP flags, and the rule that dropped each as the policy writes it, with its line. Under them, the tally since the policy was loaded: recorded, past the rate (dropped but not recorded), and lost to a full ring. A policy that records none says so and says how to turn it on, which is not the same screen as "no drops recorded". `fd` keeps the last 2048 in memory, and the last 50 are shown. *Since 0.16.* |
-| `show nat` | Active translations and the masquerade source. |
-| `show conntrack` | Connection-tracking table entries. |
-| `show counters [<name>]` | What each `count <name>` in the loaded policy has counted, per zone, read out of that zone's `fwl_counters_<zone>` map. |
-| `show interfaces` | Interfaces, addresses, counters. |
-| `show tables` | Every `table` the running policy declares: entries against `max`, whether it is writable, whether it has changed since the policy was loaded, its source and its kernel map. |
-| `show table <name>` | One table's entries as the kernel holds them (`table list [<name>]` is the same answer). |
-| `table add <name> <entry>...` | Add entries to a `writable = true` table now, with no recompile or reload. An entry is what the table is keyed by: a prefix, a bare address (one host), an identity, a port, and for a `value = ident` table `<key>=<identity>`; or `@<file>` of them, one per line (`<key> <identity>` in a value table's file). A present key given a new identity is changed in place and reported as `updated`. Identity 0 is refused: it is what an unknown address reads. All or nothing; refused at capacity, never evicting. Written to the table's file first, so it survives a reload, a restart and a reboot. Operator. |
-| `table del <name> <key>...` | Remove entries, named by key (no identity); an entry that is not there is reported, not refused. Operator. |
-| `table forget <name> <address>...` | Delete addresses a learned table's rules remembered (a ban), before its `ttl`; `show table <name>` lists them with their ages. The next matching `remember` writes them again. Operator. *Since 0.14.* |
-| `table replace <name> [<entry>...] [--force]` | Make the table hold exactly this list, by diff, never passing through empty. Refused without `--force` if it would empty the table or remove more than half of it. Operator. |
-| `table reload <name> [--force]` | Re-read a table's `source` and bring the kernel to match, without reloading the policy. Any table with a source. Operator. |
-| `reload firewall` | Recompile the policy and hot-reload it. A policy that does not compile is never loaded. |
-| `show log` | Recent daemon log entries. |
-| `logs [--follow]` | Daemon logs from the journal. |
-
-## The box itself
-
-| Command | |
-|---|---|
-| `show ipv6` | Per-zone stance: how many router advertisements arrived, and whether anything autoconfigured anyway. |
-| `show time` | The clock, whether it is synchronised, and whether this board can keep time across a power cut. |
-| `show storage` | Disk, compiled bundles, and whether log events have been dropped. |
-| `daemon start` / `daemon status` | The `fd` unit, via systemd. |
-| `doctor` | Framework health checks: transport, schema, theme, keys. |
-
-## The web UI's accounts
-
-| Command | |
-|---|---|
-| `set ui user <name> role <admin\|operator\|viewer>` | Create a web UI account, or reset its password and role. The password is asked for twice with echo off, or read as one line of stdin when stdin is not a terminal (`printf '%s\n' "$pw" \| sudo einheit-f set ui user alice role admin`). It is never an argument. |
-| `no ui user <name>` | Remove an account. |
-| `show ui users` | The accounts and their roles. Never the hashes. |
+### The web UI's accounts
 
 **There is no default account.** Until `set ui user` has created one, `einheit-f-ui` serves only a page saying how, and no data route answers. The accounts live in `/etc/f/ui-users` (`--ui-users`), one `name:role:argon2id-hash` line each, mode 0640, owned by root and group `www-data` (`--ui-users-group`) so the dashboard can read it and nobody else sees the hashes. The dashboard notices a change within a second: a new account works at once, and a reset password or a removed account ends that account's open sessions at their next request. All three verbs are admin-only, and writing the file needs root.
 
-The roles are the CLI's: `admin` is the CLI's admin, `operator` its operator, and `viewer` the role every caller has. Today every page is read-only, so all three see the same pages; a page that changes something will gate on the same role the CLI command does.
+The roles are the CLI's: `admin` is the CLI's admin, `operator` its operator, and `viewer` the role every caller has. A viewer looks; an operator or an admin changes the policy and the system configuration, in the console and, since 0.17, at this prompt: one rule for both (`MayChange`).
 
-## The policy
+### The policy
 
-`/etc/f/*.fw`. These verbs read and edit the source, and the compiler has the last word before anything is written: an edit is compiled on a copy, and only a policy that compiles replaces one that does. A rule that is saved but that `fd` would not load reports both halves: the file it reached, and the fact that the running policy is unchanged.
-
-| Command | |
-|---|---|
-| `show policy [zone]` | Two answers on one screen. **LOADED** is what `fd` has in the packet path, zone by zone in policy order: the rules the compiler wrote into the bundle manifest, captured by the load that attached the programs. **SOURCE** is the `.fw` on disk, block by block, numbered; those numbers are what `no rule` takes and they restart in each `@xdp` block. Below both, a verdict on whether the file is still the policy that is running. The `MATCHES` column marks the statements that act on **every** packet, because nothing below one of those can ever match. |
-| `set rule <zone> allow\|drop [tcp\|udp\|icmp] [<port>] [from <cidr>] [to <cidr>]` | Add a filter rule. |
-| `no rule <zone> <position>` | Remove a statement by the position `show policy` gives it. |
-| `set forward <zone> tcp\|udp <port> <ip>:<port> [from <cidr>]` | Forward a port to a machine inside. |
-| `no forward <zone> tcp\|udp <port>` | Remove both halves of one. |
-| `show files` | List `.fw` files. |
-| `new file <name>` | Create one. |
-| `rename file <old> <new>` | |
-| `delete file <name>` | |
-| `edit [file]` | Open one in an editor. The editor runs on a **scratch copy** and `fwl check` runs on save: a policy that does not compile never reaches the file, and the text you typed is kept so the next `edit` reopens it. |
-| `set editor <name>` | Persist a preferred editor. Refuses a name that is not on the box, and the list it offers instead is what it found there. |
-| `set editor` | Report which editor would run, where the preference came from, and which editors this box actually has. |
+`/etc/f/*.fw`. These verbs read and edit the source, and the compiler has the last word before anything is written: an edit is compiled on a copy, and only a policy that compiles and passes the box's tests replaces one that does.
 
 Three things about these are decisions rather than details.
 
@@ -203,58 +354,27 @@ The LOADED rows carry no position. `no rule` numbers the SOURCE statements (the 
 
 For anything these verbs cannot express (a helper, a rate limit, a chain, a condition with an `or` in it), the language is [fwl/](../fwl/README.md) and the file is still a file. The verbs are the changes you make weekly, not a front end for the language.
 
-## The policy candidate
+### The policy candidate
 
-`configure` opens a candidate over the `.fw` files: it snapshots them, and holds your edits until `commit`. `commit` compiles every source and, only if they all pass, asks `fd` to hot-reload. `rollback candidate` puts the snapshots back.
-
-| Command | |
-|---|---|
-| `configure` | Open a candidate over the policy files. Refused when another session holds one. |
-| `configure force` | Take configure mode from whoever holds it. Their session can no longer commit or roll back, and the policy as their `configure` found it is stashed. |
-| `show configure lock` | Who holds configure mode, since when, whether their session is still running, which editor is open in it, and what stashes previous takeovers left. |
-| `clear configure lock [force]` | Free configure mode **without** taking it: the verb for a session whose connection dropped. A holder that is demonstrably still running needs the word `force`. |
-| `commit` | Compile them all, then hot-reload. A policy that does not compile is never loaded, and a commit `fd` did not apply keeps the session open so `rollback` still works. |
-| `rollback candidate` | Restore the snapshots and discard the session. |
-| `show diff` | What the candidate changed. |
-| `show config` | The policy files as text. |
-| `show schema` | The keys of `/etc/f/fd.yaml`: the daemon's own paths and log level. Not the system configuration and not the policy. |
+`configure` opens a candidate over the `.fw` files: it snapshots them, and holds your edits until the commit. `check` compiles the candidate and `test` runs the box's tests on it. `commit confirmed [minutes]` does both, asks `fd` to load it, and opens a confirm window `fd` holds, with the snapshots as the way back; `commit` does the same with no window. `rollback candidate` puts the snapshots back.
 
 **Configure mode is locked, and the lock outlives the process that took it.** It is a file beside the policy state, not a flag in one `einheit-f`, because two SSH sessions are two processes: without it both entered configure mode over the same `.fw` files, each operator's editor showed them the other's half-finished work, and either operator's `rollback candidate` silently reverted a policy the other had committed. The lock records **your** process, so a connection that drops makes it genuinely stale and the next `configure` reclaims it, saying whose session it cleaned up rather than doing it quietly. A holder whose process is still running is only displaced deliberately, and `show configure lock` is where you look before deciding. The design is written up in `cli/docs/EDIT_LOCK.md`, in the framework repo, since the lock is the framework's.
 
 **A takeover never silently discards the way back.** What a displaced session loses is not its edits (those are in the `.fw` files, because on this product the candidate is the file); it is the state its `configure` started from, which is what `rollback candidate` would have restored and which nothing else on the box remembers. So `configure force`, `clear configure lock` and a reclaim after a dropped connection all copy that state into `<policy state>/stash/` first and name the directory. The new session's snapshot is that state too, not whatever the abandoned session left half-typed, so `show diff` shows the previous operator's uncommitted work instead of hiding it.
 
-`set rule` and `set forward` work with or without a session. Inside one they join the candidate and wait for `commit`; outside one they compile, write and reload on the spot, and say so. `new file`, `rename file`, `delete file` and `edit` require a session, because a snapshot is the only way back from an editor.
+`set rule` and `set forward` work with or without a session. Inside one they join the candidate and wait for the commit; outside one each is a whole change: compiled, tested, written by `fd` and applied with a confirm window, and the reply says which command confirms. `new file`, `rename file`, `delete file` and `edit` require a session, because a half-made file is nobody's policy.
 
-**This is not the system configuration.** `commit` will not apply `system.yaml`, and `apply system` will not load a policy. If you want an anti-lockout window it is `apply system confirmed <minutes>`, and it covers addressing, zones and services: the changes that can actually cut your access. A policy that drops your own SSH is recovered with `rollback candidate`, or with [recovery.md](../recovery.md).
+**The system configuration goes the same way, through its own daemon.** In a session a system `set` verb is staged (`show diff system`), and `apply system confirmed [minutes]` applies the staged edits with one window held by `f-confd`; `commit confirmed` does the same for a session that changed only the system configuration. A session that changed both documents applies them one after the other: one change waits at a time.
 
-## Finding a command
-
-| | |
-|---|---|
-| `einheit-f --help` | Global options **and every command**, with one line each. |
-| `help` | The same index, inside the shell. |
-| `?` | The same thing. In an interactive terminal `?` mid-line opens the completion overlay instead; typed on its own line it prints the index. |
-| `help <command>` | What one command takes. |
-| `explain <command>` | Its wire representation, the role it needs and whether it needs a session, which answers "why was I refused" without guessing. |
-
-Tab completes command paths at any depth.
-
-## Shell conveniences
+### Shell conveniences
 
 `help`, `?`, `explain <command>`, `history`, `history explore`, `history replay`, `alias`, `macro record|end|list|show|run|delete`, `theme list|use`, `statusbar on|off`, `show env`, `shell`, `exit`, `quit`.
 
-## Command history
+### Command history
 
 History is per user, persistent across sessions, and written the way the configuration store is written: appended and fsynced before the command runs, so a box that loses power in the middle of a change still has the command that was running when it went. It lives at `/var/lib/einheit/users/<user>/history`.
 
 At the prompt: `Ctrl-R` searches it incrementally and reaches previous sessions, not just this one. The arrow keys are **prefix-filtered**: type `show` and press up and you walk only the `show …` lines; press up on an empty line and you walk everything. `!!` reruns the last command and `!<id>` reruns the one with that id from the `history` table.
-
-| Command | What it answers |
-|---|---|
-| `history` | Every command, with when it ran, whether it ran in configure mode, and **which revision it produced**. |
-| `history [<count>]` | The last `<count>` of them. |
-| `history explore` | The same thing full-screen: filter to configure-mode commands, jump from an entry to what it changed, and roll back to the state before it. Needs a terminal; on a pipe or a `dumb` TERM it says so and points at `history` and `show commits`. |
-| `history replay <from> [<to>]` | Re-send a run of recorded commands into a fresh candidate. Nothing is committed; the point is that you read `show diff` and decide. A `commit` or a `rollback` inside the run stops the replay rather than being re-run. |
 
 **The revision column is the daemon's answer, not an inference.** `apply system`, `apply system confirmed` and `rollback system` each return the revision `f-confd` recorded, and the history entry keeps THAT number. A command that produced no revision says which kind of none it was (`no commit` for one that was refused, an empty cell for one that could never produce a revision) rather than showing a blank an operator could read either way. With `f-confd` not running, an apply still writes the units and the entry honestly carries no revision.
 
@@ -262,16 +382,13 @@ In the explorer: `a` all / `c` configure-only / `K` revisions-only, `/` search, 
 
 **Secret arguments are redacted when the line is captured, not when it is shown.** A password never reaches the file, so it is not in a backup, a support bundle, or the output of `cat`. The redactor knows three things: an argument a command declares secret, a schema path marked `secret: true`, and (as a net that needs nothing to resolve) any value typed after a secret-sounding word (`password`, `psk`, `token`, `community`, …). The last one fires even on a line that does not parse, which is exactly when an operator has fumbled a credential onto the wrong verb. A redacted entry cannot be re-run with `!<id>` and is skipped by `history replay`: the marker is not the value, and sending it would write `<redacted>` into the candidate as if it were the password.
 
----
-
-## Gaps in the command surface
+### Gaps in the command surface
 
 Recorded here because a reader looking for one of these should find out it does not exist rather than conclude they are searching badly.
 
-- **NTP has no verb.** `services.ntp` (the upstreams and whether the box answers NTP for a zone) is the one service block still edited with an editor. `show time` reads it; nothing writes it.
-- **`gateway:` and `address6:` have no verb.** A default route on a static interface and the v6 prefix a `ra` zone advertises are both editor-only. `set zone <name> ra` is therefore refused on a zone with no v6 prefix (`SC031`) and there is no verb that adds one; the message is correct and the way out of it is the file.
+- **`gateway:` has no verb.** A default route on a static interface is editor-only (`set route` adds a route by destination).
 - **`set rule` covers a conjunction and nothing else.** Every term it takes is `and`-ed together. An `or`, a rate limit, a helper, a chain, a `log`, a `count`, a conntrack state or a rule at a chosen position all need the language and the file. This is a deliberate boundary, not a stub: `set rule` is for the changes that happen weekly.
 - **`show firewall`, `show firewall rules` and `clear counters` do not exist.** All three addressed the v0.1 single-program datapath: a separate `counters` map keyed by match tier rather than by rule, which no v0.4 bundle has. On a real box `show firewall` printed a fixed `default_action drop / active_table 0 / conntrack disabled / rule_count 0` regardless of the policy, and the other two were refused by the daemon. They are removed rather than left answering. `show counters` is back, reading the map the datapath actually writes (`fwl_counters_<zone>`) and naming each slot from the compiler's own `// fwl_counter_table:` block: a different map, a different opcode, and a different answer. There is still no per-rule hit count, and that is now a deliberate omission rather than a missing input: the bundle carries per-zone rule metadata and `show policy` renders it, but a rule and a counter are joined by nothing in that answer. Pairing them by position is exactly what the retired `kGetRules` did: it walked a rule list and a counter array in step while the datapath keyed them by match tier, so `show counters` answers by NAME and `show policy` answers by ORDER, and neither offers an index the other could be indexed with.
 - **`no rule` on one half of a port forward is allowed.** It names the survivor in a warning (a `redirect` without its `dnat` sends untranslated frames into the inside zone), but it does not refuse. Use `no forward` for the pair.
-- **The UI has no view for `show leases`, `show device`, `show ipv6`, `show time`, `show storage`, or a pending confirm window.** Those exist only on the CLI. `show counters` now has one (`/counters`, the same opcode and the same four states), and `/policy` shows what `fd` has loaded per zone, rules included: the same opcode-13 answer `show policy` renders, so the two surfaces agree by construction. What `/policy` does **not** show is the drift verdict, because computing it means reading the `.fw` on disk and that page's whole claim is the packet path; it prints the loaded policy's source name and digest instead, and names `einheit-f show policy` as the thing that makes the comparison.
+- **The UI has no view for `show leases`, `show device`, `show ipv6`, `show time`, `show storage`.** Those exist only on the CLI. `show counters` now has one (`/counters`, the same opcode and the same four states), and `/policy` shows what `fd` has loaded per zone, rules included: the same opcode-13 answer `show policy` renders, so the two surfaces agree by construction. What `/policy` does **not** show is the drift verdict, because computing it means reading the `.fw` on disk and that page's whole claim is the packet path; it prints the loaded policy's source name and digest instead, and names `einheit-f show policy` as the thing that makes the comparison.
 - **An unrecognised `--option` becomes a command token.** The CLI accepts extra arguments so that command words can reach the shell, so `einheit-f --no-such-flag show system` reports `no matching command` rather than an unknown option.

@@ -17,6 +17,7 @@
 
 #include <zmq.hpp>
 
+#include "f/policy_confirm.h"
 #include "f/bpf_loader.h"
 #include "f/drop_events.h"
 #include "f/flow_events.h"
@@ -75,29 +76,12 @@ struct Engine {
   /// stop the daemon, whatever the CLI would have told them.
   std::optional<std::string> control_group;
 
-  /// A policy reload waiting to be confirmed.
-  ///
-  /// `apply system` has had commit-confirmed since the beginning and
-  /// `reload firewall` has not — which is backwards. The policy is
-  /// the change most likely to lock an operator out of the box, and
-  /// it was the one change with no way back. `bundle.on_load_failure`
-  /// covers a bundle the KERNEL rejects; it does nothing for one the
-  /// kernel accepts and that drops the management traffic, because
-  /// from the box's point of view that reload succeeded.
-  struct PolicyConfirm {
-    bool armed = false;
-    /// The bundle version to go back to. Held from the moment the
-    /// window opens, and NOT updated by a further reload inside it:
-    /// the way back is the last policy someone confirmed, not the
-    /// most recent unconfirmed one.
-    std::string revert_to;
-    /// What is running while the window is open.
-    std::string pending;
-    /// Wall-clock second the window closes.
-    std::int64_t deadline_s = 0;
-    std::int64_t window_s = 0;
-  };
+  /// A policy reload waiting to be confirmed: who opened the window,
+  /// what goes back if nobody confirms (f/policy_confirm.h).
+  using PolicyConfirm = ::f::PolicyConfirm;
   PolicyConfirm confirm;
+  /// How the last window ended, for the client that did not end it.
+  ConfirmOutcome confirm_last;
   std::unique_ptr<zmq::context_t> zmq_ctx;
   std::unique_ptr<zmq::socket_t> ctrl_socket;
 

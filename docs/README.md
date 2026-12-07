@@ -36,7 +36,7 @@ Two audiences, and they want opposite things. Somebody commissioning a box wants
 | wondering *why* it is shaped like this | [concepts.md](concepts.md): ports, interfaces, zones, services, and what the datapath does |
 | trying to do one specific thing | [howto/](howto/): recipes, in the words you would use to ask for them |
 | holding an error code | [reference/error-codes.md](reference/error-codes.md) |
-| looking for a command | [reference/cli.md](reference/cli.md) |
+| looking for a command | [reference/cli.md](reference/cli.md), and [reference/fctl.md](reference/fctl.md) for the control-socket tool |
 | looking for a config key | [reference/system-yaml.md](reference/system-yaml.md) |
 | in trouble | [recovery.md](recovery.md): the ways this has actually gone wrong, and what to do |
 | running it in a container | [container.md](container.md) |
@@ -85,7 +85,7 @@ So a page is filled in when the thing it describes works, and not before. Two co
 Recorded here so they are not rediscovered. None of these is a documentation problem; each is a thing that has to be built before its page can honestly exist.
 
 - **The image build is unwalked.** `deploy/image/build_image.py` reads the same manifest as everything else and pre-flights and verifies around the debootstrap, but there is no aarch64 board on this bench, so its chroot steps have never been run. [install.md](install.md#building-an-image) says so in place.
-- **NTP, `gateway:` and `address6:` have no verb.** Zones, ports, addresses, DHCP, DNS and reservations are now all editable from the CLI, and so are the common policy changes; see [reference/cli.md](reference/cli.md). Those three keys are not, so a box that needs a default route on a static port, an advertised v6 prefix, or an NTP server still needs an editor for exactly those lines. Everything else in `system.yaml` and the weekly policy changes do not.
+- **`gateway:` has no verb.** Zones, ports, addresses of both families, DHCP, DNS, NTP and reservations are all editable from the CLI, and so are the common policy changes; see [reference/cli.md](reference/cli.md), which is generated from the commands the binary registers. A default route on a static port still needs an editor for that line.
 - **`set rule` is a conjunction and nothing more.** It composes `allow`/`drop` guarded by a protocol, a port, a source and a destination, all `and`-ed. An `or`, a rate limit, a helper, a chain, `log`, `count` or a conntrack state needs the language. That is a boundary rather than an unfinished feature: a CLI that could express all of FWL would be FWL with worse syntax.
 - **`log` has no sampling and no message.** `log` writes a fixed record to a ring buffer. `log(msg, sampled=N)` is named in the v0.1 spec as deferred and is still deferred.
 - **Helpers and the pipeline splitter have no specification section.** Multi-def helpers and the splitter are implemented and tested, and [step 8 of the FWL guide](fwl/08-advanced.md) describes them, but [FWL_V04_SPEC.md](FWL_V04_SPEC.md) has no section of its own for either yet.

@@ -89,7 +89,9 @@ enum class Cmd : uint8_t {
   kSetConntrack = 16,
 
   /// Reload the policy and arm a revert timer. Payload is the
-  /// window in minutes.
+  /// window in minutes, or (control protocol 2) a JSON object that
+  /// also says who is applying and may carry the source text for fd
+  /// to write: `ParseConfirmRequest` in f/policy_confirm.h.
   ///
   /// The counterpart of `apply system confirmed`, and it exists for
   /// the sharper case: a policy that loads cleanly and drops the
@@ -181,7 +183,36 @@ enum class Cmd : uint8_t {
   /// `kTableList` with the table's name. What `f-agent bans --delete`
   /// sends to lift a FirewallPolicy's ban before its ttl.
   kTableForget = 31,
+
+  // The confirm window of a policy change (f/policy_confirm.h). 17 and
+  // 18 open and close it; these two are what a client used to have to
+  // put together from other commands, and each got slightly wrong.
+
+  /// Put the previous policy back now: the bundle the window would
+  /// have gone back to, and the source files as they were when it
+  /// opened. Payload empty, or `{"who": "<caller>"}`. An error when no
+  /// window is open.
+  kRevertProg = 32,
+  /// Start the open window again: a number of minutes from now, or
+  /// `{"minutes": N, "who": "<caller>"}`. Compiles nothing and loads
+  /// nothing; the policy and the way back stay what they were.
+  kExtendConfirm = 33,
 };
+
+/// What this daemon's control socket understands, as one number in
+/// `GetStatus` (`control_protocol`), so a client can tell an fd that
+/// is too old for what it is about to ask from one that refused it.
+///
+/// Opcodes are never renumbered and never reused, and a payload form
+/// an older client sends keeps its meaning; this number only ever
+/// says what was ADDED:
+///
+///  - absent: everything up to `kTableForget`. `kReloadProgConfirmed`
+///    takes a number of minutes.
+///  - 2 (0.17): `kRevertProg`, `kExtendConfirm`; `kReloadProgConfirmed`
+///    also takes a JSON object naming who applied, and may carry the
+///    source text; `GetStatus` names the pending change's author.
+inline constexpr int kControlProtocol = 2;
 
 }  // namespace f
 

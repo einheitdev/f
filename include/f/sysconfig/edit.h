@@ -50,6 +50,28 @@ auto ClearInterfaceAddress(std::string_view document,
                            const std::string& iface)
     -> std::expected<std::string, std::string>;
 
+/// Remove one address of `iface`, of either family.
+///
+/// With `cidr`, exactly that address is removed: an IPv4 one from
+/// `address:`, an IPv6 one from `address6:`. One the interface does
+/// not carry is refused, naming what it does carry, so a typo never
+/// reads as a removal that happened.
+///
+/// Without `cidr` the one address the interface has is removed. An
+/// interface with both families is refused, naming both, because
+/// "the address" is then two things and the caller has to say which.
+/// An interface with none is refused as well: there is nothing to
+/// remove.
+///
+/// @param document The system configuration text.
+/// @param iface The interface.
+/// @param cidr The address to remove, or empty for the only one.
+/// @returns the edited document, or why the edit was refused.
+auto RemoveInterfaceAddress(std::string_view document,
+                            const std::string& iface,
+                            const std::string& cidr)
+    -> std::expected<std::string, std::string>;
+
 /// Declare `zone`, or change the IPv6 stance of one already declared.
 ///
 /// A zone is a name that interfaces join and services bind to, so

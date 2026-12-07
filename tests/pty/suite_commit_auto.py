@@ -454,6 +454,8 @@ CASES = [
 ]
 
 if __name__ == "__main__":
+  import role
+  role.require_admin("apply-system-auto-pty")
   if len(sys.argv) > 1:
     BINARY = sys.argv[1]
   if len(sys.argv) > 2:

@@ -26,18 +26,25 @@ Write down the two MAC addresses and which physical socket each one is. Label th
 
 ## 2. Say what the box is
 
-Everything the box is lives in one file, `/etc/f/system.yaml`, and you can write the whole of it from the CLI. Each command edits that file in place and applies it, including starting the service unit a binding implies, and stopping one nothing binds any more. Nothing is written anywhere else, and there is no second step.
+Everything the box is lives in one file, `/etc/f/system.yaml`, and you can write the whole of it from the CLI. Inside `configure` each command edits a candidate of that file, and one `commit confirmed` applies them all, including starting the service unit a binding implies, and stopping one nothing binds any more. The apply has a confirm window: unless `confirm` follows, the box goes back to what it had ([why](howto/change-something-safely.md)).
 
 ```
-$ einheit-f set zone wan
-$ einheit-f set zone testnet
-$ einheit-f set interface zone enp1s0f0 wan
-$ einheit-f set interface zone enp1s0f1 testnet
-$ einheit-f set address enp1s0f0 dhcp
-$ einheit-f set address enp1s0f1 10.10.0.1/24
-$ einheit-f set dhcp testnet 10.10.0.100-10.10.0.200 12h
-$ einheit-f set dns testnet 9.9.9.9 1.1.1.1
+$ einheit-f
+f> configure
+f# set zone wan
+f# set zone testnet
+f# set interface zone enp1s0f0 wan
+f# set interface zone enp1s0f1 testnet
+f# set address enp1s0f0 dhcp
+f# set address enp1s0f1 10.10.0.1/24
+f# set dhcp testnet 10.10.0.100-10.10.0.200 12h
+f# set dns testnet 9.9.9.9 1.1.1.1
+f# show diff system
+f# commit confirmed
+f> confirm
 ```
+
+Outside `configure` each of these commands is a change of its own, applied at once with its own window, and the next one is refused until that one is confirmed.
 
 `set interface zone` on a port the configuration has not seen before declares it *and pins it to the MAC the kernel reports for it*, which is why you wrote those down in step 1. A MAC pin does not survive a replaced NIC. Where that matters (a VM, or a box whose cards get swapped), change `mac:` to the port's `path:` (`udevadm info /sys/class/net/<port> | grep ID_PATH=` prints it), which belongs to the slot. firstboot already pins by path wherever udev knows one. The names above are the ones the ports have now; giving them the durable names this page uses (`wan0`, `lan0`) means editing the `interfaces:` keys, which is a rename and is covered in [reference/system-yaml.md](reference/system-yaml.md).
 
@@ -216,12 +223,23 @@ $ einheit-f set rule wan allow tcp 22
 
 (On a console narrower than about a hundred columns the `MATCHES` column is dropped and the statement text kept. The warning is still there: an unconditional statement is highlighted in the `STATEMENT` column itself.)
 
-The policy was compiled before it was written and reloaded after: one that does not compile never replaces one that does, and if `fd` refuses the reload you are told the file changed and the running policy did not.
+The reply goes on to say that the rule is live and not confirmed, and how to keep it:
+
+```
+live but NOT CONFIRMED: reverts in 5 min unless confirmed
+`confirm` keeps it
+`rollback now` puts the previous policy back at once
+
+$ einheit-f confirm
+```
+
+The policy was compiled and tested before it was written, and `fd` wrote the file itself: one that does not compile never replaces one that does, and a change nobody confirms is taken back out of the packet path and out of the file.
 
 Opening a port inwards is a pair of statements, and it is one command because getting them out of step is the classic way to leak untranslated frames into the bench:
 
 ```
 $ einheit-f set forward wan tcp 80 10.10.0.20:8080
+$ einheit-f confirm
 ```
 
 You did not name the inside zone. The model already knows which segment `10.10.0.20` is on.
@@ -230,7 +248,9 @@ To take something back out, name the position:
 
 ```
 $ einheit-f no rule wan 2
+$ einheit-f confirm
 $ einheit-f no forward wan tcp 80
+$ einheit-f confirm
 ```
 
 `show policy` reads the file. `show zones` reads what `fd` has actually loaded and attached: different questions, and the reason they are different commands.

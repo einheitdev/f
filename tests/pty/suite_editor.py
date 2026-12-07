@@ -478,6 +478,8 @@ CASES = [
 ]
 
 if __name__ == "__main__":
+  import role
+  role.require_admin("f-editor")
   if len(sys.argv) > 1:
     BINARY = sys.argv[1]
   suite = Suite("f-editor")

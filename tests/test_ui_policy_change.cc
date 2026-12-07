@@ -24,6 +24,7 @@
 #include <nlohmann/json.hpp>
 
 #include "adapters/fw/policy_change.h"
+#include "adapters/fw/policy_check.h"
 
 namespace einheit::adapters::fw {
 namespace {
@@ -107,24 +108,52 @@ class Box : public ::testing::Test {
           a.error = "rules.fw:3: the kernel verifier refused it";
           return a;
         }
-        // What is in the file is what fd compiles and loads.
+        // What is in the file is what fd compiles and loads. fd is
+        // told who applies and what the files were before.
+        const auto ask = json::parse(payload);
+        applied_ = ask;
         loaded_ = Read(Source());
         armed_ = true;
         a.body = {{"status", "reloaded"},
                   {"version", watcher_raced_ ? "v1" : "v2"},
                   {"revert_to", "v1"},
-                  {"window_s", std::stoi(payload) * 60}};
+                  {"window_s", ask["minutes"].get<int>() * 60}};
       } else if (op == 18) {
         armed_ = false;
+        last_ = {{"state", "confirmed"},
+                 {"id", applied_.value("id", "")},
+                 {"ended_by", json::parse(payload).value("who", "")}};
         a.body = {{"ok", true}};
-      } else if (op == 28) {
+      } else if (op == 32) {
         if (bundle_gone_) {
           a.ok = false;
-          a.error = "no such bundle";
+          a.error = "REVERT FAILED (bundle v1 is no longer on disk)";
           return a;
         }
+        // fd's revert: the bundle, and the files it was told about.
+        json restored = json::array();
+        for (const auto& [path, text] :
+             applied_.value("before", json::object()).items()) {
+          if (text.is_null()) {
+            fs::remove(path);
+          } else {
+            Write(path, text.get<std::string>());
+          }
+          restored.push_back(path);
+        }
         loaded_ = kLive;
-        a.body = {{"status", "loaded"}};
+        armed_ = false;
+        last_ = {{"state", "reverted"},
+                 {"id", applied_.value("id", "")},
+                 {"ended_by", json::parse(payload).value("who", "")}};
+        a.body = {{"ok", true},
+                  {"reverted_to", "v1"},
+                  {"source_restored", restored},
+                  {"source_errors", json::array()}};
+      } else if (op == 33) {
+        const auto ask = json::parse(payload);
+        a.body = {{"ok", true},
+                  {"window_s", ask["minutes"].get<int>() * 60}};
       } else if (op == 4) {
         loaded_ = Read(Source());
         a.body = {{"status", "reloaded"}};
@@ -159,7 +188,27 @@ class Box : public ::testing::Test {
 
   // The status fd would give now.
   auto Status() const -> json {
-    return {{"connected", true}, {"policy_unconfirmed", armed_}};
+    json j = {{"connected", true}, {"policy_unconfirmed", armed_}};
+    if (!last_.is_null()) j["policy_last_change"] = last_;
+    return j;
+  }
+
+  // fd's own deadline: the bundle and the files go back, and fd says
+  // so in its status.
+  auto FdDeadline() -> void {
+    for (const auto& [path, text] :
+         applied_.value("before", json::object()).items()) {
+      if (text.is_null()) {
+        fs::remove(path);
+      } else {
+        Write(path, text.get<std::string>());
+      }
+    }
+    armed_ = false;
+    loaded_ = kLive;
+    last_ = {{"state", "expired"},
+             {"id", applied_.value("id", "")},
+             {"ended_by", "fd"}};
   }
 
   static auto Asked(const std::vector<std::pair<uint8_t, std::string>>& v,
@@ -177,6 +226,10 @@ class Box : public ::testing::Test {
   std::vector<std::pair<uint8_t, std::string>> asked_;
   std::vector<std::string> journal_;
   std::string loaded_ = kLive;
+  /// The last confirmed apply fd was asked for, and how its last
+  /// window ended.
+  json applied_ = json::object();
+  json last_;
   bool armed_ = false;
   bool fd_refuses_ = false;
   bool watcher_raced_ = false;
@@ -374,7 +427,7 @@ TEST_F(Box, TheHappyPath) {
   // held in the user's name with the way back recorded.
   EXPECT_EQ(Read(Source()), kEdited);
   EXPECT_EQ(Asked(asked_, 17), 1);
-  EXPECT_EQ(asked_.back().second, "5");
+  EXPECT_EQ(json::parse(asked_.back().second)["minutes"], 5);
   EXPECT_EQ(lock_held_by_, "ui:ole");
   EXPECT_EQ(locked_files_, 1U);
   EXPECT_EQ(p.Pending()["id"], (*applied)["id"]);
@@ -568,11 +621,12 @@ TEST_F(Box, RevertNowPutsThePreviousPolicyBackAndKeepsTheCandidate) {
   EXPECT_EQ(Read(Source()), kLive);
   EXPECT_EQ(loaded_, kLive);
   EXPECT_FALSE(armed_);
-  // fd's timer was disarmed and the bundle it would have gone back to
-  // was loaded by name.
-  EXPECT_EQ(Asked(asked_, 18), 1);
-  EXPECT_EQ(Asked(asked_, 28), 1);
-  EXPECT_EQ(asked_.back().second, R"({"version":"v1"})");
+  // One request, fd's own revert, in the name of who asked: no
+  // disarm-then-load for a client to get wrong.
+  EXPECT_EQ(Asked(asked_, 32), 1);
+  EXPECT_EQ(Asked(asked_, 18), 0);
+  EXPECT_EQ(Asked(asked_, 28), 0);
+  EXPECT_EQ(json::parse(asked_.back().second)["who"], "ole");
   EXPECT_TRUE(lock_held_by_.empty());
   EXPECT_TRUE(p.Pending().is_null());
   EXPECT_EQ(p.Text("ada"), kEdited);
@@ -581,16 +635,131 @@ TEST_F(Box, RevertNowPutsThePreviousPolicyBackAndKeepsTheCandidate) {
   EXPECT_EQ(p.Log(1)[0]["who"], "ole");
 }
 
-TEST_F(Box, RevertCompilesThePreviousTextWhenItsBundleIsGone) {
+TEST_F(Box, ARevertFdCannotDoSaysTheChangeIsStillRunning) {
   auto owned = Make();
   auto& p = *owned;
   ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
   ASSERT_TRUE(p.Apply(kAda, 5, {}).has_value());
   bundle_gone_ = true;
-  ASSERT_TRUE(p.Revert(kAda).has_value());
-  EXPECT_EQ(Asked(asked_, 4), 1);
-  EXPECT_EQ(loaded_, kLive);
+  const auto reverted = p.Revert(kAda);
+  ASSERT_FALSE(reverted.has_value());
+  EXPECT_NE(reverted.error().find("THE CHANGE IS STILL RUNNING"),
+            std::string::npos);
+  EXPECT_NE(reverted.error().find("no longer on disk"), std::string::npos);
+  EXPECT_NE(reverted.error().find("einheit-f rollback now"),
+            std::string::npos);
+  // Nothing was pretended: the change is still pending, still loaded,
+  // and the file still holds its text.
+  EXPECT_TRUE(p.Pending().is_object());
+  EXPECT_EQ(loaded_, kEdited);
+  EXPECT_EQ(Read(Source()), kEdited);
+}
+
+TEST_F(Box, FdIsToldWhoseChangeItIsAndWhatTheFilesWere) {
+  auto owned = Make();
+  auto& p = *owned;
+  ASSERT_TRUE(p.Save(kAda, kEdited, "open 8080"));
+  ASSERT_TRUE(p.SaveTest(kAda, "new.pkt", "case\n"));
+  const auto applied = p.Apply(kAda, 7, {});
+  ASSERT_TRUE(applied.has_value()) << applied.error();
+  EXPECT_EQ(applied_["minutes"], 7);
+  EXPECT_EQ(applied_["who"], "ada");
+  EXPECT_EQ(applied_["from"], "console 192.0.2.7");
+  EXPECT_EQ(applied_["summary"], "open 8080");
+  EXPECT_EQ(applied_["id"], (*applied)["id"]);
+  // The policy as it was, and a test the change created as "nothing".
+  EXPECT_EQ(applied_["before"][Source().string()], kLive);
+  const auto added =
+      (Source().parent_path() / "tests" / "new.pkt").string();
+  ASSERT_TRUE(applied_["before"].contains(added));
+  EXPECT_TRUE(applied_["before"][added].is_null());
+}
+
+TEST_F(Box, AChangeMadeOnTheCliIsTakenUpAndConfirmedHere) {
+  auto owned = Make();
+  auto& p = *owned;
+  // `einheit-f commit confirmed` on the box: fd holds a window this
+  // console did not open.
+  armed_ = true;
+  applied_ = {{"id", "cli-77"}};
+  json status = Status();
+  status["policy_pending"] = "v9";
+  status["policy_revert_to"] = "v8";
+  status["policy_revert_in_s"] = 240;
+  status["policy_window_s"] = 300;
+  status["policy_pending_by"] = "kim";
+  status["policy_pending_from"] = "cli";
+  status["policy_pending_summary"] = "add to wan: allow tcp 443";
+  status["policy_pending_id"] = "cli-77";
+  p.Tick(status);
+  const auto pending = p.Pending();
+  ASSERT_TRUE(pending.is_object());
+  EXPECT_EQ(pending["foreign"], true);
+  EXPECT_EQ(pending["user"], "kim");
+  EXPECT_EQ(pending["from"], "cli");
+  EXPECT_EQ(pending["summary"], "add to wan: allow tcp 443");
+  EXPECT_EQ(pending["deadline_s"], now_ + 240);
+  // It is the one pending change of the box: nothing else is applied
+  // over it.
+  ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
+  const auto blocked = p.Apply(kAda, 5, {});
+  ASSERT_FALSE(blocked.has_value());
+  EXPECT_NE(blocked.error().find("another change is live"),
+            std::string::npos);
+  // A second tick does not take it up twice.
+  p.Tick(status);
+  EXPECT_EQ(p.Log(10).size(), 1U);
+  // Extended and confirmed from the page, like any other.
+  ASSERT_TRUE(p.Extend(kOle, 20).has_value());
+  EXPECT_EQ(Asked(asked_, 33), 1);
+  const auto confirmed = p.Confirm(kOle);
+  ASSERT_TRUE(confirmed.has_value()) << confirmed.error();
+  EXPECT_EQ(Asked(asked_, 18), 1);
+  EXPECT_TRUE(p.Pending().is_null());
+  // Ada's candidate is hers and was not the CLI's change.
+  EXPECT_EQ(p.Text("ada"), kEdited);
+  EXPECT_EQ(p.Log(1)[0]["action"], "confirmed");
+  EXPECT_EQ(p.Log(1)[0]["who"], "ole");
+}
+
+TEST_F(Box, AChangeMadeOnTheCliCanBeRevertedHere) {
+  auto owned = Make();
+  auto& p = *owned;
+  armed_ = true;
+  applied_ = {{"id", "cli-78"}};
+  json status = Status();
+  status["policy_revert_in_s"] = 100;
+  status["policy_pending_by"] = "kim";
+  status["policy_pending_id"] = "cli-78";
+  p.Tick(status);
+  ASSERT_TRUE(p.Pending().is_object());
+  const auto reverted = p.Revert(kAda);
+  ASSERT_TRUE(reverted.has_value()) << reverted.error();
+  EXPECT_EQ(Asked(asked_, 32), 1);
+  EXPECT_TRUE(p.Pending().is_null());
+  // The console held no text of it and wrote none.
   EXPECT_EQ(Read(Source()), kLive);
+}
+
+TEST_F(Box, ARevertOnTheCliIsRecordedAsOneWithWhoDidIt) {
+  auto owned = Make();
+  auto& p = *owned;
+  ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
+  const auto applied = *p.Apply(kAda, 5, {});
+  now_ += 10;
+  // `einheit-f rollback now` by kim: fd reverted and put the file back.
+  Write(Source(), kLive);
+  loaded_ = kLive;
+  armed_ = false;
+  last_ = {{"state", "reverted"}, {"id", applied["id"]},
+           {"ended_by", "kim"}};
+  p.Tick(Status());
+  EXPECT_TRUE(p.Pending().is_null());
+  EXPECT_EQ(p.Log(1)[0]["action"], "reverted");
+  EXPECT_EQ(p.Log(1)[0]["who"], "kim");
+  // What was tried is still its author's to look at.
+  EXPECT_EQ(p.Text("ada"), kEdited);
+  EXPECT_TRUE(lock_held_by_.empty());
 }
 
 TEST_F(Box, AWindowThatRunsOutPutsTheFileBackToo) {
@@ -605,10 +774,9 @@ TEST_F(Box, AWindowThatRunsOutPutsTheFileBackToo) {
   now_ += 30;
   p.Tick(json{{"connected", false}});
   EXPECT_TRUE(p.Pending().is_object());
-  // The minute passes; fd reverts by itself.
+  // The minute passes; fd reverts by itself, files and all.
   now_ += 40;
-  armed_ = false;
-  loaded_ = kLive;
+  FdDeadline();
   p.Tick(Status());
   EXPECT_TRUE(p.Pending().is_null());
   EXPECT_EQ(Read(Source()), kLive);
@@ -674,7 +842,10 @@ TEST_F(Box, ExtendStartsTheClockAgainWithTheSameWayBack) {
   EXPECT_EQ((*extended)["deadline_s"], now_ + 600);
   EXPECT_EQ((*extended)["revert_to"], "v1");
   EXPECT_EQ((*extended)["id"], applied["id"]);
-  EXPECT_EQ(Asked(asked_, 17), 2);
+  // The deadline moved and nothing was compiled again.
+  EXPECT_EQ(Asked(asked_, 17), 1);
+  EXPECT_EQ(Asked(asked_, 33), 1);
+  EXPECT_EQ(json::parse(asked_.back().second)["minutes"], 10);
   EXPECT_EQ(p.Change(applied["id"])["events"].size(), 2U);
   EXPECT_EQ(p.Log(1)[0]["action"], "extended");
 }

@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <cstring>
+#include <format>
 #include <print>
 #include <string>
 #include <thread>
@@ -14,15 +15,40 @@
 #include <nlohmann/json.hpp>
 #include <zmq.hpp>
 
+#include "f/control_socket.h"
 #include "f/engine.h"
 #include "f/health.h"
 #include "f/protocol.h"
 
 namespace {
 
+/// The reply for a socket that gave no answer: why, as
+/// `f/control_socket.h` words it, with the machine name of the reason
+/// beside it and, for a refusal, the command that fixes it.
+auto Unreachable(f::Reach reach, const std::string& addr) -> std::string {
+  std::string text = f::ReachText(reach, addr, "fd");
+  if (reach == f::Reach::kPermissionDenied) {
+    text += std::format(
+        ". Fix: sudo usermod -aG {} $USER, then log in again; or run "
+        "fctl with sudo",
+        f::kDefaultControlGroup);
+  }
+  return nlohmann::json{{"error", text},
+                        {"reason", std::string(f::ReachName(reach))}}
+      .dump();
+}
+
 auto SendCmd(const std::string& addr, f::Cmd cmd,
              const std::string& payload = "", int timeout_ms = 3000)
     -> std::string {
+  // Asked of the socket file before anything is sent. A socket this
+  // user may not open makes ZMQ retry in silence, and three seconds
+  // later the answer used to be "is fd running?" about a daemon that
+  // was.
+  if (const auto reach = f::CheckSocketFile(addr);
+      reach != f::Reach::kReachable) {
+    return Unreachable(reach, addr);
+  }
   zmq::context_t ctx(1);
   zmq::socket_t sock(ctx, zmq::socket_type::req);
   sock.set(zmq::sockopt::linger, 0);
@@ -48,7 +74,9 @@ auto SendCmd(const std::string& addr, f::Cmd cmd,
 
   zmq::message_t reply;
   if (!sock.recv(reply, zmq::recv_flags::none)) {
-    return R"({"error":"recv timeout — is fd running?"})";
+    // Nothing bound, refused, or accepted and silent: one connect(2)
+    // tells them apart.
+    return Unreachable(f::DiagnoseSilence(addr), addr);
   }
 
   return std::string(

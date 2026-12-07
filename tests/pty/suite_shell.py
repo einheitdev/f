@@ -211,9 +211,17 @@ def width_is_honoured_rather_than_squeezed(s):
     n = max((len(x) for x in narrow.stdout.splitlines()), default=0)
     s.check("the command produced a table to measure",
             w > 0 and n > 0, wide.stdout + wide.stderr)
+    # `show install` asks the machine it runs on what it has, so how
+    # wide its table is depends on the machine: on one with f installed
+    # there is a single short row, and "wider than 80" failed there for
+    # a reason that had nothing to do with `--width`. What is the same
+    # everywhere is that 200 columns hide nothing and 40 say what they
+    # hid.
     s.check("--width 200 is used rather than falling back to 80",
-            w > 80, wide.stdout)
+            "hidden" not in wide.stdout, wide.stdout)
     s.check("--width 40 narrows the same table", n < w, narrow.stdout)
+    s.check("and says what it left out", "hidden" in narrow.stdout,
+            narrow.stdout)
     s.check("and stays inside the budget it was given", n <= 42,
             narrow.stdout)
   finally:
@@ -488,6 +496,8 @@ CASES = [
 ]
 
 if __name__ == "__main__":
+  import role
+  role.require_admin("einheit-f-pty")
   if len(sys.argv) > 1:
     BINARY = sys.argv[1]
   if len(sys.argv) > 2:
